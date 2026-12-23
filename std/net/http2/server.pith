@@ -62,7 +62,7 @@ import std.time as time
 # the default window, are shared as-is with the client — the server reads the
 # same events the client writes. imported by name because a Channel's element
 # type must be an unqualified type name.
-from std.net.http2.connection import StreamEvent, headers_event, data_event, reset_event, SETTINGS_HEADER_TABLE_SIZE, SETTINGS_MAX_CONCURRENT_STREAMS, SETTINGS_INITIAL_WINDOW_SIZE, SETTINGS_MAX_FRAME_SIZE, DEFAULT_INITIAL_WINDOW, ControlMeter, new_control_meter, updates_earned, MAX_CONTROL_RATE, UPDATE_ALLOWANCE, UPDATES_PER_FRAME
+from std.net.http2.connection import StreamEvent, Inbox, new_inbox, headers_event, data_event, reset_event, SETTINGS_HEADER_TABLE_SIZE, SETTINGS_MAX_CONCURRENT_STREAMS, SETTINGS_INITIAL_WINDOW_SIZE, SETTINGS_MAX_FRAME_SIZE, DEFAULT_INITIAL_WINDOW, ControlMeter, new_control_meter, updates_earned, MAX_CONTROL_RATE, UPDATE_ALLOWANCE, UPDATES_PER_FRAME, REPLENISH_THRESHOLD, EXPIRED_RESET
 
 # the 24-byte client connection preface (RFC 9113 §3.4). the client sends this
 # before any frame; the server reads and validates it before the SETTINGS
@@ -106,10 +106,15 @@ pub SERVER_MAX_CONCURRENT_STREAMS := 128
 OUTBOUND_CAP := 512
 OUTBOUND_RESPONSE_CAP := 256
 
-# the per-stream inbox depth. a request is a small number of events (headers,
-# maybe a few body chunks, end-of-stream), so a modest buffer keeps the reader
-# from blocking while a handler is momentarily behind.
+# how many events a stream's inbox holds before it joins them (see Inbox). a
+# request is a small number of events (headers, maybe a few body chunks,
+# end-of-stream).
 STREAM_INBOX_CAP := 64
+
+# how many bytes of buffered request bodies one connection may hold before most
+# of its uploads have to wait (see BodyBudget). a listener's largest body does
+# not lower it.
+BODY_BUDGET := 33554432
 
 # how much of the receive buffer to pull from the socket per read.
 RECV_CHUNK := 16384
@@ -508,6 +513,71 @@ fn buffered_with_config(handler: fn(http.HttpRequestBytes) -> http.HttpResponse,
 fn streaming_handlers(handler: fn(ServerStream) -> Int) -> Handlers:
     return Handlers(handler: streaming_unused_handler, streaming: true, stream_handler: handler, max_header_bytes: MAX_HEADER_LIST_BYTES, max_body_bytes: http.MAX_REQUEST_BODY, idle_timeout_ms: CONNECTION_TIMEOUT_MS, silence_timeout_ms: CONNECTION_TIMEOUT_MS, write_timeout_ms: CONNECTION_TIMEOUT_MS, body_timeout_ms: 0)
 
+# the memory one connection's buffered request bodies may take.
+#
+# every stream may send its first window. past that a buffered request needs
+# credit from here, and once BODY_BUDGET bytes are held the others wait until a
+# request finishes. one stream at a time, `first`, may always go on, so there is
+# always an upload that can finish and give its bytes back. in all a connection
+# holds at most the budget, one largest body, and a window for each stream.
+struct BodyBudget:
+    mut held: Int
+    by_stream: Map[Int, Int]
+    mut waiting: List[BodyGrant]
+    mut first: Int
+
+# credit for `amount` more bytes of a stream's body
+struct BodyGrant:
+    stream_id: Int
+    amount: Int
+
+fn new_body_budget() -> BodyBudget:
+    return BodyBudget(held: 0, by_stream: {}, waiting: [], first: 0)
+
+impl BodyBudget:
+    # whether a stream may have `amount` more bytes now. if not, it is in line
+    # for them.
+    fn ask(stream_id: Int, amount: Int) -> Bool:
+        if self.fits(stream_id, amount):
+            self.take(stream_id, amount)
+            return true
+        self.waiting.push(BodyGrant(stream_id, amount))
+        return false
+
+    fn fits(stream_id: Int, amount: Int) -> Bool:
+        return self.held + amount <= BODY_BUDGET or self.first == 0 or self.first == stream_id
+
+    fn take(stream_id: Int, amount: Int):
+        if self.held + amount > BODY_BUDGET:
+            self.first = stream_id
+        self.held += amount
+        self.by_stream.insert(stream_id, self.by_stream.get_default(stream_id, 0) + amount)
+
+    fn is_waiting(stream_id: Int) -> Bool:
+        for grant in self.waiting:
+            if grant.stream_id == stream_id:
+                return true
+        return false
+
+    # a stream's body is gone. returns the grants that fit in its place.
+    fn release(stream_id: Int) -> List[BodyGrant]:
+        self.held -= self.by_stream.get_default(stream_id, 0)
+        self.by_stream.remove(stream_id)
+        if self.first == stream_id:
+            self.first = 0
+        mut granted: List[BodyGrant] := []
+        mut rest: List[BodyGrant] := []
+        for grant in self.waiting:
+            if grant.stream_id == stream_id:
+                continue
+            if rest.len() == 0 and self.fits(grant.stream_id, grant.amount):
+                self.take(grant.stream_id, grant.amount)
+                granted.push(grant)
+            else:
+                rest.push(grant)
+        self.waiting = rest
+        return granted
+
 # the state one connection's tasks share. the reader and handler tasks receive
 # the whole Server; the writer receives only `conn`, the two channels, and `closed`
 # (the send side) so its handle can be spawned before the Server is built. the
@@ -525,7 +595,7 @@ struct Server:
     # 1 while the writer holds frames it has not finished sending
     writing: AtomicInt
     guard mu:
-        streams: Map[Int, Channel[StreamEvent]]
+        streams: Map[Int, Inbox]
         mut active: List[Int]
         mut last_stream_id: Int
         mut rapid_resets: Int
@@ -535,6 +605,9 @@ struct Server:
         mut inflight_handlers: Int
         half_closed_remote: Map[Int, Bool]
         reset_streams: Map[Int, Bool]
+        # streams the client was sent an RST_STREAM for, the latest ones only.
+        # its frames that were on their way then are ignored.
+        mut told_closed: Map[Int, Bool]
         # send-side flow control (RFC 9113 §6.9): we may not send more
         # response DATA than the client's windows allow. `conn_send_window` is
         # the connection-level credit (starts at the default, grows only on a
@@ -552,6 +625,10 @@ struct Server:
         # how many more WINDOW_UPDATE frames the client may send (see
         # UPDATE_ALLOWANCE)
         mut updates_left: Int
+        # DATA bytes received that the client has no connection credit for yet
+        mut conn_owed: Int
+        # what the buffered request bodies on this connection may still take
+        bodies: BodyBudget
         send_windows: Map[Int, Int]
         credit: Map[Int, Channel[Int]]
         # what check_quiet decides from, on the time.mono_millis clock: when
@@ -601,11 +678,18 @@ impl Server:
                 verdict = QUIET_IDLE
         return verdict
 
+    # end the wait of every handler whose request body is overdue at `now`.
+    fn expire_bodies(now: Int):
+        locked self.mu:
+            for stream_id in self.active:
+                if let inbox = self.streams.get(stream_id):
+                    inbox.expire(now)
+
     # register a new stream's inbox in the table and record it active. the stream
     # also gets a send window (seeded at the client's advertised initial window)
     # and a credit channel, so the handler can stream a response body under flow
     # control once it runs.
-    fn register(stream_id: Int, inbox: Channel[StreamEvent], end_stream: Bool = false):
+    fn register(stream_id: Int, inbox: Inbox, end_stream: Bool = false):
         locked self.mu:
             self.streams.insert(stream_id, inbox)
             self.active.push(stream_id)
@@ -650,6 +734,11 @@ impl Server:
             res := self.half_closed_remote.contains_key(stream_id)
             return res
 
+    fn was_told_closed(stream_id: Int) -> Bool:
+        locked self.mu:
+            res := self.told_closed.contains_key(stream_id)
+            return res
+
     fn is_reset(stream_id: Int) -> Bool:
         locked self.mu:
             res := self.reset_streams.contains_key(stream_id)
@@ -689,12 +778,17 @@ impl Server:
     # called via defer when handle_stream exits: releases the inflight handler
     # concurrency slot and cleans up per-stream tracking maps.
     fn finish_handler(stream_id: Int):
+        mut grants: List[BodyGrant] := []
         locked self.mu:
             if self.inflight_handlers > 0:
                 self.inflight_handlers -= 1
             self.half_closed_remote.remove(stream_id)
             self.reset_streams.remove(stream_id)
             self.forget_locked(stream_id)
+            if self.bodies.held > 0:
+                grants = self.bodies.release(stream_id)
+        for grant in grants:
+            self.grant_body(grant.stream_id, grant.amount)
 
     # close only a stream's send-credit channel and drop its send window so a
     # handler task already past assemble_request and blocked in await_credit()
@@ -711,12 +805,10 @@ impl Server:
             n := max(self.active.len(), self.inflight_handlers)
             return n
 
-    # a stream's inbox, or none when the stream is already gone. the channel
-    # handle is taken under the mutex and the caller sends outside it, so a
-    # briefly-behind handler never blocks the stream table (mirrors the
-    # client's inbox_for()). the caller builds the event in the send.
-    fn inbox_for(stream_id: Int) -> Channel[StreamEvent]?:
-        mut inbox: Channel[StreamEvent]? := none
+    # a stream's inbox, or none when the stream is already gone (mirrors the
+    # client's inbox_for()). the caller builds the event in the deliver call.
+    fn inbox_for(stream_id: Int) -> Inbox?:
+        mut inbox: Inbox? := none
         locked self.mu:
             inbox = self.streams.get(stream_id)
         return inbox
@@ -726,6 +818,38 @@ impl Server:
     # is closed. only handler tasks call it.
     fn send_response(item: Outbound) -> Bool:
         return self.response_room.send(1) and self.outbound.send(item)
+
+    # let the client send `amount` more bytes of a request body. only handler
+    # tasks call it, and unlike the reader they may wait for the queue: a grant
+    # that was dropped would leave the client waiting forever.
+    fn grant_body(stream_id: Int, amount: Int):
+        if amount <= 0:
+            return
+        update := frames.window_update_frame(stream_id, amount)
+        if update.is_err:
+            return
+        wire := frames.frame_bytes(update.ok)
+        if not wire.is_err:
+            self.outbound.send(raw_item(wire.ok))
+
+    # grant_body for a request that is held in memory until its handler returns,
+    # as far as the connection's budget allows. false when it does not, and the
+    # credit is then granted when another request finishes (see finish_handler).
+    fn grant_buffered_body(stream_id: Int, amount: Int) -> Bool:
+        if amount <= 0:
+            return true
+        mut granted := false
+        locked self.mu:
+            granted = self.bodies.ask(stream_id, amount)
+        if granted:
+            self.grant_body(stream_id, amount)
+        return granted
+
+    # whether a stream's client is waiting for credit this server holds back.
+    fn is_body_waiting(stream_id: Int) -> Bool:
+        locked self.mu:
+            waiting := self.bodies.is_waiting(stream_id)
+            return waiting
 
     # queue a pre-serialized control frame for the writer without ever blocking
     # the reader task. returns false if the outbound queue is full or closed
@@ -747,6 +871,9 @@ impl Server:
             # IDs would accumulate unboundedly in the map for the connection's life.
             if self.streams.contains_key(stream_id) or self.send_windows.contains_key(stream_id):
                 self.reset_streams.insert(stream_id, true)
+            if self.told_closed.len() >= SERVER_MAX_CONCURRENT_STREAMS:
+                self.told_closed = {}
+            self.told_closed.insert(stream_id, true)
             self.rapid_resets += 1
             if self.rapid_resets > MAX_RAPID_RESETS:
                 too_many = true
@@ -794,8 +921,7 @@ impl Server:
                 ids.push(stream_id)
         for stream_id in ids:
             if let inbox = self.inbox_for(stream_id):
-                if not try_deliver(inbox, reset_event(frames.ERROR_CANCEL)):
-                    inbox.close()
+                inbox.deliver(reset_event(frames.ERROR_CANCEL))
 
     # close every open stream's inbox so handlers blocked on recv() unblock, then
     # clear the table. called when the connection winds down.
@@ -809,7 +935,7 @@ impl Server:
                 # it stops rather than waiting for a WINDOW_UPDATE that will never come.
                 if self.credit.contains_key(stream_id):
                     self.credit[stream_id].close()
-            empty: Map[Int, Channel[StreamEvent]] := {}
+            empty: Map[Int, Inbox] := {}
             self.streams = empty
             empty_half: Map[Int, Bool] := {}
             self.half_closed_remote = empty_half
@@ -820,13 +946,6 @@ impl Server:
             empty_credit: Map[Int, Channel[Int]] := {}
             self.credit = empty_credit
             self.active = []
-
-# non-blocking inbox delivery that drops the event cleanly when the channel is
-# full or closed, preventing reader-task deadlocks without leaking the event.
-fn try_deliver(inbox: Channel[StreamEvent], ev: StreamEvent) -> Bool:
-    return select:
-        inbox.send(ev) => true
-        default => false
 
 # --- the streaming handler surface ---
 #
@@ -848,7 +967,7 @@ fn try_deliver(inbox: Channel[StreamEvent], ev: StreamEvent) -> Bool:
 pub struct ServerStream:
     server: Server
     pub id: Int
-    inbox: Channel[StreamEvent]
+    inbox: Inbox
     # the request head, parsed from the HEADERS block: path, query, headers — the
     # same HttpRequestBytes a buffered handler sees, with an empty body (the body
     # is read incrementally with recv_event()).
@@ -863,17 +982,21 @@ impl ServerStream:
     # the stream. once the request side has finished, every further call returns
     # an empty end-of-stream DATA event, so a loop that reads until `end` or a
     # reset never hangs on a finished request. a closed connection reads as a
-    # reset with CANCEL, so handlers treat the two the same way: stop.
+    # reset with CANCEL, so handlers treat the two the same way: stop. taking a
+    # chunk is what lets the client send more, so a handler that is behind holds
+    # the client back.
     pub fn recv_event() -> StreamEvent:
         if self.done:
             return data_event(bytes.empty(), true)
-        opt := self.inbox.recv()
+        opt := self.inbox.take()
         if opt == none:
             self.done = true
             return reset_event(frames.ERROR_CANCEL)
         event := opt.unwrap_or(reset_event(frames.ERROR_CANCEL))
         if event.is_reset() or event.end:
             self.done = true
+        elif event.is_data():
+            self.server.grant_body(self.id, self.inbox.settle(event.data.len()))
         return event
 
     # queue the response HEADERS. `end_stream` true is a headers-only response;
@@ -1255,29 +1378,14 @@ fn writer_loop(conn: ServerConn, outbound: Channel[Outbound], response_room: Cha
 
 # --- the handler task (one per stream) ---
 
-# assemble the request from the events the reader delivers: the first HEADERS
-# event carries the request headers, DATA events carry body chunks, and the
-# stream ends when an event has its end flag set. a RST_STREAM (reset event) or a
-# closed inbox abandons the request. a header block that arrives after the body
-# has begun is trailers, which the buffered path ignores.
-fn assemble_request(inbox: Channel[StreamEvent]) -> http.HttpRequestBytes!:
-    return assemble_request_with_limit(inbox, http.MAX_REQUEST_BODY, 0)!
-
-# the next event of a request whose head is in, or BODY_TIMEOUT when it does not
-# arrive by `due`, a time.mono_millis() timestamp. 0 is no total limit, and the
-# event then has CONNECTION_TIMEOUT_MS.
-fn next_body_event(inbox: Channel[StreamEvent], due: Int) -> StreamEvent?!:
-    if let ready = inbox.try_recv():
+# the next event of a request whose head is in. when it does not arrive by
+# `due`, a time.mono_millis() timestamp, the connection's watcher ends the wait
+# with an EXPIRED_RESET event. 0 is no total limit, and the event then has
+# CONNECTION_TIMEOUT_MS.
+fn next_body_event(inbox: Inbox, due: Int) -> StreamEvent?:
+    if let ready = inbox.try_take():
         return ready
-    wait := if due > 0: due - time.mono_millis() else: CONNECTION_TIMEOUT_MS
-    if wait <= 0:
-        fail BODY_TIMEOUT
-    picked := select:
-        received := inbox.recv() => (true, received)
-        timeout wait => (false, none)
-    if not picked.0:
-        fail BODY_TIMEOUT
-    return picked.1
+    return inbox.take_until(if due > 0: due else: time.mono_millis() + CONNECTION_TIMEOUT_MS)
 
 fn declared_content_length(fields: List[hpack.HeaderField]) -> Int:
     for field in fields:
@@ -1285,7 +1393,12 @@ fn declared_content_length(fields: List[hpack.HeaderField]) -> Int:
             return parse_nonneg_decimal(field.value)
     return -1
 
-fn assemble_request_with_limit(inbox: Channel[StreamEvent], max_body_bytes: Int, body_timeout_ms: Int) -> http.HttpRequestBytes!:
+# assemble the request from the events the reader delivers: the first HEADERS
+# event carries the request headers, DATA events carry body chunks, and the
+# stream ends when an event has its end flag set. a RST_STREAM (reset event) or a
+# closed inbox abandons the request. a header block that arrives after the body
+# has begun is trailers, which the buffered path ignores.
+fn assemble_request_with_limit(server: Server, stream_id: Int, inbox: Inbox, max_body_bytes: Int, body_timeout_ms: Int) -> http.HttpRequestBytes!:
     body := bytes.buffer()
     defer body.free()
     mut fields: List[hpack.HeaderField] := []
@@ -1294,11 +1407,24 @@ fn assemble_request_with_limit(inbox: Channel[StreamEvent], max_body_bytes: Int,
     mut received := 0
     limit := if max_body_bytes > 0: max_body_bytes else: http.MAX_REQUEST_BODY
     mut due := 0
+    # since when this server has held back the credit the client needs, or -1
+    mut held_from := -1
     while true:
-        opt := if got_headers: next_body_event(inbox, due)! else: inbox.recv()
+        opt := if got_headers: next_body_event(inbox, due) else: inbox.take()
         if opt == none:
             fail "http2: stream closed before the request completed"
         event := opt?
+        expired := event.error_code == EXPIRED_RESET
+        if held_from >= 0:
+            # the client could not send, so that time does not count as its own.
+            now := time.mono_millis()
+            if due > 0:
+                due += now - held_from
+            held_from = if server.is_body_waiting(stream_id): now else: -1
+            if expired:
+                continue
+        elif expired:
+            fail BODY_TIMEOUT
         if event.is_reset():
             fail "http2: stream reset by the client"
         if event.is_headers():
@@ -1313,7 +1439,7 @@ fn assemble_request_with_limit(inbox: Channel[StreamEvent], max_body_bytes: Int,
             if event.end:
                 if expected_cl >= 0 and received != expected_cl:
                     fail CONTENT_LENGTH_MISMATCH
-                return build_request(fields, body.bytes())!
+                return build_request(fields, body.take_bytes())!
         elif event.is_data():
             # cap the accumulated body so an endless DATA stream cannot exhaust
             # memory; the handler answers this with a stream reset.
@@ -1326,7 +1452,10 @@ fn assemble_request_with_limit(inbox: Channel[StreamEvent], max_body_bytes: Int,
             if event.end:
                 if expected_cl >= 0 and received != expected_cl:
                     fail CONTENT_LENGTH_MISMATCH
-                return build_request(fields, body.bytes())!
+                return build_request(fields, body.take_bytes())!
+            granted := server.grant_buffered_body(stream_id, inbox.settle(event.data.len()))
+            if not granted and held_from < 0:
+                held_from = time.mono_millis()
 
 # what a streamed response's producer writes through: a DATA frame per piece,
 # flow controlled like any body.
@@ -1382,7 +1511,7 @@ fn send_streamed_response(server: Server, stream_id: Int, req: http.HttpRequestB
 # own task so a slow or failing request never blocks the reader or another stream.
 # a streaming server hands the stream to the streaming handler instead of
 # buffering (handle_streaming_stream).
-fn handle_stream(server: Server, stream_id: Int, inbox: Channel[StreamEvent]):
+fn handle_stream(server: Server, stream_id: Int, inbox: Inbox):
     defer server.finish_handler(stream_id)
     # scope the json node pool to this one stream. a handler that parses the
     # request body allocates into per-task pool storage that nothing frees on
@@ -1394,7 +1523,7 @@ fn handle_stream(server: Server, stream_id: Int, inbox: Channel[StreamEvent]):
     if server.handlers.streaming:
         handle_streaming_stream(server, stream_id, inbox)
         return
-    result := assemble_request_with_limit(inbox, server.handlers.max_body_bytes, server.handlers.body_timeout_ms)
+    result := assemble_request_with_limit(server, stream_id, inbox, server.handlers.max_body_bytes, server.handlers.body_timeout_ms)
     if result.is_err:
         # a body that outgrew the size cap gets an explicit stream reset so the
         # client stops sending; a content-length mismatch gets PROTOCOL_ERROR; a
@@ -1465,8 +1594,8 @@ fn handle_stream(server: Server, stream_id: Int, inbox: Channel[StreamEvent]):
 # request may still be arriving. when it returns, the stream is forgotten —
 # whatever it did or did not send. a reset (or a dropped connection) before the
 # headers just drops the stream, mirroring the buffered path's assemble failure.
-fn handle_streaming_stream(server: Server, stream_id: Int, inbox: Channel[StreamEvent]):
-    opt := inbox.recv()
+fn handle_streaming_stream(server: Server, stream_id: Int, inbox: Inbox):
+    opt := inbox.take()
     if opt == none:
         server.forget(stream_id)
         return
@@ -1516,18 +1645,27 @@ fn handle_frame(server: Server, frame: frames.Frame) -> Bool!:
             fail "http2: DATA frame on stream 0"
         if server.is_idle_client_stream(df.stream_id):
             fail "http2: DATA frame on idle stream"
+        # the connection's credit goes back as the bytes arrive, so one stream
+        # that is behind never holds up the others. each stream's own credit is
+        # what limits the bytes kept for it.
+        replenish(server, frame.header.length)!
         if server.is_half_closed_remote(df.stream_id):
             if not server.reset_checked(df.stream_id, frames.ERROR_STREAM_CLOSED):
                 fail RAPID_RESET_ERROR
-            replenish(server, df.stream_id, frame.header.length, true)!
             return true
         inbox_opt := server.inbox_for(df.stream_id)
         if inbox_opt == none:
+            # what a client sent before our RST_STREAM reached it is no mistake
+            # of its own, and can be many small frames.
+            if server.was_told_closed(df.stream_id):
+                if not server.note_control_frame():
+                    fail CONTROL_FLOOD_ERROR
+                return true
             # Closed (finished/forgotten) or skipped client stream: RFC 9113
             # §5.1 requires STREAM_CLOSED. Charge empty_data_frames for empty
             # non-END_STREAM frames (never resetting empty_data_frames on a
-            # closed stream) and charge rapid_resets so repeated closed-stream
-            # DATA hits GOAWAY(ENHANCE_YOUR_CALM).
+            # closed stream) and charge rapid_resets so DATA on many closed
+            # streams hits GOAWAY(ENHANCE_YOUR_CALM).
             if df.data.len() == 0 and not df.end_stream:
                 mut empty_flood_closed := false
                 locked server.mu:
@@ -1538,7 +1676,6 @@ fn handle_frame(server: Server, frame: frames.Frame) -> Bool!:
                     fail CONTROL_FLOOD_ERROR
             if not server.reset_checked(df.stream_id, frames.ERROR_STREAM_CLOSED):
                 fail RAPID_RESET_ERROR
-            replenish(server, df.stream_id, frame.header.length, true)!
             return true
         # CVE-2019-9518: cap consecutive empty DATA frames without END_STREAM.
         mut empty_flood := false
@@ -1553,15 +1690,13 @@ fn handle_frame(server: Server, frame: frames.Frame) -> Bool!:
             fail CONTROL_FLOOD_ERROR
         if df.end_stream:
             server.mark_half_closed_remote(df.stream_id)
+        # the inbox takes all that the stream's window allows, so only a client
+        # that went past it is refused here. flow control counts the whole
+        # frame, padding included.
         inbox := inbox_opt.value()
-        if try_deliver(inbox, data_event(df.data, df.end_stream)):
-            replenish(server, df.stream_id, frame.header.length, df.end_stream)!
-        else:
-            # never block the single reader task on a stalled stream inbox
-            # (which would deadlock WINDOW_UPDATE reads for streaming handlers).
-            if not server.reset_checked(df.stream_id, frames.ERROR_ENHANCE_YOUR_CALM):
+        if not inbox.deliver(data_event(df.data, df.end_stream), frame.header.length - df.data.len()):
+            if not server.reset_checked(df.stream_id, frames.ERROR_FLOW_CONTROL_ERROR):
                 fail RAPID_RESET_ERROR
-            replenish(server, df.stream_id, frame.header.length, true)!
         return true
     if t == frames.FRAME_SETTINGS:
         sf := frames.parse_settings(frame)!
@@ -1614,8 +1749,7 @@ fn handle_frame(server: Server, frame: frames.Frame) -> Bool!:
         # unblocks immediately instead of wedging forever.
         server.close_send_credit(rs.stream_id)
         if let inbox = server.inbox_for(rs.stream_id):
-            if not try_deliver(inbox, reset_event(rs.error_code)):
-                server.forget(rs.stream_id)
+            inbox.deliver(reset_event(rs.error_code))
         return true
     if t == frames.FRAME_GOAWAY:
         # the client is winding the connection down; stop reading.
@@ -1904,9 +2038,7 @@ fn open_stream(server: Server, hf: frames.HeadersFrame, fields: List[hpack.Heade
             return true
         server.mark_half_closed_remote(stream_id)
         if let inbox = server.inbox_for(stream_id):
-            if not try_deliver(inbox, headers_event(fields, hf.end_stream)):
-                if not server.reset_checked(stream_id, frames.ERROR_ENHANCE_YOUR_CALM):
-                    fail RAPID_RESET_ERROR
+            inbox.deliver(headers_event(fields, true))
         return true
     # client-initiated streams are odd (RFC 9113 §5.1.1); reject anything else.
     if stream_id % 2 == 0:
@@ -1929,31 +2061,27 @@ fn open_stream(server: Server, hf: frames.HeadersFrame, fields: List[hpack.Heade
         if not server.reset_checked(stream_id, frames.ERROR_REFUSED_STREAM):
             fail RAPID_RESET_ERROR
         return true
-    inbox := Channel[StreamEvent](STREAM_INBOX_CAP)
+    inbox := new_inbox(STREAM_INBOX_CAP)
     server.register(stream_id, inbox, hf.end_stream)
     server.start_handler()
     # spawn the handler before delivering the first event: the inbox is buffered,
-    # so try_send succeeds immediately without blocking the reader.
+    # so the reader does not wait for it.
     spawn handle_stream(server, stream_id, inbox)
-    if let registered = server.inbox_for(stream_id):
-        try_deliver(registered, headers_event(fields, hf.end_stream))
+    inbox.deliver(headers_event(fields, hf.end_stream))
     return true
 
-# grant flow-control credit for consumed body bytes: at the connection level
-# always, and at the stream level while the stream stays open. mirrors the
-# client's replenish, routed through the writer so the socket stays single-owner.
-fn replenish(server: Server, stream_id: Int, amount: Int, end_stream: Bool) -> Bool!:
-    if amount <= 0:
-        return true
-    conn_update := frames.window_update_frame(0, amount)
-    if not conn_update.is_err:
-        if not server.enqueue_frame(conn_update.ok):
-            fail CONTROL_FLOOD_ERROR
-    if not end_stream:
-        stream_update := frames.window_update_frame(stream_id, amount)
-        if not stream_update.is_err:
-            if not server.enqueue_frame(stream_update.ok):
-                fail CONTROL_FLOOD_ERROR
+# give the client back the connection's credit for `amount` bytes of DATA, once
+# enough is owed to be worth a frame. mirrors the client's replenish, routed
+# through the writer so the socket stays single-owner.
+fn replenish(server: Server, amount: Int) -> Bool!:
+    mut due := 0
+    locked server.mu:
+        server.conn_owed += amount
+        if server.conn_owed >= REPLENISH_THRESHOLD:
+            due = server.conn_owed
+            server.conn_owed = 0
+    if due > 0 and not server.enqueue_frame(frames.window_update_frame(0, due)!):
+        fail CONTROL_FLOOD_ERROR
     return true
 
 # the reader loop: read frames and dispatch until the client goes away, the
@@ -2093,8 +2221,8 @@ fn send_ping(server: Server):
         _sent := server.enqueue_frame(frame.ok)
 
 # watch this connection for its whole life: close it when it has been idle for
-# too long or its client has gone away, and wind it down when a graceful
-# shutdown starts.
+# too long or its client has gone away, end the wait for a request body that is
+# overdue, and wind it down when a graceful shutdown starts.
 #
 # the reader cannot do the first part. it is parked on the socket, and a time
 # limit on that read cannot tell an idle client from one waiting for a response.
@@ -2117,7 +2245,9 @@ fn watch_connection(server: Server):
     while not shutdown.wait_requested(shutdown.WAKE_SLICE_MS):
         if server.closed.load() != 0:
             return
-        verdict := server.check_quiet(time.mono_millis())
+        now := time.mono_millis()
+        server.expire_bodies(now)
+        verdict := server.check_quiet(now)
         if verdict == QUIET_PING:
             send_ping(server)
         elif verdict == QUIET_GONE:
@@ -2153,7 +2283,7 @@ fn run_connection(conn: ServerConn, handlers: Handlers) -> Bool!:
     peer_max_frame := AtomicInt(frames.DEFAULT_MAX_FRAME_SIZE)
     writing := AtomicInt(0)
     writer := spawn writer_loop(conn, outbound, response_room, closed, peer_max_frame, writing, handlers.write_timeout_ms)
-    streams: Map[Int, Channel[StreamEvent]] := {}
+    streams: Map[Int, Inbox] := {}
     ids: List[Int] := []
     half_closed_remote: Map[Int, Bool] := {}
     reset_streams: Map[Int, Bool] := {}
@@ -2162,7 +2292,7 @@ fn run_connection(conn: ServerConn, handlers: Handlers) -> Bool!:
     # the send side starts at http/2's defaults; the client's SETTINGS (its first
     # frame) revises the initial window and max frame size before any stream opens.
     now := time.mono_millis()
-    server := Server(conn, handlers, outbound, response_room, closed, peer_max_frame, writing, streams, ids, 0, 0, new_control_meter(), 0, 0, half_closed_remote, reset_streams, DEFAULT_INITIAL_WINDOW, frames.DEFAULT_MAX_FRAME_SIZE, DEFAULT_INITIAL_WINDOW, UPDATE_ALLOWANCE, send_windows, credit, now, now, false, false)
+    server := Server(conn, handlers, outbound, response_room, closed, peer_max_frame, writing, streams, ids, 0, 0, new_control_meter(), 0, 0, half_closed_remote, reset_streams, {}, DEFAULT_INITIAL_WINDOW, frames.DEFAULT_MAX_FRAME_SIZE, DEFAULT_INITIAL_WINDOW, UPDATE_ALLOWANCE, 0, new_body_budget(), send_windows, credit, now, now, false, false)
     # the watcher runs for this connection's whole life and stops when the
     # connection does, so it is spawned rather than awaited.
     spawn watch_connection(server)
@@ -2383,13 +2513,13 @@ fn streaming_test_server(conn: ServerConn, handler: fn(ServerStream) -> Int) -> 
     return test_server_with(conn, streaming_handlers(handler))
 
 fn test_server_with(conn: ServerConn, handlers: Handlers) -> Server:
-    streams: Map[Int, Channel[StreamEvent]] := {}
+    streams: Map[Int, Inbox] := {}
     ids: List[Int] := []
     half_closed_remote: Map[Int, Bool] := {}
     reset_streams: Map[Int, Bool] := {}
     send_windows: Map[Int, Int] := {}
     credit: Map[Int, Channel[Int]] := {}
-    return Server(conn, handlers, Channel[Outbound](OUTBOUND_CAP), Channel[Int](OUTBOUND_RESPONSE_CAP), AtomicInt(0), AtomicInt(frames.DEFAULT_MAX_FRAME_SIZE), AtomicInt(0), streams, ids, 0, 0, new_control_meter(), 0, 0, half_closed_remote, reset_streams, DEFAULT_INITIAL_WINDOW, frames.DEFAULT_MAX_FRAME_SIZE, DEFAULT_INITIAL_WINDOW, UPDATE_ALLOWANCE, send_windows, credit, time.mono_millis(), time.mono_millis(), false, false)
+    return Server(conn, handlers, Channel[Outbound](OUTBOUND_CAP), Channel[Int](OUTBOUND_RESPONSE_CAP), AtomicInt(0), AtomicInt(frames.DEFAULT_MAX_FRAME_SIZE), AtomicInt(0), streams, ids, 0, 0, new_control_meter(), 0, 0, half_closed_remote, reset_streams, {}, DEFAULT_INITIAL_WINDOW, frames.DEFAULT_MAX_FRAME_SIZE, DEFAULT_INITIAL_WINDOW, UPDATE_ALLOWANCE, 0, new_body_budget(), send_windows, credit, time.mono_millis(), time.mono_millis(), false, false)
 
 # the ":status" of a decoded response header list, or 0 when absent.
 fn find_status(fields: List[hpack.HeaderField]) -> Int:
@@ -2600,15 +2730,13 @@ test "read_header_block refuses a header block past the byte cap":
     result := conn.read_header_block(hf)
     assert(result.is_err)
 
-test "assemble_request rejects a request body larger than the limit":
-    # a single DATA event just past http.MAX_REQUEST_BODY: the accumulation cap must
-    # trip before the body is fully buffered.
-    mut block := bytes.from_string_utf8("0123456789abcdef")
-    while block.len() <= http.MAX_REQUEST_BODY:
-        block = bytes.concat(block, block)
-    inbox := Channel[StreamEvent](2)
-    inbox.send(data_event(block, false))
-    result := assemble_request(inbox)
+test "assemble_request_with_limit rejects a request body larger than the limit":
+    server := test_server(server_conn_from_bytes(bytes.empty()))
+    inbox := new_inbox(4)
+    inbox.deliver(headers_event([hpack.header_field(":method", "POST"), hpack.header_field(":path", "/")], false))
+    inbox.deliver(data_event(bytes.from_string_utf8("x".repeat(1000)), false))
+    inbox.deliver(data_event(bytes.from_string_utf8("x"), false))
+    result := assemble_request_with_limit(server, 1, inbox, 1000, 0)
     assert(result.is_err)
     assert_eq(result.err, BODY_TOO_LARGE)
 
@@ -2733,15 +2861,15 @@ test "a client SETTINGS_INITIAL_WINDOW_SIZE resizes the server's open send windo
 
 # a ServerStream over an offline test server: stream id 1, the given inbox, a
 # minimal POST head, and the body not yet finished.
-fn test_stream(server: Server, inbox: Channel[StreamEvent]) -> ServerStream!:
+fn test_stream(server: Server, inbox: Inbox) -> ServerStream!:
     fields := [hpack.header_field(":method", "POST"), hpack.header_field(":path", "/s")]
     return ServerStream(server, 1, inbox, build_request(fields, bytes.empty())!, false)
 
 test "a streaming ServerStream reads body chunks then reports a sticky end":
     server := test_server(server_conn_from_bytes(bytes.empty()))
-    inbox := Channel[StreamEvent](4)
-    inbox.send(data_event(bytes.from_string_utf8("hi"), false))
-    inbox.send(data_event(bytes.empty(), true))
+    inbox := new_inbox(4)
+    inbox.deliver(data_event(bytes.from_string_utf8("hi"), false))
+    inbox.deliver(data_event(bytes.empty(), true))
     stream := test_stream(server, inbox)!
     first := stream.recv_event()
     assert(first.is_data())
@@ -2756,14 +2884,14 @@ test "a streaming ServerStream reads body chunks then reports a sticky end":
 
 test "a streaming ServerStream reads a reset and a closed inbox as resets":
     server := test_server(server_conn_from_bytes(bytes.empty()))
-    inbox := Channel[StreamEvent](2)
-    inbox.send(reset_event(frames.ERROR_STREAM_CLOSED))
+    inbox := new_inbox(2)
+    inbox.deliver(reset_event(frames.ERROR_STREAM_CLOSED))
     stream := test_stream(server, inbox)!
     ev := stream.recv_event()
     assert(ev.is_reset())
     assert_eq(ev.error_code, frames.ERROR_STREAM_CLOSED)
     # a closed inbox (the connection went away) reads as a CANCEL reset.
-    closed_inbox := Channel[StreamEvent](2)
+    closed_inbox := new_inbox(2)
     closed_inbox.close()
     other := test_stream(server, closed_inbox)!
     ev2 := other.recv_event()
@@ -2773,7 +2901,7 @@ test "a streaming ServerStream reads a reset and a closed inbox as resets":
 test "a streaming ServerStream sends headers, data, and trailers in order":
     server := test_server(server_conn_from_bytes(bytes.empty()))
     arm_send_stream(server, 1, 100, 100, 100)
-    inbox := Channel[StreamEvent](2)
+    inbox := new_inbox(2)
     stream := test_stream(server, inbox)!
     stream.send_headers([hpack.header_field(":status", "200")], false)
     stream.send_data(bytes.from_string_utf8("payload"), false)
@@ -2814,11 +2942,11 @@ fn echo_stream_handler(stream: ServerStream) -> Int:
 
 test "handle_streaming_stream parses the head and drives the streaming handler":
     server := streaming_test_server(server_conn_from_bytes(bytes.empty()), echo_stream_handler)
-    inbox := Channel[StreamEvent](8)
+    inbox := new_inbox(8)
     server.register(1, inbox)
     fields := [hpack.header_field(":method", "POST"), hpack.header_field(":path", "/echo")]
-    inbox.send(headers_event(fields, false))
-    inbox.send(data_event(bytes.from_string_utf8("ping"), true))
+    inbox.deliver(headers_event(fields, false))
+    inbox.deliver(data_event(bytes.from_string_utf8("ping"), true))
     handle_streaming_stream(server, 1, inbox)
     # the handler's output, in order: HEADERS, the echoed DATA, the trailers.
     hopt := server.outbound.try_recv()
@@ -2979,7 +3107,7 @@ test "http2 server rejects stream-0 DATA, non-monotonic stream ids, rapid resets
 
     # 3. Rapid Reset flood trips RAPID_RESET_ERROR -> GOAWAY(ENHANCE_YOUR_CALM).
     s3 := test_server(server_conn_from_bytes(bytes.empty()))
-    s3.register(1, Channel[StreamEvent](4))
+    s3.register(1, new_inbox(4))
     mut r := 0
     mut tripped := false
     while r <= MAX_RAPID_RESETS + 2:
@@ -2991,12 +3119,16 @@ test "http2 server rejects stream-0 DATA, non-monotonic stream ids, rapid resets
         r += 1
     assert(tripped)
 
-    # 4. Full stream inbox resets the stalled stream instead of blocking handle_frame.
+    # 4. a client that sends past a stream's window has that stream reset, and
+    #    handle_frame never waits for a handler that is behind.
     s4 := test_server(server_conn_from_bytes(bytes.empty()))
-    tiny := Channel[StreamEvent](1)
-    s4.register(1, tiny)
-    tiny.try_send(data_event(bytes.from_string_utf8("fill"), false))
-    handle_frame(s4, frames.data_frame(1, bytes.from_string_utf8("overflow"), false))!
+    s4.register(1, new_inbox(1))
+    chunk := bytes.from_string_utf8("x".repeat(MIN_MAX_FRAME_SIZE - 1))
+    for _ in 0..4:
+        handle_frame(s4, frames.data_frame(1, chunk, false))!
+    handle_frame(s4, frames.data_frame(1, bytes.from_string_utf8("abc"), false))!
+    assert_eq(s4.active_count(), 1)
+    handle_frame(s4, frames.data_frame(1, bytes.from_string_utf8("d"), false))!
     assert_eq(s4.active_count(), 0)
 
 test "http2 request validation enforces :scheme, host/:authority agreement, forbidden headers, and trailer END_STREAM":
@@ -3023,7 +3155,7 @@ test "http2 request validation enforces :scheme, host/:authority agreement, forb
     assert(header_fields_are_clean([hpack.header_field(":method", "GET"), hpack.header_field(":path", "/"), hpack.header_field(":scheme", "https"), hpack.header_field("te", "trailers")]))
     # trailers without END_STREAM are reset with PROTOCOL_ERROR
     s := test_server(server_conn_from_bytes(bytes.empty()))
-    inbox := Channel[StreamEvent](4)
+    inbox := new_inbox(4)
     s.register(1, inbox)
     trailer_hf := frames.parse_headers(frames.headers_frame(1, encode_block([hpack.header_field("x-tail", "1")]), false, true))!
     open_stream(s, trailer_hf, [hpack.header_field("x-tail", "1")])!
@@ -3068,7 +3200,7 @@ test "send_headers_bounded splits large response headers into HEADERS and CONTIN
 
 test "RST_STREAM closes send-credit channel to unblock active response senders":
     server := test_server(server_conn_from_bytes(bytes.empty()))
-    inbox := Channel[StreamEvent](4)
+    inbox := new_inbox(4)
     server.register(1, inbox)
     rst := frames.rst_stream_frame(1, frames.ERROR_CANCEL)!
     assert(handle_frame(server, rst)!)
@@ -3104,7 +3236,7 @@ test "http2 server defends against control floods, empty DATA floods, and MadeYo
 
     # 2. Consecutive empty non-END_STREAM DATA frames trip CONTROL_FLOOD_ERROR
     s2 := test_server(server_conn_from_bytes(bytes.empty()))
-    inbox2 := Channel[StreamEvent](16)
+    inbox2 := new_inbox(16)
     s2.register(1, inbox2)
     mut empty_tripped := false
     mut j := 0
@@ -3125,7 +3257,7 @@ test "http2 server defends against control floods, empty DATA floods, and MadeYo
     mut k := 0
     while k <= MAX_RAPID_RESETS + 2:
         sid := k * 2 + 1
-        inb := Channel[StreamEvent](4)
+        inb := new_inbox(4)
         s3.register(sid, inb, true)
         s3.start_handler()
         # DATA on a half-closed (remote) stream triggers server-initiated reset
@@ -3154,26 +3286,27 @@ test "http2 enforces content-length agreement and suppresses body on HEAD/204/30
     assert(header_fields_are_clean([hpack.header_field(":method", "POST"), hpack.header_field(":path", "/"), hpack.header_field(":scheme", "https"), hpack.header_field("content-length", "5"), hpack.header_field("content-length", "5")]))
 
     # Body shorter or longer than declared content-length fails CONTENT_LENGTH_MISMATCH
-    short_in := Channel[StreamEvent](4)
-    short_in.send(headers_event([hpack.header_field(":method", "POST"), hpack.header_field(":path", "/"), hpack.header_field(":scheme", "https"), hpack.header_field("content-length", "5")], false))
-    short_in.send(data_event(bytes.from_string_utf8("hi"), true))
-    short_res := assemble_request_with_limit(short_in, 1024, 0)
+    s_len := test_server(server_conn_from_bytes(bytes.empty()))
+    short_in := new_inbox(4)
+    short_in.deliver(headers_event([hpack.header_field(":method", "POST"), hpack.header_field(":path", "/"), hpack.header_field(":scheme", "https"), hpack.header_field("content-length", "5")], false))
+    short_in.deliver(data_event(bytes.from_string_utf8("hi"), true))
+    short_res := assemble_request_with_limit(s_len, 1, short_in, 1024, 0)
     assert(short_res.is_err)
     assert_eq(short_res.err, CONTENT_LENGTH_MISMATCH)
 
-    long_in := Channel[StreamEvent](4)
-    long_in.send(headers_event([hpack.header_field(":method", "POST"), hpack.header_field(":path", "/"), hpack.header_field(":scheme", "https"), hpack.header_field("content-length", "2")], false))
-    long_in.send(data_event(bytes.from_string_utf8("hello"), true))
-    long_res := assemble_request_with_limit(long_in, 1024, 0)
+    long_in := new_inbox(4)
+    long_in.deliver(headers_event([hpack.header_field(":method", "POST"), hpack.header_field(":path", "/"), hpack.header_field(":scheme", "https"), hpack.header_field("content-length", "2")], false))
+    long_in.deliver(data_event(bytes.from_string_utf8("hello"), true))
+    long_res := assemble_request_with_limit(s_len, 1, long_in, 1024, 0)
     assert(long_res.is_err)
     assert_eq(long_res.err, CONTENT_LENGTH_MISMATCH)
 
     # HEAD request suppresses response body and sets END_STREAM on HEADERS
     s_head := test_server(server_conn_from_bytes(bytes.empty()))
-    head_in := Channel[StreamEvent](4)
+    head_in := new_inbox(4)
     s_head.register(1, head_in, true)
     s_head.start_handler()
-    head_in.send(headers_event([hpack.header_field(":method", "HEAD"), hpack.header_field(":path", "/"), hpack.header_field(":scheme", "https"), hpack.header_field(":authority", "example.com")], true))
+    head_in.deliver(headers_event([hpack.header_field(":method", "HEAD"), hpack.header_field(":path", "/"), hpack.header_field(":scheme", "https"), hpack.header_field(":authority", "example.com")], true))
     handle_stream(s_head, 1, head_in)
     out_hdr := s_head.outbound.try_recv()
     assert(out_hdr != none)
@@ -3218,7 +3351,7 @@ test "http2 server rejects closed/skipped stream DATA, meters WINDOW_UPDATE(0), 
     # 1. Closed/skipped stream DATA emits RST_STREAM(STREAM_CLOSED), never resets empty_data_frames,
     #    and trips RAPID_RESET_ERROR under flood.
     s1 := test_server(server_conn_from_bytes(bytes.empty()))
-    open_in := Channel[StreamEvent](STREAM_INBOX_CAP)
+    open_in := new_inbox(STREAM_INBOX_CAP)
     s1.register(101, open_in, false)
     # Build up empty_data_frames on open stream 101, then send closed-stream 1 DATA(END_STREAM=true)
     for _ in 0..MAX_EMPTY_DATA_FRAMES:
@@ -3235,17 +3368,30 @@ test "http2 server rejects closed/skipped stream DATA, meters WINDOW_UPDATE(0), 
     assert(empty_res.is_err)
     assert_eq(empty_res.err, CONTROL_FLOOD_ERROR)
 
-    # Flood of DATA on skipped/closed stream 3 trips RAPID_RESET_ERROR
+    # DATA on ever more closed streams trips RAPID_RESET_ERROR. on one closed
+    # stream it is what was in flight, until the rate limit says otherwise.
     s2 := test_server(server_conn_from_bytes(bytes.empty()))
-    s2.register(101, Channel[StreamEvent](4), true)
+    s2.register(2001, new_inbox(4), true)
+    late := bytes.from_string_utf8("x")
+    for _ in 0..1000:
+        handle_frame(s2, frames.data_frame(3, late, false))!
+    assert_eq(s2.outbound.len(), 1)
     mut closed_flood_tripped := false
-    for _ in 0..(MAX_RAPID_RESETS + 5):
-        mut drained := 0
-        while s2.outbound.try_recv() != none:
-            drained += 1
-        r := handle_frame(s2, frames.data_frame(3, bytes.from_string_utf8("x"), false))
+    for n in 0..(MAX_RAPID_RESETS + 5):
+        s2.outbound.try_recv()
+        r := handle_frame(s2, frames.data_frame(n * 2 + 5, late, false))
         if r.is_err:
             assert_eq(r.err, RAPID_RESET_ERROR)
+            closed_flood_tripped = true
+            break
+    assert(closed_flood_tripped)
+    s2b := test_server(server_conn_from_bytes(bytes.empty()))
+    s2b.register(101, new_inbox(4), true)
+    closed_flood_tripped = false
+    for _ in 0..(MAX_CONTROL_RATE + 5):
+        r := handle_frame(s2b, frames.data_frame(3, late, false))
+        if r.is_err:
+            assert_eq(r.err, CONTROL_FLOOD_ERROR)
             closed_flood_tripped = true
             break
     assert(closed_flood_tripped)
@@ -3262,7 +3408,7 @@ test "http2 server rejects closed/skipped stream DATA, meters WINDOW_UPDATE(0), 
     assert(wu_tripped)
 
     s4 := test_server(server_conn_from_bytes(bytes.empty()))
-    s4.register(1, Channel[StreamEvent](4), true)
+    s4.register(1, new_inbox(4), true)
     for _ in 0..(UPDATE_ALLOWANCE + 20):
         # Simulate sending 16 KiB of DATA and receiving matching WINDOW_UPDATEs
         assert_eq(s4.reserve_send(1, MIN_MAX_FRAME_SIZE), MIN_MAX_FRAME_SIZE)
@@ -3272,7 +3418,7 @@ test "http2 server rejects closed/skipped stream DATA, meters WINDOW_UPDATE(0), 
     # 3. NET-H3: When send_stream_data aborts (body_ok == false) after sending HEADERS(end_stream=false),
     #    handle_stream emits RST_STREAM(CANCEL) and does NOT credit the reset counter.
     s5 := test_server(server_conn_from_bytes(bytes.empty()))
-    s5_in := Channel[StreamEvent](4)
+    s5_in := new_inbox(4)
     s5.register(1, s5_in, true)
     s5.start_handler()
     locked s5.mu:
@@ -3281,7 +3427,7 @@ test "http2 server rejects closed/skipped stream DATA, meters WINDOW_UPDATE(0), 
         # simulating send_stream_data timing out on a stalled client window.
         s5.send_windows.insert(1, 0)
         s5.close_send_credit_locked(1)
-    s5_in.send(headers_event([hpack.header_field(":method", "GET"), hpack.header_field(":path", "/"), hpack.header_field(":scheme", "https"), hpack.header_field(":authority", "example.com")], true))
+    s5_in.deliver(headers_event([hpack.header_field(":method", "GET"), hpack.header_field(":path", "/"), hpack.header_field(":scheme", "https"), hpack.header_field(":authority", "example.com")], true))
     handle_stream(s5, 1, s5_in)
     # First outbound item is HEADERS(end_stream=false), second must be RST_STREAM(1, CANCEL)
     first_out := s5.outbound.try_recv()
@@ -3311,7 +3457,7 @@ test "the idle timeout counts only while no stream is open":
         start = s.last_read_ms
     assert_eq(s.check_quiet(start + 99), QUIET_OK)
     # an open stream keeps the connection, however long past the idle timeout
-    s.register(1, Channel[StreamEvent](4), true)
+    s.register(1, new_inbox(4), true)
     s.start_handler()
     assert_eq(s.check_quiet(start + 499), QUIET_OK)
     # the wait starts over when the last stream ends
@@ -3326,7 +3472,7 @@ test "the idle timeout counts only while no stream is open":
 
 test "a silent client with a stream open is asked with a PING before it is dropped":
     s := timed_test_server(100, 1000, 0)
-    s.register(1, Channel[StreamEvent](4), true)
+    s.register(1, new_inbox(4), true)
     mut start := 0
     locked s.mu:
         start = s.last_read_ms
@@ -3348,7 +3494,7 @@ test "a silent client with a stream open is asked with a PING before it is dropp
 
 test "answering the server's PINGs never counts as a flood":
     s := timed_test_server(100, 1000, 0)
-    s.register(1, Channel[StreamEvent](4), true)
+    s.register(1, new_inbox(4), true)
     ack := frames.ping_ack_frame(bytes.from_string_utf8("pithping"))!
     for _ in 0..500:
         mut start := 0
@@ -3382,12 +3528,15 @@ test "a stream that arrives as an idle connection closes is refused":
 
 test "a request body that stops arriving is answered with 408":
     s := timed_test_server(1000, 1000, 30)
-    inbox := Channel[StreamEvent](4)
+    inbox := new_inbox(4)
     s.register(1, inbox)
     s.start_handler()
-    inbox.send(headers_event([hpack.header_field(":method", "POST"), hpack.header_field(":path", "/upload")], false))
-    inbox.send(data_event(bytes.from_string_utf8("half"), false))
+    inbox.deliver(headers_event([hpack.header_field(":method", "POST"), hpack.header_field(":path", "/upload")], false))
+    inbox.deliver(data_event(bytes.from_string_utf8("half"), false))
+    watcher := spawn watch_connection(s)
     handle_stream(s, 1, inbox)
+    s.shutdown_streams()
+    await watcher
     head := s.outbound.try_recv()
     assert(head != none)
     assert_eq(find_status(head.value().fields), 408)
@@ -3437,7 +3586,7 @@ test "a client that never answers a PING is dropped, and one that does is kept":
 test "a download of any length survives a client that returns credit in small updates":
     # Go returns credit 4 KB at a time, for the stream and for the connection.
     s := test_server(server_conn_from_bytes(bytes.empty()))
-    s.register(1, Channel[StreamEvent](4), true)
+    s.register(1, new_inbox(4), true)
     for _ in 0..2000:
         assert_eq(s.reserve_send(1, 1000000), MIN_MAX_FRAME_SIZE)
         for _ in 0..4:
@@ -3450,7 +3599,7 @@ test "a download of any length survives a client that returns credit in small up
 
 test "a client that opens its window one byte at a time is cut off":
     s := test_server(server_conn_from_bytes(bytes.empty()))
-    s.register(1, Channel[StreamEvent](4), true)
+    s.register(1, new_inbox(4), true)
     locked s.mu:
         s.send_windows.insert(1, 0)
     mut sent := 0
@@ -3473,7 +3622,7 @@ test "keepalive PINGs that are answered never add up to a flood":
 
 test "queued response data leaves room for the reader's control frames":
     s := test_server(server_conn_from_bytes(bytes.empty()))
-    s.register(1, Channel[StreamEvent](4), true)
+    s.register(1, new_inbox(4), true)
     window := 8 * 1048576
     apply_peer_settings(s, [frames.setting(SETTINGS_INITIAL_WINDOW_SIZE, window)])!
     grant_send_credit(s, 0, window)!
@@ -3499,3 +3648,125 @@ test "queued response data leaves room for the reader's control frames":
     s.response_room.close()
     s.outbound.close()
     assert(await sender < window)
+
+# the fields of a POST to "/upload"
+fn upload_fields() -> List[hpack.HeaderField]:
+    return [hpack.header_field(":method", "POST"), hpack.header_field(":scheme", "https"), hpack.header_field(":path", "/upload"), hpack.header_field(":authority", "example.com")]
+
+# the WINDOW_UPDATE frames in the outbound queue, which this empties
+fn queued_updates(server: Server) -> List[frames.WindowUpdateFrame]!:
+    mut out: List[frames.WindowUpdateFrame] := []
+    while let item = server.outbound.try_recv():
+        frame := frames.read_frame(binary.reader(item.raw), frames.MAX_ALLOWED_FRAME_SIZE)!
+        if frame.header.frame_type == frames.FRAME_WINDOW_UPDATE:
+            out.push(frames.parse_window_update(frame)!)
+    return out
+
+test "a burst of small DATA frames waits for a handler that is behind":
+    s := test_server(server_conn_from_bytes(bytes.empty()))
+    inbox := new_inbox(STREAM_INBOX_CAP)
+    s.register(1, inbox)
+    inbox.deliver(headers_event(upload_fields(), false))
+    want := bytes.buffer()
+    for i in 0..10000:
+        piece := bytes.from_string_utf8("<{i % 10}>")
+        want.write(piece)!
+        handle_frame(s, frames.data_frame(1, piece, i == 9999))!
+    assert_eq(s.active_count(), 1)
+    got := assemble_request_with_limit(s, 1, inbox, 100000, 0)!
+    assert(got.body == want.take_bytes())
+
+test "a stream's credit goes back when its handler takes the bytes":
+    s := test_server(server_conn_from_bytes(bytes.empty()))
+    inbox := new_inbox(STREAM_INBOX_CAP)
+    s.register(1, inbox)
+    chunk := bytes.from_string_utf8("x".repeat(MIN_MAX_FRAME_SIZE))
+    for _ in 0..3:
+        handle_frame(s, frames.data_frame(1, chunk, false))!
+    # the connection's credit is back at once, for the other streams
+    before := queued_updates(s)!
+    assert_eq(before.len(), 3)
+    for update in before:
+        assert_eq(update.stream_id, 0)
+    stream := test_stream(s, inbox)!
+    assert_eq(stream.recv_event().data.len(), MIN_MAX_FRAME_SIZE)
+    after := queued_updates(s)!
+    assert_eq(after.len(), 1)
+    assert_eq(after[0].stream_id, 1)
+    assert_eq(after[0].increment, MIN_MAX_FRAME_SIZE)
+
+test "a body budget lets one upload finish and holds the others back":
+    budget := new_body_budget()
+    # two streams fill the budget
+    half := BODY_BUDGET / 2
+    assert(budget.ask(1, half))
+    assert(budget.ask(3, half))
+    # the first to need more may go past it, and only that one
+    assert(budget.ask(5, 1000))
+    assert(not budget.ask(1, 1000))
+    assert(not budget.ask(7, 2000))
+    assert(budget.ask(5, 1000))
+    assert(budget.is_waiting(1))
+    assert(not budget.is_waiting(5))
+    # stream 5 finishes. nothing else has, so the next in line takes its place
+    granted := budget.release(5)
+    assert_eq(granted.len(), 1)
+    assert_eq(granted[0].stream_id, 1)
+    assert_eq(granted[0].amount, 1000)
+    assert(budget.ask(1, 1000))
+    assert(budget.is_waiting(7))
+    # half the budget comes back, and there is room for everyone
+    after := budget.release(3)
+    assert_eq(after.len(), 1)
+    assert_eq(after[0].stream_id, 7)
+    assert(budget.ask(9, 1000))
+    # a stream that ends while it waits is granted nothing
+    assert(budget.ask(11, half - 10000))
+    assert(not budget.ask(13, 10000))
+    assert_eq(budget.release(13).len(), 0)
+    for id in [1, 7, 9, 11]:
+        assert_eq(budget.release(id).len(), 0)
+    assert_eq(budget.held, 0)
+    assert_eq(budget.by_stream.len(), 0)
+
+test "an upload that the budget holds back goes on when another request ends":
+    s := test_server(server_conn_from_bytes(bytes.empty()))
+    s.register(1, new_inbox(STREAM_INBOX_CAP))
+    s.register(3, new_inbox(STREAM_INBOX_CAP))
+    s.grant_buffered_body(1, BODY_BUDGET + 1)
+    assert_eq(queued_updates(s)!.len(), 1)
+    s.grant_buffered_body(3, 20000)
+    assert_eq(queued_updates(s)!.len(), 0)
+    assert(s.is_body_waiting(3))
+    s.finish_handler(1)
+    granted := queued_updates(s)!
+    assert_eq(granted.len(), 1)
+    assert_eq(granted[0].stream_id, 3)
+    assert_eq(granted[0].increment, 20000)
+    assert(not s.is_body_waiting(3))
+
+test "the time a client is held back does not count against its upload":
+    s := timed_test_server(60000, 60000, 300)
+    s.register(1, new_inbox(STREAM_INBOX_CAP))
+    s.register(3, new_inbox(STREAM_INBOX_CAP))
+    s.start_handler()
+    # another request holds the whole budget, so this one gets no credit
+    s.grant_buffered_body(1, BODY_BUDGET + 1)
+    inbox := s.inbox_for(3).value()
+    inbox.deliver(headers_event(upload_fields(), false))
+    inbox.deliver(data_event(bytes.from_string_utf8("x".repeat(20000)), false))
+    watcher := spawn watch_connection(s)
+    upload := spawn handle_stream(s, 3, inbox)
+    time.delay(700)
+    assert(s.is_body_waiting(3))
+    s.finish_handler(1)
+    assert(not s.is_body_waiting(3))
+    inbox.deliver(data_event(bytes.from_string_utf8("y"), true))
+    await upload
+    mut status := 0
+    while let item = s.outbound.try_recv():
+        if item.kind == OUT_RESPONSE:
+            status = find_status(item.fields)
+    assert_eq(status, 200)
+    s.shutdown_streams()
+    await watcher

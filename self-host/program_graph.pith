@@ -41,10 +41,12 @@ pub struct ProgramFns:
     pub implicit: Map[Int, List[Int]]
     pub implicit_nodes: Map[Int, Bool]
     pub iface_decl_methods: Map[Int, Bool]
+    pub live: Map[Int, Bool]
+    pub pruned: Bool
 
 ## build the whole-program function, method, and import index once for `roots`.
 pub fn build_program_fns(roots: List[Int]) -> ProgramFns:
-    fns := ProgramFns(nodes: [], modules: [], free_fns: {}, methods_by_name: {}, aliases: {}, from_names: {}, module_of: {}, defs: get_definition_of(), implicit: {}, implicit_nodes: {}, iface_decl_methods: {})
+    fns := ProgramFns(nodes: [], modules: [], free_fns: {}, methods_by_name: {}, aliases: {}, from_names: {}, module_of: {}, defs: get_definition_of(), implicit: {}, implicit_nodes: {}, iface_decl_methods: {}, live: {}, pruned: false)
     for r, i in roots:
         collect_functions(r, i, false, fns)
     record_imports(roots, fns)
@@ -326,6 +328,8 @@ fn resolve_function_name(idx: Int, module: Int, fns: ProgramFns, out: List[Int])
 ## receiver. each one maps to the types the check gave it where it was taken.
 pub fn collect_function_values(idx: Int, module: Int, fns: ProgramFns, out: Map[Int, List[Int]]):
     node := get_node(idx)
+    if node.kind == "fn_decl" and fns.pruned and fns.module_of.contains_key(idx) and not fns.live.contains_key(idx):
+        return
     mut decls: List[Int] := []
     if node.kind == "ident":
         if fns.defs.contains_key(idx) and fns.module_of.contains_key(fns.defs[idx]) and get_node(fns.defs[idx]).kind == "fn_decl":
@@ -728,7 +732,28 @@ fn is_decode_synth_module(mod_path: String) -> Bool:
 ## reachable from the entry module (`roots[0]`), module global initializers,
 ## and reached types' field defaults and `impl I for S` / `Drop.drop` methods.
 pub fn reachable_fn_nodes(roots: List[Int], emit_tests: Bool) -> Map[Int, Bool]:
-    fns := build_program_fns(roots)
+    return reachable_from_seeds(roots, build_program_fns(roots), emit_tests, false)
+
+## limit the sharing passes to functions the program can run. every function
+## outside `std` stays live whether or not anything calls it, so user code is
+## judged in full; a `std` function stays live only when the emitter's own
+## reachability keeps it. a function that is never emitted cannot share
+## anything. `PITH_SHARING_FULL=1` keeps every function, for checking std.
+pub fn prune_dead_std(roots: List[Int], fns: ProgramFns):
+    if env("PITH_SHARING_FULL") == "1":
+        return
+    fns.live = reachable_from_seeds(roots, fns, false, true)
+    fns.pruned = true
+
+## whether the sharing passes judge function `idx`.
+pub fn is_live_fn(fns: ProgramFns, idx: Int) -> Bool:
+    return not fns.pruned or fns.live.contains_key(idx)
+
+fn is_std_module(root: Int) -> Bool:
+    path := get_resolved_module_path(root)
+    return path == "std" or path.starts_with("std.")
+
+fn reachable_from_seeds(roots: List[Int], fns: ProgramFns, emit_tests: Bool, seed_user_code: Bool) -> Map[Int, Bool]:
     mut iface_decl_methods: Map[Int, Bool] := {}
     mut iface_defaults_by_name: Map[String, List[Int]] := {}
     mut iface_impls_by_type: Map[String, List[Int]] := {}
@@ -761,8 +786,23 @@ pub fn reachable_fn_nodes(roots: List[Int], emit_tests: Bool) -> Map[Int, Bool]:
                     worklist.push(t)
 
     # 2. Seed entry module (`roots[0]`): tests in test mode, else `main` (or all
-    # top-level functions if there is no `main`).
-    if roots.len() > 0:
+    # top-level functions if there is no `main`). the sharing passes instead
+    # seed every function of the entry and of each module outside std.
+    if seed_user_code:
+        mut user_module: Map[Int, Bool] := {}
+        for r, mod_i in roots:
+            if mod_i == 0 or not is_std_module(r):
+                user_module.insert(mod_i, true)
+                # an imported module's tests are in no call graph, but the
+                # closure pass has always judged them
+                for child in get_node(r).children:
+                    if get_node(child).kind == "test_decl":
+                        reachable.insert(child, true)
+        for f_idx, k in fns.nodes:
+            if user_module.contains_key(fns.modules[k]) and not reachable.contains_key(f_idx):
+                reachable.insert(f_idx, true)
+                worklist.push(f_idx)
+    elif roots.len() > 0:
         mut has_main := false
         mut entry_fns: List[Int] := []
         for child in get_node(roots[0]).children:

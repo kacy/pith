@@ -1038,6 +1038,82 @@ fn a_call_into_a_function_that_writes_a_global_counts_as_a_drop() {
     assert!(borrow_problems(&calls("peek")).is_empty());
 }
 
+// fn last(grid: List[List[Int]], i: Int) -> Int:
+//     row := grid[i]
+//     row.push(1)
+//     return row.len()
+const BORROWED_ROW: &str = "
+    func last 2 int
+    param grid
+    param i
+    load 1 grid
+    load 2 i
+    call 3 pith_list_get_value_strict list 2 1 2
+    store row 3
+    load 4 row
+    iconst 5 1
+    call 6 pith_list_push_value void 2 4 5
+    load 7 row
+    call 8 pith_list_len int 1 7
+    ret 8
+    mark borrow row grid
+    mark kind grid list
+    mark kind i int
+    mark kind row list
+    endfunc
+";
+
+#[test]
+fn a_borrowed_binding_read_after_its_element_can_be_dropped_is_reported() {
+    assert!(borrow_problems(BORROWED_ROW).is_empty());
+    let before_read = |line: &str| BORROWED_ROW.replace("load 7 row\n", &format!("{line}\nload 7 row\n"));
+    // a number stored in a list drops nothing
+    let scalar = before_read("call 9 pith_list_set_scalar_strict void 3 4 5 5");
+    assert!(borrow_problems(&scalar).is_empty());
+    for line in [
+        // the outer list loses the element
+        "call 9 list_clear void 1 1",
+        "call 9 pith_list_set_value_strict void 3 1 5 5",
+        // the name the row was read from lets go of the outer list
+        "load 9 grid\ncall 10 pith_list_release_handle void 1 9",
+        "iconst 9 0\nstore grid 9",
+    ] {
+        let problems = borrow_problems(&before_read(line));
+        assert_eq!(problems.len(), 1, "{line}: {problems:?}");
+    }
+    // a map can only give up counts of its own, unless what it gives up runs
+    // a `Drop` that writes
+    let into_a_map = before_read("call 9 map_insert void 3 2 2 5");
+    assert!(borrow_problems(&into_a_map).is_empty());
+    let from_a_map = into_a_map.replace("call 3 pith_list_get_value_strict", "call 3 map_get_strict");
+    assert_eq!(borrow_problems(&from_a_map).len(), 1);
+    let writing_drop = "global __g_seen int\nfunc m___dtor_T 1 void\nparam p\niconst 1 1\nstore __g_seen 1\n\
+        iconst 2 0\nret 2\nendfunc\nfunc make 0 int\niconst 1 1\ncall 2 pith_struct_alloc struct 1 1\n\
+        funcref 3 m___dtor_T\ncall 4 pith_struct_set_dtor void 2 2 3\nret 2\nendfunc\n";
+    assert_eq!(borrow_problems(&format!("{writing_drop}{into_a_map}")).len(), 1);
+    let plain_value = into_a_map.replace(
+        "call 9 map_insert void 3 2 2 5",
+        "call 20 pith_list_len int 1 1\ncall 9 map_insert void 3 2 2 20",
+    );
+    assert!(borrow_problems(&format!("{writing_drop}{plain_value}")).is_empty());
+    // releasing it after the last read is what the exit cleanup does
+    let at_exit = BORROWED_ROW.replace(
+        "ret 8\n",
+        "load 9 grid\ncall 10 pith_list_release_handle void 1 9\nret 8\n",
+    );
+    assert!(borrow_problems(&at_exit).is_empty());
+}
+
+// a loop that binds the row again on every pass reads the new element, so a
+// write at the end of one pass does not reach the next pass's reads
+#[test]
+fn a_binding_made_again_on_each_pass_starts_a_new_borrow() {
+    let looped = BORROWED_ROW
+        .replace("load 1 grid\n", "label L0\nload 1 grid\n")
+        .replace("ret 8\n", "call 9 list_clear void 1 1\nbrif 8 L0 L1\nlabel L1\nret 8\n");
+    assert!(borrow_problems(&looped).is_empty(), "{:?}", borrow_problems(&looped));
+}
+
 #[test]
 fn a_function_without_marks_is_left_out() {
     let r = check("func helper 1 void\nparam p\niconst 1 0\nret 1\nendfunc\n");

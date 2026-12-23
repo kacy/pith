@@ -1,6 +1,6 @@
 # two tasks await one handle at the same time. the result carries the task's
 # count on the value it returned, so exactly one awaiter receives it and the
-# other reads the zero value, on both backends. the os-thread backend used to
+# other gets a runtime error, on both backends. the os-thread backend used to
 # hand it to both, and each released it: a double free. the task holds off
 # until both awaiters have had time to block, so they really wait together.
 #
@@ -16,9 +16,17 @@ fn build(go: Channel[Int], n: Int) -> String:
         i = i + 1
     return s
 
+fn take(t: Task[String], got: List[Int]) -> Int:
+    got.push((await t).len())
+    return 0
+
 fn waiter(t: Task[String]) -> Int:
-    s := await t
-    return s.len()
+    got: List[Int] := []
+    failure := isolate_call(fn() -> Int => take(t, got))
+    if failure != "":
+        assert(failure.contains("already awaited"))
+        return 0
+    return got[0]
 
 fn main():
     mut received := 0

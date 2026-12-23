@@ -711,7 +711,7 @@ fn resolve_type_by_module_basename(name: String) -> Int:
     if member == "":
         return -1
     suffix := "." + alias
-    for module_path in checked_module_paths.keys():
+    for module_path in checked_module_paths.keys().sort():
         if module_path == alias or module_path.ends_with(suffix):
             found := lookup_qualified_type_id(module_path, member)
             if found >= 0:
@@ -4112,6 +4112,13 @@ fn check_assignment(node: Node, scope_id: Int):
     val_type := c_check_expr(value_idx, scope_id)
     if target_node.kind == "field_access" and target_node.children.len() >= 1:
         note_field_write(c_get_expr_type(target_node.children[0]), target_node.value, target_idx)
+    # a tuple is a value, and nothing stores into one element of it. the store
+    # used to be accepted and dropped, so the old value stayed with no word.
+    if target_node.kind == "field_access" and target_node.children.len() >= 1:
+        tuple_tid := c_get_expr_type(target_node.children[0])
+        if tuple_tid >= 0 and get_type_info(tuple_tid).kind == "tuple":
+            report_error_with_fix("E313", "cannot assign to element " + target_node.value + " of a tuple: the value is immutable", "build a new tuple, or use a struct for fields that change")
+            return
     # a String and a Bytes value are immutable, and nothing in the runtime
     # stores into one. the store used to compile as a list store and stop at
     # run time with "invalid list handle".
@@ -4337,10 +4344,23 @@ fn expr_is_param_plus_one(expr_idx: Int, param_name: String) -> Bool:
     rhs := get_node(e.children[1])
     return lhs.kind == "ident" and lhs.value == param_name and rhs.kind == "int_lit" and rhs.value == "1"
 
+fn subtree_names(idx: Int, name: String) -> Bool:
+    if get_node(idx).value == name:
+        return true
+    for child in get_node(idx).children:
+        if subtree_names(child, name):
+            return true
+    return false
+
 fn inductive_fn_call_sites_valid(idx: Int, skip_fn_idx: Int, fn_name: String, param_pos: Int, param_name: String, inside_fn: Bool) -> Bool:
     if idx == skip_fn_idx:
         return true
     n := get_node(idx)
+    # the step has to run while the caller holds its shard. a spawned task holds
+    # nothing, a closure can run anywhere and can shadow the parameter, and a
+    # defer runs after the locked block has let go.
+    if inside_fn and (n.kind == "spawn" or n.kind == "lambda" or n.kind == "defer" or n.kind == "errdefer"):
+        return not subtree_names(idx, fn_name)
     if n.kind == "call" and n.children.len() > 0:
         callee := get_node(n.children[0])
         if callee.kind == "ident" and callee.value == fn_name:

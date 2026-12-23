@@ -1,5 +1,6 @@
 //! Map reference-counting lifecycle, teardown, sharing, and cycle-GC hooks.
 
+use crate::collections::key::SeededState;
 use super::{with_map_mut_handle, with_map_ref_handle, MapImpl, MapKey, MapVal, PithMap};
 use crate::collections::list::{release_element, ListTypeTag};
 use crate::collections::{
@@ -13,8 +14,8 @@ use hashbrown::HashMap;
 /// child-value releases, without allocating a temporary `Vec<i64>`.
 pub(super) enum DetachedValues {
     Empty,
-    Int8(HashMap<i64, i64>),
-    General(HashMap<MapKey, MapVal>),
+    Int8(HashMap<i64, i64, SeededState>),
+    General(HashMap<MapKey, MapVal, SeededState>),
 }
 
 impl MapImpl {

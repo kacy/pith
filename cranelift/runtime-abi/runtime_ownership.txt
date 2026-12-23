@@ -236,6 +236,7 @@ crypto_argon2id|b,b,-,-,-,-|own|-|fresh Bytes or 0
 zstd_compress|b,-|own|-|fresh Bytes or 0
 zstd_decompress|b,-|own|-|fresh Bytes or 0
 pith_json_float_bits|-,-,-|-|-|raw pointer plus span; returns f64 bits
+pith_json_unescape_span|-,-|own|json/mod.rs|raw pointer plus length; fresh string, or 0 for a bad escape
 pith_json_fill_struct_nested|b,b,c,-|own|json/mod.rs:96|struct_ptr is consumed: on success it goes into the ok box without a retain (json/), on failure it is released (json/); doc json/. Result is a fresh 3-slot result box (json/) with no dtor set, holding struct_ptr's count (ok) or a fresh error struct with its own dtor (err, json/)
 pith_json_fill_struct_lists|b,b,c,-,b,-|own|json/mod.rs:118|as fill_struct_nested; dtors_ptr table is borrowed ("belongs to the caller, which releases it after the call", json/)
 byte_buffer_new||-|bytes/buffer.rs:70|ByteBuffer is a single-owner, uncounted handle (no refcount field)
@@ -290,19 +291,20 @@ os_home_dir||own|-|fresh string or null
 os_set_env|b,b|-|-|the overlay copies name and value into Rust Strings
 os_unset_env|b|-|-|
 os_cert_roots_pem||own|crypto.rs:582|fresh string, or the static empty string (release is a no-op)
-read_file|b|own|-|fresh string or null
-read_file_bytes|b|own|-|fresh Bytes or 0
+read_file|b|pair:own|-|ok payload is a fresh string; err payload is an owned fresh string
+fs_real_path|b|pair:own|host_fs/ops.rs|ok payload is a fresh string; err payload is an owned fresh string
+read_file_bytes|b|pair:own|-|ok payload is a fresh Bytes; err payload is an owned fresh string
 read_file_bytes_batch|b|own|-|fresh Bytes-tagged List
-read_file_bytes_range|b,-,-|own|-|fresh Bytes or 0
-write_file|b,b|-|-|
-append_file|b,b|-|-|
-write_file_bytes|b,b|-|-|data is copied before any pool park
+read_file_bytes_range|b,-,-|pair:own|-|ok payload is a fresh Bytes; err payload is an owned fresh string
+write_file|b,b|pair:-|-|ok payload is 1; the data is read, or copied before any pool park; err payload is an owned fresh string
+append_file|b,b|pair:-|-|ok payload is 1; the data is read, or copied before any pool park; err payload is an owned fresh string
+write_file_bytes|b,b|pair:-|-|ok payload is 1; the data is read, or copied before any pool park; err payload is an owned fresh string
 fs_create_new|b,b,-|-|-|
 fs_mkdir_new|b,-|-|-|
-append_file_bytes|b,b|-|-|
-file_open_read|b|-|-|returns an uncounted file handle (table key)
-file_open_write|b|-|-|uncounted file handle
-file_open_append|b|-|-|uncounted file handle
+append_file_bytes|b,b|pair:-|-|ok payload is 1; the data is read, or copied before any pool park; err payload is an owned fresh string
+file_open_read|b|pair:-|-|ok payload is an uncounted file handle; err payload is an owned fresh string
+file_open_write|b|pair:-|-|ok payload is an uncounted file handle; err payload is an owned fresh string
+file_open_append|b|pair:-|-|ok payload is an uncounted file handle; err payload is an owned fresh string
 file_read|-,-|own|host_fs/handles.rs:161|fresh string, the static empty string at eof (release is a no-op), or null
 file_write|-,b|pair:-|host_fs/handles.rs:183|ok payload is a count; err payload is an owned fresh string
 file_read_bytes|-,-|own|-|fresh Bytes or 0
@@ -345,6 +347,7 @@ pith_cstring_char_at_opt|b,-|own|strings/mod.rs:307|fresh optional struct (stron
 pith_cstring_char_at_strict|b,-|own|-|fresh 1-byte string; exits when out of range
 byte_at|b,-|-|-|
 pith_cstring_byte_at|b,-|-|-|
+pith_cstring_byte_at_strict|b,-|-|-|an index out of range is a runtime error
 pith_cstring_len|b|-|-|
 pith_bytes_get|b,-|-|-|
 pith_bytes_read_word|b,-,-|-|-|
@@ -403,10 +406,10 @@ info|b|-|-|
 warn|b|-|-|
 pith_spawn|c|-|concurrency/task.rs:233|the task owns the closure's count and releases it when the body returns (os thread concurrency/task.rs; green green/run.rs); result is a task handle (slab id, not counted); closure 0 returns 0 with nothing taken
 pith_await|-|own|concurrency/task.rs:359|task handle not counted; the result carries the task body's count on whatever it returned and is handed to the first awaiter only (green: green/mod.rs); a second or stale await returns 0. Counted only if the task's T is a counted kind; a detached task's result is never released
-process_spawn|b|-|-|cmd string borrowed via cstr_str; returns a process registry id (not counted)
-process_spawn_argv|b,b,b,b,b|-|-|program/cwd strings and argv/env_keys/env_values lists only read (process/ pith_list_get_value, no retain); returns a registry id
-process_output_argv|b,b,b,b,b|-|-|same inputs as process_spawn_argv; returns a ProcessOutput registry id (not counted)
-exec_output|b|own|-|fresh, or null on failure
+process_spawn|b|pair:-|-|ok payload is a process registry id (not counted); err payload is an owned fresh string
+process_spawn_argv|b,b,b,b,b|pair:-|-|strings and lists only read; ok payload is a process registry id; err payload is an owned fresh string
+process_output_argv|b,b,b,b,b|pair:-|-|strings and lists only read; ok payload is a ProcessOutput registry id; err payload is an owned fresh string
+exec_output|b|pair:own|-|ok payload is a fresh string; err payload is an owned fresh string
 b64_decode|b|own|-|fresh Bytes or 0 on invalid/null input
 fnv1a|b|-|-|
 pith_cstring_index_of|b,b|-|-|
@@ -432,11 +435,11 @@ process_write|-,b|pair:-|process/io.rs:123|data string borrowed via cstr_bytes. 
 process_read_bytes|-,-|own|process/io.rs:105|fresh Bytes; empty Bytes on EOF; 0 on failure
 process_read_err_bytes|-,-|own|process/io.rs:115|fresh Bytes; empty Bytes on EOF; 0 on failure
 process_write_bytes|-,b|pair:-|process/io.rs:130|data Bytes borrowed via pith_bytes_ref. ok payload is a byte count (not counted); error payload is an owned fresh string (ffi_util.rs)
-tcp_listen|b,-|-|-|returns an uncounted socket handle
-tcp_connect|b,-|-|-|returns an uncounted socket handle
+tcp_listen|b,-|pair:-|-|ok payload is an uncounted socket handle; err payload is an owned fresh string
+tcp_connect|b,-|pair:-|-|ok payload is an uncounted socket handle; err payload is an owned fresh string
 tcp_accept|-|-|-|uncounted socket handles
-unix_listen|b|-|-|returns an uncounted socket handle
-unix_connect|b|-|-|returns an uncounted socket handle
+unix_listen|b|pair:-|-|ok payload is an uncounted socket handle; err payload is an owned fresh string
+unix_connect|b|pair:-|-|ok payload is an uncounted socket handle; err payload is an owned fresh string
 unix_accept|-|-|-|uncounted socket handles
 tcp_read|-|own|-|fresh string or null
 tcp_write|-,b|pair:-|network/io.rs:93|string borrowed across a possible park; ok payload is a count; err payload is an owned fresh string
@@ -472,7 +475,7 @@ error|b|-|-|
 debug|b|-|-|symbol is pith_log_error
 to_hex|b|own|-|same symbol as pith_hex_encode
 from_hex|b|own|-|fresh Bytes or 0 on invalid/null/odd-length input
-dns_resolve|b|own|-|fresh string or null
+dns_resolve|b|pair:own|-|ok payload is a fresh string; err payload is an owned fresh string
 float_fixed|-,-|own|-|fresh
 is_dir|b|-|-|
 pith_cstring_last_index_of|b,b|-|-|

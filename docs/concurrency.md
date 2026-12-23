@@ -38,8 +38,8 @@ If the function can fail, so can the `await`. You handle it there, like any othe
 
 A few things to know about tasks:
 
-- **Await each one once.** The first `await` gets the result. Another `await` on the
-  same task gets a zero value, such as `0` or an empty string.
+- **Await each one once.** The first `await` takes the result. Another `await` on the
+  same task is a runtime error, so keep the value if you need it again.
 - **`task.is_done()`** tells you whether it has finished, without waiting.
 - **`task.detach()`** says you'll never collect the result. You only need it for a
   task you passed on, returned or stored. A plain `spawn f()`, or a local you never

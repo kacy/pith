@@ -1,29 +1,28 @@
 //! Unix domain socket listen, connect, and accept builtins.
 
 use super::{
-    accept_socket, close_raw, finish_listener, finish_nonblocking_connect, is_green, open_socket,
-    stream_socket,
+    accept_socket, close_raw, finish_listener, finish_nonblocking_connect, is_green,
+    open_socket_handle, stream_socket,
 };
-use crate::ffi_util::with_cstr_str;
+use crate::ffi_util::{path_result, ResultPair};
+
+/// the reason an empty path gives. the system would read it as an unnamed socket.
+const EMPTY_PATH: &str = "the socket path is empty";
 
 /// green-mode connect to an AF_UNIX stream socket at `path`. returns the
-/// registered socket handle on success or `0` on failure.
-#[cfg(unix)]
-fn green_unix_connect(path: &str) -> i64 {
+/// registered socket handle, or why there is none.
+fn green_unix_connect(path: &str) -> Result<i64, String> {
     let bytes = path.as_bytes();
-    if bytes.is_empty() || bytes.contains(&0) {
-        return 0;
-    }
     let fd = stream_socket(libc::AF_UNIX);
     if fd < 0 {
-        return 0;
+        return Err(std::io::Error::last_os_error().to_string());
     }
     // SAFETY: sockaddr_un is plain-old-data; zeroing initializes sun_family,
     // sun_path (including the trailing NUL), and any platform-specific fields.
     let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     if bytes.len() >= addr.sun_path.len() {
         close_raw(fd);
-        return 0;
+        return Err("the socket path is too long".to_string());
     }
     addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
     for (i, &b) in bytes.iter().enumerate() {
@@ -42,44 +41,32 @@ fn green_unix_connect(path: &str) -> i64 {
     finish_nonblocking_connect(fd, rc, true)
 }
 
-#[cfg(unix)]
-fn unix_listen_impl(path_str: &str) -> i64 {
+fn unix_listen_impl(path_str: &str) -> Result<i64, String> {
     use std::os::unix::io::IntoRawFd;
     use std::os::unix::net::UnixListener;
 
     if path_str.is_empty() {
-        return 0;
+        return Err(EMPTY_PATH.to_string());
     }
-    match UnixListener::bind(path_str) {
-        Ok(listener) => finish_listener(listener.into_raw_fd()),
-        Err(_) => 0,
-    }
+    let listener = UnixListener::bind(path_str).map_err(|err| err.to_string())?;
+    finish_listener(listener.into_raw_fd())
 }
 
 /// Unix domain socket listen: bind and listen on `path`, returning a socket
 /// handle compatible with `tcp_read*`, `tcp_write*`, `tcp_close`, and deadlines.
 #[no_mangle]
-pub unsafe extern "C" fn pith_unix_listen(path: *const i8) -> i64 {
-    #[cfg(unix)]
-    {
-        crate::signals::ignore_sigpipe();
-        // SAFETY: Caller guarantees `path` is null or a valid null-terminated C string.
-        unsafe { with_cstr_str(path, unix_listen_impl) }.unwrap_or(0)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        0
-    }
+pub unsafe extern "C" fn pith_unix_listen(path: *const i8) -> ResultPair {
+    crate::signals::ignore_sigpipe();
+    // SAFETY: Caller guarantees `path` is null or a valid null-terminated C string.
+    unsafe { path_result("unix_listen", path, unix_listen_impl) }
 }
 
-#[cfg(unix)]
-fn unix_connect_impl(path_str: &str) -> i64 {
+fn unix_connect_impl(path_str: &str) -> Result<i64, String> {
     use std::os::unix::io::IntoRawFd;
     use std::os::unix::net::UnixStream;
 
     if path_str.is_empty() {
-        return 0;
+        return Err(EMPTY_PATH.to_string());
     }
     if is_green() {
         return green_unix_connect(path_str);
@@ -88,27 +75,16 @@ fn unix_connect_impl(path_str: &str) -> i64 {
         let _native = crate::cycle::native_bracket();
         UnixStream::connect(path_str)
     };
-    match connected {
-        Ok(stream) => open_socket(stream.into_raw_fd()),
-        Err(_) => 0,
-    }
+    open_socket_handle(connected.map_err(|err| err.to_string())?.into_raw_fd())
 }
 
 /// Unix domain socket connect: connect to an AF_UNIX stream socket at `path`,
 /// returning a socket handle compatible with `tcp_read*`, `tcp_write*`, and `tcp_close`.
 #[no_mangle]
-pub unsafe extern "C" fn pith_unix_connect(path: *const i8) -> i64 {
-    #[cfg(unix)]
-    {
-        crate::signals::ignore_sigpipe();
-        // SAFETY: Caller guarantees `path` is null or a valid null-terminated C string.
-        unsafe { with_cstr_str(path, unix_connect_impl) }.unwrap_or(0)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        0
-    }
+pub unsafe extern "C" fn pith_unix_connect(path: *const i8) -> ResultPair {
+    crate::signals::ignore_sigpipe();
+    // SAFETY: Caller guarantees `path` is null or a valid null-terminated C string.
+    unsafe { path_result("unix_connect", path, unix_connect_impl) }
 }
 
 /// Unix domain socket accept: accept a connection on a Unix listener handle,

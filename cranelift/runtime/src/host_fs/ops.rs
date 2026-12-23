@@ -4,7 +4,7 @@ use super::POOL;
 use crate::blocking;
 use crate::bytes::{pith_bytes_from_vec, with_bytes};
 use crate::collections::list::{pith_list_new, pith_list_push_value_owned};
-use crate::ffi_util::{with_cstr_str, with_cstr_str2};
+use crate::ffi_util::{path_result, with_cstr_str, with_cstr_str2, Outcome, ResultPair};
 
 fn dir_exists_at(path_str: &str) -> bool {
     std::fs::metadata(path_str).is_ok_and(|meta| meta.is_dir())
@@ -126,27 +126,19 @@ pub unsafe extern "C" fn pith_rename_file(from: *const i8, to: *const i8) -> i64
     )
 }
 
-/// Read a whole file as UTF-8 text, returning `None` on I/O or UTF-8 failure.
-/// (The exported `pith_read_file` wraps the result in a refcounted cstring
-/// released with `pith_cstring_release`.)
-fn read_file_text_at(path: &str) -> Option<String> {
-    std::fs::read_to_string(path).ok()
-}
-
-/// replace a file's contents, or create it. true when the write landed.
-fn write_file_at(path: &str, content: &[u8]) -> bool {
-    std::fs::write(path, content).is_ok()
+/// replace a file's contents, or create it.
+fn write_file_at(path: &str, content: &[u8]) -> Outcome<()> {
+    std::fs::write(path, content).into()
 }
 
 /// add to the end of a file, creating it if it is not there yet.
-fn append_file_at(path: &str, content: &[u8]) -> bool {
+fn append_file_at(path: &str, content: &[u8]) -> Outcome<()> {
     use std::fs::OpenOptions;
     use std::io::Write;
 
-    match OpenOptions::new().create(true).append(true).open(path) {
-        Ok(mut file) => file.write_all(content).is_ok(),
-        Err(_) => false,
-    }
+    (OpenOptions::new().create(true).append(true).open(path))
+        .and_then(|mut file| file.write_all(content))
+        .into()
 }
 
 /// the errno behind a failed call, or -1 when the error carries none.
@@ -208,7 +200,8 @@ fn fs_mkdir_new_at(path_str: &str, mode: i64) -> i64 {
     }
 }
 
-fn write_file_impl(path_str: &str, data: &[u8]) -> i64 {
+/// write `data` to the file, answering the `true` its pith caller sees.
+fn write_file_impl(path_str: &str, data: &[u8]) -> Result<i64, String> {
     // handing the content to another thread means owning it, which for a write
     // means copying it. `run_or_inline` writes straight out of the caller's
     // buffer when there is no worker to protect, and copies the bytes (never
@@ -221,10 +214,12 @@ fn write_file_impl(path_str: &str, data: &[u8]) -> i64 {
             let (path, content) = (path_str.to_string(), data.to_vec());
             move || write_file_at(&path, &content)
         },
-    ) as i64
+    )
+    .0
+    .map(|()| 1)
 }
 
-fn append_file_impl(path_str: &str, data: &[u8]) -> i64 {
+fn append_file_impl(path_str: &str, data: &[u8]) -> Result<i64, String> {
     blocking::run_or_inline(
         &POOL,
         || append_file_at(path_str, data),
@@ -232,7 +227,9 @@ fn append_file_impl(path_str: &str, data: &[u8]) -> i64 {
             let (path, content) = (path_str.to_string(), data.to_vec());
             move || append_file_at(&path, &content)
         },
-    ) as i64
+    )
+    .0
+    .map(|()| 1)
 }
 
 /// `create_new_file_at` for pith: `content` is a `Bytes` handle and `mode` the
@@ -259,17 +256,36 @@ pub unsafe extern "C" fn pith_fs_mkdir_new(path: *const i8, mode: i64) -> i64 {
     unsafe { with_cstr_str(path, |p| fs_mkdir_new_at(p, mode)) }.unwrap_or(libc::EINVAL as i64)
 }
 
+/// The absolute path `path` leads to, with every symlink and `..` resolved. It
+/// fails when any part of the path does not exist.
 #[no_mangle]
-pub unsafe extern "C" fn pith_read_file(path: *const i8) -> *mut i8 {
+pub unsafe extern "C" fn pith_fs_real_path(path: *const i8) -> ResultPair {
     // SAFETY: Caller guarantees `path` is null or a valid null-terminated C string.
-    let Some(path) = (unsafe { with_cstr_str(path, str::to_owned) }) else {
-        return std::ptr::null_mut();
-    };
+    unsafe {
+        path_result("fs_real_path", path, |path| {
+            let owned = path.to_owned();
+            let resolved = blocking::run(&POOL, move || Outcome::from(std::fs::canonicalize(owned))).0?;
+            match resolved.to_str() {
+                Some(text) => Ok(crate::pith_strdup_string(text) as i64),
+                None => Err("the resolved path is not valid UTF-8".to_string()),
+            }
+        })
+    }
+}
+
+/// Read a whole file as UTF-8 text.
+#[no_mangle]
+pub unsafe extern "C" fn pith_read_file(path: *const i8) -> ResultPair {
     // the contents come back as a plain `String` and become a pith C string
     // here, on the calling task's thread.
-    match blocking::run(&POOL, move || read_file_text_at(&path)) {
-        Some(contents) => crate::pith_copy_bytes_to_cstring(contents.as_bytes()),
-        None => std::ptr::null_mut(),
+    // SAFETY: Caller guarantees `path` is null or a valid null-terminated C string.
+    unsafe {
+        path_result("read_file", path, |path| {
+            let owned = path.to_owned();
+            blocking::run(&POOL, move || Outcome::from(std::fs::read_to_string(owned)))
+                .0
+                .map(|contents| crate::pith_copy_bytes_to_cstring(contents.as_bytes()) as i64)
+        })
     }
 }
 
@@ -286,20 +302,19 @@ const MAX_BATCH_TOTAL_BYTES: usize = 256 * 1024 * 1024;
 /// followed by `fstat` checking `meta.is_file()`). Regular files ignore
 /// `O_NONBLOCK` for `read`/`pread` on POSIX, while named pipes return
 /// immediately so we can reject them without wedging a blocking-pool thread.
-fn open_regular_file_nonblocking(path: &str) -> Option<(std::fs::File, u64)> {
+fn open_regular_file_nonblocking(path: &str) -> std::io::Result<(std::fs::File, u64)> {
     use std::fs::OpenOptions;
     use std::os::unix::fs::OpenOptionsExt;
 
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-        .ok()?;
-    let meta = file.metadata().ok()?;
+        .open(path)?;
+    let meta = file.metadata()?;
     if !meta.is_file() {
-        return None;
+        return Err(std::io::Error::other("not a regular file"));
     }
-    Some((file, meta.len()))
+    Ok((file, meta.len()))
 }
 
 /// Read a regular file into a `Vec<u8>` up to `max_bytes`, avoiding the extra
@@ -309,7 +324,7 @@ fn open_regular_file_nonblocking(path: &str) -> Option<(std::fs::File, u64)> {
 /// hang on a blocking pipe.
 fn read_regular_file_fast(path: &str, max_bytes: usize) -> Option<Vec<u8>> {
     use std::io::Read;
-    let (mut file, file_len) = open_regular_file_nonblocking(path)?;
+    let (mut file, file_len) = open_regular_file_nonblocking(path).ok()?;
     let size = usize::try_from(file_len).ok()?;
     if size == 0 {
         return Some(Vec::new());
@@ -333,16 +348,16 @@ fn read_regular_file_fast(path: &str, max_bytes: usize) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-fn read_file_range_at(path: &str, offset: u64, max_len: usize) -> Option<Vec<u8>> {
+fn read_file_range_at(path: &str, offset: u64, max_len: usize) -> std::io::Result<Vec<u8>> {
     use std::os::unix::fs::FileExt;
     let (file, file_len) = open_regular_file_nonblocking(path)?;
     if offset >= file_len || max_len == 0 {
-        return Some(Vec::new());
+        return Ok(Vec::new());
     }
     let remaining = usize::try_from(file_len - offset).unwrap_or(max_len);
     let to_read = max_len.min(remaining).min(MAX_RANGE_READ_BYTES);
     let mut buf = Vec::new();
-    buf.try_reserve_exact(to_read).ok()?;
+    buf.try_reserve_exact(to_read)?;
     buf.resize(to_read, 0);
     let mut filled = 0usize;
     while filled < to_read {
@@ -350,22 +365,24 @@ fn read_file_range_at(path: &str, offset: u64, max_len: usize) -> Option<Vec<u8>
             Ok(0) => break,
             Ok(n) => filled += n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
+            Err(e) => return Err(e),
         }
     }
     buf.truncate(filled);
-    Some(buf)
+    Ok(buf)
 }
 
+/// Read a whole file as a `Bytes` handle.
 #[no_mangle]
-pub unsafe extern "C" fn pith_read_file_bytes(path: *const i8) -> i64 {
+pub unsafe extern "C" fn pith_read_file_bytes(path: *const i8) -> ResultPair {
     // SAFETY: Caller guarantees `path` is null or a valid null-terminated C string.
-    let Some(path) = (unsafe { with_cstr_str(path, str::to_owned) }) else {
-        return 0;
-    };
-    match blocking::run(&POOL, move || std::fs::read(&path).ok()) {
-        Some(contents) => pith_bytes_from_vec(contents),
-        None => 0,
+    unsafe {
+        path_result("read_file_bytes", path, |path| {
+            let owned = path.to_owned();
+            blocking::run(&POOL, move || Outcome::from(std::fs::read(owned)))
+                .0
+                .map(pith_bytes_from_vec)
+        })
     }
 }
 
@@ -424,54 +441,72 @@ pub unsafe extern "C" fn pith_read_file_bytes_range(
     path: *const i8,
     offset: i64,
     max_len: i64,
-) -> i64 {
-    if offset < 0 || max_len < 0 {
-        return 0;
-    }
+) -> ResultPair {
     // SAFETY: Caller guarantees `path` is null or a valid null-terminated C string.
-    let Some(path) = (unsafe { with_cstr_str(path, str::to_owned) }) else {
-        return 0;
-    };
-    let off_u64 = offset as u64;
-    let max_usize = (max_len as usize).min(MAX_RANGE_READ_BYTES);
-    match blocking::run(&POOL, move || read_file_range_at(&path, off_u64, max_usize)) {
-        Some(contents) => pith_bytes_from_vec(contents),
-        None => 0,
+    unsafe {
+        path_result("read_file_bytes_range", path, |path| {
+            let (Ok(offset), Ok(max_len)) = (u64::try_from(offset), usize::try_from(max_len)) else {
+                return Err("the range is negative".to_string());
+            };
+            let max_len = max_len.min(MAX_RANGE_READ_BYTES);
+            let owned = path.to_owned();
+            blocking::run(&POOL, move || Outcome::from(read_file_range_at(&owned, offset, max_len)))
+                .0
+                .map(pith_bytes_from_vec)
+        })
+    }
+}
+
+/// the reason a write gives when its text is null or not utf-8. the text is
+/// checked rather than written as raw bytes because that is what these entry
+/// points have always done: bad text fails the write instead of landing on disk.
+const INVALID_TEXT: &str = "the text to write is not valid UTF-8";
+const INVALID_BYTES: &str = "invalid bytes value";
+
+#[no_mangle]
+pub unsafe extern "C" fn pith_write_file(path: *const i8, content: *const i8) -> ResultPair {
+    // SAFETY: Caller guarantees `path` and `content` are null or valid null-terminated C strings.
+    unsafe {
+        path_result("write_file", path, |path| {
+            with_cstr_str(content, |text| write_file_impl(path, text.as_bytes()))
+                .unwrap_or_else(|| Err(INVALID_TEXT.to_string()))
+        })
     }
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn pith_write_file(path: *const i8, content: *const i8) -> i64 {
-    // the content is read as a `str` rather than as raw bytes because that is
-    // what this entry point has always done: a non-utf-8 payload fails the
-    // write instead of landing on disk.
-    // SAFETY: Caller guarantees `path` and `content` are null or valid null-terminated C strings.
-    unsafe { with_cstr_str2(path, content, |p, c| write_file_impl(p, c.as_bytes())) }.unwrap_or(0)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn pith_write_file_bytes(path: *const i8, content: i64) -> i64 {
+pub unsafe extern "C" fn pith_write_file_bytes(path: *const i8, content: i64) -> ResultPair {
     // SAFETY: `with_bytes` validates `content`; caller guarantees `path` is null or a valid C string.
-    unsafe { with_bytes(content, |data| with_cstr_str(path, |p| write_file_impl(p, data))) }
-        .flatten()
-        .unwrap_or(0)
+    unsafe {
+        path_result("write_file_bytes", path, |path| {
+            with_bytes(content, |data| write_file_impl(path, data))
+                .unwrap_or_else(|| Err(INVALID_BYTES.to_string()))
+        })
+    }
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn pith_append_file(path: *const i8, content: *const i8) -> i64 {
-    // as in `pith_write_file`, non-utf-8 content fails rather than being
-    // appended, which is what this entry point has always done.
+pub unsafe extern "C" fn pith_append_file(path: *const i8, content: *const i8) -> ResultPair {
     // SAFETY: Caller guarantees `path` and `content` are null or valid null-terminated C strings.
-    unsafe { with_cstr_str2(path, content, |p, c| append_file_impl(p, c.as_bytes())) }.unwrap_or(0)
+    unsafe {
+        path_result("append_file", path, |path| {
+            with_cstr_str(content, |text| append_file_impl(path, text.as_bytes()))
+                .unwrap_or_else(|| Err(INVALID_TEXT.to_string()))
+        })
+    }
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn pith_append_file_bytes(path: *const i8, content: i64) -> i64 {
+pub unsafe extern "C" fn pith_append_file_bytes(path: *const i8, content: i64) -> ResultPair {
     // SAFETY: `with_bytes` validates `content`; caller guarantees `path` is null or a valid C string.
-    unsafe { with_bytes(content, |data| with_cstr_str(path, |p| append_file_impl(p, data))) }
-        .flatten()
-        .unwrap_or(0)
+    unsafe {
+        path_result("append_file_bytes", path, |path| {
+            with_bytes(content, |data| append_file_impl(path, data))
+                .unwrap_or_else(|| Err(INVALID_BYTES.to_string()))
+        })
+    }
 }
+
 /// the entry names of a directory, in whatever order the filesystem gives them,
 /// or `None` if it cannot be read. names that are not utf-8 are dropped, which
 /// is what the pith-facing list has always done with them.
@@ -637,7 +672,10 @@ pub unsafe extern "C" fn pith_list_dir_entries(path: *const i8, flags: i64) -> i
 #[no_mangle]
 pub unsafe extern "C" fn pith_fs_write(path: *const i8, content: *const i8) -> i64 {
     // SAFETY: Both pointers are null or valid null-terminated C strings.
-    unsafe { pith_write_file(path, content) }
+    let wrote = unsafe {
+        with_cstr_str2(path, content, |path, text| write_file_impl(path, text.as_bytes()).is_ok())
+    };
+    i64::from(wrote.unwrap_or(false))
 }
 
 /// Legacy alias for `pith_dir_exists`.

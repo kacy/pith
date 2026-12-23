@@ -1,5 +1,6 @@
 //! Fused integer arithmetic map updates (`upsert_add`, `try_upsert_add`, `add_or_insert`).
 
+use crate::collections::key::SeededState;
 use super::ops::{invalid_map_handle_exit, null_map_key_exit, strict_miss};
 use super::{
     require_key_flavor, with_bytes_key, with_cstr_key, with_map_mut_handle, KeyRef, KeyType,
@@ -32,7 +33,7 @@ fn fused_wide_value_exit() -> ! {
 
 #[cold]
 #[inline(never)]
-fn int_insert_vacant(data: &mut hashbrown::HashMap<i64, i64>, key: i64, init: i64) -> i64 {
+fn int_insert_vacant(data: &mut hashbrown::HashMap<i64, i64, SeededState>, key: i64, init: i64) -> i64 {
     data.insert(key, init);
     init
 }
@@ -40,7 +41,7 @@ fn int_insert_vacant(data: &mut hashbrown::HashMap<i64, i64>, key: i64, init: i6
 #[cold]
 #[inline(never)]
 fn data_insert_vacant(
-    data: &mut hashbrown::HashMap<super::MapKey, MapVal>,
+    data: &mut hashbrown::HashMap<super::MapKey, MapVal, SeededState>,
     key: &KeyRef<'_>,
     init: i64,
 ) -> i64 {

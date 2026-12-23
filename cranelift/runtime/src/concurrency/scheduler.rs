@@ -142,8 +142,9 @@ pub(crate) unsafe fn spawn(closure_handle: i64) -> i64 {
     }
 }
 
-/// Await a task and return its result.
-pub(crate) fn await_task(task_handle: i64) -> i64 {
+/// Await a task and take its result, or `None` when an earlier await took it or
+/// the task was detached.
+pub(crate) fn await_task(task_handle: i64) -> Option<i64> {
     match backend() {
         Backend::OsThread => task::os_thread_await(task_handle),
         // an os-thread caller blocks on the task's condvar; a green task

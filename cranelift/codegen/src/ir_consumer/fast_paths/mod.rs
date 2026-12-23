@@ -394,12 +394,14 @@ pub(super) fn inline_runtime_call(
             )?;
             inline_byte_buffer_write_byte(builder, args[0], args[1], fallback)
         }
-        ("byte_at" | "pith_cstring_byte_at", 2) => {
+        ("byte_at" | "pith_cstring_byte_at" | "pith_cstring_byte_at_strict", 2) => {
             let Some(sentinel) = invalid_sentinel else {
                 return Ok(None);
             };
+            // the fallback is what an index out of range reaches: -1 from the
+            // first two, a runtime error from the strict one.
             let fallback =
-                runtime_func_ref(codegen, builder, func_ref_cache, runtime_funcs, "byte_at")?;
+                runtime_func_ref(codegen, builder, func_ref_cache, runtime_funcs, fname)?;
             inline_cstring_byte_at(
                 codegen,
                 builder,

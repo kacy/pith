@@ -107,7 +107,8 @@ These are the failures you're most likely to see:
 | `http: timeout awaiting response headers` | The headers took too long |
 | `http: response body exceeds the maximum` | The body passed the size limit |
 | `http: stopped after 10 redirects` | Too many redirects |
-| `http: dial tcp 127.0.0.1:9: connection failed` | Nothing answered at that address |
+| `tcp_connect failed: 127.0.0.1:9: Connection refused (os error 111)` | Nothing is listening at that address |
+| `tcp_connect failed: no-such-host.invalid:80: no address found for this host name` | The name is wrong, or DNS is down |
 
 A client that has a TLS config holds on to it. Close the config yourself only
 once no client uses it.

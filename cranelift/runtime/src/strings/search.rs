@@ -504,7 +504,7 @@ mod tests {
 
         unsafe {
             assert_eq!(crate::host_fs::pith_fs_write(ptr, b"x\0".as_ptr() as *const i8), 0);
-            assert!(crate::process::pith_exec_output(ptr).is_null());
+            assert!(crate::ffi_util::unbox_result(crate::process::pith_exec_output(ptr)).is_err());
             assert_eq!(crate::encoding::pith_b64_decode(std::ptr::null()), 0);
             assert_eq!(pith_cstring_index_of(std::ptr::null(), ptr), -1);
             assert_eq!(pith_cstring_contains(ptr, b"x\0".as_ptr() as *const i8), 0);

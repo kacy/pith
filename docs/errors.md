@@ -1596,7 +1596,7 @@ warning[E312]: this call takes 'self.mu', which is already held here; a mutex is
   fix: call a version that expects the lock held, marked `holding`, or release the mutex before the call
 ```
 
-### E313: assignment into an index of a String or Bytes
+### E313: assignment into a String, Bytes or tuple
 
 A `String` and a `Bytes` value are immutable, so `s[i] = v` and `b[i] += 1`
 are refused. Build a new value instead, or keep bytes that change in a
@@ -1608,6 +1608,9 @@ error[E313]: cannot assign into an index of a Bytes: the value is immutable
              ^
   fix: build a new value, or use a ByteBuffer for bytes that change
 ```
+
+A tuple is immutable too, so `t.0 = v` is refused. Build a new tuple, or use a
+struct for fields that change.
 
 ### E314: an argument label that does not match its parameter
 

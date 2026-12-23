@@ -126,7 +126,7 @@ Tasks stay simple:
 - `task.is_done()`
 - `task.detach()`
 
-`await` consumes the task. The first `await` of a handle gets the result, and any other `await` of the same handle gets a zero result (`0` for an `Int`, an empty `String`), whether it runs after the first or at the same time in another task. Both backends behave this way, so a task's result is handed out once.
+`await` consumes the task. The first `await` of a handle gets the result. Any other `await` of the same handle is a runtime error, whether it runs after the first or at the same time in another task, and so is an `await` of a detached task. Both backends behave this way. The result carries the task's reference count, so only one `await` can have it.
 
 `await_ctx(task, ctx)` returns `T!WaitError`. If the context is cancelled or reaches its deadline, the wait stops and returns an error. The task can keep running unless the task body is also checking a cancelled context.
 

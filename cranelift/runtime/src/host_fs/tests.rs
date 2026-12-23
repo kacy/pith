@@ -100,11 +100,11 @@ fn invalid_file_paths_return_safe_defaults() {
         assert_eq!(pith_file_exists(ptr), 0);
         assert_eq!(pith_file_size(ptr), -1);
         assert_eq!(pith_file_mtime(ptr), -1);
-        assert_eq!(pith_write_file(ptr, b"x\0".as_ptr() as *const i8), 0);
-        assert!(pith_read_file(ptr).is_null());
+        assert!(unbox_result(pith_write_file(ptr, b"x\0".as_ptr() as *const i8)).is_err());
+        assert!(unbox_result(pith_read_file(ptr)).is_err());
         assert_eq!(pith_os_chdir(ptr), 0);
         assert_eq!(pith_remove_tree(ptr), 0);
-        assert_eq!(pith_file_open_read(ptr), 0);
+        assert!(unbox_result(pith_file_open_read(ptr)).is_err());
     }
 }
 
@@ -116,8 +116,8 @@ fn whole_file_write_append_and_read_round_trip() {
     let second = cstring(" world");
 
     unsafe {
-        assert_eq!(pith_write_file(path.as_ptr(), first.as_ptr()), 1);
-        assert_eq!(pith_append_file(path.as_ptr(), second.as_ptr()), 1);
+        assert_eq!(unbox_result(pith_write_file(path.as_ptr(), first.as_ptr())), Ok(1));
+        assert_eq!(unbox_result(pith_append_file(path.as_ptr(), second.as_ptr())), Ok(1));
     }
     assert_eq!(
         std::fs::read_to_string(&scratch.0).unwrap(),
@@ -126,19 +126,53 @@ fn whole_file_write_append_and_read_round_trip() {
     );
 
     // read it back through the entry point that builds a pith C string.
-    let read = unsafe { pith_read_file(path.as_ptr()) };
-    assert!(!read.is_null());
+    let read = unsafe { unbox_result(pith_read_file(path.as_ptr())) }.unwrap() as *const i8;
     let text = unsafe { std::ffi::CStr::from_ptr(read) }.to_str().unwrap();
     assert_eq!(text, "hello world");
 }
 
 #[test]
-fn reading_a_missing_file_reports_failure() {
+fn a_failure_names_the_file_and_the_reason() {
     let scratch = Scratch::new("missing");
     let path = scratch.cstr();
+    let shown = scratch.0.display();
+    let missing = "No such file or directory (os error 2)";
+    let text = cstring("text");
     unsafe {
-        assert!(pith_read_file(path.as_ptr()).is_null());
-        assert_eq!(pith_read_file_bytes(path.as_ptr()), 0);
+        assert_eq!(
+            unbox_result(pith_read_file(path.as_ptr())),
+            Err(format!("read_file failed: {shown}: {missing}"))
+        );
+        assert_eq!(
+            unbox_result(pith_read_file_bytes(path.as_ptr())),
+            Err(format!("read_file_bytes failed: {shown}: {missing}"))
+        );
+        assert_eq!(
+            unbox_result(pith_read_file_bytes_range(path.as_ptr(), 0, 4)),
+            Err(format!("read_file_bytes_range failed: {shown}: {missing}"))
+        );
+        assert_eq!(
+            unbox_result(pith_file_open_read(path.as_ptr())),
+            Err(format!("file_open_read failed: {shown}: {missing}"))
+        );
+        // a write names the file too, whatever stopped it.
+        let nested = cstring(&format!("{shown}/child"));
+        for (builtin, wrote) in [
+            ("write_file", pith_write_file(nested.as_ptr(), text.as_ptr())),
+            ("append_file", pith_append_file(nested.as_ptr(), text.as_ptr())),
+            ("file_open_write", pith_file_open_write(nested.as_ptr())),
+        ] {
+            assert_eq!(
+                unbox_result(wrote),
+                Err(format!("{builtin} failed: {shown}/child: {missing}"))
+            );
+        }
+        // bytes that are not text fail the text read, and say so.
+        std::fs::write(&scratch.0, [0xffu8, 0xfe]).unwrap();
+        assert_eq!(
+            unbox_result(pith_read_file(path.as_ptr())),
+            Err(format!("read_file failed: {shown}: stream did not contain valid UTF-8"))
+        );
     }
 }
 
@@ -148,14 +182,12 @@ fn streaming_writes_then_reads_back_a_chunk_at_a_time() {
     let path = scratch.cstr();
 
     unsafe {
-        let out = pith_file_open_append(path.as_ptr());
-        assert_ne!(out, 0);
+        let out = unbox_result(pith_file_open_append(path.as_ptr())).unwrap();
         let chunk = cstring("abcdef");
         assert_eq!(unbox_result(pith_file_write(out, chunk.as_ptr())), Ok(6));
         pith_file_close(out);
 
-        let input = pith_file_open_read(path.as_ptr());
-        assert_ne!(input, 0);
+        let input = unbox_result(pith_file_open_read(path.as_ptr())).unwrap();
         // two short reads must not both start at the beginning: the second
         // one continues where the first stopped.
         let first = pith_file_read(input, 3);
@@ -200,8 +232,7 @@ fn an_empty_write_succeeds_and_a_failed_one_names_the_error() {
     let scratch = Scratch::new("empty-write");
     let path = scratch.cstr();
     unsafe {
-        let out = pith_file_open_write(path.as_ptr());
-        assert_ne!(out, 0);
+        let out = unbox_result(pith_file_open_write(path.as_ptr())).unwrap();
         let empty = cstring("");
         assert_eq!(unbox_result(pith_file_write(out, empty.as_ptr())), Ok(0));
         pith_file_close(out);
@@ -210,8 +241,7 @@ fn an_empty_write_succeeds_and_a_failed_one_names_the_error() {
             Err("file_write failed: invalid or closed file handle".to_string())
         );
 
-        let input = pith_file_open_read(path.as_ptr());
-        assert_ne!(input, 0);
+        let input = unbox_result(pith_file_open_read(path.as_ptr())).unwrap();
         let data = cstring("x");
         assert_eq!(unbox_result(pith_file_write(input, empty.as_ptr())), Ok(0));
         assert_eq!(
@@ -221,8 +251,7 @@ fn an_empty_write_succeeds_and_a_failed_one_names_the_error() {
         pith_file_close(input);
 
         if std::path::Path::new("/dev/full").exists() {
-            let full = pith_file_open_write(c"/dev/full".as_ptr());
-            assert_ne!(full, 0);
+            let full = unbox_result(pith_file_open_write(c"/dev/full".as_ptr())).unwrap();
             assert_eq!(
                 unbox_result(pith_file_write(full, data.as_ptr())),
                 Err("file_write failed: No space left on device (os error 28)".to_string())
@@ -240,8 +269,7 @@ fn a_cloned_handle_shares_the_files_offset() {
     std::fs::write(&scratch.0, b"abcdef").unwrap();
     let path = scratch.cstr();
 
-    let handle = unsafe { pith_file_open_read(path.as_ptr()) };
-    assert_ne!(handle, 0);
+    let handle = unsafe { unbox_result(pith_file_open_read(path.as_ptr())) }.unwrap();
 
     let clone = clone_file(handle).expect("open handle should clone");
     let mut first = [0u8; 3];
@@ -406,26 +434,26 @@ fn read_file_bytes_batch_and_range_cover_edges_and_ownership() {
     let f1_c = CString::new(f1.to_str().unwrap()).unwrap();
     let missing_c = CString::new(missing.to_str().unwrap()).unwrap();
     unsafe {
-        let mid = pith_read_file_bytes_range(f1_c.as_ptr(), 6, 4);
+        let mid = unbox_result(pith_read_file_bytes_range(f1_c.as_ptr(), 6, 4)).unwrap();
         assert_eq!(crate::bytes::with_bytes(mid, <[u8]>::to_vec), Some(b"beta".to_vec()));
         crate::bytes::pith_bytes_release(mid);
 
-        let tail = pith_read_file_bytes_range(f1_c.as_ptr(), 11, 100);
+        let tail = unbox_result(pith_read_file_bytes_range(f1_c.as_ptr(), 11, 100)).unwrap();
         assert_eq!(crate::bytes::with_bytes(tail, <[u8]>::to_vec), Some(b"gamma\n".to_vec()));
         crate::bytes::pith_bytes_release(tail);
 
-        let past_eof = pith_read_file_bytes_range(f1_c.as_ptr(), 999, 10);
+        let past_eof = unbox_result(pith_read_file_bytes_range(f1_c.as_ptr(), 999, 10)).unwrap();
         assert_eq!(crate::bytes::with_bytes(past_eof, <[u8]>::to_vec), Some(Vec::new()));
         crate::bytes::pith_bytes_release(past_eof);
 
-        let zero_len = pith_read_file_bytes_range(f1_c.as_ptr(), 0, 0);
+        let zero_len = unbox_result(pith_read_file_bytes_range(f1_c.as_ptr(), 0, 0)).unwrap();
         assert_eq!(crate::bytes::with_bytes(zero_len, <[u8]>::to_vec), Some(Vec::new()));
         crate::bytes::pith_bytes_release(zero_len);
 
-        assert_eq!(pith_read_file_bytes_range(f1_c.as_ptr(), -1, 4), 0);
-        assert_eq!(pith_read_file_bytes_range(f1_c.as_ptr(), 0, -1), 0);
-        assert_eq!(pith_read_file_bytes_range(missing_c.as_ptr(), 0, 4), 0);
-        assert_eq!(pith_read_file_bytes_range(std::ptr::null(), 0, 4), 0);
+        assert!(unbox_result(pith_read_file_bytes_range(f1_c.as_ptr(), -1, 4)).is_err());
+        assert!(unbox_result(pith_read_file_bytes_range(f1_c.as_ptr(), 0, -1)).is_err());
+        assert!(unbox_result(pith_read_file_bytes_range(missing_c.as_ptr(), 0, 4)).is_err());
+        assert!(unbox_result(pith_read_file_bytes_range(std::ptr::null(), 0, 4)).is_err());
     }
 
     // Named pipe (FIFO) must never block open(2) in batch or range reads.
@@ -433,7 +461,7 @@ fn read_file_bytes_batch_and_range_cover_edges_and_ownership() {
     let fifo_c = CString::new(fifo.to_str().unwrap()).unwrap();
     unsafe {
         assert_eq!(libc::mkfifo(fifo_c.as_ptr(), 0o600), 0);
-        assert_eq!(pith_read_file_bytes_range(fifo_c.as_ptr(), 0, 64), 0);
+        assert!(unbox_result(pith_read_file_bytes_range(fifo_c.as_ptr(), 0, 64)).is_err());
         let paths = crate::collections::list::pith_list_new(8, 1);
         let cs = crate::pith_copy_bytes_to_cstring(fifo.to_str().unwrap().as_bytes());
         crate::collections::list::pith_list_push_value_owned(paths, cs as i64);

@@ -2,7 +2,7 @@
 
 use crate::driver::{bootstrap_ir_driver_from_seed, find_ir_driver, ir_runtime_abi, IR_ABI_PREFIX};
 use crate::temp_run::describe_exit;
-use crate::toolchain::{apply_pith_home, combined_output, safe_arg_path};
+use crate::toolchain::{apply_compiler_env, combined_output, safe_arg_path};
 use pith_codegen::runtime_imports::RUNTIME_ABI;
 use std::env;
 use std::fs;
@@ -28,7 +28,7 @@ pub(crate) fn get_ir_from_compiler(path: &str, emit_tests: bool) -> Result<Strin
         None => bootstrap_ir_driver_from_seed()?,
     };
     let mut command = Command::new(&driver);
-    apply_pith_home(&mut command);
+    apply_compiler_env(&mut command);
     command.arg("--combined");
     if emit_tests {
         command.arg("--tests");

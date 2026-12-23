@@ -1,0 +1,42 @@
+# the decoder generated for a flat struct used to keep the backslashes of a string
+# as they were written, so "Jos\u00e9" stayed that way, and a key written with an
+# escape was taken for one the struct does not have. the second half let a
+# document say one thing to a validator and another to the decoder.
+#
+# every line here also goes through json.parse, which has always decoded them, and
+# the two must agree.
+
+import std.json as json
+
+struct User:
+    pub name: String
+    pub city: String
+    pub age: Int
+
+fn through_parser(text: String) -> String:
+    root := json.parse(text)
+    name := json.object_get_string(root, "name")
+    city := json.object_get_string(root, "city")
+    return "{name}|{city}|{json.object_get_int(root, "age")}"
+
+fn show(label: String, text: String):
+    got := json.decode_text[User](text)
+    if got.is_err:
+        print("{label}: {got.err.message}")
+        return
+    user := got.ok
+    line := "{user.name}|{user.city}|{user.age}"
+    print("{label}: {line}")
+    assert_eq(line, through_parser(text))
+
+fn main():
+    show("every escape", "\{\"name\":\"a\\\"b\\\\c\\/d\\te\",\"city\":\"\\u00e9\\u4e2d\",\"age\":1}")
+    show("surrogate pair", "\{\"name\":\"\\ud83d\\ude00\",\"city\":\"x\",\"age\":2}")
+    show("escaped keys", "\{\"\\u006eame\":\"x\",\"ag\\u0065\":3,\"c\\u0069ty\":\"y\"}")
+    show("escaped key repeats a field", "\{\"name\":\"first\",\"n\\u0061me\":\"second\",\"city\":\"\",\"age\":4}")
+    show("escaped key for no field", "\{\"name\":\"n\",\"\\u007a\":[1,\"\\\"\"],\"city\":\"c\",\"age\":5}")
+    show("backslash before the quote", "\{\"name\":\"ends \\\\\",\"city\":\"\\\\\",\"age\":6}")
+    show("long value", "\{\"name\":\"" + "x".repeat(40) + "\\n" + "y".repeat(40) + "\",\"city\":\"\",\"age\":7}")
+    show("no such escape", "\{\"name\":\"bad \\q\",\"city\":\"\",\"age\":8}")
+    show("no such escape in a key", "\{\"name\":\"n\",\"b\\qd\":1,\"city\":\"\",\"age\":9}")
+    show("half a surrogate pair", "\{\"name\":\"\\ud800\",\"city\":\"\",\"age\":10}")

@@ -6,7 +6,51 @@
 //! insert/add allocates via `From<&KeyRef> for OwnedKey`.
 
 use hashbrown::Equivalent;
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher};
+use std::sync::OnceLock;
+
+/// How a `Map` and a `Set` hash their keys: ahash, which is also hashbrown's
+/// default, under keys picked at random once per process.
+///
+/// hashbrown's default leaves ahash on its built-in keys, so every pith program
+/// hashed alike. strings chosen once to share a hash then did so everywhere, and
+/// a 1.4 MB form of them held a server's core for twelve seconds. all of the keys
+/// have to be secret: ahash multiplies string data by two of them, so changing
+/// only the state a hash starts from leaves those strings equal.
+#[derive(Clone, Copy, Default)]
+pub(super) struct SeededState;
+
+impl BuildHasher for SeededState {
+    type Hasher = ahash::AHasher;
+
+    #[inline(always)]
+    fn build_hasher(&self) -> Self::Hasher {
+        match HASH_KEYS.get() {
+            Some(keys) => keys.build_hasher(),
+            None => pick_hash_keys().build_hasher(),
+        }
+    }
+}
+
+static HASH_KEYS: OnceLock<ahash::RandomState> = OnceLock::new();
+
+/// pick the keys from the randomness std keys its own maps with, or from the
+/// value of `PITH_HASH_SEED`, which makes a run's map order repeatable. the
+/// `pith` command sets it for the compiler: that input is the user's own code,
+/// and the same code should build the same way every time.
+#[cold]
+#[inline(never)]
+fn pick_hash_keys() -> &'static ahash::RandomState {
+    HASH_KEYS.get_or_init(|| {
+        // a value that is not a number is a fixed seed all the same
+        let fixed = std::env::var("PITH_HASH_SEED").ok().map(|text| text.parse::<u64>().unwrap_or(0));
+        let key = |n: u64| match fixed {
+            Some(seed) => seed.wrapping_add(n),
+            None => std::collections::hash_map::RandomState::new().hash_one(n),
+        };
+        ahash::RandomState::with_seeds(key(0), key(1), key(2), key(3))
+    })
+}
 
 /// Maximum byte length stored inline inside [`OwnedKey`] without a heap allocation.
 pub const INLINE_KEY_MAX: usize = 22;

@@ -2055,17 +2055,19 @@ struct AliasGroups:
 
 fn alias_groups(st: AliasSolve) -> AliasGroups:
     g := AliasGroups(own: {}, all: {}, mutated: {}, deep: {}, escaped: {}, param_escaped: {}, members: {})
-    for l in st.parent.keys():
+    # in declaration order. a map's own order changes from run to run, and an error
+    # names the first member and the first source it finds here.
+    for l in st.parent.keys().sort():
         root := uf_find(st, l)
         g.members.get_or_insert(root, []).push(l)
-    for l, val in st.srcs:
+    for l in st.srcs.keys().sort():
         root := uf_find(st, l)
-        for s in val:
+        for s in st.srcs[l]:
             add_local_source(g.own, root, s)
             add_local_source(g.all, root, s)
-    for l, val in st.held_srcs:
+    for l in st.held_srcs.keys().sort():
         root := uf_find(st, l)
-        for s in val:
+        for s in st.held_srcs[l]:
             add_local_source(g.all, root, s)
     for l, val in st.muts:
         mark_site(g.mutated, uf_find(st, l), val)
@@ -2715,7 +2717,7 @@ fn note_consumed(consumed: Map[String, String], moved: List[String], code: Strin
 
 fn report_alias_errors(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups):
     file := af.files[body.module]
-    for root in g.members.keys():
+    for root in g.members.keys().sort():
         own := list_of(g.own, root)
         if g.mutated.contains_key(root):
             mut_srcs := if g.deep.contains_key(root): list_of(g.all, root) else: own
@@ -2733,10 +2735,10 @@ fn report_alias_errors(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasG
             for src in list_of(g.all, root):
                 if not own.contains(src):
                     report_shared_change(af, body, src, body.decl, "is stored into a value '" + get_node(body.decl).value + "' was handed")
-    for src, val in st.direct_mut:
-        report_shared_change(af, body, src, val, "is changed in place")
-    for src, val in st.direct_esc:
-        report_shared_change(af, body, src, val, "is handed where the checker cannot follow it")
+    for src in st.direct_mut.keys().sort():
+        report_shared_change(af, body, src, st.direct_mut[src], "is changed in place")
+    for src in st.direct_esc.keys().sort():
+        report_shared_change(af, body, src, st.direct_esc[src], "is handed where the checker cannot follow it")
 
 # a module global or a frozen field whose buffer `how` at `site`
 fn report_shared_change(af: AliasFlow, body: AliasBody, src: String, site: Int, how: String):

@@ -538,6 +538,24 @@ pub unsafe extern "C" fn pith_cstring_byte_at(s: *const i8, index: i64) -> i64 {
     unsafe { with_cstr_bytes(s, |bytes| byte_at_impl(bytes, index)) }.unwrap_or(-1)
 }
 
+/// `pith_cstring_byte_at` for `ord(s[i])` and `s[i] == "c"`: an index out of
+/// range is the runtime error `s[i]` gives on its own, so a scan for a byte the
+/// text does not have stops there and does not run on for good.
+///
+/// # Safety
+/// s must be a valid null-terminated C string or garbage (checked).
+#[no_mangle]
+pub unsafe extern "C" fn pith_cstring_byte_at_strict(s: *const i8, index: i64) -> i64 {
+    // SAFETY: `s` is null or a valid null-terminated C string for this call.
+    let read = unsafe {
+        with_cstr_bytes(s, |bytes| match byte_at_impl(bytes, index) {
+            -1 => string_index_oob_fail(index, bytes.len() as i64),
+            byte => byte,
+        })
+    };
+    read.unwrap_or_else(|| invalid_string_handle_exit())
+}
+
 fn trim_left_impl(slice: &[u8]) -> *mut i8 {
     let mut start = 0usize;
     while start < slice.len() && matches!(slice[start], b' ' | b'\t' | b'\n' | b'\r') {

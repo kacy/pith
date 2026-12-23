@@ -12,20 +12,24 @@ VOID_METHODS := "reverse,clear,push,remove,insert,add,list_remove,list_clear,lis
 STRING_RETURNING_METHODS := "trim,substring,to_upper,to_lower,reverse,replace,repeat,pad_left,pad_right,char_at,join,list_join,list_join_int,read_file,env,chr"
 
 # fallible builtins, grouped by how the ir carries their result (see the result
-# encoding in docs/ir-contract.md). parse_int and parse_float return the
-# (is_ok, payload) register pair and are handled directly in
-# ir_builtin_result_retkind.
-RESULT_INT_FUNCS := "file_open_read,file_open_write,file_open_append,byte_buffer_write_byte,tcp_connect,tcp_listen,tcp_accept,unix_connect,unix_listen,unix_accept,process_spawn,process_spawn_argv,process_output_argv,crypto_x25519_keygen,crypto_p256_keygen,crypto_p384_keygen"
-# the writes that report a byte count. like the parsers they return the
-# (is_ok, payload) pair in two registers, reached by rcall, and hold the tuple
-# kind wherever a call site keeps the result as a box: a count of 0 (an empty
-# write) is a success, where the zero sentinel of result_int read it as a
-# failure, and the error carries the runtime's own reason (#1153, #1162).
-RESULT_BOX_INT_FUNCS := "byte_buffer_write,byte_buffer_write_string_utf8,pith_byte_buffer_write_int,file_write,file_write_bytes,tcp_write,tcp_write_bytes,pith_tcp_write_all_buf,process_write,process_write_bytes"
+# encoding in docs/ir-contract.md). these four hold the ones that report a
+# failure as a zero, so all their error can say is "<name> failed".
+RESULT_INT_FUNCS := "byte_buffer_write_byte,tcp_accept,unix_accept,crypto_x25519_keygen,crypto_p256_keygen,crypto_p384_keygen"
+RESULT_STRING_FUNCS := "bytes_to_string_utf8,bytes_substring_utf8,file_read,tcp_read,process_read,process_read_err"
+RESULT_BYTES_FUNCS := "term_read,b64_decode,from_hex,file_read_bytes,tcp_read_bytes,process_read_bytes,process_read_err_bytes,crypto_x25519_public_key,crypto_x25519_shared_secret,crypto_aes_128_gcm_seal,crypto_aes_128_gcm_open,crypto_aes_256_gcm_seal,crypto_aes_256_gcm_open,crypto_chacha20_poly1305_seal,crypto_chacha20_poly1305_open,crypto_sign_rsa_pss_sha256_pkcs8,crypto_sign_rsa_pkcs1_sha256_pkcs8,crypto_sign_ed25519_pkcs8,crypto_sign_ecdsa_p256_sha256_pkcs8,crypto_sign_ecdsa_p256_sha256_asn1_pkcs8,crypto_sign_rsa_pss_sha384_pkcs8,crypto_sign_rsa_pss_sha512_pkcs8,crypto_sign_rsa_pkcs1_sha384_pkcs8,crypto_sign_rsa_pkcs1_sha512_pkcs8,crypto_sign_ecdsa_p384_sha384_asn1_pkcs8,crypto_blake2b,crypto_argon2id,zstd_compress,zstd_decompress"
+
+# the fallible builtins that return the (is_ok, payload) pair in two registers,
+# reached by rcall, one table per kind of ok value (parse_float, the only float,
+# is handled directly). they hold the tuple kind wherever a call site keeps the
+# result as a box. the error carries the runtime's own reason, so a builtin
+# whose failure depends on the outside world belongs here: which file, which
+# address, and what the system said about it. so does one that can succeed with
+# a zero, such as an empty write (#1153, #1162).
+PAIR_INT_FUNCS := "parse_int,byte_buffer_write,byte_buffer_write_string_utf8,pith_byte_buffer_write_int,file_open_read,file_open_write,file_open_append,file_write,file_write_bytes,tcp_connect,tcp_listen,tcp_write,tcp_write_bytes,pith_tcp_write_all_buf,unix_connect,unix_listen,process_spawn,process_spawn_argv,process_output_argv,process_write,process_write_bytes"
+PAIR_BOOL_FUNCS := "write_file,append_file,write_file_bytes,append_file_bytes"
+PAIR_STRING_FUNCS := "read_file,fs_real_path,exec_output,dns_resolve"
+PAIR_BYTES_FUNCS := "read_file_bytes,read_file_bytes_range"
 OPT_PAIR_BUILTINS := "pith_list_get_opt_pair,pith_list_first_opt_pair,pith_list_last_opt_pair,pith_map_get_cstr_opt_pair,pith_map_get_cstr_substr_opt_pair,pith_map_get_cstr_buf_opt_pair,pith_map_get_ikey_opt_pair,pith_map_get_bkey_opt_pair,pith_map_get_bkey_slice_opt_pair,pith_channel_recv_pair,pith_channel_try_recv_pair"
-RESULT_BOOL_FUNCS := "write_file,append_file,write_file_bytes,append_file_bytes"
-RESULT_STRING_FUNCS := "read_file,exec_output,dns_resolve,bytes_to_string_utf8,bytes_substring_utf8,file_read,tcp_read,process_read,process_read_err"
-RESULT_BYTES_FUNCS := "term_read,read_file_bytes,read_file_bytes_range,b64_decode,from_hex,file_read_bytes,tcp_read_bytes,process_read_bytes,process_read_err_bytes,crypto_x25519_public_key,crypto_x25519_shared_secret,crypto_aes_128_gcm_seal,crypto_aes_128_gcm_open,crypto_aes_256_gcm_seal,crypto_aes_256_gcm_open,crypto_chacha20_poly1305_seal,crypto_chacha20_poly1305_open,crypto_sign_rsa_pss_sha256_pkcs8,crypto_sign_rsa_pkcs1_sha256_pkcs8,crypto_sign_ed25519_pkcs8,crypto_sign_ecdsa_p256_sha256_pkcs8,crypto_sign_ecdsa_p256_sha256_asn1_pkcs8,crypto_sign_rsa_pss_sha384_pkcs8,crypto_sign_rsa_pss_sha512_pkcs8,crypto_sign_rsa_pkcs1_sha384_pkcs8,crypto_sign_rsa_pkcs1_sha512_pkcs8,crypto_sign_ecdsa_p384_sha384_asn1_pkcs8,crypto_blake2b,crypto_argon2id,zstd_compress,zstd_decompress"
 
 # the tables above as sets, one per table, built the first time any of them
 # is asked and read by key from then on. the comma-joined strings stay the
@@ -45,10 +49,8 @@ mut bool_returning_methods: Set[String] := {}
 mut void_methods: Set[String] := {}
 mut string_returning_methods: Set[String] := {}
 mut result_int_funcs: Set[String] := {}
-mut result_box_int_funcs: Set[String] := {}
-mut pair_builtin_funcs: Set[String] := {}
+mut pair_builtin_ok_kinds: Map[String, String] := {}
 mut opt_pair_builtin_funcs: Set[String] := {}
-mut result_bool_funcs: Set[String] := {}
 mut result_string_funcs: Set[String] := {}
 mut result_bytes_funcs: Set[String] := {}
 
@@ -57,6 +59,10 @@ fn ir_csv_set(csv: String) -> Set[String]:
     for item in csv.split(","):
         members.add(item)
     return members
+
+fn ir_add_pair_ok_kinds(ok_kind: String, csv: String):
+    for name in csv.split(","):
+        pair_builtin_ok_kinds.insert(name, ok_kind)
 
 fn ir_build_metadata_sets():
     if ir_metadata_sets_built:
@@ -73,10 +79,12 @@ fn ir_build_metadata_sets():
     void_methods = ir_csv_set(VOID_METHODS)
     string_returning_methods = ir_csv_set(STRING_RETURNING_METHODS)
     result_int_funcs = ir_csv_set(RESULT_INT_FUNCS)
-    result_box_int_funcs = ir_csv_set(RESULT_BOX_INT_FUNCS)
-    pair_builtin_funcs = ir_csv_set("parse_int,parse_float," + RESULT_BOX_INT_FUNCS)
+    ir_add_pair_ok_kinds("float", "parse_float")
+    ir_add_pair_ok_kinds("int", PAIR_INT_FUNCS)
+    ir_add_pair_ok_kinds("bool", PAIR_BOOL_FUNCS)
+    ir_add_pair_ok_kinds("string", PAIR_STRING_FUNCS)
+    ir_add_pair_ok_kinds("bytes", PAIR_BYTES_FUNCS)
     opt_pair_builtin_funcs = ir_csv_set(OPT_PAIR_BUILTINS)
-    result_bool_funcs = ir_csv_set(RESULT_BOOL_FUNCS)
     result_string_funcs = ir_csv_set(RESULT_STRING_FUNCS)
     result_bytes_funcs = ir_csv_set(RESULT_BYTES_FUNCS)
 
@@ -91,7 +99,7 @@ pub fn ir_is_float_returning_func(fname: String) -> Bool:
 # the builtins the emitter types as returning a bool. several are
 # did-it-work calls (os_set_env, fs_remove_tree, the crypto verifiers):
 # they report failure as a plain false and are absent from
-# RESULT_BOOL_FUNCS, so nothing here goes through the result abi.
+# PAIR_BOOL_FUNCS, so nothing here goes through the result abi.
 pub fn ir_is_bool_returning_func(fname: String) -> Bool:
     ir_build_metadata_sets()
     return bool_returning_funcs.contains(fname)
@@ -104,7 +112,7 @@ pub fn ir_is_int_returning_func(fname: String) -> Bool:
     return int_returning_funcs.contains(fname)
 
 # the builtins the emitter types as returning a string. a few names are
-# also in RESULT_STRING_FUNCS (read_file, exec_output); those two tables do
+# also in PAIR_STRING_FUNCS (read_file, exec_output); those two tables do
 # different jobs: the fallible one decides how the result is carried, this
 # one names the type of the value inside it.
 pub fn ir_is_string_returning_func(fname: String) -> Bool:
@@ -112,7 +120,7 @@ pub fn ir_is_string_returning_func(fname: String) -> Bool:
     return string_returning_funcs.contains(fname)
 
 # the builtins the emitter types as returning bytes. most entries are also
-# in RESULT_BYTES_FUNCS, so the call itself yields a result; what this
+# in RESULT_BYTES_FUNCS or PAIR_BYTES_FUNCS, so the call yields a result; what this
 # table describes is the payload type, not the shape of the return.
 pub fn ir_is_bytes_returning_func(fname: String) -> Bool:
     ir_build_metadata_sets()
@@ -143,18 +151,15 @@ pub fn ir_is_known_returning_func(fname: String) -> Bool:
 
 # the ir retkind of a fallible builtin's result. the match order is preserved
 # from the original hand-written chain so every function's retkind is unchanged.
-# the parsers and the byte-count writes return the (is_ok, payload) register
-# pair, so a zero is a value like any other and the error carries the
-# runtime's own message; "tuple" is the kind of the box a call site folds that
-# pair into where it keeps the result whole.
+# "tuple" is a builtin that returns the (is_ok, payload) register pair: it is
+# the kind of the box a call site folds that pair into where it keeps the
+# result whole.
 pub fn ir_builtin_result_retkind(name: String) -> String:
     ir_build_metadata_sets()
-    if name == "parse_int" or name == "parse_float" or result_box_int_funcs.contains(name):
+    if pair_builtin_ok_kinds.contains_key(name):
         return "tuple"
     if result_int_funcs.contains(name):
         return "result_int"
-    if result_bool_funcs.contains(name):
-        return "result_bool"
     if result_string_funcs.contains(name):
         return "string"
     if result_bytes_funcs.contains(name):
@@ -166,7 +171,7 @@ pub fn ir_builtin_result_retkind(name: String) -> String:
 # emitter asks it at every call site it lowers.
 pub fn ir_is_pair_builtin_name(name: String) -> Bool:
     ir_build_metadata_sets()
-    return pair_builtin_funcs.contains(name)
+    return pair_builtin_ok_kinds.contains_key(name)
 
 ## true when `name` is an optional register-pair runtime getter reached via `rcall`.
 pub fn ir_is_opt_pair_builtin_name(name: String) -> Bool:
@@ -196,22 +201,18 @@ pub fn ir_opt_getter_pair_name(name: String) -> String:
 # to a table cannot leave its message out of the string table.
 pub fn ir_sentinel_result_builtin_names() -> List[String]:
     mut names: List[String] := []
-    for table in [RESULT_INT_FUNCS, RESULT_BOOL_FUNCS, RESULT_STRING_FUNCS, RESULT_BYTES_FUNCS]:
+    for table in [RESULT_INT_FUNCS, RESULT_STRING_FUNCS, RESULT_BYTES_FUNCS]:
         names.extend(table.split(","))
     return names
 
-# the ok-value kind for a builtin whose result is carried as result_int/bool,
-# or as the box the parsers and the byte-count writes return.
+# the ok-value kind for a builtin whose result is carried as result_int, or as
+# the box a register pair is folded into.
 pub fn ir_builtin_result_ok_kind(name: String) -> String:
-    legacy_kind := ir_builtin_result_retkind(name)
-    if legacy_kind == "result_int":
+    ir_build_metadata_sets()
+    if let ok_kind = pair_builtin_ok_kinds.get(name):
+        return ok_kind
+    if result_int_funcs.contains(name):
         return "int"
-    if legacy_kind == "result_bool":
-        return "bool"
-    if name == "parse_int" or result_box_int_funcs.contains(name):
-        return "int"
-    if name == "parse_float":
-        return "float"
     return ""
 
 # whether a method call yields a bool. type inference answers "bool" for

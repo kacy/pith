@@ -401,6 +401,7 @@ fn split(func: &mut Function, lp: &Counted) {
 
     // the header runs only for a pass that is really taken
     let InstructionData::Brif { blocks: arms, .. } = func.dfg.insts[lp.branch] else {
+        // panic-guard: `counted` matched this instruction as a brif, and nothing has replaced it since
         unreachable!("`counted` matched a brif");
     };
     let arm = |i: usize| -> (Block, Vec<BlockArg>) {

@@ -3619,6 +3619,38 @@ fn struct_field_has_default(struct_name: String, field_name: String) -> Bool:
 pub fn c_struct_field_default_node(struct_name: String, field_name: String) -> Int:
     return struct_field_default_nodes.get_default(struct_name + "." + field_name, -1)
 
+# whether evaluating `idx` calls a function by name. building a struct or an enum
+# value does not count, nor does a method on a value: those mean the same in every
+# module.
+fn default_calls_function(idx: Int) -> Bool:
+    node := get_node(idx)
+    if (node.kind == "call" or node.kind == "method_call") and node.children.len() > 0:
+        callee := get_node(node.children[0])
+        made := c_get_expr_type(idx)
+        builds := made >= 0 and get_type_info(made).name == callee.value
+        # a builtin has no declaration, and is the same function everywhere
+        known := lookup_binding_index(builtin_scope_id(), callee.value)
+        builtin := node.kind == "call" and known >= 0 and binding_decl_node_at(known) < 0
+        if callee.kind == "ident" and not builds and not builtin:
+            return true
+    for child in node.children:
+        if default_calls_function(child):
+            return true
+    return false
+
+# a field left out takes its default, which is built where the struct is. in
+# another module the function a default calls is out of reach, or worse, is a
+# different function with the same name, so the field has to be given there.
+fn check_omitted_field_default(name: String, struct_tid: Int, field: String) -> Bool:
+    owner := struct_declared_module(struct_tid)
+    if owner.len() == 0 or owner == current_checker_module_path:
+        return true
+    default_idx := c_struct_field_default_node(name, field)
+    if default_idx < 0 or not default_calls_function(default_idx):
+        return true
+    report_error_with_fix("E321", "the default of '" + field + "' in " + name + " calls a function, which only module '" + owner + "' can do", "give '" + field + "' a value here, or add a function to '" + owner + "' that builds the struct")
+    return false
+
 fn struct_min_required_fields(struct_name: String, info: TypeInfo) -> Int:
     mut min_required := info.fields.len()
     while min_required > 0:
@@ -5532,6 +5564,8 @@ fn check_config_decode_call(index_node: Node, arg_indices: List[Int], scope_id: 
         if i < target_info.field_pub.len() and not target_info.field_pub[i]:
             report_error("E219", "config.decode target field must be public: " + field_name)
             return TID_ERR
+        if not check_omitted_field_default(target_info.name, target_tid, field_name):
+            return TID_ERR
         if i < target_info.field_types.len():
             field_tid := target_info.field_types[i]
             if not json_decode_field_supported(field_tid):
@@ -5574,6 +5608,8 @@ fn check_json_decode_call(index_node: Node, arg_indices: List[Int], scope_id: In
     for field_name, i in target_info.fields:
         if i < target_info.field_pub.len() and not target_info.field_pub[i]:
             report_error("E219", "json.decode target field must be public: " + field_name)
+            return TID_ERR
+        if not check_omitted_field_default(target_info.name, target_tid, field_name):
             return TID_ERR
         if i < target_info.field_types.len():
             field_tid := target_info.field_types[i]
@@ -5660,6 +5696,8 @@ fn check_config_file_decode_call(index_node: Node, arg_indices: List[Int], scope
     for field_name, i in target_info.fields:
         if i < target_info.field_pub.len() and not target_info.field_pub[i]:
             report_error("E219", "config typed file decode target field must be public: " + field_name)
+            return TID_ERR
+        if not check_omitted_field_default(target_info.name, target_tid, field_name):
             return TID_ERR
         if i < target_info.field_types.len():
             field_tid := target_info.field_types[i]
@@ -6147,6 +6185,8 @@ fn check_named_struct_constructor(name: String, struct_tid: Int, info: TypeInfo,
             if struct_field_has_default(name, fld) == false:
                 report_error("E242", name + ": missing field '" + fld + "'")
                 ok = false
+            elif not check_omitted_field_default(name, struct_tid, fld):
+                ok = false
     if ok == false:
         return TID_ERR
     # type-check each supplied field against its declared type.
@@ -6181,6 +6221,9 @@ fn check_struct_constructor(name: String, struct_tid: Int, info: TypeInfo, arg_i
     if arg_indices.len() < min_required:
         report_error("E207", name + " expects at least " + min_required.to_string() + " fields, got " + arg_indices.len().to_string())
         return TID_ERR
+    for omitted in arg_indices.len()..info.fields.len():
+        if not check_omitted_field_default(name, struct_tid, info.fields[omitted]):
+            return TID_ERR
     # check provided field types
     mut idx := 0
     for ai in arg_indices:
@@ -8870,6 +8913,9 @@ fn check_unwrap_expression(node: Node, scope_id: Int) -> Int:
         # otherwise the unwrap would either silently corrupt the program
         # or have to abort, which violates the no-panics rule.
         ret := get_scope_return_type(scope_id)
+        if ret == TID_LAMBDA_INFER:
+            report_error_with_fix("E238", "unwrap (?) in a closure leaves the closure, not the function around it, and this closure does not return a result", "handle `none` here with `unwrap_or` or `if let`, or loop with `for`, where `?` leaves the function")
+            return TID_ERR
         if ret < 0:
             report_error_with_fix("E238", "unwrap (?) can only be used in functions that return a result type", "wrap main or the enclosing fn return in T! and propagate, or replace ? with `match`/`unwrap_or` for an in-place default")
             return TID_ERR
@@ -8903,6 +8949,9 @@ fn check_try_expression(node: Node, scope_id: Int) -> Int:
             return info.inner
         # verify enclosing function also returns a result
         ret := get_scope_return_type(scope_id)
+        if ret == TID_LAMBDA_INFER:
+            report_error_with_fix("E239", "try (!) in a closure leaves the closure, not the function around it, and this closure does not return a result", "handle the failure here with `catch`, or loop with `for`, where `!` leaves the function")
+            return TID_ERR
         if ret < 0:
             report_error("E239", "try (!) can only be used in functions that return a result type")
             return TID_ERR
@@ -9821,6 +9870,13 @@ fn check_lambda_expression(node: Node, scope_id: Int) -> Int:
     mut ret_type := TID_VOID
     if body_idx >= 0:
         body_node := get_node(body_idx)
+        # the body returns from the closure, so a `!`, a `?` or a `return` in it is
+        # held against the closure's own return type. a declared one is that type,
+        # and the infer sentinel stands in for the rest. the one-line form used to
+        # borrow the enclosing function's, and `xs.map(fn(x) => f(x)!)` compiled
+        # into a closure that returned the error box as if it were the value.
+        block_expect := if declared_return >= 0: declared_return else: TID_LAMBDA_INFER
+        block_scope := create_function_scope(lambda_scope, block_expect)
         if body_node.kind == "body":
             # short-form lambda: body wraps a single expression
             if body_node.children.len() > 0:
@@ -9834,12 +9890,12 @@ fn check_lambda_expression(node: Node, scope_id: Int) -> Int:
                 else:
                     checking_tail_match_node = -1
                     checking_tail_match_return_type = -1
-                ret_type = c_check_expr(value_idx, lambda_scope)
+                ret_type = c_check_expr(value_idx, block_scope)
                 checking_tail_match_node = saved_tail_node
                 checking_tail_match_return_type = saved_tail_ret
                 if declared_return >= 0:
                     exp_info := get_type_info(declared_return)
-                    mut matched := reject_untyped_collection(value_idx, ret_type, declared_return, lambda_scope, "E200", "return ")
+                    mut matched := reject_untyped_collection(value_idx, ret_type, declared_return, block_scope, "E200", "return ")
                     val_node := get_node(value_idx)
                     # a literal body takes the declared return type, as a return
                     # statement's literal does
@@ -9858,7 +9914,7 @@ fn check_lambda_expression(node: Node, scope_id: Int) -> Int:
                             mut literal_target := declared_return
                             if exp_info.kind == "result":
                                 literal_target = exp_info.inner
-                            if collection_literal_matches_target(value_idx, literal_target, lambda_scope):
+                            if collection_literal_matches_target(value_idx, literal_target, block_scope):
                                 matched = true
                     if not matched and val_node.kind == "none_lit" and exp_info.kind == "optional":
                         matched = true
@@ -9883,11 +9939,8 @@ fn check_lambda_expression(node: Node, scope_id: Int) -> Int:
                         report_error_at(value_idx, "E200", "lambda return type mismatch: expected " + get_type_name(declared_return) + ", got " + get_type_name(ret_type))
                     ret_type = declared_return
         elif body_node.kind == "block":
-            # a declared return type stands in for the infer sentinel, so every
-            # return in the body is held against it by the same check a named
-            # function's returns go through.
-            block_expect := if declared_return >= 0: declared_return else: TID_LAMBDA_INFER
-            block_scope := create_function_scope(lambda_scope, block_expect)
+            # every return in the body is held against the declared type by the
+            # same check a named function's returns go through.
             saved_infer := lambda_inferred_return
             lambda_inferred_return = -1
             saved_tail_node := checking_tail_match_node
@@ -9907,7 +9960,7 @@ fn check_lambda_expression(node: Node, scope_id: Int) -> Int:
                 ret_type = lambda_inferred_return
             lambda_inferred_return = saved_infer
         else:
-            ret_type = c_check_expr(body_idx, lambda_scope)
+            ret_type = c_check_expr(body_idx, block_scope)
     finish_closure_captures(saved_lambda_scope, saved_capture_names, saved_capture_scopes, saved_rebind_names, saved_rebind_nodes)
     restore_locked_paths(saved_locked)
     checking_test_decl = saved_checking_test

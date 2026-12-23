@@ -1,0 +1,251 @@
+# an http/2 connection has limits against floods, and traffic that obeys flow
+# control must never reach them, whatever its size and however long it lasts.
+#
+# the first part speaks raw frames to a pith server, the way other clients do:
+# credit returned 4 KB at a time, keepalive PINGs without end, a body in
+# thousands of small DATA frames, downloads left unread while an upload goes on,
+# and a header value that is not UTF-8. the second part uses the pith client:
+# more uploads at once than the server keeps in memory, and a stream whose
+# reader is behind.
+
+import std.binary as binary
+import std.bytes as bytes
+import std.io as io
+import std.net.http as http
+import std.net.http2.connection as http2
+import std.net.http2.frames as frames
+import std.net.http2.hpack as hpack
+import std.net.http2.server as server
+import std.net.tcp as tcp
+import std.time as time
+
+PREFACE := "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+BIG := 6000000
+UPLOAD := 2000000
+
+fn chunks(writer: io.BytesWriter) -> Int!:
+    mut total := 0
+    for i in 0..3000:
+        total += writer.write_bytes(bytes.from_string_utf8("<{i % 10}>"))!
+    return total
+
+fn answer(req: http.HttpRequestBytes) -> http.HttpResponse:
+    path := req.path() catch ""
+    if path == "/big":
+        return http.text(200, "x".repeat(BIG))
+    if path == "/chunks":
+        return http.stream_response(http.response(200), chunks)
+    return http.text(200, "len={req.body.len()}")
+
+fn serve(listener: Int, connections: Int) -> Int:
+    mut tasks: List[Task[Int]] := []
+    for _ in 0..connections:
+        fd := tcp_accept(listener) catch -1
+        tasks.push(spawn serve_one(fd))
+    for task in tasks:
+        await task
+    return 0
+
+fn serve_one(fd: Int) -> Int:
+    server.serve_h2c_connection(fd, answer)
+    return 0
+
+# a client that reads and writes frames itself
+struct Peer:
+    fd: Int
+    encoder: hpack.Encoder
+    mut buf: Bytes
+
+fn connect(port: Int, window: Int) -> Peer!:
+    fd := tcp.connect("127.0.0.1", port)!
+    tcp_set_timeout(fd, 10000)
+    peer := Peer(fd, hpack.new_encoder(4096, true), bytes.empty())
+    tcp.write_all_bytes(fd, bytes.from_string_utf8(PREFACE))!
+    peer.send(frames.settings_frame([frames.setting(http2.SETTINGS_INITIAL_WINDOW_SIZE, window)])!)!
+    return peer
+
+impl Peer:
+    fn send(frame: frames.Frame) -> Int!:
+        return tcp.write_all_bytes(self.fd, frames.frame_bytes(frame)!)!
+
+    fn request(id: Int, method: String, path: String, end: Bool) -> Int!:
+        fields := [hpack.header_field(":method", method), hpack.header_field(":scheme", "http"), hpack.header_field(":path", path), hpack.header_field(":authority", "localhost")]
+        return self.send(frames.headers_frame(id, self.encoder.encode(fields), end, true))!
+
+    fn read(count: Int) -> Bytes!:
+        mut parts: List[Bytes] := [self.buf]
+        mut have := self.buf.len()
+        while have < count:
+            chunk := tcp_read_bytes(self.fd, 65536)!
+            if chunk.len() == 0:
+                fail "the server closed the connection"
+            parts.push(chunk)
+            have += chunk.len()
+        if parts.len() > 1:
+            out := bytes.buffer_with_capacity(have)
+            for part in parts:
+                out.write(part)!
+            self.buf = out.take_bytes()
+        return self.buf
+
+    # the next frame. a GOAWAY is a failure here.
+    fn next() -> frames.Frame!:
+        self.read(9)!
+        total := frames.frame_total(self.buf, 0, frames.DEFAULT_MAX_FRAME_SIZE)!
+        self.read(total)!
+        frame := frames.read_frame(binary.reader(self.buf.slice(0, total)), frames.DEFAULT_MAX_FRAME_SIZE)!
+        self.buf = self.buf.slice(total, self.buf.len())
+        if frame.header.frame_type == frames.FRAME_GOAWAY:
+            fail "the server sent GOAWAY {frames.error_name(frames.parse_goaway(frame)!.error_code)}"
+        if frame.header.frame_type == frames.FRAME_RST_STREAM:
+            fail "the server reset a stream: {frames.error_name(frames.parse_rst_stream(frame)!.error_code)}"
+        return frame
+
+    # read until `ends` streams have ended. returns the body bytes of each.
+    fn bodies(ends: Int) -> Map[Int, Int]!:
+        mut sizes: Map[Int, Int] := {}
+        mut left := ends
+        while left > 0:
+            frame := self.next()!
+            if frame.header.frame_type == frames.FRAME_DATA:
+                data := frames.parse_data(frame)!
+                sizes[data.stream_id] = sizes.get_default(data.stream_id, 0) + data.data.len()
+                if data.end_stream:
+                    left -= 1
+        return sizes
+
+fn small_updates(port: Int) -> String!:
+    peer := connect(port, 65535)!
+    defer tcp_close(peer.fd)
+    peer.request(1, "GET", "/big", true)!
+    mut got := 0
+    mut owed := 0
+    while got < BIG:
+        frame := peer.next()!
+        if frame.header.frame_type == frames.FRAME_DATA:
+            size := frames.parse_data(frame)!.data.len()
+            got += size
+            owed += size
+            while owed >= 4096:
+                peer.send(frames.window_update_frame(0, 4096)!)!
+                peer.send(frames.window_update_frame(1, 4096)!)!
+                owed -= 4096
+    return "{got} bytes"
+
+fn keepalives(port: Int) -> String!:
+    peer := connect(port, 65535)!
+    defer tcp_close(peer.fd)
+    mut answered := 0
+    while answered < 2000:
+        peer.send(frames.ping_frame(bytes.from_string_utf8("12345678"))!)!
+        while true:
+            frame := peer.next()!
+            if frame.header.frame_type == frames.FRAME_PING:
+                answered += 1
+                break
+    return "{answered} answered"
+
+fn small_frames(port: Int) -> String!:
+    peer := connect(port, 65535)!
+    defer tcp_close(peer.fd)
+    peer.request(1, "POST", "/upload", false)!
+    burst := bytes.buffer()
+    for i in 0..5000:
+        burst.write(frames.frame_bytes(frames.data_frame(1, bytes.from_string_utf8("abc"), i == 4999))!)!
+    tcp.write_all_bytes(peer.fd, burst.take_bytes())!
+    while true:
+        frame := peer.next()!
+        if frame.header.frame_type == frames.FRAME_DATA:
+            return frames.parse_data(frame)!.data.to_string_utf8()!
+    return ""
+
+fn unread_downloads(port: Int) -> String!:
+    peer := connect(port, BIG)!
+    defer tcp_close(peer.fd)
+    peer.send(frames.window_update_frame(0, 4 * BIG)!)!
+    for id in [1, 3, 5]:
+        peer.request(id, "GET", "/big", true)!
+    time.delay(300)
+    peer.request(7, "POST", "/upload", false)!
+    chunk := bytes.from_string_utf8("x".repeat(16384))
+    for i in 0..3:
+        peer.send(frames.data_frame(7, chunk, i == 2))!
+    peer.send(frames.ping_frame(bytes.from_string_utf8("12345678"))!)!
+    sizes := peer.bodies(4)!
+    return "{sizes[1]} {sizes[3]} {sizes[5]} and {sizes[7]}"
+
+fn odd_header(port: Int) -> String!:
+    peer := connect(port, 65535)!
+    defer tcp_close(peer.fd)
+    peer.request(1, "GET", "/first", true)!
+    block := bytes.buffer()
+    block.write(peer.encoder.encode([hpack.header_field(":method", "GET"), hpack.header_field(":scheme", "http"), hpack.header_field(":path", "/second"), hpack.header_field(":authority", "localhost")]))!
+    # a literal field, "x-city: caf" and the one byte that is e acute in Latin-1
+    for b in [0, 6, 120, 45, 99, 105, 116, 121, 4, 99, 97, 102, 233]:
+        block.write_byte(b)!
+    peer.send(frames.headers_frame(3, block.take_bytes(), true, true))!
+    peer.request(5, "GET", "/third", true)!
+    sizes := peer.bodies(3)!
+    return "{sizes.len()} answered"
+
+fn upload(client: http2.Client, body: Bytes) -> Bool:
+    sent := client.request("POST", "localhost", "/upload", [], body)
+    if sent.is_err:
+        return false
+    return (sent.ok.body.to_string_utf8() catch "") == "len={UPLOAD}"
+
+fn many_uploads(port: Int) -> String!:
+    client := http2.open_h2c("127.0.0.1", port)!
+    defer client.close()
+    body := bytes.from_string_utf8("x".repeat(UPLOAD))
+    mut tasks: List[Task[Bool]] := []
+    for _ in 0..30:
+        tasks.push(spawn upload(client, body))
+    mut good := 0
+    for task in tasks:
+        if await task:
+            good += 1
+    return "{good} of 30"
+
+fn slow_reader(port: Int) -> String!:
+    client := http2.open_h2c("127.0.0.1", port)!
+    defer client.close()
+    stream := client.open_stream("GET", "localhost", "/chunks", [], true)!
+    time.delay(300)
+    mut size := 0
+    while true:
+        event := stream.recv()!
+        if event.is_reset():
+            fail "the stream was reset"
+        if event.is_data():
+            size += event.data.len()
+        if event.end:
+            break
+    stream.close()
+    return "{size} bytes"
+
+fn choose_port(start: Int) -> Int!:
+    for port in start..start + 200:
+        probe := tcp_listen("127.0.0.1", port)
+        if probe.is_ok:
+            tcp_close(probe.ok)
+            return port
+    fail "no free tcp port"
+
+fn show(name: String, result: String!):
+    print("{name}: " + (if result.is_err: "failed, {result.err}" else: result.ok))
+
+fn main() -> Int!:
+    port := choose_port(19450)!
+    listener := tcp_listen("127.0.0.1", port)!
+    task := spawn serve(listener, 7)
+    show("credit in small updates", small_updates(port))
+    show("keepalives", keepalives(port))
+    show("a body in small frames", small_frames(port))
+    show("downloads nobody reads and an upload", unread_downloads(port))
+    show("a header that is not UTF-8", odd_header(port))
+    show("uploads at once", many_uploads(port))
+    show("a reader that is behind", slow_reader(port))
+    await task
+    tcp_close(listener)
+    return 0

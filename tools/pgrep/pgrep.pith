@@ -10,7 +10,7 @@ DEFAULT_WORKERS := 16
 BINARY_PROBE_LIMIT := 8192
 FILE_BATCH_SIZE := 32
 STREAM_FLUSH_BYTES := 65536
-LARGE_FILE_CHUNK_THRESHOLD := 4194304
+pub LARGE_FILE_CHUNK_THRESHOLD := 4194304
 MIN_CHUNK_BYTES := 1048576
 MAX_CHUNK_BYTES := 134217728
 CHUNK_TAIL_OVERLAP := 65536
@@ -1055,7 +1055,8 @@ fn file_batch_worker(jobs: Channel[List[String]], cfg: GrepConfig, show_filename
 # Search one byte range `[chunk_start, chunk_end)` of a large regular file using
 # safe pread(2) range reads (no mmap, immune to concurrent-truncation SIGBUS).
 # Each chunk owns every line whose first byte lies in `[chunk_start, chunk_end)`.
-fn chunk_worker_one(file_path: String, chunk_idx: Int, chunk_start: Int, chunk_end: Int, file_size: Int, plan: SearchPlan, cfg: GrepConfig, show_filename: Bool, out_mu: Mutex) -> GrepResult:
+# The output goes into `buf` and the result is the number of matching lines.
+fn search_chunk(file_path: String, chunk_idx: Int, chunk_start: Int, chunk_end: Int, file_size: Int, plan: SearchPlan, cfg: GrepConfig, show_filename: Bool, buf: ByteBuffer) -> Int:
     mut read_start := chunk_start
     if chunk_idx > 0:
         read_start = chunk_start - 1
@@ -1063,21 +1064,21 @@ fn chunk_worker_one(file_path: String, chunk_idx: Int, chunk_start: Int, chunk_e
     if read_start + read_len > file_size:
         read_len = file_size - read_start
     chunk_data := fs.read_bytes_range(file_path, read_start, read_len) catch:
-        return GrepResult(0, 0, "")
+        return 0
     dlen := chunk_data.len()
     if dlen == 0:
-        return GrepResult(0, 0, "")
+        return 0
 
     mut scan_start := 0
     if chunk_idx > 0:
         first_nl := bytes.index_of_byte_from(chunk_data, 10, 0)
         if first_nl < 0:
-            return GrepResult(0, 0, "")
+            return 0
         scan_start = first_nl + 1
 
     owned_limit := chunk_end - read_start
     if scan_start >= owned_limit or scan_start >= dlen:
-        return GrepResult(0, 0, "")
+        return 0
 
     mut slice_end := dlen
     if chunk_end < file_size:
@@ -1098,57 +1099,41 @@ fn chunk_worker_one(file_path: String, chunk_idx: Int, chunk_start: Int, chunk_e
                 mut ext_end := extra.len()
                 if extra_nl >= 0:
                     ext_end = extra_nl + 1
-                buf := bytes.buffer_with_capacity(4096)
-                defer buf.free()
-                mut m := 0
-                if not plan.use_regex:
-                    m = search_bytes_literal_range(file_path, extra, scan_start, ext_end, plan, cfg, show_filename, true, buf)
-                else:
-                    owned := extra.slice(scan_start, ext_end)
-                    m = search_bytes_regex(file_path, owned, plan, cfg, show_filename, true, buf)
-                flush_buf_if_needed(buf, cfg.stream_stdout, out_mu, true)
-                if cfg.stream_stdout:
-                    return GrepResult(m, 0, "")
-                return GrepResult(m, 0, buf.string())
+                return search_chunk_lines(file_path, extra, scan_start, ext_end, plan, cfg, show_filename, buf)
 
+    return search_chunk_lines(file_path, chunk_data, scan_start, slice_end, plan, cfg, show_filename, buf)
+
+fn search_chunk_lines(file_path: String, data: Bytes, start: Int, end: Int, plan: SearchPlan, cfg: GrepConfig, show_filename: Bool, buf: ByteBuffer) -> Int:
+    if plan.use_regex:
+        return search_bytes_regex(file_path, data.slice(start, end), plan, cfg, show_filename, true, buf)
+    return search_bytes_literal_range(file_path, data, start, end, plan, cfg, show_filename, true, buf)
+
+# the matching lines of one chunk, in file order.
+struct ChunkLines:
+    matches: Int
+    output: Bytes
+
+fn chunk_lines_worker(file_path: String, chunk_idx: Int, chunk_start: Int, chunk_end: Int, file_size: Int, cfg: GrepConfig, show_filename: Bool) -> ChunkLines:
+    plan := build_search_plan(cfg) catch:
+        return ChunkLines(0, bytes.empty())
     buf := bytes.buffer_with_capacity(4096)
     defer buf.free()
-    mut m := 0
-    if not plan.use_regex:
-        m = search_bytes_literal_range(file_path, chunk_data, scan_start, slice_end, plan, cfg, show_filename, true, buf)
-    else:
-        owned := chunk_data.slice(scan_start, slice_end)
-        m = search_bytes_regex(file_path, owned, plan, cfg, show_filename, true, buf)
-    flush_buf_if_needed(buf, cfg.stream_stdout, out_mu, true)
-    if cfg.stream_stdout:
-        return GrepResult(m, 0, "")
-    return GrepResult(m, 0, buf.string())
+    m := search_chunk(file_path, chunk_idx, chunk_start, chunk_end, file_size, plan, cfg, show_filename, buf)
+    return ChunkLines(m, buf.bytes())
 
-fn chunk_worker_single(file_path: String, chunk_idx: Int, chunk_start: Int, chunk_end: Int, file_size: Int, cfg: GrepConfig, show_filename: Bool, out_mu: Mutex) -> GrepResult:
+fn chunk_count_worker(file_path: String, chunk_size: Int, file_size: Int, cfg: GrepConfig, jobs: Channel[Int]) -> Int:
     plan := build_search_plan(cfg) catch:
-        return GrepResult(0, 0, "")
-    return chunk_worker_one(file_path, chunk_idx, chunk_start, chunk_end, file_size, plan, cfg, show_filename, out_mu)
-
-fn chunk_pool_worker(file_path: String, chunk_size: Int, file_size: Int, cfg: GrepConfig, show_filename: Bool, out_mu: Mutex, jobs: Channel[Int], aggregate_only: Bool) -> GrepResult:
-    plan := build_search_plan(cfg) catch:
-        return GrepResult(0, 0, "")
+        return 0
+    buf := bytes.buffer_with_capacity(4096)
+    defer buf.free()
     mut total := 0
-    buf := bytes.buffer_with_capacity(4096)
-    defer buf.free()
     while let k = jobs.recv():
-        cstart := k * chunk_size
-        if cstart >= file_size:
-            continue
-        mut cend := cstart + chunk_size
-        if cend > file_size:
-            cend = file_size
-        r := chunk_worker_one(file_path, k, cstart, cend, file_size, plan, cfg, show_filename, out_mu)
-        total += r.matches
-        if not aggregate_only and not cfg.stream_stdout and r.output.len() > 0:
-            _w := buf.write_string_utf8(r.output) catch 0
-    if aggregate_only or cfg.stream_stdout:
-        return GrepResult(total, 0, "")
-    return GrepResult(total, 0, buf.string())
+        total += search_chunk(file_path, k, k * chunk_size, chunk_end_at(k, chunk_size, file_size), file_size, plan, cfg, false, buf)
+    return total
+
+fn chunk_end_at(chunk_idx: Int, chunk_size: Int, file_size: Int) -> Int:
+    end := (chunk_idx + 1) * chunk_size
+    return if end < file_size: end else: file_size
 
 fn search_large_file_parallel(file_path: String, file_size: Int, cfg: GrepConfig, show_filename: Bool, out_mu: Mutex, out: ByteBuffer) -> Int:
     if not cfg.search_binary:
@@ -1183,48 +1168,37 @@ fn search_large_file_parallel(file_path: String, file_size: Int, cfg: GrepConfig
         _ =>
             aggregate_only = false
 
-    # When preserving exact line order in buffered mode, keep ordered waves;
-    # otherwise reuse `cfg.workers` persistent workers so each worker builds
-    # SearchPlan once across all chunks of a multi-hundred-MiB file.
     mut total := 0
-    if not aggregate_only and not cfg.stream_stdout:
-        mut k := 0
-        while k < total_chunks:
-            mut handles: List[Task[GrepResult]] := []
-            mut wave := 0
-            while wave < cfg.workers and k < total_chunks:
-                cstart := k * chunk_size
-                if cstart >= file_size:
-                    k = total_chunks
-                    break
-                mut cend := cstart + chunk_size
-                if cend > file_size:
-                    cend = file_size
-                wcfg := clone_config(cfg)
-                handles.push(spawn chunk_worker_single(file_path, k, cstart, cend, file_size, wcfg, show_filename, out_mu))
-                k += 1
-                wave += 1
-            for h in handles:
-                r := await h
-                total += r.matches
-                if r.output.len() > 0:
-                    _w := out.write_string_utf8(r.output) catch 0
-    else:
+    if aggregate_only:
+        # A count needs no order, so each worker takes the next chunk there is
+        # and builds its SearchPlan once.
         nworkers := if cfg.workers < total_chunks: cfg.workers else: total_chunks
         jobs := Channel[Int](total_chunks)
         for k in 0..total_chunks:
             jobs.send(k)
         jobs.close()
-        mut handles: List[Task[GrepResult]] := []
+        mut handles: List[Task[Int]] := []
         for _w in 0..nworkers:
             mut wcfg := clone_config(cfg)
-            if aggregate_only:
-                wcfg.mode = OutputMode.SummaryTotal
-                wcfg.stream_stdout = false
-            handles.push(spawn chunk_pool_worker(file_path, chunk_size, file_size, wcfg, show_filename, out_mu, jobs, aggregate_only))
+            wcfg.mode = OutputMode.SummaryTotal
+            handles.push(spawn chunk_count_worker(file_path, chunk_size, file_size, wcfg, jobs))
         for h in handles:
-            r := await h
-            total += r.matches
+            total += await h
+    else:
+        # Lines are written in file order: the chunks run at the same time, and
+        # the output of each waits for the ones before it.
+        mut k := 0
+        while k < total_chunks:
+            mut handles: List[Task[ChunkLines]] := []
+            while handles.len() < cfg.workers and k < total_chunks:
+                wcfg := clone_config(cfg)
+                handles.push(spawn chunk_lines_worker(file_path, k, k * chunk_size, chunk_end_at(k, chunk_size, file_size), file_size, wcfg, show_filename))
+                k += 1
+            for h in handles:
+                r := await h
+                total += r.matches
+                _w := out.write(r.output) catch 0
+                flush_buf_if_needed(out, cfg.stream_stdout, out_mu, false)
 
     if total > 0:
         match cfg.mode:

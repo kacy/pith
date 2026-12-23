@@ -22,9 +22,10 @@
 use crate::blocking::{self, Pool};
 use std::net::{SocketAddr, ToSocketAddrs};
 
-/// the resolver's own threads. four is enough that a burst of dials overlaps
-/// without letting a hostile one spawn threads without bound.
-static POOL: Pool = Pool::new("pith-dns", 4);
+/// the resolver's own threads. a lookup can take many seconds when its name
+/// server is down, so there are enough that some of those leave room for the
+/// rest, and a limit so a hostile burst cannot spawn threads without bound.
+static POOL: Pool = Pool::new("pith-dns", 32);
 
 /// the addresses one lookup produced, in resolution order.
 ///

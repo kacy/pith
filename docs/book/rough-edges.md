@@ -16,6 +16,8 @@ Use it for things you'd be happy to fix on a Sunday.
 - **`+=` doesn't work on strings.**
 - **Map keys are `Int`, `String` or `Bytes`.** To key by anything else, make a
   string out of it.
+- **Maps and sets have no order.** It changes every time the program runs. Sort the
+  keys if the order matters.
 - **The HTTP client has no timeout by default.** Set one.
 - **Task stacks don't grow.** A task gets 1 MiB. Very deep recursion will stop the
   program.

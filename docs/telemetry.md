@@ -316,7 +316,8 @@ http.end_server_span(span, resp.status)
 ```
 
 `end_server_span` also records the two `http_server_` metrics while tracing is on. Its
-`route` label is the path as it was sent, so paths with IDs in them make a lot of series.
+`route` label is the path as it was sent, for the first 200 different paths. After that
+it's `other`, so paths with IDs in them use those up.
 
 For any other protocol, `trace.format_traceparent(ctx)` makes the header, and
 `trace.parse_traceparent(text)` reads one. A header that isn't valid gives you `none`, and

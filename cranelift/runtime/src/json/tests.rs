@@ -95,34 +95,60 @@ fn element_errors_name_the_position_under_the_field() {
     assert_eq!(nested_element_error(b'i', b"grid[1]", 3), b"expected int element: grid[1][3]".to_vec());
 }
 
+/// the float a text starts with and how many bytes it took.
+fn read_float(text: &str) -> Option<(f64, usize)> {
+    let (bits, end) = nested_read_float(text.as_bytes(), 0).ok()?;
+    Some((f64::from_bits(bits as u64), end))
+}
+
 #[test]
-fn float_span_takes_every_json_number_form() {
-    assert_eq!(float_of_span(b"1.5"), Some(1.5));
-    assert_eq!(float_of_span(b"-2.25"), Some(-2.25));
-    assert_eq!(float_of_span(b"1e10"), Some(1e10));
-    assert_eq!(float_of_span(b"2.5E-3"), Some(2.5e-3));
-    assert_eq!(float_of_span(b"3"), Some(3.0));
-    assert_eq!(float_of_span(b"-7"), Some(-7.0));
-    assert_eq!(float_of_span(b"1.7976931348623157e308"), Some(f64::MAX));
-    assert_eq!(float_of_span(b"5e-324"), Some(f64::from_bits(1)));
+fn a_float_takes_every_json_number_form() {
+    for (text, value) in [
+        ("1.5", 1.5),
+        ("-2.25", -2.25),
+        ("1e10", 1e10),
+        ("2.5E-3", 2.5e-3),
+        ("0e+1", 0.0),
+        ("3", 3.0),
+        ("-7", -7.0),
+        ("1.7976931348623157e308", f64::MAX),
+        ("5e-324", f64::from_bits(1)),
+    ] {
+        assert_eq!(read_float(text), Some((value, text.len())), "{text}");
+    }
 }
 
 #[test]
 fn negative_zero_keeps_its_sign() {
-    let value = float_of_span(b"-0.0").unwrap();
+    let (value, _) = read_float("-0.0").unwrap();
     assert_eq!(value, 0.0);
     assert!(value.is_sign_negative());
 }
 
 #[test]
-fn float_span_refuses_what_is_not_a_finite_number() {
-    assert_eq!(float_of_span(b"1e309"), None);
-    assert_eq!(float_of_span(b"-1e309"), None);
-    assert_eq!(float_of_span(b"1-2"), None);
-    assert_eq!(float_of_span(b"1e"), None);
-    assert_eq!(float_of_span(b"1.2.3"), None);
-    assert_eq!(float_of_span(b"-"), None);
-    assert_eq!(float_of_span(b""), None);
+fn a_number_outside_the_json_grammar_is_refused_or_ends_early() {
+    for text in ["1e309", "-1e309", "1e", "1e+", "1.", "-.5", ".5", "+5", "-", "", "1.e1"] {
+        assert_eq!(read_float(text), None, "{text}");
+    }
+    // the caller finds the rest where a comma or a bracket belongs
+    for (text, value, end) in [("1-2", 1.0, 1), ("1.2.3", 1.2, 3), ("010", 0.0, 1), ("-01", -0.0, 2), ("1+", 1.0, 1)] {
+        assert_eq!(read_float(text), Some((value, end)), "{text}");
+        let read = nested_read_number(text.as_bytes(), 0).map(|(_, at)| at);
+        assert_eq!(read, Ok(end), "{text}");
+    }
+    for text in ["-", "+5", "", "-a"] {
+        assert_eq!(nested_read_number(text.as_bytes(), 0), Err(()), "{text}");
+    }
+}
+
+#[test]
+fn a_string_refuses_a_control_byte() {
+    assert!(nested_read_string(b"\"a\tb\"", 0).is_err());
+    assert!(nested_read_string(b"\"a\nb\"", 0).is_err());
+    assert!(nested_read_string(b"\"\x1f\"", 0).is_err());
+    assert_eq!(nested_read_string(b"\"a \x7f\"", 0).unwrap().1, 5);
+    // an escaped one is as bad
+    assert!(nested_read_string(b"\"a\\\n\"", 0).is_err());
 }
 
 #[test]

@@ -34,12 +34,15 @@ pub struct JsonCheckpoint:
 # shallow scalar fields from a json object. a number lands in `ints` when
 # it is written as an integer and in `floats` when it carries a fraction
 # or an exponent; the float accessors read both, widening an integer.
+# `others` names the keys that hold an array or an object. a null is not
+# recorded, so a key that holds one reads as absent.
 pub struct JsonScalarObject:
     pub ok: Bool
     pub strings: Map[String, String]
     pub ints: Map[String, Int]
     pub bools: Map[String, Bool]
     pub floats: Map[String, Float]
+    pub others: List[String]
 
 # error returned by the typed json decoding helpers.
 pub struct JsonDecodeError:
@@ -93,8 +96,11 @@ fn json_byte_string_span(input: Bytes, pos: Int) -> JsonByteSpan:
             had_escape = true
             i += 1
             continue
-        if b == 34:
-            return JsonByteSpan(true, start, i, i + 1, had_escape)
+        if b <= 34:
+            if b == 34:
+                return JsonByteSpan(true, start, i, i + 1, had_escape)
+            if b < 32:
+                break
         i += 1
     return JsonByteSpan(false, 0, 0, i, false)
 
@@ -505,7 +511,7 @@ fn json_scan_object_int_or(input: String, key: String, default_value: Int) -> In
     found := json_byte_find_field_value(data, key)
     if not found.ok or not found.found:
         return default_value
-    end := json_byte_number_span_end(data, found.pos)
+    end := json_byte_number_end(data, found.pos)
     value := json_byte_read_int(data, found.pos)
     if not value.ok or value.next_pos != end:
         return default_value
@@ -516,23 +522,53 @@ fn json_scalar_object(ok: Bool) -> JsonScalarObject:
     mut int_values_map: Map[String, Int] := {}
     mut bool_values_map: Map[String, Bool] := {}
     mut float_values_map: Map[String, Float] := {}
-    return JsonScalarObject(ok, string_values_map, int_values_map, bool_values_map, float_values_map)
+    return JsonScalarObject(ok, string_values_map, int_values_map, bool_values_map, float_values_map, [])
 
 # -0.0: the sign bit alone, which the tests below expect a `-0.0` to read
 # as. spelled as a subtraction because the literal 9223372036854775808
 # does not fit an Int.
 NEGATIVE_ZERO_BITS := 0 - 9223372036854775807 - 1
 
-# true for a byte a json number is written with: a digit, a sign, `.`,
-# `e` or `E`.
-fn json_byte_is_number_char(value: Int) -> Bool:
-    return json_byte_is_digit(value) or value == 45 or value == 43 or value == 46 or value == 101 or value == 69
+# a scan over one value returns the index of the byte after it, or, when the
+# value is malformed at byte `i`, `json_stop_at(i)`, which is negative. the
+# same call turns that result back into `i`.
+fn json_stop_at(i: Int) -> Int:
+    return -1 - i
 
-# the end of the number span at `pos`: the maximal run of number bytes.
-fn json_byte_number_span_end(input: Bytes, pos: Int) -> Int:
+# the byte after the run of digits at `pos`, or the stop at `pos` when there
+# is no digit.
+fn json_byte_digits_end(input: Bytes, pos: Int) -> Int:
     mut i := pos
-    while i < input.len() and json_byte_is_number_char(input[i]):
+    while i < input.len() and input[i] >= 48 and input[i] <= 57:
         i += 1
+    if i == pos:
+        return json_stop_at(pos)
+    return i
+
+# the byte after the json number at `pos`, or the stop where it is malformed.
+# the grammar is the one of rfc 8259: an optional `-`, an integer part, then
+# an optional fraction and an optional exponent, each with at least one
+# digit. an integer part that starts with 0 is that one digit, so `010` ends
+# after its first byte and the caller refuses the rest.
+fn json_byte_number_end(input: Bytes, pos: Int) -> Int:
+    mut i := pos
+    if i < input.len() and input[i] == 45:
+        i += 1
+    if i < input.len() and input[i] == 48:
+        i += 1
+    else:
+        i = json_byte_digits_end(input, i)
+        if i < 0:
+            return i
+    if i < input.len() and input[i] == 46:
+        i = json_byte_digits_end(input, i + 1)
+        if i < 0:
+            return i
+    if i < input.len() and (input[i] == 101 or input[i] == 69):
+        i += 1
+        if i < input.len() and (input[i] == 45 or input[i] == 43):
+            i += 1
+        return json_byte_digits_end(input, i)
     return i
 
 # true when a number's text carries a fraction or an exponent, which is
@@ -542,9 +578,8 @@ fn json_number_text_is_float(text: String) -> Bool:
 
 # the float a json number's text denotes, through the runtime's parser
 # (`parse_float`, std's f64 conversion), with `ok` false when the text is
-# not a finite number. every caller hands over a span of number bytes
-# (digits, a sign, `.`, `e`, `E`), and over those bytes parse_float's
-# grammar is json's own widened by a leading `+`, a bare `5.` and `.5`.
+# not a finite number. every caller has checked the text against json's
+# number grammar first, which parse_float's own grammar is wider than.
 # an integer text widens (`3` reads 3.0); `-0.0` keeps its sign; a value
 # too small for the type (`1e-400`) reads as a zero of the text's sign;
 # an exponent past the type's range (`1e309`) is refused, so
@@ -556,12 +591,12 @@ fn json_float_of_text(text: String) -> JsonByteFloat:
         return JsonByteFloat(false, 0.0, 0)
     return JsonByteFloat(true, parsed.ok, 0)
 
-# read the number at `pos` as a float: the whole number span, converted
-# by json_float_of_text. `next_pos` is the byte after the span.
+# read the number at `pos` as a float: the whole number, converted by
+# json_float_of_text. `next_pos` is the byte after it.
 fn json_byte_read_float(input: Bytes, pos: Int) -> JsonByteFloat:
-    if pos >= input.len() or not (input[pos] == 45 or json_byte_is_digit(input[pos])):
+    end := json_byte_number_end(input, pos)
+    if end < 0:
         return JsonByteFloat(false, 0.0, pos)
-    end := json_byte_number_span_end(input, pos)
     text := bytes.substring_utf8(input, pos, end)
     if text.is_err:
         return JsonByteFloat(false, 0.0, pos)
@@ -681,6 +716,8 @@ fn json_byte_read_string(input: Bytes, pos: Int) -> JsonByteString:
             had_escape = true
             i += 1
             continue
+        if b < 32:
+            return JsonByteString(false, "", i)
         if b == 34:
             text := bytes.substring_utf8(input, start, i)
             if text.is_err:
@@ -728,76 +765,6 @@ fn json_byte_match_literal(input: Bytes, pos: Int, literal: String) -> Bool:
             return false
     return true
 
-# step over the value under a key a scan does not want, returning the
-# byte after it or -1 when it is malformed. a number is stepped over by
-# its whole span, so `1.5` or `1e3` under a stray key does not stop a
-# scan at its `.`; an object or an array is walked with
-# json_byte_skip_nested, so a flat target still decodes a document that
-# carries a nested value it does not read.
-fn json_byte_skip_scalar_value(input: Bytes, pos: Int) -> Int:
-    if pos >= input.len():
-        return -1
-    b := input[pos]
-    if b == 34:
-        value := json_byte_read_string(input, pos)
-        if value.ok:
-            return value.next_pos
-        return -1
-    if b == 45 or json_byte_is_digit(b):
-        return json_byte_number_span_end(input, pos)
-    if json_byte_match_literal(input, pos, "true"):
-        return pos + 4
-    if json_byte_match_literal(input, pos, "false"):
-        return pos + 5
-    if json_byte_match_literal(input, pos, "null"):
-        return pos + 4
-    if b == 123 or b == 91:
-        return json_byte_skip_nested(input, pos, 1)
-    return -1
-
-# the depth past which a nested value under a stray key is refused
-# rather than walked; the node parser's MAX_PARSE_DEPTH.
-SKIP_MAX_DEPTH := 128
-
-# step over the object or array opening at `pos`, whatever it holds, to
-# the byte after its closing bracket; -1 when it is malformed or nested
-# past SKIP_MAX_DEPTH. keys and string values are stepped over by their
-# quotes, so an escaped quote inside one is not mistaken for its end.
-fn json_byte_skip_nested(input: Bytes, pos: Int, depth: Int) -> Int:
-    if depth > SKIP_MAX_DEPTH:
-        return -1
-    close := input[pos] + 2
-    mut i := json_byte_skip_whitespace(input, pos + 1)
-    if i < input.len() and input[i] == close:
-        return i + 1
-    while i < input.len():
-        if input[pos] == 123:
-            if input[i] != 34:
-                return -1
-            key := json_byte_string_span(input, i)
-            if not key.ok:
-                return -1
-            i = json_byte_skip_whitespace(input, key.next_pos)
-            if i >= input.len() or input[i] != 58:
-                return -1
-            i = json_byte_skip_whitespace(input, i + 1)
-            if i >= input.len():
-                return -1
-        if input[i] == 123 or input[i] == 91:
-            i = json_byte_skip_nested(input, i, depth + 1)
-        else:
-            i = json_byte_skip_scalar_value(input, i)
-        if i < 0:
-            return -1
-        i = json_byte_skip_whitespace(input, i)
-        if i < input.len() and input[i] == 44:
-            i = json_byte_skip_whitespace(input, i + 1)
-            continue
-        if i < input.len() and input[i] == close:
-            return i + 1
-        return -1
-    return -1
-
 fn json_byte_find_field_value(input: Bytes, key: String) -> JsonByteFieldPos:
     mut pos := json_byte_skip_whitespace(input, 0)
     if pos >= input.len() or input[pos] != 123:
@@ -837,7 +804,7 @@ fn json_byte_find_field_value(input: Bytes, key: String) -> JsonByteFieldPos:
             found = true
             found_pos = pos
 
-        pos = json_byte_skip_scalar_value(input, pos)
+        pos = fill_skip_value(input, pos)
         if pos < 0:
             return JsonByteFieldPos(false, false, pos)
         pos = json_byte_skip_whitespace(input, pos)
@@ -878,7 +845,7 @@ fn json_scan_required_int_bytes(input: Bytes, key: String) -> Int!JsonDecodeErro
         fail json_invalid_object_error()
     if not found.found:
         fail json_missing_field_error("int", key)
-    end := json_byte_number_span_end(input, found.pos)
+    end := json_byte_number_end(input, found.pos)
     value := json_byte_read_int(input, found.pos)
     if not value.ok or value.next_pos != end:
         fail json_wrong_field_error("int", key)
@@ -912,6 +879,8 @@ fn json_scalar_clear_key(result: JsonScalarObject, key: String):
     result.ints.remove(key)
     result.bools.remove(key)
     result.floats.remove(key)
+    if let at = result.others.index_of(key):
+        result.others.remove(at)
 
 fn json_scan_object_scalars_bytes(input: Bytes) -> JsonScalarObject:
     result := json_scalar_object(true)
@@ -947,10 +916,11 @@ fn json_scan_object_scalars_bytes(input: Bytes) -> JsonScalarObject:
             pos = value.next_pos
             handled = true
         if not handled and (b == 45 or json_byte_is_digit(b)):
-            # the whole number span; a fraction or an exponent makes it a
-            # float, digits alone an int, and a span the int reader does
-            # not consume to its end (`12-3`) is malformed.
-            end := json_byte_number_span_end(input, pos)
+            # a fraction or an exponent makes the number a float, digits
+            # alone an int.
+            end := json_byte_number_end(input, pos)
+            if end < 0:
+                return json_scalar_object(false)
             text := bytes.substring_utf8(input, pos, end)
             if text.is_err:
                 return json_scalar_object(false)
@@ -984,11 +954,12 @@ fn json_scan_object_scalars_bytes(input: Bytes) -> JsonScalarObject:
             handled = true
         if not handled and (b == 123 or b == 91):
             # a nested value under a key no scalar field reads: walked
-            # past, not recorded.
-            skipped := json_byte_skip_nested(input, pos, 1)
+            # past, and its key kept.
+            skipped := fill_skip_value(input, pos)
             if skipped < 0:
                 return json_scalar_object(false)
             json_scalar_clear_key(result, key.value)
+            result.others.push(key.value)
             pos = skipped
             handled = true
         if not handled:
@@ -1000,7 +971,7 @@ fn json_scan_object_scalars_bytes(input: Bytes) -> JsonScalarObject:
             continue
         if pos < input.len() and input[pos] == 125:
             pos = json_byte_skip_whitespace(input, pos + 1)
-            return JsonScalarObject(pos == input.len(), result.strings, result.ints, result.bools, result.floats)
+            return JsonScalarObject(pos == input.len(), result.strings, result.ints, result.bools, result.floats, result.others)
         return json_scalar_object(false)
     return json_scalar_object(false)
 
@@ -1023,16 +994,22 @@ fn parse_key_in(pool: JsonPool, input: String, n: Int) -> String:
     mut h := 2166136261
     while pos < n:
         b := ord(input[pos])
-        if b == 34:
-            break
+        if b <= 34:
+            if b == 34:
+                break
+            if b < 32:
+                # a control byte must be written as an escape
+                pool.parser_position = pos
+                pool.parser_error = true
+                return ""
         if b == 92:
             had_escape = true
             pos += 1
         else:
             h = bit_xor(h, b).wrapping_mul(16777619)
         pos += 1
-    pool.parser_position = pos
     if pos >= n:
+        pool.parser_position = n
         pool.parser_error = true
         return ""
     pool.parser_position = pos + 1
@@ -1072,16 +1049,22 @@ fn parse_string_raw_in(pool: JsonPool, input: String, n: Int) -> String:
     mut had_escape := false
     while pos < n:
         b := ord(input[pos])
-        if b == 34:
-            break
+        if b <= 34:
+            if b == 34:
+                break
+            if b < 32:
+                # a control byte must be written as an escape
+                pool.parser_position = pos
+                pool.parser_error = true
+                return ""
         if b == 92:
             had_escape = true
             pos += 1
         pos += 1
-    pool.parser_position = pos
     if pos >= n:
-        # ran off the end without a closing quote — a truncated body is not
+        # ran off the end without a closing quote. a truncated body is not
         # valid json, so reject it rather than accept the partial string.
+        pool.parser_position = n
         pool.parser_error = true
         return ""
     val := input.substring(start, pos)
@@ -1096,6 +1079,32 @@ fn parse_string_raw_in(pool: JsonPool, input: String, n: Int) -> String:
         pool.parser_error = true
         return ""
     return decoded.0
+
+# json_byte_digits_end over text.
+fn json_text_digits_end(input: String, n: Int, start: Int) -> Int:
+    mut pos := start
+    while pos < n:
+        d := ord(input[pos])
+        if d < 48 or d > 57:
+            break
+        pos += 1
+    if pos == start:
+        return json_stop_at(start)
+    return pos
+
+# the byte after the fraction and the exponent at `start`, which is the `.`,
+# `e` or `E` after a number's integer part, or the stop where they are
+# malformed. json_byte_number_end has the same rules over bytes.
+fn json_text_fraction_end(input: String, n: Int, start: Int) -> Int:
+    mut pos := start
+    if ord(input[pos]) == 46:
+        pos = json_text_digits_end(input, n, pos + 1)
+        if pos < 0 or pos >= n or (ord(input[pos]) != 101 and ord(input[pos]) != 69):
+            return pos
+    pos += 1
+    if pos < n and (ord(input[pos]) == 45 or ord(input[pos]) == 43):
+        pos += 1
+    return json_text_digits_end(input, n, pos)
 
 # Main recursive value parser - handles all JSON types.
 # Guards nesting depth so a pathological "[[[[..." or "{\"a\":{..." body
@@ -1315,53 +1324,54 @@ fn parse_value_in(pool: JsonPool, input: String, n: Int, depth: Int) -> Int:
                 return -1
             pos += 1
 
-    # number (int or float). accumulate <= 18-digit decimal integers directly
-    # without allocating a substring; fall back to substring + parse_int /
-    # json_float_of_text for floats, leading '+', >18 digits, or malformed spans.
-    if (c >= 48 and c <= 57) or c == 45 or c == 43:
+    # number (int or float), by the grammar json_byte_number_end describes.
+    # an integer of up to 18 digits is accumulated without allocating a
+    # substring; a longer one goes through parse_int and a float through
+    # json_float_of_text.
+    if (c >= 48 and c <= 57) or c == 45:
         start := pos
-        mut is_float := false
-        mut fast_int := c != 43
-        neg := c == 45
-        mut acc := 0
-        mut digits := 0
-        if c == 45 or c == 43:
+        if c == 45:
             pos += 1
+        int_start := pos
+        mut acc := 0
         while pos < n:
             d := ord(input[pos])
-            if d >= 48 and d <= 57:
-                if fast_int:
-                    if digits < 18:
-                        acc = acc * 10 + (d - 48)
-                    else:
-                        fast_int = false
-                digits += 1
-                pos += 1
-            elif d == 46 or d == 101 or d == 69:
-                is_float = true
-                fast_int = false
-                pos += 1
-            elif d == 45 or d == 43:
-                fast_int = false
-                pos += 1
-            else:
+            if d < 48 or d > 57:
                 break
-        pool.parser_position = pos
-        if fast_int and digits > 0:
-            if neg:
-                return new_node_in(pool, JsonKind.Int, 0 - acc)
-            return new_node_in(pool, JsonKind.Int, acc)
-        num_str := input.substring(start, pos)
-        if is_float:
+            if pos - int_start < 18:
+                acc = acc * 10 + (d - 48)
+            pos += 1
+        digits := pos - int_start
+        if digits == 0:
+            pool.parser_position = pos
+            pool.parser_error = true
+            return -1
+        if digits > 1 and ord(input[int_start]) == 48:
+            pool.parser_position = int_start + 1
+            pool.parser_error = true
+            return -1
+        after := if pos < n: ord(input[pos]) else: 0
+        if after == 46 or after == 101 or after == 69:
+            end := json_text_fraction_end(input, n, pos)
+            if end < 0:
+                pool.parser_position = json_stop_at(end)
+                pool.parser_error = true
+                return -1
+            pool.parser_position = end
             # the runtime's conversion, so a float node holds the same
-            # value the typed fillers write for the same text; a span that
-            # is not a finite number fails the parse.
-            fval := json_float_of_text(num_str)
+            # value the typed fillers write for the same text; a value
+            # past the type's range fails the parse.
+            fval := json_float_of_text(input.substring(start, end))
             if not fval.ok:
                 pool.parser_error = true
                 return -1
             return new_node_in(pool, JsonKind.Float, float_to_bits(fval.value))
-        parsed := parse_int(num_str) catch:
+        pool.parser_position = pos
+        if digits <= 18:
+            if c == 45:
+                return new_node_in(pool, JsonKind.Int, 0 - acc)
+            return new_node_in(pool, JsonKind.Int, acc)
+        parsed := parse_int(input.substring(start, pos)) catch:
             pool.parser_error = true
             return -1
         return new_node_in(pool, JsonKind.Int, parsed)
@@ -1489,6 +1499,18 @@ pub fn scalar_float_or(object: JsonScalarObject, key: String, default_value: Flo
 pub fn scalar_has_float(object: JsonScalarObject, key: String) -> Bool:
     return object.floats.contains_key(key) or object.ints.contains_key(key)
 
+ # returns true when a scanned scalar object has a value under the key, of any
+ # kind but null. the typed decoder asks this about an optional field and one
+ # with a default, so a value of the wrong type is an error for them as it is
+ # for a required field.
+pub fn scalar_has(object: JsonScalarObject, key: String) -> Bool:
+    return scalar_has_float(object, key) or scalar_has_string(object, key) or scalar_has_bool(object, key) or object.others.contains(key)
+
+fn json_scalar_field_error(object: JsonScalarObject, kind: String, key: String) -> JsonDecodeError:
+    if scalar_has(object, key):
+        return json_wrong_field_error(kind, key)
+    return json_missing_field_error(kind, key)
+
  # decodes a shallow scalar object or returns a typed error.
 pub fn decode_scalars_bytes(input: Bytes) -> JsonScalarObject!JsonDecodeError:
     object := scan_object_scalars_bytes(input)
@@ -1504,19 +1526,19 @@ pub fn decode_scalars(input: String) -> JsonScalarObject!JsonDecodeError:
 pub fn require_string(object: JsonScalarObject, key: String) -> String!JsonDecodeError:
     if object.strings.contains_key(key):
         return object.strings[key]
-    fail JsonDecodeError("missing string field: " + key)
+    fail json_scalar_field_error(object, "string", key)
 
  # gets a required int field from a scanned scalar object.
 pub fn require_int(object: JsonScalarObject, key: String) -> Int!JsonDecodeError:
     if object.ints.contains_key(key):
         return object.ints[key]
-    fail JsonDecodeError("missing int field: " + key)
+    fail json_scalar_field_error(object, "int", key)
 
  # gets a required bool field from a scanned scalar object.
 pub fn require_bool(object: JsonScalarObject, key: String) -> Bool!JsonDecodeError:
     if object.bools.contains_key(key):
         return object.bools[key]
-    fail JsonDecodeError("missing bool field: " + key)
+    fail json_scalar_field_error(object, "bool", key)
 
  # gets a required float field from a scanned scalar object. a number
  # written as an integer in the document widens (`3` reads 3.0).
@@ -1525,7 +1547,7 @@ pub fn require_float(object: JsonScalarObject, key: String) -> Float!JsonDecodeE
         return object.floats[key]
     if object.ints.contains_key(key):
         return object.ints[key].to_float()
-    fail JsonDecodeError("missing float field: " + key)
+    fail json_scalar_field_error(object, "float", key)
 
  # scans one required string field from object bytes without building a map.
 pub fn scan_required_string_bytes(input: Bytes, key: String) -> String!JsonDecodeError:
@@ -1559,21 +1581,6 @@ pub fn scan_required_float_bytes(input: Bytes, key: String) -> Float!JsonDecodeE
 # the depth past which a nested value under a stray key is refused; the
 # node parser's MAX_PARSE_DEPTH, with the root object at depth 1.
 FILL_MAX_DEPTH := 128
-
-# the end of the json string whose opening quote is at `pos`: the index
-# of its closing quote, or -1 when it runs off the end. a backslash takes
-# the byte after it along, whatever that byte is.
-fn json_fill_string_end(input: Bytes, pos: Int) -> Int:
-    mut i := pos + 1
-    while i < input.len():
-        b := input[i]
-        if b == 34:
-            return i
-        if b == 92:
-            i = i + 2
-        else:
-            i += 1
-    return -1
 
 fn json_fill_hex_digit(b: Int) -> Int:
     if b >= 48 and b <= 57:
@@ -1629,52 +1636,54 @@ fn json_fill_escapes_valid(input: Bytes, start: Int, end: Int) -> Bool:
             return false
     return true
 
-# the parser's string branch for a string nobody keeps: the index after
-# its closing quote, or -1 when it is unterminated or has a bad escape.
+# the parser's string branch for a string nobody keeps, whose opening quote
+# is at `pos`: the index after its closing quote, or the stop where it is
+# malformed. a bad escape stops after the closing quote, as in the parser.
 fn json_fill_skip_string(input: Bytes, pos: Int) -> Int:
-    end := json_fill_string_end(input, pos)
-    if end < 0:
-        return -1
-    if not json_fill_escapes_valid(input, pos + 1, end):
-        return -1
-    return end + 1
-
-# the parser's number branch: the span of number bytes at `pos`, -1 when
-# an integer is outside Int's range. a span with a `.`, `e` or `E` after
-# its first byte is a float and has no bound. the digits are accumulated
-# as a negative number, as in json_byte_read_int.
-fn json_fill_skip_number(input: Bytes, pos: Int) -> Int:
-    end := json_byte_number_span_end(input, pos + 1)
+    n := input.len()
+    mut had_escape := false
     mut i := pos + 1
-    while i < end:
+    while i < n:
         b := input[i]
-        if b == 46 or b == 101 or b == 69:
+        if b <= 34:
+            if b == 34:
+                if had_escape and not json_fill_escapes_valid(input, pos + 1, i):
+                    return json_stop_at(i + 1)
+                return i + 1
+            if b < 32:
+                return json_stop_at(i)
+        if b == 92:
+            had_escape = true
+            i += 1
+        i += 1
+    return json_stop_at(n)
+
+# the parser's number branch: the byte after the number at `pos`, or the stop
+# where it is malformed or, for an integer outside Int's range, after its
+# digits. a number with a fraction or an exponent is a float and has no bound.
+fn json_fill_skip_number(input: Bytes, pos: Int) -> Int:
+    end := json_byte_number_end(input, pos)
+    # 18 digits always fit
+    if end < 0 or end - pos <= 18:
+        return end
+    for i in pos..end:
+        if input[i] == 46 or input[i] == 101 or input[i] == 69:
             return end
-        i += 1
-    mut value := 0
-    i = pos
-    while i < end:
-        b := input[i]
-        if json_byte_is_digit(b):
-            digit := b - 48
-            if value < (0 - 9223372036854775807 - 1 + digit) / 10:
-                return -1
-            value = value * 10 - digit
-        i += 1
-    if input[pos] != 45 and value < 0 - 9223372036854775807:
-        return -1
+    if not json_byte_read_int(input, pos).ok:
+        return json_stop_at(end)
     return end
 
 # the parser's value grammar for a value nobody keeps, at nesting level
 # `depth`: every comma and colon is required, an array or object must be
-# closed, and a comma before the closer is refused. -1 when it is malformed
-# or too deep.
+# closed, and a comma before the closer is refused. a value nested too deep
+# stops where it starts.
 fn json_fill_skip_nested(input: Bytes, pos: Int, depth: Int) -> Int:
+    n := input.len()
     if depth > FILL_MAX_DEPTH:
-        return -1
+        return json_stop_at(pos)
     mut i := json_byte_skip_whitespace(input, pos)
-    if i >= input.len():
-        return -1
+    if i >= n:
+        return json_stop_at(n)
     b := input[i]
     if b == 34:
         return json_fill_skip_string(input, i)
@@ -1685,105 +1694,91 @@ fn json_fill_skip_nested(input: Bytes, pos: Int, depth: Int) -> Int:
     if b == 91 or b == 123:
         close := b + 2
         i = json_byte_skip_whitespace(input, i + 1)
-        if i < input.len() and input[i] == close:
+        if i < n and input[i] == close:
             return i + 1
         while true:
             if b == 123:
-                if i >= input.len() or input[i] != 34:
-                    return -1
+                if i >= n or input[i] != 34:
+                    return json_stop_at(i)
                 i = json_fill_skip_string(input, i)
                 if i < 0:
-                    return -1
+                    return i
                 i = json_byte_skip_whitespace(input, i)
-                if i >= input.len() or input[i] != 58:
-                    return -1
+                if i >= n or input[i] != 58:
+                    return json_stop_at(i)
                 i += 1
             i = json_fill_skip_nested(input, i, depth + 1)
             if i < 0:
-                return -1
+                return i
             i = json_byte_skip_whitespace(input, i)
-            if i >= input.len():
-                return -1
-            if input[i] == close:
+            if i < n and input[i] == close:
                 return i + 1
-            if input[i] != 44:
-                return -1
+            if i >= n or input[i] != 44:
+                return json_stop_at(i)
             i = json_byte_skip_whitespace(input, i + 1)
-    if json_byte_is_digit(b) or b == 45 or b == 43:
+    if json_byte_is_digit(b) or b == 45:
         return json_fill_skip_number(input, i)
-    return -1
+    return json_stop_at(i)
 
-## The index after the value at `pos` under a key the generated flat
-## decoder's target does not name, or -1 when it is malformed. A string
-## is stepped over to its closing quote with its escapes left alone, a
-## number by its whole span and a literal by its prefix; an object or an
-## array is consumed with the node parser's grammar and depth bound.
-## Called only by compiler-generated code.
+## The index after the value at `pos` under a key the reader does not want,
+## or a negative number when it is malformed. The grammar is the node
+## parser's, with one difference: an integer of any size is taken here, but
+## not inside an array or an object. The generated flat decoder calls this
+## for a key its target does not name.
 pub fn fill_skip_value(input: Bytes, pos: Int) -> Int:
-    n := input.len()
-    if pos < 0 or pos >= n:
+    if pos < 0 or pos >= input.len():
         return -1
     b := input[pos]
-    # the string and number loops are written out here instead of going
-    # through the shared byte helpers. with a helper call per byte, a
-    # document with one unknown numeric key decoded 4.5% slower than the
-    # runtime fill did.
-    if b == 34:
-        mut i := pos + 1
-        while i < n:
-            c := input[i]
-            if c == 34:
-                return i + 1
-            if c == 92:
-                i = i + 2
-            else:
-                i += 1
-        return -1
     if b == 45 or (b >= 48 and b <= 57):
-        mut i := pos + 1
-        while i < n:
-            c := input[i]
-            if (c >= 48 and c <= 57) or c == 46 or c == 101 or c == 69 or c == 45 or c == 43:
-                i += 1
-            else:
-                return i
-        return i
-    if json_byte_match_literal(input, pos, "true") or json_byte_match_literal(input, pos, "null"):
-        return pos + 4
-    if json_byte_match_literal(input, pos, "false"):
-        return pos + 5
-    if b == 123 or b == 91:
-        # depth 2: the value sits inside the root object, which is depth 1
-        return json_fill_skip_nested(input, pos, 2)
-    return -1
+        return json_byte_number_end(input, pos)
+    # depth 2: the value sits inside the root object, which is depth 1
+    return json_fill_skip_nested(input, pos, 2)
 
 ## The error the generated flat decoder returns when the field `name`
 ## never arrived. Called only by compiler-generated code.
 pub fn fill_missing_error(name: String) -> JsonDecodeError:
     return JsonDecodeError("missing json field: " + name)
 
+# the kind of the value whose text is `input[start..end]`, which the skippers
+# have checked.
+fn json_byte_kind(input: Bytes, start: Int, end: Int) -> JsonKind:
+    b := input[start]
+    if b == 123:
+        return JsonKind.Object
+    if b == 91:
+        return JsonKind.Array
+    if b == 34:
+        return JsonKind.String
+    if b == 116 or b == 102:
+        return JsonKind.Bool
+    if b == 110:
+        return JsonKind.Null
+    if json_byte_read_int(input, start).next_pos == end:
+        return JsonKind.Int
+    return JsonKind.Float
+
 ## The error the generated flat decoder returns when it stops at byte
 ## `pos` of `input`. The decoder does not know why it stopped, so the
-## document is parsed again here, off the path a well-formed one takes:
-## input the parser refuses is invalid json at the byte the parser stopped
-## at (for a document cut off at the end, its length), and a root that is
-## not an object says what it is. The parser takes some documents the
-## decoder does not (a value of the wrong type for its field), and those are
-## an invalid object at the byte the decoder stopped at. Called only by
-## compiler-generated code.
+## document is read again here, off the path a well-formed one takes, and
+## without building nodes for it: input that is not json is invalid at the
+## byte the reader stopped at (for a document cut off at the end, its
+## length), and a root that is not an object says what it is. A document the
+## decoder refuses for another reason, such as a value of the wrong type for
+## its field, is an invalid object at the byte the decoder stopped at.
+## Called only by compiler-generated code.
 pub fn fill_malformed_error(input: Bytes, pos: Int) -> JsonDecodeError:
     text := bytes.decode_utf8(input)
     if text.is_err:
         return JsonDecodeError("invalid json: " + text.err.message)
-    pool := json_pool
-    mark := pool.next_node_id
-    root := json_parse(text.ok)
-    if root < 0:
-        return JsonDecodeError("invalid json at byte {pool.parser_position}")
-    kind := type_of(root)
-    json_restore_to_in(pool, mark, 0)
-    if kind != "object":
-        return JsonDecodeError("expected a json object, got {kind}")
+    end := json_fill_skip_nested(input, 0, 1)
+    if end < 0:
+        return JsonDecodeError("invalid json at byte {json_stop_at(end)}")
+    tail := json_byte_skip_whitespace(input, end)
+    if tail < input.len():
+        return JsonDecodeError("invalid json at byte {tail}")
+    kind := json_byte_kind(input, json_byte_skip_whitespace(input, 0), end)
+    if kind != JsonKind.Object:
+        return JsonDecodeError("expected a json object, got {kind.name()}")
     return JsonDecodeError("invalid json object at byte {pos}")
 
  # decodes json object bytes into a concrete struct.
@@ -2174,6 +2169,12 @@ fn json_object_get_in(pool: JsonPool, handle: Int, key: String) -> Int:
 # Returns true if an object contains the specified key.
 pub fn object_has(handle: Int, key: String) -> Bool:
     return json_object_get_in(json_pool, handle, key) >= 0
+
+## whether an object has a value under the key that is not null. the typed
+## decoder treats a null as a field that is not there.
+pub fn object_has_value(handle: Int, key: String) -> Bool:
+    value := json_object_get_in(json_pool, handle, key)
+    return value >= 0 and not handle_has_type_in(json_pool, value, JsonKind.Null)
 
 # requires an object handle or returns a typed decode error.
 pub fn require_object_handle(handle: Int) -> Int!JsonDecodeError:
@@ -4115,3 +4116,75 @@ test "json fast scanners reject trailing garbage, respect last-wins, and skip st
     # float value is not truncated as an int by scan_object_int_or
     flt := lb + dq + "n" + dq + ":12.5" + rb
     assert_eq(scan_object_int_or(flt, "n", -1), -1)
+
+test "json refuses text that rfc 8259 does not allow":
+    # each entry is a document and the byte the reader stops at. every reader
+    # in the module has to refuse it: the node parser, the skippers behind the
+    # generated decoder, and the scanners over a shallow object.
+    bad := [
+        ("010", 1),
+        ("-01", 2),
+        ("00", 1),
+        ("+5", 0),
+        ("0.", 2),
+        ("1.", 2),
+        ("-.5", 1),
+        (".5", 0),
+        ("1.e1", 2),
+        ("01e1", 1),
+        ("1e", 2),
+        ("1e+", 3),
+        ("-", 1),
+        ("1.2.3", 3),
+        ("1-2", 1),
+        ("\"a\nb\"", 2),
+        ("\"\tb\"", 1),
+        ("\"" + chr(31) + "\"", 1),
+        ("\"\\\n\"", 4),
+        ("[1.]", 3),
+    ]
+    for entry in bad:
+        text := entry.0
+        at := entry.1
+        data := bytes.from_string_utf8(text)
+        assert_eq(parse(text), -1)
+        parsed := parse_bytes_required(data)
+        assert(parsed.is_err)
+        assert_eq(parsed.err.message, "invalid json at byte {at}")
+        assert_eq(fill_malformed_error(data, 0).message, "invalid json at byte {at}")
+        doc := "\{\"n\": 1, \"x\": {text}}"
+        assert_eq(parse(doc), -1)
+        assert(not scan_object_scalars(doc).ok)
+        assert_eq(scan_object_int_or(doc, "n", 0), 0)
+        nested := "\{\"n\": 1, \"x\": [{text}]}"
+        assert_eq(parse(nested), -1)
+        assert(not scan_object_scalars(nested).ok)
+        assert_eq(scan_object_int_or(nested, "n", 0), 0)
+    # a key is a string too
+    key := "\{\"a\nb\": 1, \"n\": 1}"
+    assert_eq(parse(key), -1)
+    assert(not scan_object_scalars(key).ok)
+    assert_eq(scan_object_int_or(key, "n", 0), 0)
+    for text in ["0", "-0", "10", "0.5", "-0.5e-10", "1E+2", "0e0", "\"" + chr(127) + "\""]:
+        assert(parse(text) >= 0)
+        doc := "\{\"n\": 1, \"x\": {text}, \"y\": [{text}]}"
+        assert(parse(doc) >= 0)
+        assert(scan_object_scalars(doc).ok)
+        assert_eq(scan_object_int_or(doc, "n", 0), 1)
+
+test "json names the error of a refused document without building nodes":
+    # a well-formed document of the wrong shape, large enough that nodes for
+    # it would show in the pool
+    text := "[" + "1,".repeat(1000) + "1]"
+    scope := open_scope()
+    before := json_pool.next_node_id
+    message := fill_malformed_error(bytes.from_string_utf8(text), 0).message
+    assert_eq(message, "expected a json object, got array")
+    assert_eq(json_pool.next_node_id, before)
+    close_scope(scope)
+    kinds := [("null", "null"), ("true", "bool"), ("7", "int"), ("7.0", "float"), ("1e2", "float"), ("\"s\"", "string")]
+    for entry in kinds:
+        said := fill_malformed_error(bytes.from_string_utf8(" " + entry.0 + " "), 0).message
+        assert_eq(said, "expected a json object, got {entry.1}")
+    object := bytes.from_string_utf8("\{\"a\": 1}")
+    assert_eq(fill_malformed_error(object, 6).message, "invalid json object at byte 6")

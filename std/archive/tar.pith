@@ -264,14 +264,15 @@ pub fn list(data: Bytes) -> List[TarEntry]!:
         offset = offset + BLOCK_SIZE + tar_padded_size(entry.size)
     fail "tar archive truncated"
 
-# create a tar archive from paths.
+# create a tar archive from paths. a link in a directory is stored as the file it
+# leads to, which has to be in that directory too (see fs.walk_contained).
 pub fn create(paths: List[String]) -> Bytes!:
     out := bytes.buffer()
     defer out.free()
     for input_path in paths:
         if not fs.exists(input_path):
             fail "path does not exist: " + input_path
-        entries := fs.walk(input_path)!
+        entries := fs.walk_contained(input_path)!
         for entry in entries:
             name := tar_archive_name(input_path, entry.path, entry.is_dir)!
             if entry.is_dir:

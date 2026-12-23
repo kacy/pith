@@ -277,7 +277,8 @@ pub fn list(data: Bytes) -> List[ZipEntry]!:
         entries.push(zip_entry_from_record(record))
     return entries
 
-# create a zip archive from paths.
+# create a zip archive from paths. a link in a directory is stored as the file it
+# leads to, which has to be in that directory too (see fs.walk_contained).
 pub fn create(paths: List[String]) -> Bytes!:
     out := bytes.buffer()
     errdefer out.free()
@@ -285,7 +286,7 @@ pub fn create(paths: List[String]) -> Bytes!:
     for input_path in paths:
         if not fs.exists(input_path):
             fail "path does not exist: " + input_path
-        entries := fs.walk(input_path)!
+        entries := fs.walk_contained(input_path)!
         mut file_paths: List[String] := []
         for entry in entries:
             if entry.is_dir:

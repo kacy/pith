@@ -34,7 +34,7 @@ fn main() -> Int!:
 shop on 0.0.0.0:8080
 ```
 
-A field with a default can be missing from the document, and so can an optional one.
+A field with a default can be missing from the document or null, and so can an optional one.
 Anything else has to be there, with the right type:
 
 ```
@@ -119,14 +119,18 @@ Anything more, even one float, sets `ok` to false.
 
 - Nested mappings and lists, in any combination, including `- name: a` and a list at the
   same indentation as its key.
-- `{a: 1, b: 2}` and `[1, 2, 3]`, on one line.
+- `{a: 1, b: 2}` and `[1, 2, 3]`, on one line. `[a: 1]` is a list of one mapping.
 - Text without quotes, in `'single'` quotes, where `''` is a quote, or in `"double"`
   quotes, where `\n`, `\t`, `\"`, `\\`, `\uXXXX` and the other one-letter escapes work. A
   `\u` escape for half of a surrogate pair is an error.
-- Integers in decimal, `0x` or `0o`, and decimal floats with an optional exponent.
+- A quote inside text without quotes, as in `don't`. Quotes count only at the start of a
+  value.
+- Integers in decimal, `0x` or `0o`, decimal floats with an optional exponent, and `.inf`,
+  `-.inf` and `.nan`.
 - `null`, `~` or nothing for null.
 - `true` and `false`, or `True`, `TRUE`, `False` and `FALSE`.
-- Text over several lines with `|` or `>`, plus `|-`, `|+`, `>-` and `>+`.
+- Text over several lines with `|` or `>`, plus `|-`, `|+`, `>-` and `>+`. A `>` joins lines
+  with a space, but keeps the line breaks around a line that is indented further.
 - Comments. A `#` starts one only at the start of a line or after a space, so `a#b` is
   text.
 - Several documents, separated by `---`.
@@ -143,11 +147,13 @@ stays `NO`.
 | Tags (`!!str`, `!Foo`) | Use quotes to get text, or a struct field with the type you want |
 | Keys that are lists or mappings (`? `) | Use text keys |
 | Directives (`%YAML`, `%TAG`) | Remove the line |
-| Plain text that runs on to the next line | Use `>` |
+| Text that runs on to the next line, with quotes or without | Use `>` |
+| Text without quotes that holds `: `, or starts with one of `` ,[]{}#\|>@`% `` or with `- ` | Use quotes. YAML doesn't allow it either |
+| `{a, b}`, keys without a value | Write `{a: null, b: null}` |
 | An indentation number, as in `\|2` | Remove the number. The indentation is worked out for you |
 | `{` or `[` that closes on a later line | Put it on one line, or use the indented form |
 | Text after `---` on the same line | Move it to the next line |
-| Tabs for indentation | Use spaces. YAML doesn't allow tabs |
+| Tabs for indentation, also at the start of a line of `\|` text | Use spaces |
 
 Each of these stops the parse, with a message such as
 `anchors and aliases are not supported: &x 1`.

@@ -1,0 +1,74 @@
+# json.decode has three readers: one the compiler writes for a flat struct, one in
+# the runtime for nested structs, lists and maps, and the scalar scan behind
+# optional fields. they take the same documents as json.parse, no more. the flat
+# reader and lists used to read `010` as 10 and `1-2` as 12, and to keep a raw
+# newline, a byte that is not utf-8, or text after the closing brace.
+import std.json as json
+import std.bytes as bytes
+
+struct Flat:
+    pub n: Int
+    pub f: Float
+    pub s: String
+
+struct Outer:
+    pub inner: Flat
+
+struct Lists:
+    pub ns: List[Int]
+    pub fs: List[Float]
+    pub ss: List[String]
+
+struct Maps:
+    pub ns: Map[String, Int]
+    pub fs: Map[String, Float]
+
+struct Loose:
+    pub n: Int?
+    pub f: Float = 0.5
+    pub s: String?
+
+fn mark(ok: Bool) -> String:
+    return if ok: "ok" else: "--"
+
+fn try_all(label: String, n: String, f: String, s: String, tail: String):
+    fields := "\"n\":{n},\"f\":{f},\"s\":{s}"
+    flat := json.decode_text[Flat]("\{{fields}\}{tail}").is_ok
+    nested := json.decode_text[Outer]("\{\"inner\":\{{fields}\}\}{tail}").is_ok
+    lists := json.decode_text[Lists]("\{\"ns\":[1,{n}],\"fs\":[{f}],\"ss\":[{s}]\}{tail}").is_ok
+    maps := json.decode_text[Maps]("\{\"ns\":\{\"a\":{n}\},\"fs\":\{{s}:{f}\}\}{tail}").is_ok
+    loose := json.decode_text[Loose]("\{{fields}\}{tail}").is_ok
+    parsed := json.type_of(json.parse("\{{fields}\}{tail}")) == "object"
+    print("{label}: {mark(flat)} {mark(nested)} {mark(lists)} {mark(maps)} {mark(loose)} {mark(parsed)}")
+
+fn try_loose(value: String):
+    n := json.decode_text[Loose]("\{\"n\":{value}\}")
+    f := json.decode_text[Loose]("\{\"f\":{value}\}")
+    s := json.decode_text[Loose]("\{\"s\":{value}\}")
+    print("{value}: " + (if n.is_ok: "{n.ok.n}" else: n.err.message) + ", " + (if f.is_ok: "{f.ok.f}" else: f.err.message) + ", " + (if s.is_ok: "{s.ok.s}" else: s.err.message))
+
+fn main():
+    text := "\"x\""
+    print("(flat, nested, lists, maps, optional, parse)")
+    try_all("plain", "1", "2.5", text, " \n")
+    for number in ["0", "-0", "010", "-01", "00", "+5", "-", "--1", "1-2", "1+", "0x1"]:
+        try_all("int {number}", number, "1", text, "")
+    for number in ["0.5e+3", "-0.0", "1E5", "1.", ".5", "-.5", "1e", "1e+", "01.5", "1.2.3", "+1.5", "NaN", "Infinity", "1e999"]:
+        try_all("float {number}", "1", number, text, "")
+    for entry in [("newline", "\"a\nb\""), ("tab", "\"a\tb\""), ("late control", "\"a string of some length\t\""), ("escaped newline", "\"a\\nb\""), ("bad escape", "\"\\q\""), ("quote inside", "\"a\\\"b, and more text\""), ("open", "\"abc")]:
+        try_all("string {entry.0}", "1", "1", entry.1, "")
+    for tail in [" x", "\}", ",", "1", " []"]:
+        try_all("tail {tail}", "1", "1", text, tail)
+
+    # a Bytes input has to be utf-8 text
+    raw := bytes.buffer()
+    raw.write_string_utf8("\{\"n\":1,\"f\":1,\"s\":\"") catch 0
+    raw.write_byte(233)
+    raw.write_string_utf8("\"\}") catch 0
+    print("latin-1: " + mark(json.decode[Flat](raw.take_bytes()).is_ok))
+
+    print("(Int?, Float = 0.5, String?)")
+    for value in ["null", "7", "7.5", "\"7\"", "true", "[7]", "\{\}"]:
+        try_loose(value)
+    twice := json.decode_text[Loose]("\{\"n\":[1],\"n\":3,\"s\":\"a\",\"s\":null\}")
+    print("the last of a repeated key: {twice.ok.n} {twice.ok.s}")

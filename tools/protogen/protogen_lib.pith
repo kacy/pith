@@ -46,9 +46,11 @@ fn is_ident_char(c: Int) -> Bool:
 fn is_punct(c: Int) -> Bool:
     return c == 123 or c == 125 or c == 59 or c == 61 or c == 60 or c == 62 or c == 44 or c == 40 or c == 41 or c == 91 or c == 93
 
-# split proto source into a flat token stream: identifiers/numbers, string
-# contents (quotes dropped), and single-character punctuation. whitespace and
-# `//` / `/* */` comments are discarded.
+# split proto source into a flat token stream: identifiers/numbers, strings, and
+# single characters. whitespace and `//` / `/* */` comments are discarded. a
+# string keeps a `"` in front of its content, whichever quotes it is written
+# with, so that no string can stand where the grammar wants a name, a number or
+# punctuation. those are copied into the generated module.
 pub fn lex(src: String) -> List[String]:
     data := bytes.from_string_utf8(src)
     n := data.len()
@@ -70,12 +72,15 @@ pub fn lex(src: String) -> List[String]:
                 i += 1
             i = i + 2
             continue
-        if c == 34:
+        if c == 34 or c == 39:
             i += 1
             start := i
-            while i < n and data[i] != 34:
-                i += 1
-            toks.push(slice_text(data, start, i))
+            while i < n and data[i] != c:
+                # an escaped quote does not end the string
+                i += if data[i] == 92: 2 else: 1
+            if i > n:
+                i = n
+            toks.push("\"" + slice_text(data, start, i))
             i += 1
             continue
         if is_punct(c):
@@ -86,9 +91,9 @@ pub fn lex(src: String) -> List[String]:
         while i < n and is_ident_char(data[i]):
             i += 1
         if i == start:
-            # a stray character we do not tokenize; skip it
+            # any other character is a token the parser refuses, except the
+            # "-" of a negative enum value
             i += 1
-            continue
         toks.push(slice_text(data, start, i))
     return toks
 
@@ -170,6 +175,10 @@ fn parse_fail(message: String) -> ParseError:
 
 # --- parser -----------------------------------------------------------------
 
+# the largest number protobuf gives a field, and the largest enum value.
+MAX_FIELD_NUMBER := 536870911
+MAX_ENUM_VALUE := 2147483647
+
 struct Parser:
     toks: List[String]
     pos: Int
@@ -197,6 +206,45 @@ impl Parser:
             fail parse_fail("expected '{tok}' but found '{got}'")
         return true
 
+    # the next token as a name, which the generated module will use as one: a
+    # letter or an "_", then letters, digits and "_".
+    fn name() -> String!ParseError:
+        got := self.advance()
+        if not is_identifier(got):
+            fail parse_fail("expected a name but found '{got}'")
+        return got
+
+    # the next token as a type or a package: names joined by dots, with a dot
+    # in front of a fully qualified type.
+    fn dotted_name() -> String!ParseError:
+        got := self.advance()
+        path := got.strip_prefix(".").unwrap_or(got)
+        for part in path.split_exact("."):
+            if not is_identifier(part):
+                fail parse_fail("expected a type name but found '{got}'")
+        return got
+
+    # the next token as a number: decimal, `0x` hex or octal with a leading 0.
+    # `limit` is the largest one its place in the grammar allows.
+    fn number(limit: Int) -> Int!ParseError:
+        got := self.advance()
+        value := parse_number(got, limit)
+        if value < 0:
+            fail parse_fail("expected a number up to {limit} but found '{got}'")
+        return value
+
+    fn field_number() -> Int!ParseError:
+        value := self.number(MAX_FIELD_NUMBER)!
+        if value == 0:
+            fail parse_fail("field numbers start at 1")
+        return value
+
+    # skip to the end of a statement whose content is not used.
+    fn skip_statement() -> Bool!ParseError:
+        while not self.done() and self.peek() != ";":
+            self.advance()
+        return self.expect(";")!
+
     # skip a `[ ... ]` field-options block if present.
     fn skip_options() -> Bool!ParseError:
         if self.peek() != "[":
@@ -207,14 +255,34 @@ impl Parser:
         self.expect("]")!
         return true
 
-fn to_int(text: String, fallback: Int) -> Int:
-    digits := bytes.from_string_utf8(text)
+fn is_identifier(text: String) -> Bool:
+    data := bytes.from_string_utf8(text)
+    for i in 0..data.len():
+        if not is_ident_char(data[i]) or data[i] == 46:
+            return false
+    return data.len() > 0 and not (data[0] >= 48 and data[0] <= 57)
+
+# the value of a number token, or -1 when it is not a number or is past
+# `limit`.
+fn parse_number(text: String, limit: Int) -> Int:
+    digits := bytes.from_string_utf8(text.to_lower())
+    mut base := 10
+    mut i := 0
+    if digits.len() > 1 and digits[0] == 48:
+        base = if digits[1] == 120: 16 else: 8
+        i = if base == 16: 2 else: 1
+    if i >= digits.len():
+        return -1
     mut value := 0
-    for i in 0..digits.len():
+    while i < digits.len():
         c := digits[i]
-        if c < 48 or c > 57:
-            return fallback
-        value = (value * 10) + (c - 48)
+        digit := if c >= 97: c - 87 else: c - 48
+        if digit < 0 or digit >= base:
+            return -1
+        value = value * base + digit
+        if value > limit:
+            return -1
+        i += 1
     return value
 
 # parse a whole proto3 file into its messages and enums.
@@ -234,21 +302,19 @@ pub fn parse(src: String) -> ProtoFile!ParseError:
             p.expect(";")!
         elif kw == "package":
             p.advance()
-            package = p.advance()
+            package = p.dotted_name()!
             p.expect(";")!
         elif kw == "import":
             p.advance()
             if p.peek() == "public" or p.peek() == "weak":
                 p.advance()
             path := p.advance()
+            if not path.starts_with("\""):
+                fail parse_fail("expected a quoted import path but found '{path}'")
             p.expect(";")!
-            record_import(wkts, path)!
+            record_import(wkts, path.substring(1, path.len()))!
         elif kw == "option":
-            # skip to the terminating semicolon
-            p.advance()
-            while not p.done() and p.peek() != ";":
-                p.advance()
-            p.expect(";")!
+            p.skip_statement()!
         elif kw == "message":
             parse_message(p, messages, enums)!
         elif kw == "enum":
@@ -341,7 +407,7 @@ fn wkt_wrapper_scalar(name: String) -> String:
 # parse `service Name { rpc Method([stream] Req) returns ([stream] Resp); ... }`.
 fn parse_service(p: Parser) -> Service!ParseError:
     p.expect("service")!
-    name := p.advance()
+    name := p.name()!
     p.expect(chr(123))!
     rpcs: List[Rpc] := []
     while not p.done() and p.peek() != chr(125):
@@ -349,10 +415,7 @@ fn parse_service(p: Parser) -> Service!ParseError:
         if kw == "rpc":
             rpcs.push(parse_rpc(p)!)
         elif kw == "option":
-            p.advance()
-            while not p.done() and p.peek() != ";":
-                p.advance()
-            p.expect(";")!
+            p.skip_statement()!
         elif kw == ";":
             p.advance()
         else:
@@ -363,13 +426,13 @@ fn parse_service(p: Parser) -> Service!ParseError:
 # parse one `rpc Method([stream] Req) returns ([stream] Resp) [{}|;]`.
 fn parse_rpc(p: Parser) -> Rpc!ParseError:
     p.expect("rpc")!
-    name := p.advance()
+    name := p.name()!
     p.expect("(")!
     mut client_streaming := false
     if p.peek() == "stream":
         p.advance()
         client_streaming = true
-    req := p.advance()
+    req := p.dotted_name()!
     p.expect(")")!
     p.expect("returns")!
     p.expect("(")!
@@ -377,7 +440,7 @@ fn parse_rpc(p: Parser) -> Rpc!ParseError:
     if p.peek() == "stream":
         p.advance()
         server_streaming = true
-    resp := p.advance()
+    resp := p.dotted_name()!
     p.expect(")")!
     # an rpc body `{ ... }` (method options) or a bare `;`.
     if p.peek() == chr(123):
@@ -392,7 +455,7 @@ fn parse_rpc(p: Parser) -> Rpc!ParseError:
 # parse `message Name { ... }`, appending it and any nested messages/enums.
 fn parse_message(p: Parser, messages: List[Message], enums: List[EnumDef]) -> Bool!ParseError:
     p.expect("message")!
-    name := p.advance()
+    name := p.name()!
     p.expect(chr(123))!
     fields: List[Field] := []
     oneofs: List[Oneof] := []
@@ -407,11 +470,8 @@ fn parse_message(p: Parser, messages: List[Message], enums: List[EnumDef]) -> Bo
             oneofs.push(parse_oneof(p)!)
         elif kw == "map":
             maps.push(parse_map_field(p)!)
-        elif kw == "reserved":
-            p.advance()
-            while not p.done() and p.peek() != ";":
-                p.advance()
-            p.expect(";")!
+        elif kw == "reserved" or kw == "option":
+            p.skip_statement()!
         elif kw == ";":
             p.advance()
         else:
@@ -436,13 +496,13 @@ fn parse_map_field(p: Parser) -> MapField!ParseError:
     if not is_map_key(ktype):
         fail parse_fail("map key type '{ktype}' is not supported (use string or an integer type)")
     p.expect(",")!
-    vtype := p.advance()
+    vtype := p.dotted_name()!
     if vtype == "map":
         fail parse_fail("a map value cannot be another map")
     p.expect(">")!
-    name := p.advance()
+    name := p.name()!
     p.expect("=")!
-    number := to_int(p.advance(), 0)
+    number := p.field_number()!
     p.skip_options()!
     p.expect(";")!
     return MapField(key_type: ktype, value_type: vtype, name: name, number: number)
@@ -451,7 +511,7 @@ fn parse_map_field(p: Parser) -> MapField!ParseError:
 # on oneof members, so `repeated`/`optional` inside the group is a parse error.
 fn parse_oneof(p: Parser) -> Oneof!ParseError:
     p.expect("oneof")!
-    name := p.advance()
+    name := p.name()!
     p.expect(chr(123))!
     fields: List[Field] := []
     while not p.done() and p.peek() != chr(125):
@@ -459,10 +519,7 @@ fn parse_oneof(p: Parser) -> Oneof!ParseError:
         if kw == ";":
             p.advance()
         elif kw == "option":
-            p.advance()
-            while not p.done() and p.peek() != ";":
-                p.advance()
-            p.expect(";")!
+            p.skip_statement()!
         elif kw == "repeated" or kw == "optional":
             fail parse_fail("'{kw}' is not allowed inside a oneof")
         else:
@@ -476,14 +533,14 @@ fn parse_field(p: Parser) -> Field!ParseError:
     head := p.peek()
     if head == "repeated" or head == "optional":
         label = p.advance()
-    ptype := p.advance()
+    ptype := p.dotted_name()!
     if ptype == "map":
         # a plain map field is handled before we get here, so this is a
         # labeled map or a map inside a oneof — both forbidden by proto3.
         fail parse_fail("'map' is not allowed here")
-    name := p.advance()
+    name := p.name()!
     p.expect("=")!
-    number := to_int(p.advance(), 0)
+    number := p.field_number()!
     p.skip_options()!
     p.expect(";")!
     return Field(label: label, ptype: ptype, name: name, number: number)
@@ -491,20 +548,20 @@ fn parse_field(p: Parser) -> Field!ParseError:
 # parse `enum Name { NAME = n; ... }`.
 fn parse_enum(p: Parser) -> EnumDef!ParseError:
     p.expect("enum")!
-    name := p.advance()
+    name := p.name()!
     p.expect(chr(123))!
     values: List[EnumValue] := []
     while not p.done() and p.peek() != chr(125):
-        if p.peek() == ";" or p.peek() == "option":
-            p.advance()
-            if not p.done() and p.toks[p.pos - 1] == "option":
-                while not p.done() and p.peek() != ";":
-                    p.advance()
-                p.expect(";")!
+        if p.peek() == ";" or p.peek() == "option" or p.peek() == "reserved":
+            p.skip_statement()!
             continue
-        vname := p.advance()
+        vname := p.name()!
         p.expect("=")!
-        vnum := to_int(p.advance(), 0)
+        negative := p.peek() == "-"
+        if negative:
+            p.advance()
+        size := p.number(if negative: MAX_ENUM_VALUE + 1 else: MAX_ENUM_VALUE)!
+        vnum := if negative: 0 - size else: size
         p.skip_options()!
         p.expect(";")!
         values.push(EnumValue(name: vname, value: vnum))

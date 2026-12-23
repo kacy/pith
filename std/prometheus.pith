@@ -50,7 +50,10 @@ pub fn metrics_response() -> http.HttpResponse:
 # handle one scrape connection: answer GET /metrics, 404 for anything else. a
 # request that fails to parse is dropped so it can't wedge the accept loop.
 fn handle_scrape(fd: Int) -> Int!:
+    # each read has two seconds and the request head five in all, so a client that
+    # sends a byte at a time cannot keep its slot.
     tcp_set_timeout(fd, 2000)
+    tcp_set_read_deadline(fd, 5000)
     req := http.read_request_bytes(fd)!
     if req.is_get("/metrics")!:
         return http.send(fd, metrics_response())

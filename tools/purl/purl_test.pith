@@ -331,3 +331,13 @@ test "purl security hardening: TLD supercookie, Proxy-Authorization strip, -J do
     fresh := path_mod.join(tmp, "fresh.txt")
     assert_eq(write_output_target(p_oj.specs[0], fresh, bytes.from_string_utf8("created"), false)!, 7)
     assert_eq(fs.read(fresh)!, "created")
+
+test "purl refuses -C with -J, which would let the server pick the file to add to":
+    for tokens in [["-O", "-J", "-C", "-", "http://a.test/x"], ["-C", "3", "-OJ", "http://a.test/x"], ["-OJ", "-C", "-", "http://a.test/x", "--next", "http://a.test/y"]]:
+        parsed := parse_tokens_standalone(tokens)
+        assert(parsed.error_msg.contains("cannot be combined"))
+        assert_eq(parsed.specs.len(), 0)
+    # one request each is fine
+    apart := parse_tokens_standalone(["-O", "-C", "-", "http://a.test/x", "--next", "-OJ", "http://a.test/y"])
+    assert_eq(apart.error_msg, "")
+    assert_eq(apart.specs.len(), 2)

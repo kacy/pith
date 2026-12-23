@@ -1,5 +1,6 @@
 import std.fs as fs
 import std.os.path as path
+import std.os.process as process
 import pdu as pdu
 
 test "pdu sums nested directory bytes and formats human sizes":
@@ -35,3 +36,34 @@ test "pdu rejects invalid arguments and missing paths":
     assert(pdu.parse_args(["pdu", "-w", "0"]).is_err)
     cfg := pdu.parse_args(["pdu", "-s", "/nonexistent/pith-pdu-path"])!
     assert(pdu.run_du(cfg).is_err)
+
+test "pdu reports a total that does not fit in 64 bits":
+    largest := 9223372036854775807
+    assert_eq(pdu.add_size(largest - 5, 5), largest)
+    assert_eq(pdu.add_size(largest, 1), -1)
+    # once lost, a total stays lost
+    assert_eq(pdu.add_size(-1, 0), -1)
+    assert_eq(pdu.add_size(0, -1), -1)
+    assert_eq(pdu.format_human(largest), "7.9E")
+    assert_eq(pdu.format_size(largest, pdu.DuConfig([], false, false, false, -1, 1)), "9007199254740992")
+
+    # two sparse files that are each near the largest size there is. some file
+    # systems do not take a file that large, and there the sums above have to do
+    size := 9223372036854775000
+    root := fs.make_temp_dir("pith-pdu-sparse-")!
+    defer fs.remove_tree(root)
+    fs.make_dirs(path.join(root, "a/b"))
+    for name in ["a/one", "a/b/two"]:
+        made := process.command("truncate").args(["-s", "{size}", path.join(root, name)]).output()!
+        if made.status != 0:
+            return
+    for args in [["-s"], ["-s", "-w", "1"], ["-d", "1"], ["-d", "5"], ["-h"]]:
+        mut argv := ["pdu"]
+        argv.extend(args)
+        argv.push(root)
+        found := pdu.run_du(pdu.parse_args(argv)!)
+        assert(found.is_err)
+        assert(found.err.contains("does not fit in 64 bits"))
+    # one of them alone is fine
+    one := pdu.run_du(pdu.parse_args(["pdu", "-s", path.join(root, "a/b")])!)!
+    assert_eq(one.total_bytes, size)

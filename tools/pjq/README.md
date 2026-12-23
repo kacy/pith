@@ -4,6 +4,10 @@ Fast streaming JSON and NDJSON query processor written in Pith.
 
 Uses a zero-allocation byte scanner over `std.bytes` (`memchr` line splitting) for flat NDJSON records with automatic fallback to `std.json` for nested objects, arrays, escapes, projections, and multi-line documents. Supports optional multi-worker chunked NDJSON processing with `-w`.
 
+The input is a stream of JSON values. A value can be on one line or on several, and output keeps the input order. `pjq` skips text that is not JSON, reports its first line on stderr, and exits with status 2. It does not check the rest of a record that the filter has already rejected. A sum that does not fit in 64 bits is also an error.
+
+A byte that is not UTF-8 stays as it is in a flat record. A record that needs `std.json` reads it as U+FFFD.
+
 ## Build
 
 ```sh

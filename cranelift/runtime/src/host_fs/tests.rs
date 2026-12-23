@@ -330,6 +330,20 @@ fn removing_a_tree_takes_its_contents_with_it() {
 }
 
 #[test]
+fn a_name_that_is_not_utf8_is_listed() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = Scratch::new("non-utf8");
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let name = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
+    // some filesystems refuse such a name, and then there is nothing to list
+    if std::fs::write(dir.0.join(name), b"x").is_ok() {
+        let path = dir.0.to_str().unwrap();
+        assert_eq!(list_dir_at(path).unwrap(), ["caf\u{fffd}.txt"]);
+        assert_eq!(list_dir_entries_at(path, 0).unwrap(), ["F/caf\u{fffd}.txt"]);
+    }
+}
+
+#[test]
 fn list_dir_entries_classifies_types_sizes_symlinks_and_errors() {
     let scratch = Scratch::new("typed-list");
     std::fs::create_dir(&scratch.0).unwrap();

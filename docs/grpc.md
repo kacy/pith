@@ -469,7 +469,8 @@ You can't change these yet. They're well above what normal traffic needs.
 | Messages inside messages | 100 deep | It doesn't decode |
 | Calls at once on a connection | 128 | `REFUSED_STREAM` |
 | Connections, with every other HTTP/2 server in the process | 512 | The next one waits |
-| Control frames a client takes without progress | 1024 | The connection closes |
+| `PING`, `SETTINGS` and ignored frames a client takes | 4096 in one second | The connection closes |
+| Received data that nobody has read yet, per streaming call | 64 KiB | The sender waits |
 | A connection with no open call | 2 minutes | Closed |
 | A client that answers nothing, not even a `PING` | 2 minutes | Dropped |
 | Waiting for a peer that won't take data | 30 seconds | The stream is cancelled |

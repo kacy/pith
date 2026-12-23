@@ -24,7 +24,7 @@ test "pawk filters TSV rows, sums numeric columns, and computes gsub stats":
     assert_eq(res.sum_value, 550)
     # "user_1" -> "u:1" (len 3), "user_40" -> "u:40" (len 4) => 7
     assert_eq(res.replaced_len, 7)
-    assert_eq(res.output, "2 550 7\n")
+    assert_eq(res.output.to_string_utf8()!, "2 550 7\n")
 
 test "pawk prints selected columns with inline gsub and whitespace splitting":
     lines := "  alpha   user_one  42 \n  beta  user_two  10\n"
@@ -39,7 +39,7 @@ test "pawk prints selected columns with inline gsub and whitespace splitting":
     ])!
     res := pawk.run_awk_bytes(data, cfg)
     assert_eq(res.matched, 1)
-    assert_eq(res.output, "alpha,u:one\n")
+    assert_eq(res.output.to_string_utf8()!, "alpha,u:one\n")
 
     # Whole-line output with --gsub on a specific column preserves original spacing.
     cfg_whole := pawk.parse_args([
@@ -48,7 +48,7 @@ test "pawk prints selected columns with inline gsub and whitespace splitting":
         "--gsub", "2:user_:u:",
     ])!
     res_whole := pawk.run_awk_bytes(bytes.from_string_utf8("1\tuser_9\t9223372036854775808\n"), cfg_whole)
-    assert_eq(res_whole.output, "1\tu:9\t9223372036854775808\n")
+    assert_eq(res_whole.output.to_string_utf8()!, "1\tu:9\t9223372036854775808\n")
 
     # Overflowing integer in --where must fail the parse cleanly rather than trapping.
     cfg_ovf := pawk.parse_args(["pawk", "-F", "\\t", "--where", "$3 > 10", "--count"])!
@@ -66,6 +66,35 @@ test "pawk handles quoted operators and && inside --where string literals":
     tsv := "a==b\t1\na&&b\t2\nplain\t3\n"
     data := bytes.from_string_utf8(tsv)
     cfg1 := pawk.parse_args(["pawk", "-F", "\\t", "--where", "$1 != \"a==b\" && $2 > 1", "--print", "$1"])!
-    assert_eq(pawk.run_awk_bytes(data, cfg1).output, "a&&b\nplain\n")
+    assert_eq(pawk.run_awk_bytes(data, cfg1).output.to_string_utf8()!, "a&&b\nplain\n")
     cfg2 := pawk.parse_args(["pawk", "-F", "\\t", "--where", "$1 == \"a&&b\"", "--print", "$2"])!
-    assert_eq(pawk.run_awk_bytes(data, cfg2).output, "2\n")
+    assert_eq(pawk.run_awk_bytes(data, cfg2).output.to_string_utf8()!, "2\n")
+
+test "pawk prints a field with a byte that is not utf-8 as it was read":
+    buf := bytes.buffer()
+    buf.write_string_utf8("caf")!
+    buf.write_byte(233)!
+    buf.write_string_utf8(" 5\nplain 6\n")!
+    data := buf.take_bytes()
+    for args in [["pawk", "--print", "$1,$2"], ["pawk"], ["pawk", "--gsub", "2:x:y"], ["pawk", "--where", "$1 > \"caf\""], ["pawk", "--gsub", "1:zz:y"]]:
+        res := pawk.run_awk_bytes(data, pawk.parse_args(args)!)
+        assert_eq(res.matched, 2)
+        assert(bytes.eq(res.output, data))
+    changed := pawk.run_awk_bytes(data, pawk.parse_args(["pawk", "--gsub", "1:a:oo"])!).output
+    assert_eq(changed.slice(0, 4).to_string_utf8()!, "coof")
+    assert_eq(changed[4], 233)
+    # the byte sorts after every ascii letter
+    high := pawk.run_awk_bytes(data, pawk.parse_args(["pawk", "--where", "$1 >= \"cafz\"", "--count"])!)
+    assert_eq(high.matched, 2)
+
+test "pawk reports a sum that does not fit":
+    big := "a 9223372036854775807\n"
+    for workers in ["1", "4"]:
+        res := pawk.run_awk_bytes(bytes.from_string_utf8(big.repeat(4000)), pawk.parse_args(["pawk", "-w", workers, "--sum", "2"])!)
+        assert(res.overflow)
+        assert_eq(res.output.len(), 0)
+    low := pawk.run_awk_bytes(bytes.from_string_utf8("a -9223372036854775807\nb -2\n"), pawk.parse_args(["pawk", "--sum", "2", "--stats"])!)
+    assert(low.overflow)
+    fits := pawk.run_awk_bytes(bytes.from_string_utf8(big + "b -7\n"), pawk.parse_args(["pawk", "--sum", "2"])!)
+    assert(not fits.overflow)
+    assert_eq(fits.output.to_string_utf8()!, "9223372036854775800\n")

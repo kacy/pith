@@ -100,38 +100,58 @@ fn dir_entry_prefix(dir_path: String) -> String:
         return "/"
     return trimmed + "/"
 
+# one item of list_dir_entries, "<kind><size>/<name>", as an Entry.
+fn parse_dir_entry(prefix: String, item: String) -> Entry:
+    slash := item.index_of("/")
+    name := item.substring(slash + 1, item.len())
+    if item[0] == "D":
+        return Entry(prefix + name, name, true, 0)
+    mut entry_size := 0
+    for k in 1..slash:
+        entry_size = entry_size * 10 + (ord(item[k]) - 48)
+    return Entry(prefix + name, name, false, entry_size)
+
 fn parse_dir_entries(dir_path: String, raw: List[String]) -> List[Entry]!:
     if raw.len() == 1 and raw[0] == "":
         fail "not a directory: " + dir_path
     prefix := dir_entry_prefix(dir_path)
     mut entries: List[Entry] := []
     for item in raw:
-        slash := item.index_of("/")
-        if slash < 1:
-            continue
-        name := item.substring(slash + 1, item.len())
-        entry_path := prefix + name
-        if ord(item[0]) == 68:
-            entries.push(Entry(entry_path, name, true, 0))
-        else:
-            mut entry_size := 0
-            mut k := 1
-            while k < slash:
-                d := ord(item[k]) - 48
-                if d >= 0 and d <= 9:
-                    entry_size = entry_size * 10 + d
-                k += 1
-            entries.push(Entry(entry_path, name, false, entry_size))
+        entries.push(parse_dir_entry(prefix, item))
     return entries
 
-fn walk_dir_into(entries: List[Entry], dir_path: String, depth: Int) -> List[Entry]!:
+# add what is under `dir_path` to `entries`. a link is listed as the file or
+# directory it leads to and is never entered: two links to a parent directory
+# would double the walk at every level. a link that leads nowhere is left out.
+#
+# with `inside` set, a link has to lead to a file under that directory, whose
+# path is resolved, and any other fails the walk.
+fn walk_dir_into(entries: List[Entry], dir_path: String, depth: Int, inside: String) -> List[Entry]!:
     if depth > MAX_WALK_DEPTH:
-        fail "maximum directory walk depth exceeded (possible symlink cycle): " + dir_path
-    for entry in read_dir(dir_path)!:
+        fail "maximum directory walk depth exceeded: " + dir_path
+    prefix := dir_entry_prefix(dir_path)
+    for item in read_dir_raw_nofollow(dir_path)!:
+        entry := parse_dir_entry(prefix, item)
+        if item[0] == "L":
+            if inside != "":
+                require_link_inside(entry.path, inside)!
+            if exists(entry.path):
+                target := info(entry.path)!
+                entries.push(Entry(entry.path, entry.name, target.is_dir, target.size))
+            continue
         entries.push(entry)
         if entry.is_dir:
-            walk_dir_into(entries, entry.path, depth + 1)!
+            walk_dir_into(entries, entry.path, depth + 1, inside)!
     return entries
+
+fn require_link_inside(link: String, dir: String) -> Bool!:
+    target := real_path(link) catch:
+        fail "the link leads nowhere: " + link
+    if is_dir(target):
+        fail "the link leads to a directory: " + link
+    if not target.starts_with(dir_entry_prefix(dir)):
+        fail "the link leads outside the directory: " + link
+    return true
 
 # write data to a new temp file next to target_path and rename it over the
 # target. the temp file is created exclusively in the target's own directory,
@@ -336,27 +356,32 @@ pub fn copy(from_path: String, to_path: String) -> Bool!:
 
 fn copy_tree_depth(from_path: String, to_path: String, depth: Int) -> Bool!:
     if depth > MAX_WALK_DEPTH:
-        fail "maximum directory copy depth exceeded (possible symlink cycle): " + from_path
+        fail "maximum directory copy depth exceeded: " + from_path
     if is_dir(from_path):
         if not make_dirs(to_path):
             fail "could not create dir: " + to_path
-        for entry in list(from_path):
-            child_from := path.join(from_path, entry)
-            child_to := path.join(to_path, entry)
-            copied := copy_tree_depth(child_from, child_to, depth + 1)
-            if copied.is_err:
-                fail "could not copy tree entry: " + child_from
+        prefix := dir_entry_prefix(from_path)
+        for item in read_dir_raw_nofollow(from_path)!:
+            entry := parse_dir_entry(prefix, item)
+            if item[0] == "L" and is_dir(entry.path):
+                fail "could not copy a link to a directory: " + entry.path
+            copy_tree_depth(entry.path, path.join(to_path, entry.name), depth + 1)!
         return true
     if exists(from_path):
-        copied := copy(from_path, to_path)
-        if copied.is_err:
-            fail "could not copy file: " + from_path
-        return copied.ok
+        return copy(from_path, to_path)
     fail "path does not exist: " + from_path
 
-# copy a whole file tree recursively.
+# copy a whole file tree recursively. a link to a file is copied as that file. a
+# link to a directory fails the copy, since following it could copy the same
+# files without end. a socket, a pipe or a device is left out.
 pub fn copy_tree(from_path: String, to_path: String) -> Bool!:
     return copy_tree_depth(from_path, to_path, 0)
+
+# the absolute path `path` leads to, with every symlink and `..` resolved. fails
+# when any part of it does not exist. to keep a request inside a directory,
+# resolve both and compare: a name can look harmless and still be a link out.
+pub fn real_path(path: String) -> String!:
+    return fs_real_path(path)
 
 # return basic metadata for a path.
 pub fn info(path: String) -> Info!:
@@ -412,11 +437,24 @@ pub fn make_temp_file_in(dir_path: String, prefix: String, suffix: String) -> St
     return create_temp_file(dir_path, prefix, suffix, bytes.empty(), TEMP_FILE_MODE)
 
 # walk a file tree in preorder starting at root_path.
+# a link is listed as the file or directory it leads to, and a link to a directory
+# is not entered.
 pub fn walk(root_path: String) -> List[Entry]!:
     current := entry_for_path(root_path)!
     mut entries: List[Entry] := [current]
     if current.is_dir:
-        walk_dir_into(entries, root_path, 1)!
+        walk_dir_into(entries, root_path, 1, "")!
+    return entries
+
+# walk() for handing a tree on to someone else, as an archive does. a link may
+# lead to a file in the same tree. one that leads out of it, to a directory or
+# nowhere fails, so a link someone planted in the tree cannot bring in a file
+# from elsewhere on the machine.
+pub fn walk_contained(root_path: String) -> List[Entry]!:
+    current := entry_for_path(root_path)!
+    mut entries: List[Entry] := [current]
+    if current.is_dir:
+        walk_dir_into(entries, root_path, 1, real_path(root_path)!)!
     return entries
 
 test "fs writes reads appends and removes files":
@@ -509,3 +547,35 @@ test "fs read_bytes_batch and read_bytes_range":
     assert(read_bytes_range(f1, -1, 4).is_err)
     assert(read_bytes_range(f1, 0, -1).is_err)
     assert(read_bytes_range(missing, 0, 4).is_err)
+
+test "a tree with links is walked once, and links out of it are refused":
+    dir := make_temp_dir("pith-std-fs-links-")!
+    tree := dir + "/tree"
+    assert(make_dirs(tree + "/sub"))
+    assert(write(tree + "/sub/kept.txt", "kept")!)
+    assert(write(dir + "/secret.txt", "secret")!)
+    link := fn(target: String, name: String) -> Int => exec_output("ln -s {target} {tree}/{name}").ok.len()
+
+    link("sub/kept.txt", "inner.txt")
+    assert_eq(walk_contained(tree)!.len(), 4)
+    assert(copy_tree(tree, dir + "/copy")!)
+    assert_eq(read(dir + "/copy/inner.txt")!, "kept")
+
+    # two links to a parent used to double the walk at every level
+    link(".", "a")
+    link(".", "b")
+    names := walk(tree)!.map(fn(e: Entry) -> String => e.name).sort().join(",")
+    assert_eq(names, "a,b,inner.txt,kept.txt,sub,tree")
+    assert(copy_tree(tree, dir + "/copy2").err.contains("link to a directory"))
+    assert(walk_contained(tree).err.contains("leads to a directory"))
+    assert(remove(tree + "/a"))
+    assert(remove(tree + "/b"))
+
+    link("nowhere", "gone")
+    assert_eq(walk(tree)!.len(), 4)
+    assert(walk_contained(tree).err.contains("leads nowhere"))
+    assert(remove(tree + "/gone"))
+
+    link("../secret.txt", "planted.txt")
+    assert(walk_contained(tree).err.contains("outside the directory"))
+    remove_tree(dir)

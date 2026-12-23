@@ -15,31 +15,31 @@ test "pjq filters flat NDJSON records via zero-alloc scanner and sums fields":
     res_stats := pjq.run_jq_bytes(data, cfg_stats)
     assert_eq(res_stats.matched, 2)
     assert_eq(res_stats.sum_value, 550)
-    assert_eq(res_stats.output, "2 550\n")
+    assert_eq(res_stats.output.to_string_utf8()!, "2 550\n")
 
     cfg_field := pjq.parse_args(["pjq", "-r", "select(.status == 200 and .latency_ms > 50) | .user"])!
     res_field := pjq.run_jq_bytes(data, cfg_field)
     assert_eq(res_field.matched, 2)
-    assert_eq(res_field.output, "alice\ndave\n")
+    assert_eq(res_field.output.to_string_utf8()!, "alice\ndave\n")
 
     cfg_proj := pjq.parse_args(["pjq", "select(.id == 1) | {{id, user}}"])!
     res_proj := pjq.run_jq_bytes(data, cfg_proj)
     assert_eq(res_proj.matched, 1)
-    assert(res_proj.output.contains("\"id\":1"))
-    assert(res_proj.output.contains("\"user\":\"alice\""))
+    assert(res_proj.output.to_string_utf8()!.contains("\"id\":1"))
+    assert(res_proj.output.to_string_utf8()!.contains("\"user\":\"alice\""))
 
 test "pjq falls back cleanly on nested objects, escapes, and multi-line JSON":
     nested := "{{\"meta\":{{\"code\":200}},\"msg\":\"hi\\nthere\"}}\n"
     cfg_nested := pjq.parse_args(["pjq", "-r", "select(.meta.code == 200) | .msg"])!
     res_nested := pjq.run_jq_bytes(bytes.from_string_utf8(nested), cfg_nested)
     assert_eq(res_nested.matched, 1)
-    assert_eq(res_nested.output, "hi\nthere\n")
+    assert_eq(res_nested.output.to_string_utf8()!, "hi\nthere\n")
 
     pretty := "{{\n  \"status\": 200,\n  \"user\": \"eve\"\n}}\n"
     cfg_pretty := pjq.parse_args(["pjq", "-r", ".user"])!
     res_pretty := pjq.run_jq_bytes(bytes.from_string_utf8(pretty), cfg_pretty)
     assert_eq(res_pretty.matched, 1)
-    assert_eq(res_pretty.output, "eve\n")
+    assert_eq(res_pretty.output.to_string_utf8()!, "eve\n")
 
     spaced_lines := [
         "{{\"note\": \"status\", \"status\" : 200, \"bytes\" : 42}}",
@@ -67,14 +67,14 @@ test "pjq preserves NDJSON order across fallbacks, validates JSON, honors duplic
     cfg_id := pjq.parse_args(["pjq", ".id"])!
     res_id := pjq.run_jq_bytes(bytes.from_string_utf8(mixed), cfg_id)
     assert_eq(res_id.matched, 3)
-    assert_eq(res_id.output, "1\n2\n3\n")
+    assert_eq(res_id.output.to_string_utf8()!, "1\n2\n3\n")
 
     # Malformed JSON on flat-looking lines is rejected, never echoed.
     bad := "{{not valid json}}\n{{\"status\":200, broken}}\n{{\"status\":200}}\n"
     cfg_dot := pjq.parse_args(["pjq", "."])!
     res_dot := pjq.run_jq_bytes(bytes.from_string_utf8(bad), cfg_dot)
     assert_eq(res_dot.matched, 1)
-    assert_eq(res_dot.output, "{{\"status\":200}}\n")
+    assert_eq(res_dot.output.to_string_utf8()!, "{{\"status\":200}}\n")
     cfg_sel := pjq.parse_args(["pjq", "select(.status == 200)"])!
     res_sel := pjq.run_jq_bytes(bytes.from_string_utf8(bad), cfg_sel)
     assert_eq(res_sel.matched, 1)
@@ -91,8 +91,69 @@ test "pjq preserves NDJSON order across fallbacks, validates JSON, honors duplic
         "{{\"msg\":\"a|b\"}}",
     ].join("\n") + "\n"
     cfg_q1 := pjq.parse_args(["pjq", "-r", "select(.msg != \"a == b\") | .msg"])!
-    assert_eq(pjq.run_jq_bytes(bytes.from_string_utf8(quoted), cfg_q1).output, "a and b\na|b\n")
+    assert_eq(pjq.run_jq_bytes(bytes.from_string_utf8(quoted), cfg_q1).output.to_string_utf8()!, "a and b\na|b\n")
     cfg_q2 := pjq.parse_args(["pjq", "-r", "select(.msg == \"a and b\") | .msg"])!
-    assert_eq(pjq.run_jq_bytes(bytes.from_string_utf8(quoted), cfg_q2).output, "a and b\n")
+    assert_eq(pjq.run_jq_bytes(bytes.from_string_utf8(quoted), cfg_q2).output.to_string_utf8()!, "a and b\n")
     cfg_q3 := pjq.parse_args(["pjq", "-r", "select(.msg == \"a|b\") | .msg"])!
-    assert_eq(pjq.run_jq_bytes(bytes.from_string_utf8(quoted), cfg_q3).output, "a|b\n")
+    assert_eq(pjq.run_jq_bytes(bytes.from_string_utf8(quoted), cfg_q3).output.to_string_utf8()!, "a|b\n")
+
+fn query(input: String, args: List[String]) -> pjq.JqResult!:
+    mut argv := ["pjq"]
+    argv.extend(args)
+    return pjq.run_jq_bytes(bytes.from_string_utf8(input), pjq.parse_args(argv)!)
+
+test "pjq reads values laid out on any number of lines":
+    pretty := "\{\n  \"a\": 1\n}\n\{\n  \"a\": 2,\n  \"b\": [\n    \{\"a\": 9}\n  ]\n}\n"
+    res := query(pretty, [".a"])!
+    assert_eq(res.output.to_string_utf8()!, "1\n2\n")
+    assert_eq(res.matched, 2)
+    assert_eq(res.error, "")
+    # one-line records and several values on a line, among the others
+    mixed := "\{\"a\":1}\n\{\n\"a\":2}\n\{\"a\":3} \{\"a\":4}\{\"a\":5}\n\{\"a\":6}\n"
+    assert_eq(query(mixed, [".a"])!.output.to_string_utf8()!, "1\n2\n3\n4\n5\n6\n")
+    assert_eq(query(mixed, ["--stats", "a", "select(.a > 1)"])!.output.to_string_utf8()!, "5 20\n")
+    assert_eq(query("1 \"a b\"[2]\nnull", ["."])!.output.to_string_utf8()!, "1\n\"a b\"\n[2]\nnull\n")
+
+test "pjq keeps input order when only some lines need the parser":
+    mut lines: List[String] := []
+    mut expected: List[String] := []
+    for i in 0..6000:
+        lines.push(if i % 3 == 0: "\{\"id\":{i},\"tags\":[1]}" else: "\{\"id\":{i},\"note\":\"plain\"}")
+        expected.push("{i}\n")
+    for workers in ["1", "4"]:
+        res := query(lines.join("\n") + "\n", ["-w", workers, ".id"])!
+        assert(res.output.to_string_utf8()! == expected.join(""))
+
+test "pjq reports input that is not json":
+    res := query("\{\"a\":1}\n\{\"a\":\n\{\"a\":3}\n", [".a"])!
+    assert_eq(res.output.to_string_utf8()!, "1\n3\n")
+    assert_eq(res.error, "line 2 is not valid JSON")
+    assert_eq(query("nope\n", ["."])!.error, "line 1 is not valid JSON")
+    assert_eq(query("\{\n  \"a\": 1,\n", [".a"])!.matched, 0)
+    assert_eq(query("\n  \n", ["."])!.error, "")
+
+test "pjq reports a sum that does not fit":
+    big := "\{\"v\":9223372036854775807}\n"
+    for workers in ["1", "4"]:
+        many := big.repeat(4000)
+        res := query(many, ["-w", workers, "--sum", "v", "."])!
+        assert_eq(res.error, "the sum of .v does not fit in 64 bits")
+        assert_eq(res.output.len(), 0)
+    # the same through the parser, and below zero
+    assert(query(big + "\{\"v\":1,\"t\":[]}\n", ["--stats", "v", "."])!.error != "")
+    assert(query("\{\"v\":-9223372036854775807}\n\{\"v\":-2}\n", ["--sum", "v", "."])!.error != "")
+    assert_eq(query(big + "\{\"v\":-7}\n", ["--sum", "v", "."])!.output.to_string_utf8()!, "9223372036854775800\n")
+
+test "pjq keeps a record with a byte that is not utf-8":
+    buf := bytes.buffer()
+    for tail in [",\"n\":1}\n", ",\"n\":[1]}\n"]:
+        buf.write_string_utf8("\{\"a\":\"caf")!
+        buf.write_byte(233)!
+        buf.write_string_utf8("\"" + tail)!
+    data := buf.take_bytes()
+    flat := pjq.run_jq_bytes(data, pjq.parse_args(["pjq", "-r", ".a"])!)
+    assert_eq(flat.matched, 2)
+    # a flat record passes through, and the parser reads the byte as U+FFFD
+    assert_eq(flat.output.len(), 5 + 7)
+    assert_eq(flat.output[3], 233)
+    assert_eq(flat.output.slice(5, 12).to_string_utf8()!, "caf�\n")

@@ -14,6 +14,7 @@ import std.bytes as bytes
 from std.bytes import ByteBuffer
 import std.io as io
 import std.uuid as uuid
+import std.net.url as url
 
 HEX_LOWER_BYTES := bytes.from_string_utf8("0123456789abcdef")
 
@@ -446,8 +447,47 @@ fn first_escape_index(text: String, quoted: Bool) -> Int:
         code := ord(text[i])
         if code < 32 or code == 127 or (quoted and (code == 34 or code == 92)):
             return i
-        i += 1
+        if code < 128:
+            i += 1
+            continue
+        width := utf8_width_at(text, i)
+        if width == 0:
+            return i
+        i += width
     return -1
+
+# how many bytes the character that starts at `i` takes, or 0 when the bytes there
+# are not utf-8 (rfc 3629). a value percent-decoded from a request can hold any
+# bytes, and one bad byte used to lose the whole log line.
+fn utf8_width_at(text: String, i: Int) -> Int:
+    lead := ord(text[i])
+    mut width := 0
+    mut low := 128
+    mut high := 191
+    if lead >= 194 and lead <= 223:
+        width = 2
+    elif lead >= 224 and lead <= 239:
+        width = 3
+        if lead == 224:
+            low = 160
+        if lead == 237:
+            high = 159
+    elif lead >= 240 and lead <= 244:
+        width = 4
+        if lead == 240:
+            low = 144
+        if lead == 244:
+            high = 143
+    if width == 0 or i + width > text.len():
+        return 0
+    second := ord(text[i + 1])
+    if second < low or second > high:
+        return 0
+    for k in 2..width:
+        next := ord(text[i + k])
+        if next < 128 or next > 191:
+            return 0
+    return width
 
 # the escape for one control character: the short form where json has one,
 # `\u00XX` otherwise, which a console reader can read as well.
@@ -486,8 +526,16 @@ fn write_escaped(buf: ByteBuffer, text: String, quoted: Bool):
             _w := buf.write_word(23644, 2)
         elif code < 32 or code == 127:
             write_control_escape(buf, code)
-        else:
+        elif code < 128:
             _w := buf.write_byte(code)
+        else:
+            width := utf8_width_at(text, i)
+            if width == 0:
+                # U+FFFD, the replacement character
+                _w := buf.write_word(12435439, 3)
+            else:
+                _w := buf.write_string_utf8(text.substring(i, i + width))
+                i += width - 1
         i += 1
 
 # escape the control characters in `text`, and with `quoted` also the quote
@@ -497,21 +545,7 @@ fn escape_text(text: String, quoted: Bool) -> String:
     if first < 0:
         return text
     buf := bytes.buffer_with_capacity(text.len() + 16)
-    if first > 0:
-        _p := buf.write_string_utf8(text.substring(0, first))
-    n := text.len()
-    mut i := first
-    while i < n:
-        code := ord(text[i])
-        if quoted and code == 34:
-            _w := buf.write_word(8796, 2)
-        elif quoted and code == 92:
-            _w := buf.write_word(23644, 2)
-        elif code < 32 or code == 127:
-            write_control_escape(buf, code)
-        else:
-            _w := buf.write_byte(code)
-        i += 1
+    write_escaped(buf, text, quoted)
     return buf.string()
 
 fn needs_console_quotes(value: String) -> Bool:
@@ -887,3 +921,10 @@ test "logger escapes console field keys and serializes non-finite JSON floats as
     assert_eq(json_field_value(Field("x", "float", "", 0, inf_val, false)), "null")
     assert_eq(json_field_value(Field("x", "float", "", 0, ninf_val, false)), "null")
     assert_eq(json_field_value(Field("x", "float", "", 0, 1.5, false)), "1.5")
+
+test "a byte that is not utf-8 is replaced and the line is kept":
+    raw := url.decode("adm%C3%A9n%20%FF%C3")
+    line := render_json(root(), 0, LEVEL_INFO, "login user=" + raw, [str("user", raw)])
+    assert(line.contains("\"message\":\"login user=admén ��\""))
+    assert(line.contains("\"user\":\"admén ��\""))
+    assert(render_console(root(), 0, LEVEL_INFO, raw, []).contains("admén ��"))

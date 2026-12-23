@@ -4,6 +4,8 @@ Fast zero-allocation delimited text processor written in Pith.
 
 Scans lines with SIMD `std.bytes.index_of_byte_from` (`memchr`) and evaluates column filters, numeric sums, and `gsub`-style substitutions directly over raw byte spans without per-line or per-field string allocations. Supports optional multi-worker chunked processing with `-w`.
 
+A byte that is not UTF-8 is printed as it was read. A sum that does not fit in 64 bits is an error with exit status 2.
+
 ## Build
 
 ```sh

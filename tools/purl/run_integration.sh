@@ -204,6 +204,9 @@ mkdir -p "$TMPDIR/dl"
 "$PURL" -s -O -J --output-dir "$TMPDIR/dl" "$BASE/download"
 assert_eq "-O -J Content-Disposition filename" "$(cat "$TMPDIR/dl/report.txt")" "0123456789abcdef"
 
+"$PURL" -s -L -O --output-dir "$TMPDIR/dl" "$BASE/redirect/1"
+assert_eq "-L -O names the file after the URL as typed" "$(ls "$TMPDIR/dl" | tr '\n' ' ')" "1 report.txt "
+
 assert_eq "-r range request" "$("$PURL" -s -r 4-7 "$BASE/download")" "4567"
 
 printf '012345' > "$TMPDIR/partial.txt"

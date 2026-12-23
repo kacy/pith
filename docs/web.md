@@ -202,7 +202,8 @@ a 400.
 | `Int` | An integer. `1.5` is an error |
 | `Float` | Any number, `3` and `-2.5e-3` included |
 | `String`, `Bool` | The same |
-| `Int?`, `String?` and so on | `none` when the key is missing |
+| `Int?`, `String?` and so on | The same, or `none` when the key is missing or `null` |
+| A field with a default | The same, or the default when the key is missing or `null` |
 | Another struct | An object |
 | `List[...]` | An array of numbers, strings, booleans, structs, lists or maps |
 | `Map[String, ...]` | An object whose keys are data |
@@ -913,15 +914,18 @@ nothing for two minutes is gone, and its connection closes.
 | --- | --- | --- |
 | Requests at once on a connection | 128 | `REFUSED_STREAM` |
 | Request body | 10 MB | Stream reset, `ENHANCE_YOUR_CALM` |
-| Header fields per request | 100 | `GOAWAY` (`PROTOCOL_ERROR`) |
-| Headers per request, decoded | 64 KB. `max_header_bytes` can lower it, not raise it | `GOAWAY` (`PROTOCOL_ERROR`), or a stream reset |
+| Request bodies held in memory for one connection | 32 MB, plus one more body | The other uploads wait |
+| Body data that a handler hasn't read yet, per request | 64 KB | The client waits |
+| Header fields per request | 100 | Stream reset, `ENHANCE_YOUR_CALM` |
+| Headers per request, decoded | 64 KB. `max_header_bytes` can lower it, not raise it | Stream reset, `ENHANCE_YOUR_CALM` |
 | Headers per request, compressed | 80 KB, in at most 64 `CONTINUATION` frames | `GOAWAY` |
 | Stream resets, net of finished requests | 256 | `GOAWAY` (`ENHANCE_YOUR_CALM`) |
-| Control frames without progress | 1024 | `GOAWAY` (`ENHANCE_YOUR_CALM`) |
-| Ignored frames | 512 | `GOAWAY` (`ENHANCE_YOUR_CALM`) |
+| `PING`, `SETTINGS` and ignored frames | 4096 in one second | `GOAWAY` (`ENHANCE_YOUR_CALM`) |
+| `WINDOW_UPDATE` frames, past what the data sent accounts for | 1024 | `GOAWAY` (`ENHANCE_YOUR_CALM`) |
 | Empty `DATA` frames | 64 | `GOAWAY` (`ENHANCE_YOUR_CALM`) |
 | One frame | 16 KiB | `GOAWAY` (`FRAME_SIZE_ERROR`) |
-| Frames waiting to be sent | 256 | `GOAWAY` (`ENHANCE_YOUR_CALM`) |
+| Response frames waiting to be sent | 256 | The handler waits |
+| Control frames waiting to be sent | At least 256 | `GOAWAY` (`ENHANCE_YOUR_CALM`) |
 | Wait for a client that won't take data | 30 s | Stream reset, `CANCEL` |
 | Connection with no open request | 120 s. Your idle timeout replaces it on `listen_tls` | `GOAWAY`, then closed |
 | Client that answers nothing, not even a `PING` | 120 s | Dropped |
@@ -929,6 +933,11 @@ nothing for two minutes is gone, and its connection closes.
 
 A client can't get around the 128 by resetting its requests. A reset one still
 counts until its handler finishes, which is what stops the Rapid Reset attack.
+
+A client that keeps to flow control and sends keepalives at a normal pace never
+reaches the frame limits, however long the connection lasts. A bad request header
+ends only its own request. A header value that isn't UTF-8 reads as an empty
+string, the same as over HTTP/1.1.
 
 ## See what the server is doing
 

@@ -1,8 +1,8 @@
 //! Recursive JSON object, array, and map fillers.
 
 use super::scanner::{
-    float_of_span, nested_after_value, nested_expect_colon, nested_is_number_start,
-    nested_read_number, nested_read_string, nested_skip_value, number_span_end, skip_ws,
+    nested_after_value, nested_expect_colon, nested_is_number_start, nested_read_float,
+    nested_read_number, nested_read_string, nested_skip_value, skip_ws,
     NestedSep,
 };
 use super::spec::{
@@ -173,15 +173,9 @@ fn nested_fill_object_inner<'a>(
                         pos = end;
                     }
                     b'f' if nested_is_number_start(b) => {
-                        // the node parser's float branch: the whole number
-                        // span, an integer one included, converted by the
-                        // runtime. a span that is not a finite number fails
-                        // the parse the way the parser's float branch does.
-                        let end = number_span_end(input, pos + 1);
-                        let Some(value) = float_of_span(&input[pos..end]) else {
-                            return Err(NestedAbort::Malformed);
-                        };
-                        target.write_slot(idx, value.to_bits() as i64);
+                        // the node parser's float branch: an integer widens
+                        let (bits, end) = nested_read_float(input, pos)?;
+                        target.write_slot(idx, bits);
                         pos = end;
                         ok = true;
                     }
@@ -408,11 +402,8 @@ fn nested_fill_element(
             }
         }
         b'f' if nested_is_number_start(b) => {
-            let end = number_span_end(input, pos + 1);
-            let Some(value) = float_of_span(&input[pos..end]) else {
-                return Err(NestedAbort::Malformed);
-            };
-            list.push_value(value.to_bits() as i64);
+            let (bits, end) = nested_read_float(input, pos)?;
+            list.push_value(bits);
             Ok((end, None))
         }
         b'b' if input[pos..].starts_with(b"true") => {
@@ -574,11 +565,8 @@ fn nested_fill_member(
             }
         }
         b'f' if nested_is_number_start(b) => {
-            let end = number_span_end(input, pos + 1);
-            let Some(value) = float_of_span(&input[pos..end]) else {
-                return Err(NestedAbort::Malformed);
-            };
-            map.insert(elem, key, value.to_bits() as i64);
+            let (bits, end) = nested_read_float(input, pos)?;
+            map.insert(elem, key, bits);
             Ok((end, None))
         }
         b'b' if input[pos..].starts_with(b"true") => {

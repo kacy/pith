@@ -343,6 +343,22 @@ pub fn scan_one[T](rows: List[Row], f: fn(Row) -> T) -> T?:
         return none
     return f(rows[0])
 
+# --- waiting for a pooled connection ---
+
+## how long a pool's acquire() waits for a connection to come back.
+pub POOL_WAIT_MS := 30000
+
+## take one of a pool's slots, waiting at most `wait_ms` for one to come free.
+## without a limit, connections that are never given back (a handler that crashed
+## in a transaction keeps its own) leave every later caller waiting for good.
+pub fn take_pool_slot(slots: Channel[Bool], wait_ms: Int) -> Bool!:
+    taken := select:
+        slot := slots.recv() => slot.unwrap_or(false)
+        timeout wait_ms => false
+    if not taken:
+        fail "no connection came free in {wait_ms} ms; raise the pool size, or look for a transaction that never ends"
+    return true
+
 test "scan maps rows into typed values":
     rows := [row([integer(1), text("ada")], ["id", "name"]), row([integer(2), text("grace")], ["id", "name"])]
     ids := scan(rows, fn(r: Row) => r.as_int(0))
@@ -427,3 +443,10 @@ test "a numeric value keeps its trailing zeros through a row":
     r := row([numeric(decimal.parse("1.10")!)], ["price"])
     assert_eq(decimal.to_string(r.decimal("price")), "1.10")
     assert(decimal.equals(r.decimal("price"), decimal.parse("1.1")!))
+
+test "a pool slot is taken at once, and a drained pool fails after the wait":
+    slots := Channel[Bool](1)
+    slots.send(true)
+    assert(take_pool_slot(slots, 1000).is_ok)
+    drained := take_pool_slot(slots, 5)
+    assert(drained.err.contains("no connection came free in 5 ms"))

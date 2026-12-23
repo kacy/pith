@@ -15,6 +15,10 @@ import std.compress.zstd_pure_sequences as sequences
 ## the zstd frame magic, little-endian on the wire: 28 B5 2F FD.
 pub MAGIC := 0xFD2FB528
 
+# a skippable frame has one of the sixteen magics from this one on, then the
+# length of its content in four bytes. the content is not part of the output.
+SKIPPABLE_MAGIC := 0x184D2A50
+
 ## block types from the block header's two type bits.
 pub BLOCK_RAW := 0
 pub BLOCK_RLE := 1
@@ -36,19 +40,20 @@ fn read_le(data: Bytes, off: Int, count: Int) -> Int:
 
 ## true when `data` starts with the zstd frame magic.
 pub fn has_magic(data: Bytes) -> Bool:
-    if data.len() < 4:
-        return false
-    return read_le(data, 0, 4) == MAGIC
+    return data.len() >= 4 and read_le(data, 0, 4) == MAGIC
 
 ## parse the frame header that follows the magic. fails on a truncated
 ## header, a set reserved bit, or a dictionary the decoder was not given.
 pub fn parse_header(data: Bytes) -> FrameHeader!:
-    if not has_magic(data):
+    return parse_header_at(data, 0)!
+
+fn parse_header_at(data: Bytes, start: Int) -> FrameHeader!:
+    if data.len() - start < 4 or read_le(data, start, 4) != MAGIC:
         fail "zstd: not a zstd frame"
-    if data.len() < 5:
+    if data.len() - start < 5:
         fail "zstd: truncated frame header"
 
-    descriptor := data[4]
+    descriptor := data[start + 4]
     fcs_flag := bits.shr(descriptor, 6)
     single_segment := bits.band(bits.shr(descriptor, 5), 1) == 1
     has_checksum := bits.band(bits.shr(descriptor, 2), 1) == 1
@@ -56,7 +61,7 @@ pub fn parse_header(data: Bytes) -> FrameHeader!:
     if bits.band(bits.shr(descriptor, 3), 1) == 1:
         fail "zstd: reserved frame header bit is set"
 
-    mut pos := 5
+    mut pos := start + 5
 
     # the window descriptor is absent when the frame is a single segment:
     # the content size then bounds the window instead.
@@ -116,7 +121,7 @@ pub fn parse_header(data: Bytes) -> FrameHeader!:
     if single_segment:
         window_size = content_size
 
-    return FrameHeader(window_size, content_size, dictionary_id, has_checksum, pos)
+    return FrameHeader(window_size, content_size, dictionary_id, has_checksum, pos - start)
 
 ## one block's header: where its body starts, how long it is, its type, and
 ## whether it ends the frame.
@@ -213,52 +218,71 @@ fn decode_compressed_block(data: Bytes, start: Int, end: Int, out: ByteBuffer, m
     # more than the decode arithmetic itself
     return sequences.decode_and_execute(data, pos, end, count.count, built.0, reps, literals, out, max_output)!
 
-## decompress a frame, holding output to `max_output`. raw, rle, and
-## compressed blocks all decode; huffman-coded literals are the remaining
-## gap. the content checksum is verified when present.
+## decompress a run of frames, holding their output together to `max_output`.
+## rfc 8878 lets frames follow each other, with skippable frames among them, and
+## the output is the content of all of them in order. anything else after a
+## frame is an error. the content checksum of a frame is verified when present.
 pub fn decompress_bounded(data: Bytes, max_output: Int) -> Bytes!:
     if max_output <= 0:
         fail "zstd: max_output must be positive"
-    header := parse_header(data)!
+    first := decode_frame(data, 0, max_output)!
+    # nearly always there is one frame, and its content is the result as it is
+    if first.end == data.len():
+        return first.content
+    mut out := bytes.buffer_with_capacity(first.content.len())
+    errdefer out.free()
+    out.write(first.content)!
+    mut pos := first.end
+    while pos < data.len():
+        frame := decode_frame(data, pos, max_output - out.len())!
+        out.write(frame.content)!
+        pos = frame.end
+    return out.take_bytes()
+
+# what a frame decoded to, and the offset just past the bytes it came from.
+struct Decoded:
+    content: Bytes
+    end: Int
+
+fn decode_frame(data: Bytes, start: Int, max_output: Int) -> Decoded!:
+    if data.len() - start >= 8 and bits.band(read_le(data, start, 4), 0xFFFFFFF0) == SKIPPABLE_MAGIC:
+        end := start + 8 + read_le(data, start + 4, 4)
+        if end > data.len():
+            fail "zstd: truncated skippable frame"
+        return Decoded(bytes.empty(), end)
+
+    header := parse_header_at(data, start)!
     if header.dictionary_id != 0:
         fail "zstd: frame requires a dictionary that was not provided"
     if header.content_size > max_output:
         fail "zstd: frame content size exceeds the decode limit"
-    frame := decode_blocks(data, header, max_output)!
-    result := frame.content
+    blocks := decode_blocks(data, start + header.header_len, header.content_size, max_output)!
 
-    if header.content_size >= 0 and result.len() != header.content_size:
+    if header.content_size >= 0 and blocks.content.len() != header.content_size:
         fail "zstd: decoded size does not match the frame's declared content size"
+    if not header.has_checksum:
+        return blocks
+    if blocks.end + 4 > data.len():
+        fail "zstd: truncated content checksum"
+    if xxhash.frame_checksum(blocks.content) != read_le(data, blocks.end, 4):
+        fail "zstd: content checksum mismatch"
+    return Decoded(blocks.content, blocks.end + 4)
 
-    if header.has_checksum:
-        if frame.end + 4 > data.len():
-            fail "zstd: truncated content checksum"
-        stated := read_le(data, frame.end, 4)
-        if xxhash.frame_checksum(result) != stated:
-            fail "zstd: content checksum mismatch"
-
-    return result
-
-# a frame's decoded blocks, and the offset just past the last one.
-struct DecodedBlocks:
-    content: Bytes
-    end: Int
-
-# decode every block of the frame into one buffer. the buffer is freed on
-# every way out of this function, including a failure, and only here: the
-# checks that follow in decompress_bounded can fail too, and an errdefer
-# there would free a buffer this function had already freed.
-fn decode_blocks(data: Bytes, header: FrameHeader, max_output: Int) -> DecodedBlocks!:
+# decode every block of a frame into one buffer, from the first one at `start`.
+# the buffer is freed on every way out of this function, including a failure,
+# and only here: the checks that follow in decode_frame can fail too, and an
+# errdefer there would free a buffer this function had already freed.
+fn decode_blocks(data: Bytes, start: Int, content_size: Int, max_output: Int) -> Decoded!:
     mut init_cap := 4096
-    if header.content_size >= 0:
-        init_cap = header.content_size
+    if content_size >= 0:
+        init_cap = content_size
         if init_cap > 1048576:
             init_cap = 1048576
     if init_cap > max_output:
         init_cap = max_output
     mut out := bytes.buffer_with_capacity(init_cap)
     errdefer out.free()
-    mut pos := header.header_len
+    mut pos := start
     # state a later block inherits from an earlier one: the huffman table a
     # treeless block reuses, the sequence tables repeat mode names, and the
     # repeat-offset history — which lives for the whole frame, not the block.
@@ -299,7 +323,7 @@ fn decode_blocks(data: Bytes, header: FrameHeader, max_output: Int) -> DecodedBl
             pos = block.body_start + block.size
         done = block.last
 
-    return DecodedBlocks(out.take_bytes(), pos)
+    return Decoded(out.take_bytes(), pos)
 
 test "the magic is recognized and rejected":
     mut buf := bytes.buffer()
@@ -435,3 +459,33 @@ test "frame rejects dictionary_id, negative 64-bit content size, and oversized r
     lit.write_byte(bits.band(bits.shr(lit_hdr, 16), 255))
     lit.write_byte(65)
     assert(decompress_bounded(lit.take_bytes(), 100).is_err)
+
+test "frames that follow each other decode together":
+    raw_frame := fn(text: String) -> Bytes!:
+        mut buf := bytes.buffer()
+        buf.write_word(MAGIC, 4)
+        buf.write_word(0, 2)
+        buf.write_word(text.len() * 8 + 1, 3)
+        buf.write_string_utf8(text)!
+        return buf.take_bytes()
+    mut skipped := bytes.buffer()
+    skipped.write_word(SKIPPABLE_MAGIC + 7, 4)
+    skipped.write_word(3, 4)
+    skipped.write_string_utf8("xyz")!
+    skip := skipped.take_bytes()
+    one := raw_frame("one")!
+    two := raw_frame("two")!
+
+    both := bytes.concat(one, two)
+    assert_eq(decompress_bounded(both, 100)!.to_string_utf8()!, "onetwo")
+    mixed := bytes.concat(bytes.concat(skip, both), bytes.concat(skip, one))
+    assert_eq(decompress_bounded(mixed, 100)!.to_string_utf8()!, "onetwoone")
+    assert_eq(decompress_bounded(skip, 100)!.len(), 0)
+    # the limit is for all the frames together
+    assert_eq(decompress_bounded(both, 6)!.len(), 6)
+    assert(decompress_bounded(both, 5).is_err)
+    # bytes after a frame have to be a whole frame
+    assert(decompress_bounded(bytes.concat(one, bytes.from_string_utf8("x")), 100).is_err)
+    assert(decompress_bounded(bytes.concat(one, bytes.from_string_utf8("trailing text")), 100).is_err)
+    assert(decompress_bounded(bytes.concat(one, two.slice(0, two.len() - 1)), 100).is_err)
+    assert(decompress_bounded(bytes.concat(one, skip.slice(0, skip.len() - 1)), 100).is_err)

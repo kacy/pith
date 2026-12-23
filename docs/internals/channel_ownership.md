@@ -41,7 +41,7 @@ created, and `freed_bytes` the part handed back. A loop that creates and
 closes 20,000 channels of capacity 256 reports `freed=20000` and equal
 `retained_bytes` and `freed_bytes`.
 
-The HTTP/2 client allocates a `Channel[StreamEvent](STREAM_INBOX_CAP)` inbox
+Each HTTP/2 stream has an `Inbox` with a `Channel[StreamEvent](STREAM_INBOX_CAP)`
 (256 on the client, 64 on the server) and a `Channel[Int](CREDIT_POKE_CAP)` per
 stream (`std/net/http2/connection.pith`), so a streaming RPC holds about 5 KB
 of channels for as long as the stream lives. Unary requests on the inline path
@@ -108,9 +108,10 @@ values left unread when the last handle drops are released with the channel.
   The green backend, the default, is within noise. The remaining candidate is
   the two atomics on the park path.
 - Whether 256 is the right client inbox capacity has not been measured. A
-  smaller inbox costs less per stream, but the client's reader task does a
-  blocking `inbox.send` for every stream on the connection, so a smaller inbox
-  makes it stall sooner when one consumer falls behind.
+  smaller inbox costs less per stream. The reader task never waits for a full
+  inbox. It joins the data that follows into one buffer (`Inbox` in
+  `std/net/http2/connection.pith`), so a smaller inbox joins sooner when one
+  consumer falls behind.
 
 ## How it got here
 

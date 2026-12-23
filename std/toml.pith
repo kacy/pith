@@ -1,7 +1,10 @@
-# std.toml - TOML v1.0 parser
+# std.toml - TOML parser
 #
 # parse TOML configuration files into a tree structure.
 # uses opaque Int handles into a node pool.
+#
+# it reads TOML v1.0 with one exception: dates and times are not supported,
+# and a document that has one fails to parse. an integer has to fit an Int.
 #
 #   import std.toml as toml
 #   root := toml.parse(data)
@@ -69,6 +72,19 @@ impl TomlKind:
             TomlKind.Table => "table"
             TomlKind.Array => "array"
 
+# what created a table. it decides what may add to the table later: toml has a
+# table defined in one place, so a second definition is an error.
+enum TomlOrigin:
+    # a longer header needed it, as `[a.b]` needs `a`. a header or a dotted
+    # key can still define it.
+    Implied
+    # a header of its own, or an item of `[[name]]`
+    Header
+    # a dotted key, as `a` in `a.b = 1`. more dotted keys can add to it.
+    Dotted
+    # an inline table, which is complete as written
+    Inline
+
 # the pool keeps nodes in parallel lists, one slot per live node in id order,
 # the way std.json does. a node is its kind and one Int payload: the value of an
 # int, 0 or 1 for a bool, the bits of a float, or for a string, table or array
@@ -83,11 +99,14 @@ threadlocal mut node_payloads: List[Int] := []
 threadlocal mut node_strings: List[String] := []
 threadlocal mut table_keys: List[List[String]] := []
 threadlocal mut table_values: List[List[Int]] := []
-# the first child of each key, so a lookup does not scan the table. without it
+# the child under each key, so a lookup does not scan the table. without it
 # every assignment's lookups made parsing quadratic in the number of keys.
 threadlocal mut table_index: List[Map[String, Int]] := []
+threadlocal mut table_origins: List[TomlOrigin] := []
 threadlocal mut array_items: List[List[Int]] := []
-threadlocal mut array_only_tables: List[Bool] := []
+# whether an array was made by `[[name]]` headers, which can add tables to it.
+# an array written as a value is complete.
+threadlocal mut array_from_headers: List[Bool] := []
 MAX_PARSE_TABLES := 500000
 threadlocal mut parse_table_count: Int := 0
 
@@ -118,7 +137,7 @@ fn new_string_node(text: String) -> Int:
     node_strings.push(text)
     return new_node(TomlKind.String, node_strings.len() - 1)
 
-fn new_table_node() -> Int:
+fn new_table_node(origin: TomlOrigin) -> Int:
     parse_table_count += 1
     if parse_table_count > MAX_PARSE_TABLES:
         parser_error = true
@@ -129,12 +148,13 @@ fn new_table_node() -> Int:
     table_keys.push(keys)
     table_values.push(values)
     table_index.push(index)
+    table_origins.push(origin)
     return new_node(TomlKind.Table, table_keys.len() - 1)
 
-fn new_array_node() -> Int:
+fn new_array_node(from_headers: Bool) -> Int:
     mut items: List[Int] := []
     array_items.push(items)
-    array_only_tables.push(true)
+    array_from_headers.push(from_headers)
     return new_node(TomlKind.Array, array_items.len() - 1)
 
 # the slot of a live node, or -1 for a handle that is not one.
@@ -181,8 +201,8 @@ fn array_entry(handle: Int) -> Int:
         return -1
     return node_payloads[slot]
 
-# the first child under `key` in a table, or -1.
-fn table_first(handle: Int, key: String) -> Int:
+# the child under `key` in a table, or -1.
+fn table_child(handle: Int, key: String) -> Int:
     entry := table_entry(handle)
     if entry < 0:
         return -1
@@ -206,17 +226,16 @@ fn array_count(handle: Int) -> Int:
 fn array_item(handle: Int, index: Int) -> Int:
     return array_items[array_entry(handle)][index]
 
-# Sets a key-value pair in a table. a key path through a value that is not a
-# table (`a = 1` then `[a.b]`) has nowhere to put the key, and fails the parse.
+# Sets a key-value pair in a table. a key the table already has fails the
+# parse, and so does a handle that is not a table.
 fn set_table_property(handle: Int, key: String, val: Int):
     entry := table_entry(handle)
-    if entry < 0:
+    if entry < 0 or table_index[entry].contains_key(key):
         parser_error = true
         return
     table_keys[entry].push(key)
     table_values[entry].push(val)
-    if not table_index[entry].contains_key(key):
-        table_index[entry].insert(key, val)
+    table_index[entry].insert(key, val)
 
 # Appends a value to an array
 fn push_array_element(handle: Int, val: Int):
@@ -224,8 +243,6 @@ fn push_array_element(handle: Int, val: Int):
     if entry < 0:
         parser_error = true
         return
-    if node_kind(val) != "table":
-        array_only_tables[entry] = false
     array_items[entry].push(val)
 
 # ===============================================================
@@ -280,9 +297,10 @@ fn toml_restore_to(node_id_mark: Int, table_flat_mark: Int, array_flat_mark: Int
         truncate_list(table_keys, tables_cut)
         truncate_list(table_values, tables_cut)
         truncate_list(table_index, tables_cut)
+        truncate_list(table_origins, tables_cut)
     if arrays_cut >= 0:
         truncate_list(array_items, arrays_cut)
-        truncate_list(array_only_tables, arrays_cut)
+        truncate_list(array_from_headers, arrays_cut)
     truncate_list(node_kinds, cut)
     truncate_list(node_payloads, cut)
 
@@ -388,12 +406,23 @@ fn node_kind(handle: Int) -> String:
 fn table_lookup(handle: Int, key: String) -> Int:
     if node_kind(handle) != "table":
         return -1
-    return table_first(handle, key)
+    return table_child(handle, key)
 
 # Skips horizontal whitespace (space, tab)
 fn skip_whitespace():
     while parser_position < parser_input.len() and (get_char_at(parser_position) == " " or get_char_at(parser_position) == "\t"):
         parser_position += 1
+
+# Skips a line break (LF or CRLF), and reports whether there was one
+fn skip_line_break() -> Bool:
+    c := get_char_at(parser_position)
+    if c == "\n":
+        parser_position += 1
+        return true
+    if c == "\r" and get_char_at(parser_position + 1) == "\n":
+        parser_position += 2
+        return true
+    return false
 
 # Skips a comment from # to end of line
 fn skip_comment():
@@ -411,29 +440,16 @@ fn skip_comment():
 fn expect_line_end():
     skip_whitespace()
     skip_comment()
-    if parser_position >= parser_input.len():
-        return
-    c := get_char_at(parser_position)
-    if c == "\n":
-        parser_position += 1
-        return
-    if c == "\r" and get_char_at(parser_position + 1) == "\n":
-        parser_position += 2
-        return
-    parser_error = true
+    if parser_position < parser_input.len() and not skip_line_break():
+        parser_error = true
 
 # Skips the blanks, newlines and comments allowed between array values
 fn skip_array_space():
     while parser_position < parser_input.len():
         skip_whitespace()
-        c := get_char_at(parser_position)
-        if c == "\n":
-            parser_position += 1
-        elif c == "\r" and get_char_at(parser_position + 1) == "\n":
-            parser_position += 2
-        elif c == "#":
+        if get_char_at(parser_position) == "#":
             skip_comment()
-        else:
+        elif not skip_line_break():
             return
 
 # Returns true if character is valid in a bare key
@@ -478,66 +494,96 @@ fn toml_utf8_encode(code: Int) -> String:
         return chr(0xE0 + code / 4096) + chr(0x80 + (code / 64) % 64) + chr(0x80 + code % 64)
     return chr(0xF0 + code / 262144) + chr(0x80 + (code / 4096) % 64) + chr(0x80 + (code / 64) % 64) + chr(0x80 + code % 64)
 
-# Parses and unescapes a TOML v1.0 single-line basic string ("...").
-# Rejects raw LF/CR, \ followed by newline/CR, invalid escapes, and surrogates.
-fn parse_basic_string() -> String:
+# Reads the escape after a backslash in a basic string.
+fn read_escape() -> String:
+    if parser_position >= parser_input.len():
+        parser_error = true
+        return ""
+    b := bit_and(ord(parser_input[parser_position]), 255)
     parser_position += 1
+    if b == 98:
+        return chr(8)
+    if b == 116:
+        return "\t"
+    if b == 110:
+        return "\n"
+    if b == 102:
+        return chr(12)
+    if b == 114:
+        return "\r"
+    if b == 34:
+        return "\""
+    if b == 92:
+        return "\\"
+    if b == 117 or b == 85:
+        code := toml_read_hex(if b == 117: 4 else: 8)
+        if code >= 0 and code <= 0x10FFFF and (code < 0xD800 or code > 0xDFFF):
+            return toml_utf8_encode(code)
+    parser_error = true
+    return ""
+
+# In a multi-line string, a backslash at the end of a line joins it to the next
+# text, dropping the blanks and line breaks between. Skips them when the
+# backslash before the parser's position is one, and reports whether it was.
+fn skip_joined_lines() -> Bool:
     start := parser_position
-    mut run_start := start
-    mut parts: List[String] := []
-    mut has_escape := false
+    skip_whitespace()
+    if not skip_line_break():
+        parser_position = start
+        return false
+    skip_whitespace()
+    while skip_line_break():
+        skip_whitespace()
+    return true
+
+# Reads a string in any of toml's forms: "basic", which has escapes, and
+# 'literal', which has none, on one line or between three quotes. A key takes
+# only the forms on one line, and `may_span` is false for it.
+fn parse_string(may_span: Bool) -> String:
     n := parser_input.len()
+    quote := ord(parser_input[parser_position])
+    spans := may_span and (literal_at(parser_position, "\"\"\"") or literal_at(parser_position, "'''"))
+    parser_position += if spans: 3 else: 1
+    if spans:
+        # a line break right after the opening quotes is not part of the text
+        skip_line_break()
+    mut parts: List[String] := []
+    mut run_start := parser_position
     while parser_position < n:
         b := bit_and(ord(parser_input[parser_position]), 255)
-        if b == 34:
-            if not has_escape:
-                result := parser_input.substring(start, parser_position)
-                parser_position += 1
-                return result
-            if parser_position > run_start:
-                parts.push(parser_input.substring(run_start, parser_position))
-            parser_position += 1
+        if b == quote:
+            mut count := 1
+            if spans:
+                # one or two quotes are text, also right before the closing three
+                while count < 5 and parser_position + count < n and ord(parser_input[parser_position + count]) == quote:
+                    count += 1
+                if count < 3:
+                    parser_position += count
+                    continue
+            text_end := if spans: parser_position + count - 3 else: parser_position
+            parser_position += count
+            text := parser_input.substring(run_start, text_end)
+            if parts.len() == 0:
+                return text
+            parts.push(text)
             return parts.join("")
-        if b == 10 or b == 13:
+        if b == 92 and quote == 34:
+            parts.push(parser_input.substring(run_start, parser_position))
+            parser_position += 1
+            if not (spans and skip_joined_lines()):
+                parts.push(read_escape())
+                if parser_error:
+                    return ""
+            run_start = parser_position
+            continue
+        if b == 13 and spans and get_char_at(parser_position + 1) == "\n":
+            # both kinds of line break read as "\n"
+            parts.push(parser_input.substring(run_start, parser_position))
+            run_start = parser_position + 1
+        elif (b < 32 and b != 9 and not (b == 10 and spans)) or b == 127:
             parser_error = true
             return ""
-        if b == 92:
-            if parser_position > run_start:
-                parts.push(parser_input.substring(run_start, parser_position))
-            has_escape = true
-            parser_position += 1
-            if parser_position >= n:
-                parser_error = true
-                return ""
-            eb := bit_and(ord(parser_input[parser_position]), 255)
-            parser_position += 1
-            if eb == 98:
-                parts.push(chr(8))
-            elif eb == 116:
-                parts.push(chr(9))
-            elif eb == 110:
-                parts.push(chr(10))
-            elif eb == 102:
-                parts.push(chr(12))
-            elif eb == 114:
-                parts.push(chr(13))
-            elif eb == 34:
-                parts.push("\"")
-            elif eb == 92:
-                parts.push("\\")
-            elif eb == 117 or eb == 85:
-                hex_len := if eb == 117: 4 else: 8
-                code := toml_read_hex(hex_len)
-                if code < 0 or code > 0x10FFFF or (code >= 0xD800 and code <= 0xDFFF):
-                    parser_error = true
-                    return ""
-                parts.push(toml_utf8_encode(code))
-            else:
-                parser_error = true
-                return ""
-            run_start = parser_position
-        else:
-            parser_position += 1
+        parser_position += 1
     parser_error = true
     return ""
 
@@ -545,8 +591,8 @@ fn parse_basic_string() -> String:
 fn parse_key() -> String:
     skip_whitespace()
     # quoted key
-    if parser_position < parser_input.len() and get_char_at(parser_position) == "\"":
-        return parse_basic_string()
+    if get_char_at(parser_position) == "\"" or get_char_at(parser_position) == "'":
+        return parse_string(false)
     # bare key
     start := parser_position
     while parser_position < parser_input.len() and is_key_char(get_char_at(parser_position)):
@@ -567,10 +613,10 @@ fn is_number_char(c: String) -> Bool:
 fn is_digit_at(s: String, i: Int) -> Bool:
     return i >= 0 and i < s.len() and s[i] >= "0" and s[i] <= "9"
 
-# true when a float literal keeps the rules toml adds to what parse_float
-# takes: no leading zero in the integer part, and every "_" and "." between
-# two digits.
-fn float_literal_ok(s: String) -> Bool:
+# true when a decimal number keeps the rules toml adds to what parse_int and
+# parse_float take: no leading zero in the integer part, and every "_" and "."
+# between two digits.
+fn decimal_ok(s: String) -> Bool:
     start := if s.len() > 0 and (s[0] == "-" or s[0] == "+"): 1 else: 0
     if s.len() > start + 1 and s[start] == "0" and (is_digit_at(s, start + 1) or s[start + 1] == "_"):
         return false
@@ -580,6 +626,94 @@ fn float_literal_ok(s: String) -> Bool:
             return false
         i += 1
     return true
+
+# Reads an integer after its `0x`, `0o` or `0b`.
+fn parse_prefixed_int(base: Int) -> Int:
+    parser_position += 2
+    mut value := 0
+    # an "_" needs a digit on both sides
+    mut after_digit := false
+    while parser_position < parser_input.len():
+        b := bit_and(ord(parser_input[parser_position]), 255)
+        if b == 95 and after_digit:
+            after_digit = false
+        else:
+            digit := toml_hex_digit(b)
+            if digit < 0 or digit >= base:
+                break
+            if value > (9223372036854775807 - digit) / base:
+                parser_error = true
+                return -1
+            value = value * base + digit
+            after_digit = true
+        parser_position += 1
+    if not after_digit:
+        parser_error = true
+        return -1
+    return new_node(TomlKind.Int, value)
+
+fn parse_number() -> Int:
+    start := parser_position
+    first := get_char_at(start)
+    if first == "-" or first == "+":
+        parser_position += 1
+    if literal_at(parser_position, "inf") or literal_at(parser_position, "nan"):
+        value := if literal_at(parser_position, "nan"): 0.0 / 0.0 else: 1.0 / 0.0
+        parser_position += 3
+        return new_node(TomlKind.Float, float_to_bits(if first == "-": 0.0 - value else: value))
+    if first == "0":
+        prefix := get_char_at(start + 1)
+        if prefix == "x":
+            return parse_prefixed_int(16)
+        if prefix == "o":
+            return parse_prefixed_int(8)
+        if prefix == "b":
+            return parse_prefixed_int(2)
+    mut is_float := false
+    while parser_position < parser_input.len() and is_number_char(get_char_at(parser_position)):
+        d := get_char_at(parser_position)
+        if d == "." or d == "e" or d == "E":
+            is_float = true
+        parser_position += 1
+    text := parser_input.substring(start, parser_position)
+    if not decimal_ok(text):
+        parser_error = true
+        return -1
+    if is_float:
+        # parse_float fails on an exponent past a Float's range
+        value := parse_float(text.replace("_", "")) catch:
+            parser_error = true
+            return -1
+        return new_node(TomlKind.Float, float_to_bits(value))
+    whole := parse_int(text.replace("_", "")) catch:
+        parser_error = true
+        return -1
+    return new_node(TomlKind.Int, whole)
+
+# Reads an inline table. it closes on its own line and has no comma after the
+# last value, though a value in it can span lines.
+fn parse_inline_table() -> Int:
+    parser_position += 1
+    table := new_table_node(TomlOrigin.Inline)
+    skip_whitespace()
+    if is_close_brace(parser_position):
+        parser_position += 1
+        return table
+    while not parser_error:
+        parse_assignment(table)
+        skip_whitespace()
+        if is_close_brace(parser_position):
+            parser_position += 1
+            return table
+        if get_char_at(parser_position) != ",":
+            parser_error = true
+        parser_position += 1
+    return -1
+
+# a brace cannot be written as a string literal, because `{` opens an
+# interpolation, so it is compared by code.
+fn is_close_brace(at: Int) -> Bool:
+    return at < parser_input.len() and ord(parser_input[at]) == 125
 
 # Main recursive value parser.
 # Guards nesting depth so a pathological "k = [[[[..." value fails cleanly
@@ -601,14 +735,13 @@ fn parse_value_node() -> Int:
         return -1
     c := get_char_at(parser_position)
 
-    # string (single-line basic string: unescaped CR/LF and invalid escapes forbidden)
-    if c == "\"":
+    if c == "\"" or c == "'":
         # its own name on purpose: `val` below is an Int (a child node handle)
         # in the array and table branches, and a name bound to different
         # kinds in sibling branches is one the emitter cannot release at exit
         # (ir_prepass_track_or_poison), so a `val` here stranded every string
         # value the parser read (the toml twin of json's #1108).
-        text := parse_basic_string()
+        text := parse_string(true)
         if parser_error:
             return -1
         return new_string_node(text)
@@ -628,7 +761,7 @@ fn parse_value_node() -> Int:
     # included, fails the parse.
     if c == "[":
         parser_position += 1
-        arr := new_array_node()
+        arr := new_array_node(false)
         while true:
             skip_array_space()
             if get_char_at(parser_position) == "]":
@@ -646,98 +779,115 @@ fn parse_value_node() -> Int:
                 parser_error = true
                 return -1
 
-    # number (int or float)
-    if (c >= "0" and c <= "9") or c == "-" or c == "+":
-        start := parser_position
-        mut is_float := false
-        if c == "-" or c == "+":
-            parser_position += 1
-        while parser_position < parser_input.len() and is_number_char(get_char_at(parser_position)):
-            d := get_char_at(parser_position)
-            if d == "." or d == "e" or d == "E":
-                is_float = true
-            parser_position += 1
-        num_str := parser_input.substring(start, parser_position)
-        if is_float:
-            if not float_literal_ok(num_str):
-                parser_error = true
-                return -1
-            # parse_float fails on an exponent past a Float's range
-            value := parse_float(num_str.replace("_", "")) catch:
-                parser_error = true
-                return -1
-            return new_node(TomlKind.Float, float_to_bits(value))
-        if not is_float:
-            parsed := parse_int(num_str.replace("_", "")) catch:
-                parser_error = true
-                return -1
-            idx := new_node(TomlKind.Int, parsed)
-            return idx
+    if ord(c) == 123:
+        return parse_inline_table()
+
+    # a number, `inf` and `nan` included
+    if (c >= "0" and c <= "9") or c == "-" or c == "+" or c == "i" or c == "n":
+        return parse_number()
 
     parser_error = true
     return -1
 
-# Ensures a nested table path exists, creating intermediate tables as needed.
-# Takes a dot-separated path like "database.connection" and returns the table handle.
-fn ensure_table_path(root: Int, path: String) -> Int:
-    mut current := root
-    mut start := 0
-    mut i := 0
-    while i <= path.len():
-        mut is_sep := i == path.len()
-        if not is_sep and i < path.len() and path[i] == ".":
-            is_sep = true
-        if is_sep:
-            key := path.substring(start, i)
-            # an empty segment (`[a..b]`, `[.]`) is not a key. accepting them
-            # let a header of dots alone build one table per dot.
-            if key == "":
-                parser_error = true
-                return -1
-            # look up existing child in current table
-            mut found := table_first(current, key)
-            if found < 0:
-                found = new_table_node()
-                set_table_property(current, key, found)
-            # a path through an array of tables means its latest table
-            if node_kind(found) == "array" and array_count(found) > 0:
-                found = array_item(found, array_count(found) - 1)
-            current = found
-            start = i + 1
-        i += 1
-    return current
+# the table that a header's path goes through under `key`, made when there is
+# none. a path through an array of tables means its latest table.
+fn header_step(parent: Int, key: String) -> Int:
+    found := table_child(parent, key)
+    if found < 0:
+        table := new_table_node(TomlOrigin.Implied)
+        set_table_property(parent, key, table)
+        return table
+    items := array_entry(found)
+    if items >= 0 and array_from_headers[items]:
+        return array_item(found, array_count(found) - 1)
+    entry := table_entry(found)
+    if entry < 0 or table_origins[entry] == TomlOrigin.Inline:
+        parser_error = true
+    return found
 
-# open the next table of the array of tables at `path`, for a `[[path]]` header,
-# creating the array on the first one. a key that already holds anything else
-# fails the parse.
-fn append_table_at_path(root: Int, path: String) -> Int:
-    mut parent := root
-    mut key := path
-    dot := path.last_index_of(".")
-    if dot >= 0:
-        parent = ensure_table_path(root, path.substring(0, dot))
-        if parser_error:
-            return -1
-        key = path.substring(dot + 1, path.len())
-    if key == "":
+# the table that a dotted key goes through under `key`, made when there is none.
+# a table that has a header, and a value, cannot be added to this way.
+fn dotted_step(parent: Int, key: String) -> Int:
+    found := table_child(parent, key)
+    if found < 0:
+        table := new_table_node(TomlOrigin.Dotted)
+        set_table_property(parent, key, table)
+        return table
+    entry := table_entry(found)
+    if entry < 0 or table_origins[entry] == TomlOrigin.Header or table_origins[entry] == TomlOrigin.Inline:
         parser_error = true
         return -1
-    mut array := table_first(parent, key)
+    table_origins[entry] = TomlOrigin.Dotted
+    return found
+
+# the table that a `[path]` header opens, where `key` is the path's last key.
+fn open_table(parent: Int, key: String) -> Int:
+    found := table_child(parent, key)
+    if found < 0:
+        table := new_table_node(TomlOrigin.Header)
+        set_table_property(parent, key, table)
+        return table
+    entry := table_entry(found)
+    if entry < 0 or table_origins[entry] != TomlOrigin.Implied:
+        parser_error = true
+        return -1
+    table_origins[entry] = TomlOrigin.Header
+    return found
+
+# the next table of the array that a `[[path]]` header names, where `key` is
+# the path's last key. the first header makes the array.
+fn append_table(parent: Int, key: String) -> Int:
+    mut array := table_child(parent, key)
     if array < 0:
-        array = new_array_node()
+        array = new_array_node(true)
         set_table_property(parent, key, array)
-    elif node_kind(array) != "array" or not array_holds_only_tables(array):
+    entry := array_entry(array)
+    if entry < 0 or not array_from_headers[entry]:
         parser_error = true
         return -1
-    table := new_table_node()
+    table := new_table_node(TomlOrigin.Header)
     push_array_element(array, table)
     return table
 
-fn array_holds_only_tables(array: Int) -> Bool:
-    entry := array_entry(array)
-    if entry < 0:
-        return false
-    return array_only_tables[entry]
+# Reads a header, with the parser on its `[`, and returns the table it opens.
+fn parse_header(root: Int) -> Int:
+    parser_position += 1
+    is_array := get_char_at(parser_position) == "["
+    if is_array:
+        parser_position += 1
+    mut parent := root
+    mut key := parse_key()
+    skip_whitespace()
+    while not parser_error and get_char_at(parser_position) == ".":
+        parent = header_step(parent, key)
+        parser_position += 1
+        key = parse_key()
+        skip_whitespace()
+    if parser_error or not literal_at(parser_position, if is_array: "]]" else: "]"):
+        parser_error = true
+        return -1
+    parser_position += if is_array: 2 else: 1
+    if is_array:
+        return append_table(parent, key)
+    return open_table(parent, key)
+
+# Reads one `key = value` into `table`. the key can be dotted.
+fn parse_assignment(table: Int):
+    mut parent := table
+    mut key := parse_key()
+    skip_whitespace()
+    while not parser_error and get_char_at(parser_position) == ".":
+        parent = dotted_step(parent, key)
+        parser_position += 1
+        key = parse_key()
+        skip_whitespace()
+    if parser_error or get_char_at(parser_position) != "=":
+        parser_error = true
+        return
+    parser_position += 1
+    value := parse_value()
+    if not parser_error:
+        set_table_property(parent, key, value)
 
 # ===============================================================
 # Public API — Parsing
@@ -761,71 +911,19 @@ fn toml_parse(input: String) -> Int:
     parser_error = false
     parser_depth = 0
     parse_table_count = 0
-    root := new_table_node()
+    root := new_table_node(TomlOrigin.Header)
     mut current_table := root
 
-    while parser_position < parser_input.len():
+    while not parser_error and parser_position < parser_input.len():
         skip_whitespace()
-        if parser_position >= parser_input.len():
-            return root
         c := get_char_at(parser_position)
-
-        # skip blank lines (LF or CRLF)
-        if c == "\n":
-            parser_position += 1
-        elif c == "\r" and get_char_at(parser_position + 1) == "\n":
-            parser_position += 2
-        elif c == "#":
-            # skip comments
-            skip_comment()
-            if parser_position < parser_input.len():
-                if get_char_at(parser_position) == "\n":
-                    parser_position += 1
-                elif get_char_at(parser_position) == "\r" and get_char_at(parser_position + 1) == "\n":
-                    parser_position += 2
-        elif c == "[":
-            # table header [name] or [[name]]
-            parser_position += 1
-            is_array := parser_position < parser_input.len() and get_char_at(parser_position) == "["
-            if is_array:
-                parser_position += 1
-            skip_whitespace()
-            start := parser_position
-            while parser_position < parser_input.len() and get_char_at(parser_position) != "]" and get_char_at(parser_position) != "\n" and get_char_at(parser_position) != "\r":
-                parser_position += 1
-            # a header closes on its own line
-            if get_char_at(parser_position) != "]":
-                return -1
-            section := parser_input.substring(start, parser_position)
-            parser_position += 1
-            if is_array:
-                if parser_position >= parser_input.len() or get_char_at(parser_position) != "]":
-                    return -1
-                parser_position += 1
-                current_table = append_table_at_path(root, section)
-            else:
-                current_table = ensure_table_path(root, section)
-            if parser_error:
-                return -1
+        if c == "[":
+            current_table = parse_header(root)
+        elif c != "" and c != "#" and c != "\n" and c != "\r":
+            parse_assignment(current_table)
+        # what is left of the line is a comment at most
+        if not parser_error:
             expect_line_end()
-            if parser_error:
-                return -1
-        else:
-            # key = value
-            key := parse_key()
-            skip_whitespace()
-            if parser_error or get_char_at(parser_position) != "=":
-                return -1
-            parser_position += 1
-            val := parse_value()
-            if parser_error:
-                return -1
-            set_table_property(current_table, key, val)
-            if parser_error:
-                return -1
-            expect_line_end()
-            if parser_error:
-                return -1
 
     if parser_error:
         return -1
@@ -859,8 +957,8 @@ fn toml_parse_file_chunked(path: String, chunk_size: Int) -> Int:
 # end.
 #
 # it is deliberately narrow. the moment it meets anything it cannot represent
-# exactly — a [table] header, an array, an inline table, a float, a date, a
-# multi-line string — it reports `ok: false` rather than skipping the field and
+# exactly — a [table] header, an array, an inline table, a dotted key, a float,
+# a repeated key, a multi-line string — it reports `ok: false` rather than skipping the field and
 # handing back a half-read document. a scanner that silently drops what it does
 # not understand is worse than no scanner, so callers that need the whole
 # grammar fall back to parse().
@@ -954,15 +1052,18 @@ pub fn scan_scalars(input: String) -> TomlScalars:
 
         nl := line_end(data, pos)
         stop := if nl < data.len() and nl > pos and data[nl - 1] == 13: nl - 1 else: nl
-        already := out.strings.contains_key(key) or out.ints.contains_key(key) or out.bools.contains_key(key)
+        # a repeated key is an error, which parse() reports
+        if out.strings.contains_key(key) or out.ints.contains_key(key) or out.bools.contains_key(key):
+            return empty_scalars(false)
         v := data[pos]
         if v == 34:
             # a basic string, and only one that ends on this line with nothing
-            # after it. an escape or raw CR needs the tree parser / rejection.
+            # after it. an escape needs the tree parser, and a raw control byte
+            # is an error.
             mut i := pos + 1
             mut invalid_char := false
             while i < stop and data[i] != 34:
-                if data[i] == 92 or data[i] == 13:
+                if data[i] == 92 or (data[i] < 32 and data[i] != 9) or data[i] == 127:
                     invalid_char = true
                     break
                 i += 1
@@ -971,22 +1072,18 @@ pub fn scan_scalars(input: String) -> TomlScalars:
             text := data.slice(pos + 1, i).to_string_utf8() catch ""
             if not value_ends(data, i + 1, stop):
                 return empty_scalars(false)
-            if not already:
-                out.strings.insert(key, text)
+            out.strings.insert(key, text)
         elif match_word(data, pos, "true", stop):
-            if not already:
-                out.bools.insert(key, true)
+            out.bools.insert(key, true)
         elif match_word(data, pos, "false", stop):
-            if not already:
-                out.bools.insert(key, false)
+            out.bools.insert(key, false)
         else:
             # an integer, and nothing that merely starts like one: a float, a
             # date, or a trailing token all fall through to the tree parser.
             n := read_int(data, pos, stop)
             if not n.ok:
                 return empty_scalars(false)
-            if not already:
-                out.ints.insert(key, n.value)
+            out.ints.insert(key, n.value)
         pos = nl + 1
     return out
 
@@ -1004,9 +1101,9 @@ struct ScannedInt:
     ok: Bool
     value: Int
 
-# the integer filling [pos, stop) exactly, underscores allowed as toml spells
-# them. anything else — a sign with no digits, a decimal point, a stray token —
-# is not an integer this scanner will claim.
+# the integer filling [pos, stop) exactly, with an "_" allowed between two
+# digits. anything else — a sign with no digits, a leading zero, a decimal
+# point, a stray token — is not an integer this scanner will claim.
 fn read_int(data: Bytes, pos: Int, stop: Int) -> ScannedInt:
     mut i := pos
     mut negative := false
@@ -1015,9 +1112,10 @@ fn read_int(data: Bytes, pos: Int, stop: Int) -> ScannedInt:
         i += 1
     mut digits := 0
     mut value := 0
+    leading_zero := i < stop and data[i] == 48
     while i < stop:
         b := data[i]
-        if b == 95:
+        if b == 95 and digits > 0 and i + 1 < stop and data[i + 1] >= 48 and data[i + 1] <= 57:
             i += 1
             continue
         if b < 48 or b > 57:
@@ -1028,7 +1126,7 @@ fn read_int(data: Bytes, pos: Int, stop: Int) -> ScannedInt:
         value = value * 10 + digit
         digits += 1
         i += 1
-    if digits == 0 or not value_ends(data, i, stop):
+    if digits == 0 or (leading_zero and digits > 1) or not value_ends(data, i, stop):
         return ScannedInt(false, 0)
     if negative:
         value = 0 - value
@@ -1596,18 +1694,95 @@ test "toml rejects line smuggling after values and table headers":
     # scan_scalars rejects raw CR inside basic string
     assert(not scan_scalars("note = \"a\rb\"\n").ok)
 
-test "toml duplicate keys agree between parse and scan_scalars and failed parses reclaim pool":
-    dup := "a = 1\na = 2\nb = \"first\"\nb = 99\n"
-    root := parse(dup)
-    scanned := scan_scalars(dup)
-    assert(root >= 0)
-    assert(scanned.ok)
-    assert_eq(get_int(root, "a"), 1)
-    assert_eq(scanned.require_int("a")!, 1)
-    assert_eq(get_string(root, "b"), "first")
-    assert_eq(scanned.require_string("b")!, "first")
-    assert(not scanned.has_int("b"))
-
+test "toml reclaims the pool when a parse fails":
     before := pool_live_nodes()
     assert_eq(parse("a = 1\nb = [1, 2, 3]\nc = \"unterminated"), -1)
     assert_eq(pool_live_nodes(), before)
+
+test "toml reads quoted and dotted names in headers and keys":
+    root := parse("[servers.\"example.com\"]\nport = 1\n[\"a b\"]\nx = 1\n[ c . 'd\"e' ]\nx = 2\n[[\"x.y\"]]\nn = 3\n")
+    assert_eq(keys(root).join(","), "servers,a b,c,x.y")
+    assert_eq(keys(get_table(root, "servers")).join(","), "example.com")
+    assert_eq(get_int(get_table(get_table(root, "servers"), "example.com"), "port"), 1)
+    assert_eq(get_int(get_table(root, "a b"), "x"), 1)
+    assert_eq(get_int(get_table(get_table(root, "c"), "d\"e"), "x"), 2)
+    assert_eq(get_int(array_get(get_array(root, "x.y"), 0), "n"), 3)
+    dotted := parse("a.b.c = 1\na.b.d = 2\na.\"x.y\" = 3\n[t]\nu.v = 4\n[t.u.w]\nz = 5\n")
+    b := get_table(get_table(dotted, "a"), "b")
+    assert_eq(keys(b).join(","), "c,d")
+    assert_eq(get_int(get_table(dotted, "a"), "x.y"), 3)
+    u := get_table(get_table(dotted, "t"), "u")
+    assert_eq(get_int(u, "v"), 4)
+    assert_eq(get_int(get_table(u, "w"), "z"), 5)
+
+test "toml refuses a second definition of a key or a table":
+    refused := [
+        "a = 1\na = 2\n",
+        "a = 1\n\"a\" = 2\n",
+        "a = 1\na.b = 2\n",
+        "a.b = 1\na.b = 2\n",
+        "a.b = 1\na.b.c = 2\n",
+        "[a]\nx = 1\n[a]\ny = 2\n",
+        "[a]\nb = 1\n[a.b]\n",
+        "a.b = 1\n[a]\nc = 2\n",
+        "[a]\nb.c = 1\n[a.b]\n",
+        "[a.b]\nx = 1\n[a]\nb.y = 2\n",
+        "[[a]]\n[a]\n",
+        "a = []\n[[a]]\n",
+        "a = [\{b = 1}]\n[a.c]\n",
+        "a = \{b = 1}\na.c = 2\n",
+        "a = \{b = 1}\n[a.c]\n",
+        "a = \{b = 1, b = 2}\n",
+        "a = \{b = \{c = 1}, b.d = 2}\n",
+    ]
+    for text in refused:
+        assert_eq(parse(text), -1)
+    assert(not scan_scalars("a = 1\na = 2\n").ok)
+    # a table that a longer header only passed through can still be defined
+    root := parse("[a.b]\nx = 1\n[a]\ny = 2\n[a.c]\nz = 3\n")
+    assert_eq(keys(get_table(root, "a")).join(","), "b,y,c")
+    # each item of an array of tables starts fresh
+    items := get_array(parse("[[r]]\n[r.s]\nn = 1\n[[r]]\n[r.s]\nn = 2\n"), "r")
+    assert_eq(get_int(get_table(array_get(items, 1), "s"), "n"), 2)
+
+test "toml reads inline tables":
+    root := parse("p = \{ x = 1, y.z = \"two\", w = [ \{a = 1}, \{} ] } # end\nq = \{}\n")
+    p := get_table(root, "p")
+    assert_eq(get_int(p, "x"), 1)
+    assert_eq(get_string(get_table(p, "y"), "z"), "two")
+    assert_eq(array_len(get_array(p, "w")), 2)
+    assert_eq(get_int(array_get(get_array(p, "w"), 0), "a"), 1)
+    assert_eq(keys(get_table(root, "q")).len(), 0)
+    for text in ["\{a = 1,}", "\{a = 1\n}", "\{a = 1", "\{a}", "\{a = 1 b = 2}", "\{,}"]:
+        assert_eq(parse("t = " + text + "\n"), -1)
+
+test "toml reads every form of string":
+    literal := parse("a = 'C:\\new\\\"x\"'\nb = ''\n")
+    assert_eq(get_string(literal, "a"), "C:\\new\\\"x\"")
+    assert_eq(get_string(literal, "b"), "")
+    dq := "\"\"\""
+    # the first line break is dropped, a backslash joins lines, and two quotes
+    # are text
+    assert_eq(get_string(parse("a = " + dq + "\none\r\n  two" + dq + "\n"), "a"), "one\n  two")
+    assert_eq(get_string(parse("a = " + dq + "one \\  \n\n   two\\tend" + dq), "a"), "one two\tend")
+    assert_eq(get_string(parse("a = " + dq + "say \"\"hi\"\"" + dq), "a"), "say \"\"hi\"\"")
+    assert_eq(get_string(parse("a = " + dq + dq), "a"), "")
+    assert_eq(get_string(parse("a = '''\nit's\\\n'''''"), "a"), "it's\\\n''")
+    for text in ["'a\nb'", "'a", dq + "a", dq + "a\"\"", dq + "a\\ b" + dq, "'''a''", "\"a\tb" + chr(1) + "\"", "'" + chr(127) + "'", dq + "a\rb" + dq]:
+        assert_eq(parse("t = " + text + "\n"), -1)
+    # a key takes the forms on one line only
+    assert_eq(parse(dq + "a" + dq + " = 1\n"), -1)
+
+test "toml reads every form of number and refuses the rest":
+    root := parse("h = 0xDEAD_beef\no = 0o755\nb = 0b1010\nm = 0x7fffffffffffffff\ni = -inf\nn = nan\nz = +0\n")
+    assert_eq(get_int(root, "h"), 3735928559)
+    assert_eq(get_int(root, "o"), 493)
+    assert_eq(get_int(root, "b"), 10)
+    assert_eq(get_int(root, "m"), 9223372036854775807)
+    assert(get_float(root, "i") < -1.0e308)
+    assert_eq(type_of(get_value(root, "n")), "float")
+    assert_eq(get_int(root, "z"), 0)
+    for text in ["007", "-01", "1__0", "_1", "1_", "0x", "0x_1", "0x1_", "0o8", "0b2", "0X1", "-0x1", "0x8000000000000000", "1979-05-27", "07:32:00", "1979-05-27T07:32:00Z"]:
+        assert_eq(parse("t = " + text + "\n"), -1)
+        assert(not scan_scalars("t = " + text + "\n").ok)
+    assert_eq(scan_scalars("t = 1_000\n").int_or("t", 0), 1000)

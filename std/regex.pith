@@ -881,10 +881,54 @@ struct InnerSplitDfa:
     post_anch_trans: List[Int]
     post_anch_init_acc: Int
 
+# the leaves that control instructions lead to from `start_pc`, as a bitmask.
+# it goes on past OP_MATCH, so a branch that a match outranks is in it too.
+fn reachable_leaves(ops: List[Int], ia: List[Int], ib: List[Int], leaf_of: List[Int], start_pc: Int, seen: List[Int], gen: Int) -> Int:
+    mut found := 0
+    mut work: List[Int] := [start_pc]
+    while work.len() > 0:
+        pc := work[work.len() - 1]
+        work.pop()
+        if seen[pc] == gen:
+            continue
+        seen[pc] = gen
+        op := ops[pc]
+        if op == OP_JMP:
+            work.push(ia[pc])
+        elif op == OP_SPLIT:
+            work.push(ib[pc])
+            work.push(ia[pc])
+        elif op == OP_SAVE:
+            work.push(pc + 1)
+        elif leaf_of[pc] >= 0:
+            found = bit_or(found, bit_shl(1, leaf_of[pc]))
+    return found
+
+# Whether `lit` is never in `A · lit` before the end of A, for the subprogram A
+# whose leaf `lf` leads to the leaves in next_mask[lf]. `lit` may be neither
+# inside A nor begin in A and end in the literal, as in `\w-?--` on `a---`.
+fn literal_only_after(lit: String, next_mask: List[Int], match_leaf: Int, cls_mask: List[Int], byte_class: Bytes) -> Bool:
+    # `lit` may begin at any place in A, so every leaf is live.
+    mut live := bit_shl(1, next_mask.len()) - 1
+    mut read := 0
+    while read < lit.len():
+        hits := bit_and(live, cls_mask[byte_class[ord(lit[read])]])
+        live = 0
+        for lf in 0..next_mask.len():
+            if bit_and(hits, bit_shl(1, lf)) != 0:
+                live = bit_or(live, next_mask[lf])
+        if live == 0:
+            return true
+        read += 1
+        # A can end here, with the rest of `lit` read from the literal itself.
+        if bit_and(live, bit_shl(1, match_leaf)) != 0 and lit.starts_with(lit.substring(read, lit.len())):
+            return false
+    return false
+
 # Build sound bidirectional DFAs for `A · req_lit · B` when `req_lit` occupies
-# [req_start, req_end) in the top-level concatenation. Verifies every reachable
-# state of `A`'s anchored DFA dies when fed `req_lit`, proving L(A) cannot
-# contain `req_lit` and preserving exact leftmost-first semantics.
+# [req_start, req_end) in the top-level concatenation. The matcher takes the
+# first `req_lit` it finds for the one in the pattern, which preserves exact
+# leftmost-first semantics only when A cannot cause an earlier one.
 fn build_inner_split_dfas(
     ops: List[Int],
     ia: List[Int],
@@ -965,25 +1009,14 @@ fn build_inner_split_dfas(
                 m = bit_or(m, bit_shl(1, lf))
         pre_cls_mask[cls] = bit_or(pre_cls_mask[cls], m)
 
-    pre_anch := build_anchored_dfa(pre_ops, pre_ia, pre_ib, pre_leaf_of, pre_leaf_pc, pre_cls_mask)
-    if not pre_anch.ok:
+    mut seen := zeros(pre_ops.len())
+    pre_entry_mask := reachable_leaves(pre_ops, pre_ia, pre_ib, pre_leaf_of, 0, seen, 1)
+    mut pre_next: List[Int] := []
+    for lf in 0..pre_leaf_pc.len():
+        pre_next.push(if lf == pre_match_leaf: 0 else: reachable_leaves(pre_ops, pre_ia, pre_ib, pre_leaf_of, pre_leaf_pc[lf] + 1, seen, lf + 2))
+    if not literal_only_after(req_lit, pre_next, pre_match_leaf, pre_cls_mask, byte_class):
         return InnerSplitDfa(false, [], false, [], 0)
 
-    # Soundness check: every reachable state of A must die when fed `req_lit`.
-    num_pre_states := pre_anch.accept.len()
-    rlen := req_lit.len()
-    for st in 1..num_pre_states:
-        mut s := st
-        mut ri := 0
-        while ri < rlen and s != 0:
-            s = pre_anch.trans[s * num_classes + byte_class[ord(req_lit[ri])]]
-            ri += 1
-        if s != 0:
-            return InnerSplitDfa(false, [], false, [], 0)
-
-    mut pre_entry_mask := 0
-    for lf in pre_anch.init_leaves:
-        pre_entry_mask = bit_or(pre_entry_mask, bit_shl(1, lf))
     pre_rev := build_reverse_dfa(pre_ops, pre_ia, pre_ib, pre_leaf_of, pre_leaf_pc, pre_match_leaf, pre_cls_mask, pre_entry_mask)
     if not pre_rev.ok:
         return InnerSplitDfa(false, [], false, [], 0)
@@ -1021,7 +1054,7 @@ fn build_inner_split_dfas(
     return InnerSplitDfa(
         true,
         pack_dfa_trans(pre_rev.trans, pre_rev.accept, num_classes),
-        pre_anch.accept[1] == 1,
+        bit_and(pre_entry_mask, bit_shl(1, pre_match_leaf)) != 0,
         pack_dfa_trans(post_anch.trans, post_anch.accept, num_classes),
         post_anch.accept[1]
     )
@@ -1366,27 +1399,13 @@ fn build_reverse_dfa(ops: List[Int], ia: List[Int], ib: List[Int], leaf_of: List
     while lf < num_leaves:
         if lf != match_leaf:
             gen += 1
-            # full unweighted epsilon reachability (do not truncate on OP_MATCH)
-            mut rwork: List[Int] := [leaf_pc[lf] + 1]
-            while rwork.len() > 0:
-                rpc := rwork[rwork.len() - 1]
-                rwork.pop()
-                if seen[rpc] == gen:
-                    continue
-                seen[rpc] = gen
-                rop := ops[rpc]
-                if rop == OP_JMP:
-                    rwork.push(ia[rpc])
-                elif rop == OP_SPLIT:
-                    rwork.push(ib[rpc])
-                    rwork.push(ia[rpc])
-                elif rop == OP_SAVE:
-                    rwork.push(rpc + 1)
-                elif rop == OP_MATCH:
-                    rev_start_mask = bit_or(rev_start_mask, bit_shl(1, lf))
-                elif rop == OP_CHAR or rop == OP_ANY or rop == OP_CLASS:
-                    tlf := leaf_of[rpc]
-                    prev_mask[tlf] = bit_or(prev_mask[tlf], bit_shl(1, lf))
+            next_leaves := reachable_leaves(ops, ia, ib, leaf_of, leaf_pc[lf] + 1, seen, gen)
+            for tlf in 0..num_leaves:
+                if bit_and(next_leaves, bit_shl(1, tlf)) != 0:
+                    if tlf == match_leaf:
+                        rev_start_mask = bit_or(rev_start_mask, bit_shl(1, lf))
+                    else:
+                        prev_mask[tlf] = bit_or(prev_mask[tlf], bit_shl(1, lf))
         lf += 1
 
     # reverse DFA state key = (active_mask << 1) | accept_bit
@@ -3460,3 +3479,27 @@ test "simd literal prefix and multi-start-byte prefilters":
     assert_eq(hits2.len(), 2)
     assert_eq(hits2[0].text, "ERROR: alpha")
     assert_eq(hits2[1].text, "ERROR: beta")
+
+# what find says about `pattern` on `input`: the text, or "none"
+fn found_text(pattern: String, input: String) -> String!:
+    return compile(pattern)!.find(input).unwrap_or(Match(0, 0, "none")).text
+
+test "a literal after an optional part is found with that part":
+    assert_eq(found_text("(|www\\.)example\\.com", "www.example.com")!, "www.example.com")
+    assert_eq(found_text("(|www\\.)example\\.com", "see example.com")!, "example.com")
+    assert_eq(found_text("(|-)5", "-5")!, "-5")
+    assert_eq(found_text("(|a|-)5", "b-5")!, "-5")
+    # the literal can begin in the part before it
+    assert_eq(found_text("\\w-?--", "a---")!, "a---")
+    assert_eq(found_text("\\w-?--", "a--")!, "a--")
+    assert_eq(found_text("[xa]b?abab", "xbabab")!, "xbabab")
+    assert_eq(found_text("[xy](ab)?aba", "xababa")!, "xababa")
+    # and can be inside it
+    assert_eq(found_text("[xy](foo)?foo", "xfoofoo")!, "xfoofoo")
+
+test "a literal in the middle of a pattern is still searched for first":
+    # the search from the literal is kept where it gives the same answer
+    for pattern in ["(\\w+)@example\\.com", "[a-z]+://[a-z.]+", "(|www\\.)example\\.com", "[0-9]+ms total", "(a|b)?-->.*"]:
+        assert(compile(pattern)!.has_inner_split)
+    for pattern in ["\\w-?--", ".*foo.*", "[xy](foo)?foo", "[xa]b?abab"]:
+        assert(not compile(pattern)!.has_inner_split)

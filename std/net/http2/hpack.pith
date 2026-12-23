@@ -240,8 +240,13 @@ fn read_string(reader: binary.Reader) -> String!:
 # entries; newest is at `(head + count - 1) % entries.len()`.
 # `limit` is the largest size the owner ever advertised; an inbound size-update
 # may shrink or grow `max_size` up to it, but never past it (RFC 7541 §6.3).
+#
+# `sizes` holds the octets each entry counts for. they are counted as they came
+# off the wire, because a value that is not UTF-8 is kept as "" (see
+# decode_str_at) and both ends must evict at the same moment.
 pub struct DynamicTable:
     mut entries: List[HeaderField]
+    mut sizes: List[Int]
     mut head: Int
     mut count: Int
     mut size: Int
@@ -250,7 +255,7 @@ pub struct DynamicTable:
 
 # create an empty dynamic table with the given maximum size in octets.
 pub fn new_dynamic_table(max_size: Int) -> DynamicTable:
-    return DynamicTable([], 0, 0, 0, max_size, max_size)
+    return DynamicTable([], [], 0, 0, 0, max_size, max_size)
 
 impl DynamicTable:
     # the number of live entries in the dynamic table.
@@ -265,8 +270,7 @@ impl DynamicTable:
     fn evict_to_fit(incoming: Int):
         cap := self.entries.len()
         while self.size + incoming > self.max_size and self.count > 0:
-            oldest := self.entries[self.head]
-            self.size = self.size - (oldest.name.len() + oldest.value.len() + ENTRY_OVERHEAD)
+            self.size = self.size - self.sizes[self.head]
             self.entries[self.head] = HeaderField("", "")
             self.head = (self.head + 1) % cap
             self.count -= 1
@@ -279,23 +283,32 @@ impl DynamicTable:
             return
         new_cap := if old_cap == 0: 16 else: old_cap * 2
         mut grown: List[HeaderField] := []
+        mut grown_sizes: List[Int] := []
         for i in 0..self.count:
             grown.push(self.entries[(self.head + i) % old_cap])
+            grown_sizes.push(self.sizes[(self.head + i) % old_cap])
         while grown.len() < new_cap:
             grown.push(HeaderField("", ""))
+            grown_sizes.push(0)
         self.entries = grown
+        self.sizes = grown_sizes
         self.head = 0
 
     # insert a field, evicting as needed. an entry larger than the whole table
     # empties it and is not stored (RFC 7541 §4.4).
     fn add(name: String, value: String):
-        incoming := name.len() + value.len() + ENTRY_OVERHEAD
+        self.add_sized(name, value, name.len() + value.len())
+
+    # add, for a field that took `octets` on the wire.
+    fn add_sized(name: String, value: String, octets: Int):
+        incoming := octets + ENTRY_OVERHEAD
         self.evict_to_fit(incoming)
         if incoming > self.max_size:
             return
         self.ensure_slot()
         slot := (self.head + self.count) % self.entries.len()
         self.entries[slot] = HeaderField(name, value)
+        self.sizes[slot] = incoming
         self.count += 1
         self.size = self.size + incoming
 
@@ -440,8 +453,12 @@ fn decode_int_at(block: Bytes, pos: Int, n: Int, prefix_bits: Int, first: Int) -
             fail "hpack integer is too large"
     return (result, p)
 
-# direct-cursor string decoder over `block` starting at `pos`, returning (text, next_pos).
-fn decode_str_at(block: Bytes, pos: Int, n: Int) -> (String, Int)!:
+# direct-cursor string decoder over `block` starting at `pos`, returning (text,
+# next_pos, octets). text that is not UTF-8 comes back as "", as http/1.1 reads
+# such a header value, and then `octets` is not its length. it is no reason to
+# stop: a block that is not decoded to its end leaves the table out of step, and
+# then no later block on the connection can be read.
+fn decode_str_at(block: Bytes, pos: Int, n: Int) -> (String, Int, Int)!:
     if pos >= n:
         fail "hpack truncated"
     first := block[pos]
@@ -452,21 +469,23 @@ fn decode_str_at(block: Bytes, pos: Int, n: Int) -> (String, Int)!:
     if length < 0 or p + length > n:
         fail "hpack truncated"
     if is_huffman:
-        raw := block.slice(p, p + length)
-        decoded := decode_utf8(huffman.decode(raw)!)!
-        return (decoded, p + length)
+        raw := huffman.decode(block.slice(p, p + length))!
+        return (raw.to_string_utf8() catch "", p + length, raw.len())
     if length == 0:
-        return ("", p)
-    text := bytes.substring_utf8(block, p, p + length) catch:
-        fail "hpack string is not valid utf-8"
-    return (text, p + length)
+        return ("", p, 0)
+    return (bytes.substring_utf8(block, p, p + length) catch "", p + length, length)
 
+# a name that is not UTF-8 is as long as it was on the wire and holds nothing a
+# header name may, so whoever checks names refuses it.
 fn decode_name_at(table: DynamicTable, block: Bytes, pos: Int, n: Int, first: Int, prefix_bits: Int) -> (String, Int)!:
     idx_res := decode_int_at(block, pos, n, prefix_bits, first)!
     if idx_res.0 > 0:
         entry := table.get_field(idx_res.0)!
         return (entry.name, idx_res.1)
-    return decode_str_at(block, idx_res.1, n)!
+    literal := decode_str_at(block, idx_res.1, n)!
+    if literal.0.len() != literal.2:
+        return ("?".repeat(literal.2), literal.1)
+    return (literal.0, literal.1)
 
 impl Decoder:
     # decode a complete header block into its header list, updating the
@@ -479,12 +498,21 @@ impl Decoder:
 
     # decode a header block while bounding its decoded output. `max_bytes` caps the
     # total name+value octets and `max_fields` the field count; the decoder fails as
-    # soon as either is crossed, so a bomb is stopped before the full list is built
-    # rather than checked after. the dynamic table is still updated for the fields
-    # processed before an abort, but a caller that hits the bound tears the
-    # connection down, so table state past that point does not matter.
+    # soon as either is crossed. see decode_within for a caller that goes on using
+    # the connection.
     pub fn decode_bounded(block: Bytes, max_bytes: Int, max_fields: Int) -> List[HeaderField]!:
+        decoded := self.decode_within(block, max_bytes, max_fields)!
+        if not decoded.1:
+            fail "hpack: decoded header list exceeds the budget"
+        return decoded.0
+
+    # decode a header block to its end, keeping no more than `max_bytes` of
+    # name and value octets and `max_fields` fields. the second value is false
+    # when there was more. a bomb is then read but not kept, and the table stays
+    # in step, so the next block can be decoded.
+    pub fn decode_within(block: Bytes, max_bytes: Int, max_fields: Int) -> (List[HeaderField], Bool)!:
         n := block.len()
+        mut fits := true
         mut pos := 0
         mut out: List[HeaderField] := []
         mut decoded_bytes := 0
@@ -505,16 +533,19 @@ impl Decoder:
                 if index == 0:
                     fail "hpack indexed field with index 0"
                 indexed := self.table.get_field(index)!
-                out.push(indexed)
-                decoded_bytes = decoded_bytes + indexed.name.len() + indexed.value.len()
+                if fits:
+                    out.push(indexed)
+                    decoded_bytes = decoded_bytes + indexed.name.len() + indexed.value.len()
             elif bits.band(first, 64) != 0:
                 seen_header_field = true
                 name_res := decode_name_at(self.table, block, pos, n, first, 6)!
                 val_res := decode_str_at(block, name_res.1, n)!
                 pos = val_res.1
-                out.push(HeaderField(name_res.0, val_res.0))
-                self.table.add(name_res.0, val_res.0)
-                decoded_bytes = decoded_bytes + name_res.0.len() + val_res.0.len()
+                octets := name_res.0.len() + val_res.2
+                self.table.add_sized(name_res.0, val_res.0, octets)
+                if fits:
+                    out.push(HeaderField(name_res.0, val_res.0))
+                    decoded_bytes = decoded_bytes + octets
             elif bits.band(first, 32) != 0:
                 # RFC 7541 §4.2: dynamic table size updates MUST occur at the
                 # beginning of a header block, and at most two are needed
@@ -538,12 +569,14 @@ impl Decoder:
                 name_res := decode_name_at(self.table, block, pos, n, first, 4)!
                 val_res := decode_str_at(block, name_res.1, n)!
                 pos = val_res.1
-                out.push(HeaderField(name_res.0, val_res.0))
-                decoded_bytes = decoded_bytes + name_res.0.len() + val_res.0.len()
-            # bound the decoded output as it grows, so a bomb is refused mid-decode.
-            if out.len() > max_fields or decoded_bytes > max_bytes:
-                fail "hpack: decoded header list exceeds the budget"
-        return out
+                if fits:
+                    out.push(HeaderField(name_res.0, val_res.0))
+                    decoded_bytes = decoded_bytes + name_res.0.len() + val_res.2
+            # bound the decoded output as it grows, so a bomb is never kept.
+            if fits and (out.len() > max_fields or decoded_bytes > max_bytes):
+                fits = false
+                out = []
+        return (out, fits)
 
 # --- tests ---
 
@@ -806,3 +839,63 @@ test "hpack encoder emits RFC 7541 dynamic table size updates after set_max_tabl
     assert_eq(decoded2[0].name, "x-after")
     assert_eq(decoded2[0].value, "v2")
     assert_eq(decoder.table.max_size, 128)
+
+test "hpack reads a value that is not UTF-8 as empty and keeps the table in step":
+    encoder := new_encoder(200, false)
+    decoder := new_decoder(200)
+    # literals with incremental indexing: "x-city" with a value of 40 octets of
+    # Latin-1, then the same name by its index with a value of 4
+    block := bytes.buffer()
+    block.write(encoding.from_hex("4006" + hx(bytes.from_string_utf8("x-city")) + "28" + "e9".repeat(40))!)!
+    block.write(encoding.from_hex("7e04636166e9")!)!
+    fields := decoder.decode(block.take_bytes())!
+    assert_eq(fields.len(), 2)
+    assert_eq(fields[0].name, "x-city")
+    assert_eq(fields[0].value, "")
+    assert_eq(fields[1].name, "x-city")
+    assert_eq(fields[1].value, "")
+    # the entries count for what they were on the wire: 6 + 40 + 32 and 6 + 4 + 32
+    assert_eq(decoder.table.current_size(), 120)
+    # an encoder with entries of the same sizes evicts in step with the decoder
+    encoder.table.add("x-city", "c".repeat(40))
+    encoder.table.add("x-city", "cafe")
+    for i in 0..20:
+        hdrs := [field("x-n", i.to_string()), field("x-pad", "p".repeat(i))]
+        decoded := decoder.decode(encoder.encode(hdrs))!
+        assert_eq(decoded[0].value, i.to_string())
+        assert_eq(decoded[1].value, "p".repeat(i))
+        assert_eq(decoder.table.current_size(), encoder.table.current_size())
+
+test "hpack reads a Huffman value that is not UTF-8 as empty, and a name as unusable":
+    decoder := new_decoder(DEFAULT_HEADER_TABLE_SIZE)
+    raw := encoding.from_hex("636166e9")!
+    coded := huffman.encode(raw)
+    block := bytes.buffer()
+    block.write(encoding.from_hex("0001610" + "0")!)!
+    block.write(encoding.from_hex("000161")!)!
+    write_integer(block, coded.len(), 7, 128)
+    block.write(coded)!
+    block.write(encoding.from_hex("0004636166e90178")!)!
+    fields := decoder.decode(block.take_bytes())!
+    assert_eq(fields.len(), 3)
+    assert_eq(fields[1].name, "a")
+    assert_eq(fields[1].value, "")
+    assert_eq(fields[2].name, "????")
+    assert_eq(fields[2].value, "x")
+
+test "hpack stays in step after a block that is over its budget":
+    encoder := new_encoder(DEFAULT_HEADER_TABLE_SIZE, true)
+    decoder := new_decoder(DEFAULT_HEADER_TABLE_SIZE)
+    mut many: List[HeaderField] := []
+    for i in 0..30:
+        many.push(field("x-{i}", "value {i}"))
+    over := decoder.decode_within(encoder.encode(many), 100000, 10)!
+    assert(not over.1)
+    assert_eq(over.0.len(), 0)
+    over_bytes := decoder.decode_within(encoder.encode(many), 50, 100)!
+    assert(not over_bytes.1)
+    fine := decoder.decode_within(encoder.encode(many), 100000, 30)!
+    assert(fine.1)
+    assert_eq(fine.0.len(), 30)
+    assert_eq(fine.0[29].value, "value 29")
+    assert(decoder.decode_bounded(encoder.encode(many), 100000, 29).is_err)

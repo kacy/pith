@@ -315,6 +315,46 @@ pub fn get_type_name(tid: Int) -> String:
         return "Set"
     return "<unknown>"
 
+## a type the way a program writes it: `List[Int]`, `Map[String, Int]`, `Int?`,
+## `Int!`, `fn(Int) -> Int`. messages and editor text use this. get_type_name
+## answers "List" for every list, and `expected List, got List` helps nobody.
+pub fn type_text(tid: Int) -> String:
+    info := get_type_info(tid)
+    if info.kind == "list":
+        return "List[" + type_text(info.inner) + "]"
+    if info.kind == "set":
+        return "Set[" + type_text(info.inner) + "]"
+    if info.kind == "task":
+        return "Task[" + type_text(info.inner) + "]"
+    if info.kind == "channel":
+        return "Channel[" + type_text(info.inner) + "]"
+    if info.kind == "map":
+        return "Map[" + type_text(info.key_type) + ", " + type_text(info.value_type) + "]"
+    if info.kind == "optional":
+        return wrapped_type_text(info.inner) + "?"
+    if info.kind == "result":
+        return wrapped_type_text(info.inner) + "!"
+    if info.kind == "tuple":
+        return "(" + type_list_text(info.elements) + ")"
+    if info.kind == "function":
+        returns := if info.return_type == TID_VOID: "" else: " -> " + type_text(info.return_type)
+        return "fn(" + type_list_text(info.param_types) + ")" + returns
+    return get_type_name(tid)
+
+# a function type needs parentheses before `?` or `!`, which would otherwise
+# belong to what it returns.
+fn wrapped_type_text(tid: Int) -> String:
+    text := type_text(tid)
+    if get_type_info(tid).kind == "function":
+        return "(" + text + ")"
+    return text
+
+fn type_list_text(tids: List[Int]) -> String:
+    mut texts: List[String] := []
+    for tid in tids:
+        texts.push(type_text(tid))
+    return texts.join(", ")
+
 # ---------------------------------------------------------------
 # helper predicates
 # ---------------------------------------------------------------

@@ -26,7 +26,7 @@ use cranelift::codegen::ir::{
 #[cfg(test)]
 use cranelift::codegen::ir::UserExternalName;
 use cranelift::codegen::loop_analysis::{Loop, LoopAnalysis};
-use pith_runtime::abi::{BYTES_MAGIC_OFFSET, CSTRING_MAGIC_OFFSET};
+use pith_runtime::abi::{BYTES_MAGIC_OFFSET, CSTRING_MAGIC_OFFSET, LIST_MAGIC};
 use std::collections::{HashMap, HashSet};
 
 /// The flags the codegen puts on a list or bytes header read, and the mark
@@ -861,6 +861,46 @@ pub(super) fn function_trivial_copies(
         .collect()
 }
 
+/// The function's own parameters that its body reads as a list, as entries of
+/// the proven-live set.
+///
+/// A parameter has one static type for the whole call. A `T?` is null or the
+/// address of a shell of its own and a `T!` is a box (docs/ir-contract.md), so
+/// a body that probes the parameter *itself* for the list magic declared it
+/// `List[_]`, and the caller passed a live list. Reading its header is then
+/// safe from the first instruction on, before any branch that leads to a use.
+/// That says nothing about a word loaded from an enum or a `T!`, which may be
+/// a list on one path only; those still have to be proven by a dominating read.
+/// The fact is only the starting point: a release that might free the list
+/// clears it like any other.
+fn params_read_as_lists(
+    func: &Function,
+    rpo: &[Block],
+    copies: &HashMap<Value, Value>,
+) -> HashSet<(Value, i32)> {
+    let Some(&entry) = rpo.first() else {
+        return HashSet::new();
+    };
+    let params = func.dfg.block_params(entry);
+    let mut found = HashSet::new();
+    for &b in rpo {
+        for inst in func.layout.block_insts(b) {
+            if let Some(HeaderAccess::Field {
+                handle,
+                magic_off: 0,
+                expected_magic,
+                ..
+            }) = classify_header_load(func, inst, copies)
+            {
+                if expected_magic == LIST_MAGIC as i64 && params.contains(&handle) {
+                    found.insert((handle, 0));
+                }
+            }
+        }
+    }
+    found
+}
+
 /// Forward intersectional must-analysis of `(handle, magic_offset)` pairs
 /// guaranteed dereferenceable at the exit of each block, together with the set
 /// of release calls proven (after fixed-point convergence) to be no-ops or
@@ -1026,12 +1066,14 @@ fn compute_proven_live(
         indices
     };
 
+    let list_params = params_read_as_lists(func, rpo, trivial_copies);
+
     let merge_entry = |b: Block,
                        out_live: &HashMap<Block, HashSet<(Value, i32)>>,
                        out_owned: &HashMap<Block, HashMap<Value, OwnedState>>|
      -> (HashSet<(Value, i32)>, HashMap<Value, OwnedState>) {
         if b == entry_block {
-            return (HashSet::new(), HashMap::new());
+            return (list_params.clone(), HashMap::new());
         }
         let formals = func.dfg.block_params(b);
         let order = formal_order(b);
@@ -2941,14 +2983,18 @@ endfunc
 
     #[test]
     fn guarded_preheader_hoists_top_tested_loop_and_respects_body_traps() {
-        // Top-tested `while i < n:` over an unproven param `xs` (not read before loop):
+        // Top-tested `while i < n:` over an unproven `xs`, a word read out of a box that
+        // may hold a list on one path only (and not read as one before the loop):
         // Pass 3 creates a guarded preheader reached ONLY when `i < n`, hoisting `xs`'s
         // header loads out of the loop body without speculating into `entry`, and
         // preserves escaped header phi `i` returned at exit.
         let hoistable_ir = "\
 func guarded_top_tested 2 int
-param xs word
+param box word
 param n word
+load 20 box
+field 21 20 8 int payload
+store xs 21
 iconst 1 0
 store i 1
 store acc 1
@@ -3005,9 +3051,12 @@ endfunc
         // BEFORE reading `xs[idx]`. Must NOT hoist `xs` past the trapping `addc`.
         let trap_before_load_ir = "\
 func guarded_blocked_by_trap 3 int
-param xs word
+param box word
 param base word
 param n word
+load 20 box
+field 21 20 8 int payload
+store xs 21
 iconst 1 0
 store i 1
 store acc 1
@@ -3041,6 +3090,57 @@ endfunc
             "guarded preheader must not hoist unproven load past trapping addc in loop body:\n{}",
             func_trapped.display()
         );
+    }
+
+
+    #[test]
+    fn a_list_parameter_is_read_once_even_behind_a_trap() {
+        // `total = total + xs[base + i]` with a checked add in front of the read.
+        // `xs` is a parameter the body reads as a list, so it is one from the
+        // first instruction on, and its header can move past the trap.
+        let ir = "\
+func list_param 3 int
+param xs word
+param base word
+param n word
+iconst 1 0
+store i 1
+store acc 1
+label L0
+load 2 i
+load 3 n
+lt 4 2 3
+brif 4 L1 L2
+label L1
+load 5 base
+load 6 i
+addc 7 5 6
+load 8 xs
+call 9 pith_list_get_value_strict int 2 8 7
+load 10 acc
+add 11 10 9
+store acc 11
+load 12 i
+iconst 13 1
+add 14 12 13
+store i 14
+jmp L0
+label L2
+load 15 acc
+ret 15
+endfunc
+";
+        let func = lower_and_hoist_with_full_sets(ir);
+        assert_eq!(count_in_loop_header_loads(&func), 0, "{}", func.display());
+
+        // releasing the parameter first may free the list: nothing is known
+        // about it after that
+        let released = ir.replace(
+            "iconst 1 0\n",
+            "load 20 xs\ncall 21 pith_list_release_handle void 1 20\niconst 1 0\n",
+        );
+        let func = lower_and_hoist_with_full_sets(&released);
+        assert!(count_in_loop_header_loads(&func) > 0, "{}", func.display());
     }
 
     #[test]

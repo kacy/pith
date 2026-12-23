@@ -9362,13 +9362,6 @@ fn file_answer(file_path: String, range_value: String) -> HttpResponse:
         return server_error_response()
     return call_isolated(fn(r: HttpRequestBytes) -> HttpResponse => serve_file(r, file_path), req, handler_failed_response)
 
-struct GatheredBody:
-    out: bytes.ByteBuffer
-
-impl io.BytesWriter for GatheredBody:
-    fn write_bytes(data: Bytes) -> Int!:
-        return self.out.write(data)
-
 test "a server streams a large file and a handler called directly gets its bytes":
     dir := fs.make_temp_dir("pith-http-stream")!
     big := path_mod.join(dir, "big.bin")
@@ -9382,10 +9375,10 @@ test "a server streams a large file and a handler called directly gets its bytes
             start := if range_value == "bytes=7-": 7 else: 0
             assert_eq(resp.status, if start == 7: 206 else: 200)
             assert_eq(resp.header_value("Content-Length"), (content.len() - start).to_string())
-            got := GatheredBody(bytes.buffer())
+            got := bytes.buffer()
             producer := take_response_producer()
             producer(got)!
-            assert(got.out.bytes() == content.slice(start, content.len()))
+            assert(got.bytes() == content.slice(start, content.len()))
     direct := serve_file(request_from_text("GET / HTTP/1.1\r\nHost: x\r\n\r\n")!, big)
     assert(not response_is_streaming())
     assert_eq(direct.body.len(), content.len())

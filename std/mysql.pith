@@ -1006,9 +1006,12 @@ impl Pool:
     # take a connection from the pool. it first claims a slot — blocking (and
     # yielding) when all `max_open` connections are checked out — then reuses an
     # idle connection or, failing that, opens a fresh one outside the lock. on a
-    # failed dial it hands the slot back so the cap does not leak.
+    # failed dial it hands the slot back so the cap does not leak. the wait for a
+    # slot ends with an error after sql.POOL_WAIT_MS.
     pub fn acquire() -> Conn!:
-        self.slots.recv()
+        slot := sql.take_pool_slot(self.slots, sql.POOL_WAIT_MS)
+        if slot.is_err:
+            fail "mysql: " + slot.err
         mut reused: Conn? := none
         mut is_closed := false
         locked self.mu:

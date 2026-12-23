@@ -226,10 +226,11 @@ Use a transaction or a prepared statement from one task at a time.
 Each `query` and `exec` borrows a connection and gives it back. They're opened
 when they're needed and kept for next time.
 
-When all of them are busy, the next query waits for one. If your tasks spend
-their time waiting, raise `pool` in the URL.
+When all of them are busy, the next query waits for one, and fails if none comes
+free in 30 seconds. If your tasks spend their time waiting, raise `pool` in the
+URL.
 
-**Important:** nothing here has a timeout. A server that stops answering holds
+**Important:** the queries themselves have no timeout. A server that stops answering holds
 your query, and a connection, for as long as it likes. Set a limit on the
 server, such as `statement_timeout` in Postgres.
 

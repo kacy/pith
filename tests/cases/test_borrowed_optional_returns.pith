@@ -1,0 +1,69 @@
+# a function may return an optional that something else still holds: a getter that
+# returns a field, a generic that returns its argument, a closure that returns what
+# it captured. a local bound to the call used to be taken for the only owner, and
+# letting it go freed the value inside the holder's optional.
+
+struct Node:
+    name: String?
+    next: Node?
+
+interface Named:
+    fn label() -> String?
+
+impl Node:
+    fn given() -> String?:
+        return self.name
+
+    fn follow() -> Node?:
+        return self.next
+
+impl Named for Node:
+    fn label() -> String?:
+        return self.name
+
+fn same[T](value: T?) -> T?:
+    return value
+
+fn first_name(names: List[String?]) -> String?:
+    return names[0]
+
+fn ready(value: String?) -> String?:
+    return value
+
+fn fails(value: String?) -> String?!:
+    return value
+
+struct Holder:
+    pair: (String?, Int)
+
+impl Holder:
+    fn both() -> (String?, Int):
+        return self.pair
+
+fn main() -> Int!:
+    tail := Node("tail-" + "t".repeat(20), none)
+    node := Node("node-" + "n".repeat(20), tail)
+    named: Named := node
+    names: List[String?] := ["list-" + "l".repeat(20)]
+    held: String? := "held-" + "h".repeat(20)
+    keep := fn() -> String? => held
+    holder := Holder(("pair-" + "p".repeat(20), 1))
+    # each binding ends with the pass, so a wrong release shows on the next one
+    for i in 0..3:
+        a := node.given()
+        b := node.follow()
+        c := named.label()
+        d := same(held)
+        e := first_name(names)
+        f := keep()
+        g := await (spawn ready(held))
+        h := fails(held)!
+        k := fails(held) catch none
+        both := holder.both()
+        m := [held][0]
+        n := (held, 1).0
+        chain := b.value().given()
+        print("{i} {a.value()} {chain.value()} {c.value()} {d.value()} {e.value()}")
+        print("  {f.value()} {g.value()} {h.value()} {k.value()} {both.0.value()} {m.value()} {n.value()}")
+    print(node.name.value() + " " + held.value())
+    return 0

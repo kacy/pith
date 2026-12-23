@@ -910,7 +910,12 @@ pub fn ir_subtree_keeps_storage(idx: Int, decl_idx: Int, body_idx: Int) -> Bool:
     elif kind == "for_stmt":
         for fc in node.children:
             fck := node_kind(fc)
-            if fck != "loop_var" and fck != "block" and fck != "body" and ir_node_type_may_drop(fc):
+            if fck != "loop_var" and fck != "block" and fck != "body" and (ir_node_type_may_drop(fc) or ir_kind_has_own_code(get_type_info(c_get_expr_type(fc)).kind)):
+                return false
+    elif kind == "string_interp":
+        for part in node.children:
+            shown := if node_kind(part) == "interp_spec": node_child(part, 0) else: part
+            if ir_show_may_run(c_get_expr_type(shown)):
                 return false
     if kind == "assignment":
         target := get_node(node.children[0])
@@ -954,6 +959,24 @@ pub fn ir_subtree_keeps_storage(idx: Int, decl_idx: Int, body_idx: Int) -> Bool:
         if not ir_subtree_keeps_storage(child, decl_idx, body_idx):
             return false
     return true
+
+# whether a value of this kind can have a method the program wrote and the
+# compiler calls by itself: show() to interpolate it, next() to loop over it. no
+# call node stands for those calls.
+fn ir_kind_has_own_code(kind: String) -> Bool:
+    return kind == "struct" or kind == "enum" or kind == "interface" or kind == "type_param" or kind == "optional" or kind == "result" or kind == "tuple"
+
+# whether making the text of a value of type `tid` can run a show(): its own, or
+# that of a value inside a container.
+fn ir_show_may_run(tid: Int) -> Bool:
+    if tid < 0:
+        return false
+    info := get_type_info(tid)
+    if info.kind == "list" or info.kind == "set":
+        return ir_show_may_run(info.inner)
+    if info.kind == "map":
+        return ir_show_may_run(info.value_type)
+    return ir_kind_has_own_code(info.kind)
 
 # a builtin method that releases nothing: anything on a string, a number or a
 # bool (none of them can be changed in place), the reading methods of the

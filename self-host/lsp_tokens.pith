@@ -16,7 +16,7 @@
 
 from scope import all_binding_names, all_binding_types, all_binding_decl_nodes
 from driver import file_for_node, dr_read_source
-from types import get_type_name, get_type_info
+from types import type_text, get_type_info
 from ast import get_node
 from lsp_state import uri_to_path, document_text, get_position_encoding, line_col_to_lsp_pos, lsp_pos_to_line_col, text_line, text_has_at, is_ident_byte
 from lsp_features import analysis_is_checked, find_decl_position
@@ -256,9 +256,9 @@ fn type_signature_label(name: String, tid: Int) -> String:
     for i in 0..info.param_types.len():
         if i > 0:
             label = label + ", "
-        label = label + get_type_name(info.param_types[i])
+        label = label + type_text(info.param_types[i])
     label = label + ")"
-    ret := get_type_name(info.return_type)
+    ret := type_text(info.return_type)
     if ret != "" and ret != "Void":
         label = label + " -> " + ret
     return label
@@ -368,10 +368,10 @@ fn binding_name_end(line_text: String, name: String) -> Int:
     return found
 
 # hint types that carry no information worth pinning to the line: the
-# empty and error renderings, statements, and the bare "fn" a function
-# type renders as.
+# empty and error renderings, statements, and a function, whose type is
+# already on the line.
 fn hint_type_is_useless(type_name: String) -> Bool:
-    return type_name == "" or type_name == "Void" or type_name == "fn" or type_name == "<error>"
+    return type_name == "" or type_name == "Void" or type_name.starts_with("fn(") or type_name == "<error>"
 
 ## the inlay hints for a line range as a json array handle: one type
 ## hint — label ": Type", kind 1 — right after the name of each
@@ -398,7 +398,7 @@ pub fn inlay_hints(uri: String, start_line0: Int, end_line0: Int) -> Int:
             # a binding's declaration node is its initializer, which
             # sits on the binding line for the common single-line case
             node := get_node(decl_idx)
-            type_name := get_type_name(tids[i])
+            type_name := type_text(tids[i])
             if node.line >= lo and node.line <= hi and not hint_type_is_useless(type_name):
                 line_text := text_line(text, node.line - 1)
                 end_off := binding_name_end(line_text, names[i])

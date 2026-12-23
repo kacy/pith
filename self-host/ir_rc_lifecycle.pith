@@ -9,7 +9,7 @@ from ir_ast_helpers import ir_is_binding_kind
 from ir_common import ir_collect_bind_parts, ir_push_string
 from ir_metadata import ir_is_string_returning_method, ir_is_void_method, ir_method_emit_name
 from ir_builder import ir_builder_clear_emitted_stores, ir_builder_has_emitted_store, ir_builder_mark_emitted_store, ir_emit, ir_label, ir_reg, ir_zero_reg
-from ir_state import ir_active_fn_bindings, ir_borrowed_pat_binds, ir_boxed_enums, ir_break_stack, ir_current_func_returns_result, ir_defer_is_err, ir_defer_nodes, ir_emitting_main_body, ir_fn_arg_lambda_symbols, ir_func_result_ok_kinds, ir_func_returns, ir_generic_spec_fn_bindings, ir_generic_specialization_by_symbol, ir_generic_specialization_keys, ir_generic_specialization_names, ir_generic_specialization_subst_tids, ir_generic_specialization_type_lists, ir_getter_consumed_idx, ir_global_slot_names, ir_inflight_drop, ir_inflight_kinds, ir_inflight_loop_base_stack, ir_inflight_pop, ir_inflight_push, ir_inflight_regs, ir_kinded_rc_binds, ir_kinded_release_symbol, ir_local_sym, ir_loop_iter_kinds, ir_loop_iter_vars, ir_loop_var_slot, ir_module_aliases, ir_module_count, ir_prepass_subject_tids, ir_rc_local_kinds, ir_rc_locals, ir_rc_prologue_captures, ir_result_arg_release_sigs, ir_result_unshare_sigs, ir_return_moved_names, ir_stack_closure_names, ir_stack_closure_regs, ir_stack_tuple_names, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_task_owner_locals, ir_threadlocal_kinds, ir_tuple_cascade_names, ir_tuple_cascade_sigs, ir_tuple_local_tid, ir_tuple_stack_cascade_sigs, ir_untracked_rc_binds, ir_var_regs, ir_weak_capture_names
+from ir_state import ir_active_fn_bindings, ir_borrowed_pat_binds, ir_boxed_enums, ir_break_stack, ir_current_func_returns_result, ir_defer_is_err, ir_defer_nodes, ir_emitting_main_body, ir_fn_arg_lambda_symbols, ir_func_result_ok_kinds, ir_func_returns, ir_generic_spec_fn_bindings, ir_generic_specialization_by_symbol, ir_generic_specialization_keys, ir_generic_specialization_names, ir_generic_specialization_subst_tids, ir_generic_specialization_type_lists, ir_getter_consumed_idx, ir_global_slot_names, ir_inflight_drop, ir_inflight_kinds, ir_inflight_loop_base_stack, ir_inflight_pop, ir_inflight_push, ir_inflight_regs, ir_kinded_rc_binds, ir_kinded_release_symbol, ir_local_sym, ir_loop_iter_kinds, ir_loop_iter_vars, ir_loop_var_slot, ir_module_aliases, ir_module_count, ir_prepass_subject_tids, ir_rc_local_kinds, ir_rc_locals, ir_rc_prologue_captures, ir_result_arg_release_sigs, ir_result_unshare_sigs, ir_return_moved_names, ir_stack_closure_names, ir_stack_closure_regs, ir_stack_tuple_names, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_task_owner_locals, ir_threadlocal_kinds, ir_tuple_cascade_names, ir_tuple_cascade_sigs, ir_tuple_local_tid, ir_tuple_stack_cascade_sigs, ir_untracked_rc_binds, ir_var_regs, ir_weak_capture_names, ir_loop_head_depth
 from ir_types import ir_checked_type, ir_is_declared_callable, ir_lookup_name_type, ir_rc_kind, ir_resolve_type_hint, ir_struct_field_default_node, ir_type_from_tid
 from ir_symbols import ResolvedCallee, ir_ident_callee, ir_is_generic_function_name, ir_plain_method_name, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node
 from ir_primitives import ir_call_arg_expr_index, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_label, ir_emit_opt_shell_release, ir_emit_result_value_field, ir_kind_is_struct_header, ir_kinded_code, ir_kinded_release_slot, ir_kinded_tag_slot, ir_rc_release_enabled, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind, ir_string_release_reg
@@ -26,6 +26,22 @@ pub fn ir_release_inflight_kind(r: Int, kind: String):
         ir_emit_result_box_release(r, parse_int(tid_text) catch -1)
         return
     ir_rc_release_reg(r, kind)
+
+# whether an arm ends in `return name` and only reads `name` before that. the
+# return takes a count of its own, so the value outlives the subject's.
+fn ir_arm_returns_alias(body_idx: Int, name: String) -> Bool:
+    body := get_node(body_idx)
+    if body.kind != "block" or body.children.len() == 0:
+        return false
+    last := body.children.len() - 1
+    for child, i in body.children:
+        if i < last and not ir_tuple_uses_all_safe(child, name, false):
+            return false
+    ret := get_node(body.children[last])
+    if ret.kind != "return" or ret.children.len() != 1:
+        return false
+    value := get_node(ret.children[0])
+    return value.kind == "ident" and value.value == name
 
 # the kind a match releases an owned fresh subject with after the taken arm,
 # when the release before the arm can't apply: the subject is a result (whose
@@ -59,7 +75,8 @@ pub fn ir_match_alias_release(node: Node, subj_owned: Bool) -> String:
                 has_bare = true
                 mut j := 1
                 while j < arm.children.len():
-                    if not ir_tuple_uses_all_safe(arm.children[j], pat.value, is_result):
+                    returned := not is_result and ir_arm_returns_alias(arm.children[j], pat.value)
+                    if not returned and not ir_tuple_uses_all_safe(arm.children[j], pat.value, is_result):
                         return ""
                     j += 1
             elif not ir_match_pattern_keeps_subject_free(arm.children[0], false):
@@ -576,6 +593,11 @@ pub fn ir_loop_iter_emit_releases():
 # it hands back is fresh enough that nothing else about the bind looks
 # borrowed. cascading one of those releases the container's own count on an
 # element it is still holding.
+#
+# an optional is always marked that way. a function may return a shell something
+# else holds, `return self.next` in a getter, and the caller cannot tell it from
+# a fresh one. it does not have to: a Some that is returned or stored owns its
+# payload through its destructor, so letting the shell go is the whole release.
 fn ir_tuple_record_tid(name: String, val_idx: Int):
     mut tid := c_result_widening_target(val_idx)
     widened_res := tid >= 0
@@ -584,7 +606,9 @@ fn ir_tuple_record_tid(name: String, val_idx: Int):
     if tid < 0:
         return
     mut recorded := tid
-    if not widened_res and (ir_expr_is_borrowed(val_idx) or not ir_shell_producer_transfers(val_idx)):
+    if get_type_info(tid).kind == "optional":
+        recorded = -1
+    elif not widened_res and (ir_expr_is_borrowed(val_idx) or not ir_shell_producer_transfers(val_idx)):
         recorded = -1
     if ir_tuple_local_tid.contains_key(name):
         if not ir_tuple_tids_same_shape(ir_tuple_local_tid[name], recorded):
@@ -849,7 +873,7 @@ pub fn ir_emit_inflight_for_loop_jump():
 pub fn ir_emit_rc_cleanup(exclude: String):
     for r, ri in ir_inflight_regs:
         ir_release_inflight_kind(r, ir_inflight_kinds[ri])
-    outside_loop := ir_break_stack.len() == 0
+    outside_loop := ir_break_stack.len() == 0 and ir_loop_head_depth == 0
     mut i := 0
     while i < ir_rc_locals.len():
         name := ir_rc_locals[i]
@@ -1282,6 +1306,9 @@ fn ir_bind_can_borrow_element(block: Node, pos: Int, stats: IrBodyNameStats) -> 
     local_kind := ir_rc_local_kind(name)
     is_field_borrow_kind := local_kind == "string" or local_kind == "bytes" or local_kind == "list" or local_kind == "map" or local_kind == "set" or local_kind == "struct"
     if parts.val_idx < 0 or not is_field_borrow_kind:
+        return false
+    # `v: Shape := h.square` builds a new interface value around the field
+    if ir_interface_coercion(parts.val_idx) >= 0:
         return false
     val := get_node(parts.val_idx)
     mut src := ""
@@ -2087,10 +2114,11 @@ pub fn ir_inflight_operand(expr_idx: Int, r: Int, pin_kind: String) -> Bool:
 # a struct field's value holds a count once it is built (its own, or the
 # retain a borrowed one took), so it is in flight until the struct is
 # allocated: `Keys(derive(a)!, derive(b)!)` leaked the first key when the
-# second failed. an optional field is left out, as in the operand release.
-# the answer is 1 when it went in.
-pub fn ir_inflight_field_value(r: Int, kind: String) -> Int:
-    if kind.len() == 0 or kind == "tuple":
+# second failed. an optional field's Some owns what it wraps, so letting the
+# shell go is enough; a tuple or a result field is left out, as in the operand
+# release. the answer is 1 when it went in.
+pub fn ir_inflight_field_value(r: Int, kind: String, optional: Bool) -> Int:
+    if kind.len() == 0 or (kind == "tuple" and not optional):
         return 0
     ir_inflight_push(r, kind)
     return 1

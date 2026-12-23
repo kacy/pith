@@ -527,6 +527,15 @@ pub mut ir_match_subject_tid := -1
 pub mut ir_match_pin_slot := ""
 ## RC kind parallel to ir_match_pin_slot.
 pub mut ir_match_pin_slot_kind := ""
+## how many loop conditions are being emitted. a loop's own stacks open with its
+## body, and its condition is inside the loop all the same: it runs again after a
+## pass, when that pass's locals hold values.
+pub mut ir_loop_head_depth := 0
+## the register of the match subject whose enum tag was read once for every arm, and
+## the register holding that tag, or -1. both name registers of the function being
+## emitted, so a closure in an arm starts with neither.
+pub mut ir_match_hoisted_tag_subj := -1
+pub mut ir_match_hoisted_tag_reg := -1
 ## AST node index of the current function's implicit tail match, or -1.
 pub mut ir_tail_match_node := -1
 
@@ -618,6 +627,8 @@ pub struct IrFuncFrame:
     pub match_subject_tid: Int
     pub match_pin_slot: String
     pub match_pin_slot_kind: String
+    pub match_hoisted_tag_subj: Int
+    pub match_hoisted_tag_reg: Int
     pub tail_match_node: Int
     pub count_marks_seeded: Map[String, String]
     pub decode_partial_regs: List[Int]
@@ -695,6 +706,9 @@ fn ir_reset_func_body_globals():
     ir_match_subject_tid = -1
     ir_match_pin_slot = ""
     ir_match_pin_slot_kind = ""
+    ir_loop_head_depth = 0
+    ir_match_hoisted_tag_subj = -1
+    ir_match_hoisted_tag_reg = -1
     ir_tail_match_node = -1
     ir_decode_partial_regs = []
     ir_decode_partial_kinds = []
@@ -774,6 +788,8 @@ pub fn ir_enter_nested_func() -> IrFuncFrame:
         ir_match_subject_tid,
         ir_match_pin_slot,
         ir_match_pin_slot_kind,
+        ir_match_hoisted_tag_subj,
+        ir_match_hoisted_tag_reg,
         ir_tail_match_node,
         ir_count_marks_seeded,
         ir_decode_partial_regs,
@@ -863,6 +879,8 @@ pub fn ir_leave_nested_func(saved: IrFuncFrame):
     ir_match_subject_tid = saved.match_subject_tid
     ir_match_pin_slot = saved.match_pin_slot
     ir_match_pin_slot_kind = saved.match_pin_slot_kind
+    ir_match_hoisted_tag_subj = saved.match_hoisted_tag_subj
+    ir_match_hoisted_tag_reg = saved.match_hoisted_tag_reg
     ir_tail_match_node = saved.tail_match_node
     ir_count_marks_seeded = saved.count_marks_seeded
     ir_decode_partial_regs = saved.decode_partial_regs

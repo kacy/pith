@@ -1,0 +1,45 @@
+# a receive from a closed channel is ready at once. a select used to see only an
+# empty channel there, and wait out its timeout, so `ctx.done()` never fired.
+import std.concurrent as concurrent
+import std.time as time
+
+fn close_soon(ch: Channel[Int]) -> Int:
+    time.delay(30)
+    ch.close()
+    return 0
+
+fn wait_on(ch: Channel[Int]) -> String:
+    return select:
+        got := ch.recv() => "received {got.unwrap_or(-1)}"
+        timeout 5000 => "timed out"
+
+fn main():
+    started := time.mono_millis()
+    closed := Channel[Int](1)
+    closed.send(7)
+    closed.close()
+    # what was sent before the close comes first
+    print(wait_on(closed))
+    print(wait_on(closed))
+
+    later := Channel[Int]()
+    closer := spawn close_soon(later)
+    print(wait_on(later))
+    await closer
+
+    timed := concurrent.with_timeout(concurrent.background(), 30)
+    ctx := timed.0
+    jobs := Channel[Int](1)
+    outcome := select:
+        job := jobs.recv() => "job {job.unwrap_or(-1)}"
+        stop := ctx.done().recv() => "done"
+        timeout 5000 => "timed out"
+    print(outcome)
+    timed.1.cancel()
+
+    open := Channel[Int](1)
+    idle := select:
+        got := open.recv() => "received {got.unwrap_or(-1)}"
+        default => "nothing yet"
+    print(idle)
+    assert(time.mono_millis() - started < 4000)

@@ -1,0 +1,86 @@
+# the ways out of a function that left a value behind: a loop whose condition fails
+# on a later pass, a local returned as an interface value, an optional argument
+# built before a later one failed, a match whose last arm returns its subject, and
+# a borrowed optional bound to a local.
+import leakprobe as probe
+
+interface Sized:
+    fn size() -> Int
+
+struct Item:
+    name: String
+
+impl Sized for Item:
+    fn size() -> Int:
+        return self.name.len()
+
+struct Rows:
+    mut at: Int
+
+impl Rows:
+    fn next() -> Int?!:
+        self.at += 1
+        if self.at == 3:
+            fail "row 3"
+        return self.at
+
+struct User:
+    nick: String?
+    age: Int
+
+impl User:
+    fn known_as() -> String?:
+        return self.nick
+
+enum Token:
+    Word(Item)
+    Space
+
+fn read_rows(i: Int) -> Int!:
+    rows := Rows(0)
+    mut total := 0
+    while let row = rows.next()!:
+        item := Item("row-{i}-{row}-" + "r".repeat(40))
+        total += item.size()
+    return total
+
+fn as_sized(i: Int) -> Sized:
+    item := Item("item-{i}-" + "i".repeat(40))
+    return item
+
+fn parse_user(i: Int, age: String) -> User!:
+    return User("nick-{i}-" + "n".repeat(40), parse_int(age)!)
+
+fn next_token(i: Int) -> Token:
+    return Token.Word(Item("word-{i}-" + "w".repeat(40)))
+
+fn skip_space(i: Int) -> Token:
+    match next_token(i):
+        Token.Space => return Token.Space
+        other => return other
+
+fn known(user: User) -> Int:
+    name := user.known_as()
+    return name.unwrap_or("").len()
+
+fn round(i: Int) -> Int:
+    rows := read_rows(i) catch 1
+    good := parse_user(i, "42") catch User(none, 0)
+    failed := parse_user(i, "old").is_err
+    word := skip_space(i)
+    seen := match word:
+        Token.Word(item) => item.size()
+        Token.Space => 0
+    return rows + as_sized(i).size() + known(good) + seen + (if failed: 1 else: 0)
+
+fn main():
+    n := probe.rounds()
+    mut i := 0
+    mut checksum := 0
+    while i < n:
+        checksum = checksum + round(i)
+        i = i + 1
+    if checksum == 0 - 999:
+        print("impossible")
+    kb := probe.peak_kb()
+    print("{kb}")

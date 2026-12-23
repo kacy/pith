@@ -17,7 +17,7 @@
 # prefix from when every module shared one flat symbol namespace; newer
 # code does not follow it.
 
-from types import TypeInfo, ti_struct, ti_enum, ti_function, ti_optional, ti_result, ti_tuple, ti_task, add_type_info, set_type_info, register_type_name, register_qualified_type_name, lookup_type_id, lookup_qualified_type_id, lookup_entry_type_id, get_type_info, get_type_name, is_numeric_type, is_integer_type, is_error_type, is_none_type, initialize_type_table, TypeTableSnapshot, take_type_table_snapshot, restore_type_table_snapshot, TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, TID_ERR, TID_NONE
+from types import TypeInfo, ti_struct, ti_enum, ti_function, ti_optional, ti_result, ti_tuple, ti_task, add_type_info, set_type_info, register_type_name, register_qualified_type_name, lookup_type_id, lookup_qualified_type_id, lookup_entry_type_id, get_type_info, get_type_name, is_numeric_type, is_integer_type, is_error_type, is_none_type, initialize_type_table, TypeTableSnapshot, take_type_table_snapshot, restore_type_table_snapshot, TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, TID_ERR, TID_NONE, type_text
 from scope import reset_scope_arena, create_scope, binding_shadows_enclosing_local, binding_rebinds_capture, binding_is_captured_past, define_binding, define_binding_at, lookup_binding, lookup_binding_index, lookup_binding_decl_node, binding_module_of_decl, lookup_binding_decl_node_in_module, binding_is_module_level, binding_is_local, set_binding_type_at, lookup_binding_owned_by, lookup_binding_index_preferring, binding_type_at, binding_decl_node_at, module_declared_top_level, set_defining_module, is_binding_mutable, get_scope_return_type, is_in_loop_scope, create_function_scope, create_loop_scope, ScopeSnapshot, take_scope_snapshot, restore_scope_snapshot
 from ast import Node, get_node, node_kind, node_value, node_child_count, node_child, append_node_child, from_import_names, from_import_name_aliases, from_import_alias_receiver, unwrap_pub, unwrap_tail_match, binding_name, strip_generic_params
 from errors import Diagnostic
@@ -1264,7 +1264,7 @@ fn register_struct_declaration(node_idx: Int, node: Node):
                         struct_field_default_nodes.insert(base_name + "." + fname, cn.children[1])
                     elif is_error_type(default_tid) == false and default_tid != ftid:
                         if types_structurally_equal(default_tid, ftid) == false:
-                            report_error("E219", "default for field '" + fname + "' must be " + get_type_name(ftid) + ", got " + get_type_name(default_tid))
+                            report_error("E219", "default for field '" + fname + "' must be " + type_text(ftid) + ", got " + type_text(default_tid))
                         else:
                             struct_field_default_nodes.insert(base_name + "." + fname, cn.children[1])
                     else:
@@ -2150,7 +2150,7 @@ fn interface_value_accepts(value_idx: Int, actual_tid: Int, expected_tid: Int) -
     # buffer never becomes one. a generic function bounded by the interface
     # still takes it, since there the type stays known.
     if is_runtime_buffer_type(actual_tid):
-        report_error_with_fix_at(value_idx, "E248", "a " + get_type_name(actual_tid) + " cannot become a " + get_type_info(expected_tid).name + " value: the sharing checks could not follow its buffer to another task", "pass it to a generic function bounded by the interface, or write into io.memory_writer()")
+        report_error_with_fix_at(value_idx, "E248", "a " + type_text(actual_tid) + " cannot become a " + get_type_info(expected_tid).name + " value: the sharing checks could not follow its buffer to another task", "pass it to a generic function bounded by the interface, or write into io.memory_writer()")
     # when a generic struct or enum instance (`Box[Int]`, `Opt[Int]`) converts
     # to an interface value (`Shape`), verify each interface method's
     # instantiated signature matches the interface contract and queue every
@@ -2173,10 +2173,10 @@ fn interface_value_accepts(value_idx: Int, actual_tid: Int, expected_tid: Int) -
                     return false
                 method_idx := get_method_declaration_index(mkey)
                 if fn_decl_has_holding(method_idx):
-                    report_error_at(value_idx, "E272", get_type_name(actual_tid) + " cannot convert to " + iface_name + ": method '" + mn.value + "' declares holding, which callers through the interface cannot enforce")
+                    report_error_at(value_idx, "E272", type_text(actual_tid) + " cannot convert to " + iface_name + ": method '" + mn.value + "' declares holding, which callers through the interface cannot enforce")
                     return true
                 if mn.value == "drop" and type_implements_drop(actual_tid):
-                    report_error_at(value_idx, "E320", get_type_name(actual_tid) + " cannot convert to " + iface_name + ": Drop.drop() cannot be exposed through another interface")
+                    report_error_at(value_idx, "E320", type_text(actual_tid) + " cannot convert to " + iface_name + ": Drop.drop() cannot be exposed through another interface")
                     return true
                 method_node := get_node(method_idx)
                 iface_scope := enter_signature_scope(member)
@@ -2188,22 +2188,22 @@ fn interface_value_accepts(value_idx: Int, actual_tid: Int, expected_tid: Int) -
                 impl_ret := collect_function_return_type_with_subst(method_node, s_params, s_args)
                 leave_signature_scope(impl_scope)
                 if impl_params.len() != iface_params.len():
-                    report_error_at(value_idx, "E219", get_type_name(actual_tid) + " cannot convert to " + iface_name + ": method '" + mn.value + "' expects " + impl_params.len().to_string() + " parameters, interface requires " + iface_params.len().to_string())
+                    report_error_at(value_idx, "E219", type_text(actual_tid) + " cannot convert to " + iface_name + ": method '" + mn.value + "' expects " + impl_params.len().to_string() + " parameters, interface requires " + iface_params.len().to_string())
                     return true
                 mut pi := 0
                 while pi < iface_params.len():
                     if not is_error_type(impl_params[pi]) and not is_error_type(iface_params[pi]):
                         if not types_structurally_equal(impl_params[pi], iface_params[pi]):
-                            report_error_at(value_idx, "E219", get_type_name(actual_tid) + " cannot convert to " + iface_name + ": method '" + mn.value + "' parameter type " + get_type_name(impl_params[pi]) + " does not match " + get_type_name(iface_params[pi]))
+                            report_error_at(value_idx, "E219", type_text(actual_tid) + " cannot convert to " + iface_name + ": method '" + mn.value + "' parameter type " + type_text(impl_params[pi]) + " does not match " + type_text(iface_params[pi]))
                             return true
                     pi += 1
                 if not is_error_type(impl_ret) and not is_error_type(iface_ret):
                     if not types_structurally_equal(impl_ret, iface_ret):
-                        report_error_at(value_idx, "E219", get_type_name(actual_tid) + " cannot convert to " + iface_name + ": method '" + mn.value + "' returns " + get_type_name(impl_ret) + ", expected " + get_type_name(iface_ret))
+                        report_error_at(value_idx, "E219", type_text(actual_tid) + " cannot convert to " + iface_name + ": method '" + mn.value + "' returns " + type_text(impl_ret) + ", expected " + type_text(iface_ret))
                         return true
                 queue_dispatched_method(method_idx, actual_tid)
     elif type_implements_drop(actual_tid) and interface_method_declaration(expected_tid, "drop") >= 0:
-        report_error_at(value_idx, "E320", get_type_name(actual_tid) + " cannot convert to " + get_type_info(expected_tid).name + ": Drop.drop() cannot be exposed through another interface")
+        report_error_at(value_idx, "E320", type_text(actual_tid) + " cannot convert to " + get_type_info(expected_tid).name + ": Drop.drop() cannot be exposed through another interface")
     interface_coercions.insert(value_idx, expected_tid)
     return true
 
@@ -2322,7 +2322,7 @@ fn check_generic_struct_non_param_fields(node: Node):
                     propagate_empty_collection_literal(cn.children[1], ftid)
             if not optional_target_accepts_value(cn.children[1], default_tid, ftid) and not is_error_type(default_tid) and not is_error_type(ftid) and default_tid != ftid:
                 if not types_structurally_equal(default_tid, ftid):
-                    report_error_at(cn.children[1], "E219", "default for field '" + fname + "' must be " + get_type_name(ftid) + ", got " + get_type_name(default_tid))
+                    report_error_at(cn.children[1], "E219", "default for field '" + fname + "' must be " + type_text(ftid) + ", got " + type_text(default_tid))
 
 # ---------------------------------------------------------------
 # pass 2 — function checking
@@ -2542,11 +2542,11 @@ fn check_implementation_declaration(node: Node):
                             while pi < iface_params.len():
                                 if not is_error_type(impl_params[pi]) and not is_error_type(iface_params[pi]):
                                     if not types_structurally_equal(impl_params[pi], iface_params[pi]):
-                                        report_error_at(resolved_method_idx, "E219", "impl of " + iface_base + " for " + concrete_name + ": method '" + mn.value + "' parameter type " + get_type_name(impl_params[pi]) + " does not match " + get_type_name(iface_params[pi]))
+                                        report_error_at(resolved_method_idx, "E219", "impl of " + iface_base + " for " + concrete_name + ": method '" + mn.value + "' parameter type " + type_text(impl_params[pi]) + " does not match " + type_text(iface_params[pi]))
                                 pi += 1
                         if not is_error_type(impl_ret) and not is_error_type(iface_ret):
                             if not types_structurally_equal(impl_ret, iface_ret):
-                                report_error_at(resolved_method_idx, "E219", "impl of " + iface_base + " for " + concrete_name + ": method '" + mn.value + "' returns " + get_type_name(impl_ret) + ", expected " + get_type_name(iface_ret))
+                                report_error_at(resolved_method_idx, "E219", "impl of " + iface_base + " for " + concrete_name + ": method '" + mn.value + "' returns " + type_text(impl_ret) + ", expected " + type_text(iface_ret))
     active_assoc_bindings = {}
 
 # `impl Drop for T` is the destructor hook (docs/ownership.md): the emitter
@@ -3080,7 +3080,7 @@ fn check_body_holding(decl: Node, body_idx: Int, scope_id: Int):
                 else:
                     t := c_check_expr(p, scope_id)
                     if is_error_type(t) == false and not is_mutex_or_mutex_list(t):
-                        report_error_at(p, "E272", "holding needs a Mutex or a List[Mutex], got " + get_type_name(t))
+                        report_error_at(p, "E272", "holding needs a Mutex or a List[Mutex], got " + type_text(t))
                     reassigned := locked_body_reassigns(body_idx, text, locked_path_names(p))
                     if reassigned != "":
                         report_error_with_fix_at(p, "E272", "the body of this holding function changes '" + reassigned + "', so guarded accesses through it could reach a different mutex", "bind the new value under a different name instead of shadowing '" + reassigned + "'")
@@ -3202,11 +3202,11 @@ fn check_parameter_defaults(decl_node: Node, param_types: List[Int], scope_id: I
                 param_tid := param_types[param_idx]
                 if node_kind(expr) == "none_lit":
                     if get_type_info(param_tid).kind != "optional":
-                        report_error_at(expr, "E219", "the default of parameter '" + pname + "' is none, but its type " + get_type_name(param_tid) + " is not optional")
+                        report_error_at(expr, "E219", "the default of parameter '" + pname + "' is none, but its type " + type_text(param_tid) + " is not optional")
                 else:
                     default_tid := c_check_expr(expr, scope_id)
                     if not is_error_type(default_tid) and not types_compatible(default_tid, param_tid) and not types_compatible(default_tid, optional_inner_or_self(param_tid)):
-                        report_error_at(expr, "E219", "the default of parameter '" + pname + "' has type " + get_type_name(default_tid) + ", expected " + get_type_name(param_tid))
+                        report_error_at(expr, "E219", "the default of parameter '" + pname + "' has type " + type_text(default_tid) + ", expected " + type_text(param_tid))
         param_idx += 1
 
 fn optional_inner_or_self(tid: Int) -> Int:
@@ -3401,7 +3401,7 @@ fn check_locked_statement(node: Node, scope_id: Int):
     if is_error_type(mutex_type):
         return
     if get_type_name(mutex_type) != "Mutex":
-        report_error_at(mutex_idx, "E272", "locked needs a Mutex, got " + get_type_name(mutex_type))
+        report_error_at(mutex_idx, "E272", "locked needs a Mutex, got " + type_text(mutex_type))
         return
     if locked_path_has_indexed_prefix(mutex_idx):
         report_error_with_fix_at(mutex_idx, "E272", "locked path '" + path + "' indexes through a mutable container, so a call inside the block could swap the target element", "bind the element to a local first, then lock its mutex")
@@ -3619,6 +3619,38 @@ fn struct_field_has_default(struct_name: String, field_name: String) -> Bool:
 pub fn c_struct_field_default_node(struct_name: String, field_name: String) -> Int:
     return struct_field_default_nodes.get_default(struct_name + "." + field_name, -1)
 
+# whether evaluating `idx` calls a function by name. building a struct or an enum
+# value does not count, nor does a method on a value: those mean the same in every
+# module.
+fn default_calls_function(idx: Int) -> Bool:
+    node := get_node(idx)
+    if (node.kind == "call" or node.kind == "method_call") and node.children.len() > 0:
+        callee := get_node(node.children[0])
+        made := c_get_expr_type(idx)
+        builds := made >= 0 and get_type_info(made).name == callee.value
+        # a builtin has no declaration, and is the same function everywhere
+        known := lookup_binding_index(builtin_scope_id(), callee.value)
+        builtin := node.kind == "call" and known >= 0 and binding_decl_node_at(known) < 0
+        if callee.kind == "ident" and not builds and not builtin:
+            return true
+    for child in node.children:
+        if default_calls_function(child):
+            return true
+    return false
+
+# a field left out takes its default, which is built where the struct is. in
+# another module the function a default calls is out of reach, or worse, is a
+# different function with the same name, so the field has to be given there.
+fn check_omitted_field_default(name: String, struct_tid: Int, field: String) -> Bool:
+    owner := struct_declared_module(struct_tid)
+    if owner.len() == 0 or owner == current_checker_module_path:
+        return true
+    default_idx := c_struct_field_default_node(name, field)
+    if default_idx < 0 or not default_calls_function(default_idx):
+        return true
+    report_error_with_fix("E321", "the default of '" + field + "' in " + name + " calls a function, which only module '" + owner + "' can do", "give '" + field + "' a value here, or add a function to '" + owner + "' that builds the struct")
+    return false
+
 fn struct_min_required_fields(struct_name: String, info: TypeInfo) -> Int:
     mut min_required := info.fields.len()
     while min_required > 0:
@@ -3720,7 +3752,7 @@ fn reject_untyped_collection(value_idx: Int, actual: Int, expected: Int, scope_i
     if literal_idx != value_idx:
         got = "'" + get_node(value_idx).value + "', bound to " + got
         at = value_idx
-    report_error_at(at, code, prefix + "type mismatch: expected " + get_type_name(misfit.1) + ", got " + got)
+    report_error_at(at, code, prefix + "type mismatch: expected " + type_text(misfit.1) + ", got " + got)
     return true
 
 fn propagate_expected_collection_type(literal_idx: Int, expected_tid: Int):
@@ -4036,7 +4068,7 @@ fn check_binding_statement(node_idx: Int, scope_id: Int):
                     # which also records the type for the emitter's container
                     # choice; a genuinely wrong element type still fails.
                     if collection_literal_matches_target(node.children[1], annotated, scope_id) == false:
-                        report_error_at(node.children[1], "E200", "type mismatch: expected " + get_type_name(annotated) + ", got " + get_type_name(val_type))
+                        report_error_at(node.children[1], "E200", "type mismatch: expected " + type_text(annotated) + ", got " + type_text(val_type))
         define_binding_at(scope_id, name, annotated, is_mut, node_idx)
     elif node.children.len() == 1:
         val_type := c_check_expr(node.children[0], scope_id)
@@ -4078,7 +4110,7 @@ fn check_weak_binding(node_idx: Int, scope_id: Int, name: String):
         define_binding_at(scope_id, name, val_type, false, node_idx)
         return
     if get_type_info(val_type).kind != "struct":
-        report_error_at(val_idx, "E261", "a weak binding must hold a struct value, got " + get_type_name(val_type))
+        report_error_at(val_idx, "E261", "a weak binding must hold a struct value, got " + type_text(val_type))
         define_binding_at(scope_id, name, TID_ERR, false, node_idx)
         return
     define_binding_at(scope_id, name, add_type_info(ti_optional(val_type)), false, node_idx)
@@ -4125,7 +4157,7 @@ fn check_assignment(node: Node, scope_id: Int):
     if target_node.kind == "index" and target_node.children.len() >= 2:
         container_type := c_get_expr_type(target_node.children[0])
         if container_type == TID_STRING or container_type == TID_BYTES:
-            report_error_with_fix("E313", "cannot assign into an index of a " + get_type_name(container_type) + ": the value is immutable", "build a new value, or use a ByteBuffer for bytes that change")
+            report_error_with_fix("E313", "cannot assign into an index of a " + type_text(container_type) + ": the value is immutable", "build a new value, or use a ByteBuffer for bytes that change")
             return
     # `mut x := none` binds the none type, which only an optional target
     # accepts, so the binding could never be assigned into and the error landed
@@ -4179,13 +4211,13 @@ fn check_assignment(node: Node, scope_id: Int):
     if op == "=":
         if target_type != val_type:
             if types_structurally_equal(target_type, val_type) == false:
-                report_error_at(value_idx, "E200", "type mismatch: expected " + get_type_name(target_type) + ", got " + get_type_name(val_type))
+                report_error_at(value_idx, "E200", "type mismatch: expected " + type_text(target_type) + ", got " + type_text(val_type))
     else:
         # compound assignment: +=, -=, *=, /=
         if is_numeric_type(target_type) == false:
-            report_error("E217", "operator " + op + " requires numeric type, got " + get_type_name(target_type))
+            report_error("E217", "operator " + op + " requires numeric type, got " + type_text(target_type))
         elif target_type != val_type:
-            report_error_at(value_idx, "E200", "type mismatch: expected " + get_type_name(target_type) + ", got " + get_type_name(val_type))
+            report_error_at(value_idx, "E200", "type mismatch: expected " + type_text(target_type) + ", got " + type_text(val_type))
 
 # ---------------------------------------------------------------
 # return statement
@@ -4203,7 +4235,7 @@ fn check_return_statement(node: Node, scope_id: Int):
             lambda_inferred_return = first
         elif is_error_type(first) == false and first != lambda_inferred_return:
             if types_structurally_equal(first, lambda_inferred_return) == false:
-                report_error("E200", "lambda returns disagree: " + get_type_name(lambda_inferred_return) + " vs " + get_type_name(first))
+                report_error("E200", "lambda returns disagree: " + type_text(lambda_inferred_return) + " vs " + type_text(first))
         return
     if expected < 0:
         report_error("E231", "return outside of function")
@@ -4211,7 +4243,7 @@ fn check_return_statement(node: Node, scope_id: Int):
     if node.children.len() == 0:
         # bare return
         if expected != TID_VOID:
-            report_error("E200", "return type mismatch: expected " + get_type_name(expected) + ", got Void")
+            report_error("E200", "return type mismatch: expected " + type_text(expected) + ", got Void")
         return
     note_literal_target(node.children[0], expected)
     actual := c_check_expr(node.children[0], scope_id)
@@ -4291,9 +4323,9 @@ fn check_return_value_against(expr_idx: Int, actual: Int, expected: Int, scope_i
     # `none` is not a type to widen the signature to; the fix is either an
     # optional return type or a real value.
     if is_none_type(actual):
-        report_error_with_fix_at(expr_idx, "E200", "return type mismatch: expected " + get_type_name(expected) + ", got none", "return a value, or declare the return type " + get_type_name(expected) + "?")
+        report_error_with_fix_at(expr_idx, "E200", "return type mismatch: expected " + type_text(expected) + ", got none", "return a value, or declare the return type " + type_text(expected) + "?")
         return
-    report_error_with_fix_at(expr_idx, "E200", "return type mismatch: expected " + get_type_name(expected) + ", got " + get_type_name(actual), "change the return type to " + get_type_name(actual))
+    report_error_with_fix_at(expr_idx, "E200", "return type mismatch: expected " + type_text(expected) + ", got " + type_text(actual), "change the return type to " + type_text(actual))
 
 # ---------------------------------------------------------------
 # fail statement
@@ -4314,7 +4346,7 @@ fn check_fail_statement(node: Node, scope_id: Int):
     if is_error_type(err_type):
         return
     if types_compatible(err_type, ret_info.value_type) == false:
-        report_error("E219", "fail type mismatch: expected " + get_type_name(ret_info.value_type) + ", got " + get_type_name(err_type))
+        report_error("E219", "fail type mismatch: expected " + type_text(ret_info.value_type) + ", got " + type_text(err_type))
 
 # ---------------------------------------------------------------
 # if statement
@@ -4485,7 +4517,7 @@ fn check_if_statement(node: Node, scope_id: Int):
     cond_type := c_check_expr(node.children[0], scope_id)
     if is_error_type(cond_type) == false:
         if cond_type != tid_bool:
-            report_error("E200", "condition must be Bool, got " + get_type_name(cond_type))
+            report_error("E200", "condition must be Bool, got " + type_text(cond_type))
     # check then branch
     then_node := get_node(node.children[1])
     if then_node.kind == "then":
@@ -4510,7 +4542,7 @@ fn check_if_statement(node: Node, scope_id: Int):
                 econd := c_check_expr(cn.children[0], elif_scope)
                 if is_error_type(econd) == false:
                     if econd != tid_bool:
-                        report_error("E200", "condition must be Bool, got " + get_type_name(econd))
+                        report_error("E200", "condition must be Bool, got " + type_text(econd))
             if cn.children.len() > 1:
                 ebody := get_node(cn.children[1])
                 if ebody.kind == "block":
@@ -4540,7 +4572,7 @@ fn check_while_statement(node: Node, scope_id: Int):
     cond_type := c_check_expr(node.children[0], scope_id)
     if is_error_type(cond_type) == false:
         if cond_type != tid_bool:
-            report_error("E200", "condition must be Bool, got " + get_type_name(cond_type))
+            report_error("E200", "condition must be Bool, got " + type_text(cond_type))
     loop_scope := create_loop_scope(scope_id)
     body_node := get_node(node.children[1])
     if body_node.kind == "body":
@@ -4572,7 +4604,7 @@ fn check_let_pattern(pat_idx: Int, subj_idx: Int, branch_scope: Int, outer_scope
         if info.kind == "optional":
             define_binding_at(branch_scope, pat.value, info.inner, false, pat_idx)
             return
-        report_error("E245", form + " with a bare binding needs an optional subject, got " + get_type_name(subj_type))
+        report_error("E245", form + " with a bare binding needs an optional subject, got " + type_text(subj_type))
         return
     report_error("E245", form + " supports variant patterns and optional bindings")
 
@@ -4674,7 +4706,7 @@ fn check_for_statement(node: Node, scope_id: Int):
         if is_error_type(lo_type) or is_error_type(hi_type):
             return
         if lo_type != tid_int or hi_type != tid_int:
-            report_error("E217", "range bounds must be Int, got " + get_type_name(lo_type) + ".." + get_type_name(hi_type))
+            report_error("E217", "range bounds must be Int, got " + type_text(lo_type) + ".." + type_text(hi_type))
             return
         elem_type = tid_int
     else:
@@ -4699,7 +4731,7 @@ fn check_for_statement(node: Node, scope_id: Int):
             if it_elem >= 0:
                 elem_type = it_elem
             else:
-                report_error("E217", "cannot iterate over " + get_type_name(iter_type))
+                report_error("E217", "cannot iterate over " + type_text(iter_type))
                 return
     # create loop scope
     loop_scope := create_loop_scope(scope_id)
@@ -4848,12 +4880,12 @@ fn check_expression_implementation(node_idx: Int, scope_id: Int) -> Int:
                 spec_tid := c_check_expr(cn.children[0], scope_id)
                 if is_error_type(spec_tid) == false:
                     if type_supports_stringify(spec_tid) == false:
-                        report_error("E219", "string interpolation requires a stringifiable value, got " + get_type_name(spec_tid))
+                        report_error("E219", "string interpolation requires a stringifiable value, got " + type_text(spec_tid))
             elif cn.kind != "lit":
                 expr_tid := c_check_expr(child, scope_id)
                 if is_error_type(expr_tid) == false:
                     if type_supports_stringify(expr_tid) == false:
-                        report_error("E219", "string interpolation requires a stringifiable value, got " + get_type_name(expr_tid))
+                        report_error("E219", "string interpolation requires a stringifiable value, got " + type_text(expr_tid))
         return tid_string
     if node.kind == "if_expr":
         return check_if_expression(node, scope_id)
@@ -5104,42 +5136,42 @@ fn check_binary_expression(node: Node, scope_id: Int) -> Int:
     # arithmetic operators: add, sub, mul, div, mod
     if op == "add":
         if is_numeric_type(left) == false:
-            report_error("E217", "operator + requires numeric type, got " + get_type_name(left))
+            report_error("E217", "operator + requires numeric type, got " + type_text(left))
             return TID_ERR
         if left != right:
-            report_error("E217", "operator + type mismatch: " + get_type_name(left) + " vs " + get_type_name(right))
+            report_error("E217", "operator + type mismatch: " + type_text(left) + " vs " + type_text(right))
             return TID_ERR
         return left
     if op == "sub":
         if is_numeric_type(left) == false:
-            report_error("E217", "operator - requires numeric type, got " + get_type_name(left))
+            report_error("E217", "operator - requires numeric type, got " + type_text(left))
             return TID_ERR
         if left != right:
-            report_error("E217", "operator - type mismatch: " + get_type_name(left) + " vs " + get_type_name(right))
+            report_error("E217", "operator - type mismatch: " + type_text(left) + " vs " + type_text(right))
             return TID_ERR
         return left
     if op == "mul":
         if is_numeric_type(left) == false:
-            report_error("E217", "operator * requires numeric type, got " + get_type_name(left))
+            report_error("E217", "operator * requires numeric type, got " + type_text(left))
             return TID_ERR
         if left != right:
-            report_error("E217", "operator * type mismatch: " + get_type_name(left) + " vs " + get_type_name(right))
+            report_error("E217", "operator * type mismatch: " + type_text(left) + " vs " + type_text(right))
             return TID_ERR
         return left
     if op == "div":
         if is_numeric_type(left) == false:
-            report_error("E217", "operator / requires numeric type, got " + get_type_name(left))
+            report_error("E217", "operator / requires numeric type, got " + type_text(left))
             return TID_ERR
         if left != right:
-            report_error("E217", "operator / type mismatch: " + get_type_name(left) + " vs " + get_type_name(right))
+            report_error("E217", "operator / type mismatch: " + type_text(left) + " vs " + type_text(right))
             return TID_ERR
         return left
     if op == "mod":
         if is_integer_type(left) == false:
-            report_error("E217", "operator % requires integer type, got " + get_type_name(left))
+            report_error("E217", "operator % requires integer type, got " + type_text(left))
             return TID_ERR
         if left != right:
-            report_error("E217", "operator % type mismatch: " + get_type_name(left) + " vs " + get_type_name(right))
+            report_error("E217", "operator % type mismatch: " + type_text(left) + " vs " + type_text(right))
             return TID_ERR
         return left
 
@@ -5154,12 +5186,12 @@ fn check_binary_expression(node: Node, scope_id: Int) -> Int:
             return TID_ERR
     if op == "eq":
         if left != right and optional_types_match(left, right) == false and optional_plain_comparison(left, right) == false:
-            report_error("E217", "operator == type mismatch: " + get_type_name(left) + " vs " + get_type_name(right))
+            report_error("E217", "operator == type mismatch: " + type_text(left) + " vs " + type_text(right))
             return TID_ERR
         return tid_bool
     if op == "neq":
         if left != right and optional_types_match(left, right) == false and optional_plain_comparison(left, right) == false:
-            report_error("E217", "operator != type mismatch: " + get_type_name(left) + " vs " + get_type_name(right))
+            report_error("E217", "operator != type mismatch: " + type_text(left) + " vs " + type_text(right))
             return TID_ERR
         return tid_bool
 
@@ -5167,55 +5199,55 @@ fn check_binary_expression(node: Node, scope_id: Int) -> Int:
     if op == "lt":
         if is_numeric_type(left) == false:
             if left != tid_string:
-                report_error("E217", "operator < requires numeric or string type, got " + get_type_name(left))
+                report_error("E217", "operator < requires numeric or string type, got " + type_text(left))
                 return TID_ERR
         if left != right:
-            report_error("E217", "operator < type mismatch: " + get_type_name(left) + " vs " + get_type_name(right))
+            report_error("E217", "operator < type mismatch: " + type_text(left) + " vs " + type_text(right))
             return TID_ERR
         return tid_bool
     if op == "gt":
         if is_numeric_type(left) == false:
             if left != tid_string:
-                report_error("E217", "operator > requires numeric or string type, got " + get_type_name(left))
+                report_error("E217", "operator > requires numeric or string type, got " + type_text(left))
                 return TID_ERR
         if left != right:
-            report_error("E217", "operator > type mismatch: " + get_type_name(left) + " vs " + get_type_name(right))
+            report_error("E217", "operator > type mismatch: " + type_text(left) + " vs " + type_text(right))
             return TID_ERR
         return tid_bool
     if op == "lte":
         if is_numeric_type(left) == false:
             if left != tid_string:
-                report_error("E217", "operator <= requires numeric or string type, got " + get_type_name(left))
+                report_error("E217", "operator <= requires numeric or string type, got " + type_text(left))
                 return TID_ERR
         if left != right:
-            report_error("E217", "operator <= type mismatch: " + get_type_name(left) + " vs " + get_type_name(right))
+            report_error("E217", "operator <= type mismatch: " + type_text(left) + " vs " + type_text(right))
             return TID_ERR
         return tid_bool
     if op == "gte":
         if is_numeric_type(left) == false:
             if left != tid_string:
-                report_error("E217", "operator >= requires numeric or string type, got " + get_type_name(left))
+                report_error("E217", "operator >= requires numeric or string type, got " + type_text(left))
                 return TID_ERR
         if left != right:
-            report_error("E217", "operator >= type mismatch: " + get_type_name(left) + " vs " + get_type_name(right))
+            report_error("E217", "operator >= type mismatch: " + type_text(left) + " vs " + type_text(right))
             return TID_ERR
         return tid_bool
 
     # logical: and, or
     if op == "and":
         if left != tid_bool:
-            report_error("E217", "operator 'and' requires Bool, got " + get_type_name(left))
+            report_error("E217", "operator 'and' requires Bool, got " + type_text(left))
             return TID_ERR
         if right != tid_bool:
-            report_error("E217", "operator 'and' requires Bool, got " + get_type_name(right))
+            report_error("E217", "operator 'and' requires Bool, got " + type_text(right))
             return TID_ERR
         return tid_bool
     if op == "or":
         if left != tid_bool:
-            report_error("E217", "operator 'or' requires Bool, got " + get_type_name(left))
+            report_error("E217", "operator 'or' requires Bool, got " + type_text(left))
             return TID_ERR
         if right != tid_bool:
-            report_error("E217", "operator 'or' requires Bool, got " + get_type_name(right))
+            report_error("E217", "operator 'or' requires Bool, got " + type_text(right))
             return TID_ERR
         return tid_bool
 
@@ -5282,7 +5314,7 @@ fn check_int_literal_range(at_idx: Int, text: String, tid: Int):
         return
     if checker_reported_at(at_idx, "E319"):
         return
-    message := "the integer literal " + text + " is outside the range of " + get_type_name(tid) + ", " + bounds.0 + " to " + bounds.1
+    message := "the integer literal " + text + " is outside the range of " + type_text(tid) + ", " + bounds.0 + " to " + bounds.1
     if bounds.1 == "9223372036854775807":
         report_error_with_fix_at(at_idx, "E319", message, "a whole number past 64 bits needs std.bigint")
     else:
@@ -5324,12 +5356,12 @@ fn check_unary_expression(node: Node, scope_id: Int) -> Int:
     op := node.value
     if op == "negate":
         if is_numeric_type(operand) == false:
-            report_error("E217", "unary - requires numeric type, got " + get_type_name(operand))
+            report_error("E217", "unary - requires numeric type, got " + type_text(operand))
             return TID_ERR
         return operand
     if op == "not":
         if operand != tid_bool:
-            report_error("E217", "unary 'not' requires Bool, got " + get_type_name(operand))
+            report_error("E217", "unary 'not' requires Bool, got " + type_text(operand))
             return TID_ERR
         return tid_bool
     return TID_ERR
@@ -5510,7 +5542,7 @@ fn check_config_decode_call(index_node: Node, arg_indices: List[Int], scope_id: 
         return TID_ERR
     target_info := get_type_info(target_tid)
     if target_info.kind != "struct":
-        report_error("E219", "config.decode target must be a struct, got " + get_type_name(target_tid))
+        report_error("E219", "config.decode target must be a struct, got " + type_text(target_tid))
         return TID_ERR
 
     cfg_tid := lookup_type_id("Config")
@@ -5519,23 +5551,25 @@ fn check_config_decode_call(index_node: Node, arg_indices: List[Int], scope_id: 
         return TID_ERR
     first_arg_tid := c_check_expr(arg_indices[0], scope_id)
     if is_error_type(first_arg_tid) == false and first_arg_tid != cfg_tid:
-        report_error("E219", "config.decode argument type mismatch: expected Config, got " + get_type_name(first_arg_tid))
+        report_error("E219", "config.decode argument type mismatch: expected Config, got " + type_text(first_arg_tid))
         return TID_ERR
     if prefixed:
         prefix_tid := c_check_expr(arg_indices[1], scope_id)
         string_tid := lookup_type_id("String")
         if is_error_type(prefix_tid) == false and prefix_tid != string_tid:
-            report_error("E219", "config.decode prefix type mismatch: expected String, got " + get_type_name(prefix_tid))
+            report_error("E219", "config.decode prefix type mismatch: expected String, got " + type_text(prefix_tid))
             return TID_ERR
 
     for field_name, i in target_info.fields:
         if i < target_info.field_pub.len() and not target_info.field_pub[i]:
             report_error("E219", "config.decode target field must be public: " + field_name)
             return TID_ERR
+        if not check_omitted_field_default(target_info.name, target_tid, field_name):
+            return TID_ERR
         if i < target_info.field_types.len():
             field_tid := target_info.field_types[i]
             if not json_decode_field_supported(field_tid):
-                report_error("E219", "config.decode does not support field '" + field_name + "' of type " + get_type_name(field_tid))
+                report_error("E219", "config.decode does not support field '" + field_name + "' of type " + type_text(field_tid))
                 return TID_ERR
     err_tid := lookup_type_id("ConfigError")
     if err_tid < 0:
@@ -5556,7 +5590,7 @@ fn check_json_decode_call(index_node: Node, arg_indices: List[Int], scope_id: In
         return TID_ERR
     target_info := get_type_info(target_tid)
     if target_info.kind != "struct":
-        report_error("E219", "json.decode target must be a struct, got " + get_type_name(target_tid))
+        report_error("E219", "json.decode target must be a struct, got " + type_text(target_tid))
         return TID_ERR
 
     arg_node := get_node(arg_indices[0])
@@ -5568,17 +5602,19 @@ fn check_json_decode_call(index_node: Node, arg_indices: List[Int], scope_id: In
     if text_input:
         expected_tid = lookup_type_id("String")
     if is_error_type(arg_tid) == false and arg_tid != expected_tid:
-        report_error("E219", "json.decode argument type mismatch: expected " + get_type_name(expected_tid) + ", got " + get_type_name(arg_tid))
+        report_error("E219", "json.decode argument type mismatch: expected " + type_text(expected_tid) + ", got " + type_text(arg_tid))
         return TID_ERR
 
     for field_name, i in target_info.fields:
         if i < target_info.field_pub.len() and not target_info.field_pub[i]:
             report_error("E219", "json.decode target field must be public: " + field_name)
             return TID_ERR
+        if not check_omitted_field_default(target_info.name, target_tid, field_name):
+            return TID_ERR
         if i < target_info.field_types.len():
             field_tid := target_info.field_types[i]
             if not json_decode_target_field_supported(field_tid):
-                report_error("E219", "json.decode does not support field '" + field_name + "' of type " + get_type_name(field_tid))
+                report_error("E219", "json.decode does not support field '" + field_name + "' of type " + type_text(field_tid))
                 return TID_ERR
     err_tid := lookup_type_id("JsonDecodeError")
     if err_tid < 0:
@@ -5600,7 +5636,7 @@ fn check_handle_decode_call(index_node: Node, module_name: String, arg_indices: 
         return TID_ERR
     target_info := get_type_info(target_tid)
     if target_info.kind != "struct":
-        report_error("E219", label + " target must be a struct, got " + get_type_name(target_tid))
+        report_error("E219", label + " target must be a struct, got " + type_text(target_tid))
         return TID_ERR
 
     arg_node := get_node(arg_indices[0])
@@ -5612,7 +5648,7 @@ fn check_handle_decode_call(index_node: Node, module_name: String, arg_indices: 
     if text_input:
         expected_tid = lookup_type_id("String")
     if is_error_type(arg_tid) == false and arg_tid != expected_tid:
-        report_error("E219", label + " argument type mismatch: expected " + get_type_name(expected_tid) + ", got " + get_type_name(arg_tid))
+        report_error("E219", label + " argument type mismatch: expected " + type_text(expected_tid) + ", got " + type_text(arg_tid))
         return TID_ERR
 
     for field_name, i in target_info.fields:
@@ -5622,7 +5658,7 @@ fn check_handle_decode_call(index_node: Node, module_name: String, arg_indices: 
         if i < target_info.field_types.len():
             field_tid := target_info.field_types[i]
             if not json_decode_field_supported(field_tid):
-                report_error("E219", label + " does not support field '" + field_name + "' of type " + get_type_name(field_tid))
+                report_error("E219", label + " does not support field '" + field_name + "' of type " + type_text(field_tid))
                 return TID_ERR
     err_name := handle_decode_error_type(module_name)
     err_tid := lookup_type_id(err_name)
@@ -5644,7 +5680,7 @@ fn check_config_file_decode_call(index_node: Node, arg_indices: List[Int], scope
         return TID_ERR
     target_info := get_type_info(target_tid)
     if target_info.kind != "struct":
-        report_error("E219", "config typed file decode target must be a struct, got " + get_type_name(target_tid))
+        report_error("E219", "config typed file decode target must be a struct, got " + type_text(target_tid))
         return TID_ERR
 
     arg_node := get_node(arg_indices[0])
@@ -5654,17 +5690,19 @@ fn check_config_file_decode_call(index_node: Node, arg_indices: List[Int], scope
     arg_tid := c_check_expr(arg_expr_idx, scope_id)
     expected_tid := lookup_type_id("String")
     if is_error_type(arg_tid) == false and arg_tid != expected_tid:
-        report_error("E219", "config typed file decode argument type mismatch: expected " + get_type_name(expected_tid) + ", got " + get_type_name(arg_tid))
+        report_error("E219", "config typed file decode argument type mismatch: expected " + type_text(expected_tid) + ", got " + type_text(arg_tid))
         return TID_ERR
 
     for field_name, i in target_info.fields:
         if i < target_info.field_pub.len() and not target_info.field_pub[i]:
             report_error("E219", "config typed file decode target field must be public: " + field_name)
             return TID_ERR
+        if not check_omitted_field_default(target_info.name, target_tid, field_name):
+            return TID_ERR
         if i < target_info.field_types.len():
             field_tid := target_info.field_types[i]
             if not json_decode_field_supported(field_tid):
-                report_error("E219", "config typed file decode does not support field '" + field_name + "' of type " + get_type_name(field_tid))
+                report_error("E219", "config typed file decode does not support field '" + field_name + "' of type " + type_text(field_tid))
                 return TID_ERR
     err_tid := lookup_type_id("ConfigError")
     if err_tid < 0:
@@ -5869,7 +5907,7 @@ fn check_generic_function_call_explicit(name: String, index_node: Node, arg_indi
                 if arg_types[vidx] != concrete:
                     if argument_widens_to_optional(argument_expression_index(arg_indices[vidx]), arg_types[vidx], concrete) == false:
                         if types_structurally_equal(arg_types[vidx], concrete) == false:
-                            report_error("E219", "argument type mismatch: expected " + get_type_name(concrete) + ", got " + get_type_name(arg_types[vidx]))
+                            report_error("E219", "argument type mismatch: expected " + type_text(concrete) + ", got " + type_text(arg_types[vidx]))
         vidx += 1
     return ret_type
 
@@ -6083,7 +6121,7 @@ fn check_callable_type_with_args(callee_type: Int, arg_indices: List[Int], scope
                             # a parameter typed by an interface that cannot be
                             # a value was refused at its annotation (E316)
                             if types_structurally_equal(arg_type, expected) == false and not (is_interface_type(expected) and not is_interface_value_type(expected)):
-                                report_error_at(arg_expr_idx, "E219", "argument type mismatch: expected " + get_type_name(expected) + ", got " + get_type_name(arg_type))
+                                report_error_at(arg_expr_idx, "E219", "argument type mismatch: expected " + type_text(expected) + ", got " + type_text(arg_type))
         idx += 1
     return fn_info.return_type
 
@@ -6116,7 +6154,7 @@ fn check_field_visible(at: Int, tid: Int, info: TypeInfo, fidx: Int) -> Bool:
     owner := struct_declared_module(tid)
     if owner.len() == 0 or owner == current_checker_module_path:
         return true
-    report_error_at(at, "E251", "field '" + info.fields[fidx] + "' of " + get_type_name(tid) + " is not public outside module '" + owner + "'")
+    report_error_at(at, "E251", "field '" + info.fields[fidx] + "' of " + type_text(tid) + " is not public outside module '" + owner + "'")
     return false
 
 fn check_named_struct_constructor(name: String, struct_tid: Int, info: TypeInfo, arg_indices: List[Int], scope_id: Int) -> Int:
@@ -6147,6 +6185,8 @@ fn check_named_struct_constructor(name: String, struct_tid: Int, info: TypeInfo,
             if struct_field_has_default(name, fld) == false:
                 report_error("E242", name + ": missing field '" + fld + "'")
                 ok = false
+            elif not check_omitted_field_default(name, struct_tid, fld):
+                ok = false
     if ok == false:
         return TID_ERR
     # type-check each supplied field against its declared type.
@@ -6166,7 +6206,7 @@ fn check_named_struct_constructor(name: String, struct_tid: Int, info: TypeInfo,
                 if optional_target_accepts_value(expr, arg_type, expected) == false:
                     if collection_literal_matches_target(expr, expected, scope_id) == false:
                         if types_compatible(arg_type, expected) == false:
-                            report_error_at(expr, "E219", "field '" + fld + "' type mismatch: expected " + get_type_name(expected) + ", got " + get_type_name(arg_type))
+                            report_error_at(expr, "E219", "field '" + fld + "' type mismatch: expected " + type_text(expected) + ", got " + type_text(arg_type))
         idx += 1
     return struct_tid
 
@@ -6181,6 +6221,9 @@ fn check_struct_constructor(name: String, struct_tid: Int, info: TypeInfo, arg_i
     if arg_indices.len() < min_required:
         report_error("E207", name + " expects at least " + min_required.to_string() + " fields, got " + arg_indices.len().to_string())
         return TID_ERR
+    for omitted in arg_indices.len()..info.fields.len():
+        if not check_omitted_field_default(name, struct_tid, info.fields[omitted]):
+            return TID_ERR
     # check provided field types
     mut idx := 0
     for ai in arg_indices:
@@ -6209,7 +6252,7 @@ fn check_struct_constructor(name: String, struct_tid: Int, info: TypeInfo, arg_i
                 if optional_target_accepts_value(arg_expr_idx, arg_type, expected) == false:
                     if collection_literal_matches_target(arg_expr_idx, expected, scope_id) == false:
                         if types_compatible(arg_type, expected) == false:
-                            report_error_at(arg_expr_idx, "E219", "field '" + info.fields[idx] + "' type mismatch: expected " + get_type_name(expected) + ", got " + get_type_name(arg_type))
+                            report_error_at(arg_expr_idx, "E219", "field '" + info.fields[idx] + "' type mismatch: expected " + type_text(expected) + ", got " + type_text(arg_type))
         idx += 1
     return struct_tid
 
@@ -6417,7 +6460,7 @@ fn check_assertion_equality(name: String, arg_indices: List[Int], scope_id: Int)
     if is_error_type(t1) == false:
         if is_error_type(t2) == false:
             if t1 != t2 and types_structurally_equal(t1, t2) == false:
-                report_error("E219", name + " arguments must be the same type: " + get_type_name(t1) + " vs " + get_type_name(t2))
+                report_error("E219", name + " arguments must be the same type: " + type_text(t1) + " vs " + type_text(t2))
         # the builtin spelling lowers to std.testing's generic; its one type
         # argument is the operands' type, recorded here so the emitter keys the
         # specialization by it like any other generic call.
@@ -6445,7 +6488,7 @@ fn check_list_map_builtin(arg_indices: List[Int], scope_id: Int) -> Int:
         return TID_ERR
     list_info := get_type_info(list_tid)
     if list_info.kind != "list":
-        report_error("E219", "map expects a List as the first argument, got " + get_type_name(list_tid))
+        report_error("E219", "map expects a List as the first argument, got " + type_text(list_tid))
         return TID_ERR
     fn_info := get_type_info(fn_tid)
     if fn_info.kind != "function":
@@ -6455,7 +6498,7 @@ fn check_list_map_builtin(arg_indices: List[Int], scope_id: Int) -> Int:
         report_error("E207", "map callback expects 1 parameter, got " + fn_info.param_types.len().to_string())
         return TID_ERR
     if types_structurally_equal(fn_info.param_types[0], list_info.inner) == false:
-        report_error("E219", "map callback parameter mismatch: expected " + get_type_name(list_info.inner) + ", got " + get_type_name(fn_info.param_types[0]))
+        report_error("E219", "map callback parameter mismatch: expected " + type_text(list_info.inner) + ", got " + type_text(fn_info.param_types[0]))
         return TID_ERR
     return intern_list_type(fn_info.return_type)
 
@@ -6471,7 +6514,7 @@ fn check_list_filter_builtin(arg_indices: List[Int], scope_id: Int) -> Int:
         return TID_ERR
     list_info := get_type_info(list_tid)
     if list_info.kind != "list":
-        report_error("E219", "filter expects a List as the first argument, got " + get_type_name(list_tid))
+        report_error("E219", "filter expects a List as the first argument, got " + type_text(list_tid))
         return TID_ERR
     fn_info := get_type_info(fn_tid)
     if fn_info.kind != "function":
@@ -6481,11 +6524,11 @@ fn check_list_filter_builtin(arg_indices: List[Int], scope_id: Int) -> Int:
         report_error("E207", "filter callback expects 1 parameter, got " + fn_info.param_types.len().to_string())
         return TID_ERR
     if types_structurally_equal(fn_info.param_types[0], list_info.inner) == false:
-        report_error("E219", "filter callback parameter mismatch: expected " + get_type_name(list_info.inner) + ", got " + get_type_name(fn_info.param_types[0]))
+        report_error("E219", "filter callback parameter mismatch: expected " + type_text(list_info.inner) + ", got " + type_text(fn_info.param_types[0]))
         return TID_ERR
     if fn_info.return_type != lookup_type_id("Bool"):
         if is_integer_type(fn_info.return_type) == false:
-            report_error("E219", "filter callback must return Bool or Int-like truthy value, got " + get_type_name(fn_info.return_type))
+            report_error("E219", "filter callback must return Bool or Int-like truthy value, got " + type_text(fn_info.return_type))
             return TID_ERR
     return list_tid
 
@@ -6498,7 +6541,7 @@ fn check_list_reduce_builtin(arg_indices: List[Int], scope_id: Int) -> Int:
         return TID_ERR
     list_info := get_type_info(list_tid)
     if list_info.kind != "list":
-        report_error("E219", "reduce expects a List as the first argument, got " + get_type_name(list_tid))
+        report_error("E219", "reduce expects a List as the first argument, got " + type_text(list_tid))
         return TID_ERR
     return check_reduce_arguments(list_info.inner, arg_indices[1], arg_indices[2], "third", scope_id)
 
@@ -6529,16 +6572,16 @@ fn check_reduce_arguments(elem: Int, init_arg: Int, fn_arg: Int, fn_position: St
             # reported where it failed
             init_node := get_node(init_idx)
             if init_node.children.len() == 0 and (init_node.kind == "list" or init_node.kind == "map" or init_node.kind == "set"):
-                report_error_at(init_idx, "E219", "the empty reduce accumulator cannot take the callback's accumulator type " + get_type_name(fn_info.param_types[0]))
+                report_error_at(init_idx, "E219", "the empty reduce accumulator cannot take the callback's accumulator type " + type_text(fn_info.param_types[0]))
             return TID_ERR
     if types_structurally_equal(fn_info.param_types[0], init_tid) == false:
-        report_error("E219", "reduce accumulator parameter mismatch: expected " + get_type_name(init_tid) + ", got " + get_type_name(fn_info.param_types[0]))
+        report_error("E219", "reduce accumulator parameter mismatch: expected " + type_text(init_tid) + ", got " + type_text(fn_info.param_types[0]))
         return TID_ERR
     if types_structurally_equal(fn_info.param_types[1], elem) == false:
-        report_error("E219", "reduce element parameter mismatch: expected " + get_type_name(elem) + ", got " + get_type_name(fn_info.param_types[1]))
+        report_error("E219", "reduce element parameter mismatch: expected " + type_text(elem) + ", got " + type_text(fn_info.param_types[1]))
         return TID_ERR
     if types_structurally_equal(fn_info.return_type, init_tid) == false:
-        report_error("E219", "reduce callback return mismatch: expected " + get_type_name(init_tid) + ", got " + get_type_name(fn_info.return_type))
+        report_error("E219", "reduce callback return mismatch: expected " + type_text(init_tid) + ", got " + type_text(fn_info.return_type))
         return TID_ERR
     return init_tid
 
@@ -6561,7 +6604,7 @@ fn check_list_map_method(info: TypeInfo, args: List[Int], scope_id: Int) -> Int:
         report_error("E207", "map callback expects 1 parameter, got " + fn_info.param_types.len().to_string())
         return TID_ERR
     if types_structurally_equal(fn_info.param_types[0], info.inner) == false:
-        report_error("E219", "map callback parameter mismatch: expected " + get_type_name(info.inner) + ", got " + get_type_name(fn_info.param_types[0]))
+        report_error("E219", "map callback parameter mismatch: expected " + type_text(info.inner) + ", got " + type_text(fn_info.param_types[0]))
         return TID_ERR
     return intern_list_type(fn_info.return_type)
 
@@ -6580,11 +6623,11 @@ fn check_list_filter_method(info: TypeInfo, args: List[Int], scope_id: Int) -> I
         report_error("E207", "filter callback expects 1 parameter, got " + fn_info.param_types.len().to_string())
         return TID_ERR
     if types_structurally_equal(fn_info.param_types[0], info.inner) == false:
-        report_error("E219", "filter callback parameter mismatch: expected " + get_type_name(info.inner) + ", got " + get_type_name(fn_info.param_types[0]))
+        report_error("E219", "filter callback parameter mismatch: expected " + type_text(info.inner) + ", got " + type_text(fn_info.param_types[0]))
         return TID_ERR
     if fn_info.return_type != lookup_type_id("Bool"):
         if is_integer_type(fn_info.return_type) == false:
-            report_error("E219", "filter callback must return Bool or Int-like truthy value, got " + get_type_name(fn_info.return_type))
+            report_error("E219", "filter callback must return Bool or Int-like truthy value, got " + type_text(fn_info.return_type))
             return TID_ERR
     return intern_list_type(info.inner)
 
@@ -6756,7 +6799,7 @@ fn bind_inferred_generic_type(name: String, actual_tid: Int) -> Bool:
     if generic_inference_subst.contains_key(name):
         existing := generic_inference_subst[name]
         if types_structurally_equal(existing, actual_tid) == false:
-            report_error("E219", "type parameter inference mismatch for " + name + ": " + get_type_name(existing) + " vs " + get_type_name(actual_tid))
+            report_error("E219", "type parameter inference mismatch for " + name + ": " + type_text(existing) + " vs " + type_text(actual_tid))
             return false
         return true
     generic_inference_subst.insert(name, actual_tid)
@@ -7087,7 +7130,7 @@ fn check_generic_function_call(name: String, arg_indices: List[Int], scope_id: I
                         if arg_types[vidx] != concrete:
                             if argument_widens_to_optional(argument_expression_index(arg_indices[vidx]), arg_types[vidx], concrete) == false:
                                 if types_structurally_equal(arg_types[vidx], concrete) == false:
-                                    report_error("E219", "argument type mismatch: expected " + get_type_name(concrete) + ", got " + get_type_name(arg_types[vidx]))
+                                    report_error("E219", "argument type mismatch: expected " + type_text(concrete) + ", got " + type_text(arg_types[vidx]))
         vidx += 1
     return ret_type
 
@@ -7237,7 +7280,7 @@ fn report_undefined_module_function(alias: String, name: String, arg_indices: Li
         recv_type := c_check_expr(argument_expression_index(arg_indices[0]), scope_id)
         if is_error_type(recv_type) == false:
             if method_type_map.contains_key(get_type_name(recv_type) + "." + name):
-                report_error_with_fix("E201", message, "'" + name + "' is a method on " + get_type_name(recv_type) + "; call it as receiver." + name + "(...)")
+                report_error_with_fix("E201", message, "'" + name + "' is a method on " + type_text(recv_type) + "; call it as receiver." + name + "(...)")
                 return
     report_error("E201", message)
 
@@ -7441,7 +7484,7 @@ fn check_concrete_enum_variant_args(tid: Int, info: TypeInfo, variant_name: Stri
                             if optional_target_accepts_value(pa_expr, pa_type, payload_types[pi]) == false:
                                 if result_target_accepts_value(pa_expr, pa_type, payload_types[pi]) == false:
                                     if collection_literal_matches_target(pa_expr, payload_types[pi], scope_id) == false:
-                                        report_error("E219", "argument type mismatch: expected " + get_type_name(payload_types[pi]) + ", got " + get_type_name(pa_type))
+                                        report_error("E219", "argument type mismatch: expected " + type_text(payload_types[pi]) + ", got " + type_text(pa_type))
                 pi += 1
             return tid
     return TID_ERR
@@ -7570,7 +7613,7 @@ fn check_generic_enum_variant_construction(call_idx: Int, decl_idx: Int, variant
                             # a plain Chain[Int] all over the tree.
                             if optional_target_accepts_value(arg_exprs[pi], at, payload_types[pi]) == false:
                                 if types_structurally_equal(at, payload_types[pi]) == false:
-                                    report_error("E219", "argument type mismatch: expected " + get_type_name(payload_types[pi]) + ", got " + get_type_name(at))
+                                    report_error("E219", "argument type mismatch: expected " + type_text(payload_types[pi]) + ", got " + type_text(at))
                     pi += 1
         vi += 1
     return tid
@@ -7694,7 +7737,7 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
             record_definition(checker_current_node_index(), explicit_enum_idx)
             return check_concrete_enum_variant_args(inst_tid, get_type_info(inst_tid), method_name, arg_indices, scope_id)
         if has_method_declaration(get_node(explicit_enum_idx).value + "." + method_name) == false:
-            report_error_at_name(checker_current_node_index(), "E212", get_type_name(inst_tid) + " has no variant or method '" + method_name + "'")
+            report_error_at_name(checker_current_node_index(), "E212", type_text(inst_tid) + " has no variant or method '" + method_name + "'")
             return TID_ERR
 
     mut receiver_type := c_check_expr(node.children[0], scope_id)
@@ -7723,12 +7766,12 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
                 return recv_info.inner
             check_argument_type(arg_indices[0], recv_info.inner, scope_id)
             return recv_info.inner
-        report_error_with_fix("E209", get_type_name(receiver_type) + " has no method '" + method_name + "'", "unwrap the optional first with `?`, `if let`, `match`, or `.unwrap_or(...)`")
+        report_error_with_fix("E209", type_text(receiver_type) + " has no method '" + method_name + "'", "unwrap the optional first with `?`, `if let`, `match`, or `.unwrap_or(...)`")
         return TID_ERR
     elif recv_info.kind == "result":
         if method_name == "to_string" or method_name == "unwrap_or" or method_name == "or_else":
             return check_result_method_call(method_name, recv_info, arg_indices, scope_id)
-        report_error_with_fix("E209", get_type_name(receiver_type) + " has no method '" + method_name + "'", "unwrap the result first with `!`, `catch`, `match`, or `.unwrap_or(...)`")
+        report_error_with_fix("E209", type_text(receiver_type) + " has no method '" + method_name + "'", "unwrap the result first with `!`, `catch`, `match`, or `.unwrap_or(...)`")
         return TID_ERR
 
     # E320: the destructor of a Drop type runs once, when the last reference
@@ -7737,7 +7780,7 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
     # a generic body is checked per specialization, so this covers a type
     # parameter bound to a Drop type too.
     if method_name == "drop" and type_implements_drop(dispatch_type):
-        report_error_with_fix("E320", get_type_name(dispatch_type) + ".drop() runs automatically when the last reference is released; it cannot be called directly", "let the value go out of scope, or give the type a close method that releases the resource and leaves the value safe to drop")
+        report_error_with_fix("E320", type_text(dispatch_type) + ".drop() runs automatically when the last reference is released; it cannot be called directly", "let the value go out of scope, or give the type a close method that releases the resource and leaves the value safe to drop")
         return TID_ERR
 
     # type arguments written at the call (`x.describe[Int](v)`) belong to a
@@ -7753,9 +7796,9 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
             # constant, an enum variant) and called is the one shape the
             # parser's rule reads as type arguments; name the way out.
             if recv_info.fields.contains(method_name):
-                report_error("E209", "'" + method_name + "' is a field of " + get_type_name(receiver_type) + ", not a method; to index it and call the element, bind the element first or write (" + method_name + "[...])(...)")
+                report_error("E209", "'" + method_name + "' is a field of " + type_text(receiver_type) + ", not a method; to index it and call the element, bind the element first or write (" + method_name + "[...])(...)")
                 return TID_ERR
-            report_error("E209", get_type_name(receiver_type) + " has no method '" + method_name + "' that takes type arguments")
+            report_error("E209", type_text(receiver_type) + " has no method '" + method_name + "' that takes type arguments")
             return TID_ERR
         if declaration_has_generic_params(get_node(get_method_declaration_index(generic_key))) == false:
             report_error("E221", method_name + " expects 0 type arguments, got " + written_type_args.len().to_string())
@@ -7915,7 +7958,7 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
                         if argument_widens_to_optional(arg_expr, atype, param_types[aidx]) == false:
                             if collection_literal_matches_target(arg_expr, param_types[aidx], scope_id) == false:
                                 if types_structurally_equal(atype, param_types[aidx]) == false:
-                                    report_error("E219", "argument type mismatch: expected " + get_type_name(param_types[aidx]) + ", got " + get_type_name(atype))
+                                    report_error("E219", "argument type mismatch: expected " + type_text(param_types[aidx]) + ", got " + type_text(atype))
             aidx += 1
         return ret_type
     # a fn-value field invoked like a method: `h.shut(x)` where `shut: fn(C)` is
@@ -7936,9 +7979,9 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
     if checker_reported_at_current() == false and not is_interface_type(receiver_type):
         if recv_info.kind == "enum":
             # `Local.Nope(1)` reads as a variant constructor, so name both
-            report_error_at_name(checker_current_node_index(), "E212", get_type_name(receiver_type) + " has no variant or method '" + method_name + "'")
+            report_error_at_name(checker_current_node_index(), "E212", type_text(receiver_type) + " has no variant or method '" + method_name + "'")
         else:
-            report_error("E209", get_type_name(receiver_type) + " has no method '" + method_name + "'")
+            report_error("E209", type_text(receiver_type) + " has no method '" + method_name + "'")
     return TID_ERR
 
 # the method `method_name` an interface declares, as its fn_decl index, or -1.
@@ -7957,7 +8000,7 @@ fn interface_method_declaration(iface_tid: Int, method_name: String) -> Int:
 fn check_interface_method_call(iface_tid: Int, method_name: String, arg_indices: List[Int], scope_id: Int) -> Int:
     method_idx := interface_method_declaration(iface_tid, method_name)
     if method_idx < 0:
-        report_error("E209", "interface " + get_type_name(iface_tid) + " has no method '" + method_name + "'")
+        report_error("E209", "interface " + type_text(iface_tid) + " has no method '" + method_name + "'")
         return TID_ERR
     record_definition(checker_current_node_index(), method_idx)
     method_node := get_node(method_idx)
@@ -7980,7 +8023,7 @@ fn check_interface_method_call(iface_tid: Int, method_name: String, arg_indices:
         if collection_literal_matches_target(arg_expr, param_types[i], scope_id):
             continue
         if types_structurally_equal(atype, param_types[i]) == false:
-            report_error("E219", "argument type mismatch: expected " + get_type_name(param_types[i]) + ", got " + get_type_name(atype))
+            report_error("E219", "argument type mismatch: expected " + type_text(param_types[i]) + ", got " + type_text(atype))
     return ret_type
 
 # ---------------------------------------------------------------
@@ -8122,20 +8165,20 @@ fn check_result_method_call(method: String, info: TypeInfo, args: List[Int], sco
             return TID_ERR
         handler_info := get_type_info(handler_type)
         if handler_info.kind != "function":
-            report_error("E219", "or_else expects a function, got " + get_type_name(handler_type))
+            report_error("E219", "or_else expects a function, got " + type_text(handler_type))
             return TID_ERR
         if handler_info.param_types.len() != 1:
             report_error("E219", "or_else handler must take exactly 1 argument")
             return TID_ERR
         if types_compatible(handler_info.param_types[0], info.value_type) == false:
-            report_error("E219", "or_else handler must accept " + get_type_name(info.value_type) + ", got " + get_type_name(handler_info.param_types[0]))
+            report_error("E219", "or_else handler must accept " + type_text(info.value_type) + ", got " + type_text(handler_info.param_types[0]))
             return TID_ERR
         ret_info := get_type_info(handler_info.return_type)
         if ret_info.kind != "result":
             report_error("E219", "or_else handler must return a result type")
             return TID_ERR
         if types_compatible(ret_info.inner, info.inner) == false:
-            report_error("E219", "or_else handler must return " + get_type_name(info.inner) + " on success, got " + get_type_name(ret_info.inner))
+            report_error("E219", "or_else handler must return " + type_text(info.inner) + " on success, got " + type_text(ret_info.inner))
             return TID_ERR
         return handler_info.return_type
     return TID_ERR
@@ -8240,7 +8283,7 @@ fn check_list_method_call(method: String, info: TypeInfo, args: List[Int], scope
         # join formats elements into a string; only String and Int elements are
         # supported. other element types would otherwise crash at runtime.
         if elem != tid_string and is_integer_type(elem) == false:
-            report_error("E219", "join requires a list of String or Int elements, got List[" + get_type_name(elem) + "]; map elements to String first")
+            report_error("E219", "join requires a list of String or Int elements, got List[" + type_text(elem) + "]; map elements to String first")
         return tid_string
     if method == "index_of":
         expect_one_widened_argument(method, args, elem, scope_id)
@@ -8253,7 +8296,7 @@ fn check_list_method_call(method: String, info: TypeInfo, args: List[Int], scope
         # the runtime compares raw values, so any other element would be put in
         # the order of its address in memory.
         if not is_error_type(elem) and elem != tid_string and elem != tid_bool and elem != tid_float and not is_integer_type(elem):
-            report_error("E219", "sort requires a list of String, number or Bool elements, got List[" + get_type_name(elem) + "]; use sorted_by from std.collections and say how to compare two of them")
+            report_error("E219", "sort requires a list of String, number or Bool elements, got List[" + type_text(elem) + "]; use sorted_by from std.collections and say how to compare two of them")
         return intern_list_type(elem)
     if method == "map":
         return check_list_map_method(info, args, scope_id)
@@ -8558,7 +8601,7 @@ fn check_argument_type(arg_idx: Int, expected: Int, scope_id: Int):
     if is_error_type(actual) == false:
         if actual != expected:
             if types_structurally_equal(actual, expected) == false:
-                report_error_at(expr_idx, "E219", "argument type mismatch: expected " + get_type_name(expected) + ", got " + get_type_name(actual))
+                report_error_at(expr_idx, "E219", "argument type mismatch: expected " + type_text(expected) + ", got " + type_text(actual))
 
 # the argument check for a position that takes the container's declared
 # element type: a plain value widens into an optional element there the same
@@ -8587,7 +8630,7 @@ fn check_widened_argument_type(arg_idx: Int, expected: Int, scope_id: Int):
         return
     if collection_literal_matches_target(expr_idx, expected, scope_id):
         return
-    report_error_at(expr_idx, "E219", "argument type mismatch: expected " + get_type_name(expected) + ", got " + get_type_name(actual))
+    report_error_at(expr_idx, "E219", "argument type mismatch: expected " + type_text(expected) + ", got " + type_text(actual))
 
 fn expect_one_widened_argument(method: String, args: List[Int], expected: Int, scope_id: Int):
     if args.len() != 1:
@@ -8694,7 +8737,7 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
                     return TID_ERR
                 record_definition(node_idx, explicit_enum_idx)
                 return inst_tid
-        report_error_at_name(node_idx, "E212", get_type_name(inst_tid) + " has no variant '" + field_name + "'")
+        report_error_at_name(node_idx, "E212", type_text(inst_tid) + " has no variant '" + field_name + "'")
         return TID_ERR
 
     obj_type := c_check_expr(obj_node_idx, scope_id)
@@ -8711,7 +8754,7 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
                 if fidx < obj_info.field_types.len():
                     return obj_info.field_types[fidx]
                 return TID_ERR
-        report_error("E209", get_type_name(obj_type) + " has no field '" + field_name + "'")
+        report_error("E209", type_text(obj_type) + " has no field '" + field_name + "'")
         return TID_ERR
     if obj_info.kind == "tuple":
         # parse field name as integer index
@@ -8739,7 +8782,7 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
     if obj_info.kind == "enum":
         is_enum_type_ref := ct.definition_of_contains(obj_node_idx) and get_node(ct.definition_of_get(obj_node_idx)).kind == "enum_decl"
         if not is_enum_type_ref:
-            report_error("E209", get_type_name(obj_type) + " has no field '" + field_name + "'")
+            report_error("E209", type_text(obj_type) + " has no field '" + field_name + "'")
             return TID_ERR
         for vi in 0..obj_info.variants.len():
             if obj_info.variants[vi] == field_name:
@@ -8747,9 +8790,9 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
                     report_error_at_name(node_idx, "E207", field_name + " expects " + obj_info.variant_types[vi].len().to_string() + " arguments, got 0")
                     return TID_ERR
                 return obj_type
-        report_error_at_name(node_idx, "E212", get_type_name(obj_type) + " has no variant '" + field_name + "'")
+        report_error_at_name(node_idx, "E212", type_text(obj_type) + " has no variant '" + field_name + "'")
         return TID_ERR
-    report_error("E209", get_type_name(obj_type) + " has no field '" + field_name + "'")
+    report_error("E209", type_text(obj_type) + " has no field '" + field_name + "'")
     return TID_ERR
 
 ## parse a non-negative decimal integer string, returning -1 on invalid input.
@@ -8793,7 +8836,7 @@ fn indexes_a_generic_method(node: Node, scope_id: Int) -> Bool:
             return false
     if declaration_has_generic_params(get_node(get_method_declaration_index(key))) == false:
         return false
-    report_error("E209", get_type_name(recv_type) + "." + base.value + " is a generic method: its type arguments go ahead of the call's parentheses, as in " + base.value + "[" + arg.value + "](...)")
+    report_error("E209", type_text(recv_type) + "." + base.value + " is a generic method: its type arguments go ahead of the call's parentheses, as in " + base.value + "[" + arg.value + "](...)")
     return true
 
 fn check_index_expression(node: Node, scope_id: Int) -> Int:
@@ -8822,33 +8865,33 @@ fn check_index_expression(node: Node, scope_id: Int) -> Int:
         return TID_ERR
     obj_info := get_type_info(obj_type)
     if obj_info.kind == "optional":
-        report_error_with_fix("E217", "cannot index optional type " + get_type_name(obj_type) + " directly", "unwrap the optional first with `?`, `if let`, `match`, or `.unwrap_or(...)`")
+        report_error_with_fix("E217", "cannot index optional type " + type_text(obj_type) + " directly", "unwrap the optional first with `?`, `if let`, `match`, or `.unwrap_or(...)`")
         return TID_ERR
     elif obj_info.kind == "result":
-        report_error_with_fix("E217", "cannot index result type " + get_type_name(obj_type) + " directly", "unwrap the result first with `!`, `catch`, `match`, or `.unwrap_or(...)`")
+        report_error_with_fix("E217", "cannot index result type " + type_text(obj_type) + " directly", "unwrap the result first with `!`, `catch`, `match`, or `.unwrap_or(...)`")
         return TID_ERR
     # string indexing
     if obj_type == tid_string:
         if is_integer_type(idx_type) == false:
-            report_error("E217", "string index must be integer, got " + get_type_name(idx_type))
+            report_error("E217", "string index must be integer, got " + type_text(idx_type))
             return TID_ERR
         return tid_string
     if obj_type == tid_bytes:
         if is_integer_type(idx_type) == false:
-            report_error("E217", "bytes index must be integer, got " + get_type_name(idx_type))
+            report_error("E217", "bytes index must be integer, got " + type_text(idx_type))
             return TID_ERR
         return tid_int
     if obj_info.kind == "list":
         if is_integer_type(idx_type) == false:
-            report_error("E217", "list index must be integer, got " + get_type_name(idx_type))
+            report_error("E217", "list index must be integer, got " + type_text(idx_type))
             return TID_ERR
         return obj_info.inner
     if obj_info.kind == "map":
         if idx_type != obj_info.key_type:
-            report_error("E217", "map key type mismatch: expected " + get_type_name(obj_info.key_type) + ", got " + get_type_name(idx_type))
+            report_error("E217", "map key type mismatch: expected " + type_text(obj_info.key_type) + ", got " + type_text(idx_type))
             return TID_ERR
         return obj_info.value_type
-    report_error("E217", get_type_name(obj_type) + " does not support indexing")
+    report_error("E217", type_text(obj_type) + " does not support indexing")
     return TID_ERR
 
 # ---------------------------------------------------------------
@@ -8870,6 +8913,9 @@ fn check_unwrap_expression(node: Node, scope_id: Int) -> Int:
         # otherwise the unwrap would either silently corrupt the program
         # or have to abort, which violates the no-panics rule.
         ret := get_scope_return_type(scope_id)
+        if ret == TID_LAMBDA_INFER:
+            report_error_with_fix("E238", "unwrap (?) in a closure leaves the closure, not the function around it, and this closure does not return a result", "handle `none` here with `unwrap_or` or `if let`, or loop with `for`, where `?` leaves the function")
+            return TID_ERR
         if ret < 0:
             report_error_with_fix("E238", "unwrap (?) can only be used in functions that return a result type", "wrap main or the enclosing fn return in T! and propagate, or replace ? with `match`/`unwrap_or` for an in-place default")
             return TID_ERR
@@ -8878,13 +8924,13 @@ fn check_unwrap_expression(node: Node, scope_id: Int) -> Int:
             report_error_with_fix("E238", "unwrap (?) can only be used in functions that return a result type", "wrap main or the enclosing fn return in T! and propagate, or replace ? with `match`/`unwrap_or` for an in-place default")
             return TID_ERR
         if ret_info.value_type != TID_STRING and not is_error_type(ret_info.value_type):
-            report_error_with_fix("E238", "unwrap (?) produces a String error, which cannot propagate from a function returning " + get_type_name(ret), "match the optional and `fail` with a " + get_type_name(ret_info.value_type) + ", or change the return type to " + get_type_name(ret_info.inner) + "!")
+            report_error_with_fix("E238", "unwrap (?) produces a String error, which cannot propagate from a function returning " + type_text(ret), "match the optional and `fail` with a " + type_text(ret_info.value_type) + ", or change the return type to " + type_text(ret_info.inner) + "!")
             return TID_ERR
         return info.inner
     if info.kind == "result":
-        report_error_with_fix("E224", "unwrap (?) requires an optional type, got " + get_type_name(inner), "use ! to propagate a result error")
+        report_error_with_fix("E224", "unwrap (?) requires an optional type, got " + type_text(inner), "use ! to propagate a result error")
     else:
-        report_error_with_fix("E224", "unwrap (?) requires an optional type, got " + get_type_name(inner), "wrap the producer return in T? so ? has something to unwrap")
+        report_error_with_fix("E224", "unwrap (?) requires an optional type, got " + type_text(inner), "wrap the producer return in T? so ? has something to unwrap")
     return TID_ERR
 
 # ---------------------------------------------------------------
@@ -8903,6 +8949,9 @@ fn check_try_expression(node: Node, scope_id: Int) -> Int:
             return info.inner
         # verify enclosing function also returns a result
         ret := get_scope_return_type(scope_id)
+        if ret == TID_LAMBDA_INFER:
+            report_error_with_fix("E239", "try (!) in a closure leaves the closure, not the function around it, and this closure does not return a result", "handle the failure here with `catch`, or loop with `for`, where `!` leaves the function")
+            return TID_ERR
         if ret < 0:
             report_error("E239", "try (!) can only be used in functions that return a result type")
             return TID_ERR
@@ -8911,13 +8960,13 @@ fn check_try_expression(node: Node, scope_id: Int) -> Int:
             report_error("E239", "try (!) can only be used in functions that return a result type")
             return TID_ERR
         if types_compatible(info.value_type, ret_info.value_type) == false:
-            report_error("E239", "try (!) error type mismatch: cannot propagate " + get_type_name(info.value_type) + " from function returning " + get_type_name(ret))
+            report_error("E239", "try (!) error type mismatch: cannot propagate " + type_text(info.value_type) + " from function returning " + type_text(ret))
             return TID_ERR
         return info.inner
     if info.kind == "optional":
-        report_error_with_fix("E224", "try (!) requires a result type, got " + get_type_name(inner), "use ? to unwrap an optional value")
+        report_error_with_fix("E224", "try (!) requires a result type, got " + type_text(inner), "use ? to unwrap an optional value")
     else:
-        report_error_with_fix("E224", "try (!) requires a result type, got " + get_type_name(inner), "wrap the producer return in T! so ! can propagate the error")
+        report_error_with_fix("E224", "try (!) requires a result type, got " + type_text(inner), "wrap the producer return in T! so ! can propagate the error")
     return TID_ERR
 
 fn check_catch_expression(node: Node, scope_id: Int) -> Int:
@@ -8928,7 +8977,7 @@ fn check_catch_expression(node: Node, scope_id: Int) -> Int:
         return TID_ERR
     result_info := get_type_info(result_type)
     if result_info.kind != "result":
-        report_error("E224", "catch requires a result type, got " + get_type_name(result_type))
+        report_error("E224", "catch requires a result type, got " + type_text(result_type))
         return TID_ERR
     mut fallback_type := c_check_expr(node.children[1], scope_id)
     # an empty collection literal (`f() catch []`) has no element type of its
@@ -8943,7 +8992,7 @@ fn check_catch_expression(node: Node, scope_id: Int) -> Int:
     if is_error_type(fallback_type):
         return TID_ERR
     if types_compatible(fallback_type, result_info.inner) == false and not interface_value_accepts(node.children[1], fallback_type, result_info.inner):
-        report_error("E219", "catch fallback type mismatch: expected " + get_type_name(result_info.inner) + ", got " + get_type_name(fallback_type))
+        report_error("E219", "catch fallback type mismatch: expected " + type_text(result_info.inner) + ", got " + type_text(fallback_type))
         return TID_ERR
     return result_info.inner
 
@@ -8958,7 +9007,7 @@ fn check_catch_block(node: Node, scope_id: Int) -> Int:
         return TID_ERR
     result_info := get_type_info(result_type)
     if result_info.kind != "result":
-        report_error("E224", "catch requires a result type, got " + get_type_name(result_type))
+        report_error("E224", "catch requires a result type, got " + type_text(result_type))
         return TID_ERR
 
     block_node := get_node(node.children[1])
@@ -9009,7 +9058,7 @@ fn check_select_expression(node: Node, scope_id: Int) -> Int:
                 if arm_type != result_type:
                     unified := unify_branch_types(result_type, arm_type)
                     if unified < 0:
-                        report_error("E225", "select arms have different types: " + get_type_name(result_type) + " vs " + get_type_name(arm_type))
+                        report_error("E225", "select arms have different types: " + type_text(result_type) + " vs " + type_text(arm_type))
                     else:
                         result_type = unified
     if result_type == TID_DIVERGE:
@@ -9119,7 +9168,7 @@ fn check_select_timeout_arm(arm: Node, scope_id: Int) -> Int:
     timeout_type := c_check_expr(arm.children[0], scope_id)
     if is_error_type(timeout_type) == false:
         if timeout_type != TID_INT:
-            report_error("E219", "select timeout expects Int milliseconds, got " + get_type_name(timeout_type))
+            report_error("E219", "select timeout expects Int milliseconds, got " + type_text(timeout_type))
     return check_select_arm_body(arm, 1, scope_id)
 
 fn check_select_arm_body(arm: Node, body_idx: Int, scope_id: Int) -> Int:
@@ -9172,7 +9221,7 @@ fn merge_if_expr_branch_type(result_type: Int, etype: Int) -> Int:
         return result_type
     unified := unify_branch_types(result_type, etype)
     if unified < 0:
-        report_error("E225", "if expression branches have different types: " + get_type_name(result_type) + " vs " + get_type_name(etype))
+        report_error("E225", "if expression branches have different types: " + type_text(result_type) + " vs " + type_text(etype))
         return result_type
     return unified
 
@@ -9186,7 +9235,7 @@ fn check_if_expr_tail(node: Node, start_idx: Int, init_result: Int, branch_exprs
             if cn.children.len() >= 2:
                 econd := c_check_expr(cn.children[0], scope_id)
                 if is_error_type(econd) == false and econd != TID_BOOL:
-                    report_error("E200", "condition must be Bool, got " + get_type_name(econd))
+                    report_error("E200", "condition must be Bool, got " + type_text(econd))
                 etype := check_if_expr_branch(cn.children[1], scope_id)
                 if node_kind(cn.children[1]) != "block":
                     branch_exprs.push(cn.children[1])
@@ -9221,7 +9270,7 @@ fn check_if_expression(node: Node, scope_id: Int) -> Int:
     cond := c_check_expr(node.children[0], scope_id)
     if is_error_type(cond) == false:
         if cond != TID_BOOL:
-            report_error("E200", "condition must be Bool, got " + get_type_name(cond))
+            report_error("E200", "condition must be Bool, got " + type_text(cond))
     then_type := check_if_expr_branch(node.children[1], scope_id)
     mut branch_exprs: List[Int] := []
     mut branch_types: List[Int] := []
@@ -9317,7 +9366,7 @@ fn check_match_expression(node_idx: Int, scope_id: Int) -> Int:
                     if arm_type != result_type:
                         unified := unify_branch_types(result_type, arm_type)
                         if unified < 0:
-                            report_error("E225", "match arms have different types: " + get_type_name(result_type) + " vs " + get_type_name(arm_type))
+                            report_error("E225", "match arms have different types: " + type_text(result_type) + " vs " + type_text(arm_type))
                         else:
                             result_type = unified
     if is_tail_return:
@@ -9353,7 +9402,7 @@ fn check_match_arm(arm: Node, subject_type: Int, scope_id: Int, tail_expected: I
                 guard_type := c_check_expr(guard_node.children[0], arm_scope)
                 if is_error_type(guard_type) == false:
                     if guard_type != TID_BOOL:
-                        report_error("E218", "match guard must be Bool, got " + get_type_name(guard_type))
+                        report_error("E218", "match guard must be Bool, got " + type_text(guard_type))
             body_idx = 2
     last_branch_value_expr = -1
     if body_idx >= arm.children.len():
@@ -9515,13 +9564,13 @@ fn check_pattern_match(pat_idx: Int, expected_type: Int, scope_id: Int):
         return
     if pat.kind == "pat_int":
         if is_integer_type(expected_type) == false:
-            report_error("E228", "integer pattern cannot match " + get_type_name(expected_type))
+            report_error("E228", "integer pattern cannot match " + type_text(expected_type))
             return
         check_int_literal_range(pat_idx, pat.value, expected_type)
         return
     if pat.kind == "pat_range":
         if is_integer_type(expected_type) == false:
-            report_error("E228", "range pattern cannot match " + get_type_name(expected_type))
+            report_error("E228", "range pattern cannot match " + type_text(expected_type))
             return
         for bound in pat.children:
             if node_kind(bound) == "pat_int":
@@ -9530,7 +9579,7 @@ fn check_pattern_match(pat_idx: Int, expected_type: Int, scope_id: Int):
                 bt := c_check_expr(bound, scope_id)
                 if not is_error_type(bt):
                     if not is_integer_type(bt):
-                        report_error_at(bound, "E228", "range pattern bound must be an integer, got " + get_type_name(bt))
+                        report_error_at(bound, "E228", "range pattern bound must be an integer, got " + type_text(bt))
                     else:
                         ev := eval_const_int_text(bound, 0)
                         if not ev.0:
@@ -9541,21 +9590,21 @@ fn check_pattern_match(pat_idx: Int, expected_type: Int, scope_id: Int):
         return
     if pat.kind == "pat_float":
         if expected_type != TID_FLOAT:
-            report_error("E228", "float pattern cannot match " + get_type_name(expected_type))
+            report_error("E228", "float pattern cannot match " + type_text(expected_type))
         return
     if pat.kind == "pat_string":
         if expected_type != TID_STRING:
-            report_error("E228", "string pattern cannot match " + get_type_name(expected_type))
+            report_error("E228", "string pattern cannot match " + type_text(expected_type))
         return
     if pat.kind == "pat_bool":
         if expected_type != TID_BOOL:
-            report_error("E228", "bool pattern cannot match " + get_type_name(expected_type))
+            report_error("E228", "bool pattern cannot match " + type_text(expected_type))
         return
     if pat.kind == "pat_none":
         # the emitter tests an optional's flag, which a value of any other
         # type does not have
         if expected_type >= 0 and not is_error_type(expected_type) and get_type_info(expected_type).kind != "optional":
-            report_error_at(pat_idx, "E228", "none pattern cannot match " + get_type_name(expected_type))
+            report_error_at(pat_idx, "E228", "none pattern cannot match " + type_text(expected_type))
         return
     if pat.kind == "pat_variant":
         check_variant_pattern_match(pat_idx, pat, expected_type, scope_id)
@@ -9711,7 +9760,7 @@ fn check_variant_pattern_match(pat_idx: Int, pat: Node, expected_type: Int, scop
         report_error_at(pat_idx, "E202", "unknown type: " + type_name)
         return
     if enum_tid != target_type:
-        report_error_at(pat_idx, "E228", "variant pattern type " + type_name + " does not match expected type " + get_type_name(expected_type))
+        report_error_at(pat_idx, "E228", "variant pattern type " + type_name + " does not match expected type " + type_text(expected_type))
         return
     enum_info := get_type_info(enum_tid)
     if enum_info.kind != "enum":
@@ -9742,7 +9791,7 @@ fn check_variant_pattern_match(pat_idx: Int, pat: Node, expected_type: Int, scop
 fn check_tuple_pattern_match(pat: Node, expected_type: Int, scope_id: Int):
     info := get_type_info(expected_type)
     if info.kind != "tuple":
-        report_error("E228", "tuple pattern cannot match " + get_type_name(expected_type))
+        report_error("E228", "tuple pattern cannot match " + type_text(expected_type))
         return
     if pat.children.len() != info.elements.len():
         report_error("E213", "tuple pattern has " + pat.children.len().to_string() + " elements, expected " + info.elements.len().to_string())
@@ -9821,6 +9870,13 @@ fn check_lambda_expression(node: Node, scope_id: Int) -> Int:
     mut ret_type := TID_VOID
     if body_idx >= 0:
         body_node := get_node(body_idx)
+        # the body returns from the closure, so a `!`, a `?` or a `return` in it is
+        # held against the closure's own return type. a declared one is that type,
+        # and the infer sentinel stands in for the rest. the one-line form used to
+        # borrow the enclosing function's, and `xs.map(fn(x) => f(x)!)` compiled
+        # into a closure that returned the error box as if it were the value.
+        block_expect := if declared_return >= 0: declared_return else: TID_LAMBDA_INFER
+        block_scope := create_function_scope(lambda_scope, block_expect)
         if body_node.kind == "body":
             # short-form lambda: body wraps a single expression
             if body_node.children.len() > 0:
@@ -9834,12 +9890,12 @@ fn check_lambda_expression(node: Node, scope_id: Int) -> Int:
                 else:
                     checking_tail_match_node = -1
                     checking_tail_match_return_type = -1
-                ret_type = c_check_expr(value_idx, lambda_scope)
+                ret_type = c_check_expr(value_idx, block_scope)
                 checking_tail_match_node = saved_tail_node
                 checking_tail_match_return_type = saved_tail_ret
                 if declared_return >= 0:
                     exp_info := get_type_info(declared_return)
-                    mut matched := reject_untyped_collection(value_idx, ret_type, declared_return, lambda_scope, "E200", "return ")
+                    mut matched := reject_untyped_collection(value_idx, ret_type, declared_return, block_scope, "E200", "return ")
                     val_node := get_node(value_idx)
                     # a literal body takes the declared return type, as a return
                     # statement's literal does
@@ -9858,7 +9914,7 @@ fn check_lambda_expression(node: Node, scope_id: Int) -> Int:
                             mut literal_target := declared_return
                             if exp_info.kind == "result":
                                 literal_target = exp_info.inner
-                            if collection_literal_matches_target(value_idx, literal_target, lambda_scope):
+                            if collection_literal_matches_target(value_idx, literal_target, block_scope):
                                 matched = true
                     if not matched and val_node.kind == "none_lit" and exp_info.kind == "optional":
                         matched = true
@@ -9880,14 +9936,11 @@ fn check_lambda_expression(node: Node, scope_id: Int) -> Int:
                     if not matched and interface_value_accepts(value_idx, ret_type, declared_return):
                         matched = true
                     if not matched:
-                        report_error_at(value_idx, "E200", "lambda return type mismatch: expected " + get_type_name(declared_return) + ", got " + get_type_name(ret_type))
+                        report_error_at(value_idx, "E200", "lambda return type mismatch: expected " + type_text(declared_return) + ", got " + type_text(ret_type))
                     ret_type = declared_return
         elif body_node.kind == "block":
-            # a declared return type stands in for the infer sentinel, so every
-            # return in the body is held against it by the same check a named
-            # function's returns go through.
-            block_expect := if declared_return >= 0: declared_return else: TID_LAMBDA_INFER
-            block_scope := create_function_scope(lambda_scope, block_expect)
+            # every return in the body is held against the declared type by the
+            # same check a named function's returns go through.
             saved_infer := lambda_inferred_return
             lambda_inferred_return = -1
             saved_tail_node := checking_tail_match_node
@@ -9907,7 +9960,7 @@ fn check_lambda_expression(node: Node, scope_id: Int) -> Int:
                 ret_type = lambda_inferred_return
             lambda_inferred_return = saved_infer
         else:
-            ret_type = c_check_expr(body_idx, lambda_scope)
+            ret_type = c_check_expr(body_idx, block_scope)
     finish_closure_captures(saved_lambda_scope, saved_capture_names, saved_capture_scopes, saved_rebind_names, saved_rebind_nodes)
     restore_locked_paths(saved_locked)
     checking_test_decl = saved_checking_test
@@ -10029,7 +10082,7 @@ fn check_interface_collection_literal(literal_idx: Int, target_tid: Int, scope_i
             if entry.kind == "entry" and entry.children.len() >= 2:
                 kt := c_check_expr(entry.children[0], scope_id)
                 if is_error_type(kt) == false and types_compatible(kt, info.key_type) == false:
-                    report_error_at(entry.children[0], "E223", "map key type mismatch: expected " + get_type_name(info.key_type) + ", got " + get_type_name(kt))
+                    report_error_at(entry.children[0], "E223", "map key type mismatch: expected " + type_text(info.key_type) + ", got " + type_text(kt))
                 check_interface_element(entry.children[1], info.value_type, scope_id)
         c_set_expr_type(literal_idx, target_tid)
         return target_tid
@@ -10041,7 +10094,7 @@ fn check_interface_element(value_idx: Int, iface_tid: Int, scope_id: Int):
         return
     if interface_value_accepts(value_idx, actual, iface_tid):
         return
-    report_error_at(value_idx, "E219", "element type mismatch: expected " + get_type_name(iface_tid) + ", got " + get_type_name(actual))
+    report_error_at(value_idx, "E219", "element type mismatch: expected " + type_text(iface_tid) + ", got " + type_text(actual))
 
 fn check_list_expression(node: Node, scope_id: Int) -> Int:
     tid_err := lookup_type_id("<error>")
@@ -10060,7 +10113,7 @@ fn check_list_expression(node: Node, scope_id: Int) -> Int:
             elem_type = t
         elif is_error_type(t) == false:
             if t != elem_type and types_structurally_equal(t, elem_type) == false:
-                report_error_at(child, "E223", "list elements must be the same type: expected " + get_type_name(elem_type) + ", got " + get_type_name(t))
+                report_error_at(child, "E223", "list elements must be the same type: expected " + type_text(elem_type) + ", got " + type_text(t))
     if saw_none:
         # even an all-`none` literal has a shape: a list of optionals whose
         # inner is not yet known. that is enough for a `List[T?]` annotation to
@@ -10211,7 +10264,7 @@ fn check_struct_initialization(node: Node, scope_id: Int) -> Int:
                 if optional_target_accepts_value(child, arg_type, expected) == false:
                     if collection_literal_matches_target(child, expected, scope_id) == false:
                         if types_compatible(arg_type, expected) == false:
-                            report_error_at(child, "E219", "field '" + info.fields[idx] + "' type mismatch: expected " + get_type_name(expected) + ", got " + get_type_name(arg_type))
+                            report_error_at(child, "E219", "field '" + info.fields[idx] + "' type mismatch: expected " + type_text(expected) + ", got " + type_text(arg_type))
         idx += 1
 
     return struct_tid
@@ -10302,9 +10355,9 @@ fn report_shared_handoff(expr_idx: Int, refused: String, scope_id: Int):
     mut seen: Map[Int, Bool] := {}
     path := buffer_path(tid, seen)
     if path == ".":
-        report_error_with_fix_at(expr_idx, "E248", refused + " this " + get_type_name(tid) + ", which holds a collection this scope still holds; both threads would mutate the same buffer", "hand over a copy built in the call")
+        report_error_with_fix_at(expr_idx, "E248", refused + " this " + type_text(tid) + ", which holds a collection this scope still holds; both threads would mutate the same buffer", "hand over a copy built in the call")
         return
-    report_error_with_fix_at(expr_idx, "E248", refused + " this " + get_type_name(tid) + ": its field '" + path + "' is a collection outside a `guard` block, and both threads would reach the same buffer", "move the field into a `guard` block, or hand over a copy built in the call")
+    report_error_with_fix_at(expr_idx, "E248", refused + " this " + type_text(tid) + ": its field '" + path + "' is a collection outside a `guard` block, and both threads would reach the same buffer", "move the field into a `guard` block, or hand over a copy built in the call")
 
 # true when the argument names a collection some other scope keeps a
 # handle to: a variable, a struct field, or a container element. fresh
@@ -10333,7 +10386,7 @@ fn check_await_expression(node: Node, scope_id: Int) -> Int:
     info := get_type_info(inner)
     if info.kind == "task":
         return info.inner
-    report_error("E232", "await requires a Task type, got " + get_type_name(inner))
+    report_error("E232", "await requires a Task type, got " + type_text(inner))
     return TID_ERR
 
 # ---------------------------------------------------------------

@@ -1,0 +1,76 @@
+# a container in a string shows its elements' own text, however deep they are. one
+# that held lists, structs or optionals used to show their addresses, and a UInt64
+# past Int's range showed as a negative number.
+
+struct Point:
+    x: Int
+    y: Int
+
+struct User:
+    name: String
+
+impl User:
+    fn show() -> String:
+        return "@" + self.name
+
+struct Counter:
+    hits: UInt64
+    names: List[String]
+
+struct Noisy:
+    name: String
+
+mut noisy := Noisy("nobody")
+mut crowd: List[Noisy] := []
+mut rooms: Map[String, Noisy] := {}
+
+# drops everything that could be holding the value it is showing.
+impl Noisy:
+    fn show() -> String:
+        noisy = Noisy("replaced-" + "r".repeat(20))
+        crowd = []
+        rooms = {}
+        filler := ["filler-" + "f".repeat(20), "filler-" + "g".repeat(20)]
+        return "{self.name}/{filler.len()}"
+
+fn text[T](items: List[T]) -> String:
+    return "{items}"
+
+fn make() -> List[User]:
+    return [User("ann"), User("bob")]
+
+fn main():
+    print("{[[1, 2], [], [3]]} {[["a"], ["b", "c"]]}")
+    print("{[Point(1, 2), Point(3, 4)]} {make()}")
+    some: List[Int?] := [1, none]
+    named: List[User?] := [User("ann"), none]
+    print("{some} {named}")
+    empty: List[Point] := []
+    print("{empty} {[{"b": 2, "a": 1}]} {[{3, 1, 2}]}")
+
+    lists := {"b": [1], "a": [2, 3]}
+    points := {10: Point(1, 1), 9: Point(2, 2)}
+    print("{lists} {points}")
+    deep := {"k": {"b": [User("eve")], "a": []}}
+    print("{deep}")
+    maybe: Set[Int]? := {2, 1}
+    print("{maybe} {make().get(1)}")
+
+    big := (-1).wrapping_uint64()
+    small: UInt64 := UInt64(7)
+    boxed: UInt64? := big
+    both := {big, small}
+    values := {"k": big}
+    keys := {big: "top", small: "low"}
+    print("{big} {[big, small]} {boxed} {both}")
+    print("{values} {keys} {Counter(big, ["a"])}")
+    print(text([big]) + text([Point(5, 6)]) + text([[true]]))
+
+    # a show() that lets go of what it was read from
+    for i in 0..3:
+        noisy = Noisy("alice-" + "a".repeat(20))
+        print("{noisy}")
+        crowd = [Noisy("bob-" + "b".repeat(20)), Noisy("cid-" + "c".repeat(20))]
+        print("{crowd}")
+        rooms = {"x": Noisy("dan-" + "d".repeat(20)), "y": Noisy("eve-" + "e".repeat(20))}
+        print("{rooms}")

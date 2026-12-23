@@ -129,6 +129,9 @@ nobody was listening
 `timeout` is in milliseconds. Add a `default` arm if you don't want to wait at all.
 It runs when nothing else is ready.
 
+A closed channel is always ready to receive. Its arm gets the values sent before the
+close, and `none` after that. This is how a `select` notices `ctx.done()`.
+
 ## Cancel work, or give it a deadline
 
 A `Context` from `std.concurrent` carries a cancel signal and an optional deadline.

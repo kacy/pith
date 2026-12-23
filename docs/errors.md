@@ -1323,7 +1323,7 @@ error[E276]: 'messages' is guarded, and this returns its value out of the block,
 
 `E300` to `E308` and `E310` to `E312` are lint warnings reported by `pith lint`.
 `pith lint` exits non-zero when any warning is reported, though warnings do not
-block `pith build` or `pith run`. `E309` and `E313` to `E320` are hard checker
+block `pith build` or `pith run`. `E309` and `E313` to `E321` are hard checker
 errors emitted during `pith check` / `build` / `run` / `test` (`E309` is also
 reported by `pith lint`).
 
@@ -1495,8 +1495,8 @@ by calling it or by naming it without a call:
 it. A named function may be called wherever the value goes, so it counts as
 reached where it is named. Calls the compiler inserts count as well: a `for`
 loop over an iterator calls `next()`, and an interpolated string calls `show()`
-on a struct part or on the payload of an optional or result part, as
-`r.to_string()` does on a result. The other sharing checks treat these calls
+on a struct part, on the payload of an optional or result part, or on each
+element of a container part, as `r.to_string()` does on a result. The other sharing checks treat these calls
 like written ones, so a `next()` that hands its receiver to a task is refused
 (E248). A call is resolved to its module's function, its
 import or, for a method, its receiver's type; a method on a receiver whose
@@ -1757,4 +1757,22 @@ error[E320]: Res.drop() runs automatically when the last reference is released; 
   19 |     r.drop()
            ^
   fix: let the value go out of scope, or give the type a close method that releases the resource and leaves the value safe to drop
+```
+
+### E321: a default that calls another module's function
+
+A field's default is evaluated where the struct is built. If the default calls
+a function, that name belongs to the module that declares the struct, and code
+in another module can't rely on it: the name may be missing there, or may be a
+different function. So a struct built outside its module, by its constructor or
+by a decoder such as `json.decode`, has to be given that field.
+
+Defaults that call no function are not affected. Literals, `none`, enum
+variants, struct values and builtins mean the same thing in every module.
+
+```
+error[E321]: the default of 'size' in Options calls a function, which only module 'lib' can do
+  4 |     options := lib.Options(name: "a")
+                               ^
+  fix: give 'size' a value here, or add a function to 'lib' that builds the struct
 ```

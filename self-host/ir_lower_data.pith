@@ -19,7 +19,7 @@ from ir_storage_emit import ir_element_tag_code, ir_emit_element_tag_const, ir_e
 from ir_type_infer import ir_bytes_keyed_target, ir_container_store_takes_count, ir_ctor_field_count, ir_ctor_field_inner_type_name, ir_ctor_field_name_at, ir_ctor_field_tid, ir_ctor_field_type_name, ir_empty_literal_is_typed, ir_infer_type, ir_is_sync_primitive_name, ir_is_unsigned_word, ir_list_ctor_for_elem_kind, ir_lookup_impl_method_for, ir_map_kind_store_name, ir_method_call_arg_expr, ir_method_receiver_type, ir_optional_inner_type_of_tid, ir_owned_container_store_name, ir_store_learns_kind, ir_string_lit_single_byte, ir_struct_args_have_names, ir_struct_field_is_weak, ir_tuple_dtor_name, ir_tuple_elem_code, ir_tuple_sig_has_rc, ir_value_is_already_the_optional
 from ir_analysis import ir_callee_runs_user_code, ir_later_operands_drop, ir_select_arm_returns_binding, ir_subtree_assigns_name, ir_subtree_keeps_storage, ir_subtree_mentions_ident
 from ir_rc_lifecycle import ir_attach_result_box_dtor, ir_branches_take_counts, ir_expr_is_borrowed, ir_expr_is_fresh_string_index, ir_inflight_field_value, ir_inflight_operand, ir_inflight_pop_n, ir_optional_subject_is_owned, ir_owned_operand_kind, ir_pin_arg_inflight, ir_pin_operand, ir_rc_local_kind, ir_release_fresh_result_arg, ir_release_owned_index_key, ir_release_owned_operand, ir_release_owned_optional_operand, ir_runtime_opt_producer_payload_kind, ir_string_interp_part_owned, ir_unpin_args, ir_unpin_operand
-from ir_display_emit import ir_displayable_struct_name, ir_emit_display_list, ir_emit_display_map, ir_emit_display_struct, ir_emit_optional_value_to_string, ir_emit_result_value_to_string, ir_interp_spec_align, ir_interp_spec_fill, ir_interp_spec_precision, ir_interp_spec_width
+from ir_display_emit import ir_displayable_struct_name, ir_emit_display_struct, ir_emit_stringify_value, ir_emit_optional_value_to_string, ir_emit_result_value_to_string, ir_interp_spec_align, ir_interp_spec_fill, ir_interp_spec_precision, ir_interp_spec_width
 from ir_dtors_tracers import ir_emit_attach_instance_dtor, ir_emit_attach_tuple_dtor, ir_emit_share_expr, ir_emit_share_reg, ir_emit_variant_alloc
 from ir_synth_helpers import ir_collect_select_parts, ir_emit_ok_result_tuple, ir_emit_select_offset, ir_emit_select_wait, ir_emit_some_over, ir_emit_tuple_literal_stores, ir_interface_methods, ir_interface_slot_target, ir_interface_type_id
 
@@ -251,20 +251,8 @@ fn ir_string_interp_expr_part(expr_idx: Int, hooks: IrEmitHooks) -> Int:
         # a collection or struct part dies once rendered when nothing else
         # holds it, like a call result (`"{names()}"`): before this every such
         # part leaked. a borrowed one is left alone.
-        if part_info.kind == "list":
-            text_r := ir_emit_display_list(part_r, ir_type_from_tid(part_info.inner), false)
-            ir_release_owned_operand(expr_idx, part_r, part_type)
-            return text_r
-        if part_info.kind == "map":
-            text_r := ir_emit_display_map(part_r, ir_type_from_tid(part_info.key_type), ir_type_from_tid(part_info.value_type))
-            ir_release_owned_operand(expr_idx, part_r, part_type)
-            return text_r
-        if part_info.kind == "set":
-            converted := ir_reg()
-            ir_emit_call1(converted, ir_for_iter_conversion_call(ir_bytes_keyed_type(expr_idx, "set")), "list", part_r)
-            text_r := ir_emit_display_list(converted, ir_type_from_tid(part_info.inner), true)
-            # the list a set is shown through is always fresh
-            ir_rc_release_reg(converted, "list")
+        if part_info.kind == "list" or part_info.kind == "map" or part_info.kind == "set":
+            text_r := ir_emit_stringify_value(part_r, part_tid)
             ir_release_owned_operand(expr_idx, part_r, part_type)
             return text_r
     display_name := ir_displayable_struct_name(part_type)
@@ -590,7 +578,7 @@ fn ir_emit_struct_named_init(sname: String, arg_nodes: List[Int], tid: Int, hook
             if named_field_kind.len() > 0 and named_field_kind != "tuple" and ir_expr_is_borrowed(value_node):
                 if not ir_try_claim_return_move(value_node, named_field_kind):
                     ir_rc_retain_reg(fr, named_field_kind)
-            inflight = inflight + ir_inflight_field_value(fr, named_field_kind)
+            inflight = inflight + ir_inflight_field_value(fr, named_field_kind, ir_ctor_field_inner_type_name(sname, tid, field_name) != "")
             field_regs.push(fr)
         else:
             default_idx := ir_struct_field_default_node(sname, field_name)
@@ -599,7 +587,7 @@ fn ir_emit_struct_named_init(sname: String, arg_nodes: List[Int], tid: Int, hook
                 def_field_kind := ir_rc_kind(field_type)
                 if def_field_kind.len() > 0 and def_field_kind != "tuple" and ir_expr_is_borrowed(default_idx):
                     ir_rc_retain_reg(dr, def_field_kind)
-                inflight = inflight + ir_inflight_field_value(dr, def_field_kind)
+                inflight = inflight + ir_inflight_field_value(dr, def_field_kind, ir_ctor_field_inner_type_name(sname, tid, field_name) != "")
                 field_regs.push(dr)
             else:
                 field_regs.push(ir_zero_reg())
@@ -642,7 +630,7 @@ pub fn ir_emit_struct_positional_init(sname: String, arg_nodes: List[Int], tid: 
         if pos_field_kind.len() > 0 and pos_field_kind != "tuple" and ir_expr_is_borrowed(value_idx):
             if not ir_try_claim_return_move(value_idx, pos_field_kind):
                 ir_rc_retain_reg(fr, pos_field_kind)
-        inflight = inflight + ir_inflight_field_value(fr, pos_field_kind)
+        inflight = inflight + ir_inflight_field_value(fr, pos_field_kind, ir_ctor_field_inner_type_name(sname, tid, field_name) != "")
         field_regs.push(fr)
         field_idx += 1
     total_fields := ir_ctor_field_count(sname, tid)
@@ -660,7 +648,7 @@ pub fn ir_emit_struct_positional_init(sname: String, arg_nodes: List[Int], tid: 
             def_field_kind := ir_rc_kind(ftype)
             if def_field_kind.len() > 0 and def_field_kind != "tuple" and ir_expr_is_borrowed(default_idx):
                 ir_rc_retain_reg(dr, def_field_kind)
-            inflight = inflight + ir_inflight_field_value(dr, def_field_kind)
+            inflight = inflight + ir_inflight_field_value(dr, def_field_kind, ir_ctor_field_inner_type_name(sname, tid, field_name) != "")
             field_regs.push(dr)
         else:
             field_regs.push(ir_zero_reg())
@@ -1016,12 +1004,25 @@ pub fn ir_emit_tuple_literal(node: Node, hooks: IrEmitHooks) -> Int:
     ir_emit_attach_tuple_dtor(r, elem_nodes)
     return r
 
-fn ir_emit_select_recv_probe(recv_idx: Int, hooks: IrEmitHooks) -> Int:
+# one try at a receive arm: the optional it got, and whether the channel was
+# closed before the try.
+struct IrSelectRecvProbe:
+    value_r: Int
+    closed_r: Int
+
+# a closed channel is ready: a receive from it answers at once, with `none` when it
+# is empty, and the arm has to see that or the select waits for a value that never
+# comes. the close is read before the receive. nothing is sent after a close, so
+# closed and then empty means empty for good, while the other order could miss a
+# value that arrived between the two.
+fn ir_emit_select_recv_probe(recv_idx: Int, hooks: IrEmitHooks) -> IrSelectRecvProbe:
     recv_node := get_node(recv_idx)
     if recv_node.kind != "method_call" or recv_node.children.len() == 0:
-        return ir_zero_reg()
+        return IrSelectRecvProbe(ir_zero_reg(), ir_zero_reg())
     ch_idx := recv_node.children[0]
     ch_r := hooks.emit_expr(ch_idx)
+    closed_r := ir_reg()
+    ir_emit_call1(closed_r, "pith_channel_is_closed", "bool", ch_r)
     r := ir_reg()
     ir_emit_call1(r, "pith_channel_try_recv", "tuple", ch_r)
     if not ir_expr_is_borrowed(ch_idx):
@@ -1033,7 +1034,7 @@ fn ir_emit_select_recv_probe(recv_idx: Int, hooks: IrEmitHooks) -> Int:
         if payload_kind == "tuple":
             ir_optional_tuple_dtor_needed = true
         ir_emit_optional_attach_dtor(r, payload_kind)
-    return r
+    return IrSelectRecvProbe(r, closed_r)
 
 fn ir_emit_select_send_probe(send_idx: Int, hooks: IrEmitHooks) -> Int:
     send_node := get_node(send_idx)
@@ -1116,8 +1117,10 @@ fn ir_emit_select_arm_value(expr_idx: Int, hooks: IrEmitHooks) -> Int:
 fn ir_emit_select_probe_arm(arm_idx: Int, result_temp: String, end_l: String, hooks: IrEmitHooks):
     arm_node := get_node(arm_idx)
     if arm_node.kind == "select_recv_arm" and arm_node.children.len() >= 2:
-        maybe_r := ir_emit_select_recv_probe(arm_node.children[0], hooks)
-        ready_r := ir_optional_flag_field(maybe_r)
+        probe := ir_emit_select_recv_probe(arm_node.children[0], hooks)
+        maybe_r := probe.value_r
+        ready_r := ir_reg()
+        ir_emit("or {ready_r} {ir_optional_flag_field(maybe_r)} {probe.closed_r}")
         hit_l := ir_label()
         next_l := ir_label()
         ir_emit("brif {ready_r} {hit_l} {next_l}")
@@ -1136,6 +1139,9 @@ fn ir_emit_select_probe_arm(arm_idx: Int, result_temp: String, end_l: String, ho
         ir_emit("store {result_temp} {body_r}")
         ir_emit("jmp " + end_l)
         ir_emit_label(next_l)
+        # not ready means the receive answered `none`. its count goes back here,
+        # so both ways out of the test leave the same counts behind.
+        ir_emit_call1(ir_reg(), "pith_struct_release", "void", maybe_r)
     elif arm_node.kind == "select_send_arm" and arm_node.children.len() >= 2:
         ready_r := ir_emit_select_send_probe(arm_node.children[0], hooks)
         hit_l := ir_label()

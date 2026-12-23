@@ -957,11 +957,10 @@ fn toml_parse_file_chunked(path: String, chunk_size: Int) -> Int:
 # end.
 #
 # it is deliberately narrow. the moment it meets anything it cannot represent
-# exactly — a [table] header, an array, an inline table, a dotted key, a float,
-# a repeated key, a multi-line string — it reports `ok: false` rather than skipping the field and
-# handing back a half-read document. a scanner that silently drops what it does
-# not understand is worse than no scanner, so callers that need the whole
-# grammar fall back to parse().
+# exactly (a [table] header, an array, an inline table, a dotted key, a float, a
+# repeated key, a multi-line string), it reports `ok: false` instead of
+# skipping the field and handing back a half-read document. callers that need
+# the whole grammar call parse().
 
 ## the scalar fields of a flat toml document, scanned without building nodes.
 ## `ok` is false when the document is not flat scalars end to end, in which
@@ -1102,8 +1101,8 @@ struct ScannedInt:
     value: Int
 
 # the integer filling [pos, stop) exactly, with an "_" allowed between two
-# digits. anything else — a sign with no digits, a leading zero, a decimal
-# point, a stray token — is not an integer this scanner will claim.
+# digits. anything else, such as a sign with no digits, a leading zero or a
+# decimal point, is not an integer this scanner will claim.
 fn read_int(data: Bytes, pos: Int, stop: Int) -> ScannedInt:
     mut i := pos
     mut negative := false

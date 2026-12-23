@@ -3,7 +3,7 @@
 
 use super::arith::OVERFLOW_TRAP_CODE;
 use super::instrumentation::{declare_preempt_yield_stub, define_preempt_yield_stub};
-use super::post_passes::{loop_bce, loop_hoist, select_fold, stack_slot_elim};
+use super::post_passes::{float_regs, loop_bce, loop_hoist, select_fold, stack_slot_elim};
 use super::symtab::{collect_compiled_sym, CompiledSym};
 use crate::ir_symbols::INIT_GLOBALS;
 use crate::{CodeGen, CompileError};
@@ -240,6 +240,7 @@ fn compile_one_built_function(
     select_fold::fold_pure_diamonds(&mut ctx.func);
     loop_hoist::hoist_list_headers_with_calls(&mut ctx.func, effective_hoist_calls);
     loop_bce::eliminate_counted_loop_bounds_checks(&mut ctx.func, effective_hoist_calls);
+    float_regs::keep_floats_in_registers(&mut ctx.func);
     if let (Some(yield_id), Some(stub_id)) = (preempt_yield_id, preempt_stub_id) {
         if promote_call_free_loop_safepoints_with_stub(&mut ctx.func, yield_id, stub_id) {
             used_preempt_stub.store(true, Ordering::Relaxed);
@@ -481,6 +482,7 @@ pub(super) fn define_with_inlining(
         select_fold::fold_pure_diamonds(&mut ctx.func);
         loop_hoist::hoist_list_headers_with_calls(&mut ctx.func, &effective_hoist_calls);
         loop_bce::eliminate_counted_loop_bounds_checks(&mut ctx.func, &effective_hoist_calls);
+        float_regs::keep_floats_in_registers(&mut ctx.func);
         if let Some(yield_id) = preempt_yield_id {
             promote_call_free_loop_safepoints(
                 codegen,

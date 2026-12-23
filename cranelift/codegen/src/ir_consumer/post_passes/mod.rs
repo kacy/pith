@@ -7,6 +7,7 @@
 
 pub(crate) mod float_regs;
 pub(crate) mod loop_bce;
+pub(crate) mod loop_cond;
 pub(crate) mod loop_hoist;
 pub(crate) mod select_fold;
 pub(crate) mod stack_slot_elim;

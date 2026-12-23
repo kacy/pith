@@ -3,7 +3,7 @@
 
 use super::arith::OVERFLOW_TRAP_CODE;
 use super::instrumentation::{declare_preempt_yield_stub, define_preempt_yield_stub};
-use super::post_passes::{float_regs, loop_bce, loop_hoist, select_fold, stack_slot_elim};
+use super::post_passes::{float_regs, loop_bce, loop_cond, loop_hoist, select_fold, stack_slot_elim};
 use super::symtab::{collect_compiled_sym, CompiledSym};
 use crate::ir_symbols::INIT_GLOBALS;
 use crate::{CodeGen, CompileError};
@@ -238,6 +238,9 @@ fn compile_one_built_function(
     }
     stack_slot_elim::elim_dead_stack_slots(&mut ctx.func);
     select_fold::fold_pure_diamonds(&mut ctx.func);
+    if loop_cond::merge_loop_conditions(&mut ctx.func) {
+        stack_slot_elim::merge_single_pred_jumps(&mut ctx.func);
+    }
     loop_hoist::hoist_list_headers_with_calls(&mut ctx.func, effective_hoist_calls);
     loop_bce::eliminate_counted_loop_bounds_checks(&mut ctx.func, effective_hoist_calls);
     float_regs::keep_floats_in_registers(&mut ctx.func);
@@ -480,6 +483,9 @@ pub(super) fn define_with_inlining(
         }
         stack_slot_elim::elim_dead_stack_slots(&mut ctx.func);
         select_fold::fold_pure_diamonds(&mut ctx.func);
+        if loop_cond::merge_loop_conditions(&mut ctx.func) {
+            stack_slot_elim::merge_single_pred_jumps(&mut ctx.func);
+        }
         loop_hoist::hoist_list_headers_with_calls(&mut ctx.func, &effective_hoist_calls);
         loop_bce::eliminate_counted_loop_bounds_checks(&mut ctx.func, &effective_hoist_calls);
         float_regs::keep_floats_in_registers(&mut ctx.func);

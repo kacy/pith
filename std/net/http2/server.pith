@@ -295,14 +295,13 @@ impl ServerConn:
         locked self.enc_mu:
             return self.encoder.encode(fields)
 
-    fn decode_block(block: Bytes) -> List[hpack.HeaderField]!:
+    # decode a request's header block to its end, so that the table stays in step
+    # for the requests after it. the second value is false when the block held
+    # more than a request may, and then the fields are left out.
+    fn decode_block_within(block: Bytes, max_bytes: Int) -> (List[hpack.HeaderField], Bool)!:
+        limit := if max_bytes > 0: min(max_bytes, MAX_HEADER_LIST_BYTES) else: MAX_HEADER_LIST_BYTES
         locked self.dec_mu:
-            return self.decoder.decode_bounded(block, MAX_HEADER_LIST_BYTES, MAX_HEADER_COUNT)!
-
-    fn decode_block_bounded(block: Bytes, max_bytes: Int) -> List[hpack.HeaderField]!:
-        limit := if max_bytes > 0: max_bytes else: MAX_HEADER_LIST_BYTES
-        locked self.dec_mu:
-            return self.decoder.decode_bounded(block, limit, MAX_HEADER_COUNT)!
+            return self.decoder.decode_within(block, limit, MAX_HEADER_COUNT)!
 
     fn set_encoder_table_size(size: Int):
         locked self.enc_mu:
@@ -1635,9 +1634,10 @@ fn handle_frame(server: Server, frame: frames.Frame) -> Bool!:
         block := server.conn.read_header_block(hf)!
         # decode in receive order to keep the single hpack decoder in step, even
         # for a stream we are about to refuse, while capping decoded output at
-        # the configured header limit before buffering.
-        fields := server.conn.decode_block_bounded(block, server.handlers.max_header_bytes)!
-        open_stream(server, hf, fields)!
+        # the configured header limit before buffering. one bad request must not
+        # end the connection, which a proxy fills with the requests of many users.
+        decoded := server.conn.decode_block_within(block, server.handlers.max_header_bytes)!
+        open_stream(server, hf, decoded.0, decoded.1)!
         return true
     if t == frames.FRAME_DATA:
         df := frames.parse_data(frame)!
@@ -1986,18 +1986,8 @@ fn validate_header_block(fields: List[hpack.HeaderField], is_trailer: Bool) -> B
             return false
     return true
 
-# whether a decoded header list stays within the server's size limits, so a giant
-# header block cannot exhaust memory even after hpack decompression.
-fn header_list_within_limits(fields: List[hpack.HeaderField]) -> Bool:
-    if fields.len() > MAX_HEADER_COUNT:
-        return false
-    mut total := 0
-    for field in fields:
-        total = total + field.name.len() + field.value.len()
-    return total <= MAX_HEADER_LIST_BYTES
-
-fn validate_or_reset_headers(server: Server, stream_id: Int, fields: List[hpack.HeaderField], is_trailer: Bool) -> Bool!:
-    if not header_list_within_limits(fields):
+fn validate_or_reset_headers(server: Server, stream_id: Int, fields: List[hpack.HeaderField], fits: Bool, is_trailer: Bool) -> Bool!:
+    if not fits:
         if not server.reset_checked(stream_id, frames.ERROR_ENHANCE_YOUR_CALM):
             fail RAPID_RESET_ERROR
         return false
@@ -2010,9 +2000,9 @@ fn validate_or_reset_headers(server: Server, stream_id: Int, fields: List[hpack.
 # open (or feed) a request stream from a decoded HEADERS block. a new odd stream
 # id that passes validation gets an inbox and a handler task; a duplicate id feeds
 # the existing stream (trailers). non-monotonic stream ids fail the connection
-# (RFC 9113 §5.1.1); malformed requests and over-cap streams are refused with
-# RST_STREAM.
-fn open_stream(server: Server, hf: frames.HeadersFrame, fields: List[hpack.HeaderField]) -> Bool!:
+# (RFC 9113 §5.1.1); malformed requests, requests with more header fields than
+# `fits` a request, and over-cap streams are refused with RST_STREAM.
+fn open_stream(server: Server, hf: frames.HeadersFrame, fields: List[hpack.HeaderField], fits: Bool = true) -> Bool!:
     stream_id := hf.stream_id
     if stream_id <= 0:
         fail "http2: HEADERS frame on invalid stream id"
@@ -2034,7 +2024,7 @@ fn open_stream(server: Server, hf: frames.HeadersFrame, fields: List[hpack.Heade
             if not server.reset_checked(stream_id, frames.ERROR_PROTOCOL_ERROR):
                 fail RAPID_RESET_ERROR
             return true
-        if not validate_or_reset_headers(server, stream_id, fields, true)!:
+        if not validate_or_reset_headers(server, stream_id, fields, fits, true)!:
             return true
         server.mark_half_closed_remote(stream_id)
         if let inbox = server.inbox_for(stream_id):
@@ -2053,7 +2043,7 @@ fn open_stream(server: Server, hf: frames.HeadersFrame, fields: List[hpack.Heade
     locked server.mu:
         if stream_id > server.last_stream_id:
             server.last_stream_id = stream_id
-    if not validate_or_reset_headers(server, stream_id, fields, false)!:
+    if not validate_or_reset_headers(server, stream_id, fields, fits, false)!:
         return true
     # enforce the advertised concurrency cap, and start nothing on a connection
     # that is closing.
@@ -2666,24 +2656,56 @@ test "open_stream refuses a header value carrying a CRLF injection with RST_STRE
     assert_eq(frames.parse_rst_stream(rst)!.error_code, frames.ERROR_PROTOCOL_ERROR)
     assert_eq(server.active_count(), 0)
 
-test "open_stream refuses an over-large header list with RST_STREAM":
+test "a request with too many or too large headers is refused alone":
+    base := [hpack.header_field(":method", "GET"), hpack.header_field(":path", "/"), hpack.header_field(":scheme", "http")]
+    mut many := base.copy()
+    for n in 0..MAX_HEADER_COUNT:
+        many.push(hpack.header_field("x-pad-{n}", "v"))
+    mut large := base.copy()
+    for n in 0..9:
+        large.push(hpack.header_field("x-large-{n}", "v".repeat(8000)))
+    client := server_conn_from_bytes(bytes.empty())
+    send_headers(client, 1, many, true)!
+    send_headers(client, 3, large, true)!
+    # this one refers to header fields that the ones before put in the table
+    send_headers(client, 5, base, true)!
+    server := test_server(server_conn_from_bytes(client.sent_bytes()))
+    for id in [1, 3]:
+        handle_frame(server, server.conn.read_frame()!)!
+        rst := frames.parse_rst_stream(frames.read_frame(binary.reader(server.outbound.recv()?.raw), frames.MAX_ALLOWED_FRAME_SIZE)!)!
+        assert_eq(rst.stream_id, id)
+        assert_eq(rst.error_code, frames.ERROR_ENHANCE_YOUR_CALM)
+        assert_eq(server.active_count(), 0)
+    handle_frame(server, server.conn.read_frame()!)!
+    answer := server.outbound.recv()?
+    assert_eq(answer.stream_id, 5)
+    assert_eq(find_status(answer.fields), 200)
+
+test "a header value that is not UTF-8 costs nobody the connection":
     server := test_server(server_conn_from_bytes(bytes.empty()))
-    mut fields: List[hpack.HeaderField] := [hpack.header_field(":method", "GET"), hpack.header_field(":path", "/"), hpack.header_field(":scheme", "http")]
-    # push the field count past MAX_HEADER_COUNT so the size guard trips.
-    mut n := 0
-    while n <= MAX_HEADER_COUNT:
-        fields.push(hpack.header_field("x-pad", "v"))
-        n += 1
-    assert(not header_list_within_limits(fields))
-    hf := frames.parse_headers(frames.headers_frame(1, encode_block(fields), true, true))!
-    open_stream(server, hf, fields)!
-    opt := server.outbound.try_recv()
-    assert(opt != none)
-    item := opt.unwrap_or(raw_item(bytes.empty()))
-    rst := frames.read_frame(binary.reader(item.raw), frames.MAX_ALLOWED_FRAME_SIZE)!
-    assert_eq(rst.header.frame_type, frames.FRAME_RST_STREAM)
-    assert_eq(frames.parse_rst_stream(rst)!.error_code, frames.ERROR_ENHANCE_YOUR_CALM)
-    assert_eq(server.active_count(), 0)
+    head := encode_block([hpack.header_field(":method", "GET"), hpack.header_field(":path", "/"), hpack.header_field(":scheme", "http")])
+    # a literal field "x-city: caf\xe9", then one with a name that is no name
+    city := bytes.from_string_utf8("x-city")
+    value := bytes.buffer()
+    value.write(head)!
+    value.write_byte(0)!
+    value.write_byte(city.len())!
+    value.write(city)!
+    for b in [4, 99, 97, 102, 233]:
+        value.write_byte(b)!
+    handle_frame(server, frames.headers_frame(1, value.take_bytes(), true, true))!
+    answer := server.outbound.recv()?
+    assert_eq(answer.stream_id, 1)
+    assert_eq(find_status(answer.fields), 200)
+    server.outbound.recv()
+    name := bytes.buffer()
+    name.write(head)!
+    for b in [0, 2, 120, 233, 1, 118]:
+        name.write_byte(b)!
+    handle_frame(server, frames.headers_frame(3, name.take_bytes(), true, true))!
+    rst := frames.parse_rst_stream(frames.read_frame(binary.reader(server.outbound.recv()?.raw), frames.MAX_ALLOWED_FRAME_SIZE)!)!
+    assert_eq(rst.stream_id, 3)
+    assert_eq(rst.error_code, frames.ERROR_PROTOCOL_ERROR)
 
 test "an oversized frame header is refused with FRAME_SIZE_ERROR before its payload is read":
     # a lone header declaring a 0xffffff-byte DATA payload. the reader must reject

@@ -441,6 +441,16 @@ pub(super) fn inline_runtime_call(
             let f = builder.ins().fcvt_from_sint(types::F64, args[0]);
             builder.ins().bitcast(types::I64, MemFlags::new(), f)
         }
+        ("pith_sqrt" | "sqrt", 1) => {
+            // one correctly rounded instruction, the same answer as the call
+            let f = if builder.func.dfg.value_type(args[0]) == types::F64 {
+                args[0]
+            } else {
+                builder.ins().bitcast(types::F64, MemFlags::new(), args[0])
+            };
+            let root = builder.ins().sqrt(f);
+            builder.ins().bitcast(types::I64, MemFlags::new(), root)
+        }
         ("pith_float_to_int" | "to_int", 1) => {
             let fallback = runtime_func_ref(
                 codegen,

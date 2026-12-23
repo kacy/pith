@@ -360,9 +360,20 @@ fn starts_flow(text: String) -> Bool:
         return false
     return is_open_brace(text[0]) or text[0] == "["
 
-# index just past a quoted run starting at `start`, or the end of the text when
-# the quote is never closed.
-fn skip_quoted(text: String, start: Int) -> Int:
+fn is_quote(c: String) -> Bool:
+    return c == "\"" or c == "'"
+
+fn is_blank(c: String) -> Bool:
+    return c == " " or c == "\t"
+
+# true when a blank or the end of the text is at `at`, which is what makes the
+# "-", "?" or ":" before it an indicator instead of text.
+fn blank_at(text: String, at: Int) -> Bool:
+    return at >= text.len() or is_blank(text[at])
+
+# index just past the quoted run that opens at `start`, or -1 when the quote is
+# never closed.
+fn quoted_end(text: String, start: Int) -> Int:
     quote := text[start]
     mut i := start + 1
     while i < text.len():
@@ -377,35 +388,48 @@ fn skip_quoted(text: String, start: Int) -> Int:
                 continue
             return i + 1
         i += 1
-    return text.len()
-
-# true when a quote opens in this text and never closes.
-fn has_unterminated_quote(text: String) -> Bool:
-    mut i := 0
-    while i < text.len():
-        c := text[i]
-        if c == "\"" or c == "'":
-            after := skip_quoted(text, i)
-            if after >= text.len() and (after == i + 1 or text[text.len() - 1] != c):
-                return true
-            i = after
-            continue
-        i += 1
-    return false
+    return -1
 
 # drops a trailing comment. a "#" only starts one at the beginning of the line
-# or after a space, and never inside a quoted scalar — `url: "a#b"` and
-# `tag: a#b` both keep their hash.
+# or after a blank, and never inside a quoted scalar: `url: "a # b"` and
+# `tag: a#b` both keep their hash. a quote opens a quoted scalar only where a
+# scalar can start, so the apostrophe in `don't` is text.
 fn strip_comment(text: String) -> String:
+    if text.index_of("#") < 0:
+        return text
     mut i := 0
+    # how many flow collections are open
+    mut depth := 0
+    # whether a scalar can start here
+    mut at_start := true
+    # where the last quoted scalar ended, since `"key":` needs no blank after
+    # the colon inside a flow collection
+    mut quote_closed := -1
     while i < text.len():
         c := text[i]
-        if c == "\"" or c == "'":
-            i = skip_quoted(text, i)
+        if at_start and is_quote(c):
+            i = quoted_end(text, i)
+            if i < 0:
+                return text
+            quote_closed = i
+            at_start = false
             continue
-        if c == "#":
-            if i == 0 or text[i - 1] == " " or text[i - 1] == "\t":
-                return text.substring(0, i)
+        if c == "#" and (i == 0 or is_blank(text[i - 1])):
+            return text.substring(0, i)
+        if (c == "[" or is_open_brace(c)) and (at_start or depth > 0):
+            depth += 1
+            at_start = true
+        elif (c == "]" or is_close_brace(c)) and depth > 0:
+            depth -= 1
+            at_start = false
+        elif c == "," and depth > 0:
+            at_start = true
+        elif c == ":" and (blank_at(text, i + 1) or (depth > 0 and i == quote_closed)):
+            at_start = true
+        elif (c == "-" or c == "?") and at_start and blank_at(text, i + 1):
+            at_start = true
+        elif not is_blank(c):
+            at_start = false
         i += 1
     return text
 
@@ -422,6 +446,9 @@ fn scan_lines(input: String) -> Bool:
     mut i := 0
     while i <= input.len():
         at_end := i == input.len()
+        # a line break ends a line, so nothing follows the last one
+        if at_end and start == i:
+            break
         if at_end or input[i] == "\n":
             mut end := i
             if end > start and input[end - 1] == "\r":
@@ -456,12 +483,10 @@ fn at_end() -> Bool:
 # true when the current line starts or ends a document rather than carrying
 # content of its own.
 fn at_document_boundary() -> Bool:
-    if at_end():
+    if at_end() or line_indent[line_pos] > 0:
         return false
     text := line_text[line_pos]
-    if text == "---" or text == "..." or text.starts_with("--- "):
-        return true
-    return false
+    return text == "---" or text == "..." or text.starts_with("--- ")
 
 fn skip_blank_lines():
     while line_pos < line_count() and line_text[line_pos] == "":
@@ -593,11 +618,15 @@ fn decode_single_quoted(body: String) -> String:
 # the text of a quoted scalar, with its quotes removed and escapes applied.
 fn decode_quoted(text: String) -> String:
     quote := text[0]
-    if text.len() < 2 or text[text.len() - 1] != quote or skip_quoted(text, 0) != text.len():
+    end := quoted_end(text, 0)
+    if end < 0:
         if quote == "\"":
             yaml_fail("unterminated double-quoted scalar: " + text)
         else:
             yaml_fail("unterminated single-quoted scalar: " + text)
+        return ""
+    if end < text.len():
+        yaml_fail("unexpected text after a quoted scalar: " + text.substring(end, text.len()))
         return ""
     body := text.substring(1, text.len() - 1)
     if quote == "\"":
@@ -751,6 +780,32 @@ fn parse_float_manual(text: String) -> Float:
         return 0.0 - value
     return value
 
+# the value of `.inf` or `.nan`, which are floats in the core schema.
+fn special_float(text: String) -> Float?:
+    sign := split_sign(text)
+    word := text.substring(sign.start, text.len())
+    if word == ".inf" or word == ".Inf" or word == ".INF":
+        return if sign.negative: -1.0 / 0.0 else: 1.0 / 0.0
+    if text == ".nan" or text == ".NaN" or text == ".NAN":
+        return 0.0 / 0.0
+    return none
+
+# what stops an unquoted text from being a plain scalar, or "" when nothing
+# does. yaml keeps these characters for its own syntax, so the text means
+# something else to another parser, or nothing at all.
+fn plain_start_problem(text: String) -> String:
+    c := text[0]
+    if ",[]#|>@`%".contains(c) or is_open_brace(c) or is_close_brace(c):
+        return "plain text cannot start with '" + c + "', quote it: " + text
+    if (c == "-" or c == "?" or c == ":") and blank_at(text, 1):
+        return "'" + c + "' is not a value, quote it: " + text
+    return ""
+
+fn plain_problem(text: String) -> String:
+    if text.ends_with(":") or text.contains(": ") or text.contains(":\t"):
+        return "plain text cannot hold ': ', quote it: " + text
+    return plain_start_problem(text)
+
 # a plain (unquoted) scalar, resolved against the YAML 1.2 core schema.
 #
 # `yes`/`no`/`on`/`off` are deliberately strings, not booleans. that mapping
@@ -770,6 +825,13 @@ fn plain_scalar_node(text: String) -> Int:
         return as_int
     if looks_like_float(text):
         return float_node(parse_float_manual(text))
+    if text.len() <= 5 and text.contains("."):
+        if let value = special_float(text):
+            return float_node(value)
+    problem := plain_problem(text)
+    if problem != "":
+        yaml_fail(problem)
+        return -1
     return string_node(text)
 
 # the node for one scalar written out in a value position.
@@ -816,6 +878,10 @@ fn key_text(raw: String) -> String:
         if parser_error:
             return ""
         return value
+    problem := plain_start_problem(raw)
+    if problem != "":
+        yaml_fail(problem)
+        return ""
     return raw
 
 # ===============================================================
@@ -851,21 +917,29 @@ fn too_many_entries(count: Int) -> Bool:
 # ===============================================================
 
 fn flow_skip_spaces():
-    while flow_pos < flow_input.len() and (flow_input[flow_pos] == " " or flow_input[flow_pos] == "\t"):
+    while flow_pos < flow_input.len() and is_blank(flow_input[flow_pos]):
         flow_pos += 1
 
-# the raw text of one flow scalar, stopping at a separator that belongs to the
-# enclosing collection. quotes hide separators.
-fn flow_read_scalar_text(stop_at_colon: Bool) -> String:
+fn is_flow_indicator(c: String) -> Bool:
+    return c == "," or c == "[" or c == "]" or is_open_brace(c) or is_close_brace(c)
+
+# the raw text of one flow scalar, stopping at what belongs to the enclosing
+# collection: a separator, a bracket, or the ":" after a key. that ":" has a
+# blank or a separator after it, so `http://x` holds none, except after a
+# quoted key. a quote inside plain text is part of the text.
+fn flow_read_scalar_text() -> String:
     start := flow_pos
-    while flow_pos < flow_input.len():
+    n := flow_input.len()
+    quoted := flow_pos < n and is_quote(flow_input[flow_pos])
+    if quoted:
+        flow_pos = quoted_end(flow_input, start)
+        if flow_pos < 0:
+            flow_pos = n
+    while flow_pos < n:
         c := flow_input[flow_pos]
-        if c == "\"" or c == "'":
-            flow_pos = skip_quoted(flow_input, flow_pos)
-            continue
-        if c == "," or c == "]" or is_close_brace(c):
+        if is_flow_indicator(c):
             break
-        if stop_at_colon and c == ":":
+        if c == ":" and (quoted or blank_at(flow_input, flow_pos + 1) or is_flow_indicator(flow_input[flow_pos + 1])):
             break
         flow_pos += 1
     return flow_input.substring(start, flow_pos).trim()
@@ -890,7 +964,27 @@ fn parse_flow_value_inner() -> Int:
         return parse_flow_map()
     if c == "[":
         return parse_flow_seq()
-    return scalar_node(flow_read_scalar_text(false))
+    return scalar_node(flow_read_scalar_text())
+
+# one item of a flow sequence. `key: value` is a mapping of that one pair.
+fn parse_flow_item() -> Int:
+    c := flow_input[flow_pos]
+    if is_open_brace(c) or c == "[":
+        return parse_flow_value()
+    raw := flow_read_scalar_text()
+    if flow_pos < flow_input.len() and flow_input[flow_pos] == ":":
+        key := key_text(raw)
+        if parser_error:
+            return -1
+        flow_pos += 1
+        value := parse_flow_value()
+        if parser_error:
+            return -1
+        return finish_map([key], [value])
+    if raw == "":
+        yaml_fail("a flow sequence has an empty item")
+        return -1
+    return scalar_node(raw)
 
 fn parse_flow_map() -> Int:
     flow_pos += 1
@@ -902,7 +996,7 @@ fn parse_flow_map() -> Int:
         return finish_map(keys_in, values_in)
     while flow_pos < flow_input.len() and not parser_error:
         flow_skip_spaces()
-        raw_key := flow_read_scalar_text(true)
+        raw_key := flow_read_scalar_text()
         key := key_text(raw_key)
         if parser_error:
             return -1
@@ -923,7 +1017,10 @@ fn parse_flow_map() -> Int:
             break
         if flow_input[flow_pos] == ",":
             flow_pos += 1
-            continue
+            # a comma may follow the last entry
+            flow_skip_spaces()
+            if flow_pos >= flow_input.len() or not is_close_brace(flow_input[flow_pos]):
+                continue
         if is_close_brace(flow_input[flow_pos]):
             flow_pos += 1
             return finish_map(keys_in, values_in)
@@ -940,7 +1037,7 @@ fn parse_flow_seq() -> Int:
         flow_pos += 1
         return finish_seq(items)
     while flow_pos < flow_input.len() and not parser_error:
-        value := parse_flow_value()
+        value := parse_flow_item()
         if parser_error:
             return -1
         if too_many_entries(items.len()) or over_budget():
@@ -951,7 +1048,10 @@ fn parse_flow_seq() -> Int:
             break
         if flow_input[flow_pos] == ",":
             flow_pos += 1
-            continue
+            # a comma may follow the last item
+            flow_skip_spaces()
+            if flow_pos >= flow_input.len() or flow_input[flow_pos] != "]":
+                continue
         if flow_input[flow_pos] == "]":
             flow_pos += 1
             return finish_seq(items)
@@ -1010,85 +1110,83 @@ fn parse_block_scalar(parent_indent: Int, header: String) -> Int:
             return -1
         i += 1
 
-    mut content: List[String] := []
+    # the block is read as pieces that are joined once at the end, so that a
+    # block of n lines costs O(n). between two lines of text a literal block
+    # keeps the line break. a folded one turns it into a space, or drops it
+    # when blank lines follow, but keeps it next to a line that is indented
+    # further. every blank line is a line break of its own.
+    mut parts: List[String] := []
     mut block_indent := -1
+    mut widest_blank := 0
+    mut blanks := 0
+    mut after_indented := false
+    # whether the last line of text has a line break, which the end of the
+    # input can take away
+    mut ended := false
     while line_pos < line_count():
-        raw := raw_line(line_pos)
-        if raw.trim() == "":
-            content.push("")
+        indent := line_indent[line_pos]
+        size := line_ends[line_pos] - line_starts[line_pos]
+        has_break := line_ends[line_pos] < scan_input.len()
+        # blanks past the block's indentation are text
+        if indent == size and (block_indent < 0 or size <= block_indent):
+            if block_indent < 0 and size > widest_blank:
+                widest_blank = size
+            if has_break:
+                blanks += 1
             line_pos += 1
             continue
-        indent := line_indent[line_pos]
-        if indent <= parent_indent:
+        if indent <= parent_indent or indent < block_indent:
             break
-        if block_indent < 0:
+        starts_block := block_indent < 0
+        if starts_block:
+            if widest_blank > indent:
+                yaml_fail_at("a blank line above a block scalar's text is indented further than the text", line_pos)
+                return -1
             block_indent = indent
-        if indent < block_indent:
-            break
-        content.push(raw.substring(block_indent, raw.len()))
+        line := raw_line(line_pos).substring(block_indent, size)
+        indented := is_blank(line[0])
+        if not starts_block:
+            if style == "|" or indented or after_indented:
+                parts.push("\n")
+            elif blanks == 0:
+                parts.push(" ")
+        parts.push(repeat_newlines(blanks))
+        parts.push(line)
+        blanks = 0
+        after_indented = indented
+        ended = has_break
         line_pos += 1
 
-    # trailing blank lines belong to the block, but how many survive is what
-    # the chomping indicator decides, so hold them aside while folding.
-    mut trailing := 0
-    while content.len() > 0 and content[content.len() - 1] == "":
-        content.pop()
-        trailing += 1
-
-    # collect the folded pieces and join once. appending to `body` directly
-    # recopied the whole accumulated block on every line, which made a block
-    # scalar of n lines cost O(n²) — the same trap decode_double_quoted and
-    # repeat_newlines already avoid. each piece carries its own separator.
-    mut parts: List[String] := []
-    for j in 0..content.len():
-        line := content[j]
-        if j == 0:
-            parts.push(line)
-        elif style == "|":
-            parts.push("\n")
-            parts.push(line)
-        elif line == "":
-            # a blank line inside a folded block is a real line break
-            parts.push("\n")
-        elif content[j - 1] == "":
-            parts.push(line)
-        else:
-            parts.push(" ")
-            parts.push(line)
-    body := parts.join("")
-
-    if content.len() == 0:
-        if chomp == "keep":
-            return string_node(repeat_newlines(trailing))
-        return string_node("")
-    if chomp == "strip":
-        return string_node(body)
+    # the chomping indicator decides which line breaks at the end survive: the
+    # one after the last line of text, and those of the blank lines below it
+    if ended and chomp != "strip":
+        parts.push("\n")
     if chomp == "keep":
-        return string_node(body + repeat_newlines(trailing + 1))
-    return string_node(body + "\n")
+        parts.push(repeat_newlines(blanks))
+    return string_node(parts.join(""))
 
 # ===============================================================
 # Block structure
 # ===============================================================
 
-# the index of the ":" that separates a mapping key from its value, or -1.
-# quotes and flow brackets hide a colon, so `a: {b: 1}` separates at index 1
-# and `{b: 1}` separates nowhere.
+# the index of the ":" that separates a mapping key from its value, or -1. a
+# colon counts only with a blank or the end of the line after it, so `12:30`
+# and `http://x` hold none. a quoted key ends at its closing quote, and a flow
+# collection is not a key, so `{b: 1}` separates nowhere.
 fn find_key_colon(text: String) -> Int:
+    if text.len() == 0 or starts_flow(text):
+        return -1
     mut i := 0
-    mut depth := 0
+    if is_quote(text[0]):
+        i = quoted_end(text, 0)
+        while i >= 0 and i < text.len() and is_blank(text[i]):
+            i += 1
+        if i < 0 or i >= text.len() or text[i] != ":" or not blank_at(text, i + 1):
+            return -1
+        return i
     while i < text.len():
-        c := text[i]
-        if c == "\"" or c == "'":
-            i = skip_quoted(text, i)
-            continue
-        if c == "[" or is_open_brace(c):
-            depth += 1
-        elif c == "]" or is_close_brace(c):
-            depth -= 1
-        elif c == ":" and depth == 0:
-            if i + 1 >= text.len() or text[i + 1] == " ":
-                return i
+        if text[i] == ":" and blank_at(text, i + 1):
+            return i
         i += 1
     return -1
 
@@ -1192,7 +1290,7 @@ fn parse_map(indent: Int) -> Int:
             break
         colon := find_key_colon(text)
         if colon < 0:
-            if has_unterminated_quote(text):
+            if is_quote(text[0]) and quoted_end(text, 0) < 0:
                 yaml_fail_at("unterminated quoted scalar", line_pos)
             else:
                 yaml_fail_at("expected 'key: value'", line_pos)
@@ -1276,15 +1374,14 @@ fn parse_documents() -> List[Int]:
         if over_budget() or too_many_entries(roots.len()):
             break
         text := line_text[line_pos]
-        if text == "...":
+        if at_document_boundary():
+            if text.starts_with("--- "):
+                yaml_fail_at("content on the same line as a '---' marker is not supported", line_pos)
+                break
             line_pos += 1
-            need_separator = false
-            continue
-        if text.starts_with("--- "):
-            yaml_fail_at("content on the same line as a '---' marker is not supported", line_pos)
-            break
-        if text == "---":
-            line_pos += 1
+            if text == "...":
+                need_separator = false
+                continue
             roots.push(parse_document_body())
             need_separator = true
             if over_budget():
@@ -1468,7 +1565,7 @@ fn plain_scalar_is_non_string(text: String) -> Bool:
         return true
     if text == "True" or text == "TRUE" or text == "False" or text == "FALSE":
         return true
-    if looks_like_float(text):
+    if looks_like_float(text) or special_float(text) != none:
         return true
     # hex (0x...) or octal (0o...) integer literals belong to parse()
     sign := split_sign(text)
@@ -1537,9 +1634,11 @@ pub fn scan_scalars(input: String) -> YamlScalars:
         mut stop := line_end
         if stop > pos and data[stop - 1] == 13:
             stop -= 1
+        colon := pos
         pos = scan_skip_blanks(data, pos + 1)
-        # `key:` with nothing after it opens a nested block
-        if pos >= stop:
+        # `key:` with nothing after it opens a nested block, and `key:value`
+        # is one plain scalar
+        if pos >= stop or pos == colon + 1:
             return empty_yaml_scalars(false)
 
         v := data[pos]
@@ -1586,7 +1685,7 @@ pub fn scan_scalars(input: String) -> YamlScalars:
                 while last > pos and (data[last - 1] == 32 or data[last - 1] == 9):
                     last -= 1
                 text := data.slice(pos, last).to_string_utf8() catch ""
-                if text.len() == 0 or plain_scalar_is_non_string(text):
+                if text.len() == 0 or plain_scalar_is_non_string(text) or plain_problem(text) != "":
                     return empty_yaml_scalars(false)
                 set_scanned_string(out, key, text)
         pos = line_end + 1
@@ -2095,3 +2194,78 @@ test "yaml rejects unseparated trailing documents, bogus floats, and respects no
     for i in 0..70000:
         markers.push("---\n")
     assert(parse_all(markers.join("")) < 0)
+
+test "yaml quotes and hashes inside plain text are text":
+    root := parse("note: don't panic # a comment\nsize: 5\" # inches\nkey's: it's\nurl: http://x#y\nx[0]: a, b\n")
+    assert_eq(get_string(root, "note"), "don't panic")
+    assert_eq(get_string(root, "size"), "5\"")
+    assert_eq(get_string(root, "key's"), "it's")
+    assert_eq(get_string(root, "url"), "http://x#y")
+    assert_eq(get_string(root, "x[0]"), "a, b")
+    # a quote where a scalar starts still hides the hash, in a list too
+    quoted := parse("a: 'b # c' # d\n'k # l': 1\ns:\n- 'it''s # e' # f\nf: ['x # y', don't] # z\n")
+    assert_eq(get_string(quoted, "a"), "b # c")
+    assert_eq(get_int(quoted, "k # l"), 1)
+    assert_eq(scalar_string(array_get(get_array(quoted, "s"), 0)), "it's # e")
+    assert_eq(scalar_string(array_get(get_array(quoted, "f"), 0)), "x # y")
+    assert_eq(scalar_string(array_get(get_array(quoted, "f"), 1)), "don't")
+
+test "yaml block scalars keep the line breaks yaml keeps":
+    # a line indented further keeps the breaks around it
+    assert_eq(get_string(parse("run: >\n  if x\n    then y\n  fi\n"), "run"), "if x\n  then y\nfi\n")
+    assert_eq(get_string(parse("run: >\n  a\n  b\n\n    c\n\n  d\n"), "run"), "a b\n\n  c\n\nd\n")
+    # blank lines above the text are part of it
+    assert_eq(get_string(parse("run: >\n\n  a\n"), "run"), "\na\n")
+    assert_eq(get_string(parse("run: |\n\n  a\n"), "run"), "\na\n")
+    # keep takes one break for each line there is, and no more
+    assert_eq(get_string(parse("run: |+\n  a\n"), "run"), "a\n")
+    assert_eq(get_string(parse("run: |+\n  a\n\nb: 1\n"), "run"), "a\n\n")
+    assert_eq(get_string(parse("run: |+\n\nb: 1\n"), "run"), "\n")
+    # the last line of the input has no break to keep
+    assert_eq(get_string(parse("run: |\n  a"), "run"), "a")
+    # blanks past the indentation are text
+    assert_eq(get_string(parse("run: |\n  a\n    \n  b\n"), "run"), "a\n  \nb\n")
+    assert(parse("run: |\n    \n  a\n") < 0)
+
+test "yaml flow collections split where yaml splits them":
+    root := parse("s: [a: 1, 'b': two, c]\nm: \{b: it's, c: 1, \"d\":2, u: http://x}\nt: [1, 2, ]\nn: \{a: , b: 1, }\n")
+    items := get_array(root, "s")
+    assert_eq(array_len(items), 3)
+    assert_eq(get_int(array_get(items, 0), "a"), 1)
+    assert_eq(get_string(array_get(items, 1), "b"), "two")
+    assert_eq(scalar_string(array_get(items, 2)), "c")
+    entries := get_map(root, "m")
+    assert_eq(get_string(entries, "b"), "it's")
+    assert_eq(get_int(entries, "c"), 1)
+    assert_eq(get_int(entries, "d"), 2)
+    assert_eq(get_string(entries, "u"), "http://x")
+    # a comma at the end adds nothing
+    assert_eq(array_len(get_array(root, "t")), 2)
+    assert_eq(keys(get_map(root, "n")).join(","), "a,b")
+    assert(is_null(get_value(get_map(root, "n"), "a")))
+    for text in ["[a,,b]", "[,a]", "[a[0]]", "\{a:1}", "\{a: b: c}", "[a b: c: d]"]:
+        assert(parse("v: " + text) < 0)
+
+test "yaml refuses plain text that yaml gives another meaning":
+    for text in ["a: b", "a:", "- a", "-", "? a", "@a", "`a`", "%a", "]", ",a", "a:\tb"]:
+        assert(parse("v: " + text) < 0)
+        assert(last_error().contains("quote it"))
+        assert(not scan_scalars("v: " + text).ok)
+        assert_eq(get_string(parse("v: '" + text + "'"), "v"), text)
+    # `v:1` is one scalar and not a mapping
+    assert(not scan_scalars("v:1\n").ok)
+    assert(parse("v:1\nw: 2\n") < 0)
+    assert(parse("v: 'a''") < 0)
+    assert(parse("v: 'a' b") < 0)
+    # an indented marker does not end the document
+    assert(parse("a:\n  b: 1\n  ---\nc: 2\n") < 0)
+    # a blank after the colon can be a tab
+    assert_eq(get_string(parse("a:\tb\n"), "a"), "b")
+
+test "yaml reads the infinities and nan as floats":
+    root := parse("a: .inf\nb: -.INF\nc: .nan\nd: .info\n")
+    assert(get_float(root, "a") > 1.0e308)
+    assert(get_float(root, "b") < -1.0e308)
+    assert_eq(type_of(get_value(root, "c")), "float")
+    assert_eq(get_string(root, "d"), ".info")
+    assert(not scan_scalars("a: .inf\n").ok)

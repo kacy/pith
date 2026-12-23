@@ -253,12 +253,20 @@ pub(super) fn finish_nonblocking_connect(
 /// wedge a non-green thread inside a blocking `accept(2)` outside
 /// `NonGreenWaitGuard`. Accepted client sockets are non-blocking under the
 /// green backend and blocking under `PITH_GREEN=0`.
+///
+/// a failure means the listener itself is gone. running out of descriptors or
+/// memory is not that: it passes when a connection closes, so this waits and
+/// tries again, with the client in the kernel's queue meanwhile. reporting it
+/// made every accept loop choose between spinning and giving up, and the
+/// servers gave up after about 13 seconds, which one client holding
+/// connections open could arrange.
 pub(super) fn accept_socket(server: i64, set_nodelay: bool) -> i64 {
     let Some(listener) = socket(server) else {
         return 0;
     };
     let server_fd = listener.fd();
     let client_nonblocking = is_green();
+    let mut wait_ms = ACCEPT_RETRY_MIN_MS;
     loop {
         if !listener.is_active() {
             return 0;
@@ -277,11 +285,36 @@ pub(super) fn accept_socket(server: i64, set_nodelay: bool) -> i64 {
             }
             continue;
         }
-        if err == libc::EINTR {
-            continue;
+        match err {
+            // the last two are one connection that failed before it was accepted.
+            libc::EINTR | libc::ECONNABORTED | libc::EPROTO => {}
+            libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM => {
+                report_accept_pressure(err);
+                crate::platform::pith_sleep(wait_ms);
+                wait_ms = (wait_ms * 2).min(ACCEPT_RETRY_MAX_MS);
+            }
+            _ => return 0,
         }
-        return 0;
     }
+}
+
+/// how long an accept that found no descriptor or memory left waits before it
+/// tries again, doubling from the first to the second.
+const ACCEPT_RETRY_MIN_MS: i64 = 5;
+const ACCEPT_RETRY_MAX_MS: i64 = 200;
+
+/// say on stderr that connections are waiting for a descriptor, at most every
+/// 10 seconds. the server is up and answers no one new, which is hard to work
+/// out from outside.
+fn report_accept_pressure(err: i32) {
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let mut last = crate::sync::lock(&LAST);
+    if last.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(10)) {
+        return;
+    }
+    *last = Some(std::time::Instant::now());
+    let reason = std::io::Error::from_raw_os_error(err);
+    eprintln!("pith: new connections are waiting: {reason}");
 }
 /// TCP close: retire the handle and close its descriptor.
 ///

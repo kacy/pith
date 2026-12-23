@@ -256,6 +256,23 @@ pub unsafe extern "C" fn pith_fs_mkdir_new(path: *const i8, mode: i64) -> i64 {
     unsafe { with_cstr_str(path, |p| fs_mkdir_new_at(p, mode)) }.unwrap_or(libc::EINVAL as i64)
 }
 
+/// The absolute path `path` leads to, with every symlink and `..` resolved. It
+/// fails when any part of the path does not exist.
+#[no_mangle]
+pub unsafe extern "C" fn pith_fs_real_path(path: *const i8) -> ResultPair {
+    // SAFETY: Caller guarantees `path` is null or a valid null-terminated C string.
+    unsafe {
+        path_result("fs_real_path", path, |path| {
+            let owned = path.to_owned();
+            let resolved = blocking::run(&POOL, move || Outcome::from(std::fs::canonicalize(owned))).0?;
+            match resolved.to_str() {
+                Some(text) => Ok(crate::pith_strdup_string(text) as i64),
+                None => Err("the resolved path is not valid UTF-8".to_string()),
+            }
+        })
+    }
+}
+
 /// Read a whole file as UTF-8 text.
 #[no_mangle]
 pub unsafe extern "C" fn pith_read_file(path: *const i8) -> ResultPair {

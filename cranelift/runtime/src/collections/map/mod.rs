@@ -5,7 +5,7 @@
 //! an owned one.
 
 pub use crate::collections::key::{KeyFlavor as KeyType, KeyRef, OwnedKey as MapKey};
-use crate::collections::key::flavor_mismatch_exit;
+use crate::collections::key::{flavor_mismatch_exit, SeededState};
 use crate::collections::list::{element_tag_from_code, ListTypeTag};
 use crate::handle_registry;
 use hashbrown::hash_map::EntryRef;
@@ -97,9 +97,9 @@ pub struct MapImpl {
     /// Shared-handle refcount (see ListImpl.rc)
     pub(super) rc: std::sync::atomic::AtomicU32,
     /// The actual hash map storing key -> value mappings
-    pub(super) data: HashMap<MapKey, MapVal>,
+    pub(super) data: HashMap<MapKey, MapVal, SeededState>,
     /// Specialized storage for int-key maps with 8-byte scalar values
-    pub(super) int_values8: Option<HashMap<i64, i64>>,
+    pub(super) int_values8: Option<HashMap<i64, i64, SeededState>>,
     /// Type tag for keys (0=int, 1=string, 2=bytes)
     pub(super) key_type: KeyType,
     /// Size of values in bytes
@@ -119,14 +119,14 @@ impl MapImpl {
     pub(super) fn new(key_type: KeyType, val_size: usize, val_tag: ListTypeTag) -> Self {
         crate::alloc_sites::record("map");
         let int_values8 = if matches!(key_type, KeyType::Int) && val_size == 8 {
-            Some(HashMap::new())
+            Some(HashMap::default())
         } else {
             None
         };
         MapImpl {
             magic: MAP_MAGIC,
             rc: std::sync::atomic::AtomicU32::new(1),
-            data: HashMap::new(),
+            data: HashMap::default(),
             int_values8,
             key_type,
             val_size,
@@ -245,7 +245,7 @@ impl MapImpl {
         if self.key_type == KeyType::String && wanted == KeyType::Int && self.len() == 0 {
             self.key_type = KeyType::Int;
             if self.val_size == 8 && self.int_values8.is_none() {
-                self.int_values8 = Some(HashMap::new());
+                self.int_values8 = Some(HashMap::default());
             }
             return;
         }

@@ -49,6 +49,32 @@ pub(crate) fn apply_pith_home(command: &mut Command) {
     }
 }
 
+/// The hash seed the compiler runs with unless `PITH_HASH_SEED` is set.
+///
+/// A program's maps are keyed at random, so their order changes from run to run.
+/// The compiler is a pith program too, and it must build the same source the
+/// same way every time.
+const COMPILER_HASH_SEED: &str = "compiler";
+
+/// The environment for running the compiler itself: `PITH_HOME`, and a fixed
+/// hash seed.
+pub(crate) fn apply_compiler_env(command: &mut Command) {
+    apply_pith_home(command);
+    if env::var_os("PITH_HASH_SEED").is_none() {
+        command.env("PITH_HASH_SEED", COMPILER_HASH_SEED);
+    }
+}
+
+/// The environment for running a program that was just built: `PITH_HOME`, and
+/// not the compiler's hash seed, which this process has when the self-hosted
+/// front end started it.
+pub(crate) fn apply_program_env(command: &mut Command) {
+    apply_pith_home(command);
+    if env::var("PITH_HASH_SEED").as_deref() == Ok(COMPILER_HASH_SEED) {
+        command.env_remove("PITH_HASH_SEED");
+    }
+}
+
 /// The trusted self-host directories that may hold the ir driver, the
 /// self-hosted compiler and the seed: only the checkout this binary was built
 /// in (never untrusted CWD `./self-host` or `../self-host`). Callers that need
@@ -111,7 +137,7 @@ pub(crate) fn run_frontend_capture(subcommand: &str, path: &str) -> Result<Strin
     let safe_path = safe_arg_path(path);
 
     let mut cmd = Command::new(&compiler);
-    apply_pith_home(&mut cmd);
+    apply_compiler_env(&mut cmd);
     let output = cmd
         .args([subcommand, safe_path.as_str()])
         .output()

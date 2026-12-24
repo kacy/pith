@@ -1533,12 +1533,12 @@ fn try_version_loop(
     let hi_term = if hi_block == entry {
         guard_term
     } else {
-        func.layout.last_inst(hi_block).unwrap()
+        func.layout.last_inst(hi_block).unwrap_or(guard_term)
     };
     let lo_term = if lo_block == entry {
         guard_term
     } else {
-        func.layout.last_inst(lo_block).unwrap()
+        func.layout.last_inst(lo_block).unwrap_or(guard_term)
     };
 
     // 5a. Emit start-independent upper-bound checks into `hi_block` as one flag.
@@ -1562,13 +1562,6 @@ fn try_version_loop(
         acc = emit_hi_guards(&mut cur, max_iv, &resolved_guards, acc);
 
         for child in &resolved_children {
-            let independent = matches!(
-                (child.start, child.bound),
-                (
-                    ChildBound::Const(_) | ChildBound::Invariant(_),
-                    ChildBound::Const(_) | ChildBound::Invariant(_)
-                )
-            );
             let mut c_hi: Option<Value> = None;
             let mut and_into = |cur: &mut FuncCursor<'_>, cond: Value| {
                 c_hi = Some(match c_hi {
@@ -1623,17 +1616,21 @@ fn try_version_loop(
             };
             c_hi = emit_hi_guards(&mut cur, max_c, &child.guards, c_hi);
 
-            if independent {
-                let cs_val = match child.start {
-                    ChildBound::Const(k) => cur.ins().iconst(types::I64, k),
-                    ChildBound::Invariant(v) => v,
-                    ChildBound::OuterPlus(_) => unreachable!(),
-                };
-                let cb_val = match child.bound {
-                    ChildBound::Const(k) => cur.ins().iconst(types::I64, k),
-                    ChildBound::Invariant(v) => v,
-                    ChildBound::OuterPlus(_) => unreachable!(),
-                };
+            let ind_bounds = match (child.start, child.bound) {
+                (ChildBound::Const(s), ChildBound::Const(b)) => Some((
+                    cur.ins().iconst(types::I64, s),
+                    cur.ins().iconst(types::I64, b),
+                )),
+                (ChildBound::Const(s), ChildBound::Invariant(b)) => {
+                    Some((cur.ins().iconst(types::I64, s), b))
+                }
+                (ChildBound::Invariant(s), ChildBound::Const(b)) => {
+                    Some((s, cur.ins().iconst(types::I64, b)))
+                }
+                (ChildBound::Invariant(s), ChildBound::Invariant(b)) => Some((s, b)),
+                _ => None,
+            };
+            if let Some((cs_val, cb_val)) = ind_bounds {
                 c_hi = emit_lo_guards(&mut cur, cs_val, &child.guards, c_hi);
                 if let Some(guards_ok) = c_hi {
                     let empty = if child.inclusive {

@@ -333,32 +333,34 @@ fn fold_casts(func: &mut Function, blocks: &[Block]) {
                     args: [cond, a, b],
                 } = func.dfg.insts[def]
                 {
-                    let fa = float_behind(func, a);
-                    let fb = float_behind(func, b);
-                    let ca = iconst_bits(func, a);
-                    let cb = iconst_bits(func, b);
-                    if (fa.is_some() || ca.is_some()) && (fb.is_some() || cb.is_some()) {
-                        let fa = match fa {
-                            Some(f) => f,
-                            None => {
+                    enum FloatOrConst {
+                        Float(Value),
+                        Const(u64),
+                    }
+                    let arm_a = float_behind(func, a)
+                        .map(FloatOrConst::Float)
+                        .or_else(|| iconst_bits(func, a).map(FloatOrConst::Const));
+                    let arm_b = float_behind(func, b)
+                        .map(FloatOrConst::Float)
+                        .or_else(|| iconst_bits(func, b).map(FloatOrConst::Const));
+                    if let (Some(arm_a), Some(arm_b)) = (arm_a, arm_b) {
+                        let fa = match arm_a {
+                            FloatOrConst::Float(f) => f,
+                            FloatOrConst::Const(bits) => {
                                 let mut cur = FuncCursor::new(func).at_inst(def);
                                 cur.use_srcloc(def);
                                 cur.ins().f64const(
-                                    cranelift::codegen::ir::immediates::Ieee64::with_bits(
-                                        ca.unwrap(),
-                                    ),
+                                    cranelift::codegen::ir::immediates::Ieee64::with_bits(bits),
                                 )
                             }
                         };
-                        let fb = match fb {
-                            Some(f) => f,
-                            None => {
+                        let fb = match arm_b {
+                            FloatOrConst::Float(f) => f,
+                            FloatOrConst::Const(bits) => {
                                 let mut cur = FuncCursor::new(func).at_inst(def);
                                 cur.use_srcloc(def);
                                 cur.ins().f64const(
-                                    cranelift::codegen::ir::immediates::Ieee64::with_bits(
-                                        cb.unwrap(),
-                                    ),
+                                    cranelift::codegen::ir::immediates::Ieee64::with_bits(bits),
                                 )
                             }
                         };

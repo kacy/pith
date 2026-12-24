@@ -750,6 +750,7 @@ unsafe fn struct_release<const HOOKED: bool, const UNWINDABLE: bool>(ptr: i64, s
                 let f: unsafe extern "C-unwind" fn(i64) = unsafe { std::mem::transmute(dtor as usize) };
                 // SAFETY: `dtor` is the compiled destructor for `ptr`, running under `STRUCT_DTOR_GUARD`.
                 unsafe { f(ptr) };
+                // panic-guard: guard only owns unwind cleanup; normal return runs the exact same header release inline immediately below.
                 std::mem::forget(finish);
                 let base = (ptr as usize - STRUCT_HEADER) as *const StructHeader;
                 // SAFETY: The implicit weak unit keeps the header alive across `f(ptr)`.

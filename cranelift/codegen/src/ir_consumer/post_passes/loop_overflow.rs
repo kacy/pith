@@ -1152,16 +1152,17 @@ fn try_version_overflow_loop(
         };
 
         let tri_val = if needs_tri {
-            let count = count_val.unwrap();
-            let sum_ends = cur.ins().iadd(start, max_iv);
-            let count_odd = cur.ins().band_imm(count, 1);
-            let count_half = cur.ins().ushr_imm(count, 1);
-            let sum_half = cur.ins().ushr_imm(sum_ends, 1);
-            let tri_a = cur.ins().select(count_odd, count, count_half);
-            let tri_b = cur.ins().select(count_odd, sum_half, sum_ends);
-            let (tri_sum, tri_ok) = emit_checked_nonneg_mul(&mut cur, tri_a, tri_b);
-            all_ok = cur.ins().band(all_ok, tri_ok);
-            Some(tri_sum)
+            count_val.map(|count| {
+                let sum_ends = cur.ins().iadd(start, max_iv);
+                let count_odd = cur.ins().band_imm(count, 1);
+                let count_half = cur.ins().ushr_imm(count, 1);
+                let sum_half = cur.ins().ushr_imm(sum_ends, 1);
+                let tri_a = cur.ins().select(count_odd, count, count_half);
+                let tri_b = cur.ins().select(count_odd, sum_half, sum_ends);
+                let (tri_sum, tri_ok) = emit_checked_nonneg_mul(&mut cur, tri_a, tri_b);
+                all_ok = cur.ins().band(all_ok, tri_ok);
+                tri_sum
+            })
         } else {
             None
         };
@@ -1172,7 +1173,9 @@ fn try_version_overflow_loop(
                     all_ok = emit_bound_le(&mut cur, bound, max_iv, *limit, all_ok);
                 }
                 OverflowGuard::MonotonicAccum { acc_init, step } => {
-                    let count = count_val.unwrap();
+                    let Some(count) = count_val else {
+                        continue;
+                    };
                     let acc_nn = cur
                         .ins()
                         .icmp_imm(IntCC::SignedGreaterThanOrEqual, *acc_init, 0);
@@ -1181,18 +1184,19 @@ fn try_version_overflow_loop(
 
                     let mut running = *acc_init;
                     if step.coeff > 0 {
-                        let tri_sum = tri_val.unwrap();
-                        let coeff_term = if step.coeff == 1 {
-                            tri_sum
-                        } else {
-                            let cv = cur.ins().iconst(types::I64, step.coeff);
-                            let (p, ok) = emit_checked_nonneg_mul(&mut cur, tri_sum, cv);
+                        if let Some(tri_sum) = tri_val {
+                            let coeff_term = if step.coeff == 1 {
+                                tri_sum
+                            } else {
+                                let cv = cur.ins().iconst(types::I64, step.coeff);
+                                let (p, ok) = emit_checked_nonneg_mul(&mut cur, tri_sum, cv);
+                                all_ok = cur.ins().band(all_ok, ok);
+                                p
+                            };
+                            let (r2, ok) = emit_checked_nonneg_add(&mut cur, running, coeff_term);
                             all_ok = cur.ins().band(all_ok, ok);
-                            p
-                        };
-                        let (r2, ok) = emit_checked_nonneg_add(&mut cur, running, coeff_term);
-                        all_ok = cur.ins().band(all_ok, ok);
-                        running = r2;
+                            running = r2;
+                        }
                     }
                     if step.const_bias > 0 {
                         let bv = cur.ins().iconst(types::I64, step.const_bias);

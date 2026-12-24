@@ -157,3 +157,44 @@ test "pjq keeps a record with a byte that is not utf-8":
     assert_eq(flat.output.len(), 5 + 7)
     assert_eq(flat.output[3], 233)
     assert_eq(flat.output.slice(5, 12).to_string_utf8()!, "caf�\n")
+
+test "pjq streams top-level JSON arrays with .[] across flat, nested, and empty inputs":
+    arr := "[\n  {{\"id\":1,\"status\":200,\"name\":\"a\"}},\n  {{\"id\":2,\"status\":500,\"name\":\"b\"}},\n  {{\"id\":3,\"status\":503,\"meta\":{{\"ok\":false}},\"name\":\"c\\nd\"}}\n]\n"
+    res := query(arr, ["-r", ".[] | select(.status >= 500) | .id"])!
+    assert_eq(res.error, "")
+    assert_eq(res.matched, 2)
+    assert_eq(res.output.to_string_utf8()!, "2\n3\n")
+
+    res_proj := query(arr, [".[] | select(.status >= 500) | {{id, name}}"])!
+    assert_eq(res_proj.error, "")
+    assert_eq(res_proj.matched, 2)
+    assert(res_proj.output.to_string_utf8()!.contains("\"id\":2"))
+    assert(res_proj.output.to_string_utf8()!.contains("\"id\":3"))
+
+    # Shorthand .[].field and empty array
+    res_short := query("[{{\"id\":10}},{{\"id\":20}}]", [".[].id"])!
+    assert_eq(res_short.output.to_string_utf8()!, "10\n20\n")
+    res_empty := query("  [  ]  ", [".[] | .id"])!
+    assert_eq(res_empty.error, "")
+    assert_eq(res_empty.matched, 0)
+    assert_eq(res_empty.output.len(), 0)
+
+    # Malformed trailing comma in top-level array reports an error cleanly.
+    res_bad := query("[{{\"id\":1}},]", [".[] | .id"])!
+    assert(res_bad.error != "")
+
+test "pjq flat string validator rejects control bytes and preserves UTF-8":
+    # Verify unescaped control byte 0x01..0x1f is rejected at every 8-byte lane offset.
+    for pad in 0..12:
+        b := bytes.buffer()
+        b.write_string_utf8("{{\"k\":\"")!
+        b.write_string_utf8("a".repeat(pad))!
+        b.write_byte(7)!
+        b.write_string_utf8("tail\"}}\n")!
+        res := pjq.run_jq_bytes(b.take_bytes(), pjq.parse_args(["pjq", ".k"])!)
+        assert(res.error != "")
+    # Long UTF-8 string crossing 8-byte boundaries passes cleanly.
+    u := "{{\"msg\":\"0123456789abcdef_héllo_wörld_日本語_tail\"}}\n"
+    res_u := query(u, ["-r", ".msg"])!
+    assert_eq(res_u.error, "")
+    assert_eq(res_u.output.to_string_utf8()!, "0123456789abcdef_héllo_wörld_日本語_tail\n")

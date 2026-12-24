@@ -1197,7 +1197,7 @@ fn with_map_mut_and_ref_handles_self_aliasing_and_distinct_maps() {
             b,
             |dst, src| {
                 if let Some(src_fast) = &src.int_values8 {
-                    for (&k, &v) in src_fast {
+                    for (&k, &v) in src_fast.iter() {
                         dst.insert_int_value(k, v);
                     }
                 }

@@ -226,7 +226,7 @@ fn map_entries_impl(impl_ref: &MapImpl) -> i64 {
         let len = fast.len();
         let mut keys_vec = Vec::with_capacity(len);
         let mut vals_vec = Vec::with_capacity(len);
-        for (&k, &v) in fast {
+        for (&k, &v) in fast.iter() {
             keys_vec.push(k);
             vals_vec.push(v);
         }
@@ -329,16 +329,34 @@ fn map_copy_impl(impl_ref: &MapImpl) -> i64 {
     };
     if cloned.val_is_heap() {
         let tag = cloned.val_tag;
+        let retain_one = |raw: i64, switches: u8| {
+            if raw == 0 {
+                return;
+            }
+            match tag {
+                crate::collections::list::ListTypeTag::Struct => {
+                    // SAFETY: Cloned map carries `impl_ref.val_tag` (`Struct`).
+                    unsafe { crate::runtime_core::retain_struct_for(raw, switches) };
+                }
+                crate::collections::list::ListTypeTag::String => {
+                    // SAFETY: Cloned map carries `impl_ref.val_tag` (`String`).
+                    unsafe { crate::pith_cstring_retain(raw as *const i8) };
+                }
+                _ => {
+                    // SAFETY: Cloned map carries `impl_ref.val_tag`.
+                    unsafe { crate::collections::list::retain_element(tag, raw) };
+                }
+            }
+        };
+        let switches = crate::switches::get();
         if let Some(fast) = &cloned.int_values8 {
             for &raw in fast.values() {
-                // SAFETY: Cloned map carries `impl_ref.val_tag` and takes its own count per value.
-                unsafe { crate::collections::list::retain_element(tag, raw) };
+                retain_one(raw, switches);
             }
         } else {
             for v in cloned.data.values() {
                 if let Some(raw) = v.word() {
-                    // SAFETY: Cloned map carries `impl_ref.val_tag` and takes its own count per value.
-                    unsafe { crate::collections::list::retain_element(tag, raw) };
+                    retain_one(raw, switches);
                 }
             }
         }

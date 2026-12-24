@@ -463,10 +463,11 @@ pub(super) unsafe fn release_taken_elements(tag: ListTypeTag, elems: Vec<i64>) {
     }
     if matches!(tag, ListTypeTag::Struct) {
         crate::perf_count(&crate::PERF_LIST_CASCADE_RELEASES, elems.len());
+        let switches = crate::switches::get();
         for &raw in &elems {
             if raw != 0 {
                 // SAFETY: List owned one struct count per element.
-                unsafe { crate::runtime_core::release_struct(raw) };
+                unsafe { crate::runtime_core::release_struct_for(raw, switches) };
             }
         }
         crate::runtime_core::pool::list_buf_pool_return(elems);

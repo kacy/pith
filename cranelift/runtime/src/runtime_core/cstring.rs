@@ -539,6 +539,7 @@ pub(crate) unsafe fn cstring_refcount_for_tests(s: *const i8) -> Option<u32> {
 
 /// O(1) length from the header of a heap cstring or a compiled literal; None
 /// for anything without one. The same practical guard as `cstring_base`.
+#[inline(always)]
 pub(crate) unsafe fn cstring_header_len(s: *const i8) -> Option<i64> {
     let addr = s as usize;
     if addr < 4096 || addr % CSTRING_ALIGN != 0 {

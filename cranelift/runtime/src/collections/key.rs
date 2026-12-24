@@ -405,6 +405,112 @@ fn hash_of_key(key: &impl Hash) -> u64 {
     state.finish()
 }
 
+/// Process-seeded hash of a single `i64` key.
+#[inline(always)]
+fn hash_i64(key: i64) -> u64 {
+    match HASH_KEYS.get() {
+        Some(keys) => keys.hash_one(key),
+        None => pick_hash_keys().hash_one(key),
+    }
+}
+
+/// Direct `HashTable<(i64, i64)>` backing `Map[Int, V]` for 8-byte values.
+///
+/// Mirrors [`KeyTable`]: every hot operation (`get`, `get_mut`, `insert`,
+/// `remove`, `get_or_insert`) inlines straight into the FFI entry point with
+/// zero intermediate `hashbrown::HashMap` call frames; only growth stays out of line.
+#[derive(Clone, Default)]
+pub(crate) struct IntTable(HashTable<(i64, i64)>);
+
+impl IntTable {
+    #[inline(always)]
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[inline(always)]
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    #[inline(always)]
+    pub(crate) fn get(&self, key: i64) -> Option<i64> {
+        self.0
+            .find(hash_i64(key), |entry| entry.0 == key)
+            .map(|entry| entry.1)
+    }
+
+    #[inline(always)]
+    pub(crate) fn get_mut(&mut self, key: i64) -> Option<&mut i64> {
+        self.0
+            .find_mut(hash_i64(key), |entry| entry.0 == key)
+            .map(|entry| &mut entry.1)
+    }
+
+    #[inline(always)]
+    pub(crate) fn contains_key(&self, key: i64) -> bool {
+        self.0.find(hash_i64(key), |entry| entry.0 == key).is_some()
+    }
+
+    #[inline(always)]
+    pub(crate) fn get_or_insert(&mut self, key: i64, new: i64) -> (&mut i64, bool) {
+        match self
+            .0
+            .entry(hash_i64(key), |entry| entry.0 == key, |entry| hash_i64(entry.0))
+        {
+            Entry::Occupied(slot) => (&mut slot.into_mut().1, true),
+            Entry::Vacant(slot) => (&mut slot.insert((key, new)).into_mut().1, false),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn insert(&mut self, key: i64, value: i64) -> Option<i64> {
+        match self
+            .0
+            .entry(hash_i64(key), |entry| entry.0 == key, |entry| hash_i64(entry.0))
+        {
+            Entry::Occupied(slot) => Some(std::mem::replace(&mut slot.into_mut().1, value)),
+            Entry::Vacant(slot) => {
+                slot.insert((key, value));
+                None
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn remove(&mut self, key: i64) -> Option<i64> {
+        match self.0.find_entry(hash_i64(key), |entry| entry.0 == key) {
+            Ok(slot) => Some(slot.remove().0 .1),
+            Err(_) => None,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&i64, &i64)> {
+        self.0.iter().map(|(k, v)| (k, v))
+    }
+
+    #[inline(always)]
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &i64> {
+        self.0.iter().map(|(k, _)| k)
+    }
+
+    #[inline(always)]
+    pub(crate) fn values(&self) -> impl Iterator<Item = &i64> {
+        self.0.iter().map(|(_, v)| v)
+    }
+
+    #[inline(always)]
+    pub(crate) fn into_values(self) -> impl Iterator<Item = i64> {
+        self.0.into_iter().map(|(_, v)| v)
+    }
+}
+
 /// The table behind a string- or bytes-keyed map and behind every set.
 ///
 /// `hashbrown`'s `HashMap` shares its hash and its probe between all of its

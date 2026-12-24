@@ -312,6 +312,26 @@ fn trace_map_insert(map_key: &KeyRef<'_>, value: i64) {
     }
 }
 
+/// Release a single displaced map value outside `&mut MapImpl`, fast-pathing
+/// the common `Struct` and `String` value kinds without an extra 10-way call.
+#[inline(always)]
+pub(super) unsafe fn release_displaced(tag: ListTypeTag, raw: i64) {
+    match tag {
+        ListTypeTag::Struct => {
+            // SAFETY: Displaced handle was owned by the map as a struct.
+            unsafe { crate::runtime_core::release_struct(raw) };
+        }
+        ListTypeTag::String => {
+            // SAFETY: Displaced handle was owned by the map as a cstring.
+            unsafe { crate::pith_cstring_release(raw as *const i8) };
+        }
+        _ => {
+            // SAFETY: Displaced handle was owned by the map under `tag`.
+            unsafe { release_element(tag, raw) };
+        }
+    }
+}
+
 /// Adopt `val_tag` when the map is empty and untagged, returning a
 /// [`StoreBarrier`] so the caller can drop `&mut MapImpl` before running it.
 #[inline(always)]

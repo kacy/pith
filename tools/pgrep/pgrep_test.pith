@@ -256,3 +256,30 @@ test "pgrep prints the lines of a large file in file order":
             found := process.command(program).args(["-w", "8", pattern, big]).output()!
             assert_eq(found.status, 0)
             assert(found.stdout == expected.join(""))
+
+test "pgrep loads ancestor .gitignore up to repo root when searching a subdirectory":
+    root := fs.make_temp_dir("pith-pgrep-anc-")!
+    defer fs.remove_tree(root)
+    fs.make_dirs(path.join(root, ".git"))
+    fs.make_dirs(path.join(path.join(root, "sub"), "bin"))
+    fs.write(path.join(root, ".gitignore"), "*.o\nsub/bin/*\n!sub/bin/*.pith\n")!
+    fs.write(path.join(path.join(root, "sub"), "keep.pith"), "needle_here\n")!
+    fs.write(path.join(path.join(root, "sub"), "drop.o"), "needle_here\n")!
+    fs.write(path.join(path.join(path.join(root, "sub"), "bin"), "compiled"), "needle_here\n")!
+    fs.write(path.join(path.join(path.join(root, "sub"), "bin"), "src.pith"), "needle_here\n")!
+
+    sub := path.join(root, "sub")
+    for w in ["1", "2"]:
+        cfg := pgrep.parse_args(["pgrep", "-l", "-w", w, "needle_here", sub])!
+        res := pgrep.run_grep(cfg)!
+        assert_eq(res.files_matched, 2)
+        assert(res.output.contains("keep.pith"))
+        assert(res.output.contains("src.pith"))
+        assert(not res.output.contains("drop.o"))
+        assert(not res.output.contains("compiled"))
+
+    # Prefix-alternation regex (`ERROR.*timeout|WARN.*reset`) parity on multi-line input.
+    log := path.join(root, "app.log")
+    fs.write(log, "INFO ok\nERROR svc timeout 5s\nERROR svc ok\nWARN peer reset\nWARN peer ok\n")!
+    cfg_alt := pgrep.parse_args(["pgrep", "-c", "-w", "1", "ERROR.*timeout|WARN.*reset", log])!
+    assert_eq(pgrep.run_grep(cfg_alt)!.matches, 2)

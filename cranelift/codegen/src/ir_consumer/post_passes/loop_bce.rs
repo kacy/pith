@@ -33,8 +33,8 @@ use cranelift::codegen::loop_analysis::{Loop, LoopAnalysis};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::loop_hoist::{
-    HoistCallSets, calls_out, compute_safe_releases, const_i64, function_trivial_copies, is_pure,
-    loop_copies, resolve_copy, single_entry,
+    HoistCallSets, calls_out, const_i64, function_trivial_copies, is_pure, loop_copies,
+    releases_something, resolve_copy, safe_releases_in, single_entry,
 };
 use super::stack_slot_elim;
 
@@ -437,16 +437,6 @@ fn try_version_loop(
     safe_releases: &HashSet<Inst>,
     trivial_copies: &HashMap<Value, Value>,
 ) -> bool {
-    if blocks.len() > MAX_LOOP_BLOCKS {
-        return false;
-    }
-    let total_insts: usize = blocks
-        .iter()
-        .map(|&b| func.layout.block_insts(b).count())
-        .sum();
-    if total_insts > MAX_LOOP_INSTS {
-        return false;
-    }
     if blocks
         .iter()
         .any(|&b| calls_out(func, b, calls, safe_releases))
@@ -1073,6 +1063,16 @@ fn try_version_loop(
     true
 }
 
+/// Whether a loop is small enough to version.
+fn worth_versioning(func: &Function, blocks: &[Block]) -> bool {
+    blocks.len() <= MAX_LOOP_BLOCKS
+        && blocks
+            .iter()
+            .map(|&b| func.layout.block_insts(b).count())
+            .sum::<usize>()
+            <= MAX_LOOP_INSTS
+}
+
 /// Eliminate bounds checks inside small innermost counted loops by versioning
 /// each eligible loop behind a sound preheader range guard.
 pub(crate) fn eliminate_counted_loop_bounds_checks(
@@ -1095,7 +1095,10 @@ pub(crate) fn eliminate_counted_loop_bounds_checks(
             break;
         }
         let trivial_copies = function_trivial_copies(func, &cfg, &domtree, &rpo);
-        let safe_releases = compute_safe_releases(func, calls);
+        // only a loop that releases something needs to know which releases are
+        // harmless, and few of the loops small enough to version do
+        let mut safe_releases: Option<HashSet<Inst>> = None;
+        let none = HashSet::new();
 
         // Identify innermost loops only (no child loops).
         let mut has_child: HashSet<Loop> = HashSet::new();
@@ -1121,6 +1124,13 @@ pub(crate) fn eliminate_counted_loop_bounds_checks(
                 .copied()
                 .filter(|&b| loops.is_in_loop(b, lp))
                 .collect();
+            if !worth_versioning(func, &blocks) {
+                continue;
+            }
+            if safe_releases.is_none() && blocks.iter().any(|&b| releases_something(func, b, calls))
+            {
+                safe_releases = Some(safe_releases_in(func, &cfg, &rpo, calls, &trivial_copies));
+            }
             if try_version_loop(
                 func,
                 &cfg,
@@ -1129,7 +1139,7 @@ pub(crate) fn eliminate_counted_loop_bounds_checks(
                 lp,
                 &blocks,
                 calls,
-                &safe_releases,
+                safe_releases.as_ref().unwrap_or(&none),
                 &trivial_copies,
             ) {
                 versioned += 1;

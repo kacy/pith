@@ -88,6 +88,13 @@ impl HoistCallSets<'_> {
                 .extra_keep_calls
                 .is_some_and(|extra| extra.contains(&idx))
     }
+
+    /// Whether `idx` releases a handle of any kind.
+    pub(crate) fn is_release(&self, idx: u32) -> bool {
+        [self.release_list, self.release_bytes, self.release_cstring, self.release_other]
+            .iter()
+            .any(|set| set.contains(&idx))
+    }
 }
 
 /// Hoist the list header reads in `func`'s loops that call nothing outside
@@ -107,6 +114,13 @@ pub(crate) fn hoist_list_headers(func: &mut Function, keep_calls: &[u32]) {
 /// dominating `HEADER_FLAGS` loads across header-preserving regions.
 pub(crate) fn hoist_list_headers_with_calls(func: &mut Function, calls: &HoistCallSets<'_>) {
     func.dfg.resolve_all_aliases();
+    let reads_a_header = func
+        .layout
+        .blocks()
+        .any(|b| func.layout.block_insts(b).any(|inst| is_header_read(func, inst)));
+    if !reads_a_header {
+        return;
+    }
     let cfg = ControlFlowGraph::with_function(func);
     let domtree = DominatorTree::with_function(func, &cfg);
     let mut loops = LoopAnalysis::new();
@@ -116,8 +130,10 @@ pub(crate) fn hoist_list_headers_with_calls(func: &mut Function, calls: &HoistCa
         return;
     }
     let trivial_copies = function_trivial_copies(func, &cfg, &domtree, &rpo);
+    // which handles are live matters only where there is a loop to enter
+    let has_loops = loops.loops().next().is_some();
     let (mut proven_out, safe_releases) =
-        compute_proven_live(func, &cfg, &rpo, calls, &trivial_copies);
+        compute_proven_live(func, &cfg, &rpo, calls, &trivial_copies, has_loops);
 
     let body = |lp: Loop| -> Vec<Block> {
         rpo.iter()
@@ -1064,13 +1080,16 @@ impl HeldCounts {
 /// Forward intersectional must-analysis of `(handle, magic_offset)` pairs
 /// guaranteed dereferenceable at the exit of each block, together with the set
 /// of release calls proven (after fixed-point convergence) to be no-ops or
-/// strictly non-freeing (`delta >= 1`).
+/// strictly non-freeing (`delta >= 1`). Without `wants_live` the first answer
+/// misses handles that only the function's own count keeps alive across a call,
+/// which takes the most working out; the second answer never needs them.
 fn compute_proven_live(
     func: &Function,
     cfg: &ControlFlowGraph,
     rpo: &[Block],
     calls: &HoistCallSets<'_>,
     trivial_copies: &HashMap<Value, Value>,
+    wants_live: bool,
 ) -> (HashMap<Block, HashSet<(Value, i32)>>, HashSet<Inst>) {
     let Some(&entry_block) = rpo.first() else {
         return (HashMap::new(), HashSet::new());
@@ -1227,7 +1246,14 @@ fn compute_proven_live(
     };
 
     let list_params = params_read_as_lists(func, rpo, trivial_copies);
-    let held = HeldCounts::compute(func, rpo, calls, trivial_copies);
+    let held = if wants_live {
+        HeldCounts::compute(func, rpo, calls, trivial_copies)
+    } else {
+        HeldCounts {
+            index: HashMap::new(),
+            after: HashMap::new(),
+        }
+    };
     // what stays live across a call that may release something
     let forget = |live: &mut HashSet<(Value, i32)>, inst: Inst| {
         live.retain(|&(v, _)| held.is_held_after(inst, v));
@@ -1517,19 +1543,21 @@ fn compute_proven_live(
         }
     };
 
-    loop {
-        let mut changed = false;
+    // In this order a block without a loop around it is settled in one visit,
+    // so only the blocks after a change are visited again.
+    let mut stale: HashSet<Block> = rpo.iter().copied().collect();
+    while !stale.is_empty() {
         for &b in rpo {
+            if !stale.remove(&b) {
+                continue;
+            }
             let (mut live, mut owned) = merge_entry(b, &out_live, &out_owned);
             step_block(b, &mut live, &mut owned, None);
             if out_live.get(&b) != Some(&live) || out_owned.get(&b) != Some(&owned) {
                 out_live.insert(b, live);
                 out_owned.insert(b, owned);
-                changed = true;
+                stale.extend(cfg.succ_iter(b).filter(|s| reachable.contains(s)));
             }
-        }
-        if !changed {
-            break;
         }
     }
 
@@ -1537,6 +1565,9 @@ fn compute_proven_live(
     // intermediate loop states can never misclassify a freeing release.
     let mut safe_releases: HashSet<Inst> = HashSet::new();
     for &b in rpo {
+        if !releases_something(func, b, calls) {
+            continue;
+        }
         let (mut live, mut owned) = merge_entry(b, &out_live, &out_owned);
         step_block(b, &mut live, &mut owned, Some(&mut safe_releases));
     }
@@ -1555,7 +1586,28 @@ pub(crate) fn compute_safe_releases(func: &Function, calls: &HoistCallSets<'_>) 
         return HashSet::new();
     }
     let trivial_copies = function_trivial_copies(func, &cfg, &domtree, &rpo);
-    compute_proven_live(func, &cfg, &rpo, calls, &trivial_copies).1
+    safe_releases_in(func, &cfg, &rpo, calls, &trivial_copies)
+}
+
+/// `compute_safe_releases`, for a pass that has the rest worked out already.
+pub(super) fn safe_releases_in(
+    func: &Function,
+    cfg: &ControlFlowGraph,
+    rpo: &[Block],
+    calls: &HoistCallSets<'_>,
+    trivial_copies: &HashMap<Value, Value>,
+) -> HashSet<Inst> {
+    if !rpo.iter().any(|&b| releases_something(func, b, calls)) {
+        return HashSet::new();
+    }
+    compute_proven_live(func, cfg, rpo, calls, trivial_copies, false).1
+}
+
+/// Whether `block` calls a release, of any kind.
+pub(super) fn releases_something(func: &Function, block: Block, calls: &HoistCallSets<'_>) -> bool {
+    func.layout
+        .block_insts(block)
+        .any(|inst| call_user_index(func, inst).is_some_and(|idx| calls.is_release(idx)))
 }
 
 /// Path-sound cross-block CSE for identical `HEADER_FLAGS` loads across

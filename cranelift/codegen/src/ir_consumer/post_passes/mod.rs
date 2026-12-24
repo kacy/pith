@@ -10,6 +10,7 @@ pub(crate) mod handle_checks;
 pub(crate) mod loop_bce;
 pub(crate) mod loop_cond;
 pub(crate) mod loop_hoist;
+pub(crate) mod loop_overflow;
 pub(crate) mod loop_poll;
 pub(crate) mod range_check;
 pub(crate) mod select_fold;

@@ -644,3 +644,28 @@ endfunc";
         "must skip scalar replacement when store sole_var does not dominate load feeding get_env"
     );
 }
+
+#[test]
+fn inlines_tiny_pure_scalar_leaf_before_lowering() {
+    let ir = "\
+func direct_add 2 int
+param base word
+param x word
+load 2 base
+load 3 x
+addc 4 2 3
+ret 4
+endfunc
+func bench_direct 1 int
+param n word
+iconst 1 7
+load 2 n
+call 3 direct_add int 2 1 2
+ret 3
+endfunc";
+    let (ctx, opt) = build_ctx_and_opt(ir, "bench_direct", &[]);
+    assert!(ctx.inline_callees.contains_key("direct_add"));
+    let joined = opt.expect("expected bench_direct to inline direct_add").join("\n");
+    assert!(!joined.contains("direct_add"), "{joined}");
+    assert!(joined.contains("addc 3 1 2"), "{joined}");
+}

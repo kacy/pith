@@ -14,6 +14,71 @@ use std::collections::{HashMap, HashSet};
 /// unreachable fallthrough tail) for an IR-level closure-helper inline candidate.
 const MAX_INLINE_BODY_INSTS: usize = 24;
 
+/// Maximum body instructions for a pure, call-free scalar leaf function to
+/// inline pre-lowering so `nonneg`/range analysis sees through tiny helpers
+/// (e.g. `fn add(a: Int, b: Int) -> Int: return a + b`).
+const MAX_PURE_LEAF_INSTS: usize = 8;
+
+fn is_scalar_leaf_retkind(retkind: &str) -> bool {
+    matches!(retkind, "int" | "float" | "bool")
+}
+
+fn is_pure_leaf_op(op: &str) -> bool {
+    matches!(
+        op,
+        "iconst"
+            | "fconst"
+            | "load"
+            | "store"
+            | "bnot"
+            | "band"
+            | "bor"
+            | "bxor"
+            | "shl"
+            | "shr"
+            | "rotl32"
+            | "rotr32"
+            | "rotl64"
+            | "rotr64"
+            | "and"
+            | "or"
+            | "fadd"
+            | "fsub"
+            | "fmul"
+            | "fdiv"
+            | "feq"
+            | "fneq"
+            | "flt"
+            | "fgt"
+            | "flte"
+            | "fgte"
+            | "add"
+            | "sub"
+            | "mul"
+            | "div"
+            | "mod"
+            | "addc"
+            | "subc"
+            | "mulc"
+            | "uaddc"
+            | "usubc"
+            | "umulc"
+            | "addnsw"
+            | "udiv"
+            | "urem"
+            | "ult"
+            | "ugt"
+            | "ulte"
+            | "ugte"
+            | "eq"
+            | "neq"
+            | "lt"
+            | "gt"
+            | "lte"
+            | "gte"
+    )
+}
+
 /// Maximum inlining rounds per caller (handles chained combinators such as
 /// `apply_twice(make_adder(i), x)` or `apply_later -> apply_last`).
 const MAX_INLINE_ROUNDS: usize = 3;
@@ -138,13 +203,13 @@ pub(super) fn is_env_only_lambda(f: &IrFunction<'_>) -> bool {
 }
 
 /// Analyze whether `f` is a small, straight-line, single-return function
-/// eligible for pre-lowering closure-helper inlining.
+/// eligible for pre-lowering closure-helper or tiny pure-leaf inlining.
 pub(super) fn analyze_inline_candidate(
     f: &IrFunction<'_>,
     declared_funcs: &HashMap<String, FuncId>,
     global_data: &HashMap<String, DataId>,
     struct_names: &HashSet<String>,
-) -> Option<(InlineClosureCallee, bool, Vec<String>)> {
+) -> Option<(InlineClosureCallee, bool, bool, Vec<String>)> {
     if f.name == "main"
         || f.name.starts_with(INIT_GLOBALS)
         || f.name.starts_with(INIT_GLOBALS_PREFIX)
@@ -174,6 +239,8 @@ pub(super) fn analyze_inline_candidate(
     let mut insts: Vec<Vec<String>> = Vec::new();
     let mut ret_reg: Option<usize> = None;
     let mut has_closure_op = false;
+    let mut all_pure_leaf =
+        f.params.first().map(String::as_str) != Some("__closure") && is_scalar_leaf_retkind(f.retkind);
     let mut called_user_fns: Vec<String> = Vec::new();
     let mut called_targets: Vec<String> = Vec::new();
     let mut written_vars: HashSet<&str> = HashSet::new();
@@ -208,11 +275,17 @@ pub(super) fn analyze_inline_candidate(
             _ => {}
         }
         inst_reg_use_indices(&parts)?;
+        if !is_pure_leaf_op(parts[0]) {
+            all_pure_leaf = false;
+        }
         if matches!(parts[0], "closure_ref" | "closure_stack" | "callc") {
             has_closure_op = true;
         }
         match parts[0] {
             "store" if parts.len() >= 3 => {
+                if is_global_var(parts[1], global_data) {
+                    all_pure_leaf = false;
+                }
                 written_vars.insert(parts[1]);
                 local_vars.insert(parts[1]);
             }
@@ -329,6 +402,18 @@ pub(super) fn analyze_inline_candidate(
         }
     }
 
+    let is_pure_leaf = all_pure_leaf
+        && insts.len() <= MAX_PURE_LEAF_INSTS
+        && insts.iter().all(|parts| {
+            if parts[0] == "load" && parts.len() >= 3 {
+                let name = parts[2].as_str();
+                (param_set.contains(name) || written_vars.contains(name))
+                    && !is_global_var(name, global_data)
+            } else {
+                true
+            }
+        });
+
     let written_vars_owned: HashSet<String> = written_vars.into_iter().map(str::to_string).collect();
 
     Some((
@@ -343,6 +428,7 @@ pub(super) fn analyze_inline_candidate(
             unrenamed_struct_loads,
         },
         has_closure_op,
+        is_pure_leaf,
         called_user_fns,
     ))
 }
@@ -352,6 +438,7 @@ fn prescan_inline_candidate(f: &IrFunction<'_>, declared_funcs: &HashMap<String,
     let mut count = 0usize;
     let mut saw_ret = false;
     let mut maybe_relevant = is_lambda;
+    let mut all_pure_leaf = !is_lambda && is_scalar_leaf_retkind(f.retkind);
     for &raw_line in &f.body {
         let mut it = raw_line.split_whitespace();
         let Some(op) = it.next() else { continue };
@@ -374,8 +461,10 @@ fn prescan_inline_candidate(f: &IrFunction<'_>, declared_funcs: &HashMap<String,
             }
             "closure_ref" | "closure_stack" | "callc" => {
                 maybe_relevant = true;
+                all_pure_leaf = false;
             }
             "call" => {
+                all_pure_leaf = false;
                 let _dst = it.next();
                 if let Some(target) = it.next() {
                     if target == f.name {
@@ -386,14 +475,18 @@ fn prescan_inline_candidate(f: &IrFunction<'_>, declared_funcs: &HashMap<String,
                     }
                 }
             }
-            _ => {}
+            _ => {
+                if !is_pure_leaf_op(op) {
+                    all_pure_leaf = false;
+                }
+            }
         }
         count += 1;
         if count > MAX_INLINE_BODY_INSTS {
             return false;
         }
     }
-    saw_ret && maybe_relevant
+    saw_ret && (maybe_relevant || (all_pure_leaf && count <= MAX_PURE_LEAF_INSTS))
 }
 
 fn record_call_target(

@@ -315,7 +315,7 @@ struct ChildLoopPlan {
 }
 
 /// Single outside predecessor block of `lp` whose terminator is `jump` or `brif`.
-fn single_entry_block(
+pub(super) fn single_entry_block(
     func: &Function,
     cfg: &ControlFlowGraph,
     loops: &LoopAnalysis,
@@ -622,7 +622,7 @@ fn analyze_child_loop(
     })
 }
 
-fn can_clone_inst(func: &Function, inst: Inst, is_terminator: bool) -> bool {
+pub(super) fn can_clone_inst(func: &Function, inst: Inst, is_terminator: bool) -> bool {
     if is_terminator {
         return matches!(
             func.dfg.insts[inst],
@@ -653,7 +653,7 @@ fn can_clone_inst(func: &Function, inst: Inst, is_terminator: bool) -> bool {
 /// Walk from a loop header through unconditional jumps or small in-loop guard
 /// diamonds (such as an inlined `len()` fast-path check) to locate the loop's
 /// exit `Brif` block `(cond_blk, cond_val, true_blk, false_blk, body_on_true)`.
-fn find_loop_exit_brif(
+pub(super) fn find_loop_exit_brif(
     func: &Function,
     loops: &LoopAnalysis,
     domtree: &DominatorTree,

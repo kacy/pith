@@ -36,16 +36,21 @@ use cranelift::codegen::ir::{
     ValueDef, types,
 };
 use cranelift::codegen::loop_analysis::{Loop, LoopAnalysis};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::loop_bce::{decode_bool_cmp, match_affine_iv, value_def_block};
 use super::loop_hoist::{function_trivial_copies, is_pure};
+use super::stack_slot_elim;
 
 /// Passes between two polls.
 const BATCH: i64 = 512;
 
 /// Largest loop body, in instructions, that runs a whole batch unpolled.
 const MAX_LOOP_INSTS: usize = 256;
+
+/// Largest single-block pure body (in instructions) eligible for 4x unrolling
+/// inside a batched poll-free inner loop.
+const MAX_UNROLL4_BODY_INSTS: usize = 16;
 
 /// One safepoint: `brif flag, call_block, cont`.
 struct Poll {
@@ -344,7 +349,16 @@ fn copy_inst(
     copy
 }
 
-fn split(func: &mut Function, lp: &Counted) {
+struct SplitBatch {
+    outer: Block,
+    inner: Block,
+    batch_done: Block,
+    iv_idx: usize,
+    from: Value,
+    stop: Value,
+}
+
+fn split(func: &mut Function, lp: &Counted) -> SplitBatch {
     let as_args = |vs: &[Value]| vs.iter().map(|&v| BlockArg::Value(v)).collect::<Vec<_>>();
     let params = func.dfg.block_params(lp.header).to_vec();
     let (outer, outer_params) = block_like(func, &params);
@@ -494,6 +508,392 @@ fn split(func: &mut Function, lp: &Counted) {
         }
         func.layout.remove_block(old.call_block);
     }
+    SplitBatch {
+        outer,
+        inner: lp.header,
+        batch_done,
+        iv_idx: lp.iv_idx,
+        from,
+        stop,
+    }
+}
+
+/// Unroll a tiny, single-block, trap/store/call-free batched inner loop 4x,
+/// tree-reducing pure `iadd` accumulators `p + ((d0 + d1) + (d2 + d3))` and
+/// falling back to the original 1x loop for the trailing `0..3` passes.
+fn unroll4_pure_inner(func: &mut Function, batch: &SplitBatch) {
+    let SplitBatch {
+        outer,
+        inner,
+        batch_done,
+        iv_idx,
+        from,
+        stop,
+    } = *batch;
+    if !func.layout.is_block_inserted(outer)
+        || !func.layout.is_block_inserted(inner)
+        || !func.layout.is_block_inserted(batch_done)
+    {
+        return;
+    }
+
+    // Verify `inner` has exactly 2 predecessor edges (`outer` and `inner` itself).
+    let mut inner_preds = 0usize;
+    for b in func.layout.blocks() {
+        for inst in func.layout.block_insts(b) {
+            for dest in func.dfg.insts[inst]
+                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+            {
+                if dest.block(&func.dfg.value_lists) == inner {
+                    if b != outer && b != inner {
+                        return;
+                    }
+                    inner_preds += 1;
+                }
+            }
+        }
+    }
+    if inner_preds != 2 {
+        return;
+    }
+
+    let Some(inner_term) = func.layout.last_inst(inner) else {
+        return;
+    };
+    let InstructionData::Brif {
+        opcode: Opcode::Brif,
+        arg: done_val,
+        blocks: [d_done, d_back],
+    } = func.dfg.insts[inner_term]
+    else {
+        return;
+    };
+    if d_done.block(&func.dfg.value_lists) != batch_done
+        || d_back.block(&func.dfg.value_lists) != inner
+    {
+        return;
+    }
+    let Some(back_args): Option<Vec<Value>> = d_back
+        .args(&func.dfg.value_lists)
+        .map(|a| a.as_value().map(|v| func.dfg.resolve_aliases(v)))
+        .collect()
+    else {
+        return;
+    };
+    let Some(done_args): Option<Vec<Value>> = d_done
+        .args(&func.dfg.value_lists)
+        .map(|a| a.as_value().map(|v| func.dfg.resolve_aliases(v)))
+        .collect()
+    else {
+        return;
+    };
+    let inner_params: Vec<Value> = func.dfg.block_params(inner).to_vec();
+    if back_args.len() != inner_params.len() || back_args != done_args {
+        return;
+    }
+
+    let Some(outer_term) = func.layout.last_inst(outer) else {
+        return;
+    };
+    let InstructionData::Brif {
+        opcode: Opcode::Brif,
+        blocks: [od_done, od_inner],
+        ..
+    } = func.dfg.insts[outer_term]
+    else {
+        return;
+    };
+    if od_done.block(&func.dfg.value_lists) != batch_done
+        || od_inner.block(&func.dfg.value_lists) != inner
+    {
+        return;
+    }
+    let Some(outer_args): Option<Vec<Value>> = od_inner
+        .args(&func.dfg.value_lists)
+        .map(|a| a.as_value().map(|v| func.dfg.resolve_aliases(v)))
+        .collect()
+    else {
+        return;
+    };
+    if outer_args.len() != inner_params.len() {
+        return;
+    }
+
+    let done_val = func.dfg.resolve_aliases(done_val);
+    let ValueDef::Result(done_inst, 0) = func.dfg.value_def(done_val) else {
+        return;
+    };
+    if func.layout.inst_block(done_inst) != Some(inner) {
+        return;
+    }
+
+    let all_insts: Vec<Inst> = func.layout.block_insts(inner).collect();
+    let raw_body: Vec<Inst> = all_insts
+        .into_iter()
+        .filter(|&i| i != inner_term && i != done_inst)
+        .collect();
+    if raw_body.is_empty() {
+        return;
+    }
+
+    let is_const_nonzero = |v: Value| -> bool {
+        let v = func.dfg.resolve_aliases(v);
+        matches!(
+            func.dfg.value_def(v),
+            ValueDef::Result(di, 0)
+                if matches!(
+                    func.dfg.insts[di],
+                    InstructionData::UnaryImm {
+                        opcode: Opcode::Iconst,
+                        imm,
+                    } if i64::from(imm) != 0
+                )
+        )
+    };
+    let is_unroll_safe = |inst: Inst| -> bool {
+        let data = &func.dfg.insts[inst];
+        let op = data.opcode();
+        if op.can_store()
+            || op.is_call()
+            || op.is_branch()
+            || op.is_terminator()
+            || op.other_side_effects()
+            || matches!(
+                data,
+                InstructionData::MultiAry { .. }
+                    | InstructionData::CallIndirect { .. }
+                    | InstructionData::BranchTable { .. }
+            )
+        {
+            return false;
+        }
+        if !op.can_trap() {
+            return true;
+        }
+        // `udiv`/`urem` with a non-zero constant divisor cannot trap.
+        matches!(
+            *data,
+            InstructionData::Binary {
+                opcode: Opcode::Udiv | Opcode::Urem,
+                args: [_, rhs],
+            } if is_const_nonzero(rhs)
+        )
+    };
+
+    let mut inner_defs: HashSet<Value> = inner_params.iter().copied().collect();
+    for &inst in &raw_body {
+        if !is_unroll_safe(inst) {
+            return;
+        }
+        inner_defs.extend(func.dfg.inst_results(inst).iter().copied());
+    }
+    inner_defs.extend(func.dfg.inst_results(done_inst).iter().copied());
+
+    // Ensure no value defined inside `inner` escapes directly to another block.
+    for b in func.layout.blocks() {
+        if b == inner {
+            continue;
+        }
+        for inst in func.layout.block_insts(b) {
+            if func
+                .dfg
+                .inst_values(inst)
+                .any(|v| inner_defs.contains(&func.dfg.resolve_aliases(v)))
+            {
+                return;
+            }
+        }
+    }
+
+    // Filter out dead pure instructions (e.g. `icmp`s whose `trapnz` was removed
+    // by `loop_overflow`) so we neither clone dead code 4x nor let dead uses
+    // block pure `iadd` accumulator tree-reduction.
+    let mut live_insts: HashSet<Inst> = HashSet::new();
+    let mut work: Vec<Value> = back_args.clone();
+    work.extend(
+        func.dfg
+            .inst_values(done_inst)
+            .map(|v| func.dfg.resolve_aliases(v)),
+    );
+    while let Some(v) = work.pop() {
+        if let ValueDef::Result(di, _) = func.dfg.value_def(v) {
+            if func.layout.inst_block(di) == Some(inner) && di != done_inst && live_insts.insert(di)
+            {
+                work.extend(
+                    func.dfg
+                        .inst_values(di)
+                        .map(|a| func.dfg.resolve_aliases(a)),
+                );
+            }
+        }
+    }
+    let body_insts: Vec<Inst> = raw_body
+        .into_iter()
+        .filter(|i| live_insts.contains(i))
+        .collect();
+    if body_insts.is_empty() || body_insts.len() > MAX_UNROLL4_BODY_INSTS {
+        return;
+    }
+
+    // Identify pure `iadd` accumulators `p_j' = iadd(p_j, delta)` where `p_j`
+    // is read only by that `iadd` and `p_j'` is used only as `back_args[j]`,
+    // so the 4 unrolled additions can be tree-reduced as `p + ((d0+d1)+(d2+d3))`.
+    let mut use_counts: HashMap<Value, usize> = HashMap::new();
+    for &inst in &body_insts {
+        for v in func.dfg.inst_values(inst) {
+            *use_counts
+                .entry(func.dfg.resolve_aliases(v))
+                .or_insert(0) += 1;
+        }
+    }
+    for &v in &back_args {
+        *use_counts.entry(v).or_insert(0) += 1;
+    }
+    // `done_inst` may also use `back_args[iv_idx]` (and must not block non-iv accums).
+    for v in func.dfg.inst_values(done_inst) {
+        *use_counts
+            .entry(func.dfg.resolve_aliases(v))
+            .or_insert(0) += 1;
+    }
+
+    // Map `accum_inst -> (param_idx, delta_val)`.
+    let mut accum_insts: HashMap<Inst, (usize, Value)> = HashMap::new();
+    let mut accum_by_param: HashMap<usize, Value> = HashMap::new();
+    for (j, &p) in inner_params.iter().enumerate() {
+        if j == iv_idx || func.dfg.value_type(p) != types::I64 {
+            continue;
+        }
+        let next_v = back_args[j];
+        if next_v == p {
+            continue;
+        }
+        let ValueDef::Result(add_inst, 0) = func.dfg.value_def(next_v) else {
+            continue;
+        };
+        if !body_insts.contains(&add_inst) {
+            continue;
+        }
+        if use_counts.get(&p).copied() != Some(1) || use_counts.get(&next_v).copied() != Some(1) {
+            continue;
+        }
+        if let InstructionData::Binary {
+            opcode: Opcode::Iadd,
+            args: [a, b],
+        } = func.dfg.insts[add_inst]
+        {
+            let ra = func.dfg.resolve_aliases(a);
+            let rb = func.dfg.resolve_aliases(b);
+            let delta = if ra == p && rb != p {
+                rb
+            } else if rb == p && ra != p {
+                ra
+            } else {
+                continue;
+            };
+            accum_insts.insert(add_inst, (j, delta));
+            accum_by_param.insert(j, delta);
+        }
+    }
+
+    // Commit: create `check4`, `inner4`, `after4` right before `inner`.
+    let check4 = func.dfg.make_block();
+    let (inner4, p4) = block_like(func, &inner_params);
+    let (after4, pa) = block_like(func, &inner_params);
+    func.layout.insert_block(check4, inner);
+    func.layout.insert_block(inner4, inner);
+    func.layout.insert_block(after4, inner);
+
+    let as_args = |vs: &[Value]| vs.iter().map(|&v| BlockArg::Value(v)).collect::<Vec<_>>();
+    let outer_args_ba = as_args(&outer_args);
+
+    // Compute `stop4 = stop - ((stop - from) & 3)` in `outer` before its `brif`
+    // and route `outer`'s loop-entry arm to `check4`.
+    let stop4 = {
+        let mut cur = FuncCursor::new(func).at_inst(outer_term);
+        let span = cur.ins().isub(stop, from);
+        let rem = cur.ins().band_imm(span, 3);
+        cur.ins().isub(stop, rem)
+    };
+    {
+        let dfg = &mut func.dfg;
+        let dest = &mut dfg.insts[outer_term]
+            .branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables)[1];
+        dest.set_block(check4, &mut dfg.value_lists);
+        dest.clear(&mut dfg.value_lists);
+    }
+
+    // `check4`: enter `inner4` if `from < stop4`, else go directly to 1x `inner`.
+    {
+        let mut cur = FuncCursor::new(func).at_bottom(check4);
+        let skip4 = cur
+            .ins()
+            .icmp(IntCC::SignedGreaterThanOrEqual, from, stop4);
+        cur.ins()
+            .brif(skip4, inner, &outer_args_ba, inner4, &outer_args_ba);
+    }
+
+    // `inner4`: clone `body_insts` 4 times, tree-reducing pure `iadd` accums.
+    let mut cur_state: Vec<Value> = p4.clone();
+    let mut accum_deltas: HashMap<usize, Vec<Value>> = HashMap::new();
+    for _pass in 0..4 {
+        let mut val_map: HashMap<Value, Value> = inner_params
+            .iter()
+            .copied()
+            .zip(cur_state.iter().copied())
+            .collect();
+        for &orig_inst in &body_insts {
+            if let Some(&(param_idx, delta)) = accum_insts.get(&orig_inst) {
+                let mapped_delta = val_map.get(&delta).copied().unwrap_or(delta);
+                accum_deltas.entry(param_idx).or_default().push(mapped_delta);
+                continue;
+            }
+            let copy = copy_inst(func, orig_inst, inner4, &val_map);
+            let orig_res: Vec<Value> = func.dfg.inst_results(orig_inst).to_vec();
+            let new_res: Vec<Value> = func.dfg.inst_results(copy).to_vec();
+            for (or, nr) in orig_res.into_iter().zip(new_res.into_iter()) {
+                val_map.insert(or, nr);
+            }
+        }
+        cur_state = back_args
+            .iter()
+            .enumerate()
+            .map(|(j, &ba)| {
+                if accum_by_param.contains_key(&j) {
+                    p4[j]
+                } else {
+                    val_map.get(&ba).copied().unwrap_or(ba)
+                }
+            })
+            .collect();
+    }
+
+    // Emit tree-reduced `p + ((d0 + d1) + (d2 + d3))` for each pure `iadd` accum.
+    {
+        let mut cur = FuncCursor::new(func).at_bottom(inner4);
+        for (j, deltas) in accum_deltas {
+            let d01 = cur.ins().iadd(deltas[0], deltas[1]);
+            let d23 = cur.ins().iadd(deltas[2], deltas[3]);
+            let d0123 = cur.ins().iadd(d01, d23);
+            cur_state[j] = cur.ins().iadd(p4[j], d0123);
+        }
+        let done4 = cur
+            .ins()
+            .icmp(IntCC::SignedGreaterThanOrEqual, cur_state[iv_idx], stop4);
+        let next_ba = as_args(&cur_state);
+        cur.ins()
+            .brif(done4, after4, &next_ba, inner4, &next_ba);
+    }
+
+    // `after4`: if `iv >= stop` go to `batch_done`, else run 1x `inner` tail.
+    {
+        let mut cur = FuncCursor::new(func).at_bottom(after4);
+        let done_all = cur
+            .ins()
+            .icmp(IntCC::SignedGreaterThanOrEqual, pa[iv_idx], stop);
+        let pa_ba = as_args(&pa);
+        cur.ins()
+            .brif(done_all, batch_done, &pa_ba, inner, &pa_ba);
+    }
 }
 
 /// Batch the safepoints of every innermost counted loop in `func` that calls
@@ -531,10 +931,17 @@ pub(crate) fn batch_loop_polls(func: &mut Function, yield_idx: u32) -> bool {
             counted(func, &cfg, &domtree, &loops, lp, &blocks, &copies, yield_idx)
         })
         .collect();
+    let mut batches: Vec<SplitBatch> = Vec::with_capacity(found.len());
     for lp in found.iter().rev() {
-        split(func, lp);
+        batches.push(split(func, lp));
     }
-    !found.is_empty()
+    if !batches.is_empty() {
+        stack_slot_elim::merge_single_pred_jumps(func);
+        for batch in &batches {
+            unroll4_pure_inner(func, batch);
+        }
+    }
+    !batches.is_empty()
 }
 
 #[cfg(test)]
@@ -667,5 +1074,87 @@ mod tests {
         for step in [0, -1, 2] {
             assert!(!batch_loop_polls(&mut counted_loop(step, false), YIELD));
         }
+    }
+
+    #[test]
+    fn unrolls_pure_inner_loop_4x_with_tree_reduced_iadd_accum() {
+        let mut func = Function::new();
+        func.signature.params.push(AbiParam::new(types::I64));
+        func.signature.returns.push(AbiParam::new(types::I64));
+        let mut ctx = FunctionBuilderContext::new();
+        let mut b = FunctionBuilder::new(&mut func, &mut ctx);
+        let name = b.func.declare_imported_user_function(UserExternalName {
+            namespace: 0,
+            index: YIELD,
+        });
+        let sig = b.import_signature(Signature::new(cranelift::codegen::isa::CallConv::SystemV));
+        let yield_ref = b.import_function(ExtFuncData {
+            name: ExternalName::User(name),
+            signature: sig,
+            colocated: false,
+            patchable: false,
+        });
+        let flag = b.create_global_value(GlobalValueData::Symbol {
+            name: ExternalName::testcase("doorbell"),
+            offset: Imm64::new(0),
+            colocated: false,
+            tls: false,
+        });
+        let blocks: Vec<Block> = (0..6).map(|_| b.create_block()).collect();
+        let [entry, header, body, call, cont, exit] = blocks[..] else {
+            unreachable!()
+        };
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let n = b.block_params(entry)[0];
+        let zero = b.ins().iconst(types::I64, 0);
+        b.ins().jump(header, &[zero.into(), zero.into()]);
+
+        let i = b.append_block_param(header, types::I64);
+        let sum = b.append_block_param(header, types::I64);
+        b.switch_to_block(header);
+        let more = b.ins().icmp(IntCC::SignedLessThan, i, n);
+        b.ins().brif(more, body, &[], exit, &[sum.into()]);
+
+        b.switch_to_block(body);
+        let prod = b.ins().imul_imm(i, 3);
+        let next_sum = b.ins().iadd(sum, prod);
+        let next_i = b.ins().iadd_imm(i, 1);
+        let addr = b.ins().global_value(types::I64, flag);
+        let word = b.ins().load(types::I32, MemFlags::new(), addr, 0);
+        let set = b.ins().icmp_imm(IntCC::NotEqual, word, 0);
+        b.set_cold_block(call);
+        b.ins().brif(set, call, &[], cont, &[]);
+
+        b.switch_to_block(call);
+        b.ins().call(yield_ref, &[]);
+        b.ins().jump(cont, &[]);
+
+        b.switch_to_block(cont);
+        b.ins().jump(header, &[next_i.into(), next_sum.into()]);
+
+        let ret = b.append_block_param(exit, types::I64);
+        b.switch_to_block(exit);
+        b.ins().return_(&[ret]);
+        b.seal_all_blocks();
+        b.finalize();
+        verify(&func);
+
+        assert!(batch_loop_polls(&mut func, YIELD));
+        verify(&func);
+
+        // Expect a 4x-unrolled inner loop block containing 4 `imul_imm` instructions.
+        let has_unrolled4 = func.layout.blocks().any(|blk| {
+            func.layout
+                .block_insts(blk)
+                .filter(|&inst| func.dfg.insts[inst].opcode() == Opcode::ImulImm)
+                .count()
+                == 4
+        });
+        assert!(
+            has_unrolled4,
+            "expected 4x unrolled inner loop:\n{}",
+            func.display()
+        );
     }
 }

@@ -57,6 +57,18 @@ fn float_behind(func: &Function, v: Value) -> Option<Value> {
     (is_type(func, v, types::I64) && is_type(func, arg, types::F64)).then_some(arg)
 }
 
+/// Constant I64 bits behind `v`, when `v` is defined by an `iconst`.
+fn iconst_bits(func: &Function, v: Value) -> Option<u64> {
+    let def = defining(func, v)?;
+    match func.dfg.insts[def] {
+        InstructionData::UnaryImm {
+            opcode: Opcode::Iconst,
+            imm,
+        } if is_type(func, v, types::I64) => Some(imm.bits() as u64),
+        _ => None,
+    }
+}
+
 /// Rewrite the casts in `func`. Runs after the passes that match on I64 words.
 pub(crate) fn keep_floats_in_registers(func: &mut Function) {
     let blocks: Vec<Block> = func.layout.blocks().collect();
@@ -303,10 +315,61 @@ fn fold_casts(func: &mut Function, blocks: &[Block]) {
                     func.layout.remove_inst(inst);
                     continue;
                 }
-                // a load whose word nothing else reads
+                if let Some(bits) = iconst_bits(func, word) {
+                    let f = cranelift::codegen::ir::immediates::Ieee64::with_bits(bits);
+                    func.dfg.clear_results(inst);
+                    func.dfg.replace(inst).f64const(f);
+                    let loaded = func.dfg.first_result(inst);
+                    func.dfg.change_to_alias(result, loaded);
+                    continue;
+                }
+                // a load or select whose word nothing else reads
                 let Some(def) = defining(func, word) else { continue };
                 if uses.get(&word) != Some(&1) {
                     continue;
+                }
+                if let InstructionData::Ternary {
+                    opcode: Opcode::Select,
+                    args: [cond, a, b],
+                } = func.dfg.insts[def]
+                {
+                    let fa = float_behind(func, a);
+                    let fb = float_behind(func, b);
+                    let ca = iconst_bits(func, a);
+                    let cb = iconst_bits(func, b);
+                    if (fa.is_some() || ca.is_some()) && (fb.is_some() || cb.is_some()) {
+                        let fa = match fa {
+                            Some(f) => f,
+                            None => {
+                                let mut cur = FuncCursor::new(func).at_inst(def);
+                                cur.use_srcloc(def);
+                                cur.ins().f64const(
+                                    cranelift::codegen::ir::immediates::Ieee64::with_bits(
+                                        ca.unwrap(),
+                                    ),
+                                )
+                            }
+                        };
+                        let fb = match fb {
+                            Some(f) => f,
+                            None => {
+                                let mut cur = FuncCursor::new(func).at_inst(def);
+                                cur.use_srcloc(def);
+                                cur.ins().f64const(
+                                    cranelift::codegen::ir::immediates::Ieee64::with_bits(
+                                        cb.unwrap(),
+                                    ),
+                                )
+                            }
+                        };
+                        func.dfg.clear_results(inst);
+                        func.layout.remove_inst(inst);
+                        func.dfg.clear_results(def);
+                        func.dfg.replace(def).select(cond, fa, fb);
+                        let selected = func.dfg.first_result(def);
+                        func.dfg.change_to_alias(result, selected);
+                        continue;
+                    }
                 }
                 if let InstructionData::Load {
                     opcode: Opcode::Load,
@@ -435,5 +498,48 @@ mod tests {
         let total = func.dfg.block_params(header)[1];
         assert_eq!(func.dfg.value_type(total), types::I64);
         assert!(casts(&func) <= before);
+    }
+
+    #[test]
+    fn folds_bitcast_of_iconst_and_select_to_float_ops() {
+        let mut func = Function::new();
+        func.signature.params.push(AbiParam::new(types::F64));
+        func.signature.returns.push(AbiParam::new(types::F64));
+
+        let mut ctx = FunctionBuilderContext::new();
+        let mut b = FunctionBuilder::new(&mut func, &mut ctx);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+
+        let x = b.block_params(entry)[0];
+        let zero_bits = b.ins().iconst(types::I64, 0);
+        let zero_f = b.ins().bitcast(types::F64, MemFlags::new(), zero_bits);
+        let nonneg = b.ins().fcmp(FloatCC::GreaterThanOrEqual, x, zero_f);
+        let sq = b.ins().sqrt(x);
+        let sq_bits = b.ins().bitcast(types::I64, MemFlags::new(), sq);
+        let nan_bits = b.ins().iconst(types::I64, 0x7ff8_0000_0000_0000_u64 as i64);
+        let sel_bits = b.ins().select(nonneg, sq_bits, nan_bits);
+        let out = b.ins().bitcast(types::F64, MemFlags::new(), sel_bits);
+        b.ins().return_(&[out]);
+        b.seal_all_blocks();
+        b.finalize();
+
+        verify(&func);
+        keep_floats_in_registers(&mut func);
+        verify(&func);
+
+        let clif = format!("{}", func.display());
+        assert!(
+            clif.contains("select.f64") || clif.contains("f64const"),
+            "expected float const/select in:\n{clif}"
+        );
+        // The return value should come directly from a float `select` without
+        // a trailing `bitcast.f64`.
+        let ret_inst = func.layout.last_inst(entry).unwrap();
+        let ret_val = func.dfg.resolve_aliases(func.dfg.inst_args(ret_inst)[0]);
+        let ret_def = defining(&func, ret_val).expect("return value defined by inst");
+        assert_eq!(func.dfg.insts[ret_def].opcode(), Opcode::Select);
+        assert_eq!(func.dfg.value_type(ret_val), types::F64);
     }
 }

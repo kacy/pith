@@ -75,7 +75,7 @@ struct SearchPlan:
 
 enum WorkItem:
     Dir(String, Int, List[IgnoreRule])
-    FileBatch(List[String])
+    DirFileBatch(String, List[String])
 
 fn default_config() -> GrepConfig:
     return GrepConfig(
@@ -92,6 +92,30 @@ fn default_config() -> GrepConfig:
 
 fn is_default_ignored(name: String) -> Bool:
     return name == ".git" or name == "target" or name == "node_modules"
+
+fn is_default_ignored_span(slab: Bytes, off: Int, nlen: Int) -> Bool:
+    if nlen == 4:
+        return slab[off] == 46 and slab[off + 1] == 103 and slab[off + 2] == 105 and slab[off + 3] == 116
+    if nlen == 6:
+        return slab[off] == 116 and slab[off + 1] == 97 and slab[off + 2] == 114 and slab[off + 3] == 103 and slab[off + 4] == 101 and slab[off + 5] == 116
+    if nlen == 12:
+        return slab[off] == 110 and slab[off + 1] == 111 and slab[off + 2] == 100 and slab[off + 3] == 101 and slab[off + 4] == 95 and slab[off + 5] == 109 and slab[off + 6] == 111 and slab[off + 7] == 100 and slab[off + 8] == 117 and slab[off + 9] == 108 and slab[off + 10] == 101 and slab[off + 11] == 115
+    return false
+
+fn slab_has_gitignore(slab: Bytes) -> Bool:
+    mut pos := 0
+    slen := slab.len()
+    while pos + 3 <= slen:
+        kind := slab[pos]
+        nlen := slab[pos + 1] + slab[pos + 2] * 256
+        name_off := pos + 3
+        pos = name_off + nlen
+        if pos > slen:
+            break
+        if kind == 70 and nlen == 10:
+            if slab[name_off] == 46 and slab[name_off + 1] == 103 and slab[name_off + 2] == 105 and slab[name_off + 3] == 116 and slab[name_off + 4] == 105 and slab[name_off + 5] == 103 and slab[name_off + 6] == 110 and slab[name_off + 7] == 111 and slab[name_off + 8] == 114 and slab[name_off + 9] == 101:
+                return true
+    return false
 
 fn has_glob_wild(s: String) -> Bool:
     mut i := 0
@@ -1006,8 +1030,11 @@ fn read_gitignore_bounded(file_path: String) -> String:
         return ""
     return raw.to_string_utf8() catch ""
 
-fn search_large_file_sequential(file_path: String, fsize: Int, first_data: Bytes, plan: SearchPlan, cfg: GrepConfig, show_filename: Bool, buf: ByteBuffer, out_mu: Mutex) -> Int:
-    if not cfg.search_binary and looks_binary(first_data):
+fn search_large_file_sequential(file_path: String, rf: fs.ReadFile, fsize: Int, plan: SearchPlan, cfg: GrepConfig, show_filename: Bool, buf: ByteBuffer, out_mu: Mutex) -> Int:
+    mut cur := rf.pread(0, STREAM_READ_BYTES) catch bytes.empty()
+    if cur.len() == 0:
+        return 0
+    if not cfg.search_binary and looks_binary(cur):
         return 0
     chunk_cfg := clone_config(cfg)
     is_count_per_file := match cfg.mode:
@@ -1018,7 +1045,6 @@ fn search_large_file_sequential(file_path: String, fsize: Int, first_data: Bytes
     mut total := 0
     mut offset := 0
     mut base_line_no := 1
-    mut cur := first_data
     while offset < fsize:
         if cur.len() == 0:
             break
@@ -1036,7 +1062,10 @@ fn search_large_file_sequential(file_path: String, fsize: Int, first_data: Bytes
                 if ext_req > MAX_LONG_LINE_TAIL:
                     ext_req = MAX_LONG_LINE_TAIL
                 if ext_req > cur.len():
-                    cur = fs.read_bytes_range(file_path, offset, ext_req) catch cur
+                    cur = bytes.empty()
+                    cur = rf.pread(offset, ext_req) catch bytes.empty()
+                    if cur.len() == 0:
+                        break
                     ext_nl := bytes.index_of_byte_from(cur, 10, usable)
                     if ext_nl >= 0:
                         usable = ext_nl + 1
@@ -1061,7 +1090,8 @@ fn search_large_file_sequential(file_path: String, fsize: Int, first_data: Bytes
         mut req := STREAM_READ_BYTES
         if rem < req:
             req = rem
-        cur = fs.read_bytes_range(file_path, offset, req) catch:
+        cur = bytes.empty()
+        cur = rf.pread(offset, req) catch:
             break
     if is_count_per_file and total > 0:
         if show_filename:
@@ -1073,18 +1103,21 @@ fn search_large_file_sequential(file_path: String, fsize: Int, first_data: Bytes
     return total
 
 fn search_file_into(file_path: String, plan: SearchPlan, cfg: GrepConfig, show_filename: Bool, buf: ByteBuffer, out_mu: Mutex) -> Int:
-    # Use read_bytes_range (O_NONBLOCK + regular-file fstat + bounded size) so
-    # direct FIFO/device arguments cannot hang or OOM. Without context lines,
-    # stream large files in STREAM_READ_BYTES chunks so buffers stay L2-resident
-    # and avoid millions of bytes of mmap page-fault churn.
+    # Use open_read (O_NONBLOCK + regular-file fstat) so direct FIFO/device
+    # arguments cannot hang or OOM. Without context lines, stream large files
+    # in STREAM_READ_BYTES chunks over one open fd with 1-buffer recycling.
+    rf := fs.open_read(file_path) catch:
+        return 0
+    defer rf.close()
+    fsize := rf.size
+    if fsize <= 0:
+        return 0
     has_ctx := cfg.before_context > 0 or cfg.after_context > 0
     read_limit := if has_ctx: MAX_SINGLE_READ_BYTES else: STREAM_READ_BYTES
-    data := fs.read_bytes_range(file_path, 0, read_limit) catch:
+    if fsize > read_limit:
+        return search_large_file_sequential(file_path, rf, fsize, plan, cfg, show_filename, buf, out_mu)
+    data := rf.pread(0, fsize) catch:
         return 0
-    if data.len() == read_limit:
-        fsize := fs.size(file_path) catch data.len()
-        if fsize > read_limit:
-            return search_large_file_sequential(file_path, fsize, data, plan, cfg, show_filename, buf, out_mu)
     m := search_bytes_plan(file_path, data, plan, cfg, show_filename, false, buf)
     flush_buf_if_needed(buf, cfg.stream_stdout, out_mu, false)
     return m
@@ -1121,58 +1154,113 @@ fn search_file_batch_into(batch_files: List[String], plan: SearchPlan, cfg: Grep
     flush_buf_if_needed(buf, cfg.stream_stdout, out_mu, false)
     return total
 
+fn rules_need_full_path(rules: List[IgnoreRule]) -> Bool:
+    for r in rules:
+        if r.has_slash:
+            return true
+    return false
+
+fn search_dir_file_batch_into(dir_path: String, batch_names: List[String], plan: SearchPlan, cfg: GrepConfig, show_filename: Bool, buf: ByteBuffer, out_mu: Mutex, files_matched: List[Int]) -> Int:
+    if batch_names.len() == 0:
+        return 0
+    contents := fs.read_dir_files(dir_path, batch_names)
+    is_summary := match cfg.mode:
+        OutputMode.SummaryTotal => true
+        _ => false
+    mut prefix := ""
+    mut total := 0
+    mut i := 0
+    while i < contents.len() and i < batch_names.len():
+        data := contents[i]
+        if data.len() > 0:
+            mut m := 0
+            if is_summary:
+                m = search_bytes_plan("", data, plan, cfg, false, false, buf)
+            elif not plan.use_regex and find_next_literal(data, plan, 0) < 0:
+                m = 0
+            else:
+                if prefix.len() == 0:
+                    prefix = dir_prefix(dir_path)
+                m = search_bytes_plan(prefix + batch_names[i], data, plan, cfg, show_filename, false, buf)
+            if m > 0:
+                total += m
+                files_matched[0] = files_matched[0] + 1
+        else:
+            if prefix.len() == 0:
+                prefix = dir_prefix(dir_path)
+            full_path := prefix + batch_names[i]
+            fsize := fs.size(full_path) catch 0
+            if fsize > 0:
+                m := search_file_into(full_path, plan, cfg, show_filename, buf, out_mu)
+                if m > 0:
+                    total += m
+                    files_matched[0] = files_matched[0] + 1
+        i += 1
+    flush_buf_if_needed(buf, cfg.stream_stdout, out_mu, false)
+    return total
+
 fn walk_and_search(dir_path: String, depth: Int, rules: List[IgnoreRule], plan: SearchPlan, cfg: GrepConfig, buf: ByteBuffer, out_mu: Mutex, files_matched: List[Int]) -> Int:
     if depth > MAX_WALK_DEPTH:
         return 0
-    raw := fs.list_typed_raw_nofollow(dir_path) catch:
+    slab := fs.dir_slab(dir_path, 0) catch:
         return 0
-    prefix := dir_prefix(dir_path)
+    mut prefix := ""
     mut active_rules := rules
-    if cfg.use_default_ignores:
-        for item in raw:
-            if item.len() == 12 and ord(item[0]) == 70 and item == "F/.gitignore":
-                gi_text := read_gitignore_bounded(prefix + ".gitignore")
-                if gi_text.len() > 0:
-                    active_rules = clone_rules(rules)
-                    append_gitignore_rules(dir_path, gi_text, active_rules)
-                break
-    need_path_for_filter := (cfg.use_default_ignores and active_rules.len() > 0) or cfg.globs.len() > 0
+    if cfg.use_default_ignores and slab_has_gitignore(slab):
+        prefix = dir_prefix(dir_path)
+        gi_text := read_gitignore_bounded(prefix + ".gitignore")
+        if gi_text.len() > 0:
+            active_rules = clone_rules(rules)
+            append_gitignore_rules(dir_path, gi_text, active_rules)
+    need_path_for_filter := (cfg.use_default_ignores and rules_need_full_path(active_rules)) or cfg.globs.len() > 0
     mut total := 0
     mut batch: List[String] := []
-    for item in raw:
-        if item.len() < 3:
-            continue
-        kind := ord(item[0])
-        if kind != 68 and kind != 70:
+    mut pos := 0
+    slen := slab.len()
+    while pos + 3 <= slen:
+        kind := slab[pos]
+        nlen := slab[pos + 1] + slab[pos + 2] * 256
+        name_off := pos + 3
+        pos = name_off + nlen
+        if pos > slen:
+            break
+        if (kind != 68 and kind != 70) or nlen == 0:
             continue
         is_dir := kind == 68
-        if not cfg.include_hidden and ord(item[2]) == 46:
+        if not cfg.include_hidden and slab[name_off] == 46:
             continue
-        name := item.substring(2, item.len())
+        if cfg.use_default_ignores and is_default_ignored_span(slab, name_off, nlen):
+            continue
+        name := bytes.substring_utf8(slab, name_off, name_off + nlen) catch ""
+        if name.len() == 0:
+            continue
         if not need_path_for_filter:
             if should_skip_entry(name, "", is_dir, cfg, active_rules):
                 continue
-            full_path := prefix + name
             if is_dir:
-                total += walk_and_search(full_path, depth + 1, active_rules, plan, cfg, buf, out_mu, files_matched)
+                if prefix.len() == 0:
+                    prefix = dir_prefix(dir_path)
+                total += walk_and_search(prefix + name, depth + 1, active_rules, plan, cfg, buf, out_mu, files_matched)
             else:
-                batch.push(full_path)
+                batch.push(name)
                 if batch.len() >= FILE_BATCH_SIZE:
-                    total += search_file_batch_into(batch, plan, cfg, true, buf, out_mu, files_matched)
+                    total += search_dir_file_batch_into(dir_path, batch, plan, cfg, true, buf, out_mu, files_matched)
                     batch = []
         else:
+            if prefix.len() == 0:
+                prefix = dir_prefix(dir_path)
             full_path := prefix + name
             if should_skip_entry(name, full_path, is_dir, cfg, active_rules):
                 continue
             if is_dir:
                 total += walk_and_search(full_path, depth + 1, active_rules, plan, cfg, buf, out_mu, files_matched)
             else:
-                batch.push(full_path)
+                batch.push(name)
                 if batch.len() >= FILE_BATCH_SIZE:
-                    total += search_file_batch_into(batch, plan, cfg, true, buf, out_mu, files_matched)
+                    total += search_dir_file_batch_into(dir_path, batch, plan, cfg, true, buf, out_mu, files_matched)
                     batch = []
     if batch.len() > 0:
-        total += search_file_batch_into(batch, plan, cfg, true, buf, out_mu, files_matched)
+        total += search_dir_file_batch_into(dir_path, batch, plan, cfg, true, buf, out_mu, files_matched)
     return total
 
 fn dir_worker(jobs: Channel[WorkItem], pending: AtomicInt, cfg: GrepConfig, out_mu: Mutex) -> GrepResult:
@@ -1186,50 +1274,62 @@ fn dir_worker(jobs: Channel[WorkItem], pending: AtomicInt, cfg: GrepConfig, out_
         match task:
             WorkItem.Dir(dir_path, depth, rules) =>
                 if depth <= MAX_WALK_DEPTH:
-                    raw := fs.list_typed_raw_nofollow(dir_path) catch []
-                    prefix := dir_prefix(dir_path)
+                    slab := fs.dir_slab(dir_path, 0) catch bytes.empty()
+                    mut prefix := ""
                     mut active_rules := rules
-                    if cfg.use_default_ignores:
-                        for item in raw:
-                            if item.len() == 12 and ord(item[0]) == 70 and item == "F/.gitignore":
-                                gi_text := read_gitignore_bounded(prefix + ".gitignore")
-                                if gi_text.len() > 0:
-                                    active_rules = clone_rules(rules)
-                                    append_gitignore_rules(dir_path, gi_text, active_rules)
-                                break
-                    need_path_for_filter := (cfg.use_default_ignores and active_rules.len() > 0) or cfg.globs.len() > 0
+                    if cfg.use_default_ignores and slab_has_gitignore(slab):
+                        prefix = dir_prefix(dir_path)
+                        gi_text := read_gitignore_bounded(prefix + ".gitignore")
+                        if gi_text.len() > 0:
+                            active_rules = clone_rules(rules)
+                            append_gitignore_rules(dir_path, gi_text, active_rules)
+                    need_path_for_filter := (cfg.use_default_ignores and rules_need_full_path(active_rules)) or cfg.globs.len() > 0
                     mut local_files: List[String] := []
-                    for item in raw:
-                        if item.len() < 3:
-                            continue
-                        kind := ord(item[0])
-                        if kind != 68 and kind != 70:
+                    mut pos := 0
+                    slen := slab.len()
+                    while pos + 3 <= slen:
+                        kind := slab[pos]
+                        nlen := slab[pos + 1] + slab[pos + 2] * 256
+                        name_off := pos + 3
+                        pos = name_off + nlen
+                        if pos > slen:
+                            break
+                        if (kind != 68 and kind != 70) or nlen == 0:
                             continue
                         is_dir := kind == 68
-                        if not cfg.include_hidden and ord(item[2]) == 46:
+                        if not cfg.include_hidden and slab[name_off] == 46:
                             continue
-                        name := item.substring(2, item.len())
+                        if cfg.use_default_ignores and is_default_ignored_span(slab, name_off, nlen):
+                            continue
+                        name := bytes.substring_utf8(slab, name_off, name_off + nlen) catch ""
+                        if name.len() == 0:
+                            continue
                         mut full_path := ""
                         if not need_path_for_filter:
                             if should_skip_entry(name, "", is_dir, cfg, active_rules):
                                 continue
-                            full_path = prefix + name
                         else:
+                            if prefix.len() == 0:
+                                prefix = dir_prefix(dir_path)
                             full_path = prefix + name
                             if should_skip_entry(name, full_path, is_dir, cfg, active_rules):
                                 continue
                         if is_dir:
                             if depth < MAX_WALK_DEPTH:
+                                if full_path.len() == 0:
+                                    if prefix.len() == 0:
+                                        prefix = dir_prefix(dir_path)
+                                    full_path = prefix + name
                                 pending.fetch_add(1)
                                 child_rules := clone_rules(active_rules)
                                 if not jobs.try_send(WorkItem.Dir(full_path, depth + 1, child_rules)):
                                     pending.fetch_sub(1)
                                     total += walk_and_search(full_path, depth + 1, active_rules, plan, cfg, buf, out_mu, files_matched)
                         else:
-                            local_files.push(full_path)
+                            local_files.push(name)
                     nfiles := local_files.len()
                     if nfiles <= FILE_BATCH_SIZE:
-                        total += search_file_batch_into(local_files, plan, cfg, true, buf, out_mu, files_matched)
+                        total += search_dir_file_batch_into(dir_path, local_files, plan, cfg, true, buf, out_mu, files_matched)
                     else:
                         mut off := FILE_BATCH_SIZE
                         while off < nfiles:
@@ -1240,19 +1340,19 @@ fn dir_worker(jobs: Channel[WorkItem], pending: AtomicInt, cfg: GrepConfig, out_
                             for k in off..end:
                                 batch.push(local_files[k])
                             pending.fetch_add(1)
-                            if not jobs.try_send(WorkItem.FileBatch(batch)):
+                            if not jobs.try_send(WorkItem.DirFileBatch(dir_path, batch)):
                                 pending.fetch_sub(1)
                                 mut fallback_batch: List[String] := []
                                 for k in off..end:
                                     fallback_batch.push(local_files[k])
-                                total += search_file_batch_into(fallback_batch, plan, cfg, true, buf, out_mu, files_matched)
+                                total += search_dir_file_batch_into(dir_path, fallback_batch, plan, cfg, true, buf, out_mu, files_matched)
                             off = end
                         mut first_batch: List[String] := []
                         for k in 0..FILE_BATCH_SIZE:
                             first_batch.push(local_files[k])
-                        total += search_file_batch_into(first_batch, plan, cfg, true, buf, out_mu, files_matched)
-            WorkItem.FileBatch(batch_files) =>
-                total += search_file_batch_into(batch_files, plan, cfg, true, buf, out_mu, files_matched)
+                        total += search_dir_file_batch_into(dir_path, first_batch, plan, cfg, true, buf, out_mu, files_matched)
+            WorkItem.DirFileBatch(dir_path, batch_names) =>
+                total += search_dir_file_batch_into(dir_path, batch_names, plan, cfg, true, buf, out_mu, files_matched)
         if pending.fetch_sub(1) == 1:
             jobs.close()
     flush_buf_if_needed(buf, cfg.stream_stdout, out_mu, true)
@@ -1275,17 +1375,17 @@ fn file_batch_worker(jobs: Channel[List[String]], cfg: GrepConfig, show_filename
     return GrepResult(total, files_matched[0], buf.string())
 
 # Search one byte range `[chunk_start, chunk_end)` of a large regular file using
-# safe pread(2) range reads (no mmap, immune to concurrent-truncation SIGBUS).
+# safe pread(2) range reads on `rf` (no mmap, immune to concurrent-truncation SIGBUS).
 # Each chunk owns every line whose first byte lies in `[chunk_start, chunk_end)`.
 # The output goes into `buf` and the result is the number of matching lines.
-fn search_chunk(file_path: String, chunk_idx: Int, chunk_start: Int, chunk_end: Int, file_size: Int, plan: SearchPlan, cfg: GrepConfig, show_filename: Bool, buf: ByteBuffer) -> Int:
+fn search_chunk(file_path: String, rf: fs.ReadFile, chunk_idx: Int, chunk_start: Int, chunk_end: Int, file_size: Int, plan: SearchPlan, cfg: GrepConfig, show_filename: Bool, buf: ByteBuffer) -> Int:
     mut read_start := chunk_start
     if chunk_idx > 0:
         read_start = chunk_start - 1
     mut read_len := (chunk_end - read_start) + CHUNK_TAIL_OVERLAP
     if read_start + read_len > file_size:
         read_len = file_size - read_start
-    chunk_data := fs.read_bytes_range(file_path, read_start, read_len) catch:
+    chunk_data := rf.pread(read_start, read_len) catch:
         return 0
     dlen := chunk_data.len()
     if dlen == 0:
@@ -1316,7 +1416,7 @@ fn search_chunk(file_path: String, chunk_idx: Int, chunk_start: Int, chunk_end: 
                 mut max_ext := owned_limit + MAX_LONG_LINE_TAIL
                 if read_start + max_ext > file_size:
                     max_ext = file_size - read_start
-                extra := fs.read_bytes_range(file_path, read_start, max_ext) catch chunk_data
+                extra := rf.pread(read_start, max_ext) catch chunk_data
                 extra_nl := bytes.index_of_byte_from(extra, 10, owned_limit)
                 mut ext_end := extra.len()
                 if extra_nl >= 0:
@@ -1338,19 +1438,25 @@ struct ChunkLines:
 fn chunk_lines_worker(file_path: String, chunk_idx: Int, chunk_start: Int, chunk_end: Int, file_size: Int, cfg: GrepConfig, show_filename: Bool) -> ChunkLines:
     plan := build_search_plan(cfg) catch:
         return ChunkLines(0, bytes.empty())
+    rf := fs.open_read(file_path) catch:
+        return ChunkLines(0, bytes.empty())
+    defer rf.close()
     buf := bytes.buffer_with_capacity(4096)
     defer buf.free()
-    m := search_chunk(file_path, chunk_idx, chunk_start, chunk_end, file_size, plan, cfg, show_filename, buf)
+    m := search_chunk(file_path, rf, chunk_idx, chunk_start, chunk_end, file_size, plan, cfg, show_filename, buf)
     return ChunkLines(m, buf.bytes())
 
 fn chunk_count_worker(file_path: String, chunk_size: Int, file_size: Int, cfg: GrepConfig, jobs: Channel[Int]) -> Int:
     plan := build_search_plan(cfg) catch:
         return 0
+    rf := fs.open_read(file_path) catch:
+        return 0
+    defer rf.close()
     buf := bytes.buffer_with_capacity(4096)
     defer buf.free()
     mut total := 0
     while let k = jobs.recv():
-        total += search_chunk(file_path, k, k * chunk_size, chunk_end_at(k, chunk_size, file_size), file_size, plan, cfg, false, buf)
+        total += search_chunk(file_path, rf, k, k * chunk_size, chunk_end_at(k, chunk_size, file_size), file_size, plan, cfg, false, buf)
     return total
 
 fn chunk_end_at(chunk_idx: Int, chunk_size: Int, file_size: Int) -> Int:
@@ -1545,45 +1651,57 @@ pub fn run_grep(cfg: GrepConfig) -> GrepResult!:
                 head += 1
                 if depth > MAX_WALK_DEPTH:
                     continue
-                raw := fs.list_typed_raw_nofollow(dp) catch []
-                prefix := dir_prefix(dp)
+                slab := fs.dir_slab(dp, 0) catch bytes.empty()
+                mut prefix := ""
                 mut active_rules := rules
-                if cfg.use_default_ignores:
-                    for item in raw:
-                        if item.len() == 12 and ord(item[0]) == 70 and item == "F/.gitignore":
-                            gi_text := read_gitignore_bounded(prefix + ".gitignore")
-                            if gi_text.len() > 0:
-                                active_rules = clone_rules(rules)
-                                append_gitignore_rules(dp, gi_text, active_rules)
-                            break
-                need_path_for_filter := (cfg.use_default_ignores and active_rules.len() > 0) or cfg.globs.len() > 0
+                if cfg.use_default_ignores and slab_has_gitignore(slab):
+                    prefix = dir_prefix(dp)
+                    gi_text := read_gitignore_bounded(prefix + ".gitignore")
+                    if gi_text.len() > 0:
+                        active_rules = clone_rules(rules)
+                        append_gitignore_rules(dp, gi_text, active_rules)
+                need_path_for_filter := (cfg.use_default_ignores and rules_need_full_path(active_rules)) or cfg.globs.len() > 0
                 mut local_files: List[String] := []
-                for item in raw:
-                    if item.len() < 3:
-                        continue
-                    kind := ord(item[0])
-                    if kind != 68 and kind != 70:
+                mut pos := 0
+                slen := slab.len()
+                while pos + 3 <= slen:
+                    kind := slab[pos]
+                    nlen := slab[pos + 1] + slab[pos + 2] * 256
+                    name_off := pos + 3
+                    pos = name_off + nlen
+                    if pos > slen:
+                        break
+                    if (kind != 68 and kind != 70) or nlen == 0:
                         continue
                     is_dir := kind == 68
-                    if not cfg.include_hidden and ord(item[2]) == 46:
+                    if not cfg.include_hidden and slab[name_off] == 46:
                         continue
-                    name := item.substring(2, item.len())
+                    if cfg.use_default_ignores and is_default_ignored_span(slab, name_off, nlen):
+                        continue
+                    name := bytes.substring_utf8(slab, name_off, name_off + nlen) catch ""
+                    if name.len() == 0:
+                        continue
                     mut full_path := ""
                     if not need_path_for_filter:
                         if should_skip_entry(name, "", is_dir, cfg, active_rules):
                             continue
-                        full_path = prefix + name
                     else:
+                        if prefix.len() == 0:
+                            prefix = dir_prefix(dp)
                         full_path = prefix + name
                         if should_skip_entry(name, full_path, is_dir, cfg, active_rules):
                             continue
                     if is_dir:
                         if depth < MAX_WALK_DEPTH:
+                            if full_path.len() == 0:
+                                if prefix.len() == 0:
+                                    prefix = dir_prefix(dp)
+                                full_path = prefix + name
                             seed_dirs.push(full_path)
                             seed_depths.push(depth + 1)
                             seed_rules.push(clone_rules(active_rules))
                     else:
-                        local_files.push(full_path)
+                        local_files.push(name)
                 mut off := 0
                 while off < local_files.len():
                     mut end := off + FILE_BATCH_SIZE
@@ -1593,12 +1711,12 @@ pub fn run_grep(cfg: GrepConfig) -> GrepResult!:
                     for k in off..end:
                         batch.push(local_files[k])
                     pending.fetch_add(1)
-                    if not djobs.try_send(WorkItem.FileBatch(batch)):
+                    if not djobs.try_send(WorkItem.DirFileBatch(dp, batch)):
                         pending.fetch_sub(1)
                         mut fallback_batch: List[String] := []
                         for k in off..end:
                             fallback_batch.push(local_files[k])
-                        total_matches += search_file_batch_into(fallback_batch, plan, cfg, true, out, out_mu, fm_inline)
+                        total_matches += search_dir_file_batch_into(dp, fallback_batch, plan, cfg, true, out, out_mu, fm_inline)
                     else:
                         queued_batches += 1
                     off = end

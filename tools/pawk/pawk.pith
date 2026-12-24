@@ -967,15 +967,15 @@ fn check_help_or_version(argv: List[String]) -> Int:
         i += 1
     return 0
 
-# Stream a large regular file in newline-aligned STREAM_CHUNK_BYTES chunks so
-# single-worker runs stay L2-resident and avoid multi-megabyte page-fault churn.
-fn run_awk_file_stream(file_path: String, fsize: Int, first_data: Bytes, cfg: AwkConfig) -> AwkResult:
+# Stream a large regular file in newline-aligned STREAM_CHUNK_BYTES chunks over
+# one open ReadFile so single-worker runs stay L2-resident and recycle 1 buffer.
+fn run_awk_file_stream(rf: fs.ReadFile, fsize: Int, cfg: AwkConfig) -> AwkResult:
     mut matched := 0
     mut sum_val := 0
     mut replaced_len := 0
     mut overflow := false
     mut offset := 0
-    mut cur := first_data
+    mut cur := rf.pread(0, STREAM_CHUNK_BYTES) catch bytes.empty()
     emit_rows := not cfg.count_only and not cfg.stats_mode and cfg.sum_col == 0
     while offset < fsize:
         if cur.len() == 0:
@@ -992,7 +992,10 @@ fn run_awk_file_stream(file_path: String, fsize: Int, first_data: Bytes, cfg: Aw
                 if ext_req > MAX_LONG_LINE_TAIL:
                     ext_req = MAX_LONG_LINE_TAIL
                 if ext_req > cur.len():
-                    cur = fs.read_bytes_range(file_path, offset, ext_req) catch cur
+                    cur = bytes.empty()
+                    cur = rf.pread(offset, ext_req) catch bytes.empty()
+                    if cur.len() == 0:
+                        break
                     ext_nl := bytes.index_of_byte_from(cur, 10, usable)
                     if ext_nl >= 0:
                         usable = ext_nl + 1
@@ -1012,7 +1015,8 @@ fn run_awk_file_stream(file_path: String, fsize: Int, first_data: Bytes, cfg: Aw
             break
         rem := fsize - offset
         req := if rem < STREAM_CHUNK_BYTES: rem else: STREAM_CHUNK_BYTES
-        cur = fs.read_bytes_range(file_path, offset, req) catch:
+        cur = bytes.empty()
+        cur = rf.pread(offset, req) catch:
             break
     if emit_rows:
         return AwkResult(matched, sum_val, replaced_len, bytes.empty(), overflow)
@@ -1035,7 +1039,7 @@ fn main() -> Int:
     mut status := 0
     for file_path in if cfg.files.len() == 0: ["-"] else: cfg.files:
         if file_path != "-" and cfg.workers <= 1:
-            first := fs.read_bytes_range(file_path, 0, STREAM_CHUNK_BYTES) catch:
+            rf := fs.open_read(file_path) catch:
                 # Non-regular file (e.g. FIFO / process substitution) or error:
                 # fall through to fs.read_bytes for consistent error reporting.
                 data := fs.read_bytes(file_path) catch e:
@@ -1048,16 +1052,19 @@ fn main() -> Int:
                     io.write_stderr("pawk: {file_path}: the sum of column {cfg.sum_col} does not fit in 64 bits\n") catch 0
                     status = 2
                 continue
-            if first.len() == STREAM_CHUNK_BYTES:
-                fsize := fs.size(file_path) catch first.len()
-                if fsize > STREAM_CHUNK_BYTES:
-                    res := run_awk_file_stream(file_path, fsize, first, cfg)
-                    if res.output.len() > 0:
-                        io.write_stdout_bytes(res.output) catch 0
-                    if res.overflow:
-                        io.write_stderr("pawk: {file_path}: the sum of column {cfg.sum_col} does not fit in 64 bits\n") catch 0
-                        status = 2
-                    continue
+            defer rf.close()
+            fsize := rf.size
+            if fsize > STREAM_CHUNK_BYTES:
+                res := run_awk_file_stream(rf, fsize, cfg)
+                if res.output.len() > 0:
+                    io.write_stdout_bytes(res.output) catch 0
+                if res.overflow:
+                    io.write_stderr("pawk: {file_path}: the sum of column {cfg.sum_col} does not fit in 64 bits\n") catch 0
+                    status = 2
+                continue
+            first := rf.pread(0, fsize) catch e:
+                io.write_stderr("pawk: cannot read {file_path}: {e}\n") catch 0
+                return 2
             res := run_awk_bytes(first, cfg)
             if res.output.len() > 0:
                 io.write_stdout_bytes(res.output) catch 0

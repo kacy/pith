@@ -315,7 +315,8 @@ unsafe fn bytes_free_last<const HOOKED: bool>(ptr: *mut PithBytes) {
         (*ptr).magic = 0;
         if !HOOKED || !crate::quarantine::on() {
             if (*ptr).data.capacity() > BYTES_POOL_MAX_CAP {
-                (*ptr).data = Vec::new();
+                let buf = std::mem::take(&mut (*ptr).data);
+                crate::runtime_core::pool::io_buf_pool_return(buf);
             } else {
                 (*ptr).data.clear();
             }

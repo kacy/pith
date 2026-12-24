@@ -134,6 +134,56 @@ pub(crate) unsafe fn with_byte_buffer_slice<R>(
     }
 }
 
+/// Validate `handle` as a `PithByteBuffer` and borrow its backing `Vec<u8>`
+/// mutably for the duration of `f`, writing back updated raw parts before
+/// returning. Returns `None` on invalid/stale handles.
+///
+/// # Safety
+/// `handle` must be a valid `PithByteBuffer` handle or garbage, and not
+/// concurrently accessed during `f`.
+#[inline(always)]
+pub(crate) unsafe fn with_byte_buffer_vec<R>(
+    handle: i64,
+    f: impl FnOnce(&mut Vec<u8>) -> R,
+) -> Option<R> {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { with_byte_buffer_mut(handle, |buf| buf.with_vec(f)) }
+}
+
+/// Validate `handle` as a `PithByteBuffer` and take ownership of its backing
+/// `Vec<u8>`, leaving the buffer empty so the `Vec` can be moved to a blocking
+/// pool thread without sending the raw handle across threads.
+///
+/// # Safety
+/// `handle` must be a valid `PithByteBuffer` handle or garbage, and not
+/// concurrently accessed.
+#[inline(always)]
+pub(crate) unsafe fn take_byte_buffer_vec(handle: i64) -> Option<Vec<u8>> {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { with_byte_buffer_mut(handle, |buf| buf.take_vec()) }
+}
+
+/// Restore a `Vec<u8>` back into `handle` after a blocking-pool operation.
+/// Returns `true` if `handle` was valid, `false` otherwise (dropping `v`).
+///
+/// # Safety
+/// `handle` must be a valid `PithByteBuffer` handle or garbage, and not
+/// concurrently accessed.
+#[inline(always)]
+pub(crate) unsafe fn restore_byte_buffer_vec(handle: i64, v: Vec<u8>) -> bool {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe {
+        with_byte_buffer_mut(handle, |buf| {
+            buf.drop_backing();
+            let mut v = ManuallyDrop::new(v);
+            buf.data_ptr = v.as_mut_ptr();
+            buf.data_len = v.len();
+            buf.data_cap = v.capacity();
+        })
+    }
+    .is_some()
+}
+
 /// Free a byte buffer: single-owner lifecycle, no refcount. After this
 /// call the handle is dead and fails the magic check.
 ///

@@ -158,6 +158,12 @@ fn scan_columns(data: Bytes, line_start: Int, line_end: Int, cfg: AwkConfig, lim
                 break
             col += 1
             starts[col] = i
+            while i + 16 <= line_end:
+                wm := bytes.mask_any4_16(data, i, 32, 9, 32, 32)
+                if wm != 0:
+                    i += wm.trailing_zeros()
+                    break
+                i += 16
             while i < line_end and not is_space_or_tab(data[i]):
                 i += 1
             ends[col] = i
@@ -167,6 +173,20 @@ fn scan_columns(data: Bytes, line_start: Int, line_end: Int, cfg: AwkConfig, lim
     mut col := 1
     starts[1] = line_start
     mut i := line_start
+    while i + 16 <= line_end:
+        mut m := bytes.mask_eq16(data, i, sep)
+        if m == 0:
+            i += 16
+            continue
+        while m != 0:
+            hit := i + m.trailing_zeros()
+            ends[col] = hit
+            if col >= limit:
+                return col
+            col += 1
+            starts[col] = hit + 1
+            m = bit_and(m, m - 1)
+        i += 16
     while i < line_end:
         if data[i] == sep:
             ends[col] = i
@@ -373,19 +393,40 @@ fn process_chunk_sum_fast(data: Bytes, start_pos: Int, end_pos: Int, sep: Int, s
         mut i := pos
         mut col := 1
         mut hit_eol := false
-        while col < sum_col:
-            while i < end_pos:
-                b := data[i]
-                if b == sep:
-                    i += 1
+        while col < sum_col and i + 16 <= end_pos:
+            mut m := bytes.mask_any4_16(data, i, sep, 10, sep, sep)
+            if m == 0:
+                i += 16
+                continue
+            while m != 0:
+                hit := i + m.trailing_zeros()
+                if data[hit] == sep:
                     col += 1
-                    break
-                if b == 10:
+                    if col == sum_col:
+                        i = hit + 1
+                        break
+                else:
+                    i = hit
                     hit_eol = true
                     break
-                i += 1
-            if hit_eol or i >= end_pos:
+                m = bit_and(m, m - 1)
+            if hit_eol or col == sum_col:
                 break
+            i += 16
+        if not hit_eol:
+            while col < sum_col:
+                while i < end_pos:
+                    b := data[i]
+                    if b == sep:
+                        i += 1
+                        col += 1
+                        break
+                    if b == 10:
+                        hit_eol = true
+                        break
+                    i += 1
+                if hit_eol or i >= end_pos:
+                    break
         if not hit_eol and col == sum_col and i < end_pos:
             mut neg := false
             if data[i] == 45:
@@ -422,10 +463,16 @@ fn process_chunk_sum_fast(data: Bytes, start_pos: Int, end_pos: Int, sep: Int, s
                         overflow = true
                     else:
                         sum_val += v
-        # Advance to the start of the next line (inline scan for short tails avoids FFI).
-        mut scan_lim := i + 32
+        # Advance to the start of the next line (inline 16B SIMD scan avoids FFI on short/medium tails).
+        mut scan_lim := i + 128
         if scan_lim > end_pos:
             scan_lim = end_pos
+        while i + 16 <= scan_lim:
+            nl_m := bytes.mask_eq16(data, i, 10)
+            if nl_m != 0:
+                i += nl_m.trailing_zeros()
+                break
+            i += 16
         while i < scan_lim and data[i] != 10:
             i += 1
         if i < end_pos and data[i] == 10:
@@ -507,25 +554,55 @@ fn process_chunk(data: Bytes, start_pos: Int, end_pos: Int, cfg: AwkConfig) -> A
             starts[1] = pos
             mut i := pos
             mut hit_eol := false
-            while i < end_pos:
-                b := data[i]
-                if b == sep:
-                    ends[col] = i
-                    if col >= limit:
-                        i += 1
+            mut done_cols := false
+            while i + 16 <= end_pos:
+                mut m := bytes.mask_any4_16(data, i, sep, 10, sep, sep)
+                if m == 0:
+                    i += 16
+                    continue
+                while m != 0:
+                    hit := i + m.trailing_zeros()
+                    if data[hit] == sep:
+                        ends[col] = hit
+                        if col >= limit:
+                            i = hit + 1
+                            done_cols = true
+                            break
+                        col += 1
+                        starts[col] = hit + 1
+                    else:
+                        mut ce := hit
+                        if ce > starts[col] and data[ce - 1] == 13:
+                            ce -= 1
+                        ends[col] = ce
+                        line_end = ce
+                        next_pos = hit + 1
+                        hit_eol = true
                         break
-                    col += 1
-                    starts[col] = i + 1
-                elif b == 10:
-                    mut ce := i
-                    if ce > starts[col] and data[ce - 1] == 13:
-                        ce -= 1
-                    ends[col] = ce
-                    line_end = ce
-                    next_pos = i + 1
-                    hit_eol = true
+                    m = bit_and(m, m - 1)
+                if hit_eol or done_cols:
                     break
-                i += 1
+                i += 16
+            if not hit_eol and not done_cols:
+                while i < end_pos:
+                    b := data[i]
+                    if b == sep:
+                        ends[col] = i
+                        if col >= limit:
+                            i += 1
+                            break
+                        col += 1
+                        starts[col] = i + 1
+                    elif b == 10:
+                        mut ce := i
+                        if ce > starts[col] and data[ce - 1] == 13:
+                            ce -= 1
+                        ends[col] = ce
+                        line_end = ce
+                        next_pos = i + 1
+                        hit_eol = true
+                        break
+                    i += 1
             if not hit_eol:
                 if i >= end_pos:
                     mut ce := end_pos
@@ -535,9 +612,15 @@ fn process_chunk(data: Bytes, start_pos: Int, end_pos: Int, cfg: AwkConfig) -> A
                     line_end = ce
                     next_pos = end_pos
                 else:
-                    mut scan_lim := i + 32
+                    mut scan_lim := i + 128
                     if scan_lim > end_pos:
                         scan_lim = end_pos
+                    while i + 16 <= scan_lim:
+                        nl_m := bytes.mask_eq16(data, i, 10)
+                        if nl_m != 0:
+                            i += nl_m.trailing_zeros()
+                            break
+                        i += 16
                     while i < scan_lim and data[i] != 10:
                         i += 1
                     if i < end_pos and data[i] == 10:

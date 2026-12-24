@@ -615,3 +615,112 @@ fn bytes_index_of_any_from_and_count_byte_range_cover_simd_batches_and_edges() {
         pith_bytes_release(empty);
     }
 }
+
+#[test]
+fn bytes_mask16_ops_and_trailing_zeros_cover_edges_and_unaligned_offsets() {
+    assert_eq!(crate::pith_int_trailing_zeros(0), 64);
+    assert_eq!(crate::pith_int_trailing_zeros(1), 0);
+    assert_eq!(crate::pith_int_trailing_zeros(2), 1);
+    assert_eq!(crate::pith_int_trailing_zeros(1 << 15), 15);
+    assert_eq!(crate::pith_int_trailing_zeros(i64::MIN), 63);
+    assert_eq!(crate::pith_int_trailing_zeros(-1), 0);
+
+    unsafe {
+        // Exact 16-byte buffer
+        let exact16 = pith_bytes_from_slice(b"a,b\n\"\\c\x00\x1f \x7f\x80\xff,a\n");
+        assert_eq!(pith_bytes_mask_eq16(exact16, 0, b',' as i64), (1 << 1) | (1 << 13));
+        assert_eq!(pith_bytes_mask_eq16(exact16, 0, b'\n' as i64), (1 << 3) | (1 << 15));
+        assert_eq!(pith_bytes_mask_eq16(exact16, 0, 0), 1 << 7);
+        assert_eq!(pith_bytes_mask_eq16(exact16, 0, 255), 1 << 12);
+        assert_eq!(pith_bytes_mask_eq16(exact16, 0, -1), 0);
+        assert_eq!(pith_bytes_mask_eq16(exact16, 0, 256), 0);
+        assert_eq!(pith_bytes_mask_eq16(exact16, 1, b',' as i64), 0);
+        assert_eq!(pith_bytes_mask_eq16(exact16, -1, b',' as i64), 0);
+        assert_eq!(pith_bytes_mask_eq16(0, 0, b',' as i64), 0);
+        assert_eq!(pith_bytes_mask_eq16(12345, 0, b',' as i64), 0);
+
+        // Short 15-byte buffer: always 0 even for bound >= 256
+        let short15 = pith_bytes_from_slice(b"0123456789abcde");
+        assert_eq!(pith_bytes_mask_eq16(short15, 0, b'0' as i64), 0);
+        assert_eq!(pith_bytes_mask_any4_16(short15, 0, b'0' as i64, b'1' as i64, b'2' as i64, b'3' as i64), 0);
+        assert_eq!(pith_bytes_mask_lt16(short15, 0, 256), 0);
+        assert_eq!(pith_bytes_mask_lt16(short15, 0, 128), 0);
+
+        // mask_any4_16 including out-of-range arguments (which simply never match a u8)
+        assert_eq!(
+            pith_bytes_mask_any4_16(exact16, 0, b',' as i64, b'\n' as i64, b'"' as i64, b'\\' as i64),
+            (1 << 1) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 13) | (1 << 15)
+        );
+        assert_eq!(
+            pith_bytes_mask_any4_16(exact16, 0, b',' as i64, 256, -1, b'a' as i64),
+            (1 << 0) | (1 << 1) | (1 << 13) | (1 << 14)
+        );
+        assert_eq!(pith_bytes_mask_any4_16(exact16, 0, -5, 256, 300, i64::MAX), 0);
+        assert_eq!(pith_bytes_mask_any4_16(exact16, 1, b',' as i64, b'a' as i64, b'b' as i64, b'c' as i64), 0);
+        assert_eq!(pith_bytes_mask_any4_16(exact16, -1, b'a' as i64, b'a' as i64, b'a' as i64, b'a' as i64), 0);
+        assert_eq!(pith_bytes_mask_any4_16(0, 0, b'a' as i64, b'b' as i64, b'c' as i64, b'd' as i64), 0);
+
+        // mask_lt16 bounds: -1, 0, 1, 32, 128, 255, 256, 1000
+        // exact16 bytes:
+        //  0:'a'(97), 1:','(44), 2:'b'(98), 3:'\n'(10), 4:'"'(34), 5:'\\'(92),
+        //  6:'c'(99), 7:0x00, 8:0x1f(31), 9:' '(32), 10:0x7f(127), 11:0x80(128),
+        // 12:0xff(255), 13:','(44), 14:'a'(97), 15:'\n'(10)
+        assert_eq!(pith_bytes_mask_lt16(exact16, 0, -1), 0);
+        assert_eq!(pith_bytes_mask_lt16(exact16, 0, 0), 0);
+        assert_eq!(pith_bytes_mask_lt16(exact16, 0, 1), 1 << 7);
+        assert_eq!(
+            pith_bytes_mask_lt16(exact16, 0, 32),
+            (1 << 3) | (1 << 7) | (1 << 8) | (1 << 15)
+        );
+        assert_eq!(
+            pith_bytes_mask_lt16(exact16, 0, 255),
+            0xFFFF & !(1 << 12)
+        );
+        assert_eq!(pith_bytes_mask_lt16(exact16, 0, 256), 0xFFFF);
+        assert_eq!(pith_bytes_mask_lt16(exact16, 0, 1000), 0xFFFF);
+        assert_eq!(pith_bytes_mask_lt16(exact16, 1, 256), 0);
+        assert_eq!(pith_bytes_mask_lt16(exact16, -1, 256), 0);
+        assert_eq!(pith_bytes_mask_lt16(0, 0, 256), 0);
+        assert_eq!(pith_bytes_mask_lt16(12345, 0, 256), 0);
+
+        // Unaligned offsets across a 37-byte buffer including exact end off + 16 == len
+        let buf: Vec<u8> = (0u8..37u8).map(|i| i.wrapping_mul(17)).collect();
+        let h = pith_bytes_from_slice(&buf);
+        for off in 0..=22i64 {
+            let expected_eq = if (off as usize) + 16 <= buf.len() {
+                let mut m = 0i64;
+                for j in 0..16 {
+                    if buf[off as usize + j] == buf[off as usize + 5] {
+                        m |= 1i64 << j;
+                    }
+                }
+                m
+            } else {
+                0
+            };
+            let target = if (off as usize) + 16 <= buf.len() {
+                buf[off as usize + 5] as i64
+            } else {
+                0
+            };
+            assert_eq!(pith_bytes_mask_eq16(h, off, target), expected_eq, "off={off}");
+
+            let expected_lt = if (off as usize) + 16 <= buf.len() {
+                let mut m = 0i64;
+                for j in 0..16 {
+                    if buf[off as usize + j] < 100 {
+                        m |= 1i64 << j;
+                    }
+                }
+                m
+            } else {
+                0
+            };
+            assert_eq!(pith_bytes_mask_lt16(h, off, 100), expected_lt, "lt off={off}");
+        }
+
+        pith_bytes_release(exact16);
+        pith_bytes_release(short15);
+        pith_bytes_release(h);
+    }
+}

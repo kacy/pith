@@ -148,6 +148,11 @@ pub extern "C" fn pith_bit_rotr64(a: i64, b: i64) -> i64 {
     (a as u64).rotate_right(b as u32 & 63) as i64
 }
 
+#[no_mangle]
+pub extern "C" fn pith_int_trailing_zeros(n: i64) -> i64 {
+    (n as u64).trailing_zeros() as i64
+}
+
 // the conversions from Int. `UInt8(x)` and the rest stop the program when x
 // does not fit the target type, and the `wrapping_*` forms keep the low bits
 // of the two's complement value. a narrow value is held sign or zero extended

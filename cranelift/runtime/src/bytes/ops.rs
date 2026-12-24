@@ -731,3 +731,119 @@ pub unsafe extern "C" fn pith_bytes_count_byte_range(
     }
     .unwrap_or(0)
 }
+
+#[inline(always)]
+fn bytes_window16(data: &[u8], off: i64) -> Option<&[u8]> {
+    if off < 0 {
+        return None;
+    }
+    let start = off as usize;
+    let end = start.checked_add(16)?;
+    data.get(start..end)
+}
+
+#[inline(always)]
+fn bytes_mask_eq16_impl(data: &[u8], off: i64, byte: i64) -> i64 {
+    if !(0..=255).contains(&byte) {
+        return 0;
+    }
+    let Some(window) = bytes_window16(data, off) else {
+        return 0;
+    };
+    let target = byte as u8;
+    let mut mask = 0i64;
+    for (j, &b) in window.iter().enumerate() {
+        if b == target {
+            mask |= 1i64 << j;
+        }
+    }
+    mask
+}
+
+/// 16-bit mask over `handle[off..off + 16)` where bit `j` is set iff
+/// `handle[off + j] == byte`. Returns 0 on invalid handle, out-of-bounds
+/// window, or `byte` outside `0..=255`.
+///
+/// # Safety
+/// handle must be a valid PithBytes or garbage.
+#[no_mangle]
+pub unsafe extern "C" fn pith_bytes_mask_eq16(handle: i64, off: i64, byte: i64) -> i64 {
+    // SAFETY: `handle` is validated by `with_bytes` before borrowing its slice.
+    unsafe { with_bytes(handle, |data| bytes_mask_eq16_impl(data, off, byte)) }.unwrap_or(0)
+}
+
+#[inline(always)]
+fn bytes_mask_any4_16_impl(
+    data: &[u8],
+    off: i64,
+    b0: i64,
+    b1: i64,
+    b2: i64,
+    b3: i64,
+) -> i64 {
+    let Some(window) = bytes_window16(data, off) else {
+        return 0;
+    };
+    let mut mask = 0i64;
+    for (j, &b) in window.iter().enumerate() {
+        let v = b as i64;
+        if v == b0 || v == b1 || v == b2 || v == b3 {
+            mask |= 1i64 << j;
+        }
+    }
+    mask
+}
+
+/// 16-bit mask over `handle[off..off + 16)` where bit `j` is set iff
+/// `handle[off + j]` equals any of `b0..=b3`. Returns 0 on invalid handle or
+/// out-of-bounds window; any byte argument outside `0..=255` never matches.
+///
+/// # Safety
+/// handle must be a valid PithBytes or garbage.
+#[no_mangle]
+pub unsafe extern "C" fn pith_bytes_mask_any4_16(
+    handle: i64,
+    off: i64,
+    b0: i64,
+    b1: i64,
+    b2: i64,
+    b3: i64,
+) -> i64 {
+    // SAFETY: `handle` is validated by `with_bytes` before borrowing its slice.
+    unsafe { with_bytes(handle, |data| bytes_mask_any4_16_impl(data, off, b0, b1, b2, b3)) }
+        .unwrap_or(0)
+}
+
+#[inline(always)]
+fn bytes_mask_lt16_impl(data: &[u8], off: i64, bound: i64) -> i64 {
+    if bound <= 0 {
+        return 0;
+    }
+    let Some(window) = bytes_window16(data, off) else {
+        return 0;
+    };
+    if bound >= 256 {
+        return 0xFFFF;
+    }
+    let limit = bound as u8;
+    let mut mask = 0i64;
+    for (j, &b) in window.iter().enumerate() {
+        if b < limit {
+            mask |= 1i64 << j;
+        }
+    }
+    mask
+}
+
+/// 16-bit mask over `handle[off..off + 16)` where bit `j` is set iff
+/// `handle[off + j] < bound`. Returns 0 on invalid handle, out-of-bounds
+/// window, or `bound <= 0`; returns `0xFFFF` on valid in-bounds window when
+/// `bound >= 256`.
+///
+/// # Safety
+/// handle must be a valid PithBytes or garbage.
+#[no_mangle]
+pub unsafe extern "C" fn pith_bytes_mask_lt16(handle: i64, off: i64, bound: i64) -> i64 {
+    // SAFETY: `handle` is validated by `with_bytes` before borrowing its slice.
+    unsafe { with_bytes(handle, |data| bytes_mask_lt16_impl(data, off, bound)) }.unwrap_or(0)
+}

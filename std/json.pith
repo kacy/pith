@@ -79,22 +79,27 @@ struct JsonByteSpan:
 # allocating it, reporting whether it contained an escape so callers can
 # fall back to a full read when they need the decoded text.
 fn json_byte_string_span(input: Bytes, pos: Int) -> JsonByteSpan:
-    if pos < 0 or pos >= input.len() or input[pos] != 34:
+    n := input.len()
+    if pos < 0 or pos >= n or input[pos] != 34:
         return JsonByteSpan(false, 0, 0, pos, false)
     mut i := pos + 1
     start := i
-    mut after_backslash := false
     mut had_escape := false
-    while i < input.len():
+    while i < n:
+        while i + 16 <= n:
+            m := bit_or(bytes.mask_any4_16(input, i, 34, 92, 34, 34), bytes.mask_lt16(input, i, 32))
+            if m != 0:
+                i += m.trailing_zeros()
+                break
+            i += 16
+        if i >= n:
+            break
         b := input[i]
-        if after_backslash:
-            after_backslash = false
-            i += 1
-            continue
         if b == 92:
-            after_backslash = true
             had_escape = true
-            i += 1
+            if i + 1 >= n:
+                return JsonByteSpan(false, 0, 0, n, false)
+            i += 2
             continue
         if b <= 34:
             if b == 34:
@@ -610,8 +615,18 @@ fn json_byte_is_digit(value: Int) -> Bool:
     return value >= 48 and value <= 57
 
 fn json_byte_skip_whitespace(input: Bytes, pos: Int) -> Int:
+    n := input.len()
     mut i := pos
-    while i < input.len() and json_byte_is_whitespace(input[i]):
+    if i >= n or not json_byte_is_whitespace(input[i]):
+        return i
+    i += 1
+    while i + 16 <= n:
+        ws_m := bytes.mask_any4_16(input, i, 32, 9, 10, 13)
+        non_ws := bit_xor(ws_m, 65535)
+        if non_ws != 0:
+            return i + non_ws.trailing_zeros()
+        i += 16
+    while i < n and json_byte_is_whitespace(input[i]):
         i += 1
     return i
 
@@ -699,22 +714,27 @@ fn json_unescape_text(raw: String) -> (String, Bool):
     return (parts.join(""), true)
 
 fn json_byte_read_string(input: Bytes, pos: Int) -> JsonByteString:
-    if pos < 0 or pos >= input.len() or input[pos] != 34:
+    n := input.len()
+    if pos < 0 or pos >= n or input[pos] != 34:
         return JsonByteString(false, "", pos)
     mut i := pos + 1
     start := i
-    mut escaped := false
     mut had_escape := false
-    while i < input.len():
+    while i < n:
+        while i + 16 <= n:
+            m := bit_or(bytes.mask_any4_16(input, i, 34, 92, 34, 34), bytes.mask_lt16(input, i, 32))
+            if m != 0:
+                i += m.trailing_zeros()
+                break
+            i += 16
+        if i >= n:
+            break
         b := input[i]
-        if escaped:
-            escaped = false
-            i += 1
-            continue
         if b == 92:
-            escaped = true
             had_escape = true
-            i += 1
+            if i + 1 >= n:
+                return JsonByteString(false, "", n)
+            i += 2
             continue
         if b < 32:
             return JsonByteString(false, "", i)
@@ -1644,6 +1664,14 @@ fn json_fill_skip_string(input: Bytes, pos: Int) -> Int:
     mut had_escape := false
     mut i := pos + 1
     while i < n:
+        while i + 16 <= n:
+            m := bit_or(bytes.mask_any4_16(input, i, 34, 92, 34, 34), bytes.mask_lt16(input, i, 32))
+            if m != 0:
+                i += m.trailing_zeros()
+                break
+            i += 16
+        if i >= n:
+            break
         b := input[i]
         if b <= 34:
             if b == 34:

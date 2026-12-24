@@ -14,7 +14,8 @@ mod structs;
 
 use self::bytes::{
     inline_byte_buffer_len, inline_byte_buffer_write_byte, inline_byte_buffer_write_word,
-    inline_bytes_field, inline_bytes_get, inline_bytes_get_strict, inline_bytes_read_word,
+    inline_bytes_field, inline_bytes_get, inline_bytes_get_strict, inline_bytes_mask_any4_16,
+    inline_bytes_mask_eq16, inline_bytes_mask_lt16, inline_bytes_read_word,
 };
 use self::closure::{inline_closure_get_env, inline_closure_set_env};
 use self::cstring::{inline_cstring_byte_at, inline_cstring_len};
@@ -365,6 +366,75 @@ pub(super) fn inline_runtime_call(
                 fallback,
             )
         }
+        ("bytes_mask_eq16", 3) => {
+            let Some(sentinel) = invalid_sentinel else {
+                return Ok(None);
+            };
+            let fallback = runtime_func_ref(
+                codegen,
+                builder,
+                func_ref_cache,
+                runtime_funcs,
+                "bytes_mask_eq16",
+            )?;
+            inline_bytes_mask_eq16(
+                codegen,
+                builder,
+                data_gv_cache,
+                sentinel,
+                args[0],
+                args[1],
+                args[2],
+                fallback,
+            )
+        }
+        ("bytes_mask_any4_16", 6) => {
+            let Some(sentinel) = invalid_sentinel else {
+                return Ok(None);
+            };
+            let fallback = runtime_func_ref(
+                codegen,
+                builder,
+                func_ref_cache,
+                runtime_funcs,
+                "bytes_mask_any4_16",
+            )?;
+            inline_bytes_mask_any4_16(
+                codegen,
+                builder,
+                data_gv_cache,
+                sentinel,
+                args[0],
+                args[1],
+                args[2],
+                args[3],
+                args[4],
+                args[5],
+                fallback,
+            )
+        }
+        ("bytes_mask_lt16", 3) => {
+            let Some(sentinel) = invalid_sentinel else {
+                return Ok(None);
+            };
+            let fallback = runtime_func_ref(
+                codegen,
+                builder,
+                func_ref_cache,
+                runtime_funcs,
+                "bytes_mask_lt16",
+            )?;
+            inline_bytes_mask_lt16(
+                codegen,
+                builder,
+                data_gv_cache,
+                sentinel,
+                args[0],
+                args[1],
+                args[2],
+                fallback,
+            )
+        }
         ("byte_buffer_write_word" | "pith_byte_buffer_write_word", 3) => {
             let fallback = runtime_func_ref(
                 codegen,
@@ -441,6 +511,7 @@ pub(super) fn inline_runtime_call(
             let f = builder.ins().fcvt_from_sint(types::F64, args[0]);
             builder.ins().bitcast(types::I64, MemFlags::new(), f)
         }
+        ("pith_int_trailing_zeros", 1) => builder.ins().ctz(args[0]),
         ("pith_sqrt" | "sqrt", 1) => {
             // one correctly rounded instruction, the same answer as the call
             let f = if builder.func.dfg.value_type(args[0]) == types::F64 {

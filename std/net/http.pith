@@ -1564,25 +1564,29 @@ fn scan_field_lines(head: Bytes, start: Int) -> FieldScan!:
         while pos < n and (head[pos] == 32 or head[pos] == 9):
             pos += 1
         value_start := pos
-        mut value_end := pos
-        while true:
-            if pos >= n:
-                fail INCOMPLETE_HEAD_MESSAGE
-            c := head[pos]
-            if c >= 33 and c != 127:
-                pos += 1
-                value_end = pos
+        while pos + 16 <= n:
+            bad_m := bit_or(bytes.mask_lt16(head, pos, 32), bytes.mask_eq16(head, pos, 127))
+            if bad_m == 0:
+                pos += 16
                 continue
-            if c == 32 or c == 9:
+            pos += bad_m.trailing_zeros()
+            if head[pos] == 9:
                 pos += 1
                 continue
-            if c == 10:
-                break
-            if c == 13:
-                if pos + 1 < n and head[pos + 1] == 10:
-                    break
+            break
+        while pos < n and (head[pos] >= 32 or head[pos] == 9) and head[pos] != 127:
+            pos += 1
+        if pos >= n:
+            fail INCOMPLETE_HEAD_MESSAGE
+        c := head[pos]
+        if c == 13:
+            if pos + 1 >= n or head[pos + 1] != 10:
                 fail bad_request("bare CR in a header field")
+        elif c != 10:
             fail bad_request("control character in a header field")
+        mut value_end := pos
+        while value_end > value_start and (head[value_end - 1] == 32 or head[value_end - 1] == 9):
+            value_end -= 1
         if head[pos] == 13:
             pos += 1
         pos += 1
@@ -1665,6 +1669,25 @@ fn parse_request_head(raw: Bytes, server: Bool) -> RequestHead!:
         is_connect = method_end == 7 and bytes_equal_text(head, 0, method_end, "CONNECT")
     target_start := pos
     mut query_pos := -1
+    while pos + 16 <= n:
+        mut m := bit_or(bytes.mask_lt16(head, pos, 32), bytes.mask_any4_16(head, pos, 32, 63, 127, 32))
+        if m == 0:
+            pos += 16
+            continue
+        mut stopped := false
+        while m != 0:
+            hit := pos + m.trailing_zeros()
+            if head[hit] == 63:
+                if query_pos < 0:
+                    query_pos = hit
+            else:
+                pos = hit
+                stopped = true
+                break
+            m = bit_and(m, m - 1)
+        if stopped:
+            break
+        pos += 16
     while pos < n:
         tb := head[pos]
         if tb <= 32 or tb == 127:
@@ -4078,6 +4101,25 @@ fn read_request_from_reader(reader: BufferedBytesReader) -> HttpRequestBytes!:
 
         target_start := pos
         mut query_pos := -1
+        while pos + 16 <= n:
+            mut tm := bit_or(bytes.mask_lt16(buf, pos, 32), bytes.mask_any4_16(buf, pos, 32, 63, 127, 32))
+            if tm == 0:
+                pos += 16
+                continue
+            mut stopped := false
+            while tm != 0:
+                hit := pos + tm.trailing_zeros()
+                if buf[hit] == 63:
+                    if query_pos < 0:
+                        query_pos = hit
+                else:
+                    pos = hit
+                    stopped = true
+                    break
+                tm = bit_and(tm, tm - 1)
+            if stopped:
+                break
+            pos += 16
         while pos < n:
             tb := buf[pos]
             if tb <= 32 or tb == 127:
@@ -4203,6 +4245,16 @@ fn read_request_from_reader(reader: BufferedBytesReader) -> HttpRequestBytes!:
             while pos < n and (buf[pos] == 32 or buf[pos] == 9):
                 pos += 1
             value_start := pos
+            while pos + 16 <= n:
+                bad_m := bit_or(bytes.mask_lt16(buf, pos, 32), bytes.mask_eq16(buf, pos, 127))
+                if bad_m == 0:
+                    pos += 16
+                    continue
+                pos += bad_m.trailing_zeros()
+                if buf[pos] == 9:
+                    pos += 1
+                    continue
+                break
             while pos < n and (buf[pos] >= 32 or buf[pos] == 9) and buf[pos] != 127:
                 pos += 1
             if pos >= n:
@@ -9383,3 +9435,57 @@ test "a server streams a large file and a handler called directly gets its bytes
     assert(not response_is_streaming())
     assert_eq(direct.body.len(), content.len())
     fs.remove_tree(dir)
+
+test "SIMD header and target scans enforce RFC 9110/9112 past 16-byte boundaries":
+    # Long request-target (> 32B) with multiple '?' preserves first '?' as query start.
+    long_req := bytes.from_string_utf8("GET /api/v2/catalog/products/item_123456?a=1&b=2?c=3 HTTP/1.1\r\nHost: api.example.com\r\nX-Pad: alpha\t                    \r\nX-Long: 0123456789abcdef0123456789abcdef\tbar   \r\n\r\n")
+    head := parse_request_head(long_req, true)!
+    req1 := request_from_head(head, bytes.empty())!
+    assert_eq(req1.path()!, "/api/v2/catalog/products/item_123456")
+    assert_eq(req1.query()!, "a=1&b=2?c=3")
+    assert_eq(req1.header("X-Pad")!, "alpha")
+    assert_eq(req1.header("X-Long")!, "0123456789abcdef0123456789abcdef\tbar")
+
+    reader1 := io.bytes_reader(long_req).buffered_chunked(4096)
+    defer reader1.free()
+    req2 := read_request_buffered_bytes(reader1)!
+    assert_eq(req2.path()!, "/api/v2/catalog/products/item_123456")
+    assert_eq(req2.query()!, "a=1&b=2?c=3")
+    assert_eq(req2.header("X-Pad")!, "alpha")
+    assert_eq(req2.header("X-Long")!, "0123456789abcdef0123456789abcdef\tbar")
+
+    # Obs-text (>= 0x80) past offset 16 in header value is allowed by RFC 9110.
+    obs_buf := bytes.buffer()
+    obs_buf.write_string_utf8("GET /ok HTTP/1.1\r\nHost: ex\r\nX-Obs: 0123456789abcdef0123")!
+    obs_buf.write_byte(128)!
+    obs_buf.write_byte(255)!
+    obs_buf.write_string_utf8("\r\n\r\n")!
+    obs_bytes := obs_buf.take_bytes()
+    assert(parse_request_head(obs_bytes, true).is_ok)
+    obs_reader := io.bytes_reader(obs_bytes).buffered_chunked(4096)
+    defer obs_reader.free()
+    assert(read_request_buffered_bytes(obs_reader).is_ok)
+
+    # Control byte (0x01) and DEL (0x7F) past offset 16 in header value are rejected.
+    for bad_byte in [1, 31, 127]:
+        bad_buf := bytes.buffer()
+        bad_buf.write_string_utf8("GET /ok HTTP/1.1\r\nHost: ex\r\nX-Bad: 0123456789abcdef0123")!
+        bad_buf.write_byte(bad_byte)!
+        bad_buf.write_string_utf8("tail\r\n\r\n")!
+        bad_bytes := bad_buf.take_bytes()
+        assert(parse_request_head(bad_bytes, true).is_err)
+        bad_reader := io.bytes_reader(bad_bytes).buffered_chunked(4096)
+        defer bad_reader.free()
+        assert(read_request_buffered_bytes(bad_reader).is_err)
+
+    # Control byte (0x01) and DEL (0x7F) past offset 16 in request-target are rejected.
+    for bad_byte in [1, 127]:
+        bad_t := bytes.buffer()
+        bad_t.write_string_utf8("GET /0123456789abcdef0123")!
+        bad_t.write_byte(bad_byte)!
+        bad_t.write_string_utf8(" HTTP/1.1\r\nHost: ex\r\n\r\n")!
+        bad_tb := bad_t.take_bytes()
+        assert(parse_request_head(bad_tb, true).is_err)
+        bad_tr := io.bytes_reader(bad_tb).buffered_chunked(4096)
+        defer bad_tr.free()
+        assert(read_request_buffered_bytes(bad_tr).is_err)

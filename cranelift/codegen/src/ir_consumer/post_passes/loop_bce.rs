@@ -46,9 +46,10 @@ const MAX_LOOP_INSTS: usize = 320;
 
 /// Most blocks of a loop for each check its copy drops. A check that passes is
 /// cheap, and choosing between the two copies costs something on every entry:
-/// in a long, branchy body run a few times over (`clean_part_count`, 33 blocks
-/// for one check) dropping it lost 25%.
-const MAX_BLOCKS_PER_CHECK: usize = 16;
+/// in a long, branchy body run a few times over it does not pay (protobuf
+/// encoding has one of 46 blocks for one check, and lost 4%). A scan that puts
+/// each character in one of a few classes is about 20 blocks, and there it does.
+const MAX_BLOCKS_PER_CHECK: usize = 24;
 
 /// Maximum recursion depth when hoisting pure loop-invariant limit expressions.
 const MAX_PURE_DEPTH: usize = 8;

@@ -295,7 +295,7 @@ impl IntRange {
                 lo: 0,
                 hi: u16::MAX as i64,
             }),
-            "pith_int_trailing_zeros" => Some(Self { lo: 0, hi: 64 }),
+            "pith_int_trailing_zeros" | "pith_int_leading_zeros" => Some(Self { lo: 0, hi: 64 }),
             "pith_load_u32"
             | "UInt32"
             | "pith_wrapping_uint32"
@@ -919,5 +919,19 @@ mod tests {
         );
         assert_eq!(r.get("ctr"), Some(&IntRange::NONNEG));
         assert_eq!(r.get("wrap"), None);
+    }
+
+    #[test]
+    fn leading_and_trailing_zeros_have_bounded_range() {
+        let body = "
+            load 1 x
+            call 2 pith_int_leading_zeros int 1 1
+            store lz 2
+            call 3 pith_int_trailing_zeros int 1 1
+            store tz 3
+        ";
+        let r = ranges(body, &["x"]);
+        assert_eq!(r.get("lz"), Some(&IntRange { lo: 0, hi: 64 }));
+        assert_eq!(r.get("tz"), Some(&IntRange { lo: 0, hi: 64 }));
     }
 }

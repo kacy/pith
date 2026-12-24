@@ -222,10 +222,17 @@ fn deflate_huffman(data: Bytes) -> Bytes!:
                 # quick reject on best_len byte and 3-byte prefix before scanning
                 if (best_len == 0 or data[cand + best_len] == best_end_byte) and bytes.read_word(data, cand, 3) == w3:
                     mut mlen := 3
-                    while mlen + 8 <= limit and bytes.read_word(data, cand + mlen, 8) == bytes.read_word(data, pos + mlen, 8):
+                    mut mismatch := false
+                    while mlen + 8 <= limit:
+                        diff := bit_xor(bytes.read_word(data, cand + mlen, 8), bytes.read_word(data, pos + mlen, 8))
+                        if diff != 0:
+                            mlen += bit_shr(diff.trailing_zeros(), 3)
+                            mismatch = true
+                            break
                         mlen += 8
-                    while mlen < limit and data[cand + mlen] == data[pos + mlen]:
-                        mlen += 1
+                    if not mismatch:
+                        while mlen < limit and data[cand + mlen] == data[pos + mlen]:
+                            mlen += 1
                     if mlen > best_len:
                         best_len = mlen
                         best_dist = dist

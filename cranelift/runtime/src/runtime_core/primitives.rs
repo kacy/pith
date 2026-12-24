@@ -153,6 +153,14 @@ pub extern "C" fn pith_int_trailing_zeros(n: i64) -> i64 {
     (n as u64).trailing_zeros() as i64
 }
 
+// counts leading zero bits of `n` interpreted as 64 unsigned bits (64 for 0,
+// 0 for negative values). codegen lowers calls to a `clz` instruction, and
+// this is the fallback with the same result.
+#[no_mangle]
+pub extern "C" fn pith_int_leading_zeros(n: i64) -> i64 {
+    (n as u64).leading_zeros() as i64
+}
+
 // the conversions from Int. `UInt8(x)` and the rest stop the program when x
 // does not fit the target type, and the `wrapping_*` forms keep the low bits
 // of the two's complement value. a narrow value is held sign or zero extended
@@ -483,4 +491,26 @@ pub unsafe extern "C" fn pith_log_error(msg: *const i8) {
             let _ = writeln!(handle, "[ERROR] {s}");
         })
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{pith_int_leading_zeros, pith_int_trailing_zeros};
+
+    #[test]
+    fn leading_and_trailing_zeros_cover_edge_cases() {
+        assert_eq!(pith_int_leading_zeros(0), 64);
+        assert_eq!(pith_int_leading_zeros(1), 63);
+        assert_eq!(pith_int_leading_zeros(2), 62);
+        assert_eq!(pith_int_leading_zeros(0x80), 56);
+        assert_eq!(pith_int_leading_zeros(1 << 62), 1);
+        assert_eq!(pith_int_leading_zeros(i64::MAX), 1);
+        assert_eq!(pith_int_leading_zeros(i64::MIN), 0);
+        assert_eq!(pith_int_leading_zeros(-1), 0);
+
+        assert_eq!(pith_int_trailing_zeros(0), 64);
+        assert_eq!(pith_int_trailing_zeros(1), 0);
+        assert_eq!(pith_int_trailing_zeros(i64::MIN), 63);
+        assert_eq!(pith_int_trailing_zeros(-1), 0);
+    }
 }

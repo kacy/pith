@@ -512,6 +512,7 @@ pub(super) fn inline_runtime_call(
             builder.ins().bitcast(types::I64, MemFlags::new(), f)
         }
         ("pith_int_trailing_zeros", 1) => builder.ins().ctz(args[0]),
+        ("pith_int_leading_zeros", 1) => builder.ins().clz(args[0]),
         ("pith_sqrt" | "sqrt", 1) => {
             // one correctly rounded instruction, the same answer as the call
             let f = if builder.func.dfg.value_type(args[0]) == types::F64 {

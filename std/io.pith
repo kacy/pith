@@ -1182,40 +1182,14 @@ fn read_stop(data: String, start: Int, at: Int) -> Int:
     return boundary_at_or_after(data, at)
 
 # byte offset of the first newline at or after `start`, or -1.
-#
-# `ord(data[i])` reads the byte in place. comparing `data[i]` against a
-# one-character string instead would allocate a fresh string per byte scanned,
-# which on a 4 KiB buffer is 4096 allocations to find one newline.
 fn find_newline_from(data: String, start: Int) -> Int:
-    mut i := start
-    while i < data.len():
-        if ord(data[i]) == 10:
-            return i
-        i += 1
-    return -1
+    return pith_cstring_index_of_from(data, "\n", start)
 
 # byte offset of the first occurrence of `sep` at or after `start`, or -1.
-#
-# `index_of` searches a String from the beginning, so scanning a buffer from a
-# cursor with it would need the tail sliced out first — the copy the cursor
-# exists to avoid.
 fn find_sep_from(data: String, sep: String, start: Int) -> Int:
     if sep.len() == 0:
         return -1
-    first := ord(sep[0])
-    mut i := start
-    limit := data.len() - sep.len()
-    while i <= limit:
-        if ord(data[i]) == first:
-            mut j := 1
-            while j < sep.len():
-                if ord(data[i + j]) != ord(sep[j]):
-                    break
-                j += 1
-            if j == sep.len():
-                return i
-        i += 1
-    return -1
+    return pith_cstring_index_of_from(data, sep, start)
 
 # drain a source to end-of-stream.
 #
@@ -1724,21 +1698,11 @@ fn read_exact_process_stderr_bytes_ctx(reader: ProcessStderr, ctx: Context, coun
 
 fn find_bytes_sep_from(data: Bytes, start: Int, sep: Bytes) -> Int:
     sep_len := sep.len()
-    data_len := data.len()
-    if sep_len == 0 or start < 0 or start + sep_len > data_len:
+    if sep_len == 0 or start < 0 or start >= data.len():
         return -1
-    first := sep[0]
-    limit := data_len - sep_len
-    mut i := start
-    while i <= limit:
-        if data[i] == first:
-            mut j := 1
-            while j < sep_len and data[i + j] == sep[j]:
-                j += 1
-            if j == sep_len:
-                return i
-        i += 1
-    return -1
+    if sep_len == 1:
+        return bytes.index_of_byte_from(data, sep[0], start)
+    return bytes.index_of_from(data, sep, start)
 
 fn buffered_bytes_reader_read_internal(reader: BufferedBytesReader, max_bytes: Int) -> Bytes!:
     if max_bytes <= 0:
@@ -1857,33 +1821,29 @@ fn buffered_bytes_reader_read_until_with_sep_internal(reader: BufferedBytesReade
     return bytes.empty()
 
 ## the offset just past the empty line that ends an http-style head in
-SWAR_LO := 72340172838076673
-SWAR_HI := bit_shl(72340172838076673, 7)
-SWAR_NL := 723401728380766730
-
 ## `data`, or -1 when it holds no complete head yet. a line ends in LF or in
 ## CRLF, so the head ends at the first LF that another LF or a CRLF follows.
 ## the scan starts at `start`, which lets a caller skip bytes it has already
 ## searched.
 pub fn head_end(data: Bytes, start: Int) -> Int:
     n := data.len()
-    mut i := start
-    # SWAR: test 8 bytes per step for LF (0x0a), dropping to exact checks only
-    # for words that contain at least one LF.
-    while i >= 0 and i + 8 < n:
-        x := bit_xor(bytes_read_word(data, i, 8), SWAR_NL)
-        if bit_and(bit_and(x.wrapping_sub(SWAR_LO), bit_not(x)), SWAR_HI) != 0:
-            mut j := i
-            limit := i + 8
-            while j < limit:
-                if data[j] == 10:
-                    next := data[j + 1]
-                    if next == 10:
-                        return j + 2
-                    if next == 13 and j + 2 < n and data[j + 2] == 10:
-                        return j + 3
-                j += 1
-        i += 8
+    mut i := if start < 0: 0 else: start
+    if i >= n:
+        return -1
+    # scan 16 bytes per step for LF (0x0a) with inline SIMD, dropping to exact
+    # checks only at LF positions.
+    while i + 16 <= n:
+        mut m := bytes.mask_eq16(data, i, 10)
+        while m != 0:
+            j := i + m.trailing_zeros()
+            if j + 1 < n:
+                next := data[j + 1]
+                if next == 10:
+                    return j + 2
+                if next == 13 and j + 2 < n and data[j + 2] == 10:
+                    return j + 3
+            m = bit_and(m, m - 1)
+        i += 16
     while i + 1 < n:
         if data[i] == 10:
             next := data[i + 1]

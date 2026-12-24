@@ -2417,6 +2417,24 @@ fn int_trailing_zeros_inlines_to_ctz() {
 }
 
 #[test]
+fn int_leading_zeros_inlines_to_clz() {
+    let body = [
+        "load 1 x",
+        "call 2 pith_int_leading_zeros int 1 1",
+        "ret 2",
+    ];
+    let clif = compile_test_fn(&["x"], &body).display().to_string();
+    assert!(
+        clif.contains("clz "),
+        "pith_int_leading_zeros must inline to clz:\n{clif}"
+    );
+    assert!(
+        !clif.contains(" = call "),
+        "pith_int_leading_zeros must have zero runtime calls:\n{clif}"
+    );
+}
+
+#[test]
 fn bytes_mask16_and_ctz_loop_compiles_cleanly_through_all_post_passes() {
     let ir = "\
 func std_bytes_mask_any4_16 6 int

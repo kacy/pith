@@ -23,14 +23,22 @@ fn dr_update_bracket_depth(src: String, start: Int, end: Int, depth_in: Int) -> 
     mut in_str := false
     mut i := start
     while i < end:
-        b := ord(src[i])
         if in_str:
+            hit := pith_cstring_index_of_any_from(src, "\\\"\n", i)
+            if hit < 0 or hit >= end:
+                break
+            b := ord(src[hit])
             if b == 92:
-                i += 2
+                i = hit + 2
                 continue
             if b == 34:
                 in_str = false
+            i = hit + 1
         else:
+            hit := pith_cstring_index_of_any_from(src, "\"#()[]\n", i)
+            if hit < 0 or hit >= end:
+                break
+            b := ord(src[hit])
             if b == 35:
                 break
             if b == 34:
@@ -40,7 +48,7 @@ fn dr_update_bracket_depth(src: String, start: Int, end: Int, depth_in: Int) -> 
             elif b == 41 or b == 93:
                 if depth > 0:
                     depth -= 1
-        i += 1
+            i = hit + 1
     return depth
 
 # Strip top-level `test "..."` blocks from imported modules before lexing.
@@ -57,9 +65,8 @@ fn dr_strip_imported_tests(src: String) -> String:
     mut copy_start := 0
     mut pos := 0
     while pos < n:
-        mut line_end := pos
-        while line_end < n and ord(src[line_end]) != 10:
-            line_end += 1
+        nl := pith_cstring_index_of_from(src, "\n", pos)
+        line_end := if nl < 0: n else: nl
         next_pos := if line_end < n: line_end + 1 else: n
         if not in_test:
             if dr_is_test_header(src, pos, line_end):
@@ -69,6 +76,12 @@ fn dr_strip_imported_tests(src: String) -> String:
                     _nl := buf.write_byte(10)
                 in_test = true
                 depth = dr_update_bracket_depth(src, pos, line_end, 0)
+            else:
+                next_test := pith_cstring_index_of_from(src, "\ntest \"", line_end)
+                if next_test < 0:
+                    break
+                pos = next_test + 1
+                continue
         else:
             mut exit_test := false
             if depth == 0 and pos < line_end:

@@ -90,6 +90,7 @@ pub(crate) const LOOP_KEEP_CALLS: &[&str] = &[
     "pith_int_to_float",
     "pith_float_to_int",
     "pith_int_trailing_zeros",
+    "pith_int_leading_zeros",
     "abs",
     "min",
     "max",

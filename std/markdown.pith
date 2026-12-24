@@ -531,42 +531,46 @@ fn lookup_entity(source: String, start: Int, end: Int) -> String:
 
 # source[start..end] with backslash escapes and character references decoded,
 # as link destinations, titles and info strings need.
-fn unescape(source: String, start: Int, end: Int) -> String:
-    mut i := start
-    while i < end:
-        c := ord(source[i])
-        if c == 92 or c == 38:
-            break
-        i += 1
-    if i == end:
-        if start == 0 and end == source.len():
-            return source
-        return source.substring(start, end)
+fn unescape_whole(text: String) -> String:
+    mut i := pith_cstring_index_of_any_from(text, "\\&", 0)
+    if i < 0:
+        return text
+    length := text.len()
     mut parts: List[String] := []
-    mut copied := start
-    while i < end:
-        c := ord(source[i])
-        if c == 92 and i + 1 < end and is_ascii_punctuation(ord(source[i + 1])):
+    mut copied := 0
+    while i >= 0:
+        c := ord(text[i])
+        if c == 92 and i + 1 < length and is_ascii_punctuation(ord(text[i + 1])):
             if i > copied:
-                parts.push(source.substring(copied, i))
-            parts.push(source[i + 1])
+                parts.push(text.substring(copied, i))
+            parts.push(text[i + 1])
             i += 2
             copied = i
         elif c == 38:
-            entity := entity_at(source, i, end)
-            if entity.length == 0:
+            entity := entity_at(text, i, length)
+            if entity.length > 0:
+                if i > copied:
+                    parts.push(text.substring(copied, i))
+                parts.push(entity.value)
+                i += entity.length
+                copied = i
+            else:
                 i += 1
-                continue
-            if i > copied:
-                parts.push(source.substring(copied, i))
-            parts.push(entity.value)
-            i += entity.length
-            copied = i
         else:
             i += 1
-    if copied < end:
-        parts.push(source.substring(copied, end))
+        i = pith_cstring_index_of_any_from(text, "\\&", i)
+    if copied == 0:
+        return text
+    if copied < length:
+        parts.push(text.substring(copied, length))
     return parts.join("")
+
+fn unescape(source: String, start: Int, end: Int) -> String:
+    if start >= end:
+        return ""
+    if start == 0 and end == source.len():
+        return unescape_whole(source)
+    return unescape_whole(source.substring(start, end))
 
 # the key a link label is matched by: whitespace runs collapsed to one space,
 # the ends trimmed, and the text case-folded with unicode full folding, so
@@ -837,14 +841,23 @@ fn starts_with_exactly(source: String, position: Int, limit: Int, word: String) 
 
 # the position of `needle` in source[position..limit], or -1.
 fn find_text(source: String, position: Int, limit: Int, needle: String) -> Int:
+    nlen := needle.len()
+    if nlen == 0:
+        if position >= 0 and position <= limit and position <= source.len():
+            return position
+        return -1
+    if position < 0 or position + nlen > limit:
+        return -1
+    if limit >= source.len():
+        return pith_cstring_index_of_from(source, needle, position)
     first := ord(needle[0])
     mut i := position
-    while i + needle.len() <= limit:
+    while i + nlen <= limit:
         if ord(source[i]) == first:
             mut k := 1
-            while k < needle.len() and ord(source[i + k]) == ord(needle[k]):
+            while k < nlen and ord(source[i + k]) == ord(needle[k]):
                 k += 1
-            if k == needle.len():
+            if k == nlen:
                 return i
         i += 1
     return -1
@@ -998,14 +1011,10 @@ struct BlockParser:
 # where the line starting at `position` ends: its newline or carriage return,
 # or the end of the text.
 fn find_line_end(source: String, position: Int) -> Int:
-    length := source.len()
-    mut i := position
-    while i < length:
-        c := ord(source[i])
-        if c == 10 or c == 13:
-            return i
-        i += 1
-    return length
+    found := pith_cstring_index_of_any_from(source, "\n\r", position)
+    if found < 0:
+        return source.len()
+    return found
 
 # the first position at or after `start` whose byte `table` marks with a '1',
 # or the end of `content`. the hot scans of text runs and of text to escape go
@@ -3001,28 +3010,36 @@ fn is_email_local_char(c: Int) -> Bool:
 
 # source[start..end] with character references decoded but backslashes kept,
 # as autolinks are read.
-fn unescape_entities(source: String, start: Int, end: Int) -> String:
+fn unescape_entities_whole(text: String) -> String:
+    mut i := pith_cstring_index_of_from(text, "&", 0)
+    if i < 0:
+        return text
+    length := text.len()
     mut parts: List[String] := []
-    mut copied := start
-    mut i := start
-    while i < end:
-        if ord(source[i]) != 38:
+    mut copied := 0
+    while i >= 0:
+        entity := entity_at(text, i, length)
+        if entity.length > 0:
+            if i > copied:
+                parts.push(text.substring(copied, i))
+            parts.push(entity.value)
+            i += entity.length
+            copied = i
+        else:
             i += 1
-            continue
-        entity := entity_at(source, i, end)
-        if entity.length == 0:
-            i += 1
-            continue
-        if i > copied:
-            parts.push(source.substring(copied, i))
-        parts.push(entity.value)
-        i += entity.length
-        copied = i
-    if copied == start:
-        return source.substring(start, end)
-    if copied < end:
-        parts.push(source.substring(copied, end))
+        i = pith_cstring_index_of_from(text, "&", i)
+    if copied == 0:
+        return text
+    if copied < length:
+        parts.push(text.substring(copied, length))
     return parts.join("")
+
+fn unescape_entities(source: String, start: Int, end: Int) -> String:
+    if start >= end:
+        return ""
+    if start == 0 and end == source.len():
+        return unescape_entities_whole(source)
+    return unescape_entities_whole(source.substring(start, end))
 
 # a code span's content: line endings become spaces, and one space is
 # stripped from each end when both ends have one and the span is not all
@@ -3699,19 +3716,18 @@ impl HtmlRenderer:
             self.write("\n")
 
     fn write_escaped(content: String):
-        special := self.html_special
-        length := content.len()
-        mut i := skip_unmarked(content, special, 0)
-        if i == length:
+        mut i := pith_cstring_index_of_any_from(content, "&<>\"'", 0)
+        if i < 0:
             self.write(content)
             return
+        length := content.len()
         mut copied := 0
-        while i < length:
+        while i >= 0:
             if i > copied:
                 self.parts.push(content.substring(copied, i))
             self.parts.push(html_entity(ord(content[i])))
             copied = i + 1
-            i = skip_unmarked(content, special, copied)
+            i = pith_cstring_index_of_any_from(content, "&<>\"'", copied)
         if copied < length:
             self.parts.push(content.substring(copied, length))
         self.at_line_start = ord(content[length - 1]) == 10

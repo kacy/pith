@@ -95,27 +95,7 @@ fn starts_with_at(s: String, substr: String, start: Int) -> Bool:
     return true
 
 fn index_of_from(s: String, substr: String, start: Int) -> Int:
-    sub_len := substr.len()
-    if sub_len == 0:
-        return start
-    mut start := start
-    if start < 0:
-        start = 0
-    s_len := s.len()
-    if start + sub_len > s_len:
-        return -1
-    first := ord(substr[0])
-    limit := s_len - sub_len
-    mut i := start
-    while i <= limit:
-        if ord(s[i]) == first:
-            mut j := 1
-            while j < sub_len and ord(s[i + j]) == ord(substr[j]):
-                j += 1
-            if j == sub_len:
-                return i
-        i += 1
-    return -1
+    return pith_cstring_index_of_from(s, substr, start)
 
 # ---------------------------------------------------------------
 # Trimming
@@ -255,18 +235,15 @@ pub fn split_lines(s: String) -> List[String]:
     mut result: List[String] := []
     n := s.len()
     mut start := 0
-    mut i := 0
-    while i < n:
-        b := bit_and(ord(s[i]), 255)
-        if b == 10:
-            result.push(s.substring(start, i))
-            start = i + 1
-        elif b == 13:
-            result.push(s.substring(start, i))
-            if i + 1 < n and bit_and(ord(s[i + 1]), 255) == 10:
-                i += 1
-            start = i + 1
-        i += 1
+    while start < n:
+        br := pith_cstring_index_of_any_from(s, "\n\r", start)
+        if br < 0:
+            break
+        result.push(s.substring(start, br))
+        if ord(s[br]) == 13 and br + 1 < n and ord(s[br + 1]) == 10:
+            start = br + 2
+        else:
+            start = br + 1
     result.push(s.substring(start, n))
     return result
 
@@ -380,6 +357,13 @@ pub fn ends_with_any(s: String, suffixes: List[String]) -> Bool:
 
 # return true if the string contains any value in the list.
 pub fn contains_any(s: String, parts: List[String]) -> Bool:
+    if parts.len() == 0:
+        return false
+    for part in parts:
+        if part.len() == 0:
+            return true
+    if parts.len() <= 8:
+        return pith_cstring_index_of_multi_from(s, parts, 0) >= 0
     for part in parts:
         if s.contains(part):
             return true
@@ -628,28 +612,31 @@ pub fn indent_nonempty(s: String, prefix: String) -> String:
 
 # replaces at most count occurrences of old with new.
 pub fn replace_n(s: String, old: String, new: String, count: Int) -> String:
-    if count <= 0 or old.len() == 0:
+    old_len := old.len()
+    if count <= 0 or old_len == 0:
         return s
 
-    # collect the pieces and join once at the end: appending each unmatched
-    # character onto a growing string would recopy the whole accumulator every
-    # step, which is quadratic in the length of the input.
+    mut found := pith_cstring_index_of_from(s, old, 0)
+    if found < 0:
+        return s
+
+    s_len := s.len()
     mut parts: List[String] := []
     mut pos := 0
     mut replacements := 0
 
-    while pos < s.len() and replacements < count:
-        if starts_with_at(s, old, pos):
-            parts.push(new)
-            pos = pos + old.len()
-            replacements += 1
-        else:
-            parts.push(s[pos])
-            pos += 1
+    while found >= 0 and replacements < count:
+        if found > pos:
+            parts.push(s.substring(pos, found))
+        parts.push(new)
+        pos = found + old_len
+        replacements += 1
+        if replacements >= count or pos >= s_len:
+            break
+        found = pith_cstring_index_of_from(s, old, pos)
 
-    while pos < s.len():
-        parts.push(s[pos])
-        pos += 1
+    if pos < s_len:
+        parts.push(s.substring(pos, s_len))
 
     return parts.join("")
 
@@ -850,3 +837,25 @@ test "split_lines and words stay linear on large inputs and preserve utf8":
     assert_eq(got_words[0].len(), 8000)
     assert_eq(got_words[1], "Ärger")
     assert_eq(got_words[2], "日本語")
+
+test "contains_any handles empty inputs, <= 8 needles, and > 8 needles":
+    empty_parts: List[String] := []
+    assert(not contains_any("hello world", empty_parts))
+    assert(not contains_any("", empty_parts))
+    assert(contains_any("hello world", ["zzz", ""]))
+    assert(contains_any("", [""]))
+    six := ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"]
+    assert(contains_any("prefix echo suffix", six))
+    assert(contains_any("prefix foxtrot", six))
+    assert(not contains_any("prefix golf hotel india", six))
+    twelve := ["n01", "n02", "n03", "n04", "n05", "n06", "n07", "n08", "n09", "n10", "n11", "n12"]
+    assert(contains_any("prefix n01 suffix", twelve))
+    assert(contains_any("prefix n12", twelve))
+    assert(not contains_any("prefix m01 m02 m12 suffix", twelve))
+    eight := ["n01", "n02", "n03", "n04", "n05", "n06", "n07", "n08"]
+    assert(contains_any("prefix n08", eight))
+    assert(not contains_any("prefix n09", eight))
+    nine := ["n01", "n02", "n03", "n04", "n05", "n06", "n07", "n08", "n09"]
+    assert(contains_any("prefix n09", nine))
+    assert(not contains_any("prefix n10", nine))
+    assert(contains_any("prefix m01", ["n01", "n02", "n03", "n04", "n05", "n06", "n07", "n08", "n09", ""]))

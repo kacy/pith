@@ -452,8 +452,31 @@ pub fn is_valid_name(name: String) -> Bool:
     return true
 
 fn validate_xml_bytes(raw: Bytes) -> Bool!:
+    n := raw.len()
     mut pos := 0
-    while pos < raw.len():
+    while pos + 16 <= n:
+        low := bytes.mask_lt16(raw, pos, 32)
+        non_ascii := bit_xor(bytes.mask_lt16(raw, pos, 128), 65535)
+        if non_ascii == 0:
+            mut m := low
+            while m != 0:
+                off := m.trailing_zeros()
+                b := raw[pos + off]
+                if is_ascii_forbidden(b):
+                    fail "xml: forbidden control character {b} at byte {pos + off}"
+                m = bit_and(m, m - 1)
+            pos += 16
+        else:
+            hit := bit_or(low, non_ascii).trailing_zeros()
+            pos += hit
+            b := raw[pos]
+            if b < 128:
+                if is_ascii_forbidden(b):
+                    fail "xml: forbidden control character {b} at byte {pos}"
+                pos += 1
+            else:
+                pos += validate_non_ascii_xml_at(raw, pos, "content")!
+    while pos < n:
         b := raw[pos]
         if b < 128:
             if is_ascii_forbidden(b):
@@ -486,6 +509,10 @@ fn trim_slice_bounds(data: Bytes, start: Int, end: Int) -> (Int, Int):
 
 fn slice_is_blank_ws(data: Bytes, start: Int, end: Int) -> Bool:
     mut i := start
+    while i + 16 <= end:
+        if bytes.mask_any4_16(data, i, 32, 9, 10, 13) != 65535:
+            return false
+        i += 16
     while i < end:
         if not is_xml_ws_byte(data[i]):
             return false
@@ -497,43 +524,82 @@ fn slice_is_blank_ws(data: Bytes, start: Int, end: Int) -> Bool:
 # ===============================================================
 
 fn needs_escape(raw: Bytes, escape_quotes: Bool) -> Bool:
+    n := raw.len()
     mut i := 0
-    while i < raw.len():
-        b := raw[i]
-        if b == BYTE_AMP or b == BYTE_LT or b == BYTE_GT or b == BYTE_CR:
+    if not escape_quotes:
+        while i + 16 <= n:
+            if bytes.mask_any4_16(raw, i, 38, 60, 62, 13) != 0:
+                return true
+            i += 16
+        while i < n:
+            b := raw[i]
+            if b == BYTE_AMP or b == BYTE_LT or b == BYTE_GT or b == BYTE_CR:
+                return true
+            i += 1
+        return false
+    while i + 16 <= n:
+        m := bit_or(bytes.mask_any4_16(raw, i, 38, 60, 62, 13), bytes.mask_any4_16(raw, i, 34, 39, 9, 10))
+        if m != 0:
             return true
-        if escape_quotes and (b == BYTE_DQUOTE or b == BYTE_SQUOTE or b == BYTE_TAB or b == BYTE_LF):
+        i += 16
+    while i < n:
+        b := raw[i]
+        if b == BYTE_AMP or b == BYTE_LT or b == BYTE_GT or b == BYTE_CR or b == BYTE_DQUOTE or b == BYTE_SQUOTE or b == BYTE_TAB or b == BYTE_LF:
             return true
         i += 1
     return false
+
+fn write_xml_escape(buf: ByteBuffer, b: Int):
+    if b == BYTE_AMP:
+        buf.write_string_utf8("&amp;") catch 0
+    elif b == BYTE_LT:
+        buf.write_string_utf8("&lt;") catch 0
+    elif b == BYTE_GT:
+        buf.write_string_utf8("&gt;") catch 0
+    elif b == BYTE_CR:
+        buf.write_string_utf8("&#13;") catch 0
+    elif b == BYTE_DQUOTE:
+        buf.write_string_utf8("&quot;") catch 0
+    elif b == BYTE_SQUOTE:
+        buf.write_string_utf8("&apos;") catch 0
+    elif b == BYTE_TAB:
+        buf.write_string_utf8("&#9;") catch 0
+    elif b == BYTE_LF:
+        buf.write_string_utf8("&#10;") catch 0
 
 fn escape_bytes_into(buf: ByteBuffer, raw: Bytes, escape_quotes: Bool):
     n := raw.len()
     mut run_start := 0
     mut i := 0
+    if not escape_quotes:
+        while i + 16 <= n:
+            mut m := bytes.mask_any4_16(raw, i, 38, 60, 62, 13)
+            while m != 0:
+                hit := i + m.trailing_zeros()
+                if hit > run_start:
+                    buf.write_range(raw, run_start, hit - run_start)
+                write_xml_escape(buf, raw[hit])
+                run_start = hit + 1
+                m = bit_and(m, m - 1)
+            i += 16
+    else:
+        while i + 16 <= n:
+            mut m := bit_or(bytes.mask_any4_16(raw, i, 38, 60, 62, 13), bytes.mask_any4_16(raw, i, 34, 39, 9, 10))
+            while m != 0:
+                hit := i + m.trailing_zeros()
+                if hit > run_start:
+                    buf.write_range(raw, run_start, hit - run_start)
+                write_xml_escape(buf, raw[hit])
+                run_start = hit + 1
+                m = bit_and(m, m - 1)
+            i += 16
     while i < n:
         b := raw[i]
-        mut rep := ""
-        if b == BYTE_AMP:
-            rep = "&amp;"
-        elif b == BYTE_LT:
-            rep = "&lt;"
-        elif b == BYTE_GT:
-            rep = "&gt;"
-        elif b == BYTE_CR:
-            rep = "&#13;"
-        elif escape_quotes and b == BYTE_DQUOTE:
-            rep = "&quot;"
-        elif escape_quotes and b == BYTE_SQUOTE:
-            rep = "&apos;"
-        elif escape_quotes and b == BYTE_TAB:
-            rep = "&#9;"
-        elif escape_quotes and b == BYTE_LF:
-            rep = "&#10;"
-        if rep.len() > 0:
+        is_esc := b == BYTE_AMP or b == BYTE_LT or b == BYTE_GT or b == BYTE_CR or (escape_quotes and (b == BYTE_DQUOTE or b == BYTE_SQUOTE or b == BYTE_TAB or b == BYTE_LF))
+        if is_esc:
             if i > run_start:
                 buf.write_range(raw, run_start, i - run_start)
-            buf.write_string_utf8(rep) catch 0
+            write_xml_escape(buf, b)
             run_start = i + 1
         i += 1
     if run_start < n:
@@ -543,9 +609,9 @@ fn escape_bytes_into(buf: ByteBuffer, raw: Bytes, escape_quotes: Bool):
 ## Note: unlike `Writer`, this helper performs byte escaping only and does not
 ## reject forbidden XML control characters.
 pub fn escape_text(input: String) -> String:
-    raw := bytes.from_string_utf8(input)
-    if not needs_escape(raw, false):
+    if pith_cstring_index_of_any_from(input, "&<>\r", 0) < 0:
         return input
+    raw := bytes.from_string_utf8(input)
     buf := bytes.buffer_with_capacity(raw.len() + 16)
     defer buf.free()
     escape_bytes_into(buf, raw, false)
@@ -555,9 +621,9 @@ pub fn escape_text(input: String) -> String:
 ## Note: unlike `Writer`, this helper performs byte escaping only and does not
 ## reject forbidden XML control characters.
 pub fn escape_attr(input: String) -> String:
-    raw := bytes.from_string_utf8(input)
-    if not needs_escape(raw, true):
+    if pith_cstring_index_of_any_from(input, "&<>\"'\t\n\r", 0) < 0:
         return input
+    raw := bytes.from_string_utf8(input)
     buf := bytes.buffer_with_capacity(raw.len() + 16)
     defer buf.free()
     escape_bytes_into(buf, raw, true)
@@ -767,166 +833,236 @@ impl Parser:
     # Parse an attribute value starting at opening quote (`"` or `'`).
     # Normalizes literal whitespace (\t, \n, \r, \r\n -> space) per XML 1.0 §3.3.3.
     fn read_attr_value() -> String!:
-        if self.pos >= self.len:
-            fail "xml: expected attribute value at {format_pos(self.data, self.pos)}"
-        quote := self.data[self.pos]
+        data := self.data
+        n := self.len
+        max_len := self.opts.max_text_bytes
+        if self.pos >= n:
+            fail "xml: expected attribute value at {format_pos(data, self.pos)}"
+        quote := data[self.pos]
         if quote != BYTE_DQUOTE and quote != BYTE_SQUOTE:
-            fail "xml: attribute value must be quoted at {format_pos(self.data, self.pos)}"
+            fail "xml: attribute value must be quoted at {format_pos(data, self.pos)}"
         self.pos += 1
         start := self.pos
         mut scan := start
         mut fast := true
-        while scan < self.len:
-            b := self.data[scan]
+        while scan < n:
+            while scan + 16 <= n:
+                m_stop := bytes.mask_any4_16(data, scan, quote, 38, 60, 13)
+                m_ctl := bytes.mask_lt16(data, scan, 32)
+                m_hi := bit_xor(bytes.mask_lt16(data, scan, 128), 65535)
+                m := bit_or(m_stop, bit_or(m_ctl, m_hi))
+                if m != 0:
+                    scan += m.trailing_zeros()
+                    break
+                scan += 16
+                if scan - start > max_len:
+                    fail "xml: attribute value exceeds maximum length ({max_len} bytes) at {format_pos(data, start)}"
+            if scan - start > max_len:
+                fail "xml: attribute value exceeds maximum length ({max_len} bytes) at {format_pos(data, start)}"
+            if scan >= n:
+                break
+            b := data[scan]
             if b == quote:
                 break
             if b < 128:
                 if b == BYTE_LT:
-                    fail "xml: '<' is not allowed inside attribute value at {format_pos(self.data, scan)}"
+                    fail "xml: '<' is not allowed inside attribute value at {format_pos(data, scan)}"
                 if is_ascii_forbidden(b):
-                    fail "xml: forbidden control character {b} in attribute at {format_pos(self.data, scan)}"
+                    fail "xml: forbidden control character {b} in attribute at {format_pos(data, scan)}"
                 if b == BYTE_AMP or b == BYTE_TAB or b == BYTE_LF or b == BYTE_CR:
                     fast = false
                     break
                 scan += 1
             else:
-                scan += validate_non_ascii_xml_at(self.data, scan, "attribute")!
-            if scan - start > self.opts.max_text_bytes:
-                fail "xml: attribute value exceeds maximum length ({self.opts.max_text_bytes} bytes) at {format_pos(self.data, start)}"
+                scan += validate_non_ascii_xml_at(data, scan, "attribute")!
+            if scan - start > max_len:
+                fail "xml: attribute value exceeds maximum length ({max_len} bytes) at {format_pos(data, start)}"
         if fast:
-            if scan >= self.len or self.data[scan] != quote:
-                fail "xml: unterminated attribute value at {format_pos(self.data, start)}"
+            if scan >= n or data[scan] != quote:
+                fail "xml: unterminated attribute value at {format_pos(data, start)}"
             self.pos = scan + 1
-            return bytes.substring_utf8(self.data, start, scan)!
+            return bytes.substring_utf8(data, start, scan)!
 
         # Slow path: copy already-validated prefix [start..scan) and continue from `scan`.
         prefix_len := scan - start
         buf := bytes.buffer_with_capacity(prefix_len + 64)
         defer buf.free()
         if prefix_len > 0:
-            buf.write_range(self.data, start, prefix_len)
+            buf.write_range(data, start, prefix_len)
         self.pos = scan
         mut run_start := scan
-        while self.pos < self.len:
-            b := self.data[self.pos]
+        while self.pos < n:
+            while self.pos + 16 <= n:
+                m_stop := bytes.mask_any4_16(data, self.pos, quote, 38, 60, 13)
+                m_ctl := bytes.mask_lt16(data, self.pos, 32)
+                m_hi := bit_xor(bytes.mask_lt16(data, self.pos, 128), 65535)
+                m := bit_or(m_stop, bit_or(m_ctl, m_hi))
+                if m != 0:
+                    self.pos += m.trailing_zeros()
+                    break
+                self.pos += 16
+                if buf.len() + (self.pos - run_start) > max_len:
+                    fail "xml: attribute value exceeds maximum length ({max_len} bytes) at {format_pos(data, start)}"
+            if buf.len() + (self.pos - run_start) > max_len:
+                fail "xml: attribute value exceeds maximum length ({max_len} bytes) at {format_pos(data, start)}"
+            if self.pos >= n:
+                break
+            b := data[self.pos]
             if b == quote:
                 if self.pos > run_start:
-                    buf.write_range(self.data, run_start, self.pos - run_start)
-                if buf.len() > self.opts.max_text_bytes:
-                    fail "xml: attribute value exceeds maximum length ({self.opts.max_text_bytes} bytes) at {format_pos(self.data, start)}"
+                    buf.write_range(data, run_start, self.pos - run_start)
+                if buf.len() > max_len:
+                    fail "xml: attribute value exceeds maximum length ({max_len} bytes) at {format_pos(data, start)}"
                 self.pos += 1
                 return buf.string()
             if b == BYTE_LT:
-                fail "xml: '<' is not allowed inside attribute value at {format_pos(self.data, self.pos)}"
+                fail "xml: '<' is not allowed inside attribute value at {format_pos(data, self.pos)}"
             if b == BYTE_AMP:
                 if self.pos > run_start:
-                    buf.write_range(self.data, run_start, self.pos - run_start)
+                    buf.write_range(data, run_start, self.pos - run_start)
                 self.decode_entity_into(buf)!
-                if buf.len() > self.opts.max_text_bytes:
-                    fail "xml: attribute value exceeds maximum length ({self.opts.max_text_bytes} bytes) at {format_pos(self.data, start)}"
+                if buf.len() > max_len:
+                    fail "xml: attribute value exceeds maximum length ({max_len} bytes) at {format_pos(data, start)}"
                 run_start = self.pos
             elif b == BYTE_TAB or b == BYTE_LF or b == BYTE_CR:
                 if self.pos > run_start:
-                    buf.write_range(self.data, run_start, self.pos - run_start)
+                    buf.write_range(data, run_start, self.pos - run_start)
                 buf.write_byte(BYTE_SPACE)!
-                if b == BYTE_CR and self.pos + 1 < self.len and self.data[self.pos + 1] == BYTE_LF:
+                if b == BYTE_CR and self.pos + 1 < n and data[self.pos + 1] == BYTE_LF:
                     self.pos += 2
                 else:
                     self.pos += 1
-                if buf.len() > self.opts.max_text_bytes:
-                    fail "xml: attribute value exceeds maximum length ({self.opts.max_text_bytes} bytes) at {format_pos(self.data, start)}"
+                if buf.len() > max_len:
+                    fail "xml: attribute value exceeds maximum length ({max_len} bytes) at {format_pos(data, start)}"
                 run_start = self.pos
             elif b < 128:
                 if is_ascii_forbidden(b):
-                    fail "xml: forbidden control character {b} in attribute at {format_pos(self.data, self.pos)}"
+                    fail "xml: forbidden control character {b} in attribute at {format_pos(data, self.pos)}"
                 self.pos += 1
             else:
-                self.pos += validate_non_ascii_xml_at(self.data, self.pos, "attribute")!
-            if buf.len() + (self.pos - run_start) > self.opts.max_text_bytes:
-                fail "xml: attribute value exceeds maximum length ({self.opts.max_text_bytes} bytes) at {format_pos(self.data, start)}"
-        fail "xml: unterminated attribute value at {format_pos(self.data, start)}"
+                self.pos += validate_non_ascii_xml_at(data, self.pos, "attribute")!
+            if buf.len() + (self.pos - run_start) > max_len:
+                fail "xml: attribute value exceeds maximum length ({max_len} bytes) at {format_pos(data, start)}"
+        fail "xml: unterminated attribute value at {format_pos(data, start)}"
 
     # Read character data until the next `<` or EOF, rejecting `]]>` per XML 1.0 §2.4.
     # Applies `trim_text` and `drop_blank_text` on the fast path before allocating a String.
     fn read_text() -> String?!:
+        data := self.data
+        n := self.len
+        max_len := self.opts.max_text_bytes
         start := self.pos
         mut scan := start
         mut fast := true
-        while scan < self.len:
-            b := self.data[scan]
+        while scan < n:
+            while scan + 16 <= n:
+                m_stop := bytes.mask_any4_16(data, scan, 60, 38, 93, 13)
+                mut m_ctl := bytes.mask_lt16(data, scan, 32)
+                m_hi := bit_xor(bytes.mask_lt16(data, scan, 128), 65535)
+                if m_ctl != 0:
+                    m_ctl = bit_and(m_ctl, bit_xor(bytes.mask_any4_16(data, scan, 9, 10, 9, 10), 65535))
+                m := bit_or(m_stop, bit_or(m_ctl, m_hi))
+                if m != 0:
+                    scan += m.trailing_zeros()
+                    break
+                scan += 16
+                if scan - start > max_len:
+                    fail "xml: text node exceeds maximum length ({max_len} bytes) at {format_pos(data, start)}"
+            if scan - start > max_len:
+                fail "xml: text node exceeds maximum length ({max_len} bytes) at {format_pos(data, start)}"
+            if scan >= n:
+                break
+            b := data[scan]
             if b == BYTE_LT:
                 break
             if b < 128:
                 if is_ascii_forbidden(b):
-                    fail "xml: forbidden control character {b} in text at {format_pos(self.data, scan)}"
+                    fail "xml: forbidden control character {b} in text at {format_pos(data, scan)}"
                 if b == BYTE_AMP or b == BYTE_CR:
                     fast = false
                     break
-                if b == BYTE_RBRACKET and scan + 2 < self.len and self.data[scan + 1] == BYTE_RBRACKET and self.data[scan + 2] == BYTE_GT:
-                    fail "xml: ']]>' is not allowed in character data at {format_pos(self.data, scan)}"
+                if b == BYTE_RBRACKET and scan + 2 < n and data[scan + 1] == BYTE_RBRACKET and data[scan + 2] == BYTE_GT:
+                    fail "xml: ']]>' is not allowed in character data at {format_pos(data, scan)}"
                 scan += 1
             else:
-                scan += validate_non_ascii_xml_at(self.data, scan, "text")!
-            if scan - start > self.opts.max_text_bytes:
-                fail "xml: text node exceeds maximum length ({self.opts.max_text_bytes} bytes) at {format_pos(self.data, start)}"
+                scan += validate_non_ascii_xml_at(data, scan, "text")!
+            if scan - start > max_len:
+                fail "xml: text node exceeds maximum length ({max_len} bytes) at {format_pos(data, start)}"
         if fast:
             self.pos = scan
             mut lo := start
             mut hi := scan
             if self.opts.trim_text:
-                bounds := trim_slice_bounds(self.data, lo, hi)
+                bounds := trim_slice_bounds(data, lo, hi)
                 lo = bounds.0
                 hi = bounds.1
                 if lo == hi:
                     return none
-            elif self.opts.drop_blank_text and slice_is_blank_ws(self.data, lo, hi):
+            elif self.opts.drop_blank_text and slice_is_blank_ws(data, lo, hi):
                 return none
-            return bytes.substring_utf8(self.data, lo, hi)!
+            return bytes.substring_utf8(data, lo, hi)!
 
         # Slow path: copy validated prefix [start..scan) and resume at `scan`.
         prefix_len := scan - start
         buf := bytes.buffer_with_capacity(prefix_len + 64)
         defer buf.free()
         if prefix_len > 0:
-            buf.write_range(self.data, start, prefix_len)
+            buf.write_range(data, start, prefix_len)
         self.pos = scan
         mut run_start := scan
-        while self.pos < self.len:
-            b := self.data[self.pos]
+        while self.pos < n:
+            while self.pos + 16 <= n:
+                m_stop := bytes.mask_any4_16(data, self.pos, 60, 38, 93, 13)
+                mut m_ctl := bytes.mask_lt16(data, self.pos, 32)
+                m_hi := bit_xor(bytes.mask_lt16(data, self.pos, 128), 65535)
+                if m_ctl != 0:
+                    m_ctl = bit_and(m_ctl, bit_xor(bytes.mask_any4_16(data, self.pos, 9, 10, 9, 10), 65535))
+                m := bit_or(m_stop, bit_or(m_ctl, m_hi))
+                if m != 0:
+                    self.pos += m.trailing_zeros()
+                    break
+                self.pos += 16
+                if buf.len() + (self.pos - run_start) > max_len:
+                    fail "xml: text node exceeds maximum length ({max_len} bytes) at {format_pos(data, start)}"
+            if buf.len() + (self.pos - run_start) > max_len:
+                fail "xml: text node exceeds maximum length ({max_len} bytes) at {format_pos(data, start)}"
+            if self.pos >= n:
+                break
+            b := data[self.pos]
             if b == BYTE_LT:
                 break
             if b == BYTE_AMP:
                 if self.pos > run_start:
-                    buf.write_range(self.data, run_start, self.pos - run_start)
+                    buf.write_range(data, run_start, self.pos - run_start)
                 self.decode_entity_into(buf)!
-                if buf.len() > self.opts.max_text_bytes:
-                    fail "xml: text node exceeds maximum length ({self.opts.max_text_bytes} bytes) at {format_pos(self.data, start)}"
+                if buf.len() > max_len:
+                    fail "xml: text node exceeds maximum length ({max_len} bytes) at {format_pos(data, start)}"
                 run_start = self.pos
             elif b == BYTE_CR:
                 if self.pos > run_start:
-                    buf.write_range(self.data, run_start, self.pos - run_start)
+                    buf.write_range(data, run_start, self.pos - run_start)
                 buf.write_byte(BYTE_LF)!
-                if self.pos + 1 < self.len and self.data[self.pos + 1] == BYTE_LF:
+                if self.pos + 1 < n and data[self.pos + 1] == BYTE_LF:
                     self.pos += 2
                 else:
                     self.pos += 1
-                if buf.len() > self.opts.max_text_bytes:
-                    fail "xml: text node exceeds maximum length ({self.opts.max_text_bytes} bytes) at {format_pos(self.data, start)}"
+                if buf.len() > max_len:
+                    fail "xml: text node exceeds maximum length ({max_len} bytes) at {format_pos(data, start)}"
                 run_start = self.pos
             elif b < 128:
                 if is_ascii_forbidden(b):
-                    fail "xml: forbidden control character {b} in text at {format_pos(self.data, self.pos)}"
-                if b == BYTE_RBRACKET and self.pos + 2 < self.len and self.data[self.pos + 1] == BYTE_RBRACKET and self.data[self.pos + 2] == BYTE_GT:
-                    fail "xml: ']]>' is not allowed in character data at {format_pos(self.data, self.pos)}"
+                    fail "xml: forbidden control character {b} in text at {format_pos(data, self.pos)}"
+                if b == BYTE_RBRACKET and self.pos + 2 < n and data[self.pos + 1] == BYTE_RBRACKET and data[self.pos + 2] == BYTE_GT:
+                    fail "xml: ']]>' is not allowed in character data at {format_pos(data, self.pos)}"
                 self.pos += 1
             else:
-                self.pos += validate_non_ascii_xml_at(self.data, self.pos, "text")!
-            if buf.len() + (self.pos - run_start) > self.opts.max_text_bytes:
-                fail "xml: text node exceeds maximum length ({self.opts.max_text_bytes} bytes) at {format_pos(self.data, start)}"
+                self.pos += validate_non_ascii_xml_at(data, self.pos, "text")!
+            if buf.len() + (self.pos - run_start) > max_len:
+                fail "xml: text node exceeds maximum length ({max_len} bytes) at {format_pos(data, start)}"
         if self.pos > run_start:
-            buf.write_range(self.data, run_start, self.pos - run_start)
-        if buf.len() > self.opts.max_text_bytes:
-            fail "xml: text node exceeds maximum length ({self.opts.max_text_bytes} bytes) at {format_pos(self.data, start)}"
+            buf.write_range(data, run_start, self.pos - run_start)
+        if buf.len() > max_len:
+            fail "xml: text node exceeds maximum length ({max_len} bytes) at {format_pos(data, start)}"
         decoded := buf.bytes()
         mut lo := 0
         mut hi := decoded.len()
@@ -946,78 +1082,119 @@ impl Parser:
     # performs zero heap allocations. When `keep == true` and no `\r` is present,
     # extracts a direct UTF-8 substring without allocating a ByteBuffer.
     fn scan_delimited(kind: Int, keep: Bool) -> String!:
+        data := self.data
+        n := self.len
+        max_len := self.opts.max_text_bytes
         start := self.pos
         label := if kind == DELIM_COMMENT: "comment" elif kind == DELIM_CDATA: "CDATA" else: "PI"
+        delim_byte := if kind == DELIM_COMMENT: BYTE_DASH elif kind == DELIM_CDATA: BYTE_RBRACKET else: BYTE_QUEST
         mut scan := start
         mut out_len := 0
         mut saw_cr := false
-        while scan < self.len:
-            b := self.data[scan]
-            if kind == DELIM_COMMENT and b == BYTE_DASH and scan + 1 < self.len and self.data[scan + 1] == BYTE_DASH:
-                if scan + 2 < self.len and self.data[scan + 2] == BYTE_GT:
+        while scan < n:
+            while scan + 16 <= n:
+                m_delim := bytes.mask_eq16(data, scan, delim_byte)
+                mut m_ctl := bytes.mask_lt16(data, scan, 32)
+                m_hi := bit_xor(bytes.mask_lt16(data, scan, 128), 65535)
+                if m_ctl != 0:
+                    m_ctl = bit_and(m_ctl, bit_xor(bytes.mask_any4_16(data, scan, 9, 10, 9, 10), 65535))
+                m := bit_or(m_delim, bit_or(m_ctl, m_hi))
+                if m != 0:
+                    hit := m.trailing_zeros()
+                    scan += hit
+                    out_len += hit
+                    break
+                scan += 16
+                out_len += 16
+                if out_len > max_len:
+                    fail "xml: {label} exceeds maximum length ({max_len} bytes) at {format_pos(data, start)}"
+            if out_len > max_len:
+                fail "xml: {label} exceeds maximum length ({max_len} bytes) at {format_pos(data, start)}"
+            if scan >= n:
+                break
+            b := data[scan]
+            if kind == DELIM_COMMENT and b == BYTE_DASH and scan + 1 < n and data[scan + 1] == BYTE_DASH:
+                if scan + 2 < n and data[scan + 2] == BYTE_GT:
                     end_pos := scan
                     self.pos = scan + 3
                     if not keep:
                         return ""
                     if not saw_cr:
-                        return bytes.substring_utf8(self.data, start, end_pos)!
+                        return bytes.substring_utf8(data, start, end_pos)!
                     return self.copy_cr_normalized(start, end_pos)!
-                fail "xml: '--' is not allowed inside XML comment at {format_pos(self.data, scan)}"
-            if kind == DELIM_CDATA and b == BYTE_RBRACKET and scan + 2 < self.len and self.data[scan + 1] == BYTE_RBRACKET and self.data[scan + 2] == BYTE_GT:
+                fail "xml: '--' is not allowed inside XML comment at {format_pos(data, scan)}"
+            if kind == DELIM_CDATA and b == BYTE_RBRACKET and scan + 2 < n and data[scan + 1] == BYTE_RBRACKET and data[scan + 2] == BYTE_GT:
                 end_pos := scan
                 self.pos = scan + 3
                 if not keep:
                     return ""
                 if not saw_cr:
-                    return bytes.substring_utf8(self.data, start, end_pos)!
+                    return bytes.substring_utf8(data, start, end_pos)!
                 return self.copy_cr_normalized(start, end_pos)!
-            if kind == DELIM_PI and b == BYTE_QUEST and scan + 1 < self.len and self.data[scan + 1] == BYTE_GT:
+            if kind == DELIM_PI and b == BYTE_QUEST and scan + 1 < n and data[scan + 1] == BYTE_GT:
                 end_pos := scan
                 self.pos = scan + 2
                 if not keep:
                     return ""
                 if not saw_cr:
-                    return bytes.substring_utf8(self.data, start, end_pos)!
+                    return bytes.substring_utf8(data, start, end_pos)!
                 return self.copy_cr_normalized(start, end_pos)!
             if b == BYTE_CR:
                 saw_cr = true
                 out_len += 1
-                if scan + 1 < self.len and self.data[scan + 1] == BYTE_LF:
+                if scan + 1 < n and data[scan + 1] == BYTE_LF:
                     scan += 2
                 else:
                     scan += 1
             elif b < 128:
                 if is_ascii_forbidden(b):
-                    fail "xml: forbidden control character {b} in {label} at {format_pos(self.data, scan)}"
+                    fail "xml: forbidden control character {b} in {label} at {format_pos(data, scan)}"
                 out_len += 1
                 scan += 1
             else:
-                w := validate_non_ascii_xml_at(self.data, scan, label)!
+                w := validate_non_ascii_xml_at(data, scan, label)!
                 out_len += w
                 scan += w
-            if out_len > self.opts.max_text_bytes:
-                fail "xml: {label} exceeds maximum length ({self.opts.max_text_bytes} bytes) at {format_pos(self.data, start)}"
-        fail "xml: unterminated {label} starting at {format_pos(self.data, start)}"
+            if out_len > max_len:
+                fail "xml: {label} exceeds maximum length ({max_len} bytes) at {format_pos(data, start)}"
+        fail "xml: unterminated {label} starting at {format_pos(data, start)}"
 
     fn copy_cr_normalized(start: Int, end_pos: Int) -> String!:
+        data := self.data
+        mut i := start
+        while i + 16 <= end_pos:
+            m := bytes.mask_eq16(data, i, 13)
+            if m != 0:
+                i += m.trailing_zeros()
+                break
+            i += 16
+        while i < end_pos and data[i] != BYTE_CR:
+            i += 1
+        if i >= end_pos:
+            return bytes.substring_utf8(data, start, end_pos)!
         buf := bytes.buffer_with_capacity(end_pos - start)
         defer buf.free()
         mut run_start := start
-        mut i := start
         while i < end_pos:
-            if self.data[i] == BYTE_CR:
+            if data[i] == BYTE_CR:
                 if i > run_start:
-                    buf.write_range(self.data, run_start, i - run_start)
+                    buf.write_range(data, run_start, i - run_start)
                 buf.write_byte(BYTE_LF)!
-                if i + 1 < end_pos and self.data[i + 1] == BYTE_LF:
+                if i + 1 < end_pos and data[i + 1] == BYTE_LF:
                     i += 2
                 else:
                     i += 1
                 run_start = i
+                while i + 16 <= end_pos:
+                    m := bytes.mask_eq16(data, i, 13)
+                    if m != 0:
+                        i += m.trailing_zeros()
+                        break
+                    i += 16
             else:
                 i += 1
         if end_pos > run_start:
-            buf.write_range(self.data, run_start, end_pos - run_start)
+            buf.write_range(data, run_start, end_pos - run_start)
         return buf.string()
 
     # Parse `<?xml ...?>` at document start with `self.pos` right after `<?xml`.
@@ -2316,3 +2493,77 @@ test "xml writer and Element builders round-trip compact and pretty XML":
     streamed := sw.finish()!
     assert_eq(streamed, "<doc>\n  <p>Hello <b>world</b>!</p>\n  <after>\n  </after>\n</doc>")
     assert_eq(parse_element(streamed)!.child_text_or("p", ""), "Hello world!")
+
+test "xml SIMD scanners handle 16-byte boundaries, escapes, multiline, CR, and bounds":
+    # 16+ byte clean/escaped strings for escape_text, escape_attr, needs_escape
+    clean32 := "0123456789abcdef0123456789abcdef"
+    assert_eq(escape_text(clean32), clean32)
+    assert_eq(escape_attr(clean32), clean32)
+    assert(not needs_escape(bytes.from_string_utf8(clean32), false))
+    assert(not needs_escape(bytes.from_string_utf8(clean32), true))
+
+    # Special chars right at offsets 15, 16, 17, 31, 32
+    txt_edge := "0123456789abcde<&>0123456789abcd\re"
+    assert_eq(escape_text(txt_edge), "0123456789abcde&lt;&amp;&gt;0123456789abcd&#13;e")
+    assert(needs_escape(bytes.from_string_utf8(txt_edge), false))
+
+    attr_edge := "0123456789abcde\"'\t0123456789abc\nd"
+    assert_eq(escape_attr(attr_edge), "0123456789abcde&quot;&apos;&#9;0123456789abc&#10;d")
+    assert(needs_escape(bytes.from_string_utf8(attr_edge), true))
+    assert(not needs_escape(bytes.from_string_utf8("0123456789abcdef\"'\t\n0123456789abcdef"), false))
+
+    # Blank whitespace check >16 bytes (all ws vs non-ws at offset 15, 16, 17)
+    ws_long := bytes.from_string_utf8("   \t\n\r   \t\n\r   \t\n\r   ")
+    assert(slice_is_blank_ws(ws_long, 0, ws_long.len()))
+    ws_non := bytes.from_string_utf8("                x")
+    assert(not slice_is_blank_ws(ws_non, 0, ws_non.len()))
+    ws_non15 := bytes.from_string_utf8("               x ")
+    assert(not slice_is_blank_ws(ws_non15, 0, ws_non15.len()))
+
+    # validate_xml_bytes over >32B ASCII, multiline, UTF-8, and forbidden control at offset 17
+    assert(validate_xml_bytes(bytes.from_string_utf8(clean32 + "\t\n\r" + clean32 + "café 日本語")).is_ok)
+    bad_ctrl_buf := bytes.buffer()
+    bad_ctrl_buf.write_string_utf8("0123456789abcdefg")!
+    bad_ctrl_buf.write_byte(0x07)!
+    bad_ctrl_buf.write_string_utf8("0123456789abcdef")!
+    assert(validate_xml_bytes(bad_ctrl_buf.take_bytes()).is_err)
+
+    # Long attrs, multiline text, comments, CDATA, PIs spanning multiple 16B windows
+    long_attr := clean32 + "tail"
+    long_attr_esc := "0123456789abcdef&amp;0123456789abcdef\r\nend"
+    long_text := "0123456789abcdef\n\t0123456789abcdef café"
+    long_text_cr := "0123456789abcdef\r\n0123456789abcdef\r0123456789abcdef"
+    long_cdata := "0123456789abcdef\r\n0123456789abcdef]still-ok\r0123456789abcdef"
+    long_comment := " 0123456789abcdef-ok\r\n0123456789abcdef "
+    long_pi := "0123456789abcdef?ok\r\n0123456789abcdef"
+    doc_src := "<r a=\"" + long_attr + "\" b=\"" + long_attr_esc + "\">" + long_text + "<!--" + long_comment + "--><![CDATA[" + long_cdata + "]]><?app " + long_pi + "?><t>" + long_text_cr + "</t></r>"
+    opts := options().with_preserve_comments(true).with_preserve_pi(true)
+    doc := parse_with(doc_src, opts)!
+    assert_eq(doc.root.attr_or("a", ""), long_attr)
+    assert_eq(doc.root.attr_or("b", ""), "0123456789abcdef&0123456789abcdef end")
+    assert_eq(doc.root.child_text_or("t", ""), "0123456789abcdef\n0123456789abcdef\n0123456789abcdef")
+    match doc.root.children[1]:
+        Node.Comment(c) => assert_eq(c, " 0123456789abcdef-ok\n0123456789abcdef ")
+        _ => assert(false)
+    match doc.root.children[2]:
+        Node.CData(c) => assert_eq(c, "0123456789abcdef\n0123456789abcdef]still-ok\n0123456789abcdef")
+        _ => assert(false)
+    match doc.root.children[3]:
+        Node.PI(t, d) =>
+            assert_eq(t, "app")
+            assert_eq(d, "0123456789abcdef?ok\n0123456789abcdef")
+        _ => assert(false)
+
+    # Exact max_text_bytes boundary inside a 16B SIMD window
+    lim5 := options().with_max_text_bytes(5)
+    assert(parse_with("<r a=\"12345\">12345</r>", lim5).is_ok)
+    assert(parse_with("<r a=\"123456\">ok</r>", lim5).is_err)
+    assert(parse_with("<r>123456</r>", lim5).is_err)
+    assert(parse_with("<r><!--12345--></r>", lim5).is_ok)
+    assert(parse_with("<r><!--123456--></r>", lim5).is_err)
+    assert(parse_with("<r><![CDATA[12345]]></r>", lim5).is_ok)
+    assert(parse_with("<r><![CDATA[123456]]></r>", lim5).is_err)
+    # Disallowed sequences beyond 16 bytes still rejected
+    assert(parse("<r>" + clean32 + "]]>bad</r>").is_err)
+    assert(parse("<!--" + clean32 + "--bad--><r/>").is_err)
+    assert(parse("<r a=\"" + clean32 + "<bad\"/>").is_err)

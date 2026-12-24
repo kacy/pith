@@ -4,6 +4,5 @@
 //! static scans (`scans`, `nonneg`) over the tokenized function body.
 
 pub(super) mod closure_opt;
-pub(super) mod map_rows;
 pub(crate) mod nonneg;
 pub(super) mod scans;

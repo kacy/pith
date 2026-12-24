@@ -231,10 +231,7 @@ field REG OBJ OFFSET KIND NAME    read the field at byte OFFSET of OBJ. KIND is
                                   NAME is for readability only.
 field REG OBJ INDEX               legacy short form: INDEX is a field index,
                                   offset = INDEX * 8, result kind unknown.
-sstore STRUCT_REG FIELD_IDX VALUE_REG [KIND]   store VALUE into field FIELD_IDX of
-                                  a struct. A field assignment in the source
-                                  also gives the struct's KIND, `struct:Name`,
-                                  or `unknown` when the emitter can't name it.
+sstore STRUCT_REG FIELD_IDX VALUE_REG   store VALUE into field FIELD_IDX of a struct.
 ```
 
 `VARNAME` is one flat namespace: `lower_store` and `lower_load` resolve
@@ -520,22 +517,6 @@ holds an error is reported through `pith_main_error_exit` (exit status 1), an
 ok `Int` in `fn main() -> Int!` is returned as the process exit status, and any
 other ok payload is released before exiting `0`. A `fail` or a `!` in main
 reports the same way, before any box is built.
-
-**Map rows.** The consumer may keep the structs of a `Map[Int, S]` as records in
-the map's table rather than as boxes (`passes/map_rows.rs`). It relies on two
-things the emitter says: every field assignment names the struct it writes to
-(the `KIND` on `sstore`), and `pith_map_get_ikey_opt_pair` names the struct it
-finds (`struct:Name` as the payload kind). An `sstore` into anything but a
-struct the same function just allocated must carry a `KIND`, except in the
-compiler's own `__` helpers; one without it, or an `unknown`, makes the consumer
-assume that any struct may have been written to. Leaving a name out is slow. A
-wrong name is a miscompile.
-
-A map in rows has a magic word of its own, so a runtime entry point that knows
-nothing about rows misses its check and turns the map back into boxes before it
-goes on. `PITH_MAP_ROWS=0` turns the rewrite off, `trace` prints which types
-qualify and what kept the others out, and `force` also takes types that will be
-turned back, which is how the tests drive that path.
 
 **Optional encoding.** A `T?` is the null pointer when it is none. A Some is
 a two-slot struct allocation holding 1 at offset 0 and the payload at offset

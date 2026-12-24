@@ -264,7 +264,7 @@ pub(super) unsafe fn pith_map_get_ikey(map_handle: i64, key: i64) -> i64 {
 ///
 /// # Safety
 /// * `map_handle` must be a valid `MapImpl` pointer cast to i64.
-pub(super) unsafe fn map_get_ikey(map_handle: i64, key: i64) -> Option<i64> {
+unsafe fn map_get_ikey(map_handle: i64, key: i64) -> Option<i64> {
     // SAFETY: `with_map_ref_handle` validates `map_handle` before reading from it.
     unsafe { with_map_ref_handle(map_handle, |impl_ref| map_get_ikey_impl(impl_ref, key)) }
         .flatten()
@@ -324,10 +324,6 @@ fn map_contains_ikey_impl(impl_ref: &MapImpl, key: i64) -> i64 {
 /// * `map_handle` must be a valid `MapImpl` pointer cast to i64.
 #[no_mangle]
 pub unsafe extern "C" fn pith_map_contains_ikey(map_handle: i64, key: i64) -> i64 {
-    // SAFETY: `rows::contains` checks the handle before reading it.
-    if let Some(found) = unsafe { super::rows::contains(map_handle, key) } {
-        return i64::from(found);
-    }
     // SAFETY: `with_map_ref_handle` validates `map_handle` before probing it.
     unsafe { with_map_ref_handle(map_handle, |impl_ref| map_contains_ikey_impl(impl_ref, key)) }
         .unwrap_or(0)
@@ -357,10 +353,6 @@ fn map_remove_ikey_impl(impl_ref: &mut MapImpl, key: i64) -> Option<(ListTypeTag
 /// * `map_handle` must be a valid `MapImpl` pointer cast to i64.
 #[no_mangle]
 pub unsafe extern "C" fn pith_map_remove_ikey(map_handle: i64, key: i64) {
-    // SAFETY: `rows::remove` checks the handle before reading it.
-    if unsafe { super::rows::remove(map_handle, key) } {
-        return;
-    }
     // SAFETY: `with_map_mut_handle` validates `map_handle`; release displaced value after borrow ends.
     let displaced =
         unsafe { with_map_mut_handle(map_handle, |impl_ref| map_remove_ikey_impl(impl_ref, key)) }

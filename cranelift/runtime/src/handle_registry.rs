@@ -30,16 +30,6 @@ pub(crate) fn plausibly_aligned<T>(ptr: *const ()) -> bool {
 pub(crate) unsafe trait MagicHandle: Sized {
     const MAGIC: u32;
     fn magic_ptr(ptr: *const Self) -> *const u32;
-    /// `ptr` is aligned but does not carry [`Self::MAGIC`]. A kind with a second
-    /// form can turn it into the ordinary one here and answer true.
-    ///
-    /// # Safety
-    /// The same as for any magic check: `ptr` is live, or garbage that is
-    /// readable at the magic word.
-    #[inline(always)]
-    unsafe fn on_miss(_ptr: *const Self) -> bool {
-        false
-    }
 }
 
 /// Validate `ptr` against `T::MAGIC`. When `REPORT` is false, skips the
@@ -53,15 +43,13 @@ pub(crate) unsafe fn magic_ok_mode<T: MagicHandle, const REPORT: bool>(
         return false;
     }
     let at = T::magic_ptr(ptr as *const T);
-    let found = if REPORT {
+    if REPORT {
         // SAFETY: Alignment verified above; `magic_is` validates the magic word.
         unsafe { crate::quarantine::magic_is(at, T::MAGIC, op) }
     } else {
         // SAFETY: Alignment verified above; caller opted out of quarantine miss probe.
         unsafe { at.read() == T::MAGIC }
-    };
-    // SAFETY: Alignment verified above.
-    found || unsafe { T::on_miss(ptr as *const T) }
+    }
 }
 
 /// Validate `ptr` against `T::MAGIC`, naming `op` in any quarantine report.

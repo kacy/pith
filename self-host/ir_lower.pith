@@ -2411,16 +2411,6 @@ fn ir_emit_field_slot_read(result_reg: Int, obj_r: Int, field_index: Int, lookup
             kind = ir_retkind(ir_struct_field_lookup[lookup_key])
     ir_emit("field {result_reg} {obj_r} {field_index * 8} {kind} {fname}")
 
-# the struct a field assignment writes to, as `struct:Name`, or `unknown`. the
-# backend keeps records of a type nothing assigns to inside their map
-# (docs/ir-contract.md, map rows), so a wrong name here would be a wrong
-# program and a missing one only a slower one.
-fn ir_assigned_struct_kind(recv_idx: Int) -> String:
-    kind := ir_retkind(ir_substitute_type_name(ir_type_from_tid(c_get_expr_type(recv_idx))))
-    if kind.starts_with("struct:") and not kind.contains(" "):
-        return kind
-    return "unknown"
-
 # assign to a struct field target: `obj.field = value`. returns false if the
 # target is not a known struct field (so the caller falls back to other forms).
 fn ir_emit_field_assignment(target_idx: Int, value_idx: Int) -> Bool:
@@ -2479,7 +2469,7 @@ fn ir_emit_field_assignment(target_idx: Int, value_idx: Int) -> Bool:
     # mark before the store: once the value sits in a shared struct another
     # task can read it, and its counts must already be atomic by then
     ir_emit_share_into(obj_r, value_r, fassign_kind)
-    ir_emit("sstore {obj_r} {field_index} {value_r} {ir_assigned_struct_kind(recv_idx)}")
+    ir_emit("sstore {obj_r} {field_index} {value_r}")
     if old_r >= 0:
         ir_rc_release_reg(old_r, fassign_kind)
     if recv_in_flight:
@@ -2512,7 +2502,7 @@ fn ir_emit_field_compound_assignment(target_idx: Int, value_idx: Int, compound_o
     fkind := ir_rc_kind(field_type)
     if fkind.len() > 0:
         ir_emit_share_into(obj_r, res, fkind)
-    ir_emit("sstore {obj_r} {field_index} {res} {ir_assigned_struct_kind(recv_idx)}")
+    ir_emit("sstore {obj_r} {field_index} {res}")
     if fkind.len() > 0 and ir_rc_release_enabled(fkind):
         ir_rc_release_reg(cur, fkind)
     if recv_in_flight:

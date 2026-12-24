@@ -109,32 +109,35 @@ It is short, and it builds one program from the first line to a running server.
 ## Performance
 
 Pith is in the same range as Go and Rust on most of the project's benchmark
-suite, and well behind on some of it. Measured on 2026-12-14 on a Ryzen 9
-9950X, pinned to eight cores, median wall time:
+suite, and behind on some of it. Measured on 2026-12-24 on a Ryzen 9 9950X,
+pinned to eight cores (16 hardware threads), median wall time:
 
 | Workload | Pith | Go | Rust |
 |---|---:|---:|---:|
-| JSON decode, 20M small objects | 580 ms | 3398 ms | 1142 ms |
-| Regex matching, log lines | 95 ms | 202 ms | 27 ms |
-| Sort 100k ints, 30 rounds | 101 ms | 506 ms | 61 ms |
-| Levenshtein distance, 6,320 pairs | 1347 ms | 1282 ms | 1126 ms |
-| Search index (BM25), single thread | 549 ms | 334 ms | 303 ms |
-| SHA-512, 256 MB | 246 ms | 190 ms | 220 ms |
-| Spawn and await 2M tasks from main | 390 ms | 245 ms | 396 ms |
-| HTTP server, 256 connections | 2.17M req/s | 1.04M req/s (net/http) | 1.80M req/s (hyper) |
+| JSON decode, 20M small objects | 606 ms | 3832 ms | 1129 ms |
+| JSON encode, streaming writer | 52.5 ms | 144 ms | 58.3 ms |
+| Regex matching, log lines | 52 ms | 200 ms | 27 ms |
+| Sort 100k ints, 30 rounds | 86 ms | 513 ms | 62 ms |
+| Levenshtein distance, 6,320 pairs | 1242 ms | 1281 ms | 1125 ms |
+| Search index (BM25), single thread | 357 ms | 359 ms | 303 ms |
+| SHA-512, 256 MB (hash only) | 247 ms | 189 ms | 221 ms |
+| Spawn and await 2M tasks from main | 425 ms | 244 ms | 394 ms |
+| HTTP server, 256 connections | 2.18M req/s | 1.04M req/s (net/http) | 1.82M req/s (hyper) |
+| gRPC unary calls, 16 B (conc 8) | 127.4k/s | 118.6k/s (grpc-go) | 99.8k/s (tonic) |
 
-Pith is slower than Go on protobuf decoding, recursive enum trees, large
-maps of heap values and the search index, and slower than Rust on most
-single-threaded compute. All numbers come from one machine with clients and
-servers on loopback. The Go and Rust versions were written for this
-project, so they may not be the fastest possible versions; faster ports are
-welcome. The full tables and the commands to rerun them are in
-[bench/README.md](bench/README.md), and
+Pith is slower than Go on protobuf decoding, recursive enum trees, large maps
+of heap values, and spawning many tasks from the main thread, and slower than
+Rust on most single-threaded compute. All numbers come from one machine with
+clients and servers on loopback. The Go and Rust versions were written for
+this project, so they may not be the fastest possible versions; faster ports
+are welcome. The full tables (including C, C++, and Blood `v0.0.22`
+comparisons across CLBG kernels, shared runtime workloads, and CLI tools) and
+the commands to rerun them are in [bench/README.md](bench/README.md), and
 [docs/performance.md](docs/performance.md) covers how they are measured.
 
-On the same machine, hello world compiles in about 25 ms (with `ld.lld`),
-the HTTP benchmark server in about 1.15 seconds, and the self-hosted IR
-driver in about 3.2 seconds.
+On the same machine, hello world compiles in about 26 ms (with `ld.lld`),
+the HTTP benchmark server in about 0.46 seconds, and the self-hosted IR
+driver in about 1.60 seconds.
 
 ## What it does not do yet
 

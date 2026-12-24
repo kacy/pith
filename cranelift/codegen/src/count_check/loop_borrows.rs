@@ -1,4 +1,4 @@
-//! Borrowed loop-variable safety analysis.
+//! Borrowed variable safety analysis: loop variables and element bindings.
 
 use super::ir::{Func, ParsedIr};
 use super::{is_emitted_release, is_emitted_unshare, RETAINS};
@@ -6,7 +6,7 @@ use crate::ir_symbols::{FOR_IDX_PREFIX, LOOPVAR_PREFIX, TUPLE_STACK_CASCADE};
 use crate::runtime_ownership::{runtime_ownership, ArgOwnership};
 use std::collections::{HashMap, HashSet};
 
-// ---- the borrow rule, first part: loop variables ----
+// ---- the borrow rule, first part: loop variables and element bindings ----
 //
 // a list loop's variable borrows its element (`mark borrow V FROM`) only when
 // the emitter proved the body can't drop the element (ir_subtree_keeps_storage),
@@ -15,16 +15,22 @@ use std::collections::{HashMap, HashSet};
 // a global, changes a container, calls something the checker can't see, or
 // calls a function that does. a borrowed variable read after such an
 // instruction in its loop body may read an element that is gone.
+//
+// a binding such as `row := grid[i]` or `data := self.data` borrows the same
+// way (ir_borrowed_element_binds) and is held to the same rule, from the
+// binding to the end of the function. a loop holds a count on what it walks; a
+// binding has only the name it reads from, so giving that name another value,
+// or releasing it, ends the borrow too.
 
 /// Runtime calls that can drop a value a container holds: they evict an
 /// element, overwrite a slot, or store a raw word over one. A push or an
-/// insert of a new key only adds, so a borrowed element stays alive.
+/// insert of a new key only adds, so a borrowed element stays alive, and
+/// `pith_list_set_scalar*` replaces a number or a bool, which nobody counts.
 const EVICTING_NAME_PARTS: &[&str] = &[
     "clear",
     "remove",
     "pop",
     "set_value",
-    "set_scalar",
     "set_kind",
     "map_insert",
     "take",
@@ -594,10 +600,20 @@ pub(super) fn check_loop_borrows_parsed(parsed: &ParsedIr<'_>) -> Vec<String> {
             continue;
         }
         for &(var, from) in &f.borrows {
-            let Some(region) = find_loop_body_region(&f.body, var) else {
+            let is_loop_var = var.starts_with(LOOPVAR_PREFIX);
+            let region = if is_loop_var {
+                find_loop_body_region(&f.body, var)
+            } else {
+                find_binding_region(&f.body, var)
+            };
+            let Some(region) = region else {
                 continue;
             };
-            if let Some(w) = find_dropping_writer_before_use(&analysis, fi, region, var) {
+            let source = (!is_loop_var).then(|| Source {
+                name: from,
+                in_list_or_field: reads_list_or_field(&f.body, var),
+            });
+            if let Some(w) = find_dropping_writer_before_use(&analysis, fi, region, var, source) {
                 problems.push(format!(
                     "{}: {var} borrows from {from}, and `{}` can drop the element before a later read",
                     f.name,
@@ -632,6 +648,60 @@ fn find_loop_body_region<'a, 'b>(body: &'b [Vec<&'a str>], var: &str) -> Option<
         .iter()
         .rposition(|ins| ins[0] == "jmp" && ins.get(1) == Some(&head))?;
     (end > start).then_some(&body[start + 1..end])
+}
+
+/// What follows the store of a borrowed binding. The name is bound in one
+/// place, so a jump back out of this region meets that store again before any
+/// other read.
+fn find_binding_region<'a, 'b>(body: &'b [Vec<&'a str>], var: &str) -> Option<&'b [Vec<&'a str>]> {
+    let bound = body
+        .iter()
+        .position(|ins| ins[0] == "store" && ins.get(1) == Some(&var))?;
+    body.get(bound + 1..)
+}
+
+/// Where a borrowed binding's value lives.
+#[derive(Clone, Copy)]
+struct Source<'a> {
+    /// The name it is read from, which alone keeps the holder alive.
+    name: &'a str,
+    /// Whether the holder is a list or a struct, out of reach of a write to a
+    /// map: what a map gives up is a count of its own.
+    in_list_or_field: bool,
+}
+
+/// Whether the value stored to `var` was read out of a list or a struct field.
+fn reads_list_or_field(body: &[Vec<&str>], var: &str) -> bool {
+    let stored = body
+        .iter()
+        .find(|ins| ins[0] == "store" && ins.get(1) == Some(&var))
+        .and_then(|ins| ins.get(2));
+    body.iter().any(|ins| match ins[0] {
+        "field" => ins.get(1) == stored,
+        "call" => ins.get(1) == stored && ins.get(2).is_some_and(|c| c.starts_with("pith_list_get")),
+        _ => false,
+    })
+}
+
+/// Whether `ins` is a runtime call on a map.
+fn is_map_call(ins: &[&str]) -> bool {
+    ins[0] == "call"
+        && ins.get(2).is_some_and(|callee| {
+            let bare = callee.strip_prefix("pith_").unwrap_or(callee);
+            bare.starts_with("map_") && runtime_ownership(callee).is_some()
+        })
+}
+
+/// Whether `ins` gives up what the name `source` held: a store of another
+/// value, or a release of the value loaded from it.
+fn gives_up_source(ins: &[&str], source: &str, from_source: &HashSet<&str>) -> bool {
+    match ins[0] {
+        "store" => ins.get(1) == Some(&source),
+        "call" if ins.len() >= 6 => {
+            (ins[2].contains("release") || is_emitted_release(ins[2])) && from_source.contains(ins[5])
+        }
+        _ => false,
+    }
 }
 
 fn inst_uses_borrowed(
@@ -677,12 +747,36 @@ fn inst_uses_borrowed(
 /// Forward CFG dataflow over `region`: returns the index of a reaching
 /// storage-writing instruction if any unretained read of `var` (or any local
 /// alias / register holding an unretained copy of `var`) is reachable after it.
+/// `source` says where a binding's value lives, and is `None` for a loop
+/// variable, whose loop holds a count on what it walks.
 fn find_dropping_writer_before_use<'a>(
     analysis: &WriteAnalysis<'a, '_>,
     fi: usize,
     region: &[Vec<&'a str>],
     var: &'a str,
+    source: Option<Source<'_>>,
 ) -> Option<usize> {
+    let from_source: HashSet<&str> = region
+        .iter()
+        .filter(|ins| ins[0] == "load" && ins.len() >= 3 && Some(ins[2]) == source.map(|s| s.name))
+        .map(|ins| ins[1])
+        .collect();
+    let drops = |ins: &[&str]| {
+        let Some(source) = source else {
+            return analysis.instruction_writes(fi, ins);
+        };
+        // a displaced map value could still run a `Drop` that writes anywhere.
+        // every value of a map has the kind of the one going in
+        let plain_value = ins
+            .get(7)
+            .and_then(|value| analysis.reg_kinds[fi].get(value))
+            .is_some_and(|kind| is_pod_kind(kind));
+        let misses = source.in_list_or_field
+            && is_map_call(ins)
+            && (plain_value || !analysis.has_writing_drop);
+        (analysis.instruction_writes(fi, ins) && !misses)
+            || gives_up_source(ins, source.name, &from_source)
+    };
     let label_pos: HashMap<&str, usize> = region
         .iter()
         .enumerate()
@@ -710,7 +804,7 @@ fn find_dropping_writer_before_use<'a>(
                 continue;
             }
             let ins = &region[i];
-            let out_w = in_writer[i].or_else(|| analysis.instruction_writes(fi, ins).then_some(i));
+            let out_w = in_writer[i].or_else(|| drops(ins).then_some(i));
             let mut out_ret = must_retained[i].clone().unwrap_or_default();
             let mut out_slots = may_borrowed_slots[i].clone();
             let mut out_regs = may_borrowed_regs[i].clone();

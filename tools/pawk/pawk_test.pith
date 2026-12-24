@@ -98,3 +98,19 @@ test "pawk reports a sum that does not fit":
     fits := pawk.run_awk_bytes(bytes.from_string_utf8(big + "b -7\n"), pawk.parse_args(["pawk", "--sum", "2"])!)
     assert(not fits.overflow)
     assert_eq(fits.output.to_string_utf8()!, "9223372036854775800\n")
+
+test "pawk accepts attached -F<sep> syntax and matches separated -F <sep>":
+    csv := "1,us-east,200,50\n2,eu-west,500,75\n3,us-east,200,25\n"
+    data := bytes.from_string_utf8(csv)
+    cfg_att := pawk.parse_args(["pawk", "-F,", "--where", "$2 == \"us-east\"", "--sum", "4"])!
+    res_att := pawk.run_awk_bytes(data, cfg_att)
+    assert_eq(res_att.matched, 2)
+    assert_eq(res_att.sum_value, 75)
+    assert_eq(res_att.output.to_string_utf8()!, "75\n")
+
+    cfg_sum := pawk.parse_args(["pawk", "-F,", "--sum", "4"])!
+    res_sum := pawk.run_awk_bytes(data, cfg_sum)
+    assert_eq(res_sum.matched, 3)
+    assert_eq(res_sum.sum_value, 150)
+
+    assert(pawk.parse_args(["pawk", "-Fabc"]).is_err)

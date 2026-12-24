@@ -14,10 +14,22 @@ fn struct_invalid_layout_exit() -> ! {
 
 #[cold]
 #[inline(never)]
-fn struct_alloc_cold(total: usize) -> *mut u8 {
+fn struct_alloc_cold_zeroed(total: usize) -> *mut u8 {
     let layout = pith_layout(total, 8);
     // SAFETY: `total >= STRUCT_HEADER + 8 > 0`, so `layout` has non-zero size.
     let allocated = unsafe { std::alloc::alloc_zeroed(layout) };
+    if allocated.is_null() {
+        runtime_fatal!("allocation failed");
+    }
+    allocated
+}
+
+#[cold]
+#[inline(never)]
+fn struct_alloc_cold_uninit(total: usize) -> *mut u8 {
+    let layout = pith_layout(total, 8);
+    // SAFETY: `total >= STRUCT_HEADER + 8 > 0`, so `layout` has non-zero size.
+    let allocated = unsafe { std::alloc::alloc(layout) };
     if allocated.is_null() {
         runtime_fatal!("allocation failed");
     }
@@ -52,12 +64,21 @@ pub unsafe extern "C" fn pith_struct_alloc(num_fields: i64) -> i64 {
         struct_invalid_layout_exit();
     };
     let pooled = struct_pool_take_raw_for(total, switches);
-    let base = if !pooled.is_null() {
+    let (base, need_zero_fields) = if !pooled.is_null() {
+        (pooled, true)
+    } else if size <= 256 {
+        // Small pool misses avoid `calloc` + double-zeroing the 32B header we
+        // immediately overwrite below, sharing the unrolled field-zeroing path.
+        (struct_alloc_cold_uninit(total), true)
+    } else {
+        (struct_alloc_cold_zeroed(total), false)
+    };
+    if need_zero_fields {
         // Zero only the field slots; unroll 1..=4 fields to avoid dynamic memset calls
         // for the common small-struct shapes (Tag, Reader, SpanMeta, Expr, Record, Option).
-        // SAFETY: `pooled` is an unowned recycled allocation of `total = STRUCT_HEADER + size` bytes.
+        // SAFETY: `base` is an unowned allocation of `total = STRUCT_HEADER + size` bytes.
         unsafe {
-            let fields = pooled.add(STRUCT_HEADER) as *mut u64;
+            let fields = base.add(STRUCT_HEADER) as *mut u64;
             match size {
                 8 => fields.write(0),
                 16 => {
@@ -75,13 +96,10 @@ pub unsafe extern "C" fn pith_struct_alloc(num_fields: i64) -> i64 {
                     fields.add(2).write(0);
                     fields.add(3).write(0);
                 }
-                _ => std::ptr::write_bytes(pooled.add(STRUCT_HEADER), 0, size),
+                _ => std::ptr::write_bytes(base.add(STRUCT_HEADER), 0, size),
             }
         }
-        pooled
-    } else {
-        struct_alloc_cold(total)
-    };
+    }
     // SAFETY: `base` is an 8-aligned allocation of `total >= STRUCT_HEADER` bytes
     // whose field bytes `[STRUCT_HEADER..total]` are already zeroed.
     let ptr = unsafe {
@@ -504,6 +522,26 @@ pub unsafe extern "C" fn pith_struct_strong_count(ptr: i64) -> i64 {
     unsafe { with_struct_header(ptr, |h| h.strong.load(Ordering::Acquire) as i64) }.unwrap_or(0)
 }
 
+#[inline(always)]
+pub(crate) unsafe fn retain_struct_for(ptr: i64, switches: u8) {
+    if switches & STRUCT_RETAIN_HOOKS != 0 {
+        // SAFETY: Preconditions forwarded from caller.
+        return unsafe { struct_retain_hooked(ptr, switches) };
+    }
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { struct_retain::<false>(ptr, switches) };
+}
+
+#[inline(always)]
+pub(crate) unsafe fn release_struct_for(ptr: i64, switches: u8) {
+    if switches & STRUCT_RELEASE_HOOKS != 0 {
+        // SAFETY: Preconditions forwarded from caller.
+        return unsafe { struct_release_hooked::<true>(ptr, switches) };
+    }
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { struct_release::<false, true>(ptr, switches) };
+}
+
 /// Drop one owner; the last strong release runs the destructor (releasing the
 /// struct's rc fields), marks the value dead, and drops the implicit weak
 /// unit, which frees the allocation unless a weak reference still holds it.
@@ -516,12 +554,8 @@ pub unsafe extern "C" fn pith_struct_strong_count(ptr: i64) -> i64 {
 #[inline(always)]
 pub(crate) unsafe fn release_struct(ptr: i64) {
     let switches = crate::switches::get();
-    if switches & STRUCT_RELEASE_HOOKS != 0 {
-        // SAFETY: Preconditions forwarded from caller.
-        return unsafe { struct_release_hooked::<true>(ptr, switches) };
-    }
     // SAFETY: Preconditions forwarded from caller.
-    unsafe { struct_release::<false, true>(ptr, switches) };
+    unsafe { release_struct_for(ptr, switches) };
 }
 
 /// Drop one owner; the last strong release runs the destructor (releasing the
@@ -688,11 +722,16 @@ unsafe fn struct_release<const HOOKED: bool, const UNWINDABLE: bool>(ptr: i64, s
         }
         StructReleaseStep::RunDtor(dtor) => {
             if UNWINDABLE {
+                // Only runs on panic unwind; the normal return path forgets the
+                // guard and finishes inline, avoiding a `drop_in_place` call on
+                // every struct destruction.
                 struct FinishGuard<const HOOKED: bool> {
                     ptr: i64,
                     switches: u8,
                 }
                 impl<const HOOKED: bool> Drop for FinishGuard<HOOKED> {
+                    #[cold]
+                    #[inline(never)]
                     fn drop(&mut self) {
                         let base = (self.ptr as usize - STRUCT_HEADER) as *const StructHeader;
                         // SAFETY: The implicit weak unit keeps the header alive across `f(ptr)`.
@@ -705,12 +744,21 @@ unsafe fn struct_release<const HOOKED: bool, const UNWINDABLE: bool>(ptr: i64, s
                         }
                     }
                 }
-                let _finish = FinishGuard::<HOOKED> { ptr, switches };
+                let finish = FinishGuard::<HOOKED> { ptr, switches };
                 // SAFETY: Header's `dtor` slot was written by `pith_struct_set_dtor` with a compiled `extern "C"` fn(i64).
                 // panic-guard: calling a compiler-emitted struct destructor from its header slot.
                 let f: unsafe extern "C-unwind" fn(i64) = unsafe { std::mem::transmute(dtor as usize) };
                 // SAFETY: `dtor` is the compiled destructor for `ptr`, running under `STRUCT_DTOR_GUARD`.
                 unsafe { f(ptr) };
+                // panic-guard: guard only owns unwind cleanup; normal return runs the exact same header release inline immediately below.
+                std::mem::forget(finish);
+                let base = (ptr as usize - STRUCT_HEADER) as *const StructHeader;
+                // SAFETY: The implicit weak unit keeps the header alive across `f(ptr)`.
+                let should_free = unsafe { struct_release_finish::<HOOKED>(&*base, ptr, switches) };
+                if should_free {
+                    // SAFETY: Last weak unit was dropped and `&StructHeader` borrow has ended.
+                    unsafe { free_struct_header_if::<HOOKED>(ptr, switches) };
+                }
             } else {
                 // SAFETY: Header's `dtor` slot was written by `pith_struct_set_dtor` with a compiled `extern "C"` fn(i64).
                 // panic-guard: calling a compiler-emitted struct destructor from its header slot.

@@ -6,7 +6,7 @@ from types import get_type_info, get_type_name, is_error_type, is_none_type
 from checker import c_generic_node_tids, c_struct_field_default_node
 from checker_guards import capture_refusal
 from checker_tables import c_get_expr_type, field_write_key, interface_value_implementers, parse_integer_string
-from program_graph import ProgramFns, STORING_METHODS, NAMED_DECLS, resolve_call, implicit_calls, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, param_for_arg, collect_subtree, slot_field_name
+from program_graph import ProgramFns, STORING_METHODS, NAMED_DECLS, resolve_call, implicit_calls, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, param_for_arg, collect_subtree, slot_field_name, is_live_fn
 
 HIGHER_ORDER_METHODS := ",map,filter,reduce,or_else,and_then,map_err,flat_map,find,sort_by,retain,for_each,"
 
@@ -63,15 +63,25 @@ struct TaskFlow:
     param_fn: Map[Int, Int]
     value_fns: Map[Int, Bool]
     judged: Map[Int, Bool]
+    walked: Map[Int, Bool]
     out: List[Diagnostic]
 
 ## the E248 errors for closures that capture a shared value and can reach
 ## another task, over the program rooted at `roots` (the entry first), read
 ## from `files`.
 pub fn closure_sharing_errors_with_graph(roots: List[Int], files: List[String], fns: ProgramFns) -> List[Diagnostic]:
-    flow := TaskFlow(fns: fns, files: files, defs: fns.defs, sources: {}, writes: {}, alias_targets: {}, marked_containers: {}, reaching: {}, marked: {}, crossing: {}, call_targets: {}, roots: [], root_why: [], spawns: [], globals: {}, lambda_file: {}, lambda_params: {}, param_owner: {}, param_fn: {}, value_fns: {}, judged: {}, out: [])
+    flow := TaskFlow(fns: fns, files: files, defs: fns.defs, sources: {}, writes: {}, alias_targets: {}, marked_containers: {}, reaching: {}, marked: {}, crossing: {}, call_targets: {}, roots: [], root_why: [], spawns: [], globals: {}, lambda_file: {}, lambda_params: {}, param_owner: {}, param_fn: {}, value_fns: {}, judged: {}, walked: {}, out: [])
     for r, i in roots:
         flow_module(flow, r, i)
+    # the same backstop as the alias pass: walk any target that was pruned
+    mut missing := flow.fns.pruned
+    while missing:
+        missing = false
+        for targets in flow.call_targets.values():
+            for t in targets:
+                if not flow.walked.contains_key(t) and flow.fns.module_of.contains_key(t):
+                    flow_fn(flow, t, flow.fns.module_of[t])
+                    missing = true
     if flow.spawns.len() == 0:
         return flow.out
     build_container_aliases(flow)
@@ -97,11 +107,12 @@ fn flow_module(flow: TaskFlow, root: Int, module: Int):
                 if fn_node.kind == "field" and fn_node.children.len() > 1:
                     flow_walk(flow, fn_node.children[1], module, "")
         elif node.kind == "fn_decl" or node.kind == "test_decl":
-            flow_fn(flow, idx, module)
+            if is_live_fn(flow.fns, idx):
+                flow_fn(flow, idx, module)
         elif node.kind == "impl_decl" or node.kind == "interface_decl":
             for m in node.children:
                 mi := unwrap_pub(m)
-                if get_node(mi).kind == "fn_decl":
+                if get_node(mi).kind == "fn_decl" and is_live_fn(flow.fns, mi):
                     flow_fn(flow, mi, module)
 
 fn flow_tail_return(flow: TaskFlow, body_idx: Int, ret_slot: String):
@@ -113,6 +124,9 @@ fn flow_tail_return(flow: TaskFlow, body_idx: Int, ret_slot: String):
             add_flow(flow, ret_slot, e)
 
 fn flow_fn(flow: TaskFlow, idx: Int, module: Int):
+    if flow.walked.contains_key(idx):
+        return
+    flow.walked.insert(idx, true)
     node := get_node(idx)
     for child in node.children:
         cn := get_node(child)

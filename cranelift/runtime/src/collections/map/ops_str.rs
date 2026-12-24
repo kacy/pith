@@ -2,12 +2,11 @@
 
 use super::ops::{
     get_keyed, get_keyed_strict, get_or_insert_keyed_handle, insert_keyed_raw,
-    invalid_map_handle_exit, map_trace_enabled, null_map_key_exit, prepare_kind_barrier_in,
-    remove_keyed,
+    invalid_map_handle_exit, map_trace_enabled, null_map_key_exit, release_displaced, remove_keyed,
 };
 use super::{
     map_magic_ok, require_key_flavor, with_cstr_key, with_map_mut_handle, with_map_ref_handle,
-    KeyRef, KeyType, MapImpl,
+    KeyRef, KeyType, MapImpl, MapVal,
 };
 use crate::collections::list::{element_tag_from_code, release_element, ListTypeTag};
 use crate::collections::{store_with_barrier, StoreBarrier};
@@ -79,6 +78,30 @@ pub unsafe extern "C" fn pith_map_insert_cstr_owned_kind(
     unsafe { insert_cstr_kind_inner(map_handle, key, value, val_tag, true) };
 }
 
+#[cold]
+#[inline(never)]
+unsafe fn insert_cstr_barrier_slow(
+    map_handle: i64,
+    key: *const i8,
+    value: i64,
+    barrier: StoreBarrier,
+) {
+    // SAFETY: No `&mut MapImpl` is live; `value` matches `barrier`'s tags.
+    unsafe { barrier.run(value) };
+    let displaced = {
+        // SAFETY: `map_handle` remains valid across `barrier.run`.
+        let impl_mut = unsafe { &mut *(map_handle as *mut MapImpl) };
+        crate::perf_stats!(PERF_MAP_STRING_INSERTS += 1);
+        // SAFETY: `key` is non-null and a valid C string per caller contract.
+        unsafe { with_cstr_key(key, |map_key| insert_keyed_raw(impl_mut, map_key, value)) }
+            .flatten()
+    };
+    if let Some((dtag, raw)) = displaced {
+        // SAFETY: `raw` was owned by `map_handle` under `dtag`; `&mut MapImpl` borrow has ended.
+        unsafe { release_displaced(dtag, raw) };
+    }
+}
+
 #[inline(always)]
 unsafe fn insert_cstr_kind_inner(
     map_handle: i64,
@@ -90,23 +113,55 @@ unsafe fn insert_cstr_kind_inner(
     if key.is_null() {
         return;
     }
-    // SAFETY: `store_with_barrier` validates magic, runs the barrier outside `&mut`, and releases displaced.
-    unsafe {
-        store_with_barrier::<MapImpl, ()>(
-            map_handle as *const (),
-            value,
-            |impl_mut| {
-                require_key_flavor(impl_mut.key_type, KeyType::String, "map_insert");
-                Some(prepare_kind_barrier_in(impl_mut, val_tag, takes_caller_count))
-            },
-            |impl_mut| {
-                crate::perf_stats!(PERF_MAP_STRING_INSERTS += 1);
-                // SAFETY: `key` is non-null and a valid C string per caller contract.
-                let displaced = with_cstr_key(key, |map_key| insert_keyed_raw(impl_mut, map_key, value))
-                    .flatten();
-                ((), displaced)
-            },
-        );
+    // SAFETY: Magic check validates `map_handle` once up front.
+    if !unsafe { map_magic_ok(map_handle as *const ()) } {
+        return;
+    }
+    let tag = element_tag_from_code(val_tag as i32);
+    // Single-borrow fast path when the store barrier is a no-op (owned value on
+    // an unshared map whose tag matches or is adopted on empty, or a primitive
+    // store): keeps a single `with_cstr_key` in the hot path so LLVM inlines it.
+    let fast_or_barrier = {
+        // SAFETY: Magic validated above; `&mut MapImpl` ends before any barrier/release.
+        let impl_mut = unsafe { &mut *(map_handle as *mut MapImpl) };
+        require_key_flavor(impl_mut.key_type, KeyType::String, "map_insert");
+        let extra = if impl_mut.val_tag == tag || tag == ListTypeTag::Primitive {
+            ListTypeTag::Primitive
+        } else if impl_mut.adopt_value_tag(tag) {
+            ListTypeTag::Primitive
+        } else {
+            tag
+        };
+        let is_shared = impl_mut.is_shared();
+        let noop_barrier = !is_shared
+            && extra == ListTypeTag::Primitive
+            && (takes_caller_count || impl_mut.val_tag == ListTypeTag::Primitive);
+        if noop_barrier {
+            crate::perf_stats!(PERF_MAP_STRING_INSERTS += 1);
+            // SAFETY: `key` is non-null and a valid C string per caller contract.
+            Ok(
+                unsafe { with_cstr_key(key, |map_key| insert_keyed_raw(impl_mut, map_key, value)) }
+                    .flatten(),
+            )
+        } else {
+            Err(StoreBarrier::new(
+                impl_mut.val_tag,
+                extra,
+                is_shared,
+                takes_caller_count,
+            ))
+        }
+    };
+    match fast_or_barrier {
+        Ok(Some((dtag, raw))) => {
+            // SAFETY: `raw` was owned by `map_handle` under `dtag`; `&mut MapImpl` borrow has ended.
+            unsafe { release_displaced(dtag, raw) };
+        }
+        Ok(None) => {}
+        Err(barrier) => {
+            // SAFETY: Preconditions forwarded from caller; `&mut MapImpl` borrow has ended.
+            unsafe { insert_cstr_barrier_slow(map_handle, key, value, barrier) };
+        }
     }
 }
 
@@ -118,6 +173,24 @@ unsafe fn insert_cstr_inner(
     takes_caller_count: bool,
 ) {
     if key.is_null() {
+        return;
+    }
+    // a map of ints, floats or bools holds no counts, so there is nothing to
+    // take, mark shared or release around the store
+    // SAFETY: `with_map_mut_handle` validates `map_handle`, and `key` is a valid C string.
+    let plain = unsafe {
+        with_map_mut_handle(map_handle, |impl_mut| {
+            if impl_mut.key_type != KeyType::String || impl_mut.val_is_heap() {
+                return false;
+            }
+            crate::perf_stats!(PERF_MAP_STRING_INSERTS += 1);
+            with_cstr_key(key, |map_key| {
+                impl_mut.insert(map_key, MapVal::Word(value));
+            });
+            true
+        })
+    };
+    if plain == Some(true) {
         return;
     }
     // SAFETY: `store_with_barrier` validates magic, runs the barrier outside `&mut`, and releases displaced.
@@ -192,6 +265,7 @@ pub unsafe extern "C" fn pith_map_get_cstr(map_handle: i64, key: *const i8) -> i
 /// # Safety
 /// * `map_handle` must be a valid `MapImpl` pointer cast to i64.
 /// * `key` must be a valid null-terminated C string.
+#[inline(always)]
 unsafe fn map_get_cstr(map_handle: i64, key: *const i8) -> Option<i64> {
     if key.is_null() {
         return None;
@@ -522,7 +596,7 @@ pub unsafe extern "C" fn pith_map_remove_cstr(map_handle: i64, key: *const i8) {
     let displaced = unsafe { with_map_mut_handle(map_handle, run) }.flatten();
     if let Some((tag, raw)) = displaced {
         // SAFETY: `raw` was owned by `map_handle` under `tag`.
-        unsafe { release_element(tag, raw) };
+        unsafe { release_displaced(tag, raw) };
     }
 }
 

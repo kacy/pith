@@ -239,6 +239,32 @@ impl ListImpl {
         }
     }
 
+    /// Append a plain word when the buffer has room for it, which is nearly
+    /// every push onto a list of numbers. False leaves the list as it was, for
+    /// [`Self::push_value`] to handle: a tagged list has a count to take, and a
+    /// full one has to grow.
+    #[inline(always)]
+    pub(super) fn push_word_in_place(&mut self, value: i64) -> bool {
+        let len = self.values8.len();
+        if self.type_tag != ListTypeTag::Primitive
+            || !self.uses_value_storage()
+            || len == self.values8.capacity()
+        {
+            return false;
+        }
+        // SAFETY: `len` is below the capacity, so the slot is inside the
+        // buffer, and writing it initializes the element the new length adds.
+        unsafe {
+            self.values8.as_mut_ptr().add(len).write(value);
+            self.values8.set_len(len + 1);
+        }
+        // an empty list caches a null pointer whatever room it has, so the
+        // pointer is set here even though the buffer did not move
+        self.values8_len = len + 1;
+        self.values8_ptr = self.values8.as_ptr();
+        true
+    }
+
     fn pop_value(&mut self) -> Option<i64> {
         if self.uses_value_storage() {
             let popped = self.values8.pop();
@@ -437,10 +463,11 @@ pub(super) unsafe fn release_taken_elements(tag: ListTypeTag, elems: Vec<i64>) {
     }
     if matches!(tag, ListTypeTag::Struct) {
         crate::perf_count(&crate::PERF_LIST_CASCADE_RELEASES, elems.len());
+        let switches = crate::switches::get();
         for &raw in &elems {
             if raw != 0 {
                 // SAFETY: List owned one struct count per element.
-                unsafe { crate::runtime_core::release_struct(raw) };
+                unsafe { crate::runtime_core::release_struct_for(raw, switches) };
             }
         }
         crate::runtime_core::pool::list_buf_pool_return(elems);

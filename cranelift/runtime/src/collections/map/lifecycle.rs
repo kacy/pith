@@ -1,21 +1,20 @@
 //! Map reference-counting lifecycle, teardown, sharing, and cycle-GC hooks.
 
-use crate::collections::key::SeededState;
-use super::{with_map_mut_handle, with_map_ref_handle, MapImpl, MapKey, MapVal, PithMap};
+use crate::collections::key::{IntTable, KeyTable};
+use super::{with_map_mut_handle, with_map_ref_handle, MapImpl, MapVal, PithMap};
 use crate::collections::list::{release_element, ListTypeTag};
 use crate::collections::{
     cycle_clear_buffered, cycle_guard_strong, cycle_mark_shared, cycle_strong_count,
     dec_cycle_rc_for_release, retain_rc_handle,
 };
-use hashbrown::HashMap;
 
 /// Detached backing storage taken out of a `MapImpl` in O(1) so callers can
 /// drop `&mut MapImpl` (and free the shell on final release) before cascading
 /// child-value releases, without allocating a temporary `Vec<i64>`.
 pub(super) enum DetachedValues {
     Empty,
-    Int8(HashMap<i64, i64, SeededState>),
-    General(HashMap<MapKey, MapVal, SeededState>),
+    Int8(IntTable),
+    General(KeyTable<MapVal>),
 }
 
 impl MapImpl {
@@ -43,7 +42,8 @@ impl MapImpl {
     }
 }
 
-/// Release heap values detached by `MapImpl::take_values_for_release`.
+/// Release heap values detached by `MapImpl::take_values_for_release`, hoisting
+/// the element-kind dispatch and struct switch load outside the teardown loop.
 ///
 /// # Safety
 /// Every handle in `vals` must hold one count of kind `tag`.
@@ -53,20 +53,62 @@ pub(super) unsafe fn release_taken_values(tag: ListTypeTag, vals: DetachedValues
     }
     match vals {
         DetachedValues::Empty => {}
-        DetachedValues::Int8(map) => {
-            for raw in map.into_values() {
-                // SAFETY: Map owned one count per detached heap value.
-                unsafe { release_element(tag, raw) };
+        DetachedValues::Int8(map) => match tag {
+            ListTypeTag::Struct => {
+                let switches = crate::switches::get();
+                for raw in map.into_values() {
+                    if raw != 0 {
+                        // SAFETY: Map owned one struct count per detached value.
+                        unsafe { crate::runtime_core::release_struct_for(raw, switches) };
+                    }
+                }
             }
-        }
-        DetachedValues::General(map) => {
-            for val in map.into_values() {
-                if let Some(raw) = val.word() {
+            ListTypeTag::String => {
+                for raw in map.into_values() {
+                    if raw != 0 {
+                        // SAFETY: Map owned one cstring count per detached value.
+                        unsafe { crate::pith_cstring_release(raw as *const i8) };
+                    }
+                }
+            }
+            _ => {
+                for raw in map.into_values() {
                     // SAFETY: Map owned one count per detached heap value.
                     unsafe { release_element(tag, raw) };
                 }
             }
-        }
+        },
+        DetachedValues::General(map) => match tag {
+            ListTypeTag::Struct => {
+                let switches = crate::switches::get();
+                for val in map.into_values() {
+                    if let Some(raw) = val.word() {
+                        if raw != 0 {
+                            // SAFETY: Map owned one struct count per detached value.
+                            unsafe { crate::runtime_core::release_struct_for(raw, switches) };
+                        }
+                    }
+                }
+            }
+            ListTypeTag::String => {
+                for val in map.into_values() {
+                    if let Some(raw) = val.word() {
+                        if raw != 0 {
+                            // SAFETY: Map owned one cstring count per detached value.
+                            unsafe { crate::pith_cstring_release(raw as *const i8) };
+                        }
+                    }
+                }
+            }
+            _ => {
+                for val in map.into_values() {
+                    if let Some(raw) = val.word() {
+                        // SAFETY: Map owned one count per detached heap value.
+                        unsafe { release_element(tag, raw) };
+                    }
+                }
+            }
+        },
     }
 }
 /// Release map and free memory

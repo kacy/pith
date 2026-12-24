@@ -5,11 +5,9 @@
 //! an owned one.
 
 pub use crate::collections::key::{KeyFlavor as KeyType, KeyRef, OwnedKey as MapKey};
-use crate::collections::key::{flavor_mismatch_exit, SeededState};
+use crate::collections::key::{flavor_mismatch_exit, IntTable, KeyTable};
 use crate::collections::list::{element_tag_from_code, ListTypeTag};
 use crate::handle_registry;
-use hashbrown::hash_map::EntryRef;
-use hashbrown::HashMap;
 
 mod fused;
 mod lifecycle;
@@ -97,9 +95,9 @@ pub struct MapImpl {
     /// Shared-handle refcount (see ListImpl.rc)
     pub(super) rc: std::sync::atomic::AtomicU32,
     /// The actual hash map storing key -> value mappings
-    pub(super) data: HashMap<MapKey, MapVal, SeededState>,
+    pub(super) data: KeyTable<MapVal>,
     /// Specialized storage for int-key maps with 8-byte scalar values
-    pub(super) int_values8: Option<HashMap<i64, i64, SeededState>>,
+    pub(super) int_values8: Option<IntTable>,
     /// Type tag for keys (0=int, 1=string, 2=bytes)
     pub(super) key_type: KeyType,
     /// Size of values in bytes
@@ -119,14 +117,14 @@ impl MapImpl {
     pub(super) fn new(key_type: KeyType, val_size: usize, val_tag: ListTypeTag) -> Self {
         crate::alloc_sites::record("map");
         let int_values8 = if matches!(key_type, KeyType::Int) && val_size == 8 {
-            Some(HashMap::default())
+            Some(IntTable::default())
         } else {
             None
         };
         MapImpl {
             magic: MAP_MAGIC,
             rc: std::sync::atomic::AtomicU32::new(1),
-            data: HashMap::default(),
+            data: KeyTable::default(),
             int_values8,
             key_type,
             val_size,
@@ -135,6 +133,7 @@ impl MapImpl {
         }
     }
 
+    #[inline(always)]
     pub(super) fn val_is_heap(&self) -> bool {
         self.val_tag != ListTypeTag::Primitive
     }
@@ -151,6 +150,7 @@ impl MapImpl {
     /// would start releasing. A non-empty untagged map keeps its tag and the
     /// caller is told so, which is what keeps the fallback a leak rather than
     /// a freed value.
+    #[inline(always)]
     pub(super) fn adopt_value_tag(&mut self, tag: ListTypeTag) -> bool {
         if tag == ListTypeTag::Primitive {
             return false;
@@ -165,6 +165,7 @@ impl MapImpl {
         false
     }
 
+    #[inline(always)]
     pub(super) fn len(&self) -> usize {
         match &self.int_values8 {
             Some(data) => data.len(),
@@ -183,25 +184,23 @@ impl MapImpl {
             != 0
     }
 
+    #[inline(always)]
     pub(super) fn insert(&mut self, key: &KeyRef<'_>, value: MapVal) -> Option<MapVal> {
-        match self.data.entry_ref(key) {
-            EntryRef::Occupied(mut entry) => Some(entry.insert(value)),
-            EntryRef::Vacant(entry) => {
-                entry.insert(value);
-                None
-            }
-        }
+        self.data.insert(key, value)
     }
 
+    #[inline(always)]
     pub(super) fn get(&self, key: &KeyRef<'_>) -> Option<&MapVal> {
         self.data.get(key)
     }
 
 
+    #[inline(always)]
     pub(super) fn remove(&mut self, key: &KeyRef<'_>) -> Option<MapVal> {
         self.data.remove(key)
     }
 
+    #[inline(always)]
     pub(super) fn contains_key(&self, key: &KeyRef<'_>) -> bool {
         self.data.contains_key(key)
     }
@@ -230,6 +229,7 @@ impl MapImpl {
         }
     }
 
+    #[inline(always)]
     pub(super) fn uses_int_values8(&self) -> bool {
         self.int_values8.is_some()
     }
@@ -245,7 +245,7 @@ impl MapImpl {
         if self.key_type == KeyType::String && wanted == KeyType::Int && self.len() == 0 {
             self.key_type = KeyType::Int;
             if self.val_size == 8 && self.int_values8.is_none() {
-                self.int_values8 = Some(HashMap::default());
+                self.int_values8 = Some(IntTable::default());
             }
             return;
         }
@@ -265,6 +265,7 @@ impl MapImpl {
         flavor_mismatch_exit("map", "keys", self.key_type, wanted, entry);
     }
 
+    #[inline(always)]
     pub(super) fn insert_int_value(&mut self, key: i64, value: i64) -> Option<i64> {
         match &mut self.int_values8 {
             Some(data) => data.insert(key, value),
@@ -272,23 +273,26 @@ impl MapImpl {
         }
     }
 
+    #[inline(always)]
     pub(super) fn get_int_value(&self, key: i64) -> Option<i64> {
         match &self.int_values8 {
-            Some(data) => data.get(&key).copied(),
+            Some(data) => data.get(key),
             None => None,
         }
     }
 
+    #[inline(always)]
     pub(super) fn contains_int_key(&self, key: i64) -> bool {
         match &self.int_values8 {
-            Some(data) => data.contains_key(&key),
+            Some(data) => data.contains_key(key),
             None => false,
         }
     }
 
+    #[inline(always)]
     pub(super) fn remove_int_value(&mut self, key: i64) -> Option<i64> {
         match &mut self.int_values8 {
-            Some(data) => data.remove(&key),
+            Some(data) => data.remove(key),
             None => None,
         }
     }

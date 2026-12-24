@@ -5,7 +5,6 @@ use super::ops_int::*;
 use super::ops_str::*;
 use super::*;
 use crate::collections::list::ListTypeTag;
-use hashbrown::Equivalent;
 use std::hash::{Hash, Hasher};
 
 fn bogus_map() -> PithMap {
@@ -517,13 +516,13 @@ fn key_ref_hashes_like_map_key() {
     let state = std::collections::hash_map::RandomState::new();
     for bytes in hash_probe_inputs() {
         assert_eq!(
-            hash_with(&state, &KeyRef::Str(&bytes)),
+            hash_with(&state, &KeyRef::Str(&bytes).probe()),
             hash_with(&state, &MapKey::string(&bytes)),
             "string flavor, {} bytes",
             bytes.len()
         );
         assert_eq!(
-            hash_with(&state, &KeyRef::Bytes(&bytes)),
+            hash_with(&state, &KeyRef::Bytes(&bytes).probe()),
             hash_with(&state, &MapKey::bytes(&bytes)),
             "bytes flavor, {} bytes",
             bytes.len()
@@ -531,36 +530,36 @@ fn key_ref_hashes_like_map_key() {
         // and the tag has to keep the flavors apart, or a Map[Bytes, V]
         // and a Map[String, V] would share entries
         assert_ne!(
-            hash_with(&state, &KeyRef::Str(&bytes)),
-            hash_with(&state, &KeyRef::Bytes(&bytes)),
+            hash_with(&state, &KeyRef::Str(&bytes).probe()),
+            hash_with(&state, &KeyRef::Bytes(&bytes).probe()),
             "flavors must not collide, {} bytes",
             bytes.len()
         );
-        assert!(KeyRef::Str(&bytes).equivalent(&MapKey::string(&bytes)));
-        assert!(KeyRef::Bytes(&bytes).equivalent(&MapKey::bytes(&bytes)));
-        assert!(!KeyRef::Str(&bytes).equivalent(&MapKey::bytes(&bytes)));
-        assert!(!KeyRef::Bytes(&bytes).equivalent(&MapKey::string(&bytes)));
+        assert!(KeyRef::Str(&bytes).probe().matches(&MapKey::string(&bytes)));
+        assert!(KeyRef::Bytes(&bytes).probe().matches(&MapKey::bytes(&bytes)));
+        assert!(!KeyRef::Str(&bytes).probe().matches(&MapKey::bytes(&bytes)));
+        assert!(!KeyRef::Bytes(&bytes).probe().matches(&MapKey::string(&bytes)));
         assert_eq!(
-            MapKey::from(&KeyRef::Str(&bytes)),
+            MapKey::from(&KeyRef::Str(&bytes).probe()),
             MapKey::string(&bytes)
         );
         assert_eq!(
-            MapKey::from(&KeyRef::Bytes(&bytes)),
+            MapKey::from(&KeyRef::Bytes(&bytes).probe()),
             MapKey::bytes(&bytes)
         );
     }
     // a prefix must not hash like the longer key it is a prefix of
     assert_ne!(
-        hash_with(&state, &KeyRef::Str(b"ab")),
-        hash_with(&state, &KeyRef::Str(b"abc"))
+        hash_with(&state, &KeyRef::Str(b"ab").probe()),
+        hash_with(&state, &KeyRef::Str(b"abc").probe())
     );
     for n in [i64::MIN, -1, 0, 1, 255, i64::MAX] {
         assert_eq!(
-            hash_with(&state, &KeyRef::Int(n)),
-            hash_with(&state, &MapKey::Int(n)),
+            hash_with(&state, &KeyRef::Int(n).probe()),
+            hash_with(&state, &MapKey::int(n)),
             "int flavor, {n}"
         );
-        assert!(KeyRef::Int(n).equivalent(&MapKey::Int(n)));
+        assert!(KeyRef::Int(n).probe().matches(&MapKey::int(n)));
     }
 }
 
@@ -569,9 +568,9 @@ fn key_ref_hashes_like_map_key() {
 #[test]
 fn a_stored_key_is_found_by_its_borrowed_form() {
     for bytes in hash_probe_inputs() {
-        let mut table: HashMap<MapKey, Vec<u8>> = HashMap::new();
-        table.insert(MapKey::string(&bytes), vec![1]);
-        table.insert(MapKey::bytes(&bytes), vec![2]);
+        let mut table: KeyTable<Vec<u8>> = KeyTable::default();
+        assert_eq!(table.insert(&KeyRef::Str(&bytes), vec![1]), None);
+        assert_eq!(table.insert(&KeyRef::Bytes(&bytes), vec![2]), None);
         assert_eq!(table.get(&KeyRef::Str(&bytes)), Some(&vec![1]));
         assert_eq!(table.get(&KeyRef::Bytes(&bytes)), Some(&vec![2]));
     }
@@ -1198,7 +1197,7 @@ fn with_map_mut_and_ref_handles_self_aliasing_and_distinct_maps() {
             b,
             |dst, src| {
                 if let Some(src_fast) = &src.int_values8 {
-                    for (&k, &v) in src_fast {
+                    for (&k, &v) in src_fast.iter() {
                         dst.insert_int_value(k, v);
                     }
                 }

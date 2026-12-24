@@ -1,8 +1,8 @@
 # pgrep
 
-Fast parallel literal and regular expression text search written in Pith.
+Parallel literal and regular expression text search written in Pith.
 
-Uses `std.fs.list_regular_entries` (zero-`stat` `d_type` traversal skipping symlinks and special files), batched `std.fs.read_bytes_batch` I/O, parallel `pread(2)` range chunking via `std.fs.read_bytes_range` for large single files (no `mmap`, immune to concurrent-truncation `SIGBUS`), SIMD-backed `std.bytes` and `std.regex` prefilters, streaming `ByteBuffer` stdout flushes, and Pith green-thread workers.
+Uses `std.fs.list_regular_entries` (zero-`stat` `d_type` traversal skipping symlinks and special files, with nested and ancestor `.gitignore` support), batched `std.fs.read_bytes_batch` I/O, parallel `pread(2)` range chunking via `std.fs.read_bytes_range` for large single files (no `mmap`, so concurrent file truncation cannot raise `SIGBUS`), AVX2/SSE2 `std.bytes` and `std.regex` literal and prefix-alternation prefilters, chunked streaming reads, streaming `ByteBuffer` stdout flushes, and Pith green-thread workers.
 
 ## Build
 
@@ -25,7 +25,7 @@ pith build tools/pgrep/pgrep.pith
 # Context lines around matches
 ./tools/pgrep/pgrep -C 2 -n "spawn" std/
 
-# Filter files by glob (supports ! negation; also respects nested .gitignore)
+# Filter files by glob (supports ! negation; respects ancestor and nested .gitignore)
 ./tools/pgrep/pgrep -g "*.pith" -g "!*_test.pith" "pub fn" std/
 
 # Count matching lines per file, grand total, or list matching files
@@ -36,38 +36,23 @@ pith build tools/pgrep/pgrep.pith
 
 ## Benchmarks
 
-Measured on native Linux filesystem (median of 7-9 warm runs, all writing to a pipe with byte-identical output, comparing `pgrep` from #1585/#1586 against `ripgrep 15.2.0` and `GNU grep 3.12`):
+Measured on 2026-12-24 on a Ryzen 9 9950X (median of 7 interleaved warm runs writing to a pipe, verified for identical output or match counts across `pgrep`, Blood `v0.0.22` `bgrep`, `ripgrep 16.0.0`, and `GNU grep 3.12`; directory walks pass `--no-ignore --hidden` to `pgrep`, `bgrep`, and `rg` so all four tools search the same files):
 
-### `pgrep` vs `ripgrep 15.2.0`
+| Benchmark | `pgrep` | `bgrep` (Blood 0.0.22) | `rg 16.0.0` | `GNU grep 3.12` | `pgrep/bgrep` | `pgrep/rg` | `grep/pgrep` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `std/` literal `-l` | 2.61 ms | 2.69 ms | 4.09 ms | 4.56 ms | 0.97x | 0.64x | 1.74x |
+| `std/` literal `-c` | 2.70 ms | 2.74 ms | 3.63 ms | 5.29 ms | 0.98x | 0.74x | 1.96x |
+| `std/` literal lines (`-n`) | 2.56 ms | 2.24 ms | 3.44 ms | 5.85 ms | 1.14x | 0.74x | 2.29x |
+| `/usr/include` literal `-l` | 156.53 ms | 144.60 ms | 143.03 ms | 685.44 ms | 1.08x | 1.09x | 4.38x |
+| `/usr/include` `-i` literal `-c` | 161.50 ms | 148.30 ms | 144.58 ms | 763.37 ms | 1.09x | 1.12x | 4.73x |
+| 102 MB literal `-c` (1w) | 10.95 ms | 6.45 ms | 7.57 ms | 25.83 ms | 1.70x | 1.45x | 2.36x |
+| 102 MB literal `-c` (default) | 11.15 ms | 4.00 ms | 7.53 ms | 25.04 ms | 2.79x | 1.48x | 2.25x |
+| 102 MB literal lines | 11.17 ms | 4.96 ms | 7.80 ms | 25.54 ms | 2.25x | 1.43x | 2.29x |
+| 102 MB `-i` literal `-c` | 13.11 ms | 5.68 ms | 34.30 ms | 51.80 ms | 2.31x | 0.38x | 3.95x |
+| 102 MB regex `ERROR\|WARN` `-c` | 17.80 ms | 4.30 ms | 10.25 ms | 6.40 ms | 4.14x | 1.74x | 0.36x |
+| 102 MB regex `ERROR.*500` `-c` | 19.05 ms | 4.54 ms | 8.47 ms | 6.69 ms | 4.20x | 2.25x | 0.35x |
 
-| Benchmark | `pgrep` | `rg 15.2.0` | Ratio (`pgrep/rg`) | Output bytes (`p/r`) |
-|---|---:|---:|---:|---:|
-| `std/` literal `-l` (16w) | **1.68 ms** | 5.49 ms | **0.31x** | 12039 / 12039 |
-| `std/` literal `-c` (16w) | **1.70 ms** | 5.66 ms | **0.30x** | 12383 / 12383 |
-| `std/` literal lines (16w) | **1.80 ms** | 5.72 ms | **0.32x** | 344354 / 344354 |
-| `/usr/include` literal `-l` (16w) | 30.47 ms | 21.75 ms | 1.40x | 328361 / 328361 |
-| `/usr/include` literal `-c` (16w) | 30.88 ms | 22.08 ms | 1.40x | 345621 / 345621 |
-| `/usr/include` `-i` literal `-c` (16w) | 36.78 ms | 22.77 ms | 1.62x | 349303 / 349303 |
-| 102 MB literal `-c` (1w) | 18.12 ms | 10.14 ms | 1.79x | 4 / 4 |
-| 102 MB literal `-c` (16w chunked) | 10.83 ms | 10.29 ms | 1.05x | 4 / 4 |
-| 102 MB literal lines (16w stream) | **9.90 ms** | 10.30 ms | **0.96x** | 106560 / 106560 |
-| 102 MB `-i` literal `-c` (16w chunked) | **11.00 ms** | 13.88 ms | **0.79x** | 4 / 4 |
-| 102 MB regex `ERROR\|WARN` `-c` (16w) | 22.76 ms | 13.30 ms | 1.71x | 5 / 5 |
-| 102 MB regex `ERROR.*500` `-c` (16w) | 24.68 ms | 10.39 ms | 2.38x | 4 / 4 |
-
-### `pgrep` vs `ripgrep 15.2.0` vs `GNU grep 3.12`
-
-| Benchmark | `pgrep` | `rg 15.2.0` | `GNU grep 3.12` | `pgrep` vs `grep` |
-|---|---:|---:|---:|---:|
-| `std/` literal `-l` | 1.67 ms | 5.55 ms | **1.03 ms** | 1.62x slower |
-| `std/` literal lines | **1.71 ms** | 5.60 ms | 2.90 ms | **1.70x faster** |
-| `/usr/include` literal `-l` | 33.21 ms | **21.70 ms** | 120.30 ms | **3.62x faster** |
-| `/usr/include` `-i` literal `-c` | 36.44 ms | **23.10 ms** | 176.75 ms | **4.85x faster** |
-| 102 MB literal `-c` | 9.84 ms | **8.09 ms** | 19.37 ms | **1.97x faster** |
-| 102 MB literal lines | 9.68 ms | **8.69 ms** | 19.68 ms | **2.03x faster** |
-| 102 MB `-i` literal `-c` | **10.56 ms** | 12.41 ms | 38.63 ms | **3.66x faster** |
-| 102 MB regex `ERROR\|WARN` `-c` | 22.39 ms | 12.28 ms | **7.78 ms** | 2.88x slower |
-| 102 MB regex `ERROR.*500` `-c` | 23.72 ms | 8.75 ms | **7.76 ms** | 3.06x slower |
+On the 102 MB single-file workloads, `pgrep` intentionally uses chunked `pread(2)` rather than `mmap` so concurrent truncation cannot raise `SIGBUS`, which costs a kernel copy relative to `bgrep`'s parallel `mmap` scans. On `std/`, `pgrep` leads `ripgrep` and `GNU grep` across all three cases and edges out `bgrep` on `-l` and `-c`. On `/usr/include`, `pgrep` sits within 8-12% of `bgrep` and `ripgrep` and runs 4.4-4.7x faster than `GNU grep`. On the 102 MB file, `pgrep` beats `ripgrep` 2.6x on case-insensitive literal search and beats `GNU grep` 2.2-4.0x on all literal cases, while trailing `bgrep`, `ripgrep`, and `GNU grep` on the two regex cases.
 
 ## Testing
 

@@ -6,9 +6,9 @@ from types import get_type_info, get_type_name, is_error_type, is_none_type
 from checker import c_generic_node_tids, c_struct_field_default_node
 from checker_guards import COLLECTION_MUTATORS, BYTE_BUFFER_MUTATORS, reassigned_field_of, guarded_segment, guarded_lock_key, guarded_type_key, global_guard_key_of, struct_field_guard_of, holds_shared_buffer_type, is_frozen_field, is_guarded_field, block_replaces
 from checker_tables import c_get_expr_type, field_write_key, is_runtime_buffer_type, parse_integer_string
-from program_graph import ProgramFns, BUILTIN_RECEIVER_KINDS, STORING_METHODS, NAMED_DECLS, resolve_call, implicit_calls, collect_function_values, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, param_for_arg, collect_subtree, slot_field_name
+from program_graph import ProgramFns, is_live_fn, BUILTIN_RECEIVER_KINDS, STORING_METHODS, NAMED_DECLS, resolve_call, implicit_calls, collect_function_values, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, param_for_arg, collect_subtree, slot_field_name
 
-BYTE_BUFFER_MUTATOR_BUILTINS := ",byte_buffer_write,byte_buffer_clear,byte_buffer_take_bytes,byte_buffer_write_byte,byte_buffer_write_string_utf8,byte_buffer_copy_within,byte_buffer_write_range,byte_buffer_write_word,byte_buffer_set,byte_buffer_free,"
+BYTE_BUFFER_MUTATOR_BUILTINS := ",byte_buffer_write,byte_buffer_clear,byte_buffer_take_bytes,byte_buffer_write_byte,byte_buffer_write_string_utf8,byte_buffer_copy_within,byte_buffer_write_range,byte_buffer_write_word,byte_buffer_write_json_text,byte_buffer_set,byte_buffer_free,"
 LIST_MUTATOR_BUILTINS := ",sha256_blocks,sha512_blocks,"
 # the kinds of type types_fit compares
 FITTED_KINDS := ",function,list,set,task,channel,optional,map,result,tuple,struct,enum,primitive,"
@@ -182,10 +182,24 @@ pub fn alias_sharing_errors_with_graph(roots: List[Int], files: List[String], sk
         note_alias_globals(af, r, i)
     for r, i in roots:
         collect_function_values(r, i, af.fns, af.fn_values)
+    mut has_body: Map[Int, Bool] := {}
     for idx, k in af.fns.nodes:
-        add_alias_body(af, idx, af.fns.modules[k])
+        if is_live_fn(af.fns, idx):
+            has_body.insert(idx, true)
+            add_alias_body(af, idx, af.fns.modules[k])
     for r, i in roots:
         add_global_inits(af, r, i)
+    # a target with no body would read as one that keeps nothing. calls here
+    # and in the reachability walk resolve alike, so this finds none; if they
+    # ever drift, the pass widens instead of missing an error.
+    mut missing := af.fns.pruned
+    while missing:
+        missing = false
+        for t in af.callers.keys():
+            if not has_body.contains_key(t) and af.fns.module_of.contains_key(t):
+                has_body.insert(t, true)
+                add_alias_body(af, t, af.fns.module_of[t])
+                missing = true
     note_aliasing_guards(af)
     # the summaries, to a fixed point: a changed summary queues its callers
     mut queue: List[Int] := []

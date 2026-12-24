@@ -1,12 +1,11 @@
 //! Fused integer arithmetic map updates (`upsert_add`, `try_upsert_add`, `add_or_insert`).
 
-use crate::collections::key::SeededState;
+use crate::collections::key::IntTable;
 use super::ops::{invalid_map_handle_exit, null_map_key_exit, strict_miss};
 use super::{
     require_key_flavor, with_bytes_key, with_cstr_key, with_map_mut_handle, KeyRef, KeyType,
     MapImpl, MapVal,
 };
-use hashbrown::hash_map::EntryRef;
 
 #[cold]
 #[inline(never)]
@@ -33,7 +32,7 @@ fn fused_wide_value_exit() -> ! {
 
 #[cold]
 #[inline(never)]
-fn int_insert_vacant(data: &mut hashbrown::HashMap<i64, i64, SeededState>, key: i64, init: i64) -> i64 {
+fn int_insert_vacant(data: &mut IntTable, key: i64, init: i64) -> i64 {
     data.insert(key, init);
     init
 }
@@ -41,21 +40,15 @@ fn int_insert_vacant(data: &mut hashbrown::HashMap<i64, i64, SeededState>, key: 
 #[cold]
 #[inline(never)]
 fn data_insert_vacant(
-    data: &mut hashbrown::HashMap<super::MapKey, MapVal, SeededState>,
+    data: &mut crate::collections::key::KeyTable<MapVal>,
     key: &KeyRef<'_>,
     init: i64,
 ) -> i64 {
-    match data.entry_ref(key) {
-        EntryRef::Occupied(mut entry) => match entry.get_mut() {
-            MapVal::Word(word) => *word,
-            #[cfg(test)]
-            MapVal::Wide(_) => {
-                fused_wide_value_exit();
-            }
-        },
-        EntryRef::Vacant(entry) => {
-            entry.insert(MapVal::Word(init));
-            init
+    match data.get_or_insert(key, MapVal::Word(init)).0 {
+        MapVal::Word(word) => *word,
+        #[cfg(test)]
+        MapVal::Wide(_) => {
+            fused_wide_value_exit();
         }
     }
 }
@@ -96,7 +89,7 @@ impl MapImpl {
     fn upsert_add(&mut self, key: &KeyRef<'_>, delta: i64) -> Option<i64> {
         if let KeyRef::Int(n) = key {
             if let Some(data) = &mut self.int_values8 {
-                let slot = data.get_mut(n)?;
+                let slot = data.get_mut(*n)?;
                 *slot = Self::checked_word_add(*slot, delta);
                 return Some(*slot);
             }
@@ -122,7 +115,7 @@ impl MapImpl {
     fn add_or_insert(&mut self, key: &KeyRef<'_>, delta: i64, init: i64) -> i64 {
         if let KeyRef::Int(n) = key {
             if let Some(data) = &mut self.int_values8 {
-                if let Some(slot) = data.get_mut(n) {
+                if let Some(slot) = data.get_mut(*n) {
                     *slot = Self::checked_word_add(*slot, delta);
                     return *slot;
                 }
@@ -207,7 +200,7 @@ pub unsafe extern "C" fn pith_map_upsert_add_ikey(map_handle: i64, key: i64, del
             fused_heap_value_exit();
         }
         let updated = if let Some(data) = &mut impl_ref.int_values8 {
-            data.get_mut(&key).map(|slot| {
+            data.get_mut(key).map(|slot| {
                 *slot = MapImpl::checked_word_add(*slot, delta);
                 *slot
             })
@@ -307,7 +300,7 @@ pub unsafe extern "C" fn pith_map_try_upsert_add_ikey(
             fused_heap_value_exit();
         }
         let hit = if let Some(data) = &mut impl_ref.int_values8 {
-            if let Some(slot) = data.get_mut(&key) {
+            if let Some(slot) = data.get_mut(key) {
                 *slot = MapImpl::checked_word_add(*slot, delta);
                 true
             } else {
@@ -408,7 +401,7 @@ pub unsafe extern "C" fn pith_map_add_or_insert_ikey(
             fused_heap_value_exit();
         }
         if let Some(data) = &mut impl_ref.int_values8 {
-            if let Some(slot) = data.get_mut(&key) {
+            if let Some(slot) = data.get_mut(key) {
                 *slot = MapImpl::checked_word_add(*slot, delta);
                 return *slot;
             }

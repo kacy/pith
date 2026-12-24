@@ -2,6 +2,7 @@ import std.bytes as bytes
 import std.fs as fs
 import std.glob as glob
 import std.io as io
+import std.os.path as path
 import std.regex as regex
 
 MAX_WALK_DEPTH := 128
@@ -11,6 +12,7 @@ BINARY_PROBE_LIMIT := 8192
 FILE_BATCH_SIZE := 32
 STREAM_FLUSH_BYTES := 65536
 pub LARGE_FILE_CHUNK_THRESHOLD := 4194304
+STREAM_READ_BYTES := 524288
 MIN_CHUNK_BYTES := 1048576
 MAX_CHUNK_BYTES := 134217728
 CHUNK_TAIL_OVERLAP := 65536
@@ -56,6 +58,13 @@ struct IgnoreRule:
     has_slash: Bool
     has_wild: Bool
     base_dir: String
+    rel_prefix: String
+    # Fast path for single-`*` rules with no `?` or `**`: `fast_star = true`
+    # matches `s.starts_with(fast_pre)` and `s.ends_with(fast_suf)` with no `/`
+    # in the wildcard gap (zero allocations, avoids `glob.matches`).
+    fast_star: Bool
+    fast_pre: String
+    fast_suf: String
 
 struct SearchPlan:
     use_regex: Bool
@@ -283,10 +292,35 @@ fn clone_list_str(src: List[String]) -> List[String]:
         out.push(item)
     return out
 
+fn make_ignore_rule(pattern: String, negated: Bool, dir_only: Bool, has_slash: Bool, base_dir: String, rel_prefix: String) -> IgnoreRule:
+    wild := has_glob_wild(pattern)
+    if not wild:
+        return IgnoreRule(pattern, negated, dir_only, has_slash, false, base_dir, rel_prefix, false, "", "")
+    # Pre-classify single-`*` patterns with no `?` so hot `.gitignore` rules
+    # (`*.o`, `cases/*`, `!cases/*.pith`, `core.*`) match with zero allocations.
+    mut star_idx := -1
+    mut star_count := 0
+    mut has_q := false
+    mut i := 0
+    while i < pattern.len():
+        c := ord(pattern[i])
+        if c == 42:
+            star_idx = i
+            star_count += 1
+        elif c == 63:
+            has_q = true
+            break
+        i += 1
+    if not has_q and star_count == 1:
+        pre := pattern.substring(0, star_idx)
+        suf := pattern.substring(star_idx + 1, pattern.len())
+        return IgnoreRule(pattern, negated, dir_only, has_slash, true, base_dir, rel_prefix, true, pre, suf)
+    return IgnoreRule(pattern, negated, dir_only, has_slash, true, base_dir, rel_prefix, false, "", "")
+
 fn clone_rules(src: List[IgnoreRule]) -> List[IgnoreRule]:
     mut out: List[IgnoreRule] := []
     for r in src:
-        out.push(IgnoreRule(r.pattern, r.negated, r.dir_only, r.has_slash, r.has_wild, r.base_dir))
+        out.push(IgnoreRule(r.pattern, r.negated, r.dir_only, r.has_slash, r.has_wild, r.base_dir, r.rel_prefix, r.fast_star, r.fast_pre, r.fast_suf))
     return out
 
 fn clone_config(cfg: GrepConfig) -> GrepConfig:
@@ -341,7 +375,99 @@ fn append_gitignore_rules(base_dir: String, text: String, rules: List[IgnoreRule
             if line.len() == 0:
                 continue
         has_slash := anchored or line.contains("/")
-        rules.push(IgnoreRule(line, negated, dir_only, has_slash, has_glob_wild(line), base_dir))
+        rules.push(make_ignore_rule(line, negated, dir_only, has_slash, base_dir, ""))
+
+# Parse an ancestor `.gitignore` whose directory sits `sub_prefix` above `root_dir`,
+# rebasing slash-containing rules onto `root_dir` and discarding rules that cannot
+# match any path beneath `root_dir`.
+fn append_ancestor_gitignore_rules(root_dir: String, sub_prefix: String, text: String, rules: List[IgnoreRule]):
+    sub_slash := sub_prefix + "/"
+    for raw_line in text.split("\n"):
+        if rules.len() >= MAX_IGNORE_RULES:
+            break
+        mut line := raw_line
+        if line.ends_with("\r"):
+            line = line.substring(0, line.len() - 1)
+        line = line.trim()
+        if line.len() == 0 or line.starts_with("#"):
+            continue
+        mut negated := false
+        if line.starts_with("!"):
+            negated = true
+            line = line.substring(1, line.len())
+            if line.len() == 0:
+                continue
+        mut dir_only := false
+        if line.ends_with("/"):
+            dir_only = true
+            line = line.substring(0, line.len() - 1)
+            if line.len() == 0:
+                continue
+        mut anchored := false
+        if line.starts_with("/"):
+            anchored = true
+            line = line.substring(1, line.len())
+            if line.len() == 0:
+                continue
+        has_slash := anchored or line.contains("/")
+        if not has_slash:
+            rules.push(make_ignore_rule(line, negated, dir_only, false, root_dir, ""))
+        elif line.starts_with(sub_slash):
+            rebased := line.substring(sub_slash.len(), line.len())
+            if rebased.len() > 0:
+                rules.push(make_ignore_rule(rebased, negated, dir_only, true, root_dir, ""))
+        else:
+            slash := line.index_of("/")
+            head := if slash >= 0: line.substring(0, slash) else: line
+            if has_glob_wild(head):
+                rules.push(make_ignore_rule(line, negated, dir_only, true, root_dir, sub_slash))
+
+# When searching a subdirectory inside a git repository, load `.gitignore` files
+# from the repository root down to the parent of `root_dir`. Stops at `.git` and
+# loads nothing if no ancestor contains `.git`.
+fn load_ancestor_gitignore_rules(root_dir: String) -> List[IgnoreRule]:
+    mut rules: List[IgnoreRule] := []
+    abs_root := fs.real_path(root_dir) catch ""
+    if abs_root.len() == 0:
+        return rules
+    mut ancestors: List[String] := []
+    mut cur := path.dir(abs_root)
+    mut prev := abs_root
+    mut found_git := false
+    mut steps := 0
+    while cur.len() > 0 and cur != prev and steps < 32:
+        ancestors.push(cur)
+        if fs.exists(path.join(cur, ".git")):
+            found_git = true
+            break
+        prev = cur
+        cur = path.dir(cur)
+        steps += 1
+    if not found_git:
+        return rules
+    mut idx := ancestors.len() - 1
+    while idx >= 0:
+        anc := ancestors[idx]
+        gi_path := path.join(anc, ".gitignore")
+        if fs.exists(gi_path):
+            gi_text := read_gitignore_bounded(gi_path)
+            if gi_text.len() > 0:
+                sub_prefix := if anc == "/": abs_root.substring(1, abs_root.len()) elif abs_root.starts_with(anc + "/"): abs_root.substring(anc.len() + 1, abs_root.len()) else: ""
+                if sub_prefix.len() > 0:
+                    append_ancestor_gitignore_rules(root_dir, sub_prefix, gi_text, rules)
+        idx -= 1
+    return rules
+
+fn dir_prefix(dir_path: String) -> String:
+    if dir_path.len() == 0:
+        return ""
+    mut end := dir_path.len()
+    while end > 1 and ord(dir_path[end - 1]) == 47:
+        end -= 1
+    trimmed := if end == dir_path.len(): dir_path else: dir_path.substring(0, end)
+    if trimmed == "/":
+        return "/"
+    return trimmed + "/"
 
 fn relative_to_dir(full_path: String, base_dir: String) -> String:
     if base_dir == "" or base_dir == ".":
@@ -353,22 +479,59 @@ fn relative_to_dir(full_path: String, base_dir: String) -> String:
         return full_path.substring(prefix.len(), full_path.len())
     return full_path
 
+fn match_fast_star(text: String, pre: String, suf: String) -> Bool:
+    plen := pre.len()
+    slen := suf.len()
+    tlen := text.len()
+    if tlen < plen + slen:
+        return false
+    if plen > 0 and not text.starts_with(pre):
+        return false
+    if slen > 0 and not text.ends_with(suf):
+        return false
+    # Single `*` matches within one path segment (cannot cross '/').
+    mut i := plen
+    limit := tlen - slen
+    while i < limit:
+        if ord(text[i]) == 47:
+            return false
+        i += 1
+    return true
+
 fn is_gitignored(name: String, full_path: String, is_dir: Bool, rules: List[IgnoreRule]) -> Bool:
     if rules.len() == 0:
         return false
     mut ignored := false
+    mut cached_base := ""
+    mut cached_rel := ""
+    mut has_cached_rel := false
     for r in rules:
         if r.dir_only and not is_dir:
             continue
         mut matched := false
         if not r.has_slash:
-            if r.has_wild:
-                matched = glob.matches(r.pattern, name)
-            else:
+            if not r.has_wild:
                 matched = name == r.pattern
+            elif r.fast_star:
+                matched = match_fast_star(name, r.fast_pre, r.fast_suf)
+            else:
+                matched = glob.matches(r.pattern, name)
         else:
-            rel := relative_to_dir(full_path, r.base_dir)
-            matched = glob.matches(r.pattern, rel)
+            mut rel := ""
+            if has_cached_rel and r.base_dir == cached_base:
+                rel = cached_rel
+            else:
+                rel = relative_to_dir(full_path, r.base_dir)
+                cached_base = r.base_dir
+                cached_rel = rel
+                has_cached_rel = true
+            target := if r.rel_prefix.len() > 0: r.rel_prefix + rel else: rel
+            if not r.has_wild:
+                matched = target == r.pattern
+            elif r.fast_star:
+                matched = match_fast_star(target, r.fast_pre, r.fast_suf)
+            else:
+                matched = glob.matches(r.pattern, target)
         if matched:
             ignored = not r.negated
     return ignored
@@ -663,12 +826,11 @@ fn search_bytes_literal(path: String, data: Bytes, plan: SearchPlan, cfg: GrepCo
 
 # Convert non-UTF-8 or binary bytes to a 1:1 byte-length-preserving UTF-8
 # string so regex byte positions still align with raw offsets in `data`.
-fn lossy_regex_text(data: Bytes) -> String:
-    n := data.len()
-    out := bytes.buffer_with_capacity(n)
+fn lossy_regex_text_range(data: Bytes, start_off: Int, end_off: Int) -> String:
+    out := bytes.buffer_with_capacity(end_off - start_off)
     defer out.free()
-    mut i := 0
-    while i < n:
+    mut i := start_off
+    while i < end_off:
         b := data[i]
         if b > 0 and b < 128:
             _w := out.write_byte(b) catch 0
@@ -679,14 +841,14 @@ fn lossy_regex_text(data: Bytes) -> String:
         i += 1
     return out.string()
 
-fn search_bytes_regex_at(path: String, data: Bytes, plan: SearchPlan, cfg: GrepConfig, show_filename: Bool, skip_binary_check: Bool, base_line_no: Int, buf: ByteBuffer) -> Int:
-    n := data.len()
-    if n == 0:
+fn search_bytes_regex_range_at(path: String, data: Bytes, start_off: Int, end_off: Int, plan: SearchPlan, cfg: GrepConfig, show_filename: Bool, skip_binary_check: Bool, base_line_no: Int, buf: ByteBuffer) -> Int:
+    n := end_off - start_off
+    if n <= 0 or end_off > data.len():
         return 0
     if not skip_binary_check and not cfg.search_binary and looks_binary(data):
         return 0
     re := plan.compiled_re.value()
-    text := data.to_string_utf8() catch lossy_regex_text(data)
+    text := if start_off == 0 and end_off == data.len(): (data.to_string_utf8() catch lossy_regex_text_range(data, 0, end_off)) else: (bytes.substring_utf8(data, start_off, end_off) catch lossy_regex_text_range(data, start_off, end_off))
 
     if not plan.line_anchored_regex:
         first_pos := re.find_pos_from(text, 0)
@@ -702,20 +864,20 @@ fn search_bytes_regex_at(path: String, data: Bytes, plan: SearchPlan, cfg: GrepC
                 mut count := 0
                 while pos >= 0 and pos < n:
                     count += 1
-                    nl := bytes.index_of_byte_from(data, 10, pos)
-                    if nl < 0 or nl + 1 >= n:
+                    nl := bytes.index_of_byte_from(data, 10, start_off + pos)
+                    if nl < 0 or nl + 1 >= end_off:
                         break
-                    pos = re.find_pos_from(text, nl + 1)
+                    pos = re.find_pos_from(text, (nl - start_off) + 1)
                 return count
             OutputMode.CountPerFile =>
                 mut pos := first_pos
                 mut count := 0
                 while pos >= 0 and pos < n:
                     count += 1
-                    nl := bytes.index_of_byte_from(data, 10, pos)
-                    if nl < 0 or nl + 1 >= n:
+                    nl := bytes.index_of_byte_from(data, 10, start_off + pos)
+                    if nl < 0 or nl + 1 >= end_off:
                         break
-                    pos = re.find_pos_from(text, nl + 1)
+                    pos = re.find_pos_from(text, (nl - start_off) + 1)
                 if show_filename:
                     _w1 := buf.write_string_utf8(path) catch 0
                     _w2 := buf.write_byte(58) catch 0
@@ -727,50 +889,51 @@ fn search_bytes_regex_at(path: String, data: Bytes, plan: SearchPlan, cfg: GrepC
                 mut pos := first_pos
                 mut count := 0
                 mut line_no := base_line_no
-                mut counted_up_to := 0
+                mut counted_up_to := start_off
                 mut mstarts: List[Int] := []
                 mut mends: List[Int] := []
                 mut mlines: List[Int] := []
                 while pos >= 0 and pos < n:
                     count += 1
-                    line_start := find_line_start(data, pos, counted_up_to)
+                    abs_pos := start_off + pos
+                    line_start := find_line_start(data, abs_pos, counted_up_to)
                     if cfg.line_numbers or has_ctx:
                         line_no += count_newlines_between(data, counted_up_to, line_start)
-                    mut line_end := bytes.index_of_byte_from(data, 10, pos)
-                    if line_end < 0:
-                        line_end = n
+                    mut line_end := bytes.index_of_byte_from(data, 10, abs_pos)
+                    if line_end < 0 or line_end > end_off:
+                        line_end = end_off
                     if has_ctx:
                         mstarts.push(line_start)
                         mends.push(line_end)
                         mlines.push(line_no)
                     else:
                         emit_line_to_buf(buf, path, show_filename, cfg.line_numbers, line_no, 58, data, line_start, line_end)
-                    if line_end + 1 >= n:
+                    if line_end + 1 >= end_off:
                         break
                     if cfg.line_numbers or has_ctx:
                         line_no += 1
                     counted_up_to = line_end + 1
-                    pos = re.find_pos_from(text, counted_up_to)
+                    pos = re.find_pos_from(text, counted_up_to - start_off)
                 if has_ctx:
                     emit_lines_with_context(path, data, mstarts, mends, mlines, cfg, show_filename, buf)
                 return count
 
     # Line-anchored or newline-capable regex: evaluate strictly per line.
     has_ctx := cfg.before_context > 0 or cfg.after_context > 0
-    mut line_start := 0
+    mut line_start := start_off
     mut line_no := base_line_no
     mut count := 0
     mut mstarts: List[Int] := []
     mut mends: List[Int] := []
     mut mlines: List[Int] := []
-    while line_start < n:
+    while line_start < end_off:
         mut line_end := bytes.index_of_byte_from(data, 10, line_start)
-        if line_end < 0:
-            line_end = n
+        if line_end < 0 or line_end > end_off:
+            line_end = end_off
         mut trim_end := line_end
         if trim_end > line_start and data[trim_end - 1] == 13:
             trim_end -= 1
-        line_str := text.substring(line_start, trim_end)
+        line_str := text.substring(line_start - start_off, trim_end - start_off)
         if re.is_match(line_str):
             count += 1
             match cfg.mode:
@@ -787,7 +950,7 @@ fn search_bytes_regex_at(path: String, data: Bytes, plan: SearchPlan, cfg: GrepC
                         emit_line_to_buf(buf, path, show_filename, cfg.line_numbers, line_no, 58, data, line_start, line_end)
                 _ =>
                     _unused := 0
-        if line_end + 1 >= n:
+        if line_end + 1 >= end_off:
             break
         line_start = line_end + 1
         line_no += 1
@@ -806,6 +969,9 @@ fn search_bytes_regex_at(path: String, data: Bytes, plan: SearchPlan, cfg: GrepC
             _ =>
                 _unused := 0
     return count
+
+fn search_bytes_regex_at(path: String, data: Bytes, plan: SearchPlan, cfg: GrepConfig, show_filename: Bool, skip_binary_check: Bool, base_line_no: Int, buf: ByteBuffer) -> Int:
+    return search_bytes_regex_range_at(path, data, 0, data.len(), plan, cfg, show_filename, skip_binary_check, base_line_no, buf)
 
 fn search_bytes_regex(path: String, data: Bytes, plan: SearchPlan, cfg: GrepConfig, show_filename: Bool, skip_binary_check: Bool, buf: ByteBuffer) -> Int:
     return search_bytes_regex_at(path, data, plan, cfg, show_filename, skip_binary_check, 1, buf)
@@ -864,8 +1030,19 @@ fn search_large_file_sequential(file_path: String, fsize: Int, first_data: Bytes
                 cut -= 1
             if cut >= 0:
                 usable = cut + 1
-        chunk_slice := if usable == cur.len(): cur else: cur.slice(0, usable)
-        m := if plan.use_regex: search_bytes_regex_at(file_path, chunk_slice, plan, chunk_cfg, show_filename, true, base_line_no, buf) else: search_bytes_literal_range_at(file_path, chunk_slice, 0, usable, plan, chunk_cfg, show_filename, true, base_line_no, buf)
+            else:
+                # Rare very long line (> STREAM_READ_BYTES): extend up to MAX_LONG_LINE_TAIL.
+                mut ext_req := fsize - offset
+                if ext_req > MAX_LONG_LINE_TAIL:
+                    ext_req = MAX_LONG_LINE_TAIL
+                if ext_req > cur.len():
+                    cur = fs.read_bytes_range(file_path, offset, ext_req) catch cur
+                    ext_nl := bytes.index_of_byte_from(cur, 10, usable)
+                    if ext_nl >= 0:
+                        usable = ext_nl + 1
+                    else:
+                        usable = cur.len()
+        m := if plan.use_regex: search_bytes_regex_range_at(file_path, cur, 0, usable, plan, chunk_cfg, show_filename, true, base_line_no, buf) else: search_bytes_literal_range_at(file_path, cur, 0, usable, plan, chunk_cfg, show_filename, true, base_line_no, buf)
         total += m
         if m > 0:
             match cfg.mode:
@@ -876,12 +1053,12 @@ fn search_large_file_sequential(file_path: String, fsize: Int, first_data: Bytes
                     _unused := 0
         flush_buf_if_needed(buf, cfg.stream_stdout, out_mu, false)
         if cfg.line_numbers or cfg.before_context > 0 or cfg.after_context > 0:
-            base_line_no += count_newlines_between(chunk_slice, 0, usable)
+            base_line_no += count_newlines_between(cur, 0, usable)
         offset += usable
         if offset >= fsize:
             break
         rem := fsize - offset
-        mut req := MAX_SINGLE_READ_BYTES
+        mut req := STREAM_READ_BYTES
         if rem < req:
             req = rem
         cur = fs.read_bytes_range(file_path, offset, req) catch:
@@ -897,13 +1074,16 @@ fn search_large_file_sequential(file_path: String, fsize: Int, first_data: Bytes
 
 fn search_file_into(file_path: String, plan: SearchPlan, cfg: GrepConfig, show_filename: Bool, buf: ByteBuffer, out_mu: Mutex) -> Int:
     # Use read_bytes_range (O_NONBLOCK + regular-file fstat + bounded size) so
-    # direct FIFO/device arguments cannot hang or OOM. Files larger than
-    # MAX_SINGLE_READ_BYTES stream sequentially in newline-aligned chunks.
-    data := fs.read_bytes_range(file_path, 0, MAX_SINGLE_READ_BYTES) catch:
+    # direct FIFO/device arguments cannot hang or OOM. Without context lines,
+    # stream large files in STREAM_READ_BYTES chunks so buffers stay L2-resident
+    # and avoid millions of bytes of mmap page-fault churn.
+    has_ctx := cfg.before_context > 0 or cfg.after_context > 0
+    read_limit := if has_ctx: MAX_SINGLE_READ_BYTES else: STREAM_READ_BYTES
+    data := fs.read_bytes_range(file_path, 0, read_limit) catch:
         return 0
-    if data.len() == MAX_SINGLE_READ_BYTES:
+    if data.len() == read_limit:
         fsize := fs.size(file_path) catch data.len()
-        if fsize > MAX_SINGLE_READ_BYTES:
+        if fsize > read_limit:
             return search_large_file_sequential(file_path, fsize, data, plan, cfg, show_filename, buf, out_mu)
     m := search_bytes_plan(file_path, data, plan, cfg, show_filename, false, buf)
     flush_buf_if_needed(buf, cfg.stream_stdout, out_mu, false)
@@ -944,29 +1124,53 @@ fn search_file_batch_into(batch_files: List[String], plan: SearchPlan, cfg: Grep
 fn walk_and_search(dir_path: String, depth: Int, rules: List[IgnoreRule], plan: SearchPlan, cfg: GrepConfig, buf: ByteBuffer, out_mu: Mutex, files_matched: List[Int]) -> Int:
     if depth > MAX_WALK_DEPTH:
         return 0
-    entries := fs.list_regular_entries(dir_path) catch:
+    raw := fs.list_typed_raw_nofollow(dir_path) catch:
         return 0
+    prefix := dir_prefix(dir_path)
     mut active_rules := rules
     if cfg.use_default_ignores:
-        for e in entries:
-            if not e.is_dir and e.name == ".gitignore":
-                gi_text := read_gitignore_bounded(e.path)
+        for item in raw:
+            if item.len() == 12 and ord(item[0]) == 70 and item == "F/.gitignore":
+                gi_text := read_gitignore_bounded(prefix + ".gitignore")
                 if gi_text.len() > 0:
                     active_rules = clone_rules(rules)
                     append_gitignore_rules(dir_path, gi_text, active_rules)
                 break
+    need_path_for_filter := (cfg.use_default_ignores and active_rules.len() > 0) or cfg.globs.len() > 0
     mut total := 0
     mut batch: List[String] := []
-    for e in entries:
-        if should_skip_entry(e.name, e.path, e.is_dir, cfg, active_rules):
+    for item in raw:
+        if item.len() < 3:
             continue
-        if e.is_dir:
-            total += walk_and_search(e.path, depth + 1, active_rules, plan, cfg, buf, out_mu, files_matched)
+        kind := ord(item[0])
+        if kind != 68 and kind != 70:
+            continue
+        is_dir := kind == 68
+        if not cfg.include_hidden and ord(item[2]) == 46:
+            continue
+        name := item.substring(2, item.len())
+        if not need_path_for_filter:
+            if should_skip_entry(name, "", is_dir, cfg, active_rules):
+                continue
+            full_path := prefix + name
+            if is_dir:
+                total += walk_and_search(full_path, depth + 1, active_rules, plan, cfg, buf, out_mu, files_matched)
+            else:
+                batch.push(full_path)
+                if batch.len() >= FILE_BATCH_SIZE:
+                    total += search_file_batch_into(batch, plan, cfg, true, buf, out_mu, files_matched)
+                    batch = []
         else:
-            batch.push(e.path)
-            if batch.len() >= FILE_BATCH_SIZE:
-                total += search_file_batch_into(batch, plan, cfg, true, buf, out_mu, files_matched)
-                batch = []
+            full_path := prefix + name
+            if should_skip_entry(name, full_path, is_dir, cfg, active_rules):
+                continue
+            if is_dir:
+                total += walk_and_search(full_path, depth + 1, active_rules, plan, cfg, buf, out_mu, files_matched)
+            else:
+                batch.push(full_path)
+                if batch.len() >= FILE_BATCH_SIZE:
+                    total += search_file_batch_into(batch, plan, cfg, true, buf, out_mu, files_matched)
+                    batch = []
     if batch.len() > 0:
         total += search_file_batch_into(batch, plan, cfg, true, buf, out_mu, files_matched)
     return total
@@ -982,29 +1186,47 @@ fn dir_worker(jobs: Channel[WorkItem], pending: AtomicInt, cfg: GrepConfig, out_
         match task:
             WorkItem.Dir(dir_path, depth, rules) =>
                 if depth <= MAX_WALK_DEPTH:
-                    entries := fs.list_regular_entries(dir_path) catch []
+                    raw := fs.list_typed_raw_nofollow(dir_path) catch []
+                    prefix := dir_prefix(dir_path)
                     mut active_rules := rules
                     if cfg.use_default_ignores:
-                        for e in entries:
-                            if not e.is_dir and e.name == ".gitignore":
-                                gi_text := read_gitignore_bounded(e.path)
+                        for item in raw:
+                            if item.len() == 12 and ord(item[0]) == 70 and item == "F/.gitignore":
+                                gi_text := read_gitignore_bounded(prefix + ".gitignore")
                                 if gi_text.len() > 0:
                                     active_rules = clone_rules(rules)
                                     append_gitignore_rules(dir_path, gi_text, active_rules)
                                 break
+                    need_path_for_filter := (cfg.use_default_ignores and active_rules.len() > 0) or cfg.globs.len() > 0
                     mut local_files: List[String] := []
-                    for e in entries:
-                        if should_skip_entry(e.name, e.path, e.is_dir, cfg, active_rules):
+                    for item in raw:
+                        if item.len() < 3:
                             continue
-                        if e.is_dir:
+                        kind := ord(item[0])
+                        if kind != 68 and kind != 70:
+                            continue
+                        is_dir := kind == 68
+                        if not cfg.include_hidden and ord(item[2]) == 46:
+                            continue
+                        name := item.substring(2, item.len())
+                        mut full_path := ""
+                        if not need_path_for_filter:
+                            if should_skip_entry(name, "", is_dir, cfg, active_rules):
+                                continue
+                            full_path = prefix + name
+                        else:
+                            full_path = prefix + name
+                            if should_skip_entry(name, full_path, is_dir, cfg, active_rules):
+                                continue
+                        if is_dir:
                             if depth < MAX_WALK_DEPTH:
                                 pending.fetch_add(1)
                                 child_rules := clone_rules(active_rules)
-                                if not jobs.try_send(WorkItem.Dir(e.path, depth + 1, child_rules)):
+                                if not jobs.try_send(WorkItem.Dir(full_path, depth + 1, child_rules)):
                                     pending.fetch_sub(1)
-                                    total += walk_and_search(e.path, depth + 1, active_rules, plan, cfg, buf, out_mu, files_matched)
+                                    total += walk_and_search(full_path, depth + 1, active_rules, plan, cfg, buf, out_mu, files_matched)
                         else:
-                            local_files.push(e.path)
+                            local_files.push(full_path)
                     nfiles := local_files.len()
                     if nfiles <= FILE_BATCH_SIZE:
                         total += search_file_batch_into(local_files, plan, cfg, true, buf, out_mu, files_matched)
@@ -1105,7 +1327,7 @@ fn search_chunk(file_path: String, chunk_idx: Int, chunk_start: Int, chunk_end: 
 
 fn search_chunk_lines(file_path: String, data: Bytes, start: Int, end: Int, plan: SearchPlan, cfg: GrepConfig, show_filename: Bool, buf: ByteBuffer) -> Int:
     if plan.use_regex:
-        return search_bytes_regex(file_path, data.slice(start, end), plan, cfg, show_filename, true, buf)
+        return search_bytes_regex_range_at(file_path, data, start, end, plan, cfg, show_filename, true, 1, buf)
     return search_bytes_literal_range(file_path, data, start, end, plan, cfg, show_filename, true, buf)
 
 # the matching lines of one chunk, in file order.
@@ -1296,21 +1518,95 @@ pub fn run_grep(cfg: GrepConfig) -> GrepResult!:
     if work_dirs.len() > 0:
         if cfg.workers <= 1:
             mut fm: List[Int] := [0]
-            mut empty_rules: List[IgnoreRule] := []
             for dp in work_dirs:
-                total_matches += walk_and_search(dp, 0, empty_rules, plan, cfg, out, out_mu, fm)
+                init_rules := if cfg.use_default_ignores: load_ancestor_gitignore_rules(dp) else: []
+                total_matches += walk_and_search(dp, 0, init_rules, plan, cfg, out, out_mu, fm)
             total_files += fm[0]
         else:
             djobs := Channel[WorkItem](16384)
             pending := AtomicInt(0)
             mut fm_inline: List[Int] := [0]
+            # Seed top-level directory(ies) synchronously so all workers immediately
+            # have subdirectories or file batches to process in parallel.
+            mut seed_dirs: List[String] := []
+            mut seed_depths: List[Int] := []
+            mut seed_rules: List[List[IgnoreRule]] := []
             for dp in work_dirs:
+                seed_dirs.push(dp)
+                seed_depths.push(0)
+                seed_rules.push(if cfg.use_default_ignores: load_ancestor_gitignore_rules(dp) else: [])
+            target_seeds := cfg.workers * 2
+            mut head := 0
+            mut queued_batches := 0
+            while head < seed_dirs.len() and ((seed_dirs.len() - head) + queued_batches) < target_seeds:
+                dp := seed_dirs[head]
+                depth := seed_depths[head]
+                rules := seed_rules[head]
+                head += 1
+                if depth > MAX_WALK_DEPTH:
+                    continue
+                raw := fs.list_typed_raw_nofollow(dp) catch []
+                prefix := dir_prefix(dp)
+                mut active_rules := rules
+                if cfg.use_default_ignores:
+                    for item in raw:
+                        if item.len() == 12 and ord(item[0]) == 70 and item == "F/.gitignore":
+                            gi_text := read_gitignore_bounded(prefix + ".gitignore")
+                            if gi_text.len() > 0:
+                                active_rules = clone_rules(rules)
+                                append_gitignore_rules(dp, gi_text, active_rules)
+                            break
+                need_path_for_filter := (cfg.use_default_ignores and active_rules.len() > 0) or cfg.globs.len() > 0
+                mut local_files: List[String] := []
+                for item in raw:
+                    if item.len() < 3:
+                        continue
+                    kind := ord(item[0])
+                    if kind != 68 and kind != 70:
+                        continue
+                    is_dir := kind == 68
+                    if not cfg.include_hidden and ord(item[2]) == 46:
+                        continue
+                    name := item.substring(2, item.len())
+                    mut full_path := ""
+                    if not need_path_for_filter:
+                        if should_skip_entry(name, "", is_dir, cfg, active_rules):
+                            continue
+                        full_path = prefix + name
+                    else:
+                        full_path = prefix + name
+                        if should_skip_entry(name, full_path, is_dir, cfg, active_rules):
+                            continue
+                    if is_dir:
+                        if depth < MAX_WALK_DEPTH:
+                            seed_dirs.push(full_path)
+                            seed_depths.push(depth + 1)
+                            seed_rules.push(clone_rules(active_rules))
+                    else:
+                        local_files.push(full_path)
+                mut off := 0
+                while off < local_files.len():
+                    mut end := off + FILE_BATCH_SIZE
+                    if end > local_files.len():
+                        end = local_files.len()
+                    mut batch: List[String] := []
+                    for k in off..end:
+                        batch.push(local_files[k])
+                    pending.fetch_add(1)
+                    if not djobs.try_send(WorkItem.FileBatch(batch)):
+                        pending.fetch_sub(1)
+                        mut fallback_batch: List[String] := []
+                        for k in off..end:
+                            fallback_batch.push(local_files[k])
+                        total_matches += search_file_batch_into(fallback_batch, plan, cfg, true, out, out_mu, fm_inline)
+                    else:
+                        queued_batches += 1
+                    off = end
+            for si in head..seed_dirs.len():
                 pending.fetch_add(1)
-                mut init_rules: List[IgnoreRule] := []
-                if not djobs.try_send(WorkItem.Dir(dp, 0, init_rules)):
+                if not djobs.try_send(WorkItem.Dir(seed_dirs[si], seed_depths[si], clone_rules(seed_rules[si]))):
                     pending.fetch_sub(1)
-                    mut fallback_rules: List[IgnoreRule] := []
-                    total_matches += walk_and_search(dp, 0, fallback_rules, plan, cfg, out, out_mu, fm_inline)
+                    total_matches += walk_and_search(seed_dirs[si], seed_depths[si], seed_rules[si], plan, cfg, out, out_mu, fm_inline)
             total_files += fm_inline[0]
             if pending.load() > 0:
                 mut dhandles: List[Task[GrepResult]] := []

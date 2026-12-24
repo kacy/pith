@@ -1,0 +1,164 @@
+# small counted loops poll the preemption doorbell once per 512 passes and test
+# their bound at the bottom, and `while a and b` tests both conditions with one
+# branch. none of that may show: these pin the pass counts around a batch
+# boundary, the bounds near the end of Int, what a loop leaves behind in its
+# variables, and the order things happen in when a pass traps or leaves early.
+import std.math as math
+
+fn count_to(n: Int) -> Int:
+    mut i := 0
+    mut sum := 0
+    while i < n:
+        sum = sum + i
+        i = i + 1
+    return sum * 10 + (i - n)
+
+fn count_from(start: Int, n: Int) -> Int:
+    mut i := start
+    mut passes := 0
+    while i < n:
+        passes = passes + 1
+        i = i + 1
+    return passes
+
+# the counter is read after the loop, and it bounds the next one
+fn chained(n: Int) -> String:
+    mut i := 0
+    while i < n:
+        i = i + 1
+    mut j := 0
+    mut twice := 0
+    while j < i:
+        twice = twice + 2
+        j = j + 1
+    mut k := j
+    while k < twice:
+        k = k + 1
+    return "{i} {j} {k} {twice}"
+
+fn find(xs: List[Int], want: Int) -> Int:
+    mut i := 0
+    while i < xs.len():
+        if xs[i] == want:
+            break
+        i = i + 1
+    return i
+
+fn skip_odd(n: Int) -> Int:
+    mut sum := 0
+    for i in 0..n:
+        if i % 2 == 1:
+            continue
+        sum = sum + i
+    return sum
+
+fn nested(rows: Int, cols: Int) -> Int:
+    mut total := 0
+    for r in 0..rows:
+        for c in 0..cols:
+            total = total + bit_and(r * c, 7)
+    return total
+
+# two cursors, one branch on both conditions
+fn common(a: List[Int], b: List[Int]) -> Int:
+    mut i := 0
+    mut j := 0
+    mut hits := 0
+    while i < a.len() and j < b.len():
+        if a[i] == b[j]:
+            hits = hits + 1
+            i = i + 1
+            j = j + 1
+        elif a[i] < b[j]:
+            i = i + 1
+        else:
+            j = j + 1
+    return hits * 1000000 + i * 1000 + j
+
+# the second condition reads past the list unless the first one is asked first
+fn guarded(xs: List[Int]) -> Int:
+    mut i := 0
+    while i < xs.len() and xs[i] > 0:
+        i = i + 1
+    return i
+
+fn three(a: Int, b: Int, c: Int) -> Int:
+    mut i := 0
+    while i < a and i < b and i < c:
+        i = i + 1
+    return i
+
+# floats that live across a loop, a branch and a list access
+fn float_mix(xs: List[Float], n: Int) -> Float:
+    mut lo := 1.0e300
+    mut hi := -1.0e300
+    mut acc := 0.0
+    mut i := 0
+    while i < n:
+        v := xs[i]
+        if v < lo:
+            lo = v
+        if v > hi:
+            hi = v
+        acc = acc * 0.5 + v
+        xs[i] = acc
+        i = i + 1
+    return acc + (hi - lo) * 1000.0
+
+# the same words read as a list and handed around as a parameter
+fn sums(rows: List[List[Int]], weights: List[Int]) -> Int:
+    mut total := 0
+    mut r := 0
+    while r < rows.len():
+        row := rows[r]
+        mut c := 0
+        while c < row.len():
+            total = total + row[c] * weights[c]
+            c = c + 1
+        r = r + 1
+    return total
+
+fn never_reads(xs: List[Int], n: Int) -> Int:
+    mut i := 0
+    mut total := 0
+    while i < n:
+        total = total + xs[i]
+        i = i + 1
+    return total
+
+fn main():
+    for n in [-3, 0, 1, 2, 511, 512, 513, 1023, 1024, 1025, 5000]:
+        print("{n}: {count_to(n)} {skip_odd(n)} {chained(n)}")
+
+    top := 9223372036854775807
+    print("{count_from(top - 3, top)} {count_from(top - 700, top)} {count_from(top, top)}")
+    bottom := -9223372036854775807
+    print("{count_from(bottom, bottom + 600)} {count_from(5, bottom)}")
+
+    mut xs: List[Int] := []
+    for i in 0..1500:
+        xs.push(i * 3)
+    for want in [0, 3 * 511, 3 * 512, 3 * 513, 3 * 1499, -1]:
+        print("find {want}: {find(xs, want)}")
+
+    print("{nested(3, 0)} {nested(0, 3)} {nested(7, 513)} {nested(600, 3)}")
+
+    mut ys: List[Int] := []
+    for i in 0..900:
+        ys.push(i * 5)
+    empty: List[Int] := []
+    print("{common(xs, ys)} {common(ys, xs)} {common(xs, empty)} {common(empty, xs)}")
+
+    print("{guarded([1, 2, 3])} {guarded([1, 0, 3])} {guarded(empty)}")
+    print("{three(600, 700, 800)} {three(700, 513, 800)} {three(700, 800, 0)}")
+
+    mut fs: List[Float] := []
+    for i in 0..1030:
+        fs.push((i % 17).to_float() - 8.0)
+    print("{float_mix(fs, 1030)} {fs[0]} {fs[511]} {fs[512]} {fs[1029]}")
+    print("{float_mix(fs, 0)}")
+
+    print("{math.sqrt(2.0)} {math.sqrt(0.0)} {math.sqrt(-4.0)} {math.sqrt(1.0e300)} {math.sqrt(144.0)}")
+
+    print("{sums([[1, 2, 3], [], [4, 5]], [100, 10, 1])} {sums([], empty)}")
+    print("{never_reads(empty, 0)} {never_reads(xs, 1500)}")

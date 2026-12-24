@@ -1,6 +1,6 @@
 //! Inline fast paths for C-string header reads (`string_len`, `byte_at`).
 
-use super::cfg::{join_with_fallback_call, jump_with_i64_arg, sentinel_addr};
+use super::cfg::{block_args, join_with_fallback_call, jump_with_i64_arg, sentinel_addr};
 use crate::ir_consumer::post_passes::loop_hoist;
 use crate::CodeGen;
 use cranelift::codegen::ir::{FuncRef, GlobalValue};
@@ -112,4 +112,58 @@ pub(super) fn inline_cstring_len(
     jump_with_i64_arg(builder, done, len);
 
     join_with_fallback_call(builder, slow, done, fallback, &[s])
+}
+
+/// Inline `s == "literal"`. Two different strings nearly always differ in
+/// their first two bytes, so those are tested here and only a match that is
+/// not the same literal calls `pith_cstring_eq`.
+///
+/// The reads stay inside `s`: every non-null string has a readable byte 0,
+/// its terminator if it is empty, and byte 1 is read only once byte 0 has
+/// matched a non-zero literal byte. A string holding a zero byte is compared
+/// in full by the call, since a zero in the prefix never answers `true`.
+pub(in crate::ir_consumer) fn inline_cstring_eq_literal(
+    builder: &mut FunctionBuilder<'_>,
+    s: Value,
+    literal: Value,
+    prefix: [u8; 2],
+    fallback: FuncRef,
+) -> Value {
+    let done = builder.create_block();
+    builder.append_block_param(done, types::I64);
+    let slow = builder.create_block();
+
+    let zero = builder.ins().iconst(types::I64, 0);
+    let one = builder.ins().iconst(types::I64, 1);
+
+    // null never equals a literal
+    let non_null = builder.create_block();
+    builder
+        .ins()
+        .brif(s, non_null, &[], done, &block_args([zero]));
+    builder.switch_to_block(non_null);
+
+    for (offset, expected) in prefix.into_iter().enumerate() {
+        let byte = builder
+            .ins()
+            .load(types::I8, MemFlags::trusted(), s, offset as i32);
+        let matches = builder
+            .ins()
+            .icmp_imm(IntCC::Equal, byte, i64::from(expected as i8));
+        let next = builder.create_block();
+        builder
+            .ins()
+            .brif(matches, next, &[], done, &block_args([zero]));
+        builder.switch_to_block(next);
+        if expected == 0 {
+            break;
+        }
+    }
+
+    let same = builder.ins().icmp(IntCC::Equal, s, literal);
+    builder
+        .ins()
+        .brif(same, done, &block_args([one]), slow, &[]);
+
+    join_with_fallback_call(builder, slow, done, fallback, &[s, literal])
 }

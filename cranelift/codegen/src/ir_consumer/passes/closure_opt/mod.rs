@@ -83,6 +83,7 @@ pub(in crate::ir_consumer) fn build_closure_opt_ctx(
         name: &'a str,
         callee: InlineClosureCallee,
         has_closure_op: bool,
+        is_pure_leaf: bool,
         called_user_fns: Vec<String>,
     }
     let mut raw_candidates: Vec<RawCandidate<'_>> = Vec::new();
@@ -97,13 +98,14 @@ pub(in crate::ir_consumer) fn build_closure_opt_ctx(
         if is_env_only_lambda(f) {
             env_only_lambdas.insert(f.name.to_string());
         }
-        if let Some((callee, has_closure_op, called_user_fns)) =
+        if let Some((callee, has_closure_op, is_pure_leaf, called_user_fns)) =
             analyze_inline_candidate(f, declared_funcs, global_data, struct_names)
         {
             raw_candidates.push(RawCandidate {
                 name: f.name,
                 callee,
                 has_closure_op,
+                is_pure_leaf,
                 called_user_fns,
             });
         }
@@ -136,7 +138,7 @@ pub(in crate::ir_consumer) fn build_closure_opt_ctx(
     let mut inline_callees: HashMap<String, InlineClosureCallee> = HashMap::new();
     let mut inline_lambdas: HashMap<String, InlineClosureCallee> = HashMap::new();
     for c in raw_candidates {
-        if relevant.contains(c.name) {
+        if relevant.contains(c.name) || c.is_pure_leaf {
             inline_callees.insert(c.name.to_string(), c.callee);
         } else if env_only_lambdas.contains(c.name)
             && c.callee.params.first().map(String::as_str) == Some("__closure")

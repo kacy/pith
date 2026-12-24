@@ -110,6 +110,7 @@ pub struct Regex:
     alt_lits: List[String] = []
     alt_off: Int = 0
     alt_chars: String = ""
+    alt_exact: Bool = false
 
 ## one match: the half-open [start, stop) range and its text.
 pub struct Match:
@@ -761,35 +762,52 @@ struct AltLitPrefilter:
     lits: List[String]
     off: Int
     chars: String
+    exact: Bool
 
 fn is_common_ascii_byte(b: Int) -> Bool:
     return b == 69 or b == 101 or b == 84 or b == 116 or b == 65 or b == 97 or b == 32 or b == 48
 
-# Extract a pure alternation of 2..8 non-empty ASCII literals (`L1|L2|...|Lk`)
+# Extract an alternation of 2..8 ASCII literal prefixes (`L1...|L2...|...|Lk...`)
 # and pick the offset `off` minimizing distinct/common byte score for SIMD scanning.
-fn extract_pure_alt_lits(ops: List[Int], ia: List[Int], ib: List[Int]) -> AltLitPrefilter:
+# Sets `exact = true` only when every branch is a pure literal ending at `OP_MATCH`.
+fn extract_alt_lits(ops: List[Int], ia: List[Int], ib: List[Int]) -> AltLitPrefilter:
     n := ops.len()
     mut pc := 0
     while pc < n and ops[pc] == OP_SAVE:
         pc += 1
     if pc >= n or ops[pc] != OP_SPLIT:
-        return AltLitPrefilter([], 0, "")
+        return AltLitPrefilter([], 0, "", false)
     mut branches: List[Int] := []
-    mut cur := pc
-    while cur < n and ops[cur] == OP_SPLIT:
-        if ia[cur] != cur + 1 or ib[cur] <= ia[cur]:
-            return AltLitPrefilter([], 0, "")
-        branches.push(ia[cur])
-        cur = ib[cur]
-        if branches.len() > 8:
-            return AltLitPrefilter([], 0, "")
-    branches.push(cur)
+    mut work: List[Int] := [pc]
+    mut pure_chain := true
+    while work.len() > 0:
+        mut cur := work[work.len() - 1]
+        work.pop()
+        while cur < n and ops[cur] == OP_SAVE:
+            cur += 1
+        if cur >= n:
+            return AltLitPrefilter([], 0, "", false)
+        if ops[cur] == OP_SPLIT:
+            a := ia[cur]
+            b := ib[cur]
+            if a <= cur or b <= cur:
+                return AltLitPrefilter([], 0, "", false)
+            if a != cur + 1 or b <= a:
+                pure_chain = false
+            # Push right branch first so left branch pops first (preserving alternation order).
+            work.push(b)
+            work.push(a)
+            if branches.len() + work.len() > 8:
+                return AltLitPrefilter([], 0, "", false)
+        else:
+            branches.push(cur)
     if branches.len() < 2 or branches.len() > 8:
-        return AltLitPrefilter([], 0, "")
+        return AltLitPrefilter([], 0, "", false)
 
     mut lits: List[String] := []
     mut min_len := 1000000
     mut join_pc := -1
+    mut all_exact := pure_chain
     for bi in 0..branches.len():
         mut p := branches[bi]
         mut s := ""
@@ -805,27 +823,30 @@ fn extract_pure_alt_lits(ops: List[Int], ia: List[Int], ib: List[Int]) -> AltLit
                 if join_pc < 0:
                     join_pc = target
                 elif join_pc != target:
-                    return AltLitPrefilter([], 0, "")
+                    all_exact = false
                 break
             elif op == OP_MATCH:
                 if join_pc >= 0 and p != join_pc:
-                    return AltLitPrefilter([], 0, "")
+                    all_exact = false
                 join_pc = p
                 break
             else:
-                return AltLitPrefilter([], 0, "")
+                all_exact = false
+                break
         if s.len() < 2:
-            return AltLitPrefilter([], 0, "")
+            return AltLitPrefilter([], 0, "", false)
         if s.len() < min_len:
             min_len = s.len()
         lits.push(s)
-    if join_pc < 0:
-        return AltLitPrefilter([], 0, "")
-    mut tail := join_pc
-    while tail < n and ops[tail] == OP_SAVE:
-        tail += 1
-    if tail >= n or ops[tail] != OP_MATCH:
-        return AltLitPrefilter([], 0, "")
+    if all_exact:
+        if join_pc < 0:
+            all_exact = false
+        else:
+            mut tail := join_pc
+            while tail < n and ops[tail] == OP_SAVE:
+                tail += 1
+            if tail >= n or ops[tail] != OP_MATCH:
+                all_exact = false
 
     mut best_off := -1
     mut best_score := 1000000
@@ -856,8 +877,8 @@ fn extract_pure_alt_lits(ops: List[Int], ia: List[Int], ib: List[Int]) -> AltLit
                 best_chars = ch
         off += 1
     if best_off < 0:
-        return AltLitPrefilter([], 0, "")
-    return AltLitPrefilter(lits, best_off, best_chars)
+        return AltLitPrefilter([], 0, "", false)
+    return AltLitPrefilter(lits, best_off, best_chars, all_exact)
 
 # Pre-multiply next_state by `nc` and pack `(next_state * nc) << 2 | acc[next_state]`
 # so DFA loops eliminate both integer multiplication and separate accept-table loads.
@@ -1650,15 +1671,18 @@ fn finalize_regex(insts: List[Inst], classes: List[ClassDef], ngroups: Int) -> R
         if req_lit == prefix_lit:
             req_lit = ""
 
-    # extract rare-offset prefilter for pure literal alternations (`A|B|C`).
+    # extract rare-offset prefilter for literal alternations (`A|B|C`) and
+    # prefix-literal alternations (`A.*x|B.*y`).
     mut alt_lits: List[String] := []
     mut alt_off := 0
     mut alt_chars := ""
+    mut alt_exact := false
     if prefix_lit.len() == 0 and not bol_anchored and not has_eol and not mid_anchor:
-        ap := extract_pure_alt_lits(ops, ia, ib)
+        ap := extract_alt_lits(ops, ia, ib)
         alt_lits = ap.lits
         alt_off = ap.off
         alt_chars = ap.chars
+        alt_exact = ap.exact
 
     # track whether any instruction in the pattern can consume '\n' (byte 10).
     # OP_ANY ('.') never matches '\n'; only OP_CHAR(10) or a matching OP_CLASS can.
@@ -1772,6 +1796,11 @@ fn finalize_regex(insts: List[Inst], classes: List[ClassDef], ngroups: Int) -> R
 
         has_dfa = dfa_ok
 
+    if not alt_exact and not has_dfa:
+        alt_lits = []
+        alt_off = 0
+        alt_chars = ""
+
     mut has_onepass := false
     mut op_trans: List[Int] := []
     mut op_saves: List[Int] := []
@@ -1832,7 +1861,8 @@ fn finalize_regex(insts: List[Inst], classes: List[ClassDef], ngroups: Int) -> R
         post_anch_init_acc,
         alt_lits,
         alt_off,
-        alt_chars
+        alt_chars,
+        alt_exact
     )
 
 # --- DFA fast paths ------------------------------------------------------
@@ -2050,36 +2080,65 @@ fn dfa_find_span(re: Regex, input: String, start_at: Int) -> Int:
             return -1
         return pack_span(0, stop)
 
-    # rare-offset literal-alternation prefilter (e.g. `ERROR|WARN|CRITICAL` -> offset 1 `"RA"`)
+    # rare-offset literal-alternation prefilter (exact `ERROR|WARN|CRITICAL` or
+    # prefix alternation `ERROR.*timeout|WARN.*reset` with step-budgeted DFA probe).
+    mut dfa_start := start_at
     if re.alt_lits.len() > 0:
         off := re.alt_off
         chars := re.alt_chars
         lits := re.alt_lits
         nlits := lits.len()
         mut pos := start_at + off
-        while pos < n:
-            hit := pith_cstring_index_of_any_from(input, chars, pos)
-            if hit < 0:
+        if re.alt_exact:
+            while pos < n:
+                hit := pith_cstring_index_of_any_from(input, chars, pos)
+                if hit < 0:
+                    return -1
+                cand := hit - off
+                mut li := 0
+                while li < nlits:
+                    lit := lits[li]
+                    if lit_matches_at(input, cand, lit):
+                        stop := cand + lit.len()
+                        regex_scratch.scan_end = stop
+                        return pack_span(cand, stop)
+                    li += 1
+                pos = hit + 1
+            return -1
+        else:
+            mut total_probe_steps := 0
+            mut fallback := false
+            while pos < n:
+                hit := pith_cstring_index_of_any_from(input, chars, pos)
+                if hit < 0:
+                    return -1
+                cand := hit - off
+                mut matched_pref := false
+                mut li := 0
+                while li < nlits:
+                    if lit_matches_at(input, cand, lits[li]):
+                        matched_pref = true
+                        break
+                    li += 1
+                if matched_pref:
+                    stop := dfa_anch_run_budgeted(re, input, cand, 1, 512)
+                    steps := regex_scratch.scan_end
+                    if stop >= 0:
+                        regex_scratch.scan_end = stop
+                        return pack_span(cand, stop)
+                    if stop == -2:
+                        dfa_start = cand
+                        fallback = true
+                        break
+                    total_probe_steps += steps + 1
+                    if total_probe_steps > 256 and total_probe_steps > (cand - start_at + 1) * 4:
+                        dfa_start = cand + 1
+                        fallback = true
+                        break
+                pos = hit + 1
+            if not fallback:
                 return -1
-            cand := hit - off
-            mut li := 0
-            while li < nlits:
-                lit := lits[li]
-                if lit_matches_at(input, cand, lit):
-                    stop := cand + lit.len()
-                    regex_scratch.scan_end = stop
-                    return pack_span(cand, stop)
-                li += 1
-            pos = hit + 1
-        return -1
-
-    # prefix-literal accelerated path: jump straight to prefix, then run a
-    # step-budgeted anchored DFA probe. if a probe stays alive past 512 bytes or
-    # cumulative failed probe steps exceed 4x input advance, fall back to the
-    # single-pass linear unanchored DFA so pathological inputs like `a+b` on
-    # `"a".repeat(N)` stay strictly O(N).
-    mut dfa_start := start_at
-    if re.prefix_bytes.len() > 0:
+    elif re.prefix_bytes.len() > 0:
         plen := re.prefix_bytes.len()
         mut pos := start_at
         mut total_probe_steps := 0

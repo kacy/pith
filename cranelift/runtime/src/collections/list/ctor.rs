@@ -183,9 +183,31 @@ pub(crate) unsafe fn list_from_words(
     let list = list_new_impl(8, type_tag as i32);
     crate::perf_stats!(PERF_LIST_PUSHES += words.len());
     if retain && type_tag != super::ListTypeTag::Primitive {
-        for &w in &words {
-            // SAFETY: Caller guarantees every word in `words` matches `type_tag`.
-            unsafe { super::retain_element(type_tag, w) };
+        match type_tag {
+            super::ListTypeTag::Struct => {
+                let switches = crate::switches::get();
+                for &w in &words {
+                    if w != 0 {
+                        // SAFETY: Caller guarantees every word in `words` is a struct handle.
+                        unsafe { crate::runtime_core::retain_struct_for(w, switches) };
+                    }
+                }
+            }
+            super::ListTypeTag::String => {
+                for &w in &words {
+                    if w != 0 {
+                        crate::perf_count(&crate::PERF_CSTRING_RETAINS_PUSH, 1);
+                        // SAFETY: Caller guarantees every word in `words` is a cstring handle.
+                        unsafe { crate::pith_cstring_retain(w as *const i8) };
+                    }
+                }
+            }
+            _ => {
+                for &w in &words {
+                    // SAFETY: Caller guarantees every word in `words` matches `type_tag`.
+                    unsafe { super::retain_element(type_tag, w) };
+                }
+            }
         }
     }
     // SAFETY: `list` was freshly allocated above and is exclusively owned.

@@ -16,18 +16,9 @@ use crate::runtime_core::optional_tuple;
 
 /// The byte length of a cstring: read from the 16-byte header when it has one,
 /// counted to the NUL otherwise.
-#[no_mangle]
-pub extern "C" fn pith_cstring_len(cstr: *const i8) -> i64 {
-    if cstr.is_null() {
-        return 0;
-    }
-    // heap cstrings carry their length in the refcount header, which turns
-    // every s.len(), including loops over multi-megabyte strings, into one
-    // read instead of a strlen.
-    // SAFETY: `cstr` is non-null; `cstring_header_len` validates alignment and magic.
-    if let Some(len) = unsafe { crate::cstring_header_len(cstr) } {
-        return len;
-    }
+#[cold]
+#[inline(never)]
+unsafe fn cstr_len_slow(cstr: *const i8) -> i64 {
     // SAFETY: Under quarantine, reports if `cstr` points to a freed heap string.
     unsafe { crate::runtime_core::cstring_check_freed(cstr) };
     let mut len = 0i64;
@@ -39,6 +30,31 @@ pub extern "C" fn pith_cstring_len(cstr: *const i8) -> i64 {
         p = unsafe { p.add(1) };
     }
     len
+}
+
+/// Inline O(1) C-string length for internal runtime callers (`with_cstr_bytes`,
+/// map/set key borrowing): reads the cstring/literal header length inline and
+/// falls back out-of-line to `strlen` only for bare C strings.
+#[inline(always)]
+pub(crate) unsafe fn cstr_len_fast(cstr: *const i8) -> usize {
+    // SAFETY: `cstr` is non-null; `cstring_header_len` validates alignment and magic.
+    if let Some(len) = unsafe { crate::cstring_header_len(cstr) } {
+        return len as usize;
+    }
+    // SAFETY: Caller guarantees `cstr` points to a NUL-terminated C string.
+    unsafe { cstr_len_slow(cstr) as usize }
+}
+
+#[no_mangle]
+pub extern "C" fn pith_cstring_len(cstr: *const i8) -> i64 {
+    if cstr.is_null() {
+        return 0;
+    }
+    // heap cstrings carry their length in the refcount header, which turns
+    // every s.len(), including loops over multi-megabyte strings, into one
+    // read instead of a strlen.
+    // SAFETY: `cstr` is non-null and NUL-terminated per caller contract.
+    unsafe { cstr_len_fast(cstr) as i64 }
 }
 
 /// Report whether a byte offset lands strictly inside a well-formed multi-byte

@@ -15,7 +15,6 @@ use crate::collections::list::{
 };
 use crate::collections::{store_with_barrier, StoreBarrier};
 use crate::runtime_core::optional_from;
-use hashbrown::hash_map::EntryRef;
 
 /// Store `value` under a key given as bytes, with `pith_map_insert_cstr`'s
 /// contract when `takes_caller_count` is false and `pith_map_insert_cstr_owned`'s
@@ -268,13 +267,7 @@ pub(super) unsafe fn get_or_insert_keyed_handle(
             _ => ListTypeTag::Primitive,
         };
         if val_tag == ListTypeTag::Primitive && extra == ListTypeTag::Primitive {
-            return match impl_mut.data.entry_ref(map_key) {
-                EntryRef::Occupied(entry) => entry.get().word().unwrap_or(0),
-                EntryRef::Vacant(entry) => {
-                    entry.insert(MapVal::Word(default));
-                    default
-                }
-            };
+            return impl_mut.data.get_or_insert(map_key, MapVal::Word(default)).0.word().unwrap_or(0);
         }
         if let Some(existing) = get_keyed(impl_mut, map_key) {
             return existing;
@@ -316,6 +309,26 @@ pub(super) fn map_trace_enabled() -> bool {
 fn trace_map_insert(map_key: &KeyRef<'_>, value: i64) {
     if map_trace_env_enabled() {
         eprintln!("map_ins {} -> {:p}", map_key.display(), value as *const i8);
+    }
+}
+
+/// Release a single displaced map value outside `&mut MapImpl`, fast-pathing
+/// the common `Struct` and `String` value kinds without an extra 10-way call.
+#[inline(always)]
+pub(super) unsafe fn release_displaced(tag: ListTypeTag, raw: i64) {
+    match tag {
+        ListTypeTag::Struct => {
+            // SAFETY: Displaced handle was owned by the map as a struct.
+            unsafe { crate::runtime_core::release_struct(raw) };
+        }
+        ListTypeTag::String => {
+            // SAFETY: Displaced handle was owned by the map as a cstring.
+            unsafe { crate::pith_cstring_release(raw as *const i8) };
+        }
+        _ => {
+            // SAFETY: Displaced handle was owned by the map under `tag`.
+            unsafe { release_element(tag, raw) };
+        }
     }
 }
 

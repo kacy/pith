@@ -1,0 +1,77 @@
+# nbody: five-body gravity simulation over float lists. exercises float
+# arithmetic chains, float loop variables and sqrt.
+#
+# usage: nbody <steps>
+
+import std.math as math
+
+fn energy(n: Int, x: List[Float], y: List[Float], z: List[Float], vx: List[Float], vy: List[Float], vz: List[Float], m: List[Float]) -> Float:
+    mut e := 0.0
+    for i in 0..n:
+        e = e + 0.5 * m[i] * (vx[i] * vx[i] + vy[i] * vy[i] + vz[i] * vz[i])
+        for j in (i + 1)..n:
+            dx := x[i] - x[j]
+            dy := y[i] - y[j]
+            dz := z[i] - z[j]
+            e = e - m[i] * m[j] / math.sqrt(dx * dx + dy * dy + dz * dz)
+    return e
+
+fn advance(steps: Int, n: Int, x: List[Float], y: List[Float], z: List[Float], vx: List[Float], vy: List[Float], vz: List[Float], m: List[Float]):
+    dt := 0.01
+    mut s := 0
+    while s < steps:
+        mut i := 0
+        while i < n:
+            xi := x[i]
+            yi := y[i]
+            zi := z[i]
+            mi := m[i]
+            mut ax := vx[i]
+            mut ay := vy[i]
+            mut az := vz[i]
+            mut j := i + 1
+            while j < n:
+                dx := xi - x[j]
+                dy := yi - y[j]
+                dz := zi - z[j]
+                d2 := dx * dx + dy * dy + dz * dz
+                mag := dt / (d2 * math.sqrt(d2))
+                mj := m[j] * mag
+                ax = ax - dx * mj
+                ay = ay - dy * mj
+                az = az - dz * mj
+                mm := mi * mag
+                vx[j] = vx[j] + dx * mm
+                vy[j] = vy[j] + dy * mm
+                vz[j] = vz[j] + dz * mm
+                j = j + 1
+            vx[i] = ax
+            vy[i] = ay
+            vz[i] = az
+            i = i + 1
+        i = 0
+        while i < n:
+            x[i] = x[i] + dt * vx[i]
+            y[i] = y[i] + dt * vy[i]
+            z[i] = z[i] + dt * vz[i]
+            i = i + 1
+        s = s + 1
+
+fn main():
+    argv := args()
+    mut steps := 1000000
+    if argv.len() > 1:
+        p := parse_int(argv[1])
+        if p.is_ok:
+            steps = p.ok
+    x := [0.0, 4.84143144246472090, 8.34336671824457987, 12.8943695621391310, 15.3796971148509165]
+    y := [0.0, 0.0 - 1.16032004402742839, 4.12479856412430479, 0.0 - 15.1111514016986312, 0.0 - 25.9193146099879641]
+    z := [0.0, 0.0 - 0.103622044471123109, 0.0 - 0.403523417114321381, 0.0 - 0.223307578892655734, 0.179258772950371181]
+    vx := [0.0, 0.606326392995832, 0.0 - 1.0107743461787924, 1.0827910064415354, 0.9790907322432898]
+    vy := [0.0, 2.811986844916260, 1.8256623712304119, 0.8687130181696082, 0.594698998647676]
+    vz := [0.0, 0.0 - 0.02521836165988763, 0.008415761376584154, 0.0 - 0.010832637401363636, 0.0 - 0.034755955504078104]
+    m := [39.47841760435743, 0.03769367487038949, 0.011286326131968767, 0.0017237240570597112, 0.0020336868699246304]
+    e0 := energy(5, x, y, z, vx, vy, vz, m)
+    advance(steps, 5, x, y, z, vx, vy, vz, m)
+    e1 := energy(5, x, y, z, vx, vy, vz, m)
+    print("checksum={(e0 * 1000000000.0).to_int()}:{(e1 * 1000000000.0).to_int()}")

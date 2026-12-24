@@ -1,14 +1,12 @@
 //! Set[T]: a reference-counted collection of unique ints, strings or bytes.
 //!
-//! The table is a `hashbrown::HashMap` with unit values, used directly rather
-//! than through `std` so membership tests can probe with a borrowed element
-//! (`ElemRef`) and never build an owned one.
+//! The table is the one string-keyed maps use, with nothing for a value, so
+//! membership tests probe with a borrowed element (`ElemRef`) and never build
+//! an owned one.
 
 pub use crate::collections::key::{KeyFlavor as ElemType, KeyRef as ElemRef, OwnedKey as SetElement};
-use crate::collections::key::{require_flavor, SeededState};
+use crate::collections::key::{require_flavor, KeyTable};
 use crate::handle_registry;
-use hashbrown::hash_map::EntryRef;
-use hashbrown::HashMap;
 
 mod lifecycle;
 mod ops;
@@ -41,11 +39,10 @@ pub struct SetImpl {
     pub(super) rc: std::sync::atomic::AtomicU32,
     /// The actual hash table storing unique elements.
     ///
-    /// A map with unit values rather than a `HashSet` because only the map has
-    /// `entry_ref`: it probes with the caller's own bytes and builds the set's
-    /// copy of the element only when the add misses. `HashSet` is that same
-    /// table with the values fixed at `()`, so this costs nothing per element.
-    pub(super) data: HashMap<SetElement, (), SeededState>,
+    /// The map's table with nothing for a value: it probes with the caller's
+    /// own bytes and builds the set's copy of the element only when the add
+    /// misses.
+    pub(super) data: KeyTable<()>,
     /// Type tag for elements (0=int, 1=string, 2=bytes)
     pub(super) elem_type: ElemType,
 }
@@ -55,7 +52,7 @@ impl SetImpl {
         SetImpl {
             magic: SET_MAGIC,
             rc: std::sync::atomic::AtomicU32::new(1),
-            data: HashMap::default(),
+            data: KeyTable::default(),
             elem_type,
         }
     }
@@ -69,20 +66,17 @@ impl SetImpl {
     /// The probe runs against the caller's own bytes; the set materialises its
     /// own copy of the element only on the vacant arm, so adding an element the
     /// set already holds allocates nothing.
+    #[inline(always)]
     fn insert(&mut self, elem: &ElemRef<'_>) -> bool {
-        match self.data.entry_ref(elem) {
-            EntryRef::Occupied(_) => false,
-            EntryRef::Vacant(entry) => {
-                entry.insert(());
-                true
-            }
-        }
+        !self.data.get_or_insert(elem, ()).1
     }
 
+    #[inline(always)]
     pub(super) fn contains(&self, elem: &ElemRef<'_>) -> bool {
         self.data.contains_key(elem)
     }
 
+    #[inline(always)]
     pub(super) fn remove(&mut self, elem: &ElemRef<'_>) -> bool {
         self.data.remove(elem).is_some()
     }

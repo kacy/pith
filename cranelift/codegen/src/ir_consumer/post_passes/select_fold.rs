@@ -79,6 +79,7 @@ fn is_select_safe_pure(func: &Function, inst: Inst) -> bool {
             | Opcode::Fmul
             | Opcode::Fneg
             | Opcode::Fabs
+            | Opcode::Sqrt
             | Opcode::Fcmp
             | Opcode::Uextend
             | Opcode::Sextend
@@ -497,5 +498,50 @@ mod tests {
 
         assert!(!fold_pure_diamonds(&mut func2));
         verify(&func2);
+    }
+
+    #[test]
+    fn folds_pure_sqrt_diamond_into_select() {
+        let mut func = Function::new();
+        func.signature.params.push(AbiParam::new(types::F64));
+        func.signature.returns.push(AbiParam::new(types::I64));
+
+        let mut ctx = FunctionBuilderContext::new();
+        let mut b = FunctionBuilder::new(&mut func, &mut ctx);
+        let entry = b.create_block();
+        let then_b = b.create_block();
+        let else_b = b.create_block();
+        let merge = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.append_block_param(merge, types::I64);
+
+        b.switch_to_block(entry);
+        let x = b.block_params(entry)[0];
+        let zero_f = b.ins().f64const(0.0);
+        let nonneg = b.ins().fcmp(FloatCC::GreaterThanOrEqual, x, zero_f);
+        b.ins().brif(nonneg, then_b, &[], else_b, &[]);
+
+        b.switch_to_block(then_b);
+        let sq = b.ins().sqrt(x);
+        let sq_bits = b.ins().bitcast(types::I64, MemFlags::new(), sq);
+        b.ins().jump(merge, &[BlockArg::Value(sq_bits)]);
+
+        b.switch_to_block(else_b);
+        let nan_bits = b.ins().iconst(types::I64, 0x7ff8_0000_0000_0000_u64 as i64);
+        b.ins().jump(merge, &[BlockArg::Value(nan_bits)]);
+
+        b.switch_to_block(merge);
+        let res = b.block_params(merge)[0];
+        b.ins().return_(&[res]);
+        b.seal_all_blocks();
+        b.finalize();
+
+        assert!(fold_pure_diamonds(&mut func));
+        verify(&func);
+        assert_eq!(func.layout.blocks().count(), 1);
+        let clif = format!("{}", func.display());
+        assert!(clif.contains("sqrt"), "expected sqrt in:\n{clif}");
+        assert!(clif.contains("select"), "expected select in:\n{clif}");
+        assert!(!clif.contains("brif"), "expected no brif in:\n{clif}");
     }
 }

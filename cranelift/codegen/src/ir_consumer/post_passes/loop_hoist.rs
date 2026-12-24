@@ -15,6 +15,10 @@
 //! running one before its guard is safe. Some runtime calls are known to
 //! leave every list header alone (see `keep_calls`), and a loop may make
 //! those.
+//!
+//! A string is different: it never changes, so its header reads the same for
+//! as long as it lives, whatever is called in between. In a loop that makes
+//! other calls the pass moves string headers only.
 
 use cranelift::codegen::cursor::{Cursor, FuncCursor};
 use cranelift::codegen::dominator_tree::DominatorTree;
@@ -26,7 +30,7 @@ use cranelift::codegen::ir::{
 #[cfg(test)]
 use cranelift::codegen::ir::UserExternalName;
 use cranelift::codegen::loop_analysis::{Loop, LoopAnalysis};
-use pith_runtime::abi::{BYTES_MAGIC_OFFSET, CSTRING_MAGIC_OFFSET};
+use pith_runtime::abi::{BYTES_MAGIC_OFFSET, CSTRING_MAGIC_OFFSET, CSTRING_STATIC_MAGIC, LIST_MAGIC};
 use std::collections::{HashMap, HashSet};
 
 /// The flags the codegen puts on a list or bytes header read, and the mark
@@ -84,6 +88,13 @@ impl HoistCallSets<'_> {
                 .extra_keep_calls
                 .is_some_and(|extra| extra.contains(&idx))
     }
+
+    /// Whether `idx` releases a handle of any kind.
+    pub(crate) fn is_release(&self, idx: u32) -> bool {
+        [self.release_list, self.release_bytes, self.release_cstring, self.release_other]
+            .iter()
+            .any(|set| set.contains(&idx))
+    }
 }
 
 /// Hoist the list header reads in `func`'s loops that call nothing outside
@@ -103,6 +114,13 @@ pub(crate) fn hoist_list_headers(func: &mut Function, keep_calls: &[u32]) {
 /// dominating `HEADER_FLAGS` loads across header-preserving regions.
 pub(crate) fn hoist_list_headers_with_calls(func: &mut Function, calls: &HoistCallSets<'_>) {
     func.dfg.resolve_all_aliases();
+    let reads_a_header = func
+        .layout
+        .blocks()
+        .any(|b| func.layout.block_insts(b).any(|inst| is_header_read(func, inst)));
+    if !reads_a_header {
+        return;
+    }
     let cfg = ControlFlowGraph::with_function(func);
     let domtree = DominatorTree::with_function(func, &cfg);
     let mut loops = LoopAnalysis::new();
@@ -112,8 +130,10 @@ pub(crate) fn hoist_list_headers_with_calls(func: &mut Function, calls: &HoistCa
         return;
     }
     let trivial_copies = function_trivial_copies(func, &cfg, &domtree, &rpo);
+    // which handles are live matters only where there is a loop to enter
+    let has_loops = loops.loops().next().is_some();
     let (mut proven_out, safe_releases) =
-        compute_proven_live(func, &cfg, &rpo, calls, &trivial_copies);
+        compute_proven_live(func, &cfg, &rpo, calls, &trivial_copies, has_loops);
 
     let body = |lp: Loop| -> Vec<Block> {
         rpo.iter()
@@ -131,12 +151,7 @@ pub(crate) fn hoist_list_headers_with_calls(func: &mut Function, calls: &HoistCa
         let Some(entry) = single_entry(func, &cfg, &loops, lp) else {
             continue;
         };
-        if blocks
-            .iter()
-            .any(|&b| calls_out(func, b, calls, &safe_releases))
-        {
-            continue;
-        }
+        let movable = Movable::in_blocks(func, &blocks, calls, &safe_releases);
         let Some(at) = func.layout.last_inst(entry) else {
             continue;
         };
@@ -159,6 +174,7 @@ pub(crate) fn hoist_list_headers_with_calls(func: &mut Function, calls: &HoistCa
             lp,
             at,
             copies,
+            movable,
         };
 
         // Pass 1: guaranteed entry blocks (before any trap/call/branch). Any
@@ -242,12 +258,7 @@ pub(crate) fn hoist_list_headers_with_calls(func: &mut Function, calls: &HoistCa
                 .copied()
                 .filter(|&b| loops.is_in_loop(b, lp))
                 .collect();
-            if blocks
-                .iter()
-                .any(|&b| calls_out(func, b, calls, &safe_releases))
-            {
-                continue;
-            }
+            let movable = Movable::in_blocks(func, &blocks, calls, &safe_releases);
             let Some(entry) = single_entry(func, &cfg, &loops, lp) else {
                 continue;
             };
@@ -262,6 +273,7 @@ pub(crate) fn hoist_list_headers_with_calls(func: &mut Function, calls: &HoistCa
                 &blocks,
                 &trivial_copies,
                 &proven_at_entry,
+                movable,
             ) {
                 did_one = true;
                 break;
@@ -289,6 +301,10 @@ pub(crate) fn hoist_list_headers_with_calls(func: &mut Function, calls: &HoistCa
         &safe_releases,
         &trivial_copies,
     );
+
+    // No more headers move, so a check that is still in place, and that no
+    // other access shares, need not be written for moving.
+    super::handle_checks::branch_on_handles(func, &cfg, &domtree);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -861,16 +877,223 @@ pub(super) fn function_trivial_copies(
         .collect()
 }
 
+/// The function's own parameters that its body reads as a list, as entries of
+/// the proven-live set.
+///
+/// A parameter has one static type for the whole call. A `T?` is null or the
+/// address of a shell of its own and a `T!` is a box (docs/ir-contract.md), so
+/// a body that probes the parameter *itself* for the list magic declared it
+/// `List[_]`, and the caller passed a live list. Reading its header is then
+/// safe from the first instruction on, before any branch that leads to a use.
+/// That says nothing about a word loaded from an enum or a `T!`, which may be
+/// a list on one path only; those still have to be proven by a dominating read.
+/// The fact is only the starting point: a release that might free the list
+/// clears it like any other.
+fn params_read_as_lists(
+    func: &Function,
+    rpo: &[Block],
+    copies: &HashMap<Value, Value>,
+) -> HashSet<(Value, i32)> {
+    let Some(&entry) = rpo.first() else {
+        return HashSet::new();
+    };
+    let params = func.dfg.block_params(entry);
+    let mut found = HashSet::new();
+    for &b in rpo {
+        for inst in func.layout.block_insts(b) {
+            if let Some(HeaderAccess::Field {
+                handle,
+                magic_off: 0,
+                expected_magic,
+                ..
+            }) = classify_header_load(func, inst, copies)
+            {
+                if expected_magic == LIST_MAGIC as i64 && params.contains(&handle) {
+                    found.insert((handle, 0));
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Values this function certainly holds a count on, at the points where that
+/// matters: just after each call that may release something.
+///
+/// A release gives up a count the function holds. So when every path from a
+/// point reaches a release of `v` with no retain of `v` on the way, the count
+/// that release gives up is already held at that point, and no call made in
+/// between can free `v`: what a callee may drop is a count of its own. This
+/// needs no knowledge of what the calls do, only that counts balance, which is
+/// what the count checker verifies (docs/ir-contract.md, "Count marks").
+///
+/// A path that ends in a trap reads nothing afterwards and constrains nothing.
+/// A path that never leaves a loop proves nothing either, so `v` must also
+/// have a release that can be reached.
+struct HeldCounts {
+    /// One bit per value that some release in the function names.
+    index: HashMap<Value, usize>,
+    /// For each call that may release something, the values held after it.
+    after: HashMap<Inst, Vec<bool>>,
+}
+
+impl HeldCounts {
+    fn compute(
+        func: &Function,
+        rpo: &[Block],
+        calls: &HoistCallSets<'_>,
+        trivial_copies: &HashMap<Value, Value>,
+    ) -> Self {
+        let canon = |v: Value| resolve_copy(func, trivial_copies, v);
+        // a block's calls in order: what each does to a count, or None for one
+        // that may release something of anyone's
+        #[derive(Clone, Copy)]
+        enum Step {
+            Retain(Value),
+            Release(Inst, Value),
+            Unknown(Inst),
+        }
+        let mut index: HashMap<Value, usize> = HashMap::new();
+        let mut steps: HashMap<Block, Vec<Step>> = HashMap::new();
+        for &b in rpo {
+            let mut here = Vec::new();
+            for inst in func.layout.block_insts(b) {
+                if !func.dfg.insts[inst].opcode().is_call() {
+                    continue;
+                }
+                let step = match (call_user_index(func, inst), call_arg0(func, inst)) {
+                    (Some(idx), Some(arg)) if retain_kind(calls, idx).is_some() => {
+                        Step::Retain(canon(arg))
+                    }
+                    (Some(idx), Some(arg)) if release_kind(calls, idx).is_some() => {
+                        let arg = canon(arg);
+                        let next = index.len();
+                        index.entry(arg).or_insert(next);
+                        Step::Release(inst, arg)
+                    }
+                    (Some(idx), _)
+                        if calls.is_keep_call(idx)
+                            || calls.preserve_live.contains(&idx)
+                            || alloc_kind(calls, idx).is_some() =>
+                    {
+                        continue;
+                    }
+                    _ => Step::Unknown(inst),
+                };
+                here.push(step);
+            }
+            steps.insert(b, here);
+        }
+        let mut after: HashMap<Inst, Vec<bool>> = HashMap::new();
+        if index.is_empty() {
+            return HeldCounts { index, after };
+        }
+
+        // `certain` starts full and shrinks, `possible` starts empty and grows
+        let n = index.len();
+        let ends_in_trap = |b: Block| {
+            func.layout
+                .last_inst(b)
+                .is_some_and(|i| func.dfg.insts[i].opcode() == Opcode::Trap)
+        };
+        // `brif v, ..` guards most releases of `v`: on the other side it is null,
+        // and there is no count to hold
+        let null_on_else = |b: Block| -> Option<usize> {
+            let InstructionData::Brif { arg, .. } = func.dfg.insts[func.layout.last_inst(b)?] else {
+                return None;
+            };
+            index.get(&canon(arg)).copied()
+        };
+        let mut certain_in: HashMap<Block, Vec<bool>> =
+            rpo.iter().map(|&b| (b, vec![true; n])).collect();
+        let mut possible_in: HashMap<Block, Vec<bool>> =
+            rpo.iter().map(|&b| (b, vec![false; n])).collect();
+        let at_exit = |b: Block,
+                       certain_in: &HashMap<Block, Vec<bool>>,
+                       possible_in: &HashMap<Block, Vec<bool>>| {
+            let mut certain = vec![true; n];
+            let mut possible = vec![false; n];
+            let mut leaves = false;
+            let null = null_on_else(b);
+            for (arm, succ) in func.block_successors(b).enumerate() {
+                leaves = true;
+                for i in 0..n {
+                    certain[i] &= certain_in[&succ][i] || (arm == 1 && null == Some(i));
+                    possible[i] |= possible_in[&succ][i];
+                }
+            }
+            if !leaves && !ends_in_trap(b) {
+                certain = vec![false; n];
+            }
+            (certain, possible)
+        };
+        let mut record = false;
+        loop {
+            let mut changed = false;
+            for &b in rpo.iter().rev() {
+                let (mut certain, mut possible) = at_exit(b, &certain_in, &possible_in);
+                for step in steps[&b].iter().rev() {
+                    match *step {
+                        Step::Unknown(inst) | Step::Release(inst, _) if record => {
+                            let both = certain
+                                .iter()
+                                .zip(&possible)
+                                .map(|(&c, &p)| c && p)
+                                .collect();
+                            after.insert(inst, both);
+                        }
+                        _ => {}
+                    }
+                    match *step {
+                        Step::Release(_, v) => {
+                            let i = index[&v];
+                            certain[i] = true;
+                            possible[i] = true;
+                        }
+                        Step::Retain(v) => {
+                            if let Some(&i) = index.get(&v) {
+                                certain[i] = false;
+                                possible[i] = false;
+                            }
+                        }
+                        Step::Unknown(_) => {}
+                    }
+                }
+                if certain_in[&b] != certain || possible_in[&b] != possible {
+                    certain_in.insert(b, certain);
+                    possible_in.insert(b, possible);
+                    changed = true;
+                }
+            }
+            if record {
+                return HeldCounts { index, after };
+            }
+            // settled: one more pass writes the answers down
+            record = !changed;
+        }
+    }
+
+    fn is_held_after(&self, inst: Inst, v: Value) -> bool {
+        match (self.index.get(&v), self.after.get(&inst)) {
+            (Some(&i), Some(after)) => after[i],
+            _ => false,
+        }
+    }
+}
+
 /// Forward intersectional must-analysis of `(handle, magic_offset)` pairs
 /// guaranteed dereferenceable at the exit of each block, together with the set
 /// of release calls proven (after fixed-point convergence) to be no-ops or
-/// strictly non-freeing (`delta >= 1`).
+/// strictly non-freeing (`delta >= 1`). Without `wants_live` the first answer
+/// misses handles that only the function's own count keeps alive across a call,
+/// which takes the most working out; the second answer never needs them.
 fn compute_proven_live(
     func: &Function,
     cfg: &ControlFlowGraph,
     rpo: &[Block],
     calls: &HoistCallSets<'_>,
     trivial_copies: &HashMap<Value, Value>,
+    wants_live: bool,
 ) -> (HashMap<Block, HashSet<(Value, i32)>>, HashSet<Inst>) {
     let Some(&entry_block) = rpo.first() else {
         return (HashMap::new(), HashSet::new());
@@ -1026,12 +1249,26 @@ fn compute_proven_live(
         indices
     };
 
+    let list_params = params_read_as_lists(func, rpo, trivial_copies);
+    let held = if wants_live {
+        HeldCounts::compute(func, rpo, calls, trivial_copies)
+    } else {
+        HeldCounts {
+            index: HashMap::new(),
+            after: HashMap::new(),
+        }
+    };
+    // what stays live across a call that may release something
+    let forget = |live: &mut HashSet<(Value, i32)>, inst: Inst| {
+        live.retain(|&(v, _)| held.is_held_after(inst, v));
+    };
+
     let merge_entry = |b: Block,
                        out_live: &HashMap<Block, HashSet<(Value, i32)>>,
                        out_owned: &HashMap<Block, HashMap<Value, OwnedState>>|
      -> (HashSet<(Value, i32)>, HashMap<Value, OwnedState>) {
         if b == entry_block {
-            return (HashSet::new(), HashMap::new());
+            return (list_params.clone(), HashMap::new());
         }
         let formals = func.dfg.block_params(b);
         let order = formal_order(b);
@@ -1182,7 +1419,7 @@ fn compute_proven_live(
                 continue;
             }
             let Some(idx) = call_user_index(func, inst) else {
-                live.clear();
+                forget(live, inst);
                 owned.retain(|_, st| *st == OwnedState::Zero);
                 continue;
             };
@@ -1278,14 +1515,14 @@ fn compute_proven_live(
                     // and hold no child handles or destructors, so freeing one
                     // cannot free or mutate handles of other kinds.
                     let drop_off = kind.magic_offset();
-                    live.retain(|&(_, off)| off != drop_off);
+                    live.retain(|&(v, off)| off != drop_off || held.is_held_after(inst, v));
                     owned.retain(|_, st| match *st {
                         OwnedState::Zero => true,
                         OwnedState::Owned { kind: k, .. }
                         | OwnedState::ZeroOrOwned { kind: k, .. } => k != kind,
                     });
                 } else {
-                    live.clear();
+                    forget(live, inst);
                     owned.retain(|_, st| *st == OwnedState::Zero);
                 }
                 continue;
@@ -1301,28 +1538,30 @@ fn compute_proven_live(
                         continue;
                     }
                 }
-                live.clear();
+                forget(live, inst);
                 owned.retain(|_, st| *st == OwnedState::Zero);
                 continue;
             }
-            live.clear();
+            forget(live, inst);
             owned.retain(|_, st| *st == OwnedState::Zero);
         }
     };
 
-    loop {
-        let mut changed = false;
+    // In this order a block without a loop around it is settled in one visit,
+    // so only the blocks after a change are visited again.
+    let mut stale: HashSet<Block> = rpo.iter().copied().collect();
+    while !stale.is_empty() {
         for &b in rpo {
+            if !stale.remove(&b) {
+                continue;
+            }
             let (mut live, mut owned) = merge_entry(b, &out_live, &out_owned);
             step_block(b, &mut live, &mut owned, None);
             if out_live.get(&b) != Some(&live) || out_owned.get(&b) != Some(&owned) {
                 out_live.insert(b, live);
                 out_owned.insert(b, owned);
-                changed = true;
+                stale.extend(cfg.succ_iter(b).filter(|s| reachable.contains(s)));
             }
-        }
-        if !changed {
-            break;
         }
     }
 
@@ -1330,6 +1569,9 @@ fn compute_proven_live(
     // intermediate loop states can never misclassify a freeing release.
     let mut safe_releases: HashSet<Inst> = HashSet::new();
     for &b in rpo {
+        if !releases_something(func, b, calls) {
+            continue;
+        }
         let (mut live, mut owned) = merge_entry(b, &out_live, &out_owned);
         step_block(b, &mut live, &mut owned, Some(&mut safe_releases));
     }
@@ -1348,7 +1590,28 @@ pub(crate) fn compute_safe_releases(func: &Function, calls: &HoistCallSets<'_>) 
         return HashSet::new();
     }
     let trivial_copies = function_trivial_copies(func, &cfg, &domtree, &rpo);
-    compute_proven_live(func, &cfg, &rpo, calls, &trivial_copies).1
+    safe_releases_in(func, &cfg, &rpo, calls, &trivial_copies)
+}
+
+/// `compute_safe_releases`, for a pass that has the rest worked out already.
+pub(super) fn safe_releases_in(
+    func: &Function,
+    cfg: &ControlFlowGraph,
+    rpo: &[Block],
+    calls: &HoistCallSets<'_>,
+    trivial_copies: &HashMap<Value, Value>,
+) -> HashSet<Inst> {
+    if !rpo.iter().any(|&b| releases_something(func, b, calls)) {
+        return HashSet::new();
+    }
+    compute_proven_live(func, cfg, rpo, calls, trivial_copies, false).1
+}
+
+/// Whether `block` calls a release, of any kind.
+pub(super) fn releases_something(func: &Function, block: Block, calls: &HoistCallSets<'_>) -> bool {
+    func.layout
+        .block_insts(block)
+        .any(|inst| call_user_index(func, inst).is_some_and(|idx| calls.is_release(idx)))
 }
 
 /// Path-sound cross-block CSE for identical `HEADER_FLAGS` loads across
@@ -1549,8 +1812,9 @@ fn can_hoist_to_preheader(
     copies: &HashMap<Value, Value>,
     inst: Inst,
     depth: usize,
+    movable: Movable,
 ) -> bool {
-    if depth > 32 {
+    if depth > 32 || !movable.allows(func, copies, inst) {
         return false;
     }
     for raw in func.dfg.inst_values(inst) {
@@ -1570,7 +1834,7 @@ fn can_hoist_to_preheader(
         }
         match def_inst {
             Some(i) if is_pure(func, i) || is_header_read(func, i) => {
-                if !can_hoist_to_preheader(func, loops, lp, copies, i, depth + 1) {
+                if !can_hoist_to_preheader(func, loops, lp, copies, i, depth + 1, movable) {
                     return false;
                 }
             }
@@ -1595,6 +1859,7 @@ fn try_guarded_preheader(
     blocks: &[Block],
     trivial_copies: &HashMap<Value, Value>,
     proven_at_entry: &HashSet<(Value, i32)>,
+    movable: Movable,
 ) -> bool {
     let header = loops.loop_header(lp);
     let Some(entry_term) = func.layout.last_inst(entry) else {
@@ -1685,7 +1950,7 @@ fn try_guarded_preheader(
     'scan: for &b in &guaranteed_body {
         for inst in func.layout.block_insts(b) {
             if is_header_read(func, inst) {
-                if can_hoist_to_preheader(func, loops, lp, &copies, inst, 0) {
+                if can_hoist_to_preheader(func, loops, lp, &copies, inst, 0, movable) {
                     found_candidate = true;
                     break 'scan;
                 }
@@ -1847,6 +2112,7 @@ fn try_guarded_preheader(
         lp,
         at: at_guarded,
         copies,
+        movable,
     };
     'body_blocks: for block in guaranteed_body {
         let insts: Vec<Inst> = hoist.func.layout.block_insts(block).collect();
@@ -2028,7 +2294,7 @@ pub(super) fn calls_out(
 }
 
 /// Whether `inst` is a list or bytes header read the codegen marked for this pass.
-fn is_header_read(func: &Function, inst: Inst) -> bool {
+pub(super) fn is_header_read(func: &Function, inst: Inst) -> bool {
     matches!(
         func.dfg.insts[inst],
         InstructionData::Load { opcode: Opcode::Load, flags, .. } if flags == HEADER_FLAGS
@@ -2049,6 +2315,47 @@ pub(super) fn is_pure(func: &Function, inst: Inst) -> bool {
         && func.dfg.inst_results(inst).len() == 1
 }
 
+/// Which header reads of a loop read the same on every pass.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Movable {
+    /// The loop calls nothing that could change a header.
+    Any,
+    /// It might push to a list, so only a string's can be relied on. Every
+    /// read the program makes is of a live string, so the first one and the
+    /// ones after it agree.
+    Strings,
+}
+
+impl Movable {
+    fn in_blocks(
+        func: &Function,
+        blocks: &[Block],
+        calls: &HoistCallSets<'_>,
+        safe_releases: &HashSet<Inst>,
+    ) -> Self {
+        if blocks.iter().any(|&b| calls_out(func, b, calls, safe_releases)) {
+            Movable::Strings
+        } else {
+            Movable::Any
+        }
+    }
+
+    /// Whether `inst`, if it reads a header, reads one of these.
+    fn allows(self, func: &Function, copies: &HashMap<Value, Value>, inst: Inst) -> bool {
+        self == Movable::Any
+            || !is_header_read(func, inst)
+            || matches!(
+                classify_header_load(func, inst, copies),
+                Some(HeaderAccess::Magic { offset: CSTRING_MAGIC_OFFSET, .. })
+            )
+            || matches!(
+                classify_header_load(func, inst, copies),
+                Some(HeaderAccess::Field { magic_off: CSTRING_MAGIC_OFFSET, expected_magic, .. })
+                    if expected_magic == i64::from(CSTRING_STATIC_MAGIC)
+            )
+    }
+}
+
 struct Hoist<'a> {
     func: &'a mut Function,
     loops: &'a LoopAnalysis,
@@ -2057,6 +2364,7 @@ struct Hoist<'a> {
     at: Inst,
     /// The loop's parameters that only ever hold one value, and that value.
     copies: HashMap<Value, Value>,
+    movable: Movable,
 }
 
 impl Hoist<'_> {
@@ -2068,6 +2376,9 @@ impl Hoist<'_> {
         proven: &HashSet<(Value, i32)>,
         allow_unproven_header: bool,
     ) -> bool {
+        if !self.movable.allows(self.func, &self.copies, inst) {
+            return false;
+        }
         let args: Vec<Value> = self
             .func
             .dfg
@@ -2941,14 +3252,18 @@ endfunc
 
     #[test]
     fn guarded_preheader_hoists_top_tested_loop_and_respects_body_traps() {
-        // Top-tested `while i < n:` over an unproven param `xs` (not read before loop):
+        // Top-tested `while i < n:` over an unproven `xs`, a word read out of a box that
+        // may hold a list on one path only (and not read as one before the loop):
         // Pass 3 creates a guarded preheader reached ONLY when `i < n`, hoisting `xs`'s
         // header loads out of the loop body without speculating into `entry`, and
         // preserves escaped header phi `i` returned at exit.
         let hoistable_ir = "\
 func guarded_top_tested 2 int
-param xs word
+param box word
 param n word
+load 20 box
+field 21 20 8 int payload
+store xs 21
 iconst 1 0
 store i 1
 store acc 1
@@ -3005,9 +3320,12 @@ endfunc
         // BEFORE reading `xs[idx]`. Must NOT hoist `xs` past the trapping `addc`.
         let trap_before_load_ir = "\
 func guarded_blocked_by_trap 3 int
-param xs word
+param box word
 param base word
 param n word
+load 20 box
+field 21 20 8 int payload
+store xs 21
 iconst 1 0
 store i 1
 store acc 1
@@ -3041,6 +3359,57 @@ endfunc
             "guarded preheader must not hoist unproven load past trapping addc in loop body:\n{}",
             func_trapped.display()
         );
+    }
+
+
+    #[test]
+    fn a_list_parameter_is_read_once_even_behind_a_trap() {
+        // `total = total + xs[base + i]` with a checked add in front of the read.
+        // `xs` is a parameter the body reads as a list, so it is one from the
+        // first instruction on, and its header can move past the trap.
+        let ir = "\
+func list_param 3 int
+param xs word
+param base word
+param n word
+iconst 1 0
+store i 1
+store acc 1
+label L0
+load 2 i
+load 3 n
+lt 4 2 3
+brif 4 L1 L2
+label L1
+load 5 base
+load 6 i
+addc 7 5 6
+load 8 xs
+call 9 pith_list_get_value_strict int 2 8 7
+load 10 acc
+add 11 10 9
+store acc 11
+load 12 i
+iconst 13 1
+add 14 12 13
+store i 14
+jmp L0
+label L2
+load 15 acc
+ret 15
+endfunc
+";
+        let func = lower_and_hoist_with_full_sets(ir);
+        assert_eq!(count_in_loop_header_loads(&func), 0, "{}", func.display());
+
+        // releasing the parameter first may free the list: nothing is known
+        // about it after that
+        let released = ir.replace(
+            "iconst 1 0\n",
+            "load 20 xs\ncall 21 pith_list_release_handle void 1 20\niconst 1 0\n",
+        );
+        let func = lower_and_hoist_with_full_sets(&released);
+        assert!(count_in_loop_header_loads(&func) > 0, "{}", func.display());
     }
 
     #[test]
@@ -3157,6 +3526,143 @@ endfunc
             "unsafe pith_list_release_handle must clear List proven_live facts:\n{}",
             func_blocked.display()
         );
+    }
+
+    #[test]
+    fn a_list_the_function_holds_a_count_on_stays_live_across_unknown_calls() {
+        // `xs` comes out of a box and is retained, as `xs := self.items` is.
+        // The call in between may release anything, but not the count this
+        // function gives up at the end, so the reads behind a branch in the
+        // loop can still use a header read once before it.
+        let held = "\
+func holds_a_count 3 int
+param box word
+param n word
+param cond word
+load 1 box
+field 2 1 8 int items
+call 3 pith_list_retain_handle void 1 2
+store xs 2
+call 4 other void 0
+iconst 5 0
+store i 5
+store acc 5
+label L0
+load 6 i
+load 7 n
+lt 8 6 7
+brif 8 L1 L2
+label L1
+load 9 cond
+brif 9 L3 L4
+label L3
+load 10 xs
+load 11 i
+call 12 pith_list_get_value_strict int 2 10 11
+load 13 acc
+add 14 13 12
+store acc 14
+label L4
+load 15 i
+iconst 16 1
+add 17 15 16
+store i 17
+jmp L0
+label L2
+load 18 xs
+call 19 pith_list_release_handle void 1 18
+load 20 acc
+ret 20
+endfunc
+func other 0 void
+iconst 1 0
+ret 1
+endfunc
+";
+        let func = lower_and_hoist_with_full_sets(held);
+        assert_eq!(count_in_loop_header_loads(&func), 0, "{}", func.display());
+
+        // without the release, the retain may have been for something the
+        // call then released
+        let never_released = held.replace("call 19 pith_list_release_handle void 1 18\n", "");
+        // a release on one way out only
+        let sometimes_released = held.replace(
+            "call 19 pith_list_release_handle void 1 18\n",
+            "load 30 cond\nbrif 30 L5 L6\nlabel L5\ncall 19 pith_list_release_handle void 1 18\nlabel L6\n",
+        );
+        // a retain after the call may be where the released count came from
+        let retained_again = held.replace(
+            "label L2\nload 18 xs\n",
+            "label L2\nload 18 xs\ncall 31 pith_list_retain_handle void 1 18\n",
+        );
+        // the count is given up before the call
+        let released_first = held
+            .replace("call 19 pith_list_release_handle void 1 18\n", "")
+            .replace(
+                "call 4 other void 0\n",
+                "call 19 pith_list_release_handle void 1 2\ncall 4 other void 0\n",
+            );
+        for ir in [never_released, sometimes_released, retained_again, released_first] {
+            assert_ne!(ir, held);
+            let func = lower_and_hoist_with_full_sets(&ir);
+            assert!(count_in_loop_header_loads(&func) > 0, "{ir}\n{}", func.display());
+        }
+    }
+
+    #[test]
+    fn a_string_header_is_read_once_in_a_loop_that_calls_anything() {
+        // a tokenizer's loop: it reads a byte of `text` on every pass and calls
+        // a function that may push to any list
+        let string_ir = "\
+func scan 2 int
+param text word
+param n word
+iconst 1 0
+store i 1
+store acc 1
+label L0
+load 2 i
+load 3 n
+lt 4 2 3
+brif 4 L1 L2
+label L1
+load 5 text
+load 6 i
+call 7 pith_cstring_byte_at_strict int 2 5 6
+call 8 other void 0
+load 9 acc
+add 10 9 7
+store acc 10
+load 11 i
+iconst 12 1
+add 13 11 12
+store i 13
+jmp L0
+label L2
+load 14 acc
+ret 14
+endfunc
+func other 0 void
+iconst 1 0
+ret 1
+endfunc
+";
+        let func = lower_and_hoist_with_full_sets(string_ir);
+        assert_eq!(count_in_loop_header_loads(&func), 0, "{}", func.display());
+
+        // a list can change under the call, so its header is read every time,
+        // and a string read after it stays where it is too
+        let list_ir = string_ir.replace("pith_cstring_byte_at_strict", "pith_list_get_value_strict");
+        let func = lower_and_hoist_with_full_sets(&list_ir);
+        assert!(count_in_loop_header_loads(&func) > 0, "{}", func.display());
+
+        // a string that is another one on each pass has a header of its own
+        let rebound = string_ir.replace(
+            "call 8 other void 0\n",
+            "call 8 other void 0\nload 20 text\ncall 21 pith_concat_cstr string 2 20 20\nstore text 21\n",
+        );
+        let func = lower_and_hoist_with_full_sets(&rebound);
+        assert!(count_in_loop_header_loads(&func) > 0, "{}", func.display());
     }
 
     #[test]

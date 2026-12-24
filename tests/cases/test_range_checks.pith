@@ -1,0 +1,89 @@
+# `x >= lo and x <= hi` with constant bounds compiles to one compare. each form
+# is checked against the same question asked with bounds read from a list, at the
+# values around both ends and at the ends of Int.
+
+fn inside(x: Int, bounds: List[Int]) -> Bool:
+    return x >= bounds[0] and x <= bounds[1]
+
+fn lower(x: Int) -> Bool:
+    return x >= 97 and x <= 122
+
+fn lower_turned(x: Int) -> Bool:
+    return x <= 122 and x >= 97
+
+fn lower_strict(x: Int) -> Bool:
+    return x > 96 and x < 123
+
+fn not_lower(x: Int) -> Bool:
+    return x < 97 or x > 122
+
+fn negatives(x: Int) -> Bool:
+    return x >= -20 and x <= -3
+
+fn across_zero(x: Int) -> Bool:
+    return x >= -5 and x <= 5
+
+fn one_value(x: Int) -> Bool:
+    return x >= 7 and x <= 7
+
+fn never(x: Int) -> Bool:
+    return x >= 8 and x <= 7
+
+fn from_the_bottom(x: Int) -> Bool:
+    return x >= -9223372036854775807 and x <= -9223372036854775800
+
+fn to_the_top(x: Int) -> Bool:
+    return x >= 9223372036854775800 and x <= 9223372036854775807
+
+fn nearly_all(x: Int) -> Bool:
+    return x >= -9223372036854775807 and x <= 9223372036854775806
+
+fn everything_or(x: Int) -> Bool:
+    return x < 10 or x > 5
+
+fn word_bytes(text: String) -> Int:
+    mut n := 0
+    for i in 0..text.len():
+        b := ord(text[i])
+        if (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57):
+            n += 1
+    return n
+
+fn main():
+    top := 9223372036854775807
+    mut values: List[Int] := []
+    for center in [0, 7, 8, 97, 122, -20, -3, -5, 5, 10, 9223372036854775800, -9223372036854775800]:
+        for step in -2..3:
+            values.push(center + step)
+    values.push(top)
+    values.push(top - 1)
+    values.push(-top)
+    values.push(-top - 1)
+
+    mut wrong := 0
+    mut hits: List[Int] := [0, 0, 0, 0, 0, 0, 0]
+    for x in values:
+        if lower(x) != inside(x, [97, 122]) or lower_turned(x) != lower(x) or lower_strict(x) != lower(x):
+            wrong += 1
+        if not_lower(x) == inside(x, [97, 122]):
+            wrong += 1
+        if negatives(x) != inside(x, [-20, -3]):
+            wrong += 1
+        if across_zero(x) != inside(x, [-5, 5]):
+            wrong += 1
+        if one_value(x) != inside(x, [7, 7]) or never(x):
+            wrong += 1
+        if from_the_bottom(x) != inside(x, [-top, -9223372036854775800]):
+            wrong += 1
+        if to_the_top(x) != inside(x, [9223372036854775800, top]):
+            wrong += 1
+        if nearly_all(x) != inside(x, [-top, top - 1]) or not everything_or(x):
+            wrong += 1
+        for hit, i in [lower(x), negatives(x), across_zero(x), one_value(x), from_the_bottom(x), to_the_top(x), nearly_all(x)]:
+            if hit:
+                hits[i] += 1
+    print("values {values.len()} wrong {wrong}")
+    print("hits {hits}")
+    # the bytes just outside each range: / : @ [ ` and an open brace
+    edges := "Az09 /:@[`" + chr(123) + "~ zZ_x"
+    print("word bytes {word_bytes(edges)}")

@@ -317,14 +317,73 @@ fn open_regular_file_nonblocking(path: &str) -> std::io::Result<(std::fs::File, 
     Ok((file, meta.len()))
 }
 
+/// Read up to `target` bytes from `fd` directly into an uninitialized `Vec<u8>`
+/// via `read(2)` (when `offset` is `None`) or `pread(2)` (when `Some`), avoiding
+/// the zero-fill page-fault pass that `Vec::resize(n, 0)` incurs on large files.
+fn read_fd_uninit(
+    fd: std::os::unix::io::RawFd,
+    target: usize,
+    offset: Option<u64>,
+) -> std::io::Result<Vec<u8>> {
+    let mut buf: Vec<u8> = Vec::new();
+    buf.try_reserve_exact(target).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::OutOfMemory, "file read allocation failed")
+    })?;
+    let mut filled = 0usize;
+    while filled < target {
+        // Keep each syscall within Linux/POSIX `MAX_RW_COUNT` and `isize::MAX`.
+        let chunk = (target - filled).min(0x4000_0000);
+        // SAFETY: `buf` has capacity >= `target`, so `buf.as_mut_ptr().add(filled)`
+        // points to `chunk` writable bytes within the allocation. `read`/`pread`
+        // writes at most `chunk` bytes and returns the count written or -1.
+        let n = unsafe {
+            let dst = buf.as_mut_ptr().add(filled) as *mut libc::c_void;
+            match offset {
+                Some(base) => {
+                    let Some(cur_off) = base.checked_add(filled as u64) else {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "file offset overflow",
+                        ));
+                    };
+                    let Ok(off) = libc::off_t::try_from(cur_off) else {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "file offset overflow",
+                        ));
+                    };
+                    libc::pread(fd, dst, chunk, off)
+                }
+                None => libc::read(fd, dst, chunk),
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        filled += (n as usize).min(chunk);
+    }
+    // SAFETY: `0..filled` bytes were initialized by `read`/`pread`, and
+    // `filled <= target <= buf.capacity()`.
+    unsafe { buf.set_len(filled) };
+    Ok(buf)
+}
+
 /// Read a regular file into a `Vec<u8>` up to `max_bytes`, avoiding the extra
 /// EOF `read` syscall that `std::fs::read` performs when `metadata.len()`
-/// already gave the exact size. Non-regular files (FIFOs, sockets, devices) are
-/// opened with `O_NONBLOCK` and rejected via `fstat` so a batch read cannot
-/// hang on a blocking pipe.
+/// already gave the exact size and reading directly into uninitialized capacity
+/// so large reads do not zero-fault every page twice. Non-regular files (FIFOs,
+/// sockets, devices) are opened with `O_NONBLOCK` and rejected via `fstat` so a
+/// batch read cannot hang on a blocking pipe.
 fn read_regular_file_fast(path: &str, max_bytes: usize) -> Option<Vec<u8>> {
-    use std::io::Read;
-    let (mut file, file_len) = open_regular_file_nonblocking(path).ok()?;
+    use std::os::unix::io::AsRawFd;
+    let (file, file_len) = open_regular_file_nonblocking(path).ok()?;
     let size = usize::try_from(file_len).ok()?;
     if size == 0 {
         return Some(Vec::new());
@@ -332,44 +391,18 @@ fn read_regular_file_fast(path: &str, max_bytes: usize) -> Option<Vec<u8>> {
     if size > max_bytes {
         return None;
     }
-    let mut buf = Vec::new();
-    buf.try_reserve_exact(size).ok()?;
-    buf.resize(size, 0);
-    let mut filled = 0usize;
-    while filled < size {
-        match file.read(&mut buf[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
-        }
-    }
-    buf.truncate(filled);
-    Some(buf)
+    read_fd_uninit(file.as_raw_fd(), size, None).ok()
 }
 
 fn read_file_range_at(path: &str, offset: u64, max_len: usize) -> std::io::Result<Vec<u8>> {
-    use std::os::unix::fs::FileExt;
+    use std::os::unix::io::AsRawFd;
     let (file, file_len) = open_regular_file_nonblocking(path)?;
     if offset >= file_len || max_len == 0 {
         return Ok(Vec::new());
     }
     let remaining = usize::try_from(file_len - offset).unwrap_or(max_len);
     let to_read = max_len.min(remaining).min(MAX_RANGE_READ_BYTES);
-    let mut buf = Vec::new();
-    buf.try_reserve_exact(to_read)?;
-    buf.resize(to_read, 0);
-    let mut filled = 0usize;
-    while filled < to_read {
-        match file.read_at(&mut buf[filled..], offset + filled as u64) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    buf.truncate(filled);
-    Ok(buf)
+    read_fd_uninit(file.as_raw_fd(), to_read, Some(offset))
 }
 
 /// Read a whole file as a `Bytes` handle.

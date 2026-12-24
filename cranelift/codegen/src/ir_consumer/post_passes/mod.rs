@@ -5,7 +5,13 @@
 //! (hoisting loop-invariant list header reads out of loops that do not call
 //! list-mutating functions).
 
+pub(crate) mod float_regs;
+pub(crate) mod handle_checks;
 pub(crate) mod loop_bce;
+pub(crate) mod loop_cond;
 pub(crate) mod loop_hoist;
+pub(crate) mod loop_overflow;
+pub(crate) mod loop_poll;
+pub(crate) mod range_check;
 pub(crate) mod select_fold;
 pub(crate) mod stack_slot_elim;

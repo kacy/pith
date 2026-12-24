@@ -99,8 +99,15 @@ pub(crate) fn find_any_byte(haystack: &[u8], set: &[u8]) -> Option<usize> {
         }
     }
     #[cfg(target_arch = "x86_64")]
-    if haystack.len() >= 16 {
-        return find_any_byte_sse2(haystack, set);
+    {
+        if haystack.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 availability was just verified on this CPU, `haystack.len() >= 32`,
+            // and `set.len()` is in `2..=4`.
+            return unsafe { find_any_byte_avx2_impl(haystack, set) };
+        }
+        if haystack.len() >= 16 {
+            return find_any_byte_sse2(haystack, set);
+        }
     }
     // unused slots repeat the first byte, so every set runs the same four
     // tests with no loop over its length.
@@ -148,6 +155,119 @@ pub(crate) fn find_any_byte(haystack: &[u8], set: &[u8]) -> Option<usize> {
     let hit = hits(word) & live;
     if hit != 0 {
         return Some(base + (hit.trailing_zeros() / 8) as usize);
+    }
+    None
+}
+
+/// `find_any_byte` with AVX2 for haystacks of 32 bytes or more and sets of
+/// 2 to 4 bytes: unrolled 64 bytes per step when available, then 32 bytes, and
+/// an overlapping final 32-byte window. Specializes 2/3/4-byte sets to avoid
+/// redundant compares and ORs on the common 2-byte case (e.g. `"`/`\`, `E`/`W`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn find_any_byte_avx2_impl(haystack: &[u8], set: &[u8]) -> Option<usize> {
+    use std::arch::x86_64::{
+        __m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_or_si256,
+        _mm256_set1_epi8,
+    };
+    let ptr = haystack.as_ptr();
+    let len = haystack.len();
+    let last = len - 32;
+    let n0 = _mm256_set1_epi8(set[0] as i8);
+    let n1 = _mm256_set1_epi8(set[1] as i8);
+    if set.len() == 2 {
+        let mut at = 0usize;
+        while at + 32 < last {
+            // SAFETY: `at + 32 < last = len - 32`, so both 32-byte loads stay in `haystack`.
+            let (m0, m1) = unsafe {
+                let b0 = _mm256_loadu_si256(ptr.add(at) as *const __m256i);
+                let b1 = _mm256_loadu_si256(ptr.add(at + 32) as *const __m256i);
+                (
+                    _mm256_or_si256(_mm256_cmpeq_epi8(b0, n0), _mm256_cmpeq_epi8(b0, n1)),
+                    _mm256_or_si256(_mm256_cmpeq_epi8(b1, n0), _mm256_cmpeq_epi8(b1, n1)),
+                )
+            };
+            if _mm256_movemask_epi8(_mm256_or_si256(m0, m1)) != 0 {
+                let h0 = _mm256_movemask_epi8(m0) as u32;
+                if h0 != 0 {
+                    return Some(at + h0.trailing_zeros() as usize);
+                }
+                let h1 = _mm256_movemask_epi8(m1) as u32;
+                return Some(at + 32 + h1.trailing_zeros() as usize);
+            }
+            at += 64;
+        }
+        while at < last {
+            // SAFETY: `at < last = len - 32`.
+            let m = unsafe {
+                let b = _mm256_loadu_si256(ptr.add(at) as *const __m256i);
+                _mm256_or_si256(_mm256_cmpeq_epi8(b, n0), _mm256_cmpeq_epi8(b, n1))
+            };
+            let hit = _mm256_movemask_epi8(m) as u32;
+            if hit != 0 {
+                return Some(at + hit.trailing_zeros() as usize);
+            }
+            at += 32;
+        }
+        // SAFETY: `last = len - 32`.
+        let m = unsafe {
+            let b = _mm256_loadu_si256(ptr.add(last) as *const __m256i);
+            _mm256_or_si256(_mm256_cmpeq_epi8(b, n0), _mm256_cmpeq_epi8(b, n1))
+        };
+        let hit = _mm256_movemask_epi8(m) as u32;
+        return if hit != 0 {
+            Some(last + hit.trailing_zeros() as usize)
+        } else {
+            None
+        };
+    }
+
+    let n2 = _mm256_set1_epi8(set[2] as i8);
+    let n3 = _mm256_set1_epi8(if set.len() >= 4 { set[3] } else { set[2] } as i8);
+    let four = set.len() >= 4;
+    let cmp32 = |block: __m256i| -> __m256i {
+        let a = _mm256_or_si256(_mm256_cmpeq_epi8(block, n0), _mm256_cmpeq_epi8(block, n1));
+        if four {
+            let b = _mm256_or_si256(_mm256_cmpeq_epi8(block, n2), _mm256_cmpeq_epi8(block, n3));
+            _mm256_or_si256(a, b)
+        } else {
+            _mm256_or_si256(a, _mm256_cmpeq_epi8(block, n2))
+        }
+    };
+    let mut at = 0usize;
+    while at + 32 < last {
+        // SAFETY: `at + 32 < last = len - 32`.
+        let (m0, m1) = unsafe {
+            let b0 = _mm256_loadu_si256(ptr.add(at) as *const __m256i);
+            let b1 = _mm256_loadu_si256(ptr.add(at + 32) as *const __m256i);
+            (cmp32(b0), cmp32(b1))
+        };
+        if _mm256_movemask_epi8(_mm256_or_si256(m0, m1)) != 0 {
+            let h0 = _mm256_movemask_epi8(m0) as u32;
+            if h0 != 0 {
+                return Some(at + h0.trailing_zeros() as usize);
+            }
+            let h1 = _mm256_movemask_epi8(m1) as u32;
+            return Some(at + 32 + h1.trailing_zeros() as usize);
+        }
+        at += 64;
+    }
+    while at < last {
+        // SAFETY: `at < last = len - 32`.
+        let hit = _mm256_movemask_epi8(cmp32(unsafe {
+            _mm256_loadu_si256(ptr.add(at) as *const __m256i)
+        })) as u32;
+        if hit != 0 {
+            return Some(at + hit.trailing_zeros() as usize);
+        }
+        at += 32;
+    }
+    // SAFETY: `last = len - 32`.
+    let hit = _mm256_movemask_epi8(cmp32(unsafe {
+        _mm256_loadu_si256(ptr.add(last) as *const __m256i)
+    })) as u32;
+    if hit != 0 {
+        return Some(last + hit.trailing_zeros() as usize);
     }
     None
 }
@@ -472,8 +592,9 @@ mod tests {
         let naive = |h: &[u8], set: &[u8]| h.iter().position(|b| set.contains(b));
         let sets: [&[u8]; 6] = [b"", b",", b",\"", b",\"\n", b"\x00\x01\x80\xff", b",;:|\t\n"];
         let mut state = 0x2545_f491_4f6c_dd1du64;
-        for len in 0..70 {
-            for _ in 0..200 {
+        for len in 0..165 {
+            let trials = if len < 70 { 150 } else { 40 };
+            for _ in 0..trials {
                 let hay: Vec<u8> = (0..len)
                     .map(|_| {
                         state ^= state << 13;
@@ -485,6 +606,10 @@ mod tests {
                     .collect();
                 for set in sets {
                     assert_eq!(find_any_byte(&hay, set), naive(&hay, set), "{hay:?} {set:?}");
+                    #[cfg(target_arch = "x86_64")]
+                    if hay.len() >= 16 && (2..=4).contains(&set.len()) {
+                        assert_eq!(find_any_byte_sse2(&hay, set), naive(&hay, set));
+                    }
                 }
             }
         }

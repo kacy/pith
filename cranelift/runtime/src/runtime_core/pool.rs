@@ -316,7 +316,6 @@ pub(crate) fn list_pool_return(ptr: *mut u8) -> bool {
 // actually handed back to the allocator.
 pub(super) const STRUCT_POOL_MAX_TOTAL: usize = 256; // total bytes incl the 32-byte header
 pub(super) const STRUCT_POOL_BUCKETS: usize = STRUCT_POOL_MAX_TOTAL / 8 + 1;
-pub(super) const STRUCT_POOL_CAP: usize = 8192; // max retained blocks per size bucket
 const STRUCT_BATCH: usize = 64;
 const CENTRAL_STRUCT_MAX_BATCHES: usize = 16;
 
@@ -330,6 +329,7 @@ static CENTRAL_STRUCTS: [CentralBatches; STRUCT_POOL_BUCKETS] =
 /// word at offset 0 untouched), avoiding any Vec-of-Vec indirection or per-push
 /// capacity checks while accommodating recursive tree workloads without spilling.
 pub(super) const STRUCT_POOL_MAX_BYTES: usize = 1024 * 1024;
+const _: () = assert!(STRUCT_POOL_MAX_BYTES / 40 < u16::MAX as usize);
 
 /// Byte offset inside a dead struct block where the intrusive next pointer lives.
 /// Leaves offset 0..4 (`magic == 0`) untouched.
@@ -420,9 +420,7 @@ impl PoolSlot {
 
     #[inline(always)]
     unsafe fn push_struct(&mut self, bucket: usize, base: *mut u8, total: usize) -> bool {
-        if self.struct_bytes + total > STRUCT_POOL_MAX_BYTES
-            || (self.struct_counts[bucket] as usize) >= STRUCT_POOL_CAP
-        {
+        if self.struct_bytes + total > STRUCT_POOL_MAX_BYTES {
             // SAFETY: Preconditions forwarded from caller.
             return unsafe { self.spill_struct_bucket(bucket, base, total) };
         }
@@ -468,9 +466,7 @@ impl PoolSlot {
         guard.push(RawBatch(batch));
         central.len.store(guard.len(), Ordering::Relaxed);
         drop(guard);
-        if self.struct_bytes + total <= STRUCT_POOL_MAX_BYTES
-            && (self.struct_counts[bucket] as usize) < STRUCT_POOL_CAP
-        {
+        if self.struct_bytes + total <= STRUCT_POOL_MAX_BYTES {
             let prev = self.struct_heads[bucket];
             // SAFETY: `base` is an unowned dead struct block (`>= 40` bytes, 8-aligned).
             unsafe { (base.add(INTRUSIVE_NEXT_OFFSET) as *mut *mut u8).write(prev) };

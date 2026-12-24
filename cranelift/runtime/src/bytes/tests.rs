@@ -553,3 +553,65 @@ fn bytes_index_of_ascii_case_from_covers_simd_edges_and_non_ascii() {
         pith_bytes_release(missing);
     }
 }
+
+#[test]
+fn bytes_index_of_any_from_and_count_byte_range_cover_simd_batches_and_edges() {
+    unsafe {
+        let hay = pith_bytes_from_vec(
+            b"0123456789abcdef0123456789abcdef_hello,{world}:[1,2]\nnext\n".to_vec(),
+        );
+        let set2 = pith_bytes_from_vec(b",\n".to_vec());
+        let set6 = pith_bytes_from_vec(b"{}[]:,".to_vec());
+        let empty = pith_bytes_from_vec(Vec::new());
+
+        assert_eq!(pith_bytes_index_of_any_from(hay, set2, 0), 38);
+        assert_eq!(pith_bytes_index_of_any_from(hay, set2, -5), 38);
+        assert_eq!(pith_bytes_index_of_any_from(hay, set2, 39), 49);
+        assert_eq!(pith_bytes_index_of_any_from(hay, set2, 50), 52);
+        assert_eq!(pith_bytes_index_of_any_from(hay, set2, 53), 57);
+        assert_eq!(pith_bytes_index_of_any_from(hay, set2, 58), -1);
+        assert_eq!(pith_bytes_index_of_any_from(hay, set6, 0), 38);
+        assert_eq!(pith_bytes_index_of_any_from(hay, set6, 39), 39);
+        assert_eq!(pith_bytes_index_of_any_from(hay, set6, 40), 45);
+        assert_eq!(pith_bytes_index_of_any_from(hay, empty, 0), -1);
+        assert_eq!(pith_bytes_index_of_any_from(0, set2, 0), -1);
+        assert_eq!(pith_bytes_index_of_any_from(hay, 0, 0), -1);
+
+        // Count byte across batch-flush threshold (> 255 * 64 = 16320 bytes of all matching bytes!)
+        let mut big = vec![b'\n'; 20000];
+        big[0] = b'a';
+        big[16320] = b'b';
+        big[19999] = b'c';
+        let big_h = pith_bytes_from_vec(big.clone());
+        assert_eq!(pith_bytes_count_byte_range(big_h, b'\n' as i64, 0, 20000), 19997);
+        assert_eq!(pith_bytes_count_byte_range(big_h, b'\n' as i64, 1, 16320), 16319);
+        assert_eq!(pith_bytes_count_byte_range(big_h, b'\n' as i64, -10, 99999), 19997);
+        assert_eq!(pith_bytes_count_byte_range(big_h, b'\n' as i64, 100, 50), 0);
+        assert_eq!(pith_bytes_count_byte_range(big_h, -1, 0, 20000), 0);
+        assert_eq!(pith_bytes_count_byte_range(big_h, 256, 0, 20000), 0);
+        assert_eq!(pith_bytes_count_byte_range(0, b'\n' as i64, 0, 10), 0);
+
+        // Verify every length 0..140 and SSE2 parity.
+        let pattern: Vec<u8> = (0..140).map(|i| if i % 3 == 0 { b'\n' } else { b'x' }).collect();
+        for len in 0..=140 {
+            let expected = pattern[..len].iter().filter(|&&b| b == b'\n').count() as i64;
+            let h = pith_bytes_from_slice(&pattern[..len]);
+            assert_eq!(pith_bytes_count_byte_range(h, b'\n' as i64, 0, len as i64), expected);
+            #[cfg(target_arch = "x86_64")]
+            if len >= 16 {
+                assert_eq!(
+                    count_byte_sse2(&pattern[..len], b'\n') as i64,
+                    expected,
+                    "sse2 count len={len}"
+                );
+            }
+            pith_bytes_release(h);
+        }
+
+        pith_bytes_release(big_h);
+        pith_bytes_release(hay);
+        pith_bytes_release(set2);
+        pith_bytes_release(set6);
+        pith_bytes_release(empty);
+    }
+}

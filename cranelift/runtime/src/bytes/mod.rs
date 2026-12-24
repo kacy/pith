@@ -1,11 +1,13 @@
 //! Immutable refcounted `Bytes` and mutable single-owner `ByteBuffer`.
 
 mod buffer;
+mod json_simd;
 mod ops;
 #[cfg(test)]
 mod tests;
 
 pub use buffer::*;
+pub use json_simd::*;
 pub use ops::*;
 
 #[cfg(test)]

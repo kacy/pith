@@ -108,15 +108,27 @@ fn packed_pair(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// Choose the second prefilter byte offset in `needle` (always in `1..needle.len()`).
 /// Prefers the last byte, stepping back one slot if the first and last bytes match
 /// (e.g. `"timeout"`) so runs of a single repeated byte produce fewer false hits.
-#[cfg(target_arch = "x86_64")]
 #[inline(always)]
-fn pair_second_offset(needle: &[u8]) -> usize {
+pub(crate) fn pair_second_offset_case(needle: &[u8], ascii_case: bool) -> usize {
     let last = needle.len() - 1;
-    if last >= 2 && needle[last] == needle[0] && needle[last - 1] != needle[0] {
+    let same = |a: u8, b: u8| {
+        if ascii_case {
+            a.eq_ignore_ascii_case(&b)
+        } else {
+            a == b
+        }
+    };
+    if last >= 2 && same(needle[last], needle[0]) && !same(needle[last - 1], needle[0]) {
         last - 1
     } else {
         last
     }
+}
+
+/// Exact-byte variant of [`pair_second_offset_case`].
+#[inline(always)]
+pub(crate) fn pair_second_offset(needle: &[u8]) -> usize {
+    pair_second_offset_case(needle, false)
 }
 
 #[cfg(target_arch = "x86_64")]

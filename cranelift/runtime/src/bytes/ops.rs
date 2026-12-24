@@ -480,59 +480,18 @@ pub unsafe extern "C" fn pith_bytes_index_of_byte_from(handle: i64, byte: i64, s
 
 #[inline(always)]
 fn bytes_index_of_ascii_case_from_impl(data: &[u8], needle: &[u8], start: i64) -> i64 {
-    let nlen = needle.len();
-    if nlen == 0 {
+    if needle.is_empty() {
         return -1;
     }
     let start_idx = start.max(0) as usize;
-    if start_idx + nlen > data.len() {
-        return -1;
-    }
-    let b0 = needle[0];
-    let lo0 = b0.to_ascii_lowercase();
-    let hi0 = b0.to_ascii_uppercase();
-    let search_limit = data.len() - nlen + 1;
-    let mut pos = start_idx;
-    if lo0 == hi0 {
-        while pos < search_limit {
-            let rest = &data[pos..search_limit];
-            // SAFETY: `memchr` reads only within `rest`'s valid length `rest.len()`.
-            let found = unsafe {
-                libc::memchr(
-                    rest.as_ptr() as *const std::ffi::c_void,
-                    lo0 as i32,
-                    rest.len(),
-                )
-            };
-            if found.is_null() {
-                return -1;
-            }
-            let cand = pos + (found as usize - rest.as_ptr() as usize);
-            if data[cand..cand + nlen].eq_ignore_ascii_case(needle) {
-                return cand as i64;
-            }
-            pos = cand + 1;
-        }
-        return -1;
-    }
-    let pair = [lo0, hi0];
-    while pos < search_limit {
-        let Some(rel) = crate::strings::search::find_any_byte(&data[pos..search_limit], &pair)
-        else {
-            return -1;
-        };
-        let cand = pos + rel;
-        if data[cand..cand + nlen].eq_ignore_ascii_case(needle) {
-            return cand as i64;
-        }
-        pos = cand + 1;
-    }
-    -1
+    crate::strings::multi_search::find_ascii_case_from(data, needle, start_idx)
+        .map_or(-1, |idx| idx as i64)
 }
 
 /// First byte offset at or after `start` where `needle` occurs in `handle`
 /// under ASCII case-insensitive comparison, or -1 when absent, when `needle`
-/// is empty, or when either handle is invalid.
+/// is empty, or when either handle is invalid. Uses the case-folded packed-pair
+/// AVX2/SSE2/NEON kernel.
 ///
 /// # Safety
 /// handles must be valid PithBytes or garbage.
@@ -549,4 +508,226 @@ pub unsafe extern "C" fn pith_bytes_index_of_ascii_case_from(
         })
     }
     .unwrap_or(-1)
+}
+
+#[inline(always)]
+fn bytes_index_of_any_from_impl(data: &[u8], needles: &[u8], start: i64) -> i64 {
+    let start_idx = start.max(0) as usize;
+    if start_idx >= data.len() || needles.is_empty() {
+        return -1;
+    }
+    crate::strings::search::find_any_byte(&data[start_idx..], needles)
+        .map_or(-1, |rel| (start_idx + rel) as i64)
+}
+
+/// First byte offset at or after `start` where any byte of `needles` occurs in
+/// `handle`, or -1 when absent, when `needles` is empty, or when either handle
+/// is invalid. Uses SIMD `find_any_byte` (AVX2/SSE2/SSSE3/NEON).
+///
+/// # Safety
+/// handles must be valid PithBytes or garbage.
+#[no_mangle]
+pub unsafe extern "C" fn pith_bytes_index_of_any_from(
+    handle: i64,
+    needles: i64,
+    start: i64,
+) -> i64 {
+    // SAFETY: Both handles are validated by `with_bytes2` before borrowing their slices.
+    unsafe {
+        with_bytes2(handle, needles, |data, set| {
+            bytes_index_of_any_from_impl(data, set, start)
+        })
+    }
+    .unwrap_or(-1)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn count_byte_avx2(slice: &[u8], target: u8) -> usize {
+    use std::arch::x86_64::{
+        __m256i, _mm256_add_epi64, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8,
+        _mm256_sad_epu8, _mm256_set1_epi8, _mm256_setzero_si256, _mm256_storeu_si256,
+        _mm256_sub_epi8,
+    };
+    let needle = _mm256_set1_epi8(target as i8);
+    let zero = _mm256_setzero_si256();
+    let mut total_v = zero;
+    let ptr = slice.as_ptr();
+    let len = slice.len();
+    let mut pos = 0usize;
+
+    while pos + 64 <= len {
+        let mut acc0 = zero;
+        let mut acc1 = zero;
+        let iters = ((len - pos) / 64).min(255);
+        for _ in 0..iters {
+            // SAFETY: `pos + 64 <= len` holds for every iteration in `0..iters`.
+            let (c0, c1) = unsafe {
+                (
+                    _mm256_loadu_si256(ptr.add(pos) as *const __m256i),
+                    _mm256_loadu_si256(ptr.add(pos + 32) as *const __m256i),
+                )
+            };
+            acc0 = _mm256_sub_epi8(acc0, _mm256_cmpeq_epi8(c0, needle));
+            acc1 = _mm256_sub_epi8(acc1, _mm256_cmpeq_epi8(c1, needle));
+            pos += 64;
+        }
+        total_v = _mm256_add_epi64(total_v, _mm256_sad_epu8(acc0, zero));
+        total_v = _mm256_add_epi64(total_v, _mm256_sad_epu8(acc1, zero));
+    }
+
+    let mut extra = 0usize;
+    if pos + 32 <= len {
+        // SAFETY: `pos + 32 <= len`.
+        let c = unsafe { _mm256_loadu_si256(ptr.add(pos) as *const __m256i) };
+        let m = _mm256_movemask_epi8(_mm256_cmpeq_epi8(c, needle)) as u32;
+        extra += m.count_ones() as usize;
+        pos += 32;
+    }
+
+    let mut lanes = [0u64; 4];
+    // SAFETY: `lanes` is a 32-byte writable stack array.
+    unsafe { _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, total_v) };
+    let mut total = (lanes[0] + lanes[1] + lanes[2] + lanes[3]) as usize + extra;
+
+    if pos < len {
+        let rem = &slice[pos..];
+        if rem.len() >= 16 {
+            total += count_byte_sse2(rem, target);
+        } else {
+            total += rem.iter().filter(|&&b| b == target).count();
+        }
+    }
+    total
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+pub(super) fn count_byte_sse2(slice: &[u8], target: u8) -> usize {
+    use std::arch::x86_64::{
+        __m128i, _mm_add_epi64, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_sad_epu8, _mm_set1_epi8,
+        _mm_setzero_si128, _mm_storeu_si128, _mm_sub_epi8,
+    };
+    let needle = _mm_set1_epi8(target as i8);
+    let zero = _mm_setzero_si128();
+    let mut total_v = zero;
+    let ptr = slice.as_ptr();
+    let len = slice.len();
+    let mut pos = 0usize;
+
+    while pos + 16 <= len {
+        let mut acc = zero;
+        let iters = ((len - pos) / 16).min(255);
+        for _ in 0..iters {
+            // SAFETY: `pos + 16 <= len` holds for every iteration in `0..iters`.
+            let c = unsafe { _mm_loadu_si128(ptr.add(pos) as *const __m128i) };
+            acc = _mm_sub_epi8(acc, _mm_cmpeq_epi8(c, needle));
+            pos += 16;
+        }
+        total_v = _mm_add_epi64(total_v, _mm_sad_epu8(acc, zero));
+    }
+
+    let mut lanes = [0u64; 2];
+    // SAFETY: `lanes` is a 16-byte writable stack array.
+    unsafe { _mm_storeu_si128(lanes.as_mut_ptr() as *mut __m128i, total_v) };
+    let mut total = (lanes[0] + lanes[1]) as usize;
+    for &b in &slice[pos..] {
+        total += usize::from(b == target);
+    }
+    total
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn count_byte_neon(slice: &[u8], target: u8) -> usize {
+    use std::arch::aarch64::{vaddlvq_u8, vceqq_u8, vdupq_n_u8, vld1q_u8, vsubq_u8};
+    let needle = vdupq_n_u8(target);
+    let zero = vdupq_n_u8(0);
+    let ptr = slice.as_ptr();
+    let len = slice.len();
+    let mut pos = 0usize;
+    let mut total = 0usize;
+
+    while pos + 32 <= len {
+        let mut acc0 = zero;
+        let mut acc1 = zero;
+        let iters = ((len - pos) / 32).min(255);
+        for _ in 0..iters {
+            // SAFETY: `pos + 32 <= len` holds for every iteration in `0..iters`.
+            let (c0, c1) = unsafe { (vld1q_u8(ptr.add(pos)), vld1q_u8(ptr.add(pos + 16))) };
+            acc0 = vsubq_u8(acc0, vceqq_u8(c0, needle));
+            acc1 = vsubq_u8(acc1, vceqq_u8(c1, needle));
+            pos += 32;
+        }
+        total += vaddlvq_u8(acc0) as usize + vaddlvq_u8(acc1) as usize;
+    }
+    if pos + 16 <= len {
+        // SAFETY: `pos + 16 <= len`.
+        let c = unsafe { vld1q_u8(ptr.add(pos)) };
+        let acc = vsubq_u8(zero, vceqq_u8(c, needle));
+        total += vaddlvq_u8(acc) as usize;
+        pos += 16;
+    }
+    for &b in &slice[pos..] {
+        total += usize::from(b == target);
+    }
+    total
+}
+
+#[inline(always)]
+fn count_byte_slice(slice: &[u8], target: u8) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if slice.len() >= 64 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 availability was just verified on this CPU.
+            return unsafe { count_byte_avx2(slice, target) };
+        }
+        if slice.len() >= 16 {
+            // SAFETY: SSE2 is part of the x86_64 baseline.
+            return unsafe { count_byte_sse2(slice, target) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if slice.len() >= 16 {
+            // SAFETY: NEON is mandatory on AArch64.
+            return unsafe { count_byte_neon(slice, target) };
+        }
+    }
+    slice.iter().filter(|&&b| b == target).count()
+}
+
+#[inline(always)]
+fn bytes_count_byte_range_impl(data: &[u8], byte: i64, start: i64, end: i64) -> i64 {
+    if !(0..=255).contains(&byte) {
+        return 0;
+    }
+    let len = data.len() as i64;
+    let s = start.max(0).min(len) as usize;
+    let e = end.max(s as i64).min(len) as usize;
+    if s >= e {
+        return 0;
+    }
+    count_byte_slice(&data[s..e], byte as u8) as i64
+}
+
+/// Count occurrences of `byte` (0..=255) inside clamped `handle[start..end)`.
+/// Returns 0 on invalid handle, out-of-range byte, or empty/inverted range.
+/// Uses batched 255-iteration AVX2/SSE2/NEON accumulation.
+///
+/// # Safety
+/// handle must be a valid PithBytes or garbage.
+#[no_mangle]
+pub unsafe extern "C" fn pith_bytes_count_byte_range(
+    handle: i64,
+    byte: i64,
+    start: i64,
+    end: i64,
+) -> i64 {
+    // SAFETY: `handle` is validated by `with_bytes` before borrowing its slice.
+    unsafe {
+        with_bytes(handle, |data| {
+            bytes_count_byte_range_impl(data, byte, start, end)
+        })
+    }
+    .unwrap_or(0)
 }

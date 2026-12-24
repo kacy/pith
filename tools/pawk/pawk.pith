@@ -181,8 +181,22 @@ fn scan_columns(data: Bytes, line_start: Int, line_end: Int, cfg: AwkConfig, lim
 # Count non-overlapping occurrences of `needle` strictly inside `[start, end)`.
 fn count_occurrences_in_span(data: Bytes, start: Int, end: Int, needle: Bytes) -> Int:
     nlen := needle.len()
-    if nlen == 0 or end - start < nlen:
+    span := end - start
+    if nlen == 0 or span < nlen:
         return 0
+    if nlen == 1 and span >= 32:
+        return bytes.count_byte_range(data, needle[0], start, end)
+    if nlen >= 2 and span >= 64:
+        mut count := 0
+        mut cur := start
+        limit := end - nlen
+        while cur <= limit:
+            hit := bytes.index_of_from(data, needle, cur)
+            if hit < 0 or hit > limit:
+                break
+            count += 1
+            cur = hit + nlen
+        return count
     mut count := 0
     mut i := start
     limit := end - nlen
@@ -203,8 +217,34 @@ fn count_occurrences_in_span(data: Bytes, start: Int, end: Int, needle: Bytes) -
 
 fn write_gsub_span(data: Bytes, start: Int, end: Int, old_bytes: Bytes, new_bytes: Bytes, out: ByteBuffer):
     nlen := old_bytes.len()
-    if nlen == 0 or end - start < nlen:
-        out.write_range(data, start, end - start)
+    span := end - start
+    if nlen == 0 or span < nlen:
+        out.write_range(data, start, span)
+        return
+    if span >= 48:
+        mut last := start
+        mut cur := start
+        limit := end - nlen
+        if nlen == 1:
+            first := old_bytes[0]
+            while cur <= limit:
+                hit := bytes.index_of_byte_from(data, first, cur)
+                if hit < 0 or hit > limit:
+                    break
+                out.write_range(data, last, hit - last)
+                _w := out.write(new_bytes) catch 0
+                cur = hit + 1
+                last = cur
+        else:
+            while cur <= limit:
+                hit := bytes.index_of_from(data, old_bytes, cur)
+                if hit < 0 or hit > limit:
+                    break
+                out.write_range(data, last, hit - last)
+                _w := out.write(new_bytes) catch 0
+                cur = hit + nlen
+                last = cur
+        out.write_range(data, last, end - last)
         return
     mut last := start
     mut i := start

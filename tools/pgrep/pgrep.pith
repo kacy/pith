@@ -304,11 +304,30 @@ fn build_search_plan(cfg: GrepConfig) -> SearchPlan!:
             parts.push("(?:" + p + ")")
         combined = parts.join("|")
     anchored := pattern_has_line_anchor(combined) or pattern_can_match_newline(combined)
-    mut final_pat := combined
+    base_re := regex.compile(combined)!
+    if not anchored:
+        prefs := base_re.literal_prefixes()
+        if prefs.len() > 0:
+            mut pbytes: List[Bytes] := []
+            for p in prefs:
+                pbytes.push(bytes.from_string_utf8(p))
+            if base_re.is_exact_literal_prefixes():
+                return SearchPlan(false, false, cfg.ignore_case, pbytes, none)
+            if cfg.ignore_case:
+                ic_re := regex.compile(expand_regex_ignore_case(combined))!
+                return SearchPlan(true, false, true, pbytes, ic_re)
+            return SearchPlan(true, false, false, pbytes, base_re)
+        req := base_re.required_literal()
+        if req.len() > 0:
+            pbytes := [bytes.from_string_utf8(req)]
+            if cfg.ignore_case:
+                ic_re := regex.compile(expand_regex_ignore_case(combined))!
+                return SearchPlan(true, false, true, pbytes, ic_re)
+            return SearchPlan(true, false, false, pbytes, base_re)
     if cfg.ignore_case:
-        final_pat = expand_regex_ignore_case(combined)
-    re := regex.compile(final_pat)!
-    return SearchPlan(true, anchored, cfg.ignore_case, [], re)
+        ic_re := regex.compile(expand_regex_ignore_case(combined))!
+        return SearchPlan(true, anchored, true, [], ic_re)
+    return SearchPlan(true, anchored, false, [], base_re)
 
 fn clone_list_str(src: List[String]) -> List[String]:
     mut out: List[String] := []
@@ -609,9 +628,7 @@ fn should_skip_entry(name: String, full_path: String, is_dir: Bool, cfg: GrepCon
     return false
 
 fn looks_binary(data: Bytes) -> Bool:
-    if data.len() <= BINARY_PROBE_LIMIT:
-        return bytes.index_of_byte_from(data, 0, 0) >= 0
-    return bytes.index_of_byte_from(data.slice(0, BINARY_PROBE_LIMIT), 0, 0) >= 0
+    return bytes.count_byte_range(data, 0, 0, BINARY_PROBE_LIMIT) > 0
 
 # Count matching lines in `data` without slicing or allocating.
 pub fn count_matching_lines(data: Bytes, needle: Bytes, first_pos: Int) -> Int:
@@ -635,16 +652,15 @@ fn find_next_literal(data: Bytes, plan: SearchPlan, start_pos: Int) -> Int:
         if plan.ignore_case:
             return bytes.index_of_ascii_case_from(data, plan.needles[0], start_pos)
         return bytes.index_of_from(data, plan.needles[0], start_pos)
-    mut best := -1
-    for nd in plan.needles:
-        mut hit := -1
+    if n_needles == 2:
         if plan.ignore_case:
-            hit = bytes.index_of_ascii_case_from(data, nd, start_pos)
-        else:
-            hit = bytes.index_of_from(data, nd, start_pos)
-        if hit >= 0 and (best < 0 or hit < best):
-            best = hit
-    return best
+            return bytes.index_of_alt_pair_ascii_case_from(data, plan.needles[0], plan.needles[1], start_pos)
+        return bytes.index_of_alt_pair_from(data, plan.needles[0], plan.needles[1], start_pos)
+    if n_needles >= 3:
+        if plan.ignore_case:
+            return bytes.index_of_multi_ascii_case_from(data, plan.needles, start_pos)
+        return bytes.index_of_multi_from(data, plan.needles, start_pos)
+    return -1
 
 fn count_matching_lines_plan(data: Bytes, plan: SearchPlan, first_pos: Int) -> Int:
     n := data.len()
@@ -669,17 +685,9 @@ fn find_line_start(data: Bytes, pos: Int, floor: Int) -> Int:
         i -= 1
     return floor
 
-# Count newline bytes in `[from_pos, to_pos)` using memchr.
+# Count newline bytes in `[from_pos, to_pos)` using batched SIMD accumulation.
 fn count_newlines_between(data: Bytes, from_pos: Int, to_pos: Int) -> Int:
-    mut count := 0
-    mut cur := from_pos
-    while cur < to_pos:
-        nl := bytes.index_of_byte_from(data, 10, cur)
-        if nl < 0 or nl >= to_pos:
-            break
-        count += 1
-        cur = nl + 1
-    return count
+    return bytes.count_byte_range(data, 10, from_pos, to_pos)
 
 fn emit_line_to_buf(buf: ByteBuffer, path: String, show_filename: Bool, show_line_no: Bool, line_no: Int, sep_byte: Int, data: Bytes, line_start: Int, line_end: Int):
     mut trim_end := line_end
@@ -869,9 +877,74 @@ fn search_bytes_regex_range_at(path: String, data: Bytes, start_off: Int, end_of
     n := end_off - start_off
     if n <= 0 or end_off > data.len():
         return 0
+    re := plan.compiled_re.value()
+
+    # Fast raw-Bytes SIMD prefilter path for unanchored regexes with required
+    # literal prefixes/substrings (e.g. `ERROR.*500`, `ERROR.*500|WARN.*503`):
+    # jumps directly across `data` via packed-pair / alt-pair / Slim Teddy and
+    # only decodes candidate lines, avoiding whole-chunk UTF-8 copies.
+    if not plan.line_anchored_regex and plan.needles.len() > 0:
+        mut hit := find_next_literal(data, plan, start_off)
+        if hit < 0 or hit >= end_off:
+            return 0
+        if not skip_binary_check and not cfg.search_binary and looks_binary(data):
+            return 0
+        has_ctx := cfg.before_context > 0 or cfg.after_context > 0
+        is_lines := match cfg.mode:
+            OutputMode.Lines => true
+            _ => false
+        is_files := match cfg.mode:
+            OutputMode.FilesWithMatches => true
+            _ => false
+        is_count_per_file := match cfg.mode:
+            OutputMode.CountPerFile => true
+            _ => false
+        mut count := 0
+        mut line_no := base_line_no
+        mut counted_up_to := start_off
+        mut next_pos := start_off
+        mut mstarts: List[Int] := []
+        mut mends: List[Int] := []
+        mut mlines: List[Int] := []
+        while hit >= 0 and hit < end_off:
+            line_start := find_line_start(data, hit, next_pos)
+            mut line_end := bytes.index_of_byte_from(data, 10, hit)
+            if line_end < 0 or line_end > end_off:
+                line_end = end_off
+            line_str := bytes.substring_utf8(data, line_start, line_end) catch lossy_regex_text_range(data, line_start, line_end)
+            if re.is_match(line_str):
+                count += 1
+                if is_files:
+                    _w1 := buf.write_string_utf8(path) catch 0
+                    _w2 := buf.write_byte(10) catch 0
+                    return 1
+                if is_lines:
+                    if cfg.line_numbers or has_ctx:
+                        line_no += count_newlines_between(data, counted_up_to, line_start)
+                        counted_up_to = line_start
+                    if has_ctx:
+                        mstarts.push(line_start)
+                        mends.push(line_end)
+                        mlines.push(line_no)
+                    else:
+                        emit_line_to_buf(buf, path, show_filename, cfg.line_numbers, line_no, 58, data, line_start, line_end)
+            if line_end + 1 >= end_off:
+                break
+            next_pos = line_end + 1
+            hit = find_next_literal(data, plan, next_pos)
+        if count > 0:
+            if is_count_per_file:
+                if show_filename:
+                    _w1 := buf.write_string_utf8(path) catch 0
+                    _w2 := buf.write_byte(58) catch 0
+                _w3 := buf.write_string_utf8(count.to_string()) catch 0
+                _w4 := buf.write_byte(10) catch 0
+            elif is_lines and has_ctx:
+                emit_lines_with_context(path, data, mstarts, mends, mlines, cfg, show_filename, buf)
+        return count
+
     if not skip_binary_check and not cfg.search_binary and looks_binary(data):
         return 0
-    re := plan.compiled_re.value()
     text := if start_off == 0 and end_off == data.len(): (data.to_string_utf8() catch lossy_regex_text_range(data, 0, end_off)) else: (bytes.substring_utf8(data, start_off, end_off) catch lossy_regex_text_range(data, start_off, end_off))
 
     if not plan.line_anchored_regex:
@@ -1176,7 +1249,7 @@ fn search_dir_file_batch_into(dir_path: String, batch_names: List[String], plan:
             mut m := 0
             if is_summary:
                 m = search_bytes_plan("", data, plan, cfg, false, false, buf)
-            elif not plan.use_regex and find_next_literal(data, plan, 0) < 0:
+            elif (not plan.use_regex or plan.needles.len() > 0) and find_next_literal(data, plan, 0) < 0:
                 m = 0
             else:
                 if prefix.len() == 0:

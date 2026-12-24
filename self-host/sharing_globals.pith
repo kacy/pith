@@ -242,14 +242,16 @@ fn collect_writes(idx: Int, defs: Map[Int, Int], written: Map[Int, Bool], replac
                 written.insert(root_decl, true)
     if node.kind == "call" and node.children.len() >= 2 and get_node(node.children[0]).kind == "ident":
         bname := get_node(node.children[0]).value
-        if (bname == "sha256_blocks" or bname == "sha512_blocks") and not defs.contains_key(node.children[0]):
-            mut arg0 := node.children[1]
-            if get_node(arg0).kind == "arg" and get_node(arg0).children.len() > 0:
-                arg0 = get_node(arg0).children[0]
-            if guarded_segment(arg0) == "":
-                root_decl := path_root_decl(arg0, defs)
-                if root_decl >= 0:
-                    written.insert(root_decl, true)
+        if (bname == "sha256_blocks" or bname == "sha512_blocks" or bname == "bytes_scan_json_structural") and not defs.contains_key(node.children[0]):
+            mut_child := if bname == "bytes_scan_json_structural": 4 else: 1
+            if node.children.len() > mut_child:
+                mut target := node.children[mut_child]
+                if get_node(target).kind == "arg" and get_node(target).children.len() > 0:
+                    target = get_node(target).children[0]
+                if guarded_segment(target) == "":
+                    root_decl := path_root_decl(target, defs)
+                    if root_decl >= 0:
+                        written.insert(root_decl, true)
     for child in node.children:
         collect_writes(child, defs, written, replaced)
 

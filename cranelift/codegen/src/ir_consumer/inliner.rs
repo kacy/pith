@@ -46,6 +46,10 @@ pub(crate) const LOOP_KEEP_CALLS: &[&str] = &[
     "bytes_index_of_from",
     "bytes_index_of_byte_from",
     "bytes_index_of_ascii_case_from",
+    "bytes_index_of_any_from",
+    "bytes_count_byte_range",
+    "bytes_index_of_alt_pair_from",
+    "bytes_index_of_multi_from",
     "pith_bytes_data_ptr",
     "pith_bytes_retain",
     "byte_buffer_len",
@@ -73,6 +77,7 @@ pub(crate) const LOOP_KEEP_CALLS: &[&str] = &[
     "pith_cstring_last_index_of",
     "pith_cstring_index_of_any",
     "pith_cstring_index_of_any_from",
+    "pith_cstring_index_of_multi_from",
     "pith_cstring_retain",
     "pith_map_retain_handle",
     "pith_set_retain_handle",
@@ -186,6 +191,7 @@ pub(crate) const LOOP_PRESERVE_LIVE_CALLS: &[&str] = &[
     "list_push_kind",
     "byte_buffer_new",
     "byte_buffer_with_capacity",
+    "bytes_scan_json_structural",
 ];
 
 pub(super) struct BuiltFunc {

@@ -301,6 +301,10 @@ pub(crate) fn hoist_list_headers_with_calls(func: &mut Function, calls: &HoistCa
         &safe_releases,
         &trivial_copies,
     );
+
+    // No more headers move, so a check that is still in place, and that no
+    // other access shares, need not be written for moving.
+    super::handle_checks::branch_on_handles(func, &cfg, &domtree);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -2290,7 +2294,7 @@ pub(super) fn calls_out(
 }
 
 /// Whether `inst` is a list or bytes header read the codegen marked for this pass.
-fn is_header_read(func: &Function, inst: Inst) -> bool {
+pub(super) fn is_header_read(func: &Function, inst: Inst) -> bool {
     matches!(
         func.dfg.insts[inst],
         InstructionData::Load { opcode: Opcode::Load, flags, .. } if flags == HEADER_FLAGS

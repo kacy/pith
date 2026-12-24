@@ -1220,6 +1220,9 @@ fn try_version_overflow_loop(
             .brif(all_ok, fast_header, &entry_args_ba, header, &entry_args_ba);
     }
     func.layout.remove_inst(guard_term);
+    for &orig_b in blocks {
+        func.layout.set_cold(orig_b);
+    }
     true
 }
 
@@ -1261,7 +1264,7 @@ pub(crate) fn hoist_counted_loop_overflow_checks(
         let mut did_one = false;
         for lp in candidates {
             let header = loops.loop_header(lp);
-            if !attempted_headers.insert(header) {
+            if func.layout.is_cold(header) || !attempted_headers.insert(header) {
                 continue;
             }
             let blocks: Vec<Block> = rpo
@@ -1383,6 +1386,10 @@ mod tests {
         assert!(
             trap_free_mul_body,
             "expected a trap-free fast loop body with imul_imm:\n{clif}"
+        );
+        assert!(
+            func.layout.is_cold(header) && func.layout.is_cold(body),
+            "expected fallback overflow loop blocks to be marked cold:\n{clif}"
         );
     }
 

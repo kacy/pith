@@ -923,6 +923,9 @@ pub(crate) fn batch_loop_polls(func: &mut Function, yield_idx: u32) -> bool {
     let found: Vec<Counted> = in_order
         .into_iter()
         .filter_map(|lp| {
+            if func.layout.is_cold(loops.loop_header(lp)) {
+                return None;
+            }
             let blocks: Vec<Block> = rpo
                 .iter()
                 .copied()

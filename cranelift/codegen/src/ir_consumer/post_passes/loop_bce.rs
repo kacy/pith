@@ -994,6 +994,18 @@ fn try_version_loop(
                 child_plans.push(plan);
             }
         }
+        // Cloning an entire outer+inner loop nest doubles register pressure and
+        // code size. If the outer loop only removes a single check and every
+        // child loop already has outer-invariant bounds (so inner-only BCE
+        // hoists its full guard out of the outer loop on its own), leave the
+        // outer loop alone and let the inner loop version cleanly by itself.
+        let child_uses_outer_iv = child_plans.iter().any(|p| {
+            matches!(p.start, ChildBound::OuterPlus(_))
+                || matches!(p.bound, ChildBound::OuterPlus(_))
+        });
+        if outer_checks < 2 && !child_uses_outer_iv {
+            return false;
+        }
     }
     if direct_children.is_empty() && checks.len() * MAX_BLOCKS_PER_CHECK < blocks.len() {
         return false;
@@ -2548,6 +2560,154 @@ mod tests {
         assert!(
             entry_has_ult,
             "expected upper-bound `ult` guard hoisted into entry block:\n{clif}"
+        );
+    }
+
+    #[test]
+    fn skips_outer_clone_for_single_outer_check_with_invariant_child() {
+        // Outer loop has 1 bounds check (`a[i]`) and an inner loop `for j in 0..n`
+        // whose bounds do not depend on `i`. Nested versioning should decline to
+        // double the outer+inner nest so inner-only BCE versions the inner loop
+        // cleanly and hoists its guard into `entry`.
+        let mut func = Function::new();
+        for _ in 0..5 {
+            func.signature.params.push(AbiParam::new(types::I64));
+        }
+        func.signature.returns.push(AbiParam::new(types::I64));
+
+        let mut ctx = FunctionBuilderContext::new();
+        let mut b = FunctionBuilder::new(&mut func, &mut ctx);
+        let entry = b.create_block();
+        let outer_hdr = b.create_block();
+        let outer_body = b.create_block();
+        let outer_read = b.create_block();
+        let outer_slow = b.create_block();
+        let inner_pre = b.create_block();
+        let inner_hdr = b.create_block();
+        let inner_body = b.create_block();
+        let inner_read = b.create_block();
+        let inner_slow = b.create_block();
+        let inner_done = b.create_block();
+        let outer_latch = b.create_block();
+        let exit = b.create_block();
+        b.set_cold_block(outer_slow);
+        b.set_cold_block(inner_slow);
+
+        b.append_block_params_for_function_params(entry);
+        b.append_block_param(outer_hdr, types::I64);
+        b.append_block_param(outer_hdr, types::I64);
+        b.append_block_param(inner_pre, types::I64);
+        b.append_block_param(inner_hdr, types::I64);
+        b.append_block_param(inner_hdr, types::I64);
+        b.append_block_param(inner_done, types::I64);
+        b.append_block_param(outer_latch, types::I64);
+        b.append_block_param(exit, types::I64);
+
+        b.switch_to_block(entry);
+        let m = b.block_params(entry)[0];
+        let n = b.block_params(entry)[1];
+        let lim_a = b.block_params(entry)[2];
+        let lim_b = b.block_params(entry)[3];
+        let ptr = b.block_params(entry)[4];
+        let zero = b.ins().iconst(types::I64, 0);
+        b.ins()
+            .jump(outer_hdr, &[BlockArg::Value(zero), BlockArg::Value(zero)]);
+
+        b.switch_to_block(outer_hdr);
+        let i = b.block_params(outer_hdr)[0];
+        let acc = b.block_params(outer_hdr)[1];
+        let oc = b.ins().icmp(IntCC::SignedLessThan, i, m);
+        b.ins()
+            .brif(oc, outer_body, &[], exit, &[BlockArg::Value(acc)]);
+
+        b.switch_to_block(outer_body);
+        let oib = b.ins().icmp(IntCC::UnsignedLessThan, i, lim_a);
+        b.ins().brif(oib, outer_read, &[], outer_slow, &[]);
+
+        b.switch_to_block(outer_read);
+        let off_i = b.ins().ishl_imm(i, 3);
+        let addr_i = b.ins().iadd(ptr, off_i);
+        let vi = b.ins().load(types::I64, MemFlags::new(), addr_i, 0);
+        b.ins().jump(inner_pre, &[BlockArg::Value(vi)]);
+
+        b.switch_to_block(outer_slow);
+        let z0 = b.ins().iconst(types::I64, 0);
+        b.ins().jump(inner_pre, &[BlockArg::Value(z0)]);
+
+        b.switch_to_block(inner_pre);
+        let ai = b.block_params(inner_pre)[0];
+        b.ins()
+            .jump(inner_hdr, &[BlockArg::Value(zero), BlockArg::Value(acc)]);
+
+        b.switch_to_block(inner_hdr);
+        let j = b.block_params(inner_hdr)[0];
+        let acc2 = b.block_params(inner_hdr)[1];
+        let ic = b.ins().icmp(IntCC::SignedLessThan, j, n);
+        b.ins()
+            .brif(ic, inner_body, &[], outer_latch, &[BlockArg::Value(acc2)]);
+
+        b.switch_to_block(inner_body);
+        let iib = b.ins().icmp(IntCC::UnsignedLessThan, j, lim_b);
+        b.ins().brif(iib, inner_read, &[], inner_slow, &[]);
+
+        b.switch_to_block(inner_read);
+        let off_j = b.ins().ishl_imm(j, 3);
+        let addr_j = b.ins().iadd(ptr, off_j);
+        let vj = b.ins().load(types::I64, MemFlags::new(), addr_j, 0);
+        b.ins().jump(inner_done, &[BlockArg::Value(vj)]);
+
+        b.switch_to_block(inner_slow);
+        let z1 = b.ins().iconst(types::I64, 0);
+        b.ins().jump(inner_done, &[BlockArg::Value(z1)]);
+
+        b.switch_to_block(inner_done);
+        let u = b.block_params(inner_done)[0];
+        let step = b.ins().iadd(ai, u);
+        let next_acc2 = b.ins().iadd(acc2, step);
+        let j_next = b.ins().iadd_imm(j, 1);
+        b.ins().jump(
+            inner_hdr,
+            &[BlockArg::Value(j_next), BlockArg::Value(next_acc2)],
+        );
+
+        b.switch_to_block(outer_latch);
+        let acc_after = b.block_params(outer_latch)[0];
+        let i_next = b.ins().iadd_imm(i, 1);
+        b.ins().jump(
+            outer_hdr,
+            &[BlockArg::Value(i_next), BlockArg::Value(acc_after)],
+        );
+
+        b.switch_to_block(exit);
+        let rv = b.block_params(exit)[0];
+        b.ins().return_(&[rv]);
+        b.seal_all_blocks();
+        b.finalize();
+
+        let calls = empty_calls();
+        assert!(eliminate_counted_loop_bounds_checks(&mut func, &calls));
+        verify(&func);
+
+        let clif = format!("{}", func.display());
+        let cfg = ControlFlowGraph::with_function(&func);
+        let dom = DominatorTree::with_function(&func, &cfg);
+        let mut loops = LoopAnalysis::new();
+        loops.compute(&func, &cfg, &dom);
+        let outer_loops = loops
+            .loops()
+            .filter(|&lp| loops.loop_parent(lp).is_none())
+            .count();
+        let inner_loops = loops
+            .loops()
+            .filter(|&lp| loops.loop_parent(lp).is_some())
+            .count();
+        assert_eq!(
+            outer_loops, 1,
+            "expected outer loop not to be duplicated:\n{clif}"
+        );
+        assert_eq!(
+            inner_loops, 2,
+            "expected only the inner loop to be versioned:\n{clif}"
         );
     }
 }

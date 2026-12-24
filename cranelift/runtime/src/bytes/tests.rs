@@ -373,6 +373,106 @@ fn byte_buffer_write_int_handles_extremes_growth_and_invalid_handle() {
 }
 
 #[test]
+fn byte_buffer_write_int_matches_the_standard_formatter() {
+    let mut values: Vec<i64> = (0..=10_001).collect();
+    // every split point: around each power of ten, and both halves of a word
+    let mut power = 1i64;
+    for _ in 0..18 {
+        power *= 10;
+        values.extend([power - 1, power, power + 1, power + 9_999, power * 5 - 7]);
+    }
+    values.extend((0..10_000).map(|n| n * 10_000 + 9_999 - n));
+    values.extend([1_234_567_890_123_456_789, 9_000_000_000_000_000_000, i64::MAX, i64::MIN]);
+    unsafe {
+        let buf = pith_byte_buffer_with_capacity(0);
+        for value in values.iter().flat_map(|&v| [v, v.wrapping_neg()]) {
+            pith_byte_buffer_clear(buf);
+            let wrote = crate::ffi_util::unbox_result(pith_byte_buffer_write_int(buf, value));
+            let text = value.to_string();
+            assert_eq!(wrote, Ok(text.len() as i64), "{value}");
+            let read = with_byte_buffer_slice(buf, <[u8]>::to_vec);
+            assert_eq!(read, Some(text.into_bytes()), "{value}");
+        }
+        pith_byte_buffer_free(buf);
+    }
+}
+
+/// Every byte at every place in texts of every length around a word, alone and
+/// next to another escape, against the rule written out a byte at a time.
+#[test]
+fn byte_buffer_write_json_text_matches_a_byte_loop() {
+    fn by_the_rule(text: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for &b in text {
+            match b {
+                b'"' => out.extend(b"\\\""),
+                b'\\' => out.extend(b"\\\\"),
+                b'\n' => out.extend(b"\\n"),
+                b'\r' => out.extend(b"\\r"),
+                b'\t' => out.extend(b"\\t"),
+                0..=0x1f => out.extend(format!("\\u{b:04x}").into_bytes()),
+                _ => out.push(b),
+            }
+        }
+        out
+    }
+    let check = |buf: i64, text: &[u8], lead: &[u8], trail: &[u8]| {
+        let word = |part: &[u8]| part.iter().rev().fold(0i64, |w, &b| w << 8 | b as i64);
+        let expected = [b"start", lead, &by_the_rule(text), trail].concat();
+        let s = crate::pith_copy_bytes_to_cstring(text);
+        // SAFETY: `buf` is live, and `s` is a string made for this call.
+        unsafe {
+            pith_byte_buffer_clear(buf);
+            pith_byte_buffer_write_word(buf, word(b"start"), 5);
+            let wrote = pith_byte_buffer_write_json_text(
+                buf,
+                s,
+                word(lead),
+                lead.len() as i64,
+                word(trail),
+                trail.len() as i64,
+            );
+            assert_eq!(wrote, expected.len() as i64 - 5, "{text:?}");
+            assert_eq!(with_byte_buffer_slice(buf, <[u8]>::to_vec), Some(expected), "{text:?}");
+            crate::pith_cstring_release(s);
+        }
+    };
+    let plain = [b'a', 0x7f, 0x80, 0xff, 0x20, b'!', b'#', b'[', b']'];
+    unsafe {
+        let buf = pith_byte_buffer_with_capacity(0);
+        for len in 0..26usize {
+            let text: Vec<u8> = (0..len).map(|i| plain[i % plain.len()]).collect();
+            check(buf, &text, b"\"", b"\":");
+            for at in 0..len {
+                // a string cannot hold a zero byte in the middle, so start at 1
+                for c in 1..=255u8 {
+                    let mut one = text.clone();
+                    one[at] = c;
+                    check(buf, &one, b"", b"");
+                }
+                let mut two = text.clone();
+                two[at] = 1;
+                two[(at + 1) % len] = b'"';
+                check(buf, &two, b",\"", b"\":true}");
+            }
+        }
+        // growth in the middle of a text that is all escapes, from a full buffer
+        for len in [1usize, 7, 8, 9, 100, 5000] {
+            let tight = pith_byte_buffer_with_capacity(5);
+            check(tight, &vec![1u8; len], b"12345678", b"87654321");
+            pith_byte_buffer_free(tight);
+        }
+        assert_eq!(pith_byte_buffer_write_json_text(buf, std::ptr::null(), 34, 1, 34, 1), 2);
+        assert_eq!(pith_byte_buffer_write_json_text(0, std::ptr::null(), 0, 0, 0, 0), -1);
+        for bad in [-1, 9] {
+            assert_eq!(pith_byte_buffer_write_json_text(buf, std::ptr::null(), 0, bad, 0, 0), -1);
+            assert_eq!(pith_byte_buffer_write_json_text(buf, std::ptr::null(), 0, 0, 0, bad), -1);
+        }
+        pith_byte_buffer_free(buf);
+    }
+}
+
+#[test]
 fn bytes_index_of_from_and_byte_from_cover_edges_and_simd_paths() {
     unsafe {
         // Long haystack exercises the x86_64 packed-pair SIMD prefilter (>= 32 bytes).

@@ -1,0 +1,97 @@
+# the byte writer copies a string and looks for characters to escape in one
+# pass, several bytes at a time, and formats an int the same way. every ascii
+# character goes through every position around those block sizes here, and every
+# digit count through both signs, against an encoder that takes one byte at a time.
+
+import std.bytes as bytes
+import std.json as json
+
+fn slow_text(s: String) -> String:
+    hex := "0123456789abcdef"
+    mut out := "\""
+    mut i := 0
+    while i < s.len():
+        c := ord(s[i])
+        if c == 34:
+            out = out + "\\\""
+        elif c == 92:
+            out = out + "\\\\"
+        elif c == 10:
+            out = out + "\\n"
+        elif c == 13:
+            out = out + "\\r"
+        elif c == 9:
+            out = out + "\\t"
+        elif c < 32:
+            out = out + "\\u00" + hex[c / 16] + hex[c % 16]
+        else:
+            out = out + s[i]
+        i += 1
+    return out + "\""
+
+fn field(key: String, value: String) -> String!:
+    # a buffer with no room to spare, so the writer has to grow it
+    out := bytes.buffer_with_capacity(1)
+    json.write_object_string_field_bytes(out, true, key, value)!
+    json.write_object_string_field_bytes(out, false, value, key)!
+    return out.bytes().to_string_utf8()!
+
+fn check_text(s: String) -> Int!:
+    text := slow_text(s)
+    want := "\"k\":" + text + "," + text + ":\"k\""
+    got := field("k", s)!
+    if got != want:
+        print("differs at length {s.len()}: {got} wanted {want}")
+        return 1
+    return 0
+
+fn check_int(v: Int) -> Int!:
+    out := bytes.buffer_with_capacity(1)
+    json.write_object_int_field_bytes(out, true, "n", v)!
+    json.write_object_int_array_field_bytes(out, false, "a", [v, v, 7, v])!
+    got := out.bytes().to_string_utf8()!
+    t := v.to_string()
+    if got != "\"n\":" + t + ",\"a\":[" + t + "," + t + ",7," + t + "]":
+        print("int differs: {got} wanted {t}")
+        return 1
+    return 0
+
+fn main() -> Int!:
+    mut wrong := 0
+    mut checked := 0
+    for c in 1..128:
+        for before in 0..20:
+            for after in [0, 1, 7, 8, 9]:
+                wrong += check_text("a".repeat(before) + chr(c) + "z".repeat(after))!
+                checked += 1
+    for n in 0..70:
+        wrong += check_text("x".repeat(n))!
+        wrong += check_text("\n".repeat(n))!
+        wrong += check_text("é中😀".repeat(n))!
+        wrong += check_text("\"\\".repeat(n) + "tail")!
+        checked += 4
+    print("texts {checked} wrong {wrong}")
+
+    wrong = 0
+    checked = 0
+    mut p := 1
+    for digits in 0..19:
+        for v in [p - 1, p, p + 1, p * 9 + p / 7]:
+            wrong += check_int(v)!
+            wrong += check_int(0 - v)!
+            checked += 2
+        if digits < 18:
+            p = p * 10
+    wrong += check_int(9223372036854775807)!
+    wrong += check_int(-9223372036854775807 - 1)!
+    print("ints {checked + 2} wrong {wrong}")
+
+    root := json.make_object()
+    json.object_set(root, "quote\"key", json.make_string("tab\tnew\nline and enough plain text after it"))
+    json.object_set(root, "n", json.make_int(-9223372036854775807 - 1))
+    text := json.encode(root)
+    print(text)
+    again := json.parse(text)
+    assert_eq(json.object_get_string(again, "quote\"key"), "tab\tnew\nline and enough plain text after it")
+    print(field("", "")!)
+    return 0

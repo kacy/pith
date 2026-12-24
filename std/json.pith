@@ -2917,101 +2917,14 @@ fn json_encode_result(handle: Int) -> String!:
     json_write_bytes_in(json_pool, out, handle, 0)!
     return out.string()
 
-# zero-allocation decimal integer formatting directly into a ByteBuffer.
-# packs up to 8 ASCII digits per write_word call, avoiding Int.to_string().
+# a decimal integer straight into a ByteBuffer: the compiler turns the text of
+# an int written to a buffer into one runtime call that makes no string.
 fn write_int_bytes(out: ByteBuffer, value: Int) -> Int:
-    if value >= 0:
-        if value < 10:
-            out.write_word(48 + value, 1)
-            return 1
-        if value < 100:
-            d0 := 48 + value / 10
-            d1 := 48 + value % 10
-            out.write_word(bit_or(d0, bit_shl(d1, 8)), 2)
-            return 2
-        if value < 100000000:
-            mut v := value
-            mut w := 0
-            mut cnt := 0
-            while v > 0:
-                w = bit_or(bit_shl(w, 8), 48 + v % 10)
-                v = v / 10
-                cnt += 1
-            out.write_word(w, cnt)
-            return cnt
-        # 9..19 digits: split into up to 3 chunks of <= 8 digits
-        hi := value / 100000000
-        lo := value % 100000000
-        wrote := write_int_bytes(out, hi)
-        mut w := 0
-        mut v := lo
-        mut k := 0
-        while k < 8:
-            w = bit_or(bit_shl(w, 8), 48 + v % 10)
-            v = v / 10
-            k += 1
-        out.write_word(w, 8)
-        return wrote + 8
-    # INT64_MIN cannot be negated without overflow
-    if value == -9223372036854775807 - 1:
-        _w := out.write_string_utf8("-9223372036854775808") catch 0
-        return 20
-    out.write_word(45, 1)
-    return 1 + write_int_bytes(out, 0 - value)
+    return out.write_string_utf8(value.to_string()) catch 0
 
-fn write_string_slice_bytes(out: ByteBuffer, s: String, start: Int, end: Int):
-    mut p := start
-    while p + 8 <= end:
-        w := bit_or(
-            bit_or(
-                bit_or(ord(s[p]), bit_shl(ord(s[p + 1]), 8)),
-                bit_or(bit_shl(ord(s[p + 2]), 16), bit_shl(ord(s[p + 3]), 24))
-            ),
-            bit_or(
-                bit_or(bit_shl(ord(s[p + 4]), 32), bit_shl(ord(s[p + 5]), 40)),
-                bit_or(bit_shl(ord(s[p + 6]), 48), bit_shl(ord(s[p + 7]), 56))
-            )
-        )
-        out.write_word(w, 8)
-        p += 8
-    if p < end:
-        mut w := 0
-        mut shift := 0
-        while p < end:
-            w = bit_or(w, bit_shl(ord(s[p]), shift))
-            shift += 8
-            p += 1
-        out.write_word(w, shift / 8)
-
-fn write_json_escape_byte(out: ByteBuffer, b: Int) -> Int:
-    if b == 34:
-        out.write_word(8796, 2)
-        return 2
-    if b == 92:
-        out.write_word(23644, 2)
-        return 2
-    if b == 10:
-        out.write_word(28252, 2)
-        return 2
-    if b == 13:
-        out.write_word(29276, 2)
-        return 2
-    if b == 9:
-        out.write_word(29788, 2)
-        return 2
-    hi := b / 16
-    lo := b % 16
-    h0 := if hi < 10: 48 + hi else: 87 + hi
-    h1 := if lo < 10: 48 + lo else: 87 + lo
-    esc6 := bit_or(808482140, bit_or(bit_shl(h0, 32), bit_shl(h1, 40)))
-    out.write_word(esc6, 6)
-    return 6
-
-# Zero-allocation JSON string escaping into a ByteBuffer with optional leading
-# and trailing ASCII framing. Fast-scans strings with a single <= 92 check for
-# lowercase ASCII and UTF-8 bytes; unescaped strings write in a single memcpy,
-# while escaped strings stream unescaped runs via 8-byte write_word batches
-# without allocating substring temporaries. Returns bytes written or -1 on bad handle.
+# a json-escaped string with up to eight bytes of framing on either side, packed
+# least significant first: `34` is a quote, `14882` is `":`. returns the bytes
+# written, or -1 on a bad handle.
 fn write_escaped_framed_bytes(
     out: ByteBuffer,
     s: String,
@@ -3020,59 +2933,7 @@ fn write_escaped_framed_bytes(
     trail_word: Int,
     trail_len: Int
 ) -> Int:
-    n := s.len()
-    mut i := pith_cstring_json_escape_from(s, 0)
-    if i == n:
-        total := lead_len + n + trail_len
-        if total <= 8:
-            mut w := lead_word
-            mut shift := lead_len * 8
-            mut p := 0
-            while p < n:
-                w = bit_or(w, bit_shl(ord(s[p]), shift))
-                shift += 8
-                p += 1
-            if trail_len > 0:
-                w = bit_or(w, bit_shl(trail_word, shift))
-            if total > 0 and not out.write_word(w, total):
-                return -1
-            return total
-        if lead_len > 0:
-            if not out.write_word(lead_word, lead_len):
-                return -1
-        if n > 0:
-            wrote := out.write_string_utf8(s) catch -1
-            if wrote < 0:
-                return -1
-        if trail_len > 0:
-            if not out.write_word(trail_word, trail_len):
-                return -1
-        return total
-    if lead_len > 0:
-        if not out.write_word(lead_word, lead_len):
-            return -1
-    mut total := lead_len
-    if i > 0:
-        write_string_slice_bytes(out, s, 0, i)
-        total += i
-    total += write_json_escape_byte(out, ord(s[i]))
-    mut run_start := i + 1
-    i = pith_cstring_json_escape_from(s, run_start)
-    while i < n:
-        if i > run_start:
-            write_string_slice_bytes(out, s, run_start, i)
-            total += i - run_start
-        total += write_json_escape_byte(out, ord(s[i]))
-        run_start = i + 1
-        i = pith_cstring_json_escape_from(s, run_start)
-    if i > run_start:
-        write_string_slice_bytes(out, s, run_start, i)
-        total += i - run_start
-    if trail_len > 0:
-        if not out.write_word(trail_word, trail_len):
-            return -1
-        total += trail_len
-    return total
+    return out.write_json_text(s, lead_word, lead_len, trail_word, trail_len)
 
 # the byte-buffer twin of write_escaped_string, kept in the same shape.
 fn write_escaped_bytes(out: ByteBuffer, s: String) -> Int!:

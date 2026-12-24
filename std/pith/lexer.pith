@@ -88,7 +88,7 @@ pub fn lex_interpolation(src: String, keep_comments: Bool) -> List[Token]:
 
 fn lex_source(src: String, keep_comments: Bool, in_group: Bool) -> List[Token]:
     group_depth := if in_group: 1 else: 0
-    mut lx := Scanner(src, src.len(), keep_comments, 0, 1, 0, true, false, [0], group_depth, 0, [], [], [], [], 0, "", "", 0, 0, 0, 0, 1, 1, 0)
+    mut lx := Scanner(src, bytes_from_string_utf8(src), src.len(), keep_comments, 0, 1, 0, true, false, [0], group_depth, 0, [], [], [], [], 0, "", "", 0, 0, 0, 0, 1, 1, 0)
     mut tokens: List[Token] := []
     mut keep_going := true
     while keep_going:
@@ -238,6 +238,79 @@ fn strip_digit_separators(text: String) -> String:
     return text.replace("_", "")
 
 # ---------------------------------------------------------------
+# SIMD byte-range scanners (16 bytes per step over source_bytes)
+# ---------------------------------------------------------------
+
+# index of the first byte in `data[start..n)` that is neither space (32) nor
+# tab (9), or `n` when the rest of the range is all spaces and tabs.
+fn find_non_indent(data: Bytes, start: Int, n: Int) -> Int:
+    mut i := start
+    if i >= n:
+        return n
+    first := data[i]
+    if first != 32 and first != 9:
+        return i
+    i += 1
+    while i + 16 <= n:
+        ws := bytes_mask_any4_16(data, i, 32, 9, 32, 9)
+        non_ws := bit_xor(ws, 65535)
+        if non_ws != 0:
+            return i + non_ws.trailing_zeros()
+        i += 16
+    while i < n:
+        b := data[i]
+        if b != 32 and b != 9:
+            return i
+        i += 1
+    return n
+
+# index of the first newline (10) in `data[start..n)`, or `n` when absent.
+fn find_newline(data: Bytes, start: Int, n: Int) -> Int:
+    mut i := start
+    while i + 16 <= n:
+        m := bytes_mask_eq16(data, i, 10)
+        if m != 0:
+            return i + m.trailing_zeros()
+        i += 16
+    while i < n:
+        if data[i] == 10:
+            return i
+        i += 1
+    return n
+
+# index of the first string-stopping byte in `data[start..n)`: quote (34),
+# backslash (92), opening brace (123), or newline (10), or `n` when absent.
+fn find_string_special(data: Bytes, start: Int, n: Int) -> Int:
+    mut i := start
+    while i + 16 <= n:
+        m := bytes_mask_any4_16(data, i, 34, 92, 123, 10)
+        if m != 0:
+            return i + m.trailing_zeros()
+        i += 16
+    while i < n:
+        b := data[i]
+        if b == 34 or b == 92 or b == 123 or b == 10:
+            return i
+        i += 1
+    return n
+
+# index of the first interpolation-expression special byte in `data[start..n)`:
+# backslash (92), opening brace (123), or closing brace (125), or `n` when absent.
+fn find_interp_expr_special(data: Bytes, start: Int, n: Int) -> Int:
+    mut i := start
+    while i + 16 <= n:
+        m := bytes_mask_any4_16(data, i, 92, 123, 125, 92)
+        if m != 0:
+            return i + m.trailing_zeros()
+        i += 16
+    while i < n:
+        b := data[i]
+        if b == 92 or b == 123 or b == 125:
+            return i
+        i += 1
+    return n
+
+# ---------------------------------------------------------------
 # scanner state
 # ---------------------------------------------------------------
 
@@ -245,6 +318,7 @@ fn strip_digit_separators(text: String) -> String:
 # holds it, so concurrent scans never share state.
 struct Scanner:
     source: String
+    source_bytes: Bytes
     source_len: Int
     # whether a comment alone on its line comes back as a token
     keep_comments: Bool
@@ -314,37 +388,34 @@ impl Scanner:
         return b
 
     fn is_blank_line() -> Bool:
-        mut i := self.current_position
-        while i < self.source_len:
-            b := ord(self.source[i])
-            if b == 10 or b == 35:
-                return true
-            if b != 32 and b != 9:
-                return false
-            i += 1
-        return true
+        n := self.source_len
+        i := find_non_indent(self.source_bytes, self.current_position, n)
+        if i >= n:
+            return true
+        b := self.source_bytes[i]
+        return b == 10 or b == 35
 
     fn skip_to_next_line():
-        while self.current_position < self.source_len:
-            b := ord(self.source[self.current_position])
-            self.current_position += 1
-            if b == 10:
-                self.current_line += 1
-                self.current_column = 0
-                return
-            self.current_column += 1
+        start := self.current_position
+        n := self.source_len
+        if start >= n:
+            return
+        if self.source_bytes[start] == 10:
+            self.current_position = start + 1
+            self.current_line += 1
+            self.current_column = 0
+            return
+        i := find_newline(self.source_bytes, start + 1, n)
+        if i < n:
+            self.current_position = i + 1
+            self.current_line += 1
+            self.current_column = 0
+            return
+        self.current_position = n
+        self.current_column = self.current_column + (n - start)
 
     fn measure_indent() -> Int:
-        mut level := 0
-        mut i := self.current_position
-        while i < self.source_len:
-            b := ord(self.source[i])
-            if b == 32 or b == 9:
-                level += 1
-                i += 1
-            else:
-                return level
-        return level
+        return find_non_indent(self.source_bytes, self.current_position, self.source_len) - self.current_position
 
     fn skip_spaces():
         while self.current_position < self.source_len:
@@ -575,24 +646,17 @@ impl Scanner:
     # a comment from the `#` under the scanner to the end of its line
     fn scan_comment():
         start := self.current_position
-        while self.current_position < self.source_len:
-            if ord(self.source[self.current_position]) == 10:
-                break
-            self.current_position += 1
-            self.current_column += 1
-        self.emit("comment", self.source.substring(start, self.current_position))
+        i := find_newline(self.source_bytes, start + 1, self.source_len)
+        self.current_column = self.current_column + (i - start)
+        self.current_position = i
+        self.emit("comment", self.source.substring(start, i))
 
     # on a blank line, with keep_comments set: the comment the line holds, if
     # any, as a "comment" token, and then the rest of the line skipped like
     # any blank line, so the indent stack and the layout tokens stay as they
     # are without comments. false when the line holds no comment.
     fn scan_line_comment() -> Bool:
-        mut i := self.current_position
-        while i < self.source_len:
-            b := ord(self.source[i])
-            if b != 32 and b != 9:
-                break
-            i += 1
+        i := find_non_indent(self.source_bytes, self.current_position, self.source_len)
         if self.source_byte(i) != 35:
             return false
         self.current_column = self.current_column + i - self.current_position
@@ -733,92 +797,50 @@ impl Scanner:
 
     fn scan_string():
         start := self.current_position
-        self.current_position += 1
-        self.current_column += 1
+        start_col := self.current_column
+        n := self.source_len
+        mut pos := start + 1
 
-        # check for interpolation by peeking ahead
-        mut has_interpolation := false
-        mut i := self.current_position
-        mut found_string_boundary := false
-        while i < self.source_len:
-            if found_string_boundary:
+        while pos < n:
+            pos = find_string_special(self.source_bytes, pos, n)
+            if pos >= n:
                 break
-            sb := ord(self.source[i])
-            if sb == 92:
-                if i + 1 >= self.source_len:
-                    found_string_boundary = true
-                else:
-                    i = i + 2
-            elif sb == 123:
-                if i + 1 < self.source_len and ord(self.source[i + 1]) == 123:
-                    # `{{` is an escaped literal brace, not interpolation
-                    i = i + 2
-                else:
-                    has_interpolation = true
-                    found_string_boundary = true
-            elif sb == 34 or sb == 10:
-                found_string_boundary = true
-            else:
-                i += 1
-
-        if not has_interpolation:
-            # simple string
-            while self.current_position < self.source_len:
-                sb := ord(self.source[self.current_position])
-                if sb == 92:
-                    if self.current_position + 1 >= self.source_len:
-                        self.emit("err", "unterminated escape sequence")
-                        return
-                    self.check_escape()
-                    self.current_position = self.current_position + 2
-                    self.current_column = self.current_column + 2
-                elif sb == 34:
-                    self.current_position += 1
-                    self.current_column += 1
-                    self.emit("string_lit", self.source.substring(start, self.current_position))
-                    return
-                elif sb == 10:
-                    self.emit("err", "newline in string literal")
-                    return
-                else:
-                    self.current_position += 1
-                    self.current_column += 1
-            self.emit("err", "unterminated string literal")
-            return
-
-        # interpolated string: scan to the first {
-        mut found_interp_start := false
-        while self.current_position < self.source_len:
-            if found_interp_start:
-                break
-            sb := ord(self.source[self.current_position])
-            if sb == 92:
-                if self.current_position + 1 >= self.source_len:
-                    self.emit("err", "unterminated escape sequence in string interpolation")
+            b := self.source_bytes[pos]
+            if b == 34:
+                pos += 1
+                self.current_position = pos
+                self.current_column = start_col + (pos - start)
+                self.emit("string_lit", self.source.substring(start, pos))
+                return
+            elif b == 92:
+                self.current_position = pos
+                self.current_column = start_col + (pos - start)
+                if pos + 1 >= n:
+                    self.emit("err", "unterminated escape sequence")
                     return
                 self.check_escape()
-                self.current_position = self.current_position + 2
-                self.current_column = self.current_column + 2
-            elif sb == 123:
-                if self.current_position + 1 < self.source_len and ord(self.source[self.current_position + 1]) == 123:
-                    # `{{` is an escaped literal brace; keep scanning for a real `{`
-                    self.current_position = self.current_position + 2
-                    self.current_column = self.current_column + 2
+                pos += 2
+            elif b == 123:
+                if pos + 1 < n and self.source_bytes[pos + 1] == 123:
+                    # `{{` is an escaped literal brace, not interpolation
+                    pos += 2
                 else:
-                    found_interp_start = true
-            elif sb == 34 or sb == 10:
-                found_interp_start = true
+                    self.current_position = pos
+                    self.current_column = start_col + (pos - start)
+                    string_start_value := self.source.substring(start, pos)
+                    self.scan_interpolation_parts()
+                    self.emit("string_start", string_start_value)
+                    return
             else:
-                self.current_position += 1
-                self.current_column += 1
+                # b == 10 (newline)
+                self.current_position = pos
+                self.current_column = start_col + (pos - start)
+                self.emit("err", "newline in string literal")
+                return
 
-        # the string_start value runs from the opening quote to the {
-        string_start_value := self.source.substring(start, self.current_position)
-
-        # now scan the interpolation parts into pending pieces
-        self.scan_interpolation_parts()
-
-        self.emit("string_start", string_start_value)
+        self.current_position = n
+        self.current_column = start_col + (n - start)
+        self.emit("err", "unterminated string literal")
 
     # the backslash under the scanner, in a string's literal text, starts an
     # escape. one the language does not define queues a "bad_escape" token
@@ -838,8 +860,9 @@ impl Scanner:
         self.pending.push(Token(kind, value, line, column, offset, length))
 
     fn scan_interpolation_parts():
-        while self.current_position < self.source_len:
-            if ord(self.source[self.current_position]) != 123:
+        n := self.source_len
+        while self.current_position < n:
+            if self.source_bytes[self.current_position] != 123:
                 return
 
             # skip the {
@@ -849,35 +872,36 @@ impl Scanner:
             # scan the expression inside {}
             mut brace_depth := 1
             expression_start := self.current_position
+            expr_start_col := self.current_column
             # current_column counts the characters consumed on this line, so
             # the character after the brace sits one past it
             expression_line := self.current_line
             expression_column := self.current_column + 1
-            mut found_expr_end := false
-            while self.current_position < self.source_len:
-                if found_expr_end:
+            mut pos := expression_start
+            while pos < n:
+                pos = find_interp_expr_special(self.source_bytes, pos, n)
+                if pos >= n:
                     break
-                ib := ord(self.source[self.current_position])
-                if ib == 92 and self.current_position + 1 < self.source_len:
-                    # skip an escaped char so a `\"` or `\}` inside the
-                    # expression (e.g. a string argument's quotes) doesn't
-                    # throw off the brace matching
-                    self.current_position = self.current_position + 2
-                    self.current_column = self.current_column + 2
+                ib := self.source_bytes[pos]
+                if ib == 92:
+                    if pos + 1 < n:
+                        # skip an escaped char so a `\"` or `\}` inside the
+                        # expression (e.g. a string argument's quotes) doesn't
+                        # throw off the brace matching
+                        pos += 2
+                    else:
+                        pos += 1
                 elif ib == 123:
                     brace_depth += 1
-                    self.current_position += 1
-                    self.current_column += 1
-                elif ib == 125:
+                    pos += 1
+                else:
+                    # ib == 125 ('}')
                     brace_depth -= 1
                     if brace_depth == 0:
-                        found_expr_end = true
-                    else:
-                        self.current_position += 1
-                        self.current_column += 1
-                else:
-                    self.current_position += 1
-                    self.current_column += 1
+                        break
+                    pos += 1
+            self.current_position = pos
+            self.current_column = expr_start_col + (pos - expression_start)
 
             # the raw text, escapes and all: the parser undoes them, because
             # it is the only place that can walk a token's offset in the
@@ -886,7 +910,7 @@ impl Scanner:
             if expr_text.len() > 0:
                 self.queue_interpolation_token("interpolation_expr", expr_text, expression_line, expression_column, expression_start, expr_text.len())
 
-            if self.current_position >= self.source_len:
+            if self.current_position >= n:
                 return
 
             # skip the }
@@ -895,36 +919,38 @@ impl Scanner:
 
             # scan the string content after the }
             middle_start := self.current_position
+            mid_start_col := self.current_column
             middle_line := self.current_line
             middle_column := self.current_column + 1
-            mut found_middle_end := false
-            while self.current_position < self.source_len:
-                if found_middle_end:
+            pos = middle_start
+            while pos < n:
+                pos = find_string_special(self.source_bytes, pos, n)
+                if pos >= n:
                     break
-                sb := ord(self.source[self.current_position])
+                sb := self.source_bytes[pos]
                 if sb == 92:
-                    if self.current_position + 1 >= self.source_len:
+                    self.current_position = pos
+                    self.current_column = mid_start_col + (pos - middle_start)
+                    if pos + 1 >= n:
                         return
                     self.check_escape()
-                    self.current_position = self.current_position + 2
-                    self.current_column = self.current_column + 2
+                    pos += 2
                 elif sb == 123:
-                    if self.current_position + 1 < self.source_len and ord(self.source[self.current_position + 1]) == 123:
+                    if pos + 1 < n and self.source_bytes[pos + 1] == 123:
                         # `{{` is an escaped literal brace inside the trailing segment
-                        self.current_position = self.current_position + 2
-                        self.current_column = self.current_column + 2
+                        pos += 2
                     else:
-                        found_middle_end = true
-                elif sb == 34 or sb == 10:
-                    found_middle_end = true
+                        break
                 else:
-                    self.current_position += 1
-                    self.current_column += 1
+                    # sb == 34 or sb == 10
+                    break
+            self.current_position = pos
+            self.current_column = mid_start_col + (pos - middle_start)
 
-            if self.current_position >= self.source_len:
+            if self.current_position >= n:
                 return
 
-            end_b := ord(self.source[self.current_position])
+            end_b := self.source_bytes[self.current_position]
             if end_b == 34:
                 end_text := self.source.substring(middle_start, self.current_position)
                 self.current_position += 1
@@ -1353,3 +1379,47 @@ test "tasks lex at the same time without sharing state":
     tb := spawn lex_rounds(b, 200)
     assert_eq(await ta, want_a)
     assert_eq(await tb, want_b)
+
+test "long strings, comments, interpolations, and indents across 16-byte SIMD boundaries":
+    # 36-byte plain string, trailing comment > 32 bytes, and 20-space indent
+    long_str := "\"0123456789abcdef0123456789abcdef0123\""
+    long_cmt := "# 0123456789abcdef0123456789abcdef comment"
+    src := "if a:\n                    x := " + long_str + " " + long_cmt + "\n                    # line comment past sixteen bytes\ny\n"
+    toks := lex(src)
+    assert_eq(kinds_and_values(toks), "kw_if if,identifier a,colon :,newline ,indent ,identifier x,colon_eq :=,string_lit " + long_str + ",comment " + long_cmt + ",newline ,dedent ,identifier y,newline ,eof ")
+    # verify line/column/offset tracking past multi-block SIMD skips
+    assert_eq(toks[5].line, 2)
+    assert_eq(toks[5].column, 21)
+    assert_eq(toks[7].line, 2)
+    assert_eq(toks[7].column, 26)
+    assert_eq(toks[7].len, 38)
+    assert_eq(toks[8].line, 2)
+    assert_eq(toks[8].column, 65)
+    assert_eq(toks[8].len, long_cmt.len())
+    assert_eq(toks[11].line, 4)
+    assert_eq(toks[11].column, 1)
+
+    # lex_with_comments preserves a deeply-indented long comment line
+    with := lex_with_comments(src)
+    assert_eq(with[10].kind, "comment")
+    assert_eq(with[10].value, "# line comment past sixteen bytes")
+    assert_eq(with[10].line, 3)
+    assert_eq(with[10].column, 21)
+
+    # interpolated string with >16-byte literal prefix, expression, mid, bad escape, and end
+    interp := "\"0123456789abcdef01{{long_identifier_name}}fedcba9876543210\\q{{z}}0123456789abcdef\""
+    itoks := lex(interp)
+    assert_eq(kinds_and_values(itoks), "string_start \"0123456789abcdef01,interpolation_expr long_identifier_name,bad_escape unknown escape sequence '\\q' in a string literal,string_mid fedcba9876543210\\q,interpolation_expr z,string_end 0123456789abcdef,eof ")
+    assert_eq(itoks[0].len, interp.len())
+    assert_eq(itoks[1].column, 21)
+    assert_eq(itoks[2].offset, 57)
+    assert_eq(itoks[2].column, 58)
+    assert_eq(itoks[2].len, 2)
+
+    # escaped double-brace, newline error, and trailing backslash past byte 16
+    assert_eq(kinds_and_values(lex("\"0123456789abcdef{{{{lit}}}}tail\"")), "string_lit \"0123456789abcdef{{{{lit}}}}tail\",eof ")
+    assert_eq(kinds_and_values(lex("\"0123456789abcdef01\nz")), "err newline in string literal,newline ,identifier z,eof ")
+    assert_eq(kinds_and_values(lex("\"0123456789abcdef01\\")), "err unterminated escape sequence,err \\,eof ")
+    assert_eq(kinds_and_values(lex("# eof comment past sixteen bytes")), "eof ")
+    assert_eq(kinds_and_values(lex_with_comments("# eof comment past sixteen bytes")), "comment # eof comment past sixteen bytes,eof ")
+    assert_eq(kinds_and_values(lex("x # eof comment past sixteen bytes")), "identifier x,comment # eof comment past sixteen bytes,eof ")

@@ -42,30 +42,11 @@ fn make_zeros(n: Int) -> List[Int]:
 ZEROS_256 := make_zeros(256)
 ZEROS_1024 := make_zeros(1024)
 
-# floor(log2(v)) + 1 for v >= 1; 0 for v == 0.
+# floor(log2(v)) + 1 for v >= 1; 0 for v <= 0.
 fn bit_length(v: Int) -> Int:
     if v <= 0:
         return 0
-    mut x := v
-    mut n := 1
-    if x >= 4294967296:
-        x = bits.shr(x, 32)
-        n = n + 32
-    if x >= 65536:
-        x = bits.shr(x, 16)
-        n = n + 16
-    if x >= 256:
-        x = bits.shr(x, 8)
-        n = n + 8
-    if x >= 16:
-        x = bits.shr(x, 4)
-        n = n + 4
-    if x >= 4:
-        x = bits.shr(x, 2)
-        n = n + 2
-    if x >= 2:
-        n += 1
-    return n
+    return 64 - v.leading_zeros()
 
 # the window log the frame header advertises: the smallest power of two
 # covering the whole content, clamped to [10, 24]. the match finder caps
@@ -109,13 +90,11 @@ fn all_same(raw: Bytes, start: Int, end: Int) -> Bool:
     if end - start < 2:
         return end - start == 1
     first := raw[start]
-    # eight-at-a-time: a word of the repeated byte against the data words.
-    pattern := first.wrapping_mul(72340172838076673)
     mut i := start
-    while i + 8 <= end:
-        if bytes_read_word(raw, i, 8) != pattern:
+    while i + 16 <= end:
+        if bytes.mask_eq16(raw, i, first) != 65535:
             return false
-        i = i + 8
+        i += 16
     while i < end:
         if raw[i] != first:
             return false
@@ -718,16 +697,7 @@ fn match_length(raw: Bytes, src: Int, at: Int, have: Int, end: Int) -> Int:
     while at + len + 8 <= end:
         diff := bits.xor(bytes_read_word(raw, src + len, 8), bytes_read_word(raw, at + len, 8))
         if diff != 0:
-            mut d := diff
-            if bits.band(d, 4294967295) == 0:
-                d = bits.shr(d, 32)
-                len = len + 4
-            if bits.band(d, 65535) == 0:
-                d = bits.shr(d, 16)
-                len = len + 2
-            if bits.band(d, 255) == 0:
-                len += 1
-            return len
+            return len + bits.shr(diff.trailing_zeros(), 3)
         len = len + 8
     while at + len < end and raw[src + len] == raw[at + len]:
         len += 1

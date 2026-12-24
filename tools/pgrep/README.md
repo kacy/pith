@@ -36,23 +36,23 @@ pith build tools/pgrep/pgrep.pith
 
 ## Benchmarks
 
-Measured on 2026-12-24 on a Ryzen 9 9950X (median of 7 interleaved warm runs writing to a pipe, verified for identical output or match counts across `pgrep`, Blood `v0.0.22` `bgrep`, `ripgrep 16.0.0`, and `GNU grep 3.12`; directory walks pass `--no-ignore --hidden` to `pgrep`, `bgrep`, and `rg` so all four tools search the same files):
+Measured on 2026-12-24 (`aac3d97d`) on a Ryzen 9 9950X (median of 7 interleaved warm runs writing to a pipe, verified for identical output or match counts across `pgrep`, Blood `v0.0.22` `bgrep`, `ripgrep 16.0.0`, and `GNU grep 3.12`; directory walks pass `--no-ignore --hidden` to `pgrep`, `bgrep`, and `rg` so all four tools search the same files):
 
 | Benchmark | `pgrep` | `bgrep` (Blood 0.0.22) | `rg 16.0.0` | `GNU grep 3.12` | `pgrep/bgrep` | `pgrep/rg` | `grep/pgrep` |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `std/` literal `-l` | 2.61 ms | 2.69 ms | 4.09 ms | 4.56 ms | 0.97x | 0.64x | 1.74x |
-| `std/` literal `-c` | 2.70 ms | 2.74 ms | 3.63 ms | 5.29 ms | 0.98x | 0.74x | 1.96x |
-| `std/` literal lines (`-n`) | 2.56 ms | 2.24 ms | 3.44 ms | 5.85 ms | 1.14x | 0.74x | 2.29x |
-| `/usr/include` literal `-l` | 156.53 ms | 144.60 ms | 143.03 ms | 685.44 ms | 1.08x | 1.09x | 4.38x |
-| `/usr/include` `-i` literal `-c` | 161.50 ms | 148.30 ms | 144.58 ms | 763.37 ms | 1.09x | 1.12x | 4.73x |
-| 102 MB literal `-c` (1w) | 10.95 ms | 6.45 ms | 7.57 ms | 25.83 ms | 1.70x | 1.45x | 2.36x |
-| 102 MB literal `-c` (default) | 11.15 ms | 4.00 ms | 7.53 ms | 25.04 ms | 2.79x | 1.48x | 2.25x |
-| 102 MB literal lines | 11.17 ms | 4.96 ms | 7.80 ms | 25.54 ms | 2.25x | 1.43x | 2.29x |
-| 102 MB `-i` literal `-c` | 13.11 ms | 5.68 ms | 34.30 ms | 51.80 ms | 2.31x | 0.38x | 3.95x |
-| 102 MB regex `ERROR\|WARN` `-c` | 17.80 ms | 4.30 ms | 10.25 ms | 6.40 ms | 4.14x | 1.74x | 0.36x |
-| 102 MB regex `ERROR.*500` `-c` | 19.05 ms | 4.54 ms | 8.47 ms | 6.69 ms | 4.20x | 2.25x | 0.35x |
+| `std/` literal `-l` | 2.50 ms | 2.40 ms | 4.09 ms | 4.47 ms | 1.04x | 0.61x | 1.79x |
+| `std/` literal `-c` | 2.63 ms | 2.52 ms | 3.30 ms | 5.07 ms | 1.04x | 0.80x | 1.93x |
+| `std/` literal lines (`-n`) | 2.58 ms | 2.16 ms | 4.15 ms | 5.93 ms | 1.19x | 0.62x | 2.30x |
+| `/usr/include` literal `-l` | 178.77 ms | 146.18 ms | 133.48 ms | 655.80 ms | 1.22x | 1.34x | 3.67x |
+| `/usr/include` `-i` literal `-c` | 169.28 ms | 148.57 ms | 147.20 ms | 788.51 ms | 1.14x | 1.15x | 4.66x |
+| 102 MB literal `-c` (1w) | 7.92 ms | 6.41 ms | 7.64 ms | 25.78 ms | 1.24x | 1.04x | 3.25x |
+| 102 MB literal `-c` (default/16w) | 11.04 ms | 4.03 ms | 8.04 ms | 25.54 ms | 2.74x | 1.37x | 2.31x |
+| 102 MB literal lines | 11.00 ms | 5.06 ms | 8.05 ms | 25.93 ms | 2.17x | 1.37x | 2.36x |
+| 102 MB `-i` literal `-c` | 12.39 ms | 5.82 ms | 34.25 ms | 52.66 ms | 2.13x | 0.36x | 4.25x |
+| 102 MB regex `ERROR\|WARN` `-c` | 11.37 ms | 4.21 ms | 10.54 ms | 6.45 ms | 2.70x | 1.08x | 0.57x |
+| 102 MB regex `ERROR.*500` `-c` | 11.64 ms | 4.26 ms | 8.25 ms | 6.60 ms | 2.73x | 1.41x | 0.57x |
 
-On the 102 MB single-file workloads, `pgrep` intentionally uses chunked `pread(2)` rather than `mmap` so concurrent truncation cannot raise `SIGBUS`, which costs a kernel copy relative to `bgrep`'s parallel `mmap` scans. On `std/`, `pgrep` leads `ripgrep` and `GNU grep` across all three cases and edges out `bgrep` on `-l` and `-c`. On `/usr/include`, `pgrep` sits within 8-12% of `bgrep` and `ripgrep` and runs 4.4-4.7x faster than `GNU grep`. On the 102 MB file, `pgrep` beats `ripgrep` 2.6x on case-insensitive literal search and beats `GNU grep` 2.2-4.0x on all literal cases, while trailing `bgrep`, `ripgrep`, and `GNU grep` on the two regex cases.
+On the 102 MB single-file workloads, `pgrep` intentionally uses chunked `pread(2)` rather than `mmap` so concurrent truncation cannot raise `SIGBUS`, which costs a kernel copy relative to `bgrep`'s parallel `mmap` scans. Even without `mmap`, single-worker `pgrep` scans the 102 MB literal count in `7.92 ms` (`1.04x` `ripgrep` and `3.25x` faster than `GNU grep`), and 102 MB regex `ERROR|WARN` runs in `11.37 ms` (`1.08x` `ripgrep`, with `ERROR.*500` at `11.64 ms`, `1.41x` `ripgrep`). On `std/`, `pgrep` runs `1.25-1.64x` faster than `ripgrep` and `1.79-2.30x` faster than `GNU grep`, within `4-19%` of `bgrep`. On `/usr/include`, `pgrep` runs `3.7-4.7x` faster than `GNU grep` while trailing `bgrep` by `14-22%` and `ripgrep` by `15-34%`. On 102 MB case-insensitive literal search, `pgrep` beats `ripgrep` `2.8x` (`12.39` vs `34.25 ms`) and `GNU grep` `4.3x` (`52.66 ms`), while trailing `bgrep`'s `mmap` scans and `GNU grep` on the two regex cases.
 
 ## Testing
 

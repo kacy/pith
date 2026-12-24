@@ -25,19 +25,19 @@ pith build tools/pdu/pdu.pith
 
 ## Benchmarks
 
-Measured on 2026-12-24 on a Ryzen 9 9950X (median of 7 interleaved warm runs, comparing `pdu`, Blood `v0.0.22` `bdu`, and `GNU du 9.12` on apparent byte totals):
+Measured on 2026-12-24 (`aac3d97d`) on a Ryzen 9 9950X (median of 7 interleaved warm runs, comparing `pdu`, Blood `v0.0.22` `bdu`, and `GNU du 9.12` on apparent byte totals):
 
-| Benchmark | `pdu` | `bdu` (Blood 0.0.22) | `GNU du 9.12` | `pdu/bdu` | `du/pdu` |
-|---|---:|---:|---:|---:|---:|
-| `/usr/share/doc` apparent bytes (`-sb`) | 5.35 ms | 4.08 ms | 14.31 ms | 1.31x | 2.67x |
-| `std/` apparent bytes (`-sb`) | 0.76 ms | 1.21 ms | 0.77 ms | 0.63x | 1.01x |
-| `self-host/` apparent bytes (`-sb`) | 0.51 ms | 0.55 ms | 0.52 ms | 0.93x | 1.00x |
-| `/usr/include` apparent bytes (`-sb`) | 22.80 ms | 14.33 ms | 77.05 ms | 1.59x | 3.38x |
-| `/usr/include` depth 1 (`-b -d 1`) | 18.55 ms | 13.80 ms | 75.35 ms | 1.34x | 4.06x |
-| `/usr/include` human summary (`-sh`) | 20.91 ms | 14.25 ms | 84.36 ms | 1.47x | 4.03x |
-| `/usr/include` `-sb` (1 worker) | 81.35 ms | 76.45 ms | 77.67 ms | 1.06x | 0.95x |
+| Benchmark | `pdu` | `bdu` (Blood 0.0.22) | `GNU du 9.12` | `pdu/bdu` | `du/pdu` | Totals (`pdu` / `bdu` / `du`) |
+|---|---:|---:|---:|---:|---:|---|
+| `/usr/share/doc` apparent bytes (`-sb`) | 5.42 ms | 3.96 ms | 14.68 ms | 1.37x | 2.71x | `267402265 / 267402265 / 267402265` |
+| `std/` apparent bytes (`-sb`) | 0.80 ms | 1.17 ms | 0.81 ms | 0.68x | 1.02x | `5128177 / 5128177 / 5128177` |
+| `self-host/` apparent bytes (`-sb`) | 0.50 ms | 0.53 ms | 0.48 ms | 0.94x | 0.97x | `50522411 / 50522411 / 50522411` |
+| `/usr/include` apparent bytes (`-sb`) | 20.15 ms | 13.96 ms | 75.59 ms | 1.44x | 3.75x | `493152197 / 493150079 / 493150079` |
+| `/usr/include` depth 1 (`-b -d 1`) | 21.42 ms | 14.22 ms | 80.67 ms | 1.51x | 3.77x | `493152197 / 493150079 / 493150079` |
+| `/usr/include` human summary (`-sh`) | 20.70 ms | 14.44 ms | 75.95 ms | 1.43x | 3.67x | `470M / 471M / 471M` |
+| `/usr/include` `-sb` (1 worker) | 70.98 ms | 71.62 ms | 77.43 ms | 0.99x | 1.09x | `493150079 / 493150079 / 493150079` |
 
-Note: `/usr/share/doc`, `std/`, and `self-host/` match `bdu` and `du -sb` to the exact byte. Trees with hardlinked inodes (such as `/usr/include`) differ slightly (`493,152,197` vs `493,150,079` bytes) because `bdu` and GNU `du` deduplicate hardlinks by inode. On `/usr/share/doc` and `/usr/include`, `pdu` runs 2.7-4.1x faster than `GNU du` while trailing `bdu` by 31-59%; on `std/` and `self-host/`, `pdu` is fastest of the three.
+Note: `/usr/share/doc`, `std/`, `self-host/`, and single-worker `/usr/include` (`-w 1`) match `bdu` and `du -sb` to the exact byte (`493,150,079` bytes on `/usr/include`). Multi-worker `pdu` on `/usr/include` still has a small ~2.1 KB hardlink double-count difference across workers (`493,152,197` vs `493,150,079` bytes, and `470M` vs `471M` on `-sh` from whole-MiB truncation) because each worker calls `std.fs.tree_usage` independently on its subtree rather than sharing one cross-worker inode set. On `/usr/include`, multi-worker `pdu` runs 3.7-3.8x faster than `GNU du` (2.7x faster on `/usr/share/doc`) while trailing `bdu` by 37-51%; `pdu` beats `bdu` on `std/` (`0.80` vs `1.17 ms`), `self-host/` (`0.50` vs `0.53 ms`), and single-worker `/usr/include` (`70.98` vs `71.62 ms`, 1.09x faster than `GNU du`).
 
 ## Testing
 

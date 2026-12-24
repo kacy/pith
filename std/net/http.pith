@@ -50,6 +50,11 @@ pub MIME_WEBP := "image/webp"
 pub MIME_WASM := "application/wasm"
 pub MIME_BINARY := "application/octet-stream"
 HTTP_FILE_STREAM_CHUNK_SIZE := 4096
+# how much of a file is read at a time when its content is served (matches the
+# 64 KiB PoolSlot.io_bufs floor so pread streaming loops recycle one buffer).
+FILE_READ_CHUNK := 65536
+# control bytes forbidden in HTTP header names and values (CR, LF, NUL).
+HEADER_CONTROL_CHARS := "\r\n\0"
 
 # request-size limits for the http/1.1 server paths (plaintext and tls). they
 # bound how much one request can make the server buffer, so a client cannot
@@ -369,12 +374,6 @@ fn serialize_cookie(item: Cookie) -> String:
         out = out + "; SameSite=" + item.same_site_value
     return out
 
-fn streamed_file_info(file_path: String) -> fs.Info!:
-    meta := fs.info(file_path)!
-    if meta.is_dir:
-        fail "http file response path must be a file: " + file_path
-    return meta
-
 fn static_file_response(response: HttpResponse, file_path: String) -> HttpResponse:
     return response.content_type(content_type_for_path(file_path))
 
@@ -432,14 +431,12 @@ fn bytes_starts_with_at(data: Bytes, start: Int, needle: Bytes) -> Bool:
     return true
 
 fn find_bytes(data: Bytes, start: Int, needle: Bytes) -> Int:
-    if needle.len() == 0:
+    nlen := needle.len()
+    if nlen == 0:
         return start
-    mut pos := start
-    while pos + needle.len() <= data.len():
-        if bytes_starts_with_at(data, pos, needle):
-            return pos
-        pos += 1
-    return -1
+    if nlen == 1:
+        return bytes.index_of_byte_from(data, needle[0], start)
+    return bytes.index_of_from(data, needle, start)
 
 # cap how many parts a single multipart/form-data body may contain, so a crafted
 # upload packed with tiny boundaries cannot force unbounded allocations or CPU.
@@ -447,17 +444,33 @@ MAX_MULTIPART_PARTS := 4096
 
 # where a part's header block ends: the first blank line from `start`, CRLF or
 # bare LF. answers [where the blank line starts, its length], or [] when the
-# headers never end. scanned in a single forward pass so a CRLF body never scans
+# headers never end. scans 16 bytes at a time for LF so a CRLF body never scans
 # to EOF looking for bare LF on every part.
 fn multipart_header_bounds(data: Bytes, start: Int) -> List[Int]:
     n := data.len()
-    mut i := start
-    while i < n:
-        b := data[i]
-        if b == 13 and i + 3 < n and data[i + 1] == 10 and data[i + 2] == 13 and data[i + 3] == 10:
-            return [i, 4]
-        if b == 10 and i + 1 < n and data[i + 1] == 10:
-            return [i, 2]
+    base := if start < 0: 0 else: start
+    if base >= n:
+        return []
+    mut i := base
+    while i + 16 <= n:
+        mut m := bytes.mask_eq16(data, i, 10)
+        while m != 0:
+            j := i + m.trailing_zeros()
+            if j + 1 < n:
+                next := data[j + 1]
+                if next == 10:
+                    return [j, 2]
+                if next == 13 and j > base and data[j - 1] == 13 and j + 2 < n and data[j + 2] == 10:
+                    return [j - 1, 4]
+            m = bit_and(m, m - 1)
+        i += 16
+    while i + 1 < n:
+        if data[i] == 10:
+            next := data[i + 1]
+            if next == 10:
+                return [i, 2]
+            if next == 13 and i > base and data[i - 1] == 13 and i + 2 < n and data[i + 2] == 10:
+                return [i - 1, 4]
         i += 1
     return []
 
@@ -482,19 +495,16 @@ fn parse_header_text_map(text: String) -> Map[String, String]:
 # the next boundary delimiter from `start`, with the line ending before it,
 # which belongs to the delimiter rather than the part body (rfc 2046 5.1.1).
 # answers [where that line ending starts, its length], or [] when there is
-# none. anchors on LF first and verifies `--boundary` immediately after it so
-# hostile bodies without matching line-start markers stay strictly O(N).
-fn multipart_find_next_boundary(data: Bytes, start: Int, marker: Bytes) -> List[Int]:
-    n := data.len()
-    mlen := marker.len()
-    mut i := start
-    while i + 1 + mlen <= n:
-        if data[i] == 10 and bytes_starts_with_at(data, i + 1, marker):
-            if i > start and data[i - 1] == 13:
-                return [i - 1, 2]
-            return [i, 1]
-        i += 1
-    return []
+# none. `lf_marker` is "\n--" + boundary, so a single SIMD substring search
+# anchors directly on LF + marker and stays strictly O(N) on hostile bodies.
+fn multipart_find_next_boundary(data: Bytes, start: Int, lf_marker: Bytes) -> List[Int]:
+    base := if start < 0: 0 else: start
+    hit := bytes.index_of_from(data, lf_marker, base)
+    if hit < 0:
+        return []
+    if hit > base and data[hit - 1] == 13:
+        return [hit - 1, 2]
+    return [hit, 1]
 
 fn multipart_consume_newline(data: Bytes, start: Int) -> Int:
     if start + 1 < data.len() and data[start] == 13 and data[start + 1] == 10:
@@ -506,12 +516,13 @@ fn multipart_consume_newline(data: Bytes, start: Int) -> Int:
 # parse multipart bodies without decoding the part payloads.
 fn parse_multipart_parts(body: Bytes, boundary: String) -> List[MultipartPart]!:
     marker := bytes.from_string_utf8("--" + boundary)
+    lf_marker := bytes.from_string_utf8("\n--" + boundary)
     closing := bytes.from_string_utf8("--")
     mut first := -1
     if bytes_starts_with_at(body, 0, marker):
         first = 0
     else:
-        found := multipart_find_next_boundary(body, 0, marker)
+        found := multipart_find_next_boundary(body, 0, lf_marker)
         if found.len() == 2:
             first = found[0] + found[1]
     if first < 0:
@@ -539,7 +550,7 @@ fn parse_multipart_parts(body: Bytes, boundary: String) -> List[MultipartPart]!:
         filename := header_param_value(disposition, "filename")
         content_type := header_lookup(headers, "Content-Type")
         body_start := header_bounds[0] + header_bounds[1]
-        next_boundary := multipart_find_next_boundary(body, body_start, marker)
+        next_boundary := multipart_find_next_boundary(body, body_start, lf_marker)
         if next_boundary.len() != 2:
             fail "multipart closing boundary not found"
         part_body := body.slice(body_start, next_boundary[0])
@@ -551,11 +562,7 @@ fn parse_multipart_parts(body: Bytes, boundary: String) -> List[MultipartPart]!:
     return parts
 
 fn has_header_crlf_or_nul(text: String) -> Bool:
-    for i in 0..text.len():
-        b := ord(text[i])
-        if b == 0 or b == 10 or b == 13:
-            return true
-    return false
+    return pith_cstring_index_of_any_from(text, HEADER_CONTROL_CHARS, 0) >= 0
 
 fn is_valid_multipart_header_name(name: String) -> Bool:
     if name.len() == 0:
@@ -973,8 +980,16 @@ fn byte_eq(data: Bytes, idx: Int, value: Int) -> Bool:
 fn decode_utf8(data: Bytes) -> String!:
     return data.to_string_utf8()!
 fn find_byte(data: Bytes, start: Int, value: Int) -> Int:
-    mut i := start
-    while i < data.len():
+    n := data.len()
+    mut i := if start < 0: 0 else: start
+    if i >= n:
+        return -1
+    while i + 16 <= n:
+        m := bytes.mask_eq16(data, i, value)
+        if m != 0:
+            return i + m.trailing_zeros()
+        i += 16
+    while i < n:
         if data[i] == value:
             return i
         i += 1
@@ -1084,14 +1099,23 @@ fn ascii_lower(value: Int) -> Int:
         return value + 32
     return value
 fn request_line_end(raw_head: Bytes) -> Int:
+    n := raw_head.len()
     mut i := 0
-    while i < raw_head.len():
-        if byte_eq(raw_head, i, 10):
-            if i > 0 and byte_eq(raw_head, i - 1, 13):
+    while i + 16 <= n:
+        m := bytes.mask_eq16(raw_head, i, 10)
+        if m != 0:
+            nl := i + m.trailing_zeros()
+            if nl > 0 and raw_head[nl - 1] == 13:
+                return nl - 1
+            return nl
+        i += 16
+    while i < n:
+        if raw_head[i] == 10:
+            if i > 0 and raw_head[i - 1] == 13:
                 return i - 1
             return i
         i += 1
-    return raw_head.len()
+    return n
 fn headers_block_start(raw_head: Bytes) -> Int:
     n := raw_head.len()
     mut start := request_line_end(raw_head)
@@ -2345,10 +2369,13 @@ fn read_exact_from_tls(conn: tls.Conn, count: Int) -> Bytes!:
 fn sep_end_from(data: Bytes, start: Int, sep: Bytes) -> Int:
     if sep.is_empty():
         return io.head_end(data, start)
-    at := bytes.index_of(data.slice(start, data.len()), sep)
+    base := if start < 0: 0 else: start
+    if base >= data.len():
+        return -1
+    at := if sep.len() == 1: bytes.index_of_byte_from(data, sep[0], base) else: bytes.index_of_from(data, sep, base)
     if at < 0:
         return -1
-    return start + at + sep.len()
+    return at + sep.len()
 
 # `cap` bounds the bytes read before the separator, so a tls peer that
 # never sends it cannot grow the buffer without bound; 0 or less means no limit.
@@ -3192,14 +3219,21 @@ impl HttpResponse:
 # the way out so a crafted value degrades to a harmless single-line header. the
 # common case, a value with no control bytes, returns the string untouched.
 fn strip_header_controls(text: String) -> String:
-    if text.index_of("\r") < 0 and text.index_of("\n") < 0 and text.index_of(chr(0)) < 0:
+    first := pith_cstring_index_of_any_from(text, HEADER_CONTROL_CHARS, 0)
+    if first < 0:
         return text
-    out := bytes.buffer()
-    for i in 0..text.len():
-        b := ord(text[i])
-        if b != 13 and b != 10 and b != 0:
-            out.write_byte(b) catch 0
-    return out.take_bytes().to_string_utf8() catch ""
+    n := text.len()
+    mut out := if first > 0: text.substring(0, first) else: ""
+    mut pos := first + 1
+    while pos < n:
+        hit := pith_cstring_index_of_any_from(text, HEADER_CONTROL_CHARS, pos)
+        if hit < 0:
+            out = out + text.substring(pos, n)
+            break
+        if hit > pos:
+            out = out + text.substring(pos, hit)
+        pos = hit + 1
+    return out
 
 # serialize the head of a response written outside a keep-alive serve loop: a
 # Connection the handler set is kept, else the head says close.
@@ -4599,12 +4633,28 @@ pub fn send_file_stream(writer: BufferedBytesWriter, response: HttpResponse, fil
     head_written := send_sized_response_head(writer, response, content_length)!
     return head_written + write_file_body(writer, file)!
 
-# opens a file, sends it as a fixed-size response body, and closes it afterwards.
+fn write_read_file_body(writer: BufferedBytesWriter, rf: fs.ReadFile) -> Int!:
+    mut pos := 0
+    mut written := 0
+    mut chunk := bytes.empty()
+    while pos < rf.size:
+        take := min(FILE_READ_CHUNK, rf.size - pos)
+        chunk = rf.pread(pos, take)!
+        if chunk.is_empty():
+            break
+        n := chunk.len()
+        written = written + writer.write_all_bytes(chunk)!
+        chunk = bytes.empty()
+        pos += n
+    writer.flush()!
+    return written
+
+# opens a regular file, sends it as a fixed-size response body, and closes it afterwards.
 pub fn send_file_path(writer: BufferedBytesWriter, response: HttpResponse, file_path: String) -> Int!:
-    meta := streamed_file_info(file_path)!
-    file := fs.open(file_path)!
-    defer file.close()
-    return send_file_stream(writer, response, file, meta.size)!
+    rf := fs.open_read(file_path)!
+    defer rf.close()
+    head_written := send_sized_response_head(writer, response, rf.size)!
+    return head_written + write_read_file_body(writer, rf)!
 
 # guesses a content type from the path and streams the file without buffering it.
 pub fn send_static_path(writer: BufferedBytesWriter, response: HttpResponse, file_path: String) -> Int!:
@@ -4714,9 +4764,18 @@ pub fn detect_content_type(data: Bytes) -> String:
         return "application/x-gzip"
     if bytes_have_prefix(data, [0, 97, 115, 109]):
         return MIME_WASM
-    for i in 0..end:
+    mut i := 0
+    while i + 16 <= end:
+        mut m := bytes.mask_lt16(data, i, 32)
+        while m != 0:
+            if is_binary_byte(data[i + m.trailing_zeros()]):
+                return MIME_BINARY
+            m = bit_and(m, m - 1)
+        i += 16
+    while i < end:
         if is_binary_byte(data[i]):
             return MIME_BINARY
+        i += 1
     if at < end and looks_like_json(data, at, end):
         return MIME_JSON
     return "text/plain; charset=utf-8"
@@ -4724,9 +4783,6 @@ pub fn detect_content_type(data: Bytes) -> String:
 # ===============================================================
 # Serving files and content
 # ===============================================================
-
-# how much of a file is read at a time when its content is served.
-FILE_READ_CHUNK := 65536
 
 # file content longer than this is sent as it is read, a chunk at a time. a
 # response that held the whole file cost its size in memory for as long as the
@@ -4753,34 +4809,54 @@ fn source_range(src: ContentSource, start: Int, length: Int) -> Bytes!:
         return src.data.slice(start, start + length)
     return read_file_range(src.file_path, start, length)
 
-# read `length` bytes from `start` of a file.
-fn read_file_range(file_path: String, start: Int, length: Int) -> Bytes!:
+# read exactly `length` bytes starting at `start` from an open `ReadFile`.
+fn pread_exact_range(rf: fs.ReadFile, file_path: String, start: Int, length: Int) -> Bytes!:
+    if length <= 0:
+        return bytes.empty()
+    if start >= 0 and (start > rf.size or length > rf.size - start):
+        fail "file ended before the requested range: " + file_path
+    first := rf.pread(start, length)!
+    if first.len() == length:
+        return first
+    if first.is_empty():
+        fail "file ended before the requested range: " + file_path
     out := bytes.buffer_with_capacity(length)
     errdefer out.free()
-    # one call reads at most 256 MB
+    out.write(first)!
+    mut chunk := bytes.empty()
     while out.len() < length:
-        chunk := fs.read_bytes_range(file_path, start + out.len(), length - out.len())!
+        chunk = rf.pread(start + out.len(), length - out.len())!
         if chunk.is_empty():
             fail "file ended before the requested range: " + file_path
         out.write(chunk)!
+        chunk = bytes.empty()
     return out.take_bytes()
 
-# write `length` bytes from `start` of an open file to `out`. there is no seek,
-# so the bytes before `start` are read and dropped. the file stays the one that
-# was opened, so replacing it during a download does not mix the two.
-fn copy_file_range(file: FileStream, start: Int, length: Int, out: io.BytesWriter) -> Int!:
-    defer file.close()
-    reader := file.buffered_bytes_reader_chunked(FILE_READ_CHUNK)
-    defer reader.free()
-    mut at := 0
-    while at < start + length:
-        ahead := if at < start: start - at else: start + length - at
-        chunk := reader.read_bytes(min(FILE_READ_CHUNK, ahead))!
+# read `length` bytes from `start` of a file via positional pread(2).
+fn read_file_range(file_path: String, start: Int, length: Int) -> Bytes!:
+    if length <= 0:
+        return bytes.empty()
+    rf := fs.open_read(file_path)!
+    defer rf.close()
+    return pread_exact_range(rf, file_path, start, length)!
+
+# write `length` bytes from `start` of an open regular file to `out` via
+# positional pread(2). the file stays the one that was opened, so replacing it
+# during a download does not mix the two.
+fn copy_file_range(rf: fs.ReadFile, start: Int, length: Int, out: io.BytesWriter) -> Int!:
+    defer rf.close()
+    mut pos := start
+    end := start + length
+    mut chunk := bytes.empty()
+    while pos < end:
+        take := min(FILE_READ_CHUNK, end - pos)
+        chunk = rf.pread(pos, take)!
         if chunk.is_empty():
             fail "http: file ended before the requested range"
-        if at >= start:
-            out.write_bytes(chunk)!
-        at += chunk.len()
+        n := chunk.len()
+        out.write_bytes(chunk)!
+        chunk = bytes.empty()
+        pos += n
     return length
 
 # `resp` carrying `length` bytes from `start` of `src`: as its body, or for a
@@ -4789,8 +4865,8 @@ fn copy_file_range(file: FileStream, start: Int, length: Int, out: io.BytesWrite
 fn with_source_range(resp: HttpResponse, src: ContentSource, start: Int, length: Int) -> HttpResponse!:
     if src.file_path == "" or length <= FILE_STREAM_MIN or not serving_request:
         return resp.with_body_bytes(source_range(src, start, length)!)
-    file := fs.open(src.file_path)!
-    return stream_response(resp.header("Content-Length", length.to_string()), fn(out: io.BytesWriter) => copy_file_range(file, start, length, out))
+    rf := fs.open_read(src.file_path)!
+    return stream_response(resp.header("Content-Length", length.to_string()), fn(out: io.BytesWriter) => copy_file_range(rf, start, length, out))
 
 # the value of `text` when it is one or more ascii digits and fits an Int
 # with room to spare, else -1.
@@ -4985,42 +5061,16 @@ fn content_range(start: Int, length: Int, size: Int) -> String:
 
     return "bytes {start}-{start + length - 1}/{size}"
 
-# read all planned ranges from `file_path` in a single forward pass so a
-# multi-range request never reads more than one pass of the file regardless of
-# how many ranges (up to MAX_RANGES) are requested or how they are ordered.
+# read all planned ranges from `file_path` over one open regular-file handle
+# via positional pread(2), touching only the requested byte spans regardless
+# of where they sit in the file or how they are ordered.
 fn read_file_ranges_single_pass(file_path: String, plan: RangePlan) -> List[Bytes]!:
+    rf := fs.open_read(file_path)!
+    defer rf.close()
     k := plan.starts.len()
-    mut bufs: List[ByteBuffer] := []
-    mut max_end := 0
-    for i in 0..k:
-        bufs.push(bytes.buffer_with_capacity(plan.lengths[i]))
-        end := plan.starts[i] + plan.lengths[i]
-        if end > max_end:
-            max_end = end
-    file := fs.open(file_path)!
-    defer file.close()
-    reader := file.buffered_bytes_reader_chunked(FILE_READ_CHUNK)
-    defer reader.free()
-    mut offset := 0
-    while offset < max_end:
-        to_read := min(FILE_READ_CHUNK, max_end - offset)
-        chunk := reader.read_bytes(to_read)!
-        if chunk.is_empty():
-            fail "file ended before the requested range: " + file_path
-        chunk_end := offset + chunk.len()
-        for i in 0..k:
-            r_start := plan.starts[i]
-            r_end := r_start + plan.lengths[i]
-            lo := if offset > r_start: offset else: r_start
-            hi := if chunk_end < r_end: chunk_end else: r_end
-            if lo < hi:
-                bufs[i].write_range(chunk, lo - offset, hi - lo)
-        offset = chunk_end
     mut results: List[Bytes] := []
     for i in 0..k:
-        if bufs[i].len() != plan.lengths[i]:
-            fail "file ended before the requested range: " + file_path
-        results.push(bufs[i].take_bytes())
+        results.push(pread_exact_range(rf, file_path, plan.starts[i], plan.lengths[i])!)
     return results
 
 fn ranges_total(plan: RangePlan) -> Int:
@@ -9254,6 +9304,17 @@ test "redirect and direct routes strip Proxy-Authorization and multipart rejects
     assert(encode_multipart([bad_hdr_part], "valid-boundary").is_err)
     bad_val_part := MultipartPart("ok", "", "text/plain", {"X-Test": "v\r\nEvil: 1"}, bytes.empty())
     assert(encode_multipart([bad_val_part], "valid-boundary").is_err)
+    # embedded NUL across SWAR (<16B), SSE2 (16..31B), and AVX2 (>=32B) scan widths
+    assert_eq(HEADER_CONTROL_CHARS.len(), 3)
+    assert(has_header_crlf_or_nul("a" + chr(0) + "b"))
+    assert(has_header_crlf_or_nul("0123456789abcdef" + chr(0) + "tail"))
+    assert(has_header_crlf_or_nul("0123456789abcdef0123456789abcdef" + chr(0)))
+    assert(not has_header_crlf_or_nul("0123456789abcdef0123456789abcdef_clean"))
+    assert_eq(strip_header_controls("ab" + chr(0) + "cd\ref\ngh"), "abcdefgh")
+    assert_eq(strip_header_controls("0123456789abcdef" + chr(0) + "0123456789abcdef\r\n" + chr(0) + "end"), "0123456789abcdef0123456789abcdefend")
+    assert(encode_multipart([multipart_field("a" + chr(0) + "b", "v")], "valid-boundary").is_err)
+    bad_nul_part := MultipartPart("ok", "", "text/plain", {"X-Test": "v" + chr(0) + "tail"}, bytes.empty())
+    assert(encode_multipart([bad_nul_part], "valid-boundary").is_err)
     escaped := encode_multipart([multipart_file("a\"b", "c\\d\"e.txt", "text/plain", bytes.from_string_utf8("hi"))], "valid-boundary")!.to_string_utf8()!
     assert(escaped.contains("name=\"a\\\"b\"; filename=\"c\\\\d\\\"e.txt\""))
 

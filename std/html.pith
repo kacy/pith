@@ -84,39 +84,31 @@ fn entity_for(byte: Int) -> String:
     return ""
 
 fn first_escape_index(input: String) -> Int:
-    length := input.len()
-    mut i := 0
-    while i < length:
-        b := ord(input[i])
-        if b <= 62 and (b == 38 or b == 60 or b == 62 or b == 34 or b == 39):
-            return i
-        i += 1
-    return -1
+    return pith_cstring_index_of_any_from(input, "&<>\"'", 0)
 
 fn write_escaped_from(buf: ByteBuffer, input: String, first: Int) -> Int:
     before := buf.len()
-    if first > 0:
-        _p := buf.write_string_utf8(input.substring(0, first))
     length := input.len()
-    mut i := first
-    while i < length:
-        b := ord(input[i])
-        if b <= 62:
-            if b == 38:
-                _w := buf.write_string_utf8("&amp;")
-            elif b == 60:
-                _w := buf.write_string_utf8("&lt;")
-            elif b == 62:
-                _w := buf.write_string_utf8("&gt;")
-            elif b == 34:
-                _w := buf.write_string_utf8("&quot;")
-            elif b == 39:
-                _w := buf.write_string_utf8("&#39;")
-            else:
-                _w := buf.write_byte(b)
+    mut seg_start := 0
+    mut idx := first
+    while idx >= 0:
+        if idx > seg_start:
+            _p := buf.write_string_utf8(input.substring(seg_start, idx))
+        b := ord(input[idx])
+        if b == 38:
+            _w := buf.write_string_utf8("&amp;")
+        elif b == 60:
+            _w := buf.write_string_utf8("&lt;")
+        elif b == 62:
+            _w := buf.write_string_utf8("&gt;")
+        elif b == 34:
+            _w := buf.write_string_utf8("&quot;")
         else:
-            _w := buf.write_byte(b)
-        i += 1
+            _w := buf.write_string_utf8("&#39;")
+        seg_start = idx + 1
+        idx = pith_cstring_index_of_any_from(input, "&<>\"'", seg_start)
+    if seg_start < length:
+        _t := buf.write_string_utf8(input.substring(seg_start, length))
     return buf.len() - before
 
 # Escapes `input` directly into `buf` and returns the number of bytes written.
@@ -236,14 +228,11 @@ pub fn safe_url(url: String) -> String:
         return "about:blank"
     if is_protocol_relative(probe):
         return "about:blank"
-    for position in 0..probe.len():
-        byte := ord(probe[position])
-        if byte == 58:
-            if scheme_allowed(probe.substring(0, position).to_lower()):
-                return url
-            return "about:blank"
-        if byte == 47 or byte == 63 or byte == 35:
+    delim := pith_cstring_index_of_any_from(probe, ":/?#", 0)
+    if delim >= 0 and ord(probe[delim]) == 58:
+        if scheme_allowed(probe.substring(0, delim).to_lower()):
             return url
+        return "about:blank"
     return url
 
 # Returns `url` filtered by `safe_url` and then escaped for a quoted attribute.

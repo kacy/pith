@@ -1,5 +1,6 @@
 # std.glob - small file pattern helpers for tooling
 
+import std.bytes as bytes
 import std.fs as fs
 import std.os.path as path
 
@@ -20,9 +21,6 @@ fn default_ignored_dirs() -> List[String]:
 # return the default options used by find().
 pub fn default_options() -> GlobOptions:
     return GlobOptions(false, 0, default_ignored_dirs())
-
-fn glob_is_hidden(name: String) -> Bool:
-    return name.starts_with(".")
 
 fn glob_contains(items: List[String], value: String) -> Bool:
     for item in items:
@@ -109,12 +107,16 @@ fn glob_match_parts(pattern_parts: List[String], path_parts: List[String], patte
 pub fn matches(pattern: String, path_text: String) -> Bool:
     return glob_match_parts(glob_segments(pattern), glob_segments(path_text), 0, 0)
 
-fn glob_should_skip(entry: fs.Entry, opts: GlobOptions) -> Bool:
-    if glob_is_hidden(entry.name) and not opts.include_hidden:
-        return true
-    if entry.is_dir and glob_contains(opts.ignore_dirs, entry.name):
-        return true
-    return false
+fn glob_dir_prefix(dir_path: String) -> String:
+    if dir_path.len() == 0:
+        return ""
+    mut end := dir_path.len()
+    while end > 1 and ord(dir_path[end - 1]) == 47:
+        end -= 1
+    trimmed := if end == dir_path.len(): dir_path else: dir_path.substring(0, end)
+    if trimmed == "/":
+        return "/"
+    return trimmed + "/"
 
 # the first pattern that matches `candidate`, or "" when none does.
 fn glob_any_match(patterns: List[String], candidate: String) -> String:
@@ -132,23 +134,47 @@ fn glob_match_paths(matches: List[GlobMatch]) -> List[String]:
 # cap recursive directory traversal depth so symlink cycles fail cleanly
 # instead of overflowing the stack, matching std.fs.walk.
 MAX_WALK_DEPTH := 128
+SLAB_KIND_DIR := 68
+BYTE_DOT := 46
 
 fn glob_find_into(out: List[GlobMatch], root: String, current: String, include: List[String], exclude: List[String], opts: GlobOptions, depth: Int) -> List[GlobMatch]!:
     if depth > MAX_WALK_DEPTH:
         fail "maximum directory walk depth exceeded (possible symlink cycle): " + current
-    for entry in fs.list_typed(current)!:
-        if glob_should_skip(entry, opts):
+    slab := fs.dir_slab(current, 2)!
+    slen := slab.len()
+    if slen == 0:
+        return out
+    entry_depth := depth + 1
+    if opts.max_depth > 0 and entry_depth > opts.max_depth:
+        return out
+    prefix := glob_dir_prefix(current)
+    can_descend := opts.max_depth <= 0 or entry_depth < opts.max_depth
+    mut pos := 0
+    while pos + 3 <= slen:
+        kind := slab[pos]
+        nlen := bytes.read_word(slab, pos + 1, 2)
+        name_off := pos + 3
+        pos = name_off + nlen
+        if pos > slen:
+            break
+        if nlen == 0:
             continue
-        entry_depth := depth + 1
-        if opts.max_depth > 0 and entry_depth > opts.max_depth:
+        if not opts.include_hidden and slab[name_off] == BYTE_DOT:
             continue
-        if entry.is_dir:
-            glob_find_into(out, root, entry.path, include, exclude, opts, entry_depth)!
+        is_dir := kind == SLAB_KIND_DIR
+        if is_dir and not can_descend:
+            continue
+        name := bytes.substring_utf8(slab, name_off, pos)!
+        if is_dir:
+            if glob_contains(opts.ignore_dirs, name):
+                continue
+            glob_find_into(out, root, prefix + name, include, exclude, opts, entry_depth)!
         else:
-            include_pattern := glob_any_match(include, entry.path)
+            entry_path := prefix + name
+            include_pattern := glob_any_match(include, entry_path)
             if include_pattern != "":
-                if glob_any_match(exclude, entry.path) == "":
-                    out.push(GlobMatch(entry.path, include_pattern))
+                if glob_any_match(exclude, entry_path) == "":
+                    out.push(GlobMatch(entry_path, include_pattern))
     return out
 
 fn glob_find_matches_checked(root: String, include: List[String], exclude: List[String], options: GlobOptions) -> List[GlobMatch]!:
@@ -201,3 +227,28 @@ test "glob stops cleanly at MAX_WALK_DEPTH on deeply nested or cyclic trees":
     res := find(root, [path.join(root, "**/*.pith")])
     assert(res.is_err)
     assert(res.err.contains("depth exceeded"))
+
+test "glob respects include_hidden and max_depth":
+    root := fs.make_temp_dir("pith-std-glob-opts-")!
+    defer fs.remove_tree(root)
+    fs.make_dirs(path.join(root, "src"))
+    fs.make_dirs(path.join(root, ".hidden"))
+    fs.write(path.join(root, "main.pith"), "")!
+    fs.write(path.join(root, ".secret.pith"), "")!
+    fs.write(path.join(path.join(root, "src"), "lib.pith"), "")!
+    fs.write(path.join(path.join(root, ".hidden"), "inner.pith"), "")!
+
+    pat := [path.join(root, "**/*.pith")]
+    default_found := find(root, pat)!
+    assert_eq(default_found.len(), 2)
+    assert(glob_contains(default_found, path.join(root, "main.pith")))
+    assert(glob_contains(default_found, path.join(path.join(root, "src"), "lib.pith")))
+
+    no_ignore: List[String] := []
+    with_hidden := find_matches(root, pat, GlobOptions(true, 0, no_ignore))!
+    assert_eq(with_hidden.len(), 4)
+
+    shallow := find_matches(root, pat, GlobOptions(false, 1, no_ignore))!
+    assert_eq(shallow.len(), 1)
+    assert_eq(shallow[0].path, path.join(root, "main.pith"))
+    assert(find_matches(path.join(root, "main.pith"), pat, default_options()).is_err)

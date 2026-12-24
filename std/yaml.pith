@@ -374,20 +374,28 @@ fn blank_at(text: String, at: Int) -> Bool:
 # index just past the quoted run that opens at `start`, or -1 when the quote is
 # never closed.
 fn quoted_end(text: String, start: Int) -> Int:
-    quote := text[start]
+    n := text.len()
+    quote := ord(text[start])
     mut i := start + 1
-    while i < text.len():
-        c := text[i]
-        if quote == "\"" and c == "\\":
-            i = i + 2
-            continue
-        if c == quote:
-            # inside single quotes a doubled quote is an escaped quote
-            if quote == "'" and i + 1 < text.len() and text[i + 1] == "'":
-                i = i + 2
+    if quote == 34:
+        while i < n:
+            hit := pith_cstring_index_of_any_from(text, "\\\"", i)
+            if hit < 0:
+                return -1
+            if ord(text[hit]) == 92:
+                i = hit + 2
                 continue
-            return i + 1
-        i += 1
+            return hit + 1
+        return -1
+    while i < n:
+        hit := pith_cstring_index_of_from(text, "'", i)
+        if hit < 0:
+            return -1
+        # inside single quotes a doubled quote is an escaped quote
+        if hit + 1 < n and ord(text[hit + 1]) == 39:
+            i = hit + 2
+            continue
+        return hit + 1
     return -1
 
 # drops a trailing comment. a "#" only starts one at the beginning of the line
@@ -442,21 +450,20 @@ fn scan_lines(input: String) -> Bool:
     release_line_table()
     scan_input = input
     line_pos = 0
+    n := input.len()
     mut start := 0
-    mut i := 0
-    while i <= input.len():
-        at_end := i == input.len()
-        # a line break ends a line, so nothing follows the last one
-        if at_end and start == i:
-            break
-        if at_end or input[i] == "\n":
-            mut end := i
-            if end > start and input[end - 1] == "\r":
-                end -= 1
-            if not add_line(input.substring(start, end), start, end):
+    while start < n:
+        br := pith_cstring_index_of_any_from(input, "\n\r", start)
+        if br < 0:
+            if not add_line(input.substring(start, n), start, n):
                 return false
-            start = i + 1
-        i += 1
+            break
+        if not add_line(input.substring(start, br), start, br):
+            return false
+        if ord(input[br]) == 13 and br + 1 < n and ord(input[br + 1]) == 10:
+            start = br + 2
+        else:
+            start = br + 1
     return true
 
 fn add_line(raw: String, start: Int, end: Int) -> Bool:
@@ -537,18 +544,16 @@ fn utf8_encode(code: Int) -> String:
 
 # decodes the body of a double-quoted scalar (the text between the quotes).
 fn decode_double_quoted(body: String) -> String:
-    # collect the pieces and join once at the end: appending each character
-    # to the result string recopied everything accumulated so far, so a
-    # scalar full of escapes decoded in quadratic time.
+    mut i := pith_cstring_index_of_from(body, "\\", 0)
+    if i < 0:
+        return body
+    n := body.len()
     mut parts: List[String] := []
-    mut i := 0
-    while i < body.len():
-        c := body[i]
-        if c != "\\":
-            parts.push(c)
-            i += 1
-            continue
-        if i + 1 >= body.len():
+    mut seg_start := 0
+    while i >= 0:
+        if i > seg_start:
+            parts.push(body.substring(seg_start, i))
+        if i + 1 >= n:
             yaml_fail("double-quoted scalar ends with a dangling backslash")
             return ""
         e := body[i + 1]
@@ -573,7 +578,7 @@ fn decode_double_quoted(body: String) -> String:
         elif e == "\"" or e == "\\" or e == "/" or e == " ":
             parts.push(e)
         elif e == "u":
-            if i + 5 >= body.len():
+            if i + 5 >= n:
                 yaml_fail("truncated \\u escape in a double-quoted scalar")
                 return ""
             mut code := 0
@@ -589,30 +594,35 @@ fn decode_double_quoted(body: String) -> String:
                 yaml_fail("invalid surrogate code point in \\u escape")
                 return ""
             parts.push(utf8_encode(code))
-            i = i + 6
+            seg_start = i + 6
+            i = pith_cstring_index_of_from(body, "\\", seg_start)
             continue
         else:
             yaml_fail("unknown escape \\" + e + " in a double-quoted scalar")
             return ""
-        i = i + 2
+        seg_start = i + 2
+        i = pith_cstring_index_of_from(body, "\\", seg_start)
+    if seg_start < n:
+        parts.push(body.substring(seg_start, n))
     return parts.join("")
 
 # decodes the body of a single-quoted scalar. the only escape is a doubled
 # quote, and backslashes are literal.
 fn decode_single_quoted(body: String) -> String:
-    # collect the pieces and join once at the end: appending each character
-    # to the result string recopied everything accumulated so far, which
-    # made decoding quadratic in the scalar.
+    mut i := pith_cstring_index_of_from(body, "''", 0)
+    if i < 0:
+        return body
+    n := body.len()
     mut parts: List[String] := []
-    mut i := 0
-    while i < body.len():
-        c := body[i]
-        if c == "'" and i + 1 < body.len() and body[i + 1] == "'":
-            parts.push("'")
-            i = i + 2
-            continue
-        parts.push(c)
-        i += 1
+    mut seg_start := 0
+    while i >= 0:
+        if i > seg_start:
+            parts.push(body.substring(seg_start, i))
+        parts.push("'")
+        seg_start = i + 2
+        i = pith_cstring_index_of_from(body, "''", seg_start)
+    if seg_start < n:
+        parts.push(body.substring(seg_start, n))
     return parts.join("")
 
 # the text of a quoted scalar, with its quotes removed and escapes applied.
@@ -1176,18 +1186,18 @@ fn parse_block_scalar(parent_indent: Int, header: String) -> Int:
 fn find_key_colon(text: String) -> Int:
     if text.len() == 0 or starts_flow(text):
         return -1
-    mut i := 0
     if is_quote(text[0]):
-        i = quoted_end(text, 0)
+        mut i := quoted_end(text, 0)
         while i >= 0 and i < text.len() and is_blank(text[i]):
             i += 1
         if i < 0 or i >= text.len() or text[i] != ":" or not blank_at(text, i + 1):
             return -1
         return i
-    while i < text.len():
-        if text[i] == ":" and blank_at(text, i + 1):
-            return i
-        i += 1
+    mut pos := pith_cstring_index_of_from(text, ":", 0)
+    while pos >= 0:
+        if blank_at(text, pos + 1):
+            return pos
+        pos = pith_cstring_index_of_from(text, ":", pos + 1)
     return -1
 
 fn starts_sequence_entry(text: String) -> Bool:
@@ -1495,14 +1505,30 @@ fn empty_yaml_scalars(ok: Bool) -> YamlScalars:
     return YamlScalars(ok, strings, ints, bools)
 
 fn scan_skip_blanks(data: Bytes, start: Int) -> Int:
+    n := data.len()
     mut i := start
-    while i < data.len() and (data[i] == 32 or data[i] == 9):
+    if i >= n or (data[i] != 32 and data[i] != 9):
+        return i
+    i += 1
+    while i + 16 <= n:
+        m := bytes.mask_any4_16(data, i, 32, 9, 32, 32)
+        non_blank := bit_xor(m, 65535)
+        if non_blank != 0:
+            return i + non_blank.trailing_zeros()
+        i += 16
+    while i < n and (data[i] == 32 or data[i] == 9):
         i += 1
     return i
 
 fn scan_line_end(data: Bytes, start: Int) -> Int:
+    n := data.len()
     mut i := start
-    while i < data.len() and data[i] != 10:
+    while i + 16 <= n:
+        m := bytes.mask_eq16(data, i, 10)
+        if m != 0:
+            return i + m.trailing_zeros()
+        i += 16
+    while i < n and data[i] != 10:
         i += 1
     return i
 
@@ -1626,7 +1652,7 @@ pub fn scan_scalars(input: String) -> YamlScalars:
             pos += 1
         if pos == key_start or pos >= data.len() or data[pos] != 58:
             return empty_yaml_scalars(false)
-        key := data.slice(key_start, pos).to_string_utf8() catch ""
+        key := bytes.substring_utf8(data, key_start, pos) catch ""
         if key.len() == 0:
             return empty_yaml_scalars(false)
 
@@ -1644,14 +1670,21 @@ pub fn scan_scalars(input: String) -> YamlScalars:
         v := data[pos]
         if v == 34 or v == 39:
             mut i := pos + 1
+            while i + 16 <= stop:
+                m := bytes.mask_any4_16(data, i, v, 92, v, v)
+                if m != 0:
+                    i += m.trailing_zeros()
+                    break
+                i += 16
             mut escaped := false
             while i < stop and data[i] != v:
                 if data[i] == 92:
                     escaped = true
+                    break
                 i += 1
             if i >= stop or escaped:
                 return empty_yaml_scalars(false)
-            text := data.slice(pos + 1, i).to_string_utf8() catch ""
+            text := bytes.substring_utf8(data, pos + 1, i) catch ""
             if not scan_value_ends(data, i + 1, stop):
                 return empty_yaml_scalars(false)
             set_scanned_string(out, key, text)
@@ -1676,15 +1709,27 @@ pub fn scan_scalars(input: String) -> YamlScalars:
                 # the common unquoted `key: value` line.
                 mut cut := stop
                 mut j := pos
-                while j < stop:
-                    if data[j] == 35 and j > pos and (data[j - 1] == 32 or data[j - 1] == 9):
-                        cut = j
+                while j + 16 <= stop:
+                    mut m := bytes.mask_eq16(data, j, 35)
+                    while m != 0:
+                        hit := j + m.trailing_zeros()
+                        if hit > pos and (data[hit - 1] == 32 or data[hit - 1] == 9):
+                            cut = hit
+                            break
+                        m = bit_and(m, m - 1)
+                    if cut < stop:
                         break
-                    j += 1
+                    j += 16
+                if cut == stop:
+                    while j < stop:
+                        if data[j] == 35 and j > pos and (data[j - 1] == 32 or data[j - 1] == 9):
+                            cut = j
+                            break
+                        j += 1
                 mut last := cut
                 while last > pos and (data[last - 1] == 32 or data[last - 1] == 9):
                     last -= 1
-                text := data.slice(pos, last).to_string_utf8() catch ""
+                text := bytes.substring_utf8(data, pos, last) catch ""
                 if text.len() == 0 or plain_scalar_is_non_string(text) or plain_problem(text) != "":
                     return empty_yaml_scalars(false)
                 set_scanned_string(out, key, text)

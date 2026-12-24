@@ -74,13 +74,25 @@ fn clean_encoded(input: String, ignore_ws: Bool) -> String!:
     # rebuild the whole string one character at a time on every decode.
     if not ignore_ws:
         return input
-    out := bytes.buffer_with_capacity(input.len())
+    mut ws := pith_cstring_index_of_any_from(input, " \t\n\r", 0)
+    if ws < 0:
+        return input
+    n := input.len()
+    out := bytes.buffer_with_capacity(n)
     defer out.free()
-    for i in 0..input.len():
-        code := ord(input[i])
-        if not is_ws_byte(code):
-            out.write_byte(code)!
-    return out.bytes().to_string_utf8()!
+    mut seg_start := 0
+    while ws >= 0:
+        if ws > seg_start:
+            out.write_string_utf8(input.substring(seg_start, ws))!
+        seg_start = ws + 1
+        while seg_start < n and is_ws_byte(ord(input[seg_start])):
+            seg_start += 1
+        if seg_start >= n:
+            break
+        ws = pith_cstring_index_of_any_from(input, " \t\n\r", seg_start)
+    if seg_start < n:
+        out.write_string_utf8(input.substring(seg_start, n))!
+    return out.take_bytes().to_string_utf8()!
 
 fn append_padding(input: String, group_size: Int) -> String:
     mut out := input

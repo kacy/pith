@@ -661,56 +661,71 @@ fn json_utf8_encode(code: Int) -> String:
 # quotes). returns the decoded text and whether every escape was valid.
 # rfc 8259 escapes only; a \u surrogate pair combines into one code point.
 fn json_unescape_text(raw: String) -> (String, Bool):
-    # collect the pieces and join once at the end: appending to the result
-    # string one character at a time recopied everything accumulated so far
-    # on every append, so a string full of escapes decoded in quadratic time.
+    first_bs := pith_cstring_index_of_from(raw, "\\", 0)
+    if first_bs < 0:
+        return (raw, true)
+    n := raw.len()
+    # collect unescaped runs and decoded escapes and join once at the end.
     mut parts: List[String] := []
     mut i := 0
-    while i < raw.len():
-        c := raw[i]
-        if c != "\\":
-            parts.push(c)
-            i += 1
-            continue
-        if i + 1 >= raw.len():
-            return (parts.join(""), false)
-        e := raw[i + 1]
-        if e == "\"" or e == "\\" or e == "/":
-            parts.push(e)
-        elif e == "b":
+    mut bs := first_bs
+    while bs >= 0:
+        if bs > i:
+            parts.push(raw.substring(i, bs))
+        if bs + 1 >= n:
+            return ("", false)
+        eb := ord(raw[bs + 1])
+        if eb == 34:
+            parts.push("\"")
+            i = bs + 2
+        elif eb == 92:
+            parts.push("\\")
+            i = bs + 2
+        elif eb == 47:
+            parts.push("/")
+            i = bs + 2
+        elif eb == 98:
             parts.push(chr(8))
-        elif e == "f":
+            i = bs + 2
+        elif eb == 102:
             parts.push(chr(12))
-        elif e == "n":
+            i = bs + 2
+        elif eb == 110:
             parts.push("\n")
-        elif e == "r":
+            i = bs + 2
+        elif eb == 114:
             parts.push("\r")
-        elif e == "t":
+            i = bs + 2
+        elif eb == 116:
             parts.push("\t")
-        elif e == "u":
-            if i + 5 >= raw.len():
-                return (parts.join(""), false)
-            mut code := json_text_hex4(raw, i + 2)
+            i = bs + 2
+        elif eb == 117:
+            if bs + 5 >= n:
+                return ("", false)
+            mut code := json_text_hex4(raw, bs + 2)
             if code < 0:
-                return (parts.join(""), false)
-            i = i + 6
+                return ("", false)
+            i = bs + 6
             # a high surrogate must be followed by \u and a low surrogate;
             # the pair combines into one supplementary code point.
             if code >= 0xD800 and code <= 0xDBFF:
-                if i + 5 >= raw.len() or raw[i] != "\\" or raw[i + 1] != "u":
-                    return (parts.join(""), false)
+                if i + 5 >= n or ord(raw[i]) != 92 or ord(raw[i + 1]) != 117:
+                    return ("", false)
                 low := json_text_hex4(raw, i + 2)
                 if low < 0xDC00 or low > 0xDFFF:
-                    return (parts.join(""), false)
+                    return ("", false)
                 code = 0x10000 + (code - 0xD800) * 1024 + (low - 0xDC00)
                 i = i + 6
             elif code >= 0xDC00 and code <= 0xDFFF:
-                return (parts.join(""), false)
+                return ("", false)
             parts.push(json_utf8_encode(code))
-            continue
         else:
-            return (parts.join(""), false)
-        i = i + 2
+            return ("", false)
+        if i >= n:
+            break
+        bs = pith_cstring_index_of_from(raw, "\\", i)
+    if i < n:
+        parts.push(raw.substring(i, n))
     return (parts.join(""), true)
 
 fn json_byte_read_string(input: Bytes, pos: Int) -> JsonByteString:
@@ -1414,6 +1429,416 @@ fn parse_value_in(pool: JsonPool, input: String, n: Int, depth: Int) -> Int:
     pool.parser_error = true
     return -1
 
+# Bytes twin of json_text_fraction_end: byte after fraction/exponent at `start`,
+# or json_stop_at(err_pos) when malformed.
+fn json_byte_fraction_end(input: Bytes, n: Int, start: Int) -> Int:
+    mut pos := start
+    if input[pos] == 46:
+        pos = json_byte_digits_end(input, pos + 1)
+        if pos < 0 or pos >= n or (input[pos] != 101 and input[pos] != 69):
+            return pos
+    pos += 1
+    if pos < n and (input[pos] == 45 or input[pos] == 43):
+        pos += 1
+    return json_byte_digits_end(input, pos)
+
+# Parses a JSON object key directly from UTF-8 `Bytes` with inline 16-byte SIMD
+# string scanning and the per-pool 64-slot ASCII key cache.
+fn parse_key_bytes_in(pool: JsonPool, input: Bytes, n: Int) -> String:
+    start := pool.parser_position + 1
+    mut pos := start
+    mut had_escape := false
+    while pos < n:
+        while pos + 16 <= n:
+            m := bit_or(bytes.mask_any4_16(input, pos, 34, 92, 34, 34), bytes.mask_lt16(input, pos, 32))
+            if m != 0:
+                pos += m.trailing_zeros()
+                break
+            pos += 16
+        if pos >= n:
+            break
+        b := input[pos]
+        if b <= 34:
+            if b == 34:
+                break
+            if b < 32:
+                pool.parser_position = pos
+                pool.parser_error = true
+                return ""
+        if b == 92:
+            had_escape = true
+            pos += 1
+        pos += 1
+    if pos >= n:
+        pool.parser_position = n
+        pool.parser_error = true
+        return ""
+    pool.parser_position = pos + 1
+    klen := pos - start
+    if klen == 0:
+        return ""
+    if not had_escape and klen <= 32:
+        mut h := 2166136261
+        mut all_ascii := true
+        mut hi := start
+        while hi < pos:
+            hb := input[hi]
+            if hb >= 128:
+                all_ascii = false
+                break
+            h = bit_xor(h, hb).wrapping_mul(16777619)
+            hi += 1
+        if all_ascii:
+            tag := bit_or(h, 1)
+            slot := bit_and(h, 63)
+            if pool.key_cache_hashes[slot] == tag:
+                cached := pool.key_cache_strs[slot]
+                if cached.len() == klen:
+                    mut same := true
+                    mut j := 0
+                    while j < klen:
+                        if ord(cached[j]) != input[start + j]:
+                            same = false
+                            break
+                        j += 1
+                    if same:
+                        return cached
+            val_res := bytes.substring_utf8(input, start, pos)
+            if val_res.is_err:
+                pool.parser_error = true
+                return ""
+            val := val_res.ok
+            pool.key_cache_hashes[slot] = tag
+            pool.key_cache_strs[slot] = val
+            return val
+    raw_res := bytes.substring_utf8(input, start, pos)
+    if raw_res.is_err:
+        pool.parser_error = true
+        return ""
+    raw := raw_res.ok
+    if not had_escape:
+        return raw
+    decoded := json_unescape_text(raw)
+    if not decoded.1:
+        pool.parser_error = true
+        return ""
+    return decoded.0
+
+# Parses a JSON string value directly from UTF-8 `Bytes` with inline 16-byte SIMD
+# scanning and strict per-string UTF-8 validation via `bytes.substring_utf8`.
+fn parse_string_bytes_in(pool: JsonPool, input: Bytes, n: Int) -> String:
+    start := pool.parser_position + 1
+    mut pos := start
+    mut had_escape := false
+    while pos < n:
+        while pos + 16 <= n:
+            m := bit_or(bytes.mask_any4_16(input, pos, 34, 92, 34, 34), bytes.mask_lt16(input, pos, 32))
+            if m != 0:
+                pos += m.trailing_zeros()
+                break
+            pos += 16
+        if pos >= n:
+            break
+        b := input[pos]
+        if b <= 34:
+            if b == 34:
+                break
+            if b < 32:
+                pool.parser_position = pos
+                pool.parser_error = true
+                return ""
+        if b == 92:
+            had_escape = true
+            pos += 1
+        pos += 1
+    if pos >= n:
+        pool.parser_position = n
+        pool.parser_error = true
+        return ""
+    pool.parser_position = pos + 1
+    if pos == start:
+        return ""
+    val_res := bytes.substring_utf8(input, start, pos)
+    if val_res.is_err:
+        pool.parser_error = true
+        return ""
+    val := val_res.ok
+    if not had_escape:
+        return val
+    decoded := json_unescape_text(val)
+    if not decoded.1:
+        pool.parser_error = true
+        return ""
+    return decoded.0
+
+# Direct UTF-8 `Bytes` recursive value parser matching `parse_value_in` semantics
+# without copying the full input to a `String`.
+fn parse_value_bytes_in(pool: JsonPool, input: Bytes, n: Int, depth: Int) -> Int:
+    if pool.node_kinds.len() - pool.parse_start_nodes >= MAX_NODES:
+        pool.parser_error = true
+        return -1
+    if depth >= MAX_PARSE_DEPTH:
+        pool.parser_error = true
+        return -1
+    mut pos := pool.parser_position
+    if pos < n and input[pos] <= 32:
+        pos = json_byte_skip_whitespace(input, pos)
+        pool.parser_position = pos
+    if pos >= n:
+        pool.parser_error = true
+        return -1
+    c := input[pos]
+
+    if c == 34:
+        text := parse_string_bytes_in(pool, input, n)
+        return new_string_node_in(pool, text)
+
+    if c == 123:
+        pos += 1
+        obj_idx := pool.object_starts.len()
+        obj := new_flat_object_node_in(pool)
+        if pos < n and input[pos] <= 32:
+            pos = json_byte_skip_whitespace(input, pos)
+        if pos < n and input[pos] == 125:
+            pool.parser_position = pos + 1
+            return obj
+        mut obj_flat_start := pool.flat_obj_keys.len()
+        mut obj_direct := true
+        mut obj_direct_count := 0
+        obj_scratch_base := pool.scratch_obj_keys.len()
+        obj_next_depth := depth + 1
+        while true:
+            if pos < n and input[pos] <= 32:
+                pos = json_byte_skip_whitespace(input, pos)
+            pool.parser_position = pos
+            if pos >= n or input[pos] != 34:
+                if not obj_direct:
+                    truncate_strings(pool.scratch_obj_keys, obj_scratch_base)
+                    truncate_ints(pool.scratch_obj_vals, obj_scratch_base)
+                pool.parser_error = true
+                return -1
+            key := parse_key_bytes_in(pool, input, n)
+            if pool.parser_error:
+                if not obj_direct:
+                    truncate_strings(pool.scratch_obj_keys, obj_scratch_base)
+                    truncate_ints(pool.scratch_obj_vals, obj_scratch_base)
+                return -1
+            pos = pool.parser_position
+            if pos < n and input[pos] <= 32:
+                pos = json_byte_skip_whitespace(input, pos)
+            if pos >= n or input[pos] != 58:
+                pool.parser_position = pos
+                if not obj_direct:
+                    truncate_strings(pool.scratch_obj_keys, obj_scratch_base)
+                    truncate_ints(pool.scratch_obj_vals, obj_scratch_base)
+                pool.parser_error = true
+                return -1
+            pool.parser_position = pos + 1
+            before_obj_flat := pool.flat_obj_keys.len()
+            obj_val := parse_value_bytes_in(pool, input, n, obj_next_depth)
+            if pool.parser_error:
+                if not obj_direct:
+                    truncate_strings(pool.scratch_obj_keys, obj_scratch_base)
+                    truncate_ints(pool.scratch_obj_vals, obj_scratch_base)
+                return -1
+            if obj_direct:
+                if pool.flat_obj_keys.len() == before_obj_flat:
+                    pool.flat_obj_keys.push(key)
+                    pool.flat_obj_vals.push(obj_val)
+                    obj_direct_count += 1
+                elif obj_direct_count == 0:
+                    obj_flat_start = pool.flat_obj_keys.len()
+                    pool.flat_obj_keys.push(key)
+                    pool.flat_obj_vals.push(obj_val)
+                    obj_direct_count = 1
+                else:
+                    obj_direct = false
+                    mut spill_i := 0
+                    while spill_i < obj_direct_count:
+                        pool.scratch_obj_keys.push(pool.flat_obj_keys[obj_flat_start + spill_i])
+                        pool.scratch_obj_vals.push(pool.flat_obj_vals[obj_flat_start + spill_i])
+                        spill_i += 1
+                    pool.scratch_obj_keys.push(key)
+                    pool.scratch_obj_vals.push(obj_val)
+            else:
+                pool.scratch_obj_keys.push(key)
+                pool.scratch_obj_vals.push(obj_val)
+            pos = pool.parser_position
+            if pos < n and input[pos] <= 32:
+                pos = json_byte_skip_whitespace(input, pos)
+            if pos >= n:
+                pool.parser_position = pos
+                if not obj_direct:
+                    truncate_strings(pool.scratch_obj_keys, obj_scratch_base)
+                    truncate_ints(pool.scratch_obj_vals, obj_scratch_base)
+                pool.parser_error = true
+                return -1
+            obj_sep := input[pos]
+            if obj_sep == 125:
+                pool.parser_position = pos + 1
+                if obj_direct:
+                    pool.object_starts[obj_idx] = obj_flat_start
+                    pool.object_lens[obj_idx] = obj_direct_count
+                    return obj
+                obj_count := pool.scratch_obj_keys.len() - obj_scratch_base
+                obj_start := pool.flat_obj_keys.len()
+                mut flush_i := 0
+                while flush_i < obj_count:
+                    pool.flat_obj_keys.push(pool.scratch_obj_keys[obj_scratch_base + flush_i])
+                    pool.flat_obj_vals.push(pool.scratch_obj_vals[obj_scratch_base + flush_i])
+                    flush_i += 1
+                truncate_strings(pool.scratch_obj_keys, obj_scratch_base)
+                truncate_ints(pool.scratch_obj_vals, obj_scratch_base)
+                pool.object_starts[obj_idx] = obj_start
+                pool.object_lens[obj_idx] = obj_count
+                return obj
+            if obj_sep != 44:
+                pool.parser_position = pos
+                if not obj_direct:
+                    truncate_strings(pool.scratch_obj_keys, obj_scratch_base)
+                    truncate_ints(pool.scratch_obj_vals, obj_scratch_base)
+                pool.parser_error = true
+                return -1
+            pos += 1
+
+    if c == 91:
+        pos += 1
+        arr_idx := pool.array_starts.len()
+        arr := new_flat_array_node_in(pool)
+        if pos < n and input[pos] <= 32:
+            pos = json_byte_skip_whitespace(input, pos)
+        if pos < n and input[pos] == 93:
+            pool.parser_position = pos + 1
+            return arr
+        mut arr_flat_start := pool.flat_arr_items.len()
+        mut arr_direct := true
+        mut arr_direct_count := 0
+        arr_scratch_base := pool.scratch_arr_items.len()
+        arr_next_depth := depth + 1
+        while true:
+            pool.parser_position = pos
+            before_arr_flat := pool.flat_arr_items.len()
+            arr_val := parse_value_bytes_in(pool, input, n, arr_next_depth)
+            if pool.parser_error:
+                if not arr_direct:
+                    truncate_ints(pool.scratch_arr_items, arr_scratch_base)
+                return -1
+            if arr_direct:
+                if pool.flat_arr_items.len() == before_arr_flat:
+                    pool.flat_arr_items.push(arr_val)
+                    arr_direct_count += 1
+                elif arr_direct_count == 0:
+                    arr_flat_start = pool.flat_arr_items.len()
+                    pool.flat_arr_items.push(arr_val)
+                    arr_direct_count = 1
+                else:
+                    arr_direct = false
+                    mut arr_spill := 0
+                    while arr_spill < arr_direct_count:
+                        pool.scratch_arr_items.push(pool.flat_arr_items[arr_flat_start + arr_spill])
+                        arr_spill += 1
+                    pool.scratch_arr_items.push(arr_val)
+            else:
+                pool.scratch_arr_items.push(arr_val)
+            pos = pool.parser_position
+            if pos < n and input[pos] <= 32:
+                pos = json_byte_skip_whitespace(input, pos)
+            if pos >= n:
+                pool.parser_position = pos
+                if not arr_direct:
+                    truncate_ints(pool.scratch_arr_items, arr_scratch_base)
+                pool.parser_error = true
+                return -1
+            arr_sep := input[pos]
+            if arr_sep == 93:
+                pool.parser_position = pos + 1
+                if arr_direct:
+                    pool.array_starts[arr_idx] = arr_flat_start
+                    pool.array_lens[arr_idx] = arr_direct_count
+                    return arr
+                arr_count := pool.scratch_arr_items.len() - arr_scratch_base
+                arr_start := pool.flat_arr_items.len()
+                mut arr_flush := 0
+                while arr_flush < arr_count:
+                    pool.flat_arr_items.push(pool.scratch_arr_items[arr_scratch_base + arr_flush])
+                    arr_flush += 1
+                truncate_ints(pool.scratch_arr_items, arr_scratch_base)
+                pool.array_starts[arr_idx] = arr_start
+                pool.array_lens[arr_idx] = arr_count
+                return arr
+            if arr_sep != 44:
+                pool.parser_position = pos
+                if not arr_direct:
+                    truncate_ints(pool.scratch_arr_items, arr_scratch_base)
+                pool.parser_error = true
+                return -1
+            pos += 1
+
+    if (c >= 48 and c <= 57) or c == 45:
+        start := pos
+        if c == 45:
+            pos += 1
+        int_start := pos
+        mut acc := 0
+        while pos < n:
+            d := input[pos]
+            if d < 48 or d > 57:
+                break
+            if pos - int_start < 18:
+                acc = acc * 10 + (d - 48)
+            pos += 1
+        digits := pos - int_start
+        if digits == 0:
+            pool.parser_position = pos
+            pool.parser_error = true
+            return -1
+        if digits > 1 and input[int_start] == 48:
+            pool.parser_position = int_start + 1
+            pool.parser_error = true
+            return -1
+        after := if pos < n: input[pos] else: 0
+        if after == 46 or after == 101 or after == 69:
+            end := json_byte_fraction_end(input, n, pos)
+            if end < 0:
+                pool.parser_position = json_stop_at(end)
+                pool.parser_error = true
+                return -1
+            pool.parser_position = end
+            num_text := bytes.substring_utf8(input, start, end)
+            if num_text.is_err:
+                pool.parser_error = true
+                return -1
+            fval := json_float_of_text(num_text.ok)
+            if not fval.ok:
+                pool.parser_error = true
+                return -1
+            return new_node_in(pool, JsonKind.Float, float_to_bits(fval.value))
+        pool.parser_position = pos
+        if digits <= 18:
+            if c == 45:
+                return new_node_in(pool, JsonKind.Int, 0 - acc)
+            return new_node_in(pool, JsonKind.Int, acc)
+        int_val := json_byte_read_int(input, start)
+        if not int_val.ok or int_val.next_pos != pos:
+            pool.parser_error = true
+            return -1
+        return new_node_in(pool, JsonKind.Int, int_val.value)
+
+    if c == 116 and pos + 4 <= n and input[pos + 1] == 114 and input[pos + 2] == 117 and input[pos + 3] == 101:
+        pool.parser_position = pos + 4
+        return new_bool_node_in(pool, true)
+
+    if c == 102 and pos + 5 <= n and input[pos + 1] == 97 and input[pos + 2] == 108 and input[pos + 3] == 115 and input[pos + 4] == 101:
+        pool.parser_position = pos + 5
+        return new_bool_node_in(pool, false)
+
+    if c == 110 and pos + 4 <= n and input[pos + 1] == 117 and input[pos + 2] == 108 and input[pos + 3] == 108:
+        pool.parser_position = pos + 4
+        return new_node_in(pool, JsonKind.Null, 0)
+
+    pool.parser_error = true
+    return -1
+
 # ===============================================================
 # Public API — Parsing
 # ===============================================================
@@ -1422,6 +1847,11 @@ fn parse_value_in(pool: JsonPool, input: String, n: Int, depth: Int) -> Int:
 # Returns -1 on parse error. Use type_of() to inspect the result.
 pub fn parse(input: String) -> Int:
     return json_parse(input)
+
+# Parses UTF-8 JSON bytes directly without copying the document to a String.
+# Returns -1 on parse or UTF-8 error. Use type_of() to inspect the result.
+pub fn parse_bytes(input: Bytes) -> Int:
+    return json_parse_bytes(input)
 
 fn json_parse(input: String) -> Int:
     pool := json_pool
@@ -1448,22 +1878,66 @@ fn json_parse(input: String) -> Int:
         return -1
     return result
 
- # parses json from a file with the default chunk size.
+fn json_parse_bytes(input: Bytes) -> Int:
+    pool := json_pool
+    pool.parser_position = 0
+    pool.parser_error = false
+    pool.parse_start_nodes = pool.node_kinds.len()
+    start_id := pool.next_node_id
+    scratch_arr_base := pool.scratch_arr_items.len()
+    scratch_obj_base := pool.scratch_obj_keys.len()
+    n := input.len()
+    result := parse_value_bytes_in(pool, input, n, 0)
+    if pool.parser_error:
+        truncate_ints(pool.scratch_arr_items, scratch_arr_base)
+        truncate_strings(pool.scratch_obj_keys, scratch_obj_base)
+        truncate_ints(pool.scratch_obj_vals, scratch_obj_base)
+        json_restore_to_in(pool, start_id, 0)
+        return -1
+    tail := json_byte_skip_whitespace(input, pool.parser_position)
+    pool.parser_position = tail
+    if tail < n:
+        json_restore_to_in(pool, start_id, 0)
+        return -1
+    return result
+
+ # parses json from a file directly from bytes.
 pub fn parse_file(path: String) -> Int:
     return json_parse_file(path)
 
 fn json_parse_file(path: String) -> Int:
-    return json_parse_file_chunked(path, JSON_FILE_CHUNK_SIZE)
+    data_result := fs.read_bytes(path)
+    if data_result.is_err:
+        return -1
+    return json_parse_bytes(data_result.ok)
 
- # parses json from a file with an explicit chunk size.
+ # parses json from a file with an explicit chunk size via positional pread(2).
 pub fn parse_file_chunked(path: String, chunk_size: Int) -> Int:
     return json_parse_file_chunked(path, chunk_size)
 
+fn json_read_file_bytes_chunked(path: String, chunk_size: Int) -> Bytes!:
+    step := if chunk_size > 0: chunk_size else: JSON_FILE_CHUNK_SIZE
+    rf := fs.open_read(path)!
+    defer rf.close()
+    mut cap := if rf.size > 0: rf.size else: step
+    if cap > 1048576:
+        cap = 1048576
+    buf := bytes.buffer_with_capacity(cap)
+    errdefer buf.free()
+    mut off := 0
+    while true:
+        chunk := rf.pread(off, step)!
+        if chunk.is_empty():
+            break
+        buf.write(chunk)!
+        off += chunk.len()
+    return buf.take_bytes()
+
 fn json_parse_file_chunked(path: String, chunk_size: Int) -> Int:
-    data_result := io.read_file_text_chunked(path, chunk_size)
+    data_result := json_read_file_bytes_chunked(path, chunk_size)
     if data_result.is_err:
         return -1
-    return json_parse(data_result.ok)
+    return json_parse_bytes(data_result.ok)
 
  # scans a small object string for one string field.
 pub fn scan_object_string(input: String, key: String) -> String:
@@ -1628,6 +2102,14 @@ fn json_fill_hex4(input: Bytes, at: Int) -> Int:
 fn json_fill_escapes_valid(input: Bytes, start: Int, end: Int) -> Bool:
     mut i := start
     while i < end:
+        while i + 16 <= end:
+            m := bytes.mask_eq16(input, i, 92)
+            if m != 0:
+                i += m.trailing_zeros()
+                break
+            i += 16
+        if i >= end:
+            break
         if input[i] != 92:
             i += 1
             continue
@@ -1821,11 +2303,11 @@ pub fn decode_text[T](input: String) -> T!JsonDecodeError:
 
 ## Parse JSON bytes and fail if the input is invalid.
 pub fn parse_bytes_required(input: Bytes) -> Int!JsonDecodeError:
-    text := bytes.decode_utf8(input)
-    if text.is_err:
-        fail JsonDecodeError(text.err.message)
-    root := parse(text.ok)
+    root := json_parse_bytes(input)
     if root < 0:
+        text := bytes.decode_utf8(input)
+        if text.is_err:
+            fail JsonDecodeError(text.err.message)
         fail JsonDecodeError("invalid json at byte {json_pool.parser_position}")
     return root
 
@@ -4070,3 +4552,115 @@ test "json names the error of a refused document without building nodes":
         assert_eq(said, "expected a json object, got {entry.1}")
     object := bytes.from_string_utf8("\{\"a\": 1}")
     assert_eq(fill_malformed_error(object, 6).message, "invalid json object at byte 6")
+
+test "json direct bytes parser, unescape, and escape validator cover SIMD edges and safety":
+    scope := open_scope()
+    defer close_scope(scope)
+    dq := "\""
+    lb := chr(123)
+    rb := chr(125)
+
+    # json_unescape_text fast path (no backslash) and bulk span unescaping
+    plain := "0123456789abcdef0123456789abcdef"
+    u_plain := json_unescape_text(plain)
+    assert(u_plain.1)
+    assert_eq(u_plain.0, plain)
+
+    esc_long := plain + "\\\"\\\\\\/\\b\\f\\n\\r\\t" + plain + "\\u00e9\\ud83d\\ude00" + plain
+    u_esc := json_unescape_text(esc_long)
+    assert(u_esc.1)
+    assert_eq(u_esc.0, plain + "\"\\/" + chr(8) + chr(12) + "\n\r\t" + plain + "é😀" + plain)
+    assert(not json_unescape_text(plain + "\\").1)
+    assert(not json_unescape_text(plain + "\\q").1)
+    assert(not json_unescape_text(plain + "\\u12").1)
+    assert(not json_unescape_text(plain + "\\ud800").1)
+    assert(not json_unescape_text(plain + "\\udc00").1)
+
+    # json_fill_escapes_valid across 16B boundaries and bounded by `end`
+    valid_esc_b := bytes.from_string_utf8("0123456789abcde\\n0123456789abcdef\\u00e9\\ud83d\\ude00\\q")
+    assert(json_fill_escapes_valid(valid_esc_b, 0, valid_esc_b.len() - 2))
+    assert(not json_fill_escapes_valid(valid_esc_b, 0, valid_esc_b.len()))
+
+    # Direct Bytes DOM parse with long strings, escapes, UTF-8 keys/vals, numbers, nesting
+    long_val := "0123456789abcdef0123456789abcdef_café"
+    mut doc_s := lb + dq + "k" + dq + ":" + dq + long_val + dq
+    doc_s = doc_s + "," + dq + "esc" + dq + ":" + dq + "0123456789abcdef\\n\\u00e9" + dq
+    doc_s = doc_s + "," + dq + "café" + dq + ":[0,-0,-0.0,9223372036854775807,-9223372036854775808,1.5]"
+    doc_s = doc_s + "," + dq + "nested" + dq + ":" + lb + dq + "k" + dq + ":true," + dq + "k" + dq + ":false," + dq + "n" + dq + ":null" + rb
+    doc_s = doc_s + "," + dq + dq + ":9" + rb
+    root := parse_bytes(bytes.from_string_utf8(doc_s))
+    assert(root >= 0)
+    assert_eq(object_get_string(root, "k"), long_val)
+    assert_eq(object_get_string(root, "esc"), "0123456789abcdef\né")
+    assert_eq(object_get_int(root, ""), 9)
+    arr := object_get_array(root, "café")
+    assert_eq(array_len(arr), 6)
+    assert_eq(get_int(array_get(arr, 0)), 0)
+    assert_eq(get_int(array_get(arr, 1)), 0)
+    assert_eq(float_to_bits(get_float(array_get(arr, 2))), NEGATIVE_ZERO_BITS)
+    assert_eq(get_int(array_get(arr, 3)), 9223372036854775807)
+    assert_eq(get_int(array_get(arr, 4)), 0 - 9223372036854775807 - 1)
+    assert_eq(get_float(array_get(arr, 5)), 1.5)
+    nested := object_get_object(root, "nested")
+    assert(not object_get_bool(nested, "k"))
+    assert_eq(type_of(object_get(nested, "n")), "null")
+
+    # Depth limit and integer overflow on direct Bytes path
+    assert(parse_bytes(bytes.from_string_utf8(nested_arrays(127))) >= 0)
+    assert_eq(parse_bytes(bytes.from_string_utf8(nested_arrays(128))), -1)
+    assert_eq(parse_bytes(bytes.from_string_utf8("9223372036854775808")), -1)
+    assert_eq(parse_bytes(bytes.from_string_utf8("-9223372036854775809")), -1)
+
+    # Invalid UTF-8 inside string, inside short key, and outside strings
+    bad_val_buf := bytes.buffer()
+    bad_val_buf.write_string_utf8(dq + "0123456789abcdef")!
+    bad_val_buf.write_byte(0xFF)!
+    bad_val_buf.write_string_utf8(dq)!
+    bad_val := bad_val_buf.take_bytes()
+    assert_eq(parse_bytes(bad_val), -1)
+    bad_val_req := parse_bytes_required(bad_val)
+    assert(bad_val_req.is_err)
+    assert_eq(bad_val_req.err.message, "bytes_to_string_utf8 failed")
+
+    bad_key_buf := bytes.buffer()
+    bad_key_buf.write_string_utf8(lb + dq + "k")!
+    bad_key_buf.write_byte(0xFF)!
+    bad_key_buf.write_string_utf8(dq + ":1" + rb)!
+    bad_key := bad_key_buf.take_bytes()
+    assert_eq(parse_bytes(bad_key), -1)
+    bad_key_req := parse_bytes_required(bad_key)
+    assert(bad_key_req.is_err)
+    assert_eq(bad_key_req.err.message, "bytes_to_string_utf8 failed")
+
+    bad_out_buf := bytes.buffer()
+    bad_out_buf.write_string_utf8("1 ")!
+    bad_out_buf.write_byte(0xFF)!
+    bad_out := bad_out_buf.take_bytes()
+    assert_eq(parse_bytes(bad_out), -1)
+    bad_out_req := parse_bytes_required(bad_out)
+    assert(bad_out_req.is_err)
+    assert_eq(bad_out_req.err.message, "bytes_to_string_utf8 failed")
+
+    # Embedded NUL inside string, after backslash, and trailing after valid JSON
+    nul_in_buf := bytes.buffer()
+    nul_in_buf.write_string_utf8(dq + "0123456789abcdef")!
+    nul_in_buf.write_byte(0)!
+    nul_in_buf.write_string_utf8("x" + dq)!
+    nul_in := nul_in_buf.take_bytes()
+    assert_eq(parse_bytes(nul_in), -1)
+    assert(parse_bytes_required(nul_in).is_err)
+
+    nul_esc_buf := bytes.buffer()
+    nul_esc_buf.write_string_utf8(dq + "\\")!
+    nul_esc_buf.write_byte(0)!
+    nul_esc_buf.write_string_utf8(dq)!
+    nul_esc := nul_esc_buf.take_bytes()
+    assert_eq(parse_bytes(nul_esc), -1)
+    assert(parse_bytes_required(nul_esc).is_err)
+
+    nul_tail_buf := bytes.buffer()
+    nul_tail_buf.write_string_utf8("123")!
+    nul_tail_buf.write_byte(0)!
+    nul_tail := nul_tail_buf.take_bytes()
+    assert_eq(parse_bytes(nul_tail), -1)
+    assert(parse_bytes_required(nul_tail).is_err)

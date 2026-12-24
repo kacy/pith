@@ -286,10 +286,16 @@ impl IntRange {
                 lo: 0,
                 hi: u8::MAX as i64,
             }),
-            "pith_load_u16" | "UInt16" | "pith_wrapping_uint16" => Some(Self {
+            "pith_load_u16"
+            | "UInt16"
+            | "pith_wrapping_uint16"
+            | "bytes_mask_eq16"
+            | "bytes_mask_any4_16"
+            | "bytes_mask_lt16" => Some(Self {
                 lo: 0,
                 hi: u16::MAX as i64,
             }),
+            "pith_int_trailing_zeros" => Some(Self { lo: 0, hi: 64 }),
             "pith_load_u32"
             | "UInt32"
             | "pith_wrapping_uint32"

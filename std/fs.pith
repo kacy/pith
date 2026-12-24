@@ -38,6 +38,31 @@ pub struct Entry:
     pub is_dir: Bool
     pub size: Int
 
+# an open regular file handle for positional pread(2) reads without shared seek
+# state. `size` caches the file's byte length from open; dropping closes the fd.
+pub struct ReadFile:
+    handle: Int
+    pub size: Int
+
+impl ReadFile:
+    # read up to `max_len` bytes starting at `offset` via pread(2), recycling
+    # thread-local I/O buffers across chunk streaming loops.
+    fn pread(offset: Int, max_len: Int) -> Bytes!:
+        return file_pread_bytes(self.handle, offset, max_len)
+
+    # read up to `max_len` bytes starting at `offset` directly into `buf`,
+    # replacing its contents while reusing its backing capacity.
+    fn pread_into(buf: bytes.ByteArray, offset: Int, max_len: Int) -> Int!:
+        return buf.pread_from_fd(self.handle, offset, max_len)
+
+    # close the underlying file descriptor immediately. a second close is a no-op.
+    fn close():
+        file_close(self.handle)
+
+impl Drop for ReadFile:
+    fn drop():
+        self.close()
+
 # temp names carry 64 bits from the os random source. the name only keeps
 # programs from colliding: what keeps a planted file or symlink from being
 # used is that every temp file and dir is created exclusively, and a name
@@ -205,6 +230,18 @@ pub fn read_bytes_batch(paths: List[String]) -> List[Bytes]:
 pub fn read_bytes_range(path: String, offset: Int, max_len: Int) -> Bytes!:
     return read_file_bytes_range(path, offset, max_len)
 
+# open a regular file for positional pread(2) reads without blocking on FIFOs
+# or devices (`O_NONBLOCK` + `fstat`). caches `size` on the returned `ReadFile`.
+pub fn open_read(file_path: String) -> ReadFile!:
+    handle := file_open_regular_read(file_path)!
+    return ReadFile(handle, file_handle_size(handle))
+
+# read a batch of single-component filenames inside `dir_path` using a single
+# directory fd and `openat(O_NOFOLLOW | O_NONBLOCK)`. invalid/traversal names,
+# symlinks, non-regular files, and oversized entries return empty `Bytes`.
+pub fn read_dir_files(dir_path: String, names: List[String]) -> List[Bytes]:
+    return fs_read_dir_files(dir_path, names)
+
 # write text to a file, replacing existing contents.
 pub fn write(path: String, data: String) -> Bool!:
     return write_file(path, data)
@@ -344,6 +381,19 @@ pub fn list_typed_raw_nofollow(dir_path: String) -> List[String]!:
 # files (FIFOs, sockets, devices) with 0 stat syscalls.
 pub fn list_regular_entries(dir_path: String) -> List[Entry]!:
     return parse_dir_entries(dir_path, list_dir_entries(dir_path, 4))
+
+# packed binary directory listing (`flags`: 1=with_size, 2=follow_symlinks,
+# 4=skip_symlinks). record format:
+#   without size: [kind: u8 ('D'/'F'/'L')] [name_len: u16 LE] [name_utf8]
+#   with size:    [kind: u8] [name_len: u16 LE] [size: u64 LE] [name_utf8]
+pub fn dir_slab(dir_path: String, flags: Int) -> Bytes!:
+    return list_dir_slab(dir_path, flags)
+
+# recursively sum apparent byte sizes under `dir_path` up to `max_depth`
+# (clamped to 0..=128), deduplicating hardlinked regular files by (dev, ino).
+# returns -1 when the cumulative total overflows signed 64-bit Int.
+pub fn tree_usage(dir_path: String, max_depth: Int) -> Int!:
+    return fs_tree_usage(dir_path, max_depth)
 
 # copy one file from one path to another.
 pub fn copy(from_path: String, to_path: String) -> Bool!:
@@ -579,3 +629,103 @@ test "a tree with links is walked once, and links out of it are refused":
     link("../secret.txt", "planted.txt")
     assert(walk_contained(tree).err.contains("outside the directory"))
     remove_tree(dir)
+
+test "fs open_read supports pread, pread_into, close, and rejects FIFOs":
+    dir := make_temp_dir("pith-std-fs-open-read-")!
+    defer remove_tree(dir)
+    f := path.join(dir, "data.txt")
+    assert(write(f, "abcdefghij")!)
+
+    rf := open_read(f)!
+    assert_eq(rf.size, 10)
+    assert_eq(rf.pread(0, 4)!.to_string_utf8()!, "abcd")
+    assert_eq(rf.pread(4, 100)!.to_string_utf8()!, "efghij")
+    assert_eq(rf.pread(10, 4)!.len(), 0)
+    assert(rf.pread(-1, 4).is_err)
+
+    arr := bytes.array_with_capacity(16)
+    assert_eq(rf.pread_into(arr, 2, 5)!, 5)
+    assert_eq(arr.bytes().to_string_utf8()!, "cdefg")
+    assert_eq(rf.pread_into(arr, 8, 10)!, 2)
+    assert_eq(arr.bytes().to_string_utf8()!, "ij")
+    assert_eq(rf.pread_into(arr, 99, 4)!, 0)
+    assert_eq(arr.len(), 0)
+
+    rf.close()
+    assert(rf.pread(0, 4).is_err)
+    assert(rf.pread_into(arr, 0, 4).is_err)
+    assert(open_read(dir).is_err)
+    assert(open_read(path.join(dir, "missing")).is_err)
+
+    fifo := path.join(dir, "pipe.fifo")
+    mk := exec_output("mkfifo {fifo}")
+    if not mk.is_err:
+        assert(open_read(fifo).is_err)
+
+test "fs dir_slab, tree_usage, and read_dir_files":
+    dir := make_temp_dir("pith-std-fs-walk-")!
+    defer remove_tree(dir)
+    assert(make_dirs(path.join(dir, "sub")))
+    assert(write(path.join(dir, "one.txt"), "hello")!)
+    assert(write(path.join(dir, "sub/two.txt"), "1234567")!)
+    assert(write(path.join(dir, "outside_guard.txt"), "x")!)
+    _hl := exec_output("ln {dir}/one.txt {dir}/sub/one_hard.txt")
+    _sl := exec_output("ln -s {dir}/one.txt {dir}/link.txt")
+    _lp := exec_output("ln -s {dir} {dir}/sub/loop")
+
+    # dir_slab without size (flags=0): verify records decode cleanly.
+    slab0 := dir_slab(dir, 0)!
+    mut pos := 0
+    mut saw_sub := false
+    mut saw_one := false
+    mut saw_link := false
+    while pos < slab0.len():
+        kind := slab0[pos]
+        nlen := bytes.read_word(slab0, pos + 1, 2)
+        name := bytes.substring_utf8(slab0, pos + 3, pos + 3 + nlen)!
+        if name == "sub":
+            assert_eq(kind, 68)
+            saw_sub = true
+        elif name == "one.txt":
+            assert_eq(kind, 70)
+            saw_one = true
+        elif name == "link.txt":
+            assert_eq(kind, 76)
+            saw_link = true
+        pos = pos + 3 + nlen
+    assert(saw_sub and saw_one and saw_link)
+
+    # dir_slab with size (flags=1): regular files carry exact byte size.
+    slab1 := dir_slab(dir, 1)!
+    mut p1 := 0
+    mut one_sz := -1
+    while p1 < slab1.len():
+        kind := slab1[p1]
+        nlen := bytes.read_word(slab1, p1 + 1, 2)
+        sz := bytes.read_word(slab1, p1 + 3, 8)
+        name := bytes.substring_utf8(slab1, p1 + 11, p1 + 11 + nlen)!
+        if kind == 70 and name == "one.txt":
+            one_sz = sz
+        p1 = p1 + 11 + nlen
+    assert_eq(one_sz, 5)
+    assert(dir_slab(path.join(dir, "missing"), 0).is_err)
+
+    # tree_usage deduplicates hardlinked one.txt (5 + 7 + 1 = 13 plus symlink apparent sizes).
+    shallow := tree_usage(dir, 0)!
+    full := tree_usage(dir, 128)!
+    assert(shallow >= 6)
+    assert(full >= shallow + 7)
+    assert(full < shallow + 7 + 5 + 256)
+    assert(tree_usage(path.join(dir, "missing"), 128).is_err)
+
+    # read_dir_files reads single-component regular files and rejects traversal/symlinks.
+    sub_dir := path.join(dir, "sub")
+    batch := read_dir_files(sub_dir, ["two.txt", "../one.txt", ".", "..", "", "loop", "missing.txt"])
+    assert_eq(batch.len(), 7)
+    assert_eq(batch[0].to_string_utf8()!, "1234567")
+    assert_eq(batch[1].len(), 0)
+    assert_eq(batch[2].len(), 0)
+    assert_eq(batch[3].len(), 0)
+    assert_eq(batch[4].len(), 0)
+    assert_eq(batch[5].len(), 0)
+    assert_eq(batch[6].len(), 0)

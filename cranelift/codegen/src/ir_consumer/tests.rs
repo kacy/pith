@@ -2288,3 +2288,222 @@ endfunc
         "did not expect __pith_safepoint_yield when every loop already contains a call"
     );
 }
+
+#[test]
+fn bytes_mask16_wrappers_remain_inline_candidates_with_hoistable_headers() {
+    let mut codegen = crate::create_codegen().expect("create codegen");
+    let runtime_funcs =
+        crate::runtime_imports::declare_runtime_functions(&mut codegen.module)
+            .expect("declare runtime functions");
+    let empty_funcs = HashMap::new();
+    let empty_lits = HashMap::new();
+    let empty_structs = HashSet::new();
+    let empty_globals = HashMap::new();
+    let sentinel_id = codegen
+        .module
+        .declare_data(
+            "PITH_INVALID_HANDLE_SENTINEL",
+            Linkage::Import,
+            false,
+            false,
+        )
+        .expect("declare sentinel");
+    let mctx = ModuleCtx {
+        runtime_funcs: &runtime_funcs,
+        declared_funcs: &empty_funcs,
+        string_lits: &empty_lits,
+        struct_names: &empty_structs,
+        global_data: &empty_globals,
+        str_globals: &[],
+        preempt_flag: None,
+        runtime_switches: None,
+        invalid_sentinel: Some(sentinel_id),
+        overflow_traps_data: None,
+        symtab_desc_data: None,
+        sanitize: None,
+        quarantine: false,
+        fast_paths: true,
+    };
+
+    let cases: [(&str, Vec<String>, Vec<&str>); 3] = [
+        (
+            "std_bytes_mask_eq16",
+            vec!["data".to_string(), "off".to_string(), "byte".to_string()],
+            vec![
+                "load 1 data",
+                "load 2 off",
+                "load 3 byte",
+                "call 4 bytes_mask_eq16 int 3 1 2 3",
+                "ret 4",
+            ],
+        ),
+        (
+            "std_bytes_mask_any4_16",
+            vec![
+                "data".to_string(),
+                "off".to_string(),
+                "b0".to_string(),
+                "b1".to_string(),
+                "b2".to_string(),
+                "b3".to_string(),
+            ],
+            vec![
+                "load 1 data",
+                "load 2 off",
+                "load 3 b0",
+                "load 4 b1",
+                "load 5 b2",
+                "load 6 b3",
+                "call 7 bytes_mask_any4_16 int 6 1 2 3 4 5 6",
+                "ret 7",
+            ],
+        ),
+        (
+            "std_bytes_mask_lt16",
+            vec!["data".to_string(), "off".to_string(), "bound".to_string()],
+            vec![
+                "load 1 data",
+                "load 2 off",
+                "load 3 bound",
+                "call 4 bytes_mask_lt16 int 3 1 2 3",
+                "ret 4",
+            ],
+        ),
+    ];
+
+    for (name, params, lines) in cases {
+        let func = compile_ir_function(&mut codegen, &mctx, name, "int", &params, &lines)
+            .expect("bytes_mask* wrapper must compile");
+        let clif = func.display().to_string();
+        assert!(
+            is_inline_candidate(name, &func),
+            "{name} wrapper must remain under INLINE_MAX_INSTS:\n{clif}"
+        );
+        assert!(
+            clif.contains(" table"),
+            "{name} header loads must carry HEADER_FLAGS (table):\n{clif}"
+        );
+        assert!(
+            !clif.contains("aligned"),
+            "{name} vector load must NOT set aligned MemFlags:\n{clif}"
+        );
+        assert!(
+            clif.contains("load.i8x16 heap"),
+            "{name} must emit an unaligned I8X16 heap load:\n{clif}"
+        );
+        assert!(
+            clif.contains("vhigh_bits"),
+            "{name} must emit vhigh_bits:\n{clif}"
+        );
+    }
+}
+
+#[test]
+fn int_trailing_zeros_inlines_to_ctz() {
+    let body = [
+        "load 1 x",
+        "call 2 pith_int_trailing_zeros int 1 1",
+        "ret 2",
+    ];
+    let clif = compile_test_fn(&["x"], &body).display().to_string();
+    assert!(
+        clif.contains("ctz "),
+        "pith_int_trailing_zeros must inline to ctz:\n{clif}"
+    );
+    assert!(
+        !clif.contains(" = call "),
+        "pith_int_trailing_zeros must have zero runtime calls:\n{clif}"
+    );
+}
+
+#[test]
+fn bytes_mask16_and_ctz_loop_compiles_cleanly_through_all_post_passes() {
+    let ir = "\
+func std_bytes_mask_any4_16 6 int
+param data word
+param off word
+param b0 word
+param b1 word
+param b2 word
+param b3 word
+load 6 data
+load 7 off
+load 8 b0
+load 9 b1
+load 10 b2
+load 11 b3
+call 12 bytes_mask_any4_16 int 6 6 7 8 9 10 11
+ret 12
+endfunc
+func scan_mask_loop 2 int
+param data word
+param sep word
+load 2 data
+call 3 bytes_len int 1 2
+store n 3
+iconst 4 0
+store i 4
+iconst 5 0
+store hits 5
+label L0
+load 6 i
+iconst 7 16
+addc 8 6 7
+load 9 n
+lte 10 8 9
+brif 10 L1 L2
+label L1
+load 11 data
+load 12 i
+load 13 sep
+iconst 14 10
+load 15 sep
+load 16 sep
+call 17 std_bytes_mask_any4_16 int 6 11 12 13 14 15 16
+store m 17
+label L3
+load 18 m
+iconst 19 0
+neq 20 18 19
+brif 20 L4 L5
+label L4
+load 21 m
+call 22 pith_int_trailing_zeros int 1 21
+load 23 hits
+addc 24 23 22
+store hits 24
+load 25 m
+iconst 26 1
+subc 27 25 26
+band 28 25 27
+store m 28
+jmp L3
+label L5
+load 29 i
+iconst 30 16
+addnsw 31 29 30
+store i 31
+jmp L0
+label L2
+load 32 hits
+ret 32
+endfunc
+func main 0 int
+iconst 0 0
+iconst 1 44
+call 2 scan_mask_loop int 2 0 1
+ret 2
+endfunc
+";
+    let mut codegen = crate::create_codegen().expect("codegen");
+    let runtime_funcs = crate::runtime_imports::declare_runtime_functions(&mut codegen.module)
+        .expect("runtime funcs");
+    let mut opts = crate::options::CompileOptions::from_env().expect("opts");
+    opts.green_preempt = true;
+    let declared =
+        super::compile_from_ir_with_options(&mut codegen, ir, &runtime_funcs, &opts)
+            .expect("mask_any4_16 + ctz loop must compile through all post-passes");
+    assert!(declared.contains_key("scan_mask_loop"));
+    let obj_bytes = codegen.module.finish().emit().expect("emit object");
+    assert!(!obj_bytes.is_empty());
+}

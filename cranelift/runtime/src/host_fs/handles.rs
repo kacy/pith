@@ -1,19 +1,32 @@
 //! Streaming open file handles (`pith_file_open_*`, `read`, `write`, `close`).
 
+use super::ops::{
+    finish_pooled_read, open_regular_file_nonblocking, pread_fd_into_vec, BufReadOutcome,
+    MAX_RANGE_READ_BYTES,
+};
 use super::POOL;
 use crate::blocking;
 use crate::bytes::pith_bytes_from_vec;
-use crate::ffi_util::{path_result, write_bytes_result, write_cstr_result, Outcome, ResultPair};
+use crate::ffi_util::{
+    path_result, result_err, result_ok, write_bytes_result, write_cstr_result, write_result,
+    Outcome, ResultPair,
+};
 use std::collections::HashMap;
 use std::fs::File;
+use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
+
+struct FileEntry {
+    file: Arc<File>,
+    regular_size: i64,
+}
 
 /// open files by handle. a handle is a counter value that is never reused, so
 /// a closed handle can never name a later file (see `fd_handle` for why
 /// sockets need more than this). Storing `Arc<File>` lets reads and writes
 /// borrow `&File` across blocking pool handoffs without per-op `dup(2)`/`close(2)`.
-static FILE_HANDLES: LazyLock<Mutex<HashMap<i64, Arc<File>>>> =
+static FILE_HANDLES: LazyLock<Mutex<HashMap<i64, FileEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static NEXT_FILE_HANDLE: AtomicI64 = AtomicI64::new(1);
 
@@ -33,10 +46,27 @@ pub(super) fn open_file_at(path: &str, create: bool, write: bool, append: bool) 
 
 /// give an opened file its pith-visible handle. always runs on the calling
 /// task's thread, never on a pool thread.
-fn register_file(file: File) -> i64 {
+fn register_file_with_size(file: File, regular_size: i64) -> i64 {
     let handle = NEXT_FILE_HANDLE.fetch_add(1, Ordering::Relaxed);
-    crate::sync::lock(&FILE_HANDLES).insert(handle, Arc::new(file));
+    crate::sync::lock(&FILE_HANDLES).insert(
+        handle,
+        FileEntry {
+            file: Arc::new(file),
+            regular_size,
+        },
+    );
     handle
+}
+
+fn register_file(file: File) -> i64 {
+    register_file_with_size(file, -1)
+}
+
+fn clone_entry(handle: i64) -> Option<FileEntry> {
+    crate::sync::lock(&FILE_HANDLES).get(&handle).map(|e| FileEntry {
+        file: Arc::clone(&e.file),
+        regular_size: e.regular_size,
+    })
 }
 
 /// a ref-counted handle to the open file behind `handle`, or `None` if the
@@ -47,7 +77,9 @@ fn register_file(file: File) -> i64 {
 /// `write` share the underlying file description and offset with zero
 /// `dup(2)` / `close(2)` overhead per call.
 pub(super) fn clone_file(handle: i64) -> Option<Arc<File>> {
-    crate::sync::lock(&FILE_HANDLES).get(&handle).map(Arc::clone)
+    crate::sync::lock(&FILE_HANDLES)
+        .get(&handle)
+        .map(|e| Arc::clone(&e.file))
 }
 
 /// read up to `size` bytes, `None` on error. `Some` of an empty vec is eof.
@@ -118,6 +150,141 @@ pub unsafe extern "C" fn pith_file_open_write(path: *const i8) -> ResultPair {
 pub unsafe extern "C" fn pith_file_open_append(path: *const i8) -> ResultPair {
     // SAFETY: Preconditions forwarded from caller.
     unsafe { open_file_handle("file_open_append", path, true, false, true) }
+}
+
+/// Open a regular file for positional `pread(2)` reads without blocking on
+/// FIFOs/devices (`O_NONBLOCK` + `fstat` checking `S_IFREG`). Caches the file's
+/// byte length in `FILE_HANDLES` for `pith_file_handle_size`.
+#[no_mangle]
+pub unsafe extern "C" fn pith_file_open_regular_read(path: *const i8) -> ResultPair {
+    // SAFETY: Caller guarantees `path` is null or a valid null-terminated C string.
+    unsafe {
+        path_result("file_open_regular_read", path, |path| {
+            let owned = path.to_owned();
+            blocking::run(&POOL, move || {
+                Outcome::from(open_regular_file_nonblocking(&owned))
+            })
+            .0
+            .map(|(file, len)| {
+                let size = i64::try_from(len).unwrap_or(i64::MAX);
+                register_file_with_size(file, size)
+            })
+        })
+    }
+}
+
+/// Return the cached regular-file byte length for `handle`, or -1 when unknown
+/// or not opened via `pith_file_open_regular_read`.
+#[no_mangle]
+pub unsafe extern "C" fn pith_file_handle_size(handle: i64) -> i64 {
+    crate::sync::lock(&FILE_HANDLES)
+        .get(&handle)
+        .map_or(-1, |e| e.regular_size)
+}
+
+fn clamp_pread_len(regular_size: i64, offset: u64, max_len: usize) -> usize {
+    let clamped = max_len.min(MAX_RANGE_READ_BYTES);
+    if clamped == 0 {
+        return 0;
+    }
+    if regular_size >= 0 {
+        let size_u64 = regular_size as u64;
+        if offset >= size_u64 {
+            return 0;
+        }
+        let remaining = usize::try_from(size_u64 - offset).unwrap_or(clamped);
+        return clamped.min(remaining);
+    }
+    clamped
+}
+
+/// Positional `pread(2)` returning a fresh `Bytes` handle, recycling buffers
+/// through `PoolSlot.io_bufs` so chunk-streaming loops reuse one warm buffer.
+#[no_mangle]
+pub unsafe extern "C" fn pith_file_pread_bytes(
+    handle: i64,
+    offset: i64,
+    max_len: i64,
+) -> ResultPair {
+    let (Ok(offset), Ok(max_len)) = (u64::try_from(offset), usize::try_from(max_len)) else {
+        return result_err(b"file_pread_bytes failed: the range is negative");
+    };
+    let Some(entry) = clone_entry(handle) else {
+        return result_err(format!("file_pread_bytes failed: {UNKNOWN_FILE_HANDLE}").as_bytes());
+    };
+    let to_read = clamp_pread_len(entry.regular_size, offset, max_len);
+    if to_read == 0 {
+        return result_ok(pith_bytes_from_vec(Vec::new()));
+    }
+    let mut buf = crate::runtime_core::pool::io_buf_pool_take(to_read);
+    let file = entry.file;
+    let outcome = blocking::run(&POOL, move || {
+        let res =
+            pread_fd_into_vec(file.as_raw_fd(), offset, to_read, &mut buf).map_err(|e| e.to_string());
+        BufReadOutcome { buf, res }
+    });
+    match finish_pooled_read(outcome) {
+        Ok(bytes_handle) => result_ok(bytes_handle),
+        Err(reason) => result_err(format!("file_pread_bytes failed: {reason}").as_bytes()),
+    }
+}
+
+/// Positional `pread(2)` directly into a mutable `ByteBuffer`/`ByteArray`
+/// (`buf_handle` is arg 0 to match `sharing_alias.pith` mutator analysis),
+/// reusing its backing capacity without allocating a `PithBytes` wrapper.
+#[no_mangle]
+pub unsafe extern "C" fn pith_file_pread_into(
+    buf_handle: i64,
+    file_handle: i64,
+    offset: i64,
+    max_len: i64,
+) -> ResultPair {
+    let (Ok(offset), Ok(max_len)) = (u64::try_from(offset), usize::try_from(max_len)) else {
+        return write_result("file_pread_into", Err("the range is negative".to_string()));
+    };
+    let Some(entry) = clone_entry(file_handle) else {
+        return write_result("file_pread_into", Err(UNKNOWN_FILE_HANDLE.to_string()));
+    };
+    let to_read = clamp_pread_len(entry.regular_size, offset, max_len);
+    if to_read == 0 {
+        // SAFETY: `buf_handle` is validated by `with_byte_buffer_vec` before clearing.
+        let valid = unsafe { crate::bytes::with_byte_buffer_vec(buf_handle, |v| v.clear()) }.is_some();
+        return write_result(
+            "file_pread_into",
+            if valid {
+                Ok(0)
+            } else {
+                Err("invalid buffer handle".to_string())
+            },
+        );
+    }
+    if !blocking::offloads() {
+        // SAFETY: `buf_handle` is validated by `with_byte_buffer_vec` before mutating.
+        let outcome = unsafe {
+            crate::bytes::with_byte_buffer_vec(buf_handle, |vec| {
+                let _native = crate::cycle::native_bracket();
+                pread_fd_into_vec(entry.file.as_raw_fd(), offset, to_read, vec)
+                    .map_err(|e| e.to_string())
+            })
+        };
+        let res = outcome.unwrap_or_else(|| Err("invalid buffer handle".to_string()));
+        return write_result("file_pread_into", res);
+    }
+    // Never send raw `PithByteBuffer` handles across to a pool thread: take its
+    // backing `Vec<u8>` on the calling task's thread and restore it upon return.
+    // SAFETY: `buf_handle` is validated on the calling task's thread.
+    let Some(mut vec) = (unsafe { crate::bytes::take_byte_buffer_vec(buf_handle) }) else {
+        return write_result("file_pread_into", Err("invalid buffer handle".to_string()));
+    };
+    let file = entry.file;
+    let outcome = blocking::run(&POOL, move || {
+        let res =
+            pread_fd_into_vec(file.as_raw_fd(), offset, to_read, &mut vec).map_err(|e| e.to_string());
+        BufReadOutcome { buf: vec, res }
+    });
+    // SAFETY: Restores the taken `Vec<u8>` back into `buf_handle` on the calling task's thread.
+    unsafe { crate::bytes::restore_byte_buffer_vec(buf_handle, outcome.buf) };
+    write_result("file_pread_into", outcome.res)
 }
 
 /// read one chunk from an open handle, on a pool thread when there is a worker

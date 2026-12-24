@@ -15,7 +15,7 @@ from types import get_type_info, get_type_name, is_error_type, is_none_type, TID
 # the methods that change a list, a map or a set in place
 pub COLLECTION_MUTATORS := ",push,pop,insert,remove,take,clear,set,sort,sort_by,reverse,extend,append,truncate,remove_at,push_front,pop_front,swap,fill,retain,drain,add,discard,put,get_or_insert,"
 ## methods that mutate a std.bytes ByteBuffer or ByteArray in place.
-pub BYTE_BUFFER_MUTATORS := ",write,write_byte,write_bytes,write_all_bytes,write_n_bytes,write_string_utf8,write_line_utf8,write_range,write_word,write_json_text,copy_within,take_bytes,clear,reset,free,set,push,"
+pub BYTE_BUFFER_MUTATORS := ",write,write_byte,write_bytes,write_all_bytes,write_n_bytes,write_string_utf8,write_line_utf8,write_range,write_word,write_json_text,copy_within,take_bytes,clear,reset,free,set,push,pread_from_fd,"
 
 # the mutex paths held at the statement being checked: the function's
 # `holding` paths first, then the `locked` blocks around the statement,
@@ -731,13 +731,15 @@ fn check_frozen_writes(idx: Int):
             report_error_with_fix_at(node.children[0], "E275", "'" + frozen + "' is frozen, so it cannot be changed in place", "build a new value with the change, or drop `frozen` and keep the field in a guard block")
     if node.kind == "call" and node.children.len() >= 2 and get_node(node.children[0]).kind == "ident":
         bname := get_node(node.children[0]).value
-        if (bname == "sha256_blocks" or bname == "sha512_blocks") and called_declaration(idx) < 0:
-            mut arg0 := node.children[1]
-            if get_node(arg0).kind == "arg" and get_node(arg0).children.len() > 0:
-                arg0 = get_node(arg0).children[0]
-            frozen := frozen_field_on_path(arg0)
-            if frozen != "":
-                report_error_with_fix_at(arg0, "E275", "'" + frozen + "' is frozen, so it cannot be changed in place", "build a new value with the change, or drop `frozen` and keep the field in a guard block")
+        if (bname == "sha256_blocks" or bname == "sha512_blocks" or bname == "bytes_scan_json_structural") and called_declaration(idx) < 0:
+            mut_child := if bname == "bytes_scan_json_structural": 4 else: 1
+            if node.children.len() > mut_child:
+                mut target := node.children[mut_child]
+                if get_node(target).kind == "arg" and get_node(target).children.len() > 0:
+                    target = get_node(target).children[0]
+                frozen := frozen_field_on_path(target)
+                if frozen != "":
+                    report_error_with_fix_at(target, "E275", "'" + frozen + "' is frozen, so it cannot be changed in place", "build a new value with the change, or drop `frozen` and keep the field in a guard block")
     for child in node.children:
         check_frozen_writes(child)
 

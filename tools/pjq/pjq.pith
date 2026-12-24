@@ -534,13 +534,15 @@ fn eval_flat_object_core(data: Bytes, obj_start: Int, max_end: Int, exact_end: B
     np := plan.np
     pred_seen := sc.pred_seen
     pred_ok := sc.pred_ok
-    for pi in 0..np:
-        pred_seen[pi] = 0
-        pred_ok[pi] = 0
+    if np > 0:
+        for pi in 0..np:
+            pred_seen[pi] = 0
+            pred_ok[pi] = 0
     nproj := plan.nproj
     proj_start := sc.proj_start
-    for fi in 0..nproj:
-        proj_start[fi] = -1
+    if nproj > 0:
+        for fi in 0..nproj:
+            proj_start[fi] = -1
     sc.target_span[0] = 0
 
     lim := if exact_end: max_end - 1 else: max_end
@@ -586,14 +588,23 @@ fn eval_flat_object_core(data: Bytes, obj_start: Int, max_end: Int, exact_end: B
             return -1
         i += 1
         kstart := i
-        while i < lim:
-            b := data[i]
-            if b <= 34:
-                if b == 34:
-                    break
-                if b < 32:
+        while i + 16 <= lim:
+            km := bit_or(bytes.mask_eq16(data, i, 34), bytes.mask_lt16(data, i, 32))
+            if km != 0:
+                i += km.trailing_zeros()
+                if data[i] < 32:
                     return -1
-            i += 1
+                break
+            i += 16
+        if i < lim and data[i] != 34:
+            while i < lim:
+                b := data[i]
+                if b <= 34:
+                    if b == 34:
+                        break
+                    if b < 32:
+                        return -1
+                i += 1
         if i >= lim or data[i] != 34:
             return -1
         kend := i
@@ -625,14 +636,23 @@ fn eval_flat_object_core(data: Bytes, obj_start: Int, max_end: Int, exact_end: B
         if c == 34:
             is_str = true
             i += 1
-            while i < lim:
-                b := data[i]
-                if b <= 34:
-                    if b == 34:
-                        break
-                    if b < 32:
+            while i + 16 <= lim:
+                vm := bit_or(bytes.mask_eq16(data, i, 34), bytes.mask_lt16(data, i, 32))
+                if vm != 0:
+                    i += vm.trailing_zeros()
+                    if data[i] < 32:
                         return -1
-                i += 1
+                    break
+                i += 16
+            if i < lim and data[i] != 34:
+                while i < lim:
+                    b := data[i]
+                    if b <= 34:
+                        if b == 34:
+                            break
+                        if b < 32:
+                            return -1
+                    i += 1
             if i >= lim or data[i] != 34:
                 return -1
             vend = i
@@ -741,18 +761,189 @@ fn emit_flat_match(data: Bytes, obj_start: Int, obj_end: Int, plan: FlatQueryPla
                     _wn := out.write_string_utf8("null") catch 0
             _wc := out.write_word(2685, 2)
 
-fn process_ndjson_chunk(data: Bytes, start_pos: Int, end_pos: Int, cfg: JqConfig) -> ChunkResult:
-    out := bytes.buffer_with_capacity(65536)
-    defer out.free()
+fn all_ws_range(data: Bytes, start: Int, end: Int) -> Bool:
+    mut i := start
+    while i < end:
+        if not is_ws(data[i]):
+            return false
+        i += 1
+    return true
+
+# Stage-2 zero-allocation flat JSON object evaluator over Stage-1 SIMD structural
+# token offsets (`toks` from `bytes.scan_json_structural`). Caller guarantees
+# `data[toks[start_ti]] == '{'` and zero `\` bytes inside this object.
+# Records the next token index after closing `'}'` in `sc.out_meta[0]`.
+# Returns:
+#   1: valid flat object matching all predicates
+#   0: valid flat object failing at least one predicate
+#  -1: non-flat / malformed -> caller falls back to DOM parser
+fn eval_flat_object_from_tokens(data: Bytes, toks: List[Int], ntoks: Int, start_ti: Int, plan: FlatQueryPlan, cfg: JqConfig, sc: FlatScratch) -> Int:
+    np := plan.np
+    pred_seen := sc.pred_seen
+    pred_ok := sc.pred_ok
+    if np > 0:
+        for pi in 0..np:
+            pred_seen[pi] = 0
+            pred_ok[pi] = 0
+    nproj := plan.nproj
+    proj_start := sc.proj_start
+    if nproj > 0:
+        for fi in 0..nproj:
+            proj_start[fi] = -1
+    sc.target_span[0] = 0
+
+    mut ti := start_ti + 1
+    if ti >= ntoks:
+        return -1
+    mut prev_end := toks[start_ti] + 1
+    first_t := toks[ti]
+    if data[first_t] == 125:
+        if first_t != prev_end and not all_ws_range(data, prev_end, first_t):
+            return -1
+        sc.out_meta[0] = ti + 1
+        for pi in 0..np:
+            if pred_seen[pi] == 0 or pred_ok[pi] == 0:
+                return 0
+        return 1
+
+    wlo := plan.wanted_lo
+    whi := plan.wanted_hi
+    simple_target := np == 0 and nproj == 0 and plan.need_target and not plan.need_target_int
+    t_len := plan.t_len
+    t_b0 := plan.t_b0
+    t_word := plan.t_word
+    t_off := plan.t_off
+    blob := plan.key_blob
+
+    while true:
+        if ti + 3 >= ntoks:
+            return -1
+        q0 := toks[ti]
+        q1 := toks[ti + 1]
+        col := toks[ti + 2]
+        # Stage-1 guarantees every unescaped `"` is immediately paired with its closing `"`.
+        if data[q0] != 34 or data[col] != 58:
+            return -1
+        if q0 != prev_end and not all_ws_range(data, prev_end, q0):
+            return -1
+        if col != q1 + 1 and not all_ws_range(data, q1 + 1, col):
+            return -1
+
+        t3 := toks[ti + 3]
+        b3 := data[t3]
+        mut vstart := 0
+        mut vend := 0
+        mut is_str := false
+        mut fast_int_ok := false
+        mut fast_int_val := 0
+        mut sep_b := 0
+
+        if b3 == 34:
+            if ti + 5 >= ntoks:
+                return -1
+            vq1 := toks[ti + 4]
+            sep_t := toks[ti + 5]
+            sep_b = data[sep_t]
+            if sep_b != 44 and sep_b != 125:
+                return -1
+            if t3 != col + 1 and not all_ws_range(data, col + 1, t3):
+                return -1
+            if sep_t != vq1 + 1 and not all_ws_range(data, vq1 + 1, sep_t):
+                return -1
+            vstart = t3
+            vend = vq1
+            is_str = true
+            ti += 6
+            prev_end = sep_t + 1
+        elif b3 == 44 or b3 == 125:
+            sep_b = b3
+            mut vs := col + 1
+            mut ve := t3
+            if vs < ve and data[vs] <= 32:
+                while vs < ve and is_ws(data[vs]):
+                    vs += 1
+            if ve > vs and data[ve - 1] <= 32:
+                while ve > vs and is_ws(data[ve - 1]):
+                    ve -= 1
+            if vs >= ve:
+                return -1
+            c := data[vs]
+            if c == 48 and vs + 1 == ve:
+                fast_int_ok = true
+                fast_int_val = 0
+            elif c >= 49 and c <= 57:
+                mut acc := c - 48
+                mut ovf := false
+                mut i := vs + 1
+                while i < ve:
+                    db := data[i]
+                    if db < 48 or db > 57:
+                        ovf = true
+                        if not is_valid_json_number(data, vs, ve):
+                            return -1
+                        break
+                    if not ovf:
+                        if acc > 922337203685477580 or (acc == 922337203685477580 and db - 48 > 7):
+                            ovf = true
+                        else:
+                            acc = acc * 10 + (db - 48)
+                    i += 1
+                if not ovf:
+                    fast_int_ok = true
+                    fast_int_val = acc
+            elif c == 116 and ve - vs == 4 and data[vs + 1] == 114 and data[vs + 2] == 117 and data[vs + 3] == 101:
+                mut _ok_t := true
+            elif c == 102 and ve - vs == 5 and data[vs + 1] == 97 and data[vs + 2] == 108 and data[vs + 3] == 115 and data[vs + 4] == 101:
+                mut _ok_f := true
+            elif c == 110 and ve - vs == 4 and data[vs + 1] == 117 and data[vs + 2] == 108 and data[vs + 3] == 108:
+                mut _ok_n := true
+            elif not is_valid_json_number(data, vs, ve):
+                return -1
+            vstart = vs
+            vend = ve
+            ti += 4
+            prev_end = t3 + 1
+        else:
+            return -1
+
+        kstart := q0 + 1
+        klen := q1 - kstart
+        if simple_target:
+            if klen == t_len and (klen == 0 or data[kstart] == t_b0):
+                matched_t := if klen >= 1 and klen <= 8: bytes.read_word(data, kstart, klen) == t_word else: bytes_eq_blob(data, kstart, blob, t_off, klen)
+                if matched_t:
+                    ts := sc.target_span
+                    ts[0] = 1
+                    ts[1] = if is_str: vstart + 1 else: vstart
+                    ts[2] = vend
+                    ts[3] = if is_str: 1 else: 0
+        elif wlo != 0 or whi != 0:
+            kb0 := if klen > 0: data[kstart] else: 0
+            if key_b0_wanted(kb0, wlo, whi):
+                kword := if klen >= 1 and klen <= 8: bytes.read_word(data, kstart, klen) else: 0
+                if record_flat_key_match(data, kstart, klen, kb0, kword, vstart, vend, is_str, fast_int_ok, fast_int_val, plan, cfg, sc) < 0:
+                    return -1
+
+        if sep_b == 125:
+            sc.out_meta[0] = ti
+            break
+
+    if np > 0:
+        for pi in 0..np:
+            if pred_seen[pi] == 0 or pred_ok[pi] == 0:
+                return 0
+    return 1
+
+fn find_line_start_back(data: Bytes, pos: Int, floor: Int) -> Int:
+    mut i := pos
+    while i > floor:
+        if data[i - 1] == 10:
+            return i
+        i -= 1
+    return floor
+
+fn process_ndjson_span_scalar(data: Bytes, start_pos: Int, end_pos: Int, plan: FlatQueryPlan, cfg: JqConfig, sc: FlatScratch, sum: Sum, out: ByteBuffer, segments: List[ChunkSegment]) -> Int:
     mut matched := 0
-    sum := Sum(0, false)
-    mut segments: List[ChunkSegment] := []
-
-    plan := build_flat_plan(cfg)
-    sc := new_flat_scratch(plan.np, plan.nproj)
-
-    # Single-chunk SIMD scan for backslash (`\`): if none occurs in the chunk,
-    # the flat object scanner skips backslash tests inside every string.
     mut next_bs := bytes.index_of_byte_from(data, 92, start_pos)
     if next_bs >= end_pos:
         next_bs = -1
@@ -789,6 +980,167 @@ fn process_ndjson_chunk(data: Bytes, start_pos: Int, end_pos: Int, cfg: JqConfig
                         whole_end -= 1
                     emit_flat_match(data, pos, whole_end, plan, cfg, sc, sum, out)
         pos = nl + 1
+    return matched
+
+fn process_ndjson_chunk(data: Bytes, start_pos: Int, end_pos: Int, cfg: JqConfig) -> ChunkResult:
+    out := bytes.buffer_with_capacity(65536)
+    defer out.free()
+    mut matched := 0
+    sum := Sum(0, false)
+    mut segments: List[ChunkSegment] := []
+
+    plan := build_flat_plan(cfg)
+    sc := new_flat_scratch(plan.np, plan.nproj)
+    mut toks: List[Int] := []
+    is_whole := match cfg.output_kind:
+        OutputKind.Whole => true
+        _ => false
+
+    mut next_bs := bytes.index_of_byte_from(data, 92, start_pos)
+    if next_bs >= end_pos:
+        next_bs = -1
+
+    # Process in ~16 KiB newline-aligned sub-chunks so both `data` window and
+    # Stage-1 `toks` stay L1d/L2-resident (~32 KiB).
+    mut sub_s := start_pos
+    while sub_s < end_pos:
+        mut sub_e := sub_s + 16384
+        if sub_e >= end_pos:
+            sub_e = end_pos
+        else:
+            nl := bytes.index_of_byte_from(data, 10, sub_e)
+            if nl < 0 or nl >= end_pos:
+                sub_e = end_pos
+            else:
+                sub_e = nl + 1
+
+        if next_bs >= 0 and next_bs < sub_s:
+            next_bs = bytes.index_of_byte_from(data, 92, sub_s)
+            if next_bs >= end_pos:
+                next_bs = -1
+        sub_no_bs := next_bs < 0 or next_bs >= sub_e
+
+        if not sub_no_bs:
+            matched += process_ndjson_span_scalar(data, sub_s, sub_e, plan, cfg, sc, sum, out, segments)
+            sub_s = sub_e
+            continue
+
+        ntoks := bytes.scan_json_structural(data, sub_s, sub_e, toks)
+        if ntoks < 0:
+            matched += process_ndjson_span_scalar(data, sub_s, sub_e, plan, cfg, sc, sum, out, segments)
+            sub_s = sub_e
+            continue
+
+        mut ti := 0
+        mut pos := sub_s
+        while ti < ntoks:
+            obj_t := toks[ti]
+            # Verify only whitespace between previous object/line end and this `{`.
+            mut gap_ok := false
+            mut has_nl := ti == 0 or (pos > sub_s and data[pos - 1] == 10)
+            if obj_t == pos:
+                gap_ok = true
+            elif obj_t == pos + 1 and data[pos] == 10:
+                gap_ok = true
+                has_nl = true
+            else:
+                gap_ok = true
+                mut gi := pos
+                while gi < obj_t:
+                    gb := data[gi]
+                    if not is_ws(gb):
+                        gap_ok = false
+                        break
+                    if gb == 10:
+                        has_nl = true
+                    gi += 1
+
+            if not gap_ok or not has_nl or data[obj_t] != 123:
+                # Non-whitespace garbage, multiple values on one line, or non-object:
+                # fall back cleanly for the line starting at `pos` (or `obj_t`).
+                ls := find_line_start_back(data, if not gap_ok: pos else: obj_t, sub_s)
+                mut le := bytes.index_of_byte_from(data, 10, ls)
+                if le < 0 or le > sub_e:
+                    le = sub_e
+                if out.len() > 0:
+                    segments.push(ChunkSegment.Text(out.take_bytes()))
+                segments.push(ChunkSegment.Fallback(ls, le))
+                while ti < ntoks and toks[ti] < le:
+                    ti += 1
+                pos = if le < sub_e: le + 1 else: sub_e
+                continue
+
+            status := eval_flat_object_from_tokens(data, toks, ntoks, ti, plan, cfg, sc)
+            if status < 0:
+                ls := find_line_start_back(data, obj_t, sub_s)
+                mut le := bytes.index_of_byte_from(data, 10, obj_t)
+                if le < 0 or le > sub_e:
+                    le = sub_e
+                if out.len() > 0:
+                    segments.push(ChunkSegment.Text(out.take_bytes()))
+                segments.push(ChunkSegment.Fallback(ls, le))
+                while ti < ntoks and toks[ti] < le:
+                    ti += 1
+                pos = if le < sub_e: le + 1 else: sub_e
+                continue
+
+            next_ti := sc.out_meta[0]
+            obj_end := toks[next_ti - 1] + 1
+            # Verify nothing non-whitespace follows `}` before `\n` (fast path: `data[obj_end] == '\n'`).
+            mut eol_ok := false
+            mut next_pos := obj_end
+            if obj_end < sub_e and data[obj_end] == 10:
+                eol_ok = true
+                next_pos = obj_end + 1
+            elif obj_end == sub_e:
+                eol_ok = true
+                next_pos = sub_e
+            else:
+                mut gi := obj_end
+                eol_ok = true
+                while gi < sub_e:
+                    gb := data[gi]
+                    if gb == 10:
+                        next_pos = gi + 1
+                        break
+                    if not is_ws(gb):
+                        eol_ok = false
+                        break
+                    gi += 1
+                if eol_ok and gi >= sub_e:
+                    next_pos = sub_e
+
+            if not eol_ok:
+                ls := find_line_start_back(data, obj_t, sub_s)
+                mut le := bytes.index_of_byte_from(data, 10, obj_t)
+                if le < 0 or le > sub_e:
+                    le = sub_e
+                if out.len() > 0:
+                    segments.push(ChunkSegment.Text(out.take_bytes()))
+                segments.push(ChunkSegment.Fallback(ls, le))
+                while ti < ntoks and toks[ti] < le:
+                    ti += 1
+                pos = if le < sub_e: le + 1 else: sub_e
+                continue
+
+            if status == 1:
+                matched += 1
+                if is_whole:
+                    ls := find_line_start_back(data, obj_t, pos)
+                    mut we := if next_pos > obj_end and data[next_pos - 1] == 10: next_pos - 1 else: next_pos
+                    if we > ls and data[we - 1] == 13:
+                        we -= 1
+                    emit_flat_match(data, ls, we, plan, cfg, sc, sum, out)
+                else:
+                    emit_flat_match(data, obj_t, obj_end, plan, cfg, sc, sum, out)
+            ti = next_ti
+            pos = next_pos
+
+        # Check any trailing non-whitespace bytes after the last token in `[pos, sub_e)`.
+        if pos < sub_e and not all_ws_range(data, pos, sub_e):
+            matched += process_ndjson_span_scalar(data, pos, sub_e, plan, cfg, sc, sum, out, segments)
+
+        sub_s = sub_e
 
     if out.len() > 0:
         segments.push(ChunkSegment.Text(out.take_bytes()))
@@ -970,11 +1322,22 @@ fn value_end(data: Bytes, start: Int) -> Int:
         b := data[i]
         i += 1
         if b == 34:
-            while i < n and data[i] != 34:
-                # a string stays on its line
-                if data[i] == 10:
+            while i < n:
+                while i + 16 <= n:
+                    sm := bytes.mask_any4_16(data, i, 34, 92, 10, 34)
+                    if sm != 0:
+                        i += sm.trailing_zeros()
+                        break
+                    i += 16
+                if i >= n:
                     return -1
-                i += if data[i] == 92: 2 else: 1
+                sb := data[i]
+                if sb == 34:
+                    break
+                # a string stays on its line
+                if sb == 10:
+                    return -1
+                i += if sb == 92: 2 else: 1
             if i >= n:
                 return -1
             i += 1
@@ -1034,12 +1397,7 @@ fn run_values(data: Bytes, cfg: JqConfig) -> Run:
     return run
 
 fn count_newlines(data: Bytes, end: Int) -> Int:
-    mut count := 0
-    mut at := bytes.index_of_byte_from(data, 10, 0)
-    while at >= 0 and at < end:
-        count += 1
-        at = bytes.index_of_byte_from(data, 10, at + 1)
-    return count
+    return bytes.count_byte_range(data, 10, 0, end)
 
 # True when the first line leaves a bracket open, so the input is not NDJSON.
 fn starts_multi_line(data: Bytes) -> Bool:
@@ -1179,6 +1537,157 @@ fn run_json_array_fast(data: Bytes, cfg: JqConfig, run: Run) -> Bool:
     if pos == lim:
         return true
 
+    if next_bs < 0 and cfg.fast_eligible and lim - pos <= 65536:
+        mut toks: List[Int] := []
+        ntoks := bytes.scan_json_structural(data, pos, lim, toks)
+        if ntoks >= 0:
+            mut ti := 0
+            mut first_tok := true
+            mut prev_end := pos
+            while ti < ntoks:
+                if not first_tok:
+                    sep_t := toks[ti]
+                    if data[sep_t] != 44:
+                        return false
+                    if sep_t != prev_end and not all_ws_range(data, prev_end, sep_t):
+                        return false
+                    ti += 1
+                    prev_end = sep_t + 1
+                    if ti >= ntoks:
+                        return false
+                first_tok = false
+
+                elem_t := toks[ti]
+                if data[elem_t] == 123 and (elem_t == prev_end or all_ws_range(data, prev_end, elem_t)):
+                    status := eval_flat_object_from_tokens(data, toks, ntoks, ti, plan, cfg, sc)
+                    if status >= 0:
+                        next_ti := sc.out_meta[0]
+                        elem_end := toks[next_ti - 1] + 1
+                        if status == 1:
+                            run.matched += 1
+                            emit_flat_match(data, elem_t, elem_end, plan, cfg, sc, run.sum, run.out)
+                        ti = next_ti
+                        prev_end = elem_end
+                        continue
+
+                mut elem_start := prev_end
+                while elem_start < lim and is_ws(data[elem_start]):
+                    elem_start += 1
+                if elem_start >= lim:
+                    return false
+                elem_end := array_elem_end(data, elem_start, lim)
+                if elem_end <= elem_start or not eval_array_element_dom(data, elem_start, elem_end, cfg, run):
+                    return false
+                while ti < ntoks and toks[ti] < elem_end:
+                    ti += 1
+                prev_end = elem_end
+            if prev_end < lim and not all_ws_range(data, prev_end, lim):
+                if not first_tok:
+                    return false
+                mut elem_start := prev_end
+                while elem_start < lim and is_ws(data[elem_start]):
+                    elem_start += 1
+                elem_end := array_elem_end(data, elem_start, lim)
+                if elem_end <= elem_start or not eval_array_element_dom(data, elem_start, elem_end, cfg, run):
+                    return false
+                if elem_end < lim and not all_ws_range(data, elem_end, lim):
+                    return false
+            return true
+    elif next_bs < 0 and cfg.fast_eligible:
+        # Large top-level JSON array: stream in ~16 KiB newline-aligned windows
+        # so `toks` stays L1d/L2-resident instead of allocating a multi-MB list.
+        mut toks: List[Int] := []
+        mut need_comma := false
+        mut cur := pos
+        while cur < lim:
+            mut win_e := cur + 16384
+            if win_e >= lim:
+                win_e = lim
+            else:
+                nl := bytes.index_of_byte_from(data, 10, win_e)
+                if nl < 0 or nl >= lim:
+                    break
+                win_e = nl + 1
+            ntoks := bytes.scan_json_structural(data, cur, win_e, toks)
+            if ntoks < 0:
+                break
+            mut ti := 0
+            mut prev_end := cur
+            mut win_ok := true
+            while ti < ntoks:
+                if need_comma:
+                    sep_t := toks[ti]
+                    if data[sep_t] != 44:
+                        win_ok = false
+                        break
+                    if sep_t != prev_end and not all_ws_range(data, prev_end, sep_t):
+                        win_ok = false
+                        break
+                    ti += 1
+                    prev_end = sep_t + 1
+                    need_comma = false
+                    if ti >= ntoks:
+                        break
+                elem_t := toks[ti]
+                if data[elem_t] == 123 and (elem_t == prev_end or all_ws_range(data, prev_end, elem_t)):
+                    status := eval_flat_object_from_tokens(data, toks, ntoks, ti, plan, cfg, sc)
+                    if status >= 0:
+                        next_ti := sc.out_meta[0]
+                        elem_end := toks[next_ti - 1] + 1
+                        if status == 1:
+                            run.matched += 1
+                            emit_flat_match(data, elem_t, elem_end, plan, cfg, sc, run.sum, run.out)
+                        ti = next_ti
+                        prev_end = elem_end
+                        need_comma = true
+                        continue
+                win_ok = false
+                break
+            if not win_ok:
+                cur = prev_end
+                break
+            if prev_end < win_e and not all_ws_range(data, prev_end, win_e):
+                cur = prev_end
+                break
+            cur = win_e
+        if cur >= lim:
+            return need_comma
+        # Resume scalar loop cleanly from `cur` without re-emitting earlier elements.
+        pos = cur
+        while pos < lim and is_ws(data[pos]):
+            pos += 1
+        if pos >= lim:
+            return need_comma
+        mut first_r := not need_comma
+        while pos < lim:
+            if not first_r:
+                if data[pos] != 44:
+                    return false
+                pos += 1
+                while pos < lim and is_ws(data[pos]):
+                    pos += 1
+                if pos >= lim:
+                    return false
+            first_r = false
+            if cfg.fast_eligible and data[pos] == 123:
+                status := eval_flat_object_core(data, pos, lim, false, plan, cfg, sc)
+                if status >= 0:
+                    elem_end := sc.out_meta[0]
+                    if status == 1:
+                        run.matched += 1
+                        emit_flat_match(data, pos, elem_end, plan, cfg, sc, run.sum, run.out)
+                    pos = elem_end
+                    while pos < lim and is_ws(data[pos]):
+                        pos += 1
+                    continue
+            elem_end := array_elem_end(data, pos, lim)
+            if elem_end <= pos or not eval_array_element_dom(data, pos, elem_end, cfg, run):
+                return false
+            pos = elem_end
+            while pos < lim and is_ws(data[pos]):
+                pos += 1
+        return true
+
     mut first := true
     while pos < lim:
         if not first:
@@ -1226,11 +1735,19 @@ fn array_elem_end(data: Bytes, start: Int, lim: Int) -> Int:
         b := data[i]
         if b == 34:
             i += 1
-            while i < lim and data[i] != 34:
-                if data[i] == 92:
-                    i += 2
-                else:
-                    i += 1
+            while i < lim:
+                while i + 16 <= lim:
+                    sm := bytes.mask_any4_16(data, i, 34, 92, 34, 34)
+                    if sm != 0:
+                        i += sm.trailing_zeros()
+                        break
+                    i += 16
+                if i >= lim:
+                    return -1
+                sb := data[i]
+                if sb == 34:
+                    break
+                i += if sb == 92: 2 else: 1
             if i >= lim:
                 return -1
             i += 1
@@ -1581,11 +2098,25 @@ fn check_help_or_version(argv: List[String]) -> Int:
         i += 1
     return 0
 
-# Stream a large single-worker NDJSON file in 512 KiB newline-aligned chunks so
-# hot buffers stay L2-resident and avoid multi-megabyte mmap page-fault churn.
-# If any chunk contains multi-line or malformed JSON, cleanly hands the tail
-# from `offset` onward to `run_values` without duplicating already-flushed output.
-fn run_ndjson_file_stream(file_path: String, fsize: Int, first_data: Bytes, cfg: JqConfig) -> Int:
+# Stream a large single-worker NDJSON file in 512 KiB newline-aligned chunks
+# over one open ReadFile so hot buffers stay L2-resident and recycle 1 buffer.
+# If chunk 0 begins with multi-line JSON, falls back to reading the whole file;
+# if any later chunk contains multi-line or malformed JSON, cleanly hands the
+# tail from `offset` onward to `run_values` without duplicating flushed output.
+fn run_ndjson_file_stream(rf: fs.ReadFile, file_path: String, fsize: Int, cfg: JqConfig) -> Int:
+    mut cur := rf.pread(0, STREAM_CHUNK_BYTES) catch bytes.empty()
+    if starts_multi_line(cur):
+        cur = bytes.empty()
+        data := fs.read_bytes(file_path) catch e:
+            io.write_stderr("pjq: cannot read {file_path}: {e}\n") catch 0
+            return 2
+        res := run_jq_bytes(data, cfg)
+        if res.output.len() > 0:
+            io.write_stdout_bytes(res.output) catch 0
+        if res.error != "":
+            io.write_stderr("pjq: {file_path}: {res.error}\n") catch 0
+            return 2
+        return 0
     emit_rows := match cfg.output_kind:
         OutputKind.Count => false
         OutputKind.Sum => false
@@ -1595,7 +2126,6 @@ fn run_ndjson_file_stream(file_path: String, fsize: Int, first_data: Bytes, cfg:
     sum := Sum(0, false)
     mut error := ""
     mut offset := 0
-    mut cur := first_data
     while offset < fsize:
         if cur.len() == 0:
             break
@@ -1611,7 +2141,10 @@ fn run_ndjson_file_stream(file_path: String, fsize: Int, first_data: Bytes, cfg:
                 if ext_req > MAX_LONG_LINE_TAIL:
                     ext_req = MAX_LONG_LINE_TAIL
                 if ext_req > cur.len():
-                    cur = fs.read_bytes_range(file_path, offset, ext_req) catch cur
+                    cur = bytes.empty()
+                    cur = rf.pread(offset, ext_req) catch bytes.empty()
+                    if cur.len() == 0:
+                        break
                     ext_nl := bytes.index_of_byte_from(cur, 10, usable)
                     if ext_nl >= 0:
                         usable = ext_nl + 1
@@ -1621,7 +2154,7 @@ fn run_ndjson_file_stream(file_path: String, fsize: Int, first_data: Bytes, cfg:
         cr := process_ndjson_chunk(cur, 0, usable, cfg)
         if not replay_chunk_result(cur, cr, cfg, chunk_run):
             # Fallback to run_values on remaining file bytes from `offset`.
-            tail_data := fs.read_bytes_range(file_path, offset, fsize - offset) catch cur
+            tail_data := rf.pread(offset, fsize - offset) catch cur
             tail_run := run_values(tail_data, cfg)
             matched += tail_run.matched
             sum.add(tail_run.sum.value)
@@ -1643,7 +2176,8 @@ fn run_ndjson_file_stream(file_path: String, fsize: Int, first_data: Bytes, cfg:
             break
         rem := fsize - offset
         req := if rem < STREAM_CHUNK_BYTES: rem else: STREAM_CHUNK_BYTES
-        cur = fs.read_bytes_range(file_path, offset, req) catch:
+        cur = bytes.empty()
+        cur = rf.pread(offset, req) catch:
             break
     if not emit_rows and not sum.overflow:
         match cfg.output_kind:
@@ -1679,7 +2213,7 @@ fn main() -> Int:
     mut status := 0
     for file_path in if cfg.files.len() == 0: ["-"] else: cfg.files:
         if file_path != "-" and cfg.workers <= 1 and cfg.fast_eligible and not cfg.iterate_array:
-            first := fs.read_bytes_range(file_path, 0, STREAM_CHUNK_BYTES) catch:
+            rf := fs.open_read(file_path) catch:
                 data := fs.read_bytes(file_path) catch e:
                     io.write_stderr("pjq: cannot read {file_path}: {e}\n") catch 0
                     return 2
@@ -1690,21 +2224,23 @@ fn main() -> Int:
                     io.write_stderr("pjq: {file_path}: {res.error}\n") catch 0
                     status = 2
                 continue
-            if first.len() == STREAM_CHUNK_BYTES and not starts_multi_line(first):
-                fsize := fs.size(file_path) catch first.len()
-                if fsize > STREAM_CHUNK_BYTES:
-                    st := run_ndjson_file_stream(file_path, fsize, first, cfg)
-                    if st != 0:
-                        status = st
-                    continue
-            if first.len() < STREAM_CHUNK_BYTES:
-                res := run_jq_bytes(first, cfg)
-                if res.output.len() > 0:
-                    io.write_stdout_bytes(res.output) catch 0
-                if res.error != "":
-                    io.write_stderr("pjq: {file_path}: {res.error}\n") catch 0
-                    status = 2
+            defer rf.close()
+            fsize := rf.size
+            if fsize > STREAM_CHUNK_BYTES:
+                st := run_ndjson_file_stream(rf, file_path, fsize, cfg)
+                if st != 0:
+                    status = st
                 continue
+            first := rf.pread(0, fsize) catch e:
+                io.write_stderr("pjq: cannot read {file_path}: {e}\n") catch 0
+                return 2
+            res := run_jq_bytes(first, cfg)
+            if res.output.len() > 0:
+                io.write_stdout_bytes(res.output) catch 0
+            if res.error != "":
+                io.write_stderr("pjq: {file_path}: {res.error}\n") catch 0
+                status = 2
+            continue
         mut data := bytes.empty()
         if file_path == "-":
             data = io.read_stdin_bytes() catch e:

@@ -38,7 +38,9 @@ mod handles;
 mod ops;
 #[cfg(test)]
 mod tests;
+mod walk;
 
 pub use env::*;
 pub use handles::*;
 pub use ops::*;
+pub use walk::*;

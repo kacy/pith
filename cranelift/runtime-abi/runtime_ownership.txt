@@ -255,6 +255,14 @@ bytes_read_word|b,-,-|-|-|
 bytes_index_of_from|b,b,-|-|-|
 bytes_index_of_byte_from|b,-,-|-|-|
 bytes_index_of_ascii_case_from|b,b,-|-|-|
+bytes_index_of_any_from|b,b,-|-|bytes/ops.rs|reads haystack and needle-set Bytes only; returns byte offset or -1
+bytes_count_byte_range|b,-,-,-|-|bytes/ops.rs|reads clamped Bytes range only; returns byte count
+bytes_index_of_alt_pair_from|b,b,b,-,-|-|strings/multi_search.rs|reads haystack and both needle Bytes only; returns leftmost byte offset or -1
+bytes_index_of_multi_from|b,b,-,-|-|strings/multi_search.rs|reads haystack Bytes and List[Bytes] needles only; returns leftmost byte offset or -1
+bytes_scan_json_structural|b,-,-,b|-|bytes/json_simd.rs|reads Bytes range and overwrites primitive List[Int] with structural offsets without changing any refcounts
+bytes_mask_eq16|b,-,-|-|bytes/ops.rs|reads 16 bytes at off from borrowed Bytes; returns 16-bit bitmask
+bytes_mask_any4_16|b,-,-,-,-,-|-|bytes/ops.rs|reads 16 bytes at off from borrowed Bytes; returns 16-bit bitmask
+bytes_mask_lt16|b,-,-|-|bytes/ops.rs|reads 16 bytes at off from borrowed Bytes; returns 16-bit bitmask
 crc32_fold|-,b,-|-|-|
 sha256_blocks|b,b,-|-|-|state is a primitive Int list mutated in place (borrowed)
 sha512_blocks|b,b,-|-|-|state is a primitive Int list mutated in place (borrowed)
@@ -277,6 +285,9 @@ fs_file_size|b|-|-|
 fs_file_mtime|b|-|-|
 list_dir|b|own|host_fs/ops.rs:337|fresh String-tagged list; each name minted via pith_strdup_string (rc 1) and moved into the list via pith_list_push_value_owned
 list_dir_entries|b,-|own|host_fs/ops.rs:455|fresh String-tagged list; each encoded entry minted via pith_strdup_string (rc 1) and moved into the list via pith_list_push_value_owned
+list_dir_slab|b,-|pair:own|host_fs/walk.rs|path borrowed; ok payload is a fresh Bytes slab; err payload is an owned fresh string
+fs_tree_usage|b,-|pair:-|host_fs/walk.rs|path borrowed; ok payload is apparent byte sum (or -1 on overflow); err payload is an owned fresh string
+fs_read_dir_files|b,b|own|host_fs/walk.rs|dir_path and names list borrowed; returns fresh Bytes-tagged List
 os_getcwd||own|-|fresh string or null
 os_pid||-|-|
 signal_notify|-|-|-|
@@ -306,6 +317,10 @@ fs_create_new|b,b,-|-|-|
 fs_mkdir_new|b,-|-|-|
 append_file_bytes|b,b|pair:-|-|ok payload is 1; the data is read, or copied before any pool park; err payload is an owned fresh string
 file_open_read|b|pair:-|-|ok payload is an uncounted file handle; err payload is an owned fresh string
+file_open_regular_read|b|pair:-|host_fs/handles.rs|path borrowed; ok payload is an uncounted regular-file handle; err payload is an owned fresh string
+file_handle_size|-|-|host_fs/handles.rs|uncounted file handle; returns cached regular size or -1
+file_pread_bytes|-,-,-|pair:own|host_fs/handles.rs|uncounted file handle, offset, max_len; ok payload is a fresh Bytes; err payload is an owned fresh string
+file_pread_into|-,-,-,-|pair:-|host_fs/handles.rs|uncounted ByteBuffer handle (arg 0), file handle, offset, max_len; ok payload is byte count; err payload is an owned fresh string
 file_open_write|b|pair:-|-|ok payload is an uncounted file handle; err payload is an owned fresh string
 file_open_append|b|pair:-|-|ok payload is an uncounted file handle; err payload is an owned fresh string
 file_read|-,-|own|host_fs/handles.rs:161|fresh string, the static empty string at eof (release is a no-op), or null
@@ -393,6 +408,7 @@ to_float|-|-|-|
 to_int|-|-|-|
 pith_int_to_float|-|-|-|
 pith_float_to_int|-|-|-|
+pith_int_trailing_zeros|-|-|runtime_core/primitives.rs|counts trailing zero bits of an i64
 float_from_bits|-|-|-|
 float_to_bits|-|-|-|
 parse_int|b|pair:-|encoding.rs:153|ok payload is an int; err payload is an owned fresh string (result_err, ffi_util.rs)
@@ -484,6 +500,7 @@ is_dir|b|-|-|
 pith_cstring_last_index_of|b,b|-|-|
 pith_cstring_index_of_any|b,b|-|-|
 pith_cstring_index_of_any_from|b,b,-|-|-|
+pith_cstring_index_of_multi_from|b,b,-|-|strings/multi_search.rs|reads haystack CString and List[String] needles only; returns leftmost byte offset or -1
 process_wait|-|-|-|
 process_kill|-|-|-|
 process_close|-|-|-|

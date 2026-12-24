@@ -104,6 +104,75 @@ pub fn index_of_ascii_case(data: Bytes, needle: Bytes) -> Int:
 pub fn index_of_ascii_case_from(data: Bytes, needle: Bytes, start: Int) -> Int:
     return bytes_index_of_ascii_case_from(data, needle, start)
 
+# the byte offset of the first byte in `data` that matches any byte of
+# `needles`, or -1 when absent or when `needles` is empty.
+pub fn index_of_any(data: Bytes, needles: Bytes) -> Int:
+    return bytes_index_of_any_from(data, needles, 0)
+
+# the byte offset at or after `start` of the first byte in `data` that matches
+# any byte of `needles`, or -1 when absent or when `needles` is empty.
+pub fn index_of_any_from(data: Bytes, needles: Bytes, start: Int) -> Int:
+    return bytes_index_of_any_from(data, needles, start)
+
+# the number of occurrences of `byte` (0..=255) in `data`, or 0 when out of range.
+pub fn count_byte(data: Bytes, byte: Int) -> Int:
+    return bytes_count_byte_range(data, byte, 0, data.len())
+
+# the number of occurrences of `byte` (0..=255) in the clamped range
+# `data[start..end)`, or 0 when out of range or empty.
+pub fn count_byte_range(data: Bytes, byte: Int, start: Int, end: Int) -> Int:
+    return bytes_count_byte_range(data, byte, start, end)
+
+# the earliest byte offset at or after `start` where either `a` or `b` occurs
+# in `data`, or -1 when absent.
+pub fn index_of_alt_pair_from(data: Bytes, a: Bytes, b: Bytes, start: Int) -> Int:
+    return bytes_index_of_alt_pair_from(data, a, b, start, 0)
+
+# the earliest byte offset at or after `start` where either `a` or `b` occurs
+# in `data` under ASCII case-insensitive comparison, or -1 when absent.
+pub fn index_of_alt_pair_ascii_case_from(data: Bytes, a: Bytes, b: Bytes, start: Int) -> Int:
+    return bytes_index_of_alt_pair_from(data, a, b, start, 1)
+
+# the earliest byte offset where any non-empty needle in `needles` occurs in
+# `data`, or -1 when absent.
+pub fn index_of_multi(data: Bytes, needles: List[Bytes]) -> Int:
+    return bytes_index_of_multi_from(data, needles, 0, 0)
+
+# the earliest byte offset at or after `start` where any non-empty needle in
+# `needles` occurs in `data`, or -1 when absent.
+pub fn index_of_multi_from(data: Bytes, needles: List[Bytes], start: Int) -> Int:
+    return bytes_index_of_multi_from(data, needles, start, 0)
+
+# the earliest byte offset at or after `start` where any non-empty needle in
+# `needles` occurs in `data` under ASCII case-insensitive comparison, or -1.
+pub fn index_of_multi_ascii_case_from(data: Bytes, needles: List[Bytes], start: Int) -> Int:
+    return bytes_index_of_multi_from(data, needles, start, 1)
+
+# scan `data[start..end)` for JSON structural bytes (`{`, `}`, `[`, `]`, `:`,
+# `,` outside strings and unescaped `"`), overwriting `out` with their absolute
+# byte offsets in `data`. returns the number of offsets written, or -1 on a JSON
+# string syntax error (unescaped control byte, stray backslash, or unclosed string).
+pub fn scan_json_structural(data: Bytes, start: Int, end: Int, out: List[Int]) -> Int:
+    return bytes_scan_json_structural(data, start, end, out)
+
+# 16-bit mask over `data[off..off + 16)` where bit `j` is set iff
+# `data[off + j] == byte`. returns 0 when `off` is out of bounds or `byte` is
+# outside `0..=255`.
+pub fn mask_eq16(data: Bytes, off: Int, byte: Int) -> Int:
+    return bytes_mask_eq16(data, off, byte)
+
+# 16-bit mask over `data[off..off + 16)` where bit `j` is set iff
+# `data[off + j]` equals any of `b0`, `b1`, `b2`, `b3`. returns 0 when `off`
+# is out of bounds.
+pub fn mask_any4_16(data: Bytes, off: Int, b0: Int, b1: Int, b2: Int, b3: Int) -> Int:
+    return bytes_mask_any4_16(data, off, b0, b1, b2, b3)
+
+# 16-bit mask over `data[off..off + 16)` where bit `j` is set iff
+# `data[off + j] < bound` (unsigned byte comparison). returns 0 when `off` is
+# out of bounds or `bound <= 0`, and `0xFFFF` when in bounds and `bound >= 256`.
+pub fn mask_lt16(data: Bytes, off: Int, bound: Int) -> Int:
+    return bytes_mask_lt16(data, off, bound)
+
 # true when `data` begins with `prefix`. an empty prefix is a prefix of
 # everything.
 pub fn starts_with(data: Bytes, prefix: Bytes) -> Bool:
@@ -259,6 +328,11 @@ impl ByteArray:
     fn clear():
         byte_buffer_clear(self.handle)
 
+    # positional pread(2) from an open file handle directly into this byte
+    # array, replacing its contents while reusing its backing capacity.
+    fn pread_from_fd(file_handle: Int, offset: Int, max_len: Int) -> Int!:
+        return file_pread_into(self.handle, file_handle, offset, max_len)
+
 impl Drop for ByteBuffer:
     fn drop():
         byte_buffer_free(self.handle)
@@ -396,3 +470,123 @@ test "bytes index_of_ascii_case and index_of_ascii_case_from":
     assert_eq(index_of_ascii_case_from(data, needle, 7), 17)
     assert_eq(index_of_ascii_case_from(data, needle, 18), -1)
     assert_eq(index_of_ascii_case_from(data, empty(), 0), -1)
+
+test "bytes index_of_any and count_byte_range":
+    data := from_string_utf8("0123456789abcdef0123456789abcdef_hello,{{world}}:[1,2]\nnext\n")
+    set2 := from_string_utf8(",\n")
+    set6 := from_string_utf8("{{}}[]:,")
+    assert_eq(index_of_any(data, set2), 38)
+    assert_eq(index_of_any_from(data, set2, 39), 49)
+    assert_eq(index_of_any_from(data, set2, 50), 52)
+    assert_eq(index_of_any_from(data, set2, 53), 57)
+    assert_eq(index_of_any_from(data, set2, 58), -1)
+    assert_eq(index_of_any(data, set6), 38)
+    assert_eq(index_of_any_from(data, set6, 39), 39)
+    assert_eq(index_of_any(data, empty()), -1)
+
+    assert_eq(count_byte(data, 10), 2)
+    assert_eq(count_byte_range(data, 10, 0, 53), 1)
+    assert_eq(count_byte_range(data, 10, 53, data.len()), 1)
+    assert_eq(count_byte_range(data, 10, 10, 5), 0)
+    assert_eq(count_byte_range(data, -1, 0, data.len()), 0)
+    assert_eq(count_byte_range(data, 256, 0, data.len()), 0)
+
+test "bytes index_of_alt_pair and index_of_multi":
+    data := from_string_utf8("0123456789abcdef0123456789abcdef_warn_mid_ERROR_tail_critical")
+    a := from_string_utf8("ERROR")
+    b := from_string_utf8("WARN")
+    c := from_string_utf8("CRITICAL")
+    assert_eq(index_of_alt_pair_from(data, a, b, 0), 42)
+    assert_eq(index_of_alt_pair_ascii_case_from(data, a, b, 0), 33)
+    assert_eq(index_of_alt_pair_ascii_case_from(data, a, b, 34), 42)
+    assert_eq(index_of_alt_pair_ascii_case_from(data, a, b, 43), -1)
+
+    needles := [a, b, c]
+    assert_eq(index_of_multi(data, needles), 42)
+    assert_eq(index_of_multi_from(data, needles, 43), -1)
+    assert_eq(index_of_multi_ascii_case_from(data, needles, 0), 33)
+    assert_eq(index_of_multi_ascii_case_from(data, needles, 34), 42)
+    assert_eq(index_of_multi_ascii_case_from(data, needles, 43), 53)
+    assert_eq(index_of_multi_ascii_case_from(data, needles, 54), -1)
+
+test "bytes scan_json_structural":
+    doc := from_string_utf8("{{\"a\":[1,2],\"b\":\"x\\\"y,{{z}}\"}}")
+    mut toks: List[Int] := []
+    n := scan_json_structural(doc, 0, doc.len(), toks)
+    # { " " : [ , ] , " " : " " }
+    assert_eq(n, 14)
+    assert_eq(toks.len(), 14)
+    assert_eq(toks[0], 0)
+    assert_eq(doc[toks[0]], 123)
+    assert_eq(doc[toks[13]], 125)
+
+    bad := from_string_utf8("{{\"unclosed\":\"oops")
+    assert_eq(scan_json_structural(bad, 0, bad.len(), toks), -1)
+    assert_eq(toks.len(), 0)
+
+    ctrl := from_string_utf8("{{\"bad\":\"a\nb\"}}")
+    assert_eq(scan_json_structural(ctrl, 0, ctrl.len(), toks), -1)
+
+test "bytes mask16 intrinsics and Int.trailing_zeros":
+    assert_eq((0).trailing_zeros(), 64)
+    assert_eq((1).trailing_zeros(), 0)
+    assert_eq((2).trailing_zeros(), 1)
+    assert_eq(bit_shl(1, 15).trailing_zeros(), 15)
+    assert_eq(bit_shl(1, 63).trailing_zeros(), 63)
+    assert_eq((-1).trailing_zeros(), 0)
+
+    # 16-byte sample with commas, newlines, quotes, backslashes, and control bytes
+    buf := buffer()
+    buf.write_string_utf8("a,b\n\"\\c")!
+    buf.write_byte(0)!
+    buf.write_byte(31)!
+    buf.write_byte(32)!
+    buf.write_byte(127)!
+    buf.write_byte(128)!
+    buf.write_byte(255)!
+    buf.write_string_utf8(",a\n")!
+    sample := buf.take_bytes()
+    assert_eq(sample.len(), 16)
+
+    assert_eq(mask_eq16(sample, 0, 44), bit_or(bit_shl(1, 1), bit_shl(1, 13)))
+    assert_eq(mask_eq16(sample, 0, 10), bit_or(bit_shl(1, 3), bit_shl(1, 15)))
+    assert_eq(mask_eq16(sample, 0, 0), bit_shl(1, 7))
+    assert_eq(mask_eq16(sample, 0, 255), bit_shl(1, 12))
+    assert_eq(mask_eq16(sample, 0, -1), 0)
+    assert_eq(mask_eq16(sample, 0, 256), 0)
+    assert_eq(mask_eq16(sample, 1, 44), 0)
+    assert_eq(mask_eq16(sample, -1, 44), 0)
+
+    any4 := mask_any4_16(sample, 0, 44, 10, 34, 92)
+    assert_eq(any4, 40960 + 48 + 10)
+    # drain bits via trailing_zeros and clear-lowest-bit
+    mut m := any4
+    mut positions: List[Int] := []
+    while m != 0:
+        positions.push(m.trailing_zeros())
+        m = bit_and(m, m - 1)
+    assert_eq(positions, [1, 3, 4, 5, 13, 15])
+
+    # out-of-range arg in mask_any4_16 falls back cleanly and never matches a byte
+    assert_eq(mask_any4_16(sample, 0, 44, 256, -1, 97), bit_or(bit_or(1, 2), bit_or(bit_shl(1, 13), bit_shl(1, 14))))
+
+    # mask_lt16 bounds
+    assert_eq(mask_lt16(sample, 0, -1), 0)
+    assert_eq(mask_lt16(sample, 0, 0), 0)
+    assert_eq(mask_lt16(sample, 0, 1), bit_shl(1, 7))
+    assert_eq(mask_lt16(sample, 0, 32), bit_or(bit_or(bit_shl(1, 3), bit_shl(1, 7)), bit_or(bit_shl(1, 8), bit_shl(1, 15))))
+    assert_eq(mask_lt16(sample, 0, 255), 65535 - bit_shl(1, 12))
+    assert_eq(mask_lt16(sample, 0, 256), 65535)
+    assert_eq(mask_lt16(sample, 1, 256), 0)
+
+    # unaligned offsets across a 25-byte buffer including exact end off + 16 == len
+    wide := from_string_utf8("0123,5678,abcd,fghij,klmn")
+    assert_eq(mask_eq16(wide, 1, 44), bit_or(bit_or(bit_shl(1, 3), bit_shl(1, 8)), bit_shl(1, 13)))
+    assert_eq(mask_eq16(wide, 9, 44), bit_or(bit_or(1, bit_shl(1, 5)), bit_shl(1, 11)))
+    assert_eq(mask_eq16(wide, 10, 44), 0)
+
+    # short buffer (< 16 bytes) always returns 0
+    short := from_string_utf8("0123456789abcde")
+    assert_eq(mask_eq16(short, 0, 48), 0)
+    assert_eq(mask_any4_16(short, 0, 48, 49, 50, 51), 0)
+    assert_eq(mask_lt16(short, 0, 256), 0)

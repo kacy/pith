@@ -1,6 +1,7 @@
 use super::env::*;
 use super::handles::*;
 use super::ops::*;
+use super::walk::*;
 use std::sync::atomic::Ordering;
 use crate::ffi_util::unbox_result;
 use std::ffi::CString;
@@ -487,5 +488,330 @@ fn read_file_bytes_batch_and_range_cover_edges_and_ownership() {
         assert_eq!(crate::bytes::with_bytes(b0, <[u8]>::to_vec), Some(Vec::new()));
         crate::collections::list::pith_list_release_handle(res_handle);
         crate::collections::list::pith_list_release_handle(paths.ptr as i64);
+    }
+}
+
+#[test]
+fn open_regular_read_pread_bytes_pread_into_and_pool_reuse() {
+    let scratch = Scratch::new("pread-regular");
+    std::fs::create_dir(&scratch.0).unwrap();
+
+    // 256 KiB test file exercises `io_buf_pool_take`/`return` (>= 64 KiB).
+    let big_path = scratch.0.join("big.bin");
+    let mut payload = vec![0u8; 256 * 1024];
+    for (i, b) in payload.iter_mut().enumerate() {
+        *b = (i % 251) as u8;
+    }
+    std::fs::write(&big_path, &payload).unwrap();
+    let big_c = CString::new(big_path.to_str().unwrap()).unwrap();
+
+    unsafe {
+        let fh = unbox_result(pith_file_open_regular_read(big_c.as_ptr())).unwrap();
+        assert_eq!(pith_file_handle_size(fh), (256 * 1024) as i64);
+
+        // Two sequential 128 KiB reads releasing the first before the second so
+        // `PoolSlot.io_bufs` recycles the allocation.
+        let b1 = unbox_result(pith_file_pread_bytes(fh, 0, 128 * 1024)).unwrap();
+        assert_eq!(
+            crate::bytes::with_bytes(b1, <[u8]>::to_vec),
+            Some(payload[..128 * 1024].to_vec())
+        );
+        crate::bytes::pith_bytes_release(b1);
+
+        let b2 = unbox_result(pith_file_pread_bytes(fh, 128 * 1024, 128 * 1024)).unwrap();
+        assert_eq!(
+            crate::bytes::with_bytes(b2, <[u8]>::to_vec),
+            Some(payload[128 * 1024..].to_vec())
+        );
+        crate::bytes::pith_bytes_release(b2);
+
+        // Past EOF returns empty Bytes without error.
+        let eof = unbox_result(pith_file_pread_bytes(fh, 512 * 1024, 64)).unwrap();
+        assert_eq!(crate::bytes::with_bytes(eof, <[u8]>::to_vec), Some(Vec::new()));
+        crate::bytes::pith_bytes_release(eof);
+
+        // Negative offset/len rejected.
+        assert!(unbox_result(pith_file_pread_bytes(fh, -1, 10)).is_err());
+        assert!(unbox_result(pith_file_pread_bytes(fh, 0, -1)).is_err());
+
+        // `pread_into` mutates a ByteBuffer in place and preserves capacity.
+        let buf = crate::bytes::pith_byte_buffer_with_capacity(64 * 1024);
+        let n1 = unbox_result(pith_file_pread_into(buf, fh, 100, 64 * 1024)).unwrap();
+        assert_eq!(n1, (64 * 1024) as i64);
+        assert_eq!(crate::bytes::pith_byte_buffer_len(buf), (64 * 1024) as i64);
+        assert_eq!(
+            crate::bytes::with_byte_buffer_slice(buf, <[u8]>::to_vec),
+            Some(payload[100..100 + 64 * 1024].to_vec())
+        );
+
+        let n2 = unbox_result(pith_file_pread_into(buf, fh, 256 * 1024 - 17, 1000)).unwrap();
+        assert_eq!(n2, 17);
+        assert_eq!(
+            crate::bytes::with_byte_buffer_slice(buf, <[u8]>::to_vec),
+            Some(payload[256 * 1024 - 17..].to_vec())
+        );
+
+        // Past EOF clears the buffer and returns 0.
+        let n3 = unbox_result(pith_file_pread_into(buf, fh, 999_999, 64)).unwrap();
+        assert_eq!(n3, 0);
+        assert_eq!(crate::bytes::pith_byte_buffer_len(buf), 0);
+
+        // Invalid buffer handle returns error (even at EOF).
+        assert!(unbox_result(pith_file_pread_into(0, fh, 0, 16)).is_err());
+        assert!(unbox_result(pith_file_pread_into(0, fh, 999_999, 16)).is_err());
+        assert!(unbox_result(pith_file_pread_into(buf, fh, -1, 16)).is_err());
+        assert!(unbox_result(pith_file_pread_into(buf, fh, 0, -1)).is_err());
+
+        pith_file_close(fh);
+        assert_eq!(pith_file_handle_size(fh), -1);
+        assert!(unbox_result(pith_file_pread_bytes(fh, 0, 16)).is_err());
+        assert!(unbox_result(pith_file_pread_into(buf, fh, 0, 16)).is_err());
+        crate::bytes::pith_byte_buffer_free(buf);
+    }
+
+    // Rejects directories and FIFOs without blocking.
+    let dir_c = scratch.cstr();
+    let fifo = scratch.0.join("nonblock.fifo");
+    let fifo_c = CString::new(fifo.to_str().unwrap()).unwrap();
+    unsafe {
+        assert_eq!(libc::mkfifo(fifo_c.as_ptr(), 0o600), 0);
+        assert!(unbox_result(pith_file_open_regular_read(dir_c.as_ptr())).is_err());
+        assert!(unbox_result(pith_file_open_regular_read(fifo_c.as_ptr())).is_err());
+    }
+}
+
+fn decode_slab(raw: &[u8], with_size: bool) -> Vec<(u8, u64, String)> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let kind = raw[pos];
+        let name_len = u16::from_le_bytes([raw[pos + 1], raw[pos + 2]]) as usize;
+        let (size, name_off) = if with_size {
+            let sz = u64::from_le_bytes(raw[pos + 3..pos + 11].try_into().unwrap());
+            (sz, pos + 11)
+        } else {
+            (0, pos + 3)
+        };
+        let name = std::str::from_utf8(&raw[name_off..name_off + name_len])
+            .unwrap()
+            .to_string();
+        out.push((kind, size, name));
+        pos = name_off + name_len;
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn list_dir_slab_decodes_types_sizes_symlinks_non_utf8_and_errors() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let scratch = Scratch::new("dir-slab");
+    std::fs::create_dir(&scratch.0).unwrap();
+    std::fs::create_dir(scratch.0.join("sub")).unwrap();
+    std::fs::write(scratch.0.join("hello.txt"), b"hello").unwrap();
+    std::os::unix::fs::symlink(scratch.0.join("sub"), scratch.0.join("link_dir")).unwrap();
+    std::os::unix::fs::symlink(scratch.0.join("hello.txt"), scratch.0.join("link_file")).unwrap();
+    std::os::unix::fs::symlink(scratch.0.join("missing"), scratch.0.join("broken")).unwrap();
+    let fifo = scratch.0.join("pipe.fifo");
+    let fifo_c = CString::new(fifo.to_str().unwrap()).unwrap();
+    unsafe {
+        assert_eq!(libc::mkfifo(fifo_c.as_ptr(), 0o600), 0);
+    }
+
+    let path = scratch.cstr();
+    unsafe {
+        // Flags 0 (nofollow, no size): FIFO skipped, symlinks stay 'L'.
+        let h0 = unbox_result(pith_list_dir_slab(path.as_ptr(), 0)).unwrap();
+        let raw0 = crate::bytes::with_bytes(h0, <[u8]>::to_vec).unwrap();
+        crate::bytes::pith_bytes_release(h0);
+        assert_eq!(
+            decode_slab(&raw0, false),
+            vec![
+                (b'D', 0, "sub".to_string()),
+                (b'F', 0, "hello.txt".to_string()),
+                (b'L', 0, "broken".to_string()),
+                (b'L', 0, "link_dir".to_string()),
+                (b'L', 0, "link_file".to_string()),
+            ]
+        );
+
+        // Flags WITH_SIZE | FOLLOW_SYMLINKS: broken link skipped, link_dir -> D, link_file -> F(5).
+        let h3 = unbox_result(pith_list_dir_slab(
+            path.as_ptr(),
+            LIST_DIR_WITH_SIZE | LIST_DIR_FOLLOW_SYMLINKS,
+        ))
+        .unwrap();
+        let raw3 = crate::bytes::with_bytes(h3, <[u8]>::to_vec).unwrap();
+        crate::bytes::pith_bytes_release(h3);
+        assert_eq!(
+            decode_slab(&raw3, true),
+            vec![
+                (b'D', 0, "link_dir".to_string()),
+                (b'D', 0, "sub".to_string()),
+                (b'F', 5, "hello.txt".to_string()),
+                (b'F', 5, "link_file".to_string()),
+            ]
+        );
+
+        // Flags SKIP_SYMLINKS: only real dir and regular file.
+        let h4 = unbox_result(pith_list_dir_slab(path.as_ptr(), LIST_DIR_SKIP_SYMLINKS)).unwrap();
+        let raw4 = crate::bytes::with_bytes(h4, <[u8]>::to_vec).unwrap();
+        crate::bytes::pith_bytes_release(h4);
+        assert_eq!(
+            decode_slab(&raw4, false),
+            vec![
+                (b'D', 0, "sub".to_string()),
+                (b'F', 0, "hello.txt".to_string()),
+            ]
+        );
+
+        // Empty directory returns empty Bytes.
+        let empty_dir = scratch.0.join("empty");
+        std::fs::create_dir(&empty_dir).unwrap();
+        let empty_c = CString::new(empty_dir.to_str().unwrap()).unwrap();
+        let he = unbox_result(pith_list_dir_slab(empty_c.as_ptr(), LIST_DIR_WITH_SIZE)).unwrap();
+        assert_eq!(crate::bytes::with_bytes(he, <[u8]>::to_vec), Some(Vec::new()));
+        crate::bytes::pith_bytes_release(he);
+
+        // Missing path and non-directory return Err.
+        let missing = CString::new(format!("{}/nope", scratch.0.display())).unwrap();
+        let file_c = CString::new(scratch.0.join("hello.txt").to_str().unwrap()).unwrap();
+        assert!(unbox_result(pith_list_dir_slab(missing.as_ptr(), 0)).is_err());
+        assert!(unbox_result(pith_list_dir_slab(file_c.as_ptr(), 0)).is_err());
+    }
+
+    // Non-UTF-8 entry name gets lossy replacement without failing the listing.
+    let non_utf8_dir = Scratch::new("slab-non-utf8");
+    std::fs::create_dir(&non_utf8_dir.0).unwrap();
+    let bad_name = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
+    if std::fs::write(non_utf8_dir.0.join(bad_name), b"abc").is_ok() {
+        let dir_c = non_utf8_dir.cstr();
+        unsafe {
+            let h = unbox_result(pith_list_dir_slab(dir_c.as_ptr(), LIST_DIR_WITH_SIZE)).unwrap();
+            let raw = crate::bytes::with_bytes(h, <[u8]>::to_vec).unwrap();
+            crate::bytes::pith_bytes_release(h);
+            assert_eq!(decode_slab(&raw, true), vec![(b'F', 3, "caf\u{fffd}.txt".to_string())]);
+        }
+    }
+}
+
+#[test]
+fn tree_usage_deduplicates_hardlinks_ignores_symlink_loops_and_reports_overflow() {
+    let scratch = Scratch::new("tree-usage");
+    std::fs::create_dir_all(scratch.0.join("a/b")).unwrap();
+    let f1 = scratch.0.join("top.bin");
+    std::fs::write(&f1, b"1234567890").unwrap(); // 10 bytes
+    let f2 = scratch.0.join("a/hardlink.bin");
+    std::fs::hard_link(&f1, &f2).unwrap(); // same inode -> must NOT double-count
+    std::fs::write(scratch.0.join("a/b/leaf.bin"), b"abcd").unwrap(); // 4 bytes
+    // Symlink cycle back to root must not recurse (counts only link apparent size).
+    std::os::unix::fs::symlink(&scratch.0, scratch.0.join("a/loop")).unwrap();
+    let link_size = std::fs::symlink_metadata(scratch.0.join("a/loop"))
+        .unwrap()
+        .len() as i64;
+
+    let root_c = scratch.cstr();
+    unsafe {
+        // Full walk: 10 (deduped hardlink) + 4 + link_size.
+        let total = unbox_result(pith_fs_tree_usage(root_c.as_ptr(), 128)).unwrap();
+        assert_eq!(total, 14 + link_size);
+
+        // max_depth = 0: only direct entries in root (`top.bin` = 10).
+        let shallow = unbox_result(pith_fs_tree_usage(root_c.as_ptr(), 0)).unwrap();
+        assert_eq!(shallow, 10);
+
+        // Missing root returns Err.
+        let missing = CString::new(format!("{}/missing", scratch.0.display())).unwrap();
+        assert!(unbox_result(pith_fs_tree_usage(missing.as_ptr(), 128)).is_err());
+    }
+
+    // Sparse-file signed 64-bit overflow returns Ok(-1) when filesystem supports it.
+    let sparse_dir = Scratch::new("tree-overflow");
+    std::fs::create_dir(&sparse_dir.0).unwrap();
+    let big = 9_223_372_036_854_775_000u64;
+    let ok1 = std::fs::File::create(sparse_dir.0.join("s1"))
+        .and_then(|f| f.set_len(big))
+        .is_ok();
+    let ok2 = std::fs::File::create(sparse_dir.0.join("s2"))
+        .and_then(|f| f.set_len(big))
+        .is_ok();
+    if ok1 && ok2 {
+        let sc = sparse_dir.cstr();
+        unsafe {
+            assert_eq!(unbox_result(pith_fs_tree_usage(sc.as_ptr(), 128)), Ok(-1));
+        }
+    }
+}
+
+#[test]
+fn read_dir_files_reads_regular_entries_and_rejects_traversal_symlinks_and_fifos() {
+    let parent = Scratch::new("read-dir-files-parent");
+    let dir = parent.0.join("sub");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(parent.0.join("secret.txt"), b"secret").unwrap();
+    std::fs::write(dir.join("a.txt"), b"alpha").unwrap();
+    std::fs::write(dir.join("b.txt"), b"beta").unwrap();
+    std::fs::create_dir(dir.join("nested")).unwrap();
+    std::fs::write(dir.join("nested/inner.txt"), b"inner").unwrap();
+    std::os::unix::fs::symlink(parent.0.join("secret.txt"), dir.join("escape_link")).unwrap();
+    let fifo = dir.join("pipe.fifo");
+    let fifo_c = CString::new(fifo.to_str().unwrap()).unwrap();
+    unsafe {
+        assert_eq!(libc::mkfifo(fifo_c.as_ptr(), 0o600), 0);
+    }
+
+    let dir_c = CString::new(dir.to_str().unwrap()).unwrap();
+    let candidates = [
+        "a.txt",
+        "../secret.txt",
+        "nested/inner.txt",
+        ".",
+        "..",
+        "",
+        "escape_link",
+        "pipe.fifo",
+        "nested",
+        "missing.txt",
+        "b.txt",
+    ];
+    unsafe {
+        let names = crate::collections::list::pith_list_new(8, 1);
+        for name in candidates {
+            let cs = crate::pith_copy_bytes_to_cstring(name.as_bytes());
+            crate::collections::list::pith_list_push_value_owned(names, cs as i64);
+        }
+        let res_handle = pith_read_dir_files(dir_c.as_ptr(), names.ptr as i64);
+        let res_list = crate::collections::list::PithList { ptr: res_handle as *mut () };
+        assert_eq!(
+            crate::collections::list::pith_list_len(res_list),
+            candidates.len() as i64
+        );
+        for (i, expected) in [
+            b"alpha".as_slice(),
+            b"",
+            b"",
+            b"",
+            b"",
+            b"",
+            b"",
+            b"",
+            b"",
+            b"",
+            b"beta",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let h = crate::collections::list::pith_list_get_value(res_list, i as i64);
+            assert_eq!(
+                crate::bytes::with_bytes(h, <[u8]>::to_vec),
+                Some(expected.to_vec()),
+                "index {i} ({})",
+                candidates[i]
+            );
+        }
+        crate::collections::list::pith_list_release_handle(res_handle);
+        crate::collections::list::pith_list_release_handle(names.ptr as i64);
     }
 }

@@ -77,12 +77,14 @@ pub unsafe extern "C" fn pith_cstring_index_of_any_from(
 }
 
 /// Offset of the first byte of `haystack` that equals any byte of `set`, or
-/// `None`. Eight bytes are tested per step: xor with a byte repeated across
-/// the word turns a match into a zero byte, and the usual zero-byte test
-/// finds it. That test can flag a byte above a real zero byte, never one
-/// below it, so the lowest flagged byte across all the set's bytes is a real
-/// match. On x86_64 a haystack of sixteen bytes or more takes the sse2
-/// version below. Sets longer than four bytes take a 256-bit table instead.
+/// `None`. Uses AVX2/SSE2/SSSE3 on x86_64, NEON on AArch64, and SWAR / 256-bit
+/// bitset fallbacks for short haystacks and large sets.
+/// - `set.len() == 1`: delegates to `memchr`.
+/// - `set.len() in 2..=4`: unrolled vector equality (AVX2 64B, SSE2 16B, NEON 32B) + SWAR.
+/// - `set.len() in 5..=8`: 2-LUT nibble classifier (`lo_lut[b & 15] & hi_lut[b >> 4] != 0`,
+///   zero false positives since each byte receives a unique bit `1 << i`) via AVX2 `vpshufb`,
+///   SSSE3 `pshufb`, or NEON `vqtbl1q_u8`.
+/// - `set.len() > 8`: 256-bit `[u64; 4]` membership table.
 pub(crate) fn find_any_byte(haystack: &[u8], set: &[u8]) -> Option<usize> {
     const LOW: u64 = 0x0101_0101_0101_0101;
     const HIGH: u64 = 0x8080_8080_8080_8080;
@@ -90,13 +92,31 @@ pub(crate) fn find_any_byte(haystack: &[u8], set: &[u8]) -> Option<usize> {
         0 => return None,
         1 => return crate::substring::find(haystack, set),
         2..=4 => {}
-        _ => {
-            let mut table = [0u64; 4];
-            for &b in set {
-                table[(b >> 6) as usize] |= 1 << (b & 63);
+        5..=8 => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                if haystack.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+                    // SAFETY: AVX2 availability was just verified on this CPU,
+                    // `haystack.len() >= 32`, and `set.len()` is in `5..=8`.
+                    return unsafe { find_any_byte_lut_avx2(haystack, set) };
+                }
+                if haystack.len() >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
+                    // SAFETY: SSSE3 availability was just verified on this CPU,
+                    // `haystack.len() >= 16`, and `set.len()` is in `5..=8`.
+                    return unsafe { find_any_byte_lut_ssse3(haystack, set) };
+                }
             }
-            return haystack.iter().position(|&b| table[(b >> 6) as usize] >> (b & 63) & 1 != 0);
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            {
+                if haystack.len() >= 16 {
+                    // SAFETY: NEON is mandatory on all aarch64 targets, `haystack.len() >= 16`,
+                    // and `set.len()` is in `5..=8`.
+                    return unsafe { find_any_byte_lut_neon(haystack, set) };
+                }
+            }
+            return find_any_byte_bitset(haystack, set);
         }
+        _ => return find_any_byte_bitset(haystack, set),
     }
     #[cfg(target_arch = "x86_64")]
     {
@@ -107,6 +127,14 @@ pub(crate) fn find_any_byte(haystack: &[u8], set: &[u8]) -> Option<usize> {
         }
         if haystack.len() >= 16 {
             return find_any_byte_sse2(haystack, set);
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        if haystack.len() >= 16 {
+            // SAFETY: NEON is mandatory on all aarch64 targets, `haystack.len() >= 16`,
+            // and `set.len()` is in `2..=4`.
+            return unsafe { find_any_byte_neon(haystack, set) };
         }
     }
     // unused slots repeat the first byte, so every set runs the same four
@@ -313,6 +341,267 @@ fn find_any_byte_sse2_impl(haystack: &[u8], set: &[u8]) -> Option<usize> {
     let hit = hits(last);
     if hit != 0 {
         return Some(last + hit.trailing_zeros() as usize);
+    }
+    None
+}
+
+#[inline(always)]
+fn find_any_byte_bitset(haystack: &[u8], set: &[u8]) -> Option<usize> {
+    let mut table = [0u64; 4];
+    for &b in set {
+        table[(b >> 6) as usize] |= 1 << (b & 63);
+    }
+    haystack
+        .iter()
+        .position(|&b| (table[(b >> 6) as usize] >> (b & 63)) & 1 != 0)
+}
+
+/// Build 16-byte low/high nibble lookup tables assigning unique bit `1 << i` to
+/// each byte `set[i]` (`set.len() <= 8`). Because each byte owns a distinct bit,
+/// `lo_lut[b & 0x0F] & hi_lut[b >> 4] != 0` has zero false positives.
+#[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_endian = "little")))]
+#[inline(always)]
+fn build_nibble_luts(set: &[u8]) -> ([u8; 16], [u8; 16]) {
+    let mut lo = [0u8; 16];
+    let mut hi = [0u8; 16];
+    for (i, &b) in set.iter().take(8).enumerate() {
+        let bit = 1u8 << i;
+        lo[(b & 0x0F) as usize] |= bit;
+        hi[(b >> 4) as usize] |= bit;
+    }
+    (lo, hi)
+}
+
+/// `find_any_byte` with AVX2 2-LUT `vpshufb` for `set.len() in 5..=8` and `haystack.len() >= 32`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn find_any_byte_lut_avx2(haystack: &[u8], set: &[u8]) -> Option<usize> {
+    use std::arch::x86_64::{
+        __m128i, __m256i, _mm256_and_si256, _mm256_broadcastsi128_si256, _mm256_cmpeq_epi8,
+        _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_or_si256, _mm256_set1_epi8,
+        _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_srli_epi16, _mm256_testz_si256,
+        _mm_loadu_si128,
+    };
+    let (lo_arr, hi_arr) = build_nibble_luts(set);
+    // SAFETY: `lo_arr` and `hi_arr` are 16-byte stack arrays.
+    let (lo_tbl, hi_tbl) = unsafe {
+        (
+            _mm256_broadcastsi128_si256(_mm_loadu_si128(lo_arr.as_ptr() as *const __m128i)),
+            _mm256_broadcastsi128_si256(_mm_loadu_si128(hi_arr.as_ptr() as *const __m128i)),
+        )
+    };
+    let nib_mask = _mm256_set1_epi8(0x0F);
+    let zero = _mm256_setzero_si256();
+    let ptr = haystack.as_ptr();
+    let last = haystack.len() - 32;
+
+    let classify = |v: __m256i| -> __m256i {
+        let lo = _mm256_shuffle_epi8(lo_tbl, _mm256_and_si256(v, nib_mask));
+        let hi = _mm256_shuffle_epi8(hi_tbl, _mm256_and_si256(_mm256_srli_epi16(v, 4), nib_mask));
+        _mm256_and_si256(lo, hi)
+    };
+
+    let mut at = 0usize;
+    while at + 32 < last {
+        // SAFETY: `at + 32 < last = len - 32`, so both 32-byte loads stay in `haystack`.
+        let (h0, h1) = unsafe {
+            let b0 = _mm256_loadu_si256(ptr.add(at) as *const __m256i);
+            let b1 = _mm256_loadu_si256(ptr.add(at + 32) as *const __m256i);
+            (classify(b0), classify(b1))
+        };
+        let any = _mm256_or_si256(h0, h1);
+        if _mm256_testz_si256(any, any) == 0 {
+            let m0 = !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(h0, zero)) as u32);
+            if m0 != 0 {
+                return Some(at + m0.trailing_zeros() as usize);
+            }
+            let m1 = !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(h1, zero)) as u32);
+            return Some(at + 32 + m1.trailing_zeros() as usize);
+        }
+        at += 64;
+    }
+    while at < last {
+        // SAFETY: `at < last = len - 32`, so a 32-byte load stays in `haystack`.
+        let h = classify(unsafe { _mm256_loadu_si256(ptr.add(at) as *const __m256i) });
+        let m = !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(h, zero)) as u32);
+        if m != 0 {
+            return Some(at + m.trailing_zeros() as usize);
+        }
+        at += 32;
+    }
+    // SAFETY: `last = len - 32`, so the final overlapping 32-byte load stays in `haystack`.
+    let h = classify(unsafe { _mm256_loadu_si256(ptr.add(last) as *const __m256i) });
+    let m = !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(h, zero)) as u32);
+    if m != 0 {
+        return Some(last + m.trailing_zeros() as usize);
+    }
+    None
+}
+
+/// `find_any_byte` with SSSE3 2-LUT `pshufb` for `set.len() in 5..=8` and `haystack.len() >= 16`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+fn find_any_byte_lut_ssse3(haystack: &[u8], set: &[u8]) -> Option<usize> {
+    use std::arch::x86_64::{
+        __m128i, _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
+        _mm_setzero_si128, _mm_shuffle_epi8, _mm_srli_epi16,
+    };
+    let (lo_arr, hi_arr) = build_nibble_luts(set);
+    // SAFETY: `lo_arr` and `hi_arr` are 16-byte stack arrays.
+    let (lo_tbl, hi_tbl) = unsafe {
+        (
+            _mm_loadu_si128(lo_arr.as_ptr() as *const __m128i),
+            _mm_loadu_si128(hi_arr.as_ptr() as *const __m128i),
+        )
+    };
+    let nib_mask = _mm_set1_epi8(0x0F);
+    let zero = _mm_setzero_si128();
+    let ptr = haystack.as_ptr();
+    let last = haystack.len() - 16;
+
+    let hit_mask = |at: usize| -> u32 {
+        // SAFETY: Caller passes `at <= haystack.len() - 16`, so 16 bytes stay inside `haystack`.
+        let v = unsafe { _mm_loadu_si128(ptr.add(at) as *const __m128i) };
+        let lo = _mm_shuffle_epi8(lo_tbl, _mm_and_si128(v, nib_mask));
+        let hi = _mm_shuffle_epi8(hi_tbl, _mm_and_si128(_mm_srli_epi16(v, 4), nib_mask));
+        let h = _mm_and_si128(lo, hi);
+        (!(_mm_movemask_epi8(_mm_cmpeq_epi8(h, zero)) as u32)) & 0xFFFF
+    };
+
+    let mut at = 0usize;
+    while at < last {
+        let m = hit_mask(at);
+        if m != 0 {
+            return Some(at + m.trailing_zeros() as usize);
+        }
+        at += 16;
+    }
+    let m = hit_mask(last);
+    if m != 0 {
+        return Some(last + m.trailing_zeros() as usize);
+    }
+    None
+}
+
+/// Convert a 16-lane `0x00`/`0xFF` NEON mask into a 64-bit nibble mask (4 bits
+/// per lane, little-endian), so `trailing_zeros() / 4` gives the lowest set lane.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[target_feature(enable = "neon")]
+#[inline]
+pub(crate) fn neon_movemask_nibble(mask_ff: std::arch::aarch64::uint8x16_t) -> u64 {
+    use std::arch::aarch64::{vget_lane_u64, vreinterpret_u64_u8, vreinterpretq_u16_u8, vshrn_n_u16};
+    let nibs = vshrn_n_u16(vreinterpretq_u16_u8(mask_ff), 4);
+    vget_lane_u64(vreinterpret_u64_u8(nibs), 0)
+}
+
+/// `find_any_byte` with AArch64 NEON for `set.len() in 2..=4` and `haystack.len() >= 16`:
+/// 32-byte unrolled `vceqq_u8` + `vorrq_u8` + `vmaxvq_u8` fast reject.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[target_feature(enable = "neon")]
+fn find_any_byte_neon(haystack: &[u8], set: &[u8]) -> Option<usize> {
+    use std::arch::aarch64::{uint8x16_t, vceqq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vorrq_u8};
+    let ptr = haystack.as_ptr();
+    let last = haystack.len() - 16;
+    let n0 = vdupq_n_u8(set[0]);
+    let n1 = vdupq_n_u8(set[1]);
+    let n2 = if set.len() >= 3 { vdupq_n_u8(set[2]) } else { n1 };
+    let n3 = if set.len() >= 4 { vdupq_n_u8(set[3]) } else { n2 };
+    let slen = set.len();
+
+    let cmp16 = |b: uint8x16_t| -> uint8x16_t {
+        let a = vorrq_u8(vceqq_u8(b, n0), vceqq_u8(b, n1));
+        if slen == 2 {
+            a
+        } else if slen == 3 {
+            vorrq_u8(a, vceqq_u8(b, n2))
+        } else {
+            vorrq_u8(a, vorrq_u8(vceqq_u8(b, n2), vceqq_u8(b, n3)))
+        }
+    };
+
+    let mut at = 0usize;
+    while at + 16 < last {
+        // SAFETY: `at + 16 < last = len - 16`, so both 16-byte loads stay in `haystack`.
+        let (b0, b1) = unsafe { (vld1q_u8(ptr.add(at)), vld1q_u8(ptr.add(at + 16))) };
+        let (m0, m1) = (cmp16(b0), cmp16(b1));
+        if vmaxvq_u8(vorrq_u8(m0, m1)) != 0 {
+            let h0 = neon_movemask_nibble(m0);
+            if h0 != 0 {
+                return Some(at + (h0.trailing_zeros() / 4) as usize);
+            }
+            let h1 = neon_movemask_nibble(m1);
+            return Some(at + 16 + (h1.trailing_zeros() / 4) as usize);
+        }
+        at += 32;
+    }
+    while at < last {
+        // SAFETY: `at < last = len - 16`.
+        let m = cmp16(unsafe { vld1q_u8(ptr.add(at)) });
+        if vmaxvq_u8(m) != 0 {
+            let h = neon_movemask_nibble(m);
+            return Some(at + (h.trailing_zeros() / 4) as usize);
+        }
+        at += 16;
+    }
+    // SAFETY: `last = len - 16`.
+    let m = cmp16(unsafe { vld1q_u8(ptr.add(last)) });
+    if vmaxvq_u8(m) != 0 {
+        let h = neon_movemask_nibble(m);
+        return Some(last + (h.trailing_zeros() / 4) as usize);
+    }
+    None
+}
+
+/// `find_any_byte` with AArch64 NEON 2-LUT `vqtbl1q_u8` for `set.len() in 5..=8` and `haystack.len() >= 16`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[target_feature(enable = "neon")]
+fn find_any_byte_lut_neon(haystack: &[u8], set: &[u8]) -> Option<usize> {
+    use std::arch::aarch64::{
+        uint8x16_t, vandq_u8, vceqzq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vmvnq_u8, vorrq_u8,
+        vqtbl1q_u8, vshrq_n_u8,
+    };
+    let (lo_arr, hi_arr) = build_nibble_luts(set);
+    // SAFETY: `lo_arr` and `hi_arr` are 16-byte stack arrays.
+    let (lo_tbl, hi_tbl) = unsafe { (vld1q_u8(lo_arr.as_ptr()), vld1q_u8(hi_arr.as_ptr())) };
+    let nib_mask = vdupq_n_u8(0x0F);
+    let ptr = haystack.as_ptr();
+    let last = haystack.len() - 16;
+
+    let classify = |v: uint8x16_t| -> uint8x16_t {
+        let lo = vqtbl1q_u8(lo_tbl, vandq_u8(v, nib_mask));
+        let hi = vqtbl1q_u8(hi_tbl, vshrq_n_u8(v, 4));
+        vandq_u8(lo, hi)
+    };
+
+    let mut at = 0usize;
+    while at + 16 < last {
+        // SAFETY: `at + 16 < last = len - 16`.
+        let (b0, b1) = unsafe { (vld1q_u8(ptr.add(at)), vld1q_u8(ptr.add(at + 16))) };
+        let (h0, h1) = (classify(b0), classify(b1));
+        if vmaxvq_u8(vorrq_u8(h0, h1)) != 0 {
+            if vmaxvq_u8(h0) != 0 {
+                let m0 = neon_movemask_nibble(vmvnq_u8(vceqzq_u8(h0)));
+                return Some(at + (m0.trailing_zeros() / 4) as usize);
+            }
+            let m1 = neon_movemask_nibble(vmvnq_u8(vceqzq_u8(h1)));
+            return Some(at + 16 + (m1.trailing_zeros() / 4) as usize);
+        }
+        at += 32;
+    }
+    while at < last {
+        // SAFETY: `at < last = len - 16`.
+        let h = classify(unsafe { vld1q_u8(ptr.add(at)) });
+        if vmaxvq_u8(h) != 0 {
+            let m = neon_movemask_nibble(vmvnq_u8(vceqzq_u8(h)));
+            return Some(at + (m.trailing_zeros() / 4) as usize);
+        }
+        at += 16;
+    }
+    // SAFETY: `last = len - 16`.
+    let h = classify(unsafe { vld1q_u8(ptr.add(last)) });
+    if vmaxvq_u8(h) != 0 {
+        let m = neon_movemask_nibble(vmvnq_u8(vceqzq_u8(h)));
+        return Some(last + (m.trailing_zeros() / 4) as usize);
     }
     None
 }
@@ -838,6 +1127,51 @@ mod tests {
             assert_eq!(pith_cstring_index_of_any_from(hay, c"".as_ptr(), 0), -1);
             assert_eq!(pith_cstring_index_of_any_from(hay, starts, 9999), -1);
             assert_eq!(pith_cstring_index_of_any_from(std::ptr::null(), starts, 0), -1);
+        }
+    }
+
+    #[test]
+    fn find_any_byte_lut_5_to_8_sets_zero_false_positives_across_boundaries() {
+        let naive = |h: &[u8], set: &[u8]| h.iter().position(|b| set.contains(b));
+        let sets: [&[u8]; 5] = [
+            b"abcde",
+            b"{}[]:,",
+            b"\"\\{}[]:",
+            b"\x00\x1f\x22\x5c\x7b\x7d\x80\xff",
+            b"aa\x01\xfe\x7f\x80",
+        ];
+        // Exhaustively verify zero false positives across every byte value 0..=255
+        // for every 5..=8 byte set at all positions in 0..=140.
+        let all_bytes: Vec<u8> = (0u8..=255).collect();
+        for set in sets {
+            for start in 0..=255 {
+                let hay = &all_bytes[start..];
+                let expected = naive(hay, set);
+                assert_eq!(find_any_byte(hay, set), expected, "set={set:?} start={start}");
+                #[cfg(target_arch = "x86_64")]
+                if hay.len() >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
+                    assert_eq!(
+                        unsafe { find_any_byte_lut_ssse3(hay, set) },
+                        expected,
+                        "ssse3 set={set:?} start={start}"
+                    );
+                }
+            }
+            // No-match haystacks across 0..150 bytes containing bytes sharing low or high nibbles
+            // with `set` bytes (e.g. if 0x2C ',' and 0x7B '{' are in set, 0x2B '+' and 0x7C '|' share nibbles!).
+            let decoy: Vec<u8> = (0u8..=255).filter(|b| !set.contains(b)).collect();
+            for len in [0usize, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, decoy.len()] {
+                let hay = &decoy[..len];
+                assert_eq!(find_any_byte(hay, set), None, "decoy set={set:?} len={len}");
+                // Place a single real match at the first, middle, and last byte
+                if len > 0 {
+                    for &pos in &[0usize, len / 2, len - 1] {
+                        let mut mutated = hay.to_vec();
+                        mutated[pos] = set[set.len() - 1];
+                        assert_eq!(find_any_byte(&mutated, set), Some(pos), "hit set={set:?} len={len} pos={pos}");
+                    }
+                }
+            }
         }
     }
 }

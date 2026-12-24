@@ -5,6 +5,7 @@ use super::cfg::{
     handle_is_addressable, join_with_fallback_call, jump_with_i64_arg, sentinel_addr,
     strict_path_blocks, strict_path_blocks_1,
 };
+use crate::ir_consumer::arith::iconst_of;
 use crate::ir_consumer::post_passes::loop_hoist;
 use crate::CodeGen;
 use cranelift::codegen::ir::{AliasRegion, Endianness, FuncRef, GlobalValue};
@@ -189,6 +190,215 @@ pub(super) fn inline_bytes_read_word(
     jump_with_i64_arg(builder, done, value);
 
     join_with_fallback_call(builder, slow, done, fallback, &[bytes, off, count])
+}
+
+/// Shared header validation and loop-invariant upper bound for 16-byte vector
+/// mask intrinsics (`off <u (has_16 && extra_ok ? limit - 15 : 0)`).
+/// Folding `extra_ok` into `max_off_excl` keeps the fast-path branch a single
+/// unsigned compare on `off`, letting `loop_hoist` and `loop_bce` hoist/elide it.
+#[allow(clippy::too_many_arguments)]
+fn bytes_mask16_guard(
+    codegen: &mut CodeGen,
+    builder: &mut FunctionBuilder<'_>,
+    data_gv_cache: &mut HashMap<DataId, GlobalValue>,
+    sentinel_data: DataId,
+    bytes: Value,
+    off: Value,
+    extra_ok: Option<Value>,
+) -> (Value, Value) {
+    let (valid, len, data_ptr) =
+        bytes_header(codegen, builder, data_gv_cache, sentinel_data, bytes);
+    let zero = builder.ins().iconst(types::I64, 0);
+    let limit = builder.ins().select(valid, len, zero);
+    let has_16 = builder
+        .ins()
+        .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, limit, 16);
+    let ok = match extra_ok {
+        Some(cond) => builder.ins().band(has_16, cond),
+        None => has_16,
+    };
+    let limit_m15 = builder.ins().iadd_imm(limit, -15);
+    let max_off_excl = builder.ins().select(ok, limit_m15, zero);
+    let fast_ok = builder.ins().icmp(IntCC::UnsignedLessThan, off, max_off_excl);
+    (data_ptr, fast_ok)
+}
+
+/// Inline `bytes_mask_eq16(bytes, off, byte)`: 16-byte unaligned vector load
+/// (`ELEM_FLAGS`), lane-wise byte equality against `splat(byte)`, and
+/// `vhigh_bits` into a 16-bit `i64` mask.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn inline_bytes_mask_eq16(
+    codegen: &mut CodeGen,
+    builder: &mut FunctionBuilder<'_>,
+    data_gv_cache: &mut HashMap<DataId, GlobalValue>,
+    sentinel_data: DataId,
+    bytes: Value,
+    off: Value,
+    byte: Value,
+    fallback: FuncRef,
+) -> Value {
+    let byte_ok = if iconst_of(builder.func, byte).is_some_and(|c| (0..=255).contains(&c)) {
+        None
+    } else {
+        Some(
+            builder
+                .ins()
+                .icmp_imm(IntCC::UnsignedLessThanOrEqual, byte, 255),
+        )
+    };
+    let (data_ptr, fast_ok) = bytes_mask16_guard(
+        codegen,
+        builder,
+        data_gv_cache,
+        sentinel_data,
+        bytes,
+        off,
+        byte_ok,
+    );
+
+    let done = builder.create_block();
+    builder.append_block_param(done, types::I64);
+    let read = builder.create_block();
+    let slow = builder.create_block();
+    builder.set_cold_block(slow);
+    builder.ins().brif(fast_ok, read, &[], slow, &[]);
+
+    builder.switch_to_block(read);
+    let addr = builder.ins().iadd(data_ptr, off);
+    let chunk = builder.ins().load(types::I8X16, ELEM_FLAGS, addr, 0);
+    let b_i8 = builder.ins().ireduce(types::I8, byte);
+    let sv = builder.ins().splat(types::I8X16, b_i8);
+    let cmp = builder.ins().icmp(IntCC::Equal, chunk, sv);
+    let mask = builder.ins().vhigh_bits(types::I64, cmp);
+    jump_with_i64_arg(builder, done, mask);
+
+    join_with_fallback_call(builder, slow, done, fallback, &[bytes, off, byte])
+}
+
+/// Inline `bytes_mask_any4_16(bytes, off, b0, b1, b2, b3)`: 16-byte unaligned
+/// vector load (`ELEM_FLAGS`), 4-way byte equality `bor` tree, and `vhigh_bits`
+/// into a 16-bit `i64` mask.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn inline_bytes_mask_any4_16(
+    codegen: &mut CodeGen,
+    builder: &mut FunctionBuilder<'_>,
+    data_gv_cache: &mut HashMap<DataId, GlobalValue>,
+    sentinel_data: DataId,
+    bytes: Value,
+    off: Value,
+    b0: Value,
+    b1: Value,
+    b2: Value,
+    b3: Value,
+    fallback: FuncRef,
+) -> Value {
+    let all_in_u8 = [b0, b1, b2, b3]
+        .into_iter()
+        .all(|v| iconst_of(builder.func, v).is_some_and(|c| (0..=255).contains(&c)));
+    let bytes_ok = if all_in_u8 {
+        None
+    } else {
+        let or01 = builder.ins().bor(b0, b1);
+        let or23 = builder.ins().bor(b2, b3);
+        let or_all = builder.ins().bor(or01, or23);
+        Some(
+            builder
+                .ins()
+                .icmp_imm(IntCC::UnsignedLessThanOrEqual, or_all, 255),
+        )
+    };
+    let (data_ptr, fast_ok) = bytes_mask16_guard(
+        codegen,
+        builder,
+        data_gv_cache,
+        sentinel_data,
+        bytes,
+        off,
+        bytes_ok,
+    );
+
+    let done = builder.create_block();
+    builder.append_block_param(done, types::I64);
+    let read = builder.create_block();
+    let slow = builder.create_block();
+    builder.set_cold_block(slow);
+    builder.ins().brif(fast_ok, read, &[], slow, &[]);
+
+    builder.switch_to_block(read);
+    let addr = builder.ins().iadd(data_ptr, off);
+    let chunk = builder.ins().load(types::I8X16, ELEM_FLAGS, addr, 0);
+    let b0_i8 = builder.ins().ireduce(types::I8, b0);
+    let s0 = builder.ins().splat(types::I8X16, b0_i8);
+    let c0 = builder.ins().icmp(IntCC::Equal, chunk, s0);
+    let b1_i8 = builder.ins().ireduce(types::I8, b1);
+    let s1 = builder.ins().splat(types::I8X16, b1_i8);
+    let c1 = builder.ins().icmp(IntCC::Equal, chunk, s1);
+    let b2_i8 = builder.ins().ireduce(types::I8, b2);
+    let s2 = builder.ins().splat(types::I8X16, b2_i8);
+    let c2 = builder.ins().icmp(IntCC::Equal, chunk, s2);
+    let b3_i8 = builder.ins().ireduce(types::I8, b3);
+    let s3 = builder.ins().splat(types::I8X16, b3_i8);
+    let c3 = builder.ins().icmp(IntCC::Equal, chunk, s3);
+    let m01 = builder.ins().bor(c0, c1);
+    let m23 = builder.ins().bor(c2, c3);
+    let m = builder.ins().bor(m01, m23);
+    let mask = builder.ins().vhigh_bits(types::I64, m);
+    jump_with_i64_arg(builder, done, mask);
+
+    join_with_fallback_call(builder, slow, done, fallback, &[bytes, off, b0, b1, b2, b3])
+}
+
+/// Inline `bytes_mask_lt16(bytes, off, bound)`: 16-byte unaligned vector load
+/// (`ELEM_FLAGS`), lane-wise unsigned less-than against `splat(bound)` for
+/// `bound in 1..=255`, and `vhigh_bits` into a 16-bit `i64` mask.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn inline_bytes_mask_lt16(
+    codegen: &mut CodeGen,
+    builder: &mut FunctionBuilder<'_>,
+    data_gv_cache: &mut HashMap<DataId, GlobalValue>,
+    sentinel_data: DataId,
+    bytes: Value,
+    off: Value,
+    bound: Value,
+    fallback: FuncRef,
+) -> Value {
+    let bound_ok = if iconst_of(builder.func, bound).is_some_and(|c| (1..=255).contains(&c)) {
+        None
+    } else {
+        let bound_m1 = builder.ins().iadd_imm(bound, -1);
+        Some(
+            builder
+                .ins()
+                .icmp_imm(IntCC::UnsignedLessThan, bound_m1, 255),
+        )
+    };
+    let (data_ptr, fast_ok) = bytes_mask16_guard(
+        codegen,
+        builder,
+        data_gv_cache,
+        sentinel_data,
+        bytes,
+        off,
+        bound_ok,
+    );
+
+    let done = builder.create_block();
+    builder.append_block_param(done, types::I64);
+    let read = builder.create_block();
+    let slow = builder.create_block();
+    builder.set_cold_block(slow);
+    builder.ins().brif(fast_ok, read, &[], slow, &[]);
+
+    builder.switch_to_block(read);
+    let addr = builder.ins().iadd(data_ptr, off);
+    let chunk = builder.ins().load(types::I8X16, ELEM_FLAGS, addr, 0);
+    let b_i8 = builder.ins().ireduce(types::I8, bound);
+    let sv = builder.ins().splat(types::I8X16, b_i8);
+    let cmp = builder.ins().icmp(IntCC::UnsignedLessThan, chunk, sv);
+    let mask = builder.ins().vhigh_bits(types::I64, cmp);
+    jump_with_i64_arg(builder, done, mask);
+
+    join_with_fallback_call(builder, slow, done, fallback, &[bytes, off, bound])
 }
 
 /// Inline `byte_buffer_write_word(handle, word, count)` for the common case

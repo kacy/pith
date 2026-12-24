@@ -205,6 +205,44 @@ fn csv_row_from_bytes(data: Bytes, start: Int, end: Int) -> Row:
     mut quoted := false
     mut in_quotes := false
     mut i := start
+    while i + 16 <= end:
+        if in_quotes:
+            qm := bytes.mask_eq16(data, i, CSV_QUOTE)
+            if qm == 0:
+                i += 16
+                continue
+            hit := i + qm.trailing_zeros()
+            if hit + 1 < end and data[hit + 1] == CSV_QUOTE:
+                i = hit + 2
+            else:
+                in_quotes = false
+                i = hit + 1
+            continue
+        mut m := bytes.mask_any4_16(data, i, CSV_COMMA, CSV_QUOTE, CSV_COMMA, CSV_COMMA)
+        if m == 0:
+            i += 16
+            continue
+        mut entered_quote := false
+        while m != 0:
+            hit := i + m.trailing_zeros()
+            if data[hit] == CSV_COMMA:
+                starts.push(field_start)
+                ends.push(hit)
+                if quoted:
+                    quoted_fields.push(1)
+                else:
+                    quoted_fields.push(0)
+                field_start = hit + 1
+                quoted = false
+            elif hit == field_start:
+                in_quotes = true
+                quoted = true
+                i = hit + 1
+                entered_quote = true
+                break
+            m = bit_and(m, m - 1)
+        if not entered_quote:
+            i += 16
     while i < end:
         c := data[i]
         if c <= CSV_COMMA:
@@ -317,6 +355,42 @@ pub fn fold_bytes[T](data: Bytes, init: T, reducer: fn(T, Row, Int) -> T) -> T:
     mut in_quotes := false
     n := data.len()
     mut i := 0
+    while i + 16 <= n:
+        if in_quotes:
+            qm := bytes.mask_eq16(data, i, CSV_QUOTE)
+            if qm == 0:
+                i += 16
+                continue
+            hit := i + qm.trailing_zeros()
+            if hit + 1 < n and data[hit + 1] == CSV_QUOTE:
+                i = hit + 2
+            else:
+                in_quotes = false
+                i = hit + 1
+            continue
+        mut m := bytes.mask_any4_16(data, i, CSV_LF, CSV_QUOTE, CSV_LF, CSV_LF)
+        if m == 0:
+            i += 16
+            continue
+        mut entered_quote := false
+        while m != 0:
+            hit := i + m.trailing_zeros()
+            if data[hit] == CSV_LF:
+                mut line_end := hit
+                if line_end > line_start and data[line_end - 1] == CSV_CR:
+                    line_end -= 1
+                if line_end > line_start:
+                    acc = reducer(acc, csv_row_from_bytes(data, line_start, line_end), row_index)
+                    row_index += 1
+                line_start = hit + 1
+            elif hit == line_start or data[hit - 1] == CSV_COMMA:
+                in_quotes = true
+                i = hit + 1
+                entered_quote = true
+                break
+            m = bit_and(m, m - 1)
+        if not entered_quote:
+            i += 16
     while i < n:
         c := data[i]
         # ASCII quotes (34) and LF (10) are both <= CSV_QUOTE; most CSV bytes
@@ -373,6 +447,56 @@ pub fn parse_bytes(data: Bytes) -> List[List[String]]:
     mut quote_count := 0
     mut in_quotes := false
     mut i := 0
+    while i + 16 <= n:
+        if in_quotes:
+            qm := bytes.mask_eq16(data, i, CSV_QUOTE)
+            if qm == 0:
+                i += 16
+                continue
+            hit := i + qm.trailing_zeros()
+            quote_count += 1
+            if hit + 1 < n and data[hit + 1] == CSV_QUOTE:
+                quote_count += 1
+                i = hit + 2
+            else:
+                in_quotes = false
+                i = hit + 1
+            continue
+        mut m := bytes.mask_any4_16(data, i, CSV_COMMA, CSV_LF, CSV_QUOTE, CSV_COMMA)
+        if m == 0:
+            i += 16
+            continue
+        mut entered_quote := false
+        while m != 0:
+            hit := i + m.trailing_zeros()
+            c := data[hit]
+            if c == CSV_COMMA:
+                row.push(csv_extract_field(data, field_start, hit, quote_count))
+                field_start = hit + 1
+                quote_count = 0
+            elif c == CSV_LF:
+                mut line_end := hit
+                if line_end > line_start and data[line_end - 1] == CSV_CR:
+                    line_end -= 1
+                if line_end > line_start:
+                    row.push(csv_extract_field(data, field_start, line_end, quote_count))
+                    rows.push(row)
+                    row = []
+                line_start = hit + 1
+                field_start = hit + 1
+                quote_count = 0
+            else:
+                if hit == field_start:
+                    in_quotes = true
+                    quote_count = 1
+                    i = hit + 1
+                    entered_quote = true
+                    break
+                elif quote_count > 0:
+                    quote_count += 1
+            m = bit_and(m, m - 1)
+        if not entered_quote:
+            i += 16
     while i < n:
         c := data[i]
         if c <= CSV_COMMA:

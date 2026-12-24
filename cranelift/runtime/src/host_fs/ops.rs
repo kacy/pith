@@ -2,7 +2,7 @@
 
 use super::POOL;
 use crate::blocking;
-use crate::bytes::{pith_bytes_from_vec, with_bytes};
+use crate::bytes::{pith_bytes_from_slice, pith_bytes_from_vec, with_bytes};
 use crate::collections::list::{pith_list_new, pith_list_push_value_owned};
 use crate::ffi_util::{path_result, with_cstr_str, with_cstr_str2, Outcome, ResultPair};
 
@@ -289,20 +289,37 @@ pub unsafe extern "C" fn pith_read_file(path: *const i8) -> ResultPair {
     }
 }
 
-/// Maximum bytes returned by a single `pith_read_file_bytes_range` call.
-const MAX_RANGE_READ_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum bytes returned by a single `pith_read_file_bytes_range` or `pith_file_pread_*` call.
+pub(super) const MAX_RANGE_READ_BYTES: usize = 256 * 1024 * 1024;
 
-/// Maximum files accepted in a single `pith_read_file_bytes_batch` call.
-const MAX_BATCH_READ_FILES: usize = 4096;
+/// Maximum files accepted in a single batch read call.
+pub(super) const MAX_BATCH_READ_FILES: usize = 4096;
 
-/// Maximum total bytes accumulated across a single `pith_read_file_bytes_batch` call.
-const MAX_BATCH_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum total bytes accumulated across a single batch read call.
+pub(super) const MAX_BATCH_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+
+/// Result wrapper carrying a reusable `Vec<u8>` buffer across a `blocking::run`
+/// pool handoff so the caller can always restore or recycle the buffer even on
+/// EOF, error, or panic.
+pub(super) struct BufReadOutcome {
+    pub(super) buf: Vec<u8>,
+    pub(super) res: Result<usize, String>,
+}
+
+impl Default for BufReadOutcome {
+    fn default() -> Self {
+        BufReadOutcome {
+            buf: Vec::new(),
+            res: Err("the operation did not complete".to_string()),
+        }
+    }
+}
 
 /// Open a regular file without blocking on FIFOs/devices (`O_NONBLOCK` on open,
 /// followed by `fstat` checking `meta.is_file()`). Regular files ignore
 /// `O_NONBLOCK` for `read`/`pread` on POSIX, while named pipes return
 /// immediately so we can reject them without wedging a blocking-pool thread.
-fn open_regular_file_nonblocking(path: &str) -> std::io::Result<(std::fs::File, u64)> {
+pub(super) fn open_regular_file_nonblocking(path: &str) -> std::io::Result<(std::fs::File, u64)> {
     use std::fs::OpenOptions;
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -314,13 +331,80 @@ fn open_regular_file_nonblocking(path: &str) -> std::io::Result<(std::fs::File, 
     if !meta.is_file() {
         return Err(std::io::Error::other("not a regular file"));
     }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        // Best-effort kernel readahead hint for sequential chunk streaming.
+        // SAFETY: `file.as_raw_fd()` is a live open regular file descriptor.
+        unsafe {
+            let _ = libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL);
+        }
+    }
     Ok((file, meta.len()))
+}
+
+/// Read up to `target` bytes from `fd` at `offset` directly into `buf` via
+/// `pread(2)`, reusing `buf`'s existing capacity without zero-filling.
+pub(super) fn pread_fd_into_vec(
+    fd: std::os::unix::io::RawFd,
+    offset: u64,
+    target: usize,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<usize> {
+    buf.clear();
+    if target == 0 {
+        return Ok(0);
+    }
+    if buf.capacity() < target {
+        buf.try_reserve(target).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::OutOfMemory, "file read allocation failed")
+        })?;
+    }
+    let mut filled = 0usize;
+    while filled < target {
+        // Keep each syscall within Linux/POSIX `MAX_RW_COUNT` and `isize::MAX`.
+        let chunk = (target - filled).min(0x4000_0000);
+        let Some(cur_off) = offset.checked_add(filled as u64) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "file offset overflow",
+            ));
+        };
+        let Ok(off) = libc::off_t::try_from(cur_off) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "file offset overflow",
+            ));
+        };
+        // SAFETY: `buf` has capacity >= `target`, so `buf.as_mut_ptr().add(filled)`
+        // points to `chunk` writable bytes within the allocation. `pread` writes
+        // at most `chunk` bytes and returns the count written or -1.
+        let n = unsafe {
+            let dst = buf.as_mut_ptr().add(filled) as *mut libc::c_void;
+            libc::pread(fd, dst, chunk, off)
+        };
+        if n == 0 {
+            break;
+        }
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        filled += (n as usize).min(chunk);
+    }
+    // SAFETY: `0..filled` bytes were initialized by `pread`, and
+    // `filled <= target <= buf.capacity()`.
+    unsafe { buf.set_len(filled) };
+    Ok(filled)
 }
 
 /// Read up to `target` bytes from `fd` directly into an uninitialized `Vec<u8>`
 /// via `read(2)` (when `offset` is `None`) or `pread(2)` (when `Some`), avoiding
 /// the zero-fill page-fault pass that `Vec::resize(n, 0)` incurs on large files.
-fn read_fd_uninit(
+pub(super) fn read_fd_uninit(
     fd: std::os::unix::io::RawFd,
     target: usize,
     offset: Option<u64>,
@@ -394,15 +478,43 @@ fn read_regular_file_fast(path: &str, max_bytes: usize) -> Option<Vec<u8>> {
     read_fd_uninit(file.as_raw_fd(), size, None).ok()
 }
 
-fn read_file_range_at(path: &str, offset: u64, max_len: usize) -> std::io::Result<Vec<u8>> {
+fn read_file_range_into(
+    path: &str,
+    offset: u64,
+    max_len: usize,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<usize> {
     use std::os::unix::io::AsRawFd;
     let (file, file_len) = open_regular_file_nonblocking(path)?;
     if offset >= file_len || max_len == 0 {
-        return Ok(Vec::new());
+        buf.clear();
+        return Ok(0);
     }
     let remaining = usize::try_from(file_len - offset).unwrap_or(max_len);
     let to_read = max_len.min(remaining).min(MAX_RANGE_READ_BYTES);
-    read_fd_uninit(file.as_raw_fd(), to_read, Some(offset))
+    pread_fd_into_vec(file.as_raw_fd(), offset, to_read, buf)
+}
+
+/// Convert a read result carrying a pooled/reusable `Vec<u8>` into a `Bytes`
+/// handle, returning oversized buffers to the thread-local I/O pool on empty
+/// reads, small tails, or errors.
+pub(super) fn finish_pooled_read(outcome: BufReadOutcome) -> Result<i64, String> {
+    match outcome.res {
+        Ok(0) => {
+            crate::runtime_core::pool::io_buf_pool_return(outcome.buf);
+            Ok(pith_bytes_from_vec(Vec::new()))
+        }
+        Ok(_) if outcome.buf.capacity() > 4096 && outcome.buf.len() <= 4096 => {
+            let handle = pith_bytes_from_slice(&outcome.buf);
+            crate::runtime_core::pool::io_buf_pool_return(outcome.buf);
+            Ok(handle)
+        }
+        Ok(_) => Ok(pith_bytes_from_vec(outcome.buf)),
+        Err(err) => {
+            crate::runtime_core::pool::io_buf_pool_return(outcome.buf);
+            Err(err)
+        }
+    }
 }
 
 /// Read a whole file as a `Bytes` handle.
@@ -482,10 +594,14 @@ pub unsafe extern "C" fn pith_read_file_bytes_range(
                 return Err("the range is negative".to_string());
             };
             let max_len = max_len.min(MAX_RANGE_READ_BYTES);
+            let mut buf = crate::runtime_core::pool::io_buf_pool_take(max_len);
             let owned = path.to_owned();
-            blocking::run(&POOL, move || Outcome::from(read_file_range_at(&owned, offset, max_len)))
-                .0
-                .map(pith_bytes_from_vec)
+            let outcome = blocking::run(&POOL, move || {
+                let res = read_file_range_into(&owned, offset, max_len, &mut buf)
+                    .map_err(|e| e.to_string());
+                BufReadOutcome { buf, res }
+            });
+            finish_pooled_read(outcome)
         })
     }
 }

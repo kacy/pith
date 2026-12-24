@@ -848,7 +848,7 @@ fn extract_alt_lits(ops: List[Int], ia: List[Int], ib: List[Int]) -> AltLitPrefi
             if tail >= n or ops[tail] != OP_MATCH:
                 all_exact = false
 
-    mut best_off := -1
+    mut best_off := 0
     mut best_score := 1000000
     mut best_chars := ""
     mut off := 0
@@ -863,7 +863,7 @@ fn extract_alt_lits(ops: List[Int], ia: List[Int], ib: List[Int]) -> AltLitPrefi
                     break
             if not seen:
                 uniq.push(b)
-        if uniq.len() >= 1 and uniq.len() <= 4:
+        if uniq.len() >= 1 and uniq.len() <= 8:
             mut score := uniq.len() * 10
             for u in uniq:
                 if is_common_ascii_byte(u):
@@ -876,8 +876,6 @@ fn extract_alt_lits(ops: List[Int], ia: List[Int], ib: List[Int]) -> AltLitPrefi
                     ch = ch + chr(u)
                 best_chars = ch
         off += 1
-    if best_off < 0:
-        return AltLitPrefilter([], 0, "", false)
     return AltLitPrefilter(lits, best_off, best_chars, all_exact)
 
 # Pre-multiply next_state by `nc` and pack `(next_state * nc) << 2 | acc[next_state]`
@@ -1759,13 +1757,13 @@ fn finalize_regex(insts: List[Inst], classes: List[ClassDef], ngroups: Int) -> R
                     if bit_and(entry_mask, bc.byte_mask[b]) != 0:
                         start_byte_ok.push(1)
                         ok_count += 1
-                        if ok_bytes.len() <= 4 and b > 0:
+                        if ok_bytes.len() <= 8 and b > 0:
                             ok_bytes.push(b)
                     else:
                         start_byte_ok.push(0)
                 if ok_count < 256:
                     has_start_filter = true
-                    if ok_count >= 1 and ok_count <= 4 and ok_bytes.len() == ok_count:
+                    if ok_count >= 1 and ok_count <= 8 and ok_bytes.len() == ok_count:
                         mut sb := ""
                         for b in ok_bytes:
                             sb = sb + chr(b)
@@ -2080,62 +2078,48 @@ fn dfa_find_span(re: Regex, input: String, start_at: Int) -> Int:
             return -1
         return pack_span(0, stop)
 
-    # rare-offset literal-alternation prefilter (exact `ERROR|WARN|CRITICAL` or
-    # prefix alternation `ERROR.*timeout|WARN.*reset` with step-budgeted DFA probe).
+    # multi-literal alternation prefilter (exact `ERROR|WARN|CRITICAL` or
+    # prefix alternation `ERROR.*timeout|WARN.*reset` via packed-pair / Slim Teddy).
     mut dfa_start := start_at
-    if re.alt_lits.len() > 0:
-        off := re.alt_off
-        chars := re.alt_chars
+    if re.alt_lits.len() >= 2:
         lits := re.alt_lits
         nlits := lits.len()
-        mut pos := start_at + off
         if re.alt_exact:
-            while pos < n:
-                hit := pith_cstring_index_of_any_from(input, chars, pos)
-                if hit < 0:
-                    return -1
-                cand := hit - off
-                mut li := 0
-                while li < nlits:
-                    lit := lits[li]
-                    if lit_matches_at(input, cand, lit):
-                        stop := cand + lit.len()
-                        regex_scratch.scan_end = stop
-                        return pack_span(cand, stop)
-                    li += 1
-                pos = hit + 1
+            cand := pith_cstring_index_of_multi_from(input, lits, start_at)
+            if cand < 0:
+                return -1
+            mut li := 0
+            while li < nlits:
+                lit := lits[li]
+                if lit_matches_at(input, cand, lit):
+                    stop := cand + lit.len()
+                    regex_scratch.scan_end = stop
+                    return pack_span(cand, stop)
+                li += 1
             return -1
         else:
+            mut pos := start_at
             mut total_probe_steps := 0
             mut fallback := false
             while pos < n:
-                hit := pith_cstring_index_of_any_from(input, chars, pos)
-                if hit < 0:
+                cand := pith_cstring_index_of_multi_from(input, lits, pos)
+                if cand < 0:
                     return -1
-                cand := hit - off
-                mut matched_pref := false
-                mut li := 0
-                while li < nlits:
-                    if lit_matches_at(input, cand, lits[li]):
-                        matched_pref = true
-                        break
-                    li += 1
-                if matched_pref:
-                    stop := dfa_anch_run_budgeted(re, input, cand, 1, 512)
-                    steps := regex_scratch.scan_end
-                    if stop >= 0:
-                        regex_scratch.scan_end = stop
-                        return pack_span(cand, stop)
-                    if stop == -2:
-                        dfa_start = cand
-                        fallback = true
-                        break
-                    total_probe_steps += steps + 1
-                    if total_probe_steps > 256 and total_probe_steps > (cand - start_at + 1) * 4:
-                        dfa_start = cand + 1
-                        fallback = true
-                        break
-                pos = hit + 1
+                stop := dfa_anch_run_budgeted(re, input, cand, 1, 512)
+                steps := regex_scratch.scan_end
+                if stop >= 0:
+                    regex_scratch.scan_end = stop
+                    return pack_span(cand, stop)
+                if stop == -2:
+                    dfa_start = cand
+                    fallback = true
+                    break
+                total_probe_steps += steps + 1
+                if total_probe_steps > 256 and total_probe_steps > (cand - start_at + 1) * 4:
+                    dfa_start = cand + 1
+                    fallback = true
+                    break
+                pos = cand + 1
             if not fallback:
                 return -1
     elif re.prefix_bytes.len() > 0:
@@ -2279,6 +2263,8 @@ fn span_utf8_safe(re: Regex, input: String, s0: Int, s1: Int) -> Bool:
 fn dfa_is_match(re: Regex, input: String) -> Bool:
     if re.prefix_exact and not re.bol_anchored and not re.has_eol:
         return input.contains(re.prefix_lit)
+    if re.alt_exact and re.alt_lits.len() >= 2:
+        return pith_cstring_index_of_multi_from(input, re.alt_lits, 0) >= 0
     if re.alt_lits.len() > 0 or re.has_inner_split or re.prefix_bytes.len() > 0:
         sp := dfa_find_span(re, input, 0)
         if sp < 0:
@@ -3162,6 +3148,32 @@ impl Regex:
         if slots.len() < 2:
             return -1
         return slots[0]
+
+    ## required ASCII literal prefixes that every match of an unanchored pattern
+    ## must begin with (1 for a common prefix, 2..8 for a literal alternation),
+    ## or an empty list when no prefix prefilter applies.
+    pub fn literal_prefixes() -> List[String]:
+        if self.bol_anchored or self.has_eol:
+            return []
+        if self.prefix_lit.len() > 0 and self.prefix_lit.len() == self.prefix_bytes.len():
+            return [self.prefix_lit]
+        if self.alt_lits.len() >= 2:
+            return self.alt_lits.copy()
+        return []
+
+    ## true when `literal_prefixes()` is exact: any occurrence of one of those
+    ## prefixes in an unanchored search is itself a complete match of the pattern.
+    pub fn is_exact_literal_prefixes() -> Bool:
+        if self.bol_anchored or self.has_eol:
+            return false
+        if self.prefix_exact and self.prefix_lit.len() > 0 and self.prefix_lit.len() == self.prefix_bytes.len():
+            return true
+        return self.alt_exact and self.alt_lits.len() >= 2
+
+    ## required ASCII literal substring that must appear somewhere in every
+    ## match, or "" when none was extracted.
+    pub fn required_literal() -> String:
+        return self.req_lit
 
     ## capture groups of the leftmost match: index 0 is the whole
     ## match, then one entry per group (empty string when unmatched).

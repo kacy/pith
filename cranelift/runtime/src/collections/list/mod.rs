@@ -117,7 +117,7 @@ impl ListImpl {
         list
     }
 
-    pub(super) fn uses_value_storage(&self) -> bool {
+    pub(crate) fn uses_value_storage(&self) -> bool {
         self.elem_size == 8
     }
 

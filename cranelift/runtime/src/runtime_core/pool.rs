@@ -195,6 +195,13 @@ const LIST_BUF_MAX_CAP: usize = 64;
 const BYTE_BUFFER_POOL_CAP: usize = 64;
 const BYTES_SHELL_POOL_CAP: usize = 128;
 
+// Recycled large I/O `Vec<u8>` buffers (64 KiB..=2 MiB) for streaming `pread`
+// and range reads so chunk loops reuse warm allocations without mmap/munmap
+// page-fault churn. Honours `PITH_STRUCT_FREELIST=0`.
+const IO_BUF_MIN_CAP: usize = 64 * 1024;
+const IO_BUF_MAX_CAP: usize = 2 * 1024 * 1024;
+const IO_BUF_POOL_CAP: usize = 4;
+
 #[inline(always)]
 fn cstring_pool_bucket(size: usize) -> Option<usize> {
     if !(CSTRING_POOL_MIN_SIZE..=CSTRING_POOL_MAX_SIZE).contains(&size) {
@@ -284,6 +291,55 @@ pub(crate) fn bytes_shell_pool_return(ptr: *mut u8) -> bool {
         .unwrap_or(false)
 }
 
+#[inline(always)]
+pub(crate) fn io_buf_pool_take(min_cap: usize) -> Vec<u8> {
+    if !(IO_BUF_MIN_CAP..=IO_BUF_MAX_CAP).contains(&min_cap) {
+        return Vec::new();
+    }
+    with_pool_slot(|s| {
+        if let Some(pos) = s.io_bufs.iter().rposition(|b| b.capacity() >= min_cap) {
+            Some(s.io_bufs.remove(pos))
+        } else {
+            None
+        }
+    })
+    .flatten()
+    .unwrap_or_default()
+}
+
+#[inline(always)]
+pub(crate) fn io_buf_pool_return(mut buf: Vec<u8>) {
+    let cap = buf.capacity();
+    if !(IO_BUF_MIN_CAP..=IO_BUF_MAX_CAP).contains(&cap) {
+        return;
+    }
+    with_pool_slot(|s| {
+        if s.io_bufs.len() < IO_BUF_POOL_CAP {
+            buf.clear();
+            s.io_bufs.push(buf);
+        }
+    });
+}
+
+#[inline(always)]
+pub(crate) fn dents_buf_take() -> Vec<u8> {
+    with_pool_slot(|s| std::mem::take(&mut s.dents_buf)).unwrap_or_default()
+}
+
+#[inline(always)]
+pub(crate) fn dents_buf_return(mut buf: Vec<u8>) {
+    let cap = buf.capacity();
+    if cap == 0 || cap > 64 * 1024 {
+        return;
+    }
+    with_pool_slot(|s| {
+        if s.dents_buf.capacity() == 0 {
+            buf.clear();
+            s.dents_buf = buf;
+        }
+    });
+}
+
 pub(crate) fn list_pool_take() -> *mut u8 {
     with_pool_slot(|s| take_vec_pool(&mut s.lists, Some(&CENTRAL_LISTS)))
         .unwrap_or(std::ptr::null_mut())
@@ -367,6 +423,8 @@ pub(super) struct PoolSlot {
     list_bufs: Vec<Vec<i64>>,
     byte_buffers: Vec<*mut u8>,
     bytes_shells: Vec<*mut u8>,
+    io_bufs: Vec<Vec<u8>>,
+    dents_buf: Vec<u8>,
     /// per-OS-thread cache of recycled green task ids and coroutine stacks for
     /// non-worker spawners/awaiters (such as `main`). flushed back to the
     /// shared pools on thread exit so exited threads never strand stacks.
@@ -518,6 +576,8 @@ impl Drop for PoolHandle {
                     &mut slot.green_stacks,
                 );
             }
+            slot.io_bufs.clear();
+            slot.dents_buf = Vec::new();
             slot.owned.store(false, Ordering::Release);
         }
     }
@@ -566,6 +626,8 @@ fn adopt_pool_slot() -> *mut PoolSlot {
         list_bufs: Vec::new(),
         byte_buffers: Vec::new(),
         bytes_shells: Vec::new(),
+        io_bufs: Vec::new(),
+        dents_buf: Vec::new(),
         green_ids: Vec::new(),
         green_stacks: Vec::new(),
         owned: std::sync::atomic::AtomicBool::new(true),

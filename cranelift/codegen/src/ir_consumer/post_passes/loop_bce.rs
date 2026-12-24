@@ -1715,6 +1715,17 @@ fn try_version_loop(
                     }
                 }
             };
+            if let ChildBound::OuterPlus(k) = child.bound {
+                if k != 0 {
+                    let kv = cur.ins().iconst(types::I64, k);
+                    let (_, ov) = cur.ins().sadd_overflow(start_val, kv);
+                    let no_ov = cur.ins().icmp_imm(IntCC::Equal, ov, 0);
+                    acc = Some(match acc {
+                        Some(prev) => cur.ins().band(prev, no_ov),
+                        None => no_ov,
+                    });
+                }
+            }
             acc = emit_lo_guards(&mut cur, min_start_c, &child.guards, acc);
         }
         acc.unwrap_or(enters)
@@ -2708,6 +2719,271 @@ mod tests {
         assert_eq!(
             inner_loops, 2,
             "expected only the inner loop to be versioned:\n{clif}"
+        );
+    }
+
+    #[test]
+    fn nested_child_bound_outer_plus_guards_start_signed_underflow() {
+        // Outer loop: `for i in start..bound` checking `(i + i64::MAX) <u lim`
+        // Inner loop: `for j in (i64::MIN + 1)..i.wrapping_sub(10)` checking `(j + i64::MAX) <u lim`
+        // For `start = i64::MIN + 5`, `bound = i64::MIN + 15`, `lim = 100`:
+        // `max_iv - 10 = i64::MIN + 4` does not overflow, so without checking
+        // `sadd_overflow(start, -10)` in step 5b, every other preheader guard
+        // passes and the first iteration (`i = i64::MIN + 5`) wraps `i - 10` to
+        // `i64::MAX - 4` inside the unchecked fast path.
+        let mut func = Function::new();
+        // params: (start, bound, lim, ptr) -> sum
+        for _ in 0..4 {
+            func.signature.params.push(AbiParam::new(types::I64));
+        }
+        func.signature.returns.push(AbiParam::new(types::I64));
+
+        let mut ctx = FunctionBuilderContext::new();
+        let mut b = FunctionBuilder::new(&mut func, &mut ctx);
+        let entry = b.create_block();
+        let outer_hdr = b.create_block();
+        let outer_body = b.create_block();
+        let outer_read = b.create_block();
+        let outer_slow = b.create_block();
+        let outer_done = b.create_block();
+        let inner_hdr = b.create_block();
+        let inner_body = b.create_block();
+        let inner_read = b.create_block();
+        let inner_slow = b.create_block();
+        let inner_done = b.create_block();
+        let outer_latch = b.create_block();
+        let exit = b.create_block();
+        b.set_cold_block(outer_slow);
+        b.set_cold_block(inner_slow);
+
+        b.append_block_params_for_function_params(entry);
+        b.append_block_param(outer_hdr, types::I64); // i
+        b.append_block_param(outer_hdr, types::I64); // acc
+        b.append_block_param(outer_done, types::I64); // ai
+        b.append_block_param(inner_hdr, types::I64); // j
+        b.append_block_param(inner_hdr, types::I64); // acc2
+        b.append_block_param(inner_done, types::I64); // aj
+        b.append_block_param(outer_latch, types::I64); // acc_after
+        b.append_block_param(exit, types::I64);
+
+        b.switch_to_block(entry);
+        let start = b.block_params(entry)[0];
+        let bound = b.block_params(entry)[1];
+        let lim = b.block_params(entry)[2];
+        let ptr = b.block_params(entry)[3];
+        let zero = b.ins().iconst(types::I64, 0);
+        let max_off = b.ins().iconst(types::I64, i64::MAX);
+        let j_start = b.ins().iconst(types::I64, i64::MIN + 1);
+        b.ins()
+            .jump(outer_hdr, &[BlockArg::Value(start), BlockArg::Value(zero)]);
+
+        b.switch_to_block(outer_hdr);
+        let i = b.block_params(outer_hdr)[0];
+        let acc = b.block_params(outer_hdr)[1];
+        let oc = b.ins().icmp(IntCC::SignedLessThan, i, bound);
+        b.ins()
+            .brif(oc, outer_body, &[], exit, &[BlockArg::Value(acc)]);
+
+        b.switch_to_block(outer_body);
+        let idx_i = b.ins().iadd(i, max_off);
+        let oib = b.ins().icmp(IntCC::UnsignedLessThan, idx_i, lim);
+        b.ins().brif(oib, outer_read, &[], outer_slow, &[]);
+
+        b.switch_to_block(outer_read);
+        let ooff = b.ins().ishl_imm(idx_i, 3);
+        let oaddr = b.ins().iadd(ptr, ooff);
+        let ov = b.ins().load(types::I64, MemFlags::new(), oaddr, 0);
+        b.ins().jump(outer_done, &[BlockArg::Value(ov)]);
+
+        b.switch_to_block(outer_slow);
+        let oz = b.ins().iconst(types::I64, 0);
+        b.ins().jump(outer_done, &[BlockArg::Value(oz)]);
+
+        b.switch_to_block(outer_done);
+        let ai = b.block_params(outer_done)[0];
+        let j_bound = b.ins().iadd_imm(i, -10);
+        b.ins()
+            .jump(inner_hdr, &[BlockArg::Value(j_start), BlockArg::Value(acc)]);
+
+        b.switch_to_block(inner_hdr);
+        let j = b.block_params(inner_hdr)[0];
+        let acc2 = b.block_params(inner_hdr)[1];
+        let ic = b.ins().icmp(IntCC::SignedLessThan, j, j_bound);
+        b.ins()
+            .brif(ic, inner_body, &[], outer_latch, &[BlockArg::Value(acc2)]);
+
+        b.switch_to_block(inner_body);
+        let idx_j = b.ins().iadd(j, max_off);
+        let iib = b.ins().icmp(IntCC::UnsignedLessThan, idx_j, lim);
+        b.ins().brif(iib, inner_read, &[], inner_slow, &[]);
+
+        b.switch_to_block(inner_read);
+        let ioff = b.ins().ishl_imm(idx_j, 3);
+        let iaddr = b.ins().iadd(ptr, ioff);
+        let iv = b.ins().load(types::I64, MemFlags::new(), iaddr, 0);
+        b.ins().jump(inner_done, &[BlockArg::Value(iv)]);
+
+        b.switch_to_block(inner_slow);
+        let iz = b.ins().iconst(types::I64, 0);
+        b.ins().jump(inner_done, &[BlockArg::Value(iz)]);
+
+        b.switch_to_block(inner_done);
+        let aj = b.block_params(inner_done)[0];
+        let prod = b.ins().iadd(ai, aj);
+        let next_acc2 = b.ins().iadd(acc2, prod);
+        let j_next = b.ins().iadd_imm(j, 1);
+        b.ins().jump(
+            inner_hdr,
+            &[BlockArg::Value(j_next), BlockArg::Value(next_acc2)],
+        );
+
+        b.switch_to_block(outer_latch);
+        let acc_after = b.block_params(outer_latch)[0];
+        let i_next = b.ins().iadd_imm(i, 1);
+        b.ins().jump(
+            outer_hdr,
+            &[BlockArg::Value(i_next), BlockArg::Value(acc_after)],
+        );
+
+        b.switch_to_block(exit);
+        let rv = b.block_params(exit)[0];
+        b.ins().return_(&[rv]);
+        b.seal_all_blocks();
+        b.finalize();
+
+        let calls = empty_calls();
+        assert!(eliminate_counted_loop_bounds_checks(&mut func, &calls));
+        verify(&func);
+
+        let clif = format!("{}", func.display());
+        let no_copies: HashMap<Value, Value> = HashMap::new();
+        let has_start_bound_ov_check = func.layout.block_insts(entry).any(|inst| {
+            matches!(
+                func.dfg.insts[inst],
+                InstructionData::Binary {
+                    opcode: Opcode::SaddOverflow,
+                    args: [a, b_arg],
+                } if func.dfg.resolve_aliases(a) == start
+                    && const_i64(&func, &no_copies, b_arg) == Some(-10)
+            )
+        });
+        assert!(
+            has_start_bound_ov_check,
+            "expected `sadd_overflow(start, -10)` preheader guard:\n{clif}"
+        );
+
+        let eval_entry_guard = |inputs: [i64; 4]| -> i64 {
+            let mut vals: HashMap<Value, i64> = func
+                .dfg
+                .block_params(entry)
+                .iter()
+                .copied()
+                .zip(inputs)
+                .collect();
+            let cmp = |cond: IntCC, x: i64, y: i64| -> i64 {
+                i64::from(match cond {
+                    IntCC::Equal => x == y,
+                    IntCC::NotEqual => x != y,
+                    IntCC::SignedLessThan => x < y,
+                    IntCC::SignedLessThanOrEqual => x <= y,
+                    IntCC::SignedGreaterThan => x > y,
+                    IntCC::SignedGreaterThanOrEqual => x >= y,
+                    IntCC::UnsignedLessThan => (x as u64) < (y as u64),
+                    IntCC::UnsignedLessThanOrEqual => (x as u64) <= (y as u64),
+                    IntCC::UnsignedGreaterThan => (x as u64) > (y as u64),
+                    IntCC::UnsignedGreaterThanOrEqual => (x as u64) >= (y as u64),
+                })
+            };
+            for inst in func.layout.block_insts(entry) {
+                match func.dfg.insts[inst] {
+                    InstructionData::UnaryImm {
+                        opcode: Opcode::Iconst,
+                        imm,
+                    } => {
+                        vals.insert(func.dfg.inst_results(inst)[0], i64::from(imm));
+                    }
+                    InstructionData::BinaryImm64 {
+                        opcode: Opcode::IaddImm,
+                        arg,
+                        imm,
+                    } => {
+                        let a = vals[&func.dfg.resolve_aliases(arg)];
+                        vals.insert(
+                            func.dfg.inst_results(inst)[0],
+                            a.wrapping_add(i64::from(imm)),
+                        );
+                    }
+                    InstructionData::Binary {
+                        opcode: Opcode::SaddOverflow,
+                        args: [a, b_arg],
+                    } => {
+                        let va = vals[&func.dfg.resolve_aliases(a)];
+                        let vb = vals[&func.dfg.resolve_aliases(b_arg)];
+                        let (sum, ov) = va.overflowing_add(vb);
+                        let res = func.dfg.inst_results(inst);
+                        vals.insert(res[0], sum);
+                        vals.insert(res[1], i64::from(ov));
+                    }
+                    InstructionData::Binary {
+                        opcode: Opcode::Band,
+                        args: [a, b_arg],
+                    } => {
+                        let va = vals[&func.dfg.resolve_aliases(a)];
+                        let vb = vals[&func.dfg.resolve_aliases(b_arg)];
+                        vals.insert(func.dfg.inst_results(inst)[0], va & vb);
+                    }
+                    InstructionData::Binary {
+                        opcode: Opcode::Bor,
+                        args: [a, b_arg],
+                    } => {
+                        let va = vals[&func.dfg.resolve_aliases(a)];
+                        let vb = vals[&func.dfg.resolve_aliases(b_arg)];
+                        vals.insert(func.dfg.inst_results(inst)[0], va | vb);
+                    }
+                    InstructionData::IntCompareImm {
+                        opcode: Opcode::IcmpImm,
+                        cond,
+                        arg,
+                        imm,
+                    } => {
+                        let va = vals[&func.dfg.resolve_aliases(arg)];
+                        vals.insert(func.dfg.inst_results(inst)[0], cmp(cond, va, i64::from(imm)));
+                    }
+                    InstructionData::IntCompare {
+                        opcode: Opcode::Icmp,
+                        cond,
+                        args: [a, b_arg],
+                    } => {
+                        let va = vals[&func.dfg.resolve_aliases(a)];
+                        let vb = vals[&func.dfg.resolve_aliases(b_arg)];
+                        vals.insert(func.dfg.inst_results(inst)[0], cmp(cond, va, vb));
+                    }
+                    InstructionData::Brif {
+                        opcode: Opcode::Brif,
+                        arg,
+                        ..
+                    } => {
+                        return vals[&func.dfg.resolve_aliases(arg)];
+                    }
+                    other => panic!("unexpected instruction in entry guard: {other:?}\n{clif}"),
+                }
+            }
+            panic!("entry block missing guard brif:\n{clif}");
+        };
+
+        // Signed underflow at `start = i64::MIN + 5` (`start - 10` wraps) MUST
+        // reject the unchecked fast path.
+        assert_eq!(
+            eval_entry_guard([i64::MIN + 5, i64::MIN + 15, 100, 0]),
+            0,
+            "preheader guard must reject signed underflow in child bound:\n{clif}"
+        );
+        // When `start = i64::MIN + 10`, `start - 10 == i64::MIN` does not
+        // overflow and all accesses stay in bounds, so fast path is allowed.
+        assert_eq!(
+            eval_entry_guard([i64::MIN + 10, i64::MIN + 15, 100, 0]),
+            1,
+            "preheader guard should allow non-overflowing range:\n{clif}"
         );
     }
 }

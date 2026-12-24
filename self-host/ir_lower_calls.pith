@@ -7,7 +7,7 @@
 from ast import Node, get_node, node_kind, node_value
 from checker import c_argument_widens_to_optional, c_argument_widens_to_result, c_get_expr_type, c_is_interface_value_type, wrapping_conversion_target
 from checker_tables import c_has_expr_type
-from types import TID_UINT, TID_UINT64, get_type_info, is_integer_type, lookup_type_id
+from types import TID_INT8, TID_INT16, TID_INT32, TID_UINT, TID_UINT8, TID_UINT16, TID_UINT32, TID_UINT64, get_type_info, is_integer_type, lookup_type_id
 from ir_common import ir_unpack_field_index
 from ir_metadata import ir_builtin_result_retkind, ir_is_bool_returning_method, ir_is_void_method, ir_method_emit_name, ir_obj_type_is_primitive, ir_opt_getter_pair_name, ir_primitive_method_call_name
 from ir_builder import ir_emit, ir_label, ir_new_temp_name, ir_reg, ir_zero_reg
@@ -1300,6 +1300,15 @@ fn ir_emit_variant_ctor_method(idx: Int, hooks: IrEmitHooks) -> Int:
                 return r
     return -1
 
+fn ir_narrow_int_bit_width(tid: Int) -> Int:
+    if tid == TID_INT8 or tid == TID_UINT8:
+        return 8
+    if tid == TID_INT16 or tid == TID_UINT16:
+        return 16
+    if tid == TID_INT32 or tid == TID_UINT32:
+        return 32
+    return 64
+
 # methods whose lowering is chosen by the receiver's static type rather than by
 # name resolution: unsigned `to_string`, the `Result` combinators, and the
 # `Optional` accessors. returns -1 when none apply.
@@ -1324,13 +1333,50 @@ fn ir_emit_typed_receiver_method(idx: Int, hooks: IrEmitHooks, emit_opt_check: f
                 return ir_wrap_to_tid(lookup_type_id(wrap_target), obj_r)
             if c_has_expr_type(node.children[0]) and is_integer_type(recv_tid) and mname == "trailing_zeros" and node.children.len() == 1:
                 obj_r := hooks.emit_expr(node.children[0])
+                width := ir_narrow_int_bit_width(recv_tid)
+                mut val_r := obj_r
+                if width < 64:
+                    bit_r := ir_reg()
+                    if width == 8:
+                        ir_emit("iconst {bit_r} 256")
+                    elif width == 16:
+                        ir_emit("iconst {bit_r} 65536")
+                    else:
+                        ir_emit("iconst {bit_r} 4294967296")
+                    masked_r := ir_reg()
+                    ir_emit("bor {masked_r} {obj_r} {bit_r}")
+                    val_r = masked_r
                 out_r := ir_reg()
-                ir_emit_call1(out_r, "pith_int_trailing_zeros", "int", obj_r)
+                ir_emit_call1(out_r, "pith_int_trailing_zeros", "int", val_r)
                 return out_r
             if c_has_expr_type(node.children[0]) and is_integer_type(recv_tid) and mname == "leading_zeros" and node.children.len() == 1:
                 obj_r := hooks.emit_expr(node.children[0])
+                width := ir_narrow_int_bit_width(recv_tid)
+                mut val_r := obj_r
+                if width < 64:
+                    mut mask_str := "4294967295"
+                    mut shift_str := "32"
+                    mut low_ones_str := "4294967295"
+                    if width == 8:
+                        mask_str = "255"
+                        shift_str = "56"
+                        low_ones_str = "72057594037927935"
+                    elif width == 16:
+                        mask_str = "65535"
+                        shift_str = "48"
+                        low_ones_str = "281474976710655"
+                    t1 := ir_emit_bits_mask(obj_r, mask_str)
+                    shift_r := ir_reg()
+                    ir_emit("iconst {shift_r} {shift_str}")
+                    t2 := ir_reg()
+                    ir_emit("shl {t2} {t1} {shift_r}")
+                    low_r := ir_reg()
+                    ir_emit("iconst {low_r} {low_ones_str}")
+                    t3 := ir_reg()
+                    ir_emit("bor {t3} {t2} {low_r}")
+                    val_r = t3
                 out_r := ir_reg()
-                ir_emit_call1(out_r, "pith_int_leading_zeros", "int", obj_r)
+                ir_emit_call1(out_r, "pith_int_leading_zeros", "int", val_r)
                 return out_r
             if recv_info.kind == "primitive" and mname == "to_string":
                 if recv_info.name == "UInt" or recv_info.name == "UInt8" or recv_info.name == "UInt16" or recv_info.name == "UInt32" or recv_info.name == "UInt64":

@@ -6,10 +6,8 @@ from types import get_type_info, get_type_name, is_error_type, is_none_type
 from checker import c_generic_node_tids, c_struct_field_default_node
 from checker_guards import COLLECTION_MUTATORS, BYTE_BUFFER_MUTATORS, reassigned_field_of, guarded_segment, guarded_lock_key, guarded_type_key, global_guard_key_of, struct_field_guard_of, holds_shared_buffer_type, is_frozen_field, is_guarded_field, block_replaces
 from checker_tables import c_get_expr_type, field_write_key, is_runtime_buffer_type, parse_integer_string
-from program_graph import ProgramFns, is_live_fn, BUILTIN_RECEIVER_KINDS, STORING_METHODS, NAMED_DECLS, resolve_call, implicit_calls, collect_function_values, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, param_for_arg, collect_subtree, slot_field_name
+from program_graph import ProgramFns, is_live_fn, BUILTIN_RECEIVER_KINDS, STORING_METHODS, BYTE_BUFFER_MUTATOR_BUILTINS, LIST_MUTATOR_BUILTINS, NAMED_DECLS, resolve_call, implicit_calls, collect_function_values, collect_fn_function_values, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, param_for_arg, collect_subtree, slot_field_name
 
-BYTE_BUFFER_MUTATOR_BUILTINS := ",byte_buffer_write,byte_buffer_clear,byte_buffer_take_bytes,byte_buffer_write_byte,byte_buffer_write_string_utf8,byte_buffer_copy_within,byte_buffer_write_range,byte_buffer_write_word,byte_buffer_write_json_text,byte_buffer_set,byte_buffer_free,file_pread_into,"
-LIST_MUTATOR_BUILTINS := ",sha256_blocks,sha512_blocks,bytes_scan_json_structural,"
 # the kinds of type types_fit compares
 FITTED_KINDS := ",function,list,set,task,channel,optional,map,result,tuple,struct,enum,primitive,"
 HIGHER_ORDER_METHODS := ",map,filter,reduce,or_else,and_then,map_err,flat_map,find,sort_by,retain,for_each,"
@@ -193,13 +191,36 @@ pub fn alias_sharing_errors_with_graph(roots: List[Int], files: List[String], sk
     # and in the reachability walk resolve alike, so this finds none; if they
     # ever drift, the pass widens instead of missing an error.
     mut missing := af.fns.pruned
+    mut recovered_any := false
     while missing:
         missing = false
         for t in af.callers.keys():
             if not has_body.contains_key(t) and af.fns.module_of.contains_key(t):
                 has_body.insert(t, true)
-                add_alias_body(af, t, af.fns.module_of[t])
+                mod_i := af.fns.module_of[t]
+                collect_fn_function_values(t, mod_i, af.fns, af.fn_values)
+                add_alias_body(af, t, mod_i)
+                recovered_any = true
                 missing = true
+        if recovered_any and not missing:
+            # newly recovered functions may take named functions as values;
+            # refresh fv_targets so fv_call sites see them and queue any
+            # newly reachable target bodies in the same backstop loop.
+            for b, bi in af.bodies:
+                for ev in b.events:
+                    if ev.kind == "fv_call":
+                        prev := af.fv_targets[ev.a]
+                        refreshed := fn_value_targets(af, ev.a)
+                        if refreshed.len() > prev.len():
+                            af.fv_targets.insert(ev.a, refreshed)
+                            for target in refreshed:
+                                params_of_fn(af, target)
+                                callers := af.callers.get_or_insert(target, [])
+                                if not callers.contains(bi):
+                                    callers.push(bi)
+                                if not has_body.contains_key(target) and af.fns.module_of.contains_key(target):
+                                    missing = true
+            recovered_any = false
     note_aliasing_guards(af)
     # the summaries, to a fixed point: a changed summary queues its callers
     mut queue: List[Int] := []
@@ -761,7 +782,11 @@ fn alias_call_events(af: AliasFlow, body: AliasBody, idx: Int, block: Int, loop_
                     push_alias_event(body, "param_call", cb_def, arg_value(child), idx, block, cb_param)
                 else:
                     push_alias_event(body, "escape", -1, arg_value(child), idx, block, "")
-        if note_targets(af, af.fv_targets, body, idx, fn_value_targets(af, idx)):
+        targets := fn_value_targets(af, idx)
+        if note_targets(af, af.fv_targets, body, idx, targets):
+            push_alias_event_loop(body, "fv_call", idx, -1, idx, block, "", loop_node)
+        elif af.fns.pruned:
+            af.fv_targets.insert(idx, [])
             push_alias_event_loop(body, "fv_call", idx, -1, idx, block, "", loop_node)
         return
     if node.kind == "method_call":

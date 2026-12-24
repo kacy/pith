@@ -36,7 +36,7 @@ use cranelift::codegen::ir::{
     ValueDef, types,
 };
 use cranelift::codegen::loop_analysis::{Loop, LoopAnalysis};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::loop_bce::{decode_bool_cmp, match_affine_iv, value_def_block};
 use super::loop_hoist::{function_trivial_copies, is_pure};
@@ -834,7 +834,7 @@ fn unroll4_pure_inner(func: &mut Function, batch: &SplitBatch) {
 
     // `inner4`: clone `body_insts` 4 times, tree-reducing pure `iadd` accums.
     let mut cur_state: Vec<Value> = p4.clone();
-    let mut accum_deltas: HashMap<usize, Vec<Value>> = HashMap::new();
+    let mut accum_deltas: BTreeMap<usize, Vec<Value>> = BTreeMap::new();
     for _pass in 0..4 {
         let mut val_map: HashMap<Value, Value> = inner_params
             .iter()
@@ -871,10 +871,12 @@ fn unroll4_pure_inner(func: &mut Function, batch: &SplitBatch) {
     {
         let mut cur = FuncCursor::new(func).at_bottom(inner4);
         for (j, deltas) in accum_deltas {
-            let d01 = cur.ins().iadd(deltas[0], deltas[1]);
-            let d23 = cur.ins().iadd(deltas[2], deltas[3]);
-            let d0123 = cur.ins().iadd(d01, d23);
-            cur_state[j] = cur.ins().iadd(p4[j], d0123);
+            if let [d0, d1, d2, d3] = deltas.as_slice() {
+                let d01 = cur.ins().iadd(*d0, *d1);
+                let d23 = cur.ins().iadd(*d2, *d3);
+                let d0123 = cur.ins().iadd(d01, d23);
+                cur_state[j] = cur.ins().iadd(p4[j], d0123);
+            }
         }
         let done4 = cur
             .ins()

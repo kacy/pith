@@ -29,8 +29,8 @@ use cranelift::codegen::cursor::{Cursor, FuncCursor};
 use cranelift::codegen::dominator_tree::DominatorTree;
 use cranelift::codegen::flowgraph::ControlFlowGraph;
 use cranelift::codegen::ir::{
-    condcodes::IntCC, instructions::BlockArg, types, Block, Function, Inst, InstBuilder,
-    InstructionData, Opcode, Value, ValueDef,
+    condcodes::IntCC, instructions::BlockArg, types, Block, Function, GlobalValue, Inst,
+    InstBuilder, InstructionData, Opcode, Value, ValueDef,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -163,6 +163,13 @@ fn find_check(func: &Function, block: Block) -> Option<Check> {
         else {
             return None;
         };
+        let live_val = func.dfg.inst_results(live)[0];
+        if func.dfg.value_type(live_val) != types::I8
+            || !is_flag(func, addressable)
+            || !is_flag(func, magic_ok)
+        {
+            return None;
+        }
         // walk back from the magic compare to the address it was read at
         let mut at = def_in(func, block, magic_ok)?;
         let magic_addr = loop {
@@ -179,7 +186,7 @@ fn find_check(func: &Function, block: Block) -> Option<Check> {
         };
         let InstructionData::Ternary {
             opcode: Opcode::Select,
-            args: [guard, handle, _],
+            args: [guard, handle, stand_in_val],
         } = func.dfg.insts[magic_addr]
         else {
             return None;
@@ -187,6 +194,7 @@ fn find_check(func: &Function, block: Block) -> Option<Check> {
         if guard != addressable {
             return None;
         }
+        let stand_in = stand_in_global(func, stand_in_val)?;
 
         // everything in the block that uses the magic word's address, however
         // indirectly, has to wait for the checks
@@ -226,7 +234,8 @@ fn find_check(func: &Function, block: Block) -> Option<Check> {
         let bad = BadHandle {
             func,
             block,
-            live: func.dfg.inst_results(live)[0],
+            live: live_val,
+            stand_in,
         };
         let slow_side = match bad.eval(cond, 0) {
             Known::Const(0) => 1,
@@ -255,13 +264,72 @@ fn is_const(func: &Function, value: Value) -> bool {
     )
 }
 
-/// Whether `value` is the 0 or 1 of a compare.
+/// Extract the underlying `GlobalValue` of the zeroed stand-in header
+/// (either a direct `global_value`/`symbol_value` or an `iadd_imm` offset
+/// inside it, as emitted by the cstring fast path).
+fn stand_in_global(func: &Function, value: Value) -> Option<GlobalValue> {
+    let value = func.dfg.resolve_aliases(value);
+    let ValueDef::Result(inst, _) = func.dfg.value_def(value) else {
+        return None;
+    };
+    match func.dfg.insts[inst] {
+        InstructionData::UnaryGlobalValue {
+            opcode: Opcode::GlobalValue | Opcode::SymbolValue,
+            global_value,
+        } => Some(global_value),
+        InstructionData::BinaryImm64 {
+            opcode: Opcode::IaddImm,
+            arg,
+            ..
+        } => {
+            let arg = func.dfg.resolve_aliases(arg);
+            let ValueDef::Result(base, _) = func.dfg.value_def(arg) else {
+                return None;
+            };
+            match func.dfg.insts[base] {
+                InstructionData::UnaryGlobalValue {
+                    opcode: Opcode::GlobalValue | Opcode::SymbolValue,
+                    global_value,
+                } => Some(global_value),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether `value` is a scalar `i8` 0-or-1 boolean flag (a compare, or a
+/// bitwise `and`/`or` of boolean flags).
 fn is_flag(func: &Function, value: Value) -> bool {
-    matches!(
-        func.dfg.value_def(func.dfg.resolve_aliases(value)),
-        ValueDef::Result(inst, _)
-            if matches!(func.dfg.insts[inst].opcode(), Opcode::Icmp | Opcode::IcmpImm)
-    )
+    is_flag_rec(func, value, 0)
+}
+
+fn is_flag_rec(func: &Function, value: Value, depth: usize) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    let value = func.dfg.resolve_aliases(value);
+    if func.dfg.value_type(value) != types::I8 {
+        return false;
+    }
+    let ValueDef::Result(inst, _) = func.dfg.value_def(value) else {
+        return false;
+    };
+    match func.dfg.insts[inst] {
+        InstructionData::IntCompare {
+            opcode: Opcode::Icmp,
+            ..
+        }
+        | InstructionData::IntCompareImm {
+            opcode: Opcode::IcmpImm,
+            ..
+        } => true,
+        InstructionData::Binary {
+            opcode: Opcode::Band | Opcode::Bor,
+            args: [a, b],
+        } => is_flag_rec(func, a, depth + 1) && is_flag_rec(func, b, depth + 1),
+        _ => false,
+    }
 }
 
 /// Works out what a block computes when its handle is bad.
@@ -269,6 +337,7 @@ struct BadHandle<'a> {
     func: &'a Function,
     block: Block,
     live: Value,
+    stand_in: GlobalValue,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -298,7 +367,11 @@ impl BadHandle<'_> {
                 opcode: Opcode::Iconst,
                 imm,
             } => Known::Const(i64::from(imm)),
-            InstructionData::UnaryGlobalValue { .. } => Known::StandIn,
+            InstructionData::UnaryGlobalValue { global_value, .. }
+                if global_value == self.stand_in =>
+            {
+                Known::StandIn
+            }
             // the only address the fast paths make this way is inside the stand-in
             InstructionData::BinaryImm64 {
                 opcode: Opcode::IaddImm,
@@ -532,5 +605,55 @@ mod tests {
             b.ins().return_(&[value]);
         });
         assert_eq!(shape, (3, 1));
+    }
+
+    #[test]
+    fn unrelated_global_is_not_treated_as_stand_in() {
+        let shape = shape_after(|b, list, index| {
+            let name_a = b
+                .func
+                .declare_imported_user_function(UserExternalName::new(1, 0));
+            let sym_a = b.func.create_global_value(GlobalValueData::Symbol {
+                name: ExternalName::User(name_a),
+                offset: 0.into(),
+                colocated: false,
+                tls: false,
+            });
+            let name_b = b
+                .func
+                .declare_imported_user_function(UserExternalName::new(1, 1));
+            let sym_b = b.func.create_global_value(GlobalValueData::Symbol {
+                name: ExternalName::User(name_b),
+                offset: 0.into(),
+                colocated: false,
+                tls: false,
+            });
+            let turned = b.ins().rotr_imm(list, 3);
+            let moved = b.ins().iadd_imm(turned, -512);
+            let addressable = b.ins().icmp_imm(IntCC::UnsignedLessThan, moved, 1 << 60);
+            let stand_in = b.ins().global_value(types::I64, sym_a);
+            let other = b.ins().global_value(types::I64, sym_b);
+            let at = b.ins().select(addressable, list, stand_in);
+            let magic = b.ins().load(types::I32, HEADER_FLAGS, at, 0);
+            let magic_ok = b.ins().icmp_imm(IntCC::Equal, magic, MAGIC);
+            let live = b.ins().band(addressable, magic_ok);
+            // Reading through an unrelated global cannot be assumed to yield 0.
+            let base = b.ins().select(live, list, other);
+            let len = b.ins().load(types::I64, HEADER_FLAGS, base, 40);
+            let inside = b.ins().icmp(IntCC::UnsignedLessThan, index, len);
+            let outside = b.ins().icmp_imm(IntCC::Equal, inside, 0);
+            let (read_blk, slow, done) = (b.create_block(), b.create_block(), b.create_block());
+            b.append_block_param(done, types::I64);
+            b.ins().brif(outside, slow, &[], read_blk, &[]);
+            b.switch_to_block(slow);
+            let miss = b.ins().iconst(types::I64, -1);
+            b.ins().jump(done, &[miss.into()]);
+            b.switch_to_block(read_blk);
+            b.ins().jump(done, &[len.into()]);
+            b.switch_to_block(done);
+            let out = b.block_params(done)[0];
+            b.ins().return_(&[out]);
+        });
+        assert_eq!(shape, (2, 1));
     }
 }

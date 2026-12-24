@@ -283,3 +283,81 @@ test "pgrep loads ancestor .gitignore up to repo root when searching a subdirect
     fs.write(log, "INFO ok\nERROR svc timeout 5s\nERROR svc ok\nWARN peer reset\nWARN peer ok\n")!
     cfg_alt := pgrep.parse_args(["pgrep", "-c", "-w", "1", "ERROR.*timeout|WARN.*reset", log])!
     assert_eq(pgrep.run_grep(cfg_alt)!.matches, 2)
+
+test "pgrep preserves -A/-B/-C context across chunks, non-zero base_line_no, and large context bounds":
+    root := fs.make_temp_dir("pith-pgrep-chunk-ctx-")!
+    defer fs.remove_tree(root)
+    f := path.join(root, "ctx_chunks.txt")
+    lines := [
+        "L01 alpha",
+        "L02 beta",
+        "L03 HIT_1",
+        "L04 gamma",
+        "L05 delta",
+        "L06 epsilon",
+        "L07 zeta",
+        "L08 eta",
+        "L09 theta",
+        "L10 HIT_2",
+        "L11 iota",
+        "L12 HIT_3",
+        "L13 kappa",
+        "L14 lambda",
+        "L15 mu",
+    ]
+    fs.write(f, lines.join("\n") + "\n")!
+
+    # Compare chunked sequential context (24-byte chunks -> ~2 lines per chunk,
+    # exercising non-zero base_line_no, carried before/after context, and matchless
+    # middle chunks) against single-buffer run_grep for literal and regex modes.
+    for argv in [
+        ["pgrep", "-F", "-C", "2", "-n", "-w", "1", "HIT_", f],
+        ["pgrep", "-F", "-B", "3", "-n", "-w", "1", "HIT_", f],
+        ["pgrep", "-F", "-A", "3", "-n", "-w", "1", "HIT_", f],
+        ["pgrep", "-C", "2", "-n", "-w", "1", "HIT_[0-9]+", f],
+        ["pgrep", "-C", "1", "-n", "-w", "1", "^L[0-9]+ HIT_", f],
+    ]:
+        cfg := pgrep.parse_args(argv)!
+        expected := pgrep.run_grep(cfg)!
+        chunked := pgrep.search_file_chunked(f, cfg, false, 24)!
+        assert_eq(chunked.matches, expected.matches)
+        assert_eq(chunked.output, expected.output)
+
+    # Extreme context counts (i64::MAX) must clamp without signed overflow.
+    cfg_max := pgrep.parse_args(["pgrep", "-F", "-A", "9223372036854775807", "-B", "9223372036854775807", "-n", "-w", "1", "HIT_2", f])!
+    res_max := pgrep.run_grep(cfg_max)!
+    assert_eq(res_max.matches, 1)
+    assert(res_max.output.contains("1-L01 alpha\n"))
+    assert(res_max.output.contains("10:L10 HIT_2\n"))
+    assert(res_max.output.contains("15-L15 mu\n"))
+    res_max_chunked := pgrep.search_file_chunked(f, cfg_max, false, 24)!
+    assert_eq(res_max_chunked.matches, 1)
+    assert_eq(res_max_chunked.output, res_max.output)
+
+test "pgrep skips symlinks during directory search":
+    outer := fs.make_temp_dir("pith-pgrep-symlink-")!
+    defer fs.remove_tree(outer)
+    tree := path.join(outer, "tree")
+    sub_out := path.join(outer, "outside_dir")
+    fs.make_dirs(tree)
+    fs.make_dirs(sub_out)
+    secret := path.join(outer, "secret.txt")
+    fs.write(secret, "SYMLINK_ESCAPE_TOKEN\n")!
+    fs.write(path.join(sub_out, "deep.txt"), "SYMLINK_ESCAPE_TOKEN\n")!
+    fs.write(path.join(tree, "kept.txt"), "SYMLINK_ESCAPE_TOKEN\n")!
+
+    mk1 := process.command("ln").args(["-s", secret, path.join(tree, "link_file.txt")]).output()!
+    assert_eq(mk1.status, 0)
+    mk2 := process.command("ln").args(["-s", sub_out, path.join(tree, "link_dir")]).output()!
+    assert_eq(mk2.status, 0)
+
+    for w in ["1", "2"]:
+        cfg := pgrep.parse_args(["pgrep", "-l", "-w", w, "SYMLINK_ESCAPE_TOKEN", tree])!
+        res := pgrep.run_grep(cfg)!
+        assert_eq(res.matches, 1)
+        assert_eq(res.files_matched, 1)
+        assert(res.output.contains("kept.txt"))
+        assert(not res.output.contains("link_file.txt"))
+        assert(not res.output.contains("link_dir"))
+        assert(not res.output.contains("secret.txt"))
+        assert(not res.output.contains("deep.txt"))

@@ -1,5 +1,6 @@
 import std.fs as fs
 import std.os.path as path
+import std.os.process as process
 import pfd as pfd
 
 test "pfd filters by extension, pattern, type, depth, and excludes":
@@ -59,3 +60,65 @@ test "pfd rejects invalid options and missing roots":
     assert(pfd.parse_args(["pfd", "-w", "0"]).is_err)
     cfg := pfd.parse_args(["pfd", "-e", "h", "/nonexistent/pith-pfd-dir"])!
     assert(pfd.run_find(cfg).is_err)
+
+test "pfd excludes symlinks under -t f and -t d while -e matches symlink names":
+    root := fs.make_temp_dir("pith-pfd-symlink-")!
+    defer fs.remove_tree(root)
+
+    sub := path.join(root, "sub")
+    fs.make_dirs(sub)
+    real_h := path.join(root, "real.h")
+    sub_h := path.join(sub, "nested.h")
+    fs.write(real_h, "x")!
+    fs.write(sub_h, "x")!
+
+    mk1 := process.command("ln").args(["-s", real_h, path.join(root, "link.h")]).output()!
+    assert_eq(mk1.status, 0)
+    mk2 := process.command("ln").args(["-s", sub, path.join(root, "link_dir")]).output()!
+    assert_eq(mk2.status, 0)
+    mk3 := process.command("ln").args(["-s", path.join(root, "nowhere.h"), path.join(root, "dangling.h")]).output()!
+    assert_eq(mk3.status, 0)
+
+    for w in ["1", "2"]:
+        cfg_f := pfd.parse_args(["pfd", "-t", "f", "-w", w, root])!
+        res_f := pfd.run_find(cfg_f)!
+        assert_eq(res_f.count, 2)
+        assert(res_f.output.contains("real.h"))
+        assert(res_f.output.contains("nested.h"))
+        assert(not res_f.output.contains("link.h"))
+        assert(not res_f.output.contains("dangling.h"))
+        assert(not res_f.output.contains("link_dir"))
+
+        cfg_fe := pfd.parse_args(["pfd", "-t", "f", "-e", "h", "-w", w, root])!
+        res_fe := pfd.run_find(cfg_fe)!
+        assert_eq(res_fe.count, 2)
+        assert(not res_fe.output.contains("link.h"))
+        assert(not res_fe.output.contains("dangling.h"))
+
+        cfg_e := pfd.parse_args(["pfd", "-e", "h", "-w", w, root])!
+        res_e := pfd.run_find(cfg_e)!
+        assert_eq(res_e.count, 4)
+        assert(res_e.output.contains("link.h"))
+        assert(not res_e.output.contains("link_dir"))
+
+        cfg_d := pfd.parse_args(["pfd", "-t", "d", "-w", w, root])!
+        res_d := pfd.run_find(cfg_d)!
+        assert_eq(res_d.count, 1)
+        assert(not res_d.output.contains("link_dir"))
+
+test "pfd reports unreadable root directory errors":
+    root := fs.make_temp_dir("pith-pfd-eacces-")!
+    defer fs.remove_tree(root)
+    locked := path.join(root, "locked")
+    fs.make_dirs(locked)
+    ch0 := process.command("chmod").args(["000", locked]).output()!
+    assert_eq(ch0.status, 0)
+    is_locked := fs.dir_slab(locked, 0).is_err
+    cfg1 := pfd.parse_args(["pfd", "-w", "1", "", locked])!
+    res1 := pfd.run_find(cfg1)
+    cfg2 := pfd.parse_args(["pfd", "-w", "2", "", locked])!
+    res2 := pfd.run_find(cfg2)
+    _ch7 := process.command("chmod").args(["700", locked]).output()!
+    if is_locked:
+        assert(res1.is_err)
+        assert(res2.is_err)

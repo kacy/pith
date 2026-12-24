@@ -255,7 +255,7 @@ impl Writer:
     # write a length-delimited UTF-8 string field without Result boxing.
     pub fn put_string(field: Int, text: String):
         tlen := text.len()
-        if field < 16 and tlen <= 14:
+        if field > 0 and field <= 15 and tlen <= 14:
             # Pack 1-byte tag + 1-byte length + short UTF-8 payload into 1-2 inline words.
             mut w0 := bit_or(bit_or(bit_shl(field, 3), WIRE_LEN), bit_shl(tlen, 8))
             first_n := if tlen <= 6: tlen else: 6
@@ -461,17 +461,7 @@ impl Writer:
     # write a packed repeated varint field directly into self.buf without
     # allocating an intermediate Writer or Bytes buffer.
     pub fn write_packed_varints(field: Int, values: List[Int]) -> Bool!ProtoError:
-        n := values.len()
-        mut total_len := 0
-        mut i := 0
-        while i < n:
-            total_len += varint_encoded_len(values[i])
-            i += 1
-        buf_write_tag_and_varint(self.buf, field, WIRE_LEN, total_len)
-        i = 0
-        while i < n:
-            buf_write_varint(self.buf, values[i])
-            i += 1
+        self.put_packed_varints(field, values)
         return true
 
     # the encoded bytes so far. the writer is still usable after this.

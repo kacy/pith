@@ -97,12 +97,13 @@ const PAIR_MIN_HAYSTACK: usize = 32;
 /// first match as an offset into `haystack`.
 #[cfg(target_arch = "x86_64")]
 fn packed_pair(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let second = pair_second_offset(needle);
     if std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: AVX2 availability was just verified on this CPU.
-        return unsafe { packed_pair_avx2(haystack, needle) };
+        return unsafe { packed_pair_avx2::<false>(haystack, needle, second, memmem) };
     }
     // SAFETY: SSE2 is part of the x86_64 baseline.
-    unsafe { packed_pair_sse2(haystack, needle) }
+    unsafe { packed_pair_sse2::<false>(haystack, needle, second, memmem) }
 }
 
 /// Choose the second prefilter byte offset in `needle` (always in `1..needle.len()`).
@@ -133,8 +134,33 @@ pub(crate) fn pair_second_offset(needle: &[u8]) -> usize {
 }
 
 #[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn fold_byte_params(b: u8) -> (u8, u8) {
+    if b.is_ascii_alphabetic() {
+        (0x20, b | 0x20)
+    } else {
+        (0x00, b)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn packed_pair_eq<const ASCII_CASE: bool>(a: &[u8], b: &[u8]) -> bool {
+    if ASCII_CASE {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-fn packed_pair_avx2(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+pub(crate) fn packed_pair_avx2<const ASCII_CASE: bool>(
+    haystack: &[u8],
+    needle: &[u8],
+    second: usize,
+    mut fallback: impl FnMut(&[u8], &[u8]) -> Option<usize>,
+) -> Option<usize> {
     use std::arch::x86_64::{
         __m256i, _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8,
         _mm256_or_si256, _mm256_set1_epi8,
@@ -142,72 +168,86 @@ fn packed_pair_avx2(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let n_len = needle.len();
     let last = n_len - 1;
     let Some(end) = (haystack.len() - last).checked_sub(32) else {
-        return packed_pair_sse2(haystack, needle);
+        return packed_pair_sse2::<ASCII_CASE>(haystack, needle, second, fallback);
     };
-    let second = pair_second_offset(needle);
+    let (m0_b, t0_b) = if ASCII_CASE {
+        fold_byte_params(needle[0])
+    } else {
+        (0, needle[0])
+    };
+    let (m1_b, t1_b) = if ASCII_CASE {
+        fold_byte_params(needle[second])
+    } else {
+        (0, needle[second])
+    };
+    let m0 = _mm256_set1_epi8(m0_b as i8);
+    let t0 = _mm256_set1_epi8(t0_b as i8);
+    let m1 = _mm256_set1_epi8(m1_b as i8);
+    let t1 = _mm256_set1_epi8(t1_b as i8);
     let ptr = haystack.as_ptr();
-    let first_v = _mm256_set1_epi8(needle[0] as i8);
-    let second_v = _mm256_set1_epi8(needle[second] as i8);
     let mut misses = 0usize;
     let mut at = 0usize;
-    while at + 32 <= end {
-        // SAFETY: `at + 32 <= end = haystack.len() - last - 32` and `second <= last`,
-        // so all four 32-byte unaligned loads stay within `haystack`.
-        let (c0, c1) = unsafe {
-            let a0 = _mm256_loadu_si256(ptr.add(at) as *const __m256i);
-            let b0 = _mm256_loadu_si256(ptr.add(at + second) as *const __m256i);
-            let a1 = _mm256_loadu_si256(ptr.add(at + 32) as *const __m256i);
-            let b1 = _mm256_loadu_si256(ptr.add(at + 32 + second) as *const __m256i);
+
+    let cmp_block = |off: usize| -> __m256i {
+        // SAFETY: Caller ensures `off + second + 32 <= haystack.len()`.
+        let (a, b) = unsafe {
             (
-                _mm256_and_si256(_mm256_cmpeq_epi8(a0, first_v), _mm256_cmpeq_epi8(b0, second_v)),
-                _mm256_and_si256(_mm256_cmpeq_epi8(a1, first_v), _mm256_cmpeq_epi8(b1, second_v)),
+                _mm256_loadu_si256(ptr.add(off) as *const __m256i),
+                _mm256_loadu_si256(ptr.add(off + second) as *const __m256i),
             )
         };
+        let (eq0, eq1) = if ASCII_CASE {
+            (
+                _mm256_cmpeq_epi8(_mm256_or_si256(a, m0), t0),
+                _mm256_cmpeq_epi8(_mm256_or_si256(b, m1), t1),
+            )
+        } else {
+            (_mm256_cmpeq_epi8(a, t0), _mm256_cmpeq_epi8(b, t1))
+        };
+        _mm256_and_si256(eq0, eq1)
+    };
+
+    while at + 32 <= end {
+        let c0 = cmp_block(at);
+        let c1 = cmp_block(at + 32);
         if _mm256_movemask_epi8(_mm256_or_si256(c0, c1)) != 0 {
-            let mut m0 = _mm256_movemask_epi8(c0) as u32;
-            while m0 != 0 {
-                let pos = at + m0.trailing_zeros() as usize;
-                if haystack[pos..pos + n_len] == *needle {
+            let mut m0_mask = _mm256_movemask_epi8(c0) as u32;
+            while m0_mask != 0 {
+                let pos = at + m0_mask.trailing_zeros() as usize;
+                if packed_pair_eq::<ASCII_CASE>(&haystack[pos..pos + n_len], needle) {
                     return Some(pos);
                 }
                 misses += 1;
-                m0 &= m0 - 1;
+                m0_mask &= m0_mask - 1;
             }
-            let mut m1 = _mm256_movemask_epi8(c1) as u32;
-            while m1 != 0 {
-                let pos = at + 32 + m1.trailing_zeros() as usize;
-                if haystack[pos..pos + n_len] == *needle {
+            let mut m1_mask = _mm256_movemask_epi8(c1) as u32;
+            while m1_mask != 0 {
+                let pos = at + 32 + m1_mask.trailing_zeros() as usize;
+                if packed_pair_eq::<ASCII_CASE>(&haystack[pos..pos + n_len], needle) {
                     return Some(pos);
                 }
                 misses += 1;
-                m1 &= m1 - 1;
+                m1_mask &= m1_mask - 1;
             }
             if misses > 64 + (at + 64) / 8 {
-                return memmem(&haystack[at + 64..], needle).map(|found| at + 64 + found);
+                return fallback(&haystack[at + 64..], needle).map(|found| at + 64 + found);
             }
         }
         at += 64;
     }
     while at <= end {
-        // SAFETY: `at <= end = haystack.len() - last - 32` and `second <= last`,
-        // so both 32-byte unaligned loads stay within `haystack`.
-        let both = unsafe {
-            let a = _mm256_loadu_si256(ptr.add(at) as *const __m256i);
-            let b = _mm256_loadu_si256(ptr.add(at + second) as *const __m256i);
-            _mm256_and_si256(_mm256_cmpeq_epi8(a, first_v), _mm256_cmpeq_epi8(b, second_v))
-        };
-        let mut mask = _mm256_movemask_epi8(both) as u32;
+        let mut mask = _mm256_movemask_epi8(cmp_block(at)) as u32;
         if mask != 0 {
             while mask != 0 {
                 let pos = at + mask.trailing_zeros() as usize;
-                if haystack[pos..pos + n_len] == *needle {
+                if packed_pair_eq::<ASCII_CASE>(&haystack[pos..pos + n_len], needle) {
                     return Some(pos);
                 }
                 misses += 1;
                 mask &= mask - 1;
             }
             if misses > 64 + (at + 32) / 8 {
-                return memmem(&haystack[at + 32..], needle).map(|found| at + 32 + found);
+                return fallback(&haystack[at + 32..], needle).map(|found| at + 32 + found);
             }
         }
         at += 32;
@@ -215,17 +255,10 @@ fn packed_pair_avx2(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let total_starts = end + 32;
     if at < total_starts {
         let skip = at - end;
-        // SAFETY: `end = haystack.len() - last - 32` and `second <= last`, so
-        // both 32-byte unaligned loads stay within `haystack`. `1 <= skip < 32`.
-        let both = unsafe {
-            let a = _mm256_loadu_si256(ptr.add(end) as *const __m256i);
-            let b = _mm256_loadu_si256(ptr.add(end + second) as *const __m256i);
-            _mm256_and_si256(_mm256_cmpeq_epi8(a, first_v), _mm256_cmpeq_epi8(b, second_v))
-        };
-        let mut mask = (_mm256_movemask_epi8(both) as u32) >> skip;
+        let mut mask = (_mm256_movemask_epi8(cmp_block(end)) as u32) >> skip;
         while mask != 0 {
             let pos = at + mask.trailing_zeros() as usize;
-            if haystack[pos..pos + n_len] == *needle {
+            if packed_pair_eq::<ASCII_CASE>(&haystack[pos..pos + n_len], needle) {
                 return Some(pos);
             }
             mask &= mask - 1;
@@ -236,9 +269,14 @@ fn packed_pair_avx2(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse2")]
-fn packed_pair_sse2(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+pub(crate) fn packed_pair_sse2<const ASCII_CASE: bool>(
+    haystack: &[u8],
+    needle: &[u8],
+    second: usize,
+    mut fallback: impl FnMut(&[u8], &[u8]) -> Option<usize>,
+) -> Option<usize> {
     use std::arch::x86_64::{
-        __m128i, _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8,
+        __m128i, _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128,
         _mm_set1_epi8,
     };
     let n_len = needle.len();
@@ -246,38 +284,61 @@ fn packed_pair_sse2(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     // a start position `at` is tested when its sixteen-byte window, read
     // at `at` and at `at + last`, stays inside the haystack
     let Some(end) = (haystack.len() - last).checked_sub(16) else {
-        return memmem(haystack, needle);
+        return fallback(haystack, needle);
     };
-    let second = pair_second_offset(needle);
+    let (m0_b, t0_b) = if ASCII_CASE {
+        fold_byte_params(needle[0])
+    } else {
+        (0, needle[0])
+    };
+    let (m1_b, t1_b) = if ASCII_CASE {
+        fold_byte_params(needle[second])
+    } else {
+        (0, needle[second])
+    };
+    let m0 = _mm_set1_epi8(m0_b as i8);
+    let t0 = _mm_set1_epi8(t0_b as i8);
+    let m1 = _mm_set1_epi8(m1_b as i8);
+    let t1 = _mm_set1_epi8(t1_b as i8);
+    let ptr = haystack.as_ptr();
     // every false candidate costs a compare. once they outnumber one per
     // eight bytes scanned (after a small allowance), the haystack is the
-    // kind memmem handles better, and it takes over from where we are.
+    // kind the fallback handles better, and it takes over from where we are.
     let mut misses = 0usize;
     let mut at = 0usize;
-    let first_v = _mm_set1_epi8(needle[0] as i8);
-    let second_v = _mm_set1_epi8(needle[second] as i8);
-    while at <= end {
-        // SAFETY: `at <= end` and `second <= last` keep both 16-byte windows
-        // (`at..at+16` and `at+second..at+second+16`) within `haystack`.
+
+    let cmp_mask = |off: usize| -> u32 {
+        // SAFETY: Caller ensures `off + second + 16 <= haystack.len()`.
         let (a, b) = unsafe {
             (
-                _mm_loadu_si128(haystack.as_ptr().add(at) as *const __m128i),
-                _mm_loadu_si128(haystack.as_ptr().add(at + second) as *const __m128i),
+                _mm_loadu_si128(ptr.add(off) as *const __m128i),
+                _mm_loadu_si128(ptr.add(off + second) as *const __m128i),
             )
         };
-        let both = _mm_and_si128(_mm_cmpeq_epi8(a, first_v), _mm_cmpeq_epi8(b, second_v));
-        let mut mask = _mm_movemask_epi8(both) as u32;
+        let (eq0, eq1) = if ASCII_CASE {
+            (
+                _mm_cmpeq_epi8(_mm_or_si128(a, m0), t0),
+                _mm_cmpeq_epi8(_mm_or_si128(b, m1), t1),
+            )
+        } else {
+            (_mm_cmpeq_epi8(a, t0), _mm_cmpeq_epi8(b, t1))
+        };
+        _mm_movemask_epi8(_mm_and_si128(eq0, eq1)) as u32
+    };
+
+    while at <= end {
+        let mut mask = cmp_mask(at);
         if mask != 0 {
             while mask != 0 {
                 let pos = at + mask.trailing_zeros() as usize;
-                if haystack[pos..pos + n_len] == *needle {
+                if packed_pair_eq::<ASCII_CASE>(&haystack[pos..pos + n_len], needle) {
                     return Some(pos);
                 }
                 misses += 1;
                 mask &= mask - 1;
             }
             if misses > 64 + (at + 16) / 8 {
-                return memmem(&haystack[at + 16..], needle).map(|found| at + 16 + found);
+                return fallback(&haystack[at + 16..], needle).map(|found| at + 16 + found);
             }
         }
         at += 16;
@@ -285,18 +346,10 @@ fn packed_pair_sse2(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let total_starts = end + 16;
     if at < total_starts {
         let skip = at - end;
-        // SAFETY: `end = haystack.len() - last - 16` and `second <= last`; `1 <= skip < 16`.
-        let (a, b) = unsafe {
-            (
-                _mm_loadu_si128(haystack.as_ptr().add(end) as *const __m128i),
-                _mm_loadu_si128(haystack.as_ptr().add(end + second) as *const __m128i),
-            )
-        };
-        let both = _mm_and_si128(_mm_cmpeq_epi8(a, first_v), _mm_cmpeq_epi8(b, second_v));
-        let mut mask = (_mm_movemask_epi8(both) as u32) >> skip;
+        let mut mask = cmp_mask(end) >> skip;
         while mask != 0 {
             let pos = at + mask.trailing_zeros() as usize;
-            if haystack[pos..pos + n_len] == *needle {
+            if packed_pair_eq::<ASCII_CASE>(&haystack[pos..pos + n_len], needle) {
                 return Some(pos);
             }
             mask &= mask - 1;
@@ -445,7 +498,14 @@ mod tests {
                         assert_eq!(find(&hay, needle), naive(&hay, needle, 0), "h={h_len} pos={pos}");
                         #[cfg(target_arch = "x86_64")]
                         assert_eq!(
-                            unsafe { packed_pair_sse2(&hay, needle) },
+                            unsafe {
+                                packed_pair_sse2::<false>(
+                                    &hay,
+                                    needle,
+                                    pair_second_offset(needle),
+                                    memmem,
+                                )
+                            },
                             naive(&hay, needle, 0),
                             "sse2 h={h_len} pos={pos}"
                         );

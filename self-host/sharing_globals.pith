@@ -10,7 +10,7 @@ from checker_guards import COLLECTION_MUTATORS, BYTE_BUFFER_MUTATORS, guarded_se
 from checker_tables import c_get_expr_type, get_definition_of, is_runtime_buffer_type
 from driver import get_resolved_module_file
 from errors import Diagnostic
-from program_graph import build_program_fns, program_has_spawn, reached_spawn_with_graph
+from program_graph import BYTE_BUFFER_MUTATOR_BUILTINS, LIST_MUTATOR_BUILTINS, build_program_fns, program_has_spawn, reached_spawn_with_graph
 from types import get_type_info, get_type_name, is_error_type, is_none_type
 
 # builtin values that synchronize themselves, or hold no shared buffer
@@ -242,9 +242,13 @@ fn collect_writes(idx: Int, defs: Map[Int, Int], written: Map[Int, Bool], replac
                 written.insert(root_decl, true)
     if node.kind == "call" and node.children.len() >= 2 and get_node(node.children[0]).kind == "ident":
         bname := get_node(node.children[0]).value
-        if (bname == "sha256_blocks" or bname == "sha512_blocks" or bname == "bytes_scan_json_structural") and not defs.contains_key(node.children[0]):
-            mut_child := if bname == "bytes_scan_json_structural": 4 else: 1
-            if node.children.len() > mut_child:
+        if not defs.contains_key(node.children[0]):
+            mut mut_child := -1
+            if BYTE_BUFFER_MUTATOR_BUILTINS.contains("," + bname + ","):
+                mut_child = 1
+            elif LIST_MUTATOR_BUILTINS.contains("," + bname + ","):
+                mut_child = if bname == "bytes_scan_json_structural": 4 else: 1
+            if mut_child >= 0 and node.children.len() > mut_child:
                 mut target := node.children[mut_child]
                 if get_node(target).kind == "arg" and get_node(target).children.len() > 0:
                     target = get_node(target).children[0]

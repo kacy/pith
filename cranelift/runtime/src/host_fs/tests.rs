@@ -815,3 +815,306 @@ fn read_dir_files_reads_regular_entries_and_rejects_traversal_symlinks_and_fifos
         crate::collections::list::pith_list_release_handle(names.ptr as i64);
     }
 }
+
+#[test]
+fn open_regular_read_nofollow_accepts_regular_and_rejects_symlinks() {
+    let scratch = Scratch::new("nofollow-regular");
+    std::fs::create_dir(&scratch.0).unwrap();
+    let real_path = scratch.0.join("real.txt");
+    let link_path = scratch.0.join("link.txt");
+    let sub_dir = scratch.0.join("sub");
+    let fifo_path = scratch.0.join("pipe.fifo");
+    std::fs::write(&real_path, b"secret payload").unwrap();
+    std::os::unix::fs::symlink(&real_path, &link_path).unwrap();
+    std::fs::create_dir(&sub_dir).unwrap();
+
+    let real_c = CString::new(real_path.to_str().unwrap()).unwrap();
+    let link_c = CString::new(link_path.to_str().unwrap()).unwrap();
+    let sub_c = CString::new(sub_dir.to_str().unwrap()).unwrap();
+    let fifo_c = CString::new(fifo_path.to_str().unwrap()).unwrap();
+
+    unsafe {
+        assert_eq!(libc::mkfifo(fifo_c.as_ptr(), 0o600), 0);
+
+        // Regular file succeeds and reads cleanly.
+        let fh = unbox_result(pith_file_open_regular_read_nofollow(real_c.as_ptr())).unwrap();
+        assert_eq!(pith_file_handle_size(fh), 14);
+        let bytes = unbox_result(pith_file_pread_bytes(fh, 0, 64)).unwrap();
+        assert_eq!(
+            crate::bytes::with_bytes(bytes, <[u8]>::to_vec),
+            Some(b"secret payload".to_vec())
+        );
+        crate::bytes::pith_bytes_release(bytes);
+        pith_file_close(fh);
+
+        // Standard regular open follows the symlink, while nofollow rejects it atomically.
+        let followed = unbox_result(pith_file_open_regular_read(link_c.as_ptr())).unwrap();
+        pith_file_close(followed);
+        let err = unbox_result(pith_file_open_regular_read_nofollow(link_c.as_ptr())).unwrap_err();
+        assert!(
+            err.starts_with("file_open_regular_read_nofollow failed:"),
+            "unexpected error: {err}"
+        );
+
+        // Directories and FIFOs are also rejected without blocking.
+        assert!(unbox_result(pith_file_open_regular_read_nofollow(sub_c.as_ptr())).is_err());
+        assert!(unbox_result(pith_file_open_regular_read_nofollow(fifo_c.as_ptr())).is_err());
+    }
+}
+
+fn decode_slab_with_hardlinks(raw: &[u8]) -> Vec<(u8, u64, Option<(u64, u64)>, String)> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let kind = raw[pos];
+        let name_len = u16::from_le_bytes([raw[pos + 1], raw[pos + 2]]) as usize;
+        let size = u64::from_le_bytes(raw[pos + 3..pos + 11].try_into().unwrap());
+        let (id, name_off) = if kind == b'H' {
+            let dev = u64::from_le_bytes(raw[pos + 11..pos + 19].try_into().unwrap());
+            let ino = u64::from_le_bytes(raw[pos + 19..pos + 27].try_into().unwrap());
+            (Some((dev, ino)), pos + 27)
+        } else {
+            (None, pos + 11)
+        };
+        let name = std::str::from_utf8(&raw[name_off..name_off + name_len])
+            .unwrap()
+            .to_string();
+        out.push((kind, size, id, name));
+        pos = name_off + name_len;
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn list_dir_slab_with_hardlinks_emits_h_records_and_keeps_unique_f() {
+    use std::os::unix::fs::MetadataExt;
+
+    let scratch = Scratch::new("slab-hardlinks");
+    std::fs::create_dir(&scratch.0).unwrap();
+    std::fs::create_dir(scratch.0.join("sub")).unwrap();
+    let unique = scratch.0.join("unique.txt");
+    let hl_a = scratch.0.join("hl_a.txt");
+    let hl_b = scratch.0.join("hl_b.txt");
+    std::fs::write(&unique, b"unique").unwrap();
+    std::fs::write(&hl_a, b"shared-data").unwrap();
+    std::fs::hard_link(&hl_a, &hl_b).unwrap();
+
+    let hl_meta = std::fs::metadata(&hl_a).unwrap();
+    let expected_id = (hl_meta.dev(), hl_meta.ino());
+    let dir_c = scratch.cstr();
+
+    unsafe {
+        // Flag 9 (LIST_DIR_WITH_SIZE | LIST_DIR_WITH_HARDLINKS):
+        // hardlinked files emit 'H' with (size, dev, ino), unique file stays 'F', dir stays 'D'.
+        let h9 = unbox_result(pith_list_dir_slab(
+            dir_c.as_ptr(),
+            LIST_DIR_WITH_SIZE | LIST_DIR_WITH_HARDLINKS,
+        ))
+        .unwrap();
+        let raw9 = crate::bytes::with_bytes(h9, <[u8]>::to_vec).unwrap();
+        crate::bytes::pith_bytes_release(h9);
+        assert_eq!(
+            decode_slab_with_hardlinks(&raw9),
+            vec![
+                (b'D', 0, None, "sub".to_string()),
+                (b'F', 6, None, "unique.txt".to_string()),
+                (b'H', 11, Some(expected_id), "hl_a.txt".to_string()),
+                (b'H', 11, Some(expected_id), "hl_b.txt".to_string()),
+            ]
+        );
+
+        // Flag 8 alone (without LIST_DIR_WITH_SIZE) emits normal 3-byte records.
+        let h8 = unbox_result(pith_list_dir_slab(dir_c.as_ptr(), LIST_DIR_WITH_HARDLINKS)).unwrap();
+        let raw8 = crate::bytes::with_bytes(h8, <[u8]>::to_vec).unwrap();
+        crate::bytes::pith_bytes_release(h8);
+        assert_eq!(
+            decode_slab(&raw8, false),
+            vec![
+                (b'D', 0, "sub".to_string()),
+                (b'F', 0, "hl_a.txt".to_string()),
+                (b'F', 0, "hl_b.txt".to_string()),
+                (b'F', 0, "unique.txt".to_string()),
+            ]
+        );
+    }
+}
+
+fn decode_usage_dedup_slab(raw: &[u8]) -> (i64, Vec<(u64, u64, u64)>) {
+    assert!(raw.len() >= 8 && (raw.len() - 8) % 24 == 0);
+    let unique_total = i64::from_le_bytes(raw[0..8].try_into().unwrap());
+    let mut hardlinks = Vec::new();
+    let mut pos = 8usize;
+    while pos < raw.len() {
+        let dev = u64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap());
+        let ino = u64::from_le_bytes(raw[pos + 8..pos + 16].try_into().unwrap());
+        let size = u64::from_le_bytes(raw[pos + 16..pos + 24].try_into().unwrap());
+        hardlinks.push((dev, ino, size));
+        pos += 24;
+    }
+    hardlinks.sort();
+    (unique_total, hardlinks)
+}
+
+#[test]
+fn tree_usage_dedup_separates_unique_and_hardlinks_including_symlinks() {
+    use std::os::unix::fs::MetadataExt;
+
+    let scratch = Scratch::new("tree-usage-dedup");
+    std::fs::create_dir_all(scratch.0.join("sub")).unwrap();
+    let unique = scratch.0.join("unique.bin");
+    let hl1 = scratch.0.join("hl1.bin");
+    let hl2 = scratch.0.join("sub/hl2.bin");
+    std::fs::write(&unique, b"12345").unwrap(); // 5 bytes
+    std::fs::write(&hl1, b"abcdefghij").unwrap(); // 10 bytes
+    std::fs::hard_link(&hl1, &hl2).unwrap();
+
+    let hl_meta = std::fs::metadata(&hl1).unwrap();
+    let hl_rec = (hl_meta.dev(), hl_meta.ino(), 10u64);
+
+    let sym1 = scratch.0.join("sym1");
+    let sym2 = scratch.0.join("sub/sym2");
+    std::os::unix::fs::symlink("unique.bin", &sym1).unwrap();
+    let sym1_c = CString::new(sym1.to_str().unwrap()).unwrap();
+    let sym2_c = CString::new(sym2.to_str().unwrap()).unwrap();
+    // Create a hardlink to the symlink itself (POSIX `linkat` with flags=0 does not follow).
+    let sym_hl_rc = unsafe {
+        libc::linkat(
+            libc::AT_FDCWD,
+            sym1_c.as_ptr(),
+            libc::AT_FDCWD,
+            sym2_c.as_ptr(),
+            0,
+        )
+    };
+    let sym_meta = std::fs::symlink_metadata(&sym1).unwrap();
+    let sym_size = sym_meta.len();
+    let sym_hardlinked = sym_hl_rc == 0 && sym_meta.nlink() > 1;
+
+    let root_c = scratch.cstr();
+    unsafe {
+        let handle = unbox_result(pith_fs_tree_usage_dedup(root_c.as_ptr(), 128)).unwrap();
+        let raw = crate::bytes::with_bytes(handle, <[u8]>::to_vec).unwrap();
+        crate::bytes::pith_bytes_release(handle);
+        let (unique_total, hardlinks) = decode_usage_dedup_slab(&raw);
+
+        let full_usage = unbox_result(pith_fs_tree_usage(root_c.as_ptr(), 128)).unwrap();
+        if sym_hardlinked {
+            let mut expected_hl = vec![hl_rec, (sym_meta.dev(), sym_meta.ino(), sym_size)];
+            expected_hl.sort();
+            assert_eq!(unique_total, 5);
+            assert_eq!(hardlinks, expected_hl);
+            assert_eq!(full_usage, 5 + 10 + sym_size as i64);
+        } else {
+            assert_eq!(unique_total, 5 + sym_size as i64);
+            assert_eq!(hardlinks, vec![hl_rec]);
+            assert_eq!(full_usage, 5 + 10 + sym_size as i64);
+        }
+
+        // Missing root returns Err.
+        let missing = CString::new(format!("{}/missing", scratch.0.display())).unwrap();
+        assert!(unbox_result(pith_fs_tree_usage_dedup(missing.as_ptr(), 128)).is_err());
+    }
+}
+
+#[test]
+fn finish_pooled_read_shrinks_oversized_buffer_and_bounds_pool_reuse() {
+    // 8 KiB payload inside a 128 KiB buffer (`len > 4096` and `len <= cap / 4`)
+    // must be copied into a tight `PithBytes` and the oversized Vec recycled.
+    let mut oversized = Vec::with_capacity(128 * 1024);
+    oversized.resize(8 * 1024, b'A');
+    let handle = finish_pooled_read(BufReadOutcome {
+        buf: oversized,
+        res: Ok(8 * 1024),
+    })
+    .unwrap();
+    unsafe {
+        let (len, cap) =
+            crate::bytes::with_bytes_obj(handle, |b| (b.data.len(), b.data.capacity())).unwrap();
+        assert_eq!(len, 8 * 1024);
+        assert!(cap < 32 * 1024, "expected tight copy, got capacity {cap}");
+        assert_eq!(
+            crate::bytes::with_bytes(handle, <[u8]>::to_vec),
+            Some(vec![b'A'; 8 * 1024])
+        );
+        crate::bytes::pith_bytes_release(handle);
+    }
+
+    // Well-utilized buffer (64 KiB inside 128 KiB: `len > cap / 4`) is moved directly.
+    let mut dense = Vec::with_capacity(128 * 1024);
+    dense.resize(64 * 1024, b'B');
+    let dense_handle = finish_pooled_read(BufReadOutcome {
+        buf: dense,
+        res: Ok(64 * 1024),
+    })
+    .unwrap();
+    unsafe {
+        let (len, cap) =
+            crate::bytes::with_bytes_obj(dense_handle, |b| (b.data.len(), b.data.capacity()))
+                .unwrap();
+        assert_eq!(len, 64 * 1024);
+        assert_eq!(cap, 128 * 1024);
+        crate::bytes::pith_bytes_release(dense_handle);
+    }
+
+    // `io_buf_pool_take(64 KiB)` must not hand out a 2 MiB buffer (> 4x `min_cap`).
+    for _ in 0..8 {
+        if crate::runtime_core::pool::io_buf_pool_take(64 * 1024).capacity() == 0 {
+            break;
+        }
+    }
+    crate::runtime_core::pool::io_buf_pool_return(Vec::with_capacity(2 * 1024 * 1024));
+    let taken_small = crate::runtime_core::pool::io_buf_pool_take(64 * 1024);
+    assert_eq!(taken_small.capacity(), 0);
+}
+
+#[test]
+fn pread_on_zero_size_and_growing_files_does_not_clamp_to_zero() {
+    let scratch = Scratch::new("pread-zero-size");
+    std::fs::create_dir(&scratch.0).unwrap();
+    let growing = scratch.0.join("growing.txt");
+    std::fs::write(&growing, b"").unwrap();
+    let growing_c = CString::new(growing.to_str().unwrap()).unwrap();
+
+    unsafe {
+        let fh = unbox_result(pith_file_open_regular_read(growing_c.as_ptr())).unwrap();
+        assert_eq!(pith_file_handle_size(fh), 0);
+
+        // Genuine empty file returns empty Bytes without allocating a huge buffer.
+        let empty = unbox_result(pith_file_pread_bytes(fh, 0, 1024 * 1024)).unwrap();
+        assert_eq!(crate::bytes::with_bytes(empty, <[u8]>::to_vec), Some(Vec::new()));
+        crate::bytes::pith_bytes_release(empty);
+
+        // Once bytes are written after open, pread still reads them even though
+        // the cached `regular_size` at open time was 0.
+        std::fs::write(&growing, b"grown after open!").unwrap();
+        let data = unbox_result(pith_file_pread_bytes(fh, 0, 1024 * 1024)).unwrap();
+        assert_eq!(
+            crate::bytes::with_bytes(data, <[u8]>::to_vec),
+            Some(b"grown after open!".to_vec())
+        );
+        crate::bytes::pith_bytes_release(data);
+
+        let buf = crate::bytes::pith_byte_buffer_new();
+        let n = unbox_result(pith_file_pread_into(buf, fh, 6, 1024 * 1024)).unwrap();
+        assert_eq!(n, 11);
+        assert_eq!(
+            crate::bytes::with_byte_buffer_slice(buf, <[u8]>::to_vec),
+            Some(b"after open!".to_vec())
+        );
+        crate::bytes::pith_byte_buffer_free(buf);
+        pith_file_close(fh);
+
+        // On Linux, `/proc/self/stat` reports `st_size == 0` but yields content via `pread`.
+        #[cfg(target_os = "linux")]
+        if std::path::Path::new("/proc/self/stat").exists() {
+            let proc_fh = unbox_result(pith_file_open_regular_read(c"/proc/self/stat".as_ptr())).unwrap();
+            assert_eq!(pith_file_handle_size(proc_fh), 0);
+            let proc_bytes = unbox_result(pith_file_pread_bytes(proc_fh, 0, 64 * 1024)).unwrap();
+            let proc_len = crate::bytes::with_bytes(proc_bytes, <[u8]>::len).unwrap();
+            assert!(proc_len > 0, "expected non-empty read from /proc/self/stat");
+            crate::bytes::pith_bytes_release(proc_bytes);
+            pith_file_close(proc_fh);
+        }
+    }
+}

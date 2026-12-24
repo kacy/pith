@@ -18,6 +18,12 @@ pub BUILTIN_RECEIVER_KINDS := ",channel,list,map,optional,primitive,result,set,t
 # the methods that store an argument into the collection they are called on
 pub STORING_METHODS := ",push,insert,set,push_front,append,extend,put,add,get_or_insert,"
 
+# the runtime builtins that mutate a ByteBuffer handle passed as argument 0
+pub BYTE_BUFFER_MUTATOR_BUILTINS := ",byte_buffer_write,byte_buffer_clear,byte_buffer_take_bytes,byte_buffer_write_byte,byte_buffer_write_string_utf8,byte_buffer_copy_within,byte_buffer_write_range,byte_buffer_write_word,byte_buffer_write_json_text,byte_buffer_set,byte_buffer_free,file_pread_into,"
+
+# the runtime builtins that mutate a List argument in place
+pub LIST_MUTATOR_BUILTINS := ",sha256_blocks,sha512_blocks,bytes_scan_json_structural,"
+
 # the declaration kinds a name can resolve to that hold no value of their own
 pub NAMED_DECLS := ",fn_decl,struct_decl,enum_decl,interface_decl,test_decl,"
 
@@ -318,17 +324,28 @@ fn resolve_function_name(idx: Int, module: Int, fns: ProgramFns, out: List[Int])
             push_free_fn(fns.from_names[key], node.value, fns, out)
     elif node.kind == "field_access" and node.children.len() > 0:
         if not push_module_call(module, node.children[0], node.value, fns, out):
-            # a method taken as a value
-            tid := c_get_expr_type(idx)
-            if not is_error_type(tid) and get_type_info(tid).kind == "function":
+            # a method taken as a value (including inside generic bodies)
+            mut is_fn_val := false
+            for tid in node_typings(idx):
+                if not is_error_type(tid) and get_type_info(tid).kind == "function":
+                    is_fn_val = true
+            if is_fn_val:
                 push_method(node.children[0], node.value, fns, out)
 
 ## the named functions a subtree in `module` takes as values rather than calls
 ## by name: a plain name, an imported module's member, or a method of a typed
 ## receiver. each one maps to the types the check gave it where it was taken.
 pub fn collect_function_values(idx: Int, module: Int, fns: ProgramFns, out: Map[Int, List[Int]]):
+    collect_function_values_walk(idx, module, fns, out, true)
+
+## collect named functions taken as values inside a single function declaration
+## (e.g. one recovered by the sharing backstop after std pruning).
+pub fn collect_fn_function_values(idx: Int, module: Int, fns: ProgramFns, out: Map[Int, List[Int]]):
+    collect_function_values_walk(idx, module, fns, out, false)
+
+fn collect_function_values_walk(idx: Int, module: Int, fns: ProgramFns, out: Map[Int, List[Int]], skip_pruned: Bool):
     node := get_node(idx)
-    if node.kind == "fn_decl" and fns.pruned and fns.module_of.contains_key(idx) and not fns.live.contains_key(idx):
+    if skip_pruned and node.kind == "fn_decl" and fns.pruned and fns.module_of.contains_key(idx) and not fns.live.contains_key(idx):
         return
     mut decls: List[Int] := []
     if node.kind == "ident":
@@ -336,24 +353,30 @@ pub fn collect_function_values(idx: Int, module: Int, fns: ProgramFns, out: Map[
             decls.push(fns.defs[idx])
     elif node.kind == "field_access" and node.children.len() > 0:
         if not push_module_call(module, node.children[0], node.value, fns, decls):
-            rtid := c_get_expr_type(node.children[0])
-            if not is_error_type(rtid) and has_method_declaration(method_tid_key(rtid, node.value)):
-                decls.push(get_method_declaration_index(method_tid_key(rtid, node.value)))
+            for rtid in node_typings(node.children[0]):
+                if not is_error_type(rtid):
+                    mut mkey := method_tid_key(rtid, node.value)
+                    if not has_method_declaration(mkey) and get_type_name(rtid).contains("["):
+                        mkey = strip_generic_params(get_type_name(rtid)) + "." + node.value
+                    if has_method_declaration(mkey):
+                        mdecl := get_method_declaration_index(mkey)
+                        if not decls.contains(mdecl):
+                            decls.push(mdecl)
+    tids := node_typings(idx)
     for d in decls:
-        tid := c_get_expr_type(idx)
-        if is_error_type(tid):
-            out.get_or_insert(d, [])
-        else:
-            out.get_or_insert(d, []).push(tid)
+        sites := out.get_or_insert(d, [])
+        for t in tids:
+            if not is_error_type(t) and not sites.contains(t):
+                sites.push(t)
     for child, i in node.children:
         ck := get_node(child).kind
         if i == 0 and node.kind == "call" and (ck == "ident" or ck == "field_access"):
             # the callee of a direct call is not taken as a value, but the
             # receiver of `x.f(...)` may hold one
             for inner in get_node(child).children:
-                collect_function_values(inner, module, fns, out)
+                collect_function_values_walk(inner, module, fns, out, skip_pruned)
             continue
-        collect_function_values(child, module, fns, out)
+        collect_function_values_walk(child, module, fns, out, skip_pruned)
 
 fn push_free_fn(module: Int, name: String, fns: ProgramFns, out: List[Int]):
     key := "{module}\t{name}"
@@ -794,10 +817,17 @@ fn reachable_from_seeds(roots: List[Int], fns: ProgramFns, emit_tests: Bool, see
             if mod_i == 0 or not is_std_module(r):
                 user_module.insert(mod_i, true)
                 # an imported module's tests are in no call graph, but the
-                # closure pass has always judged them
+                # closure pass has always judged them; traverse their edges so
+                # transitive std callees stay live too
                 for child in get_node(r).children:
                     if get_node(child).kind == "test_decl":
                         reachable.insert(child, true)
+                        mut targets: List[Int] := []
+                        collect_reachable_edges(child, mod_i, fns, iface_decl_methods, iface_impls_by_type, type_decls_by_name, type_decl_modules, reached_types, visited_tids, targets)
+                        for t in targets:
+                            if not reachable.contains_key(t):
+                                reachable.insert(t, true)
+                                worklist.push(t)
         for f_idx, k in fns.nodes:
             if user_module.contains_key(fns.modules[k]) and not reachable.contains_key(f_idx):
                 reachable.insert(f_idx, true)

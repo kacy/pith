@@ -21,10 +21,11 @@ fn dr_is_test_header(src: String, start: Int, end: Int) -> Bool:
 fn dr_update_bracket_depth(src: String, start: Int, end: Int, depth_in: Int) -> Int:
     mut depth := depth_in
     mut in_str := false
+    mut interp_depths: List[Int] := []
     mut i := start
     while i < end:
         if in_str:
-            hit := pith_cstring_index_of_any_from(src, "\\\"\n", i)
+            hit := pith_cstring_index_of_any_from(src, "\\\"\{\n", i)
             if hit < 0 or hit >= end:
                 break
             b := ord(src[hit])
@@ -33,7 +34,42 @@ fn dr_update_bracket_depth(src: String, start: Int, end: Int, depth_in: Int) -> 
                 continue
             if b == 34:
                 in_str = false
-            i = hit + 1
+                i = hit + 1
+            elif b == 123:
+                if hit + 1 < end and ord(src[hit + 1]) == 123:
+                    i = hit + 2
+                    continue
+                interp_depths.push(1)
+                in_str = false
+                i = hit + 1
+            else:
+                break
+        elif interp_depths.len() > 0:
+            hit := pith_cstring_index_of_any_from(src, "\\\"\{\}\n", i)
+            if hit < 0 or hit >= end:
+                break
+            b := ord(src[hit])
+            if b == 92:
+                i = hit + 2
+                continue
+            if b == 34:
+                in_str = true
+                i = hit + 1
+            elif b == 123:
+                top := interp_depths.len() - 1
+                interp_depths[top] = interp_depths[top] + 1
+                i = hit + 1
+            elif b == 125:
+                top := interp_depths.len() - 1
+                next_d := interp_depths[top] - 1
+                if next_d == 0:
+                    interp_depths.pop()
+                    in_str = true
+                else:
+                    interp_depths[top] = next_d
+                i = hit + 1
+            else:
+                break
         else:
             hit := pith_cstring_index_of_any_from(src, "\"#()[]\n", i)
             if hit < 0 or hit >= end:

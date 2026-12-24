@@ -198,3 +198,77 @@ test "pjq flat string validator rejects control bytes and preserves UTF-8":
     res_u := query(u, ["-r", ".msg"])!
     assert_eq(res_u.error, "")
     assert_eq(res_u.output.to_string_utf8()!, "0123456789abcdef_héllo_wörld_日本語_tail\n")
+
+test "pjq matches, sums, and projects non-ASCII JSON keys across fast paths":
+    ndjson := [
+        "{{\"名前\":1,\"café\":10}}",
+        "{{\"名前\":2,\"café\":25}}",
+        "{{\"名前\":1,\"café\":5}}",
+    ].join("\n") + "\n"
+
+    res_sel := query(ndjson, ["select(.名前 == 1)"])!
+    assert_eq(res_sel.error, "")
+    assert_eq(res_sel.matched, 2)
+    assert_eq(res_sel.output.to_string_utf8()!, "{{\"名前\":1,\"café\":10}}\n{{\"名前\":1,\"café\":5}}\n")
+
+    res_sum := query(ndjson, ["--sum", "名前", "."])!
+    assert_eq(res_sum.error, "")
+    assert_eq(res_sum.sum_value, 4)
+    assert_eq(res_sum.output.to_string_utf8()!, "4\n")
+
+    res_proj := query(ndjson, ["{{名前}}"])!
+    assert_eq(res_proj.error, "")
+    assert_eq(res_proj.matched, 3)
+    assert_eq(res_proj.output.to_string_utf8()!, "{{\"名前\":1}}\n{{\"名前\":2}}\n{{\"名前\":1}}\n")
+
+    res_combo := query(ndjson, ["select(.名前 == 1) | {{名前, café}}"])!
+    assert_eq(res_combo.error, "")
+    assert_eq(res_combo.matched, 2)
+    assert_eq(res_combo.output.to_string_utf8()!, "{{\"名前\":1,\"café\":10}}\n{{\"名前\":1,\"café\":5}}\n")
+
+    # Exercise the scalar flat-object path (triggered when another line in the chunk has a backslash).
+    scalar_ndjson := "{{\"名前\":1,\"café\":7}}\n{{\"note\":\"a\\nb\",\"名前\":0}}\n"
+    res_scalar := query(scalar_ndjson, ["--sum", "名前", "select(.名前 == 1)"])!
+    assert_eq(res_scalar.error, "")
+    assert_eq(res_scalar.matched, 1)
+    assert_eq(res_scalar.sum_value, 1)
+
+    # Exercise the .[] top-level JSON array fast path with non-ASCII keys.
+    arr := "[{{\"名前\":1,\"café\":3}},{{\"名前\":2,\"café\":4}}]\n"
+    res_arr := query(arr, [".[] | select(.名前 == 1) | {{名前}}"])!
+    assert_eq(res_arr.error, "")
+    assert_eq(res_arr.matched, 1)
+    assert_eq(res_arr.output.to_string_utf8()!, "{{\"名前\":1}}\n")
+
+test "pjq handles i64::MIN (-9223372036854775808) in select predicates and --sum":
+    min_only := "{{\"v\":-9223372036854775808}}\n"
+    res_one := query(min_only, ["--sum", "v", "."])!
+    assert_eq(res_one.error, "")
+    assert_eq(res_one.output.to_string_utf8()!, "-9223372036854775808\n")
+
+    min_plus := "{{\"v\":-9223372036854775808}}\n{{\"v\":8}}\n"
+    res_plus := query(min_plus, ["--sum", "v", "."])!
+    assert_eq(res_plus.error, "")
+    assert_eq(res_plus.output.to_string_utf8()!, "-9223372036854775800\n")
+
+    min_ovf := "{{\"v\":-9223372036854775808}}\n{{\"v\":-1}}\n"
+    res_ovf := query(min_ovf, ["--sum", "v", "."])!
+    assert(res_ovf.error.contains("does not fit in 64 bits"))
+
+    rows := "{{\"v\":-9223372036854775808}}\n{{\"v\":-9223372036854775807}}\n{{\"v\":0}}\n"
+    res_eq := query(rows, ["select(.v == -9223372036854775808)"])!
+    assert_eq(res_eq.error, "")
+    assert_eq(res_eq.matched, 1)
+    assert_eq(res_eq.output.to_string_utf8()!, "{{\"v\":-9223372036854775808}}\n")
+
+    res_lt := query(rows, ["select(.v < -9223372036854775807) | .v"])!
+    assert_eq(res_lt.error, "")
+    assert_eq(res_lt.matched, 1)
+    assert_eq(res_lt.output.to_string_utf8()!, "-9223372036854775808\n")
+
+    # Also test i64::MIN through the scalar flat-object path.
+    scalar_min := "{{\"v\":-9223372036854775808}}\n{{\"note\":\"x\\ny\",\"v\":0}}\n"
+    res_smin := query(scalar_min, ["select(.v == -9223372036854775808) | .v"])!
+    assert_eq(res_smin.error, "")
+    assert_eq(res_smin.matched, 1)
+    assert_eq(res_smin.output.to_string_utf8()!, "-9223372036854775808\n")

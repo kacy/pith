@@ -67,3 +67,62 @@ test "pdu reports a total that does not fit in 64 bits":
     # one of them alone is fine
     one := pdu.run_du(pdu.parse_args(["pdu", "-s", path.join(root, "a/b")])!)!
     assert_eq(one.total_bytes, size)
+
+test "pdu deduplicates hardlinks accurately across workers, -d 1, and multiple roots":
+    root := fs.make_temp_dir("pith-pdu-hardlinks-")!
+    defer fs.remove_tree(root)
+
+    sub1 := path.join(root, "sub1")
+    sub2 := path.join(root, "sub2")
+    deep1 := path.join(sub1, "deep")
+    deep2 := path.join(sub2, "deep")
+    fs.make_dirs(deep1)
+    fs.make_dirs(deep2)
+
+    orig := path.join(sub1, "orig.bin")
+    fs.write(orig, "a".repeat(1000))!
+    fs.write(path.join(sub2, "unique.bin"), "b".repeat(250))!
+    fs.write(path.join(root, "top_unique.bin"), "c".repeat(50))!
+
+    for link_path in [
+        path.join(sub2, "link_sib.bin"),
+        path.join(deep1, "link_deep1.bin"),
+        path.join(deep2, "link_deep2.bin"),
+        path.join(root, "top_link.bin"),
+    ]:
+        mk := process.command("ln").args([orig, link_path]).output()!
+        assert_eq(mk.status, 0)
+
+    # Exact deduplicated apparent total: 1000 + 250 + 50 = 1300 bytes.
+    for argv in [
+        ["pdu", "-sb", "-w", "1", root],
+        ["pdu", "-sb", "-w", "4", root],
+        ["pdu", "-d", "1", "-w", "1", root],
+        ["pdu", "-d", "1", "-w", "4", root],
+        ["pdu", "-w", "1", root],
+        ["pdu", "-w", "4", root],
+    ]:
+        res := pdu.run_du(pdu.parse_args(argv)!)!
+        assert_eq(res.total_bytes, 1300)
+
+    # Multi-root invocation also deduplicates hardlinks shared across roots: 1000 + 250 = 1250.
+    for w in ["1", "4"]:
+        res_multi := pdu.run_du(pdu.parse_args(["pdu", "-sb", "-w", w, sub1, sub2])!)!
+        assert_eq(res_multi.total_bytes, 1250)
+
+test "pdu reports unreadable root directory errors":
+    root := fs.make_temp_dir("pith-pdu-eacces-")!
+    defer fs.remove_tree(root)
+    locked := path.join(root, "locked")
+    fs.make_dirs(locked)
+    ch0 := process.command("chmod").args(["000", locked]).output()!
+    assert_eq(ch0.status, 0)
+    is_locked := fs.dir_slab(locked, 0).is_err
+    res_s1 := pdu.run_du(pdu.parse_args(["pdu", "-sb", "-w", "1", locked])!)
+    res_s4 := pdu.run_du(pdu.parse_args(["pdu", "-sb", "-w", "4", locked])!)
+    res_d1 := pdu.run_du(pdu.parse_args(["pdu", "-d", "1", "-w", "4", locked])!)
+    _ch7 := process.command("chmod").args(["700", locked]).output()!
+    if is_locked:
+        assert(res_s1.is_err)
+        assert(res_s4.is_err)
+        assert(res_d1.is_err)

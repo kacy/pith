@@ -18,6 +18,7 @@ use crate::strings::substring::{find_from as find_exact_from, pair_second_offset
 ///   `(x | 0x20) == (b | 0x20)` matches ONLY `b.to_ascii_lowercase()` and
 ///   `b.to_ascii_uppercase()` with zero false positives.
 /// - Otherwise returns `(0x00, b)` so `(x | 0x00) == b` is exact equality.
+#[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_endian = "little")))]
 #[inline(always)]
 fn fold_params(b: u8, ascii_case: bool) -> (u8, u8) {
     if ascii_case && b.is_ascii_alphabetic() {
@@ -80,12 +81,28 @@ pub(crate) fn find_ascii_case_from(hay: &[u8], needle: &[u8], start: usize) -> O
         if rest.len() >= 32 + second && std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 availability was just verified on this CPU,
             // `needle.len() >= 2`, and `rest.len() >= 32 + second`.
-            return unsafe { packed_pair_case_avx2(rest, needle, second) }.map(|rel| start + rel);
+            return unsafe {
+                crate::strings::substring::packed_pair_avx2::<true>(
+                    rest,
+                    needle,
+                    second,
+                    find_ascii_case_scalar,
+                )
+            }
+            .map(|rel| start + rel);
         }
         if rest.len() >= 16 + second {
             // SAFETY: SSE2 is part of the x86_64 baseline, `needle.len() >= 2`,
             // and `rest.len() >= 16 + second`.
-            return unsafe { packed_pair_case_sse2(rest, needle, second) }.map(|rel| start + rel);
+            return unsafe {
+                crate::strings::substring::packed_pair_sse2::<true>(
+                    rest,
+                    needle,
+                    second,
+                    find_ascii_case_scalar,
+                )
+            }
+            .map(|rel| start + rel);
         }
     }
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
@@ -124,172 +141,6 @@ fn find_ascii_case_scalar(hay: &[u8], needle: &[u8]) -> Option<usize> {
                 return Some(cand);
             }
             pos = cand + 1;
-        }
-    }
-    None
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-fn packed_pair_case_avx2(hay: &[u8], needle: &[u8], second: usize) -> Option<usize> {
-    use std::arch::x86_64::{
-        __m256i, _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8,
-        _mm256_or_si256, _mm256_set1_epi8,
-    };
-    let nlen = needle.len();
-    let last = nlen - 1;
-    let Some(end) = (hay.len() - last).checked_sub(32) else {
-        return if hay.len() >= 16 + second {
-            packed_pair_case_sse2(hay, needle, second)
-        } else {
-            find_ascii_case_scalar(hay, needle)
-        };
-    };
-    let (m0_b, t0_b) = fold_params(needle[0], true);
-    let (m1_b, t1_b) = fold_params(needle[second], true);
-    let m0 = _mm256_set1_epi8(m0_b as i8);
-    let t0 = _mm256_set1_epi8(t0_b as i8);
-    let m1 = _mm256_set1_epi8(m1_b as i8);
-    let t1 = _mm256_set1_epi8(t1_b as i8);
-    let ptr = hay.as_ptr();
-    let mut misses = 0usize;
-    let mut at = 0usize;
-
-    let cmp_block = |off: usize| -> __m256i {
-        // SAFETY: Caller ensures `off + second + 32 <= hay.len()`.
-        let (a, b) = unsafe {
-            (
-                _mm256_loadu_si256(ptr.add(off) as *const __m256i),
-                _mm256_loadu_si256(ptr.add(off + second) as *const __m256i),
-            )
-        };
-        let eq0 = _mm256_cmpeq_epi8(_mm256_or_si256(a, m0), t0);
-        let eq1 = _mm256_cmpeq_epi8(_mm256_or_si256(b, m1), t1);
-        _mm256_and_si256(eq0, eq1)
-    };
-
-    while at + 32 <= end {
-        let c0 = cmp_block(at);
-        let c1 = cmp_block(at + 32);
-        if _mm256_movemask_epi8(_mm256_or_si256(c0, c1)) != 0 {
-            let mut mask0 = _mm256_movemask_epi8(c0) as u32;
-            while mask0 != 0 {
-                let pos = at + mask0.trailing_zeros() as usize;
-                if hay[pos..pos + nlen].eq_ignore_ascii_case(needle) {
-                    return Some(pos);
-                }
-                misses += 1;
-                mask0 &= mask0 - 1;
-            }
-            let mut mask1 = _mm256_movemask_epi8(c1) as u32;
-            while mask1 != 0 {
-                let pos = at + 32 + mask1.trailing_zeros() as usize;
-                if hay[pos..pos + nlen].eq_ignore_ascii_case(needle) {
-                    return Some(pos);
-                }
-                misses += 1;
-                mask1 &= mask1 - 1;
-            }
-            if misses > 64 + (at + 64) / 8 {
-                return find_ascii_case_scalar(&hay[at + 64..], needle).map(|f| at + 64 + f);
-            }
-        }
-        at += 64;
-    }
-    while at <= end {
-        let mut mask = _mm256_movemask_epi8(cmp_block(at)) as u32;
-        if mask != 0 {
-            while mask != 0 {
-                let pos = at + mask.trailing_zeros() as usize;
-                if hay[pos..pos + nlen].eq_ignore_ascii_case(needle) {
-                    return Some(pos);
-                }
-                misses += 1;
-                mask &= mask - 1;
-            }
-            if misses > 64 + (at + 32) / 8 {
-                return find_ascii_case_scalar(&hay[at + 32..], needle).map(|f| at + 32 + f);
-            }
-        }
-        at += 32;
-    }
-    let total_starts = end + 32;
-    if at < total_starts {
-        let skip = at - end;
-        let mut mask = (_mm256_movemask_epi8(cmp_block(end)) as u32) >> skip;
-        while mask != 0 {
-            let pos = at + mask.trailing_zeros() as usize;
-            if hay[pos..pos + nlen].eq_ignore_ascii_case(needle) {
-                return Some(pos);
-            }
-            mask &= mask - 1;
-        }
-    }
-    None
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "sse2")]
-fn packed_pair_case_sse2(hay: &[u8], needle: &[u8], second: usize) -> Option<usize> {
-    use std::arch::x86_64::{
-        __m128i, _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128,
-        _mm_set1_epi8,
-    };
-    let nlen = needle.len();
-    let last = nlen - 1;
-    let Some(end) = (hay.len() - last).checked_sub(16) else {
-        return find_ascii_case_scalar(hay, needle);
-    };
-    let (m0_b, t0_b) = fold_params(needle[0], true);
-    let (m1_b, t1_b) = fold_params(needle[second], true);
-    let m0 = _mm_set1_epi8(m0_b as i8);
-    let t0 = _mm_set1_epi8(t0_b as i8);
-    let m1 = _mm_set1_epi8(m1_b as i8);
-    let t1 = _mm_set1_epi8(t1_b as i8);
-    let ptr = hay.as_ptr();
-    let mut misses = 0usize;
-    let mut at = 0usize;
-
-    let cmp_mask = |off: usize| -> u32 {
-        // SAFETY: Caller ensures `off + second + 16 <= hay.len()`.
-        let (a, b) = unsafe {
-            (
-                _mm_loadu_si128(ptr.add(off) as *const __m128i),
-                _mm_loadu_si128(ptr.add(off + second) as *const __m128i),
-            )
-        };
-        let eq0 = _mm_cmpeq_epi8(_mm_or_si128(a, m0), t0);
-        let eq1 = _mm_cmpeq_epi8(_mm_or_si128(b, m1), t1);
-        _mm_movemask_epi8(_mm_and_si128(eq0, eq1)) as u32
-    };
-
-    while at <= end {
-        let mut mask = cmp_mask(at);
-        if mask != 0 {
-            while mask != 0 {
-                let pos = at + mask.trailing_zeros() as usize;
-                if hay[pos..pos + nlen].eq_ignore_ascii_case(needle) {
-                    return Some(pos);
-                }
-                misses += 1;
-                mask &= mask - 1;
-            }
-            if misses > 64 + (at + 16) / 8 {
-                return find_ascii_case_scalar(&hay[at + 16..], needle).map(|f| at + 16 + f);
-            }
-        }
-        at += 16;
-    }
-    let total_starts = end + 16;
-    if at < total_starts {
-        let skip = at - end;
-        let mut mask = cmp_mask(end) >> skip;
-        while mask != 0 {
-            let pos = at + mask.trailing_zeros() as usize;
-            if hay[pos..pos + nlen].eq_ignore_ascii_case(needle) {
-                return Some(pos);
-            }
-            mask &= mask - 1;
         }
     }
     None
@@ -895,21 +746,23 @@ pub(crate) fn find_multi_bytes(
             if use_two_byte {
                 if rest.len() >= 33 && std::arch::is_x86_feature_detected!("avx2") {
                     // SAFETY: AVX2 verified, `active.len() in 3..=8`, all needles `len >= 2`, `rest.len() >= 33`.
-                    return unsafe { teddy2_avx2(rest, active, ascii_case) }.map(|rel| start + rel);
+                    return unsafe { teddy_avx2::<true>(rest, active, ascii_case) }
+                        .map(|rel| start + rel);
                 }
                 if rest.len() >= 17 && std::arch::is_x86_feature_detected!("ssse3") {
                     // SAFETY: SSSE3 verified, `active.len() in 3..=8`, all needles `len >= 2`, `rest.len() >= 17`.
-                    return unsafe { teddy2_ssse3(rest, active, ascii_case) }
+                    return unsafe { teddy_ssse3::<true>(rest, active, ascii_case) }
                         .map(|rel| start + rel);
                 }
             } else {
                 if rest.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
                     // SAFETY: AVX2 verified, `active.len() in 3..=8`, `rest.len() >= 32`.
-                    return unsafe { teddy1_avx2(rest, active, ascii_case) }.map(|rel| start + rel);
+                    return unsafe { teddy_avx2::<false>(rest, active, ascii_case) }
+                        .map(|rel| start + rel);
                 }
                 if rest.len() >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
                     // SAFETY: SSSE3 verified, `active.len() in 3..=8`, `rest.len() >= 16`.
-                    return unsafe { teddy1_ssse3(rest, active, ascii_case) }
+                    return unsafe { teddy_ssse3::<false>(rest, active, ascii_case) }
                         .map(|rel| start + rel);
                 }
             }
@@ -920,12 +773,14 @@ pub(crate) fn find_multi_bytes(
                 if rest.len() >= 17 {
                     // SAFETY: NEON is mandatory on all aarch64 targets, `active.len() in 3..=8`,
                     // all needles `len >= 2`, `rest.len() >= 17`.
-                    return unsafe { teddy2_neon(rest, active, ascii_case) }.map(|rel| start + rel);
+                    return unsafe { teddy_neon::<true>(rest, active, ascii_case) }
+                        .map(|rel| start + rel);
                 }
             } else if rest.len() >= 16 {
                 // SAFETY: NEON is mandatory on all aarch64 targets, `active.len() in 3..=8`,
                 // `rest.len() >= 16`.
-                return unsafe { teddy1_neon(rest, active, ascii_case) }.map(|rel| start + rel);
+                return unsafe { teddy_neon::<false>(rest, active, ascii_case) }
+                    .map(|rel| start + rel);
             }
         }
     }
@@ -952,18 +807,7 @@ fn add_teddy_byte(lo: &mut [u8; 16], hi: &mut [u8; 16], b: u8, bit: u8, ascii_ca
 
 #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_endian = "little")))]
 #[inline(always)]
-fn build_teddy1_luts(needles: &[&[u8]], ascii_case: bool) -> ([u8; 16], [u8; 16]) {
-    let mut lo0 = [0u8; 16];
-    let mut hi0 = [0u8; 16];
-    for (i, n) in needles.iter().take(8).enumerate() {
-        add_teddy_byte(&mut lo0, &mut hi0, n[0], 1u8 << i, ascii_case);
-    }
-    (lo0, hi0)
-}
-
-#[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_endian = "little")))]
-#[inline(always)]
-fn build_teddy2_luts(
+fn build_teddy_luts<const TWO_BYTE: bool>(
     needles: &[&[u8]],
     ascii_case: bool,
 ) -> ([u8; 16], [u8; 16], [u8; 16], [u8; 16]) {
@@ -974,7 +818,9 @@ fn build_teddy2_luts(
     for (i, n) in needles.iter().take(8).enumerate() {
         let bit = 1u8 << i;
         add_teddy_byte(&mut lo0, &mut hi0, n[0], bit, ascii_case);
-        add_teddy_byte(&mut lo1, &mut hi1, n[1], bit, ascii_case);
+        if TWO_BYTE {
+            add_teddy_byte(&mut lo1, &mut hi1, n[1], bit, ascii_case);
+        }
     }
     (lo0, hi0, lo1, hi1)
 }
@@ -998,17 +844,22 @@ fn verify_teddy_lane(
     false
 }
 
-/// 2-byte Slim Teddy on AVX2 (`hay.len() >= 33`, `needles.len() in 3..=8`, all `len >= 2`).
+/// 1-byte / 2-byte Slim Teddy on AVX2 (`hay.len() >= 32 + usize::from(TWO_BYTE)`,
+/// `needles.len() in 3..=8`, and all needles `len >= 2` when `TWO_BYTE`).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-fn teddy2_avx2(hay: &[u8], needles: &[&[u8]], ascii_case: bool) -> Option<usize> {
+fn teddy_avx2<const TWO_BYTE: bool>(
+    hay: &[u8],
+    needles: &[&[u8]],
+    ascii_case: bool,
+) -> Option<usize> {
     use std::arch::x86_64::{
         __m128i, __m256i, _mm256_and_si256, _mm256_broadcastsi128_si256, _mm256_cmpeq_epi8,
         _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_or_si256, _mm256_set1_epi8,
         _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_srli_epi16, _mm256_storeu_si256,
         _mm256_testz_si256, _mm_loadu_si128,
     };
-    let (lo0_a, hi0_a, lo1_a, hi1_a) = build_teddy2_luts(needles, ascii_case);
+    let (lo0_a, hi0_a, lo1_a, hi1_a) = build_teddy_luts::<TWO_BYTE>(needles, ascii_case);
     // SAFETY: All four LUT arrays are 16-byte stack arrays.
     let (lo0, hi0, lo1, hi1) = unsafe {
         (
@@ -1021,25 +872,26 @@ fn teddy2_avx2(hay: &[u8], needles: &[&[u8]], ascii_case: bool) -> Option<usize>
     let nib_mask = _mm256_set1_epi8(0x0F);
     let zero = _mm256_setzero_si256();
     let ptr = hay.as_ptr();
-    let end = hay.len() - 1 - 32;
+    let end = hay.len() - usize::from(TWO_BYTE) - 32;
 
     let classify = |off: usize| -> __m256i {
-        // SAFETY: Caller ensures `off + 33 <= hay.len()`, so both 32-byte loads stay in `hay`.
-        let (v0, v1) = unsafe {
-            (
-                _mm256_loadu_si256(ptr.add(off) as *const __m256i),
-                _mm256_loadu_si256(ptr.add(off + 1) as *const __m256i),
-            )
-        };
+        // SAFETY: Caller ensures `off + 32 + usize::from(TWO_BYTE) <= hay.len()`.
+        let v0 = unsafe { _mm256_loadu_si256(ptr.add(off) as *const __m256i) };
         let m0 = _mm256_and_si256(
             _mm256_shuffle_epi8(lo0, _mm256_and_si256(v0, nib_mask)),
             _mm256_shuffle_epi8(hi0, _mm256_and_si256(_mm256_srli_epi16(v0, 4), nib_mask)),
         );
-        let m1 = _mm256_and_si256(
-            _mm256_shuffle_epi8(lo1, _mm256_and_si256(v1, nib_mask)),
-            _mm256_shuffle_epi8(hi1, _mm256_and_si256(_mm256_srli_epi16(v1, 4), nib_mask)),
-        );
-        _mm256_and_si256(m0, m1)
+        if TWO_BYTE {
+            // SAFETY: `TWO_BYTE` guarantees `off + 33 <= hay.len()`.
+            let v1 = unsafe { _mm256_loadu_si256(ptr.add(off + 1) as *const __m256i) };
+            let m1 = _mm256_and_si256(
+                _mm256_shuffle_epi8(lo1, _mm256_and_si256(v1, nib_mask)),
+                _mm256_shuffle_epi8(hi1, _mm256_and_si256(_mm256_srli_epi16(v1, 4), nib_mask)),
+            );
+            _mm256_and_si256(m0, m1)
+        } else {
+            m0
+        }
     };
 
     let verify_vec = |off: usize, cand: __m256i, min_lane: usize| -> Option<usize> {
@@ -1088,7 +940,7 @@ fn teddy2_avx2(hay: &[u8], needles: &[&[u8]], ascii_case: bool) -> Option<usize>
         }
         at += 32;
     }
-    let total_starts = end + 32; // == hay.len() - 1; all needles have len >= 2
+    let total_starts = end + 32;
     if at < total_starts {
         let skip = at - end;
         let c = classify(end);
@@ -1099,103 +951,20 @@ fn teddy2_avx2(hay: &[u8], needles: &[&[u8]], ascii_case: bool) -> Option<usize>
     None
 }
 
-/// 1-byte Slim Teddy on AVX2 (`hay.len() >= 32`, `needles.len() in 3..=8`).
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-fn teddy1_avx2(hay: &[u8], needles: &[&[u8]], ascii_case: bool) -> Option<usize> {
-    use std::arch::x86_64::{
-        __m128i, __m256i, _mm256_and_si256, _mm256_broadcastsi128_si256, _mm256_cmpeq_epi8,
-        _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_or_si256, _mm256_set1_epi8,
-        _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_srli_epi16, _mm256_storeu_si256,
-        _mm256_testz_si256, _mm_loadu_si128,
-    };
-    let (lo0_a, hi0_a) = build_teddy1_luts(needles, ascii_case);
-    // SAFETY: Both LUT arrays are 16-byte stack arrays.
-    let (lo0, hi0) = unsafe {
-        (
-            _mm256_broadcastsi128_si256(_mm_loadu_si128(lo0_a.as_ptr() as *const __m128i)),
-            _mm256_broadcastsi128_si256(_mm_loadu_si128(hi0_a.as_ptr() as *const __m128i)),
-        )
-    };
-    let nib_mask = _mm256_set1_epi8(0x0F);
-    let zero = _mm256_setzero_si256();
-    let ptr = hay.as_ptr();
-    let end = hay.len() - 32;
-
-    let classify = |off: usize| -> __m256i {
-        // SAFETY: Caller ensures `off + 32 <= hay.len()`.
-        let v = unsafe { _mm256_loadu_si256(ptr.add(off) as *const __m256i) };
-        _mm256_and_si256(
-            _mm256_shuffle_epi8(lo0, _mm256_and_si256(v, nib_mask)),
-            _mm256_shuffle_epi8(hi0, _mm256_and_si256(_mm256_srli_epi16(v, 4), nib_mask)),
-        )
-    };
-
-    let verify_vec = |off: usize, cand: __m256i, min_lane: usize| -> Option<usize> {
-        let mut mask = !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(cand, zero)) as u32);
-        if min_lane > 0 {
-            mask &= !((1u32 << min_lane) - 1);
-        }
-        if mask == 0 {
-            return None;
-        }
-        let mut lanes = [0u8; 32];
-        // SAFETY: `lanes` is a 32-byte writable stack array.
-        unsafe { _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, cand) };
-        while mask != 0 {
-            let lane = mask.trailing_zeros() as usize;
-            let pos = off + lane;
-            if verify_teddy_lane(hay, pos, lanes[lane], needles, ascii_case) {
-                return Some(pos);
-            }
-            mask &= mask - 1;
-        }
-        None
-    };
-
-    let mut at = 0usize;
-    while at + 32 <= end {
-        let c0 = classify(at);
-        let c1 = classify(at + 32);
-        let any = _mm256_or_si256(c0, c1);
-        if _mm256_testz_si256(any, any) == 0 {
-            if let Some(pos) = verify_vec(at, c0, 0) {
-                return Some(pos);
-            }
-            if let Some(pos) = verify_vec(at + 32, c1, 0) {
-                return Some(pos);
-            }
-        }
-        at += 64;
-    }
-    while at <= end {
-        let c = classify(at);
-        if _mm256_testz_si256(c, c) == 0 {
-            if let Some(pos) = verify_vec(at, c, 0) {
-                return Some(pos);
-            }
-        }
-        at += 32;
-    }
-    if at < hay.len() {
-        let skip = at - end;
-        let c = classify(end);
-        if _mm256_testz_si256(c, c) == 0 {
-            return verify_vec(end, c, skip);
-        }
-    }
-    None
-}
-
-/// 2-byte Slim Teddy on SSSE3 (`hay.len() >= 17`, `needles.len() in 3..=8`, all `len >= 2`).
+/// 1-byte / 2-byte Slim Teddy on SSSE3 (`hay.len() >= 16 + usize::from(TWO_BYTE)`,
+/// `needles.len() in 3..=8`, and all needles `len >= 2` when `TWO_BYTE`).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "ssse3")]
-fn teddy2_ssse3(hay: &[u8], needles: &[&[u8]], ascii_case: bool) -> Option<usize> {
+fn teddy_ssse3<const TWO_BYTE: bool>(
+    hay: &[u8],
+    needles: &[&[u8]],
+    ascii_case: bool,
+) -> Option<usize> {
     use std::arch::x86_64::{
         __m128i, _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
         _mm_setzero_si128, _mm_shuffle_epi8, _mm_srli_epi16, _mm_storeu_si128,
     };
-    let (lo0_a, hi0_a, lo1_a, hi1_a) = build_teddy2_luts(needles, ascii_case);
+    let (lo0_a, hi0_a, lo1_a, hi1_a) = build_teddy_luts::<TWO_BYTE>(needles, ascii_case);
     // SAFETY: All four LUT arrays are 16-byte stack arrays.
     let (lo0, hi0, lo1, hi1) = unsafe {
         (
@@ -1208,25 +977,26 @@ fn teddy2_ssse3(hay: &[u8], needles: &[&[u8]], ascii_case: bool) -> Option<usize
     let nib_mask = _mm_set1_epi8(0x0F);
     let zero = _mm_setzero_si128();
     let ptr = hay.as_ptr();
-    let end = hay.len() - 1 - 16;
+    let end = hay.len() - usize::from(TWO_BYTE) - 16;
 
     let check_at = |off: usize, min_lane: usize| -> Option<usize> {
-        // SAFETY: Caller ensures `off + 17 <= hay.len()`.
-        let (v0, v1) = unsafe {
-            (
-                _mm_loadu_si128(ptr.add(off) as *const __m128i),
-                _mm_loadu_si128(ptr.add(off + 1) as *const __m128i),
-            )
-        };
+        // SAFETY: Caller ensures `off + 16 + usize::from(TWO_BYTE) <= hay.len()`.
+        let v0 = unsafe { _mm_loadu_si128(ptr.add(off) as *const __m128i) };
         let m0 = _mm_and_si128(
             _mm_shuffle_epi8(lo0, _mm_and_si128(v0, nib_mask)),
             _mm_shuffle_epi8(hi0, _mm_and_si128(_mm_srli_epi16(v0, 4), nib_mask)),
         );
-        let m1 = _mm_and_si128(
-            _mm_shuffle_epi8(lo1, _mm_and_si128(v1, nib_mask)),
-            _mm_shuffle_epi8(hi1, _mm_and_si128(_mm_srli_epi16(v1, 4), nib_mask)),
-        );
-        let cand = _mm_and_si128(m0, m1);
+        let cand = if TWO_BYTE {
+            // SAFETY: `TWO_BYTE` guarantees `off + 17 <= hay.len()`.
+            let v1 = unsafe { _mm_loadu_si128(ptr.add(off + 1) as *const __m128i) };
+            let m1 = _mm_and_si128(
+                _mm_shuffle_epi8(lo1, _mm_and_si128(v1, nib_mask)),
+                _mm_shuffle_epi8(hi1, _mm_and_si128(_mm_srli_epi16(v1, 4), nib_mask)),
+            );
+            _mm_and_si128(m0, m1)
+        } else {
+            m0
+        };
         let mut mask = (!(_mm_movemask_epi8(_mm_cmpeq_epi8(cand, zero)) as u32)) & 0xFFFF;
         if min_lane > 0 {
             mask &= !((1u32 << min_lane) - 1);
@@ -1262,78 +1032,21 @@ fn teddy2_ssse3(hay: &[u8], needles: &[&[u8]], ascii_case: bool) -> Option<usize
     None
 }
 
-/// 1-byte Slim Teddy on SSSE3 (`hay.len() >= 16`, `needles.len() in 3..=8`).
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "ssse3")]
-fn teddy1_ssse3(hay: &[u8], needles: &[&[u8]], ascii_case: bool) -> Option<usize> {
-    use std::arch::x86_64::{
-        __m128i, _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
-        _mm_setzero_si128, _mm_shuffle_epi8, _mm_srli_epi16, _mm_storeu_si128,
-    };
-    let (lo0_a, hi0_a) = build_teddy1_luts(needles, ascii_case);
-    // SAFETY: Both LUT arrays are 16-byte stack arrays.
-    let (lo0, hi0) = unsafe {
-        (
-            _mm_loadu_si128(lo0_a.as_ptr() as *const __m128i),
-            _mm_loadu_si128(hi0_a.as_ptr() as *const __m128i),
-        )
-    };
-    let nib_mask = _mm_set1_epi8(0x0F);
-    let zero = _mm_setzero_si128();
-    let ptr = hay.as_ptr();
-    let end = hay.len() - 16;
-
-    let check_at = |off: usize, min_lane: usize| -> Option<usize> {
-        // SAFETY: Caller ensures `off + 16 <= hay.len()`.
-        let v = unsafe { _mm_loadu_si128(ptr.add(off) as *const __m128i) };
-        let cand = _mm_and_si128(
-            _mm_shuffle_epi8(lo0, _mm_and_si128(v, nib_mask)),
-            _mm_shuffle_epi8(hi0, _mm_and_si128(_mm_srli_epi16(v, 4), nib_mask)),
-        );
-        let mut mask = (!(_mm_movemask_epi8(_mm_cmpeq_epi8(cand, zero)) as u32)) & 0xFFFF;
-        if min_lane > 0 {
-            mask &= !((1u32 << min_lane) - 1);
-        }
-        if mask == 0 {
-            return None;
-        }
-        let mut lanes = [0u8; 16];
-        // SAFETY: `lanes` is a 16-byte writable stack array.
-        unsafe { _mm_storeu_si128(lanes.as_mut_ptr() as *mut __m128i, cand) };
-        while mask != 0 {
-            let lane = mask.trailing_zeros() as usize;
-            let pos = off + lane;
-            if verify_teddy_lane(hay, pos, lanes[lane], needles, ascii_case) {
-                return Some(pos);
-            }
-            mask &= mask - 1;
-        }
-        None
-    };
-
-    let mut at = 0usize;
-    while at <= end {
-        if let Some(pos) = check_at(at, 0) {
-            return Some(pos);
-        }
-        at += 16;
-    }
-    if at < hay.len() {
-        return check_at(end, at - end);
-    }
-    None
-}
-
-/// 2-byte Slim Teddy on AArch64 NEON (`hay.len() >= 17`, `needles.len() in 3..=8`, all `len >= 2`).
+/// 1-byte / 2-byte Slim Teddy on AArch64 NEON (`hay.len() >= 16 + usize::from(TWO_BYTE)`,
+/// `needles.len() in 3..=8`, and all needles `len >= 2` when `TWO_BYTE`).
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[target_feature(enable = "neon")]
-fn teddy2_neon(hay: &[u8], needles: &[&[u8]], ascii_case: bool) -> Option<usize> {
+fn teddy_neon<const TWO_BYTE: bool>(
+    hay: &[u8],
+    needles: &[&[u8]],
+    ascii_case: bool,
+) -> Option<usize> {
     use crate::strings::search::neon_movemask_nibble;
     use std::arch::aarch64::{
         vandq_u8, vceqzq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vmvnq_u8, vqtbl1q_u8, vshrq_n_u8,
         vst1q_u8,
     };
-    let (lo0_a, hi0_a, lo1_a, hi1_a) = build_teddy2_luts(needles, ascii_case);
+    let (lo0_a, hi0_a, lo1_a, hi1_a) = build_teddy_luts::<TWO_BYTE>(needles, ascii_case);
     // SAFETY: All four LUT arrays are 16-byte stack arrays.
     let (lo0, hi0, lo1, hi1) = unsafe {
         (
@@ -1345,20 +1058,26 @@ fn teddy2_neon(hay: &[u8], needles: &[&[u8]], ascii_case: bool) -> Option<usize>
     };
     let nib_mask = vdupq_n_u8(0x0F);
     let ptr = hay.as_ptr();
-    let end = hay.len() - 1 - 16;
+    let end = hay.len() - usize::from(TWO_BYTE) - 16;
 
     let check_at = |off: usize, min_lane: usize| -> Option<usize> {
-        // SAFETY: Caller ensures `off + 17 <= hay.len()`.
-        let (v0, v1) = unsafe { (vld1q_u8(ptr.add(off)), vld1q_u8(ptr.add(off + 1))) };
+        // SAFETY: Caller ensures `off + 16 + usize::from(TWO_BYTE) <= hay.len()`.
+        let v0 = unsafe { vld1q_u8(ptr.add(off)) };
         let m0 = vandq_u8(
             vqtbl1q_u8(lo0, vandq_u8(v0, nib_mask)),
             vqtbl1q_u8(hi0, vshrq_n_u8(v0, 4)),
         );
-        let m1 = vandq_u8(
-            vqtbl1q_u8(lo1, vandq_u8(v1, nib_mask)),
-            vqtbl1q_u8(hi1, vshrq_n_u8(v1, 4)),
-        );
-        let cand = vandq_u8(m0, m1);
+        let cand = if TWO_BYTE {
+            // SAFETY: `TWO_BYTE` guarantees `off + 17 <= hay.len()`.
+            let v1 = unsafe { vld1q_u8(ptr.add(off + 1)) };
+            let m1 = vandq_u8(
+                vqtbl1q_u8(lo1, vandq_u8(v1, nib_mask)),
+                vqtbl1q_u8(hi1, vshrq_n_u8(v1, 4)),
+            );
+            vandq_u8(m0, m1)
+        } else {
+            m0
+        };
         if vmaxvq_u8(cand) == 0 {
             return None;
         }
@@ -1392,66 +1111,6 @@ fn teddy2_neon(hay: &[u8], needles: &[&[u8]], ascii_case: bool) -> Option<usize>
     }
     let total_starts = end + 16;
     if at < total_starts {
-        return check_at(end, at - end);
-    }
-    None
-}
-
-/// 1-byte Slim Teddy on AArch64 NEON (`hay.len() >= 16`, `needles.len() in 3..=8`).
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-#[target_feature(enable = "neon")]
-fn teddy1_neon(hay: &[u8], needles: &[&[u8]], ascii_case: bool) -> Option<usize> {
-    use crate::strings::search::neon_movemask_nibble;
-    use std::arch::aarch64::{
-        vandq_u8, vceqzq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vmvnq_u8, vqtbl1q_u8, vshrq_n_u8,
-        vst1q_u8,
-    };
-    let (lo0_a, hi0_a) = build_teddy1_luts(needles, ascii_case);
-    // SAFETY: Both LUT arrays are 16-byte stack arrays.
-    let (lo0, hi0) = unsafe { (vld1q_u8(lo0_a.as_ptr()), vld1q_u8(hi0_a.as_ptr())) };
-    let nib_mask = vdupq_n_u8(0x0F);
-    let ptr = hay.as_ptr();
-    let end = hay.len() - 16;
-
-    let check_at = |off: usize, min_lane: usize| -> Option<usize> {
-        // SAFETY: Caller ensures `off + 16 <= hay.len()`.
-        let v = unsafe { vld1q_u8(ptr.add(off)) };
-        let cand = vandq_u8(
-            vqtbl1q_u8(lo0, vandq_u8(v, nib_mask)),
-            vqtbl1q_u8(hi0, vshrq_n_u8(v, 4)),
-        );
-        if vmaxvq_u8(cand) == 0 {
-            return None;
-        }
-        let mut mask = neon_movemask_nibble(vmvnq_u8(vceqzq_u8(cand)));
-        if min_lane > 0 {
-            mask &= !((1u64 << (min_lane * 4)) - 1);
-        }
-        if mask == 0 {
-            return None;
-        }
-        let mut lanes = [0u8; 16];
-        // SAFETY: `lanes` is a 16-byte writable stack array.
-        unsafe { vst1q_u8(lanes.as_mut_ptr(), cand) };
-        while mask != 0 {
-            let lane = (mask.trailing_zeros() / 4) as usize;
-            let pos = off + lane;
-            if verify_teddy_lane(hay, pos, lanes[lane], needles, ascii_case) {
-                return Some(pos);
-            }
-            mask &= !(0xFu64 << (lane * 4));
-        }
-        None
-    };
-
-    let mut at = 0usize;
-    while at <= end {
-        if let Some(pos) = check_at(at, 0) {
-            return Some(pos);
-        }
-        at += 16;
-    }
-    if at < hay.len() {
         return check_at(end, at - end);
     }
     None
@@ -1539,6 +1198,41 @@ pub unsafe extern "C" fn pith_bytes_index_of_alt_pair_from(
     .unwrap_or(-1)
 }
 
+/// Extract needle byte slices from `raw_handles` (using an 8-slot stack buffer
+/// when `raw_handles.len() <= 8` to avoid heap allocation) and run
+/// `find_multi_bytes`, returning `-1` if `extract` returns `None` or on OOM.
+#[inline(always)]
+fn find_multi_from_raw<'a>(
+    hay: &[u8],
+    raw_handles: &'a [i64],
+    start_idx: usize,
+    fold: bool,
+    mut extract: impl FnMut(i64) -> Option<&'a [u8]>,
+) -> i64 {
+    if raw_handles.len() <= 8 {
+        let mut slices: [&'a [u8]; 8] = [&[]; 8];
+        for (i, &raw) in raw_handles.iter().enumerate() {
+            let Some(slice) = extract(raw) else {
+                return -1;
+            };
+            slices[i] = slice;
+        }
+        return find_multi_bytes(hay, &slices[..raw_handles.len()], start_idx, fold)
+            .map_or(-1, |idx| idx as i64);
+    }
+    let mut slices: Vec<&'a [u8]> = Vec::new();
+    if slices.try_reserve(raw_handles.len()).is_err() {
+        return -1;
+    }
+    for &raw in raw_handles {
+        let Some(slice) = extract(raw) else {
+            return -1;
+        };
+        slices.push(slice);
+    }
+    find_multi_bytes(hay, &slices, start_idx, fold).map_or(-1, |idx| idx as i64)
+}
+
 /// First byte offset at or after `start` where any `Bytes` element of `needles`
 /// (`List[Bytes]`) occurs in `handle`, or -1 when absent or when handles/tags
 /// are invalid. When `ascii_case != 0`, compares ASCII letters case-insensitively.
@@ -1559,40 +1253,18 @@ pub unsafe extern "C" fn pith_bytes_index_of_multi_from(
     unsafe {
         with_bytes(handle, |hay| {
             with_list_ref_handle(needles, |list| {
-                if list.len() == 0 {
+                if list.len() == 0
+                    || list.type_tag != ListTypeTag::Bytes
+                    || !list.uses_value_storage()
+                {
                     return -1;
                 }
-                if list.type_tag != ListTypeTag::Bytes || !list.uses_value_storage() {
-                    return -1;
-                }
-                let raw_handles = &list.values8;
-                if raw_handles.len() <= 8 {
-                    let mut slices: [&[u8]; 8] = [&[]; 8];
-                    for (i, &raw) in raw_handles.iter().enumerate() {
-                        let Some((ptr, len)) = with_bytes_obj(raw, |b| (b.data_ptr, b.data_len))
-                        else {
-                            return -1;
-                        };
-                        // SAFETY: `raw` was just validated as a live immutable `PithBytes`
-                        // retained by `needles` for the duration of this FFI call.
-                        slices[i] = std::slice::from_raw_parts(ptr, len);
-                    }
-                    return find_multi_bytes(hay, &slices[..raw_handles.len()], start_idx, fold)
-                        .map_or(-1, |idx| idx as i64);
-                }
-                let mut slices = Vec::new();
-                if slices.try_reserve(raw_handles.len()).is_err() {
-                    return -1;
-                }
-                for &raw in raw_handles {
-                    let Some((ptr, len)) = with_bytes_obj(raw, |b| (b.data_ptr, b.data_len)) else {
-                        return -1;
-                    };
+                find_multi_from_raw(hay, &list.values8, start_idx, fold, |raw| {
+                    let (ptr, len) = with_bytes_obj(raw, |b| (b.data_ptr, b.data_len))?;
                     // SAFETY: `raw` was just validated as a live immutable `PithBytes`
                     // retained by `needles` for the duration of this FFI call.
-                    slices.push(std::slice::from_raw_parts(ptr, len));
-                }
-                find_multi_bytes(hay, &slices, start_idx, fold).map_or(-1, |idx| idx as i64)
+                    Some(std::slice::from_raw_parts(ptr, len))
+                })
             })
             .unwrap_or(-1)
         })
@@ -1618,43 +1290,22 @@ pub unsafe extern "C" fn pith_cstring_index_of_multi_from(
     unsafe {
         with_cstr_bytes(haystack, |hay| {
             with_list_ref_handle(needles, |list| {
-                if list.len() == 0 {
+                if list.len() == 0
+                    || list.type_tag != ListTypeTag::String
+                    || !list.uses_value_storage()
+                {
                     return -1;
                 }
-                if list.type_tag != ListTypeTag::String || !list.uses_value_storage() {
-                    return -1;
-                }
-                let raw_handles = &list.values8;
-                if raw_handles.len() <= 8 {
-                    let mut slices: [&[u8]; 8] = [&[]; 8];
-                    for (i, &raw) in raw_handles.iter().enumerate() {
-                        let p = raw as *const i8;
-                        if p.is_null() {
-                            slices[i] = &[];
-                        } else {
-                            // SAFETY: `needles` is a `ListTypeTag::String` list owning valid C strings.
-                            let len = crate::strings::cstr_len_fast(p);
-                            slices[i] = std::slice::from_raw_parts(p as *const u8, len);
-                        }
-                    }
-                    return find_multi_bytes(hay, &slices[..raw_handles.len()], start_idx, false)
-                        .map_or(-1, |idx| idx as i64);
-                }
-                let mut slices: Vec<&[u8]> = Vec::new();
-                if slices.try_reserve(raw_handles.len()).is_err() {
-                    return -1;
-                }
-                for &raw in raw_handles {
+                find_multi_from_raw(hay, &list.values8, start_idx, false, |raw| {
                     let p = raw as *const i8;
                     if p.is_null() {
-                        slices.push(&[]);
+                        Some(&[] as &[u8])
                     } else {
                         // SAFETY: `needles` is a `ListTypeTag::String` list owning valid C strings.
                         let len = crate::strings::cstr_len_fast(p);
-                        slices.push(std::slice::from_raw_parts(p as *const u8, len));
+                        Some(std::slice::from_raw_parts(p as *const u8, len))
                     }
-                }
-                find_multi_bytes(hay, &slices, start_idx, false).map_or(-1, |idx| idx as i64)
+                })
             })
             .unwrap_or(-1)
         })
@@ -1721,10 +1372,11 @@ mod tests {
                             if needle.len() >= 2 && hay_len >= 16 + pair_second_offset_case(needle, true) {
                                 assert_eq!(
                                     unsafe {
-                                        packed_pair_case_sse2(
+                                        crate::strings::substring::packed_pair_sse2::<true>(
                                             &hay,
                                             needle,
                                             pair_second_offset_case(needle, true),
+                                            find_ascii_case_scalar,
                                         )
                                     },
                                     expected,

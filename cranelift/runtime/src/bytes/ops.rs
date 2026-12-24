@@ -638,7 +638,8 @@ pub(super) fn count_byte_sse2(slice: &[u8], target: u8) -> usize {
 }
 
 #[cfg(target_arch = "aarch64")]
-unsafe fn count_byte_neon(slice: &[u8], target: u8) -> usize {
+#[target_feature(enable = "neon")]
+fn count_byte_neon(slice: &[u8], target: u8) -> usize {
     use std::arch::aarch64::{vaddlvq_u8, vceqq_u8, vdupq_n_u8, vld1q_u8, vsubq_u8};
     let needle = vdupq_n_u8(target);
     let zero = vdupq_n_u8(0);
@@ -689,7 +690,7 @@ fn count_byte_slice(slice: &[u8], target: u8) -> usize {
     #[cfg(target_arch = "aarch64")]
     {
         if slice.len() >= 16 {
-            // SAFETY: NEON is mandatory on AArch64.
+            // SAFETY: NEON is mandatory on all aarch64 targets.
             return unsafe { count_byte_neon(slice, target) };
         }
     }

@@ -109,7 +109,7 @@ pub(crate) fn find_any_byte(haystack: &[u8], set: &[u8]) -> Option<usize> {
             #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
             {
                 if haystack.len() >= 16 {
-                    // SAFETY: NEON is mandatory on AArch64, `haystack.len() >= 16`,
+                    // SAFETY: NEON is mandatory on all aarch64 targets, `haystack.len() >= 16`,
                     // and `set.len()` is in `5..=8`.
                     return unsafe { find_any_byte_lut_neon(haystack, set) };
                 }
@@ -132,7 +132,7 @@ pub(crate) fn find_any_byte(haystack: &[u8], set: &[u8]) -> Option<usize> {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
         if haystack.len() >= 16 {
-            // SAFETY: NEON is mandatory on AArch64, `haystack.len() >= 16`,
+            // SAFETY: NEON is mandatory on all aarch64 targets, `haystack.len() >= 16`,
             // and `set.len()` is in `2..=4`.
             return unsafe { find_any_byte_neon(haystack, set) };
         }
@@ -486,8 +486,9 @@ fn find_any_byte_lut_ssse3(haystack: &[u8], set: &[u8]) -> Option<usize> {
 /// Convert a 16-lane `0x00`/`0xFF` NEON mask into a 64-bit nibble mask (4 bits
 /// per lane, little-endian), so `trailing_zeros() / 4` gives the lowest set lane.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-#[inline(always)]
-pub(crate) unsafe fn neon_movemask_nibble(mask_ff: std::arch::aarch64::uint8x16_t) -> u64 {
+#[target_feature(enable = "neon")]
+#[inline]
+pub(crate) fn neon_movemask_nibble(mask_ff: std::arch::aarch64::uint8x16_t) -> u64 {
     use std::arch::aarch64::{vget_lane_u64, vreinterpret_u64_u8, vreinterpretq_u16_u8, vshrn_n_u16};
     let nibs = vshrn_n_u16(vreinterpretq_u16_u8(mask_ff), 4);
     vget_lane_u64(vreinterpret_u64_u8(nibs), 0)
@@ -496,7 +497,8 @@ pub(crate) unsafe fn neon_movemask_nibble(mask_ff: std::arch::aarch64::uint8x16_
 /// `find_any_byte` with AArch64 NEON for `set.len() in 2..=4` and `haystack.len() >= 16`:
 /// 32-byte unrolled `vceqq_u8` + `vorrq_u8` + `vmaxvq_u8` fast reject.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-unsafe fn find_any_byte_neon(haystack: &[u8], set: &[u8]) -> Option<usize> {
+#[target_feature(enable = "neon")]
+fn find_any_byte_neon(haystack: &[u8], set: &[u8]) -> Option<usize> {
     use std::arch::aarch64::{uint8x16_t, vceqq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vorrq_u8};
     let ptr = haystack.as_ptr();
     let last = haystack.len() - 16;
@@ -520,18 +522,14 @@ unsafe fn find_any_byte_neon(haystack: &[u8], set: &[u8]) -> Option<usize> {
     let mut at = 0usize;
     while at + 16 < last {
         // SAFETY: `at + 16 < last = len - 16`, so both 16-byte loads stay in `haystack`.
-        let (m0, m1) = unsafe {
-            let b0 = vld1q_u8(ptr.add(at));
-            let b1 = vld1q_u8(ptr.add(at + 16));
-            (cmp16(b0), cmp16(b1))
-        };
+        let (b0, b1) = unsafe { (vld1q_u8(ptr.add(at)), vld1q_u8(ptr.add(at + 16))) };
+        let (m0, m1) = (cmp16(b0), cmp16(b1));
         if vmaxvq_u8(vorrq_u8(m0, m1)) != 0 {
-            // SAFETY: `m0` and `m1` contain `0x00`/`0xFF` per lane.
-            let h0 = unsafe { neon_movemask_nibble(m0) };
+            let h0 = neon_movemask_nibble(m0);
             if h0 != 0 {
                 return Some(at + (h0.trailing_zeros() / 4) as usize);
             }
-            let h1 = unsafe { neon_movemask_nibble(m1) };
+            let h1 = neon_movemask_nibble(m1);
             return Some(at + 16 + (h1.trailing_zeros() / 4) as usize);
         }
         at += 32;
@@ -540,8 +538,7 @@ unsafe fn find_any_byte_neon(haystack: &[u8], set: &[u8]) -> Option<usize> {
         // SAFETY: `at < last = len - 16`.
         let m = cmp16(unsafe { vld1q_u8(ptr.add(at)) });
         if vmaxvq_u8(m) != 0 {
-            // SAFETY: `m` contains `0x00`/`0xFF` per lane.
-            let h = unsafe { neon_movemask_nibble(m) };
+            let h = neon_movemask_nibble(m);
             return Some(at + (h.trailing_zeros() / 4) as usize);
         }
         at += 16;
@@ -549,8 +546,7 @@ unsafe fn find_any_byte_neon(haystack: &[u8], set: &[u8]) -> Option<usize> {
     // SAFETY: `last = len - 16`.
     let m = cmp16(unsafe { vld1q_u8(ptr.add(last)) });
     if vmaxvq_u8(m) != 0 {
-        // SAFETY: `m` contains `0x00`/`0xFF` per lane.
-        let h = unsafe { neon_movemask_nibble(m) };
+        let h = neon_movemask_nibble(m);
         return Some(last + (h.trailing_zeros() / 4) as usize);
     }
     None
@@ -558,7 +554,8 @@ unsafe fn find_any_byte_neon(haystack: &[u8], set: &[u8]) -> Option<usize> {
 
 /// `find_any_byte` with AArch64 NEON 2-LUT `vqtbl1q_u8` for `set.len() in 5..=8` and `haystack.len() >= 16`.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-unsafe fn find_any_byte_lut_neon(haystack: &[u8], set: &[u8]) -> Option<usize> {
+#[target_feature(enable = "neon")]
+fn find_any_byte_lut_neon(haystack: &[u8], set: &[u8]) -> Option<usize> {
     use std::arch::aarch64::{
         uint8x16_t, vandq_u8, vceqzq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vmvnq_u8, vorrq_u8,
         vqtbl1q_u8, vshrq_n_u8,
@@ -579,19 +576,14 @@ unsafe fn find_any_byte_lut_neon(haystack: &[u8], set: &[u8]) -> Option<usize> {
     let mut at = 0usize;
     while at + 16 < last {
         // SAFETY: `at + 16 < last = len - 16`.
-        let (h0, h1) = unsafe {
-            let b0 = vld1q_u8(ptr.add(at));
-            let b1 = vld1q_u8(ptr.add(at + 16));
-            (classify(b0), classify(b1))
-        };
+        let (b0, b1) = unsafe { (vld1q_u8(ptr.add(at)), vld1q_u8(ptr.add(at + 16))) };
+        let (h0, h1) = (classify(b0), classify(b1));
         if vmaxvq_u8(vorrq_u8(h0, h1)) != 0 {
             if vmaxvq_u8(h0) != 0 {
-                // SAFETY: `vmvnq_u8(vceqzq_u8(h0))` produces `0xFF` for non-zero lanes, `0x00` otherwise.
-                let m0 = unsafe { neon_movemask_nibble(vmvnq_u8(vceqzq_u8(h0))) };
+                let m0 = neon_movemask_nibble(vmvnq_u8(vceqzq_u8(h0)));
                 return Some(at + (m0.trailing_zeros() / 4) as usize);
             }
-            // SAFETY: `vmvnq_u8(vceqzq_u8(h1))` produces `0xFF` for non-zero lanes, `0x00` otherwise.
-            let m1 = unsafe { neon_movemask_nibble(vmvnq_u8(vceqzq_u8(h1))) };
+            let m1 = neon_movemask_nibble(vmvnq_u8(vceqzq_u8(h1)));
             return Some(at + 16 + (m1.trailing_zeros() / 4) as usize);
         }
         at += 32;
@@ -600,8 +592,7 @@ unsafe fn find_any_byte_lut_neon(haystack: &[u8], set: &[u8]) -> Option<usize> {
         // SAFETY: `at < last = len - 16`.
         let h = classify(unsafe { vld1q_u8(ptr.add(at)) });
         if vmaxvq_u8(h) != 0 {
-            // SAFETY: `vmvnq_u8(vceqzq_u8(h))` produces `0x00`/`0xFF` lanes.
-            let m = unsafe { neon_movemask_nibble(vmvnq_u8(vceqzq_u8(h))) };
+            let m = neon_movemask_nibble(vmvnq_u8(vceqzq_u8(h)));
             return Some(at + (m.trailing_zeros() / 4) as usize);
         }
         at += 16;
@@ -609,8 +600,7 @@ unsafe fn find_any_byte_lut_neon(haystack: &[u8], set: &[u8]) -> Option<usize> {
     // SAFETY: `last = len - 16`.
     let h = classify(unsafe { vld1q_u8(ptr.add(last)) });
     if vmaxvq_u8(h) != 0 {
-        // SAFETY: `vmvnq_u8(vceqzq_u8(h))` produces `0x00`/`0xFF` lanes.
-        let m = unsafe { neon_movemask_nibble(vmvnq_u8(vceqzq_u8(h))) };
+        let m = neon_movemask_nibble(vmvnq_u8(vceqzq_u8(h)));
         return Some(last + (m.trailing_zeros() / 4) as usize);
     }
     None

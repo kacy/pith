@@ -468,8 +468,9 @@ fn scan_range_sse2(
 }
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-#[inline(always)]
-unsafe fn neon_movemask_4x16(
+#[target_feature(enable = "neon")]
+#[inline]
+fn neon_movemask_4x16(
     p0: std::arch::aarch64::uint8x16_t,
     p1: std::arch::aarch64::uint8x16_t,
     p2: std::arch::aarch64::uint8x16_t,
@@ -489,6 +490,7 @@ unsafe fn neon_movemask_4x16(
 }
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[target_feature(enable = "neon")]
 unsafe fn classify_block_neon(
     ptr: *const u8,
     lo_tbl: std::arch::aarch64::uint8x16_t,
@@ -514,33 +516,27 @@ unsafe fn classify_block_neon(
         )
     };
 
-    let bs = unsafe {
-        neon_movemask_4x16(
-            vceqq_u8(v0, v_bs),
-            vceqq_u8(v1, v_bs),
-            vceqq_u8(v2, v_bs),
-            vceqq_u8(v3, v_bs),
-            bit_mask,
-        )
-    };
-    let quote = unsafe {
-        neon_movemask_4x16(
-            vceqq_u8(v0, v_qt),
-            vceqq_u8(v1, v_qt),
-            vceqq_u8(v2, v_qt),
-            vceqq_u8(v3, v_qt),
-            bit_mask,
-        )
-    };
-    let ctrl = unsafe {
-        neon_movemask_4x16(
-            vcltq_u8(v0, v_20),
-            vcltq_u8(v1, v_20),
-            vcltq_u8(v2, v_20),
-            vcltq_u8(v3, v_20),
-            bit_mask,
-        )
-    };
+    let bs = neon_movemask_4x16(
+        vceqq_u8(v0, v_bs),
+        vceqq_u8(v1, v_bs),
+        vceqq_u8(v2, v_bs),
+        vceqq_u8(v3, v_bs),
+        bit_mask,
+    );
+    let quote = neon_movemask_4x16(
+        vceqq_u8(v0, v_qt),
+        vceqq_u8(v1, v_qt),
+        vceqq_u8(v2, v_qt),
+        vceqq_u8(v3, v_qt),
+        bit_mask,
+    );
+    let ctrl = neon_movemask_4x16(
+        vcltq_u8(v0, v_20),
+        vcltq_u8(v1, v_20),
+        vcltq_u8(v2, v_20),
+        vcltq_u8(v3, v_20),
+        bit_mask,
+    );
     let s0 = vmvnq_u8(vceqzq_u8(vandq_u8(
         vqtbl1q_u8(lo_tbl, vandq_u8(v0, nib_mask)),
         vqtbl1q_u8(hi_tbl, vshrq_n_u8(v0, 4)),
@@ -557,7 +553,7 @@ unsafe fn classify_block_neon(
         vqtbl1q_u8(lo_tbl, vandq_u8(v3, nib_mask)),
         vqtbl1q_u8(hi_tbl, vshrq_n_u8(v3, 4)),
     )));
-    let structural = unsafe { neon_movemask_4x16(s0, s1, s2, s3, bit_mask) };
+    let structural = neon_movemask_4x16(s0, s1, s2, s3, bit_mask);
     BlockMasks {
         bs,
         quote,
@@ -567,7 +563,8 @@ unsafe fn classify_block_neon(
 }
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-unsafe fn scan_range_neon(data: &[u8], start: usize, end: usize, out: &mut Vec<i64>) -> ScanStatus {
+#[target_feature(enable = "neon")]
+fn scan_range_neon(data: &[u8], start: usize, end: usize, out: &mut Vec<i64>) -> ScanStatus {
     use std::arch::aarch64::vld1q_u8;
     const BIT_MASK_BYTES: [u8; 16] = [
         0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80,
@@ -651,7 +648,7 @@ fn scan_json_structural_slice(data: &[u8], start: usize, end: usize, out: &mut V
     }
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
-        // SAFETY: NEON is mandatory on AArch64.
+        // SAFETY: NEON is mandatory on all aarch64 targets.
         return unsafe { scan_range_neon(data, start, end, out) };
     }
     #[cfg(not(any(

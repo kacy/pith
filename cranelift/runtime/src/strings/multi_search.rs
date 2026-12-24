@@ -91,7 +91,7 @@ pub(crate) fn find_ascii_case_from(hay: &[u8], needle: &[u8], start: usize) -> O
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
         if rest.len() >= 16 + second {
-            // SAFETY: NEON is mandatory on AArch64, `needle.len() >= 2`,
+            // SAFETY: NEON is mandatory on all aarch64 targets, `needle.len() >= 2`,
             // and `rest.len() >= 16 + second`.
             return unsafe { packed_pair_case_neon(rest, needle, second) }.map(|rel| start + rel);
         }
@@ -296,7 +296,8 @@ fn packed_pair_case_sse2(hay: &[u8], needle: &[u8], second: usize) -> Option<usi
 }
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-unsafe fn packed_pair_case_neon(hay: &[u8], needle: &[u8], second: usize) -> Option<usize> {
+#[target_feature(enable = "neon")]
+fn packed_pair_case_neon(hay: &[u8], needle: &[u8], second: usize) -> Option<usize> {
     use crate::strings::search::neon_movemask_nibble;
     use std::arch::aarch64::{
         uint8x16_t, vandq_u8, vceqq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vorrq_u8,
@@ -327,8 +328,7 @@ unsafe fn packed_pair_case_neon(hay: &[u8], needle: &[u8], second: usize) -> Opt
     while at <= end {
         let c = cmp_block(at);
         if vmaxvq_u8(c) != 0 {
-            // SAFETY: `c` contains `0x00`/`0xFF` lanes.
-            let mut mask = unsafe { neon_movemask_nibble(c) };
+            let mut mask = neon_movemask_nibble(c);
             while mask != 0 {
                 let lane = (mask.trailing_zeros() / 4) as usize;
                 let pos = at + lane;
@@ -349,8 +349,7 @@ unsafe fn packed_pair_case_neon(hay: &[u8], needle: &[u8], second: usize) -> Opt
         let skip = at - end;
         let c = cmp_block(end);
         if vmaxvq_u8(c) != 0 {
-            // SAFETY: `c` contains `0x00`/`0xFF` lanes; `1 <= skip < 16`.
-            let mut mask = unsafe { neon_movemask_nibble(c) } & !((1u64 << (skip * 4)) - 1);
+            let mut mask = neon_movemask_nibble(c) & !((1u64 << (skip * 4)) - 1);
             while mask != 0 {
                 let lane = (mask.trailing_zeros() / 4) as usize;
                 let pos = end + lane;
@@ -439,7 +438,7 @@ pub(crate) fn find_alt_pair_bytes(
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
         if rest.len() >= 16 + max_sec {
-            // SAFETY: NEON is mandatory on AArch64,
+            // SAFETY: NEON is mandatory on all aarch64 targets,
             // both needles are non-empty, and `rest.len() >= 16 + max_sec`.
             return unsafe { alt_pair_neon(rest, a, b, sec_a, sec_b, ascii_case) }
                 .map(|rel| start + rel);
@@ -725,7 +724,8 @@ fn alt_pair_sse2(
 }
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-unsafe fn alt_pair_neon(
+#[target_feature(enable = "neon")]
+fn alt_pair_neon(
     hay: &[u8],
     a: &[u8],
     b: &[u8],
@@ -797,8 +797,7 @@ unsafe fn alt_pair_neon(
     while at <= end {
         let c = cmp_block(at);
         if vmaxvq_u8(c) != 0 {
-            // SAFETY: `c` contains `0x00`/`0xFF` lanes.
-            let mut mask = unsafe { neon_movemask_nibble(c) };
+            let mut mask = neon_movemask_nibble(c);
             while mask != 0 {
                 let lane = (mask.trailing_zeros() / 4) as usize;
                 let pos = at + lane;
@@ -820,8 +819,7 @@ unsafe fn alt_pair_neon(
         let skip = at - end;
         let c = cmp_block(end);
         if vmaxvq_u8(c) != 0 {
-            // SAFETY: `c` contains `0x00`/`0xFF` lanes; `1 <= skip < 16`.
-            let mut mask = unsafe { neon_movemask_nibble(c) } & !((1u64 << (skip * 4)) - 1);
+            let mut mask = neon_movemask_nibble(c) & !((1u64 << (skip * 4)) - 1);
             while mask != 0 {
                 let lane = (mask.trailing_zeros() / 4) as usize;
                 let pos = end + lane;
@@ -920,11 +918,13 @@ pub(crate) fn find_multi_bytes(
         {
             if use_two_byte {
                 if rest.len() >= 17 {
-                    // SAFETY: NEON mandatory on AArch64, `active.len() in 3..=8`, all needles `len >= 2`, `rest.len() >= 17`.
+                    // SAFETY: NEON is mandatory on all aarch64 targets, `active.len() in 3..=8`,
+                    // all needles `len >= 2`, `rest.len() >= 17`.
                     return unsafe { teddy2_neon(rest, active, ascii_case) }.map(|rel| start + rel);
                 }
             } else if rest.len() >= 16 {
-                // SAFETY: NEON mandatory on AArch64, `active.len() in 3..=8`, `rest.len() >= 16`.
+                // SAFETY: NEON is mandatory on all aarch64 targets, `active.len() in 3..=8`,
+                // `rest.len() >= 16`.
                 return unsafe { teddy1_neon(rest, active, ascii_case) }.map(|rel| start + rel);
             }
         }
@@ -1326,7 +1326,8 @@ fn teddy1_ssse3(hay: &[u8], needles: &[&[u8]], ascii_case: bool) -> Option<usize
 
 /// 2-byte Slim Teddy on AArch64 NEON (`hay.len() >= 17`, `needles.len() in 3..=8`, all `len >= 2`).
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-unsafe fn teddy2_neon(hay: &[u8], needles: &[&[u8]], ascii_case: bool) -> Option<usize> {
+#[target_feature(enable = "neon")]
+fn teddy2_neon(hay: &[u8], needles: &[&[u8]], ascii_case: bool) -> Option<usize> {
     use crate::strings::search::neon_movemask_nibble;
     use std::arch::aarch64::{
         vandq_u8, vceqzq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vmvnq_u8, vqtbl1q_u8, vshrq_n_u8,
@@ -1361,8 +1362,7 @@ unsafe fn teddy2_neon(hay: &[u8], needles: &[&[u8]], ascii_case: bool) -> Option
         if vmaxvq_u8(cand) == 0 {
             return None;
         }
-        // SAFETY: `vmvnq_u8(vceqzq_u8(cand))` produces `0x00`/`0xFF` lanes.
-        let mut mask = unsafe { neon_movemask_nibble(vmvnq_u8(vceqzq_u8(cand))) };
+        let mut mask = neon_movemask_nibble(vmvnq_u8(vceqzq_u8(cand)));
         if min_lane > 0 {
             mask &= !((1u64 << (min_lane * 4)) - 1);
         }
@@ -1399,7 +1399,8 @@ unsafe fn teddy2_neon(hay: &[u8], needles: &[&[u8]], ascii_case: bool) -> Option
 
 /// 1-byte Slim Teddy on AArch64 NEON (`hay.len() >= 16`, `needles.len() in 3..=8`).
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-unsafe fn teddy1_neon(hay: &[u8], needles: &[&[u8]], ascii_case: bool) -> Option<usize> {
+#[target_feature(enable = "neon")]
+fn teddy1_neon(hay: &[u8], needles: &[&[u8]], ascii_case: bool) -> Option<usize> {
     use crate::strings::search::neon_movemask_nibble;
     use std::arch::aarch64::{
         vandq_u8, vceqzq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vmvnq_u8, vqtbl1q_u8, vshrq_n_u8,
@@ -1422,8 +1423,7 @@ unsafe fn teddy1_neon(hay: &[u8], needles: &[&[u8]], ascii_case: bool) -> Option
         if vmaxvq_u8(cand) == 0 {
             return None;
         }
-        // SAFETY: `vmvnq_u8(vceqzq_u8(cand))` produces `0x00`/`0xFF` lanes.
-        let mut mask = unsafe { neon_movemask_nibble(vmvnq_u8(vceqzq_u8(cand))) };
+        let mut mask = neon_movemask_nibble(vmvnq_u8(vceqzq_u8(cand)));
         if min_lane > 0 {
             mask &= !((1u64 << (min_lane * 4)) - 1);
         }

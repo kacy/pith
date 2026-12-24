@@ -126,6 +126,7 @@ pub(crate) fn pair_second_offset_case(needle: &[u8], ascii_case: bool) -> usize 
 }
 
 /// Exact-byte variant of [`pair_second_offset_case`].
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub(crate) fn pair_second_offset(needle: &[u8]) -> usize {
     pair_second_offset_case(needle, false)

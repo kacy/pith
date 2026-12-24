@@ -114,16 +114,16 @@ pinned to eight cores (16 hardware threads), median wall time:
 
 | Workload | Pith | Go | Rust |
 |---|---:|---:|---:|
-| JSON decode, 20M small objects | 606 ms | 3832 ms | 1129 ms |
-| JSON encode, streaming writer | 52.5 ms | 144 ms | 58.3 ms |
-| Regex matching, log lines | 52 ms | 200 ms | 27 ms |
-| Sort 100k ints, 30 rounds | 86 ms | 513 ms | 62 ms |
-| Levenshtein distance, 6,320 pairs | 1242 ms | 1281 ms | 1125 ms |
-| Search index (BM25), single thread | 357 ms | 359 ms | 303 ms |
-| SHA-512, 256 MB (hash only) | 247 ms | 189 ms | 221 ms |
-| Spawn and await 2M tasks from main | 425 ms | 244 ms | 394 ms |
-| HTTP server, 256 connections | 2.18M req/s | 1.04M req/s (net/http) | 1.82M req/s (hyper) |
-| gRPC unary calls, 16 B (conc 8) | 127.4k/s | 118.6k/s (grpc-go) | 99.8k/s (tonic) |
+| JSON decode, 20M small objects | 600 ms | 3849 ms | 1130 ms |
+| JSON encode, streaming writer | 52.3 ms | 145 ms | 58.2 ms |
+| Regex matching, log lines | 53 ms | 202 ms | 26 ms |
+| Sort 100k ints, 30 rounds | 87 ms | 510 ms | 62 ms |
+| Levenshtein distance, 6,320 pairs | 1244 ms | 1280 ms | 1125 ms |
+| Search index (BM25), single thread | 352 ms | 359 ms | 304 ms |
+| SHA-512, 256 MB (hash only) | 248 ms | 189 ms | 224 ms |
+| Spawn and await 2M tasks from main | 419 ms | 245 ms | 395 ms |
+| HTTP server, 256 connections | 2.19M req/s | 1.04M req/s (net/http) | 1.81M req/s (hyper) |
+| gRPC unary calls, 16 B (conc 8) | 128.2k/s | 119.7k/s (grpc-go) | 100.4k/s (tonic) |
 
 Pith is slower than Go on protobuf decoding, recursive enum trees, large maps
 of heap values, and spawning many tasks from the main thread, and slower than
@@ -135,9 +135,9 @@ comparisons across CLBG kernels, shared runtime workloads, and CLI tools) and
 the commands to rerun them are in [bench/README.md](bench/README.md), and
 [docs/performance.md](docs/performance.md) covers how they are measured.
 
-On the same machine, hello world compiles in about 26 ms (with `ld.lld`),
-the HTTP benchmark server in about 0.46 seconds, and the self-hosted IR
-driver in about 1.60 seconds.
+On the same machine, hello world compiles in 0.026 seconds (with `ld.lld`),
+the HTTP benchmark server in 0.466 seconds, and the self-hosted IR driver in
+1.612 seconds.
 
 ## What it does not do yet
 

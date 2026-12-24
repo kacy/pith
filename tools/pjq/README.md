@@ -35,18 +35,18 @@ cat config.json | ./tools/pjq/pjq -r '.server.host'
 
 ## Benchmarks
 
-Measured on 2026-12-24 on a Ryzen 9 9950X using a 48.3 MB NDJSON file (500,000 event records) and a 9.7 MB JSON array file (100,000 records) on a native Linux filesystem (median of 5 interleaved warm runs, verifying byte-identical stdout across `pjq`, Blood `v0.0.22` `bjq`, and `jq 1.8.2`; `bjq` and `jq` use streaming `reduce (inputs | select(...))` for the count and sum rows):
+Measured on 2026-12-24 (`aac3d97d`) on a Ryzen 9 9950X using a 48.3 MB NDJSON file (500,000 event records) and a 9.7 MB JSON array file (100,000 records) on a native Linux filesystem (median of 5 interleaved warm runs, verifying byte-identical stdout across `pjq`, Blood `v0.0.22` `bjq`, and `jq 1.8.2`; `bjq` and `jq` use streaming `reduce (inputs | select(...))` for the count and sum rows):
 
 | Benchmark | `pjq` | `bjq` (Blood 0.0.22) | `jq 1.8.2` | `pjq/bjq` | `jq/pjq` |
 |---|---:|---:|---:|---:|---:|
-| 500k NDJSON filter + raw extract (`-r`) | 97.61 ms | 43.90 ms | 515.91 ms | 2.22x | 5.29x |
-| 500k NDJSON filter + compact projection (`-c`) | 123.68 ms | 51.33 ms | 628.43 ms | 2.41x | 5.08x |
-| 500k NDJSON filter + count (1w) | 91.66 ms | 221.50 ms | 516.47 ms | 0.41x | 5.63x |
-| 500k NDJSON filter + sum bytes (1w) | 98.60 ms | 238.25 ms | 535.34 ms | 0.41x | 5.43x |
-| 500k NDJSON filter + sum bytes (`-w 8`) | 28.65 ms | 237.10 ms | 535.52 ms | 0.12x | 18.69x |
-| 100k JSON array `.[]` filter + raw (`-r`) | 22.37 ms | 10.66 ms | 127.49 ms | 2.10x | 5.70x |
+| 500k NDJSON filter + raw extract (`-r`) | 91.57 ms | 45.16 ms | 520.03 ms | 2.03x | 5.68x |
+| 500k NDJSON filter + compact projection (`-c`) | 114.26 ms | 51.02 ms | 630.61 ms | 2.24x | 5.52x |
+| 500k NDJSON filter + count (1w) | 83.09 ms | 223.31 ms | 522.57 ms | 0.37x | 6.29x |
+| 500k NDJSON filter + sum bytes (1w) | 91.10 ms | 242.58 ms | 536.19 ms | 0.38x | 5.89x |
+| 500k NDJSON filter + sum bytes (`-w 8`) | 27.49 ms | 239.61 ms | 540.42 ms | 0.11x | 19.66x |
+| 100k JSON array `.[]` filter + raw (`-r`) | 21.58 ms | 10.90 ms | 133.39 ms | 1.98x | 6.18x |
 
-Note on scope: `pjq` implements a focused filter, projection, and aggregation subset rather than the full `jq` programming language that `jq` and `bjq` support. On `-r`, `-c`, and `.[]`, all three tools execute the same filter expression; `pjq` runs 5.1-5.7x faster than `jq` while trailing `bjq` by 2.1-2.4x. On `--count` and `--sum`, `pjq` runs 2.4x faster than `bjq` on one worker (`8.3x` with `-w 8`) and 5.4-18.7x faster than `jq`.
+Note on scope: `pjq` implements a focused filter, projection, and aggregation subset rather than the full `jq` programming language that `jq` and `bjq` support. On `-r`, `-c`, and `.[]`, all three tools execute the same filter expression; `pjq` runs 5.5-6.2x faster than `jq` while trailing `bjq` by 2.0-2.2x. On `--count` and `--sum`, `pjq` runs 2.7x faster than `bjq` on one worker (`8.7x` with `-w 8`) and 5.9-19.7x faster than `jq` (5.5-19.7x faster than `jq` across all six rows).
 
 ## Testing
 

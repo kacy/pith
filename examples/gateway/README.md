@@ -65,54 +65,54 @@ routing could read it as a different path than the gateway checked.
 and `bench/gateway_rust` (Rust `hyper` 1.x on `tokio` + `ring` for ES256). The
 gateway gets 16 hardware threads, and wrk and the backends get the rest. These
 are medians of 3 rotated 5-second runs, from the 2026-12-24 suite run on
-`perf/runtime-speed` (`5cba9658`), on one machine over loopback.
+`perf/stdlib-simd-adoption` (`aac3d97d`), on one machine over loopback.
 
 | Scenario | Connections | | OK req/s | p50 | p99 | Failed | Peak memory |
 |---|---:|---|---:|---:|---:|---:|---:|
-| Plain | 64 | Pith | 687k | 88 us | 0.17 ms | 0 | 11.0 MB |
-| | | Go | 289k | 194 us | 0.95 ms | 0 | 23.1 MB |
-| | | Rust | 578k | 108 us | 0.24 ms | 0 | 12.3 MB |
-| Plain | 256 | Pith | 715k | 360 us | 0.58 ms | 0 | 18.0 MB |
-| | | Go | 399k | 686 us | 4.45 ms | 0 | 39.1 MB |
-| | | Rust | 790k | 303 us | 0.54 ms | 0 | 22.3 MB |
-| Plain | 1024 | Pith | 660k | 1.52 ms | 2.54 ms | 0 | 43.7 MB |
-| | | Go | 349k | 3.61 ms | 22.3 ms | 0 | 100 MB |
-| | | Rust | 955k | 0.94 ms | 21.2 ms | 0 | 65.4 MB |
-| Bearer token | 64 | Pith | 209k | 301 us | 0.58 ms | 0 | 15.3 MB |
-| | | Go | 89k | 628 us | 3.39 ms | 0 | 23.4 MB |
-| | | Rust | 236k | 263 us | 0.69 ms | 0 | 11.7 MB |
-| Bearer token | 256 | Pith | 212k | 1.28 ms | 1.86 ms | 0 | 19.4 MB |
-| | | Go | 159k | 1.48 ms | 6.39 ms | 0 | 40.9 MB |
-| | | Rust | 248k | 0.99 ms | 1.92 ms | 0 | 20.7 MB |
-| Bearer token | 1024 | Pith | 203k | 4.76 ms | 9.03 ms | 0 | 47.1 MB |
-| | | Go | 150k | 6.47 ms | 19.9 ms | 0 | 107 MB |
-| | | Rust | 251k | 3.46 ms | 82.7 ms | 0 | 50.3 MB |
-| Backend killed mid-run | 64 | Pith | 553k | 110 us | 0.24 ms | 0 | 11.4 MB |
-| | | Go | 272k | 208 us | 0.93 ms | 0 | 23.2 MB |
-| | | Rust | 550k | 114 us | 0.39 ms | 0 | 12.9 MB |
-| Backend killed mid-run | 256 | Pith | 565k | 458 us | 0.69 ms | 0 | 19.0 MB |
-| | | Go | 390k | 673 us | 4.08 ms | 0 | 39.1 MB |
-| | | Rust | 603k | 454 us | 0.85 ms | 0 | 26.6 MB |
-| Backend killed mid-run | 1024 | Pith | 533k | 2.02 ms | 3.64 ms | 0 | 47.3 MB |
-| | | Go | 348k | 3.58 ms | 21.4 ms | 0 | 94.5 MB |
-| | | Rust | 596k | 1.85 ms | 26.6 ms | 0 | 88.8 MB |
+| Plain | 64 | Pith | 692k | 87 us | 0.16 ms | 0 | 10.9 MB |
+| | | Go | 285k | 198 us | 0.95 ms | 0 | 21.9 MB |
+| | | Rust | 580k | 107 us | 0.22 ms | 0 | 12.2 MB |
+| Plain | 256 | Pith | 735k | 357 us | 0.54 ms | 0 | 17.7 MB |
+| | | Go | 400k | 672 us | 4.51 ms | 0 | 36.1 MB |
+| | | Rust | 801k | 307 us | 0.53 ms | 0 | 24.3 MB |
+| Plain | 1024 | Pith | 678k | 1.49 ms | 2.34 ms | 0 | 42.5 MB |
+| | | Go | 352k | 3.51 ms | 21.0 ms | 0 | 98.0 MB |
+| | | Rust | 962k | 0.96 ms | 3.23 ms | 0 | 63.6 MB |
+| Bearer token | 64 | Pith | 213k | 295 us | 0.54 ms | 0 | 15.5 MB |
+| | | Go | 88k | 632 us | 3.40 ms | 0 | 23.0 MB |
+| | | Rust | 236k | 264 us | 0.66 ms | 0 | 11.4 MB |
+| Bearer token | 256 | Pith | 217k | 1.24 ms | 1.68 ms | 0 | 18.9 MB |
+| | | Go | 160k | 1.49 ms | 6.12 ms | 0 | 39.7 MB |
+| | | Rust | 248k | 1.00 ms | 1.87 ms | 0 | 21.0 MB |
+| Bearer token | 1024 | Pith | 207k | 4.70 ms | 8.26 ms | 0 | 45.7 MB |
+| | | Go | 151k | 6.43 ms | 18.9 ms | 0 | 106 MB |
+| | | Rust | 252k | 3.66 ms | 9.49 ms | 0 | 49.9 MB |
+| Backend killed mid-run | 64 | Pith | 581k | 108 us | 0.21 ms | 0 | 11.1 MB |
+| | | Go | 275k | 208 us | 0.89 ms | 0 | 22.9 MB |
+| | | Rust | 565k | 110 us | 0.26 ms | 0 | 13.2 MB |
+| Backend killed mid-run | 256 | Pith | 596k | 444 us | 0.60 ms | 0 | 18.6 MB |
+| | | Go | 392k | 676 us | 4.24 ms | 0 | 38.2 MB |
+| | | Rust | 634k | 422 us | 0.58 ms | 0 | 25.8 MB |
+| Backend killed mid-run | 1024 | Pith | 552k | 1.90 ms | 2.84 ms | 0 | 46.2 MB |
+| | | Go | 350k | 3.54 ms | 21.1 ms | 0 | 94.2 MB |
+| | | Rust | 640k | 1.79 ms | 23.9 ms | 0 | 85.0 MB |
 
-Against Go, Pith forwards plain requests 2.38x as fast at 64 connections,
-1.79x at 256 and 1.89x at 1024, with a p99 5.5 to 8.8x lower and 52 to 56%
+Against Go, Pith forwards plain requests 2.43x as fast at 64 connections,
+1.84x at 256 and 1.93x at 1024, with a p99 5.9 to 9.0x lower and 50 to 57%
 less memory. With a token to check, where most of the time goes to ES256
-verification, Pith is 2.34x ahead of Go at 64 connections and 1.33 to 1.35x
-ahead at 256 and 1024, with a p99 2.2 to 5.8x lower and 34 to 56% less memory.
+verification, Pith is 2.43x ahead of Go at 64 connections and 1.36 to 1.37x
+ahead at 256 and 1024, with a p99 2.3 to 6.3x lower and 33 to 57% less memory.
 Against Rust (`hyper` + `ring`), Pith is 1.19x faster at 64 connections plain
-(687k vs 578k req/s) with 1.4x lower p99, and edges out Rust on failover at 64
-connections (553k vs 550k req/s), while Rust scales further at 256-1024
-connections (790k/955k vs 715k/660k plain and 248k-251k vs 212k-203k with
-ES256 auth). Pith uses 11 to 33% less memory than Rust on plain forwarding at
-every connection count (and 11 to 47% less on failover), keeps 1024-connection
-plain p99 8.4x lower (2.54 ms vs 21.2 ms), holds ES256 auth p99 below Rust at
-every connection count (0.58, 1.86, and 9.03 ms vs 0.69, 1.92, and 82.7 ms),
-and keeps failover p99 below Rust at every connection count (0.24, 0.69, and
-3.64 ms vs Rust's 0.39, 0.85, and 26.6 ms). None of the three lost a request
-when a backend died.
+(692k vs 580k req/s) with 1.4x lower p99, and beats Rust on failover at 64
+connections (581k vs 565k req/s), while Rust scales further at 256-1024
+connections (801k/962k vs 735k/678k plain and 248k-252k vs 217k-207k with
+ES256 auth). Pith uses 10 to 33% less memory than Rust on plain forwarding at
+every connection count (and 16 to 46% less on failover), holds lower plain p99
+at 64 and 1024 connections (0.16 vs 0.22 ms and 2.34 vs 3.23 ms, essentially
+tied at 256), holds ES256 auth p99 below both Go and Rust at every connection
+count (0.54, 1.68, and 8.26 ms vs Rust's 0.66, 1.87, and 9.49 ms), and holds
+1024-connection failover p99 8.4x lower than Rust (2.84 ms vs 23.9 ms, 7.4x
+lower than Go). None of the three lost a request when a backend died.
 
 The 2026-12-09 Wave 1 pass (`#1561`-`#1567`, `eb2635ef`) lifted plain
 forwarding from 611k/657k/607k to 648k/692k/647k req/s (+5.4 to +6.6%),

@@ -20,7 +20,7 @@
 from types import TypeInfo, ti_struct, ti_enum, ti_function, ti_optional, ti_result, ti_tuple, ti_task, add_type_info, set_type_info, register_type_name, register_qualified_type_name, lookup_type_id, lookup_qualified_type_id, lookup_entry_type_id, get_type_info, get_type_name, is_numeric_type, is_integer_type, is_error_type, is_none_type, initialize_type_table, TypeTableSnapshot, take_type_table_snapshot, restore_type_table_snapshot, TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, TID_ERR, TID_NONE, type_text
 from scope import reset_scope_arena, create_scope, binding_shadows_enclosing_local, binding_rebinds_capture, binding_is_captured_past, define_binding, define_binding_at, lookup_binding, lookup_binding_index, lookup_binding_decl_node, binding_module_of_decl, lookup_binding_decl_node_in_module, binding_is_module_level, binding_is_local, set_binding_type_at, lookup_binding_owned_by, lookup_binding_index_preferring, binding_type_at, binding_decl_node_at, module_declared_top_level, set_defining_module, is_binding_mutable, get_scope_return_type, is_in_loop_scope, create_function_scope, create_loop_scope, ScopeSnapshot, take_scope_snapshot, restore_scope_snapshot
 from ast import Node, get_node, node_kind, node_value, node_child_count, node_child, append_node_child, from_import_names, from_import_name_aliases, from_import_alias_receiver, unwrap_pub, unwrap_tail_match, binding_name, strip_generic_params
-from errors import Diagnostic
+from errors import Diagnostic, has_errors
 from lexer import int_literal_magnitude
 from checker_modules import module_generic_target_name, module_default_alias, module_import_target_name, split_qualified_name, split_variant_pattern_name
 import checker_tables as ct
@@ -62,7 +62,7 @@ mut generic_inference_subst: Map[String, Int] := {}
 # the value expression the arm helper just typed, or -1 for a block arm or
 # an empty body. the match and select expression checkers read it straight
 # after each arm, so a branch can be recorded as widening into the optional
-# the arms settle on (see mark_widened_branches).
+# the arms settle on (see settle_branches).
 mut last_branch_value_expr := -1
 # set when a pattern binding is refused for naming a variant, so the match
 # that holds it does not also call the arms after it unreachable.
@@ -241,10 +241,18 @@ pub mut interface_coercions: Map[Int, Int] := {}
 mut literal_targets: Map[Int, Int] := {}
 # bindings declared from an empty collection literal with no annotation
 # (`mut tasks := []`), keyed by binding arena index, valued with the
-# literal's node index. such a binding has no element type yet; the
-# first push/insert/add supplies one, and the entry is dropped once the
-# binding is retyped. see refine_empty_literal_binding.
+# literal's node index. such a name is open: it has no element type until the
+# first use that names one, and the entry is dropped then. see
+# settle_open_binding.
 mut open_empty_literal_bindings: Map[Int, Int] := {}
+# empty literals, and uses of open names, that had no type when they were
+# checked. one that still has none when the walk ends is an error. see
+# finish_empty_literals.
+mut untyped_empties: List[Int] := []
+# receivers of `len`, `is_empty` and `clear` on an open name, with the literal
+# the name is bound to. those three need no element type, so the receiver
+# takes the literal's type once the walk ends.
+mut unsettled_receivers: Map[Int, Int] := {}
 
 # the error type of the `catch err:` block being checked
 mut caught_error_type := TID_ERR
@@ -347,6 +355,8 @@ pub fn initialize_checker(file_path: String):
     interface_coercions.clear()
     literal_targets.clear()
     open_empty_literal_bindings.clear()
+    untyped_empties.clear()
+    unsettled_receivers.clear()
     module_aliases.clear()
     generic_named_import_entries.clear()
     generic_wildcard_import_entries.clear()
@@ -1256,10 +1266,7 @@ fn register_struct_declaration(node_idx: Int, node: Node):
                     enter_guard_lambda()
                     default_tid := c_check_expr(cn.children[1], current_scope)
                     leave_guard_lambda()
-                    # `= {}` takes the field's type, as a constructor argument does
-                    if is_error_type(default_tid):
-                        if not reject_untyped_collection(cn.children[1], default_tid, ftid, current_scope, "E219", "default for field '" + fname + "': "):
-                            propagate_empty_collection_literal(cn.children[1], ftid)
+                    reject_untyped_collection(cn.children[1], default_tid, ftid, current_scope, "E219", "default for field '" + fname + "': ")
                     if optional_target_accepts_value(cn.children[1], default_tid, ftid):
                         struct_field_default_nodes.insert(base_name + "." + fname, cn.children[1])
                     elif is_error_type(default_tid) == false and default_tid != ftid:
@@ -2317,9 +2324,7 @@ fn check_generic_struct_non_param_fields(node: Node):
             enter_guard_lambda()
             default_tid := c_check_expr(cn.children[1], current_scope)
             leave_guard_lambda()
-            if is_error_type(default_tid):
-                if not reject_untyped_collection(cn.children[1], default_tid, ftid, current_scope, "E219", "default for field '" + fname + "': "):
-                    propagate_empty_collection_literal(cn.children[1], ftid)
+            reject_untyped_collection(cn.children[1], default_tid, ftid, current_scope, "E219", "default for field '" + fname + "': ")
             if not optional_target_accepts_value(cn.children[1], default_tid, ftid) and not is_error_type(default_tid) and not is_error_type(ftid) and default_tid != ftid:
                 if not types_structurally_equal(default_tid, ftid):
                     report_error_at(cn.children[1], "E219", "default for field '" + fname + "' must be " + type_text(ftid) + ", got " + type_text(default_tid))
@@ -3661,38 +3666,114 @@ fn struct_min_required_fields(struct_name: String, info: TypeInfo) -> Int:
             break
     return min_required
 
-# record a collection literal's type as the annotated one, and push the
-# expected element type into any collection literal nested inside it. a
-# literal takes its own type from its elements, so `[[1, none]]` under a
-# List[List[Int?]] annotation would type the inner list List[Int] and
-# lose the optional; the emitter wraps elements from the container's
-# recorded type, so recording the right type on every nested literal is
-# what makes deep literals build correct values.
-# give an empty (or otherwise untyped) collection literal the type it is being
-# stored into. an empty literal has nothing to infer an element type from, so it
-# checks as an error and the emitter falls back to an untagged container — one
-# that does not retain what gets pushed into it. an annotated binding already
-# did this; a struct field is the other place a literal has a declared type
-# waiting for it.
-fn propagate_empty_collection_literal(value_idx: Int, expected_tid: Int):
-    if expected_tid < 0:
-        return
+# the binding of an open name, one bound to an empty literal with no type yet
+# (`e := []`), or -1.
+fn open_binding(value_idx: Int, scope_id: Int) -> Int:
     node := get_node(value_idx)
-    if node.kind == "list" or node.kind == "map" or node.kind == "set":
-        propagate_expected_collection_type(value_idx, expected_tid)
+    if node.kind != "ident" or scope_id < 0:
+        return -1
+    binding_index := lookup_binding_index(scope_id, node.value)
+    if binding_index >= 0 and open_empty_literal_bindings.contains_key(binding_index):
+        return binding_index
+    return -1
 
 # the collection literal behind a value that has no type yet, or -1. an empty
-# literal written in place counts, and so does a name still bound to one that
-# nothing has been stored into (`e := []`).
+# literal written in place counts, and so does an open name.
 fn untyped_collection_literal(value_idx: Int, scope_id: Int) -> Int:
     node := get_node(value_idx)
     if node.kind == "list" or node.kind == "map" or node.kind == "set":
         return value_idx
-    if node.kind == "ident" and scope_id >= 0:
-        binding_index := lookup_binding_index(scope_id, node.value)
-        if binding_index >= 0 and open_empty_literal_bindings.contains_key(binding_index):
-            return open_empty_literal_bindings[binding_index]
+    binding_index := open_binding(value_idx, scope_id)
+    if binding_index >= 0:
+        return open_empty_literal_bindings[binding_index]
     return -1
+
+# the container an empty literal builds when it is stored into `target_tid`:
+# the target, or what it wraps in an optional or a result. `{}` is the only
+# spelling of an empty set. TID_ERR when the literal cannot build the target.
+fn container_for_empty_literal(literal_idx: Int, target_tid: Int) -> Int:
+    if target_tid < 0 or is_error_type(target_tid):
+        return TID_ERR
+    info := get_type_info(target_tid)
+    if info.kind == "optional" or info.kind == "result":
+        return container_for_empty_literal(literal_idx, info.inner)
+    kind := node_kind(literal_idx)
+    if info.kind == kind or (kind == "map" and info.kind == "set"):
+        return target_tid
+    return TID_ERR
+
+# an empty literal has nothing to infer an element type from, so it takes the
+# type of the place it is stored into, which the site noted before it checked
+# the value (see literal_targets).
+fn type_empty_literal(literal_idx: Int) -> Int:
+    tid := container_for_empty_literal(literal_idx, literal_targets.get_default(literal_idx, TID_ERR))
+    if is_error_type(tid):
+        untyped_empties.push(literal_idx)
+    return tid
+
+# the same for an open name: the first place it is stored into types the
+# binding, and the literal with it.
+fn type_open_name(name_idx: Int, scope_id: Int) -> Int:
+    binding_index := open_binding(name_idx, scope_id)
+    if binding_index < 0:
+        return TID_ERR
+    tid := container_for_empty_literal(open_empty_literal_bindings[binding_index], literal_targets.get_default(name_idx, TID_ERR))
+    if is_error_type(tid):
+        untyped_empties.push(name_idx)
+        return TID_ERR
+    settle_open_binding(binding_index, tid)
+    return tid
+
+fn settle_open_binding(binding_index: Int, tid: Int):
+    c_set_expr_type(open_empty_literal_bindings[binding_index], tid)
+    set_binding_type_at(binding_index, tid)
+    open_empty_literal_bindings.remove(binding_index)
+
+# type a value that was checked before its target was known: a branch or an
+# element beside a typed one, or an argument of a generic call. only empty
+# literals and open names are checked again, which does nothing but type them.
+fn settle_empty_value(value_idx: Int, target_tid: Int, scope_id: Int):
+    if is_error_type(c_get_expr_type(value_idx)) == false:
+        return
+    mut empties: List[Int] := []
+    for source in value_sources(value_idx):
+        if is_error_type(c_get_expr_type(source)):
+            literal_idx := untyped_collection_literal(source, scope_id)
+            if literal_idx < 0 or node_child_count(literal_idx) > 0:
+                return
+            empties.push(source)
+    for source in empties:
+        note_literal_target(source, target_tid)
+        c_set_expr_type(value_idx, c_check_expr(source, scope_id))
+
+# run once a module, or one instance of a generic body, has been walked. an
+# empty literal that nothing typed would build a container that takes no count
+# for what is stored into it, so the values would be freed while it still held
+# them: it has to be given a type. nothing is said when the program has errors
+# already, since any of them can be why the type is missing.
+fn finish_empty_literals():
+    receivers := unsettled_receivers
+    unsettled_receivers = {}
+    for receiver, literal_idx in receivers:
+        c_set_expr_type(receiver, c_get_expr_type(literal_idx))
+    pending := untyped_empties
+    untyped_empties = []
+    if has_errors(checker_get_diagnostics()):
+        return
+    for idx in pending:
+        # a receiver has no type only when its literal has none, and that one
+        # is reported itself
+        if is_error_type(c_get_expr_type(idx)) and not receivers.contains_key(idx):
+            report_untyped_empty(idx)
+
+fn report_untyped_empty(idx: Int):
+    node := get_node(idx)
+    if node.kind == "ident":
+        report_error_with_fix_at(idx, "E223", "the type of '" + node.value + "' is not known yet: it is bound to an empty literal, and nothing above gives it a type", "write the type where '" + node.value + "' is bound, as in `names: List[String] := []`")
+    elif node.kind == "list":
+        report_error_with_fix_at(idx, "E223", "cannot tell what type this empty `[]` holds", "bind it to a name with a type, as in `names: List[String] := []`")
+    else:
+        report_error_with_fix_at(idx, "E223", "cannot tell what types this empty `{{}}` holds", "bind it to a name with a type, as in `ages: Map[String, Int] := {{}}`")
 
 # the first literal, with the type it was asked to build, that an untyped
 # collection literal cannot build, or (-1, -1) when it fits. a literal fits a
@@ -3755,6 +3836,13 @@ fn reject_untyped_collection(value_idx: Int, actual: Int, expected: Int, scope_i
     report_error_at(at, code, prefix + "type mismatch: expected " + type_text(misfit.1) + ", got " + got)
     return true
 
+# record a collection literal's type as the annotated one, and push the
+# expected element type into any collection literal nested inside it. a
+# literal takes its own type from its elements, so `[[1, none]]` under a
+# List[List[Int?]] annotation would type the inner list List[Int] and
+# lose the optional; the emitter wraps elements from the container's
+# recorded type, so recording the right type on every nested literal is
+# what makes deep literals build correct values.
 fn propagate_expected_collection_type(literal_idx: Int, expected_tid: Int):
     if expected_tid < 0:
         return
@@ -3790,65 +3878,26 @@ fn propagate_expected_collection_type(literal_idx: Int, expected_tid: Int):
         # `add` into it is silently dropped.
         c_set_expr_type(literal_idx, expected_tid)
 
-# give a collection literal written straight into a call or method argument
-# the type the parameter declares. `[]` and `{}` carry no element type of
-# their own, so with nothing to take one from they check as an error and
-# the emitter builds an untagged container — one that takes no count for
-# what is stored into it, leaving every heap element on a count the caller
-# still has to drop. an annotated bind, a `return`, a struct field and an
-# assignment already take their type from context; an argument was the last
-# position that did not.
+# type an argument that had none when it was checked, now that the parameter's
+# type is known. a plain call notes the parameter before it checks the
+# argument, so this is for a generic call, whose parameters settle afterwards.
 #
-# only an *empty* literal is retargeted. an empty one has no elements that
-# could disagree with the parameter, so the recorded type cannot be a lie
-# and no element check is needed; a literal with elements types itself and
-# is left exactly as it was, which keeps a genuinely wrong element type
-# reporting rather than being stamped over. the container this builds is
-# the one the equivalent `mut xs: T := []` then `f(xs)` already builds, so
-# it is a shape the ownership rules cover rather than a new one.
+# a literal with elements types itself, but an empty literal nested inside
+# leaves the whole thing untyped (`f([[]])`). the element walk records the
+# declared type through every nested literal, and a wrong element fails it and
+# leaves the literal as it was.
 fn propagate_empty_argument_collection_type(arg_idx: Int, expected: Int, actual: Int, scope_id: Int):
-    if is_error_type(actual) == false:
-        return
-    if expected < 0:
+    if is_error_type(actual) == false or expected < 0:
         return
     expr_idx := argument_expression_index(arg_idx)
     if reject_untyped_collection(expr_idx, actual, expected, scope_id, "E219", "argument "):
         return
     node := get_node(expr_idx)
-    if node.children.len() != 0:
-        # a literal WITH elements types itself — but an empty literal nested
-        # inside leaves the whole thing error-typed (`f([[]])`), and an
-        # error-typed argument skips the coercion path the mismatch check
-        # would have run. run it here for its recording effect: the element
-        # walk qualifies the literal honestly and records the declared type
-        # through every nested literal, so the inner list is tagged and owns
-        # what is pushed into it. a genuinely wrong element still fails the
-        # coercion and leaves the literal exactly as it was — either way
-        # this path is done.
-        if node.kind == "list" or node.kind == "map" or node.kind == "set":
-            collection_literal_coerces(expr_idx, expected, scope_id)
+    if node.children.len() > 0 and (node.kind == "list" or node.kind == "map" or node.kind == "set"):
+        collection_literal_coerces(expr_idx, expected, scope_id)
         return
-    if node.kind == "list" or node.kind == "map" or node.kind == "set":
-        # an optional-of-container parameter (`f(v: List[String]?)`) declares
-        # the optional, not the container inside it, so an empty literal used
-        # to match nothing and reach the callee as a bare container handle —
-        # which the callee then read as an optional tuple and dereferenced.
-        # take the type from the inner container and mark the argument so the
-        # emitter wraps the tagged container in the Some the callee expects.
-        expected_info := get_type_info(expected)
-        if expected_info.kind == "optional" and expected_info.inner >= 0:
-            inner_info := get_type_info(expected_info.inner)
-            if inner_info.kind == "list" or inner_info.kind == "map" or inner_info.kind == "set":
-                propagate_expected_collection_type(expr_idx, expected_info.inner)
-                # only wrap once the literal really took the inner container's
-                # type. a literal whose spelling does not match it (`{}` against
-                # a `List[T]?`) is left exactly as it was rather than wrapped
-                # around the wrong container.
-                if c_has_expr_type(expr_idx):
-                    if c_get_expr_type(expr_idx) == expected_info.inner:
-                        optional_widened_arguments.insert(expr_idx, true)
-                return
-        propagate_expected_collection_type(expr_idx, expected)
+    settle_empty_value(expr_idx, expected, scope_id)
+    argument_widens_to_optional(expr_idx, c_get_expr_type(expr_idx), expected)
 
 # true when a single value can build an element of the expected type:
 # a nested collection literal recurses, an optional target accepts none
@@ -4030,28 +4079,21 @@ fn check_binding_statement(node_idx: Int, scope_id: Int):
         note_literal_target(node.children[1], annotated)
         mut val_type := c_check_expr(node.children[1], scope_id)
         if is_error_type(annotated) == false:
-            # an empty collection literal types as an error on its own;
-            # under an annotation it takes the annotated type, and the
-            # cache entry is what tells the emitter which container (and
-            # element kind) to construct
             if is_error_type(val_type):
                 if reject_untyped_collection(node.children[1], val_type, annotated, scope_id, "E200", ""):
                     define_binding_at(scope_id, name, annotated, is_mut, node_idx)
                     return
-                if val_node.kind == "list" or val_node.kind == "map" or val_node.kind == "set":
-                    propagate_expected_collection_type(node.children[1], annotated)
                 # `y: Opt[Int] := Opt.Nothing` — the constructor had no
                 # payload argument to infer its instance from, so it typed
                 # as the error wildcard. the annotation IS the instance:
                 # record it on the constructor expression so the match
                 # checker and the emitter both see a typed value.
-                else:
-                    gbase := generic_enum_construction_base(val_node)
-                    if gbase != "":
-                        ainfo := get_type_info(annotated)
-                        if ainfo.kind == "enum" and extract_base_type_name(ainfo.name) == gbase:
-                            c_set_expr_type(node.children[1], annotated)
-                            val_type = annotated
+                gbase := generic_enum_construction_base(val_node)
+                if gbase != "":
+                    ainfo := get_type_info(annotated)
+                    if ainfo.kind == "enum" and extract_base_type_name(ainfo.name) == gbase:
+                        c_set_expr_type(node.children[1], annotated)
+                        val_type = annotated
             if optional_target_accepts_value(node.children[1], val_type, annotated):
                 define_binding_at(scope_id, name, annotated, is_mut, node_idx)
                 return
@@ -4076,8 +4118,8 @@ fn check_binding_statement(node_idx: Int, scope_id: Int):
             c_set_expr_type(node_idx, val_type)
         define_binding_at(scope_id, name, val_type, is_mut, node_idx)
         # an empty collection literal with no annotation has no element
-        # type yet; remember the binding so the first value stored into
-        # it can retype it (refine_empty_literal_binding).
+        # type yet; remember the binding so the first use that names one
+        # can type it (settle_open_binding).
         if is_error_type(val_type):
             val_node := get_node(node.children[0])
             if val_node.children.len() == 0:
@@ -4138,10 +4180,12 @@ fn check_assignment(node: Node, scope_id: Int):
         if checker_lambda_scope >= 0 and binding_is_captured_past(scope_id, target_node.value, checker_lambda_scope):
             report_error_with_fix("E269", "cannot assign to '" + target_node.value + "' inside a closure: a closure captures a copy, so the variable outside would not change", "return the new value from the closure, or keep the state in a struct field or a collection the closure can update")
             return
-    target_type := c_check_expr(target_idx, scope_id)
+    mut target_type := c_check_expr(target_idx, scope_id)
     if node.value == "=":
         note_literal_target(value_idx, target_type)
     val_type := c_check_expr(value_idx, scope_id)
+    if node.value == "=" and is_error_type(target_type):
+        target_type = type_open_target(target_idx, value_idx, val_type, scope_id)
     if target_node.kind == "field_access" and target_node.children.len() >= 1:
         note_field_write(c_get_expr_type(target_node.children[0]), target_node.value, target_idx)
     # a tuple is a value, and nothing stores into one element of it. the store
@@ -4254,23 +4298,6 @@ fn check_return_value_against(expr_idx: Int, actual: Int, expected: Int, scope_i
         return
     actual_node := get_node(expr_idx)
     exp_info := get_type_info(expected)
-    # an empty collection literal in return position takes its type from
-    # the declared return type; recording it lets the emitter create the
-    # container tagged so it owns its elements (`return []` was producing
-    # untagged List[String] buffers).
-    if actual_node.kind == "list" or actual_node.kind == "map" or actual_node.kind == "set":
-        if actual_node.children.len() == 0 and is_error_type(actual):
-            if exp_info.kind == "list" or exp_info.kind == "map" or exp_info.kind == "set":
-                c_set_expr_type(expr_idx, expected)
-                return
-            # into an optional return the literal builds the inner container
-            # and widens into the Some, like any other plain value
-            if exp_info.kind == "optional" and exp_info.inner >= 0:
-                propagate_expected_collection_type(expr_idx, expected)
-                literal_tid := c_get_expr_type(expr_idx)
-                if is_error_type(literal_tid) == false:
-                    argument_widens_to_optional(expr_idx, literal_tid, expected)
-                return
     if actual_node.kind == "none_lit":
         if exp_info.kind == "optional":
             return
@@ -4861,7 +4888,10 @@ fn check_expression_implementation(node_idx: Int, scope_id: Int) -> Int:
     if node.kind == "none_lit":
         return TID_NONE
     if node.kind == "ident":
-        return check_identifier(node_idx, node.value, scope_id)
+        name_type := check_identifier(node_idx, node.value, scope_id)
+        if is_error_type(name_type) and open_empty_literal_bindings.len() > 0:
+            return type_open_name(node_idx, scope_id)
+        return name_type
     if node.kind == "self":
         return check_identifier(node_idx, "self", scope_id)
     if node.kind == "unary":
@@ -4921,6 +4951,8 @@ fn check_expression_implementation(node_idx: Int, scope_id: Int) -> Int:
         lambda_tid := check_lambda_expression(node, scope_id)
         restore_locked_paths(saved_locked)
         return lambda_tid
+    if (node.kind == "list" or node.kind == "map") and node.children.len() == 0:
+        return type_empty_literal(node_idx)
     if node.kind == "list":
         if literal_targets.contains_key(node_idx):
             target := check_interface_collection_literal(node_idx, literal_targets[node_idx], scope_id)
@@ -5863,14 +5895,6 @@ fn check_generic_function_call_explicit(name: String, index_node: Node, arg_indi
     record_generic_call_subst(subst_args)
     queue_function_specialization(decl_idx, -1, subst_args)
 
-    mut arg_types: List[Int] := []
-    for ai in arg_indices:
-        arg_node := get_node(ai)
-        mut arg_expr := ai
-        if arg_node.kind == "arg" and arg_node.children.len() > 0:
-            arg_expr = arg_node.children[0]
-        arg_types.push(c_check_expr(arg_expr, scope_id))
-
     mut param_type_nodes: List[Int] := []
     for child in decl_node.children:
         cn := get_node(child)
@@ -5879,9 +5903,6 @@ fn check_generic_function_call_explicit(name: String, index_node: Node, arg_indi
                 param_type_nodes.push(cn.children[0])
             else:
                 param_type_nodes.push(-1)
-    if arg_types.len() != param_type_nodes.len():
-        report_error("E207", "expected " + param_type_nodes.len().to_string() + " arguments, got " + arg_types.len().to_string())
-        return TID_ERR
 
     signature_scope := enter_signature_scope(decl_idx)
     mut ret_type := TID_VOID
@@ -5896,6 +5917,18 @@ fn check_generic_function_call_explicit(name: String, index_node: Node, arg_indi
         else:
             concrete_params.push(TID_ERR)
     leave_signature_scope(signature_scope)
+
+    mut arg_types: List[Int] := []
+    for ai, i in arg_indices:
+        arg_expr := argument_expression_index(ai)
+        if i < concrete_params.len():
+            note_literal_target(arg_expr, concrete_params[i])
+        arg_types.push(c_check_expr(arg_expr, scope_id))
+        if i < concrete_params.len():
+            propagate_empty_argument_collection_type(ai, concrete_params[i], arg_types[i], scope_id)
+    if arg_types.len() != param_type_nodes.len():
+        report_error("E207", "expected " + param_type_nodes.len().to_string() + " arguments, got " + arg_types.len().to_string())
+        return TID_ERR
 
     # same widening rule as the inferred path: a plain value satisfies an
     # optional parameter once the explicit type args make it concrete.
@@ -6196,11 +6229,9 @@ fn check_named_struct_constructor(name: String, struct_tid: Int, info: TypeInfo,
             expr := provided[fld]
             note_literal_target(expr, info.field_types[idx])
             arg_type := c_check_expr(expr, scope_id)
-            if is_error_type(arg_type):
-                if reject_untyped_collection(expr, arg_type, info.field_types[idx], scope_id, "E219", "field '" + fld + "' "):
-                    idx += 1
-                    continue
-                propagate_empty_collection_literal(expr, info.field_types[idx])
+            if reject_untyped_collection(expr, arg_type, info.field_types[idx], scope_id, "E219", "field '" + fld + "' "):
+                idx += 1
+                continue
             if is_error_type(arg_type) == false:
                 expected := info.field_types[idx]
                 if optional_target_accepts_value(expr, arg_type, expected) == false:
@@ -6236,16 +6267,10 @@ fn check_struct_constructor(name: String, struct_tid: Int, info: TypeInfo, arg_i
         if idx < info.field_types.len():
             note_literal_target(arg_expr_idx, info.field_types[idx])
         arg_type := c_check_expr(arg_expr_idx, scope_id)
-        # an empty collection literal types as an error on its own; against a
-        # field it takes the field's type, and the cache entry is what tells the
-        # emitter which container to build. without it `S([])` produced an
-        # untagged list that never owned what was later pushed into it.
-        if is_error_type(arg_type):
-            if idx < info.field_types.len():
-                if reject_untyped_collection(arg_expr_idx, arg_type, info.field_types[idx], scope_id, "E219", "field '" + info.fields[idx] + "' "):
-                    idx += 1
-                    continue
-                propagate_empty_collection_literal(arg_expr_idx, info.field_types[idx])
+        if idx < info.field_types.len():
+            if reject_untyped_collection(arg_expr_idx, arg_type, info.field_types[idx], scope_id, "E219", "field '" + info.fields[idx] + "' "):
+                idx += 1
+                continue
         if is_error_type(arg_type) == false:
             if idx < info.field_types.len():
                 expected := info.field_types[idx]
@@ -7284,48 +7309,94 @@ fn report_undefined_module_function(alias: String, name: String, arg_indices: Li
                 return
     report_error("E201", message)
 
-# give a binding declared as an empty collection literal its type from
-# the first value stored into it. `mut tasks := []` checks as an error
-# (the literal has nothing to name an element type), so `tasks.push(v)`
-# retypes the binding to List[typeof(v)] here, and records the type on
-# the literal node so the emitter builds a tagged container that retains
-# its elements. returns the collection type, or TID_ERR when the binding
-# is not an open empty literal or the stored value is itself untyped
-# (pushing `none` or another empty literal decides nothing, so the
-# binding stays open for a later, typed store).
-fn refine_empty_literal_binding(name: String, method: String, args: List[Int], scope_id: Int, recv_idx: Int) -> Int:
-    binding_index := lookup_binding_index(scope_id, name)
+# type an open name from the method called on it. `mut tasks := []` has nothing
+# to name an element type, so `tasks.push(v)` makes it a List[typeof(v)].
+# returns the receiver's type, or TID_ERR when the arguments are untyped
+# themselves (pushing `none` or another empty literal decides nothing, so a
+# later store still can).
+fn type_open_receiver(recv_idx: Int, method: String, args: List[Int], scope_id: Int) -> Int:
+    binding_index := open_binding(recv_idx, scope_id)
     if binding_index < 0:
         return TID_ERR
-    if open_empty_literal_bindings.contains_key(binding_index) == false:
+    literal_idx := open_empty_literal_bindings[binding_index]
+    if method == "len" or method == "is_empty" or method == "clear":
+        unsettled_receivers.insert(recv_idx, literal_idx)
+        return TID_ERR
+    tid := container_from_store(node_kind(literal_idx), method, args, scope_id)
+    if is_error_type(tid) == false:
+        settle_open_binding(binding_index, tid)
+        c_set_expr_type(recv_idx, tid)
+    return tid
+
+# the container that has this method for these arguments, when the arguments
+# name every type it needs, or TID_ERR.
+fn container_from_store(literal_kind: String, method: String, args: List[Int], scope_id: Int) -> Int:
+    if args.len() == 0 or args.len() > 2:
+        return TID_ERR
+    first := argument_expression_index(args[0])
+    if args.len() == 1:
+        if literal_kind == "list":
+            if method == "push" or method == "contains" or method == "index_of":
+                return list_holding(c_check_expr(first, scope_id))
+            if method == "extend":
+                return container_of_kind("list", c_check_expr(first, scope_id))
+        elif method == "add" or method == "contains":
+            elem := c_check_expr(first, scope_id)
+            if is_error_type(elem) or reject_unhashable_component(first, elem, "a set element type"):
+                return TID_ERR
+            return intern_set_type(elem)
+        return TID_ERR
+    second := argument_expression_index(args[1])
+    if literal_kind == "list" and method == "insert":
+        return list_holding(c_check_expr(second, scope_id))
+    if literal_kind == "map" and (method == "insert" or method == "get_default" or method == "get_or_insert"):
+        return map_holding(first, c_check_expr(first, scope_id), c_check_expr(second, scope_id))
+    return TID_ERR
+
+fn container_of_kind(kind: String, tid: Int) -> Int:
+    if is_error_type(tid) or get_type_info(tid).kind != kind:
+        return TID_ERR
+    return tid
+
+fn list_holding(elem: Int) -> Int:
+    if is_error_type(elem) or is_none_type(elem):
+        return TID_ERR
+    return intern_list_type(elem)
+
+fn map_holding(key_idx: Int, key_type: Int, value_type: Int) -> Int:
+    if is_error_type(key_type) or is_error_type(value_type) or is_none_type(value_type):
+        return TID_ERR
+    if reject_unhashable_component(key_idx, key_type, "a map key type"):
+        return TID_ERR
+    return intern_map_type(key_type, value_type)
+
+# type an open name from an assignment: `e = xs`, or `m[k] = v`. returns the
+# type of the target, or TID_ERR when it is not an open name.
+fn type_open_target(target_idx: Int, value_idx: Int, value_type: Int, scope_id: Int) -> Int:
+    target := get_node(target_idx)
+    stores_entry := target.kind == "index" and target.children.len() >= 2
+    name_idx := if stores_entry: target.children[0] else: target_idx
+    binding_index := open_binding(name_idx, scope_id)
+    if binding_index < 0 and untyped_empties.contains(name_idx):
+        # the value settled it: `counts[w] = counts.get_default(w, 0) + 1`
+        return c_check_expr(target_idx, scope_id)
+    if binding_index < 0 or is_error_type(value_type):
         return TID_ERR
     literal_idx := open_empty_literal_bindings[binding_index]
-    literal_kind := get_node(literal_idx).kind
-    mut refined := TID_ERR
-    if literal_kind == "list" and method == "push" and args.len() == 1:
-        elem := c_check_expr(argument_expression_index(args[0]), scope_id)
-        if is_error_type(elem) == false:
-            refined = intern_list_type(elem)
-    elif literal_kind == "set" and method == "add" and args.len() == 1:
-        elem := c_check_expr(argument_expression_index(args[0]), scope_id)
-        if is_error_type(elem) == false:
-            if reject_unhashable_component(argument_expression_index(args[0]), elem, "a set element type"):
-                return TID_ERR
-            refined = intern_set_type(elem)
-    elif literal_kind == "map" and method == "insert" and args.len() == 2:
-        key_type := c_check_expr(argument_expression_index(args[0]), scope_id)
-        value_type := c_check_expr(argument_expression_index(args[1]), scope_id)
-        if is_error_type(key_type) == false and is_error_type(value_type) == false:
-            if reject_unhashable_component(argument_expression_index(args[0]), key_type, "a map key type"):
-                return TID_ERR
-            refined = intern_map_type(key_type, value_type)
-    if is_error_type(refined):
+    mut tid := TID_ERR
+    if stores_entry:
+        if node_kind(literal_idx) == "map":
+            tid = map_holding(target.children[1], c_get_expr_type(target.children[1]), value_type)
+    elif container_for_empty_literal(literal_idx, value_type) == value_type:
+        tid = value_type
+    else:
+        report_error_at(value_idx, "E200", "type mismatch: '" + target.value + "' is bound to an empty " + node_kind(literal_idx) + " literal, got " + type_text(value_type))
+    if is_error_type(tid):
         return TID_ERR
-    set_binding_type_at(binding_index, refined)
-    open_empty_literal_bindings.remove(binding_index)
-    c_set_expr_type(literal_idx, refined)
-    c_set_expr_type(recv_idx, refined)
-    return refined
+    settle_open_binding(binding_index, tid)
+    c_set_expr_type(name_idx, tid)
+    c_set_expr_type(target_idx, value_type)
+    return value_type
 
 # whether an enum declaration carries a variant of this name. used to tell
 # a variant constructor on a generic enum's bare name apart from a method
@@ -7606,6 +7677,8 @@ fn check_generic_enum_variant_construction(call_idx: Int, decl_idx: Int, variant
                                 expected_base := extract_base_type_name(get_type_name(payload_types[pi]))
                                 if arg_gbase == expected_base:
                                     c_set_expr_type(arg_exprs[pi], payload_types[pi])
+                            else:
+                                propagate_empty_argument_collection_type(arg_exprs[pi], payload_types[pi], at, scope_id)
                         elif at != payload_types[pi]:
                             # a plain value satisfies an optional payload by
                             # widening, the same rule a binding applies — a
@@ -7742,12 +7815,12 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
 
     mut receiver_type := c_check_expr(node.children[0], scope_id)
     if is_error_type(receiver_type) and recv_node.kind == "ident":
-        # `mut tasks := []` left the binding untyped; the first value
-        # stored into it names the element type. without this, every
-        # later use of the binding stayed silently untyped — awaiting a
-        # task pulled out of such a list lost its result type, and the
-        # ok-payload extraction lowered to an unresolvable call.
-        receiver_type = refine_empty_literal_binding(recv_node.value, method_name, arg_indices, scope_id, node.children[0])
+        receiver_type = type_open_receiver(node.children[0], method_name, arg_indices, scope_id)
+        if unsettled_receivers.contains_key(node.children[0]):
+            expect_no_arguments(method_name, arg_indices)
+            if method_name == "len":
+                return TID_INT
+            return if method_name == "is_empty": TID_BOOL else: TID_VOID
     if is_error_type(receiver_type):
         return TID_ERR
     mut recv_info := get_type_info(receiver_type)
@@ -8982,16 +9055,9 @@ fn check_catch_expression(node: Node, scope_id: Int) -> Int:
     if result_info.kind != "result":
         report_error("E224", "catch requires a result type, got " + type_text(result_type))
         return TID_ERR
-    mut fallback_type := c_check_expr(node.children[1], scope_id)
-    # an empty collection literal (`f() catch []`) has no element type of its
-    # own, so it takes the ok payload's type. without this the whole catch
-    # stayed untyped, and a method called on it (`(f() catch []).len()`)
-    # dispatched without a receiver kind and never released the value.
-    if is_error_type(fallback_type):
-        if reject_untyped_collection(node.children[1], fallback_type, result_info.inner, scope_id, "E200", ""):
-            return TID_ERR
-        propagate_empty_collection_literal(node.children[1], result_info.inner)
-        fallback_type = c_get_expr_type(node.children[1])
+    note_literal_target(node.children[1], result_info.inner)
+    fallback_type := c_check_expr(node.children[1], scope_id)
+    reject_untyped_collection(node.children[1], fallback_type, result_info.inner, scope_id, "E200", "")
     if is_error_type(fallback_type):
         return TID_ERR
     if types_compatible(fallback_type, result_info.inner) == false and not interface_value_accepts(node.children[1], fallback_type, result_info.inner):
@@ -9066,7 +9132,7 @@ fn check_select_expression(node: Node, scope_id: Int) -> Int:
                         result_type = unified
     if result_type == TID_DIVERGE:
         result_type = TID_VOID
-    mark_widened_branches(branch_exprs, branch_types, result_type)
+    settle_branches(branch_exprs, branch_types, result_type, scope_id)
     return result_type
 
 # the type two branches of one expression settle on, or -1 when they cannot.
@@ -9109,9 +9175,16 @@ fn optional_over(tid: Int) -> Int:
 # Some the readers of the whole expect rather than storing the bare value in
 # a slot read as a shell. a `none` branch and an already-optional branch need
 # nothing.
-fn mark_widened_branches(exprs: List[Int], types: List[Int], result_type: Int):
+#
+# a branch that is an empty literal takes its type from the others.
+fn settle_branches(exprs: List[Int], types: List[Int], result_type: Int, scope_id: Int):
     if result_type < 0 or is_error_type(result_type):
         return
+    for e, i in exprs:
+        if e >= 0 and is_error_type(types[i]):
+            if not reject_untyped_collection(e, types[i], result_type, scope_id, "E225", "branch "):
+                settle_empty_value(e, result_type, scope_id)
+                types[i] = c_get_expr_type(e)
     if get_type_info(result_type).kind != "optional":
         return
     for e, i in exprs:
@@ -9263,7 +9336,7 @@ fn check_if_expr_tail(node: Node, start_idx: Int, init_result: Int, branch_exprs
         i += 1
     if result_type == TID_DIVERGE:
         result_type = TID_VOID
-    mark_widened_branches(branch_exprs, branch_types, result_type)
+    settle_branches(branch_exprs, branch_types, result_type, scope_id)
     return result_type
 
 fn check_if_expression(node: Node, scope_id: Int) -> Int:
@@ -9377,7 +9450,7 @@ fn check_match_expression(node_idx: Int, scope_id: Int) -> Int:
     else:
         if result_type == TID_DIVERGE:
             result_type = TID_VOID
-        mark_widened_branches(branch_exprs, branch_types, result_type)
+        settle_branches(branch_exprs, branch_types, result_type, scope_id)
     # exhaustiveness checking
     check_match_exhaustiveness(subject_type, arm_values, arm_patterns)
     checking_tail_match_node = saved_tail_node
@@ -9903,22 +9976,10 @@ fn check_lambda_expression(node: Node, scope_id: Int) -> Int:
                     # a literal body takes the declared return type, as a return
                     # statement's literal does
                     if not matched and (val_node.kind == "list" or val_node.kind == "map" or val_node.kind == "set"):
-                        if val_node.children.len() == 0 and is_error_type(ret_type):
-                            if exp_info.kind == "list" or exp_info.kind == "map" or exp_info.kind == "set":
-                                c_set_expr_type(value_idx, declared_return)
-                                matched = true
-                            elif exp_info.kind == "optional" and exp_info.inner >= 0:
-                                propagate_expected_collection_type(value_idx, declared_return)
-                                literal_tid := c_get_expr_type(value_idx)
-                                if is_error_type(literal_tid) == false:
-                                    argument_widens_to_optional(value_idx, literal_tid, declared_return)
-                                matched = true
-                        if not matched:
-                            mut literal_target := declared_return
-                            if exp_info.kind == "result":
-                                literal_target = exp_info.inner
-                            if collection_literal_matches_target(value_idx, literal_target, block_scope):
-                                matched = true
+                        mut literal_target := declared_return
+                        if exp_info.kind == "result":
+                            literal_target = exp_info.inner
+                        matched = collection_literal_matches_target(value_idx, literal_target, block_scope)
                     if not matched and val_node.kind == "none_lit" and exp_info.kind == "optional":
                         matched = true
                     if not matched and (is_error_type(ret_type) or ret_type == declared_return or types_structurally_equal(ret_type, declared_return)):
@@ -9999,34 +10060,22 @@ fn note_literal_target(value_idx: Int, target_tid: Int):
     if kind == "call" or kind == "method_call" or kind == "field_access":
         literal_targets.insert(value_idx, target_tid)
         return
-    if kind == "if_expr" or kind == "if_let_expr":
-        n := get_node(value_idx)
-        first_branch := if kind == "if_let_expr": 2 else: 1
-        mut i := first_branch
-        while i < n.children.len():
-            child := n.children[i]
-            cn := get_node(child)
-            if cn.kind == "elif_branch":
-                if cn.children.len() >= 2:
-                    note_literal_target(cn.children[1], target_tid)
-            elif cn.kind == "elif_let_branch":
-                if cn.children.len() >= 3:
-                    note_literal_target(cn.children[2], target_tid)
-            else:
-                note_literal_target(child, target_tid)
-            i += 1
+    if kind == "if_expr" or kind == "if_let_expr" or kind == "match_expr" or kind == "body" or kind == "grouped":
+        for source in value_sources(value_idx):
+            note_literal_target(source, target_tid)
         return
-    # an inline `=> expr` arm wraps its value in a body node
-    if kind == "body":
-        if node_child_count(value_idx) > 0:
-            note_literal_target(node_child(value_idx, 0), target_tid)
+    if kind == "ident":
+        if open_empty_literal_bindings.len() > 0:
+            literal_targets.insert(value_idx, target_tid)
         return
-    # each arm's value is the match's value; its last child is the value
-    if kind == "match_expr":
-        for arm_idx in get_node(value_idx).children:
-            arm := get_node(arm_idx)
-            if arm.kind == "arm" and arm.children.len() > 0:
-                note_literal_target(arm.children[arm.children.len() - 1], target_tid)
+    # a lambda that declares no return type takes it from the function type
+    # it is stored into
+    if kind == "lambda":
+        target := get_type_info(target_tid)
+        parts := get_node(value_idx).children
+        returns := parts.filter(fn(part: Int) => node_kind(part) == "returns")
+        if target.kind == "function" and returns.is_empty() and parts.len() > 0:
+            note_literal_target(parts[parts.len() - 1], target.return_type)
         return
     # a literal's elements are stored into the target's element positions
     mut info := get_type_info(target_tid)
@@ -10049,6 +10098,31 @@ fn note_literal_target(value_idx: Int, target_tid: Int):
         for child, i in node.children:
             if i < info.elements.len():
                 note_literal_target(child, info.elements[i])
+
+# the expressions a value comes from: the branches of an `if` or a `match`,
+# however deep, or the value itself.
+fn value_sources(value_idx: Int) -> List[Int]:
+    mut sources: List[Int] := []
+    collect_value_sources(value_idx, sources)
+    return sources
+
+fn collect_value_sources(value_idx: Int, sources: List[Int]):
+    node := get_node(value_idx)
+    if node.kind == "if_expr" or node.kind == "if_let_expr":
+        first_branch := if node.kind == "if_let_expr": 2 else: 1
+        for child, i in node.children:
+            if i >= first_branch:
+                collect_value_sources(child, sources)
+    elif node.kind == "match_expr":
+        for child in node.children:
+            if node_kind(child) == "arm":
+                collect_value_sources(child, sources)
+    # an arm and an elif end in their value, and an inline arm wraps it in a
+    # body
+    elif node.children.len() > 0 and (node.kind == "arm" or node.kind == "elif_branch" or node.kind == "elif_let_branch" or node.kind == "body" or node.kind == "grouped"):
+        collect_value_sources(node.children[node.children.len() - 1], sources)
+    else:
+        sources.push(value_idx)
 
 # the instance of generic struct `decl_idx` a constructor call is stored
 # into, through a result or optional, or -1 when its target is not one
@@ -10101,9 +10175,6 @@ fn check_interface_element(value_idx: Int, iface_tid: Int, scope_id: Int):
 
 fn check_list_expression(node: Node, scope_id: Int) -> Int:
     tid_err := lookup_type_id("<error>")
-    if node.children.len() == 0:
-        # empty list — type comes from annotation context
-        return tid_err
     # check all elements
     mut elem_type := tid_err
     mut saw_none := false
@@ -10125,12 +10196,12 @@ fn check_list_expression(node: Node, scope_id: Int) -> Int:
         return intern_list_type(element_type_with_none(elem_type))
     if is_error_type(elem_type):
         return tid_err
+    for child in node.children:
+        settle_empty_value(child, elem_type, scope_id)
     return intern_list_type(elem_type)
 
 fn check_map_expression(node: Node, scope_id: Int) -> Int:
     tid_err := lookup_type_id("<error>")
-    if node.children.len() == 0:
-        return tid_err
     mut key_type := tid_err
     mut val_type := tid_err
     mut saw_none_value := false
@@ -10164,6 +10235,9 @@ fn check_map_expression(node: Node, scope_id: Int) -> Int:
         return intern_map_type(key_type, element_type_with_none(val_type))
     if is_error_type(val_type):
         return tid_err
+    for entry_idx in node.children:
+        if node_child_count(entry_idx) >= 2:
+            settle_empty_value(node_child(entry_idx, 1), val_type, scope_id)
     return intern_map_type(key_type, val_type)
 
 fn check_set_expression(node: Node, scope_id: Int) -> Int:
@@ -10517,6 +10591,7 @@ pub fn c_run_module(root_idx: Int) -> List[Diagnostic]:
     snapshot_module_context(root_idx)
     c_register_all(root_idx)
     c_check_all(root_idx)
+    finish_empty_literals()
     drain_generic_body_worklist()
     check_drop_escapes(get_node(root_idx))
     check_generic_drops()
@@ -10724,6 +10799,7 @@ fn walk_specialized_body(decl_idx: Int, decl_node: Node, self_tid: Int, param_ty
         elif cn.kind == "body":
             check_body_holding(decl_node, child, fn_scope)
     check_missing_returns(decl_idx)
+    finish_empty_literals()
 
 ## walk a generic function's body, or a generic method's, with the method's
 ## own type parameters resolving to `concrete_tids`. `self_tid` is the owner
@@ -10852,6 +10928,7 @@ pub fn c_check_method_body_for(method_idx: Int, self_tid: Int, report: Bool):
         prev_reporting = checker_set_reporting(false)
     prev_module := enter_module_context(declaration_module(method_idx))
     check_method_body(get_type_name(self_tid), self_tid, method_idx, method_node)
+    finish_empty_literals()
     enter_module_context(prev_module)
     if report == false:
         checker_set_reporting(prev_reporting)

@@ -1,0 +1,151 @@
+# an empty literal has no element type of its own, so it takes one from the
+# place it is stored into. one built without a type took no count for what was
+# pushed into it: the strings below were freed while the list still held them,
+# and the noise in show() landed in their memory.
+
+struct Box[T]:
+    first: T
+    names: List[String]
+
+struct Tagger:
+    prefix: String
+
+enum Slot[T]:
+    Held(T, List[String])
+    Free
+
+impl Tagger:
+    fn collect[K](key: K, names: List[String]) -> List[String]:
+        fill(names)
+        return names
+
+fn fill(names: List[String]):
+    for i in 0..3:
+        names.push("item-" + i.to_string())
+
+fn show(label: String, names: List[String]):
+    mut noise: List[String] := []
+    for i in 0..50:
+        noise.push("junk-" + i.to_string())
+    print("{label}: {names.join(" ")}")
+
+fn fill_and_show(label: String, names: List[String]):
+    fill(names)
+    show(label, names)
+
+fn generic[K](key: K, names: List[String]) -> List[String]:
+    fill(names)
+    return names
+
+fn maybe[K](key: K, names: List[String]?) -> List[String]:
+    found := names.unwrap_or(["missing"])
+    fill(found)
+    return found
+
+fn same[T](value: T) -> T:
+    return value
+
+fn start(fresh: Bool) -> List[String]:
+    return if fresh: [] else: ["guest"]
+
+fn start_maybe(fresh: Bool) -> List[String]?:
+    return if fresh: [] else: []
+
+fn start_checked(n: Int) -> List[String]!:
+    return if n == 0: [] elif n == 1: ["one"] else: []
+
+fn apply(make: fn(Int) -> List[String]) -> List[String]:
+    names := make(1)
+    fill(names)
+    return names
+
+fn branches(fresh: Bool):
+    fill_and_show("argument", if fresh: [] else: [])
+    bound: List[String] := if fresh: [] else: ["guest"]
+    fill_and_show("binding", bound)
+    picked: List[String] := match fresh:
+        true => []
+        false => []
+    fill_and_show("match", picked)
+    fill_and_show("return", start(fresh))
+    fill_and_show("optional return", start_maybe(fresh).unwrap_or(["missing"]))
+    fill_and_show("result return", start_checked(0) catch ["failed"])
+    # the other branch has the type, and nothing else does
+    beside := if fresh: [] else: ["guest"]
+    fill_and_show("beside a typed branch", beside)
+    nested := [[], ["guest"]]
+    fill_and_show("beside a typed element", nested[0])
+    keyed := {"a": [], "b": ["guest"]}
+    fill_and_show("beside a typed value", keyed["a"])
+
+fn generic_calls():
+    show("inferred", generic(1, []))
+    show("explicit", generic[Int](1, []))
+    show("explicit, named", generic[Int](key: 1, names: []))
+    show("explicit, optional", maybe[Int](1, []))
+    show("inferred, branch", generic(1, if true: [] else: []))
+    typed := same[List[String]]([])
+    fill_and_show("explicit parameter", typed)
+    task := spawn generic[Int](1, [])
+    show("spawned", await task)
+    show("method", Tagger("t").collect[Int](1, []))
+    box := Box[Int](1, [])
+    fill_and_show("constructor", box.names)
+    match Slot.Held(1, []):
+        Slot.Held(_, names) => fill_and_show("enum payload", names)
+        Slot.Free => print("free")
+    show("lambda", apply(fn(n: Int) => []))
+
+# a name bound to an empty literal takes its type from its first use
+fn names():
+    passed := []
+    fill_and_show("passed", passed)
+    generic_passed := []
+    show("passed to a generic", generic[Int](1, generic_passed))
+    optional_passed := []
+    show("passed as an optional", maybe(1, optional_passed))
+    pushed := []
+    for i in 0..3:
+        if pushed.len() < 2:
+            pushed.push("item-" + i.to_string())
+    show("pushed", pushed)
+    seen := []
+    for word in ["a" + "x", "b" + "x", "a" + "x"]:
+        if not seen.contains(word):
+            seen.push(word)
+    show("contains", seen)
+    extended := []
+    extended.extend(["a" + "x", "b" + "x"])
+    show("extended", extended)
+    inserted := []
+    inserted.insert(0, "a" + "x")
+    show("inserted", inserted)
+    mut assigned := []
+    assigned = ["a" + "x"]
+    show("assigned", assigned)
+    ages := {}
+    for name in ["ada", "grace"]:
+        ages[name] = name + "!"
+    show("entries", [ages["ada"], ages["grace"]])
+    counts := {}
+    for word in ["a" + "x", "b" + "x", "a" + "x"]:
+        counts[word] = counts.get_default(word, 0) + 1
+    print("counts: {counts["ax"]} {counts["bx"]}")
+    groups := {}
+    print("empty: {groups.len()} {groups.is_empty()}")
+    groups.insert("a", ["b" + "x"])
+    show("inserted entry", groups["a"])
+    tags := {}
+    print("no tags: {tags.len()}")
+    tags.add("a" + "x")
+    tags.add("a" + "x")
+    print("set: {tags.len()} {tags.contains("ax")}")
+    captured := []
+    add := fn(name: String) => captured.push(name)
+    add("a" + "x")
+    show("captured", captured)
+
+fn main():
+    branches(true)
+    generic_calls()
+    names()

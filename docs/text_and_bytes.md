@@ -45,7 +45,7 @@ These are built in, with no import:
 | Do this | With |
 |---|---|
 | Check | `is_empty()`, `contains(s)`, `starts_with(s)`, `ends_with(s)` |
-| Find | `index_of(s)` and `last_index_of(s)`, which return `-1` if it isn't there |
+| Find | `index_of(s)`, `last_index_of(s)` and `index_of_any(chars)`, which return `-1` if absent |
 | Change | `trim()`, `replace(old, new)`, `to_upper()`, `to_lower()`, `repeat(n)` |
 | Pad | `pad_left(width, fill)`, `pad_right(width, fill)` |
 | Cut | `substring(start, end)`, `split(sep)`, `split_exact(sep)` |
@@ -109,13 +109,61 @@ There's more, such as `dedent`, `indent`, `capitalize`, `center`, `zfill` and `r
 `raw[i]` gives you a byte as an `Int`, from 0 to 255. Go past the end and the program stops.
 `bytes.get(raw, i)` returns 0 there instead.
 
-`Bytes` never change. You also have `bytes.slice(data, start, end)`, `bytes.concat(a, b)`,
-`bytes.eq(a, b)`, `bytes.starts_with(data, prefix)`, `bytes.index_of(data, needle)` and
-`bytes.is_empty(data)`.
+`Bytes` never change. You also have `bytes.empty()`, `bytes.len(data)`,
+`bytes.is_empty(data)`, `bytes.slice(data, start, end)`, `bytes.concat(a, b)`,
+`bytes.eq(a, b)`, `bytes.starts_with(data, prefix)`, `bytes.substring_utf8(data, start, end)`,
+and `bytes.index_of(data, needle)`.
 
 **Important:** don't compare tokens, signatures or other secrets with `bytes.eq` or `==`.
 Use `subtle.equal` from `std.crypto.subtle`. It doesn't stop at the first difference, so the
 timing doesn't tell an attacker how much of a guess was right.
+
+### Search, count and SIMD bitmasks
+
+`std.bytes` includes vectorized scanning, counting, structural indexing and word-read
+helpers for parsers and wire formats:
+
+| Function | What it does |
+|---|---|
+| `index_of(data, needle)`, `index_of_from(data, needle, start)` | First offset of `needle` (from `start`), or `-1` if absent or empty |
+| `index_of_byte(data, byte)`, `index_of_byte_from(data, byte, start)` | First offset of `byte` (`0..=255`), or `-1` |
+| `index_of_ascii_case(data, needle)`, `index_of_ascii_case_from(data, needle, start)` | Case-insensitive ASCII search, or `-1` |
+| `index_of_any(data, needles)`, `index_of_any_from(data, needles, start)` | First offset matching any byte in `needles`, or `-1` |
+| `count_byte(data, byte)`, `count_byte_range(data, byte, start, end)` | Count occurrences of `byte` (`0..=255`) in `data` or clamped `data[start..end)` |
+| `index_of_alt_pair_from(data, a, b, start)`, `index_of_alt_pair_ascii_case_from(data, a, b, start)` | Earliest offset at or after `start` of either `a` or `b` (exact or ASCII case-insensitive), or `-1` |
+| `index_of_multi(data, needles)`, `index_of_multi_from(data, needles, start)`, `index_of_multi_ascii_case_from(data, needles, start)` | Earliest offset of any non-empty needle in `List[Bytes]`, or `-1` |
+| `scan_json_structural(data, start, end, out)` | Scan `data[start..end)` for JSON structural bytes (`{`, `}`, `[`, `]`, `:`, `,` outside strings and unescaped `"`), overwriting `out: List[Int]` with absolute offsets; returns count written or `-1` on a string syntax error |
+| `mask_eq16(data, off, byte)` | 16-bit mask over `data[off..off + 16)` where bit `j` is set iff `data[off + j] == byte` (`0` if out of bounds or `byte` outside `0..=255`) |
+| `mask_any4_16(data, off, b0, b1, b2, b3)` | 16-bit mask over `data[off..off + 16)` where bit `j` is set iff `data[off + j]` matches any of `b0..b3` (`0` if out of bounds) |
+| `mask_lt16(data, off, bound)` | 16-bit mask over `data[off..off + 16)` where bit `j` is set iff `data[off + j] < bound` (unsigned; `0` if out of bounds or `bound <= 0`, `65535` if in bounds and `bound >= 256`) |
+| `read_word(data, off, count)` | Read `count` bytes (`1..=8`) at `off` as one little-endian `Int`, or `0` if out of bounds or `count` is outside `1..=8` |
+
+Pair the 16-byte mask functions with `trailing_zeros()` and `bit_and(mask, mask - 1)` to
+walk matching positions one bit at a time:
+
+```pith
+import std.bytes as bytes
+
+fn main():
+    sample := bytes.from_string_utf8("a,b\n\"\\c012345,a\n")
+    print("any={bytes.index_of_any(sample, bytes.from_string_utf8(",\n"))}")
+    print("newlines={bytes.count_byte(sample, 10)}")
+    print("word={bytes.read_word(sample, 0, 2)}")
+
+    mut mask := bytes.mask_any4_16(sample, 0, 44, 10, 34, 92)
+    mut hits: List[Int] := []
+    while mask != 0:
+        hits.push(mask.trailing_zeros())
+        mask = bit_and(mask, mask - 1)
+    print("{hits}")
+```
+
+```
+any=1
+newlines=2
+word=11361
+[1, 3, 4, 5, 13, 15]
+```
 
 ## Build up bytes
 
@@ -148,14 +196,17 @@ fn main() -> Int!:
 | `take_bytes()` | Hands you the contents and leaves the buffer empty |
 | `len()`, `get(i)`, `set(i, n)` | Size, and one byte at a time |
 | `clear()`, `reset()` | Empties it. They're the same |
-| `free()` | Empties it and gives the memory back now |
+| `free()` | Empties it while keeping the handle usable; backing memory is freed on drop |
 
 The write methods return how many bytes they added. Writing nothing is fine, and returns 0.
+For batch writes without intermediate slices, `ByteBuffer` also has `write_range(src, start, len)`,
+`write_word(word, count)`, `copy_within(src, len)` and `write_json_text(text, lead, lead_len, trail, trail_len)`.
 
 If you know roughly how big it'll get, start with `bytes.buffer_with_capacity(n)`.
 
-`ByteArray` is for bytes you change in place. `bytes.array_filled(count, value)` gives you one
-to start with, and it has `get`, `set`, `push` and `bytes()`.
+`ByteArray` is for bytes you change in place. Start with `bytes.array()`,
+`bytes.array_with_capacity(n)`, `bytes.array_from(data)` or `bytes.array_filled(count, value)`,
+and use `get`, `set`, `push`, `write`, `len`, `clear`, `bytes()` or `pread_from_fd`.
 
 A buffer frees its memory when nothing holds it any more, so you rarely need `free`.
 
@@ -187,6 +238,45 @@ Connection: close
 
 hi
 ```
+
+## Encode bytes as text
+
+`std.encoding` converts between `Bytes` and common wire formats:
+
+| Format | Functions |
+|---|---|
+| Base64 (standard, URL-safe, unpadded) | `b64_encode`, `b64_encode_string`, `b64_decode`, `b64_decode_ignore_ws`, `b64_decode_utf8`, `b64_url_encode`, `b64_url_decode`, `b64_raw_encode`, `b64_raw_decode`, `b64_url_raw_encode`, `b64_url_raw_decode` |
+| Base32 (RFC 4648 and base32hex) | `base32_encode`, `base32_decode`, `base32_raw_encode`, `base32_raw_decode`, `base32_hex_encode`, `base32_hex_decode` |
+| Base58 (Bitcoin alphabet) | `base58_encode`, `base58_decode` |
+| Hexadecimal | `to_hex`, `to_hex_upper`, `to_hex_string`, `from_hex`, `from_hex_utf8` |
+| Unsigned LEB128 varints | `varint_encode(value)`, `varint_decode(input)` (returns `VarintResult` with `value` and `read`) |
+| PEM blocks | `pem_encode(kind, body)`, `pem_encode_block(block)`, `pem_decode(text)`, `pem_decode_all(text)` (using `PemBlock`) |
+
+## Match patterns with std.regex
+
+`std.regex` runs a linear-time Pike VM with compile-time DFA and literal prefilters, so no
+pattern can backtrack exponentially:
+
+```pith
+import std.regex as regex
+
+fn main() -> Int!:
+    re := regex.compile("([a-z]+)=([0-9]+)")!
+    if let groups = re.captures("id=42"):
+        print("{groups[1]} -> {groups[2]}")
+    print(re.replace_all("a=1 b=2", "x=0"))
+    return 0
+```
+
+```
+id -> 42
+x=0 x=0
+```
+
+Compile a pattern with `regex.compile(pattern)!`, then call methods on the `Regex`:
+`is_match(input)`, `find(input)`, `find_from(input, start_at)`, `find_pos_from(input, start_at)`,
+`captures(input)`, `find_all(input)`, and `replace_all(input, replacement)`. Unsupported
+features such as backreferences, lookarounds, and lazy quantifiers fail at `compile` time.
 
 ## Related reading
 

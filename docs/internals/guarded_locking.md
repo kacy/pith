@@ -213,6 +213,8 @@ impl Cache:
 After:
 
 ```pith
+import std.time as time
+
 guard jwks_mu:
     mut cached_document: Map[Int, String] := {}
     mut cached_at: Map[Int, Int] := {}

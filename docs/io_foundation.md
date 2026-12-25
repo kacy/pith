@@ -103,6 +103,74 @@ fn main() -> Int!:
 **Important:** call `flush()` before you're done. Closing a buffered writer, or letting go
 of it, throws away what it hasn't written.
 
+## Positional and batch reads
+
+When you want slices out of a regular file without a shared seek position, open a
+`ReadFile` and read at offsets with `pread(2)`:
+
+```pith
+import std.bytes as bytes
+import std.fs as fs
+
+fn main() -> Int!:
+    fs.write("sample.txt", "abcdefghij")!
+    rf := fs.open_read("sample.txt")!
+    defer rf.close()
+    head := rf.pread(0, 4)!
+    buf := bytes.array_with_capacity(16)
+    n := rf.pread_into(buf, 6, 4)!
+    print("{rf.size} {head.to_string_utf8()!} {n} {buf.bytes().to_string_utf8()!}")
+    return 0
+```
+
+```
+10 abcd 4 ghij
+```
+
+`open_read` opens with `O_NONBLOCK` and checks `fstat`, so directories, FIFOs, sockets
+and devices fail instead of blocking. `open_read_nofollow` adds `O_NOFOLLOW` and also
+refuses a trailing symlink. `rf.size` caches the file's byte length from open,
+`pread_into` reuses a `bytes.ByteArray`'s backing capacity, and `ReadFile` closes itself
+when dropped (`close()` closes immediately and a second `close()` is a no-op).
+
+| Call | What it does |
+| --- | --- |
+| `fs.open_read(path)` | Opens a regular file for `pread` / `pread_into` |
+| `fs.open_read_nofollow(path)` | The same, refusing a trailing symlink (`O_NOFOLLOW`) |
+| `fs.read_bytes_range(path, offset, max_len)` | One-shot positional read from a regular file |
+| `fs.read_bytes_batch(paths)` | Reads a list of regular files in one trip; missing or non-regular entries return empty `Bytes` |
+| `fs.read_dir_files(dir_path, names)` | Opens `dir_path` once and reads single-component names with `openat(O_NOFOLLOW \| O_NONBLOCK)`; traversal names, symlinks, non-regular files and oversized entries return empty `Bytes` |
+
+## Directories and file trees
+
+For listing and sizing directory trees:
+
+| Call | What it does |
+| --- | --- |
+| `fs.read_dir(path)`, `fs.read_dir_nofollow(path)` | Direct entries as `Entry` (`path`, `name`, `is_dir`, `size`), following or not following symlinks |
+| `fs.list_typed(path)`, `fs.list_typed_nofollow(path)` | Same shape with `size` set to 0 (no per-file `stat` for regular files and directories) |
+| `fs.list_regular_entries(path)` | Only regular files and real directories, skipping symlinks and special files |
+| `fs.dir_slab(path, flags)` | Packed binary directory listing (`flags`: `1` = size, `2` = follow symlinks, `4` = skip symlinks/special files, `8` = hardlink `(dev, ino)` with size) |
+| `fs.tree_usage(path, max_depth)` | Recursive apparent byte size (depth clamped to `0..=128`), deduplicating hardlinked regular files by `(dev, ino)`; returns `-1` on signed 64-bit overflow |
+| `fs.tree_usage_dedup(path, max_depth)` | Returns `[unique_total: i64 LE]` plus 24-byte `[dev, ino, size]` (`u64 LE`) records for files with `nlink > 1` so callers can deduplicate across roots |
+| `fs.walk(path)` | Preorder tree walk; fails past depth 128 |
+| `fs.walk_contained(path)` | Tree walk for packaging or serving a directory safely |
+| `fs.copy_tree(from, to)` | Recursive tree copy; fails past depth 128 |
+
+Symlinks are handled deliberately across tree operations:
+
+- `fs.walk` lists a symlink as the file or directory it points to, omits broken links, and
+  never descends into symlinked directories (so directory cycles cannot fan out).
+- `fs.walk_contained` requires every symlink to resolve to a regular file inside
+  `fs.real_path(root)`, failing on broken links, links to directories, links outside the
+  root, or links to non-regular files (such as FIFOs or devices).
+- `fs.copy_tree` copies a symlink to a regular file as that file, fails on a symlink to a
+  directory or a broken symlink, and skips non-regular files (FIFOs, sockets, devices,
+  including symlinks pointing to them).
+
+For pattern-based file discovery with `std.glob`, see
+[Command-line tools](tooling_stdlib.md#find-files).
+
 ## Standard input and output
 
 `print` is enough for most output. When you want no newline, or raw bytes:

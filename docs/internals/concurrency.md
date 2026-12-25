@@ -587,7 +587,7 @@ regular file is always reported ready by `epoll` and `kqueue` however slow the
 disk behind it is, and Argon2id password hashing or OS CA bundle loading would
 otherwise block a green worker, so none of them can yield to the reactor
 directly. Instead the call goes to a small pool of ordinary blocking threads
-(started on demand: a 4-thread pool for DNS lookups, a 16-shard x 1-thread
+(started on demand: a 32-thread pool for DNS lookups, a 16-shard x 1-thread
 sharded pool for files so concurrent walks and reads scale without queue
 contention, and a dedicated 4-thread `CRYPTO_POOL` named `"pith-crypto"` that
 offloads Argon2id password hashing and OS CA bundle loading off green workers)

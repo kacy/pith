@@ -110,10 +110,13 @@ with `fs.read(path)!` first and parse the text.
 ### Read a flat file faster
 
 If your document is only `key: value` lines, `scan_scalars(text)` reads it in one pass, up
-to about ten times faster. Check `ok`, then use `string_or`, `int_or` and `bool_or`.
-`decode_scalars(text)` is the same with an error in place of `ok`.
+to about ten times faster. Check `ok`, then use `string_or`, `int_or`, `bool_or`,
+`has_string`, `has_int`, `has_bool`, or `require_string`, `require_int` and
+`require_bool`. `decode_scalars(text)` is the same with an error in place of `ok`.
 
-Anything more, even one float, sets `ok` to false.
+Anything more, even one float, sets `ok` to false. The scanner enforces the same size
+caps (`MAX_DOCUMENT_BYTES`, `MAX_COLLECTION_ENTRIES`, `MAX_KEY_BYTES` and
+`MAX_SCALAR_BYTES`), setting `ok` to false if any of them is exceeded.
 
 ## What you can write
 

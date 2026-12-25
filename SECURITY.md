@@ -38,8 +38,10 @@ and [docs/concurrency.md](docs/concurrency.md) lists the sharing rules.
 
 Every pull request and every push to main runs:
 
-- The count checker (`make count-marks-check-only`). It fails the build if
-  the retains and releases the compiler placed do not balance.
+- The count checker (`make count-marks-check-only`, backed by `PITH_CHECK_COUNTS=1`
+  / `PITH_CHECK_COUNTS=only`). It fails the build if the retains and releases
+  the compiler placed do not balance. `PITH_SHARING_FULL=1` keeps unreachable
+  functions in the sharing pass when auditing library and `std/` modules.
 - Valgrind memcheck over a curated set of programs, and leak-growth
   checks that fail if memory use grows over repeated runs.
 - `make check-no-panics`, which scans the Rust runtime and backend for `panic!`,
@@ -149,16 +151,24 @@ See [docs/failure_isolation.md](docs/failure_isolation.md).
   408. A chunk size is checked against the body limit before it is read,
   and a size near the largest Int gets 413 instead of overflowing. A
   response with such a size fails the client's request the same way.
+  Multipart parsing enforces RFC 2046 section 5.1.1 boundary terminators
+  (rejecting prefix collisions and trailing non-LWSP bytes) and caps part
+  count (`MAX_MULTIPART_PARTS = 4096`), and fixed-length file responses fail
+  instead of truncating silently when a file ends before `Content-Length`.
 - HTTP/2: at most 128 concurrent streams per connection (counting
   `inflight_handlers` against the cap) and capped header lists, with
   a 64 KiB cap on the local HPACK encoder table. Rapid-reset defenses
-  (CVE-2023-44487 / CVE-2025-8671) enforce `MAX_RAPID_RESETS = 256`
-  across both client- and server-initiated stream resets; flood caps
-  (CVE-2019-9512, CVE-2019-9515, CVE-2019-9518) bound control, empty
-  DATA, and ignored frames (`MAX_CONTROL_FRAMES = 1024`,
-  `MAX_EMPTY_DATA_FRAMES = 64`, `MAX_IGNORED_FRAMES = 512`); and
-  non-blocking outbound enqueues from the reader fail fast with
-  `GOAWAY(ENHANCE_YOUR_CALM)`. See [docs/web.md](docs/web.md).
+  (CVE-2023-44487 / CVE-2025-8671) enforce `MAX_RAPID_RESETS = 256` net
+  client- or server-initiated stream resets (offset by completed streams and
+  decaying by `FORGIVEN_RESETS = 25` per 100 ms tick); flood defenses cap
+  control and ignored frames by rate (`MAX_CONTROL_RATE = 4096` frames/s via
+  `ControlMeter`, CVE-2019-9512 / CVE-2019-9515), bound `WINDOW_UPDATE`
+  frames with an earned-credit allowance (`UPDATE_ALLOWANCE = 1024`,
+  CVE-2019-9511), and cap consecutive empty non-`END_STREAM` DATA frames
+  (`MAX_EMPTY_DATA_FRAMES = 64`, CVE-2019-9518); non-blocking outbound
+  enqueues from the reader (with half of `OUTBOUND_CAP = 512` reserved for
+  control frames) fail fast with `GOAWAY(ENHANCE_YOUR_CALM)`. See
+  [docs/web.md](docs/web.md).
 - Templates: a `<%= %>` value is escaped for where it lands. URL
   attribute sanitization decodes HTML character references across
   combined literal and `<%= %>` fragments before `html.safe_url`
@@ -179,8 +189,18 @@ See [docs/failure_isolation.md](docs/failure_isolation.md).
   Pike VM, and a 2-pass checkpointed scan with UTF-8 boundary enforcement on
   `OP_SAVE` and no backtracking, so matching stays linear in the input and
   bounded in memory.
-- YAML: no anchors, aliases or tags, with caps on depth and input
-  size.
+- Filesystem and file I/O: temporary files and directories are created
+  exclusively with `O_CREAT | O_EXCL | O_NOFOLLOW`; directory walks, slabs,
+  and batch reads traverse via `openat` with `O_NOFOLLOW` and
+  `AT_SYMLINK_NOFOLLOW` under a depth cap (`MAX_WALK_DEPTH = 128`); regular
+  file opens use `O_NONBLOCK` plus `fstat` (`S_IFREG`) so FIFOs and devices
+  cannot hang readers (with `fs.open_read_nofollow` adding `O_NOFOLLOW`);
+  and file scanning uses chunked positional `pread(2)` instead of `mmap` so
+  concurrent file truncation cannot raise `SIGBUS`.
+- JSON and YAML: `std.json` enforces strict RFC 8259 syntax, UTF-8 validity,
+  and nesting caps (`MAX_PARSE_DEPTH = 128`, `MAX_ENCODE_DEPTH = 256`).
+  `std.yaml` rejects anchors, aliases and tags, and enforces caps on input
+  size, nesting depth, nodes, collection entries, keys and scalar lengths.
 - XML: `std.xml` rejects DTDs (`<!DOCTYPE`, `<!ENTITY`, `<!ELEMENT`,
   `<!ATTLIST`, `<!NOTATION`) and unknown named entities unconditionally
   (preventing XXE and billion-laughs entity expansion), validates XML 1.0

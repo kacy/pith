@@ -79,7 +79,7 @@ http_server_requests_total{method="GET",route="/",status="200"} 1
 ```
 
 **Important:** both are public if your server is. Keep `/metrics` behind a proxy,
-or start from `web.bare()` to leave them out.
+or start from `web.bare()` to leave `/metrics` out (it still keeps `/healthz`).
 
 ## Facing the internet
 

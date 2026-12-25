@@ -434,9 +434,10 @@ other kinds of test, all wired through the `Makefile`:
   that can stop the process and fails on any site that is not justified in
   place. See below.
 - **The runner's own output.** `make test-runner-goldens` runs
-  `tests/testrunner/fixture.pith` eleven ways through the native `pith test`
-  driver and eight ways through the self-hosted `self-host/pith_main` wrapper,
-  comparing every line against the 12 golden files in
+  `tests/testrunner/fixture.pith` eleven ways and
+  `tests/testrunner/no_tests.pith` once through the native `pith test`
+  driver, plus eight cases through the self-hosted `self-host/pith_main` wrapper,
+  comparing every line against the 13 golden files in
   `tests/testrunner/expected/`. The JSON records are a contract with whatever
   reads them, so they are pinned line for line instead of grepped: a record
   that silently drops a field still passes a grep and breaks every reader.

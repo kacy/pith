@@ -71,10 +71,9 @@ item:
   (`print("overall best: {best.name} ({best.score})")`), and `std.fmt` has
   `format` and the collection helpers.
 - **Generic display.** `"{xs}"` renders lists, maps (sorted keys), sets
-  (sorted), and structs, through a `show()` impl when one exists or a
-  synthesized `Name(field: value)` form otherwise. Tuples do not interpolate
-  yet, and a list or map whose elements are structs prints the element handles
-  rather than the structs.
+  (sorted), and structs (recursively across nested containers and struct
+  elements, through a `show()` impl when one exists or a synthesized
+  `Name(field: value)` form otherwise). Tuples do not interpolate yet.
 - **Collection combinators.** List `.map`, `.filter`, and `.reduce`, built-in
   `.copy()`, `.pop()`, `.extend()`, `Map.get_or_insert()`, and the free
   functions in `std.collections`.

@@ -221,13 +221,16 @@ These don't decode:
 - A `Map` with keys other than `String`, or a list or map of optionals. The
   compiler refuses these. Use `json.parse` and read the document by hand.
 
-If you already have the text, call `json.decode_text[T](text)`.
+If you already have the text, call `json.decode_text[T](text)`; if you have
+UTF-8 `Bytes`, call `json.decode[T](data)`.
 
 ### The JSON node pool
 
-`json.parse` returns a number, a handle into a pool that belongs to the current
-task. Your handlers don't have to think about it. The server empties the pool
-after each request, and `web.parse` cleans up after itself.
+`json.parse(text)` returns a number, a handle into a pool that belongs to the
+current task. `json.parse_bytes(data)` parses UTF-8 `Bytes` directly without
+copying to a `String`, returning `-1` on a parse or UTF-8 error. Your handlers
+don't have to think about the pool: the server empties it after each request,
+and `web.parse` cleans up after itself.
 
 If you call `json.parse` in a long-running task outside a request, the pool
 grows until you say otherwise. Put a scope around the work:
@@ -382,8 +385,9 @@ get around a group.
 
 ### Hand a value to the handler
 
-A guard usually finds out who's calling. Attach that with `with_value`, and read
-it back with `value`:
+A guard usually finds out who's calling. Attach that with `with_value` (which
+returns a copy and leaves the original request unchanged), and read it back with
+`value`:
 
 ```pith
 fn require_token(next: fn(web.Request) -> http.HttpResponse, req: web.Request) -> http.HttpResponse:

@@ -62,9 +62,10 @@ make bootstrap
 
 ## Code in the docs
 
-Every ```` ```pith ```` block in README.md and docs/*.md is type checked by
-`make doc-examples-check`, which CI runs. `pith doc --check file.md` checks one
-file and reports each error at the Markdown file's line and column.
+Every ```` ```pith ```` block in `README.md`, `docs/*.md`, and `docs/book/*.md`
+is type checked by `make doc-examples-check`, which CI runs. `pith doc --check
+file.md` checks one file and reports each error at the Markdown file's line and
+column.
 
 The check reads a block the way a person reads it, so most blocks need no
 markup:
@@ -130,6 +131,19 @@ make refresh-bootstrap-seed     # regenerate, then commit the file
 make check-bootstrap-seed       # does the tracked seed match what this source emits?
 make smoke-bootstrap-seed       # can a fresh clone bootstrap from it?
 ```
+
+When adding a new runtime function that `std/` calls, bootstrap in two steps:
+add the runtime implementation, `cranelift/runtime-abi/{runtime_functions,runtime_ownership}.txt`
+rows, and `self-host/` builtin/lowering declarations first, run
+`cargo build --release` and `make self-host-ir-driver`, then add the callers in
+`std/*.pith`, and finally run `make self-host-ir-driver refresh-bootstrap-seed
+check-bootstrap-seed smoke-bootstrap-seed`.
+
+For runtime, memory, and tooling gates, the main targets are:
+`make check-no-panics`, `make check-tls-barriers`, `make count-marks-check-only`,
+`make rc-check-only`, `make leak-check-only`, `make test-std-self`,
+`make cli-tools-check`, `make lsp-check-only`, `make green-tests`, and
+`make test-cycle-gc`.
 
 Both checks run in CI, and neither one closes the gap by itself. A branch
 regenerates against its own base, so it stays self-consistent and passes even

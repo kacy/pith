@@ -161,7 +161,7 @@ malformed body still lands in the `is_err` branch, so both cases come back as a 
 that is not JSON, with the byte the parser stopped at, and `missing json field: age`
 for an object that leaves a field out.
 
-Under the hood, `web.parse[T]` is just `json.decode_text[T](../req.body())`. Use
+Under the hood, `web.parse[T]` is just `json.decode_text[T](req.body())`. Use
 `json.decode_text` directly when you already have the body text and not a request.
 
 A target's fields may be `Int`, `String`, `Bool`, `Float`, an optional of those
@@ -905,7 +905,7 @@ and the rest.
 then in the query string, as net/http's `FormValue` does. `req.raw.form()`
 returns every value of every field, and `req.raw.post_form()` only the body's.
 A body counts only on `POST`, `PUT` and `PATCH`. See
-[HTTP apps](http_apps.md#forms) for the parsing rules.
+[HTTP apps](../http_apps.md#forms) for the parsing rules.
 
 `req.raw.basic_auth()` reads an `Authorization: Basic` header, and
 `http.basic_auth_challenge(realm)` is the `401` to send when it fails:
@@ -1091,7 +1091,7 @@ connection either way, which it would not if the loop had blocked.
 ### Timeouts and limits
 
 An app carries an `http.ServerConfig` (see
-[HTTP apps](http_apps.md#server-configuration)) that sets the time limits,
+[HTTP apps](../http_apps.md#server-configuration)) that sets the time limits,
 request-size limits and keep-alive policy of every HTTP/1.1 connection `listen`
 and `listen_tls` serve. `web.server_config()` is the default:
 

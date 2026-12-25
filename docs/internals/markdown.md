@@ -611,7 +611,7 @@ of it under a time bound:
 - Nested and mismatched emphasis (`*a **a *a ...`, `*a_ ...`, runs whose
   lengths are multiples of three);
 - Brackets that never close, closers with no opener, `[ (](`, `![[]()` and
-  links left open (`[a](b`, `[a](<b`, `[a](../b()`, `[a](b "`);
+  links left open (`[a](b`, `[a](<b`, `[a](b()`, `[a](b "`);
 - Backtick runs of every length, unclosed comments, processing instructions,
   declarations, CDATA and attribute values, and runs of `<`;
 - Deeply nested block quotes and lists, and blank lines under a deep list;

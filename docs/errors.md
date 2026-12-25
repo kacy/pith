@@ -19,10 +19,10 @@ sharded `guard` count):
 
 | Code | Phase | What it covers |
 |------|-------|----------------|
-| `E240` | parser | An expected token was missing |
-| `E241` | parser | The file ended in the middle of a construct |
-| `E242` | parser | The tokens do not form a valid construct here |
-| `E243` | lexer | An invalid token (a stray character, an unterminated string, or a bad indentation change), a file over 16 MiB, or a file that is not valid UTF-8 |
+| `E240` | parser / checker | An expected token was missing, or a struct constructor named an unknown field |
+| `E241` | parser / checker | The file ended in the middle of a construct, or a struct constructor set a field more than once |
+| `E242` | parser / checker | The tokens do not form a valid construct here, or a struct constructor omitted a required field |
+| `E243` | lexer / checker | An invalid token (a stray character, an unterminated string, or a bad indentation change), a file over 16 MiB, a file that is not valid UTF-8, or a struct constructor mixing positional and named fields |
 
 Each is documented in full below. Codes in the E0xx and E1xx ranges have never
 been emitted and are not reserved for these phases.
@@ -445,17 +445,16 @@ error[E228]: 'Red' is a variant of Color, but a bare name in a pattern is a bind
   fix: write Color.Red to match the variant
 ```
 
-### E229: invalid self usage
+### E229: missing associated type in impl
 
-`self` was used outside of a method body. The error includes a fix
-suggestion.
+An `impl Interface for Type` block omitted a `type Name = ...` declaration required by the
+interface. Add the missing associated type binding inside the `impl` block.
 
 ```
-error[E229]: 'self' can only be used inside a method body
-  1 | fn foo(): self.x
-                ^^^^
-  fix: define methods inside an 'impl' block with 'self' as the first parameter
+error[E229]: impl of Source for Shelf is missing associated type: Item
 ```
+
+(Using `self` outside a method body reports `E201`, `undefined variable: self`.)
 
 ### E230: missing type annotation
 
@@ -472,12 +471,16 @@ error[E231]: return statement outside of function
   fix: 'return' can only be used inside a function body
 ```
 
-### E232: spawn/await type error
+### E232: spawn, await, or select error
 
-A `spawn` or `await` expression has a type error.
+A `spawn`, `await`, or `select` expression is malformed or has a type error:
 
-A spawn's arguments and a method call's receiver are evaluated on the new task, so
-`!` among them has no function to return from. Bind the value before the spawn:
+- `spawn` requires a function call, and `await` requires a `Task[T]` value.
+- `select` requires at least one arm, allows at most one `default` arm and one
+  `timeout` arm, and requires valid `name := ch.recv()`, `ch.send(value)`, or
+  `timeout ms` arm forms.
+- A spawn's arguments and a method call's receiver are evaluated on the new task, so
+  `!` among them has no function to return from. Bind the value before the spawn:
 
 ```
 value := load()!
@@ -548,7 +551,7 @@ error[E238]: unwrap (?) can only be used in functions that return a result type
 
 The `!` operator was used inside a function that does not itself return a result type.
 
-### E240: expected token
+### E240: expected token or unknown struct field
 
 The parser expected a specific token but encountered a different one.
 
@@ -562,11 +565,15 @@ error[E240]: expected a line end after `assert` but found identifier
   fix: to call `assert`, put its arguments in parentheses: `assert(...)`
 ```
 
-### E241: unexpected end of file
+The checker also emits `E240` when a struct constructor names a field the struct
+does not declare (`Point has no field 'z'`).
+
+### E241: unexpected end of file or duplicate struct field
 
 The parser reached the end of the file before a required token or block terminator appeared.
+The checker also emits `E241` when a struct constructor sets the same named field more than once.
 
-### E242: invalid syntax
+### E242: invalid syntax or missing struct field
 
 The parser encountered a token sequence that does not form a valid expression,
 pattern, or declaration. A bare name alone as a statement, such as `x` on its
@@ -577,7 +584,10 @@ patterns more than 256 levels deep, an expression tree deeper than 25,000
 levels (a chain of 25,000 operators or about 8,000 calls), or blocks nested
 more than 1,000 deep. See the compiler input limits in `SECURITY.md`.
 
-### E243: lexer error
+The checker also emits `E242` when a struct constructor omits a required field
+that has no default (`Point: missing field 'y'`).
+
+### E243: lexer error or mixed struct constructor fields
 
 The lexer produced an invalid token: an unterminated string literal, a
 stray character that starts no valid token, a bad indentation change, or a
@@ -599,7 +609,8 @@ dropped.
 
 A source file over 16 MiB, or one that is not valid UTF-8, is reported with
 this code too. The UTF-8 report gives the byte offset of the first invalid
-byte.
+byte. The checker also emits `E243` when a struct constructor mixes positional
+and named fields (`Point: cannot mix positional and named fields`).
 
 ### E245: invalid if let / while let pattern
 

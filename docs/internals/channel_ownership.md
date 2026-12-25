@@ -100,8 +100,12 @@ values left unread when the last handle drops are released with the channel.
 
 ## Limits
 
-- A cycle through a channel's buffer is not visible to the cycle collector, so
-  it leaks like an unmarked cycle (see [ownership.md](ownership.md)).
+- Under `PITH_CYCLE_GC=1`, `Channel[T]` buffers itself as a cycle suspect
+  (`CYCLE_KIND_CHANNEL`) on non-zero release and traces queued buffered and
+  detached unbuffered payloads alongside `List[Channel]`, `Map[K, Channel]`,
+  and closure captures. A cycle whose only edge to a `Channel` lives in a
+  compiler-generated struct, enum, tuple, or optional tracer remains
+  uncollectable and degrades to a leak (see [ownership.md](ownership.md)).
 - The OS-thread backend pays part of the reclamation cost in channel
   throughput. After the change, `chan_fanout` on OS threads measured about 12%
   behind the build that never freed a channel, against a 4 to 5% noise floor.

@@ -112,7 +112,9 @@ Hidden files are skipped, and so are the directories `.git`, `.pith-build`, `tar
 `glob.default_options()` and set `include_hidden`, `ignore_dirs` or `max_depth`, where 0
 means no limit of your own.
 
-More than 128 directories deep is an error. That usually means a link that points back up.
+Symlinks to existing files are matched and non-cyclic symlinked directories are
+followed once per canonical path; broken symlinks and cyclic directory symlinks
+are skipped. A directory tree more than 128 levels deep is an error.
 
 ## Scan text
 

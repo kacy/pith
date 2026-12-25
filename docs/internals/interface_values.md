@@ -144,7 +144,7 @@ already uses, so the function in a slot returns a fallible result as its box.
 
 A slot usually points at the concrete method itself. A method of an
 `impl Iface for T` block keeps the boxed result unless the type's own impl
-declares a method of the same name, as std/io does for its streams. The two
+declares a method of the same name, as `std/io.pith` does for its streams. The two
 then compile to one symbol, which takes the register-result ABI when every
 body under it fits. Direct calls read the register pair, and the slot points
 at `<symbol>.iface`, an adapter that calls the method and folds the pair into

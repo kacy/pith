@@ -205,7 +205,7 @@ hand-written IR tests.)
 The callee is either a declared function whose retkind is `result_reg` or
 `result_reg_f`, or a runtime builtin whose row in `runtime_functions.txt`
 returns `I64,I64` (including both fallible Result builtins and consumed
-zero-allocation optional getters such as `pith_list_get_opt_pair`,
+zero-allocation optional getters such as `pith_list_{get,first,last}_opt_pair`,
 `pith_map_get_*_opt_pair`, and `pith_channel_*_recv_pair`). A `float` payload
 from a runtime builtin arrives as the f64's bits in the second integer word,
 where a `result_reg_f` function returns an actual f64; the consumer handles
@@ -417,9 +417,9 @@ a function it balances, and see whether it flags that function. A mutant
 that releases a null (a local not yet assigned on that path) changes nothing
 and is left out of the score; a retain put before the release tells which
 those are, since the checker reports the extra count only on a value that
-holds one. On `examples/api_gateway`, where 3522 functions balance, it caught
+holds one. On `examples/api_gateway.pith`, where 3522 functions balance, it caught
 233 of 233 such mutants and 413 of 413 over two seeds; on
-`tests/cases/test_process_command` it caught 298 of 298. Before the doubled
+`tests/cases/test_process_command.pith` it caught 298 of 298. Before the doubled
 release that unsettles a later join was reported, the gateway scores were
 248 of 249 and 426 of 427, and 296 of 298.
 
@@ -536,9 +536,11 @@ returns the `(is_ok, payload)` pair in two registers instead, reached by
 `rcall`, so the error carries the runtime's own message. That covers the
 parsers (#1140), the byte-count writes, where an empty write is a success of 0
 (#1153), and the calls that fail for reasons outside the program: opening,
-reading or writing a file by path, connecting, listening, resolving a host name
-and starting a process. The `PAIR_*_FUNCS` tables in `ir_metadata.pith` list
-them by the kind of their ok value. An error about something the caller named
+reading or writing a file by path (including `file_open_regular_read*`,
+`file_pread_*`, `list_dir_slab`, and `fs_tree_usage*`), connecting, listening,
+resolving a host name and starting a process. The `PAIR_*_FUNCS` tables in
+`ir_metadata.pith` list them by the kind of their ok value. An error about
+something the caller named
 reads `<name> failed: <path, address or program>: <reason>`
 (`ffi_util::named_result`). The self-hosted emitter fuses
 `ByteBuffer.write_string_utf8(n.to_string())` directly into
@@ -616,11 +618,20 @@ shapes alongside backend-native inline fast paths:
   while the consumer retains fallback dispatch for older IR tests.
 
 These are distinct from code-generation choices that belong in the back end
-regardless: the consumer inlines `bytes_get`, `bytes_get_strict`, `byte_at`,
-`string_len`, `pith_list_get_value(_unchecked)`, `pith_list_get_value_strict`,
-`rcall ... pith_list_get_opt_pair`, and numeric helpers (`pith_float_to_int`,
-`pith_int_to_float`, `pith_abs`, `min`, `max`, `clamp`) as fast paths, falling
-back to the runtime helper when needed. Inlining and low-level closure
+regardless: the consumer inlines `bytes_get`, `bytes_get_strict`, `bytes_len`,
+`bytes_read_word`, Cranelift `v128` 16-byte SIMD masks (`bytes_mask_eq16`,
+`bytes_mask_any4_16`, `bytes_mask_lt16`), `byte_buffer_{len,write_byte,write_word}`,
+`pith_bytes_data_ptr`, raw load/store helpers (`pith_load_u*`, `pith_store_u64`),
+`byte_at`, `string_len`, `pith_list_len`, `pith_list_get_value(_unchecked)`,
+`pith_list_get_value_strict`, `pith_list_set_value*`,
+`rcall ... pith_list_get_opt_pair`, struct/weak/closure handle helpers
+(`pith_struct_{retain,release,set_dtor}`, weak field ops, `pith_share_into`,
+`pith_closure_{get,set}_env`), and numeric/bit-scan helpers (`pith_float_to_int`,
+`pith_int_to_float`, `pith_int_leading_zeros` via `clz`,
+`pith_int_trailing_zeros` via `ctz`, `sqrt`, `pith_abs`, `min`, `max`, `clamp`)
+as fast paths, falling back to the runtime helper when needed. Inlining,
+parallel Cranelift function compilation, post-lowering CLIF passes (including
+`loop_bce`, `loop_overflow`, and `loop_poll`), and low-level closure
 specialization (`closure_opt`) are the back end's job; language-level type
 dispatch, stdlib fusion, and optional-pair selection live in the self-hosted
 front end.

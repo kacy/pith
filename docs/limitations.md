@@ -106,8 +106,8 @@ edges](book/rough-edges.md).
   there's room to send it. Call `close()` when the other side should see a clean end. A
   few types you always close yourself: `http2.Client`, `term.session.Terminal`,
   `TcpStream`, parser scopes, `concurrent.Ticker` and `CancelToken`. For a
-  `concurrent.Group`, call `wait()` or `cancel()`. `pith lint` warns about one you never
-  close (E307).
+  `concurrent.Group`, call `wait()` or `cancel()`. `pith lint` warns about
+  unclosed parser scopes (E307).
 - **Testing has no benchmarks**. `pith test` can filter, tag, skip and print JSON, and
   it can run one check over many cases. It can't time anything.
 - **JSON decode targets**. `json.decode[T]` fills a struct whose public fields are

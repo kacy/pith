@@ -30,9 +30,12 @@ pith source (.pith)
 ```
 
 Steps 1 through 4 are Pith compiling Pith: the frontend builds itself.
-`make bootstrap` rebuilds the compiler with the Cranelift-compiled version of
-itself, `make bootstrap-ir-checks` verifies the IR contract, its invariants,
-and byte-for-byte fixed-point convergence on the deterministic corpus, and
+`make self-host-ir-driver` rebuilds `self-host/ir_driver`, `make bootstrap`
+rebuilds the compiler with the Cranelift-compiled version of itself,
+`make refresh-bootstrap-seed` / `check-bootstrap-seed` / `smoke-bootstrap-seed`
+maintain and verify the checked-in `self-host/bootstrap/ir_driver.ir` seed,
+`make bootstrap-ir-checks` verifies the IR contract, its invariants, and
+byte-for-byte fixed-point convergence on the deterministic corpus, and
 `make count-marks-check-only` runs the static RC balance/borrow/store verifier
 across the corpus.
 
@@ -69,7 +72,7 @@ lower layer needs to invoke expression lowering:
 ### 3. Rust Cranelift backend & CLI (`cranelift/codegen/`, `cranelift/cli/`)
 
 - **Shared contract modules**: `cranelift/codegen/src/ir_symbols.rs` (all `__*` IR naming conventions), `cranelift/codegen/src/options.rs` (centralized `PITH_*` env knobs), `cranelift/codegen/src/linker.rs`, `cranelift/codegen/src/runtime_imports.rs` & `runtime_ownership.rs` (generated from `cranelift/runtime-abi/*.txt` with O(log N) binary lookup)
-- **IR consumer (`cranelift/codegen/src/ir_consumer/`)**: `ir.rs` (text IR parser & structural validator), `module.rs` (reachability pruning, data/func declarations, startup prologue), `inliner.rs`, `symtab.rs`, `lower/{mod,calls,memory}.rs`, `arith.rs`, `dce.rs`, `fast_paths/{mod,bytes,cfg,closure,cstring,list,structs}.rs`, `passes/{mod,nonneg,scans}.rs`, `passes/closure_opt/{mod,inline,stack_promote,devirt,scalar_replace,ir_cfg}.rs`, `post_passes/{mod,float_regs,handle_checks,loop_bce,loop_cond,loop_hoist,loop_poll,range_check,select_fold,stack_slot_elim}.rs`, `instrumentation.rs`
+- **IR consumer (`cranelift/codegen/src/ir_consumer/`)**: `ir.rs` (text IR parser & structural validator), `module.rs` (reachability pruning, data/func declarations, startup prologue), `inliner.rs` (inlining & parallel Cranelift compilation), `symtab.rs`, `lower/{mod,calls,memory}.rs`, `arith.rs`, `dce.rs`, `fast_paths/{mod,bytes,cfg,closure,cstring,list,structs}.rs`, `passes/{mod,nonneg,scans}.rs`, `passes/closure_opt/{mod,inline,stack_promote,devirt,scalar_replace,ir_cfg}.rs`, `post_passes/{mod,float_regs,handle_checks,loop_bce,loop_cond,loop_hoist,loop_overflow,loop_poll,range_check,select_fold,stack_slot_elim}.rs`, `instrumentation.rs`
 - **Static count checker (`cranelift/codegen/src/count_check/`)**: `ir.rs`, `cfg.rs`, `domain.rs`, `balance/{mod,canon,transfer}.rs`, `loop_borrows.rs`, `untagged_stores.rs`
 - **Native CLI (`cranelift/cli/src/`)**: `main.rs`, `args.rs`, `commands.rs`, `driver.rs` (`ir_driver` discovery, ABI staleness & bootstrap seed handling), `pipeline.rs` (object emission & linking), `toolchain.rs`, `temp_run.rs`
 
@@ -78,7 +81,7 @@ lower layer needs to invoke expression lowering:
 - **ABI single source of truth**: `cranelift/runtime/src/abi.rs` (header layouts, magic values, `PithByteBuffer` layout, and `ListTypeTag` documentation/constants re-exported from `collections/list/mod.rs`, imported directly by `pith-codegen`), `cranelift/runtime/src/child_kind.rs` (cycle-collector & share traversal child-kind codes), `cranelift/runtime-abi/runtime_functions.txt`, `cranelift/runtime-abi/runtime_ownership.txt`
 - **Core memory, RC, diagnostics & values**: `runtime_core/` (`struct_rc.rs`, `struct_weak.rs`, `pool.rs`, `closure.rs`, `cstring.rs`, `cstring_ops.rs`, `primitives.rs`, `tls.rs`), `cycle/` (concurrent cycle collector & tracer table), `share.rs`, `backtrace.rs` (native stack trace capture and `.rodata` symbolization), `failure.rs` (isolated handler trap recovery), `stack_guard.rs`, `overflow_trap.rs`, `quarantine.rs`, `switches.rs`, `strings/`, `bytes/`, `json/`
 - **Collections**: `collections/` (`list/`, `map/`, `set/`, `key.rs`)
-- **Concurrency & I/O**: `concurrency/` (`green/` work-stealing fiber runtime, `channel/`, `task.rs`, `mutex.rs`, `semaphore.rs`, `waitgroup.rs`, `atomic_int.rs`, `blocking.rs`, `scheduler.rs`), `netpoll/` (`epoll` on Linux, `kqueue` on macOS/BSDs, `fallback.rs`, `registry.rs`), `network/`, `host_fs/`, `fdio/`, `process/`, `crypto.rs`, `encoding.rs`, `zstd_codec.rs`, `loom_models/`
+- **Concurrency & I/O**: `concurrency/` (`green/` work-stealing fiber runtime, `channel/`, `task.rs`, `mutex.rs`, `semaphore.rs`, `waitgroup.rs`, `atomic_int.rs`, `blocking.rs`, `scheduler.rs`, `sync_handle.rs`), `netpoll/` (`epoll` on Linux, `kqueue` on macOS/BSDs, `fallback.rs`, `registry.rs`), `network/`, `host_fs/` (`ops.rs`, `handles.rs` `pread(2)` handles, `walk.rs` `openat`/`getdents64`/`statx` traversal, `env.rs`, `env_overlay.rs`), `fdio/`, `process/`, `crypto.rs`, `encoding.rs`, `zstd_codec.rs`, `loom_models/`
 
 ## Ownership boundaries
 

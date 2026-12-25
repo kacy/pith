@@ -313,7 +313,11 @@ me.png: 9 bytes of image/png
 Don't use the name as a path, and don't trust the type.
 
 There's also `multipart_parts()`, `has_multipart_part(name)`, `is_multipart()`,
-and `multipart_text(name)` for a plain field.
+and `multipart_text(name)` for a plain field. Multipart parsing caps uploads at
+4096 parts and enforces RFC 2046 boundary delimiters (requiring a preceding line
+break or start of body and a valid line ending or closing `--` after the
+boundary, so a boundary prefix inside a payload line is not treated as a
+delimiter).
 
 By default the server holds the whole body in memory, up to 10 MB. For bigger
 files, [read the body as it arrives](#streaming-request-bodies).
@@ -428,15 +432,16 @@ app := web.new().get("/assets/*path", asset)
 | Call | What it serves |
 | --- | --- |
 | `http.serve_dir(req, root, name)` | A file under `root`. Safe with a name from the request |
-| `http.serve_file(req, path)` | One file you name |
+| `http.serve_file(req, path)` | One regular file you name, opened once and read with `pread` |
 | `http.serve_content(req, name, modified, content)` | Bytes you have in memory. `modified` is in Unix seconds, and 0 leaves out the date and tag |
 
 **Important:** only `serve_dir` checks the name. It answers 404 to `..`, an
 encoded slash or backslash, and a symbolic link that leads out of `root`. Don't
 build a path from a request and give it to `serve_file`.
 
-A directory gets its `index.html`, or 404. Directories are never listed, and a
-name with a NUL byte gets 400.
+`serve_dir` answers a directory with its `index.html`, or 404; directories are
+never listed. `serve_file` answers 404 for directories and non-regular files
+(such as FIFOs or devices). A path or name holding a NUL byte gets 400.
 
 All three handle the parts browsers and download managers rely on:
 
@@ -520,9 +525,13 @@ http.send_chunked_response_text(writer, "world")!
 http.finish_chunked_response(writer)!
 ```
 
-For files there's `send_static_path(writer, resp, path)`, and
+For files there's `send_file_path(writer, resp, path)`,
+`send_static_path(writer, resp, path)` and
 `send_download_path(writer, resp, path, name)`, which makes the browser save it
-under that name. For events, `sse.start(writer)`, `sse.send(writer, event)`,
+under that name. All three open the regular file once and stream it with
+`pread`, and they (along with `send_file_stream`) fail if the file ends before
+`Content-Length` bytes are written so a truncated file cannot leave a keep-alive
+connection out of sync. For events, `sse.start(writer)`, `sse.send(writer, event)`,
 `sse.send_retry(writer, ms)` and `sse.keep_alive(writer)`.
 
 **Note:** these don't see the request. They add no `Date`, and they'll send a

@@ -25,8 +25,8 @@ ada: 9
 lin: none
 ```
 
-Lists of numbers and strings print too. A list of structs prints memory addresses, so `map` it
-to something readable first.
+Lists of numbers, strings and structs print too. Each struct element uses its `show()` method
+if it defines one, or prints its type name and fields.
 
 When you build text in a loop, use a buffer. Adding to a string copies everything so far, every
 time around:

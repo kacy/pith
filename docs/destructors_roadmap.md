@@ -15,10 +15,11 @@ and the staged plan that came out of it. The hook exists now: a struct can
 `impl Drop`, its `drop` runs from the destructor the compiler already
 attaches, and `std.net.tls.Config` is the first std type on it (the mechanism
 is described in docs/ownership.md, "Destructors"). Since then most of std has
-moved onto it: io readers, writers and buffers, files, processes, byte arrays,
-ECDH key pairs, WebSocket sessions, TLS connections and listeners, HTTP and
-HTTP/2 connections, `http.OpenResponse`, the HTTP client's idle pool, and the
-database connections, transactions and statements. The survey below records what each type lost
+moved onto it: io readers, writers and buffers, `io.FileStream` and
+`fs.ReadFile`, processes, `ByteBuffer` and `ByteArray`, ECDH key pairs,
+WebSocket sessions, TLS connections and listeners, HTTP and HTTP/2 connections,
+`http.OpenResponse`, the HTTP client's idle pool, and the database connections,
+transactions and statements. The survey below records what each type lost
 when a close was skipped before that; stage 2 says which types are done and
 which still close by hand.
 
@@ -406,13 +407,17 @@ the shapes that pin it.
 
 ### Stage 2: make std's resource types single-owner (mostly done)
 
-Status: done for `Config`; the io readers, writers, buffers and cursors, files
+Status: done for `Config`; the io readers, writers, buffers and cursors
+(with `io.BufferedReader` and `io.BufferedWriter` unifying the earlier
+per-source buffered text readers and writers), `io.FileStream`, `fs.ReadFile`,
 and processes (through a shared `io.ProcessHandle` that pipe views keep
-alive), `ByteArray` and `X25519KeyPair`; WebSocket sessions (no close frame on
-drop); `tls.Conn` and `tls.Listener` (`conn_from_handle` and
+alive), `ByteBuffer`, `ByteArray` and `X25519KeyPair`; WebSocket sessions (no
+close frame on drop); `tls.Conn` and `tls.Listener` (`conn_from_handle` and
 `listener_from_handle` were removed, and a dropped conn sends no close_notify);
-`http.ClientConn`, `http.OpenResponse`, `http2.Connection`, the h2 server
-connection and the HTTP client's idle pool; `http2.Stream`, and with it the three gRPC stream types
+`http.ClientConn` (`close()` now frees its reader and writer as well, while its
+destructor closes the socket and its reader and writer drop themselves),
+`http.OpenResponse`, `http2.Connection`, the h2 server connection and the HTTP
+client's idle pool; `http2.Stream`, and with it the three gRPC stream types
 (stream ids are never reused on a connection, so a drop of a stream the
 client already forgot finds nothing, and a dropped open stream queues its
 reset only when the send queue has room); `postgres.Conn`, `mysql.Conn`,

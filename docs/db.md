@@ -51,7 +51,8 @@ mysql://user:password@host:port/dbname
 and don't use one with a `/` in it.
 
 Keep the URL out of your source. When you log it, use `redact_url` from
-`std.db`, which turns `me:pw@` into `***@`. `parse_url` gives you the parts.
+`std.db`, which replaces everything up to the last `@` with `***@` so passwords
+containing `/`, `?`, `#` or `@` do not leak. `parse_url` gives you the parts.
 
 ### Use an encrypted connection
 

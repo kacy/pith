@@ -78,11 +78,13 @@ on all six rows (`16.2-19.0 ms` single-worker and `9.0-9.1 ms` with `-w 8`,
 runs ahead of `ripgrep` on `std/` literal search and 102 MB case-insensitive
 search, and sits within 4% of `ripgrep` on single-worker 102 MB literal search
 (`7.92` vs `7.64 ms`, without `mmap`) and within 8% on 102 MB regex
-`ERROR|WARN` (`11.37` vs `10.54 ms`), while trailing `bgrep`'s `mmap`-backed
-single-file scans; `pfd` beats `fd` on four of six rows and leads `bfd` on
-`std/` and single-worker `/usr/include .h`; and `pdu` runs 3.7-3.8x faster
-than GNU `du` on `/usr/include` and beats `bdu` on `std/`, `self-host/`, and
-single-worker `/usr/include`. Because Blood's HTTP, gRPC, database, and
+`ERROR|WARN` (`11.37` vs `10.54 ms`, with 1w dropping from `15.32` to `10.97 ms`
+in PR #1632), while trailing `bgrep`'s `mmap`-backed single-file scans; `pfd`
+beats `fd` on four of six rows and leads `bfd` on `std/` and single-worker
+`/usr/include .h`; and `pdu` runs `4.1x` faster than GNU `du` on `/usr/include`
+(`18.24` vs `75.59 ms` after PR #1632's cross-worker hardlink deduplication,
+matching `du -sb` to the exact byte) and beats `bdu` on `std/`, `self-host/`,
+and single-worker `/usr/include`. Because Blood's HTTP, gRPC, database, and
 protocol libraries live as separate monorepo packages rather than built-in
 `std` modules and have no ports in our server suites, the server and protocol
 tables remain Pith vs Go vs Rust.

@@ -2,7 +2,7 @@
 
 Fast parallel file finder written in Pith.
 
-Walks directory trees in parallel with `std.fs.list_typed_nofollow` (zero-`stat` `d_type` traversal) and green-thread workers.
+Walks directory trees in parallel with `std.fs.dir_slab` (zero-`stat` `d_type` traversal, excluding symlinks under `-t f` and `-t d` while matching symlink names under untyped and `-e` searches without descending into symlinked directories) and green-thread workers.
 
 ## Build
 

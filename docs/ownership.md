@@ -209,8 +209,9 @@ Call `close()` anyway, or `defer` it, when the other side should see a clean end
 destructor does no network I/O, so a dropped TLS connection sends no goodbye. A
 dropped buffered writer loses whatever you didn't `flush()`.
 
-A few types only close by hand, such as `concurrent.Ticker`. `pith lint` warns when
-you build one and never close it (E307).
+A few types only close by hand, such as `concurrent.Ticker` (call `ticker.stop()`)
+and parser scopes (`json.open_scope()`, `toml.open_scope()`, `yaml.open_scope()`).
+`pith lint` warns when you open a parser scope and never close it (E307).
 
 ## Share between tasks
 

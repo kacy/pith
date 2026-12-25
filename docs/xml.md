@@ -137,7 +137,7 @@ fn main() -> Int!:
 
 A mistake is an error on that call, and nothing is written for it. That covers a bad name,
 the same attribute twice, a second root, text outside the root, `]]>` in a CDATA section,
-`--` in a comment, and a tag you never closed.
+`--` in a comment, nesting past `MAX_TRAVERSAL_DEPTH` (512), and a tag you never closed.
 
 ### Build a small document
 

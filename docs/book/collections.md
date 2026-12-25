@@ -87,7 +87,7 @@ docs: 0
 shop: 2
 ```
 
-Keys are `Int`, `String` or `Bytes`. A map doesn't keep its keys in order, so
+Keys are integers, `String` or `Bytes`. A map doesn't keep its keys in order, so
 sort them if you're going to show them to anyone.
 
 There are sets too: `{"blog", "shop"}`, with `contains` and `add`.
@@ -110,7 +110,8 @@ today has 3 sites
 
 `tomorrow := today` doesn't copy the list. It gives the same list a second name,
 as Python does. Passing a list to a function works the same way, and so do maps,
-sets and structs. When you want your own, ask for it: `today.copy()`.
+sets and structs. For a list, map or set, ask for your own with `.copy()`:
+`today.copy()`.
 
 Within one task that's just something to know. In [chapter 9](sharing.md), when
 two tasks hold the same list, the compiler gets involved.

@@ -96,8 +96,37 @@ fn main():
   `wrapping_uint16()`, `wrapping_uint32()`, `wrapping_uint()` and `wrapping_uint64()`
   convert to that type and keep whatever bits fit.
 
-`std.bits` has masks, 32-bit and 64-bit wrapping adds, and rotates. A rotate takes its
-amount modulo the width, so it never stops.
+`std.bits` has bitwise helpers (`band`, `bor`, `xor`, `invert`, `shl`, `shr`), masks
+(`mask8`, `mask16`, `mask32`, `mask64`), 32-bit and 64-bit wrapping adds (`add32`, `add64`),
+and rotates (`rotl32`, `rotr32`, `rotl64`, `rotr64`). A rotate takes its amount modulo the
+width, so it never stops.
+
+### Count leading and trailing zero bits
+
+Every signed and unsigned integer type (`Int`, `UInt`, `Int8`..`Int64`, `UInt8`..`UInt64`)
+has `trailing_zeros()` and `leading_zeros()`. Both return an `Int`, respect the receiver's
+bit width (8, 16, 32, or 64), return that full bit width for `0`, and lower directly to
+native `ctz` and `clz` instructions:
+
+```pith
+import std.bits as bits
+
+fn main():
+    print("{(8).trailing_zeros()} {(0).trailing_zeros()}")
+    print("{(1).leading_zeros()} {UInt8(1).leading_zeros()} {UInt8(0).leading_zeros()}")
+    print("{Int8(-128).trailing_zeros()} {Int8(-128).leading_zeros()}")
+    print("{bits.trailing_zeros(16)} {bits.leading_zeros(16)}")
+```
+
+```
+3 64
+63 7 8
+7 0
+4 59
+```
+
+`std.bits.trailing_zeros(value)` and `std.bits.leading_zeros(value)` wrap the same methods
+for 64-bit `Int` values (returning `64` when `value == 0`).
 
 ## Read a number from text
 
@@ -154,13 +183,30 @@ false
 12345678901234568
 ```
 
-`total` prints as `1`, because floats print with 15 significant digits. It isn't `1`, as the
-second line shows.
+`total` prints as `1`, because non-whole floats print rounded to up to 6 decimal places
+(with trailing zeros trimmed). It isn't `1`, as the second line shows.
 
 Size is a problem too. Past 9,007,199,254,740,992, a `Float` can't hold every whole number,
 so the cents are gone and the balance is off by one. Nothing reported an error.
 
 For numbers like these, use a `Decimal`.
+
+## Math functions
+
+These are built in, with no import:
+
+- On `Int`: `abs(x)`, `min(a, b)`, `max(a, b)`, `clamp(x, lo, hi)`
+- On `Float`: `sqrt(x)`, `floor(x)`, `ceil(x)`, `round(x)`, `pow(base, exp)`, `fmt_float(x, decimals)`
+
+For constants, trigonometry and logarithms, import `std.math`:
+
+| Group | Functions |
+|---|---|
+| Constants | `PI()`, `E()`, `TAU()` |
+| Powers and roots | `pow_float(base, exp)`, `sqrt(x)`, `hypot(a, b)` |
+| Exponentials and logs | `exp(x)`, `log(x)`, `log10(x)`, `log2(x)` |
+| Trigonometry | `sin(x)`, `cos(x)`, `tan(x)`, `asin(x)`, `acos(x)`, `atan(x)`, `atan2(y, x)` |
+| Helpers | `abs_float(x)`, `sign(x)`, `degrees(rad)`, `radians(deg)` |
 
 ## Work with money
 

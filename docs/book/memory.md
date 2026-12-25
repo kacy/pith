@@ -87,5 +87,7 @@ find one, [please report it](https://github.com/kacy/pith/issues).
 What isn't promised: a loop without a `weak` in it leaks, and mistakes like a bad
 index can stop the program.
 
-[Memory and ownership](../ownership.md) explains how the compiler decides where
-the counting goes. You don't need it to write Pith. It's there if you're curious.
+[Memory and ownership](../ownership.md) covers `weak` locals, callbacks, custom
+cleanup with `Drop` and `frozen` fields. If you're curious how the compiler
+decides where the counting goes, [How the compiler places
+counts](../internals/ownership.md) has the rules.

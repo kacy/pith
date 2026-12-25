@@ -555,7 +555,7 @@ checksums, or byte-for-byte stdout):
   rustls, backed by `ring`), gRPC, Postgres, MySQL, Redis, JSON, YAML, TOML,
   XML, CSV, protobuf, regex, markdown, gzip/zstd, JWT/JWKS/OAuth2, metrics,
   and OTLP directly in built-in `std` with static retain/release balance
-  verification (`PITH_COUNT_CHECK`). Because Blood has no matching ports in
+  verification (`PITH_CHECK_COUNTS`). Because Blood has no matching ports in
   our HTTP, gateway, gRPC, or RESP2 KV server harnesses, those suites remain
   Pith vs Go vs Rust above.
 
@@ -649,14 +649,18 @@ counts, median of 5-7 interleaved warm runs):
 | `pfd` `/usr/include` `.h` files (multi / 1w) | 16.87 / 45.25 ms | 13.27 / 49.35 ms (`bfd`) | 16.49 / 69.81 ms (`fd`), 65.88 / 56.62 ms (`find`) |
 | `pdu` `std/` apparent bytes (`-sb`) | 0.80 ms | 1.17 ms (`bdu`) | 0.81 ms (`du`) |
 | `pdu` `/usr/share/doc` apparent bytes (`-sb`) | 5.42 ms | 3.96 ms (`bdu`) | 14.68 ms (`du`) |
-| `pdu` `/usr/include` apparent bytes (`-sb`, multi / 1w) | 20.15 / 70.98 ms | 13.96 / 71.62 ms (`bdu`) | 75.59 / 77.43 ms (`du`) |
+| `pdu` `/usr/include` apparent bytes (`-sb`, multi / 1w) | 18.24 / 70.98 ms | 13.96 / 71.62 ms (`bdu`) | 75.59 / 77.43 ms (`du`) |
 
 On `pdu`, `/usr/share/doc` (`267,402,265` B), `std/` (`5,128,177` B),
-`self-host/` (`50,522,411` B), and single-worker `/usr/include` (`-w 1`,
-`493,150,079` B) match `bdu` and GNU `du` to the exact byte. Multi-worker
-`pdu` on `/usr/include` still has a small ~2.1 KB hardlink double-count
-difference across workers (`493,152,197` vs `493,150,079` B; `470M` vs
-`471M` on `-sh`).
+`self-host/` (`50,522,411` B), and `/usr/include` (`493,150,079` B, both
+multi-worker and `-w 1`) match `bdu` and GNU `du` to the exact byte. The
+`aac3d97d` sweep originally measured multi-worker `pdu /usr/include -sb` at
+`20.15 ms` with a ~2.1 KB cross-worker hardlink double-count; PR #1632
+(`bbfaf451`) added cross-worker hardlink deduplication via
+`fs.tree_usage_dedup` and `list_dir_slab(..., 9)` `'H'` records (fixing both
+multi-worker `-sb` and `-d 1` to exact byte parity) while bringing 16w `pdu
+/usr/include -sb` down from `20.15` to `18.24 ms`, and also sped up 1w `pgrep`
+102 MB regex `ERROR|WARN` from `15.32` to `10.97 ms`.
 
 ## Event ledger benchmark (JSON + collections + crypto)
 
@@ -1616,7 +1620,7 @@ docs/history/performance-log.md.
 
 ### The same head read over TLS (2026-09-14)
 
-`bench/tls_head_read` is the TLS twin of `http_head_read`. It cannot skip the
+`bench/tls_head_read.pith` is the TLS twin of `http_head_read`. It cannot skip the
 socket the way the plaintext one does, because the head arrives as decrypted
 record data, so it handshakes once and then sends `requests` keepalive GETs
 down that one connection while a second task drains the answers.
@@ -1871,10 +1875,10 @@ What this benchmark isolates (and what `#1571` and `#1583` improved):
   shard lookup still pays atomic `pith_sync_retain/release` on `shard_mu[sh]`
   and `pith_struct_retain/release` on `shards[sh]` around the critical section.
 - **Default map hashers**: every arm uses its language's standard hash map with
-  no third-party hashers: Pith's `Map` uses `hashbrown` (`foldhash`), Go's `map`
-  uses built-in AES/wyhash, and Rust's `std::collections::HashMap` uses
-  SipHash-1-3.
-- **Memory safety and leak checks**: `PITH_COUNT_CHECK=1` passes on
+  no third-party hashers: Pith's `Map` uses `hashbrown` (`ahash`, keyed per
+  process), Go's `map` uses built-in AES/wyhash, and Rust's
+  `std::collections::HashMap` uses SipHash-1-3.
+- **Memory safety and leak checks**: `PITH_CHECK_COUNTS=1` passes on
   `bench/kv_server.pith` with zero errors, `PITH_QUARANTINE=1` passes `--verify`
   plus `5.18M` live operations with 0 errors and empty stderr, Loom model
   checking (`make loom-check`) verifies the 2-bit wake-one mutex state machine

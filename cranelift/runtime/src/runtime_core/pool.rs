@@ -378,8 +378,13 @@ pub(super) const STRUCT_POOL_MAX_BYTES: usize = 1024 * 1024;
 /// Dropping one large map or tree frees tens of thousands of blocks in a row.
 /// A slot at its limit returned the rest to the allocator one at a time, and
 /// building the next map took them out again. A slot now raises its limit by
-/// `STRUCT_POOL_MAX_BYTES` at a time until this budget is spent. It never gives
-/// a step back, so the budget is also the most extra memory the pools can keep.
+/// `STRUCT_POOL_MAX_BYTES` at a time until this budget is spent, once for every
+/// so many bytes it found no block for. It never gives a step back, so the
+/// budget is also the most extra memory the pools can keep.
+///
+/// A thread that only frees what others allocate finds no use for the room, and
+/// would hoard blocks the others then have to replace. It has no misses, so it
+/// keeps the limit it started with.
 const STRUCT_POOL_SHARED_BYTES: usize = 16 * STRUCT_POOL_MAX_BYTES;
 
 /// How much of `STRUCT_POOL_SHARED_BYTES` the slots have taken.
@@ -415,6 +420,9 @@ pub(super) struct PoolSlot {
     struct_bytes: usize,
     /// `STRUCT_POOL_MAX_BYTES` plus what this slot has borrowed.
     struct_limit: usize,
+    /// Bytes this slot was asked for and did not have, less those that have
+    /// already raised the limit.
+    struct_missed: usize,
     closures: Vec<*mut u8>,
     lists: Vec<*mut u8>,
     cstrings: [Vec<*mut u8>; CSTRING_POOL_CLASSES],
@@ -431,16 +439,39 @@ pub(super) struct PoolSlot {
 }
 
 impl PoolSlot {
+    /// An empty slot, owned by the thread that makes it.
+    fn new() -> Self {
+        PoolSlot {
+            struct_heads: [std::ptr::null_mut(); STRUCT_POOL_BUCKETS],
+            struct_bytes: 0,
+            struct_limit: STRUCT_POOL_MAX_BYTES,
+            struct_missed: 0,
+            closures: Vec::new(),
+            lists: Vec::new(),
+            cstrings: [const { Vec::new() }; CSTRING_POOL_CLASSES],
+            list_bufs: Vec::new(),
+            byte_buffers: Vec::new(),
+            bytes_shells: Vec::new(),
+            io_bufs: Vec::new(),
+            green_ids: Vec::new(),
+            green_stacks: Vec::new(),
+            owned: std::sync::atomic::AtomicBool::new(true),
+        }
+    }
+
     /// Take a recycled block from this slot, or from the central pool.
     #[inline(always)]
     unsafe fn take_struct(&mut self, bucket: usize, total: usize) -> *mut u8 {
         // SAFETY: Caller guarantees `bucket` matches `total`.
-        let own = unsafe { self.pop_struct(bucket, total) };
-        if own.is_null() && CENTRAL_STRUCTS[bucket].approx_len() != 0 {
+        let mut block = unsafe { self.pop_struct(bucket, total) };
+        if block.is_null() && CENTRAL_STRUCTS[bucket].approx_len() != 0 {
             // SAFETY: Caller guarantees `bucket` matches `total`.
-            return unsafe { self.refill_struct_bucket(bucket, total) };
+            block = unsafe { self.refill_struct_bucket(bucket, total) };
         }
-        own
+        if block.is_null() {
+            self.struct_missed += total;
+        }
+        block
     }
 
     /// Unlink the block at the head of this slot's freelist, null when it is empty.
@@ -503,20 +534,12 @@ impl PoolSlot {
         self.struct_bytes += total;
     }
 
-    /// Make a full slot fit one more block. While the central pool is short of
-    /// this size, a batch goes there, so that a thread which only allocates gets
-    /// back what others free. After that the slot raises its limit, and spills
-    /// again once the shared budget is spent.
-    ///
-    /// Filling the central pool before raising the limit would be simpler, but a
-    /// slot that does so trades blocks with the allocator on every large drop.
+    /// Make a full slot fit one more block: raise its limit, or hand a batch to
+    /// the central pool, where another thread can use it.
     #[cold]
     #[inline(never)]
     fn make_struct_room(&mut self, bucket: usize, total: usize) -> bool {
-        let central_is_short = CENTRAL_STRUCTS[bucket].approx_len() < CENTRAL_LOW_WATER;
-        (central_is_short && self.spill_struct_batch(bucket, total))
-            || self.raise_struct_limit()
-            || self.spill_struct_batch(bucket, total)
+        self.raise_struct_limit() || self.spill_struct_batch(bucket, total)
     }
 
     /// Give the central pool up to a batch of this bucket's blocks for other
@@ -548,9 +571,12 @@ impl PoolSlot {
         true
     }
 
-    /// Borrow one more step of the shared budget, if any is left.
+    /// Borrow one more step of the shared budget, if this slot has missed that
+    /// much and any is left.
     fn raise_struct_limit(&mut self) -> bool {
-        if STRUCT_POOL_BORROWED.load(Ordering::Relaxed) >= STRUCT_POOL_SHARED_BYTES {
+        if self.struct_missed < STRUCT_POOL_MAX_BYTES
+            || STRUCT_POOL_BORROWED.load(Ordering::Relaxed) >= STRUCT_POOL_SHARED_BYTES
+        {
             return false;
         }
         if STRUCT_POOL_BORROWED.fetch_add(STRUCT_POOL_MAX_BYTES, Ordering::Relaxed) >= STRUCT_POOL_SHARED_BYTES {
@@ -558,6 +584,7 @@ impl PoolSlot {
             STRUCT_POOL_BORROWED.fetch_sub(STRUCT_POOL_MAX_BYTES, Ordering::Relaxed);
             return false;
         }
+        self.struct_missed -= STRUCT_POOL_MAX_BYTES;
         self.struct_limit += STRUCT_POOL_MAX_BYTES;
         true
     }
@@ -654,21 +681,7 @@ fn adopt_pool_slot() -> *mut PoolSlot {
             return slot;
         }
     }
-    let slot = Box::into_raw(Box::new(PoolSlot {
-        struct_heads: [std::ptr::null_mut(); STRUCT_POOL_BUCKETS],
-        struct_bytes: 0,
-        struct_limit: STRUCT_POOL_MAX_BYTES,
-        closures: Vec::new(),
-        lists: Vec::new(),
-        cstrings: [const { Vec::new() }; CSTRING_POOL_CLASSES],
-        list_bufs: Vec::new(),
-        byte_buffers: Vec::new(),
-        bytes_shells: Vec::new(),
-        io_bufs: Vec::new(),
-        green_ids: Vec::new(),
-        green_stacks: Vec::new(),
-        owned: std::sync::atomic::AtomicBool::new(true),
-    }));
+    let slot = Box::into_raw(Box::new(PoolSlot::new()));
     registry.slots.push(slot);
     slot
 }
@@ -834,39 +847,81 @@ mod tests {
         (0..count).map(|_| unsafe { std::alloc::alloc_zeroed(layout) }).collect()
     }
 
-    /// A slot takes more than its own limit and stops at what the shared budget
-    /// allows. Every block comes back exactly once, those that went to the
-    /// central pool included.
-    #[test]
-    fn a_slot_borrows_from_the_shared_budget_and_no_more() {
-        let bucket = TOTAL / 8;
-        let count = 3 * STRUCT_POOL_MAX_BYTES / TOTAL;
-        let blocks = new_blocks(count);
-        // SAFETY: `adopt_pool_slot` returns a slot this test alone uses, and
-        // every block is a dead, unowned allocation of `TOTAL` bytes.
-        unsafe {
-            let slot = &mut *adopt_pool_slot();
-            let kept = blocks.iter().filter(|&&b| slot.push_struct(bucket, b, TOTAL)).count();
-            assert!(slot.struct_bytes <= slot.struct_limit);
-            assert!(slot.struct_limit <= STRUCT_POOL_MAX_BYTES + STRUCT_POOL_SHARED_BYTES);
-            assert!(STRUCT_POOL_BORROWED.load(Ordering::Relaxed) <= STRUCT_POOL_SHARED_BYTES);
-            assert_eq!(kept, count, "the budget has room for this test's blocks");
-            assert_eq!(CENTRAL_STRUCTS[bucket].approx_len(), CENTRAL_LOW_WATER);
+    /// A test's slot goes away, so what it borrowed goes back.
+    fn give_back_budget(slot: &PoolSlot) {
+        STRUCT_POOL_BORROWED.fetch_sub(slot.struct_limit - STRUCT_POOL_MAX_BYTES, Ordering::Relaxed);
+    }
 
-            let mut back: Vec<*mut u8> = (0..count).map(|_| slot.take_struct(bucket, TOTAL)).collect();
-            assert!(slot.take_struct(bucket, TOTAL).is_null());
+    /// Offer `slot` every block; how many it kept, itself or in the central pool.
+    fn free_into(slot: &mut PoolSlot, blocks: &[*mut u8]) -> usize {
+        // SAFETY: every block is a dead, unowned allocation of `TOTAL` bytes.
+        blocks.iter().filter(|&&b| unsafe { slot.push_struct(TOTAL / 8, b, TOTAL) }).count()
+    }
+
+    /// Held by a test that fills the central pool's bucket or spends the budget.
+    static SHARED: Mutex<()> = Mutex::new(());
+
+    /// A slot that allocated three times its limit can keep it all, and every
+    /// block comes back exactly once.
+    #[test]
+    fn a_slot_keeps_as_much_as_it_missed() {
+        let _shared = crate::sync::lock(&SHARED);
+        let slot = &mut PoolSlot::new();
+        let count = 4 * STRUCT_POOL_MAX_BYTES / TOTAL;
+        // SAFETY: the bucket matches the size.
+        assert!((0..count).all(|_| unsafe { slot.take_struct(TOTAL / 8, TOTAL) }.is_null()));
+
+        let blocks = new_blocks(3 * STRUCT_POOL_MAX_BYTES / TOTAL);
+        assert_eq!(free_into(slot, &blocks), blocks.len());
+        assert!(slot.struct_bytes <= slot.struct_limit);
+
+        // SAFETY: the bucket matches the size, and the blocks go back to where
+        // `new_blocks` got them once the slot has none left.
+        unsafe {
+            let mut back: Vec<*mut u8> = blocks.iter().map(|_| slot.take_struct(TOTAL / 8, TOTAL)).collect();
+            assert!(slot.take_struct(TOTAL / 8, TOTAL).is_null());
             back.sort_unstable();
             let mut given = blocks.clone();
             given.sort_unstable();
             assert_eq!(back, given);
-
-            slot.struct_limit = slot.struct_bytes;
-            while slot.raise_struct_limit() {}
-            assert_eq!(STRUCT_POOL_BORROWED.load(Ordering::Relaxed), STRUCT_POOL_SHARED_BYTES);
-            slot.owned.store(false, Ordering::Release);
             for block in blocks {
                 std::alloc::dealloc(block, super::super::pith_layout(TOTAL, 8));
             }
         }
+        give_back_budget(slot);
+    }
+
+    /// A slot that never allocated fills up to the limit it started with, passes
+    /// on what the central pool has room for, and refuses the rest.
+    #[test]
+    fn a_slot_that_only_frees_does_not_hoard() {
+        let _shared = crate::sync::lock(&SHARED);
+        let slot = &mut PoolSlot::new();
+        let blocks = new_blocks(3 * STRUCT_POOL_MAX_BYTES / TOTAL);
+        let kept = free_into(slot, &blocks);
+        assert_eq!(slot.struct_limit, STRUCT_POOL_MAX_BYTES);
+        assert_eq!(kept, STRUCT_POOL_MAX_BYTES / TOTAL + CENTRAL_STRUCT_MAX_BATCHES * STRUCT_BATCH);
+
+        // SAFETY: as above; a refused block was never linked anywhere.
+        unsafe {
+            for _ in 0..kept {
+                assert!(!slot.take_struct(TOTAL / 8, TOTAL).is_null());
+            }
+            for block in blocks {
+                std::alloc::dealloc(block, super::super::pith_layout(TOTAL, 8));
+            }
+        }
+    }
+
+    /// However much a slot has missed, the budget all of them share is the end.
+    #[test]
+    fn slots_stop_at_the_shared_budget() {
+        let _shared = crate::sync::lock(&SHARED);
+        let slot = &mut PoolSlot::new();
+        slot.struct_missed = 2 * STRUCT_POOL_SHARED_BYTES;
+        while slot.raise_struct_limit() {}
+        assert!(STRUCT_POOL_BORROWED.load(Ordering::Relaxed) >= STRUCT_POOL_SHARED_BYTES);
+        assert!(slot.struct_limit <= STRUCT_POOL_MAX_BYTES + STRUCT_POOL_SHARED_BYTES);
+        give_back_budget(slot);
     }
 }

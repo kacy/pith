@@ -1,0 +1,187 @@
+# the connection pools behind std.db: an error the server reports for one
+# statement must not cost the connection, and a connection the server closed
+# while it sat idle must not be handed out.
+#
+# each driver talks to a stub server on its own loopback port that counts the
+# connections it accepted. a statement whose text holds "dup" fails, and one that
+# holds "copy" asks postgres for COPY input.
+
+import std.db.postgres as pg
+import std.db.mysql as my
+import std.bytes as bytes
+import std.net.tcp as tcp
+
+mut accepted := AtomicInt(0)
+mut freed := AtomicInt(0)
+
+fn cat(parts: List[Bytes]) -> Bytes:
+    out := bytes.buffer()
+    for part in parts:
+        out.write(part) catch 0
+    return out.take_bytes()
+
+fn number(value: Int, width: Int, little: Bool) -> Bytes:
+    out := bytes.buffer()
+    for i in 0..width:
+        shift := if little: i else: width - 1 - i
+        mut part := value
+        for _ in 0..shift:
+            part = part / 256
+        out.write_byte(part % 256) catch 0
+    return out.take_bytes()
+
+fn str(text: String) -> Bytes:
+    return bytes.from_string_utf8(text)
+
+fn holds(data: Bytes, text: String) -> Bool:
+    return (bytes.to_string_utf8(data) catch "").contains(text)
+
+# --- postgres ---
+
+fn pg_msg(kind: Int, payload: Bytes) -> Bytes:
+    return cat([number(kind, 1, false), number(payload.len() + 4, 4, false), payload])
+
+fn pg_ready() -> Bytes:
+    return pg_msg(90, str("I"))
+
+fn pg_reply(request: Bytes) -> Bytes:
+    if holds(request, "copy"):
+        # CopyInResponse. the Sync that came with the request is ignored, so no
+        # ReadyForQuery follows until the client refuses and syncs again
+        return pg_msg(71, cat([number(0, 1, false), number(0, 2, false)]))
+    if request[0] == 102 or holds(request, "dup"):
+        return cat([pg_msg(69, str("SERROR\0Mrefused\0\0")), pg_ready()])
+    return cat([pg_msg(67, str("INSERT 0 1\0")), pg_ready()])
+
+fn pg_serve(fd: Int, close_after_reply: Bool):
+    tcp_read_bytes(fd, 4096) catch bytes.empty()
+    tcp.write_all_bytes(fd, cat([pg_msg(82, number(0, 4, false)), pg_ready()])) catch 0
+    while true:
+        request := tcp_read_bytes(fd, 65536) catch bytes.empty()
+        if request.len() == 0:
+            break
+        # a Sync that arrives on its own after CopyFail was already answered
+        if request[0] != 83:
+            tcp.write_all_bytes(fd, pg_reply(request)) catch 0
+        if close_after_reply:
+            break
+    tcp_close(fd)
+
+fn pg_listen(listener: Int, close_after_reply: Bool):
+    while true:
+        fd := tcp_accept(listener) catch -1
+        if fd < 0:
+            return
+        accepted.fetch_add(1)
+        spawn pg_serve(fd, close_after_reply)
+
+fn pg_case() -> Int!:
+    accepted.store(0)
+    listener := tcp_listen("127.0.0.1", 17580)!
+    spawn pg_listen(listener, false)
+    h := pg.open("postgres://u:p@127.0.0.1:17580/d?pool=1")!
+    mut errors := 0
+    for _ in 0..20:
+        if h.exec("dup", []).is_err:
+            errors += 1
+    print("postgres: {errors} errors, {accepted.load()} connection")
+    print("copy refused: {h.exec("copy", []).is_err}, next ok: {h.exec("fine", []).is_ok}")
+    tx := h.begin()!
+    print("in a transaction: {tx.exec("dup", []).is_err}, commit refused: {tx.commit().is_err}")
+    st := h.prepare("fine")!
+    print("prepared: {st.exec(["dup"]).is_err}, again ok: {st.exec(["x"]).is_ok}")
+    st.close()
+    print("a bad prepare: {h.prepare("dup").is_err}, next ok: {h.exec("fine", []).is_ok}")
+    print("postgres connections: {accepted.load()}")
+    h.close()
+    tcp_close(listener)
+    return 0
+
+fn pg_idle_case() -> Int!:
+    accepted.store(0)
+    listener := tcp_listen("127.0.0.1", 17581)!
+    spawn pg_listen(listener, true)
+    h := pg.open("postgres://u:p@127.0.0.1:17581/d?pool=1")!
+    mut errors := 0
+    for _ in 0..5:
+        if h.exec("fine", []).is_err:
+            errors += 1
+        # let the server's close arrive while the connection is idle
+        sleep(50)
+    print("closed while idle: {errors} errors, {accepted.load()} connections")
+    h.close()
+    tcp_close(listener)
+    return 0
+
+# --- mysql ---
+
+fn my_packet(seq: Int, payload: Bytes) -> Bytes:
+    return cat([number(payload.len(), 3, true), number(seq, 1, true), payload])
+
+fn my_ok() -> Bytes:
+    return my_packet(1, number(0, 7, true))
+
+fn my_error() -> Bytes:
+    return my_packet(1, cat([number(255, 1, true), number(1062, 2, true), str("#23000refused")]))
+
+fn my_greeting() -> Bytes:
+    return my_packet(0, cat([number(10, 1, true), str("8.0.0-stub\0"), number(1, 4, true), str("12345678\0"), number(0, 2, true), number(45, 1, true), number(0, 4, true), number(21, 1, true), number(0, 10, true), str("901234567890\0"), str("mysql_native_password\0")]))
+
+fn my_serve(fd: Int):
+    tcp.write_all_bytes(fd, my_greeting()) catch 0
+    tcp_read_bytes(fd, 4096) catch bytes.empty()
+    tcp.write_all_bytes(fd, my_packet(2, number(0, 7, true))) catch 0
+    mut fails := false
+    while true:
+        head := tcp_read_bytes(fd, 4) catch bytes.empty()
+        if head.len() < 4:
+            break
+        request := tcp_read_bytes(fd, head[0]) catch bytes.empty()
+        if request.len() == 0:
+            break
+        command := request[0]
+        # COM_STMT_CLOSE has no reply
+        if command == 25:
+            freed.fetch_add(1)
+            continue
+        if command == 22 and not holds(request, "syntax"):
+            fails = holds(request, "dup")
+            tcp.write_all_bytes(fd, my_packet(1, cat([number(0, 1, true), number(1, 4, true), number(0, 7, true)]))) catch 0
+        elif command == 22 or (command == 23 and fails):
+            tcp.write_all_bytes(fd, my_error()) catch 0
+        else:
+            tcp.write_all_bytes(fd, my_ok()) catch 0
+    tcp_close(fd)
+
+fn my_listen(listener: Int):
+    while true:
+        fd := tcp_accept(listener) catch -1
+        if fd < 0:
+            return
+        accepted.fetch_add(1)
+        spawn my_serve(fd)
+
+fn my_case() -> Int!:
+    accepted.store(0)
+    listener := tcp_listen("127.0.0.1", 17582)!
+    spawn my_listen(listener)
+    h := my.open("mysql://u:p@127.0.0.1:17582/d?pool=1")!
+    mut errors := 0
+    for _ in 0..20:
+        if h.exec("dup", []).is_err:
+            errors += 1
+    ok := h.exec("fine", []).is_ok
+    print("mysql: {errors} errors, next ok: {ok}, {freed.load()} statements freed")
+    tx := h.begin()!
+    print("in a transaction: {tx.exec("dup", []).is_err}, commit refused: {tx.commit().is_err}")
+    print("a bad prepare: {h.prepare("syntax").is_err}, next ok: {h.exec("fine", []).is_ok}")
+    print("mysql connections: {accepted.load()}")
+    h.close()
+    tcp_close(listener)
+    return 0
+
+fn main() -> Int!:
+    pg_case()!
+    pg_idle_case()!
+    my_case()!
+    return 0

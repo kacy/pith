@@ -2,7 +2,7 @@
 //! and leak-scan/watch diagnostics. Concatenation, comparison, and scalar
 //! formatters live in `cstring_ops.rs`.
 
-use super::{count_release, pith_alloc, pith_layout};
+use super::{count_release, count_retain, pith_alloc, pith_layout};
 use std::alloc::Layout;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -362,7 +362,7 @@ pub unsafe extern "C" fn pith_cstring_retain(s: *const i8) {
     // SAFETY: `s` is validated by `cstring_base_for` before bumping its refcount.
     if let Some(base) = unsafe { cstring_base_for::<false>(s, crate::quarantine::Op::Retain) } {
         // SAFETY: `base` was just validated as a live heap cstring header.
-        unsafe { with_cstring_refcount(base, |rc| rc.fetch_add(1, Ordering::Relaxed)) };
+        unsafe { with_cstring_refcount(base, count_retain) };
     }
 }
 
@@ -373,7 +373,7 @@ unsafe fn cstring_retain_hooked(s: *const i8) {
     if let Some(base) = unsafe { cstring_base_for::<true>(s, crate::quarantine::Op::Retain) } {
         crate::perf_count(&crate::PERF_CSTRING_RETAINS, 1);
         // SAFETY: `base` was just validated as a live heap cstring header.
-        let prev = unsafe { with_cstring_refcount(base, |rc| rc.fetch_add(1, Ordering::Relaxed)) };
+        let prev = unsafe { with_cstring_refcount(base, count_retain) };
         // SAFETY: `base` is the validated header for `s` and remains live.
         unsafe { cstring_watch(base, s, "retain", prev as i64, 1) };
     }

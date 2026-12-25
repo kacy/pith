@@ -333,10 +333,7 @@ impl Shard {
             } else {
                 name.to_string()
             };
-            match std::thread::Builder::new()
-                .name(thread_name)
-                .spawn(move || self.worker())
-            {
+            match crate::threads::start(Some(thread_name), move || self.worker()) {
                 Ok(_) => {
                     queue.threads += 1;
                 }

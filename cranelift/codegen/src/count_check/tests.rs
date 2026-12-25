@@ -1727,6 +1727,67 @@ endfunc
     assert_eq!(check(ir).failed, 1);
 }
 
+/// `for _, v in m: print(v)`, where the list of values holds no count: the
+/// name `m` is all that keeps them.
+const BORROWED_VALUES: &str = "
+    func show 1 void
+    param m word
+    mark kind m map
+    load 1 m
+    call 2 pith_map_values_borrowed list 1 1
+    call 3 pith_list_len int 1 2
+    iconst 4 0
+    store __for_idx_0 4
+    store __for_len_0 3
+    store __for_iter_0 2
+    mark kind __for_iter_0 list
+    mark kind __loopvar_0_v string
+    mark borrow __loopvar_0_v m
+    label L0
+    load 5 __for_idx_0
+    load 6 __for_len_0
+    lt 7 5 6
+    brif 7 L1 L3
+    label L1
+    load 8 __for_iter_0
+    load 9 __for_idx_0
+    call 10 pith_list_get_value_unchecked string 2 8 9
+    store __loopvar_0_v 10
+    BODY
+    load 11 __loopvar_0_v
+    call 12 print void 1 11
+    label L2
+    load 13 __for_idx_0
+    iconst 14 1
+    addnsw 15 13 14
+    store __for_idx_0 15
+    jmp L0
+    label L3
+    load 16 __for_iter_0
+    call 17 pith_list_release_handle void 1 16
+    ret
+    endfunc
+";
+
+#[test]
+fn a_loop_that_borrows_a_maps_values_must_keep_the_map() {
+    let with = |body: &str| borrow_problems(&BORROWED_VALUES.replace("BODY", body));
+    assert!(with("").is_empty(), "{:?}", with(""));
+    // giving the name another map lets the old one go, and its values with it
+    for gone in [
+        "call 20 pith_map_new_int map 0
+         store m 20",
+        "load 20 m
+         call 21 pith_map_release_handle void 1 20",
+        "load 20 m
+         call 21 map_clear void 1 20",
+    ] {
+        assert_eq!(with(gone).len(), 1, "{gone}");
+    }
+    // the loop's own slot is not the map
+    assert!(with("load 20 m\n call 21 map_len int 1 20").is_empty());
+}
+
 #[test]
 fn loop_borrows_catches_map_insert_preloaded_reg_and_inner_backedge() {
     // H-20(4): map_insert eviction + preloaded register read after clear + inner loop back-edge.

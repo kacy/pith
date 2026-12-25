@@ -2,7 +2,7 @@
 
 use super::ir::{Func, ParsedIr};
 use super::{is_emitted_release, is_emitted_unshare, RETAINS};
-use crate::ir_symbols::{FOR_IDX_PREFIX, LOOPVAR_PREFIX, TUPLE_STACK_CASCADE};
+use crate::ir_symbols::{FOR_IDX_PREFIX, FOR_ITER_PREFIX, LOOPVAR_PREFIX, TUPLE_STACK_CASCADE};
 use crate::runtime_ownership::{runtime_ownership, ArgOwnership};
 use std::collections::{HashMap, HashSet};
 
@@ -18,9 +18,10 @@ use std::collections::{HashMap, HashSet};
 //
 // a binding such as `row := grid[i]` or `data := self.data` borrows the same
 // way (ir_borrowed_element_binds) and is held to the same rule, from the
-// binding to the end of the function. a loop holds a count on what it walks; a
-// binding has only the name it reads from, so giving that name another value,
-// or releasing it, ends the borrow too.
+// binding to the end of the function. a list loop holds a count on what it
+// walks; a binding, or a loop over a map's values (ir_for_map_borrows_values),
+// has only the name it reads from, so giving that name another value, or
+// releasing it, ends the borrow too.
 
 /// Runtime calls that can drop a value a container holds: they evict an
 /// element, overwrite a slot, or store a raw word over one. A push or an
@@ -132,7 +133,7 @@ fn register_raw_kinds<'a>(f: &Func<'a>) -> HashMap<&'a str, &'a str> {
             }
             "call" if ins.len() >= 4 => {
                 let callee = ins[2];
-                if callee == "pith_map_entries" {
+                if matches!(callee, "pith_map_entries" | "pith_map_entries_borrowed") {
                     map_entries_regs.insert(ins[1]);
                 } else if callee == "map_get_opt" {
                     map_get_opt_regs.insert(ins[1]);
@@ -609,9 +610,11 @@ pub(super) fn check_loop_borrows_parsed(parsed: &ParsedIr<'_>) -> Vec<String> {
             let Some(region) = region else {
                 continue;
             };
-            let source = (!is_loop_var).then(|| Source {
+            // a list loop holds a count on what it walks, in a slot of its own.
+            // any other source is kept alive by its name alone
+            let source = (!from.starts_with(FOR_ITER_PREFIX)).then(|| Source {
                 name: from,
-                in_list_or_field: reads_list_or_field(&f.body, var),
+                in_list_or_field: !is_loop_var && reads_list_or_field(&f.body, var),
             });
             if let Some(w) = find_dropping_writer_before_use(&analysis, fi, region, var, source) {
                 problems.push(format!(

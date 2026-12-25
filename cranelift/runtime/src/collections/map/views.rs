@@ -163,14 +163,26 @@ pub unsafe extern "C" fn pith_map_keys_ikey(map_handle: i64) -> i64 {
     unsafe { with_map_ref_handle(map_handle, map_keys_ikey_impl) }
         .unwrap_or_else(empty_list_handle)
 }
-fn map_values_impl(impl_ref: &MapImpl) -> i64 {
-    use crate::collections::list::list_from_words;
+/// How a list made from a map's values holds them.
+#[derive(Clone, Copy, PartialEq)]
+enum Hold {
+    /// The list takes a count on every value, so the map can change or go away.
+    Counted,
+    /// The list takes none and gives none back. The caller promises that the
+    /// map keeps every value for as long as the list is read.
+    Borrowed,
+}
 
-    // a heap-valued map hands out its stored handles, so the list carries the
-    // map's own value tag and retains every element in one contiguous pass.
-    let words = impl_ref.value_words();
+/// The list of `words`, the values of `impl_ref`.
+fn values_list(impl_ref: &MapImpl, words: Vec<i64>, hold: Hold) -> i64 {
+    use crate::collections::list::{list_from_words, ListTypeTag};
+
+    let tag = match hold {
+        Hold::Counted => impl_ref.val_tag,
+        Hold::Borrowed => ListTypeTag::Primitive,
+    };
     // SAFETY: Every word comes from `impl_ref` and matches `impl_ref.val_tag`.
-    unsafe { list_from_words(words, impl_ref.val_tag, true) }.ptr as i64
+    unsafe { list_from_words(words, tag, hold == Hold::Counted) }.ptr as i64
 }
 
 /// Return all values as a PithList (handle-based API). The PithList pointer
@@ -181,7 +193,20 @@ fn map_values_impl(impl_ref: &MapImpl) -> i64 {
 #[no_mangle]
 pub unsafe extern "C" fn pith_map_values_handle(map_handle: i64) -> i64 {
     // SAFETY: `with_map_ref_handle` validates `map_handle` before iterating its values.
-    unsafe { with_map_ref_handle(map_handle, map_values_impl) }
+    unsafe { with_map_ref_handle(map_handle, |m| values_list(m, m.value_words(), Hold::Counted)) }
+        .unwrap_or_else(empty_list_handle)
+}
+
+/// The values of a map for a loop that can't drop any of them: the list holds
+/// them as plain words, without a count.
+///
+/// # Safety
+/// * `map_handle` must be a valid `MapImpl` pointer cast to i64.
+/// * Every value must stay in the map until the list is released.
+#[no_mangle]
+pub unsafe extern "C" fn pith_map_values_borrowed(map_handle: i64) -> i64 {
+    // SAFETY: `with_map_ref_handle` validates `map_handle` before iterating its values.
+    unsafe { with_map_ref_handle(map_handle, |m| values_list(m, m.value_words(), Hold::Borrowed)) }
         .unwrap_or_else(empty_list_handle)
 }
 
@@ -219,7 +244,7 @@ fn pack_entries_pair(keys_ptr: i64, vals_ptr: i64) -> i64 {
     pair
 }
 
-fn map_entries_impl(impl_ref: &MapImpl) -> i64 {
+fn map_entries_impl(impl_ref: &MapImpl, hold: Hold) -> i64 {
     use crate::collections::list::{list_from_words, ListTypeTag};
 
     if let Some(fast) = &impl_ref.int_values8 {
@@ -230,10 +255,9 @@ fn map_entries_impl(impl_ref: &MapImpl) -> i64 {
             keys_vec.push(k);
             vals_vec.push(v);
         }
-        // SAFETY: Primitive i64 keys need no retain; every value word matches `impl_ref.val_tag`.
+        // SAFETY: Primitive i64 keys need no retain.
         let keys = unsafe { list_from_words(keys_vec, ListTypeTag::Primitive, false) };
-        let vals = unsafe { list_from_words(vals_vec, impl_ref.val_tag, true) };
-        return pack_entries_pair(keys.ptr as i64, vals.ptr as i64);
+        return pack_entries_pair(keys.ptr as i64, values_list(impl_ref, vals_vec, hold));
     }
 
     let len = impl_ref.data.len();
@@ -293,9 +317,13 @@ fn map_entries_impl(impl_ref: &MapImpl) -> i64 {
     // SAFETY: Every key word matches `key_tag` and is either a primitive i64 or a freshly
     // allocated owned cstring/bytes handle (`retain = false`).
     let keys = unsafe { list_from_words(keys_vec, key_tag, false) };
-    // SAFETY: Every value word comes from `impl_ref` and matches `impl_ref.val_tag` (`retain = true`).
-    let vals = unsafe { list_from_words(vals_vec, impl_ref.val_tag, true) };
-    pack_entries_pair(keys.ptr as i64, vals.ptr as i64)
+    pack_entries_pair(keys.ptr as i64, values_list(impl_ref, vals_vec, hold))
+}
+
+unsafe fn map_entries(map_handle: i64, hold: Hold) -> i64 {
+    // SAFETY: `with_map_ref_handle` validates `map_handle` before iterating it.
+    unsafe { with_map_ref_handle(map_handle, |m| map_entries_impl(m, hold)) }
+        .unwrap_or_else(|| pack_entries_pair(empty_list_handle(), empty_list_handle()))
 }
 
 /// Snapshot a map's keys and values in a single hash-table traversal for
@@ -306,13 +334,20 @@ fn map_entries_impl(impl_ref: &MapImpl) -> i64 {
 /// * `map_handle` must be a valid `MapImpl` pointer cast to i64.
 #[no_mangle]
 pub unsafe extern "C" fn pith_map_entries(map_handle: i64) -> i64 {
-    // SAFETY: `with_map_ref_handle` validates `map_handle` before iterating it.
-    unsafe { with_map_ref_handle(map_handle, map_entries_impl) }.unwrap_or_else(|| {
-        // SAFETY: Allocates two empty primitive lists on invalid handle.
-        let k = unsafe { crate::collections::list::pith_list_new(8, 0) };
-        let v = unsafe { crate::collections::list::pith_list_new(8, 0) };
-        pack_entries_pair(k.ptr as i64, v.ptr as i64)
-    })
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { map_entries(map_handle, Hold::Counted) }
+}
+
+/// `pith_map_entries` for a loop that can't drop any of the values; see
+/// `pith_map_values_borrowed`. The keys are the pair's own, as before.
+///
+/// # Safety
+/// * `map_handle` must be a valid `MapImpl` pointer cast to i64.
+/// * Every value must stay in the map until the pair is released.
+#[no_mangle]
+pub unsafe extern "C" fn pith_map_entries_borrowed(map_handle: i64) -> i64 {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { map_entries(map_handle, Hold::Borrowed) }
 }
 
 fn map_copy_impl(impl_ref: &MapImpl) -> i64 {

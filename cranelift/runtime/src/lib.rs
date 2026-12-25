@@ -91,6 +91,7 @@ pub mod sampler;
 pub mod share;
 pub mod stack_guard;
 pub mod switches;
+mod threads;
 pub(crate) mod sync;
 
 // --- Strings, Bytes & Collections ---

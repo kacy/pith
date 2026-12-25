@@ -333,6 +333,8 @@ mark borrow NAME FROM       NAME holds no count of its own: it borrows from the
                             unchanged while NAME is used. a list loop's
                             variable borrows from the loop's iterable this way
                             when the body can't drop the element.
+                            a loop over a map's values borrows from the map
+                            itself, and FROM is the map's name.
 mark mixed NAME             NAME holds different kinds on different paths; a
                             side slot records which, and the cleanup reads it.
 mark untracked NAME         NAME is never released by the cleanup.

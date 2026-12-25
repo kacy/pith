@@ -1,0 +1,37 @@
+# a program with one thread updates its counts without locking them, and starts
+# locking when it starts another. these values are built and counted before the
+# first spawn, then used by many tasks at once and by main beside them: a count
+# lost on either side frees one too early or never.
+
+fn copy_around(word: String, data: Bytes, rounds: Int) -> Int:
+    mut words: Map[Int, String] := {}
+    mut total := 0
+    for r in 0..rounds:
+        mut mine: List[String] := []
+        mut held: List[Bytes] := []
+        for i in 0..8:
+            mine.push(word)
+            held.push(data)
+            words.insert(i, word)
+        last := mine[r % 8]
+        mine.clear()
+        total = total + last.len() + held[r % 8].len() + words.len()
+    return total
+
+fn main() -> Int:
+    word := "word number " + 7.to_string()
+    data := bytes_from_string_utf8("some bytes " + word)
+    before := copy_around(word, data, 3000)
+
+    mut tasks: List[Task[Int]] := []
+    for _ in 0..8:
+        tasks.push(spawn copy_around(word, data, 3000))
+    beside := copy_around(word, data, 3000)
+    mut together := 0
+    for task in tasks:
+        together = together + await task
+
+    after := copy_around(word, data, 3000)
+    print("{before} {before == beside} {before * 8 == together} {before == after}")
+    print("{word} {data.len()}")
+    return 0

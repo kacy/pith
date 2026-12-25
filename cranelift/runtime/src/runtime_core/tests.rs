@@ -712,6 +712,33 @@ fn central_pool_transfers_closures_and_lists_across_threads() {
     }
 }
 
+/// A thread's first struct is one an ended thread left, if it takes over that
+/// thread's slot, and not a new allocation.
+#[test]
+fn a_new_threads_first_struct_can_be_a_recycled_one() {
+    use crate::collections::alloc_probe::allocations_during;
+
+    // a size no other test uses, so every slot with a block of it got it here
+    const FIELDS: i64 = 26;
+    let leave_one = || {
+        std::thread::spawn(|| unsafe { pith_struct_release(pith_struct_alloc(FIELDS)) }).join().unwrap();
+    };
+    // another test's thread may take the slot in between, so allow a few tries
+    let reused = (0..200).any(|_| {
+        leave_one();
+        std::thread::spawn(|| {
+            let mut first = 0;
+            // SAFETY: any field count is allowed.
+            let made = allocations_during(|| first = unsafe { pith_struct_alloc(FIELDS) });
+            unsafe { pith_struct_release(first) };
+            made == 0
+        })
+        .join()
+        .unwrap()
+    });
+    assert!(reused, "a new thread never reused what an ended one left");
+}
+
 #[test]
 fn cstring_and_list_buf_pools_recycle_and_scrub_magic() {
     use crate::collections::list::{pith_list_len, pith_list_of, pith_list_release_handle};

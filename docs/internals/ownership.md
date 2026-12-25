@@ -1024,7 +1024,14 @@ send, a module global, or a store into a struct, list or map that is already
 shared, and everything it reaches is marked with it.
 `cranelift/runtime/src/share.rs` lists the crossings, and `PITH_RC_CHECK=1`
 aborts a run in which a task updates the plain counts of a struct it did not
-build. Strings, bytes, lists, maps and closures keep atomic counts.
+build.
+
+Strings, bytes, lists, maps, sets and closures carry no such mark, and their
+counts are atomic once the process has a second thread. Until then the counts
+of all but closures are plain as well. One flag in `cranelift/runtime/src/threads.rs`
+decides for the whole process, and `threads::start` clears it before it starts
+the first thread. Every thread the runtime starts goes through that function,
+which `make check-no-panics` enforces.
 
 The container *contents* are not synchronized, though: a list or map is a
 plain buffer behind a handle, so two tasks mutating the same collection race

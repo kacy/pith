@@ -229,10 +229,12 @@ fn nonneg_affine_bound(
                 return None;
             }
             // The remainder is negative when the dividend is, and the bound returned here
-            // no longer mentions the dividend. A loop-invariant part is only non-negative
-            // if the preheader checks it, so a dividend that has one proves nothing.
+            // no longer mentions the dividend. The preheader therefore checks neither that
+            // a loop-invariant part is non-negative nor that the dividend fits in 64 bits,
+            // and a shift or a wrapping multiply that does not fit goes negative without a
+            // trap. Only a dividend no larger than the counter itself needs neither check.
             let dividend = nonneg_affine_bound(func, loops, lp, copies, iv, lhs, depth + 1)?;
-            if dividend.inv_bias.is_some() {
+            if dividend.inv_bias.is_some() || dividend.coeff > 1 || dividend.const_bias > 0 {
                 return None;
             }
             Some(NonnegBound {
@@ -1400,7 +1402,13 @@ mod tests {
 
     /// `for i in 0..n { trap if (dividend % 10) < 0 }`, where the dividend is
     /// `i`, or `m + i` with `m` a parameter. Returns whether the trap was hoisted.
-    fn hoists_remainder_trap(dividend_has_invariant: bool) -> bool {
+    enum Dividend {
+        Counter,
+        CounterPlusInvariant,
+        ShiftedCounter,
+    }
+
+    fn hoists_remainder_trap(dividend: Dividend) -> bool {
         let ov = TrapCode::unwrap_user(1);
         let mut func = Function::new();
         func.signature.params.push(AbiParam::new(types::I64));
@@ -1426,10 +1434,10 @@ mod tests {
         b.ins().brif(cond, body, &[], exit, &[]);
 
         b.switch_to_block(body);
-        let dividend = if dividend_has_invariant {
-            b.ins().iadd(m, i)
-        } else {
-            i
+        let dividend = match dividend {
+            Dividend::Counter => i,
+            Dividend::CounterPlusInvariant => b.ins().iadd(m, i),
+            Dividend::ShiftedCounter => b.ins().ishl_imm(i, 60),
         };
         let ten = b.ins().iconst(types::I64, 10);
         let rem = b.ins().srem(dividend, ten);
@@ -1450,8 +1458,9 @@ mod tests {
 
     #[test]
     fn a_remainder_is_only_non_negative_when_its_dividend_is() {
-        assert!(hoists_remainder_trap(false));
-        assert!(!hoists_remainder_trap(true));
+        assert!(hoists_remainder_trap(Dividend::Counter));
+        assert!(!hoists_remainder_trap(Dividend::CounterPlusInvariant));
+        assert!(!hoists_remainder_trap(Dividend::ShiftedCounter));
     }
 
     #[test]

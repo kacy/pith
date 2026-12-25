@@ -196,8 +196,8 @@ is a choice about where the close lives; safety does not require it.
 
 A spawned task does run alongside its parent, whether the backend gives it
 an OS thread of its own or a slice of a green worker. Reference counts are
-atomic, so handing a value to another task and letting both hold a count is
-safe. Two tasks mutating the same collection at once is *not* safe: a list
+atomic from the moment a second thread exists, so handing a value to another
+task and letting both hold a count is safe. Two tasks mutating the same collection at once is *not* safe: a list
 or map is a plain buffer behind a handle, and concurrent mutation races on
 that buffer.
 

@@ -545,13 +545,16 @@ impl PoolSlot {
 
     /// Borrow one more step of the shared budget, if any is left.
     fn raise_struct_limit(&mut self) -> bool {
-        let borrowed = STRUCT_POOL_BORROWED.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
-            (held < STRUCT_POOL_SHARED_BYTES).then_some(held + STRUCT_POOL_MAX_BYTES)
-        });
-        if borrowed.is_ok() {
-            self.struct_limit += STRUCT_POOL_MAX_BYTES;
+        if STRUCT_POOL_BORROWED.load(Ordering::Relaxed) >= STRUCT_POOL_SHARED_BYTES {
+            return false;
         }
-        borrowed.is_ok()
+        if STRUCT_POOL_BORROWED.fetch_add(STRUCT_POOL_MAX_BYTES, Ordering::Relaxed) >= STRUCT_POOL_SHARED_BYTES {
+            // another slot took the last step in between
+            STRUCT_POOL_BORROWED.fetch_sub(STRUCT_POOL_MAX_BYTES, Ordering::Relaxed);
+            return false;
+        }
+        self.struct_limit += STRUCT_POOL_MAX_BYTES;
+        true
     }
 }
 

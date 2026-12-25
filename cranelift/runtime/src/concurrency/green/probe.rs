@@ -105,17 +105,15 @@ pub extern "C" fn pith_green_cross_thread_probe() -> i64 {
         return encode_probe(n, None, None, false);
     }
 
-    let resumed = std::thread::Builder::new()
-        .name("pith-probe-resumer".to_string())
-        .spawn(move || {
-            set_current_worker(Some(second));
-            run_task(id);
-            set_current_worker(None);
-            match sync_block(id).and_then(SyncBlock::is_done_with_result) {
-                Some(result) => result,
-                None => encode_probe(n, None, None, false),
-            }
-        });
+    let resumed = crate::threads::start(Some("pith-probe-resumer".into()), move || {
+        set_current_worker(Some(second));
+        run_task(id);
+        set_current_worker(None);
+        match sync_block(id).and_then(SyncBlock::is_done_with_result) {
+            Some(result) => result,
+            None => encode_probe(n, None, None, false),
+        }
+    });
     let result = match resumed {
         Ok(handle) => handle.join().unwrap_or_else(|_| encode_probe(n, None, None, false)),
         Err(_) => encode_probe(n, None, None, false),

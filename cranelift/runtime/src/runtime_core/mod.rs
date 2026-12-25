@@ -72,18 +72,33 @@ pub(crate) unsafe fn pith_alloc(layout: Layout) -> *mut u8 {
     ptr
 }
 
+/// Add one count and return the count before, like `fetch_add(1, Relaxed)`,
+/// without the locked instruction while the program has a single thread.
+#[inline(always)]
+pub(crate) fn count_retain(count: &AtomicU32) -> u32 {
+    use std::sync::atomic::Ordering;
+    if crate::threads::alone() {
+        let held = count.load(Ordering::Relaxed);
+        count.store(held.wrapping_add(1), Ordering::Relaxed);
+        return held;
+    }
+    count.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Drop one count and return the count before, like `fetch_sub(1, Release)`.
 /// A count of one belongs to the caller alone: no other owner is left to
 /// retain or release concurrently, and the acquire load orders every earlier
 /// owner's release before it. So the last release, the common case for a
 /// temporary, is a load and a plain store instead of a locked
-/// read-modify-write.
+/// read-modify-write, and so is every release while the program has a single
+/// thread.
 #[inline(always)]
 pub(crate) fn count_release(count: &AtomicU32) -> u32 {
     use std::sync::atomic::Ordering;
-    if count.load(Ordering::Acquire) == 1 {
-        count.store(0, Ordering::Relaxed);
-        return 1;
+    let held = count.load(Ordering::Acquire);
+    if held == 1 || crate::threads::alone() {
+        count.store(held.wrapping_sub(1), Ordering::Relaxed);
+        return held;
     }
     count.fetch_sub(1, Ordering::Release)
 }

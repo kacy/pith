@@ -422,10 +422,8 @@ fn worker_count() -> usize {
 pub(super) fn spawn_worker_thread(index: usize) {
     let n = scheduler().workers.len();
     let cycle_slot = crate::cycle::mutator_slot_for_spawn();
-    if let Err(err) = std::thread::Builder::new()
-        .name(format!("pith-green-{index}"))
-        .spawn(move || worker_loop(index, cycle_slot))
-    {
+    let name = format!("pith-green-{index}");
+    if let Err(err) = crate::threads::start(Some(name), move || worker_loop(index, cycle_slot)) {
         runtime_fatal!("could not start green worker {index} of {n}: {err}")
     }
 }

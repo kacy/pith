@@ -16,8 +16,8 @@
 //!   barriers in the field store and the container store paths)
 //!
 //! A struct's mark is a bit in its header's flag word; lists, maps and
-//! closures carry the same mark in their flag byte. Their own counts stay
-//! atomic, and their mark only records that the walk has been through them,
+//! closures carry the same mark in their flag byte. Their own counts do not
+//! depend on it (see `threads.rs`), and their mark only records that the walk has been through them,
 //! so a container shared once is not walked again, and a later store into it
 //! knows to mark what it stores. A weak edge is walked like a strong one: a
 //! task that can read a weak reference can upgrade it.

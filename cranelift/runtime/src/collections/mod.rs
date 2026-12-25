@@ -31,9 +31,7 @@ pub(crate) trait CycleTrackedHandle: RefCountedHandle {
 pub(crate) unsafe fn retain_rc_handle<T: RefCountedHandle>(handle: i64) {
     // SAFETY: `magic_ok_for` validates alignment and magic before atomic increment.
     if unsafe { handle_registry::magic_ok_for::<T>(handle as *const (), crate::quarantine::Op::Retain) } {
-        unsafe { &*(handle as *const T) }
-            .rc()
-            .fetch_add(1, Ordering::Relaxed);
+        crate::runtime_core::count_retain(unsafe { &*(handle as *const T) }.rc());
     }
 }
 

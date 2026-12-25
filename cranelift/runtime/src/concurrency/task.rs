@@ -287,7 +287,7 @@ fn os_thread_spawn_with(run: impl FnOnce() -> i64 + Send + 'static) -> i64 {
     // exited as the thread returns.
     let cycle_slot = crate::cycle::mutator_slot_for_spawn();
     let cycle_slot_on_err = cycle_slot.clone();
-    let spawned = std::thread::Builder::new().spawn(move || {
+    let spawned = crate::threads::start(None, move || {
         crate::cycle::adopt_mutator_slot(cycle_slot);
         crate::stack_guard::enter_thread();
         // Contain Rust panics across both the task body and TLS teardown so

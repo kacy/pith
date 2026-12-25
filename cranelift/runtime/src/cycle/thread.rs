@@ -65,10 +65,7 @@ pub(super) fn ensure_collector_thread() -> bool {
     if COLLECTOR_READY.load(Ordering::Acquire) {
         return true;
     }
-    match std::thread::Builder::new()
-        .name("pith-cycle-gc".into())
-        .spawn(collector_main)
-    {
+    match crate::threads::start(Some("pith-cycle-gc".into()), collector_main) {
         Ok(_) => {
             COLLECTOR_READY.store(true, Ordering::Release);
             true

@@ -246,7 +246,7 @@ pub unsafe extern "C" fn pith_bytes_retain(handle: i64) {
     // SAFETY: `handle` is validated by `with_bytes_obj_mode` before bumping its refcount.
     unsafe {
         with_bytes_obj_mode::<false, _>(handle, crate::quarantine::Op::Retain, |b| {
-            b.rc.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::runtime_core::count_retain(&b.rc);
         });
     }
 }
@@ -258,7 +258,7 @@ unsafe fn bytes_retain_hooked(handle: i64) {
     // SAFETY: `handle` is validated by `with_bytes_obj_mode` before bumping its refcount.
     unsafe {
         with_bytes_obj_mode::<true, _>(handle, crate::quarantine::Op::Retain, |b| {
-            b.rc.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::runtime_core::count_retain(&b.rc);
         });
     }
 }

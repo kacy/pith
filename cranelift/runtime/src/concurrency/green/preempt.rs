@@ -214,10 +214,7 @@ pub extern "C" fn pith_green_maybe_yield() {
 /// the green workers, so under the os-thread backend it never runs and the
 /// worker counter in `PITH_PREEMPT_REQUESTED` stays 0.
 pub(super) fn start_monitor() {
-    if let Err(err) = std::thread::Builder::new()
-        .name("pith-green-sysmon".to_string())
-        .spawn(monitor_loop)
-    {
+    if let Err(err) = crate::threads::start(Some("pith-green-sysmon".into()), monitor_loop) {
         runtime_fatal!("could not start the green preemption monitor: {err}")
     }
 }

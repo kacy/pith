@@ -2,7 +2,7 @@
 //! cycle-collector hooks). Weak references and striped weak-field locks live in
 //! `struct_weak.rs`.
 
-use super::pool::{struct_pool_return_for, struct_pool_take_raw_for};
+use super::pool::{struct_pool_pop, struct_pool_return_for, struct_pool_take_raw_for, STRUCT_POOL_MAX_TOTAL};
 use super::pith_layout;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -36,9 +36,36 @@ fn struct_alloc_cold_uninit(total: usize) -> *mut u8 {
     allocated
 }
 
+/// Switches that want to see every allocation.
+const STRUCT_ALLOC_HOOKS: u8 =
+    crate::switches::PERF_STATS | crate::switches::ALLOC_SITES | crate::switches::RC_CHECK;
+
+/// Allocate a struct of `num_fields` words, zeroed, with one strong count and
+/// no destructor. Null when it has no fields.
+///
+/// Nearly every call finds a recycled block of its size on this thread's
+/// freelist. That path calls nothing, so it saves no registers; the rest of the
+/// work is out of line.
 #[no_mangle]
 pub unsafe extern "C" fn pith_struct_alloc(num_fields: i64) -> i64 {
     let switches = crate::switches::get();
+    if switches & (STRUCT_ALLOC_HOOKS | crate::switches::STRUCT_POOL) == crate::switches::STRUCT_POOL
+        && (1..=STRUCT_POOL_MAX_FIELDS).contains(&num_fields)
+    {
+        let size = num_fields as usize * 8;
+        let base = struct_pool_pop(size + STRUCT_HEADER);
+        if !base.is_null() {
+            // SAFETY: `base` is an unowned block of `STRUCT_HEADER + size` bytes.
+            return unsafe { struct_init::<true>(base, size) };
+        }
+    }
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { struct_alloc_slow(num_fields, switches) }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn struct_alloc_slow(num_fields: i64, switches: u8) -> i64 {
     if switches & (crate::switches::PERF_STATS | crate::switches::ALLOC_SITES) != 0 {
         struct_alloc_diagnostics(num_fields);
     }
@@ -48,61 +75,47 @@ pub unsafe extern "C" fn pith_struct_alloc(num_fields: i64) -> i64 {
     if size == 0 {
         return 0;
     }
-
-    // a 32-byte header precedes the fields so field offsets stay where the
-    // codegen baked them (offsets are relative to the returned pointer, so the
-    // header size is a pure runtime detail):
-    //   [magic u32][strong u32][weak u32][dead u32][size u64][dtor u64]
-    // this follows Rust's Rc/Weak split. `strong` counts owners; `weak` counts
-    // non-owning references plus one implicit unit held collectively by the
-    // strong refs. when strong hits 0 the destructor runs, the value is dead,
-    // and the implicit weak is dropped; the allocation is freed only when weak
-    // also hits 0, so a weak reference can always safely read the header to see
-    // whether the target is still alive. dtor is a compiled destructor's
-    // address (0 = none).
     let Some(total) = size.checked_add(STRUCT_HEADER) else {
         struct_invalid_layout_exit();
     };
     let pooled = struct_pool_take_raw_for(total, switches);
-    let (base, need_zero_fields) = if !pooled.is_null() {
-        (pooled, true)
-    } else if size <= 256 {
-        // Small pool misses avoid `calloc` + double-zeroing the 32B header we
-        // immediately overwrite below, sharing the unrolled field-zeroing path.
-        (struct_alloc_cold_uninit(total), true)
-    } else {
-        (struct_alloc_cold_zeroed(total), false)
-    };
-    if need_zero_fields {
-        // Zero only the field slots; unroll 1..=4 fields to avoid dynamic memset calls
-        // for the common small-struct shapes (Tag, Reader, SpanMeta, Expr, Record, Option).
-        // SAFETY: `base` is an unowned allocation of `total = STRUCT_HEADER + size` bytes.
-        unsafe {
-            let fields = base.add(STRUCT_HEADER) as *mut u64;
-            match size {
-                8 => fields.write(0),
-                16 => {
-                    fields.write(0);
-                    fields.add(1).write(0);
-                }
-                24 => {
-                    fields.write(0);
-                    fields.add(1).write(0);
-                    fields.add(2).write(0);
-                }
-                32 => {
-                    fields.write(0);
-                    fields.add(1).write(0);
-                    fields.add(2).write(0);
-                    fields.add(3).write(0);
-                }
-                _ => std::ptr::write_bytes(base.add(STRUCT_HEADER), 0, size),
-            }
-        }
-    }
-    // SAFETY: `base` is an 8-aligned allocation of `total >= STRUCT_HEADER` bytes
-    // whose field bytes `[STRUCT_HEADER..total]` are already zeroed.
+    // SAFETY: each block is unowned and `total` bytes long, and only the last
+    // one comes zeroed.
     let ptr = unsafe {
+        if !pooled.is_null() {
+            struct_init::<true>(pooled, size)
+        } else if size <= 256 {
+            // zeroing the fields alone is cheaper than a `calloc` of a small block
+            struct_init::<true>(struct_alloc_cold_uninit(total), size)
+        } else {
+            struct_init::<false>(struct_alloc_cold_zeroed(total), size)
+        }
+    };
+    crate::share::note_owner_for(ptr, switches);
+    ptr
+}
+
+/// Make a struct of the block at `base`, and answer the pointer to its fields.
+///
+/// A 32-byte header precedes the fields so field offsets stay where the codegen
+/// baked them (offsets are relative to the returned pointer, so the header size
+/// is a pure runtime detail):
+///   [magic u32][strong u32][weak u32][dead u32][size u64][dtor u64]
+/// This follows Rust's Rc/Weak split. `strong` counts owners; `weak` counts
+/// non-owning references plus one implicit unit held collectively by the
+/// strong refs. When strong hits 0 the destructor runs, the value is dead,
+/// and the implicit weak is dropped; the allocation is freed only when weak
+/// also hits 0, so a weak reference can always safely read the header to see
+/// whether the target is still alive. dtor is a compiled destructor's
+/// address (0 = none).
+///
+/// # Safety
+/// `base` must be an unowned, 8-aligned block of `STRUCT_HEADER + size` bytes,
+/// `size` a non-zero multiple of 8. Without `ZERO` the fields must be zero.
+#[inline(always)]
+unsafe fn struct_init<const ZERO: bool>(base: *mut u8, size: usize) -> i64 {
+    // SAFETY: Every write stays inside the block the caller hands over.
+    unsafe {
         #[cfg(target_endian = "little")]
         {
             // Pack [magic: u32, strong=1: u32] and [weak=1: u32, dead=0: u32] into two u64 stores.
@@ -119,10 +132,28 @@ pub unsafe extern "C" fn pith_struct_alloc(num_fields: i64) -> i64 {
         }
         (base.add(STRUCT_OFF_SIZE) as *mut u64).write(size as u64);
         (base.add(STRUCT_OFF_DTOR) as *mut u64).write(0);
-        base.add(STRUCT_HEADER) as i64
-    };
-    crate::share::note_owner_for(ptr, switches);
-    ptr
+        let fields = base.add(STRUCT_HEADER);
+        if ZERO {
+            // the common small structs, without a call to memset
+            match size / 8 {
+                1 => (fields as *mut [u64; 1]).write([0; 1]),
+                2 => (fields as *mut [u64; 2]).write([0; 2]),
+                3 => (fields as *mut [u64; 3]).write([0; 3]),
+                4 => (fields as *mut [u64; 4]).write([0; 4]),
+                _ => return struct_zero_fields(fields, size),
+            }
+        }
+        fields as i64
+    }
+}
+
+/// Zero a larger struct's fields. A call of its own so that the allocation fast
+/// path ends in a jump to it.
+#[inline(never)]
+unsafe fn struct_zero_fields(fields: *mut u8, size: usize) -> i64 {
+    // SAFETY: Caller owns the `size` bytes at `fields`.
+    unsafe { std::ptr::write_bytes(fields, 0, size) };
+    fields as i64
 }
 
 /// The counters and the allocation census for one struct allocation, kept
@@ -139,6 +170,8 @@ fn struct_alloc_diagnostics(num_fields: i64) {
 
 pub const STRUCT_MAGIC: u32 = 0x50535452; // "PSTR"
 pub const STRUCT_HEADER: usize = 32;
+/// The most fields a struct can have for its block to be recycled.
+const STRUCT_POOL_MAX_FIELDS: i64 = ((STRUCT_POOL_MAX_TOTAL - STRUCT_HEADER) / 8) as i64;
 /// The header codegen writes for a box it builds in a stack slot (the ir's
 /// `tuple_stack`), the same words `pith_struct_alloc` writes: magic, one strong
 /// count, the implicit weak unit, the payload size, and no destructor. The

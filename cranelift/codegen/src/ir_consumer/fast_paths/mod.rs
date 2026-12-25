@@ -117,7 +117,8 @@ pub(super) fn inline_runtime_call(
         return Ok(None);
     }
     if fname == "pith_struct_set_dtor" && args.len() == 2 {
-        inline_struct_set_dtor(builder, args[0], args[1]);
+        let alloc = runtime_func_ref(codegen, builder, func_ref_cache, runtime_funcs, "pith_struct_alloc")?;
+        inline_struct_set_dtor(builder, args[0], args[1], alloc);
         return Ok(Some(builder.ins().iconst(types::I64, 0)));
     }
     if let Some(switches_data) = runtime_switches {

@@ -9,9 +9,10 @@
 //! `PITH_LOCAL_COUNTS=0` transparently falls back to the runtime extern.
 
 use super::cfg::{join_with_fallback_call, jump_with_i64_arg, struct_shared_mark};
+use crate::ir_consumer::arith::iconst_of;
 use crate::ir_consumer::instrumentation::cached_data_gv;
 use crate::CodeGen;
-use cranelift::codegen::ir::{FuncRef, GlobalValue};
+use cranelift::codegen::ir::{FuncRef, Function, GlobalValue, InstructionData, ValueDef};
 use cranelift::prelude::*;
 use cranelift_module::DataId;
 use pith_runtime::abi::{
@@ -101,14 +102,35 @@ fn enter_local_struct_fast_path(
     builder.switch_to_block(local);
 }
 
+/// Whether `ptr` is the result of a call to `alloc`, `pith_struct_alloc`, for at
+/// least one field: a struct whose header the runtime has just written.
+fn is_new_struct(func: &Function, ptr: Value, alloc: FuncRef) -> bool {
+    let ValueDef::Result(call, _) = func.dfg.value_def(ptr) else {
+        return false;
+    };
+    let InstructionData::Call { func_ref, .. } = func.dfg.insts[call] else {
+        return false;
+    };
+    let fields = func.dfg.inst_args(call).first().and_then(|&n| iconst_of(func, n));
+    func_ref == alloc && fields.is_some_and(|n| n > 0)
+}
+
 /// Inline `pith_struct_set_dtor(ptr, dtor)`: validate alignment and header
 /// magic, then store `dtor` directly at `ptr - 8`. Invalid pointers are a no-op,
-/// matching `runtime_core::struct_rc::pith_struct_set_dtor`.
+/// matching `runtime_core::struct_rc::pith_struct_set_dtor`. A struct that
+/// `alloc` has just returned needs no check.
 pub(super) fn inline_struct_set_dtor(
     builder: &mut FunctionBuilder<'_>,
     ptr: Value,
     dtor: Value,
+    alloc: FuncRef,
 ) {
+    if is_new_struct(builder.func, ptr, alloc) {
+        builder
+            .ins()
+            .store(MemFlags::trusted(), dtor, ptr, STRUCT_DTOR_FROM_DATA);
+        return;
+    }
     let addressable = ptr_is_struct_addressable(builder, ptr);
     let check_magic = builder.create_block();
     let store_dtor = builder.create_block();

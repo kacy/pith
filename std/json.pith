@@ -1,7 +1,9 @@
 # std.json - JSON parser and encoder
 #
 # parse JSON strings into a node tree, access values, and build/encode JSON.
-# uses opaque Int handles into a node pool.
+# uses opaque Int handles into a node pool. each task has its own pool, so a
+# handle only works in the task that made it: to hand a document to another task,
+# send its text or the values you read from it.
 #
 #   import std.json as json
 #   root := json.parse(data)
@@ -180,7 +182,9 @@ impl JsonKind:
 # Node ids come from a counter that only ever goes up, even across a reclaim.
 # Reusing ids would make a handle held past its scope silently read whatever
 # document landed on that id next; leaving the counter alone costs nothing and
-# turns that mistake into a plain "invalid handle".
+# turns that mistake into a plain "invalid handle". Each task starts at a different
+# id for the same reason: a handle passed to another task is invalid there, and
+# cannot name one of that task's own documents.
 #
 # The pool keeps nodes in parallel lists, one slot per live node in id order.
 # Parsed arrays and objects pack their elements/entries into flat arena lists
@@ -233,6 +237,15 @@ struct JsonPool:
     key_cache_hashes: List[Int]
     key_cache_strs: List[String]
 
+# a task's ids run upward from its number times this.
+JSON_TASK_ID_SPAN := 1099511627776
+
+# how many task numbers there are before they repeat. the largest id stays well
+# inside an Int.
+JSON_TASK_NUMBERS := 4194304
+
+mut json_task_count := AtomicInt(0)
+
 fn new_json_pool() -> JsonPool:
     mut kinds: List[JsonKind] := []
     mut payloads: List[Int] := []
@@ -264,7 +277,7 @@ fn new_json_pool() -> JsonPool:
         kc_strs.push("")
         kci += 1
     return JsonPool(
-        0,
+        json_task_count.fetch_add(1) % JSON_TASK_NUMBERS * JSON_TASK_ID_SPAN,
         kinds,
         payloads,
         strings,

@@ -110,6 +110,9 @@ edges](book/rough-edges.md).
   unclosed parser scopes (E307).
 - **Testing has no benchmarks**. `pith test` can filter, tag, skip and print JSON, and
   it can run one check over many cases. It can't time anything.
+- **A `json.parse` handle belongs to the task that parsed it**. In another task it reads
+  as invalid: `type_of` gives `"invalid"` and the getters give empty values. Pass the
+  text, or a struct from `json.decode[T]`, to the other task.
 - **JSON decode targets**. `json.decode[T]` fills a struct whose public fields are
   `Int`, `String`, `Bool`, `Float`, optionals of those, other structs, lists, and maps
   with `String` keys. A map with any other key is E219, and so is a list or map of

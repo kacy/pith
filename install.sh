@@ -90,6 +90,8 @@ main() {
     # before replacing an existing installation
     version_line=$("$stage/bin/pith" version 2>/dev/null | head -n 1 || true)
     [ -n "$version_line" ] || fail "downloaded binary cannot run on this host; build from source instead"
+    # the compiler is a separate program, so it gets its own check
+    "$stage/lib/pith_main" version >/dev/null 2>&1 || fail "downloaded compiler cannot run on this host; build from source instead"
 
     # replace only what a release ships, so a PITH_HOME that holds other files
     # keeps them

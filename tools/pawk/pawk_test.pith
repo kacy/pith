@@ -114,3 +114,70 @@ test "pawk accepts attached -F<sep> syntax and matches separated -F <sep>":
     assert_eq(res_sum.sum_value, 150)
 
     assert(pawk.parse_args(["pawk", "-Fabc"]).is_err)
+
+test "pawk preserves final EOF row when ending in delimiter at col == limit":
+    short_eof := bytes.from_string_utf8("100,")
+    cfg_p := pawk.parse_args(["pawk", "-F,", "--print", "$1"])!
+    res_p := pawk.run_awk_bytes(short_eof, cfg_p)
+    assert_eq(res_p.matched, 1)
+    assert_eq(res_p.output.to_string_utf8()!, "100\n")
+
+    cfg_s := pawk.parse_args(["pawk", "-F,", "--sum", "$1"])!
+    res_s := pawk.run_awk_bytes(short_eof, cfg_s)
+    assert_eq(res_s.matched, 1)
+    assert_eq(res_s.sum_value, 100)
+    assert_eq(res_s.output.to_string_utf8()!, "100\n")
+
+    cfg_w := pawk.parse_args(["pawk", "-F,", "--where", "$1 == 100", "--print", "$1"])!
+    res_w := pawk.run_awk_bytes(short_eof, cfg_w)
+    assert_eq(res_w.matched, 1)
+    assert_eq(res_w.output.to_string_utf8()!, "100\n")
+
+    # 16+ byte EOF row ending in delimiter exercises the SIMD delimiter loop.
+    simd_eof := bytes.from_string_utf8("0123456789abcdef,")
+    res_simd := pawk.run_awk_bytes(simd_eof, cfg_p)
+    assert_eq(res_simd.matched, 1)
+    assert_eq(res_simd.output.to_string_utf8()!, "0123456789abcdef\n")
+
+test "pawk handles -F \\n without bleeding columns across newlines":
+    data := bytes.from_string_utf8("10\n20\n30\n")
+
+    cfg_sum1 := pawk.parse_args(["pawk", "-F", "\\n", "--sum", "$1"])!
+    res_sum1 := pawk.run_awk_bytes(data, cfg_sum1)
+    assert_eq(res_sum1.matched, 3)
+    assert_eq(res_sum1.sum_value, 60)
+    assert_eq(res_sum1.output.to_string_utf8()!, "60\n")
+
+    cfg_sum2 := pawk.parse_args(["pawk", "-F", "\\n", "--sum", "$2"])!
+    res_sum2 := pawk.run_awk_bytes(data, cfg_sum2)
+    assert_eq(res_sum2.matched, 3)
+    assert_eq(res_sum2.sum_value, 0)
+
+    cfg_flt := pawk.parse_args(["pawk", "-F", "\\n", "--where", "$1 == \"20\"", "--print", "$1"])!
+    res_flt := pawk.run_awk_bytes(data, cfg_flt)
+    assert_eq(res_flt.matched, 1)
+    assert_eq(res_flt.output.to_string_utf8()!, "20\n")
+
+test "pawk parses and sums i64::MIN (-9223372036854775808) cleanly":
+    # Fast single-pass sum path (-F, --sum $2).
+    res_only := pawk.run_awk_bytes(bytes.from_string_utf8("a,-9223372036854775808\n"), pawk.parse_args(["pawk", "-F,", "--sum", "$2"])!)
+    assert(not res_only.overflow)
+    assert_eq(res_only.output.to_string_utf8()!, "-9223372036854775808\n")
+
+    res_add := pawk.run_awk_bytes(bytes.from_string_utf8("a,-9223372036854775808\nb,8\n"), pawk.parse_args(["pawk", "-F,", "--sum", "$2"])!)
+    assert(not res_add.overflow)
+    assert_eq(res_add.output.to_string_utf8()!, "-9223372036854775800\n")
+
+    res_ovf := pawk.run_awk_bytes(bytes.from_string_utf8("a,-9223372036854775808\nb,-1\n"), pawk.parse_args(["pawk", "-F,", "--sum", "$2"])!)
+    assert(res_ovf.overflow)
+
+    res_too_big := pawk.run_awk_bytes(bytes.from_string_utf8("a,-92233720368547758080\n"), pawk.parse_args(["pawk", "-F,", "--sum", "$2"])!)
+    assert(not res_too_big.overflow)
+    assert_eq(res_too_big.sum_value, 0)
+
+    # General predicate + sum path (parse_int_into).
+    rows := bytes.from_string_utf8("a -9223372036854775808\nb -9223372036854775807\nc 0\n")
+    res_where := pawk.run_awk_bytes(rows, pawk.parse_args(["pawk", "--where", "$2 == -9223372036854775808", "--sum", "$2"])!)
+    assert_eq(res_where.matched, 1)
+    assert(not res_where.overflow)
+    assert_eq(res_where.output.to_string_utf8()!, "-9223372036854775808\n")

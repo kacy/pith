@@ -108,8 +108,6 @@ pub struct Regex:
     post_anch_trans: List[Int] = []
     post_anch_init_acc: Int = 0
     alt_lits: List[String] = []
-    alt_off: Int = 0
-    alt_chars: String = ""
     alt_exact: Bool = false
 
 ## one match: the half-open [start, stop) range and its text.
@@ -760,15 +758,9 @@ fn extract_req_literal(ops: List[Int], ia: List[Int], ib: List[Int], start_pc: I
 
 struct AltLitPrefilter:
     lits: List[String]
-    off: Int
-    chars: String
     exact: Bool
 
-fn is_common_ascii_byte(b: Int) -> Bool:
-    return b == 69 or b == 101 or b == 84 or b == 116 or b == 65 or b == 97 or b == 32 or b == 48
-
-# Extract an alternation of 2..8 ASCII literal prefixes (`L1...|L2...|...|Lk...`)
-# and pick the offset `off` minimizing distinct/common byte score for SIMD scanning.
+# Extract an alternation of 2..8 ASCII literal prefixes (`L1...|L2...|...|Lk...`).
 # Sets `exact = true` only when every branch is a pure literal ending at `OP_MATCH`.
 fn extract_alt_lits(ops: List[Int], ia: List[Int], ib: List[Int]) -> AltLitPrefilter:
     n := ops.len()
@@ -776,7 +768,7 @@ fn extract_alt_lits(ops: List[Int], ia: List[Int], ib: List[Int]) -> AltLitPrefi
     while pc < n and ops[pc] == OP_SAVE:
         pc += 1
     if pc >= n or ops[pc] != OP_SPLIT:
-        return AltLitPrefilter([], 0, "", false)
+        return AltLitPrefilter([], false)
     mut branches: List[Int] := []
     mut work: List[Int] := [pc]
     mut pure_chain := true
@@ -786,26 +778,25 @@ fn extract_alt_lits(ops: List[Int], ia: List[Int], ib: List[Int]) -> AltLitPrefi
         while cur < n and ops[cur] == OP_SAVE:
             cur += 1
         if cur >= n:
-            return AltLitPrefilter([], 0, "", false)
+            return AltLitPrefilter([], false)
         if ops[cur] == OP_SPLIT:
             a := ia[cur]
             b := ib[cur]
             if a <= cur or b <= cur:
-                return AltLitPrefilter([], 0, "", false)
+                return AltLitPrefilter([], false)
             if a != cur + 1 or b <= a:
                 pure_chain = false
             # Push right branch first so left branch pops first (preserving alternation order).
             work.push(b)
             work.push(a)
             if branches.len() + work.len() > 8:
-                return AltLitPrefilter([], 0, "", false)
+                return AltLitPrefilter([], false)
         else:
             branches.push(cur)
     if branches.len() < 2 or branches.len() > 8:
-        return AltLitPrefilter([], 0, "", false)
+        return AltLitPrefilter([], false)
 
     mut lits: List[String] := []
-    mut min_len := 1000000
     mut join_pc := -1
     mut all_exact := pure_chain
     for bi in 0..branches.len():
@@ -819,7 +810,9 @@ fn extract_alt_lits(ops: List[Int], ia: List[Int], ib: List[Int]) -> AltLitPrefi
                 s = s + chr(ia[p])
                 p += 1
             elif op == OP_JMP:
-                target := ia[p]
+                mut target := ia[p]
+                while target < n and ops[target] == OP_SAVE:
+                    target += 1
                 if join_pc < 0:
                     join_pc = target
                 elif join_pc != target:
@@ -834,9 +827,7 @@ fn extract_alt_lits(ops: List[Int], ia: List[Int], ib: List[Int]) -> AltLitPrefi
                 all_exact = false
                 break
         if s.len() < 2:
-            return AltLitPrefilter([], 0, "", false)
-        if s.len() < min_len:
-            min_len = s.len()
+            return AltLitPrefilter([], false)
         lits.push(s)
     if all_exact:
         if join_pc < 0:
@@ -847,36 +838,7 @@ fn extract_alt_lits(ops: List[Int], ia: List[Int], ib: List[Int]) -> AltLitPrefi
                 tail += 1
             if tail >= n or ops[tail] != OP_MATCH:
                 all_exact = false
-
-    mut best_off := 0
-    mut best_score := 1000000
-    mut best_chars := ""
-    mut off := 0
-    while off < min_len:
-        mut uniq: List[Int] := []
-        for lit in lits:
-            b := ord(lit[off])
-            mut seen := false
-            for u in uniq:
-                if u == b:
-                    seen = true
-                    break
-            if not seen:
-                uniq.push(b)
-        if uniq.len() >= 1 and uniq.len() <= 8:
-            mut score := uniq.len() * 10
-            for u in uniq:
-                if is_common_ascii_byte(u):
-                    score += 3
-            if score < best_score:
-                best_score = score
-                best_off = off
-                mut ch := ""
-                for u in uniq:
-                    ch = ch + chr(u)
-                best_chars = ch
-        off += 1
-    return AltLitPrefilter(lits, best_off, best_chars, all_exact)
+    return AltLitPrefilter(lits, all_exact)
 
 # Pre-multiply next_state by `nc` and pack `(next_state * nc) << 2 | acc[next_state]`
 # so DFA loops eliminate both integer multiplication and separate accept-table loads.
@@ -1669,17 +1631,13 @@ fn finalize_regex(insts: List[Inst], classes: List[ClassDef], ngroups: Int) -> R
         if req_lit == prefix_lit:
             req_lit = ""
 
-    # extract rare-offset prefilter for literal alternations (`A|B|C`) and
+    # extract multi-literal prefilter for literal alternations (`A|B|C`) and
     # prefix-literal alternations (`A.*x|B.*y`).
     mut alt_lits: List[String] := []
-    mut alt_off := 0
-    mut alt_chars := ""
     mut alt_exact := false
     if prefix_lit.len() == 0 and not bol_anchored and not has_eol and not mid_anchor:
         ap := extract_alt_lits(ops, ia, ib)
         alt_lits = ap.lits
-        alt_off = ap.off
-        alt_chars = ap.chars
         alt_exact = ap.exact
 
     # track whether any instruction in the pattern can consume '\n' (byte 10).
@@ -1796,8 +1754,6 @@ fn finalize_regex(insts: List[Inst], classes: List[ClassDef], ngroups: Int) -> R
 
     if not alt_exact and not has_dfa:
         alt_lits = []
-        alt_off = 0
-        alt_chars = ""
 
     mut has_onepass := false
     mut op_trans: List[Int] := []
@@ -1858,8 +1814,6 @@ fn finalize_regex(insts: List[Inst], classes: List[ClassDef], ngroups: Int) -> R
         post_anch_trans,
         post_anch_init_acc,
         alt_lits,
-        alt_off,
-        alt_chars,
         alt_exact
     )
 
@@ -2003,7 +1957,7 @@ fn dfa_find_span_in_range(re: Regex, input: String, lo: Int, hi: Int) -> Int:
     has_sf := re.has_start_filter
     sbo := re.start_byte_ok
     sb_lit := re.start_bytes_lit
-    use_sb_simd := sb_lit.len() > 0
+    use_sb_simd := sb_lit.len() > 0 and hi >= input.len()
 
     mut s := nc
     mut last_end := -1
@@ -3574,3 +3528,27 @@ test "a literal in the middle of a pattern is still searched for first":
         assert(compile(pattern)!.has_inner_split)
     for pattern in ["\\w-?--", ".*foo.*", "[xy](foo)?foo", "[xa]b?abab"]:
         assert(not compile(pattern)!.has_inner_split)
+
+test "exact literal alternations and bounded line prefilter stay linear":
+    re_exact := compile("ERROR|WARN|CRITICAL")!
+    assert(re_exact.is_exact_literal_prefixes())
+    assert_eq(re_exact.literal_prefixes(), ["ERROR", "WARN", "CRITICAL"])
+    assert_eq(re_exact.find("ok WARN CRITICAL").value().text, "WARN")
+
+    re_grouped := compile("(foo|bar)")!
+    assert(re_grouped.is_exact_literal_prefixes())
+    assert_eq(re_grouped.captures("xx bar yy").value(), ["bar", "bar"])
+
+    assert(not compile("(ab|cd)ef")!.is_exact_literal_prefixes())
+    assert_eq(compile("(ab|cd)ef")!.find("ab cdef").value().text, "cdef")
+    assert(not compile("a|b.*")!.is_exact_literal_prefixes())
+    assert(not compile("ab|cd.*")!.is_exact_literal_prefixes())
+    assert(not compile("(ab)*cd")!.is_exact_literal_prefixes())
+
+    # per-line bounded DFA must not scan past line_hi when start_bytes_lit is set
+    re_line := compile("[ab].*foo")!
+    many_foos := "foo\n".repeat(10000)
+    assert(re_line.find(many_foos) == none)
+    tail_hit := re_line.find(many_foos + "a_foo").value()
+    assert_eq(tail_hit.text, "a_foo")
+    assert_eq(tail_hit.start, many_foos.len())

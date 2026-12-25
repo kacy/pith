@@ -1524,13 +1524,21 @@ fn scan_line_end(data: Bytes, start: Int) -> Int:
     n := data.len()
     mut i := start
     while i + 16 <= n:
-        m := bytes.mask_eq16(data, i, 10)
+        m := bytes.mask_any4_16(data, i, 10, 13, 10, 13)
         if m != 0:
             return i + m.trailing_zeros()
         i += 16
-    while i < n and data[i] != 10:
+    while i < n and data[i] != 10 and data[i] != 13:
         i += 1
     return i
+
+fn advance_line_end(data: Bytes, line_end: Int) -> Int:
+    n := data.len()
+    if line_end >= n:
+        return n
+    if data[line_end] == 13 and line_end + 1 < n and data[line_end + 1] == 10:
+        return line_end + 2
+    return line_end + 1
 
 # where a value ends: at the newline, or at a ` #` comment. yaml only starts a
 # comment when the hash follows whitespace, so a bare `a#b` is one scalar.
@@ -1621,45 +1629,48 @@ fn set_scanned_bool(out: YamlScalars, key: String, val: Bool):
 ## scan a flat yaml mapping's scalar fields in one pass. see the note above for
 ## what "flat" means and why anything else reports `ok: false`.
 pub fn scan_scalars(input: String) -> YamlScalars:
+    if input.len() > MAX_DOCUMENT_BYTES:
+        return empty_yaml_scalars(false)
     data := bytes.from_string_utf8(input)
     mut out := empty_yaml_scalars(true)
     mut pos := 0
+    mut entries := 0
     while pos < data.len():
         # a leading space means the document nests, which this scanner does not
         # claim to read
         if data[pos] == 32 or data[pos] == 9:
             line_end := scan_line_end(data, pos)
-            mut content_end := line_end
-            if content_end > pos and data[content_end - 1] == 13:
-                content_end -= 1
-            if scan_skip_blanks(data, pos) < content_end:
+            if scan_skip_blanks(data, pos) < line_end:
                 return empty_yaml_scalars(false)
-            pos = line_end + 1
+            pos = advance_line_end(data, line_end)
             continue
         b := data[pos]
         if b == 10 or b == 13:
-            pos += 1
+            pos = advance_line_end(data, pos)
             continue
         if b == 35:
-            pos = scan_line_end(data, pos) + 1
+            pos = advance_line_end(data, scan_line_end(data, pos))
             continue
         # a document marker, a sequence entry, or an anchor all need the parser
         if b == 45 or b == 38 or b == 42 or b == 37:
+            return empty_yaml_scalars(false)
+        if entries >= MAX_COLLECTION_ENTRIES:
             return empty_yaml_scalars(false)
 
         key_start := pos
         while pos < data.len() and is_plain_key_byte(data[pos]):
             pos += 1
-        if pos == key_start or pos >= data.len() or data[pos] != 58:
+        if pos == key_start or pos - key_start > MAX_KEY_BYTES or pos >= data.len() or data[pos] != 58:
             return empty_yaml_scalars(false)
-        key := bytes.substring_utf8(data, key_start, pos) catch ""
+        key_res := bytes.substring_utf8(data, key_start, pos)
+        if key_res.is_err:
+            return empty_yaml_scalars(false)
+        key := key_res.ok
         if key.len() == 0:
             return empty_yaml_scalars(false)
 
         line_end := scan_line_end(data, pos)
-        mut stop := line_end
-        if stop > pos and data[stop - 1] == 13:
-            stop -= 1
+        stop := line_end
         colon := pos
         pos = scan_skip_blanks(data, pos + 1)
         # `key:` with nothing after it opens a nested block, and `key:value`
@@ -1684,13 +1695,17 @@ pub fn scan_scalars(input: String) -> YamlScalars:
                 i += 1
             if i >= stop or escaped:
                 return empty_yaml_scalars(false)
-            text := bytes.substring_utf8(data, pos + 1, i) catch ""
+            if i - (pos + 1) > MAX_SCALAR_BYTES:
+                return empty_yaml_scalars(false)
+            q_res := bytes.substring_utf8(data, pos + 1, i)
+            if q_res.is_err:
+                return empty_yaml_scalars(false)
             if not scan_value_ends(data, i + 1, stop):
                 return empty_yaml_scalars(false)
-            set_scanned_string(out, key, text)
+            set_scanned_string(out, key, q_res.ok)
         elif v == 91 or v == 123 or v == 124 or v == 62 or v == 33 or v == 38 or v == 42:
             # a flow sequence or mapping, a block scalar, a tag, or an anchor
-            # or alias — read as a plain scalar each of these would come back
+            # or alias: read as a plain scalar each of these would come back
             # as its own punctuation, which is exactly the silent wrong answer
             # this scanner refuses to give
             return empty_yaml_scalars(false)
@@ -1729,11 +1744,17 @@ pub fn scan_scalars(input: String) -> YamlScalars:
                 mut last := cut
                 while last > pos and (data[last - 1] == 32 or data[last - 1] == 9):
                     last -= 1
-                text := bytes.substring_utf8(data, pos, last) catch ""
+                if last - pos > MAX_SCALAR_BYTES:
+                    return empty_yaml_scalars(false)
+                p_res := bytes.substring_utf8(data, pos, last)
+                if p_res.is_err:
+                    return empty_yaml_scalars(false)
+                text := p_res.ok
                 if text.len() == 0 or plain_scalar_is_non_string(text) or plain_problem(text) != "":
                     return empty_yaml_scalars(false)
                 set_scanned_string(out, key, text)
-        pos = line_end + 1
+        entries += 1
+        pos = advance_line_end(data, line_end)
     return out
 
 ## scan a flat yaml mapping's scalars, or fail with a typed error when it is
@@ -2320,3 +2341,64 @@ test "yaml reads the infinities and nan as floats":
     assert_eq(type_of(get_value(root, "c")), "float")
     assert_eq(get_string(root, "d"), ".info")
     assert(not scan_scalars("a: .inf\n").ok)
+
+test "yaml scan_scalars matches parse on bare CR line endings":
+    doc1 := "# comment\ra: 1"
+    r1 := parse(doc1)
+    s1 := scan_scalars(doc1)
+    assert(r1 >= 0)
+    assert(s1.ok)
+    assert_eq(get_int(r1, "a"), 1)
+    assert_eq(s1.require_int("a")!, 1)
+
+    doc2 := "a: hello\r# comment"
+    r2 := parse(doc2)
+    s2 := scan_scalars(doc2)
+    assert(r2 >= 0)
+    assert(s2.ok)
+    assert_eq(get_string(r2, "a"), "hello")
+    assert_eq(s2.require_string("a")!, "hello")
+
+    doc3 := "   \r# 0123456789abcdef0123456789abcdef\ra: 0123456789abcdef0123456789abcdef\rb: true\r\nc: 7\r"
+    r3 := parse(doc3)
+    s3 := scan_scalars(doc3)
+    assert(r3 >= 0)
+    assert(s3.ok)
+    assert_eq(get_string(r3, "a"), "0123456789abcdef0123456789abcdef")
+    assert_eq(s3.require_string("a")!, "0123456789abcdef0123456789abcdef")
+    assert_eq(get_bool(r3, "b"), true)
+    assert_eq(s3.require_bool("b")!, true)
+    assert_eq(get_int(r3, "c"), 7)
+    assert_eq(s3.require_int("c")!, 7)
+
+test "yaml scan_scalars rejects invalid UTF-8 and enforces DoS caps":
+    bad_q := bytes.buffer()
+    defer bad_q.free()
+    bad_q.write_string_utf8("a: \"")!
+    bad_q.write_byte(255)!
+    bad_q.write_string_utf8("\"\n")!
+    assert(not scan_scalars(bad_q.string()).ok)
+
+    bad_p := bytes.buffer()
+    defer bad_p.free()
+    bad_p.write_string_utf8("a: ")!
+    bad_p.write_byte(255)!
+    bad_p.write_string_utf8("\n")!
+    assert(not scan_scalars(bad_p.string()).ok)
+
+    # key cap
+    assert(scan_scalars("k".repeat(MAX_KEY_BYTES) + ": 1\n").ok)
+    assert(not scan_scalars("k".repeat(MAX_KEY_BYTES + 1) + ": 1\n").ok)
+
+    # scalar cap (plain and quoted)
+    assert(not scan_scalars("a: " + "x".repeat(MAX_SCALAR_BYTES + 1) + "\n").ok)
+    assert(not scan_scalars("a: \"" + "x".repeat(MAX_SCALAR_BYTES + 1) + "\"\n").ok)
+
+    # document size cap
+    assert(not scan_scalars("a: 1\n" + "#".repeat(MAX_DOCUMENT_BYTES)).ok)
+
+    # collection entry count cap
+    mut many: List[String] := []
+    for i in 0..(MAX_COLLECTION_ENTRIES + 1):
+        many.push("a: 1\n")
+    assert(not scan_scalars(many.join("")).ok)

@@ -295,17 +295,18 @@ fn find_string_special(data: Bytes, start: Int, n: Int) -> Int:
     return n
 
 # index of the first interpolation-expression special byte in `data[start..n)`:
-# backslash (92), opening brace (123), or closing brace (125), or `n` when absent.
+# backslash (92), opening brace (123), closing brace (125), quote (34), or
+# newline (10), or `n` when absent.
 fn find_interp_expr_special(data: Bytes, start: Int, n: Int) -> Int:
     mut i := start
     while i + 16 <= n:
-        m := bytes_mask_any4_16(data, i, 92, 123, 125, 92)
+        m := bit_or(bytes_mask_any4_16(data, i, 92, 123, 125, 34), bytes_mask_eq16(data, i, 10))
         if m != 0:
             return i + m.trailing_zeros()
         i += 16
     while i < n:
         b := data[i]
-        if b == 92 or b == 123 or b == 125:
+        if b == 92 or b == 123 or b == 125 or b == 34 or b == 10:
             return i
         i += 1
     return n
@@ -818,6 +819,11 @@ impl Scanner:
                 if pos + 1 >= n:
                     self.emit("err", "unterminated escape sequence")
                     return
+                if self.source_bytes[pos + 1] == 10:
+                    self.current_position = pos + 1
+                    self.current_column = start_col + (pos + 1 - start)
+                    self.emit("err", "newline in string literal")
+                    return
                 self.check_escape()
                 pos += 2
             elif b == 123:
@@ -871,6 +877,7 @@ impl Scanner:
 
             # scan the expression inside {}
             mut brace_depth := 1
+            mut in_str := false
             expression_start := self.current_position
             expr_start_col := self.current_column
             # current_column counts the characters consumed on this line, so
@@ -884,21 +891,31 @@ impl Scanner:
                     break
                 ib := self.source_bytes[pos]
                 if ib == 92:
+                    if pos + 1 < n and self.source_bytes[pos + 1] == 10:
+                        pos += 1
+                        break
                     if pos + 1 < n:
                         # skip an escaped char so a `\"` or `\}` inside the
                         # expression (e.g. a string argument's quotes) doesn't
-                        # throw off the brace matching
+                        # throw off the quote or brace matching
                         pos += 2
                     else:
                         pos += 1
+                elif ib == 34:
+                    in_str = not in_str
+                    pos += 1
+                elif ib == 10:
+                    break
                 elif ib == 123:
-                    brace_depth += 1
+                    if not in_str:
+                        brace_depth += 1
                     pos += 1
                 else:
                     # ib == 125 ('}')
-                    brace_depth -= 1
-                    if brace_depth == 0:
-                        break
+                    if not in_str:
+                        brace_depth -= 1
+                        if brace_depth == 0:
+                            break
                     pos += 1
             self.current_position = pos
             self.current_column = expr_start_col + (pos - expression_start)
@@ -910,7 +927,7 @@ impl Scanner:
             if expr_text.len() > 0:
                 self.queue_interpolation_token("interpolation_expr", expr_text, expression_line, expression_column, expression_start, expr_text.len())
 
-            if self.current_position >= n:
+            if self.current_position >= n or self.source_bytes[self.current_position] != 125:
                 return
 
             # skip the }
@@ -933,6 +950,9 @@ impl Scanner:
                     self.current_column = mid_start_col + (pos - middle_start)
                     if pos + 1 >= n:
                         return
+                    if self.source_bytes[pos + 1] == 10:
+                        pos += 1
+                        break
                     self.check_escape()
                     pos += 2
                 elif sb == 123:
@@ -1423,3 +1443,53 @@ test "long strings, comments, interpolations, and indents across 16-byte SIMD bo
     assert_eq(kinds_and_values(lex("# eof comment past sixteen bytes")), "eof ")
     assert_eq(kinds_and_values(lex_with_comments("# eof comment past sixteen bytes")), "comment # eof comment past sixteen bytes,eof ")
     assert_eq(kinds_and_values(lex("x # eof comment past sixteen bytes")), "identifier x,comment # eof comment past sixteen bytes,eof ")
+
+test "interpolation ignores braces inside nested string literals":
+    toks := lex("\"{{m[\"a}}b\"]}}\"")
+    assert_eq(kinds_and_values(toks), "string_start \",interpolation_expr m[\"a}}b\"],string_end ,eof ")
+    assert_eq(toks[0].len, 12)
+    assert_eq(toks[1].offset, 2)
+    assert_eq(toks[1].column, 3)
+    assert_eq(toks[1].len, 8)
+    assert_eq(toks[2].offset, 11)
+    assert_eq(toks[2].len, 0)
+
+    # escaped quote and escaped backslash inside a nested string literal
+    assert_eq(kinds_and_values(lex("\"{{m[\"a\\\"b}}c\"]}}\"")), "string_start \",interpolation_expr m[\"a\\\"b}}c\"],string_end ,eof ")
+    assert_eq(kinds_and_values(lex("\"{{m[\"a\\\\\"]}}\"")), "string_start \",interpolation_expr m[\"a\\\\\"],string_end ,eof ")
+    assert_eq(kinds_and_values(lex("\"{{m[\"a\\\\\\\"b}}c\"]}}\"")), "string_start \",interpolation_expr m[\"a\\\\\\\"b}}c\"],string_end ,eof ")
+
+    # past 16-byte SIMD boundary
+    long_toks := lex("\"{{long_map_identifier[\"0123456789abcdef}}tail\"]}}\"")
+    assert_eq(long_toks[1].kind, "interpolation_expr")
+    assert_eq(long_toks[1].value, "long_map_identifier[\"0123456789abcdef}}tail\"]")
+    assert_eq(long_toks[2].kind, "string_end")
+
+test "backslash before newline keeps line and column tracking exact":
+    # plain string with trailing backslash before newline
+    plain := lex("\"a\\\nx")
+    assert_eq(kinds_and_values(plain), "err newline in string literal,newline ,identifier x,eof ")
+    assert_eq(plain[0].len, 3)
+    assert_eq(plain[2].line, 2)
+    assert_eq(plain[2].column, 1)
+    assert_eq(plain[2].offset, 4)
+
+    # trailing segment of an interpolated string with backslash before newline
+    tail := lex("\"a{{v}}b\\\ny")
+    assert_eq(kinds_and_values(tail), "string_start \"a,interpolation_expr v,newline ,identifier y,eof ")
+    assert_eq(tail[3].line, 2)
+    assert_eq(tail[3].column, 1)
+    assert_eq(tail[3].offset, 8)
+
+    # raw newline and backslash-newline inside an interpolation expression
+    raw_nl := lex("\"a{{x\nz")
+    assert_eq(kinds_and_values(raw_nl), "string_start \"a,interpolation_expr x,newline ,identifier z,eof ")
+    assert_eq(raw_nl[3].line, 2)
+    assert_eq(raw_nl[3].column, 1)
+    assert_eq(raw_nl[3].offset, 5)
+
+    esc_nl := lex("\"a{{x\\\nz")
+    assert_eq(kinds_and_values(esc_nl), "string_start \"a,interpolation_expr x\\,newline ,identifier z,eof ")
+    assert_eq(esc_nl[3].line, 2)
+    assert_eq(esc_nl[3].column, 1)
+    assert_eq(esc_nl[3].offset, 6)

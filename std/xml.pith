@@ -523,32 +523,6 @@ fn slice_is_blank_ws(data: Bytes, start: Int, end: Int) -> Bool:
 # Escaping
 # ===============================================================
 
-fn needs_escape(raw: Bytes, escape_quotes: Bool) -> Bool:
-    n := raw.len()
-    mut i := 0
-    if not escape_quotes:
-        while i + 16 <= n:
-            if bytes.mask_any4_16(raw, i, 38, 60, 62, 13) != 0:
-                return true
-            i += 16
-        while i < n:
-            b := raw[i]
-            if b == BYTE_AMP or b == BYTE_LT or b == BYTE_GT or b == BYTE_CR:
-                return true
-            i += 1
-        return false
-    while i + 16 <= n:
-        m := bit_or(bytes.mask_any4_16(raw, i, 38, 60, 62, 13), bytes.mask_any4_16(raw, i, 34, 39, 9, 10))
-        if m != 0:
-            return true
-        i += 16
-    while i < n:
-        b := raw[i]
-        if b == BYTE_AMP or b == BYTE_LT or b == BYTE_GT or b == BYTE_CR or b == BYTE_DQUOTE or b == BYTE_SQUOTE or b == BYTE_TAB or b == BYTE_LF:
-            return true
-        i += 1
-    return false
-
 fn write_xml_escape(buf: ByteBuffer, b: Int):
     if b == BYTE_AMP:
         buf.write_string_utf8("&amp;") catch 0
@@ -571,28 +545,18 @@ fn escape_bytes_into(buf: ByteBuffer, raw: Bytes, escape_quotes: Bool):
     n := raw.len()
     mut run_start := 0
     mut i := 0
-    if not escape_quotes:
-        while i + 16 <= n:
-            mut m := bytes.mask_any4_16(raw, i, 38, 60, 62, 13)
-            while m != 0:
-                hit := i + m.trailing_zeros()
-                if hit > run_start:
-                    buf.write_range(raw, run_start, hit - run_start)
-                write_xml_escape(buf, raw[hit])
-                run_start = hit + 1
-                m = bit_and(m, m - 1)
-            i += 16
-    else:
-        while i + 16 <= n:
-            mut m := bit_or(bytes.mask_any4_16(raw, i, 38, 60, 62, 13), bytes.mask_any4_16(raw, i, 34, 39, 9, 10))
-            while m != 0:
-                hit := i + m.trailing_zeros()
-                if hit > run_start:
-                    buf.write_range(raw, run_start, hit - run_start)
-                write_xml_escape(buf, raw[hit])
-                run_start = hit + 1
-                m = bit_and(m, m - 1)
-            i += 16
+    while i + 16 <= n:
+        mut m := bytes.mask_any4_16(raw, i, 38, 60, 62, 13)
+        if escape_quotes:
+            m = bit_or(m, bytes.mask_any4_16(raw, i, 34, 39, 9, 10))
+        while m != 0:
+            hit := i + m.trailing_zeros()
+            if hit > run_start:
+                buf.write_range(raw, run_start, hit - run_start)
+            write_xml_escape(buf, raw[hit])
+            run_start = hit + 1
+            m = bit_and(m, m - 1)
+        i += 16
     while i < n:
         b := raw[i]
         is_esc := b == BYTE_AMP or b == BYTE_LT or b == BYTE_GT or b == BYTE_CR or (escape_quotes and (b == BYTE_DQUOTE or b == BYTE_SQUOTE or b == BYTE_TAB or b == BYTE_LF))
@@ -632,6 +596,41 @@ pub fn escape_attr(input: String) -> String:
 # ===============================================================
 # Parser core (single-pass iterative byte scanner)
 # ===============================================================
+
+# Advance `pos` over 16-byte chunks of plain ASCII attribute bytes (`>= 32`,
+# `< 128`, not `quote`, `&`, or `<`), stopping early if `pos > limit`.
+fn scan_attr_plain_simd(data: Bytes, pos: Int, n: Int, quote: Int, limit: Int) -> Int:
+    mut i := pos
+    while i + 16 <= n:
+        m_stop := bytes.mask_any4_16(data, i, quote, 38, 60, quote)
+        m_ctl := bytes.mask_lt16(data, i, 32)
+        m_hi := bit_xor(bytes.mask_lt16(data, i, 128), 65535)
+        m := bit_or(m_stop, bit_or(m_ctl, m_hi))
+        if m != 0:
+            return i + m.trailing_zeros()
+        i += 16
+        if i > limit:
+            return i
+    return i
+
+# Advance `pos` over 16-byte chunks of plain ASCII text bytes (including `\t`
+# and `\n`), stopping on `<`, `&`, `]`, `\r`, forbidden control bytes, or
+# non-ASCII bytes, or early if `pos > limit`.
+fn scan_text_plain_simd(data: Bytes, pos: Int, n: Int, limit: Int) -> Int:
+    mut i := pos
+    while i + 16 <= n:
+        m_stop := bytes.mask_any4_16(data, i, 60, 38, 93, 60)
+        mut m_ctl := bytes.mask_lt16(data, i, 32)
+        m_hi := bit_xor(bytes.mask_lt16(data, i, 128), 65535)
+        if m_ctl != 0:
+            m_ctl = bit_and(m_ctl, bit_xor(bytes.mask_any4_16(data, i, 9, 10, 9, 10), 65535))
+        m := bit_or(m_stop, bit_or(m_ctl, m_hi))
+        if m != 0:
+            return i + m.trailing_zeros()
+        i += 16
+        if i > limit:
+            return i
+    return i
 
 struct Parser:
     data: Bytes
@@ -846,17 +845,7 @@ impl Parser:
         mut scan := start
         mut fast := true
         while scan < n:
-            while scan + 16 <= n:
-                m_stop := bytes.mask_any4_16(data, scan, quote, 38, 60, 13)
-                m_ctl := bytes.mask_lt16(data, scan, 32)
-                m_hi := bit_xor(bytes.mask_lt16(data, scan, 128), 65535)
-                m := bit_or(m_stop, bit_or(m_ctl, m_hi))
-                if m != 0:
-                    scan += m.trailing_zeros()
-                    break
-                scan += 16
-                if scan - start > max_len:
-                    fail "xml: attribute value exceeds maximum length ({max_len} bytes) at {format_pos(data, start)}"
+            scan = scan_attr_plain_simd(data, scan, n, quote, start + max_len)
             if scan - start > max_len:
                 fail "xml: attribute value exceeds maximum length ({max_len} bytes) at {format_pos(data, start)}"
             if scan >= n:
@@ -892,17 +881,7 @@ impl Parser:
         self.pos = scan
         mut run_start := scan
         while self.pos < n:
-            while self.pos + 16 <= n:
-                m_stop := bytes.mask_any4_16(data, self.pos, quote, 38, 60, 13)
-                m_ctl := bytes.mask_lt16(data, self.pos, 32)
-                m_hi := bit_xor(bytes.mask_lt16(data, self.pos, 128), 65535)
-                m := bit_or(m_stop, bit_or(m_ctl, m_hi))
-                if m != 0:
-                    self.pos += m.trailing_zeros()
-                    break
-                self.pos += 16
-                if buf.len() + (self.pos - run_start) > max_len:
-                    fail "xml: attribute value exceeds maximum length ({max_len} bytes) at {format_pos(data, start)}"
+            self.pos = scan_attr_plain_simd(data, self.pos, n, quote, run_start + (max_len - buf.len()))
             if buf.len() + (self.pos - run_start) > max_len:
                 fail "xml: attribute value exceeds maximum length ({max_len} bytes) at {format_pos(data, start)}"
             if self.pos >= n:
@@ -955,19 +934,7 @@ impl Parser:
         mut scan := start
         mut fast := true
         while scan < n:
-            while scan + 16 <= n:
-                m_stop := bytes.mask_any4_16(data, scan, 60, 38, 93, 13)
-                mut m_ctl := bytes.mask_lt16(data, scan, 32)
-                m_hi := bit_xor(bytes.mask_lt16(data, scan, 128), 65535)
-                if m_ctl != 0:
-                    m_ctl = bit_and(m_ctl, bit_xor(bytes.mask_any4_16(data, scan, 9, 10, 9, 10), 65535))
-                m := bit_or(m_stop, bit_or(m_ctl, m_hi))
-                if m != 0:
-                    scan += m.trailing_zeros()
-                    break
-                scan += 16
-                if scan - start > max_len:
-                    fail "xml: text node exceeds maximum length ({max_len} bytes) at {format_pos(data, start)}"
+            scan = scan_text_plain_simd(data, scan, n, start + max_len)
             if scan - start > max_len:
                 fail "xml: text node exceeds maximum length ({max_len} bytes) at {format_pos(data, start)}"
             if scan >= n:
@@ -1011,19 +978,7 @@ impl Parser:
         self.pos = scan
         mut run_start := scan
         while self.pos < n:
-            while self.pos + 16 <= n:
-                m_stop := bytes.mask_any4_16(data, self.pos, 60, 38, 93, 13)
-                mut m_ctl := bytes.mask_lt16(data, self.pos, 32)
-                m_hi := bit_xor(bytes.mask_lt16(data, self.pos, 128), 65535)
-                if m_ctl != 0:
-                    m_ctl = bit_and(m_ctl, bit_xor(bytes.mask_any4_16(data, self.pos, 9, 10, 9, 10), 65535))
-                m := bit_or(m_stop, bit_or(m_ctl, m_hi))
-                if m != 0:
-                    self.pos += m.trailing_zeros()
-                    break
-                self.pos += 16
-                if buf.len() + (self.pos - run_start) > max_len:
-                    fail "xml: text node exceeds maximum length ({max_len} bytes) at {format_pos(data, start)}"
+            self.pos = scan_text_plain_simd(data, self.pos, n, run_start + (max_len - buf.len()))
             if buf.len() + (self.pos - run_start) > max_len:
                 fail "xml: text node exceeds maximum length ({max_len} bytes) at {format_pos(data, start)}"
             if self.pos >= n:
@@ -2495,22 +2450,19 @@ test "xml writer and Element builders round-trip compact and pretty XML":
     assert_eq(parse_element(streamed)!.child_text_or("p", ""), "Hello world!")
 
 test "xml SIMD scanners handle 16-byte boundaries, escapes, multiline, CR, and bounds":
-    # 16+ byte clean/escaped strings for escape_text, escape_attr, needs_escape
+    # 16+ byte clean/escaped strings for escape_text and escape_attr
     clean32 := "0123456789abcdef0123456789abcdef"
     assert_eq(escape_text(clean32), clean32)
     assert_eq(escape_attr(clean32), clean32)
-    assert(not needs_escape(bytes.from_string_utf8(clean32), false))
-    assert(not needs_escape(bytes.from_string_utf8(clean32), true))
 
     # Special chars right at offsets 15, 16, 17, 31, 32
     txt_edge := "0123456789abcde<&>0123456789abcd\re"
     assert_eq(escape_text(txt_edge), "0123456789abcde&lt;&amp;&gt;0123456789abcd&#13;e")
-    assert(needs_escape(bytes.from_string_utf8(txt_edge), false))
 
     attr_edge := "0123456789abcde\"'\t0123456789abc\nd"
     assert_eq(escape_attr(attr_edge), "0123456789abcde&quot;&apos;&#9;0123456789abc&#10;d")
-    assert(needs_escape(bytes.from_string_utf8(attr_edge), true))
-    assert(not needs_escape(bytes.from_string_utf8("0123456789abcdef\"'\t\n0123456789abcdef"), false))
+    txt_quotes := "0123456789abcdef\"'\t\n0123456789abcdef"
+    assert_eq(escape_text(txt_quotes), txt_quotes)
 
     # Blank whitespace check >16 bytes (all ws vs non-ws at offset 15, 16, 17)
     ws_long := bytes.from_string_utf8("   \t\n\r   \t\n\r   \t\n\r   ")

@@ -23,8 +23,9 @@ FS_IO_CHUNK_SIZE := 4096
 # cap recursive directory traversal depth so symlink cycles fail cleanly
 # instead of overflowing the stack.
 MAX_WALK_DEPTH := 128
-# packed directory slab record kind markers ('D', 'L').
+# packed directory slab record kind markers ('D', 'H', 'L').
 SLAB_KIND_DIR := 68
+SLAB_KIND_HARDLINK := 72
 SLAB_KIND_LINK := 76
 
 # Basic metadata for a path.
@@ -128,30 +129,55 @@ fn dir_entry_prefix(dir_path: String) -> String:
         return "/"
     return trimmed + "/"
 
-# decode a packed binary directory slab from `list_dir_slab` into typed entries.
+# one decoded record from a packed directory slab (`list_dir_slab`).
+struct SlabRecord:
+    kind: Int
+    name: String
+    size: Int
+
+# decode a packed binary directory slab from `list_dir_slab` into typed records,
+# skipping empty names and clamping negative sizes.
 # record layout:
 #   without size: [kind: u8 ('D'/'F'/'L')] [name_len: u16 LE] [name_utf8]
 #   with size:    [kind: u8] [name_len: u16 LE] [size: u64 LE] [name_utf8]
-fn parse_dir_slab(dir_path: String, slab: Bytes, with_size: Bool) -> List[Entry]!:
+#   hardlink ('H', flags & 8): [kind: u8] [name_len: u16 LE] [size: u64 LE] [dev: u64 LE] [ino: u64 LE] [name_utf8]
+fn decode_dir_slab(slab: Bytes, with_size: Bool) -> List[SlabRecord]!:
     slen := slab.len()
-    mut entries: List[Entry] := []
+    mut records: List[SlabRecord] := []
     if slen == 0:
-        return entries
-    prefix := dir_entry_prefix(dir_path)
-    header_len := if with_size: 11 else: 3
+        return records
+    base_header_len := if with_size: 11 else: 3
     mut pos := 0
-    while pos + header_len <= slen:
-        kind := slab[pos]
-        nlen := bytes.read_word(slab, pos + 1, 2)
-        name_off := pos + header_len
+    while pos + base_header_len <= slen:
+        rec_start := pos
+        kind := slab[rec_start]
+        nlen := bytes.read_word(slab, rec_start + 1, 2)
+        header_len := if with_size and kind == SLAB_KIND_HARDLINK: 27 else: base_header_len
+        name_off := rec_start + header_len
         next_pos := name_off + nlen
         if next_pos > slen:
             break
-        name := bytes.substring_utf8(slab, name_off, next_pos)!
-        is_dir_entry := kind == SLAB_KIND_DIR
-        entry_size := if with_size and not is_dir_entry: bytes.read_word(slab, pos + 3, 8) else: 0
-        entries.push(Entry(prefix + name, name, is_dir_entry, entry_size))
         pos = next_pos
+        if nlen == 0:
+            continue
+        name := bytes.substring_utf8(slab, name_off, next_pos)!
+        mut entry_size := 0
+        if with_size and kind != SLAB_KIND_DIR:
+            entry_size = bytes.read_word(slab, rec_start + 3, 8)
+            if entry_size < 0:
+                entry_size = 0
+        records.push(SlabRecord(kind, name, entry_size))
+    return records
+
+# decode a packed binary directory slab from `list_dir_slab` into typed entries.
+fn parse_dir_slab(dir_path: String, slab: Bytes, with_size: Bool) -> List[Entry]!:
+    records := decode_dir_slab(slab, with_size)!
+    mut entries: List[Entry] := []
+    if records.len() == 0:
+        return entries
+    prefix := dir_entry_prefix(dir_path)
+    for rec in records:
+        entries.push(Entry(prefix + rec.name, rec.name, rec.kind == SLAB_KIND_DIR, rec.size))
     return entries
 
 # add what is under `dir_path` to `entries`. a link is listed as the file or
@@ -164,33 +190,24 @@ fn walk_dir_into(entries: List[Entry], dir_path: String, depth: Int, inside: Str
     if depth > MAX_WALK_DEPTH:
         fail "maximum directory walk depth exceeded: " + dir_path
     slab := list_dir_slab(dir_path, 1)!
-    slen := slab.len()
-    if slen == 0:
+    records := decode_dir_slab(slab, true)!
+    if records.len() == 0:
         return entries
     prefix := dir_entry_prefix(dir_path)
-    mut pos := 0
-    while pos + 11 <= slen:
-        kind := slab[pos]
-        nlen := bytes.read_word(slab, pos + 1, 2)
-        entry_size := bytes.read_word(slab, pos + 3, 8)
-        name_off := pos + 11
-        pos = name_off + nlen
-        if pos > slen:
-            break
-        name := bytes.substring_utf8(slab, name_off, pos)!
-        entry_path := prefix + name
-        if kind == SLAB_KIND_LINK:
+    for rec in records:
+        entry_path := prefix + rec.name
+        if rec.kind == SLAB_KIND_LINK:
             if inside != "":
                 require_link_inside(entry_path, inside)!
             if exists(entry_path):
                 target := info(entry_path)!
-                entries.push(Entry(entry_path, name, target.is_dir, target.size))
+                entries.push(Entry(entry_path, rec.name, target.is_dir, target.size))
             continue
-        if kind == SLAB_KIND_DIR:
-            entries.push(Entry(entry_path, name, true, 0))
+        if rec.kind == SLAB_KIND_DIR:
+            entries.push(Entry(entry_path, rec.name, true, 0))
             walk_dir_into(entries, entry_path, depth + 1, inside)!
         else:
-            entries.push(Entry(entry_path, name, false, entry_size))
+            entries.push(Entry(entry_path, rec.name, false, rec.size))
     return entries
 
 fn require_link_inside(link: String, dir: String) -> Bool!:
@@ -200,6 +217,9 @@ fn require_link_inside(link: String, dir: String) -> Bool!:
         fail "the link leads to a directory: " + link
     if not target.starts_with(dir_entry_prefix(dir)):
         fail "the link leads outside the directory: " + link
+    rf := open_read(target) catch:
+        fail "the link does not lead to a regular file: " + link
+    rf.close()
     return true
 
 # write data to a new temp file next to target_path and rename it over the
@@ -258,6 +278,13 @@ pub fn read_bytes_range(path: String, offset: Int, max_len: Int) -> Bytes!:
 # or devices (`O_NONBLOCK` + `fstat`). caches `size` on the returned `ReadFile`.
 pub fn open_read(file_path: String) -> ReadFile!:
     handle := file_open_regular_read(file_path)!
+    return ReadFile(handle, file_handle_size(handle))
+
+# open a regular file for positional pread(2) reads without following a
+# trailing symlink or blocking on FIFOs or devices (`O_NOFOLLOW | O_NONBLOCK`
+# + `fstat`). caches `size` on the returned `ReadFile`.
+pub fn open_read_nofollow(file_path: String) -> ReadFile!:
+    handle := file_open_regular_read_nofollow(file_path)!
     return ReadFile(handle, file_handle_size(handle))
 
 # read a batch of single-component filenames inside `dir_path` using a single
@@ -412,9 +439,10 @@ pub fn list_regular_entries(dir_path: String) -> List[Entry]!:
     return parse_dir_slab(dir_path, slab, false)
 
 # packed binary directory listing (`flags`: 1=with_size, 2=follow_symlinks,
-# 4=skip_symlinks). record format:
+# 4=skip_symlinks, 8=with_hardlinks). record format:
 #   without size: [kind: u8 ('D'/'F'/'L')] [name_len: u16 LE] [name_utf8]
 #   with size:    [kind: u8] [name_len: u16 LE] [size: u64 LE] [name_utf8]
+#   hardlink ('H', flags & 8): [kind: u8] [name_len: u16 LE] [size: u64 LE] [dev: u64 LE] [ino: u64 LE] [name_utf8]
 pub fn dir_slab(dir_path: String, flags: Int) -> Bytes!:
     return list_dir_slab(dir_path, flags)
 
@@ -423,6 +451,13 @@ pub fn dir_slab(dir_path: String, flags: Int) -> Bytes!:
 # returns -1 when the cumulative total overflows signed 64-bit Int.
 pub fn tree_usage(dir_path: String, max_depth: Int) -> Int!:
     return fs_tree_usage(dir_path, max_depth)
+
+# recursively sum apparent byte sizes under `dir_path` up to `max_depth`
+# (clamped to 0..=128), returning `[unique_total: i64 LE]` followed by 24-byte
+# `[dev: u64 LE, ino: u64 LE, size: u64 LE]` records for regular files with
+# `nlink > 1` so callers can deduplicate hardlinks across multiple roots.
+pub fn tree_usage_dedup(dir_path: String, max_depth: Int) -> Bytes!:
+    return fs_tree_usage_dedup(dir_path, max_depth)
 
 # copy one file from one path to another.
 pub fn copy(from_path: String, to_path: String) -> Bool!:
@@ -433,6 +468,25 @@ pub fn copy(from_path: String, to_path: String) -> Bool!:
     data := read_bytes(from_path)!
     return write_bytes(to_path, data)
 
+fn copy_read_file_to(rf: ReadFile, to_path: String) -> Bool!:
+    defer rf.close()
+    parent := path.dir(to_path)
+    if parent != "." and not is_dir(parent):
+        if not make_dirs(parent):
+            fail "could not create parent dir: " + parent
+    out := create(to_path)!
+    defer out.close()
+    mut pos := 0
+    while pos < rf.size:
+        take := rf.size - pos
+        chunk_len := if take > 65536: 65536 else: take
+        chunk := rf.pread(pos, chunk_len)!
+        if chunk.is_empty():
+            break
+        out.write_all_bytes(chunk)!
+        pos += chunk.len()
+    return true
+
 fn copy_tree_depth(from_path: String, to_path: String, depth: Int) -> Bool!:
     if depth > MAX_WALK_DEPTH:
         fail "maximum directory copy depth exceeded: " + from_path
@@ -440,27 +494,31 @@ fn copy_tree_depth(from_path: String, to_path: String, depth: Int) -> Bool!:
         if not make_dirs(to_path):
             fail "could not create dir: " + to_path
         slab := list_dir_slab(from_path, 0)!
-        slen := slab.len()
-        if slen == 0:
+        records := decode_dir_slab(slab, false)!
+        if records.len() == 0:
             return true
         prefix := dir_entry_prefix(from_path)
-        mut pos := 0
-        while pos + 3 <= slen:
-            kind := slab[pos]
-            nlen := bytes.read_word(slab, pos + 1, 2)
-            name_off := pos + 3
-            pos = name_off + nlen
-            if pos > slen:
-                break
-            name := bytes.substring_utf8(slab, name_off, pos)!
-            entry_path := prefix + name
-            if kind == SLAB_KIND_LINK and is_dir(entry_path):
-                fail "could not copy a link to a directory: " + entry_path
-            copy_tree_depth(entry_path, path.join(to_path, name), depth + 1)!
+        for rec in records:
+            entry_path := prefix + rec.name
+            dst_path := path.join(to_path, rec.name)
+            if rec.kind == SLAB_KIND_LINK:
+                if is_dir(entry_path):
+                    fail "could not copy a link to a directory: " + entry_path
+                if not exists(entry_path):
+                    fail "path does not exist: " + entry_path
+                if depth + 1 > MAX_WALK_DEPTH:
+                    fail "maximum directory copy depth exceeded: " + entry_path
+                rf := open_read(entry_path) catch:
+                    continue
+                copy_read_file_to(rf, dst_path)!
+                continue
+            copy_tree_depth(entry_path, dst_path, depth + 1)!
         return true
-    if exists(from_path):
-        return copy(from_path, to_path)
-    fail "path does not exist: " + from_path
+    if not exists(from_path):
+        fail "path does not exist: " + from_path
+    rf := open_read(from_path) catch:
+        return true
+    return copy_read_file_to(rf, to_path)
 
 # copy a whole file tree recursively. a link to a file is copied as that file. a
 # link to a directory fails the copy, since following it could copy the same
@@ -812,3 +870,58 @@ test "fs dir_slab, tree_usage, and read_dir_files":
     assert_eq(batch[4].len(), 0)
     assert_eq(batch[5].len(), 0)
     assert_eq(batch[6].len(), 0)
+
+    # tree_usage_dedup returns [unique_total: i64 LE] + 24-byte hardlink records.
+    dedup := tree_usage_dedup(dir, 128)!
+    assert(dedup.len() >= 8)
+    assert_eq((dedup.len() - 8) % 24, 0)
+    assert(bytes.read_word(dedup, 0, 8) >= 8)
+    if not _hl.is_err:
+        assert(dedup.len() >= 32)
+        assert_eq(bytes.read_word(dedup, 24, 8), 5)
+    assert(tree_usage_dedup(path.join(dir, "missing"), 128).is_err)
+
+test "fs open_read_nofollow, FIFO symlink handling, and defensive slab decoding":
+    dir := make_temp_dir("pith-std-fs-sec-")!
+    defer remove_tree(dir)
+    tree := path.join(dir, "tree")
+    assert(make_dir(tree))
+    f := path.join(tree, "reg.txt")
+    assert(write(f, "regular")!)
+    link_reg := path.join(tree, "link_reg.txt")
+    _lr := exec_output("ln -s {f} {link_reg}")
+
+    rf := open_read_nofollow(f)!
+    assert_eq(rf.size, 7)
+    assert_eq(rf.pread(0, 16)!.to_string_utf8()!, "regular")
+    rf.close()
+    assert(open_read_nofollow(link_reg).is_err)
+    assert(open_read_nofollow(tree).is_err)
+    assert(open_read_nofollow(path.join(tree, "missing.txt")).is_err)
+
+    fifo := path.join(tree, "pipe.fifo")
+    mk := exec_output("mkfifo {fifo}")
+    if not mk.is_err:
+        assert(open_read_nofollow(fifo).is_err)
+        fifo_link := path.join(tree, "link_fifo")
+        _fl := exec_output("ln -s {fifo} {fifo_link}")
+        dst := path.join(dir, "copied")
+        assert(copy_tree(tree, dst)!)
+        assert_eq(read(path.join(dst, "reg.txt"))!, "regular")
+        assert(not exists(path.join(dst, "link_fifo")))
+        assert(walk_contained(tree).err.contains("regular file"))
+
+    # defensive slab decoder skips empty names and clamps negative sizes to 0
+    bad_slab := bytes.buffer()
+    defer bad_slab.free()
+    bad_slab.write_byte(SLAB_KIND_DIR)!
+    bad_slab.write_word(0, 2)
+    bad_slab.write_word(0, 8)
+    bad_slab.write_byte(70)!
+    bad_slab.write_word(2, 2)
+    bad_slab.write_word(-1, 8)
+    bad_slab.write_string_utf8("ok")!
+    parsed := parse_dir_slab(dir, bad_slab.bytes(), true)!
+    assert_eq(parsed.len(), 1)
+    assert_eq(parsed[0].name, "ok")
+    assert_eq(parsed[0].size, 0)

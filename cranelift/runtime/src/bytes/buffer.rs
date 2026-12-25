@@ -58,15 +58,26 @@ impl PithByteBuffer {
 
     #[inline(always)]
     fn with_vec<R>(&mut self, f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+        struct VecGuard<'a> {
+            buf: &'a mut PithByteBuffer,
+            v: ManuallyDrop<Vec<u8>>,
+        }
+
+        impl Drop for VecGuard<'_> {
+            #[inline(always)]
+            fn drop(&mut self) {
+                self.buf.data_ptr = self.v.as_mut_ptr();
+                self.buf.data_len = self.v.len();
+                self.buf.data_cap = self.v.capacity();
+            }
+        }
+
         // SAFETY: `(data_ptr, data_len, data_cap)` are exclusively owned `Vec<u8>` raw parts.
-        let mut v = ManuallyDrop::new(unsafe {
+        let v = ManuallyDrop::new(unsafe {
             Vec::from_raw_parts(self.data_ptr, self.data_len, self.data_cap)
         });
-        let result = f(&mut v);
-        self.data_ptr = v.as_mut_ptr();
-        self.data_len = v.len();
-        self.data_cap = v.capacity();
-        result
+        let mut guard = VecGuard { buf: self, v };
+        f(&mut guard.v)
     }
 
     #[inline(always)]
@@ -115,6 +126,16 @@ unsafe fn with_byte_buffer_mut<R>(
     unsafe { crate::handle_registry::with_handle_mut::<PithByteBuffer, R>(handle as *const (), f) }
 }
 
+/// Validate `handle` as a `PithByteBuffer` and borrow it read-only for the duration of `f`.
+#[inline(always)]
+unsafe fn with_byte_buffer_ref<R>(
+    handle: i64,
+    f: impl FnOnce(&PithByteBuffer) -> R,
+) -> Option<R> {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { crate::handle_registry::with_handle_ref::<PithByteBuffer, R>(handle as *const (), f) }
+}
+
 /// Validate `handle` as a `PithByteBuffer` and borrow its accumulated bytes
 /// read-only for the duration of `f`. Returns `None` on invalid/stale handles.
 ///
@@ -127,11 +148,7 @@ pub(crate) unsafe fn with_byte_buffer_slice<R>(
     f: impl FnOnce(&[u8]) -> R,
 ) -> Option<R> {
     // SAFETY: Preconditions forwarded from caller.
-    unsafe {
-        crate::handle_registry::with_handle_ref::<PithByteBuffer, R>(handle as *const (), |buf| {
-            f(buf.as_slice())
-        })
-    }
+    unsafe { with_byte_buffer_ref(handle, |buf| f(buf.as_slice())) }
 }
 
 /// Validate `handle` as a `PithByteBuffer` and borrow its backing `Vec<u8>`
@@ -257,7 +274,13 @@ pub extern "C" fn pith_byte_buffer_with_capacity(capacity: i64) -> i64 {
             }
         };
         if !ok {
-            let _ = crate::runtime_core::pool::byte_buffer_pool_return(pooled);
+            if !crate::runtime_core::pool::byte_buffer_pool_return(pooled) {
+                // SAFETY: `ptr` is an exclusively owned `Box<PithByteBuffer>` taken from
+                // the pool with valid backing `Vec` raw parts and `magic == 0`.
+                unsafe {
+                    drop(Box::from_raw(ptr));
+                }
+            }
             crate::failure::fail_static("byte buffer capacity allocation failed");
         }
         // SAFETY: `pooled` is exclusively owned and reserved.
@@ -776,12 +799,12 @@ pub unsafe extern "C" fn pith_byte_buffer_take_bytes(handle: i64) -> i64 {
 
 #[no_mangle]
 pub unsafe extern "C" fn pith_byte_buffer_bytes(handle: i64) -> i64 {
-    // SAFETY: `handle` is validated by `with_byte_buffer_mut` before copying its bytes.
-    unsafe { with_byte_buffer_mut(handle, |buf| pith_bytes_from_slice(buf.as_slice())) }.unwrap_or(0)
+    // SAFETY: `handle` is validated by `with_byte_buffer_ref` before copying its bytes.
+    unsafe { with_byte_buffer_ref(handle, |buf| pith_bytes_from_slice(buf.as_slice())) }.unwrap_or(0)
 }
 
 #[inline(always)]
-fn byte_buffer_string_impl(buffer: &mut PithByteBuffer) -> *mut i8 {
+fn byte_buffer_string_impl(buffer: &PithByteBuffer) -> *mut i8 {
     let slice = buffer.as_slice();
     if slice.is_empty() {
         return crate::pith_cstring_empty();
@@ -795,19 +818,19 @@ fn byte_buffer_string_impl(buffer: &mut PithByteBuffer) -> *mut i8 {
 /// handle must be a valid PithByteBuffer or garbage (returns an empty string for garbage).
 #[no_mangle]
 pub unsafe extern "C" fn pith_byte_buffer_string(handle: i64) -> *mut i8 {
-    // SAFETY: `handle` is validated by `with_byte_buffer_mut` before reading.
-    unsafe { with_byte_buffer_mut(handle, byte_buffer_string_impl) }
+    // SAFETY: `handle` is validated by `with_byte_buffer_ref` before reading.
+    unsafe { with_byte_buffer_ref(handle, byte_buffer_string_impl) }
         .unwrap_or_else(crate::pith_cstring_empty)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn pith_byte_buffer_len(handle: i64) -> i64 {
-    // SAFETY: `handle` is validated by `with_byte_buffer_mut` before reading its length.
-    unsafe { with_byte_buffer_mut(handle, |buf| buf.data_len as i64) }.unwrap_or(0)
+    // SAFETY: `handle` is validated by `with_byte_buffer_ref` before reading its length.
+    unsafe { with_byte_buffer_ref(handle, |buf| buf.data_len as i64) }.unwrap_or(0)
 }
 
 #[inline(always)]
-fn byte_buffer_get_impl(buffer: &mut PithByteBuffer, index: i64) -> i64 {
+fn byte_buffer_get_impl(buffer: &PithByteBuffer, index: i64) -> i64 {
     if index < 0 {
         return 0;
     }
@@ -816,8 +839,8 @@ fn byte_buffer_get_impl(buffer: &mut PithByteBuffer, index: i64) -> i64 {
 
 #[no_mangle]
 pub unsafe extern "C" fn pith_byte_buffer_get(handle: i64, index: i64) -> i64 {
-    // SAFETY: `handle` is validated by `with_byte_buffer_mut` before reading.
-    unsafe { with_byte_buffer_mut(handle, |buf| byte_buffer_get_impl(buf, index)) }.unwrap_or(0)
+    // SAFETY: `handle` is validated by `with_byte_buffer_ref` before reading.
+    unsafe { with_byte_buffer_ref(handle, |buf| byte_buffer_get_impl(buf, index)) }.unwrap_or(0)
 }
 
 #[inline(always)]

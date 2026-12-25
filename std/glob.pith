@@ -39,15 +39,6 @@ fn glob_segments(text: String) -> List[String]:
             out.push(part)
     return out
 
-# how many segments `candidate` sits below `root`, for max_depth.
-fn glob_depth(root: String, candidate: String) -> Int:
-    root_parts := glob_segments(root)
-    candidate_parts := glob_segments(candidate)
-    depth := candidate_parts.len() - root_parts.len()
-    if depth < 0:
-        return 0
-    return depth
-
 # match one path segment against one pattern segment, from the given
 # offsets on. `*` matches any run of characters and `?` exactly one. a `*`
 # starts with the shortest run, and on a mismatch only the latest `*` takes
@@ -131,16 +122,23 @@ fn glob_match_paths(matches: List[GlobMatch]) -> List[String]:
         out.push(item.path)
     return out
 
-# cap recursive directory traversal depth so symlink cycles fail cleanly
+# cap recursive directory traversal depth so deeply nested trees fail cleanly
 # instead of overflowing the stack, matching std.fs.walk.
 MAX_WALK_DEPTH := 128
 SLAB_KIND_DIR := 68
+SLAB_KIND_LINK := 76
 BYTE_DOT := 46
 
-fn glob_find_into(out: List[GlobMatch], root: String, current: String, include: List[String], exclude: List[String], opts: GlobOptions, depth: Int) -> List[GlobMatch]!:
+fn glob_try_push_match(out: List[GlobMatch], entry_path: String, include: List[String], exclude: List[String]):
+    include_pattern := glob_any_match(include, entry_path)
+    if include_pattern != "":
+        if glob_any_match(exclude, entry_path) == "":
+            out.push(GlobMatch(entry_path, include_pattern))
+
+fn glob_find_into(out: List[GlobMatch], root: String, current: String, include: List[String], exclude: List[String], opts: GlobOptions, depth: Int, visited_dirs: Set[String]) -> List[GlobMatch]!:
     if depth > MAX_WALK_DEPTH:
         fail "maximum directory walk depth exceeded (possible symlink cycle): " + current
-    slab := fs.dir_slab(current, 2)!
+    slab := fs.dir_slab(current, 0)!
     slen := slab.len()
     if slen == 0:
         return out
@@ -149,6 +147,8 @@ fn glob_find_into(out: List[GlobMatch], root: String, current: String, include: 
         return out
     prefix := glob_dir_prefix(current)
     can_descend := opts.max_depth <= 0 or entry_depth < opts.max_depth
+    mut cur_canon := ""
+    mut cur_canon_loaded := false
     mut pos := 0
     while pos + 3 <= slen:
         kind := slab[pos]
@@ -161,27 +161,45 @@ fn glob_find_into(out: List[GlobMatch], root: String, current: String, include: 
             continue
         if not opts.include_hidden and slab[name_off] == BYTE_DOT:
             continue
-        is_dir := kind == SLAB_KIND_DIR
-        if is_dir and not can_descend:
-            continue
-        name := bytes.substring_utf8(slab, name_off, pos)!
-        if is_dir:
+        if kind == SLAB_KIND_DIR:
+            if not can_descend:
+                continue
+            name := bytes.substring_utf8(slab, name_off, pos)!
             if glob_contains(opts.ignore_dirs, name):
                 continue
-            glob_find_into(out, root, prefix + name, include, exclude, opts, entry_depth)!
-        else:
+            glob_find_into(out, root, prefix + name, include, exclude, opts, entry_depth, visited_dirs)!
+        elif kind == SLAB_KIND_LINK:
+            name := bytes.substring_utf8(slab, name_off, pos)!
             entry_path := prefix + name
-            include_pattern := glob_any_match(include, entry_path)
-            if include_pattern != "":
-                if glob_any_match(exclude, entry_path) == "":
-                    out.push(GlobMatch(entry_path, include_pattern))
+            if fs.is_dir(entry_path):
+                if not can_descend or glob_contains(opts.ignore_dirs, name):
+                    continue
+                canon := fs.real_path(entry_path) catch:
+                    continue
+                if not cur_canon_loaded:
+                    cur_canon = fs.real_path(current) catch ""
+                    cur_canon_loaded = true
+                    if cur_canon != "":
+                        visited_dirs.add(cur_canon)
+                if cur_canon != "" and (cur_canon == canon or cur_canon.starts_with(glob_dir_prefix(canon))):
+                    continue
+                if visited_dirs.contains(canon):
+                    continue
+                visited_dirs.add(canon)
+                glob_find_into(out, root, entry_path, include, exclude, opts, entry_depth, visited_dirs)!
+            elif fs.exists(entry_path):
+                glob_try_push_match(out, entry_path, include, exclude)
+        else:
+            name := bytes.substring_utf8(slab, name_off, pos)!
+            glob_try_push_match(out, prefix + name, include, exclude)
     return out
 
 fn glob_find_matches_checked(root: String, include: List[String], exclude: List[String], options: GlobOptions) -> List[GlobMatch]!:
     if not fs.exists(root):
         fail "path does not exist: " + root
     mut out: List[GlobMatch] := []
-    glob_find_into(out, root, root, include, exclude, options, 0)!
+    mut visited_dirs: Set[String] := {}
+    glob_find_into(out, root, root, include, exclude, options, 0, visited_dirs)!
     return out
 
 # find matching files under root using default options.
@@ -252,3 +270,29 @@ test "glob respects include_hidden and max_depth":
     assert_eq(shallow.len(), 1)
     assert_eq(shallow[0].path, path.join(root, "main.pith"))
     assert(find_matches(path.join(root, "main.pith"), pat, default_options()).is_err)
+
+test "glob avoids symlink cycle fanout while following non-cyclic symlinked dirs":
+    base := fs.make_temp_dir("pith-std-glob-cycles-")!
+    defer fs.remove_tree(base)
+    root := path.join(base, "tree")
+    sub := path.join(root, "sub")
+    ext := path.join(base, "ext")
+    fs.make_dirs(sub)
+    fs.make_dirs(ext)
+    fs.write(path.join(root, "main.pith"), "")!
+    fs.write(path.join(sub, "lib.pith"), "")!
+    fs.write(path.join(ext, "extra.pith"), "")!
+
+    _c1 := exec_output("ln -s . {root}/loop_a")
+    _c2 := exec_output("ln -s . {root}/loop_b")
+    _c3 := exec_output("ln -s .. {sub}/loop_up")
+    _ext := exec_output("ln -s {ext} {root}/linked_ext")
+    _file := exec_output("ln -s {root}/main.pith {root}/alias.pith")
+    _broken := exec_output("ln -s {root}/nowhere.pith {root}/broken.pith")
+
+    found := find(root, [path.join(root, "**/*.pith")])!
+    assert_eq(found.len(), 4)
+    assert(glob_contains(found, path.join(root, "main.pith")))
+    assert(glob_contains(found, path.join(sub, "lib.pith")))
+    assert(glob_contains(found, path.join(path.join(root, "linked_ext"), "extra.pith")))
+    assert(glob_contains(found, path.join(root, "alias.pith")))

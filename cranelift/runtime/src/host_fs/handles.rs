@@ -1,8 +1,8 @@
 //! Streaming open file handles (`pith_file_open_*`, `read`, `write`, `close`).
 
 use super::ops::{
-    finish_pooled_read, open_regular_file_nonblocking, pread_fd_into_vec, BufReadOutcome,
-    MAX_RANGE_READ_BYTES,
+    finish_pooled_read, open_regular_file_nonblocking, read_fd_into_vec, BufReadOutcome,
+    INITIAL_GROW_CAP, MAX_RANGE_READ_BYTES,
 };
 use super::POOL;
 use crate::blocking;
@@ -152,17 +152,17 @@ pub unsafe extern "C" fn pith_file_open_append(path: *const i8) -> ResultPair {
     unsafe { open_file_handle("file_open_append", path, true, false, true) }
 }
 
-/// Open a regular file for positional `pread(2)` reads without blocking on
-/// FIFOs/devices (`O_NONBLOCK` + `fstat` checking `S_IFREG`). Caches the file's
-/// byte length in `FILE_HANDLES` for `pith_file_handle_size`.
-#[no_mangle]
-pub unsafe extern "C" fn pith_file_open_regular_read(path: *const i8) -> ResultPair {
+unsafe fn open_regular_read_handle(
+    builtin: &str,
+    path: *const i8,
+    nofollow: bool,
+) -> ResultPair {
     // SAFETY: Caller guarantees `path` is null or a valid null-terminated C string.
     unsafe {
-        path_result("file_open_regular_read", path, |path| {
+        path_result(builtin, path, |path| {
             let owned = path.to_owned();
             blocking::run(&POOL, move || {
-                Outcome::from(open_regular_file_nonblocking(&owned))
+                Outcome::from(open_regular_file_nonblocking(&owned, nofollow))
             })
             .0
             .map(|(file, len)| {
@@ -173,8 +173,25 @@ pub unsafe extern "C" fn pith_file_open_regular_read(path: *const i8) -> ResultP
     }
 }
 
+/// Open a regular file for positional `pread(2)` reads without blocking on
+/// FIFOs/devices (`O_NONBLOCK` + `fstat` checking `S_IFREG`). Caches the file's
+/// byte length in `FILE_HANDLES` for `pith_file_handle_size`.
+#[no_mangle]
+pub unsafe extern "C" fn pith_file_open_regular_read(path: *const i8) -> ResultPair {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { open_regular_read_handle("file_open_regular_read", path, false) }
+}
+
+/// Open a regular file for positional `pread(2)` reads with `O_NOFOLLOW` so
+/// symlinks are rejected atomically, without blocking on FIFOs/devices.
+#[no_mangle]
+pub unsafe extern "C" fn pith_file_open_regular_read_nofollow(path: *const i8) -> ResultPair {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { open_regular_read_handle("file_open_regular_read_nofollow", path, true) }
+}
+
 /// Return the cached regular-file byte length for `handle`, or -1 when unknown
-/// or not opened via `pith_file_open_regular_read`.
+/// or not opened via `pith_file_open_regular_read` / `pith_file_open_regular_read_nofollow`.
 #[no_mangle]
 pub unsafe extern "C" fn pith_file_handle_size(handle: i64) -> i64 {
     crate::sync::lock(&FILE_HANDLES)
@@ -187,7 +204,11 @@ fn clamp_pread_len(regular_size: i64, offset: u64, max_len: usize) -> usize {
     if clamped == 0 {
         return 0;
     }
-    if regular_size >= 0 {
+    // Only clamp against `regular_size` when strictly positive: files reporting
+    // `st_size == 0` (such as Linux `/proc`, `/sys`, or newly-created growing
+    // files) may still yield bytes on `pread`, while genuine empty files return
+    // 0 bytes directly from `pread`.
+    if regular_size > 0 {
         let size_u64 = regular_size as u64;
         if offset >= size_u64 {
             return 0;
@@ -216,11 +237,17 @@ pub unsafe extern "C" fn pith_file_pread_bytes(
     if to_read == 0 {
         return result_ok(pith_bytes_from_vec(Vec::new()));
     }
-    let mut buf = crate::runtime_core::pool::io_buf_pool_take(to_read);
+    let exact = entry.regular_size > 0;
+    let pool_hint = if exact {
+        to_read
+    } else {
+        to_read.min(INITIAL_GROW_CAP)
+    };
+    let mut buf = crate::runtime_core::pool::io_buf_pool_take(pool_hint);
     let file = entry.file;
     let outcome = blocking::run(&POOL, move || {
-        let res =
-            pread_fd_into_vec(file.as_raw_fd(), offset, to_read, &mut buf).map_err(|e| e.to_string());
+        let res = read_fd_into_vec(file.as_raw_fd(), Some(offset), to_read, &mut buf, exact)
+            .map_err(|e| e.to_string());
         BufReadOutcome { buf, res }
     });
     match finish_pooled_read(outcome) {
@@ -258,12 +285,13 @@ pub unsafe extern "C" fn pith_file_pread_into(
             },
         );
     }
+    let exact = entry.regular_size > 0;
     if !blocking::offloads() {
         // SAFETY: `buf_handle` is validated by `with_byte_buffer_vec` before mutating.
         let outcome = unsafe {
             crate::bytes::with_byte_buffer_vec(buf_handle, |vec| {
                 let _native = crate::cycle::native_bracket();
-                pread_fd_into_vec(entry.file.as_raw_fd(), offset, to_read, vec)
+                read_fd_into_vec(entry.file.as_raw_fd(), Some(offset), to_read, vec, exact)
                     .map_err(|e| e.to_string())
             })
         };
@@ -278,8 +306,8 @@ pub unsafe extern "C" fn pith_file_pread_into(
     };
     let file = entry.file;
     let outcome = blocking::run(&POOL, move || {
-        let res =
-            pread_fd_into_vec(file.as_raw_fd(), offset, to_read, &mut vec).map_err(|e| e.to_string());
+        let res = read_fd_into_vec(file.as_raw_fd(), Some(offset), to_read, &mut vec, exact)
+            .map_err(|e| e.to_string());
         BufReadOutcome { buf: vec, res }
     });
     // SAFETY: Restores the taken `Vec<u8>` back into `buf_handle` on the calling task's thread.

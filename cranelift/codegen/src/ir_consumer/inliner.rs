@@ -225,6 +225,38 @@ struct CompiledFuncOutput {
     sym: Option<CompiledSym>,
 }
 
+/// Run all post-inlining CLIF optimization passes in canonical order so parallel
+/// and sequential compilation execute the exact same pipeline.
+fn run_post_inline_passes(
+    func: &mut Function,
+    did_inline: bool,
+    effective_hoist_calls: &loop_hoist::HoistCallSets<'_>,
+    overflow_code: TrapCode,
+    preempt_yield_id: Option<FuncId>,
+) {
+    // After inlining, collapse straight-line single-predecessor jump chains
+    // left by Cranelift's inliner, eliminate dead header/env stores on
+    // non-escaping stack closures/tuples, and hoist loop-invariant list
+    // header reads.
+    if did_inline {
+        stack_slot_elim::merge_single_pred_jumps(func);
+    }
+    stack_slot_elim::elim_dead_stack_slots(func);
+    select_fold::fold_pure_diamonds(func);
+    range_check::fuse_range_checks(func);
+    if loop_cond::merge_loop_conditions(func) {
+        stack_slot_elim::merge_single_pred_jumps(func);
+    }
+    loop_hoist::hoist_list_headers_with_calls(func, effective_hoist_calls);
+    loop_bce::eliminate_counted_loop_bounds_checks(func, effective_hoist_calls);
+    loop_overflow::hoist_counted_loop_overflow_checks(func, overflow_code);
+    if let Some(yield_id) = preempt_yield_id {
+        loop_poll::batch_loop_polls(func, yield_id.as_u32());
+    }
+    float_regs::keep_floats_in_registers(func);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn compile_one_built_function(
     item: BuiltFunc,
     isa: &dyn cranelift::codegen::isa::TargetIsa,
@@ -246,25 +278,29 @@ fn compile_one_built_function(
     let mut ctx = cranelift::codegen::Context::new();
     ctx.func = func;
     let did_inline = inline_small_callees(&mut ctx, func_id, &func_name, bodies, enabled)?;
-
-    if did_inline {
-        stack_slot_elim::merge_single_pred_jumps(&mut ctx.func);
-    }
-    stack_slot_elim::elim_dead_stack_slots(&mut ctx.func);
-    select_fold::fold_pure_diamonds(&mut ctx.func);
-    range_check::fuse_range_checks(&mut ctx.func);
-    if loop_cond::merge_loop_conditions(&mut ctx.func) {
-        stack_slot_elim::merge_single_pred_jumps(&mut ctx.func);
-    }
-    loop_hoist::hoist_list_headers_with_calls(&mut ctx.func, effective_hoist_calls);
-    loop_bce::eliminate_counted_loop_bounds_checks(&mut ctx.func, effective_hoist_calls);
-    loop_overflow::hoist_counted_loop_overflow_checks(&mut ctx.func, overflow_code);
-    if let Some(yield_id) = preempt_yield_id {
-        loop_poll::batch_loop_polls(&mut ctx.func, yield_id.as_u32());
-    }
-    float_regs::keep_floats_in_registers(&mut ctx.func);
+    run_post_inline_passes(
+        &mut ctx.func,
+        did_inline,
+        effective_hoist_calls,
+        overflow_code,
+        preempt_yield_id,
+    );
     if let (Some(yield_id), Some(stub_id)) = (preempt_yield_id, preempt_stub_id) {
-        if promote_call_free_loop_safepoints_with_stub(&mut ctx.func, yield_id, stub_id) {
+        if promote_call_free_loop_safepoints(&mut ctx.func, yield_id, |func: &mut Function| {
+            let sig_ref = func.import_signature(Signature::new(
+                cranelift::codegen::isa::CallConv::PreserveAll,
+            ));
+            let name_ref = func.declare_imported_user_function(UserExternalName {
+                namespace: 0,
+                index: stub_id.as_u32(),
+            });
+            Ok(func.import_function(ExtFuncData {
+                name: ExternalName::User(name_ref),
+                signature: sig_ref,
+                colocated: true,
+                patchable: false,
+            }))
+        })? {
             used_preempt_stub.store(true, Ordering::Relaxed);
         }
     }
@@ -492,34 +528,27 @@ pub(super) fn define_with_inlining(
         ctx.func = func;
         let did_inline =
             inline_small_callees(&mut ctx, func_id, &func_name, &bodies, enabled)?;
-
-        // After inlining, collapse straight-line single-predecessor jump chains
-        // left by Cranelift's inliner, eliminate dead header/env stores on
-        // non-escaping stack closures/tuples, and hoist loop-invariant list
-        // header reads.
-        if did_inline {
-            stack_slot_elim::merge_single_pred_jumps(&mut ctx.func);
-        }
-        stack_slot_elim::elim_dead_stack_slots(&mut ctx.func);
-        select_fold::fold_pure_diamonds(&mut ctx.func);
-        range_check::fuse_range_checks(&mut ctx.func);
-        if loop_cond::merge_loop_conditions(&mut ctx.func) {
-            stack_slot_elim::merge_single_pred_jumps(&mut ctx.func);
-        }
-        loop_hoist::hoist_list_headers_with_calls(&mut ctx.func, &effective_hoist_calls);
-        loop_bce::eliminate_counted_loop_bounds_checks(&mut ctx.func, &effective_hoist_calls);
-        loop_overflow::hoist_counted_loop_overflow_checks(&mut ctx.func, overflow_code);
+        run_post_inline_passes(
+            &mut ctx.func,
+            did_inline,
+            &effective_hoist_calls,
+            overflow_code,
+            preempt_yield_id,
+        );
         if let Some(yield_id) = preempt_yield_id {
-            loop_poll::batch_loop_polls(&mut ctx.func, yield_id.as_u32());
-        }
-        float_regs::keep_floats_in_registers(&mut ctx.func);
-        if let Some(yield_id) = preempt_yield_id {
-            promote_call_free_loop_safepoints(
-                codegen,
-                &mut ctx.func,
-                yield_id,
-                &mut preempt_yield_stub,
-            )?;
+            promote_call_free_loop_safepoints(&mut ctx.func, yield_id, |func: &mut Function| {
+                let stub_id = match preempt_yield_stub {
+                    Some(id) => id,
+                    None => {
+                        let id = declare_preempt_yield_stub(codegen)?;
+                        preempt_yield_stub = Some(id);
+                        id
+                    }
+                };
+                let stub_ref = codegen.module.declare_func_in_func(stub_id, func);
+                func.dfg.ext_funcs[stub_ref].colocated = true;
+                Ok(stub_ref)
+            })?;
         }
         define_built_function(codegen, func_id, &func_name, &mut ctx)?;
 
@@ -561,142 +590,15 @@ pub(super) fn define_with_inlining(
 /// calls) keep direct `pith_green_maybe_yield` calls because those other calls
 /// already clobber all caller-saved registers, so promoting the safepoint alone
 /// cannot free registers and can only perturb register allocator spill choices.
-/// Thread-safe variant of `promote_call_free_loop_safepoints` that imports a
-/// pre-declared `stub_id` directly into `func` without touching `ObjectModule`.
-fn promote_call_free_loop_safepoints_with_stub(
-    func: &mut Function,
-    yield_id: FuncId,
-    stub_id: FuncId,
-) -> bool {
-    let yield_idx = yield_id.as_u32();
-    let is_yield_fref = |func: &Function, fref: FuncRef| -> bool {
-        let ExternalName::User(name) = func.dfg.ext_funcs[fref].name else {
-            return false;
-        };
-        let u = &func.params.user_named_funcs()[name];
-        u.namespace == 0 && u.index == yield_idx
-    };
-
-    if !func.dfg.ext_funcs.keys().any(|fref| is_yield_fref(func, fref)) {
-        return false;
-    }
-
-    let cfg = ControlFlowGraph::with_function(func);
-    let domtree = DominatorTree::with_function(func, &cfg);
-    let mut loops = LoopAnalysis::new();
-    loops.compute(func, &cfg, &domtree);
-    if loops.loops().next().is_none() {
-        return false;
-    }
-
-    struct LoopInfo {
-        has_any_other_call: bool,
-        has_hot_other_call: bool,
-        yields: Vec<Inst>,
-    }
-
-    let mut info_by_loop: HashMap<Loop, LoopInfo> = HashMap::new();
-    for lp in loops.loops() {
-        let mut info = LoopInfo {
-            has_any_other_call: false,
-            has_hot_other_call: false,
-            yields: Vec::new(),
-        };
-        for block in func.layout.blocks() {
-            if !loops.is_in_loop(block, lp) {
-                continue;
-            }
-            let is_cold = func.layout.is_cold(block);
-            for inst in func.layout.block_insts(block) {
-                let data = &func.dfg.insts[inst];
-                if !data.opcode().is_call() {
-                    continue;
-                }
-                match *data {
-                    InstructionData::Call { func_ref, .. } if is_yield_fref(func, func_ref) => {
-                        info.yields.push(inst);
-                    }
-                    _ => {
-                        info.has_any_other_call = true;
-                        if !is_cold {
-                            info.has_hot_other_call = true;
-                        }
-                    }
-                }
-            }
-        }
-        info_by_loop.insert(lp, info);
-    }
-
-    let mut promoted_loops: HashSet<Loop> = info_by_loop
-        .iter()
-        .filter(|(_, info)| !info.has_any_other_call)
-        .map(|(&lp, _)| lp)
-        .collect();
-    let seeds: Vec<Loop> = promoted_loops.iter().copied().collect();
-    for seed in seeds {
-        let mut cur = loops.loop_parent(seed);
-        while let Some(parent) = cur {
-            let allow_parent = info_by_loop
-                .get(&parent)
-                .is_some_and(|info| !info.has_hot_other_call);
-            if !allow_parent {
-                break;
-            }
-            promoted_loops.insert(parent);
-            cur = loops.loop_parent(parent);
-        }
-    }
-
-    let mut to_promote: Vec<Inst> = Vec::new();
-    let mut seen: HashSet<Inst> = HashSet::new();
-    for lp in loops.loops() {
-        if promoted_loops.contains(&lp) {
-            if let Some(info) = info_by_loop.get(&lp) {
-                for &inst in &info.yields {
-                    if seen.insert(inst) {
-                        to_promote.push(inst);
-                    }
-                }
-            }
-        }
-    }
-
-    if to_promote.is_empty() {
-        return false;
-    }
-
-    let sig_ref = func.import_signature(Signature::new(
-        cranelift::codegen::isa::CallConv::PreserveAll,
-    ));
-    let name_ref = func.declare_imported_user_function(UserExternalName {
-        namespace: 0,
-        index: stub_id.as_u32(),
-    });
-    let stub_ref = func.import_function(ExtFuncData {
-        name: ExternalName::User(name_ref),
-        signature: sig_ref,
-        colocated: true,
-        patchable: false,
-    });
-
-    for inst in to_promote {
-        if let InstructionData::Call {
-            ref mut func_ref, ..
-        } = func.dfg.insts[inst]
-        {
-            *func_ref = stub_ref;
-        }
-    }
-    true
-}
-
+///
+/// `resolve_stub` is invoked only when at least one safepoint is promoted, so
+/// sequential compilation can declare the stub lazily while parallel workers
+/// import a pre-declared `FuncId` directly without touching `ObjectModule`.
 fn promote_call_free_loop_safepoints(
-    codegen: &mut CodeGen,
     func: &mut Function,
     yield_id: FuncId,
-    preempt_yield_stub: &mut Option<FuncId>,
-) -> Result<(), CompileError> {
+    resolve_stub: impl FnOnce(&mut Function) -> Result<FuncRef, CompileError>,
+) -> Result<bool, CompileError> {
     let yield_idx = yield_id.as_u32();
     let is_yield_fref = |func: &Function, fref: FuncRef| -> bool {
         let ExternalName::User(name) = func.dfg.ext_funcs[fref].name else {
@@ -707,7 +609,7 @@ fn promote_call_free_loop_safepoints(
     };
 
     if !func.dfg.ext_funcs.keys().any(|fref| is_yield_fref(func, fref)) {
-        return Ok(());
+        return Ok(false);
     }
 
     let cfg = ControlFlowGraph::with_function(func);
@@ -715,7 +617,7 @@ fn promote_call_free_loop_safepoints(
     let mut loops = LoopAnalysis::new();
     loops.compute(func, &cfg, &domtree);
     if loops.loops().next().is_none() {
-        return Ok(());
+        return Ok(false);
     }
 
     struct LoopInfo {
@@ -792,20 +694,10 @@ fn promote_call_free_loop_safepoints(
     }
 
     if to_promote.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
 
-    let stub_id = match *preempt_yield_stub {
-        Some(id) => id,
-        None => {
-            let id = declare_preempt_yield_stub(codegen)?;
-            *preempt_yield_stub = Some(id);
-            id
-        }
-    };
-    let stub_ref = codegen.module.declare_func_in_func(stub_id, func);
-    func.dfg.ext_funcs[stub_ref].colocated = true;
-
+    let stub_ref = resolve_stub(func)?;
     for inst in to_promote {
         if let InstructionData::Call {
             ref mut func_ref, ..
@@ -814,7 +706,7 @@ fn promote_call_free_loop_safepoints(
             *func_ref = stub_ref;
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Two-phase fixpoint analysis finding module-local user functions that cannot

@@ -1,11 +1,11 @@
 //! SIMD Stage-1 JSON structural character scanner (simdjson-style).
 //!
 //! Classifies 64-byte blocks in parallel across AVX2 (2x32B + `vpshufb`),
-//! SSSE3 (4x16B + `pshufb`), SSE2 (4x16B), AArch64 NEON (4x16B + `vqtbl1q_u8`),
-//! and a portable scalar fallback. Tracks backslash escape parity and string
-//! interiors branchlessly across block boundaries (`pclmulqdq` when available,
-//! else 6-shift prefix-XOR), rejects unescaped control bytes `< 0x20` inside
-//! strings, stray backslashes outside strings, and unclosed strings, and writes
+//! SSE2 (4x16B), AArch64 NEON (4x16B + `vqtbl1q_u8`), and a portable scalar
+//! fallback. Tracks backslash escape parity and string interiors branchlessly
+//! across block boundaries (`pclmulqdq` when available, else 6-shift
+//! prefix-XOR), rejects unescaped control bytes `< 0x20` inside strings,
+//! stray backslashes outside strings, and unclosed strings, and writes
 //! absolute byte offsets of `{ } [ ] : ,` outside strings plus unescaped `"`
 //! directly into a primitive `List[Int]`.
 
@@ -143,6 +143,67 @@ fn process_block_masks(
     ScanStatus::Ok(0)
 }
 
+/// Shared 64-byte block scan driver used by every ISA backend (scalar, AVX2,
+/// SSE2, NEON). Kept `#[inline(always)]` so each `#[target_feature]` entry
+/// point monomorphizes and inlines its `classify` and `prefix_xor` closures
+/// directly into the hot loop.
+#[inline(always)]
+fn scan_range_with(
+    data: &[u8],
+    start: usize,
+    end: usize,
+    out: &mut Vec<i64>,
+    mut classify: impl FnMut(&[u8; 64]) -> BlockMasks,
+    prefix_xor: impl Fn(u64) -> u64,
+) -> ScanStatus {
+    let slice = &data[start..end];
+    let ptr = slice.as_ptr();
+    let mut prev_escaped = 0u64;
+    let mut prev_in_string = 0u64;
+    let mut off = 0usize;
+    while off + 64 <= slice.len() {
+        // SAFETY: `off + 64 <= slice.len()`, so 64 readable bytes start at `ptr.add(off)`.
+        let block = unsafe { &*(ptr.add(off) as *const [u8; 64]) };
+        let masks = classify(block);
+        match process_block_masks(
+            masks,
+            u64::MAX,
+            (start + off) as i64,
+            &mut prev_escaped,
+            &mut prev_in_string,
+            out,
+            &prefix_xor,
+        ) {
+            ScanStatus::Ok(_) => {}
+            err => return err,
+        }
+        off += 64;
+    }
+    let rem = slice.len() - off;
+    if rem > 0 {
+        let mut tail = [0u8; 64];
+        tail[..rem].copy_from_slice(&slice[off..]);
+        let masks = classify(&tail);
+        let valid_mask = (1u64 << rem) - 1;
+        match process_block_masks(
+            masks,
+            valid_mask,
+            (start + off) as i64,
+            &mut prev_escaped,
+            &mut prev_in_string,
+            out,
+            &prefix_xor,
+        ) {
+            ScanStatus::Ok(_) => {}
+            err => return err,
+        }
+    }
+    if prev_in_string != 0 {
+        return ScanStatus::SyntaxError;
+    }
+    ScanStatus::Ok(out.len() as i64)
+}
+
 #[cfg(any(
     test,
     not(any(
@@ -182,56 +243,24 @@ fn classify_block_scalar(block: &[u8; 64]) -> BlockMasks {
     ))
 ))]
 fn scan_range_scalar(data: &[u8], start: usize, end: usize, out: &mut Vec<i64>) -> ScanStatus {
-    let slice = &data[start..end];
-    let mut prev_escaped = 0u64;
-    let mut prev_in_string = 0u64;
-    let mut off = 0usize;
-    while off + 64 <= slice.len() {
-        let mut block = [0u8; 64];
-        block.copy_from_slice(&slice[off..off + 64]);
-        let masks = classify_block_scalar(&block);
-        match process_block_masks(
-            masks,
-            u64::MAX,
-            (start + off) as i64,
-            &mut prev_escaped,
-            &mut prev_in_string,
-            out,
-            prefix_xor_scalar,
-        ) {
-            ScanStatus::Ok(_) => {}
-            err => return err,
-        }
-        off += 64;
-    }
-    let rem = slice.len() - off;
-    if rem > 0 {
-        let mut tail = [0u8; 64];
-        tail[..rem].copy_from_slice(&slice[off..]);
-        let masks = classify_block_scalar(&tail);
-        let valid_mask = (1u64 << rem) - 1;
-        match process_block_masks(
-            masks,
-            valid_mask,
-            (start + off) as i64,
-            &mut prev_escaped,
-            &mut prev_in_string,
-            out,
-            prefix_xor_scalar,
-        ) {
-            ScanStatus::Ok(_) => {}
-            err => return err,
-        }
-    }
-    if prev_in_string != 0 {
-        return ScanStatus::SyntaxError;
-    }
-    ScanStatus::Ok(out.len() as i64)
+    scan_range_with(
+        data,
+        start,
+        end,
+        out,
+        classify_block_scalar,
+        prefix_xor_scalar,
+    )
 }
 
+/// Classify a 64-byte block using AVX2 `vpshufb` nibble lookup tables.
+///
+/// # Safety
+/// `ptr` must point to at least 64 readable bytes, and the CPU must support AVX2.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-fn classify_block_avx2(
+#[inline]
+unsafe fn classify_block_avx2(
     ptr: *const u8,
     lo_tbl: std::arch::x86_64::__m256i,
     hi_tbl: std::arch::x86_64::__m256i,
@@ -299,12 +328,6 @@ fn scan_range_avx2(
             _mm256_broadcastsi128_si256(_mm_loadu_si128(STRUCT_HI_LUT.as_ptr() as *const __m128i)),
         )
     };
-    let slice = &data[start..end];
-    let ptr = slice.as_ptr();
-    let mut prev_escaped = 0u64;
-    let mut prev_in_string = 0u64;
-    let mut off = 0usize;
-
     let px = |m: u64| -> u64 {
         if use_pclmul {
             // SAFETY: Caller verified `is_x86_feature_detected!("pclmulqdq")` before setting `use_pclmul`.
@@ -313,52 +336,27 @@ fn scan_range_avx2(
             prefix_xor_scalar(m)
         }
     };
-
-    while off + 64 <= slice.len() {
-        // SAFETY: `off + 64 <= slice.len()`, so 64 bytes at `ptr.add(off)` are readable.
-        let masks = classify_block_avx2(unsafe { ptr.add(off) }, lo_tbl, hi_tbl);
-        match process_block_masks(
-            masks,
-            u64::MAX,
-            (start + off) as i64,
-            &mut prev_escaped,
-            &mut prev_in_string,
-            out,
-            px,
-        ) {
-            ScanStatus::Ok(_) => {}
-            err => return err,
-        }
-        off += 64;
-    }
-    let rem = slice.len() - off;
-    if rem > 0 {
-        let mut tail = [0u8; 64];
-        tail[..rem].copy_from_slice(&slice[off..]);
-        let masks = classify_block_avx2(tail.as_ptr(), lo_tbl, hi_tbl);
-        let valid_mask = (1u64 << rem) - 1;
-        match process_block_masks(
-            masks,
-            valid_mask,
-            (start + off) as i64,
-            &mut prev_escaped,
-            &mut prev_in_string,
-            out,
-            px,
-        ) {
-            ScanStatus::Ok(_) => {}
-            err => return err,
-        }
-    }
-    if prev_in_string != 0 {
-        return ScanStatus::SyntaxError;
-    }
-    ScanStatus::Ok(out.len() as i64)
+    scan_range_with(
+        data,
+        start,
+        end,
+        out,
+        |block: &[u8; 64]| {
+            // SAFETY: `block` is a 64-byte array and `scan_range_avx2` requires AVX2.
+            unsafe { classify_block_avx2(block.as_ptr(), lo_tbl, hi_tbl) }
+        },
+        px,
+    )
 }
 
+/// Classify a 64-byte block using SSE2 4x16-byte comparisons.
+///
+/// # Safety
+/// `ptr` must point to at least 64 readable bytes, and the CPU must support SSE2.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse2")]
-fn classify_block_sse2(ptr: *const u8) -> BlockMasks {
+#[inline]
+unsafe fn classify_block_sse2(ptr: *const u8) -> BlockMasks {
     use std::arch::x86_64::{
         __m128i, _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128,
         _mm_set1_epi8, _mm_setzero_si128,
@@ -410,12 +408,6 @@ fn scan_range_sse2(
     out: &mut Vec<i64>,
     use_pclmul: bool,
 ) -> ScanStatus {
-    let slice = &data[start..end];
-    let ptr = slice.as_ptr();
-    let mut prev_escaped = 0u64;
-    let mut prev_in_string = 0u64;
-    let mut off = 0usize;
-
     let px = |m: u64| -> u64 {
         if use_pclmul {
             // SAFETY: Caller verified `is_x86_feature_detected!("pclmulqdq")` before setting `use_pclmul`.
@@ -424,47 +416,17 @@ fn scan_range_sse2(
             prefix_xor_scalar(m)
         }
     };
-
-    while off + 64 <= slice.len() {
-        // SAFETY: `off + 64 <= slice.len()`.
-        let masks = classify_block_sse2(unsafe { ptr.add(off) });
-        match process_block_masks(
-            masks,
-            u64::MAX,
-            (start + off) as i64,
-            &mut prev_escaped,
-            &mut prev_in_string,
-            out,
-            px,
-        ) {
-            ScanStatus::Ok(_) => {}
-            err => return err,
-        }
-        off += 64;
-    }
-    let rem = slice.len() - off;
-    if rem > 0 {
-        let mut tail = [0u8; 64];
-        tail[..rem].copy_from_slice(&slice[off..]);
-        let masks = classify_block_sse2(tail.as_ptr());
-        let valid_mask = (1u64 << rem) - 1;
-        match process_block_masks(
-            masks,
-            valid_mask,
-            (start + off) as i64,
-            &mut prev_escaped,
-            &mut prev_in_string,
-            out,
-            px,
-        ) {
-            ScanStatus::Ok(_) => {}
-            err => return err,
-        }
-    }
-    if prev_in_string != 0 {
-        return ScanStatus::SyntaxError;
-    }
-    ScanStatus::Ok(out.len() as i64)
+    scan_range_with(
+        data,
+        start,
+        end,
+        out,
+        |block: &[u8; 64]| {
+            // SAFETY: `block` is a 64-byte array and `scan_range_sse2` requires SSE2.
+            unsafe { classify_block_sse2(block.as_ptr()) }
+        },
+        px,
+    )
 }
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
@@ -489,8 +451,13 @@ fn neon_movemask_4x16(
     vgetq_lane_u64(vreinterpretq_u64_u8(packed), 0)
 }
 
+/// Classify a 64-byte block using AArch64 NEON `vqtbl1q_u8` nibble lookup tables.
+///
+/// # Safety
+/// `ptr` must point to at least 64 readable bytes, and the CPU must support NEON.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[target_feature(enable = "neon")]
+#[inline]
 unsafe fn classify_block_neon(
     ptr: *const u8,
     lo_tbl: std::arch::aarch64::uint8x16_t,
@@ -578,53 +545,17 @@ fn scan_range_neon(data: &[u8], start: usize, end: usize, out: &mut Vec<i64>) ->
             vld1q_u8(BIT_MASK_BYTES.as_ptr()),
         )
     };
-    let slice = &data[start..end];
-    let ptr = slice.as_ptr();
-    let mut prev_escaped = 0u64;
-    let mut prev_in_string = 0u64;
-    let mut off = 0usize;
-
-    while off + 64 <= slice.len() {
-        // SAFETY: `off + 64 <= slice.len()`.
-        let masks = unsafe { classify_block_neon(ptr.add(off), lo_tbl, hi_tbl, bit_mask) };
-        match process_block_masks(
-            masks,
-            u64::MAX,
-            (start + off) as i64,
-            &mut prev_escaped,
-            &mut prev_in_string,
-            out,
-            prefix_xor_scalar,
-        ) {
-            ScanStatus::Ok(_) => {}
-            err => return err,
-        }
-        off += 64;
-    }
-    let rem = slice.len() - off;
-    if rem > 0 {
-        let mut tail = [0u8; 64];
-        tail[..rem].copy_from_slice(&slice[off..]);
-        // SAFETY: `tail` is 64 readable bytes.
-        let masks = unsafe { classify_block_neon(tail.as_ptr(), lo_tbl, hi_tbl, bit_mask) };
-        let valid_mask = (1u64 << rem) - 1;
-        match process_block_masks(
-            masks,
-            valid_mask,
-            (start + off) as i64,
-            &mut prev_escaped,
-            &mut prev_in_string,
-            out,
-            prefix_xor_scalar,
-        ) {
-            ScanStatus::Ok(_) => {}
-            err => return err,
-        }
-    }
-    if prev_in_string != 0 {
-        return ScanStatus::SyntaxError;
-    }
-    ScanStatus::Ok(out.len() as i64)
+    scan_range_with(
+        data,
+        start,
+        end,
+        out,
+        |block: &[u8; 64]| {
+            // SAFETY: `block` is a 64-byte array and `scan_range_neon` requires NEON.
+            unsafe { classify_block_neon(block.as_ptr(), lo_tbl, hi_tbl, bit_mask) }
+        },
+        prefix_xor_scalar,
+    )
 }
 
 fn scan_json_structural_slice(data: &[u8], start: usize, end: usize, out: &mut Vec<i64>) -> ScanStatus {

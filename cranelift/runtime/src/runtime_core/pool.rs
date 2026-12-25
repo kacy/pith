@@ -785,6 +785,19 @@ pub(super) fn struct_pool_pop(total: usize) -> *mut u8 {
     unsafe { (*slot).pop_struct(total / 8, total) }
 }
 
+/// A second try after `struct_pool_pop` had nothing: a block from the central
+/// pool, or from the slot this thread adopts now if it had none, which comes with
+/// the blocks an ended thread left in it. Null when the caller has to allocate.
+#[inline(always)]
+pub(super) fn struct_pool_take(total: usize) -> *mut u8 {
+    let slot = pool_slot();
+    if slot.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: `slot` is non-null and exclusively owned by this thread while active.
+    unsafe { (*slot).take_struct(total / 8, total) }
+}
+
 /// Hand a dead block back to this thread's pool. Returns false (caller should
 /// dealloc) when the block is too large, the bucket is full, or the slot has
 /// reached its byte budget.

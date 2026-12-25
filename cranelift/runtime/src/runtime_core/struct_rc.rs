@@ -2,7 +2,7 @@
 //! cycle-collector hooks). Weak references and striped weak-field locks live in
 //! `struct_weak.rs`.
 
-use super::pool::{struct_pool_pop, struct_pool_return_for, struct_pool_take_raw_for, STRUCT_POOL_MAX_TOTAL};
+use super::pool::{struct_pool_pop, struct_pool_return_for, struct_pool_take, struct_pool_take_raw_for, STRUCT_POOL_MAX_TOTAL};
 use super::pith_layout;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -14,7 +14,7 @@ fn struct_invalid_layout_exit() -> ! {
 
 #[cold]
 #[inline(never)]
-fn struct_alloc_cold_zeroed(total: usize) -> *mut u8 {
+fn struct_alloc_zeroed(total: usize) -> *mut u8 {
     let layout = pith_layout(total, 8);
     // SAFETY: `total >= STRUCT_HEADER + 8 > 0`, so `layout` has non-zero size.
     let allocated = unsafe { std::alloc::alloc_zeroed(layout) };
@@ -24,9 +24,8 @@ fn struct_alloc_cold_zeroed(total: usize) -> *mut u8 {
     allocated
 }
 
-#[cold]
-#[inline(never)]
-fn struct_alloc_cold_uninit(total: usize) -> *mut u8 {
+#[inline]
+fn struct_alloc_uninit(total: usize) -> *mut u8 {
     let layout = pith_layout(total, 8);
     // SAFETY: `total >= STRUCT_HEADER + 8 > 0`, so `layout` has non-zero size.
     let allocated = unsafe { std::alloc::alloc(layout) };
@@ -54,14 +53,31 @@ pub unsafe extern "C" fn pith_struct_alloc(num_fields: i64) -> i64 {
     {
         let size = num_fields as usize * 8;
         let base = struct_pool_pop(size + STRUCT_HEADER);
-        if !base.is_null() {
-            // SAFETY: `base` is an unowned block of `STRUCT_HEADER + size` bytes.
-            return unsafe { struct_init::<true>(base, size) };
+        if base.is_null() {
+            return struct_alloc_miss(size);
         }
+        // SAFETY: `base` is an unowned block of `STRUCT_HEADER + size` bytes.
+        return unsafe { struct_init::<true>(base, size) };
     }
     // SAFETY: Preconditions forwarded from caller.
     unsafe { struct_alloc_slow(num_fields, switches) }
 }
+
+/// The rest of the common case when this thread has no block of that size, as
+/// in a program that is still building what it works on.
+#[inline(never)]
+fn struct_alloc_miss(size: usize) -> i64 {
+    let total = size + STRUCT_HEADER;
+    let mut base = struct_pool_take(total);
+    if base.is_null() {
+        base = struct_alloc_uninit(total);
+    }
+    // SAFETY: `base` is an unowned block of `total` bytes.
+    unsafe { struct_init::<true>(base, size) }
+}
+
+/// Every other case: a switch that watches allocations is on, the pool is off,
+/// or the struct is too large for it or has no fields.
 
 #[cold]
 #[inline(never)]
@@ -86,9 +102,9 @@ unsafe fn struct_alloc_slow(num_fields: i64, switches: u8) -> i64 {
             struct_init::<true>(pooled, size)
         } else if size <= 256 {
             // zeroing the fields alone is cheaper than a `calloc` of a small block
-            struct_init::<true>(struct_alloc_cold_uninit(total), size)
+            struct_init::<true>(struct_alloc_uninit(total), size)
         } else {
-            struct_init::<false>(struct_alloc_cold_zeroed(total), size)
+            struct_init::<false>(struct_alloc_zeroed(total), size)
         }
     };
     crate::share::note_owner_for(ptr, switches);

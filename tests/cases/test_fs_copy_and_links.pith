@@ -1,0 +1,56 @@
+# copying a tree must copy every byte or fail, and a glob must follow each link
+# that leads to a directory.
+
+import std.fs as fs
+import std.glob as glob
+import std.os.path as path
+
+fn main() -> Int!:
+    root := fs.make_temp_dir("pith-fs-copy-")!
+    defer fs.remove_tree(root)
+    src := path.join(root, "src")
+    fs.make_dirs(src)
+    fs.write(path.join(src, "open.txt"), "open")!
+    fs.write(path.join(src, "empty.txt"), "")!
+    exec_output("mkfifo {path.join(src, "pipe")}")
+    print("copied: {fs.copy_tree(src, path.join(root, "a")).is_ok}")
+    print("text: {fs.read(path.join(root, "a/open.txt"))!}, empty: {fs.size(path.join(root, "a/empty.txt"))!}")
+    print("pipe left out: {not fs.exists(path.join(root, "a/pipe"))}")
+
+    # a file that can't be read fails the copy. root can read any file, so there
+    # the copy has to bring it along instead
+    secret := path.join(src, "secret.txt")
+    fs.write(secret, "secret")!
+    exec_output("chmod 000 {secret}")
+    readable := fs.read(secret).is_ok
+    print("unreadable file reported: {fs.copy_tree(src, path.join(root, "b")).is_ok == readable}")
+
+    # two links to one directory
+    ext := path.join(root, "ext")
+    fs.make_dirs(ext)
+    fs.write(path.join(ext, "x.txt"), "x")!
+    tree := path.join(root, "tree")
+    fs.make_dirs(tree)
+    exec_output("ln -s {ext} {path.join(tree, "l1")}")
+    exec_output("ln -s {ext} {path.join(tree, "l2")}")
+    # and one that leads back up
+    exec_output("ln -s {tree} {path.join(ext, "up")}")
+    print("l1 {glob.find(tree, [path.join(tree, "l1/*.txt")])!.len()} l2 {glob.find(tree, [path.join(tree, "l2/*.txt")])!.len()} all {glob.find(tree, [path.join(tree, "**/*.txt")])!.len()}")
+
+    # one result for every path, however many there are
+    mut paths: List[String] := []
+    mut names: List[String] := []
+    for i in 0..5000:
+        paths.push(path.join(ext, "x.txt"))
+        names.push("x.txt")
+    batch := fs.read_bytes_batch(paths)
+    files := fs.read_dir_files(ext, names)
+    print("{batch.len()} {files.len()} {batch[4999].len()} {files[4999].len()}")
+
+    # a file that grew after it was opened
+    log := path.join(root, "log")
+    fs.write(log, "abc")!
+    rf := fs.open_read(log)!
+    fs.append(log, "defgh")!
+    print("before {rf.pread(0, 100)!.len()} after {rf.pread(3, 100)!.len()}")
+    return 0

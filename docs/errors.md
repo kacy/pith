@@ -385,6 +385,19 @@ error[E223]: set element cannot be none
                            ^
 ```
 
+An empty `[]` or `{}` has no elements to take a type from, so it takes the type
+of the place it's stored into. A name bound to one takes its type from the
+first use that settles it, such as `push`, `m[key] = value`, or passing it to
+a function. Before that use you can only call `len`, `is_empty` and `clear` on
+the name. If nothing settles the type, write it yourself.
+
+```
+error[E223]: the type of 'found' is not known yet: it is bound to an empty literal, and nothing above gives it a type
+  12 |         for earlier in found:
+                              ^
+  fix: write the type where 'found' is bound, as in `names: List[String] := []`
+```
+
 ### E224: invalid unwrap/try target
 
 The `?` (unwrap) operator was used on a non-optional type, or the `!`

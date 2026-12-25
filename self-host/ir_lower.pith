@@ -4,7 +4,7 @@
 
 from ast import Node, get_node, node_child, node_child_count, node_kind, node_value
 from checker import c_argument_widens_to_optional, c_argument_widens_to_result, c_get_expr_type, c_is_interface_value_type, c_pattern_type, c_result_widening_target
-from types import get_type_info
+from types import TID_NONE, get_type_info
 from ir_ast_helpers import ir_list_contains
 from ir_common import IrForBindingNames, IrIfBranch, ir_collect_bind_parts, ir_collect_if_branch, ir_for_binding_names, ir_global_storage_symbol, ir_import_target_name, ir_push_string, ir_remove_string, ir_stmt_is_expr, ir_unpack_field_index
 from ir_metadata import ir_opt_getter_pair_name
@@ -1960,7 +1960,7 @@ fn ir_emit_return_value(expr_child: Int):
         # declared `-> ((Int, String)?)?` reads as already optional by kind
         # and was forwarded without its second shell (#1051).
         widened := c_argument_widens_to_optional(expr_child)
-        already_optional := (not widened) and (expr_kind == "optional" or ((result_kind == "tuple" or ident_tuple_local) and ir_current_func_optional_inner_kind != "tuple"))
+        already_optional := (not widened) and (expr_kind == "optional" or expr_tid == TID_NONE or ((result_kind == "tuple" or ident_tuple_local) and ir_current_func_optional_inner_kind != "tuple"))
         if expr_node.kind == "none_lit":
             r = ir_emit_optional_none_value()
         elif already_optional == false:

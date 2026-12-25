@@ -1,0 +1,71 @@
+# a literal stored into an optional global is wrapped in its Some at startup.
+# the declaration used to hold the bare literal, which every read took for the
+# address of an optional. and a value that is `none` without being written so,
+# such as a name bound to it, holds the empty optional already: wrapping it
+# again made it a present value.
+
+struct Job:
+    id: Int
+    finished_at: Int?
+    owner: String?
+
+max_retries: Int? := 5
+mut limit: Int? := 7
+region: String? := "eu-west"
+debug: Bool? := true
+low: Int? := -3
+ratio: Float? := 1.5
+unset: Int? := none
+checked: Int! := 9
+label: String! := "ok"
+
+fn show(value: Int?) -> String:
+    return match value:
+        none => "none"
+        x => "some {x}"
+
+fn show_text(value: String?) -> String:
+    return match value:
+        none => "none"
+        x => "some {x}"
+
+fn either(first: Bool) -> Int?:
+    return if first: none else: none
+
+fn neither(n: Int) -> String?:
+    return match n:
+        0 => none
+        _ => none
+
+fn named() -> Int?:
+    never := none
+    return never
+
+fn checked_named() -> Int?!:
+    never := none
+    return never
+
+fn globals():
+    print("{show(max_retries)}, {show(limit)}, {show(low)}, {show(unset)}")
+    print("{show_text(region)}, {debug.unwrap_or(false)}, {ratio.unwrap_or(0.0)}")
+    print("{checked.unwrap_or(0)}, {label.unwrap_or("failed")}")
+    limit = 8
+    print(show(limit))
+    limit = none
+    print(show(limit))
+
+fn main():
+    globals()
+    never := none
+    for i in 0..3:
+        job := Job(id: i, finished_at: never, owner: "owner-{i}")
+        print("{show(job.finished_at)}, {show_text(job.owner)}")
+    print("{show(never)}, {show_text(never)}")
+    print("{show(either(true))}, {show_text(neither(0))}, {show(named())}")
+    result := checked_named()
+    print("{result.is_ok}, {show(result.ok)}")
+    branch: Int? := if max_retries == none: none else: none
+    items: List[Int?] := [never, 3]
+    mut entries: Map[String, Int?] := {}
+    entries.insert("a", never)
+    print("{show(branch)}, {show(items[0])}, {show(items[1])}, {show(entries["a"])}")

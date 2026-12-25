@@ -228,8 +228,13 @@ fn nonneg_affine_bound(
             if k <= 0 {
                 return None;
             }
-            // Requires non-negative dividend so `srem` cannot produce a negative remainder.
-            nonneg_affine_bound(func, loops, lp, copies, iv, lhs, depth + 1)?;
+            // The remainder is negative when the dividend is, and the bound returned here
+            // no longer mentions the dividend. A loop-invariant part is only non-negative
+            // if the preheader checks it, so a dividend that has one proves nothing.
+            let dividend = nonneg_affine_bound(func, loops, lp, copies, iv, lhs, depth + 1)?;
+            if dividend.inv_bias.is_some() {
+                return None;
+            }
             Some(NonnegBound {
                 coeff: 0,
                 const_bias: k - 1,
@@ -1391,6 +1396,62 @@ mod tests {
             func.layout.is_cold(header) && func.layout.is_cold(body),
             "expected fallback overflow loop blocks to be marked cold:\n{clif}"
         );
+    }
+
+    /// `for i in 0..n { trap if (dividend % 10) < 0 }`, where the dividend is
+    /// `i`, or `m + i` with `m` a parameter. Returns whether the trap was hoisted.
+    fn hoists_remainder_trap(dividend_has_invariant: bool) -> bool {
+        let ov = TrapCode::unwrap_user(1);
+        let mut func = Function::new();
+        func.signature.params.push(AbiParam::new(types::I64));
+        func.signature.params.push(AbiParam::new(types::I64));
+
+        let mut ctx = FunctionBuilderContext::new();
+        let mut b = FunctionBuilder::new(&mut func, &mut ctx);
+        let entry = b.create_block();
+        let header = b.create_block();
+        let body = b.create_block();
+        let exit = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.append_block_param(header, types::I64);
+
+        b.switch_to_block(entry);
+        let (n, m) = (b.block_params(entry)[0], b.block_params(entry)[1]);
+        let zero = b.ins().iconst(types::I64, 0);
+        b.ins().jump(header, &[BlockArg::Value(zero)]);
+
+        b.switch_to_block(header);
+        let i = b.block_params(header)[0];
+        let cond = b.ins().icmp(IntCC::SignedLessThan, i, n);
+        b.ins().brif(cond, body, &[], exit, &[]);
+
+        b.switch_to_block(body);
+        let dividend = if dividend_has_invariant {
+            b.ins().iadd(m, i)
+        } else {
+            i
+        };
+        let ten = b.ins().iconst(types::I64, 10);
+        let rem = b.ins().srem(dividend, ten);
+        let negative = b.ins().icmp_imm(IntCC::SignedLessThan, rem, 0);
+        b.ins().trapnz(negative, ov);
+        let i_next = b.ins().iadd_imm(i, 1);
+        b.ins().jump(header, &[BlockArg::Value(i_next)]);
+
+        b.switch_to_block(exit);
+        b.ins().return_(&[]);
+        b.seal_all_blocks();
+        b.finalize();
+
+        let hoisted = hoist_counted_loop_overflow_checks(&mut func, ov);
+        verify(&func);
+        hoisted
+    }
+
+    #[test]
+    fn a_remainder_is_only_non_negative_when_its_dividend_is() {
+        assert!(hoists_remainder_trap(false));
+        assert!(!hoists_remainder_trap(true));
     }
 
     #[test]

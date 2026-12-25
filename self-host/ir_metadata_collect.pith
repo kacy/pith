@@ -120,6 +120,12 @@ fn ir_ensure_meta_cache_valid():
         ir_root_fn_sigs_cache = {}
     ir_meta_cache_arena_n = cur_n
 
+# whether a value is converted where it is stored: wrapped in an optional or a
+# result, or made an interface value. its own node says nothing about that, so
+# a literal here is not the value the target holds.
+fn ir_value_is_converted(val_idx: Int) -> Bool:
+    return c_argument_widens_to_optional(val_idx) or c_argument_widens_to_result(val_idx) or c_interface_coercion(val_idx) >= 0
+
 fn ir_const_global_literal_value(node: Node) -> String:
     if node.value.contains(" mut"):
         return ""
@@ -132,9 +138,7 @@ fn ir_const_global_literal_value(node: Node) -> String:
             return ""
         if not ["Int", "Int8", "Int16", "Int32", "Int64", "UInt", "UInt8", "UInt16", "UInt32", "UInt64", "Bool"].contains(tn.value):
             return ""
-    if c_interface_coercion(parts.val_idx) >= 0:
-        return ""
-    if c_argument_widens_to_optional(parts.val_idx) or c_argument_widens_to_result(parts.val_idx):
+    if ir_value_is_converted(parts.val_idx):
         return ""
     val := get_node(parts.val_idx)
     if val.kind == "int_lit":
@@ -1017,6 +1021,9 @@ fn ir_emit_global_binding(node: Node, is_threadlocal: Bool):
             init_val = if gcn.value == "true": "1" else: "0"
             if global_type.len() == 0:
                 global_type = "bool"
+    # a converted literal is built at startup, so the slot starts empty
+    if ir_value_is_converted(ir_collect_bind_parts(node).val_idx):
+        init_val = "0"
     if global_type.len() == 0 and node.children.len() > 0:
         val_idx := node.children[node.children.len() - 1]
         global_type = ir_checked_type(val_idx)
@@ -1070,11 +1077,14 @@ pub fn ir_emit_global_bindings(root: Node):
 # startup. only the literal kinds ir_emit_global_binding actually inlines (a
 # positive int, a string, a bool) count as inlined here. a float literal and a
 # negative/unary literal are NOT inlined there (the declaration would zero them),
-# so they must run at startup like any other computed initializer.
+# so they must run at startup like any other computed initializer. so must a
+# literal the target converts: `limit: Int? := 5` holds a Some(5), not a 5.
 pub fn ir_global_needs_runtime_init(cn: Node) -> Bool:
     parts := ir_collect_bind_parts(cn)
     if parts.val_idx < 0:
         return false
+    if ir_value_is_converted(parts.val_idx):
+        return true
     vk := get_node(parts.val_idx).kind
     if vk == "int_lit" or vk == "bool_lit" or vk == "true" or vk == "false":
         return false

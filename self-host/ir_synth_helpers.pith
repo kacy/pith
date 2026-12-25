@@ -23,7 +23,7 @@ from ir_match_emit import ir_emit_match_bindings, ir_emit_match_cond
 from ir_type_infer import ir_binary_op_is_comparison, ir_call_returns_pair, ir_extract_param_type, ir_infer_type, ir_int_op, ir_is_pair_builtin, ir_kind_is_owned_optional_payload, ir_legacy_call_result_wraps, ir_lookup_impl_method_name, ir_param_count, ir_plain_compare_operand_ok, ir_substitute_type_name, ir_temp_name, ir_tuple_elem_kind
 from ir_analysis import ir_ident_is_function_value, ir_optional_tuple_payload_kind
 from ir_rc_lifecycle import ir_attach_result_box_dtor, ir_attach_result_box_dtor_for_tid, ir_emit_clear_result_box_dtor, ir_emit_result_box_release, ir_expr_is_borrowed, ir_extraction_retains, ir_let_unwraps_variant, ir_name_is_weak_read, ir_optional_subject_is_owned, ir_rc_local_kind, ir_release_owned_operand, ir_release_owned_optional_operand
-from ir_count_marks import ir_count_mark_kind, ir_emit_count_marks
+from ir_count_marks import ir_count_mark_kind, ir_count_mark_name, ir_emit_count_marks
 
 # build a Some that owns its payload. the payload arrives owned either way: a
 # fresh value carries its own count, and a borrowed one is retained here to pair
@@ -1272,6 +1272,12 @@ pub fn ir_emit_for_map_values_marks(fid: Int, val_name: String, val_type: String
             ir_emit("mark kind " + val_slot + " " + ir_count_mark_kind(val_rc))
         else:
             ir_emit("mark kind " + val_slot + " int")
+
+## say that a map loop's value variable borrows from the map the loop names,
+## the claim ir_for_map_borrows_values makes.
+pub fn ir_emit_for_map_borrow_mark(node: Node, fid: Int, val_name: String, val_type: String):
+    if val_name.len() > 0 and ir_rc_kind(val_type).len() > 0:
+        ir_emit("mark borrow " + ir_loop_var_slot_name(fid, val_name) + " " + ir_count_mark_name(get_node(node.children[0]).value))
 
 fn ir_record_closure_param_return(param_idx: Int):
     node := get_node(param_idx)

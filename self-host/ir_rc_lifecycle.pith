@@ -3161,6 +3161,14 @@ pub fn ir_for_iterable_needs_count(node: Node) -> Bool:
         return true
     return ir_subtree_assigns_name(node.children[1], name)
 
+# whether a loop over a map can read the values without counting them. the
+# loop walks a list made before the first pass, and that list normally holds a
+# count on every value so the body is free to change the map. it needs none when
+# the map is a local the body never assigns, which keeps the map, and the body
+# can drop nothing a container holds, which keeps the values in it.
+pub fn ir_for_map_borrows_values(node: Node) -> Bool:
+    return not ir_for_iterable_needs_count(node) and ir_subtree_keeps_storage(node.children[1], -1, -1)
+
 # release the count a loop variable's slot holds; a null slot (before the
 # first iteration, or after the step label cleared it) releases as a no-op.
 pub fn ir_emit_for_value_release(value_slot: String, kind: String):

@@ -41,3 +41,6 @@ pub(crate) const LOOPVAR_PREFIX: &str = "__loopvar_";
 
 /// Prefix of `for`-loop index counter slots emitted by `self-host/ir_lower.pith`.
 pub(crate) const FOR_IDX_PREFIX: &str = "__for_idx_";
+
+/// Prefix of the slots that hold what a `for` loop walks, emitted by `self-host/ir_lower.pith`.
+pub(crate) const FOR_ITER_PREFIX: &str = "__for_iter_";

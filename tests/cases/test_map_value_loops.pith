@@ -1,0 +1,159 @@
+# loops over a map's values. a body that can't drop anything reads the values
+# without counting them; every other body walks a list that holds its own
+# counts, so it is free to change the map it is looping over.
+
+struct Item:
+    name: String
+    size: Int
+
+struct Shelf:
+    mut items: Map[Int, Item]
+
+struct Noisy:
+    name: String
+
+mut dropped: Int := 0
+
+impl Drop for Noisy:
+    fn drop():
+        dropped = dropped + self.name.len()
+
+fn label(i: Int) -> String:
+    return "item-" + i.to_string()
+
+fn stock(n: Int) -> Map[Int, Item]:
+    mut m: Map[Int, Item] := {}
+    for i in 0..n:
+        m.insert(i, Item(label(i), i * 10))
+    return m
+
+# reads only, so the values are borrowed
+
+fn total(m: Map[Int, Item]) -> Int:
+    mut sum := 0
+    for _, item in m:
+        sum = sum + item.size + item.name.len()
+    return sum
+
+fn key_total(m: Map[String, Item]) -> Int:
+    mut sum := 0
+    for key, item in m:
+        sum = sum + key.len() * item.size
+    return sum
+
+# values that leave the loop, and outlive the map
+
+fn keep_all(n: Int) -> List[Item]:
+    mut m := stock(n)
+    mut kept: List[Item] := []
+    for _, item in m:
+        kept.push(item)
+    m.clear()
+    return kept
+
+fn find(m: Map[Int, Item], size: Int) -> Item?:
+    for _, item in m:
+        if item.size == size:
+            return item
+    return none
+
+fn last_name(m: Map[Int, String]) -> String:
+    mut longest := ""
+    for _, name in m:
+        if name.len() > longest.len():
+            longest = name
+    return longest
+
+# bodies that change the map while they walk its values
+
+fn clear_inside() -> Int:
+    mut m := stock(5)
+    mut sum := 0
+    for _, item in m:
+        m.clear()
+        sum = sum + item.size + item.name.len()
+    return sum + m.len()
+
+fn replace_inside() -> Int:
+    mut m := stock(5)
+    mut sum := 0
+    for _, item in m:
+        m = {}
+        sum = sum + item.size + item.name.len()
+    return sum + m.len()
+
+fn overwrite_inside() -> Int:
+    mut m := stock(5)
+    mut sum := 0
+    for key, item in m:
+        m.insert(key, Item("new", 1))
+        m.remove(4 - key)
+        sum = sum + item.size + item.name.len()
+    return sum
+
+fn wipe(shelf: Shelf):
+    shelf.items.clear()
+
+fn wipe_through_a_call() -> Int:
+    shelf := Shelf(stock(5))
+    items := shelf.items
+    mut sum := 0
+    for _, item in items:
+        wipe(shelf)
+        sum = sum + item.size + item.name.len()
+    return sum
+
+fn drop_inside() -> Int:
+    mut m: Map[Int, Noisy] := {}
+    for i in 0..4:
+        m.insert(i, Noisy(label(i)))
+    mut sum := 0
+    for _, noisy in m:
+        m.clear()
+        sum = sum + noisy.name.len()
+    return sum
+
+fn nested(m: Map[Int, Map[Int, Item]]) -> Int:
+    mut sum := 0
+    for _, inner in m:
+        for _, item in inner:
+            if item.size == 20:
+                continue
+            if item.size > 30:
+                break
+            sum = sum + 1
+    return sum
+
+fn main() -> Int:
+    empty: Map[Int, Item] := {}
+    print("read {total(stock(5))} {total(empty)}")
+    mut named: Map[String, Item] := {}
+    named.insert("ab", Item("x", 3))
+    named.insert("cde", Item("y", 5))
+    print("keyed {key_total(named)}")
+
+    kept := keep_all(100)
+    mut sum := 0
+    for item in kept:
+        sum = sum + item.size + item.name.len()
+    print("kept {kept.len()} {sum}")
+    if let found = find(stock(9), 70):
+        print("found {found.name}")
+    if find(stock(9), 71) == none:
+        print("missing")
+    mut names: Map[Int, String] := {}
+    names.insert(1, label(1))
+    names.insert(2, label(22222))
+    print("longest {last_name(names)}")
+
+    print("cleared {clear_inside()}")
+    print("replaced {replace_inside()}")
+    print("overwritten {overwrite_inside()}")
+    print("behind a call {wipe_through_a_call()}")
+    print("with a drop {drop_inside()} {dropped}")
+
+    mut grid: Map[Int, Map[Int, Item]] := {}
+    grid.insert(1, stock(3))
+    grid.insert(2, stock(2))
+    print("nested {nested(grid)}")
+    return 0

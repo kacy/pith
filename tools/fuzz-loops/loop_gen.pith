@@ -58,7 +58,7 @@ fn gen_value(scope: Scope, depth: Int) -> String:
     if form < 32:
         return gen_constant()
     if form < 48:
-        return "xs[{gen_index(scope)}]"
+        return "{pick("xs|xs|zs")}[{gen_index(scope)}]"
     if form < 53:
         return "data[{gen_index(scope)}]"
     if form < 57:
@@ -132,8 +132,10 @@ fn gen_statement(scope: Scope, indent: String) -> String:
         return "{indent}words[{gen_index(scope)}] = {pick("\"lit\"|\"v{{t % 10}}\"|words[0]")}\n"
     if form < 63:
         return "{indent}rows[{gen_index(scope)}] = {pick("[t % 9, 2, 3]|rows[0]|state.xs")}\n"
-    if form < 65:
+    if form < 64:
         return "{indent}state.xs = [1, 2, 3, t % 10]\n"
+    if form < 65:
+        return "{indent}zs = {pick("xs|ys|[4, t % 10, 6]|state.xs")}\n"
     if form < 67:
         row := new_name("row")
         return "{indent}{row} := rows[{gen_index(scope)}]\n{indent}{row}[0] = t % 100\n"
@@ -147,12 +149,29 @@ fn gen_statement(scope: Scope, indent: String) -> String:
         return gen_loop(scope.counters, scope.depth, indent)
     return "{indent}{target} = {gen_value(scope, 2)}\n"
 
+## a loop that may swap the list it reads for a shorter one part of the way.
+fn gen_swap_loop(indent: String) -> String:
+    counter := new_name("i")
+    inside := indent + INDENT
+    read := "{inside}t = t + zs[{counter}]\n"
+    swap := "{inside}if {pick("{counter} == {rand.int(0, 40)}|t > {rand.int(0, 200)}|{counter} == n - 2")}:\n{inside}{INDENT}zs = {pick("xs|[4, 5, 6]|state.xs")}\n"
+    both := if rand.chance(50): read + swap else: swap + read
+    return "{indent}for {counter} in 0..{pick("n|xs.len()|zs.len()")}:\n{both}"
+
+## a loop where each pass builds on what the one before it stored, sometimes
+## through another name for the same list (`zs` starts out as `ys`).
+fn gen_running_loop(indent: String) -> String:
+    counter := new_name("i")
+    stored := "{pick("ys|ys|xs")}[{counter}]"
+    earlier := "{pick("ys|zs|zs|xs")}[{counter} - 1]"
+    return "{indent}for {counter} in 1..{pick("n|xs.len()|n - 1")}:\n{indent}{INDENT}{stored} = {earlier} * {rand.int(1, 4)} + {pick("1|{counter}|a|xs[{counter}]")}\n"
+
 ## a loop that only moves list elements, the kind that can run as vector code
 ## once its values are known to be small.
 fn gen_element_loop(indent: String) -> String:
     counter := new_name("i")
     index := pick("{counter}|{counter}|{counter}|{counter} + 1|{counter} - 1")
-    value := "{pick("xs|xs|ys")}[{index}]"
+    value := "{pick("xs|xs|ys|zs")}[{index}]"
     result := pick("{value} * 3|{value} + {counter}|{value} * {counter} - 1|{value} * 1048577 + a|{value} * {value}|min({value}, 100) + n|{value} + ys[{counter}]")
     statement := pick("ys[{counter}] = {result}|ys[{counter}] = {result}|xs[{counter}] = {result}|t = t + {result}|u = max(u, {result})")
     return "{indent}for {counter} in {pick("0|0|1|a")}..{pick("n|xs.len()|xs.len() - 1|n - 1")}:\n{indent}{INDENT}{statement}\n"
@@ -160,8 +179,13 @@ fn gen_element_loop(indent: String) -> String:
 ## a loop, in one of the shapes the front end lowers in its own way. bounds stay
 ## small, or close to where the counter starts, so that each loop ends.
 pub fn gen_loop(outer: List[String], depth: Int, indent: String) -> String:
-    if rand.chance(20):
+    form := rand.int(0, 99)
+    if form < 20:
         return gen_element_loop(indent)
+    if form < 28:
+        return gen_swap_loop(indent)
+    if form < 36:
+        return gen_running_loop(indent)
     counter := new_name("i")
     mut counters := outer.copy()
     counters.push(counter)
@@ -218,7 +242,7 @@ pub fn gen_program(prologue: String, functions: Int) -> String:
         mut body := ""
         for _i in 0..rand.int(1, 2):
             body = body + gen_loop([], 0, INDENT)
-        source = source + "\nfn {name}({PARAMETERS}) -> Int:\n    mut t := {pick("0|0|1|a")}\n    mut u := {pick("0|1|m")}\n    mut v := 0\n{body}    return bit_xor(t, bit_xor(u, v))\n"
+        source = source + "\nfn {name}({PARAMETERS}) -> Int:\n    mut t := {pick("0|0|1|a")}\n    mut u := {pick("0|1|m")}\n    mut v := 0\n    mut zs := ys\n{body}    return bit_xor(t, bit_xor(u, v))\n"
         for call in CALLS:
             calls = calls + "    attempt(\"{name}\", {call}, {name})\n"
     return "{source}\nfn main():\n{calls}"

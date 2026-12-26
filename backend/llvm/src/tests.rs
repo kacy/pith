@@ -412,6 +412,25 @@ fn every_call_says_which_line_it_is_on() {
 }
 
 #[test]
+fn a_call_that_became_its_runtime_call_keeps_both_lines() {
+    let item = "func item 2 int\nparam xs word\nparam i word\nloc 4\nload 1 xs\nload 2 i\ncall 3 pith_list_get_value_strict int 2 1 2\nret 3\nendfunc\n";
+    let ir = item.to_string() + &program("loc 8\nload 10 xs\niconst 11 1\ncall 12 item int 2 10 11\nstore t 12\ncall 13 pith_list_len int 1 10\n");
+    let module = emit_with(&ir, 1, OPTIONS).expect("emit");
+    let text = &module.shards[0].text;
+    let f = definition(text, "f");
+    let place = |code: &str| {
+        let call = f.lines().find(|l| l.contains(code)).expect(code);
+        let number = call.rsplit_once("!dbg ").expect("place").1;
+        let at = text.lines().find_map(|l| l.strip_prefix(&format!("{number} = !DILocation(")));
+        (number.to_string(), at.expect(number).to_string())
+    };
+    let (caller, own) = place("@pith.list_len");
+    assert!(own.starts_with("line: 8, ") && !own.contains("inlinedAt"), "{own}");
+    let (_, read) = place("@pith.list_get_strict");
+    assert!(read.starts_with("line: 4, ") && read.ends_with(&format!("inlinedAt: {caller})")), "{read}");
+}
+
+#[test]
 fn trace_tables_take_the_place_of_debug_info() {
     let mut sources = Sources::default();
     sources.files.push("app.pith".into());

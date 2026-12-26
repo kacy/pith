@@ -109,9 +109,7 @@ struct Ctx<'a> {
     leaves: HashSet<&'a str>,
     /// functions that can't change some headers, and the mark that says which
     keepers: HashMap<&'a str, &'static str>,
-    /// functions that only pass their arguments to a runtime call: its name and
-    /// the kind of its result
-    forwards: HashMap<&'a str, (&'a str, &'a str)>,
+    forwards: HashMap<&'a str, Forward<'a>>,
     sources: RefCell<Sources>,
 }
 
@@ -364,7 +362,7 @@ fn emit_with(ir_text: &str, shards: usize, options: CompileOptions) -> Result<Ll
     let global_names: HashSet<&str> = ctx.globals.keys().map(String::as_str).collect();
     let closures = build_closure_opt_ctx(&functions, &func_names, &global_names, &ctx.structs);
 
-    ctx.forwards = order.iter().filter_map(|f| Some((f.name, forward(f, &ctx)?))).collect();
+    ctx.forwards = order.iter().enumerate().filter_map(|(i, f)| Some((f.name, forward(f, i, &ctx)?))).collect();
 
     // a leaf may call an earlier-found leaf, so look until nothing is added
     loop {
@@ -580,18 +578,32 @@ fn locals<'f>(f: &'f IrFunction<'_>) -> HashSet<&'f str> {
     f.params.iter().map(String::as_str).chain(stored).collect()
 }
 
-/// The runtime call a function stands for, and the kind of its result, when it
-/// does nothing but pass its arguments on.
-fn forward<'a>(f: &IrFunction<'a>, ctx: &Ctx<'_>) -> Option<(&'a str, &'a str)> {
-    let code: Vec<Vec<&str>> =
-        f.body.iter().map(|l| l.split_whitespace().collect::<Vec<_>>()).filter(|t| !matches!(t.first(), None | Some(&("loc" | "param")))).collect();
+/// A function that only passes its arguments to a runtime call, so that a call
+/// to it can be that runtime call.
+#[derive(Clone, Copy)]
+struct Forward<'a> {
+    name: &'a str,
+    /// the kind of the result
+    kind: &'a str,
+    /// the function's number and the line of its call, for stack traces
+    number: usize,
+    line: u32,
+}
+
+/// What a function forwards to, when that is all it does.
+fn forward<'a>(f: &IrFunction<'a>, number: usize, ctx: &Ctx<'_>) -> Option<Forward<'a>> {
+    let all: Vec<Vec<&str>> = f.body.iter().map(|l| l.split_whitespace().collect()).collect();
+    let locs = all.iter().take_while(|t| t.first() != Some(&"call")).filter(|t| t.first() == Some(&"loc"));
+    let line = locs.last().and_then(|t| t.get(1)?.parse().ok()).unwrap_or(0);
+    let code: Vec<&Vec<&str>> = all.iter().filter(|t| !matches!(t.first(), None | Some(&("loc" | "param")))).collect();
     let n = f.params.len();
     let (loads, rest) = code.split_at_checked(n)?;
     let [call, ret, ..] = rest else { return None };
     let passes = loads.iter().zip(&f.params).all(|(t, p)| t[0] == "load" && t[2] == p);
     let is_call = call[0] == "call" && call[4].parse() == Ok(n) && call[5..].iter().eq(loads.iter().map(|t| &t[1]));
     let known = !ctx.funcs.contains_key(call.get(2)?) && !ctx.globals.contains_key(call[2]) && runtime_decl(call[2]).is_some();
-    (passes && is_call && known && ret[0] == "ret" && ret[1] == call[1] && !f.params.iter().any(|p| p == call[2])).then(|| (call[2], call[3]))
+    let forwards = passes && is_call && known && ret[0] == "ret" && ret[1] == call[1] && !f.params.iter().any(|p| p == call[2]);
+    forwards.then(|| Forward { name: call[2], kind: call[3], number, line })
 }
 
 /// Whether a function runs a few instructions and returns: no jump back, and no
@@ -695,6 +707,8 @@ struct Func<'a> {
     /// source line being lowered
     number: usize,
     place: usize,
+    /// the calls, by index, that became the runtime call they forward to
+    forwarded: HashMap<usize, Forward<'a>>,
     regs: HashMap<usize, String>,
     /// the float form of registers that have one
     floats: HashMap<usize, String>,
@@ -1351,7 +1365,8 @@ impl<'a> Func<'a> {
         let line = unpack_loc(sources.functions[number].defined).1;
         Func {
             ctx, f, number,
-            place: sources.place(number, line),
+            place: sources.place(number, line, 0),
+            forwarded: HashMap::new(),
             regs: HashMap::new(),
             floats: HashMap::new(),
             float_vars: HashSet::new(),
@@ -1448,9 +1463,10 @@ impl<'a> Func<'a> {
         }
         let mut toks: Vec<Vec<&str>> = body.iter().map(|l| l.split_whitespace().collect()).collect();
         let locals = locals(self.f);
-        for t in toks.iter_mut().filter(|t| t.first() == Some(&"call") && !locals.contains(t[2])) {
-            if let Some((name, kind)) = self.ctx.forwards.get(t[2]).filter(|(name, _)| !locals.contains(name)) {
-                (t[2], t[3]) = (name, kind);
+        for (i, t) in toks.iter_mut().enumerate().filter(|(_, t)| t.first() == Some(&"call") && !locals.contains(t[2])) {
+            if let Some(to) = self.ctx.forwards.get(t[2]).filter(|to| !locals.contains(to.name)) {
+                (t[2], t[3]) = (to.name, to.kind);
+                self.forwarded.insert(i, *to);
             }
         }
         for t in &toks {
@@ -1548,7 +1564,7 @@ impl<'a> Func<'a> {
         for i in range {
             let t = &toks[i];
             if let ["loc", line, ..] = t[..] {
-                self.place = self.ctx.sources.borrow_mut().place(self.number, line.parse().unwrap_or(0));
+                self.place = self.ctx.sources.borrow_mut().place(self.number, line.parse().unwrap_or(0), 0);
                 continue;
             }
             if t.is_empty() || t[0].starts_with([';', '#']) || t[0] == "loc" {
@@ -1582,7 +1598,12 @@ impl<'a> Func<'a> {
                 self.terminated = true;
                 continue;
             }
+            let place = self.place;
+            if let Some(to) = self.forwarded.get(&i) {
+                self.place = self.ctx.sources.borrow_mut().place(to.number, to.line, place);
+            }
             self.inst(t, body[i])?;
+            self.place = place;
         }
         Ok(())
     }

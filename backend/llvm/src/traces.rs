@@ -35,9 +35,10 @@ pub(crate) struct Function {
 pub struct Sources {
     pub(crate) files: Vec<String>,
     pub(crate) functions: Vec<Function>,
-    /// the function and line of each location, by metadata number
-    places: Vec<(usize, u32)>,
-    numbers: HashMap<(usize, u32), usize>,
+    /// the function and line of each location, and the metadata number of the
+    /// one it was inlined at or 0. they are numbered in this order.
+    places: Vec<(usize, u32, usize)>,
+    numbers: HashMap<(usize, u32, usize), usize>,
 }
 
 /// The descriptor of module `at`.
@@ -46,11 +47,12 @@ pub(crate) fn descriptor(at: usize) -> String {
 }
 
 impl Sources {
-    /// The metadata number of a line in a function.
-    pub(crate) fn place(&mut self, function: usize, line: u32) -> usize {
+    /// The metadata number of a line in a function, which was inlined at the
+    /// place numbered `caller` unless that is 0.
+    pub(crate) fn place(&mut self, function: usize, line: u32, caller: usize) -> usize {
         let next = SCOPES + self.functions.len() + self.places.len();
-        *self.numbers.entry((function, line)).or_insert_with(|| {
-            self.places.push((function, line));
+        *self.numbers.entry((function, line, caller)).or_insert_with_key(|key| {
+            self.places.push(*key);
             next
         })
     }
@@ -71,9 +73,18 @@ impl Sources {
              !{2} = !DISubroutineType(types: !{{}})\n",
             UNIT + 1, UNIT + 2, UNIT + 3
         );
-        let mut here = vec![false; self.functions.len()];
-        for &f in functions {
-            here[f] = true;
+        let first = SCOPES + self.functions.len();
+        let mut mine = vec![false; self.functions.len()];
+        functions.iter().for_each(|f| mine[*f] = true);
+        // whether each place is in one of these functions, or inlined there
+        let mut here: Vec<bool> = Vec::with_capacity(self.places.len());
+        let mut scopes = mine.clone();
+        for &(f, _, caller) in &self.places {
+            let is_here = if caller == 0 { mine[f] } else { here[caller - first] };
+            here.push(is_here);
+            scopes[f] |= is_here;
+        }
+        for f in (0..scopes.len()).filter(|f| scopes[*f]) {
             let line = unpack_loc(self.functions[f].defined).1;
             let _ = writeln!(
                 text,
@@ -81,8 +92,9 @@ impl Sources {
                 self.scope(f), UNIT + 3
             );
         }
-        for (i, &(f, line)) in self.places.iter().enumerate().filter(|(_, (f, _))| here[*f]) {
-            let _ = writeln!(text, "!{} = !DILocation(line: {line}, scope: !{})", SCOPES + self.functions.len() + i, self.scope(f));
+        for (i, &(f, line, caller)) in self.places.iter().enumerate().filter(|(i, _)| here[*i]) {
+            let at = if caller == 0 { String::new() } else { format!(", inlinedAt: !{caller}") };
+            let _ = writeln!(text, "!{} = !DILocation(line: {line}, scope: !{}{at})", first + i, self.scope(f));
         }
         text
     }

@@ -61,9 +61,8 @@ export PITH_THREAD_SCOPE='^runtime/src/'
 export PITH_THREAD_PATTERN='thread::(spawn|scope|Builder)|pthread_create'
 
 roots=(
+  backend/*/src
   cli/src
-  backend/cranelift/src
-  backend/shared/src
   runtime/src
 )
 extra_files=(

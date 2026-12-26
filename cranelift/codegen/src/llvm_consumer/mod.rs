@@ -323,7 +323,7 @@ pub fn emit(ir_text: &str, preempt: bool, shards: usize) -> Result<LlvmModule, C
             }
         }
         text.push_str(&bodies);
-        text.push_str("attributes #0 = { nounwind \"frame-pointer\"=\"all\" \"probe-stack\"=\"inline-asm\" }\n");
+        text.push_str("attributes #0 = { nounwind null_pointer_is_valid \"frame-pointer\"=\"all\" \"probe-stack\"=\"inline-asm\" }\n");
         out.push(text);
         start = end;
     }

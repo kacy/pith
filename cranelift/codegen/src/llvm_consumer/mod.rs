@@ -162,6 +162,8 @@ fn prelude() -> String {
         ("BUF_CAP", BYTE_BUFFER_DATA_CAP_OFFSET as i64),
         ("BUF_PTR", BYTE_BUFFER_DATA_PTR_OFFSET as i64),
         ("CSTRING_STATIC_MAGIC", CSTRING_STATIC_MAGIC as i64),
+        ("CSTRING_MAGIC", CSTRING_MAGIC as i64),
+        ("STRING_HOOKS", SWITCH_CSTRING_HOOKS as i64),
         ("LOCAL_COUNTS", SWITCH_LOCAL_COUNTS as i64),
         ("RETAIN_MASK", SWITCH_STRUCT_RETAIN_FAST_MASK as i64),
         ("RELEASE_MASK", SWITCH_STRUCT_RELEASE_FAST_MASK as i64),
@@ -2356,6 +2358,7 @@ impl<'a> Func<'a> {
                 Some((format!("call i64 @pith.str_byte({}, ptr @{slow})", words(args)), true))
             }
             ("pith_struct_retain", 1) => void("struct_retain"),
+            ("pith_cstring_retain", 1) => void("str_retain"),
             ("pith_struct_release", 1) => void("struct_release"),
             ("pith_struct_set_dtor", 2) => vouched("void", "struct_set_dtor"),
             ("pith_struct_weak_load_field", 2) => value("weak_load"),

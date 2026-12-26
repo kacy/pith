@@ -77,6 +77,9 @@
 //! - `PITH_RUNTIME_SWITCHES: AtomicU8` (`switches`): settled once before `main`;
 //!   read by generated inline struct retain/release fast paths to verify
 //!   `LOCAL_COUNTS` is enabled and no diagnostic/GC hook is active.
+//! - `PITH_ALONE: AtomicBool` (`threads`): true until the runtime starts a second
+//!   thread, and never again after that; read by generated string retains and
+//!   releases, which update the count in place while it holds.
 //! - `pith_runtime_start` (`stack_guard`): emitted at the start of `main` to
 //!   arm stack-overflow guards and signal handlers.
 //! - `ResultPair` (`ffi_util`): `#[repr(C)] { is_ok: i64, payload: i64 }`
@@ -134,7 +137,8 @@ pub use crate::runtime_core::{
     STRUCT_STRONG_OFFSET, STRUCT_WEAK_OFFSET,
 };
 pub use crate::switches::{
-    LOCAL_COUNTS as SWITCH_LOCAL_COUNTS, STRUCT_RELEASE_FAST_MASK as SWITCH_STRUCT_RELEASE_FAST_MASK,
+    CSTRING_HOOKS as SWITCH_CSTRING_HOOKS, LOCAL_COUNTS as SWITCH_LOCAL_COUNTS,
+    STRUCT_RELEASE_FAST_MASK as SWITCH_STRUCT_RELEASE_FAST_MASK,
     STRUCT_RETAIN_FAST_MASK as SWITCH_STRUCT_RETAIN_FAST_MASK,
 };
 

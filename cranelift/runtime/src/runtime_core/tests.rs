@@ -786,7 +786,12 @@ fn cstring_and_list_buf_pools_recycle_and_scrub_magic() {
             assert_eq!(pith_list_len(l), 2);
             pith_list_release_handle(l.ptr as i64);
         }
-        pith_cstring_release(s2);
+        // the release generated code finishes itself frees the same way.
+        pith_cstring_release_last(s2);
+        assert_eq!((base1 as *const u32).read(), 0);
+        let s3 = pith_copy_bytes_to_cstring(b"value-13579");
+        assert_eq!((s3, heap_refcount(s3)), (s1, 1));
+        pith_cstring_release(s3);
     }
 }
 

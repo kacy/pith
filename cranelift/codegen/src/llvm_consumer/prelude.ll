@@ -3,6 +3,7 @@
 
 @PITH_PREEMPT_REQUESTED = external hidden global i32, align 4
 @PITH_RUNTIME_SWITCHES = external hidden global i8, align 1
+@PITH_ALONE = external hidden global i8, align 1
 
 declare i64 @llvm.ctlz.i64(i64, i1 immarg)
 declare i64 @llvm.cttz.i64(i64, i1 immarg)
@@ -28,6 +29,7 @@ declare {i64, i1} @llvm.umul.with.overflow.i64(i64, i64)
 ; hands out memory that nothing else can reach, as malloc does. the fields are
 ; not set, so only code that stores all of them next may call it.
 declare nonnull align 8 noalias ptr @pith_struct_alloc_unset(i64) nounwind memory(inaccessiblemem: readwrite)
+declare void @pith_cstring_release_last(i64) nounwind
 
 ; the call sits behind a convention that saves every register, so a loop keeps
 ; its values in registers across a safepoint it almost never takes.
@@ -745,14 +747,75 @@ r:
 d:
   ret void
 }
-; a string release frees one string and nothing it could reach.
-define internal void @pith.str_release(i64 %h) alwaysinline nounwind {
-  %k = call i1 @llvm.is.constant.i64(i64 %h)
-  %n = icmp eq i64 %h, 0
-  %z = and i1 %k, %n
-  br i1 %z, label %d, label %r, !prof !0
-r:
-  call void @pith_cstring_release(i64 %h), !tbaa !27
+; whether a string's count may be updated in place: no switch wants to see the
+; update, and no second thread was ever started.
+define internal i1 @pith.str_plain() alwaysinline nounwind {
+  %sw = load i8, ptr @PITH_RUNTIME_SWITCHES, align 1, !tbaa !7, !invariant.load !10
+  %sm = and i8 %sw, {STRING_HOOKS}
+  %quiet = icmp eq i8 %sm, 0
+  %al = load atomic i8, ptr @PITH_ALONE monotonic, align 1, !tbaa !7
+  %alone = icmp ne i8 %al, 0
+  %r = and i1 %quiet, %alone
+  ret i1 %r
+}
+; whether an addressable string is on the heap. a literal has no count.
+define internal i1 @pith.str_counted(i64 %s) alwaysinline nounwind {
+  %p = inttoptr i64 %s to ptr
+  %mp = getelementptr i8, ptr %p, i64 -16
+  %m = load i32, ptr %mp, align 4, !tbaa !26
+  %mok = icmp eq i32 %m, {CSTRING_MAGIC}
+  ret i1 %mok
+}
+define internal void @pith.str_retain(i64 %s) alwaysinline nounwind {
+  %ok = call i1 @pith.addressable(i64 %s, i64 8)
+  br i1 %ok, label %a, label %d, !prof !9
+a:
+  %pl = call i1 @pith.str_plain()
+  br i1 %pl, label %h, label %sl
+h:
+  %c = call i1 @pith.str_counted(i64 %s)
+  br i1 %c, label %w, label %d
+w:
+  %p = inttoptr i64 %s to ptr
+  %cp = getelementptr i8, ptr %p, i64 -12
+  %n = load i32, ptr %cp, align 4, !tbaa !5
+  %n1 = add i32 %n, 1
+  store i32 %n1, ptr %cp, align 4, !tbaa !5
+  ret void
+sl:
+  call void @pith_cstring_retain(i64 %s), !tbaa !21
+  ret void
+d:
+  ret void
+}
+; the runtime frees a string whose last count goes away. that frees nothing the
+; string could reach.
+define internal void @pith.str_release(i64 %s) alwaysinline nounwind {
+  %ok = call i1 @pith.addressable(i64 %s, i64 8)
+  br i1 %ok, label %a, label %d, !prof !9
+a:
+  %pl = call i1 @pith.str_plain()
+  br i1 %pl, label %h, label %sl
+h:
+  %c = call i1 @pith.str_counted(i64 %s)
+  br i1 %c, label %w, label %d
+w:
+  %p = inttoptr i64 %s to ptr
+  %cp = getelementptr i8, ptr %p, i64 -12
+  %n = load i32, ptr %cp, align 4, !tbaa !5
+  switch i32 %n, label %u [
+    i32 1, label %last
+    i32 0, label %sl
+  ]
+u:
+  %n1 = sub i32 %n, 1
+  store i32 %n1, ptr %cp, align 4, !tbaa !5
+  ret void
+last:
+  call void @pith_cstring_release_last(i64 %s), !tbaa !27
+  ret void
+sl:
+  call void @pith_cstring_release(i64 %s), !tbaa !27
   ret void
 d:
   ret void

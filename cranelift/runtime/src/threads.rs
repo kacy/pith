@@ -18,18 +18,20 @@ use std::thread::JoinHandle;
 /// back to true: most of the runtime's threads live as long as the process, and
 /// nothing keeps track of the ones that end. The unit tests run on threads that
 /// [`start`] knows nothing about, so there it is false from the beginning.
-static ALONE: AtomicBool = AtomicBool::new(!cfg!(test));
+/// Exported for the string counts generated code updates in place.
+#[no_mangle]
+pub static PITH_ALONE: AtomicBool = AtomicBool::new(!cfg!(test));
 
 /// Whether counts can be updated without a locked instruction. The answer can
 /// only change under a caller that starts a thread itself.
 #[inline(always)]
 pub(crate) fn alone() -> bool {
-    ALONE.load(Ordering::Relaxed)
+    PITH_ALONE.load(Ordering::Relaxed)
 }
 
 /// Use locked counts from here on, whether or not a thread is ever started.
 pub(crate) fn assume_company() {
-    ALONE.store(false, Ordering::Relaxed);
+    PITH_ALONE.store(false, Ordering::Relaxed);
 }
 
 /// Start a thread. Clearing the flag first is enough for both sides: whatever

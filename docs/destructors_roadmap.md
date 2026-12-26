@@ -172,7 +172,7 @@ bitfield, size, and a **destructor function pointer** at offset 24. The pointer
 is written at construction by `pith_struct_set_dtor`, and exactly two places in
 the runtime call it: `pith_struct_release`, on the transition to zero strong
 references, and `cycle_struct_run_dtor`, in the cycle collector's teardown pass.
-Both live in `cranelift/runtime/src/runtime_core/struct_rc.rs`.
+Both live in `runtime/src/runtime_core/struct_rc.rs`.
 
 The emitter generates the bodies those pointers name: `__dtor_<Struct>`,
 `__dtor_<Enum>` as a tag switch, `__opt_dtor_<kind>` for an optional that owns

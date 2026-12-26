@@ -1870,7 +1870,7 @@ What this benchmark isolates (and what `#1571` and `#1583` improved):
   `1:256` (`155.2` and `225.6 us`), and uses `21-30%` less RSS than Go.
 - **Pipelined throughput (`pipeline = 16`)**: After `#1571` replaced
   green-mutex wake-all with FIFO wake-one + bounded multi-worker TTAS spin +
-  cache-line isolation (`cranelift/runtime/src/concurrency/mutex.rs`) and fused
+  cache-line isolation (`runtime/src/concurrency/mutex.rs`) and fused
   zero-copy `Bytes`-slice map probes and `ByteBuffer` TCP flushes, and `#1583`
   ensured all configured green workers start on `netpoll` reactor activation,
   Pith measures `11.52M ops/s` at `16:32` (`0.74x` Go, `0.78x` Rust, while

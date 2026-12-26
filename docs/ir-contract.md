@@ -350,7 +350,7 @@ destructors and enum equality, carry none.
 A user function borrows every parameter: the caller keeps its count. A
 parameter with an `owns` mark is one the function's prologue retains, and
 its exit cleanup gives that count back. Runtime functions differ case by
-case, and `cranelift/runtime-abi/runtime_ownership.txt` says how; `build.rs`
+case, and `runtime/abi/runtime_ownership.txt` says how; `build.rs`
 refuses a runtime function without a row there.
 
 `PITH_CHECK_COUNTS=1 pith build file.pith` also runs the count checker
@@ -601,12 +601,12 @@ support explicit `salloc REG StructName NFIELDS f0 ...` and the legacy
 `call REG StructName NFIELDS f0 ...` construction forms.
 
 **Runtime functions.** The set of runtime functions and their machine signatures
-lives in `cranelift/runtime-abi/runtime_functions.txt`, one
+lives in `runtime/abi/runtime_functions.txt`, one
 `key | symbol | params | returns` row each. `returns` is empty (void), one
 type, or `I64,I64` for a builtin that returns the result pair above; `build.rs`
 rejects any other multi-value return and emits a sorted table in
 `cranelift/codegen/src/runtime_imports.rs` (checked 1:1 against `pith-runtime`
-exports by `cranelift/runtime/src/abi.rs` tests). `cranelift/runtime-abi/runtime_ownership.txt`
+exports by `runtime/src/abi.rs` tests). `runtime/abi/runtime_ownership.txt`
 documents RC ownership for every runtime function and is checked 1:1 by
 `build.rs` and `abi.rs`.
 
@@ -709,7 +709,7 @@ be. They are the targets for tightening, not settled behavior:
 | Consuming & lowering the IR | `cranelift/codegen/src/ir_consumer/` |
 | Static RC count verification | `cranelift/codegen/src/count_check/` |
 | Shared `__*` IR symbol conventions | `cranelift/codegen/src/ir_symbols.rs` |
-| Runtime struct/tag ABI layouts | `cranelift/runtime/src/abi.rs` & `cranelift/runtime/src/child_kind.rs` |
-| Runtime function signatures | `cranelift/runtime-abi/runtime_functions.txt` → `build.rs` |
-| What runtime functions do with counts | `cranelift/runtime-abi/runtime_ownership.txt` → `build.rs` |
+| Runtime struct/tag ABI layouts | `runtime/src/abi.rs` & `runtime/src/child_kind.rs` |
+| Runtime function signatures | `runtime/abi/runtime_functions.txt` → `build.rs` |
+| What runtime functions do with counts | `runtime/abi/runtime_ownership.txt` → `build.rs` |
 | This contract | This file |

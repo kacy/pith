@@ -326,7 +326,7 @@ impl IntRange {
 }
 
 /// Runtime calls whose result is a length or a count, never below zero.
-/// Every entry must be a real key in `cranelift/runtime-abi/runtime_functions.txt`.
+/// Every entry must be a real key in `runtime/abi/runtime_functions.txt`.
 pub(crate) const LENGTH_CALLS: &[&str] = &[
     "pith_cstring_len",
     "string_len",

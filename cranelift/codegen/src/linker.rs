@@ -248,23 +248,13 @@ fn rebuild_runtime_if_stale(runtime_lib: &str) -> Result<(), CompileError> {
         return Ok(());
     };
 
-    // `workspace_root` is the cargo workspace holding this binary (the exe is
-    // at <workspace>/target/release/pith), so the runtime sources sit at
-    // <workspace>/runtime/src. joining "cranelift/runtime/src" looked right
-    // but resolved one level too deep, so the directory never existed and
-    // this guard returned early on every build, leaving the staleness check
-    // that is supposed to protect against linking old runtime code doing
-    // nothing at all. the second candidate keeps a repo-root layout working.
-    let runtime_root = [
-        workspace_root.join("runtime"),
-        workspace_root.join("cranelift/runtime"),
-    ]
-    .into_iter()
-    .find(|p| p.join("src").exists());
-    let Some(runtime_root) = runtime_root else {
+    // an install has no runtime sources to compare with. the ABI table marks
+    // a checkout, since another project can have a `runtime` directory.
+    let runtime_root = workspace_root.join("runtime");
+    let abi_table = runtime_root.join("abi/runtime_functions.txt");
+    if !abi_table.exists() {
         return Ok(());
-    };
-    let runtime_src = runtime_root.join("src");
+    }
 
     // Check if runtime lib is older than any source, build script, manifest,
     // or the shared runtime ABI table.
@@ -276,8 +266,7 @@ fn rebuild_runtime_if_stale(runtime_lib: &str) -> Result<(), CompileError> {
         let extra_newer = [
             runtime_root.join("build.rs"),
             runtime_root.join("Cargo.toml"),
-            workspace_root.join("runtime-abi/runtime_functions.txt"),
-            workspace_root.join("cranelift/runtime-abi/runtime_functions.txt"),
+            abi_table,
         ]
         .iter()
         .any(|p| {
@@ -285,7 +274,7 @@ fn rebuild_runtime_if_stale(runtime_lib: &str) -> Result<(), CompileError> {
                 .and_then(|m| m.modified())
                 .is_ok_and(|mtime| mtime > lib_time)
         });
-        extra_newer || has_rust_source_newer_than(&runtime_src, lib_time)
+        extra_newer || has_rust_source_newer_than(&runtime_root.join("src"), lib_time)
     } else {
         true // lib doesn't exist, rebuild
     };

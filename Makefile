@@ -98,7 +98,7 @@ test-cycle-gc:
 
 # model-check the runtime's park/wake and count protocols (the blocking-pool
 # handshake, channel park/wake, task await, weak upgrade, mutex, semaphore and
-# wait group) with loom; see cranelift/runtime/src/loom_models. the models
+# wait group) with loom; see runtime/src/loom_models. the models
 # with three threads explore up to three preemptions by default, which takes
 # about a second; LOOM_MAX_PREEMPTIONS=100 lifts the bound (several minutes).
 # its own target dir, since the cfg flag rebuilds every crate.
@@ -542,8 +542,8 @@ status-audit:
 	@echo "compiler pith lines (test blocks): $$(git ls-files 'compiler/*.pith' | xargs awk -v want=test -f tools/loc.awk)"
 	@echo "std pith lines (library code): $$(git ls-files 'std/*.pith' | xargs awk -f tools/loc.awk)"
 	@echo "std pith lines (test blocks): $$(git ls-files 'std/*.pith' | xargs awk -v want=test -f tools/loc.awk)"
-	@echo "tracked cranelift rust lines (library code): $$(git ls-files 'cranelift/*.rs' | xargs awk -f tools/loc-rs.awk)"
-	@echo "tracked cranelift rust lines (test modules): $$(git ls-files 'cranelift/*.rs' | xargs awk -v want=test -f tools/loc-rs.awk)"
+	@echo "tracked rust lines (library code): $$(git ls-files 'cranelift/*.rs' 'runtime/*.rs' 'cli/*.rs' | xargs awk -f tools/loc-rs.awk)"
+	@echo "tracked rust lines (test modules): $$(git ls-files 'cranelift/*.rs' 'runtime/*.rs' 'cli/*.rs' | xargs awk -v want=test -f tools/loc-rs.awk)"
 	@echo "example .to_string() sites: $$(rg -o '\.to_string\(' examples -g '*.pith' | wc -l)"
 	@echo "example manual length loops: $$(rg 'while .*< .*\.len\(\)' examples -g '*.pith' | wc -l)"
 
@@ -1344,7 +1344,7 @@ GREEN_CORPUS_EXPECTED := $(filter-out $(addprefix tests/expected/,$(addsuffix .t
 
 verify-green-corpus: build verify-green-corpus-only
 
-# the shared-count check (cranelift/runtime/src/share.rs): the green corpus and
+# the shared-count check (runtime/src/share.rs): the green corpus and
 # the green-thread tests with PITH_RC_CHECK=1, which aborts a run the moment a
 # task updates the plain counts of a struct another task built. a value that
 # crossed to another task without being marked shared shows up here.

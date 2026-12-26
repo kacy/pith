@@ -1,5 +1,5 @@
 //! What each runtime function does with the reference counts of its
-//! arguments and its result, from cranelift/runtime-abi/runtime_ownership.txt.
+//! arguments and its result, from runtime/abi/runtime_ownership.txt.
 //! The count checker reads this instead of trusting the emitter, which is the
 //! thing it checks. build.rs refuses a runtime function without a row.
 

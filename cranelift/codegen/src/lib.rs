@@ -16,8 +16,8 @@
 //!
 //! # Runtime ABI Contract
 //!
-//! - `runtime_imports`: generated from `cranelift/runtime-abi/runtime_functions.txt` (sorted SSOT).
-//! - `runtime_ownership`: generated from `cranelift/runtime-abi/runtime_ownership.txt`.
+//! - `runtime_imports`: generated from `runtime/abi/runtime_functions.txt` (sorted SSOT).
+//! - `runtime_ownership`: generated from `runtime/abi/runtime_ownership.txt`.
 //! - `pith_runtime::abi`: shared heap object offsets, magic words, trap codes, and `child_kind` tags.
 //! - `ir_symbols`: emitter-mangled internal symbol names and prefixes (`__g_`, `__init_globals`, ...).
 

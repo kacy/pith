@@ -92,10 +92,10 @@ string as the language, so the block is still highlighted as Pith.
 
 ## Where to work
 
-- Native backend CLI: `cranelift/cli/src/` (`main.rs`, `args.rs`, `commands.rs`, `driver.rs`, `pipeline.rs`, `toolchain.rs`, `temp_run.rs`)
+- Native backend CLI: `cli/src/` (`main.rs`, `args.rs`, `commands.rs`, `driver.rs`, `pipeline.rs`, `toolchain.rs`, `temp_run.rs`)
 - IR lowering and native code generation: `cranelift/codegen/src/`
 - Self-hosted implementation: `compiler/`
-- Runtime support: `cranelift/runtime/src/`
+- Runtime support: `runtime/src/`
 - Native TLS and higher-level protocol work: `std/net/tls.pith`, `std/net/tls13.pith`, `std/net/tls12.pith`, `std/net/http.pith`, `std/net/http2/*.pith`, `std/net/grpc.pith`, `std/net/websocket.pith`
 - Language and diagnostic docs: `docs/`
 
@@ -133,7 +133,7 @@ make smoke-bootstrap-seed       # can a fresh clone bootstrap from it?
 ```
 
 When adding a new runtime function that `std/` calls, bootstrap in two steps:
-add the runtime implementation, `cranelift/runtime-abi/{runtime_functions,runtime_ownership}.txt`
+add the runtime implementation, `runtime/abi/{runtime_functions,runtime_ownership}.txt`
 rows, and `compiler/` builtin/lowering declarations first, run
 `cargo build --release` and `make self-host-ir-driver`, then add the callers in
 `std/*.pith`, and finally run `make self-host-ir-driver refresh-bootstrap-seed

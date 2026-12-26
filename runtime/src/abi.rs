@@ -81,7 +81,7 @@
 //!   arm stack-overflow guards and signal handlers.
 //! - `ResultPair` (`ffi_util`): `#[repr(C)] { is_ok: i64, payload: i64 }`
 //!   returned in two integer registers (`rax:rdx` on x86-64 SysV, `x0:x1` on
-//!   AAPCS64) for `I64,I64` rows in `cranelift/runtime-abi/runtime_functions.txt`.
+//!   AAPCS64) for `I64,I64` rows in `runtime/abi/runtime_functions.txt`.
 //! - `+1` sentinel results: `result_int`/`result_bool` builtins return `0` for
 //!   error and `value + 1` for ok.
 //!
@@ -244,14 +244,14 @@ mod tests {
     }
 
     /// Every symbol in `runtime_functions.txt` must exist as a `#[no_mangle] extern "C" fn`
-    /// in `cranelift/runtime/src/` with matching arity, and every `#[no_mangle] extern "C" fn`
+    /// in `runtime/src/` with matching arity, and every `#[no_mangle] extern "C" fn`
     /// in `runtime/src/` must be accounted for in `runtime_functions.txt` (or the explicit
     /// test-only allowlist below).
     #[test]
     fn abi_exports_match_runtime_functions_txt() {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let src_dir = manifest_dir.join("src");
-        let abi_dir = manifest_dir.join("../runtime-abi");
+        let abi_dir = manifest_dir.join("abi");
         let funcs_txt =
             std::fs::read_to_string(abi_dir.join("runtime_functions.txt")).expect("read abi");
 
@@ -318,14 +318,14 @@ mod tests {
     }
 
     /// Every `file.rs[:line]` evidence pointer in `runtime_ownership.txt` must
-    /// point to an existing source file under `cranelift/runtime/src/` (and a
+    /// point to an existing source file under `runtime/src/` (and a
     /// valid line number when specified) so file reorganizations cannot leave
     /// stale audit pointers behind.
     #[test]
     fn runtime_ownership_evidence_paths_exist() {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let src_dir = manifest_dir.join("src");
-        let abi_dir = manifest_dir.join("../runtime-abi");
+        let abi_dir = manifest_dir.join("abi");
         let ownership_txt =
             std::fs::read_to_string(abi_dir.join("runtime_ownership.txt")).expect("read ownership");
 

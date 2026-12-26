@@ -1,5 +1,5 @@
 //! Build script generating compile-time runtime ABI & ownership tables from
-//! `cranelift/runtime-abi/runtime_functions.txt` and `runtime_ownership.txt`.
+//! `runtime/abi/runtime_functions.txt` and `runtime_ownership.txt`.
 //!
 //! Both tables are emitted sorted by ABI key so `runtime_imports::runtime_decl`
 //! and `runtime_ownership::runtime_ownership` use O(log N) binary search, while
@@ -20,7 +20,7 @@ fn main() {
 fn generate_runtime_table() -> Result<(), String> {
     let manifest_dir =
         PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").map_err(|e| e.to_string())?);
-    let abi_path = manifest_dir.join("../runtime-abi/runtime_functions.txt");
+    let abi_path = manifest_dir.join("../../runtime/abi/runtime_functions.txt");
     println!("cargo:rerun-if-changed={}", abi_path.display());
     let contents =
         fs::read_to_string(&abi_path).map_err(|e| format!("{}: {}", abi_path.display(), e))?;
@@ -90,7 +90,7 @@ fn generate_runtime_table() -> Result<(), String> {
     table.push_str("];\n");
     let out = format!(
         "{table}\n/// identifies the runtime function table this compiler was built\n\
-         /// against: a hash of cranelift/runtime-abi/runtime_functions.txt.\n\
+         /// against: a hash of runtime/abi/runtime_functions.txt.\n\
          pub const RUNTIME_ABI: &str = \"{abi_hash:016x}\";\n"
     );
 
@@ -99,7 +99,7 @@ fn generate_runtime_table() -> Result<(), String> {
     generate_ownership_table(&manifest_dir, &shapes)
 }
 
-// cranelift/runtime-abi/runtime_ownership.txt says what each runtime function
+// runtime/abi/runtime_ownership.txt says what each runtime function
 // does with the counts of its arguments and its result, for the count checker.
 // every key in runtime_functions.txt needs exactly one row with the same
 // number of parameters and the same return shape, so a runtime function can't
@@ -108,7 +108,7 @@ fn generate_ownership_table(
     manifest_dir: &std::path::Path,
     shapes: &BTreeMap<&str, (usize, bool)>,
 ) -> Result<(), String> {
-    let path = manifest_dir.join("../runtime-abi/runtime_ownership.txt");
+    let path = manifest_dir.join("../../runtime/abi/runtime_ownership.txt");
     println!("cargo:rerun-if-changed={}", path.display());
     let contents = fs::read_to_string(&path).map_err(|e| format!("{}: {}", path.display(), e))?;
 

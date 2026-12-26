@@ -26,7 +26,7 @@
 //! - **Test Runner**: [`test_harness`] (`pith test` fork-per-test assertions).
 //!
 //! Every `#[no_mangle] extern "C"` entrypoint is checked 1:1 against
-//! `cranelift/runtime-abi/runtime_functions.txt` by
+//! `runtime/abi/runtime_functions.txt` by
 //! `abi::tests::abi_exports_match_runtime_functions_txt`.
 
 #![allow(clippy::missing_safety_doc)]

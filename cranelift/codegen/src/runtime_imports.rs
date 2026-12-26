@@ -1,6 +1,6 @@
 //! Generated runtime ABI function table and Cranelift import declarations.
 //!
-//! `build.rs` compiles `cranelift/runtime-abi/runtime_functions.txt` into the
+//! `build.rs` compiles `runtime/abi/runtime_functions.txt` into the
 //! sorted `ABI_RUNTIME_FUNCTIONS` slice included here. Both module import
 //! declaration (`declare_runtime_functions`) and static signature queries
 //! (`runtime_decl`) read from this single source of truth.
@@ -123,7 +123,7 @@ mod tests {
     }
 
     /// Every hardcoded runtime-key list across `codegen` must reference real
-    /// keys in `cranelift/runtime-abi/runtime_functions.txt`, preventing silent
+    /// keys in `runtime/abi/runtime_functions.txt`, preventing silent
     /// drift like stale C-symbol names or deleted keys.
     #[test]
     fn hardcoded_codegen_key_lists_exist_in_abi_table() {

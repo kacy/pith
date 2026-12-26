@@ -108,7 +108,7 @@ pub(crate) fn seed_abi_mismatch(dir: &str, seed_abi: Option<&str>) -> String {
     format!(
         "{}/bootstrap/ir_driver.ir was generated against runtime ABI {}, and this pith was built against {}. \
          rebuild pith from this checkout (cargo build --release). after changing \
-         cranelift/runtime-abi/runtime_functions.txt, rebuild the driver from source \
+         runtime/abi/runtime_functions.txt, rebuild the driver from source \
          (pith build compiler/ir_driver.pith) and run make refresh-bootstrap-seed",
         dir,
         seed_abi.unwrap_or("(none recorded)"),

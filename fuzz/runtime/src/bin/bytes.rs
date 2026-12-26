@@ -210,6 +210,7 @@ fuzz_target!(|data| {
                 }
                 16 => {
                     let taken = pith_byte_buffer_take_bytes(st.buffer);
+                    pith_byte_buffer_free(st.buffer);
                     let model = std::mem::take(&mut st.model);
                     st.adopt(taken, model);
                     let cap = input.int();

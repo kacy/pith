@@ -255,10 +255,8 @@ fuzz_target!(|data| {
                 if width > MAX_OUT as i64 {
                     return 0;
                 }
-                // format_pad reads its argument as a C string, to the first NUL
                 let c = s.content();
-                let text = c.split(|&b| b == 0).next().unwrap_or(&[]);
-                let lossy = String::from_utf8_lossy(text).into_owned();
+                let lossy = String::from_utf8_lossy(&c).into_owned();
                 let got = pith_runtime::pith_format_pad(s.ptr() as i64, width, align as i64, fill as i64);
                 let got = String::from_utf8(take_cstr(got as *mut i8).expect("format_pad")).expect("utf-8");
                 let width = width.max(0) as usize;

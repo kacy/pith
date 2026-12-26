@@ -14,7 +14,7 @@ RUN cargo build --release --locked && \
 
 FROM debian:bookworm-slim
 
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates gcc libc6 && \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates gcc libc6-dev && \
     rm -rf /var/lib/apt/lists/* && \
     groupadd -g 1000 pith && \
     useradd -m -u 1000 -g pith pith

@@ -225,11 +225,17 @@ s:
   ret i64 %r
 }
 
-; whether `xs[i] = v` can store in place: a list of plain words, in bounds.
-define internal i1 @pith.list_settable(ptr %b, i64 %i) alwaysinline nounwind {
+; a list whose elements are plain words, so a store has nothing to release.
+define internal i1 @pith.list_plain(ptr %b) alwaysinline nounwind {
   %tp = getelementptr i8, ptr %b, i64 {LIST_TAG}
   %t = load i32, ptr %tp, align 4, !tbaa !1
   %prim = icmp eq i32 %t, {LIST_TAG_PRIMITIVE}
+  ret i1 %prim
+}
+
+; whether `xs[i] = v` can store in place: plain words, in bounds.
+define internal i1 @pith.list_settable(ptr %b, i64 %i) alwaysinline nounwind {
+  %prim = call i1 @pith.list_plain(ptr %b)
   %n = call i64 @pith.list_len8(ptr %b)
   %in = icmp ult i64 %i, %n
   %ok = and i1 %prim, %in

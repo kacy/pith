@@ -79,6 +79,9 @@ struct Ctx<'a> {
     preempt: bool,
     unchecked: bool,
     entry_inits: Vec<String>,
+    /// short functions with no loop that call nothing but these and inline
+    /// runtime calls. a loop that calls one still counts as calling nothing.
+    leaves: HashSet<&'a str>,
 }
 
 fn sym(name: &str) -> String {
@@ -194,6 +197,7 @@ pub fn emit(ir_text: &str, preempt: bool, shards: usize) -> Result<LlvmModule, C
         preempt,
         unchecked: std::env::var("PITH_LLVM_UNCHECKED").is_ok(),
         entry_inits: Vec::new(),
+        leaves: HashSet::new(),
     };
     let mut order: Vec<&IrFunction> = Vec::new();
     for f in &functions {
@@ -303,6 +307,19 @@ pub fn emit(ir_text: &str, preempt: bool, shards: usize) -> Result<LlvmModule, C
     let global_ids: HashMap<String, DataId> =
         ctx.globals.keys().map(|n| (n.clone(), DataId::from_u32(0))).collect();
     let closures = build_closure_opt_ctx(&functions, &func_ids, &global_ids, &ctx.structs);
+
+    // a leaf may call an earlier-found leaf, so look until nothing is added
+    loop {
+        let found: Vec<&str> = order
+            .iter()
+            .filter(|f| f.body.len() <= COPIED_LINES && !ctx.leaves.contains(f.name) && is_leaf(f, &ctx))
+            .map(|f| f.name)
+            .collect();
+        if found.is_empty() {
+            break;
+        }
+        ctx.leaves.extend(found);
+    }
 
     let mut bodies: Vec<String> = Vec::with_capacity(order.len());
     for f in &order {
@@ -428,10 +445,74 @@ pub fn emit(ir_text: &str, preempt: bool, shards: usize) -> Result<LlvmModule, C
     Ok(LlvmModule { shards: out, functions: order.len() })
 }
 
+/// The variables every store gives a float. Assume that all are, and drop one
+/// at a store of anything else until no more go.
+fn float_vars(toks: &[Vec<&str>], vars: &HashSet<String>) -> HashSet<String> {
+    let mut defs: HashMap<&str, &Vec<&str>> = HashMap::new();
+    let mut stored: HashSet<&str> = HashSet::new();
+    for t in toks.iter().filter(|t| t.len() > 2) {
+        match t[0] {
+            "store" => drop(stored.insert(t[1])),
+            "label" | "jmp" | "brif" | "loc" | "sstore" => {}
+            _ => drop(defs.insert(t[1], t)),
+        }
+    }
+    let mut floats: HashSet<String> = vars.iter().filter(|v| stored.contains(v.as_str())).cloned().collect();
+    loop {
+        let before = floats.len();
+        for t in toks.iter().filter(|t| t.first() == Some(&"store")) {
+            let float = defs.get(t[2]).is_some_and(|d| match d[0] {
+                "fadd" | "fsub" | "fmul" | "fdiv" | "fconst" => true,
+                "load" => floats.contains(d[2]),
+                "call" => d.get(3) == Some(&"float"),
+                _ => false,
+            });
+            if !float {
+                floats.remove(t[1]);
+            }
+        }
+        if floats.len() == before {
+            return floats;
+        }
+    }
+}
+
+/// Whether a function runs a few instructions and returns: no jump back, and no
+/// call but inline ones and other leaves.
+fn is_leaf(f: &IrFunction<'_>, ctx: &Ctx<'_>) -> bool {
+    let mut seen: HashSet<&str> = HashSet::new();
+    f.body.iter().all(|line| {
+        let t: Vec<&str> = line.split_whitespace().collect();
+        match t.first().copied() {
+            Some("label") => seen.insert(t[1]),
+            Some("jmp") => !seen.contains(t[1]),
+            Some("brif") => !seen.contains(t[2]) && !seen.contains(t[3]),
+            Some("call") => ctx.steady_call(t[2]),
+            Some("rcall" | "calli" | "callc" | "concat" | "concatn" | "appendn" | "salloc" | "closure_ref") => false,
+            _ => true,
+        }
+    })
+}
+
+impl Ctx<'_> {
+    /// A call that takes a few instructions and frees nothing.
+    fn steady_call(&self, name: &str) -> bool {
+        if self.funcs.contains_key(name) {
+            return self.leaves.contains(name);
+        }
+        is_inline_call(name) && !self.globals.contains_key(name)
+    }
+}
+
 struct Func<'a> {
     ctx: &'a Ctx<'a>,
     f: &'a IrFunction<'a>,
     regs: HashMap<usize, String>,
+    /// the float form of registers that have one
+    floats: HashMap<usize, String>,
+    /// variables that only ever hold floats, kept as such so that a loop's
+    /// running values stay in float registers
+    float_vars: HashSet<String>,
     /// registers that hold a literal's address, for `s == "literal"`
     literals: HashMap<usize, [u8; 2]>,
     vars: HashSet<String>,
@@ -444,7 +525,9 @@ struct Func<'a> {
     counted: HashMap<&'a str, Counted<'a>>,
     /// while lowering a loop's unchecked copy: its labels, and the checked
     /// operations a batch's size test covers, by result register
-    copy: Option<(HashSet<&'a str>, HashSet<&'a str>)>,
+    copy: Option<Copied<'a>>,
+    /// the line being lowered
+    line: usize,
 }
 
 /// Passes between two polls in a loop that calls nothing.
@@ -476,6 +559,25 @@ enum Size {
     Add(Box<Size>, Box<Size>),
     Mul(Box<Size>, Box<Size>),
     Max(Box<Size>, Box<Size>),
+}
+
+/// What a counted loop's unchecked copy may leave out.
+struct Copied<'a> {
+    labels: HashSet<&'a str>,
+    /// checked operations that fit, by result register
+    fits: HashSet<&'a str>,
+    /// element reads and stores that are in bounds, by line: the elements' address
+    inside: HashMap<usize, String>,
+}
+
+/// An element read or store at `counter + offset` in a list or bytes variable
+/// the loop does not reassign.
+struct Access<'a> {
+    line: usize,
+    var: &'a str,
+    offset: i64,
+    bytes: bool,
+    store: bool,
 }
 
 /// Bounds the values in one counted loop. A value with no bound has none
@@ -537,6 +639,61 @@ impl<'t, 'a> Sizes<'t, 'a> {
             },
             _ => None,
         }
+    }
+
+    fn stores(&self, v: &str) -> impl Iterator<Item = (usize, &'t Vec<&'a str>)> + use<'t, 'a, '_> {
+        let v = v.to_string();
+        self.region.iter().enumerate().filter(move |(_, t)| t.first() == Some(&"store") && t[1] == v)
+    }
+
+    /// `k` when the register holds counter + k at line `at` of the region.
+    fn offset(&self, r: &str, at: usize) -> Option<i64> {
+        let t = self.def(r)?;
+        let constant = |r: &str| self.def(r).filter(|d| d[0] == "iconst").and_then(|d| d[2].parse::<i64>().ok());
+        let k = match t[0] {
+            "load" if t[2] == self.iv => 0,
+            "load" if self.vars.contains(t[2]) => {
+                // a copy of the counter, made on every pass ahead of this read
+                let mut stores = self.stores(t[2]);
+                let (line, store) = stores.next()?;
+                let straight = self.region[1..line].iter().filter(|t| t.first() == Some(&"label")).count() == 1;
+                if stores.next().is_some() || !straight || line > at {
+                    return None;
+                }
+                self.offset(store[2], line)?
+            }
+            "addc" | "add" | "addnsw" => self.offset(t[2], at)?.checked_add(constant(t[3])?)?,
+            "subc" | "sub" => self.offset(t[2], at)?.checked_sub(constant(t[3])?)?,
+            _ => return None,
+        };
+        (k.unsigned_abs() < 1 << 20).then_some(k)
+    }
+
+    /// The accesses one test per batch can cover.
+    fn accesses(&self) -> Vec<Access<'a>> {
+        let mut found = Vec::new();
+        for (line, t) in self.region.iter().enumerate().filter(|(_, t)| t.first() == Some(&"call")) {
+            let (bytes, store) = match t[2] {
+                "pith_list_get_value_strict" => (false, false),
+                "bytes_get_strict" => (true, false),
+                name if LIST_STORES.contains(&name) => (false, true),
+                _ => continue,
+            };
+            let Some(from) = self.def(t[5]).filter(|d| d[0] == "load" && self.vars.contains(d[2])) else { continue };
+            if self.stores(from[2]).next().is_some() {
+                continue;
+            }
+            if let Some(offset) = self.offset(t[6], line) {
+                found.push(Access { line, var: from[2], offset, bytes, store });
+            }
+        }
+        // a store that may release the old element could free a list this loop
+        // only borrows, unless the test above shows that it holds plain words
+        let releases = self.region.iter().enumerate().any(|(line, t)| {
+            t.first() == Some(&"call") && LIST_STORES.contains(&t[2]) && !t[2].contains("scalar")
+                && !found.iter().any(|a| a.line == line)
+        });
+        if releases { Vec::new() } else { found }
     }
 
     fn var(&mut self, v: &'a str) -> Option<Size> {
@@ -662,6 +819,8 @@ impl<'a> Func<'a> {
         Func {
             ctx, f,
             regs: HashMap::new(),
+            floats: HashMap::new(),
+            float_vars: HashSet::new(),
             literals: HashMap::new(),
             vars: HashSet::new(),
             allocas: String::new(),
@@ -671,6 +830,7 @@ impl<'a> Func<'a> {
             terminated: false,
             counted: HashMap::new(),
             copy: None,
+            line: 0,
         }
     }
 
@@ -698,18 +858,26 @@ impl<'a> Func<'a> {
             return err(format!("bad register {token} in {}", self.f.name));
         };
         self.literals.remove(&r);
+        self.floats.remove(&r);
         self.regs.insert(r, value);
         Ok(())
     }
 
     fn double(&mut self, token: &str) -> Result<String, CompileError> {
         let v = self.reg(token)?;
+        if let Some(f) = token.parse().ok().and_then(|r: usize| self.floats.get(&r)) {
+            return Ok(f.clone());
+        }
         Ok(self.ins(&format!("bitcast i64 {v} to double")))
     }
 
     fn set_double(&mut self, token: &str, value: &str) -> Result<(), CompileError> {
         let v = self.ins(&format!("bitcast double {value} to i64"));
-        self.set(token, v)
+        self.set(token, v)?;
+        if let Ok(r) = token.parse() {
+            self.floats.insert(r, value.to_string());
+        }
+        Ok(())
     }
 
     fn set_bool(&mut self, token: &str, value: &str) -> Result<(), CompileError> {
@@ -734,12 +902,13 @@ impl<'a> Func<'a> {
                 self.vars.insert(t[1].to_string());
             }
         }
+        self.float_vars = float_vars(&toks, &self.vars);
         if self.ctx.preempt {
             let ctx = self.ctx;
             let vars = &self.vars;
             self.counted = counted_loops(
                 &toks,
-                |n| is_inline_call(n) && !ctx.funcs.contains_key(n) && !ctx.globals.contains_key(n),
+                |n| ctx.steady_call(n) && !vars.contains(n),
                 |v| vars.contains(v),
             );
             for header in self.counted.keys() {
@@ -781,6 +950,7 @@ impl<'a> Func<'a> {
                 self.terminated = true;
                 continue;
             }
+            self.line = i;
             self.inst(t, body[i])?;
         }
         Ok(())
@@ -789,7 +959,7 @@ impl<'a> Func<'a> {
     /// The block a jump to `label` goes to.
     fn block(&self, label: &str) -> String {
         let first = match &self.copy {
-            Some((labels, _)) if labels.contains(label) => "F",
+            Some(c) if c.labels.contains(label) => "F",
             _ if self.counted.contains_key(label) => "O",
             _ => "L",
         };
@@ -834,7 +1004,8 @@ impl<'a> Func<'a> {
             let outside = toks[..range.start].iter().chain(&toks[range.end..]);
             outside.filter(|t| !t.is_empty()).any(|t| uses(t).iter().any(|r| made.contains(r)))
         };
-        if covered.is_empty() || escapes() {
+        let accesses = sizes.accesses();
+        if covered.is_empty() && accesses.is_empty() || escapes() {
             self.stmt(&format!("br i1 {go}, label %\"L.{header}\", label %\"L.{exit}\""));
             return Ok(());
         }
@@ -845,15 +1016,52 @@ impl<'a> Func<'a> {
             let v = self.size(test, &i, &stop);
             worst = self.ins(&format!("call i64 @llvm.umax.i64(i64 {worst}, i64 {v})"));
         }
-        let fits = self.ins(&format!("icmp sge i64 {worst}, 0"));
+        let mut fits = self.ins(&format!("icmp sge i64 {worst}, 0"));
+        let mut inside: HashMap<usize, String> = HashMap::new();
+        if !accesses.is_empty() {
+            // every access is in bounds when the first pass is and the last is.
+            // the shortest list is found once, outside any loop around this one.
+            let mut end = i64::MAX.to_string();
+            let mut data: BTreeMap<(&str, bool), String> = BTreeMap::new();
+            for var in accesses.iter().map(|a| (a.var, a.bytes)).collect::<std::collections::BTreeSet<_>>() {
+                let mine = || accesses.iter().filter(|a| (a.var, a.bytes) == var);
+                let handle = self.ins(&format!("load i64, ptr %\"x.{}\", align 8", var.0));
+                let (elements, mut len) = if var.1 {
+                    let view = self.ins(&format!("call {{ptr, i64}} @pith.bytes_view(i64 {handle})"));
+                    (self.ins(&format!("extractvalue {{ptr, i64}} {view}, 0")), self.ins(&format!("extractvalue {{ptr, i64}} {view}, 1")))
+                } else {
+                    let base = self.ins(&format!("call ptr @pith.list_base(i64 {handle})"));
+                    let len = self.ins(&format!("call i64 @pith.list_len8(ptr {base})"));
+                    let elements = self.ins(&format!("call ptr @pith.list_data(ptr {base})"));
+                    if mine().any(|a| a.store) {
+                        let plain = self.ins(&format!("call i1 @pith.list_plain(ptr {base})"));
+                        (elements, self.ins(&format!("select i1 {plain}, i64 {len}, i64 0")))
+                    } else {
+                        (elements, len)
+                    }
+                };
+                let last = mine().map(|a| a.offset).max().unwrap_or(0).max(0);
+                if last != 0 {
+                    len = self.ins(&format!("sub nsw i64 {len}, {last}"));
+                }
+                end = self.ins(&format!("call i64 @llvm.smin.i64(i64 {end}, i64 {len})"));
+                data.insert(var, elements);
+            }
+            let first = accesses.iter().map(|a| -a.offset).max().unwrap_or(0).max(0);
+            let above = self.ins(&format!("icmp sge i64 {i}, {first}"));
+            let below = self.ins(&format!("icmp sle i64 {stop}, {end}"));
+            let both = self.ins(&format!("and i1 {above}, {below}"));
+            fits = self.ins(&format!("and i1 {fits}, {both}"));
+            inside = accesses.iter().map(|a| (range.start + a.line, data[&(a.var, a.bytes)].clone())).collect();
+        }
         self.stmt(&format!("br i1 {fits}, label %\"F.{header}\", label %\"L.{header}\", !prof !9"));
 
         let labels = region.iter().filter(|t| t.first() == Some(&"label")).map(|t| t[1]).collect();
-        let saved = (self.regs.clone(), self.literals.clone());
-        self.copy = Some((labels, covered));
+        let saved = (self.regs.clone(), self.literals.clone(), self.floats.clone());
+        self.copy = Some(Copied { labels, fits: covered, inside });
         self.lines(toks, body, range)?;
         self.copy = None;
-        (self.regs, self.literals) = saved;
+        (self.regs, self.literals, self.floats) = saved;
         self.terminated = true;
         Ok(())
     }
@@ -914,7 +1122,7 @@ impl<'a> Func<'a> {
     fn checked(&mut self, t: &[&str], intrinsic: &str) -> Result<(), CompileError> {
         let (a, b) = (self.reg(t[2])?, self.reg(t[3])?);
         // the batch's size test showed that this one fits
-        if self.copy.as_ref().is_some_and(|(_, covered)| covered.contains(t[1])) {
+        if self.copy.as_ref().is_some_and(|c| c.fits.contains(t[1])) {
             let v = self.ins(&format!("{} nsw i64 {a}, {b}", &intrinsic[1..]));
             return self.set(t[1], v);
         }
@@ -1026,6 +1234,11 @@ impl<'a> Func<'a> {
                 let c = self.ins(&format!("fcmp {cc} double {a}, {b}"));
                 self.set_bool(t[1], &c)
             }
+            "store" if self.float_vars.contains(t[1]) => {
+                let v = self.double(t[2])?;
+                self.stmt(&format!("store double {v}, ptr %\"x.{}\", align 8", t[1]));
+                Ok(())
+            }
             "store" => {
                 let v = self.reg(t[2])?;
                 let to = self.place(t[1]);
@@ -1040,6 +1253,10 @@ impl<'a> Func<'a> {
                     return err(format!("unknown load source {} in {}", t[2], self.f.name));
                 }
                 let from = self.place(t[2]);
+                if self.float_vars.contains(t[2]) {
+                    let v = self.ins(&format!("load double, ptr {from}, align 8"));
+                    return self.set_double(t[1], &v);
+                }
                 let v = self.ins(&format!("load i64, ptr {from}, align 8"));
                 self.set(t[1], v)
             }
@@ -1356,6 +1573,23 @@ impl<'a> Func<'a> {
 
     /// The inline form of a runtime call, when it has one.
     fn fast(&mut self, t: &[&str], name: &str, args: &[String]) -> Result<Option<String>, CompileError> {
+        if let Some(data) = self.copy.as_ref().and_then(|c| c.inside.get(&self.line)).cloned() {
+            if name == "bytes_get_strict" {
+                let e = self.ins(&format!("getelementptr inbounds i8, ptr {data}, i64 {}", args[1]));
+                let v = self.ins(&format!("load i8, ptr {e}, align 1, !tbaa !2"));
+                return Ok(Some(self.ins(&format!("zext i8 {v} to i64"))));
+            }
+            let e = self.ins(&format!("getelementptr inbounds i64, ptr {data}, i64 {}", args[1]));
+            if args.len() == 2 {
+                if t[3] == "float" {
+                    let v = self.ins(&format!("load double, ptr {e}, align 8, !tbaa !2"));
+                    return Ok(Some(self.ins(&format!("bitcast double {v} to i64"))));
+                }
+                return Ok(Some(self.ins(&format!("load i64, ptr {e}, align 8, !tbaa !2"))));
+            }
+            self.stmt(&format!("store i64 {}, ptr {e}, align 8, !tbaa !2", args[2]));
+            return Ok(Some(if name.ends_with("_checked") { "1" } else { "0" }.into()));
+        }
         let literal = |i: usize| t[5 + i].parse::<usize>().ok().and_then(|r| self.literals.get(&r).copied());
         let one = args.len() == 1;
         if one && args[0] == "0" && matches!(name, "pith_list_release_handle" | "pith_map_release_handle"

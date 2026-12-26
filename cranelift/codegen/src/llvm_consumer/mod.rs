@@ -807,7 +807,7 @@ fn is_inline_call(name: &str) -> bool {
         || matches!(name, "pith_list_get_value_strict" | "pith_list_get_value" | "pith_list_get_value_unchecked"
             | "pith_list_len" | "bytes_len" | "pith_bytes_data_ptr" | "bytes_get" | "bytes_get_strict"
             | "bytes_read_word" | "bytes_mask_eq16" | "bytes_mask_lt16" | "bytes_mask_any4_16"
-            | "byte_buffer_len" | "byte_buffer_write_byte" | "string_len" | "byte_at" | "pith_cstring_byte_at"
+            | "byte_buffer_len" | "byte_buffer_write_byte" | "byte_buffer_write_word" | "string_len" | "byte_at" | "pith_cstring_byte_at"
             | "pith_cstring_byte_at_strict" | "min" | "max" | "pith_int_trailing_zeros" | "pith_int_leading_zeros"
             | "pith_load_u8" | "pith_load_u16" | "pith_load_u32" | "pith_load_u64" | "pith_store_u64"
             | "pith_int_to_float" | "to_float" | "pith_float_to_int" | "to_int" | "pith_sqrt" | "sqrt" | "Int64")
@@ -1626,6 +1626,7 @@ impl<'a> Func<'a> {
             ("bytes_mask_any4_16", 6) => value("bytes_mask_any4_16"),
             ("byte_buffer_len" | "pith_byte_buffer_len", 1) => value("buffer_len"),
             ("byte_buffer_write_byte" | "pith_byte_buffer_write_byte", 2) => value("buffer_write_byte"),
+            ("byte_buffer_write_word" | "pith_byte_buffer_write_word", 3) => value("buffer_write_word"),
             ("string_len" | "pith_cstring_len", 1) => value("str_len"),
             ("byte_at" | "pith_cstring_byte_at" | "pith_cstring_byte_at_strict", 2) => {
                 let slow = if name == "pith_cstring_byte_at_strict" { name } else { "pith_cstring_byte_at" };

@@ -465,6 +465,35 @@ s:
   ret i64 %r
 }
 
+; the store always writes 8 bytes, so it needs room for 8 whatever the count.
+define internal i64 @pith.buffer_write_word(i64 %h, i64 %v, i64 %count) alwaysinline nounwind {
+  %ok0 = call i1 @pith.is_buffer(i64 %h)
+  %c0 = sub i64 %count, 1
+  %cok = icmp ult i64 %c0, 8
+  %ok = and i1 %ok0, %cok
+  br i1 %ok, label %f, label %s, !prof !9
+f:
+  %p = inttoptr i64 %h to ptr
+  %lp = getelementptr i8, ptr %p, i64 {BUF_LEN}
+  %n = load i64, ptr %lp, align 8, !tbaa !18
+  %cp = getelementptr i8, ptr %p, i64 {BUF_CAP}
+  %c = load i64, ptr %cp, align 8, !tbaa !18
+  %spare = sub i64 %c, %n
+  %room = icmp uge i64 %spare, 8
+  br i1 %room, label %w, label %s, !prof !9
+w:
+  %dp = getelementptr i8, ptr %p, i64 {BUF_PTR}
+  %d = load ptr, ptr %dp, align 8, !tbaa !18
+  %e = getelementptr inbounds i8, ptr %d, i64 %n
+  store i64 %v, ptr %e, align 1, !tbaa !2
+  %n1 = add i64 %n, %count
+  store i64 %n1, ptr %lp, align 8, !tbaa !18
+  ret i64 1
+s:
+  %r = call preserve_allcc i64 @cold.pith_byte_buffer_write_word(i64 %h, i64 %v, i64 %count) cold, !tbaa !21
+  ret i64 %r
+}
+
 define internal ptr @pith.str_base(i64 %s) alwaysinline nounwind {
   %ok = call i1 @pith.addressable(i64 %s, i64 8)
   %hp = inttoptr i64 %s to ptr
@@ -708,6 +737,10 @@ s:
 ; safepoint's, so a loop pays for one only when it takes it.
 define internal preserve_allcc i64 @cold.pith_byte_buffer_len(i64 %a0) noinline cold nounwind "frame-pointer"="all" {
   %r = call i64 @pith_byte_buffer_len(i64 %a0)
+  ret i64 %r
+}
+define internal preserve_allcc i64 @cold.pith_byte_buffer_write_word(i64 %a0, i64 %a1, i64 %a2) noinline cold nounwind "frame-pointer"="all" {
+  %r = call i64 @pith_byte_buffer_write_word(i64 %a0, i64 %a1, i64 %a2)
   ret i64 %r
 }
 define internal preserve_allcc i64 @cold.pith_byte_buffer_write_byte(i64 %a0, i64 %a1) noinline cold nounwind "frame-pointer"="all" {

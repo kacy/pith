@@ -153,6 +153,8 @@ pub struct Conn:
     mut session: tls.Conn?
     mut last_seq: Int
     mut closed: Bool
+    # false from the first byte of a request until its whole reply has been read.
+    mut in_sync: Bool = true
 
 # maximum reassembled size of a multi-packet MySQL server response (64 MiB).
 MAX_PACKET_BYTES := 67108864
@@ -230,12 +232,31 @@ impl Conn:
     # write raw bytes to the transport: the tls session when there is one,
     # the plain socket otherwise.
     fn send_raw(data: Bytes) -> Int!:
+        self.in_sync = false
         if self.session != none:
             return self.session.value().write_all_bytes(data)!
         return tcp.write_all_bytes(self.fd, data)!
 
     fn send_packet(seq: Int, payload: Bytes) -> Int!:
         return self.send_raw(encode_packet(seq, payload)!)!
+
+    # whether the connection can carry another request: it is open, and the last
+    # reply was read to its end. an error the server reports for one statement
+    # leaves it usable; a failed read or a reply cut short does not.
+    pub fn usable() -> Bool:
+        return not self.closed and self.in_sync
+
+    # whether a pool can hand the connection to another caller.
+    fn reusable() -> Bool:
+        return self.usable() and self.pos >= bytes.len(self.buf)
+
+    # whether an idle connection is still good. nothing should arrive on one, so
+    # bytes waiting to be read mean the server closed it or said something no
+    # request asked for.
+    fn still_idle() -> Bool:
+        if self.session != none and self.session.value().pending_len() > 0:
+            return false
+        return tcp_wait_readable(self.fd, 0) == 0
 
     # close the connection: end the tls session (with its close_notify alert)
     # when there is one, then close the socket. a second call does nothing.
@@ -564,9 +585,11 @@ pub fn query(conn: Conn, text: String) -> Rows!:
         fail "mysql: empty query response packet"
     lead := bytes.get(first, 0)
     if lead == 255:
+        conn.in_sync = true
         fail "mysql: {err_text(first)}"
     if lead == 0:
         # OK packet: a statement with no result set.
+        conn.in_sync = true
         return Rows(rows: [], pos: 0)
 
     count_reader := Reader(data: first, pos: 0)
@@ -584,6 +607,7 @@ pub fn query(conn: Conn, text: String) -> Rows!:
 
     eof_cols := conn.read_packet()!
     if bytes.len(eof_cols) > 0 and bytes.get(eof_cols, 0) == 255:
+        conn.in_sync = true
         fail "mysql: {err_text(eof_cols)}"
 
     # rows, until the trailing EOF packet (0xfe with a short payload).
@@ -594,8 +618,10 @@ pub fn query(conn: Conn, text: String) -> Rows!:
             fail "mysql: empty row packet"
         lead_row := bytes.get(pkt, 0)
         if lead_row == 255:
+            conn.in_sync = true
             fail "mysql: {err_text(pkt)}"
         if lead_row == 254 and bytes.len(pkt) < 9:
+            conn.in_sync = true
             return Rows(rows: rows, pos: 0)
         r := Reader(data: pkt, pos: 0)
         mut values: List[sql.Value] := []
@@ -690,6 +716,7 @@ pub fn prepare(conn: Conn, text: String) -> Stmt!:
     if bytes.len(resp) == 0:
         fail "mysql: empty prepare response packet"
     if bytes.get(resp, 0) == 255:
+        conn.in_sync = true
         fail "mysql: {err_text(resp)}"
     r := Reader(data: resp, pos: 0)
     status := r.u8_checked()!
@@ -705,6 +732,7 @@ pub fn prepare(conn: Conn, text: String) -> Stmt!:
         skip_defs(conn, num_params)!
     if num_columns > 0:
         skip_defs(conn, num_columns)!
+    conn.in_sync = true
     return Stmt(id: stmt_id, num_params: num_params)
 
 # sign-extend an unsigned little-endian value of `width` bytes to a signed int.
@@ -873,9 +901,11 @@ fn run_stmt(conn: Conn, stmt: Stmt, params: List[String]) -> BinaryResult!:
         fail "mysql: empty statement response packet"
     lead := bytes.get(first, 0)
     if lead == 255:
+        conn.in_sync = true
         fail "mysql: {err_text(first)}"
     if lead == 0:
         # OK packet: affected-rows lenenc, then the last-insert-id lenenc.
+        conn.in_sync = true
         ok := Reader(data: first, pos: 1)
         affected := ok.lenenc()
         return BinaryResult(rows: [], affected: affected, last_insert_id: ok.lenenc())
@@ -894,6 +924,7 @@ fn run_stmt(conn: Conn, stmt: Stmt, params: List[String]) -> BinaryResult!:
         flags.push(def.flags)
     eof_bin := conn.read_packet()!
     if bytes.len(eof_bin) > 0 and bytes.get(eof_bin, 0) == 255:
+        conn.in_sync = true
         fail "mysql: {err_text(eof_bin)}"
 
     # binary rows: a 0x00 header, a null bitmap offset by two reserved bits,
@@ -905,8 +936,10 @@ fn run_stmt(conn: Conn, stmt: Stmt, params: List[String]) -> BinaryResult!:
             fail "mysql: empty binary row packet"
         row_lead := bytes.get(pkt, 0)
         if row_lead == 255:
+            conn.in_sync = true
             fail "mysql: {err_text(pkt)}"
         if row_lead == 254 and bytes.len(pkt) < 9:
+            conn.in_sync = true
             return BinaryResult(rows: rows, affected: 0, last_insert_id: 0)
         if row_lead != 0:
             fail "mysql: unexpected binary row header {row_lead}"
@@ -956,7 +989,9 @@ pub fn close_stmt(conn: Conn, stmt: Stmt) -> Bool!:
     cmd := bytes.buffer()
     cmd.write_byte(25) catch 0
     cmd.write(le_int(stmt.id, 4)) catch 0
+    was_in_sync := conn.in_sync
     conn.send_packet(0, cmd.take_bytes())!
+    conn.in_sync = was_in_sync
     return true
 
 # --- connection pool ---
@@ -1005,39 +1040,45 @@ fn clamp_open(max_open: Int) -> Int:
 impl Pool:
     # take a connection from the pool. it first claims a slot — blocking (and
     # yielding) when all `max_open` connections are checked out — then reuses an
-    # idle connection or, failing that, opens a fresh one outside the lock. on a
+    # idle connection the server has not closed or, failing that, opens a fresh one
+    # outside the lock. on a
     # failed dial it hands the slot back so the cap does not leak. the wait for a
     # slot ends with an error after sql.POOL_WAIT_MS.
     pub fn acquire() -> Conn!:
         slot := sql.take_pool_slot(self.slots, sql.POOL_WAIT_MS)
         if slot.is_err:
             fail "mysql: " + slot.err
-        mut reused: Conn? := none
-        mut is_closed := false
-        locked self.mu:
-            is_closed = self.closed
-            if not is_closed:
-                n := self.idle.len()
-                if n > 0:
+        while true:
+            mut idle: Conn? := none
+            mut is_closed := false
+            locked self.mu:
+                is_closed = self.closed
+                if not is_closed:
                     # taken out, so the pool no longer reaches it
-                    last := n - 1
-                    reused = self.idle[last]
-                    self.idle.remove(last)
-        if is_closed:
-            self.slots.try_send(true)
-            fail "mysql: pool is closed"
-        if reused != none:
-            return reused?
+                    idle = self.idle.pop()
+            if is_closed:
+                self.slots.try_send(true)
+                fail "mysql: pool is closed"
+            if idle == none:
+                break
+            conn := idle.value()
+            if conn.still_idle():
+                return conn
+            conn.abandon()
         fresh := connect(self.host, self.port, self.user, self.password, self.database)
         if fresh.is_err:
             self.slots.try_send(true)
             fail fresh.err
         return fresh.ok
 
-    # return a connection for reuse, or close it if the pool is already full or
-    # closed, then hand its slot back via non-blocking try_send so an extra or
-    # late release can never deadlock self.mu.
+    # return a connection for reuse, or close it when it cannot be reused or the
+    # pool is full or closed, then hand its slot back via non-blocking try_send so
+    # an extra or late release can never deadlock self.mu.
     pub fn release(conn: Conn):
+        if not conn.reusable():
+            conn.close()
+            self.slots.try_send(true)
+            return
         locked self.mu:
             if not self.closed and self.idle.len() < self.max_open:
                 self.idle.push(conn)

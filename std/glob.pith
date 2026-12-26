@@ -135,6 +135,8 @@ fn glob_try_push_match(out: List[GlobMatch], entry_path: String, include: List[S
         if glob_any_match(exclude, entry_path) == "":
             out.push(GlobMatch(entry_path, include_pattern))
 
+# `visited_dirs` holds the real paths between the root and `current` that a link
+# could lead back to, and no others: two links to one directory are both walked.
 fn glob_find_into(out: List[GlobMatch], root: String, current: String, include: List[String], exclude: List[String], opts: GlobOptions, depth: Int, visited_dirs: Set[String]) -> List[GlobMatch]!:
     if depth > MAX_WALK_DEPTH:
         fail "maximum directory walk depth exceeded (possible symlink cycle): " + current
@@ -149,6 +151,7 @@ fn glob_find_into(out: List[GlobMatch], root: String, current: String, include: 
     can_descend := opts.max_depth <= 0 or entry_depth < opts.max_depth
     mut cur_canon := ""
     mut cur_canon_loaded := false
+    mut cur_canon_added := false
     mut pos := 0
     while pos + 3 <= slen:
         kind := slab[pos]
@@ -179,19 +182,23 @@ fn glob_find_into(out: List[GlobMatch], root: String, current: String, include: 
                 if not cur_canon_loaded:
                     cur_canon = fs.real_path(current) catch ""
                     cur_canon_loaded = true
-                    if cur_canon != "":
+                    if cur_canon != "" and not visited_dirs.contains(cur_canon):
                         visited_dirs.add(cur_canon)
+                        cur_canon_added = true
                 if cur_canon != "" and (cur_canon == canon or cur_canon.starts_with(glob_dir_prefix(canon))):
                     continue
                 if visited_dirs.contains(canon):
                     continue
                 visited_dirs.add(canon)
                 glob_find_into(out, root, entry_path, include, exclude, opts, entry_depth, visited_dirs)!
+                visited_dirs.remove(canon)
             elif fs.exists(entry_path):
                 glob_try_push_match(out, entry_path, include, exclude)
         else:
             name := bytes.substring_utf8(slab, name_off, pos)!
             glob_try_push_match(out, prefix + name, include, exclude)
+    if cur_canon_added:
+        visited_dirs.remove(cur_canon)
     return out
 
 fn glob_find_matches_checked(root: String, include: List[String], exclude: List[String], options: GlobOptions) -> List[GlobMatch]!:

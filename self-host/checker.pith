@@ -31,7 +31,7 @@ from driver import dr_is_trusted_std_bytes_file
 from checker_equality import reset_equality_state, types_structurally_equal, types_compatible
 from checker_exhaustiveness import collect_arm_pattern_bindings, check_match_exhaustiveness
 from checker_type_intern import intern_list_type, intern_set_type, intern_map_type, intern_task_type, intern_channel_type
-from checker_builtins import register_builtin_types, builtin_scope_id, set_builtin_scope_id
+from checker_builtins import is_builtin_binding, register_builtin_types, builtin_scope_id, set_builtin_scope_id
 from checker_diagnostics import checker_reset_diagnostics, checker_set_file_path, checker_get_diagnostics, checker_set_current_node, checker_restore_current_node, checker_current_node_index, checker_reported_at_current, checker_reported_at, report_error_at, report_error_at_name, report_error, report_error_with_fix_at, report_error_with_fix, checker_current_file_path, checker_set_reporting, checker_is_reporting, checker_set_message_suffix, checker_set_severity_override, checker_begin_dedup, checker_end_dedup, DiagnosticsSnapshot, take_diagnostics_snapshot, restore_diagnostics_snapshot, checker_note_alias_module
 from checker_interfaces import checker_interfaces_reset, register_interface_declaration_name, has_interface_declaration, take_interfaces_snapshot, restore_interfaces_snapshot
 from checker_methods import checker_methods_reset, register_method_signature, has_method_declaration, get_method_declaration_index, method_tid_key, register_method_owner, clear_method_owner, method_declaration_owner, MethodsSnapshot, take_methods_snapshot, restore_methods_snapshot
@@ -2969,6 +2969,16 @@ fn check_statement(node_idx: Int, scope_id: Int):
     else:
         # expression statement
         c_check_expr(node_idx, scope_id)
+        check_sorted_copy_is_used(node_idx, node)
+
+# `sort` returns a sorted copy, so a statement that is only the call leaves the
+# list in its old order.
+fn check_sorted_copy_is_used(node_idx: Int, node: Node):
+    if node.kind != "method_call" or node.value != "sort" or node.children.len() == 0:
+        return
+    receiver := c_get_expr_type(node.children[0])
+    if receiver >= 0 and get_type_info(receiver).kind == "list":
+        report_error_with_fix_at(node_idx, "E322", "sort returns a sorted copy, and nothing uses it here", "assign it, as in `xs = xs.sort()`")
 
 # a deferred statement runs on every exit from its enclosing scope, including
 # error paths. to keep that re-emission safe we only allow a plain side-effect
@@ -5075,6 +5085,11 @@ fn check_identifier(node_idx: Int, name: String, scope_id: Int) -> Int:
             record_definition(node_idx, decl_idx)
             if decl_idx >= 0:
                 check_module_binding_access(node_idx, name, decl_idx, scope_id)
+            elif node_idx != checking_direct_callee_idx and is_builtin_binding(name, owned_idx) and get_type_info(binding_type_at(owned_idx)).kind == "function":
+                # the emitter has no function to point at: a builtin is a call
+                # into the runtime, or code written in place of the call
+                report_error_with_fix_at(node_idx, "E323", "'" + name + "' is a builtin, and only a call can name it", "wrap it in a closure that calls '" + name + "'")
+                return TID_ERR
             return binding_type_at(owned_idx)
         # every binding of the name belongs to another module: it resolves
         # only through an import; the shared global scope would otherwise

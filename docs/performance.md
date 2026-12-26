@@ -89,6 +89,16 @@ protocol libraries live as separate monorepo packages rather than built-in
 `std` modules and have no ports in our server suites, the server and protocol
 tables remain Pith vs Go vs Rust.
 
+## Which CPUs a build runs on
+
+`pith build` compiles for any CPU of the machine's architecture, so a program
+built on a new machine also runs on an old one. Set `PITH_CPU=native` to use
+every instruction the build machine has. The program then needs that CPU or a
+newer one, and stops with an illegal instruction elsewhere. Most programs gain
+little: tight arithmetic loops and byte-level codecs gain the most.
+
+    PITH_CPU=native pith build app.pith
+
 ## A note on how these are measured
 
 The cross-language harnesses interleave: one round runs every language once,

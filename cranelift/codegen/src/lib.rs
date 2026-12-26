@@ -60,8 +60,39 @@ impl std::fmt::Display for CompileError {
 
 impl std::error::Error for CompileError {}
 
+/// Which CPUs a compiled program runs on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetCpu {
+    /// Any CPU of this architecture. The compiler Pith ships and the programs
+    /// it builds get copied to other machines, so this is the default.
+    Baseline,
+    /// This machine's CPU and newer ones.
+    Native,
+}
+
+impl TargetCpu {
+    /// Read `PITH_CPU`: `native`, `baseline`, or unset for the default.
+    pub fn from_env() -> Result<Self, CompileError> {
+        Self::parse(std::env::var_os("PITH_CPU").as_deref())
+    }
+
+    fn parse(value: Option<&std::ffi::OsStr>) -> Result<Self, CompileError> {
+        match value.map(|v| v.to_string_lossy()).as_deref() {
+            None | Some("" | "baseline") => Ok(Self::Baseline),
+            Some("native") => Ok(Self::Native),
+            Some(other) => Err(CompileError::ModuleError(format!(
+                "PITH_CPU is '{other}'; it can be 'native' or 'baseline'"
+            ))),
+        }
+    }
+}
+
 pub fn create_codegen() -> Result<CodeGen, CompileError> {
-    let isa_builder = cranelift_native::builder()
+    create_codegen_for(TargetCpu::from_env()?)
+}
+
+pub fn create_codegen_for(cpu: TargetCpu) -> Result<CodeGen, CompileError> {
+    let isa_builder = cranelift_native::builder_with_options(cpu == TargetCpu::Native)
         .map_err(|e| CompileError::ModuleError(format!("Unsupported target: {:?}", e)))?;
     // cranelift defaults to opt_level "none"; without this the generated
     // code keeps every redundant load and dead value the lowering emits.
@@ -172,6 +203,35 @@ mod tests {
     #[test]
     fn test_create_codegen() {
         assert!(create_codegen().is_ok());
+    }
+
+    /// A program built here has to run on an older CPU than this one, so the
+    /// default build must not pick up any feature found on this machine.
+    /// Every Apple silicon Mac has the features this would leave out, but the
+    /// default is the same there.
+    #[test]
+    fn default_build_uses_no_detected_cpu_feature() {
+        use cranelift::codegen::settings::SettingKind;
+        let codegen = create_codegen_for(TargetCpu::Baseline).expect("codegen");
+        let detected: Vec<_> = codegen
+            .module
+            .isa()
+            .isa_flags()
+            .into_iter()
+            .filter(|flag| flag.kind() == SettingKind::Bool && flag.as_bool() == Some(true))
+            .filter(|flag| flag.name.starts_with("has_"))
+            .map(|flag| flag.name)
+            .collect();
+        assert!(detected.is_empty(), "{detected:?}");
+    }
+
+    #[test]
+    fn target_cpu_values() {
+        let parse = |text: &str| TargetCpu::parse(Some(std::ffi::OsStr::new(text)));
+        assert_eq!(TargetCpu::parse(None).unwrap(), TargetCpu::Baseline);
+        assert_eq!(parse("baseline").unwrap(), TargetCpu::Baseline);
+        assert_eq!(parse("native").unwrap(), TargetCpu::Native);
+        assert!(parse("haswell").is_err());
     }
 
     #[test]

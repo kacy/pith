@@ -464,16 +464,23 @@ pub fn pool(host: String, port: Int, max_idle: Int) -> Pool:
 impl Pool:
     # take a client from the pool, opening a fresh one if none are idle.
     pub fn acquire() -> Client!:
-        mut reused: Client? := none
-        mut is_closed := false
-        locked self.mu:
-            is_closed = self.closed
-            if not is_closed:
-                reused = self.idle.pop()
-        if is_closed:
-            fail "redis: pool is closed"
-        if reused != none:
-            return reused.value()
+        while true:
+            mut idle: Client? := none
+            mut is_closed := false
+            locked self.mu:
+                is_closed = self.closed
+                if not is_closed:
+                    idle = self.idle.pop()
+            if is_closed:
+                fail "redis: pool is closed"
+            if idle == none:
+                break
+            client := idle.value()
+            # nothing should arrive on an idle client, so bytes waiting to be
+            # read mean the server closed it
+            if tcp_wait_readable(client.fd, 0) == 0:
+                return client
+            client.close()
         return connect(self.host, self.port)!
 
     # return a client for reuse, or close it if the pool is already full,
@@ -570,9 +577,12 @@ test "redis drains mid-array non-UTF-8 without desync, rejects broken clients, a
     assert_eq(find_crlf_in_buf(trickle, trickle.len() - 2), 16384)
 
     # 4. Pool uses mutex + O(1) pop, drops broken/closed clients, and rejects acquire after close
-    p := pool("127.0.0.1", 1, 2)
-    c1 := Client(fd: -1, buf: bytes.empty(), pos: 0, closed: false, broken: false)
-    c2 := Client(fd: -1, buf: bytes.empty(), pos: 0, closed: false, broken: false)
+    # the clients hold real sockets, since acquire checks that an idle one is open
+    listener := tcp_listen("127.0.0.1", 18479)!
+    defer tcp_close(listener)
+    p := pool("127.0.0.1", 18479, 2)
+    c1 := connect("127.0.0.1", 18479)!
+    c2 := connect("127.0.0.1", 18479)!
     c_broken := Client(fd: -1, buf: bytes.empty(), pos: 0, closed: false, broken: true)
     p.release(c_broken)
     locked p.mu:

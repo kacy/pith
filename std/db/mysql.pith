@@ -65,9 +65,8 @@ pub fn open(url: String) -> Db!:
 
 # a connection pinned out of a pool. `pool` is the pool it came from, held as a
 # value so the connection can go back there even after the Db that opened it is
-# gone. `broken` turns true when a statement on it fails: a failed statement
-# leaves the connection out of protocol sync, so it is discarded rather than
-# returned to the pool. `finished` guards against use after the transaction or
+# gone. `broken` turns true when a transaction's statement fails, or
+# the connection is lost under a prepared one: nothing more runs on it then. `finished` guards against use after the transaction or
 # statement has ended.
 #
 # `conn` is none while a statement has the connection out (see take) and once
@@ -129,6 +128,15 @@ impl Pin:
                 self.conn = conn
                 return
         self.pool.discard(conn)
+
+    # put the connection back after a failed run of a prepared statement. an
+    # error from the server leaves the statement ready to run again; anything
+    # else means the connection is lost.
+    fn put_after_error(conn: mysql.Conn):
+        if conn.usable():
+            self.put(conn)
+        else:
+            self.put_broken(conn)
 
     # whether the pin has ended (committed, closed, or discarded).
     fn is_finished() -> Bool:
@@ -251,14 +259,28 @@ impl Tx:
         self.pin.put(conn)
         return attempt.ok
 
+    # roll back after a failed statement. the connection goes back to the pool
+    # when the server is still answering on it, and is closed otherwise.
+    fn undo():
+        pinned := self.pin.finish()
+        if pinned == none:
+            return
+        conn := pinned.value()
+        if conn.usable():
+            rolled := mysql.query(conn, "rollback")
+            if rolled.is_ok:
+                self.pin.pool.release(conn)
+                return
+        self.pin.pool.discard(conn)
+
     # commit the transaction and return the connection to the pool. a
-    # transaction with a failed statement cannot commit — it is rolled back (its
-    # connection discarded) and this fails.
+    # transaction with a failed statement cannot commit — it is rolled back and
+    # this fails.
     pub fn commit() -> Bool!:
         if self.pin.is_finished():
             fail TX_ENDED
         if self.pin.is_broken():
-            self.pin.discard()
+            self.undo()
             fail "db.mysql: transaction has a failed statement; rolled back"
         conn := self.pin.take(TX_ENDED)!
         committed := mysql.query(conn, "commit")
@@ -269,14 +291,14 @@ impl Tx:
         return true
 
     # roll back the transaction, discarding its changes, and return the
-    # connection to the pool. it is always safe to call — on a failed statement
-    # it discards the out-of-sync connection — so it fits an error path directly
+    # connection to the pool. it is always safe to call — also after a
+    # failed statement — so it fits an error path directly
     # without itself failing.
     pub fn rollback():
         if self.pin.is_finished():
             return
         if self.pin.is_broken():
-            self.pin.discard()
+            self.undo()
             return
         taken := self.pin.take(TX_ENDED)
         if taken.is_err:
@@ -322,7 +344,7 @@ impl Stmt:
         conn := self.pin.take(STMT_ENDED)!
         attempt := mysql.query_prepared(conn, self.stmt, params)
         if attempt.is_err:
-            self.pin.put_broken(conn)
+            self.pin.put_after_error(conn)
             fail attempt.err
         self.pin.put(conn)
         mut rows: List[sql.Row] := []
@@ -334,7 +356,7 @@ impl Stmt:
         conn := self.pin.take(STMT_ENDED)!
         attempt := mysql.exec_prepared_info(conn, self.stmt, params)
         if attempt.is_err:
-            self.pin.put_broken(conn)
+            self.pin.put_after_error(conn)
             fail attempt.err
         self.pin.put(conn)
         info := attempt.ok
@@ -387,14 +409,14 @@ impl Db:
         return outcome.ok
 
     # borrow a connection, prepare and run the select, free the statement, and
-    # return the connection to the pool. a failed query leaves the connection out
-    # of protocol sync, so it is discarded (closed, its slot returned) rather
-    # than reused.
+    # return the connection to the pool. an error from the server leaves the
+    # connection good for the next query; the pool closes one that a failed read
+    # or write left out of sync.
     fn run_query(text: String, params: List[String]) -> List[sql.Row]!:
         conn := self.pool.acquire()!
         gathered := gather(conn, text, params)
         if gathered.is_err:
-            self.pool.discard(conn)
+            self.pool.release(conn)
             fail gathered.err
         self.pool.release(conn)
         return gathered.ok
@@ -405,7 +427,7 @@ impl Db:
         conn := self.pool.acquire()!
         info := apply(conn, text, params)
         if info.is_err:
-            self.pool.discard(conn)
+            self.pool.release(conn)
             fail info.err
         self.pool.release(conn)
         return info.ok
@@ -436,6 +458,8 @@ impl Db:
         prepared := mysql.prepare(conn, text)
         pin.put(conn)
         if prepared.is_err:
+            # the pool closes the connection if the failure broke it
+            pin.release()
             fail prepared.err
         return Stmt(pin: pin, stmt: prepared.ok)
 
@@ -447,19 +471,28 @@ impl Db:
 # prepare, run, and free a select on `conn`, collecting the rows into a list.
 fn gather(conn: mysql.Conn, text: String, params: List[String]) -> List[sql.Row]!:
     stmt := mysql.prepare(conn, text)!
+    found := mysql.query_prepared(conn, stmt, params)
+    free_stmt(conn, stmt)
     mut rows: List[sql.Row] := []
-    for r in mysql.query_prepared(conn, stmt, params)!:
+    for r in found!:
         rows.push(r)
-    mysql.close_stmt(conn, stmt)!
     return rows
 
 # prepare, run, and free a write on `conn`, returning the affected count and the
 # auto-increment id.
 fn apply(conn: mysql.Conn, text: String, params: List[String]) -> db.ExecResult!:
     stmt := mysql.prepare(conn, text)!
-    info := mysql.exec_prepared_info(conn, stmt, params)!
-    mysql.close_stmt(conn, stmt)!
+    ran := mysql.exec_prepared_info(conn, stmt, params)
+    free_stmt(conn, stmt)
+    info := ran!
     return db.exec_result(info.affected, info.last_insert_id)
+
+# free a statement whether or not it ran, so a failed one does not stay open on
+# a connection that goes back to the pool. a failure to send it marks the
+# connection unusable, and the pool then closes it.
+fn free_stmt(conn: mysql.Conn, stmt: mysql.Stmt):
+    if conn.usable():
+        mysql.close_stmt(conn, stmt) catch false
 
 # record the RED metrics for one operation: a count labeled ok/err and the
 # duration in the shared histogram.

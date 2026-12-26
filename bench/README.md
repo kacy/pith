@@ -601,6 +601,13 @@ benchmarks, running the same arguments and verifying identical checksums:
 | `map_churn/string_struct` | `string_struct 60000 16` | 162.4 | 77.7 | 71.1 | 2.09x | 2.28x |
 | `map_churn/int_struct` | `int_struct 100000 20` | 244.2 | 77.3 | 75.9 | 3.16x | 3.22x |
 
+These rows were measured when `pith build` compiled for the build machine's own
+CPU. It now compiles for any CPU of the architecture, and `PITH_CPU=native` gives
+the old behavior. On the same machine that moves `tight_loop` from `306.6` to
+`353.0 ms` and `protobuf_codec` from `24.6` to `26.2 ms`, and leaves
+`map_update`, `map_churn`, `levenshtein` and the command-line tools within
+about 5%.
+
 Pith beats Blood on `tight_loop` (`0.76x`) and `map_update/string` at 100k
 keys (`0.92x` `--release`, `0.99x` `--lto=thin`), ties `--lto=thin` on
 `json_encode/writer` (`1.00x`, `1.10x` `--release`), and sits within 17% on

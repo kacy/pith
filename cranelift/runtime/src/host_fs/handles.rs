@@ -210,8 +210,10 @@ fn clamp_pread_len(regular_size: i64, offset: u64, max_len: usize) -> usize {
     // 0 bytes directly from `pread`.
     if regular_size > 0 {
         let size_u64 = regular_size as u64;
+        // Past the size seen at open there is only what the file has gained
+        // since, so ask the file.
         if offset >= size_u64 {
-            return 0;
+            return clamped;
         }
         let remaining = usize::try_from(size_u64 - offset).unwrap_or(clamped);
         return clamped.min(remaining);

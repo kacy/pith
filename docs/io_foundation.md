@@ -138,7 +138,7 @@ when dropped (`close()` closes immediately and a second `close()` is a no-op).
 | `fs.open_read(path)` | Opens a regular file for `pread` / `pread_into` |
 | `fs.open_read_nofollow(path)` | The same, refusing a trailing symlink (`O_NOFOLLOW`) |
 | `fs.read_bytes_range(path, offset, max_len)` | One-shot positional read from a regular file |
-| `fs.read_bytes_batch(paths)` | Reads a list of regular files in one trip; missing or non-regular entries return empty `Bytes` |
+| `fs.read_bytes_batch(paths)` | Reads a list of regular files in one trip; missing entries, non-regular files and files over 64 MiB return empty `Bytes`, as does whatever passes 256 MiB in one trip of 4096 files |
 | `fs.read_dir_files(dir_path, names)` | Opens `dir_path` once and reads single-component names with `openat(O_NOFOLLOW \| O_NONBLOCK)`; traversal names, symlinks, non-regular files and oversized entries return empty `Bytes` |
 
 ## Directories and file trees

@@ -320,6 +320,10 @@ impl Default for BufReadOutcome {
 /// a huge upfront reservation for callers passing a large `max_len`.
 pub(super) const INITIAL_GROW_CAP: usize = 64 * 1024;
 
+/// Error text for a socket, pipe or device. `std.fs.copy_tree` looks for it to
+/// tell a file it leaves out from one it could not read.
+const NOT_REGULAR_FILE: &str = "not a regular file";
+
 /// Open a regular file without blocking on FIFOs/devices (`O_NONBLOCK` on open,
 /// followed by `fstat` checking `meta.is_file()`). When `nofollow` is true,
 /// sets `O_NOFOLLOW` so symlinks are rejected atomically. Regular files ignore
@@ -339,10 +343,15 @@ pub(super) fn open_regular_file_nonblocking(
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(flags)
-        .open(path)?;
+        .open(path)
+        // a socket fails here, and not at the check below
+        .map_err(|err| match err.raw_os_error() {
+            Some(libc::ENXIO | libc::EOPNOTSUPP) => std::io::Error::other(NOT_REGULAR_FILE),
+            _ => err,
+        })?;
     let meta = file.metadata()?;
     if !meta.is_file() {
-        return Err(std::io::Error::other("not a regular file"));
+        return Err(std::io::Error::other(NOT_REGULAR_FILE));
     }
     #[cfg(target_os = "linux")]
     {

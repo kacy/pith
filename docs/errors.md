@@ -1800,3 +1800,30 @@ error[E321]: the default of 'size' in Options calls a function, which only modul
                                ^
   fix: give 'size' a value here, or add a function to 'lib' that builds the struct
 ```
+
+### E322: a sorted copy that nothing uses
+
+`sort` on a list returns a sorted copy and leaves the list as it was. A
+statement that only calls it has no effect.
+
+```
+error[E322]: sort returns a sorted copy, and nothing uses it here
+  3 |     names.sort()
+          ^
+  fix: assign it, as in `xs = xs.sort()`
+```
+
+### E323: a builtin used as a value
+
+A builtin such as `read_file` or `print` can be called, but it is not a function
+value: it can't be bound to a name, stored or passed. Use a closure that calls
+it. Functions from the standard library's modules don't have this limit.
+
+```
+error[E323]: 'read_file' is a builtin, and only a call can name it
+  2 |     f := read_file
+               ^
+  fix: wrap it in a closure that calls 'read_file'
+```
+
+For example, `f := fn(path: String) => read_file(path)`.

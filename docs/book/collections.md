@@ -62,9 +62,9 @@ blog, docs, shop
 `fn(site: Site) => site.name` is a function without a name. It can use the
 variables around it.
 
-**Important:** `sort` returns a sorted copy and leaves the original alone. A bare
-`names.sort()` on its own line does nothing useful, and the compiler won't
-mention it.
+**Important:** `sort` returns a sorted copy and leaves the original alone. Assign
+the result, as in `names = names.sort()`. A bare `names.sort()` on its own line
+is a compile error.
 
 ## Look things up in a map
 

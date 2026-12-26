@@ -24,6 +24,12 @@ FS_IO_CHUNK_SIZE := 4096
 # instead of overflowing the stack.
 MAX_WALK_DEPTH := 128
 # packed directory slab record kind markers ('D', 'H', 'L').
+
+# how the runtime ends the error for opening a socket, a pipe or a device.
+NOT_REGULAR_FILE := "not a regular file"
+
+# the most files the runtime reads in one trip.
+READ_BATCH_FILES := 4096
 SLAB_KIND_DIR := 68
 SLAB_KIND_HARDLINK := 72
 SLAB_KIND_LINK := 76
@@ -266,9 +272,19 @@ pub fn read_bytes(path: String) -> Bytes!:
     return read_file_bytes(path)
 
 # read a batch of regular files as raw bytes in a single blocking-pool trip.
-# entries that cannot be read or are not regular files return empty `Bytes`.
+# entries that cannot be read, are not regular files or hold more than 64 MiB
+# return empty `Bytes`, and so does everything past 256 MiB in one trip. a long
+# list takes one trip for every 4096 paths.
 pub fn read_bytes_batch(paths: List[String]) -> List[Bytes]:
-    return read_file_bytes_batch(paths)
+    if paths.len() <= READ_BATCH_FILES:
+        return read_file_bytes_batch(paths)
+    mut out: List[Bytes] := []
+    mut start := 0
+    while start < paths.len():
+        end := min(start + READ_BATCH_FILES, paths.len())
+        out.extend(read_file_bytes_batch(paths.slice(start, end)))
+        start = end
+    return out
 
 # read up to `max_len` bytes from a regular file starting at `offset` (`pread`).
 pub fn read_bytes_range(path: String, offset: Int, max_len: Int) -> Bytes!:
@@ -291,7 +307,15 @@ pub fn open_read_nofollow(file_path: String) -> ReadFile!:
 # directory fd and `openat(O_NOFOLLOW | O_NONBLOCK)`. invalid/traversal names,
 # symlinks, non-regular files, and oversized entries return empty `Bytes`.
 pub fn read_dir_files(dir_path: String, names: List[String]) -> List[Bytes]:
-    return fs_read_dir_files(dir_path, names)
+    if names.len() <= READ_BATCH_FILES:
+        return fs_read_dir_files(dir_path, names)
+    mut out: List[Bytes] := []
+    mut start := 0
+    while start < names.len():
+        end := min(start + READ_BATCH_FILES, names.len())
+        out.extend(fs_read_dir_files(dir_path, names.slice(start, end)))
+        start = end
+    return out
 
 # write text to a file, replacing existing contents.
 pub fn write(path: String, data: String) -> Bool!:
@@ -476,16 +500,26 @@ fn copy_read_file_to(rf: ReadFile, to_path: String) -> Bool!:
             fail "could not create parent dir: " + parent
     out := create(to_path)!
     defer out.close()
+    # read to the end and not to `rf.size`: a file under /proc says it is empty,
+    # and a log can grow while it is copied
     mut pos := 0
-    while pos < rf.size:
-        take := rf.size - pos
-        chunk_len := if take > 65536: 65536 else: take
-        chunk := rf.pread(pos, chunk_len)!
+    while true:
+        chunk := rf.pread(pos, 65536)!
         if chunk.is_empty():
             break
         out.write_all_bytes(chunk)!
         pos += chunk.len()
     return true
+
+# copy one entry of a tree, leaving out a socket, a pipe or a device. any other
+# failure to open it is an error, so a copy never ends short without saying so.
+fn copy_tree_file(from_path: String, to_path: String) -> Bool!:
+    opened := open_read(from_path)
+    if opened.is_err:
+        if opened.err.ends_with(NOT_REGULAR_FILE):
+            return true
+        fail opened.err
+    return copy_read_file_to(opened.ok, to_path)
 
 fn copy_tree_depth(from_path: String, to_path: String, depth: Int) -> Bool!:
     if depth > MAX_WALK_DEPTH:
@@ -508,17 +542,13 @@ fn copy_tree_depth(from_path: String, to_path: String, depth: Int) -> Bool!:
                     fail "path does not exist: " + entry_path
                 if depth + 1 > MAX_WALK_DEPTH:
                     fail "maximum directory copy depth exceeded: " + entry_path
-                rf := open_read(entry_path) catch:
-                    continue
-                copy_read_file_to(rf, dst_path)!
+                copy_tree_file(entry_path, dst_path)!
                 continue
             copy_tree_depth(entry_path, dst_path, depth + 1)!
         return true
     if not exists(from_path):
         fail "path does not exist: " + from_path
-    rf := open_read(from_path) catch:
-        return true
-    return copy_read_file_to(rf, to_path)
+    return copy_tree_file(from_path, to_path)
 
 # copy a whole file tree recursively. a link to a file is copied as that file. a
 # link to a directory fails the copy, since following it could copy the same

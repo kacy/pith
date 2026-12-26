@@ -691,6 +691,9 @@ struct Func<'a> {
 const BATCH: usize = 512;
 /// Fewest passes in a batch worth reading the elements for first.
 const SCAN_PASSES: usize = 32;
+/// A loop that can leave early makes checked passes until its counter reaches a
+/// multiple of this, a power of two, and only then gets a batch.
+const EARLY_PASSES: usize = 16;
 /// Longest such loop, in IR lines.
 const MAX_BATCHED_LINES: usize = 256;
 
@@ -712,6 +715,8 @@ struct Counted<'a> {
     steps: Vec<&'a str>,
     /// how far each line finds the counter from where the pass began it
     moved: Vec<Option<i64>>,
+    /// whether a pass can leave by another way than the test
+    early: bool,
     /// lines of the loop, header label to the last jump back
     lines: std::ops::Range<usize>,
 }
@@ -1236,7 +1241,10 @@ fn counted<'a>(region: &[Vec<&'a str>], defs: &Defs<'a>, ctx: &Ctx<'_>, vars: &H
         moved[..from].fill(Some(0));
         let out = targets(&region[test]).iter().copied().find(|to| *to != stay)?;
         let exit = exit.then_some(out);
-        (loops && leaves(out, iv)).then_some(Counted { iv, bound, last, test, stay, exit, steps, moved, lines: 0..0 })
+        let early = region.iter().enumerate().any(|(i, t)| {
+            i != test && (t.first() == Some(&"ret") || targets(t).iter().any(|to| label(to).is_none()))
+        });
+        (loops && leaves(out, iv)).then_some(Counted { iv, bound, last, test, stay, exit, steps, moved, early, lines: 0..0 })
     };
     let first = first_test(region, defs, &builtin).and_then(|test| {
         let t = &region[test];
@@ -1488,18 +1496,19 @@ impl<'a> Func<'a> {
                     }
                 }
             }
+            self.line = i;
             if t[0] == "label" && self.copy.is_none() && self.counted.contains_key(t[1]) {
                 self.outer_loop(t[1], toks, body)?;
             }
-            // the outer loop has made this test already
+            // the outer loop has made this test already, except for a loop that
+            // starts with a few passes of its own
             let test = self.tests.get(&i).map(|h| &self.counted[h]);
-            if let Some(c) = test.filter(|c| c.exit.is_some() || self.copy.is_some()) {
+            if let Some(c) = test.filter(|c| c.exit.is_some() && !c.early || self.copy.is_some()) {
                 let to = self.block(c.stay);
                 self.stmt(&format!("br label %{to}"));
                 self.terminated = true;
                 continue;
             }
-            self.line = i;
             self.inst(t, body[i])?;
         }
         Ok(())
@@ -1507,9 +1516,10 @@ impl<'a> Func<'a> {
 
     /// The block a jump to `label` goes to.
     fn block(&self, label: &str) -> String {
-        let first = match &self.copy {
-            Some(c) if c.labels.contains(label) => c.kind,
-            _ if self.counted.contains_key(label) => "O",
+        let first = match (&self.copy, self.counted.get(label)) {
+            (Some(c), _) if c.labels.contains(label) => c.kind,
+            (_, Some(c)) if c.early && !c.lines.contains(&self.line) => "L",
+            (_, Some(_)) => "O",
             _ => "L",
         };
         format!("\"{first}.{label}\"")
@@ -1522,7 +1532,10 @@ impl<'a> Func<'a> {
         let c = self.counted[header].clone();
         let range = c.lines.clone();
         if !self.terminated {
-            self.stmt(&format!("br label %\"O.{header}\""));
+            // most scans for the end of something find it at once, and a batch
+            // takes longer to set up than a few passes take to run
+            let entry = if c.early { "L" } else { "O" };
+            self.stmt(&format!("br label %\"{entry}.{header}\""));
         }
         let _ = writeln!(self.out, "\"O.{header}\":");
         self.stmt("call void @pith.safepoint()");
@@ -1979,8 +1992,13 @@ impl<'a> Func<'a> {
             }
             "jmp" if self.counted.contains_key(t[1]) && (self.copy.is_some() || self.seen_labels.contains(t[1])) => {
                 let i = self.ins(&format!("load i64, ptr %\"x.{}\", align 8", self.counted[t[1]].iv));
-                let n = self.ins(&format!("load i64, ptr %\"n.{}\", align 8", t[1]));
-                let c = self.ins(&format!("icmp slt i64 {i}, {n}"));
+                let c = if self.counted[t[1]].early && self.copy.is_none() {
+                    let past = self.ins(&format!("and i64 {i}, {}", EARLY_PASSES - 1));
+                    self.ins(&format!("icmp ne i64 {past}, 0"))
+                } else {
+                    let n = self.ins(&format!("load i64, ptr %\"n.{}\", align 8", t[1]));
+                    self.ins(&format!("icmp slt i64 {i}, {n}"))
+                };
                 let first = self.copy.as_ref().map_or("L", |c| c.kind);
                 self.stmt(&format!("br i1 {c}, label %\"{first}.{0}\", label %\"O.{0}\", !prof !24", t[1]));
                 self.terminated = true;

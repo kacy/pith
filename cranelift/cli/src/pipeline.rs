@@ -199,6 +199,10 @@ fn llvm_object(ir_text: &str) -> Result<(Vec<u8>, usize), String> {
                     let mut cmd = Command::new("clang");
                     cmd.args(["-c", "-fPIC", "-Wno-override-module"]).arg(level).args(extra.split_whitespace());
                     cmd.args(native.then_some("-march=native"));
+                    // for some cpus llvm turns `min` and `max` in a loop into
+                    // jumps, which is much slower when the cpu can't predict them
+                    #[cfg(target_arch = "x86_64")]
+                    cmd.args(["-mllvm", "-x86-cmov-converter=false"]);
                     cmd.args(address.then_some("-fsanitize=address"));
                     run(cmd.arg(&source).arg("-o").arg(&object))?;
                 }

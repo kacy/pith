@@ -2,8 +2,8 @@
 
 The Pith compiler is split in two. The self-hosted front end
 (`compiler/*.pith`) type-checks a program and lowers it to a small text IR.
-The Rust back end (`cranelift/codegen/src/ir_consumer/`) reads that text and
-hands it to Cranelift for native code. This document is the contract between
+The Rust back end reads that text (`backend/shared/src/ir.rs`) and
+hands it to Cranelift for native code (`backend/cranelift/src/ir_consumer/`). This document is the contract between
 them: the instruction set, the type vocabulary, the ABI conventions, and the
 rules about what the consumer accepts and what it rejects.
 
@@ -95,7 +95,7 @@ addnsw REG A B                REG = A + B on an Int, where the front end proved
 ```
 
 The consumer narrows or elides overflow checks using the signed `[lo, hi]`
-interval analysis in `cranelift/codegen/src/ir_consumer/passes/nonneg.rs`
+interval analysis in `backend/cranelift/src/ir_consumer/passes/nonneg.rs`
 (`var_ranges`), tracking constants, lengths, bitwise operations, shifts,
 divisions, narrow-type conversions, and `addc`/`subc`/`mulc`/`addnsw` results.
 When both operands are non-negative, `a - b` needs no check, `x * c` compares
@@ -354,7 +354,7 @@ case, and `runtime/abi/runtime_ownership.txt` says how; `build.rs`
 refuses a runtime function without a row there.
 
 `PITH_CHECK_COUNTS=1 pith build file.pith` also runs the count checker
-(`cranelift/codegen/src/count_check/`) on the marked IR before the
+(`backend/shared/src/count_check/`) on the marked IR before the
 backend drops the marks. It prints, on stderr, how many functions balance,
 how many don't, and how many it couldn't settle, with each unbalanced
 function and the instruction that made the count in question. It checks three
@@ -588,7 +588,7 @@ IR/runtime boundary for different purposes:
 
 **Synthesized `__*` symbol conventions.** Shared magic prefix/name agreements
 between the self-hosted emitter, the Cranelift consumer, and the count checker
-are centralized in `cranelift/codegen/src/ir_symbols.rs` (`__g_`,
+are centralized in `backend/shared/src/ir_symbols.rs` (`__g_`,
 `__cc_register_tracers`, `__init_globals`, `__init_globals_`,
 `__tuple_cascade_`, `__tuple_stack_cascade_`, `__result_arg_release_`,
 `__kinded_release_m`, `__result_unshare_`, `__jf_`, `__loopvar_`,
@@ -605,7 +605,7 @@ lives in `runtime/abi/runtime_functions.txt`, one
 `key | symbol | params | returns` row each. `returns` is empty (void), one
 type, or `I64,I64` for a builtin that returns the result pair above; `build.rs`
 rejects any other multi-value return and emits a sorted table in
-`cranelift/codegen/src/runtime_imports.rs` (checked 1:1 against `pith-runtime`
+`backend/shared/src/runtime_table.rs` (checked 1:1 against `pith-runtime`
 exports by `runtime/src/abi.rs` tests). `runtime/abi/runtime_ownership.txt`
 documents RC ownership for every runtime function and is checked 1:1 by
 `build.rs` and `abi.rs`.
@@ -706,9 +706,10 @@ be. They are the targets for tightening, not settled behavior:
 |---------|------|
 | Producing the IR | `compiler/ir_module_emit.pith`, `compiler/ir_lower.pith`, and the `compiler/ir_*.pith` DAG |
 | Combining & validating IR | `compiler/ir_driver.pith` |
-| Consuming & lowering the IR | `cranelift/codegen/src/ir_consumer/` |
-| Static RC count verification | `cranelift/codegen/src/count_check/` |
-| Shared `__*` IR symbol conventions | `cranelift/codegen/src/ir_symbols.rs` |
+| Parsing the IR | `backend/shared/src/ir.rs` |
+| Lowering the IR to Cranelift | `backend/cranelift/src/ir_consumer/` |
+| Static RC count verification | `backend/shared/src/count_check/` |
+| Shared `__*` IR symbol conventions | `backend/shared/src/ir_symbols.rs` |
 | Runtime struct/tag ABI layouts | `runtime/src/abi.rs` & `runtime/src/child_kind.rs` |
 | Runtime function signatures | `runtime/abi/runtime_functions.txt` → `build.rs` |
 | What runtime functions do with counts | `runtime/abi/runtime_ownership.txt` → `build.rs` |

@@ -2,10 +2,20 @@
 
 ## Compiler map
 
-Pith has one active compiler pipeline split across two layers:
+Pith has one active compiler pipeline. The compiler is written in Pith and
+hands text IR to a backend written in Rust:
 
-- `compiler/`: the Pith frontend, tools, import resolution, type checker, concurrency analyses, and IR emitter
-- `cranelift/`: the Rust/Cranelift backend, static count checker, native CLI, runtime library, and ABI contract
+| Folder | Written in | What it holds |
+|---|---|---|
+| `compiler/` | Pith | frontend, tools, import resolution, type checker, concurrency analyses, and IR emitter |
+| `backend/shared/` | Rust | what does not depend on a code generator: IR parsing, dead code removal, closure optimization, static count checker, build options, and linking |
+| `backend/cranelift/` | Rust | Cranelift code generation and its passes |
+| `runtime/` | Rust | the runtime library linked into every program, and its ABI tables in `runtime/abi/` |
+| `cli/` | Rust | the `pith` command |
+| `std/` | Pith | the standard library |
+
+`backend/shared` must not depend on Cranelift. Code that needs a Cranelift type
+belongs in `backend/cranelift`.
 
 The active pipeline is:
 
@@ -22,7 +32,8 @@ End to end, that is:
 pith source (.pith)
   -> self-hosted frontend: lex, parse, check, sharing/lock-order lint
   -> self-hosted IR emitter (ir_emitter.pith / ir_module_emit.pith / ir_lower.pith DAG) -> text IR
-  -> cranelift/codegen/src/ir_consumer/ (text IR -> Cranelift IR)
+  -> backend/shared/ (parse text IR, prune dead code, optimize closures)
+  -> backend/cranelift/ (text IR -> Cranelift IR)
   -> cranelift native code generation
   -> object file (.o)
   -> system linker ($CC / cc) + libpith_runtime
@@ -69,16 +80,17 @@ lower layer needs to invoke expression lowering:
 - **Layer 5 (Core lowering)**: `ir_lower_data.pith`, `ir_lower_calls.pith`, `ir_lower.pith`
 - **Layer 6 (Module orchestration & CLI)**: `ir_metadata_collect.pith` (string prepass and module metadata collection), `ir_module_emit.pith`, `ir_emitter.pith`, `ir_driver.pith` (combines pre-prefixed module line streams, deduplicates repeated bodies, and runs `--validate` contract checks)
 
-### 3. Rust Cranelift backend & CLI (`cranelift/codegen/`, `cli/`)
+### 3. Rust backend & CLI (`backend/shared/`, `backend/cranelift/`, `cli/`)
 
-- **Shared contract modules**: `cranelift/codegen/src/ir_symbols.rs` (all `__*` IR naming conventions), `cranelift/codegen/src/options.rs` (centralized `PITH_*` env knobs), `cranelift/codegen/src/linker.rs`, `cranelift/codegen/src/runtime_imports.rs` & `runtime_ownership.rs` (generated from `runtime/abi/*.txt` with O(log N) binary lookup)
-- **IR consumer (`cranelift/codegen/src/ir_consumer/`)**: `ir.rs` (text IR parser & structural validator), `module.rs` (reachability pruning, data/func declarations, startup prologue), `inliner.rs` (inlining & parallel Cranelift compilation), `symtab.rs`, `lower/{mod,calls,memory}.rs`, `arith.rs`, `dce.rs`, `fast_paths/{mod,bytes,cfg,closure,cstring,list,structs}.rs`, `passes/{mod,nonneg,scans}.rs`, `passes/closure_opt/{mod,inline,stack_promote,devirt,scalar_replace,ir_cfg}.rs`, `post_passes/{mod,float_regs,handle_checks,loop_bce,loop_cond,loop_hoist,loop_overflow,loop_poll,range_check,select_fold,stack_slot_elim}.rs`, `instrumentation.rs`
-- **Static count checker (`cranelift/codegen/src/count_check/`)**: `ir.rs`, `cfg.rs`, `domain.rs`, `balance/{mod,canon,transfer}.rs`, `loop_borrows.rs`, `untagged_stores.rs`
+- **Shared contract modules (`backend/shared/src/`)**: `ir_symbols.rs` (all `__*` IR naming conventions), `options.rs` (centralized `PITH_*` env knobs), `linker.rs`, `runtime_table.rs` & `runtime_ownership.rs` (generated from `runtime/abi/*.txt` with O(log N) binary lookup), `loop_calls.rs` (what the runtime calls in a loop do to its handles)
+- **Shared IR passes (`backend/shared/src/`)**: `ir.rs` (text IR parser & structural validator), `dce.rs` (reachability pruning), `closure_opt/{mod,inline,stack_promote,devirt,scalar_replace,ir_cfg}.rs`
+- **Cranelift lowering (`backend/cranelift/src/ir_consumer/`)**: `module.rs` (data/func declarations, startup prologue), `inliner.rs` (inlining & parallel Cranelift compilation), `symtab.rs`, `lower/{mod,calls,memory}.rs`, `arith.rs`, `ir_values.rs`, `fast_paths/{mod,bytes,cfg,closure,cstring,list,structs}.rs`, `passes/{mod,nonneg,scans}.rs`, `post_passes/{mod,float_regs,handle_checks,loop_bce,loop_cond,loop_hoist,loop_overflow,loop_poll,range_check,select_fold,stack_slot_elim}.rs`, `instrumentation.rs`
+- **Static count checker (`backend/shared/src/count_check/`)**: `ir.rs`, `cfg.rs`, `domain.rs`, `balance/{mod,canon,transfer}.rs`, `loop_borrows.rs`, `untagged_stores.rs`
 - **Native CLI (`cli/src/`)**: `main.rs`, `args.rs`, `commands.rs`, `driver.rs` (`ir_driver` discovery, ABI staleness & bootstrap seed handling), `pipeline.rs` (object emission & linking), `toolchain.rs`, `temp_run.rs`
 
 ### 4. Rust runtime & ABI (`runtime/`, `runtime/abi/`)
 
-- **ABI single source of truth**: `runtime/src/abi.rs` (header layouts, magic values, `PithByteBuffer` layout, and `ListTypeTag` documentation/constants re-exported from `collections/list/mod.rs`, imported directly by `pith-codegen`), `runtime/src/child_kind.rs` (cycle-collector & share traversal child-kind codes), `runtime/abi/runtime_functions.txt`, `runtime/abi/runtime_ownership.txt`
+- **ABI single source of truth**: `runtime/src/abi.rs` (header layouts, magic values, `PithByteBuffer` layout, and `ListTypeTag` documentation/constants re-exported from `collections/list/mod.rs`, imported directly by the backends), `runtime/src/child_kind.rs` (cycle-collector & share traversal child-kind codes), `runtime/abi/runtime_functions.txt`, `runtime/abi/runtime_ownership.txt`
 - **Core memory, RC, diagnostics & values**: `runtime_core/` (`struct_rc.rs`, `struct_weak.rs`, `pool.rs`, `closure.rs`, `cstring.rs`, `cstring_ops.rs`, `primitives.rs`, `tls.rs`), `cycle/` (concurrent cycle collector & tracer table), `share.rs`, `backtrace.rs` (native stack trace capture and `.rodata` symbolization), `failure.rs` (isolated handler trap recovery), `stack_guard.rs`, `overflow_trap.rs`, `quarantine.rs`, `switches.rs`, `strings/`, `bytes/`, `json/`
 - **Collections**: `collections/` (`list/`, `map/`, `set/`, `key.rs`)
 - **Concurrency & I/O**: `concurrency/` (`green/` work-stealing fiber runtime, `channel/`, `task.rs`, `mutex.rs`, `semaphore.rs`, `waitgroup.rs`, `atomic_int.rs`, `blocking.rs`, `scheduler.rs`, `sync_handle.rs`), `netpoll/` (`epoll` on Linux, `kqueue` on macOS/BSDs, `fallback.rs`, `registry.rs`), `network/`, `host_fs/` (`ops.rs`, `handles.rs` `pread(2)` handles, `walk.rs` `openat`/`getdents64`/`statx` traversal, `env.rs`, `env_overlay.rs`), `fdio/`, `process/`, `crypto.rs`, `encoding.rs`, `zstd_codec.rs`, `loom_models/`
@@ -93,7 +105,7 @@ lower layer needs to invoke expression lowering:
 
 If a change requires repeated lex/parse/check setup, it belongs in
 `compiler/check_pipeline.pith` or `compiler/driver.pith`.
-If a change only affects object output or linking, it belongs in `cranelift/`.
+If a change only affects object output or linking, it belongs in `backend/`.
 
 ## Change map
 
@@ -117,7 +129,7 @@ If a change only affects object output or linking, it belongs in `cranelift/`.
 
 - IR emitter: `compiler/ir_module_emit.pith`, `compiler/ir_lower.pith`, and the layered `compiler/ir_*.pith` modules above
 - IR driver & validator: `compiler/ir_driver.pith`
-- Cranelift lowering: `cranelift/codegen/src/ir_consumer/` (the IR instruction format and ABI are specified in [ir-contract.md](ir-contract.md), which is authoritative for both sides)
+- Cranelift lowering: `backend/cranelift/src/ir_consumer/` (the IR instruction format and ABI are specified in [ir-contract.md](ir-contract.md), which is authoritative for both sides)
 - Runtime support: `runtime/src/` plus `runtime/abi/{runtime_functions,runtime_ownership}.txt` (verified 1:1 by `cargo test`)
 
 ### Add or change TLS or protocol behavior
@@ -139,6 +151,6 @@ Start at the CLI entry point, then follow one command end to end:
 1. `cli/src/main.rs` → `commands.rs` → `pipeline.rs`
 2. `compiler/pith_main.pith` → `check_pipeline.pith`
 3. `compiler/driver.pith` → `checker.pith` → `sharing_lint.pith`
-4. `compiler/ir_driver.pith` → `ir_module_emit.pith` → `cranelift/codegen/src/ir_consumer/module.rs`
+4. `compiler/ir_driver.pith` → `ir_module_emit.pith` → `backend/cranelift/src/ir_consumer/module.rs`
 
 That path shows the full compiler lifecycle across every layer with minimal noise.

@@ -1,8 +1,8 @@
 # Security
 
 The Pith compiler is written in Pith (`compiler/`). It emits code
-through a Cranelift backend, and every program links a Rust runtime
-(`cranelift/`). This page lists what the language guarantees, what CI
+through a Cranelift backend (`backend/`), and every program links a Rust
+runtime (`runtime/`). This page lists what the language guarantees, what CI
 checks, the known limits, and how to report a problem.
 
 ## Memory safety

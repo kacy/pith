@@ -455,12 +455,12 @@ other kinds of test, all wired through the `Makefile`:
 ## The crash guard
 
 The Rust runtime is linked into every Pith program, so a panic in it is a crash
-in somebody's server. `make check-no-panics` scans `cranelift/*/src` and
-`cranelift/codegen/build.rs` for the
+in somebody's server. `make check-no-panics` scans `runtime/src`,
+`backend/*/src`, `cli/src` and `backend/shared/build.rs` for the
 constructs that stop a process (`panic!`, `unreachable!`, `.unwrap()`,
 `.expect(...)`), plus `std::mem::transmute`, `std::mem::forget` and
 `from_utf8_unchecked`, which reinterpret memory and want the same scrutiny. `std::process::exit` is scanned
-in the runtime and the codegen crate only: the CLI and the build script are
+in the runtime and the backend crates only: the CLI and the build script are
 programs, and a program exiting non-zero after printing a diagnostic is normal.
 
 A deliberate site is justified with a marker comment on the line directly above

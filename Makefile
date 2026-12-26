@@ -542,8 +542,8 @@ status-audit:
 	@echo "compiler pith lines (test blocks): $$(git ls-files 'compiler/*.pith' | xargs awk -v want=test -f tools/loc.awk)"
 	@echo "std pith lines (library code): $$(git ls-files 'std/*.pith' | xargs awk -f tools/loc.awk)"
 	@echo "std pith lines (test blocks): $$(git ls-files 'std/*.pith' | xargs awk -v want=test -f tools/loc.awk)"
-	@echo "tracked rust lines (library code): $$(git ls-files 'cranelift/*.rs' 'runtime/*.rs' 'cli/*.rs' | xargs awk -f tools/loc-rs.awk)"
-	@echo "tracked rust lines (test modules): $$(git ls-files 'cranelift/*.rs' 'runtime/*.rs' 'cli/*.rs' | xargs awk -v want=test -f tools/loc-rs.awk)"
+	@echo "tracked rust lines (library code): $$(git ls-files 'backend/*.rs' 'runtime/*.rs' 'cli/*.rs' | xargs awk -f tools/loc-rs.awk)"
+	@echo "tracked rust lines (test modules): $$(git ls-files 'backend/*.rs' 'runtime/*.rs' 'cli/*.rs' | xargs awk -v want=test -f tools/loc-rs.awk)"
 	@echo "example .to_string() sites: $$(rg -o '\.to_string\(' examples -g '*.pith' | wc -l)"
 	@echo "example manual length loops: $$(rg 'while .*< .*\.len\(\)' examples -g '*.pith' | wc -l)"
 

@@ -24,7 +24,7 @@ pub use struct_rc::*;
 pub use struct_weak::*;
 pub use tls::*;
 
-/// Runtime error trap codes emitted by `cranelift/codegen` into `pith_runtime_error`.
+/// Runtime error trap codes the backends emit into `pith_runtime_error`.
 pub const ERR_DIV_ZERO: i64 = 1;
 pub const ERR_DIV_OVERFLOW: i64 = 2;
 pub const ERR_ALLOC_FAILED: i64 = 3;

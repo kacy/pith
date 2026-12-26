@@ -8,7 +8,7 @@ use crate::pipeline::{
     validate_combined_ir_contract,
 };
 use crate::temp_run::{create_private_dir, run_temp_paths, TempBuildDir};
-use pith_codegen::runtime_imports::RUNTIME_ABI;
+use pith_backend_shared::runtime_table::RUNTIME_ABI;
 use std::fs;
 use std::time::{Duration, SystemTime};
 

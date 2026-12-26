@@ -220,7 +220,7 @@ impl Drop for PStr {
 }
 
 /// [magic][0][len u64][bytes][NUL] in a buffer of exactly that many words,
-/// what `cranelift/codegen/src/lib.rs` writes for a literal.
+/// what `backend/cranelift/src/lib.rs` writes for a literal.
 fn literal_words(bytes: &[u8]) -> Vec<u64> {
     let total = 16 + bytes.len() + 1;
     let mut words = vec![0u64; total.div_ceil(8)];

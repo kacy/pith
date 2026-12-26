@@ -3,7 +3,7 @@
 use crate::driver::{bootstrap_ir_driver_from_seed, find_ir_driver, ir_runtime_abi, IR_ABI_PREFIX};
 use crate::temp_run::describe_exit;
 use crate::toolchain::{apply_compiler_env, combined_output, safe_arg_path};
-use pith_codegen::runtime_imports::RUNTIME_ABI;
+use pith_backend_shared::runtime_table::RUNTIME_ABI;
 use std::env;
 use std::fs;
 use std::process::Command;
@@ -76,7 +76,7 @@ pub(crate) fn driver_failure_message(path: &str, output: &str) -> String {
     format!("Error getting IR: IR driver failed on {}: {}", path, output)
 }
 
-pub(crate) use pith_codegen::ir_consumer::validate_combined_ir_contract;
+pub(crate) use pith_backend_shared::ir::validate_combined_ir_contract;
 
 pub(crate) fn compile_to_object(path: &str, emit_tests: bool) -> Result<(Vec<u8>, usize), String> {
     // the ir driver says nothing when it cannot read its input, which would
@@ -100,9 +100,9 @@ pub(crate) fn check_readable_file(path: &str) -> std::io::Result<()> {
 }
 
 pub(crate) fn object_from_ir(ir_text: &str) -> Result<(Vec<u8>, usize), String> {
-    use pith_codegen::create_codegen;
-    use pith_codegen::finalize_module;
-    use pith_codegen::ir_consumer::compile_from_ir;
+    use pith_backend_cranelift::create_codegen;
+    use pith_backend_cranelift::finalize_module;
+    use pith_backend_cranelift::ir_consumer::compile_from_ir;
 
     // dump before validating: the dump exists to debug bad IR, so it must
     // fire even when (especially when) the contract check rejects it
@@ -120,7 +120,7 @@ pub(crate) fn object_from_ir(ir_text: &str) -> Result<(Vec<u8>, usize), String> 
     validate_combined_ir_contract(ir_text)?;
 
     let mut codegen = create_codegen().map_err(|e| format!("Error creating codegen: {}", e))?;
-    let runtime_funcs = pith_codegen::declare_runtime_functions(&mut codegen.module)
+    let runtime_funcs = pith_backend_cranelift::declare_runtime_functions(&mut codegen.module)
         .map_err(|e| format!("Error declaring runtime: {}", e))?;
     let funcs = compile_from_ir(&mut codegen, ir_text, &runtime_funcs)
         .map_err(|e| format!("Error compiling: {}", e))?;
@@ -144,7 +144,7 @@ pub(crate) fn write_object_and_link(
     obj_path: &str,
     exe_path: &str,
 ) -> Result<(), String> {
-    use pith_codegen::linker::build_executable;
+    use pith_backend_shared::linker::build_executable;
 
     fs::write(obj_path, bytes).map_err(|e| format!("Error writing object: {}", e))?;
     build_executable(obj_path, exe_path)

@@ -3,7 +3,7 @@
 
 use crate::pipeline::{object_from_ir, write_object_and_link};
 use crate::toolchain::{checkout_root, compiler_dirs, installed_lib};
-use pith_codegen::runtime_imports::RUNTIME_ABI;
+use pith_backend_shared::runtime_table::RUNTIME_ABI;
 use std::env;
 use std::fs;
 use std::path::Path;

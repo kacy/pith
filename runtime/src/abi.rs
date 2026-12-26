@@ -1,6 +1,6 @@
 //! Runtime <-> Backend ABI contract hub.
 //!
-//! This module is the single landing page for everything `cranelift/codegen`
+//! This module is the single landing page for everything the backends
 //! assumes about `libpith_runtime.a`: heap object layouts, reference-count
 //! headers, child/element tag spaces, trap error codes, non-function linker
 //! symbols, and the global lock hierarchy.

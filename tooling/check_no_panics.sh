@@ -53,7 +53,7 @@ cd "$repo_root"
 # memory (`transmute`/`forget`) and want the same in-place justification.
 export PITH_PANIC_PATTERN='panic!|expect\(|unreachable!|from_utf8_unchecked|\.unwrap\(\)|std::mem::forget|std::mem::transmute'
 # scanned for `std::process::exit` on top of the pattern above.
-export PITH_EXIT_SCOPE='^(runtime|cranelift/codegen)/src/'
+export PITH_EXIT_SCOPE='^(runtime|backend/[a-z]+)/src/'
 export PITH_EXIT_PATTERN='std::process::exit'
 # a thread the runtime starts any other way than `threads::start` would update
 # counts that the first thread still believes are its own.
@@ -62,11 +62,12 @@ export PITH_THREAD_PATTERN='thread::(spawn|scope|Builder)|pthread_create'
 
 roots=(
   cli/src
-  cranelift/codegen/src
+  backend/cranelift/src
+  backend/shared/src
   runtime/src
 )
 extra_files=(
-  cranelift/codegen/build.rs
+  backend/shared/build.rs
 )
 
 files=()

@@ -695,7 +695,7 @@ gaps are all bounded leaks rather than dangling pointers:
   stored into a container built untagged in the same function, and any
   struct built over an unresolved type parameter (`Bag[<error>]`), whose
   defaults are stored into elsewhere (`check_untagged_stores` in
-  `cranelift/codegen/src/count_check/`).
+  `backend/shared/src/count_check/`).
 - **A result or optional bound to a name can leak its payload.** A boxed `T!`
   lowers to a three-slot shell and `Some(v)` of `T?` lowers to a two-slot shell
   (`none` is null). Releasing a shell without a payload destructor frees those

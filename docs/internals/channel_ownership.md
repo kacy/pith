@@ -73,7 +73,7 @@ garbage handle does.
 
 ## What close does
 
-`pith_channel_close` (`cranelift/runtime/src/concurrency/channel/mod.rs`) sets
+`pith_channel_close` (`runtime/src/concurrency/channel/mod.rs`) sets
 `state.closed`, seals the lock-free ring atomically with `CLOSED_BIT` on
 `enqueue_pos`, publishes `closed_flag`, clears any blocking rendezvous
 `pending_value` (leaving a detached `try_send` deposit for a receiver or

@@ -20,7 +20,7 @@ enforces on values that tasks share are listed in docs/concurrency.md.
 ## The model
 
 Heap strings carry a refcount in their header
-(`cranelift/runtime/src/runtime_core/cstring.rs`). Retain and release are
+(`runtime/src/runtime_core/cstring.rs`). Retain and release are
 no-ops for string literals and null, so emitted code never needs to
 know where a string came from: it can retain or release any string
 register safely.
@@ -52,7 +52,7 @@ Variables:
   same-scope rebindings (such as a string in one branch and an int in another,
   or a list in one match arm and bytes in the next) is alpha-renamed to its own
   monomorphic IR slot (`__sh_<decl_idx>_<name>`) by
-  `self-host/ir_alpha_rename.pith` before IR analysis and lowering (#1548).
+  `compiler/ir_alpha_rename.pith` before IR analysis and lowering (#1548).
   Where a single slot still observes multiple kinds (fallback path
   `ir_kinded_rc_binds`), it gets a side slot recording the kind of the count
   its current value holds, releases outgoing values under the recorded kind,
@@ -447,40 +447,40 @@ keys are strings, and `map.values()` when the values are heap values.
 ## Where the code lives
 
 - The variable rules: statement lowering in
-  `self-host/ir_lower.pith` (binds, assigns, returns) and
-  `self-host/ir_rc_lifecycle.pith`.
+  `compiler/ir_lower.pith` (binds, assigns, returns) and
+  `compiler/ir_rc_lifecycle.pith`.
 - The argument rules: `ir_release_owned_method_args`,
   `ir_release_owned_args` and the call paths near them in
-  `self-host/ir_rc_lifecycle.pith` and `self-host/ir_lower_calls.pith`. The
+  `compiler/ir_rc_lifecycle.pith` and `compiler/ir_lower_calls.pith`. The
   kinds they release are `ir_owned_arg_kind_releases`, the position
   they must not release is the container store's, the callees that
   take a count on their own result instead are
   `ir_method_result_retains_over_args`, and the one whose receiver
   relinquishes its own count into the result (map `take`) is
   `ir_method_result_transfers_count`.
-- The element tags: `ListTypeTag` in `cranelift/runtime/src/collections/list/mod.rs`
-  (documented and re-exported in `cranelift/runtime/src/abi.rs`), the
-  `pith_list_new_*` constructors in `cranelift/runtime/src/collections/list/ctor.rs`,
-  the entries for them in `cranelift/runtime-abi/runtime_functions.txt`,
-  the name mapping in `self-host/ir_metadata.pith`, and the
+- The element tags: `ListTypeTag` in `runtime/src/collections/list/mod.rs`
+  (documented and re-exported in `runtime/src/abi.rs`), the
+  `pith_list_new_*` constructors in `runtime/src/collections/list/ctor.rs`,
+  the entries for them in `runtime/abi/runtime_functions.txt`,
+  the name mapping in `compiler/ir_metadata.pith`, and the
   kind-to-constructor table `ir_list_ctor_for_elem_kind` in
-  `self-host/ir_type_infer.pith`. Adding a tag means updating all five.
+  `compiler/ir_type_infer.pith`. Adding a tag means updating all five.
 - The map value tag: `MapImpl.val_tag` and `adopt_value_tag` in
-  `cranelift/runtime/src/collections/map/mod.rs`, which reuse `ListTypeTag`
+  `runtime/src/collections/map/mod.rs`, which reuse `ListTypeTag`
   and its `retain_element`/`release_element` pair so a map and a list
   can never disagree about what a kind means.
 - The kind-carrying stores: `ListImpl::adopt_element_tag` in
-  `cranelift/runtime/src/collections/list/mod.rs`, the
-  `pith_list_*_value_kind` entry points in `cranelift/runtime/src/collections/list/write.rs`,
+  `runtime/src/collections/list/mod.rs`, the
+  `pith_list_*_value_kind` entry points in `runtime/src/collections/list/write.rs`,
   and `adopt_value_tag` and the `pith_map_insert_*_kind` ones in
-  `cranelift/runtime/src/collections/map/{mod,ops_str,ops_int,ops_bytes}.rs`.
+  `runtime/src/collections/map/{mod,ops_str,ops_int,ops_bytes}.rs`.
   The emitter side is `ir_store_learns_kind`, `ir_list_kind_store_name`,
-  `ir_map_kind_store_name` (`self-host/ir_type_infer.pith`) and
-  `ir_element_tag_code` (`self-host/ir_storage_emit.pith`). That last one
+  `ir_map_kind_store_name` (`compiler/ir_type_infer.pith`) and
+  `ir_element_tag_code` (`compiler/ir_storage_emit.pith`). That last one
   writes the wire codes, which are part of the IR contract and must not be
   renumbered.
-- The runtime counts: `cranelift/runtime/src/runtime_core/` and the
-  per-type files under `cranelift/runtime/src/collections/`.
+- The runtime counts: `runtime/src/runtime_core/` and the
+  per-type files under `runtime/src/collections/`.
 
 If you are adding a statement or call shape, decide explicitly which
 of the rules above applies to every string that flows through it.
@@ -695,7 +695,7 @@ gaps are all bounded leaks rather than dangling pointers:
   stored into a container built untagged in the same function, and any
   struct built over an unresolved type parameter (`Bag[<error>]`), whose
   defaults are stored into elsewhere (`check_untagged_stores` in
-  `cranelift/codegen/src/count_check/`).
+  `backend/shared/src/count_check/`).
 - **A result or optional bound to a name can leak its payload.** A boxed `T!`
   lowers to a three-slot shell and `Some(v)` of `T?` lowers to a two-slot shell
   (`none` is null). Releasing a shell without a payload destructor frees those
@@ -931,7 +931,7 @@ read freed memory (`tests/cases/test_weak_field_store_across_tasks`).
 The lock is needed only when another task can reach the holder. Every
 route to another task marks a struct shared before the other task can see
 it (a spawn's captures, a send, a global, a task's result, a store into a
-shared value; see `cranelift/runtime/src/share.rs`), and nothing clears the
+shared value; see `runtime/src/share.rs`), and nothing clears the
 mark. A read and a store in two different tasks therefore both find their
 holder marked, and both take the lock. An unmarked holder is reachable only
 from the running task, so compiled code tests the mark inline and reads or
@@ -1022,13 +1022,13 @@ reach it, and atomic once it is marked shared. It is marked when it can
 reach another task: through a spawn's captures, a task's result, a channel
 send, a module global, or a store into a struct, list or map that is already
 shared, and everything it reaches is marked with it.
-`cranelift/runtime/src/share.rs` lists the crossings, and `PITH_RC_CHECK=1`
+`runtime/src/share.rs` lists the crossings, and `PITH_RC_CHECK=1`
 aborts a run in which a task updates the plain counts of a struct it did not
 build.
 
 Strings, bytes, lists, maps, sets and closures carry no such mark, and their
 counts are atomic once the process has a second thread. Until then the counts
-of all but closures are plain as well. One flag in `cranelift/runtime/src/threads.rs`
+of all but closures are plain as well. One flag in `runtime/src/threads.rs`
 decides for the whole process, and `threads::start` clears it before it starts
 the first thread. Every thread the runtime starts goes through that function,
 which `make check-no-panics` enforces.

@@ -1,9 +1,9 @@
 # The Pith IR contract
 
 The Pith compiler is split in two. The self-hosted front end
-(`self-host/*.pith`) type-checks a program and lowers it to a small text IR.
-The Rust back end (`cranelift/codegen/src/ir_consumer/`) reads that text and
-hands it to Cranelift for native code. This document is the contract between
+(`compiler/*.pith`) type-checks a program and lowers it to a small text IR.
+The Rust back end reads that text (`backend/shared/src/ir.rs`) and
+hands it to Cranelift for native code (`backend/cranelift/src/ir_consumer/`). This document is the contract between
 them: the instruction set, the type vocabulary, the ABI conventions, and the
 rules about what the consumer accepts and what it rejects.
 
@@ -40,7 +40,7 @@ These appear at module scope. The consumer reads them in the first pass.
 
 ```
 runtime_abi HASH            optional top-level ABI hash stamped by PITH_DUMP_IR
-                            (and tracked in self-host/bootstrap/ir_driver.ir);
+                            (and tracked in compiler/bootstrap/ir_driver.ir);
                             lines starting with `;`, `#`, or `//` are comments.
 string N "content"          a string literal. N is its index; strref refers back to it.
 func NAME NPARAM RETTYPE     opens a function. NPARAM is the parameter count.
@@ -95,7 +95,7 @@ addnsw REG A B                REG = A + B on an Int, where the front end proved
 ```
 
 The consumer narrows or elides overflow checks using the signed `[lo, hi]`
-interval analysis in `cranelift/codegen/src/ir_consumer/passes/nonneg.rs`
+interval analysis in `backend/cranelift/src/ir_consumer/passes/nonneg.rs`
 (`var_ranges`), tracking constants, lengths, bitwise operations, shifts,
 divisions, narrow-type conversions, and `addc`/`subc`/`mulc`/`addnsw` results.
 When both operands are non-negative, `a - b` needs no check, `x * c` compares
@@ -242,7 +242,7 @@ not already in `global_data`. The emitter also keeps globals and locals apart
 by spelling: non-colliding locals, parameters, and pattern bindings reach the
 IR under their written name, colliding nested/sibling/rebound local bindings
 are alpha-renamed to `__sh_<decl_idx>_<name>` by
-`self-host/ir_alpha_rename.pith`, and globals are declared and reached under
+`compiler/ir_alpha_rename.pith`, and globals are declared and reached under
 `__g_<name>` (or `<mod>___g_<name>` for imported modules). Nothing written in
 a source file produces those spellings, so globals and locals never collide,
 and `ir_current_global_symbol` / `ir_global_storage_symbol` are the single
@@ -250,7 +250,7 @@ places the global mapping is applied.
 
 Every imported module emits its own module-prefixed function, global,
 destructor, tracer, lambda, and initializer symbols directly during lowering
-(`ir_local_sym` in `self-host/ir_state.pith`). As modules emit, startup global
+(`ir_local_sym` in `compiler/ir_state.pith`). As modules emit, startup global
 initializers (`<mod>___init_globals_<N>`) are recorded into
 `ir_startup_init_funcs` and tracer registrars
 (`<mod>___cc_register_tracers_m<N>`) are split into
@@ -350,11 +350,11 @@ destructors and enum equality, carry none.
 A user function borrows every parameter: the caller keeps its count. A
 parameter with an `owns` mark is one the function's prologue retains, and
 its exit cleanup gives that count back. Runtime functions differ case by
-case, and `cranelift/runtime-abi/runtime_ownership.txt` says how; `build.rs`
+case, and `runtime/abi/runtime_ownership.txt` says how; `build.rs`
 refuses a runtime function without a row there.
 
 `PITH_CHECK_COUNTS=1 pith build file.pith` also runs the count checker
-(`cranelift/codegen/src/count_check/`) on the marked IR before the
+(`backend/shared/src/count_check/`) on the marked IR before the
 backend drops the marks. It prints, on stderr, how many functions balance,
 how many don't, and how many it couldn't settle, with each unbalanced
 function and the instruction that made the count in question. It checks three
@@ -588,7 +588,7 @@ IR/runtime boundary for different purposes:
 
 **Synthesized `__*` symbol conventions.** Shared magic prefix/name agreements
 between the self-hosted emitter, the Cranelift consumer, and the count checker
-are centralized in `cranelift/codegen/src/ir_symbols.rs` (`__g_`,
+are centralized in `backend/shared/src/ir_symbols.rs` (`__g_`,
 `__cc_register_tracers`, `__init_globals`, `__init_globals_`,
 `__tuple_cascade_`, `__tuple_stack_cascade_`, `__result_arg_release_`,
 `__kinded_release_m`, `__result_unshare_`, `__jf_`, `__loopvar_`,
@@ -601,12 +601,12 @@ support explicit `salloc REG StructName NFIELDS f0 ...` and the legacy
 `call REG StructName NFIELDS f0 ...` construction forms.
 
 **Runtime functions.** The set of runtime functions and their machine signatures
-lives in `cranelift/runtime-abi/runtime_functions.txt`, one
+lives in `runtime/abi/runtime_functions.txt`, one
 `key | symbol | params | returns` row each. `returns` is empty (void), one
 type, or `I64,I64` for a builtin that returns the result pair above; `build.rs`
 rejects any other multi-value return and emits a sorted table in
-`cranelift/codegen/src/runtime_imports.rs` (checked 1:1 against `pith-runtime`
-exports by `cranelift/runtime/src/abi.rs` tests). `cranelift/runtime-abi/runtime_ownership.txt`
+`backend/shared/src/runtime_table.rs` (checked 1:1 against `pith-runtime`
+exports by `runtime/src/abi.rs` tests). `runtime/abi/runtime_ownership.txt`
 documents RC ownership for every runtime function and is checked 1:1 by
 `build.rs` and `abi.rs`.
 
@@ -647,7 +647,7 @@ it always printed. `tests/aborts` pins those diagnostics and exit codes. An
 earlier attempt at inlining `xs[i]` (August 2026) removed 30% of the
 instructions of a self-hosted type-check and still measured 1-3% slower on wall
 clock, so the shape here was accepted only after an interleaved A/B of
-`pith_main check self-host/pith_main.pith` came out neutral (21 pairs, medians
+`pith_main check compiler/pith_main.pith` came out neutral (21 pairs, medians
 within 0.6%). A change to this fast path needs that measurement again; an
 instruction count is not enough.
 
@@ -704,12 +704,13 @@ be. They are the targets for tightening, not settled behavior:
 
 | Concern | File |
 |---------|------|
-| Producing the IR | `self-host/ir_module_emit.pith`, `self-host/ir_lower.pith`, and the `self-host/ir_*.pith` DAG |
-| Combining & validating IR | `self-host/ir_driver.pith` |
-| Consuming & lowering the IR | `cranelift/codegen/src/ir_consumer/` |
-| Static RC count verification | `cranelift/codegen/src/count_check/` |
-| Shared `__*` IR symbol conventions | `cranelift/codegen/src/ir_symbols.rs` |
-| Runtime struct/tag ABI layouts | `cranelift/runtime/src/abi.rs` & `cranelift/runtime/src/child_kind.rs` |
-| Runtime function signatures | `cranelift/runtime-abi/runtime_functions.txt` → `build.rs` |
-| What runtime functions do with counts | `cranelift/runtime-abi/runtime_ownership.txt` → `build.rs` |
+| Producing the IR | `compiler/ir_module_emit.pith`, `compiler/ir_lower.pith`, and the `compiler/ir_*.pith` DAG |
+| Combining & validating IR | `compiler/ir_driver.pith` |
+| Parsing the IR | `backend/shared/src/ir.rs` |
+| Lowering the IR to Cranelift | `backend/cranelift/src/ir_consumer/` |
+| Static RC count verification | `backend/shared/src/count_check/` |
+| Shared `__*` IR symbol conventions | `backend/shared/src/ir_symbols.rs` |
+| Runtime struct/tag ABI layouts | `runtime/src/abi.rs` & `runtime/src/child_kind.rs` |
+| Runtime function signatures | `runtime/abi/runtime_functions.txt` → `build.rs` |
+| What runtime functions do with counts | `runtime/abi/runtime_ownership.txt` → `build.rs` |
 | This contract | This file |

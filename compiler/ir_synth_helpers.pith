@@ -1,0 +1,1365 @@
+# ir_synth_helpers.pith: synthesized lowering helpers for optionals, lambdas,
+# binary comparisons, test assertions, result ABI boxes, select/for/if-let,
+# interface adapters, and named fn-value wrappers.
+#
+# destructors/tracers/share barriers live in ir_dtors_tracers.pith; format-spec
+# and value display emitters live in ir_display_emit.pith; count-checker marks
+# live in ir_count_marks.pith.
+
+from ast import Node, get_node, node_child, node_kind
+from checker import c_argument_widens_to_optional, c_argument_widens_to_result, c_get_expr_type
+from checker_equality import types_structurally_equal
+from types import TID_NONE, get_type_info
+from ir_common import IrForBindingNames
+from ir_metadata import ir_builtin_result_ok_kind
+from ir_builder import ir_builder_append_lines, ir_emit, ir_label, ir_new_temp_name, ir_reg, ir_str, ir_zero_reg
+from ir_state import ir_active_generic_concrete_types, ir_active_generic_params, ir_closure_return_kinds, ir_count_marks, ir_current_func_return_kind, ir_current_impl_type, ir_emit_tests, ir_emitting_main_body, ir_enter_nested_func, ir_func_result_ok_kinds, ir_interface_adapters, ir_interface_decl_index, ir_interface_type_ids, ir_kinded_rc_binds, ir_lambda_bodies, ir_lambda_count, ir_leave_nested_func, ir_local_sym, ir_loop_var_slot_name, ir_named_fn_value_wrappers, ir_optional_tuple_dtor_needed, ir_rc_locals, ir_rcall_current_idx, ir_rcall_defer_idx, ir_rcall_flag_reg, ir_rcall_pair_ready, ir_rcall_val_reg, ir_reset_func_frame, ir_result_reg_funcs, ir_stack_box_built, ir_stack_box_call_idx, ir_struct_names, ir_test_source_file, ir_tuple_local_tid, ir_var_regs, ir_var_types
+from ir_types import ir_alias_target_node, ir_binary_enum_eq_symbol, ir_declared_callable_return_type, ir_list_element_kind, ir_lookup_name_type, ir_lookup_specialized_method, ir_rc_kind, ir_resolve_assoc_type, ir_resolve_type_hint, ir_strip_type_args, ir_type_from_tid
+from ir_symbols import ir_ident_callee, ir_resolve_type_node, ir_specialize_type_name
+from ir_primitives import ir_binary_simple_ir_op, ir_call_arg_expr_index, ir_decode_result_value, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call_text, ir_emit_float_binary, ir_emit_label, ir_emit_optional_none_compare, ir_emit_optional_none_value, ir_emit_optional_optional_compare, ir_emit_optional_owned_some, ir_emit_optional_plain_compare, ir_emit_optional_some_value, ir_emit_result_error_message, ir_emit_result_flag_field, ir_emit_result_value_field, ir_emit_simple_binary, ir_emit_value_eq_for_tid, ir_emit_weak_read, ir_is_float_arithmetic, ir_is_float_comparison, ir_join_arg_regs, ir_kind_is_struct_header, ir_kinded_code, ir_kinded_rebind, ir_optional_value_field, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind, ir_string_release_reg
+from ir_storage_emit import ir_element_tag_code, ir_emit_func_header, ir_emit_name_load, ir_emit_name_store, ir_emit_zero_ret_endfunc
+from ir_collections_ops import ir_for_loop_item_call_name, ir_for_loop_item_return_kind
+from ir_match_emit import ir_emit_match_bindings, ir_emit_match_cond
+from ir_type_infer import ir_binary_op_is_comparison, ir_call_returns_pair, ir_extract_param_type, ir_infer_type, ir_int_op, ir_is_pair_builtin, ir_kind_is_owned_optional_payload, ir_legacy_call_result_wraps, ir_lookup_impl_method_name, ir_param_count, ir_plain_compare_operand_ok, ir_substitute_type_name, ir_temp_name, ir_tuple_elem_kind
+from ir_analysis import ir_ident_is_function_value, ir_optional_tuple_payload_kind
+from ir_rc_lifecycle import ir_attach_result_box_dtor, ir_attach_result_box_dtor_for_tid, ir_emit_clear_result_box_dtor, ir_emit_result_box_release, ir_expr_is_borrowed, ir_extraction_retains, ir_let_unwraps_variant, ir_name_is_weak_read, ir_optional_subject_is_owned, ir_rc_local_kind, ir_release_owned_operand, ir_release_owned_optional_operand
+from ir_count_marks import ir_count_mark_kind, ir_count_mark_name, ir_emit_count_marks
+
+# build a Some that owns its payload. the payload arrives owned either way: a
+# fresh value carries its own count, and a borrowed one is retained here to pair
+# with the destructor's release.
+fn ir_emit_owned_some_taking(value_r: Int, val_idx: Int, payload_kind: String, dtor_kind: String, retain_borrowed: Bool) -> Int:
+    if retain_borrowed and ir_expr_is_borrowed(val_idx):
+        ir_rc_retain_reg(value_r, payload_kind)
+    return ir_emit_optional_owned_some(value_r, dtor_kind)
+
+# build the Some for a value widening into an optional. the shell owns a heap
+# payload; `retain_borrowed` says whether a borrowed value still needs its own
+# count, which a return site has already taken.
+pub fn ir_emit_some_over(value_r: Int, val_idx: Int, retain_borrowed: Bool) -> Int:
+    actual_tid := c_get_expr_type(val_idx)
+    # an optional handed to a deeper optional (`x: Int?` into an `Int??`): the
+    # inner shell is the payload, and the outer shell owns it the way it owns
+    # a tuple payload. the checker's record brought the value here; without it
+    # the kind test above called the inner shell the outer one (#1051).
+    if actual_tid >= 0 and get_type_info(actual_tid).kind == "optional":
+        ir_optional_tuple_dtor_needed = true
+        return ir_emit_owned_some_taking(value_r, val_idx, "tuple", "tuple", retain_borrowed)
+    if actual_tid >= 0 and get_type_info(actual_tid).kind == "result":
+        ir_optional_tuple_dtor_needed = true
+        ir_attach_result_box_dtor_for_tid(value_r, actual_tid)
+        return ir_emit_owned_some_taking(value_r, val_idx, "tuple", "tuple", retain_borrowed)
+    payload_kind := ir_rc_kind(ir_infer_type(val_idx))
+    if ir_kind_is_owned_optional_payload(payload_kind):
+        return ir_emit_owned_some_taking(value_r, val_idx, payload_kind, payload_kind, retain_borrowed)
+    # a genuine tuple payload owns whatever its elements hold. the signature
+    # names the destructor emitted for that shape, and is "" for anything that
+    # is not a tuple, so it decides on its own.
+    tuple_kind := ir_optional_tuple_payload_kind(actual_tid)
+    if tuple_kind.len() > 0:
+        return ir_emit_owned_some_taking(value_r, val_idx, "tuple", tuple_kind, retain_borrowed)
+    return ir_emit_optional_some_value(value_r)
+
+# capture kind codes for pith_closure_set_capture_kind (runtime/src/child_kind.rs)
+
+# the runtime tag telling a closure how to release a captured slot when
+# the closure is freed. matches the CLOSURE_TAG_* constants in the
+# runtime; 0 means a plain value with nothing to release.
+fn ir_closure_capture_tag(kind: String) -> Int:
+    if kind == "string":
+        return 1
+    if kind == "list":
+        return 2
+    if kind == "map":
+        return 3
+    if kind == "set":
+        return 4
+    if kind == "bytes":
+        return 5
+    if kind == "struct":
+        return 6
+    # a tuple (an optional, result, or tuple literal) is a struct-header
+    # allocation, so the struct tag releases it correctly, through
+    # pith_struct_release and the box's own attached dtor. without this
+    # the capture retains the box (ir_rc_retain_reg handles "tuple") but
+    # tags it 0, so the closure never lets go of it.
+    if kind == "tuple":
+        return 6
+    if kind == "closure":
+        return 7
+    if kind == "weak":
+        return 8
+    # a captured channel handle: the closure holds one owner count
+    if kind == "channel":
+        return 9
+    # a captured Mutex, WaitGroup, Semaphore or AtomicInt: one owner count
+    if kind == "sync":
+        return 10
+    return 0
+
+# a stack closure is never released, so it takes no count on what it
+# captures: `borrowed` stores every capture untagged.
+pub fn ir_emit_lambda_capture_setup(closure_r: Int, captures: List[String], borrowed: Bool, result_cap_tids: Map[String, Int]):
+    for capture_name, i in captures:
+        cap_val := ir_reg()
+        # this reads the enclosing scope, so a captured loop variable has to
+        # come from the loop's own slot, not the function local it shadows.
+        # for a weak local this hands over the BARE target pointer (the
+        # slot's raw value, not a liveness-resolved optional), which is the
+        # whole point: the closure refers to the target without owning it.
+        ir_emit_name_load(cap_val, capture_name)
+        slot := ir_reg()
+        ir_emit("iconst {slot} {i}")
+        # the closure environment keeps its own count on captured rc values
+        # so the origin scope's cleanup cannot pull them out from under it;
+        # the tag lets the closure drop that count when it is freed. a weak
+        # local overrides the type-derived kind: its type reads optional,
+        # but the slot holds a raw pointer counted on the WEAK count, so the
+        # closure takes (and later drops) a weak reference instead.
+        mut cap_kind := ir_rc_kind(ir_lookup_name_type(capture_name))
+        if ir_name_is_weak_read(capture_name):
+            cap_kind = "weak"
+        if cap_kind.len() > 0 and not borrowed:
+            if cap_kind == "tuple":
+                mut res_tid := ir_tuple_local_tid.get_default(capture_name, -1)
+                if res_tid < 0:
+                    res_tid = result_cap_tids.get_default(capture_name, -1)
+                if res_tid >= 0:
+                    ir_attach_result_box_dtor_for_tid(cap_val, res_tid)
+            ir_rc_retain_reg(cap_val, cap_kind)
+            tag_r := ir_reg()
+            ir_emit("iconst {tag_r} {ir_closure_capture_tag(cap_kind)}")
+            ir_emit_call_text(ir_reg(), "pith_closure_set_env_rc", "void", 4, " {closure_r} {slot} {cap_val} {tag_r}")
+        else:
+            ir_emit_call3(ir_reg(), "__closure_set_env", "void", closure_r, slot, cap_val)
+
+## emit lambda hidden param.
+pub fn ir_emit_lambda_hidden_param():
+    closure_r := ir_reg()
+    ir_var_regs.insert("__closure", closure_r)
+    ir_emit("param __closure word")
+
+## emit lambda capture loads.
+pub fn ir_emit_lambda_capture_loads(captures: List[String]):
+    closure_r := ir_var_regs["__closure"]
+    for capture_name, i in captures:
+        cap_r := ir_reg()
+        slot_r := ir_reg()
+        ir_emit("iconst {slot_r} {i}")
+        ir_emit_call2(cap_r, "__closure_get_env", "unknown", closure_r, slot_r)
+        ir_var_regs.insert(capture_name, cap_r)
+        ir_emit("store {capture_name} {cap_r}")
+
+fn ir_emit_binary_neq(result_reg: Int, left_r: Int, right_r: Int, is_str_op: Bool, is_bytes_op: Bool):
+    if is_str_op:
+        eq_r := ir_reg()
+        ir_emit_call2(eq_r, "__str_eq", "bool", left_r, right_r)
+        one_r := ir_reg()
+        ir_emit("iconst {one_r} 1")
+        ir_emit("sub {result_reg} {one_r} {eq_r}")
+        return
+    if is_bytes_op:
+        eq_r := ir_reg()
+        ir_emit_call2(eq_r, "bytes_eq", "bool", left_r, right_r)
+        one_r := ir_reg()
+        ir_emit("iconst {one_r} 1")
+        ir_emit("sub {result_reg} {one_r} {eq_r}")
+        return
+    ir_emit("neq {result_reg} {left_r} {right_r}")
+
+# `none == none` / `none != none`, answered as a constant. returns -1 when
+# either side is anything other than a bare `none`.
+pub fn ir_try_emit_none_to_none_compare(node: Node) -> Int:
+    if node.children.len() < 2:
+        return -1
+    if node_kind(node.children[0]) != "none_lit":
+        return -1
+    if node_kind(node.children[1]) != "none_lit":
+        return -1
+    r := ir_reg()
+    if node.value == "eq":
+        ir_emit("iconst {r} 1")
+    else:
+        ir_emit("iconst {r} 0")
+    return r
+
+## true when `node` is an `==` / `!=` handled by `ir_emit_optional_binary_compare`.
+pub fn ir_binary_is_optional_compare(node: Node) -> Bool:
+    op := node.value
+    if (op != "eq" and op != "neq") or node.children.len() < 2:
+        return false
+    left_tid := c_get_expr_type(node.children[0])
+    right_tid := c_get_expr_type(node.children[1])
+    left_info := get_type_info(left_tid)
+    right_info := get_type_info(right_tid)
+    left_node := get_node(node.children[0])
+    right_node := get_node(node.children[1])
+    left_holds_shell := left_info.kind == "optional" or (left_tid == TID_NONE and left_node.kind != "none_lit")
+    right_holds_shell := right_info.kind == "optional" or (right_tid == TID_NONE and right_node.kind != "none_lit")
+    if left_node.kind == "none_lit" and right_holds_shell:
+        return true
+    if right_node.kind == "none_lit" and left_holds_shell:
+        return true
+    if left_info.kind == "optional" and right_info.kind == "optional" and left_info.inner >= 0 and right_info.inner >= 0 and (left_info.inner == right_info.inner or types_structurally_equal(left_info.inner, right_info.inner)):
+        return true
+    if left_info.kind == "optional" and left_info.inner >= 0 and ir_plain_compare_operand_ok(right_tid, right_info):
+        return true
+    if right_info.kind == "optional" and right_info.inner >= 0 and ir_plain_compare_operand_ok(left_tid, left_info):
+        return true
+    return false
+
+# `==` / `!=` where at least one operand is an Optional. a raw pointer eq would
+# compare heap addresses, so compare by (is_some, value) instead. Covers a none
+# literal against an optional and `T? == T?`. returns -1 when neither operand
+# is an optional comparison, leaving the value-operator path to handle it.
+pub fn ir_emit_optional_binary_compare(node: Node, r: Int, left_r: Int, right_r: Int) -> Int:
+    op := node.value
+    left_tid := c_get_expr_type(node.children[0])
+    right_tid := c_get_expr_type(node.children[1])
+    left_info := get_type_info(left_tid)
+    right_info := get_type_info(right_tid)
+    left_node := get_node(node.children[0])
+    right_node := get_node(node.children[1])
+    # a binding declared with a bare `none` and no annotation carries the none
+    # type rather than an optional one, but it still holds a real shell: the
+    # bind allocates the same two-slot tuple an annotated optional does. so it
+    # belongs on this path too. without it the comparison fell through to a raw
+    # pointer eq against zero, which the shell's address never satisfies, and
+    # `b == none` answered false for a binding that held nothing. the literal
+    # itself is excluded, leaving `none == none` on the path that already
+    # handles it.
+    left_holds_shell := left_info.kind == "optional" or (left_tid == TID_NONE and left_node.kind != "none_lit")
+    right_holds_shell := right_info.kind == "optional" or (right_tid == TID_NONE and right_node.kind != "none_lit")
+    if op == "eq" or op == "neq":
+        if left_node.kind == "none_lit" and right_holds_shell:
+            ir_emit_optional_none_compare(r, op, right_r)
+            ir_release_owned_optional_operand(node.children[1], right_r)
+            return r
+        if right_node.kind == "none_lit" and left_holds_shell:
+            ir_emit_optional_none_compare(r, op, left_r)
+            ir_release_owned_optional_operand(node.children[0], left_r)
+            return r
+        # T? == T?: raw pointer eq would compare heap addresses, not contents.
+        # compare by (is_some, value) so callers can put an Optional inside
+        # assert_eq or a generic container without silently getting identity.
+        # Optional type ids are not interned (add_type_info doesn't dedupe),
+        # so match by inner type rather than by tid.
+        if left_info.kind == "optional" and right_info.kind == "optional" and left_info.inner >= 0 and right_info.inner >= 0 and (left_info.inner == right_info.inner or types_structurally_equal(left_info.inner, right_info.inner)):
+            ir_emit_optional_optional_compare(r, op, left_r, right_r, left_tid)
+            ir_release_owned_optional_operand(node.children[0], left_r)
+            ir_release_owned_optional_operand(node.children[1], right_r)
+            return r
+        # T? == T, the widened mixed comparison: compare is_some and the
+        # payload against the bare value. Deliberately the LAST arm: every
+        # both-sides-optional recovery above must get first refusal. a fresh
+        # string on the plain side dies with the compare, the same rule the
+        # value operator applies to its operands.
+        if left_info.kind == "optional" and left_info.inner >= 0 and ir_plain_compare_operand_ok(right_tid, right_info):
+            ir_emit_optional_plain_compare(r, op, left_r, right_r, left_tid)
+            ir_release_owned_operand(node.children[1], right_r, ir_infer_type(node.children[1]))
+            ir_release_owned_optional_operand(node.children[0], left_r)
+            return r
+        if right_info.kind == "optional" and right_info.inner >= 0 and ir_plain_compare_operand_ok(left_tid, left_info):
+            ir_emit_optional_plain_compare(r, op, right_r, left_r, right_tid)
+            ir_release_owned_operand(node.children[0], left_r, ir_infer_type(node.children[0]))
+            ir_release_owned_optional_operand(node.children[1], right_r)
+            return r
+    return -1
+
+## emit value binary.
+pub fn ir_emit_value_binary(node: Node, r: Int, left_r: Int, right_r: Int) -> Int:
+    op := node.value
+    int_op := ir_int_op(c_get_expr_type(node.children[0]), op)
+    if int_op != op:
+        ir_emit("{int_op} {r} {left_r} {right_r}")
+        return r
+    left_type := ir_infer_type(node.children[0])
+    right_type := ir_infer_type(node.children[1])
+    is_str_op := left_type == "string" or right_type == "string"
+    is_bytes_op := left_type == "bytes" and right_type == "bytes"
+    is_float_op := left_type == "float" or right_type == "float"
+    if is_float_op and (ir_is_float_arithmetic(op) or ir_is_float_comparison(op)):
+        ir_emit_float_binary(r, op, left_r, right_r)
+        return r
+    if op == "add" and is_str_op:
+        ir_emit("concat {r} {left_r} {right_r}")
+        # owned operands (nested concats, interpolations, fresh method
+        # results) are garbage once copied into the new buffer; borrowed
+        # operands keep their owner's count. literals release as no-ops.
+        ir_release_owned_operand(node.children[0], left_r, left_type)
+        ir_release_owned_operand(node.children[1], right_r, right_type)
+    elif op == "eq":
+        if is_str_op:
+            ir_emit_call2(r, "__str_eq", "bool", left_r, right_r)
+            ir_release_owned_operand(node.children[0], left_r, left_type)
+            ir_release_owned_operand(node.children[1], right_r, right_type)
+        elif is_bytes_op:
+            ir_emit_call2(r, "bytes_eq", "bool", left_r, right_r)
+            ir_release_owned_operand(node.children[0], left_r, left_type)
+            ir_release_owned_operand(node.children[1], right_r, right_type)
+        else:
+            enum_eq_sym := ir_binary_enum_eq_symbol(node)
+            if enum_eq_sym.len() > 0:
+                # boxed enum values are pointers; a raw eq is identity, not
+                # equality; call the per-enum (or per-generic-instance) helper
+                ir_emit_call2(r, enum_eq_sym, "bool", left_r, right_r)
+                # a box built for the comparison (`s == Wrap.Plain`) dies with it
+                ir_release_owned_operand(node.children[0], left_r, left_type)
+                ir_release_owned_operand(node.children[1], right_r, right_type)
+            else:
+                left_tid := c_get_expr_type(node.children[0])
+                if left_tid >= 0 and (get_type_info(left_tid).kind == "tuple" or get_type_info(left_tid).kind == "result"):
+                    eq_r := ir_emit_value_eq_for_tid(left_tid, left_r, right_r)
+                    ir_emit("add {r} {eq_r} {ir_zero_reg()}")
+                    ir_release_owned_operand(node.children[0], left_r, left_type)
+                    ir_release_owned_operand(node.children[1], right_r, right_type)
+                else:
+                    ir_emit_simple_binary(r, "eq", left_r, right_r)
+    elif op == "neq":
+        enum_eq_sym := ir_binary_enum_eq_symbol(node)
+        if enum_eq_sym.len() > 0:
+            eq_r := ir_reg()
+            ir_emit_call2(eq_r, enum_eq_sym, "bool", left_r, right_r)
+            zr := ir_reg()
+            ir_emit("iconst {zr} 0")
+            ir_emit("eq {r} {eq_r} {zr}")
+            ir_release_owned_operand(node.children[0], left_r, left_type)
+            ir_release_owned_operand(node.children[1], right_r, right_type)
+        else:
+            left_tid := c_get_expr_type(node.children[0])
+            if not is_str_op and not is_bytes_op and left_tid >= 0 and (get_type_info(left_tid).kind == "tuple" or get_type_info(left_tid).kind == "result"):
+                eq_r := ir_emit_value_eq_for_tid(left_tid, left_r, right_r)
+                zr := ir_reg()
+                ir_emit("iconst {zr} 0")
+                ir_emit("eq {r} {eq_r} {zr}")
+                ir_release_owned_operand(node.children[0], left_r, left_type)
+                ir_release_owned_operand(node.children[1], right_r, right_type)
+            else:
+                ir_emit_binary_neq(r, left_r, right_r, is_str_op, is_bytes_op)
+                if is_str_op or is_bytes_op:
+                    ir_release_owned_operand(node.children[0], left_r, left_type)
+                    ir_release_owned_operand(node.children[1], right_r, right_type)
+    else:
+        simple_op := ir_binary_simple_ir_op(op)
+        if simple_op.len() > 0:
+            if is_str_op and ir_binary_op_is_comparison(simple_op):
+                # ordered string comparison calls the runtime: the simple
+                # op would compare the two pointers, which "works" only by
+                # allocation-address luck
+                if simple_op == "lt":
+                    ir_emit_call2(r, "pith_cstring_lt", "bool", left_r, right_r)
+                elif simple_op == "lte":
+                    ir_emit_call2(r, "pith_cstring_lte", "bool", left_r, right_r)
+                elif simple_op == "gt":
+                    ir_emit_call2(r, "pith_cstring_lt", "bool", right_r, left_r)
+                else:
+                    ir_emit_call2(r, "pith_cstring_lte", "bool", right_r, left_r)
+                ir_release_owned_operand(node.children[0], left_r, left_type)
+                ir_release_owned_operand(node.children[1], right_r, right_type)
+            else:
+                ir_emit_simple_binary(r, simple_op, left_r, right_r)
+        else:
+            ir_emit("iconst {r} 0")
+    return r
+
+# a violated assertion ends the process. under the test runner that process is
+# the child running one test, so the parent records a failure and the remaining
+# tests still run; in an ordinary build it is the program, because carrying on
+# past an invariant the code just declared is the silent-wrong this language
+# refuses. the two cases lower the same way, which is what lets an assertion sit
+# in a helper called from either.
+fn ir_test_assert_fail():
+    one_r := ir_reg()
+    ir_emit("iconst {one_r} 1")
+    exit_r := ir_reg()
+    ir_emit_call1(exit_r, "exit", "unknown", one_r)
+
+## test assert fail return.
+pub fn ir_test_assert_fail_return():
+    ir_test_assert_fail()
+    one_r := ir_reg()
+    ir_emit("iconst {one_r} 1")
+    ir_emit("ret {one_r}")
+
+fn ir_assert_eq_operand_type(node: Node, child_idx: Int) -> String:
+    if node.children.len() <= child_idx:
+        return ""
+    mut expr_idx := node.children[child_idx]
+    child_node := get_node(expr_idx)
+    if child_node.kind == "arg" and child_node.children.len() > 0:
+        expr_idx = child_node.children[0]
+    return ir_infer_type(expr_idx)
+
+# tell the runner where an assertion that is about to fail sits. only a test
+# build emits this, and only on the failing branch, so an ordinary program's ir
+# is untouched and a passing assertion costs nothing. the position reaches the
+# machine-readable record; without it a failure names a message and no place.
+fn ir_emit_test_fail_site(node: Node):
+    if not ir_emit_tests:
+        return
+    # a call node is positioned where its callee starts, which is where every
+    # diagnostic in this compiler points and where a reader of the record
+    # expects to look.
+    file_r := ir_reg()
+    ir_emit("strref {file_r} {ir_str(ir_test_source_file)}")
+    line_r := ir_reg()
+    ir_emit("iconst {line_r} {node.line}")
+    col_r := ir_reg()
+    ir_emit("iconst {col_r} {node.col}")
+    ir_emit_call3(ir_reg(), "pith_test_fail_site", "unknown", file_r, line_r, col_r)
+
+## emit test assert.
+pub fn ir_emit_test_assert(node: Node, arg_regs: List[Int]) -> Int:
+    ok_l := ir_label()
+    fail_l := ir_label()
+    ir_emit("brif {arg_regs[0]} {ok_l} {fail_l}")
+    ir_emit_label(fail_l)
+    ir_emit_test_fail_site(node)
+    assert_r := ir_reg()
+    ir_emit_call1(assert_r, "assert", "unknown", arg_regs[0])
+    ir_test_assert_fail()
+    ir_emit_label(ok_l)
+    r := ir_reg()
+    ir_emit("iconst {r} 0")
+    return r
+
+# the kind that drives assert_eq's value comparison and its decoded failure
+# message. string wins so a string-vs-int typo still compares as text; otherwise
+# the most specific known collection/scalar kind is used.
+fn ir_assert_eq_kind(left: String, right: String) -> String:
+    if left == "string" or right == "string":
+        return "string"
+    if left == "bytes" or right == "bytes":
+        return "bytes"
+    if left == "list_string" or right == "list_string":
+        return "list_string"
+    if left == "list" or right == "list":
+        return "list"
+    if left == "float" or right == "float":
+        return "float"
+    if left == "bool" or right == "bool":
+        return "bool"
+    return "int"
+
+# the kind code pith_assert_eq_fail uses to decode both sides for the message.
+fn ir_assert_eq_kind_code(kind: String) -> Int:
+    if kind == "float":
+        return 1
+    if kind == "string":
+        return 2
+    if kind == "bytes":
+        return 3
+    if kind == "bool":
+        return 4
+    if kind == "list":
+        return 5
+    if kind == "list_string":
+        return 6
+    return 0
+
+# assert_eq and assert_ne share every line but which branch of the comparison
+# is the failing one and which reporter decodes it. keeping them together is
+# what stops the pair drifting apart: assert_ne used to lower to a bare runtime
+# call that compared handles and did not exit, so it passed on equal strings and
+# failed on equal-content ones, in silence either way.
+pub fn ir_emit_test_assert_eq(node: Node, arg_regs: List[Int], want_equal: Bool) -> Int:
+    kind := ir_assert_eq_kind(ir_assert_eq_operand_type(node, 1), ir_assert_eq_operand_type(node, 2))
+    lhs_idx := ir_call_arg_expr_index(node.children[1])
+    rhs_idx := ir_call_arg_expr_index(node.children[2])
+    lhs_node := get_node(lhs_idx)
+    rhs_node := get_node(rhs_idx)
+    lhs_tid := c_get_expr_type(lhs_idx)
+    rhs_tid := c_get_expr_type(rhs_idx)
+    lhs_is_opt := lhs_tid >= 0 and get_type_info(lhs_tid).kind == "optional"
+    rhs_is_opt := rhs_tid >= 0 and get_type_info(rhs_tid).kind == "optional"
+    mut cmp_r := -1
+    if lhs_node.kind == "none_lit" and rhs_is_opt:
+        cmp_r = ir_reg()
+        ir_emit_optional_none_compare(cmp_r, "eq", arg_regs[1])
+    elif rhs_node.kind == "none_lit" and lhs_is_opt:
+        cmp_r = ir_reg()
+        ir_emit_optional_none_compare(cmp_r, "eq", arg_regs[0])
+    elif lhs_is_opt and rhs_is_opt:
+        cmp_r = ir_reg()
+        ir_emit_optional_optional_compare(cmp_r, "eq", arg_regs[0], arg_regs[1], lhs_tid)
+    elif lhs_is_opt and rhs_tid >= 0:
+        cmp_r = ir_reg()
+        ir_emit_optional_plain_compare(cmp_r, "eq", arg_regs[0], arg_regs[1], lhs_tid)
+    elif rhs_is_opt and lhs_tid >= 0:
+        cmp_r = ir_reg()
+        ir_emit_optional_plain_compare(cmp_r, "eq", arg_regs[1], arg_regs[0], rhs_tid)
+    elif lhs_tid >= 0:
+        cmp_r = ir_emit_value_eq_for_tid(lhs_tid, arg_regs[0], arg_regs[1])
+    else:
+        cmp_r = ir_reg()
+        if kind == "string":
+            ir_emit_call2(cmp_r, "__str_eq", "bool", arg_regs[0], arg_regs[1])
+        elif kind == "bytes":
+            ir_emit_call2(cmp_r, "bytes_eq", "bool", arg_regs[0], arg_regs[1])
+        elif kind == "list_string":
+            ir_emit_call2(cmp_r, "pith_list_eq_string", "bool", arg_regs[0], arg_regs[1])
+        elif kind == "list":
+            ir_emit_call2(cmp_r, "pith_list_eq_scalar", "bool", arg_regs[0], arg_regs[1])
+        elif kind == "float":
+            ir_emit_simple_binary(cmp_r, "feq", arg_regs[0], arg_regs[1])
+        else:
+            ir_emit_simple_binary(cmp_r, "eq", arg_regs[0], arg_regs[1])
+    ok_l := ir_label()
+    fail_l := ir_label()
+    if want_equal:
+        ir_emit("brif {cmp_r} {ok_l} {fail_l}")
+    else:
+        ir_emit("brif {cmp_r} {fail_l} {ok_l}")
+    ir_emit_label(fail_l)
+    ir_emit_test_fail_site(node)
+    kind_r := ir_reg()
+    ir_emit("iconst {kind_r} {ir_assert_eq_kind_code(kind)}")
+    reporter := if want_equal: "pith_assert_eq_fail" else: "pith_assert_ne_fail"
+    fail_r := ir_reg()
+    ir_emit_call3(fail_r, reporter, "unknown", arg_regs[0], arg_regs[1], kind_r)
+    ir_test_assert_fail()
+    ir_emit_label(ok_l)
+    r := ir_reg()
+    ir_emit("iconst {r} 0")
+    return r
+
+# wrap a raw index-search result (a valid index or -1) as an Optional[Int].
+# emits: iconst 0; ge cmp raw 0; if cmp then Some(raw) else None. reuses
+# the existing optional-tuple builders so the layout matches the rest of
+# the ABI.
+pub fn ir_emit_index_search_to_optional(raw_r: Int) -> Int:
+    zero_r := ir_reg()
+    ir_emit("iconst {zero_r} 0")
+    found_r := ir_reg()
+    ir_emit("gte {found_r} {raw_r} {zero_r}")
+    some_l := ir_label()
+    none_l := ir_label()
+    merge_l := ir_label()
+    result_name := ir_temp_name("__idx_opt_result")
+    default_r := ir_reg()
+    ir_emit("iconst {default_r} 0")
+    ir_emit("store {result_name} {default_r}")
+    ir_emit("brif {found_r} {some_l} {none_l}")
+    ir_emit("label " + some_l)
+    some_tuple := ir_emit_optional_some_value(raw_r)
+    ir_emit("store {result_name} {some_tuple}")
+    ir_emit("jmp " + merge_l)
+    ir_emit("label " + none_l)
+    none_tuple := ir_emit_optional_none_value()
+    ir_emit("store {result_name} {none_tuple}")
+    ir_emit("label " + merge_l)
+    out_r := ir_reg()
+    ir_emit("load {out_r} {result_name}")
+    return out_r
+
+# `Channel[T](n)` lowers to pith_channel_new(capacity, payload_tag). the
+# capacity defaults to 0 (a rendezvous channel) when the program gave none. the
+# payload tag is the element-tag code of T, recorded on the channel because a
+# binding keeps only "channel" and this call is the one site that knows T; it is
+# what lets a free release values that were never received. a payload the tables
+# do not count (a plain value, or a type this body cannot resolve) is tag 0,
+# which frees nothing.
+pub fn ir_push_channel_ctor_args(call_idx: Int, arg_regs: List[Int], explicit_generic_types: List[String]):
+    if arg_regs.len() == 0:
+        zero_r := ir_reg()
+        ir_emit("iconst {zero_r} 0")
+        arg_regs.push(zero_r)
+    mut payload_tag := 0
+    call_tid := c_get_expr_type(call_idx)
+    if call_tid >= 0 and get_type_info(call_tid).kind == "channel":
+        inner_tid := get_type_info(call_tid).inner
+        if inner_tid >= 0 and get_type_info(inner_tid).kind != "type_param":
+            payload_tag = ir_element_tag_code(ir_rc_kind(ir_type_from_tid(inner_tid)))
+    if payload_tag == 0 and explicit_generic_types.len() > 0:
+        mut elem_name := ir_substitute_type_name(explicit_generic_types[0])
+        spec := ir_specialize_type_name(elem_name, ir_active_generic_params, ir_active_generic_concrete_types)
+        if spec.len() > 0:
+            elem_name = spec
+        mut rc_k := ir_rc_kind(elem_name)
+        if rc_k.len() == 0:
+            rc_k = ir_rc_kind(ir_resolve_type_hint(elem_name))
+        payload_tag = ir_element_tag_code(rc_k)
+    tag_r := ir_reg()
+    ir_emit("iconst {tag_r} {payload_tag}")
+    arg_regs.push(tag_r)
+
+# a call through a local that holds a known lambda, emitted as a direct call to
+# the lambda's symbol. the lambda's abi takes the closure as its first parameter
+# (that is where its captures live), so the handle goes in front of the written
+# arguments. the handle is a plain load, borrowed for the call, and arg_regs
+# is left alone so the caller's owned-argument release still lines up with the
+# written arguments.
+pub fn ir_emit_devirtualized_call(r: Int, lambda_symbol: String, ret_type: String, handle_name: String, arg_regs: List[Int]):
+    handle_r := ir_reg()
+    ir_emit_name_load(handle_r, handle_name)
+    ir_emit_call_text(r, lambda_symbol, ret_type, arg_regs.len() + 1, " {handle_r}{ir_join_arg_regs(arg_regs)}")
+
+## emit tuple literal stores.
+pub fn ir_emit_tuple_literal_stores(tuple_r: Int, elem_regs: List[Int], elem_nodes: List[Int]):
+    for elem_reg, i in elem_regs:
+        if i < elem_nodes.len():
+            tuple_kind := ir_tuple_elem_kind(elem_nodes[i])
+            # a fresh element transfers its count into the tuple; only a
+            # borrow needs a retain, mirroring struct construction. the
+            # tuple's destructor releases the slot on free either way. a
+            # widened element is the shell built for it, which is fresh.
+            if tuple_kind.len() > 0 and ir_expr_is_borrowed(elem_nodes[i]) and not c_argument_widens_to_optional(elem_nodes[i]) and not c_argument_widens_to_result(elem_nodes[i]):
+                ir_rc_retain_reg(elem_reg, tuple_kind)
+            ir_attach_result_box_dtor(elem_reg, elem_nodes[i])
+        ir_emit("sstore {tuple_r} {i} {elem_reg}")
+
+fn ir_emit_result_tuple(is_ok_r: Int, ok_r: Int, err_r: Int) -> Int:
+    count_r := ir_reg()
+    ir_emit("iconst {count_r} 3")
+    result_r := ir_reg()
+    ir_emit_call1(result_r, "__struct_alloc", "struct:tuple", count_r)
+    ir_emit("sstore {result_r} 0 {is_ok_r}")
+    ir_emit("sstore {result_r} 1 {ok_r}")
+    ir_emit("sstore {result_r} 2 {err_r}")
+    return result_r
+
+## emit ok result tuple.
+pub fn ir_emit_ok_result_tuple(ok_r: Int) -> Int:
+    one := ir_reg()
+    ir_emit("iconst {one} 1")
+    return ir_emit_result_tuple(one, ok_r, ir_zero_reg())
+
+## emit err result tuple.
+pub fn ir_emit_err_result_tuple(err_r: Int) -> Int:
+    zero := ir_zero_reg()
+    return ir_emit_result_tuple(zero, zero, err_r)
+
+## emit result reg call.
+pub fn ir_emit_result_reg_call(r: Int, fname: String, arg_count: Int, arg_text: String) -> Int:
+    flag_r := ir_reg()
+    val_r := ir_reg()
+    mut payload_kind := "int"
+    if ir_func_result_ok_kinds.contains_key(fname):
+        payload_kind = ir_func_result_ok_kinds[fname]
+    elif ir_is_pair_builtin(fname):
+        payload_kind = ir_builtin_result_ok_kind(fname)
+    mut line := "rcall {flag_r} {val_r} {fname} {payload_kind} {arg_count}"
+    if arg_text.len() > 0:
+        line = line + arg_text
+    ir_emit(line)
+    if ir_rcall_current_idx >= 0 and ir_rcall_current_idx == ir_rcall_defer_idx:
+        ir_rcall_pair_ready = true
+        ir_rcall_flag_reg = flag_r
+        ir_rcall_val_reg = val_r
+        return r
+    return ir_emit_result_reg_box(flag_r, val_r)
+
+# fold an rcall's (flag, payload) pair into a three-slot result box: the
+# payload register holds the ok value on the ok path and the error on the err
+# path, so each arm stores it in its own slot. ownership transfers into the
+# box with no extra count, the same as a callee-built box.
+fn ir_emit_result_reg_box(flag_r: Int, val_r: Int) -> Int:
+    if ir_rcall_current_idx >= 0 and ir_rcall_current_idx == ir_stack_box_call_idx:
+        return ir_emit_stack_result_box(flag_r, val_r)
+    temp_name := ir_new_temp_name("rreg_box")
+    ir_var_types.insert(temp_name, "tuple")
+    ok_l := ir_label()
+    err_l := ir_label()
+    merge_l := ir_label()
+    ir_emit("brif {flag_r} {ok_l} {err_l}")
+    ir_emit_label(ok_l)
+    ok_tuple := ir_emit_ok_result_tuple(val_r)
+    ir_emit("store {temp_name} {ok_tuple}")
+    ir_emit("jmp " + merge_l)
+    ir_emit_label(err_l)
+    err_tuple := ir_emit_err_result_tuple(val_r)
+    ir_emit("store {temp_name} {err_tuple}")
+    ir_emit_label(merge_l)
+    r := ir_reg()
+    ir_emit("load {r} {temp_name}")
+    return r
+
+# the same three-slot box in a stack slot of the frame, for a local that only
+# reads it (ir_stack_tuple_binds). the flag picks which slot the payload goes
+# in, as the heap version's two arms do.
+fn ir_emit_stack_result_box(flag_r: Int, val_r: Int) -> Int:
+    ir_stack_box_built = true
+    box_r := ir_reg()
+    ir_emit("tuple_stack {box_r} 3")
+    zero_r := ir_zero_reg()
+    ir_emit("sstore {box_r} 0 {flag_r}")
+    ok_l := ir_label()
+    err_l := ir_label()
+    merge_l := ir_label()
+    ir_emit("brif {flag_r} {ok_l} {err_l}")
+    ir_emit_label(ok_l)
+    ir_emit("sstore {box_r} 1 {val_r}")
+    ir_emit("sstore {box_r} 2 {zero_r}")
+    ir_emit("jmp " + merge_l)
+    ir_emit_label(err_l)
+    ir_emit("sstore {box_r} 1 {zero_r}")
+    ir_emit("sstore {box_r} 2 {val_r}")
+    ir_emit_label(merge_l)
+    return box_r
+
+# the result of call `idx` in the shape the checker typed it: a legacy
+# single-register result wrapped as a pair or a box, or `r` unchanged when no
+# wrap applies
+pub fn ir_wrap_legacy_call_result(r: Int, ret_type: String, callee_name: String, idx: Int, uses_result_abi: Bool) -> Int:
+    if not ir_legacy_call_result_wraps(idx, uses_result_abi, ret_type):
+        return r
+    if ret_type != "float" and idx == ir_rcall_defer_idx:
+        return ir_emit_wrapped_legacy_pair(r, ret_type, callee_name)
+    return ir_emit_wrapped_legacy_result(r, ret_type, callee_name, idx)
+
+# hand a legacy single-register result straight to the pair handshake:
+# decode the sentinel into (flag, payload) registers with no box on either
+# arm. the err payload is the same static message string the box path
+# stores, so the consumer's release path sees nothing new. float stays on
+# the box path; its payload cannot travel an int-typed temp.
+fn ir_emit_wrapped_legacy_pair(raw_r: Int, legacy_kind: String, callee_name: String) -> Int:
+    flag_temp := ir_new_temp_name("lp_flag")
+    val_temp := ir_new_temp_name("lp_val")
+    zero_r := ir_reg()
+    ir_emit("iconst {zero_r} 0")
+    cond_r := ir_reg()
+    ir_emit("neq {cond_r} {raw_r} {zero_r}")
+    ok_l := ir_label()
+    err_l := ir_label()
+    merge_l := ir_label()
+    ir_emit("brif {cond_r} {ok_l} {err_l}")
+    ir_emit_label(ok_l)
+    mut ok_r := raw_r
+    if legacy_kind == "result_int" or legacy_kind == "result_bool":
+        ok_r = ir_decode_result_value(raw_r, legacy_kind)
+    one_r := ir_reg()
+    ir_emit("iconst {one_r} 1")
+    ir_emit("store {flag_temp} {one_r}")
+    ir_emit("store {val_temp} {ok_r}")
+    ir_emit("jmp " + merge_l)
+    ir_emit_label(err_l)
+    zf_r := ir_reg()
+    ir_emit("iconst {zf_r} 0")
+    ir_emit("store {flag_temp} {zf_r}")
+    ir_emit("store {val_temp} {ir_emit_result_error_message(callee_name)}")
+    ir_emit_label(merge_l)
+    flag_r := ir_reg()
+    ir_emit("load {flag_r} {flag_temp}")
+    val_r := ir_reg()
+    ir_emit("load {val_r} {val_temp}")
+    ir_rcall_pair_ready = true
+    ir_rcall_flag_reg = flag_r
+    ir_rcall_val_reg = val_r
+    return raw_r
+
+# call_idx is the call the raw value came from; a bind that keeps its result
+# box on the stack (ir_stack_tuple_binds) marks that call.
+pub fn ir_emit_wrapped_legacy_result(raw_r: Int, legacy_kind: String, callee_name: String, call_idx: Int) -> Int:
+    if call_idx >= 0 and call_idx == ir_stack_box_call_idx and legacy_kind != "float":
+        return ir_emit_wrapped_legacy_stack_box(raw_r, legacy_kind, callee_name)
+    temp_name := ir_new_temp_name("legacy_result")
+    ir_var_types.insert(temp_name, "tuple")
+    zero_r := ir_reg()
+    if legacy_kind == "float":
+        ir_emit("fconst {zero_r} 0.0")
+    else:
+        ir_emit("iconst {zero_r} 0")
+    cond_r := ir_reg()
+    ir_emit("neq {cond_r} {raw_r} {zero_r}")
+    ok_l := ir_label()
+    err_l := ir_label()
+    merge_l := ir_label()
+    ir_emit("brif {cond_r} {ok_l} {err_l}")
+    ir_emit_label(ok_l)
+    mut ok_r := raw_r
+    if legacy_kind == "result_int" or legacy_kind == "result_bool":
+        ok_r = ir_decode_result_value(raw_r, legacy_kind)
+    ok_tuple := ir_emit_ok_result_tuple(ok_r)
+    ir_emit("store {temp_name} {ok_tuple}")
+    ir_emit("jmp " + merge_l)
+    ir_emit_label(err_l)
+    err_tuple := ir_emit_err_result_tuple(ir_emit_result_error_message(callee_name))
+    ir_emit("store {temp_name} {err_tuple}")
+    ir_emit_label(merge_l)
+    r := ir_reg()
+    ir_emit("load {r} {temp_name}")
+    return r
+
+# the legacy sentinel decoded into a stack box: zero is the error, carrying
+# the same static message the heap box gets
+fn ir_emit_wrapped_legacy_stack_box(raw_r: Int, legacy_kind: String, callee_name: String) -> Int:
+    ir_stack_box_built = true
+    zero_r := ir_zero_reg()
+    flag_r := ir_reg()
+    ir_emit("neq {flag_r} {raw_r} {zero_r}")
+    box_r := ir_reg()
+    ir_emit("tuple_stack {box_r} 3")
+    ir_emit("sstore {box_r} 0 {flag_r}")
+    ok_l := ir_label()
+    err_l := ir_label()
+    merge_l := ir_label()
+    ir_emit("brif {flag_r} {ok_l} {err_l}")
+    ir_emit_label(ok_l)
+    mut ok_r := raw_r
+    if legacy_kind == "result_int" or legacy_kind == "result_bool":
+        ok_r = ir_decode_result_value(raw_r, legacy_kind)
+    ir_emit("sstore {box_r} 1 {ok_r}")
+    ir_emit("sstore {box_r} 2 {zero_r}")
+    ir_emit("jmp " + merge_l)
+    ir_emit_label(err_l)
+    ir_emit("sstore {box_r} 1 {zero_r}")
+    ir_emit("sstore {box_r} 2 {ir_emit_result_error_message(callee_name)}")
+    ir_emit_label(merge_l)
+    return box_r
+
+## emit result field access.
+pub fn ir_emit_result_field_access(idx: Int, obj_r: Int, fname: String) -> Int:
+    obj_tid := c_get_expr_type(node_child(idx, 0))
+    if obj_tid >= 0:
+        obj_info := get_type_info(obj_tid)
+        if obj_info.kind == "result":
+            if fname == "ok":
+                return ir_emit_result_value_field(obj_r, obj_tid, "ok")
+            if fname == "err":
+                return ir_emit_result_value_field(obj_r, obj_tid, "err")
+            if fname == "is_ok" or fname == "is_err":
+                return ir_emit_result_flag_field(obj_r, fname)
+    return -1
+
+fn ir_select_probe_arm_indices(node: Node) -> List[Int]:
+    mut probe_arms: List[Int] := []
+    for arm_idx in node.children:
+        arm_node := get_node(arm_idx)
+        if arm_node.kind == "select_recv_arm" or arm_node.kind == "select_send_arm":
+            probe_arms.push(arm_idx)
+    return probe_arms
+
+## parsed arms of a `select` expression (probe arms, timeout arm, default arm).
+pub struct IrSelectParts:
+    pub probe_arms: List[Int]
+    pub timeout_idx: Int
+    pub default_idx: Int
+
+## collect select parts.
+pub fn ir_collect_select_parts(node: Node) -> IrSelectParts:
+    mut timeout_idx := -1
+    mut default_idx := -1
+    for child in node.children:
+        arm_node := get_node(child)
+        if arm_node.kind == "select_timeout_arm" and timeout_idx < 0:
+            timeout_idx = child
+        elif arm_node.kind == "select_default_arm" and default_idx < 0:
+            default_idx = child
+    return IrSelectParts(ir_select_probe_arm_indices(node), timeout_idx, default_idx)
+
+## emit select offset.
+pub fn ir_emit_select_offset(probe_count: Int) -> String:
+    if probe_count <= 1:
+        return ""
+    offset_name := ir_new_temp_name("select_offset")
+    count_r := ir_reg()
+    ir_emit("iconst {count_r} {probe_count}")
+    seed_r := ir_reg()
+    ir_emit_call1(seed_r, "pith_select_next_index", "int", count_r)
+    ir_emit("store {offset_name} {seed_r}")
+    return offset_name
+
+fn ir_advance_select_offset(probe_count: Int, offset_name: String):
+    if probe_count <= 1:
+        return
+    next_offset_r := ir_reg()
+    cur_offset_r := ir_reg()
+    one_r := ir_reg()
+    count_r := ir_reg()
+    ir_emit("load {cur_offset_r} {offset_name}")
+    ir_emit("iconst {one_r} 1")
+    ir_emit("iconst {count_r} {probe_count}")
+    next_sum_r := ir_reg()
+    ir_emit("add {next_sum_r} {cur_offset_r} {one_r}")
+    ir_emit("mod {next_offset_r} {next_sum_r} {count_r}")
+    ir_emit("store {offset_name} {next_offset_r}")
+
+## emit select wait.
+pub fn ir_emit_select_wait(loop_l: String, probe_count: Int, offset_name: String):
+    ir_advance_select_offset(probe_count, offset_name)
+    delay_r := ir_reg()
+    ir_emit("iconst {delay_r} 1")
+    sleep_r := ir_reg()
+    ir_emit_call1(sleep_r, "sleep", "unknown", delay_r)
+    ir_emit("jmp " + loop_l)
+
+# the method declarations of an interface, in declaration order: the slot
+# layout.
+pub fn ir_interface_methods(iface_name: String) -> List[Int]:
+    mut methods: List[Int] := []
+    base := ir_strip_type_args(iface_name)
+    if not ir_interface_decl_index.contains_key(base):
+        return methods
+    for child in get_node(ir_interface_decl_index[base]).children:
+        kind := get_node(child).kind
+        if kind == "fn_sig" or kind == "fn_decl":
+            methods.push(child)
+    return methods
+
+## interface method names.
+pub fn ir_interface_method_names(iface_name: String) -> List[String]:
+    mut names: List[String] := []
+    for method_idx in ir_interface_methods(iface_name):
+        names.push(get_node(method_idx).value)
+    return names
+
+## interface type id.
+pub fn ir_interface_type_id(concrete: String) -> Int:
+    if not ir_interface_type_ids.contains_key(concrete):
+        ir_interface_type_ids.insert(concrete, ir_interface_type_ids.len() + 1)
+    return ir_interface_type_ids[concrete]
+
+# the function an interface value's slot for the method declared at
+# method_idx points at. a slot is called with calli, which expects the boxed
+# result, so a method on the register pair is reached through an adapter
+# that boxes its result (ir_emit_interface_adapters).
+pub fn ir_interface_slot_target(concrete: String, method_idx: Int) -> String:
+    mname := get_node(method_idx).value
+    mut symbol := ir_lookup_specialized_method(concrete, mname)
+    if symbol.len() == 0:
+        symbol = ir_lookup_impl_method_name(concrete, mname)
+    if not ir_result_reg_funcs.contains_key(symbol):
+        return symbol
+    ir_interface_adapters.insert(symbol, ir_param_count(method_idx) + 1)
+    return ir_interface_adapter_name(symbol)
+
+# a `.` cannot appear in a name written in source, so the adapter's symbol
+# cannot collide with one.
+fn ir_interface_adapter_name(symbol: String) -> String:
+    return symbol + ".iface"
+
+# one adapter per register-pair method an interface value of this module
+# points at: it takes the method's parameters, calls it, and returns the
+# pair folded into the result box a calli caller owns, exactly as the method
+# would under the box abi. the parameters are borrowed, as a method's are.
+pub fn ir_emit_interface_adapters():
+    for symbol in ir_interface_adapters.keys().sort():
+        param_count := ir_interface_adapters[symbol]
+        ir_prepare_func_emission("tuple")
+        ir_emit_func_header(ir_interface_adapter_name(symbol), param_count, "tuple")
+        mut arg_regs: List[Int] := []
+        mut i := 0
+        while i < param_count:
+            ir_emit_named_param("__arg_" + i.to_string(), "")
+            i += 1
+        i = 0
+        while i < param_count:
+            arg_r := ir_reg()
+            ir_emit("load {arg_r} __arg_{i}")
+            arg_regs.push(arg_r)
+            i += 1
+        box_r := ir_emit_result_reg_call(ir_reg(), symbol, param_count, ir_join_arg_regs(arg_regs))
+        ir_emit("ret {box_r}")
+        ir_emit_count_marks()
+        ir_emit("endfunc")
+
+## emit lambda params.
+pub fn ir_emit_lambda_params(params: List[String], param_types: List[String]):
+    for param, i in params:
+        lr := ir_reg()
+        bare := param.strip_suffix(" mut").unwrap_or(param)
+        ir_var_regs.insert(bare, lr)
+        mut ptype := ""
+        if i < param_types.len():
+            ptype = param_types[i]
+        if ptype.len() > 0 and ptype != "unknown":
+            ir_var_types.insert(bare, ptype)
+        ir_emit("param " + bare + ir_param_kind_suffix(ptype))
+
+## emit lambda default return.
+pub fn ir_emit_lambda_default_return():
+    ir_emit_zero_ret_endfunc()
+
+# named functions need a small adapter so they can travel through the same
+# closure abi lambdas already use.
+pub fn ir_named_function_value_wrapper(idx: Int, target_name: String) -> String:
+    if ir_named_fn_value_wrappers.contains_key(target_name):
+        return ir_named_fn_value_wrappers[target_name]
+
+    wrapper_name := ir_local_sym("__fnval_" + ir_lambda_count.to_string())
+    ir_lambda_count += 1
+    tid := c_get_expr_type(idx)
+    info := get_type_info(tid)
+    mut ret_type := ir_declared_callable_return_type(target_name)
+    if ret_type.len() == 0:
+        ret_type = "unknown"
+
+    saved := ir_enter_nested_func()
+    mut param_count := 1
+    if info.kind == "function":
+        param_count = info.param_types.len() + 1
+    ir_emit_func_header(wrapper_name, param_count, ret_type)
+    ir_emit_lambda_hidden_param()
+
+    mut arg_names: List[String] := []
+    if info.kind == "function":
+        for i in 0..info.param_types.len():
+            arg_name := "__arg_{i}"
+            arg_names.push(arg_name)
+            ir_emit_named_param(arg_name, "")
+
+    mut arg_regs: List[Int] := []
+    for arg_name in arg_names:
+        arg_r := ir_reg()
+        ir_emit("load {arg_r} {arg_name}")
+        arg_regs.push(arg_r)
+
+    if ret_type == "void":
+        call_r := ir_reg()
+        ir_emit_call_text(call_r, target_name, "void", arg_regs.len(), ir_join_arg_regs(arg_regs))
+        zero_r := ir_reg()
+        ir_emit("iconst {zero_r} 0")
+        ir_emit("ret {zero_r}")
+    else:
+        mut call_r := ir_reg()
+        if ir_call_returns_pair(target_name):
+            # a pair-returning target reached through a fn value: the wrapper
+            # itself keeps the box convention, so fold the pair into a box.
+            call_r = ir_emit_result_reg_call(call_r, target_name, arg_regs.len(), ir_join_arg_regs(arg_regs))
+        else:
+            ir_emit_call_text(call_r, target_name, ret_type, arg_regs.len(), ir_join_arg_regs(arg_regs))
+        ir_emit("ret {call_r}")
+    ir_emit_lambda_default_return()
+    ir_leave_nested_func(saved)
+    ir_named_fn_value_wrappers.insert(target_name, wrapper_name)
+    return wrapper_name
+
+## emit ident load.
+pub fn ir_emit_ident_load(idx: Int, name: String) -> Int:
+    r := ir_reg()
+    if ir_ident_is_function_value(idx, name):
+        callee := ir_ident_callee(name)
+        wrapper_name := ir_named_function_value_wrapper(idx, callee.name)
+        ir_emit("closure_ref {r} {wrapper_name}")
+        return r
+    # normal variables and globals still load through storage; threadlocal
+    # globals route through the tls runtime inside ir_emit_name_load.
+    ir_emit_name_load(r, name)
+    # a weak local's slot (or a weak binding captured from the enclosing
+    # function) holds the bare target pointer, so every read resolves
+    # liveness fresh through pith_struct_weak_load and hands back the
+    # optional the checker typed it as: Some(target) while it is alive,
+    # none once it has been reclaimed.
+    if ir_name_is_weak_read(name):
+        return ir_emit_weak_read(r)
+    return r
+
+# on main's error-return paths, print the error and exit 1 before the ret:
+# err_is_string routes a typed error to a generic message instead of reading a
+# non-string pointer.
+pub fn ir_emit_main_error_report(err_r: Int, err_is_string: Bool):
+    if not ir_emitting_main_body:
+        return
+    flag_r := ir_reg()
+    flag_v := if err_is_string: "1" else: "0"
+    ir_emit("iconst {flag_r} {flag_v}")
+    ir_emit_call2(ir_reg(), "pith_main_error_exit", "int", err_r, flag_r)
+
+# settle an error leaving main without building a dead result box after the
+# diverging report: release the owned error value so count_check stays balanced,
+# then emit the unreachable zero return.
+pub fn ir_emit_main_error_exit(err_r: Int, err_kind: String):
+    ir_emit_main_error_report(err_r, err_kind == "string")
+    if err_kind.len() > 0:
+        ir_rc_release_reg(err_r, err_kind)
+    ir_emit_main_zero_ret()
+
+# main's exit through a result box that holds an error, owned by this frame.
+# the error outlives the box it came in, so the box goes first and nothing
+# but the error is live when the report ends the process.
+pub fn ir_emit_main_box_error_exit(box_r: Int, box_tid: Int):
+    err_r := ir_emit_result_value_field(box_r, box_tid, "err")
+    err_kind := ir_rc_kind(ir_result_field_kind(box_tid, "err"))
+    ir_rc_retain_reg(err_r, err_kind)
+    ir_emit_result_box_release(box_r, box_tid)
+    ir_emit_main_error_report(err_r, err_kind == "string")
+    ir_rc_release_reg(err_r, err_kind)
+    ir_emit_main_zero_ret()
+
+## emit main zero ret.
+pub fn ir_emit_main_zero_ret():
+    zero_r := ir_reg()
+    ir_emit("iconst {zero_r} 0")
+    ir_emit("ret {zero_r}")
+
+# propagate `err_r` out of the current function as its error return: the
+# two-register pair when the function uses the register ABI, a fresh error
+# box otherwise. cleanup must already have run at the call site.
+pub fn ir_emit_ret_err_value(err_r: Int):
+    if ir_current_func_return_kind == "result_reg":
+        zf := ir_reg()
+        ir_emit("iconst {zf} 0")
+        ir_emit("ret2 {zf} {err_r}")
+    else:
+        ir_emit("ret {ir_emit_err_result_tuple(err_r)}")
+
+## emit for loop value binding.
+pub fn ir_emit_for_loop_value_binding(value_name: String, index_name: String, item_kind: String, iter_name: String, index_name_internal: String):
+    it_r := ir_reg()
+    ir_emit("load {it_r} {iter_name}")
+    idx_r := ir_reg()
+    ir_emit("load {idx_r} {index_name_internal}")
+    elem_r := ir_reg()
+    item_ret_kind := ir_for_loop_item_return_kind(item_kind)
+    ir_emit_call2(elem_r, ir_for_loop_item_call_name(item_kind), item_ret_kind, it_r, idx_r)
+    # always register the loop variable as a local, even when its element type
+    # is unknown (as in a generic body where the element is T). otherwise a loop
+    # var whose name matches a module function is mistaken for that function and
+    # loaded as a fn-value. "unknown" carries no rc kind, so this is release-safe.
+    ir_var_types.insert(value_name, item_ret_kind)
+    ir_emit_name_store(value_name, elem_r)
+    if index_name.len() > 0:
+        idx_val := ir_reg()
+        ir_emit("load {idx_val} {index_name_internal}")
+        ir_emit_name_store(index_name, idx_val)
+        ir_var_types.insert(index_name, "int")
+
+# if let / while let share the match machinery: a variant pattern uses the
+# match condition and binding emitters, a bare binding tests an optional's
+# flag and extracts its value.
+pub fn ir_emit_let_cond(pat_idx: Int, subj_r: Int, subj_idx: Int) -> Int:
+    pat := get_node(pat_idx)
+    if pat.kind == "pat_binding":
+        r := ir_reg()
+        ir_emit_optional_none_compare(r, "neq", subj_r)
+        return r
+    if ir_let_unwraps_variant(pat_idx, subj_idx):
+        # a variant pattern on an optional enum matches only a some whose
+        # payload is that variant. a none's payload reads as 0, which is no
+        # enum to test, so the variant test runs on the some branch only.
+        temp := ir_new_temp_name("let_variant")
+        some_r := ir_reg()
+        ir_emit_optional_none_compare(some_r, "neq", subj_r)
+        ir_emit("store {temp} {some_r}")
+        test_l := ir_label()
+        done_l := ir_label()
+        ir_emit("brif {some_r} {test_l} {done_l}")
+        ir_emit_label(test_l)
+        payload_r := ir_optional_value_field(subj_r, c_get_expr_type(subj_idx))
+        ir_emit("store {temp} {ir_emit_match_cond(pat_idx, payload_r)}")
+        ir_emit("jmp " + done_l)
+        ir_emit_label(done_l)
+        r := ir_reg()
+        ir_emit("load {r} {temp}")
+        return r
+    return ir_emit_match_cond(pat_idx, subj_r)
+
+## emit let bindings.
+pub fn ir_emit_let_bindings(pat_idx: Int, subj_r: Int, subj_idx: Int):
+    pat := get_node(pat_idx)
+    if ir_let_unwraps_variant(pat_idx, subj_idx):
+        # the payload is a borrow of the shell; the match binders give each
+        # rc binding its own count, as they do on a plain enum subject
+        payload_r := ir_optional_value_field(subj_r, c_get_expr_type(subj_idx))
+        ir_emit_match_bindings(pat_idx, payload_r, "")
+        return
+    if pat.kind == "pat_binding":
+        subj_tid := c_get_expr_type(subj_idx)
+        val_r := ir_optional_value_field(subj_r, subj_tid)
+        ir_var_regs.insert(pat.value, val_r)
+        mut kinded_bound := false
+        if subj_tid >= 0:
+            info := get_type_info(subj_tid)
+            if info.kind == "optional" and info.inner >= 0:
+                inner_kind := ir_type_from_tid(info.inner)
+                if inner_kind.len() > 0:
+                    ir_var_types.insert(pat.value, inner_kind)
+                # give the binding its own count on an rc payload, asking the
+                # shared counted-extraction gate the other extraction
+                # spellings ask: the subject's shell or cascade can die while
+                # the binding lives on, and the exit cleanup (or a return's
+                # transfer) releases what the binding holds. the
+                # release-of-previous mirrors ir_bind_owned_rc_payload (zero
+                # on first reach, a stale payload when a loop rebinds the
+                # name), and a name this frame does not track skips it,
+                # keeping the retain as a bounded leak in the safe direction.
+                # the tracked test is the positive one ir_emit_bind_stmt asks,
+                # not the untracked list: that list is the ENCLOSING
+                # function's, and a lambda body (which is its own frame and
+                # tracks nothing) read it and emitted a load of a name the
+                # lambda has no slot for.
+                # a tuple payload (an inner optional shell) is skipped on
+                # the same terms the prepass poisons it: its count belongs to
+                # its owner and the binding is an uncounted view.
+                rc_kind := ir_rc_kind(inner_kind)
+                if ir_kinded_rc_binds.contains(pat.value):
+                    # a kinded name counts the payload under its kind unless
+                    # it is the uncounted tuple view, and records which.
+                    mut taken := ""
+                    if rc_kind != "tuple" and ir_kinded_code(rc_kind) > 0 and ir_extraction_retains(subj_idx, rc_kind, ir_optional_subject_is_owned(subj_idx)):
+                        ir_rc_retain_reg(val_r, rc_kind)
+                        taken = rc_kind
+                    ir_kinded_rebind(pat.value, taken)
+                    kinded_bound = true
+                elif rc_kind.len() > 0 and rc_kind != "tuple":
+                    if ir_extraction_retains(subj_idx, rc_kind, ir_optional_subject_is_owned(subj_idx)):
+                        ir_rc_retain_reg(val_r, rc_kind)
+                    if ir_rc_local_kind(pat.value).len() > 0:
+                        old_r := ir_reg()
+                        ir_emit("load {old_r} {pat.value}")
+                        ir_rc_release_reg(old_r, rc_kind)
+        if not kinded_bound and ir_kinded_rc_binds.contains(pat.value):
+            ir_kinded_rebind(pat.value, "")
+        ir_emit("store {pat.value} {val_r}")
+        return
+    ir_emit_match_bindings(pat_idx, subj_r, "")
+
+# the count checker's view of a list or string loop's slots: the index and
+# length are ints, the iterable is held for the loop (owned when the loop
+# took its own count), and the variable either owns its element or borrows it
+# from the iterable. the borrow is the claim ir_subtree_keeps_storage makes.
+pub fn ir_emit_for_loop_marks(node: Node, fid: Int, names: IrForBindingNames, item_kind: String, iter_type: String, iter_release_kind: String, owns_value: Bool, value_kind: String):
+    ft := "__for_iter_{fid}"
+    ir_emit("mark kind __for_idx_{fid} int")
+    ir_emit("mark kind __for_len_{fid} int")
+    mut iter_kind := ir_rc_kind(iter_type)
+    if iter_release_kind.len() > 0:
+        iter_kind = iter_release_kind
+        ir_emit("mark owns " + ft + " " + ir_count_mark_kind(iter_kind))
+    if iter_kind.len() == 0:
+        iter_kind = "unknown"
+    ir_emit("mark kind " + ft + " " + ir_count_mark_kind(iter_kind))
+    if names.index_name.len() > 0:
+        ir_emit("mark kind " + ir_loop_var_slot_name(fid, names.index_name) + " int")
+    if names.value_name.len() == 0:
+        return
+    value_slot := ir_loop_var_slot_name(fid, names.value_name)
+    if owns_value:
+        ir_emit("mark owns " + value_slot + " " + ir_count_mark_kind(value_kind))
+        return
+    mut elem_kind := ""
+    if item_kind != "char":
+        elem_kind = ir_rc_kind(ir_substitute_type_name(ir_list_element_kind(node.children[0])))
+    if elem_kind.len() == 0:
+        ir_emit("mark kind " + value_slot + " int")
+        return
+    ir_emit("mark kind " + value_slot + " " + ir_count_mark_kind(elem_kind))
+    ir_emit("mark borrow " + value_slot + " " + ft)
+
+## emit count-checker slot marks for a `for k, v in map:` loop.
+pub fn ir_emit_for_map_kv_marks(fid: Int, names: IrForBindingNames, key_type: String, val_type: String):
+    ir_emit("mark kind __for_idx_{fid} int")
+    ir_emit("mark kind __for_len_{fid} int")
+    ir_emit("mark owns __for_iter_{fid} struct")
+    ir_emit("mark kind __for_iter_{fid} struct")
+    ir_emit("mark kind __for_keys_{fid} list")
+    ir_emit("mark kind __for_vals_{fid} list")
+    if names.value_name.len() > 0:
+        key_slot := ir_loop_var_slot_name(fid, names.value_name)
+        key_rc := ir_rc_kind(key_type)
+        if key_rc.len() > 0:
+            ir_emit("mark kind " + key_slot + " " + ir_count_mark_kind(key_rc))
+        else:
+            ir_emit("mark kind " + key_slot + " int")
+    if names.index_name.len() > 0:
+        val_slot := ir_loop_var_slot_name(fid, names.index_name)
+        val_rc := ir_rc_kind(val_type)
+        if val_rc.len() > 0:
+            ir_emit("mark kind " + val_slot + " " + ir_count_mark_kind(val_rc))
+        else:
+            ir_emit("mark kind " + val_slot + " int")
+
+## emit count-checker marks for a values-only map loop (`for _, v in m:`).
+pub fn ir_emit_for_map_values_marks(fid: Int, val_name: String, val_type: String):
+    ir_emit("mark kind __for_idx_{fid} int")
+    ir_emit("mark kind __for_len_{fid} int")
+    ir_emit("mark owns __for_iter_{fid} list")
+    ir_emit("mark kind __for_iter_{fid} list")
+    if val_name.len() > 0:
+        val_slot := ir_loop_var_slot_name(fid, val_name)
+        val_rc := ir_rc_kind(val_type)
+        if val_rc.len() > 0:
+            ir_emit("mark kind " + val_slot + " " + ir_count_mark_kind(val_rc))
+        else:
+            ir_emit("mark kind " + val_slot + " int")
+
+## say that a map loop's value variable borrows from the map the loop names,
+## the claim ir_for_map_borrows_values makes.
+pub fn ir_emit_for_map_borrow_mark(node: Node, fid: Int, val_name: String, val_type: String):
+    if val_name.len() > 0 and ir_rc_kind(val_type).len() > 0:
+        ir_emit("mark borrow " + ir_loop_var_slot_name(fid, val_name) + " " + ir_count_mark_name(get_node(node.children[0]).value))
+
+fn ir_record_closure_param_return(param_idx: Int):
+    node := get_node(param_idx)
+    if node.kind != "param" or node.children.len() == 0:
+        return
+    tn := get_node(ir_alias_target_node(node.children[0]))
+    if tn.kind != "fn_type" or tn.children.len() == 0:
+        return
+    # a fn_type node's last child wraps its return type in a "returns"
+    # node; a fn type without one returns nothing
+    last := get_node(tn.children[tn.children.len() - 1])
+    if last.kind != "returns" or last.children.len() == 0:
+        return
+    ret_kind := ir_resolve_type_node(last.children[0])
+    if ret_kind.len() > 0:
+        ir_closure_return_kinds.insert(node.value, ret_kind)
+
+## emit named param.
+pub fn ir_emit_named_param(name: String, param_type: String):
+    r := ir_reg()
+    # a `mut` parameter's node value carries the flag (`p mut`), which the
+    # consumer reads off the param line. the name the body uses is the bare
+    # one: keyed with the flag, nothing could find the parameter, so a body
+    # that reassigned it never took ownership of the new value and leaked it.
+    bare := name.strip_suffix(" mut").unwrap_or(name)
+    ir_var_regs.insert(bare, r)
+    if param_type.len() > 0:
+        ir_var_types.insert(bare, param_type)
+    ir_emit("param " + name + ir_param_kind_suffix(param_type))
+
+# the word after a param line's name that tells the consumer whether the
+# parameter carries a Float: " float", " word" for a kind that is never one,
+# or "" when the type is not known here (the consumer then infers it from the
+# body). without it the consumer took every parameter of a function that did
+# any float math for a Float, and lowered `a * b` on two Ints as a float
+# multiply of their bit patterns.
+fn ir_param_kind_suffix(param_type: String) -> String:
+    if param_type == "float":
+        return " float"
+    if param_type == "int" or param_type == "bool" or param_type == "string" or param_type == "bytes" or param_type == "tuple" or param_type == "closure" or param_type == "channel" or param_type == "task":
+        return " word"
+    if param_type == "list" or param_type == "list_string" or param_type == "map" or param_type == "map_int" or param_type == "set" or param_type == "set_int":
+        return " word"
+    if param_type.starts_with("struct:") or param_type.starts_with("opaque:") or ir_struct_names.contains_key(param_type):
+        return " word"
+    return ""
+
+## emit fn params.
+pub fn ir_emit_fn_params(fn_idx: Int):
+    node := get_node(fn_idx)
+    nk := node.children
+    for child in nk:
+        cn := get_node(child)
+        if cn.kind == "param":
+            mut ptype := ir_extract_param_type(child)
+            # inside an impl method, an associated-type param (`x: Item`)
+            # resolves to the bound type so it gets the right arc treatment
+            if ir_current_impl_type.len() > 0:
+                ptype = ir_resolve_assoc_type(ir_current_impl_type, ptype)
+            ptype = ir_substitute_type_name(ptype)
+            ir_emit_named_param(cn.value, ptype)
+            ir_record_closure_param_return(child)
+
+## emit fn params with types.
+pub fn ir_emit_fn_params_with_types(fn_idx: Int, param_types: List[String]):
+    node := get_node(fn_idx)
+    mut param_idx := 0
+    for child in node.children:
+        cn := get_node(child)
+        if cn.kind == "param":
+            mut param_type := ""
+            if param_idx < param_types.len():
+                param_type = param_types[param_idx]
+            ir_emit_named_param(cn.value, param_type)
+            ir_record_closure_param_return(child)
+            param_idx += 1
+
+## reset per-function IR emission frame state for a function returning `ret_type`.
+pub fn ir_prepare_func_emission(ret_type: String):
+    ir_reset_func_frame(ret_type)
+
+## append all buffered lambda function bodies into the module IR stream.
+pub fn ir_append_lambda_bodies():
+    bodies: List[String] := ir_lambda_bodies
+    ir_builder_append_lines(bodies)

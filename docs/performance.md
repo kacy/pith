@@ -83,7 +83,7 @@ in PR #1632), while trailing `bgrep`'s `mmap`-backed single-file scans; `pfd`
 beats `fd` on four of six rows and leads `bfd` on `std/` and single-worker
 `/usr/include .h`; and `pdu` runs `4.1x` faster than GNU `du` on `/usr/include`
 (`18.24` vs `75.59 ms` after PR #1632's cross-worker hardlink deduplication,
-matching `du -sb` to the exact byte) and beats `bdu` on `std/`, `self-host/`,
+matching `du -sb` to the exact byte) and beats `bdu` on `std/`, `compiler/`,
 and single-worker `/usr/include`. Because Blood's HTTP, gRPC, database, and
 protocol libraries live as separate monorepo packages rather than built-in
 `std` modules and have no ports in our server suites, the server and protocol

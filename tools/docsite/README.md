@@ -23,7 +23,7 @@ Three Pith modules and three asset files:
 | `assets/app.css` | One accent, light and dark from the same tokens |
 | `assets/app.js` | Routing, filtering, command palette |
 
-The extractor follows the same rules as `pith doc` (`self-host/docgen.pith`):
+The extractor follows the same rules as `pith doc` (`compiler/docgen.pith`):
 a module's leading comment block is its header, and the comment lines directly
 above a declaration document it. It reads more than the CLI prints, because a
 page has room where a terminal listing does not:

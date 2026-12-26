@@ -32,7 +32,7 @@
 set -u
 
 PITH=${PITH:-./target/release/pith}
-WRAPPER=${PITH_WRAPPER:-./self-host/pith_main}
+WRAPPER=${PITH_WRAPPER:-./compiler/pith_main}
 FIXTURE=tests/testrunner/fixture.pith
 EXPECTED_DIR=tests/testrunner/expected
 UPDATE=${PITH_TEST_GOLDEN_UPDATE:-0}

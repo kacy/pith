@@ -14,11 +14,11 @@
 # warnings prints "ok" and nothing else there.
 #
 # usage: tooling/generic_body_dryrun.sh [file ...]
-# with no arguments it covers tests/cases, examples, std and self-host.
+# with no arguments it covers tests/cases, examples, std and compiler.
 set -u
 shopt -s globstar nullglob
 
-checker=./self-host/pith_main
+checker=./compiler/pith_main
 if [ ! -x "$checker" ]; then
     echo "no $checker: run make self-host first" >&2
     exit 2
@@ -26,7 +26,7 @@ fi
 
 files=("$@")
 if [ ${#files[@]} -eq 0 ]; then
-    files=(tests/cases/*.pith examples/*.pith std/**/*.pith self-host/*.pith)
+    files=(tests/cases/*.pith examples/*.pith std/**/*.pith compiler/*.pith)
 fi
 
 findings=$(mktemp "${TMPDIR:-/tmp}/generic-dryrun.XXXXXX")

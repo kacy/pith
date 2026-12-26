@@ -345,8 +345,8 @@ sets those and needs to know nothing about the flags.
 
 Both the native binary and the self-hosted compiler forward test flags in any
 position (before or after the file, or with no file inside a package directory),
-so `self-host/pith_main test <file> --tag fast --json` and
-`self-host/pith_main test --tag fast --json <file>` select the same tests as
+so `compiler/pith_main test <file> --tag fast --json` and
+`compiler/pith_main test --tag fast --json <file>` select the same tests as
 the native binary does. The self-hosted compiler spawns the backend without a
 shell, refusing empty arguments, all ASCII control and whitespace bytes
 (`<= 32` and `127`), and Unicode `White_Space` characters by name; the
@@ -427,6 +427,11 @@ other kinds of test, all wired through the `Makefile`:
   that reproduces it, the report and the program; a signature that already
   has an open issue gets a comment instead. The findings are also kept as a
   workflow artifact for 30 days.
+- **Runtime fuzzing.** `fuzz/runtime` holds libFuzzer targets for the
+  runtime's JSON, encoding, string, bytes and zstd functions, built with
+  AddressSanitizer. `fuzz/runtime/run.sh 60` runs each one for 60 seconds and
+  needs clang and the `rust-src` component. CI only checks that the targets
+  compile (`make fuzz-runtime-check`).
 - **Leak growth.** `make leak-check` runs the cases under `tests/leaks/` at two
   round counts and fails when memory grew between them. This is the other half
   of `memcheck`, which has its leak check switched off on purpose.
@@ -436,7 +441,7 @@ other kinds of test, all wired through the `Makefile`:
 - **The runner's own output.** `make test-runner-goldens` runs
   `tests/testrunner/fixture.pith` eleven ways and
   `tests/testrunner/no_tests.pith` once through the native `pith test`
-  driver, plus eight cases through the self-hosted `self-host/pith_main` wrapper,
+  driver, plus eight cases through the self-hosted `compiler/pith_main` wrapper,
   comparing every line against the 13 golden files in
   `tests/testrunner/expected/`. The JSON records are a contract with whatever
   reads them, so they are pinned line for line instead of grepped: a record
@@ -455,12 +460,12 @@ other kinds of test, all wired through the `Makefile`:
 ## The crash guard
 
 The Rust runtime is linked into every Pith program, so a panic in it is a crash
-in somebody's server. `make check-no-panics` scans `cranelift/*/src` and
-`cranelift/codegen/build.rs` for the
+in somebody's server. `make check-no-panics` scans `runtime/src`,
+`backend/*/src`, `cli/src` and `backend/shared/build.rs` for the
 constructs that stop a process (`panic!`, `unreachable!`, `.unwrap()`,
 `.expect(...)`), plus `std::mem::transmute`, `std::mem::forget` and
 `from_utf8_unchecked`, which reinterpret memory and want the same scrutiny. `std::process::exit` is scanned
-in the runtime and the codegen crate only: the CLI and the build script are
+in the runtime and the backend crates only: the CLI and the build script are
 programs, and a program exiting non-zero after printing a diagnostic is normal.
 
 A deliberate site is justified with a marker comment on the line directly above

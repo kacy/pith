@@ -25,8 +25,8 @@
 # run (which functions changed, which literals were added) instead of
 # rebuilt one program at a time.
 #
-# both trees must already be built (target/release/pith, self-host/ir_driver,
-# self-host/pith_main). the corpus is tree A's tests/cases/test_*.pith and
+# both trees must already be built (target/release/pith, compiler/ir_driver,
+# compiler/pith_main). the corpus is tree A's tests/cases/test_*.pith and
 # examples/*.pith; a program that fails to build in either tree is counted,
 # not compared. exit 0 when every program is identical, 3 when some differ,
 # 1 on a harness failure (missing binary, normalizer produced nothing, canary
@@ -46,7 +46,7 @@ done
 [ -n "$a" ] && [ -n "$b" ] || { echo "usage: tooling/ir_compare.sh <tree A> <tree B> [--canary <program>] [--out <dir>] [--only <glob>]" >&2; exit 1; }
 a="$(cd "$a" && pwd)"; b="$(cd "$b" && pwd)"
 for t in "$a" "$b"; do
-  for f in target/release/pith self-host/ir_driver self-host/pith_main; do
+  for f in target/release/pith compiler/ir_driver compiler/pith_main; do
     [ -x "$t/$f" ] || { echo "not built: $t/$f" >&2; exit 1; }
   done
 done

@@ -183,7 +183,7 @@ make self-host
 ```
 
 The first build compiles the compiler from a checked-in IR file,
-`self-host/bootstrap/ir_driver.ir`, because the compiler is written in
+`compiler/bootstrap/ir_driver.ir`, because the compiler is written in
 Pith. After that, everything rebuilds from source.
 
 ## Commands

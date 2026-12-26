@@ -13,7 +13,7 @@ pub(super) struct SpecCursor {
 //
 // a struct whose fields are required scalars or structs of the same shape,
 // at any depth, decodes here in one pass over the bytes. the caller (the
-// decode lowering, self-host/ir_decode_emit.pith) allocates the whole tree
+// decode lowering, compiler/ir_decode_emit.pith) allocates the whole tree
 // of structs ahead of the call, each with its destructor attached and each
 // sub-struct already stored in its parent's slot, so this only ever writes
 // scalars into slots and recurses into a struct it can read out of one.
@@ -24,7 +24,7 @@ pub(super) struct SpecCursor {
 // copied its fields out through the object accessors, so its values, its
 // error messages and the grammar it accepted were the node parser's. this
 // mirrors that parser rather than the generated flat decoder
-// (self-host/ir_json_fill_emit.pith, for a struct of scalars alone),
+// (compiler/ir_json_fill_emit.pith, for a struct of scalars alone),
 // which keeps the grammar of the flat filler it replaced: string escapes are
 // decoded, every colon and comma is required, an object or array must be
 // closed and takes no trailing comma, a number is an int only when it has no `.`,

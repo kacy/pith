@@ -3,7 +3,7 @@
 //! # Architecture & Pipeline
 //!
 //! ```text
-//!   Pith text IR (`self-host/ir_*.pith`, see `docs/ir-contract.md`)
+//!   Pith text IR (`compiler/ir_*.pith`, see `docs/ir-contract.md`)
 //!     │
 //!     ├──► `count_check`          optional static RC balance, loop-borrow & untagged-store analysis
 //!     ├──► `ir_consumer::ir`      wire contract validation (`validate_combined_ir_contract`) & parsing

@@ -345,8 +345,8 @@ sets those and needs to know nothing about the flags.
 
 Both the native binary and the self-hosted compiler forward test flags in any
 position (before or after the file, or with no file inside a package directory),
-so `self-host/pith_main test <file> --tag fast --json` and
-`self-host/pith_main test --tag fast --json <file>` select the same tests as
+so `compiler/pith_main test <file> --tag fast --json` and
+`compiler/pith_main test --tag fast --json <file>` select the same tests as
 the native binary does. The self-hosted compiler spawns the backend without a
 shell, refusing empty arguments, all ASCII control and whitespace bytes
 (`<= 32` and `127`), and Unicode `White_Space` characters by name; the
@@ -436,7 +436,7 @@ other kinds of test, all wired through the `Makefile`:
 - **The runner's own output.** `make test-runner-goldens` runs
   `tests/testrunner/fixture.pith` eleven ways and
   `tests/testrunner/no_tests.pith` once through the native `pith test`
-  driver, plus eight cases through the self-hosted `self-host/pith_main` wrapper,
+  driver, plus eight cases through the self-hosted `compiler/pith_main` wrapper,
   comparing every line against the 13 golden files in
   `tests/testrunner/expected/`. The JSON records are a contract with whatever
   reads them, so they are pinned line for line instead of grepped: a record

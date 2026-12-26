@@ -40,7 +40,7 @@ RUST=./bench/event_ledger_rust/target/release/event_ledger_rust
 ZIG=./bench/event_ledger_zig
 
 echo "building..."
-./self-host/pith_main build bench/event_ledger.pith >/dev/null
+./compiler/pith_main build bench/event_ledger.pith >/dev/null
 command -v go >/dev/null && go build -o "$GO" bench/event_ledger.go
 command -v cargo >/dev/null && cargo build --release --quiet --manifest-path bench/event_ledger_rust/Cargo.toml
 command -v zig >/dev/null && zig build-exe -O ReleaseFast -femit-bin="$ZIG" bench/event_ledger.zig

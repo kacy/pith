@@ -52,7 +52,7 @@ Variables:
   same-scope rebindings (such as a string in one branch and an int in another,
   or a list in one match arm and bytes in the next) is alpha-renamed to its own
   monomorphic IR slot (`__sh_<decl_idx>_<name>`) by
-  `self-host/ir_alpha_rename.pith` before IR analysis and lowering (#1548).
+  `compiler/ir_alpha_rename.pith` before IR analysis and lowering (#1548).
   Where a single slot still observes multiple kinds (fallback path
   `ir_kinded_rc_binds`), it gets a side slot recording the kind of the count
   its current value holds, releases outgoing values under the recorded kind,
@@ -447,11 +447,11 @@ keys are strings, and `map.values()` when the values are heap values.
 ## Where the code lives
 
 - The variable rules: statement lowering in
-  `self-host/ir_lower.pith` (binds, assigns, returns) and
-  `self-host/ir_rc_lifecycle.pith`.
+  `compiler/ir_lower.pith` (binds, assigns, returns) and
+  `compiler/ir_rc_lifecycle.pith`.
 - The argument rules: `ir_release_owned_method_args`,
   `ir_release_owned_args` and the call paths near them in
-  `self-host/ir_rc_lifecycle.pith` and `self-host/ir_lower_calls.pith`. The
+  `compiler/ir_rc_lifecycle.pith` and `compiler/ir_lower_calls.pith`. The
   kinds they release are `ir_owned_arg_kind_releases`, the position
   they must not release is the container store's, the callees that
   take a count on their own result instead are
@@ -462,9 +462,9 @@ keys are strings, and `map.values()` when the values are heap values.
   (documented and re-exported in `cranelift/runtime/src/abi.rs`), the
   `pith_list_new_*` constructors in `cranelift/runtime/src/collections/list/ctor.rs`,
   the entries for them in `cranelift/runtime-abi/runtime_functions.txt`,
-  the name mapping in `self-host/ir_metadata.pith`, and the
+  the name mapping in `compiler/ir_metadata.pith`, and the
   kind-to-constructor table `ir_list_ctor_for_elem_kind` in
-  `self-host/ir_type_infer.pith`. Adding a tag means updating all five.
+  `compiler/ir_type_infer.pith`. Adding a tag means updating all five.
 - The map value tag: `MapImpl.val_tag` and `adopt_value_tag` in
   `cranelift/runtime/src/collections/map/mod.rs`, which reuse `ListTypeTag`
   and its `retain_element`/`release_element` pair so a map and a list
@@ -475,8 +475,8 @@ keys are strings, and `map.values()` when the values are heap values.
   and `adopt_value_tag` and the `pith_map_insert_*_kind` ones in
   `cranelift/runtime/src/collections/map/{mod,ops_str,ops_int,ops_bytes}.rs`.
   The emitter side is `ir_store_learns_kind`, `ir_list_kind_store_name`,
-  `ir_map_kind_store_name` (`self-host/ir_type_infer.pith`) and
-  `ir_element_tag_code` (`self-host/ir_storage_emit.pith`). That last one
+  `ir_map_kind_store_name` (`compiler/ir_type_infer.pith`) and
+  `ir_element_tag_code` (`compiler/ir_storage_emit.pith`). That last one
   writes the wire codes, which are part of the IR contract and must not be
   renumbered.
 - The runtime counts: `cranelift/runtime/src/runtime_core/` and the

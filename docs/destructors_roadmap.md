@@ -179,8 +179,8 @@ The emitter generates the bodies those pointers name: `__dtor_<Struct>`,
 its payload, `__tuple_dtor_<sig>`, and a per-instance `__dtor_<sym>` for a
 generic enum instantiation. Each is an ordinary `fn(i64) -> void`. The attach
 sites are `ir_emit_attach_dtor` and its siblings in
-`self-host/ir_dtors_tracers.pith`, `self-host/ir_lower_data.pith` and
-`self-host/ir_synth_helpers.pith`.
+`compiler/ir_dtors_tracers.pith`, `compiler/ir_lower_data.pith` and
+`compiler/ir_synth_helpers.pith`.
 
 So the runtime hook a destructor needs already exists, is already per-object,
 and is already called from both the ARC path and the collector path. Adding a
@@ -192,7 +192,7 @@ There were five gaps, and they were the reason for the recommendation below.
 Each is kept here with what became of it.
 
 **The predicate answered "does this hold a counted field", not "does this need
-cleanup".** `ir_struct_needs_dtor` in `self-host/ir_types.pith` walked
+cleanup".** `ir_struct_needs_dtor` in `compiler/ir_types.pith` walked
 a struct's fields and returned true only when one of them was reference counted.
 Every resource type in the survey above is `struct X: pub handle: Int`, and not
 one of them got a destructor. It answers true for a `Drop` struct now, from a
@@ -373,7 +373,7 @@ the badly-written case visible.
 
 ### Stage 0: a lint for a resource that is built and abandoned (done)
 
-E307, in `self-host/linter.pith`, reports a locally-built resource that is
+E307, in `compiler/linter.pith`, reports a locally-built resource that is
 never closed and never handed off. Its constructor list holds the TLS config
 builders and the JSON, TOML and YAML `open_scope()`. A constructor whose result
 type implements `Drop` is skipped, so the TLS builders stay quiet and a type

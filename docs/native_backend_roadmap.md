@@ -8,7 +8,7 @@ what was done and what is still open.
 
 Source totals are not written down here, because a copied number is wrong
 within a month and nothing catches it. Run `make status-audit` for the live
-figures: it reports library code and test code separately for `self-host/`,
+figures: it reports library code and test code separately for `compiler/`,
 `std/`, and `cranelift/`, with comments and blank lines excluded. For per-file
 Rust sizes, `wc -l` over `cranelift/*/src` answers the question directly.
 
@@ -43,7 +43,7 @@ module.
    it in CI.
 2. **Move CLI orchestration into Pith.** Finding modules, walking the import
    graph, and emitting directly module-prefixed symbols live in the self-hosted
-   driver and emitter (`self-host/ir_driver.pith` combines streams, deduplicates
+   driver and emitter (`compiler/ir_driver.pith` combines streams, deduplicates
    bodies, and validates contracts without post-hoc textual rewriting).
    `cranelift/cli/src/` (`main.rs`, `args.rs`, `pipeline.rs`, `driver.rs`,
    `commands.rs`, `toolchain.rs`, `temp_run.rs`) reads IR, lowers it, and links

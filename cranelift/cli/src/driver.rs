@@ -2,7 +2,7 @@
 //! stamping, and bootstrap from the tracked IR seed.
 
 use crate::pipeline::{object_from_ir, write_object_and_link};
-use crate::toolchain::{checkout_root, installed_lib, self_host_dirs};
+use crate::toolchain::{checkout_root, compiler_dirs, installed_lib};
 use pith_codegen::runtime_imports::RUNTIME_ABI;
 use std::env;
 use std::fs;
@@ -109,7 +109,7 @@ pub(crate) fn seed_abi_mismatch(dir: &str, seed_abi: Option<&str>) -> String {
         "{}/bootstrap/ir_driver.ir was generated against runtime ABI {}, and this pith was built against {}. \
          rebuild pith from this checkout (cargo build --release). after changing \
          cranelift/runtime-abi/runtime_functions.txt, rebuild the driver from source \
-         (pith build self-host/ir_driver.pith) and run make refresh-bootstrap-seed",
+         (pith build compiler/ir_driver.pith) and run make refresh-bootstrap-seed",
         dir,
         seed_abi.unwrap_or("(none recorded)"),
         RUNTIME_ABI
@@ -144,7 +144,7 @@ pub(crate) fn find_ir_driver(source: &str) -> Result<Option<String>, String> {
         return Ok(Some(path));
     }
 
-    for dir in &self_host_dirs() {
+    for dir in &compiler_dirs() {
         let dir = dir.as_str();
         let candidate = format!("{}/ir_driver", dir);
         if !Path::new(&candidate).exists() {
@@ -202,7 +202,7 @@ pub(crate) fn ir_driver_older_than_seed(dir: &str, driver: &str) -> bool {
 /// (see ir_driver_staleness), and a seed made against another runtime table
 /// is refused.
 pub(crate) fn bootstrap_ir_driver_from_seed() -> Result<String, String> {
-    let dirs = self_host_dirs();
+    let dirs = compiler_dirs();
     for dir in &dirs {
         let dir = dir.as_str();
         let seed = format!("{}/bootstrap/ir_driver.ir", dir);
@@ -247,7 +247,7 @@ pub(crate) fn resolve_driver_for_frontend() -> Option<String> {
         return None;
     }
     let root = checkout_root()?;
-    let dir = root.join("self-host");
+    let dir = root.join("compiler");
     let ir_driver = dir.join("ir_driver");
     if !ir_driver.exists() {
         return None;

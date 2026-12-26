@@ -25,15 +25,21 @@ pub(crate) fn install_home() -> Option<PathBuf> {
         .then(|| home.to_path_buf())
 }
 
-/// The checkout a cargo build of this binary sits in: an ancestor directory of
-/// this binary holding `self-host/` (e.g. `<root>/target/release/pith` or
-/// `<root>/target/debug/deps/pith-...`). None for an install.
+/// The checkout a cargo build of this binary sits in, such as `<root>` for
+/// `<root>/target/release/pith` or `<root>/target/debug/deps/pith-...`. None
+/// for an install.
 pub(crate) fn checkout_root() -> Option<PathBuf> {
-    let exe = fs::canonicalize(env::current_exe().ok()?).ok()?;
+    checkout_above(&fs::canonicalize(env::current_exe().ok()?).ok()?)
+}
+
+/// The checkout above `exe`: the nearest directory that holds the compiler's
+/// seed. A directory named `compiler` is not enough, since any project can
+/// have one.
+pub(crate) fn checkout_above(exe: &Path) -> Option<PathBuf> {
     exe.ancestors()
         .skip(1)
         .take(5)
-        .find(|dir| dir.join("self-host").is_dir())
+        .find(|dir| dir.join("compiler/bootstrap/ir_driver.ir").is_file())
         .map(Path::to_path_buf)
 }
 
@@ -75,14 +81,14 @@ pub(crate) fn apply_program_env(command: &mut Command) {
     }
 }
 
-/// The trusted self-host directories that may hold the ir driver, the
+/// The trusted compiler directories that may hold the ir driver, the
 /// self-hosted compiler and the seed: only the checkout this binary was built
-/// in (never untrusted CWD `./self-host` or `../self-host`). Callers that need
+/// in (never untrusted CWD `./compiler` or `../compiler`). Callers that need
 /// an explicit override use `PITH_IR_DRIVER`, `PITH_SELF_HOST`, or `PITH_HOME`.
-pub(crate) fn self_host_dirs() -> Vec<String> {
+pub(crate) fn compiler_dirs() -> Vec<String> {
     let mut dirs = Vec::new();
     if let Some(root) = checkout_root() {
-        dirs.push(root.join("self-host").to_string_lossy().into_owned());
+        dirs.push(root.join("compiler").to_string_lossy().into_owned());
     }
     dirs
 }
@@ -108,7 +114,7 @@ pub(crate) fn find_self_hosted_compiler() -> Result<String, String> {
         return Ok(path);
     }
 
-    let candidates: Vec<String> = self_host_dirs()
+    let candidates: Vec<String> = compiler_dirs()
         .iter()
         .map(|dir| format!("{}/pith_main", dir))
         .collect();

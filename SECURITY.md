@@ -1,6 +1,6 @@
 # Security
 
-The Pith compiler is written in Pith (`self-host/`). It emits code
+The Pith compiler is written in Pith (`compiler/`). It emits code
 through a Cranelift backend, and every program links a Rust runtime
 (`cranelift/`). This page lists what the language guarantees, what CI
 checks, the known limits, and how to report a problem.
@@ -70,12 +70,12 @@ variable must be set at build time and at run time. `pith run` and
 
 | Limit | Value | Error |
 |---|---|---|
-| Source file size | 16 MiB | E243 (`self-host/lexer.pith`) |
-| Expression, type and pattern nesting | 256 levels | E242 (`self-host/parser.pith`) |
-| Expression depth | 25,000 levels | E242 (`self-host/parser.pith`) |
-| Block nesting | 1,000 levels | E242 (`self-host/parser.pith`) |
-| Type nesting | 128 levels | E233 (`self-host/checker.pith`) |
-| Sharded guard count (`guard m[N]:`) | 4,096 shards | E274 (`self-host/parser.pith`) |
+| Source file size | 16 MiB | E243 (`compiler/lexer.pith`) |
+| Expression, type and pattern nesting | 256 levels | E242 (`compiler/parser.pith`) |
+| Expression depth | 25,000 levels | E242 (`compiler/parser.pith`) |
+| Block nesting | 1,000 levels | E242 (`compiler/parser.pith`) |
+| Type nesting | 128 levels | E233 (`compiler/checker.pith`) |
+| Sharded guard count (`guard m[N]:`) | 4,096 shards | E274 (`compiler/parser.pith`) |
 | Diagnostics printed | 100 per run | A closing note gives the number left out |
 
 Nesting counts brackets, prefix operators such as `-` and `not`, and

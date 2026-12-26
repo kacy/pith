@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Walk up from `target_path` (or fall back to cwd) looking for a `pith.toml`
-/// package root, matching `self-host/driver.pith::dr_find_package_root`.
+/// package root, matching `compiler/driver.pith::dr_find_package_root`.
 pub(crate) fn find_package_root(target_path: &str) -> Option<PathBuf> {
     let cwd = env::current_dir().ok()?;
     let target = Path::new(target_path);
@@ -45,7 +45,7 @@ pub(crate) fn find_package_root(target_path: &str) -> Option<PathBuf> {
 
 /// Enforce `PITH_FROZEN=1` and `PITH_OFFLINE=1` before native `pith build`,
 /// `pith run`, or `pith test` compiles a package target, matching the checks
-/// `self-host/pith_main` runs for `check`, `lint`, `doc`, and `package *`.
+/// `compiler/pith_main` runs for `check`, `lint`, `doc`, and `package *`.
 fn enforce_package_env_flags(target_path: &str) -> Result<(), String> {
     let frozen = env::var("PITH_FROZEN").ok().as_deref() == Some("1");
     let offline = env::var("PITH_OFFLINE").ok().as_deref() == Some("1");
@@ -59,7 +59,7 @@ fn enforce_package_env_flags(target_path: &str) -> Result<(), String> {
     let Some(pkg_root) = find_package_root(target_path) else {
         return Ok(());
     };
-    // Match `package_verify_flags_at` in self-host/package_cli.pith: under
+    // Match `package_verify_flags_at` in compiler/package_cli.pith: under
     // PITH_OFFLINE=1 without PITH_FROZEN=1, only verify locked entries when
     // pith.lock already exists, and never write a new pith.lock to disk.
     if !frozen && !pkg_root.join("pith.lock").is_file() {

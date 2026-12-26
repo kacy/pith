@@ -1445,7 +1445,7 @@ result, and touches the temp workspace through fs traversal.
 To run it:
 
 ```
-./self-host/pith_main build bench/std_pipeline.pith
+./compiler/pith_main build bench/std_pipeline.pith
 go build -o bench/std_pipeline_go bench/std_pipeline.go
 cargo build --release --manifest-path bench/std_pipeline_rust/Cargo.toml
 go run bench/std_pipeline_bench.go 50000 5

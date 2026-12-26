@@ -262,9 +262,20 @@ fn stamp_if_ir_driver_writes_abi_atomically() {
 }
 
 #[test]
-fn self_host_dirs_never_probes_untrusted_relative_cwd_paths() {
-    let dirs = crate::toolchain::self_host_dirs();
-    assert!(!dirs.iter().any(|d| d == "./self-host" || d == "../self-host"), "{dirs:?}");
+fn compiler_dirs_never_probes_untrusted_relative_cwd_paths() {
+    let dirs = crate::toolchain::compiler_dirs();
+    assert!(!dirs.iter().any(|d| d == "./compiler" || d == "../compiler"), "{dirs:?}");
+}
+
+#[test]
+fn a_checkout_is_known_by_its_seed() {
+    let dir = temp_test_dir();
+    let root = dir.path();
+    let exe = root.join("target/release/pith");
+    fs::create_dir_all(root.join("compiler/bootstrap")).unwrap();
+    assert_eq!(crate::toolchain::checkout_above(&exe), None);
+    fs::write(root.join("compiler/bootstrap/ir_driver.ir"), "").unwrap();
+    assert_eq!(crate::toolchain::checkout_above(&exe), Some(root.to_path_buf()));
 }
 
 #[test]

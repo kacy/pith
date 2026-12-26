@@ -2,13 +2,13 @@
 //!
 //! # Command Flow
 //!
-//! - `build` / `run` / `test`: invokes `self-host/ir_driver` (bootstrapping it
-//!   from `self-host/bootstrap/ir_driver.ir` when absent or stale) to produce
+//! - `build` / `run` / `test`: invokes `compiler/ir_driver` (bootstrapping it
+//!   from `compiler/bootstrap/ir_driver.ir` when absent or stale) to produce
 //!   combined text IR, compiles it via `pith_codegen::ir_consumer`, and links
 //!   against `libpith_runtime.a`.
 //! - `build-ir`: compiles a combined text IR file directly (`PITH_DUMP_IR` / seed).
 //! - `check` / `fmt` / `lint` / `lsp` / `doc` / `new` / `package`:
-//!   delegates to the self-hosted frontend binary (`self-host/pith_main`).
+//!   delegates to the self-hosted frontend binary (`compiler/pith_main`).
 //! - `parse` / `lex`: captures self-hosted frontend output for diagnostics.
 
 mod args;

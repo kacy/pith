@@ -8,7 +8,7 @@ set -eu
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 PITH_BIN="${PITH_BIN:-$ROOT_DIR/target/release/pith}"
-PITH_MAIN="${PITH_MAIN:-$ROOT_DIR/self-host/pith_main}"
+PITH_MAIN="${PITH_MAIN:-$ROOT_DIR/compiler/pith_main}"
 
 if [ ! -x "$PITH_BIN" ]; then
     echo "FAIL: missing $PITH_BIN (run make build)"
@@ -33,7 +33,7 @@ trap cleanup EXIT
 export PITH_CACHE_DIR="$TMPDIR/cache"
 export PITH_HOME="$ROOT_DIR"
 export PITH_SELF_HOST="$PITH_MAIN"
-export PITH_IR_DRIVER="$ROOT_DIR/self-host/ir_driver"
+export PITH_IR_DRIVER="$ROOT_DIR/compiler/ir_driver"
 export GIT_CONFIG_GLOBAL=/dev/null
 export GIT_CONFIG_NOSYSTEM=1
 export GIT_AUTHOR_NAME="Pith Test"

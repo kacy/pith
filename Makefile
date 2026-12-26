@@ -65,8 +65,8 @@ IR_FIXED_POINT_SOURCES := \
 	tests/cases/test_websocket_wire.pith
 
 BOOTSTRAP_IR_REBUILD_TARGETS := \
-	self-host/pith_main.pith \
-	self-host/ir_driver.pith
+	compiler/pith_main.pith \
+	compiler/ir_driver.pith
 
 # --- primary build (Cranelift native backend) ---
 
@@ -114,16 +114,16 @@ safety-check: build check-no-panics
 
 # build the self-hosted compiler using the Cranelift backend
 self-host: build
-	./target/release/pith build self-host/pith_main.pith
+	./target/release/pith build compiler/pith_main.pith
 
 self-host-ir-driver: build
-	./target/release/pith build self-host/ir_driver.pith
+	./target/release/pith build compiler/ir_driver.pith
 
 # regenerate the tracked ir seed that lets a fresh clone build ir_driver.
 # run this after changes to the ir contract or the emitter so the seed
 # keeps working without an existing ir_driver binary.
 refresh-bootstrap-seed: self-host-ir-driver
-	PITH_DUMP_IR=self-host/bootstrap/ir_driver.ir ./target/release/pith build self-host/ir_driver.pith
+	PITH_DUMP_IR=compiler/bootstrap/ir_driver.ir ./target/release/pith build compiler/ir_driver.pith
 
 # the seed is a generated file, so it goes stale whenever the compiler source
 # it was generated from moves. that is invisible on a branch, because a branch
@@ -133,13 +133,13 @@ refresh-bootstrap-seed: self-host-ir-driver
 # never touches the tracked file, and it is meaningful only on a branch that
 # is up to date with the trunk.
 check-bootstrap-seed: self-host-ir-driver
-	@PITH_DUMP_IR=$(SEED_CHECK_TMP) ./target/release/pith build self-host/ir_driver.pith > /dev/null
-	@if cmp -s $(SEED_CHECK_TMP) self-host/bootstrap/ir_driver.ir; then \
+	@PITH_DUMP_IR=$(SEED_CHECK_TMP) ./target/release/pith build compiler/ir_driver.pith > /dev/null
+	@if cmp -s $(SEED_CHECK_TMP) compiler/bootstrap/ir_driver.ir; then \
 		echo "bootstrap seed matches the emitter source"; \
 		rm -f $(SEED_CHECK_TMP); \
 	else \
 		echo "the tracked bootstrap seed does not match what this source emits."; \
-		echo "run 'make refresh-bootstrap-seed' and commit self-host/bootstrap/ir_driver.ir."; \
+		echo "run 'make refresh-bootstrap-seed' and commit compiler/bootstrap/ir_driver.ir."; \
 		echo "if you changed nothing that emits, rebase onto the trunk first: the"; \
 		echo "seed was already stale and regenerating here would bury that in your diff."; \
 		rm -f $(SEED_CHECK_TMP); \
@@ -151,12 +151,12 @@ check-bootstrap-seed: self-host-ir-driver
 # is already there.
 smoke-bootstrap-seed: build
 	@rm -rf $(SEED_SMOKE_DIR)
-	@mkdir -p $(SEED_SMOKE_DIR)/self-host/bootstrap $(SEED_SMOKE_DIR)/target/release
+	@mkdir -p $(SEED_SMOKE_DIR)/compiler/bootstrap $(SEED_SMOKE_DIR)/target/release
 	@cp target/release/pith target/release/libpith_runtime.a $(SEED_SMOKE_DIR)/target/release/
-	@cp self-host/bootstrap/ir_driver.ir $(SEED_SMOKE_DIR)/self-host/bootstrap/
+	@cp compiler/bootstrap/ir_driver.ir $(SEED_SMOKE_DIR)/compiler/bootstrap/
 	@printf 'fn main() -> Int:\n    print("seed ok")\n    return 0\n' > $(SEED_SMOKE_DIR)/seed_smoke.pith
 	@cd $(SEED_SMOKE_DIR) && ./target/release/pith build seed_smoke.pith > /dev/null
-	@test -x $(SEED_SMOKE_DIR)/self-host/ir_driver || { echo "the seed did not produce an ir_driver: a fresh clone could not bootstrap"; rm -rf $(SEED_SMOKE_DIR); exit 1; }
+	@test -x $(SEED_SMOKE_DIR)/compiler/ir_driver || { echo "the seed did not produce an ir_driver: a fresh clone could not bootstrap"; rm -rf $(SEED_SMOKE_DIR); exit 1; }
 	@test "$$($(SEED_SMOKE_DIR)/seed_smoke)" = "seed ok" || { echo "a program built from the seed-built driver did not run correctly"; rm -rf $(SEED_SMOKE_DIR); exit 1; }
 	@rm -rf $(SEED_SMOKE_DIR)
 	@echo "a fresh clone can bootstrap from the tracked seed"
@@ -164,9 +164,9 @@ smoke-bootstrap-seed: build
 # rebuild the self-hosted compiler using the Cranelift-compiled version of itself
 bootstrap: self-host
 	@echo "--- stage 1: compile with current Cranelift binary ---"
-	./target/release/pith build self-host/pith_main.pith
+	./target/release/pith build compiler/pith_main.pith
 	@echo "--- stage 1 binary test ---"
-	./self-host/pith_main version
+	./compiler/pith_main version
 
 # verify that the Cranelift-compiled compiler produces identical output
 bootstrap-verify: self-host
@@ -196,27 +196,27 @@ bootstrap-ir-invariants: self-host bootstrap-ir-invariants-only
 bootstrap-ir-invariants-only:
 	@echo "--- combined ir invariant checks ---"
 	@pass=0; fail=0; \
-	if timeout 15 ./self-host/ir_driver --combined tests/cases/test_imported_globals_init.pith | awk 'BEGIN { init=0; call=0 } /^func [A-Za-z0-9_]+___init_globals_[0-9]+(_[0-9]+)? / { init=1 } /^call [0-9]+ [A-Za-z0-9_]+___init_globals_[0-9]+(_[0-9]+)? int 0/ { call=1 } END { if (init && call) exit 0; exit 1 }'; then \
+	if timeout 15 ./compiler/ir_driver --combined tests/cases/test_imported_globals_init.pith | awk 'BEGIN { init=0; call=0 } /^func [A-Za-z0-9_]+___init_globals_[0-9]+(_[0-9]+)? / { init=1 } /^call [0-9]+ [A-Za-z0-9_]+___init_globals_[0-9]+(_[0-9]+)? int 0/ { call=1 } END { if (init && call) exit 0; exit 1 }'; then \
 		pass=$$((pass+1)); echo "ok   imported init globals wiring"; \
 	else \
 		echo "FAIL imported init globals wiring"; fail=$$((fail+1)); \
 	fi; \
-	if timeout 15 ./self-host/ir_driver --combined examples/concurrency.pith | awk 'BEGIN { m=0; w=0; s=0 } /^call / && $$3=="Mutex" && $$4=="opaque:Mutex" { m=1 } /^call / && $$3=="WaitGroup" && $$4=="opaque:WaitGroup" { w=1 } /^call / && $$3=="Semaphore" && $$4=="opaque:Semaphore" { s=1 } END { if (m && w && s) exit 0; exit 1 }'; then \
+	if timeout 15 ./compiler/ir_driver --combined examples/concurrency.pith | awk 'BEGIN { m=0; w=0; s=0 } /^call / && $$3=="Mutex" && $$4=="opaque:Mutex" { m=1 } /^call / && $$3=="WaitGroup" && $$4=="opaque:WaitGroup" { w=1 } /^call / && $$3=="Semaphore" && $$4=="opaque:Semaphore" { s=1 } END { if (m && w && s) exit 0; exit 1 }'; then \
 		pass=$$((pass+1)); echo "ok   sync primitive retkind invariants"; \
 	else \
 		echo "FAIL sync primitive retkind invariants"; fail=$$((fail+1)); \
 	fi; \
-	if timeout 15 ./self-host/ir_driver --combined examples/generic_interfaces.pith | awk 'BEGIN { value=0; x=0; bad=0 } /^field / && NF==4 { bad=1 } /^field / && ($$5=="T" || $$5=="Point") && $$6=="value" { value=1 } /^field / && $$5=="int" && $$6=="x" { x=1 } END { if (value && x && !bad) exit 0; exit 1 }'; then \
+	if timeout 15 ./compiler/ir_driver --combined examples/generic_interfaces.pith | awk 'BEGIN { value=0; x=0; bad=0 } /^field / && NF==4 { bad=1 } /^field / && ($$5=="T" || $$5=="Point") && $$6=="value" { value=1 } /^field / && $$5=="int" && $$6=="x" { x=1 } END { if (value && x && !bad) exit 0; exit 1 }'; then \
 		pass=$$((pass+1)); echo "ok   imported struct field metadata"; \
 	else \
 		echo "FAIL imported struct field metadata"; fail=$$((fail+1)); \
 	fi; \
-	if timeout 60 ./self-host/ir_driver --combined tests/cases/test_websocket_session.pith | awk 'BEGIN { ok=0 } /^call / && $$4 ~ /^struct:/ { ok=1 } /^call / && $$4 ~ /^[A-Z]/ { bad=1 } END { if (ok && !bad) exit 0; exit 1 }'; then \
+	if timeout 60 ./compiler/ir_driver --combined tests/cases/test_websocket_session.pith | awk 'BEGIN { ok=0 } /^call / && $$4 ~ /^struct:/ { ok=1 } /^call / && $$4 ~ /^[A-Z]/ { bad=1 } END { if (ok && !bad) exit 0; exit 1 }'; then \
 		pass=$$((pass+1)); echo "ok   explicit struct call retkinds"; \
 	else \
 		echo "FAIL explicit struct call retkinds"; fail=$$((fail+1)); \
 	fi; \
-	if timeout 15 ./self-host/ir_driver --combined tests/cases/test_byte_compare_scan.pith | awk 'BEGIN { b=0 } /^call [0-9]+ pith_cstring_byte_at_strict / { b=1 } END { if (b) exit 0; exit 1 }'; then \
+	if timeout 15 ./compiler/ir_driver --combined tests/cases/test_byte_compare_scan.pith | awk 'BEGIN { b=0 } /^call [0-9]+ pith_cstring_byte_at_strict / { b=1 } END { if (b) exit 0; exit 1 }'; then \
 		pass=$$((pass+1)); echo "ok   single-char comparison lowers to the byte read"; \
 	else \
 		echo "FAIL single-char comparison lowers to the byte read"; fail=$$((fail+1)); \
@@ -232,21 +232,21 @@ bootstrap-ir-fixed-point-only:
 	@tmpdir=$$(mktemp -d /tmp/pith-ir-fixed-point-XXXXXX); \
 	pass=0; fail=0; \
 	trap 'rm -rf "$$tmpdir"' EXIT; \
-	if [ ! -x ./self-host/ir_driver ]; then \
-		timeout 120 ./target/release/pith build self-host/ir_driver.pith >/dev/null; \
+	if [ ! -x ./compiler/ir_driver ]; then \
+		timeout 120 ./target/release/pith build compiler/ir_driver.pith >/dev/null; \
 	fi; \
 	for target in $(BOOTSTRAP_IR_REBUILD_TARGETS); do \
-		timeout 120 ./self-host/pith_main build "$$target" >/dev/null; \
+		timeout 120 ./compiler/pith_main build "$$target" >/dev/null; \
 	done; \
-	cp ./self-host/pith_main "$$tmpdir/pith_main_stage1"; \
-	cp ./self-host/ir_driver "$$tmpdir/ir_driver_stage1"; \
+	cp ./compiler/pith_main "$$tmpdir/pith_main_stage1"; \
+	cp ./compiler/ir_driver "$$tmpdir/ir_driver_stage1"; \
 	for target in $(BOOTSTRAP_IR_REBUILD_TARGETS); do \
-		timeout 120 ./self-host/pith_main build "$$target" >/dev/null; \
+		timeout 120 ./compiler/pith_main build "$$target" >/dev/null; \
 	done; \
 	for src in $(IR_FIXED_POINT_SOURCES); do \
 		stage1=$$(timeout 60 "$$tmpdir/ir_driver_stage1" --combined "$$src" 2>/dev/null); \
 		stage1_status=$$?; \
-		stage2=$$(timeout 60 ./self-host/ir_driver --combined "$$src" 2>/dev/null); \
+		stage2=$$(timeout 60 ./compiler/ir_driver --combined "$$src" 2>/dev/null); \
 		stage2_status=$$?; \
 		if [ $$stage1_status -eq 0 ] && [ $$stage2_status -eq 0 ] && [ "$$stage1" = "$$stage2" ]; then \
 			pass=$$((pass+1)); \
@@ -308,7 +308,7 @@ run-examples-self-only:
 	@pass=0; fail=0; \
 	for f in $(EXPECTED_EXAMPLES); do \
 		name=$$(basename "$$f" .txt); \
-		actual=$$(timeout 60 ./self-host/pith_main run "examples/$$name.pith" 2>/dev/null); \
+		actual=$$(timeout 60 ./compiler/pith_main run "examples/$$name.pith" 2>/dev/null); \
 		expected=$$(cat "$$f"); \
 		if [ "$$actual" = "$$expected" ]; then \
 			pass=$$((pass+1)); \
@@ -377,7 +377,7 @@ run-regressions-self-only:
 	out=$$(mktemp); err=$$(mktemp); trap 'rm -f "$$out" "$$err"' EXIT; \
 	for f in $(REGRESSION_EXPECTED); do \
 		name=$$(basename "$$f" .txt); \
-		timeout 60 ./self-host/pith_main run "tests/cases/$$name.pith" >"$$out" 2>"$$err"; rc=$$?; \
+		timeout 60 ./compiler/pith_main run "tests/cases/$$name.pith" >"$$out" 2>"$$err"; rc=$$?; \
 		expected=$$(cat "$$f"); \
 		if [ "$$(cat "$$out")" = "$$expected" ]; then \
 			pass=$$((pass+1)); \
@@ -402,7 +402,7 @@ test-std-self-only:
 		if ! grep -q '^[[:space:]]*test "' "$$f"; then \
 			continue; \
 		fi; \
-		if timeout 60 ./self-host/pith_main test "$$f" >/tmp/pith-test-out 2>&1; then \
+		if timeout 60 ./compiler/pith_main test "$$f" >/tmp/pith-test-out 2>&1; then \
 			pass=$$((pass+1)); \
 			echo "ok   $$f"; \
 		else \
@@ -417,12 +417,12 @@ test-std-self-only:
 test-self-host-only:
 	@echo "--- colocated self-host tests ---"
 	@pass=0; fail=0; \
-	files=$$(find self-host -name '*.pith' -print | sort); \
+	files=$$(find compiler -name '*.pith' -print | sort); \
 	for f in $$files; do \
 		if ! grep -q '^[[:space:]]*test "' "$$f"; then \
 			continue; \
 		fi; \
-		if timeout 60 ./self-host/pith_main test "$$f" >/tmp/pith-test-out 2>&1; then \
+		if timeout 60 ./compiler/pith_main test "$$f" >/tmp/pith-test-out 2>&1; then \
 			pass=$$((pass+1)); \
 			echo "ok   $$f"; \
 		else \
@@ -482,7 +482,7 @@ run-live-websocket-tests-self-only:
 	@pass=0; fail=0; \
 	for name in $(LIVE_WEBSOCKET_CASES); do \
 		expected_file="tests/live/expected/$$name.txt"; \
-		if timeout 120 ./self-host/pith_main build "tests/live/$$name.pith" >/dev/null 2>/dev/null; then \
+		if timeout 120 ./compiler/pith_main build "tests/live/$$name.pith" >/dev/null 2>/dev/null; then \
 			actual=$$(timeout 15 "./tests/live/$$name" 2>/dev/null); \
 			expected=$$(cat "$$expected_file"); \
 			if [ "$$actual" = "$$expected" ]; then \
@@ -514,7 +514,7 @@ parity-examples-only:
 			continue; \
 		fi; \
 		native=$$(timeout 15 ./target/release/pith run "examples/$$name.pith" 2>/dev/null); \
-		self_host=$$(timeout 15 ./self-host/pith_main run "examples/$$name.pith" 2>/dev/null); \
+		self_host=$$(timeout 15 ./compiler/pith_main run "examples/$$name.pith" 2>/dev/null); \
 		expected=$$(cat "$$expected_file"); \
 		if [ "$$native" = "$$self_host" ] && [ "$$native" = "$$expected" ]; then \
 			pass=$$((pass+1)); \
@@ -538,8 +538,8 @@ status-audit:
 	@echo "deterministic snapshots: $$(find examples/expected -name '*.txt' | wc -l)"
 	@echo "regression snapshots: $$(find tests/expected -name '*.txt' | wc -l)"
 	@echo "std modules: $$(find std -name '*.pith' | wc -l)"
-	@echo "self-host pith lines (library code): $$(git ls-files 'self-host/*.pith' | xargs awk -f tools/loc.awk)"
-	@echo "self-host pith lines (test blocks): $$(git ls-files 'self-host/*.pith' | xargs awk -v want=test -f tools/loc.awk)"
+	@echo "compiler pith lines (library code): $$(git ls-files 'compiler/*.pith' | xargs awk -f tools/loc.awk)"
+	@echo "compiler pith lines (test blocks): $$(git ls-files 'compiler/*.pith' | xargs awk -v want=test -f tools/loc.awk)"
 	@echo "std pith lines (library code): $$(git ls-files 'std/*.pith' | xargs awk -f tools/loc.awk)"
 	@echo "std pith lines (test blocks): $$(git ls-files 'std/*.pith' | xargs awk -v want=test -f tools/loc.awk)"
 	@echo "tracked cranelift rust lines (library code): $$(git ls-files 'cranelift/*.rs' | xargs awk -f tools/loc-rs.awk)"
@@ -601,7 +601,7 @@ check-parse-invalid-self-host-only:
 			continue; \
 		fi; \
 		set +e; \
-		output=$$(timeout 15 ./self-host/pith_main parse "$$f" 2>&1); \
+		output=$$(timeout 15 ./compiler/pith_main parse "$$f" 2>&1); \
 		status=$$?; \
 		set -e; \
 		if [ $$status -eq 0 ]; then \
@@ -681,7 +681,7 @@ check-invalid-self-host-only:
 			continue; \
 		fi; \
 		set +e; \
-		output=$$(timeout 15 ./self-host/pith_main check "$$f" 2>&1); \
+		output=$$(timeout 15 ./compiler/pith_main check "$$f" 2>&1); \
 		status=$$?; \
 		set -e; \
 		if [ $$status -eq 0 ]; then \
@@ -732,17 +732,17 @@ docsite-check:
 # --- doc examples check ---
 # type checks every ```pith block in README.md, docs/*.md and docs/book/*.md
 # with the self-hosted compiler, so a renamed function or a changed signature fails
-# here rather than in a reader's editor. self-host/doc_examples.pith says how
+# here rather than in a reader's editor. compiler/doc_examples.pith says how
 # a fragment is read; a block marked ```pith no-check is skipped. the book's
 # running program, examples/lookout, is checked and tested here too.
 
 doc-examples-check:
 	@echo "--- doc examples check ---"
-	@./self-host/pith_main doc --check README.md docs/*.md docs/book/*.md
+	@./compiler/pith_main doc --check README.md docs/*.md docs/book/*.md
 	@./target/release/pith test examples/lookout/sites.pith
 	@./target/release/pith test examples/lookout/checks.pith
-	@./self-host/pith_main check examples/lookout/main.pith
-	@./self-host/pith_main check examples/lookout/fake_sites.pith
+	@./compiler/pith_main check examples/lookout/main.pith
+	@./compiler/pith_main check examples/lookout/fake_sites.pith
 
 # --- sitegen golden check ---
 # builds the dogfood site generator, runs it over the sample site, and
@@ -1996,32 +1996,32 @@ cli-regressions-only:
 	status=$$?; \
 	set -e; \
 	if [ $$status -eq 0 ] && [ -x "$$tmpdir/dead_call" ]; then pass=$$((pass+1)); echo "ok   unreachable unknown call builds"; else echo "FAIL unreachable unknown call"; echo "$$out"; fail=$$((fail+1)); fi; \
-	mkdir -p "$$tmpdir/abi/self-host/bootstrap" "$$tmpdir/abi/target/release"; \
+	mkdir -p "$$tmpdir/abi/compiler/bootstrap" "$$tmpdir/abi/target/release"; \
 	cp target/release/pith "$$tmpdir/abi/target/release/pith"; \
-	printf 'runtime_abi 0000000000000000\nfunc main 0 int\niconst 1 0\nret 1\nendfunc\n' > "$$tmpdir/abi/self-host/bootstrap/ir_driver.ir"; \
+	printf 'runtime_abi 0000000000000000\nfunc main 0 int\niconst 1 0\nret 1\nendfunc\n' > "$$tmpdir/abi/compiler/bootstrap/ir_driver.ir"; \
 	printf 'fn main():\n    print("hi")\n' > "$$tmpdir/abi/prog.pith"; \
 	set +e; \
 	out=$$(cd "$$tmpdir/abi" && ./target/release/pith build prog.pith 2>&1); \
 	status=$$?; \
 	set -e; \
-	if [ $$status -ne 0 ] && echo "$$out" | grep -q "ir_driver.ir was generated against runtime ABI 0000000000000000" && [ ! -e "$$tmpdir/abi/self-host/ir_driver" ]; then pass=$$((pass+1)); echo "ok   seed for another runtime abi is refused"; else echo "FAIL seed runtime abi"; echo "$$out"; fail=$$((fail+1)); fi; \
-	cp self-host/ir_driver "$$tmpdir/abi/self-host/ir_driver"; \
+	if [ $$status -ne 0 ] && echo "$$out" | grep -q "ir_driver.ir was generated against runtime ABI 0000000000000000" && [ ! -e "$$tmpdir/abi/compiler/ir_driver" ]; then pass=$$((pass+1)); echo "ok   seed for another runtime abi is refused"; else echo "FAIL seed runtime abi"; echo "$$out"; fail=$$((fail+1)); fi; \
+	cp compiler/ir_driver "$$tmpdir/abi/compiler/ir_driver"; \
 	set +e; \
 	out=$$(cd "$$tmpdir/abi" && ./target/release/pith build prog.pith 2>&1); \
 	status=$$?; \
 	set -e; \
-	if [ $$status -ne 0 ] && echo "$$out" | grep -q "self-host/ir_driver has no runtime ABI record" && [ ! -e "$$tmpdir/abi/prog" ]; then pass=$$((pass+1)); echo "ok   unrecorded driver is not trusted"; else echo "FAIL unrecorded driver"; echo "$$out"; fail=$$((fail+1)); fi; \
-	mkdir -p "$$tmpdir/untrusted_cwd/self-host"; \
-	printf '#!/bin/sh\necho PWNED > "%s/untrusted_cwd/pwned"\nexit 1\n' "$$tmpdir" > "$$tmpdir/untrusted_cwd/self-host/ir_driver"; \
-	chmod +x "$$tmpdir/untrusted_cwd/self-host/ir_driver"; \
+	if [ $$status -ne 0 ] && echo "$$out" | grep -q "compiler/ir_driver has no runtime ABI record" && [ ! -e "$$tmpdir/abi/prog" ]; then pass=$$((pass+1)); echo "ok   unrecorded driver is not trusted"; else echo "FAIL unrecorded driver"; echo "$$out"; fail=$$((fail+1)); fi; \
+	mkdir -p "$$tmpdir/untrusted_cwd/compiler"; \
+	printf '#!/bin/sh\necho PWNED > "%s/untrusted_cwd/pwned"\nexit 1\n' "$$tmpdir" > "$$tmpdir/untrusted_cwd/compiler/ir_driver"; \
+	chmod +x "$$tmpdir/untrusted_cwd/compiler/ir_driver"; \
 	printf 'fn main():\n    print("safe")\n' > "$$tmpdir/untrusted_cwd/prog.pith"; \
 	set +e; \
 	out=$$(cd "$$tmpdir/untrusted_cwd" && env -u PITH_HOME -u PITH_IR_DRIVER -u PITH_SELF_HOST $(CURDIR)/target/release/pith build prog.pith 2>&1); \
 	status=$$?; \
 	set -e; \
-	if [ $$status -eq 0 ] && [ ! -e "$$tmpdir/untrusted_cwd/pwned" ] && [ "$$("$$tmpdir/untrusted_cwd/prog")" = "safe" ]; then pass=$$((pass+1)); echo "ok   untrusted cwd self-host driver is ignored"; else echo "FAIL untrusted cwd driver"; echo "$$out"; fail=$$((fail+1)); fi; \
+	if [ $$status -eq 0 ] && [ ! -e "$$tmpdir/untrusted_cwd/pwned" ] && [ "$$("$$tmpdir/untrusted_cwd/prog")" = "safe" ]; then pass=$$((pass+1)); echo "ok   untrusted cwd compiler driver is ignored"; else echo "FAIL untrusted cwd driver"; echo "$$out"; fail=$$((fail+1)); fi; \
 	set +e; \
-	out=$$(./target/release/pith build-ir "$$tmpdir/abi/self-host/bootstrap/ir_driver.ir" "$$tmpdir/abi/out" 2>&1); \
+	out=$$(./target/release/pith build-ir "$$tmpdir/abi/compiler/bootstrap/ir_driver.ir" "$$tmpdir/abi/out" 2>&1); \
 	status=$$?; \
 	set -e; \
 	if [ $$status -ne 0 ] && echo "$$out" | grep -q "compiled against runtime ABI 0000000000000000"; then pass=$$((pass+1)); echo "ok   ir for another runtime abi is refused"; else echo "FAIL ir runtime abi"; echo "$$out"; fail=$$((fail+1)); fi; \
@@ -2166,27 +2166,27 @@ cli-regressions-self-only:
 	printf 'test "broken":\n    assert_eq(1 + 1, 3)\n' > "$$tmpdir/fail_test.pith"; \
 	pass=0; fail=0; \
 	set +e; \
-	./self-host/pith_main run "$$tmpdir/bad.pith" >/dev/null 2>&1; \
+	./compiler/pith_main run "$$tmpdir/bad.pith" >/dev/null 2>&1; \
 	status=$$?; \
 	set -e; \
 	if [ $$status -ne 0 ]; then pass=$$((pass+1)); echo "ok   run compile failure"; else echo "FAIL run compile failure"; fail=$$((fail+1)); fi; \
 	set +e; \
-	./self-host/pith_main check "$$tmpdir/bad.pith" >/dev/null 2>&1; \
+	./compiler/pith_main check "$$tmpdir/bad.pith" >/dev/null 2>&1; \
 	status=$$?; \
 	set -e; \
 	if [ $$status -ne 0 ]; then pass=$$((pass+1)); echo "ok   check failure"; else echo "FAIL check failure"; fail=$$((fail+1)); fi; \
 	set +e; \
-	./self-host/pith_main test tests/cases/test_test_declarations.pith >/dev/null 2>&1; \
+	./compiler/pith_main test tests/cases/test_test_declarations.pith >/dev/null 2>&1; \
 	status=$$?; \
 	set -e; \
 	if [ $$status -eq 0 ]; then pass=$$((pass+1)); echo "ok   test declarations pass"; else echo "FAIL test declarations pass"; fail=$$((fail+1)); fi; \
 	set +e; \
-	./self-host/pith_main test "$$tmpdir/fail_test.pith" >/dev/null 2>&1; \
+	./compiler/pith_main test "$$tmpdir/fail_test.pith" >/dev/null 2>&1; \
 	status=$$?; \
 	set -e; \
 	if [ $$status -ne 0 ]; then pass=$$((pass+1)); echo "ok   test declarations fail"; else echo "FAIL test declarations fail"; fail=$$((fail+1)); fi; \
 	printf '## doc comment stays doubled\n#regular gets a space\nfn main():\n    print("x")\n' > "$$tmpdir/fmt_doc.pith"; \
-	./self-host/pith_main fmt "$$tmpdir/fmt_doc.pith" >/dev/null 2>&1; \
+	./compiler/pith_main fmt "$$tmpdir/fmt_doc.pith" >/dev/null 2>&1; \
 	if head -1 "$$tmpdir/fmt_doc.pith" | grep -q '^## doc' && sed -n 2p "$$tmpdir/fmt_doc.pith" | grep -q '^# regular'; then \
 		pass=$$((pass+1)); echo "ok   fmt preserves doc comments"; \
 	else \
@@ -2194,58 +2194,58 @@ cli-regressions-self-only:
 	fi; \
 	printf 'fn main():\n    print("wrapped")\n' > "$$tmpdir/wrapped.pith"; \
 	set +e; \
-	out=$$(./self-host/pith_main build "$$tmpdir/wrapped.pith" -o "$$tmpdir/wrapped_out" 2>&1); \
+	out=$$(./compiler/pith_main build "$$tmpdir/wrapped.pith" -o "$$tmpdir/wrapped_out" 2>&1); \
 	status=$$?; \
 	set -e; \
 	if [ $$status -eq 0 ] && [ "$$("$$tmpdir/wrapped_out")" = "wrapped" ]; then pass=$$((pass+1)); echo "ok   build forwards -o"; else echo "FAIL build forwards -o"; echo "$$out"; fail=$$((fail+1)); fi; \
 	mkdir -p "$$tmpdir/elsewhere/lone"; \
 	printf 'import std.json as json\n\nfn main():\n    print("away " + json.encode(json.make_int(1)))\n' > "$$tmpdir/elsewhere/away.pith"; \
 	set +e; \
-	out=$$(cd "$$tmpdir/elsewhere" && env -u PITH_HOME -u PITH_NATIVE $(CURDIR)/self-host/pith_main build away.pith -o away 2>&1); \
+	out=$$(cd "$$tmpdir/elsewhere" && env -u PITH_HOME -u PITH_NATIVE $(CURDIR)/compiler/pith_main build away.pith -o away 2>&1); \
 	status=$$?; \
 	set -e; \
 	if [ $$status -eq 0 ] && [ "$$("$$tmpdir/elsewhere/away")" = "away 1" ]; then pass=$$((pass+1)); echo "ok   build outside the checkout"; else echo "FAIL build outside the checkout"; echo "$$out"; fail=$$((fail+1)); fi; \
 	set +e; \
-	out=$$(cd "$$tmpdir/elsewhere" && env -u PITH_HOME $(CURDIR)/self-host/pith_main check away.pith 2>&1); \
+	out=$$(cd "$$tmpdir/elsewhere" && env -u PITH_HOME $(CURDIR)/compiler/pith_main check away.pith 2>&1); \
 	status=$$?; \
 	set -e; \
 	if [ $$status -eq 0 ]; then pass=$$((pass+1)); echo "ok   check outside the checkout"; else echo "FAIL check outside the checkout"; echo "$$out"; fail=$$((fail+1)); fi; \
-	cp self-host/pith_main "$$tmpdir/elsewhere/lone/pith_main"; \
+	cp compiler/pith_main "$$tmpdir/elsewhere/lone/pith_main"; \
 	set +e; \
 	out=$$(cd "$$tmpdir/elsewhere" && env -u PITH_HOME -u PITH_NATIVE lone/pith_main run away.pith 2>&1); \
 	status=$$?; \
 	set -e; \
 	if [ $$status -eq 1 ] && echo "$$out" | grep -Fq "cannot find the native pith backend; tried lone/../target/release/pith, lone/../bin/pith, lone/pith" && ! echo "$$out" | grep -Fq " ./target/release/pith"; then pass=$$((pass+1)); echo "ok   a missing backend names the paths tried"; else echo "FAIL a missing backend names the paths tried"; echo "$$out"; fail=$$((fail+1)); fi; \
 	set +e; \
-	out=$$(PITH_NATIVE="$$tmpdir/no_backend" ./self-host/pith_main run "$$tmpdir/elsewhere/away.pith" 2>&1); \
+	out=$$(PITH_NATIVE="$$tmpdir/no_backend" ./compiler/pith_main run "$$tmpdir/elsewhere/away.pith" 2>&1); \
 	status=$$?; \
 	set -e; \
 	if [ $$status -eq 1 ] && echo "$$out" | grep -q "PITH_NATIVE is set to $$tmpdir/no_backend, which does not exist"; then pass=$$((pass+1)); echo "ok   a missing PITH_NATIVE is named"; else echo "FAIL a missing PITH_NATIVE is named"; echo "$$out"; fail=$$((fail+1)); fi; \
 	printf '# doc\n\n```pith\nx := 1\n```\n\ntext\n\n```pith\nimport std.markdown as markdown\n\npage := markdown.to_htm("a")\n```\n\n```pith no-check\nnot pith at all\n```\n' > "$$tmpdir/stale.md"; \
 	set +e; \
-	out=$$(./self-host/pith_main doc --check "$$tmpdir/stale.md" 2>&1); \
+	out=$$(./compiler/pith_main doc --check "$$tmpdir/stale.md" 2>&1); \
 	status=$$?; \
 	set -e; \
 	if [ $$status -eq 1 ] && echo "$$out" | grep -q "stale.md:12:9: error\[E201\]: undefined function: markdown.to_htm" && echo "$$out" | grep -q "1 of 2 pith blocks do not check"; then pass=$$((pass+1)); echo "ok   doc --check reports a stale markdown example at its line"; else echo "FAIL doc --check reports a stale markdown example at its line"; echo "$$out"; fail=$$((fail+1)); fi; \
 	printf '```pith\nimport std.markdown as markdown\n\npage := markdown.to_html("a")\n```\n' > "$$tmpdir/fresh.md"; \
 	set +e; \
-	out=$$(./self-host/pith_main doc --check "$$tmpdir/fresh.md" 2>&1); \
+	out=$$(./compiler/pith_main doc --check "$$tmpdir/fresh.md" 2>&1); \
 	status=$$?; \
 	set -e; \
 	if [ $$status -eq 0 ] && echo "$$out" | grep -q "fresh.md: ok (1 pith blocks checked, 0 skipped)"; then pass=$$((pass+1)); echo "ok   doc --check passes a markdown file that checks"; else echo "FAIL doc --check passes a markdown file that checks"; echo "$$out"; fail=$$((fail+1)); fi; \
 	set +e; \
-	out=$$(NO_COLOR= ./self-host/pith_main doc markdown 2>&1); \
+	out=$$(NO_COLOR= ./compiler/pith_main doc markdown 2>&1); \
 	status=$$?; \
 	set -e; \
 	if [ $$status -eq 0 ] && [ "$$(echo "$$out" | head -1)" = "# Markdown" ] && ! echo "$$out" | grep -q "$$(printf '\033')"; then pass=$$((pass+1)); echo "ok   doc shows a guide as plain text off a terminal"; else echo "FAIL doc shows a guide as plain text off a terminal"; echo "$$out" | head -5; fail=$$((fail+1)); fi; \
 	printf '# Title\n\n| a | b |\n| - | - |\n| 1 | 2 |\n' > "$$tmpdir/page.md"; \
 	set +e; \
-	out=$$(./self-host/pith_main doc "$$tmpdir/page.md" 2>&1); \
+	out=$$(./compiler/pith_main doc "$$tmpdir/page.md" 2>&1); \
 	status=$$?; \
 	set -e; \
 	if [ $$status -eq 0 ] && [ "$$out" = "$$(printf '# Title\n\na │ b\n──┼──\n1 │ 2')" ]; then pass=$$((pass+1)); echo "ok   doc shows a markdown file"; else echo "FAIL doc shows a markdown file"; echo "$$out"; fail=$$((fail+1)); fi; \
 	set +e; \
-	out=$$(./self-host/pith_main doc no_such_guide 2>&1); \
+	out=$$(./compiler/pith_main doc no_such_guide 2>&1); \
 	status=$$?; \
 	set -e; \
 	if [ $$status -eq 1 ] && echo "$$out" | grep -q "no guide named 'no_such_guide'; the guides are .*markdown"; then pass=$$((pass+1)); echo "ok   doc names the guides when one is missing"; else echo "FAIL doc names the guides when one is missing"; echo "$$out"; fail=$$((fail+1)); fi; \
@@ -2262,42 +2262,42 @@ ir-contract-regressions-only:
 	higher_order_ir=$$(mktemp /tmp/pith-higher-order-ir-XXXXXX); \
 	list_query_ir=$$(mktemp /tmp/pith-list-query-ir-XXXXXX); \
 	trap 'rm -f "$$http_ir" "$$higher_order_ir" "$$list_query_ir"' EXIT; \
-	if timeout 15 ./self-host/ir_driver --combined tests/cases/test_suite.pith | awk '/^field / && NF==4 { bad=1 } END { exit bad }'; then \
+	if timeout 15 ./compiler/ir_driver --combined tests/cases/test_suite.pith | awk '/^field / && NF==4 { bad=1 } END { exit bad }'; then \
 		pass=$$((pass+1)); echo "ok   no legacy short fields"; \
 	else \
 		echo "FAIL no legacy short fields"; fail=$$((fail+1)); \
 	fi; \
-	if timeout 60 ./self-host/ir_driver --combined examples/http_api.pith > "$$http_ir" && awk '/^call / && ($$3=="tcp_connect" || $$3=="file_open_read" || $$3=="process_spawn") && $$4 != "result_int" { bad=1 } /^call / && $$3=="parse_int" && $$4 != "tuple" { bad=1 } END { exit bad }' "$$http_ir"; then \
+	if timeout 60 ./compiler/ir_driver --combined examples/http_api.pith > "$$http_ir" && awk '/^call / && ($$3=="tcp_connect" || $$3=="file_open_read" || $$3=="process_spawn") && $$4 != "result_int" { bad=1 } /^call / && $$3=="parse_int" && $$4 != "tuple" { bad=1 } END { exit bad }' "$$http_ir"; then \
 		pass=$$((pass+1)); echo "ok   builtin result retkinds"; \
 	else \
 		echo "FAIL builtin result retkinds"; fail=$$((fail+1)); \
 	fi; \
-	if timeout 15 ./self-host/ir_driver --combined examples/concurrency.pith | awk 'BEGIN { m=0; w=0; s=0; bad=0 } /^call / && $$3=="Mutex" { if ($$4=="opaque:Mutex") m=1; else bad=1 } /^call / && $$3=="WaitGroup" { if ($$4=="opaque:WaitGroup") w=1; else bad=1 } /^call / && $$3=="Semaphore" { if ($$4=="opaque:Semaphore") s=1; else bad=1 } END { if (!m || !w || !s || bad) exit 1 }'; then \
+	if timeout 15 ./compiler/ir_driver --combined examples/concurrency.pith | awk 'BEGIN { m=0; w=0; s=0; bad=0 } /^call / && $$3=="Mutex" { if ($$4=="opaque:Mutex") m=1; else bad=1 } /^call / && $$3=="WaitGroup" { if ($$4=="opaque:WaitGroup") w=1; else bad=1 } /^call / && $$3=="Semaphore" { if ($$4=="opaque:Semaphore") s=1; else bad=1 } END { if (!m || !w || !s || bad) exit 1 }'; then \
 		pass=$$((pass+1)); echo "ok   sync primitive opaque retkinds"; \
 	else \
 		echo "FAIL sync primitive opaque retkinds"; fail=$$((fail+1)); \
 	fi; \
-	if timeout 15 ./self-host/ir_driver --combined tests/cases/test_io_file_streams.pith | awk '/^call / && $$4 ~ /^[A-Z]/ { bad=1 } END { exit bad }'; then \
+	if timeout 15 ./compiler/ir_driver --combined tests/cases/test_io_file_streams.pith | awk '/^call / && $$4 ~ /^[A-Z]/ { bad=1 } END { exit bad }'; then \
 		pass=$$((pass+1)); echo "ok   no bare struct call retkinds"; \
 	else \
 		echo "FAIL no bare struct call retkinds"; fail=$$((fail+1)); \
 	fi; \
-	if timeout 15 ./self-host/ir_driver --combined examples/higher_order.pith > "$$higher_order_ir" && ! grep -Eq 'pith_list_(map|filter|reduce|each)' "$$higher_order_ir"; then \
+	if timeout 15 ./compiler/ir_driver --combined examples/higher_order.pith > "$$higher_order_ir" && ! grep -Eq 'pith_list_(map|filter|reduce|each)' "$$higher_order_ir"; then \
 		pass=$$((pass+1)); echo "ok   higher-order lists self-host"; \
 	else \
 		echo "FAIL higher-order lists self-host"; fail=$$((fail+1)); \
 	fi; \
-	if timeout 15 ./self-host/ir_driver --combined examples/string_collection_methods.pith > "$$list_query_ir" && ! grep -Eq 'list_(is_empty|contains|index_of)' "$$list_query_ir"; then \
+	if timeout 15 ./compiler/ir_driver --combined examples/string_collection_methods.pith > "$$list_query_ir" && ! grep -Eq 'list_(is_empty|contains|index_of)' "$$list_query_ir"; then \
 		pass=$$((pass+1)); echo "ok   list query methods self-host"; \
 	else \
 		echo "FAIL list query methods self-host"; fail=$$((fail+1)); \
 	fi; \
-	if timeout 15 ./self-host/ir_driver --combined tests/cases/test_map_count_result_fn.pith | grep -q 'map_add_or_insert'; then \
+	if timeout 15 ./compiler/ir_driver --combined tests/cases/test_map_count_result_fn.pith | grep -q 'map_add_or_insert'; then \
 		pass=$$((pass+1)); echo "ok   map count-if fuses in result-returning fn (#1130)"; \
 	else \
 		echo "FAIL map count-if fuses in result-returning fn (#1130)"; fail=$$((fail+1)); \
 	fi; \
-	upsert_ir=$$(timeout 15 ./self-host/ir_driver --combined tests/cases/test_map_upsert_result_fn.pith); \
+	upsert_ir=$$(timeout 15 ./compiler/ir_driver --combined tests/cases/test_map_upsert_result_fn.pith); \
 	if printf '%s\n' "$$upsert_ir" | grep -q 'map_try_upsert_add ' && printf '%s\n' "$$upsert_ir" | grep -q 'map_try_upsert_add_ikey ' && printf '%s\n' "$$upsert_ir" | grep -q 'map_try_upsert_add_bkey '; then \
 		pass=$$((pass+1)); echo "ok   map upsert fuses in result-returning fn (#1130)"; \
 	else \
@@ -2357,7 +2357,7 @@ test: build
 	@echo "=== Step 6: verify combined ir contract ==="
 	@$(MAKE) --no-print-directory ir-contract-regressions-only
 	@echo "=== Step 7: build self-hosted compiler via Cranelift ==="
-	./target/release/pith build self-host/pith_main.pith
+	./target/release/pith build compiler/pith_main.pith
 	@echo "=== Step 8: run regression cases through self-hosted compiler ==="
 	@$(MAKE) --no-print-directory run-regressions-self-only
 	@echo "=== Step 9: run invalid parse examples through self-hosted parser ==="
@@ -2370,9 +2370,9 @@ test: build
 	@$(MAKE) --no-print-directory cli-regressions-self-only
 	@$(MAKE) --no-print-directory test-runner-goldens-only
 	@echo "=== Step 13: self-hosted compiler works ==="
-	./self-host/pith_main version
-	./self-host/pith_main lex examples/hello.pith > /dev/null
-	./self-host/pith_main parse examples/hello.pith > /dev/null
+	./compiler/pith_main version
+	./compiler/pith_main lex examples/hello.pith > /dev/null
+	./compiler/pith_main parse examples/hello.pith > /dev/null
 	@echo "=== Step 14: tool golden checks ==="
 	@$(MAKE) --no-print-directory docsite-check
 	@$(MAKE) --no-print-directory sitegen-check

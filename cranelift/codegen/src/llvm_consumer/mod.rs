@@ -39,6 +39,8 @@ const TRAP: &str = "asm sideeffect \"ud2\", \"~{memory}\"() cold noreturn nounwi
 
 /// Marks a call that can't change a list, bytes or string header.
 const KEEPS_HEADERS: &str = ", !tbaa !21";
+/// Marks one that can change a string's header, by freeing it, but no other.
+const KEEPS_LISTS: &str = ", !tbaa !27";
 
 /// Every spelling of `xs[i] = v`.
 const LIST_STORES: &[&str] = &[
@@ -99,8 +101,8 @@ struct Ctx<'a> {
     /// short functions with no loop that call nothing but these and inline
     /// runtime calls. a loop that calls one still counts as calling nothing.
     leaves: HashSet<&'a str>,
-    /// functions that can't change a list, bytes or string header
-    keepers: HashSet<&'a str>,
+    /// functions that can't change some headers, and the mark that says which
+    keepers: HashMap<&'a str, &'static str>,
     /// functions that only pass their arguments to a runtime call: its name and
     /// the kind of its result
     forwards: HashMap<&'a str, (&'a str, &'a str)>,
@@ -234,7 +236,7 @@ pub fn emit(ir_text: &str, shards: usize) -> Result<LlvmModule, CompileError> {
         unchecked: std::env::var("PITH_LLVM_UNCHECKED").is_ok(),
         entry_inits: Vec::new(),
         leaves: HashSet::new(),
-        keepers: HashSet::new(),
+        keepers: HashMap::new(),
         forwards: HashMap::new(),
     };
     let mut order: Vec<&IrFunction> = Vec::new();
@@ -360,7 +362,10 @@ pub fn emit(ir_text: &str, shards: usize) -> Result<LlvmModule, CompileError> {
         }
         ctx.leaves.extend(found);
     }
-    ctx.keepers = header_keepers(&order, &ctx);
+    for mark in [KEEPS_LISTS, KEEPS_HEADERS] {
+        let found = header_keepers(&order, &ctx, mark);
+        ctx.keepers.extend(found.into_iter().map(|name| (name, mark)));
+    }
 
     let mut bodies: Vec<String> = Vec::with_capacity(order.len());
     for f in &order {
@@ -563,9 +568,10 @@ fn is_leaf(f: &IrFunction<'_>, ctx: &Ctx<'_>) -> bool {
     })
 }
 
-/// The functions that can't change a list, bytes or string header: all they call
-/// are runtime functions that don't, and each other.
-fn header_keepers<'a>(order: &[&IrFunction<'a>], ctx: &Ctx<'_>) -> HashSet<&'a str> {
+/// The functions `mark` is true of: all they call are runtime functions it is
+/// true of, and each other.
+fn header_keepers<'a>(order: &[&IrFunction<'a>], ctx: &Ctx<'_>, mark: &str) -> HashSet<&'a str> {
+    let strings = mark == KEEPS_LISTS;
     let mut calls: Vec<(&'a str, Vec<&'a str>)> = Vec::new();
     for f in order {
         let mut own = Vec::new();
@@ -575,7 +581,8 @@ fn header_keepers<'a>(order: &[&IrFunction<'a>], ctx: &Ctx<'_>) -> HashSet<&'a s
             let callee = match t.next() {
                 Some("call") => t.nth(1),
                 Some("rcall") => t.nth(2),
-                Some("calli" | "callc" | "concat" | "concatn" | "appendn" | "salloc" | "closure_ref") => return false,
+                Some("concat" | "concatn" | "appendn") => return strings,
+                Some("calli" | "callc" | "salloc" | "closure_ref") => return false,
                 _ => return true,
             };
             let Some(callee) = callee.filter(|c| !locals.contains(c)) else { return false };
@@ -583,8 +590,7 @@ fn header_keepers<'a>(order: &[&IrFunction<'a>], ctx: &Ctx<'_>) -> HashSet<&'a s
                 own.push(callee);
                 return true;
             }
-            let frees = LIST_STORES.contains(&callee) && !callee.contains("scalar");
-            !ctx.globals.contains_key(callee) && (ctx.keeps.contains(callee) || is_inline_call(callee) && !frees)
+            !ctx.globals.contains_key(callee) && (ctx.keeps_lists(callee) && (strings || callee != "pith_cstring_release"))
         });
         if ok {
             calls.push((f.name, own));
@@ -613,8 +619,17 @@ impl Ctx<'_> {
 
     /// The mark for a call to `name`, if it leaves headers alone.
     fn keeps(&self, name: &str) -> &'static str {
-        let known = if self.funcs.contains_key(name) { self.keepers.contains(name) } else { self.keeps.contains(name) };
-        if known { KEEPS_HEADERS } else { "" }
+        match self.keepers.get(name) {
+            Some(mark) => mark,
+            None if self.keeps.contains(name) && !self.funcs.contains_key(name) => KEEPS_HEADERS,
+            None => "",
+        }
+    }
+
+    /// Whether a runtime call leaves the headers of every list and bytes alone.
+    fn keeps_lists(&self, name: &str) -> bool {
+        let frees = LIST_STORES.contains(&name) && !name.contains("scalar");
+        name == "pith_cstring_release" || self.keeps.contains(name) || is_inline_call(name) && !frees
     }
 
     /// A call that takes a few instructions and frees nothing.
@@ -656,6 +671,8 @@ struct Func<'a> {
     vouched: HashSet<String>,
     /// labels on rare paths
     cold: HashSet<&'a str>,
+    /// what to read the headers of ahead of the loop that starts at each line
+    touches: HashMap<usize, Vec<(&'a str, Kind)>>,
     /// the header of the counted loop each line tests for
     tests: HashMap<usize, &'a str>,
     /// variables whose only value is a string literal, and its first two bytes
@@ -760,6 +777,13 @@ enum Kind {
     Text,
 }
 
+impl Kind {
+    /// The prelude function that gives the elements' address and count.
+    fn view(self) -> &'static str {
+        if self == Kind::Bytes { "bytes_view" } else { "str_view" }
+    }
+}
+
 /// What a runtime call reads or stores one element of.
 fn element_call(name: &str) -> Option<(Kind, bool)> {
     match name {
@@ -771,12 +795,12 @@ fn element_call(name: &str) -> Option<(Kind, bool)> {
     }
 }
 
-/// The prelude function that inlines a length call.
-fn length_call(name: &str) -> Option<&'static str> {
+/// The prelude function that inlines a length call, and what it measures.
+fn length_call(name: &str) -> Option<(&'static str, Kind)> {
     match name {
-        "pith_list_len" => Some("list_len"),
-        "bytes_len" => Some("bytes_len"),
-        "string_len" | "pith_cstring_len" => Some("str_len"),
+        "pith_list_len" => Some(("list_len", Kind::List)),
+        "bytes_len" => Some(("bytes_len", Kind::Bytes)),
+        "string_len" | "pith_cstring_len" => Some(("str_len", Kind::Text)),
         _ => None,
     }
 }
@@ -1168,7 +1192,7 @@ fn counted<'a>(region: &[Vec<&'a str>], defs: &Defs<'a>, ctx: &Ctx<'_>, vars: &H
     let frees = || region.iter().any(|t| t.first() == Some(&"call") && LIST_STORES.contains(&t[2]) && !t[2].contains("scalar"));
     let length = |r: &str, more: i64| {
         let t = def(r).filter(|t| t[0] == "call" && builtin(t[2]) && !frees())?;
-        let read = length_call(t[2])?;
+        let (read, _) = length_call(t[2])?;
         let of = def(t[5]).filter(|d| d[0] == "load" && fixed(d[2]))?;
         Some(Bound::Len(read, of[2], more))
     };
@@ -1267,6 +1291,7 @@ impl<'a> Func<'a> {
             scanned: HashMap::new(),
             vouched: HashSet::new(),
             cold: HashSet::new(),
+            touches: HashMap::new(),
             tests: HashMap::new(),
             literal_vars: HashMap::new(),
         }
@@ -1370,6 +1395,7 @@ impl<'a> Func<'a> {
         let jumps = Jumps::new(&toks);
         if self.ctx.preempt && !self.ctx.quarantine {
             self.counted = counted_loops(&toks, &jumps, self.ctx, &self.vars);
+            self.touches = self.touches(&toks, &jumps, &stores);
             self.tests = self.counted.iter().map(|(header, c)| (c.test, *header)).collect();
             for header in self.counted.keys() {
                 let _ = writeln!(self.allocas, "  %\"n.{header}\" = alloca i64, align 8");
@@ -1391,6 +1417,48 @@ impl<'a> Func<'a> {
         Ok(())
     }
 
+    /// The headers worth reading ahead of each loop: those of lists, bytes and
+    /// strings it can't change or free, held in a variable set once, before it.
+    /// Such a variable is live when the loop starts, since the loop reads it.
+    fn touches(&self, toks: &[Vec<&'a str>], jumps: &Jumps<'a>, stores: &HashMap<&'a str, usize>) -> HashMap<usize, Vec<(&'a str, Kind)>> {
+        let mut found = HashMap::new();
+        let mut done = 0;
+        for (&start, &end) in jumps.back.iter() {
+            let region = &toks[start..=end];
+            let steady = region.iter().all(|t| match t.first().copied() {
+                Some("call" | "rcall") => {
+                    let name = if t[0] == "call" { t[2] } else { t[3] };
+                    let builtin = self.ctx.is_builtin(name, &self.vars);
+                    !self.vars.contains(name) && (!self.ctx.keeps(name).is_empty() || builtin && self.ctx.keeps_lists(name))
+                }
+                Some("calli" | "callc" | "salloc" | "closure_ref") => false,
+                _ => true,
+            });
+            if start < done || !steady || self.counted.contains_key(toks[start][1]) {
+                continue;
+            }
+            let defs = definitions(region);
+            let set_before = |v: &str| {
+                let param = self.f.params.iter().any(|p| p == v);
+                let set = |t: &Vec<&str>| t.first() == Some(&"store") && t[1] == v;
+                let once = stores.get(v).copied().unwrap_or(0) + usize::from(param) == 1;
+                self.vars.contains(v) && once && (param || toks[..start].iter().any(set))
+            };
+            let mut reads: Vec<(&str, Kind)> = Vec::new();
+            for t in region {
+                let Some((name, args)) = runtime_call(t).filter(|(name, _)| self.ctx.is_builtin(name, &self.vars)) else { continue };
+                let Some(kind) = element_call(name).map(|e| e.0).or(length_call(name).map(|l| l.1)) else { continue };
+                let from = defs.get(args[0]).copied().flatten().map(|l| &region[l]).filter(|d| d[0] == "load" && set_before(d[2]));
+                if let Some(d) = from.filter(|d| !reads.contains(&(d[2], kind))) {
+                    reads.push((d[2], kind));
+                }
+            }
+            done = end;
+            found.insert(start, reads);
+        }
+        found
+    }
+
     fn lines(&mut self, toks: &[Vec<&'a str>], body: &[&'a str], range: std::ops::Range<usize>) -> Result<(), CompileError> {
         for i in range {
             let t = &toks[i];
@@ -1399,6 +1467,18 @@ impl<'a> Func<'a> {
             }
             if self.terminated && t[0] != "label" {
                 continue;
+            }
+            if !self.terminated && self.copy.is_none() {
+                for (var, kind) in self.touches.get(&i).cloned().unwrap_or_default() {
+                    let h = self.ins(&format!("load i64, ptr %\"x.{var}\", align 8"));
+                    match kind {
+                        Kind::List => self.stmt(&format!("call void @pith.touch_list(i64 {h})")),
+                        Kind::Bytes | Kind::Text => {
+                            let view = self.ins(&format!("call {{ptr, i64}} @pith.{}(i64 {h})", kind.view()));
+                            self.stmt(&format!("call void @pith.touch_view({{ptr, i64}} {view})"));
+                        }
+                    }
+                }
             }
             if t[0] == "label" && self.copy.is_none() && self.counted.contains_key(t[1]) {
                 self.outer_loop(t[1], toks, body)?;
@@ -1476,7 +1556,9 @@ impl<'a> Func<'a> {
         }
         let _ = writeln!(self.out, "\"T.{header}\":");
         // every access is in bounds when the first pass is and the last is, so
-        // the batch ends where the shortest list does
+        // the batch ends where the shortest list does. that is found on its own,
+        // so it can move out of any loop around this one.
+        let mut shortest: Option<String> = None;
         let mut inside: HashMap<usize, String> = HashMap::new();
         let mut data: BTreeMap<(&str, Kind), String> = BTreeMap::new();
         for (var, kind) in accesses.iter().map(|a| (a.var, a.kind)).collect::<std::collections::BTreeSet<_>>() {
@@ -1495,8 +1577,7 @@ impl<'a> Func<'a> {
                     }
                 }
                 Kind::Bytes | Kind::Text => {
-                    let read = if kind == Kind::Bytes { "bytes_view" } else { "str_view" };
-                    let view = self.ins(&format!("call {{ptr, i64}} @pith.{read}(i64 {handle})"));
+                    let view = self.ins(&format!("call {{ptr, i64}} @pith.{}(i64 {handle})", kind.view()));
                     (self.ins(&format!("extractvalue {{ptr, i64}} {view}, 0")), self.ins(&format!("extractvalue {{ptr, i64}} {view}, 1")))
                 }
             };
@@ -1504,8 +1585,14 @@ impl<'a> Func<'a> {
             if last != 0 {
                 len = self.ins(&format!("sub nsw i64 {len}, {last}"));
             }
-            stop = self.ins(&format!("call i64 @llvm.smin.i64(i64 {stop}, i64 {len})"));
+            shortest = match shortest {
+                Some(least) => Some(self.ins(&format!("call i64 @llvm.smin.i64(i64 {least}, i64 {len})"))),
+                None => Some(len),
+            };
             data.insert((var, kind), elements);
+        }
+        if let Some(least) = shortest {
+            stop = self.ins(&format!("call i64 @llvm.smin.i64(i64 {stop}, i64 {least})"));
         }
         inside.extend(accesses.iter().map(|a| (range.start + a.line, data[&(a.var, a.kind)].clone())));
         let mut fits = self.ins(&format!("icmp slt i64 {i}, {stop}"));
@@ -2009,9 +2096,9 @@ impl<'a> Func<'a> {
             let width = args.len() + max;
             args.extend(group);
             args.resize(width, "0".into());
-            let v = self.ins(&format!("call i64 @{f}({})", words(&args)));
+            let v = self.ins(&format!("call i64 @{f}({}){KEEPS_LISTS}", words(&args)));
             if let Some(old) = carried {
-                self.stmt(&format!("call void @pith_cstring_release(i64 {old})"));
+                self.stmt(&format!("call void @pith_cstring_release(i64 {old}){KEEPS_LISTS}"));
             }
             acc = Some(v);
         }
@@ -2171,11 +2258,15 @@ impl<'a> Func<'a> {
         // yet holds null
         let guard = match name {
             "pith_list_release_handle" | "pith_map_release_handle" | "pith_set_release_handle" | "pith_bytes_release" => Some("release"),
-            "pith_closure_release" | "pith_cstring_release" => Some("release_const"),
+            "pith_closure_release" => Some("release_const"),
             _ => None,
         };
         if let (Some(guard), true, Some(decl)) = (guard, one, runtime_decl(name)) {
             self.stmt(&format!("call void @pith.{guard}(i64 {}, ptr @{})", args[0], decl.symbol));
+            return Ok(Some("0".into()));
+        }
+        if one && name == "pith_cstring_release" {
+            self.stmt(&format!("call void @pith.str_release(i64 {})", args[0]));
             return Ok(Some("0".into()));
         }
         if name == "pith_cstring_eq" && args.len() == 2 {

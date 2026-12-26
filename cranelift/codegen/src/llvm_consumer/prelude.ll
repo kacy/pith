@@ -190,7 +190,7 @@ f:
   %v = load i64, ptr %e, align 8, !tbaa !2
   ret i64 %v
 s:
-  %r = call preserve_allcc i64 @cold.pith_list_get_value_strict(i64 %l, i64 %i) cold, !tbaa !21
+  %r = call preserve_allcc i64 @cold.pith_list_get_value_strict(i64 %l, i64 %i) cold memory(read, inaccessiblemem: readwrite), !tbaa !21
   ret i64 %r
 }
 
@@ -337,7 +337,7 @@ f:
   %z = zext i8 %v to i64
   ret i64 %z
 s:
-  %r = call preserve_allcc i64 @cold.pith_bytes_get_strict(i64 %h, i64 %i) cold, !tbaa !21
+  %r = call preserve_allcc i64 @cold.pith_bytes_get_strict(i64 %h, i64 %i) cold memory(read, inaccessiblemem: readwrite), !tbaa !21
   ret i64 %r
 }
 define internal i64 @pith.bytes_read_word(i64 %h, i64 %o, i64 %c) alwaysinline nounwind {
@@ -534,7 +534,7 @@ define internal ptr @pith.str_base(i64 %s) alwaysinline nounwind {
   %hp = inttoptr i64 %s to ptr
   %b = select i1 %ok, ptr %hp, ptr getelementptr inbounds (i8, ptr @PITH_INVALID_HANDLE_SENTINEL, i64 32), !prof !9
   %mp = getelementptr i8, ptr %b, i64 -16
-  %m = load i32, ptr %mp, align 4, !tbaa !1
+  %m = load i32, ptr %mp, align 4, !tbaa !26
   %mf = or i32 %m, 1
   %mok = icmp eq i32 %mf, {CSTRING_STATIC_MAGIC}
   %safe = select i1 %mok, ptr %b, ptr getelementptr inbounds (i8, ptr @PITH_INVALID_HANDLE_SENTINEL, i64 32), !prof !9
@@ -546,7 +546,7 @@ define internal i64 @pith.str_len(i64 %s) alwaysinline nounwind {
   br i1 %ok, label %f, label %sl, !prof !9
 f:
   %lp = getelementptr i8, ptr %b, i64 -8
-  %n = load i64, ptr %lp, align 8, !tbaa !1, !range !8
+  %n = load i64, ptr %lp, align 8, !tbaa !26, !range !8
   ret i64 %n
 sl:
   %r = call range(i64 0, 9223372036854775807) i64 @pith_cstring_len(i64 %s) willreturn memory(read), !tbaa !21
@@ -555,7 +555,7 @@ sl:
 define internal {ptr, i64} @pith.str_view(i64 %s) alwaysinline nounwind {
   %b = call ptr @pith.str_base(i64 %s)
   %lp = getelementptr i8, ptr %b, i64 -8
-  %n = load i64, ptr %lp, align 8, !tbaa !1, !range !8
+  %n = load i64, ptr %lp, align 8, !tbaa !26, !range !8
   %r0 = insertvalue {ptr, i64} undef, ptr %b, 0
   %r1 = insertvalue {ptr, i64} %r0, i64 %n, 1
   ret {ptr, i64} %r1
@@ -563,7 +563,7 @@ define internal {ptr, i64} @pith.str_view(i64 %s) alwaysinline nounwind {
 define internal i64 @pith.str_byte(i64 %s, i64 %i, ptr %slow) alwaysinline nounwind {
   %b = call ptr @pith.str_base(i64 %s)
   %lp = getelementptr i8, ptr %b, i64 -8
-  %n = load i64, ptr %lp, align 8, !tbaa !1, !range !8
+  %n = load i64, ptr %lp, align 8, !tbaa !26, !range !8
   %in = icmp ult i64 %i, %n
   br i1 %in, label %f, label %sl, !prof !9
 f:
@@ -739,6 +739,33 @@ r:
   call void %f(i64 %h)
   ret void
 d:
+  ret void
+}
+; a string release frees one string and nothing it could reach.
+define internal void @pith.str_release(i64 %h) alwaysinline nounwind {
+  %k = call i1 @llvm.is.constant.i64(i64 %h)
+  %n = icmp eq i64 %h, 0
+  %z = and i1 %k, %n
+  br i1 %z, label %d, label %r, !prof !0
+r:
+  call void @pith_cstring_release(i64 %h), !tbaa !27
+  ret void
+d:
+  ret void
+}
+; read a header ahead of a loop that only gets to it past a branch, where llvm
+; can't tell that reading early is safe. the empty asm keeps the reads alive.
+define internal void @pith.touch_list(i64 %l) alwaysinline nounwind {
+  %b = call ptr @pith.list_base(i64 %l)
+  %n = call i64 @pith.list_len8(ptr %b)
+  %d = call ptr @pith.list_data(ptr %b)
+  call void asm sideeffect "", "r,r"(i64 %n, ptr %d) nounwind memory(none)
+  ret void
+}
+define internal void @pith.touch_view({ptr, i64} %v) alwaysinline nounwind {
+  %d = extractvalue {ptr, i64} %v, 0
+  %n = extractvalue {ptr, i64} %v, 1
+  call void asm sideeffect "", "r,r"(i64 %n, ptr %d) nounwind memory(none)
   ret void
 }
 define internal i64 @pith.abs(i64 %x) alwaysinline nounwind {
@@ -969,7 +996,9 @@ define internal preserve_allcc void @cold.pith_struct_retain(i64 %a0) noinline c
 !24 = !{!"branch_weights", i32 511, i32 1}
 !20 = !{!"pith"}
 !11 = !{!"header", !20, i64 0}
-!19 = !{!"not a header", !20, i64 0}
+!28 = !{!"not a list or bytes header", !20, i64 0}
+!29 = !{!"string header", !28, i64 0}
+!19 = !{!"not a header", !28, i64 0}
 !12 = !{!"element", !19, i64 0}
 !13 = !{!"field", !19, i64 0}
 !14 = !{!"struct header", !19, i64 0}
@@ -988,3 +1017,5 @@ define internal preserve_allcc void @cold.pith_struct_retain(i64 %a0) noinline c
 !7 = !{!17, !17, i64 0}
 !18 = !{!22, !22, i64 0}
 !21 = !{!19, !19, i64 0}
+!26 = !{!29, !29, i64 0}
+!27 = !{!28, !28, i64 0}

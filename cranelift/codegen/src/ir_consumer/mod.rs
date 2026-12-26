@@ -9,11 +9,11 @@
 //! in `docs/ir-contract.md`.
 
 mod arith;
-mod dce;
+pub(crate) mod dce;
 mod fast_paths;
-mod inliner;
+pub(crate) mod inliner;
 pub(crate) mod instrumentation;
-mod ir;
+pub(crate) mod ir;
 mod lower;
 pub(crate) mod module;
 pub(crate) mod passes;

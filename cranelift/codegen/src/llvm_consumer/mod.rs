@@ -1,0 +1,997 @@
+//! An experimental second consumer of the Pith IR: the same text that
+//! `ir_consumer` lowers to Cranelift, lowered to LLVM IR text instead.
+//!
+//! Each IR line becomes a few LLVM instructions. Locals are entry-block
+//! allocas, which LLVM promotes to registers, and the inline fast paths are
+//! always-inlined functions in `prelude.ll`, so none of the loop passes in
+//! `ir_consumer/post_passes` have a twin here.
+
+use crate::ir_consumer::ir::{
+    decode_string_literal, ir_functions, is_count_mark, parse_i64_operand, IrFunction,
+};
+use crate::ir_consumer::dce::{
+    collect_live_globals_and_strings, filter_tracer_reg_body, live_functions,
+};
+use crate::ir_consumer::inliner::{
+    LOOP_ALLOC_BYTES_CALLS, LOOP_ALLOC_CSTRING_CALLS, LOOP_ALLOC_LIST_CALLS, LOOP_KEEP_CALLS,
+    LOOP_RETAIN_BYTES_CALLS, LOOP_RETAIN_CSTRING_CALLS, LOOP_RETAIN_LIST_CALLS,
+};
+use crate::ir_symbols::{CC_REGISTER_TRACERS, INIT_GLOBALS, INIT_GLOBALS_PREFIX};
+use crate::runtime_imports::{runtime_decl, runtime_function_keys, RuntimeDecl};
+use crate::CompileError;
+use cranelift::prelude::types;
+use pith_runtime::abi::*;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write;
+
+const PRELUDE: &str = include_str!("prelude.ll");
+/// Marks a call that can't change a list, bytes or string header.
+const KEEPS_HEADERS: &str = ", !noalias !31";
+
+fn err<T>(text: String) -> Result<T, CompileError> {
+    Err(CompileError::ModuleError(format!("llvm: {text}")))
+}
+
+pub struct LlvmModule {
+    pub text: Vec<String>,
+    pub functions: usize,
+}
+
+struct Ctx<'a> {
+    funcs: BTreeMap<&'a str, (usize, &'a str)>,
+    globals: BTreeMap<String, i64>,
+    structs: HashSet<String>,
+    /// literal id -> (symbol, first two bytes)
+    strings: HashMap<String, (String, [u8; 2])>,
+    str_globals: Vec<(String, String)>,
+    keeps: HashSet<&'static str>,
+    preempt: bool,
+    entry_inits: Vec<String>,
+}
+
+fn sym(name: &str) -> String {
+    if name == "main" { "@main".into() } else { format!("@\"p.{name}\"") }
+}
+
+fn ret_type(retkind: &str) -> &'static str {
+    match retkind {
+        "result_reg" => "{i64, i64}",
+        "result_reg_f" => "{i64, double}",
+        _ => "i64",
+    }
+}
+
+fn llvm_type(ty: types::Type) -> &'static str {
+    match ty {
+        t if t == types::F64 => "double",
+        t if t == types::I32 => "i32",
+        t if t == types::I16 => "i16",
+        t if t == types::I8 => "i8",
+        _ => "i64",
+    }
+}
+
+fn runtime_ret(decl: &RuntimeDecl) -> &'static str {
+    match decl.returns {
+        [] => "void",
+        [one] => llvm_type(*one),
+        _ => "{i64, i64}",
+    }
+}
+
+fn prelude() -> String {
+    let mut text = PRELUDE.replace("!tbaa !1,", "!tbaa !1, !alias.scope !31,");
+    text = text
+        .lines()
+        .map(|l| if l.ends_with("!tbaa !1") { format!("{l}, !alias.scope !31\n") } else { format!("{l}\n") })
+        .collect();
+    text = text.replace("@pith.yield_stub() cold nounwind memory(inaccessiblemem: readwrite)", "@pith.yield_stub() cold nounwind, !noalias !31");
+    text = text.replace("noinline cold nounwind memory(inaccessiblemem: readwrite)", "noinline cold nounwind");
+    let values: &[(&str, i64)] = &[
+        ("ERR_DIV_ZERO", ERR_DIV_ZERO),
+        ("ERR_DIV_OVERFLOW", ERR_DIV_OVERFLOW),
+        ("LIST_HANDLE_ALIGN", LIST_HANDLE_ALIGN),
+        ("LIST_MAGIC", LIST_MAGIC as i64),
+        ("LIST_LEN", LIST_IMPL_VALUES8_LEN_OFFSET as i64),
+        ("LIST_PTR", LIST_IMPL_VALUES8_PTR_OFFSET as i64),
+        ("LIST_ELEM_SIZE", LIST_IMPL_ELEM_SIZE_OFFSET as i64),
+        ("LIST_TAG", LIST_IMPL_TYPE_TAG_OFFSET as i64),
+        ("LIST_TAG_PRIMITIVE", LIST_TYPE_TAG_PRIMITIVE as i64),
+        ("BYTES_HANDLE_ALIGN", BYTES_HANDLE_ALIGN),
+        ("BYTES_MAGIC_OFFSET", BYTES_MAGIC_OFFSET as i64),
+        ("BYTES_MAGIC", BYTES_MAGIC as i64),
+        ("BYTES_LEN", BYTES_DATA_LEN_OFFSET as i64),
+        ("BYTES_PTR", BYTES_DATA_PTR_OFFSET as i64),
+        ("BUF_HANDLE_ALIGN", BYTE_BUFFER_HANDLE_ALIGN),
+        ("BUF_MAGIC_OFFSET", BYTE_BUFFER_MAGIC_OFFSET as i64),
+        ("BUF_MAGIC", BYTE_BUFFER_MAGIC as i64),
+        ("BUF_LEN", BYTE_BUFFER_DATA_LEN_OFFSET as i64),
+        ("BUF_CAP", BYTE_BUFFER_DATA_CAP_OFFSET as i64),
+        ("BUF_PTR", BYTE_BUFFER_DATA_PTR_OFFSET as i64),
+        ("CSTRING_STATIC_MAGIC", CSTRING_STATIC_MAGIC as i64),
+        ("LOCAL_COUNTS", SWITCH_LOCAL_COUNTS as i64),
+        ("RETAIN_MASK", SWITCH_STRUCT_RETAIN_FAST_MASK as i64),
+        ("RELEASE_MASK", SWITCH_STRUCT_RELEASE_FAST_MASK as i64),
+        ("STRUCT_MAGIC_FROM_DATA", STRUCT_MAGIC_FROM_DATA as i64),
+        ("STRUCT_FLAGS_FROM_DATA", STRUCT_FLAGS_FROM_DATA as i64),
+        ("STRUCT_STRONG_FROM_DATA", STRUCT_STRONG_FROM_DATA as i64),
+        ("STRUCT_DTOR_FROM_DATA", STRUCT_DTOR_FROM_DATA as i64),
+        ("STRUCT_MAGIC", STRUCT_MAGIC as i64),
+        ("STRUCT_BAD_FLAGS", (STRUCT_DEAD_MASK | STRUCT_SHARED_MASK) as i64),
+        ("STRUCT_SHARED_MASK", STRUCT_SHARED_MASK as i64),
+        ("CLOSURE_HANDLE_ALIGN", CLOSURE_HANDLE_ALIGN),
+        ("CLOSURE_MAGIC_OFFSET", CLOSURE_MAGIC_OFFSET as i64),
+        ("CLOSURE_MAGIC", CLOSURE_MAGIC as i64),
+        ("CLOSURE_FUNC_PTR_OFFSET", CLOSURE_FUNC_PTR_OFFSET as i64),
+        ("CLOSURE_ENV_OFFSET", CLOSURE_ENV_OFFSET as i64),
+        ("CLOSURE_ENV_SLOTS", PITH_CLOSURE_ENV_SLOTS as i64),
+    ];
+    for (name, value) in values {
+        text = text.replace(&format!("{{{name}}}"), &value.to_string());
+    }
+    text.push_str("!29 = distinct !{!29, !\"pith\"}\n!30 = distinct !{!30, !29, !\"headers\"}\n!31 = !{!30}\n");
+    text
+}
+
+/// Lower IR text to `shards` LLVM modules.
+pub fn emit(ir_text: &str, preempt: bool, shards: usize) -> Result<LlvmModule, CompileError> {
+    let lines: Vec<&str> = ir_text.lines().filter(|l| !is_count_mark(l)).collect();
+    let functions = ir_functions(&lines);
+    let live = live_functions(&functions);
+    let (live_globals, live_strings) = collect_live_globals_and_strings(&functions, live.as_ref());
+    let mut ctx = Ctx {
+        funcs: BTreeMap::new(),
+        globals: BTreeMap::new(),
+        structs: HashSet::new(),
+        strings: HashMap::new(),
+        str_globals: Vec::new(),
+        keeps: [
+            LOOP_KEEP_CALLS,
+            LOOP_ALLOC_LIST_CALLS,
+            LOOP_ALLOC_BYTES_CALLS,
+            LOOP_ALLOC_CSTRING_CALLS,
+            LOOP_RETAIN_LIST_CALLS,
+            LOOP_RETAIN_BYTES_CALLS,
+            LOOP_RETAIN_CSTRING_CALLS,
+        ]
+        .into_iter()
+        .flatten()
+        .copied()
+        .collect(),
+        preempt,
+        entry_inits: Vec::new(),
+    };
+    let mut order: Vec<&IrFunction> = Vec::new();
+    for f in &functions {
+        if live.as_ref().is_none_or(|s| s.contains(f.name)) && !ctx.funcs.contains_key(f.name) {
+            ctx.funcs.insert(f.name, (f.params.len(), f.retkind));
+            order.push(f);
+        }
+    }
+
+    let mut literals: Vec<(String, String)> = Vec::new();
+    let mut in_func = false;
+    for line in &lines {
+        let mut parts = line.split_whitespace();
+        let Some(op) = parts.next() else { continue };
+        if in_func {
+            in_func = op != "endfunc";
+            continue;
+        }
+        let rest: Vec<&str> = parts.collect();
+        match op {
+            "func" => in_func = true,
+            "string" => literals.push((rest[0].to_string(), decode_string_literal(line))),
+            "struct" => {
+                ctx.structs.insert(rest[0].to_string());
+            }
+            "struct_alias" if ctx.structs.contains(rest[1]) => {
+                ctx.structs.insert(rest[0].to_string());
+            }
+            "global" if live_globals.as_ref().is_none_or(|s| s.contains(rest[0])) => {
+                let init = match rest[1] {
+                    "list" | "map" | "set" | "set_int" => 0,
+                    s if s.starts_with("str:") => {
+                        ctx.str_globals.push((rest[0].to_string(), s[4..].to_string()));
+                        0
+                    }
+                    s => parse_i64_operand(s, "global initializer", line, rest[0])?,
+                };
+                ctx.globals.entry(rest[0].to_string()).or_insert(init);
+            }
+            _ => {}
+        }
+    }
+    let needed: HashSet<&String> = ctx.str_globals.iter().map(|(_, s)| s).collect();
+    let mut by_text: HashMap<&str, String> = HashMap::new();
+    let mut data = String::new();
+    let mut data_decls = String::new();
+    let linkage = if shards > 1 { "hidden" } else { "internal" };
+    for (id, content) in &literals {
+        if live_strings.as_ref().is_some_and(|s| !s.contains(id)) && !needed.contains(id) {
+            continue;
+        }
+        let name = by_text.entry(content.as_str()).or_insert_with(|| {
+            let name = format!("@\"s.{id}\"");
+            let mut bytes = String::new();
+            for b in content.bytes().chain([0]) {
+                if b.is_ascii_alphanumeric() || b == b' ' {
+                    bytes.push(b as char);
+                } else {
+                    let _ = write!(bytes, "\\{b:02X}");
+                }
+            }
+            let n = content.len();
+            let _ = writeln!(
+                data,
+                "{name} = {linkage} constant {{ i32, i32, i64, [{} x i8] }} {{ i32 {}, i32 0, i64 {n}, [{} x i8] c\"{bytes}\" }}, align {CSTRING_ALIGN}",
+                n + 1, CSTRING_STATIC_MAGIC, n + 1
+            );
+            let _ = writeln!(data_decls, "{name} = external hidden constant {{ i32, i32, i64, [{} x i8] }}, align {CSTRING_ALIGN}", n + 1);
+            name
+        });
+        let mut b = content.bytes();
+        let prefix = [b.next().unwrap_or(0), b.next().unwrap_or(0)];
+        ctx.strings.insert(id.clone(), (name.clone(), prefix));
+    }
+    for (name, init) in &ctx.globals {
+        let _ = writeln!(data, "@\"g.{name}\" = {linkage} global i64 {init}, align 8");
+        let _ = writeln!(data_decls, "@\"g.{name}\" = external hidden global i64, align 8");
+    }
+
+    let mut inits: Vec<&str> = ctx.funcs.keys().copied().filter(|n| n.contains(CC_REGISTER_TRACERS)).collect();
+    inits.sort_by_key(|n| (n.len(), *n));
+    let mut globals: Vec<&str> = ctx.funcs.keys().copied().filter(|n| n.starts_with(INIT_GLOBALS_PREFIX)).collect();
+    globals.sort_by_key(|n| (n.len(), *n));
+    inits.extend(globals);
+    inits.extend(ctx.funcs.contains_key(INIT_GLOBALS).then_some(INIT_GLOBALS));
+    ctx.entry_inits = inits.into_iter().map(str::to_string).collect();
+
+    let mut runtime = String::new();
+    let mut declared: HashSet<&str> = HashSet::new();
+    for key in runtime_function_keys() {
+        let Some(decl) = runtime_decl(key) else { continue };
+        if declared.insert(decl.symbol) {
+            let params: Vec<&str> = decl.params.iter().map(|t| llvm_type(*t)).collect();
+            let _ = writeln!(runtime, "declare {} @{}({}) nounwind", runtime_ret(decl), decl.symbol, params.join(", "));
+        }
+    }
+
+    // functions stay in source order, cut into runs of about equal size
+    let total: usize = order.iter().map(|f| f.body.len() + 20).sum();
+    let target = total.div_ceil(shards.max(1));
+    let mut out: Vec<String> = Vec::new();
+    let mut start = 0;
+    while start < order.len() {
+        let mut end = start;
+        let mut size = 0;
+        while end < order.len() && (size < target || out.len() + 1 == shards) {
+            size += order[end].body.len() + 20;
+            end += 1;
+        }
+        let mut text = prelude();
+        text.push_str(&runtime);
+        text.push_str(if out.is_empty() { &data } else { &data_decls });
+        let mut bodies = String::new();
+        for f in &order[start..end] {
+            let filtered;
+            let body: &[&str] = match &live {
+                Some(set) if f.name.contains(CC_REGISTER_TRACERS) => {
+                    filtered = filter_tracer_reg_body(&f.body, set);
+                    &filtered
+                }
+                _ => &f.body,
+            };
+            Func::new(&ctx, f, linkage).lower(body, &mut bodies)?;
+        }
+        if shards > 1 {
+            let here: HashSet<&str> = order[start..end].iter().map(|f| f.name).collect();
+            for (name, (n, retkind)) in &ctx.funcs {
+                let s = sym(name);
+                if !here.contains(name) && bodies.contains(&s) {
+                    let _ = writeln!(text, "declare hidden {} {s}({}) nounwind", ret_type(retkind), vec!["i64"; *n].join(", "));
+                }
+            }
+        }
+        text.push_str(&bodies);
+        text.push_str("attributes #0 = { nounwind \"frame-pointer\"=\"all\" \"probe-stack\"=\"inline-asm\" }\n");
+        out.push(text);
+        start = end;
+    }
+    Ok(LlvmModule { text: out, functions: order.len() })
+}
+
+struct Func<'a> {
+    ctx: &'a Ctx<'a>,
+    f: &'a IrFunction<'a>,
+    linkage: &'static str,
+    regs: HashMap<usize, String>,
+    /// registers that hold a literal's address, for `s == "literal"`
+    literals: HashMap<usize, [u8; 2]>,
+    vars: HashSet<String>,
+    allocas: String,
+    out: String,
+    next: usize,
+    seen_labels: HashSet<String>,
+    terminated: bool,
+}
+
+impl<'a> Func<'a> {
+    fn new(ctx: &'a Ctx<'a>, f: &'a IrFunction<'a>, linkage: &'static str) -> Self {
+        Func {
+            ctx, f, linkage,
+            regs: HashMap::new(),
+            literals: HashMap::new(),
+            vars: HashSet::new(),
+            allocas: String::new(),
+            out: String::new(),
+            next: 0,
+            seen_labels: HashSet::new(),
+            terminated: false,
+        }
+    }
+
+    /// Emit `%vN = <text>` and return `%vN`.
+    fn ins(&mut self, text: &str) -> String {
+        let v = format!("%v{}", self.next);
+        self.next += 1;
+        let _ = writeln!(self.out, "  {v} = {text}");
+        v
+    }
+
+    fn stmt(&mut self, text: &str) {
+        let _ = writeln!(self.out, "  {text}");
+    }
+
+    fn reg(&self, token: &str) -> Result<String, CompileError> {
+        match token.parse::<usize>().ok().and_then(|r| self.regs.get(&r)) {
+            Some(v) => Ok(v.clone()),
+            None => err(format!("missing register {token} in {}", self.f.name)),
+        }
+    }
+
+    fn set(&mut self, token: &str, value: String) -> Result<(), CompileError> {
+        let Ok(r) = token.parse::<usize>() else {
+            return err(format!("bad register {token} in {}", self.f.name));
+        };
+        self.literals.remove(&r);
+        self.regs.insert(r, value);
+        Ok(())
+    }
+
+    fn double(&mut self, token: &str) -> Result<String, CompileError> {
+        let v = self.reg(token)?;
+        Ok(self.ins(&format!("bitcast i64 {v} to double")))
+    }
+
+    fn set_double(&mut self, token: &str, value: &str) -> Result<(), CompileError> {
+        let v = self.ins(&format!("bitcast double {value} to i64"));
+        self.set(token, v)
+    }
+
+    fn set_bool(&mut self, token: &str, value: &str) -> Result<(), CompileError> {
+        let v = self.ins(&format!("zext i1 {value} to i64"));
+        self.set(token, v)
+    }
+
+    fn lower(mut self, body: &[&'a str], out: &mut String) -> Result<(), CompileError> {
+        let name = self.f.name;
+        let params: Vec<String> = (0..self.f.params.len()).map(|i| format!("i64 %a{i}")).collect();
+        for (i, p) in self.f.params.iter().enumerate() {
+            let _ = writeln!(self.allocas, "  %\"x.{p}\" = alloca i64, align 8");
+            let _ = writeln!(self.out, "  store i64 %a{i}, ptr %\"x.{p}\", align 8");
+            self.vars.insert(p.clone());
+            self.regs.insert(i, format!("%a{i}"));
+        }
+        let toks: Vec<Vec<&str>> = body.iter().map(|l| l.split_whitespace().collect()).collect();
+        for t in &toks {
+            if t.len() >= 3 && t[0] == "store" && !self.ctx.globals.contains_key(t[1]) && !self.vars.contains(t[1]) {
+                let _ = writeln!(self.allocas, "  %\"x.{}\" = alloca i64, align 8", t[1]);
+                let _ = writeln!(self.out, "  store i64 0, ptr %\"x.{}\", align 8", t[1]);
+                self.vars.insert(t[1].to_string());
+            }
+        }
+        if name == "main" {
+            self.main_prologue(&toks);
+        }
+        for (i, t) in toks.iter().enumerate() {
+            if t.is_empty() || t[0].starts_with([';', '#']) || t[0] == "loc" {
+                continue;
+            }
+            if self.terminated && t[0] != "label" {
+                continue;
+            }
+            self.inst(t, body[i])?;
+        }
+        if !self.terminated {
+            let ty = ret_type(self.f.retkind);
+            self.stmt(&format!("ret {ty} {}", if ty == "i64" { "0" } else { "zeroinitializer" }));
+        }
+        let linkage = if name == "main" { "" } else { self.linkage };
+        let _ = writeln!(
+            out,
+            "define {linkage} {} {}({}) #0 align 64 {{\nentry:\n{}{}}}\n",
+            ret_type(self.f.retkind), sym(name), params.join(", "), self.allocas, self.out
+        );
+        Ok(())
+    }
+
+    fn main_prologue(&mut self, toks: &[Vec<&str>]) {
+        self.stmt("call void @pith_runtime_start()");
+        for (g, s) in &self.ctx.str_globals {
+            if let (true, Some((lit, _))) = (self.ctx.globals.contains_key(g), self.ctx.strings.get(s)) {
+                let addr = literal_addr(lit);
+                self.stmt(&format!("store i64 {addr}, ptr @\"g.{g}\", align 8"));
+            }
+        }
+        let called: HashSet<&str> = toks.iter().filter(|t| t.first() == Some(&"call")).filter_map(|t| t.get(2).copied()).collect();
+        for init in &self.ctx.entry_inits {
+            if !called.contains(init.as_str()) && self.ctx.funcs[init.as_str()].0 == 0 {
+                self.stmt(&format!("call i64 {}()", sym(init)));
+            }
+        }
+    }
+
+    fn safepoint(&mut self, targets: &[&str]) {
+        if self.ctx.preempt && targets.iter().any(|t| self.seen_labels.contains(*t)) {
+            self.stmt("call void @pith.safepoint()");
+        }
+    }
+
+    fn checked(&mut self, t: &[&str], intrinsic: &str) -> Result<(), CompileError> {
+        let (a, b) = (self.reg(t[2])?, self.reg(t[3])?);
+        let pair = self.ins(&format!("call {{i64, i1}} @llvm.{intrinsic}.with.overflow.i64(i64 {a}, i64 {b})"));
+        let value = self.ins(&format!("extractvalue {{i64, i1}} {pair}, 0"));
+        let over = self.ins(&format!("extractvalue {{i64, i1}} {pair}, 1"));
+        let n = self.next;
+        self.next += 1;
+        let _ = write!(
+            self.out,
+            "  br i1 {over}, label %of{n}, label %ok{n}, !prof !0\nof{n}:\n  call void @llvm.trap()\n  unreachable\nok{n}:\n"
+        );
+        self.set(t[1], value)
+    }
+
+    fn inst(&mut self, t: &[&str], line: &str) -> Result<(), CompileError> {
+        match t[0] {
+            "iconst" => {
+                let v = parse_i64_operand(t[2], "integer constant", line, self.f.name)?;
+                self.set(t[1], v.to_string())
+            }
+            "fconst" => {
+                let v: f64 = t[2].parse().map_err(|_| CompileError::ModuleError(format!("llvm: bad float {line}")))?;
+                self.set(t[1], (v.to_bits() as i64).to_string())
+            }
+            "strref" => {
+                let v = self.ctx.strings.get(t[2]).cloned();
+                let addr = v.as_ref().map_or("0".to_string(), |(s, _)| literal_addr(s));
+                self.set(t[1], addr)?;
+                if let (Some((_, prefix)), Ok(r)) = (v, t[1].parse()) {
+                    self.literals.insert(r, prefix);
+                }
+                Ok(())
+            }
+            "add" | "sub" | "mul" | "band" | "bor" | "bxor" | "and" | "or" | "addnsw" => {
+                let op = match t[0] {
+                    "band" | "and" => "and",
+                    "bor" | "or" => "or",
+                    "bxor" => "xor",
+                    "addnsw" => "add nsw",
+                    other => other,
+                };
+                let (a, b) = (self.reg(t[2])?, self.reg(t[3])?);
+                let v = self.ins(&format!("{op} i64 {a}, {b}"));
+                self.set(t[1], v)
+            }
+            "bnot" => {
+                let a = self.reg(t[2])?;
+                let v = self.ins(&format!("xor i64 {a}, -1"));
+                self.set(t[1], v)
+            }
+            "shl" | "shr" => {
+                let (a, b) = (self.reg(t[2])?, self.reg(t[3])?);
+                let n = self.ins(&format!("call i64 @pith.fit(i64 {b}, i64 0, i64 63)"));
+                let op = if t[0] == "shl" { "shl" } else { "lshr" };
+                let v = self.ins(&format!("{op} i64 {a}, {n}"));
+                self.set(t[1], v)
+            }
+            "rotl32" | "rotr32" => {
+                let (a, b) = (self.reg(t[2])?, self.reg(t[3])?);
+                let a = self.ins(&format!("trunc i64 {a} to i32"));
+                let b = self.ins(&format!("trunc i64 {b} to i32"));
+                let f = if t[0] == "rotl32" { "fshl" } else { "fshr" };
+                let v = self.ins(&format!("call i32 @llvm.{f}.i32(i32 {a}, i32 {a}, i32 {b})"));
+                let v = self.ins(&format!("zext i32 {v} to i64"));
+                self.set(t[1], v)
+            }
+            "rotl64" | "rotr64" => {
+                let (a, b) = (self.reg(t[2])?, self.reg(t[3])?);
+                let f = if t[0] == "rotl64" { "fshl" } else { "fshr" };
+                let v = self.ins(&format!("call i64 @llvm.{f}.i64(i64 {a}, i64 {a}, i64 {b})"));
+                self.set(t[1], v)
+            }
+            "addc" => self.checked(t, "sadd"),
+            "subc" => self.checked(t, "ssub"),
+            "mulc" => self.checked(t, "smul"),
+            "uaddc" => self.checked(t, "uadd"),
+            "usubc" => self.checked(t, "usub"),
+            "umulc" => self.checked(t, "umul"),
+            "div" | "mod" | "udiv" | "urem" => {
+                let (a, b) = (self.reg(t[2])?, self.reg(t[3])?);
+                let v = self.ins(&format!("call i64 @pith.{}(i64 {a}, i64 {b})", t[0]));
+                self.set(t[1], v)
+            }
+            "eq" | "neq" | "lt" | "gt" | "lte" | "gte" | "ult" | "ugt" | "ulte" | "ugte" => {
+                let cc = match t[0] {
+                    "eq" => "eq", "neq" => "ne", "lt" => "slt", "gt" => "sgt", "lte" => "sle",
+                    "gte" => "sge", "ult" => "ult", "ugt" => "ugt", "ulte" => "ule", _ => "uge",
+                };
+                let (a, b) = (self.reg(t[2])?, self.reg(t[3])?);
+                let c = self.ins(&format!("icmp {cc} i64 {a}, {b}"));
+                self.set_bool(t[1], &c)
+            }
+            "fadd" | "fsub" | "fmul" | "fdiv" => {
+                let (a, b) = (self.double(t[2])?, self.double(t[3])?);
+                let v = self.ins(&format!("{} double {a}, {b}", t[0]));
+                self.set_double(t[1], &v)
+            }
+            "feq" | "fneq" | "flt" | "fgt" | "flte" | "fgte" => {
+                let cc = match t[0] {
+                    "feq" => "oeq", "fneq" => "une", "flt" => "olt", "fgt" => "ogt", "flte" => "ole", _ => "oge",
+                };
+                let (a, b) = (self.double(t[2])?, self.double(t[3])?);
+                let c = self.ins(&format!("fcmp {cc} double {a}, {b}"));
+                self.set_bool(t[1], &c)
+            }
+            "store" => {
+                let v = self.reg(t[2])?;
+                let to = self.place(t[1]);
+                self.stmt(&format!("store i64 {v}, ptr {to}, align 8"));
+                Ok(())
+            }
+            "load" => {
+                if !self.vars.contains(t[2]) && !self.ctx.globals.contains_key(t[2]) {
+                    if self.ctx.structs.contains(t[2]) {
+                        return self.set(t[1], "0".into());
+                    }
+                    return err(format!("unknown load source {} in {}", t[2], self.f.name));
+                }
+                let from = self.place(t[2]);
+                let v = self.ins(&format!("load i64, ptr {from}, align 8"));
+                self.set(t[1], v)
+            }
+            "optflag" => {
+                let o = self.reg(t[2])?;
+                let c = self.ins(&format!("icmp ne i64 {o}, 0"));
+                self.set_bool(t[1], &c)
+            }
+            "optval" => {
+                let o = self.reg(t[2])?;
+                let v = self.ins(&format!("call i64 @pith.optval(i64 {o})"));
+                self.set(t[1], v)
+            }
+            "field" => {
+                let o = self.reg(t[2])?;
+                let offset = t[3].parse::<i64>().unwrap_or(0) * if t.len() >= 6 { 1 } else { 8 };
+                let at = self.at(&o, offset);
+                let v = self.ins(&format!("load i64, ptr {at}, align 8, !tbaa !3"));
+                self.set(t[1], v)
+            }
+            "sstore" => {
+                let (o, v) = (self.reg(t[1])?, self.reg(t[3])?);
+                let at = self.at(&o, t[2].parse::<i64>().unwrap_or(0) * 8);
+                self.stmt(&format!("store i64 {v}, ptr {at}, align 8, !tbaa !3"));
+                Ok(())
+            }
+            "funcref" => self.set(t[1], format!("ptrtoint (ptr {} to i64)", sym(t[2]))),
+            "closure_ref" => {
+                let v = self.ins(&format!("call i64 @pith_closure_new(i64 ptrtoint (ptr {} to i64))", sym(t[2])));
+                self.set(t[1], v)
+            }
+            "closure_stack" => {
+                let slot = self.slot(CLOSURE_SIZE as i64);
+                for (ty, value, off) in [
+                    ("i32", (CLOSURE_MAGIC as i32).to_string(), CLOSURE_MAGIC_OFFSET),
+                    ("ptr", sym(t[2]), CLOSURE_FUNC_PTR_OFFSET),
+                    ("i64", "1".into(), CLOSURE_REF_COUNT_OFFSET),
+                    ("i64", "0".into(), CLOSURE_ENV_TAGS_OFFSET),
+                    ("i64", "0".into(), CLOSURE_ENV_TAGS_OFFSET + 8),
+                    ("i8", "0".into(), CLOSURE_CYCLE_FLAGS_OFFSET),
+                    ("i64", "0".into(), CLOSURE_OVERFLOW_OFFSET),
+                ] {
+                    let at = self.ins(&format!("getelementptr inbounds i8, ptr {slot}, i64 {off}"));
+                    self.stmt(&format!("store {ty} {value}, ptr {at}, !tbaa !6"));
+                }
+                let v = self.ins(&format!("ptrtoint ptr {slot} to i64"));
+                self.set(t[1], v)
+            }
+            "tuple_stack" => {
+                let bytes = t[2].parse::<i64>().unwrap_or(0) * 8;
+                let slot = self.slot(STRUCT_HEADER as i64 + bytes);
+                for (ty, value, off, tag) in [
+                    ("i32", STRUCT_MAGIC as i64, 0, 4),
+                    ("i32", 1, STRUCT_STRONG_OFFSET, 5),
+                    ("i32", 1, STRUCT_WEAK_OFFSET, 4),
+                    ("i32", 0, STRUCT_DEAD_OFFSET, 4),
+                    ("i64", bytes, STRUCT_SIZE_OFFSET, 4),
+                    ("i64", 0, STRUCT_DTOR_OFFSET, 4),
+                ] {
+                    let at = self.ins(&format!("getelementptr inbounds i8, ptr {slot}, i64 {off}"));
+                    self.stmt(&format!("store {ty} {value}, ptr {at}, !tbaa !{tag}"));
+                }
+                let at = self.ins(&format!("getelementptr inbounds i8, ptr {slot}, i64 {STRUCT_HEADER}"));
+                let v = self.ins(&format!("ptrtoint ptr {at} to i64"));
+                self.set(t[1], v)
+            }
+            "ret" => {
+                let v = if self.f.name == "main" && self.f.retkind != "int" { "0".into() } else { self.reg(t[1])? };
+                self.stmt(&format!("ret i64 {v}"));
+                self.terminated = true;
+                Ok(())
+            }
+            "ret2" => {
+                let flag = self.reg(t[1])?;
+                let ty = ret_type(self.f.retkind);
+                let (value, vty) = if ty == "{i64, double}" { (self.double(t[2])?, "double") } else { (self.reg(t[2])?, "i64") };
+                let a = self.ins(&format!("insertvalue {ty} undef, i64 {flag}, 0"));
+                let b = self.ins(&format!("insertvalue {ty} {a}, {vty} {value}, 1"));
+                self.stmt(&format!("ret {ty} {b}"));
+                self.terminated = true;
+                Ok(())
+            }
+            "brif" => {
+                self.safepoint(&t[2..4]);
+                let c = self.reg(t[1])?;
+                let c = self.ins(&format!("icmp ne i64 {c}, 0"));
+                self.stmt(&format!("br i1 {c}, label %\"L.{}\", label %\"L.{}\"", t[2], t[3]));
+                self.terminated = true;
+                Ok(())
+            }
+            "jmp" => {
+                self.safepoint(&t[1..2]);
+                self.stmt(&format!("br label %\"L.{}\"", t[1]));
+                self.terminated = true;
+                Ok(())
+            }
+            "label" => {
+                if !self.terminated {
+                    self.stmt(&format!("br label %\"L.{}\"", t[1]));
+                }
+                let _ = writeln!(self.out, "\"L.{}\":", t[1]);
+                self.seen_labels.insert(t[1].to_string());
+                self.terminated = false;
+                Ok(())
+            }
+            "concat" => {
+                let (a, b) = (self.reg(t[2])?, self.reg(t[3])?);
+                let v = self.ins(&format!("call i64 @pith_concat_cstr(i64 {a}, i64 {b}){KEEPS_HEADERS}"));
+                self.set(t[1], v)
+            }
+            "concatn" => self.join(t, "pith_concat_cstr_many", CONCAT_MANY_MAX, None),
+            "appendn" => {
+                let base = self.reg(t[3])?;
+                self.join(t, "pith_cstring_append_many", APPEND_MANY_MAX, Some(base))
+            }
+            "salloc" => {
+                let args = self.args(&t[4..])?;
+                self.alloc_struct(t[1], &args)
+            }
+            "calli" => {
+                let args = self.args(&t[5..])?;
+                let f = self.reg(t[2])?;
+                let f = self.ins(&format!("inttoptr i64 {f} to ptr"));
+                let v = self.ins(&format!("call i64 {f}({})", words(&args)));
+                self.set(t[1], v)
+            }
+            "callc" => {
+                let n: usize = t[4].parse().unwrap_or(0);
+                let args = self.args(&t[5..5 + n])?;
+                let c = self.reg(t[2])?;
+                self.call_closure(t[1], &c, &args)
+            }
+            "rcall" => self.rcall(t),
+            "call" => self.call(t),
+            _ => err(format!("unknown instruction in {}: {line}", self.f.name)),
+        }
+    }
+
+    fn place(&self, name: &str) -> String {
+        if self.vars.contains(name) { format!("%\"x.{name}\"") } else { format!("@\"g.{name}\"") }
+    }
+
+    fn at(&mut self, base: &str, offset: i64) -> String {
+        let p = self.ins(&format!("inttoptr i64 {base} to ptr"));
+        self.ins(&format!("getelementptr inbounds i8, ptr {p}, i64 {offset}"))
+    }
+
+    fn slot(&mut self, bytes: i64) -> String {
+        let v = format!("%slot{}", self.next);
+        self.next += 1;
+        let _ = writeln!(self.allocas, "  {v} = alloca [{bytes} x i8], align 8");
+        v
+    }
+
+    fn args(&self, tokens: &[&str]) -> Result<Vec<String>, CompileError> {
+        tokens.iter().map(|t| self.reg(t)).collect()
+    }
+
+    fn alloc_struct(&mut self, dst: &str, args: &[String]) -> Result<(), CompileError> {
+        let v = self.ins(&format!("call i64 @pith_struct_alloc(i64 {})", args.len()));
+        for (i, a) in args.iter().enumerate() {
+            let at = self.at(&v, i as i64 * 8);
+            self.stmt(&format!("store i64 {a}, ptr {at}, align 8, !tbaa !3"));
+        }
+        self.set(dst, v)
+    }
+
+    fn join(&mut self, t: &[&str], f: &str, max: usize, base: Option<String>) -> Result<(), CompileError> {
+        let first = if base.is_some() { 4 } else { 3 };
+        let parts = self.args(&t[first..])?;
+        let bits = if parts.len() > max { 0 } else { t[2].parse::<i64>().unwrap_or(0) >> JOIN_INT_SHIFT << JOIN_INT_SHIFT };
+        let appending = base.is_some();
+        let mut acc = base;
+        let mut rest = &parts[..];
+        while !rest.is_empty() {
+            let mut group: Vec<String> = Vec::new();
+            let carried = if appending { None } else { acc.clone() };
+            group.extend(carried.clone());
+            let take = rest.len().min(max - group.len());
+            group.extend_from_slice(&rest[..take]);
+            rest = &rest[take..];
+            let mut args = vec![(group.len() as i64 | bits).to_string()];
+            if appending {
+                args.extend(acc.clone());
+            }
+            let width = args.len() + max;
+            args.extend(group);
+            args.resize(width, "0".into());
+            let v = self.ins(&format!("call i64 @{f}({})", words(&args)));
+            if let Some(old) = carried {
+                self.stmt(&format!("call void @pith_cstring_release(i64 {old})"));
+            }
+            acc = Some(v);
+        }
+        self.set(t[1], acc.unwrap_or_else(|| "0".into()))
+    }
+
+    fn call_closure(&mut self, dst: &str, closure: &str, args: &[String]) -> Result<(), CompileError> {
+        let f = self.ins(&format!("call ptr @pith.closure_fn(i64 {closure})"));
+        let mut all = vec![closure.to_string()];
+        all.extend_from_slice(args);
+        let v = self.ins(&format!("call i64 {f}({})", words(&all)));
+        self.set(dst, v)
+    }
+
+    fn runtime_args(&mut self, decl: &RuntimeDecl, args: &[String]) -> Result<String, CompileError> {
+        if decl.params.len() != args.len() {
+            return err(format!("{} takes {} arguments, not {}", decl.symbol, decl.params.len(), args.len()));
+        }
+        let mut out = Vec::new();
+        for (ty, a) in decl.params.iter().zip(args) {
+            let ty = llvm_type(*ty);
+            let v = match ty {
+                "i64" => a.clone(),
+                "double" => self.ins(&format!("bitcast i64 {a} to double")),
+                _ => self.ins(&format!("trunc i64 {a} to {ty}")),
+            };
+            out.push(format!("{ty} {v}"));
+        }
+        Ok(out.join(", "))
+    }
+
+    fn rcall(&mut self, t: &[&str]) -> Result<(), CompileError> {
+        let n: usize = t[5].parse().unwrap_or(0);
+        let args = self.args(&t[6..6 + n])?;
+        let (pair, ty) = if t[3] == "pith_list_get_opt_pair" && n == 2 {
+            (self.ins(&format!("call {{i64, i64}} @pith.list_get_opt({})", words(&args))), "{i64, i64}")
+        } else if let Some((_, retkind)) = self.ctx.funcs.get(t[3]) {
+            let ty = ret_type(retkind);
+            (self.ins(&format!("call {ty} {}({})", sym(t[3]), words(&args))), ty)
+        } else if let Some(decl) = runtime_decl(t[3]) {
+            let args = self.runtime_args(decl, &args)?;
+            (self.ins(&format!("call {{i64, i64}} @{}({args})", decl.symbol)), "{i64, i64}")
+        } else {
+            return err(format!("rcall to unknown function {}", t[3]));
+        };
+        let flag = self.ins(&format!("extractvalue {ty} {pair}, 0"));
+        let value = self.ins(&format!("extractvalue {ty} {pair}, 1"));
+        self.set(t[1], flag)?;
+        if ty == "{i64, double}" { self.set_double(t[2], &value) } else { self.set(t[2], value) }
+    }
+
+    fn call(&mut self, t: &[&str]) -> Result<(), CompileError> {
+        let (dst, name, retkind) = (t[1], t[2], t[3]);
+        let n: usize = t[4].parse().unwrap_or(0);
+        let args = self.args(&t[5..5 + n])?;
+        if self.ctx.structs.contains(name) {
+            return self.alloc_struct(dst, &args);
+        }
+        let shadowed = self.ctx.funcs.contains_key(name) || self.vars.contains(name) || self.ctx.globals.contains_key(name);
+        if !shadowed {
+            if let Some(v) = self.fast(t, name, &args)? {
+                return self.finish(dst, v, retkind);
+            }
+        }
+        if self.vars.contains(name) || (!self.ctx.funcs.contains_key(name) && self.ctx.globals.contains_key(name)) {
+            let from = self.place(name);
+            let c = self.ins(&format!("load i64, ptr {from}, align 8"));
+            return self.call_closure(dst, &c, &args);
+        }
+        if let Some((arity, _)) = self.ctx.funcs.get(name) {
+            if *arity != n {
+                return err(format!("{name} takes {arity} arguments, not {n}"));
+            }
+            let v = self.ins(&format!("call i64 {}({})", sym(name), words(&args)));
+            return self.set(dst, v);
+        }
+        let Some(decl) = runtime_decl(name) else {
+            return err(format!("call to unknown function {name} in {}", self.f.name));
+        };
+        let ret = runtime_ret(decl);
+        let list = self.runtime_args(decl, &args)?;
+        let keeps = if self.ctx.keeps.contains(name) { KEEPS_HEADERS } else { "" };
+        let text = format!("call {ret} @{}({list}){keeps}", decl.symbol);
+        match ret {
+            "void" => {
+                self.stmt(&text);
+                self.set(dst, "0".into())
+            }
+            "double" => {
+                let v = self.ins(&text);
+                self.set_double(dst, &v)
+            }
+            _ => {
+                let v = self.ins(&text);
+                self.finish(dst, v, retkind)
+            }
+        }
+    }
+
+    fn finish(&mut self, dst: &str, v: String, retkind: &str) -> Result<(), CompileError> {
+        if retkind != "result_int" && retkind != "result_bool" {
+            return self.set(dst, v);
+        }
+        let z = self.ins(&format!("icmp eq i64 {v}, 0"));
+        let e = self.ins(&format!("add i64 {v}, 1"));
+        let r = self.ins(&format!("select i1 {z}, i64 0, i64 {e}"));
+        self.set(dst, r)
+    }
+
+    /// The inline form of a runtime call, when it has one.
+    fn fast(&mut self, t: &[&str], name: &str, args: &[String]) -> Result<Option<String>, CompileError> {
+        let literal = |i: usize| t[5 + i].parse::<usize>().ok().and_then(|r| self.literals.get(&r).copied());
+        let one = args.len() == 1;
+        if one && args[0] == "0" && matches!(name, "pith_list_release_handle" | "pith_map_release_handle"
+            | "pith_set_release_handle" | "pith_struct_release" | "pith_closure_release" | "pith_bytes_release"
+            | "pith_cstring_release" | "pith_cstring_retain")
+            || one && matches!(name, "pith_cstring_retain" | "pith_cstring_release") && literal(0).is_some()
+        {
+            return Ok(Some("0".into()));
+        }
+        if name == "pith_cstring_eq" && args.len() == 2 {
+            let hit = literal(1).map(|p| (0, 1, p)).or_else(|| literal(0).map(|p| (1, 0, p)));
+            if let Some((s, l, p)) = hit {
+                return Ok(Some(self.ins(&format!(
+                    "call i64 @pith.str_eq_lit(i64 {}, i64 {}, i8 {}, i8 {})", args[s], args[l], p[0] as i8, p[1] as i8
+                ))));
+            }
+        }
+        let value = |f: &str| Some((format!("call i64 @pith.{f}({})", words(args)), true));
+        let void = |f: &str| Some((format!("call void @pith.{f}({})", words(args)), false));
+        let fit = |lo: i64, hi: i64| Some((format!("call i64 @pith.fit(i64 {}, i64 {lo}, i64 {})", args[0], hi.wrapping_sub(lo)), true));
+        let hit = match (name, args.len()) {
+            ("pith_list_get_value_strict", 2) => value("list_get_strict"),
+            ("pith_list_get_value" | "pith_list_get_value_unchecked", 2) => value("list_get"),
+            ("pith_list_len", 1) => value("list_len"),
+            ("bytes_len", 1) => value("bytes_len"),
+            ("pith_bytes_data_ptr", 1) => value("bytes_data"),
+            ("bytes_get", 2) => value("bytes_get"),
+            ("bytes_get_strict", 2) => value("bytes_get_strict"),
+            ("bytes_read_word", 3) => value("bytes_read_word"),
+            ("bytes_mask_eq16", 3) => value("bytes_mask_eq16"),
+            ("bytes_mask_lt16", 3) => value("bytes_mask_lt16"),
+            ("bytes_mask_any4_16", 6) => value("bytes_mask_any4_16"),
+            ("byte_buffer_len" | "pith_byte_buffer_len", 1) => value("buffer_len"),
+            ("byte_buffer_write_byte" | "pith_byte_buffer_write_byte", 2) => value("buffer_write_byte"),
+            ("string_len" | "pith_cstring_len", 1) => value("str_len"),
+            ("byte_at" | "pith_cstring_byte_at" | "pith_cstring_byte_at_strict", 2) => {
+                let slow = if name == "pith_cstring_byte_at_strict" { name } else { "pith_cstring_byte_at" };
+                Some((format!("call i64 @pith.str_byte({}, ptr @{slow})", words(args)), true))
+            }
+            ("pith_struct_retain", 1) => void("struct_retain"),
+            ("pith_struct_release", 1) => void("struct_release"),
+            ("pith_struct_set_dtor", 2) => void("struct_set_dtor"),
+            ("pith_share_into", 3) => void("share_into"),
+            ("pith_closure_get_env", 2) => value("closure_get_env"),
+            ("pith_closure_set_env", 3) => void("closure_set_env"),
+            ("min" | "pith_min", 2) => Some((format!("call i64 @llvm.smin.i64({})", words(args)), true)),
+            ("max" | "pith_max", 2) => Some((format!("call i64 @llvm.smax.i64({})", words(args)), true)),
+            ("pith_int_trailing_zeros", 1) => Some((format!("call i64 @llvm.cttz.i64(i64 {}, i1 false)", args[0]), true)),
+            ("pith_int_leading_zeros", 1) => Some((format!("call i64 @llvm.ctlz.i64(i64 {}, i1 false)", args[0]), true)),
+            ("Int8", 1) => fit(i8::MIN as i64, i8::MAX as i64),
+            ("Int16", 1) => fit(i16::MIN as i64, i16::MAX as i64),
+            ("Int32", 1) => fit(i32::MIN as i64, i32::MAX as i64),
+            ("UInt8", 1) => fit(0, u8::MAX as i64),
+            ("UInt16", 1) => fit(0, u16::MAX as i64),
+            ("UInt32", 1) => fit(0, u32::MAX as i64),
+            ("UInt" | "UInt64", 1) => fit(0, i64::MAX),
+            _ => None,
+        };
+        if let Some((text, has_value)) = hit {
+            if has_value {
+                return Ok(Some(self.ins(&text)));
+            }
+            self.stmt(&text);
+            return Ok(Some("0".into()));
+        }
+        Ok(match (name, args.len()) {
+            ("Int64" | "pith_wrapping_uint64", 1) => Some(args[0].clone()),
+            ("pith_wrapping_int8" | "pith_wrapping_int16" | "pith_wrapping_int32" | "pith_wrapping_uint8"
+                | "pith_wrapping_uint16" | "pith_wrapping_uint32", 1) => {
+                let bits = name.trim_start_matches(|c: char| !c.is_ascii_digit());
+                let ext = if name.contains("uint") { "zext" } else { "sext" };
+                let low = self.ins(&format!("trunc i64 {} to i{bits}", args[0]));
+                Some(self.ins(&format!("{ext} i{bits} {low} to i64")))
+            }
+            ("pith_int_to_float" | "to_float", 1) => {
+                let f = self.ins(&format!("sitofp i64 {} to double", args[0]));
+                Some(self.ins(&format!("bitcast double {f} to i64")))
+            }
+            ("pith_float_to_int" | "to_int", 1) => {
+                let f = self.ins(&format!("bitcast i64 {} to double", args[0]));
+                Some(self.ins(&format!("call i64 @pith.float_to_int(double {f})")))
+            }
+            ("pith_sqrt" | "sqrt", 1) => {
+                let f = self.ins(&format!("bitcast i64 {} to double", args[0]));
+                let r = self.ins(&format!("call double @llvm.sqrt.f64(double {f})"));
+                Some(self.ins(&format!("bitcast double {r} to i64")))
+            }
+            ("pith_load_u8" | "pith_load_u16" | "pith_load_u32" | "pith_load_u64", 2) => {
+                let bits = &name["pith_load_u".len()..];
+                let at = self.ins(&format!("add i64 {}, {}", args[0], args[1]));
+                let p = self.ins(&format!("inttoptr i64 {at} to ptr"));
+                let v = self.ins(&format!("load i{bits}, ptr {p}, align 1"));
+                Some(if bits == "64" { v } else { self.ins(&format!("zext i{bits} {v} to i64")) })
+            }
+            ("pith_store_u64", 3) => {
+                let at = self.ins(&format!("add i64 {}, {}", args[0], args[1]));
+                let p = self.ins(&format!("inttoptr i64 {at} to ptr"));
+                self.stmt(&format!("store i64 {}, ptr {p}, align 1", args[2]));
+                Some("0".into())
+            }
+            ("pith_list_set_value" | "pith_list_set_value_owned" | "pith_list_set_scalar" | "pith_list_set_value_strict"
+                | "pith_list_set_value_owned_strict" | "pith_list_set_scalar_strict" | "pith_list_set_value_checked"
+                | "pith_list_set_value_owned_checked" | "pith_list_set_scalar_checked", 3) => {
+                let checked = name.ends_with("_checked");
+                let n = self.next;
+                self.next += 1;
+                let b = self.ins(&format!("call ptr @pith.list_base(i64 {})", args[0]));
+                let ok = self.ins(&format!("call i1 @pith.list_settable(ptr {b}, i64 {})", args[1]));
+                let _ = write!(self.out, "  br i1 {ok}, label %sf{n}, label %ss{n}, !prof !9\nsf{n}:\n");
+                let e = self.ins(&format!("call ptr @pith.list_elem(ptr {b}, i64 {})", args[1]));
+                let _ = write!(self.out, "  store i64 {}, ptr {e}, align 8, !tbaa !2\n  br label %sd{n}\nss{n}:\n", args[2]);
+                let keeps = if self.ctx.keeps.contains(name) { KEEPS_HEADERS } else { "" };
+                if checked {
+                    let _ = write!(
+                        self.out,
+                        "  %sr{n} = call i64 @{name}({}) cold{keeps}\n  br label %sd{n}\nsd{n}:\n  %sv{n} = phi i64 [1, %sf{n}], [%sr{n}, %ss{n}]\n",
+                        words(args)
+                    );
+                    Some(format!("%sv{n}"))
+                } else {
+                    let _ = write!(self.out, "  call void @{name}({}) cold{keeps}\n  br label %sd{n}\nsd{n}:\n", words(args));
+                    Some("0".into())
+                }
+            }
+            _ => None,
+        })
+    }
+}
+
+fn literal_addr(symbol: &str) -> String {
+    format!("ptrtoint (ptr getelementptr inbounds (i8, ptr {symbol}, i64 {CSTRING_HEADER_SIZE}) to i64)")
+}
+
+fn words(args: &[String]) -> String {
+    args.iter().map(|a| format!("i64 {a}")).collect::<Vec<_>>().join(", ")
+}

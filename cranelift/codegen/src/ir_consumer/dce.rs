@@ -57,7 +57,7 @@ pub(super) fn match_cc_register_user_drop<'a>(lines: &[&'a str], i: usize) -> Op
 /// A destructor that no reachable function references can never be attached to
 /// a runtime object, so registering its tracer or user-drop is dead work that
 /// would otherwise pull hundreds of unreachable dtors/tracers into every binary.
-pub(super) fn filter_tracer_reg_body<'a>(body: &[&'a str], live: &HashSet<String>) -> Vec<&'a str> {
+pub(crate) fn filter_tracer_reg_body<'a>(body: &[&'a str], live: &HashSet<String>) -> Vec<&'a str> {
     let mut out = Vec::with_capacity(body.len());
     let mut i = 0;
     while i < body.len() {
@@ -92,7 +92,7 @@ pub(super) fn filter_tracer_reg_body<'a>(body: &[&'a str], live: &HashSet<String
 /// Inside `*__cc_register_tracers*`, a tracer/user-drop registration only
 /// becomes live once its destructor is referenced by live code.
 /// IR without a main (a consumer unit test) keeps every function.
-pub(super) fn live_functions(functions: &[IrFunction<'_>]) -> Option<HashSet<String>> {
+pub(crate) fn live_functions(functions: &[IrFunction<'_>]) -> Option<HashSet<String>> {
     let mut bodies: HashMap<&str, &[&str]> = HashMap::new();
     for function in functions {
         bodies.entry(function.name).or_insert(&function.body);
@@ -182,7 +182,7 @@ pub(super) fn live_functions(functions: &[IrFunction<'_>]) -> Option<HashSet<Str
 /// When dead-function elimination is active (`main` is present), collect the
 /// globals and string literals live functions actually reference so unused
 /// globals and dead `.rodata` string literals are omitted.
-pub(super) fn collect_live_globals_and_strings(
+pub(crate) fn collect_live_globals_and_strings(
     functions: &[IrFunction<'_>],
     live: Option<&HashSet<String>>,
 ) -> (Option<HashSet<String>>, Option<HashSet<String>>) {

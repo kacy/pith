@@ -78,7 +78,7 @@ pub fn validate_combined_ir_contract(ir_text: &str) -> Result<(), String> {
 /// for a literal brace, and so do `\{` and `\}`; `\n`, `\t`, `\r`, `\0`, `\\`
 /// and `\"` for their characters. the lexer reports any other escape, so a
 /// backslash left over here is kept as written.
-pub(super) fn decode_string_literal(line: &str) -> String {
+pub(crate) fn decode_string_literal(line: &str) -> String {
     let rest = &line[line.find('"').unwrap_or(0)..];
     // strip exactly one quote at each end; trim_matches would also eat the
     // quote of a trailing `\"`
@@ -126,18 +126,18 @@ pub(super) fn decode_string_literal(line: &str) -> String {
 
 /// One `func ... endfunc` block of the IR: its name, its declared return
 /// kind, its parameter names in order, and its other lines.
-pub(super) struct IrFunction<'a> {
-    pub(super) name: &'a str,
-    pub(super) declared_nparam: Option<usize>,
-    pub(super) retkind: &'a str,
-    pub(super) params: Vec<String>,
-    pub(super) body: Vec<&'a str>,
+pub(crate) struct IrFunction<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) declared_nparam: Option<usize>,
+    pub(crate) retkind: &'a str,
+    pub(crate) params: Vec<String>,
+    pub(crate) body: Vec<&'a str>,
 }
 
 /// Every function block in the stream, in order. A name defined twice (two
 /// modules emitting the same helper) appears twice; the first definition is
 /// the one compiled.
-pub(super) fn ir_functions<'a>(lines: &[&'a str]) -> Vec<IrFunction<'a>> {
+pub(crate) fn ir_functions<'a>(lines: &[&'a str]) -> Vec<IrFunction<'a>> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < lines.len() {
@@ -174,7 +174,7 @@ pub(super) fn ir_functions<'a>(lines: &[&'a str]) -> Vec<IrFunction<'a>> {
 
 
 
-pub(super) fn is_count_mark(line: &str) -> bool {
+pub(crate) fn is_count_mark(line: &str) -> bool {
     let line = line.trim_start();
     line == "mark" || line.starts_with("mark ")
 }
@@ -257,7 +257,7 @@ fn split_radix_prefix(raw: &str) -> Option<(u32, &str)> {
 // An integer literal operand, with the 0x / 0b / 0o prefixes the emitter uses.
 // A token that does not parse is malformed IR, so this reports it rather than
 // coercing to 0 and miscompiling silently.
-pub(super) fn parse_i64_operand(
+pub(crate) fn parse_i64_operand(
     s: &str,
     what: &str,
     instruction: &str,

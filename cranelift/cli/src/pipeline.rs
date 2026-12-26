@@ -119,6 +119,10 @@ pub(crate) fn object_from_ir(ir_text: &str) -> Result<(Vec<u8>, usize), String> 
     }
     validate_combined_ir_contract(ir_text)?;
 
+    if env::var("PITH_BACKEND").is_ok_and(|v| v == "llvm") {
+        return llvm_object(ir_text);
+    }
+
     let mut codegen = create_codegen().map_err(|e| format!("Error creating codegen: {}", e))?;
     let runtime_funcs = pith_codegen::declare_runtime_functions(&mut codegen.module)
         .map_err(|e| format!("Error declaring runtime: {}", e))?;
@@ -156,4 +160,60 @@ pub(crate) fn write_and_link(bytes: &[u8], obj_path: &str, exe_path: &str) -> Re
     write_object_and_link(bytes, obj_path, exe_path)?;
     eprintln!("Created: {}", exe_path);
     Ok(())
+}
+
+/// Compile through the experimental LLVM backend: write the modules, run
+/// clang on each, and hand back one relocatable object.
+fn llvm_object(ir_text: &str) -> Result<(Vec<u8>, usize), String> {
+    let set = |name: &str, default: &str| env::var(name).unwrap_or_else(|_| default.into());
+    let shards = set("PITH_LLVM_SHARDS", "1").parse::<usize>().unwrap_or(1).max(1);
+    let preempt = set("PITH_GREEN_PREEMPT", "1") != "0";
+    let began = std::time::Instant::now();
+    let module = pith_codegen::llvm_consumer::emit(ir_text, preempt, shards).map_err(|e| e.to_string())?;
+    let emitted = began.elapsed();
+    let dir = env::temp_dir().join(format!("pith-llvm-{}", std::process::id()));
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let level = set("PITH_LLVM_OPT", "-O2");
+    let extra = set("PITH_LLVM_FLAGS", "");
+    let objects: Vec<_> = std::thread::scope(|scope| {
+        let jobs: Vec<_> = module.text.iter().enumerate().map(|(i, text)| {
+            let (dir, level, extra) = (&dir, &level, &extra);
+            scope.spawn(move || -> Result<std::path::PathBuf, String> {
+                let source = dir.join(format!("{i}.ll"));
+                let object = dir.join(format!("{i}.o"));
+                fs::write(&source, text).map_err(|e| e.to_string())?;
+                let mut cmd = Command::new("clang");
+                cmd.args(["-c", "-fPIC", "-Wno-override-module"]).arg(level).args(extra.split_whitespace());
+                if env::var("PITH_CPU").is_ok_and(|v| v == "native") {
+                    cmd.arg("-march=native");
+                }
+                let run = cmd.arg(&source).arg("-o").arg(&object).output().map_err(|e| format!("clang: {e}"))?;
+                if !run.status.success() {
+                    return Err(format!("clang failed on {}:\n{}", source.display(), String::from_utf8_lossy(&run.stderr)));
+                }
+                Ok(object)
+            })
+        }).collect();
+        jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Err("clang thread".into()))).collect::<Result<Vec<_>, _>>()
+    })?;
+    if env::var("PITH_LLVM_TIME").is_ok() {
+        eprintln!("llvm: emit {:?}, clang {:?}, {} shards", emitted, began.elapsed() - emitted, objects.len());
+    }
+    let whole = if objects.len() == 1 {
+        objects[0].clone()
+    } else {
+        let whole = dir.join("all.o");
+        let run = Command::new("ld").arg("-r").args(&objects).arg("-o").arg(&whole).output().map_err(|e| e.to_string())?;
+        if !run.status.success() {
+            return Err(String::from_utf8_lossy(&run.stderr).into_owned());
+        }
+        whole
+    };
+    let bytes = fs::read(&whole).map_err(|e| e.to_string())?;
+    if env::var("PITH_LLVM_KEEP").is_err() {
+        let _ = fs::remove_dir_all(&dir);
+    } else {
+        eprintln!("llvm: kept {}", dir.display());
+    }
+    Ok((bytes, module.functions))
 }

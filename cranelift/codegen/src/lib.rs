@@ -28,6 +28,7 @@ use pith_runtime::abi::{CSTRING_ALIGN, CSTRING_HEADER_SIZE, CSTRING_STATIC_MAGIC
 
 pub mod count_check;
 pub mod ir_consumer;
+pub mod llvm_consumer;
 pub(crate) mod ir_symbols;
 pub mod linker;
 pub mod options;

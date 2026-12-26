@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// A private temporary build directory removed automatically on drop unless
-/// `keep` is set (`PITH_KEEP_RUN_ARTIFACTS`).
+/// `keep` is set (`PITH_KEEP_RUN_ARTIFACTS`, `PITH_LLVM_KEEP`).
 pub(crate) struct TempBuildDir {
     path: PathBuf,
     keep: bool,
@@ -31,9 +31,9 @@ impl Drop for TempBuildDir {
 }
 
 /// A new directory under `parent` that only this user can enter, for
-/// `pith run` and `pith test` to build in. The name carries a random part,
-/// and creating the directory fails when anything exists at the path, a
-/// symlink included, so nothing planted in a shared temp directory is
+/// `pith run`, `pith test` and the LLVM backend to build in. The name carries
+/// a random part, and creating the directory fails when anything exists at the
+/// path, a symlink included, so nothing planted in a shared temp directory is
 /// followed or overwritten, and other users cannot reach the object and
 /// binary inside it.
 pub(crate) fn create_private_dir(parent: &Path) -> std::io::Result<PathBuf> {

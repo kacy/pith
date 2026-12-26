@@ -1,7 +1,7 @@
 //! Source → text IR → contract validation → Cranelift object → linked binary.
 
 use crate::driver::{bootstrap_ir_driver_from_seed, find_ir_driver, ir_runtime_abi, IR_ABI_PREFIX};
-use crate::temp_run::describe_exit;
+use crate::temp_run::{describe_exit, TempBuildDir};
 use crate::toolchain::{apply_compiler_env, combined_output, safe_arg_path};
 use pith_codegen::runtime_imports::RUNTIME_ABI;
 use pith_codegen::TargetCpu;
@@ -173,13 +173,14 @@ fn llvm_object(ir_text: &str) -> Result<(Vec<u8>, usize), String> {
     let began = std::time::Instant::now();
     let module = pith_codegen::llvm_consumer::emit(ir_text, shards).map_err(|e| e.to_string())?;
     let emitted = began.elapsed();
-    let dir = env::temp_dir().join(format!("pith-llvm-{}", std::process::id()));
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let keep = env::var("PITH_LLVM_KEEP").is_ok();
+    let private = TempBuildDir::create(&env::temp_dir(), keep).map_err(|e| e.to_string())?;
+    let dir = private.path();
     let level = set("PITH_LLVM_OPT", "-O2");
     let extra = set("PITH_LLVM_FLAGS", "");
     let objects: Vec<_> = std::thread::scope(|scope| {
         let jobs: Vec<_> = module.shards.iter().enumerate().map(|(i, shard)| {
-            let (dir, level, extra) = (&dir, &level, &extra);
+            let (level, extra) = (&level, &extra);
             scope.spawn(move || -> Result<std::path::PathBuf, String> {
                 let source = dir.join(format!("{i}.ll"));
                 let object = dir.join(format!("{i}.o"));
@@ -228,9 +229,7 @@ fn llvm_object(ir_text: &str) -> Result<(Vec<u8>, usize), String> {
         whole
     };
     let bytes = fs::read(&whole).map_err(|e| e.to_string())?;
-    if env::var("PITH_LLVM_KEEP").is_err() {
-        let _ = fs::remove_dir_all(&dir);
-    } else {
+    if keep {
         eprintln!("llvm: kept {}", dir.display());
     }
     Ok((bytes, module.functions))

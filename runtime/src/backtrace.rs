@@ -77,11 +77,28 @@ impl SymEntry {
 }
 
 /// One PC-offset to packed `(file_id, line)` entry in `__pith_linetab` (8 bytes).
+/// When the descriptor has a place table, `packed_loc` is a 1-based index into
+/// it instead.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct LineEntry {
     pub pc_offset: u32,
     pub packed_loc: u32,
+}
+
+/// One source location that inlined code can report (16 bytes). A backend that
+/// inlines whole call chains writes these, so that each source function still
+/// gets its own frame.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PlaceEntry {
+    /// the source function, or a zero length for a frame to leave out
+    pub name_off: u32,
+    pub name_len: u32,
+    pub packed_loc: u32,
+    /// 1-based index of the call this code was inlined at, always an earlier
+    /// entry, or 0 in the function's own code
+    pub caller: u32,
 }
 
 /// One source file path slice in `__pith_filetab` (8 bytes).
@@ -104,9 +121,27 @@ pub struct SymtabDesc {
     pub files_len: usize,
     pub strs: *const u8,
     pub strs_len: usize,
+    /// what the line entries index, or null when they hold locations
+    pub places: *const PlaceEntry,
+    pub places_len: usize,
+    /// the next descriptor, for a program compiled as several modules
+    pub next: *const SymtabDesc,
 }
 
 impl SymtabDesc {
+    /// This descriptor and the ones linked after it.
+    fn chain(&self) -> impl Iterator<Item = &SymtabDesc> {
+        // SAFETY: `next` is null or a descriptor with the lifetime of this one.
+        std::iter::successors(Some(self), |desc| unsafe { desc.next.as_ref() })
+    }
+
+    /// The place at a 1-based index.
+    fn place(&self, index: u32) -> Option<&PlaceEntry> {
+        let at = (index as usize).checked_sub(1).filter(|&at| at < self.places_len)?;
+        // SAFETY: `self.places` has `self.places_len` entries and `at` is below it.
+        (!self.places.is_null()).then(|| unsafe { &*self.places.add(at) })
+    }
+
     fn syms(&self) -> &[SymEntry] {
         if self.syms.is_null() || self.syms_len == 0 {
             return &[];
@@ -162,6 +197,7 @@ impl SymtabDesc {
 struct SymIndexEntry {
     func_addr: usize,
     end_addr: usize,
+    desc: *const SymtabDesc,
     sym_idx: usize,
 }
 
@@ -202,26 +238,29 @@ pub unsafe extern "C" fn pith_register_symtab(desc: i64) {
         return;
     }
     // SAFETY: caller guarantees `ptr` points to a static/process-lifetime `SymtabDesc`.
-    let d = unsafe { &*ptr };
-    let syms = d.syms();
-    if syms.is_empty() {
+    let root = unsafe { &*ptr };
+    let count: usize = root.chain().map(|desc| desc.syms().len()).sum();
+    if count == 0 {
         SYMTAB_INDEX.store(std::ptr::null_mut(), Ordering::Release);
         return;
     }
-    let mut entries = Vec::with_capacity(syms.len());
+    let mut entries = Vec::with_capacity(count);
     let mut min_pc = usize::MAX;
     let mut max_pc = 0usize;
-    for (sym_idx, entry) in syms.iter().enumerate() {
-        let Some(end_addr) = entry.end_addr() else {
-            continue;
-        };
-        min_pc = min_pc.min(entry.func_addr);
-        max_pc = max_pc.max(end_addr);
-        entries.push(SymIndexEntry {
-            func_addr: entry.func_addr,
-            end_addr,
-            sym_idx,
-        });
+    for desc in root.chain() {
+        for (sym_idx, entry) in desc.syms().iter().enumerate() {
+            let Some(end_addr) = entry.end_addr() else {
+                continue;
+            };
+            min_pc = min_pc.min(entry.func_addr);
+            max_pc = max_pc.max(end_addr);
+            entries.push(SymIndexEntry {
+                func_addr: entry.func_addr,
+                end_addr,
+                desc,
+                sym_idx,
+            });
+        }
     }
     entries.sort_unstable_by_key(|e| e.func_addr);
     let idx = Box::new(SymIndex {
@@ -469,7 +508,7 @@ pub(crate) fn capture_frames(
     let Some(desc) = active_symtab() else {
         return trace;
     };
-    if desc.syms().is_empty() {
+    if desc.chain().all(|desc| desc.syms().is_empty()) {
         return trace;
     }
 
@@ -543,11 +582,15 @@ fn lookup_pc(pc: usize, is_return_addr: bool) -> usize {
     }
 }
 
-/// Look up the [`SymEntry`] containing `pc` (or `pc - 1` for return addresses).
-fn find_sym_entry(desc: &SymtabDesc, pc: usize, is_return_addr: bool) -> Option<&SymEntry> {
+/// Look up the [`SymEntry`] containing `pc` (or `pc - 1` for return addresses),
+/// and the descriptor it is in.
+fn find_sym_entry(
+    desc: &SymtabDesc,
+    pc: usize,
+    is_return_addr: bool,
+) -> Option<(&SymtabDesc, &SymEntry)> {
     let addr = lookup_pc(pc, is_return_addr);
-    let syms = desc.syms();
-    if addr == 0 || syms.is_empty() {
+    if addr == 0 {
         return None;
     }
 
@@ -562,46 +605,89 @@ fn find_sym_entry(desc: &SymtabDesc, pc: usize, is_return_addr: bool) -> Option<
             }
             let pos = idx.entries.partition_point(|e| e.func_addr <= addr);
             let cand = pos.checked_sub(1).and_then(|i| idx.entries.get(i))?;
-            return (addr < cand.end_addr)
-                .then(|| syms.get(cand.sym_idx))
-                .flatten();
+            if addr >= cand.end_addr {
+                return None;
+            }
+            // SAFETY: the index holds descriptors from the chain it was built from.
+            let owner = unsafe { &*cand.desc };
+            return owner.syms().get(cand.sym_idx).map(|entry| (owner, entry));
         }
     }
 
-    syms.iter().find(|entry| {
-        entry
-            .end_addr()
-            .is_some_and(|end| addr >= entry.func_addr && addr < end)
+    desc.chain().find_map(|desc| {
+        let holds = |entry: &&SymEntry| {
+            entry
+                .end_addr()
+                .is_some_and(|end| addr >= entry.func_addr && addr < end)
+        };
+        desc.syms().iter().find(holds).map(|entry| (desc, entry))
     })
 }
 
-/// Resolve `pc` to function name, optional file path, and optional 1-based line.
+/// The source frames one PC stands for, innermost first. There are several
+/// where the code was inlined.
+#[derive(Clone, Copy)]
+pub(crate) struct Frames<'a> {
+    desc: &'a SymtabDesc,
+    /// the frame of a table without places
+    single: Option<ResolvedFrame<'a>>,
+    /// 1-based index of the next place, or 0
+    place: u32,
+}
+
+impl<'a> Iterator for Frames<'a> {
+    type Item = ResolvedFrame<'a>;
+
+    fn next(&mut self) -> Option<ResolvedFrame<'a>> {
+        if let Some(frame) = self.single.take() {
+            return Some(frame);
+        }
+        while let Some(place) = self.desc.place(self.place) {
+            // an entry only names an earlier one, so this always ends
+            self.place = if place.caller < self.place { place.caller } else { 0 };
+            if let Some(name) = self.desc.str_slice(place.name_off, place.name_len) {
+                let (file_id, line) = unpack_loc(place.packed_loc);
+                let file = self.desc.file_path(file_id);
+                return Some(ResolvedFrame { name, file, line });
+            }
+        }
+        None
+    }
+}
+
+/// Resolve `pc` to its frames: function name, optional file path, and optional
+/// 1-based line of each.
 pub(crate) fn resolve_pc_in(
     desc: &SymtabDesc,
     pc: usize,
     is_return_addr: bool,
-) -> Option<ResolvedFrame<'_>> {
-    let entry = find_sym_entry(desc, pc, is_return_addr)?;
-    let name = desc.str_slice(entry.name_off, entry.name_len)?;
+) -> Option<Frames<'_>> {
+    let (desc, entry) = find_sym_entry(desc, pc, is_return_addr)?;
     let rel_off = lookup_pc(pc, is_return_addr).saturating_sub(entry.func_addr) as u32;
-
-    let (mut file_id, mut line) = unpack_loc(entry.def_loc);
     let lines = desc.lines_for(entry);
     let pos = lines.partition_point(|l| l.pc_offset <= rel_off);
-    if let Some(hit) = pos.checked_sub(1).and_then(|i| lines.get(i)) {
-        if hit.packed_loc != 0 {
-            let (lfid, lline) = unpack_loc(hit.packed_loc);
-            if lfid != 0 {
-                file_id = lfid;
-            }
-            if lline != 0 {
-                line = lline;
-            }
-        }
+    let hit = pos
+        .checked_sub(1)
+        .and_then(|i| lines.get(i))
+        .map_or(0, |l| l.packed_loc);
+    if desc.place(hit).is_some() {
+        return Some(Frames { desc, single: None, place: hit });
     }
 
+    let name = desc.str_slice(entry.name_off, entry.name_len)?;
+    let (mut file_id, mut line) = unpack_loc(entry.def_loc);
+    if desc.places.is_null() {
+        let (hit_file, hit_line) = unpack_loc(hit);
+        if hit_file != 0 {
+            file_id = hit_file;
+        }
+        if hit_line != 0 {
+            line = hit_line;
+        }
+    }
     let file = desc.file_path(file_id);
-    Some(ResolvedFrame { name, file, line })
+    let single = Some(ResolvedFrame { name, file, line });
+    Some(Frames { desc, single, place: 0 })
 }
 
 /// Sink abstraction so the same formatter drives both async-signal-safe raw
@@ -735,6 +821,28 @@ impl<'a, S: Sink> TraceEmitter<'a, S> {
         }
     }
 
+    /// Add the frames of one PC that was found `count` times in a row.
+    fn push_pc(&mut self, frames: Frames<'a>, count: usize) {
+        let mut rest = frames;
+        let Some(first) = rest.next() else {
+            return;
+        };
+        let depth = frames.count();
+        if count == 1 {
+            frames.for_each(|frame| self.push_frame(frame, 1));
+        } else if rest.all(|frame| frame == first) {
+            self.push_frame(first, count.saturating_mul(depth));
+        } else {
+            frames.for_each(|frame| self.push_frame(frame, 1));
+            self.flush_pending();
+            self.sink.write_bytes(b"  ... ");
+            self.sink.write_usize(count - 1);
+            self.sink.write_bytes(b" repeats of the last ");
+            self.sink.write_usize(depth);
+            self.sink.write_bytes(b" frames omitted ...\n");
+        }
+    }
+
     fn push_frame(&mut self, frame: ResolvedFrame<'a>, count: usize) {
         match self.pending {
             Some((prev, prev_count)) if prev == frame => {
@@ -755,8 +863,8 @@ fn emit_trace<S: Sink>(desc: &SymtabDesc, trace: &CapturedTrace, sink: &mut S) {
     let mut emitter = TraceEmitter::new(sink);
     for i in 0..trace.head_len {
         let is_ret = !(i == 0 && trace.first_is_exact);
-        if let Some(frame) = resolve_pc_in(desc, trace.head_pcs[i], is_ret) {
-            emitter.push_frame(frame, trace.head_counts[i] as usize);
+        if let Some(frames) = resolve_pc_in(desc, trace.head_pcs[i], is_ret) {
+            emitter.push_pc(frames, trace.head_counts[i] as usize);
         }
     }
     emitter.flush_pending();
@@ -767,9 +875,9 @@ fn emit_trace<S: Sink>(desc: &SymtabDesc, trace: &CapturedTrace, sink: &mut S) {
     }
     for k in 0..trace.tail_len {
         let idx = (trace.tail_pos + k) % trace.tail_len;
-        if let Some(frame) = resolve_pc_in(desc, trace.tail_pcs[idx], true) {
+        if let Some(frames) = resolve_pc_in(desc, trace.tail_pcs[idx], true) {
             emitter.ensure_header();
-            format_frame_line(emitter.sink, frame);
+            frames.for_each(|frame| format_frame_line(emitter.sink, frame));
         }
     }
 }
@@ -920,22 +1028,25 @@ mod tests {
             files_len: files.len(),
             strs: strs.as_ptr(),
             strs_len: strs.len(),
+            places: std::ptr::null(),
+            places_len: 0,
+            next: std::ptr::null(),
         };
 
         // Return address right at `func_addr + code_len` resolves to the last line of `leaf`.
-        let f = resolve_pc_in(&desc, 0x2020, true).expect("return addr at end of leaf");
+        let f = resolve_pc_in(&desc, 0x2020, true).and_then(|mut f| f.next()).expect("return addr at end of leaf");
         assert_eq!(f.name, b"leaf");
         assert_eq!(f.file, Some(&b"app.pith"[..]));
         assert_eq!(f.line, 15);
 
         // Exact PC at offset 16 resolves to line 12, while return addr at 16 resolves to line 10.
-        let exact = resolve_pc_in(&desc, 0x2010, false).expect("exact pc at offset 16");
+        let exact = resolve_pc_in(&desc, 0x2010, false).and_then(|mut f| f.next()).expect("exact pc at offset 16");
         assert_eq!(exact.line, 12);
-        let ret = resolve_pc_in(&desc, 0x2010, true).expect("ret pc at offset 16");
+        let ret = resolve_pc_in(&desc, 0x2010, true).and_then(|mut f| f.next()).expect("ret pc at offset 16");
         assert_eq!(ret.line, 10);
 
         // Function without line entries falls back to `def_loc`.
-        let m = resolve_pc_in(&desc, 0x1010, true).expect("main");
+        let m = resolve_pc_in(&desc, 0x1010, true).and_then(|mut f| f.next()).expect("main");
         assert_eq!(m.name, b"main");
         assert_eq!(m.file, Some(&b"app.pith"[..]));
         assert_eq!(m.line, 1);
@@ -972,6 +1083,90 @@ mod tests {
         assert!(mutual.omitted > 100);
         let last_tail_idx = (mutual.tail_pos + mutual.tail_len - 1) % mutual.tail_len;
         assert_eq!(mutual.tail_pcs[last_tail_idx], 0x1010);
+    }
+
+    #[test]
+    fn inlined_code_gives_a_frame_for_each_function() {
+        let strs = b"mainmidleafapp.pith";
+        let files = [FileEntry { path_off: 11, path_len: 8 }];
+        let place = |name_off, name_len, line, caller| PlaceEntry {
+            name_off,
+            name_len,
+            packed_loc: pack_loc(1, line),
+            caller,
+        };
+        // main:30, mid:20 inlined there, leaf:9 inlined there, and a frame to
+        // leave out between leaf:5 and main:31
+        let places = [
+            place(0, 4, 30, 0),
+            place(4, 3, 20, 1),
+            place(7, 4, 9, 2),
+            place(0, 4, 31, 0),
+            place(0, 0, 0, 4),
+            place(7, 4, 5, 5),
+        ];
+        let lines = [
+            LineEntry { pc_offset: 0x10, packed_loc: 3 },
+            LineEntry { pc_offset: 0x20, packed_loc: 6 },
+        ];
+        let syms = [SymEntry {
+            func_addr: 0x1000,
+            code_len: 0x40,
+            name_off: 0,
+            name_len: 4,
+            def_loc: pack_loc(1, 28),
+            line_start: 0,
+            line_count: 2,
+        }];
+        let inner = SymtabDesc {
+            syms: syms.as_ptr(),
+            syms_len: syms.len(),
+            lines: lines.as_ptr(),
+            lines_len: lines.len(),
+            files: files.as_ptr(),
+            files_len: files.len(),
+            strs: strs.as_ptr(),
+            strs_len: strs.len(),
+            places: places.as_ptr(),
+            places_len: places.len(),
+            next: std::ptr::null(),
+        };
+        // the function is in the second module of two
+        let desc = SymtabDesc {
+            syms: std::ptr::null(),
+            syms_len: 0,
+            lines: std::ptr::null(),
+            lines_len: 0,
+            files: std::ptr::null(),
+            files_len: 0,
+            strs: std::ptr::null(),
+            strs_len: 0,
+            places: std::ptr::null(),
+            places_len: 0,
+            next: &inner,
+        };
+        let shown = |pc: usize, count: u32| {
+            let mut trace = CapturedTrace::empty();
+            (0..count).for_each(|_| trace.record_return_pc(pc));
+            let mut sink = StringSink { out: String::new() };
+            emit_trace(&desc, &trace, &mut sink);
+            sink.out
+        };
+        assert_eq!(
+            shown(0x1018, 1),
+            "stack trace:\n  at leaf (app.pith:9)\n  at mid (app.pith:20)\n  at main (app.pith:30)\n"
+        );
+        assert_eq!(
+            shown(0x1028, 1),
+            "stack trace:\n  at leaf (app.pith:5)\n  at main (app.pith:31)\n"
+        );
+        // ahead of the first entry only the function itself is known
+        assert_eq!(shown(0x1008, 1), "stack trace:\n  at main (app.pith:28)\n");
+        assert_eq!(
+            shown(0x1028, 500),
+            "stack trace:\n  at leaf (app.pith:5)\n  at main (app.pith:31)\n  \
+             ... 499 repeats of the last 2 frames omitted ...\n"
+        );
     }
 
     #[test]
@@ -1038,6 +1233,9 @@ mod tests {
             files_len: FILES.len(),
             strs: STRS.as_ptr(),
             strs_len: STRS.len(),
+            places: std::ptr::null(),
+            places_len: 0,
+            next: std::ptr::null(),
         };
 
         let prev_symtab = SYMTAB_DESC.load(Ordering::Acquire);
@@ -1048,13 +1246,13 @@ mod tests {
         let installed_idx = SYMTAB_INDEX.load(Ordering::Acquire);
         assert!(!installed_idx.is_null(), "expected sorted SymIndex to be installed");
 
-        let a = resolve_pc_in(&desc, 0x2010, true).expect("alpha");
+        let a = resolve_pc_in(&desc, 0x2010, true).and_then(|mut f| f.next()).expect("alpha");
         assert_eq!(a.name, b"alpha");
-        let b = resolve_pc_in(&desc, 0x2108, true).expect("beta");
+        let b = resolve_pc_in(&desc, 0x2108, true).and_then(|mut f| f.next()).expect("beta");
         assert_eq!(b.name, b"beta");
-        let g = resolve_pc_in(&desc, 0x4040, true).expect("gamma end");
+        let g = resolve_pc_in(&desc, 0x4040, true).and_then(|mut f| f.next()).expect("gamma end");
         assert_eq!(g.name, b"gamma");
-        let d = resolve_pc_in(&desc, 0x5000, false).expect("delta start");
+        let d = resolve_pc_in(&desc, 0x5000, false).and_then(|mut f| f.next()).expect("delta start");
         assert_eq!(d.name, b"delta");
 
         // Out-of-range and gap PCs must return None via O(1)/O(log N) reject.

@@ -1827,3 +1827,44 @@ fn zero_copy_map_remove_and_bkey_slice_ops_work_and_release_displaced() {
         pith_map_release_handle(bmap);
     }
 }
+
+/// Ordering a large map's handles loses and repeats none of them, and the
+/// result goes down through memory, apart from handles a few lines apart.
+#[test]
+fn handles_are_put_in_memory_order() {
+    let scattered = |count: i64, step: i64| (0..count).map(move |i| 0x5555_0000_0000 + (i * 7919) % count * step);
+    for (count, step) in [(1, 64), (2, 64), (1024, 48), (5000, 80), (5000, 1 << 30)] {
+        let handles: Vec<i64> = scattered(count, step).collect();
+        let ordered = in_memory_order(handles.clone());
+        let near = step * 16;
+        assert!(ordered.windows(2).all(|pair| pair[1] < pair[0] + near), "{count} by {step}");
+        let sorted = |mut list: Vec<i64>| {
+            list.sort_unstable();
+            list
+        };
+        assert_eq!(sorted(ordered), sorted(handles));
+    }
+    assert_eq!(in_memory_order(vec![]), []);
+    assert_eq!(in_memory_order(vec![4096; 3]), [4096; 3]);
+    assert_eq!(in_memory_order(vec![i64::MIN, i64::MAX, 0]), [i64::MAX, 0, i64::MIN]);
+}
+
+/// A map large enough to order its values still releases each of them once.
+#[test]
+fn a_large_map_releases_every_value_once() {
+    let struct_code = ListTypeTag::Struct as i64;
+    unsafe {
+        let map = pith_map_new_int().ptr as i64;
+        let held: Vec<i64> = (0..5000).map(|_| crate::runtime_core::pith_struct_alloc(2)).collect();
+        for (key, &value) in held.iter().enumerate() {
+            crate::runtime_core::pith_struct_retain(value);
+            pith_map_insert_ikey_owned_kind(map, key as i64, value, struct_code);
+        }
+        pith_map_insert_ikey_owned_kind(map, -1, 0, struct_code);
+        pith_map_release_handle(map);
+        for value in held {
+            assert_eq!(crate::runtime_core::pith_struct_strong_count(value), 1);
+            crate::runtime_core::pith_struct_release(value);
+        }
+    }
+}

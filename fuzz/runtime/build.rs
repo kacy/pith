@@ -16,7 +16,9 @@ fn main() {
             .unwrap_or_default()
     });
     if !Path::new(&lib).is_file() {
-        panic!("libFuzzer not found: set LIBFUZZER_LIB to libclang_rt.fuzzer-<arch>.a");
+        // `cargo check` links nothing, so it works without the library.
+        println!("cargo:warning=libFuzzer not found, so the targets will not link; set LIBFUZZER_LIB to libclang_rt.fuzzer-<arch>.a");
+        return;
     }
     println!("cargo:rustc-link-arg-bins={lib}");
     println!("cargo:rustc-link-arg-bins=-lstdc++");

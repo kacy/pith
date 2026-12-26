@@ -11,7 +11,7 @@ use pith_runtime::bytes::{
     pith_byte_buffer_free, pith_byte_buffer_string, pith_byte_buffer_take_bytes,
     pith_byte_buffer_with_capacity, pith_byte_buffer_write_word, pith_bytes_len, pith_bytes_release,
 };
-use pith_runtime::string::pith_cstring_len;
+use pith_runtime::pith_cstring_len;
 
 /// Define `LLVMFuzzerTestOneInput` (and an initializer) around a body that
 /// takes the input as `&[u8]`.
@@ -247,7 +247,10 @@ pub fn heap_cstring(bytes: &[u8]) -> *mut i8 {
 /// A fresh bytes value holding exactly `data`.
 pub fn bytes_value(data: &[u8]) -> i64 {
     unsafe {
-        let handle = pith_byte_buffer_take_bytes(fill_buffer(data));
+        let buffer = fill_buffer(data);
+        let handle = pith_byte_buffer_take_bytes(buffer);
+        // taking the bytes leaves an empty buffer that is still ours
+        pith_byte_buffer_free(buffer);
         assert_eq!(pith_bytes_len(handle), data.len() as i64);
         handle
     }

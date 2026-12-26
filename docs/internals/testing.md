@@ -427,6 +427,11 @@ other kinds of test, all wired through the `Makefile`:
   that reproduces it, the report and the program; a signature that already
   has an open issue gets a comment instead. The findings are also kept as a
   workflow artifact for 30 days.
+- **Runtime fuzzing.** `fuzz/runtime` holds libFuzzer targets for the
+  runtime's JSON, encoding, string, bytes and zstd functions, built with
+  AddressSanitizer. `fuzz/runtime/run.sh 60` runs each one for 60 seconds and
+  needs clang and the `rust-src` component. CI only checks that the targets
+  compile (`make fuzz-runtime-check`).
 - **Leak growth.** `make leak-check` runs the cases under `tests/leaks/` at two
   round counts and fails when memory grew between them. This is the other half
   of `memcheck`, which has its leak check switched off on purpose.

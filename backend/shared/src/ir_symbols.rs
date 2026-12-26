@@ -44,3 +44,12 @@ pub const FOR_IDX_PREFIX: &str = "__for_idx_";
 
 /// Prefix of the slots that hold what a `for` loop walks, emitted by `compiler/ir_lower.pith`.
 pub const FOR_ITER_PREFIX: &str = "__for_iter_";
+
+/// Whether a function is a thunk the compiler made for a function value or an
+/// interface method. A stack trace leaves these out. The module's own prefix
+/// can come first.
+pub fn is_thunk(name: &str) -> bool {
+    ["__fnval_", "__iface_"].iter().any(|kind| {
+        name.match_indices(kind).any(|(at, _)| at == 0 || name[..at].ends_with('_'))
+    })
+}

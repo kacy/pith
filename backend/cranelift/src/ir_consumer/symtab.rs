@@ -5,6 +5,7 @@
 use crate::{CodeGen, CompileError};
 use cranelift::codegen::CompiledCode;
 use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
+use pith_backend_shared::ir_symbols::is_thunk;
 use std::collections::HashMap;
 
 pub(super) struct CompiledSym {
@@ -51,11 +52,7 @@ pub(super) fn collect_compiled_sym(
     def_loc: u32,
     code: &CompiledCode,
 ) -> Option<CompiledSym> {
-    let is_synthetic_thunk = func_name.starts_with("__fnval_")
-        || func_name.contains("___fnval_")
-        || func_name.starts_with("__iface_")
-        || func_name.contains("___iface_");
-    if is_synthetic_thunk {
+    if is_thunk(func_name) {
         return None;
     }
     let code_len = code.buffer.total_size();

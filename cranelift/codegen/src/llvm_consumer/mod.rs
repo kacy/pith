@@ -19,6 +19,7 @@ use crate::ir_consumer::inliner::{
 };
 use crate::ir_symbols::{CC_REGISTER_TRACERS, INIT_GLOBALS, INIT_GLOBALS_PREFIX};
 use crate::runtime_imports::{runtime_decl, runtime_function_keys, RuntimeDecl};
+use crate::options::CompileOptions;
 use crate::CompileError;
 use cranelift::prelude::types;
 use cranelift_module::{DataId, FuncId};
@@ -27,6 +28,15 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 
 const PRELUDE: &str = include_str!("prelude.ll");
+/// The trap an overflow raises, which the runtime's signal handler knows by its
+/// bytes. It is inline assembly that may read memory, where `llvm.trap` claims
+/// to read none: a program can catch the overflow and look at what was stored
+/// before it.
+#[cfg(target_arch = "aarch64")]
+const TRAP: &str = "asm sideeffect \"udf #7\", \"~{memory}\"() cold noreturn nounwind";
+#[cfg(not(target_arch = "aarch64"))]
+const TRAP: &str = "asm sideeffect \"ud2\", \"~{memory}\"() cold noreturn nounwind";
+
 /// Marks a call that can't change a list, bytes or string header.
 const KEEPS_HEADERS: &str = ", !tbaa !21";
 
@@ -79,11 +89,16 @@ struct Ctx<'a> {
     str_globals: Vec<(String, String)>,
     keeps: HashSet<&'static str>,
     preempt: bool,
+    /// a `PITH_QUARANTINE` build: every access goes through a runtime call that
+    /// can tell a freed object
+    quarantine: bool,
     unchecked: bool,
     entry_inits: Vec<String>,
     /// short functions with no loop that call nothing but these and inline
     /// runtime calls. a loop that calls one still counts as calling nothing.
     leaves: HashSet<&'a str>,
+    /// functions that can't change a list, bytes or string header
+    keepers: HashSet<&'a str>,
 }
 
 fn sym(name: &str) -> String {
@@ -117,7 +132,7 @@ fn runtime_ret(decl: &RuntimeDecl) -> &'static str {
 }
 
 fn prelude() -> String {
-    let mut text = PRELUDE.to_string();
+    let mut text = PRELUDE.replace("{TRAP}", TRAP);
     let values: &[(&str, i64)] = &[
         ("ERR_DIV_ZERO", ERR_DIV_ZERO),
         ("ERR_DIV_OVERFLOW", ERR_DIV_OVERFLOW),
@@ -150,6 +165,7 @@ fn prelude() -> String {
         ("STRUCT_MAGIC", STRUCT_MAGIC as i64),
         ("STRUCT_BAD_FLAGS", (STRUCT_DEAD_MASK | STRUCT_SHARED_MASK) as i64),
         ("STRUCT_SHARED_MASK", STRUCT_SHARED_MASK as i64),
+        ("STRUCT_DEAD_MASK", STRUCT_DEAD_MASK as i64),
         ("CLOSURE_HANDLE_ALIGN", CLOSURE_HANDLE_ALIGN),
         ("CLOSURE_MAGIC_OFFSET", CLOSURE_MAGIC_OFFSET as i64),
         ("CLOSURE_MAGIC", CLOSURE_MAGIC as i64),
@@ -172,7 +188,11 @@ fn prelude() -> String {
 
 /// Lower IR text to LLVM modules: `shards` of them, or as many as the size asks
 /// for when that is 0.
-pub fn emit(ir_text: &str, preempt: bool, shards: usize) -> Result<LlvmModule, CompileError> {
+pub fn emit(ir_text: &str, shards: usize) -> Result<LlvmModule, CompileError> {
+    let options = CompileOptions::from_env()?;
+    if options.sanitize_hooks.is_some() || options.count_check.is_enabled() {
+        return err("PITH_SANITIZE and PITH_CHECK_COUNTS need the cranelift backend".into());
+    }
     let lines: Vec<&str> = ir_text.lines().filter(|l| !is_count_mark(l)).collect();
     let functions = ir_functions(&lines);
     let live = live_functions(&functions);
@@ -196,10 +216,12 @@ pub fn emit(ir_text: &str, preempt: bool, shards: usize) -> Result<LlvmModule, C
         .flatten()
         .copied()
         .collect(),
-        preempt,
+        preempt: options.green_preempt,
+        quarantine: options.quarantine,
         unchecked: std::env::var("PITH_LLVM_UNCHECKED").is_ok(),
         entry_inits: Vec::new(),
         leaves: HashSet::new(),
+        keepers: HashSet::new(),
     };
     let mut order: Vec<&IrFunction> = Vec::new();
     for f in &functions {
@@ -322,6 +344,7 @@ pub fn emit(ir_text: &str, preempt: bool, shards: usize) -> Result<LlvmModule, C
         }
         ctx.leaves.extend(found);
     }
+    ctx.keepers = header_keepers(&order, &ctx);
 
     let mut bodies: Vec<String> = Vec::with_capacity(order.len());
     for f in &order {
@@ -430,7 +453,9 @@ pub fn emit(ir_text: &str, preempt: bool, shards: usize) -> Result<LlvmModule, C
             }
         }
         text.push_str(&code);
-        text.push_str("attributes #0 = { nounwind null_pointer_is_valid \"frame-pointer\"=\"all\" \"probe-stack\"=\"inline-asm\" }\n");
+        // no tail calls: runaway recursion has to run out of stack, not loop, and
+        // a stack trace names every caller
+        text.push_str("attributes #0 = { nounwind null_pointer_is_valid \"frame-pointer\"=\"all\" \"probe-stack\"=\"inline-asm\" \"disable-tail-calls\"=\"true\" }\n");
         out.push(Shard { text, cheap: *cheap });
     }
     // only now is it known which functions another shard names
@@ -447,30 +472,43 @@ pub fn emit(ir_text: &str, preempt: bool, shards: usize) -> Result<LlvmModule, C
     Ok(LlvmModule { shards: out, functions: order.len() })
 }
 
-/// The variables every store gives a float. Assume that all are, and drop one
-/// at a store of anything else until no more go.
+/// The variables that hold floats: some store gives one a float, and every other
+/// gives it a float or a struct field, whose type the text leaves out. Assume
+/// that all do, and drop one at a store of anything else until no more go.
 fn float_vars(toks: &[Vec<&str>], vars: &HashSet<String>) -> HashSet<String> {
     let mut defs: HashMap<&str, &Vec<&str>> = HashMap::new();
-    let mut stored: HashSet<&str> = HashSet::new();
+    let mut stores: Vec<(&str, &str)> = Vec::new();
     for t in toks.iter().filter(|t| t.len() > 2) {
         match t[0] {
-            "store" => drop(stored.insert(t[1])),
+            "store" => stores.push((t[1], t[2])),
             "label" | "jmp" | "brif" | "loc" | "sstore" => {}
             _ => drop(defs.insert(t[1], t)),
         }
     }
-    let mut floats: HashSet<String> = vars.iter().filter(|v| stored.contains(v.as_str())).cloned().collect();
+    // whether a register holds a float, when only a field leaves that open
+    let float = |r: &str, floats: &HashSet<String>, field: bool| {
+        defs.get(r).is_some_and(|d| match d[0] {
+            "fadd" | "fsub" | "fmul" | "fdiv" | "fconst" => true,
+            "field" => field,
+            "load" => floats.contains(d[2]),
+            "call" => d.get(3) == Some(&"float"),
+            _ => false,
+        })
+    };
+    let mut floats: HashSet<String> = HashSet::new();
+    loop {
+        let more: Vec<&str> =
+            stores.iter().filter(|(v, r)| vars.contains(*v) && !floats.contains(*v) && float(r, &floats, false)).map(|s| s.0).collect();
+        if more.is_empty() {
+            break;
+        }
+        floats.extend(more.into_iter().map(str::to_string));
+    }
     loop {
         let before = floats.len();
-        for t in toks.iter().filter(|t| t.first() == Some(&"store")) {
-            let float = defs.get(t[2]).is_some_and(|d| match d[0] {
-                "fadd" | "fsub" | "fmul" | "fdiv" | "fconst" => true,
-                "load" => floats.contains(d[2]),
-                "call" => d.get(3) == Some(&"float"),
-                _ => false,
-            });
-            if !float {
-                floats.remove(t[1]);
+        for (v, r) in &stores {
+            if !float(r, &floats, true) {
+                floats.remove(*v);
             }
         }
         if floats.len() == before {
@@ -479,10 +517,18 @@ fn float_vars(toks: &[Vec<&str>], vars: &HashSet<String>) -> HashSet<String> {
     }
 }
 
+/// A function's variables. A call to one of these names is a call to the closure
+/// it holds, whatever function has the same name.
+fn locals<'f>(f: &'f IrFunction<'_>) -> HashSet<&'f str> {
+    let stored = f.body.iter().filter_map(|line| line.trim_start().strip_prefix("store ")?.split_whitespace().next());
+    f.params.iter().map(String::as_str).chain(stored).collect()
+}
+
 /// Whether a function runs a few instructions and returns: no jump back, and no
 /// call but inline ones and other leaves.
 fn is_leaf(f: &IrFunction<'_>, ctx: &Ctx<'_>) -> bool {
     let mut seen: HashSet<&str> = HashSet::new();
+    let locals = locals(f);
     f.body.iter().all(|line| {
         let t: Vec<&str> = line.split_whitespace().collect();
         match t.first().copied() {
@@ -491,14 +537,62 @@ fn is_leaf(f: &IrFunction<'_>, ctx: &Ctx<'_>) -> bool {
             Some("brif") => !seen.contains(t[2]) && !seen.contains(t[3]),
             // a store that releases the old element could free what the caller's
             // loop borrows
-            Some("call") => ctx.steady_call(t[2]) && (!LIST_STORES.contains(&t[2]) || t[2].contains("scalar")),
+            Some("call") if LIST_STORES.contains(&t[2]) && !t[2].contains("scalar") => false,
+            Some("call") => ctx.steady_call(t[2]) && !locals.contains(t[2]),
             Some("rcall" | "calli" | "callc" | "concat" | "concatn" | "appendn" | "salloc" | "closure_ref") => false,
             _ => true,
         }
     })
 }
 
+/// The functions that can't change a list, bytes or string header: all they call
+/// are runtime functions that don't, and each other.
+fn header_keepers<'a>(order: &[&IrFunction<'a>], ctx: &Ctx<'_>) -> HashSet<&'a str> {
+    let mut calls: Vec<(&'a str, Vec<&'a str>)> = Vec::new();
+    for f in order {
+        let mut own = Vec::new();
+        let locals = locals(f);
+        let ok = f.body.iter().all(|line| {
+            let mut t = line.split_whitespace();
+            let callee = match t.next() {
+                Some("call") => t.nth(1),
+                Some("rcall") => t.nth(2),
+                Some("calli" | "callc" | "concat" | "concatn" | "appendn" | "salloc" | "closure_ref") => return false,
+                _ => return true,
+            };
+            let Some(callee) = callee.filter(|c| !locals.contains(c)) else { return false };
+            if ctx.funcs.contains_key(callee) {
+                own.push(callee);
+                return true;
+            }
+            let frees = LIST_STORES.contains(&callee) && !callee.contains("scalar");
+            !ctx.globals.contains_key(callee) && (ctx.keeps.contains(callee) || is_inline_call(callee) && !frees)
+        });
+        if ok {
+            calls.push((f.name, own));
+        }
+    }
+    let mut keepers: HashSet<&'a str> = calls.iter().map(|(name, _)| *name).collect();
+    loop {
+        let before = keepers.len();
+        for (name, own) in &calls {
+            if own.iter().any(|c| !keepers.contains(c)) {
+                keepers.remove(name);
+            }
+        }
+        if keepers.len() == before {
+            return keepers;
+        }
+    }
+}
+
 impl Ctx<'_> {
+    /// The mark for a call to `name`, if it leaves headers alone.
+    fn keeps(&self, name: &str) -> &'static str {
+        let known = if self.funcs.contains_key(name) { self.keepers.contains(name) } else { self.keeps.contains(name) };
+        if known { KEEPS_HEADERS } else { "" }
+    }
+
     /// A call that takes a few instructions and frees nothing.
     fn steady_call(&self, name: &str) -> bool {
         if self.funcs.contains_key(name) {
@@ -534,6 +628,12 @@ struct Func<'a> {
     line: usize,
     /// what the current batch's scans found, by list variable and offset
     scanned: HashMap<(String, i64), String>,
+    /// values that hold a live closure or a new struct for certain
+    vouched: HashSet<String>,
+    /// labels on rare paths
+    cold: HashSet<&'a str>,
+    /// variables whose only value is a string literal, and its first two bytes
+    literal_vars: HashMap<&'a str, [u8; 2]>,
 }
 
 /// Passes between two polls in a loop that calls nothing.
@@ -879,7 +979,8 @@ fn is_inline_call(name: &str) -> bool {
             | "pith_list_len" | "bytes_len" | "pith_bytes_data_ptr" | "bytes_get" | "bytes_get_strict"
             | "bytes_read_word" | "bytes_mask_eq16" | "bytes_mask_lt16" | "bytes_mask_any4_16"
             | "byte_buffer_len" | "byte_buffer_write_byte" | "byte_buffer_write_word" | "string_len" | "byte_at" | "pith_cstring_byte_at"
-            | "pith_cstring_byte_at_strict" | "min" | "max" | "pith_int_trailing_zeros" | "pith_int_leading_zeros"
+            | "pith_cstring_byte_at_strict" | "min" | "max" | "pith_min" | "pith_max" | "abs" | "pith_abs" | "clamp" | "pith_clamp"
+            | "pith_cstring_len" | "pith_byte_buffer_len" | "pith_closure_get_env" | "pith_int_trailing_zeros" | "pith_int_leading_zeros"
             | "pith_load_u8" | "pith_load_u16" | "pith_load_u32" | "pith_load_u64" | "pith_store_u64"
             | "pith_int_to_float" | "to_float" | "pith_float_to_int" | "to_int" | "pith_sqrt" | "sqrt" | "Int64")
         || name.starts_with("pith_wrapping_")
@@ -905,6 +1006,9 @@ impl<'a> Func<'a> {
             copy: None,
             line: 0,
             scanned: HashMap::new(),
+            vouched: HashSet::new(),
+            cold: HashSet::new(),
+            literal_vars: HashMap::new(),
         }
     }
 
@@ -968,6 +1072,11 @@ impl<'a> Func<'a> {
             self.vars.insert(p.clone());
             self.regs.insert(i, format!("%a{i}"));
         }
+        let own_closure = self.f.params.first().is_some_and(|p| p == "__closure")
+            && !body.iter().any(|l| l.trim_start().starts_with("store __closure "));
+        if own_closure {
+            self.vouched.insert("%a0".into());
+        }
         let toks: Vec<Vec<&str>> = body.iter().map(|l| l.split_whitespace().collect()).collect();
         for t in &toks {
             if t.len() >= 3 && t[0] == "store" && !self.ctx.globals.contains_key(t[1]) && !self.vars.contains(t[1]) {
@@ -977,7 +1086,22 @@ impl<'a> Func<'a> {
             }
         }
         self.float_vars = float_vars(&toks, &self.vars);
-        if self.ctx.preempt {
+        self.cold = toks.iter().filter(|t| t.len() == 3 && t[0] == "label" && t[2] == "cold").map(|t| t[1]).collect();
+        let mut stores: HashMap<&'a str, usize> = HashMap::new();
+        for t in toks.iter().filter(|t| t.len() >= 3 && t[0] == "store") {
+            *stores.entry(t[1]).or_default() += 1;
+        }
+        for pair in toks.windows(2) {
+            let (Some(&"strref"), Some(&"store")) = (pair[0].first(), pair[1].first()) else { continue };
+            let (literal, store) = (&pair[0], &pair[1]);
+            let once = stores.get(store[1]) == Some(&1) && !self.f.params.iter().any(|p| p == store[1]);
+            if store[2] == literal[1] && once && self.vars.contains(store[1]) {
+                if let Some((_, prefix)) = self.ctx.strings.get(literal[2]) {
+                    self.literal_vars.insert(store[1], *prefix);
+                }
+            }
+        }
+        if self.ctx.preempt && !self.ctx.quarantine {
             let ctx = self.ctx;
             let vars = &self.vars;
             self.counted = counted_loops(
@@ -1252,7 +1376,7 @@ impl<'a> Func<'a> {
         self.next += 1;
         let _ = write!(
             self.out,
-            "  br i1 {over}, label %of{n}, label %ok{n}, !prof !0\nof{n}:\n  call void @llvm.trap()\n  unreachable\nok{n}:\n"
+            "  br i1 {over}, label %of{n}, label %ok{n}, !prof !0\nof{n}:\n  call void {TRAP}\n  unreachable\nok{n}:\n"
         );
         self.set(t[1], value)
     }
@@ -1356,7 +1480,7 @@ impl<'a> Func<'a> {
             "store" => {
                 let v = self.reg(t[2])?;
                 let to = self.place(t[1]);
-                self.stmt(&format!("store i64 {v}, ptr {to}, align 8"));
+                self.stmt(&format!("store i64 {v}, ptr {to}, align 8{}", self.tag(t[1])));
                 Ok(())
             }
             "load" => {
@@ -1371,8 +1495,15 @@ impl<'a> Func<'a> {
                     let v = self.ins(&format!("load double, ptr {from}, align 8"));
                     return self.set_double(t[1], &v);
                 }
-                let v = self.ins(&format!("load i64, ptr {from}, align 8"));
-                self.set(t[1], v)
+                let v = self.ins(&format!("load i64, ptr {from}, align 8{}", self.tag(t[2])));
+                if t[2] == "__closure" && self.vouched.contains("%a0") {
+                    self.vouched.insert(v.clone());
+                }
+                self.set(t[1], v)?;
+                if let (Some(&prefix), Ok(r)) = (self.literal_vars.get(t[2]), t[1].parse()) {
+                    self.literals.insert(r, prefix);
+                }
+                Ok(())
             }
             "optflag" => {
                 let o = self.reg(t[2])?;
@@ -1381,19 +1512,23 @@ impl<'a> Func<'a> {
             }
             "optval" => {
                 let o = self.reg(t[2])?;
+                if self.ctx.quarantine {
+                    let v = self.ins(&format!("call i64 @pith.optval_checked(i64 {o})"));
+                    return self.set(t[1], v);
+                }
                 let v = self.ins(&format!("call i64 @pith.optval(i64 {o})"));
                 self.set(t[1], v)
             }
             "field" => {
                 let o = self.reg(t[2])?;
                 let offset = t[3].parse::<i64>().unwrap_or(0) * if t.len() >= 6 { 1 } else { 8 };
-                let at = self.at(&o, offset);
+                let at = self.field_at(&o, offset);
                 let v = self.ins(&format!("load i64, ptr {at}, align 8, !tbaa !3"));
                 self.set(t[1], v)
             }
             "sstore" => {
                 let (o, v) = (self.reg(t[1])?, self.reg(t[3])?);
-                let at = self.at(&o, t[2].parse::<i64>().unwrap_or(0) * 8);
+                let at = self.field_at(&o, t[2].parse::<i64>().unwrap_or(0) * 8);
                 self.stmt(&format!("store i64 {v}, ptr {at}, align 8, !tbaa !3"));
                 Ok(())
             }
@@ -1458,7 +1593,12 @@ impl<'a> Func<'a> {
                 let c = self.reg(t[1])?;
                 let c = self.ins(&format!("icmp ne i64 {c}, 0"));
                 let (yes, no) = (self.block(t[2]), self.block(t[3]));
-                self.stmt(&format!("br i1 {c}, label %{yes}, label %{no}"));
+                let odds = match (self.cold.contains(t[2]), self.cold.contains(t[3])) {
+                    (true, false) => ", !prof !0",
+                    (false, true) => ", !prof !9",
+                    _ => "",
+                };
+                self.stmt(&format!("br i1 {c}, label %{yes}, label %{no}{odds}"));
                 self.terminated = true;
                 Ok(())
             }
@@ -1527,6 +1667,19 @@ impl<'a> Func<'a> {
         if self.vars.contains(name) { format!("%\"x.{name}\"") } else { format!("@\"g.{name}\"") }
     }
 
+    /// Marks an access to a global as one that no header shares.
+    fn tag(&self, name: &str) -> &'static str {
+        if self.vars.contains(name) { "" } else { ", !tbaa !25" }
+    }
+
+    /// The address of a struct's field, tested first in a quarantine build.
+    fn field_at(&mut self, base: &str, offset: i64) -> String {
+        if self.ctx.quarantine {
+            self.stmt(&format!("call void @pith.quarantine(i64 {base})"));
+        }
+        self.at(base, offset)
+    }
+
     fn at(&mut self, base: &str, offset: i64) -> String {
         let p = self.ins(&format!("inttoptr i64 {base} to ptr"));
         self.ins(&format!("getelementptr inbounds i8, ptr {p}, i64 {offset}"))
@@ -1545,6 +1698,9 @@ impl<'a> Func<'a> {
 
     fn alloc_struct(&mut self, dst: &str, args: &[String]) -> Result<(), CompileError> {
         let v = self.ins(&format!("call i64 @pith_struct_alloc(i64 {})", args.len()));
+        if !args.is_empty() {
+            self.vouched.insert(v.clone());
+        }
         for (i, a) in args.iter().enumerate() {
             let at = self.at(&v, i as i64 * 8);
             self.stmt(&format!("store i64 {a}, ptr {at}, align 8, !tbaa !3"));
@@ -1583,7 +1739,13 @@ impl<'a> Func<'a> {
     }
 
     fn call_closure(&mut self, dst: &str, closure: &str, args: &[String]) -> Result<(), CompileError> {
-        let f = self.ins(&format!("call ptr @pith.closure_fn(i64 {closure})"));
+        let known = self.vouched.contains(closure);
+        let f = if self.ctx.quarantine {
+            let f = self.ins(&format!("call i64 @pith_closure_get_fn(i64 {closure})"));
+            self.ins(&format!("inttoptr i64 {f} to ptr"))
+        } else {
+            self.ins(&format!("call ptr @pith.closure_fn(i64 {closure}, i1 {known})"))
+        };
         let mut all = vec![closure.to_string()];
         all.extend_from_slice(args);
         let v = self.ins(&format!("call i64 {f}({})", words(&all)));
@@ -1610,14 +1772,16 @@ impl<'a> Func<'a> {
     fn rcall(&mut self, t: &[&str]) -> Result<(), CompileError> {
         let n: usize = t[5].parse().unwrap_or(0);
         let args = self.args(&t[6..6 + n])?;
-        let (pair, ty) = if t[3] == "pith_list_get_opt_pair" && n == 2 {
+        let (pair, ty) = if t[3] == "pith_list_get_opt_pair" && n == 2 && !self.ctx.quarantine {
             (self.ins(&format!("call {{i64, i64}} @pith.list_get_opt({})", words(&args))), "{i64, i64}")
         } else if let Some((_, retkind)) = self.ctx.funcs.get(t[3]) {
             let ty = ret_type(retkind);
-            (self.ins(&format!("call {ty} {}({})", sym(t[3]), words(&args))), ty)
+            let keeps = self.ctx.keeps(t[3]);
+            (self.ins(&format!("call {ty} {}({}){keeps}", sym(t[3]), words(&args))), ty)
         } else if let Some(decl) = runtime_decl(t[3]) {
             let args = self.runtime_args(decl, &args)?;
-            (self.ins(&format!("call {{i64, i64}} @{}({args})", decl.symbol)), "{i64, i64}")
+            let keeps = self.ctx.keeps(t[3]);
+            (self.ins(&format!("call {{i64, i64}} @{}({args}){keeps}", decl.symbol)), "{i64, i64}")
         } else {
             return err(format!("rcall to unknown function {}", t[3]));
         };
@@ -1649,7 +1813,8 @@ impl<'a> Func<'a> {
             if *arity != n {
                 return err(format!("{name} takes {arity} arguments, not {n}"));
             }
-            let v = self.ins(&format!("call i64 {}({})", sym(name), words(&args)));
+            let keeps = self.ctx.keeps(name);
+            let v = self.ins(&format!("call i64 {}({}){keeps}", sym(name), words(&args)));
             return self.set(dst, v);
         }
         let Some(decl) = runtime_decl(name) else {
@@ -1657,7 +1822,7 @@ impl<'a> Func<'a> {
         };
         let ret = runtime_ret(decl);
         let list = self.runtime_args(decl, &args)?;
-        let keeps = if self.ctx.keeps.contains(name) { KEEPS_HEADERS } else { "" };
+        let keeps = self.ctx.keeps(name);
         let text = format!("call {ret} @{}({list}){keeps}", decl.symbol);
         match ret {
             "void" => {
@@ -1687,6 +1852,9 @@ impl<'a> Func<'a> {
 
     /// The inline form of a runtime call, when it has one.
     fn fast(&mut self, t: &[&str], name: &str, args: &[String]) -> Result<Option<String>, CompileError> {
+        if self.ctx.quarantine {
+            return Ok(None);
+        }
         if let Some(data) = self.copy.as_ref().and_then(|c| c.inside.get(&self.line)).cloned() {
             if name.starts_with("bytes_get") {
                 let e = self.ins(&format!("getelementptr inbounds i8, ptr {data}, i64 {}", args[1]));
@@ -1713,6 +1881,17 @@ impl<'a> Func<'a> {
         {
             return Ok(Some("0".into()));
         }
+        // a null handle has nothing to release, and a variable without a value
+        // yet holds null
+        let guard = match name {
+            "pith_list_release_handle" | "pith_map_release_handle" | "pith_set_release_handle" | "pith_bytes_release" => Some("release"),
+            "pith_closure_release" | "pith_cstring_release" => Some("release_const"),
+            _ => None,
+        };
+        if let (Some(guard), true, Some(decl)) = (guard, one, runtime_decl(name)) {
+            self.stmt(&format!("call void @pith.{guard}(i64 {}, ptr @{})", args[0], decl.symbol));
+            return Ok(Some("0".into()));
+        }
         if name == "pith_cstring_eq" && args.len() == 2 {
             let hit = literal(1).map(|p| (0, 1, p)).or_else(|| literal(0).map(|p| (1, 0, p)));
             if let Some((s, l, p)) = hit {
@@ -1723,6 +1902,8 @@ impl<'a> Func<'a> {
         }
         let value = |f: &str| Some((format!("call i64 @pith.{f}({})", words(args)), true));
         let void = |f: &str| Some((format!("call void @pith.{f}({})", words(args)), false));
+        let known = args.first().is_some_and(|a| self.vouched.contains(a));
+        let vouched = |ty: &str, f: &str| Some((format!("call {ty} @pith.{f}({}, i1 {known})", words(args)), ty != "void"));
         let fit = |lo: i64, hi: i64| Some((format!("call i64 @pith.fit(i64 {}, i64 {lo}, i64 {})", args[0], hi.wrapping_sub(lo)), true));
         let hit = match (name, args.len()) {
             ("pith_list_get_value_strict", 2) => value("list_get_strict"),
@@ -1746,10 +1927,14 @@ impl<'a> Func<'a> {
             }
             ("pith_struct_retain", 1) => void("struct_retain"),
             ("pith_struct_release", 1) => void("struct_release"),
-            ("pith_struct_set_dtor", 2) => void("struct_set_dtor"),
+            ("pith_struct_set_dtor", 2) => vouched("void", "struct_set_dtor"),
+            ("pith_struct_weak_load_field", 2) => value("weak_load"),
+            ("pith_struct_weak_store_field", 3) => void("weak_store"),
             ("pith_share_into", 3) => void("share_into"),
-            ("pith_closure_get_env", 2) => value("closure_get_env"),
-            ("pith_closure_set_env", 3) => void("closure_set_env"),
+            ("pith_closure_get_env", 2) => vouched("i64", "closure_get_env"),
+            ("pith_closure_set_env", 3) => vouched("void", "closure_set_env"),
+            ("abs" | "pith_abs", 1) => value("abs"),
+            ("clamp" | "pith_clamp", 3) => value("clamp"),
             ("min" | "pith_min", 2) => Some((format!("call i64 @llvm.smin.i64({})", words(args)), true)),
             ("max" | "pith_max", 2) => Some((format!("call i64 @llvm.smax.i64({})", words(args)), true)),
             ("pith_int_trailing_zeros", 1) => Some((format!("call i64 @llvm.cttz.i64(i64 {}, i1 false)", args[0]), true)),
@@ -1815,7 +2000,7 @@ impl<'a> Func<'a> {
                 let _ = write!(self.out, "  br i1 {ok}, label %sf{n}, label %ss{n}, !prof !9\nsf{n}:\n");
                 let e = self.ins(&format!("getelementptr inbounds i64, ptr {d}, i64 {}", args[1]));
                 let _ = write!(self.out, "  store i64 {}, ptr {e}, align 8, !tbaa !2\n  br label %sd{n}\nss{n}:\n", args[2]);
-                let keeps = if self.ctx.keeps.contains(name) { KEEPS_HEADERS } else { "" };
+                let keeps = self.ctx.keeps(name);
                 if checked {
                     let _ = write!(
                         self.out,

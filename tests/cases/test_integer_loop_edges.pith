@@ -1,0 +1,59 @@
+# loops over integer lists, with sums and products that just fit and that just
+# do not, at lengths around the ones where a backend may switch strategy.
+
+TOP: Int := 9223372036854775807
+
+fn sum_from(xs: List[Int], start: Int) -> Int:
+    mut total := start
+    for i in 0..xs.len():
+        total = total + xs[i]
+    return total
+
+fn sum_each(xs: List[Int]) -> Int:
+    mut total := 0
+    for x in xs:
+        total = total + x
+    return total
+
+fn scale(xs: List[Int], out: List[Int], k: Int) -> Int:
+    for i in 0..xs.len():
+        out[i] = xs[i] * k - 1
+    return out[out.len() - 1]
+
+# each element depends on the one the pass before stored
+fn running(xs: List[Int], out: List[Int]) -> Int:
+    for i in 1..xs.len():
+        out[i] = xs[i - 1] * 2 + xs[i]
+    return out[out.len() - 1]
+
+fn filled(n: Int, value: Int) -> List[Int]:
+    mut xs: List[Int] := []
+    for i in 0..n:
+        xs.push(value)
+    return xs
+
+fn attempt(body: fn() -> Int) -> String:
+    out := [0]
+    message := isolate_call(fn() -> Int => keep(out, body()))
+    if message == "":
+        return "{out[0]}"
+    return message
+
+fn keep(out: List[Int], value: Int) -> Int:
+    out[0] = value
+    return value
+
+fn main():
+    for n in [1, 31, 32, 33, 511, 512, 513, 1100]:
+        ones := filled(n, 1)
+        print("{n}")
+        print("  up to the top: {attempt(fn() -> Int => sum_from(ones, TOP - n))}")
+        print("  one past it: {attempt(fn() -> Int => sum_from(ones, TOP - n + 1))}")
+        share := TOP / n
+        print("  big values: {attempt(fn() -> Int => sum_each(filled(n, share)))}")
+        print("  too big: {attempt(fn() -> Int => sum_each(filled(n + 1, share)))}")
+        print("  scaled: {attempt(fn() -> Int => scale(filled(n, 0 - TOP / 8), filled(n, 0), 8))}")
+        print("  scaled too far: {attempt(fn() -> Int => scale(filled(n, 0 - TOP / 8), filled(n, 0), 9))}")
+        apart := filled(n, 3)
+        print("  running: {attempt(fn() -> Int => running(apart, filled(n, 0)))}")
+        print("  running in place: {attempt(fn() -> Int => running(apart, apart))}")

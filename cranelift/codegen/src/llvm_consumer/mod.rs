@@ -345,6 +345,9 @@ struct Func<'a> {
     terminated: bool,
     /// small loops that call nothing, which poll once per batch, by header
     counted: HashMap<&'a str, Counted<'a>>,
+    /// while lowering a loop's unchecked copy: its labels, and the checked
+    /// operations a batch's size test covers, by result register
+    copy: Option<(HashSet<&'a str>, HashSet<&'a str>)>,
 }
 
 /// Passes between two polls in a loop that calls nothing.
@@ -360,6 +363,118 @@ struct Counted<'a> {
     bound: Result<&'a str, &'a str>,
     exit: &'a str,
     test: usize,
+    /// lines of the loop, header label to the jump back
+    lines: std::ops::Range<usize>,
+}
+
+/// How large a value can get during one batch, as a recipe the outer loop
+/// evaluates on the values it holds when the batch starts.
+#[derive(Clone, Debug)]
+enum Size {
+    Const(u64),
+    /// a variable's size now
+    Now(String),
+    /// the larger of the counter now and the batch's stop
+    Counter,
+    Add(Box<Size>, Box<Size>),
+    Mul(Box<Size>, Box<Size>),
+    Max(Box<Size>, Box<Size>),
+}
+
+/// Bounds the values in one counted loop. A value with no bound has none
+/// (`None`), and an operation that needs it keeps its check.
+struct Sizes<'t, 'a> {
+    region: &'t [Vec<&'a str>],
+    iv: &'a str,
+    /// what each register holds; `None` for one written twice
+    defs: HashMap<&'a str, Option<&'t Vec<&'a str>>>,
+    /// this function's variables. another task may write a global mid-batch.
+    vars: &'t HashSet<String>,
+    busy: Vec<&'a str>,
+}
+
+impl<'t, 'a> Sizes<'t, 'a> {
+    fn new(region: &'t [Vec<&'a str>], iv: &'a str, vars: &'t HashSet<String>) -> Self {
+        let mut defs = HashMap::new();
+        for t in region {
+            if t.len() > 1 && !matches!(t[0], "store" | "label" | "jmp" | "brif" | "loc" | "sstore") {
+                defs.entry(t[1]).and_modify(|d| *d = None).or_insert(Some(t));
+            }
+        }
+        Sizes { region, iv, defs, vars, busy: Vec::new() }
+    }
+
+    fn join(a: Size, b: Size, how: fn(Box<Size>, Box<Size>) -> Size) -> Size {
+        how(Box::new(a), Box::new(b))
+    }
+
+    fn def(&self, r: &str) -> Option<&'t Vec<&'a str>> {
+        self.defs.get(r).copied().flatten()
+    }
+
+    fn reg(&mut self, r: &str) -> Option<Size> {
+        let t = self.def(r)?;
+        match t[0] {
+            "iconst" => Some(Size::Const(t[2].parse::<i64>().ok()?.unsigned_abs())),
+            "load" => self.var(t[2]),
+            "addc" | "subc" | "addnsw" => Some(Self::join(self.reg(t[2])?, self.reg(t[3])?, Size::Add)),
+            "mulc" => Some(Self::join(self.reg(t[2])?, self.reg(t[3])?, Size::Mul)),
+            "div" => self.reg(t[2]),
+            "mod" => self.reg(t[3]),
+            "band" | "and" => {
+                // a mask that is a constant with a clear sign bit
+                let mask = [t[2], t[3]].iter().find_map(|r| {
+                    let d = self.def(r)?;
+                    let k = if d[0] == "iconst" { d[2].parse::<i64>().ok()? } else { -1 };
+                    (k >= 0).then_some(k as u64)
+                })?;
+                Some(Size::Const(mask))
+            }
+            "eq" | "neq" | "lt" | "gt" | "lte" | "gte" | "ult" | "ugt" | "ulte" | "ugte" => Some(Size::Const(1)),
+            "call" => match t[2] {
+                "bytes_get" | "bytes_get_strict" | "byte_at" | "pith_cstring_byte_at" | "pith_cstring_byte_at_strict" => {
+                    Some(Size::Const(256))
+                }
+                "min" | "max" => Some(Self::join(self.reg(t[5])?, self.reg(t[6])?, Size::Max)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn var(&mut self, v: &'a str) -> Option<Size> {
+        if v == self.iv {
+            return Some(Size::Counter);
+        }
+        if self.busy.contains(&v) || !self.vars.contains(v) {
+            return None;
+        }
+        let region = self.region;
+        let mut held = Size::Now(v.to_string());
+        let mut grows: Option<Size> = None;
+        self.busy.push(v);
+        for t in region.iter().filter(|t| t.first() == Some(&"store") && t[1] == v) {
+            let d = self.def(t[2]);
+            // `v = v + step`, once a pass, moves v by at most BATCH steps
+            let step = d.filter(|d| matches!(d[0], "addc" | "subc")).and_then(|d| {
+                let own = |r: &str| self.def(r).is_some_and(|l| l[0] == "load" && l[2] == v);
+                if own(d[2]) { Some(d[3]) } else if d[0] == "addc" && own(d[3]) { Some(d[2]) } else { None }
+            });
+            let size = self.reg(step.unwrap_or(t[2]));
+            let Some(size) = size else {
+                self.busy.pop();
+                return None;
+            };
+            if step.is_some() {
+                let all = Self::join(size, Size::Const(BATCH as u64), Size::Mul);
+                grows = Some(match grows { Some(g) => Self::join(g, all, Size::Add), None => all });
+            } else {
+                held = Self::join(held, size, Size::Max);
+            }
+        }
+        self.busy.pop();
+        Some(match grows { Some(g) => Self::join(held, g, Size::Add), None => held })
+    }
 }
 
 /// The innermost counted loops short enough, and free enough of calls, to run
@@ -423,7 +538,7 @@ fn counted_loops<'a>(
             && add[0] == "addnsw" && add[2] == load[1] && add[3] == one[1]
             && store[0] == "store" && store[1] == iv && store[2] == add[1]
         {
-            found.insert(toks[start][1], Counted { iv, bound, exit: br.0[3], test: br.1 });
+            found.insert(toks[start][1], Counted { iv, bound, exit: br.0[3], test: br.1, lines: start..end + 1 });
         }
     }
     found
@@ -458,6 +573,7 @@ impl<'a> Func<'a> {
             seen_labels: HashSet::new(),
             terminated: false,
             counted: HashMap::new(),
+            copy: None,
         }
     }
 
@@ -536,21 +652,7 @@ impl<'a> Func<'a> {
         if name == "main" {
             self.main_prologue(&toks);
         }
-        for (i, t) in toks.iter().enumerate() {
-            if t.is_empty() || t[0].starts_with([';', '#']) || t[0] == "loc" {
-                continue;
-            }
-            if self.terminated && t[0] != "label" {
-                continue;
-            }
-            // the outer loop has made this test already
-            if t[0] == "brif" && self.counted.values().any(|c| c.test == i) {
-                self.stmt(&format!("br label %\"L.{}\"", t[2]));
-                self.terminated = true;
-                continue;
-            }
-            self.inst(t, body[i])?;
-        }
+        self.lines(&toks, body, 0..toks.len())?;
         if !self.terminated {
             let ty = ret_type(self.f.retkind);
             self.stmt(&format!("ret {ty} {}", if ty == "i64" { "0" } else { "zeroinitializer" }));
@@ -562,6 +664,133 @@ impl<'a> Func<'a> {
             ret_type(self.f.retkind), sym(name), params.join(", "), self.allocas, self.out
         );
         Ok(())
+    }
+
+    fn lines(&mut self, toks: &[Vec<&'a str>], body: &[&'a str], range: std::ops::Range<usize>) -> Result<(), CompileError> {
+        for i in range {
+            let t = &toks[i];
+            if t.is_empty() || t[0].starts_with([';', '#']) || t[0] == "loc" {
+                continue;
+            }
+            if self.terminated && t[0] != "label" {
+                continue;
+            }
+            if t[0] == "label" && self.copy.is_none() && self.counted.contains_key(t[1]) {
+                self.outer_loop(t[1], toks, body)?;
+            }
+            // the outer loop has made this test already
+            if t[0] == "brif" && self.counted.values().any(|c| c.test == i) {
+                let to = self.block(t[2]);
+                self.stmt(&format!("br label %{to}"));
+                self.terminated = true;
+                continue;
+            }
+            self.inst(t, body[i])?;
+        }
+        Ok(())
+    }
+
+    /// The block a jump to `label` goes to.
+    fn block(&self, label: &str) -> String {
+        let first = match &self.copy {
+            Some((labels, _)) if labels.contains(label) => "F",
+            _ if self.counted.contains_key(label) => "O",
+            _ => "L",
+        };
+        format!("\"{first}.{label}\"")
+    }
+
+    /// The outer loop around a counted loop: poll, then run a batch up to
+    /// min(counter + BATCH, bound), in the unchecked copy when nothing in the
+    /// batch can overflow.
+    fn outer_loop(&mut self, header: &'a str, toks: &[Vec<&'a str>], body: &[&'a str]) -> Result<(), CompileError> {
+        let c = &self.counted[header];
+        let (iv, exit, bound, range) = (c.iv, c.exit, c.bound, c.lines.clone());
+        if !self.terminated {
+            self.stmt(&format!("br label %\"O.{header}\""));
+        }
+        let _ = writeln!(self.out, "\"O.{header}\":");
+        self.stmt("call void @pith.safepoint()");
+        let i = self.ins(&format!("load i64, ptr %\"x.{iv}\", align 8"));
+        let n = match bound {
+            Ok(v) => self.ins(&format!("load i64, ptr %\"x.{v}\", align 8")),
+            Err(k) => k.to_string(),
+        };
+        let far = self.ins(&format!("call i64 @llvm.sadd.sat.i64(i64 {i}, i64 {BATCH})"));
+        let stop = self.ins(&format!("call i64 @llvm.smin.i64(i64 {far}, i64 {n})"));
+        self.stmt(&format!("store i64 {stop}, ptr %\"n.{header}\", align 8"));
+        let go = self.ins(&format!("icmp slt i64 {i}, {n}"));
+        self.terminated = true;
+
+        let region = &toks[range.clone()];
+        let vars = self.vars.clone();
+        let mut sizes = Sizes::new(region, iv, &vars);
+        let mut covered: HashSet<&'a str> = HashSet::new();
+        let mut tests: Vec<Size> = Vec::new();
+        for t in region.iter().filter(|t| matches!(t.first(), Some(&("addc" | "subc" | "mulc")))) {
+            if let Some(size) = sizes.reg(t[1]) {
+                covered.insert(t[1]);
+                tests.push(size);
+            }
+        }
+        let escapes = || {
+            let made: HashSet<&str> = sizes.defs.keys().copied().collect();
+            let outside = toks[..range.start].iter().chain(&toks[range.end..]);
+            outside.filter(|t| !t.is_empty()).any(|t| uses(t).iter().any(|r| made.contains(r)))
+        };
+        if covered.is_empty() || escapes() {
+            self.stmt(&format!("br i1 {go}, label %\"L.{header}\", label %\"L.{exit}\""));
+            return Ok(());
+        }
+        self.stmt(&format!("br i1 {go}, label %\"T.{header}\", label %\"L.{exit}\""));
+        let _ = writeln!(self.out, "\"T.{header}\":");
+        let mut worst = "0".to_string();
+        for test in &tests {
+            let v = self.size(test, &i, &stop);
+            worst = self.ins(&format!("call i64 @llvm.umax.i64(i64 {worst}, i64 {v})"));
+        }
+        let fits = self.ins(&format!("icmp sge i64 {worst}, 0"));
+        self.stmt(&format!("br i1 {fits}, label %\"F.{header}\", label %\"L.{header}\", !prof !9"));
+
+        let labels = region.iter().filter(|t| t.first() == Some(&"label")).map(|t| t[1]).collect();
+        let saved = (self.regs.clone(), self.literals.clone());
+        self.copy = Some((labels, covered));
+        self.lines(toks, body, range)?;
+        self.copy = None;
+        (self.regs, self.literals) = saved;
+        self.terminated = true;
+        Ok(())
+    }
+
+    /// Emit a size recipe, saturating at the top of the unsigned range.
+    fn size(&mut self, size: &Size, counter: &str, stop: &str) -> String {
+        let abs = |f: &mut Self, v: &str| f.ins(&format!("call i64 @llvm.abs.i64(i64 {v}, i1 false)"));
+        match size {
+            Size::Const(k) => (*k as i64).to_string(),
+            Size::Now(v) => {
+                let v = self.ins(&format!("load i64, ptr %\"x.{v}\", align 8"));
+                abs(self, &v)
+            }
+            Size::Counter => {
+                let (a, b) = (abs(self, counter), abs(self, stop));
+                self.ins(&format!("call i64 @llvm.umax.i64(i64 {a}, i64 {b})"))
+            }
+            Size::Add(a, b) => {
+                let (a, b) = (self.size(a, counter, stop), self.size(b, counter, stop));
+                self.ins(&format!("call i64 @llvm.uadd.sat.i64(i64 {a}, i64 {b})"))
+            }
+            Size::Max(a, b) => {
+                let (a, b) = (self.size(a, counter, stop), self.size(b, counter, stop));
+                self.ins(&format!("call i64 @llvm.umax.i64(i64 {a}, i64 {b})"))
+            }
+            Size::Mul(a, b) => {
+                let (a, b) = (self.size(a, counter, stop), self.size(b, counter, stop));
+                let pair = self.ins(&format!("call {{i64, i1}} @llvm.umul.with.overflow.i64(i64 {a}, i64 {b})"));
+                let v = self.ins(&format!("extractvalue {{i64, i1}} {pair}, 0"));
+                let over = self.ins(&format!("extractvalue {{i64, i1}} {pair}, 1"));
+                self.ins(&format!("select i1 {over}, i64 -1, i64 {v}"))
+            }
+        }
     }
 
     fn main_prologue(&mut self, toks: &[Vec<&str>]) {
@@ -588,6 +817,11 @@ impl<'a> Func<'a> {
 
     fn checked(&mut self, t: &[&str], intrinsic: &str) -> Result<(), CompileError> {
         let (a, b) = (self.reg(t[2])?, self.reg(t[3])?);
+        // the batch's size test showed that this one fits
+        if self.copy.as_ref().is_some_and(|(_, covered)| covered.contains(t[1])) {
+            let v = self.ins(&format!("{} nsw i64 {a}, {b}", &intrinsic[1..]));
+            return self.set(t[1], v);
+        }
         // for measuring what the checks cost; never for real builds
         if self.ctx.unchecked {
             let v = self.ins(&format!("{} i64 {a}, {b}", &intrinsic[1..]));
@@ -796,51 +1030,36 @@ impl<'a> Func<'a> {
                 self.safepoint(&t[2..4]);
                 let c = self.reg(t[1])?;
                 let c = self.ins(&format!("icmp ne i64 {c}, 0"));
-                let block = |l: &str| if self.counted.contains_key(l) { format!("O.{l}") } else { format!("L.{l}") };
-                let (yes, no) = (block(t[2]), block(t[3]));
-                self.stmt(&format!("br i1 {c}, label %\"{yes}\", label %\"{no}\""));
+                let (yes, no) = (self.block(t[2]), self.block(t[3]));
+                self.stmt(&format!("br i1 {c}, label %{yes}, label %{no}"));
                 self.terminated = true;
                 Ok(())
             }
-            "jmp" if self.counted.contains_key(t[1]) && self.seen_labels.contains(t[1]) => {
+            "jmp" if self.counted.contains_key(t[1]) && (self.copy.is_some() || self.seen_labels.contains(t[1])) => {
                 let i = self.ins(&format!("load i64, ptr %\"x.{}\", align 8", self.counted[t[1]].iv));
                 let n = self.ins(&format!("load i64, ptr %\"n.{}\", align 8", t[1]));
                 let c = self.ins(&format!("icmp slt i64 {i}, {n}"));
-                self.stmt(&format!("br i1 {c}, label %\"L.{0}\", label %\"O.{0}\", !prof !24", t[1]));
+                let first = if self.copy.is_some() { "F" } else { "L" };
+                self.stmt(&format!("br i1 {c}, label %\"{first}.{0}\", label %\"O.{0}\", !prof !24", t[1]));
                 self.terminated = true;
                 Ok(())
             }
             "jmp" => {
                 self.safepoint(&t[1..2]);
-                let first = if self.counted.contains_key(t[1]) { "O" } else { "L" };
-                self.stmt(&format!("br label %\"{first}.{}\"", t[1]));
+                let to = self.block(t[1]);
+                self.stmt(&format!("br label %{to}"));
                 self.terminated = true;
                 Ok(())
             }
             "label" => {
-                let first = if self.counted.contains_key(t[1]) { "O" } else { "L" };
+                let first = if self.copy.is_some() { "F" } else { "L" };
                 if !self.terminated {
                     self.stmt(&format!("br label %\"{first}.{}\"", t[1]));
                 }
-                if let Some(c) = self.counted.get(t[1]) {
-                    // the outer loop: poll, then run a batch up to min(iv + BATCH, bound)
-                    let (iv, exit) = (c.iv, c.exit);
-                    let bound = c.bound;
-                    let _ = writeln!(self.out, "\"O.{}\":", t[1]);
-                    self.stmt("call void @pith.safepoint()");
-                    let i = self.ins(&format!("load i64, ptr %\"x.{iv}\", align 8"));
-                    let n = match bound {
-                        Ok(v) => self.ins(&format!("load i64, ptr %\"x.{v}\", align 8")),
-                        Err(k) => k.to_string(),
-                    };
-                    let far = self.ins(&format!("call i64 @llvm.sadd.sat.i64(i64 {i}, i64 {BATCH})"));
-                    let stop = self.ins(&format!("call i64 @llvm.smin.i64(i64 {far}, i64 {n})"));
-                    self.stmt(&format!("store i64 {stop}, ptr %\"n.{}\", align 8", t[1]));
-                    let go = self.ins(&format!("icmp slt i64 {i}, {n}"));
-                    self.stmt(&format!("br i1 {go}, label %\"L.{}\", label %\"L.{exit}\"", t[1]));
+                let _ = writeln!(self.out, "\"{first}.{}\":", t[1]);
+                if self.copy.is_none() {
+                    self.seen_labels.insert(t[1].to_string());
                 }
-                let _ = writeln!(self.out, "\"L.{}\":", t[1]);
-                self.seen_labels.insert(t[1].to_string());
                 self.terminated = false;
                 Ok(())
             }
@@ -1166,6 +1385,17 @@ impl<'a> Func<'a> {
             }
             _ => None,
         })
+    }
+}
+
+/// Every operand of a line that could name a register.
+fn uses<'a>(t: &[&'a str]) -> Vec<&'a str> {
+    match t[0] {
+        "iconst" | "fconst" | "strref" | "funcref" | "load" | "label" | "jmp" | "loc" | "param" => Vec::new(),
+        "store" => vec![t[2]],
+        "brif" | "ret" => vec![t[1]],
+        "ret2" | "sstore" => t[1..].to_vec(),
+        _ => t[2..].to_vec(),
     }
 }
 

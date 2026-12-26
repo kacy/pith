@@ -1,0 +1,106 @@
+# fuzz_loops.pith: build random loops in several ways and compare what they do.
+#
+# the backends compile the same ir, so any difference in what a program prints is
+# a bug in one of them: a check dropped that was needed, a pass too many, or a
+# value kept past a write. a crash is one as well.
+#
+# deterministic for a seed. `make llvm-check` runs a fixed slice; pass --seed to
+# explore.
+#
+#   pith build tools/fuzz-loops/fuzz_loops.pith
+#   ./tools/fuzz-loops/fuzz_loops --count 100 --seed 7
+
+import std.fs as fs
+import std.os.process as process
+import std.rand as rand
+from loop_gen import gen_program
+
+PITH := "./target/release/pith"
+HERE := "tools/fuzz-loops"
+FINDINGS := "{HERE}/findings"
+
+## one way to build a program. the second cpu setting is there because loops use
+## wider vectors, and more often, when built for a cpu that has them.
+struct Target:
+    backend: String
+    cpu: String
+
+struct Run:
+    built: Bool
+    status: Int
+    lines: List[String]
+
+## every other target has to do what the first one does.
+fn targets() -> List[Target]:
+    return [Target("cranelift", "baseline"), Target("llvm", "baseline"), Target("llvm", "native")]
+
+## build and run one program for one target. the time limits are far above what
+## the slowest program needs.
+fn run_on(target: Target, source_path: String) -> Run!:
+    binary := "{source_path}.{target.backend}-{target.cpu}"
+    build := process.command("timeout").args(["120", PITH, "build", source_path, "-o", binary])
+    built := build.env("PITH_BACKEND", target.backend).env("PITH_CPU", target.cpu).output()!
+    if built.status != 0:
+        return Run(false, built.status, (built.stdout + built.stderr).split("\n"))
+    ran := process.command("timeout").args(["60", binary]).env("PITH_BACKTRACE", "0").output()!
+    return Run(true, ran.status, (ran.stdout + ran.stderr).split("\n"))
+
+## the first thing two runs disagree on, or "" when they agree.
+fn difference(expected: Run, found: Run) -> String:
+    for line, i in expected.lines:
+        other := if i < found.lines.len(): found.lines[i] else: "nothing"
+        if line != other:
+            return "prints\n    {other}\n  and not\n    {line}"
+    if expected.status != found.status:
+        return "exits with {found.status} and not {expected.status}"
+    return ""
+
+## what is wrong with this program, or "" when nothing is.
+fn finding(path: String) -> String!:
+    mut runs: List[Run] := []
+    for target in targets():
+        name := "{target.backend} ({target.cpu})"
+        run := run_on(target, path)!
+        if not run.built:
+            return "{name} does not build it: {run.lines[0]}"
+        if run.status != 0:
+            return "{name} stops with status {run.status} after {run.lines.len()} lines"
+        runs.push(run)
+        problem := difference(runs[0], run)
+        if problem != "":
+            return "{name} {problem}"
+    return ""
+
+fn option(name: String, otherwise: Int) -> Int:
+    argv := args()
+    for value, i in argv:
+        if value == name and i + 1 < argv.len():
+            return parse_int(argv[i + 1]) catch otherwise
+    return otherwise
+
+fn main() -> Int!:
+    count := option("--count", 40)
+    functions := option("--functions", 12)
+    first_seed := option("--seed", 1)
+    # named after the seed, so that runs from different seeds can go side by side
+    work := ".pith-build/fuzz-loops-{first_seed}"
+    prologue := fs.read("{HERE}/prologue.pith")!
+
+    mut findings := 0
+    for seed in first_seed..first_seed + count:
+        rand.seed(seed)
+        source := gen_program(prologue, functions)
+        path := "{work}/seed_{seed}.pith"
+        fs.make_dirs(work)
+        fs.write(path, source)!
+        problem := finding(path)!
+        if problem != "":
+            findings = findings + 1
+            fs.make_dirs(FINDINGS)
+            fs.write("{FINDINGS}/seed_{seed}.pith", source)!
+            print("FINDING seed {seed}: {problem}\n  saved to {FINDINGS}/seed_{seed}.pith")
+        fs.remove_all(work)
+    print("fuzz-loops: {count} programs of {functions} functions, {findings} findings (seeds from {first_seed})")
+    if findings > 0:
+        fail "the backends disagree"
+    return 0

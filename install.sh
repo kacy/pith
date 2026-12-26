@@ -4,7 +4,7 @@
 #   curl -fsSL https://pithlang.org/install.sh | sh
 #
 # PITH_HOME     where to install (default: ~/.pith)
-# PITH_VERSION  a release tag such as v0.2.18 (default: the latest release)
+# PITH_VERSION  a release tag such as v0.2.19 (default: the latest release)
 set -eu
 
 say() { printf 'pith: %s\n' "$*"; }

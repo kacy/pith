@@ -21,7 +21,7 @@ RUST=./bench/chan_fanout_rust
 ZIG=./bench/chan_fanout_zig
 
 echo "building..."
-./self-host/pith_main build bench/chan_fanout.pith >/dev/null
+./compiler/pith_main build bench/chan_fanout.pith >/dev/null
 command -v go >/dev/null && go build -o "$GO" bench/chan_fanout.go
 command -v rustc >/dev/null && rustc -O -o "$RUST" bench/chan_fanout.rs
 command -v zig >/dev/null && zig build-exe -O ReleaseFast -femit-bin="$ZIG" bench/chan_fanout.zig

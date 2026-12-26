@@ -311,14 +311,14 @@ pub struct Toolchain {
 pub fn locate_toolchain(pith: &Path) -> Toolchain {
     let pith = fs::canonicalize(pith).expect("pith binary not found");
     let mut repo_root = pith.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-    while !repo_root.join("self-host").join("pith_main").exists() {
+    while !repo_root.join("compiler").join("pith_main").exists() {
         if !repo_root.pop() {
-            eprintln!("could not find self-host/pith_main above {}", pith.display());
+            eprintln!("could not find compiler/pith_main above {}", pith.display());
             std::process::exit(2);
         }
     }
-    let self_host = repo_root.join("self-host").join("pith_main");
-    let ir_driver = repo_root.join("self-host").join("ir_driver");
+    let self_host = repo_root.join("compiler").join("pith_main");
+    let ir_driver = repo_root.join("compiler").join("ir_driver");
     let envs = vec![
         (
             "PITH_SELF_HOST".to_string(),

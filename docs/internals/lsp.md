@@ -4,7 +4,7 @@ This page is for people working on Pith itself. To use the feature, read
 [The language server](../lsp.md).
 
 `pith lsp` runs a language server that speaks the Language Server Protocol
-over stdio. It is written in Pith, lives in `self-host/`, and reuses the
+over stdio. It is written in Pith, lives in `compiler/`, and reuses the
 compiler's own front end, so the diagnostics an editor shows are exactly
 what `pith check` reports.
 
@@ -124,15 +124,15 @@ and its diagnostics republished. See "The closure cache" below.
 
 The modules:
 
-- `self-host/lsp_server.pith`: the loop, routing, and lifecycle
-- `self-host/lsp_state.pith`: open documents, URI mapping, and all
+- `compiler/lsp_server.pith`: the loop, routing, and lifecycle
+- `compiler/lsp_state.pith`: open documents, URI mapping, and all
   position conversion (LSP 0-based UTF-16/UTF-8 characters vs the
   compiler's 1-based byte columns)
-- `self-host/lsp_features.pith`: diagnostics, hover, symbols,
+- `compiler/lsp_features.pith`: diagnostics, hover, symbols,
   workspace symbols, code actions, formatting
-- `self-host/lsp_navigation.pith`: definition, references,
+- `compiler/lsp_navigation.pith`: definition, references,
   completion, rename
-- `self-host/lsp_tokens.pith`: semantic tokens, signature help, and
+- `compiler/lsp_tokens.pith`: semantic tokens, signature help, and
   inlay hints
 
 ### Positions and multi-byte text
@@ -230,7 +230,7 @@ with one quiet run's absolute figures for scale:
 | Entry file                     | Modules | Total  | Lex+parse | Imports | Check |
 |--------------------------------|---------|--------|-----------|---------|-------|
 | tests/lsp/fixtures/clean.pith  |       1 |   1 ms |      0 ms |    0 ms |  1 ms |
-| self-host/lsp_state.pith       |      23 | 360 ms |      3 ms |  224 ms | 129 ms|
+| compiler/lsp_state.pith        |      23 | 360 ms |      3 ms |  224 ms | 129 ms|
 | self-host/ir_emitter_core.pith *(pre-#1525 10k-line file)* |      50 |1300 ms |    137 ms |  299 ms | 864 ms|
 
 What the split says:
@@ -287,8 +287,8 @@ time:
 
 | Closure                  | Edit         | Before  | After   |
 |--------------------------|--------------|---------|---------|
-| self-host/lsp_state.pith | Syntax error |  409 ms |   18 ms |
-| self-host/lsp_state.pith | Valid edit   | 1746 ms | 1711 ms |
+| compiler/lsp_state.pith | Syntax error |  409 ms |   18 ms |
+| compiler/lsp_state.pith | Valid edit   | 1746 ms | 1711 ms |
 
 `ir_emitter_core.pith` is not in the table because it leaves the lane
 after its first parse, so neither kind of edit there changes. That is
@@ -319,7 +319,7 @@ publish, without the closure cache below:
 
 | Closure                       | Modules | 1 / 10 / 50 analyses |
 |-------------------------------|---------|----------------------|
-| self-host/pith_main.pith      |      53 |  61 / 73 / 74 MB     |
+| compiler/pith_main.pith       |      53 |  61 / 73 / 74 MB     |
 | examples/web_login.pith       |      54 |  77 / 86 / 87 MB     |
 
 Growth past the tenth analysis is under 30 KB an analysis on both. That
@@ -372,7 +372,7 @@ without the cache:
 
 | Closure                  | Before   | After  | Of which snapshot | Check |
 |--------------------------|----------|--------|-------------------|-------|
-| self-host/pith_main.pith | 1525 ms  |  65 ms |             25 ms | 13 ms |
+| compiler/pith_main.pith | 1525 ms  |  65 ms |             25 ms | 13 ms |
 | examples/web_login.pith  | 1113 ms  |  51 ms |             34 ms |  3 ms |
 
 The residual is the copy. The 54-module closure's checker state

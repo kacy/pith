@@ -188,7 +188,7 @@ are in the pull request that added it.
 
 (a). It is the cheapest per request, it needs no change to the scheduler or to
 any block site, and nothing it gives up is kept by (b). The code is
-`cranelift/runtime/src/failure.rs`; the catch routine is about twenty
+`runtime/src/failure.rs`; the catch routine is about twenty
 instructions each for x86_64 and aarch64. On any other target the builtin is a
 plain call and every runtime error still exits.
 

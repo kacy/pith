@@ -17,7 +17,7 @@ case "$jobs" in
   ''|*[!0-9]*|0) jobs=4 ;;
 esac
 
-if [ ! -x self-host/ir_driver ]; then
+if [ ! -x compiler/ir_driver ]; then
   make --no-print-directory self-host-ir-driver
 fi
 
@@ -26,7 +26,7 @@ trap 'rm -rf "$tmpdir"' EXIT
 
 if [ "$mode" = "count-marks" ]; then
   echo "--- count marks (${jobs} workers) ---"
-  PITH_CHECK_COUNTS=1 ./self-host/ir_driver --combined tests/count_marks/marks.pith \
+  PITH_CHECK_COUNTS=1 ./compiler/ir_driver --combined tests/count_marks/marks.pith \
     | awk '$1=="func"{f=$0; next} $1=="mark"{if(f!=""){print f; f=""} print}' > "$tmpdir/marks.out"
   diff -u tests/count_marks/marks.expected "$tmpdir/marks.out" || {
     echo "marks differ from tests/count_marks/marks.expected"
@@ -54,14 +54,14 @@ run_one() {
   mkdir -p "$work"
 
   if [ "$mode" = "validate" ]; then
-    if ./self-host/ir_driver --combined --validate "$f" > /dev/null 2> "$work/validate.err"; then
+    if ./compiler/ir_driver --combined --validate "$f" > /dev/null 2> "$work/validate.err"; then
       :
     else
       printf 'VALIDATE FAIL %s: %s\n' "$f" "$(head -1 "$work/validate.err" | cut -c1-160)" > "$status_dir/$idx.fail"
     fi
   else
-    ./self-host/ir_driver --combined "$f" > "$work/plain.ir" 2>&1 || true
-    PITH_CHECK_COUNTS=1 ./self-host/ir_driver --combined "$f" > "$work/withmarks.ir" 2>&1 || true
+    ./compiler/ir_driver --combined "$f" > "$work/plain.ir" 2>&1 || true
+    PITH_CHECK_COUNTS=1 ./compiler/ir_driver --combined "$f" > "$work/withmarks.ir" 2>&1 || true
     grep -v '^mark ' "$work/withmarks.ir" > "$work/marked.ir" || true
     if ! cmp -s "$work/plain.ir" "$work/marked.ir"; then
       printf 'MARKS CHANGE THE IR: %s\n' "$f" > "$status_dir/$idx.diff"

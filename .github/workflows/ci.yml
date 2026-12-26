@@ -80,7 +80,7 @@ jobs:
       - name: cli regressions
         run: make cli-regressions-only
 
-      - name: colocated self-host unit tests
+      - name: colocated compiler unit tests
         run: make test-self-host-only
 
       - name: run examples (self-hosted)
@@ -170,9 +170,9 @@ jobs:
           # delete the case it exists to cover. a marker comment is no
           # good either — the file's leading `##` block IS the module doc
           # the golden captures.
-          for f in $(find examples self-host std tools -name '*.pith' \
+          for f in $(find examples compiler std tools -name '*.pith' \
                           -not -path 'tools/docsite/sample/*' | sort); do
-            ./self-host/pith_main lint "$f"
+            ./compiler/pith_main lint "$f"
             if [ $? -ne 0 ]; then
               echo "FAIL lint $f"
               exit 1
@@ -182,7 +182,7 @@ jobs:
       - name: check examples (self-hosted)
         run: |
           for f in $(find examples -name '*.pith' | sort); do
-            result=$(./self-host/pith_main check "$f" 2>&1)
+            result=$(./compiler/pith_main check "$f" 2>&1)
             if [ "$result" != "ok" ]; then
               echo "FAIL $f (self-hosted check)"
               echo "$result"
@@ -197,10 +197,10 @@ jobs:
           # reaches without globstar, so the file list comes from find. the
           # two lsp fixtures are misformatted on purpose: the lsp tests format
           # them.
-          for f in $(find self-host std tools tooling bench examples tests -name '*.pith' \
+          for f in $(find compiler std tools tooling bench examples tests -name '*.pith' \
               -not -path tests/lsp/fixtures/misformat.pith \
               -not -path tests/lsp/fixtures/multibyte_misformat.pith | sort); do
-            ./self-host/pith_main fmt --check "$f"
+            ./compiler/pith_main fmt --check "$f"
             if [ $? -ne 0 ]; then
               echo "FAIL $f not formatted"
               exit 1
@@ -212,12 +212,12 @@ jobs:
           # std/ nests to std/net/http2, deeper than a `std/**/*.pith` glob
           # reaches without globstar, so the file list comes from find.
           #
-          # self-host/ joined this gate once its pub items were documented.
+          # compiler/ joined this gate once its pub items were documented.
           # note the gate and lint's E304 cover DIFFERENT things and neither
           # subsumes the other: this walks top-level items including structs,
           # E304 also walks impl methods. a file can pass here and still warn.
-          for f in $(find self-host std -name '*.pith' | sort); do
-            ./self-host/pith_main doc --check "$f"
+          for f in $(find compiler std -name '*.pith' | sort); do
+            ./compiler/pith_main doc --check "$f"
             if [ $? -ne 0 ]; then
               echo "FAIL $f missing doc comments"
               exit 1

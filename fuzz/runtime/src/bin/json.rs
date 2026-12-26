@@ -1,12 +1,12 @@
 //! The typed json fillers in json.rs, driven the way the decode lowering
-//! (self-host/ir_decode_emit.pith) drives them. The front of the input
+//! (compiler/ir_decode_emit.pith) drives them. The front of the input
 //! describes a family of struct types, from which the harness writes the
 //! spec the emitter would intern, allocates the struct tree the lowering
 //! would allocate (destructors attached), builds the destructor table for
 //! a spec with collections, and picks the entry point the lowering picks:
 //! the nested filler without a list or map, the collection one when a list
 //! or map appears anywhere. A struct of scalars alone is decoded by code
-//! the compiler generates (self-host/ir_json_fill_emit.pith), not by a
+//! the compiler generates (compiler/ir_json_fill_emit.pith), not by a
 //! filler, so that shape goes through the nested filler here, which takes
 //! a flat spec too. The rest of the input is the document. A filled tree
 //! is walked, then released, so a slot holding a freed or foreign value

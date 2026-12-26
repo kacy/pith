@@ -11,7 +11,7 @@ check knows, and how to read what it reports.
 
 ## The two passes
 
-Pass 2 of the checker (`c_check_all` in `self-host/checker.pith`) walks every
+Pass 2 of the checker (`c_check_all` in `compiler/checker.pith`) walks every
 concrete body with every top-level name in scope. It skips a generic body: with
 `T` unresolved there is nothing to check a `T`-typed expression against, and
 an error reported there would name a type the program may never use.
@@ -81,7 +81,7 @@ The default is `on`: a fault inside a generic body is an error. The pass ran
 silently for a while so the corpus could be surveyed for faults inside bodies
 that nothing had ever checked; the survey's findings were settled and it reads
 zero, so the reports are on. `tooling/generic_body_dryrun.sh` still runs the
-checker in `count` mode over `tests/cases`, `examples`, `std` and `self-host`
+checker in `count` mode over `tests/cases`, `examples`, `std` and `compiler`
 and tallies what it finds by code and by file, which is how a large body of
 new code is surveyed before its faults become errors. `silent` keeps the walk
 (the emitter still needs it) and drops the reports for one run.

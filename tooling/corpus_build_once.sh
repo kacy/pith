@@ -20,7 +20,7 @@ case "$jobs" in
   ''|*[!0-9]*|0) jobs=4 ;;
 esac
 
-# Warm/bootstrap `self-host/ir_driver` once before parallel compilation starts.
+# Warm/bootstrap `compiler/ir_driver` once before parallel compilation starts.
 ./target/release/pith run examples/hello.pith >/dev/null
 
 status_dir="$(mktemp -d "${TMPDIR:-/tmp}/pith-corpus-build-XXXXXX")"

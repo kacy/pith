@@ -14,13 +14,13 @@ The smallest useful validation loop is:
 
 ```
 cargo test -p pith-cli
-./self-host/pith_main check <file>
+./compiler/pith_main check <file>
 make run-examples-self
 make run-regressions-self
 make bootstrap
 ```
 
-If `./self-host/pith_main` does not exist yet, build it first:
+If `./compiler/pith_main` does not exist yet, build it first:
 
 ```
 make self-host
@@ -32,7 +32,7 @@ The recommended smoke loop for this repo is:
 cargo build --release
 ./target/release/pith run examples/hello.pith
 make self-host
-./self-host/pith_main check examples/hello.pith
+./compiler/pith_main check examples/hello.pith
 make run-examples-self
 make run-regressions-self
 make bootstrap
@@ -92,10 +92,11 @@ string as the language, so the block is still highlighted as Pith.
 
 ## Where to work
 
-- Native backend CLI: `cranelift/cli/src/` (`main.rs`, `args.rs`, `commands.rs`, `driver.rs`, `pipeline.rs`, `toolchain.rs`, `temp_run.rs`)
-- IR lowering and native code generation: `cranelift/codegen/src/`
-- Self-hosted implementation: `self-host/`
-- Runtime support: `cranelift/runtime/src/`
+- Native backend CLI: `cli/src/` (`main.rs`, `args.rs`, `commands.rs`, `driver.rs`, `pipeline.rs`, `toolchain.rs`, `temp_run.rs`)
+- Self-hosted implementation: `compiler/`
+- IR parsing, IR passes, the count checker, linking and build options: `backend/shared/src/`
+- Cranelift lowering and native code generation: `backend/cranelift/src/`
+- Runtime support: `runtime/src/`, with its ABI tables in `runtime/abi/`
 - Native TLS and higher-level protocol work: `std/net/tls.pith`, `std/net/tls13.pith`, `std/net/tls12.pith`, `std/net/http.pith`, `std/net/http2/*.pith`, `std/net/grpc.pith`, `std/net/websocket.pith`
 - Language and diagnostic docs: `docs/`
 
@@ -106,7 +107,7 @@ cargo test --workspace --locked
 cargo build --release
 ./target/release/pith run examples/hello.pith
 make self-host
-./self-host/pith_main run examples/hello.pith
+./compiler/pith_main run examples/hello.pith
 make run-examples-self
 make run-regressions-self
 make bootstrap
@@ -114,10 +115,10 @@ make bootstrap
 
 ## The tracked bootstrap seed
 
-`self-host/bootstrap/ir_driver.ir` is a generated file, never written by hand.
+`compiler/bootstrap/ir_driver.ir` is a generated file, never written by hand.
 It exists so a machine with no `ir_driver` binary can build one, which is the
 only way a fresh clone gets off the ground. `pith` also rebuilds
-`self-host/ir_driver` from it when the seed is newer than the binary, as it is
+`compiler/ir_driver` from it when the seed is newer than the binary, as it is
 after a pull or checkout that moved the compiler, because the old binary still
 emits the old IR. Apart from that, nothing in a working tree reads the seed, so
 it goes stale quietly.
@@ -133,8 +134,8 @@ make smoke-bootstrap-seed       # can a fresh clone bootstrap from it?
 ```
 
 When adding a new runtime function that `std/` calls, bootstrap in two steps:
-add the runtime implementation, `cranelift/runtime-abi/{runtime_functions,runtime_ownership}.txt`
-rows, and `self-host/` builtin/lowering declarations first, run
+add the runtime implementation, `runtime/abi/{runtime_functions,runtime_ownership}.txt`
+rows, and `compiler/` builtin/lowering declarations first, run
 `cargo build --release` and `make self-host-ir-driver`, then add the callers in
 `std/*.pith`, and finally run `make self-host-ir-driver refresh-bootstrap-seed
 check-bootstrap-seed smoke-bootstrap-seed`.
@@ -160,5 +161,5 @@ and regenerating buries someone else's problem in your diff. Rebase first.
 For TLS-facing changes, add a live sanity check after the normal loop:
 
 ```
-./self-host/pith_main run tests/live/test_tls_echo_live.pith
+./compiler/pith_main run tests/live/test_tls_echo_live.pith
 ```

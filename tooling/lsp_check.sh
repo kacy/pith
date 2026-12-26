@@ -20,7 +20,7 @@ export LC_ALL=C
 
 root="$PWD"
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
-server="./self-host/pith_main"
+server="./compiler/pith_main"
 update="${LSP_CHECK_UPDATE:-0}"
 fail=0
 

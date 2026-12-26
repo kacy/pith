@@ -40,22 +40,22 @@ cargo build --release --locked
 make self-host-ir-driver self-host
 
 cli_version=$(./target/release/pith version)
-self_host_version=$(./self-host/pith_main version)
+self_host_version=$(./compiler/pith_main version)
 if [ "$cli_version" != "pith $version" ]; then
     echo "error: target/release/pith version ($cli_version) != pith $version" >&2
     exit 1
 fi
 if [ "$self_host_version" != "pith $version (self-hosted)" ]; then
-    echo "error: self-host/pith_main version ($self_host_version) != pith $version (self-hosted)" >&2
+    echo "error: compiler/pith_main version ($self_host_version) != pith $version (self-hosted)" >&2
     exit 1
 fi
 
 rm -rf "$stage" "dist/$asset.tar.gz" "dist/$asset.tar.gz.sha256"
 mkdir -p "$stage/bin" "$stage/lib"
 cp target/release/pith "$stage/bin/"
-cp target/release/libpith_runtime.a self-host/pith_main self-host/ir_driver "$stage/lib/"
-if [ -f self-host/ir_driver.abi ]; then
-    cp self-host/ir_driver.abi "$stage/lib/"
+cp target/release/libpith_runtime.a compiler/pith_main compiler/ir_driver "$stage/lib/"
+if [ -f compiler/ir_driver.abi ]; then
+    cp compiler/ir_driver.abi "$stage/lib/"
 fi
 cp -R std "$stage/std"
 mkdir -p "$stage/docs"

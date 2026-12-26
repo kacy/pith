@@ -10,9 +10,9 @@
 set -u
 export LC_ALL=C
 
-checker="./self-host/pith_main"
+checker="./compiler/pith_main"
 pith="./target/release/pith"
-for tool in "$checker" "$pith" ./self-host/ir_driver; do
+for tool in "$checker" "$pith" ./compiler/ir_driver; do
     if [ ! -x "$tool" ]; then
         echo "error: $tool not built; run make build self-host self-host-ir-driver first" >&2
         exit 1

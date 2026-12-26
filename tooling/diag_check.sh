@@ -20,8 +20,8 @@
 set -u
 export LC_ALL=C
 
-checker="./self-host/pith_main"
-ir_driver="./self-host/ir_driver"
+checker="./compiler/pith_main"
+ir_driver="./compiler/ir_driver"
 update="${DIAG_CHECK_UPDATE:-0}"
 fail=0
 

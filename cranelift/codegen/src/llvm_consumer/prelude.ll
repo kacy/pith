@@ -233,6 +233,29 @@ define internal i1 @pith.list_plain(ptr %b) alwaysinline nounwind {
   ret i1 %prim
 }
 
+; a power of two no smaller than any |d[i]| for i in from..to, which must not be
+; empty. `x ^ (x + x)` has a bit set at the highest place where x's bits stop
+; repeating the sign, and it needs only instructions every x86-64 cpu has.
+define internal i64 @pith.largest(ptr %d, i64 %from, i64 %to) nounwind memory(argmem: read) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ %from, %entry ], [ %i1, %loop ]
+  %m = phi i64 [ 1, %entry ], [ %m1, %loop ]
+  %e = getelementptr i64, ptr %d, i64 %i
+  %x = load i64, ptr %e, align 8, !tbaa !2
+  %x2 = add i64 %x, %x
+  %y = xor i64 %x, %x2
+  %m1 = or i64 %m, %y
+  %i1 = add nsw i64 %i, 1
+  %more = icmp slt i64 %i1, %to
+  br i1 %more, label %loop, label %done
+done:
+  %z = call i64 @llvm.ctlz.i64(i64 %m1, i1 true)
+  %r = lshr i64 -9223372036854775808, %z
+  ret i64 %r
+}
+
 ; whether `xs[i] = v` can store in place: plain words, in bounds.
 define internal i1 @pith.list_settable(ptr %b, i64 %i) alwaysinline nounwind {
   %prim = call i1 @pith.list_plain(ptr %b)

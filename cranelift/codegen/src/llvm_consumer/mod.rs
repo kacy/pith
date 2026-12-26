@@ -489,7 +489,9 @@ fn is_leaf(f: &IrFunction<'_>, ctx: &Ctx<'_>) -> bool {
             Some("label") => seen.insert(t[1]),
             Some("jmp") => !seen.contains(t[1]),
             Some("brif") => !seen.contains(t[2]) && !seen.contains(t[3]),
-            Some("call") => ctx.steady_call(t[2]),
+            // a store that releases the old element could free what the caller's
+            // loop borrows
+            Some("call") => ctx.steady_call(t[2]) && (!LIST_STORES.contains(&t[2]) || t[2].contains("scalar")),
             Some("rcall" | "calli" | "callc" | "concat" | "concatn" | "appendn" | "salloc" | "closure_ref") => false,
             _ => true,
         }
@@ -530,10 +532,14 @@ struct Func<'a> {
     copy: Option<Copied<'a>>,
     /// the line being lowered
     line: usize,
+    /// what the current batch's scans found, by list variable and offset
+    scanned: HashMap<(String, i64), String>,
 }
 
 /// Passes between two polls in a loop that calls nothing.
 const BATCH: usize = 512;
+/// Fewest passes in a batch worth reading the elements for first.
+const SCAN_PASSES: usize = 32;
 /// Longest such loop, in IR lines.
 const MAX_BATCHED_LINES: usize = 256;
 
@@ -558,13 +564,33 @@ enum Size {
     Now(String),
     /// the larger of the counter now and the batch's stop
     Counter,
+    /// the largest element this batch reads at counter + offset in a list
+    /// variable, found by reading them all first
+    Scan(String, i64),
     Add(Box<Size>, Box<Size>),
     Mul(Box<Size>, Box<Size>),
     Max(Box<Size>, Box<Size>),
 }
 
+impl Size {
+    /// The scans this recipe reads.
+    fn scans<'s>(&'s self, found: &mut std::collections::BTreeSet<(&'s str, i64)>) {
+        match self {
+            Size::Scan(var, offset) => drop(found.insert((var, *offset))),
+            Size::Add(a, b) | Size::Mul(a, b) | Size::Max(a, b) => {
+                a.scans(found);
+                b.scans(found);
+            }
+            Size::Const(_) | Size::Now(_) | Size::Counter => {}
+        }
+    }
+}
+
 /// What a counted loop's unchecked copy may leave out.
 struct Copied<'a> {
+    /// what its labels start with: "F" when some operations keep their checks,
+    /// "V" when a scan of the elements showed that none needs one
+    kind: &'static str,
     labels: HashSet<&'a str>,
     /// checked operations that fit, by result register
     fits: HashSet<&'a str>,
@@ -592,6 +618,8 @@ struct Sizes<'t, 'a> {
     /// this function's variables. another task may write a global mid-batch.
     vars: &'t HashSet<String>,
     busy: Vec<&'a str>,
+    /// element reads whose size a scan can find: the list variable and offset
+    scans: HashMap<&'a str, (&'a str, i64)>,
 }
 
 impl<'t, 'a> Sizes<'t, 'a> {
@@ -602,7 +630,7 @@ impl<'t, 'a> Sizes<'t, 'a> {
                 defs.entry(t[1]).and_modify(|d| *d = None).or_insert(Some(t));
             }
         }
-        Sizes { region, iv, defs, vars, busy: Vec::new() }
+        Sizes { region, iv, defs, vars, busy: Vec::new(), scans: HashMap::new() }
     }
 
     fn join(a: Size, b: Size, how: fn(Box<Size>, Box<Size>) -> Size) -> Size {
@@ -632,6 +660,10 @@ impl<'t, 'a> Sizes<'t, 'a> {
                 Some(Size::Const(mask))
             }
             "eq" | "neq" | "lt" | "gt" | "lte" | "gte" | "ult" | "ugt" | "ulte" | "ugte" => Some(Size::Const(1)),
+            "call" if self.scans.contains_key(r) => {
+                let (var, offset) = self.scans[r];
+                Some(Size::Scan(var.to_string(), offset))
+            }
             "call" => match t[2] {
                 "bytes_get" | "bytes_get_strict" | "byte_at" | "pith_cstring_byte_at" | "pith_cstring_byte_at_strict" => {
                     Some(Size::Const(256))
@@ -676,8 +708,8 @@ impl<'t, 'a> Sizes<'t, 'a> {
         let mut found = Vec::new();
         for (line, t) in self.region.iter().enumerate().filter(|(_, t)| t.first() == Some(&"call")) {
             let (bytes, store) = match t[2] {
-                "pith_list_get_value_strict" => (false, false),
-                "bytes_get_strict" => (true, false),
+                "pith_list_get_value_strict" | "pith_list_get_value" | "pith_list_get_value_unchecked" => (false, false),
+                "bytes_get_strict" | "bytes_get" => (true, false),
                 name if LIST_STORES.contains(&name) => (false, true),
                 _ => continue,
             };
@@ -696,6 +728,45 @@ impl<'t, 'a> Sizes<'t, 'a> {
                 && !found.iter().any(|a| a.line == line)
         });
         if releases { Vec::new() } else { found }
+    }
+
+    /// The checked operations with a bound, and the bounds.
+    fn covered(&mut self) -> (HashSet<&'a str>, Vec<Size>) {
+        let region = self.region;
+        let checked = region.iter().filter(|t| matches!(t.first(), Some(&("addc" | "subc" | "mulc"))));
+        checked.filter_map(|t| Some((t[1], self.reg(t[1])?))).unzip()
+    }
+
+    /// Whether reading a batch's integers first could leave the loop with no
+    /// check at all, so that it can run as vector code. If so, `scans` is
+    /// filled in and the result names the lists scanned and the lists stored to,
+    /// which must differ. A list both read and stored to keeps its scanned
+    /// values only when each pass reads an element before it stores the same one.
+    fn scan(&mut self, accesses: &[Access<'a>]) -> Option<Vec<(&'a str, &'a str)>> {
+        let covers = |line: usize| accesses.iter().any(|a| a.line == line);
+        let simple = self.region.iter().enumerate().all(|(line, t)| match t.first().copied() {
+            Some("call") => covers(line) || matches!(t[2], "min" | "max"),
+            Some("sstore" | "div" | "mod") => false,
+            _ => true,
+        });
+        let region = self.region;
+        let ints: Vec<&Access<'a>> =
+            accesses.iter().filter(|a| !a.bytes && !a.store && region[a.line][3] != "float").collect();
+        let stores = || accesses.iter().filter(|a| a.store);
+        let kept = |a: &Access<'a>| stores().filter(|s| s.var == a.var).all(|s| s.offset == a.offset && s.line > a.line);
+        if !simple || ints.is_empty() || !ints.iter().all(|a| kept(a)) {
+            return None;
+        }
+        let checks = region.iter().filter(|t| matches!(t.first(), Some(&("addc" | "subc" | "mulc")))).count();
+        if self.covered().0.len() == checks {
+            return None;
+        }
+        self.scans = ints.iter().map(|a| (region[a.line][1], (a.var, a.offset))).collect();
+        if self.covered().0.len() != checks {
+            self.scans.clear();
+            return None;
+        }
+        Some(ints.iter().flat_map(|a| stores().filter(|s| s.var != a.var).map(|s| (a.var, s.var))).collect())
     }
 
     fn var(&mut self, v: &'a str) -> Option<Size> {
@@ -833,6 +904,7 @@ impl<'a> Func<'a> {
             counted: HashMap::new(),
             copy: None,
             line: 0,
+            scanned: HashMap::new(),
         }
     }
 
@@ -961,7 +1033,7 @@ impl<'a> Func<'a> {
     /// The block a jump to `label` goes to.
     fn block(&self, label: &str) -> String {
         let first = match &self.copy {
-            Some(c) if c.labels.contains(label) => "F",
+            Some(c) if c.labels.contains(label) => c.kind,
             _ if self.counted.contains_key(label) => "O",
             _ => "L",
         };
@@ -993,20 +1065,14 @@ impl<'a> Func<'a> {
         let region = &toks[range.clone()];
         let vars = self.vars.clone();
         let mut sizes = Sizes::new(region, iv, &vars);
-        let mut covered: HashSet<&'a str> = HashSet::new();
-        let mut tests: Vec<Size> = Vec::new();
-        for t in region.iter().filter(|t| matches!(t.first(), Some(&("addc" | "subc" | "mulc")))) {
-            if let Some(size) = sizes.reg(t[1]) {
-                covered.insert(t[1]);
-                tests.push(size);
-            }
-        }
+        let (covered, tests) = sizes.covered();
+        let accesses = sizes.accesses();
+        let apart = sizes.scan(&accesses);
         let escapes = || {
             let made: HashSet<&str> = sizes.defs.keys().copied().collect();
             let outside = toks[..range.start].iter().chain(&toks[range.end..]);
             outside.filter(|t| !t.is_empty()).any(|t| uses(t).iter().any(|r| made.contains(r)))
         };
-        let accesses = sizes.accesses();
         if covered.is_empty() && accesses.is_empty() || escapes() {
             self.stmt(&format!("br i1 {go}, label %\"L.{header}\", label %\"L.{exit}\""));
             return Ok(());
@@ -1020,11 +1086,11 @@ impl<'a> Func<'a> {
         }
         let mut fits = self.ins(&format!("icmp sge i64 {worst}, 0"));
         let mut inside: HashMap<usize, String> = HashMap::new();
+        let mut data: BTreeMap<(&str, bool), String> = BTreeMap::new();
         if !accesses.is_empty() {
             // every access is in bounds when the first pass is and the last is.
             // the shortest list is found once, outside any loop around this one.
             let mut end = i64::MAX.to_string();
-            let mut data: BTreeMap<(&str, bool), String> = BTreeMap::new();
             for var in accesses.iter().map(|a| (a.var, a.bytes)).collect::<std::collections::BTreeSet<_>>() {
                 let mine = || accesses.iter().filter(|a| (a.var, a.bytes) == var);
                 let handle = self.ins(&format!("load i64, ptr %\"x.{}\", align 8", var.0));
@@ -1056,14 +1122,56 @@ impl<'a> Func<'a> {
             fits = self.ins(&format!("and i1 {fits}, {both}"));
             inside = accesses.iter().map(|a| (range.start + a.line, data[&(a.var, a.bytes)].clone())).collect();
         }
-        self.stmt(&format!("br i1 {fits}, label %\"F.{header}\", label %\"L.{header}\", !prof !9"));
+        let first = if apart.is_some() { "S" } else { "F" };
+        self.stmt(&format!("br i1 {fits}, label %\"{first}.{header}\", label %\"L.{header}\", !prof !9"));
 
-        let labels = region.iter().filter(|t| t.first() == Some(&"label")).map(|t| t[1]).collect();
-        let saved = (self.regs.clone(), self.literals.clone(), self.floats.clone());
-        self.copy = Some(Copied { labels, fits: covered, inside });
-        self.lines(toks, body, range)?;
-        self.copy = None;
-        (self.regs, self.literals, self.floats) = saved;
+        let labels: HashSet<&'a str> = region.iter().filter(|t| t.first() == Some(&"label")).map(|t| t[1]).collect();
+        let mut copies = vec![Copied { kind: "F", labels: labels.clone(), fits: covered, inside: inside.clone() }];
+        if let Some(apart) = apart {
+            // scan only a batch long enough to repay it, and give up on this
+            // loop once a scan finds a value too large
+            let _ = writeln!(self.allocas, "  %\"b.{header}\" = alloca i1, align 1");
+            let _ = writeln!(self.allocas, "  store i1 true, ptr %\"b.{header}\", align 1");
+            let _ = writeln!(self.out, "\"S.{header}\":");
+            let try_it = self.ins(&format!("load i1, ptr %\"b.{header}\", align 1"));
+            let passes = self.ins(&format!("sub i64 {stop}, {i}"));
+            let long = self.ins(&format!("icmp sge i64 {passes}, {SCAN_PASSES}"));
+            let mut go = self.ins(&format!("and i1 {try_it}, {long}"));
+            for (read, stored) in apart {
+                let (a, b) = (&data[&(read, false)], &data[&(stored, false)]);
+                let differ = self.ins(&format!("icmp ne ptr {a}, {b}"));
+                go = self.ins(&format!("and i1 {go}, {differ}"));
+            }
+            self.stmt(&format!("br i1 {go}, label %\"R.{header}\", label %\"F.{header}\""));
+            let _ = writeln!(self.out, "\"R.{header}\":");
+            let (covered, tests) = sizes.covered();
+            let mut found: HashMap<(String, i64), String> = HashMap::new();
+            let mut needed = std::collections::BTreeSet::new();
+            tests.iter().for_each(|t| t.scans(&mut needed));
+            for (var, offset) in needed {
+                let at = self.ins(&format!("getelementptr i64, ptr {}, i64 {offset}", data[&(var, false)]));
+                let v = self.ins(&format!("call i64 @pith.largest(ptr {at}, i64 {i}, i64 {stop})"));
+                found.insert((var.to_string(), offset), v);
+            }
+            self.scanned = found;
+            let mut worst = "0".to_string();
+            for test in &tests {
+                let v = self.size(test, &i, &stop);
+                worst = self.ins(&format!("call i64 @llvm.umax.i64(i64 {worst}, i64 {v})"));
+            }
+            let small = self.ins(&format!("icmp sge i64 {worst}, 0"));
+            self.stmt(&format!("store i1 {small}, ptr %\"b.{header}\", align 1"));
+            self.stmt(&format!("br i1 {small}, label %\"V.{header}\", label %\"F.{header}\", !prof !9"));
+            copies.push(Copied { kind: "V", labels, fits: covered, inside });
+        }
+        for copy in copies {
+            let saved = (self.regs.clone(), self.literals.clone(), self.floats.clone());
+            self.copy = Some(copy);
+            self.terminated = true;
+            self.lines(toks, body, range.clone())?;
+            self.copy = None;
+            (self.regs, self.literals, self.floats) = saved;
+        }
         self.terminated = true;
         Ok(())
     }
@@ -1077,6 +1185,7 @@ impl<'a> Func<'a> {
                 let v = self.ins(&format!("load i64, ptr %\"x.{v}\", align 8"));
                 abs(self, &v)
             }
+            Size::Scan(var, offset) => self.scanned[&(var.clone(), *offset)].clone(),
             Size::Counter => {
                 let (a, b) = (abs(self, counter), abs(self, stop));
                 self.ins(&format!("call i64 @llvm.umax.i64(i64 {a}, i64 {b})"))
@@ -1124,8 +1233,11 @@ impl<'a> Func<'a> {
     fn checked(&mut self, t: &[&str], intrinsic: &str) -> Result<(), CompileError> {
         let (a, b) = (self.reg(t[2])?, self.reg(t[3])?);
         // the batch's size test showed that this one fits
-        if self.copy.as_ref().is_some_and(|c| c.fits.contains(t[1])) {
-            let v = self.ins(&format!("{} nsw i64 {a}, {b}", &intrinsic[1..]));
+        if let Some(c) = self.copy.as_ref().filter(|c| c.fits.contains(t[1])) {
+            // a scan reads the elements a moment before the loop does, so its
+            // promise is not one to build undefined behaviour on
+            let nsw = if c.kind == "V" { "" } else { " nsw" };
+            let v = self.ins(&format!("{}{nsw} i64 {a}, {b}", &intrinsic[1..]));
             return self.set(t[1], v);
         }
         // for measuring what the checks cost; never for real builds
@@ -1354,7 +1466,7 @@ impl<'a> Func<'a> {
                 let i = self.ins(&format!("load i64, ptr %\"x.{}\", align 8", self.counted[t[1]].iv));
                 let n = self.ins(&format!("load i64, ptr %\"n.{}\", align 8", t[1]));
                 let c = self.ins(&format!("icmp slt i64 {i}, {n}"));
-                let first = if self.copy.is_some() { "F" } else { "L" };
+                let first = self.copy.as_ref().map_or("L", |c| c.kind);
                 self.stmt(&format!("br i1 {c}, label %\"{first}.{0}\", label %\"O.{0}\", !prof !24", t[1]));
                 self.terminated = true;
                 Ok(())
@@ -1367,7 +1479,7 @@ impl<'a> Func<'a> {
                 Ok(())
             }
             "label" => {
-                let first = if self.copy.is_some() { "F" } else { "L" };
+                let first = self.copy.as_ref().map_or("L", |c| c.kind);
                 if !self.terminated {
                     self.stmt(&format!("br label %\"{first}.{}\"", t[1]));
                 }
@@ -1576,7 +1688,7 @@ impl<'a> Func<'a> {
     /// The inline form of a runtime call, when it has one.
     fn fast(&mut self, t: &[&str], name: &str, args: &[String]) -> Result<Option<String>, CompileError> {
         if let Some(data) = self.copy.as_ref().and_then(|c| c.inside.get(&self.line)).cloned() {
-            if name == "bytes_get_strict" {
+            if name.starts_with("bytes_get") {
                 let e = self.ins(&format!("getelementptr inbounds i8, ptr {data}, i64 {}", args[1]));
                 let v = self.ins(&format!("load i8, ptr {e}, align 1, !tbaa !2"));
                 return Ok(Some(self.ins(&format!("zext i8 {v} to i64"))));

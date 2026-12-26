@@ -204,7 +204,10 @@ fn wide_vectors() -> bool {
 /// Lower IR text to LLVM modules: `shards` of them, or as many as the size asks
 /// for when that is 0.
 pub fn emit(ir_text: &str, shards: usize) -> Result<LlvmModule, CompileError> {
-    let options = CompileOptions::from_env()?;
+    emit_with(ir_text, shards, CompileOptions::from_env()?)
+}
+
+fn emit_with(ir_text: &str, shards: usize, options: CompileOptions) -> Result<LlvmModule, CompileError> {
     let address = matches!(options.sanitize_hooks, Some((load, _)) if load.starts_with("__asan"));
     if options.sanitize_hooks.is_some() && !address || options.count_check.is_enabled() {
         return err("PITH_SANITIZE=thread and PITH_CHECK_COUNTS need the cranelift backend".into());
@@ -2462,3 +2465,6 @@ fn literal_addr(symbol: &str) -> String {
 fn words(args: &[String]) -> String {
     args.iter().map(|a| format!("i64 {a}")).collect::<Vec<_>>().join(", ")
 }
+
+#[cfg(test)]
+mod tests;

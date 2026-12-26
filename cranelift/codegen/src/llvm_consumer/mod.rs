@@ -55,10 +55,12 @@ pub struct Shard {
 
 /// IR lines one shard aims for, when the caller names no shard count.
 const SHARD_LINES: usize = 6000;
-/// A function longer than this gets a shard of its own and the cheap passes.
-/// Bodies this long are straight-line setup and cleanup, and the full pipeline
-/// takes seconds on one.
-const HUGE_LINES: usize = 3000;
+/// A function longer than this gets a shard of its own and the cheap passes,
+/// because the full pipeline takes seconds on one. The cheap code can run three
+/// times slower, so the limit sits above a decoder for a wide struct (about
+/// 3,600 lines) and below the TLS handshakes (6,600 and up), which run once per
+/// connection.
+const HUGE_LINES: usize = 5000;
 /// A function this short is copied into each shard that calls it, so it can
 /// still be inlined there.
 const COPIED_LINES: usize = 40;

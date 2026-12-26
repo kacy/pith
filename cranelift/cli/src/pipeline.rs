@@ -166,7 +166,7 @@ pub(crate) fn write_and_link(bytes: &[u8], obj_path: &str, exe_path: &str) -> Re
 /// clang on each, and hand back one relocatable object.
 fn llvm_object(ir_text: &str) -> Result<(Vec<u8>, usize), String> {
     let set = |name: &str, default: &str| env::var(name).unwrap_or_else(|_| default.into());
-    let shards = set("PITH_LLVM_SHARDS", "1").parse::<usize>().unwrap_or(1).max(1);
+    let shards = set("PITH_LLVM_SHARDS", "0").parse::<usize>().unwrap_or(0);
     let preempt = set("PITH_GREEN_PREEMPT", "1") != "0";
     let began = std::time::Instant::now();
     let module = pith_codegen::llvm_consumer::emit(ir_text, preempt, shards).map_err(|e| e.to_string())?;
@@ -176,20 +176,32 @@ fn llvm_object(ir_text: &str) -> Result<(Vec<u8>, usize), String> {
     let level = set("PITH_LLVM_OPT", "-O2");
     let extra = set("PITH_LLVM_FLAGS", "");
     let objects: Vec<_> = std::thread::scope(|scope| {
-        let jobs: Vec<_> = module.text.iter().enumerate().map(|(i, text)| {
+        let jobs: Vec<_> = module.shards.iter().enumerate().map(|(i, shard)| {
             let (dir, level, extra) = (&dir, &level, &extra);
             scope.spawn(move || -> Result<std::path::PathBuf, String> {
                 let source = dir.join(format!("{i}.ll"));
                 let object = dir.join(format!("{i}.o"));
-                fs::write(&source, text).map_err(|e| e.to_string())?;
-                let mut cmd = Command::new("clang");
-                cmd.args(["-c", "-fPIC", "-Wno-override-module"]).arg(level).args(extra.split_whitespace());
-                if env::var("PITH_CPU").is_ok_and(|v| v == "native") {
-                    cmd.arg("-march=native");
+                fs::write(&source, &shard.text).map_err(|e| e.to_string())?;
+                let started = std::time::Instant::now();
+                let native = env::var("PITH_CPU").is_ok_and(|v| v == "native");
+                let run = |cmd: &mut Command| -> Result<(), String> {
+                    let run = cmd.output().map_err(|e| format!("{cmd:?}: {e}"))?;
+                    let ok = run.status.success();
+                    ok.then_some(()).ok_or_else(|| format!("{cmd:?}:\n{}", String::from_utf8_lossy(&run.stderr)))
+                };
+                if shard.cheap && level != "-O0" {
+                    let small = dir.join(format!("{i}.bc"));
+                    let passes = "-passes=always-inline,function(sroa,early-cse,simplifycfg,dce)";
+                    run(Command::new("opt").arg(passes).arg(&source).arg("-o").arg(&small))?;
+                    run(Command::new("llc").args(["-O0", "-relocation-model=pic", "-filetype=obj"]).arg(&small).arg("-o").arg(&object))?;
+                } else {
+                    let mut cmd = Command::new("clang");
+                    cmd.args(["-c", "-fPIC", "-Wno-override-module"]).arg(level).args(extra.split_whitespace());
+                    cmd.args(native.then_some("-march=native"));
+                    run(cmd.arg(&source).arg("-o").arg(&object))?;
                 }
-                let run = cmd.arg(&source).arg("-o").arg(&object).output().map_err(|e| format!("clang: {e}"))?;
-                if !run.status.success() {
-                    return Err(format!("clang failed on {}:\n{}", source.display(), String::from_utf8_lossy(&run.stderr)));
+                if env::var("PITH_LLVM_TIME").is_ok_and(|v| v == "2") {
+                    eprintln!("llvm: shard {i} {} bytes {:?}", shard.text.len(), started.elapsed());
                 }
                 Ok(object)
             })

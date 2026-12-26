@@ -42,8 +42,30 @@ fn err<T>(text: String) -> Result<T, CompileError> {
 }
 
 pub struct LlvmModule {
-    pub text: Vec<String>,
+    pub shards: Vec<Shard>,
     pub functions: usize,
+}
+
+/// One LLVM module's text.
+pub struct Shard {
+    pub text: String,
+    /// holds one huge function, which is worth only the cheap passes
+    pub cheap: bool,
+}
+
+/// IR lines one shard aims for, when the caller names no shard count.
+const SHARD_LINES: usize = 6000;
+/// A function longer than this gets a shard of its own and the cheap passes.
+/// Bodies this long are straight-line setup and cleanup, and the full pipeline
+/// takes seconds on one.
+const HUGE_LINES: usize = 3000;
+/// A function this short is copied into each shard that calls it, so it can
+/// still be inlined there.
+const COPIED_LINES: usize = 40;
+
+/// The names spelled `@"<kind>.<name>"` in some LLVM text.
+fn names<'t>(text: &'t str, kind: &str) -> HashSet<&'t str> {
+    text.split(&format!("@\"{kind}.")).skip(1).filter_map(|p| p.split('"').next()).collect()
 }
 
 struct Ctx<'a> {
@@ -143,7 +165,8 @@ fn prelude() -> String {
     text
 }
 
-/// Lower IR text to `shards` LLVM modules.
+/// Lower IR text to LLVM modules: `shards` of them, or as many as the size asks
+/// for when that is 0.
 pub fn emit(ir_text: &str, preempt: bool, shards: usize) -> Result<LlvmModule, CompileError> {
     let lines: Vec<&str> = ir_text.lines().filter(|l| !is_count_mark(l)).collect();
     let functions = ir_functions(&lines);
@@ -215,9 +238,12 @@ pub fn emit(ir_text: &str, preempt: bool, shards: usize) -> Result<LlvmModule, C
     }
     let needed: HashSet<&String> = ctx.str_globals.iter().map(|(_, s)| s).collect();
     let mut by_text: HashMap<&str, String> = HashMap::new();
+    let total: usize = order.iter().map(|f| f.body.len() + 20).sum();
+    let shards = if shards == 0 { total.div_ceil(SHARD_LINES) } else { shards };
+    let split = shards > 1;
     let mut data = String::new();
-    let mut data_decls = String::new();
-    let linkage = if shards > 1 { "hidden" } else { "internal" };
+    let mut data_decls: BTreeMap<String, String> = BTreeMap::new();
+    let linkage = if split { "hidden" } else { "internal" };
     for (id, content) in &literals {
         if live_strings.as_ref().is_some_and(|s| !s.contains(id)) && !needed.contains(id) {
             continue;
@@ -238,7 +264,10 @@ pub fn emit(ir_text: &str, preempt: bool, shards: usize) -> Result<LlvmModule, C
                 "{name} = {linkage} constant {{ i32, i32, i64, [{} x i8] }} {{ i32 {}, i32 0, i64 {n}, [{} x i8] c\"{bytes}\" }}, align {CSTRING_ALIGN}",
                 n + 1, CSTRING_STATIC_MAGIC, n + 1
             );
-            let _ = writeln!(data_decls, "{name} = external hidden constant {{ i32, i32, i64, [{} x i8] }}, align {CSTRING_ALIGN}", n + 1);
+            data_decls.insert(
+                format!("s.{id}"),
+                format!("{name} = external hidden constant {{ i32, i32, i64, [{} x i8] }}, align {CSTRING_ALIGN}\n", n + 1),
+            );
             name
         });
         let mut b = content.bytes();
@@ -247,7 +276,7 @@ pub fn emit(ir_text: &str, preempt: bool, shards: usize) -> Result<LlvmModule, C
     }
     for (name, init) in &ctx.globals {
         let _ = writeln!(data, "@\"g.{name}\" = {linkage} global i64 {init}, align 8");
-        let _ = writeln!(data_decls, "@\"g.{name}\" = external hidden global i64, align 8");
+        data_decls.insert(format!("g.{name}"), format!("@\"g.{name}\" = external hidden global i64, align 8\n"));
     }
 
     let mut inits: Vec<&str> = ctx.funcs.keys().copied().filter(|n| n.contains(CC_REGISTER_TRACERS)).collect();
@@ -275,65 +304,133 @@ pub fn emit(ir_text: &str, preempt: bool, shards: usize) -> Result<LlvmModule, C
         ctx.globals.keys().map(|n| (n.clone(), DataId::from_u32(0))).collect();
     let closures = build_closure_opt_ctx(&functions, &func_ids, &global_ids, &ctx.structs);
 
-    // functions stay in source order, cut into runs of about equal size
-    let total: usize = order.iter().map(|f| f.body.len() + 20).sum();
+    let mut bodies: Vec<String> = Vec::with_capacity(order.len());
+    for f in &order {
+        let filtered;
+        let body: &[&str] = match &live {
+            Some(set) if f.name.contains(CC_REGISTER_TRACERS) => {
+                filtered = filter_tracer_reg_body(&f.body, set);
+                &filtered
+            }
+            _ => &f.body,
+        };
+        let rewritten = optimize_closures(body, f.name, &f.params, &closures, &func_ids, &global_ids, &ctx.structs);
+        let lines: Vec<&str>;
+        let body = match &rewritten {
+            Some(r) => {
+                lines = r.iter().map(String::as_str).collect();
+                &lines[..]
+            }
+            None => body,
+        };
+        let mut text = String::new();
+        Func::new(&ctx, f).lower(body, &mut text)?;
+        bodies.push(text);
+    }
+
+    // functions stay in source order, cut into runs of about equal size. a huge
+    // one stands alone.
+    let huge = |i: usize| split && order[i].body.len() > HUGE_LINES;
     let target = total.div_ceil(shards.max(1));
-    let mut out: Vec<String> = Vec::new();
-    let mut start = 0;
-    while start < order.len() {
-        let mut end = start;
-        let mut size = 0;
-        while end < order.len() && (size < target || out.len() + 1 == shards) {
-            size += order[end].body.len() + 20;
-            end += 1;
+    let mut plan: Vec<(Vec<usize>, bool)> = Vec::new();
+    let mut run: Vec<usize> = Vec::new();
+    let mut size = 0;
+    for i in 0..order.len() {
+        if huge(i) {
+            plan.push((vec![i], true));
+            continue;
+        }
+        run.push(i);
+        size += order[i].body.len() + 20;
+        if split && size >= target {
+            plan.push((std::mem::take(&mut run), false));
+            size = 0;
+        }
+    }
+    if !run.is_empty() {
+        plan.push((run, false));
+    }
+
+    let index: HashMap<&str, usize> = order.iter().enumerate().map(|(i, f)| (f.name, i)).collect();
+    let calls: Vec<Vec<usize>> =
+        bodies.iter().map(|b| names(b, "p").into_iter().filter_map(|n| index.get(n).copied()).collect()).collect();
+    let mut home = vec![0; order.len()];
+    for (at, (members, _)) in plan.iter().enumerate() {
+        members.iter().for_each(|&i| home[i] = at);
+    }
+    let mut shared = vec![false; order.len()];
+    for (i, callees) in calls.iter().enumerate() {
+        callees.iter().filter(|&&c| home[c] != home[i]).for_each(|&c| shared[c] = true);
+    }
+
+    let mut out: Vec<Shard> = Vec::new();
+    for (at, (members, cheap)) in plan.iter().enumerate() {
+        // small callees from other shards, two calls deep
+        let mut copied: BTreeMap<usize, ()> = BTreeMap::new();
+        let mut edge: Vec<usize> = members.clone();
+        for _ in 0..if *cheap { 0 } else { 2 } {
+            let next: Vec<usize> = edge
+                .iter()
+                .flat_map(|&i| calls[i].iter().copied())
+                .filter(|&c| home[c] != at && order[c].body.len() <= COPIED_LINES && order[c].name != "main")
+                .filter(|&c| copied.insert(c, ()).is_none())
+                .collect();
+            edge = next;
+        }
+        copied.keys().for_each(|&c| shared[c] = true);
+        let mut code = String::new();
+        for &i in members {
+            // a copy in another shard may call it, so only a function nobody
+            // else names is private
+            code.push_str(&bodies[i].replacen("{LINKAGE}", if order[i].name == "main" { "" } else { "{OWN}" }, 1));
+        }
+        for &i in copied.keys() {
+            code.push_str(&bodies[i].replacen("{LINKAGE}", "available_externally hidden", 1));
         }
         let mut text = prelude();
         text.push_str(&runtime);
-        text.push_str(if out.is_empty() { &data } else { &data_decls });
-        let mut bodies = String::new();
-        for f in &order[start..end] {
-            let filtered;
-            let body: &[&str] = match &live {
-                Some(set) if f.name.contains(CC_REGISTER_TRACERS) => {
-                    filtered = filter_tracer_reg_body(&f.body, set);
-                    &filtered
-                }
-                _ => &f.body,
-            };
-            let rewritten = optimize_closures(
-                body, f.name, &f.params, &closures, &func_ids, &global_ids, &ctx.structs,
-            );
-            let lines: Vec<&str>;
-            let body = match &rewritten {
-                Some(r) => {
-                    lines = r.iter().map(String::as_str).collect();
-                    &lines[..]
-                }
-                None => body,
-            };
-            Func::new(&ctx, f, linkage).lower(body, &mut bodies)?;
+        if at == 0 {
+            text.push_str(&data);
+        } else {
+            for kind in ["s", "g"] {
+                let mut used: Vec<&str> = names(&code, kind).into_iter().collect();
+                used.sort_unstable();
+                used.iter().filter_map(|n| data_decls.get(&format!("{kind}.{n}"))).for_each(|d| text.push_str(d));
+            }
         }
-        if shards > 1 {
-            let here: HashSet<&str> = order[start..end].iter().map(|f| f.name).collect();
-            for (name, (n, retkind)) in &ctx.funcs {
-                let s = sym(name);
-                if !here.contains(name) && bodies.contains(&s) {
-                    let _ = writeln!(text, "declare hidden {} {s}({}) nounwind", ret_type(retkind), vec!["i64"; *n].join(", "));
+        let mut callees: Vec<usize> = names(&code, "p").into_iter().filter_map(|n| index.get(n).copied()).collect();
+        callees.sort_unstable();
+        for c in callees {
+            if home[c] != at {
+                shared[c] = true;
+                if !copied.contains_key(&c) {
+                    let f = order[c];
+                    let params = vec!["i64"; f.params.len()].join(", ");
+                    let _ = writeln!(text, "declare hidden {} {}({params}) nounwind", ret_type(f.retkind), sym(f.name));
                 }
             }
         }
-        text.push_str(&bodies);
+        text.push_str(&code);
         text.push_str("attributes #0 = { nounwind null_pointer_is_valid \"frame-pointer\"=\"all\" \"probe-stack\"=\"inline-asm\" }\n");
-        out.push(text);
-        start = end;
+        out.push(Shard { text, cheap: *cheap });
     }
-    Ok(LlvmModule { text: out, functions: order.len() })
+    // only now is it known which functions another shard names
+    for (shard, (members, _)) in out.iter_mut().zip(&plan) {
+        let mut text = String::with_capacity(shard.text.len());
+        let mut parts = shard.text.split("{OWN}");
+        text.push_str(parts.next().unwrap_or(""));
+        for (part, &i) in parts.zip(members.iter().filter(|&&i| order[i].name != "main")) {
+            text.push_str(if shared[i] { "hidden" } else { "internal" });
+            text.push_str(part);
+        }
+        shard.text = text;
+    }
+    Ok(LlvmModule { shards: out, functions: order.len() })
 }
 
 struct Func<'a> {
     ctx: &'a Ctx<'a>,
     f: &'a IrFunction<'a>,
-    linkage: &'static str,
     regs: HashMap<usize, String>,
     /// registers that hold a literal's address, for `s == "literal"`
     literals: HashMap<usize, [u8; 2]>,
@@ -561,9 +658,9 @@ fn is_inline_call(name: &str) -> bool {
 }
 
 impl<'a> Func<'a> {
-    fn new(ctx: &'a Ctx<'a>, f: &'a IrFunction<'a>, linkage: &'static str) -> Self {
+    fn new(ctx: &'a Ctx<'a>, f: &'a IrFunction<'a>) -> Self {
         Func {
-            ctx, f, linkage,
+            ctx, f,
             regs: HashMap::new(),
             literals: HashMap::new(),
             vars: HashSet::new(),
@@ -657,10 +754,9 @@ impl<'a> Func<'a> {
             let ty = ret_type(self.f.retkind);
             self.stmt(&format!("ret {ty} {}", if ty == "i64" { "0" } else { "zeroinitializer" }));
         }
-        let linkage = if name == "main" { "" } else { self.linkage };
         let _ = writeln!(
             out,
-            "define {linkage} {} {}({}) #0 align 64 {{\nentry:\n{}{}}}\n",
+            "define {{LINKAGE}} {} {}({}) #0 align 64 {{\nentry:\n{}{}}}\n",
             ret_type(self.f.retkind), sym(name), params.join(", "), self.allocas, self.out
         );
         Ok(())

@@ -2226,6 +2226,11 @@ cli-regressions-self-only:
 	status=$$?; \
 	set -e; \
 	if [ $$status -eq 1 ] && echo "$$out" | grep -q "PITH_NATIVE is set to $$tmpdir/no_backend, which does not exist"; then pass=$$((pass+1)); echo "ok   a missing PITH_NATIVE is named"; else echo "FAIL a missing PITH_NATIVE is named"; echo "$$out"; fail=$$((fail+1)); fi; \
+	set +e; \
+	out=$$(PITH_BACKEND=cranelift ./compiler/pith_main run "$$tmpdir/elsewhere/away.pith" 2>&1); \
+	status=$$?; \
+	set -e; \
+	if [ $$status -eq 0 ]; then pass=$$((pass+1)); echo "ok   PITH_BACKEND is not taken for a path"; else echo "FAIL PITH_BACKEND is not taken for a path"; echo "$$out"; fail=$$((fail+1)); fi; \
 	printf '# doc\n\n```pith\nx := 1\n```\n\ntext\n\n```pith\nimport std.markdown as markdown\n\npage := markdown.to_htm("a")\n```\n\n```pith no-check\nnot pith at all\n```\n' > "$$tmpdir/stale.md"; \
 	set +e; \
 	out=$$(./compiler/pith_main doc --check "$$tmpdir/stale.md" 2>&1); \

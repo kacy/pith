@@ -6,6 +6,7 @@
 //! always-inlined functions in `prelude.ll`, so none of the loop passes in
 //! `ir_consumer/post_passes` have a twin here.
 
+use crate::ir_consumer::passes::closure_opt::{build_closure_opt_ctx, optimize_closures};
 use crate::ir_consumer::ir::{
     decode_string_literal, ir_functions, is_count_mark, parse_i64_operand, IrFunction,
 };
@@ -20,13 +21,21 @@ use crate::ir_symbols::{CC_REGISTER_TRACERS, INIT_GLOBALS, INIT_GLOBALS_PREFIX};
 use crate::runtime_imports::{runtime_decl, runtime_function_keys, RuntimeDecl};
 use crate::CompileError;
 use cranelift::prelude::types;
+use cranelift_module::{DataId, FuncId};
 use pith_runtime::abi::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 
 const PRELUDE: &str = include_str!("prelude.ll");
 /// Marks a call that can't change a list, bytes or string header.
-const KEEPS_HEADERS: &str = ", !noalias !31";
+const KEEPS_HEADERS: &str = ", !tbaa !21";
+
+/// Every spelling of `xs[i] = v`.
+const LIST_STORES: &[&str] = &[
+    "pith_list_set_value", "pith_list_set_value_owned", "pith_list_set_scalar",
+    "pith_list_set_value_strict", "pith_list_set_value_owned_strict", "pith_list_set_scalar_strict",
+    "pith_list_set_value_checked", "pith_list_set_value_owned_checked", "pith_list_set_scalar_checked",
+];
 
 fn err<T>(text: String) -> Result<T, CompileError> {
     Err(CompileError::ModuleError(format!("llvm: {text}")))
@@ -46,6 +55,7 @@ struct Ctx<'a> {
     str_globals: Vec<(String, String)>,
     keeps: HashSet<&'static str>,
     preempt: bool,
+    unchecked: bool,
     entry_inits: Vec<String>,
 }
 
@@ -80,13 +90,7 @@ fn runtime_ret(decl: &RuntimeDecl) -> &'static str {
 }
 
 fn prelude() -> String {
-    let mut text = PRELUDE.replace("!tbaa !1,", "!tbaa !1, !alias.scope !31,");
-    text = text
-        .lines()
-        .map(|l| if l.ends_with("!tbaa !1") { format!("{l}, !alias.scope !31\n") } else { format!("{l}\n") })
-        .collect();
-    text = text.replace("@pith.yield_stub() cold nounwind memory(inaccessiblemem: readwrite)", "@pith.yield_stub() cold nounwind, !noalias !31");
-    text = text.replace("noinline cold nounwind memory(inaccessiblemem: readwrite)", "noinline cold nounwind");
+    let mut text = PRELUDE.to_string();
     let values: &[(&str, i64)] = &[
         ("ERR_DIV_ZERO", ERR_DIV_ZERO),
         ("ERR_DIV_OVERFLOW", ERR_DIV_OVERFLOW),
@@ -129,7 +133,13 @@ fn prelude() -> String {
     for (name, value) in values {
         text = text.replace(&format!("{{{name}}}"), &value.to_string());
     }
-    text.push_str("!29 = distinct !{!29, !\"pith\"}\n!30 = distinct !{!30, !29, !\"headers\"}\n!31 = !{!30}\n");
+    for name in LIST_STORES {
+        let (ty, bind, value) = if name.ends_with("_checked") { ("i64", "%r = ", " %r") } else { ("void", "", "") };
+        let _ = writeln!(
+            text,
+            "define internal preserve_allcc {ty} @cold.{name}(i64 %a, i64 %b, i64 %c) noinline cold nounwind \"frame-pointer\"=\"all\" {{\n  {bind}call {ty} @{name}(i64 %a, i64 %b, i64 %c)\n  ret {ty}{value}\n}}"
+        );
+    }
     text
 }
 
@@ -159,6 +169,7 @@ pub fn emit(ir_text: &str, preempt: bool, shards: usize) -> Result<LlvmModule, C
         .copied()
         .collect(),
         preempt,
+        unchecked: std::env::var("PITH_LLVM_UNCHECKED").is_ok(),
         entry_inits: Vec::new(),
     };
     let mut order: Vec<&IrFunction> = Vec::new();
@@ -257,6 +268,13 @@ pub fn emit(ir_text: &str, preempt: bool, shards: usize) -> Result<LlvmModule, C
         }
     }
 
+    // the closure pass only asks whether a name is declared, so any id will do
+    let func_ids: HashMap<String, FuncId> =
+        ctx.funcs.keys().map(|n| (n.to_string(), FuncId::from_u32(0))).collect();
+    let global_ids: HashMap<String, DataId> =
+        ctx.globals.keys().map(|n| (n.clone(), DataId::from_u32(0))).collect();
+    let closures = build_closure_opt_ctx(&functions, &func_ids, &global_ids, &ctx.structs);
+
     // functions stay in source order, cut into runs of about equal size
     let total: usize = order.iter().map(|f| f.body.len() + 20).sum();
     let target = total.div_ceil(shards.max(1));
@@ -281,6 +299,17 @@ pub fn emit(ir_text: &str, preempt: bool, shards: usize) -> Result<LlvmModule, C
                     &filtered
                 }
                 _ => &f.body,
+            };
+            let rewritten = optimize_closures(
+                body, f.name, &f.params, &closures, &func_ids, &global_ids, &ctx.structs,
+            );
+            let lines: Vec<&str>;
+            let body = match &rewritten {
+                Some(r) => {
+                    lines = r.iter().map(String::as_str).collect();
+                    &lines[..]
+                }
+                None => body,
             };
             Func::new(&ctx, f, linkage).lower(body, &mut bodies)?;
         }
@@ -314,6 +343,106 @@ struct Func<'a> {
     next: usize,
     seen_labels: HashSet<String>,
     terminated: bool,
+    /// small loops that call nothing, which poll once per batch, by header
+    counted: HashMap<&'a str, Counted<'a>>,
+}
+
+/// Passes between two polls in a loop that calls nothing.
+const BATCH: usize = 512;
+/// Longest such loop, in IR lines.
+const MAX_BATCHED_LINES: usize = 256;
+
+/// `while iv < bound` counting up by one, where nothing in the loop writes the
+/// bound and nothing but the last step writes the counter.
+struct Counted<'a> {
+    iv: &'a str,
+    /// a variable, or a constant in decimal
+    bound: Result<&'a str, &'a str>,
+    exit: &'a str,
+    test: usize,
+}
+
+/// The innermost counted loops short enough, and free enough of calls, to run
+/// a batch of passes unpolled, by header label. A loop is the run of lines
+/// from a label to the one jump back to it.
+fn counted_loops<'a>(
+    toks: &[Vec<&'a str>],
+    inline: impl Fn(&str) -> bool,
+    local: impl Fn(&str) -> bool,
+) -> HashMap<&'a str, Counted<'a>> {
+    let mut at: HashMap<&str, usize> = HashMap::new();
+    let mut back: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (i, t) in toks.iter().enumerate() {
+        let targets = match t.first().copied() {
+            Some("label") => {
+                at.insert(t[1], i);
+                continue;
+            }
+            Some("jmp") => &t[1..2],
+            Some("brif") => &t[2..4],
+            _ => continue,
+        };
+        for target in targets {
+            if let Some(&start) = at.get(*target) {
+                back.entry(start).or_default().push(i);
+            }
+        }
+    }
+    let mut found = HashMap::new();
+    for (&start, jumps) in &back {
+        let &[end] = &jumps[..] else { continue };
+        let region = &toks[start..end];
+        let calls = region.iter().any(|t| match t.first().copied() {
+            Some("call") => !inline(t[2]),
+            Some("rcall") => t[3] != "pith_list_get_opt_pair",
+            Some("calli" | "callc" | "concat" | "concatn" | "appendn" | "salloc" | "closure_ref") => true,
+            _ => false,
+        });
+        let innermost = back.range(start + 1..=end).next().is_none();
+        if calls || !innermost || toks[end][0] != "jmp" || region.len() > MAX_BATCHED_LINES {
+            continue;
+        }
+        let code = |range: std::ops::Range<usize>| range.filter(|&i| toks[i].first().is_some_and(|o| *o != "loc"));
+        let head: Vec<usize> = code(start + 1..end).take(4).collect();
+        let tail: Vec<usize> = code(start + 1..end).rev().take(4).collect();
+        let (&[a, b, lt, br], &[store, add, one, load]) = (&head[..], &tail[..]) else { continue };
+        let (a, b, lt, br) = (&toks[a], &toks[b], &toks[lt], (&toks[br], br));
+        let (store, add, one, load) = (&toks[store], &toks[add], &toks[one], &toks[load]);
+        let iv = a.get(2).copied().unwrap_or("");
+        let writes = |v: &str| region.iter().filter(|t| t.first() == Some(&"store") && t[1] == v).count();
+        let bound = match b[0] {
+            "load" if local(b[2]) && writes(b[2]) == 0 => Ok(b[2]),
+            "iconst" => Err(b[2]),
+            _ => continue,
+        };
+        if a[0] == "load" && local(iv) && writes(iv) == 1
+            && lt[0] == "lt" && lt[2] == a[1] && lt[3] == b[1]
+            && br.0[0] == "brif" && br.0[1] == lt[1]
+            && load[0] == "load" && load[2] == iv
+            && one[0] == "iconst" && one[2] == "1"
+            && add[0] == "addnsw" && add[2] == load[1] && add[3] == one[1]
+            && store[0] == "store" && store[1] == iv && store[2] == add[1]
+        {
+            found.insert(toks[start][1], Counted { iv, bound, exit: br.0[3], test: br.1 });
+        }
+    }
+    found
+}
+
+/// Runtime calls that are a few inline instructions, or a scan that is short
+/// next to a time slice.
+fn is_inline_call(name: &str) -> bool {
+    LIST_STORES.contains(&name)
+        || matches!(name, "pith_list_get_value_strict" | "pith_list_get_value" | "pith_list_get_value_unchecked"
+            | "pith_list_len" | "bytes_len" | "pith_bytes_data_ptr" | "bytes_get" | "bytes_get_strict"
+            | "bytes_read_word" | "bytes_mask_eq16" | "bytes_mask_lt16" | "bytes_mask_any4_16"
+            | "byte_buffer_len" | "byte_buffer_write_byte" | "string_len" | "byte_at" | "pith_cstring_byte_at"
+            | "pith_cstring_byte_at_strict" | "min" | "max" | "pith_int_trailing_zeros" | "pith_int_leading_zeros"
+            | "pith_load_u8" | "pith_load_u16" | "pith_load_u32" | "pith_load_u64" | "pith_store_u64"
+            | "pith_int_to_float" | "to_float" | "pith_float_to_int" | "to_int" | "pith_sqrt" | "sqrt" | "Int64")
+        || name.starts_with("pith_wrapping_")
+        || name.starts_with("Int") && name.len() < 6
+        || name.starts_with("UInt") && name.len() < 7
 }
 
 impl<'a> Func<'a> {
@@ -328,6 +457,7 @@ impl<'a> Func<'a> {
             next: 0,
             seen_labels: HashSet::new(),
             terminated: false,
+            counted: HashMap::new(),
         }
     }
 
@@ -391,6 +521,18 @@ impl<'a> Func<'a> {
                 self.vars.insert(t[1].to_string());
             }
         }
+        if self.ctx.preempt {
+            let ctx = self.ctx;
+            let vars = &self.vars;
+            self.counted = counted_loops(
+                &toks,
+                |n| is_inline_call(n) && !ctx.funcs.contains_key(n) && !ctx.globals.contains_key(n),
+                |v| vars.contains(v),
+            );
+            for header in self.counted.keys() {
+                let _ = writeln!(self.allocas, "  %\"n.{header}\" = alloca i64, align 8");
+            }
+        }
         if name == "main" {
             self.main_prologue(&toks);
         }
@@ -399,6 +541,12 @@ impl<'a> Func<'a> {
                 continue;
             }
             if self.terminated && t[0] != "label" {
+                continue;
+            }
+            // the outer loop has made this test already
+            if t[0] == "brif" && self.counted.values().any(|c| c.test == i) {
+                self.stmt(&format!("br label %\"L.{}\"", t[2]));
+                self.terminated = true;
                 continue;
             }
             self.inst(t, body[i])?;
@@ -440,6 +588,11 @@ impl<'a> Func<'a> {
 
     fn checked(&mut self, t: &[&str], intrinsic: &str) -> Result<(), CompileError> {
         let (a, b) = (self.reg(t[2])?, self.reg(t[3])?);
+        // for measuring what the checks cost; never for real builds
+        if self.ctx.unchecked {
+            let v = self.ins(&format!("{} i64 {a}, {b}", &intrinsic[1..]));
+            return self.set(t[1], v);
+        }
         let pair = self.ins(&format!("call {{i64, i1}} @llvm.{intrinsic}.with.overflow.i64(i64 {a}, i64 {b})"));
         let value = self.ins(&format!("extractvalue {{i64, i1}} {pair}, 0"));
         let over = self.ins(&format!("extractvalue {{i64, i1}} {pair}, 1"));
@@ -643,19 +796,48 @@ impl<'a> Func<'a> {
                 self.safepoint(&t[2..4]);
                 let c = self.reg(t[1])?;
                 let c = self.ins(&format!("icmp ne i64 {c}, 0"));
-                self.stmt(&format!("br i1 {c}, label %\"L.{}\", label %\"L.{}\"", t[2], t[3]));
+                let block = |l: &str| if self.counted.contains_key(l) { format!("O.{l}") } else { format!("L.{l}") };
+                let (yes, no) = (block(t[2]), block(t[3]));
+                self.stmt(&format!("br i1 {c}, label %\"{yes}\", label %\"{no}\""));
+                self.terminated = true;
+                Ok(())
+            }
+            "jmp" if self.counted.contains_key(t[1]) && self.seen_labels.contains(t[1]) => {
+                let i = self.ins(&format!("load i64, ptr %\"x.{}\", align 8", self.counted[t[1]].iv));
+                let n = self.ins(&format!("load i64, ptr %\"n.{}\", align 8", t[1]));
+                let c = self.ins(&format!("icmp slt i64 {i}, {n}"));
+                self.stmt(&format!("br i1 {c}, label %\"L.{0}\", label %\"O.{0}\", !prof !24", t[1]));
                 self.terminated = true;
                 Ok(())
             }
             "jmp" => {
                 self.safepoint(&t[1..2]);
-                self.stmt(&format!("br label %\"L.{}\"", t[1]));
+                let first = if self.counted.contains_key(t[1]) { "O" } else { "L" };
+                self.stmt(&format!("br label %\"{first}.{}\"", t[1]));
                 self.terminated = true;
                 Ok(())
             }
             "label" => {
+                let first = if self.counted.contains_key(t[1]) { "O" } else { "L" };
                 if !self.terminated {
-                    self.stmt(&format!("br label %\"L.{}\"", t[1]));
+                    self.stmt(&format!("br label %\"{first}.{}\"", t[1]));
+                }
+                if let Some(c) = self.counted.get(t[1]) {
+                    // the outer loop: poll, then run a batch up to min(iv + BATCH, bound)
+                    let (iv, exit) = (c.iv, c.exit);
+                    let bound = c.bound;
+                    let _ = writeln!(self.out, "\"O.{}\":", t[1]);
+                    self.stmt("call void @pith.safepoint()");
+                    let i = self.ins(&format!("load i64, ptr %\"x.{iv}\", align 8"));
+                    let n = match bound {
+                        Ok(v) => self.ins(&format!("load i64, ptr %\"x.{v}\", align 8")),
+                        Err(k) => k.to_string(),
+                    };
+                    let far = self.ins(&format!("call i64 @llvm.sadd.sat.i64(i64 {i}, i64 {BATCH})"));
+                    let stop = self.ins(&format!("call i64 @llvm.smin.i64(i64 {far}, i64 {n})"));
+                    self.stmt(&format!("store i64 {stop}, ptr %\"n.{}\", align 8", t[1]));
+                    let go = self.ins(&format!("icmp slt i64 {i}, {n}"));
+                    self.stmt(&format!("br i1 {go}, label %\"L.{}\", label %\"L.{exit}\"", t[1]));
                 }
                 let _ = writeln!(self.out, "\"L.{}\":", t[1]);
                 self.seen_labels.insert(t[1].to_string());
@@ -950,36 +1132,35 @@ impl<'a> Func<'a> {
                 let bits = &name["pith_load_u".len()..];
                 let at = self.ins(&format!("add i64 {}, {}", args[0], args[1]));
                 let p = self.ins(&format!("inttoptr i64 {at} to ptr"));
-                let v = self.ins(&format!("load i{bits}, ptr {p}, align 1"));
+                let v = self.ins(&format!("load i{bits}, ptr {p}, align 1, !tbaa !2"));
                 Some(if bits == "64" { v } else { self.ins(&format!("zext i{bits} {v} to i64")) })
             }
             ("pith_store_u64", 3) => {
                 let at = self.ins(&format!("add i64 {}, {}", args[0], args[1]));
                 let p = self.ins(&format!("inttoptr i64 {at} to ptr"));
-                self.stmt(&format!("store i64 {}, ptr {p}, align 1", args[2]));
+                self.stmt(&format!("store i64 {}, ptr {p}, align 1, !tbaa !2", args[2]));
                 Some("0".into())
             }
-            ("pith_list_set_value" | "pith_list_set_value_owned" | "pith_list_set_scalar" | "pith_list_set_value_strict"
-                | "pith_list_set_value_owned_strict" | "pith_list_set_scalar_strict" | "pith_list_set_value_checked"
-                | "pith_list_set_value_owned_checked" | "pith_list_set_scalar_checked", 3) => {
+            (_, 3) if LIST_STORES.contains(&name) => {
                 let checked = name.ends_with("_checked");
                 let n = self.next;
                 self.next += 1;
                 let b = self.ins(&format!("call ptr @pith.list_base(i64 {})", args[0]));
+                let d = self.ins(&format!("call ptr @pith.list_data(ptr {b})"));
                 let ok = self.ins(&format!("call i1 @pith.list_settable(ptr {b}, i64 {})", args[1]));
                 let _ = write!(self.out, "  br i1 {ok}, label %sf{n}, label %ss{n}, !prof !9\nsf{n}:\n");
-                let e = self.ins(&format!("call ptr @pith.list_elem(ptr {b}, i64 {})", args[1]));
+                let e = self.ins(&format!("getelementptr inbounds i64, ptr {d}, i64 {}", args[1]));
                 let _ = write!(self.out, "  store i64 {}, ptr {e}, align 8, !tbaa !2\n  br label %sd{n}\nss{n}:\n", args[2]);
                 let keeps = if self.ctx.keeps.contains(name) { KEEPS_HEADERS } else { "" };
                 if checked {
                     let _ = write!(
                         self.out,
-                        "  %sr{n} = call i64 @{name}({}) cold{keeps}\n  br label %sd{n}\nsd{n}:\n  %sv{n} = phi i64 [1, %sf{n}], [%sr{n}, %ss{n}]\n",
+                        "  %sr{n} = call preserve_allcc i64 @cold.{name}({}) cold{keeps}\n  br label %sd{n}\nsd{n}:\n  %sv{n} = phi i64 [1, %sf{n}], [%sr{n}, %ss{n}]\n",
                         words(args)
                     );
                     Some(format!("%sv{n}"))
                 } else {
-                    let _ = write!(self.out, "  call void @{name}({}) cold{keeps}\n  br label %sd{n}\nsd{n}:\n", words(args));
+                    let _ = write!(self.out, "  call preserve_allcc void @cold.{name}({}) cold{keeps}\n  br label %sd{n}\nsd{n}:\n", words(args));
                     Some("0".into())
                 }
             }

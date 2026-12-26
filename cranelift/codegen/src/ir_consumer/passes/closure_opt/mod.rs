@@ -35,7 +35,7 @@ use std::collections::{HashMap, HashSet};
 
 /// Module-wide analysis results built once before Pass 2 and reused for every
 /// function in Pass 2.
-pub(in crate::ir_consumer) struct ClosureOptCtx {
+pub(crate) struct ClosureOptCtx {
     inline_callees: HashMap<String, InlineClosureCallee>,
     /// Small straight-line lambdas (`params[0] == "__closure"`) eligible to be
     /// inlined at direct call sites whose closure arg is a local `closure_stack`,
@@ -52,7 +52,7 @@ pub(in crate::ir_consumer) struct ClosureOptCtx {
 }
 
 impl ClosureOptCtx {
-    pub(in crate::ir_consumer) fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         Self {
             inline_callees: HashMap::new(),
             inline_lambdas: HashMap::new(),
@@ -61,7 +61,7 @@ impl ClosureOptCtx {
         }
     }
 
-    pub(in crate::ir_consumer) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.inline_callees.is_empty()
             && self.inline_lambdas.is_empty()
             && self.direct_call_targets.is_empty()
@@ -69,7 +69,7 @@ impl ClosureOptCtx {
 }
 
 /// Build module-wide closure optimization metadata over the live IR functions.
-pub(in crate::ir_consumer) fn build_closure_opt_ctx(
+pub(crate) fn build_closure_opt_ctx(
     functions: &[IrFunction<'_>],
     declared_funcs: &HashMap<String, FuncId>,
     global_data: &HashMap<String, DataId>,
@@ -190,7 +190,7 @@ fn apply_step_if(
 /// Returns `None` when the body is unchanged (zero allocations on unaffected
 /// functions).
 #[allow(clippy::too_many_arguments)]
-pub(in crate::ir_consumer) fn optimize_closures(
+pub(crate) fn optimize_closures(
     body: &[&str],
     func_name: &str,
     param_names: &[String],

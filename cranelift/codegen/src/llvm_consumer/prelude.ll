@@ -9,6 +9,7 @@ declare i64 @llvm.ctlz.i64(i64, i1 immarg)
 declare i64 @llvm.cttz.i64(i64, i1 immarg)
 declare i64 @llvm.smin.i64(i64, i64)
 declare i64 @llvm.smax.i64(i64, i64)
+declare i64 @llvm.sadd.sat.i64(i64, i64)
 declare double @llvm.sqrt.f64(double)
 declare i64 @llvm.fshl.i64(i64, i64, i64)
 declare i64 @llvm.fshr.i64(i64, i64, i64)
@@ -23,7 +24,7 @@ declare {i64, i1} @llvm.umul.with.overflow.i64(i64, i64)
 
 ; the call sits behind a convention that saves every register, so a loop keeps
 ; its values in registers across a safepoint it almost never takes.
-define internal preserve_allcc void @pith.yield_stub() noinline cold nounwind memory(inaccessiblemem: readwrite) "frame-pointer"="all" {
+define internal preserve_allcc void @pith.yield_stub() noinline cold nounwind "frame-pointer"="all" {
   call void @pith_green_maybe_yield()
   ret void
 }
@@ -33,7 +34,7 @@ define internal void @pith.safepoint() alwaysinline nounwind {
   %c = icmp ne i32 %f, 0
   br i1 %c, label %y, label %d, !prof !0
 y:
-  call preserve_allcc void @pith.yield_stub() cold nounwind memory(inaccessiblemem: readwrite)
+  call preserve_allcc void @pith.yield_stub() cold nounwind, !tbaa !21
   br label %d
 d:
   ret void
@@ -54,7 +55,7 @@ define internal i64 @pith.div(i64 %a, i64 %b) alwaysinline nounwind {
   %z = icmp eq i64 %b, 0
   br i1 %z, label %e0, label %n0, !prof !0
 e0:
-  %r0 = call i64 @pith_runtime_error(i64 {ERR_DIV_ZERO}) cold
+  %r0 = call preserve_allcc i64 @cold.pith_runtime_error(i64 {ERR_DIV_ZERO}) cold
   ret i64 %r0
 n0:
   %m = icmp eq i64 %a, -9223372036854775808
@@ -62,7 +63,7 @@ n0:
   %mo = and i1 %m, %o
   br i1 %mo, label %e1, label %n1, !prof !0
 e1:
-  %r1 = call i64 @pith_runtime_error(i64 {ERR_DIV_OVERFLOW}) cold
+  %r1 = call preserve_allcc i64 @cold.pith_runtime_error(i64 {ERR_DIV_OVERFLOW}) cold
   ret i64 %r1
 n1:
   %r = sdiv i64 %a, %b
@@ -73,7 +74,7 @@ define internal i64 @pith.mod(i64 %a, i64 %b) alwaysinline nounwind {
   %z = icmp eq i64 %b, 0
   br i1 %z, label %e0, label %n0, !prof !0
 e0:
-  %r0 = call i64 @pith_runtime_error(i64 {ERR_DIV_ZERO}) cold
+  %r0 = call preserve_allcc i64 @cold.pith_runtime_error(i64 {ERR_DIV_ZERO}) cold
   ret i64 %r0
 n0:
   %m = icmp eq i64 %a, -9223372036854775808
@@ -81,7 +82,7 @@ n0:
   %mo = and i1 %m, %o
   br i1 %mo, label %e1, label %n1, !prof !0
 e1:
-  %r1 = call i64 @pith_runtime_error(i64 {ERR_DIV_OVERFLOW}) cold
+  %r1 = call preserve_allcc i64 @cold.pith_runtime_error(i64 {ERR_DIV_OVERFLOW}) cold
   ret i64 %r1
 n1:
   %r = srem i64 %a, %b
@@ -92,7 +93,7 @@ define internal i64 @pith.udiv(i64 %a, i64 %b) alwaysinline nounwind {
   %z = icmp eq i64 %b, 0
   br i1 %z, label %e0, label %n0, !prof !0
 e0:
-  %r0 = call i64 @pith_runtime_error(i64 {ERR_DIV_ZERO}) cold
+  %r0 = call preserve_allcc i64 @cold.pith_runtime_error(i64 {ERR_DIV_ZERO}) cold
   ret i64 %r0
 n0:
   %r = udiv i64 %a, %b
@@ -103,7 +104,7 @@ define internal i64 @pith.urem(i64 %a, i64 %b) alwaysinline nounwind {
   %z = icmp eq i64 %b, 0
   br i1 %z, label %e0, label %n0, !prof !0
 e0:
-  %r0 = call i64 @pith_runtime_error(i64 {ERR_DIV_ZERO}) cold
+  %r0 = call preserve_allcc i64 @cold.pith_runtime_error(i64 {ERR_DIV_ZERO}) cold
   ret i64 %r0
 n0:
   %r = urem i64 %a, %b
@@ -155,34 +156,37 @@ define internal i64 @pith.list_len8(ptr %b) alwaysinline nounwind {
   %n = load i64, ptr %lp, align 8, !tbaa !1, !range !8
   ret i64 %n
 }
-define internal ptr @pith.list_elem(ptr %b, i64 %i) alwaysinline nounwind {
+; loaded next to the length and ahead of the bounds check: the base is always
+; readable, and only an unconditional load can leave a loop.
+define internal ptr @pith.list_data(ptr %b) alwaysinline nounwind {
   %dp = getelementptr i8, ptr %b, i64 {LIST_PTR}
   %d = load ptr, ptr %dp, align 8, !tbaa !1
-  %e = getelementptr inbounds i64, ptr %d, i64 %i
-  ret ptr %e
+  ret ptr %d
 }
 
 define internal i64 @pith.list_get_strict(i64 %l, i64 %i) alwaysinline nounwind {
   %b = call ptr @pith.list_base(i64 %l)
   %n = call i64 @pith.list_len8(ptr %b)
+  %d = call ptr @pith.list_data(ptr %b)
   %in = icmp ult i64 %i, %n
   br i1 %in, label %f, label %s, !prof !9
 f:
-  %e = call ptr @pith.list_elem(ptr %b, i64 %i)
+  %e = getelementptr inbounds i64, ptr %d, i64 %i
   %v = load i64, ptr %e, align 8, !tbaa !2
   ret i64 %v
 s:
-  %r = call i64 @pith_list_get_value_strict(i64 %l, i64 %i) cold
+  %r = call preserve_allcc i64 @cold.pith_list_get_value_strict(i64 %l, i64 %i) cold, !tbaa !21
   ret i64 %r
 }
 
 define internal i64 @pith.list_get(i64 %l, i64 %i) alwaysinline nounwind {
   %b = call ptr @pith.list_base(i64 %l)
   %n = call i64 @pith.list_len8(ptr %b)
+  %d = call ptr @pith.list_data(ptr %b)
   %in = icmp ult i64 %i, %n
   br i1 %in, label %f, label %s
 f:
-  %e = call ptr @pith.list_elem(ptr %b, i64 %i)
+  %e = getelementptr inbounds i64, ptr %d, i64 %i
   %v = load i64, ptr %e, align 8, !tbaa !2
   ret i64 %v
 s:
@@ -192,10 +196,11 @@ s:
 define internal {i64, i64} @pith.list_get_opt(i64 %l, i64 %i) alwaysinline nounwind {
   %b = call ptr @pith.list_base(i64 %l)
   %n = call i64 @pith.list_len8(ptr %b)
+  %d = call ptr @pith.list_data(ptr %b)
   %in = icmp ult i64 %i, %n
   br i1 %in, label %f, label %s, !prof !9
 f:
-  %e = call ptr @pith.list_elem(ptr %b, i64 %i)
+  %e = getelementptr inbounds i64, ptr %d, i64 %i
   %v = load i64, ptr %e, align 8, !tbaa !2
   %r1 = insertvalue {i64, i64} {i64 1, i64 undef}, i64 %v, 1
   ret {i64, i64} %r1
@@ -213,7 +218,7 @@ f:
   %n = call i64 @pith.list_len8(ptr %b)
   ret i64 %n
 s:
-  %r = call i64 @pith_list_len(i64 %l) cold memory(read)
+  %r = call preserve_allcc i64 @cold.pith_list_len(i64 %l) cold memory(read), !tbaa !21
   ret i64 %r
 }
 
@@ -237,7 +242,7 @@ f:
   %n = load i64, ptr %lp, align 8, !tbaa !1, !range !8
   ret i64 %n
 s:
-  %r = call i64 @pith_bytes_len(i64 %h) cold memory(read)
+  %r = call preserve_allcc i64 @cold.pith_bytes_len(i64 %h) cold memory(read), !tbaa !21
   ret i64 %r
 }
 define internal i64 @pith.bytes_data(i64 %h) alwaysinline nounwind {
@@ -249,7 +254,7 @@ f:
   %d = load i64, ptr %dp, align 8, !tbaa !1
   ret i64 %d
 s:
-  %r = call i64 @pith_bytes_data_ptr(i64 %h) cold
+  %r = call preserve_allcc i64 @cold.pith_bytes_data_ptr(i64 %h) cold, !tbaa !21
   ret i64 %r
 }
 define internal {ptr, i64} @pith.bytes_view(i64 %h) alwaysinline nounwind {
@@ -288,7 +293,7 @@ f:
   %z = zext i8 %v to i64
   ret i64 %z
 s:
-  %r = call i64 @pith_bytes_get_strict(i64 %h, i64 %i) cold
+  %r = call preserve_allcc i64 @cold.pith_bytes_get_strict(i64 %h, i64 %i) cold, !tbaa !21
   ret i64 %r
 }
 define internal i64 @pith.bytes_read_word(i64 %h, i64 %o, i64 %c) alwaysinline nounwind {
@@ -310,7 +315,7 @@ f:
   %z = and i64 %v, %m
   ret i64 %z
 s:
-  %r = call i64 @pith_bytes_read_word(i64 %h, i64 %o, i64 %c)
+  %r = call i64 @pith_bytes_read_word(i64 %h, i64 %o, i64 %c), !tbaa !21
   ret i64 %r
 }
 declare i64 @llvm.usub.sat.i64(i64, i64)
@@ -351,7 +356,7 @@ f:
   %z = zext i16 %m to i64
   ret i64 %z
 s:
-  %r = call i64 @pith_bytes_mask_eq16(i64 %h, i64 %o, i64 %b) cold
+  %r = call preserve_allcc i64 @cold.pith_bytes_mask_eq16(i64 %h, i64 %o, i64 %b) cold, !tbaa !21
   ret i64 %r
 }
 define internal i64 @pith.bytes_mask_lt16(i64 %h, i64 %o, i64 %b) alwaysinline nounwind {
@@ -368,7 +373,7 @@ f:
   %z = zext i16 %m to i64
   ret i64 %z
 s:
-  %r = call i64 @pith_bytes_mask_lt16(i64 %h, i64 %o, i64 %b) cold
+  %r = call preserve_allcc i64 @cold.pith_bytes_mask_lt16(i64 %h, i64 %o, i64 %b) cold, !tbaa !21
   ret i64 %r
 }
 define internal i64 @pith.bytes_mask_any4_16(i64 %h, i64 %o, i64 %b0, i64 %b1, i64 %b2, i64 %b3) alwaysinline nounwind {
@@ -396,7 +401,7 @@ f:
   %z = zext i16 %m to i64
   ret i64 %z
 s:
-  %r = call i64 @pith_bytes_mask_any4_16(i64 %h, i64 %o, i64 %b0, i64 %b1, i64 %b2, i64 %b3) cold
+  %r = call preserve_allcc i64 @cold.pith_bytes_mask_any4_16(i64 %h, i64 %o, i64 %b0, i64 %b1, i64 %b2, i64 %b3) cold, !tbaa !21
   ret i64 %r
 }
 
@@ -406,7 +411,7 @@ define internal i1 @pith.is_buffer(i64 %h) alwaysinline nounwind {
 c:
   %p = inttoptr i64 %h to ptr
   %mp = getelementptr i8, ptr %p, i64 {BUF_MAGIC_OFFSET}
-  %m = load i32, ptr %mp, align 4, !tbaa !1
+  %m = load i32, ptr %mp, align 4, !tbaa !18
   %q = icmp eq i32 %m, {BUF_MAGIC}
   ret i1 %q
 n:
@@ -418,10 +423,10 @@ define internal i64 @pith.buffer_len(i64 %h) alwaysinline nounwind {
 f:
   %p = inttoptr i64 %h to ptr
   %lp = getelementptr i8, ptr %p, i64 {BUF_LEN}
-  %n = load i64, ptr %lp, align 8, !tbaa !1
+  %n = load i64, ptr %lp, align 8, !tbaa !18
   ret i64 %n
 s:
-  %r = call i64 @pith_byte_buffer_len(i64 %h) cold
+  %r = call preserve_allcc i64 @cold.pith_byte_buffer_len(i64 %h) cold, !tbaa !21
   ret i64 %r
 }
 define internal i64 @pith.buffer_write_byte(i64 %h, i64 %v) alwaysinline nounwind {
@@ -432,22 +437,22 @@ define internal i64 @pith.buffer_write_byte(i64 %h, i64 %v) alwaysinline nounwin
 f:
   %p = inttoptr i64 %h to ptr
   %lp = getelementptr i8, ptr %p, i64 {BUF_LEN}
-  %n = load i64, ptr %lp, align 8, !tbaa !1
+  %n = load i64, ptr %lp, align 8, !tbaa !18
   %cp = getelementptr i8, ptr %p, i64 {BUF_CAP}
-  %c = load i64, ptr %cp, align 8, !tbaa !1
+  %c = load i64, ptr %cp, align 8, !tbaa !18
   %room = icmp ult i64 %n, %c
   br i1 %room, label %w, label %s, !prof !9
 w:
   %dp = getelementptr i8, ptr %p, i64 {BUF_PTR}
-  %d = load ptr, ptr %dp, align 8, !tbaa !1
+  %d = load ptr, ptr %dp, align 8, !tbaa !18
   %e = getelementptr inbounds i8, ptr %d, i64 %n
   %b = trunc i64 %v to i8
   store i8 %b, ptr %e, align 1, !tbaa !2
   %n1 = add i64 %n, 1
-  store i64 %n1, ptr %lp, align 8, !tbaa !1
+  store i64 %n1, ptr %lp, align 8, !tbaa !18
   ret i64 1
 s:
-  %r = call i64 @pith_byte_buffer_write_byte(i64 %h, i64 %v) cold
+  %r = call preserve_allcc i64 @cold.pith_byte_buffer_write_byte(i64 %h, i64 %v) cold, !tbaa !21
   ret i64 %r
 }
 
@@ -471,7 +476,7 @@ f:
   %n = load i64, ptr %lp, align 8, !tbaa !1, !range !8
   ret i64 %n
 sl:
-  %r = call i64 @pith_cstring_len(i64 %s) memory(read)
+  %r = call i64 @pith_cstring_len(i64 %s) memory(read), !tbaa !21
   ret i64 %r
 }
 define internal i64 @pith.str_byte(i64 %s, i64 %i, ptr %slow) alwaysinline nounwind {
@@ -486,7 +491,7 @@ f:
   %z = zext i8 %v to i64
   ret i64 %z
 sl:
-  %r = call i64 %slow(i64 %s, i64 %i) nounwind memory(read, inaccessiblemem: readwrite)
+  %r = call i64 %slow(i64 %s, i64 %i) nounwind memory(read, inaccessiblemem: readwrite), !tbaa !21
   ret i64 %r
 }
 define internal i64 @pith.str_eq_lit(i64 %s, i64 %lit, i8 %b0, i8 %b1) alwaysinline nounwind {
@@ -509,7 +514,7 @@ same:
   %sm = icmp eq i64 %s, %lit
   br i1 %sm, label %yes, label %slow
 slow:
-  %r = call i64 @pith_cstring_eq(i64 %s, i64 %lit) memory(read)
+  %r = call i64 @pith_cstring_eq(i64 %s, i64 %lit) memory(read), !tbaa !21
   ret i64 %r
 yes:
   ret i64 1
@@ -553,7 +558,7 @@ w:
   store i32 %n, ptr %cp, align 4, !tbaa !5
   ret void
 s:
-  call void @pith_struct_retain(i64 %o) cold
+  call preserve_allcc void @cold.pith_struct_retain(i64 %o) cold, !tbaa !21
   ret void
 }
 define internal void @pith.struct_release(i64 %o) alwaysinline nounwind {
@@ -610,7 +615,7 @@ c:
   %go = and i1 %mok, %shd
   br i1 %go, label %w, label %e, !prof !0
 w:
-  call void @pith_share_into(i64 %o, i64 %a, i64 %b) cold
+  call preserve_allcc void @cold.pith_share_into(i64 %o, i64 %a, i64 %b) cold
   br label %e
 e:
   ret void
@@ -643,7 +648,7 @@ t:
   call void @llvm.trap()
   unreachable
 s:
-  %v = call i64 @pith_closure_get_fn(i64 %c) cold
+  %v = call preserve_allcc i64 @cold.pith_closure_get_fn(i64 %c) cold, !tbaa !21
   %vp = inttoptr i64 %v to ptr
   ret ptr %vp
 }
@@ -659,7 +664,7 @@ f:
   %v = load i64, ptr %ep, align 8, !tbaa !6
   ret i64 %v
 s:
-  %r = call i64 @pith_closure_get_env(i64 %c, i64 %i) cold
+  %r = call preserve_allcc i64 @cold.pith_closure_get_env(i64 %c, i64 %i) cold, !tbaa !21
   ret i64 %r
 }
 define internal void @pith.closure_set_env(i64 %c, i64 %i, i64 %v) alwaysinline nounwind {
@@ -674,7 +679,7 @@ f:
   store i64 %v, ptr %ep, align 8, !tbaa !6
   ret void
 s:
-  call void @pith_closure_set_env(i64 %c, i64 %i, i64 %v) cold
+  call preserve_allcc void @cold.pith_closure_set_env(i64 %c, i64 %i, i64 %v) cold
   ret void
 }
 define internal i64 @pith.float_to_int(double %f) alwaysinline nounwind {
@@ -686,22 +691,100 @@ c:
   %v = fptosi double %f to i64
   ret i64 %v
 s:
-  %r = call i64 @pith_float_to_int(double %f) cold
+  %r = call preserve_allcc i64 @cold.pith_float_to_int(double %f) cold, !tbaa !21
   ret i64 %r
 }
 
+; the cold calls. each goes through a stub that saves every register, like the
+; safepoint's, so a loop pays for one only when it takes it.
+define internal preserve_allcc i64 @cold.pith_byte_buffer_len(i64 %a0) noinline cold nounwind "frame-pointer"="all" {
+  %r = call i64 @pith_byte_buffer_len(i64 %a0)
+  ret i64 %r
+}
+define internal preserve_allcc i64 @cold.pith_byte_buffer_write_byte(i64 %a0, i64 %a1) noinline cold nounwind "frame-pointer"="all" {
+  %r = call i64 @pith_byte_buffer_write_byte(i64 %a0, i64 %a1)
+  ret i64 %r
+}
+define internal preserve_allcc i64 @cold.pith_bytes_data_ptr(i64 %a0) noinline cold nounwind "frame-pointer"="all" {
+  %r = call i64 @pith_bytes_data_ptr(i64 %a0)
+  ret i64 %r
+}
+define internal preserve_allcc i64 @cold.pith_bytes_get_strict(i64 %a0, i64 %a1) noinline cold nounwind "frame-pointer"="all" {
+  %r = call i64 @pith_bytes_get_strict(i64 %a0, i64 %a1)
+  ret i64 %r
+}
+define internal preserve_allcc i64 @cold.pith_bytes_len(i64 %a0) noinline cold nounwind "frame-pointer"="all" {
+  %r = call i64 @pith_bytes_len(i64 %a0)
+  ret i64 %r
+}
+define internal preserve_allcc i64 @cold.pith_bytes_mask_any4_16(i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5) noinline cold nounwind "frame-pointer"="all" {
+  %r = call i64 @pith_bytes_mask_any4_16(i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5)
+  ret i64 %r
+}
+define internal preserve_allcc i64 @cold.pith_bytes_mask_eq16(i64 %a0, i64 %a1, i64 %a2) noinline cold nounwind "frame-pointer"="all" {
+  %r = call i64 @pith_bytes_mask_eq16(i64 %a0, i64 %a1, i64 %a2)
+  ret i64 %r
+}
+define internal preserve_allcc i64 @cold.pith_bytes_mask_lt16(i64 %a0, i64 %a1, i64 %a2) noinline cold nounwind "frame-pointer"="all" {
+  %r = call i64 @pith_bytes_mask_lt16(i64 %a0, i64 %a1, i64 %a2)
+  ret i64 %r
+}
+define internal preserve_allcc i64 @cold.pith_closure_get_env(i64 %a0, i64 %a1) noinline cold nounwind "frame-pointer"="all" {
+  %r = call i64 @pith_closure_get_env(i64 %a0, i64 %a1)
+  ret i64 %r
+}
+define internal preserve_allcc i64 @cold.pith_closure_get_fn(i64 %a0) noinline cold nounwind "frame-pointer"="all" {
+  %r = call i64 @pith_closure_get_fn(i64 %a0)
+  ret i64 %r
+}
+define internal preserve_allcc void @cold.pith_closure_set_env(i64 %a0, i64 %a1, i64 %a2) noinline cold nounwind "frame-pointer"="all" {
+  call void @pith_closure_set_env(i64 %a0, i64 %a1, i64 %a2)
+  ret void
+}
+define internal preserve_allcc i64 @cold.pith_float_to_int(double %a0) noinline cold nounwind "frame-pointer"="all" {
+  %r = call i64 @pith_float_to_int(double %a0)
+  ret i64 %r
+}
+define internal preserve_allcc i64 @cold.pith_list_get_value_strict(i64 %a0, i64 %a1) noinline cold nounwind "frame-pointer"="all" {
+  %r = call i64 @pith_list_get_value_strict(i64 %a0, i64 %a1)
+  ret i64 %r
+}
+define internal preserve_allcc i64 @cold.pith_list_len(i64 %a0) noinline cold nounwind "frame-pointer"="all" {
+  %r = call i64 @pith_list_len(i64 %a0)
+  ret i64 %r
+}
+define internal preserve_allcc i64 @cold.pith_runtime_error(i64 %a0) noinline cold nounwind "frame-pointer"="all" {
+  %r = call i64 @pith_runtime_error(i64 %a0)
+  ret i64 %r
+}
+define internal preserve_allcc void @cold.pith_share_into(i64 %a0, i64 %a1, i64 %a2) noinline cold nounwind "frame-pointer"="all" {
+  call void @pith_share_into(i64 %a0, i64 %a1, i64 %a2)
+  ret void
+}
+define internal preserve_allcc void @cold.pith_struct_retain(i64 %a0) noinline cold nounwind "frame-pointer"="all" {
+  call void @pith_struct_retain(i64 %a0)
+  ret void
+}
+
+; what each access touches. list, bytes and string headers stand apart from
+; everything else, so a call that is known to leave them alone can say so with
+; !21 and a loop around it still reads each header once. tbaa tags survive
+; inlining, which alias scopes do not: inlining gives each copy new scopes.
 !0 = !{!"branch_weights", i32 1, i32 1048575}
 !9 = !{!"branch_weights", i32 1048575, i32 1}
 !8 = !{i64 0, i64 9223372036854775807}
 !10 = !{}
+!24 = !{!"branch_weights", i32 511, i32 1}
 !20 = !{!"pith"}
 !11 = !{!"header", !20, i64 0}
-!12 = !{!"element", !20, i64 0}
-!13 = !{!"field", !20, i64 0}
-!14 = !{!"struct header", !20, i64 0}
-!15 = !{!"count", !20, i64 0}
-!16 = !{!"closure", !20, i64 0}
-!17 = !{!"switch", !20, i64 0}
+!19 = !{!"not a header", !20, i64 0}
+!12 = !{!"element", !19, i64 0}
+!13 = !{!"field", !19, i64 0}
+!14 = !{!"struct header", !19, i64 0}
+!15 = !{!"count", !19, i64 0}
+!16 = !{!"closure", !19, i64 0}
+!17 = !{!"switch", !19, i64 0}
+!22 = !{!"buffer", !19, i64 0}
 !1 = !{!11, !11, i64 0}
 !2 = !{!12, !12, i64 0}
 !3 = !{!13, !13, i64 0}
@@ -709,3 +792,5 @@ s:
 !5 = !{!15, !15, i64 0}
 !6 = !{!16, !16, i64 0}
 !7 = !{!17, !17, i64 0}
+!18 = !{!22, !22, i64 0}
+!21 = !{!19, !19, i64 0}

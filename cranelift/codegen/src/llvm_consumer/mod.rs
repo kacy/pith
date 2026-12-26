@@ -96,7 +96,6 @@ struct Ctx<'a> {
     quarantine: bool,
     /// whether vectors hold four words, so that most loops repay a scan
     wide: bool,
-    unchecked: bool,
     entry_inits: Vec<String>,
     /// short functions with no loop that call nothing but these and inline
     /// runtime calls. a loop that calls one still counts as calling nothing.
@@ -236,7 +235,6 @@ pub fn emit(ir_text: &str, shards: usize) -> Result<LlvmModule, CompileError> {
         preempt: options.green_preempt,
         quarantine: options.quarantine,
         wide: wide_vectors(),
-        unchecked: std::env::var("PITH_LLVM_UNCHECKED").is_ok(),
         entry_inits: Vec::new(),
         leaves: HashSet::new(),
         keepers: HashMap::new(),
@@ -1769,11 +1767,6 @@ impl<'a> Func<'a> {
             // promise is not one to build undefined behaviour on
             let nsw = if c.kind == "V" { "" } else { " nsw" };
             let v = self.ins(&format!("{}{nsw} i64 {a}, {b}", &intrinsic[1..]));
-            return self.set(t[1], v);
-        }
-        // for measuring what the checks cost; never for real builds
-        if self.ctx.unchecked {
-            let v = self.ins(&format!("{} i64 {a}, {b}", &intrinsic[1..]));
             return self.set(t[1], v);
         }
         let pair = self.ins(&format!("call {{i64, i1}} @llvm.{intrinsic}.with.overflow.i64(i64 {a}, i64 {b})"));

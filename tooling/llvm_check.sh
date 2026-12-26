@@ -9,22 +9,6 @@
 
 set -euo pipefail
 
-# cases this backend is known to fail. any other failure fails the check, and so
-# does a listed case that passes: take it off the list.
-known=(
-  # it writes no symbol table, so a stack trace has no frames to name
-  backtrace_closure
-  backtrace_green_task
-  backtrace_http_handler_stderr
-  backtrace_oob
-  backtrace_osthread_task
-  backtrace_overflow
-  backtrace_stack_overflow_in_main
-  backtrace_stack_overflow_in_task
-  test_backtrace_isolated
-  test_http_handler_backtrace
-)
-
 for tool in clang opt llc; do
   command -v "$tool" >/dev/null || { echo "llvm-check needs $tool"; exit 1; }
 done
@@ -63,19 +47,11 @@ fails_anyway() {
 bad=0
 failed=$(cat "$work"/*.log | sed -n 's/^FAIL \([^ ]*\).*/\1/p' | sort -u)
 for name in $failed; do
-  if [[ " ${known[*]} " == *" $name "* ]]; then
-    continue
-  elif fails_anyway "$name"; then
+  if fails_anyway "$name"; then
     echo "skip $name: the default backend fails it here too"
   else
     echo "FAIL $name"
     grep -h -A 25 "^FAIL $name\b" "$work"/*.log | head -n 30
-    bad=1
-  fi
-done
-for name in "${known[@]}"; do
-  if ! grep -qx "$name" <<<"$failed"; then
-    echo "FAIL $name passes now: remove it from the list in tooling/llvm_check.sh"
     bad=1
   fi
 done

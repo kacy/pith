@@ -20,7 +20,7 @@ use crate::ir_consumer::inliner::{
 use crate::ir_symbols::{CC_REGISTER_TRACERS, INIT_GLOBALS, INIT_GLOBALS_PREFIX};
 use crate::runtime_imports::{runtime_decl, runtime_function_keys, RuntimeDecl};
 use crate::options::CompileOptions;
-use crate::CompileError;
+use crate::{CompileError, TargetCpu};
 use cranelift::prelude::types;
 use cranelift_module::{DataId, FuncId};
 use pith_runtime::abi::*;
@@ -92,6 +92,8 @@ struct Ctx<'a> {
     /// a `PITH_QUARANTINE` build: every access goes through a runtime call that
     /// can tell a freed object
     quarantine: bool,
+    /// whether vectors hold four words, so that most loops repay a scan
+    wide: bool,
     unchecked: bool,
     entry_inits: Vec<String>,
     /// short functions with no loop that call nothing but these and inline
@@ -99,6 +101,9 @@ struct Ctx<'a> {
     leaves: HashSet<&'a str>,
     /// functions that can't change a list, bytes or string header
     keepers: HashSet<&'a str>,
+    /// functions that only pass their arguments to a runtime call: its name and
+    /// the kind of its result
+    forwards: HashMap<&'a str, (&'a str, &'a str)>,
 }
 
 fn sym(name: &str) -> String {
@@ -186,6 +191,13 @@ fn prelude() -> String {
     text
 }
 
+fn wide_vectors() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return matches!(TargetCpu::from_env(), Ok(TargetCpu::Native)) && std::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
 /// Lower IR text to LLVM modules: `shards` of them, or as many as the size asks
 /// for when that is 0.
 pub fn emit(ir_text: &str, shards: usize) -> Result<LlvmModule, CompileError> {
@@ -218,10 +230,12 @@ pub fn emit(ir_text: &str, shards: usize) -> Result<LlvmModule, CompileError> {
         .collect(),
         preempt: options.green_preempt,
         quarantine: options.quarantine,
+        wide: wide_vectors(),
         unchecked: std::env::var("PITH_LLVM_UNCHECKED").is_ok(),
         entry_inits: Vec::new(),
         leaves: HashSet::new(),
         keepers: HashSet::new(),
+        forwards: HashMap::new(),
     };
     let mut order: Vec<&IrFunction> = Vec::new();
     for f in &functions {
@@ -331,6 +345,8 @@ pub fn emit(ir_text: &str, shards: usize) -> Result<LlvmModule, CompileError> {
     let global_ids: HashMap<String, DataId> =
         ctx.globals.keys().map(|n| (n.clone(), DataId::from_u32(0))).collect();
     let closures = build_closure_opt_ctx(&functions, &func_ids, &global_ids, &ctx.structs);
+
+    ctx.forwards = order.iter().filter_map(|f| Some((f.name, forward(f, &ctx)?))).collect();
 
     // a leaf may call an earlier-found leaf, so look until nothing is added
     loop {
@@ -472,9 +488,8 @@ pub fn emit(ir_text: &str, shards: usize) -> Result<LlvmModule, CompileError> {
     Ok(LlvmModule { shards: out, functions: order.len() })
 }
 
-/// The variables that hold floats: some store gives one a float, and every other
-/// gives it a float or a struct field, whose type the text leaves out. Assume
-/// that all do, and drop one at a store of anything else until no more go.
+/// The variables every store gives a float. Assume that all are, and drop one at
+/// a store of anything else until no more go.
 fn float_vars(toks: &[Vec<&str>], vars: &HashSet<String>) -> HashSet<String> {
     let mut defs: HashMap<&str, &Vec<&str>> = HashMap::new();
     let mut stores: Vec<(&str, &str)> = Vec::new();
@@ -485,29 +500,18 @@ fn float_vars(toks: &[Vec<&str>], vars: &HashSet<String>) -> HashSet<String> {
             _ => drop(defs.insert(t[1], t)),
         }
     }
-    // whether a register holds a float, when only a field leaves that open
-    let float = |r: &str, floats: &HashSet<String>, field: bool| {
-        defs.get(r).is_some_and(|d| match d[0] {
-            "fadd" | "fsub" | "fmul" | "fdiv" | "fconst" => true,
-            "field" => field,
-            "load" => floats.contains(d[2]),
-            "call" => d.get(3) == Some(&"float"),
-            _ => false,
-        })
-    };
-    let mut floats: HashSet<String> = HashSet::new();
-    loop {
-        let more: Vec<&str> =
-            stores.iter().filter(|(v, r)| vars.contains(*v) && !floats.contains(*v) && float(r, &floats, false)).map(|s| s.0).collect();
-        if more.is_empty() {
-            break;
-        }
-        floats.extend(more.into_iter().map(str::to_string));
-    }
+    let mut floats: HashSet<String> = stores.iter().filter(|(v, _)| vars.contains(*v)).map(|(v, _)| v.to_string()).collect();
     loop {
         let before = floats.len();
         for (v, r) in &stores {
-            if !float(r, &floats, true) {
+            let float = defs.get(r).is_some_and(|d| match d[0] {
+                "fadd" | "fsub" | "fmul" | "fdiv" | "fconst" => true,
+                "load" => floats.contains(d[2]),
+                "field" => d.get(4) == Some(&"float"),
+                "call" => d.get(3) == Some(&"float"),
+                _ => false,
+            });
+            if !float {
                 floats.remove(*v);
             }
         }
@@ -522,6 +526,20 @@ fn float_vars(toks: &[Vec<&str>], vars: &HashSet<String>) -> HashSet<String> {
 fn locals<'f>(f: &'f IrFunction<'_>) -> HashSet<&'f str> {
     let stored = f.body.iter().filter_map(|line| line.trim_start().strip_prefix("store ")?.split_whitespace().next());
     f.params.iter().map(String::as_str).chain(stored).collect()
+}
+
+/// The runtime call a function stands for, and the kind of its result, when it
+/// does nothing but pass its arguments on.
+fn forward<'a>(f: &IrFunction<'a>, ctx: &Ctx<'_>) -> Option<(&'a str, &'a str)> {
+    let code: Vec<Vec<&str>> =
+        f.body.iter().map(|l| l.split_whitespace().collect::<Vec<_>>()).filter(|t| !matches!(t.first(), None | Some(&("loc" | "param")))).collect();
+    let n = f.params.len();
+    let (loads, rest) = code.split_at_checked(n)?;
+    let [call, ret, ..] = rest else { return None };
+    let passes = loads.iter().zip(&f.params).all(|(t, p)| t[0] == "load" && t[2] == p);
+    let is_call = call[0] == "call" && call[4].parse() == Ok(n) && call[5..].iter().eq(loads.iter().map(|t| &t[1]));
+    let known = !ctx.funcs.contains_key(call.get(2)?) && !ctx.globals.contains_key(call[2]) && runtime_decl(call[2]).is_some();
+    (passes && is_call && known && ret[0] == "ret" && ret[1] == call[1] && !f.params.iter().any(|p| p == call[2])).then(|| (call[2], call[3]))
 }
 
 /// Whether a function runs a few instructions and returns: no jump back, and no
@@ -587,6 +605,12 @@ fn header_keepers<'a>(order: &[&IrFunction<'a>], ctx: &Ctx<'_>) -> HashSet<&'a s
 }
 
 impl Ctx<'_> {
+    /// Whether a call to `name` reaches the runtime, not a function or a closure
+    /// of the program's own.
+    fn is_builtin(&self, name: &str, vars: &HashSet<String>) -> bool {
+        !self.funcs.contains_key(name) && !self.globals.contains_key(name) && !vars.contains(name)
+    }
+
     /// The mark for a call to `name`, if it leaves headers alone.
     fn keeps(&self, name: &str) -> &'static str {
         let known = if self.funcs.contains_key(name) { self.keepers.contains(name) } else { self.keeps.contains(name) };
@@ -632,6 +656,8 @@ struct Func<'a> {
     vouched: HashSet<String>,
     /// labels on rare paths
     cold: HashSet<&'a str>,
+    /// the header of the counted loop each line tests for
+    tests: HashMap<usize, &'a str>,
     /// variables whose only value is a string literal, and its first two bytes
     literal_vars: HashMap<&'a str, [u8; 2]>,
 }
@@ -643,16 +669,35 @@ const SCAN_PASSES: usize = 32;
 /// Longest such loop, in IR lines.
 const MAX_BATCHED_LINES: usize = 256;
 
-/// `while iv < bound` counting up by one, where nothing in the loop writes the
-/// bound and nothing but the last step writes the counter.
+/// A loop whose counter goes up by one on every pass, tested against a bound
+/// that nothing in the loop changes.
+#[derive(Clone)]
 struct Counted<'a> {
     iv: &'a str,
-    /// a variable, or a constant in decimal
-    bound: Result<&'a str, &'a str>,
-    exit: &'a str,
+    bound: Bound<'a>,
+    /// whether the pass where the counter equals the bound runs too
+    last: bool,
+    /// the line of the test and the label it goes to while the loop lasts
     test: usize,
-    /// lines of the loop, header label to the jump back
+    stay: &'a str,
+    /// where a failed test goes, for a loop that tests before each pass. a
+    /// `None` tests after one, and always runs the first.
+    exit: Option<&'a str>,
+    /// registers that hold the next pass's counter
+    steps: Vec<&'a str>,
+    /// how far each line finds the counter from where the pass began it
+    moved: Vec<Option<i64>>,
+    /// lines of the loop, header label to the last jump back
     lines: std::ops::Range<usize>,
+}
+
+#[derive(Clone, Copy)]
+enum Bound<'a> {
+    Var(&'a str),
+    Const(&'a str),
+    /// the length of what a variable holds, by the prelude function that reads
+    /// it, plus a constant
+    Len(&'static str, &'a str, i64),
 }
 
 /// How large a value can get during one batch, as a recipe the outer loop
@@ -698,39 +743,86 @@ struct Copied<'a> {
     inside: HashMap<usize, String>,
 }
 
-/// An element read or store at `counter + offset` in a list or bytes variable
-/// the loop does not reassign.
+/// An element read or store at `counter + offset` in a list, bytes or string
+/// variable the loop does not reassign.
 struct Access<'a> {
     line: usize,
     var: &'a str,
     offset: i64,
-    bytes: bool,
+    kind: Kind,
     store: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    List,
+    Bytes,
+    Text,
+}
+
+/// What a runtime call reads or stores one element of.
+fn element_call(name: &str) -> Option<(Kind, bool)> {
+    match name {
+        "pith_list_get_value_strict" | "pith_list_get_value" | "pith_list_get_value_unchecked"
+        | "pith_list_get_opt_pair" => Some((Kind::List, false)),
+        "bytes_get_strict" | "bytes_get" => Some((Kind::Bytes, false)),
+        "byte_at" | "pith_cstring_byte_at" | "pith_cstring_byte_at_strict" => Some((Kind::Text, false)),
+        _ => LIST_STORES.contains(&name).then_some((Kind::List, true)),
+    }
+}
+
+/// The prelude function that inlines a length call.
+fn length_call(name: &str) -> Option<&'static str> {
+    match name {
+        "pith_list_len" => Some("list_len"),
+        "bytes_len" => Some("bytes_len"),
+        "string_len" | "pith_cstring_len" => Some("str_len"),
+        _ => None,
+    }
+}
+
+/// A runtime call's name and arguments.
+fn runtime_call<'t, 'a>(t: &'t [&'a str]) -> Option<(&'a str, &'t [&'a str])> {
+    match t.first() {
+        Some(&"call") => Some((t[2], &t[5..])),
+        Some(&"rcall") => Some((t[3], &t[6..])),
+        _ => None,
+    }
 }
 
 /// Bounds the values in one counted loop. A value with no bound has none
 /// (`None`), and an operation that needs it keeps its check.
 struct Sizes<'t, 'a> {
     region: &'t [Vec<&'a str>],
-    iv: &'a str,
-    /// what each register holds; `None` for one written twice
-    defs: HashMap<&'a str, Option<&'t Vec<&'a str>>>,
+    counted: &'t Counted<'a>,
+    defs: Defs<'a>,
     /// this function's variables. another task may write a global mid-batch.
     vars: &'t HashSet<String>,
+    ctx: &'t Ctx<'t>,
     busy: Vec<&'a str>,
     /// element reads whose size a scan can find: the list variable and offset
     scans: HashMap<&'a str, (&'a str, i64)>,
 }
 
-impl<'t, 'a> Sizes<'t, 'a> {
-    fn new(region: &'t [Vec<&'a str>], iv: &'a str, vars: &'t HashSet<String>) -> Self {
-        let mut defs = HashMap::new();
-        for t in region {
-            if t.len() > 1 && !matches!(t[0], "store" | "label" | "jmp" | "brif" | "loc" | "sstore") {
-                defs.entry(t[1]).and_modify(|d| *d = None).or_insert(Some(t));
+/// The line that writes each register; `None` for one written twice.
+type Defs<'a> = HashMap<&'a str, Option<usize>>;
+
+fn definitions<'a>(region: &[Vec<&'a str>]) -> Defs<'a> {
+    let mut defs = HashMap::new();
+    for (line, t) in region.iter().enumerate() {
+        if t.len() > 1 && !matches!(t[0], "store" | "label" | "jmp" | "brif" | "loc" | "sstore" | "ret" | "ret2") {
+            let pair = (t[0] == "rcall").then(|| t[2]);
+            for r in std::iter::once(t[1]).chain(pair) {
+                defs.entry(r).and_modify(|d| *d = None).or_insert(Some(line));
             }
         }
-        Sizes { region, iv, defs, vars, busy: Vec::new(), scans: HashMap::new() }
+    }
+    defs
+}
+
+impl<'t, 'a> Sizes<'t, 'a> {
+    fn new(region: &'t [Vec<&'a str>], counted: &'t Counted<'a>, vars: &'t HashSet<String>, ctx: &'t Ctx<'t>) -> Self {
+        Sizes { region, counted, defs: definitions(region), vars, ctx, busy: Vec::new(), scans: HashMap::new() }
     }
 
     fn join(a: Size, b: Size, how: fn(Box<Size>, Box<Size>) -> Size) -> Size {
@@ -738,7 +830,11 @@ impl<'t, 'a> Sizes<'t, 'a> {
     }
 
     fn def(&self, r: &str) -> Option<&'t Vec<&'a str>> {
-        self.defs.get(r).copied().flatten()
+        self.region.get(self.defs.get(r).copied().flatten()?)
+    }
+
+    fn constant(&self, r: &str) -> Option<i64> {
+        self.def(r).filter(|d| d[0] == "iconst").and_then(|d| d[2].parse().ok())
     }
 
     fn reg(&mut self, r: &str) -> Option<Size> {
@@ -746,6 +842,10 @@ impl<'t, 'a> Sizes<'t, 'a> {
         match t[0] {
             "iconst" => Some(Size::Const(t[2].parse::<i64>().ok()?.unsigned_abs())),
             "load" => self.var(t[2]),
+            "shl" => {
+                let by = self.constant(t[3]).filter(|k| (0..63).contains(k))?;
+                Some(Self::join(self.reg(t[2])?, Size::Const(1 << by), Size::Mul))
+            }
             "addc" | "subc" | "addnsw" => Some(Self::join(self.reg(t[2])?, self.reg(t[3])?, Size::Add)),
             "mulc" => Some(Self::join(self.reg(t[2])?, self.reg(t[3])?, Size::Mul)),
             "div" => self.reg(t[2]),
@@ -764,6 +864,7 @@ impl<'t, 'a> Sizes<'t, 'a> {
                 let (var, offset) = self.scans[r];
                 Some(Size::Scan(var.to_string(), offset))
             }
+            "call" if !self.ctx.is_builtin(t[2], self.vars) => None,
             "call" => match t[2] {
                 "bytes_get" | "bytes_get_strict" | "byte_at" | "pith_cstring_byte_at" | "pith_cstring_byte_at_strict" => {
                     Some(Size::Const(256))
@@ -780,24 +881,26 @@ impl<'t, 'a> Sizes<'t, 'a> {
         self.region.iter().enumerate().filter(move |(_, t)| t.first() == Some(&"store") && t[1] == v)
     }
 
-    /// `k` when the register holds counter + k at line `at` of the region.
+    /// `k` when the register holds counter + k at line `at` of the region, for
+    /// the counter the pass began with.
     fn offset(&self, r: &str, at: usize) -> Option<i64> {
         let t = self.def(r)?;
-        let constant = |r: &str| self.def(r).filter(|d| d[0] == "iconst").and_then(|d| d[2].parse::<i64>().ok());
         let k = match t[0] {
-            "load" if t[2] == self.iv => 0,
+            "load" if t[2] == self.counted.iv => self.counted.moved[self.defs[r]?]?,
             "load" if self.vars.contains(t[2]) => {
                 // a copy of the counter, made on every pass ahead of this read
                 let mut stores = self.stores(t[2]);
                 let (line, store) = stores.next()?;
-                let straight = self.region[1..line].iter().filter(|t| t.first() == Some(&"label")).count() == 1;
+                let entry = self.region.iter().position(|t| t.first() == Some(&"label") && t[1] == self.counted.stay)?;
+                let entry = if self.counted.exit.is_some() { entry } else { 0 };
+                let straight = line > entry && !self.region[entry + 1..line].iter().any(|t| t.first() == Some(&"label"));
                 if stores.next().is_some() || !straight || line > at {
                     return None;
                 }
                 self.offset(store[2], line)?
             }
-            "addc" | "add" | "addnsw" => self.offset(t[2], at)?.checked_add(constant(t[3])?)?,
-            "subc" | "sub" => self.offset(t[2], at)?.checked_sub(constant(t[3])?)?,
+            "addc" | "add" | "addnsw" => self.offset(t[2], at)?.checked_add(self.constant(t[3])?)?,
+            "subc" | "sub" => self.offset(t[2], at)?.checked_sub(self.constant(t[3])?)?,
             _ => return None,
         };
         (k.unsigned_abs() < 1 << 20).then_some(k)
@@ -806,34 +909,26 @@ impl<'t, 'a> Sizes<'t, 'a> {
     /// The accesses one test per batch can cover.
     fn accesses(&self) -> Vec<Access<'a>> {
         let mut found = Vec::new();
-        for (line, t) in self.region.iter().enumerate().filter(|(_, t)| t.first() == Some(&"call")) {
-            let (bytes, store) = match t[2] {
-                "pith_list_get_value_strict" | "pith_list_get_value" | "pith_list_get_value_unchecked" => (false, false),
-                "bytes_get_strict" | "bytes_get" => (true, false),
-                name if LIST_STORES.contains(&name) => (false, true),
-                _ => continue,
-            };
-            let Some(from) = self.def(t[5]).filter(|d| d[0] == "load" && self.vars.contains(d[2])) else { continue };
-            if self.stores(from[2]).next().is_some() {
-                continue;
-            }
-            if let Some(offset) = self.offset(t[6], line) {
-                found.push(Access { line, var: from[2], offset, bytes, store });
+        let mut releases = false;
+        for (line, t) in self.region.iter().enumerate() {
+            let Some((name, args)) = runtime_call(t) else { continue };
+            let Some((kind, store)) = element_call(name).filter(|_| self.ctx.is_builtin(name, self.vars)) else { continue };
+            let from = self.def(args[0]).filter(|d| d[0] == "load" && self.vars.contains(d[2]) && self.stores(d[2]).next().is_none());
+            match from.and_then(|d| Some((d[2], self.offset(args[1], line)?))) {
+                Some((var, offset)) => found.push(Access { line, var, offset, kind, store }),
+                // a store that may release the old element could free a list this
+                // loop only borrows, unless the test shows that it holds plain words
+                None => releases |= store && !name.contains("scalar"),
             }
         }
-        // a store that may release the old element could free a list this loop
-        // only borrows, unless the test above shows that it holds plain words
-        let releases = self.region.iter().enumerate().any(|(line, t)| {
-            t.first() == Some(&"call") && LIST_STORES.contains(&t[2]) && !t[2].contains("scalar")
-                && !found.iter().any(|a| a.line == line)
-        });
         if releases { Vec::new() } else { found }
     }
 
     /// The checked operations with a bound, and the bounds.
     fn covered(&mut self) -> (HashSet<&'a str>, Vec<Size>) {
         let region = self.region;
-        let checked = region.iter().filter(|t| matches!(t.first(), Some(&("addc" | "subc" | "mulc"))));
+        let steps = self.counted.steps.clone();
+        let checked = region.iter().filter(|t| matches!(t.first(), Some(&("addc" | "subc" | "mulc"))) && !steps.contains(&t[1]));
         checked.filter_map(|t| Some((t[1], self.reg(t[1])?))).unzip()
     }
 
@@ -845,24 +940,33 @@ impl<'t, 'a> Sizes<'t, 'a> {
     fn scan(&mut self, accesses: &[Access<'a>]) -> Option<Vec<(&'a str, &'a str)>> {
         let covers = |line: usize| accesses.iter().any(|a| a.line == line);
         let simple = self.region.iter().enumerate().all(|(line, t)| match t.first().copied() {
-            Some("call") => covers(line) || matches!(t[2], "min" | "max"),
+            Some("call") => covers(line) || matches!(t[2], "min" | "max") || length_call(t[2]).is_some(),
+            Some("rcall") => covers(line),
             Some("sstore" | "div" | "mod") => false,
             _ => true,
         });
         let region = self.region;
         let ints: Vec<&Access<'a>> =
-            accesses.iter().filter(|a| !a.bytes && !a.store && region[a.line][3] != "float").collect();
+            accesses.iter().filter(|a| a.kind == Kind::List && !a.store && region[a.line][3] != "float" && region[a.line][0] == "call").collect();
         let stores = || accesses.iter().filter(|a| a.store);
         let kept = |a: &Access<'a>| stores().filter(|s| s.var == a.var).all(|s| s.offset == a.offset && s.line > a.line);
         if !simple || ints.is_empty() || !ints.iter().all(|a| kept(a)) {
             return None;
         }
-        let checks = region.iter().filter(|t| matches!(t.first(), Some(&("addc" | "subc" | "mulc")))).count();
+        let steps = &self.counted.steps;
+        let checks = region.iter().filter(|t| matches!(t.first(), Some(&("addc" | "subc" | "mulc"))) && !steps.contains(&t[1])).count();
         if self.covered().0.len() == checks {
             return None;
         }
         self.scans = ints.iter().map(|a| (region[a.line][1], (a.var, a.offset))).collect();
-        if self.covered().0.len() != checks {
+        let (covered, tests) = self.covered();
+        let mut needed = std::collections::BTreeSet::new();
+        tests.iter().for_each(|t| t.scans(&mut needed));
+        // two words at a time, only a straight loop from one list into another
+        // makes up for reading the list twice
+        let straight = region.iter().filter(|t| t.first() == Some(&"brif")).count() == 1;
+        let worth = self.ctx.wide || needed.len() == 1 && straight && stores().next().is_some();
+        if covered.len() != checks || !worth {
             self.scans.clear();
             return None;
         }
@@ -870,7 +974,7 @@ impl<'t, 'a> Sizes<'t, 'a> {
     }
 
     fn var(&mut self, v: &'a str) -> Option<Size> {
-        if v == self.iv {
+        if v == self.counted.iv {
             return Some(Size::Counter);
         }
         if self.busy.contains(&v) || !self.vars.contains(v) {
@@ -904,71 +1008,226 @@ impl<'t, 'a> Sizes<'t, 'a> {
     }
 }
 
-/// The innermost counted loops short enough, and free enough of calls, to run
-/// a batch of passes unpolled, by header label. A loop is the run of lines
-/// from a label to the one jump back to it.
-fn counted_loops<'a>(
-    toks: &[Vec<&'a str>],
-    inline: impl Fn(&str) -> bool,
-    local: impl Fn(&str) -> bool,
-) -> HashMap<&'a str, Counted<'a>> {
-    let mut at: HashMap<&str, usize> = HashMap::new();
-    let mut back: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for (i, t) in toks.iter().enumerate() {
-        let targets = match t.first().copied() {
-            Some("label") => {
-                at.insert(t[1], i);
-                continue;
-            }
-            Some("jmp") => &t[1..2],
-            Some("brif") => &t[2..4],
-            _ => continue,
-        };
-        for target in targets {
-            if let Some(&start) = at.get(*target) {
-                back.entry(start).or_default().push(i);
+/// Where the jumps of a function go.
+struct Jumps<'a> {
+    /// first and last line that jumps to each label
+    from: HashMap<&'a str, (usize, usize)>,
+    /// each loop: the header's line and the line of the last jump back
+    back: BTreeMap<usize, usize>,
+}
+
+impl<'a> Jumps<'a> {
+    fn new(toks: &[Vec<&'a str>]) -> Self {
+        let mut label = HashMap::new();
+        for (i, t) in toks.iter().enumerate().filter(|(_, t)| t.first() == Some(&"label")) {
+            label.insert(t[1], i);
+        }
+        let mut from: HashMap<&str, (usize, usize)> = HashMap::new();
+        let mut back = BTreeMap::new();
+        for (i, t) in toks.iter().enumerate() {
+            for target in targets(t) {
+                from.entry(target).and_modify(|f| f.1 = i).or_insert((i, i));
+                if let Some(&start) = label.get(target).filter(|&&start| start < i) {
+                    back.insert(start, i);
+                }
             }
         }
+        Jumps { from, back }
     }
+}
+
+/// The labels a line can jump to.
+fn targets<'t, 'a>(t: &'t [&'a str]) -> &'t [&'a str] {
+    match t.first() {
+        Some(&"jmp") => &t[1..2],
+        Some(&"brif") => &t[2..4],
+        _ => &[],
+    }
+}
+
+/// Follow a loop body from line `from` to the jumps back to its header. Gives
+/// how far each line finds `iv` from where the pass began it and the registers
+/// that step it, or `None` when some pass does not step it by exactly one. The
+/// flag tells whether any jump back was reached.
+fn follow<'a>(region: &[Vec<&'a str>], defs: &Defs<'a>, iv: &str, from: usize) -> Option<(Vec<Option<i64>>, Vec<&'a str>, bool)> {
+    const UNKNOWN: i64 = -1;
+    let mut moved = vec![None; region.len()];
+    let mut steps = Vec::new();
+    let mut at: HashMap<&str, i64> = HashMap::new();
+    let (mut now, mut loops) = (None, false);
+    for (line, t) in region.iter().enumerate().skip(from) {
+        let Some(&op) = t.first() else { continue };
+        if op == "label" {
+            now = match (now, at.get(t[1]).copied()) {
+                (Some(a), Some(b)) if a != b => Some(UNKNOWN),
+                (a, b) => a.or(b),
+            };
+        }
+        if line == from {
+            now = Some(0);
+        }
+        moved[line] = now.filter(|&k| k != UNKNOWN);
+        let Some(k) = now else { continue };
+        for target in targets(t) {
+            if *target == region[0][1] {
+                if op != "jmp" || k != 1 {
+                    return None;
+                }
+                loops = true;
+            }
+            at.entry(target).and_modify(|b| if *b != k { *b = UNKNOWN }).or_insert(k);
+        }
+        if matches!(op, "jmp" | "brif" | "ret" | "ret2") {
+            now = None;
+        }
+        if op == "store" && t[1] == iv {
+            let find = |r: &str| defs.get(r).copied().flatten();
+            let step = &region[find(t[2])?];
+            let own = |r: &str| find(r).is_some_and(|l| region[l][0] == "load" && region[l][2] == iv && moved[l] == Some(0));
+            let one = |r: &str| find(r).is_some_and(|l| region[l][0] == "iconst" && region[l][2] == "1");
+            let adds = matches!(step[0], "add" | "addc" | "addnsw");
+            if k != 0 || !adds || !(own(step[2]) && one(step[3]) || one(step[2]) && own(step[3])) {
+                return None;
+            }
+            steps.push(step[1]);
+            now = Some(1);
+        }
+    }
+    Some((moved, steps, loops))
+}
+
+/// The line of a loop's first test: past loads and compares only, through jumps
+/// that are always taken, as in `while true: if i >= n: break`.
+fn first_test(region: &[Vec<&str>], defs: &Defs<'_>, builtin: &impl Fn(&str) -> bool) -> Option<usize> {
+    let label = |name: &str| region.iter().position(|t| t.first() == Some(&"label") && t[1] == name);
+    let mut line = 1;
+    while line < region.len() {
+        let t = &region[line];
+        line = match t.first().copied() {
+            None | Some("loc" | "load" | "iconst" | "label" | "lt" | "gt" | "lte" | "gte" | "subc" | "sub") => line + 1,
+            Some("call") if length_call(t[2]).is_some() && builtin(t[2]) => line + 1,
+            Some("jmp") => label(t[1]).filter(|&to| to > line)?,
+            Some("brif") => {
+                let always = defs.get(t[1]).copied().flatten().is_some_and(|d| region[d][0] == "iconst" && region[d][2] != "0");
+                if !always {
+                    return Some(line);
+                }
+                label(t[2]).filter(|&to| to > line)?
+            }
+            _ => return None,
+        };
+    }
+    None
+}
+
+/// The innermost counted loops short enough, and free enough of calls, to run
+/// a batch of passes unpolled, by header label. A loop is the run of lines from
+/// a label to the last jump back to it.
+fn counted_loops<'a>(toks: &[Vec<&'a str>], jumps: &Jumps<'a>, ctx: &Ctx<'_>, vars: &HashSet<String>) -> HashMap<&'a str, Counted<'a>> {
+    let mut used: HashMap<&str, (usize, usize)> = HashMap::new();
+    for (i, t) in toks.iter().enumerate().filter(|(_, t)| !t.is_empty()) {
+        for r in uses(t) {
+            used.entry(r).and_modify(|u| u.1 = i).or_insert((i, i));
+        }
+    }
+    let within = |span: Option<&(usize, usize)>, start: usize, end: usize| span.is_none_or(|s| s.0 >= start && s.1 <= end);
     let mut found = HashMap::new();
-    for (&start, jumps) in &back {
-        let &[end] = &jumps[..] else { continue };
-        let region = &toks[start..end];
+    for (&start, &end) in &jumps.back {
+        let region = &toks[start..=end];
         let calls = region.iter().any(|t| match t.first().copied() {
-            Some("call") => !inline(t[2]),
-            Some("rcall") => t[3] != "pith_list_get_opt_pair",
+            Some("call") => !ctx.steady_call(t[2]) || vars.contains(t[2]),
+            Some("rcall") => t[3] != "pith_list_get_opt_pair" || !ctx.is_builtin(t[3], vars),
             Some("calli" | "callc" | "concat" | "concatn" | "appendn" | "salloc" | "closure_ref") => true,
             _ => false,
         });
-        let innermost = back.range(start + 1..=end).next().is_none();
-        if calls || !innermost || toks[end][0] != "jmp" || region.len() > MAX_BATCHED_LINES {
+        let innermost = jumps.back.range(start + 1..=end).next().is_none();
+        if calls || !innermost || region.len() > MAX_BATCHED_LINES {
             continue;
         }
-        let code = |range: std::ops::Range<usize>| range.filter(|&i| toks[i].first().is_some_and(|o| *o != "loc"));
-        let head: Vec<usize> = code(start + 1..end).take(4).collect();
-        let tail: Vec<usize> = code(start + 1..end).rev().take(4).collect();
-        let (&[a, b, lt, br], &[store, add, one, load]) = (&head[..], &tail[..]) else { continue };
-        let (a, b, lt, br) = (&toks[a], &toks[b], &toks[lt], (&toks[br], br));
-        let (store, add, one, load) = (&toks[store], &toks[add], &toks[one], &toks[load]);
-        let iv = a.get(2).copied().unwrap_or("");
-        let writes = |v: &str| region.iter().filter(|t| t.first() == Some(&"store") && t[1] == v).count();
-        let bound = match b[0] {
-            "load" if local(b[2]) && writes(b[2]) == 0 => Ok(b[2]),
-            "iconst" => Err(b[2]),
-            _ => continue,
-        };
-        if a[0] == "load" && local(iv) && writes(iv) == 1
-            && lt[0] == "lt" && lt[2] == a[1] && lt[3] == b[1]
-            && br.0[0] == "brif" && br.0[1] == lt[1]
-            && load[0] == "load" && load[2] == iv
-            && one[0] == "iconst" && one[2] == "1"
-            && add[0] == "addnsw" && add[2] == load[1] && add[3] == one[1]
-            && store[0] == "store" && store[1] == iv && store[2] == add[1]
-        {
-            found.insert(toks[start][1], Counted { iv, bound, exit: br.0[3], test: br.1, lines: start..end + 1 });
+        // one way in, and nothing computed in the loop used after it
+        let closed = region[1..].iter().filter(|t| t.first() == Some(&"label")).all(|t| within(jumps.from.get(t[1]), start, end));
+        let defs = definitions(region);
+        if !closed || !defs.keys().all(|r| within(used.get(r), start, end)) {
+            continue;
+        }
+        if let Some(mut c) = counted(region, &defs, ctx, vars) {
+            c.test += start;
+            c.lines = start..end + 1;
+            found.insert(toks[start][1], c);
         }
     }
     found
+}
+
+fn counted<'a>(region: &[Vec<&'a str>], defs: &Defs<'a>, ctx: &Ctx<'_>, vars: &HashSet<String>) -> Option<Counted<'a>> {
+    let builtin = |name: &str| ctx.is_builtin(name, vars);
+    let def = |r: &str| Some(&region[defs.get(r).copied().flatten()?]);
+    let label = |name: &str| region.iter().position(|t| t.first() == Some(&"label") && t[1] == name);
+    let fixed = |v: &str| vars.contains(v) && !region.iter().any(|t| t.first() == Some(&"store") && t[1] == v);
+    // a store that releases an element could free the list being measured
+    let frees = || region.iter().any(|t| t.first() == Some(&"call") && LIST_STORES.contains(&t[2]) && !t[2].contains("scalar"));
+    let length = |r: &str, more: i64| {
+        let t = def(r).filter(|t| t[0] == "call" && builtin(t[2]) && !frees())?;
+        let read = length_call(t[2])?;
+        let of = def(t[5]).filter(|d| d[0] == "load" && fixed(d[2]))?;
+        Some(Bound::Len(read, of[2], more))
+    };
+    let bound = |r: &str| {
+        let t = def(r)?;
+        match t[0] {
+            "load" if fixed(t[2]) => Some(Bound::Var(t[2])),
+            "iconst" => Some(Bound::Const(t[2])),
+            "call" => length(r, 0),
+            // a length is never negative, so taking a little off can't overflow
+            "subc" | "sub" => {
+                let less = def(t[3]).filter(|d| d[0] == "iconst")?[2].parse::<i64>().ok()?;
+                length(t[2], -less).filter(|_| (0..1 << 20).contains(&less))
+            }
+            _ => None,
+        }
+    };
+    let counter = |r: &str| def(r).filter(|t| t[0] == "load" && vars.contains(t[2]) && !fixed(t[2])).map(|t| t[2]);
+    // a compare as (counter, operator, bound)
+    let compare = |r: &str| {
+        let t = def(r)?;
+        let turned = match t[0] { "lt" => "gt", "gt" => "lt", "lte" => "gte", "gte" => "lte", _ => return None };
+        match (counter(t[2]), bound(t[3])) {
+            (Some(iv), Some(n)) => Some((iv, t[0], n)),
+            _ => Some((counter(t[3])?, turned, bound(t[2])?)),
+        }
+    };
+    let leaves = |to: &str, iv: &str| label(to).is_none_or(|l| follow(region, defs, iv, l).is_some_and(|f| !f.2));
+    let build = |test: usize, iv, bound, last, stay, exit| {
+        let from = if exit { label(stay)? } else { 0 };
+        let (mut moved, steps, loops) = follow(region, defs, iv, from)?;
+        // the lines up to the test run before any step
+        moved[..from].fill(Some(0));
+        let out = targets(&region[test]).iter().copied().find(|to| *to != stay)?;
+        let exit = exit.then_some(out);
+        (loops && leaves(out, iv)).then_some(Counted { iv, bound, last, test, stay, exit, steps, moved, lines: 0..0 })
+    };
+    let first = first_test(region, defs, &builtin).and_then(|test| {
+        let t = &region[test];
+        let (iv, op, n) = compare(t[1])?;
+        // the exit skips whatever the header computes, so that can only be the bound
+        let sums = region[..test].iter().filter(|t| matches!(t.first(), Some(&("subc" | "sub")))).count();
+        if sums > usize::from(matches!(n, Bound::Len(_, _, more) if more != 0)) {
+            return None;
+        }
+        let (stay, last) = match op { "lt" => (t[2], false), "lte" => (t[2], true), "gte" => (t[3], false), _ => (t[3], true) };
+        build(test, iv, n, last, stay, true)
+    });
+    first.or_else(|| {
+        // `for i in a..=b` tests for the last pass just ahead of its one step
+        let code: Vec<usize> = (0..region.len()).rev().filter(|&i| region[i].first().is_some_and(|o| *o != "loc")).take(6).collect();
+        let &[_, store, _, _, step, test] = &code[..] else { return None };
+        let (store, step, t) = (&region[store], &region[step], &region[test]);
+        if store[0] != "store" || step[0] != "label" || t[0] != "brif" || t[2] != step[1] {
+            return None;
+        }
+        let (iv, op, n) = compare(t[1])?;
+        if op != "lt" || iv != store[1] { None } else { build(test, iv, n, false, t[2], false) }
+    })
 }
 
 /// Runtime calls that are a few inline instructions, or a scan that is short
@@ -1008,6 +1267,7 @@ impl<'a> Func<'a> {
             scanned: HashMap::new(),
             vouched: HashSet::new(),
             cold: HashSet::new(),
+            tests: HashMap::new(),
             literal_vars: HashMap::new(),
         }
     }
@@ -1077,7 +1337,13 @@ impl<'a> Func<'a> {
         if own_closure {
             self.vouched.insert("%a0".into());
         }
-        let toks: Vec<Vec<&str>> = body.iter().map(|l| l.split_whitespace().collect()).collect();
+        let mut toks: Vec<Vec<&str>> = body.iter().map(|l| l.split_whitespace().collect()).collect();
+        let locals = locals(self.f);
+        for t in toks.iter_mut().filter(|t| t.first() == Some(&"call") && !locals.contains(t[2])) {
+            if let Some((name, kind)) = self.ctx.forwards.get(t[2]).filter(|(name, _)| !locals.contains(name)) {
+                (t[2], t[3]) = (name, kind);
+            }
+        }
         for t in &toks {
             if t.len() >= 3 && t[0] == "store" && !self.ctx.globals.contains_key(t[1]) && !self.vars.contains(t[1]) {
                 let _ = writeln!(self.allocas, "  %\"x.{}\" = alloca i64, align 8", t[1]);
@@ -1101,14 +1367,10 @@ impl<'a> Func<'a> {
                 }
             }
         }
+        let jumps = Jumps::new(&toks);
         if self.ctx.preempt && !self.ctx.quarantine {
-            let ctx = self.ctx;
-            let vars = &self.vars;
-            self.counted = counted_loops(
-                &toks,
-                |n| ctx.steady_call(n) && !vars.contains(n),
-                |v| vars.contains(v),
-            );
+            self.counted = counted_loops(&toks, &jumps, self.ctx, &self.vars);
+            self.tests = self.counted.iter().map(|(header, c)| (c.test, *header)).collect();
             for header in self.counted.keys() {
                 let _ = writeln!(self.allocas, "  %\"n.{header}\" = alloca i64, align 8");
             }
@@ -1142,8 +1404,9 @@ impl<'a> Func<'a> {
                 self.outer_loop(t[1], toks, body)?;
             }
             // the outer loop has made this test already
-            if t[0] == "brif" && self.counted.values().any(|c| c.test == i) {
-                let to = self.block(t[2]);
+            let test = self.tests.get(&i).map(|h| &self.counted[h]);
+            if let Some(c) = test.filter(|c| c.exit.is_some() || self.copy.is_some()) {
+                let to = self.block(c.stay);
                 self.stmt(&format!("br label %{to}"));
                 self.terminated = true;
                 continue;
@@ -1168,60 +1431,59 @@ impl<'a> Func<'a> {
     /// min(counter + BATCH, bound), in the unchecked copy when nothing in the
     /// batch can overflow.
     fn outer_loop(&mut self, header: &'a str, toks: &[Vec<&'a str>], body: &[&'a str]) -> Result<(), CompileError> {
-        let c = &self.counted[header];
-        let (iv, exit, bound, range) = (c.iv, c.exit, c.bound, c.lines.clone());
+        let c = self.counted[header].clone();
+        let range = c.lines.clone();
         if !self.terminated {
             self.stmt(&format!("br label %\"O.{header}\""));
         }
         let _ = writeln!(self.out, "\"O.{header}\":");
         self.stmt("call void @pith.safepoint()");
-        let i = self.ins(&format!("load i64, ptr %\"x.{iv}\", align 8"));
-        let n = match bound {
-            Ok(v) => self.ins(&format!("load i64, ptr %\"x.{v}\", align 8")),
-            Err(k) => k.to_string(),
+        let i = self.ins(&format!("load i64, ptr %\"x.{}\", align 8", c.iv));
+        let n = match c.bound {
+            Bound::Var(v) => self.ins(&format!("load i64, ptr %\"x.{v}\", align 8")),
+            Bound::Const(k) => k.to_string(),
+            Bound::Len(read, v, more) => {
+                let of = self.ins(&format!("load i64, ptr %\"x.{v}\", align 8"));
+                let len = self.ins(&format!("call i64 @pith.{read}(i64 {of})"));
+                self.ins(&format!("add nsw i64 {len}, {more}"))
+            }
         };
+        // a pass where the counter equals the bound is left to the checked copy
         let far = self.ins(&format!("call i64 @llvm.sadd.sat.i64(i64 {i}, i64 {BATCH})"));
-        let stop = self.ins(&format!("call i64 @llvm.smin.i64(i64 {far}, i64 {n})"));
+        let mut stop = self.ins(&format!("call i64 @llvm.smin.i64(i64 {far}, i64 {n})"));
         self.stmt(&format!("store i64 {stop}, ptr %\"n.{header}\", align 8"));
-        let go = self.ins(&format!("icmp slt i64 {i}, {n}"));
+        let go = self.ins(&format!("icmp {} i64 {i}, {n}", if c.last { "sle" } else { "slt" }));
         self.terminated = true;
 
         let region = &toks[range.clone()];
-        let vars = self.vars.clone();
-        let mut sizes = Sizes::new(region, iv, &vars);
-        let (covered, tests) = sizes.covered();
+        let (vars, ctx) = (self.vars.clone(), self.ctx);
+        let mut sizes = Sizes::new(region, &c, &vars, ctx);
+        let (mut covered, tests) = sizes.covered();
         let accesses = sizes.accesses();
-        let apart = sizes.scan(&accesses);
-        let escapes = || {
-            let made: HashSet<&str> = sizes.defs.keys().copied().collect();
-            let outside = toks[..range.start].iter().chain(&toks[range.end..]);
-            outside.filter(|t| !t.is_empty()).any(|t| uses(t).iter().any(|r| made.contains(r)))
-        };
-        if covered.is_empty() && accesses.is_empty() || escapes() {
-            self.stmt(&format!("br i1 {go}, label %\"L.{header}\", label %\"L.{exit}\""));
+        let short = matches!(c.bound, Bound::Const(k) if k.parse::<usize>().is_ok_and(|k| k < SCAN_PASSES));
+        let apart = if short { None } else { sizes.scan(&accesses) };
+        covered.extend(&c.steps);
+        let first = if covered.is_empty() && accesses.is_empty() { "L" } else { "T" };
+        match c.exit {
+            Some(exit) => {
+                let exit = self.block(exit);
+                self.stmt(&format!("br i1 {go}, label %\"{first}.{header}\", label %{exit}"));
+            }
+            None => self.stmt(&format!("br label %\"{first}.{header}\"")),
+        }
+        if first == "L" {
             return Ok(());
         }
-        self.stmt(&format!("br i1 {go}, label %\"T.{header}\", label %\"L.{exit}\""));
         let _ = writeln!(self.out, "\"T.{header}\":");
-        let mut worst = "0".to_string();
-        for test in &tests {
-            let v = self.size(test, &i, &stop);
-            worst = self.ins(&format!("call i64 @llvm.umax.i64(i64 {worst}, i64 {v})"));
-        }
-        let mut fits = self.ins(&format!("icmp sge i64 {worst}, 0"));
+        // every access is in bounds when the first pass is and the last is, so
+        // the batch ends where the shortest list does
         let mut inside: HashMap<usize, String> = HashMap::new();
-        let mut data: BTreeMap<(&str, bool), String> = BTreeMap::new();
-        if !accesses.is_empty() {
-            // every access is in bounds when the first pass is and the last is.
-            // the shortest list is found once, outside any loop around this one.
-            let mut end = i64::MAX.to_string();
-            for var in accesses.iter().map(|a| (a.var, a.bytes)).collect::<std::collections::BTreeSet<_>>() {
-                let mine = || accesses.iter().filter(|a| (a.var, a.bytes) == var);
-                let handle = self.ins(&format!("load i64, ptr %\"x.{}\", align 8", var.0));
-                let (elements, mut len) = if var.1 {
-                    let view = self.ins(&format!("call {{ptr, i64}} @pith.bytes_view(i64 {handle})"));
-                    (self.ins(&format!("extractvalue {{ptr, i64}} {view}, 0")), self.ins(&format!("extractvalue {{ptr, i64}} {view}, 1")))
-                } else {
+        let mut data: BTreeMap<(&str, Kind), String> = BTreeMap::new();
+        for (var, kind) in accesses.iter().map(|a| (a.var, a.kind)).collect::<std::collections::BTreeSet<_>>() {
+            let mine = || accesses.iter().filter(|a| (a.var, a.kind) == (var, kind));
+            let handle = self.ins(&format!("load i64, ptr %\"x.{var}\", align 8"));
+            let (elements, mut len) = match kind {
+                Kind::List => {
                     let base = self.ins(&format!("call ptr @pith.list_base(i64 {handle})"));
                     let len = self.ins(&format!("call i64 @pith.list_len8(ptr {base})"));
                     let elements = self.ins(&format!("call ptr @pith.list_data(ptr {base})"));
@@ -1231,20 +1493,32 @@ impl<'a> Func<'a> {
                     } else {
                         (elements, len)
                     }
-                };
-                let last = mine().map(|a| a.offset).max().unwrap_or(0).max(0);
-                if last != 0 {
-                    len = self.ins(&format!("sub nsw i64 {len}, {last}"));
                 }
-                end = self.ins(&format!("call i64 @llvm.smin.i64(i64 {end}, i64 {len})"));
-                data.insert(var, elements);
+                Kind::Bytes | Kind::Text => {
+                    let read = if kind == Kind::Bytes { "bytes_view" } else { "str_view" };
+                    let view = self.ins(&format!("call {{ptr, i64}} @pith.{read}(i64 {handle})"));
+                    (self.ins(&format!("extractvalue {{ptr, i64}} {view}, 0")), self.ins(&format!("extractvalue {{ptr, i64}} {view}, 1")))
+                }
+            };
+            let last = mine().map(|a| a.offset).max().unwrap_or(0).max(0);
+            if last != 0 {
+                len = self.ins(&format!("sub nsw i64 {len}, {last}"));
             }
-            let first = accesses.iter().map(|a| -a.offset).max().unwrap_or(0).max(0);
+            stop = self.ins(&format!("call i64 @llvm.smin.i64(i64 {stop}, i64 {len})"));
+            data.insert((var, kind), elements);
+        }
+        inside.extend(accesses.iter().map(|a| (range.start + a.line, data[&(a.var, a.kind)].clone())));
+        let mut fits = self.ins(&format!("icmp slt i64 {i}, {stop}"));
+        if let Some(first) = accesses.iter().map(|a| -a.offset).max() {
             let above = self.ins(&format!("icmp sge i64 {i}, {first}"));
-            let below = self.ins(&format!("icmp sle i64 {stop}, {end}"));
-            let both = self.ins(&format!("and i1 {above}, {below}"));
-            fits = self.ins(&format!("and i1 {fits}, {both}"));
-            inside = accesses.iter().map(|a| (range.start + a.line, data[&(a.var, a.bytes)].clone())).collect();
+            fits = self.ins(&format!("and i1 {fits}, {above}"));
+        }
+        let small = self.all_fit(&tests, &i, &stop);
+        fits = self.ins(&format!("and i1 {fits}, {small}"));
+        if !accesses.is_empty() {
+            let whole = self.ins(&format!("load i64, ptr %\"n.{header}\", align 8"));
+            let end = self.ins(&format!("select i1 {fits}, i64 {stop}, i64 {whole}"));
+            self.stmt(&format!("store i64 {end}, ptr %\"n.{header}\", align 8"));
         }
         let first = if apart.is_some() { "S" } else { "F" };
         self.stmt(&format!("br i1 {fits}, label %\"{first}.{header}\", label %\"L.{header}\", !prof !9"));
@@ -1262,28 +1536,24 @@ impl<'a> Func<'a> {
             let long = self.ins(&format!("icmp sge i64 {passes}, {SCAN_PASSES}"));
             let mut go = self.ins(&format!("and i1 {try_it}, {long}"));
             for (read, stored) in apart {
-                let (a, b) = (&data[&(read, false)], &data[&(stored, false)]);
+                let (a, b) = (&data[&(read, Kind::List)], &data[&(stored, Kind::List)]);
                 let differ = self.ins(&format!("icmp ne ptr {a}, {b}"));
                 go = self.ins(&format!("and i1 {go}, {differ}"));
             }
             self.stmt(&format!("br i1 {go}, label %\"R.{header}\", label %\"F.{header}\""));
             let _ = writeln!(self.out, "\"R.{header}\":");
-            let (covered, tests) = sizes.covered();
+            let (mut covered, tests) = sizes.covered();
+            covered.extend(&c.steps);
             let mut found: HashMap<(String, i64), String> = HashMap::new();
             let mut needed = std::collections::BTreeSet::new();
             tests.iter().for_each(|t| t.scans(&mut needed));
             for (var, offset) in needed {
-                let at = self.ins(&format!("getelementptr i64, ptr {}, i64 {offset}", data[&(var, false)]));
+                let at = self.ins(&format!("getelementptr i64, ptr {}, i64 {offset}", data[&(var, Kind::List)]));
                 let v = self.ins(&format!("call i64 @pith.largest(ptr {at}, i64 {i}, i64 {stop})"));
                 found.insert((var.to_string(), offset), v);
             }
             self.scanned = found;
-            let mut worst = "0".to_string();
-            for test in &tests {
-                let v = self.size(test, &i, &stop);
-                worst = self.ins(&format!("call i64 @llvm.umax.i64(i64 {worst}, i64 {v})"));
-            }
-            let small = self.ins(&format!("icmp sge i64 {worst}, 0"));
+            let small = self.all_fit(&tests, &i, &stop);
             self.stmt(&format!("store i1 {small}, ptr %\"b.{header}\", align 1"));
             self.stmt(&format!("br i1 {small}, label %\"V.{header}\", label %\"F.{header}\", !prof !9"));
             copies.push(Copied { kind: "V", labels, fits: covered, inside });
@@ -1298,6 +1568,16 @@ impl<'a> Func<'a> {
         }
         self.terminated = true;
         Ok(())
+    }
+
+    /// Whether no value named by `tests` can pass the top of the signed range.
+    fn all_fit(&mut self, tests: &[Size], counter: &str, stop: &str) -> String {
+        let mut worst = "0".to_string();
+        for test in tests {
+            let v = self.size(test, counter, stop);
+            worst = self.ins(&format!("call i64 @llvm.umax.i64(i64 {worst}, i64 {v})"));
+        }
+        self.ins(&format!("icmp sge i64 {worst}, 0"))
     }
 
     /// Emit a size recipe, saturating at the top of the unsigned range.
@@ -1772,6 +2052,12 @@ impl<'a> Func<'a> {
     fn rcall(&mut self, t: &[&str]) -> Result<(), CompileError> {
         let n: usize = t[5].parse().unwrap_or(0);
         let args = self.args(&t[6..6 + n])?;
+        if let Some(data) = self.copy.as_ref().and_then(|c| c.inside.get(&self.line)).cloned() {
+            let e = self.ins(&format!("getelementptr inbounds i64, ptr {data}, i64 {}", args[1]));
+            let v = self.ins(&format!("load i64, ptr {e}, align 8, !tbaa !2"));
+            self.set(t[1], "1".into())?;
+            return self.set(t[2], v);
+        }
         let (pair, ty) = if t[3] == "pith_list_get_opt_pair" && n == 2 && !self.ctx.quarantine {
             (self.ins(&format!("call {{i64, i64}} @pith.list_get_opt({})", words(&args))), "{i64, i64}")
         } else if let Some((_, retkind)) = self.ctx.funcs.get(t[3]) {
@@ -1856,7 +2142,7 @@ impl<'a> Func<'a> {
             return Ok(None);
         }
         if let Some(data) = self.copy.as_ref().and_then(|c| c.inside.get(&self.line)).cloned() {
-            if name.starts_with("bytes_get") {
+            if element_call(name).is_some_and(|(kind, _)| kind != Kind::List) {
                 let e = self.ins(&format!("getelementptr inbounds i8, ptr {data}, i64 {}", args[1]));
                 let v = self.ins(&format!("load i8, ptr {e}, align 1, !tbaa !2"));
                 return Ok(Some(self.ins(&format!("zext i8 {v} to i64"))));

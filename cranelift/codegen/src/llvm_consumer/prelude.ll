@@ -233,7 +233,7 @@ define internal i64 @pith.list_len(i64 %l) alwaysinline nounwind {
 f:
   ret i64 %n
 s:
-  %r = call preserve_allcc i64 @cold.pith_list_len(i64 %l) cold memory(read), !tbaa !21
+  %r = call preserve_allcc i64 @cold.pith_list_len(i64 %l) cold willreturn memory(read), !tbaa !21
   ret i64 %r
 }
 
@@ -286,7 +286,7 @@ f:
   %n = load i64, ptr %lp, align 8, !tbaa !1, !range !8
   ret i64 %n
 s:
-  %r = call preserve_allcc i64 @cold.pith_bytes_len(i64 %h) cold memory(read), !tbaa !21
+  %r = call preserve_allcc i64 @cold.pith_bytes_len(i64 %h) cold willreturn memory(read), !tbaa !21
   ret i64 %r
 }
 define internal i64 @pith.bytes_data(i64 %h) alwaysinline nounwind {
@@ -549,8 +549,16 @@ f:
   %n = load i64, ptr %lp, align 8, !tbaa !1, !range !8
   ret i64 %n
 sl:
-  %r = call range(i64 0, 9223372036854775807) i64 @pith_cstring_len(i64 %s) memory(read), !tbaa !21
+  %r = call range(i64 0, 9223372036854775807) i64 @pith_cstring_len(i64 %s) willreturn memory(read), !tbaa !21
   ret i64 %r
+}
+define internal {ptr, i64} @pith.str_view(i64 %s) alwaysinline nounwind {
+  %b = call ptr @pith.str_base(i64 %s)
+  %lp = getelementptr i8, ptr %b, i64 -8
+  %n = load i64, ptr %lp, align 8, !tbaa !1, !range !8
+  %r0 = insertvalue {ptr, i64} undef, ptr %b, 0
+  %r1 = insertvalue {ptr, i64} %r0, i64 %n, 1
+  ret {ptr, i64} %r1
 }
 define internal i64 @pith.str_byte(i64 %s, i64 %i, ptr %slow) alwaysinline nounwind {
   %b = call ptr @pith.str_base(i64 %s)

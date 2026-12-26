@@ -677,6 +677,8 @@ struct Func<'a> {
     scanned: HashMap<(String, i64), String>,
     /// values that hold a live closure or a new struct for certain
     vouched: HashSet<String>,
+    /// see `filled_structs`
+    filled: HashMap<usize, usize>,
     /// labels on rare paths
     cold: HashSet<&'a str>,
     /// what to read the headers of ahead of the loop that starts at each line
@@ -843,6 +845,19 @@ struct Sizes<'t, 'a> {
 
 /// The line that writes each register; `None` for one written twice.
 type Defs<'a> = HashMap<&'a str, Option<usize>>;
+
+/// How many fields the lines after each struct allocation store, from the first
+/// one on and with nothing between them, by the line of the allocation.
+fn filled_structs(toks: &[Vec<&str>]) -> HashMap<usize, usize> {
+    let allocs = toks.iter().enumerate().filter(|(_, t)| t.len() > 5 && t[0] == "call" && t[2] == "pith_struct_alloc");
+    allocs
+        .map(|(line, alloc)| {
+            let stores = toks[line + 1..].iter().zip(0usize..);
+            (line, stores.take_while(|(t, i)| t.len() == 4 && t[0] == "sstore" && t[1] == alloc[1] && t[2] == i.to_string()).count())
+        })
+        .filter(|(_, fields)| *fields > 0)
+        .collect()
+}
 
 fn definitions<'a>(region: &[Vec<&'a str>]) -> Defs<'a> {
     let mut defs = HashMap::new();
@@ -1306,6 +1321,7 @@ impl<'a> Func<'a> {
             line: 0,
             scanned: HashMap::new(),
             vouched: HashSet::new(),
+            filled: HashMap::new(),
             cold: HashSet::new(),
             touches: HashMap::new(),
             tests: HashMap::new(),
@@ -1408,6 +1424,7 @@ impl<'a> Func<'a> {
                 }
             }
         }
+        self.filled = filled_structs(&toks);
         let jumps = Jumps::new(&toks);
         if self.ctx.preempt && !self.ctx.quarantine {
             self.counted = counted_loops(&toks, &jumps, self.ctx, &self.vars);
@@ -2089,11 +2106,16 @@ impl<'a> Func<'a> {
         tokens.iter().map(|t| self.reg(t)).collect()
     }
 
+    /// A new struct whose fields the caller stores next, all of them.
+    fn new_struct(&mut self, fields: usize) -> String {
+        let p = self.ins(&format!("call ptr @pith_struct_alloc_unset(i64 {fields})"));
+        let v = self.ins(&format!("ptrtoint ptr {p} to i64"));
+        self.vouched.insert(v.clone());
+        v
+    }
+
     fn alloc_struct(&mut self, dst: &str, args: &[String]) -> Result<(), CompileError> {
-        let v = self.ins(&format!("call i64 @pith_struct_alloc(i64 {})", args.len()));
-        if !args.is_empty() {
-            self.vouched.insert(v.clone());
-        }
+        let v = if args.is_empty() { "0".into() } else { self.new_struct(args.len()) };
         for (i, a) in args.iter().enumerate() {
             let at = self.at(&v, i as i64 * 8);
             self.stmt(&format!("store i64 {a}, ptr {at}, align 8, !tbaa !3"));
@@ -2290,6 +2312,11 @@ impl<'a> Func<'a> {
         if let (Some(guard), true, Some(decl)) = (guard, one, runtime_decl(name)) {
             self.stmt(&format!("call void @pith.{guard}(i64 {}, ptr @{})", args[0], decl.symbol));
             return Ok(Some("0".into()));
+        }
+        if one && name == "pith_struct_alloc" {
+            if let Some(&fields) = self.filled.get(&self.line).filter(|n| n.to_string() == args[0]) {
+                return Ok(Some(self.new_struct(fields)));
+            }
         }
         if one && name == "pith_cstring_release" {
             self.stmt(&format!("call void @pith.str_release(i64 {})", args[0]));

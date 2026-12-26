@@ -25,6 +25,10 @@ declare {i64, i1} @llvm.uadd.with.overflow.i64(i64, i64)
 declare {i64, i1} @llvm.usub.with.overflow.i64(i64, i64)
 declare {i64, i1} @llvm.umul.with.overflow.i64(i64, i64)
 
+; hands out memory that nothing else can reach, as malloc does. the fields are
+; not set, so only code that stores all of them next may call it.
+declare nonnull align 8 noalias ptr @pith_struct_alloc_unset(i64) nounwind memory(inaccessiblemem: readwrite)
+
 ; the call sits behind a convention that saves every register, so a loop keeps
 ; its values in registers across a safepoint it almost never takes.
 define internal preserve_allcc void @pith.yield_stub() noinline cold nounwind "frame-pointer"="all" {

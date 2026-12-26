@@ -245,8 +245,8 @@ mod tests {
 
     /// Every symbol in `runtime_functions.txt` must exist as a `#[no_mangle] extern "C" fn`
     /// in `cranelift/runtime/src/` with matching arity, and every `#[no_mangle] extern "C" fn`
-    /// in `runtime/src/` must be accounted for in `runtime_functions.txt` (or the explicit
-    /// test-only allowlist below).
+    /// in `runtime/src/` must be accounted for in `runtime_functions.txt`, a `declare` in
+    /// the llvm backend's prelude, or the explicit test-only allowlist below.
     #[test]
     fn abi_exports_match_runtime_functions_txt() {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -254,11 +254,12 @@ mod tests {
         let abi_dir = manifest_dir.join("../runtime-abi");
         let funcs_txt =
             std::fs::read_to_string(abi_dir.join("runtime_functions.txt")).expect("read abi");
-
+        let prelude =
+            std::fs::read_to_string(manifest_dir.join("../codegen/src/llvm_consumer/prelude.ll"))
+                .expect("read prelude");
         let exports = scan_runtime_exports(&src_dir);
-        let mut declared_syms: BTreeMap<String, usize> = BTreeMap::new();
-        let mut missing = Vec::new();
-        let mut arity_mismatch = Vec::new();
+        // each declared symbol, its arity and where it is declared
+        let mut declared: Vec<(&str, usize, String)> = Vec::new();
 
         for (lineno, raw) in funcs_txt.lines().enumerate() {
             let line = raw.trim();
@@ -278,10 +279,25 @@ mod tests {
             } else {
                 parts[2].split(',').count()
             };
-            declared_syms.insert(sym.to_string(), abi_arity);
-            match exports.get(sym) {
-                None => missing.push(format!("{sym} (line {})", lineno + 1)),
-                Some((file, rust_arity)) if *rust_arity != abi_arity => {
+            declared.push((sym, abi_arity, format!("line {}", lineno + 1)));
+        }
+        for line in prelude.lines().filter(|l| l.starts_with("declare ")) {
+            let Some((sym, rest)) = line.split_once('@').and_then(|(_, l)| l.split_once('(')) else {
+                continue;
+            };
+            if !sym.starts_with("pith_") {
+                continue; // an llvm intrinsic
+            }
+            let params = rest.split_once(')').map_or(rest, |(params, _)| params);
+            declared.push((sym, count_params(params), "prelude.ll".into()));
+        }
+
+        let mut missing = Vec::new();
+        let mut arity_mismatch = Vec::new();
+        for (sym, abi_arity, at) in &declared {
+            match exports.get(*sym) {
+                None => missing.push(format!("{sym} ({at})")),
+                Some((file, rust_arity)) if rust_arity != abi_arity => {
                     arity_mismatch.push(format!(
                         "{sym} ({file}): rust arity={rust_arity}, abi arity={abi_arity}"
                     ));
@@ -290,29 +306,29 @@ mod tests {
             }
         }
 
-        // Test-only `extern "C"` exports explicitly exempt from `runtime_functions.txt`.
+        // Test-only `extern "C"` exports, which nothing declares.
         let allowlist: BTreeSet<&str> = ["pith_green_cross_thread_probe"].into_iter().collect();
         let undeclared: Vec<String> = exports
             .iter()
             .filter(|(sym, _)| {
-                !declared_syms.contains_key(sym.as_str()) && !allowlist.contains(sym.as_str())
+                !declared.iter().any(|(name, ..)| name == sym) && !allowlist.contains(sym.as_str())
             })
             .map(|(sym, (file, _))| format!("{sym} ({file})"))
             .collect();
 
         assert!(
             missing.is_empty(),
-            "symbols declared in runtime_functions.txt but missing in runtime/src:\n  {}",
+            "symbols declared for generated code but missing in runtime/src:\n  {}",
             missing.join("\n  ")
         );
         assert!(
             arity_mismatch.is_empty(),
-            "arity mismatch between runtime_functions.txt and runtime/src:\n  {}",
+            "arity mismatch between a declaration and runtime/src:\n  {}",
             arity_mismatch.join("\n  ")
         );
         assert!(
             undeclared.is_empty(),
-            "#[no_mangle] extern \"C\" fns in runtime/src absent from runtime_functions.txt:\n  {}",
+            "#[no_mangle] extern \"C\" fns in runtime/src that nothing declares:\n  {}",
             undeclared.join("\n  ")
         );
     }

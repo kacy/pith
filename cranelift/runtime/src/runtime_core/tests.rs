@@ -216,6 +216,31 @@ fn struct_without_weak_refs_frees_on_last_strong_release() {
     }
 }
 
+/// Only the fields may differ between the two ways to allocate a struct: a
+/// recycled block has to come back with a new header either way.
+#[test]
+fn a_struct_without_set_fields_still_gets_a_new_header() {
+    extern "C" fn dtor(_: i64) {}
+    let header = |s: i64| unsafe { ((s as usize - STRUCT_HEADER) as *const [u64; STRUCT_HEADER / 8]).read() };
+    for fields in [1, 4, 5, 28, 29, 100] {
+        unsafe {
+            for _ in 0..2 {
+                let (zeroed, unset) = (pith_struct_alloc(fields), pith_struct_alloc_unset(fields));
+                assert_eq!(header(unset), header(zeroed));
+                for field in 0..fields as usize {
+                    assert_eq!((zeroed as *const i64).add(field).read(), 0);
+                    (unset as *mut i64).add(field).write(-1);
+                    (zeroed as *mut i64).add(field).write(-1);
+                }
+                for s in [zeroed, unset] {
+                    pith_struct_set_dtor(s, dtor as *const () as usize as i64);
+                    pith_struct_release(s);
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn weak_ref_keeps_the_header_alive_past_the_strong_release() {
     unsafe {

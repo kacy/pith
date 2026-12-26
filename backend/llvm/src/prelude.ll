@@ -975,79 +975,79 @@ s:
 
 ; the cold calls. each goes through a stub that saves every register, like the
 ; safepoint's, so a loop pays for one only when it takes it.
-define internal preserve_allcc i64 @cold.pith_abs(i64 %a0) noinline cold nounwind "frame-pointer"="all" {
+define internal preserve_allcc i64 @cold.pith_abs(i64 %a0) noinline cold nounwind nomerge "frame-pointer"="all" {
   %r = call i64 @pith_abs(i64 %a0)
   ret i64 %r
 }
-define internal preserve_allcc range(i64 0, 9223372036854775807) i64 @cold.pith_byte_buffer_len(i64 %a0) noinline cold nounwind "frame-pointer"="all" {
+define internal preserve_allcc range(i64 0, 9223372036854775807) i64 @cold.pith_byte_buffer_len(i64 %a0) noinline cold nounwind nomerge "frame-pointer"="all" {
   %r = call i64 @pith_byte_buffer_len(i64 %a0)
   ret i64 %r
 }
-define internal preserve_allcc i64 @cold.pith_byte_buffer_write_word(i64 %a0, i64 %a1, i64 %a2) noinline cold nounwind "frame-pointer"="all" {
+define internal preserve_allcc i64 @cold.pith_byte_buffer_write_word(i64 %a0, i64 %a1, i64 %a2) noinline cold nounwind nomerge "frame-pointer"="all" {
   %r = call i64 @pith_byte_buffer_write_word(i64 %a0, i64 %a1, i64 %a2)
   ret i64 %r
 }
-define internal preserve_allcc i64 @cold.pith_byte_buffer_write_byte(i64 %a0, i64 %a1) noinline cold nounwind "frame-pointer"="all" {
+define internal preserve_allcc i64 @cold.pith_byte_buffer_write_byte(i64 %a0, i64 %a1) noinline cold nounwind nomerge "frame-pointer"="all" {
   %r = call i64 @pith_byte_buffer_write_byte(i64 %a0, i64 %a1)
   ret i64 %r
 }
-define internal preserve_allcc i64 @cold.pith_bytes_data_ptr(i64 %a0) noinline cold nounwind "frame-pointer"="all" {
+define internal preserve_allcc i64 @cold.pith_bytes_data_ptr(i64 %a0) noinline cold nounwind nomerge "frame-pointer"="all" {
   %r = call i64 @pith_bytes_data_ptr(i64 %a0)
   ret i64 %r
 }
-define internal preserve_allcc range(i64 0, 256) i64 @cold.pith_bytes_get_strict(i64 %a0, i64 %a1) noinline cold nounwind "frame-pointer"="all" {
+define internal preserve_allcc range(i64 0, 256) i64 @cold.pith_bytes_get_strict(i64 %a0, i64 %a1) noinline cold nounwind nomerge "frame-pointer"="all" {
   %r = call i64 @pith_bytes_get_strict(i64 %a0, i64 %a1)
   ret i64 %r
 }
-define internal preserve_allcc range(i64 0, 9223372036854775807) i64 @cold.pith_bytes_len(i64 %a0) noinline cold nounwind "frame-pointer"="all" {
+define internal preserve_allcc range(i64 0, 9223372036854775807) i64 @cold.pith_bytes_len(i64 %a0) noinline cold nounwind nomerge "frame-pointer"="all" {
   %r = call i64 @pith_bytes_len(i64 %a0)
   ret i64 %r
 }
-define internal preserve_allcc i64 @cold.pith_bytes_mask_any4_16(i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5) noinline cold nounwind "frame-pointer"="all" {
+define internal preserve_allcc i64 @cold.pith_bytes_mask_any4_16(i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5) noinline cold nounwind nomerge "frame-pointer"="all" {
   %r = call i64 @pith_bytes_mask_any4_16(i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5)
   ret i64 %r
 }
-define internal preserve_allcc i64 @cold.pith_bytes_mask_eq16(i64 %a0, i64 %a1, i64 %a2) noinline cold nounwind "frame-pointer"="all" {
+define internal preserve_allcc i64 @cold.pith_bytes_mask_eq16(i64 %a0, i64 %a1, i64 %a2) noinline cold nounwind nomerge "frame-pointer"="all" {
   %r = call i64 @pith_bytes_mask_eq16(i64 %a0, i64 %a1, i64 %a2)
   ret i64 %r
 }
-define internal preserve_allcc i64 @cold.pith_bytes_mask_lt16(i64 %a0, i64 %a1, i64 %a2) noinline cold nounwind "frame-pointer"="all" {
+define internal preserve_allcc i64 @cold.pith_bytes_mask_lt16(i64 %a0, i64 %a1, i64 %a2) noinline cold nounwind nomerge "frame-pointer"="all" {
   %r = call i64 @pith_bytes_mask_lt16(i64 %a0, i64 %a1, i64 %a2)
   ret i64 %r
 }
-define internal preserve_allcc i64 @cold.pith_closure_get_env(i64 %a0, i64 %a1) noinline cold nounwind "frame-pointer"="all" {
+define internal preserve_allcc i64 @cold.pith_closure_get_env(i64 %a0, i64 %a1) noinline cold nounwind nomerge "frame-pointer"="all" {
   %r = call i64 @pith_closure_get_env(i64 %a0, i64 %a1)
   ret i64 %r
 }
-define internal preserve_allcc i64 @cold.pith_closure_get_fn(i64 %a0) noinline cold nounwind "frame-pointer"="all" {
+define internal preserve_allcc i64 @cold.pith_closure_get_fn(i64 %a0) noinline cold nounwind nomerge "frame-pointer"="all" {
   %r = call i64 @pith_closure_get_fn(i64 %a0)
   ret i64 %r
 }
-define internal preserve_allcc void @cold.pith_closure_set_env(i64 %a0, i64 %a1, i64 %a2) noinline cold nounwind "frame-pointer"="all" {
+define internal preserve_allcc void @cold.pith_closure_set_env(i64 %a0, i64 %a1, i64 %a2) noinline cold nounwind nomerge "frame-pointer"="all" {
   call void @pith_closure_set_env(i64 %a0, i64 %a1, i64 %a2)
   ret void
 }
-define internal preserve_allcc i64 @cold.pith_float_to_int(double %a0) noinline cold nounwind "frame-pointer"="all" {
+define internal preserve_allcc i64 @cold.pith_float_to_int(double %a0) noinline cold nounwind nomerge "frame-pointer"="all" {
   %r = call i64 @pith_float_to_int(double %a0)
   ret i64 %r
 }
-define internal preserve_allcc i64 @cold.pith_list_get_value_strict(i64 %a0, i64 %a1) noinline cold nounwind "frame-pointer"="all" {
+define internal preserve_allcc i64 @cold.pith_list_get_value_strict(i64 %a0, i64 %a1) noinline cold nounwind nomerge "frame-pointer"="all" {
   %r = call i64 @pith_list_get_value_strict(i64 %a0, i64 %a1)
   ret i64 %r
 }
-define internal preserve_allcc range(i64 0, 9223372036854775807) i64 @cold.pith_list_len(i64 %a0) noinline cold nounwind "frame-pointer"="all" {
+define internal preserve_allcc range(i64 0, 9223372036854775807) i64 @cold.pith_list_len(i64 %a0) noinline cold nounwind nomerge "frame-pointer"="all" {
   %r = call i64 @pith_list_len(i64 %a0)
   ret i64 %r
 }
-define internal preserve_allcc i64 @cold.pith_runtime_error(i64 %a0) noinline cold nounwind "frame-pointer"="all" {
+define internal preserve_allcc i64 @cold.pith_runtime_error(i64 %a0) noinline cold nounwind nomerge "frame-pointer"="all" {
   %r = call i64 @pith_runtime_error(i64 %a0)
   ret i64 %r
 }
-define internal preserve_allcc void @cold.pith_share_into(i64 %a0, i64 %a1, i64 %a2) noinline cold nounwind "frame-pointer"="all" {
+define internal preserve_allcc void @cold.pith_share_into(i64 %a0, i64 %a1, i64 %a2) noinline cold nounwind nomerge "frame-pointer"="all" {
   call void @pith_share_into(i64 %a0, i64 %a1, i64 %a2)
   ret void
 }
-define internal preserve_allcc void @cold.pith_struct_retain(i64 %a0) noinline cold nounwind "frame-pointer"="all" {
+define internal preserve_allcc void @cold.pith_struct_retain(i64 %a0) noinline cold nounwind nomerge "frame-pointer"="all" {
   call void @pith_struct_retain(i64 %a0)
   ret void
 }

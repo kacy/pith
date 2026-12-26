@@ -13,7 +13,7 @@ use pith_backend_shared::dce::{
 use pith_backend_shared::ir::{
     decode_string_literal, ir_functions, is_count_mark, parse_i64_operand, IrFunction,
 };
-use pith_backend_shared::ir_symbols::{CC_REGISTER_TRACERS, INIT_GLOBALS, INIT_GLOBALS_PREFIX};
+use pith_backend_shared::ir_symbols::{is_thunk, CC_REGISTER_TRACERS, INIT_GLOBALS, INIT_GLOBALS_PREFIX};
 use pith_backend_shared::loop_calls::{
     LOOP_ALLOC_BYTES_CALLS, LOOP_ALLOC_CSTRING_CALLS, LOOP_ALLOC_LIST_CALLS, LOOP_KEEP_CALLS,
     LOOP_RETAIN_BYTES_CALLS, LOOP_RETAIN_CSTRING_CALLS, LOOP_RETAIN_LIST_CALLS,
@@ -24,8 +24,13 @@ use pith_backend_shared::runtime_table::{
 };
 use pith_backend_shared::CompileError;
 use pith_runtime::abi::*;
+use pith_runtime::backtrace::{pack_loc, unpack_loc};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
+
+mod traces;
+pub use traces::Sources;
 
 const PRELUDE: &str = include_str!("prelude.ll");
 /// The trap an overflow raises, which the runtime's signal handler knows by its
@@ -33,9 +38,9 @@ const PRELUDE: &str = include_str!("prelude.ll");
 /// to read none: a program can catch the overflow and look at what was stored
 /// before it.
 #[cfg(target_arch = "aarch64")]
-const TRAP: &str = "asm sideeffect \"udf #7\", \"~{memory}\"() cold noreturn nounwind";
+const TRAP: &str = "asm sideeffect \"udf #7\", \"~{memory}\"() cold noreturn nounwind nomerge";
 #[cfg(not(target_arch = "aarch64"))]
-const TRAP: &str = "asm sideeffect \"ud2\", \"~{memory}\"() cold noreturn nounwind";
+const TRAP: &str = "asm sideeffect \"ud2\", \"~{memory}\"() cold noreturn nounwind nomerge";
 
 /// Marks a call that can't change a list, bytes or string header.
 const KEEPS_HEADERS: &str = ", !tbaa !21";
@@ -56,6 +61,8 @@ fn err<T>(text: String) -> Result<T, CompileError> {
 pub struct LlvmModule {
     pub shards: Vec<Shard>,
     pub functions: usize,
+    /// what stack traces call the functions and lines in the shards
+    pub sources: Sources,
 }
 
 /// One LLVM module's text.
@@ -105,6 +112,7 @@ struct Ctx<'a> {
     /// functions that only pass their arguments to a runtime call: its name and
     /// the kind of its result
     forwards: HashMap<&'a str, (&'a str, &'a str)>,
+    sources: RefCell<Sources>,
 }
 
 fn sym(name: &str) -> String {
@@ -186,7 +194,7 @@ fn prelude() -> String {
         let (ty, bind, value) = if name.ends_with("_checked") { ("i64", "%r = ", " %r") } else { ("void", "", "") };
         let _ = writeln!(
             text,
-            "define internal preserve_allcc {ty} @cold.{name}(i64 %a, i64 %b, i64 %c) noinline cold nounwind \"frame-pointer\"=\"all\" {{\n  {bind}call {ty} @{name}(i64 %a, i64 %b, i64 %c)\n  ret {ty}{value}\n}}"
+            "define internal preserve_allcc {ty} @cold.{name}(i64 %a, i64 %b, i64 %c) noinline cold nounwind nomerge \"frame-pointer\"=\"all\" {{\n  {bind}call {ty} @{name}(i64 %a, i64 %b, i64 %c)\n  ret {ty}{value}\n}}"
         );
     }
     text
@@ -240,6 +248,7 @@ fn emit_with(ir_text: &str, shards: usize, options: CompileOptions) -> Result<Ll
         leaves: HashSet::new(),
         keepers: HashMap::new(),
         forwards: HashMap::new(),
+        sources: RefCell::default(),
     };
     let mut order: Vec<&IrFunction> = Vec::new();
     for f in &functions {
@@ -250,6 +259,8 @@ fn emit_with(ir_text: &str, shards: usize, options: CompileOptions) -> Result<Ll
     }
 
     let mut literals: Vec<(String, String)> = Vec::new();
+    let mut files: HashMap<&str, String> = HashMap::new();
+    let mut described: HashMap<&str, (&str, u32, String)> = HashMap::new();
     let mut in_func = false;
     for line in &lines {
         let mut parts = line.split_whitespace();
@@ -262,6 +273,11 @@ fn emit_with(ir_text: &str, shards: usize, options: CompileOptions) -> Result<Ll
         match op {
             "func" => in_func = true,
             "string" => literals.push((rest[0].to_string(), decode_string_literal(line))),
+            "file" if rest.len() > 1 => drop(files.insert(rest[0], decode_string_literal(line))),
+            "func_meta" if rest.len() > 3 => {
+                let about = (rest[1], rest[2].parse().unwrap_or(0), decode_string_literal(line));
+                described.entry(rest[0]).or_insert(about);
+            }
             "struct" => {
                 ctx.structs.insert(rest[0].to_string());
             }
@@ -339,7 +355,7 @@ fn emit_with(ir_text: &str, shards: usize, options: CompileOptions) -> Result<Ll
         let Some(decl) = runtime_decl(key) else { continue };
         if declared.insert(decl.symbol) {
             let params: Vec<&str> = decl.params.iter().map(|t| llvm_type(*t)).collect();
-            let _ = writeln!(runtime, "declare {} @{}({}) nounwind", runtime_ret(decl), decl.symbol, params.join(", "));
+            let _ = writeln!(runtime, "declare {} @{}({}) nounwind nomerge", runtime_ret(decl), decl.symbol, params.join(", "));
         }
     }
 
@@ -367,8 +383,9 @@ fn emit_with(ir_text: &str, shards: usize, options: CompileOptions) -> Result<Ll
         ctx.keepers.extend(found.into_iter().map(|name| (name, mark)));
     }
 
+    ctx.sources = RefCell::new(sources(&order, &files, &described));
     let mut bodies: Vec<String> = Vec::with_capacity(order.len());
-    for f in &order {
+    for (at, f) in order.iter().enumerate() {
         let filtered;
         let body: &[&str] = match &live {
             Some(set) if f.name.contains(CC_REGISTER_TRACERS) => {
@@ -387,7 +404,7 @@ fn emit_with(ir_text: &str, shards: usize, options: CompileOptions) -> Result<Ll
             None => body,
         };
         let mut text = String::new();
-        Func::new(&ctx, f).lower(body, &mut text)?;
+        Func::new(&ctx, f, at).lower(body, &mut text)?;
         bodies.push(text);
     }
 
@@ -469,14 +486,19 @@ fn emit_with(ir_text: &str, shards: usize, options: CompileOptions) -> Result<Ll
                 if !copied.contains_key(&c) {
                     let f = order[c];
                     let params = vec!["i64"; f.params.len()].join(", ");
-                    let _ = writeln!(text, "declare hidden {} {}({params}) nounwind", ret_type(f.retkind), sym(f.name));
+                    let _ = writeln!(text, "declare hidden {} {}({params}) nounwind nomerge", ret_type(f.retkind), sym(f.name));
                 }
             }
         }
+        if code.contains(&traces::descriptor(0)) {
+            let _ = writeln!(text, "@{} = external hidden constant i8", traces::descriptor(0));
+        }
         text.push_str(&code);
+        let here: Vec<usize> = members.iter().chain(copied.keys()).copied().collect();
+        text.push_str(&ctx.sources.borrow().metadata(&here));
         // no tail calls: runaway recursion has to run out of stack, not loop, and
         // a stack trace names every caller
-        text.push_str("attributes #0 = { nounwind null_pointer_is_valid \"frame-pointer\"=\"all\" \"probe-stack\"=\"inline-asm\" \"disable-tail-calls\"=\"true\" }\n");
+        text.push_str("attributes #0 = { nounwind nomerge null_pointer_is_valid \"frame-pointer\"=\"all\" \"probe-stack\"=\"inline-asm\" \"disable-tail-calls\"=\"true\" }\n");
         out.push(Shard { text, cheap: *cheap });
     }
     if address {
@@ -497,7 +519,25 @@ fn emit_with(ir_text: &str, shards: usize, options: CompileOptions) -> Result<Ll
         }
         shard.text = text;
     }
-    Ok(LlvmModule { shards: out, functions: order.len() })
+    Ok(LlvmModule { shards: out, functions: order.len(), sources: ctx.sources.into_inner() })
+}
+
+/// What stack traces call each function in `order`, and the files they are in.
+fn sources(order: &[&IrFunction], files: &HashMap<&str, String>, described: &HashMap<&str, (&str, u32, String)>) -> Sources {
+    let mut sources = Sources::default();
+    let mut numbers: HashMap<&str, u32> = HashMap::new();
+    for f in order {
+        let (file, line, name) = described.get(f.name).map_or(("", 0, ""), |(file, line, name)| (*file, *line, name));
+        let file = files.get(file).map_or(0, |path| {
+            *numbers.entry(file).or_insert_with(|| {
+                sources.files.push(path.clone());
+                sources.files.len() as u32
+            })
+        });
+        let name = if is_thunk(f.name) { "" } else if name.is_empty() { f.name } else { name };
+        sources.functions.push(traces::Function { name: name.to_string(), defined: pack_loc(file, line) });
+    }
+    sources
 }
 
 /// The variables every store gives a float. Assume that all are, and drop one at
@@ -651,6 +691,10 @@ impl Ctx<'_> {
 struct Func<'a> {
     ctx: &'a Ctx<'a>,
     f: &'a IrFunction<'a>,
+    /// the function's number in the sources, and the metadata number of the
+    /// source line being lowered
+    number: usize,
+    place: usize,
     regs: HashMap<usize, String>,
     /// the float form of registers that have one
     floats: HashMap<usize, String>,
@@ -1302,9 +1346,12 @@ fn is_inline_call(name: &str) -> bool {
 }
 
 impl<'a> Func<'a> {
-    fn new(ctx: &'a Ctx<'a>, f: &'a IrFunction<'a>) -> Self {
+    fn new(ctx: &'a Ctx<'a>, f: &'a IrFunction<'a>, number: usize) -> Self {
+        let mut sources = ctx.sources.borrow_mut();
+        let line = unpack_loc(sources.functions[number].defined).1;
         Func {
-            ctx, f,
+            ctx, f, number,
+            place: sources.place(number, line),
             regs: HashMap::new(),
             floats: HashMap::new(),
             float_vars: HashSet::new(),
@@ -1332,12 +1379,18 @@ impl<'a> Func<'a> {
     fn ins(&mut self, text: &str) -> String {
         let v = format!("%v{}", self.next);
         self.next += 1;
-        let _ = writeln!(self.out, "  {v} = {text}");
+        self.stmt(&format!("{v} = {text}"));
         v
     }
 
+    /// Emit one instruction. A call says which source line it is on, for stack
+    /// traces.
     fn stmt(&mut self, text: &str) {
-        let _ = writeln!(self.out, "  {text}");
+        let _ = write!(self.out, "  {text}");
+        if text.starts_with("call ") || text.contains(" = call ") {
+            let _ = write!(self.out, ", !dbg !{}", self.place);
+        }
+        self.out.push('\n');
     }
 
     fn reg(&self, token: &str) -> Result<String, CompileError> {
@@ -1443,8 +1496,8 @@ impl<'a> Func<'a> {
         }
         let _ = writeln!(
             out,
-            "define {{LINKAGE}} {} {}({}) #0 align 64 {{\nentry:\n{}{}}}\n",
-            ret_type(self.f.retkind), sym(name), params.join(", "), self.allocas, self.out
+            "define {{LINKAGE}} {} {}({}) #0 align 64 !dbg !{} {{\nentry:\n{}{}}}\n",
+            ret_type(self.f.retkind), sym(name), params.join(", "), self.ctx.sources.borrow().scope(self.number), self.allocas, self.out
         );
         Ok(())
     }
@@ -1494,6 +1547,10 @@ impl<'a> Func<'a> {
     fn lines(&mut self, toks: &[Vec<&'a str>], body: &[&'a str], range: std::ops::Range<usize>) -> Result<(), CompileError> {
         for i in range {
             let t = &toks[i];
+            if let ["loc", line, ..] = t[..] {
+                self.place = self.ctx.sources.borrow_mut().place(self.number, line.parse().unwrap_or(0));
+                continue;
+            }
             if t.is_empty() || t[0].starts_with([';', '#']) || t[0] == "loc" {
                 continue;
             }
@@ -1682,7 +1739,9 @@ impl<'a> Func<'a> {
             self.stmt(&format!("br i1 {small}, label %\"V.{header}\", label %\"F.{header}\", !prof !9"));
             copies.push(Copied { kind: "V", labels, fits: covered, inside });
         }
+        let place = self.place;
         for copy in copies {
+            self.place = place;
             let saved = (self.regs.clone(), self.literals.clone(), self.floats.clone());
             self.copy = Some(copy);
             self.terminated = true;
@@ -1690,6 +1749,7 @@ impl<'a> Func<'a> {
             self.copy = None;
             (self.regs, self.literals, self.floats) = saved;
         }
+        self.place = place;
         self.terminated = true;
         Ok(())
     }
@@ -1738,6 +1798,7 @@ impl<'a> Func<'a> {
 
     fn main_prologue(&mut self, toks: &[Vec<&str>]) {
         self.stmt("call void @pith_runtime_start()");
+        self.stmt(&format!("call void @pith_register_symtab(i64 ptrtoint (ptr @{} to i64))", traces::descriptor(0)));
         for (g, s) in &self.ctx.str_globals {
             if let (true, Some((lit, _))) = (self.ctx.globals.contains_key(g), self.ctx.strings.get(s)) {
                 let addr = literal_addr(lit);
@@ -1773,10 +1834,9 @@ impl<'a> Func<'a> {
         let over = self.ins(&format!("extractvalue {{i64, i1}} {pair}, 1"));
         let n = self.next;
         self.next += 1;
-        let _ = write!(
-            self.out,
-            "  br i1 {over}, label %of{n}, label %ok{n}, !prof !0\nof{n}:\n  call void {TRAP}\n  unreachable\nok{n}:\n"
-        );
+        let _ = write!(self.out, "  br i1 {over}, label %of{n}, label %ok{n}, !prof !0\nof{n}:\n");
+        self.stmt(&format!("call void {TRAP}"));
+        let _ = write!(self.out, "  unreachable\nok{n}:\n");
         self.set(t[1], value)
     }
 
@@ -2426,15 +2486,14 @@ impl<'a> Func<'a> {
                 let e = self.ins(&format!("getelementptr inbounds i64, ptr {d}, i64 {}", args[1]));
                 let _ = write!(self.out, "  store i64 {}, ptr {e}, align 8, !tbaa !2\n  br label %sd{n}\nss{n}:\n", args[2]);
                 let keeps = self.ctx.keeps(name);
+                let args = words(args);
                 if checked {
-                    let _ = write!(
-                        self.out,
-                        "  %sr{n} = call preserve_allcc i64 @cold.{name}({}) cold{keeps}\n  br label %sd{n}\nsd{n}:\n  %sv{n} = phi i64 [1, %sf{n}], [%sr{n}, %ss{n}]\n",
-                        words(args)
-                    );
-                    Some(format!("%sv{n}"))
+                    let stored = self.ins(&format!("call preserve_allcc i64 @cold.{name}({args}) cold{keeps}"));
+                    let _ = write!(self.out, "  br label %sd{n}\nsd{n}:\n");
+                    Some(self.ins(&format!("phi i64 [1, %sf{n}], [{stored}, %ss{n}]")))
                 } else {
-                    let _ = write!(self.out, "  call preserve_allcc void @cold.{name}({}) cold{keeps}\n  br label %sd{n}\nsd{n}:\n", words(args));
+                    self.stmt(&format!("call preserve_allcc void @cold.{name}({args}) cold{keeps}"));
+                    let _ = write!(self.out, "  br label %sd{n}\nsd{n}:\n");
                     Some("0".into())
                 }
             }

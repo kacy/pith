@@ -178,11 +178,13 @@ fn llvm_object(ir_text: &str) -> Result<(Vec<u8>, usize), String> {
     let dir = private.path();
     let level = set("PITH_LLVM_OPT", "-O2");
     let extra = set("PITH_LLVM_FLAGS", "");
+    let count = module.shards.len();
     let objects: Vec<_> = std::thread::scope(|scope| {
         let jobs: Vec<_> = module.shards.iter().enumerate().map(|(i, shard)| {
-            let (level, extra) = (&level, &extra);
+            let (level, extra, sources) = (&level, &extra, &module.sources);
             scope.spawn(move || -> Result<std::path::PathBuf, String> {
                 let source = dir.join(format!("{i}.ll"));
+                let assembly = dir.join(format!("{i}.s"));
                 let object = dir.join(format!("{i}.o"));
                 fs::write(&source, &shard.text).map_err(|e| e.to_string())?;
                 let started = std::time::Instant::now();
@@ -195,18 +197,21 @@ fn llvm_object(ir_text: &str) -> Result<(Vec<u8>, usize), String> {
                     let small = dir.join(format!("{i}.bc"));
                     let passes = "-passes=always-inline,function(sroa,early-cse,simplifycfg,dce)";
                     run(Command::new("opt").arg(passes).arg(&source).arg("-o").arg(&small))?;
-                    run(Command::new("llc").args(["-O0", "-relocation-model=pic", "-filetype=obj"]).arg(&small).arg("-o").arg(&object))?;
+                    run(Command::new("llc").args(["-O0", "-relocation-model=pic", "-filetype=asm"]).arg(&small).arg("-o").arg(&assembly))?;
                 } else {
                     let mut cmd = Command::new("clang");
-                    cmd.args(["-c", "-fPIC", "-Wno-override-module"]).arg(level).args(extra.split_whitespace());
+                    cmd.args(["-S", "-fPIC", "-Wno-override-module"]).arg(level).args(extra.split_whitespace());
                     cmd.args(native.then_some("-march=native"));
                     // for some cpus llvm turns `min` and `max` in a loop into
                     // jumps, which is much slower when the cpu can't predict them
                     #[cfg(target_arch = "x86_64")]
                     cmd.args(["-mllvm", "-x86-cmov-converter=false"]);
                     cmd.args(address.then_some("-fsanitize=address"));
-                    run(cmd.arg(&source).arg("-o").arg(&object))?;
+                    run(cmd.arg(&source).arg("-o").arg(&assembly))?;
                 }
+                let text = fs::read_to_string(&assembly).map_err(|e| e.to_string())?;
+                fs::write(&assembly, sources.tables(&text, i, count)).map_err(|e| e.to_string())?;
+                run(Command::new("clang").arg("-c").arg(&assembly).arg("-o").arg(&object))?;
                 if env::var("PITH_LLVM_TIME").is_ok_and(|v| v == "2") {
                     eprintln!("llvm: shard {i} {} bytes {:?}", shard.text.len(), started.elapsed());
                 }

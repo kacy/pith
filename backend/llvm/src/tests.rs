@@ -19,11 +19,12 @@ const PUT: &str = "load 20 ys\nload 21 i\ncall 22 pith_list_set_scalar_strict vo
 /// `i = i + 1`
 const STEP: &str = "load 90 i\niconst 91 1\naddnsw 92 90 91\nstore i 92\n";
 
-/// The text of a whole program in one module.
+/// The text of a whole program in one module, without the source lines.
 fn emitted(ir: &str, options: CompileOptions) -> String {
-    let mut module = emit_with(ir, 1, options).expect("emit");
+    let module = emit_with(ir, 1, options).expect("emit");
     assert_eq!(module.shards.len(), 1);
-    module.shards.remove(0).text
+    let lines = module.shards[0].text.lines();
+    lines.map(|l| l.split_once(", !dbg !").map_or(l, |(code, _)| code).to_string() + "\n").collect()
 }
 
 /// The definition of the program's function `name`.
@@ -386,4 +387,86 @@ fn a_split_program_defines_each_function_and_literal_once() {
         assert_eq!(lines().filter(|l| l.starts_with(name) && !l.contains("external")).count(), 1, "{name}");
     }
     assert!(!lines().any(|l| l.contains("{OWN}") || l.contains("{LINKAGE}")));
+}
+
+#[test]
+fn every_call_says_which_line_it_is_on() {
+    let body = "loc 4\nload 10 xs\ncall 11 pith_list_len int 1 10\nloc 5\niconst 12 1\naddc 13 11 12\nstore t 13\n";
+    let ir = "file 7 \"dir/app.pith\"\nfunc_meta f 7 3 \"Shape.f\"\n".to_string() + &program(body);
+    let module = emit_with(&ir, 1, OPTIONS).expect("emit");
+    let (text, sources) = (&module.shards[0].text, &module.sources);
+    let f = definition(text, "f");
+    assert!(f.lines().filter(|l| l.contains("call ")).all(|l| l.contains(", !dbg !")), "{f}");
+    // the line of the first line of `f` that has `code`, by way of its metadata
+    let line = |code: &str| {
+        let call = f.lines().find(|l| l.contains(code)).expect(code);
+        let place = format!("!{} = !DILocation(line: ", call.rsplit_once("!dbg !").expect("place").1);
+        let at = text.lines().find_map(|l| l.strip_prefix(&place)).expect(&place);
+        at.split_once(',').expect("line").0.to_string()
+    };
+    assert_eq!((line("@pith.list_len"), line("sadd.with.overflow")), ("4".into(), "5".into()));
+    assert_eq!(line("asm sideeffect"), "5");
+    assert_eq!(sources.files, ["dir/app.pith"]);
+    let known: Vec<(&str, u32)> = sources.functions.iter().map(|f| (f.name.as_str(), f.defined)).collect();
+    assert_eq!(known, [("Shape.f", pack_loc(1, 3)), ("main", 0)]);
+}
+
+#[test]
+fn trace_tables_take_the_place_of_debug_info() {
+    let mut sources = Sources::default();
+    sources.files.push("app.pith".into());
+    for (name, line) in [("leaf", 1), ("mid", 10), ("main", 20), ("", 0)] {
+        sources.functions.push(traces::Function { name: name.into(), defined: pack_loc(1, line) });
+    }
+    let assembly = "\
+\t.file\t\"a.ll\"
+main:
+.Lfunc_begin0:
+\t.file\t1 \"2\"
+\t.loc\t1 20 0                          # 2:20:0
+\t.cfi_startproc
+\tpushq\t%rbp
+\t.loc\t2 5 0 prologue_end              # 0:5 @[ 1:12 @[ 2:22 ] ]
+\tmovl\t$1, %edi
+\tcallq\tone
+\tcallq\ttwo
+\t.loc\t2 0 0                           # 0:0 @[ 3:0 @[ 2:23 ] ]
+\tud2
+\tretq
+.Lfunc_end0:
+\t.section\t.debug_line,\"\",@progbits
+\t.long\t99
+\t.section\t\".note.GNU-stack\",\"\",@progbits
+";
+    let text = sources.tables(assembly, 0, 2);
+    let (code, tables) = text.split_once("\t.section\t.data.rel.ro").expect("tables");
+    let expected = "\
+\t.file\t\"a.ll\"
+main:
+.Lfunc_begin0:
+\tpushq\t%rbp
+\tmovl\t$1, %edi
+.Lpith_at0:
+\tcallq\tone
+\tcallq\ttwo
+.Lpith_at1:
+\tud2
+\tretq
+.Lfunc_end0:
+\t.section\t\".note.GNU-stack\",\"\",@progbits
+";
+    assert_eq!(code, expected);
+    let long = |of: &str| -> Vec<String> {
+        let part = tables.split_once(&format!("{of}:\n")).expect(of).1;
+        part.lines().take_while(|l| l.starts_with("\t.long")).map(|l| l[7..].to_string()).collect()
+    };
+    assert_eq!(long(".Lpith_lines"), [".Lpith_at0-.Lfunc_begin0,3", ".Lpith_at1-.Lfunc_begin0,6"]);
+    // names are slices of "mainmidleaf...": main, mid in main, leaf in mid, then
+    // main again, a thunk with no name, and leaf at an unknown line
+    let place = |name: &str, line, caller| format!("{name},{},{caller}", pack_loc(1, line));
+    let wanted =
+        [place("0,4", 22, 0), place("4,3", 12, 1), place("7,4", 5, 2), place("0,4", 23, 0), place("0,0", 0, 4), place("7,4", 1, 5)];
+    assert_eq!(long(".Lpith_places"), wanted);
+    // the first of two modules names the second one's tables
+    assert!(tables.contains("\"pith.traces.0\":\n") && tables.contains(",\"pith.traces.1\"\n"), "{tables}");
 }

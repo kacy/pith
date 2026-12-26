@@ -204,8 +204,9 @@ fn wide_vectors() -> bool {
 /// for when that is 0.
 pub fn emit(ir_text: &str, shards: usize) -> Result<LlvmModule, CompileError> {
     let options = CompileOptions::from_env()?;
-    if options.sanitize_hooks.is_some() || options.count_check.is_enabled() {
-        return err("PITH_SANITIZE and PITH_CHECK_COUNTS need the cranelift backend".into());
+    let address = matches!(options.sanitize_hooks, Some((load, _)) if load.starts_with("__asan"));
+    if options.sanitize_hooks.is_some() && !address || options.count_check.is_enabled() {
+        return err("PITH_SANITIZE=thread and PITH_CHECK_COUNTS need the cranelift backend".into());
     }
     let lines: Vec<&str> = ir_text.lines().filter(|l| !is_count_mark(l)).collect();
     let functions = ir_functions(&lines);
@@ -478,6 +479,13 @@ pub fn emit(ir_text: &str, shards: usize) -> Result<LlvmModule, CompileError> {
         // a stack trace names every caller
         text.push_str("attributes #0 = { nounwind null_pointer_is_valid \"frame-pointer\"=\"all\" \"probe-stack\"=\"inline-asm\" \"disable-tail-calls\"=\"true\" }\n");
         out.push(Shard { text, cheap: *cheap });
+    }
+    if address {
+        // clang then checks every load and store in the code, inline paths included
+        for shard in &mut out {
+            shard.text = shard.text.replace("alwaysinline nounwind {", "alwaysinline nounwind sanitize_address {");
+            shard.text = shard.text.replace("attributes #0 = {", "attributes #0 = { sanitize_address");
+        }
     }
     // only now is it known which functions another shard names
     for (shard, (members, _)) in out.iter_mut().zip(&plan) {

@@ -169,6 +169,7 @@ fn llvm_object(ir_text: &str) -> Result<(Vec<u8>, usize), String> {
     let set = |name: &str, default: &str| env::var(name).unwrap_or_else(|_| default.into());
     let shards = set("PITH_LLVM_SHARDS", "0").parse::<usize>().unwrap_or(0);
     let native = TargetCpu::from_env().map_err(|e| e.to_string())? == TargetCpu::Native;
+    let address = env::var("PITH_SANITIZE").is_ok_and(|v| v.trim() == "address");
     let began = std::time::Instant::now();
     let module = pith_codegen::llvm_consumer::emit(ir_text, shards).map_err(|e| e.to_string())?;
     let emitted = began.elapsed();
@@ -198,6 +199,7 @@ fn llvm_object(ir_text: &str) -> Result<(Vec<u8>, usize), String> {
                     let mut cmd = Command::new("clang");
                     cmd.args(["-c", "-fPIC", "-Wno-override-module"]).arg(level).args(extra.split_whitespace());
                     cmd.args(native.then_some("-march=native"));
+                    cmd.args(address.then_some("-fsanitize=address"));
                     run(cmd.arg(&source).arg("-o").arg(&object))?;
                 }
                 if env::var("PITH_LLVM_TIME").is_ok_and(|v| v == "2") {

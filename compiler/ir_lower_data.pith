@@ -1125,14 +1125,14 @@ fn ir_emit_select_probe_arm(arm_idx: Int, result_temp: String, end_l: String, ho
         next_l := ir_label()
         ir_emit("brif {ready_r} {hit_l} {next_l}")
         ir_emit_label(hit_l)
-        arm_releases_maybe := not ir_select_arm_returns_binding(arm_node.children[1], arm_node.value)
+        # the arm's binding is a local of the arm: the shell the receive
+        # handed over is released when the arm is done with it. anything that
+        # keeps the value took a count of its own. where the arms land as they
+        # are, an arm whose value is the binding hands this count on instead
+        arm_releases_maybe := ir_select_takes_counts or not ir_select_arm_returns_binding(arm_node.children[1], arm_node.value)
         if arm_releases_maybe:
             ir_inflight_push(maybe_r, "tuple")
         body_r := ir_emit_select_arm_body(arm_node.children[1], arm_node.value, maybe_r, ir_checked_type(arm_node.children[0]), hooks)
-        # the arm's binding is a local of the arm: the shell the receive
-        # handed over is released when the arm is done with it, unless the
-        # arm's value is the binding, which keeps that count. every other
-        # use that keeps the value took a count of its own.
         if arm_releases_maybe:
             ir_inflight_pop()
             ir_emit_call1(ir_reg(), "pith_struct_release", "void", maybe_r)

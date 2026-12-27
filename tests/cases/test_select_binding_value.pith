@@ -1,0 +1,51 @@
+# a select whose value is the binding of the arm that received it, or an optional
+# some other local holds. each reader gets a count of its own, so the value is
+# still there after the locals it came from are gone.
+import std.concurrent
+
+struct Item:
+    name: String
+
+fn filled(i: Int) -> Channel[Item]:
+    ch := Channel[Item](2)
+    ch.send(Item("item number {i}"))
+    return ch
+
+fn churn() -> Int:
+    mut xs: List[String] := []
+    for i in 0..50:
+        xs.push("churn payload {i}")
+    return xs.len()
+
+fn next(ch: Channel[Item]) -> Item?:
+    return select:
+        v := ch.recv() => v
+        default => none
+
+fn either(a: Channel[Item], b: Channel[Item], spare: Item?) -> Item?:
+    return select:
+        v := a.recv() => v
+        w := b.recv() => w
+        default => spare
+
+fn show(label: String, it: Item?):
+    churn()
+    print("{label}: {it.unwrap_or(Item("nothing")).name}")
+
+fn main():
+    ch := filled(1)
+    got := next(ch)
+    show("next", got)
+    show("empty", next(ch))
+    spare: Item? := Item("a spare item")
+    for i in 3..5:
+        one := either(filled(i), ch, spare)
+        show("either", one)
+        show("again", one)
+    show("spare", either(ch, ch, spare))
+    show("spare again", spare)
+    kept := select:
+        v := filled(9).recv() => v
+        timeout 50 => spare
+    show("kept", kept)
+    show("kept again", kept)

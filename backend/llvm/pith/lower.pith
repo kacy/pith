@@ -926,9 +926,9 @@ impl Lowering:
             "optval" =>
                 reader := if self.runtime.is_on("quarantine"): "optval_checked" else: "optval"
                 self.set(words[1], self.instruction("call i64 @pith.{reader}(i64 {self.value(words[2])})"))
-            "funcref" => self.set(words[1], "ptrtoint (ptr {symbol_of(words[2])} to i64)")
+            "funcref" => self.set(words[1], "ptrtoint (ptr {self.function_named(words[2])} to i64)")
             "closure_ref" =>
-                self.set(words[1], self.instruction("call i64 @pith_closure_new(i64 ptrtoint (ptr {symbol_of(words[2])} to i64))"))
+                self.set(words[1], self.instruction("call i64 @pith_closure_new(i64 ptrtoint (ptr {self.function_named(words[2])} to i64))"))
             "closure_stack" => self.stack_closure(words)
             "tuple_stack" => self.stack_tuple(words)
             "ret" => self.return_value(words[1])
@@ -948,6 +948,12 @@ impl Lowering:
                 values := self.arguments(words.slice(5, 5 + decimal(words[4]).unwrap_or(0)))
                 self.call_closure(words[1], self.value(words[2]), values)
             _ => self.fail_with("unknown instruction in {self.function.name}: {words.join(" ")}")
+
+    ## the symbol of a function that a value refers to.
+    fn function_named(name: String) -> String:
+        if not self.program.functions.contains_key(name):
+            self.fail_with("reference to unknown function {name} in {self.function.name}")
+        return symbol_of(name)
 
     fn integer(words: List[String]):
         if let value = integer_operand(words[2]):
@@ -1030,7 +1036,7 @@ impl Lowering:
         facts := self.runtime
         slot := self.stack_slot(facts.number("CLOSURE_SIZE"))
         self.store_at(slot, facts.number("CLOSURE_MAGIC_OFFSET"), "i32 {signed_word(facts.number("CLOSURE_MAGIC"))}", 6)
-        self.store_at(slot, facts.number("CLOSURE_FUNC_PTR_OFFSET"), "ptr {symbol_of(words[2])}", 6)
+        self.store_at(slot, facts.number("CLOSURE_FUNC_PTR_OFFSET"), "ptr {self.function_named(words[2])}", 6)
         self.store_at(slot, facts.number("CLOSURE_REF_COUNT_OFFSET"), "i64 1", 6)
         self.store_at(slot, facts.number("CLOSURE_ENV_TAGS_OFFSET"), "i64 0", 6)
         self.store_at(slot, facts.number("CLOSURE_ENV_TAGS_OFFSET") + 8, "i64 0", 6)

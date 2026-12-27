@@ -928,9 +928,9 @@ impl<'a> Func<'a> {
                 self.stmt(&format!("store i64 {v}, ptr {at}, align 8, !tbaa !3"));
                 Ok(())
             }
-            "funcref" => self.set(t[1], format!("ptrtoint (ptr {} to i64)", sym(t[2]))),
+            "funcref" => self.set(t[1], format!("ptrtoint (ptr {} to i64)", self.function(t[2])?)),
             "closure_ref" => {
-                let v = self.ins(&format!("call i64 @pith_closure_new(i64 ptrtoint (ptr {} to i64))", sym(t[2])));
+                let v = self.ins(&format!("call i64 @pith_closure_new(i64 ptrtoint (ptr {} to i64))", self.function(t[2])?));
                 self.set(t[1], v)
             }
             "closure_stack" => self.stack_closure(t),
@@ -985,6 +985,14 @@ impl<'a> Func<'a> {
         }
     }
 
+    /// The symbol of a function that a value refers to.
+    fn function(&self, name: &str) -> Result<String, CompileError> {
+        if !self.program.funcs.contains_key(name) {
+            return err(format!("reference to unknown function {name} in {}", self.f.name));
+        }
+        Ok(sym(name))
+    }
+
     /// Read a variable or a global into a register.
     fn load_name(&mut self, t: &[&str]) -> Result<(), CompileError> {
         if !self.vars.contains(t[2]) && !self.program.globals.contains_key(t[2]) {
@@ -1018,7 +1026,7 @@ impl<'a> Func<'a> {
         let slot = self.slot(CLOSURE_SIZE as i64);
         for (ty, value, off) in [
             ("i32", (CLOSURE_MAGIC as i32).to_string(), CLOSURE_MAGIC_OFFSET),
-            ("ptr", sym(t[2]), CLOSURE_FUNC_PTR_OFFSET),
+            ("ptr", self.function(t[2])?, CLOSURE_FUNC_PTR_OFFSET),
             ("i64", "1".into(), CLOSURE_REF_COUNT_OFFSET),
             ("i64", "0".into(), CLOSURE_ENV_TAGS_OFFSET),
             ("i64", "0".into(), CLOSURE_ENV_TAGS_OFFSET + 8),

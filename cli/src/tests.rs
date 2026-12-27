@@ -19,7 +19,7 @@ fn temp_test_dir() -> TempBuildDir {
 
 #[test]
 fn accepts_explicit_call_and_field_contracts() {
-    let ir = "func main 0 unknown\ncall 1 greet string 1 0\nfield 2 1 0 Point name\n";
+    let ir = "func main 0 unknown\ncall 1 greet string 1 0\nfield 2 1 0 Point name\nendfunc\n";
     assert!(validate_combined_ir_contract(ir).is_ok());
 }
 

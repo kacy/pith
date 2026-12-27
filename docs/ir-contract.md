@@ -682,6 +682,12 @@ cover these cases:
   of a runtime call disagrees with `runtime_functions.txt`. Before the check,
   the destination register got a zero nobody wrote
 
+`validate_combined_ir_contract` (`backend/shared/src/ir.rs`) runs before either
+back end. It names the line of an instruction with too few operands, or with an
+argument count that differs from the arguments it has, and refuses a `func`
+without its `endfunc`. A back end can therefore index the operands of any
+instruction it receives.
+
 The driver checks the emitter's side of the same agreement before the consumer
 sees it: `ir_driver --combined --validate <file>` refuses a call whose return
 kind names a struct without the `struct:` prefix, a function defined more than

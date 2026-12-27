@@ -412,9 +412,20 @@ that the checker can't settle is undecided, which doesn't fail the target. On
 unbalanced, and 243 (0.16%) are undecided. Most of the undecided functions read a slot
 after two paths join or call a generic method without a summary.
 
-The checker relies on one thing that it doesn't check: a caller keeps each argument
-alive until the call returns. So a parameter keeps what it holds, unless the function
-stores to the parameter.
+The borrow rule covers only the names that have a `borrow` mark. It doesn't check
+these uncounted values, which the emitter must keep alive itself:
+
+- An argument, an operand or a receiver that is read from a field, an element or a
+  global and used without a name. In `show(user.name, rename(user))`, the emitter has
+  to take a count of `user.name` before `rename` runs, because `rename` can replace the
+  field. The checker also trusts that a caller keeps each argument until the call
+  returns.
+- A name that a `match` pattern binds to a part of its subject.
+- An element that `map`, `filter` or `reduce` passes to its function.
+
+Programs in `tests/cases/` test these cases when they run, such as
+`test_operand_pinned_across_sibling.pith`, `test_match_view_pinned.pith` and
+`test_higher_order_walk_copy.pith`.
 
 The checker models the register-pair ABI (`rcall`, `ret2`): the payload holds
 one count, the ok value's or the error's, and a plain ok payload holds it

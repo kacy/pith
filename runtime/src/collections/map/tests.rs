@@ -605,6 +605,13 @@ fn a_borrowed_cstr_key_carries_its_length() {
 
 use crate::collections::alloc_probe::allocations_during;
 
+/// How many allocations a hit makes that returns an optional, once it has used up
+/// the shells that this thread's pool got from an earlier test.
+fn allocations_past_the_pool(hit: impl Fn()) -> u64 {
+    while allocations_during(&hit) == 0 {}
+    allocations_during(&hit)
+}
+
 #[test]
 fn string_key_hits_allocate_nothing_for_the_key() {
     unsafe {
@@ -622,13 +629,10 @@ fn string_key_hits_allocate_nothing_for_the_key() {
         );
         // `.get(k)` returns an optional. A hit is a Some shell, a heap
         // allocation by construction; it is the caller's value, not a copy
-        // of the key, so the claim here is that it is the ONLY allocation:
-        // one warm-up call to get the struct pool past its own setup, then
-        // exactly one per hit. A miss is the null pointer and allocates
-        // nothing.
-        pith_map_get_cstr_opt(map, key);
+        // of the key, so the claim here is that it is the ONLY allocation.
+        // A miss is the null pointer and allocates nothing.
         assert_eq!(
-            allocations_during(|| {
+            allocations_past_the_pool(|| {
                 pith_map_get_cstr_opt(map, key);
             }),
             1
@@ -725,9 +729,8 @@ fn bytes_key_hits_allocate_nothing_for_the_key() {
         // as in the string test: a hit's Some shell is the one allocation,
         // and it is the returned value rather than a copy of the key; a
         // miss allocates nothing
-        pith_map_get_bkey_opt(map, key);
         assert_eq!(
-            allocations_during(|| {
+            allocations_past_the_pool(|| {
                 pith_map_get_bkey_opt(map, key);
             }),
             1

@@ -1028,13 +1028,14 @@ impl<'t, 'a> Sizes<'t, 'a> {
         let k = match t[0] {
             "load" if t[2] == self.counted.iv => self.counted.moved[self.defs[r]?]?,
             "load" if self.vars.contains(t[2]) => {
-                // a copy of the counter, made on every pass ahead of this read
+                // a copy of the counter, made on every pass ahead of this read. a
+                // store of the variable to itself is not one.
                 let mut stores = self.stores(t[2]);
                 let (line, store) = stores.next()?;
                 let entry = self.region.iter().position(|t| t.first() == Some(&"label") && t[1] == self.counted.stay)?;
                 let entry = if self.counted.exit.is_some() { entry } else { 0 };
                 let straight = line > entry && !self.region[entry + 1..line].iter().any(|t| t.first() == Some(&"label"));
-                if stores.next().is_some() || !straight || line > at {
+                if stores.next().is_some() || !straight || line >= at {
                     return None;
                 }
                 self.offset(store[2], line)?

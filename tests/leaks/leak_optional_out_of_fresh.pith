@@ -1,0 +1,52 @@
+# an optional read out of something fresh: the payload of a result that a match
+# opens, a field of a temporary passed as an argument, or one branch of an `if`
+# beside a branch that builds a new optional. each takes a count of its own, and
+# what it came from goes at once.
+import leakprobe as probe
+
+struct Pack:
+    name: String?
+    tags: List[String]
+
+fn load(i: Int) -> Pack!:
+    if i % 5 == 4:
+        fail "no pack {i}"
+    return Pack("name-{i}-long-enough-for-the-heap", ["tag-{i}"])
+
+fn fresh(i: Int) -> Pack:
+    return Pack("name-{i}-long-enough-for-the-heap", [])
+
+fn name_of(i: Int) -> String?:
+    name := match load(i):
+        r if r.is_err => none
+        r => r.ok.name
+    return name
+
+fn total_in_loop(i: Int) -> Int:
+    mut total := 0
+    for k in 0..4:
+        name := match load(i + k):
+            r if r.is_err => none
+            r => r.ok.name
+        total += name.unwrap_or("").len()
+    return total
+
+fn measure(name: String?) -> Int:
+    return name.unwrap_or("").len()
+
+fn mixed(p: Pack, i: Int) -> Int:
+    a := if i % 2 == 0: "text-{i}-long-enough-for-the-heap" else: p.name
+    b := match i % 2:
+        0 => p.name
+        _ => "text-{i}-long-enough-for-the-heap"
+    return measure(a) + measure(b)
+
+fn main():
+    n := probe.rounds()
+    kept := Pack("kept-long-enough-for-the-heap", [])
+    mut total := 0
+    for i in 0..n:
+        total += measure(name_of(i)) + total_in_loop(i) + measure(fresh(i).name) + mixed(kept, i)
+    if total == 0:
+        print("impossible")
+    print("{probe.peak_kb()}")

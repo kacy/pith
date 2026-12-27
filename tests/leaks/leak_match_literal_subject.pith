@@ -1,0 +1,51 @@
+# a match on a value its own expression makes: a tuple literal, a list, a struct
+# or a joined string. no local holds the value, so the match has to release it,
+# whether the arms bind parts of it, all of it, or nothing.
+import leakprobe as probe
+
+struct Pack:
+    name: String
+    size: Int
+
+fn load(i: Int) -> Pack:
+    return Pack("name-{i}-long-enough-for-the-heap", i)
+
+fn both(i: Int) -> Int:
+    return match (load(i), load(i + 1)):
+        (a, b) => a.name.len() + b.name.len()
+
+fn mixed(p: Pack, i: Int) -> Int:
+    return match (p, i % 3, "tag-{i}"):
+        (_, 0, _) => 1
+        (q, 1, _) => q.name.len()
+        (_, _, tag) => tag.len()
+
+# the value of the match is a part of the subject
+fn first_name(i: Int) -> String:
+    name := match (load(i), i):
+        (p, 7) => "seven"
+        (p, _) => p.name
+    return name
+
+fn others(i: Int) -> Int:
+    a := match "key-{i}":
+        "key-1" => 1
+        text => text.len()
+    b := match "key-" + i.to_string():
+        "key-1" => 1
+        text => text.len()
+    c := match [i, i + 1]:
+        items => items.len()
+    d := match Pack("name-{i}-long-enough-for-the-heap", i):
+        p => p.name.len()
+    return a + b + c + d
+
+fn main():
+    n := probe.rounds()
+    p := load(0)
+    mut total := 0
+    for i in 0..n:
+        total += both(i) + mixed(p, i) + first_name(i).len() + others(i)
+    if total == 0:
+        print("impossible")
+    print("{probe.peak_kb()}")

@@ -1,0 +1,172 @@
+# the value of an `if` or a `match` can be an optional that lives in something
+# else: a field of a parameter, or the payload of a fresh result. the first
+# branch being a bare `none` says nothing about what the optional holds, and the
+# owner must outlive every use. each case makes garbage before it reads its value,
+# so a value freed too early shows up as other text.
+
+struct Inner:
+    text: String
+
+struct Pack:
+    maybe: String?
+    inner: Inner?
+    names: List[String]?
+    pair: (String?, Int)
+    count: Int?
+
+struct Holder:
+    value: String?
+
+fn make_pack(n: Int) -> Pack:
+    return Pack("maybe-{n}-on-the-heap", Inner("inner-{n}-on-the-heap"), ["name-{n}-on-the-heap"], ("pair-{n}-on-the-heap", n), n)
+
+fn load_pack(n: Int) -> Pack!:
+    if n < 0:
+        fail "no pack {n}"
+    return make_pack(n)
+
+fn make_garbage() -> Int:
+    mut packs: List[Pack] := []
+    for i in 0..40:
+        packs.push(make_pack(100 + i))
+    return packs.len()
+
+fn show(value: String?) -> String:
+    assert(make_garbage() == 40)
+    return value.unwrap_or("none")
+
+# --- none first, then a borrowed field ---
+
+fn if_field(p: Pack, empty: Bool) -> String?:
+    return if empty: none else: p.maybe
+
+fn if_int(p: Pack, empty: Bool) -> Int?:
+    return if empty: none else: p.count
+
+fn match_field(p: Pack, n: Int) -> String?:
+    return match n:
+        100 => none
+        _ => p.maybe
+
+fn match_local(n: Int) -> String?:
+    p := make_pack(n)
+    found := match n:
+        100 => none
+        _ => p.maybe
+    return found
+
+fn match_fresh(n: Int) -> String?:
+    return match make_pack(n):
+        p if n == 100 => none
+        p => p.maybe
+
+fn match_fresh_list(n: Int) -> List[String]?:
+    names: List[String]? := match make_pack(n):
+        p if n == 100 => none
+        p => p.names
+    return names
+
+fn match_fresh_struct(n: Int) -> Inner?:
+    inner := match make_pack(n):
+        p if n == 100 => none
+        p => p.inner
+    return inner
+
+fn match_stored(n: Int) -> String?:
+    value := match make_pack(n):
+        p if n == 100 => none
+        p => p.maybe
+    holder := Holder(value)
+    mut all: List[String?] := []
+    all.push(value)
+    return if n == 7: all[0] else: holder.value
+
+# a `none` inside a tuple or a list takes its type from the other branch too
+fn none_in_tuple(p: Pack, empty: Bool) -> String?:
+    pair := if empty: (none, 1) else: p.pair
+    return pair.0
+
+fn none_on_both_sides(p: Pack, first: Bool) -> (String?, String?):
+    pair := if first: (none, p.maybe) else: (p.maybe, none)
+    return pair
+
+fn none_in_list(p: Pack, empty: Bool) -> List[String?]:
+    items := if empty: [none] else: [p.maybe]
+    items.push(p.maybe)
+    return items
+
+# --- the payload of a fresh result ---
+
+fn result_payload(n: Int) -> String?:
+    value := match load_pack(n):
+        r => r.ok.maybe
+    return value
+
+fn result_guarded(n: Int) -> String?:
+    value := match load_pack(n):
+        r if r.is_err => none
+        r => r.ok.maybe
+    return value
+
+fn result_in_loop(n: Int) -> String?:
+    mut last: String? := none
+    for i in 0..3:
+        value := match load_pack(n + i):
+            r => r.ok.maybe
+        assert(make_garbage() == 40)
+        last = value
+    return last
+
+fn result_tail(n: Int) -> String?:
+    match load_pack(n):
+        r if r.is_err => none
+        r => r.ok.maybe
+
+# --- a subject the match's own expression makes ---
+
+fn literal_part(p: Pack, n: Int) -> String?:
+    part := match (make_pack(n), p, "text-{n}"):
+        (_, kept, _) if n == 1 => kept.maybe
+        (_, _, text) if n == 2 => text
+        (fresh, _, _) => fresh.maybe
+    return part
+
+fn literal_whole(n: Int) -> Pack:
+    return match (make_pack(n), n):
+        (_, 1) => make_pack(1)
+        (p, _) => p
+
+fn joined(n: Int) -> String:
+    return match "key-{n}-on-the-heap":
+        "key-1-on-the-heap" => "one"
+        text => text
+
+fn main():
+    keep := make_pack(9)
+    print("if field: {show(if_field(keep, false))} {show(if_field(keep, true))}")
+    print("if int: {if_int(keep, false).unwrap_or(-1)} {if_int(keep, true).unwrap_or(-1)}")
+    print("match field: {show(match_field(keep, 9))} {show(match_field(keep, 100))}")
+    print("match local: {show(match_local(8))} {show(match_local(100))}")
+    print("match fresh: {show(match_fresh(8))} {show(match_fresh(100))}")
+    names := match_fresh_list(8)
+    inner := match_fresh_struct(8)
+    assert(make_garbage() == 40)
+    print("match fresh list: {names.unwrap_or(["none"])[0]} {match_fresh_list(100).unwrap_or(["none"])[0]}")
+    print("match fresh struct: {inner.unwrap_or(Inner("none")).text}")
+    print("match stored: {show(match_stored(7))} {show(match_stored(8))} {show(match_stored(100))}")
+    print("none in tuple: {show(none_in_tuple(keep, false))} {show(none_in_tuple(keep, true))}")
+    left := none_on_both_sides(keep, true)
+    right := none_on_both_sides(keep, false)
+    print("none on both sides: {show(left.0)} {show(left.1)} {show(right.0)} {show(right.1)}")
+    items := none_in_list(keep, true)
+    print("none in list: {items.len()} {show(items[0])} {show(items[1])}")
+    print("result: {show(result_payload(8))}")
+    print("result guarded: {show(result_guarded(8))} {show(result_guarded(-1))}")
+    print("result in loop: {show(result_in_loop(5))}")
+    print("result tail: {show(result_tail(8))} {show(result_tail(-1))}")
+    print("literal part: {show(literal_part(keep, 1))} {show(literal_part(keep, 2))} {show(literal_part(keep, 3))}")
+    whole := literal_whole(3)
+    print("literal whole: {show(whole.maybe)} {show(literal_whole(1).maybe)}")
+    text := joined(4)
+    print("joined: {joined(1)} {show(text)}")
+    print("kept: {show(keep.maybe)} {keep.names.unwrap_or(["none"])[0]} {show(keep.pair.0)}")

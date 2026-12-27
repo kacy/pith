@@ -14,7 +14,8 @@
 //! - a task woken onto a held worker is offered to the other workers, which
 //!   take it as they take any task behind a busy peer (`steal_pinned`).
 //! - a call the monitor sees running for a whole tick is a slow disk or a hung
-//!   mount. every call then goes to a pool thread for a while
+//!   mount. the tasks waiting behind it go to other workers
+//!   (`hand_out_pinned`), and every call goes to a pool thread for a while
 //!   (`note_slow_call`).
 
 use super::*;

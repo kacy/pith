@@ -437,22 +437,47 @@ pub(super) fn steal_pinned(victim: usize, thief: usize, watch: &mut PinWatch) ->
             .store(pinned.queue.len(), AtomicOrdering::Relaxed);
         id
     };
-    if let Some(block) = sync_block(id) {
-        let mut word = block.word.load(AtomicOrdering::Acquire);
-        while word & S_STATE_MASK == S_READY {
-            let next = (word & !S_OWNER_MASK) | owner_bits(thief);
-            match block.word.compare_exchange_weak(
-                word,
-                next,
-                AtomicOrdering::AcqRel,
-                AtomicOrdering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(current) => word = current,
-            }
+    take_over(id, thief);
+    Some(id)
+}
+
+/// make worker `to` the owner of a task just popped off a pinned queue.
+fn take_over(id: TaskId, to: usize) {
+    let Some(block) = sync_block(id) else {
+        return;
+    };
+    let mut word = block.word.load(AtomicOrdering::Acquire);
+    while word & S_STATE_MASK == S_READY {
+        let next = (word & !S_OWNER_MASK) | owner_bits(to);
+        match block.word.compare_exchange_weak(
+            word,
+            next,
+            AtomicOrdering::AcqRel,
+            AtomicOrdering::Acquire,
+        ) {
+            Ok(_) => return,
+            Err(current) => word = current,
         }
     }
-    Some(id)
+}
+
+/// share out the tasks waiting on worker `index`, whose system call may never
+/// return, among the first `active` workers, leaving out the ones in a call of
+/// their own. a peer takes such a task only once it has nothing else to do
+/// (`steal_pinned`), and a busy one may never come to that.
+pub(super) fn hand_out_pinned(index: usize, active: usize) {
+    let sched = scheduler();
+    let free: Vec<usize> = (0..active)
+        .filter(|&w| w != index && !is_held(&sched.workers[w]))
+        .collect();
+    for &to in free.iter().cycle() {
+        let Some(id) = pop_pinned_fifo(&sched.workers[index]) else {
+            return;
+        };
+        take_over(id, to);
+        push_pinned_fifo(to, id);
+        wake_worker(to);
+    }
 }
 
 /// take the oldest preempted task off worker `index`'s deferred queue.

@@ -402,7 +402,7 @@ pub(super) fn any_stealable_relaxed() -> bool {
 /// push a woken task onto worker `owner`'s shared `pinned` FIFO and publish
 /// its updated lengths (`SeqCst` for `pinned_total`, pairing with `park()`'s
 /// `has_any_work`).
-fn push_pinned_fifo(owner: usize, id: TaskId) {
+pub(super) fn push_pinned_fifo(owner: usize, id: TaskId) {
     let worker = &scheduler().workers[owner];
     let mut pinned = match worker.pinned.try_lock() {
         Ok(g) => g,

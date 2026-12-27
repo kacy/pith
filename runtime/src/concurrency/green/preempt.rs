@@ -222,10 +222,10 @@ pub(super) fn start_monitor() {
 /// the monitor loop: every `MONITOR_INTERVAL`, bump the epoch and scan every
 /// worker. if a worker's running task has outrun its quantum, arm that worker's
 /// preemption state (incrementing `PITH_PREEMPT_REQUESTED`); otherwise clear
-/// any stale request on that worker. it only ever reads and writes atomics
+/// any stale request on that worker. for that it only reads and writes atomics
 /// (each worker's `running_task`/`running_since`/`resumes`/`preempt_state` and
-/// the doorbell/epoch) and never touches a queue or coroutine, so it cannot
-/// race the workers over shared structure.
+/// the doorbell/epoch). a worker stuck in a system call also has its pinned
+/// queue emptied, under that queue's lock (`hand_out_pinned`).
 pub(super) fn monitor_loop() {
     let sched = scheduler();
     let mut calls_seen = vec![0; sched.workers.len()];
@@ -236,11 +236,14 @@ pub(super) fn monitor_loop() {
         let now = PREEMPT_EPOCH.fetch_add(1, AtomicOrdering::Relaxed) + 1;
 
         let active = sched.started_workers.load(AtomicOrdering::Acquire);
-        for (worker, calls_seen) in sched.workers[..active].iter().zip(&mut calls_seen) {
+        for (index, calls_seen) in calls_seen[..active].iter_mut().enumerate() {
+            let worker = &sched.workers[index];
             // a task inside a system call cannot yield. leave its request until
             // the call returns, or every worker would check for it meanwhile.
+            // the tasks behind it can't wait that long.
             if note_slow_call(worker, calls_seen, now) {
                 clear_worker_preempt(worker);
+                hand_out_pinned(index, active);
                 continue;
             }
             // a running task shows a nonzero id here; 0 means the worker is idle

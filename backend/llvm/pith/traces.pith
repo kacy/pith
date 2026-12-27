@@ -1,0 +1,326 @@
+# traces.pith - stack trace tables for code that llvm has optimized
+#
+# llvm inlines most functions that have one caller, so one address often stands
+# for several source functions. `metadata` describes each function and line as
+# debug info, which llvm keeps up to date as it moves and inlines code. `tables`
+# then reads the outcome from the assembly, where a `.loc` line ends in a comment
+# such as `# 4:9 @[ 2:20 ]`: line 9 of function 4, inlined at line 20 of function
+# 2. it writes the tables that the runtime's `backtrace.rs` reads, and leaves the
+# debug info itself out.
+#
+# the comment names functions by number because every function gets a "file" of
+# its own, named after its place in `Sources.functions`. llvm prints the `@[` part
+# since version 21; from an older one, a trace lacks the callers of inlined
+# functions.
+
+import std.bytes as bytes
+from ir_text import byte_at, decimal, lines_of
+
+## the first metadata number used here: the prelude's stay below it. two flags and
+## a type follow it, then a scope for each function, then the places.
+UNIT := 1000
+SCOPES := 1004
+
+## how the runtime packs a file and a line into 32 bits.
+LINES := 1048576
+MAX_FILE := 4094
+
+## what the traces say about one function.
+pub struct SourceFunction:
+    ## empty for a thunk, which gets no frame
+    pub name: String
+    pub file: Int
+    pub line: Int
+
+## a line of a function. `caller` is the place it was inlined at, or 0.
+struct Place:
+    function: Int
+    line: Int
+    caller: Int
+
+## the source functions and files of a program, for its traces.
+pub struct Sources:
+    pub files: List[String]
+    pub functions: List[SourceFunction]
+    ## in the order of their metadata numbers
+    places: List[Place]
+    numbers: Map[Int, Int]
+
+## sources with nothing in them yet.
+pub fn new_sources() -> Sources:
+    return Sources(files: [], functions: [], places: [], numbers: {})
+
+fn pack_location(file: Int, line: Int) -> Int:
+    kept_file := if file > MAX_FILE: 0 else: file
+    kept_line := if line >= LINES: LINES - 1 else: line
+    return kept_file * LINES + kept_line
+
+## one key for a place. a program has far fewer than a million functions and
+## four million places.
+fn place_key(function: Int, line: Int, caller: Int) -> Int:
+    return (function * LINES + line) * 4194304 + caller
+
+## the module's descriptor, as an llvm or assembler name.
+pub fn descriptor(module: Int) -> String:
+    return "\"pith.traces.{module}\""
+
+impl Sources:
+    ## the metadata number of a function's scope.
+    pub fn scope(function: Int) -> Int:
+        return SCOPES + function
+
+    ## the metadata number of a line in a function, which was inlined at the place
+    ## numbered `caller` unless that is 0.
+    pub fn place(function: Int, line: Int, caller: Int) -> Int:
+        key := place_key(function, line, caller)
+        if let number = self.numbers.get(key):
+            return number
+        number := SCOPES + self.functions.len() + self.places.len()
+        self.places.push(Place(function, line, caller))
+        self.numbers[key] = number
+        return number
+
+    ## the debug info for the functions in one module.
+    pub fn metadata(functions: List[Int]) -> String:
+        text := bytes.buffer()
+        text.write_string_utf8("!llvm.dbg.cu = !{{!{UNIT}}}\n!llvm.module.flags = !{{!{UNIT + 1}, !{UNIT + 2}}}\n")
+        text.write_string_utf8("!{UNIT} = distinct !DICompileUnit(language: DW_LANG_C, file: !DIFile(filename: \"pith\", directory: \"\"), emissionKind: LineTablesOnly)\n")
+        text.write_string_utf8("!{UNIT + 1} = !{{i32 2, !\"Debug Info Version\", i32 3}}\n!{UNIT + 2} = !{{i32 7, !\"Dwarf Version\", i32 4}}\n")
+        text.write_string_utf8("!{UNIT + 3} = !DISubroutineType(types: !{{}})\n")
+        first := SCOPES + self.functions.len()
+        mut mine: List[Bool] := []
+        for _ in self.functions:
+            mine.push(false)
+        for function in functions:
+            mine[function] = true
+        # whether each place is in one of these functions, or inlined there
+        mut is_here: List[Bool] := []
+        scopes := mine.copy()
+        for place in self.places:
+            here := if place.caller == 0: mine[place.function] else: is_here[place.caller - first]
+            is_here.push(here)
+            if here:
+                scopes[place.function] = true
+        for function, number in self.functions:
+            if scopes[number]:
+                text.write_string_utf8("!{self.scope(number)} = distinct !DISubprogram(name: \"{number}\", file: !DIFile(filename: \"{number}\", directory: \"\"), line: {function.line}, scopeLine: {function.line}, type: !{UNIT + 3}, spFlags: DISPFlagDefinition, unit: !{UNIT})\n")
+        for place, number in self.places:
+            if is_here[number]:
+                inlined := if place.caller == 0: "" else: ", inlinedAt: !{place.caller}"
+                text.write_string_utf8("!{first + number} = !DILocation(line: {place.line}, scope: !{self.scope(place.function)}{inlined})\n")
+        return text.string()
+
+    ## the assembly of a module, with trace tables in place of debug info.
+    pub fn tables(assembly: String, module: Int, modules: Int) -> String:
+        out := bytes.buffer_with_capacity(assembly.len())
+        tables := new_tables(self)
+        # the comment of the last `.loc`, until some code needs it
+        mut pending := ""
+        mut is_debug := false
+        for line in lines_of(assembly):
+            code := line.trim()
+            if code.starts_with("."):
+                if code.starts_with(".section"):
+                    is_debug = code.contains(".debug_")
+                elif code == ".text" or code == ".data" or code == ".bss":
+                    is_debug = false
+            if is_debug or code.starts_with(".cfi_") or is_numbered_file(code):
+                continue
+            if code.starts_with(".loc"):
+                pending = comment_of(code)
+                continue
+            if code.starts_with(".Lfunc_begin") and code.ends_with(":"):
+                tables.begin(code.substring(12, code.len() - 1))
+                pending = ""
+            elif code.starts_with(".Lfunc_end"):
+                tables.end()
+            elif pending != "" and stops(code):
+                label := tables.mark(pending)
+                if label != "":
+                    out.write_line_utf8("{label}:")
+                pending = ""
+            out.write_line_utf8(line)
+        tables.write(out, module, modules)
+        return out.string()
+
+fn comment_of(code: String) -> String:
+    for sign in ["# ", "// "]:
+        at := code.index_of(sign)
+        if at >= 0:
+            return code.substring(at + sign.len(), code.len())
+    return ""
+
+## whether this is a `.file 3 "name"` line, which belongs to the debug info.
+fn is_numbered_file(code: String) -> Bool:
+    if not code.starts_with(".file"):
+        return false
+    rest := code.substring(5, code.len()).trim()
+    return not rest.is_empty() and byte_at(rest, 0) >= 48 and byte_at(rest, 0) <= 57
+
+## whether a trace can name the address of this instruction: that of a call, or
+## of a trap.
+fn stops(code: String) -> Bool:
+    if code.starts_with("call"):
+        return true
+    mut end := 0
+    while end < code.len() and byte_at(code, end) != 32 and byte_at(code, end) != 9:
+        end = end + 1
+    return match code.substring(0, end):
+        "bl" | "blr" | "ud2" | "udf" => true
+        _ => false
+
+## the digits a text starts with, or "".
+fn leading_digits(text: String) -> String:
+    mut end := 0
+    while end < text.len() and byte_at(text, end) >= 48 and byte_at(text, end) <= 57:
+        end = end + 1
+    return text.substring(0, end)
+
+## one function's code.
+struct Symbol:
+    ## the number in its begin and end labels
+    label: String
+    ## its number in `Sources.functions`, or -1 while no call has named it
+    source: Int
+    ## its part of `Tables.lines`
+    first_line: Int
+    end_line: Int
+
+## the text all names and paths are slices of.
+struct Strings:
+    text: ByteBuffer
+    known: Map[String, Int]
+
+impl Strings:
+    fn offset(text: String) -> Int:
+        if text.is_empty():
+            return 0
+        if let offset = self.known.get(text):
+            return offset
+        offset := self.text.len()
+        self.text.write_string_utf8(text)
+        self.known[text] = offset
+        return offset
+
+struct Tables:
+    sources: Sources
+    symbols: List[Symbol]
+    is_open: Bool
+    ## for each entry, the place at its label
+    lines: List[Int]
+    ## the callers here are places in this list, counted from 1
+    places: List[Place]
+    numbers: Map[Int, Int]
+
+fn new_tables(sources: Sources) -> Tables:
+    return Tables(sources: sources, symbols: [], is_open: false, lines: [], places: [], numbers: {})
+
+impl Tables:
+    fn begin(label: String):
+        start := self.lines.len()
+        self.symbols.push(Symbol(label: label, source: -1, first_line: start, end_line: start))
+        self.is_open = true
+
+    fn end():
+        if self.is_open:
+            self.symbols[self.symbols.len() - 1].end_line = self.lines.len()
+        self.is_open = false
+
+    fn number(place: Place) -> Int:
+        key := place_key(place.function, place.line, place.caller)
+        if let number = self.numbers.get(key):
+            return number
+        self.places.push(place)
+        self.numbers[key] = self.places.len()
+        return self.places.len()
+
+    ## record that the code from here on is at the place a comment describes, and
+    ## return the label to put there. "" when it still is, or when there is no
+    ## place in the comment.
+    fn mark(comment: String) -> String:
+        if not self.is_open:
+            return ""
+        symbol := self.symbols[self.symbols.len() - 1]
+        mut chain: List[Place] := []
+        for part in comment.split_exact("@["):
+            text := part.trim()
+            function := leading_digits(text)
+            rest := text.substring(function.len(), text.len())
+            if function.is_empty() or not rest.starts_with(":"):
+                return ""
+            line := leading_digits(rest.substring(1, rest.len()))
+            if line.is_empty():
+                return ""
+            chain.push(Place(decimal(function).unwrap_or(0), decimal(line).unwrap_or(0), 0))
+        symbol.source = chain[chain.len() - 1].function
+        mut number := 0
+        for i in 0..chain.len():
+            place := chain[chain.len() - 1 - i]
+            number = self.number(Place(place.function, place.line, number))
+        if self.lines.len() > symbol.first_line and self.lines[self.lines.len() - 1] == number:
+            return ""
+        self.lines.push(number)
+        return ".Lpith_at{self.lines.len() - 1}"
+
+    fn write(out: ByteBuffer, module: Int, modules: Int):
+        strings := Strings(text: bytes.buffer(), known: {})
+        # "name offset,name length" of each function, and where it is defined
+        mut names: Map[Int, String] := {}
+        mut defined: Map[Int, Int] := {}
+        # the names go in the order the code first needs them
+        for place in self.places:
+            self.name(place.function, strings, names, defined)
+        for symbol in self.symbols:
+            self.name(symbol.source, strings, names, defined)
+
+        out.write_string_utf8("\t.section\t.data.rel.ro,\"aw\",@progbits\n\t.p2align\t3\n.Lpith_symbols:\n")
+        mut known := 0
+        for symbol in self.symbols:
+            if symbol.source < 0:
+                continue
+            known = known + 1
+            name := names.get(symbol.source).unwrap_or("0,0")
+            at := defined.get(symbol.source).unwrap_or(0)
+            label := symbol.label
+            out.write_string_utf8("\t.quad\t.Lfunc_begin{label}\n\t.long\t.Lfunc_end{label}-.Lfunc_begin{label},{name},{at},{symbol.first_line},{symbol.end_line - symbol.first_line}\n")
+        mut files: List[String] := []
+        for file in self.sources.files:
+            files.push("\t.long\t{strings.offset(file)},{file.len()}\n")
+        next := if module + 1 < modules: descriptor(module + 1) else: "0"
+        own := descriptor(module)
+        out.write_string_utf8("\t.globl\t{own}\n\t.hidden\t{own}\n{own}:\n")
+        out.write_string_utf8("\t.quad\t.Lpith_symbols,{known},.Lpith_lines,{self.lines.len()},.Lpith_files,{files.len()}\n")
+        out.write_string_utf8("\t.quad\t.Lpith_strings,{strings.text.len()},.Lpith_places,{self.places.len()},{next}\n")
+
+        out.write_string_utf8("\t.section\t.rodata,\"a\",@progbits\n\t.p2align\t2\n.Lpith_lines:\n")
+        for symbol in self.symbols:
+            for line in symbol.first_line..symbol.end_line:
+                out.write_string_utf8("\t.long\t.Lpith_at{line}-.Lfunc_begin{symbol.label},{self.lines[line]}\n")
+        out.write_string_utf8(".Lpith_places:\n")
+        for place in self.places:
+            name := names.get(place.function).unwrap_or("0,0")
+            out.write_string_utf8("\t.long\t{name},{self.location(place, defined)},{place.caller}\n")
+        out.write_string_utf8(".Lpith_files:\n{files.join("")}.Lpith_strings:\n")
+        write_byte_lines(out, strings.text.take_bytes())
+
+    fn name(function: Int, strings: Strings, names: Map[Int, String], defined: Map[Int, Int]):
+        if function < 0 or function >= self.sources.functions.len() or names.contains_key(function):
+            return
+        source := self.sources.functions[function]
+        names[function] = "{strings.offset(source.name)},{source.name.len()}"
+        defined[function] = pack_location(source.file, source.line)
+
+    fn location(place: Place, defined: Map[Int, Int]) -> Int:
+        # llvm gives code it merged from several lines the line 0
+        if place.line == 0:
+            return defined.get(place.function).unwrap_or(0)
+        return pack_location(self.sources.functions[place.function].file, place.line)
+
+fn write_byte_lines(out: ByteBuffer, text: Bytes):
+    mut start := 0
+    while start < text.len():
+        mut values: List[String] := []
+        for i in start..min(start + 32, text.len()):
+            values.push("{text[i]}")
+        out.write_string_utf8("\t.byte\t{values.join(",")}\n")
+        start = start + 32

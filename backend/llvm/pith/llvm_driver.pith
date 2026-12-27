@@ -1,0 +1,32 @@
+# llvm_driver.pith - the llvm backend as a program
+#
+# usage: llvm_driver DIR
+#
+# DIR holds what `pith build` writes there: `program.ir`, `rewrites.ir`,
+# `runtime.txt` and `prelude.ll`. this writes the llvm modules next to them, as
+# `0.ll`, `1.ll` and so on, and `modules.txt`, which says how to compile each.
+
+import std.fs as fs
+from ir_text import ir_lines, lines_of
+from modules import new_module_writer
+from program import read_program
+from runtime_info import read_runtime_info
+
+fn emit(directory: String) -> Int!:
+    runtime := read_runtime_info(directory)!
+    lines := ir_lines(fs.read("{directory}/program.ir")!)
+    rewritten := lines_of(fs.read("{directory}/rewrites.ir")!)
+    program := read_program(lines, rewritten, runtime)!
+    writer := new_module_writer(program)!
+    mut plan: List[String] := []
+    for module, at in writer.modules:
+        fs.write("{directory}/{at}.ll", writer.text(at))!
+        plan.push(if module.is_cheap: "cheap\n" else: "full\n")
+    fs.write("{directory}/modules.txt", plan.join(""))!
+    return 0
+
+fn main() -> Int!:
+    arguments := args()
+    if arguments.len() != 2:
+        fail "usage: llvm_driver DIR"
+    return emit(arguments[1])!

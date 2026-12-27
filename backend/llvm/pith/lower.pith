@@ -1,0 +1,1387 @@
+# lower.pith - one function's ir as llvm text
+#
+# each ir line becomes a few llvm instructions. a variable is a stack slot named
+# `x.<name>`, a register is the llvm value that computed it, and a label `a` is
+# the block `L.a`. a counted loop gets more blocks: `O.a` polls and sizes a batch,
+# `T.a` tests what the batch needs, and `F.a` and `V.a` are copies of the loop
+# without the checks that the test covers.
+#
+# what the runtime does in a few instructions is a function in `prelude.ll`, named
+# `@pith.<name>`, which llvm inlines.
+
+import std.bytes as bytes
+from inline_calls import fit_text, inline_form
+from ir_text import IrFunction, byte_at, decimal, integer_operand, op_of
+from loops import Bound, Counted, Jumps, Span, counted_loops, definitions, find_jumps
+from program import Forward, Program, symbol_of
+from runtime_info import BYTES, KEEPS_HEADERS, KEEPS_LISTS, LIST, NO_ELEMENT, RuntimeFunction, RuntimeInfo, element_kind, is_list_store, length_kind, view_reader
+from sizes import Access, Apart, BATCH, Element, Size, Sizes, new_sizes, scanned_elements
+
+## fewest passes in a batch worth reading the elements for first.
+SCAN_PASSES := 32
+
+## a loop that can leave early makes checked passes until its counter reaches a
+## multiple of this, a power of two, and only then gets a batch.
+EARLY_PASSES := 16
+
+## marks an access to a global as one that no header shares.
+GLOBAL_MARK := ", !tbaa !25"
+
+## branch weights: the first way is rare, or the second is.
+RARELY := ", !prof !0"
+MOSTLY := ", !prof !9"
+
+## a register that holds no literal's address.
+NO_LITERAL := -1
+
+## what a counted loop's unchecked copy may leave out.
+struct LoopCopy:
+    ## what its labels start with: "F" when some operations keep their checks, "V"
+    ## when a scan of the elements showed that none needs one
+    kind: String
+    labels: Set[String]
+    ## checked operations that fit, by result register
+    fits: Set[String]
+    ## the elements' address for the reads and stores in bounds, by line
+    inside: Map[Int, String]
+
+## a list, bytes or string variable whose header a loop reads.
+struct HeaderRead:
+    variable: String
+    kind: Int
+
+## what each register holds.
+struct Registers:
+    values: List[String]
+    ## the float form of those that have one, or ""
+    floats: List[String]
+    ## the first two bytes of the literal a register holds the address of, or
+    ## `NO_LITERAL`
+    prefixes: List[Int]
+
+impl Registers:
+    fn copied() -> Registers:
+        return Registers(self.values.copy(), self.floats.copy(), self.prefixes.copy())
+
+    fn set(number: Int, value: String):
+        while self.values.len() <= number:
+            self.values.push("")
+            self.floats.push("")
+            self.prefixes.push(NO_LITERAL)
+        self.values[number] = value
+        self.floats[number] = ""
+        self.prefixes[number] = NO_LITERAL
+
+struct Lowering:
+    program: Program
+    runtime: RuntimeInfo
+    function: IrFunction
+    ## the function's number in the sources
+    number: Int
+    ## the metadata number of the source line being lowered
+    place: Int
+    code: List[List[String]]
+    ## the calls, by line, that became the runtime call they forward to
+    forwarded: Map[Int, Forward]
+    registers: Registers
+    variables: Set[String]
+    ## variables that only ever hold floats, kept as such so that a loop's running
+    ## values stay in float registers
+    float_variables: Set[String]
+    ## variables whose only value is a literal, and its first two bytes
+    literal_variables: Map[String, Int]
+    slots: ByteBuffer
+    out: ByteBuffer
+    next: Int
+    ## labels already passed: a jump to one of these goes back
+    seen: Set[String]
+    ## labels on rare paths
+    cold: Set[String]
+    is_terminated: Bool
+    ## small loops that call nothing, which poll once per batch, by header
+    counted: Map[String, Counted]
+    ## the header of the counted loop that each line tests for
+    tests: Map[Int, String]
+    ## set while lowering an unchecked copy
+    loop_copy: LoopCopy?
+    ## the line being lowered
+    line: Int
+    ## what the current batch's scans found, by variable and offset
+    scanned: Map[String, String]
+    ## values that hold a live closure or a new struct for certain
+    vouched: Set[String]
+    ## for each struct allocation, by line, how many fields the next lines store
+    filled: Map[Int, Int]
+    ## the headers to read ahead of the loop that starts at each line
+    touches: Map[Int, List[HeaderRead]]
+    ## the first thing that went wrong, or ""
+    problem: String
+
+## the return type of a function whose result is of this kind.
+pub fn return_type(kind: String) -> String:
+    return match kind:
+        "result_reg" => "\{i64, i64}"
+        "result_reg_f" => "\{i64, double}"
+        _ => "i64"
+
+fn words_text(arguments: List[String]) -> String:
+    if arguments.is_empty():
+        return ""
+    return "i64 " + arguments.join(", i64 ")
+
+fn element_key(variable: String, offset: Int) -> String:
+    return "{variable} {offset}"
+
+## the variables that every store gives a float. assume that all are, and drop one
+## at a store of anything else until no more go.
+fn find_float_variables(code: List[List[String]], variables: Set[String]) -> Set[String]:
+    mut defined: Map[String, List[String]] := {}
+    mut stores: List[List[String]] := []
+    mut floats: Set[String] := {}
+    for words in code:
+        if words.len() < 3:
+            continue
+        match words[0]:
+            "store" =>
+                stores.push(words)
+                if variables.contains(words[1]):
+                    floats.add(words[1])
+            "label" | "jmp" | "brif" | "loc" | "sstore" => continue
+            _ =>
+                defined[words[1]] = words
+    mut before := -1
+    while before != floats.len():
+        before = floats.len()
+        for store in stores:
+            if floats.contains(store[1]) and not is_float(defined.get(store[2]).unwrap_or([]), floats):
+                floats.remove(store[1])
+    return floats
+
+fn is_float(words: List[String], floats: Set[String]) -> Bool:
+    return match op_of(words):
+        "fadd" | "fsub" | "fmul" | "fdiv" | "fconst" => true
+        "load" => floats.contains(words[2])
+        "field" => words.len() > 4 and words[4] == "float"
+        "call" => words.len() > 3 and words[3] == "float"
+        _ => false
+
+## how many fields the lines after each struct allocation store, from the first
+## one on and with nothing between them, by the line of the allocation.
+fn find_filled_structs(code: List[List[String]]) -> Map[Int, Int]:
+    mut found: Map[Int, Int] := {}
+    for words, line in code:
+        if words.len() <= 5 or words[0] != "call" or words[2] != "pith_struct_alloc":
+            continue
+        mut count := 0
+        while line + 1 + count < code.len():
+            store := code[line + 1 + count]
+            if store.len() != 4 or store[0] != "sstore" or store[1] != words[1] or store[2] != "{count}":
+                break
+            count = count + 1
+        if count > 0:
+            found[line] = count
+    return found
+
+## one byte of a literal's prefix as a signed number.
+fn signed_byte(byte: Int) -> Int:
+    return if byte > 127: byte - 256 else: byte
+
+impl Lowering:
+    fn fail_with(problem: String):
+        if self.problem == "":
+            self.problem = problem
+
+    ## write one instruction. a call says which source line it is on, for stack
+    ## traces.
+    fn statement(text: String):
+        self.out.write_string_utf8("  ")
+        self.out.write_string_utf8(text)
+        self.end_statement(text)
+
+    fn end_statement(text: String):
+        if text.starts_with("call "):
+            self.out.write_string_utf8(", !dbg !{self.place}\n")
+        else:
+            self.out.write_byte(10)
+
+    ## write an instruction with a result, and return the result's name.
+    fn instruction(text: String) -> String:
+        name := "%v{self.next}"
+        self.next = self.next + 1
+        self.out.write_string_utf8("  {name} = ")
+        self.out.write_string_utf8(text)
+        self.end_statement(text)
+        return name
+
+    fn block_label(kind: String, label: String):
+        self.out.write_string_utf8("\"{kind}.{label}\":\n")
+
+    fn register_number(token: String) -> Int:
+        number := parse_int(token) catch -1
+        if number < 0:
+            self.fail_with("bad register {token} in {self.function.name}")
+            return 0
+        return number
+
+    fn value(token: String) -> String:
+        number := parse_int(token) catch -1
+        if number >= 0 and number < self.registers.values.len():
+            held := self.registers.values[number]
+            if held != "":
+                return held
+        self.fail_with("missing register {token} in {self.function.name}")
+        return "0"
+
+    fn set(token: String, value: String):
+        self.registers.set(self.register_number(token), value)
+
+    fn double(token: String) -> String:
+        value := self.value(token)
+        number := parse_int(token) catch -1
+        if number >= 0 and number < self.registers.floats.len():
+            held := self.registers.floats[number]
+            if held != "":
+                return held
+        return self.instruction("bitcast i64 {value} to double")
+
+    fn set_double(token: String, value: String):
+        self.set(token, self.instruction("bitcast double {value} to i64"))
+        self.registers.floats[self.register_number(token)] = value
+
+    fn set_bool(token: String, value: String):
+        self.set(token, self.instruction("zext i1 {value} to i64"))
+
+    ## the two first bytes of the literal that a register holds, or `NO_LITERAL`.
+    fn literal_prefix(token: String) -> Int:
+        number := parse_int(token) catch -1
+        if number < 0 or number >= self.registers.prefixes.len():
+            return NO_LITERAL
+        return self.registers.prefixes[number]
+
+    fn arguments(tokens: List[String]) -> List[String]:
+        mut values: List[String] := []
+        for token in tokens:
+            values.push(self.value(token))
+        return values
+
+    ## where a variable or a global is.
+    fn address(name: String) -> String:
+        return if self.variables.contains(name): "%\"x.{name}\"" else: "@\"g.{name}\""
+
+    fn mark_of(name: String) -> String:
+        return if self.variables.contains(name): "" else: GLOBAL_MARK
+
+    fn load_variable(name: String) -> String:
+        return self.instruction("load i64, ptr %\"x.{name}\", align 8")
+
+    ## give each variable a slot, and note what is known about the values it gets.
+    fn declare_variables():
+        for name, i in self.function.params:
+            self.slots.write_string_utf8("  %\"x.{name}\" = alloca i64, align 8\n")
+            self.statement("store i64 %a{i}, ptr %\"x.{name}\", align 8")
+            self.variables.add(name)
+            self.registers.set(i, "%a{i}")
+        mut stores: Map[String, Int] := {}
+        for words in self.code:
+            if op_of(words) != "store" or words.len() < 3:
+                continue
+            name := words[1]
+            stores[name] = stores.get(name).unwrap_or(0) + 1
+            if self.program.globals.contains_key(name) or self.variables.contains(name):
+                continue
+            self.slots.write_string_utf8("  %\"x.{name}\" = alloca i64, align 8\n")
+            self.statement("store i64 0, ptr %\"x.{name}\", align 8")
+            self.variables.add(name)
+        self.float_variables = find_float_variables(self.code, self.variables)
+        self.find_literal_variables(stores)
+
+    fn find_literal_variables(stores: Map[String, Int]):
+        for line in 1..self.code.len():
+            store := self.code[line]
+            literal := self.code[line - 1]
+            if op_of(store) != "store" or op_of(literal) != "strref" or store[2] != literal[1]:
+                continue
+            name := store[1]
+            if stores[name] != 1 or self.function.params.contains(name) or not self.variables.contains(name):
+                continue
+            if let known = self.program.literal_ids.get(literal[2]):
+                self.literal_variables[name] = known.prefix
+
+    ## a call to a function that only passes its arguments on is a call to what it
+    ## passes them to.
+    fn follow_forwards():
+        locals := self.function.locals
+        for words, line in self.code:
+            if op_of(words) != "call" or locals.contains(words[2]):
+                continue
+            if let forward = self.program.forwards.get(words[2]):
+                if locals.contains(forward.name):
+                    continue
+                changed := words.copy()
+                changed[2] = forward.name
+                changed[3] = forward.kind
+                self.code[line] = changed
+                self.forwarded[line] = forward
+
+    fn find_loops():
+        for words in self.code:
+            if words.len() == 3 and words[0] == "label" and words[2] == "cold":
+                self.cold.add(words[1])
+        self.filled = find_filled_structs(self.code)
+        if not self.runtime.is_on("preempt") or self.runtime.is_on("quarantine"):
+            return
+        jumps := find_jumps(self.code)
+        for loop in counted_loops(self.code, jumps, self.program, self.variables):
+            self.counted[loop.header] = loop
+            self.tests[loop.test_line] = loop.header
+            self.slots.write_string_utf8("  %\"n.{loop.header}\" = alloca i64, align 8\n")
+        self.find_touches(jumps)
+
+    ## whether a loop can't change or free a header.
+    fn is_steady(span: Span) -> Bool:
+        for line in span.start..span.end + 1:
+            words := self.code[line]
+            match op_of(words):
+                "call" | "rcall" =>
+                    name := if words[0] == "call": words[2] else: words[3]
+                    if self.variables.contains(name):
+                        return false
+                    if self.program.keeps(name) == "" and not (self.program.is_builtin(name, self.variables) and self.program.keeps_lists(name)):
+                        return false
+                "calli" | "callc" | "salloc" | "closure_ref" => return false
+                _ => continue
+        return true
+
+    ## find the headers worth reading ahead of each loop: those of lists, bytes and
+    ## strings it can't change or free, held in a variable set once, before it.
+    ## such a variable is live when the loop starts, since the loop reads it.
+    fn find_touches(jumps: Jumps):
+        mut stores: Map[String, Int] := {}
+        mut first_store: Map[String, Int] := {}
+        for name in self.function.params:
+            stores[name] = stores.get(name).unwrap_or(0) + 1
+            first_store[name] = -1
+        for words, line in self.code:
+            if op_of(words) == "store":
+                stores[words[1]] = stores.get(words[1]).unwrap_or(0) + 1
+                if not first_store.contains_key(words[1]):
+                    first_store[words[1]] = line
+        mut done := 0
+        for span in jumps.loops:
+            if span.start < done or self.counted.contains_key(self.code[span.start][1]) or not self.is_steady(span):
+                continue
+            mut reads: List[HeaderRead] := []
+            mut known: Set[String] := {}
+            defined := definitions(self.code, span)
+            for line in span.start..span.end + 1:
+                words := self.code[line]
+                op := op_of(words)
+                if op != "call" and op != "rcall":
+                    continue
+                name := if op == "call": words[2] else: words[3]
+                kind := header_kind(name)
+                if kind == NO_ELEMENT or not self.program.is_builtin(name, self.variables):
+                    continue
+                source := defined.get(words[if op == "call": 5 else: 6]).unwrap_or(-1)
+                if source < 0 or op_of(self.code[span.start + source]) != "load":
+                    continue
+                variable := self.code[span.start + source][2]
+                is_set_before := stores.get(variable).unwrap_or(0) == 1 and first_store[variable] < span.start
+                key := element_key(variable, kind)
+                if is_set_before and self.variables.contains(variable) and not known.contains(key):
+                    known.add(key)
+                    reads.push(HeaderRead(variable, kind))
+            done = span.end
+            self.touches[span.start] = reads
+
+    fn lower() -> String:
+        name := self.function.name
+        params := self.function.params
+        self.follow_forwards()
+        self.declare_variables()
+        if params.len() > 0 and params[0] == "__closure" and not self.stores_to("__closure"):
+            self.vouched.add("%a0")
+        self.find_loops()
+        if name == "main":
+            self.start_program()
+        self.lines(Span(0, self.code.len() - 1))
+        returns := return_type(self.function.retkind)
+        if not self.is_terminated:
+            self.statement("ret {returns} {if returns == "i64": "0" else: "zeroinitializer"}")
+        mut parameters: List[String] := []
+        for _, i in params:
+            parameters.push("i64 %a{i}")
+        head := "{returns} {symbol_of(name)}({parameters.join(", ")}) #0 align 64 !dbg !{self.program.sources.scope(self.number)}"
+        return "{head} \{\nentry:\n{self.slots.string()}{self.out.string()}}}\n\n"
+
+    fn stores_to(name: String) -> Bool:
+        for words in self.code:
+            if op_of(words) == "store" and words[1] == name:
+                return true
+        return false
+
+    fn lines(span: Span):
+        for i in span.start..span.end + 1:
+            words := self.code[i]
+            if words.is_empty():
+                continue
+            op := words[0]
+            if op == "loc":
+                if words.len() > 1:
+                    self.place = self.program.sources.place(self.number, decimal(words[1]).unwrap_or(0), 0)
+                continue
+            if self.is_terminated and op != "label" or op.starts_with(";") or op.starts_with("#"):
+                continue
+            if op == "label" and self.loop_copy == none:
+                self.enter_loop(i, words[1])
+            self.line = i
+            if self.has_made_test(i):
+                continue
+            place := self.place
+            if let forward = self.forwarded.get(i):
+                self.place = self.program.sources.place(forward.number, forward.line, place)
+            self.line_of(words)
+            self.place = place
+
+    ## what goes ahead of a loop that starts at this line.
+    fn enter_loop(line: Int, header: String):
+        if not self.is_terminated:
+            if let reads = self.touches.get(line):
+                for read in reads:
+                    self.touch(read)
+        self.line = line
+        if let loop = self.counted.get(header):
+            self.outer_loop(loop)
+
+    fn touch(read: HeaderRead):
+        handle := self.load_variable(read.variable)
+        if read.kind == LIST:
+            self.statement("call void @pith.touch_list(i64 {handle})")
+            return
+        view := self.instruction("call \{ptr, i64} @pith.{view_reader(read.kind)}(i64 {handle})")
+        self.statement("call void @pith.touch_view(\{ptr, i64} {view})")
+
+    ## go on without the loop test at this line when the outer loop has made it
+    ## already. it has not for a loop that starts with a few passes of its own.
+    fn has_made_test(line: Int) -> Bool:
+        header := self.tests.get(line).unwrap_or("")
+        if header == "":
+            return false
+        loop := self.counted[header]
+        if self.loop_copy == none and (loop.exit == "" or loop.is_early):
+            return false
+        self.statement("br label %{self.block(loop.stay)}")
+        self.is_terminated = true
+        return true
+
+    ## the block that a jump to a label goes to.
+    fn block(label: String) -> String:
+        if let copy = self.loop_copy:
+            if copy.labels.contains(label):
+                return "\"{copy.kind}.{label}\""
+        if let loop = self.counted.get(label):
+            is_outside := self.line < loop.lines.start or self.line > loop.lines.end
+            return if loop.is_early and is_outside: "\"L.{label}\"" else: "\"O.{label}\""
+        return "\"L.{label}\""
+
+    fn copy_kind() -> String:
+        if let copy = self.loop_copy:
+            return copy.kind
+        return "L"
+
+    fn bound_value(bound: Bound) -> String:
+        match bound:
+            Bound.Variable(name) => return self.load_variable(name)
+            Bound.Constant(value) => return value
+            Bound.Length(reader, name, more) =>
+                handle := self.load_variable(name)
+                length := self.instruction("call i64 @pith.{reader}(i64 {handle})")
+                return self.instruction("add nsw i64 {length}, {more}")
+
+    ## the outer loop around a counted loop: poll, then run a batch up to
+    ## min(counter + BATCH, bound), in the unchecked copy when nothing in the batch
+    ## can overflow.
+    fn outer_loop(loop: Counted):
+        header := loop.header
+        if not self.is_terminated:
+            # most scans for the end of something find it at once, and a batch
+            # takes longer to set up than a few passes take to run
+            self.statement("br label %\"{if loop.is_early: "L" else: "O"}.{header}\"")
+        self.block_label("O", header)
+        self.statement("call void @pith.safepoint()")
+        counter := self.load_variable(loop.counter)
+        bound := self.bound_value(loop.bound)
+        # a pass where the counter equals the bound is left to the checked copy
+        far := self.instruction("call i64 @llvm.sadd.sat.i64(i64 {counter}, i64 {BATCH})")
+        stop := self.instruction("call i64 @llvm.smin.i64(i64 {far}, i64 {bound})")
+        self.statement("store i64 {stop}, ptr %\"n.{header}\", align 8")
+        goes_on := self.instruction("icmp {if loop.has_last: "sle" else: "slt"} i64 {counter}, {bound}")
+        self.is_terminated = true
+
+        code := self.code.slice(loop.lines.start, loop.lines.end + 1)
+        sizes := new_sizes(self.program, self.variables, loop, code)
+        covered := sizes.covered()
+        accesses := sizes.accesses()
+        mut apart: List[Apart]? := none
+        if not is_short(loop.bound):
+            apart = sizes.scan(accesses)
+        has_test := not (covered.registers.is_empty() and loop.steps.is_empty() and accesses.is_empty())
+        first := if has_test: "T" else: "L"
+        if loop.exit == "":
+            self.statement("br label %\"{first}.{header}\"")
+        else:
+            self.statement("br i1 {goes_on}, label %\"{first}.{header}\", label %{self.block(loop.exit)}")
+        if not has_test:
+            return
+        batch := Batch(loop: loop, code: code, counter: counter, stop: stop, elements: {})
+        self.test_batch(batch, accesses, covered.sizes, if apart == none: "F" else: "S")
+        fits := with_steps(covered.registers, loop)
+        if let pairs = apart:
+            scanned := sizes.covered()
+            self.scan_batch(batch, pairs, scanned.sizes)
+            self.lower_copy("F", batch, accesses, fits)
+            self.lower_copy("V", batch, accesses, with_steps(scanned.registers, loop))
+        else:
+            self.lower_copy("F", batch, accesses, fits)
+        self.is_terminated = true
+
+    ## the test ahead of a batch: whether every access is in bounds and every value
+    ## fits.
+    fn test_batch(batch: Batch, accesses: List[Access], sizes: List[Size], first: String):
+        header := batch.loop.header
+        self.block_label("T", header)
+        # every access is in bounds when the first pass is and the last is, so the
+        # batch ends where the shortest list does. that is found on its own, so it
+        # can move out of any loop around this one.
+        mut shortest := ""
+        for key in access_keys(accesses):
+            length := self.element_view(batch, accesses, key)
+            shortest = if shortest == "": length else: self.instruction("call i64 @llvm.smin.i64(i64 {shortest}, i64 {length})")
+        if shortest != "":
+            batch.stop = self.instruction("call i64 @llvm.smin.i64(i64 {batch.stop}, i64 {shortest})")
+        mut fits := self.instruction("icmp slt i64 {batch.counter}, {batch.stop}")
+        if not accesses.is_empty():
+            mut lowest := 0 - accesses[0].offset
+            for access in accesses:
+                lowest = max(lowest, 0 - access.offset)
+            above := self.instruction("icmp sge i64 {batch.counter}, {lowest}")
+            fits = self.instruction("and i1 {fits}, {above}")
+        small := self.all_fit(sizes, batch)
+        fits = self.instruction("and i1 {fits}, {small}")
+        if not accesses.is_empty():
+            whole := self.load_slot("n.{header}")
+            end := self.instruction("select i1 {fits}, i64 {batch.stop}, i64 {whole}")
+            self.statement("store i64 {end}, ptr %\"n.{header}\", align 8")
+        self.statement("br i1 {fits}, label %\"{first}.{header}\", label %\"L.{header}\"{MOSTLY}")
+
+    fn load_slot(name: String) -> String:
+        return self.instruction("load i64, ptr %\"{name}\", align 8")
+
+    ## read the elements' address and the count for one variable that a batch
+    ## accesses. the result is how far the counter can go.
+    fn element_view(batch: Batch, accesses: List[Access], key: String) -> String:
+        mut last := 0
+        mut is_stored := false
+        mut kind := LIST
+        mut variable := ""
+        for access in accesses:
+            if element_key(access.variable, access.kind) == key:
+                last = max(last, access.offset)
+                is_stored = is_stored or access.is_store
+                kind = access.kind
+                variable = access.variable
+        handle := self.load_variable(variable)
+        mut length := ""
+        if kind == LIST:
+            base := self.instruction("call ptr @pith.list_base(i64 {handle})")
+            length = self.instruction("call i64 @pith.list_len8(ptr {base})")
+            batch.elements[key] = self.instruction("call ptr @pith.list_data(ptr {base})")
+            if is_stored:
+                is_plain := self.instruction("call i1 @pith.list_plain(ptr {base})")
+                length = self.instruction("select i1 {is_plain}, i64 {length}, i64 0")
+        else:
+            view := self.instruction("call \{ptr, i64} @pith.{view_reader(kind)}(i64 {handle})")
+            batch.elements[key] = self.instruction("extractvalue \{ptr, i64} {view}, 0")
+            length = self.instruction("extractvalue \{ptr, i64} {view}, 1")
+        if last != 0:
+            return self.instruction("sub nsw i64 {length}, {last}")
+        return length
+
+    ## read the elements of a batch ahead of it, for the copy without any check.
+    ## only a batch long enough repays that, and once a scan finds a value too large
+    ## this loop gives up on it.
+    fn scan_batch(batch: Batch, apart: List[Apart], sizes: List[Size]):
+        header := batch.loop.header
+        self.slots.write_string_utf8("  %\"b.{header}\" = alloca i1, align 1\n  store i1 true, ptr %\"b.{header}\", align 1\n")
+        self.block_label("S", header)
+        is_worth := self.instruction("load i1, ptr %\"b.{header}\", align 1")
+        passes := self.instruction("sub i64 {batch.stop}, {batch.counter}")
+        is_long := self.instruction("icmp sge i64 {passes}, {SCAN_PASSES}")
+        mut goes_on := self.instruction("and i1 {is_worth}, {is_long}")
+        for pair in apart:
+            read := batch.elements[element_key(pair.read, LIST)]
+            stored := batch.elements[element_key(pair.stored, LIST)]
+            differ := self.instruction("icmp ne ptr {read}, {stored}")
+            goes_on = self.instruction("and i1 {goes_on}, {differ}")
+        self.statement("br i1 {goes_on}, label %\"R.{header}\", label %\"F.{header}\"")
+        self.block_label("R", header)
+        mut found: Map[String, String] := {}
+        for element in scanned_elements(sizes):
+            data := batch.elements[element_key(element.variable, LIST)]
+            start := self.instruction("getelementptr i64, ptr {data}, i64 {element.offset}")
+            found[element_key(element.variable, element.offset)] = self.instruction("call i64 @pith.largest(ptr {start}, i64 {batch.counter}, i64 {batch.stop})")
+        self.scanned = found
+        small := self.all_fit(sizes, batch)
+        self.statement("store i1 {small}, ptr %\"b.{header}\", align 1")
+        self.statement("br i1 {small}, label %\"V.{header}\", label %\"F.{header}\"{MOSTLY}")
+
+    ## lower the loop once more, without the checks that the batch's test covers.
+    fn lower_copy(kind: String, batch: Batch, accesses: List[Access], fits: Set[String]):
+        mut labels: Set[String] := {}
+        for words in batch.code:
+            if op_of(words) == "label":
+                labels.add(words[1])
+        mut inside: Map[Int, String] := {}
+        for access in accesses:
+            inside[batch.loop.lines.start + access.line] = batch.elements[element_key(access.variable, access.kind)]
+        place := self.place
+        registers := self.registers
+        self.registers = registers.copied()
+        self.loop_copy = LoopCopy(kind: kind, labels: labels, fits: fits, inside: inside)
+        self.is_terminated = true
+        self.lines(batch.loop.lines)
+        self.loop_copy = none
+        self.registers = registers
+        self.place = place
+
+    ## whether no value that `sizes` bounds can pass the top of the signed range.
+    fn all_fit(sizes: List[Size], batch: Batch) -> String:
+        mut worst := "0"
+        for size in sizes:
+            value := self.size_value(size, batch)
+            worst = self.instruction("call i64 @llvm.umax.i64(i64 {worst}, i64 {value})")
+        return self.instruction("icmp sge i64 {worst}, 0")
+
+    fn magnitude(value: String) -> String:
+        return self.instruction("call i64 @llvm.abs.i64(i64 {value}, i1 false)")
+
+    ## compute a size, saturating at the top of the unsigned range.
+    fn size_value(size: Size, batch: Batch) -> String:
+        match size:
+            Size.Constant(value) => return "{value}"
+            Size.Now(name) => return self.magnitude(self.load_variable(name))
+            Size.Scan(name, offset) => return self.scanned[element_key(name, offset)]
+            Size.Counter =>
+                now := self.magnitude(batch.counter)
+                stop := self.magnitude(batch.stop)
+                return self.instruction("call i64 @llvm.umax.i64(i64 {now}, i64 {stop})")
+            Size.Add(a, b) => return self.combined("uadd.sat", a, b, batch)
+            Size.Max(a, b) => return self.combined("umax", a, b, batch)
+            Size.Mul(a, b) =>
+                left := self.size_value(a, batch)
+                right := self.size_value(b, batch)
+                pair := self.instruction("call \{i64, i1} @llvm.umul.with.overflow.i64(i64 {left}, i64 {right})")
+                value := self.instruction("extractvalue \{i64, i1} {pair}, 0")
+                is_over := self.instruction("extractvalue \{i64, i1} {pair}, 1")
+                return self.instruction("select i1 {is_over}, i64 -1, i64 {value}")
+
+    fn combined(operation: String, a: Size, b: Size, batch: Batch) -> String:
+        left := self.size_value(a, batch)
+        right := self.size_value(b, batch)
+        return self.instruction("call i64 @llvm.{operation}.i64(i64 {left}, i64 {right})")
+
+    ## what `main` does before its own code.
+    fn start_program():
+        self.statement("call void @pith_runtime_start()")
+        self.statement("call void @pith_register_symtab(i64 ptrtoint (ptr @\"pith.traces.0\" to i64))")
+        for pair in self.program.literal_globals:
+            if not self.program.globals.contains_key(pair.0):
+                continue
+            if let literal = self.program.literal_ids.get(pair.1):
+                self.statement("store i64 {literal.address}, ptr @\"g.{pair.0}\", align 8")
+        mut called: Set[String] := {}
+        for words in self.code:
+            if op_of(words) == "call":
+                called.add(words[2])
+        for name in self.program.startup:
+            if not called.contains(name) and self.program.functions[name].params.is_empty():
+                self.statement("call i64 {symbol_of(name)}()")
+
+    ## poll ahead of a jump that goes back.
+    fn safepoint(label: String, other: String):
+        if self.runtime.is_on("preempt") and (self.seen.contains(label) or self.seen.contains(other)):
+            self.statement("call void @pith.safepoint()")
+
+    ## an operation that stops the program when it overflows.
+    fn checked(words: List[String], operation: String):
+        a := self.value(words[2])
+        b := self.value(words[3])
+        if let copy = self.loop_copy:
+            # the batch's size test showed that this one fits
+            if copy.fits.contains(words[1]):
+                # a scan reads the elements a moment before the loop does, so its
+                # promise is not one to build undefined behaviour on
+                no_wrap := if copy.kind == "V": "" else: " nsw"
+                name := operation.substring(1, operation.len())
+                self.set(words[1], self.instruction("{name}{no_wrap} i64 {a}, {b}"))
+                return
+        pair := self.instruction("call \{i64, i1} @llvm.{operation}.with.overflow.i64(i64 {a}, i64 {b})")
+        value := self.instruction("extractvalue \{i64, i1} {pair}, 0")
+        is_over := self.instruction("extractvalue \{i64, i1} {pair}, 1")
+        n := self.new_number()
+        self.out.write_string_utf8("  br i1 {is_over}, label %of{n}, label %ok{n}{RARELY}\nof{n}:\n")
+        self.statement("call void {self.runtime.trap}")
+        self.out.write_string_utf8("  unreachable\nok{n}:\n")
+        self.set(words[1], value)
+
+    fn new_number() -> Int:
+        number := self.next
+        self.next = number + 1
+        return number
+
+    fn binary(words: List[String], operation: String):
+        a := self.value(words[2])
+        b := self.value(words[3])
+        self.set(words[1], self.instruction("{operation} i64 {a}, {b}"))
+
+    fn compare(words: List[String], condition: String):
+        a := self.value(words[2])
+        b := self.value(words[3])
+        self.set_bool(words[1], self.instruction("icmp {condition} i64 {a}, {b}"))
+
+    fn compare_floats(words: List[String], condition: String):
+        a := self.double(words[2])
+        b := self.double(words[3])
+        self.set_bool(words[1], self.instruction("fcmp {condition} double {a}, {b}"))
+
+    fn shift(words: List[String], operation: String):
+        a := self.value(words[2])
+        amount := self.instruction("call i64 @pith.fit(i64 {self.value(words[3])}, i64 0, i64 63)")
+        self.set(words[1], self.instruction("{operation} i64 {a}, {amount}"))
+
+    fn rotate(words: List[String], operation: String, bits: Int):
+        a := self.value(words[2])
+        b := self.value(words[3])
+        if bits == 64:
+            self.set(words[1], self.instruction("call i64 @llvm.{operation}.i64(i64 {a}, i64 {a}, i64 {b})"))
+            return
+        low := self.instruction("trunc i64 {a} to i32")
+        amount := self.instruction("trunc i64 {b} to i32")
+        turned := self.instruction("call i32 @llvm.{operation}.i32(i32 {low}, i32 {low}, i32 {amount})")
+        self.set(words[1], self.instruction("zext i32 {turned} to i64"))
+
+    ## lower one line.
+    fn line_of(words: List[String]):
+        match words[0]:
+            "call" => self.call(words)
+            "rcall" => self.call_for_pair(words)
+            "load" => self.load(words[1], words[2])
+            "store" => self.store(words[1], words[2])
+            "iconst" => self.integer(words)
+            "fconst" => self.float(words)
+            "strref" => self.literal(words)
+            "label" => self.label(words[1])
+            "jmp" => self.jump(words[1])
+            "brif" => self.branch(words)
+            "field" => self.field(words)
+            "sstore" => self.store_field(words)
+            "addc" => self.checked(words, "sadd")
+            "subc" => self.checked(words, "ssub")
+            "mulc" => self.checked(words, "smul")
+            "uaddc" => self.checked(words, "uadd")
+            "usubc" => self.checked(words, "usub")
+            "umulc" => self.checked(words, "umul")
+            "add" | "sub" | "mul" => self.binary(words, words[0])
+            "addnsw" => self.binary(words, "add nsw")
+            "band" | "and" => self.binary(words, "and")
+            "bor" | "or" => self.binary(words, "or")
+            "bxor" => self.binary(words, "xor")
+            "bnot" => self.set(words[1], self.instruction("xor i64 {self.value(words[2])}, -1"))
+            "shl" => self.shift(words, "shl")
+            "shr" => self.shift(words, "lshr")
+            "rotl32" => self.rotate(words, "fshl", 32)
+            "rotr32" => self.rotate(words, "fshr", 32)
+            "rotl64" => self.rotate(words, "fshl", 64)
+            "rotr64" => self.rotate(words, "fshr", 64)
+            "div" | "mod" | "udiv" | "urem" =>
+                a := self.value(words[2])
+                b := self.value(words[3])
+                self.set(words[1], self.instruction("call i64 @pith.{words[0]}(i64 {a}, i64 {b})"))
+            "eq" => self.compare(words, "eq")
+            "neq" => self.compare(words, "ne")
+            "lt" => self.compare(words, "slt")
+            "gt" => self.compare(words, "sgt")
+            "lte" => self.compare(words, "sle")
+            "gte" => self.compare(words, "sge")
+            "ult" => self.compare(words, "ult")
+            "ugt" => self.compare(words, "ugt")
+            "ulte" => self.compare(words, "ule")
+            "ugte" => self.compare(words, "uge")
+            "fadd" | "fsub" | "fmul" | "fdiv" =>
+                a := self.double(words[2])
+                b := self.double(words[3])
+                self.set_double(words[1], self.instruction("{words[0]} double {a}, {b}"))
+            "feq" => self.compare_floats(words, "oeq")
+            "fneq" => self.compare_floats(words, "une")
+            "flt" => self.compare_floats(words, "olt")
+            "fgt" => self.compare_floats(words, "ogt")
+            "flte" => self.compare_floats(words, "ole")
+            "fgte" => self.compare_floats(words, "oge")
+            "optflag" => self.set_bool(words[1], self.instruction("icmp ne i64 {self.value(words[2])}, 0"))
+            "optval" =>
+                reader := if self.runtime.is_on("quarantine"): "optval_checked" else: "optval"
+                self.set(words[1], self.instruction("call i64 @pith.{reader}(i64 {self.value(words[2])})"))
+            "funcref" => self.set(words[1], "ptrtoint (ptr {symbol_of(words[2])} to i64)")
+            "closure_ref" =>
+                self.set(words[1], self.instruction("call i64 @pith_closure_new(i64 ptrtoint (ptr {symbol_of(words[2])} to i64))"))
+            "closure_stack" => self.stack_closure(words)
+            "tuple_stack" => self.stack_tuple(words)
+            "ret" => self.return_value(words[1])
+            "ret2" => self.return_pair(words)
+            "concat" =>
+                a := self.value(words[2])
+                b := self.value(words[3])
+                self.set(words[1], self.instruction("call i64 @pith_concat_cstr(i64 {a}, i64 {b}){KEEPS_HEADERS}"))
+            "concatn" => self.concat(words)
+            "appendn" => self.append(words)
+            "salloc" => self.allocate_struct(words[1], self.arguments(words.slice(4, words.len())))
+            "calli" =>
+                values := self.arguments(words.slice(5, words.len()))
+                callee := self.instruction("inttoptr i64 {self.value(words[2])} to ptr")
+                self.set(words[1], self.instruction("call i64 {callee}({words_text(values)})"))
+            "callc" =>
+                values := self.arguments(words.slice(5, 5 + decimal(words[4]).unwrap_or(0)))
+                self.call_closure(words[1], self.value(words[2]), values)
+            _ => self.fail_with("unknown instruction in {self.function.name}: {words.join(" ")}")
+
+    fn integer(words: List[String]):
+        if let value = integer_operand(words[2]):
+            self.set(words[1], "{value}")
+        else:
+            self.fail_with("bad integer constant {words[2]} in {self.function.name}")
+
+    fn float(words: List[String]):
+        value := parse_float(words[2]) catch:
+            self.fail_with("bad float {words[2]} in {self.function.name}")
+            return
+        self.set(words[1], "{float_to_bits(value)}")
+
+    fn literal(words: List[String]):
+        if let literal = self.program.literal_ids.get(words[2]):
+            self.set(words[1], literal.address)
+            self.registers.prefixes[self.register_number(words[1])] = literal.prefix
+        else:
+            self.set(words[1], "0")
+
+    fn store(name: String, register: String):
+        if self.float_variables.contains(name):
+            self.statement("store double {self.double(register)}, ptr %\"x.{name}\", align 8")
+            return
+        self.statement("store i64 {self.value(register)}, ptr {self.address(name)}, align 8{self.mark_of(name)}")
+
+    fn load(register: String, name: String):
+        if not self.variables.contains(name) and not self.program.globals.contains_key(name):
+            if self.program.structs.contains(name):
+                self.set(register, "0")
+            else:
+                self.fail_with("unknown load source {name} in {self.function.name}")
+            return
+        if self.float_variables.contains(name):
+            self.set_double(register, self.instruction("load double, ptr {self.address(name)}, align 8"))
+            return
+        value := self.instruction("load i64, ptr {self.address(name)}, align 8{self.mark_of(name)}")
+        if name == "__closure" and self.vouched.contains("%a0"):
+            self.vouched.add(value)
+        self.set(register, value)
+        if let prefix = self.literal_variables.get(name):
+            self.registers.prefixes[self.register_number(register)] = prefix
+
+    ## the address of a struct's field, tested first in a quarantine build.
+    fn field_address(base: String, offset: Int) -> String:
+        if self.runtime.is_on("quarantine"):
+            self.statement("call void @pith.quarantine(i64 {base})")
+        return self.address_at(base, offset)
+
+    fn address_at(base: String, offset: Int) -> String:
+        pointer := self.instruction("inttoptr i64 {base} to ptr")
+        return self.instruction("getelementptr inbounds i8, ptr {pointer}, i64 {offset}")
+
+    fn field(words: List[String]):
+        # a sixth word marks an offset in bytes
+        size := if words.len() >= 6: 1 else: 8
+        at := self.field_address(self.value(words[2]), decimal(words[3]).unwrap_or(0) * size)
+        self.set(words[1], self.instruction("load i64, ptr {at}, align 8, !tbaa !3"))
+
+    fn store_field(words: List[String]):
+        base := self.value(words[1])
+        value := self.value(words[3])
+        at := self.field_address(base, decimal(words[2]).unwrap_or(0) * 8)
+        self.statement("store i64 {value}, ptr {at}, align 8, !tbaa !3")
+
+    ## room on the stack for a value that does not outlive the function.
+    fn stack_slot(size: Int) -> String:
+        name := "%slot{self.new_number()}"
+        self.slots.write_string_utf8("  {name} = alloca [{size} x i8], align 8\n")
+        return name
+
+    fn store_at(slot: String, offset: Int, value: String, mark: Int):
+        at := self.instruction("getelementptr inbounds i8, ptr {slot}, i64 {offset}")
+        self.statement("store {value}, ptr {at}, !tbaa !{mark}")
+
+    fn stack_closure(words: List[String]):
+        facts := self.runtime
+        slot := self.stack_slot(facts.number("CLOSURE_SIZE"))
+        self.store_at(slot, facts.number("CLOSURE_MAGIC_OFFSET"), "i32 {signed_word(facts.number("CLOSURE_MAGIC"))}", 6)
+        self.store_at(slot, facts.number("CLOSURE_FUNC_PTR_OFFSET"), "ptr {symbol_of(words[2])}", 6)
+        self.store_at(slot, facts.number("CLOSURE_REF_COUNT_OFFSET"), "i64 1", 6)
+        self.store_at(slot, facts.number("CLOSURE_ENV_TAGS_OFFSET"), "i64 0", 6)
+        self.store_at(slot, facts.number("CLOSURE_ENV_TAGS_OFFSET") + 8, "i64 0", 6)
+        self.store_at(slot, facts.number("CLOSURE_CYCLE_FLAGS_OFFSET"), "i8 0", 6)
+        self.store_at(slot, facts.number("CLOSURE_OVERFLOW_OFFSET"), "i64 0", 6)
+        self.set(words[1], self.instruction("ptrtoint ptr {slot} to i64"))
+
+    fn stack_tuple(words: List[String]):
+        facts := self.runtime
+        size := decimal(words[2]).unwrap_or(0) * 8
+        header := facts.number("STRUCT_HEADER")
+        slot := self.stack_slot(header + size)
+        self.store_at(slot, 0, "i32 {facts.number("STRUCT_MAGIC")}", 4)
+        self.store_at(slot, facts.number("STRUCT_STRONG_OFFSET"), "i32 1", 5)
+        self.store_at(slot, facts.number("STRUCT_WEAK_OFFSET"), "i32 1", 4)
+        self.store_at(slot, facts.number("STRUCT_DEAD_OFFSET"), "i32 0", 4)
+        self.store_at(slot, facts.number("STRUCT_SIZE_OFFSET"), "i64 {size}", 4)
+        self.store_at(slot, facts.number("STRUCT_DTOR_OFFSET"), "i64 0", 4)
+        data := self.instruction("getelementptr inbounds i8, ptr {slot}, i64 {header}")
+        self.set(words[1], self.instruction("ptrtoint ptr {data} to i64"))
+
+    fn return_value(register: String):
+        is_plain_main := self.function.name == "main" and self.function.retkind != "int"
+        self.statement("ret i64 {if is_plain_main: "0" else: self.value(register)}")
+        self.is_terminated = true
+
+    fn return_pair(words: List[String]):
+        flag := self.value(words[1])
+        returns := return_type(self.function.retkind)
+        value := if returns.contains("double"): "double {self.double(words[2])}" else: "i64 {self.value(words[2])}"
+        first := self.instruction("insertvalue {returns} undef, i64 {flag}, 0")
+        both := self.instruction("insertvalue {returns} {first}, {value}, 1")
+        self.statement("ret {returns} {both}")
+        self.is_terminated = true
+
+    fn branch(words: List[String]):
+        self.safepoint(words[2], words[3])
+        condition := self.instruction("icmp ne i64 {self.value(words[1])}, 0")
+        is_first_cold := self.cold.contains(words[2])
+        is_other_cold := self.cold.contains(words[3])
+        odds := if is_first_cold == is_other_cold: "" elif is_first_cold: RARELY else: MOSTLY
+        self.statement("br i1 {condition}, label %{self.block(words[2])}, label %{self.block(words[3])}{odds}")
+        self.is_terminated = true
+
+    fn jump(label: String):
+        if let loop = self.counted.get(label):
+            if not (self.loop_copy == none) or self.seen.contains(label):
+                self.next_pass(loop)
+                return
+        self.safepoint(label, label)
+        self.statement("br label %{self.block(label)}")
+        self.is_terminated = true
+
+    ## go back for another pass of a counted loop, or to its outer loop when the
+    ## batch is over.
+    fn next_pass(loop: Counted):
+        counter := self.load_variable(loop.counter)
+        mut goes_on := ""
+        if loop.is_early and self.loop_copy == none:
+            past := self.instruction("and i64 {counter}, {EARLY_PASSES - 1}")
+            goes_on = self.instruction("icmp ne i64 {past}, 0")
+        else:
+            stop := self.load_slot("n.{loop.header}")
+            goes_on = self.instruction("icmp slt i64 {counter}, {stop}")
+        self.statement("br i1 {goes_on}, label %\"{self.copy_kind()}.{loop.header}\", label %\"O.{loop.header}\", !prof !24")
+        self.is_terminated = true
+
+    fn label(name: String):
+        kind := self.copy_kind()
+        if not self.is_terminated:
+            self.statement("br label %\"{kind}.{name}\"")
+        self.block_label(kind, name)
+        if self.loop_copy == none:
+            self.seen.add(name)
+        self.is_terminated = false
+
+    ## a new struct whose fields the caller stores next, all of them.
+    fn new_struct(fields: Int) -> String:
+        pointer := self.instruction("call ptr @pith_struct_alloc_unset(i64 {fields})")
+        value := self.instruction("ptrtoint ptr {pointer} to i64")
+        self.vouched.add(value)
+        return value
+
+    fn allocate_struct(register: String, fields: List[String]):
+        value := if fields.is_empty(): "0" else: self.new_struct(fields.len())
+        for field, i in fields:
+            at := self.address_at(value, i * 8)
+            self.statement("store i64 {field}, ptr {at}, align 8, !tbaa !3")
+        self.set(register, value)
+
+    ## the second word of a join says which parts are integers. a join split in
+    ## groups has none: its parts no longer line up with the bits.
+    fn integer_bits(text: String, count: Int, most: Int) -> Int:
+        if count > most:
+            return 0
+        shift := self.runtime.number("JOIN_INT_SHIFT")
+        return bit_shl(bit_shr(decimal(text).unwrap_or(0), shift), shift)
+
+    ## pad a runtime join's arguments to the number it takes.
+    fn call_join(name: String, values: List[String], count: Int) -> String:
+        while values.len() < count:
+            values.push("0")
+        return self.instruction("call i64 @{name}({words_text(values)}){KEEPS_LISTS}")
+
+    fn concat(words: List[String]):
+        parts := self.arguments(words.slice(3, words.len()))
+        most := self.runtime.number("CONCAT_MANY_MAX")
+        bits := self.integer_bits(words[2], parts.len(), most)
+        mut joined := ""
+        mut at := 0
+        while at < parts.len():
+            # the text so far is the first part of the next group
+            mut group: List[String] := []
+            if joined != "":
+                group.push(joined)
+            while at < parts.len() and group.len() < most:
+                group.push(parts[at])
+                at = at + 1
+            mut values := ["{bit_or(group.len(), bits)}"]
+            values.extend(group)
+            next := self.call_join("pith_concat_cstr_many", values, most + 1)
+            if joined != "":
+                self.statement("call void @pith_cstring_release(i64 {joined}){KEEPS_LISTS}")
+            joined = next
+        self.set(words[1], if joined == "": "0" else: joined)
+
+    fn append(words: List[String]):
+        mut joined := self.value(words[3])
+        parts := self.arguments(words.slice(4, words.len()))
+        most := self.runtime.number("APPEND_MANY_MAX")
+        bits := self.integer_bits(words[2], parts.len(), most)
+        mut at := 0
+        while at < parts.len():
+            group := parts.slice(at, min(at + most, parts.len()))
+            at = at + group.len()
+            mut values := ["{bit_or(group.len(), bits)}", joined]
+            values.extend(group)
+            joined = self.call_join("pith_cstring_append_many", values, most + 2)
+        self.set(words[1], joined)
+
+    fn call_closure(register: String, closure: String, values: List[String]):
+        mut callee := ""
+        if self.runtime.is_on("quarantine"):
+            address := self.instruction("call i64 @pith_closure_get_fn(i64 {closure})")
+            callee = self.instruction("inttoptr i64 {address} to ptr")
+        else:
+            callee = self.instruction("call ptr @pith.closure_fn(i64 {closure}, i1 {self.vouched.contains(closure)})")
+        mut all := [closure]
+        all.extend(values)
+        self.set(register, self.instruction("call i64 {callee}({words_text(all)})"))
+
+    fn runtime_arguments(callee: RuntimeFunction, values: List[String]) -> String:
+        if callee.params.len() != values.len():
+            self.fail_with("{callee.symbol} takes {callee.params.len()} arguments, not {values.len()}")
+            return ""
+        mut parts: List[String] := []
+        for kind, i in callee.params:
+            value := match kind:
+                "i64" => values[i]
+                "double" => self.instruction("bitcast i64 {values[i]} to double")
+                _ => self.instruction("trunc i64 {values[i]} to {kind}")
+            parts.push("{kind} {value}")
+        return parts.join(", ")
+
+    ## the address of the elements that the call on this line reads or stores one
+    ## of, when a batch's test covers it, or "".
+    fn covered_elements() -> String:
+        if let copy = self.loop_copy:
+            return copy.inside.get(self.line).unwrap_or("")
+        return ""
+
+    fn pair_call(name: String, values: List[String], returns: String) -> String:
+        if name == "pith_list_get_opt_pair" and values.len() == 2 and not self.runtime.is_on("quarantine"):
+            return "call {returns} @pith.list_get_opt({words_text(values)})"
+        if self.program.functions.contains_key(name):
+            return "call {returns} {symbol_of(name)}({words_text(values)}){self.program.keeps(name)}"
+        if let function = self.runtime.functions.get(name):
+            return "call {returns} @{function.symbol}({self.runtime_arguments(function, values)}){self.program.keeps(name)}"
+        self.fail_with("rcall to unknown function {name}")
+        return ""
+
+    ## a call whose result is a flag and a value.
+    fn call_for_pair(words: List[String]):
+        name := words[3]
+        values := self.arguments(words.slice(6, 6 + decimal(words[5]).unwrap_or(0)))
+        elements := self.covered_elements()
+        if elements != "":
+            element := self.instruction("getelementptr inbounds i64, ptr {elements}, i64 {values[1]}")
+            value := self.instruction("load i64, ptr {element}, align 8, !tbaa !2")
+            self.set(words[1], "1")
+            self.set(words[2], value)
+            return
+        mut returns := "\{i64, i64}"
+        if let function = self.program.functions.get(name):
+            returns = return_type(function.retkind)
+        pair := self.instruction(self.pair_call(name, values, returns))
+        flag := self.instruction("extractvalue {returns} {pair}, 0")
+        value := self.instruction("extractvalue {returns} {pair}, 1")
+        self.set(words[1], flag)
+        if returns.contains("double"):
+            self.set_double(words[2], value)
+        else:
+            self.set(words[2], value)
+
+    fn call(words: List[String]):
+        register := words[1]
+        name := words[2]
+        values := self.arguments(words.slice(5, 5 + decimal(words[4]).unwrap_or(0)))
+        if self.program.structs.contains(name):
+            self.allocate_struct(register, values)
+            return
+        is_local := self.variables.contains(name)
+        is_function := self.program.functions.contains_key(name)
+        is_global := self.program.globals.contains_key(name)
+        if not is_local and not is_function and not is_global:
+            self.call_runtime(words, name, values)
+            return
+        if is_local or not is_function:
+            closure := self.instruction("load i64, ptr {self.address(name)}, align 8")
+            self.call_closure(register, closure, values)
+            return
+        count := self.program.functions[name].params.len()
+        if count != values.len():
+            self.fail_with("{name} takes {count} arguments, not {values.len()}")
+            return
+        self.set(register, self.instruction("call i64 {symbol_of(name)}({words_text(values)}){self.program.keeps(name)}"))
+
+    fn call_runtime(words: List[String], name: String, values: List[String]):
+        inlined := if self.runtime.is_on("quarantine"): "" else: self.inline_call(words, name, values)
+        if inlined != "":
+            self.finish_call(words, inlined)
+            return
+        if let function = self.runtime.functions.get(name):
+            text := "call {function.returns} @{function.symbol}({self.runtime_arguments(function, values)}){self.program.keeps(name)}"
+            match function.returns:
+                "void" =>
+                    self.statement(text)
+                    self.set(words[1], "0")
+                "double" => self.set_double(words[1], self.instruction(text))
+                _ => self.finish_call(words, self.instruction(text))
+        else:
+            self.fail_with("call to unknown function {name} in {self.function.name}")
+
+    ## a call that returns an optional in one word gives 0 for none, and the value
+    ## plus one for the rest.
+    fn finish_call(words: List[String], value: String):
+        if words[3] != "result_int" and words[3] != "result_bool":
+            self.set(words[1], value)
+            return
+        is_none := self.instruction("icmp eq i64 {value}, 0")
+        more := self.instruction("add i64 {value}, 1")
+        self.set(words[1], self.instruction("select i1 {is_none}, i64 0, i64 {more}"))
+
+    ## read or store an element that a batch's test covers.
+    fn covered_access(elements: String, words: List[String], name: String, values: List[String]) -> String:
+        if element_kind(name) != LIST:
+            element := self.instruction("getelementptr inbounds i8, ptr {elements}, i64 {values[1]}")
+            byte := self.instruction("load i8, ptr {element}, align 1, !tbaa !2")
+            return self.instruction("zext i8 {byte} to i64")
+        element := self.instruction("getelementptr inbounds i64, ptr {elements}, i64 {values[1]}")
+        if values.len() > 2:
+            self.statement("store i64 {values[2]}, ptr {element}, align 8, !tbaa !2")
+            return if name.ends_with("_checked"): "1" else: "0"
+        if words[3] == "float":
+            value := self.instruction("load double, ptr {element}, align 8, !tbaa !2")
+            return self.instruction("bitcast double {value} to i64")
+        return self.instruction("load i64, ptr {element}, align 8, !tbaa !2")
+
+    ## the result of a runtime call written as a few instructions, or "" when this
+    ## one has no such form.
+    fn inline_call(words: List[String], name: String, values: List[String]) -> String:
+        elements := self.covered_elements()
+        if elements != "":
+            return self.covered_access(elements, words, name, values)
+        if values.len() == 1:
+            done := self.inline_release(words, name, values[0])
+            if done != "":
+                return done
+        if name == "pith_cstring_eq" and values.len() == 2:
+            return self.compare_literal(words, values)
+        if let form = inline_form(name):
+            if form.count != values.len():
+                return ""
+            mut text := "call {form.returns} @{form.callee}({words_text(values)}"
+            if form.takes_vouch:
+                text = "{text}, i1 {self.vouched.contains(values[0])}"
+            text = "{text}{form.extra})"
+            if form.returns == "void":
+                self.statement(text)
+                return "0"
+            return self.instruction(text)
+        if is_list_store(name) and values.len() == 3:
+            return self.store_element(name, values)
+        return self.inline_conversion(name, values)
+
+    ## a retain, a release or an allocation that is simpler than the call.
+    fn inline_release(words: List[String], name: String, value: String) -> String:
+        match name:
+            "pith_cstring_retain" | "pith_cstring_release" =>
+                if value == "0" or self.literal_prefix(words[5]) != NO_LITERAL:
+                    return "0"
+                if name == "pith_cstring_release":
+                    self.statement("call void @pith.str_release(i64 {value})")
+                    return "0"
+                return ""
+            "pith_struct_release" => return if value == "0": "0" else: ""
+            "pith_list_release_handle" | "pith_map_release_handle" | "pith_set_release_handle" | "pith_bytes_release" | "pith_closure_release" =>
+                # a null handle has nothing to release, and a variable without a
+                # value yet holds null
+                if value != "0":
+                    guard := if name == "pith_closure_release": "release_const" else: "release"
+                    self.statement("call void @pith.{guard}(i64 {value}, ptr @{self.runtime.functions[name].symbol})")
+                return "0"
+            "pith_struct_alloc" =>
+                fields := self.filled.get(self.line).unwrap_or(0)
+                return if fields > 0 and value == "{fields}": self.new_struct(fields) else: ""
+            _ => return ""
+
+    ## compare a string with a literal, whose first two bytes are known here. ""
+    ## when neither is one.
+    fn compare_literal(words: List[String], values: List[String]) -> String:
+        for literal in [1, 0]:
+            prefix := self.literal_prefix(words[5 + literal])
+            if prefix != NO_LITERAL:
+                first := signed_byte(prefix % 256)
+                second := signed_byte(prefix / 256)
+                return self.instruction("call i64 @pith.str_eq_lit(i64 {values[1 - literal]}, i64 {values[literal]}, i8 {first}, i8 {second})")
+        return ""
+
+    fn as_double(value: String) -> String:
+        return self.instruction("bitcast i64 {value} to double")
+
+    ## a conversion between number types, or a load or store of raw memory.
+    fn inline_conversion(name: String, values: List[String]) -> String:
+        if values.len() == 1:
+            value := values[0]
+            limits := fit_text(name)
+            if limits != "":
+                return self.instruction("call i64 @pith.fit(i64 {value}, {limits})")
+            match name:
+                "Int64" | "pith_wrapping_uint64" => return value
+                "pith_int_to_float" | "to_float" =>
+                    float := self.instruction("sitofp i64 {value} to double")
+                    return self.instruction("bitcast double {float} to i64")
+                "pith_float_to_int" | "to_int" =>
+                    return self.instruction("call i64 @pith.float_to_int(double {self.as_double(value)})")
+                "pith_sqrt" | "sqrt" =>
+                    root := self.instruction("call double @llvm.sqrt.f64(double {self.as_double(value)})")
+                    return self.instruction("bitcast double {root} to i64")
+                "pith_wrapping_int8" | "pith_wrapping_uint8" => return self.wrap(name, value, 8)
+                "pith_wrapping_int16" | "pith_wrapping_uint16" => return self.wrap(name, value, 16)
+                "pith_wrapping_int32" | "pith_wrapping_uint32" => return self.wrap(name, value, 32)
+                _ => return ""
+        if values.len() == 2 and name.starts_with("pith_load_u"):
+            bits := name.substring(11, name.len())
+            at := self.raw_address(values)
+            loaded := self.instruction("load i{bits}, ptr {at}, align 1, !tbaa !2")
+            return if bits == "64": loaded else: self.instruction("zext i{bits} {loaded} to i64")
+        if values.len() == 3 and name == "pith_store_u64":
+            at := self.raw_address(values)
+            self.statement("store i64 {values[2]}, ptr {at}, align 1, !tbaa !2")
+            return "0"
+        return ""
+
+    fn wrap(name: String, value: String, bits: Int) -> String:
+        extend := if name.contains("uint"): "zext" else: "sext"
+        low := self.instruction("trunc i64 {value} to i{bits}")
+        return self.instruction("{extend} i{bits} {low} to i64")
+
+    fn raw_address(values: List[String]) -> String:
+        at := self.instruction("add i64 {values[0]}, {values[1]}")
+        return self.instruction("inttoptr i64 {at} to ptr")
+
+    ## store a list element, in the runtime when the list holds handles or the
+    ## index is out of range.
+    fn store_element(name: String, values: List[String]) -> String:
+        n := self.new_number()
+        base := self.instruction("call ptr @pith.list_base(i64 {values[0]})")
+        data := self.instruction("call ptr @pith.list_data(ptr {base})")
+        is_plain := self.instruction("call i1 @pith.list_settable(ptr {base}, i64 {values[1]})")
+        self.out.write_string_utf8("  br i1 {is_plain}, label %sf{n}, label %ss{n}{MOSTLY}\nsf{n}:\n")
+        element := self.instruction("getelementptr inbounds i64, ptr {data}, i64 {values[1]}")
+        self.out.write_string_utf8("  store i64 {values[2]}, ptr {element}, align 8, !tbaa !2\n  br label %sd{n}\nss{n}:\n")
+        rest := "@cold.{name}({words_text(values)}) cold{self.program.keeps(name)}"
+        is_checked := name.ends_with("_checked")
+        mut stored := ""
+        if is_checked:
+            stored = self.instruction("call preserve_allcc i64 {rest}")
+        else:
+            self.statement("call preserve_allcc void {rest}")
+        self.out.write_string_utf8("  br label %sd{n}\nsd{n}:\n")
+        if is_checked:
+            return self.instruction("phi i64 [1, %sf{n}], [{stored}, %ss{n}]")
+        return "0"
+
+## a counted loop's batch, as its outer loop sets it up.
+struct Batch:
+    loop: Counted
+    code: List[List[String]]
+    ## the values of the counter when the batch starts and where it stops
+    counter: String
+    stop: String
+    ## the address of the elements of each variable the loop accesses
+    elements: Map[String, String]
+
+fn with_steps(registers: List[String], loop: Counted) -> Set[String]:
+    mut all: Set[String] := {}
+    for register in registers:
+        all.add(register)
+    for register in loop.steps:
+        all.add(register)
+    return all
+
+## whether a loop makes too few passes to repay a scan.
+fn is_short(bound: Bound) -> Bool:
+    return match bound:
+        Bound.Constant(text) => (decimal(text).unwrap_or(-1) >= 0) and decimal(text).unwrap_or(-1) < SCAN_PASSES
+        _ => false
+
+## each variable that a loop accesses, with the kind of its elements, in order.
+fn access_keys(accesses: List[Access]) -> List[String]:
+    mut keys: Set[String] := {}
+    for access in accesses:
+        keys.add(element_key(access.variable, access.kind))
+    mut all: List[String] := []
+    for key in keys:
+        all.push(key)
+    return all.sort()
+
+## what a runtime call reads the header of, or `NO_ELEMENT`.
+fn header_kind(name: String) -> Int:
+    kind := element_kind(name)
+    return if kind == NO_ELEMENT: length_kind(name) else: kind
+
+## a 32-bit number as llvm prints it, with its sign.
+fn signed_word(value: Int) -> Int:
+    return if value >= 2147483648: value - 4294967296 else: value
+
+## lower one function. the text starts after the linkage. fails when the ir makes
+## no sense.
+pub fn lower_function(program: Program, number: Int) -> String!:
+    function := program.order[number]
+    start := program.sources.functions[number].line
+    lowering := Lowering(
+        program: program, runtime: program.runtime, function: function, number: number, place: program.sources.place(number, start, 0),
+        code: function.code.copy(), forwarded: {}, registers: Registers([], [], []), variables: {}, float_variables: {}, literal_variables: {},
+        slots: bytes.buffer(), out: bytes.buffer(), next: 0, seen: {}, cold: {}, is_terminated: false, counted: {}, tests: {}, loop_copy: none,
+        line: 0, scanned: {}, vouched: {}, filled: {}, touches: {}, problem: "")
+    text := lowering.lower()
+    if lowering.problem != "":
+        fail lowering.problem
+    return text

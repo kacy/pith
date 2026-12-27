@@ -1,0 +1,257 @@
+# modules.pith - the lowered functions as llvm modules
+#
+# llvm works on one module at a time, so a large program is cut into several that
+# can be compiled side by side. short functions are copied into the modules that
+# call them, so that llvm can still inline them there.
+
+import std.bytes as bytes
+from lower import lower_function, return_type
+from program import COPIED_LINES, Literal, Program, symbol_of
+from traces import descriptor
+
+## ir lines one module aims for, when the caller names no count.
+MODULE_LINES := 6000
+
+## a function longer than this gets a module of its own and the cheap passes,
+## because the full pipeline takes seconds on one. the cheap code can run three
+## times slower, so the limit sits above a decoder for a wide struct (about 3,600
+## lines) and below the tls handshakes (6,600 and up), which run once per
+## connection.
+HUGE_LINES := 5000
+
+## what a function costs besides its lines.
+FUNCTION_COST := 20
+
+## how many calls deep short functions are copied.
+COPY_DEPTH := 2
+
+## no tail calls: runaway recursion has to run out of stack, not loop, and a stack
+## trace names every caller.
+ATTRIBUTES := "attributes #0 = \{ nounwind nomerge null_pointer_is_valid \"frame-pointer\"=\"all\" \"probe-stack\"=\"inline-asm\" \"disable-tail-calls\"=\"true\" }\n"
+
+## one llvm module.
+pub struct Module:
+    ## the functions it defines, by number
+    pub members: List[Int]
+    ## whether it holds one huge function, which is worth only the cheap passes
+    pub is_cheap: Bool
+    ## the functions it has copies of, in order
+    copied: List[Int]
+
+## a lowered function, and what its text names.
+struct Body:
+    ## from its return type on: the linkage goes ahead of it
+    text: String
+    functions: List[Int]
+    literals: Set[String]
+    globals: Set[String]
+
+## everything a module's text is made of.
+pub struct ModuleWriter:
+    program: Program
+    pub modules: List[Module]
+    bodies: List[Body]
+    ## the module that defines each function
+    home: List[Int]
+    ## whether another module names each function
+    is_shared: List[Bool]
+    ## what starts each module
+    start: String
+    attributes: String
+
+fn lines_in(program: Program, number: Int) -> Int:
+    return program.order[number].body.len()
+
+## lower a function and find the names in its text, which are spelled
+## `@"p.<function>"`, `@"s.<literal>"` and `@"g.<global>"`.
+fn read_body(program: Program, numbers: Map[String, Int], number: Int) -> Body!:
+    text := lower_function(program, number)!
+    data := bytes.from_string_utf8(text)
+    mark := bytes.from_string_utf8("@\"")
+    mut found: Set[Int] := {}
+    mut body := Body(text: text, functions: [], literals: {}, globals: {})
+    mut at := bytes.index_of_from(data, mark, 0)
+    while at >= 0:
+        start := at + 4
+        end := bytes.index_of_byte_from(data, 34, start)
+        at = bytes.index_of_from(data, mark, end)
+        name := text.substring(start, end)
+        match text.substring(start - 2, start):
+            "p." =>
+                callee := numbers[name]
+                if not found.contains(callee):
+                    found.add(callee)
+                    body.functions.push(callee)
+            "s." => body.literals.add(name)
+            "g." => body.globals.add(name)
+            _ => continue
+    return body
+
+## cut the functions into runs of about equal size, in source order. a huge one
+## stands alone.
+fn plan_modules(program: Program) -> List[Module]:
+    mut total := 0
+    for _, number in program.order:
+        total = total + lines_in(program, number) + FUNCTION_COST
+    asked := program.runtime.shards()
+    count := if asked == 0: (total + MODULE_LINES - 1) / MODULE_LINES else: asked
+    is_split := count > 1
+    target := (total + count - 1) / max(count, 1)
+    mut modules: List[Module] := []
+    mut run: List[Int] := []
+    mut size := 0
+    for _, number in program.order:
+        lines := lines_in(program, number)
+        if is_split and lines > HUGE_LINES:
+            modules.push(Module(members: [number], is_cheap: true, copied: []))
+            continue
+        run.push(number)
+        size = size + lines + FUNCTION_COST
+        if is_split and size >= target:
+            modules.push(Module(members: run, is_cheap: false, copied: []))
+            run = []
+            size = 0
+    if not run.is_empty():
+        modules.push(Module(members: run, is_cheap: false, copied: []))
+    return modules
+
+## lower a program and plan its modules.
+pub fn new_module_writer(program: Program) -> ModuleWriter!:
+    mut numbers: Map[String, Int] := {}
+    for function, number in program.order:
+        numbers[function.name] = number
+    mut bodies: List[Body] := []
+    mut home: List[Int] := []
+    mut is_shared: List[Bool] := []
+    for _, number in program.order:
+        bodies.push(read_body(program, numbers, number)!)
+        home.push(0)
+        is_shared.push(false)
+    mut start := program.runtime.prelude
+    mut attributes := ATTRIBUTES
+    if program.runtime.is_on("address"):
+        # clang then checks every load and store in the code, inline paths included
+        start = start.replace("alwaysinline nounwind \{", "alwaysinline nounwind sanitize_address \{")
+        attributes = attributes.replace("attributes #0 = \{", "attributes #0 = \{ sanitize_address")
+    mut writer := ModuleWriter(
+        program: program, modules: plan_modules(program), bodies: bodies, home: home, is_shared: is_shared,
+        start: start + program.runtime.declarations, attributes: attributes)
+    writer.share_functions()
+    return writer
+
+impl ModuleWriter:
+    ## choose what each module gets a copy of, and find the functions that another
+    ## module names. only the rest can be private.
+    fn share_functions():
+        for module, at in self.modules:
+            for number in module.members:
+                self.home[number] = at
+        for module, at in self.modules:
+            if not module.is_cheap:
+                module.copied = self.copies_for(module, at)
+            for list in [module.members, module.copied]:
+                for number in list:
+                    for callee in self.bodies[number].functions:
+                        if self.home[callee] != at:
+                            self.is_shared[callee] = true
+
+    ## the short functions of other modules that a module calls.
+    fn copies_for(module: Module, at: Int) -> List[Int]:
+        mut known: Set[Int] := {}
+        mut copies: List[Int] := []
+        mut edge := module.members
+        for _ in 0..COPY_DEPTH:
+            mut next: List[Int] := []
+            for number in edge:
+                for callee in self.bodies[number].functions:
+                    if self.home[callee] == at or known.contains(callee) or lines_in(self.program, callee) > COPIED_LINES:
+                        continue
+                    if self.program.order[callee].name != "main":
+                        known.add(callee)
+                        next.push(callee)
+            copies.extend(next)
+            edge = next
+        return copies.sort()
+
+    fn write_literal(out: ByteBuffer, literal: Literal, linkage: String):
+        runtime := self.program.runtime
+        size := literal.length + 1
+        head := "i32 {runtime.number("CSTRING_STATIC_MAGIC")}, i32 0, i64 {literal.length}"
+        out.write_string_utf8("{literal.symbol} = {linkage} constant \{ i32, i32, i64, [{size} x i8] } \{ {head}, [{size} x i8] c\"")
+        out.write_string_utf8(literal.text)
+        out.write_string_utf8("\\00\" }, align {runtime.number("CSTRING_ALIGN")}\n")
+
+    ## the literals and globals, which the first module holds.
+    fn write_data(out: ByteBuffer):
+        linkage := if self.modules.len() > 1 or self.program.runtime.shards() > 1: "hidden" else: "internal"
+        for literal in self.program.literals:
+            self.write_literal(out, literal, linkage)
+        for name in self.program.globals.keys().sort():
+            out.write_string_utf8("@\"g.{name}\" = {linkage} global i64 {self.program.globals[name]}, align 8\n")
+
+    ## declare the literals and globals that some functions use.
+    fn declare_data(out: ByteBuffer, functions: List[Int]):
+        mut literals: Set[String] := {}
+        mut globals: Set[String] := {}
+        for number in functions:
+            for name in self.bodies[number].literals:
+                literals.add(name)
+            for name in self.bodies[number].globals:
+                globals.add(name)
+        align := self.program.runtime.number("CSTRING_ALIGN")
+        for name in sorted_names(literals):
+            size := self.program.literal_ids[name].length + 1
+            out.write_string_utf8("@\"s.{name}\" = external hidden constant \{ i32, i32, i64, [{size} x i8] }, align {align}\n")
+        for name in sorted_names(globals):
+            out.write_string_utf8("@\"g.{name}\" = external hidden global i64, align 8\n")
+
+    ## declare the functions of other modules that these call.
+    fn declare_functions(out: ByteBuffer, functions: List[Int], at: Int):
+        mut known: Set[Int] := {}
+        for number in self.modules[at].copied:
+            known.add(number)
+        mut callees: List[Int] := []
+        for number in functions:
+            for callee in self.bodies[number].functions:
+                if self.home[callee] != at and not known.contains(callee):
+                    known.add(callee)
+                    callees.push(callee)
+        for callee in callees.sort():
+            function := self.program.order[callee]
+            mut parameters: List[String] := []
+            for _ in function.params:
+                parameters.push("i64")
+            out.write_string_utf8("declare hidden {return_type(function.retkind)} {symbol_of(function.name)}({parameters.join(", ")}) nounwind nomerge\n")
+
+    ## the text of a module.
+    pub fn text(at: Int) -> String:
+        module := self.modules[at]
+        functions := module.members.copy()
+        functions.extend(module.copied)
+        out := bytes.buffer()
+        out.write_string_utf8(self.start)
+        if at == 0:
+            self.write_data(out)
+        else:
+            self.declare_data(out, functions)
+        self.declare_functions(out, functions, at)
+        for number in module.members:
+            if self.program.order[number].name == "main":
+                out.write_string_utf8("@{descriptor(0)} = external hidden constant i8\n")
+        for number in module.members:
+            is_main := self.program.order[number].name == "main"
+            linkage := if is_main: "" elif self.is_shared[number]: "hidden" else: "internal"
+            out.write_string_utf8("define {linkage} ")
+            out.write_string_utf8(self.bodies[number].text)
+        for number in module.copied:
+            out.write_string_utf8("define available_externally hidden ")
+            out.write_string_utf8(self.bodies[number].text)
+        out.write_string_utf8(self.program.sources.metadata(functions))
+        out.write_string_utf8(self.attributes)
+        return out.string()
+
+fn sorted_names(names: Set[String]) -> List[String]:
+    mut all: List[String] := []
+    for name in names:
+        all.push(name)
+    return all.sort()

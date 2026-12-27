@@ -1,0 +1,572 @@
+# borrows.pith - the borrow rule: a function doesn't use a value that it has no count
+# of after something that can have dropped it
+#
+# a value read from a field, an element or a global has its owner's count and none of
+# the function's. the emitter takes a count where the value could go while the
+# function needs it, and leaves it out where it found that nothing can drop the value.
+# this makes the same judgement from the ir alone. it follows each register and each
+# slot, and knows where something can take the value out of (`places`) and whose
+# counts keep it there (`roots`). the value may be gone after an instruction that takes
+# values out of one of those places, such as a call to a function that writes a field,
+# and after a release of a root. a retain ends both.
+#
+# what a tuple, an enum or a closure holds never changes, so only a release of the
+# whole takes it away. the same goes for a copy that a loop made for itself.
+
+from blocks import Block, all_blocks
+from facts import Facts, Ownership, ResultValue
+from marked_ir import Function, MarkedIr, operands
+from writes import FIELD, LIST, MAP, Writes, evicts_from, find_writes
+
+## stands for the thread-local storage as a root.
+THREADLOCALS := "threadlocals"
+
+## what a register or a slot refers to. several names and blocks share one, so a change
+## makes a new one.
+struct View:
+    ## where something can take the value out of
+    places: Int
+    ## the fields it was read through
+    fields: List[String]
+    ## the slots and registers whose counts keep it alive
+    roots: List[String]
+    ## those that have another value now. their counts of the old one still keep it.
+    old_roots: List[String]
+    ## whether it is the value of its root, not one inside that
+    is_root: Bool
+    ## the counts that were taken through this name
+    counts: Int
+    ## the first instruction that can have dropped the value, or -1
+    dropped: Int
+
+fn view_of_root(name: String) -> View:
+    return View(places: 0, fields: [], roots: [name], old_roots: [], is_root: true, counts: 0, dropped: -1)
+
+## what `known` has, and what `more` has and it doesn't.
+fn with_all(known: List[String], more: List[String]) -> List[String]:
+    new := more.filter(fn(name: String) => not known.contains(name))
+    if new.is_empty():
+        return known
+    mut all := known.copy()
+    all.extend(new)
+    return all
+
+impl View:
+    fn copy() -> View:
+        return View(
+            places: self.places,
+            fields: self.fields,
+            roots: self.roots,
+            old_roots: self.old_roots,
+            is_root: self.is_root,
+            counts: self.counts,
+            dropped: self.dropped
+        )
+
+    ## whether only the owner's count keeps the value.
+    fn is_borrowed() -> Bool:
+        return self.counts == 0
+
+    fn with_counts(counts: Int) -> View:
+        mut view := self.copy()
+        view.counts = counts
+        return view
+
+    fn dropped_at(at: Int) -> View:
+        if self.dropped >= 0 and self.dropped <= at:
+            return self
+        mut view := self.copy()
+        view.dropped = at
+        return view
+
+    ## the same with what another path says, or this one if that says nothing new.
+    fn joined(other: View) -> View:
+        if self == other:
+            return self
+        mut view := if other.dropped >= 0: self.dropped_at(other.dropped).copy() else: self.copy()
+        view.places = bit_or(self.places, other.places)
+        view.is_root = self.is_root and other.is_root
+        view.counts = if other.counts < self.counts: other.counts else: self.counts
+        view.fields = with_all(self.fields, other.fields)
+        view.roots = with_all(self.roots, other.roots)
+        view.old_roots = with_all(self.old_roots, other.old_roots)
+        has_more := view.fields.len() + view.roots.len() + view.old_roots.len() > self.fields.len() + self.roots.len() + self.old_roots.len()
+        is_same := view.places == self.places and view.is_root == self.is_root and view.counts == self.counts and view.dropped == self.dropped
+        return if is_same and not has_more: self else: view
+
+## a use of a value that can be gone.
+struct Late:
+    at: Int
+    ## the instruction that can have dropped the value
+    dropper: Int
+    name: String
+
+## every use of a value that can be gone, as "function: problem".
+pub fn check_borrows(facts: Facts, ir: MarkedIr) -> List[String]:
+    writes := find_writes(facts, ir)
+    module := new_module(facts, writes, ir)
+    mut problems: List[String] := []
+    for function, place in ir.functions:
+        # code generation relies on this word (docs/ir-contract.md)
+        for words in function.body:
+            if words[0] == "field" and words.len() > 6 and words[6] == "lasts" and not writes.field_lasts(function, words):
+                problems.push("{function.name}: `{words.join(" ")}` claims a value that may not last the call")
+        # these take their own argument apart, which the balance rule checks
+        if facts.is_helper(function.name):
+            continue
+        for late in new_walk(module, function, place).run():
+            user := function.body[late.at].join(" ")
+            if late.at == late.dropper:
+                problems.push("{function.name}: `{user}` can drop {late.name} while it still uses it")
+            else:
+                dropper := function.body[late.dropper].join(" ")
+                problems.push("{function.name}: `{user}` uses {late.name}, which `{dropper}` can have dropped")
+    return problems
+
+## what the walk through a function has to know about the module.
+struct Module:
+    facts: Facts
+    writes: Writes
+    ir: MarkedIr
+    ## the globals that something other than their initializer stores to
+    written_globals: Set[String]
+    ## the enums that have a payload
+    enums: Set[String]
+
+fn new_module(facts: Facts, writes: Writes, ir: MarkedIr) -> Module:
+    mut written_globals: Set[String] := {}
+    mut enums: Set[String] := {}
+    for function, place in ir.functions:
+        is_initializer := function.name.contains(facts.init_globals)
+        for words in function.body:
+            if words[0] == "store" and words.len() > 2 and not is_initializer and ir.declared_globals.contains(words[1]):
+                written_globals.add(words[1])
+            elif words[0] == "field" and words.len() > 5 and words[5] == "__enum_tag":
+                if let kind = writes.kinds[place].get(words[2]):
+                    enums.add(kind)
+    return Module(facts: facts, writes: writes, ir: ir, written_globals: written_globals, enums: enums)
+
+impl Module:
+    ## whether a slot or a global never has a value with a count.
+    fn holds_number(function: Function, slot: String) -> Bool:
+        if let kind = function.kinds.get(slot):
+            return self.facts.is_scalar(kind)
+        if let kind = self.ir.globals.get(slot):
+            return self.facts.is_scalar(kind)
+        return false
+
+## the registers that an instruction gives a value.
+fn results(words: List[String]) -> List[String]:
+    count := words.len()
+    match words[0]:
+        "store" | "sstore" | "label" | "jmp" | "brif" | "ret" | "ret2" | "param" => return []
+        "rcall" => return if count > 2: [words[1], words[2]] else: []
+        _ => return if count > 1: [words[1]] else: []
+
+## the registers that an instruction reads, with the function that it calls.
+fn reads(words: List[String]) -> List[String]:
+    mut read := operands(words)
+    if words[0] == "calli" and words.len() > 2:
+        read.push(words[2])
+    return read
+
+## the registers that the instructions of a block give a value.
+fn made_by(body: List[List[String]], block: Block) -> Set[String]:
+    mut made: Set[String] := {}
+    for at in block.start..block.end:
+        for register in results(body[at]):
+            made.add(register)
+    return made
+
+## one function, block by block.
+struct Walk:
+    module: Module
+    function: Function
+    ## its place in the module
+    place: Int
+    ## the registers that hold a number or a literal
+    plain: Set[String]
+    ## the number in each register that holds a constant
+    constants: Map[String, String]
+    ## the registers and slots with a copy that only this function can reach. each has
+    ## the register of the map whose counts the copy goes by, or nothing when the copy
+    ## has counts itself.
+    private: Map[String, String]
+    ## the last instruction that reads each register, where that is in the block that
+    ## makes it
+    last_reads: Map[String, Int]
+    ## what the present block uses too late
+    found: List[Late]
+
+fn new_walk(module: Module, function: Function, place: Int) -> Walk:
+    mut plain: Set[String] := {}
+    mut constants: Map[String, String] := {}
+    for words in function.body:
+        made := results(words)
+        if not made.is_empty() and is_plain(module, function, words):
+            plain.add(made[made.len() - 1])
+        if words[0] == "iconst" and words.len() > 2:
+            constants[words[1]] = words[2]
+    return Walk(
+        module: module,
+        function: function,
+        place: place,
+        plain: plain,
+        constants: constants,
+        private: private_copies(module, function),
+        last_reads: {},
+        found: []
+    )
+
+## whether the result of an instruction is a number or a literal.
+fn is_plain(module: Module, function: Function, words: List[String]) -> Bool:
+    count := words.len()
+    match words[0]:
+        "load" => return count > 2 and module.holds_number(function, words[2])
+        "call" | "calli" | "callc" | "optval" => return count > 3 and module.facts.is_scalar(words[3])
+        "field" | "rcall" => return count > 4 and module.facts.is_scalar(words[4])
+        _ => return module.facts.plain_ops.contains(words[0])
+
+impl Walk:
+    fn run() -> List[Late]:
+        body := self.function.body
+        blocks := all_blocks(body)
+        made_in := blocks.map(fn(block: Block) => made_by(body, block))
+        crossing := self.find_last_reads(blocks, made_in)
+        mut starts: Map[Int, Map[String, View]] := {0: {}}
+        mut found: Map[Int, List[Late]] := {}
+        mut due := {0}
+        while not due.is_empty():
+            for block, b in blocks:
+                if not due.contains(b):
+                    continue
+                due.remove(b)
+                state := starts[b].copy()
+                # a register that this block makes again had another value before
+                rename_roots(state, made_in[b])
+                self.found = []
+                for at in block.start..block.end:
+                    self.step(state, at)
+                found[b] = self.found
+                for name in state.keys():
+                    if made_in[b].contains(name) and not crossing.contains(name):
+                        state.remove(name)
+                for next in block.next:
+                    if not starts.contains_key(next):
+                        starts[next] = state.copy()
+                        due.add(next)
+                    elif arrive(starts[next], state):
+                        due.add(next)
+        mut all: List[Late] := []
+        for b in 0..blocks.len():
+            all.extend(found.get(b).unwrap_or([]))
+        return all
+
+    ## fill `last_reads`, and return the registers that another block reads.
+    fn find_last_reads(blocks: List[Block], made_in: List[Set[String]]) -> Set[String]:
+        mut crossing: Set[String] := {}
+        for block, b in blocks:
+            for at in block.start..block.end:
+                for register in reads(self.function.body[at]):
+                    if made_in[b].contains(register):
+                        self.last_reads[register] = at
+                    else:
+                        crossing.add(register)
+        for _, map in self.private:
+            crossing.add(map)
+        for register in crossing:
+            self.last_reads.remove(register)
+        return crossing
+
+    fn view_of(state: Map[String, View], name: String) -> View:
+        if let view = state.get(name):
+            return view
+        return view_of_root(name)
+
+    ## a value inside that of the register `base`, in `place`.
+    fn inside(state: Map[String, View], base: String, place: Int) -> View:
+        known := self.view_of(state, base)
+        mut view := if known.is_borrowed(): known.copy() else: view_of_root(base)
+        view.roots = with_all(view.roots, [base])
+        view.is_root = false
+        view.places = bit_or(view.places, place)
+        return view
+
+    fn step(state: Map[String, View], at: Int):
+        words := self.function.body[at]
+        read := reads(words)
+        for register in read:
+            self.use_name(state, at, register)
+        for register in results(words):
+            state.remove(register)
+        self.follow(state, at, words, read)
+        for register in read:
+            if self.last_reads.get(register).unwrap_or(-1) == at:
+                state.remove(register)
+
+    ## what an instruction does to the values in registers and slots.
+    fn follow(state: Map[String, View], at: Int, words: List[String], read: List[String]):
+        count := words.len()
+        match words[0]:
+            "load" if count > 2 => self.load(state, at, words)
+            "store" if count > 2 => self.store(state, words[1], words[2])
+            # the caller keeps one that lasts the call
+            "field" if count > 5 and not (count > 6 and words[6] == "lasts") and not self.plain.contains(words[1]) =>
+                mut view := self.inside(state, words[2], self.place_of_fields(words[2]))
+                view.fields = with_all(view.fields, [words[5]])
+                state[words[1]] = view
+            "optval" if count > 2 and not self.plain.contains(words[1]) =>
+                state[words[1]] = self.inside(state, words[2], 0)
+            "call" if count > 3 => self.call(state, at, words[1], words[2], words.slice(5, count))
+            "rcall" if count > 4 => self.call(state, at, words[2], words[3], words.slice(6, count))
+            "calli" | "callc" if count > 3 => self.call_program(state, at, read)
+            "sstore" if count > 3 => self.give(state, words[3], words[1], FIELD)
+            "salloc" if count > 4 =>
+                for i in 4..count:
+                    self.give(state, words[i], words[1], FIELD)
+            _ => return
+
+    ## report a name whose value can be gone, once on each path.
+    fn use_name(state: Map[String, View], at: Int, name: String):
+        if let view = state.get(name):
+            if view.dropped >= 0 and view.is_borrowed():
+                self.found.push(Late(at: at, dropper: view.dropped, name: name))
+                mut reported := view.copy()
+                reported.dropped = -1
+                state[name] = reported
+
+    fn load(state: Map[String, View], at: Int, words: List[String]):
+        slot := words[2]
+        self.use_name(state, at, slot)
+        if self.plain.contains(words[1]):
+            return
+        mut view := self.view_of(state, slot)
+        if self.module.written_globals.contains(slot):
+            view = view.copy()
+            view.places = bit_or(view.places, FIELD)
+        state[words[1]] = view
+
+    ## where something can take the fields of the value in a register out of. nothing
+    ## writes to a tuple or to the payload of an enum.
+    fn place_of_fields(register: String) -> Int:
+        kind := self.module.writes.kinds[self.place].get(register).unwrap_or("")
+        is_fixed := kind == "tuple" or self.module.enums.contains(kind) or self.private.contains_key(register)
+        return if is_fixed: 0 else: FIELD
+
+    fn store(state: Map[String, View], slot: String, register: String):
+        # what the slot held may live on in the registers that read it before
+        rename_roots(state, {slot})
+        state.remove(slot)
+        if self.plain.contains(register) or self.module.holds_number(self.function, slot):
+            return
+        view := self.view_of(state, register)
+        is_counted := not view.is_borrowed()
+        if self.function.owns.contains(slot) or self.module.ir.declared_globals.contains(slot):
+            # the slot has a count, which it can also get after this
+            if is_counted or view.is_root and view.places == 0:
+                state[register] = view_of_root(slot)
+            return
+        state[slot] = if is_counted: view_of_root(register) else: view
+
+    ## put the value of `register` in that of `into`, with one of its counts.
+    fn give(state: Map[String, View], register: String, into: String, place: Int):
+        if self.plain.contains(register):
+            return
+        if let view = state.get(register):
+            if not view.is_borrowed():
+                state[register] = view.with_counts(view.counts - 1)
+            elif not view.is_root and not view.roots.contains(into):
+                # `into` now needs what this value needs
+                state[into] = self.view_of(state, into).joined(view)
+        else:
+            state[register] = self.inside(state, into, place)
+
+    ## a call of a function in the module, or of one that isn't known.
+    fn call_program(state: Map[String, View], at: Int, read: List[String]):
+        places := self.module.writes.places_at(self.place, at)
+        for register in read:
+            if let view = state.get(register):
+                if view.is_borrowed() and bit_and(view.places, places) != 0:
+                    self.found.push(Late(at: at, dropper: at, name: register))
+        drop_from(state, at, places)
+
+    fn call(state: Map[String, View], at: Int, result: String, callee: String, arguments: List[String]):
+        facts := self.module.facts
+        is_release := facts.is_release(callee)
+        if self.module.writes.is_defined(callee) and not is_release:
+            self.call_program(state, at, arguments)
+            return
+        count := arguments.len()
+        # these leave the old value to whoever read it
+        if count > 1 and callee.starts_with("pith_tls_set"):
+            self.give(state, arguments[1], THREADLOCALS, FIELD)
+            return
+        if count > 2 and callee.starts_with("pith_closure_set_env"):
+            self.give(state, arguments[2], arguments[0], 0)
+            return
+        if count > 0 and (facts.retains.contains(callee) or callee == "pith_struct_weak_retain"):
+            view := self.view_of(state, arguments[0])
+            state[arguments[0]] = view.with_counts(view.counts + 1)
+        elif count > 0 and is_release:
+            self.release(state, at, arguments[0], callee)
+        # the runtime is done with its arguments before it runs a destructor
+        drop_from(state, at, self.module.writes.places_at(self.place, at))
+        if is_release:
+            return
+        if let ownership = facts.runtime.get(callee):
+            for index in ownership.consumed:
+                if index < count:
+                    self.give(state, arguments[index], arguments[0], LIST + MAP)
+            if not self.plain.contains(result):
+                if let view = self.result_of(state, callee, arguments, ownership):
+                    state[result] = view
+
+    ## what the result of a runtime call refers to, unless that has a count.
+    fn result_of(state: Map[String, View], callee: String, arguments: List[String], ownership: Ownership) -> View?:
+        if callee.starts_with("pith_tls_get"):
+            mut view := view_of_root(THREADLOCALS)
+            view.places = FIELD
+            view.is_root = false
+            if not arguments.is_empty():
+                if let slot = self.constants.get(arguments[0]):
+                    view.fields = [slot]
+            return view
+        if ownership.borrowed_from < 0 or ownership.borrowed_from >= arguments.len():
+            return none
+        from_register := arguments[ownership.borrowed_from]
+        is_fixed := self.private.contains_key(from_register) or callee == "second" or callee == "pith_closure_get_env"
+        place := if is_fixed: 0 elif callee.contains("list_"): LIST else: MAP
+        view := self.inside(state, from_register, place)
+        map := self.private.get(from_register).unwrap_or("")
+        return if map == "": view else: view.joined(self.inside(state, map, MAP))
+
+    ## give up a count of the value in a register.
+    fn release(state: Map[String, View], at: Int, register: String, callee: String):
+        view := self.view_of(state, register)
+        if not view.is_borrowed():
+            if view.counts == 1:
+                drop_all(state, at, [register], [])
+            state[register] = view.with_counts(view.counts - 1)
+            return
+        # a value goes with all that it holds, and for all the names it has
+        gone := if view.is_root: with_all([register], view.roots) else: [register]
+        old_gone := if view.is_root: view.old_roots else: []
+        if callee == "pith_struct_release" and self.module.writes.kinds[self.place].get(register).unwrap_or("") == "tuple":
+            keep_payloads(state, gone, old_gone)
+        drop_all(state, at, gone, old_gone)
+        if not view.is_root and bit_and(view.places, FIELD) != 0:
+            for name, other in state:
+                if other.is_borrowed() and not other.is_root and has_any(other.fields, view.fields):
+                    state[name] = other.dropped_at(at)
+        state[register] = view.dropped_at(at)
+
+fn has_any(names: List[String], wanted: List[String]) -> Bool:
+    for name in names:
+        if wanted.contains(name):
+            return true
+    return false
+
+## these names have another value from here on.
+fn rename_roots(state: Map[String, View], names: Set[String]):
+    for name, view in state:
+        renamed := view.roots.filter(fn(root: String) => names.contains(root))
+        if not renamed.is_empty():
+            mut changed := view.copy()
+            changed.roots = view.roots.filter(fn(root: String) => not names.contains(root))
+            changed.old_roots = with_all(view.old_roots, renamed)
+            state[name] = changed
+
+## whether a value goes with the values of these roots.
+fn depends_on(view: View, gone: List[String], old_gone: List[String]) -> Bool:
+    return has_any(view.roots, gone) or has_any(view.old_roots, old_gone)
+
+## a result box leaves its payload to whoever read it.
+fn keep_payloads(state: Map[String, View], gone: List[String], old_gone: List[String]):
+    for name, view in state:
+        if view.is_borrowed() and depends_on(view, gone, old_gone) and has_any(view.fields, ["ok", "err"]):
+            mut payload := view.with_counts(1)
+            payload.roots = view.roots.filter(fn(root: String) => not gone.contains(root))
+            payload.old_roots = view.old_roots.filter(fn(root: String) => not old_gone.contains(root))
+            state[name] = payload
+
+## the values that these roots keep can be gone after the instruction at `at`, but for
+## those with a count of their own.
+fn drop_all(state: Map[String, View], at: Int, gone: List[String], old_gone: List[String]):
+    for name, view in state:
+        if view.is_borrowed() and depends_on(view, gone, old_gone):
+            state[name] = view.dropped_at(at)
+
+## the values in `places` can be gone after the instruction at `at`. one with a count of
+## its own needs it from here on.
+fn drop_from(state: Map[String, View], at: Int, places: Int):
+    if places == 0:
+        return
+    for name, view in state:
+        if bit_and(view.places, places) != 0:
+            state[name] = view.dropped_at(at)
+
+## bring the end of one block to the start of another, and say whether that changed
+## anything there.
+fn arrive(start: Map[String, View], end: Map[String, View]) -> Bool:
+    mut has_changed := false
+    for name, view in end:
+        if let known = start.get(name):
+            joined := known.joined(view)
+            if joined != known:
+                start[name] = joined
+                has_changed = true
+        else:
+            start[name] = view
+            has_changed = true
+    return has_changed
+
+## the registers and slots with a copy that the runtime made for a loop of this function
+## and that goes nowhere else: the function reads and releases it, and that is all.
+fn private_copies(module: Module, function: Function) -> Map[String, String]:
+    facts := module.facts
+    mut copies: Map[String, String] := {}
+    mut shared: Set[String] := {}
+    mut same: List[(String, String)] := []
+    for words in function.body:
+        count := words.len()
+        match words[0]:
+            "call" if count > 5 and not module.writes.is_defined(words[2]) =>
+                callee := words[2]
+                if facts.is_copying(callee):
+                    copies[words[1]] = if callee.ends_with("_borrowed"): words[5] else: ""
+                if not facts.is_release(callee):
+                    share_arguments(facts, shared, callee, words.slice(5, count))
+            "load" | "field" | "store" if count > 2 =>
+                if copies.contains_key(words[2]):
+                    copies[words[1]] = copies[words[2]]
+                    same.push((words[1], words[2]))
+                elif words[0] == "store":
+                    shared.add(words[1])
+            _ =>
+                for register in reads(words):
+                    shared.add(register)
+    if copies.is_empty():
+        return copies
+    # a name that shares its value shares it for the others
+    mut has_changed := true
+    while has_changed:
+        before := shared.len()
+        for pair in same:
+            if shared.contains(pair.0) or shared.contains(pair.1) or module.ir.declared_globals.contains(pair.0):
+                shared.add(pair.0)
+                shared.add(pair.1)
+        has_changed = shared.len() != before
+    for name in shared:
+        copies.remove(name)
+    return copies
+
+## add the arguments that a runtime call keeps or changes.
+fn share_arguments(facts: Facts, shared: Set[String], callee: String, arguments: List[String]):
+    if evicts_from(facts, callee) == 0:
+        if let ownership = facts.runtime.get(callee):
+            for index in ownership.consumed:
+                if index < arguments.len():
+                    shared.add(arguments[index])
+            return
+    for argument in arguments:
+        shared.add(argument)

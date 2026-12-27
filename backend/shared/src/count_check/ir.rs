@@ -13,14 +13,13 @@ pub(super) struct Func<'a> {
     pub(super) owns: HashSet<&'a str>,
     pub(super) weak_owns: HashSet<&'a str>,
     pub(super) mixed: HashSet<&'a str>,
-    pub(super) borrows: Vec<(&'a str, &'a str)>,
     /// The field each `mark sets FIELD KIND` names, by the index in `body` of the
     /// store that follows it.
     pub(super) sets: HashMap<usize, &'a str>,
     /// Those of the stores above whose field holds a number or a bool.
     pub(super) plain_sets: HashSet<usize>,
-    /// The kind of the elements of the list in a register, from `mark holds`.
-    pub(super) holds: HashMap<&'a str, &'a str>,
+    /// The kinds of the values inside the container in a register, from `mark holds`.
+    pub(super) holds: HashMap<&'a str, Vec<&'a str>>,
     pub(super) marked: bool,
     pub(super) body: Vec<Vec<&'a str>>,
 }
@@ -28,7 +27,7 @@ pub(super) struct Func<'a> {
 pub(super) struct ParsedIr<'a> {
     /// Globals named by `mark global NAME KIND`, normalized via `kind_of_text`.
     pub(super) globals: HashMap<&'a str, &'a str>,
-    /// Globals declared by `global NAME ...` lines (used by `check_loop_borrows`).
+    /// Globals declared by `global NAME ...` lines (for `writes` and `borrows`).
     pub(super) global_decls: HashSet<&'a str>,
     /// Concrete struct and enum names declared by `struct NAME ...` lines.
     /// Any `mark kind` type outside this set (when populated) is an interface
@@ -84,7 +83,6 @@ impl<'a> ParsedIr<'a> {
                         owns: HashSet::new(),
                         weak_owns: HashSet::new(),
                         mixed: HashSet::new(),
-                        borrows: Vec::new(),
                         sets: HashMap::new(),
                         plain_sets: HashSet::new(),
                         holds: HashMap::new(),
@@ -113,7 +111,7 @@ impl<'a> ParsedIr<'a> {
                                 f.plain_sets.insert(f.body.len());
                             }
                         } else if parts.len() >= 4 && parts[1] == "holds" {
-                            f.holds.insert(parts[2], parts[3]);
+                            f.holds.insert(parts[2], parts[3..].to_vec());
                         } else if parts.len() >= 3 {
                             f.marked = true;
                             match parts[1] {
@@ -131,9 +129,6 @@ impl<'a> ParsedIr<'a> {
                                 }
                                 "mixed" => {
                                     f.mixed.insert(parts[2]);
-                                }
-                                "borrow" if parts.len() >= 4 => {
-                                    f.borrows.push((parts[2], parts[3]));
                                 }
                                 _ => {}
                             }

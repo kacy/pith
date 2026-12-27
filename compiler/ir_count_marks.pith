@@ -7,7 +7,7 @@
 
 from ir_builder import ir_emit
 from ir_state import ir_count_marks, ir_count_marks_seeded, ir_kinded_rc_binds, ir_rc_local_kinds, ir_rc_locals, ir_untracked_rc_binds, ir_var_types
-from ir_types import ir_struct_field_element_kind, ir_unboxed_enum_hint
+from ir_types import ir_held_kinds, ir_unboxed_enum_hint
 
 # a name as the one token loads and stores use. a `mut` parameter is
 # recorded as "items mut", the way its `param` line spells it.
@@ -26,15 +26,16 @@ pub fn ir_count_mark_kind(kind: String) -> String:
         return "int"
     return k
 
-# the mark for a struct's field that a destructor has read into `reg` to release
-# it: the kind of its elements, when it is a list with a known one. without it the
-# release could run any destructor, for all the checker knows.
-pub fn ir_emit_elements_mark(reg: Int, struct_name: String, field_index: Int):
+# the mark for a register with a container of type `tid`: the kinds of the values
+# inside it. without it, a release of the container could run any destructor, for
+# all the checker knows.
+pub fn ir_emit_holds_mark(reg: Int, tid: Int):
     if not ir_count_marks:
         return
-    kind := ir_struct_field_element_kind(struct_name, field_index)
-    if kind.len() > 0:
-        ir_emit("mark holds {reg} {ir_count_mark_kind(kind)}")
+    kinds := ir_held_kinds(tid)
+    if kinds.len() > 0:
+        names := kinds.map(fn(kind: String) => ir_count_mark_kind(kind))
+        ir_emit("mark holds {reg} {names.join(" ")}")
 
 # the marks for the function being closed. they come last so they describe
 # the whole body.

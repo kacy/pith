@@ -19,15 +19,13 @@ pub struct Function:
     pub weak_owns: Set[String]
     ## the locals whose kind changes by path
     pub mixed: Set[String]
-    ## each borrowed name, with the name it borrows from
-    pub borrows: List[(String, String)]
     ## the field each `mark sets FIELD` names, by the line in `body` of the store
     ## that follows it
     pub sets: Map[Int, String]
     ## those of the stores above whose field holds a number or a bool
     pub plain_sets: Set[Int]
-    ## the kind of the elements of the list in a register, from `mark holds`
-    pub holds: Map[String, String]
+    ## the kinds of the values in the container in a register, from `mark holds`
+    pub holds: Map[String, List[String]]
     ## whether it has a mark that says something about its locals
     pub is_marked: Bool
     ## its lines, cut into words, without the marks
@@ -84,7 +82,6 @@ fn new_function(words: List[String]) -> Function:
         owns: {},
         weak_owns: {},
         mixed: {},
-        borrows: [],
         sets: {},
         plain_sets: {},
         holds: {},
@@ -104,7 +101,7 @@ fn read_mark(function: Function, words: List[String]):
             function.plain_sets.add(function.body.len())
         return
     if words[1] == "holds" and words.len() > 3:
-        function.holds[name] = words[3]
+        function.holds[name] = words.slice(3, words.len())
         return
     function.is_marked = true
     if words[1] == "mixed":
@@ -124,7 +121,6 @@ fn read_mark(function: Function, words: List[String]):
             # comes first
             if not function.kinds.contains_key(name):
                 function.kinds[name] = kind_of_text(words[3])
-        "borrow" => function.borrows.push((name, words[3]))
         _ => return
 
 ## read the ir with its marks.
@@ -173,8 +169,8 @@ pub fn operands(words: List[String]) -> List[String]:
     match words[0]:
         "call" | "calli" if count > 5 => return words.slice(5, count)
         "callc" if count > 4 =>
-            mut read := words.slice(5, count)
-            read.push(words[2])
+            mut read := [words[2]]
+            read.extend(words.slice(5, count))
             return read
         "salloc" if count > 4 => return words.slice(4, count)
         "rcall" if count > 6 => return words.slice(6, count)

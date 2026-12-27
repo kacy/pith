@@ -20,20 +20,20 @@ use crate::ir_symbols::{KINDED_RELEASE, RESULT_ARG_RELEASE, RESULT_UNSHARE, TUPL
 use std::collections::BTreeMap;
 
 mod balance;
+mod borrows;
 mod cfg;
 mod domain;
 mod handoff;
 mod ir;
-mod loop_borrows;
 mod report;
 pub(crate) mod untagged_stores;
+mod writes;
 
 #[cfg(test)]
 mod tests;
 
 pub use balance::check_counts;
 pub use handoff::write_handoff;
-pub use loop_borrows::check_loop_borrows;
 pub use report::report;
 pub use untagged_stores::check_untagged_stores;
 
@@ -43,9 +43,9 @@ pub use untagged_stores::check_untagged_stores;
 pub fn check_all(lines: &[&str]) -> (CountReport, Vec<String>, Vec<String>) {
     let parsed = ir::ParsedIr::parse(lines);
     let report = balance::check_counts_parsed(&parsed);
-    let loop_problems = loop_borrows::check_loop_borrows_parsed(&parsed);
+    let borrow_problems = borrows::check_borrows(&parsed);
     let untagged_problems = untagged_stores::check_untagged_stores_parsed(&parsed);
-    (report, loop_problems, untagged_problems)
+    (report, borrow_problems, untagged_problems)
 }
 
 /// Retains are `b` in the ownership table; the checker knows them by name.

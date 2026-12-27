@@ -1,0 +1,41 @@
+# borrows_test.pith - the cases of the borrow rule
+#
+# `tests/count_marks/borrows.txt` has the cases, and says how they are written.
+# `count_check/tests.rs` runs the same ones.
+
+import std.fs as fs
+from borrows import check_borrows
+from marked_ir import marked_ir_of
+from test_ir import test_facts
+
+## a case, or lines that other cases include.
+struct Case:
+    title: String
+    ir: List[String]
+    findings: List[String]
+
+fn read_cases() -> List[Case]!:
+    mut cases: List[Case] := []
+    mut by_title: Map[String, Case] := {}
+    for line in fs.read("tests/count_marks/borrows.txt")!.split("\n"):
+        if line.is_empty() or line.starts_with("#"):
+            continue
+        first := line.split(" ")[0]
+        rest := line.substring(first.len() + 1, line.len())
+        match first:
+            "==" | "define" =>
+                started := Case(title: rest, ir: [], findings: [])
+                cases.push(started)
+                by_title[rest] = started
+            "include" => cases[cases.len() - 1].ir.extend(by_title[rest].ir)
+            ">" => cases[cases.len() - 1].findings.push(rest)
+            _ => cases[cases.len() - 1].ir.push(line)
+    return cases
+
+test "borrowed values are reported as the cases say":
+    facts := test_facts()!
+    cases := read_cases()!
+    assert(cases.len() > 40)
+    for case in cases:
+        findings := check_borrows(facts, marked_ir_of(case.ir.join("; "))!)
+        assert_eq("{case.title}: {findings.join("\n")}", "{case.title}: {case.findings.join("\n")}")

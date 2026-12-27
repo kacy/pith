@@ -23,6 +23,8 @@ pub struct Ownership:
     ## the arguments whose count it takes over
     pub consumed: List[Int]
     pub result: ResultValue
+    ## the argument that a borrowed result comes from, or -1
+    pub borrowed_from: Int
 
 ## which arguments of a plain store are the container and the value.
 pub struct StoreArguments:
@@ -45,17 +47,17 @@ pub struct Facts:
     scalar_kinds: Set[String]
     ## parts of the names of the runtime calls that can drop a stored value
     evicting: List[String]
+    ## and of those that copy what a container holds into a new one, for a loop
+    copying: List[String]
     tuple_cascade: String
     result_arg_release: String
     kinded_release: String
     result_unshare: String
     pub tuple_stack_cascade: String
+    ## is in the names of the functions that give the globals their first values
+    pub init_globals: String
     ## starts the slots that a json decoder keeps raw words in
     pub json_field: String
-    ## starts the slots of a `for` loop: its variables, its index and what it walks
-    pub loop_variable: String
-    pub loop_index: String
-    pub loop_source: String
     ## the tag of a closure's weak capture
     pub weak_tag: String
 
@@ -83,12 +85,27 @@ impl Facts:
     pub fn is_stack_cascade(callee: String) -> Bool:
         return callee.contains(self.tuple_stack_cascade)
 
+    ## whether this is one of the three helpers above. each takes a value apart.
+    pub fn is_helper(callee: String) -> Bool:
+        return self.is_emitted_release(callee) or self.is_emitted_unshare(callee) or self.is_stack_cascade(callee)
+
+    ## whether a call gives up a count of its first argument.
+    pub fn is_release(callee: String) -> Bool:
+        return self.is_helper(callee) or self.releases.contains(callee) or callee == "pith_struct_weak_release"
+
     ## whether a runtime call's name says that it can drop a stored value.
     pub fn is_evicting(callee: String) -> Bool:
-        for part in self.evicting:
-            if callee.contains(part):
-                return true
-        return false
+        return has_part(callee, self.evicting)
+
+    ## whether it says that the call copies a container for a loop.
+    pub fn is_copying(callee: String) -> Bool:
+        return has_part(callee, self.copying)
+
+fn has_part(name: String, parts: List[String]) -> Bool:
+    for part in parts:
+        if name.contains(part):
+            return true
+    return false
 
 ## a kind, or "unknown" for one that a generic body left open, such as `T`: it may
 ## be counted or not.
@@ -102,13 +119,14 @@ fn ownership_of(words: List[String]) -> Ownership!:
     result := match words[2]:
         "-" => ResultValue.Plain
         "own" => ResultValue.Owned
-        "borrow" => ResultValue.Borrowed
+        _ if words[2].starts_with("borrow:") => ResultValue.Borrowed
         _ => fail "facts.txt has a result this program does not know: {words[2]}"
     mut consumed: List[Int] := []
     for i in 3..words.len():
         if words[i] == "c":
             consumed.push(i - 3)
-    return Ownership(consumed: consumed, result: result)
+    borrowed_from := parse_int(words[2].strip_prefix("borrow:").unwrap_or("-1"))!
+    return Ownership(consumed: consumed, result: result, borrowed_from: borrowed_from)
 
 fn set_of(words: List[String]) -> Set[String]:
     mut set: Set[String] := {}
@@ -148,14 +166,13 @@ pub fn parse_facts(text: String) -> Facts!:
         plain_ops: set_of(lists["plain_ops"]),
         scalar_kinds: set_of(lists["scalar_kinds"]),
         evicting: lists["evicting"],
+        copying: lists["copying"],
         tuple_cascade: names["tuple_cascade"],
         result_arg_release: names["result_arg_release"],
         kinded_release: names["kinded_release"],
         result_unshare: names["result_unshare"],
         tuple_stack_cascade: names["tuple_stack_cascade"],
+        init_globals: names["init_globals"],
         json_field: names["json_field"],
-        loop_variable: names["loop_variable"],
-        loop_index: names["loop_index"],
-        loop_source: names["loop_source"],
         weak_tag: names["weak_tag"]
     )

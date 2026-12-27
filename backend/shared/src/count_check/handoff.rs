@@ -1,8 +1,9 @@
 //! What the Pith version of this checker, `backend/shared/pith`, works from: the
 //! IR, and the facts that are written down on this side.
 
-use super::loop_borrows::EVICTING_NAME_PARTS;
+use super::borrows::COPYING_NAME_PARTS;
 use super::untagged_stores::{TAG_DEPENDENT_STORES, UNTAGGED_CTORS};
+use super::writes::EVICTING_NAME_PARTS;
 use super::{NEVER_RETURN, PLAIN_OPS, RELEASES, RETAINS, SCALAR_KINDS};
 use crate::ir_symbols::*;
 use crate::runtime_ownership::{ArgOwnership, ResultValue, runtime_ownership_rows};
@@ -25,9 +26,7 @@ fn facts() -> String {
         ("kinded_release", KINDED_RELEASE),
         ("result_unshare", RESULT_UNSHARE),
         ("json_field", JSON_FIELD_PREFIX),
-        ("loop_variable", LOOPVAR_PREFIX),
-        ("loop_index", FOR_IDX_PREFIX),
-        ("loop_source", FOR_ITER_PREFIX),
+        ("init_globals", INIT_GLOBALS),
         ("weak_tag", &weak_tag),
     ];
     let lists = [
@@ -38,6 +37,7 @@ fn facts() -> String {
         ("plain_ops", PLAIN_OPS),
         ("scalar_kinds", SCALAR_KINDS),
         ("evicting", EVICTING_NAME_PARTS),
+        ("copying", COPYING_NAME_PARTS),
     ];
     let mut lines: Vec<String> = Vec::new();
     lines.extend(names.map(|(key, name)| format!("name {key} {name}")));
@@ -49,9 +49,9 @@ fn facts() -> String {
     );
     for row in runtime_ownership_rows() {
         let result = match row.result.value {
-            ResultValue::Plain => "-",
-            ResultValue::Own => "own",
-            ResultValue::Borrow(_) => "borrow",
+            ResultValue::Plain => "-".to_string(),
+            ResultValue::Own => "own".to_string(),
+            ResultValue::Borrow(from) => format!("borrow:{from}"),
         };
         let args = row.args.iter().map(|arg| match arg {
             ArgOwnership::Plain => " -",

@@ -1,0 +1,62 @@
+# a match on a value nothing else holds, whose arms bind it by name or take it
+# apart. such a value was never released: 43 bytes a round for a short string
+import leakprobe as probe
+
+struct Pack:
+    name: String
+    size: Int
+
+fn text(i: Int) -> String:
+    return "payload-{i}-body"
+
+fn pack(i: Int) -> Pack:
+    return Pack(text(i), i)
+
+fn words(i: Int) -> List[String]:
+    return [text(i), text(i + 1)]
+
+fn pair(i: Int) -> (String, Int):
+    return (text(i), i)
+
+fn returned(i: Int) -> String:
+    match text(i):
+        "x" => return "y"
+        word if word.len() > 100 => return word + "!"
+        word => return word
+
+fn tail(i: Int) -> Int:
+    match pair(i):
+        (word, 3) => word.len()
+        (word, n) => word.len() + n % 2
+
+fn failing(i: Int) -> Int!:
+    match text(i):
+        word if i % 2 == 0 => fail word
+        word => return word.len()
+
+fn round(i: Int) -> Int:
+    mut acc := returned(i).len() + tail(i) + (failing(i) catch 1)
+    match pack(i):
+        item =>
+            acc += item.name.len()
+    last := match words(i):
+        items if items.len() > 5 => "many"
+        items => items[1]
+    for k in 0..3:
+        match text(k):
+            word if k == 0 =>
+                acc += word.len()
+                continue
+            word =>
+                acc += word.len()
+                break
+    return acc + last.len()
+
+fn main():
+    n := probe.rounds()
+    mut acc := 0
+    for i in 0..n:
+        acc += round(i)
+    if acc < 0:
+        print("unreachable")
+    print("{probe.peak_kb()}")

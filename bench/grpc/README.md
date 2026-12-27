@@ -20,8 +20,10 @@ bash bench/grpc/run.sh     # starts the server and runs all three clients
 ```
 
 `run.sh` sweeps a small (16 B) and a larger (1 KiB) payload, sequential and
-8-way concurrent over a single connection. `CALLS` and `WARMUP` override the
-call counts.
+8-way concurrent over a single connection. It keeps the server and the clients
+on separate cores, rotates the order of the clients, and prints medians. The
+head of the script lists its settings. `ARMS="pith llvm go rust"` adds the Pith
+client built with the LLVM backend.
 
 ## What it measures
 

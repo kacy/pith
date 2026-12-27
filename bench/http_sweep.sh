@@ -6,6 +6,7 @@
 #
 # arms, all serving the same /item?id=N route and body:
 #   pith      bench/http_server.pith (std.net.http)
+#   llvm      the same server built with PITH_BACKEND=llvm; not run by default
 #   nethttp   bench/http_server.go (net/http)
 #   min       bench/http_server_min.go (hand-rolled keep-alive loop on net and bufio)
 #   fasthttp  bench/fasthttp (github.com/valyala/fasthttp, its own module)
@@ -37,7 +38,7 @@
 # each ccd's smt siblings, so the two never share a core or an l3. check
 # /sys/devices/system/cpu/cpu*/topology/thread_siblings_list on another machine.
 #   PORT         first port; each run takes the next one (default: 18080)
-#   PITH_SERVER, NETHTTP_SERVER, MIN_SERVER, FASTHTTP_SERVER, HYPER_SERVER,
+#   PITH_SERVER, LLVM_SERVER, NETHTTP_SERVER, MIN_SERVER, FASTHTTP_SERVER, HYPER_SERVER,
 #   RUSTMIN_SERVER
 #                prebuilt server binaries; an arm without one is built here
 #   CARGO_TARGET_DIR
@@ -85,6 +86,7 @@ trap cleanup EXIT
 # build the arms that were not handed a binary. the go and rust arms build
 # into the scratch directory so a sweep never rewrites a binary under bench/.
 pith_server=${PITH_SERVER:-}
+llvm_server=${LLVM_SERVER:-}
 nethttp_server=${NETHTTP_SERVER:-}
 min_server=${MIN_SERVER:-}
 fasthttp_server=${FASTHTTP_SERVER:-}
@@ -96,19 +98,20 @@ build_rust_arm() {
     cargo build --release --quiet --manifest-path "bench/$1/Cargo.toml" --target-dir "$cargo_target" >&2
     echo "$cargo_target/release/$1"
 }
+# build_pith_arm <backend>: build the pith server and print the binary's path
+build_pith_arm() {
+    local pith=${PITH:-pith}
+    if ! command -v "$pith" > /dev/null && [ -x ./target/release/pith ]; then
+        pith=./target/release/pith
+    fi
+    echo "building pith arm with $pith and $1" >&2
+    PITH_BACKEND=$1 "$pith" build bench/http_server.pith -o "$work/http_server_$1" >&2
+    echo "$work/http_server_$1"
+}
 for arm in "${arms[@]}"; do
     case $arm in
-    pith)
-        if [ -z "$pith_server" ]; then
-            pith=${PITH:-pith}
-            if ! command -v "$pith" > /dev/null && [ -x ./target/release/pith ]; then
-                pith=./target/release/pith
-            fi
-            echo "building pith arm with $pith" >&2
-            "$pith" build bench/http_server.pith > /dev/null
-            pith_server=./bench/http_server
-        fi
-        ;;
+    pith) [ -n "$pith_server" ] || pith_server=$(build_pith_arm cranelift) ;;
+    llvm) [ -n "$llvm_server" ] || llvm_server=$(build_pith_arm llvm) ;;
     nethttp)
         if [ -z "$nethttp_server" ]; then
             echo "building nethttp arm" >&2
@@ -154,6 +157,7 @@ start_server() {
     local arm=$1
     case $arm in
     pith) env PITH_GREEN_WORKERS="$workers" taskset -c "$server_cpus" "$pith_server" "$port" > /dev/null 2>&1 & ;;
+    llvm) env PITH_GREEN_WORKERS="$workers" taskset -c "$server_cpus" "$llvm_server" "$port" > /dev/null 2>&1 & ;;
     nethttp) env GOMAXPROCS="$workers" taskset -c "$server_cpus" "$nethttp_server" "$port" > /dev/null 2>&1 & ;;
     min) env GOMAXPROCS="$workers" taskset -c "$server_cpus" "$min_server" "$port" > /dev/null 2>&1 & ;;
     fasthttp) env GOMAXPROCS="$workers" taskset -c "$server_cpus" "$fasthttp_server" "$port" > /dev/null 2>&1 & ;;

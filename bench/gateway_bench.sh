@@ -17,7 +17,8 @@
 #
 # settings, all from the environment:
 #   PITH         pith compiler (default: ./target/release/pith)
-#   ARMS         arms to run (default: "pith go rust")
+#   ARMS         arms to run (default: "pith go rust"). llvm is the pith gateway
+#                built with PITH_BACKEND=llvm
 #   SCENARIOS    scenarios to run (default: "plain auth failure")
 #   CONNS        wrk connection counts (default: "64 256 1024")
 #   TRIALS       trials per arm and scenario; the median is reported (default: 3)
@@ -59,7 +60,10 @@ stop_all() {
 trap 'stop_all; rm -rf "$work"' EXIT
 
 "$pith" build bench/http_server.pith -o "$work/backend" >/dev/null || exit 1
-"$pith" build examples/gateway/main.pith -o "$work/gateway_pith" >/dev/null || exit 1
+PITH_BACKEND=cranelift "$pith" build examples/gateway/main.pith -o "$work/gateway_pith" >/dev/null || exit 1
+if [[ " $arms " == *" llvm "* ]]; then
+    PITH_BACKEND=llvm "$pith" build examples/gateway/main.pith -o "$work/gateway_llvm" >/dev/null || exit 1
+fi
 "$pith" build examples/gateway/demo_fixture.pith -o "$work/fixture" >/dev/null || exit 1
 go build -o "$work/gateway_go" bench/gateway.go || exit 1
 if [[ " $arms " == *" rust "* ]]; then
@@ -136,8 +140,8 @@ run_once() {
     pids+=("$backend_a" "$backend_b")
     wait_for "$BACKEND_A_PORT" /health || return 1
     wait_for "$BACKEND_B_PORT" /health || return 1
-    if [ "$arm" = pith ]; then
-        PITH_GREEN_WORKERS=$workers taskset -c "$gateway_cpus" "$work/gateway_pith" "$work/gateway.toml" >/dev/null 2>&1 &
+    if [ "$arm" = pith ] || [ "$arm" = llvm ]; then
+        PITH_GREEN_WORKERS=$workers taskset -c "$gateway_cpus" "$work/gateway_$arm" "$work/gateway.toml" >/dev/null 2>&1 &
     elif [ "$arm" = rust ]; then
         TOKIO_WORKERS=$workers taskset -c "$gateway_cpus" "$work/gateway_rust" "$GATEWAY_PORT" "http://127.0.0.1:$IDENTITY_PORT/keys" "127.0.0.1:$BACKEND_A_PORT" "127.0.0.1:$BACKEND_B_PORT" >/dev/null 2>&1 &
     else

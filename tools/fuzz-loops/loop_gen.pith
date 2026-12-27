@@ -60,9 +60,9 @@ fn gen_value(scope: Scope, depth: Int) -> String:
     if form < 48:
         return "{pick("xs|xs|zs")}[{gen_index(scope)}]"
     if form < 53:
-        return "data[{gen_index(scope)}]"
+        return "{pick("data|chunk")}[{gen_index(scope)}]"
     if form < 57:
-        return "ord(text[{gen_index(scope)}])"
+        return "ord({pick("text|line|line")}[{gen_index(scope)}])"
     if form < 60:
         return "xs.get({gen_index(scope)}).unwrap_or(3)"
     if form < 63:
@@ -127,6 +127,16 @@ fn gen_jump(scope: Scope, indent: String) -> String:
         return "{guard}{counter} = {counter} + {rand.int(1, 5)}\n"
     return "{guard}break\n"
 
+## give the local string or bytes another value: a longer one, which the runtime
+## may make in place, or one that has nothing to do with the old one.
+fn gen_text_change(scope: Scope, indent: String) -> String:
+    form := rand.int(0, 99)
+    if form < 40:
+        return "{indent}if line.len() < 60:\n{indent}{INDENT}line = {pick("line + \"xyz\"|\"{{line}}{{t % 10}}\"|line + line")}\n"
+    if form < 75:
+        return "{indent}line = {pick("text|\"\"|\"lit\"|words[{gen_index(scope)}]|\"v{{t}}\"")}\n"
+    return "{indent}chunk = {pick("data|data.slice(0, bit_and(t, 31))|bytes.from_string_utf8(line)")}\n"
+
 fn gen_statement(scope: Scope, indent: String) -> String:
     form := rand.int(0, 99)
     target := pick("t|t|t|u|v|state.total|shared")
@@ -136,8 +146,10 @@ fn gen_statement(scope: Scope, indent: String) -> String:
         return "{indent}{target} = {gen_value(scope, 2)}\n"
     if form < 43:
         return "{indent}{target} = {target} * {rand.int(1, 5)} + {gen_value(scope, 1)}\n"
-    if form < 57:
+    if form < 54:
         return "{indent}xs[{gen_index(scope)}] = {gen_value(scope, 2)}\n"
+    if form < 57:
+        return gen_text_change(scope, indent)
     if form < 60:
         return "{indent}words[{gen_index(scope)}] = {pick("\"lit\"|\"v{{t % 10}}\"|words[0]")}\n"
     if form < 63:
@@ -200,7 +212,7 @@ pub fn gen_loop(outer: List[String], depth: Int, indent: String) -> String:
     mut counters := outer.copy()
     counters.push(counter)
     mut start := pick("0|0|0|1|2|a")
-    mut stop := pick("n|n|n|xs.len()|xs.len() - 1|data.len()|text.len() - 2|12|n - 1|n + a")
+    mut stop := pick("n|n|n|xs.len()|xs.len() - 1|data.len()|chunk.len()|text.len() - 2|line.len()|12|n - 1|n + a")
     if rand.chance(8):
         start = "m - {rand.int(1, 40)}"
         stop = "m"
@@ -252,7 +264,7 @@ pub fn gen_program(prologue: String, functions: Int) -> String:
         mut body := ""
         for _i in 0..rand.int(1, 2):
             body = body + gen_loop([], 0, INDENT)
-        source = source + "\nfn {name}({PARAMETERS}) -> Int:\n    mut t := {pick("0|0|1|a")}\n    mut u := {pick("0|1|m")}\n    mut v := 0\n    mut zs := ys\n{body}    return bit_xor(t, bit_xor(u, v))\n"
+        source = source + "\nfn {name}({PARAMETERS}) -> Int:\n    mut t := {pick("0|0|1|a")}\n    mut u := {pick("0|1|m")}\n    mut v := 0\n    mut zs := ys\n    mut line := {pick("text|text|\"\"|\"start\"")}\n    mut chunk := data\n{body}    return bit_xor(bit_xor(t, line.len() * 1024 + chunk.len()), bit_xor(u, v))\n"
         for call in CALLS:
             calls = calls + "    attempt(\"{name}\", {call}, {name})\n"
     return "{source}\nfn main():\n{calls}"

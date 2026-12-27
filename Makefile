@@ -2173,6 +2173,25 @@ cli-regressions-only:
 	set -e; \
 	if [ $$bad_new1 -ne 0 ] && [ $$bad_new2 -ne 0 ] && [ $$good_new -eq 0 ]; then pass=$$((pass+1)); echo "ok   pith new validates package name"; else echo "FAIL pith new validates package name ($$bad_new1 $$bad_new2 $$good_new)"; fail=$$((fail+1)); fi; \
 	if [ $$insp_api_st -eq 0 ] && echo "$$insp_api" | grep -q "pub fn hello" && [ $$insp_files_st -eq 0 ] && echo "$$insp_files" | grep -q "lib.pith"; then pass=$$((pass+1)); echo "ok   package inspect --api/--files without pkg name"; else echo "FAIL package inspect flags ($$insp_api_st $$insp_files_st)"; echo "$$insp_api"; echo "$$insp_files"; fail=$$((fail+1)); fi; \
+	details=$$(cat tests/count_marks/findings.expected); \
+	short=$$(grep -v -e '^  join: ' -e '^  undecided fn: ' tests/count_marks/findings.expected); \
+	for checker in "-u PITH_COUNT_CHECKER" PITH_COUNT_CHECKER=rust; do \
+		for mode in 1 2 only; do \
+			if [ $$mode = 2 ]; then want=$$details; else want=$$short; fi; \
+			set +e; \
+			out=$$(env $$checker PITH_CHECK_COUNTS=$$mode ./target/release/pith build-ir tests/count_marks/findings.ir "$$tmpdir/findings" 2>&1); \
+			status=$$?; \
+			set -e; \
+			case "$$mode $$status $$out" in "1 0 "*"$$want"* | "2 0 "*"$$want"* | "only 1 "*"$$want"*"stopped after the count check"*) pass=$$((pass+1)); echo "ok   count check $$mode ($$checker)";; *) echo "FAIL count check $$mode ($$checker), exit $$status: $$out"; fail=$$((fail+1));; esac; \
+		done; \
+	done; \
+	for checker in /nonexistent /bin/false /bin/true; do \
+		set +e; \
+		out=$$(PITH_COUNT_CHECKER=$$checker PITH_CHECK_COUNTS=1 ./target/release/pith build-ir tests/count_marks/findings.ir "$$tmpdir/findings" 2>&1); \
+		status=$$?; \
+		set -e; \
+		case "$$status $$out" in "1 "*"Error checking counts: "*"$$checker"*) pass=$$((pass+1)); echo "ok   count checker $$checker is an error";; *) echo "FAIL count checker $$checker is an error (exit $$status): $$out"; fail=$$((fail+1));; esac; \
+	done; \
 	echo "$$pass passed, $$fail failed"; \
 	if [ $$fail -gt 0 ]; then exit 1; fi; \
 	echo "all native cli regressions passed"

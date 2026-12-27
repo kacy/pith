@@ -5,6 +5,7 @@
 # the tls side itself, with the localhost test certificate.
 
 import std.net.http as http
+import std.net.tcp as tcp
 import std.net.tls as tls
 import std.os as os
 
@@ -78,7 +79,7 @@ fn proxy_conn(listener: tls.Listener, fd: Int) -> Int:
             if line.index_of("longhead.test") >= 0:
                 # a refusal with a head just under the client's limit
                 pad := "X-Pad: " + "p".repeat(60) + "\r\n"
-                tcp_write(fd, "HTTP/1.1 407 Proxy Authentication Required\r\n" + pad.repeat(4000) + "Content-Length: 0\r\n\r\n") catch 0
+                tcp.write_all(fd, "HTTP/1.1 407 Proxy Authentication Required\r\n" + pad.repeat(4000) + "Content-Length: 0\r\n\r\n") catch 0
                 break
             tcp_write(fd, "HTTP/1.1 200 Connection established\r\n\r\n") catch 0
             conn := tls.handshake(listener, fd) catch tls.no_conn()

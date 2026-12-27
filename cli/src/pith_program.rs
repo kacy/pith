@@ -1,5 +1,5 @@
-//! Parts of this toolchain are Pith programs that it runs, such as the LLVM backend.
-//! This finds them, and builds them in a checkout.
+//! Two parts of this toolchain are Pith programs that it runs: the LLVM backend and
+//! the count checker. This finds them, and builds them in a checkout.
 
 use crate::toolchain::{checkout_root, installed_lib, program_from_env};
 use std::path::{Path, PathBuf};
@@ -21,6 +21,13 @@ pub(crate) const LLVM_DRIVER: PithProgram = PithProgram {
     sources: "backend/llvm/pith",
     setting: "PITH_LLVM_DRIVER",
     rust_setting: "PITH_BACKEND=llvm-rust",
+};
+
+pub(crate) const COUNT_CHECKER: PithProgram = PithProgram {
+    name: "count_checker",
+    sources: "backend/shared/pith",
+    setting: "PITH_COUNT_CHECKER",
+    rust_setting: "PITH_COUNT_CHECKER=rust",
 };
 
 impl PithProgram {

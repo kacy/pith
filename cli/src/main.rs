@@ -13,6 +13,7 @@
 
 mod args;
 mod commands;
+mod count_check;
 mod driver;
 mod pipeline;
 mod pith_program;

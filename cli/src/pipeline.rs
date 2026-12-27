@@ -1,5 +1,6 @@
 //! Source → text IR → contract validation → Cranelift object → linked binary.
 
+use crate::count_check::check_counts_from_env;
 use crate::driver::{bootstrap_ir_driver_from_seed, find_ir_driver, ir_runtime_abi, IR_ABI_PREFIX};
 use crate::pith_program::LLVM_DRIVER;
 use crate::temp_run::{describe_exit, TempBuildDir};
@@ -123,7 +124,7 @@ pub(crate) fn object_from_ir(ir_text: &str) -> Result<(Vec<u8>, usize), String> 
         }
     }
     validate_combined_ir_contract(ir_text)?;
-    pith_backend_shared::count_check::check_from_env(ir_text).map_err(|e| format!("Error compiling: {}", e))?;
+    check_counts_from_env(ir_text)?;
 
     match env::var("PITH_BACKEND").as_deref() {
         Ok("llvm") => return llvm_object(ir_text, true),

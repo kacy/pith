@@ -3,7 +3,6 @@
 use crate::driver::{bootstrap_ir_driver_from_seed, find_ir_driver, ir_runtime_abi, IR_ABI_PREFIX};
 use crate::temp_run::{describe_exit, TempBuildDir};
 use crate::toolchain::{apply_compiler_env, combined_output, safe_arg_path};
-use pith_backend_shared::options::TargetCpu;
 use pith_backend_shared::runtime_table::RUNTIME_ABI;
 use std::env;
 use std::fs;
@@ -163,79 +162,15 @@ pub(crate) fn write_and_link(bytes: &[u8], obj_path: &str, exe_path: &str) -> Re
     Ok(())
 }
 
-/// Compile through the experimental LLVM backend: write the modules, run
-/// clang on each, and hand back one relocatable object.
+/// Compile through the experimental LLVM backend, which works in files.
 fn llvm_object(ir_text: &str) -> Result<(Vec<u8>, usize), String> {
-    let set = |name: &str, default: &str| env::var(name).unwrap_or_else(|_| default.into());
-    let shards = set("PITH_LLVM_SHARDS", "0").parse::<usize>().unwrap_or(0);
-    let native = TargetCpu::from_env().map_err(|e| e.to_string())? == TargetCpu::Native;
-    let address = env::var("PITH_SANITIZE").is_ok_and(|v| v.trim() == "address");
-    let began = std::time::Instant::now();
-    let module = pith_backend_llvm::emit(ir_text, shards).map_err(|e| e.to_string())?;
-    let emitted = began.elapsed();
     let keep = env::var("PITH_LLVM_KEEP").is_ok();
     let private = TempBuildDir::create(&env::temp_dir(), keep).map_err(|e| e.to_string())?;
     let dir = private.path();
-    let level = set("PITH_LLVM_OPT", "-O2");
-    let extra = set("PITH_LLVM_FLAGS", "");
-    let count = module.shards.len();
-    let objects: Vec<_> = std::thread::scope(|scope| {
-        let jobs: Vec<_> = module.shards.iter().enumerate().map(|(i, shard)| {
-            let (level, extra, sources) = (&level, &extra, &module.sources);
-            scope.spawn(move || -> Result<std::path::PathBuf, String> {
-                let source = dir.join(format!("{i}.ll"));
-                let assembly = dir.join(format!("{i}.s"));
-                let object = dir.join(format!("{i}.o"));
-                fs::write(&source, &shard.text).map_err(|e| e.to_string())?;
-                let started = std::time::Instant::now();
-                let run = |cmd: &mut Command| -> Result<(), String> {
-                    let run = cmd.output().map_err(|e| format!("{cmd:?}: {e}"))?;
-                    let ok = run.status.success();
-                    ok.then_some(()).ok_or_else(|| format!("{cmd:?}:\n{}", String::from_utf8_lossy(&run.stderr)))
-                };
-                if shard.cheap && level != "-O0" {
-                    let small = dir.join(format!("{i}.bc"));
-                    let passes = "-passes=always-inline,function(sroa,early-cse,simplifycfg,dce)";
-                    run(Command::new("opt").arg(passes).arg(&source).arg("-o").arg(&small))?;
-                    run(Command::new("llc").args(["-O0", "-relocation-model=pic", "-filetype=asm"]).arg(&small).arg("-o").arg(&assembly))?;
-                } else {
-                    let mut cmd = Command::new("clang");
-                    cmd.args(["-S", "-fPIC", "-Wno-override-module"]).arg(level).args(extra.split_whitespace());
-                    cmd.args(native.then_some("-march=native"));
-                    // for some cpus llvm turns `min` and `max` in a loop into
-                    // jumps, which is much slower when the cpu can't predict them
-                    #[cfg(target_arch = "x86_64")]
-                    cmd.args(["-mllvm", "-x86-cmov-converter=false"]);
-                    cmd.args(address.then_some("-fsanitize=address"));
-                    run(cmd.arg(&source).arg("-o").arg(&assembly))?;
-                }
-                let text = fs::read_to_string(&assembly).map_err(|e| e.to_string())?;
-                fs::write(&assembly, sources.tables(&text, i, count)).map_err(|e| e.to_string())?;
-                run(Command::new("clang").arg("-c").arg(&assembly).arg("-o").arg(&object))?;
-                if env::var("PITH_LLVM_TIME").is_ok_and(|v| v == "2") {
-                    eprintln!("llvm: shard {i} {} bytes {:?}", shard.text.len(), started.elapsed());
-                }
-                Ok(object)
-            })
-        }).collect();
-        jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Err("clang thread".into()))).collect::<Result<Vec<_>, _>>()
-    })?;
-    if env::var("PITH_LLVM_TIME").is_ok() {
-        eprintln!("llvm: emit {:?}, clang {:?}, {} shards", emitted, began.elapsed() - emitted, objects.len());
-    }
-    let whole = if objects.len() == 1 {
-        objects[0].clone()
-    } else {
-        let whole = dir.join("all.o");
-        let run = Command::new("ld").arg("-r").args(&objects).arg("-o").arg(&whole).output().map_err(|e| e.to_string())?;
-        if !run.status.success() {
-            return Err(String::from_utf8_lossy(&run.stderr).into_owned());
-        }
-        whole
-    };
-    let bytes = fs::read(&whole).map_err(|e| e.to_string())?;
     if keep {
-        eprintln!("llvm: kept {}", dir.display());
+        eprintln!("llvm: keeping {}", dir.display());
     }
-    Ok((bytes, module.functions))
+    let functions = pith_backend_llvm::build(ir_text, dir).map_err(|e| e.to_string())?;
+    let bytes = fs::read(dir.join("all.o")).map_err(|e| e.to_string())?;
+    Ok((bytes, functions))
 }

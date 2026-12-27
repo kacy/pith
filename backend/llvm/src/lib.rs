@@ -27,8 +27,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 
 mod handoff;
+mod tools;
 mod traces;
 pub use handoff::{handoff, Handoff};
+pub use tools::build;
 pub use traces::Sources;
 
 const PRELUDE: &str = include_str!("prelude.ll");

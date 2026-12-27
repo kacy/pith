@@ -1,0 +1,159 @@
+//! LLVM modules to one object, with the LLVM tools: clang, opt, llc and ld.
+
+use crate::{emit, err, handoff, LlvmModule};
+use pith_backend_shared::options::{CompileOptions, TargetCpu};
+use pith_backend_shared::CompileError;
+use std::fmt::Display;
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+use std::{env, fs, thread};
+
+/// One command: it reads the file the step before it wrote, and writes one with
+/// this extension.
+struct Step {
+    output: &'static str,
+    command: Vec<String>,
+}
+
+/// The commands that build a program. The Pith version of the backend runs the
+/// same ones.
+pub struct Tools {
+    /// from a module's text to assembly
+    full: Vec<Step>,
+    /// the same, for a module with one huge function
+    cheap: Vec<Step>,
+    assemble: Step,
+    link: Step,
+    /// commands that run at once
+    jobs: usize,
+}
+
+fn step(output: &'static str, command: &str) -> Step {
+    Step { output, command: command.split_whitespace().map(str::to_string).collect() }
+}
+
+fn io<T>(result: std::io::Result<T>, what: impl Display) -> Result<T, CompileError> {
+    result.or_else(|e| err(format!("{what}: {e}")))
+}
+
+fn setting(name: &str, default: &str) -> String {
+    env::var(name).unwrap_or_else(|_| default.into())
+}
+
+/// How many modules to write, or 0 to go by the program's size.
+fn shards() -> usize {
+    setting("PITH_LLVM_SHARDS", "0").parse().unwrap_or(0)
+}
+
+impl Tools {
+    pub fn from_env() -> Result<Self, CompileError> {
+        let (level, flags) = (setting("PITH_LLVM_OPT", "-O2"), setting("PITH_LLVM_FLAGS", ""));
+        let native = TargetCpu::from_env()? == TargetCpu::Native;
+        let cpu = if native { "-march=native" } else { "" };
+        // for some cpus llvm turns `min` and `max` in a loop into jumps, which is
+        // much slower when the cpu can't predict them
+        let moves = if cfg!(target_arch = "x86_64") { "-mllvm -x86-cmov-converter=false" } else { "" };
+        let checks = if CompileOptions::from_env()?.sanitize_hooks.is_some() { "-fsanitize=address" } else { "" };
+        let clang = || step("s", &format!("clang -S -fPIC -Wno-override-module {level} {flags} {cpu} {moves} {checks}"));
+        let cheap = if level == "-O0" {
+            vec![clang()]
+        } else {
+            vec![
+                step("bc", "opt -passes=always-inline,function(sroa,early-cse,simplifycfg,dce)"),
+                step("s", "llc -O0 -relocation-model=pic -filetype=asm"),
+            ]
+        };
+        let cores = thread::available_parallelism().map_or(4, |n| n.get());
+        let jobs = setting("PITH_LLVM_JOBS", "").parse().unwrap_or(cores).max(1);
+        Ok(Tools { full: vec![clang()], cheap, assemble: step("o", "clang -c"), link: step("o", "ld -r"), jobs })
+    }
+
+    /// The commands, a line each, for the Pith version.
+    pub fn text(&self) -> String {
+        let mut lines = vec![format!("jobs {}", self.jobs)];
+        let mut add = |name: &str, step: &Step| lines.push(format!("{name} {} {}", step.output, step.command.join(" ")));
+        self.full.iter().for_each(|s| add("full", s));
+        self.cheap.iter().for_each(|s| add("cheap", s));
+        add("assemble", &self.assemble);
+        add("link", &self.link);
+        lines.join("\n") + "\n"
+    }
+
+    fn build_module(&self, module: &LlvmModule, at: usize, dir: &Path) -> Result<(), CompileError> {
+        let shard = &module.shards[at];
+        let file = |extension: &str| dir.join(format!("{at}.{extension}"));
+        io(fs::write(file("ll"), &shard.text), "write")?;
+        let mut input = "ll";
+        for step in if shard.cheap { &self.cheap } else { &self.full } {
+            run(&step.command, &[file(input).as_path()], &file(step.output))?;
+            input = step.output;
+        }
+        let assembly = io(fs::read_to_string(file(input)), "read")?;
+        io(fs::write(file(input), module.sources.tables(&assembly, at, module.shards.len())), "write")?;
+        run(&self.assemble.command, &[file(input).as_path()], &file(self.assemble.output))
+    }
+
+    /// Compile the modules in `dir`, and leave the program in `all.o` there.
+    fn build(&self, module: &LlvmModule, dir: &Path) -> Result<(), CompileError> {
+        let count = module.shards.len();
+        let next = AtomicUsize::new(0);
+        let work = || {
+            while let Some(at) = Some(next.fetch_add(1, Ordering::Relaxed)).filter(|at| *at < count) {
+                self.build_module(module, at, dir)?;
+            }
+            Ok(())
+        };
+        thread::scope(|scope| {
+            let workers: Vec<_> = (0..self.jobs.min(count)).map(|_| scope.spawn(work)).collect();
+            workers.into_iter().try_for_each(|w| w.join().unwrap_or_else(|_| err("a worker stopped".into())))
+        })?;
+        let objects: Vec<_> = (0..count).map(|at| dir.join(format!("{at}.{}", self.assemble.output))).collect();
+        let objects: Vec<&Path> = objects.iter().map(|o| o.as_path()).collect();
+        run(&self.link.command, &objects, &dir.join("all.o"))
+    }
+}
+
+fn run(command: &[String], inputs: &[&Path], output: &Path) -> Result<(), CompileError> {
+    let done = Command::new(&command[0]).args(&command[1..]).args(inputs).arg("-o").arg(output).output();
+    let done = io(done, &command[0])?;
+    if done.status.success() {
+        return Ok(());
+    }
+    err(format!("{} failed on {}:\n{}", command[0], inputs[0].display(), String::from_utf8_lossy(&done.stderr)))
+}
+
+/// Compile a program to `dir/all.o`, and return how many functions it has.
+///
+/// `PITH_LLVM_DRIVER` names a build of the backend's Pith version to do it with,
+/// and `PITH_LLVM_COMPARE` does it both ways and wants the same object.
+pub fn build(ir_text: &str, dir: &Path) -> Result<usize, CompileError> {
+    let Ok(driver) = env::var("PITH_LLVM_DRIVER") else { return build_here(ir_text, dir) };
+    io(handoff(ir_text, shards())?.write(ir_text, dir), "write")?;
+    io(fs::write(dir.join("tools.txt"), Tools::from_env()?.text()), "write")?;
+    let done = io(Command::new(&driver).arg("build").arg(dir).output(), &driver)?;
+    if !done.status.success() {
+        return err(format!("{driver}: {}", String::from_utf8_lossy(&done.stderr)));
+    }
+    if env::var("PITH_LLVM_COMPARE").is_ok() {
+        let here = dir.join("rust");
+        io(fs::create_dir(&here), "create")?;
+        build_here(ir_text, &here)?;
+        if io(fs::read(here.join("all.o")), "read")? != io(fs::read(dir.join("all.o")), "read")? {
+            return err("the two versions of the backend wrote different objects".into());
+        }
+    }
+    String::from_utf8_lossy(&done.stdout).trim().parse().or_else(|_| err(format!("{driver} printed no function count")))
+}
+
+fn build_here(ir_text: &str, dir: &Path) -> Result<usize, CompileError> {
+    let began = Instant::now();
+    let module = emit(ir_text, shards())?;
+    let emitted = began.elapsed();
+    Tools::from_env()?.build(&module, dir)?;
+    if env::var("PITH_LLVM_TIME").is_ok() {
+        eprintln!("llvm: emit {emitted:?}, tools {:?}, {} modules", began.elapsed() - emitted, module.shards.len());
+    }
+    Ok(module.functions)
+}

@@ -35,6 +35,19 @@ FIRST_NAME := text_of([
     "mark kind xs list; endfunc"
 ])
 
+# a `!` that fails in a test reports the error and calls `exit`
+EXIT_WITH_A_LIST := text_of([
+    "func stops 1 int; param is_bad; load 1 is_bad; call 2 pith_list_new_default list 0; brif 1 L1 L2",
+    "label L1 cold; iconst 3 1; call 4 exit unknown 1 3; iconst 5 1; ret 5",
+    "label L2; call 6 pith_list_release_handle void 1 2; iconst 7 0; ret 7; mark kind is_bad bool; endfunc"
+])
+
+test "a path ends where the process does":
+    assert_eq(outcome(EXIT_WITH_A_LIST)!, "1 balanced")
+    assert_eq(outcome(with_change(EXIT_WITH_A_LIST, "exit", "bit_not"))!, "1 unbalanced")
+    # a program's own `exit` returns
+    assert_eq(outcome("func exit 1 int; param n; load 1 n; ret 1; endfunc; {EXIT_WITH_A_LIST}")!, "1 unbalanced")
+
 test "a retained borrow that is returned balances":
     assert_eq(outcome(FIRST_NAME)!, "1 balanced")
 

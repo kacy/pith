@@ -3,7 +3,7 @@
 
 use super::loop_borrows::EVICTING_NAME_PARTS;
 use super::untagged_stores::{TAG_DEPENDENT_STORES, UNTAGGED_CTORS};
-use super::{PLAIN_OPS, RELEASES, RETAINS, SCALAR_KINDS};
+use super::{NEVER_RETURN, PLAIN_OPS, RELEASES, RETAINS, SCALAR_KINDS};
 use crate::ir_symbols::*;
 use crate::runtime_ownership::{ArgOwnership, ResultValue, runtime_ownership_rows};
 use pith_runtime::abi::child_kind;
@@ -34,6 +34,7 @@ fn facts() -> String {
         ("retains", RETAINS),
         ("releases", RELEASES),
         ("untagged_constructors", UNTAGGED_CTORS),
+        ("never_return", NEVER_RETURN),
         ("plain_ops", PLAIN_OPS),
         ("scalar_kinds", SCALAR_KINDS),
         ("evicting", EVICTING_NAME_PARTS),

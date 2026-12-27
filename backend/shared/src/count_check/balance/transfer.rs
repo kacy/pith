@@ -3,7 +3,7 @@
 use super::{FuncCheck, ProblemKind};
 use crate::count_check::domain::{SlotClass, State, TagTest, Val};
 use crate::count_check::{
-    is_counted, is_emitted_release, is_emitted_unshare, kind_of_text, CALLI_CALLEE, PLAIN_OPS,
+    is_counted, is_emitted_release, is_emitted_unshare, kind_of_text, CALLI_CALLEE, NEVER_RETURN, PLAIN_OPS,
     RETAINS, SCALAR_KINDS,
 };
 use crate::ir_symbols::TUPLE_STACK_CASCADE;
@@ -383,7 +383,10 @@ impl FuncCheck<'_, '_> {
                 st.regs.insert(ins[1].to_string(), Val::Obj(o));
                 Ok(false)
             }
-            "call" if ins.len() >= 5 => self.call(ins, st).map(|_| false),
+            "call" if ins.len() >= 5 => {
+                self.call(ins, st)?;
+                Ok(NEVER_RETURN.contains(&ins[2]) && !self.user_funcs.contains(ins[2]))
+            }
             // `calli REG PTR KIND N ARGS` and `callc REG CLOSURE_REG KIND N ARGS`
             // both follow the user-function ownership convention.
             "calli" | "callc" if ins.len() >= 5 => {

@@ -84,6 +84,59 @@ mark kind b bytes
 endfunc
 ";
 
+// a `!` that fails in a test reports the error and calls `exit`
+const EXIT_WITH_A_LIST: &str = "
+func stops 1 int
+param is_bad
+load 1 is_bad
+call 2 pith_list_new_default list 0
+brif 1 L1 L2
+label L1 cold
+iconst 3 1
+call 4 exit unknown 1 3
+iconst 5 1
+ret 5
+label L2
+call 6 pith_list_release_handle void 1 2
+iconst 7 0
+ret 7
+mark kind is_bad bool
+endfunc
+";
+
+#[test]
+fn a_path_ends_where_the_process_does() {
+    let outcome = |ir: &str| {
+        let r = check(ir);
+        (r.passed, r.failed, r.undecided)
+    };
+    assert_eq!(outcome(EXIT_WITH_A_LIST), (1, 0, 0));
+    assert_eq!(outcome(&EXIT_WITH_A_LIST.replace("exit", "bit_not")), (0, 1, 0));
+    // a program's own `exit` returns
+    let own = format!("func exit 1 int\nparam n\nload 1 n\nret 1\nendfunc{EXIT_WITH_A_LIST}");
+    assert_eq!(outcome(&own), (0, 1, 0));
+}
+
+#[test]
+fn a_loop_jump_before_the_variable_is_no_loop() {
+    // the only jump to the loop's head comes before the store of its variable
+    let ir = "
+func odd 1 int
+param xs
+label L1
+load 1 __for_idx_0
+jmp L1
+label L2
+store __loopvar_0_x 1
+load 2 __loopvar_0_x
+ret 2
+mark borrow __loopvar_0_x __for_iter_0
+endfunc
+";
+    let lines: Vec<&str> = ir.lines().collect();
+    assert!(check_loop_borrows(&lines).is_empty());
+}
+
 #[test]
 fn a_byte_buffer_call_drops_no_stored_value() {
     assert!(!runtime_call_writes("byte_buffer_take_bytes"));

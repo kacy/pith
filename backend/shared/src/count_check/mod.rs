@@ -83,6 +83,9 @@ pub(super) const SCALAR_KINDS: &[&str] = &[
 /// Synthetic callee sentinel used when checking indirect `calli`/`callc` calls.
 pub(super) const CALLI_CALLEE: &str = "<calli>";
 
+/// Runtime calls that end the process, so nothing after one runs.
+pub(super) const NEVER_RETURN: &[&str] = &["exit", "skip_test", "pith_runtime_error", "pith_main_error_exit"];
+
 /// Instructions that produce a plain (uncounted) register value in the consumer.
 /// Kept strictly in sync with `ir_consumer/lower/mod.rs`.
 pub(super) const PLAIN_OPS: &[&str] = &[

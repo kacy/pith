@@ -2,7 +2,12 @@
 //! None of these need an LLVM toolchain; `make llvm-check` runs the programs.
 
 use super::*;
+use crate::loops::MAX_BATCHED_LINES;
+use crate::runtime_info::{prelude, KEEPS_HEADERS, KEEPS_LISTS, TRAP};
 use pith_backend_shared::options::CountCheckMode;
+use pith_runtime::abi::{CSTRING_ALIGN, CSTRING_STATIC_MAGIC};
+use pith_runtime::backtrace::pack_loc;
+use std::collections::HashMap;
 
 const OPTIONS: CompileOptions = CompileOptions {
     count_check: CountCheckMode::Off,

@@ -1,10 +1,12 @@
 //! What the Pith version of this backend, `backend/llvm/pith`, works from
 //! besides the IR: the options, and what only the runtime crate knows.
 
-use crate::{emits_for, llvm_type, prelude, runtime_ret, wide_vectors, CompileError, LAYOUT, TRAP};
+use crate::emits_for;
+use crate::runtime_info::{llvm_type, prelude, runtime_ret, wide_vectors, LAYOUT, TRAP};
 use pith_backend_shared::loop_calls::KEEPING_CALLS;
 use pith_backend_shared::options::CompileOptions;
 use pith_backend_shared::runtime_table::runtime_decls;
+use pith_backend_shared::CompileError;
 use std::fmt::Write;
 use std::path::Path;
 

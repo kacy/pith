@@ -5,7 +5,7 @@
 //! moves by itself, but not when a third way leads to the same end, and after
 //! `elif` one always does.
 
-use crate::Jumps;
+use crate::loops::Jumps;
 use std::collections::{HashMap, HashSet};
 
 /// Most lines on one way, without its store.

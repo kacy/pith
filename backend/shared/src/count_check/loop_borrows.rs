@@ -731,7 +731,7 @@ fn find_loop_body_region<'a, 'b>(body: &'b [Vec<&'a str>], var: &str) -> Option<
     let end = body
         .iter()
         .rposition(|ins| ins[0] == "jmp" && ins.get(1) == Some(&head))?;
-    (end > start).then_some(&body[start + 1..end])
+    body.get(start + 1..end)
 }
 
 /// What follows the store of a borrowed binding. The name is bound in one

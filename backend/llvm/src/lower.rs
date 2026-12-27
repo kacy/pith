@@ -11,7 +11,7 @@ use crate::program::{locals, Forward, Program};
 use crate::runtime_info::{
     element_call, llvm_type, read_kind, runtime_call, runtime_ret, Kind, KEEPS_HEADERS, KEEPS_LISTS, LIST_STORES, TRAP,
 };
-use crate::sizes::{Copied, Size, Sizes, BATCH};
+use crate::sizes::{Access, Copied, Size, Sizes, BATCH};
 use crate::{err, traces};
 use pith_backend_shared::closure_opt::{build_closure_opt_ctx, optimize_closures};
 use pith_backend_shared::dce::filter_tracer_reg_body;
@@ -22,7 +22,7 @@ use pith_backend_shared::CompileError;
 use pith_runtime::abi::*;
 use pith_runtime::backtrace::unpack_loc;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
 pub(crate) fn sym(name: &str) -> String {
@@ -142,6 +142,15 @@ fn filled_structs(toks: &[Vec<&str>]) -> HashMap<usize, usize> {
         })
         .filter(|(_, fields)| *fields > 0)
         .collect()
+}
+
+/// One batch of a counted loop: where its counter starts and stops, and where
+/// the elements it accesses begin, by variable.
+struct Batch<'a> {
+    header: &'a str,
+    counter: String,
+    stop: String,
+    elements: BTreeMap<(&'a str, Kind), String>,
 }
 
 impl<'a> Func<'a> {
@@ -514,7 +523,6 @@ impl<'a> Func<'a> {
     /// batch can overflow.
     fn outer_loop(&mut self, header: &'a str, toks: &[Vec<&'a str>], body: &[&'a str]) -> Result<(), CompileError> {
         let c = self.counted[header].clone();
-        let range = c.lines.clone();
         if !self.terminated {
             // most scans for the end of something find it at once, and a batch
             // takes longer to set up than a few passes take to run
@@ -527,7 +535,7 @@ impl<'a> Func<'a> {
         let n = self.bound(&c.bound);
         // a pass where the counter equals the bound is left to the checked copy
         let far = self.ins(&format!("call i64 @llvm.sadd.sat.i64(i64 {i}, i64 {BATCH})"));
-        let mut stop = self.ins(&format!("call i64 @llvm.smin.i64(i64 {far}, i64 {n})"));
+        let stop = self.ins(&format!("call i64 @llvm.smin.i64(i64 {far}, i64 {n})"));
         self.stmt(&format!("store i64 {stop}, ptr %\"n.{header}\", align 8"));
         let go = self.ins(&format!("icmp {} i64 {i}, {n}", if c.last { "sle" } else { "slt" }));
         self.terminated = true;
@@ -541,109 +549,31 @@ impl<'a> Func<'a> {
             self.stmt(&start("L"));
             return Ok(());
         }
-        let region = &toks[range.clone()];
+        let region = &toks[c.lines.clone()];
         let (vars, program) = (self.vars.clone(), self.program);
         let mut sizes = Sizes::new(region, &c, &vars, program);
-        let (mut covered, tests) = sizes.covered();
+        let (mut fits, tests) = sizes.covered();
         let accesses = sizes.accesses();
         let short = matches!(c.bound, Bound::Const(k) if k.parse::<usize>().is_ok_and(|k| k < SCAN_PASSES));
         let apart = if short { None } else { sizes.scan(&accesses) };
-        covered.extend(&c.steps);
-        let first = if covered.is_empty() && accesses.is_empty() { "L" } else { "T" };
-        self.stmt(&start(first));
-        if first == "L" {
+        fits.extend(&c.steps);
+        let tested = !fits.is_empty() || !accesses.is_empty();
+        self.stmt(&start(if tested { "T" } else { "L" }));
+        if !tested {
             return Ok(());
         }
-        let _ = writeln!(self.out, "\"T.{header}\":");
-        // every access is in bounds when the first pass is and the last is, so
-        // the batch ends where the shortest list does. that is found on its own,
-        // so it can move out of any loop around this one.
-        let mut shortest: Option<String> = None;
-        let mut inside: HashMap<usize, String> = HashMap::new();
-        let mut data: BTreeMap<(&str, Kind), String> = BTreeMap::new();
-        for (var, kind) in accesses.iter().map(|a| (a.var, a.kind)).collect::<std::collections::BTreeSet<_>>() {
-            let mine = || accesses.iter().filter(|a| (a.var, a.kind) == (var, kind));
-            let handle = self.load(var);
-            let (elements, mut len) = match kind {
-                Kind::List => {
-                    let base = self.ins(&format!("call ptr @pith.list_base(i64 {handle})"));
-                    let len = self.ins(&format!("call i64 @pith.list_len8(ptr {base})"));
-                    let elements = self.ins(&format!("call ptr @pith.list_data(ptr {base})"));
-                    if mine().any(|a| a.store) {
-                        let plain = self.ins(&format!("call i1 @pith.list_plain(ptr {base})"));
-                        (elements, self.ins(&format!("select i1 {plain}, i64 {len}, i64 0")))
-                    } else {
-                        (elements, len)
-                    }
-                }
-                Kind::Bytes | Kind::Text => {
-                    let view = self.view(kind, &handle);
-                    (self.ins(&format!("extractvalue {{ptr, i64}} {view}, 0")), self.ins(&format!("extractvalue {{ptr, i64}} {view}, 1")))
-                }
-            };
-            let last = mine().map(|a| a.offset).max().unwrap_or(0).max(0);
-            if last != 0 {
-                len = self.ins(&format!("sub nsw i64 {len}, {last}"));
-            }
-            shortest = match shortest {
-                Some(least) => Some(self.ins(&format!("call i64 @llvm.smin.i64(i64 {least}, i64 {len})"))),
-                None => Some(len),
-            };
-            data.insert((var, kind), elements);
-        }
-        if let Some(least) = shortest {
-            stop = self.ins(&format!("call i64 @llvm.smin.i64(i64 {stop}, i64 {least})"));
-        }
-        inside.extend(accesses.iter().map(|a| (range.start + a.line, data[&(a.var, a.kind)].clone())));
-        let mut fits = self.ins(&format!("icmp slt i64 {i}, {stop}"));
-        if let Some(first) = accesses.iter().map(|a| -a.offset).max() {
-            let above = self.ins(&format!("icmp sge i64 {i}, {first}"));
-            fits = self.ins(&format!("and i1 {fits}, {above}"));
-        }
-        let small = self.all_fit(&tests, &i, &stop);
-        fits = self.ins(&format!("and i1 {fits}, {small}"));
-        if !accesses.is_empty() {
-            let whole = self.ins(&format!("load i64, ptr %\"n.{header}\", align 8"));
-            let end = self.ins(&format!("select i1 {fits}, i64 {stop}, i64 {whole}"));
-            self.stmt(&format!("store i64 {end}, ptr %\"n.{header}\", align 8"));
-        }
-        let first = if apart.is_some() { "S" } else { "F" };
-        self.stmt(&format!("br i1 {fits}, label %\"{first}.{header}\", label %\"L.{header}\", !prof !9"));
+        let mut batch = Batch { header, counter: i, stop, elements: BTreeMap::new() };
+        self.test_batch(&mut batch, &accesses, &tests, if apart.is_some() { "S" } else { "F" });
 
         let labels: HashSet<&'a str> = region.iter().filter(|t| t.first() == Some(&"label")).map(|t| t[1]).collect();
-        let mut copies = vec![Copied { kind: "F", labels: labels.clone(), fits: covered, inside: inside.clone() }];
+        let inside: HashMap<usize, String> =
+            accesses.iter().map(|a| (c.lines.start + a.line, batch.elements[&(a.var, a.kind)].clone())).collect();
+        let mut copies = vec![Copied { kind: "F", labels: labels.clone(), fits, inside: inside.clone() }];
         if let Some(apart) = apart {
-            // scan only a batch long enough to repay it, and give up on this
-            // loop once a scan finds a value too large
-            let _ = writeln!(self.allocas, "  %\"b.{header}\" = alloca i1, align 1");
-            let _ = writeln!(self.allocas, "  store i1 true, ptr %\"b.{header}\", align 1");
-            let _ = writeln!(self.out, "\"S.{header}\":");
-            let try_it = self.ins(&format!("load i1, ptr %\"b.{header}\", align 1"));
-            let passes = self.ins(&format!("sub i64 {stop}, {i}"));
-            let long = self.ins(&format!("icmp sge i64 {passes}, {SCAN_PASSES}"));
-            let mut go = self.ins(&format!("and i1 {try_it}, {long}"));
-            for (read, stored) in apart {
-                let (a, b) = (&data[&(read, Kind::List)], &data[&(stored, Kind::List)]);
-                let differ = self.ins(&format!("icmp ne ptr {a}, {b}"));
-                go = self.ins(&format!("and i1 {go}, {differ}"));
-            }
-            self.stmt(&format!("br i1 {go}, label %\"R.{header}\", label %\"F.{header}\""));
-            let _ = writeln!(self.out, "\"R.{header}\":");
-            let (mut covered, tests) = sizes.covered();
-            covered.extend(&c.steps);
-            let mut found: HashMap<(String, i64), String> = HashMap::new();
-            let mut needed = std::collections::BTreeSet::new();
-            tests.iter().for_each(|t| t.scans(&mut needed));
-            for (var, offset) in needed {
-                let at = self.ins(&format!("getelementptr i64, ptr {}, i64 {offset}", data[&(var, Kind::List)]));
-                let v = self.ins(&format!("call i64 @pith.largest(ptr {at}, i64 {i}, i64 {stop})"));
-                found.insert((var.to_string(), offset), v);
-            }
-            self.scanned = found;
-            let small = self.all_fit(&tests, &i, &stop);
-            self.stmt(&format!("store i1 {small}, ptr %\"b.{header}\", align 1"));
-            self.stmt(&format!("br i1 {small}, label %\"V.{header}\", label %\"F.{header}\", !prof !9"));
-            copies.push(Copied { kind: "V", labels, fits: covered, inside });
+            let (mut fits, tests) = sizes.covered();
+            fits.extend(&c.steps);
+            self.scan_batch(&batch, &apart, &tests);
+            copies.push(Copied { kind: "V", labels, fits, inside });
         }
         let place = self.place;
         for copy in copies {
@@ -651,13 +581,109 @@ impl<'a> Func<'a> {
             let saved = (self.regs.clone(), self.literals.clone(), self.floats.clone());
             self.copy = Some(copy);
             self.terminated = true;
-            self.lines(toks, body, range.clone())?;
+            self.lines(toks, body, c.lines.clone())?;
             self.copy = None;
             (self.regs, self.literals, self.floats) = saved;
         }
         self.place = place;
         self.terminated = true;
         Ok(())
+    }
+
+    /// The test ahead of a batch: whether every access is in bounds and every
+    /// value fits.
+    fn test_batch(&mut self, batch: &mut Batch<'a>, accesses: &[Access<'a>], tests: &[Size], first: &str) {
+        let header = batch.header;
+        let _ = writeln!(self.out, "\"T.{header}\":");
+        // every access is in bounds when the first pass is and the last is, so
+        // the batch ends where the shortest list does. that is found on its own,
+        // so it can move out of any loop around this one.
+        let mut shortest: Option<String> = None;
+        for (var, kind) in accesses.iter().map(|a| (a.var, a.kind)).collect::<BTreeSet<_>>() {
+            let len = self.element_view(batch, accesses, var, kind);
+            shortest = match shortest {
+                Some(least) => Some(self.ins(&format!("call i64 @llvm.smin.i64(i64 {least}, i64 {len})"))),
+                None => Some(len),
+            };
+        }
+        if let Some(least) = shortest {
+            batch.stop = self.ins(&format!("call i64 @llvm.smin.i64(i64 {}, i64 {least})", batch.stop));
+        }
+        let (i, stop) = (&batch.counter, &batch.stop);
+        let mut fits = self.ins(&format!("icmp slt i64 {i}, {stop}"));
+        if let Some(first) = accesses.iter().map(|a| -a.offset).max() {
+            let above = self.ins(&format!("icmp sge i64 {i}, {first}"));
+            fits = self.ins(&format!("and i1 {fits}, {above}"));
+        }
+        let small = self.all_fit(tests, batch);
+        fits = self.ins(&format!("and i1 {fits}, {small}"));
+        if !accesses.is_empty() {
+            let whole = self.ins(&format!("load i64, ptr %\"n.{header}\", align 8"));
+            let end = self.ins(&format!("select i1 {fits}, i64 {stop}, i64 {whole}"));
+            self.stmt(&format!("store i64 {end}, ptr %\"n.{header}\", align 8"));
+        }
+        self.stmt(&format!("br i1 {fits}, label %\"{first}.{header}\", label %\"L.{header}\", !prof !9"));
+    }
+
+    /// Read the elements' address and the count for one variable that a batch
+    /// accesses. The result is how far the counter can go.
+    fn element_view(&mut self, batch: &mut Batch<'a>, accesses: &[Access<'a>], var: &'a str, kind: Kind) -> String {
+        let mine = || accesses.iter().filter(|a| (a.var, a.kind) == (var, kind));
+        let handle = self.load(var);
+        let (elements, len) = match kind {
+            Kind::List => {
+                let base = self.ins(&format!("call ptr @pith.list_base(i64 {handle})"));
+                let len = self.ins(&format!("call i64 @pith.list_len8(ptr {base})"));
+                let elements = self.ins(&format!("call ptr @pith.list_data(ptr {base})"));
+                if mine().any(|a| a.store) {
+                    let plain = self.ins(&format!("call i1 @pith.list_plain(ptr {base})"));
+                    (elements, self.ins(&format!("select i1 {plain}, i64 {len}, i64 0")))
+                } else {
+                    (elements, len)
+                }
+            }
+            Kind::Bytes | Kind::Text => {
+                let view = self.view(kind, &handle);
+                (self.ins(&format!("extractvalue {{ptr, i64}} {view}, 0")), self.ins(&format!("extractvalue {{ptr, i64}} {view}, 1")))
+            }
+        };
+        batch.elements.insert((var, kind), elements);
+        match mine().map(|a| a.offset).max().unwrap_or(0).max(0) {
+            0 => len,
+            last => self.ins(&format!("sub nsw i64 {len}, {last}")),
+        }
+    }
+
+    /// Read the elements of a batch ahead of it, for the copy without any check.
+    /// Only a batch long enough repays that, and once a scan finds a value too
+    /// large this loop gives up on it.
+    fn scan_batch(&mut self, batch: &Batch<'a>, apart: &[(&'a str, &'a str)], tests: &[Size]) {
+        let Batch { header, counter: i, stop, elements } = batch;
+        let _ = writeln!(self.allocas, "  %\"b.{header}\" = alloca i1, align 1");
+        let _ = writeln!(self.allocas, "  store i1 true, ptr %\"b.{header}\", align 1");
+        let _ = writeln!(self.out, "\"S.{header}\":");
+        let try_it = self.ins(&format!("load i1, ptr %\"b.{header}\", align 1"));
+        let passes = self.ins(&format!("sub i64 {stop}, {i}"));
+        let long = self.ins(&format!("icmp sge i64 {passes}, {SCAN_PASSES}"));
+        let mut go = self.ins(&format!("and i1 {try_it}, {long}"));
+        for &(read, stored) in apart {
+            let (a, b) = (&elements[&(read, Kind::List)], &elements[&(stored, Kind::List)]);
+            let differ = self.ins(&format!("icmp ne ptr {a}, {b}"));
+            go = self.ins(&format!("and i1 {go}, {differ}"));
+        }
+        self.stmt(&format!("br i1 {go}, label %\"R.{header}\", label %\"F.{header}\""));
+        let _ = writeln!(self.out, "\"R.{header}\":");
+        let mut needed = BTreeSet::new();
+        tests.iter().for_each(|t| t.scans(&mut needed));
+        self.scanned.clear();
+        for (var, offset) in needed {
+            let at = self.ins(&format!("getelementptr i64, ptr {}, i64 {offset}", elements[&(var, Kind::List)]));
+            let v = self.ins(&format!("call i64 @pith.largest(ptr {at}, i64 {i}, i64 {stop})"));
+            self.scanned.insert((var.to_string(), offset), v);
+        }
+        let small = self.all_fit(tests, batch);
+        self.stmt(&format!("store i1 {small}, ptr %\"b.{header}\", align 1"));
+        self.stmt(&format!("br i1 {small}, label %\"V.{header}\", label %\"F.{header}\", !prof !9"));
     }
 
     /// The value of a loop's bound.
@@ -680,45 +706,47 @@ impl<'a> Func<'a> {
     }
 
     /// Whether no value named by `tests` can pass the top of the signed range.
-    fn all_fit(&mut self, tests: &[Size], counter: &str, stop: &str) -> String {
+    fn all_fit(&mut self, tests: &[Size], batch: &Batch<'a>) -> String {
         let mut worst = "0".to_string();
         for test in tests {
-            let v = self.size(test, counter, stop);
+            let v = self.size(test, batch);
             worst = self.ins(&format!("call i64 @llvm.umax.i64(i64 {worst}, i64 {v})"));
         }
         self.ins(&format!("icmp sge i64 {worst}, 0"))
     }
 
     /// Emit a size recipe, saturating at the top of the unsigned range.
-    fn size(&mut self, size: &Size, counter: &str, stop: &str) -> String {
-        let abs = |f: &mut Self, v: &str| f.ins(&format!("call i64 @llvm.abs.i64(i64 {v}, i1 false)"));
+    fn size(&mut self, size: &Size, batch: &Batch<'a>) -> String {
         match size {
             Size::Const(k) => (*k as i64).to_string(),
             Size::Now(v) => {
                 let v = self.ins(&format!("load i64, ptr %\"x.{v}\", align 8"));
-                abs(self, &v)
+                self.magnitude(&v)
             }
             Size::Scan(var, offset) => self.scanned[&(var.clone(), *offset)].clone(),
             Size::Counter => {
-                let (a, b) = (abs(self, counter), abs(self, stop));
+                let (a, b) = (self.magnitude(&batch.counter), self.magnitude(&batch.stop));
                 self.ins(&format!("call i64 @llvm.umax.i64(i64 {a}, i64 {b})"))
             }
-            Size::Add(a, b) => {
-                let (a, b) = (self.size(a, counter, stop), self.size(b, counter, stop));
-                self.ins(&format!("call i64 @llvm.uadd.sat.i64(i64 {a}, i64 {b})"))
-            }
-            Size::Max(a, b) => {
-                let (a, b) = (self.size(a, counter, stop), self.size(b, counter, stop));
-                self.ins(&format!("call i64 @llvm.umax.i64(i64 {a}, i64 {b})"))
-            }
+            Size::Add(a, b) => self.combined("uadd.sat", a, b, batch),
+            Size::Max(a, b) => self.combined("umax", a, b, batch),
             Size::Mul(a, b) => {
-                let (a, b) = (self.size(a, counter, stop), self.size(b, counter, stop));
+                let (a, b) = (self.size(a, batch), self.size(b, batch));
                 let pair = self.ins(&format!("call {{i64, i1}} @llvm.umul.with.overflow.i64(i64 {a}, i64 {b})"));
                 let v = self.ins(&format!("extractvalue {{i64, i1}} {pair}, 0"));
                 let over = self.ins(&format!("extractvalue {{i64, i1}} {pair}, 1"));
                 self.ins(&format!("select i1 {over}, i64 -1, i64 {v}"))
             }
         }
+    }
+
+    fn combined(&mut self, op: &str, a: &Size, b: &Size, batch: &Batch<'a>) -> String {
+        let (a, b) = (self.size(a, batch), self.size(b, batch));
+        self.ins(&format!("call i64 @llvm.{op}.i64(i64 {a}, i64 {b})"))
+    }
+
+    fn magnitude(&mut self, value: &str) -> String {
+        self.ins(&format!("call i64 @llvm.abs.i64(i64 {value}, i1 false)"))
     }
 
     fn main_prologue(&mut self, toks: &[Vec<&str>]) {
@@ -870,32 +898,7 @@ impl<'a> Func<'a> {
                 }
                 Ok(())
             }
-            "load" => {
-                if !self.vars.contains(t[2]) && !self.program.globals.contains_key(t[2]) {
-                    if self.program.structs.contains(t[2]) {
-                        return self.set(t[1], "0".into());
-                    }
-                    return err(format!("unknown load source {} in {}", t[2], self.f.name));
-                }
-                let from = self.place(t[2]);
-                if self.float_vars.contains(t[2]) {
-                    let v = self.ins(&format!("load double, ptr {from}, align 8"));
-                    return self.set_double(t[1], &v);
-                }
-                let v = if self.vars.contains(t[2]) {
-                    self.load(t[2])
-                } else {
-                    self.ins(&format!("load i64, ptr {from}, align 8{}", self.tag(t[2])))
-                };
-                if t[2] == "__closure" && self.vouched.contains("%a0") {
-                    self.vouched.insert(v.clone());
-                }
-                self.set(t[1], v)?;
-                if let (Some(&prefix), Ok(r)) = (self.literal_vars.get(t[2]), t[1].parse()) {
-                    self.literals.insert(r, prefix);
-                }
-                Ok(())
-            }
+            "load" => self.load_name(t),
             "optflag" => {
                 let o = self.reg(t[2])?;
                 let c = self.ins(&format!("icmp ne i64 {o}, 0"));
@@ -928,89 +931,17 @@ impl<'a> Func<'a> {
                 let v = self.ins(&format!("call i64 @pith_closure_new(i64 ptrtoint (ptr {} to i64))", sym(t[2])));
                 self.set(t[1], v)
             }
-            "closure_stack" => {
-                let slot = self.slot(CLOSURE_SIZE as i64);
-                for (ty, value, off) in [
-                    ("i32", (CLOSURE_MAGIC as i32).to_string(), CLOSURE_MAGIC_OFFSET),
-                    ("ptr", sym(t[2]), CLOSURE_FUNC_PTR_OFFSET),
-                    ("i64", "1".into(), CLOSURE_REF_COUNT_OFFSET),
-                    ("i64", "0".into(), CLOSURE_ENV_TAGS_OFFSET),
-                    ("i64", "0".into(), CLOSURE_ENV_TAGS_OFFSET + 8),
-                    ("i8", "0".into(), CLOSURE_CYCLE_FLAGS_OFFSET),
-                    ("i64", "0".into(), CLOSURE_OVERFLOW_OFFSET),
-                ] {
-                    let at = self.ins(&format!("getelementptr inbounds i8, ptr {slot}, i64 {off}"));
-                    self.stmt(&format!("store {ty} {value}, ptr {at}, !tbaa !6"));
-                }
-                let v = self.ins(&format!("ptrtoint ptr {slot} to i64"));
-                self.set(t[1], v)
-            }
-            "tuple_stack" => {
-                let bytes = t[2].parse::<i64>().unwrap_or(0) * 8;
-                let slot = self.slot(STRUCT_HEADER as i64 + bytes);
-                for (ty, value, off, tag) in [
-                    ("i32", STRUCT_MAGIC as i64, 0, 4),
-                    ("i32", 1, STRUCT_STRONG_OFFSET, 5),
-                    ("i32", 1, STRUCT_WEAK_OFFSET, 4),
-                    ("i32", 0, STRUCT_DEAD_OFFSET, 4),
-                    ("i64", bytes, STRUCT_SIZE_OFFSET, 4),
-                    ("i64", 0, STRUCT_DTOR_OFFSET, 4),
-                ] {
-                    let at = self.ins(&format!("getelementptr inbounds i8, ptr {slot}, i64 {off}"));
-                    self.stmt(&format!("store {ty} {value}, ptr {at}, !tbaa !{tag}"));
-                }
-                let at = self.ins(&format!("getelementptr inbounds i8, ptr {slot}, i64 {STRUCT_HEADER}"));
-                let v = self.ins(&format!("ptrtoint ptr {at} to i64"));
-                self.set(t[1], v)
-            }
+            "closure_stack" => self.stack_closure(t),
+            "tuple_stack" => self.stack_tuple(t),
             "ret" => {
                 let v = if self.f.name == "main" && self.f.retkind != "int" { "0".into() } else { self.reg(t[1])? };
                 self.stmt(&format!("ret i64 {v}"));
                 self.terminated = true;
                 Ok(())
             }
-            "ret2" => {
-                let flag = self.reg(t[1])?;
-                let ty = ret_type(self.f.retkind);
-                let (value, vty) = if ty == "{i64, double}" { (self.double(t[2])?, "double") } else { (self.reg(t[2])?, "i64") };
-                let a = self.ins(&format!("insertvalue {ty} undef, i64 {flag}, 0"));
-                let b = self.ins(&format!("insertvalue {ty} {a}, {vty} {value}, 1"));
-                self.stmt(&format!("ret {ty} {b}"));
-                self.terminated = true;
-                Ok(())
-            }
-            "brif" => {
-                self.safepoint(&t[2..4]);
-                let c = self.reg(t[1])?;
-                let c = self.ins(&format!("icmp ne i64 {c}, 0"));
-                let (yes, no) = (self.block(t[2]), self.block(t[3]));
-                let odds = match (self.cold.contains(t[2]), self.cold.contains(t[3])) {
-                    (true, false) => ", !prof !0",
-                    (false, true) => ", !prof !9",
-                    _ => "",
-                };
-                self.stmt(&format!("br i1 {c}, label %{yes}, label %{no}{odds}"));
-                self.terminated = true;
-                Ok(())
-            }
-            "jmp" if self.counted.contains_key(t[1]) && (self.copy.is_some() || self.seen_labels.contains(t[1])) => {
-                if self.counted[t[1]].calls {
-                    let called = self.ins(&format!("load i1, ptr %\"c.{}\", align 1", t[1]));
-                    self.stmt(&format!("call void @pith.safepoint_if(i1 {called})"));
-                }
-                let i = self.ins(&format!("load i64, ptr %\"x.{}\", align 8", self.counted[t[1]].iv));
-                let c = if self.counted[t[1]].early && self.copy.is_none() {
-                    let past = self.ins(&format!("and i64 {i}, {}", EARLY_PASSES - 1));
-                    self.ins(&format!("icmp ne i64 {past}, 0"))
-                } else {
-                    let n = self.ins(&format!("load i64, ptr %\"n.{}\", align 8", t[1]));
-                    self.ins(&format!("icmp slt i64 {i}, {n}"))
-                };
-                let first = self.copy.as_ref().map_or("L", |c| c.kind);
-                self.stmt(&format!("br i1 {c}, label %\"{first}.{0}\", label %\"O.{0}\", !prof !24", t[1]));
-                self.terminated = true;
-                Ok(())
-            }
+            "ret2" => self.ret_pair(t),
+            "brif" => self.branch(t),
+            "jmp" if self.counted.contains_key(t[1]) && (self.copy.is_some() || self.seen_labels.contains(t[1])) => self.next_pass(t[1]),
             "jmp" => {
                 self.safepoint(&t[1..2]);
                 let to = self.block(t[1]);
@@ -1018,18 +949,7 @@ impl<'a> Func<'a> {
                 self.terminated = true;
                 Ok(())
             }
-            "label" => {
-                let first = self.copy.as_ref().map_or("L", |c| c.kind);
-                if !self.terminated {
-                    self.stmt(&format!("br label %\"{first}.{}\"", t[1]));
-                }
-                let _ = writeln!(self.out, "\"{first}.{}\":", t[1]);
-                if self.copy.is_none() {
-                    self.seen_labels.insert(t[1].to_string());
-                }
-                self.terminated = false;
-                Ok(())
-            }
+            "label" => self.label(t[1]),
             "concat" => {
                 let (a, b) = (self.reg(t[2])?, self.reg(t[3])?);
                 let v = self.ins(&format!("call i64 @pith_concat_cstr(i64 {a}, i64 {b}){KEEPS_HEADERS}"));
@@ -1061,6 +981,135 @@ impl<'a> Func<'a> {
             "call" => self.call(t),
             _ => err(format!("unknown instruction in {}: {line}", self.f.name)),
         }
+    }
+
+    /// Read a variable or a global into a register.
+    fn load_name(&mut self, t: &[&str]) -> Result<(), CompileError> {
+        if !self.vars.contains(t[2]) && !self.program.globals.contains_key(t[2]) {
+            if self.program.structs.contains(t[2]) {
+                return self.set(t[1], "0".into());
+            }
+            return err(format!("unknown load source {} in {}", t[2], self.f.name));
+        }
+        let from = self.place(t[2]);
+        if self.float_vars.contains(t[2]) {
+            let v = self.ins(&format!("load double, ptr {from}, align 8"));
+            return self.set_double(t[1], &v);
+        }
+        let v = if self.vars.contains(t[2]) {
+            self.load(t[2])
+        } else {
+            self.ins(&format!("load i64, ptr {from}, align 8{}", self.tag(t[2])))
+        };
+        if t[2] == "__closure" && self.vouched.contains("%a0") {
+            self.vouched.insert(v.clone());
+        }
+        self.set(t[1], v)?;
+        if let (Some(&prefix), Ok(r)) = (self.literal_vars.get(t[2]), t[1].parse()) {
+            self.literals.insert(r, prefix);
+        }
+        Ok(())
+    }
+
+    /// A closure that never leaves the function.
+    fn stack_closure(&mut self, t: &[&str]) -> Result<(), CompileError> {
+        let slot = self.slot(CLOSURE_SIZE as i64);
+        for (ty, value, off) in [
+            ("i32", (CLOSURE_MAGIC as i32).to_string(), CLOSURE_MAGIC_OFFSET),
+            ("ptr", sym(t[2]), CLOSURE_FUNC_PTR_OFFSET),
+            ("i64", "1".into(), CLOSURE_REF_COUNT_OFFSET),
+            ("i64", "0".into(), CLOSURE_ENV_TAGS_OFFSET),
+            ("i64", "0".into(), CLOSURE_ENV_TAGS_OFFSET + 8),
+            ("i8", "0".into(), CLOSURE_CYCLE_FLAGS_OFFSET),
+            ("i64", "0".into(), CLOSURE_OVERFLOW_OFFSET),
+        ] {
+            let at = self.ins(&format!("getelementptr inbounds i8, ptr {slot}, i64 {off}"));
+            self.stmt(&format!("store {ty} {value}, ptr {at}, !tbaa !6"));
+        }
+        let v = self.ins(&format!("ptrtoint ptr {slot} to i64"));
+        self.set(t[1], v)
+    }
+
+    /// A tuple that never leaves the function.
+    fn stack_tuple(&mut self, t: &[&str]) -> Result<(), CompileError> {
+        let bytes = t[2].parse::<i64>().unwrap_or(0) * 8;
+        let slot = self.slot(STRUCT_HEADER as i64 + bytes);
+        for (ty, value, off, tag) in [
+            ("i32", STRUCT_MAGIC as i64, 0, 4),
+            ("i32", 1, STRUCT_STRONG_OFFSET, 5),
+            ("i32", 1, STRUCT_WEAK_OFFSET, 4),
+            ("i32", 0, STRUCT_DEAD_OFFSET, 4),
+            ("i64", bytes, STRUCT_SIZE_OFFSET, 4),
+            ("i64", 0, STRUCT_DTOR_OFFSET, 4),
+        ] {
+            let at = self.ins(&format!("getelementptr inbounds i8, ptr {slot}, i64 {off}"));
+            self.stmt(&format!("store {ty} {value}, ptr {at}, !tbaa !{tag}"));
+        }
+        let at = self.ins(&format!("getelementptr inbounds i8, ptr {slot}, i64 {STRUCT_HEADER}"));
+        let v = self.ins(&format!("ptrtoint ptr {at} to i64"));
+        self.set(t[1], v)
+    }
+
+    /// Return a flag and a value.
+    fn ret_pair(&mut self, t: &[&str]) -> Result<(), CompileError> {
+        let flag = self.reg(t[1])?;
+        let ty = ret_type(self.f.retkind);
+        let (value, vty) = if ty == "{i64, double}" { (self.double(t[2])?, "double") } else { (self.reg(t[2])?, "i64") };
+        let a = self.ins(&format!("insertvalue {ty} undef, i64 {flag}, 0"));
+        let b = self.ins(&format!("insertvalue {ty} {a}, {vty} {value}, 1"));
+        self.stmt(&format!("ret {ty} {b}"));
+        self.terminated = true;
+        Ok(())
+    }
+
+    /// Go one of two ways.
+    fn branch(&mut self, t: &[&str]) -> Result<(), CompileError> {
+        self.safepoint(&t[2..4]);
+        let c = self.reg(t[1])?;
+        let c = self.ins(&format!("icmp ne i64 {c}, 0"));
+        let (yes, no) = (self.block(t[2]), self.block(t[3]));
+        let odds = match (self.cold.contains(t[2]), self.cold.contains(t[3])) {
+            (true, false) => ", !prof !0",
+            (false, true) => ", !prof !9",
+            _ => "",
+        };
+        self.stmt(&format!("br i1 {c}, label %{yes}, label %{no}{odds}"));
+        self.terminated = true;
+        Ok(())
+    }
+
+    /// The jump back in a counted loop, which goes on with the batch or starts a new one.
+    fn next_pass(&mut self, header: &str) -> Result<(), CompileError> {
+        if self.counted[header].calls {
+            let called = self.ins(&format!("load i1, ptr %\"c.{}\", align 1", header));
+            self.stmt(&format!("call void @pith.safepoint_if(i1 {called})"));
+        }
+        let i = self.ins(&format!("load i64, ptr %\"x.{}\", align 8", self.counted[header].iv));
+        let c = if self.counted[header].early && self.copy.is_none() {
+            let past = self.ins(&format!("and i64 {i}, {}", EARLY_PASSES - 1));
+            self.ins(&format!("icmp ne i64 {past}, 0"))
+        } else {
+            let n = self.ins(&format!("load i64, ptr %\"n.{}\", align 8", header));
+            self.ins(&format!("icmp slt i64 {i}, {n}"))
+        };
+        let first = self.copy.as_ref().map_or("L", |c| c.kind);
+        self.stmt(&format!("br i1 {c}, label %\"{first}.{0}\", label %\"O.{0}\", !prof !24", header));
+        self.terminated = true;
+        Ok(())
+    }
+
+    /// Start a block.
+    fn label(&mut self, label: &str) -> Result<(), CompileError> {
+        let first = self.copy.as_ref().map_or("L", |c| c.kind);
+        if !self.terminated {
+            self.stmt(&format!("br label %\"{first}.{}\"", label));
+        }
+        let _ = writeln!(self.out, "\"{first}.{}\":", label);
+        if self.copy.is_none() {
+            self.seen_labels.insert(label.to_string());
+        }
+        self.terminated = false;
+        Ok(())
     }
 
     fn place(&self, name: &str) -> String {
@@ -1177,7 +1226,7 @@ impl<'a> Func<'a> {
     fn rcall(&mut self, t: &[&str]) -> Result<(), CompileError> {
         let n: usize = t[5].parse().unwrap_or(0);
         let args = self.args(&t[6..6 + n])?;
-        if let Some(data) = self.copy.as_ref().and_then(|c| c.inside.get(&self.line)).cloned() {
+        if let Some(data) = self.covered() {
             let e = self.ins(&format!("getelementptr inbounds i64, ptr {data}, i64 {}", args[1]));
             let v = self.ins(&format!("load i64, ptr {e}, align 8, !tbaa !2"));
             self.set(t[1], "1".into())?;
@@ -1266,58 +1315,20 @@ impl<'a> Func<'a> {
         if self.program.quarantine {
             return Ok(None);
         }
-        if let Some(data) = self.copy.as_ref().and_then(|c| c.inside.get(&self.line)).cloned() {
-            if element_call(name).is_some_and(|(kind, _)| kind != Kind::List) {
-                let e = self.ins(&format!("getelementptr inbounds i8, ptr {data}, i64 {}", args[1]));
-                let v = self.ins(&format!("load i8, ptr {e}, align 1, !tbaa !2"));
-                return Ok(Some(self.ins(&format!("zext i8 {v} to i64"))));
-            }
-            let e = self.ins(&format!("getelementptr inbounds i64, ptr {data}, i64 {}", args[1]));
-            if args.len() == 2 {
-                if t[3] == "float" {
-                    let v = self.ins(&format!("load double, ptr {e}, align 8, !tbaa !2"));
-                    return Ok(Some(self.ins(&format!("bitcast double {v} to i64"))));
-                }
-                return Ok(Some(self.ins(&format!("load i64, ptr {e}, align 8, !tbaa !2"))));
-            }
-            self.stmt(&format!("store i64 {}, ptr {e}, align 8, !tbaa !2", args[2]));
-            return Ok(Some(if name.ends_with("_checked") { "1" } else { "0" }.into()));
+        if let Some(data) = self.covered() {
+            return Ok(Some(self.covered_access(&data, t, name, args)));
         }
-        let literal = |i: usize| t[5 + i].parse::<usize>().ok().and_then(|r| self.literals.get(&r).copied());
-        let one = args.len() == 1;
-        if one && args[0] == "0" && matches!(name, "pith_list_release_handle" | "pith_map_release_handle"
-            | "pith_set_release_handle" | "pith_struct_release" | "pith_closure_release" | "pith_bytes_release"
-            | "pith_cstring_release" | "pith_cstring_retain")
-            || one && matches!(name, "pith_cstring_retain" | "pith_cstring_release") && literal(0).is_some()
-        {
-            return Ok(Some("0".into()));
+        if let Some(v) = self.inline_release(t, name, args) {
+            return Ok(Some(v));
         }
-        // a null handle has nothing to release, and a variable without a value
-        // yet holds null
-        let guard = match name {
-            "pith_list_release_handle" | "pith_map_release_handle" | "pith_set_release_handle" | "pith_bytes_release" => Some("release"),
-            "pith_closure_release" => Some("release_const"),
-            _ => None,
-        };
-        if let (Some(guard), true, Some(decl)) = (guard, one, runtime_decl(name)) {
-            self.stmt(&format!("call void @pith.{guard}(i64 {}, ptr @{})", args[0], decl.symbol));
-            return Ok(Some("0".into()));
-        }
-        if one && name == "pith_struct_alloc" {
+        if name == "pith_struct_alloc" && args.len() == 1 {
             if let Some(&fields) = self.filled.get(&self.line).filter(|n| n.to_string() == args[0]) {
                 return Ok(Some(self.new_struct(fields)));
             }
         }
-        if one && name == "pith_cstring_release" {
-            self.stmt(&format!("call void @pith.str_release(i64 {})", args[0]));
-            return Ok(Some("0".into()));
-        }
         if name == "pith_cstring_eq" && args.len() == 2 {
-            let hit = literal(1).map(|p| (0, 1, p)).or_else(|| literal(0).map(|p| (1, 0, p)));
-            if let Some((s, l, p)) = hit {
-                return Ok(Some(self.ins(&format!(
-                    "call i64 @pith.str_eq_lit(i64 {}, i64 {}, i8 {}, i8 {})", args[s], args[l], p[0] as i8, p[1] as i8
-                ))));
+            if let Some(v) = self.compare_literal(t, args) {
+                return Ok(Some(v));
             }
         }
         if name == "pith_list_get_value_strict" && args.len() == 2 && t[3] == "float" {
@@ -1388,7 +1399,75 @@ impl<'a> Func<'a> {
             self.stmt(&text);
             return Ok(Some("0".into()));
         }
-        Ok(match (name, args.len()) {
+        Ok(self.inline_conversion(name, args))
+    }
+
+    /// Where the elements start, when the current batch's test covers this access.
+    fn covered(&self) -> Option<String> {
+        self.copy.as_ref()?.inside.get(&self.line).cloned()
+    }
+
+    /// An element access without its check.
+    fn covered_access(&mut self, data: &str, t: &[&str], name: &str, args: &[String]) -> String {
+        if element_call(name).is_some_and(|(kind, _)| kind != Kind::List) {
+            let e = self.ins(&format!("getelementptr inbounds i8, ptr {data}, i64 {}", args[1]));
+            let v = self.ins(&format!("load i8, ptr {e}, align 1, !tbaa !2"));
+            return self.ins(&format!("zext i8 {v} to i64"));
+        }
+        let e = self.ins(&format!("getelementptr inbounds i64, ptr {data}, i64 {}", args[1]));
+        if args.len() == 2 {
+            if t[3] == "float" {
+                let v = self.ins(&format!("load double, ptr {e}, align 8, !tbaa !2"));
+                return self.ins(&format!("bitcast double {v} to i64"));
+            }
+            return self.ins(&format!("load i64, ptr {e}, align 8, !tbaa !2"));
+        }
+        self.stmt(&format!("store i64 {}, ptr {e}, align 8, !tbaa !2", args[2]));
+        if name.ends_with("_checked") { "1" } else { "0" }.into()
+    }
+
+    /// The first two bytes of the literal that an argument of a call holds.
+    fn literal_arg(&self, t: &[&str], i: usize) -> Option<[u8; 2]> {
+        self.literals.get(&t[5 + i].parse().ok()?).copied()
+    }
+
+    /// A release, or a string's retain, when this call is one. A null and a
+    /// literal have nothing to count.
+    fn inline_release(&mut self, t: &[&str], name: &str, args: &[String]) -> Option<String> {
+        let [value] = args else { return None };
+        let is_text = matches!(name, "pith_cstring_retain" | "pith_cstring_release");
+        // a variable without a value yet holds null
+        let guard = match name {
+            "pith_list_release_handle" | "pith_map_release_handle" | "pith_set_release_handle" | "pith_bytes_release" => Some("release"),
+            "pith_closure_release" => Some("release_const"),
+            _ => None,
+        };
+        let is_nothing = value == "0" && (is_text || guard.is_some() || name == "pith_struct_release");
+        if is_nothing || is_text && self.literal_arg(t, 0).is_some() {
+            return Some("0".into());
+        }
+        if let (Some(guard), Some(decl)) = (guard, runtime_decl(name)) {
+            self.stmt(&format!("call void @pith.{guard}(i64 {value}, ptr @{})", decl.symbol));
+        } else if name == "pith_cstring_release" {
+            self.stmt(&format!("call void @pith.str_release(i64 {value})"));
+        } else {
+            return None;
+        }
+        Some("0".into())
+    }
+
+    /// `s == "literal"`, which can look at the first two bytes right away.
+    fn compare_literal(&mut self, t: &[&str], args: &[String]) -> Option<String> {
+        let (s, l, p) = match self.literal_arg(t, 1) {
+            Some(p) => (&args[0], &args[1], p),
+            None => (&args[1], &args[0], self.literal_arg(t, 0)?),
+        };
+        Some(self.ins(&format!("call i64 @pith.str_eq_lit(i64 {s}, i64 {l}, i8 {}, i8 {})", p[0] as i8, p[1] as i8)))
+    }
+
+    /// A conversion between numbers, an access to raw memory, or a list store.
+    fn inline_conversion(&mut self, name: &str, args: &[String]) -> Option<String> {
+        match (name, args.len()) {
             ("Int64" | "pith_wrapping_uint64", 1) => Some(args[0].clone()),
             ("pith_wrapping_int8" | "pith_wrapping_int16" | "pith_wrapping_int32" | "pith_wrapping_uint8"
                 | "pith_wrapping_uint16" | "pith_wrapping_uint32", 1) => {
@@ -1423,30 +1502,33 @@ impl<'a> Func<'a> {
                 self.stmt(&format!("store i64 {}, ptr {p}, align 1, !tbaa !2", args[2]));
                 Some("0".into())
             }
-            (_, 3) if LIST_STORES.contains(&name) => {
-                let checked = name.ends_with("_checked");
-                let n = self.next;
-                self.next += 1;
-                let b = self.ins(&format!("call ptr @pith.list_base(i64 {})", args[0]));
-                let d = self.ins(&format!("call ptr @pith.list_data(ptr {b})"));
-                let ok = self.ins(&format!("call i1 @pith.list_settable(ptr {b}, i64 {})", args[1]));
-                let _ = write!(self.out, "  br i1 {ok}, label %sf{n}, label %ss{n}, !prof !9\nsf{n}:\n");
-                let e = self.ins(&format!("getelementptr inbounds i64, ptr {d}, i64 {}", args[1]));
-                let _ = write!(self.out, "  store i64 {}, ptr {e}, align 8, !tbaa !2\n  br label %sd{n}\nss{n}:\n", args[2]);
-                let keeps = self.program.keeps(name);
-                let args = words(args);
-                if checked {
-                    let stored = self.ins(&format!("call preserve_allcc i64 @cold.{name}({args}) cold{keeps}"));
-                    let _ = write!(self.out, "  br label %sd{n}\nsd{n}:\n");
-                    Some(self.ins(&format!("phi i64 [1, %sf{n}], [{stored}, %ss{n}]")))
-                } else {
-                    self.stmt(&format!("call preserve_allcc void @cold.{name}({args}) cold{keeps}"));
-                    let _ = write!(self.out, "  br label %sd{n}\nsd{n}:\n");
-                    Some("0".into())
-                }
-            }
+            (_, 3) if LIST_STORES.contains(&name) => Some(self.store_element(name, args)),
             _ => None,
-        })
+        }
+    }
+
+    /// `xs[i] = v`.
+    fn store_element(&mut self, name: &str, args: &[String]) -> String {
+        let checked = name.ends_with("_checked");
+        let n = self.next;
+        self.next += 1;
+        let b = self.ins(&format!("call ptr @pith.list_base(i64 {})", args[0]));
+        let d = self.ins(&format!("call ptr @pith.list_data(ptr {b})"));
+        let ok = self.ins(&format!("call i1 @pith.list_settable(ptr {b}, i64 {})", args[1]));
+        let _ = write!(self.out, "  br i1 {ok}, label %sf{n}, label %ss{n}, !prof !9\nsf{n}:\n");
+        let e = self.ins(&format!("getelementptr inbounds i64, ptr {d}, i64 {}", args[1]));
+        let _ = write!(self.out, "  store i64 {}, ptr {e}, align 8, !tbaa !2\n  br label %sd{n}\nss{n}:\n", args[2]);
+        let keeps = self.program.keeps(name);
+        let args = words(args);
+        if checked {
+            let stored = self.ins(&format!("call preserve_allcc i64 @cold.{name}({args}) cold{keeps}"));
+            let _ = write!(self.out, "  br label %sd{n}\nsd{n}:\n");
+            self.ins(&format!("phi i64 [1, %sf{n}], [{stored}, %ss{n}]"))
+        } else {
+            self.stmt(&format!("call preserve_allcc void @cold.{name}({args}) cold{keeps}"));
+            let _ = write!(self.out, "  br label %sd{n}\nsd{n}:\n");
+            "0".into()
+        }
     }
 }
 

@@ -89,8 +89,12 @@ test "a port has to fit":
 Check the message as well as `is_err`. Otherwise the test also passes when the call fails
 for some other reason.
 
-**Note:** if a call you marked with `!` fails, the test fails too, but the error isn't
-printed. Print `.err` yourself when you need to see it.
+If a call you marked with `!` fails, the test fails too and prints the error:
+
+```
+error: port 70000 is out of range
+  a port has to fit ... FAILED
+```
 
 ## Share a check
 

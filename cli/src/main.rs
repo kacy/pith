@@ -14,8 +14,8 @@
 mod args;
 mod commands;
 mod driver;
-mod llvm_driver;
 mod pipeline;
+mod pith_program;
 mod temp_run;
 mod toolchain;
 

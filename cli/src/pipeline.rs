@@ -1,7 +1,7 @@
 //! Source → text IR → contract validation → Cranelift object → linked binary.
 
 use crate::driver::{bootstrap_ir_driver_from_seed, find_ir_driver, ir_runtime_abi, IR_ABI_PREFIX};
-use crate::llvm_driver::find_llvm_driver;
+use crate::pith_program::LLVM_DRIVER;
 use crate::temp_run::{describe_exit, TempBuildDir};
 use crate::toolchain::{apply_compiler_env, combined_output, safe_arg_path};
 use pith_backend_shared::runtime_table::RUNTIME_ABI;
@@ -178,7 +178,7 @@ fn llvm_object(ir_text: &str, in_pith: bool) -> Result<(Vec<u8>, usize), String>
         return Err("Error compiling: the IR has no functions".into());
     }
     pith_backend_llvm::check_tools().map_err(|e| e.to_string())?;
-    let driver = in_pith.then(find_llvm_driver).transpose()?;
+    let driver = in_pith.then(|| LLVM_DRIVER.find()).transpose()?;
     let keep = env::var("PITH_LLVM_KEEP").is_ok();
     let private = TempBuildDir::create(&env::temp_dir(), keep).map_err(|e| e.to_string())?;
     let dir = private.path();

@@ -129,7 +129,10 @@ fn run(command: &[String], inputs: &[&Path], output: &Path) -> Result<(), Compil
 /// `PITH_LLVM_DRIVER` names a build of the backend's Pith version to do it with,
 /// and `PITH_LLVM_COMPARE` does it both ways and wants the same object.
 pub fn build(ir_text: &str, dir: &Path) -> Result<usize, CompileError> {
-    let Ok(driver) = env::var("PITH_LLVM_DRIVER") else { return build_here(ir_text, dir) };
+    let driver = setting("PITH_LLVM_DRIVER", "");
+    if driver.is_empty() {
+        return build_here(ir_text, dir);
+    }
     io(handoff(shards())?.write(ir_text, dir), "write")?;
     io(fs::write(dir.join("tools.txt"), Tools::from_env()?.text()), "write")?;
     let done = io(Command::new(&driver).arg("build").arg(dir).output(), &driver)?;

@@ -112,14 +112,6 @@ fn ir_try_emit_bits_intrinsic(callee: ResolvedCallee, arg_regs: List[Int]) -> In
                 return arg_regs[0]
     return -1
 
-fn ir_unwrap_grouped(idx: Int) -> Int:
-    mut cur := idx
-    mut n := get_node(cur)
-    while n.kind == "grouped" and n.children.len() > 0:
-        cur = n.children[0]
-        n = get_node(cur)
-    return cur
-
 fn ir_is_std_byte_buffer_impl_name(impl_name: String, mname: String) -> Bool:
     if impl_name == "std_bytes_ByteBuffer_" + mname:
         return true
@@ -203,7 +195,7 @@ struct IrFusedMapKey:
 # recognize a temporary slice/substring/buffer key expression that can be passed
 # directly into a zero-copy map lookup/contains/remove runtime entry point.
 fn ir_match_fused_map_key(key_idx: Int, is_bytes_map: Bool) -> IrFusedMapKey:
-    cur := ir_unwrap_grouped(key_idx)
+    cur := key_idx
     kn := get_node(cur)
     if is_bytes_map:
         if kn.kind == "method_call":
@@ -396,7 +388,7 @@ fn ir_try_emit_tcp_write_all_buf(idx: Int, node: Node, call_name: String, import
     if ir_is_declared_callable("pith_tcp_write_all_buf"):
         return -1
     fd_idx := ir_call_arg_expr_index(node.children[1])
-    arg1_idx := ir_unwrap_grouped(ir_call_arg_expr_index(node.children[2]))
+    arg1_idx := ir_call_arg_expr_index(node.children[2])
     if fd_idx < 0 or arg1_idx < 0:
         return -1
     an := get_node(arg1_idx)

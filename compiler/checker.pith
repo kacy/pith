@@ -4906,10 +4906,6 @@ fn check_expression_implementation(node_idx: Int, scope_id: Int) -> Int:
         return check_identifier(node_idx, "self", scope_id)
     if node.kind == "unary":
         return check_unary_expression(node, scope_id)
-    if node.kind == "grouped":
-        if node.children.len() > 0:
-            return c_check_expr(node.children[0], scope_id)
-        return TID_ERR
     if node.kind == "string_interp":
         # check all interpolated expressions; a format-spec part wraps
         # its expression one level down
@@ -5800,8 +5796,6 @@ fn resolve_explicit_type_arg(type_arg_idx: Int) -> Int:
         if is_error_type(inner):
             return TID_ERR
         return add_type_info(ti_result(inner, TID_STRING))
-    if type_arg.kind == "grouped" and type_arg.children.len() == 1:
-        return resolve_explicit_type_arg(type_arg.children[0])
     # an associated type of a type parameter, `engine[A.Msg]()`, parses as a
     # field access on the parameter's name. the dotted spelling is what
     # resolve_named_type already takes for `T.Item`: under the substitution a
@@ -9591,8 +9585,6 @@ fn eval_const_int_text(idx: Int, depth: Int) -> (Bool, String):
     node := get_node(idx)
     if node.kind == "int_lit" or node.kind == "pat_int":
         return (true, node.value)
-    if node.kind == "grouped" and node.children.len() == 1:
-        return eval_const_int_text(node.children[0], depth + 1)
     if node.kind == "unary" and node.value == "negate" and node.children.len() == 1:
         inner := eval_const_int_text(node.children[0], depth + 1)
         if not inner.0:
@@ -10104,7 +10096,7 @@ fn note_literal_target(value_idx: Int, target_tid: Int):
     if kind == "call" or kind == "method_call" or kind == "field_access":
         literal_targets.insert(value_idx, target_tid)
         return
-    if kind == "if_expr" or kind == "if_let_expr" or kind == "match_expr" or kind == "body" or kind == "grouped":
+    if kind == "if_expr" or kind == "if_let_expr" or kind == "match_expr" or kind == "body":
         for source in value_sources(value_idx):
             note_literal_target(source, target_tid)
         return
@@ -10163,7 +10155,7 @@ fn collect_value_sources(value_idx: Int, sources: List[Int]):
                 collect_value_sources(child, sources)
     # an arm and an elif end in their value, and an inline arm wraps it in a
     # body
-    elif node.children.len() > 0 and (node.kind == "arm" or node.kind == "elif_branch" or node.kind == "elif_let_branch" or node.kind == "body" or node.kind == "grouped"):
+    elif node.children.len() > 0 and (node.kind == "arm" or node.kind == "elif_branch" or node.kind == "elif_let_branch" or node.kind == "body"):
         collect_value_sources(node.children[node.children.len() - 1], sources)
     else:
         sources.push(value_idx)

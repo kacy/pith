@@ -1040,10 +1040,10 @@ fn parse_grouped_or_tuple() -> Int:
         expect("rparen")
         return add_node_from_mark("tuple", "", elements, mark)
 
-    # grouped: (expr)
+    # the tree already says what goes with what, so `(expr)` is `expr`. a node for
+    # the parentheses would be one more thing for every later rule to look through.
     expect("rparen")
-    mut children: List[Int] := [first]
-    return add_node_from_mark("grouped", "", children, mark)
+    return first
 
 fn parse_list_literal() -> Int:
     mark := current_token_position
@@ -1933,12 +1933,7 @@ fn parse_expr_stmt_or_assignment() -> Int:
     if op.len() > 0:
         advance_token()
         val := parse_expression()
-        # parentheses around the target change nothing, and every pass that
-        # looks for assignments expects the target itself
-        mut target := expr
-        while node_kind(target) == "grouped":
-            target = node_child(target, 0)
-        return add_node_with_position("assignment", op, [target, val])
+        return add_node_with_position("assignment", op, [expr, val])
 
     return expr
 

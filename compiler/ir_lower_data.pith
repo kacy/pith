@@ -275,11 +275,7 @@ fn ir_string_interp_part_reg(child: Int, hooks: IrEmitHooks) -> Int:
     return ir_string_interp_expr_part(child, hooks)
 
 fn ir_collect_string_parts(idx: Int, part_nodes: List[Int], part_is_interp: List[Bool]):
-    mut cur := idx
-    mut node := get_node(cur)
-    while node.kind == "grouped" and node.children.len() > 0:
-        cur = node.children[0]
-        node = get_node(cur)
+    node := get_node(idx)
     if node.kind == "binary" and node.value == "add" and node.children.len() >= 2:
         lt := ir_infer_type(node.children[0])
         rt := ir_infer_type(node.children[1])
@@ -292,7 +288,7 @@ fn ir_collect_string_parts(idx: Int, part_nodes: List[Int], part_is_interp: List
             part_nodes.push(child)
             part_is_interp.push(true)
         return
-    part_nodes.push(cur)
+    part_nodes.push(idx)
     part_is_interp.push(false)
 
 fn ir_string_part_is_static_lit(idx: Int, is_interp: Bool) -> Bool:
@@ -303,16 +299,12 @@ fn ir_string_part_is_static_lit(idx: Int, is_interp: Bool) -> Bool:
 
 ## return the inner signed-Int expression if `idx` formats a signed Int directly, or -1.
 pub fn ir_string_part_inline_int_expr(idx: Int, is_interp: Bool) -> Int:
-    mut cur := idx
-    mut cn := get_node(cur)
-    while cn.kind == "grouped" and cn.children.len() > 0:
-        cur = cn.children[0]
-        cn = get_node(cur)
+    cn := get_node(idx)
     if is_interp:
         if cn.kind == "lit" or cn.kind == "interp_spec":
             return -1
-        if ir_infer_type(cur) == "int" and not ir_is_unsigned_word(c_get_expr_type(cur)):
-            return cur
+        if ir_infer_type(idx) == "int" and not ir_is_unsigned_word(c_get_expr_type(idx)):
+            return idx
         return -1
     if cn.kind == "method_call" and cn.children.len() == 1 and ir_plain_method_name(cn.value) == "to_string":
         recv := cn.children[0]

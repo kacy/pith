@@ -239,8 +239,6 @@ fn ir_expr_is_pure_non_trapping(idx: Int) -> Bool:
         return true
     if k == "ident":
         return ir_rc_local_kind(n.value).len() == 0 and not ir_name_is_weak_read(n.value)
-    if k == "grouped" and n.children.len() == 1:
-        return ir_expr_is_pure_non_trapping(n.children[0])
     if k == "unary" and n.value == "not" and n.children.len() == 1:
         return ir_expr_is_pure_non_trapping(n.children[0])
     if k == "binary" and n.children.len() == 2:
@@ -1612,13 +1610,6 @@ fn ir_emit_catch_block(node: Node) -> Int:
     ir_emit("load {r} {temp_name}")
     return r
 
-fn ir_emit_grouped_expr(idx: Int, node: Node) -> Int:
-    if node.children.len() > 0:
-        if idx == ir_opt_pair_consumed_idx:
-            ir_opt_pair_consumed_idx = node.children[0]
-        return ir_expr(node.children[0])
-    return ir_zero_reg()
-
 fn ir_match_pattern_ok_for_opt_pair(pat_idx: Int, subj_tid: Int) -> Bool:
     pat := get_node(pat_idx)
     if pat.kind == "pat_none" or pat.kind == "pat_wildcard":
@@ -1767,9 +1758,6 @@ fn ir_expr_complex(idx: Int, node: Node) -> Int:
 
     if kind == "fail":
         return ir_emit_fail_expr(node)
-
-    if kind == "grouped":
-        return ir_emit_grouped_expr(idx, node)
 
     if kind == "index":
         return ir_emit_index_expr(idx, node)
@@ -2570,9 +2558,6 @@ fn ir_emit_compound_assignment(node: Node):
 # `while`, and `if`-expr without materializing intermediate 0/1 temp slots.
 fn ir_emit_cond_branch(cond_idx: Int, true_label: String, false_label: String):
     node := get_node(cond_idx)
-    if node.kind == "grouped" and node.children.len() >= 1:
-        ir_emit_cond_branch(node.children[0], true_label, false_label)
-        return
     if node.kind == "unary" and node.value == "not" and node.children.len() >= 1:
         ir_emit_cond_branch(node.children[0], false_label, true_label)
         return

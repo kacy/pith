@@ -185,8 +185,6 @@ pub fn ir_expr_is_borrowed(idx: Int) -> Bool:
         return true
     if node.kind == "binary" or node.kind == "interp" or node.kind == "string_interp":
         return false
-    if node.kind == "grouped" and node.children.len() > 0:
-        return ir_expr_is_borrowed(node.children[0])
     # a try (!) unwraps its inner result: ownership classification follows
     # the wrapped expression (a transferred call result stays owned)
     if (node.kind == "try" or node.kind == "try_expr") and node.children.len() > 0:
@@ -1216,8 +1214,6 @@ fn ir_match_pin_kind(match_idx: Int) -> String:
 ## `match (mode, load(i)):`. a bound local's count belongs to the local's cleanup.
 pub fn ir_match_subject_is_owned(idx: Int) -> Bool:
     node := get_node(idx)
-    if node.kind == "grouped" and node.children.len() > 0:
-        return ir_match_subject_is_owned(node.children[0])
     if ir_expr_is_borrowed(idx):
         return false
     if node.kind == "tuple" or node.kind == "list" or node.kind == "map" or node.kind == "set" or node.kind == "struct_init":
@@ -1488,7 +1484,7 @@ fn ir_borrow_range_is_safe(idx: Int, src: String, loops_ok: Bool) -> Bool:
             d_idx := ir_struct_field_default_node(sinfo.name, fname)
             if d_idx >= 0 and not ir_borrow_range_is_safe(d_idx, src, loops_ok):
                 return false
-    elif not ["binary", "unary", "grouped", "index", "field_access", "arg", "field_init", "if_stmt", "then", "elif", "else", "block", "return", "if_expr", "elif_branch"].contains(kind):
+    elif not ["binary", "unary", "index", "field_access", "arg", "field_init", "if_stmt", "then", "elif", "else", "block", "return", "if_expr", "elif_branch"].contains(kind):
         if not loops_ok or not ["while", "while_stmt", "break", "continue"].contains(kind):
             return false
     for child in node.children:
@@ -1896,7 +1892,7 @@ pub fn ir_arg_pin_kind(expr_idx: Int) -> String:
     # `s.to_string()` on a String is the receiver itself (see
     # ir_expr_is_borrowed), so it needs a pin exactly when the receiver does.
     # `f(o.name.to_string(), rename(o))` freed the name under the argument.
-    while ir_is_string_to_string(read_idx) or (node_kind(read_idx) == "grouped" and get_node(read_idx).children.len() > 0):
+    while ir_is_string_to_string(read_idx):
         read_idx = get_node(read_idx).children[0]
     read_kind := node_kind(read_idx)
     # any other borrowed method result is a builtin's view into storage this
@@ -2101,10 +2097,6 @@ pub fn ir_attach_result_box_dtor(box_r: Int, val_idx: Int):
 # leaking one per read.
 pub fn ir_node_is_weak_field_read(idx: Int) -> Bool:
     node := get_node(idx)
-    # parentheses change nothing about the read: `(h.w).value()` mints the
-    # same shell, and its consumer must free it the same way
-    if node.kind == "grouped" and node.children.len() > 0:
-        return ir_node_is_weak_field_read(node.children[0])
     # a weak LOCAL read, or a read of a weak binding captured into the
     # emitting lambda, mints the same throwaway shell as a weak field read
     # (see ir_emit_ident_load); a loop variable shadowing the name reads its
@@ -2318,15 +2310,7 @@ fn ir_release_fresh_optional_arg(expr_idx: Int, reg: Int):
 # goes through the tuple's destructor, which drops its members. without it,
 # each such call stranded the tuple.
 fn ir_expr_is_fresh_tuple(expr_idx: Int) -> Bool:
-    if expr_idx < 0:
-        return false
-    en := get_node(expr_idx)
-    if en.kind != "call" and en.kind != "method_call" and en.kind != "await":
-        return false
-    if ir_value_extraction_is_uncounted(expr_idx):
-        return false
-    tid := c_get_expr_type(expr_idx)
-    return tid >= 0 and get_type_info(tid).kind == "tuple"
+    return expr_idx >= 0 and ir_read_hands_over_a(expr_idx, "tuple")
 
 # a fresh result box written straight into a call argument (`take(r())`
 # against `fn take(x: Int!)`) dies with the call it fed on the same terms as
@@ -2412,8 +2396,6 @@ fn ir_expr_is_fresh_result_box(expr_idx: Int) -> Bool:
     if expr_idx < 0:
         return false
     en := get_node(expr_idx)
-    if en.kind == "grouped" and en.children.len() > 0:
-        return ir_expr_is_fresh_result_box(en.children[0])
     if en.kind != "call" and en.kind != "method_call" and en.kind != "await":
         if en.kind != "field_access" and en.kind != "index" and en.kind != "try" and en.kind != "try_expr" and en.kind != "unwrap" and en.kind != "catch_expr" and en.kind != "catch_block" and not ir_is_branching_expr_kind(en.kind):
             return false
@@ -2668,21 +2650,22 @@ pub fn ir_expr_is_fresh_optional_shell(expr_idx: Int) -> Bool:
     # count the upgrade took (ir_emit_weak_read)
     if ir_node_is_weak_field_read(expr_idx):
         return true
-    # a field of an owned temporary, `show(load().name)`, takes a count of its
-    # own as the temporary goes
-    if ir_is_branching_expr_kind(en.kind) or en.kind == "field_access" or en.kind == "index":
-        if ir_expr_is_borrowed(expr_idx):
-            return false
-        tid := c_get_expr_type(expr_idx)
-        return tid >= 0 and get_type_info(tid).kind == "optional"
-    if en.kind != "call" and en.kind != "method_call" and en.kind != "await":
-        return false
-    if ir_value_extraction_is_uncounted(expr_idx):
-        return false
+    return ir_read_hands_over_a(expr_idx, "optional")
+
+# whether reading `expr_idx`, whose type is of kind `kind`, leaves this frame with
+# a count of the value: a callee or a task hands one over, a branch takes one, and
+# a field or an element of an owned temporary, `show(load().name)`, takes one as the
+# temporary goes.
+fn ir_read_hands_over_a(expr_idx: Int, kind: String) -> Bool:
+    en := get_node(expr_idx)
     tid := c_get_expr_type(expr_idx)
-    if tid < 0:
+    if tid < 0 or get_type_info(tid).kind != kind:
         return false
-    return get_type_info(tid).kind == "optional"
+    if en.kind == "call" or en.kind == "method_call" or en.kind == "await":
+        return not ir_value_extraction_is_uncounted(expr_idx)
+    if ir_is_branching_expr_kind(en.kind) or en.kind == "field_access" or en.kind == "index":
+        return not ir_expr_is_borrowed(expr_idx)
+    return false
 
 # a field read off an owned temporary (`make_pt(i).x`, `p.unwrap_or(Pt(0, "z")).x`)
 # used to strand the temporary: the method-call path releases an owned
@@ -2742,14 +2725,12 @@ fn ir_field_receiver_kind_can_own(kind: String) -> Bool:
 # answer: anything ir_expr_is_borrowed says is owned, of a struct or tuple
 # kind.
 #
-# parens are transparent. a catch, a try (`f()!`) and a field read that is
-# itself off an owned temporary (`outer().inner`) all hand back a value with a
-# count of its own (see ir_expr_is_borrowed), so a field read off one of them
-# has to drop that count the same way.
+# a catch, a try (`f()!`) and a field read that is itself off an owned
+# temporary (`outer().inner`) all hand back a value with a count of its own
+# (see ir_expr_is_borrowed), so a field read off one of them has to drop that
+# count the same way.
 pub fn ir_field_receiver_is_owned_temp(recv_idx: Int) -> Bool:
     recv := get_node(recv_idx)
-    if recv.kind == "grouped" and recv.children.len() > 0:
-        return ir_field_receiver_is_owned_temp(recv.children[0])
     if not ir_field_receiver_kind_can_own(recv.kind):
         return false
     if ir_value_extraction_is_uncounted(recv_idx):
@@ -2829,15 +2810,13 @@ pub fn ir_release_fresh_result_receiver(recv_idx: Int, obj_r: Int, value_r: Int,
 #   "opaque":    anything else (a match or if expression value, ...): kept
 #                on the historical owned-style treatment, which can leak a
 #                shell but predates this classification.
-# parens are transparent. mirrors ir_optional_subject_is_owned, which makes
-# the same call-vs-borrow split for optional subjects. one of the four
-# fresh-temporary predicates; see the block above
+# mirrors ir_optional_subject_is_owned, which makes the same call-vs-borrow
+# split for optional subjects. one of the four fresh-temporary predicates;
+# see the block above
 # ir_expr_is_transferred_call_temp. this is the one with no generic-body
 # guard, because it is purely syntactic and consults no types.
 pub fn ir_extraction_operand_class(idx: Int) -> String:
     node := get_node(idx)
-    if node.kind == "grouped" and node.children.len() > 0:
-        return ir_extraction_operand_class(node.children[0])
     if node.kind == "call" or node.kind == "method_call" or node.kind == "await":
         return "owned"
     if node.kind == "ident":
@@ -3109,15 +3088,10 @@ pub fn ir_let_unwraps_variant(pat_idx: Int, subj_idx: Int) -> Bool:
 # before the body was typed; with each specialization type-checked before it
 # is emitted the answer is the concrete body's, and the twin comparison
 # (tooling/spec_twin_diff.sh) is what showed the refusal leaking one shell per
-# `if let w = f()` in a specialization. parens are transparent, as they are
-# for ir_extraction_operand_class: `(await t).unwrap_or(d)` is the only way to
-# spell an extraction off an await, and reading the paren node as an unknown
-# shape left that shell behind. one of the four fresh-temporary predicates;
+# `if let w = f()` in a specialization. one of the four fresh-temporary predicates;
 # see the block above ir_expr_is_transferred_call_temp.
 pub fn ir_optional_subject_is_owned(idx: Int) -> Bool:
     node := get_node(idx)
-    if node.kind == "grouped" and node.children.len() > 0:
-        return ir_optional_subject_is_owned(node.children[0])
     # tag-only enums (and scalars) are unboxed integers, never heap shells:
     # passing an unboxed enum tag to `pith_struct_release` would dereference it.
     subj_tid := c_get_expr_type(idx)

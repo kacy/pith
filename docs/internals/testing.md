@@ -52,11 +52,10 @@ The built-in assertions are `assert`, `assert_eq` and `assert_ne`:
   assertion failed: "hello" != "world"
   ```
 
-Maps, sets, structs, and boxed payload enums still compare by identity in
-`assert_eq`: `assert_eq` on those checks whether they are the same value, not
-whether their contents match. Compare their fields or elements directly (or use
-`assert(a == b)` for structural enum equality and `sets_equal` in
-`std.collections` for sets) when you need a deep check.
+Maps and sets compare by content too, and enums by variant and fields, but the
+message shows an address for them. Structs compare by identity, also inside a
+list or an enum: `assert_eq` checks whether they are the same value, not whether
+their fields match. Compare the fields when you need that.
 
 A failed assertion ends the process on the spot. Under `pith test` that process
 is the forked child running one test, so the runner records one failure and

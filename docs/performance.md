@@ -65,8 +65,8 @@ on 17 rows and five command-line tools.
 
 Blood is faster on most of the 17 rows. Pith's LLVM build is within 12% of it
 on 7, among them `mandelbrot`, `spectral_norm`, `search_index/parallel`,
-`ast_eval` and `json_encode`. The largest gaps are `binary_trees` (2.7x),
-`map_churn` (1.9x and 2.5x) and `nbody` (1.8x), and the page linked above has
+`ast_eval` and `json_encode`. The largest gaps are `map_churn` (1.9x and 2.5x),
+`binary_trees` (2.1x) and `nbody` (1.8x), and the page linked above has
 their causes.
 
 With the tools, `pawk` is ahead of Blood's `bawk2` on every row, `pjq` is about

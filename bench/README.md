@@ -187,7 +187,7 @@ all 16 workers write.
 | spectral_norm | 290.0 | 184.8 | 124.1 | - | 2.34x | 1.49x | - | - |
 | fannkuch_redux | 167.6 | 156.9 | 141.6 | - | 1.18x | 1.11x | - | - |
 | mandelbrot | 637.3 | 593.9 | 565.2 | - | 1.13x | 1.05x | - | - |
-| binary_trees | 209.6 | 197.3 | 135.0 | - | 1.55x | 1.46x | - | - |
+| binary_trees (d) | 168.7 | 149.8 | 133.9 | - | 1.26x | 1.12x | - | - |
 | levenshtein | 1230.4 | 1131.2 | 1943.8 | - | 0.63x | 0.58x | - | - |
 | closure_calls | 29.6 | 29.1 | 39.0 | 39.4 | 0.76x | 0.75x | 0.75x | 0.74x |
 | substring_search | 21.1 | 21.1 | 522.2 | 855.3 | 0.04x | 0.04x | 0.02x | 0.02x |
@@ -216,6 +216,9 @@ building the input. `hash_kernels.c` computes CRC32 from tables, and
 (c) GCC removes the allocation from `cyclic_graph.c`, so the C++ port with
 `shared_ptr` is the one to compare with.
 
+(d) `binary_trees` was run again at `760abadf`, with the C and Blood programs,
+after Pith stopped allocating enum variants without fields.
+
 ### Against Blood
 
 [Blood](https://blood-lang.org) is a young systems language that compiles
@@ -238,15 +241,16 @@ through LLVM. The rows are sorted from Pith's best to its worst.
 | map_update/string_1k | `string 5000000 1000` | 38.7 | 39.8 | 27.0 | 1.43x | 1.47x |
 | nbody | `5000000` | 189.5 | 200.8 | 112.5 | 1.68x | 1.78x |
 | map_churn/string_struct | `string_struct 60000 16` | 104.4 | 93.4 | 50.2 | 2.08x | 1.86x |
+| binary_trees (d) | `16` | 168.7 | 149.8 | 72.6 | 2.32x | 2.06x |
 | map_churn/int_struct | `int_struct 100000 20` | 156.7 | 142.4 | 57.6 | 2.72x | 2.47x |
-| binary_trees | `16` | 209.6 | 197.3 | 73.3 | 2.86x | 2.69x |
 
 Cranelift's build is faster than Blood on 2 of 17 rows, and LLVM's is within
 12% of Blood on 7 of the 16 that it runs as written. The largest gaps have
 known causes:
 
-- `binary_trees`: a leaf is `Tree.Nil`, a variant without fields, and Pith
-  still allocates an object for it.
+- `binary_trees`: a node in Blood's program is a box with one owner and two
+  optional boxes in it. In Pith it is a counted object: a tag and two pointers
+  after a 32-byte header.
 - `map_churn`: Blood keeps the struct in the map's own table, and Pith keeps a
   pointer to a counted object.
 - `nbody`: the number of bodies is a constant in Blood's type, so LLVM unrolls

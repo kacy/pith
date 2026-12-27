@@ -25,6 +25,13 @@ no-ops for string literals and null, so emitted code never needs to
 know where a string came from: it can retain or release any string
 register safely.
 
+An enum where some variant has fields is a pointer to a counted
+object that starts with the variant's tag. A variant without fields
+has nothing to own, so its value is a constant in the runtime, one for
+each tag (`runtime/src/runtime_core/unit_variant.rs`). It is laid out
+like the objects next to it, and a retain or release leaves it alone.
+An enum where no variant has fields is a plain integer.
+
 Collections (lists, maps, sets) own their elements. A tagged container
 holds exactly one count per heap element. The count is taken on insert
 and dropped the moment that element leaves, whether it was removed,

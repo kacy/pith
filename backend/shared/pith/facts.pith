@@ -1,0 +1,158 @@
+# facts.pith - what the count checker has to know about the runtime and the emitter
+#
+# the rust side owns these facts: what each runtime function does with counts, the
+# names the emitter gives its helpers, and the lists of kinds, instructions and
+# calls. they come from `facts.txt`, which `count_check/handoff.rs` writes.
+
+import std.fs as fs
+
+## what stands for the callee of a call through a register.
+pub CALLI_CALLEE := "<calli>"
+
+## what a runtime function's result is.
+pub enum ResultValue:
+    ## void, or not a counted value
+    Plain
+    ## the caller gets a count it must give up
+    Owned
+    ## valid only while an argument lives and is unchanged
+    Borrowed
+
+## what a runtime function does with counts.
+pub struct Ownership:
+    ## the arguments whose count it takes over
+    pub consumed: List[Int]
+    pub result: ResultValue
+
+## which arguments of a plain store are the container and the value.
+pub struct StoreArguments:
+    pub container: Int
+    pub value: Int
+
+pub struct Facts:
+    ## the runtime functions, by the name the ir calls them
+    pub runtime: Map[String, Ownership]
+    ## stores that count the value only when the container was built with a tag
+    pub stores: Map[String, StoreArguments]
+    pub retains: Set[String]
+    pub releases: Set[String]
+    ## constructors of containers that take no count of what is stored in them
+    pub untagged_constructors: Set[String]
+    ## instructions whose result is never counted
+    pub plain_ops: Set[String]
+    scalar_kinds: Set[String]
+    ## parts of the names of the runtime calls that can drop a stored value
+    evicting: List[String]
+    tuple_cascade: String
+    result_arg_release: String
+    kinded_release: String
+    result_unshare: String
+    pub tuple_stack_cascade: String
+    ## starts the slots that a json decoder keeps raw words in
+    pub json_field: String
+    ## starts the slots of a `for` loop: its variables, its index and what it walks
+    pub loop_variable: String
+    pub loop_index: String
+    pub loop_source: String
+    ## the tag of a closure's weak capture
+    pub weak_tag: String
+
+impl Facts:
+    ## whether a value of this kind has a count.
+    pub fn is_counted(kind: String) -> Bool:
+        return kind != "unknown" and not self.scalar_kinds.contains(kind) and not kind.starts_with("result_reg")
+
+    ## whether this is one of the kinds that never have a count.
+    pub fn is_scalar(kind: String) -> Bool:
+        return self.scalar_kinds.contains(kind)
+
+    ## whether this is a release helper that the emitter writes into a module: a
+    ## tuple's cascade, a fallible argument's release, or the release that looks at
+    ## a side slot's kind code. each gives up its first argument's count.
+    pub fn is_emitted_release(callee: String) -> Bool:
+        return callee.contains(self.tuple_cascade) or callee.contains(self.result_arg_release) or callee.contains(self.kinded_release)
+
+    ## whether this is the helper that hands back a result box the caller owns
+    ## alone.
+    pub fn is_emitted_unshare(callee: String) -> Bool:
+        return callee.contains(self.result_unshare)
+
+    ## whether this helper releases the fields of a tuple on the stack.
+    pub fn is_stack_cascade(callee: String) -> Bool:
+        return callee.contains(self.tuple_stack_cascade)
+
+    ## whether a runtime call's name says that it can drop a stored value.
+    pub fn is_evicting(callee: String) -> Bool:
+        for part in self.evicting:
+            if callee.contains(part):
+                return true
+        return false
+
+## a kind, or "unknown" for one that a generic body left open, such as `T`: it may
+## be counted or not.
+pub fn kind_of_text(kind: String) -> String:
+    if kind.len() > 2 or kind.is_empty():
+        return kind
+    first := ord(kind[0])
+    return if first >= 65 and first <= 90: "unknown" else: kind
+
+fn ownership_of(words: List[String]) -> Ownership!:
+    result := match words[2]:
+        "-" => ResultValue.Plain
+        "own" => ResultValue.Owned
+        "borrow" => ResultValue.Borrowed
+        _ => fail "facts.txt has a result this program does not know: {words[2]}"
+    mut consumed: List[Int] := []
+    for i in 3..words.len():
+        if words[i] == "c":
+            consumed.push(i - 3)
+    return Ownership(consumed: consumed, result: result)
+
+fn set_of(words: List[String]) -> Set[String]:
+    mut set: Set[String] := {}
+    for word in words:
+        set.add(word)
+    return set
+
+## read `facts.txt` in a directory.
+pub fn read_facts(directory: String) -> Facts!:
+    return parse_facts(fs.read("{directory}/facts.txt")!)!
+
+## the same, from its text.
+pub fn parse_facts(text: String) -> Facts!:
+    mut names: Map[String, String] := {}
+    mut lists: Map[String, List[String]] := {}
+    mut runtime: Map[String, Ownership] := {}
+    mut stores: Map[String, StoreArguments] := {}
+    for line in text.split("\n"):
+        words := line.split(" ")
+        match words[0]:
+            "name" =>
+                names[words[1]] = words[2]
+            "list" =>
+                lists[words[1]] = words.slice(2, words.len())
+            "store" =>
+                stores[words[1]] = StoreArguments(container: parse_int(words[2])!, value: parse_int(words[3])!)
+            "runtime" =>
+                runtime[words[1]] = ownership_of(words)!
+            _ => fail "facts.txt has a line this program does not know: {line}"
+    return Facts(
+        runtime: runtime,
+        stores: stores,
+        retains: set_of(lists["retains"]),
+        releases: set_of(lists["releases"]),
+        untagged_constructors: set_of(lists["untagged_constructors"]),
+        plain_ops: set_of(lists["plain_ops"]),
+        scalar_kinds: set_of(lists["scalar_kinds"]),
+        evicting: lists["evicting"],
+        tuple_cascade: names["tuple_cascade"],
+        result_arg_release: names["result_arg_release"],
+        kinded_release: names["kinded_release"],
+        result_unshare: names["result_unshare"],
+        tuple_stack_cascade: names["tuple_stack_cascade"],
+        json_field: names["json_field"],
+        loop_variable: names["loop_variable"],
+        loop_index: names["loop_index"],
+        loop_source: names["loop_source"],
+        weak_tag: names["weak_tag"]
+    )

@@ -1,0 +1,172 @@
+# boundaries.pith - turn a state into a boundary at the end of a block, and back into a
+# state at the start of the next one
+
+from domain import Boundary, COUNTED_READ, EMPTIED, FieldRead, Held, MAYBE_NULL, NULL, OWNED, STACK_SHELL, State, UNKNOWN, Undecided, add_bits, in_order, is_object, new_boundary, new_held, new_state, object_of, renamed_field
+from function_check import FunctionCheck, SlotClass
+from join import join
+
+## one state, on its way to a boundary.
+struct Closing:
+    check: FunctionCheck
+    state: State
+    out: Boundary
+    ## the new name of each object that something still holds. a null keeps its own.
+    names: Map[String, String]
+
+## the state at the end of a block, or at the start of the function, which `place`
+## names for messages. reports the counts that nothing holds any longer.
+pub fn boundary_of(check: FunctionCheck, state: State, place: String) -> Boundary:
+    closing := Closing(check: check, state: state, out: new_boundary(), names: {NULL: NULL})
+    closing.name_objects(place)
+    closing.keep_slots_and_registers()
+    closing.keep_what_is_known(place)
+    return closing.out
+
+fn slots_by_object(state: State) -> Map[String, List[String]]:
+    mut slots: Map[String, List[String]] := {}
+    for slot, held in state.slots:
+        if is_object(held):
+            slots.get_or_insert(held, []).push(slot)
+    return slots
+
+impl Closing:
+    fn name_objects(place: String):
+        slots := slots_by_object(self.state)
+        mut in_registers: Set[String] := {}
+        for _, held in self.state.registers:
+            in_registers.add(held)
+        for object, count in self.state.counts:
+            if let holders = slots.get(object):
+                self.name_held(object, holders.sort(), count)
+            else:
+                if in_registers.contains(object):
+                    self.name_loose(object, count)
+                elif count > 0:
+                    self.check.problems.push("a count is held by nothing at {place} (leak), from `{self.check.origin(object, object)}`")
+                elif count < 0:
+                    self.check.over_releases.push("a count was given up twice before {place}")
+
+    fn name_held(object: String, slots: List[String], count: Int):
+        maybe_null := self.state.is(object, MAYBE_NULL)
+        mut owners: List[String] := []
+        if slots.len() > 1:
+            owners = self.owners_of(slots, count)
+        if owners.is_empty() or owners.len() != count:
+            held := new_held(slots, count, maybe_null)
+            self.out.held[held.object] = held
+            self.names[object] = held.object
+            return
+        # each owner has a count, so each is an object of its own after this, and the
+        # other slots borrow from the first
+        for slot in owners:
+            held := new_held([slot], 1, maybe_null)
+            self.out.held[held.object] = held
+        for slot in slots:
+            if not owners.contains(slot):
+                self.out.aliases[slot] = owners[0]
+        self.names[object] = "@{owners[0]}"
+
+    ## the slots that own the value they share. a temp with no mark is one of them
+    ## when there is a count for it as well.
+    fn owners_of(slots: List[String], count: Int) -> List[String]:
+        owners := slots.filter(fn(slot: String) => self.check.class_of(slot) == SlotClass.Holder)
+        carriers := slots.filter(fn(slot: String) => self.check.class_of(slot) == SlotClass.Carrier)
+        if not owners.is_empty() and count == owners.len() + carriers.len():
+            owners.extend(carriers)
+        return owners
+
+    ## an object that only registers hold keeps its name, but one named by slots gets
+    ## a mark, since the slots may hold another object now.
+    fn name_loose(object: String, count: Int):
+        is_marked := object.starts_with("@") and not object.ends_with("~")
+        name := if is_marked: "{object}~" else: object
+        self.names[object] = name
+        # when an object has the marked name from an earlier block, that one keeps it
+        if not is_marked or not self.out.loose.contains_key(name):
+            self.out.loose[name] = count
+
+    fn keep_slots_and_registers():
+        for register, held in self.state.registers:
+            if let name = self.names.get(held):
+                self.out.registers[register] = name
+        for slot, held in self.state.slots:
+            if held == NULL:
+                self.out.nulls.add(slot)
+            elif held == UNKNOWN:
+                self.out.unknowns.add(slot)
+
+    fn keep_what_is_known(place: String):
+        for object, bits in self.state.objects:
+            if let name = self.names.get(object):
+                self.keep_object_bits(name, bits)
+        for object, read in self.state.field_of:
+            if let name = self.names.get(object):
+                if self.out.loose.contains_key(name):
+                    self.out.reads[name] = FieldRead(field: renamed_field(self.names, read.field), order: read.order)
+        for field, bits in self.state.fields:
+            self.keep_field(field, bits, place)
+        self.out.weak_credits = self.state.weak_credits.copy()
+        for register, object in self.state.unique_tests:
+            if let name = self.names.get(object):
+                self.out.unique_tests[register] = name
+
+    fn keep_object_bits(name: String, bits: Int):
+        mut kept := bits - bit_and(bits, MAYBE_NULL)
+        if not self.out.loose.contains_key(name):
+            kept = kept - bit_and(kept, COUNTED_READ)
+        if kept != 0:
+            add_bits(self.out.objects, name, kept)
+
+    fn keep_field(field: String, bits: Int, place: String):
+        object := object_of(field)
+        is_named := self.names.contains_key(object)
+        kept := if is_named: bits else: bit_and(bits, EMPTIED)
+        if kept != 0:
+            add_bits(self.out.fields, renamed_field(self.names, field), kept)
+        if not is_named and bit_and(bits, OWNED) != 0 and self.state.is(object, STACK_SHELL) and self.state.count(object) == 0:
+            self.check.problems.push("stack shell `{object}` is dropped at {place} with unreleased owned field `{field}` (leak), from `{self.check.origin(object, object)}`")
+
+## the state that a block starts with.
+pub fn state_of(boundary: Boundary) -> State:
+    mut state := new_state()
+    state.registers = boundary.registers.copy()
+    state.objects = boundary.objects.copy()
+    state.fields = boundary.fields.copy()
+    state.field_of = boundary.reads.copy()
+    state.weak_credits = boundary.weak_credits.copy()
+    state.unique_tests = boundary.unique_tests.copy()
+    state.counts = boundary.loose.copy()
+    mut slot_count := 0
+    for object, held in boundary.held:
+        state.counts[object] = held.count
+        if held.maybe_null:
+            state.note(object, MAYBE_NULL)
+        fill_slots(state, held)
+        slot_count = slot_count + held.slots.len()
+    if slot_count != state.slots.len():
+        # two objects can name the same slot after a join that paired their values. the
+        # slot holds the last of them
+        for held in in_order(boundary.held.values()):
+            fill_slots(state, held)
+    for slot, owner in boundary.aliases:
+        if let held = state.slots.get(owner):
+            state.slots[slot] = held
+    for slot in boundary.nulls:
+        state.slots[slot] = NULL
+    for slot in boundary.unknowns:
+        state.slots[slot] = UNKNOWN
+    return state
+
+fn fill_slots(state: State, held: Held):
+    for slot in held.slots:
+        state.slots[slot] = held.object
+
+## join two boundaries at a block, and report the counts that the paths there do not
+## agree on.
+pub fn join_at(check: FunctionCheck, first: Boundary, second: Boundary, label: String) -> Boundary!Undecided:
+    joined := join(first, second)!
+    for mismatch in joined.mismatches:
+        check.problems.push("paths reach {label} holding {mismatch.first} and {mismatch.second} count(s) of `{mismatch.object}`")
+    for object in joined.leaks:
+        check.problems.push("a count only one path holds reaches {label} (leak), from `{check.origin(object, object)}`")
+    return joined.boundary

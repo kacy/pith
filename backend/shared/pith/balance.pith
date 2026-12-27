@@ -1,0 +1,231 @@
+# balance.pith - the balance rule: a function gives up each count it takes exactly
+# once, on every path out of it
+#
+# a borrow, such as a parameter, a field read or an element of a list, holds no
+# count. a retain adds one. a release, a consuming call, a struct field store and a
+# return each take one away. a slot that the cleanup releases, and a global, holds
+# one count of its value or a null. a count that nothing holds at the end of a block
+# is a leak.
+#
+# each block runs on the state of the paths into it, until no path brings anything
+# new.
+
+from blocks import Block, blocks_that_run
+from boundaries import boundary_of, join_at, state_of
+from domain import BORROWED, Boundary, MAYBE_NULL, NULL, OWNED, PLAIN, SHARED_SHELL, State, Tag, UNKNOWN, Undecided, is_same, new_state
+from facts import Facts
+from function_check import FunctionCheck, SlotClass, new_function_check
+from marked_ir import Function, MarkedIr
+from transfer import Transfer, new_transfer
+
+## a function that takes more steps than this has no end in sight.
+MOST_STEPS := 200000
+
+pub struct CountReport:
+    pub balanced: Int
+    pub unbalanced: Int
+    pub undecided: Int
+    pub without_marks: Int
+    ## "function: problem" for each problem of an unbalanced function
+    pub problems: List[String]
+    ## how many functions each reason left undecided
+    pub reasons: Map[String, Int]
+    ## for a function undecided where paths join, what they do not agree on there
+    pub join_details: List[String]
+    ## "function: reason, at `instruction`"
+    pub undecided_functions: List[String]
+
+## a block that has to run, with a state that reaches it.
+struct Arrival:
+    block: Int
+    boundary: Boundary
+
+fn sorted_once(problems: List[String]) -> List[String]:
+    mut once: List[String] := []
+    for problem in problems.sort():
+        if once.is_empty() or once[once.len() - 1] != problem:
+            once.push(problem)
+    return once
+
+## check every function with marks.
+pub fn check_counts(facts: Facts, ir: MarkedIr) -> CountReport:
+    mut report := CountReport(balanced: 0, unbalanced: 0, undecided: 0, without_marks: 0, problems: [], reasons: {}, join_details: [], undecided_functions: [])
+    for function in ir.functions:
+        if function.is_marked:
+            check_function(report, new_function_check(facts, ir, function))
+        else:
+            report.without_marks = report.without_marks + 1
+    return report
+
+fn check_function(report: CountReport, check: FunctionCheck):
+    name := check.function.name
+    reason := reason_not_checked(check)
+    mut problems := check.over_releases
+    if reason == "":
+        problems = sorted_once(check.over_releases)
+        problems.extend(sorted_once(check.problems))
+    # a count given up that the path never held is a problem even when the paths
+    # then disagree: a release too many is what makes them disagree
+    if not problems.is_empty():
+        report.unbalanced = report.unbalanced + 1
+        for problem in problems:
+            report.problems.push("{name}: {problem}")
+    elif reason == "":
+        report.balanced = report.balanced + 1
+    else:
+        report.undecided = report.undecided + 1
+        report.reasons[reason] = report.reasons.get(reason).unwrap_or(0) + 1
+        report.undecided_functions.push("{name}: {reason}, at `{check.current.join(" ")}`")
+        if check.join_detail != "":
+            report.join_details.push("{name}: {check.join_detail}")
+
+## run the function, and say why it can't be checked, or nothing.
+fn reason_not_checked(check: FunctionCheck) -> String:
+    run(check) catch err:
+        return reason_of(err)
+    return ""
+
+fn reason_of(undecided: Undecided) -> String:
+    return match undecided:
+        Undecided.Because(reason) => reason
+
+fn run(check: FunctionCheck) -> Int!Undecided:
+    if not check.function.mixed.is_empty():
+        fail Undecided.Because("a local whose kind changes by path")
+    for name in check.function.kinds.keys():
+        # a json decoder that the emitter made keeps its struct in a slot that it
+        # calls a plain word
+        if name.starts_with(check.facts.json_field):
+            fail Undecided.Because("a JSON decoder's raw word slots")
+    blocks := blocks_that_run(check.function.body)
+    mut seen: Map[Int, Boundary] := {}
+    mut work := [Arrival(block: 0, boundary: boundary_of(check, first_state(check), "entry"))]
+    mut steps := 0
+    while let arrival = work.pop():
+        steps = steps + 1
+        if steps > MOST_STEPS:
+            fail Undecided.Because("no fixed point")
+        block := blocks[arrival.block]
+        mut start := arrival.boundary
+        if let earlier = seen.get(arrival.block):
+            start = join_at(check, earlier, arrival.boundary, block.label) catch err:
+                check.join_detail = "at {block.label}: {reason_of(err)}"
+                fail Undecided.Because("paths join with different counts")
+            if is_same(start, earlier):
+                continue
+        seen[arrival.block] = start
+        run_block(check, block, state_of(start), work)!
+    return 0
+
+## the state at the start of the function: a counted parameter is borrowed, and a
+## global or a thread-local that the function names holds one count or a null.
+fn first_state(check: FunctionCheck) -> State:
+    mut state := new_state()
+    for name in check.function.params:
+        match check.class_of(name):
+            SlotClass.Scalar => continue
+            SlotClass.Carrier =>
+                state.slots[name] = UNKNOWN
+                if is_loaded_and_counted(check, name):
+                    hold(state, name, "param:{name}", 0)
+            _ => hold(state, name, "param:{name}", 0)
+    mut named: Set[String] := {}
+    for words in check.function.body:
+        if let slot = counted_thread_slot(check, words):
+            if not state.slots.contains_key(slot):
+                hold(state, slot, slot, 1)
+        if words.len() > 2 and words[0] == "load":
+            named.add(words[2])
+        if words.len() > 2 and words[0] == "store":
+            named.add(words[1])
+    for name in named:
+        if let kind = check.ir.globals.get(name):
+            if check.facts.is_counted(kind):
+                hold(state, name, "global:{name}", 1)
+    return state
+
+fn hold(state: State, slot: String, object: String, count: Int):
+    state.counts[object] = count
+    state.slots[slot] = object
+    if count > 0:
+        state.note(object, MAYBE_NULL)
+
+fn is_loaded_and_counted(check: FunctionCheck, slot: String) -> Bool:
+    for words in check.function.body:
+        if words[0] == "load" and words.len() > 2 and words[2] == slot and check.counted_registers.contains(words[1]):
+            return true
+    return false
+
+## the thread-local that a call names, when it holds a counted value.
+fn counted_thread_slot(check: FunctionCheck, words: List[String]) -> String?:
+    if words[0] != "call" or words.len() < 6 or not words[2].starts_with("pith_tls_"):
+        return none
+    mut is_counted := false
+    if words[2].ends_with("_tagged"):
+        tag := check.constants.get(words[words.len() - 1]).unwrap_or("0")
+        is_counted = tag != "0"
+    elif words[2].starts_with("pith_tls_get_or_init"):
+        is_counted = check.facts.is_counted(words[3])
+    if is_counted:
+        if let number = check.constants.get(words[5]):
+            return "tls:{number}"
+    return none
+
+## run a block, and add the blocks that can run after it to the work.
+fn run_block(check: FunctionCheck, block: Block, state: State, work: List[Arrival]) -> Int!Undecided:
+    transfer := new_transfer(check, state)
+    for at in block.start..block.end:
+        if transfer.run(check.function.body[at])!:
+            return 0
+    place := "the end of {block.label}"
+    if block.next.len() == 2:
+        test_register := check.function.body[block.end - 1][1]
+        if says_something(state, test_register):
+            for next, side in block.next:
+                branch := if side == 0: state.copy() else: state
+                settle_branch(branch, test_register, side == 0)
+                work.push(Arrival(block: next, boundary: boundary_of(check, branch, place)))
+            return 0
+    boundary := boundary_of(check, state, place)
+    for next in block.next:
+        work.push(Arrival(block: next, boundary: boundary))
+    return 0
+
+fn says_something(state: State, register: String) -> Bool:
+    if state.conditional_takes.contains_key(register) or state.null_tests.contains_key(register) or state.object_in(register) != none:
+        return true
+    return state.tag_tests.contains_key(register) or state.unique_tests.contains_key(register)
+
+## change a state to what a branch on this register says about it.
+fn settle_branch(state: State, register: String, is_set: Bool):
+    if not is_set:
+        # a failed send gives back the count that it took
+        if let object = state.conditional_takes.get(register):
+            state.add_count(object, 1)
+    if let known = state.null_tests.get(register):
+        if known.is_there != is_set:
+            settle_as_null(state, known.object)
+    else:
+        if let object = state.object_in(register):
+            if not is_set:
+                settle_as_null(state, object)
+    if let known = state.tag_tests.get(register):
+        empty := match known.tag:
+            Tag.IsOk => if is_set: "2" else: "1"
+            Tag.IsError => if is_set: "1" else: "2"
+            Tag.IsSome => if is_set: "" else: "1"
+            Tag.IsNone => if is_set: "1" else: ""
+        state.forget_field("{known.object}:{empty}", OWNED + BORROWED)
+    if not is_set:
+        if let object = state.unique_tests.get(register):
+            state.note(object, SHARED_SHELL)
+
+fn settle_as_null(state: State, object: String):
+    state.counts[object] = 0
+    for held in [state.registers, state.slots]:
+        mut names: List[String] := []
+        for name, value in held:
+            if value == object:
+                names.push(name)
+        for name in names:
+            held[name] = NULL

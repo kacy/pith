@@ -17,6 +17,7 @@ other.
 |---|---|---|
 | Use it with | `PITH_BACKEND=llvm` | `PITH_BACKEND=llvm` and `PITH_LLVM_DRIVER=<path>` |
 | Lowering | `lib.rs` | `lower.pith`, `loops.pith`, `sizes.pith`, `inline_calls.pith` |
+| Closure passes | `backend/shared/src/closure_opt` | `closures.pith`, `copies.pith`, `flow.pith` |
 | Modules | `lib.rs` | `modules.pith`, `program.pith` |
 | Stack trace tables | `traces.rs` | `traces.pith` |
 | Running the LLVM tools | `tools.rs` | `tools.pith` |
@@ -33,10 +34,10 @@ The two versions must write the same modules, byte for byte. When you change one
 the other, and then run `make llvm-versions-check`. It compares them on every program in
 the repository without running LLVM, which takes about 20 seconds.
 
-Some of the input exists only in Rust: the layout of the runtime's objects, the list of
-runtime functions, and the closure passes in `backend/shared`. `handoff.rs` writes these
-to files that the Pith version reads. It also writes `prelude.ll` with its constants
-filled in, and `tools.rs` writes the list of LLVM commands.
+Some of the input exists only in Rust: the layout of the runtime's objects and the list of
+runtime functions. `handoff.rs` writes these to files that the Pith version reads. It also
+writes `prelude.ll` with its constants filled in, and `tools.rs` writes the list of LLVM
+commands.
 
 ## Settings
 

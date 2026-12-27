@@ -12,7 +12,7 @@ fn main() -> Result<(), Box<dyn error::Error>> {
     let shards = args.get(3).map_or(Ok(0), |n| n.parse())?;
     let rust = dir.join("rust");
     fs::create_dir_all(&rust)?;
-    pith_backend_llvm::handoff(&ir, shards)?.write(&ir, dir)?;
+    pith_backend_llvm::handoff(shards)?.write(&ir, dir)?;
     let mut plan = String::new();
     for (i, shard) in pith_backend_llvm::emit(&ir, shards)?.shards.iter().enumerate() {
         fs::write(rust.join(format!("{i}.ll")), &shard.text)?;

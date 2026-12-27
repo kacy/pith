@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 #
-# install valgrind on a ci runner, for the memcheck steps.
+# install ubuntu packages on a ci runner.
+#
+# usage: ci_install.sh package...
 #
 # the runner image lists third-party repositories (microsoft, azure-cli and
 # others) beside the ubuntu archive, and a plain `apt-get update` fetches all
@@ -12,8 +14,8 @@
 # so a stall names the url it hung on.
 #
 # a failure here must fail the step: `make memcheck` skips itself when
-# valgrind is missing, so a swallowed install failure would turn the step into
-# a guard that passes without running.
+# valgrind is missing, for one, so a swallowed install failure would turn the
+# step into a guard that passes without running.
 #
 # APT_ETC overrides /etc/apt, for testing the source selection off a runner.
 set -uo pipefail
@@ -36,20 +38,20 @@ else
   echo "no ubuntu source file under $etc/sources.list.d; updating every source"
 fi
 
-install_valgrind() {
+install_packages() {
   timeout 90 sudo apt-get "${opts[@]}" update \
-    && timeout 120 sudo apt-get "${opts[@]}" install -y --no-install-recommends valgrind
+    && timeout 240 sudo apt-get "${opts[@]}" install -y --no-install-recommends "$@"
 }
 
 for attempt in 1 2 3; do
-  if install_valgrind; then
+  if install_packages "$@"; then
     exit 0
   fi
-  echo "valgrind install attempt $attempt stalled or failed"
+  echo "install attempt $attempt stalled or failed"
   if [ "$attempt" = 1 ]; then
     sed -i -E 's#https?://[a-z0-9.-]*archive\.ubuntu\.com/ubuntu#http://archive.ubuntu.com/ubuntu#g' "$parts"/* 2> /dev/null
   fi
   sleep 10
 done
-echo "could not install valgrind after 3 attempts" >&2
+echo "could not install $* after 3 attempts" >&2
 exit 1

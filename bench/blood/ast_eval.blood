@@ -1,0 +1,144 @@
+/// Counterpart of Pith's bench/ast_eval: builds a deep recursive enum tree,
+/// folds constants, counts the nodes and evaluates the result.
+namespace ast_eval
+
+const MOD: i64 = 1000000007
+
+enum Expr {
+    Lit(i64)
+    Var(i64)
+    Neg(Expr)
+    Add(Expr, Expr)
+    Sub(Expr, Expr)
+    Mul(Expr, Expr)
+    Cond(Expr, Expr, Expr)
+}
+
+fn build_expr(depth: i64, seed: i64) -> Expr {
+    if depth <= 0 {
+        if seed % 3 == 0 { return .Var(seed % 4) }
+        if seed % 5 == 0 { return .Lit(0) }
+        if seed % 7 == 0 { return .Lit(1) }
+        return .Lit(seed % 23 - 11)
+    }
+    let s1 = (seed * 1103515245 + 12345) % 2147483647
+    let s2 = (s1 * 1103515245 + 12345) % 2147483647
+    let kind = seed % 10
+    if kind == 0 { return .Neg(build_expr(depth - 1, s1)) }
+    if kind <= 3 { return .Add(build_expr(depth - 1, s1), build_expr(depth - 1, s2)) }
+    if kind <= 5 { return .Sub(build_expr(depth - 1, s1), build_expr(depth - 1, s2)) }
+    if kind <= 8 { return .Mul(build_expr(depth - 1, s1), build_expr(depth - 1, s2)) }
+    let s3 = (s2 * 1103515245 + 12345) % 2147483647
+    let cond_depth = if depth < 2 { 0 } else { depth - 2 }
+    .Cond(build_expr(cond_depth, s1), build_expr(depth - 1, s2), build_expr(depth - 1, s3))
+}
+
+@inline
+fn lit(e: Expr) -> Option<i64> { if e is .Lit(v) { .Some(v) } else { .None } }
+
+fn simplify(e: Expr) -> Expr {
+    match e {
+        .Lit(v) => .Lit(v),
+        .Var(idx) => .Var(idx),
+        .Neg(inner) => match simplify(inner) {
+            .Lit(v) => .Lit(-v),
+            .Neg(x) => x,
+            s => .Neg(s),
+        },
+        .Add(l, r) => {
+            let sl = simplify(l)
+            let sr = simplify(r)
+            match (lit(sl), lit(sr)) {
+                (.Some(a), .Some(b)) => .Lit((a + b) % MOD),
+                (.Some(0), _) => sr,
+                (_, .Some(0)) => sl,
+                _ => .Add(sl, sr),
+            }
+        },
+        .Sub(l, r) => {
+            let sl = simplify(l)
+            let sr = simplify(r)
+            match (lit(sl), lit(sr)) {
+                (.Some(a), .Some(b)) => .Lit((a - b) % MOD),
+                (_, .Some(0)) => sl,
+                _ => .Sub(sl, sr),
+            }
+        },
+        .Mul(l, r) => {
+            let sl = simplify(l)
+            let sr = simplify(r)
+            match (lit(sl), lit(sr)) {
+                (.Some(a), .Some(b)) => .Lit((a * b) % MOD),
+                (.Some(0), _) => .Lit(0),
+                (.Some(1), _) => sr,
+                (_, .Some(0)) => .Lit(0),
+                (_, .Some(1)) => sl,
+                _ => .Mul(sl, sr),
+            }
+        },
+        .Cond(c, t, f) => {
+            let sc = simplify(c)
+            let st = simplify(t)
+            let sf = simplify(f)
+            match move sc {
+                .Lit(cv) => if cv > 0 { st } else { sf },
+                other => .Cond(other, st, sf),
+            }
+        },
+    }
+}
+
+fn count_nodes(e: Expr) -> i64 {
+    match e {
+        .Lit(_) => 1,
+        .Var(_) => 1,
+        .Neg(inner) => 1 + count_nodes(inner),
+        .Add(l, r) => 1 + count_nodes(l) + count_nodes(r),
+        .Sub(l, r) => 1 + count_nodes(l) + count_nodes(r),
+        .Mul(l, r) => 1 + count_nodes(l) + count_nodes(r),
+        .Cond(c, t, f) => 1 + count_nodes(c) + count_nodes(t) + count_nodes(f),
+    }
+}
+
+fn eval(e: Expr, v0: i64, v1: i64, v2: i64, v3: i64) -> i64 {
+    match e {
+        .Lit(v) => v,
+        .Var(idx) => match idx {
+            0 => v0,
+            1 => v1,
+            2 => v2,
+            _ => v3,
+        },
+        .Neg(inner) => -eval(inner, v0, v1, v2, v3),
+        .Add(l, r) => (eval(l, v0, v1, v2, v3) + eval(r, v0, v1, v2, v3)) % MOD,
+        .Sub(l, r) => (eval(l, v0, v1, v2, v3) - eval(r, v0, v1, v2, v3)) % MOD,
+        .Mul(l, r) => (eval(l, v0, v1, v2, v3) * eval(r, v0, v1, v2, v3)) % MOD,
+        .Cond(c, t, f) => if eval(c, v0, v1, v2, v3) > 0 { eval(t, v0, v1, v2, v3) } else { eval(f, v0, v1, v2, v3) },
+    }
+}
+
+fn arg_i64(argv: Vec<str>, i: u64, fallback: i64) -> i64 {
+    if i >= argv.len() { return fallback }
+    let n = std.num.parse_i64(argv[i]) ?? fallback
+    if n > 0 { n } else { fallback }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let argv = std.os.args()
+        let depth = arg_i64(argv, 0, 12)
+        let rounds = arg_i64(argv, 1, 200)
+        let total_nodes: i64 = 0
+        let checksum: i64 = 0
+        for r in 0..rounds {
+            let raw = build_expr(depth, r * 97 + 17)
+            let opt = simplify(raw)
+            total_nodes += count_nodes(opt)
+            for e: i64 in 0..8 {
+                let v = eval(opt, e - 3, e * 2 - 5, (e * 7) % 11 - 4, r % 9 - 4)
+                checksum = (checksum + v) % MOD
+            }
+        }
+        try { std.sys.Stdio.write_out("ast_eval depth=$depth rounds=$rounds nodes=$total_nodes\nchecksum=$checksum\n")?; 0 } catch { std.sys.IoError { .. } => 1 }
+    }
+}

@@ -13,7 +13,7 @@
 # every arm is built first, then run once unmeasured, and its output is checked
 # against the pith arm's (see work_output), which is what says the arms did the
 # same work. a benchmark whose outputs differ is still timed, but its row is
-# marked.
+# marked. an arm that exits with an error is left out of that row.
 #
 # within a round every arm runs once, and the starting arm rotates from round
 # to round, for the reason given in bench/http_sweep.sh: a fixed order hands
@@ -29,6 +29,8 @@
 #   WORKERS   PITH_GREEN_WORKERS, GOMAXPROCS, TOKIO_WORKERS and
 #             TOKIO_WORKER_THREADS (default: 16)
 #   LLVM      1 adds an arm for pith built with PITH_BACKEND=llvm (default: 0)
+#   BLOOD     a blood compiler. adds an arm for each source that has a port in
+#             bench/blood/<name>.blood (default: none)
 #   CC, CXX   c and c++ compilers (default: cc and c++)
 set -euo pipefail
 
@@ -66,13 +68,14 @@ median() {
 # does not report a time, a rate or memory.
 work_output() {
     local check=$1 out
-    out=$(cat)
+    # a program may write an image, and the shell cannot hold a zero byte
+    out=$(tr -d '\000')
     if [ -n "$check" ]; then
         echo "$out" | awk "$check"
     elif echo "$out" | grep -qiE 'checksum|digest'; then
         echo "$out" | grep -oiE '(checksum|digest)[=: ]+[^ ]+'
     else
-        echo "$out" | grep -viE '[0-9.]+ ?(ms|ns|us|µs|s)\b|_(ms|ns|us)\b|elapsed|time|rate|rss|ns/op|per sec|/s\b' || true
+        echo "$out" | grep -aviE '[0-9.]+ ?(ms|ns|us|µs|s)\b|_(ms|ns|us)\b|elapsed|time|rate|rss|ns/op|per sec|/s\b' || true
     fi
 }
 
@@ -84,6 +87,7 @@ work_output() {
 #   cargo:<dir>[:<binary>]   cargo build --release of a crate directory
 #   cc:<file>                $CC -O2 of one c file
 #   cxx:<file>               $CXX -O2 -std=c++20 of one c++ file
+#   blood                    $BLOOD build of bench/blood/<name>.blood
 #   -                        no arm
 build_arm() {
     local name=$1 spec=$2
@@ -109,7 +113,13 @@ build_arm() {
         fi
         ;;
     rustc:*) rustc -O -o "$out" "${spec#rustc:}" 2> /dev/null ;;
-    cc:*) "${CC:-cc}" -O2 -o "$out" "${spec#cc:}" ;;
+    blood)
+        mkdir "$out.src"
+        cp "bench/blood/$name.blood" "$out.src/main.blood"
+        printf 'Package {\n    name: "%s"\n    version: "0.1.0"\n    entry: "%s.main"\n}\n' "$name" "$name" > "$out.src/package.blood"
+        (cd "$out.src" && BLOOD_CPU=${BLOOD_CPU:-x86-64-v3} "$BLOOD" build "$name.main" --release -o "$out") > /dev/null
+        ;;
+    cc:*) "${CC:-cc}" -O2 -o "$out" "${spec#cc:}" -lm ;;
     cxx:*) "${CXX:-c++}" -O2 -std=c++20 -o "$out" "${spec#cxx:}" ;;
     cargo:*)
         local rest=${spec#cargo:} dir bin
@@ -127,8 +137,10 @@ build_arm() {
     echo "$out"
 }
 
-arms=(pith go rust c cpp)
-[ "${LLVM:-0}" = 1 ] && arms=(pith llvm go rust c cpp)
+arms=(pith)
+[ "${LLVM:-0}" = 1 ] && arms+=(llvm)
+[ -n "${BLOOD:-}" ] && arms+=(blood)
+arms+=(go rust c cpp)
 wanted=" $* "
 names=()
 declare -A cmd args check built
@@ -145,7 +157,7 @@ while IFS='|' read -r name a p g r cc cxx c; do
     src=${name%%/*}
     echo "building $name" >&2
     for arm in "${arms[@]}"; do
-        case $arm in pith | llvm) spec=$p ;; go) spec=$g ;; rust) spec=$r ;; c) spec=$cc ;; cpp) spec=$cxx ;; esac
+        case $arm in pith | llvm) spec=$p ;; blood) spec=$([ -f "bench/blood/$src.blood" ] && echo blood || echo -) ;; go) spec=$g ;; rust) spec=$r ;; c) spec=$cc ;; cpp) spec=$cxx ;; esac
         spec=$(echo "${spec:--}" | xargs)
         cmd[$name,$arm]=$(build_arm "$src" "${spec:--}" "$arm")
         [ -n "${cmd[$name,$arm]}" ] && built[${cmd[$name,$arm]}]=1
@@ -160,7 +172,12 @@ for name in "${names[@]}"; do
         c=${cmd[$name,$arm]:-}
         [ -z "$c" ] && continue
         # shellcheck disable=SC2086
-        got=$(taskset -c "$cpus" $c ${args[$name]} 2>&1 | work_output "${check[$name]}")
+        if ! got=$(taskset -c "$cpus" $c ${args[$name]} 2>&1 | work_output "${check[$name]}"); then
+            # a port may cover only some of a source's modes
+            cmd[$name,$arm]=
+            echo "  $name: $arm does not run it" >&2
+            continue
+        fi
         if [ "$got" != "$base" ]; then
             mismatch[$name,$arm]=1
             echo "  $name: $arm output differs from pith" >&2
@@ -189,11 +206,18 @@ done
 
 row() { printf '| %s ' "$@" && echo '|'; }
 
-declare -A title=([pith]=pith [llvm]="pith (llvm)" [go]=go [rust]=rust [c]=c [cpp]=c++)
+declare -A title=([pith]=pith [llvm]="pith (llvm)" [blood]=blood [go]=go [rust]=rust [c]=c [cpp]=c++)
 # the ratios to print, as <arm>/<arm>
 ratios=()
 for arm in "${arms[@]}"; do
-    case $arm in pith) continue ;; llvm) ratios+=(llvm/pith llvm/go llvm/rust) ;; *) ratios+=("pith/$arm") ;; esac
+    case $arm in
+    pith) continue ;;
+    llvm) ratios+=(llvm/pith) ;;
+    *)
+        ratios+=("pith/$arm")
+        [ "${LLVM:-0}" = 1 ] && ratios+=("llvm/$arm")
+        ;;
+    esac
 done
 head=(benchmark args)
 for arm in "${arms[@]}"; do head+=("${title[$arm]} ms"); done

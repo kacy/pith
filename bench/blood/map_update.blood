@@ -1,0 +1,45 @@
+/// Counterpart of Pith's bench/map_update: counts how often each key of a small
+/// pool comes up. Each update probes the map once, as the Pith and Rust
+/// versions do.
+namespace map_update
+
+fn run_string(updates: u64, distinct: u64) -> i64 {
+    let keys: Vec<str> = []
+    for i in 0..distinct { keys.push("user-$i-region") }
+    let m: Map<str, i64> = Map.new<str, i64>()
+    for i in 0..updates {
+        let at = m.ensure_str(keys[i % distinct], 0)
+        m.with_value_mut(at, |mut n| { n += 1 })
+    }
+    let total: i64 = 0
+    let vals: [i64] = m.values_view()
+    for j in 0..vals.len() { total += vals[j] }
+    total
+}
+
+fn run_int(updates: u64, distinct: u64) -> i64 {
+    let m: Map<i64, i64> = Map.new<i64, i64>()
+    for i in 0..updates {
+        let at = m.ensure((i % distinct).to_i64(), 0)
+        m.with_value_mut(at, |mut n| { n += 1 })
+    }
+    let total: i64 = 0
+    let vals: [i64] = m.values_view()
+    for j in 0..vals.len() { total += vals[j] }
+    total
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let argv = std.os.args()
+        let flavor = argv[0].clone()
+        let updates = std.num.parse_u64(argv[1]) ?? 200000
+        let distinct = std.num.parse_u64(argv[2]) ?? 64
+        if flavor != "int" && flavor != "string" {
+            std.sys.Stdio.eprintln("map_update: only the int and string flavors are ported")
+            return 2
+        }
+        let total = if flavor == "int" { run_int(updates, distinct) } else { run_string(updates, distinct) }
+        try { std.sys.Stdio.write_out("map_update flavor=$flavor updates=$updates distinct=$distinct\ntotal=$total\n")?; 0 } catch { std.sys.IoError { .. } => 1 }
+    }
+}

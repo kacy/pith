@@ -1,0 +1,61 @@
+/// Fannkuch-redux: pancake flips over every permutation of 1..n,
+/// single-threaded.
+namespace fannkuch_redux
+
+@derive(Copy)
+struct Flips { checksum: i64, max: i64 }
+
+fn fannkuch(n: u64) -> Flips {
+    let perm: Vec<u64> = Vec.filled(n, 0)
+    let perm1: Vec<u64> = Vec.filled(n, 0)
+    let count: Vec<u64> = Vec.filled(n, 0)
+    for i in 0..n { perm1[i] = i }
+    let max: i64 = 0
+    let checksum: i64 = 0
+    let nperm: u64 = 0
+    let r = n
+    while true {
+        while r != 1 {
+            count[r - 1] = r
+            r -= 1
+        }
+        for i in 0..n { perm[i] = perm1[i] }
+        let flips: i64 = 0
+        let k = perm[0]
+        while k != 0 {
+            let lo: u64 = 0
+            let hi = k
+            while lo < hi {
+                let t = perm[lo]
+                perm[lo] = perm[hi]
+                perm[hi] = t
+                lo += 1
+                hi -= 1
+            }
+            flips += 1
+            k = perm[0]
+        }
+        if flips > max { max = flips }
+        if nperm % 2 == 0 { checksum += flips } else { checksum -= flips }
+        while true {
+            if r == n { return Flips { checksum, max } }
+            let first = perm1[0]
+            for i in 0..r { perm1[i] = perm1[i + 1] }
+            perm1[r] = first
+            count[r] -= 1
+            if count[r] > 0 { break }
+            r += 1
+        }
+        nperm += 1
+    }
+    Flips { checksum, max }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let argv = std.os.args()
+        let n = if argv.len() > 0 { std.num.parse_u64(argv[0]) ?? 7 } else { 7 }
+        let res = fannkuch(n)
+        try { std.sys.Stdio.write_out("${res.checksum}\nPfannkuchen($n) = ${res.max}\n")?; 0 } catch { std.sys.IoError { .. } => 1 }
+    }
+}

@@ -1,0 +1,517 @@
+/// Counterpart of Pith's bench/search_index: an in-memory inverted index and a
+/// BM25 top-10 query engine, ported from the Rust version statement by
+/// statement. Standard library only.
+namespace search_index
+
+struct Index {
+    total_postings: u64
+    vocab: Vec<str>
+    vocab_id: Map<str, u64>
+    term_idf: Vec<f64>
+    doc_norm: Vec<f64>
+    posting_off: Vec<u64>
+    posting_docs: Vec<u64>
+    posting_tfs: Vec<u64>
+}
+
+@derive(Copy)
+struct WorkerResult { checksum: i64, hits: i64 }
+
+@derive(Copy)
+struct QueryRange { from: u64, to: u64 }
+
+struct Postings {
+    vocab_id: Map<str, u64>
+    term_docs: Vec<Vec<u64>>
+    term_tfs: Vec<Vec<u64>>
+}
+
+@inline
+fn lcg_next(state: i64) -> i64 { (state * 1103515245 + 12345) % 2147483648 }
+
+fn build_vocab() -> Vec<str> {
+    let prefixes: Vec<str> = [
+        "net", "auth", "tls", "cache", "rpc", "sql", "http", "json",
+        "raft", "shard", "queue", "trace", "metric", "worker", "pool", "proxy",
+        "disk", "page", "heap", "lock", "ring", "pipe", "sync", "blob",
+        "cert", "hash", "sort", "tree", "grid", "wire", "mesh", "node",
+    ]
+    let suffixes: Vec<str> = [
+        "read", "write", "scan", "seek", "send", "recv", "bind", "dial",
+        "open", "drop", "free", "grow", "trim", "pack", "push", "pull",
+        "load", "save", "ping", "poll", "wake", "park", "wait", "join",
+        "fork", "step", "loop", "skip", "find", "keep", "copy", "move",
+        "swap", "sort", "rank", "score", "hash", "sign", "seal", "mask",
+        "wrap", "call", "emit", "pass", "fail", "warn", "info", "stat",
+        "flag", "mode", "path", "port", "host", "zone", "tier", "slot",
+        "head", "tail", "root", "leaf", "edge", "link", "span", "view",
+    ]
+    let vocab: Vec<str> = Vec.with_capacity<str>(prefixes.len() * suffixes.len())
+    for i in 0..prefixes.len() {
+        for j in 0..suffixes.len() {
+            vocab.push("${prefixes[i]}${suffixes[j]}")
+        }
+    }
+    vocab
+}
+
+fn build_vocab_cap(vocab: Vec<str>) -> Vec<str> fails { std.Malformed } {
+    let out: Vec<str> = Vec.with_capacity<str>(vocab.len())
+    let buf = std.bytes.Bytes.with_capacity(32)
+    for i in 0..vocab.len() {
+        let w: [u8] = vocab[i]
+        buf.clear()
+        buf.push_byte(w[0] - 32)
+        buf.push_bytes(w[1..w.len()])
+        out.push(buf.to_str()?)
+    }
+    out
+}
+
+fn generate_docs(num_docs: u64, vocab: Vec<str>, vocab_cap: Vec<str>) -> Vec<str> fails { std.Malformed } {
+    let docs: Vec<str> = Vec.with_capacity<str>(num_docs)
+    let buf = std.bytes.Bytes.with_capacity(640)
+    let state: i64 = 20261210
+    for doc_id in 0..num_docs {
+        buf.clear()
+        state = lcg_next(state)
+        let word_count = 36 + ((state / 256) % 28).to_u64()
+        for w in 0..word_count {
+            if w > 0 {
+                match (w + doc_id) % 5 {
+                    0 => buf.push_byte(' '),
+                    1 => buf.push_str(", "),
+                    2 => buf.push_str(": "),
+                    3 => buf.push_byte('/'),
+                    _ => buf.push_byte('-'),
+                }
+            }
+            state = lcg_next(state)
+            let r = (state / 256) % 100
+            state = lcg_next(state)
+            let v = (state / 256).to_u64()
+            let tidx = if r < 35 { v % 32 } else if r < 75 { 32 + (v % 256) } else { 288 + (v % 1760) }
+            if (w + doc_id) % 5 == 0 { buf.push_str(vocab_cap[tidx]) } else { buf.push_str(vocab[tidx]) }
+            if w % 11 == 5 { buf.push_str(" x") }
+        }
+        docs.push(buf.to_str()?)
+    }
+    docs
+}
+
+fn add_token(mut p: Postings, tok: [u8], doc_id: u64) fails { std.Malformed } {
+    if p.vocab_id.lookup_bytes(tok) is .Some(tid) {
+        let last = p.term_docs[tid].len() - 1
+        if p.term_docs[tid][last] == doc_id {
+            p.term_tfs[tid][last] += 1
+            return
+        }
+        p.term_docs[tid].push(doc_id)
+        p.term_tfs[tid].push(1)
+    } else {
+        let tid = p.term_docs.len()
+        p.vocab_id.insert(std.text.from_utf8_slice(tok)?, tid)
+        p.term_docs.push([doc_id])
+        p.term_tfs.push([1])
+    }
+}
+
+fn finish_token(mut p: Postings, mut tok_buf: std.bytes.Bytes, tok: [u8], has_upper: bool, doc_id: u64) fails { std.Malformed } {
+    if !has_upper {
+        add_token(mut p, tok, doc_id)?
+        return
+    }
+    tok_buf.clear()
+    for k in 0..tok.len() {
+        let c = tok[k]
+        tok_buf.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    add_token(mut p, tok_buf.view_of(), doc_id)?
+}
+
+fn build_index(docs: Vec<str>, move vocab: Vec<str>) -> Index fails { std.Malformed } {
+    let p = Postings {
+        vocab_id: Map.with_capacity<str, u64>(2048),
+        term_docs: Vec.with_capacity<Vec<u64>>(2048),
+        term_tfs: Vec.with_capacity<Vec<u64>>(2048),
+    }
+    let num_docs = docs.len()
+    let doc_len: Vec<u64> = Vec.with_capacity<u64>(num_docs)
+    let total_tokens: u64 = 0
+    let tok_buf = std.bytes.Bytes.with_capacity(32)
+
+    for doc_id in 0..num_docs {
+        let bytes: [u8] = docs[doc_id]
+        let n = bytes.len()
+        let dlen: u64 = 0
+        let tok_start: u64 = 0
+        let in_tok = false
+        let has_upper = false
+        for i in 0..n {
+            let b = bytes[i]
+            let is_lower = b >= 'a' && b <= 'z'
+            let is_upper = b >= 'A' && b <= 'Z'
+            let is_digit = b >= '0' && b <= '9'
+            if is_lower || is_upper || is_digit {
+                if !in_tok {
+                    tok_start = i
+                    in_tok = true
+                    has_upper = is_upper
+                } else if is_upper {
+                    has_upper = true
+                }
+            } else if in_tok {
+                if i - tok_start >= 2 {
+                    dlen += 1
+                    finish_token(mut p, mut tok_buf, bytes[tok_start..i], has_upper, doc_id)?
+                }
+                in_tok = false
+                has_upper = false
+            }
+        }
+        if in_tok && n - tok_start >= 2 {
+            dlen += 1
+            finish_token(mut p, mut tok_buf, bytes[tok_start..n], has_upper, doc_id)?
+        }
+        doc_len.push(dlen)
+        total_tokens += dlen
+    }
+
+    let k1: f64 = 1.2
+    let b_param: f64 = 0.75
+    let avg_dl = total_tokens.to_f64() / num_docs.to_f64()
+    let doc_norm: Vec<f64> = Vec.with_capacity<f64>(num_docs)
+    for d in 0..num_docs {
+        doc_norm.push(k1 * (1.0 - b_param + b_param * (doc_len[d].to_f64() / avg_dl)))
+    }
+
+    let num_terms = p.term_docs.len()
+    let total_postings: u64 = 0
+    for t in 0..num_terms { total_postings += p.term_docs[t].len() }
+    let term_idf: Vec<f64> = Vec.with_capacity<f64>(num_terms)
+    let posting_off: Vec<u64> = Vec.with_capacity<u64>(num_terms + 1)
+    let posting_docs: Vec<u64> = Vec.with_capacity<u64>(total_postings)
+    let posting_tfs: Vec<u64> = Vec.with_capacity<u64>(total_postings)
+    posting_off.push(0)
+    for t in 0..num_terms {
+        let df = p.term_docs[t].len()
+        let raw_idf = std.f64.ln(((num_docs - df).to_f64() + 0.5) / (df.to_f64() + 0.5) + 1.0)
+        term_idf.push((raw_idf * 1000000.0 + 0.5).to_i64().to_f64() / 1000000.0)
+        posting_docs.append_copy(p.term_docs[t])
+        posting_tfs.append_copy(p.term_tfs[t])
+        posting_off.push(posting_docs.len())
+    }
+
+    let Postings { vocab_id, .. } = move p
+    Index { total_postings, vocab, vocab_id, term_idf, doc_norm, posting_off, posting_docs, posting_tfs }
+}
+
+@inline
+fn hit_worse(score_a: f64, doc_a: u64, score_b: f64, doc_b: u64) -> bool {
+    if score_a < score_b { true } else if score_a > score_b { false } else { doc_a > doc_b }
+}
+
+fn heap_push_top10(mut docs: [u64; 10], mut scores: [f64; 10], hlen: u64, doc_id: u64, score: f64) -> u64 {
+    if hlen < 10 {
+        docs[hlen] = doc_id
+        scores[hlen] = score
+        let idx = hlen
+        while idx > 0 {
+            let parent = (idx - 1) / 2
+            if !hit_worse(scores[idx], docs[idx], scores[parent], docs[parent]) { break }
+            let td = docs[parent]
+            let ts = scores[parent]
+            docs[parent] = docs[idx]
+            scores[parent] = scores[idx]
+            docs[idx] = td
+            scores[idx] = ts
+            idx = parent
+        }
+        return hlen + 1
+    }
+    if !hit_worse(scores[0], docs[0], score, doc_id) { return hlen }
+    docs[0] = doc_id
+    scores[0] = score
+    let idx: u64 = 0
+    while true {
+        let left = idx * 2 + 1
+        if left >= 10 { break }
+        let smallest = left
+        let right = left + 1
+        if right < 10 && hit_worse(scores[right], docs[right], scores[left], docs[left]) { smallest = right }
+        if !hit_worse(scores[smallest], docs[smallest], scores[idx], docs[idx]) { break }
+        let td = docs[idx]
+        let ts = scores[idx]
+        docs[idx] = docs[smallest]
+        scores[idx] = scores[smallest]
+        docs[smallest] = td
+        scores[smallest] = ts
+        idx = smallest
+    }
+    hlen
+}
+
+fn fold_top_hits(qid: u64, mut docs: [u64; 10], mut scores: [f64; 10], hlen: u64) -> i64 {
+    for i in 1..hlen {
+        let kd = docs[i]
+        let ks = scores[i]
+        let j = i
+        while j > 0 && hit_worse(scores[j - 1], docs[j - 1], ks, kd) {
+            docs[j] = docs[j - 1]
+            scores[j] = scores[j - 1]
+            j -= 1
+        }
+        docs[j] = kd
+        scores[j] = ks
+    }
+    let qh = (qid.to_i64() + 1) % 1000000007
+    for r in 0..hlen {
+        let qscore = (scores[r] * 10000.0 + 0.5).to_i64()
+        qh = (qh * 31 + docs[r].to_i64() * 17 + qscore) % 1000000007
+    }
+    qh
+}
+
+@inline
+fn part(idf: f64, tf: f64, dn: f64) -> f64 { idf * (tf * 2.2) / (tf + dn) }
+
+fn run_query_range(idx: Index, q_start: u64, q_end: u64) -> WorkerResult {
+    let p_off: [u64] = idx.posting_off
+    let p_docs: [u64] = idx.posting_docs
+    let p_tfs: [u64] = idx.posting_tfs
+    let t_idf: [f64] = idx.term_idf
+    let d_norm: [f64] = idx.doc_norm
+    let vocab: [str] = idx.vocab
+
+    let hd: [u64; 10] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let hs: [f64; 10] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let checksum: i64 = 0
+    let total_hits: i64 = 0
+
+    for qid in q_start..q_end {
+        let qs = lcg_next((qid.to_i64() * 265443 + 13579) % 2147483648)
+        qs = lcg_next(qs)
+        let hlen: u64 = 0
+
+        if qid % 2 == 0 {
+            // conjunctive AND query (2 or 3 terms)
+            let w0 = ((qs / 256) % 288).to_u64()
+            qs = lcg_next(qs)
+            let w1 = 32 + ((qs / 256) % 256).to_u64()
+            if w1 == w0 { w1 = 32 + ((w1 - 31) % 256) }
+            let three = (qid / 2) % 2 == 0
+            let w2: u64 = 0
+            if three {
+                qs = lcg_next(qs)
+                w2 = ((qs / 256) % 288).to_u64()
+                if w2 == w0 || w2 == w1 {
+                    w2 = (w2 + 7) % 288
+                    if w2 == w0 || w2 == w1 { w2 = (w2 + 13) % 288 }
+                }
+            }
+            let o0 = if qid % 20 == 18 { idx.vocab_id.lookup_str("zxqmissing") } else { idx.vocab_id.lookup_str(vocab[w0]) }
+            if o0 is .Some(t0) {
+                if idx.vocab_id.lookup_str(vocab[w1]) is .Some(t1) {
+                    let s0 = p_off[t0]
+                    let e0 = p_off[t0 + 1]
+                    let idf0 = t_idf[t0]
+                    let s1 = p_off[t1]
+                    let e1 = p_off[t1 + 1]
+                    let idf1 = t_idf[t1]
+                    if !three {
+                        if e1 - s1 < e0 - s0 {
+                            let (a, b, c) = (s0, e0, idf0)
+                            s0 = s1
+                            e0 = e1
+                            idf0 = idf1
+                            s1 = a
+                            e1 = b
+                            idf1 = c
+                        }
+                        let i0 = s0
+                        let i1 = s1
+                        while i0 < e0 && i1 < e1 {
+                            let d0 = p_docs[i0]
+                            let d1 = p_docs[i1]
+                            if d0 == d1 {
+                                let dn = d_norm[d0]
+                                let sc = part(idf0, p_tfs[i0].to_f64(), dn) + part(idf1, p_tfs[i1].to_f64(), dn)
+                                if hlen < 10 || sc >= hs[0] { hlen = heap_push_top10(mut hd, mut hs, hlen, d0, sc) }
+                                i0 += 1
+                                i1 += 1
+                            } else if d0 < d1 {
+                                i0 += 1
+                            } else {
+                                i1 += 1
+                            }
+                        }
+                    } else if idx.vocab_id.lookup_str(vocab[w2]) is .Some(t2) {
+                        let s2 = p_off[t2]
+                        let e2 = p_off[t2 + 1]
+                        let idf2 = t_idf[t2]
+                        if e1 - s1 < e0 - s0 {
+                            let (a, b, c) = (s0, e0, idf0)
+                            s0 = s1
+                            e0 = e1
+                            idf0 = idf1
+                            s1 = a
+                            e1 = b
+                            idf1 = c
+                        }
+                        if e2 - s2 < e1 - s1 {
+                            let (a, b, c) = (s1, e1, idf1)
+                            s1 = s2
+                            e1 = e2
+                            idf1 = idf2
+                            s2 = a
+                            e2 = b
+                            idf2 = c
+                        }
+                        if e1 - s1 < e0 - s0 {
+                            let (a, b, c) = (s0, e0, idf0)
+                            s0 = s1
+                            e0 = e1
+                            idf0 = idf1
+                            s1 = a
+                            e1 = b
+                            idf1 = c
+                        }
+                        let i0 = s0
+                        let i1 = s1
+                        let i2 = s2
+                        while i0 < e0 && i1 < e1 && i2 < e2 {
+                            let d0 = p_docs[i0]
+                            let d1 = p_docs[i1]
+                            let d2 = p_docs[i2]
+                            if d0 == d1 && d1 == d2 {
+                                let dn = d_norm[d0]
+                                let sc = part(idf0, p_tfs[i0].to_f64(), dn) + part(idf1, p_tfs[i1].to_f64(), dn) + part(idf2, p_tfs[i2].to_f64(), dn)
+                                if hlen < 10 || sc >= hs[0] { hlen = heap_push_top10(mut hd, mut hs, hlen, d0, sc) }
+                                i0 += 1
+                                i1 += 1
+                                i2 += 1
+                            } else {
+                                let mx = d0
+                                if d1 > mx { mx = d1 }
+                                if d2 > mx { mx = d2 }
+                                while i0 < e0 && p_docs[i0] < mx { i0 += 1 }
+                                while i1 < e1 && p_docs[i1] < mx { i1 += 1 }
+                                while i2 < e2 && p_docs[i2] < mx { i2 += 1 }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // disjunctive OR query (2 terms). A missing term is an empty list,
+            // so the two tail loops cover what the Rust version spells out.
+            let w0 = 32 + ((qs / 256) % 256).to_u64()
+            qs = lcg_next(qs)
+            let w1 = 288 + ((qs / 256) % 1760).to_u64()
+            let o0 = if qid % 20 == 19 { idx.vocab_id.lookup_str("zxqmissing") } else { idx.vocab_id.lookup_str(vocab[w0]) }
+            let i0: u64 = 0
+            let e0: u64 = 0
+            let idf0: f64 = 0.0
+            if o0 is .Some(t0) {
+                i0 = p_off[t0]
+                e0 = p_off[t0 + 1]
+                idf0 = t_idf[t0]
+            }
+            let i1: u64 = 0
+            let e1: u64 = 0
+            let idf1: f64 = 0.0
+            if idx.vocab_id.lookup_str(vocab[w1]) is .Some(t1) {
+                i1 = p_off[t1]
+                e1 = p_off[t1 + 1]
+                idf1 = t_idf[t1]
+            }
+            while i0 < e0 && i1 < e1 {
+                let d0 = p_docs[i0]
+                let d1 = p_docs[i1]
+                if d0 == d1 {
+                    let dn = d_norm[d0]
+                    let sc = part(idf0, p_tfs[i0].to_f64(), dn) + part(idf1, p_tfs[i1].to_f64(), dn)
+                    if hlen < 10 || sc >= hs[0] { hlen = heap_push_top10(mut hd, mut hs, hlen, d0, sc) }
+                    i0 += 1
+                    i1 += 1
+                } else if d0 < d1 {
+                    let sc = part(idf0, p_tfs[i0].to_f64(), d_norm[d0])
+                    if hlen < 10 || sc >= hs[0] { hlen = heap_push_top10(mut hd, mut hs, hlen, d0, sc) }
+                    i0 += 1
+                } else {
+                    let sc = part(idf1, p_tfs[i1].to_f64(), d_norm[d1])
+                    if hlen < 10 || sc >= hs[0] { hlen = heap_push_top10(mut hd, mut hs, hlen, d1, sc) }
+                    i1 += 1
+                }
+            }
+            while i0 < e0 {
+                let d0 = p_docs[i0]
+                let sc = part(idf0, p_tfs[i0].to_f64(), d_norm[d0])
+                if hlen < 10 || sc >= hs[0] { hlen = heap_push_top10(mut hd, mut hs, hlen, d0, sc) }
+                i0 += 1
+            }
+            while i1 < e1 {
+                let d1 = p_docs[i1]
+                let sc = part(idf1, p_tfs[i1].to_f64(), d_norm[d1])
+                if hlen < 10 || sc >= hs[0] { hlen = heap_push_top10(mut hd, mut hs, hlen, d1, sc) }
+                i1 += 1
+            }
+        }
+        checksum = (checksum + fold_top_hits(qid, mut hd, mut hs, hlen)) % 1000000007
+        total_hits += hlen.to_i64()
+    }
+    WorkerResult { checksum, hits: total_hits }
+}
+
+fn arg_u64(argv: Vec<str>, i: u64, fallback: u64) -> u64 {
+    if i >= argv.len() { return fallback }
+    let n = std.num.parse_u64(argv[i]) ?? fallback
+    if n > 0 { n } else { fallback }
+}
+
+fn run() needs { std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.Malformed, std.sys.IoError } {
+    let argv = std.os.args()
+    let mode = if argv.len() > 0 { argv[0].clone() } else { "single" }
+    let num_docs = arg_u64(argv, 1, 40000)
+    let num_queries = arg_u64(argv, 2, 12000)
+    let workers = arg_u64(argv, 3, 16)
+
+    let t0 = std.perf.now_ns()
+    let vocab = build_vocab()
+    let vocab_cap = build_vocab_cap(vocab)?
+    let docs = generate_docs(num_docs, vocab, vocab_cap)?
+    let t1 = std.perf.now_ns()
+    let idx = build_index(docs, move vocab)?
+    let t2 = std.perf.now_ns()
+
+    let checksum: i64 = 0
+    let hits: i64 = 0
+    let eff_workers: u64 = 1
+    if mode == "parallel" && workers > 1 {
+        eff_workers = workers
+        let ranges: Vec<QueryRange> = []
+        for w in 0..workers {
+            ranges.push(QueryRange { from: (w * num_queries) / workers, to: ((w + 1) * num_queries) / workers })
+        }
+        let results = std.tasks.par_map(ranges, { r => run_query_range(idx, r.from, r.to) })
+        for i in 0..results.len() {
+            checksum = (checksum + results[i].checksum) % 1000000007
+            hits += results[i].hits
+        }
+    } else {
+        let r = run_query_range(idx, 0, num_queries)
+        checksum = r.checksum
+        hits = r.hits
+    }
+    let t3 = std.perf.now_ns()
+    std.sys.Stdio.write_out("search_index mode=$mode docs=$num_docs queries=$num_queries workers=$eff_workers vocab=${idx.term_idf.len()} postings=${idx.total_postings} hits=$hits gen_ms=${(t1 - t0) / 1000000} index_ms=${(t2 - t1) / 1000000} query_ms=${(t3 - t2) / 1000000} total_ms=${(t3 - t0) / 1000000} checksum=$checksum\n")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try { run()?; 0 } catch {
+            std.Malformed { .. } => 1,
+            std.sys.IoError { .. } => 1,
+        }
+    }
+}

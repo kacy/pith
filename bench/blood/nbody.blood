@@ -1,0 +1,91 @@
+/// Counterpart of Pith's bench/nbody: a five-body gravity simulation over one
+/// array for each coordinate.
+namespace nbody
+
+struct Bodies {
+    x: [f64; 5]
+    y: [f64; 5]
+    z: [f64; 5]
+    vx: [f64; 5]
+    vy: [f64; 5]
+    vz: [f64; 5]
+    m: [f64; 5]
+}
+
+fn energy(b: Bodies) -> f64 {
+    let e: f64 = 0.0
+    for i: u64 in 0..5 {
+        e += 0.5 * b.m[i] * (b.vx[i] * b.vx[i] + b.vy[i] * b.vy[i] + b.vz[i] * b.vz[i])
+        for j: u64 in (i + 1)..5 {
+            let dx = b.x[i] - b.x[j]
+            let dy = b.y[i] - b.y[j]
+            let dz = b.z[i] - b.z[j]
+            e -= b.m[i] * b.m[j] / (dx * dx + dy * dy + dz * dz).sqrt()
+        }
+    }
+    e
+}
+
+fn advance(mut b: Bodies, steps: u64, dt: f64) {
+    let x = b.x
+    let y = b.y
+    let z = b.z
+    let vx = b.vx
+    let vy = b.vy
+    let vz = b.vz
+    let m = b.m
+    for _: u64 in 0..steps {
+        for i: u64 in 0..5 {
+            let xi = x[i]
+            let yi = y[i]
+            let zi = z[i]
+            let mi = m[i]
+            for j: u64 in (i + 1)..5 {
+                let dx = xi - x[j]
+                let dy = yi - y[j]
+                let dz = zi - z[j]
+                let d2 = dx * dx + dy * dy + dz * dz
+                let mag = dt / (d2 * d2.sqrt())
+                let mj = m[j] * mag
+                let mm = mi * mag
+                vx[i] -= dx * mj
+                vy[i] -= dy * mj
+                vz[i] -= dz * mj
+                vx[j] += dx * mm
+                vy[j] += dy * mm
+                vz[j] += dz * mm
+            }
+        }
+        for i: u64 in 0..5 {
+            x[i] += dt * vx[i]
+            y[i] += dt * vy[i]
+            z[i] += dt * vz[i]
+        }
+    }
+    b.x = x
+    b.y = y
+    b.z = z
+    b.vx = vx
+    b.vy = vy
+    b.vz = vz
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let argv = std.os.args()
+        let steps = if argv.len() > 0 { std.num.parse_u64(argv[0]) ?? 1000000 } else { 1000000 }
+        let b = Bodies {
+            x: [0.0, 4.84143144246472090, 8.34336671824457987, 12.8943695621391310, 15.3796971148509165],
+            y: [0.0, -1.16032004402742839, 4.12479856412430479, -15.1111514016986312, -25.9193146099879641],
+            z: [0.0, -0.103622044471123109, -0.403523417114321381, -0.223307578892655734, 0.179258772950371181],
+            vx: [0.0, 0.606326392995832, -1.0107743461787924, 1.0827910064415354, 0.9790907322432898],
+            vy: [0.0, 2.811986844916260, 1.8256623712304119, 0.8687130181696082, 0.594698998647676],
+            vz: [0.0, -0.02521836165988763, 0.008415761376584154, -0.010832637401363636, -0.034755955504078104],
+            m: [39.47841760435743, 0.03769367487038949, 0.011286326131968767, 0.0017237240570597112, 0.0020336868699246304],
+        }
+        let e0 = energy(b)
+        advance(mut b, steps, 0.01)
+        let e1 = energy(b)
+        try { std.sys.Stdio.write_out("checksum=${(e0 * 1000000000.0).to_i64()}:${(e1 * 1000000000.0).to_i64()}\n")?; 0 } catch { std.sys.IoError { .. } => 1 }
+    }
+}

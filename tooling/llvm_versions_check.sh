@@ -3,7 +3,7 @@
 # the rust and the pith version of the llvm backend have to write the same
 # modules, byte for byte. this compares them over the regression corpus, the
 # examples, the benchmarks, the tests of the standard library and the compiler,
-# without running llvm.
+# without running llvm. it runs the unit tests of the pith version first.
 #
 # usage: llvm_versions_check.sh [file.pith...]
 #
@@ -35,7 +35,7 @@ compare() {
   fi
   if ! ./target/release/examples/emit "$dir/ir" "$dir" "${SHARDS:-0}" >"$dir/log" 2>&1; then
     echo "SKIP $name: $(tail -n 1 "$dir/log")"
-  elif ! timeout 120 "$driver" "$dir" >"$dir/log" 2>&1; then
+  elif ! timeout 120 "$driver" emit "$dir" >"$dir/log" 2>&1; then
     echo "FAIL $name: $(tail -n 1 "$dir/log")"
   else
     local text
@@ -55,6 +55,10 @@ export -f compare
 export work driver
 
 if [ $# = 0 ]; then
+  for module in $(grep -l '^test "' backend/llvm/pith/*.pith); do
+    env -u PITH_SANITIZE -u PITH_QUARANTINE -u PITH_GREEN_PREEMPT PITH_BACKEND=cranelift \
+      ./target/release/pith test "$module" >"$work/tests" 2>&1 || { cat "$work/tests"; exit 1; }
+  done
   set -- tests/cases/*.pith tests/aborts/*.pith tests/green/*.pith tests/leaks/*.pith examples/*.pith bench/*.pith \
     $(find std -name '*.pith') compiler/pith_main.pith compiler/ir_driver.pith "$driver.pith"
 fi

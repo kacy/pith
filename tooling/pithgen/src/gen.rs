@@ -802,7 +802,7 @@ impl Gen {
         let mut text = format!("{}struct {}:\n", vis, name);
         for f in &fields {
             let w = if f.weak { "weak " } else { "" };
-            text.push_str(&format!("    {}{}: {}\n", w, f.name, self.ty_name(&f.ty)));
+            text.push_str(&format!("    {}{}{}: {}\n", vis, w, f.name, self.ty_name(&f.ty)));
         }
         text.push('\n');
         self.decl_text[m].push_str(&text);
@@ -2930,7 +2930,7 @@ enum OSlot:
     Empty
     Holds(ONode)
 
-mut og_xs: List[String] := []
+threadlocal mut og_xs: List[String] := []
 
 fn ofirst_after_clear(xs: List[String]) -> String:
     for s in xs:

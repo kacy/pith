@@ -1269,9 +1269,12 @@ impl<'a> Func<'a> {
             let c = self.ins(&format!("load i64, ptr {from}, align 8"));
             return self.call_closure(dst, &c, &args);
         }
-        if let Some((arity, _)) = self.program.funcs.get(name) {
+        if let Some((arity, returns)) = self.program.funcs.get(name) {
             if *arity != n {
                 return err(format!("{name} takes {arity} arguments, not {n}"));
+            }
+            if ret_type(returns) != "i64" {
+                return err(format!("call to {name} in {} must be an rcall: it returns a pair", self.f.name));
             }
             let keeps = self.program.keeps(name);
             let v = self.ins(&format!("call i64 {}({}){keeps}", sym(name), words(&args)));

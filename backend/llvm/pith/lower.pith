@@ -1286,9 +1286,13 @@ impl Lowering:
             closure := self.instruction("load i64, ptr {self.address(name)}, align 8")
             self.call_closure(register, closure, values)
             return
-        count := self.program.functions[name].params.len()
+        function := self.program.functions[name]
+        count := function.params.len()
         if count != values.len():
             self.fail_with("{name} takes {count} arguments, not {values.len()}")
+            return
+        if return_type(function.retkind) != "i64":
+            self.fail_with("call to {name} in {self.function.name} must be an rcall: it returns a pair")
             return
         self.set(register, self.instruction("call i64 {symbol_of(name)}({words_text(values)}){self.program.keeps(name)}"))
 

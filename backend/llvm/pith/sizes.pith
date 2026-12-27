@@ -323,13 +323,20 @@ impl Sizes:
             covered.add(access.line)
         for words, line in self.code:
             is_ok := match op_of(words):
-                "call" => covered.contains(line) or words[2] == "min" or words[2] == "max" or length_kind(words[2]) != NO_ELEMENT
+                "call" => covered.contains(line) or self.only_computes(words[2])
                 "rcall" => covered.contains(line)
                 "sstore" | "div" | "mod" => false
                 _ => true
             if not is_ok:
                 return false
         return true
+
+    ## whether a call only computes. a function of the program's own with one of
+    ## these names can do anything.
+    fn only_computes(name: String) -> Bool:
+        if not self.program.is_builtin(name, self.variables):
+            return false
+        return name == "min" or name == "max" or length_kind(name) != NO_ELEMENT
 
     fn variable(name: String) -> Size?:
         if name == self.counted.counter:

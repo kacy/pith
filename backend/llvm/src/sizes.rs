@@ -200,8 +200,10 @@ impl<'t, 'a> Sizes<'t, 'a> {
     /// values only when each pass reads an element before it stores the same one.
     pub(crate) fn scan(&mut self, accesses: &[Access<'a>]) -> Option<Vec<(&'a str, &'a str)>> {
         let covers = |line: usize| accesses.iter().any(|a| a.line == line);
+        // a function of the program's own with one of these names can do anything
+        let computes = |name: &str| self.program.is_builtin(name, self.vars) && (matches!(name, "min" | "max") || length_call(name).is_some());
         let simple = self.region.iter().enumerate().all(|(line, t)| match t.first().copied() {
-            Some("call") => covers(line) || matches!(t[2], "min" | "max") || length_call(t[2]).is_some(),
+            Some("call") => covers(line) || computes(t[2]),
             Some("rcall") => covers(line),
             Some("sstore" | "div" | "mod") => false,
             _ => true,

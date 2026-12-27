@@ -308,6 +308,13 @@ fn a_scan_covers_only_elements_the_loop_has_not_written() {
     // what the scan promises must not become undefined behaviour
     assert!(!part(&f, 'V').contains("mul nsw"), "{f}");
 
+    // a function of the program's own called `max` could store to either list
+    let own = scale("xs", "ys").replace(STEP, &format!("call 40 max int 2 16 14\n{STEP}"));
+    let own = own
+        + "func max 2 int\nparam a word\nparam b word\nload 1 a\nload 2 b\nbrif 1 store done\nlabel store\n\
+           call 3 pith_list_set_scalar_strict void 3 1 2 2\njmp done\nlabel done\nret 2\nendfunc\n";
+    assert_eq!(part(&lowered(&own), 'V'), "", "{own}");
+
     let behind = scale("xs", "xs").replace("load 11 i\n", "load 18 i\niconst 19 1\nsubc 11 18 19\n");
     let f = lowered(&behind);
     assert_eq!(part(&f, 'V'), "", "each pass reads what the one before it wrote:\n{f}");
@@ -421,6 +428,9 @@ fn builds_it_cannot_make_are_refused() {
     // a name or an instruction it does not know is an error, not a guess
     assert!(emit_with(&ir.replace("load 3 n", "load 3 nowhere"), 1, OPTIONS).is_err());
     assert!(emit_with(&ir.replace("lt 4 2 3", "compare 4 2 3"), 1, OPTIONS).is_err());
+    // so is a plain call to a function that returns a pair
+    let pair = ir.replace("lt 4 2 3", "call 9 pair int 0\nlt 4 2 3") + "func pair 0 result_reg\niconst 1 5\nret 1\nendfunc\n";
+    assert!(emit_with(&pair, 1, OPTIONS).is_err_and(|e| e.to_string().contains("must be an rcall")));
 }
 
 #[test]

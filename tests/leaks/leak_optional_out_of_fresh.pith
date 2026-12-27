@@ -1,20 +1,22 @@
 # an optional read out of something fresh: the payload of a result that a match
 # opens, a field of a temporary passed as an argument, or one branch of an `if`
 # beside a branch that builds a new optional. each takes a count of its own, and
-# what it came from goes at once.
+# what it came from goes at once. a tuple read in those ways is the same, and
+# parentheses around an argument change nothing.
 import leakprobe as probe
 
 struct Pack:
     name: String?
     tags: List[String]
+    pair: (String?, Int)
 
 fn load(i: Int) -> Pack!:
     if i % 5 == 4:
         fail "no pack {i}"
-    return Pack("name-{i}-long-enough-for-the-heap", ["tag-{i}"])
+    return Pack("name-{i}-long-enough-for-the-heap", ["tag-{i}"], (none, i))
 
 fn fresh(i: Int) -> Pack:
-    return Pack("name-{i}-long-enough-for-the-heap", [])
+    return Pack("name-{i}-long-enough-for-the-heap", [], ("pair-{i}-long-enough-for-the-heap", i))
 
 fn name_of(i: Int) -> String?:
     name := match load(i):
@@ -41,12 +43,20 @@ fn mixed(p: Pack, i: Int) -> Int:
         _ => "text-{i}-long-enough-for-the-heap"
     return measure(a) + measure(b)
 
+fn second(pair: (String?, Int)) -> Int:
+    return pair.1
+
+fn arguments(p: Pack, i: Int) -> Int:
+    a := measure((if i % 2 == 0: none else: p.name)) + measure((fresh(i).name))
+    b := second(fresh(i).pair) + second((if i % 2 == 0: (none, 1) else: p.pair))
+    return a + b
+
 fn main():
     n := probe.rounds()
-    kept := Pack("kept-long-enough-for-the-heap", [])
+    kept := Pack("kept-long-enough-for-the-heap", [], ("pair-long-enough-for-the-heap", 1))
     mut total := 0
     for i in 0..n:
-        total += measure(name_of(i)) + total_in_loop(i) + measure(fresh(i).name) + mixed(kept, i)
+        total += measure(name_of(i)) + total_in_loop(i) + measure(fresh(i).name) + mixed(kept, i) + arguments(kept, i)
     if total == 0:
         print("impossible")
     print("{probe.peak_kb()}")

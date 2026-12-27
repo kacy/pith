@@ -1062,7 +1062,7 @@ fn ir_collect_pair_returns(idx: Int):
     if node.kind == "lambda" or node.kind == "spawn":
         return
     if node.kind == "return" and node.children.len() > 0:
-        ir_tuple_walk_pair_returns.push(ir_unwrap_grouped(node.children[0]))
+        ir_tuple_walk_pair_returns.push(node.children[0])
     for child_idx in node.children:
         ir_collect_pair_returns(child_idx)
 
@@ -1075,17 +1075,11 @@ fn ir_collect_tail_match_returns(match_idx: Int):
         while j < arm.children.len():
             body := get_node(arm.children[j])
             if body.kind == "body" and body.children.len() > 0:
-                ir_tuple_walk_pair_returns.push(ir_unwrap_grouped(body.children[0]))
+                ir_tuple_walk_pair_returns.push(body.children[0])
             elif body.kind != "guard" and body.kind != "block":
-                ir_tuple_walk_pair_returns.push(ir_unwrap_grouped(arm.children[j]))
+                ir_tuple_walk_pair_returns.push(arm.children[j])
             j += 1
         i += 1
-
-fn ir_unwrap_grouped(idx: Int) -> Int:
-    node := get_node(idx)
-    if node.kind == "grouped" and node.children.len() > 0:
-        return ir_unwrap_grouped(node.children[0])
-    return idx
 
 # inside a register-abi callee (see above), a local bound straight from the
 # parameter, `y := x`, shares its box, and so does a bare match binding over
@@ -1098,7 +1092,7 @@ fn ir_tuple_pair_alias_name(stmt_idx: Int, name: String) -> String:
     parts := ir_collect_bind_parts(stmt)
     if parts.type_idx >= 0 or parts.val_idx < 0 or parts.name.len() == 0:
         return ""
-    val := get_node(ir_unwrap_grouped(parts.val_idx))
+    val := get_node(parts.val_idx)
     if val.kind == "ident" and val.value == name:
         return parts.name
     return ""
@@ -1260,7 +1254,7 @@ pub fn ir_tuple_uses_all_safe(idx: Int, name: String, is_result: Bool) -> Bool:
     # every arm reads the box, under either name, only through the uses the
     # walk allows. a variant or literal pattern is refused.
     if is_result and node.kind == "match_expr" and node.children.len() > 1:
-        subj := get_node(ir_unwrap_grouped(node.children[0]))
+        subj := get_node(node.children[0])
         if subj.kind == "ident" and subj.value == name:
             return ir_tuple_pair_match_safe(node, name)
     for child_idx in node.children:

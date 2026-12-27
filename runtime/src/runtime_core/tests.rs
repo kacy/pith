@@ -17,7 +17,7 @@ unsafe fn heap_refcount(s: *const i8) -> u32 {
 }
 
 unsafe fn text(s: *const i8) -> String {
-    let len = string::pith_cstring_len(s) as usize;
+    let len = unsafe { string::pith_cstring_len(s) } as usize;
     let bytes = unsafe { std::slice::from_raw_parts(s as *const u8, len) };
     String::from_utf8_lossy(bytes).into_owned()
 }

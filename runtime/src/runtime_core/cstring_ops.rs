@@ -42,7 +42,8 @@ unsafe fn join_cstr_len(s: *const i8) -> usize {
 #[cold]
 #[inline(never)]
 unsafe fn join_cstr_len_slow(s: *const i8) -> usize {
-    string::pith_cstring_len(s) as usize
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { string::pith_cstring_len(s) as usize }
 }
 
 /// Unhooked header lookup for `pith_cstring_append_many` when quarantine is off

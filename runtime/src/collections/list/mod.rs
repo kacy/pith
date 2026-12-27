@@ -649,6 +649,7 @@ pub extern "C" fn pith_auto_len(ptr: i64) -> i64 {
         };
         pith_list_len(list)
     } else {
-        crate::strings::pith_cstring_len(ptr as *const i8)
+        // SAFETY: a value with a length is a list or a string, and it is not null.
+        unsafe { crate::strings::pith_cstring_len(ptr as *const i8) }
     }
 }

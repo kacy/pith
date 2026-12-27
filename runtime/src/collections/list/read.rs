@@ -11,7 +11,8 @@ unsafe fn list_join_impl(impl_ref: &ListImpl, sep: &[u8]) -> *mut i8 {
         if let Some(raw) = impl_ref.get_value(i) {
             let ptr_val = raw as *const i8;
             if !ptr_val.is_null() {
-                let raw_len = crate::strings::pith_cstring_len(ptr_val);
+                // SAFETY: the caller joins a list of strings, and this one is not null.
+                let raw_len = unsafe { crate::strings::pith_cstring_len(ptr_val) };
                 let Some(len) = usize::try_from(raw_len).ok() else {
                     runtime_fatal!("list.join encountered negative string length")
                 };
@@ -40,7 +41,8 @@ unsafe fn list_join_impl(impl_ref: &ListImpl, sep: &[u8]) -> *mut i8 {
         if let Some(raw) = impl_ref.get_value(i) {
             let ptr_val = raw as *const i8;
             if !ptr_val.is_null() {
-                let len = crate::strings::pith_cstring_len(ptr_val).max(0) as usize;
+                // SAFETY: as above.
+                let len = unsafe { crate::strings::pith_cstring_len(ptr_val) }.max(0) as usize;
                 let Some(end) = write.checked_add(len) else {
                     runtime_fatal!("list.join write offset overflow")
                 };

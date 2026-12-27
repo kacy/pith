@@ -78,7 +78,8 @@ pub unsafe fn with_cstr_str_or_empty<R>(ptr: *const i8, f: impl FnOnce(&str) -> 
     if ptr.is_null() {
         return f("");
     }
-    let len = crate::strings::pith_cstring_len(ptr) as usize;
+    // SAFETY: Caller guarantees `ptr` points to a null-terminated C string.
+    let len = unsafe { crate::strings::pith_cstring_len(ptr) } as usize;
     // SAFETY: Caller guarantees `ptr` points to a readable, null-terminated C string
     // of length `len` that stays immutable for the duration of `f`.
     let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };

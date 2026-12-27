@@ -807,10 +807,12 @@ impl<'a> Func<'a> {
                 let Some((text, prefix)) = self.program.strings.get(t[2]) else {
                     return Err(CompileError::ModuleError(format!("llvm: no string {} for {}", t[2], self.f.name)));
                 };
+                let (address, prefix) = (literal_addr(text), *prefix);
+                self.set(t[1], address)?;
                 if let Ok(register) = t[1].parse() {
-                    self.literals.insert(register, *prefix);
+                    self.literals.insert(register, prefix);
                 }
-                self.set(t[1], literal_addr(text))
+                Ok(())
             }
             "add" | "sub" | "mul" | "band" | "bor" | "bxor" | "and" | "or" | "addnsw" => {
                 let op = match t[0] {

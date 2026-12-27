@@ -540,6 +540,7 @@ status-audit:
 	@echo "std modules: $$(find std -name '*.pith' | wc -l)"
 	@echo "compiler pith lines (library code): $$(git ls-files 'compiler/*.pith' | xargs awk -f tools/loc.awk)"
 	@echo "compiler pith lines (test blocks): $$(git ls-files 'compiler/*.pith' | xargs awk -v want=test -f tools/loc.awk)"
+	@echo "llvm backend pith lines: $$(git ls-files 'backend/*.pith' | xargs awk -f tools/loc.awk)"
 	@echo "std pith lines (library code): $$(git ls-files 'std/*.pith' | xargs awk -f tools/loc.awk)"
 	@echo "std pith lines (test blocks): $$(git ls-files 'std/*.pith' | xargs awk -v want=test -f tools/loc.awk)"
 	@echo "tracked rust lines (library code): $$(git ls-files 'backend/*.rs' 'runtime/*.rs' 'cli/*.rs' | xargs awk -f tools/loc-rs.awk)"

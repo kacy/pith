@@ -2,20 +2,28 @@
 
 ## Compiler map
 
-Pith has one active compiler pipeline. The compiler is written in Pith and
-hands text IR to a backend written in Rust:
+The compiler is written in Pith. It hands text IR to one of two backends:
+Cranelift, which is the default and compiles quickly, or LLVM, which takes longer
+and produces faster code. `PITH_BACKEND=llvm` selects LLVM.
 
 | Folder | Written in | What it holds |
 |---|---|---|
 | `compiler/` | Pith | frontend, tools, import resolution, type checker, concurrency analyses, and IR emitter |
 | `backend/shared/` | Rust | what does not depend on a code generator: IR parsing, dead code removal, closure optimization, static count checker, build options, and linking |
 | `backend/cranelift/` | Rust | Cranelift code generation and its passes |
+| `backend/llvm/src/` | Rust | the LLVM backend: it writes LLVM modules as text and runs the LLVM tools |
+| `backend/llvm/pith/` | Pith | the same LLVM backend in Pith, with its own closure passes |
 | `runtime/` | Rust | the runtime library linked into every program, and its ABI tables in `runtime/abi/` |
 | `cli/` | Rust | the `pith` command |
 | `std/` | Pith | the standard library |
 
-`backend/shared` must not depend on Cranelift. Code that needs a Cranelift type
-belongs in `backend/cranelift`.
+`backend/shared` must not depend on either code generator. Code that needs a
+Cranelift type belongs in `backend/cranelift`, and code that writes LLVM IR belongs
+in `backend/llvm`.
+
+The two versions of the LLVM backend write the same modules, byte for byte.
+[backend/llvm/README.md](../backend/llvm/README.md) shows how to choose between them
+and which file matches which.
 
 The active pipeline is:
 
@@ -24,7 +32,8 @@ The active pipeline is:
 3. Type-check, resolve imports, and run concurrency/sharing checks
 4. Emit Pith text IR (each module emits its own prefixed symbols directly)
 5. Optionally validate IR contracts and run the static reference-count checker
-6. Lower text IR to Cranelift IR, emit an object file, and link it with the Rust runtime using the system C compiler (`$CC`, defaulting to `cc`)
+6. Lower text IR with the selected backend and write an object file
+7. Link the object file with the Rust runtime using the system C compiler (`$CC`, defaulting to `cc`)
 
 End to end, that is:
 
@@ -33,8 +42,9 @@ pith source (.pith)
   -> self-hosted frontend: lex, parse, check, sharing/lock-order lint
   -> self-hosted IR emitter (ir_emitter.pith / ir_module_emit.pith / ir_lower.pith DAG) -> text IR
   -> backend/shared/ (parse text IR, prune dead code, optimize closures)
-  -> backend/cranelift/ (text IR -> Cranelift IR)
-  -> cranelift native code generation
+  -> one of
+       backend/cranelift/ (text IR -> Cranelift IR -> machine code)
+       backend/llvm/ (text IR -> LLVM modules -> clang, opt and llc in parallel -> ld -r)
   -> object file (.o)
   -> system linker ($CC / cc) + libpith_runtime
   -> native executable
@@ -48,13 +58,15 @@ maintain and verify the checked-in `compiler/bootstrap/ir_driver.ir` seed,
 `make bootstrap-ir-checks` verifies the IR contract, its invariants, and
 byte-for-byte fixed-point convergence on the deterministic corpus, and
 `make count-marks-check-only` runs the static RC balance/borrow/store verifier
-across the corpus.
+across the corpus. `make llvm-check` runs the test suites on the LLVM backend, and
+`make llvm-versions-check` compares its two versions on every program in the
+repository.
 
 Networking and protocol layers live mostly in the Pith stdlib: `std.net.http`,
 `std.net.http2`, `std.net.grpc`, `std.net.websocket`, and the native TLS stack
 (1.3 with a 1.2 fallback) in `std.net.tls` / `std.net.tls13` / `std.net.tls12`.
 Rust stays on the lower-level runtime side for memory/RC, green-thread
-scheduling, storage, syscall-facing helpers, and the Cranelift backend.
+scheduling, storage, syscall-facing helpers, and code generation.
 
 ## Layered module maps
 
@@ -80,11 +92,12 @@ lower layer needs to invoke expression lowering:
 - **Layer 5 (Core lowering)**: `ir_lower_data.pith`, `ir_lower_calls.pith`, `ir_lower.pith`
 - **Layer 6 (Module orchestration & CLI)**: `ir_metadata_collect.pith` (string prepass and module metadata collection), `ir_module_emit.pith`, `ir_emitter.pith`, `ir_driver.pith` (combines pre-prefixed module line streams, deduplicates repeated bodies, and runs `--validate` contract checks)
 
-### 3. Rust backend & CLI (`backend/shared/`, `backend/cranelift/`, `cli/`)
+### 3. Backends & CLI (`backend/shared/`, `backend/cranelift/`, `backend/llvm/`, `cli/`)
 
 - **Shared contract modules (`backend/shared/src/`)**: `ir_symbols.rs` (all `__*` IR naming conventions), `options.rs` (centralized `PITH_*` env knobs), `linker.rs`, `runtime_table.rs` & `runtime_ownership.rs` (generated from `runtime/abi/*.txt` with O(log N) binary lookup), `loop_calls.rs` (what the runtime calls in a loop do to its handles)
 - **Shared IR passes (`backend/shared/src/`)**: `ir.rs` (text IR parser & structural validator), `dce.rs` (reachability pruning), `closure_opt/{mod,inline,stack_promote,devirt,scalar_replace,ir_cfg}.rs`
 - **Cranelift lowering (`backend/cranelift/src/ir_consumer/`)**: `module.rs` (data/func declarations, startup prologue), `inliner.rs` (inlining & parallel Cranelift compilation), `symtab.rs`, `lower/{mod,calls,memory}.rs`, `arith.rs`, `ir_values.rs`, `fast_paths/{mod,bytes,cfg,closure,cstring,list,structs}.rs`, `passes/{mod,nonneg,scans}.rs`, `post_passes/{mod,float_regs,handle_checks,loop_bce,loop_cond,loop_hoist,loop_overflow,loop_poll,range_check,select_fold,stack_slot_elim}.rs`, `instrumentation.rs`
+- **LLVM lowering (`backend/llvm/`)**: `src/{program,runtime_info,loops,sizes,forks,lower,modules,traces,tools}.rs`, with a file of the same name in `pith/` for each. `src/prelude.ll` holds the runtime fast paths as LLVM IR, which both versions use. The Pith version also has `closures.pith`, `copies.pith` and `flow.pith`, its form of `closure_opt`. `src/handoff.rs` writes the runtime's layout and function table to files for it
 - **Static count checker (`backend/shared/src/count_check/`)**: `ir.rs`, `cfg.rs`, `domain.rs`, `balance/{mod,canon,transfer}.rs`, `loop_borrows.rs`, `untagged_stores.rs`
 - **Native CLI (`cli/src/`)**: `main.rs`, `args.rs`, `commands.rs`, `driver.rs` (`ir_driver` discovery, ABI staleness & bootstrap seed handling), `pipeline.rs` (object emission & linking), `toolchain.rs`, `temp_run.rs`
 
@@ -130,6 +143,7 @@ If a change only affects object output or linking, it belongs in `backend/`.
 - IR emitter: `compiler/ir_module_emit.pith`, `compiler/ir_lower.pith`, and the layered `compiler/ir_*.pith` modules above
 - IR driver & validator: `compiler/ir_driver.pith`
 - Cranelift lowering: `backend/cranelift/src/ir_consumer/` (the IR instruction format and ABI are specified in [ir-contract.md](ir-contract.md), which is authoritative for both sides)
+- LLVM lowering: `backend/llvm/src/` and `backend/llvm/pith/`. Make the same change in both, then run `make llvm-versions-check`
 - Runtime support: `runtime/src/` plus `runtime/abi/{runtime_functions,runtime_ownership}.txt` (verified 1:1 by `cargo test`)
 
 ### Add or change TLS or protocol behavior

@@ -8,7 +8,8 @@
 //! the rules that keep the other tasks running:
 //!
 //! - a worker is held only when no task is waiting to run and no socket or
-//!   timer is registered with it (`hold_worker`).
+//!   timer is registered with it (`hold_worker`). one that was woken to search
+//!   for work searches first, since no other is woken until it has.
 //! - the last worker is never held, so one worker is always left to run
 //!   whatever arrives during the calls.
 //! - a task woken onto a held worker is offered to the other workers, which
@@ -69,6 +70,7 @@ pub(crate) fn hold_worker() -> Option<HeldWorker> {
     if index + 1 == sched.workers.len()
         || PREEMPT_EPOCH.load(AtomicOrdering::Relaxed) < NO_HOLD_BEFORE.load(AtomicOrdering::Relaxed)
         || crate::netpoll::has_waiters(index)
+        || sched.workers[index].search_token.load(AtomicOrdering::Relaxed)
     {
         return None;
     }
@@ -128,6 +130,16 @@ mod tests {
             assert!(hold_worker().is_none());
             assert!(!is_held(worker), "a refused hold must not stay published");
             worker.pinned_total.store(0, AtomicOrdering::SeqCst);
+        });
+    }
+
+    #[test]
+    fn a_worker_that_owes_a_search_is_not_held() {
+        as_worker_1(|worker| {
+            worker.search_token.store(true, AtomicOrdering::SeqCst);
+            assert!(hold_worker().is_none());
+            worker.search_token.store(false, AtomicOrdering::SeqCst);
+            assert!(hold_worker().is_some());
         });
     }
 

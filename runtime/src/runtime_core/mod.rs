@@ -13,6 +13,7 @@ pub(crate) mod primitives;
 pub(crate) mod struct_rc;
 pub(crate) mod struct_weak;
 pub(crate) mod tls;
+pub(crate) mod unit_variant;
 pub(crate) mod vec_parts;
 #[cfg(test)]
 mod tests;
@@ -24,6 +25,7 @@ pub use primitives::*;
 pub use struct_rc::*;
 pub use struct_weak::*;
 pub use tls::*;
+pub use unit_variant::*;
 pub(crate) use vec_parts::VecParts;
 
 /// Runtime error trap codes the backends emit into `pith_runtime_error`.

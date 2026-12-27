@@ -79,6 +79,9 @@
 //! - `PITH_ALONE: AtomicBool` (`threads`): true until the runtime starts a second
 //!   thread, and never again after that; read by generated string retains and
 //!   releases, which update the count in place while it holds.
+//! - `PITH_UNIT_VARIANTS: [UnitVariant; 256]` (`runtime_core::unit_variant`): the
+//!   value of an enum variant without fields, for each tag. Generated code uses the
+//!   address of an entry's tag as the value.
 //! - `pith_runtime_start` (`stack_guard`): emitted at the start of `main` to
 //!   arm stack-overflow guards and signal handlers.
 //! - `ResultPair` (`ffi_util`): `#[repr(C)] { is_ok: i64, payload: i64 }`
@@ -133,7 +136,7 @@ pub use crate::runtime_core::{
     PITH_CLOSURE_ENV_SLOTS, STRUCT_DEAD_MASK, STRUCT_DEAD_OFFSET, STRUCT_DTOR_FROM_DATA,
     STRUCT_DTOR_GUARD, STRUCT_DTOR_OFFSET, STRUCT_FLAGS_FROM_DATA, STRUCT_HEADER, STRUCT_MAGIC,
     STRUCT_MAGIC_FROM_DATA, STRUCT_SHARED_MASK, STRUCT_SIZE_OFFSET, STRUCT_STRONG_FROM_DATA,
-    STRUCT_STRONG_OFFSET, STRUCT_WEAK_OFFSET,
+    STRUCT_STRONG_OFFSET, STRUCT_WEAK_OFFSET, UNIT_VARIANTS, UNIT_VARIANT_SIZE,
 };
 pub use crate::switches::{
     CSTRING_HOOKS as SWITCH_CSTRING_HOOKS, LOCAL_COUNTS as SWITCH_LOCAL_COUNTS,

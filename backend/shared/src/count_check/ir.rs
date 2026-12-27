@@ -150,3 +150,24 @@ impl<'a> ParsedIr<'a> {
         }
     }
 }
+
+/// The registers that an instruction reads.
+pub(super) fn operands<'a>(ins: &[&'a str]) -> Vec<&'a str> {
+    let read: &[&str] = match ins[0] {
+        "call" | "calli" if ins.len() > 5 => &ins[5..],
+        "callc" if ins.len() > 4 => return [&ins[2..3], &ins[5..]].concat(),
+        "salloc" if ins.len() > 4 => &ins[4..],
+        "rcall" if ins.len() > 6 => &ins[6..],
+        "sstore" if ins.len() > 3 => return vec![ins[1], ins[3]],
+        "store" | "field" | "optval" | "optflag" | "ret2" if ins.len() > 2 => &ins[2..3],
+        "concat" | "eq" | "neq" | "lt" | "gt" | "lte" | "gte" | "add" | "sub" | "mul" | "div"
+            if ins.len() > 3 =>
+        {
+            &ins[2..4]
+        }
+        "concatn" | "appendn" if ins.len() > 3 => &ins[3..],
+        "ret" | "brif" if ins.len() > 1 => &ins[1..2],
+        _ => &[],
+    };
+    read.to_vec()
+}

@@ -8,7 +8,7 @@
 mod canon;
 mod transfer;
 
-use super::cfg::split_blocks;
+use super::cfg::{live_after, split_blocks};
 use super::domain::{Canon, SlotClass, State, TagTest, Val};
 use super::ir::{Func, ParsedIr};
 use super::{is_counted, CountReport, PLAIN_OPS, RELEASES, RETAINS};
@@ -112,6 +112,21 @@ pub(super) struct FuncCheck<'a, 'f> {
     pub(super) counted_regs: HashSet<&'a str>,
     /// The slots this function stores to (legacy closure-slot call disambiguation).
     pub(super) stored_slots: HashSet<&'a str>,
+}
+
+/// Forget the temps that nothing reads again, so that a join doesn't take one for
+/// the owner of a count. A temp that is the only slot with an object stays,
+/// because the object's count would have no name without it.
+fn forget_dead_temps(st: &mut State, is_dead: impl Fn(&str) -> bool) {
+    let held: HashSet<String> = st
+        .slots
+        .iter()
+        .filter(|(slot, _)| !is_dead(slot))
+        .filter_map(|(_, v)| if let Val::Obj(o) = v { Some(o.clone()) } else { None })
+        .collect();
+    st.slots.retain(|slot, v| {
+        !is_dead(slot) || matches!(v, Val::Obj(o) if !held.contains(o))
+    });
 }
 
 impl<'a, 'f> FuncCheck<'a, 'f> {
@@ -309,6 +324,13 @@ impl<'a, 'f> FuncCheck<'a, 'f> {
             return Err("a JSON decoder's raw word slots".into());
         }
         let (blocks, succ, order) = split_blocks(&self.f.body);
+        let temps: HashSet<&str> = self
+            .stored_slots
+            .iter()
+            .filter(|slot| self.class_of(slot) == SlotClass::Carrier)
+            .copied()
+            .collect();
+        let live = live_after(&blocks, &succ, &temps);
         let mut st = State::default();
         for p in &self.f.params {
             match self.class_of(p) {
@@ -391,6 +413,8 @@ impl<'a, 'f> FuncCheck<'a, 'f> {
             if ended {
                 continue;
             }
+            let is_dead = |slot: &str| temps.contains(slot) && !live[b].contains(slot);
+            forget_dead_temps(&mut st, is_dead);
             let last = blocks[b].last().copied().unwrap_or(&[]);
             if last.first() == Some(&"brif") && last.len() >= 4 && succ[b].len() == 2 {
                 let cond_take = st.cond_takes.get(last[1]).cloned();

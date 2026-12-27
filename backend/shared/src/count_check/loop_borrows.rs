@@ -1,6 +1,6 @@
 //! Borrowed variable safety analysis: loop variables and element bindings.
 
-use super::ir::{Func, ParsedIr};
+use super::ir::{operands, Func, ParsedIr};
 use super::{is_emitted_release, is_emitted_unshare, RETAINS};
 use crate::ir_symbols::{FOR_IDX_PREFIX, FOR_ITER_PREFIX, LOOPVAR_PREFIX, TUPLE_STACK_CASCADE};
 use crate::runtime_ownership::{runtime_ownership, ArgOwnership};
@@ -805,27 +805,7 @@ fn inst_uses_borrowed(
         return false;
     }
     let is_borrowed = |op: &str| borrowed_regs.contains(op) && !retained.contains(op);
-    let operands: &[&str] = match ins[0] {
-        "call" | "calli" if ins.len() > 5 => &ins[5..],
-        "callc" if ins.len() >= 5 => {
-            return is_borrowed(ins[2]) || ins[5..].iter().any(|op| is_borrowed(op));
-        }
-        "salloc" if ins.len() > 4 => &ins[4..],
-        "rcall" if ins.len() > 6 => &ins[6..],
-        "store" if ins.len() >= 3 => &ins[2..3],
-        "sstore" if ins.len() >= 4 => &[ins[1], ins[3]],
-        "field" | "optval" | "optflag" if ins.len() >= 3 => &ins[2..3],
-        "concat" | "eq" | "neq" | "lt" | "gt" | "lte" | "gte" | "add" | "sub" | "mul" | "div"
-            if ins.len() >= 4 =>
-        {
-            &ins[2..4]
-        }
-        "concatn" | "appendn" if ins.len() >= 4 => &ins[3..],
-        "ret" | "brif" if ins.len() >= 2 => &ins[1..2],
-        "ret2" if ins.len() >= 3 => &ins[2..3],
-        _ => &[],
-    };
-    operands.iter().any(|op| is_borrowed(op))
+    operands(ins).into_iter().any(is_borrowed)
 }
 
 /// Forward CFG dataflow over `region`: returns the index of a reaching

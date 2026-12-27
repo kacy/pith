@@ -2800,3 +2800,93 @@ fn loop_borrows_catches_released_or_consumed_retain_local_alias_and_optflag() {
         "optflag using borrowed register after list_clear must be flagged"
     );
 }
+
+// the second count of `name` waits for its store while a branch comes between
+const DEAD_TEMP: &str = "
+func dead_temp 2 void
+param flag word
+param s word
+mark kind flag int
+mark kind s string
+iconst 1 0
+store name 1
+store other 1
+load 2 flag
+brif 2 L1 L2
+label L1
+load 3 s
+call 4 pith_cstring_retain void 1 3
+store __ifexpr_1_3 3
+jmp L3
+label L2
+load 5 s
+call 6 pith_cstring_retain void 1 5
+store __ifexpr_1_3 5
+label L3
+load 7 __ifexpr_1_3
+store name 7
+load 8 name
+call 9 pith_cstring_retain void 1 8
+load 10 flag
+brif 10 L4 L5
+label L4
+label L5
+store other 8
+load 11 name
+call 12 pith_cstring_release void 1 11
+load 13 other
+call 14 pith_cstring_release void 1 13
+ret
+mark owns name string
+mark owns other string
+endfunc
+";
+
+// the register loaded from the temp still has the temp's count
+const TEMP_IN_REGISTER: &str = "
+func temp_in_register 2 void
+param flag word
+param s word
+mark kind flag int
+mark kind s string
+load 1 flag
+brif 1 L1 L2
+label L1
+load 2 s
+call 3 pith_cstring_retain void 1 2
+store __ifexpr_1_3 2
+jmp L3
+label L2
+strref 4 m0s0
+store __ifexpr_1_3 4
+label L3
+load 5 __ifexpr_1_3
+load 6 flag
+brif 6 L4 L5
+label L4
+label L5
+call 7 pith_cstring_release void 1 5
+ret
+endfunc
+";
+
+const LEAKED_TEMP: &str = "
+func leaked_temp 1 void
+param flag word
+mark kind flag int
+load 1 flag
+call 2 int_to_string string 1 1
+store __ifexpr_1_3 2
+jmp L1
+label L1
+ret
+endfunc
+";
+
+#[test]
+fn a_temp_that_nothing_reads_again_owns_no_count() {
+    for (ir, unbalanced) in [(DEAD_TEMP, 0), (TEMP_IN_REGISTER, 0), (LEAKED_TEMP, 1)] {
+        let r = check(ir);
+        assert_eq!((r.failed, r.undecided), (unbalanced, 0), "{:?}", r);
+    }
+}

@@ -10,9 +10,9 @@
 # each block runs on the state of the paths into it, until no path brings anything
 # new.
 
-from blocks import Block, blocks_that_run
+from blocks import Block, blocks_that_run, live_after
 from boundaries import boundary_of, join_at, state_of
-from domain import BORROWED, Boundary, MAYBE_NULL, NULL, OWNED, PLAIN, SHARED_SHELL, State, Tag, UNKNOWN, Undecided, is_same, new_state
+from domain import BORROWED, Boundary, MAYBE_NULL, NULL, OWNED, PLAIN, SHARED_SHELL, State, Tag, UNKNOWN, Undecided, is_object, is_same, new_state
 from facts import Facts
 from function_check import FunctionCheck, SlotClass, new_function_check
 from marked_ir import Function, MarkedIr
@@ -98,6 +98,8 @@ fn run(check: FunctionCheck) -> Int!Undecided:
         if name.starts_with(check.facts.json_field):
             fail Undecided.Because("a JSON decoder's raw word slots")
     blocks := blocks_that_run(check.function.body)
+    temps := check.temps()
+    live := live_after(check.function.body, blocks, temps)
     mut seen: Map[Int, Boundary] := {}
     mut work := [Arrival(block: 0, boundary: boundary_of(check, first_state(check), "entry"))]
     mut steps := 0
@@ -114,7 +116,11 @@ fn run(check: FunctionCheck) -> Int!Undecided:
             if is_same(start, earlier):
                 continue
         seen[arrival.block] = start
-        run_block(check, block, state_of(start), work)!
+        state := state_of(start)
+        if run_lines(check, block, state)!:
+            continue
+        forget_dead(state, temps, live[arrival.block])
+        go_on(check, block, state, work)
     return 0
 
 ## the state at the start of the function: a counted parameter is borrowed, and a
@@ -171,12 +177,31 @@ fn counted_thread_slot(check: FunctionCheck, words: List[String]) -> String?:
             return "tls:{number}"
     return none
 
-## run a block, and add the blocks that can run after it to the work.
-fn run_block(check: FunctionCheck, block: Block, state: State, work: List[Arrival]) -> Int!Undecided:
+## forget the temps that nothing reads again, so that a join doesn't take one for the
+## owner of a count. a temp that is the only slot with an object stays, because the
+## object's count would have no name without it.
+fn forget_dead(state: State, temps: Set[String], live: Set[String]):
+    mut dead: List[String] := []
+    mut held_elsewhere: Set[String] := {}
+    for slot, held in state.slots:
+        if temps.contains(slot) and not live.contains(slot):
+            dead.push(slot)
+        else:
+            held_elsewhere.add(held)
+    for slot in dead:
+        if not is_object(state.slots[slot]) or held_elsewhere.contains(state.slots[slot]):
+            state.slots.remove(slot)
+
+## run the lines of a block, and say whether the function returned there.
+fn run_lines(check: FunctionCheck, block: Block, state: State) -> Bool!Undecided:
     transfer := new_transfer(check, state)
     for at in block.start..block.end:
         if transfer.run(check.function.body[at])!:
-            return 0
+            return true
+    return false
+
+## add the blocks that can run after this one to the work.
+fn go_on(check: FunctionCheck, block: Block, state: State, work: List[Arrival]):
     place := "the end of {block.label}"
     if block.next.len() == 2:
         test_register := check.function.body[block.end - 1][1]
@@ -185,11 +210,10 @@ fn run_block(check: FunctionCheck, block: Block, state: State, work: List[Arriva
                 branch := if side == 0: state.copy() else: state
                 settle_branch(branch, test_register, side == 0)
                 work.push(Arrival(block: next, boundary: boundary_of(check, branch, place)))
-            return 0
+            return
     boundary := boundary_of(check, state, place)
     for next in block.next:
         work.push(Arrival(block: next, boundary: boundary))
-    return 0
 
 fn says_something(state: State, register: String) -> Bool:
     if state.conditional_takes.contains_key(register) or state.null_tests.contains_key(register) or state.object_in(register) != none:

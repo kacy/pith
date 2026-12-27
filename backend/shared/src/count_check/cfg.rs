@@ -1,6 +1,7 @@
 //! Reusable basic-block and successor-graph builders for IR function bodies.
 
-use std::collections::HashMap;
+use super::ir::operands;
+use std::collections::{HashMap, HashSet};
 
 /// Split a function body at `label` boundaries into basic blocks, their
 /// successor indices, and their block names (`"entry"` plus each label name).
@@ -51,6 +52,58 @@ pub(super) fn split_blocks<'a, 'b>(
         succ.push(next);
     }
     (blocks, succ, names)
+}
+
+/// Which of `slots` can still be read after each block, before a store gives them
+/// another value. To use a register loaded from a slot is to read the slot.
+pub(super) fn live_after<'a>(
+    blocks: &[Vec<&[&'a str]>],
+    succ: &[Vec<usize>],
+    slots: &HashSet<&'a str>,
+) -> Vec<HashSet<&'a str>> {
+    let loaded: HashMap<&str, &str> = blocks
+        .iter()
+        .flatten()
+        .filter(|ins| ins[0] == "load" && ins.len() >= 3 && slots.contains(ins[2]))
+        .map(|ins| (ins[1], ins[2]))
+        .collect();
+    // what each block reads before it writes, and what it writes
+    let effects: Vec<(HashSet<&str>, HashSet<&str>)> = blocks
+        .iter()
+        .map(|block| {
+            let (mut reads, mut writes) = (HashSet::new(), HashSet::new());
+            for ins in block.iter().rev() {
+                if ins[0] == "store" && ins.len() >= 3 && slots.contains(ins[1]) {
+                    reads.remove(ins[1]);
+                    writes.insert(ins[1]);
+                }
+                // a call can name the slot of a closure
+                if matches!(ins[0], "load" | "call") && ins.len() >= 3 && slots.contains(ins[2]) {
+                    reads.insert(ins[2]);
+                }
+                reads.extend(operands(ins).iter().filter_map(|reg| loaded.get(reg)));
+            }
+            (reads, writes)
+        })
+        .collect();
+    let mut after = vec![HashSet::new(); blocks.len()];
+    let mut changed = !slots.is_empty();
+    while changed {
+        changed = false;
+        for at in (0..blocks.len()).rev() {
+            let mut live: HashSet<&str> = HashSet::new();
+            for &next in &succ[at] {
+                let (reads, writes) = &effects[next];
+                live.extend(reads);
+                live.extend(after[next].difference(writes));
+            }
+            if live.len() > after[at].len() {
+                after[at] = live;
+                changed = true;
+            }
+        }
+    }
+    after
 }
 
 /// Split a function body at both `label` instructions and immediately after

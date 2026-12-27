@@ -156,6 +156,24 @@ pub fn read_marked_ir(ir_text: String) -> MarkedIr!:
                 function.body.push(words)
     return ir
 
+## the registers that an instruction reads.
+pub fn operands(words: List[String]) -> List[String]:
+    count := words.len()
+    match words[0]:
+        "call" | "calli" if count > 5 => return words.slice(5, count)
+        "callc" if count > 4 =>
+            mut read := words.slice(5, count)
+            read.push(words[2])
+            return read
+        "salloc" if count > 4 => return words.slice(4, count)
+        "rcall" if count > 6 => return words.slice(6, count)
+        "sstore" if count > 3 => return [words[1], words[3]]
+        "store" | "field" | "optval" | "optflag" | "ret2" if count > 2 => return [words[2]]
+        "concat" | "eq" | "neq" | "lt" | "gt" | "lte" | "gte" | "add" | "sub" | "mul" | "div" if count > 3 => return [words[2], words[3]]
+        "concatn" | "appendn" if count > 3 => return words.slice(3, count)
+        "ret" | "brif" if count > 1 => return [words[1]]
+        _ => return []
+
 ## the ir with its line ends written as `;`, for tests.
 pub fn marked_ir_of(text: String) -> MarkedIr!:
     return read_marked_ir(text.replace(";", "\n"))!

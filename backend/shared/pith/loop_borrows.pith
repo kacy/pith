@@ -7,9 +7,9 @@
 # value, as `writes.pith` finds them. for a loop variable that is within the loop's
 # body, and for a binding from there to the end of the function.
 #
-# a list loop holds a count on what it walks. a binding, or a loop over the values of
-# a map, has only the name that it reads from, so giving that name another value, or
-# releasing it, ends the borrow too.
+# what matters is where the value lives (`homes.pith`): a write to a field can't drop
+# what a list holds. the names that keep it there end the borrow too, when they get
+# another value or are released.
 #
 # one binding needs no such walk: a field of a parameter that the function never
 # stores to, when no store in the module writes a field of that name. the caller's
@@ -17,9 +17,9 @@
 
 from blocks import Block, all_blocks
 from facts import Facts
+from homes import Home, home_of
 from marked_ir import Function, MarkedIr, operands
-from register_kinds import is_plain_data
-from writes import Writes, find_writes, until
+from writes import ANYWHERE, Writes, find_writes, until
 
 ## "function: problem" for each borrowed name that is read too late.
 pub fn check_loop_borrows(facts: Facts, ir: MarkedIr) -> List[String]:
@@ -49,21 +49,25 @@ fn dropped_by(facts: Facts, writes: Writes, function: Function, place: Int, name
     if end <= bound:
         return none
     region := body.slice(bound + 1, end)
-    # a list loop's own slot holds a count on what it walks
-    has_source := not source.starts_with(facts.loop_source)
+    mut home := home_of(function, writes.globals(), name)
+    if not source.starts_with(facts.loop_source):
+        home.keepers.add(source)
+        # the entries that a map's loop walks have no count of the values
+        if is_loop_variable:
+            home.places = ANYWHERE
     mut borrow := Borrow(
         facts: facts,
         writes: writes,
         place: place,
         name: name,
         region: region,
-        source: if has_source: source else: "",
-        is_in_list_or_field: not is_loop_variable and reads_list_or_field(body, word(body[bound], 2)),
-        from_source: {}
+        first: bound + 1,
+        home: home,
+        from_keeper: {}
     )
     for words in region:
-        if has_source and words[0] == "load" and words.len() > 2 and words[2] == source:
-            borrow.from_source.add(words[1])
+        if words[0] == "load" and words.len() > 2 and home.keepers.contains(words[2]):
+            borrow.from_keeper.add(words[1])
     dropper := borrow.find_dropper()
     return if dropper < 0: none else: region[dropper]
 
@@ -99,14 +103,6 @@ fn end_of_loop(facts: Facts, body: List[List[String]], name: String) -> Int:
         return -1
     return last_position_of(body, body.len(), "jmp", body[head][1])
 
-## whether this register was read from a list or a struct field.
-fn reads_list_or_field(body: List[List[String]], register: String) -> Bool:
-    for words in body:
-        if word(words, 1) == register:
-            if words[0] == "field" or words[0] == "call" and word(words, 2).starts_with("pith_list_get"):
-                return true
-    return false
-
 ## one borrowed name, and the part of the function that may read it.
 struct Borrow:
     facts: Facts
@@ -114,13 +110,11 @@ struct Borrow:
     place: Int
     name: String
     region: List[List[String]]
-    ## the name that alone keeps the value alive, or nothing
-    source: String
-    ## whether the value lives in a list or a struct. a write to a map can't reach
-    ## it there: what a map gives up is a count of its own.
-    is_in_list_or_field: Bool
-    ## the registers loaded from the source
-    from_source: Set[String]
+    ## the place of the region's first line in the function
+    first: Int
+    home: Home
+    ## the registers loaded from the names that keep the value alive
+    from_keeper: Set[String]
 
 ## what is known at the start of a block, from all the paths to it.
 struct Arriving:
@@ -179,7 +173,7 @@ impl Borrow:
         for at in block.start..block.end:
             words := self.region[at]
             self.step(now, words)
-            if now.dropper < 0 and self.drops(words):
+            if now.dropper < 0 and self.drops(at):
                 start.own_dropper = at
                 now.dropper = at
             if at == start.own_dropper:
@@ -199,31 +193,18 @@ impl Borrow:
                 now.dropper = at
         return -1
 
-    fn drops(words: List[String]) -> Bool:
-        is_write := self.writes.is_write(self.place, words)
-        if self.source == "":
-            return is_write
-        if self.gives_up_source(words):
-            return true
-        if not is_write or not self.is_in_list_or_field or not self.is_map_call(words):
-            return is_write
-        # a displaced value of the map could still run a destructor that writes
-        # anywhere. every value of a map has the kind of the one going in
-        return self.writes.has_writing_destructor and not is_plain_data(self.writes.kind_in(self.place, word(words, 7)))
+    fn drops(at: Int) -> Bool:
+        places := self.writes.places_at(self.place, self.first + at)
+        return bit_and(places, self.home.places) != 0 or self.gives_up_keeper(self.region[at])
 
-    ## whether the source gets another value, or what was read from it is released.
-    fn gives_up_source(words: List[String]) -> Bool:
+    ## whether a name that keeps the value alive gets another value, or what was read
+    ## from it is released.
+    fn gives_up_keeper(words: List[String]) -> Bool:
         if words[0] == "store":
-            return word(words, 1) == self.source
+            return self.home.keepers.contains(word(words, 1))
         if words[0] != "call" or words.len() < 6:
             return false
-        return (words[2].contains("release") or self.facts.is_emitted_release(words[2])) and self.from_source.contains(words[5])
-
-    fn is_map_call(words: List[String]) -> Bool:
-        callee := word(words, 2)
-        if words[0] != "call" or not self.facts.runtime.contains_key(callee):
-            return false
-        return callee.starts_with("map_") or callee.starts_with("pith_map_")
+        return (words[2].contains("release") or self.facts.is_emitted_release(words[2])) and self.from_keeper.contains(words[5])
 
     ## follow the borrowed value and the counts taken of it through an instruction.
     fn step(now: Arriving, words: List[String]):

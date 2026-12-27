@@ -24,6 +24,10 @@ pub struct Function:
     ## the field each `mark sets FIELD` names, by the line in `body` of the store
     ## that follows it
     pub sets: Map[Int, String]
+    ## those of the stores above whose field holds a number or a bool
+    pub plain_sets: Set[Int]
+    ## the kind of the elements of the list in a register, from `mark holds`
+    pub holds: Map[String, String]
     ## whether it has a mark that says something about its locals
     pub is_marked: Bool
     ## its lines, cut into words, without the marks
@@ -82,6 +86,8 @@ fn new_function(words: List[String]) -> Function:
         mixed: {},
         borrows: [],
         sets: {},
+        plain_sets: {},
+        holds: {},
         is_marked: false,
         body: []
     )
@@ -91,9 +97,14 @@ fn read_mark(function: Function, words: List[String]):
         return
     name := words[2]
     if words[1] == "sets":
-        # this says nothing about the locals, so the balance rule still can't check a
-        # function that has no other marks
+        # this and `holds` say nothing about the locals, so the balance rule still can't
+        # check a function that has no other marks
         function.sets[function.body.len()] = name
+        if words.len() > 3 and (words[3] == "int" or words[3] == "float" or words[3] == "bool"):
+            function.plain_sets.add(function.body.len())
+        return
+    if words[1] == "holds" and words.len() > 3:
+        function.holds[name] = words[3]
         return
     function.is_marked = true
     if words[1] == "mixed":

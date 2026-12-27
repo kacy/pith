@@ -1,4 +1,4 @@
-use super::loop_borrows::runtime_call_writes;
+use super::loop_borrows::evicts_from;
 use super::*;
 
 fn check(ir: &str) -> CountReport {
@@ -139,9 +139,9 @@ endfunc
 
 #[test]
 fn a_byte_buffer_call_drops_no_stored_value() {
-    assert!(!runtime_call_writes("byte_buffer_take_bytes"));
-    assert!(!runtime_call_writes("byte_buffer_clear"));
-    assert!(runtime_call_writes("list_clear"));
+    assert_eq!(evicts_from("byte_buffer_take_bytes"), 0);
+    assert_eq!(evicts_from("byte_buffer_clear"), 0);
+    assert_ne!(evicts_from("list_clear"), 0);
 }
 
 #[test]
@@ -1077,18 +1077,34 @@ fn a_borrowed_loop_variable_read_after_a_clear_is_reported() {
 }
 
 #[test]
-fn a_call_into_a_function_that_writes_a_global_counts_as_a_drop() {
-    let writer = "global __g_items list\nfunc bump 0 void\nload 1 __g_items\nstore __g_items 1\niconst 2 0\nret 2\nendfunc\n";
-    let keeper = "func peek 0 int\niconst 1 7\nret 1\nendfunc\n";
-    let calls = |callee: &str| {
-        format!(
-            "{writer}{keeper}{}",
-            SUM_NAMES.replace("load 11 __loopvar_0_n\n", &format!("call 30 {callee} int 0\nload 11 __loopvar_0_n\n"))
-        )
+fn a_loop_variable_borrows_until_its_list_can_lose_it() {
+    let functions = "global __g_items list\nfunc bump 0 void\nload 1 __g_items\nstore __g_items 1\niconst 2 0\nret 2\nendfunc\n\
+        func empty 0 void\nload 1 __g_items\ncall 2 list_clear void 1 1\niconst 3 0\nret 3\nendfunc\n\
+        func peek 0 int\niconst 1 7\nret 1\nendfunc\n";
+    let calls = |callee: &str, walked: &str, marks: &str| {
+        let ir = SUM_NAMES
+            .replace("load 11 __loopvar_0_n\n", &format!("call 30 {callee} int 0\nload 11 __loopvar_0_n\n"))
+            .replace("load 2 xs\n", &format!("load 2 {walked}\n"))
+            .replace("mark kind sum int\n", &format!("mark kind sum int\n{marks}"));
+        borrow_problems(&format!("{functions}{ir}")).len()
     };
-    assert_eq!(borrow_problems(&calls("bump")).len(), 1);
-    // a function that writes nothing keeps the borrow good
-    assert!(borrow_problems(&calls("peek")).is_empty());
+    // the caller keeps the list, and a write to a global takes nothing out of it
+    assert_eq!(calls("bump", "xs", ""), 0);
+    assert_eq!(calls("empty", "xs", ""), 1);
+    // a global keeps its list only until the next write, unless the loop has a count
+    assert_eq!(calls("bump", "__g_items", ""), 1);
+    assert_eq!(calls("bump", "__g_items", "mark owns __for_iter_0 list\n"), 0);
+    assert_eq!(calls("empty", "__g_items", "mark owns __for_iter_0 list\n"), 1);
+    assert_eq!(calls("peek", "__g_items", ""), 0);
+}
+
+#[test]
+fn a_loop_variable_does_not_outlast_the_local_that_keeps_its_list() {
+    let ir = SUM_NAMES.replace("load 2 xs\n", "load 40 xs\ncall 41 pith_list_retain_handle void 1 40\nstore ys 40\nload 2 ys\n");
+    let ir = ir.replace("mark kind sum int\n", "mark kind sum int\nmark owns ys list\n");
+    assert!(borrow_problems(&ir).is_empty());
+    let replaced = ir.replace("load 11 __loopvar_0_n\n", "load 42 ys\niconst 43 0\nstore ys 43\ncall 44 pith_list_release_handle void 1 42\nload 11 __loopvar_0_n\n");
+    assert_eq!(borrow_problems(&replaced).len(), 1);
 }
 
 // fn count(plan: Plan) -> Int:
@@ -1128,6 +1144,22 @@ fn a_field_nothing_writes_lasts_as_long_as_the_parameter_it_is_read_from() {
     assert_eq!(borrow_problems(&with_store("mark sets names\n")).len(), 1);
     // a store that doesn't name its field could be to any of them
     assert_eq!(borrow_problems(&with_store("")).len(), 1);
+}
+
+#[test]
+fn a_number_stored_in_a_field_drops_nothing() {
+    let calls_change = |mark: &str| {
+        let ir = FIELD_OF_A_PARAMETER
+            .replace("param plan\n", "param other\nload 9 other\nstore plan 9\n")
+            .replace("call 3 empty_shelf void 0\n", "call 3 change void 2 1 2\n");
+        borrow_problems(&format!(
+            "{ir}\nfunc change 2 void\nparam plan\nparam v\nload 1 plan\nload 2 v\n{mark}sstore 1 1 2\niconst 3 0\nret 3\nendfunc\n"
+        ))
+        .len()
+    };
+    assert_eq!(calls_change("mark sets size int\n"), 0);
+    assert_eq!(calls_change("mark sets title string\n"), 1);
+    assert_eq!(calls_change("mark sets title\n"), 1);
 }
 
 #[test]
@@ -1201,21 +1233,52 @@ fn a_borrowed_binding_read_after_its_element_can_be_dropped_is_reported() {
     assert!(borrow_problems(&into_a_map).is_empty());
     let from_a_map = into_a_map.replace("call 3 pith_list_get_value_strict", "call 3 map_get_strict");
     assert_eq!(borrow_problems(&from_a_map).len(), 1);
-    let writing_drop = "global __g_seen int\nfunc m___dtor_T 1 void\nparam p\niconst 1 1\nstore __g_seen 1\n\
-        iconst 2 0\nret 2\nendfunc\nfunc make 0 int\niconst 1 1\ncall 2 pith_struct_alloc struct 1 1\n\
-        funcref 3 m___dtor_T\ncall 4 pith_struct_set_dtor void 2 2 3\nret 2\nendfunc\n";
-    assert_eq!(borrow_problems(&format!("{writing_drop}{into_a_map}")).len(), 1);
+    let with_drop = |write: &str, rest: &str| {
+        borrow_problems(&format!(
+            "global __g_seen list\nfunc m___dtor_T 1 void\nparam p\nload 1 __g_seen\n{write}\n\
+            iconst 2 0\nret 2\nendfunc\nfunc make 0 int\niconst 1 1\ncall 2 pith_struct_alloc struct 1 1\n\
+            funcref 3 m___dtor_T\ncall 4 pith_struct_set_dtor void 2 2 3\nret 2\nendfunc\n{rest}"
+        ))
+        .len()
+    };
+    let clears = "call 3 list_clear void 1 1";
+    assert_eq!(with_drop(clears, &into_a_map), 1);
+    assert_eq!(with_drop("store __g_seen 1", &into_a_map), 0);
     let plain_value = into_a_map.replace(
         "call 9 map_insert void 3 2 2 5",
         "call 20 pith_list_len int 1 1\ncall 9 map_insert void 3 2 2 20",
     );
-    assert!(borrow_problems(&format!("{writing_drop}{plain_value}")).is_empty());
+    assert_eq!(with_drop(clears, &plain_value), 0);
     // releasing it after the last read is what the exit cleanup does
     let at_exit = BORROWED_ROW.replace(
         "ret 8\n",
         "load 9 grid\ncall 10 pith_list_release_handle void 1 9\nret 8\n",
     );
     assert!(borrow_problems(&at_exit).is_empty());
+}
+
+#[test]
+fn a_destructor_that_releases_a_list_drops_what_the_list_holds() {
+    // `Box` holds a list. the destructor of `T` clears a global list
+    let releases_a_box = |mark: &str| {
+        let row = BORROWED_ROW
+            .replace("load 7 row\n", "load 20 box\ncall 21 pith_struct_release void 1 20\nload 7 row\n")
+            .replace("mark kind row list\n", "mark kind row list\nmark kind box Box\n");
+        borrow_problems(&format!(
+            "global __g_seen list\nstruct Box 1\nstruct T 1\n\
+            func m___dtor_T 1 void\nparam p\nload 1 __g_seen\ncall 2 list_clear void 1 1\niconst 3 0\nret 3\nendfunc\n\
+            func m___dtor_Box 1 void\nparam p\nload 1 p\nfield 2 1 0 unknown items\n{mark}\
+            call 3 pith_list_release_handle void 1 2\niconst 4 0\nret 4\nendfunc\n\
+            func make 0 void\niconst 1 1\ncall 2 pith_struct_alloc struct 1 1\nfuncref 3 m___dtor_T\n\
+            call 4 pith_struct_set_dtor void 2 2 3\nfuncref 5 m___dtor_Box\ncall 6 pith_struct_set_dtor void 2 2 5\n\
+            iconst 7 0\nret 7\nendfunc\n{row}"
+        ))
+        .len()
+    };
+    assert_eq!(releases_a_box("mark holds 2 int\n"), 0);
+    assert_eq!(releases_a_box("mark holds 2 T\n"), 1);
+    // without the mark the list may hold anything
+    assert_eq!(releases_a_box(""), 1);
 }
 
 // a loop that binds the row again on every pass reads the new element, so a

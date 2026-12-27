@@ -1,19 +1,28 @@
-# writes.pith - which functions of a module can drop a stored value
+# writes.pith - where each function of a module can take a stored value out of
 #
 # a function can when it writes a field or a global, changes a container, calls
 # something this program can't see into, or calls a function that can. a release can
-# only when it may run a destructor that does.
+# only through a destructor of the program's.
+#
+# the place matters. what a list holds stays when a field or a map is written.
 
 from facts import Facts
 from marked_ir import Function, MarkedIr
-from register_kinds import register_kinds
 
 ## the kinds that are not the name of a struct in the program.
 OTHER_KINDS := {
-    "", "unknown", "void", "int", "float", "bool", "string", "bytes", "list", "list_string", "list_pod", "map", "map_int",
-    "map_string", "map_entries_pod", "opt_pod", "set", "set_int", "struct", "tuple", "closure", "optional", "result",
-    "result_reg", "channel", "task"
+    "", "unknown", "void", "int", "float", "bool", "string", "bytes", "list", "list_string", "map", "map_int", "set",
+    "set_int", "struct", "tuple", "closure", "optional", "result", "result_reg", "channel", "task"
 }
+
+## the places, as bits: a field of a struct, a global, a threadlocal, or what a closure
+## captured.
+pub FIELD := 1
+pub LIST := 2
+## a map or a set.
+pub MAP := 4
+## all of them, and whatever else may hold a value.
+pub ANYWHERE := FIELD + LIST + MAP
 
 pub struct Writes:
     facts: Facts
@@ -21,10 +30,10 @@ pub struct Writes:
     ## the destructors that the module registers, and the same by struct name
     destructors: Set[String]
     by_struct: Map[String, List[String]]
-    ## the functions that can drop a stored value
-    writers: Set[String]
-    ## whether a destructor is one of them
-    pub has_writing_destructor: Bool
+    ## where each function can take a value out of
+    places: Map[String, Int]
+    ## the same for all the destructors together
+    destructor_places: Int
     ## for each function, the registers that hold its own allocations. a store to a field
     ## of one fills a new struct, and drops nothing.
     fresh: List[Set[String]]
@@ -41,8 +50,8 @@ pub fn find_writes(facts: Facts, ir: MarkedIr) -> Writes:
         ir: ir,
         destructors: {},
         by_struct: {},
-        writers: {},
-        has_writing_destructor: false,
+        places: {},
+        destructor_places: 0,
         fresh: ir.functions.map(fn(function: Function) => fresh_allocations(function)),
         kinds: {},
         written_fields: none
@@ -50,7 +59,7 @@ pub fn find_writes(facts: Facts, ir: MarkedIr) -> Writes:
     for function in ir.functions:
         writes.find_destructors(function)
     writes.written_fields = writes.find_written_fields()
-    writes.find_writers()
+    writes.find_places()
     return writes
 
 fn fresh_allocations(function: Function) -> Set[String]:
@@ -75,6 +84,46 @@ fn has_plain_fields(facts: Facts, callee: String) -> Bool:
         if not "0sby".contains(letter):
             return false
     return true
+
+## where a runtime call can take a value out of a container, apart from what the
+## destructor of that value does.
+fn evicts_from(facts: Facts, callee: String) -> Int:
+    # a byte buffer holds no counted value
+    if callee.starts_with("byte_buffer_") or not facts.is_evicting(callee):
+        return 0
+    name := callee.strip_prefix("pith_").unwrap_or(callee)
+    if name.starts_with("list_"):
+        return LIST
+    if name.starts_with("map_") or name.starts_with("set_"):
+        return MAP
+    return if name.starts_with("tls_set") or name.starts_with("closure_set_env"): FIELD else: ANYWHERE
+
+## whether a value of this kind holds no other counted value.
+fn is_plain_data(kind: String) -> Bool:
+    return kind == "int" or kind == "float" or kind == "bool" or kind == "string" or kind == "bytes"
+
+## the kind of each register in a function, where the ir says it.
+fn register_kinds(function: Function) -> Map[String, String]:
+    mut kinds: Map[String, String] := {}
+    for words in function.body:
+        count := words.len()
+        mut register := ""
+        mut kind := ""
+        match words[0]:
+            "load" if count > 2 =>
+                register = words[1]
+                kind = function.raw_kinds.get(words[2]).unwrap_or("")
+            "call" if count > 3 =>
+                register = words[1]
+                kind = words[3]
+            "rcall" | "field" if count > 4 =>
+                register = if words[0] == "rcall": words[2] else: words[1]
+                kind = words[4]
+            _ => continue
+        kind = kind.strip_prefix("struct:").unwrap_or(kind)
+        if kind != "" and kind != "void" and kind != "unknown":
+            kinds[register] = kind
+    return kinds
 
 impl Writes:
     fn find_destructors(function: Function):
@@ -108,6 +157,9 @@ impl Writes:
         if not destructors.contains(destructor):
             destructors.push(destructor)
 
+    pub fn globals() -> Set[String]:
+        return self.ir.declared_globals
+
     ## whether the module has a function of this name.
     pub fn is_defined(name: String) -> Bool:
         return self.ir.function_names.contains(name)
@@ -131,94 +183,112 @@ impl Writes:
                     return none
         return written
 
-    fn find_writers():
+    fn find_places():
         mut has_changed := true
         while has_changed:
             has_changed = false
-            for function, place in self.ir.functions:
-                if self.writers.contains(function.name) or not self.can_write(function, place):
+            for function, at in self.ir.functions:
+                known := self.places.get(function.name).unwrap_or(0)
+                all := if known == ANYWHERE: known else: bit_or(known, self.function_places(function, at))
+                if all == known:
                     continue
-                self.writers.add(function.name)
-                if self.destructors.contains(function.name) and not self.is_helper(function.name):
-                    self.has_writing_destructor = true
+                self.places[function.name] = all
+                if self.destructors.contains(function.name):
+                    self.destructor_places = bit_or(self.destructor_places, all)
                 has_changed = true
 
-    ## a helper of the emitter's only takes its own argument apart, so it writes when
-    ## a destructor of the program's does.
-    fn can_write(function: Function, place: Int) -> Bool:
+    fn function_places(function: Function, place: Int) -> Int:
         if self.is_helper(function.name):
-            return self.helper_writes(function.name)
-        for words in function.body:
-            if self.is_write(place, words):
-                return true
-        return false
+            return self.helper_places(function.name)
+        mut all := 0
+        for i in 0..function.body.len():
+            all = bit_or(all, self.places_at(place, i))
+            if all == ANYWHERE:
+                break
+        return all
 
-    fn helper_writes(name: String) -> Bool:
-        if self.facts.is_emitted_unshare(name):
-            return false
-        if self.facts.is_stack_cascade(name) and has_plain_fields(self.facts, name):
-            return false
-        return self.has_writing_destructor
+    ## a helper of the emitter's takes its own argument apart, which only runs
+    ## destructors.
+    fn helper_places(name: String) -> Int:
+        if self.facts.is_emitted_unshare(name) or has_plain_fields(self.facts, name):
+            return 0
+        return self.destructor_places
 
-    ## whether an instruction of the function at `place` can drop a stored value.
-    pub fn is_write(place: Int, words: List[String]) -> Bool:
+    ## where the instruction at `at` in the function at `place` can take a value out of.
+    pub fn places_at(place: Int, at: Int) -> Int:
+        function := self.ir.functions[place]
+        words := function.body[at]
         count := words.len()
         match words[0]:
-            "sstore" => return count < 2 or not self.fresh[place].contains(words[1])
-            "store" if count > 1 => return self.ir.declared_globals.contains(words[1])
+            "sstore" =>
+                # a number over a number drops nothing
+                is_fresh := count > 1 and self.fresh[place].contains(words[1])
+                return if is_fresh or function.plain_sets.contains(at): 0 else: FIELD
+            "store" if count > 1 => return if self.ir.declared_globals.contains(words[1]): FIELD else: 0
             # a call through a register or a closure may run anything
-            "calli" | "callc" => return true
-            "call" => return count < 3 or self.call_writes(place, words[2], if count > 5: words[5] else: "")
-            "rcall" => return count < 4 or self.call_writes(place, words[3], if count > 6: words[6] else: "")
-            _ => return false
+            "calli" | "callc" => return ANYWHERE
+            "call" => return if count < 3: ANYWHERE else: self.call_places(place, words[2], words.slice(5, count))
+            "rcall" => return if count < 4: ANYWHERE else: self.call_places(place, words[3], words.slice(6, count))
+            _ => return 0
 
-    fn call_writes(place: Int, callee: String, argument: String) -> Bool:
+    fn call_places(place: Int, callee: String, arguments: List[String]) -> Int:
         if self.is_helper(callee):
-            return self.helper_writes(callee)
+            return self.helper_places(callee)
         if self.is_defined(callee):
-            return self.writers.contains(callee)
+            return self.places.get(callee).unwrap_or(0)
         # a function that the ownership table does not have may do anything
         if not self.facts.runtime.contains_key(callee):
-            return true
+            return ANYWHERE
         if callee.contains("retain"):
-            return false
+            return 0
         if callee.contains("release"):
-            if not self.has_writing_destructor or callee.contains("cstring") or callee.contains("bytes"):
-                return false
-            return self.release_writes(callee, self.kind_in(place, argument))
-        # a byte buffer holds no counted value
-        return not callee.starts_with("byte_buffer_") and self.facts.is_evicting(callee)
+            released := if arguments.is_empty(): "" else: arguments[0]
+            if callee.contains("list_release"):
+                if let elements = self.ir.functions[place].holds.get(released):
+                    return self.drop_places(elements)
+            return self.release_places(callee, self.kind_in(place, released))
+        places := evicts_from(self.facts, callee)
+        # every value of a container has the kind of the one going in
+        if places == 0 or arguments.len() > 2 and is_plain_data(self.kind_in(place, arguments[2])):
+            return places
+        return bit_or(places, self.destructor_places)
 
     ## the kind of a register in the function at `place`, or nothing.
-    pub fn kind_in(place: Int, register: String) -> String:
+    fn kind_in(place: Int, register: String) -> String:
         if not self.kinds.contains_key(place):
-            self.kinds[place] = register_kinds(self.facts, self.ir.functions[place])
+            self.kinds[place] = register_kinds(self.ir.functions[place])
         return self.kinds[place].get(register).unwrap_or("")
 
-    ## whether a release of a value of this kind may run a destructor that writes.
-    fn release_writes(callee: String, kind: String) -> Bool:
-        if callee.contains("list_release") or callee.contains("set_release") or callee.contains("map_release"):
-            # the keys of a `map_int` are numbers, and its values may be anything
-            if kind == "list_string" or kind == "list_pod" or kind == "set_int" or kind == "map_string":
-                return false
-        if callee != "pith_struct_release":
-            return true
-        if kind == "map_entries_pod" or kind == "opt_pod":
-            return false
+    ## what the destructors that a release of a value of this kind can run may do.
+    fn release_places(callee: String, kind: String) -> Int:
+        # strings and numbers have no destructor. the keys of a `map_int` are numbers too,
+        # but its values may be anything
+        if callee.contains("cstring") or callee.contains("bytes") or kind == "list_string" or kind == "set_int":
+            return 0
+        if callee != "pith_struct_release" or kind == "":
+            return self.destructor_places
+        return self.drop_places(kind)
+
+    ## what dropping a value of this kind may do.
+    fn drop_places(kind: String) -> Int:
+        if is_plain_data(kind):
+            return 0
         if OTHER_KINDS.contains(kind):
-            return true
+            return self.destructor_places
         generic := until(kind, "[")
         bare := generic.substring(generic.last_index_of(".") + 1, generic.len())
         for name in [kind, generic, bare]:
             if let destructors = self.by_struct.get(name):
+                mut all := 0
                 for destructor in destructors:
-                    if self.writers.contains(destructor):
-                        return true
-                return false
+                    all = bit_or(all, self.places.get(destructor).unwrap_or(0))
+                return all
         # an interface value has no struct declaration and no destructor of its own
         # name, so releasing one may run the destructor of any type behind it
         declared := self.ir.declared_structs
-        return not declared.is_empty() and not declared.contains(generic) and not declared.contains(bare)
+        if declared.is_empty() or declared.contains(generic) or declared.contains(bare):
+            return 0
+        return self.destructor_places
 
     ## whether a borrowed name holds nothing but fields of the parameter `source` that
     ## last the whole call.
@@ -257,7 +327,7 @@ pub fn until(text: String, mark: String) -> String:
     return if at < 0: text else: text.substring(0, at)
 
 ## the registers that a function stores in a slot.
-fn stores_to(function: Function, slot: String) -> List[String]:
+pub fn stores_to(function: Function, slot: String) -> List[String]:
     mut stored: List[String] := []
     for words in function.body:
         if words[0] == "store" and words.len() > 2 and words[1] == slot:

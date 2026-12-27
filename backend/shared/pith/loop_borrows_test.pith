@@ -38,11 +38,36 @@ test "a loop variable read after the list is cleared is reported":
     assert_eq(problems.len(), 1)
     assert(problems[0].contains("list_clear"))
 
-test "a call to a function that writes a global can drop a value":
-    writer := "global __g_items list; func bump 0 void; load 1 __g_items; store __g_items 1; iconst 2 0; ret 2; endfunc; "
-    keeper := "func peek 0 int; iconst 1 7; ret 1; endfunc; "
-    assert_eq(problem_count(writer + keeper + before_the_read("call 30 bump int 0; "))!, 1)
-    assert_eq(problem_count(writer + keeper + before_the_read("call 30 peek int 0; "))!, 0)
+# functions that write a global, clear the list in it, and do neither.
+WRITERS := text_of([
+    "global __g_items list",
+    "func bump 0 void; load 1 __g_items; store __g_items 1; iconst 2 0; ret 2; endfunc",
+    "func empty 0 void; load 1 __g_items; call 2 list_clear void 1 1; iconst 3 0; ret 3; endfunc",
+    "func peek 0 int; iconst 1 7; ret 1; endfunc"
+])
+
+# how many problems a call to `callee` makes in a loop over `walked`.
+fn problems_of_a_call(callee: String, walked: String, marks: String) -> Int!:
+    ir := with_change(before_the_read("call 30 {callee} int 0; "), "load 2 xs; ", "load 2 {walked}; ")
+    return problem_count(WRITERS + with_change(ir, "mark kind sum int; ", "mark kind sum int; {marks}"))!
+
+test "a loop variable borrows until its list can lose it":
+    # the caller keeps the list, and a write to a global takes nothing out of it
+    assert_eq(problems_of_a_call("bump", "xs", "")!, 0)
+    assert_eq(problems_of_a_call("empty", "xs", "")!, 1)
+    # a global keeps its list only until the next write, unless the loop has a count
+    assert_eq(problems_of_a_call("bump", "__g_items", "")!, 1)
+    assert_eq(problems_of_a_call("bump", "__g_items", "mark owns __for_iter_0 list; ")!, 0)
+    assert_eq(problems_of_a_call("empty", "__g_items", "mark owns __for_iter_0 list; ")!, 1)
+    assert_eq(problems_of_a_call("peek", "__g_items", "")!, 0)
+
+test "a loop variable does not outlast the local that keeps its list":
+    in_a_local := with_change(SUM_NAMES, "load 2 xs; ", "load 40 xs; call 41 pith_list_retain_handle void 1 40; store ys 40; load 2 ys; ")
+    ir := with_change(in_a_local, "mark kind sum int; ", "mark kind sum int; mark owns ys list; ")
+    assert_eq(problem_count(ir)!, 0)
+    read := "load 11 __loopvar_0_n; "
+    replaced := "load 42 ys; iconst 43 0; store ys 43; call 44 pith_list_release_handle void 1 42; {read}"
+    assert_eq(problem_count(with_change(ir, read, replaced))!, 1)
 
 # fn count(plan: Plan) -> Int:
 #     names := plan.names
@@ -66,6 +91,16 @@ test "a field that nothing writes lasts as long as the parameter it is read from
     assert_eq(problem_count(FIELD_OF_A_PARAMETER + writer_of_a_field("mark sets names; "))!, 1)
     # a store that does not name its field could be to any of them
     assert_eq(problem_count(FIELD_OF_A_PARAMETER + writer_of_a_field(""))!, 1)
+
+# the same, but `plan` is a local, and the call goes to the function above.
+fn change_in_a_call(mark: String) -> String:
+    local := with_change(FIELD_OF_A_PARAMETER, "param plan; ", "param other; load 9 other; store plan 9; ")
+    return with_change(local, "call 3 empty_shelf void 0; ", "call 3 change void 2 1 2; ") + writer_of_a_field(mark)
+
+test "a number stored in a field drops nothing":
+    assert_eq(problem_count(change_in_a_call("mark sets size int; "))!, 0)
+    assert_eq(problem_count(change_in_a_call("mark sets title string; "))!, 1)
+    assert_eq(problem_count(change_in_a_call("mark sets title; "))!, 1)
 
 test "a field borrow needs a parameter that keeps its value":
     read := "load 4 names; "
@@ -96,13 +131,17 @@ BORROWED_ROW := text_of([
     "mark kind row list; endfunc"
 ])
 
-# a destructor that writes a global, and a function that registers it.
-WRITING_DESTRUCTOR := text_of([
-    "global __g_seen int",
-    "func m___dtor_T 1 void; param p; iconst 1 1; store __g_seen 1; iconst 2 0; ret 2; endfunc",
-    "func make 0 int; iconst 1 1; call 2 pith_struct_alloc struct 1 1; funcref 3 m___dtor_T",
-    "call 4 pith_struct_set_dtor void 2 2 3; ret 2; endfunc"
-])
+# a destructor of `T` that does this to a list in a global, and a function that
+# registers it.
+fn destructor_that(write: String) -> String:
+    return text_of([
+        "global __g_seen list",
+        "func m___dtor_T 1 void; param p; load 1 __g_seen; {write}; iconst 2 0; ret 2; endfunc",
+        "func make 0 int; iconst 1 1; call 2 pith_struct_alloc struct 1 1; funcref 3 m___dtor_T",
+        "call 4 pith_struct_set_dtor void 2 2 3; ret 2; endfunc"
+    ])
+
+CLEARS := "call 3 list_clear void 1 1"
 
 # the function of `row`, with more in front of the last read of it.
 fn before_the_row(text: String) -> String:
@@ -126,10 +165,29 @@ test "a store in a map drops a value of a list only through a destructor":
     into_a_map := before_the_row("call 9 map_insert void 3 2 2 5")
     assert_eq(problem_count(into_a_map)!, 0)
     assert_eq(problem_count(with_change(into_a_map, "call 3 pith_list_get_value_strict", "call 3 map_get_strict"))!, 1)
-    assert_eq(problem_count(WRITING_DESTRUCTOR + into_a_map)!, 1)
+    assert_eq(problem_count(destructor_that(CLEARS) + into_a_map)!, 1)
+    assert_eq(problem_count(destructor_that("store __g_seen 1") + into_a_map)!, 0)
     # a map of numbers runs no destructor
     of_numbers := before_the_row("call 20 pith_list_len int 1 1; call 9 map_insert void 3 2 2 20")
-    assert_eq(problem_count(WRITING_DESTRUCTOR + of_numbers)!, 0)
+    assert_eq(problem_count(destructor_that(CLEARS) + of_numbers)!, 0)
+
+# a release of a `Box`, whose destructor releases a list after this mark. the
+# destructor of `T` clears a global list.
+fn release_of_a_box(mark: String) -> String:
+    row := before_the_row("load 20 box; call 21 pith_struct_release void 1 20")
+    destructor := text_of([
+        "struct Box 1; struct T 1; func m___dtor_Box 1 void; param p; load 1 p",
+        "field 2 1 0 unknown items; {mark}call 3 pith_list_release_handle void 1 2; iconst 4 0; ret 4; endfunc",
+        "func make_box 0 void; iconst 1 1; call 2 pith_struct_alloc struct 1 1; funcref 3 m___dtor_Box",
+        "call 4 pith_struct_set_dtor void 2 2 3; iconst 5 0; ret 5; endfunc"
+    ])
+    return destructor_that(CLEARS) + destructor + with_change(row, "mark kind row list; ", "mark kind row list; mark kind box Box; ")
+
+test "a destructor that releases a list drops what the list holds":
+    assert_eq(problem_count(release_of_a_box("mark holds 2 int; "))!, 0)
+    assert_eq(problem_count(release_of_a_box("mark holds 2 T; "))!, 1)
+    # without the mark the list may hold anything
+    assert_eq(problem_count(release_of_a_box(""))!, 1)
 
 test "a binding made again on each pass of a loop starts a new borrow":
     # so a write at the end of one pass does not reach the reads of the next

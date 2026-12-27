@@ -1,0 +1,68 @@
+# homes.pith - where a borrowed value lives
+#
+# something has to take a value out of the place it was read from before it can be
+# dropped, or let go of what that place is in. so this follows a value back through
+# the reads that it came from, up to the names that keep them all.
+
+from marked_ir import Function
+from writes import ANYWHERE, FIELD, LIST, stores_to
+
+pub struct Home:
+    ## bits, as in `writes.pith`
+    pub places: Int
+    ## the names that keep it there: each holds a count, or is a parameter, whose
+    ## count is the caller's
+    pub keepers: Set[String]
+
+## whether an instruction gives this register its value.
+fn makes(words: List[String], register: String) -> Bool:
+    if words.len() < 2:
+        return false
+    match words[0]:
+        "store" | "sstore" | "label" | "jmp" | "brif" | "ret" | "ret2" | "param" => return false
+        "rcall" if words.len() > 2 => return words[1] == register or words[2] == register
+        _ => return words[1] == register
+
+## the home of what a function stores in a slot.
+pub fn home_of(function: Function, globals: Set[String], slot: String) -> Home:
+    mut home := Home(places: 0, keepers: {})
+    mut registers := stores_to(function, slot)
+    # slots have names and registers have numbers, so one set does for both
+    mut seen := {slot}
+    mut next := 0
+    while next < registers.len():
+        register := registers[next]
+        next = next + 1
+        if seen.contains(register):
+            continue
+        seen.add(register)
+        makers := function.body.filter(fn(words: List[String]) => makes(words, register))
+        if makers.is_empty():
+            home.places = ANYWHERE
+        for words in makers:
+            match words[0]:
+                # a null or a literal
+                "iconst" | "strref" => continue
+                "field" if words.len() > 2 =>
+                    home.places = bit_or(home.places, FIELD)
+                    registers.push(words[2])
+                "call" if words.len() > 5 and words[2].starts_with("pith_list_get") =>
+                    home.places = bit_or(home.places, LIST)
+                    registers.push(words[5])
+                "load" if words.len() > 2 =>
+                    source := words[2]
+                    if globals.contains(source):
+                        home.places = bit_or(home.places, FIELD)
+                        home.keepers.add(source)
+                    elif function.owns.contains(source) or function.params.contains(source):
+                        home.keepers.add(source)
+                    elif not seen.contains(source):
+                        seen.add(source)
+                        stored := stores_to(function, source)
+                        if stored.is_empty():
+                            home.places = ANYWHERE
+                        for value in stored:
+                            registers.push(value)
+                _ =>
+                    home.places = ANYWHERE
+    return home

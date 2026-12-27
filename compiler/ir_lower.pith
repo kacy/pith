@@ -1307,18 +1307,16 @@ fn ir_emit_index_store(target_idx: Int, value_idx: Int, compound_op: String) -> 
 # ir_expr is the recursion root: every value-producing node comes
 # through here and leaves its result in a register. simple shapes are
 # handled inline; anything with control flow or ownership subtlety
-# gets its own ir_emit_* function below.
+# gets its own ir_emit_* function below. a long sum nests once per term, so
+# this stays one function: another frame here counts against the depth that
+# an 8 MiB stack has to hold (tooling/input_limits_check.sh).
 pub fn ir_expr(idx: Int) -> Int:
     node := get_node(idx)
     if node.line > 0:
         ir_emit_loc(node.line)
     if ir_interface_coercion(idx) >= 0:
         return ir_emit_interface_value(idx, ir_lower_hooks())
-    r := ir_expr_value(idx, node)
-    ir_emit_holds_mark(r, c_get_expr_type(idx))
-    return r
 
-fn ir_expr_value(idx: Int, node: Node) -> Int:
     if node.kind == "int_lit" or node.kind == "int" or node.kind == "integer":
         return ir_emit_int_literal(node)
 
@@ -1340,18 +1338,6 @@ fn ir_expr_value(idx: Int, node: Node) -> Int:
     if node.kind == "none_lit":
         return ir_emit_optional_none_value()
 
-    if node.kind == "ident":
-        if ir_loop_var_slot(node.value).len() == 0 and not ir_name_is_func_local(node.value) and not ir_name_is_threadlocal(node.value):
-            cval := ir_lookup_const_global(ir_resolve_storage_name(node.value))
-            if cval.len() > 0:
-                r := ir_reg()
-                ir_emit("iconst {r} {cval}")
-                return r
-        return ir_emit_ident_load(idx, node.value)
-
-    if node.kind == "self":
-        return ir_emit_ident_load(idx, "self")
-
     if node.kind == "unary":
         return ir_narrow_sized_result(idx, node.value, ir_emit_unary_expr(node))
 
@@ -1365,11 +1351,25 @@ fn ir_expr_value(idx: Int, node: Node) -> Int:
             return step_r
         return ir_narrow_sized_result(idx, node.value, ir_emit_binary_expr(node))
 
-    if node.kind == "call":
-        return ir_emit_static_call(idx, node, ir_lower_hooks(), ir_call_decode_hooks())
-
+    # everything above is a number, a string or a Bool. the shapes below can also
+    # give a container, and its mark says what is inside.
+    mut value_r := -1
+    if node.kind == "ident":
+        if ir_loop_var_slot(node.value).len() == 0 and not ir_name_is_func_local(node.value) and not ir_name_is_threadlocal(node.value):
+            cval := ir_lookup_const_global(ir_resolve_storage_name(node.value))
+            if cval.len() > 0:
+                r := ir_reg()
+                ir_emit("iconst {r} {cval}")
+                return r
+        value_r = ir_emit_ident_load(idx, node.value)
+    elif node.kind == "self":
+        value_r = ir_emit_ident_load(idx, "self")
+    elif node.kind == "call":
+        value_r = ir_emit_static_call(idx, node, ir_lower_hooks(), ir_call_decode_hooks())
     else:
-        return ir_expr_complex(idx, node)
+        value_r = ir_expr_complex(idx, node)
+    ir_emit_holds_mark(value_r, c_get_expr_type(idx))
+    return value_r
 
 fn ir_emit_field_access_expr(idx: Int, node: Node) -> Int:
     fname := node_value(idx)

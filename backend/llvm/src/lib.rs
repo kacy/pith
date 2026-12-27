@@ -153,6 +153,7 @@ const LAYOUT: &[(&str, i64)] = &[
     ("LIST_MAGIC", LIST_MAGIC as i64),
     ("LIST_LEN", LIST_IMPL_VALUES8_LEN_OFFSET as i64),
     ("LIST_PTR", LIST_IMPL_VALUES8_PTR_OFFSET as i64),
+    ("LIST_CAP", LIST_IMPL_VALUES8_CAP_OFFSET as i64),
     ("LIST_ELEM_SIZE", LIST_IMPL_ELEM_SIZE_OFFSET as i64),
     ("LIST_TAG", LIST_IMPL_TYPE_TAG_OFFSET as i64),
     ("LIST_TAG_PRIMITIVE", LIST_TYPE_TAG_PRIMITIVE as i64),
@@ -2512,6 +2513,7 @@ impl<'a> Func<'a> {
                 let slow = if name == "pith_cstring_byte_at_strict" { name } else { "pith_cstring_byte_at" };
                 Some((format!("call i64 @pith.str_byte({}, ptr @{slow})", words(args)), true))
             }
+            ("pith_list_push_value", 2) => void("list_push"),
             ("pith_struct_retain", 1) => void("struct_retain"),
             ("pith_cstring_retain", 1) => void("str_retain"),
             ("pith_struct_release", 1) => void("struct_release"),

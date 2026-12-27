@@ -142,6 +142,13 @@ fn a_float_is_read_from_its_list_as_one() {
 }
 
 #[test]
+fn a_push_is_inline_and_the_value_it_hands_over_a_call() {
+    let push = |name: &str| lowered(&program(&format!("load 1 xs\nload 2 n\ncall 3 {name} void 2 1 2\n")));
+    assert!(push("pith_list_push_value").contains("call void @pith.list_push(i64"));
+    assert!(push("pith_list_push_value_owned").contains("call void @pith_list_push_value_owned(i64"));
+}
+
+#[test]
 fn a_store_goes_unchecked_only_into_a_list_of_plain_words() {
     let f = lowered(&looping(PUT, STEP));
     assert_eq!((bounds_checks(&part(&f, 'F')), bounds_checks(&part(&f, 'L'))), (0, 1), "{f}");

@@ -300,6 +300,33 @@ define internal i1 @pith.list_settable(ptr %b, i64 %i) alwaysinline nounwind {
   ret i1 %ok
 }
 
+; append in place when the list holds plain words and has a spare slot, which
+; only a list of 8-byte elements ever has. anything else is the runtime's: a list
+; that owns counts, one that has to grow, and a handle that is no list. every new
+; list grows on its first push, so this call is a plain one and no cold copy that
+; saves all registers.
+define internal void @pith.list_push(i64 %l, i64 %v) alwaysinline nounwind {
+  %b = call ptr @pith.list_base(i64 %l)
+  %prim = call i1 @pith.list_plain(ptr %b)
+  %n = call i64 @pith.list_len8(ptr %b)
+  %cp = getelementptr i8, ptr %b, i64 {LIST_CAP}
+  %c = load i64, ptr %cp, align 8, !tbaa !1
+  %room = icmp ult i64 %n, %c
+  %ok = and i1 %prim, %room
+  br i1 %ok, label %f, label %s, !prof !9
+f:
+  %d = call ptr @pith.list_data(ptr %b)
+  %e = getelementptr inbounds i64, ptr %d, i64 %n
+  store i64 %v, ptr %e, align 8, !tbaa !2
+  %n1 = add nuw nsw i64 %n, 1
+  %lp = getelementptr i8, ptr %b, i64 {LIST_LEN}
+  store i64 %n1, ptr %lp, align 8, !tbaa !1
+  ret void
+s:
+  call void @pith_list_push_value(i64 %l, i64 %v), !tbaa !21
+  ret void
+}
+
 define internal i64 @pith.bytes_len(i64 %h) alwaysinline nounwind {
   %b = call ptr @pith.header(i64 %h, i64 {BYTES_HANDLE_ALIGN}, i64 {BYTES_MAGIC_OFFSET}, i32 {BYTES_MAGIC})
   %ok = icmp ne ptr %b, getelementptr inbounds (i8, ptr @PITH_INVALID_HANDLE_SENTINEL, i64 32)

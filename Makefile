@@ -2317,6 +2317,11 @@ ir-contract-regressions-only:
 	else \
 		echo "FAIL list query methods self-host"; fail=$$((fail+1)); \
 	fi; \
+	if timeout 15 ./compiler/ir_driver --combined tests/cases/test_unit_variants.pith | awk '/^iconst / { slots=$$3 } /^call / && $$3=="pith_struct_alloc" && slots==1 { bad=1 } /^call / && $$3=="pith_unit_variant" { seen=1 } END { exit bad || !seen }'; then \
+		pass=$$((pass+1)); echo "ok   a variant without fields allocates nothing"; \
+	else \
+		echo "FAIL a variant without fields allocates nothing"; fail=$$((fail+1)); \
+	fi; \
 	if timeout 15 ./compiler/ir_driver --combined tests/cases/test_map_count_result_fn.pith | grep -q 'map_add_or_insert'; then \
 		pass=$$((pass+1)); echo "ok   map count-if fuses in result-returning fn (#1130)"; \
 	else \

@@ -22,6 +22,7 @@ use std::collections::BTreeMap;
 mod balance;
 mod cfg;
 mod domain;
+mod handoff;
 mod ir;
 mod loop_borrows;
 mod report;
@@ -31,8 +32,9 @@ pub(crate) mod untagged_stores;
 mod tests;
 
 pub use balance::check_counts;
+pub use handoff::write_handoff;
 pub use loop_borrows::check_loop_borrows;
-pub use report::check_from_env;
+pub use report::{check_from_env, report};
 pub use untagged_stores::check_untagged_stores;
 
 /// Run all three count/borrow/untagged-store analyses over a single parsed IR

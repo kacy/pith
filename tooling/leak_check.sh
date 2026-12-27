@@ -311,7 +311,7 @@ cases=(
   tests/leaks/leak_http_head_read
   tests/leaks/leak_http_request_parse
   tests/leaks/leak_http_response_paths
-  tests/leaks/leak_http_client_pool
+  "tests/leaks/leak_http_client_pool PITH_GREEN_WORKERS=1"
   tests/leaks/leak_csv_encode
   tests/leaks/leak_markdown_render
   tests/leaks/leak_path_clean_count

@@ -396,17 +396,24 @@ the names of the emitter's helpers from a file that `handoff.rs` writes.
 
 The build itself never fails on a finding. It does fail when the checker can't be
 started, stops with an error, or prints no report. `make count-marks-check-only`,
-which CI runs, checks every corpus program and example with both versions. It
-fails on any unbalanced function or borrow finding, and on any difference between
-the two reports. A function the checker can't settle
-is counted as undecided and doesn't fail the target. Across the 883-program
-corpus (2026-12-04), 443,199 checked function instances balance, 0 are
-unbalanced, and 150 are undecided (99.97% balanced), with undecided cases
-limited to generic method calls without a summary, slots read past a join,
-values of unsettled kind, and raw word slots in JSON decoders. Subsequent
-hardening strengthened the checker with `tuple_stack` stack-shell leak
-detection and `loop_borrows` tracking across local aliases, `optflag` reads,
-and consuming calls.
+which CI runs, checks every corpus program and example, the IR emitter and the
+checker itself with both versions. It fails on any unbalanced function or borrow
+finding, and on any difference between the two reports. A function that the checker
+can't settle is undecided, which doesn't fail the target. On 2026-12-27 the target
+covered 942 programs: 137,311 functions balance, none is unbalanced, and 215 (0.16%)
+are undecided. Most of the undecided functions read a slot after two paths join or
+call a generic method without a summary.
+
+The checker has two known kinds of false alarm. `compiler/pith_main.pith`,
+`backend/llvm/pith/llvm_driver.pith` and three of the programs in `tools/` have them,
+so the target doesn't cover those:
+
+- A value can have a second count for a moment, between a retain and the store that
+  takes the count. When a branch comes between the two, the checker can give that
+  count to the temporary of an earlier `if` expression.
+- The kind `list` doesn't say what the elements are. When a program has a destructor
+  that writes to a field, the checker assumes that the release of any such list can
+  run it, and reports a borrowed value that is read afterwards.
 
 The checker models the register-pair ABI (`rcall`, `ret2`): the payload holds
 one count, the ok value's or the error's, and a plain ok payload holds it

@@ -332,7 +332,7 @@ f:
   store i64 %n1, ptr %lp, align 8, !tbaa !1
   ret void
 s:
-  call void @pith_list_push_value(i64 %l, i64 %v), !tbaa !21
+  call void @pith_list_push_value(i64 %l, i64 %v)
   ret void
 }
 

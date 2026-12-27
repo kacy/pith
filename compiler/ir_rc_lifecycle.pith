@@ -424,7 +424,8 @@ fn ir_select_value_is_binding(idx: Int, v: Int) -> Bool:
 # retained under as it lands in the temp, or "" where branches land as is. the
 # kinds are the ones every consumer retains a borrow of and releases an owned
 # value of the same way, so a branch retained here reads like a call result.
-# an optional or tuple whole is left out: its shells follow their own rules.
+# the shell of an optional or a tuple is retained as a whole. a result is left
+# out: its box has rules of its own.
 fn ir_branch_retain_kind(idx: Int) -> String:
     kind := ir_rc_kind(ir_infer_type(idx))
     if kind == "string" or kind == "list" or kind == "map" or kind == "set" or kind == "bytes":
@@ -433,8 +434,10 @@ fn ir_branch_retain_kind(idx: Int) -> String:
         return kind
     if kind == "tuple":
         tid := c_get_expr_type(idx)
-        if tid >= 0 and get_type_info(tid).kind == "tuple":
-            return "tuple"
+        if tid >= 0:
+            whole := get_type_info(tid).kind
+            if whole == "tuple" or whole == "optional":
+                return "tuple"
     return ""
 
 # the value nodes of a match or if expression's branches, skipping block arms
@@ -1208,6 +1211,21 @@ fn ir_match_pin_kind(match_idx: Int) -> String:
         i += 1
     return ""
 
+## whether a match owns the count of its subject, and has to release it: the
+## subject is a call's result, or a value the expression itself makes, as in
+## `match (mode, load(i)):`. a bound local's count belongs to the local's cleanup.
+pub fn ir_match_subject_is_owned(idx: Int) -> Bool:
+    node := get_node(idx)
+    if node.kind == "grouped" and node.children.len() > 0:
+        return ir_match_subject_is_owned(node.children[0])
+    if ir_expr_is_borrowed(idx):
+        return false
+    if node.kind == "tuple" or node.kind == "list" or node.kind == "map" or node.kind == "set" or node.kind == "struct_init":
+        return true
+    if node.kind == "binary" or node.kind == "interp" or node.kind == "string_interp":
+        return ir_rc_kind(ir_checked_type(idx)).len() > 0
+    return ir_optional_subject_is_owned(idx)
+
 # whether a pin has to release the fresh subject of a match: an arm binds a
 # view of it, or takes a tuple apart, and does not only read it in the ways
 # ir_match_alias_release follows. `match name(): "x" => ...; n => use(n)` leaked
@@ -1215,7 +1233,7 @@ fn ir_match_pin_kind(match_idx: Int) -> String:
 fn ir_match_owned_subject_needs_pin(node: Node) -> Bool:
     subj_idx := node.children[0]
     info := get_type_info(c_get_expr_type(subj_idx))
-    if info.kind == "optional" or info.kind == "result" or not ir_optional_subject_is_owned(subj_idx):
+    if info.kind == "optional" or info.kind == "result" or not ir_match_subject_is_owned(subj_idx):
         return false
     mut binds_view := false
     for i in 1..node.children.len():
@@ -2650,7 +2668,9 @@ pub fn ir_expr_is_fresh_optional_shell(expr_idx: Int) -> Bool:
     # count the upgrade took (ir_emit_weak_read)
     if ir_node_is_weak_field_read(expr_idx):
         return true
-    if ir_is_branching_expr_kind(en.kind):
+    # a field of an owned temporary, `show(load().name)`, takes a count of its
+    # own as the temporary goes
+    if ir_is_branching_expr_kind(en.kind) or en.kind == "field_access" or en.kind == "index":
         if ir_expr_is_borrowed(expr_idx):
             return false
         tid := c_get_expr_type(expr_idx)

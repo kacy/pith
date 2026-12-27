@@ -1,0 +1,145 @@
+# a push onto a list of plain words fills a spare slot in place. these pushes
+# start from lists that got empty or full in every way there is, and run next to
+# reads that must see them.
+
+struct Pair:
+    left: List[Int]
+    right: List[Float]
+
+fn sum(xs: List[Int]) -> Int:
+    mut total := 0
+    for x in xs:
+        total = total + x
+    return total
+
+fn fill(count: Int) -> List[Int]:
+    mut xs: List[Int] := []
+    for i in 0..count:
+        xs.push(i + 1)
+    return xs
+
+# the list grows while the loop asks how long it is.
+fn double_until(limit: Int) -> List[Int]:
+    mut xs := [1]
+    mut i := 0
+    while xs.len() < limit:
+        xs.push(xs[i] * 2)
+        i = i + 1
+    return xs
+
+# both names are one list, so a push through either shows in the other.
+fn push_both(a: List[Int], b: List[Int], count: Int) -> Int:
+    mut seen := 0
+    for i in 0..count:
+        a.push(i)
+        seen = seen + b.len()
+        b.push(i)
+        seen = seen + a[a.len() - 1]
+    return seen
+
+fn every_size_up_to_a_few_growths():
+    for count in 0..70:
+        xs := fill(count)
+        assert(xs.len() == count)
+        assert(sum(xs) == count * (count + 1) / 2)
+
+fn after_the_list_got_empty():
+    mut xs := fill(9)
+    xs.clear()
+    assert(xs.len() == 0)
+    xs.push(5)
+    assert_eq(xs, [5])
+    xs.pop()
+    xs.push(6)
+    xs.push(7)
+    assert_eq(xs, [6, 7])
+    xs.remove(0)
+    xs.remove(0)
+    for i in 0..20:
+        xs.push(i)
+    assert(xs.len() == 20)
+    assert(xs[19] == 19)
+
+fn after_calls_that_replace_or_reorder_the_elements():
+    mut xs := fill(3)
+    xs.extend([10, 20, 30, 40, 50, 60])
+    xs.push(4)
+    xs.reverse()
+    xs.push(9)
+    xs = xs.sort()
+    xs.push(0)
+    assert_eq(xs, [1, 2, 3, 4, 9, 10, 20, 30, 40, 50, 60, 0])
+    xs.extend(xs)
+    xs.push(77)
+    assert(xs.len() == 25)
+    assert(xs[24] == 77)
+
+fn a_slice_and_a_copy_get_their_own_slots():
+    xs := fill(6)
+    mut part := xs.slice(1, 4)
+    part.push(100)
+    assert_eq(part, [2, 3, 4, 100])
+    assert_eq(xs, [1, 2, 3, 4, 5, 6])
+
+fn a_loop_that_reads_what_it_pushes():
+    xs := double_until(12)
+    assert_eq(xs, [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048])
+
+fn two_names_for_one_list():
+    xs := fill(2)
+    assert(push_both(xs, xs, 10) == 165)
+    assert(xs.len() == 22)
+    ys: List[Int] := []
+    assert(push_both(xs, ys, 3) == 6)
+    assert(xs.len() == 25)
+    assert(ys.len() == 3)
+
+fn floats_and_bools():
+    mut floats: List[Float] := []
+    mut bools: List[Bool] := []
+    for i in 0..12:
+        floats.push(i.to_float() / 2.0)
+        bools.push(i % 3 == 0)
+    assert(floats[11] == 5.5)
+    assert(bools[9])
+    assert(not bools[10])
+
+fn elements_that_are_counted():
+    mut words: List[String] := []
+    mut rows: List[List[Int]] := []
+    for i in 0..20:
+        word := "word {i}"
+        words.push(word)
+        words.push(word)
+        rows.push(fill(i))
+    assert(words.len() == 40)
+    assert(words[39] == "word 19")
+    assert(sum(rows[19]) == 190)
+
+fn lists_in_a_struct():
+    pair := Pair(left: [], right: [])
+    for i in 0..40:
+        pair.left.push(i)
+        pair.right.push(0.25)
+    assert(sum(pair.left) == 780)
+    assert(pair.right.len() == 40)
+
+fn main():
+    every_size_up_to_a_few_growths()
+    print("ok: every size up to a few growths")
+    after_the_list_got_empty()
+    print("ok: after the list got empty")
+    after_calls_that_replace_or_reorder_the_elements()
+    print("ok: after calls that replace or reorder the elements")
+    a_slice_and_a_copy_get_their_own_slots()
+    print("ok: a slice and a copy get their own slots")
+    a_loop_that_reads_what_it_pushes()
+    print("ok: a loop that reads what it pushes")
+    two_names_for_one_list()
+    print("ok: two names for one list")
+    floats_and_bools()
+    print("ok: floats and bools")
+    elements_that_are_counted()
+    print("ok: elements that are counted")
+    lists_in_a_struct()
+    print("ok: lists in a struct")

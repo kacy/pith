@@ -3,6 +3,7 @@
 use crate::{emit, err, handoff, LlvmModule};
 use pith_backend_shared::options::{CompileOptions, TargetCpu};
 use pith_backend_shared::CompileError;
+use std::ffi::OsStr;
 use std::fmt::Display;
 use std::path::Path;
 use std::process::Command;
@@ -79,6 +80,20 @@ impl Tools {
         Ok(Tools { full: vec![clang()], cheap, assemble: step("o", "clang -c"), link: step("o", "ld -r"), jobs })
     }
 
+    /// An error for a tool that is not in `path`, before any work is done.
+    fn find_all(&self, path: &OsStr) -> Result<(), CompileError> {
+        let steps = self.full.iter().chain(&self.cheap).chain([&self.assemble, &self.link]);
+        for tool in steps.map(|step| &step.command[0]) {
+            if !env::split_paths(path).any(|directory| directory.join(tool).is_file()) {
+                return err(format!(
+                    "{tool} is not on the path. This backend needs clang, opt and llc from LLVM, and ld; \
+                     without PITH_BACKEND=llvm, pith needs none of them"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// The commands, a line each, for the Pith version.
     pub fn text(&self) -> String {
         let mut lines = vec![format!("jobs {}", self.jobs)];
@@ -139,6 +154,7 @@ fn run(command: &[String], inputs: &[&Path], output: &Path) -> Result<(), Compil
 /// `PITH_LLVM_DRIVER` names a build of the backend's Pith version to do it with,
 /// and `PITH_LLVM_COMPARE` does it both ways and wants the same object.
 pub fn build(ir_text: &str, dir: &Path) -> Result<usize, CompileError> {
+    Tools::from_env()?.find_all(&env::var_os("PATH").unwrap_or_default())?;
     let driver = setting("PITH_LLVM_DRIVER", "");
     if driver.is_empty() {
         return build_here(ir_text, dir);
@@ -169,4 +185,16 @@ fn build_here(ir_text: &str, dir: &Path) -> Result<usize, CompileError> {
         eprintln!("llvm: emit {emitted:?}, tools {:?}, {} modules", began.elapsed() - emitted, module.shards.len());
     }
     Ok(module.functions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_tool_is_named() {
+        let tools = Tools::from_env().unwrap();
+        let problem = tools.find_all(OsStr::new("/nowhere")).unwrap_err().to_string();
+        assert!(problem.contains("clang is not on the path"), "{problem}");
+    }
 }

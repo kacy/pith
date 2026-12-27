@@ -53,8 +53,8 @@ pub fn emit(ir_text: &str, shards: usize) -> Result<LlvmModule, CompileError> {
 /// of build only the other backend can make.
 fn emits_for(options: &CompileOptions) -> Result<bool, CompileError> {
     let address = matches!(options.sanitize_hooks, Some((load, _)) if load.starts_with("__asan"));
-    if options.sanitize_hooks.is_some() && !address || options.count_check.is_enabled() {
-        return err("PITH_SANITIZE=thread and PITH_CHECK_COUNTS need the cranelift backend".into());
+    if options.sanitize_hooks.is_some() && !address {
+        return err("PITH_SANITIZE=thread needs the cranelift backend".into());
     }
     Ok(address)
 }

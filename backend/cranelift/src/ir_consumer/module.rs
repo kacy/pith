@@ -24,33 +24,8 @@ use pith_backend_shared::ir_symbols::{
     CC_REGISTER_TRACERS, GLOBAL_SHADOW_PREFIX, INIT_GLOBALS, INIT_GLOBALS_PREFIX,
 };
 use pith_backend_shared::loop_calls::*;
-use pith_backend_shared::options::{CompileOptions, CountCheckMode};
+use pith_backend_shared::options::CompileOptions;
 use std::collections::{HashMap, HashSet};
-
-// the count checker's findings on stderr. the compiler only reports them;
-// a test or a tooling pass reads the lines and decides whether to fail.
-fn report_counts(report: &pith_backend_shared::count_check::CountReport, verbose: bool) {
-    eprintln!("{}", report.summary());
-    for p in &report.problems {
-        eprintln!("  unbalanced: {p}");
-    }
-    if !report.undecided_reasons.is_empty() {
-        let reasons: Vec<String> = report
-            .undecided_reasons
-            .iter()
-            .map(|(r, n)| format!("{n} {r}"))
-            .collect();
-        eprintln!("  undecided: {}", reasons.join(", "));
-    }
-    if verbose {
-        for d in &report.join_details {
-            eprintln!("  join: {d}");
-        }
-        for u in &report.undecided_names {
-            eprintln!("  undecided fn: {u}");
-        }
-    }
-}
 
 /// Compile IR text to native code via Cranelift, reading build knobs once from
 /// the environment via [`CompileOptions::from_env`].
@@ -70,25 +45,6 @@ pub fn compile_from_ir_with_options(
     runtime_funcs: &HashMap<String, FuncId>,
     options: &CompileOptions,
 ) -> Result<HashMap<String, FuncId>, CompileError> {
-    // the count checker reads the marks, so it runs before they are dropped
-    if options.count_check.is_enabled() {
-        let raw: Vec<&str> = ir_text.lines().collect();
-        let (report, loop_problems, untagged_problems) = pith_backend_shared::count_check::check_all(&raw);
-        report_counts(&report, options.count_check == CountCheckMode::Verbose);
-        for p in loop_problems {
-            eprintln!("  borrow: {p}");
-        }
-        for p in untagged_problems {
-            eprintln!("  borrow: {p}");
-        }
-        // `only` is for tools that want the report and nothing else, such as
-        // the mutation run that checks the checker
-        if options.count_check == CountCheckMode::Only {
-            return Err(CompileError::ModuleError(
-                "stopped after the count check (PITH_CHECK_COUNTS=only)".into(),
-            ));
-        }
-    }
     // `mark` lines are notes for the count checker and generate nothing. they
     // go before any pass reads the text, so they can't split a pattern the
     // rewrites below look for and change the code (see docs/ir-contract.md).

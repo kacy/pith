@@ -4,13 +4,11 @@
 use super::*;
 use crate::loops::MAX_BATCHED_LINES;
 use crate::runtime_info::{prelude, KEEPS_HEADERS, KEEPS_LISTS, TRAP};
-use pith_backend_shared::options::CountCheckMode;
 use pith_runtime::abi::{CSTRING_ALIGN, CSTRING_STATIC_MAGIC};
 use pith_runtime::backtrace::pack_loc;
 use std::collections::HashMap;
 
 const OPTIONS: CompileOptions = CompileOptions {
-    count_check: CountCheckMode::Off,
     green_preempt: true,
     quarantine: false,
     sanitize_hooks: None,
@@ -422,7 +420,6 @@ fn builds_it_cannot_make_are_refused() {
     let ir = looping("", STEP);
     let refused = |options| emit_with(&ir, 1, options).is_err();
     assert!(refused(CompileOptions { sanitize_hooks: Some(("__tsan_read8", "__tsan_write8")), ..OPTIONS }));
-    assert!(refused(CompileOptions { count_check: CountCheckMode::Summary, ..OPTIONS }));
     let checked = emitted(&ir, CompileOptions { sanitize_hooks: Some(("__asan_load8", "__asan_store8")), ..OPTIONS });
     assert!(checked.contains("attributes #0 = { sanitize_address"));
     // a name or an instruction it does not know is an error, not a guess

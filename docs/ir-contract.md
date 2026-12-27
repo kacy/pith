@@ -362,8 +362,8 @@ case, and `runtime/abi/runtime_ownership.txt` says how; `build.rs`
 refuses a runtime function without a row there.
 
 `PITH_CHECK_COUNTS=1 pith build file.pith` also runs the count checker
-(`backend/shared/src/count_check/`) on the marked IR before the
-backend drops the marks. It prints, on stderr, how many functions balance,
+(`backend/shared/src/count_check/`) on the marked IR before either
+backend reads it. It prints, on stderr, how many functions balance,
 how many don't, and how many it couldn't settle, with each unbalanced
 function and the instruction that made the count in question. It checks three
 rules:

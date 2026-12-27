@@ -24,6 +24,7 @@ mod cfg;
 mod domain;
 mod ir;
 mod loop_borrows;
+mod report;
 pub(crate) mod untagged_stores;
 
 #[cfg(test)]
@@ -31,6 +32,7 @@ mod tests;
 
 pub use balance::check_counts;
 pub use loop_borrows::check_loop_borrows;
+pub use report::check_from_env;
 pub use untagged_stores::check_untagged_stores;
 
 /// Run all three count/borrow/untagged-store analyses over a single parsed IR

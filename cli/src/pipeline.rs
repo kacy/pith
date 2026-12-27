@@ -122,6 +122,7 @@ pub(crate) fn object_from_ir(ir_text: &str) -> Result<(Vec<u8>, usize), String> 
         }
     }
     validate_combined_ir_contract(ir_text)?;
+    pith_backend_shared::count_check::check_from_env(ir_text).map_err(|e| format!("Error compiling: {}", e))?;
 
     match env::var("PITH_BACKEND").as_deref() {
         Ok("llvm") => return llvm_object(ir_text),

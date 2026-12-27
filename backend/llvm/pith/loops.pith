@@ -8,9 +8,9 @@
 
 from ir_text import op_of, targets
 from program import Program
-from runtime_info import is_releasing_store, length_reader
+from runtime_info import LIST, NO_ELEMENT, is_releasing_store, length_kind
 
-## longest loop that runs in batches, in ir lines.
+## longest loop worth another copy, in ir lines.
 MAX_BATCHED_LINES := 256
 
 ## `moved` for a line that finds the counter an unknown way from its start, and
@@ -34,9 +34,8 @@ pub struct Jumps:
 pub enum Bound:
     Variable(String)
     Constant(String)
-    ## the prelude function that reads a length, the variable it reads the length
-    ## of, and a constant to add
-    Length(String, String, Int)
+    ## the length of what a variable holds, by its kind, and a constant to add
+    Length(Int, String, Int)
 
 ## a loop whose counter goes up by one on every pass, tested against a bound that
 ## nothing in the loop changes.
@@ -59,6 +58,11 @@ pub struct Counted:
     pub moved: List[Int]
     ## whether a pass can leave by another way than the test
     pub is_early: Bool
+    ## whether a pass can call something, and so has to note that it did
+    pub has_calls: Bool
+    ## whether a batch may run in a copy without checks: a loop that is short, and
+    ## calls nothing that could change what the checks are about
+    pub is_copied: Bool
     pub lines: Span
 
 ## how a pass moves the counter, from one line on.
@@ -180,13 +184,13 @@ impl LoopReader:
         call := self.definition(register)
         if op_of(call) != "call" or not self.program.is_builtin(call[2], self.variables) or self.has_release():
             return none
-        reader := length_reader(call[2])
-        if reader == "":
+        kind := length_kind(call[2])
+        if kind == NO_ELEMENT:
             return none
         source := self.definition(call[5])
         if op_of(source) != "load" or not self.is_fixed(source[2]):
             return none
-        return Bound.Length(reader, source[2], more)
+        return Bound.Length(kind, source[2], more)
 
     fn bound(register: String) -> Bound?:
         words := self.definition(register)
@@ -244,7 +248,7 @@ impl LoopReader:
                 "" | "loc" | "load" | "iconst" | "label" | "lt" | "gt" | "lte" | "gte" | "subc" | "sub" =>
                     next = line + 1
                 "call" =>
-                    if length_reader(words[2]) == "" or not self.program.is_builtin(words[2], self.variables):
+                    if length_kind(words[2]) == NO_ELEMENT or not self.program.is_builtin(words[2], self.variables):
                         return -1
                 "jmp" =>
                     next = self.label(words[1])
@@ -350,7 +354,8 @@ impl LoopReader:
                 return none
             return Counted(
                 header: self.code[0][1], counter: compare.counter, bound: compare.bound, has_last: has_last, test_line: test_line, stay: stay,
-                exit: if tests_first: out else: "", steps: walk.steps, moved: walk.moved, is_early: self.has_other_exit(test_line), lines: Span(0, 0))
+                exit: if tests_first: out else: "", steps: walk.steps, moved: walk.moved, is_early: self.has_other_exit(test_line),
+                has_calls: false, is_copied: false, lines: Span(0, 0))
         return none
 
     ## a loop that tests before each pass.
@@ -406,7 +411,7 @@ impl LoopReader:
         return self.tested_last()
 
 ## whether a line calls something that is not a few inline instructions.
-fn calls_out(words: List[String], program: Program, variables: Set[String]) -> Bool:
+pub fn calls_out(words: List[String], program: Program, variables: Set[String]) -> Bool:
     return match op_of(words):
         "call" => not program.is_steady_call(words[2]) or variables.contains(words[2])
         "rcall" => words[3] != "pith_list_get_opt_pair" or not program.is_builtin(words[3], variables)
@@ -426,17 +431,64 @@ fn register_uses(code: List[List[String]]) -> Map[String, Span]:
                 used[register] = Span(line, line)
     return used
 
-## the innermost counted loops short enough, and free enough of calls, to run a
-## batch of passes unpolled, in order.
+## whether a pass can get from the start of a loop back to it without a call or an
+## inner loop on the way.
+fn has_quiet_pass(lines: List[List[String]], inner: List[Span], program: Program, variables: Set[String]) -> Bool:
+    header := lines[0][1]
+    mut reached: Set[String] := {}
+    reached.add(header)
+    mut is_quiet := false
+    for words, line in lines:
+        if is_inside(inner, line):
+            is_quiet = false
+            continue
+        match op_of(words):
+            "" => continue
+            "label" =>
+                if reached.contains(words[1]):
+                    is_quiet = true
+            "jmp" | "brif" =>
+                if is_quiet:
+                    for target in targets(words):
+                        if target == header:
+                            return true
+                        reached.add(target)
+                is_quiet = false
+            "ret" | "ret2" =>
+                is_quiet = false
+            _ =>
+                if is_quiet and calls_out(words, program, variables):
+                    is_quiet = false
+    return false
+
+fn is_inside(spans: List[Span], line: Int) -> Bool:
+    for span in spans:
+        if line >= span.start and line <= span.end:
+            return true
+    return false
+
+## the loops inside the one at an index, counted from its first line.
+fn inner_loops(loops: List[Span], index: Int) -> List[Span]:
+    outer := loops[index]
+    mut found: List[Span] := []
+    for i in index + 1..loops.len():
+        if loops[i].start > outer.end:
+            break
+        found.push(Span(loops[i].start - outer.start, loops[i].end - outer.start))
+    return found
+
+## the counted loops that can run a batch of passes unpolled, in order: the
+## innermost ones, and those with calls.
 pub fn counted_loops(code: List[List[String]], jumps: Jumps, program: Program, variables: Set[String]) -> List[Counted]:
     mut found: List[Counted] := []
     mut used: Map[String, Span] := {}
     for span, i in jumps.loops:
-        is_innermost := i + 1 == jumps.loops.len() or jumps.loops[i + 1].start > span.end
-        if not is_innermost or span.end - span.start + 1 > MAX_BATCHED_LINES:
-            continue
         lines := code.slice(span.start, span.end + 1)
-        if has_call_out(lines, program, variables):
+        inner := inner_loops(jumps.loops, i)
+        has_calls := has_call_out(lines, program, variables)
+        # next to an inner loop a poll costs nothing, unless a pass can go by it
+        is_worth := if has_calls: has_quiet_pass(lines, inner, program, variables) else: inner.is_empty()
+        if not is_worth:
             continue
         # one way in, and nothing computed in the loop used after it
         defined := definitions(code, span)
@@ -446,10 +498,28 @@ pub fn counted_loops(code: List[List[String]], jumps: Jumps, program: Program, v
             continue
         reader := LoopReader(program: program, variables: variables, code: lines, defined: defined, nothing: [])
         if let counted = reader.counted():
+            if has_calls and is_list_length(counted.bound) or has_step(lines, inner, counted.counter):
+                continue
+            counted.has_calls = has_calls
+            counted.is_copied = not has_calls and lines.len() <= MAX_BATCHED_LINES
+            counted.is_early = counted.is_early and counted.is_copied
             counted.test_line = counted.test_line + span.start
             counted.lines = span
             found.push(counted)
     return found
+
+fn is_list_length(bound: Bound) -> Bool:
+    return match bound:
+        Bound.Length(kind, _, _) => kind == LIST
+        _ => false
+
+## whether a line inside one of these spans stores to a variable.
+fn has_step(lines: List[List[String]], spans: List[Span], variable: String) -> Bool:
+    for span in spans:
+        for line in span.start..span.end + 1:
+            if op_of(lines[line]) == "store" and lines[line][1] == variable:
+                return true
+    return false
 
 fn has_call_out(lines: List[List[String]], program: Program, variables: Set[String]) -> Bool:
     for words in lines:

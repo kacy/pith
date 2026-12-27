@@ -193,17 +193,54 @@ fn a_loop_without_a_plain_counter_runs_checked() {
         ("tests against a global", looping(SUM, STEP).replace("load 3 n", "load 3 shared")),
         ("calls a closure", looping(&format!("{SUM}load 30 n\ncallc 31 30 int 0\n"), STEP)),
         ("grows a list", looping(&format!("{SUM}load 30 xs\ncall 31 pith_list_push_value void 2 30 30\n"), STEP)),
-        ("is too long to run unpolled", looping(&"load 30 n\n".repeat(MAX_BATCHED_LINES), STEP)),
         ("has a value used after it", looping(SUM, STEP).replace("load 98 t\nret 98", "ret 2")),
         ("has a second way in", looping(SUM, STEP).replace("label top", "load 40 n\nbrif 40 body top\nlabel top")),
     ];
-    let long = lowered(&looping(&"load 30 n\n".repeat(MAX_BATCHED_LINES - 20), STEP));
-    assert!(long.contains("\"O.top\":"), "{long}");
     for (why, ir) in cases {
         let f = lowered(&ir);
         assert_eq!(part(&f, 'O') + &part(&f, 'F') + &part(&f, 'V'), "", "{why}:\n{f}");
         assert!(polls(&f), "{why}:\n{f}");
     }
+}
+
+#[test]
+fn only_a_short_loop_gets_another_copy() {
+    for (lines, copied) in [(MAX_BATCHED_LINES - 40, true), (MAX_BATCHED_LINES, false)] {
+        let f = lowered(&looping(&format!("{SUM}{}", "load 30 n\n".repeat(lines)), STEP));
+        assert_eq!(f.contains("\"F.top\":"), copied, "{f}");
+        assert!(f.contains("\"O.top\":") && polls(&f), "{f}");
+    }
+}
+
+#[test]
+fn a_loop_polls_after_each_pass_that_called_something() {
+    let call = "load 31 xs\ncallc 32 31 int 0\n";
+    let rarely = format!("load 30 t\nbrif 30 rare on\nlabel rare\n{call}jmp on\nlabel on\n");
+    let f = lowered(&looping(&rarely, STEP));
+    let block = |label: &str| f.split(&format!("\"L.{label}\":\n")).nth(1).and_then(|b| b.split("\n\"").next()).unwrap_or("").to_string();
+    assert!(block("top").contains("store i1 false, ptr %\"c.top\""), "{f}");
+    assert!(block("rare").contains("store i1 true, ptr %\"c.top\""), "{f}");
+    assert!(block("on").contains("load i1, ptr %\"c.top\"") && block("on").contains("@pith.safepoint_if("), "{f}");
+    assert_eq!(part(&f, 'T') + &part(&f, 'F'), "", "{f}");
+    assert!(polls(&f), "{f}");
+    // with a call on every way, each pass polls as it always did
+    let f = lowered(&looping(call, STEP));
+    assert!(!f.contains("\"O.top\":") && polls(&f), "{f}");
+}
+
+#[test]
+fn a_string_that_a_loop_only_reads_is_looked_at_once() {
+    let read = "load 10 xs\nload 11 i\ncall 12 byte_at int 2 10 11\nstore t 12\nload 20 xs\ncall 21 string_len int 1 20\nload 31 ys\ncallc 32 31 int 0\n";
+    let f = lowered(&looping(read, STEP));
+    assert_eq!(f.matches("@pith.str_view(").count(), 1, "{f}");
+    assert!(part(&f, 'L').contains("@pith.str_byte({ptr, i64} %") && part(&f, 'L').contains("load {ptr, i64}, ptr %\"w.xs\""), "{f}");
+    // one that the loop sets is looked at in each pass, and one set before the
+    // loop once more there
+    let f = lowered(&looping(&format!("{read}load 40 ys\nstore xs 40\n"), STEP));
+    assert!(!f.contains("%\"w.xs\"") && part(&f, 'L').contains("@pith.str_view("), "{f}");
+    let f = lowered(&looping(read, STEP).replace("store i 1\n", "store i 1\nload 40 ys\nstore xs 40\n"));
+    let (_, set) = f.split_once("ptr %\"x.xs\", align 8\n  %v").expect("a store");
+    assert!(set.contains("ptr %\"w.xs\"") && f.matches("@pith.str_view(").count() == 2, "{f}");
 }
 
 #[test]

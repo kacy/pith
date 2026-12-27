@@ -13,9 +13,9 @@ import std.bytes as bytes
 from forks import Fork, Way, find_forks
 from inline_calls import fit_text, inline_form
 from ir_text import IrFunction, byte_at, decimal, integer_operand, op_of
-from loops import Bound, Counted, Jumps, Span, counted_loops, definitions, find_jumps
+from loops import Bound, Counted, Jumps, Span, calls_out, counted_loops, definitions, find_jumps
 from program import Forward, Program, symbol_of
-from runtime_info import BYTES, KEEPS_HEADERS, KEEPS_LISTS, LIST, NO_ELEMENT, RuntimeFunction, RuntimeInfo, element_kind, is_list_store, length_kind, view_reader
+from runtime_info import BYTES, KEEPS_HEADERS, KEEPS_LISTS, LIST, NO_ELEMENT, RuntimeFunction, RuntimeInfo, TEXT, element_kind, is_list_store, read_kind, view_reader
 from sizes import Access, Apart, BATCH, Element, Size, Sizes, new_sizes, scanned_elements
 
 ## fewest passes in a batch worth reading the elements for first.
@@ -50,6 +50,11 @@ struct LoopCopy:
 struct HeaderRead:
     variable: String
     kind: Int
+
+## the address and count of the bytes or text that a value holds.
+struct View:
+    kind: Int
+    value: String
 
 ## what each register holds.
 struct Registers:
@@ -99,10 +104,12 @@ struct Lowering:
     ## labels on rare paths
     cold: Set[String]
     is_terminated: Bool
-    ## small loops that call nothing, which poll once per batch, by header
+    ## loops that poll once per batch, by header
     counted: Map[String, Counted]
     ## the header of the counted loop that each line tests for
     tests: Map[Int, String]
+    ## the loops that have to know about the call on each line, by header
+    noted: Map[Int, List[String]]
     ## set while lowering an unchecked copy
     loop_copy: LoopCopy?
     ## the line being lowered
@@ -115,8 +122,12 @@ struct Lowering:
     filled: Map[Int, Int]
     ## the branches to run both ways of, by line
     forks: Map[Int, Fork]
-    ## the headers to read ahead of the loop that starts at each line
-    touches: Map[Int, List[HeaderRead]]
+    ## the lists whose headers to read ahead of the loop that starts at each line
+    touches: Map[Int, List[String]]
+    ## the variables with a view of their text or bytes kept next to them
+    views: Map[String, Int]
+    ## that view, for a value loaded from such a variable
+    viewed: Map[String, View]
     ## the first thing that went wrong, or ""
     problem: String
 
@@ -274,8 +285,25 @@ impl Lowering:
     fn mark_of(name: String) -> String:
         return if self.variables.contains(name): "" else: GLOBAL_MARK
 
+    ## load a variable, and the view kept with it.
     fn load_variable(name: String) -> String:
-        return self.instruction("load i64, ptr %\"x.{name}\", align 8")
+        value := self.load_slot("x.{name}")
+        if let kind = self.views.get(name):
+            view := self.instruction("load \{ptr, i64}, ptr %\"w.{name}\", align 8")
+            self.viewed[value] = View(kind, view)
+        return value
+
+    ## take a view of the value that a variable was just set to.
+    fn keep_view(name: String, kind: Int, value: String):
+        view := self.instruction("call \{ptr, i64} @pith.{view_reader(kind)}(i64 {value})")
+        self.statement("store \{ptr, i64} {view}, ptr %\"w.{name}\", align 8")
+
+    ## a view of a value: the one kept with the variable it came from, or a new one.
+    fn view(kind: Int, value: String) -> String:
+        if let known = self.viewed.get(value):
+            if known.kind == kind:
+                return known.value
+        return self.instruction("call \{ptr, i64} @pith.{view_reader(kind)}(i64 {value})")
 
     ## give each variable a slot, and note what is known about the values it gets.
     fn declare_variables():
@@ -333,13 +361,69 @@ impl Lowering:
         self.filled = find_filled_structs(self.code)
         jumps := find_jumps(self.code)
         self.forks = find_forks(self.code, jumps, self.variables)
-        if not self.runtime.is_on("preempt") or self.runtime.is_on("quarantine"):
+        if self.runtime.is_on("quarantine"):
             return
-        for loop in counted_loops(self.code, jumps, self.program, self.variables):
-            self.counted[loop.header] = loop
-            self.tests[loop.test_line] = loop.header
-            self.slots.write_string_utf8("  %\"n.{loop.header}\" = alloca i64, align 8\n")
-        self.find_touches(jumps)
+        if self.runtime.is_on("preempt"):
+            for loop in counted_loops(self.code, jumps, self.program, self.variables):
+                self.counted[loop.header] = loop
+                self.tests[loop.test_line] = loop.header
+                self.slots.write_string_utf8("  %\"n.{loop.header}\" = alloca i64, align 8\n")
+                if loop.has_calls:
+                    self.slots.write_string_utf8("  %\"c.{loop.header}\" = alloca i1, align 1\n")
+                    self.find_noted(loop)
+            self.find_touches(jumps)
+        self.find_views(jumps)
+
+    fn find_noted(loop: Counted):
+        for line in loop.lines.start..loop.lines.end + 1:
+            if calls_out(self.code[line], self.program, self.variables):
+                if let headers = self.noted.get(line):
+                    headers.push(loop.header)
+                else:
+                    self.noted[line] = [loop.header]
+
+    ## find the variables whose text or bytes a loop reads and never sets. a view of
+    ## what they hold, taken when they are set, saves the loop from looking at the
+    ## header again after every call that could have written to memory.
+    fn find_views(jumps: Jumps):
+        mut found: Map[String, Int] := {}
+        for span in jumps.loops:
+            mut set: Set[String] := {}
+            for line in span.start..span.end + 1:
+                if op_of(self.code[line]) == "store":
+                    set.add(self.code[line][1])
+            for read in self.reads(span):
+                if read.kind != LIST and not set.contains(read.variable) and not found.contains_key(read.variable):
+                    found[read.variable] = read.kind
+        for name in found.keys().sort():
+            self.slots.write_string_utf8("  %\"w.{name}\" = alloca \{ptr, i64}, align 8\n")
+            value := self.load_slot("x.{name}")
+            self.keep_view(name, found[name], value)
+        self.views = found
+
+    ## the variables whose elements or length a loop reads, with the kind of those.
+    fn reads(span: Span) -> List[HeaderRead]:
+        mut found: List[HeaderRead] := []
+        mut known: Set[String] := {}
+        defined := definitions(self.code, span)
+        for line in span.start..span.end + 1:
+            words := self.code[line]
+            op := op_of(words)
+            if op != "call" and op != "rcall":
+                continue
+            name := if op == "call": words[2] else: words[3]
+            kind := read_kind(name)
+            if kind == NO_ELEMENT or not self.program.is_builtin(name, self.variables):
+                continue
+            source := defined.get(words[if op == "call": 5 else: 6]).unwrap_or(-1)
+            if source < 0 or op_of(self.code[span.start + source]) != "load":
+                continue
+            variable := self.code[span.start + source][2]
+            key := element_key(variable, kind)
+            if self.variables.contains(variable) and not known.contains(key):
+                known.add(key)
+                found.push(HeaderRead(variable, kind))
+        return found
 
     ## whether a loop can't change or free a header.
     fn is_steady(span: Span) -> Bool:
@@ -356,9 +440,9 @@ impl Lowering:
                 _ => continue
         return true
 
-    ## find the headers worth reading ahead of each loop: those of lists, bytes and
-    ## strings it can't change or free, held in a variable set once, before it.
-    ## such a variable is live when the loop starts, since the loop reads it.
+    ## find the lists whose headers are worth reading ahead of each loop: those it
+    ## can't change or free, held in a variable set once, before it. such a variable
+    ## is live when the loop starts, since the loop reads it.
     fn find_touches(jumps: Jumps):
         mut stores: Map[String, Int] := {}
         mut first_store: Map[String, Int] := {}
@@ -372,31 +456,21 @@ impl Lowering:
                     first_store[words[1]] = line
         mut done := 0
         for span in jumps.loops:
-            if span.start < done or self.counted.contains_key(self.code[span.start][1]) or not self.is_steady(span):
+            if span.start < done or self.is_copied(self.code[span.start][1]) or not self.is_steady(span):
                 continue
-            mut reads: List[HeaderRead] := []
-            mut known: Set[String] := {}
-            defined := definitions(self.code, span)
-            for line in span.start..span.end + 1:
-                words := self.code[line]
-                op := op_of(words)
-                if op != "call" and op != "rcall":
-                    continue
-                name := if op == "call": words[2] else: words[3]
-                kind := header_kind(name)
-                if kind == NO_ELEMENT or not self.program.is_builtin(name, self.variables):
-                    continue
-                source := defined.get(words[if op == "call": 5 else: 6]).unwrap_or(-1)
-                if source < 0 or op_of(self.code[span.start + source]) != "load":
-                    continue
-                variable := self.code[span.start + source][2]
-                is_set_before := stores.get(variable).unwrap_or(0) == 1 and first_store[variable] < span.start
-                key := element_key(variable, kind)
-                if is_set_before and self.variables.contains(variable) and not known.contains(key):
-                    known.add(key)
-                    reads.push(HeaderRead(variable, kind))
+            mut lists: List[String] := []
+            for read in self.reads(span):
+                name := read.variable
+                if read.kind == LIST and stores.get(name).unwrap_or(0) == 1 and first_store[name] < span.start:
+                    lists.push(name)
             done = span.end
-            self.touches[span.start] = reads
+            self.touches[span.start] = lists
+
+    ## whether a label starts a counted loop that has a copy without checks.
+    fn is_copied(header: String) -> Bool:
+        if let loop = self.counted.get(header):
+            return loop.is_copied
+        return false
 
     fn lower() -> String:
         name := self.function.name
@@ -452,24 +526,23 @@ impl Lowering:
                 self.place = self.program.sources.place(forward.number, forward.line, place)
             self.line_of(words)
             self.place = place
+            if op == "label":
+                if let loop = self.counted.get(words[1]):
+                    if loop.has_calls:
+                        self.statement("store i1 false, ptr %\"c.{loop.header}\", align 1")
+            if let headers = self.noted.get(i):
+                for header in headers:
+                    self.statement("store i1 true, ptr %\"c.{header}\", align 1")
 
     ## what goes ahead of a loop that starts at this line.
     fn enter_loop(line: Int, header: String):
         if not self.is_terminated:
-            if let reads = self.touches.get(line):
-                for read in reads:
-                    self.touch(read)
+            if let lists = self.touches.get(line):
+                for name in lists:
+                    self.statement("call void @pith.touch_list(i64 {self.load_slot("x.{name}")})")
         self.line = line
         if let loop = self.counted.get(header):
             self.outer_loop(loop)
-
-    fn touch(read: HeaderRead):
-        handle := self.load_variable(read.variable)
-        if read.kind == LIST:
-            self.statement("call void @pith.touch_list(i64 {handle})")
-            return
-        view := self.instruction("call \{ptr, i64} @pith.{view_reader(read.kind)}(i64 {handle})")
-        self.statement("call void @pith.touch_view(\{ptr, i64} {view})")
 
     ## go on without the loop test at this line when the outer loop has made it
     ## already. it has not for a loop that starts with a few passes of its own.
@@ -503,10 +576,16 @@ impl Lowering:
         match bound:
             Bound.Variable(name) => return self.load_variable(name)
             Bound.Constant(value) => return value
-            Bound.Length(reader, name, more) =>
+            Bound.Length(kind, name, more) =>
                 handle := self.load_variable(name)
-                length := self.instruction("call i64 @pith.{reader}(i64 {handle})")
+                length := if kind == LIST: self.instruction("call i64 @pith.list_len(i64 {handle})") else: self.count_of(self.view(kind, handle))
                 return self.instruction("add nsw i64 {length}, {more}")
+
+    fn start_of(view: String) -> String:
+        return self.instruction("extractvalue \{ptr, i64} {view}, 0")
+
+    fn count_of(view: String) -> String:
+        return self.instruction("extractvalue \{ptr, i64} {view}, 1")
 
     ## the outer loop around a counted loop: poll, then run a batch up to
     ## min(counter + BATCH, bound), in the unchecked copy when nothing in the batch
@@ -527,6 +606,10 @@ impl Lowering:
         self.statement("store i64 {stop}, ptr %\"n.{header}\", align 8")
         goes_on := self.instruction("icmp {if loop.has_last: "sle" else: "slt"} i64 {counter}, {bound}")
         self.is_terminated = true
+        exits := if loop.exit == "": "" else: self.block(loop.exit)
+        if not loop.is_copied:
+            self.start_batch("L", header, goes_on, exits)
+            return
 
         code := self.code.slice(loop.lines.start, loop.lines.end + 1)
         sizes := new_sizes(self.program, self.variables, loop, code)
@@ -536,11 +619,7 @@ impl Lowering:
         if not is_short(loop.bound):
             apart = sizes.scan(accesses)
         has_test := not (covered.registers.is_empty() and loop.steps.is_empty() and accesses.is_empty())
-        first := if has_test: "T" else: "L"
-        if loop.exit == "":
-            self.statement("br label %\"{first}.{header}\"")
-        else:
-            self.statement("br i1 {goes_on}, label %\"{first}.{header}\", label %{self.block(loop.exit)}")
+        self.start_batch(if has_test: "T" else: "L", header, goes_on, exits)
         if not has_test:
             return
         batch := Batch(loop: loop, code: code, counter: counter, stop: stop, elements: {})
@@ -554,6 +633,12 @@ impl Lowering:
         else:
             self.lower_copy("F", batch, accesses, fits)
         self.is_terminated = true
+
+    fn start_batch(first: String, header: String, goes_on: String, exits: String):
+        if exits == "":
+            self.statement("br label %\"{first}.{header}\"")
+        else:
+            self.statement("br i1 {goes_on}, label %\"{first}.{header}\", label %{exits}")
 
     ## the test ahead of a batch: whether every access is in bounds and every value
     ## fits.
@@ -610,9 +695,9 @@ impl Lowering:
                 is_plain := self.instruction("call i1 @pith.list_plain(ptr {base})")
                 length = self.instruction("select i1 {is_plain}, i64 {length}, i64 0")
         else:
-            view := self.instruction("call \{ptr, i64} @pith.{view_reader(kind)}(i64 {handle})")
-            batch.elements[key] = self.instruction("extractvalue \{ptr, i64} {view}, 0")
-            length = self.instruction("extractvalue \{ptr, i64} {view}, 1")
+            view := self.view(kind, handle)
+            batch.elements[key] = self.start_of(view)
+            length = self.count_of(view)
         if last != 0:
             return self.instruction("sub nsw i64 {length}, {last}")
         return length
@@ -887,7 +972,10 @@ impl Lowering:
         if self.float_variables.contains(name):
             self.statement("store double {self.double(register)}, ptr %\"x.{name}\", align 8")
             return
-        self.statement("store i64 {self.value(register)}, ptr {self.address(name)}, align 8{self.mark_of(name)}")
+        value := self.value(register)
+        self.statement("store i64 {value}, ptr {self.address(name)}, align 8{self.mark_of(name)}")
+        if let kind = self.views.get(name):
+            self.keep_view(name, kind, value)
 
     fn load(register: String, name: String):
         if not self.variables.contains(name) and not self.program.globals.contains_key(name):
@@ -899,7 +987,7 @@ impl Lowering:
         if self.float_variables.contains(name):
             self.set_double(register, self.instruction("load double, ptr {self.address(name)}, align 8"))
             return
-        value := self.instruction("load i64, ptr {self.address(name)}, align 8{self.mark_of(name)}")
+        value := if self.variables.contains(name): self.load_variable(name) else: self.instruction("load i64, ptr @\"g.{name}\", align 8{GLOBAL_MARK}")
         if name == "__closure" and self.vouched.contains("%a0"):
             self.vouched.add(value)
         self.set(register, value)
@@ -1030,6 +1118,9 @@ impl Lowering:
     ## go back for another pass of a counted loop, or to its outer loop when the
     ## batch is over.
     fn next_pass(loop: Counted):
+        if loop.has_calls:
+            has_called := self.instruction("load i1, ptr %\"c.{loop.header}\", align 1")
+            self.statement("call void @pith.safepoint_if(i1 {has_called})")
         counter := self.load_variable(loop.counter)
         mut goes_on := ""
         if loop.is_early and self.loop_copy == none:
@@ -1257,6 +1348,9 @@ impl Lowering:
         if name == "pith_list_get_value_strict" and values.len() == 2 and words[3] == "float":
             float := self.instruction("call double @pith.list_get_strict_float({words_text(values)})")
             return self.instruction("bitcast double {float} to i64")
+        kind := read_kind(name)
+        if kind == BYTES or kind == TEXT:
+            return self.read_view(self.view(kind, values[0]), name, values)
         if let form = inline_form(name):
             if form.count != values.len():
                 return ""
@@ -1271,6 +1365,16 @@ impl Lowering:
         if is_list_store(name) and values.len() == 3:
             return self.store_element(name, values)
         return self.inline_conversion(name, values)
+
+    ## read the length, the address or some of the bytes that a view gives.
+    fn read_view(view: String, name: String, values: List[String]) -> String:
+        match name:
+            "bytes_len" | "string_len" | "pith_cstring_len" => return self.count_of(view)
+            "pith_bytes_data_ptr" => return self.instruction("ptrtoint ptr {self.start_of(view)} to i64")
+            _ =>
+                if let form = inline_form(name):
+                    return self.instruction("call i64 @{form.callee}(\{ptr, i64} {view}, {words_text(values)}{form.extra})")
+                return ""
 
     ## a retain, a release or an allocation that is simpler than the call.
     fn inline_release(words: List[String], name: String, value: String) -> String:
@@ -1406,11 +1510,6 @@ fn access_keys(accesses: List[Access]) -> List[String]:
         all.push(key)
     return all.sort()
 
-## what a runtime call reads the header of, or `NO_ELEMENT`.
-fn header_kind(name: String) -> Int:
-    kind := element_kind(name)
-    return if kind == NO_ELEMENT: length_kind(name) else: kind
-
 ## a 32-bit number as llvm prints it, with its sign.
 fn signed_word(value: Int) -> Int:
     return if value >= 2147483648: value - 4294967296 else: value
@@ -1423,8 +1522,8 @@ pub fn lower_function(program: Program, number: Int) -> String!:
     lowering := Lowering(
         program: program, runtime: program.runtime, function: function, number: number, place: program.sources.place(number, start, 0),
         code: function.code.copy(), forwarded: {}, registers: Registers([], [], []), variables: {}, float_variables: {}, literal_variables: {},
-        slots: bytes.buffer(), out: bytes.buffer(), next: 0, seen: {}, cold: {}, is_terminated: false, counted: {}, tests: {}, loop_copy: none,
-        line: 0, scanned: {}, vouched: {}, filled: {}, forks: {}, touches: {}, problem: "")
+        slots: bytes.buffer(), out: bytes.buffer(), next: 0, seen: {}, cold: {}, is_terminated: false, counted: {}, tests: {}, noted: {}, loop_copy: none,
+        line: 0, scanned: {}, vouched: {}, filled: {}, forks: {}, touches: {}, views: {}, viewed: {}, problem: "")
     text := lowering.lower()
     if lowering.problem != "":
         fail lowering.problem

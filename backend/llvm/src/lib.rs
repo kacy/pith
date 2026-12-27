@@ -759,7 +759,7 @@ struct Func<'a> {
     next: usize,
     seen_labels: HashSet<String>,
     terminated: bool,
-    /// small loops that call nothing, which poll once per batch, by header
+    /// loops that poll once per batch, by header
     counted: HashMap<&'a str, Counted<'a>>,
     /// while lowering a loop's unchecked copy: its labels, and the checked
     /// operations a batch's size test covers, by result register
@@ -777,21 +777,28 @@ struct Func<'a> {
     /// labels on rare paths
     cold: HashSet<&'a str>,
     /// what to read the headers of ahead of the loop that starts at each line
-    touches: HashMap<usize, Vec<(&'a str, Kind)>>,
+    touches: HashMap<usize, Vec<&'a str>>,
+    /// the variables with a view of their text or bytes kept next to them
+    views: BTreeMap<&'a str, Kind>,
+    /// that view, for a value loaded from such a variable
+    viewed: HashMap<String, (Kind, String)>,
     /// the header of the counted loop each line tests for
     tests: HashMap<usize, &'a str>,
+    /// the loops that have to know about the call on a line, by header label
+    noted: HashMap<usize, Vec<&'a str>>,
     /// variables whose only value is a string literal, and its first two bytes
     literal_vars: HashMap<&'a str, [u8; 2]>,
 }
 
-/// Passes between two polls in a loop that calls nothing.
+/// Most passes between two polls. After a pass that calls something there is
+/// always one.
 const BATCH: usize = 512;
 /// Fewest passes in a batch worth reading the elements for first.
 const SCAN_PASSES: usize = 32;
 /// A loop that can leave early makes checked passes until its counter reaches a
 /// multiple of this, a power of two, and only then gets a batch.
 const EARLY_PASSES: usize = 16;
-/// Longest such loop, in IR lines.
+/// Longest loop worth another copy, in IR lines.
 const MAX_BATCHED_LINES: usize = 256;
 
 /// A loop whose counter goes up by one on every pass, tested against a bound
@@ -814,6 +821,11 @@ struct Counted<'a> {
     moved: Vec<Option<i64>>,
     /// whether a pass can leave by another way than the test
     early: bool,
+    /// whether a pass can call something, and so has to note that it did
+    calls: bool,
+    /// whether a batch may run in a copy without checks: a loop that is short,
+    /// and calls nothing that could change what the checks are about
+    copied: bool,
     /// lines of the loop, header label to the last jump back
     lines: std::ops::Range<usize>,
 }
@@ -824,7 +836,7 @@ enum Bound<'a> {
     Const(&'a str),
     /// the length of what a variable holds, by the prelude function that reads
     /// it, plus a constant
-    Len(&'static str, &'a str, i64),
+    Len(Kind, &'a str, i64),
 }
 
 /// How large a value can get during one batch, as a recipe the outer loop
@@ -894,6 +906,14 @@ impl Kind {
     }
 }
 
+/// What a runtime call reads the elements or the length of, in its first argument.
+fn read_kind(name: &str) -> Option<Kind> {
+    match name {
+        "pith_bytes_data_ptr" | "bytes_read_word" | "bytes_mask_eq16" | "bytes_mask_lt16" | "bytes_mask_any4_16" => Some(Kind::Bytes),
+        _ => element_call(name).map(|e| e.0).or(length_call(name)),
+    }
+}
+
 /// What a runtime call reads or stores one element of.
 fn element_call(name: &str) -> Option<(Kind, bool)> {
     match name {
@@ -906,11 +926,11 @@ fn element_call(name: &str) -> Option<(Kind, bool)> {
 }
 
 /// The prelude function that inlines a length call, and what it measures.
-fn length_call(name: &str) -> Option<(&'static str, Kind)> {
+fn length_call(name: &str) -> Option<Kind> {
     match name {
-        "pith_list_len" => Some(("list_len", Kind::List)),
-        "bytes_len" => Some(("bytes_len", Kind::Bytes)),
-        "string_len" | "pith_cstring_len" => Some(("str_len", Kind::Text)),
+        "pith_list_len" => Some(Kind::List),
+        "bytes_len" => Some(Kind::Bytes),
+        "string_len" | "pith_cstring_len" => Some(Kind::Text),
         _ => None,
     }
 }
@@ -1268,8 +1288,45 @@ fn first_test(region: &[Vec<&str>], defs: &Defs<'_>, builtin: &impl Fn(&str) -> 
     None
 }
 
-/// The innermost counted loops short enough, and free enough of calls, to run
-/// a batch of passes unpolled, by header label. A loop is the run of lines from
+/// Whether a line calls something that is not a few inline instructions.
+fn calls_out(t: &[&str], ctx: &Ctx<'_>, vars: &HashSet<String>) -> bool {
+    match t.first().copied() {
+        Some("call") => !ctx.steady_call(t[2]) || vars.contains(t[2]),
+        Some("rcall") => t[3] != "pith_list_get_opt_pair" || !ctx.is_builtin(t[3], vars),
+        Some("calli" | "callc" | "concat" | "concatn" | "appendn" | "salloc" | "closure_ref") => true,
+        _ => false,
+    }
+}
+
+/// Whether a pass can get from the start of a loop back to it without a call
+/// or an inner loop on the way.
+fn quiet_pass(region: &[Vec<&str>], inner: &[std::ops::Range<usize>], ctx: &Ctx<'_>, vars: &HashSet<String>) -> bool {
+    let mut reached = HashSet::from([region[0][1]]);
+    let mut quiet = false;
+    for (i, t) in region.iter().enumerate().filter(|(_, t)| !t.is_empty()) {
+        if inner.iter().any(|l| l.contains(&i)) {
+            quiet = false;
+            continue;
+        }
+        match t[0] {
+            "label" => quiet |= reached.contains(t[1]),
+            "jmp" | "brif" if quiet => {
+                let to = if t[0] == "jmp" { &t[1..2] } else { &t[2..4] };
+                if i > 0 && to.contains(&region[0][1]) {
+                    return true;
+                }
+                reached.extend(to);
+                quiet = false;
+            }
+            "ret" | "ret2" => quiet = false,
+            _ => quiet &= !calls_out(t, ctx, vars),
+        }
+    }
+    false
+}
+
+/// The counted loops that can run a batch of passes unpolled, by header label:
+/// the innermost ones, and those with calls. A loop is the run of lines from
 /// a label to the last jump back to it.
 fn counted_loops<'a>(toks: &[Vec<&'a str>], jumps: &Jumps<'a>, ctx: &Ctx<'_>, vars: &HashSet<String>) -> HashMap<&'a str, Counted<'a>> {
     let mut used: HashMap<&str, (usize, usize)> = HashMap::new();
@@ -1282,14 +1339,11 @@ fn counted_loops<'a>(toks: &[Vec<&'a str>], jumps: &Jumps<'a>, ctx: &Ctx<'_>, va
     let mut found = HashMap::new();
     for (&start, &end) in &jumps.back {
         let region = &toks[start..=end];
-        let calls = region.iter().any(|t| match t.first().copied() {
-            Some("call") => !ctx.steady_call(t[2]) || vars.contains(t[2]),
-            Some("rcall") => t[3] != "pith_list_get_opt_pair" || !ctx.is_builtin(t[3], vars),
-            Some("calli" | "callc" | "concat" | "concatn" | "appendn" | "salloc" | "closure_ref") => true,
-            _ => false,
-        });
-        let innermost = jumps.back.range(start + 1..=end).next().is_none();
-        if calls || !innermost || region.len() > MAX_BATCHED_LINES {
+        let calls = region.iter().any(|t| calls_out(t, ctx, vars));
+        // next to an inner loop a poll costs nothing, unless a pass can go by it
+        let inner: Vec<_> = jumps.back.range(start + 1..=end).map(|(&from, &to)| from - start..to - start + 1).collect();
+        let worth = if calls { quiet_pass(region, &inner, ctx, vars) } else { inner.is_empty() };
+        if !worth {
             continue;
         }
         // one way in, and nothing computed in the loop used after it
@@ -1298,7 +1352,12 @@ fn counted_loops<'a>(toks: &[Vec<&'a str>], jumps: &Jumps<'a>, ctx: &Ctx<'_>, va
         if !closed || !defs.keys().all(|r| within(used.get(r), start, end)) {
             continue;
         }
-        if let Some(mut c) = counted(region, &defs, ctx, vars) {
+        let bound_moves = |c: &Counted<'_>| calls && matches!(c.bound, Bound::Len(Kind::List, ..));
+        let steps_inside = |c: &Counted<'_>| inner.iter().any(|l| region[l.clone()].iter().any(|t| t.first() == Some(&"store") && t[1] == c.iv));
+        if let Some(mut c) = counted(region, &defs, ctx, vars).filter(|c| !bound_moves(c) && !steps_inside(c)) {
+            c.calls = calls;
+            c.copied = !calls && region.len() <= MAX_BATCHED_LINES;
+            c.early &= c.copied;
             c.test += start;
             c.lines = start..end + 1;
             found.insert(toks[start][1], c);
@@ -1316,9 +1375,9 @@ fn counted<'a>(region: &[Vec<&'a str>], defs: &Defs<'a>, ctx: &Ctx<'_>, vars: &H
     let frees = || region.iter().any(|t| t.first() == Some(&"call") && LIST_STORES.contains(&t[2]) && !t[2].contains("scalar"));
     let length = |r: &str, more: i64| {
         let t = def(r).filter(|t| t[0] == "call" && builtin(t[2]) && !frees())?;
-        let (read, _) = length_call(t[2])?;
+        let kind = length_call(t[2])?;
         let of = def(t[5]).filter(|d| d[0] == "load" && fixed(d[2]))?;
-        Some(Bound::Len(read, of[2], more))
+        Some(Bound::Len(kind, of[2], more))
     };
     let bound = |r: &str| {
         let t = def(r)?;
@@ -1355,7 +1414,7 @@ fn counted<'a>(region: &[Vec<&'a str>], defs: &Defs<'a>, ctx: &Ctx<'_>, vars: &H
         let early = region.iter().enumerate().any(|(i, t)| {
             i != test && (t.first() == Some(&"ret") || targets(t).iter().any(|to| label(to).is_none()))
         });
-        (loops && leaves(out, iv)).then_some(Counted { iv, bound, last, test, stay, exit, steps, moved, early, lines: 0..0 })
+        (loops && leaves(out, iv)).then_some(Counted { iv, bound, last, test, stay, exit, steps, moved, early, calls: false, copied: false, lines: 0..0 })
     };
     let first = first_test(region, defs, &builtin).and_then(|test| {
         let t = &region[test];
@@ -1425,7 +1484,10 @@ impl<'a> Func<'a> {
             forks: HashMap::new(),
             cold: HashSet::new(),
             touches: HashMap::new(),
+            views: BTreeMap::new(),
+            viewed: HashMap::new(),
             tests: HashMap::new(),
+            noted: HashMap::new(),
             literal_vars: HashMap::new(),
         }
     }
@@ -1543,7 +1605,22 @@ impl<'a> Func<'a> {
             headers.sort_unstable();
             for (_, header) in headers {
                 let _ = writeln!(self.allocas, "  %\"n.{header}\" = alloca i64, align 8");
+                let c = &self.counted[header];
+                if c.calls {
+                    let _ = writeln!(self.allocas, "  %\"c.{header}\" = alloca i1, align 1");
+                    for line in c.lines.clone().filter(|&l| calls_out(&toks[l], self.ctx, &self.vars)) {
+                        self.noted.entry(line).or_default().push(header);
+                    }
+                }
             }
+        }
+        if !self.ctx.quarantine {
+            self.views = self.views(&toks, &jumps);
+        }
+        for (var, kind) in self.views.clone() {
+            let _ = writeln!(self.allocas, "  %\"w.{var}\" = alloca {{ptr, i64}}, align 8");
+            let set = self.ins(&format!("load i64, ptr %\"x.{var}\", align 8"));
+            self.keep_view(var, kind, &set);
         }
         if name == "main" {
             self.main_prologue(&toks);
@@ -1561,10 +1638,66 @@ impl<'a> Func<'a> {
         Ok(())
     }
 
-    /// The headers worth reading ahead of each loop: those of lists, bytes and
-    /// strings it can't change or free, held in a variable set once, before it.
-    /// Such a variable is live when the loop starts, since the loop reads it.
-    fn touches(&self, toks: &[Vec<&'a str>], jumps: &Jumps<'a>, stores: &HashMap<&'a str, usize>) -> HashMap<usize, Vec<(&'a str, Kind)>> {
+    /// The variables whose text or bytes a loop reads and never sets. A view of
+    /// what they hold, taken when they are set, saves the loop from looking at
+    /// the header again after every call that could have written to memory.
+    fn views(&self, toks: &[Vec<&'a str>], jumps: &Jumps<'a>) -> BTreeMap<&'a str, Kind> {
+        let mut found = BTreeMap::new();
+        for (&start, &end) in &jumps.back {
+            let region = &toks[start..=end];
+            let set: HashSet<&str> = region.iter().filter(|t| t.first() == Some(&"store")).map(|t| t[1]).collect();
+            for (var, kind) in self.reads(region) {
+                if kind != Kind::List && !set.contains(var) {
+                    found.entry(var).or_insert(kind);
+                }
+            }
+        }
+        found
+    }
+
+    /// The variables whose elements or length a loop reads.
+    fn reads(&self, region: &[Vec<&'a str>]) -> Vec<(&'a str, Kind)> {
+        let defs = definitions(region);
+        let mut found = Vec::new();
+        for t in region {
+            let Some((name, args)) = runtime_call(t).filter(|(name, _)| self.ctx.is_builtin(name, &self.vars)) else { continue };
+            let Some(kind) = read_kind(name) else { continue };
+            let from = defs.get(args[0]).copied().flatten().map(|l| &region[l]).filter(|d| d[0] == "load" && self.vars.contains(d[2]));
+            if let Some(d) = from.filter(|d| !found.contains(&(d[2], kind))) {
+                found.push((d[2], kind));
+            }
+        }
+        found
+    }
+
+    /// Take a view of the value a variable was just set to.
+    fn keep_view(&mut self, var: &str, kind: Kind, value: &str) {
+        let view = self.ins(&format!("call {{ptr, i64}} @pith.{}(i64 {value})", kind.view()));
+        self.stmt(&format!("store {{ptr, i64}} {view}, ptr %\"w.{var}\", align 8"));
+    }
+
+    /// A view of a value: the one kept with the variable it came from, or a new one.
+    fn view(&mut self, kind: Kind, value: &str) -> String {
+        match self.viewed.get(value) {
+            Some((of, view)) if *of == kind => view.clone(),
+            _ => self.ins(&format!("call {{ptr, i64}} @pith.{}(i64 {value})", kind.view())),
+        }
+    }
+
+    /// Load a variable, and the view kept with it.
+    fn load(&mut self, var: &str) -> String {
+        let value = self.ins(&format!("load i64, ptr %\"x.{var}\", align 8"));
+        if let Some(&kind) = self.views.get(var) {
+            let view = self.ins(&format!("load {{ptr, i64}}, ptr %\"w.{var}\", align 8"));
+            self.viewed.insert(value.clone(), (kind, view));
+        }
+        value
+    }
+
+    /// The lists whose headers are worth reading ahead of each loop: those it
+    /// can't change or free, held in a variable set once, before it. Such a
+    /// variable is live when the loop starts, since the loop reads it.
+    fn touches(&self, toks: &[Vec<&'a str>], jumps: &Jumps<'a>, stores: &HashMap<&'a str, usize>) -> HashMap<usize, Vec<&'a str>> {
         let mut found = HashMap::new();
         let mut done = 0;
         for (&start, &end) in jumps.back.iter() {
@@ -1578,27 +1711,18 @@ impl<'a> Func<'a> {
                 Some("calli" | "callc" | "salloc" | "closure_ref") => false,
                 _ => true,
             });
-            if start < done || !steady || self.counted.contains_key(toks[start][1]) {
+            if start < done || !steady || self.counted.get(toks[start][1]).is_some_and(|c| c.copied) {
                 continue;
             }
-            let defs = definitions(region);
             let set_before = |v: &str| {
                 let param = self.f.params.iter().any(|p| p == v);
                 let set = |t: &Vec<&str>| t.first() == Some(&"store") && t[1] == v;
                 let once = stores.get(v).copied().unwrap_or(0) + usize::from(param) == 1;
                 self.vars.contains(v) && once && (param || toks[..start].iter().any(set))
             };
-            let mut reads: Vec<(&str, Kind)> = Vec::new();
-            for t in region {
-                let Some((name, args)) = runtime_call(t).filter(|(name, _)| self.ctx.is_builtin(name, &self.vars)) else { continue };
-                let Some(kind) = element_call(name).map(|e| e.0).or(length_call(name).map(|l| l.1)) else { continue };
-                let from = defs.get(args[0]).copied().flatten().map(|l| &region[l]).filter(|d| d[0] == "load" && set_before(d[2]));
-                if let Some(d) = from.filter(|d| !reads.contains(&(d[2], kind))) {
-                    reads.push((d[2], kind));
-                }
-            }
+            let lists = self.reads(region).into_iter().filter(|(v, kind)| *kind == Kind::List && set_before(v)).map(|(v, _)| v).collect();
             done = end;
-            found.insert(start, reads);
+            found.insert(start, lists);
         }
         found
     }
@@ -1621,15 +1745,9 @@ impl<'a> Func<'a> {
                 continue;
             }
             if !self.terminated && self.copy.is_none() {
-                for (var, kind) in self.touches.get(&i).cloned().unwrap_or_default() {
+                for var in self.touches.get(&i).cloned().unwrap_or_default() {
                     let h = self.ins(&format!("load i64, ptr %\"x.{var}\", align 8"));
-                    match kind {
-                        Kind::List => self.stmt(&format!("call void @pith.touch_list(i64 {h})")),
-                        Kind::Bytes | Kind::Text => {
-                            let view = self.ins(&format!("call {{ptr, i64}} @pith.{}(i64 {h})", kind.view()));
-                            self.stmt(&format!("call void @pith.touch_view({{ptr, i64}} {view})"));
-                        }
-                    }
+                    self.stmt(&format!("call void @pith.touch_list(i64 {h})"));
                 }
             }
             self.line = i;
@@ -1656,6 +1774,12 @@ impl<'a> Func<'a> {
             }
             self.inst(t, body[i])?;
             self.place = place;
+            if t[0] == "label" && self.counted.get(t[1]).is_some_and(|c| c.calls) {
+                self.stmt(&format!("store i1 false, ptr %\"c.{}\", align 1", t[1]));
+            }
+            for header in self.noted.get(&i).cloned().unwrap_or_default() {
+                self.stmt(&format!("store i1 true, ptr %\"c.{header}\", align 1"));
+            }
         }
         Ok(())
     }
@@ -1713,15 +1837,7 @@ impl<'a> Func<'a> {
         let _ = writeln!(self.out, "\"O.{header}\":");
         self.stmt("call void @pith.safepoint()");
         let i = self.ins(&format!("load i64, ptr %\"x.{}\", align 8", c.iv));
-        let n = match c.bound {
-            Bound::Var(v) => self.ins(&format!("load i64, ptr %\"x.{v}\", align 8")),
-            Bound::Const(k) => k.to_string(),
-            Bound::Len(read, v, more) => {
-                let of = self.ins(&format!("load i64, ptr %\"x.{v}\", align 8"));
-                let len = self.ins(&format!("call i64 @pith.{read}(i64 {of})"));
-                self.ins(&format!("add nsw i64 {len}, {more}"))
-            }
-        };
+        let n = self.bound(&c.bound);
         // a pass where the counter equals the bound is left to the checked copy
         let far = self.ins(&format!("call i64 @llvm.sadd.sat.i64(i64 {i}, i64 {BATCH})"));
         let mut stop = self.ins(&format!("call i64 @llvm.smin.i64(i64 {far}, i64 {n})"));
@@ -1729,6 +1845,15 @@ impl<'a> Func<'a> {
         let go = self.ins(&format!("icmp {} i64 {i}, {n}", if c.last { "sle" } else { "slt" }));
         self.terminated = true;
 
+        let exit = c.exit.map(|exit| self.block(exit));
+        let start = |first: &str| match &exit {
+            Some(exit) => format!("br i1 {go}, label %\"{first}.{header}\", label %{exit}"),
+            None => format!("br label %\"{first}.{header}\""),
+        };
+        if !c.copied {
+            self.stmt(&start("L"));
+            return Ok(());
+        }
         let region = &toks[range.clone()];
         let (vars, ctx) = (self.vars.clone(), self.ctx);
         let mut sizes = Sizes::new(region, &c, &vars, ctx);
@@ -1738,13 +1863,7 @@ impl<'a> Func<'a> {
         let apart = if short { None } else { sizes.scan(&accesses) };
         covered.extend(&c.steps);
         let first = if covered.is_empty() && accesses.is_empty() { "L" } else { "T" };
-        match c.exit {
-            Some(exit) => {
-                let exit = self.block(exit);
-                self.stmt(&format!("br i1 {go}, label %\"{first}.{header}\", label %{exit}"));
-            }
-            None => self.stmt(&format!("br label %\"{first}.{header}\"")),
-        }
+        self.stmt(&start(first));
         if first == "L" {
             return Ok(());
         }
@@ -1757,7 +1876,7 @@ impl<'a> Func<'a> {
         let mut data: BTreeMap<(&str, Kind), String> = BTreeMap::new();
         for (var, kind) in accesses.iter().map(|a| (a.var, a.kind)).collect::<std::collections::BTreeSet<_>>() {
             let mine = || accesses.iter().filter(|a| (a.var, a.kind) == (var, kind));
-            let handle = self.ins(&format!("load i64, ptr %\"x.{var}\", align 8"));
+            let handle = self.load(var);
             let (elements, mut len) = match kind {
                 Kind::List => {
                     let base = self.ins(&format!("call ptr @pith.list_base(i64 {handle})"));
@@ -1771,7 +1890,7 @@ impl<'a> Func<'a> {
                     }
                 }
                 Kind::Bytes | Kind::Text => {
-                    let view = self.ins(&format!("call {{ptr, i64}} @pith.{}(i64 {handle})", kind.view()));
+                    let view = self.view(kind, &handle);
                     (self.ins(&format!("extractvalue {{ptr, i64}} {view}, 0")), self.ins(&format!("extractvalue {{ptr, i64}} {view}, 1")))
                 }
             };
@@ -1852,6 +1971,25 @@ impl<'a> Func<'a> {
         self.place = place;
         self.terminated = true;
         Ok(())
+    }
+
+    /// The value of a loop's bound.
+    fn bound(&mut self, bound: &Bound<'a>) -> String {
+        match *bound {
+            Bound::Var(v) => self.ins(&format!("load i64, ptr %\"x.{v}\", align 8")),
+            Bound::Const(k) => k.to_string(),
+            Bound::Len(kind, v, more) => {
+                let of = self.load(v);
+                let len = match kind {
+                    Kind::List => self.ins(&format!("call i64 @pith.list_len(i64 {of})")),
+                    Kind::Bytes | Kind::Text => {
+                        let view = self.view(kind, &of);
+                        self.ins(&format!("extractvalue {{ptr, i64}} {view}, 1"))
+                    }
+                };
+                self.ins(&format!("add nsw i64 {len}, {more}"))
+            }
+        }
     }
 
     /// Whether no value named by `tests` can pass the top of the signed range.
@@ -2040,6 +2178,9 @@ impl<'a> Func<'a> {
                 let v = self.reg(t[2])?;
                 let to = self.place(t[1]);
                 self.stmt(&format!("store i64 {v}, ptr {to}, align 8{}", self.tag(t[1])));
+                if let Some(&kind) = self.views.get(t[1]) {
+                    self.keep_view(t[1], kind, &v);
+                }
                 Ok(())
             }
             "load" => {
@@ -2054,7 +2195,11 @@ impl<'a> Func<'a> {
                     let v = self.ins(&format!("load double, ptr {from}, align 8"));
                     return self.set_double(t[1], &v);
                 }
-                let v = self.ins(&format!("load i64, ptr {from}, align 8{}", self.tag(t[2])));
+                let v = if self.vars.contains(t[2]) {
+                    self.load(t[2])
+                } else {
+                    self.ins(&format!("load i64, ptr {from}, align 8{}", self.tag(t[2])))
+                };
                 if t[2] == "__closure" && self.vouched.contains("%a0") {
                     self.vouched.insert(v.clone());
                 }
@@ -2162,6 +2307,10 @@ impl<'a> Func<'a> {
                 Ok(())
             }
             "jmp" if self.counted.contains_key(t[1]) && (self.copy.is_some() || self.seen_labels.contains(t[1])) => {
+                if self.counted[t[1]].calls {
+                    let called = self.ins(&format!("load i1, ptr %\"c.{}\", align 1", t[1]));
+                    self.stmt(&format!("call void @pith.safepoint_if(i1 {called})"));
+                }
                 let i = self.ins(&format!("load i64, ptr %\"x.{}\", align 8", self.counted[t[1]].iv));
                 let c = if self.counted[t[1]].early && self.copy.is_none() {
                     let past = self.ins(&format!("and i64 {i}, {}", EARLY_PASSES - 1));
@@ -2489,6 +2638,11 @@ impl<'a> Func<'a> {
             return Ok(Some(self.ins(&format!("bitcast double {v} to i64"))));
         }
         let value = |f: &str| Some((format!("call i64 @pith.{f}({})", words(args)), true));
+        let view = match (read_kind(name), args.first()) {
+            (Some(kind @ (Kind::Bytes | Kind::Text)), Some(value)) => self.view(kind, value),
+            _ => String::new(),
+        };
+        let read = |f: &str| Some((format!("call i64 @pith.{f}({{ptr, i64}} {view}, {})", words(args)), true));
         let void = |f: &str| Some((format!("call void @pith.{f}({})", words(args)), false));
         let known = args.first().is_some_and(|a| self.vouched.contains(a));
         let vouched = |ty: &str, f: &str| Some((format!("call {ty} @pith.{f}({}, i1 {known})", words(args)), ty != "void"));
@@ -2497,21 +2651,23 @@ impl<'a> Func<'a> {
             ("pith_list_get_value_strict", 2) => value("list_get_strict"),
             ("pith_list_get_value" | "pith_list_get_value_unchecked", 2) => value("list_get"),
             ("pith_list_len", 1) => value("list_len"),
-            ("bytes_len", 1) => value("bytes_len"),
-            ("pith_bytes_data_ptr", 1) => value("bytes_data"),
-            ("bytes_get", 2) => value("bytes_get"),
-            ("bytes_get_strict", 2) => value("bytes_get_strict"),
-            ("bytes_read_word", 3) => value("bytes_read_word"),
-            ("bytes_mask_eq16", 3) => value("bytes_mask_eq16"),
-            ("bytes_mask_lt16", 3) => value("bytes_mask_lt16"),
-            ("bytes_mask_any4_16", 6) => value("bytes_mask_any4_16"),
+            ("bytes_len" | "string_len" | "pith_cstring_len", 1) => Some((format!("extractvalue {{ptr, i64}} {view}, 1"), true)),
+            ("pith_bytes_data_ptr", 1) => {
+                let start = self.ins(&format!("extractvalue {{ptr, i64}} {view}, 0"));
+                Some((format!("ptrtoint ptr {start} to i64"), true))
+            }
+            ("bytes_get", 2) => read("bytes_get"),
+            ("bytes_get_strict", 2) => read("bytes_get_strict"),
+            ("bytes_read_word", 3) => read("bytes_read_word"),
+            ("bytes_mask_eq16", 3) => read("bytes_mask_eq16"),
+            ("bytes_mask_lt16", 3) => read("bytes_mask_lt16"),
+            ("bytes_mask_any4_16", 6) => read("bytes_mask_any4_16"),
             ("byte_buffer_len" | "pith_byte_buffer_len", 1) => value("buffer_len"),
             ("byte_buffer_write_byte" | "pith_byte_buffer_write_byte", 2) => value("buffer_write_byte"),
             ("byte_buffer_write_word" | "pith_byte_buffer_write_word", 3) => value("buffer_write_word"),
-            ("string_len" | "pith_cstring_len", 1) => value("str_len"),
             ("byte_at" | "pith_cstring_byte_at" | "pith_cstring_byte_at_strict", 2) => {
                 let slow = if name == "pith_cstring_byte_at_strict" { name } else { "pith_cstring_byte_at" };
-                Some((format!("call i64 @pith.str_byte({}, ptr @{slow})", words(args)), true))
+                Some((format!("call i64 @pith.str_byte({{ptr, i64}} {view}, {}, ptr @{slow})", words(args)), true))
             }
             ("pith_list_push_value", 2) => void("list_push"),
             ("pith_struct_retain", 1) => void("struct_retain"),

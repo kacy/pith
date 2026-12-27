@@ -49,6 +49,15 @@ d:
   ret void
 }
 
+define internal void @pith.safepoint_if(i1 %c) alwaysinline nounwind {
+  br i1 %c, label %y, label %d
+y:
+  call void @pith.safepoint()
+  br label %d
+d:
+  ret void
+}
+
 define internal i64 @pith.fit(i64 %x, i64 %lo, i64 %span) alwaysinline nounwind {
   %s = sub i64 %x, %lo
   %bad = icmp ugt i64 %s, %span
@@ -327,30 +336,9 @@ s:
   ret void
 }
 
-define internal i64 @pith.bytes_len(i64 %h) alwaysinline nounwind {
-  %b = call ptr @pith.header(i64 %h, i64 {BYTES_HANDLE_ALIGN}, i64 {BYTES_MAGIC_OFFSET}, i32 {BYTES_MAGIC})
-  %ok = icmp ne ptr %b, getelementptr inbounds (i8, ptr @PITH_INVALID_HANDLE_SENTINEL, i64 32)
-  br i1 %ok, label %f, label %s, !prof !9
-f:
-  %lp = getelementptr i8, ptr %b, i64 {BYTES_LEN}
-  %n = load i64, ptr %lp, align 8, !tbaa !1, !range !8
-  ret i64 %n
-s:
-  %r = call preserve_allcc i64 @cold.pith_bytes_len(i64 %h) cold willreturn memory(read), !tbaa !21
-  ret i64 %r
-}
-define internal i64 @pith.bytes_data(i64 %h) alwaysinline nounwind {
-  %b = call ptr @pith.header(i64 %h, i64 {BYTES_HANDLE_ALIGN}, i64 {BYTES_MAGIC_OFFSET}, i32 {BYTES_MAGIC})
-  %ok = icmp ne ptr %b, getelementptr inbounds (i8, ptr @PITH_INVALID_HANDLE_SENTINEL, i64 32)
-  br i1 %ok, label %f, label %s, !prof !9
-f:
-  %dp = getelementptr i8, ptr %b, i64 {BYTES_PTR}
-  %d = load i64, ptr %dp, align 8, !tbaa !1
-  ret i64 %d
-s:
-  %r = call preserve_allcc i64 @cold.pith_bytes_data_ptr(i64 %h) cold, !tbaa !21
-  ret i64 %r
-}
+; the address and the count of a bytes value's elements, null and 0 for a handle
+; that is none. neither changes while something holds the value, so a view taken
+; when a variable is set is good for as long as the variable keeps it.
 define internal {ptr, i64} @pith.bytes_view(i64 %h) alwaysinline nounwind {
   %b = call ptr @pith.header(i64 %h, i64 {BYTES_HANDLE_ALIGN}, i64 {BYTES_MAGIC_OFFSET}, i32 {BYTES_MAGIC})
   %lp = getelementptr i8, ptr %b, i64 {BYTES_LEN}
@@ -361,8 +349,7 @@ define internal {ptr, i64} @pith.bytes_view(i64 %h) alwaysinline nounwind {
   %r1 = insertvalue {ptr, i64} %r0, i64 %n, 1
   ret {ptr, i64} %r1
 }
-define internal i64 @pith.bytes_get(i64 %h, i64 %i) alwaysinline nounwind {
-  %w = call {ptr, i64} @pith.bytes_view(i64 %h)
+define internal i64 @pith.bytes_get({ptr, i64} %w, i64 %h, i64 %i) alwaysinline nounwind {
   %d = extractvalue {ptr, i64} %w, 0
   %n = extractvalue {ptr, i64} %w, 1
   %in = icmp ult i64 %i, %n
@@ -375,8 +362,7 @@ f:
 s:
   ret i64 0
 }
-define internal i64 @pith.bytes_get_strict(i64 %h, i64 %i) alwaysinline nounwind {
-  %w = call {ptr, i64} @pith.bytes_view(i64 %h)
+define internal i64 @pith.bytes_get_strict({ptr, i64} %w, i64 %h, i64 %i) alwaysinline nounwind {
   %d = extractvalue {ptr, i64} %w, 0
   %n = extractvalue {ptr, i64} %w, 1
   %in = icmp ult i64 %i, %n
@@ -390,8 +376,7 @@ s:
   %r = call preserve_allcc i64 @cold.pith_bytes_get_strict(i64 %h, i64 %i) cold memory(read, inaccessiblemem: readwrite), !tbaa !21
   ret i64 %r
 }
-define internal i64 @pith.bytes_read_word(i64 %h, i64 %o, i64 %c) alwaysinline nounwind {
-  %w = call {ptr, i64} @pith.bytes_view(i64 %h)
+define internal i64 @pith.bytes_read_word({ptr, i64} %w, i64 %h, i64 %o, i64 %c) alwaysinline nounwind {
   %d = extractvalue {ptr, i64} %w, 0
   %n = extractvalue {ptr, i64} %w, 1
   %n7 = call i64 @llvm.usub.sat.i64(i64 %n, i64 7)
@@ -415,8 +400,7 @@ s:
 declare i64 @llvm.usub.sat.i64(i64, i64)
 
 ; {the 16 bytes at %o, whether they and %ok0 are there}
-define internal {<16 x i8>, i1} @pith.bytes_chunk(i64 %h, i64 %o, i1 %ok0) alwaysinline nounwind {
-  %w = call {ptr, i64} @pith.bytes_view(i64 %h)
+define internal {<16 x i8>, i1} @pith.bytes_chunk({ptr, i64} %w, i64 %o, i1 %ok0) alwaysinline nounwind {
   %d = extractvalue {ptr, i64} %w, 0
   %n = extractvalue {ptr, i64} %w, 1
   %n15 = call i64 @llvm.usub.sat.i64(i64 %n, i64 15)
@@ -437,9 +421,9 @@ define internal <16 x i8> @pith.splat(i64 %b) alwaysinline nounwind {
   %s = shufflevector <16 x i8> %i, <16 x i8> undef, <16 x i32> zeroinitializer
   ret <16 x i8> %s
 }
-define internal i64 @pith.bytes_mask_eq16(i64 %h, i64 %o, i64 %b) alwaysinline nounwind {
+define internal i64 @pith.bytes_mask_eq16({ptr, i64} %w, i64 %h, i64 %o, i64 %b) alwaysinline nounwind {
   %bok = icmp ule i64 %b, 255
-  %c = call {<16 x i8>, i1} @pith.bytes_chunk(i64 %h, i64 %o, i1 %bok)
+  %c = call {<16 x i8>, i1} @pith.bytes_chunk({ptr, i64} %w, i64 %o, i1 %bok)
   %ok = extractvalue {<16 x i8>, i1} %c, 1
   br i1 %ok, label %f, label %s, !prof !9
 f:
@@ -453,10 +437,10 @@ s:
   %r = call preserve_allcc i64 @cold.pith_bytes_mask_eq16(i64 %h, i64 %o, i64 %b) cold, !tbaa !21
   ret i64 %r
 }
-define internal i64 @pith.bytes_mask_lt16(i64 %h, i64 %o, i64 %b) alwaysinline nounwind {
+define internal i64 @pith.bytes_mask_lt16({ptr, i64} %w, i64 %h, i64 %o, i64 %b) alwaysinline nounwind {
   %b1 = sub i64 %b, 1
   %bok = icmp ult i64 %b1, 255
-  %c = call {<16 x i8>, i1} @pith.bytes_chunk(i64 %h, i64 %o, i1 %bok)
+  %c = call {<16 x i8>, i1} @pith.bytes_chunk({ptr, i64} %w, i64 %o, i1 %bok)
   %ok = extractvalue {<16 x i8>, i1} %c, 1
   br i1 %ok, label %f, label %s, !prof !9
 f:
@@ -470,12 +454,12 @@ s:
   %r = call preserve_allcc i64 @cold.pith_bytes_mask_lt16(i64 %h, i64 %o, i64 %b) cold, !tbaa !21
   ret i64 %r
 }
-define internal i64 @pith.bytes_mask_any4_16(i64 %h, i64 %o, i64 %b0, i64 %b1, i64 %b2, i64 %b3) alwaysinline nounwind {
+define internal i64 @pith.bytes_mask_any4_16({ptr, i64} %w, i64 %h, i64 %o, i64 %b0, i64 %b1, i64 %b2, i64 %b3) alwaysinline nounwind {
   %o1 = or i64 %b0, %b1
   %o2 = or i64 %b2, %b3
   %o3 = or i64 %o1, %o2
   %bok = icmp ule i64 %o3, 255
-  %c = call {<16 x i8>, i1} @pith.bytes_chunk(i64 %h, i64 %o, i1 %bok)
+  %c = call {<16 x i8>, i1} @pith.bytes_chunk({ptr, i64} %w, i64 %o, i1 %bok)
   %ok = extractvalue {<16 x i8>, i1} %c, 1
   br i1 %ok, label %f, label %s, !prof !9
 f:
@@ -579,41 +563,33 @@ s:
   ret i64 %r
 }
 
-define internal ptr @pith.str_base(i64 %s) alwaysinline nounwind {
+; the same for a string, which grows in place only while its variable is being
+; set. one without a header is measured by the zero byte at its end.
+define internal {ptr, i64} @pith.str_view(i64 %s) alwaysinline nounwind {
   %ok = call i1 @pith.addressable(i64 %s, i64 8)
-  %hp = inttoptr i64 %s to ptr
-  %b = select i1 %ok, ptr %hp, ptr getelementptr inbounds (i8, ptr @PITH_INVALID_HANDLE_SENTINEL, i64 32), !prof !9
+  %p = inttoptr i64 %s to ptr
+  %b = select i1 %ok, ptr %p, ptr getelementptr inbounds (i8, ptr @PITH_INVALID_HANDLE_SENTINEL, i64 32), !prof !9
   %mp = getelementptr i8, ptr %b, i64 -16
   %m = load i32, ptr %mp, align 4, !tbaa !26
   %mf = or i32 %m, 1
   %mok = icmp eq i32 %mf, {CSTRING_STATIC_MAGIC}
-  %safe = select i1 %mok, ptr %b, ptr getelementptr inbounds (i8, ptr @PITH_INVALID_HANDLE_SENTINEL, i64 32), !prof !9
-  ret ptr %safe
-}
-define internal i64 @pith.str_len(i64 %s) alwaysinline nounwind {
-  %b = call ptr @pith.str_base(i64 %s)
-  %ok = icmp ne ptr %b, getelementptr inbounds (i8, ptr @PITH_INVALID_HANDLE_SENTINEL, i64 32)
-  br i1 %ok, label %f, label %sl, !prof !9
+  br i1 %mok, label %f, label %s0, !prof !9
 f:
   %lp = getelementptr i8, ptr %b, i64 -8
   %n = load i64, ptr %lp, align 8, !tbaa !26, !range !8
-  ret i64 %n
-sl:
-  %r = call range(i64 0, 9223372036854775807) i64 @pith_cstring_len(i64 %s) willreturn memory(read), !tbaa !21
-  ret i64 %r
-}
-define internal {ptr, i64} @pith.str_view(i64 %s) alwaysinline nounwind {
-  %b = call ptr @pith.str_base(i64 %s)
-  %lp = getelementptr i8, ptr %b, i64 -8
-  %n = load i64, ptr %lp, align 8, !tbaa !26, !range !8
-  %r0 = insertvalue {ptr, i64} undef, ptr %b, 0
-  %r1 = insertvalue {ptr, i64} %r0, i64 %n, 1
+  br label %done
+s0:
+  %n0 = call range(i64 0, 9223372036854775807) i64 @pith_cstring_len(i64 %s) willreturn memory(read), !tbaa !21
+  br label %done
+done:
+  %len = phi i64 [ %n, %f ], [ %n0, %s0 ]
+  %r0 = insertvalue {ptr, i64} undef, ptr %p, 0
+  %r1 = insertvalue {ptr, i64} %r0, i64 %len, 1
   ret {ptr, i64} %r1
 }
-define internal i64 @pith.str_byte(i64 %s, i64 %i, ptr %slow) alwaysinline nounwind {
-  %b = call ptr @pith.str_base(i64 %s)
-  %lp = getelementptr i8, ptr %b, i64 -8
-  %n = load i64, ptr %lp, align 8, !tbaa !26, !range !8
+define internal i64 @pith.str_byte({ptr, i64} %w, i64 %s, i64 %i, ptr %slow) alwaysinline nounwind {
+  %b = extractvalue {ptr, i64} %w, 0
+  %n = extractvalue {ptr, i64} %w, 1
   %in = icmp ult i64 %i, %n
   br i1 %in, label %f, label %sl, !prof !9
 f:
@@ -873,12 +849,6 @@ define internal void @pith.touch_list(i64 %l) alwaysinline nounwind {
   call void asm sideeffect "", "r,r"(i64 %n, ptr %d) nounwind memory(none)
   ret void
 }
-define internal void @pith.touch_view({ptr, i64} %v) alwaysinline nounwind {
-  %d = extractvalue {ptr, i64} %v, 0
-  %n = extractvalue {ptr, i64} %v, 1
-  call void asm sideeffect "", "r,r"(i64 %n, ptr %d) nounwind memory(none)
-  ret void
-}
 define internal i64 @pith.abs(i64 %x) alwaysinline nounwind {
   %m = icmp eq i64 %x, -9223372036854775808
   br i1 %m, label %s, label %f, !prof !0
@@ -1035,16 +1005,8 @@ define internal preserve_allcc i64 @cold.pith_byte_buffer_write_byte(i64 %a0, i6
   %r = call i64 @pith_byte_buffer_write_byte(i64 %a0, i64 %a1)
   ret i64 %r
 }
-define internal preserve_allcc i64 @cold.pith_bytes_data_ptr(i64 %a0) noinline cold nounwind nomerge "frame-pointer"="all" {
-  %r = call i64 @pith_bytes_data_ptr(i64 %a0)
-  ret i64 %r
-}
 define internal preserve_allcc range(i64 0, 256) i64 @cold.pith_bytes_get_strict(i64 %a0, i64 %a1) noinline cold nounwind nomerge "frame-pointer"="all" {
   %r = call i64 @pith_bytes_get_strict(i64 %a0, i64 %a1)
-  ret i64 %r
-}
-define internal preserve_allcc range(i64 0, 9223372036854775807) i64 @cold.pith_bytes_len(i64 %a0) noinline cold nounwind nomerge "frame-pointer"="all" {
-  %r = call i64 @pith_bytes_len(i64 %a0)
   ret i64 %r
 }
 define internal preserve_allcc i64 @cold.pith_bytes_mask_any4_16(i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5) noinline cold nounwind nomerge "frame-pointer"="all" {

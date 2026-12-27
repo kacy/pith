@@ -9,9 +9,10 @@
 from ir_text import decimal, op_of
 from loops import Counted, Span, UNKNOWN, definitions
 from program import Program
-from runtime_info import LIST, NO_ELEMENT, element_kind, is_list_store, is_releasing_store, length_reader
+from runtime_info import LIST, NO_ELEMENT, element_kind, is_list_store, is_releasing_store, length_kind
 
-## passes between two polls in a loop that calls nothing.
+## most passes between two polls. after a pass that calls something there is always
+## one.
 pub BATCH := 512
 
 ## no access or element is further than this from the counter.
@@ -322,7 +323,7 @@ impl Sizes:
             covered.add(access.line)
         for words, line in self.code:
             is_ok := match op_of(words):
-                "call" => covered.contains(line) or words[2] == "min" or words[2] == "max" or length_reader(words[2]) != ""
+                "call" => covered.contains(line) or words[2] == "min" or words[2] == "max" or length_kind(words[2]) != NO_ELEMENT
                 "rcall" => covered.contains(line)
                 "sstore" | "div" | "mod" => false
                 _ => true

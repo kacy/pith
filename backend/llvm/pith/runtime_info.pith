@@ -116,14 +116,6 @@ pub fn element_kind(name: String) -> Int:
         "byte_at" | "pith_cstring_byte_at" | "pith_cstring_byte_at_strict" => TEXT
         _ => if is_list_store(name): LIST else: NO_ELEMENT
 
-## the prelude function that inlines a length call, or "".
-pub fn length_reader(name: String) -> String:
-    match name:
-        "pith_list_len" => "list_len"
-        "bytes_len" => "bytes_len"
-        "string_len" | "pith_cstring_len" => "str_len"
-        _ => ""
-
 ## what a length call measures.
 pub fn length_kind(name: String) -> Int:
     match name:
@@ -131,6 +123,14 @@ pub fn length_kind(name: String) -> Int:
         "bytes_len" => BYTES
         "string_len" | "pith_cstring_len" => TEXT
         _ => NO_ELEMENT
+
+## what a runtime call reads the elements or the length of, in its first argument.
+pub fn read_kind(name: String) -> Int:
+    match name:
+        "pith_bytes_data_ptr" | "bytes_read_word" | "bytes_mask_eq16" | "bytes_mask_lt16" | "bytes_mask_any4_16" => BYTES
+        _ =>
+            kind := element_kind(name)
+            return if kind == NO_ELEMENT: length_kind(name) else: kind
 
 ## the prelude function that gives the address and count of bytes or text.
 pub fn view_reader(kind: Int) -> String:

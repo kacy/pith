@@ -1,6 +1,8 @@
 # program.pith - a whole program, as the lowering of one function sees it
 
 import std.bytes as bytes
+from closures import find_closures
+from copies import Scope
 from ir_text import CC_REGISTER_TRACERS, INIT_GLOBALS, IrFunction, byte_at, decimal, integer_operand, ir_functions, literal_bytes, live_functions, live_registrations, op_of
 from runtime_info import KEEPS_HEADERS, KEEPS_LISTS, RuntimeInfo, is_inline_call, is_list_store, is_releasing_store
 from traces import SourceFunction, Sources, new_sources
@@ -358,29 +360,18 @@ fn sources_of(order: List[IrFunction], declared: Declarations) -> Sources:
         sources.functions.push(SourceFunction(name: name, file: file, line: decimal(about[1]).unwrap_or(0)))
     return sources
 
-## the function bodies that earlier passes changed, by name.
-fn read_rewrites(lines: List[String]) -> Map[String, List[List[String]]]:
-    mut rewrites: Map[String, List[List[String]]] := {}
-    mut name := ""
-    for line in lines:
-        words := line.split(" ")
-        match op_of(words):
-            "func" =>
-                name = words[1]
-                rewrites[name] = []
-            "endfunc" =>
-                name = ""
-            _ => rewrites[name].push(words)
-    return rewrites
+fn names_in[T](items: Map[String, T]) -> Set[String]:
+    mut names: Set[String] := {}
+    for name in items.keys():
+        names.add(name)
+    return names
 
-## read a program: the lines of its ir, and those of the functions that earlier
-## passes changed.
-pub fn read_program(lines: List[String], rewritten: List[String], runtime: RuntimeInfo) -> Program!:
+## read a program from the lines of its ir.
+pub fn read_program(lines: List[String], runtime: RuntimeInfo) -> Program!:
     all := ir_functions(lines)
     live := live_functions(all)
     mut functions: Map[String, IrFunction] := {}
     mut order: List[IrFunction] := []
-    rewrites := read_rewrites(rewritten)
     for function in all:
         if functions.contains_key(function.name):
             continue
@@ -389,12 +380,14 @@ pub fn read_program(lines: List[String], rewritten: List[String], runtime: Runti
                 continue
             if function.name.contains(CC_REGISTER_TRACERS):
                 function.code = live_registrations(function.body, names)
-        if let code = rewrites.get(function.name):
-            function.code = code
         functions[function.name] = function
         order.push(function)
     used := used_by(order, functions.contains_key("main"))
     declared := read_declarations(lines, used)!
+    scope := Scope(functions: functions, globals: names_in(declared.globals), structs: declared.structs)
+    closures := find_closures(order, scope, runtime.number("CLOSURE_ENV_SLOTS"))
+    for function in order:
+        function.code = closures.optimized(function)
     mut program := Program(
         runtime: runtime, functions: functions, order: order, globals: declared.globals, structs: declared.structs,
         literals: [], literal_ids: {}, literal_globals: declared.literal_globals, startup: startup_functions(functions),

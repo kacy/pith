@@ -1,0 +1,389 @@
+# copies.pith - copy small functions into the functions that call them
+#
+# only functions with no jumps, whose calls the closure passes need out of the way:
+# those that make a closure or take one, lambdas, and arithmetic of a few lines.
+# llvm could copy these too, but not before the closures are gone.
+
+from flow import called, is_binary, is_note, reads, writes
+from ir_text import CC_REGISTER_TRACERS, INIT_GLOBALS, IrFunction, decimal, functions_in, op_of
+
+## the longest function to copy, without its return.
+MAX_LINES := 24
+
+## the same for one that only computes.
+MAX_ARITHMETIC_LINES := 8
+
+## copies in one function.
+MAX_COPIES := 64
+
+## the parameter of a lambda that holds its closure.
+CLOSURE := "__closure"
+
+## what the names in a program stand for.
+pub struct Scope:
+    pub functions: Map[String, IrFunction]
+    pub globals: Set[String]
+    pub structs: Set[String]
+
+impl Scope:
+    ## whether a variable is a global one.
+    pub fn is_global(name: String) -> Bool:
+        return self.globals.contains(name) or name.starts_with("__g_")
+
+## a function that can be copied into its callers.
+pub struct Small:
+    pub function: IrFunction
+    ## its lines before the return
+    code: List[List[String]]
+    result: String
+    ## how many lines write each register
+    written: Map[String, Int]
+    ## the variables it stores to
+    stored: Set[String]
+    ## the functions it calls
+    pub calls: List[String]
+    ## structs it loads by name, which stay as they are in a copy
+    structs: List[String]
+    pub has_closure: Bool
+    pub is_arithmetic: Bool
+
+## where to put copies.
+pub struct Site:
+    ## the function to change
+    pub name: String
+    pub code: List[List[String]]
+    ## its parameters and every variable it stores to
+    pub locals: Set[String]
+    ## registers from this one on are free
+    next: Int
+    ## copies so far. each has names of its own
+    count: Int
+
+## whether a call of a function gives one plain word.
+pub fn has_one_result(retkind: String) -> Bool:
+    return retkind != "void" and retkind != "result_reg" and retkind != "result_reg_f" and retkind != "tuple_reg"
+
+## whether a line belongs to the return that ends every function, reached or not.
+fn is_ending(words: List[String]) -> Bool:
+    if words[0] == "iconst":
+        return words.len() == 3 and words[2] == "0"
+    return words[0] == "ret" and words.len() == 2
+
+## the lines of a function without jumps, its return last. none for any other, and
+## for one that is too long.
+fn straight_code(function: IrFunction) -> List[List[String]]?:
+    mut code: List[List[String]] := []
+    mut has_returned := false
+    for words in function.body:
+        if is_note(words):
+            continue
+        if has_returned:
+            if not is_ending(words):
+                return none
+            continue
+        op := words[0]
+        if op == "label" or op == "jmp" or op == "brif" or op == "ret2" or reads(words) == none:
+            return none
+        code.push(words)
+        if code.len() > MAX_LINES + 1:
+            return none
+        has_returned = op == "ret"
+    return if has_returned: code else: none
+
+## whether a function's names mean the same inside a caller.
+fn has_plain_names(function: IrFunction, scope: Scope) -> Bool:
+    name := function.name
+    if name == "main" or name.starts_with(INIT_GLOBALS) or name.contains(CC_REGISTER_TRACERS):
+        return false
+    mut seen: Set[String] := {}
+    for parameter in function.params:
+        if seen.contains(parameter) or scope.is_global(parameter) or scope.structs.contains(parameter):
+            return false
+        seen.add(parameter)
+    return true
+
+fn is_arithmetic(words: List[String]) -> Bool:
+    op := words[0]
+    return op == "iconst" or op == "fconst" or op == "load" or op == "store" or op == "bnot" or (is_binary(op) and op != "concat")
+
+## read a function that could be copied, or none.
+pub fn read_small(function: IrFunction, scope: Scope) -> Small?:
+    if not has_one_result(function.retkind) or not has_plain_names(function, scope):
+        return none
+    if let code = straight_code(function):
+        ending := code[code.len() - 1]
+        small := Small(
+            function: function, code: code.slice(0, code.len() - 1), result: ending[1], written: {}, stored: {}, calls: [],
+            structs: [], has_closure: false, is_arithmetic: false)
+        small.count_names()
+        if small.has_own_calls() and small.reads_what_it_has(code):
+            small.find_structs(scope)
+            small.is_arithmetic = small.only_computes(scope)
+            return small
+    return none
+
+impl Small:
+    fn count_names():
+        for words in self.code:
+            for at in writes(words):
+                self.written[words[at]] = self.written.get(words[at]).unwrap_or(0) + 1
+            match words[0]:
+                "store" => self.stored.add(words[1])
+                "closure_ref" | "closure_stack" | "callc" =>
+                    self.has_closure = true
+                "call" | "rcall" => self.calls.push(called(words))
+                _ => continue
+
+    ## whether no call is of the function itself, or of a closure in a variable.
+    fn has_own_calls() -> Bool:
+        mut variables: Set[String] := {}
+        for name in self.function.params:
+            variables.add(name)
+        for words in self.code:
+            if words[0] == "load":
+                variables.add(words[2])
+        for name in self.calls:
+            if name == self.function.name or variables.contains(name) or self.stored.contains(name):
+                return false
+        return true
+
+    ## whether a parameter keeps the value the caller gave it.
+    fn is_kept(parameter: Int) -> Bool:
+        return not self.stored.contains(self.function.params[parameter])
+
+    ## the parameter whose register this is, for one that always holds what the
+    ## caller gave. -1 for any other.
+    fn given(register: String) -> Int:
+        number := decimal(register).unwrap_or(-1)
+        if number < 0 or number >= self.function.params.len():
+            return -1
+        return if self.is_kept(number) and not self.written.contains_key(register): number else: -1
+
+    ## whether every register is written before a line reads it.
+    fn reads_what_it_has(code: List[List[String]]) -> Bool:
+        mut has: Set[String] := {}
+        for words in code:
+            for at in reads(words).unwrap_or([]):
+                if not has.contains(words[at]) and self.given(words[at]) < 0:
+                    return false
+            for at in writes(words):
+                has.add(words[at])
+        return true
+
+    ## whether a name is one of the function's variables, and not a struct that it
+    ## loads by name.
+    fn owns(name: String, scope: Scope) -> Bool:
+        return not scope.structs.contains(name) or self.stored.contains(name) or self.function.params.contains(name)
+
+    fn find_structs(scope: Scope):
+        for words in self.code:
+            if words[0] == "load" and not scope.is_global(words[2]) and not self.owns(words[2], scope):
+                self.structs.push(words[2])
+
+    ## whether it is short and only computes with its parameters.
+    fn only_computes(scope: Scope) -> Bool:
+        retkind := self.function.retkind
+        if self.is_lambda() or (retkind != "int" and retkind != "float" and retkind != "bool"):
+            return false
+        if self.code.len() > MAX_ARITHMETIC_LINES:
+            return false
+        for words in self.code:
+            if not is_arithmetic(words):
+                return false
+            if words[0] == "store" and scope.is_global(words[1]):
+                return false
+            if words[0] == "load":
+                name := words[2]
+                if scope.is_global(name) or not (self.stored.contains(name) or self.function.params.contains(name)):
+                    return false
+        return true
+
+    fn is_lambda() -> Bool:
+        return self.function.params.len() > 0 and self.function.params[0] == CLOSURE
+
+    ## the parameter that a line loads, where the register can stand for what the
+    ## caller gave. -1 for any other line.
+    fn loaded_parameter(words: List[String]) -> Int:
+        if words[0] != "load" or self.written[words[1]] != 1:
+            return -1
+        parameter := self.function.params.index_of(words[2]).unwrap_or(-1)
+        return if parameter >= 0 and self.is_kept(parameter): parameter else: -1
+
+    ## whether a copy has to store a parameter to a variable of its own.
+    fn needs_variable(parameter: Int) -> Bool:
+        if not self.is_kept(parameter):
+            return true
+        for words in self.code:
+            if words[0] == "load" and words[2] == self.function.params[parameter] and self.written[words[1]] != 1:
+                return true
+        return false
+
+    ## whether the line that makes the result can write it to the caller's register.
+    fn can_write_to(register: String, given: List[String]) -> Bool:
+        if self.written.get(self.result).unwrap_or(0) != 1 or given.contains(register):
+            return false
+        for words in self.code:
+            if words[0] == "load" and words[1] == self.result and self.loaded_parameter(words) >= 0:
+                return false
+        return true
+
+## the biggest number of a register in some lines.
+fn last_register(code: List[List[String]]) -> Int:
+    mut last := 0
+    for words in code:
+        for positions in [writes(words), reads(words).unwrap_or([])]:
+            for at in positions:
+                last = max(last, decimal(words[at]).unwrap_or(0))
+    return last
+
+## a function to copy others into. the variables of copy `n` start with `__inl_`
+## and `n`, counted from `first`.
+pub fn new_site(function: IrFunction, code: List[List[String]], first: Int) -> Site:
+    mut locals: Set[String] := {}
+    for name in function.params:
+        locals.add(name)
+    for words in code:
+        if op_of(words) == "store":
+            locals.add(words[1])
+    next := max(last_register(code), function.params.len()) + 1
+    return Site(name: function.name, code: code, locals: locals, next: next, count: first)
+
+## one copy: which register and variable of the caller stands for each one of the
+## function.
+struct Copy:
+    small: Small
+    number: Int
+    registers: Map[String, String]
+    scope: Scope
+
+impl Copy:
+    fn variable(name: String) -> String:
+        if self.scope.is_global(name) or not self.small.owns(name, self.scope):
+            return name
+        return "__inl_{self.number}_{name}"
+
+    fn register(name: String, site: Site) -> String:
+        if not self.registers.contains_key(name):
+            self.registers[name] = "{site.next}"
+            site.next = site.next + 1
+        return self.registers[name]
+
+    fn line(words: List[String], site: Site) -> List[String]:
+        mut out := words.copy()
+        if words[0] == "load":
+            out[2] = self.variable(words[2])
+        elif words[0] == "store":
+            out[1] = self.variable(words[1])
+        for at in reads(words).unwrap_or([]):
+            out[at] = self.register(words[at], site)
+        for at in writes(words):
+            out[at] = self.register(words[at], site)
+        return out
+
+impl Site:
+    ## whether a line is a call to replace with a copy of `small`. `closures`, if
+    ## there are any, are the registers its first argument has to be one of.
+    fn takes(words: List[String], small: Small, closures: Set[String], scope: Scope) -> Bool:
+        name := words[2]
+        if name == self.name or self.locals.contains(name) or scope.globals.contains(name) or scope.structs.contains(name):
+            return false
+        for others in [small.calls, small.structs]:
+            for other in others:
+                if self.locals.contains(other):
+                    return false
+        count := small.function.params.len()
+        if words[3] == "void" or decimal(words[4]).unwrap_or(-1) != count or words.len() != 5 + count:
+            return false
+        return closures.is_empty() or (count > 0 and closures.contains(words[5]))
+
+    ## add a copy of `small` to `out`, in place of the call in `words`.
+    fn copy(words: List[String], small: Small, scope: Scope, out: List[List[String]]):
+        result := words[1]
+        given := words.slice(5, words.len())
+        copy := Copy(small: small, number: self.count, registers: {}, scope: scope)
+        for name, i in small.function.params:
+            if small.given("{i}") >= 0:
+                copy.registers["{i}"] = given[i]
+            if small.needs_variable(i):
+                out.push(["store", "__inl_{self.count}_{name}", given[i]])
+        is_direct := small.can_write_to(result, given)
+        if is_direct:
+            copy.registers[small.result] = result
+        for line in small.code:
+            parameter := small.loaded_parameter(line)
+            if parameter >= 0:
+                copy.registers[line[1]] = given[parameter]
+            else:
+                out.push(copy.line(line, self))
+        last := copy.registers[small.result]
+        if not is_direct and last != result:
+            out.push(["store", "__inl_{self.count}_ret", last])
+            out.push(["load", result, "__inl_{self.count}_ret"])
+        self.count = self.count + 1
+
+    ## replace the calls of small functions, and in the next round the calls that
+    ## their copies make.
+    pub fn copy_all(small: Map[String, Small], closures: Set[String], scope: Scope, rounds: Int):
+        limit := self.count + MAX_COPIES
+        for _ in 0..rounds:
+            before := self.count
+            mut out: List[List[String]] := []
+            for words in self.code:
+                if op_of(words) == "call" and self.count < limit:
+                    if let function = small.get(words[2]):
+                        if self.takes(words, function, closures, scope):
+                            self.copy(words, function, scope, out)
+                            continue
+                out.push(words)
+            self.code = out
+            if self.count == before:
+                return
+
+## whether some lines call one of these functions.
+pub fn has_call_of(code: List[List[String]], small: Map[String, Small]) -> Bool:
+    for words in code:
+        if op_of(words) == "call" and small.contains_key(words[2]):
+            return true
+    return false
+
+## the last of some functions with the calls of the others replaced, a line each.
+fn copies_in(texts: List[String]) -> String:
+    functions := functions_in(texts)
+    scope := Scope(functions: {}, globals: {"total"}, structs: {"Item"})
+    mut small: Map[String, Small] := {}
+    for i in 0..functions.len() - 1:
+        if let function = read_small(functions[i], scope):
+            small[functions[i].name] = function
+    caller := functions[functions.len() - 1]
+    site := new_site(caller, caller.code, 0)
+    site.copy_all(small, {}, scope, 1)
+    mut lines: List[String] := []
+    for words in site.code:
+        lines.push(words.join(" "))
+    return lines.join("; ")
+
+test "a copy has registers and variables of its own":
+    adds := "func adds 2 int; param a word; param b word; load 2 a; load 3 b; add 4 2 3; ret 4; iconst 5 0; ret 5; endfunc"
+    assert_eq(copies_in([adds, "func f 2 int; param x word; param y word; call 7 adds int 2 0 1; ret 7; endfunc"]), "add 7 0 1; ret 7")
+    # a changed parameter needs a variable, a global one keeps its name
+    changes := "func changes 1 int; param a word; iconst 1 2; add 2 0 1; store a 2; store total 2; load 3 a; ret 3; endfunc"
+    assert_eq(copies_in([changes, "func f 1 int; param x word; call 7 changes int 1 0; ret 7; endfunc"]), "call 7 changes int 1 0; ret 7")
+    stores := "func stores 1 int; param a word; load 1 a; store a 1; store total 1; load 3 a; ret 3; endfunc"
+    assert_eq(
+        copies_in([stores, "func f 1 int; param x word; call 7 stores int 1 0; ret 7; endfunc"]),
+        "store __inl_0_a 0; load 8 __inl_0_a; store __inl_0_a 8; store total 8; load 7 __inl_0_a; ret 7")
+
+test "a call stays when a name would mean something else in the caller":
+    calls := "func calls 1 int; param a word; call 1 other int 1 0; ret 1; endfunc"
+    call := "call 7 calls int 1 0; ret 7; endfunc"
+    assert(copies_in([calls, "func f 1 int; param x word; {call}"]).contains("call 7 other int 1 0"))
+    assert(copies_in([calls, "func f 1 int; param other word; {call}"]).contains("call 7 calls"))
+    assert(copies_in([calls, "func f 1 int; param x word; store calls 0; {call}"]).contains("call 7 calls"))
+
+test "only short functions without jumps are copied":
+    for rest in [
+        "jmp L0; label L0; ret 0; endfunc", "call 1 g int 1 0; ret 1; endfunc", "store h 0; call 1 h int 1 0; ret 1; endfunc",
+        "ret 5; endfunc", "unknown 1 0; ret 0; endfunc", "ret 0; iconst 1 4; ret 1; endfunc"
+    ]:
+        text := copies_in(["func g 1 int; param a word; {rest}", "func f 1 int; param x word; call 7 g int 1 0; ret 7; endfunc"])
+        assert(text.contains("call 7 g int 1 0"))

@@ -71,6 +71,10 @@ impl RuntimeInfo:
 
 ## read `runtime.txt` and `prelude.ll` in a directory.
 pub fn read_runtime_info(directory: String) -> RuntimeInfo!:
+    return parse_runtime_info(fs.read("{directory}/runtime.txt")!, fs.read("{directory}/prelude.ll")!)!
+
+## the same, from the text of both.
+pub fn parse_runtime_info(text: String, prelude: String) -> RuntimeInfo!:
     mut options: Map[String, Int] := {}
     mut layout: Map[String, Int] := {}
     mut keeps: Set[String] := {}
@@ -78,7 +82,7 @@ pub fn read_runtime_info(directory: String) -> RuntimeInfo!:
     mut declared: Set[String] := {}
     mut declarations: List[String] := []
     mut trap := ""
-    for line in lines_of(fs.read("{directory}/runtime.txt")!):
+    for line in lines_of(text):
         words := line.split(" ")
         match words[0]:
             "option" =>
@@ -96,7 +100,6 @@ pub fn read_runtime_info(directory: String) -> RuntimeInfo!:
                     declared.add(function.symbol)
                     declarations.push("declare {returns} @{function.symbol}({function.params.join(", ")}) nounwind nomerge\n")
             _ => fail "runtime.txt has a line this program does not know: {line}"
-    prelude := fs.read("{directory}/prelude.ll")!
     return RuntimeInfo(options, layout, trap, keeps, functions, declarations.join(""), prelude)
 
 ## whether a runtime function stores a list element.

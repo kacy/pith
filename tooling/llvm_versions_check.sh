@@ -55,8 +55,11 @@ export -f compare
 export work driver
 
 if [ $# = 0 ]; then
+  # the tests of the lowering read what the runtime says from a handoff
+  printf 'func main 0 int\niconst 1 0\nret 1\nendfunc\n' >"$work/ir"
+  ./target/release/examples/emit "$work/ir" "$work" 1
   for module in $(grep -l '^test "' backend/llvm/pith/*.pith); do
-    env -u PITH_SANITIZE -u PITH_QUARANTINE -u PITH_GREEN_PREEMPT PITH_BACKEND=cranelift \
+    env -u PITH_SANITIZE -u PITH_QUARANTINE -u PITH_GREEN_PREEMPT PITH_BACKEND=cranelift LLVM_HANDOFF="$work" \
       ./target/release/pith test "$module" >"$work/tests" 2>&1 || { cat "$work/tests"; exit 1; }
   done
   set -- tests/cases/*.pith tests/aborts/*.pith tests/green/*.pith tests/leaks/*.pith examples/*.pith bench/*.pith \

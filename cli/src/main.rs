@@ -15,6 +15,8 @@ mod args;
 mod commands;
 mod driver;
 mod pipeline;
+#[cfg(unix)]
+mod signals;
 mod temp_run;
 mod toolchain;
 

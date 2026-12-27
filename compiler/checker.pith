@@ -17,7 +17,7 @@
 # prefix from when every module shared one flat symbol namespace; newer
 # code does not follow it.
 
-from types import TypeInfo, ti_struct, ti_enum, ti_function, ti_optional, ti_result, ti_tuple, ti_task, add_type_info, set_type_info, register_type_name, register_qualified_type_name, lookup_type_id, lookup_qualified_type_id, lookup_entry_type_id, get_type_info, get_type_name, is_numeric_type, is_integer_type, is_error_type, is_none_type, initialize_type_table, TypeTableSnapshot, take_type_table_snapshot, restore_type_table_snapshot, TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, TID_ERR, TID_NONE, type_text
+from types import TypeInfo, ti_struct, ti_enum, ti_function, ti_optional, ti_result, ti_tuple, ti_list, ti_map, ti_task, add_type_info, set_type_info, register_type_name, register_qualified_type_name, lookup_type_id, lookup_qualified_type_id, lookup_entry_type_id, get_type_info, get_type_name, is_numeric_type, is_integer_type, is_error_type, is_none_type, initialize_type_table, TypeTableSnapshot, take_type_table_snapshot, restore_type_table_snapshot, TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, TID_ERR, TID_NONE, type_text
 from scope import reset_scope_arena, create_scope, binding_shadows_enclosing_local, binding_rebinds_capture, binding_is_captured_past, define_binding, define_binding_at, lookup_binding, lookup_binding_index, lookup_binding_decl_node, binding_module_of_decl, lookup_binding_decl_node_in_module, binding_is_module_level, binding_is_local, set_binding_type_at, lookup_binding_owned_by, lookup_binding_index_preferring, binding_type_at, binding_decl_node_at, module_declared_top_level, set_defining_module, is_binding_mutable, get_scope_return_type, is_in_loop_scope, create_function_scope, create_loop_scope, ScopeSnapshot, take_scope_snapshot, restore_scope_snapshot
 from ast import Node, get_node, node_kind, node_value, node_child_count, node_child, append_node_child, from_import_names, from_import_name_aliases, from_import_alias_receiver, unwrap_pub, unwrap_tail_match, binding_name, strip_generic_params
 from errors import Diagnostic, has_errors
@@ -9160,14 +9160,12 @@ fn check_select_expression(node: Node, scope_id: Int) -> Int:
 fn unify_branch_types(result_type: Int, arm_type: Int) -> Int:
     if arm_type == result_type:
         return result_type
-    if types_structurally_equal(arm_type, result_type):
-        return result_type
     if is_none_type(result_type):
-        if is_none_type(arm_type):
-            return result_type
         return optional_over(arm_type)
     if is_none_type(arm_type):
         return optional_over(result_type)
+    if types_structurally_equal(arm_type, result_type):
+        return without_none(result_type, arm_type)
     rinfo := get_type_info(result_type)
     if rinfo.kind == "optional":
         if rinfo.inner == arm_type or types_structurally_equal(rinfo.inner, arm_type):
@@ -9177,6 +9175,37 @@ fn unify_branch_types(result_type: Int, arm_type: Int) -> Int:
         if ainfo.inner == result_type or types_structurally_equal(ainfo.inner, result_type):
             return arm_type
     return -1
+
+# `tid`, with the optional that `other` has wherever `tid` only has the type of a
+# bare `none`. the two have the same shape. in `if c: (none, 1) else: pair` the
+# first branch says nothing about what its optional holds, and code that reads
+# the value has to know, to count it.
+fn without_none(tid: Int, other: Int) -> Int:
+    if tid == other or is_none_type(other):
+        return tid
+    if is_none_type(tid):
+        return other
+    info := get_type_info(tid)
+    other_info := get_type_info(other)
+    match info.kind:
+        "tuple" =>
+            mut elements: List[Int] := []
+            mut changed := false
+            for element, i in info.elements:
+                settled := without_none(element, other_info.elements[i])
+                changed = changed or settled != element
+                elements.push(settled)
+            return if changed: add_type_info(ti_tuple(elements)) else: tid
+        "list" =>
+            element := without_none(info.inner, other_info.inner)
+            return if element == info.inner: tid else: add_type_info(ti_list(element))
+        "map" =>
+            value := without_none(info.value_type, other_info.value_type)
+            return if value == info.value_type: tid else: add_type_info(ti_map(info.key_type, value))
+        "optional" =>
+            inner := without_none(info.inner, other_info.inner)
+            return if inner == info.inner: tid else: add_type_info(ti_optional(inner))
+        _ => return tid
 
 # `tid` as an optional: itself when it already is one.
 fn optional_over(tid: Int) -> Int:

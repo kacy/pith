@@ -1624,13 +1624,18 @@ pub fn ir_index_get_opt_call_name(obj_type: String) -> String:
     return "pith_list_get_opt"
 
 # the kind an await's value is typed with. a task returning a result hands
-# back its box, typed `tuple` so the count checker sees the box it opens.
-# anything else stays `unknown`, which the backend treats as a plain i64.
+# back its box, typed `tuple` so the count checker sees the box it opens. a
+# value with a count gets its own kind, for the same reason. the rest stays
+# `unknown`, which the backend treats as a plain i64: a float comes back as its
+# bits.
 pub fn ir_await_retkind(idx: Int) -> String:
     tid := c_get_expr_type(idx)
-    if tid >= 0 and get_type_info(tid).kind == "result":
+    if tid < 0:
+        return "unknown"
+    if get_type_info(tid).kind == "result":
         return "tuple"
-    return "unknown"
+    name := ir_type_from_tid(tid)
+    return if ir_rc_kind(name).len() > 0: ir_retkind(name) else: "unknown"
 
 # the rc kind of a result box's ok or err payload, from the box's type. a
 # box whose type the checker did not record falls back to the current

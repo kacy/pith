@@ -2328,6 +2328,11 @@ ir-contract-regressions-only:
 	else \
 		echo "FAIL a variant without fields allocates nothing"; fail=$$((fail+1)); \
 	fi; \
+	if PITH_CHECK_COUNTS=only timeout 30 ./target/release/pith build tests/cases/test_await_ownership.pith 2>&1 | grep -q ' 0 unbalanced, 0 undecided'; then \
+		pass=$$((pass+1)); echo "ok   an awaited value has a kind the count checker knows"; \
+	else \
+		echo "FAIL an awaited value has a kind the count checker knows"; fail=$$((fail+1)); \
+	fi; \
 	if timeout 15 ./compiler/ir_driver --combined tests/cases/test_map_count_result_fn.pith | grep -q 'map_add_or_insert'; then \
 		pass=$$((pass+1)); echo "ok   map count-if fuses in result-returning fn (#1130)"; \
 	else \

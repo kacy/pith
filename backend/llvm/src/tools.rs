@@ -42,9 +42,17 @@ fn setting(name: &str, default: &str) -> String {
     env::var(name).unwrap_or_else(|_| default.into())
 }
 
+/// A setting that is a count.
+fn count(name: &str, default: usize) -> Result<usize, CompileError> {
+    match env::var(name) {
+        Ok(text) => text.parse().or_else(|_| err(format!("{name} is '{text}'; it has to be a number"))),
+        Err(_) => Ok(default),
+    }
+}
+
 /// How many modules to write, or 0 to go by the program's size.
-fn shards() -> usize {
-    setting("PITH_LLVM_SHARDS", "0").parse().unwrap_or(0)
+fn shards() -> Result<usize, CompileError> {
+    count("PITH_LLVM_SHARDS", 0)
 }
 
 impl Tools {
@@ -57,7 +65,8 @@ impl Tools {
         let moves = if cfg!(target_arch = "x86_64") { "-mllvm -x86-cmov-converter=false" } else { "" };
         let checks = if CompileOptions::from_env()?.sanitize_hooks.is_some() { "-fsanitize=address" } else { "" };
         let clang = || step("s", &format!("clang -S -fPIC -Wno-override-module {level} {flags} {cpu} {moves} {checks}"));
-        let cheap = if level == "-O0" {
+        // the sanitizer is a pass of clang's own
+        let cheap = if level == "-O0" || !checks.is_empty() {
             vec![clang()]
         } else {
             vec![
@@ -66,7 +75,7 @@ impl Tools {
             ]
         };
         let cores = thread::available_parallelism().map_or(4, |n| n.get());
-        let jobs = setting("PITH_LLVM_JOBS", "").parse().unwrap_or(cores).max(1);
+        let jobs = count("PITH_LLVM_JOBS", cores)?.max(1);
         Ok(Tools { full: vec![clang()], cheap, assemble: step("o", "clang -c"), link: step("o", "ld -r"), jobs })
     }
 
@@ -121,7 +130,8 @@ fn run(command: &[String], inputs: &[&Path], output: &Path) -> Result<(), Compil
     if done.status.success() {
         return Ok(());
     }
-    err(format!("{} failed on {}:\n{}", command[0], inputs[0].display(), String::from_utf8_lossy(&done.stderr)))
+    // a command that a signal ends may say nothing itself
+    err(format!("{} failed on {} ({}):\n{}", command[0], inputs[0].display(), done.status, String::from_utf8_lossy(&done.stderr)))
 }
 
 /// Compile a program to `dir/all.o`, and return how many functions it has.
@@ -133,7 +143,7 @@ pub fn build(ir_text: &str, dir: &Path) -> Result<usize, CompileError> {
     if driver.is_empty() {
         return build_here(ir_text, dir);
     }
-    io(handoff(shards())?.write(ir_text, dir), "write")?;
+    io(handoff(shards()?)?.write(ir_text, dir), "write")?;
     io(fs::write(dir.join("tools.txt"), Tools::from_env()?.text()), "write")?;
     let done = io(Command::new(&driver).arg("build").arg(dir).output(), &driver)?;
     if !done.status.success() {
@@ -152,7 +162,7 @@ pub fn build(ir_text: &str, dir: &Path) -> Result<usize, CompileError> {
 
 fn build_here(ir_text: &str, dir: &Path) -> Result<usize, CompileError> {
     let began = Instant::now();
-    let module = emit(ir_text, shards())?;
+    let module = emit(ir_text, shards()?)?;
     let emitted = began.elapsed();
     Tools::from_env()?.build(&module, dir)?;
     if env::var("PITH_LLVM_TIME").is_ok() {

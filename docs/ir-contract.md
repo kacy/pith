@@ -332,30 +332,24 @@ mark kind NAME KIND         a local's or parameter's kind. seeded globals are
                             left out unless the function rebinds the name.
 mark owns NAME KIND         the exit cleanup releases NAME, so the emitter
                             counts it as holding one count of KIND.
-mark borrow NAME FROM       NAME holds no count of its own: it borrows from the
-                            value in slot FROM, which must stay alive and
-                            unchanged while NAME is used. a list loop's
-                            variable borrows from the loop's iterable this way
-                            when the body can't drop the element.
-                            a loop over a map's values borrows from the map
-                            itself, and FROM is the map's name.
 mark sets FIELD KIND        the `sstore` that follows writes FIELD of a struct
                             that already exists, and the field's type has this
                             KIND. a store without this mark fills a struct the
                             function has just made.
-mark holds REG KIND         the list in register REG has elements of KIND. a
-                            destructor has this before it releases a list in
-                            a field.
+mark holds REG KIND...      the list, map, tuple, optional or result in register
+                            REG has values of these kinds inside it, at any
+                            depth. without this mark, a release of REG could
+                            run any destructor.
 mark mixed NAME             NAME holds different kinds on different paths; a
                             side slot records which, and the cleanup reads it.
 mark untracked NAME         NAME is never released by the cleanup.
 ```
 
-A function's `kind`, `owns`, `mixed` and `untracked` marks come just before
-its `endfunc`. A loop's marks come where the loop sets up its slots, and a
-borrowed binding's mark comes in the prologue. A slot with no mark is one the
-emitter made for a scalar, such as the flag a short-circuit `and` keeps. An
-enum with no payload variant is marked `int`, since it lowers to an integer
+A function's `kind`, `owns`, `mixed` and `untracked` marks come just before its
+`endfunc`. A loop's marks come where the loop sets up its slots, and a `sets` or
+`holds` mark comes next to the instruction it describes. A slot with no mark is
+one the emitter made for a scalar, such as the flag a short-circuit `and` keeps.
+An enum with no payload variant is marked `int`, since it lowers to an integer
 tag. Functions the emitter makes itself, such as destructors and enum equality,
 carry no marks for their slots.
 
@@ -374,17 +368,18 @@ rules:
 
 - Balance: on every path, each count a function takes is given up exactly
   once, by a release, a store into a holder, or the return.
-- Borrow: a loop variable marked `borrow` is not read after the loop body
-  could have dropped its value. The checker traces the value back to the places
-  that hold it: a list, a map, or a field or global. An instruction can drop the
-  value if it takes something out of one of those places. Examples are an evicting
-  method such as `clear` or `pop`, a store over a field that doesn't hold a number,
-  and a call to a function that does one of these. A release counts as what the
-  destructors that it can run do. A call the checker knows nothing about can take a
-  value out of any place. The borrow also ends when the local or global that keeps
-  those places alive gets another value or is released. A borrowed binding is held to
-  the same rule up to the end of the function, unless it holds a field of a parameter
-  that the function never stores to, and no `sets` mark in the module names that field.
+- Borrow: a function doesn't use a value that it holds no count of after something
+  could have dropped the value. A value read from a field, an element or a global has
+  only its owner's count. For each register and slot, the checker tracks the places
+  that hold the value (a list, a map, or a field or global) and the names whose counts
+  keep it there. An instruction can drop the value if it takes something out of one of
+  those places. Examples are an evicting method such as `clear` or `pop`, a store over
+  a field that doesn't hold a number, and a call to a function that does one of these.
+  A release counts as what the destructors that it can run do, and a call the checker
+  knows nothing about can take a value out of any place. The release of a count that
+  keeps the value drops it too. A retain protects the value until that count is given
+  up. A call to a function of the program must also not drop its own arguments, or the
+  closure that it runs, unless the caller holds a count of them.
 - Untagged stores: a counted value is not stored into an untagged container
   (which cannot release it on teardown), and no struct is instantiated over an
   `<error>` placeholder type.
@@ -408,24 +403,31 @@ which CI runs, checks every corpus program and example, the compiler, the Pith
 programs in `backend/` and the tools, with both versions. It fails on any unbalanced
 function or borrow finding, and on any difference between the two reports. A function
 that the checker can't settle is undecided, which doesn't fail the target. On
-2026-12-27 the target covered 963 programs: 149,209 functions balance, none is
+2026-12-27 the target covered 963 programs: 149,234 functions balance, none is
 unbalanced, and 243 (0.16%) are undecided. Most of the undecided functions read a slot
 after two paths join or call a generic method without a summary.
 
-The borrow rule covers only the names that have a `borrow` mark. It doesn't check
-these uncounted values, which the emitter must keep alive itself:
+Nothing writes to a tuple, to the payload of an enum or to what a closure captured, so
+only a release of the whole drops what is inside. The same holds for the copy of a map
+or list that a loop walks, when the function uses that copy for nothing else. A field
+read marked `lasts` keeps its value for the whole call, and the checker reports a mark
+that isn't true.
 
-- An argument, an operand or a receiver that is read from a field, an element or a
-  global and used without a name. In `show(user.name, rename(user))`, the emitter has
-  to take a count of `user.name` before `rename` runs, because `rename` can replace the
-  field. The checker also trusts that a caller keeps each argument until the call
-  returns.
-- A name that a `match` pattern binds to a part of its subject.
-- An element that `map`, `filter` or `reduce` passes to its function.
+The borrow rule relies on some facts that it can't check in the IR:
 
-Programs in `tests/cases/` test these cases when they run, such as
-`test_operand_pinned_across_sibling.pith`, `test_match_view_pinned.pith` and
-`test_higher_order_walk_copy.pith`.
+- The marks are correct. The checker doesn't follow a slot marked `int`, and a `holds`
+  mark decides which destructors a release can run.
+- `runtime_ownership.txt` says which runtime results are borrowed, and from which
+  argument.
+- A runtime function is done with its arguments before it runs a destructor. For
+  example, `clear` empties the list before it releases the elements, and a map insert
+  releases the old value as its last step. New runtime functions must do the same.
+- No other task changes the value. The IR doesn't say which values two tasks share.
+
+`tests/count_marks/borrows.txt` has a small case for each part of the rule, with the
+findings that both versions must give. Programs in `tests/cases/` test the emitter's
+side when they run, such as `test_operand_pinned_across_sibling.pith`,
+`test_match_view_pinned.pith` and `test_higher_order_walk_copy.pith`.
 
 The checker models the register-pair ABI (`rcall`, `ret2`): the payload holds
 one count, the ok value's or the error's, and a plain ok payload holds it
@@ -454,7 +456,7 @@ count of its own is one more owner of the value it shares with a local. A count
 given up that a path never held is reported even when a later join leaves the
 function otherwise unsettled.
 
-The checker was tested by mutation: delete one release, or duplicate one, in
+The balance rule was tested by mutation: delete one release, or duplicate one, in
 a function it balances, and see whether it flags that function. A mutant
 that releases a null (a local not yet assigned on that path) changes nothing
 and is left out of the score; a retain put before the release tells which
@@ -464,6 +466,13 @@ holds one. On `examples/api_gateway.pith`, where 3522 functions balance, it caug
 `tests/cases/test_process_command.pith` it caught 298 of 298. Before the doubled
 release that unsettles a later join was reported, the gateway scores were
 248 of 249 and 426 of 427, and 296 of 298.
+
+The borrow rule was tested with two compilers that were broken on purpose. One left out
+the counts for loop variables and borrowed names, and the other left out the counts that
+protect operands and `match` names. Each built 940 programs, which ran with
+`PITH_QUARANTINE=1`. Of these runs, 68 crashed or gave a different result, and the
+checker flagged every one of those programs. This leaves out one test that prints its
+own peak memory use, because that number changes from run to run.
 
 Marks generate no code. The consumer drops every `mark` line before its first
 pass, so a mark can't split a pattern its rewrites match, and a build with

@@ -123,8 +123,10 @@ pub(crate) fn object_from_ir(ir_text: &str) -> Result<(Vec<u8>, usize), String> 
     }
     validate_combined_ir_contract(ir_text)?;
 
-    if env::var("PITH_BACKEND").is_ok_and(|v| v == "llvm") {
-        return llvm_object(ir_text);
+    match env::var("PITH_BACKEND").as_deref() {
+        Ok("llvm") => return llvm_object(ir_text),
+        Ok("cranelift" | "") | Err(_) => {}
+        Ok(other) => return Err(format!("PITH_BACKEND is '{other}'; it can be 'cranelift' or 'llvm'")),
     }
 
     let mut codegen = create_codegen().map_err(|e| format!("Error creating codegen: {}", e))?;

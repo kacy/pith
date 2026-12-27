@@ -13,7 +13,8 @@
 //! - the last worker is never held, so one worker is always left to run
 //!   whatever arrives during the calls.
 //! - a task woken onto a held worker is offered to the other workers, which
-//!   take it as they take any task behind a busy peer (`steal_pinned`).
+//!   take it as they take any task behind a busy peer (`steal_pinned`). a
+//!   worker that stops searching for work checks for one (`any_behind_call`).
 //! - a call the monitor sees running for a whole tick is a slow disk or a hung
 //!   mount. the tasks waiting behind it go to other workers
 //!   (`hand_out_pinned`), and every call goes to a pool thread for a while
@@ -120,6 +121,21 @@ mod tests {
             assert!(is_held(worker));
             drop(held);
             assert!(!is_held(worker));
+        });
+    }
+
+    #[test]
+    fn a_task_behind_a_call_is_something_to_search_for() {
+        as_worker_1(|worker| {
+            let held = hold_worker();
+            assert!(!any_behind_call(), "the held worker has nothing waiting");
+            worker.pinned_total.store(1, AtomicOrdering::SeqCst);
+            scheduler().behind_call.store(true, AtomicOrdering::SeqCst);
+            assert!(any_behind_call());
+            assert!(any_behind_call(), "it still waits, so the next searcher looks too");
+            drop(held);
+            assert!(!any_behind_call(), "the worker runs its own task again");
+            worker.pinned_total.store(0, AtomicOrdering::SeqCst);
         });
     }
 

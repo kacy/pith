@@ -748,7 +748,9 @@ pub(super) fn worker_loop(index: usize, cycle_slot: Option<Arc<crate::cycle::Mut
                 // worker, or lands before the look below and is seen by it.
                 searching = false;
                 scheduler().searching.fetch_sub(1, AtomicOrdering::SeqCst);
-                if any_stealable() {
+                // a task behind a call needs no look when this worker watches a
+                // peer already: it takes another one shortly, below.
+                if any_stealable() || (!watch.watching && any_behind_call()) {
                     continue;
                 }
                 // a peer this worker is watching for a stuck task needs a

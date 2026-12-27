@@ -131,6 +131,9 @@ struct Scheduler {
     /// total green tasks spawned; used to start `pith-green-sysmon` lazily on
     /// the second spawn (a single task has no sibling green task to starve).
     total_spawns: CacheLine<AtomicUsize>,
+    /// a woken task may be waiting for a worker that a system call holds, so a
+    /// worker that stops searching looks for one (`any_behind_call`).
+    behind_call: AtomicBool,
     /// a worker that wakes a task parked on another worker takes it over (see
     /// `claim_parked`); `PITH_GREEN_MIGRATE=0` turns that off. read once,
     /// here, so the wake path pays one load to consult it.
@@ -377,6 +380,7 @@ fn scheduler() -> &'static Scheduler {
             workers,
             injector: CacheLine::default(),
             searching: CacheLine(AtomicUsize::new(0)),
+            behind_call: AtomicBool::new(false),
             parked_workers: CacheLine(AtomicUsize::new(0)),
             started_workers: CacheLine(AtomicUsize::new(0)),
             total_spawns: CacheLine(AtomicUsize::new(0)),

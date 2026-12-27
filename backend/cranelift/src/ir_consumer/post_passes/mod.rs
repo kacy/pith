@@ -8,7 +8,6 @@
 pub(crate) mod float_regs;
 pub(crate) mod handle_checks;
 pub(crate) mod loop_bce;
-pub(crate) mod loop_cond;
 pub(crate) mod loop_hoist;
 pub(crate) mod loop_overflow;
 pub(crate) mod loop_poll;

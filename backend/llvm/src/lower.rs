@@ -1373,6 +1373,7 @@ impl<'a> Func<'a> {
                 Some((format!("call i64 @pith.str_byte({{ptr, i64}} {view}, {}, ptr @{slow})", words(args)), true))
             }
             ("pith_list_push_value", 2) => void("list_push"),
+            ("pith_unit_variant", 1) => value("unit_variant"),
             ("pith_struct_retain", 1) => void("struct_retain"),
             ("pith_cstring_retain", 1) => void("str_retain"),
             ("pith_struct_release", 1) => void("struct_release"),

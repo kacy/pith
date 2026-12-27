@@ -24,7 +24,7 @@ use self::list::{
 };
 use self::structs::{
     inline_share_into, inline_struct_release, inline_struct_retain, inline_struct_set_dtor,
-    inline_struct_weak_load_field, inline_struct_weak_store_field,
+    inline_struct_weak_load_field, inline_struct_weak_store_field, inline_unit_variant,
 };
 use super::arith::{emit_int_fit, iconst_of};
 use super::instrumentation::{cached_data_gv, runtime_func_ref};
@@ -120,6 +120,9 @@ pub(super) fn inline_runtime_call(
         let alloc = runtime_func_ref(codegen, builder, func_ref_cache, runtime_funcs, "pith_struct_alloc")?;
         inline_struct_set_dtor(builder, args[0], args[1], alloc);
         return Ok(Some(builder.ins().iconst(types::I64, 0)));
+    }
+    if fname == "pith_unit_variant" && args.len() == 1 {
+        return inline_unit_variant(codegen, builder, data_gv_cache, args[0]);
     }
     if let Some(switches_data) = runtime_switches {
         if fname == "pith_struct_retain" && args.len() == 1 {

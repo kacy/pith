@@ -349,6 +349,12 @@ fn only_a_struct_that_is_filled_at_once_skips_the_zeroing() {
 }
 
 #[test]
+fn a_variant_without_fields_is_looked_up_inline() {
+    let f = lowered(&program("iconst 30 1\ncall 31 pith_unit_variant struct:E 1 30\nstore t 31\n"));
+    assert!(f.contains("call i64 @pith.unit_variant(i64 1)"), "{f}");
+}
+
+#[test]
 fn only_a_function_that_leaves_headers_alone_is_marked() {
     let functions = [
         ("reads", "load 1 a\nload 2 b\ncall 3 pith_list_get_value_strict int 2 1 2\nret 3\n", KEEPS_HEADERS),

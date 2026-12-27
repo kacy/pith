@@ -2280,6 +2280,23 @@ fn int_leading_zeros_inlines_to_clz() {
     );
 }
 
+/// Only a tag that is known here and has a constant saves the call.
+#[test]
+fn a_unit_variant_is_an_address_when_its_tag_has_a_constant() {
+    for (tag, is_constant) in [
+        ("iconst 1 0", true),
+        ("iconst 1 255", true),
+        ("iconst 1 256", false),
+        ("iconst 1 -1", false),
+        ("load 1 x", false),
+    ] {
+        let body = [tag, "call 2 pith_unit_variant struct:E 1 1", "ret 2"];
+        let clif = compile_test_fn(&["x"], &body).display().to_string();
+        assert_eq!(clif.contains("symbol"), is_constant, "{tag}:\n{clif}");
+        assert_eq!(!clif.contains(" = call "), is_constant, "{tag}:\n{clif}");
+    }
+}
+
 #[test]
 fn bytes_mask16_and_ctz_loop_compiles_cleanly_through_all_post_passes() {
     let ir = "\

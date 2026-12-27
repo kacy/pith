@@ -4,6 +4,7 @@
 @PITH_PREEMPT_REQUESTED = external hidden global i32, align 4
 @PITH_RUNTIME_SWITCHES = external hidden global i8, align 1
 @PITH_ALONE = external hidden global i8, align 1
+@PITH_UNIT_VARIANTS = external hidden constant [{UNIT_VARIANTS} x [{UNIT_VARIANT_SIZE} x i8]], align 8
 
 declare i64 @llvm.ctlz.i64(i64, i1 immarg)
 declare i64 @llvm.cttz.i64(i64, i1 immarg)
@@ -629,6 +630,18 @@ no:
   ret i64 0
 }
 
+; the value of an enum variant without fields. see `unit_variant.rs` in the runtime.
+define internal i64 @pith.unit_variant(i64 %tag) alwaysinline nounwind {
+  %known = icmp ult i64 %tag, {UNIT_VARIANTS}
+  br i1 %known, label %t, label %s, !prof !9
+t:
+  %p = getelementptr inbounds [{UNIT_VARIANTS} x [{UNIT_VARIANT_SIZE} x i8]], ptr @PITH_UNIT_VARIANTS, i64 0, i64 %tag, i64 {STRUCT_HEADER}
+  %v = ptrtoint ptr %p to i64
+  ret i64 %v
+s:
+  %r = call i64 @pith_unit_variant(i64 %tag)
+  ret i64 %r
+}
 define internal i1 @pith.struct_local(i64 %o, i8 %mask) alwaysinline nounwind {
   %ok = call i1 @pith.addressable(i64 %o, i64 8)
   %sw = load i8, ptr @PITH_RUNTIME_SWITCHES, align 1, !tbaa !7, !invariant.load !10

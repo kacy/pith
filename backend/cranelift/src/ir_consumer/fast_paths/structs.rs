@@ -1,7 +1,8 @@
 //! Inline Cranelift fast paths for struct RC, write-barrier, and weak-field
 //! operations (`pith_struct_set_dtor`, `pith_struct_retain`,
 //! `pith_struct_release`, `pith_share_into`, `pith_struct_weak_load_field`,
-//! `pith_struct_weak_store_field`).
+//! `pith_struct_weak_store_field`), and for enum variants without fields
+//! (`pith_unit_variant`).
 //!
 //! All fast paths mirror `runtime_core::struct_rc` exactly. Local-count paths
 //! check `PITH_RUNTIME_SWITCHES` (settled once before `main`) so any
@@ -11,15 +12,15 @@
 use super::cfg::{join_with_fallback_call, jump_with_i64_arg, struct_shared_mark};
 use crate::ir_consumer::arith::iconst_of;
 use crate::ir_consumer::instrumentation::cached_data_gv;
-use crate::CodeGen;
+use crate::{CodeGen, CompileError};
 use cranelift::codegen::ir::{FuncRef, Function, GlobalValue, InstructionData, ValueDef};
 use cranelift::prelude::*;
-use cranelift_module::DataId;
+use cranelift_module::{DataId, Linkage, Module};
 use pith_runtime::abi::{
     STRUCT_DEAD_MASK, STRUCT_DTOR_FROM_DATA, STRUCT_DTOR_GUARD, STRUCT_FLAGS_FROM_DATA,
     STRUCT_HEADER, STRUCT_MAGIC, STRUCT_MAGIC_FROM_DATA, STRUCT_SHARED_MASK,
     STRUCT_STRONG_FROM_DATA, SWITCH_LOCAL_COUNTS, SWITCH_STRUCT_RELEASE_FAST_MASK,
-    SWITCH_STRUCT_RETAIN_FAST_MASK,
+    SWITCH_STRUCT_RETAIN_FAST_MASK, UNIT_VARIANTS, UNIT_VARIANT_SIZE,
 };
 use std::collections::HashMap;
 
@@ -100,6 +101,27 @@ fn enter_local_struct_fast_path(
     let hdr_ok = emit_local_alive_struct_header_ok(builder, ptr);
     builder.ins().brif(hdr_ok, local, &[], slow, &[]);
     builder.switch_to_block(local);
+}
+
+/// The value of an enum variant without fields: the address of the tag's constant
+/// in the runtime's table. `None` for a tag that is not known here or has none.
+pub(super) fn inline_unit_variant(
+    codegen: &mut CodeGen,
+    builder: &mut FunctionBuilder<'_>,
+    data_gv_cache: &mut HashMap<DataId, GlobalValue>,
+    tag: Value,
+) -> Result<Option<Value>, CompileError> {
+    let Some(tag) = iconst_of(builder.func, tag).filter(|&t| (0..UNIT_VARIANTS as i64).contains(&t)) else {
+        return Ok(None);
+    };
+    let table = codegen
+        .module
+        .declare_data("PITH_UNIT_VARIANTS", Linkage::Import, false, false)
+        .map_err(|e| CompileError::ModuleError(e.to_string()))?;
+    let gv = cached_data_gv(codegen, builder, data_gv_cache, table);
+    let base = builder.ins().global_value(types::I64, gv);
+    let at = tag * UNIT_VARIANT_SIZE as i64 + STRUCT_HEADER as i64;
+    Ok(Some(builder.ins().iadd_imm(base, at)))
 }
 
 /// Whether `ptr` is the result of a call to `alloc`, `pith_struct_alloc`, for at

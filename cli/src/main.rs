@@ -16,6 +16,8 @@ mod commands;
 mod driver;
 mod llvm_driver;
 mod pipeline;
+#[cfg(unix)]
+mod signals;
 mod temp_run;
 mod toolchain;
 

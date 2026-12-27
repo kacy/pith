@@ -199,7 +199,7 @@ fn compile_and_run(path: &str, test_opts: Option<&TestOpts>) -> Result<i32, Stri
         Ok(mut child) => {
             // Enter IgnoreSigint strictly AFTER spawn so the child inherits SIG_DFL.
             #[cfg(unix)]
-            let _sig_guard = crate::temp_run::unix_sig::IgnoreSigint::enter();
+            let _sig_guard = crate::signals::IgnoreSigint::enter();
             child.wait()
         }
         Err(e) => Err(e),

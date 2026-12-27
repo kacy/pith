@@ -1,11 +1,11 @@
-//! Private 0o700 temporary build directory (RAII), Ctrl-C SIGINT handling,
-//! and child exit-status formatting for `pith run` and `pith test`.
+//! Private 0o700 temporary build directory (RAII) and child exit-status
+//! formatting for `pith run` and `pith test`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// A private temporary build directory removed automatically on drop unless
-/// `keep` is set (`PITH_KEEP_RUN_ARTIFACTS`, `PITH_LLVM_KEEP`).
+/// A private temporary build directory removed automatically on drop, and when a
+/// signal such as Ctrl-C ends the process, unless `keep` is set (`PITH_KEEP_RUN_ARTIFACTS`, `PITH_LLVM_KEEP`).
 pub(crate) struct TempBuildDir {
     path: PathBuf,
     keep: bool,
@@ -14,6 +14,10 @@ pub(crate) struct TempBuildDir {
 impl TempBuildDir {
     pub(crate) fn create(parent: &Path, keep: bool) -> std::io::Result<Self> {
         let path = create_private_dir(parent)?;
+        #[cfg(unix)]
+        if !keep {
+            crate::signals::remove_when_interrupted(&path);
+        }
         Ok(Self { path, keep })
     }
 
@@ -26,6 +30,8 @@ impl Drop for TempBuildDir {
     fn drop(&mut self) {
         if !self.keep {
             let _ = fs::remove_dir_all(&self.path);
+            #[cfg(unix)]
+            crate::signals::forget(&self.path);
         }
     }
 }
@@ -69,43 +75,6 @@ pub(crate) fn run_temp_paths(dir: &Path, source_path: &str) -> (PathBuf, PathBuf
     // collides with `exe_path == obj_path`.
     let obj_path = dir.join(format!("{}.o", stem.to_string_lossy()));
     (exe_path, obj_path)
-}
-
-#[cfg(unix)]
-pub(crate) mod unix_sig {
-    const SIGINT: i32 = 2;
-    const SIG_IGN: usize = 1;
-    const SIG_ERR: usize = usize::MAX;
-
-    unsafe extern "C" {
-        fn signal(sig: i32, handler: usize) -> usize;
-    }
-
-    pub(crate) struct IgnoreSigint(usize);
-
-    impl IgnoreSigint {
-        /// Ignore SIGINT in the parent while waiting on the child so Ctrl-C
-        /// interrupts the child (which inherited SIG_DFL at spawn) and lets
-        /// `TempBuildDir` remove its temporary directory before exiting.
-        /// Must be entered AFTER `Command::spawn()`.
-        pub(crate) fn enter() -> Self {
-            // SAFETY: Setting SIGINT disposition to SIG_IGN is async-signal-safe
-            // and restored unconditionally in `Drop`.
-            let prev = unsafe { signal(SIGINT, SIG_IGN) };
-            Self(prev)
-        }
-    }
-
-    impl Drop for IgnoreSigint {
-        fn drop(&mut self) {
-            if self.0 != SIG_ERR {
-                // SAFETY: Restoring the previous signal disposition returned by `signal`.
-                unsafe {
-                    signal(SIGINT, self.0);
-                }
-            }
-        }
-    }
 }
 
 pub(crate) fn describe_exit(status: &std::process::ExitStatus) -> String {

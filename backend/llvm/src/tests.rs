@@ -425,6 +425,7 @@ fn builds_it_cannot_make_are_refused() {
     // a name or an instruction it does not know is an error, not a guess
     assert!(emit_with(&ir.replace("load 3 n", "load 3 nowhere"), 1, OPTIONS).is_err());
     assert!(emit_with(&ir.replace("lt 4 2 3", "compare 4 2 3"), 1, OPTIONS).is_err());
+    assert!(emit_with(&ir.replace("lt 4 2 3", "strref 9 nowhere\nlt 4 2 3"), 1, OPTIONS).is_err());
     // so is a plain call to a function that returns a pair
     let pair = ir.replace("lt 4 2 3", "call 9 pair int 0\nlt 4 2 3") + "func pair 0 result_reg\niconst 1 5\nret 1\nendfunc\n";
     assert!(emit_with(&pair, 1, OPTIONS).is_err_and(|e| e.to_string().contains("must be an rcall")));

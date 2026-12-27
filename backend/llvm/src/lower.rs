@@ -804,13 +804,13 @@ impl<'a> Func<'a> {
                 self.set(t[1], (v.to_bits() as i64).to_string())
             }
             "strref" => {
-                let v = self.program.strings.get(t[2]).cloned();
-                let addr = v.as_ref().map_or("0".to_string(), |(s, _)| literal_addr(s));
-                self.set(t[1], addr)?;
-                if let (Some((_, prefix)), Ok(r)) = (v, t[1].parse()) {
-                    self.literals.insert(r, prefix);
+                let Some((text, prefix)) = self.program.strings.get(t[2]) else {
+                    return Err(CompileError::ModuleError(format!("llvm: no string {} for {}", t[2], self.f.name)));
+                };
+                if let Ok(register) = t[1].parse() {
+                    self.literals.insert(register, *prefix);
                 }
-                Ok(())
+                self.set(t[1], literal_addr(text))
             }
             "add" | "sub" | "mul" | "band" | "bor" | "bxor" | "and" | "or" | "addnsw" => {
                 let op = match t[0] {

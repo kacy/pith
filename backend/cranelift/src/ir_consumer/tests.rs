@@ -243,6 +243,12 @@ fn compile_err_for_ir(ir: &str) -> String {
     result.err().expect("compile error").to_string()
 }
 
+#[test]
+fn a_reference_to_a_string_that_is_not_there_is_an_error() {
+    let error = compile_err_for_ir("func main 0 int\nstrref 1 nowhere\nret 1\nendfunc\n");
+    assert!(error.contains("no string nowhere for main"), "{error}");
+}
+
 fn compile_ok_for_ir(ir: &str) {
     let mut codegen = crate::create_codegen().expect("create codegen");
     let runtime_funcs = HashMap::new();

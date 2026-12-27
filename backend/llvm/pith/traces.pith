@@ -324,3 +324,52 @@ fn write_byte_lines(out: ByteBuffer, text: Bytes):
             values.push("{text[i]}")
         out.write_string_utf8("\t.byte\t{values.join(",")}\n")
         start = start + 32
+
+## the `.long` lines after a label, without the directive.
+fn words_at(assembly: String, label: String) -> List[String]:
+    mut found: List[String] := []
+    mut is_after := false
+    for line in lines_of(assembly):
+        if line == "{label}:":
+            is_after = true
+        elif is_after:
+            if not line.starts_with("\t.long\t"):
+                return found
+            found.push(line.substring(7, line.len()))
+    return found
+
+test "trace tables take the place of debug info":
+    sources := new_sources()
+    sources.files.push("app.pith")
+    for name, i in ["leaf", "mid", "main", ""]:
+        sources.functions.push(SourceFunction(name: name, file: 1, line: [1, 10, 20, 0][i]))
+    start := "\t.file\t\"a.ll\"\nmain:\n.Lfunc_begin0:\n"
+    note := "\t.section\t\".note.GNU-stack\",\"\",@progbits\n"
+    assembly := [
+        "{start}\t.file\t1 \"2\"",
+        "\t.loc\t1 20 0                          # 2:20:0",
+        "\t.cfi_startproc\n\tpushq\t%rbp",
+        "\t.loc\t2 5 0 prologue_end              # 0:5 @[ 1:12 @[ 2:22 ] ]",
+        "\tmovl\t$1, %edi\n\tcallq\tone\n\tcallq\ttwo",
+        "\t.loc\t2 0 0                           # 0:0 @[ 3:0 @[ 2:23 ] ]",
+        "\tud2\n\tretq\n.Lfunc_end0:",
+        "\t.section\t.debug_line,\"\",@progbits\n\t.long\t99",
+        note
+    ].join("\n")
+    text := sources.tables(assembly, 0, 2)
+    code := [
+        "{start}\tpushq\t%rbp\n\tmovl\t$1, %edi",
+        ".Lpith_at0:\n\tcallq\tone\n\tcallq\ttwo",
+        ".Lpith_at1:\n\tud2\n\tretq\n.Lfunc_end0:",
+        note
+    ].join("\n")
+    assert_eq(text.substring(0, text.index_of("\t.section\t.data.rel.ro")), code)
+    assert_eq(words_at(text, ".Lpith_lines").join(" "), ".Lpith_at0-.Lfunc_begin0,3 .Lpith_at1-.Lfunc_begin0,6")
+    # names are slices of "mainmidleaf...": main, mid in main, leaf in mid, then
+    # main again, a thunk with no name, and leaf at an unknown line
+    mut wanted: List[String] := []
+    for name, i in ["0,4", "4,3", "7,4", "0,4", "0,0", "7,4"]:
+        wanted.push("{name},{pack_location(1, [22, 12, 5, 23, 0, 1][i])},{[0, 1, 2, 0, 4, 5][i]}")
+    assert_eq(words_at(text, ".Lpith_places").join(" "), wanted.join(" "))
+    # the first of two modules names the second one's tables
+    assert(text.contains("\"pith.traces.0\":\n") and text.contains(",\"pith.traces.1\"\n"))

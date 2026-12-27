@@ -1,0 +1,96 @@
+# tools.pith - llvm modules to one object, with the llvm tools
+#
+# the commands come from `tools.txt`, which the caller writes. a line there is
+# `<stage> <extension> <command>`: the command reads the file that the one before
+# it wrote, and writes one with that extension.
+
+import std.fs as fs
+import std.os.process as process
+from std.concurrent import Context, background, group_limited
+from ir_text import lines_of
+from modules import ModuleWriter
+
+## the commands that build a program.
+pub struct Tools:
+    ## commands that run at once
+    jobs: Int
+    ## the lines of each stage, without its name. "full" makes assembly of a
+    ## module, "cheap" does so for one huge function, then come "assemble" and
+    ## "link".
+    stages: Map[String, String]
+
+## a module and the file with its assembly, or "" for one that failed.
+struct Compiled:
+    module: Int
+    assembly: String
+
+## read `tools.txt` in a directory.
+pub fn read_tools(directory: String) -> Tools!:
+    mut tools := Tools(jobs: 1, stages: {})
+    for line in lines_of(fs.read("{directory}/tools.txt")!):
+        stage := line.split(" ")[0]
+        rest := line.substring(stage.len() + 1, line.len())
+        if stage == "jobs":
+            tools.jobs = parse_int(rest)!
+        else:
+            tools.stages[stage] = tools.stages.get(stage).unwrap_or("") + rest + "\n"
+    return tools
+
+## run a stage on some files, and return the last file it wrote. they are all
+## named `base` plus an extension. no command starts once `ctx` is cancelled.
+fn run_stage(ctx: Context, commands: String, inputs: List[String], base: String) -> String!:
+    mut files := inputs
+    for line in lines_of(commands):
+        if ctx.is_cancelled():
+            fail "another module failed"
+        words := line.split(" ")
+        output := "{base}.{words[0]}"
+        mut arguments := words.slice(2, words.len())
+        arguments.extend(files)
+        arguments.extend(["-o", output])
+        result := process.command(words[1]).args(arguments).output()!
+        if result.failed():
+            fail "{words[1]} failed on {files[0]}:\n{result.stderr}"
+        files = [output]
+    return files[0]
+
+fn compile(ctx: Context, commands: String, base: String, module: Int, done: Channel[Compiled]) -> Int!:
+    assembly := run_stage(ctx, commands, ["{base}.ll"], base) catch err:
+        done.send(Compiled(module, ""))
+        fail err
+    done.send(Compiled(module, assembly))
+    return 0
+
+fn assemble(ctx: Context, commands: String, assembly: String, base: String) -> Int!:
+    run_stage(ctx, commands, [assembly], base)!
+    return 0
+
+impl Tools:
+    ## compile the modules in a directory, and leave the program in `all.o` there.
+    pub fn build(writer: ModuleWriter, directory: String) -> Int!:
+        count := writer.modules.len()
+        group := group_limited(background(), self.jobs)
+        ctx := group.ctx
+        done := Channel[Compiled](count)
+        for module, at in writer.modules:
+            base := "{directory}/{at}"
+            fs.write("{base}.ll", writer.text(at))!
+            commands := self.stages[if module.is_cheap: "cheap" else: "full"]
+            group.go(fn() => compile(ctx, commands, base, at, done))
+        # the tables need the whole program, so this task writes them all, as the
+        # assembly comes in
+        for _ in 0..count:
+            compiled := done.recv().unwrap_or(Compiled(0, ""))
+            if compiled.assembly == "":
+                continue
+            tables := writer.trace_tables(fs.read(compiled.assembly)!, compiled.module)
+            fs.write(compiled.assembly, tables)!
+            commands := self.stages["assemble"]
+            base := "{directory}/{compiled.module}"
+            group.go(fn() => assemble(ctx, commands, compiled.assembly, base))
+        group.wait()!
+        mut objects: List[String] := []
+        for _, at in writer.modules:
+            objects.push("{directory}/{at}.o")
+        run_stage(ctx, self.stages["link"], objects, "{directory}/all")!
+        return 0

@@ -1,23 +1,29 @@
 # llvm_driver.pith - the llvm backend as a program
 #
-# usage: llvm_driver DIR
+# usage: llvm_driver emit DIR
+#        llvm_driver build DIR
 #
 # DIR holds what `pith build` writes there: `program.ir`, `rewrites.ir`,
-# `runtime.txt` and `prelude.ll`. this writes the llvm modules next to them, as
-# `0.ll`, `1.ll` and so on, and `modules.txt`, which says how to compile each.
+# `runtime.txt`, `prelude.ll` and `tools.txt`. `emit` writes the llvm modules next
+# to them, as `0.ll`, `1.ll` and so on, with `modules.txt`, which says how to
+# compile each. `build` compiles them to `all.o` as well, and prints the number of
+# functions.
 
 import std.fs as fs
 from ir_text import ir_lines, lines_of
-from modules import new_module_writer
+from modules import ModuleWriter, new_module_writer
 from program import read_program
 from runtime_info import read_runtime_info
+from tools import read_tools
 
-fn emit(directory: String) -> Int!:
+fn read_modules(directory: String) -> ModuleWriter!:
     runtime := read_runtime_info(directory)!
     lines := ir_lines(fs.read("{directory}/program.ir")!)
     rewritten := lines_of(fs.read("{directory}/rewrites.ir")!)
-    program := read_program(lines, rewritten, runtime)!
-    writer := new_module_writer(program)!
+    return new_module_writer(read_program(lines, rewritten, runtime)!)!
+
+fn emit(directory: String) -> Int!:
+    writer := read_modules(directory)!
     mut plan: List[String] := []
     for module, at in writer.modules:
         fs.write("{directory}/{at}.ll", writer.text(at))!
@@ -25,8 +31,18 @@ fn emit(directory: String) -> Int!:
     fs.write("{directory}/modules.txt", plan.join(""))!
     return 0
 
+fn build(directory: String) -> Int!:
+    writer := read_modules(directory)!
+    tools := read_tools(directory)!
+    tools.build(writer, directory)!
+    print("{writer.function_count()}")
+    return 0
+
 fn main() -> Int!:
     arguments := args()
-    if arguments.len() != 2:
-        fail "usage: llvm_driver DIR"
-    return emit(arguments[1])!
+    if arguments.len() == 3:
+        match arguments[1]:
+            "emit" => return emit(arguments[2])!
+            "build" => return build(arguments[2])!
+            _ => fail "unknown command {arguments[1]}"
+    fail "usage: llvm_driver emit|build DIR"

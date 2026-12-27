@@ -300,3 +300,72 @@ pub fn live_functions(functions: List[IrFunction]) -> Set[String]?:
             reach.add_tracers(name)
         reach.finish()
     return reach.live
+
+## the functions of some ir, with a `;` for each line end.
+fn functions_in(texts: List[String]) -> List[IrFunction]:
+    return ir_functions(ir_lines(texts.join("; ").replace("; ", "\n")))
+
+fn sorted_live(functions: List[IrFunction]) -> String:
+    mut names: List[String] := []
+    if let live = live_functions(functions):
+        for name in live:
+            names.push(name)
+        return names.sort().join(" ")
+    return "all"
+
+test "integers are 64 bits, signed or not":
+    assert_eq(integer_operand("42").unwrap_or(0), 42)
+    assert_eq(integer_operand("-9223372036854775808").unwrap_or(0), bits.shl(1, 63))
+    assert_eq(integer_operand("0xFFFFFFFFFFFFFFFF").unwrap_or(0), -1)
+    assert_eq(integer_operand("18446744073709551615").unwrap_or(0), -1)
+    assert_eq(integer_operand("-0x8000000000000000").unwrap_or(0), bits.shl(1, 63))
+    assert_eq(integer_operand("-0x10").unwrap_or(0), -16)
+    assert_eq(integer_operand("0b101").unwrap_or(0), 5)
+    assert_eq(integer_operand("0o17").unwrap_or(0), 15)
+    for text in ["", "-", "0x", "12a", "0b2", "18446744073709551616", "-0x8000000000000001"]:
+        assert(integer_operand(text) == none)
+
+test "literals decode their escapes":
+    cases := {
+        "string 1 \"a\\nb\\tc\"": "a\nb\tc",
+        "string 1 \"say \\\"\"": "say \"",
+        "string 1 \"a \\\\ b\"": "a \\ b",
+        "string 1 \"\\q\"": "\\q",
+        "string 1 \"café\"": "café",
+        "string 1 \"\"": ""
+    }
+    for line in cases.keys():
+        assert_eq(bytes.to_string_utf8(literal_bytes(line)) catch "bad", cases[line])
+    # two braces stand for one, an escaped brace is one, and so is a lone one
+    open := bytes.from_string_utf8("\{")
+    for text in ["\{\{", "\\\{", "\{"]:
+        assert(literal_bytes("string 1 \"{text}\"") == open)
+
+test "a function is live when main or a startup function names it":
+    functions := functions_in([
+        "func main 0 int; funcref 1 cb; ret 1; endfunc",
+        "func cb 0 int; call 1 deep int 0; ret 1; endfunc",
+        "func deep 0 int; iconst 1 0; ret 1; endfunc",
+        "func __init_globals 0 int; iconst 1 0; ret 1; endfunc",
+        "func dead 0 int; call 1 deader int 0; ret 1; endfunc",
+        "func deader 0 int; iconst 1 0; ret 1; endfunc"
+    ])
+    assert_eq(sorted_live(functions), "__init_globals cb deep main")
+    assert_eq(sorted_live(functions_in(["func helper 0 int; endfunc"])), "all")
+
+test "a tracer is live when its destructor is":
+    functions := functions_in([
+        "func main 0 int; funcref 1 dtor_used; ret 1; endfunc",
+        "func dtor_used 1 void; param p; ret 0; endfunc",
+        "func trace_used 1 void; param p; ret 0; endfunc",
+        "func dtor_unused 1 void; param p; ret 0; endfunc",
+        "func trace_unused 1 void; param p; ret 0; endfunc",
+        "func m___cc_register_tracers_m0 0 int",
+        "funcref 1 dtor_used; funcref 2 trace_used; call 3 pith_cc_register_tracer void 2 1 2",
+        "funcref 4 dtor_unused; funcref 5 trace_unused; call 6 pith_cc_register_tracer void 2 4 5",
+        "funcref 7 dtor_unused; call 8 pith_cc_register_user_drop void 1 7",
+        "iconst 9 0; ret 9; endfunc"
+    ])
+    assert_eq(sorted_live(functions), "dtor_used m___cc_register_tracers_m0 main trace_used")
+    if let live = live_functions(functions):
+        assert_eq(live_registrations(functions[5].body, live).len(), 5)

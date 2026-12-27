@@ -1,0 +1,81 @@
+# blocks.pith - a function's lines, split into basic blocks
+
+## a run of lines that only starts at its first line.
+pub struct Block:
+    ## the label it starts at, or another name for a block without one
+    pub label: String
+    ## its lines are those from `start` up to `end`
+    pub start: Int
+    pub end: Int
+    ## the blocks that can run after it
+    pub next: List[Int]
+
+fn new_block(label: String, start: Int) -> Block:
+    return Block(label: label, start: start, end: start, next: [])
+
+fn is_terminator(op: String) -> Bool:
+    return op == "jmp" or op == "brif" or op == "ret" or op == "ret2"
+
+fn is_label(words: List[String]) -> Bool:
+    return words[0] == "label" and words.len() > 1
+
+## find what can run after each block. a jump to a label that is not there goes
+## nowhere.
+fn connect(blocks: List[Block], body: List[List[String]]):
+    mut at_label: Map[String, Int] := {}
+    for block, at in blocks:
+        at_label[block.label] = at
+    for block, at in blocks:
+        last := if block.end > block.start: body[block.end - 1] else: [""]
+        mut targets: List[String] := []
+        if last[0] == "jmp" and last.len() > 1:
+            targets = [last[1]]
+        elif last[0] == "brif" and last.len() > 3:
+            targets = [last[2], last[3]]
+        elif last[0] != "ret" and last[0] != "ret2" and at + 1 < blocks.len():
+            block.next.push(at + 1)
+        for target in targets:
+            if let next = at_label.get(target):
+                block.next.push(next)
+
+## the blocks from each label to the first terminator after it. what lies between
+## that and the next label never runs, and is in no block.
+pub fn blocks_that_run(body: List[List[String]]) -> List[Block]:
+    mut current := new_block("entry", 0)
+    mut blocks := [current]
+    mut has_ended := false
+    for words, at in body:
+        if is_label(words):
+            current = new_block(words[1], at + 1)
+            blocks.push(current)
+            has_ended = false
+        elif not has_ended:
+            current.end = at + 1
+            has_ended = is_terminator(words[0])
+    connect(blocks, body)
+    return blocks
+
+## the blocks from each label and from each line after a terminator. every line is
+## in one of them.
+pub fn all_blocks(body: List[List[String]]) -> List[Block]:
+    mut current := new_block("", 0)
+    mut blocks := [current]
+    mut has_ended := false
+    for words, at in body:
+        if at > 0 and (has_ended or is_label(words)):
+            current = new_block("", at)
+            blocks.push(current)
+        if is_label(words):
+            current.label = words[1]
+        current.end = at + 1
+        has_ended = is_terminator(words[0])
+    connect(blocks, body)
+    return blocks
+
+fn next_of(blocks: List[Block]) -> String:
+    return blocks.map(fn(block: Block) => "{block.start}-{block.end}{block.next}").join(" ")
+
+test "lines between a terminator and the next label are in no block":
+    body := "iconst 1 1;jmp L2;iconst 9 0;label L1;ret;label L2;brif 1 L1 L3".split(";").map(fn(line: String) => line.split(" "))
+    assert_eq(next_of(blocks_that_run(body)), "0-2[2] 4-5[] 6-7[1]")
+    assert_eq(next_of(all_blocks(body)), "0-2[3] 2-3[2] 3-5[] 5-7[2]")

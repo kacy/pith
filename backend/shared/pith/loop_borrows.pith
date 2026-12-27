@@ -1,0 +1,362 @@
+# loop_borrows.pith - the borrow rule for loop variables and bindings
+#
+# a loop's variable borrows its element, and a binding such as `row := grid[i]` or
+# `data := self.data` borrows its value, only where the emitter found that nothing
+# can drop it (docs/ir-contract.md). this makes the same judgement from the ir alone:
+# a borrowed name must not be read after an instruction that can drop a stored
+# value, as `writes.pith` finds them. for a loop variable that is within the loop's
+# body, and for a binding from there to the end of the function.
+#
+# a list loop holds a count on what it walks. a binding, or a loop over the values of
+# a map, has only the name that it reads from, so giving that name another value, or
+# releasing it, ends the borrow too.
+#
+# one binding needs no such walk: a field of a parameter that the function never
+# stores to, when no store in the module writes a field of that name. the caller's
+# count keeps the struct for the call, and the struct keeps the value.
+
+from blocks import Block, all_blocks
+from facts import Facts
+from marked_ir import Function, MarkedIr
+from register_kinds import is_plain_data
+from writes import Writes, find_writes, until
+
+## "function: problem" for each borrowed name that is read too late.
+pub fn check_loop_borrows(facts: Facts, ir: MarkedIr) -> List[String]:
+    writes := find_writes(facts, ir)
+    mut problems: List[String] := []
+    for function, place in ir.functions:
+        # code generation relies on this word
+        for words in function.body:
+            if words[0] == "field" and words.len() > 6 and words[6] == "lasts" and not writes.field_lasts(function, words, ""):
+                problems.push("{function.name}: `{words.join(" ")}` claims a value that may not last the call")
+        for borrow in function.borrows:
+            if let words = dropped_by(facts, writes, function, place, borrow.0, borrow.1):
+                problems.push("{function.name}: {borrow.0} borrows from {borrow.1}, and `{words.join(" ")}` can drop the element before a later read")
+    return problems
+
+## the instruction that can drop what a name borrows before a later read of the
+## name, or none.
+fn dropped_by(facts: Facts, writes: Writes, function: Function, place: Int, name: String, source: String) -> List[String]?:
+    is_loop_variable := name.starts_with(facts.loop_variable)
+    if not is_loop_variable and writes.lasts_the_call(function, name, source):
+        return none
+    body := function.body
+    bound := position_of(body, "store", 1, name)
+    if bound < 0:
+        return none
+    end := if is_loop_variable: end_of_loop(facts, body, name) else: body.len()
+    if end <= bound:
+        return none
+    region := body.slice(bound + 1, end)
+    # a list loop's own slot holds a count on what it walks
+    has_source := not source.starts_with(facts.loop_source)
+    mut borrow := Borrow(
+        facts: facts,
+        writes: writes,
+        place: place,
+        name: name,
+        region: region,
+        source: if has_source: source else: "",
+        is_in_list_or_field: not is_loop_variable and reads_list_or_field(body, word(body[bound], 2)),
+        from_source: {}
+    )
+    for words in region:
+        if has_source and words[0] == "load" and words.len() > 2 and words[2] == source:
+            borrow.from_source.add(words[1])
+    dropper := borrow.find_dropper()
+    return if dropper < 0: none else: region[dropper]
+
+## a word of an instruction, or nothing when it has fewer.
+fn word(words: List[String], at: Int) -> String:
+    return if at < words.len(): words[at] else: ""
+
+## the first line with this instruction and this word at `at`, or -1.
+fn position_of(body: List[List[String]], op: String, at: Int, text: String) -> Int:
+    for words, i in body:
+        if words[0] == op and word(words, at) == text:
+            return i
+    return -1
+
+## the last line before `end` with this instruction, or -1.
+fn last_position_of(body: List[List[String]], end: Int, op: String, label: String) -> Int:
+    mut i := end - 1
+    while i >= 0:
+        if body[i][0] == op and (label == "" or word(body[i], 1) == label):
+            return i
+        i = i - 1
+    return -1
+
+## the jump back to the head of a loop, or -1. the head is the label before the first
+## read of the loop's index.
+fn end_of_loop(facts: Facts, body: List[List[String]], name: String) -> Int:
+    mut rest := name
+    while rest.starts_with(facts.loop_variable):
+        rest = rest.substring(facts.loop_variable.len(), rest.len())
+    first_read := position_of(body, "load", 2, "{facts.loop_index}{until(rest, "_")}")
+    head := last_position_of(body, first_read, "label", "")
+    if head < 0 or body[head].len() < 2:
+        return -1
+    return last_position_of(body, body.len(), "jmp", body[head][1])
+
+## whether this register was read from a list or a struct field.
+fn reads_list_or_field(body: List[List[String]], register: String) -> Bool:
+    for words in body:
+        if word(words, 1) == register:
+            if words[0] == "field" or words[0] == "call" and word(words, 2).starts_with("pith_list_get"):
+                return true
+    return false
+
+## one borrowed name, and the part of the function that may read it.
+struct Borrow:
+    facts: Facts
+    writes: Writes
+    place: Int
+    name: String
+    region: List[List[String]]
+    ## the name that alone keeps the value alive, or nothing
+    source: String
+    ## whether the value lives in a list or a struct. a write to a map can't reach
+    ## it there: what a map gives up is a count of its own.
+    is_in_list_or_field: Bool
+    ## the registers loaded from the source
+    from_source: Set[String]
+
+## what is known at the start of a block, from all the paths to it.
+struct Arriving:
+    ## the instruction before the block that can drop the value, or -1
+    dropper: Int
+    ## the first instruction in the block that can, found while none before the block was
+    ## known. the lines after it keep this one, even when an earlier one comes later.
+    own_dropper: Int
+    ## the registers with a count of their own on every path
+    retained: Set[String]
+    ## the slots and registers that hold the borrowed value on some path
+    slots: Set[String]
+    registers: Set[String]
+
+impl Borrow:
+    ## the line of an instruction that can drop the value before a read of it, or -1.
+    fn find_dropper() -> Int:
+        blocks := all_blocks(self.region)
+        mut starts := {0: Arriving(dropper: -1, own_dropper: -1, retained: {}, slots: {self.name}, registers: {})}
+        mut has_changed := true
+        while has_changed:
+            has_changed = false
+            for block, at in blocks:
+                if let start = starts.get(at):
+                    end := self.run(block, start)
+                    for next in self.blocks_after(blocks, at):
+                        if arrive(starts, next, end):
+                            has_changed = true
+        for block, at in blocks:
+            if let start = starts.get(at):
+                dropper := self.first_late_read(block, start)
+                if dropper >= 0:
+                    return dropper
+        return -1
+
+    ## the blocks that can run after one. unlike `next` of a block, this has the
+    ## labels of a branch that lacks one, and nothing after a jump to nowhere.
+    fn blocks_after(blocks: List[Block], at: Int) -> List[Int]:
+        block := blocks[at]
+        last := if block.end > block.start: self.region[block.end - 1] else: [""]
+        mut after: List[Int] := []
+        match last[0]:
+            "ret" | "ret2" => return after
+            "jmp" => add_labelled(after, blocks, word(last, 1))
+            "brif" =>
+                add_labelled(after, blocks, word(last, 2))
+                add_labelled(after, blocks, word(last, 3))
+            _ =>
+                if at + 1 < blocks.len():
+                    after.push(at + 1)
+        return after
+
+    ## what a block hands on to the blocks after it.
+    fn run(block: Block, start: Arriving) -> Arriving:
+        mut now := copy_of(start)
+        for at in block.start..block.end:
+            words := self.region[at]
+            self.step(now, words)
+            if now.dropper < 0 and self.drops(words):
+                start.own_dropper = at
+                now.dropper = at
+            if at == start.own_dropper:
+                now.dropper = at
+        return now
+
+    ## the first instruction in a block that can drop the value before a read of it
+    ## there, or -1.
+    fn first_late_read(block: Block, start: Arriving) -> Int:
+        mut now := copy_of(start)
+        for at in block.start..block.end:
+            words := self.region[at]
+            if now.dropper >= 0 and self.is_read(now, words):
+                return now.dropper
+            self.step(now, words)
+            if at == start.own_dropper:
+                now.dropper = at
+        return -1
+
+    fn drops(words: List[String]) -> Bool:
+        is_write := self.writes.is_write(self.place, words)
+        if self.source == "":
+            return is_write
+        if self.gives_up_source(words):
+            return true
+        if not is_write or not self.is_in_list_or_field or not self.is_map_call(words):
+            return is_write
+        # a displaced value of the map could still run a destructor that writes
+        # anywhere. every value of a map has the kind of the one going in
+        return self.writes.has_writing_destructor and not is_plain_data(self.writes.kind_in(self.place, word(words, 7)))
+
+    ## whether the source gets another value, or what was read from it is released.
+    fn gives_up_source(words: List[String]) -> Bool:
+        if words[0] == "store":
+            return word(words, 1) == self.source
+        if words[0] != "call" or words.len() < 6:
+            return false
+        return (words[2].contains("release") or self.facts.is_emitted_release(words[2])) and self.from_source.contains(words[5])
+
+    fn is_map_call(words: List[String]) -> Bool:
+        callee := word(words, 2)
+        if words[0] != "call" or not self.facts.runtime.contains_key(callee):
+            return false
+        return callee.starts_with("map_") or callee.starts_with("pith_map_")
+
+    ## follow the borrowed value and the counts taken of it through an instruction.
+    fn step(now: Arriving, words: List[String]):
+        count := words.len()
+        match words[0]:
+            "label" | "jmp" | "brif" | "ret" | "ret2" | "mark" | "loc" | "param" => return
+            "load" if count > 2 =>
+                now.retained.remove(words[1])
+                if now.slots.contains(words[2]):
+                    now.registers.add(words[1])
+                else:
+                    now.registers.remove(words[1])
+            "store" if count > 2 =>
+                if now.registers.contains(words[2]) and not now.retained.contains(words[2]):
+                    now.slots.add(words[1])
+                elif words[1] != self.name:
+                    now.slots.remove(words[1])
+            "call" if count > 4 =>
+                self.follow_call(now, words)
+                now.forget(words[1])
+            "rcall" if count > 5 =>
+                self.give_away(now, words[3], words.slice(6, count))
+                now.forget(words[1])
+                now.forget(words[2])
+            "sstore" if count > 3 => now.retained.remove(words[3])
+            "salloc" if count > 3 =>
+                for i in 4..count:
+                    now.retained.remove(words[i])
+                now.forget(words[1])
+            "appendn" if count > 3 =>
+                now.retained.remove(words[3])
+                now.forget(words[1])
+            _ =>
+                if count > 1:
+                    now.forget(words[1])
+
+    fn follow_call(now: Arriving, words: List[String]):
+        callee := words[2]
+        facts := self.facts
+        if words.len() > 5 and facts.retains.contains(callee):
+            if now.dropper < 0:
+                now.retained.add(words[5])
+            return
+        is_release := callee.contains("release") or facts.is_emitted_release(callee) or facts.is_emitted_unshare(callee)
+        if words.len() > 5 and (is_release or facts.is_stack_cascade(callee)):
+            now.retained.remove(words[5])
+        else:
+            self.give_away(now, callee, words.slice(5, words.len()))
+
+    ## a call takes over the counts of the arguments that it consumes.
+    fn give_away(now: Arriving, callee: String, arguments: List[String]):
+        if self.writes.is_defined(callee):
+            return
+        if let ownership = self.facts.runtime.get(callee):
+            for index in ownership.consumed:
+                if index < arguments.len():
+                    now.retained.remove(arguments[index])
+
+    ## whether an instruction reads the borrowed value through a slot, or through a
+    ## register that has no count of its own.
+    fn is_read(now: Arriving, words: List[String]) -> Bool:
+        if words[0] == "load" and now.slots.contains(word(words, 2)):
+            return true
+        if now.registers.is_empty():
+            return false
+        for register in operands(words):
+            if now.registers.contains(register) and not now.retained.contains(register):
+                return true
+        return false
+
+impl Arriving:
+    ## a number that goes up with each change that another path can bring.
+    fn progress() -> Int:
+        has_dropper := if self.dropper < 0: 0 else: 1
+        return has_dropper + self.slots.len() + self.registers.len() - self.retained.len()
+
+    ## a register gets a value of another kind.
+    fn forget(register: String):
+        self.registers.remove(register)
+        self.retained.remove(register)
+
+## the registers that an instruction reads.
+fn operands(words: List[String]) -> List[String]:
+    count := words.len()
+    match words[0]:
+        "call" | "calli" if count > 5 => return words.slice(5, count)
+        "callc" if count > 4 =>
+            mut read := words.slice(5, count)
+            read.push(words[2])
+            return read
+        "salloc" if count > 4 => return words.slice(4, count)
+        "rcall" if count > 6 => return words.slice(6, count)
+        "sstore" if count > 3 => return [words[1], words[3]]
+        "store" | "field" | "optval" | "optflag" | "ret2" if count > 2 => return [words[2]]
+        "concat" | "eq" | "neq" | "lt" | "gt" | "lte" | "gte" | "add" | "sub" | "mul" | "div" if count > 3 => return [words[2], words[3]]
+        "concatn" | "appendn" if count > 3 => return words.slice(3, count)
+        "ret" | "brif" if count > 1 => return [words[1]]
+        _ => return []
+
+fn copy_of(state: Arriving) -> Arriving:
+    return Arriving(
+        dropper: state.dropper,
+        own_dropper: state.own_dropper,
+        retained: state.retained.copy(),
+        slots: state.slots.copy(),
+        registers: state.registers.copy()
+    )
+
+## bring the end of one block to the start of the block at `next`, and say whether
+## that changed anything there.
+fn arrive(starts: Map[Int, Arriving], next: Int, end: Arriving) -> Bool:
+    if let start = starts.get(next):
+        before := start.progress()
+        if start.dropper < 0:
+            start.dropper = end.dropper
+        for slot in end.slots:
+            start.slots.add(slot)
+        for register in end.registers:
+            start.registers.add(register)
+        for register in start.retained.copy():
+            if not end.retained.contains(register):
+                start.retained.remove(register)
+        return start.progress() > before
+    mut start := copy_of(end)
+    start.own_dropper = -1
+    starts[next] = start
+    return true
+
+## add the last block with this label, if there is one.
+fn add_labelled(after: List[Int], blocks: List[Block], label: String):
+    mut found := -1
+    for block, at in blocks:
+        if label != "" and block.label == label:
+            found = at
+    if found >= 0:
+        after.push(found)

@@ -7,7 +7,7 @@ use crate::pipeline::{
     check_readable_file, default_exe_path, driver_failure_message, object_from_ir,
     validate_combined_ir_contract,
 };
-use crate::llvm_driver::is_stale;
+use crate::pith_program::is_stale;
 use crate::temp_run::{create_private_dir, run_temp_paths, TempBuildDir};
 use pith_backend_shared::runtime_table::RUNTIME_ABI;
 use std::fs;
@@ -347,7 +347,7 @@ fn find_package_root_discovers_ancestor_manifest_and_returns_none_without_one() 
 }
 
 #[test]
-fn a_driver_is_stale_when_a_source_is_newer() {
+fn a_program_is_stale_when_a_source_is_newer() {
     let dir = TempBuildDir::create(&std::env::temp_dir(), false).unwrap();
     let file = |name: &str, age: u64| {
         let file = std::fs::File::create(dir.path().join(name)).unwrap();
@@ -355,7 +355,7 @@ fn a_driver_is_stale_when_a_source_is_newer() {
     };
     let stale = || is_stale(&dir.path().join("llvm_driver"), dir.path());
     file("lower.pith", 20);
-    assert!(stale(), "there is no driver yet");
+    assert!(stale(), "there is no program yet");
     file("llvm_driver", 10);
     assert!(!stale());
     // an object file that a build left is not a source

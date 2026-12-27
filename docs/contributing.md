@@ -94,7 +94,10 @@ string as the language, so the block is still highlighted as Pith.
 
 - Native backend CLI: `cli/src/` (`main.rs`, `args.rs`, `commands.rs`, `driver.rs`, `pipeline.rs`, `toolchain.rs`, `temp_run.rs`)
 - Self-hosted implementation: `compiler/`
-- IR parsing, IR passes, the count checker, linking and build options: `backend/shared/src/`
+- IR parsing, IR passes, linking and build options: `backend/shared/src/`
+- The count checker: `backend/shared/pith/` (Pith) and `backend/shared/src/count_check/`
+  (Rust). Both must print the same report, so a change to one goes into the other.
+  Run `make count-marks-check-only` after it
 - Cranelift lowering and native code generation: `backend/cranelift/src/`
 - The LLVM backend: `backend/llvm/src/` (Rust) and `backend/llvm/pith/` (Pith).
   Both must write the same LLVM text, so a change to one goes into the other.

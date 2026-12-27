@@ -40,6 +40,11 @@ pub struct RuntimeOwnership {
 
 include!(concat!(env!("OUT_DIR"), "/runtime_ownership_table.rs"));
 
+/// every row of the table
+pub(crate) fn runtime_ownership_rows() -> &'static [RuntimeOwnership] {
+    RUNTIME_OWNERSHIP
+}
+
 /// the row for a runtime function, by the name the IR calls it
 pub fn runtime_ownership(key: &str) -> Option<&'static RuntimeOwnership> {
     RUNTIME_OWNERSHIP

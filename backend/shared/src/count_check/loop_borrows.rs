@@ -34,7 +34,7 @@ use std::collections::{HashMap, HashSet};
 /// element, overwrite a slot, or store a raw word over one. A push or an
 /// insert of a new key only adds, so a borrowed element stays alive, and
 /// `pith_list_set_scalar*` replaces a number or a bool, which nobody counts.
-const EVICTING_NAME_PARTS: &[&str] = &[
+pub(super) const EVICTING_NAME_PARTS: &[&str] = &[
     "clear",
     "remove",
     "pop",

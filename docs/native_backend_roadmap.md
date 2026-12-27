@@ -81,11 +81,12 @@ What has moved:
 - Lowering, dead code removal, the loop analysis, and the stack trace tables
 - The closure passes, which the Rust version shares with Cranelift through
   `backend/shared/src/closure_opt/`
+- The static count checker, which is a program of its own in `backend/shared/pith/`
 
 What is still open:
 
-- The Rust version is still there, as `PITH_BACKEND=llvm-rust`.
-- The static count checker is in Rust.
+- The Rust versions are still there, as `PITH_BACKEND=llvm-rust` and
+  `PITH_COUNT_CHECKER=rust`.
 - The final link with the runtime is in Rust.
 - The runtime's object layouts and function table are defined in Rust.
   `backend/llvm/src/handoff.rs` writes them to files that the Pith version reads.

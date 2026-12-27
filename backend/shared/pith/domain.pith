@@ -1,0 +1,376 @@
+# domain.pith - what the balance rule knows at one point of a function, and what is
+# left of that where two paths meet
+#
+# a counted value is an object with a name. `r12` is what register 12 was given,
+# `param:x`, `global:x` and `tls:3` are what those held at the start, and `@a|b` is
+# what the slots `a` and `b` hold at the start of a block. a field of an object is
+# `object:index`.
+
+import std.algo as algo
+import std.collections as collections
+
+## what a slot or a register can hold besides an object: a value without a count, a
+## null handle, or a value of a kind that the checker can't settle. no object has one
+## of these for a name.
+pub PLAIN := ""
+pub NULL := "null"
+pub UNKNOWN := "unknown"
+
+## what is known about an object, as bits.
+##
+## a null may stand in for it: on one of the paths here, its slot held a null.
+## releasing a null does nothing.
+pub MAYBE_NULL := 1
+## a tuple built without a destructor. freeing it frees the shell alone, and the
+## counts that its fields held pass to whoever read them.
+pub SHELL := 2
+## a shell with the fields `is_ok`, `ok` and `err`.
+pub RESULT_SHELL := 4
+## a shell on the stack, which holds no count itself. an owned field left in it is a
+## leak.
+pub STACK_SHELL := 8
+## a closure on the stack, which nothing releases, so a counted capture leaks.
+pub STACK_CLOSURE := 16
+## a field read that took a count of its own. one release gives that back, and a second
+## is too many. without this bit, a release of a field read is the start of a new value
+## for the field.
+pub COUNTED_READ := 32
+## an optional that is a null, and no shell, when nothing came. so a clear flag means a
+## null.
+pub NONE_IS_NULL := 64
+## a shell that something else holds a count of too. releasing it does not free its
+## fields.
+pub SHARED_SHELL := 128
+
+## where two paths meet, the bits that stay when either path has them, and those that
+## stay only when both do.
+ON_EITHER_PATH := SHELL + RESULT_SHELL + STACK_SHELL + STACK_CLOSURE + COUNTED_READ
+ON_BOTH_PATHS := NONE_IS_NULL + SHARED_SHELL
+
+## what is known about a field, as bits.
+##
+## its value was released through a read, and nothing has replaced it.
+pub EMPTIED := 1
+## it is in a shell, and holds a count.
+pub OWNED := 2
+## it is in a shell, and holds a counted value without a count. a destructor of the
+## shell would release that value.
+pub BORROWED := 4
+
+## what a test of a box's first field says when it is set.
+pub enum Tag:
+    IsOk
+    IsError
+    IsSome
+    IsNone
+
+pub struct TagTest:
+    pub object: String
+    pub tag: Tag
+
+pub struct NullTest:
+    pub object: String
+    ## whether a set test means that the object is there
+    pub is_there: Bool
+
+## the field that an object was read from, and how many reads came before.
+pub struct FieldRead:
+    pub field: String
+    pub order: Int
+
+## why a function can't be checked.
+pub enum Undecided:
+    Because(String)
+
+pub struct State:
+    ## how many counts the function holds on each object
+    pub counts: Map[String, Int]
+    pub slots: Map[String, String]
+    pub registers: Map[String, String]
+    ## what is known about each object and field, where there is something
+    pub objects: Map[String, Int]
+    pub fields: Map[String, Int]
+    pub field_of: Map[String, FieldRead]
+    ## the weak counts taken through a register. each covers one weak store.
+    pub weak_credits: Map[String, Int]
+    ## registers that say something about an object
+    pub null_tests: Map[String, NullTest]
+    pub tag_tests: Map[String, TagTest]
+    ## the result of a send, with the object that it took a count of. the channel
+    ## keeps the count only when the send succeeds.
+    pub conditional_takes: Map[String, String]
+    ## registers with the strong count of an object, and registers that say whether that
+    ## is one
+    pub strong_count_of: Map[String, String]
+    pub unique_tests: Map[String, String]
+
+## the state of a function that holds nothing.
+pub fn new_state() -> State:
+    return State(
+        counts: {},
+        slots: {},
+        registers: {},
+        objects: {},
+        fields: {},
+        field_of: {},
+        weak_credits: {},
+        null_tests: {},
+        tag_tests: {},
+        conditional_takes: {},
+        strong_count_of: {},
+        unique_tests: {}
+    )
+
+## whether a slot or a register with this holds an object.
+pub fn is_object(value: String) -> Bool:
+    return value != PLAIN and value != NULL and value != UNKNOWN
+
+## set bits in an entry of a map of flags.
+pub fn add_bits(map: Map[String, Int], key: String, bits: Int):
+    map[key] = bit_or(map.get(key).unwrap_or(0), bits)
+
+fn remove_bits(map: Map[String, Int], key: String, bits: Int):
+    if let before = map.get(key):
+        # an entry without bits would make two equal states look different
+        after := before - bit_and(before, bits)
+        if after == 0:
+            map.remove(key)
+        else:
+            map[key] = after
+
+fn has_bit(map: Map[String, Int], key: String, bit: Int) -> Bool:
+    return bit_and(map.get(key).unwrap_or(0), bit) != 0
+
+impl State:
+    ## what a register holds. one that nothing set holds a plain value.
+    pub fn value(register: String) -> String:
+        return self.registers.get(register).unwrap_or(PLAIN)
+
+    ## the object in a register, or none.
+    pub fn object_in(register: String) -> String?:
+        value := self.value(register)
+        return if is_object(value): value else: none
+
+    ## how many counts the function holds on an object.
+    pub fn count(object: String) -> Int:
+        return self.counts.get(object).unwrap_or(0)
+
+    ## take counts of an object, or give them up with a negative number.
+    pub fn add_count(object: String, change: Int):
+        self.counts[object] = self.count(object) + change
+
+    ## whether an object has one of these bits, such as `SHELL`.
+    pub fn is(object: String, bit: Int) -> Bool:
+        return has_bit(self.objects, object, bit)
+
+    ## give an object these bits.
+    pub fn note(object: String, bits: Int):
+        add_bits(self.objects, object, bits)
+
+    ## take these bits away from an object.
+    pub fn forget(object: String, bits: Int):
+        remove_bits(self.objects, object, bits)
+
+    ## whether a field has one of these bits, such as `OWNED`.
+    pub fn field_is(field: String, bit: Int) -> Bool:
+        return has_bit(self.fields, field, bit)
+
+    ## give a field this bit.
+    pub fn note_field(field: String, bit: Int):
+        add_bits(self.fields, field, bit)
+
+    ## take a bit away from a field, and say whether it had it.
+    pub fn forget_field(field: String, bit: Int) -> Bool:
+        had := self.field_is(field, bit)
+        remove_bits(self.fields, field, bit)
+        return had
+
+    ## the fields of an object with this bit, in order.
+    pub fn fields_with(object: String, bit: Int) -> List[String]:
+        start := "{object}:"
+        mut found: List[String] := []
+        for field, bits in self.fields:
+            if bit_and(bits, bit) != 0 and field.starts_with(start):
+                found.push(field)
+        return found.sort()
+
+    ## take a bit away from every field of an object, and return the ones that had
+    ## it.
+    pub fn forget_fields(object: String, bit: Int) -> List[String]:
+        found := self.fields_with(object, bit)
+        for field in found:
+            self.forget_field(field, bit)
+        return found
+
+    ## drop what is known of the reads of every field of an object.
+    pub fn forget_reads_of(object: String):
+        start := "{object}:"
+        self.forget_reads(fn(field: String) => field.starts_with(start))
+
+    ## the same for the reads of one field.
+    pub fn forget_reads_from(field: String):
+        self.forget_reads(fn(other: String) => other == field)
+
+    fn forget_reads(is_gone: fn(String) -> Bool):
+        mut gone: List[String] := []
+        for reader, read in self.field_of:
+            if is_gone(read.field):
+                gone.push(reader)
+        for reader in gone:
+            self.field_of.remove(reader)
+
+    ## the last object read from a field, of those that hold a count or of those that
+    ## hold none.
+    pub fn last_read(field: String, has_count: Bool) -> String?:
+        mut last: String? := none
+        mut order := -1
+        for reader, read in self.field_of:
+            if read.order > order and read.field == field:
+                count := self.count(reader)
+                if count == 0 and not has_count or count > 0 and has_count:
+                    last = reader
+                    order = read.order
+        return last
+
+    ## use up one of a register's weak counts, and say whether it had one.
+    pub fn spend_weak_credit(register: String) -> Bool:
+        if let credit = self.weak_credits.get(register):
+            if credit > 1:
+                self.weak_credits[register] = credit - 1
+            else:
+                self.weak_credits.remove(register)
+            return true
+        return false
+
+    ## a copy, for one side of a branch.
+    pub fn copy() -> State:
+        return State(
+            counts: self.counts.copy(),
+            slots: self.slots.copy(),
+            registers: self.registers.copy(),
+            objects: self.objects.copy(),
+            fields: self.fields.copy(),
+            field_of: self.field_of.copy(),
+            weak_credits: self.weak_credits.copy(),
+            null_tests: self.null_tests.copy(),
+            tag_tests: self.tag_tests.copy(),
+            conditional_takes: self.conditional_takes.copy(),
+            strong_count_of: self.strong_count_of.copy(),
+            unique_tests: self.unique_tests.copy()
+        )
+
+## an object that slots hold at a block's start or end.
+pub struct Held:
+    ## its name: the slots, in order
+    pub object: String
+    pub slots: List[String]
+    pub count: Int
+    ## whether a null may stand in for it
+    pub maybe_null: Bool
+
+## the object that these slots hold, which are in order.
+pub fn new_held(slots: List[String], count: Int, maybe_null: Bool) -> Held:
+    return Held(object: "@{slots.join("|")}", slots: slots, count: count, maybe_null: maybe_null)
+
+## a state at the start or the end of a block. an object that a slot holds is named
+## by its slots, so two paths that put different values in the same slots agree. an
+## object that only registers hold keeps the name of the register that made it: each
+## register is defined once in a function, so the name is the same on every path, and
+## a register used in a later block is one whose definition comes before that block
+## on every path. nothing changes one of these after it is made.
+pub struct Boundary:
+    ## the objects that slots hold, by name
+    pub held: Map[String, Held]
+    ## slots that hold no count of their own and share an owned slot's value, with
+    ## that slot
+    pub aliases: Map[String, String]
+    pub nulls: Set[String]
+    ## slots with a value of unknown kind
+    pub unknowns: Set[String]
+    ## the count of each object that only registers hold. it is 0 for a borrowed
+    ## value that a later retain or release can still reach.
+    pub loose: Map[String, Int]
+    ## the field that each of those was read from
+    pub reads: Map[String, FieldRead]
+    ## what each register holds: an object or `NULL`
+    pub registers: Map[String, String]
+    pub objects: Map[String, Int]
+    pub fields: Map[String, Int]
+    pub weak_credits: Map[String, Int]
+    pub unique_tests: Map[String, String]
+
+## a boundary with nothing in it.
+pub fn new_boundary() -> Boundary:
+    return Boundary(
+        held: {},
+        aliases: {},
+        nulls: {},
+        unknowns: {},
+        loose: {},
+        reads: {},
+        registers: {},
+        objects: {},
+        fields: {},
+        weak_credits: {},
+        unique_tests: {}
+    )
+
+## a field with its object's name changed to what `names` has for it.
+pub fn renamed_field(names: Map[String, String], field: String) -> String:
+    object := object_of(field)
+    if let name = names.get(object):
+        return name + field.substring(object.len(), field.len())
+    return field
+
+## the object that a field is part of.
+pub fn object_of(field: String) -> String:
+    return field.substring(0, field.last_index_of(":"))
+
+## objects by the names of their slots, one slot after the other.
+pub fn in_order(objects: List[Held]) -> List[Held]:
+    if objects.len() < 2:
+        return objects
+    # a space comes before every character of a name
+    return algo.sort_by_key(objects, fn(held: Held) => held.slots.join(" "))
+
+fn same_values[V](a: Map[String, V], b: Map[String, V]) -> Bool:
+    if a.len() != b.len():
+        return false
+    for key, value in a:
+        if let other = b.get(key):
+            if value == other:
+                continue
+        return false
+    return true
+
+fn same_held(a: Map[String, Held], b: Map[String, Held]) -> Bool:
+    if a.len() != b.len():
+        return false
+    for object, held in a:
+        if let other = b.get(object):
+            if held.count == other.count and held.maybe_null == other.maybe_null:
+                continue
+        return false
+    return true
+
+fn same_reads(a: Map[String, FieldRead], b: Map[String, FieldRead]) -> Bool:
+    if a.len() != b.len():
+        return false
+    for object, read in a:
+        if let other = b.get(object):
+            if read.order == other.order and read.field == other.field:
+                continue
+        return false
+    return true
+
+## whether two boundaries say the same.
+pub fn is_same(a: Boundary, b: Boundary) -> Bool:
+    if a == b:
+        return true
+    if not same_values(a.loose, b.loose) or not same_held(a.held, b.held) or not same_values(a.registers, b.registers):
+        return false
+    if not same_values(a.objects, b.objects) or not same_values(a.fields, b.fields) or not same_reads(a.reads, b.reads):
+        return false
+    if not collections.sets_equal(a.nulls, b.nulls) or not collections.sets_equal(a.unknowns, b.unknowns):
+        return false
+    return same_values(a.aliases, b.aliases) and same_values(a.weak_credits, b.weak_credits) and same_values(a.unique_tests, b.unique_tests)

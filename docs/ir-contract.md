@@ -362,7 +362,7 @@ case, and `runtime/abi/runtime_ownership.txt` says how; `build.rs`
 refuses a runtime function without a row there.
 
 `PITH_CHECK_COUNTS=1 pith build file.pith` also runs the count checker
-(`backend/shared/src/count_check/`) on the marked IR before either
+(`backend/shared/pith/`) on the marked IR before either
 backend reads it. It prints, on stderr, how many functions balance,
 how many don't, and how many it couldn't settle, with each unbalanced
 function and the instruction that made the count in question. It checks three
@@ -381,13 +381,24 @@ rules:
   (which cannot release it on teardown), and no struct is instantiated over an
   `<error>` placeholder type.
 
-`PITH_CHECK_COUNTS=2` adds the join details and the names of the balanced
-functions. `PITH_CHECK_COUNTS=only` reports and stops before code
+`PITH_CHECK_COUNTS=2` adds each undecided function with the reason and the
+instruction. When two paths disagree where they join, it also prints the
+difference. `PITH_CHECK_COUNTS=only` reports and stops before code
 generation, for tools that want only the report.
 
-The build itself never fails on a finding. `make count-marks-check-only`,
-which CI runs, checks every corpus program and example and fails on any
-unbalanced function or borrow finding. A function the checker can't settle
+The checker is a Pith program, `count_checker`. A release has it in `lib/`. In a
+checkout, `pith` builds it the first time that it is needed, and again when its
+sources change. `PITH_COUNT_CHECKER` names another build of it. The value `rust`
+selects the version in `backend/shared/src/count_check/`, which does the same
+checks. Both versions must print the same report, byte for byte, so a change
+to one goes into the other. The Pith version reads the runtime's ownership table and
+the names of the emitter's helpers from a file that `handoff.rs` writes.
+
+The build itself never fails on a finding. It does fail when the checker can't be
+started, stops with an error, or prints no report. `make count-marks-check-only`,
+which CI runs, checks every corpus program and example with both versions. It
+fails on any unbalanced function or borrow finding, and on any difference between
+the two reports. A function the checker can't settle
 is counted as undecided and doesn't fail the target. Across the 883-program
 corpus (2026-12-04), 443,199 checked function instances balance, 0 are
 unbalanced, and 150 are undecided (99.97% balanced), with undecided cases
@@ -726,7 +737,7 @@ be. They are the targets for tightening, not settled behavior:
 | Parsing the IR | `backend/shared/src/ir.rs` |
 | Lowering the IR to Cranelift | `backend/cranelift/src/ir_consumer/` |
 | Lowering the IR to LLVM | `backend/llvm/src/` and, in Pith, `backend/llvm/pith/` |
-| Static RC count verification | `backend/shared/src/count_check/` |
+| Static RC count verification | `backend/shared/pith/` and, in Rust, `backend/shared/src/count_check/` |
 | Shared `__*` IR symbol conventions | `backend/shared/src/ir_symbols.rs` |
 | Runtime struct/tag ABI layouts | `runtime/src/abi.rs` & `runtime/src/child_kind.rs` |
 | Runtime function signatures | `runtime/abi/runtime_functions.txt` → `build.rs` |

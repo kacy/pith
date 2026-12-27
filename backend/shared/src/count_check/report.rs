@@ -1,28 +1,15 @@
-//! `PITH_CHECK_COUNTS`: check a program's counts before a backend compiles it.
+//! What the checker prints. `backend/shared/pith/report.pith` has to say the same.
 
 use super::{check_all, CountReport};
-use crate::CompileError;
 
-/// Check the counts if `PITH_CHECK_COUNTS` asks for it, and print what the
-/// checker found. The build goes on whatever that is: a test or a tool reads the
-/// lines and decides. `only` is for tools that want the report and nothing else.
-pub fn check_from_env(ir_text: &str) -> Result<(), CompileError> {
-    let mode = std::env::var("PITH_CHECK_COUNTS").unwrap_or_default();
-    if !matches!(mode.as_str(), "1" | "2" | "only") {
-        return Ok(());
-    }
-    let lines: Vec<&str> = ir_text.lines().collect();
-    let (counts, loops, untagged) = check_all(&lines);
-    for line in report_lines(&counts, mode == "2") {
-        eprintln!("{line}");
-    }
-    for problem in loops.iter().chain(&untagged) {
-        eprintln!("  borrow: {problem}");
-    }
-    if mode == "only" {
-        return Err(CompileError::ModuleError("stopped after the count check (PITH_CHECK_COUNTS=only)".into()));
-    }
-    Ok(())
+/// Check a program, and return the lines to print. `details` adds a line for each
+/// function that was not decided.
+pub fn report(ir_text: &str, details: bool) -> Vec<String> {
+    let ir_lines: Vec<&str> = ir_text.lines().collect();
+    let (counts, loops, untagged) = check_all(&ir_lines);
+    let mut lines = report_lines(&counts, details);
+    lines.extend(loops.iter().chain(&untagged).map(|problem| format!("  borrow: {problem}")));
+    lines
 }
 
 fn report_lines(report: &CountReport, details: bool) -> Vec<String> {

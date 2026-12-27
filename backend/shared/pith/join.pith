@@ -1,0 +1,294 @@
+# join.pith - where two paths meet
+#
+# a slot that holds an object on one path and a null on the other holds that object
+# or a null. a register that only one path defines can't be used after the join, so a
+# count it holds there is a leak. most other differences can't be settled.
+
+import std.collections as collections
+from domain import Boundary, COUNTED_READ, EMPTIED, Held, NULL, ON_BOTH_PATHS, ON_EITHER_PATH, Undecided, in_order, is_same, new_boundary, new_held
+
+## an object that the same slots hold on both paths, with a different count.
+pub struct Mismatch:
+    pub object: String
+    pub first: Int
+    pub second: Int
+
+pub struct Joined:
+    pub boundary: Boundary
+    ## objects with a count that only one path holds, in registers
+    pub leaks: List[String]
+    pub mismatches: List[Mismatch]
+
+struct Join:
+    a: Boundary
+    b: Boundary
+    out: Boundary
+    leaks: List[String]
+    mismatches: List[Mismatch]
+    ## the nulls of each path that no object of the other path has been matched with
+    a_nulls: Set[String]
+    b_nulls: Set[String]
+    ## objects that were matched with one of another name on the other path
+    paired: Set[String]
+    ## the name after the join for each of those
+    renamed: Map[String, String]
+
+## a set as rust prints one, in order.
+fn set_text(set: Set[String]) -> String:
+    mut names: List[String] := []
+    for name in set:
+        names.push(name)
+    quoted := names.sort().map(fn(name: String) => "\"{name.replace("\\", "\\\\").replace("\"", "\\\"")}\"")
+    return "\{{quoted.join(", ")}\}"
+
+## a count as rust prints one, with whether a null may stand in for the object.
+fn held_text(held: Held?) -> String:
+    if let found = held:
+        return "Some(({found.count}, {found.maybe_null}))"
+    return "None"
+
+fn emptied_fields(boundary: Boundary) -> Set[String]:
+    mut emptied: Set[String] := {}
+    for field, bits in boundary.fields:
+        if bit_and(bits, EMPTIED) != 0:
+            emptied.add(field)
+    return emptied
+
+## what the maps `a` and `b` agree on.
+fn agreed(a: Map[String, String], b: Map[String, String]) -> Map[String, String]:
+    mut same: Map[String, String] := {}
+    for key, value in a:
+        if b.get(key) == value:
+            same[key] = value
+    return same
+
+## the objects of `a` with one count that `b` does not have.
+fn single_counts(a: Boundary, b: Boundary) -> List[Held]:
+    mut single: List[Held] := []
+    for object, held in a.held:
+        if held.count == 1 and not b.held.contains_key(object):
+            single.push(held)
+    return in_order(single)
+
+fn has_shared_slot(a: Held, b: Held) -> Bool:
+    for slot in a.slots:
+        if b.slots.contains(slot):
+            return true
+    return false
+
+impl Join:
+    ## match the values with one count that a slot holds on each path when they are
+    ## not the same value, as in `x := f() catch fresh()`. after the join there is
+    ## one count, whichever value it is. the slots that hold both values keep it. the
+    ## others held a value on their own path only, and can't be read after the join.
+    fn pair_values():
+        others := single_counts(self.b, self.a)
+        for held in single_counts(self.a, self.b):
+            partners := others.filter(fn(other: Held) => has_shared_slot(held, other))
+            if partners.len() != 1:
+                continue
+            partner := partners[0]
+            shared := held.slots.filter(fn(slot: String) => partner.slots.contains(slot))
+            merged := new_held(shared, 1, held.maybe_null or partner.maybe_null)
+            if self.out.held.contains_key(merged.object) or self.paired.contains(partner.object):
+                continue
+            self.out.held[merged.object] = merged
+            for object in [held.object, partner.object]:
+                self.renamed[object] = merged.object
+                self.paired.add(object)
+
+    fn join_held() -> Int!Undecided:
+        mut single: List[Held] := []
+        for object, held in self.a.held:
+            if self.paired.contains(object):
+                continue
+            if let other = self.b.held.get(object):
+                # with different counts, one path took or gave up a count that the
+                # other didn't, and in a loop every pass does it again. go on with
+                # the first count, so that it stops growing.
+                if held.count != other.count:
+                    self.mismatches.push(Mismatch(object: object, first: held.count, second: other.count))
+                self.out.held[object] = Held(object: object, slots: held.slots, count: held.count, maybe_null: held.maybe_null or other.maybe_null)
+            else:
+                single.push(held)
+        for object, held in self.b.held:
+            if not self.a.held.contains_key(object) and not self.paired.contains(object):
+                single.push(held)
+        for held in in_order(single):
+            self.join_single(held)!
+        return 0
+
+    ## an object that only one path has.
+    fn join_single(held: Held) -> Int!Undecided:
+        is_in_a := self.a.held.contains_key(held.object)
+        nulls := if is_in_a: self.b_nulls else: self.a_nulls
+        if held.slots.len() == 1 and held.count <= 1 and nulls.contains(held.slots[0]):
+            nulls.remove(held.slots[0])
+            self.out.held[held.object] = new_held(held.slots, held.count, true)
+            return 0
+        mut has_null := false
+        for slot in held.slots:
+            if self.a_nulls.contains(slot) or self.b_nulls.contains(slot):
+                has_null = true
+        # a slot that only one path wrote to can't be read after the join. without a
+        # count there is nothing to lose
+        if held.count == 0 and not has_null:
+            return 0
+        # but a slot can be read after a join where the other path wrote a plain value
+        # to it, so this is one count or none. one that is never given up is still a
+        # leak at the return
+        if held.count == 1 and not has_null:
+            self.out.held[held.object] = new_held(held.slots, 1, true)
+            return 0
+        fail Undecided.Because("{held.slots.join("|")} holds {held_text(self.a.held.get(held.object))} on one path and {held_text(self.b.held.get(held.object))} on the other")
+
+    ## a null holds nothing, so a slot that is null on one path and never written on
+    ## the other is no difference. it stays a null only where both paths say so.
+    fn join_nulls() -> Int!Undecided:
+        for _, held in self.out.held:
+            for slot in held.slots:
+                if self.a_nulls.contains(slot) or self.b_nulls.contains(slot):
+                    fail Undecided.Because("nulls differ: {set_text(self.a_nulls)} vs {set_text(self.b_nulls)}")
+        self.out.nulls = collections.set_intersection(self.a_nulls, self.b_nulls)
+        return 0
+
+    ## a slot without a count of its own can share an owned slot's value on one path and
+    ## borrow another value on the other. it still borrows after the join. an example is
+    ## `cursor` in `mut cur := cursor`, when a loop assigns `cur`.
+    fn join_aliases():
+        for sides in [(self.a, self.b), (self.b, self.a)]:
+            for slot in sides.0.aliases.keys():
+                borrowed := new_held([slot], 0, false)
+                if self.out.aliases.contains_key(slot) or self.out.held.contains_key(borrowed.object):
+                    continue
+                if let other = sides.1.held.get(borrowed.object):
+                    if other.count == 0:
+                        self.out.held[borrowed.object] = borrowed
+
+    ## the objects that only registers hold.
+    fn join_loose() -> Int!Undecided:
+        mut unsettled: List[String] := []
+        for object, count in self.a.loose:
+            if let other = self.b.loose.get(object):
+                if other == count:
+                    self.out.loose[object] = count
+                    continue
+                if other != 0 and count != 0:
+                    unsettled.push(object)
+                    continue
+                if other != 0:
+                    self.keep_loose(object, other, self.b, self.a)
+                    continue
+            self.keep_loose(object, count, self.a, self.b)
+        for object, count in self.b.loose:
+            if not self.a.loose.contains_key(object):
+                self.keep_loose(object, count, self.b, self.a)
+        if unsettled.is_empty():
+            return 0
+        object := unsettled.sort()[0]
+        fail Undecided.Because("register object {object} holds {self.a.loose[object]} on one path and {self.b.loose[object]} on the other")
+
+    ## an object with a count on one path at most. the other path never made it, or
+    ## borrows it.
+    fn keep_loose(object: String, count: Int, holder: Boundary, other: Boundary):
+        if count <= 0:
+            return
+        mut names := 0
+        mut nulls := 0
+        for register, held in holder.registers:
+            if held == object:
+                names = names + 1
+                if other.registers.get(register) == NULL:
+                    nulls = nulls + 1
+        # where the other path found a null, such as a receive that brought nothing,
+        # there is one count or none after the join, as for a slot
+        if names > 0 and nulls == names:
+            self.out.loose[object] = count
+        else:
+            self.leaks.push(object)
+
+    ## a field read stays when its object does. when both paths have it, the first one
+    ## decides.
+    fn join_reads():
+        for side in [self.a, self.b]:
+            for object, read in side.reads:
+                if self.out.loose.contains_key(object) and not self.out.reads.contains_key(object):
+                    self.out.reads[object] = read
+
+    fn join_objects():
+        for object, bits in self.a.objects:
+            self.join_bits(object, bits, self.b.objects.get(object).unwrap_or(0))
+        for object, bits in self.b.objects:
+            if not self.a.objects.contains_key(object):
+                self.join_bits(object, bits, 0)
+
+    fn join_bits(object: String, first: Int, second: Int):
+        both := bit_and(first, second)
+        either := bit_or(first, second)
+        mut bits := bit_or(bit_and(either, ON_EITHER_PATH), bit_and(both, ON_BOTH_PATHS))
+        if not self.out.loose.contains_key(object):
+            bits = bits - bit_and(bits, COUNTED_READ)
+        if bits != 0:
+            self.out.objects[object] = bits
+
+    fn new_name(object: String) -> String:
+        return self.renamed.get(object).unwrap_or(object)
+
+    fn join_registers():
+        for register, held in self.a.registers:
+            first := self.new_name(held)
+            if let other = self.b.registers.get(register):
+                # a register read from a slot that held a null on one path follows the
+                # value from the other path
+                second := self.new_name(other)
+                if first == second or second == NULL:
+                    self.keep_register(register, first)
+                elif first == NULL:
+                    self.keep_register(register, second)
+            else:
+                self.keep_single_register(register, first)
+        for register, held in self.b.registers:
+            if not self.a.registers.contains_key(register):
+                self.keep_single_register(register, self.new_name(held))
+
+    fn keep_register(register: String, held: String):
+        if held == NULL or self.out.loose.contains_key(held) or self.out.held.contains_key(held):
+            self.out.registers[register] = held
+
+    ## a register's definition comes before its uses on every path, so one that is
+    ## missing on one path held a plain value there. it follows the value from the
+    ## other path as it would for a null.
+    fn keep_single_register(register: String, held: String):
+        if let found = self.out.held.get(held):
+            if found.maybe_null:
+                self.out.registers[register] = held
+
+## what two paths agree on where they meet. fails with the difference when that can't
+## be settled.
+pub fn join(a: Boundary, b: Boundary) -> Joined!Undecided:
+    if is_same(a, b):
+        return Joined(boundary: a, leaks: [], mismatches: [])
+    if not collections.sets_equal(a.unknowns, b.unknowns):
+        fail Undecided.Because("slots of unknown kind differ: {set_text(a.unknowns)} vs {set_text(b.unknowns)}")
+    if not collections.sets_equal(emptied_fields(a), emptied_fields(b)):
+        fail Undecided.Because("emptied fields differ: {set_text(emptied_fields(a))} vs {set_text(emptied_fields(b))}")
+    mut out := new_boundary()
+    out.unknowns = a.unknowns
+    out.aliases = agreed(a.aliases, b.aliases)
+    out.unique_tests = agreed(a.unique_tests, b.unique_tests)
+    out.fields = a.fields.copy()
+    for field, bits in b.fields:
+        out.fields[field] = bit_or(out.fields.get(field).unwrap_or(0), bits)
+    for register, credit in a.weak_credits:
+        if let other = b.weak_credits.get(register):
+            out.weak_credits[register] = min(credit, other)
+    paths := Join(a: a, b: b, out: out, leaks: [], mismatches: [], a_nulls: a.nulls.copy(), b_nulls: b.nulls.copy(), paired: {}, renamed: {})
+    paths.pair_values()
+    paths.join_held()!
+    paths.join_nulls()!
+    paths.join_aliases()
+    paths.join_loose()!
+    paths.join_reads()
+    paths.join_objects()
+    paths.join_registers()
+    return Joined(boundary: out, leaks: paths.leaks, mismatches: paths.mismatches)

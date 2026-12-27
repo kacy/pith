@@ -13,7 +13,8 @@ mkdir -p "$work/home" "$work/bin" "$work/proj"
 tar -C "$work/home" -xzf "$tarball" --strip-components=1
 ln -s "$work/home/bin/pith" "$work/bin/pith"
 PATH="$work/bin:$PATH"
-unset PITH_HOME PITH_SELF_HOST PITH_IR_DRIVER PITH_RUNTIME_LIB PITH_BACKEND PITH_LLVM_DRIVER
+unset PITH_HOME PITH_SELF_HOST PITH_IR_DRIVER PITH_RUNTIME_LIB PITH_BACKEND PITH_LLVM_DRIVER \
+    PITH_CHECK_COUNTS PITH_COUNT_CHECKER
 cd "$work/proj"
 
 cat > hello.pith <<'PITH'
@@ -34,6 +35,7 @@ test "$(pith run hello.pith)" = "hello, PITH"
 pith build hello.pith
 test "$(./hello)" = "hello, PITH"
 pith test hello.pith
+PITH_CHECK_COUNTS=1 pith build hello.pith 2>&1 | grep -q "^count check: [1-9]"
 if [ "${SMOKE_LLVM:-}" = 1 ]; then
     test "$(PITH_BACKEND=llvm pith run hello.pith)" = "hello, PITH"
 fi

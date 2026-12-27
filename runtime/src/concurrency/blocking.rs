@@ -296,6 +296,10 @@ struct Shard {
     /// Mirror of `queue.jobs.len()` updated under `queue` so spinning workers
     /// in `next_job` can poll read-only without contending on `queue`.
     queued: AtomicUsize,
+    /// threads running a job. raised under `queue` as the job is taken and
+    /// lowered without it when the job is done, so a reader that holds the lock
+    /// may see too many but never too few.
+    running: AtomicUsize,
     ready: Condvar,
 }
 
@@ -308,13 +312,17 @@ impl Shard {
                 idle: 0,
             }),
             queued: AtomicUsize::new(0),
+            running: AtomicUsize::new(0),
             ready: Condvar::new(),
         }
     }
 
-    /// Ensure at least one worker thread exists for this shard and enqueue
-    /// `job` under a single mutex acquisition, notifying `ready` only when a
-    /// worker is actually parked on the condvar.
+    /// Enqueue `job` under a single mutex acquisition, notifying `ready` only
+    /// when a worker is actually parked on the condvar.
+    ///
+    /// Starts another thread, up to `max_threads`, when each one there is runs a
+    /// job or has one queued for it. A job may take forever (a read of a named
+    /// pipe, or of a mount that hangs), and one queued behind it would too.
     ///
     /// Returns `Err(job)` if the shard has no threads and the OS refused to
     /// spawn one, so the caller can run `job` inline.
@@ -327,7 +335,8 @@ impl Shard {
         job: Job,
     ) -> Result<(), Job> {
         let mut queue = lock(&self.queue);
-        if queue.idle == 0 && queue.threads < max_threads {
+        let spoken_for = self.running.load(Ordering::Acquire) + queue.jobs.len();
+        if spoken_for >= queue.threads && queue.threads < max_threads {
             let thread_name = if sharded {
                 format!("{}-{}", name, shard_idx)
             } else {
@@ -357,7 +366,16 @@ impl Shard {
     fn worker(&self) {
         loop {
             (self.next_job())();
+            self.running.fetch_sub(1, Ordering::Release);
         }
+    }
+
+    /// take the oldest job off the locked `queue`, for this thread to run.
+    fn take(&self, queue: &mut Queue) -> Option<Job> {
+        let job = queue.jobs.pop_front()?;
+        self.queued.store(queue.jobs.len(), Ordering::Relaxed);
+        self.running.fetch_add(1, Ordering::Relaxed);
+        Some(job)
     }
 
     /// take the next queued job, waiting for one if the queue is empty.
@@ -375,9 +393,7 @@ impl Shard {
         let mut rounds: usize = 0;
         loop {
             if self.queued.load(Ordering::Acquire) != 0 {
-                let mut queue = lock(&self.queue);
-                if let Some(job) = queue.jobs.pop_front() {
-                    self.queued.store(queue.jobs.len(), Ordering::Relaxed);
+                if let Some(job) = self.take(&mut lock(&self.queue)) {
                     return job;
                 }
             }
@@ -401,8 +417,7 @@ impl Shard {
     fn wait_for_job(&self) -> Job {
         let mut queue = lock(&self.queue);
         loop {
-            if let Some(job) = queue.jobs.pop_front() {
-                self.queued.store(queue.jobs.len(), Ordering::Relaxed);
+            if let Some(job) = self.take(&mut queue) {
                 return job;
             }
             queue.idle += 1;
@@ -609,6 +624,28 @@ mod tests {
         }
         assert_eq!(STARTED.load(Ordering::Relaxed), slots.len());
         assert!(lock(&TEST_POOL.shards[0].queue).threads <= TEST_POOL.max_threads_per_shard);
+    }
+
+    #[test]
+    fn a_job_that_never_ends_holds_up_no_other() {
+        static POOL: Pool = Pool::new("pith-stuck-test", 2);
+        let submit = |job: Job| assert!(POOL.submit(0, job).is_ok());
+        // leave one thread asleep, so both jobs below find it idle.
+        submit(Box::new(|| {}));
+        while lock(&POOL.shards[0].queue).idle == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let slot = Arc::new(Slot::<i64>::new());
+        let publish = Arc::clone(&slot);
+        submit(Box::new(move || {
+            let _ = released.recv();
+        }));
+        submit(Box::new(move || {
+            let _ = publish.complete(3);
+        }));
+        assert_eq!(await_slot(&slot), 3);
+        drop(release);
     }
 
     #[test]

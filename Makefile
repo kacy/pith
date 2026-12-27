@@ -2119,6 +2119,12 @@ cli-regressions-only:
 	status=$$?; \
 	set -e; \
 	if [ $$status -ne 0 ] && echo "$$out" | grep -q "PITH_IR_DRIVER is set to $$tmpdir/no_driver, which does not exist"; then pass=$$((pass+1)); echo "ok   a missing PITH_IR_DRIVER is named"; else echo "FAIL a missing PITH_IR_DRIVER is named"; echo "$$out"; fail=$$((fail+1)); fi; \
+	mkdir "$$tmpdir/builds"; printf 'fn main():\n    print("up")\n    sleep(3000)\n' > "$$tmpdir/sleeper.pith"; \
+	TMPDIR="$$tmpdir/builds" ./target/release/pith run "$$tmpdir/sleeper.pith" > "$$tmpdir/sleeper.out" 2>&1 & pid=$$!; \
+	for _ in $$(seq 100); do if grep -q up "$$tmpdir/sleeper.out"; then break; fi; sleep 0.1; done; \
+	built=$$(ls -A "$$tmpdir/builds"); kill -TERM $$pid; \
+	set +e; wait $$pid; status=$$?; set -e; \
+	if [ $$status -eq 143 ] && [ -n "$$built" ] && [ -z "$$(ls -A "$$tmpdir/builds")" ]; then pass=$$((pass+1)); echo "ok   a signal leaves no build directory"; else echo "FAIL a signal leaves no build directory (status $$status)"; ls -A "$$tmpdir/builds"; fail=$$((fail+1)); fi; \
 	printf 'import cyc_b\n\nfn main():\n    return\n' > "$$tmpdir/cyc_a.pith"; \
 	printf 'import cyc_a\n\npub fn ping() -> Int:\n    return 1\n' > "$$tmpdir/cyc_b.pith"; \
 	set +e; \

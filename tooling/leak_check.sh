@@ -60,6 +60,7 @@ cases=(
   tests/leaks/leak_returned_shell_dtor
   tests/leaks/leak_weak_if_let_shell
   tests/leaks/leak_match_call_subject
+  tests/leaks/leak_match_fresh_subject
   tests/leaks/leak_discarded_container
   tests/leaks/leak_generic_builtin_result
   tests/leaks/leak_write_result_box
@@ -241,6 +242,8 @@ cases=(
   "tests/leaks/leak_result_local_match SHAPE=4"
   "tests/leaks/leak_result_local_match SHAPE=5"
   tests/leaks/leak_match_fresh_result
+  tests/leaks/leak_optional_out_of_fresh
+  tests/leaks/leak_match_literal_subject
   tests/leaks/leak_interp_result
   "tests/leaks/leak_decode_missing_field SHAPE=toml"
   "tests/leaks/leak_decode_missing_field SHAPE=json"

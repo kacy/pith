@@ -15,11 +15,25 @@ static TEST_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 #[no_mangle]
 pub extern "C" fn pith_assert(cond: i64) {
     if cond == 0 {
-        TEST_FAILED.store(true, Ordering::Relaxed);
-        let message = "assertion failed";
-        record_failure_detail(message);
-        eprintln!("{}", message);
+        report_failure("assertion failed");
     }
+}
+
+/// Fail the process, and say why on stderr and in the test's record.
+fn report_failure(message: &str) {
+    TEST_FAILED.store(true, Ordering::Relaxed);
+    record_failure_detail(message);
+    eprintln!("{message}");
+}
+
+/// Report the error that ends a test: one that a `!` met, or a `?` on none.
+///
+/// # Safety
+/// `message` must be a valid NUL-terminated string for this call.
+#[no_mangle]
+pub unsafe extern "C" fn pith_test_error(message: *const i8) {
+    // SAFETY: Preconditions forwarded from caller.
+    report_failure(&format!("error: {}", unsafe { cstr_to_display(message) }));
 }
 
 /// Set or clear the process verdict. `std.testing` records a failure through
@@ -145,12 +159,9 @@ unsafe fn assert_operand(v: i64, kind: i64) -> String {
 /// `a`/`b` must be valid values of the given `kind` for this call.
 #[no_mangle]
 pub unsafe extern "C" fn pith_assert_eq_fail(a: i64, b: i64, kind: i64) {
-    TEST_FAILED.store(true, Ordering::Relaxed);
     // SAFETY: Preconditions forwarded from caller.
     let (lhs, rhs) = unsafe { (assert_operand(a, kind), assert_operand(b, kind)) };
-    let message = format!("assertion failed: {} != {}", lhs, rhs);
-    record_failure_detail(&message);
-    eprintln!("{}", message);
+    report_failure(&format!("assertion failed: {} != {}", lhs, rhs));
 }
 
 /// Report an assert_ne failure. Both sides are shown even though they compared
@@ -161,12 +172,9 @@ pub unsafe extern "C" fn pith_assert_eq_fail(a: i64, b: i64, kind: i64) {
 /// `a`/`b` must be valid values of the given `kind` for this call.
 #[no_mangle]
 pub unsafe extern "C" fn pith_assert_ne_fail(a: i64, b: i64, kind: i64) {
-    TEST_FAILED.store(true, Ordering::Relaxed);
     // SAFETY: Preconditions forwarded from caller.
     let (lhs, rhs) = unsafe { (assert_operand(a, kind), assert_operand(b, kind)) };
-    let message = format!("assertion failed: {} == {}", lhs, rhs);
-    record_failure_detail(&message);
-    eprintln!("{}", message);
+    report_failure(&format!("assertion failed: {} == {}", lhs, rhs));
 }
 
 // --- test runner ------------------------------------------------------------

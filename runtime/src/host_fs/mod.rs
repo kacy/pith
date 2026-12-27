@@ -28,9 +28,10 @@ use crate::blocking::Pool;
 /// the threads that run file syscalls for green tasks. file i/o has its own
 /// pool rather than sharing the resolver's so that one slow multi-megabyte
 /// write cannot queue in front of a dial, or the reverse. sharded across 16
-/// independent queues (1 lazy OS thread per shard) so concurrent
-/// directory walks and file reads scale 1:1 with workers without contention.
-pub(super) static POOL: Pool = Pool::sharded("pith-file", 16, 1);
+/// independent queues so concurrent directory walks and file reads scale 1:1
+/// with workers without contention. a queue has one thread until calls overlap
+/// or one of them does not return.
+pub(super) static POOL: Pool = Pool::sharded("pith-file", 16, 16);
 
 mod env;
 pub mod env_overlay;

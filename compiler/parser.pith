@@ -5,7 +5,7 @@
 
 from lexer import int_literal_magnitude, lex_all, tok_kind, tok_value, tok_line, tok_col, tok_offset, tok_len, tok_count, load_tokens, push_tokens, pop_tokens
 from std.pith.lexer import Token, lex_interpolation, unescape_interp_expr, interp_raw_offsets, split_format_spec
-from ast import add_node, add_node_with_type_args, add_leaf, get_node, node_count, set_node_value, set_node_name_position, node_kind, from_import_alias_receiver
+from ast import add_node, add_node_with_type_args, add_leaf, get_node, node_count, set_node_value, set_node_name_position, node_child, node_kind, from_import_alias_receiver
 from errors import Diagnostic
 
 # ---------------------------------------------------------------
@@ -1040,10 +1040,10 @@ fn parse_grouped_or_tuple() -> Int:
         expect("rparen")
         return add_node_from_mark("tuple", "", elements, mark)
 
-    # grouped: (expr)
+    # the tree already says what goes with what, so `(expr)` is `expr`. a node for
+    # the parentheses would be one more thing for every later rule to look through.
     expect("rparen")
-    mut children: List[Int] := [first]
-    return add_node_from_mark("grouped", "", children, mark)
+    return first
 
 fn parse_list_literal() -> Int:
     mark := current_token_position
@@ -1933,8 +1933,7 @@ fn parse_expr_stmt_or_assignment() -> Int:
     if op.len() > 0:
         advance_token()
         val := parse_expression()
-        mut children: List[Int] := [expr, val]
-        return add_node_with_position("assignment", op, children)
+        return add_node_with_position("assignment", op, [expr, val])
 
     return expr
 

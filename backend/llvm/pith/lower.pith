@@ -10,6 +10,7 @@
 # `@pith.<name>`, which llvm inlines.
 
 import std.bytes as bytes
+from forks import Fork, Way, find_forks
 from inline_calls import fit_text, inline_form
 from ir_text import IrFunction, byte_at, decimal, integer_operand, op_of
 from loops import Bound, Counted, Jumps, Span, counted_loops, definitions, find_jumps
@@ -112,6 +113,8 @@ struct Lowering:
     vouched: Set[String]
     ## for each struct allocation, by line, how many fields the next lines store
     filled: Map[Int, Int]
+    ## the branches to run both ways of, by line
+    forks: Map[Int, Fork]
     ## the headers to read ahead of the loop that starts at each line
     touches: Map[Int, List[HeaderRead]]
     ## the first thing that went wrong, or ""
@@ -328,9 +331,10 @@ impl Lowering:
             if words.len() == 3 and words[0] == "label" and words[2] == "cold":
                 self.cold.add(words[1])
         self.filled = find_filled_structs(self.code)
+        jumps := find_jumps(self.code)
+        self.forks = find_forks(self.code, jumps, self.variables)
         if not self.runtime.is_on("preempt") or self.runtime.is_on("quarantine"):
             return
-        jumps := find_jumps(self.code)
         for loop in counted_loops(self.code, jumps, self.program, self.variables):
             self.counted[loop.header] = loop
             self.tests[loop.test_line] = loop.header
@@ -421,9 +425,10 @@ impl Lowering:
         return false
 
     fn lines(span: Span):
+        mut next := span.start
         for i in span.start..span.end + 1:
             words := self.code[i]
-            if words.is_empty():
+            if words.is_empty() or i < next:
                 continue
             op := words[0]
             if op == "loc":
@@ -437,6 +442,11 @@ impl Lowering:
             self.line = i
             if self.has_made_test(i):
                 continue
+            if let fork = self.forks.get(i):
+                if self.can_run(fork.taken) and self.can_run(fork.other):
+                    self.run_both(words[1], fork)
+                    next = fork.last + 1
+                    continue
             place := self.place
             if let forward = self.forwarded.get(i):
                 self.place = self.program.sources.place(forward.number, forward.line, place)
@@ -977,6 +987,37 @@ impl Lowering:
         self.statement("br i1 {condition}, label %{self.block(words[2])}, label %{self.block(words[3])}{odds}")
         self.is_terminated = true
 
+    ## whether no line of a way can stop the program.
+    fn can_run(way: Way) -> Bool:
+        for line in way.lines:
+            words := self.code[line]
+            if words[0] == "addc" or words[0] == "subc":
+                if let copy = self.loop_copy:
+                    if copy.fits.contains(words[1]):
+                        continue
+                return false
+        return true
+
+    ## run both ways of a fork, and keep what the one it takes would set.
+    fn run_both(condition: String, fork: Fork):
+        for way in [fork.taken, fork.other]:
+            for line in way.lines:
+                self.line_of(self.code[line])
+        is_taken := self.instruction("icmp ne i64 {self.value(condition)}, 0")
+        mut names := [fork.taken.variable]
+        if fork.other.variable != fork.taken.variable:
+            names.push(fork.other.variable)
+        for name in names:
+            if name != "":
+                first := self.set_by(fork.taken, name)
+                second := self.set_by(fork.other, name)
+                chosen := self.instruction("select i1 {is_taken}, i64 {first}, i64 {second}")
+                self.statement("store i64 {chosen}, ptr %\"x.{name}\", align 8")
+        self.jump(fork.end)
+
+    fn set_by(way: Way, name: String) -> String:
+        return if way.variable == name: self.value(way.register) else: self.load_variable(name)
+
     fn jump(label: String):
         if let loop = self.counted.get(label):
             if not (self.loop_copy == none) or self.seen.contains(label):
@@ -1383,7 +1424,7 @@ pub fn lower_function(program: Program, number: Int) -> String!:
         program: program, runtime: program.runtime, function: function, number: number, place: program.sources.place(number, start, 0),
         code: function.code.copy(), forwarded: {}, registers: Registers([], [], []), variables: {}, float_variables: {}, literal_variables: {},
         slots: bytes.buffer(), out: bytes.buffer(), next: 0, seen: {}, cold: {}, is_terminated: false, counted: {}, tests: {}, loop_copy: none,
-        line: 0, scanned: {}, vouched: {}, filled: {}, touches: {}, problem: "")
+        line: 0, scanned: {}, vouched: {}, filled: {}, forks: {}, touches: {}, problem: "")
     text := lowering.lower()
     if lowering.problem != "":
         fail lowering.problem

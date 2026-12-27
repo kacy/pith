@@ -17,6 +17,7 @@ other.
 |---|---|---|
 | Use it with | `PITH_BACKEND=llvm` | `PITH_BACKEND=llvm` and `PITH_LLVM_DRIVER=<path>` |
 | Lowering | `lib.rs` | `lower.pith`, `loops.pith`, `sizes.pith`, `inline_calls.pith` |
+| Short branches that run both ways | `forks.rs` | `forks.pith` |
 | Closure passes | `backend/shared/src/closure_opt` | `closures.pith`, `copies.pith`, `flow.pith` |
 | Modules | `lib.rs` | `modules.pith`, `program.pith` |
 | Stack trace tables | `traces.rs` | `traces.pith` |

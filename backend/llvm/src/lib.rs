@@ -26,9 +26,11 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 
+mod forks;
 mod handoff;
 mod tools;
 mod traces;
+use forks::{forks, Fork, Way};
 pub use handoff::{handoff, Handoff};
 pub use tools::build;
 pub use traces::Sources;
@@ -769,6 +771,8 @@ struct Func<'a> {
     vouched: HashSet<String>,
     /// see `filled_structs`
     filled: HashMap<usize, usize>,
+    /// the branches to run both ways of, by line
+    forks: HashMap<usize, Fork<'a>>,
     /// labels on rare paths
     cold: HashSet<&'a str>,
     /// what to read the headers of ahead of the loop that starts at each line
@@ -1417,6 +1421,7 @@ impl<'a> Func<'a> {
             scanned: HashMap::new(),
             vouched: HashSet::new(),
             filled: HashMap::new(),
+            forks: HashMap::new(),
             cold: HashSet::new(),
             touches: HashMap::new(),
             tests: HashMap::new(),
@@ -1528,6 +1533,7 @@ impl<'a> Func<'a> {
         }
         self.filled = filled_structs(&toks);
         let jumps = Jumps::new(&toks);
+        self.forks = forks(&toks, &jumps, &self.vars);
         if self.ctx.preempt && !self.ctx.quarantine {
             self.counted = counted_loops(&toks, &jumps, self.ctx, &self.vars);
             self.touches = self.touches(&toks, &jumps, &stores);
@@ -1597,8 +1603,12 @@ impl<'a> Func<'a> {
     }
 
     fn lines(&mut self, toks: &[Vec<&'a str>], body: &[&'a str], range: std::ops::Range<usize>) -> Result<(), CompileError> {
+        let mut next = range.start;
         for i in range {
             let t = &toks[i];
+            if i < next {
+                continue;
+            }
             if let ["loc", line, ..] = t[..] {
                 self.place = self.ctx.sources.borrow_mut().place(self.number, line.parse().unwrap_or(0), 0);
                 continue;
@@ -1634,6 +1644,11 @@ impl<'a> Func<'a> {
                 self.terminated = true;
                 continue;
             }
+            if let Some(fork) = self.forks.get(&i).filter(|f| f.ways.iter().all(|w| self.can_run(w, toks))).cloned() {
+                self.run_both(t[1], &fork, toks, body)?;
+                next = fork.after;
+                continue;
+            }
             let place = self.place;
             if let Some(to) = self.forwarded.get(&i) {
                 self.place = self.ctx.sources.borrow_mut().place(to.number, to.line, place);
@@ -1642,6 +1657,33 @@ impl<'a> Func<'a> {
             self.place = place;
         }
         Ok(())
+    }
+
+    /// Whether no line of a way can stop the program.
+    fn can_run(&self, way: &Way, toks: &[Vec<&'a str>]) -> bool {
+        let fits = |register: &str| self.copy.as_ref().is_some_and(|c| c.fits.contains(register));
+        way.lines.iter().all(|&i| !matches!(toks[i][0], "addc" | "subc") || fits(toks[i][1]))
+    }
+
+    /// Run both ways of a fork, and keep what the one it takes would set.
+    fn run_both(&mut self, condition: &str, fork: &Fork<'a>, toks: &[Vec<&'a str>], body: &[&'a str]) -> Result<(), CompileError> {
+        for &i in fork.ways.iter().flat_map(|w| &w.lines) {
+            self.inst(&toks[i], body[i])?;
+        }
+        let c = self.reg(condition)?;
+        let c = self.ins(&format!("icmp ne i64 {c}, 0"));
+        let mut names: Vec<&str> = fork.ways.iter().filter_map(|w| Some(w.set?.0)).collect();
+        names.dedup();
+        for name in names {
+            let mut set_by = |way: &Way| match way.set {
+                Some((set, register)) if set == name => self.reg(register),
+                _ => Ok(self.ins(&format!("load i64, ptr %\"x.{name}\", align 8"))),
+            };
+            let (a, b) = (set_by(&fork.ways[0])?, set_by(&fork.ways[1])?);
+            let v = self.ins(&format!("select i1 {c}, i64 {a}, i64 {b}"));
+            self.stmt(&format!("store i64 {v}, ptr %\"x.{name}\", align 8"));
+        }
+        self.inst(&["jmp", fork.end], "")
     }
 
     /// The block a jump to `label` goes to.

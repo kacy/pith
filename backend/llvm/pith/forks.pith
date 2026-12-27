@@ -1,0 +1,131 @@
+# forks.pith - branches whose two ways are so short that both can just run
+#
+# in `if a < b: i = i + 1 else: j = j + 1`, a jump that goes the unexpected way
+# costs more than both additions. llvm turns such a branch into conditional moves
+# by itself, but not when a third way leads to the same end, and after `elif` one
+# always does.
+
+from ir_text import functions_in, op_of
+from loops import Jumps, Span, find_jumps
+
+## most lines on one way, without its store.
+MAX_WAY_LINES := 3
+
+## one way from a branch to where both meet.
+pub struct Way:
+    ## the lines to run, none of which another line could notice
+    pub lines: List[Int]
+    ## the variable set at the end and the register it is set to, or "" twice
+    pub variable: String
+    pub register: String
+    ## the label it goes to, and the line after it
+    end: String
+    after: Int
+
+## a branch and both of its ways.
+pub struct Fork:
+    pub taken: Way
+    pub other: Way
+    ## the label where they meet, and the last line that belongs to the fork
+    pub end: String
+    pub last: Int
+
+## the forks of a function by the line of their branch. only `variables` may be
+## set: another thread could see a store to a global that should not have happened.
+pub fn find_forks(code: List[List[String]], jumps: Jumps, variables: Set[String]) -> Map[Int, Fork]:
+    mut forks: Map[Int, Fork] := {}
+    for words, line in code:
+        if op_of(words) == "brif":
+            if let taken = read_way(code, line + 1, words[2], line, jumps, variables):
+                if let other = read_way(code, taken.after, words[3], line, jumps, variables):
+                    last := other.after - 1
+                    if taken.end == other.end and has_other_way(jumps, taken.end, line, last):
+                        forks[line] = Fork(taken: taken, other: other, end: taken.end, last: last)
+    return forks
+
+## whether a line outside the fork jumps to its end.
+fn has_other_way(jumps: Jumps, end: String, first: Int, last: Int) -> Bool:
+    if let source = jumps.sources.get(end):
+        return source.start < first or source.end > last
+    return false
+
+## the way that starts at a line with its label, or none when it does more than set
+## one variable to a sum.
+fn read_way(code: List[List[String]], start: Int, label: String, branch: Int, jumps: Jumps, variables: Set[String]) -> Way?:
+    way := Way(lines: [], variable: "", register: "", end: "", after: 0)
+    mut has_label := false
+    mut sums: Set[String] := {}
+    for line in start..code.len():
+        words := code[line]
+        op := op_of(words)
+        if op == "" or op == "loc":
+            continue
+        if not has_label:
+            # a cold way is one that hardly ever runs
+            if op != "label" or words.len() != 2 or words[1] != label or not is_only_from(jumps, label, branch):
+                return none
+            has_label = true
+            continue
+        if op == "jmp" or op == "label":
+            way.end = words[1]
+            way.after = if op == "jmp": line + 1 else: line
+            return way
+        if way.variable != "":
+            return none
+        match op:
+            "load" | "iconst" => way.lines.push(line)
+            "add" | "sub" | "addnsw" | "addc" | "subc" =>
+                way.lines.push(line)
+                sums.add(words[1])
+            "store" =>
+                if not variables.contains(words[1]) or not sums.contains(words[2]):
+                    return none
+                way.variable = words[1]
+                way.register = words[2]
+            _ => return none
+        if way.lines.len() > MAX_WAY_LINES:
+            return none
+    return none
+
+fn is_only_from(jumps: Jumps, label: String, line: Int) -> Bool:
+    if let source = jumps.sources.get(label):
+        return source.start == line and source.end == line
+    return false
+
+## the forks of some code, as `branch: variable=register variable=register -> end`.
+fn forks_in(body: String) -> String:
+    code := functions_in(["func f 2 int; param i word; param j word; {body}; ret 0; endfunc"])[0].code
+    forks := find_forks(code, find_jumps(code), {"i", "j"})
+    mut found: List[String] := []
+    for line in forks.keys():
+        fork := forks[line]
+        found.push("{line}: {fork.taken.variable}={fork.taken.register} {fork.other.variable}={fork.other.register} -> {fork.end}, {fork.last}")
+    return found.join("; ")
+
+# after a first `if` that goes to L9 as well
+CHAIN := "brif 0 L1 L2; label L1; jmp L9; label L2; brif 1"
+
+test "two short ways after an elif are a fork":
+    up := "load 2 i; iconst 3 1; addnsw 4 2 3; store i 4; jmp L9"
+    down := "load 5 j; iconst 6 1; sub 7 5 6; store j 7"
+    assert_eq(forks_in("{CHAIN} L3 L4; label L3; {up}; label L4; {down}; label L9"), "4: i=4 j=7 -> L9, 15")
+    assert_eq(forks_in("{CHAIN} L3 L4; label L3; {up}; label L4; {down}; jmp L9; label L9"), "4: i=4 j=7 -> L9, 16")
+    # one with nothing in it, as an elif without an else has
+    assert_eq(forks_in("{CHAIN} L3 L4; label L3; {up}; label L4; label L9"), "4: i=4 = -> L9, 11")
+
+test "llvm is left the forks with no third way":
+    assert_eq(forks_in("brif 0 L1 L2; label L1; load 2 i; add 3 2 2; store i 3; jmp L3; label L2; label L3"), "")
+
+test "a way that does more than set a variable to a sum is no part of a fork":
+    for way in [
+        "store g 0", "load 2 i; store i 2", "load 2 i; mulc 3 2 2; store i 3", "load 2 i; add 3 2 2; store g 3",
+        "load 2 i; add 3 2 2; store i 3; store j 3", "load 2 i; add 3 2 2; add 4 3 3; add 5 4 4; store i 5",
+        "load 2 i; add 3 2 2; call 4 g int 0; store i 3"
+    ]:
+        assert_eq(forks_in("{CHAIN} L3 L4; label L3; {way}; jmp L9; label L4; label L9"), "")
+        assert_eq(forks_in("{CHAIN} L3 L4; label L3; jmp L9; label L4; {way}; label L9"), "")
+    way := "load 2 i; add 3 2 2; store i 3"
+    # one that hardly ever runs, one that leads elsewhere, and one with another way in
+    assert_eq(forks_in("{CHAIN} L3 L4; label L3 cold; {way}; jmp L9; label L4; label L9"), "")
+    assert_eq(forks_in("{CHAIN} L3 L4; label L3; {way}; jmp L2; label L4; label L9"), "")
+    assert_eq(forks_in("{CHAIN} L3 L4; label L3; {way}; jmp L9; label L4; label L9; brif 1 L3 L8; label L8"), "")

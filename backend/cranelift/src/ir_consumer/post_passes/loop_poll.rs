@@ -38,7 +38,7 @@ use cranelift::codegen::ir::{
 use cranelift::codegen::loop_analysis::{Loop, LoopAnalysis};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use super::loop_bce::{decode_bool_cmp, match_affine_iv, value_def_block};
+use super::counted_loop::{decode_bool_cmp, match_affine_iv, value_def_block};
 use super::loop_hoist::{function_trivial_copies, is_pure};
 use super::stack_slot_elim;
 

@@ -5,6 +5,7 @@
 //! (hoisting loop-invariant list header reads out of loops that do not call
 //! list-mutating functions).
 
+mod counted_loop;
 pub(crate) mod float_regs;
 pub(crate) mod handle_checks;
 pub(crate) mod loop_bce;

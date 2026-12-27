@@ -22,19 +22,14 @@ use cranelift::codegen::cursor::{Cursor, FuncCursor};
 use cranelift::codegen::dominator_tree::DominatorTree;
 use cranelift::codegen::flowgraph::ControlFlowGraph;
 use cranelift::codegen::ir::condcodes::{CondCode, IntCC};
-use cranelift::codegen::ir::instructions::BlockArg;
 use cranelift::codegen::ir::{
-    Block, BlockCall, Function, Inst, InstBuilder, InstructionData, Opcode, TrapCode, Type, Value,
-    ValueDef, types,
+    Block, Function, Inst, InstBuilder, InstructionData, Opcode, TrapCode, Value, ValueDef, types,
 };
 use cranelift::codegen::loop_analysis::{Loop, LoopAnalysis};
 use std::collections::{HashMap, HashSet};
 
-use super::loop_bce::{
-    can_clone_inst, decode_bool_cmp, find_loop_exit_brif, match_affine_iv, single_entry_block,
-    value_def_block,
-};
-use super::loop_hoist::{const_i64, function_trivial_copies, loop_copies, resolve_copy};
+use super::counted_loop::{Counter, Dropped, Entry, Escapes, Flow, copy_blocks, value_def_block};
+use super::loop_hoist::{const_i64, function_trivial_copies, resolve_copy};
 
 /// Maximum basic blocks in an innermost loop considered for overflow versioning.
 const MAX_LOOP_BLOCKS: usize = 24;
@@ -275,10 +270,7 @@ enum OverflowGuard {
     /// Prove `0 <= expr <= bound(max_iv) <= limit` (with `limit >= 0`).
     BoundLe { bound: NonnegBound, limit: i64 },
     /// Prove monotonic non-negative accumulator `acc_init + sum(step(iv)) <= i64::MAX`.
-    MonotonicAccum {
-        acc_init: Value,
-        step: NonnegBound,
-    },
+    MonotonicAccum { acc_init: Value, step: NonnegBound },
 }
 
 /// Information about a header block parameter updated solely by `acc + step`
@@ -618,143 +610,31 @@ fn emit_bound_le(
 
 fn try_version_overflow_loop(
     func: &mut Function,
-    cfg: &ControlFlowGraph,
-    domtree: &DominatorTree,
-    loops: &LoopAnalysis,
+    flow: Flow<'_>,
     lp: Loop,
     blocks: &[Block],
     trivial_copies: &HashMap<Value, Value>,
     overflow_code: TrapCode,
 ) -> bool {
-    let Some(entry) = single_entry_block(func, cfg, loops, lp) else {
+    let copies = flow.copies(func, blocks, trivial_copies);
+    let (Some(entry), Some(counter)) = (
+        Entry::find(func, flow, lp),
+        Counter::find(func, flow, lp, &copies),
+    ) else {
         return false;
     };
-    let header = loops.loop_header(lp);
-    let Some(entry_term) = func.layout.last_inst(entry) else {
-        return false;
-    };
-    let (entry_brif_arm, entry_args) = match func.dfg.insts[entry_term] {
-        InstructionData::Jump {
-            opcode: Opcode::Jump,
-            destination,
-        } if destination.block(&func.dfg.value_lists) == header => {
-            let Some(args): Option<Vec<Value>> = destination
-                .args(&func.dfg.value_lists)
-                .map(|a| a.as_value().map(|v| func.dfg.resolve_aliases(v)))
-                .collect()
-            else {
-                return false;
-            };
-            (None, args)
-        }
-        InstructionData::Brif {
-            opcode: Opcode::Brif,
-            blocks: [b0, b1],
-            ..
-        } => {
-            let m0 = b0.block(&func.dfg.value_lists) == header;
-            let m1 = b1.block(&func.dfg.value_lists) == header;
-            if m0 == m1 {
-                return false;
-            }
-            let (arm_idx, dest) = if m0 { (0usize, b0) } else { (1usize, b1) };
-            let Some(args): Option<Vec<Value>> = dest
-                .args(&func.dfg.value_lists)
-                .map(|a| a.as_value().map(|v| func.dfg.resolve_aliases(v)))
-                .collect()
-            else {
-                return false;
-            };
-            (Some(arm_idx), args)
-        }
-        _ => return false,
-    };
-    let header_params: Vec<Value> = func.dfg.block_params(header).to_vec();
-    if entry_args.len() != header_params.len() {
+    let Counter {
+        header,
+        value: iv,
+        bound,
+        inclusive,
+        ..
+    } = counter;
+    if !flow.is_outside(func, lp, bound) {
         return false;
     }
-
-    let Some((cond_blk, header_cond, ht_blk, hf_blk, body_on_true)) =
-        find_loop_exit_brif(func, loops, domtree, lp, header)
-    else {
-        return false;
-    };
-    let body_blk = if body_on_true { ht_blk } else { hf_blk };
-    if body_blk == header || !domtree.dominates(cond_blk, body_blk, &func.layout) {
-        return false;
-    }
-
-    let mut copies = loop_copies(func, cfg, domtree, blocks);
-    for (&k, &v) in trivial_copies {
-        copies.entry(k).or_insert(v);
-    }
-    let copies: HashMap<Value, Value> = copies
-        .keys()
-        .map(|&k| (k, resolve_copy(func, &copies, k)))
-        .collect();
-
-    let Some((cc, lhs, rhs)) = decode_bool_cmp(func, &copies, header_cond, body_on_true) else {
-        return false;
-    };
-    let (iv_cand, bound_cand, inclusive) = match cc {
-        IntCC::SignedLessThan => (lhs, rhs, false),
-        IntCC::SignedLessThanOrEqual => (lhs, rhs, true),
-        IntCC::SignedGreaterThan => (rhs, lhs, false),
-        IntCC::SignedGreaterThanOrEqual => (rhs, lhs, true),
-        _ => return false,
-    };
-    let ValueDef::Param(iv_blk, iv_idx) = func.dfg.value_def(iv_cand) else {
-        return false;
-    };
-    if iv_blk != header || func.dfg.value_type(iv_cand) != types::I64 {
-        return false;
-    }
-    let iv = iv_cand;
-    let bound = resolve_copy(func, &copies, bound_cand);
-    if func.dfg.value_type(bound) != types::I64
-        || value_def_block(func, bound).is_none_or(|b| loops.is_in_loop(b, lp))
-    {
-        return false;
-    }
-    let start = entry_args[iv_idx];
-    if func.dfg.value_type(start) != types::I64
-        || value_def_block(func, start).is_none_or(|b| loops.is_in_loop(b, lp))
-    {
-        return false;
-    }
-
-    // Verify every back-edge to `header` inside `lp` is dominated by `body_blk`
-    // and steps `iv` by exactly +1.
-    let mut saw_back_edge = false;
-    for pred in cfg.pred_iter(header) {
-        if !loops.is_in_loop(pred.block, lp) {
-            continue;
-        }
-        if !domtree.dominates(body_blk, pred.block, &func.layout) {
-            return false;
-        }
-        saw_back_edge = true;
-        for dest in func.dfg.insts[pred.inst]
-            .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
-        {
-            if dest.block(&func.dfg.value_lists) != header {
-                continue;
-            }
-            let Some(arg) = dest
-                .args(&func.dfg.value_lists)
-                .nth(iv_idx)
-                .and_then(|a| a.as_value())
-            else {
-                return false;
-            };
-            if match_affine_iv(func, &copies, arg, iv) != Some(1) {
-                return false;
-            }
-        }
-    }
-    if !saw_back_edge {
-        return false;
-    }
+    let start = entry.args[counter.index];
+    let Flow { cfg, loops, .. } = flow;
 
     let accums = collect_monotonic_accums(
         func,
@@ -762,16 +642,16 @@ fn try_version_overflow_loop(
         loops,
         lp,
         header,
-        &entry_args,
-        iv_idx,
+        &entry.args,
+        counter.index,
         &copies,
     );
 
-    // Scan blocks dominated by `body_blk` for eliminable overflow `trapnz` insts.
+    // Scan blocks dominated by the body for eliminable overflow `trapnz` insts.
     let mut elim_traps: HashSet<Inst> = HashSet::new();
     let mut guards: Vec<OverflowGuard> = Vec::new();
     for &b in blocks {
-        if !domtree.dominates(body_blk, b, &func.layout) {
+        if !flow.dominates(func, counter.body, b) {
             continue;
         }
         for inst in func.layout.block_insts(b) {
@@ -797,319 +677,20 @@ fn try_version_overflow_loop(
         return false;
     }
 
-    // Verify all instructions in `blocks` can be cloned cleanly and check for
-    // values defined inside `lp` that escape outside `lp`.
-    let in_loop: HashSet<Block> = blocks.iter().copied().collect();
-    let mut all_loop_defs: HashSet<Value> = HashSet::new();
-    for &b in blocks {
-        for &p in func.dfg.block_params(b) {
-            all_loop_defs.insert(p);
-        }
-        let last = func.layout.last_inst(b);
-        for inst in func.layout.block_insts(b) {
-            if !can_clone_inst(func, inst, Some(inst) == last) {
-                return false;
-            }
-            for &r in func.dfg.inst_results(inst) {
-                all_loop_defs.insert(r);
-            }
-            for dest in func.dfg.insts[inst]
-                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
-            {
-                for arg in dest.args(&func.dfg.value_lists) {
-                    if arg.as_value().is_none() {
-                        return false;
-                    }
-                }
-            }
-        }
-    }
-
-    let mut escaped_defs: Vec<Value> = Vec::new();
-    let mut escaped_seen: HashSet<Value> = HashSet::new();
-    let mut outside_use_blocks: Vec<Block> = Vec::new();
-    let mut outside_block_seen: HashSet<Block> = HashSet::new();
-    for b in func.layout.blocks() {
-        if in_loop.contains(&b) {
-            continue;
-        }
-        for inst in func.layout.block_insts(b) {
-            for raw in func.dfg.inst_values(inst) {
-                let v = func.dfg.resolve_aliases(raw);
-                if all_loop_defs.contains(&v) {
-                    if escaped_seen.insert(v) {
-                        escaped_defs.push(v);
-                    }
-                    if outside_block_seen.insert(b) {
-                        outside_use_blocks.push(b);
-                    }
-                }
-            }
-        }
-    }
-
-    let mut single_exit: Option<Block> = None;
-    if !escaped_defs.is_empty() {
-        let mut exit_targets: HashSet<Block> = HashSet::new();
-        for &b in blocks {
-            for inst in func.layout.block_insts(b) {
-                for dest in func.dfg.insts[inst]
-                    .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
-                {
-                    let t = dest.block(&func.dfg.value_lists);
-                    if !in_loop.contains(&t) {
-                        exit_targets.insert(t);
-                    }
-                }
-            }
-        }
-        if exit_targets.len() != 1 {
-            return false;
-        }
-        let Some(&ex) = exit_targets.iter().next() else {
-            return false;
-        };
-        if !cfg.pred_iter(ex).all(|p| in_loop.contains(&p.block)) {
-            return false;
-        }
-        if !outside_use_blocks
-            .iter()
-            .all(|&ub| domtree.dominates(ex, ub, &func.layout))
-        {
-            return false;
-        }
-        for &v in &escaped_defs {
-            let Some(def_b) = value_def_block(func, v) else {
-                return false;
-            };
-            if !domtree.dominates(def_b, ex, &func.layout) {
-                return false;
-            }
-        }
-        single_exit = Some(ex);
-    }
-
-    // Commit phase!
-    func.dfg.resolve_all_aliases();
-
-    // 1. Thread any escaped loop definitions through new block params on `single_exit`.
-    if let Some(ex) = single_exit {
-        let mut pred_seen: HashSet<Inst> = HashSet::new();
-        let exit_pred_insts: Vec<Inst> = cfg
-            .pred_iter(ex)
-            .map(|p| p.inst)
-            .filter(|i| pred_seen.insert(*i))
-            .collect();
-        let mut exit_remap: HashMap<Value, Value> = HashMap::new();
-        for &v in &escaped_defs {
-            let ty = func.dfg.value_type(v);
-            let p = func.dfg.append_block_param(ex, ty);
-            exit_remap.insert(v, p);
-        }
-        let dfg = &mut func.dfg;
-        for pred_inst in exit_pred_insts {
-            for dest in dfg.insts[pred_inst]
-                .branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables)
-            {
-                if dest.block(&dfg.value_lists) == ex {
-                    for &v in &escaped_defs {
-                        dest.append_argument(BlockArg::Value(v), &mut dfg.value_lists);
-                    }
-                }
-            }
-        }
-        for ub in outside_use_blocks {
-            let insts: Vec<Inst> = func.layout.block_insts(ub).collect();
-            for inst in insts {
-                func.dfg
-                    .map_inst_values(inst, |val| exit_remap.get(&val).copied().unwrap_or(val));
-            }
-        }
-    }
-
-    // 1b. Split single-arm `brif` entry edge if needed.
-    let (guard_entry, guard_term) = if let Some(arm_idx) = entry_brif_arm {
-        let pre = func.dfg.make_block();
-        func.layout.insert_block_after(pre, entry);
-        let pre_call = BlockCall::new(pre, [], &mut func.dfg.value_lists);
-        if let InstructionData::Brif {
-            blocks: ref mut br_blocks,
-            ..
-        } = func.dfg.insts[entry_term]
-        {
-            br_blocks[arm_idx] = pre_call;
-        }
-        let args_ba: Vec<BlockArg> = entry_args.iter().map(|&v| BlockArg::Value(v)).collect();
-        let loc = func.srclocs[entry_term].expand(func.params.base_srcloc());
-        let pre_term = {
-            let mut cur = FuncCursor::new(func).at_bottom(pre);
-            cur.set_srcloc(loc);
-            cur.ins().jump(header, &args_ba)
-        };
-        (pre, pre_term)
-    } else {
-        (entry, entry_term)
+    let Some(escapes) = Escapes::find(func, flow, blocks, blocks) else {
+        return false;
     };
 
-    // 2. Clone loop blocks and params for the trap-free fast copy.
-    let mut block_map: HashMap<Block, Block> = HashMap::with_capacity(blocks.len());
-    let mut val_map: HashMap<Value, Value> = HashMap::new();
-    let mut prev_blk = guard_entry;
-    for &orig_b in blocks {
-        let new_b = func.dfg.make_block();
-        func.layout.insert_block_after(new_b, prev_blk);
-        if func.layout.is_cold(orig_b) {
-            func.layout.set_cold(new_b);
-        }
-        prev_blk = new_b;
-        block_map.insert(orig_b, new_b);
-        let orig_params: Vec<(Value, Type)> = func
-            .dfg
-            .block_params(orig_b)
-            .iter()
-            .map(|&p| (p, func.dfg.value_type(p)))
-            .collect();
-        for (op, ty) in orig_params {
-            let np = func.dfg.append_block_param(new_b, ty);
-            val_map.insert(op, np);
-        }
-    }
-
-    // 3. Clone instructions, dropping every proven-dead `trapnz` in `elim_traps`.
-    let mut cloned_insts: Vec<Inst> = Vec::new();
-    let mut block_terms: Vec<(Block, Block, Inst)> = Vec::with_capacity(blocks.len());
-    for &orig_b in blocks {
-        let new_b = block_map[&orig_b];
-        let insts: Vec<Inst> = func.layout.block_insts(orig_b).collect();
-        let Some((&term, body)) = insts.split_last() else {
-            continue;
-        };
-        for &orig_inst in body {
-            if elim_traps.contains(&orig_inst) {
-                continue;
-            }
-            let loc = func.srclocs[orig_inst];
-            let expanded_loc = loc.expand(func.params.base_srcloc());
-            let new_inst = match func.dfg.insts[orig_inst] {
-                InstructionData::Call {
-                    opcode: Opcode::Call,
-                    func_ref,
-                    ..
-                } => {
-                    let args: Vec<Value> = func
-                        .dfg
-                        .inst_args(orig_inst)
-                        .iter()
-                        .map(|&v| func.dfg.resolve_aliases(v))
-                        .collect();
-                    let mut cur = FuncCursor::new(func).at_bottom(new_b);
-                    cur.set_srcloc(expanded_loc);
-                    cur.ins().call(func_ref, &args)
-                }
-                _ => {
-                    let data = func.dfg.insts[orig_inst].clone();
-                    let ctrl_ty = func.dfg.ctrl_typevar(orig_inst);
-                    let ni = func.dfg.make_inst(data);
-                    func.dfg.make_inst_results(ni, ctrl_ty);
-                    func.srclocs[ni] = loc;
-                    func.layout.append_inst(ni, new_b);
-                    ni
-                }
-            };
-            let orig_res: Vec<Value> = func.dfg.inst_results(orig_inst).to_vec();
-            let new_res: Vec<Value> = func.dfg.inst_results(new_inst).to_vec();
-            for (or, nr) in orig_res.into_iter().zip(new_res.into_iter()) {
-                val_map.insert(or, nr);
-            }
-            cloned_insts.push(new_inst);
-        }
-        block_terms.push((orig_b, new_b, term));
-    }
-
-    func.dfg.resolve_all_aliases();
-    for ni in cloned_insts {
-        func.dfg
-            .map_inst_values(ni, |v| val_map.get(&v).copied().unwrap_or(v));
-    }
-
-    let map_val = |func: &Function, val_map: &HashMap<Value, Value>, v: Value| -> Value {
-        let rv = func.dfg.resolve_aliases(v);
-        val_map.get(&rv).copied().unwrap_or(rv)
+    // The copy has none of the traps. It is entered when all overflow safety
+    // conditions hold, and the loop as it was otherwise.
+    escapes.pass_on(func, cfg);
+    let (guard_entry, guard_term) = entry.split(func, header);
+    let dropped = Dropped {
+        insts: elim_traps,
+        ..Dropped::default()
     };
-    let map_dest = |func: &Function,
-                    block_map: &HashMap<Block, Block>,
-                    val_map: &HashMap<Value, Value>,
-                    dest: BlockCall|
-     -> (Block, Vec<BlockArg>) {
-        let orig_t = dest.block(&func.dfg.value_lists);
-        let mapped_t = block_map.get(&orig_t).copied().unwrap_or(orig_t);
-        let mapped_args: Vec<BlockArg> = dest
-            .args(&func.dfg.value_lists)
-            .map(|a| {
-                a.as_value()
-                    .map(|v| BlockArg::Value(map_val(func, val_map, v)))
-                    .unwrap_or(a)
-            })
-            .collect();
-        (mapped_t, mapped_args)
-    };
-
-    for (_, new_b, term) in block_terms {
-        let loc = func.srclocs[term];
-        let expanded_loc = loc.expand(func.params.base_srcloc());
-        match func.dfg.insts[term] {
-            InstructionData::Jump {
-                opcode: Opcode::Jump,
-                destination,
-            } => {
-                let (t_blk, t_args) = map_dest(func, &block_map, &val_map, destination);
-                let mut cur = FuncCursor::new(func).at_bottom(new_b);
-                cur.set_srcloc(expanded_loc);
-                cur.ins().jump(t_blk, &t_args);
-            }
-            InstructionData::Brif {
-                opcode: Opcode::Brif,
-                arg,
-                blocks: [dt, df],
-            } => {
-                let mapped_arg = map_val(func, &val_map, arg);
-                let (tb, ta) = map_dest(func, &block_map, &val_map, dt);
-                let (fb, fa) = map_dest(func, &block_map, &val_map, df);
-                let mut cur = FuncCursor::new(func).at_bottom(new_b);
-                cur.set_srcloc(expanded_loc);
-                cur.ins().brif(mapped_arg, tb, &ta, fb, &fa);
-            }
-            InstructionData::MultiAry {
-                opcode: Opcode::Return,
-                ..
-            } => {
-                let mapped_args: Vec<Value> = func
-                    .dfg
-                    .inst_args(term)
-                    .iter()
-                    .map(|&v| map_val(func, &val_map, v))
-                    .collect();
-                let mut cur = FuncCursor::new(func).at_bottom(new_b);
-                cur.set_srcloc(expanded_loc);
-                cur.ins().return_(&mapped_args);
-            }
-            _ => {
-                let data = func.dfg.insts[term].clone();
-                let ctrl_ty = func.dfg.ctrl_typevar(term);
-                let ni = func.dfg.make_inst(data);
-                func.dfg.make_inst_results(ni, ctrl_ty);
-                func.dfg
-                    .map_inst_values(ni, |v| val_map.get(&v).copied().unwrap_or(v));
-                func.srclocs[ni] = loc;
-                func.layout.append_inst(ni, new_b);
-            }
-        }
-    }
-
-    // 4. Emit preheader guard before `guard_term` and branch to `fast_header`
-    //    when all overflow safety conditions hold, else fall back to `header`.
-    let fast_header = block_map[&header];
-    let entry_args_ba: Vec<BlockArg> = entry_args.iter().map(|&v| BlockArg::Value(v)).collect();
+    let fast_header = copy_blocks(func, blocks, header, guard_entry, &dropped);
+    let entry_args = entry.block_args();
     let entry_loc = func.srclocs[guard_term].expand(func.params.base_srcloc());
 
     let needs_count = guards
@@ -1224,7 +805,7 @@ fn try_version_overflow_loop(
         }
 
         cur.ins()
-            .brif(all_ok, fast_header, &entry_args_ba, header, &entry_args_ba);
+            .brif(all_ok, fast_header, &entry_args, header, &entry_args);
     }
     func.layout.remove_inst(guard_term);
     for &orig_b in blocks {
@@ -1262,10 +843,8 @@ pub(crate) fn hoist_counted_loop_overflow_checks(
                 has_child.insert(parent);
             }
         }
-        let mut candidates: Vec<Loop> = loops
-            .loops()
-            .filter(|lp| !has_child.contains(lp))
-            .collect();
+        let mut candidates: Vec<Loop> =
+            loops.loops().filter(|lp| !has_child.contains(lp)).collect();
         candidates.sort_by_key(|&lp| loops.loop_header(lp));
 
         let mut did_one = false;
@@ -1286,16 +865,12 @@ pub(crate) fn hoist_counted_loop_overflow_checks(
             if blocks.len() > MAX_LOOP_BLOCKS || inst_count > MAX_LOOP_INSTS {
                 continue;
             }
-            if try_version_overflow_loop(
-                func,
-                &cfg,
-                &domtree,
-                &loops,
-                lp,
-                &blocks,
-                &trivial_copies,
-                overflow_code,
-            ) {
+            let flow = Flow {
+                cfg: &cfg,
+                domtree: &domtree,
+                loops: &loops,
+            };
+            if try_version_overflow_loop(func, flow, lp, &blocks, &trivial_copies, overflow_code) {
                 versioned += 1;
                 did_one = true;
                 break;
@@ -1312,6 +887,7 @@ pub(crate) fn hoist_counted_loop_overflow_checks(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cranelift::codegen::ir::BlockArg;
     use cranelift::codegen::settings;
     use cranelift::codegen::verify_function;
     use cranelift::prelude::*;
@@ -1351,8 +927,7 @@ mod tests {
         let i = b.block_params(header)[0];
         let sum = b.block_params(header)[1];
         let cond = b.ins().icmp(IntCC::SignedLessThan, i, n);
-        b.ins()
-            .brif(cond, body, &[], exit, &[BlockArg::Value(sum)]);
+        b.ins().brif(cond, body, &[], exit, &[BlockArg::Value(sum)]);
 
         b.switch_to_block(body);
         let mul_ov = b.ins().icmp_imm(IntCC::SignedGreaterThan, i, i64::MAX / 3);
@@ -1377,7 +952,10 @@ mod tests {
         verify(&func);
 
         let clif = format!("{}", func.display());
-        assert!(clif.contains("umulhi"), "expected exact umulhi guard:\n{clif}");
+        assert!(
+            clif.contains("umulhi"),
+            "expected exact umulhi guard:\n{clif}"
+        );
         // There should be a cloned loop body with zero `trapnz` instructions.
         let trap_free_mul_body = func.layout.blocks().any(|blk| {
             let has_mul = func
@@ -1492,8 +1070,7 @@ mod tests {
         let i = b.block_params(header)[0];
         let sum = b.block_params(header)[1];
         let cond = b.ins().icmp(IntCC::SignedLessThan, i, n);
-        b.ins()
-            .brif(cond, body, &[], exit, &[BlockArg::Value(sum)]);
+        b.ins().brif(cond, body, &[], exit, &[BlockArg::Value(sum)]);
 
         b.switch_to_block(body);
         // Different trap code must never be hoisted.

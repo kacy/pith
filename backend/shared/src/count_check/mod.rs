@@ -72,7 +72,7 @@ pub(crate) const RELEASES: &[&str] = &[
 
 /// Scalar / uncounted IR kinds (including fixed-width integers and task handles).
 pub(super) const SCALAR_KINDS: &[&str] = &[
-    "int", "bool", "float", "void", "uint", "byte", "char", "i32", "u8", "task", "UInt", "Int8",
+    "int", "bool", "float", "void", "Void", "uint", "byte", "char", "i32", "u8", "task", "UInt", "Int8",
     "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64",
 ];
 

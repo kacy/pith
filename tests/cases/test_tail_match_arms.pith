@@ -1,0 +1,107 @@
+# a match that ends a body runs one arm. an arm that is a block used to go on
+# into the arms after it wherever the body returned nothing: a method, a generic
+# function, one declared `-> Void`, and a test
+
+enum Shape:
+    Dot
+    Line(Int)
+    Named(String)
+
+struct Log:
+    lines: List[String]
+
+fn fresh(text: String) -> String:
+    return text + "!"
+
+impl Log:
+    fn add(text: String):
+        self.lines.push(text)
+
+    fn word(word: String):
+        match word:
+            "a" | "b" =>
+                self.add("arm {word}")
+            "c" =>
+                length := word.len()
+                self.add("block {length}")
+            "d" => self.add("inline")
+            _ => self.add("rest {word}")
+
+    fn number(n: Int):
+        match n:
+            x if x < 0 =>
+                self.add("negative")
+            x if x < 10 =>
+                self.add("small {x}")
+            _ =>
+                self.add("large")
+
+    fn shape(shape: Shape):
+        match shape:
+            Shape.Line(length) if length > 5 =>
+                self.add("long")
+            Shape.Line(length) =>
+                self.add("line {length}")
+            Shape.Named(name) =>
+                self.add("named {name}")
+            _ => self.add("other")
+
+    # the subject is a new string that an arm only reads
+    fn owned(text: String):
+        match fresh(text):
+            word if word.len() > 3 =>
+                self.add("long {word}")
+            word =>
+                self.add("short {word}")
+
+    # an arm may still leave early
+    fn leaves(n: Int):
+        match n:
+            1 =>
+                self.add("one")
+                return
+            2 =>
+                if self.lines.len() > 100:
+                    return
+                self.add("two")
+            _ => self.add("many")
+
+    fn optional(name: String?):
+        match name:
+            none =>
+                self.add("nobody")
+            found =>
+                self.add("found {found}")
+
+fn generic[T](item: T, word: String, log: Log):
+    match word:
+        "a" =>
+            log.add("generic arm")
+        _ => log.add("generic rest")
+
+fn declared(word: String, log: Log) -> Void:
+    match word:
+        "a" =>
+            log.add("declared arm")
+        _ => log.add("declared rest")
+
+fn main():
+    log := Log([])
+    for word in ["a", "b", "c", "d", "e"]:
+        log.word(word)
+    for n in [-1, 5, 50]:
+        log.number(n)
+    for shape in [Shape.Dot, Shape.Line(9), Shape.Line(2), Shape.Named("x")]:
+        log.shape(shape)
+    log.owned("abc")
+    log.owned("a")
+    for n in 1..4:
+        log.leaves(n)
+    log.optional(none)
+    log.optional("x")
+    generic(1, "a", log)
+    generic(1, "b", log)
+    declared("a", log)
+    declared("b", log)
+    for line in log.lines:
+        print(line)

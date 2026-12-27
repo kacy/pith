@@ -14,10 +14,7 @@ use pith_backend_shared::ir::{
     decode_string_literal, ir_functions, is_count_mark, parse_i64_operand, IrFunction,
 };
 use pith_backend_shared::ir_symbols::{is_thunk, CC_REGISTER_TRACERS, INIT_GLOBALS, INIT_GLOBALS_PREFIX};
-use pith_backend_shared::loop_calls::{
-    LOOP_ALLOC_BYTES_CALLS, LOOP_ALLOC_CSTRING_CALLS, LOOP_ALLOC_LIST_CALLS, LOOP_KEEP_CALLS,
-    LOOP_RETAIN_BYTES_CALLS, LOOP_RETAIN_CSTRING_CALLS, LOOP_RETAIN_LIST_CALLS,
-};
+use pith_backend_shared::loop_calls::KEEPING_CALLS;
 use pith_backend_shared::options::{CompileOptions, TargetCpu};
 use pith_backend_shared::runtime_table::{
     runtime_decl, runtime_function_keys, AbiType, RuntimeDecl,
@@ -29,7 +26,9 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 
+mod handoff;
 mod traces;
+pub use handoff::{handoff, Handoff};
 pub use traces::Sources;
 
 const PRELUDE: &str = include_str!("prelude.ll");
@@ -141,51 +140,70 @@ fn runtime_ret(decl: &RuntimeDecl) -> &'static str {
     }
 }
 
+/// The numbers of the runtime's layout that generated code is built on, by the
+/// name `prelude.ll` and the Pith version of this backend know them under.
+const LAYOUT: &[(&str, i64)] = &[
+    ("ERR_DIV_ZERO", ERR_DIV_ZERO),
+    ("ERR_DIV_OVERFLOW", ERR_DIV_OVERFLOW),
+    ("LIST_HANDLE_ALIGN", LIST_HANDLE_ALIGN),
+    ("LIST_MAGIC", LIST_MAGIC as i64),
+    ("LIST_LEN", LIST_IMPL_VALUES8_LEN_OFFSET as i64),
+    ("LIST_PTR", LIST_IMPL_VALUES8_PTR_OFFSET as i64),
+    ("LIST_ELEM_SIZE", LIST_IMPL_ELEM_SIZE_OFFSET as i64),
+    ("LIST_TAG", LIST_IMPL_TYPE_TAG_OFFSET as i64),
+    ("LIST_TAG_PRIMITIVE", LIST_TYPE_TAG_PRIMITIVE as i64),
+    ("BYTES_HANDLE_ALIGN", BYTES_HANDLE_ALIGN),
+    ("BYTES_MAGIC_OFFSET", BYTES_MAGIC_OFFSET as i64),
+    ("BYTES_MAGIC", BYTES_MAGIC as i64),
+    ("BYTES_LEN", BYTES_DATA_LEN_OFFSET as i64),
+    ("BYTES_PTR", BYTES_DATA_PTR_OFFSET as i64),
+    ("BUF_HANDLE_ALIGN", BYTE_BUFFER_HANDLE_ALIGN),
+    ("BUF_MAGIC_OFFSET", BYTE_BUFFER_MAGIC_OFFSET as i64),
+    ("BUF_MAGIC", BYTE_BUFFER_MAGIC as i64),
+    ("BUF_LEN", BYTE_BUFFER_DATA_LEN_OFFSET as i64),
+    ("BUF_CAP", BYTE_BUFFER_DATA_CAP_OFFSET as i64),
+    ("BUF_PTR", BYTE_BUFFER_DATA_PTR_OFFSET as i64),
+    ("CSTRING_STATIC_MAGIC", CSTRING_STATIC_MAGIC as i64),
+    ("CSTRING_MAGIC", CSTRING_MAGIC as i64),
+    ("STRING_HOOKS", SWITCH_CSTRING_HOOKS as i64),
+    ("LOCAL_COUNTS", SWITCH_LOCAL_COUNTS as i64),
+    ("RETAIN_MASK", SWITCH_STRUCT_RETAIN_FAST_MASK as i64),
+    ("RELEASE_MASK", SWITCH_STRUCT_RELEASE_FAST_MASK as i64),
+    ("STRUCT_MAGIC_FROM_DATA", STRUCT_MAGIC_FROM_DATA as i64),
+    ("STRUCT_FLAGS_FROM_DATA", STRUCT_FLAGS_FROM_DATA as i64),
+    ("STRUCT_STRONG_FROM_DATA", STRUCT_STRONG_FROM_DATA as i64),
+    ("STRUCT_DTOR_FROM_DATA", STRUCT_DTOR_FROM_DATA as i64),
+    ("STRUCT_MAGIC", STRUCT_MAGIC as i64),
+    ("STRUCT_BAD_FLAGS", (STRUCT_DEAD_MASK | STRUCT_SHARED_MASK) as i64),
+    ("STRUCT_SHARED_MASK", STRUCT_SHARED_MASK as i64),
+    ("STRUCT_DEAD_MASK", STRUCT_DEAD_MASK as i64),
+    ("CLOSURE_HANDLE_ALIGN", CLOSURE_HANDLE_ALIGN),
+    ("CLOSURE_MAGIC_OFFSET", CLOSURE_MAGIC_OFFSET as i64),
+    ("CLOSURE_MAGIC", CLOSURE_MAGIC as i64),
+    ("CLOSURE_FUNC_PTR_OFFSET", CLOSURE_FUNC_PTR_OFFSET as i64),
+    ("CLOSURE_ENV_OFFSET", CLOSURE_ENV_OFFSET as i64),
+    ("CLOSURE_ENV_SLOTS", PITH_CLOSURE_ENV_SLOTS as i64),
+    ("CSTRING_ALIGN", CSTRING_ALIGN as i64),
+    ("CSTRING_HEADER_SIZE", CSTRING_HEADER_SIZE as i64),
+    ("CONCAT_MANY_MAX", CONCAT_MANY_MAX as i64),
+    ("APPEND_MANY_MAX", APPEND_MANY_MAX as i64),
+    ("JOIN_INT_SHIFT", JOIN_INT_SHIFT as i64),
+    ("CLOSURE_SIZE", CLOSURE_SIZE as i64),
+    ("CLOSURE_REF_COUNT_OFFSET", CLOSURE_REF_COUNT_OFFSET as i64),
+    ("CLOSURE_ENV_TAGS_OFFSET", CLOSURE_ENV_TAGS_OFFSET as i64),
+    ("CLOSURE_CYCLE_FLAGS_OFFSET", CLOSURE_CYCLE_FLAGS_OFFSET as i64),
+    ("CLOSURE_OVERFLOW_OFFSET", CLOSURE_OVERFLOW_OFFSET as i64),
+    ("STRUCT_HEADER", STRUCT_HEADER as i64),
+    ("STRUCT_STRONG_OFFSET", STRUCT_STRONG_OFFSET as i64),
+    ("STRUCT_WEAK_OFFSET", STRUCT_WEAK_OFFSET as i64),
+    ("STRUCT_DEAD_OFFSET", STRUCT_DEAD_OFFSET as i64),
+    ("STRUCT_SIZE_OFFSET", STRUCT_SIZE_OFFSET as i64),
+    ("STRUCT_DTOR_OFFSET", STRUCT_DTOR_OFFSET as i64),
+];
+
 fn prelude() -> String {
     let mut text = PRELUDE.replace("{TRAP}", TRAP);
-    let values: &[(&str, i64)] = &[
-        ("ERR_DIV_ZERO", ERR_DIV_ZERO),
-        ("ERR_DIV_OVERFLOW", ERR_DIV_OVERFLOW),
-        ("LIST_HANDLE_ALIGN", LIST_HANDLE_ALIGN),
-        ("LIST_MAGIC", LIST_MAGIC as i64),
-        ("LIST_LEN", LIST_IMPL_VALUES8_LEN_OFFSET as i64),
-        ("LIST_PTR", LIST_IMPL_VALUES8_PTR_OFFSET as i64),
-        ("LIST_ELEM_SIZE", LIST_IMPL_ELEM_SIZE_OFFSET as i64),
-        ("LIST_TAG", LIST_IMPL_TYPE_TAG_OFFSET as i64),
-        ("LIST_TAG_PRIMITIVE", LIST_TYPE_TAG_PRIMITIVE as i64),
-        ("BYTES_HANDLE_ALIGN", BYTES_HANDLE_ALIGN),
-        ("BYTES_MAGIC_OFFSET", BYTES_MAGIC_OFFSET as i64),
-        ("BYTES_MAGIC", BYTES_MAGIC as i64),
-        ("BYTES_LEN", BYTES_DATA_LEN_OFFSET as i64),
-        ("BYTES_PTR", BYTES_DATA_PTR_OFFSET as i64),
-        ("BUF_HANDLE_ALIGN", BYTE_BUFFER_HANDLE_ALIGN),
-        ("BUF_MAGIC_OFFSET", BYTE_BUFFER_MAGIC_OFFSET as i64),
-        ("BUF_MAGIC", BYTE_BUFFER_MAGIC as i64),
-        ("BUF_LEN", BYTE_BUFFER_DATA_LEN_OFFSET as i64),
-        ("BUF_CAP", BYTE_BUFFER_DATA_CAP_OFFSET as i64),
-        ("BUF_PTR", BYTE_BUFFER_DATA_PTR_OFFSET as i64),
-        ("CSTRING_STATIC_MAGIC", CSTRING_STATIC_MAGIC as i64),
-        ("CSTRING_MAGIC", CSTRING_MAGIC as i64),
-        ("STRING_HOOKS", SWITCH_CSTRING_HOOKS as i64),
-        ("LOCAL_COUNTS", SWITCH_LOCAL_COUNTS as i64),
-        ("RETAIN_MASK", SWITCH_STRUCT_RETAIN_FAST_MASK as i64),
-        ("RELEASE_MASK", SWITCH_STRUCT_RELEASE_FAST_MASK as i64),
-        ("STRUCT_MAGIC_FROM_DATA", STRUCT_MAGIC_FROM_DATA as i64),
-        ("STRUCT_FLAGS_FROM_DATA", STRUCT_FLAGS_FROM_DATA as i64),
-        ("STRUCT_STRONG_FROM_DATA", STRUCT_STRONG_FROM_DATA as i64),
-        ("STRUCT_DTOR_FROM_DATA", STRUCT_DTOR_FROM_DATA as i64),
-        ("STRUCT_MAGIC", STRUCT_MAGIC as i64),
-        ("STRUCT_BAD_FLAGS", (STRUCT_DEAD_MASK | STRUCT_SHARED_MASK) as i64),
-        ("STRUCT_SHARED_MASK", STRUCT_SHARED_MASK as i64),
-        ("STRUCT_DEAD_MASK", STRUCT_DEAD_MASK as i64),
-        ("CLOSURE_HANDLE_ALIGN", CLOSURE_HANDLE_ALIGN),
-        ("CLOSURE_MAGIC_OFFSET", CLOSURE_MAGIC_OFFSET as i64),
-        ("CLOSURE_MAGIC", CLOSURE_MAGIC as i64),
-        ("CLOSURE_FUNC_PTR_OFFSET", CLOSURE_FUNC_PTR_OFFSET as i64),
-        ("CLOSURE_ENV_OFFSET", CLOSURE_ENV_OFFSET as i64),
-        ("CLOSURE_ENV_SLOTS", PITH_CLOSURE_ENV_SLOTS as i64),
-    ];
-    for (name, value) in values {
+    for (name, value) in LAYOUT {
         text = text.replace(&format!("{{{name}}}"), &value.to_string());
     }
     for name in LIST_STORES {
@@ -211,11 +229,18 @@ pub fn emit(ir_text: &str, shards: usize) -> Result<LlvmModule, CompileError> {
     emit_with(ir_text, shards, CompileOptions::from_env()?)
 }
 
-fn emit_with(ir_text: &str, shards: usize, options: CompileOptions) -> Result<LlvmModule, CompileError> {
+/// Whether the build wants the address sanitizer's checks. An error for a kind
+/// of build only the other backend can make.
+fn emits_for(options: &CompileOptions) -> Result<bool, CompileError> {
     let address = matches!(options.sanitize_hooks, Some((load, _)) if load.starts_with("__asan"));
     if options.sanitize_hooks.is_some() && !address || options.count_check.is_enabled() {
         return err("PITH_SANITIZE=thread and PITH_CHECK_COUNTS need the cranelift backend".into());
     }
+    Ok(address)
+}
+
+fn emit_with(ir_text: &str, shards: usize, options: CompileOptions) -> Result<LlvmModule, CompileError> {
+    let address = emits_for(&options)?;
     let lines: Vec<&str> = ir_text.lines().filter(|l| !is_count_mark(l)).collect();
     let functions = ir_functions(&lines);
     let live = live_functions(&functions);
@@ -226,19 +251,7 @@ fn emit_with(ir_text: &str, shards: usize, options: CompileOptions) -> Result<Ll
         structs: HashSet::new(),
         strings: HashMap::new(),
         str_globals: Vec::new(),
-        keeps: [
-            LOOP_KEEP_CALLS,
-            LOOP_ALLOC_LIST_CALLS,
-            LOOP_ALLOC_BYTES_CALLS,
-            LOOP_ALLOC_CSTRING_CALLS,
-            LOOP_RETAIN_LIST_CALLS,
-            LOOP_RETAIN_BYTES_CALLS,
-            LOOP_RETAIN_CSTRING_CALLS,
-        ]
-        .into_iter()
-        .flatten()
-        .copied()
-        .collect(),
+        keeps: KEEPING_CALLS.iter().copied().flatten().copied().collect(),
         preempt: options.green_preempt,
         quarantine: options.quarantine,
         wide: wide_vectors(),
@@ -256,46 +269,8 @@ fn emit_with(ir_text: &str, shards: usize, options: CompileOptions) -> Result<Ll
         }
     }
 
-    let mut literals: Vec<(String, String)> = Vec::new();
-    let mut files: HashMap<&str, String> = HashMap::new();
-    let mut described: HashMap<&str, (&str, u32, String)> = HashMap::new();
-    let mut in_func = false;
-    for line in &lines {
-        let mut parts = line.split_whitespace();
-        let Some(op) = parts.next() else { continue };
-        if in_func {
-            in_func = op != "endfunc";
-            continue;
-        }
-        let rest: Vec<&str> = parts.collect();
-        match op {
-            "func" => in_func = true,
-            "string" => literals.push((rest[0].to_string(), decode_string_literal(line))),
-            "file" if rest.len() > 1 => drop(files.insert(rest[0], decode_string_literal(line))),
-            "func_meta" if rest.len() > 3 => {
-                let about = (rest[1], rest[2].parse().unwrap_or(0), decode_string_literal(line));
-                described.entry(rest[0]).or_insert(about);
-            }
-            "struct" => {
-                ctx.structs.insert(rest[0].to_string());
-            }
-            "struct_alias" if ctx.structs.contains(rest[1]) => {
-                ctx.structs.insert(rest[0].to_string());
-            }
-            "global" if live_globals.as_ref().is_none_or(|s| s.contains(rest[0])) => {
-                let init = match rest[1] {
-                    "list" | "map" | "set" | "set_int" => 0,
-                    s if s.starts_with("str:") => {
-                        ctx.str_globals.push((rest[0].to_string(), s[4..].to_string()));
-                        0
-                    }
-                    s => parse_i64_operand(s, "global initializer", line, rest[0])?,
-                };
-                ctx.globals.entry(rest[0].to_string()).or_insert(init);
-            }
-            _ => {}
-        }
-    }
+    let Declarations { literals, files, described, structs, globals, str_globals } = declarations(&lines, live_globals.as_ref())?;
+    (ctx.structs, ctx.globals, ctx.str_globals) = (structs, globals, str_globals);
     let needed: HashSet<&String> = ctx.str_globals.iter().map(|(_, s)| s).collect();
     let mut by_text: HashMap<&str, String> = HashMap::new();
     let total: usize = order.iter().map(|f| f.body.len() + 20).sum();
@@ -518,6 +493,62 @@ fn emit_with(ir_text: &str, shards: usize, options: CompileOptions) -> Result<Ll
         shard.text = text;
     }
     Ok(LlvmModule { shards: out, functions: order.len(), sources: ctx.sources.into_inner() })
+}
+
+/// What the lines outside functions declare.
+#[derive(Default)]
+struct Declarations<'a> {
+    /// id and text
+    literals: Vec<(String, String)>,
+    files: HashMap<&'a str, String>,
+    /// file id, line and name of each function, by symbol
+    described: HashMap<&'a str, (&'a str, u32, String)>,
+    structs: HashSet<String>,
+    globals: BTreeMap<String, i64>,
+    /// globals that start as a literal, and its id
+    str_globals: Vec<(String, String)>,
+}
+
+fn declarations<'a>(lines: &[&'a str], live_globals: Option<&HashSet<String>>) -> Result<Declarations<'a>, CompileError> {
+    let mut found = Declarations::default();
+    let mut in_func = false;
+    for line in lines {
+        let mut parts = line.split_whitespace();
+        let Some(op) = parts.next() else { continue };
+        if in_func {
+            in_func = op != "endfunc";
+            continue;
+        }
+        let rest: Vec<&str> = parts.collect();
+        match op {
+            "func" => in_func = true,
+            "string" => found.literals.push((rest[0].to_string(), decode_string_literal(line))),
+            "file" if rest.len() > 1 => drop(found.files.insert(rest[0], decode_string_literal(line))),
+            "func_meta" if rest.len() > 3 => {
+                let about = (rest[1], rest[2].parse().unwrap_or(0), decode_string_literal(line));
+                found.described.entry(rest[0]).or_insert(about);
+            }
+            "struct" => {
+                found.structs.insert(rest[0].to_string());
+            }
+            "struct_alias" if found.structs.contains(rest[1]) => {
+                found.structs.insert(rest[0].to_string());
+            }
+            "global" if live_globals.is_none_or(|s| s.contains(rest[0])) => {
+                let init = match rest[1] {
+                    "list" | "map" | "set" | "set_int" => 0,
+                    s if s.starts_with("str:") => {
+                        found.str_globals.push((rest[0].to_string(), s[4..].to_string()));
+                        0
+                    }
+                    s => parse_i64_operand(s, "global initializer", line, rest[0])?,
+                };
+                found.globals.entry(rest[0].to_string()).or_insert(init);
+            }
+            _ => {}
+        }
+    }
+    Ok(found)
 }
 
 /// What stack traces call each function in `order`, and the files they are in.
@@ -1498,7 +1529,9 @@ impl<'a> Func<'a> {
             self.counted = counted_loops(&toks, &jumps, self.ctx, &self.vars);
             self.touches = self.touches(&toks, &jumps, &stores);
             self.tests = self.counted.iter().map(|(header, c)| (c.test, *header)).collect();
-            for header in self.counted.keys() {
+            let mut headers: Vec<(usize, &str)> = self.counted.iter().map(|(header, c)| (c.lines.start, *header)).collect();
+            headers.sort_unstable();
+            for (_, header) in headers {
                 let _ = writeln!(self.allocas, "  %\"n.{header}\" = alloca i64, align 8");
             }
         }

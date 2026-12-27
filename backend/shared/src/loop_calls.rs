@@ -171,3 +171,15 @@ pub const LOOP_PRESERVE_LIVE_CALLS: &[&str] = &[
     "byte_buffer_with_capacity",
     "bytes_scan_json_structural",
 ];
+
+/// Every call that leaves the headers of the lists, bytes and strings a loop
+/// already holds alone.
+pub const KEEPING_CALLS: &[&[&str]] = &[
+    LOOP_KEEP_CALLS,
+    LOOP_ALLOC_LIST_CALLS,
+    LOOP_ALLOC_BYTES_CALLS,
+    LOOP_ALLOC_CSTRING_CALLS,
+    LOOP_RETAIN_LIST_CALLS,
+    LOOP_RETAIN_BYTES_CALLS,
+    LOOP_RETAIN_CSTRING_CALLS,
+];

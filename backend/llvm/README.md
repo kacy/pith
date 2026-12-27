@@ -16,10 +16,12 @@ other.
 | | Rust, in `src/` | Pith, in `pith/` |
 |---|---|---|
 | Use it with | `PITH_BACKEND=llvm` | `PITH_BACKEND=llvm` and `PITH_LLVM_DRIVER=<path>` |
-| Lowering | `lib.rs` | `lower.pith`, `loops.pith`, `sizes.pith`, `inline_calls.pith` |
+| Reading a program | `program.rs`, `runtime_info.rs` | `program.pith`, `ir_text.pith`, `runtime_info.pith` |
+| Lowering | `lower.rs` | `lower.pith`, `inline_calls.pith` |
+| Loops with one check for many passes | `loops.rs`, `sizes.rs` | `loops.pith`, `sizes.pith` |
 | Short branches that run both ways | `forks.rs` | `forks.pith` |
 | Closure passes | `backend/shared/src/closure_opt` | `closures.pith`, `copies.pith`, `flow.pith` |
-| Modules | `lib.rs` | `modules.pith`, `program.pith` |
+| Writing the modules | `modules.rs` | `modules.pith` |
 | Stack trace tables | `traces.rs` | `traces.pith` |
 | Running the LLVM tools | `tools.rs` | `tools.pith` |
 

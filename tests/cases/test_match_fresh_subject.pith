@@ -1,0 +1,178 @@
+# a match on a value nothing else holds: an arm that binds the value by name, or
+# takes a tuple apart, keeps what it lets out of the match and frees the rest
+
+struct Pack:
+    name: String
+    size: Int
+
+struct Noisy:
+    name: String
+
+impl Drop for Noisy:
+    fn drop():
+        print("drop {self.name}")
+
+enum Shape:
+    Dot(String)
+    Line(Int)
+
+fn text(n: Int) -> String:
+    return "text {n}"
+
+fn pack(n: Int) -> Pack:
+    return Pack(text(n), n)
+
+fn pair(n: Int) -> (String, List[String]):
+    return (text(n), [text(n + 1), text(n + 2)])
+
+fn shape(n: Int) -> Shape:
+    if n % 2 == 0:
+        return Shape.Dot(text(n))
+    return Shape.Line(n)
+
+fn noisy(n: Int) -> Noisy:
+    return Noisy("noisy {n}")
+
+fn returned(n: Int) -> String:
+    match text(n):
+        "text 1" => return "one"
+        word if word.len() > 6 => return word
+        word => return word + "!"
+
+fn tail(n: Int) -> Pack:
+    match pack(n):
+        found if found.size > 5 => Pack("big", 0)
+        found => found
+
+fn element(n: Int) -> String:
+    match pair(n):
+        ("text 1", rest) => return rest[1]
+        (first, rest) if rest.len() > 5 => return first
+        (first, _) => return first
+
+fn value(n: Int) -> String:
+    word := match text(n):
+        "text 1" => "one"
+        other => other
+    return word + "."
+
+fn list_value(n: Int) -> List[String]:
+    items := match pair(n):
+        ("text 1", rest) => rest
+        (first, _) => [first]
+    return items
+
+fn optional_value(n: Int) -> String?:
+    found: String? := match text(n):
+        "text 1" => none
+        other => other
+    return found
+
+fn kept(n: Int, words: List[String], packs: Map[String, Pack]):
+    match text(n):
+        "text 1" => words.push("one")
+        word => words.push(word)
+    match pack(n):
+        found =>
+            packs[found.name] = found
+
+fn captured(n: Int) -> fn() -> String:
+    match text(n):
+        "text 1" => return fn() => "one"
+        word => return fn() => word + "?"
+
+fn size_of(word: String) -> Int:
+    return word.len()
+
+fn spawned(n: Int) -> Int:
+    match text(n):
+        word =>
+            size := spawn size_of(word)
+            return await size
+
+fn failing(n: Int) -> Int!:
+    match text(n):
+        "text 1" => fail "one"
+        word if word.len() > 6 => fail word
+        word => return parse_int(word.substring(5, word.len()))!
+
+fn failure(n: Int) -> String:
+    number := failing(n) catch err:
+        return "failed: " + err
+    return "{number}"
+
+fn looped() -> List[String]:
+    mut out: List[String] := []
+    for n in 0..12:
+        match text(n):
+            "text 1" => continue
+            word if n > 9 =>
+                out.push("last " + word)
+                break
+            word =>
+                if n % 3 == 0:
+                    continue
+                out.push(word)
+    return out
+
+fn nested(n: Int) -> String:
+    match text(n):
+        outer =>
+            match pack(n + 1):
+                inner =>
+                    match pair(n + 2):
+                        (first, rest) => return "{outer} {inner.name} {first} {rest[0]}"
+
+fn boxed(n: Int) -> List[Shape]:
+    mut out: List[Shape] := []
+    match shape(n):
+        Shape.Line(size) if size > 5 => out.push(Shape.Line(0))
+        other => out.push(other)
+    return out
+
+fn name_of(item: Shape) -> String:
+    match item:
+        Shape.Dot(name) => return name
+        Shape.Line(size) => return "line {size}"
+
+fn joined[T](items: List[T], more: List[T]) -> List[T]:
+    mut out := items.copy()
+    out.extend(more)
+    return out
+
+fn generic[T](items: List[T], more: List[T]) -> List[T]:
+    match joined(items, more):
+        both => return both
+
+fn rebound(n: Int) -> String:
+    mut last := ""
+    for k in 0..3:
+        last = match text(n + k):
+            "text 1" => last
+            word => word
+    return last
+
+# the value is freed when the match is done with it, not later
+fn drops():
+    match noisy(1):
+        item => print("arm {item.name}")
+    print("after the match")
+    held := match noisy(2):
+        item => item
+    print("holding {held.name}")
+
+fn main():
+    for n in [1, 5, 12]:
+        print(returned(n))
+        print("{tail(n).name} {element(n)} {value(n)} {list_value(n)}")
+        print("{optional_value(n).unwrap_or("nothing")} {captured(n)()} {spawned(n)}")
+        print("{failure(n)}")
+        print("{nested(n)} {name_of(boxed(n)[0])} {rebound(n - 1)}")
+    mut words: List[String] := []
+    mut packs: Map[String, Pack] := {}
+    for n in 1..4:
+        kept(n, words, packs)
+    print("{words} {packs["text 2"].size}")
+    print("{looped()}")
+    print("{generic(["a"], ["b", "c"])} {generic([1], [2])}")
+    drops()

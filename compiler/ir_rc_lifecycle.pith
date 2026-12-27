@@ -14,7 +14,7 @@ from ir_state import ir_active_fn_bindings, ir_borrowed_pat_binds, ir_boxed_enum
 from ir_types import ir_checked_type, ir_is_declared_callable, ir_lookup_name_type, ir_rc_kind, ir_resolve_type_hint, ir_struct_field_default_node, ir_type_from_tid
 from ir_symbols import ResolvedCallee, ir_ident_callee, ir_is_generic_function_name, ir_plain_method_name, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node
 from ir_primitives import ir_call_arg_expr_index, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_label, ir_emit_opt_shell_release, ir_emit_result_value_field, ir_kind_is_struct_header, ir_kinded_code, ir_kinded_release_slot, ir_kinded_tag_slot, ir_rc_release_enabled, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind, ir_string_release_reg
-from ir_match_emit import ir_match_pattern_keeps_subject_free, ir_match_tuple_element_kinds, ir_variant_pattern_kinds_for
+from ir_match_emit import ir_match_pattern_allows_owned_pin, ir_match_pattern_keeps_subject_free, ir_match_tuple_element_kinds, ir_variant_pattern_kinds_for
 from ir_storage_emit import ir_begin_func_local_names, ir_begin_func_local_names_nodes, ir_emit_local_slot_load, ir_emit_name_load, ir_emit_name_store, ir_name_is_func_local, ir_name_is_threadlocal, ir_tls_key
 from ir_type_infer import ir_call_returns_pair, ir_callee_uses_result_abi, ir_expr_result_kind, ir_generic_name_unresolved, ir_infer_type, ir_interface_coercion, ir_lookup_impl_method_for, ir_method_call_arg_expr, ir_method_call_is_closure_field, ir_method_receiver_type, ir_qualified_enum_name, ir_result_ok_kind_for_expr, ir_string_lit_single_byte, ir_struct_field_is_weak, ir_substitute_type_name, ir_variant_receiver_enum_name
 from ir_analysis import IrBodyNameStats, ir_collect_body_name_stats, ir_collect_lambda_parts, ir_count_name_nodes, ir_ident_is_function_value, ir_index_stores_plain_word, ir_is_storage_keeper, ir_lambda_reads_uncounted, ir_node_type_may_drop, ir_reads_mutable_global, ir_result_arg_release_helper_name, ir_result_unshare_helper_name, ir_select_arm_returns_binding, ir_subtree_assigns_name, ir_subtree_binds_name, ir_subtree_keeps_storage, ir_tuple_cascade_helper_name, ir_tuple_cascade_signature, ir_tuple_local_has_rc_payload, ir_tuple_stack_cascade_helper_name, ir_tuple_tids_same_shape, ir_tuple_uses_all_safe, ir_type_name_may_drop, ir_value_mentions_name
@@ -1179,9 +1179,9 @@ fn ir_collect_rc_binds_at(idx: Int, names: List[String], poisoned: List[String])
 # a hidden local for the length of the match, tracked like any owned local so
 # a return or an error exit releases it too. the rc kind to pin under, or ""
 # when no arm can drop the subject: an optional subject binds counted
-# payloads, an owned subject is the match's own, `self` outlives the call,
-# and an arm that keeps storage (ir_subtree_keeps_storage) and does not
-# rebind a local subject cannot drop it.
+# payloads, `self` outlives the call, and an arm that keeps storage
+# (ir_subtree_keeps_storage) and does not rebind a local subject cannot drop
+# it. an owned subject is pinned where nothing else releases it.
 fn ir_match_pin_kind(match_idx: Int) -> String:
     node := get_node(match_idx)
     subj_idx := node.children[0]
@@ -1190,8 +1190,10 @@ fn ir_match_pin_kind(match_idx: Int) -> String:
         return ""
     is_optional := get_type_info(tid).kind == "optional"
     kind := ir_rc_kind(ir_type_from_tid(tid))
-    if kind.len() == 0 or node_kind(subj_idx) == "self" or not ir_expr_is_borrowed(subj_idx):
+    if kind.len() == 0 or node_kind(subj_idx) == "self":
         return ""
+    if not ir_expr_is_borrowed(subj_idx):
+        return if ir_match_owned_subject_needs_pin(node): kind else: ""
     mut i := 1
     while i < node.children.len():
         arm := get_node(node.children[i])
@@ -1205,6 +1207,33 @@ fn ir_match_pin_kind(match_idx: Int) -> String:
                 j += 1
         i += 1
     return ""
+
+# whether a pin has to release the fresh subject of a match: an arm binds a
+# view of it, or takes a tuple apart, and does not only read it in the ways
+# ir_match_alias_release follows. `match name(): "x" => ...; n => use(n)` leaked
+# the string on every call. an optional or a result has a release of its own.
+fn ir_match_owned_subject_needs_pin(node: Node) -> Bool:
+    subj_idx := node.children[0]
+    info := get_type_info(c_get_expr_type(subj_idx))
+    if info.kind == "optional" or info.kind == "result" or not ir_optional_subject_is_owned(subj_idx):
+        return false
+    mut binds_view := false
+    for i in 1..node.children.len():
+        arm := get_node(node.children[i])
+        if arm.children.len() > 0:
+            if not ir_match_pattern_allows_owned_pin(arm.children[0]):
+                return false
+            if not ir_match_pattern_keeps_subject_free(arm.children[0], false):
+                binds_view = true
+    return binds_view and ir_match_alias_release(node, true).len() == 0
+
+## whether the value of the match at `idx` can be a view of its subject: it has
+## a counted kind, or none that is known, and its arms take no count for it.
+pub fn ir_match_value_may_view(idx: Int) -> Bool:
+    if ir_branches_take_counts(idx):
+        return false
+    tid := c_get_expr_type(idx)
+    return tid < 0 or ir_rc_kind(ir_type_from_tid(tid)).len() > 0
 
 ## match pin name.
 pub fn ir_match_pin_name(match_idx: Int) -> String:

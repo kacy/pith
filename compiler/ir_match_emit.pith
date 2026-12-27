@@ -59,13 +59,15 @@ fn ir_parse_match_arm(arm: Node) -> IrMatchArm:
 # pin the subject just evaluated, when the caller asked for it: retain the new
 # subject and store it BEFORE releasing what the slot held from an earlier pass
 # (a loop, or an arm that left by break or continue), so a self-rebind or
-# re-entrant Drop never frees `subj_r` before it is retained. returns the slot, or "".
-fn ir_take_match_pin(subj_r: Int, slot: String, kind: String) -> String:
+# re-entrant Drop never frees `subj_r` before it is retained. an owned subject
+# hands the slot the count it arrived with. returns the slot, or "".
+fn ir_take_match_pin(subj_r: Int, slot: String, kind: String, subj_owned: Bool) -> String:
     if slot.len() == 0:
         return ""
     old_r := ir_reg()
     ir_emit("load {old_r} {slot}")
-    ir_rc_retain_reg(subj_r, kind)
+    if not subj_owned:
+        ir_rc_retain_reg(subj_r, kind)
     ir_emit("store {slot} {subj_r}")
     ir_rc_release_reg(old_r, kind)
     return slot
@@ -144,6 +146,18 @@ fn ir_emit_match_arm_return(body_idx: Int, hooks: IrEmitHooks):
 ## true when `pat_idx` leaves a freshly owned subject safe to release after binding.
 pub fn ir_match_pattern_keeps_subject_free(pat_idx: Int, subj_is_optional: Bool) -> Bool:
     return ir_pattern_keeps_subject_free(pat_idx, subj_is_optional, false)
+
+## true when a pin can hold a fresh subject for the arm and release it after.
+## a bare binding and a tuple's elements are views, which take a count where
+## they escape. that needs each element's kind, like the payloads of a variant.
+pub fn ir_match_pattern_allows_owned_pin(pat_idx: Int) -> Bool:
+    pat := get_node(pat_idx)
+    if pat.kind == "pat_or":
+        for alt_idx in pat.children:
+            if not ir_match_pattern_allows_owned_pin(alt_idx):
+                return false
+        return true
+    return pat.kind == "pat_binding" or ir_pattern_keeps_subject_free(pat_idx, false, true)
 
 fn ir_pattern_keeps_subject_free(pat_idx: Int, subj_is_optional: Bool, counted: Bool) -> Bool:
     pat := get_node(pat_idx)
@@ -298,7 +312,8 @@ fn ir_match_subject_release_kind(node: Node, subj_type: String, subj_owned: Bool
 ## whether the subject expression is an owned fresh temporary whose count
 ## this match must release. alias_release names the kind of an owned fresh
 ## subject the arms only read through a bare binding (tracked in flight during
-## each arm via alias_track and freed on fall-through via alias_free).
+## each arm via alias_track and freed on fall-through via alias_free). a pin
+## holds the subject's count instead of either.
 pub fn ir_emit_match_return(node: Node, hooks: IrEmitHooks, subj_owned: Bool, alias_release: String, alias_track: fn(Int, String, Bool), alias_free: fn(Int, String)):
     req_pin_slot := ir_match_pin_slot
     req_pin_kind := ir_match_pin_slot_kind
@@ -307,7 +322,7 @@ pub fn ir_emit_match_return(node: Node, hooks: IrEmitHooks, subj_owned: Bool, al
     subj_r := hooks.emit_expr(node.children[0])
     # an arm returns, or falls through to the default return. the exit cleanup is
     # what releases a pin either way
-    ir_take_match_pin(subj_r, req_pin_slot, req_pin_kind)
+    ir_take_match_pin(subj_r, req_pin_slot, req_pin_kind, subj_owned)
     subj_type := ir_checked_type(node.children[0])
     saved_subj_tid := ir_match_enter(c_get_expr_type(node.children[0]))
     saved_tag_subj := ir_match_hoisted_tag_subj
@@ -316,7 +331,7 @@ pub fn ir_emit_match_return(node: Node, hooks: IrEmitHooks, subj_owned: Bool, al
     if hoisted_tag >= 0:
         ir_match_hoisted_tag_subj = subj_r
         ir_match_hoisted_tag_reg = hoisted_tag
-    subj_release := ir_match_subject_release_kind(node, subj_type, subj_owned)
+    subj_release := ir_match_subject_release_kind(node, subj_type, subj_owned and req_pin_slot.len() == 0)
     # where an arm that falls through goes on, past the arms after it
     mut end_l := ""
     mut had_unconditional := false
@@ -747,14 +762,16 @@ pub fn ir_emit_match_arm_body(body_idx: Int, result_temp: String, hooks: IrEmitH
     ir_last_was_ret = false
 
 ## lower a match used as an expression. hooks.emit_value emits an arm's value
-## and hooks.emit_expr emits the subject and guards.
-pub fn ir_emit_match_expr(node: Node, hooks: IrEmitHooks, subj_owned: Bool, alias_release: String, alias_track: fn(Int, String, Bool), alias_free: fn(Int, String)) -> Int:
+## and hooks.emit_expr emits the subject and guards. value_may_view is whether
+## the value can be a view of an owned subject, which then has to stay pinned
+## until the function exits or the match runs again.
+pub fn ir_emit_match_expr(node: Node, hooks: IrEmitHooks, subj_owned: Bool, value_may_view: Bool, alias_release: String, alias_track: fn(Int, String, Bool), alias_free: fn(Int, String)) -> Int:
     req_pin_slot := ir_match_pin_slot
     pin_kind := ir_match_pin_slot_kind
     ir_match_pin_slot = ""
     ir_match_pin_slot_kind = ""
     subj_r := hooks.emit_expr(node.children[0])
-    pin_slot := ir_take_match_pin(subj_r, req_pin_slot, pin_kind)
+    pin_slot := ir_take_match_pin(subj_r, req_pin_slot, pin_kind, subj_owned)
     subj_type := ir_checked_type(node.children[0])
     saved_subj_tid := ir_match_enter(c_get_expr_type(node.children[0]))
     saved_tag_subj := ir_match_hoisted_tag_subj
@@ -763,7 +780,7 @@ pub fn ir_emit_match_expr(node: Node, hooks: IrEmitHooks, subj_owned: Bool, alia
     if hoisted_tag >= 0:
         ir_match_hoisted_tag_subj = subj_r
         ir_match_hoisted_tag_reg = hoisted_tag
-    subj_release := ir_match_subject_release_kind(node, subj_type, subj_owned)
+    subj_release := ir_match_subject_release_kind(node, subj_type, subj_owned and req_pin_slot.len() == 0)
     result_temp := ir_new_temp_name("match")
     end_l := ir_label()
     mut had_unconditional := false
@@ -799,7 +816,8 @@ pub fn ir_emit_match_expr(node: Node, hooks: IrEmitHooks, subj_owned: Bool, alia
         ir_emit("store {result_temp} {zero_r}")
         stored_result = true
     ir_emit_label(end_l)
-    ir_release_match_pin(pin_slot, pin_kind)
+    if not (subj_owned and value_may_view):
+        ir_release_match_pin(pin_slot, pin_kind)
     ir_match_hoisted_tag_subj = saved_tag_subj
     ir_match_hoisted_tag_reg = saved_tag_reg
     ir_match_leave(saved_subj_tid)

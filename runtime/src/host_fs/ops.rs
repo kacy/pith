@@ -1,6 +1,6 @@
 //! Path, metadata, directory, and whole-file operations.
 
-use super::POOL;
+use super::{POOL, TREE_POOL};
 use crate::blocking;
 use crate::bytes::{pith_bytes_from_slice, pith_bytes_from_vec, with_bytes};
 use crate::collections::list::{pith_list_new, pith_list_push_value_owned};
@@ -79,7 +79,7 @@ pub unsafe extern "C" fn pith_remove_tree(path: *const i8) -> i64 {
     let Some(path) = (unsafe { with_cstr_str(path, str::to_owned) }) else {
         return 0;
     };
-    blocking::run(&POOL, move || std::fs::remove_dir_all(path).is_ok()) as i64
+    blocking::run(&TREE_POOL, move || std::fs::remove_dir_all(path).is_ok()) as i64
 }
 
 /// Read file size in bytes.

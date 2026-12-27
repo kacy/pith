@@ -444,6 +444,11 @@ pub(super) fn enqueue_woken(owner: usize, id: TaskId) {
     // cross-worker wake, non-worker wake, or test thread posing as a worker
     // without `CACHE_OWNER`: enqueue onto the owner's shared `pinned` FIFO.
     push_pinned_fifo(owner, id);
+    // an owner held by a system call cannot run the task until the call
+    // returns, so have a peer look for it.
+    if is_held(&scheduler().workers[owner]) {
+        wake_searcher();
+    }
     // nudge only the owner. a peer steals from a pinned queue only once the
     // owner has been stuck in one task, so waking a peer here would mostly
     // find nothing to take, and a pipeline whose tasks share one worker leaves

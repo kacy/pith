@@ -339,12 +339,15 @@ fn write_handle_chunk(handle: i64, data: &[u8]) -> Result<usize, String> {
     if data.is_empty() {
         return Ok(0);
     }
-    if !blocking::offloads() {
-        let _native = crate::cycle::native_bracket();
-        return write_chunk(&file, data).0;
-    }
-    let data = data.to_vec();
-    blocking::run(&POOL, move || write_chunk(&file, &data)).0
+    blocking::run_or_inline(
+        &POOL,
+        || write_chunk(&file, data),
+        || {
+            let (file, data) = (file.clone(), data.to_vec());
+            move || write_chunk(&file, &data)
+        },
+    )
+    .0
 }
 
 #[no_mangle]

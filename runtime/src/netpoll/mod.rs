@@ -408,13 +408,15 @@ pub(crate) fn sleep_task(ms: i64, task: usize) {
 /// it always has other work. returns whether any task was woken. free when the
 /// worker has nothing registered.
 pub(crate) fn poll_ready(index: usize) -> bool {
-    let Some(pollers) = POLLERS.get() else {
-        return false;
-    };
-    if !pollers[index].busy.load(AtomicOrdering::Acquire) {
-        return false;
-    }
-    poll(index, Duration::ZERO, false)
+    has_waiters(index) && poll(index, Duration::ZERO, false)
+}
+
+/// is a task waiting on one of worker `index`'s sockets or timers? only that
+/// worker polls them.
+pub(crate) fn has_waiters(index: usize) -> bool {
+    POLLERS
+        .get()
+        .is_some_and(|pollers| pollers[index].busy.load(AtomicOrdering::Acquire))
 }
 
 /// park worker `index` until one of its sockets is ready, a deadline expires,

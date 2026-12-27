@@ -228,6 +228,7 @@ pub(super) fn start_monitor() {
 /// race the workers over shared structure.
 pub(super) fn monitor_loop() {
     let sched = scheduler();
+    let mut calls_seen = vec![0; sched.workers.len()];
     loop {
         std::thread::sleep(MONITOR_INTERVAL);
         // advance time by one tick. workers stamp `running_since` with the epoch
@@ -235,7 +236,13 @@ pub(super) fn monitor_loop() {
         let now = PREEMPT_EPOCH.fetch_add(1, AtomicOrdering::Relaxed) + 1;
 
         let active = sched.started_workers.load(AtomicOrdering::Acquire);
-        for worker in &sched.workers[..active] {
+        for (worker, calls_seen) in sched.workers[..active].iter().zip(&mut calls_seen) {
+            // a task inside a system call cannot yield. leave its request until
+            // the call returns, or every worker would check for it meanwhile.
+            if note_slow_call(worker, calls_seen, now) {
+                clear_worker_preempt(worker);
+                continue;
+            }
             // a running task shows a nonzero id here; 0 means the worker is idle
             // or between tasks, nothing to preempt.
             if worker.running_task.load(AtomicOrdering::Acquire) == 0 {

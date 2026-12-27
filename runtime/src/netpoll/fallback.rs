@@ -55,6 +55,11 @@ pub(crate) fn poll_ready(_index: usize) -> bool {
     false
 }
 
+/// no task waits on a worker's poller here (see `poll_ready`).
+pub(crate) fn has_waiters(_index: usize) -> bool {
+    false
+}
+
 /// park worker `index` until `notify` or `timeout`. returns true when the wait
 /// ran out without a notify.
 pub(crate) fn idle_wait(index: usize, timeout: Duration) -> bool {

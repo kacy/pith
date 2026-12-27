@@ -626,6 +626,22 @@ waiting for it beats suspending, and the wait is bounded at roughly what the
 call would have held the worker for had it run inline. Anything slower falls
 through to the park and frees the worker, which is the case the pool exists for.
 
+The handoff only pays off when the worker has something else to run. When it
+doesn't, the task makes a file call directly and holds its worker for that time
+(`green/hold.rs`). Four rules keep the other tasks running:
+
+- A worker is held only when no task is waiting to run and no socket or timer
+  is registered with it.
+- The last worker is never held, so with one worker every file call goes to the
+  pool.
+- A task woken onto a held worker is offered to the other workers.
+- When the monitor sees one call last a whole 10 ms tick, every file call goes to
+  the pool for the next second.
+
+Walking or removing a whole directory tree always goes to a pool thread, because
+its length depends on the tree. So do host lookups, child processes and password
+hashing.
+
 Nothing in your program changes. The same `spawn`, `Channel`, `Mutex`, and
 `await` run on either backend, and a correct program prints the same thing
 both ways. `PITH_GREEN` picks one explicitly: `1`, `on`, or `true` forces

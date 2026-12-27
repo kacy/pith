@@ -177,6 +177,9 @@ pub(super) struct Worker {
     /// or task exit so `PITH_PREEMPT_REQUESTED` drops back to zero without
     /// waiting for the next 10 ms monitor tick.
     pub(super) preempt_state: AtomicU8,
+    /// odd while the worker is held by a system call (see `hold`). written only
+    /// by the worker, once when a hold starts and once when it ends.
+    pub(super) calls: AtomicU64,
 }
 
 /// debug-only invariant guard for a task pulled from a *stealable* source: a

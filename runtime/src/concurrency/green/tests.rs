@@ -82,7 +82,7 @@ fn coroutine_runs_to_completion() {
 // the preemption tests share the process-global epoch/flag and the task slab,
 // so they must not run concurrently. this lock serializes them; the rest of
 // the suite never touches those globals.
-static PREEMPT_TEST_LOCK: Mutex<()> = Mutex::new(());
+pub(super) static PREEMPT_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 // the overrun predicate is the single definition of "this task has run too
 // long" shared by the monitor and the safe-point. check the boundary: a task

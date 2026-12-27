@@ -62,6 +62,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 mod fiber;
+mod hold;
 mod preempt;
 mod probe;
 mod queues;
@@ -75,6 +76,7 @@ mod wake;
 mod worker;
 
 use fiber::*;
+use hold::{is_held, note_slow_call};
 use preempt::*;
 use queues::*;
 use run::*;
@@ -84,6 +86,7 @@ use task::*;
 use wake::*;
 use worker::*;
 
+pub(crate) use hold::{hold_worker, HeldWorker};
 pub use preempt::{pith_green_maybe_yield, PITH_PREEMPT_REQUESTED};
 pub(crate) use preempt::{clear_gc_preempt, set_gc_preempt};
 pub use probe::{encode_probe, pith_green_cross_thread_probe};
@@ -366,6 +369,7 @@ fn scheduler() -> &'static Scheduler {
                 running_since: AtomicU64::new(0),
                 resumes: AtomicU64::new(0),
                 preempt_state: AtomicU8::new(PREEMPT_IDLE),
+                calls: AtomicU64::new(0),
             })
             .collect();
         Scheduler {

@@ -5,6 +5,7 @@
 from ast import Node, get_node, node_child, node_child_count, node_kind, node_value
 from checker import c_argument_widens_to_optional, c_argument_widens_to_result, c_get_expr_type, c_is_interface_value_type, c_pattern_type, c_result_widening_target
 from types import TID_NONE, TID_VOID, get_type_info
+from ir_count_marks import ir_count_mark_kind
 from ir_ast_helpers import ir_list_contains
 from ir_common import IrForBindingNames, IrIfBranch, ir_collect_bind_parts, ir_collect_if_branch, ir_for_binding_names, ir_global_storage_symbol, ir_import_target_name, ir_push_string, ir_remove_string, ir_stmt_is_expr, ir_unpack_field_index
 from ir_metadata import ir_opt_getter_pair_name
@@ -2419,10 +2420,10 @@ fn ir_emit_field_slot_read(result_reg: Int, obj_r: Int, field_index: Int, lookup
     ir_emit("field {result_reg} {obj_r} {field_index * 8} {kind} {fname}")
 
 # store into a field of a struct that may already be in use. the count checker
-# needs the field's name, which the store itself leaves out.
-fn ir_emit_field_store(obj_r: Int, field_index: Int, fname: String, value_r: Int):
+# needs the field's name and kind, which the store itself leaves out.
+fn ir_emit_field_store(obj_r: Int, field_index: Int, fname: String, field_type: String, value_r: Int):
     if ir_count_marks:
-        ir_emit("mark sets {fname}")
+        ir_emit("mark sets {fname} {ir_count_mark_kind(field_type)}")
     ir_emit("sstore {obj_r} {field_index} {value_r}")
 
 # assign to a struct field target: `obj.field = value`. returns false if the
@@ -2442,9 +2443,8 @@ fn ir_emit_field_assignment(target_idx: Int, value_idx: Int) -> Bool:
     # value that can drop it
     recv_pin := ir_pin_operand(recv_idx, obj_r, not ir_subtree_keeps_storage(value_idx, -1, -1))
     recv_in_flight := ir_inflight_operand(recv_idx, obj_r, recv_pin)
-    mut value_type := ir_checked_struct_field_type(recv_idx, fname)
-    if value_type.len() == 0:
-        value_type = ir_infer_type(value_idx)
+    field_type := ir_checked_struct_field_type(recv_idx, fname)
+    value_type := if field_type.len() > 0: field_type else: ir_infer_type(value_idx)
     fassign_kind := ir_rc_kind(value_type)
     # a weak field stores the bare target pointer: drop the old weak reference,
     # take a new one, and never touch the strong count. no owning tuple is
@@ -2483,7 +2483,7 @@ fn ir_emit_field_assignment(target_idx: Int, value_idx: Int) -> Bool:
     # mark before the store: once the value sits in a shared struct another
     # task can read it, and its counts must already be atomic by then
     ir_emit_share_into(obj_r, value_r, fassign_kind)
-    ir_emit_field_store(obj_r, field_index, fname, value_r)
+    ir_emit_field_store(obj_r, field_index, fname, field_type, value_r)
     if old_r >= 0:
         ir_rc_release_reg(old_r, fassign_kind)
     if recv_in_flight:
@@ -2516,7 +2516,7 @@ fn ir_emit_field_compound_assignment(target_idx: Int, value_idx: Int, compound_o
     fkind := ir_rc_kind(field_type)
     if fkind.len() > 0:
         ir_emit_share_into(obj_r, res, fkind)
-    ir_emit_field_store(obj_r, field_index, fname, res)
+    ir_emit_field_store(obj_r, field_index, fname, field_type, res)
     if fkind.len() > 0 and ir_rc_release_enabled(fkind):
         ir_rc_release_reg(cur, fkind)
     if recv_in_flight:

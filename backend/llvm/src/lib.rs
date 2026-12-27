@@ -2441,6 +2441,10 @@ impl<'a> Func<'a> {
                 ))));
             }
         }
+        if name == "pith_list_get_value_strict" && args.len() == 2 && t[3] == "float" {
+            let v = self.ins(&format!("call double @pith.list_get_strict_float({})", words(args)));
+            return Ok(Some(self.ins(&format!("bitcast double {v} to i64"))));
+        }
         let value = |f: &str| Some((format!("call i64 @pith.{f}({})", words(args)), true));
         let void = |f: &str| Some((format!("call void @pith.{f}({})", words(args)), false));
         let known = args.first().is_some_and(|a| self.vouched.contains(a));

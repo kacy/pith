@@ -73,7 +73,7 @@ fn ways_into(f: &str, kind: char) -> String {
 }
 
 fn bounds_checks(text: &str) -> usize {
-    text.matches("@pith.list_get_strict(").count() + text.matches("@pith.list_settable(").count()
+    text.matches("@pith.list_get_strict").count() + text.matches("@pith.list_settable(").count()
 }
 
 fn overflow_checks(text: &str) -> usize {
@@ -132,6 +132,13 @@ fn an_index_ahead_of_or_behind_the_counter_moves_the_test() {
     // an offset that could pass the end of the integers proves nothing
     let far = at("addc", 1 << 40);
     assert_eq!(bounds_checks(&part(&far, 'F')), 1, "{far}");
+}
+
+#[test]
+fn a_float_is_read_from_its_list_as_one() {
+    let read = |kind: &str| lowered(&program(&format!("load 1 xs\nload 2 n\ncall 3 pith_list_get_value_strict {kind} 2 1 2\nstore t 3\n")));
+    assert!(read("float").contains("call double @pith.list_get_strict_float("));
+    assert!(read("int").contains("call i64 @pith.list_get_strict("));
 }
 
 #[test]

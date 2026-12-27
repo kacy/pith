@@ -200,6 +200,23 @@ s:
   ret i64 %r
 }
 
+; the same for a list of floats, whose elements stay out of the integer registers
+define internal double @pith.list_get_strict_float(i64 %l, i64 %i) alwaysinline nounwind {
+  %b = call ptr @pith.list_base(i64 %l)
+  %n = call i64 @pith.list_len8(ptr %b)
+  %d = call ptr @pith.list_data(ptr %b)
+  %in = icmp ult i64 %i, %n
+  br i1 %in, label %f, label %s, !prof !9
+f:
+  %e = getelementptr inbounds i64, ptr %d, i64 %i
+  %v = load double, ptr %e, align 8, !tbaa !2
+  ret double %v
+s:
+  %r = call preserve_allcc i64 @cold.pith_list_get_value_strict(i64 %l, i64 %i) cold memory(read, inaccessiblemem: readwrite), !tbaa !21
+  %x = bitcast i64 %r to double
+  ret double %x
+}
+
 define internal i64 @pith.list_get(i64 %l, i64 %i) alwaysinline nounwind {
   %b = call ptr @pith.list_base(i64 %l)
   %n = call i64 @pith.list_len8(ptr %b)

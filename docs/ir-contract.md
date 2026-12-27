@@ -339,9 +339,13 @@ mark borrow NAME FROM       NAME holds no count of its own: it borrows from the
                             when the body can't drop the element.
                             a loop over a map's values borrows from the map
                             itself, and FROM is the map's name.
-mark sets FIELD             the `sstore` that follows writes FIELD of a struct
-                            that already exists. a store without this mark
-                            fills a struct the function has just made.
+mark sets FIELD KIND        the `sstore` that follows writes FIELD of a struct
+                            that already exists, and the field's type has this
+                            KIND. a store without this mark fills a struct the
+                            function has just made.
+mark holds REG KIND         the list in register REG has elements of KIND. a
+                            destructor has this before it releases a list in
+                            a field.
 mark mixed NAME             NAME holds different kinds on different paths; a
                             side slot records which, and the cleanup reads it.
 mark untracked NAME         NAME is never released by the cleanup.
@@ -353,7 +357,7 @@ borrowed binding's mark comes in the prologue. A slot with no mark is one the
 emitter made for a scalar, such as the flag a short-circuit `and` keeps. An
 enum with no payload variant is marked `int`, since it lowers to an integer
 tag. Functions the emitter makes itself, such as destructors and enum equality,
-carry none.
+carry no marks for their slots.
 
 A user function borrows every parameter: the caller keeps its count. A
 parameter with an `owns` mark is one the function's prologue retains, and
@@ -371,12 +375,16 @@ rules:
 - Balance: on every path, each count a function takes is given up exactly
   once, by a release, a store into a holder, or the return.
 - Borrow: a loop variable marked `borrow` is not read after the loop body
-  could have dropped what it borrows from, through an evicting method such
-  as `clear` or `pop`, a store into the same storage, or a call into a
-  function that writes it. A call the checker knows nothing about counts as
-  a write. A borrowed binding is held to the same rule up to the end of the
-  function, unless it holds a field of a parameter that the function never
-  stores to, and no `sets` mark in the module names that field.
+  could have dropped its value. The checker traces the value back to the places
+  that hold it: a list, a map, or a field or global. An instruction can drop the
+  value if it takes something out of one of those places. Examples are an evicting
+  method such as `clear` or `pop`, a store over a field that doesn't hold a number,
+  and a call to a function that does one of these. A release counts as what the
+  destructors that it can run do. A call the checker knows nothing about can take a
+  value out of any place. The borrow also ends when the local or global that keeps
+  those places alive gets another value or is released. A borrowed binding is held to
+  the same rule up to the end of the function, unless it holds a field of a parameter
+  that the function never stores to, and no `sets` mark in the module names that field.
 - Untagged stores: a counted value is not stored into an untagged container
   (which cannot release it on teardown), and no struct is instantiated over an
   `<error>` placeholder type.
@@ -396,24 +404,17 @@ the names of the emitter's helpers from a file that `handoff.rs` writes.
 
 The build itself never fails on a finding. It does fail when the checker can't be
 started, stops with an error, or prints no report. `make count-marks-check-only`,
-which CI runs, checks every corpus program and example, the IR emitter and the
-checker itself with both versions. It fails on any unbalanced function or borrow
-finding, and on any difference between the two reports. A function that the checker
-can't settle is undecided, which doesn't fail the target. On 2026-12-27 the target
-covered 942 programs: 137,311 functions balance, none is unbalanced, and 215 (0.16%)
-are undecided. Most of the undecided functions read a slot after two paths join or
-call a generic method without a summary.
+which CI runs, checks every corpus program and example, the compiler, the Pith
+programs in `backend/` and the tools, with both versions. It fails on any unbalanced
+function or borrow finding, and on any difference between the two reports. A function
+that the checker can't settle is undecided, which doesn't fail the target. On
+2026-12-27 the target covered 963 programs: 149,209 functions balance, none is
+unbalanced, and 243 (0.16%) are undecided. Most of the undecided functions read a slot
+after two paths join or call a generic method without a summary.
 
-The checker has two known kinds of false alarm. `compiler/pith_main.pith`,
-`backend/llvm/pith/llvm_driver.pith` and three of the programs in `tools/` have them,
-so the target doesn't cover those:
-
-- A value can have a second count for a moment, between a retain and the store that
-  takes the count. When a branch comes between the two, the checker can give that
-  count to the temporary of an earlier `if` expression.
-- The kind `list` doesn't say what the elements are. When a program has a destructor
-  that writes to a field, the checker assumes that the release of any such list can
-  run it, and reports a borrowed value that is read afterwards.
+The checker relies on one thing that it doesn't check: a caller keeps each argument
+alive until the call returns. So a parameter keeps what it holds, unless the function
+stores to the parameter.
 
 The checker models the register-pair ABI (`rcall`, `ret2`): the payload holds
 one count, the ok value's or the error's, and a plain ok payload holds it

@@ -63,8 +63,7 @@ else
 fi
 
 files=()
-# the emitter and the count checker are the two largest programs here
-for f in tests/cases/test_*.pith examples/*.pith compiler/ir_driver.pith backend/shared/pith/count_checker.pith backend/llvm/pith/llvm_driver.pith; do
+for f in tests/cases/test_*.pith examples/*.pith compiler/*.pith backend/*/pith/*.pith tools/*/*.pith; do
   [ -f "$f" ] || continue
   grep -q "^fn main" "$f" || continue
   files+=("$f")

@@ -10,7 +10,9 @@ enum Shape:
 struct Log:
     lines: List[String]
 
-fn fresh(text: String) -> String:
+fn fresh(text: String) -> String!:
+    if text == "":
+        fail "nothing"
     return text + "!"
 
 impl Log:
@@ -46,13 +48,13 @@ impl Log:
                 self.add("named {name}")
             _ => self.add("other")
 
-    # the subject is a new string that an arm only reads
+    # the subject is a new result, which the match has to release
     fn owned(text: String):
         match fresh(text):
-            word if word.len() > 3 =>
-                self.add("long {word}")
-            word =>
-                self.add("short {word}")
+            made if made.is_ok =>
+                self.add("made {made.ok}")
+            made =>
+                self.add("failed: {made.err}")
 
     # an arm may still leave early
     fn leaves(n: Int):
@@ -94,7 +96,7 @@ fn main():
     for shape in [Shape.Dot, Shape.Line(9), Shape.Line(2), Shape.Named("x")]:
         log.shape(shape)
     log.owned("abc")
-    log.owned("a")
+    log.owned("")
     for n in 1..4:
         log.leaves(n)
     log.optional(none)

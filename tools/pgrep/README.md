@@ -36,23 +36,34 @@ pith build tools/pgrep/pgrep.pith
 
 ## Benchmarks
 
-Measured on 2026-12-24 (`aac3d97d`) on a Ryzen 9 9950X (median of 7 interleaved warm runs writing to a pipe, verified for identical output or match counts across `pgrep`, Blood `v0.0.22` `bgrep`, `ripgrep 16.0.0`, and `GNU grep 3.12`; directory walks pass `--no-ignore --hidden` to `pgrep`, `bgrep`, and `rg` so all four tools search the same files):
+These are medians of 9 runs in milliseconds from 2026-12-27 (`81b37144`) on a
+Ryzen 9 9950X, start of the process included. `bench/tools_bench.py` runs the
+programs in turns, writes their output to a pipe, and checks that it matches.
+"LLVM" is the tool built with the experimental LLVM backend. The other programs
+are Blood 0.0.23's `bgrep`, ripgrep 16.0.0 and GNU grep 3.12. All of them
+search hidden and ignored files too, and the log has 100 MB.
 
-| Benchmark | `pgrep` | `bgrep` (Blood 0.0.22) | `rg 16.0.0` | `GNU grep 3.12` | `pgrep/bgrep` | `pgrep/rg` | `grep/pgrep` |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `std/` literal `-l` | 2.50 ms | 2.40 ms | 4.09 ms | 4.47 ms | 1.04x | 0.61x | 1.79x |
-| `std/` literal `-c` | 2.63 ms | 2.52 ms | 3.30 ms | 5.07 ms | 1.04x | 0.80x | 1.93x |
-| `std/` literal lines (`-n`) | 2.58 ms | 2.16 ms | 4.15 ms | 5.93 ms | 1.19x | 0.62x | 2.30x |
-| `/usr/include` literal `-l` | 178.77 ms | 146.18 ms | 133.48 ms | 655.80 ms | 1.22x | 1.34x | 3.67x |
-| `/usr/include` `-i` literal `-c` | 169.28 ms | 148.57 ms | 147.20 ms | 788.51 ms | 1.14x | 1.15x | 4.66x |
-| 102 MB literal `-c` (1w) | 7.92 ms | 6.41 ms | 7.64 ms | 25.78 ms | 1.24x | 1.04x | 3.25x |
-| 102 MB literal `-c` (default/16w) | 11.04 ms | 4.03 ms | 8.04 ms | 25.54 ms | 2.74x | 1.37x | 2.31x |
-| 102 MB literal lines | 11.00 ms | 5.06 ms | 8.05 ms | 25.93 ms | 2.17x | 1.37x | 2.36x |
-| 102 MB `-i` literal `-c` | 12.39 ms | 5.82 ms | 34.25 ms | 52.66 ms | 2.13x | 0.36x | 4.25x |
-| 102 MB regex `ERROR\|WARN` `-c` | 11.37 ms | 4.21 ms | 10.54 ms | 6.45 ms | 2.70x | 1.08x | 0.57x |
-| 102 MB regex `ERROR.*500` `-c` | 11.64 ms | 4.26 ms | 8.25 ms | 6.60 ms | 2.73x | 1.41x | 0.57x |
+| workload | Cranelift | LLVM | bgrep | rg | grep |
+|---|---:|---:|---:|---:|---:|
+| std/ literal -l | 2.01 | 2.01 | 1.36 | 3.47 | 2.20 |
+| std/ literal -n | 2.06 | 2.02 | 1.49 | 3.41 | 3.56 |
+| /usr/include literal -l | 30.35 | 31.34 | 24.86 | 28.61 | 173.24 |
+| /usr/include literal -i -l | 30.72 | 32.35 | 25.05 | 32.44 | 190.92 |
+| /usr/include regex -l | 32.37 | 31.88 | 25.85 | 29.49 | 329.43 |
+| log literal -c (1 worker) | 8.18 | 8.43 | 8.85 | 10.05 | 24.22 |
+| log literal -c | 10.39 | 10.21 | 4.06 | 10.69 | 24.88 |
+| log literal lines | 10.35 | 10.33 | 5.27 | 10.43 | 25.05 |
+| log literal -i -c | 10.38 | 10.43 | 4.17 | 14.42 | 26.58 |
+| log regex -c, ERROR\|WARN | 10.43 | 10.86 | 5.76 | 24.18 | 21.21 |
+| log regex -c, ERROR.*500 | 11.23 | 10.98 | 6.97 | 23.28 | 37.34 |
 
-On the 102 MB single-file workloads, `pgrep` intentionally uses chunked `pread(2)` rather than `mmap` so concurrent truncation cannot raise `SIGBUS`, which costs a kernel copy relative to `bgrep`'s parallel `mmap` scans. Even without `mmap`, single-worker `pgrep` scans the 102 MB literal count in `7.92 ms` (`1.04x` `ripgrep` and `3.25x` faster than `GNU grep`), and 102 MB regex `ERROR|WARN` runs in `11.37 ms` (`1.08x` `ripgrep`, with `ERROR.*500` at `11.64 ms`, `1.41x` `ripgrep`). On `std/`, `pgrep` runs `1.25-1.64x` faster than `ripgrep` and `1.79-2.30x` faster than `GNU grep`, within `4-19%` of `bgrep`. On `/usr/include`, `pgrep` runs `3.7-4.7x` faster than `GNU grep` while trailing `bgrep` by `14-22%` and `ripgrep` by `15-34%`. On 102 MB case-insensitive literal search, `pgrep` beats `ripgrep` `2.8x` (`12.39` vs `34.25 ms`) and `GNU grep` `4.3x` (`52.66 ms`), while trailing `bgrep`'s `mmap` scans and `GNU grep` on the two regex cases.
+`pgrep` takes about the same time as `rg` in `/usr/include` and on the literal
+searches of the log, and about half its time on the regex searches of the log
+and in `std/`. It is 5.7 to 10.2 times as fast as GNU grep in `/usr/include`.
+`bgrep` is ahead on every row but the one with a single worker. It maps a large
+file into memory and searches the parts in parallel. `pgrep` reads the file in
+pieces with `pread(2)`, because a mapped file that another program cuts short
+ends the process with `SIGBUS`.
 
 ## Testing
 

@@ -27,18 +27,25 @@ pith build tools/pawk/pawk.pith
 
 ## Benchmarks
 
-Measured on 2026-12-24 (`aac3d97d`) on a Ryzen 9 9950X using a 22.1 MB TSV file (500,000 rows, 6 columns) on a native Linux filesystem (median of 7 interleaved warm runs, verifying byte-identical stdout across `pawk`, Blood `v0.0.22` `bawk2`, and `GNU awk 5.4.1`):
+These are medians of 9 runs in milliseconds from 2026-12-27 (`81b37144`) on a
+Ryzen 9 9950X, start of the process included. `bench/tools_bench.py` runs the
+programs in turns, writes their output to a pipe, and checks that it matches.
+"LLVM" is the tool built with the experimental LLVM backend. The other programs
+are Blood 0.0.23's `bawk2` and GNU awk 5.4.1. The input is a TSV file with
+500,000 rows of 6 columns.
 
-| Benchmark | `pawk` | `bawk2` (Blood 0.0.22) | `GNU awk 5.4.1` | `pawk/bawk2` | `gawk/pawk` |
-|---|---:|---:|---:|---:|---:|
-| Filter + count (`--count`, 1w) | 16.21 ms | 23.97 ms | 187.26 ms | 0.68x | 11.55x |
-| Filter + sum `$6` (1w) | 17.17 ms | 24.87 ms | 195.68 ms | 0.69x | 11.40x |
-| Filter + sum `$6` (`-w 8`) | 9.07 ms | 25.33 ms | 195.72 ms | 0.36x | 21.59x |
-| Filter + print `$1:$2` (`-O ':'`) | 18.90 ms | 26.24 ms | 193.02 ms | 0.72x | 10.21x |
-| Filter + sum + `gsub` stats (1w) | 18.95 ms | 36.94 ms | 239.75 ms | 0.51x | 12.65x |
-| Filter + sum + `gsub` stats (`-w 8`) | 8.99 ms | 37.07 ms | 239.22 ms | 0.24x | 26.60x |
+| workload | Cranelift | LLVM | bawk2 | gawk |
+|---|---:|---:|---:|---:|
+| filter, count | 17.49 | 11.53 | 25.02 | 68.64 |
+| filter, sum | 20.57 | 13.77 | 27.82 | 78.61 |
+| filter, sum (8 workers) | 10.55 | 9.67 | 27.61 | 79.47 |
+| filter, print | 23.68 | 17.42 | 28.81 | 84.92 |
+| filter, sum, gsub | 24.76 | 15.99 | 65.67 | 150.47 |
+| filter, sum, gsub (8 workers) | 11.31 | 10.24 | 65.20 | 149.92 |
 
-Note on scope: `pawk` provides declarative `--where`, `--sum`, `--gsub`, and `--print` flags (with optional `-w` multi-worker chunking) rather than the full POSIX AWK programming language that `gawk` and `bawk2` implement. `pawk` beats `bawk2` on all six rows: single-worker `pawk` (`16.21-18.95 ms`) runs 1.39-1.95x faster than `bawk2` and 10.2-12.7x faster than `gawk`. With `-w 8`, `pawk` (`8.99-9.07 ms`) runs 2.8-4.1x faster than `bawk2` and 21.6-26.6x faster than `gawk`.
+`pawk` has `--where`, `--sum`, `--gsub` and `--print`, and the other two run
+whole awk programs. With one worker it is 1.2 to 2.7 times as fast as `bawk2`
+and 3.6 to 6.1 times as fast as `gawk`.
 
 ## Testing
 

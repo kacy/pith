@@ -25,19 +25,24 @@ pith build tools/pdu/pdu.pith
 
 ## Benchmarks
 
-Measured on 2026-12-24 (`aac3d97d`) on a Ryzen 9 9950X (median of 7 interleaved warm runs, comparing `pdu`, Blood `v0.0.22` `bdu`, and `GNU du 9.12` on apparent byte totals; the multi-worker `/usr/include` `-sb` and `-b -d 1` `pdu` rows were re-measured on `bbfaf451` after exact cross-worker hardlink deduplication landed):
+These are medians of 9 runs in milliseconds from 2026-12-27 (`81b37144`) on a
+Ryzen 9 9950X, start of the process included. `bench/tools_bench.py` runs the
+programs in turns, writes their output to a pipe, and checks that it matches.
+"LLVM" is the tool built with the experimental LLVM backend. The other programs
+are Blood 0.0.23's `bdu` and GNU du 9.12.
 
-| Benchmark | `pdu` | `bdu` (Blood 0.0.22) | `GNU du 9.12` | `pdu/bdu` | `du/pdu` | Totals (`pdu` / `bdu` / `du`) |
-|---|---:|---:|---:|---:|---:|---|
-| `/usr/share/doc` apparent bytes (`-sb`) | 5.42 ms | 3.96 ms | 14.68 ms | 1.37x | 2.71x | `267402265 / 267402265 / 267402265` |
-| `std/` apparent bytes (`-sb`) | 0.80 ms | 1.17 ms | 0.81 ms | 0.68x | 1.02x | `5128177 / 5128177 / 5128177` |
-| `self-host/` apparent bytes (`-sb`) | 0.50 ms | 0.53 ms | 0.48 ms | 0.94x | 0.97x | `50522411 / 50522411 / 50522411` |
-| `/usr/include` apparent bytes (`-sb`) | 18.24 ms | 13.96 ms | 75.59 ms | 1.31x | 4.14x | `493150079 / 493150079 / 493150079` |
-| `/usr/include` depth 1 (`-b -d 1`) | 18.55 ms | 14.22 ms | 80.67 ms | 1.30x | 4.35x | `493150079 / 493150079 / 493150079` |
-| `/usr/include` human summary (`-sh`) | 20.70 ms | 14.44 ms | 75.95 ms | 1.43x | 3.67x | `470M / 471M / 471M` |
-| `/usr/include` `-sb` (1 worker) | 70.98 ms | 71.62 ms | 77.43 ms | 0.99x | 1.09x | `493150079 / 493150079 / 493150079` |
+| workload | Cranelift | LLVM | bdu | du |
+|---|---:|---:|---:|---:|
+| /usr/share/doc -sb | 2.45 | 2.45 | 2.22 | 7.46 |
+| std/ -sb | 0.54 | 0.56 | 0.91 | 0.42 |
+| /usr/include -sb | 6.67 | 6.64 | 16.02 | 36.92 |
+| /usr/include -b -d 1 | 6.75 | 6.50 | 16.70 | 37.21 |
+| /usr/include -sb (1 worker) | 38.50 | 37.97 | 37.01 | 39.42 |
 
-Note: all apparent-byte runs (`/usr/share/doc`, `std/`, `compiler/`, and single-worker, multi-worker, and `-d 1` `/usr/include`) match `bdu` and `du -sb` to the exact byte (`493,150,079` bytes on `/usr/include`), using `std.fs.dir_slab(..., 9)` `'H'` records and `std.fs.tree_usage_dedup` to deduplicate hardlinks across workers, `-d 1` buckets, and multiple roots (fixed in `bbfaf451`). On `-sh`, `pdu` prints `470M` vs `471M` for `bdu` and `du` because `pdu` truncates whole MiB (`470.3 MiB` -> `470M`) while `du` rounds up. On `/usr/include`, multi-worker `pdu` runs 4.1-4.4x faster than `GNU du` (2.7x faster on `/usr/share/doc`) while trailing `bdu` by 30-31% on `-sb` and `-b -d 1` (43% on `-sh`); `pdu` beats `bdu` on `std/` (`0.80` vs `1.17 ms`), `compiler/` (`0.50` vs `0.53 ms`), and single-worker `/usr/include` (`70.98` vs `71.62 ms`, 1.09x faster than `GNU du`).
+In `/usr/include`, `pdu` takes 18% of the time of `du` and 42% of the time of
+`bdu` with several workers, and about the same time with one. In a small tree
+such as `std/`, `du` is the fastest. The totals match to the byte. A file with
+several hard links counts once, also when different workers find the links.
 
 ## Testing
 

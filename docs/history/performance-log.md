@@ -7,6 +7,37 @@ machine and commit. Later work has changed many of them, so read
 
 ## Sweeps and tuning, newest first
 
+### 2026-12-27 LLVM backend, file calls and borrowed fields
+
+The base is `main` at `3ea2fd44`, and both builds ran in turns on the same day.
+The full tables are in [bench/README.md](../../bench/README.md#the-full-suite-2026-12-27).
+
+- **LLVM backend.** An optional second backend writes LLVM modules as text and
+  runs `opt`, `llc` and `clang` on them. It exists in Rust and in Pith, and the
+  two write the same modules. Counted loops run in batches with one overflow
+  check per batch, so LLVM can use vector code inside a batch. Compared with
+  Cranelift, `gzip_codec/encode` goes from `21.4` to `13.5 ms`,
+  `protobuf_codec/encode` from `67.1` to `44.6 ms`, `spectral_norm` from `290`
+  to `185 ms`, `path_clean_count` from `320` to `200 ms` and
+  `generic_sort/string` from `158` to `111 ms`. `cpu_parallel_sync` and `nbody`
+  are slower with it.
+- **File calls.** A worker with no other task to run now makes a file call
+  itself. Before, every call went to a pool of threads and back. When a call takes
+  long, a monitor thread gives the tasks that wait behind it to other workers, and
+  calls go to the pool again for a while.
+  `lock_sweep/readfile` went from `71.5` to `35.1 ms` and `pdu` on
+  `/usr/include` from `10.4` to `7.0 ms`.
+- **Borrowed fields.** A variable bound to a field of a parameter takes no
+  reference count when nothing in the call can assign that field.
+  `regex_match/logs` went from `50.5` to `43.4 ms`, and `pjq` got 5 to 9%
+  faster. The first version made
+  `gzip_codec/decode` 10% and `search_index` 4 to 6% slower with Cranelift, whose
+  loop pass used the removed count as its proof that a list stays alive. The IR
+  now marks such a read with `lasts`, the count checker verifies the mark, and
+  both rows are back at their old speed.
+- **Large maps.** A map with many values releases them in the order of their
+  addresses. `map_churn` went from `172.5 / 112.0` to `154.2 / 100.4 ms`.
+
 ### 2026-12-12 Wave 3 codegen, runtime, and stdlib pass (`#1572`-`#1583`, `0eee0073`)
 
 - **Codegen loop optimizations (`#1580`, `#1581`, `#1583`)**: inlined

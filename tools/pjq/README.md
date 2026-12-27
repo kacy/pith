@@ -35,18 +35,27 @@ cat config.json | ./tools/pjq/pjq -r '.server.host'
 
 ## Benchmarks
 
-Measured on 2026-12-24 (`aac3d97d`) on a Ryzen 9 9950X using a 48.3 MB NDJSON file (500,000 event records) and a 9.7 MB JSON array file (100,000 records) on a native Linux filesystem (median of 5 interleaved warm runs, verifying byte-identical stdout across `pjq`, Blood `v0.0.22` `bjq`, and `jq 1.8.2`; `bjq` and `jq` use streaming `reduce (inputs | select(...))` for the count and sum rows):
+These are medians of 9 runs in milliseconds from 2026-12-27 (`81b37144`) on a
+Ryzen 9 9950X, start of the process included. `bench/tools_bench.py` runs the
+programs in turns, writes their output to a pipe, and checks that it matches.
+"LLVM" is the tool built with the experimental LLVM backend. The other programs
+are Blood 0.0.23's `bjq` and jq 1.8.2. The input is an NDJSON file with 500,000
+events, and an array with 100,000 for the last row. `jq` and `bjq` add up with
+a streaming `reduce (inputs | select(...))`.
 
-| Benchmark | `pjq` | `bjq` (Blood 0.0.22) | `jq 1.8.2` | `pjq/bjq` | `jq/pjq` |
-|---|---:|---:|---:|---:|---:|
-| 500k NDJSON filter + raw extract (`-r`) | 91.57 ms | 45.16 ms | 520.03 ms | 2.03x | 5.68x |
-| 500k NDJSON filter + compact projection (`-c`) | 114.26 ms | 51.02 ms | 630.61 ms | 2.24x | 5.52x |
-| 500k NDJSON filter + count (1w) | 83.09 ms | 223.31 ms | 522.57 ms | 0.37x | 6.29x |
-| 500k NDJSON filter + sum bytes (1w) | 91.10 ms | 242.58 ms | 536.19 ms | 0.38x | 5.89x |
-| 500k NDJSON filter + sum bytes (`-w 8`) | 27.49 ms | 239.61 ms | 540.42 ms | 0.11x | 19.66x |
-| 100k JSON array `.[]` filter + raw (`-r`) | 21.58 ms | 10.90 ms | 133.39 ms | 1.98x | 6.18x |
+| workload | Cranelift | LLVM | bjq | jq |
+|---|---:|---:|---:|---:|
+| extract -r | 70.63 | 49.56 | 44.72 | 521.11 |
+| project -c | 94.55 | 69.59 | 55.85 | 723.82 |
+| count | 64.29 | 45.71 | 275.64 | 519.14 |
+| sum | 70.65 | 48.35 | 302.72 | 552.94 |
+| sum (8 workers) | 25.99 | 23.03 | 299.86 | 552.90 |
+| array extract -r | 17.47 | 11.77 | 10.38 | 129.85 |
 
-Note on scope: `pjq` implements a focused filter, projection, and aggregation subset rather than the full `jq` programming language that `jq` and `bjq` support. On `-r`, `-c`, and `.[]`, all three tools execute the same filter expression; `pjq` runs 5.5-6.2x faster than `jq` while trailing `bjq` by 2.0-2.2x. On `--count` and `--sum`, `pjq` runs 2.7x faster than `bjq` on one worker (`8.7x` with `-w 8`) and 5.9-19.7x faster than `jq` (5.5-19.7x faster than `jq` across all six rows).
+`pjq` covers filters, projections and totals, and the other two are whole
+languages. It is 7.4 to 21.3 times as fast as `jq`. Against `bjq` it is 4.3
+times as fast on totals with one worker, and takes 1.6 to 1.7 times as long
+when it prints records (1.1 to 1.25 with LLVM).
 
 ## Testing
 

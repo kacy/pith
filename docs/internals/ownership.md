@@ -110,6 +110,15 @@ Variables:
   a continue leaves it to the next pass through the match. Without the pin,
   `match h.c: x => h.c = other` freed `x` while the arm still read it. A
   match whose arms keep storage pays nothing.
+- A match owns a subject that nothing else holds: a call's result, a literal
+  such as `match (mode, load(i))`, or a joined string
+  (`ir_match_subject_is_owned`). It releases the subject when the arm ends. If
+  the value of the match may still read the subject, the match keeps it until
+  the function exits or the match runs again (`ir_match_value_may_view`).
+- The branches of an `if` or a `match` agree on who owns the value. When one
+  branch yields a borrowed string, container, tuple or optional and another a
+  fresh one, the borrowed one takes a count, so the value reads like a call
+  result (`ir_branch_retain_kind`).
 - A module-level global's slot owns its value the same way a local
   does, so assigning one releases what it held. Nothing else would: a
   global is not in any function's exit cleanup, and the store itself

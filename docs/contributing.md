@@ -96,6 +96,9 @@ string as the language, so the block is still highlighted as Pith.
 - Self-hosted implementation: `compiler/`
 - IR parsing, IR passes, the count checker, linking and build options: `backend/shared/src/`
 - Cranelift lowering and native code generation: `backend/cranelift/src/`
+- The LLVM backend: `backend/llvm/src/` (Rust) and `backend/llvm/pith/` (Pith).
+  Both must write the same LLVM text, so a change to one goes into the other.
+  Run `make llvm-check` and `make llvm-versions-check` after it
 - Runtime support: `runtime/src/`, with its ABI tables in `runtime/abi/`
 - Native TLS and higher-level protocol work: `std/net/tls.pith`, `std/net/tls13.pith`, `std/net/tls12.pith`, `std/net/http.pith`, `std/net/http2/*.pith`, `std/net/grpc.pith`, `std/net/websocket.pith`
 - Language and diagnostic docs: `docs/`

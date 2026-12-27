@@ -2,10 +2,12 @@
 
 The Pith compiler is split in two. The self-hosted front end
 (`compiler/*.pith`) type-checks a program and lowers it to a small text IR.
-The Rust back end reads that text (`backend/shared/src/ir.rs`) and
-hands it to Cranelift for native code (`backend/cranelift/src/ir_consumer/`). This document is the contract between
-them: the instruction set, the type vocabulary, the ABI conventions, and the
-rules about what the consumer accepts and what it rejects.
+A back end, the consumer in this document, turns that text into native code.
+There are two: the default one uses Cranelift
+(`backend/cranelift/src/ir_consumer/`), and the optional one uses LLVM
+(`backend/llvm/`). This document is the contract between the front end and
+either of them: the instruction set, the type vocabulary, the ABI conventions,
+and the rules about what the consumer accepts and what it rejects.
 
 It is meant to be authoritative. When the emitter and the consumer disagree,
 one of them has a bug; this file says what the agreement is supposed to be.
@@ -311,8 +313,8 @@ label NAME cold             a branch target on a rare path, such as an error
 loc LINE                    sets the current 1-based source line for subsequent
                             instructions in the function body. Emitted sparsely
                             when the line changes; ignored by optimization and
-                            count-check passes, and lowered to Cranelift
-                            `SourceLoc` entries in the static `.rodata` line table.
+                            count-check passes. a back end writes them to the
+                            static `.rodata` line table that stack traces read.
 ```
 
 ## Count marks
@@ -593,7 +595,7 @@ IR/runtime boundary for different purposes:
 | `10` | - | `SYNC` (closure environments and kinded-local release) |
 
 **Synthesized `__*` symbol conventions.** Shared magic prefix/name agreements
-between the self-hosted emitter, the Cranelift consumer, and the count checker
+between the self-hosted emitter, the back ends, and the count checker
 are centralized in `backend/shared/src/ir_symbols.rs` (`__g_`,
 `__cc_register_tracers`, `__init_globals`, `__init_globals_`,
 `__tuple_cascade_`, `__tuple_stack_cascade_`, `__result_arg_release_`,
@@ -626,7 +628,8 @@ shapes alongside backend-native inline fast paths:
   while the consumer retains fallback dispatch for older IR tests.
 
 These are distinct from code-generation choices that belong in the back end
-regardless: the consumer inlines `bytes_get`, `bytes_get_strict`, `bytes_len`,
+regardless. The LLVM back end makes its own (see
+[its README](../backend/llvm/README.md)). The Cranelift one inlines `bytes_get`, `bytes_get_strict`, `bytes_len`,
 `bytes_read_word`, Cranelift `v128` 16-byte SIMD masks (`bytes_mask_eq16`,
 `bytes_mask_any4_16`, `bytes_mask_lt16`), `byte_buffer_{len,write_byte,write_word}`,
 `pith_bytes_data_ptr`, raw load/store helpers (`pith_load_u*`, `pith_store_u64`),
@@ -714,6 +717,7 @@ be. They are the targets for tightening, not settled behavior:
 | Combining & validating IR | `compiler/ir_driver.pith` |
 | Parsing the IR | `backend/shared/src/ir.rs` |
 | Lowering the IR to Cranelift | `backend/cranelift/src/ir_consumer/` |
+| Lowering the IR to LLVM | `backend/llvm/src/` and, in Pith, `backend/llvm/pith/` |
 | Static RC count verification | `backend/shared/src/count_check/` |
 | Shared `__*` IR symbol conventions | `backend/shared/src/ir_symbols.rs` |
 | Runtime struct/tag ABI layouts | `runtime/src/abi.rs` & `runtime/src/child_kind.rs` |

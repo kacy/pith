@@ -84,8 +84,10 @@ It is short, and it builds one program from the first line to a running server.
 
 - The compiler is written in Pith: lexer, parser, type checker, formatter,
   linter, language server and IR emitter. A Rust backend built on Cranelift
-  turns the IR into machine code. CI checks that the compiler builds an
-  identical copy of itself ([docs/architecture.md](docs/architecture.md)).
+  turns the IR into machine code. An optional LLVM backend, written in both
+  Rust and Pith, takes longer to compile and produces faster code. CI checks
+  that the compiler builds an identical copy of itself
+  ([docs/architecture.md](docs/architecture.md)).
 - The standard library has 137 modules, all in Pith, including TLS 1.2 and
   1.3, HTTP/1.1 and HTTP/2, gRPC, the Postgres and MySQL wire protocols,
   JSON, YAML, a regex engine and gzip. The cryptographic primitives come
@@ -210,9 +212,9 @@ first principles. It's *mostly* complete, and it's been the most fun I've had
 programming in a long time.
 
 I started Pith in March 2026. Along the way I tried a few backends,
-including C and Zig, before settling on Cranelift. Most of the work since
-then has gone into the standard library and the memory safety checks. The
-dated performance notes are in
+including C and Zig, before settling on Cranelift for everyday builds. Most of
+the work since then has gone into the standard library and the memory safety
+checks. The dated performance notes are in
 [docs/history/performance-log.md](docs/history/performance-log.md).
 
 ## Contributing

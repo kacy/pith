@@ -230,7 +230,9 @@ store VARNAME REG           write REG into the named variable slot.
 load REG VARNAME            read the named variable into REG.
 field REG OBJ OFFSET KIND NAME    read the field at byte OFFSET of OBJ. KIND is
                                   the field's type (drives result tracking);
-                                  NAME is for readability only.
+                                  NAME is for readability only. The word
+                                  `lasts` after NAME says that the value stays
+                                  alive until the function returns.
 field REG OBJ INDEX               legacy short form: INDEX is a field index,
                                   offset = INDEX * 8, result kind unknown.
 sstore STRUCT_REG FIELD_IDX VALUE_REG   store VALUE into field FIELD_IDX of a struct.

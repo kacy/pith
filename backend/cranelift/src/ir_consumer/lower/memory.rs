@@ -10,6 +10,7 @@ use crate::ir_consumer::instrumentation::{
     cached_data_gv, cached_func_ref, emit_sanitize_check, emit_struct_access_checks,
 };
 use crate::ir_consumer::ir_values::get_reg;
+use crate::ir_consumer::post_passes::loop_hoist::LASTING_FLAGS;
 use crate::CompileError;
 use cranelift::prelude::*;
 use cranelift_module::DataId;
@@ -186,10 +187,11 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
             obj,
             offset,
         )?;
-        let raw = self
-            .builder
-            .ins()
-            .load(types::I64, MemFlags::new(), obj, offset);
+        let flags = match parts.get(6) {
+            Some(&"lasts") => LASTING_FLAGS,
+            _ => MemFlags::new(),
+        };
+        let raw = self.builder.ins().load(types::I64, flags, obj, offset);
         self.regs.insert(reg, raw);
         Ok(())
     }

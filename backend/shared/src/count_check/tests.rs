@@ -1078,6 +1078,17 @@ fn a_field_nothing_writes_lasts_as_long_as_the_parameter_it_is_read_from() {
 }
 
 #[test]
+fn a_field_marked_as_lasting_the_call_has_to() {
+    let marked = FIELD_OF_A_PARAMETER.replace("list names\n", "list names lasts\n");
+    assert!(borrow_problems(&marked).is_empty());
+    let claims = |ir: &str| borrow_problems(ir).iter().filter(|p| p.contains("may not last")).count();
+    let written = "\nfunc change 2 void\nparam plan\nparam v\nload 1 plan\nload 2 v\nmark sets names\nsstore 1 0 2\niconst 3 0\nret 3\nendfunc\n";
+    assert_eq!(claims(&format!("{marked}{written}")), 1);
+    assert_eq!(claims(&marked.replace("load 4 names\n", "store plan 3\nload 4 names\n")), 1);
+    assert_eq!(claims(&marked.replace("param plan\n", "param other\nload 9 other\nstore plan 9\n")), 1);
+}
+
+#[test]
 fn a_field_borrow_needs_a_parameter_that_keeps_its_value() {
     let assigned = FIELD_OF_A_PARAMETER.replace("load 4 names\n", "store plan 3\nload 4 names\n");
     assert_eq!(borrow_problems(&assigned).len(), 1);

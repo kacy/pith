@@ -597,39 +597,43 @@ impl<'a, 'p> WriteAnalysis<'a, 'p> {
         }
     }
 
-    /// Whether `var` holds a field that stays put for the whole call: read
-    /// from the parameter `from`, which `f` never stores to, under a name no
-    /// store in the module writes.
+    /// Whether `var` holds nothing but fields of the parameter `from` that
+    /// last the whole call.
     fn lasts_the_call(&self, f: &Func<'a>, var: &str, from: &str) -> bool {
-        let Some(written) = &self.written_fields else {
-            return false;
-        };
-        let stores_to = |slot: &str| {
-            f.body
-                .iter()
-                .filter(|ins| ins[0] == "store" && ins.len() >= 3 && ins[1] == slot)
-                .map(|ins| ins[2])
-                .collect::<Vec<_>>()
-        };
-        let reads_from = |obj: &str| {
-            f.body
-                .iter()
-                .any(|ins| ins[0] == "load" && ins.len() >= 3 && ins[1] == obj && ins[2] == from)
-        };
-        let stored = stores_to(var);
-        f.params.contains(&from)
-            && stores_to(from).is_empty()
-            && !stored.is_empty()
-            && stored.iter().all(|value| {
+        let mut stored = stores_to(f, var).peekable();
+        stored.peek().is_some()
+            && stored.all(|value| {
                 f.body.iter().any(|ins| {
-                    ins[0] == "field"
-                        && ins.len() >= 6
-                        && ins[1] == *value
-                        && reads_from(ins[2])
-                        && !written.contains(ins[5])
+                    ins[0] == "field" && ins.get(1) == Some(&value) && self.field_lasts(f, ins, Some(from))
                 })
             })
     }
+
+    /// Whether the value that `field` reads stays put for the whole call: it is
+    /// read from a parameter (`from`, when given) that `f` never stores to,
+    /// under a name no store in the module writes.
+    fn field_lasts(&self, f: &Func<'a>, field: &[&str], from: Option<&str>) -> bool {
+        let (Some(written), Some(obj), Some(name)) = (&self.written_fields, field.get(2), field.get(5)) else {
+            return false;
+        };
+        !written.contains(name)
+            && f.body.iter().any(|ins| {
+                ins[0] == "load"
+                    && ins.len() >= 3
+                    && ins[1] == *obj
+                    && from.is_none_or(|from| ins[2] == from)
+                    && f.params.contains(&ins[2])
+                    && stores_to(f, ins[2]).next().is_none()
+            })
+    }
+}
+
+/// The values `f` stores in the slot `slot`.
+fn stores_to<'f, 'a>(f: &'f Func<'a>, slot: &'f str) -> impl Iterator<Item = &'a str> + 'f {
+    f.body
+        .iter()
+        .filter(move |ins| ins[0] == "store" && ins.len() >= 3 && ins[1] == slot)
+        .map(|ins| ins[2])
 }
 
 /// The fields written by the stores of `funcs` into structs that already
@@ -665,6 +669,12 @@ pub(super) fn check_loop_borrows_parsed(parsed: &ParsedIr<'_>) -> Vec<String> {
     let analysis = WriteAnalysis::build(parsed);
     let mut problems = Vec::new();
     for (fi, f) in parsed.funcs.iter().enumerate() {
+        // code generation relies on this word (docs/ir-contract.md)
+        for ins in f.body.iter().filter(|ins| ins[0] == "field" && ins.get(6) == Some(&"lasts")) {
+            if !analysis.field_lasts(f, ins, None) {
+                problems.push(format!("{}: `{}` claims a value that may not last the call", f.name, ins.join(" ")));
+            }
+        }
         if f.borrows.is_empty() {
             continue;
         }

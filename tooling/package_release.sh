@@ -5,6 +5,7 @@
 #   bin/pith                      the command
 #   lib/pith_main, lib/ir_driver  the self-hosted compiler and ir driver
 #   lib/ir_driver.abi             the runtime ABI stamp verified at startup
+#   lib/llvm_driver               the llvm backend, for PITH_BACKEND=llvm
 #   lib/libpith_runtime.a         the runtime every program links against
 #   std/                          the standard library
 #   docs/                         the guides, which `pith doc <topic>` shows
@@ -15,7 +16,7 @@ set -eu
 
 # Clear ambient PITH_* overrides so packaging always builds and links against
 # this checkout rather than a previously installed toolchain.
-unset PITH_HOME PITH_SELF_HOST PITH_IR_DRIVER PITH_RUNTIME_LIB PITH_NATIVE
+unset PITH_HOME PITH_SELF_HOST PITH_IR_DRIVER PITH_RUNTIME_LIB PITH_NATIVE PITH_BACKEND
 
 case "$(uname -s)" in
     Linux) os=linux ;;
@@ -37,7 +38,7 @@ asset="pith-$os-$arch"
 stage="dist/pith-$version-$os-$arch"
 
 cargo build --release --locked
-make self-host-ir-driver self-host
+make self-host-ir-driver self-host llvm-driver
 
 cli_version=$(./target/release/pith version)
 self_host_version=$(./compiler/pith_main version)
@@ -53,7 +54,8 @@ fi
 rm -rf "$stage" "dist/$asset.tar.gz" "dist/$asset.tar.gz.sha256"
 mkdir -p "$stage/bin" "$stage/lib"
 cp target/release/pith "$stage/bin/"
-cp target/release/libpith_runtime.a compiler/pith_main compiler/ir_driver "$stage/lib/"
+cp target/release/libpith_runtime.a compiler/pith_main compiler/ir_driver \
+    backend/llvm/pith/llvm_driver "$stage/lib/"
 if [ -f compiler/ir_driver.abi ]; then
     cp compiler/ir_driver.abi "$stage/lib/"
 fi

@@ -11,8 +11,8 @@ and produces faster code. `PITH_BACKEND=llvm` selects LLVM.
 | `compiler/` | Pith | frontend, tools, import resolution, type checker, concurrency analyses, and IR emitter |
 | `backend/shared/` | Rust | what does not depend on a code generator: IR parsing, dead code removal, closure optimization, static count checker, build options, and linking |
 | `backend/cranelift/` | Rust | Cranelift code generation and its passes |
-| `backend/llvm/src/` | Rust | the LLVM backend: it writes LLVM modules as text and runs the LLVM tools |
-| `backend/llvm/pith/` | Pith | the same LLVM backend in Pith, with its own closure passes |
+| `backend/llvm/pith/` | Pith | the LLVM backend: it writes LLVM modules as text and runs the LLVM tools |
+| `backend/llvm/src/` | Rust | the same LLVM backend in Rust, and what tells the Pith one about the runtime |
 | `runtime/` | Rust | the runtime library linked into every program, and its ABI tables in `runtime/abi/` |
 | `cli/` | Rust | the `pith` command |
 | `std/` | Pith | the standard library |
@@ -99,7 +99,7 @@ lower layer needs to invoke expression lowering:
 - **Cranelift lowering (`backend/cranelift/src/ir_consumer/`)**: `module.rs` (data/func declarations, startup prologue), `inliner.rs` (inlining & parallel Cranelift compilation), `symtab.rs`, `lower/{mod,calls,memory}.rs`, `arith.rs`, `ir_values.rs`, `fast_paths/{mod,bytes,cfg,closure,cstring,list,structs}.rs`, `passes/{mod,nonneg,scans}.rs`, `post_passes/{mod,float_regs,handle_checks,loop_bce,loop_cond,loop_hoist,loop_overflow,loop_poll,range_check,select_fold,stack_slot_elim}.rs`, `instrumentation.rs`
 - **LLVM lowering (`backend/llvm/`)**: `src/{program,runtime_info,loops,sizes,forks,lower,modules,traces,tools}.rs`, with a file of the same name in `pith/` for each. `src/prelude.ll` holds the runtime fast paths as LLVM IR, which both versions use. The Pith version also has `closures.pith`, `copies.pith` and `flow.pith`, its form of `closure_opt`. `src/handoff.rs` writes the runtime's layout and function table to files for it
 - **Static count checker (`backend/shared/src/count_check/`)**: `ir.rs`, `cfg.rs`, `domain.rs`, `balance/{mod,canon,transfer}.rs`, `loop_borrows.rs`, `untagged_stores.rs`
-- **Native CLI (`cli/src/`)**: `main.rs`, `args.rs`, `commands.rs`, `driver.rs` (`ir_driver` discovery, ABI staleness & bootstrap seed handling), `pipeline.rs` (object emission & linking), `toolchain.rs`, `temp_run.rs`
+- **Native CLI (`cli/src/`)**: `main.rs`, `args.rs`, `commands.rs`, `driver.rs` (`ir_driver` discovery, ABI staleness & bootstrap seed handling), `llvm_driver.rs` (the same for the LLVM backend's program), `pipeline.rs` (object emission & linking), `toolchain.rs`, `temp_run.rs`
 
 ### 4. Rust runtime & ABI (`runtime/`, `runtime/abi/`)
 

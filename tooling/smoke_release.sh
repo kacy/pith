@@ -1,7 +1,8 @@
 #!/bin/sh
 # unpack a release tarball into a scratch directory and use it from outside
 # the checkout, the way an installed toolchain is used: through a symlink on
-# PATH, with no repo std/ above the program.
+# PATH, with no repo std/ above the program. SMOKE_LLVM=1 also builds with the
+# llvm backend, which needs the llvm tools.
 set -eu
 
 tarball=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
@@ -12,7 +13,7 @@ mkdir -p "$work/home" "$work/bin" "$work/proj"
 tar -C "$work/home" -xzf "$tarball" --strip-components=1
 ln -s "$work/home/bin/pith" "$work/bin/pith"
 PATH="$work/bin:$PATH"
-unset PITH_HOME PITH_SELF_HOST PITH_IR_DRIVER PITH_RUNTIME_LIB
+unset PITH_HOME PITH_SELF_HOST PITH_IR_DRIVER PITH_RUNTIME_LIB PITH_BACKEND PITH_LLVM_DRIVER
 cd "$work/proj"
 
 cat > hello.pith <<'PITH'
@@ -33,6 +34,9 @@ test "$(pith run hello.pith)" = "hello, PITH"
 pith build hello.pith
 test "$(./hello)" = "hello, PITH"
 pith test hello.pith
+if [ "${SMOKE_LLVM:-}" = 1 ]; then
+    test "$(PITH_BACKEND=llvm pith run hello.pith)" = "hello, PITH"
+fi
 pith fmt hello.pith > /dev/null
 pith lint hello.pith > /dev/null
 test "$(pith doc markdown | head -n 1)" = "# Markdown"

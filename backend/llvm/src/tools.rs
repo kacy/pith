@@ -87,7 +87,7 @@ impl Tools {
             if !env::split_paths(path).any(|directory| directory.join(tool).is_file()) {
                 return err(format!(
                     "{tool} is not on the path. This backend needs clang, opt and llc from LLVM, and ld; \
-                     without PITH_BACKEND=llvm, pith needs none of them"
+                     without PITH_BACKEND, pith needs none of them"
                 ));
             }
         }
@@ -151,16 +151,24 @@ fn run(command: &[String], inputs: &[&Path], output: &Path) -> Result<(), Compil
 
 /// Compile a program to `dir/all.o`, and return how many functions it has.
 ///
-/// `PITH_LLVM_DRIVER` names a build of the backend's Pith version to do it with,
-/// and `PITH_LLVM_COMPARE` does it both ways and wants the same object.
-pub fn build(ir_text: &str, dir: &Path) -> Result<usize, CompileError> {
-    Tools::from_env()?.find_all(&env::var_os("PATH").unwrap_or_default())?;
-    build_objects(ir_text, dir).or_else(|error| match installed_version() {
+/// `driver` is a build of the backend's Pith version to do it with. Without one,
+/// the Rust version in this crate does it.
+pub fn build(ir_text: &str, dir: &Path, driver: Option<&Path>) -> Result<usize, CompileError> {
+    let built = match driver {
+        Some(driver) => build_with(driver, ir_text, dir),
+        None => build_here(ir_text, dir),
+    };
+    built.or_else(|error| match installed_version() {
         Some(version) if version < OLDEST_LLVM => {
             err(format!("clang is version {version}, and this backend needs LLVM {OLDEST_LLVM} or later"))
         }
         _ => Err(error),
     })
+}
+
+/// An error if a tool this backend runs is not on the path.
+pub fn check_tools() -> Result<(), CompileError> {
+    Tools::from_env()?.find_all(&env::var_os("PATH").unwrap_or_default())
 }
 
 /// The first LLVM that can read the modules: older ones don't know `range` on a
@@ -177,17 +185,17 @@ fn major_version(text: &str) -> Option<u32> {
     version.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
 }
 
-fn build_objects(ir_text: &str, dir: &Path) -> Result<usize, CompileError> {
-    let driver = setting("PITH_LLVM_DRIVER", "");
-    if driver.is_empty() {
-        return build_here(ir_text, dir);
-    }
+/// Compile with the Pith version. `PITH_LLVM_COMPARE` does it with the Rust one
+/// too, and wants the same object.
+fn build_with(driver: &Path, ir_text: &str, dir: &Path) -> Result<usize, CompileError> {
     io(handoff(shards()?)?.write(ir_text, dir), "write")?;
     io(fs::write(dir.join("tools.txt"), Tools::from_env()?.text()), "write")?;
-    let done = io(Command::new(&driver).arg("build").arg(dir).output(), &driver)?;
+    let done = io(Command::new(driver).arg("build").arg(dir).output(), driver.display())?;
+    let said = String::from_utf8_lossy(&done.stderr);
     if !done.status.success() {
-        return err(format!("{driver}: {}", String::from_utf8_lossy(&done.stderr)));
+        return err(format!("{}: {said}", driver.display()));
     }
+    eprint!("{said}");
     if env::var("PITH_LLVM_COMPARE").is_ok() {
         let here = dir.join("rust");
         io(fs::create_dir(&here), "create")?;
@@ -196,7 +204,7 @@ fn build_objects(ir_text: &str, dir: &Path) -> Result<usize, CompileError> {
             return err("the two versions of the backend wrote different objects".into());
         }
     }
-    String::from_utf8_lossy(&done.stdout).trim().parse().or_else(|_| err(format!("{driver} printed no function count")))
+    String::from_utf8_lossy(&done.stdout).trim().parse().or_else(|_| err(format!("{} printed no function count", driver.display())))
 }
 
 fn build_here(ir_text: &str, dir: &Path) -> Result<usize, CompileError> {

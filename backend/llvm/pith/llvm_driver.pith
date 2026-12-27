@@ -10,6 +10,7 @@
 # functions.
 
 import std.fs as fs
+import std.time as time
 from ir_text import ir_lines
 from modules import ModuleWriter, new_module_writer
 from program import read_program
@@ -31,9 +32,14 @@ fn emit(directory: String) -> Int!:
     return 0
 
 fn build(directory: String) -> Int!:
+    began := time.mono_millis()
     writer := read_modules(directory)!
+    written := time.mono_millis()
     tools := read_tools(directory)!
     tools.build(writer, directory)!
+    if env("PITH_LLVM_TIME") != "":
+        done := time.mono_millis()
+        print_err("llvm: emit {written - began} ms, tools {done - written} ms, {writer.modules.len()} modules")
     print("{writer.function_count()}")
     return 0
 

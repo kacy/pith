@@ -24,7 +24,7 @@ mod traces;
 
 pub use handoff::{handoff, Handoff};
 pub use modules::Shard;
-pub use tools::build;
+pub use tools::{build, check_tools};
 pub use traces::Sources;
 
 use pith_backend_shared::ir::{ir_functions, is_count_mark};

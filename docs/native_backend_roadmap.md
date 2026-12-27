@@ -70,9 +70,10 @@ The compiler also reached a self-hosting fixed point, enforced by
 ## The LLVM backend in Pith
 
 LLVM reads its input as text, so a backend for it needs no library and can be
-written in any language. `backend/llvm/pith/` is a complete one in Pith. It reads
-the same text IR as the Rust version in `backend/llvm/src/`, writes the same modules
-byte for byte, and runs the same LLVM commands. `make llvm-versions-check` compares
+written in any language. `backend/llvm/pith/` is a complete one in Pith, and
+`PITH_BACKEND=llvm` uses it. It reads the same text IR as the Rust version in
+`backend/llvm/src/`, writes the same modules byte for byte, and runs the same LLVM
+commands. `make llvm-versions-check` compares
 the two on every program in the repository.
 
 What has moved:
@@ -83,8 +84,7 @@ What has moved:
 
 What is still open:
 
-- The Rust version is the default. `PITH_LLVM_DRIVER` selects the Pith one, which
-  has to be built first.
+- The Rust version is still there, as `PITH_BACKEND=llvm-rust`.
 - The static count checker is in Rust.
 - The final link with the runtime is in Rust.
 - The runtime's object layouts and function table are defined in Rust.

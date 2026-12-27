@@ -1,6 +1,7 @@
 //! Source → text IR → contract validation → Cranelift object → linked binary.
 
 use crate::driver::{bootstrap_ir_driver_from_seed, find_ir_driver, ir_runtime_abi, IR_ABI_PREFIX};
+use crate::llvm_driver::find_llvm_driver;
 use crate::temp_run::{describe_exit, TempBuildDir};
 use crate::toolchain::{apply_compiler_env, combined_output, safe_arg_path};
 use pith_backend_shared::runtime_table::RUNTIME_ABI;
@@ -125,9 +126,10 @@ pub(crate) fn object_from_ir(ir_text: &str) -> Result<(Vec<u8>, usize), String> 
     pith_backend_shared::count_check::check_from_env(ir_text).map_err(|e| format!("Error compiling: {}", e))?;
 
     match env::var("PITH_BACKEND").as_deref() {
-        Ok("llvm") => return llvm_object(ir_text),
+        Ok("llvm") => return llvm_object(ir_text, true),
+        Ok("llvm-rust") => return llvm_object(ir_text, false),
         Ok("cranelift" | "") | Err(_) => {}
-        Ok(other) => return Err(format!("PITH_BACKEND is '{other}'; it can be 'cranelift' or 'llvm'")),
+        Ok(other) => return Err(format!("PITH_BACKEND is '{other}'; it can be 'cranelift', 'llvm' or 'llvm-rust'")),
     }
 
     let mut codegen = create_codegen().map_err(|e| format!("Error creating codegen: {}", e))?;
@@ -169,18 +171,21 @@ pub(crate) fn write_and_link(bytes: &[u8], obj_path: &str, exe_path: &str) -> Re
     Ok(())
 }
 
-/// Compile through the experimental LLVM backend, which works in files.
-fn llvm_object(ir_text: &str) -> Result<(Vec<u8>, usize), String> {
+/// Compile through the experimental LLVM backend, which works in files. It has a
+/// version in Pith, which is a program of its own, and one in Rust.
+fn llvm_object(ir_text: &str, in_pith: bool) -> Result<(Vec<u8>, usize), String> {
     if !has_functions(ir_text) {
         return Err("Error compiling: the IR has no functions".into());
     }
+    pith_backend_llvm::check_tools().map_err(|e| e.to_string())?;
+    let driver = in_pith.then(find_llvm_driver).transpose()?;
     let keep = env::var("PITH_LLVM_KEEP").is_ok();
     let private = TempBuildDir::create(&env::temp_dir(), keep).map_err(|e| e.to_string())?;
     let dir = private.path();
     if keep {
         eprintln!("llvm: keeping {}", dir.display());
     }
-    let functions = pith_backend_llvm::build(ir_text, dir).map_err(|e| e.to_string())?;
+    let functions = pith_backend_llvm::build(ir_text, dir, driver.as_deref()).map_err(|e| e.to_string())?;
     let bytes = fs::read(dir.join("all.o")).map_err(|e| e.to_string())?;
     Ok((bytes, functions))
 }

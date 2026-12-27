@@ -265,6 +265,7 @@ pub(crate) fn print_usage() {
     println!("  PITH_SELF_HOST    Path to self-hosted compiler (default: compiler/pith_main in this checkout)");
     println!("  PITH_IR_DRIVER    Path to the IR driver (default: compiler/ir_driver in this checkout)");
     println!("  PITH_DUMP_IR      Path to dump combined IR text (for debugging)");
+    println!("  PITH_BACKEND      Set to llvm to compile with LLVM, for faster programs and slower builds (default: cranelift)");
     println!("  PITH_CPU          Set to native to compile for this machine's CPU only (default: baseline, any CPU of this architecture)");
     println!("  PITH_HASH_SEED    A number that fixes the order maps and sets iterate in (default: random per run)");
 }

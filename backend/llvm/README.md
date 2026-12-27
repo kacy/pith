@@ -10,12 +10,11 @@ LLVM modules, which the LLVM tools compile in parallel and `ld -r` joins into on
 
 ## Two versions
 
-There is one version in Rust and one in Pith. The Rust one is used unless you ask for the
-other.
+There is one version in Pith, which is used by default, and one in Rust.
 
 | | Rust, in `src/` | Pith, in `pith/` |
 |---|---|---|
-| Use it with | `PITH_BACKEND=llvm` | `PITH_BACKEND=llvm` and `PITH_LLVM_DRIVER=<path>` |
+| Use it with | `PITH_BACKEND=llvm-rust` | `PITH_BACKEND=llvm` |
 | Reading a program | `program.rs`, `runtime_info.rs` | `program.pith`, `ir_text.pith`, `runtime_info.pith` |
 | Lowering | `lower.rs` | `lower.pith`, `inline_calls.pith` |
 | Loops with one check for many passes | `loops.rs`, `sizes.rs` | `loops.pith`, `sizes.pith` |
@@ -25,13 +24,9 @@ other.
 | Stack trace tables | `traces.rs` | `traces.pith` |
 | Running the LLVM tools | `tools.rs` | `tools.pith` |
 
-To use the Pith version, build it first:
-
-```sh
-pith build backend/llvm/pith/llvm_driver.pith
-export PITH_BACKEND=llvm PITH_LLVM_DRIVER=$PWD/backend/llvm/pith/llvm_driver
-pith build app.pith
-```
+The Pith version is a program, `llvm_driver`. A release has it in `lib/`. In a checkout,
+`pith` builds it with Cranelift the first time that it is needed, and again when its
+sources change, which takes less than a second.
 
 The two versions must write the same modules, byte for byte. When you change one, change
 the other, and then run `make llvm-versions-check`. It compares them on every program in
@@ -46,18 +41,17 @@ commands.
 
 | Variable | Effect |
 |---|---|
-| `PITH_LLVM_DRIVER` | The build of the Pith version to use |
-| `PITH_LLVM_COMPARE` | With `PITH_LLVM_DRIVER`: compile with both versions, and stop if the objects differ |
+| `PITH_LLVM_DRIVER` | Another build of `llvm_driver` to use |
+| `PITH_LLVM_COMPARE` | Compile with both versions, and stop if the objects differ |
 | `PITH_LLVM_OPT` | Optimization level, `-O2` by default |
 | `PITH_LLVM_FLAGS` | More arguments for `clang` |
 | `PITH_LLVM_SHARDS` | Number of modules. The default depends on the size of the program |
 | `PITH_LLVM_JOBS` | Number of LLVM commands that run at once. The default is the number of cores |
 | `PITH_LLVM_KEEP` | Keep the directory with the modules, and print its path |
-| `PITH_LLVM_TIME` | Print how long each stage took (Rust version only) |
+| `PITH_LLVM_TIME` | Print how long writing the modules and running the LLVM tools took |
 
 ## Checks
 
 - `make llvm-versions-check` compares the two versions.
-- `make llvm-check` runs the test suites on this backend. Set `PITH_LLVM_DRIVER` to run
-  them on the Pith version, and `PITH_LLVM_COMPARE` as well to compile every program
-  with both.
+- `make llvm-check` runs the test suites on this backend. Set `PITH_LLVM_COMPARE` to
+  compile every program with both versions.

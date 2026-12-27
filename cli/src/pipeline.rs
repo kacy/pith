@@ -54,7 +54,7 @@ pub(crate) fn get_ir_from_compiler(path: &str, emit_tests: bool) -> Result<Strin
     // a clean exit with no emitted functions means the driver died
     // silently (an emitter bug); linking would fail later with a
     // baffling "undefined reference to main"
-    if !ir.lines().any(|l| l.starts_with("func ")) {
+    if !has_functions(&ir) {
         return Err(format!(
             "Error getting IR: IR driver exited cleanly but emitted no functions for {} ({} bytes of IR) — this is a compiler bug, not a problem in your program",
             path,
@@ -62,6 +62,10 @@ pub(crate) fn get_ir_from_compiler(path: &str, emit_tests: bool) -> Result<Strin
         ));
     }
     Ok(ir)
+}
+
+fn has_functions(ir_text: &str) -> bool {
+    ir_text.lines().any(|l| l.starts_with("func "))
 }
 
 /// What to print when the IR driver fails with output. A diagnostic about the
@@ -164,6 +168,9 @@ pub(crate) fn write_and_link(bytes: &[u8], obj_path: &str, exe_path: &str) -> Re
 
 /// Compile through the experimental LLVM backend, which works in files.
 fn llvm_object(ir_text: &str) -> Result<(Vec<u8>, usize), String> {
+    if !has_functions(ir_text) {
+        return Err("Error compiling: the IR has no functions".into());
+    }
     let keep = env::var("PITH_LLVM_KEEP").is_ok();
     let private = TempBuildDir::create(&env::temp_dir(), keep).map_err(|e| e.to_string())?;
     let dir = private.path();

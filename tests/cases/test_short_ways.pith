@@ -1,0 +1,94 @@
+# branches with two short ways after an `elif`. a compiler can run both ways and
+# keep one result, so nothing the other way does may show, not even an overflow.
+
+LAST := 9223372036854775807
+
+mut hits := 0
+
+# step through two sorted lists
+fn common(a: List[Int], b: List[Int]) -> String:
+    mut i := 0
+    mut j := 0
+    mut same := 0
+    while i < a.len() and j < b.len():
+        if a[i] == b[j]:
+            same = same + 1
+            i = i + 1
+            j = j + 1
+        elif a[i] < b[j]:
+            i = i + 1
+        else:
+            j = j + 1
+    return "{same} {i} {j}"
+
+# the ways set one variable
+fn walk(steps: List[Int]) -> Int:
+    mut at := 0
+    for step in steps:
+        if step == 0:
+            at = at * 2
+        elif step > 0:
+            at = at + 1
+        else:
+            at = at - 1
+    return at
+
+# there is no else
+fn signs(values: List[Int]) -> String:
+    mut zero := 0
+    mut low := 0
+    for value in values:
+        if value == 0:
+            zero = zero + 1
+        elif value < 0:
+            low = low + 1
+    return "{zero} {low}"
+
+# the way not taken would overflow
+fn up_to_last(start: Int, wanted: List[Bool]) -> String:
+    mut n := start
+    mut kept := 0
+    for go in wanted:
+        if n == 0:
+            n = start
+        elif go and n < LAST:
+            n = n + 1
+        else:
+            kept = kept + 1
+    return "{n} {kept}"
+
+fn full(n: Int, wanted: Bool) -> Int:
+    mut sum := n
+    mut other := 0
+    if n == 3:
+        other = 5
+    elif wanted:
+        sum = sum + 1
+    else:
+        other = other + 1
+    return sum - other
+
+# one way sets a global
+fn count_hits(values: List[Int]) -> Int:
+    mut misses := 0
+    for value in values:
+        if value == 7:
+            continue
+        elif value > 7:
+            hits = hits + 1
+        else:
+            misses = misses + 1
+    return misses
+
+fn main():
+    print(common([1, 3, 5, 7, 9, 10, 40], [2, 3, 4, 7, 10, 11]))
+    print(common([], [1]))
+    print("{walk([1, 1, 0, 1, 0 - 4, 0, 0 - 1])}")
+    print(signs([0, 1, 0 - 1, 0, 0 - 9, 4, 0 - 2]))
+    print(up_to_last(LAST - 1, [true, true, false, true]))
+    print("{full(LAST, false)} {full(4, true)} {full(3, true)}")
+    print("{count_hits([7, 8, 9, 1, 7, 2, 80])} {hits}")
+    mut long: List[Int] := []
+    for i in 0..3000:
+        long.push(i * 7 % 13 - 6)
+    print("{signs(long)} {walk(long)} {common(long, [0 - 6, 6])}")

@@ -12,7 +12,7 @@ backend is the reason for the tool. It splits a counted loop into batches, and a
 batch runs without bounds or overflow checks when one test ahead of it shows
 that none can fail. The generated loops aim at that test: an index a little
 ahead of the counter, a list the loop also writes, a sum that just fits, a loop
-that stops early.
+that stops early, an `elif` whose short ways may both run.
 
 Each program calls its functions with several sizes, bounds and values, some of
 them past the end of a list or near the limits of `Int`. It prints the result, a

@@ -97,8 +97,18 @@ fn gen_block(scope: Scope, indent: String, statements: Int) -> String:
         block = block + gen_statement(scope, indent)
     return block
 
+## a step so short that a backend may take it whether its branch is taken or not.
+fn gen_step(indent: String) -> String:
+    target := pick("t|t|u|v|shared")
+    return "{indent}{INDENT}{target} = {target} {pick("+|-")} {pick("1|1|2|a|t|9223372036854775807")}\n"
+
 fn gen_if(scope: Scope, indent: String) -> String:
     mut block := "{indent}if {gen_condition(scope)}:\n" + gen_block(scope, indent + INDENT, rand.int(1, 2))
+    if rand.chance(35):
+        block = block + "{indent}elif {gen_condition(scope)}:\n" + gen_step(indent)
+        if rand.chance(70):
+            block = block + "{indent}else:\n" + gen_step(indent)
+        return block
     if rand.chance(30):
         block = block + "{indent}else:\n" + gen_block(scope, indent + INDENT, 1)
     return block

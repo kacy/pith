@@ -1,0 +1,57 @@
+# a file call that does not return holds at most the task that made it. a read
+# of a named pipe waits until something is written, and tasks that already ran
+# on every worker must still be woken and run in the meantime.
+import std.fs as fs
+import std.os.path as path
+
+fn echo(asks: Channel[Int], answers: Channel[Int], file: String):
+    while let n = asks.recv():
+        text := fs.read(file) catch "failed"
+        answers.send(n + text.len())
+
+fn read_pipe(pipe: String, started: Channel[Bool]) -> String:
+    started.send(true)
+    return fs.read(pipe) catch "failed"
+
+# send every task 50 numbers and add up the answers.
+fn ask_all(asks: List[Channel[Int]], answers: Channel[Int]) -> Int:
+    mut total := 0
+    for round in 0..50:
+        for ask in asks:
+            ask.send(round)
+        for _ in asks:
+            if let answer = answers.recv():
+                total += answer
+    return total
+
+fn main() -> Int!:
+    root := fs.make_temp_dir("pith-blocked-call-")!
+    defer fs.remove_tree(root)
+    file := path.join(root, "file")
+    fs.write(file, "seven..")!
+    pipe := path.join(root, "pipe")
+    exec_output("mkfifo {pipe}")
+
+    answers := Channel[Int](256)
+    mut asks: List[Channel[Int]] := []
+    mut tasks: List[Task[Void]] := []
+    for i in 0..64:
+        ask := Channel[Int](4)
+        asks.push(ask)
+        tasks.push(spawn echo(ask, answers, file))
+
+    print("before {ask_all(asks, answers)}")
+
+    started := Channel[Bool](1)
+    reader := spawn read_pipe(pipe, started)
+    _started := started.recv()
+
+    print("during {ask_all(asks, answers)}")
+
+    fs.write(pipe, "written at last")!
+    print("after {await reader}")
+    for ask in asks:
+        ask.close()
+    for t in tasks:
+        await t
+    return 0

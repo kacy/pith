@@ -155,6 +155,29 @@ fn run(command: &[String], inputs: &[&Path], output: &Path) -> Result<(), Compil
 /// and `PITH_LLVM_COMPARE` does it both ways and wants the same object.
 pub fn build(ir_text: &str, dir: &Path) -> Result<usize, CompileError> {
     Tools::from_env()?.find_all(&env::var_os("PATH").unwrap_or_default())?;
+    build_objects(ir_text, dir).or_else(|error| match installed_version() {
+        Some(version) if version < OLDEST_LLVM => {
+            err(format!("clang is version {version}, and this backend needs LLVM {OLDEST_LLVM} or later"))
+        }
+        _ => Err(error),
+    })
+}
+
+/// The first LLVM that can read the modules: older ones don't know `range` on a
+/// call.
+const OLDEST_LLVM: u32 = 19;
+
+fn installed_version() -> Option<u32> {
+    let done = Command::new("clang").arg("--version").output().ok()?;
+    major_version(&String::from_utf8_lossy(&done.stdout))
+}
+
+fn major_version(text: &str) -> Option<u32> {
+    let version = text.split_once("clang version ")?.1;
+    version.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+}
+
+fn build_objects(ir_text: &str, dir: &Path) -> Result<usize, CompileError> {
     let driver = setting("PITH_LLVM_DRIVER", "");
     if driver.is_empty() {
         return build_here(ir_text, dir);
@@ -196,5 +219,12 @@ mod tests {
         let tools = Tools::from_env().unwrap();
         let problem = tools.find_all(OsStr::new("/nowhere")).unwrap_err().to_string();
         assert!(problem.contains("clang is not on the path"), "{problem}");
+    }
+
+    #[test]
+    fn versions_are_read_from_what_clang_prints() {
+        assert_eq!(major_version("Ubuntu clang version 18.1.3 (1ubuntu1)\nTarget: x86_64"), Some(18));
+        assert_eq!(major_version("clang version 23.1.5"), Some(23));
+        assert_eq!(major_version("gcc 16"), None);
     }
 }

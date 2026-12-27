@@ -11,8 +11,7 @@ use cranelift::codegen::flowgraph::ControlFlowGraph;
 use cranelift::codegen::ir::condcodes::{CondCode, IntCC};
 use cranelift::codegen::ir::instructions::BlockArg;
 use cranelift::codegen::ir::{
-    Block, BlockCall, Function, Inst, InstBuilder, InstructionData, Opcode, Type, Value, ValueDef,
-    types,
+    Block, BlockCall, Function, Inst, InstBuilder, InstructionData, Opcode, Value, ValueDef, types,
 };
 use cranelift::codegen::loop_analysis::{Loop, LoopAnalysis};
 use std::collections::{HashMap, HashSet};
@@ -381,50 +380,30 @@ impl Dropped {
     }
 }
 
-/// The copies of blocks and of the values they define.
-struct Copies {
-    blocks: HashMap<Block, Block>,
-    values: HashMap<Value, Value>,
-}
-
-impl Copies {
-    fn value(&self, func: &Function, v: Value) -> Value {
-        let v = func.dfg.resolve_aliases(v);
-        self.values.get(&v).copied().unwrap_or(v)
-    }
-
-    fn target(&self, func: &Function, call: BlockCall) -> (Block, Vec<BlockArg>) {
-        let pool = &func.dfg.value_lists;
-        let block = call.block(pool);
-        let args = call.args(pool).map(|arg| match arg {
-            BlockArg::Value(v) => BlockArg::Value(self.value(func, v)),
-            other => other,
-        });
-        (
-            self.blocks.get(&block).copied().unwrap_or(block),
-            args.collect(),
-        )
-    }
-}
-
-/// Append a copy of `inst`, which reads the same values.
-fn append_same(func: &mut Function, inst: Inst, block: Block) -> Inst {
-    let place = func.srclocs[inst];
-    if let InstructionData::Call { func_ref, .. } = func.dfg.insts[inst] {
-        // the arguments of a call are in a list that a plain copy would share
-        let args = func.dfg.inst_args(inst).to_vec();
-        let place = place.expand(func.params.base_srcloc());
-        let mut cur = FuncCursor::new(func).at_bottom(block);
-        cur.set_srcloc(place);
-        return cur.ins().call(func_ref, &args);
-    }
-    let data = func.dfg.insts[inst];
-    let ty = func.dfg.ctrl_typevar(inst);
-    let copy = func.dfg.make_inst(data);
-    func.dfg.make_inst_results(copy, ty);
-    func.srclocs[copy] = place;
-    func.layout.append_inst(copy, block);
+/// A copy of `inst` that reads what `values` has for a value in its place. It is not
+/// in a block yet.
+pub(super) fn copy_inst(func: &mut Function, inst: Inst, values: &HashMap<Value, Value>) -> Inst {
+    let copy = func.dfg.clone_inst(inst);
+    func.srclocs[copy] = func.srclocs[inst];
+    read_copies(func, copy, values);
     copy
+}
+
+/// Make `inst` read what `values` has for a value in its place.
+fn read_copies(func: &mut Function, inst: Inst, values: &HashMap<Value, Value>) {
+    func.dfg
+        .map_inst_values(inst, |v| values.get(&v).copied().unwrap_or(v));
+}
+
+/// A jump to where the `brif` in `branch` goes when its condition is `if_true`.
+fn one_way(func: &mut Function, branch: Inst, if_true: bool) -> Inst {
+    let taken = destinations(func, branch)[usize::from(!if_true)];
+    let destination = taken.deep_clone(&mut func.dfg.value_lists);
+    let opcode = Opcode::Jump;
+    func.dfg.make_inst(InstructionData::Jump {
+        opcode,
+        destination,
+    })
 }
 
 /// Copy `blocks` to the place behind `after`, without what is `dropped`, and answer
@@ -436,10 +415,8 @@ pub(super) fn copy_blocks(
     after: Block,
     dropped: &Dropped,
 ) -> Block {
-    let mut copies = Copies {
-        blocks: HashMap::new(),
-        values: HashMap::new(),
-    };
+    let mut new_blocks: HashMap<Block, Block> = HashMap::new();
+    let mut new_values: HashMap<Value, Value> = HashMap::new();
     let mut last = after;
     for &block in blocks {
         let copy = func.dfg.make_block();
@@ -448,106 +425,82 @@ pub(super) fn copy_blocks(
             func.layout.set_cold(copy);
         }
         last = copy;
-        copies.blocks.insert(block, copy);
+        new_blocks.insert(block, copy);
         for param in func.dfg.block_params(block).to_vec() {
-            let ty: Type = func.dfg.value_type(param);
-            copies
-                .values
-                .insert(param, func.dfg.append_block_param(copy, ty));
+            let ty = func.dfg.value_type(param);
+            new_values.insert(param, func.dfg.append_block_param(copy, ty));
+        }
+    }
+
+    let mut made: Vec<Inst> = Vec::new();
+    for &block in blocks {
+        let branch = func.layout.last_inst(block);
+        let insts: Vec<Inst> = func.layout.block_insts(block).collect();
+        for inst in insts {
+            if dropped.insts.contains(&inst) {
+                continue;
+            }
+            let copy = match dropped.branches.get(&block) {
+                Some(&if_true) if Some(inst) == branch => one_way(func, inst, if_true),
+                _ => func.dfg.clone_inst(inst),
+            };
+            func.srclocs[copy] = func.srclocs[inst];
+            func.layout.append_inst(copy, new_blocks[&block]);
+            let results = func.dfg.inst_results(inst).iter();
+            new_values.extend(
+                results
+                    .copied()
+                    .zip(func.dfg.inst_results(copy).iter().copied()),
+            );
+            made.push(copy);
         }
     }
 
     // a block can come ahead of one whose values it reads, so what the copies read
-    // is only filled in once all of them are there
-    let mut made: Vec<Inst> = Vec::new();
-    for &block in blocks {
-        let insts: Vec<Inst> = func.layout.block_insts(block).collect();
-        let Some((_, body)) = insts.split_last() else {
-            continue;
-        };
-        for &inst in body.iter().filter(|inst| !dropped.insts.contains(inst)) {
-            let copy = append_same(func, inst, copies.blocks[&block]);
-            let results = func
-                .dfg
-                .inst_results(inst)
-                .iter()
-                .zip(func.dfg.inst_results(copy));
-            copies
-                .values
-                .extend(results.map(|(&of, &result)| (of, result)));
-            made.push(copy);
-        }
-    }
+    // is only filled in now that all of them are there
     for inst in made {
-        func.dfg
-            .map_inst_values(inst, |v| copies.values.get(&v).copied().unwrap_or(v));
-    }
-
-    for &block in blocks {
-        if let Some(branch) = func.layout.last_inst(block) {
-            copy_branch(
-                func,
-                &copies,
-                branch,
-                copies.blocks[&block],
-                dropped.branches.get(&block),
-            );
+        read_copies(func, inst, &new_values);
+        let dfg = &mut func.dfg;
+        let calls =
+            dfg.insts[inst].branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables);
+        for call in calls {
+            if let Some(&copy) = new_blocks.get(&call.block(&dfg.value_lists)) {
+                call.set_block(copy, &mut dfg.value_lists);
+            }
         }
     }
-    copies.blocks[&header]
+    new_blocks[&header]
 }
 
-/// End `block` with a copy of `branch`. `goes` is set for one that goes one way.
-fn copy_branch(
-    func: &mut Function,
-    copies: &Copies,
-    branch: Inst,
-    block: Block,
-    goes: Option<&bool>,
-) {
-    let data = func.dfg.insts[branch];
-    let place = func.srclocs[branch].expand(func.params.base_srcloc());
-    let jump = match (data, goes) {
-        (InstructionData::Jump { destination, .. }, _) => Some(destination),
-        (InstructionData::Brif { blocks: arms, .. }, Some(&if_true)) => {
-            Some(arms[usize::from(!if_true)])
-        }
-        _ => None,
-    };
-    if let Some(call) = jump {
-        let (target, args) = copies.target(func, call);
-        let mut cur = FuncCursor::new(func).at_bottom(block);
-        cur.set_srcloc(place);
-        cur.ins().jump(target, &args);
-        return;
+/// A test that is worked out one condition at a time.
+pub(super) struct Test<'a, 'f> {
+    pub cur: &'a mut FuncCursor<'f>,
+    holds: Option<Value>,
+}
+
+impl<'a, 'f> Test<'a, 'f> {
+    pub fn new(cur: &'a mut FuncCursor<'f>) -> Self {
+        Test { cur, holds: None }
     }
-    match data {
-        InstructionData::Brif {
-            arg,
-            blocks: [if_true, if_false],
-            ..
-        } => {
-            let cond = copies.value(func, arg);
-            let (true_block, true_args) = copies.target(func, if_true);
-            let (false_block, false_args) = copies.target(func, if_false);
-            let mut cur = FuncCursor::new(func).at_bottom(block);
-            cur.set_srcloc(place);
-            cur.ins()
-                .brif(cond, true_block, &true_args, false_block, &false_args);
-        }
-        InstructionData::MultiAry {
-            opcode: Opcode::Return,
-            ..
-        } => {
-            let results = func.dfg.inst_args(branch).iter();
-            let results: Vec<Value> = results.map(|&v| copies.value(func, v)).collect();
-            let mut cur = FuncCursor::new(func).at_bottom(block);
-            cur.set_srcloc(place);
-            cur.ins().return_(&results);
-        }
-        // what is left of `can_clone_inst` is a trap, which reads nothing
-        _ => {
-            append_same(func, branch, block);
+
+    pub fn and(&mut self, cond: Value) {
+        self.holds = Some(match self.holds {
+            Some(holds) => self.cur.ins().band(holds, cond),
+            None => cond,
+        });
+    }
+
+    /// The whole test. One without a condition holds.
+    pub fn holds(self) -> Value {
+        self.holds
+            .unwrap_or_else(|| self.cur.ins().iconst(types::I8, 1))
+    }
+
+    /// Whether `cond` or the whole test holds.
+    pub fn or(self, cond: Value) -> Value {
+        match self.holds {
+            Some(holds) => self.cur.ins().bor(cond, holds),
+            None => self.holds(),
         }
     }
 }

@@ -33,6 +33,8 @@ use cranelift::codegen::loop_analysis::{Loop, LoopAnalysis};
 use pith_runtime::abi::{BYTES_MAGIC_OFFSET, CSTRING_MAGIC_OFFSET, CSTRING_STATIC_MAGIC, LIST_MAGIC};
 use std::collections::{HashMap, HashSet};
 
+use super::counted_loop::copy_inst;
+
 /// The flags the codegen puts on a list or bytes header read, and the mark
 /// this pass looks for. The table region keeps Cranelift's redundant-load pass
 /// from treating element stores as writes to a header while still letting
@@ -2057,17 +2059,9 @@ fn try_guarded_preheader(
     func.layout.insert_block_after(guarded_preheader, entry);
 
     for &orig in pure_header_insts {
-        let data = func.dfg.insts[orig].clone();
-        let ctrl_ty = func.dfg.ctrl_typevar(orig);
-        let orig_res = func.dfg.inst_results(orig)[0];
-        let loc = func.srclocs[orig];
-        let new_inst = func.dfg.make_inst(data);
-        func.dfg.make_inst_results(new_inst, ctrl_ty);
-        func.dfg
-            .map_inst_values(new_inst, |v| sub.get(&v).copied().unwrap_or(v));
-        func.srclocs[new_inst] = loc;
+        let new_inst = copy_inst(func, orig, &sub);
         func.layout.insert_inst(new_inst, entry_term);
-        sub.insert(orig_res, func.dfg.inst_results(new_inst)[0]);
+        sub.insert(func.dfg.first_result(orig), func.dfg.first_result(new_inst));
     }
 
     // Thread any escaped `header` defs through new block params on `exit_block`.

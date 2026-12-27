@@ -28,7 +28,9 @@ use cranelift::codegen::ir::{
 use cranelift::codegen::loop_analysis::{Loop, LoopAnalysis};
 use std::collections::{HashMap, HashSet};
 
-use super::counted_loop::{Counter, Dropped, Entry, Escapes, Flow, copy_blocks, value_def_block};
+use super::counted_loop::{
+    Counter, Dropped, Entry, Escapes, Flow, Test, copy_blocks, value_def_block,
+};
 use super::loop_hoist::{const_i64, function_trivial_copies, resolve_copy};
 
 /// Maximum basic blocks in an innermost loop considered for overflow versioning.
@@ -283,14 +285,14 @@ struct AccumInfo {
 
 fn collect_monotonic_accums(
     func: &Function,
-    cfg: &ControlFlowGraph,
-    loops: &LoopAnalysis,
+    flow: Flow<'_>,
     lp: Loop,
-    header: Block,
+    counter: &Counter,
     entry_args: &[Value],
-    iv_idx: usize,
     copies: &HashMap<Value, Value>,
 ) -> HashMap<Value, AccumInfo> {
+    let Flow { cfg, loops, .. } = flow;
+    let (header, iv_idx) = (counter.header, counter.index);
     let header_params: Vec<Value> = func.dfg.block_params(header).to_vec();
     let mut out = HashMap::new();
 
@@ -536,78 +538,171 @@ fn match_eliminable_overflow_trap(
     None
 }
 
-/// Multiply two unsigned `u64` values and verify the exact 128-bit product fits
-/// in signed `[0, i64::MAX]`.
-fn emit_checked_nonneg_mul(cur: &mut FuncCursor<'_>, a: Value, b: Value) -> (Value, Value) {
-    let hi = cur.ins().umulhi(a, b);
-    let lo = cur.ins().imul(a, b);
-    let hi_zero = cur.ins().icmp_imm(IntCC::Equal, hi, 0);
-    let lo_nonneg = cur.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, lo, 0);
-    let ok = cur.ins().band(hi_zero, lo_nonneg);
-    (lo, ok)
-}
-
-/// Add two values in `[0, i64::MAX]` and verify their exact sum stays in `[0, i64::MAX]`.
-fn emit_checked_nonneg_add(cur: &mut FuncCursor<'_>, a: Value, b: Value) -> (Value, Value) {
-    let sum = cur.ins().iadd(a, b);
-    let ok = cur.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, sum, 0);
-    (sum, ok)
-}
-
-/// Emit `bound(max_iv) <= limit` (and non-negativity of any `inv_bias`),
-/// ANDing all checks into `acc_ok`.
-fn emit_bound_le(
-    cur: &mut FuncCursor<'_>,
-    bound: &NonnegBound,
-    max_iv: Value,
-    limit: i64,
-    mut acc_ok: Value,
-) -> Value {
-    let mut cur_sum: Option<Value> = if bound.coeff == 0 {
-        None
-    } else if bound.coeff == 1 {
-        Some(max_iv)
-    } else {
-        let cv = cur.ins().iconst(types::I64, bound.coeff);
-        let (p, ok) = emit_checked_nonneg_mul(cur, max_iv, cv);
-        acc_ok = cur.ins().band(acc_ok, ok);
-        Some(p)
-    };
-
-    if bound.const_bias > 0 {
-        let bv = cur.ins().iconst(types::I64, bound.const_bias);
-        cur_sum = Some(match cur_sum {
-            Some(s) => {
-                let (s2, ok) = emit_checked_nonneg_add(cur, s, bv);
-                acc_ok = cur.ins().band(acc_ok, ok);
-                s2
-            }
-            None => bv,
-        });
+/// Arithmetic on values from 0 up, in a test that only holds when nothing wraps.
+impl Test<'_, '_> {
+    fn at_least_0(&mut self, v: Value) {
+        let at_least_0 = IntCC::SignedGreaterThanOrEqual;
+        let holds = self.cur.ins().icmp_imm(at_least_0, v, 0);
+        self.and(holds);
     }
 
-    if let Some(inv) = bound.inv_bias {
-        let inv_nn = cur.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, inv, 0);
-        acc_ok = cur.ins().band(acc_ok, inv_nn);
-        cur_sum = Some(match cur_sum {
-            Some(s) => {
-                let (s2, ok) = emit_checked_nonneg_add(cur, s, inv);
-                acc_ok = cur.ins().band(acc_ok, ok);
-                s2
-            }
-            None => inv,
-        });
+    fn mul(&mut self, a: Value, b: Value) -> Value {
+        let high = self.cur.ins().umulhi(a, b);
+        let product = self.cur.ins().imul(a, b);
+        let no_high = self.cur.ins().icmp_imm(IntCC::Equal, high, 0);
+        let at_least_0 = IntCC::SignedGreaterThanOrEqual;
+        let no_sign = self.cur.ins().icmp_imm(at_least_0, product, 0);
+        let fits = self.cur.ins().band(no_high, no_sign);
+        self.and(fits);
+        product
     }
 
-    if limit < i64::MAX {
-        if let Some(s) = cur_sum {
-            let le = cur.ins().icmp_imm(IntCC::SignedLessThanOrEqual, s, limit);
-            acc_ok = cur.ins().band(acc_ok, le);
+    fn mul_const(&mut self, a: Value, by: i64) -> Value {
+        let by = self.cur.ins().iconst(types::I64, by);
+        self.mul(a, by)
+    }
+
+    fn add(&mut self, a: Value, b: Value) -> Value {
+        let sum = self.cur.ins().iadd(a, b);
+        self.at_least_0(sum);
+        sum
+    }
+
+    /// `a + b`, or just `b` when there is no `a`.
+    fn add_to(&mut self, a: Option<Value>, b: Value) -> Value {
+        match a {
+            Some(a) => self.add(a, b),
+            None => b,
         }
     }
-    acc_ok
+
+    /// `bound` is at most `limit` for a counter of `last`, and so for any before it.
+    fn stays_below(&mut self, bound: &NonnegBound, last: Value, limit: i64) {
+        let mut sum = match bound.coeff {
+            0 => None,
+            1 => Some(last),
+            coeff => Some(self.mul_const(last, coeff)),
+        };
+        if bound.const_bias > 0 {
+            let bias = self.cur.ins().iconst(types::I64, bound.const_bias);
+            sum = Some(self.add_to(sum, bias));
+        }
+        if let Some(bias) = bound.inv_bias {
+            self.at_least_0(bias);
+            sum = Some(self.add_to(sum, bias));
+        }
+        if let (Some(sum), true) = (sum, limit < i64::MAX) {
+            let at_most = IntCC::SignedLessThanOrEqual;
+            let fits = self.cur.ins().icmp_imm(at_most, sum, limit);
+            self.and(fits);
+        }
+    }
+
+    /// What starts as `from` and grows by at most `step` on every pass fits a word at
+    /// the end. `counters` is the sum of the counter over all passes.
+    fn sum_fits(
+        &mut self,
+        (from, step): (Value, &NonnegBound),
+        last: Value,
+        passes: Value,
+        counters: Option<Value>,
+    ) {
+        self.at_least_0(from);
+        self.stays_below(step, last, i64::MAX);
+        let mut sum = from;
+        if let (Some(counters), true) = (counters, step.coeff > 0) {
+            let part = match step.coeff {
+                1 => counters,
+                coeff => self.mul_const(counters, coeff),
+            };
+            sum = self.add(sum, part);
+        }
+        if step.const_bias > 0 {
+            let part = self.mul_const(passes, step.const_bias);
+            sum = self.add(sum, part);
+        }
+        if let Some(bias) = step.inv_bias {
+            let part = self.mul(passes, bias);
+            self.add(sum, part);
+        }
+    }
+
+    /// The sum of the counter over all passes: `passes * (start + last) / 2`, with the
+    /// even one of the two halved ahead of the product.
+    fn sum_of_counters(&mut self, start: Value, last: Value, passes: Value) -> Value {
+        let ends = self.cur.ins().iadd(start, last);
+        let is_odd = self.cur.ins().band_imm(passes, 1);
+        let half_passes = self.cur.ins().ushr_imm(passes, 1);
+        let half_ends = self.cur.ins().ushr_imm(ends, 1);
+        let a = self.cur.ins().select(is_odd, passes, half_passes);
+        let b = self.cur.ins().select(is_odd, half_ends, ends);
+        self.mul(a, b)
+    }
 }
 
+/// Whether `lp` stays free of overflow, as a test at `cur`: it runs at least once,
+/// from a counter of 0 or more, and every one of `guards` holds.
+fn overflow_test(
+    cur: &mut FuncCursor<'_>,
+    counter: &Counter,
+    start: Value,
+    guards: &[OverflowGuard],
+) -> Value {
+    let bound = counter.bound;
+    let mut test = Test::new(cur);
+    test.at_least_0(start);
+    let below = if counter.inclusive {
+        IntCC::SignedLessThanOrEqual
+    } else {
+        IntCC::SignedLessThan
+    };
+    let enters = test.cur.ins().icmp(below, start, bound);
+    test.and(enters);
+    let last = if counter.inclusive {
+        let below = IntCC::SignedLessThan;
+        let fits = test.cur.ins().icmp_imm(below, bound, i64::MAX);
+        test.and(fits);
+        bound
+    } else {
+        test.cur.ins().iadd_imm(bound, -1)
+    };
+
+    // what a sum needs is worked out once, and not at all when there is no sum
+    let steps = || {
+        guards.iter().filter_map(|guard| match guard {
+            OverflowGuard::MonotonicAccum { step, .. } => Some(step),
+            OverflowGuard::BoundLe { .. } => None,
+        })
+    };
+    let passes = steps().next().map(|_| {
+        let passes = test.cur.ins().isub(bound, start);
+        if counter.inclusive {
+            test.cur.ins().iadd_imm(passes, 1)
+        } else {
+            passes
+        }
+    });
+    let counters = passes
+        .filter(|_| steps().any(|step| step.coeff > 0))
+        .map(|passes| test.sum_of_counters(start, last, passes));
+    for guard in guards {
+        match (guard, passes) {
+            (OverflowGuard::BoundLe { bound, limit }, _) => test.stays_below(bound, last, *limit),
+            (OverflowGuard::MonotonicAccum { acc_init, step }, Some(passes)) => {
+                test.sum_fits((*acc_init, step), last, passes, counters);
+            }
+            // `passes` is there for any sum, and without it the checks have to stay
+            (OverflowGuard::MonotonicAccum { .. }, None) => {
+                let never = test.cur.ins().iconst(types::I8, 0);
+                test.and(never);
+            }
+        }
+    }
+    test.holds()
+}
+
+/// Copy a loop without the overflow checks that a test ahead of it can stand in for,
+/// and enter the copy when the test holds.
 fn try_version_overflow_loop(
     func: &mut Function,
     flow: Flow<'_>,
@@ -623,193 +718,58 @@ fn try_version_overflow_loop(
     ) else {
         return false;
     };
-    let Counter {
-        header,
-        value: iv,
-        bound,
-        inclusive,
-        ..
-    } = counter;
-    if !flow.is_outside(func, lp, bound) {
+    if !flow.is_outside(func, lp, counter.bound) {
         return false;
     }
-    let start = entry.args[counter.index];
-    let Flow { cfg, loops, .. } = flow;
+    let accums = collect_monotonic_accums(func, flow, lp, &counter, &entry.args, &copies);
 
-    let accums = collect_monotonic_accums(
-        func,
-        cfg,
-        loops,
-        lp,
-        header,
-        &entry.args,
-        counter.index,
-        &copies,
-    );
-
-    // Scan blocks dominated by the body for eliminable overflow `trapnz` insts.
-    let mut elim_traps: HashSet<Inst> = HashSet::new();
+    let mut traps: HashSet<Inst> = HashSet::new();
     let mut guards: Vec<OverflowGuard> = Vec::new();
-    for &b in blocks {
-        if !flow.dominates(func, counter.body, b) {
+    for &block in blocks {
+        if !flow.dominates(func, counter.body, block) {
             continue;
         }
-        for inst in func.layout.block_insts(b) {
-            if let InstructionData::CondTrap {
-                opcode: Opcode::Trapnz,
-                arg: cond,
-                code,
-            } = func.dfg.insts[inst]
+        for inst in func.layout.block_insts(block) {
+            let InstructionData::CondTrap { opcode, arg, code } = func.dfg.insts[inst] else {
+                continue;
+            };
+            if opcode != Opcode::Trapnz || code != overflow_code {
+                continue;
+            }
+            let iv = counter.value;
+            if let Some(guard) =
+                match_eliminable_overflow_trap(func, flow.loops, lp, &copies, iv, &accums, arg)
             {
-                if code != overflow_code {
-                    continue;
-                }
-                if let Some(guard) =
-                    match_eliminable_overflow_trap(func, loops, lp, &copies, iv, &accums, cond)
-                {
-                    elim_traps.insert(inst);
-                    guards.push(guard);
-                }
+                traps.insert(inst);
+                guards.push(guard);
             }
         }
     }
-    if elim_traps.is_empty() {
+    if traps.is_empty() {
         return false;
     }
-
     let Some(escapes) = Escapes::find(func, flow, blocks, blocks) else {
         return false;
     };
 
-    // The copy has none of the traps. It is entered when all overflow safety
-    // conditions hold, and the loop as it was otherwise.
-    escapes.pass_on(func, cfg);
-    let (guard_entry, guard_term) = entry.split(func, header);
+    escapes.pass_on(func, flow.cfg);
+    let header = counter.header;
+    let (ahead, jump) = entry.split(func, header);
     let dropped = Dropped {
-        insts: elim_traps,
+        insts: traps,
         ..Dropped::default()
     };
-    let fast_header = copy_blocks(func, blocks, header, guard_entry, &dropped);
-    let entry_args = entry.block_args();
-    let entry_loc = func.srclocs[guard_term].expand(func.params.base_srcloc());
+    let copy = copy_blocks(func, blocks, header, ahead, &dropped);
 
-    let needs_count = guards
-        .iter()
-        .any(|g| matches!(g, OverflowGuard::MonotonicAccum { .. }));
-    let needs_tri = guards.iter().any(|g| {
-        matches!(
-            g,
-            OverflowGuard::MonotonicAccum {
-                step: NonnegBound { coeff, .. },
-                ..
-            } if *coeff > 0
-        )
-    });
-
-    {
-        let mut cur = FuncCursor::new(func).at_inst(guard_term);
-        cur.set_srcloc(entry_loc);
-
-        let start_nn = cur
-            .ins()
-            .icmp_imm(IntCC::SignedGreaterThanOrEqual, start, 0);
-        let enters = if inclusive {
-            cur.ins().icmp(IntCC::SignedLessThanOrEqual, start, bound)
-        } else {
-            cur.ins().icmp(IntCC::SignedLessThan, start, bound)
-        };
-        let mut all_ok = cur.ins().band(start_nn, enters);
-
-        let max_iv = if inclusive {
-            let not_max = cur.ins().icmp_imm(IntCC::SignedLessThan, bound, i64::MAX);
-            all_ok = cur.ins().band(all_ok, not_max);
-            bound
-        } else {
-            cur.ins().iadd_imm(bound, -1)
-        };
-
-        let count_val = if needs_count {
-            let diff = cur.ins().isub(bound, start);
-            Some(if inclusive {
-                cur.ins().iadd_imm(diff, 1)
-            } else {
-                diff
-            })
-        } else {
-            None
-        };
-
-        let tri_val = if needs_tri {
-            count_val.map(|count| {
-                let sum_ends = cur.ins().iadd(start, max_iv);
-                let count_odd = cur.ins().band_imm(count, 1);
-                let count_half = cur.ins().ushr_imm(count, 1);
-                let sum_half = cur.ins().ushr_imm(sum_ends, 1);
-                let tri_a = cur.ins().select(count_odd, count, count_half);
-                let tri_b = cur.ins().select(count_odd, sum_half, sum_ends);
-                let (tri_sum, tri_ok) = emit_checked_nonneg_mul(&mut cur, tri_a, tri_b);
-                all_ok = cur.ins().band(all_ok, tri_ok);
-                tri_sum
-            })
-        } else {
-            None
-        };
-
-        for guard in &guards {
-            match guard {
-                OverflowGuard::BoundLe { bound, limit } => {
-                    all_ok = emit_bound_le(&mut cur, bound, max_iv, *limit, all_ok);
-                }
-                OverflowGuard::MonotonicAccum { acc_init, step } => {
-                    let Some(count) = count_val else {
-                        continue;
-                    };
-                    let acc_nn = cur
-                        .ins()
-                        .icmp_imm(IntCC::SignedGreaterThanOrEqual, *acc_init, 0);
-                    all_ok = cur.ins().band(all_ok, acc_nn);
-                    all_ok = emit_bound_le(&mut cur, step, max_iv, i64::MAX, all_ok);
-
-                    let mut running = *acc_init;
-                    if step.coeff > 0 {
-                        if let Some(tri_sum) = tri_val {
-                            let coeff_term = if step.coeff == 1 {
-                                tri_sum
-                            } else {
-                                let cv = cur.ins().iconst(types::I64, step.coeff);
-                                let (p, ok) = emit_checked_nonneg_mul(&mut cur, tri_sum, cv);
-                                all_ok = cur.ins().band(all_ok, ok);
-                                p
-                            };
-                            let (r2, ok) = emit_checked_nonneg_add(&mut cur, running, coeff_term);
-                            all_ok = cur.ins().band(all_ok, ok);
-                            running = r2;
-                        }
-                    }
-                    if step.const_bias > 0 {
-                        let bv = cur.ins().iconst(types::I64, step.const_bias);
-                        let (bterm, ok1) = emit_checked_nonneg_mul(&mut cur, count, bv);
-                        all_ok = cur.ins().band(all_ok, ok1);
-                        let (r2, ok2) = emit_checked_nonneg_add(&mut cur, running, bterm);
-                        all_ok = cur.ins().band(all_ok, ok2);
-                        running = r2;
-                    }
-                    if let Some(inv) = step.inv_bias {
-                        let (iterm, ok1) = emit_checked_nonneg_mul(&mut cur, count, inv);
-                        all_ok = cur.ins().band(all_ok, ok1);
-                        let (_, ok2) = emit_checked_nonneg_add(&mut cur, running, iterm);
-                        all_ok = cur.ins().band(all_ok, ok2);
-                    }
-                }
-            }
-        }
-
-        cur.ins()
-            .brif(all_ok, fast_header, &entry_args, header, &entry_args);
-    }
-    func.layout.remove_inst(guard_term);
-    for &orig_b in blocks {
-        func.layout.set_cold(orig_b);
+    let line = func.srclocs[jump].expand(func.params.base_srcloc());
+    let mut cur = FuncCursor::new(func).at_inst(jump);
+    cur.set_srcloc(line);
+    let holds = overflow_test(&mut cur, &counter, entry.args[counter.index], &guards);
+    let args = entry.block_args();
+    cur.ins().brif(holds, copy, &args, header, &args);
+    func.layout.remove_inst(jump);
+    for &block in blocks {
+        func.layout.set_cold(block);
     }
     true
 }

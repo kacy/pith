@@ -32,8 +32,8 @@ use cranelift::codegen::loop_analysis::{Loop, LoopAnalysis};
 use std::collections::{HashMap, HashSet};
 
 use super::counted_loop::{
-    Counter, Dropped, Entry, Escapes, Flow, copy_blocks, decode_bool_cmp, match_affine_iv,
-    single_entry_block, value_def_block,
+    Counter, Dropped, Entry, Escapes, Flow, Test, copy_blocks, copy_inst, decode_bool_cmp,
+    match_affine_iv, single_entry_block, value_def_block,
 };
 use super::loop_hoist::{
     HoistCallSets, calls_out, const_i64, function_trivial_copies, is_pure, releases_something,
@@ -129,17 +129,9 @@ impl Ahead<'_> {
 
     fn instruction(&mut self, func: &mut Function, inst: Inst) -> Value {
         let args: Vec<Value> = func.dfg.inst_values(inst).collect();
-        let args: HashMap<Value, Value> = args
-            .into_iter()
-            .map(|arg| (arg, self.value(func, arg)))
-            .collect();
-        let data = func.dfg.insts[inst];
-        let ty = func.dfg.ctrl_typevar(inst);
-        let copy = func.dfg.make_inst(data);
-        func.dfg.make_inst_results(copy, ty);
-        func.dfg
-            .map_inst_values(copy, |v| args.get(&v).copied().unwrap_or(v));
-        func.srclocs[copy] = func.srclocs[inst];
+        let args = args.into_iter().map(|arg| (arg, self.value(func, arg)));
+        let args: HashMap<Value, Value> = args.collect();
+        let copy = copy_inst(func, inst, &args);
         func.layout.insert_inst(copy, self.jump);
         func.dfg.first_result(copy)
     }
@@ -164,26 +156,7 @@ impl Ahead<'_> {
     }
 }
 
-/// A test that is worked out one condition at a time.
-struct Test<'a, 'f> {
-    cur: &'a mut FuncCursor<'f>,
-    holds: Option<Value>,
-}
-
 impl Test<'_, '_> {
-    fn and(&mut self, cond: Value) {
-        self.holds = Some(match self.holds {
-            Some(holds) => self.cur.ins().band(holds, cond),
-            None => cond,
-        });
-    }
-
-    /// The whole test. One without a condition holds.
-    fn holds(self) -> Value {
-        self.holds
-            .unwrap_or_else(|| self.cur.ins().iconst(types::I8, 1))
-    }
-
     /// `v + offset`, and a flag for whether that fits a word.
     fn plus(&mut self, v: Value, offset: i64) -> (Value, Value) {
         let offset = self.cur.ins().iconst(types::I64, offset);
@@ -225,7 +198,7 @@ impl Test<'_, '_> {
         }
     }
 
-    /// The value of an inner loop's end while the outer counter is `outer`.
+    /// The value of an end of an inner loop while the outer counter is `outer`.
     fn end(&mut self, end: End, outer: Value) -> Value {
         match end {
             End::Const(k) => self.cur.ins().iconst(types::I64, k),
@@ -326,6 +299,29 @@ impl InnerLoop {
             },
             own,
         ))
+    }
+
+    /// Whether the loop stays inside its lists, as far as the largest value of the
+    /// outer counter, `outer`, decides that.
+    fn last_pass(&self, mut test: Test<'_, '_>, outer: Value) -> Value {
+        if matches!(self.start, End::Outer(_)) {
+            test.end(self.start, outer);
+        }
+        let last = test.last(self, outer);
+        test.ends_inside(last, &self.accesses);
+        if !self.is_fixed() {
+            return test.holds();
+        }
+        // a loop that runs the same way each time can also be one that never runs
+        let (first, bound) = (test.end(self.start, outer), test.end(self.bound, outer));
+        test.starts_inside(first, &self.accesses);
+        let past = if self.inclusive {
+            IntCC::SignedGreaterThan
+        } else {
+            IntCC::SignedGreaterThanOrEqual
+        };
+        let is_empty = test.cur.ins().icmp(past, first, bound);
+        test.or(is_empty)
     }
 }
 
@@ -479,162 +475,159 @@ impl Plan {
         })
     }
 
-    /// Copy the loop, and choose between the two with a test ahead of it. As much of
-    /// the test as possible goes ahead of the loops around this one too.
+    /// Copy the loop, and choose between the two with a test ahead of it.
     fn carry_out(self, func: &mut Function, flow: Flow<'_>, lp: Loop) {
         self.escapes.pass_on(func, flow.cfg);
         let header = self.counter.header;
         let (ahead, jump) = self.entry.split(func, header);
-
-        let mut values = Ahead {
-            flow,
-            lp,
-            copies: &self.copies,
-            jump,
-            known: HashMap::new(),
-        };
-        let bound = values.value(func, self.counter.bound);
-        let accesses = values.accesses(func, &self.accesses);
-        let mut inner: Vec<InnerLoop> = Vec::with_capacity(self.inner.len());
-        for each in &self.inner {
-            inner.push(InnerLoop {
-                start: values.end(func, each.start),
-                bound: values.end(func, each.bound),
-                inclusive: each.inclusive,
-                accesses: values.accesses(func, &each.accesses),
-            });
-        }
+        let needs = self.needs(func, flow, lp, jump);
         let copy = copy_blocks(func, &self.blocks, header, ahead, &self.dropped);
 
-        // the test has two parts, as the start of a loop often changes with the loop
-        // around it, and the lists and the bound do not
-        let start = self.entry.args[self.counter.index];
-        let known_start = const_i64(func, &self.copies, start);
-        let mut upper_reads = vec![bound];
-        upper_reads.extend(accesses.iter().map(|&(_, length)| length));
-        let mut lower_reads = vec![bound];
-        lower_reads.extend(known_start.is_none().then_some(start));
-        for each in &inner {
-            upper_reads.extend(each.accesses.iter().map(|&(_, length)| length));
-            if let End::Invariant(v) = each.bound {
-                upper_reads.push(v);
-            }
-            if let End::Invariant(v) = each.start {
-                if each.is_fixed() {
-                    &mut upper_reads
-                } else {
-                    &mut lower_reads
-                }
-                .push(v);
-            }
-        }
+        // each part of the test goes ahead of as many of the loops around this one as
+        // it can, and the parts are joined at the first place where both are known
         let place = |func: &Function, reads: &[Value]| {
             let block = outermost_place(func, flow, lp, self.entry.block, ahead, reads);
-            let last = func.layout.last_inst(block);
-            let before = if block == self.entry.block {
+            let last = func.layout.last_inst(block).unwrap_or(jump);
+            let at = if block == self.entry.block {
                 jump
             } else {
-                last.unwrap_or(jump)
+                last
             };
-            (block, before)
+            (block, at)
         };
-        let (upper_block, upper_at) = place(func, &upper_reads);
-        let (lower_block, lower_at) = place(func, &lower_reads);
+        let (first_reads, last_reads) = needs.reads();
+        let (last_block, last_at) = place(func, &last_reads);
+        let (first_block, first_at) = place(func, &first_reads);
         let line = func.srclocs[jump].expand(func.params.base_srcloc());
 
-        let mut cur = FuncCursor::new(func).at_inst(upper_at);
+        let mut cur = FuncCursor::new(func).at_inst(last_at);
         cur.set_srcloc(line);
-        let mut test = Test {
-            cur: &mut cur,
-            holds: None,
+        let last_holds = needs.last_pass(Test::new(&mut cur));
+        cur.goto_inst(first_at);
+        let start = match needs.known_start {
+            Some(k) if first_block != self.entry.block => cur.ins().iconst(types::I64, k),
+            _ => needs.start,
         };
-        let last = if self.counter.inclusive {
-            let fits = test
-                .cur
-                .ins()
-                .icmp_imm(IntCC::SignedLessThan, bound, i64::MAX);
-            test.and(fits);
-            bound
+        let first_holds = needs.first_pass(Test::new(&mut cur), start);
+        cur.goto_inst(if flow.dominates(cur.func, last_block, first_block) {
+            first_at
         } else {
-            test.cur.ins().iadd_imm(bound, -1)
-        };
-        test.ends_inside(last, &accesses);
-        for each in &inner {
-            let holds = upper_test(&mut test, each, last);
-            test.and(holds);
-        }
-        let upper = test.holds();
+            last_at
+        });
+        let holds = cur.ins().band(first_holds, last_holds);
 
-        let mut cur = FuncCursor::new(func).at_inst(lower_at);
-        cur.set_srcloc(line);
-        let start = match known_start {
-            Some(k) if lower_block != self.entry.block => cur.ins().iconst(types::I64, k),
-            _ => start,
-        };
-        let below = if self.counter.inclusive {
-            IntCC::SignedLessThanOrEqual
-        } else {
-            IntCC::SignedLessThan
-        };
-        let enters = cur.ins().icmp(below, start, bound);
-        let mut test = Test {
-            cur: &mut cur,
-            holds: Some(enters),
-        };
-        test.starts_inside(start, &accesses);
-        for each in inner.iter().filter(|each| !each.is_fixed()) {
-            let first = test.end(each.start, start);
-            if matches!(each.bound, End::Outer(_)) {
-                test.end(each.bound, start);
-            }
-            test.starts_inside(first, &each.accesses);
-        }
-        let lower = test.holds();
-
-        // the parts are joined at the first place where both are known
-        let both_at = if flow.dominates(func, upper_block, lower_block) {
-            lower_at
-        } else {
-            upper_at
-        };
-        let mut cur = FuncCursor::new(func).at_inst(both_at);
-        cur.set_srcloc(line);
-        let holds = cur.ins().band(lower, upper);
         let args = self.entry.block_args();
-        let mut cur = FuncCursor::new(func).at_inst(jump);
-        cur.set_srcloc(line);
+        cur.goto_inst(jump);
         cur.ins().brif(holds, copy, &args, header, &args);
         func.layout.remove_inst(jump);
         stack_slot_elim::merge_single_pred_jumps(func);
     }
+
+    /// What the test is about, in values that are there ahead of `jump`, the one into
+    /// the loop.
+    fn needs(&self, func: &mut Function, flow: Flow<'_>, lp: Loop, jump: Inst) -> Needs {
+        let copies = &self.copies;
+        let start = self.entry.args[self.counter.index];
+        let known_start = const_i64(func, copies, start);
+        let known = HashMap::new();
+        let mut ahead = Ahead {
+            flow,
+            lp,
+            copies,
+            jump,
+            known,
+        };
+        let bound = ahead.value(func, self.counter.bound);
+        let accesses = ahead.accesses(func, &self.accesses);
+        let inner = self.inner.iter().map(|inner| InnerLoop {
+            start: ahead.end(func, inner.start),
+            bound: ahead.end(func, inner.bound),
+            inclusive: inner.inclusive,
+            accesses: ahead.accesses(func, &inner.accesses),
+        });
+        Needs {
+            start,
+            known_start,
+            bound,
+            inclusive: self.counter.inclusive,
+            inner: inner.collect(),
+            accesses,
+        }
+    }
 }
 
-/// Whether an inner loop stays inside its lists, as far as the largest value of the
-/// outer counter, `outer`, decides that.
-fn upper_test(test: &mut Test<'_, '_>, inner: &InnerLoop, outer: Value) -> Value {
-    let mut own = Test {
-        cur: &mut *test.cur,
-        holds: None,
-    };
-    if matches!(inner.start, End::Outer(_)) {
-        own.end(inner.start, outer);
+/// What has to be tested ahead of a loop: that its first and its last pass are inside
+/// every list. Those are two tests, as the start of a loop often changes with the loop
+/// around it, and the lists and the bound do not.
+struct Needs {
+    start: Value,
+    known_start: Option<i64>,
+    bound: Value,
+    inclusive: bool,
+    accesses: Vec<Access>,
+    inner: Vec<InnerLoop>,
+}
+
+impl Needs {
+    /// The values that the test of the first pass reads, and those of the last.
+    fn reads(&self) -> (Vec<Value>, Vec<Value>) {
+        let mut first = vec![self.bound];
+        let mut last = vec![self.bound];
+        first.extend(self.known_start.is_none().then_some(self.start));
+        last.extend(self.accesses.iter().map(|&(_, length)| length));
+        for inner in &self.inner {
+            last.extend(inner.accesses.iter().map(|&(_, length)| length));
+            if let End::Invariant(v) = inner.bound {
+                last.push(v);
+            }
+            if let End::Invariant(v) = inner.start {
+                let part = if inner.is_fixed() {
+                    &mut last
+                } else {
+                    &mut first
+                };
+                part.push(v);
+            }
+        }
+        (first, last)
     }
-    let last = own.last(inner, outer);
-    own.ends_inside(last, &inner.accesses);
-    if !inner.is_fixed() {
-        return own.holds();
+
+    fn last_pass(&self, mut test: Test<'_, '_>) -> Value {
+        let last = if self.inclusive {
+            let below = IntCC::SignedLessThan;
+            let fits = test.cur.ins().icmp_imm(below, self.bound, i64::MAX);
+            test.and(fits);
+            self.bound
+        } else {
+            test.cur.ins().iadd_imm(self.bound, -1)
+        };
+        test.ends_inside(last, &self.accesses);
+        for inner in &self.inner {
+            let holds = inner.last_pass(Test::new(test.cur), last);
+            test.and(holds);
+        }
+        test.holds()
     }
-    // a loop that runs the same way each time can also be one that never runs
-    let (first, bound) = (own.end(inner.start, outer), own.end(inner.bound, outer));
-    own.starts_inside(first, &inner.accesses);
-    let past = if inner.inclusive {
-        IntCC::SignedGreaterThan
-    } else {
-        IntCC::SignedGreaterThanOrEqual
-    };
-    let is_empty = own.cur.ins().icmp(past, first, bound);
-    let inside = own.holds();
-    test.cur.ins().bor(is_empty, inside)
+
+    /// `start` is what the counter starts with.
+    fn first_pass(&self, mut test: Test<'_, '_>, start: Value) -> Value {
+        let below = if self.inclusive {
+            IntCC::SignedLessThanOrEqual
+        } else {
+            IntCC::SignedLessThan
+        };
+        let enters = test.cur.ins().icmp(below, start, self.bound);
+        test.and(enters);
+        test.starts_inside(start, &self.accesses);
+        for inner in self.inner.iter().filter(|inner| !inner.is_fixed()) {
+            let first = test.end(inner.start, start);
+            if matches!(inner.bound, End::Outer(_)) {
+                test.end(inner.bound, start);
+            }
+            test.starts_inside(first, &inner.accesses);
+        }
+        test.holds()
+    }
 }
 
 /// The blocks of a loop that its copy can get to, from the header on.

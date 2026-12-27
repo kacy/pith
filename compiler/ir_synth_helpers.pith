@@ -12,7 +12,7 @@ from checker_equality import types_structurally_equal
 from types import TID_NONE, get_type_info
 from ir_common import IrForBindingNames
 from ir_metadata import ir_builtin_result_ok_kind
-from ir_builder import ir_builder_append_lines, ir_emit, ir_label, ir_new_temp_name, ir_reg, ir_str, ir_zero_reg
+from ir_builder import ir_builder_append_lines, ir_emit, ir_label, ir_new_temp_name, ir_reg, ir_str, ir_zero_reg, TEST_ERROR_VALUE
 from ir_state import ir_active_generic_concrete_types, ir_active_generic_params, ir_closure_return_kinds, ir_current_func_return_kind, ir_current_impl_type, ir_emit_tests, ir_emitting_main_body, ir_enter_nested_func, ir_func_result_ok_kinds, ir_interface_adapters, ir_interface_decl_index, ir_interface_type_ids, ir_kinded_rc_binds, ir_lambda_bodies, ir_lambda_count, ir_leave_nested_func, ir_local_sym, ir_loop_var_slot_name, ir_named_fn_value_wrappers, ir_optional_tuple_dtor_needed, ir_rcall_current_idx, ir_rcall_defer_idx, ir_rcall_flag_reg, ir_rcall_pair_ready, ir_rcall_val_reg, ir_reset_func_frame, ir_result_reg_funcs, ir_stack_box_built, ir_stack_box_call_idx, ir_struct_names, ir_test_source_file, ir_tuple_local_tid, ir_var_regs, ir_var_types
 from ir_types import ir_alias_target_node, ir_binary_enum_eq_symbol, ir_declared_callable_return_type, ir_list_element_kind, ir_lookup_name_type, ir_lookup_specialized_method, ir_rc_kind, ir_resolve_assoc_type, ir_resolve_type_hint, ir_strip_type_args, ir_type_from_tid
 from ir_symbols import ir_ident_callee, ir_resolve_type_node, ir_specialize_type_name
@@ -374,12 +374,29 @@ fn ir_test_assert_fail():
     exit_r := ir_reg()
     ir_emit_call1(exit_r, "exit", "unknown", one_r)
 
-## test assert fail return.
-pub fn ir_test_assert_fail_return():
+# end the test that is running, with the text in `message_r` as the reason and
+# `node` as the place.
+fn ir_test_error_return(node: Node, message_r: Int):
+    ir_emit_test_fail_site(node)
+    ir_emit_call1(ir_reg(), "pith_test_error", "void", message_r)
     ir_test_assert_fail()
     one_r := ir_reg()
     ir_emit("iconst {one_r} 1")
     ir_emit("ret {one_r}")
+
+## end the test that is running, for a reason known here.
+pub fn ir_test_fail_return(node: Node, message: String):
+    message_r := ir_reg()
+    ir_emit("strref {message_r} {ir_str(message)}")
+    ir_test_error_return(node, message_r)
+
+## end the test that is running with the error a `!` met.
+pub fn ir_test_result_error_return(node: Node, err_r: Int, result_tid: Int):
+    kind := ir_result_field_kind(result_tid, "err")
+    if ir_rc_kind(kind) == "string":
+        ir_test_error_return(node, err_r)
+    else:
+        ir_test_fail_return(node, TEST_ERROR_VALUE)
 
 fn ir_assert_eq_operand_type(node: Node, child_idx: Int) -> String:
     if node.children.len() <= child_idx:

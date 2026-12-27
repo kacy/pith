@@ -36,7 +36,6 @@ unsafe fn sort_strings_impl(impl_ref: &mut ListImpl) {
         // SAFETY: Caller guarantees every 8-byte element is null or a valid C string.
         unsafe { compare_cstr_handles(a, b) }
     });
-    impl_ref.sync_value_view();
 }
 
 /// Sort a list of C-string pointers in-place (lexicographic order).
@@ -56,7 +55,6 @@ fn sort_i64_impl(impl_ref: &mut ListImpl) {
         return;
     }
     impl_ref.values8.sort();
-    impl_ref.sync_value_view();
 }
 
 /// Order two floats held as raw bits: by value, `-0.0` before `0.0`, and NaN
@@ -76,7 +74,6 @@ fn sort_f64_impl(impl_ref: &mut ListImpl) {
         return;
     }
     impl_ref.values8.sort_by(|&a, &b| compare_f64_bits(a, b));
-    impl_ref.sync_value_view();
 }
 
 /// Sort 64-bit unsigned values, whose top bit is part of the number.
@@ -85,7 +82,6 @@ fn sort_u64_impl(impl_ref: &mut ListImpl) {
         return;
     }
     impl_ref.values8.sort_by_key(|&value| value as u64);
-    impl_ref.sync_value_view();
 }
 
 /// Sort a list of `i64` values in-place.
@@ -117,15 +113,13 @@ fn clone_list_elements(impl_ref: &ListImpl) -> PithList {
         // SAFETY: `new_list` was just freshly allocated with exclusive access.
         let dst = unsafe { &mut *(new_list.ptr as *mut ListImpl) };
         let tag = impl_ref.type_tag;
-        dst.values8.reserve(impl_ref.values8.len());
-        for &val in &impl_ref.values8 {
-            if tag != super::ListTypeTag::Primitive {
+        if tag != super::ListTypeTag::Primitive {
+            for &val in impl_ref.values8.iter() {
                 // SAFETY: Elements in `impl_ref` match `tag`.
                 unsafe { super::retain_element(tag, val) };
             }
-            dst.values8.push(val);
         }
-        dst.sync_value_view();
+        dst.values8 = impl_ref.values8.to_vec().into();
         return new_list;
     }
     for i in 0..impl_ref.len() {

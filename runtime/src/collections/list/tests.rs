@@ -21,11 +21,10 @@ fn a_live_list_is_a_list_and_a_freed_one_is_not() {
     }
 }
 
-/// Compiled code reads elements through the cached pointer and length, which
-/// say null and zero for an empty list even when it still has a buffer. A push
-/// has to bring both up to date whichever way the list got empty.
+/// Compiled code reads elements through the list's own pointer and length. A
+/// push has to bring both up to date whichever way the list got empty.
 #[test]
-fn a_push_onto_an_emptied_list_updates_the_view_compiled_code_reads() {
+fn a_push_onto_an_emptied_list_updates_what_compiled_code_reads() {
     unsafe {
         let emptied: [(&str, unsafe fn(PithList)); 3] = [
             ("clear", |l| pith_list_clear_value(l)),
@@ -46,9 +45,8 @@ fn a_push_onto_an_emptied_list_updates_the_view_compiled_code_reads() {
             for (len, value) in [(1, 41), (2, 42)] {
                 pith_list_push_value(list, value);
                 let view = &*(list.ptr as *const ListImpl);
-                assert_eq!(view.values8_len, len, "{how}");
-                assert_eq!(view.values8_ptr, view.values8.as_ptr(), "{how}");
-                assert_eq!(*view.values8_ptr.add(len - 1), value, "{how}");
+                assert_eq!(view.values8.len, len, "{how}");
+                assert_eq!(*view.values8.ptr.add(len - 1), value, "{how}");
             }
             pith_list_release(list);
         }
@@ -586,7 +584,7 @@ fn with_list_mut_and_ref_handles_self_aliasing_and_distinct_lists() {
             a,
             |_, _| "distinct",
             |list| {
-                let snapshot: Vec<i64> = list.values8.clone();
+                let snapshot: Vec<i64> = list.values8.to_vec();
                 for v in snapshot {
                     list.push_value(v);
                 }

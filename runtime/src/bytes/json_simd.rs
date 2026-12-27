@@ -623,11 +623,10 @@ pub unsafe extern "C" fn pith_bytes_scan_json_structural(
                 let s = start.max(0).min(len) as usize;
                 let e = end.max(s as i64).min(len) as usize;
                 list.values8.clear();
-                let status = scan_json_structural_slice(data, s, e, &mut list.values8);
+                let status = list.values8.with_vec(|v| scan_json_structural_slice(data, s, e, v));
                 if matches!(status, ScanStatus::SyntaxError | ScanStatus::Oom) {
                     list.values8.clear();
                 }
-                list.sync_value_view();
                 status
             })
             .unwrap_or(ScanStatus::InvalidHandle)

@@ -35,7 +35,7 @@
 //!
 //! ListImpl (ptr points to ListImpl; field offsets exported in `collections::list`):
 //!   [  0] magic: u32 ("PLST"), rc: AtomicU32, identity: u64, ...
-//!   [ ..] data_ptr: *const i64, data_len: usize (for inlined `xs[i]` fast paths)
+//!   [ ..] values8: VecParts<i64> (ptr, len, cap: for inlined `xs[i]` and `push`)
 //!   [ ..] elem_size, type_tag (`ListTypeTag`), cycle_flags
 //!
 //! MapImpl / SetImpl (ptr points to MapImpl / SetImpl):
@@ -46,8 +46,7 @@
 //!   [ 16] data: Vec<u8>         [ ..] rc: AtomicU32, magic: u32 ("PBYT")
 //!
 //! PithByteBuffer (`#[repr(C)]`, single-owner mutable buffer; inline `write_word`):
-//!   [  0] data_ptr: *mut u8     [  8] data_len: usize
-//!   [ 16] data_cap: usize       [ 24] magic: u32 ("PBUF")
+//!   [  0] data: VecParts<u8> (ptr, len, cap)   [ 24] magic: u32 ("PBUF")
 //!
 //! SyncHeader / TaggedChannel (ptr points to header):
 //!   [  0] magic: u32, rc: AtomicUsize, payload
@@ -121,7 +120,7 @@ pub use crate::bytes::{
 pub use crate::child_kind;
 pub use crate::collections::list::{
     LIST_HANDLE_ALIGN, LIST_IMPL_ELEM_SIZE_OFFSET, LIST_IMPL_TYPE_TAG_OFFSET,
-    LIST_IMPL_VALUES8_LEN_OFFSET, LIST_IMPL_VALUES8_PTR_OFFSET, LIST_MAGIC,
+    LIST_IMPL_VALUES8_CAP_OFFSET, LIST_IMPL_VALUES8_LEN_OFFSET, LIST_IMPL_VALUES8_PTR_OFFSET, LIST_MAGIC,
     LIST_TYPE_TAG_PRIMITIVE,
 };
 pub use crate::runtime_core::{

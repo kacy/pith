@@ -37,8 +37,7 @@ pub(super) fn inline_list_get_value(
     let (live, base) = list_header(codegen, builder, data_gv_cache, sentinel_data, list);
 
     let data_ptr = if checked {
-        // `ListImpl::sync_value_view` keeps `values8_len == 0` whenever
-        // `elem_size != 8`, so `list_index_in_bounds` alone enforces both
+        // `ListImpl::values8` stays empty whenever `elem_size != 8`, so `list_index_in_bounds` alone enforces both
         // `elem_size == 8` and `0 <= index < len`.
         let (in_bounds, data_ptr) = list_index_in_bounds(builder, live, base, index);
         exit_unless(builder, in_bounds, done, [zero]);
@@ -61,9 +60,15 @@ pub(super) fn inline_list_get_value(
             base,
             LIST_IMPL_VALUES8_PTR_OFFSET,
         );
-        let data_nonnull = builder.ins().icmp_imm(IntCC::NotEqual, data_ptr, 0);
+        let len = builder.ins().load(
+            types::I64,
+            loop_hoist::HEADER_FLAGS,
+            base,
+            LIST_IMPL_VALUES8_LEN_OFFSET,
+        );
+        let has_elements = builder.ins().icmp_imm(IntCC::NotEqual, len, 0);
         let ok = builder.ins().band(usable, index_nonneg);
-        let ok = builder.ins().band(ok, data_nonnull);
+        let ok = builder.ins().band(ok, has_elements);
         exit_unless(builder, ok, done, [zero]);
         data_ptr
     };
@@ -96,10 +101,10 @@ pub(in crate::ir_consumer) fn inline_list_get_opt(
     builder.append_block_param(done, types::I64); // is_some
     builder.append_block_param(done, types::I64); // value
 
-    // `ListImpl::sync_value_view` keeps `values8_len == 0` for non-8-byte
-    // lists and the invalid-handle sentinel is zeroed, so `list_header` +
-    // `list_index_in_bounds` enforces addressability, magic, `elem_size == 8`,
-    // `0 <= index < len`, and non-null `values8_ptr` without an extra load.
+    // `ListImpl::values8` stays empty for non-8-byte lists and the
+    // invalid-handle sentinel is zeroed, so `list_header` +
+    // `list_index_in_bounds` enforces addressability, magic, `elem_size == 8`
+    // and `0 <= index < len` without an extra load.
     let (live, base) = list_header(codegen, builder, data_gv_cache, sentinel, list);
     let (in_bounds, data_ptr) = list_index_in_bounds(builder, live, base, index);
 

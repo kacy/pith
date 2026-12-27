@@ -580,7 +580,6 @@ pub unsafe extern "C" fn pith_list_reverse_value(list: PithList) {
 fn list_reverse_impl(impl_ref: &mut ListImpl) {
     if impl_ref.uses_value_storage() {
         impl_ref.values8.reverse();
-        impl_ref.sync_value_view();
     } else {
         impl_ref.elements.reverse();
     }
@@ -619,15 +618,14 @@ pub unsafe extern "C" fn pith_list_extend(dst: PithList, src: PithList) {
                 // SAFETY: Hold only `&ListImpl` (never `&mut`) across retain/share so
                 // cyclic self-references (`xs.push(xs); xs.extend(xs)`) are sound.
                 let same = unsafe { &*(dst.ptr as *const ListImpl) };
-                for &val in &same.values8 {
+                for &val in same.values8.iter() {
                     // SAFETY: Elements in `same` match `tag`, and no `&mut ListImpl` is live.
                     unsafe { run_store_barrier(tag, ListTypeTag::Primitive, is_shared, false, val) };
                 }
             }
             // SAFETY: Shared borrow ended above; no retain/share runs under `&mut`.
             let same = unsafe { &mut *(dst.ptr as *mut ListImpl) };
-            same.values8.extend_from_within(..);
-            same.sync_value_view();
+            same.values8.with_vec(|v| v.extend_from_within(..));
         } else {
             // SAFETY: Non-value byte-vec elements hold no counted handles.
             let same = unsafe { &mut *(dst.ptr as *mut ListImpl) };
@@ -678,7 +676,7 @@ pub unsafe extern "C" fn pith_list_extend(dst: PithList, src: PithList) {
         // SAFETY: Only `&src` is live here (no `&mut dst`), so `src` containing `dst`
         // (directly or transitively) cannot alias `&mut ListImpl`.
         let src_ref = unsafe { &*(src.ptr as *const ListImpl) };
-        for &val in &src_ref.values8 {
+        for &val in src_ref.values8.iter() {
             // SAFETY: Elements in `src_ref` match `retain_tag`.
             unsafe { run_store_barrier(retain_tag, ListTypeTag::Primitive, is_shared, false, val) };
         }
@@ -686,6 +684,5 @@ pub unsafe extern "C" fn pith_list_extend(dst: PithList, src: PithList) {
     // SAFETY: `dst` and `src` are validated and distinct; no retain/share runs here.
     let dst_mut = unsafe { &mut *(dst.ptr as *mut ListImpl) };
     let src_ref = unsafe { &*(src.ptr as *const ListImpl) };
-    dst_mut.values8.extend_from_slice(&src_ref.values8);
-    dst_mut.sync_value_view();
+    dst_mut.values8.with_vec(|v| v.extend_from_slice(&src_ref.values8));
 }

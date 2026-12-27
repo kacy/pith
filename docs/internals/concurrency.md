@@ -631,12 +631,13 @@ doesn't, the task makes a file call directly and holds its worker for that time
 (`green/hold.rs`). Four rules keep the other tasks running:
 
 - A worker is held only when no task is waiting to run and no socket or timer
-  is registered with it.
+  is registered with it. A worker that was woken to look for work looks first.
 - The last worker is never held, so with one worker every file call goes to the
   pool.
 - A task woken onto a held worker is offered to the other workers.
-- When the monitor sees one call last a whole 10 ms tick, every file call goes to
-  the pool for the next second.
+- When the monitor sees one call last a whole 10 ms tick, it moves the tasks
+  waiting behind that call to other workers, and every file call goes to the
+  pool for the next second.
 
 Walking or removing a whole directory tree always goes to a pool thread, because
 its length depends on the tree. So do host lookups, child processes and password
@@ -722,12 +723,10 @@ answers out of its cache, which costs about what handing it to another thread
 would; on a slow network mount it is not, and a task doing one there holds its
 worker until it returns. `PITH_GREEN=0` is still the answer if that bites you.
 
-The pool has a cost too. A file call made from inside a task now costs a
-thread handoff that it did not before, so a task that reads a small cached
-file in a tight loop is several times slower than it was: the run finishes
-sooner for everything else on that worker and later for itself. Calls made
-from `main`, which is not a green task, take the direct path and are
-unaffected.
+The pool has a cost too. A file call costs a thread handoff when its worker has
+other tasks to run, or is the last worker. A task that reads small cached files
+in a tight loop then takes several times as long as it would alone. Calls made
+from `main`, which is not a green task, never use the pool.
 
 Preemption is the other thing the kernel used to hand you, and green builds now
 emit it: a compute-only task that never touches a channel, await, or socket is

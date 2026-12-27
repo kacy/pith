@@ -5,7 +5,7 @@
 
 from lexer import int_literal_magnitude, lex_all, tok_kind, tok_value, tok_line, tok_col, tok_offset, tok_len, tok_count, load_tokens, push_tokens, pop_tokens
 from std.pith.lexer import Token, lex_interpolation, unescape_interp_expr, interp_raw_offsets, split_format_spec
-from ast import add_node, add_node_with_type_args, add_leaf, get_node, node_count, set_node_value, set_node_name_position, node_kind, from_import_alias_receiver
+from ast import add_node, add_node_with_type_args, add_leaf, get_node, node_count, set_node_value, set_node_name_position, node_child, node_kind, from_import_alias_receiver
 from errors import Diagnostic
 
 # ---------------------------------------------------------------
@@ -1933,8 +1933,12 @@ fn parse_expr_stmt_or_assignment() -> Int:
     if op.len() > 0:
         advance_token()
         val := parse_expression()
-        mut children: List[Int] := [expr, val]
-        return add_node_with_position("assignment", op, children)
+        # parentheses around the target change nothing, and every pass that
+        # looks for assignments expects the target itself
+        mut target := expr
+        while node_kind(target) == "grouped":
+            target = node_child(target, 0)
+        return add_node_with_position("assignment", op, [target, val])
 
     return expr
 

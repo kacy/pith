@@ -305,7 +305,8 @@ pub fn ir_emit_match_return(node: Node, hooks: IrEmitHooks, subj_owned: Bool, al
     ir_match_pin_slot = ""
     ir_match_pin_slot_kind = ""
     subj_r := hooks.emit_expr(node.children[0])
-    # every arm returns, so the exit cleanup is what releases a pin here
+    # an arm returns, or falls through to the default return. the exit cleanup is
+    # what releases a pin either way
     ir_take_match_pin(subj_r, req_pin_slot, req_pin_kind)
     subj_type := ir_checked_type(node.children[0])
     saved_subj_tid := ir_match_enter(c_get_expr_type(node.children[0]))
@@ -316,6 +317,8 @@ pub fn ir_emit_match_return(node: Node, hooks: IrEmitHooks, subj_owned: Bool, al
         ir_match_hoisted_tag_subj = subj_r
         ir_match_hoisted_tag_reg = hoisted_tag
     subj_release := ir_match_subject_release_kind(node, subj_type, subj_owned)
+    # where an arm that falls through goes on, past the arms after it
+    mut end_l := ""
     mut had_unconditional := false
     mut i := 1
     while i < node.children.len():
@@ -324,6 +327,12 @@ pub fn ir_emit_match_return(node: Node, hooks: IrEmitHooks, subj_owned: Bool, al
         ir_emit_match_arm_return(arm.body_idx, hooks)
         if alias_release.len() > 0:
             alias_track(subj_r, alias_release, false)
+            if not ir_last_was_ret:
+                alias_free(subj_r, alias_release)
+        if not ir_last_was_ret:
+            if end_l.len() == 0:
+                end_l = ir_label()
+            ir_emit("jmp " + end_l)
         if next_l.len() == 0:
             had_unconditional = true
             break
@@ -336,6 +345,8 @@ pub fn ir_emit_match_return(node: Node, hooks: IrEmitHooks, subj_owned: Bool, al
             ir_rc_release_reg(subj_r, subj_release)
         if alias_release.len() > 0:
             alias_free(subj_r, alias_release)
+    if end_l.len() > 0:
+        ir_emit_label(end_l)
     ir_match_hoisted_tag_subj = saved_tag_subj
     ir_match_hoisted_tag_reg = saved_tag_reg
     ir_match_leave(saved_subj_tid)

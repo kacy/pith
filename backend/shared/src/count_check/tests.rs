@@ -1038,6 +1038,56 @@ fn a_call_into_a_function_that_writes_a_global_counts_as_a_drop() {
     assert!(borrow_problems(&calls("peek")).is_empty());
 }
 
+// fn count(plan: Plan) -> Int:
+//     names := plan.names
+//     empty_shelf()
+//     return names.len()
+const FIELD_OF_A_PARAMETER: &str = "
+    global __g_shelf list
+    func empty_shelf 0 void
+    load 1 __g_shelf
+    store __g_shelf 1
+    iconst 2 0
+    ret 2
+    endfunc
+    func count 1 int
+    param plan
+    load 1 plan
+    field 2 1 0 list names
+    store names 2
+    call 3 empty_shelf void 0
+    load 4 names
+    call 5 pith_list_len int 1 4
+    ret 5
+    mark borrow names plan
+    mark kind plan struct
+    mark kind names list
+    endfunc
+";
+
+#[test]
+fn a_field_nothing_writes_lasts_as_long_as_the_parameter_it_is_read_from() {
+    assert!(borrow_problems(FIELD_OF_A_PARAMETER).is_empty());
+    let with_store = |mark: &str| {
+        format!("{FIELD_OF_A_PARAMETER}\nfunc change 2 void\nparam plan\nparam v\nload 1 plan\nload 2 v\n{mark}sstore 1 0 2\niconst 3 0\nret 3\nendfunc\n")
+    };
+    assert!(borrow_problems(&with_store("mark sets title\n")).is_empty());
+    assert_eq!(borrow_problems(&with_store("mark sets names\n")).len(), 1);
+    // a store that doesn't name its field could be to any of them
+    assert_eq!(borrow_problems(&with_store("")).len(), 1);
+}
+
+#[test]
+fn a_field_borrow_needs_a_parameter_that_keeps_its_value() {
+    let assigned = FIELD_OF_A_PARAMETER.replace("load 4 names\n", "store plan 3\nload 4 names\n");
+    assert_eq!(borrow_problems(&assigned).len(), 1);
+    let local = FIELD_OF_A_PARAMETER.replace("param plan\n", "param other\nload 9 other\nstore plan 9\n");
+    assert_eq!(borrow_problems(&local).len(), 1);
+    // the name also holds something that isn't the field
+    let rebound = FIELD_OF_A_PARAMETER.replace("load 4 names\n", "store names 3\nload 4 names\n");
+    assert_eq!(borrow_problems(&rebound).len(), 1);
+}
+
 // fn last(grid: List[List[Int]], i: Int) -> Int:
 //     row := grid[i]
 //     row.push(1)

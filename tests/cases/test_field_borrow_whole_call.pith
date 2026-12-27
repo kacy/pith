@@ -1,0 +1,150 @@
+# a binding of a parameter's field, `names := plan.names`, holds no count of
+# its own when no code in the program assigns that field. each function here
+# runs code that drops everything else holding the value before it reads the
+# binding again, or lets the value out of the call.
+
+import std.bytes as bytes
+
+struct Tag:
+    text: String
+
+struct Plan:
+    names: List[String]
+    title: String
+    raw: Bytes
+    sizes: Map[String, Int]
+    seen: Set[String]
+    tag: Tag
+    # assigned in `relabel`, so a binding of it keeps a count
+    label: String
+
+mut shelf: List[Plan] := []
+mut kept_names: List[List[String]] := []
+mut current: fn() -> String := fn() => "none"
+
+fn make_plan(n: Int) -> Plan:
+    return Plan(["name-{n}-a", "name-{n}-b"], "title-{n}", bytes.from_string_utf8("raw-{n}"), {"k{n}": n}, {"s{n}"}, Tag("tag-{n}"), "label-{n}")
+
+# take the last count the shelf holds, and reuse the memory it frees
+fn clear_shelf() -> Int:
+    shelf = []
+    mut junk: List[Plan] := []
+    for i in 0..50:
+        junk.push(make_plan(1000 + i))
+    return junk.len()
+
+fn relabel(plan: Plan, label: String):
+    plan.label = label
+
+impl Plan:
+    fn describe() -> String:
+        names := self.names
+        title := self.title
+        mut out := title
+        for name in names:
+            out = out + " " + name
+            assert(clear_shelf() == 50)
+        return "{out} {names.len()} {title}"
+
+fn read_all(plan: Plan) -> String:
+    names := plan.names
+    title := plan.title
+    raw := plan.raw
+    sizes := plan.sizes
+    seen := plan.seen
+    tag := plan.tag
+    mut rounds := 0
+    while rounds < 3:
+        assert(clear_shelf() == 50)
+        rounds += 1
+    return "{names.join("+")} {title} {raw.to_string_utf8() catch "?"} {sizes.keys().join("+")} {seen.len()} {tag.text}"
+
+fn keep(plan: Plan):
+    names := plan.names
+    assert(clear_shelf() == 50)
+    kept_names.push(names)
+
+fn give_back(plan: Plan) -> List[String]:
+    names := plan.names
+    assert(clear_shelf() == 50)
+    return names
+
+fn capture(plan: Plan) -> fn() -> String:
+    names := plan.names
+    title := plan.title
+    return fn() => title + ":" + names.join("+")
+
+fn assigned_parameter(first: Plan, second: Plan) -> String:
+    mut plan := first
+    names := plan.names
+    plan = second
+    assert(clear_shelf() == 50)
+    return names.join("+") + " " + plan.title
+
+fn swapped_parameter(mut plan: Plan) -> String:
+    title := plan.title
+    plan = make_plan(77)
+    assert(clear_shelf() == 50)
+    return title + " " + plan.title
+
+fn assigned_field(plan: Plan) -> String:
+    label := plan.label
+    relabel(plan, "new-{plan.title}")
+    assert(clear_shelf() == 50)
+    return label + " " + plan.label
+
+fn assigned_binding(plan: Plan) -> String:
+    mut title := plan.title
+    title = title + "!"
+    assert(clear_shelf() == 50)
+    return title + " " + plan.title
+
+fn grown(plan: Plan) -> Int:
+    names := plan.names
+    for i in 0..100:
+        names.push("extra-{i}")
+    names[0] = "first-{names.len()}"
+    assert(clear_shelf() == 50)
+    return names.len()
+
+# the closure that runs is dropped by its own body, with what it captured
+fn replace_running(plan: Plan) -> fn() -> String:
+    return fn() -> String:
+        title := plan.title
+        current = fn() => "replaced"
+        assert(clear_shelf() == 50)
+        return title
+
+fn main():
+    shelf.push(make_plan(1))
+    print(shelf[0].describe())
+    shelf.push(make_plan(2))
+    print(read_all(shelf[0]))
+
+    shelf.push(make_plan(3))
+    keep(shelf[0])
+    print(kept_names[0].join(","))
+
+    shelf.push(make_plan(4))
+    print(give_back(shelf[0]).join(","))
+
+    shelf.push(make_plan(5))
+    later := capture(shelf[0])
+    assert(clear_shelf() == 50)
+    print(later())
+
+    shelf.push(make_plan(7))
+    shelf.push(make_plan(8))
+    print(assigned_parameter(shelf[0], shelf[1]))
+    shelf.push(make_plan(9))
+    print(swapped_parameter(shelf[0]))
+    shelf.push(make_plan(10))
+    print(assigned_field(shelf[0]))
+    shelf.push(make_plan(11))
+    print(assigned_binding(shelf[0]))
+    shelf.push(make_plan(12))
+    print("{grown(shelf[0])}")
+
+    current = replace_running(make_plan(13))
+    print(current())
+    print(current())

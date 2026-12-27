@@ -47,6 +47,14 @@ Variables:
 - Binding or assigning a *borrowed* string (a variable read, a
   collection element, a struct field) retains it first. Fresh call
   results already arrive owned.
+- A binding takes no count when nothing can drop its value while the
+  binding is in use (`ir_borrowed_element_binds`). For `row := grid[i]`
+  and `data := self.data`, the emitter checks that the statements after
+  the binding run no code that could drop the value. A field needs no such
+  check when it is read from a parameter that the function never assigns
+  and no code in the program assigns a field of that name: the caller's
+  count keeps the struct for the whole call, and the struct keeps the
+  value (`ir_field_lasts_the_call`).
 - Rebinding or reassigning releases the value being replaced.
 - A colliding binding name across nested blocks, sibling branches/arms, or
   same-scope rebindings (such as a string in one branch and an int in another,

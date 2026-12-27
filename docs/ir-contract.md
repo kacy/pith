@@ -335,17 +335,21 @@ mark borrow NAME FROM       NAME holds no count of its own: it borrows from the
                             when the body can't drop the element.
                             a loop over a map's values borrows from the map
                             itself, and FROM is the map's name.
+mark sets FIELD             the `sstore` that follows writes FIELD of a struct
+                            that already exists. a store without this mark
+                            fills a struct the function has just made.
 mark mixed NAME             NAME holds different kinds on different paths; a
                             side slot records which, and the cleanup reads it.
 mark untracked NAME         NAME is never released by the cleanup.
 ```
 
 A function's `kind`, `owns`, `mixed` and `untracked` marks come just before
-its `endfunc`. A loop's marks come where the loop sets up its slots. A
-slot with no mark is one the emitter made for a scalar, such as the flag a
-short-circuit `and` keeps. An enum with no payload variant is marked `int`,
-since it lowers to an integer tag. Functions the emitter makes itself, such as
-destructors and enum equality, carry none.
+its `endfunc`. A loop's marks come where the loop sets up its slots, and a
+borrowed binding's mark comes in the prologue. A slot with no mark is one the
+emitter made for a scalar, such as the flag a short-circuit `and` keeps. An
+enum with no payload variant is marked `int`, since it lowers to an integer
+tag. Functions the emitter makes itself, such as destructors and enum equality,
+carry none.
 
 A user function borrows every parameter: the caller keeps its count. A
 parameter with an `owns` mark is one the function's prologue retains, and
@@ -366,7 +370,9 @@ rules:
   could have dropped what it borrows from, through an evicting method such
   as `clear` or `pop`, a store into the same storage, or a call into a
   function that writes it. A call the checker knows nothing about counts as
-  a write.
+  a write. A borrowed binding is held to the same rule up to the end of the
+  function, unless it holds a field of a parameter that the function never
+  stores to, and no `sets` mark in the module names that field.
 - Untagged stores: a counted value is not stored into an untagged container
   (which cannot release it on teardown), and no struct is instantiated over an
   `<error>` placeholder type.

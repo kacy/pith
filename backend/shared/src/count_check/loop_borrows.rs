@@ -22,6 +22,13 @@ use std::collections::{HashMap, HashSet};
 // walks; a binding, or a loop over a map's values (ir_for_map_borrows_values),
 // has only the name it reads from, so giving that name another value, or
 // releasing it, ends the borrow too.
+//
+// one binding needs no such walk (ir_field_lasts_the_call): a field of a
+// parameter the function never stores to, when no store in the whole module
+// writes a field of that name. the caller's count keeps the struct for the
+// call, and the struct keeps the value. a store says which field it writes in
+// the `mark sets FIELD` before it; one store without the mark, and no binding
+// gets this rule.
 
 /// Runtime calls that can drop a value a container holds: they evict an
 /// element, overwrite a slot, or store a raw word over one. A push or an
@@ -466,6 +473,9 @@ struct WriteAnalysis<'a, 'p> {
     has_writing_drop: bool,
     reg_kinds: Vec<HashMap<&'a str, &'a str>>,
     fresh_per_fn: Vec<HashSet<&'a str>>,
+    /// Every field the module writes in a struct that already exists, or
+    /// `None` when a store doesn't say which field it writes.
+    written_fields: Option<HashSet<&'a str>>,
 }
 
 /// True when `__tuple_stack_cascade_<sig>[_mN]` only releases leaf/non-Drop
@@ -488,7 +498,8 @@ impl<'a, 'p> WriteAnalysis<'a, 'p> {
             .funcs
             .iter()
             .map(|f| fresh_allocations(&f.body))
-            .collect();
+            .collect::<Vec<_>>();
+        let written_fields = written_fields(&parsed.funcs, &fresh_per_fn);
         let mut analysis = Self {
             parsed,
             dtors,
@@ -496,6 +507,7 @@ impl<'a, 'p> WriteAnalysis<'a, 'p> {
             has_writing_drop: false,
             reg_kinds,
             fresh_per_fn,
+            written_fields,
         };
         loop {
             let mut changed = false;
@@ -584,6 +596,62 @@ impl<'a, 'p> WriteAnalysis<'a, 'p> {
             _ => false,
         }
     }
+
+    /// Whether `var` holds a field that stays put for the whole call: read
+    /// from the parameter `from`, which `f` never stores to, under a name no
+    /// store in the module writes.
+    fn lasts_the_call(&self, f: &Func<'a>, var: &str, from: &str) -> bool {
+        let Some(written) = &self.written_fields else {
+            return false;
+        };
+        let stores_to = |slot: &str| {
+            f.body
+                .iter()
+                .filter(|ins| ins[0] == "store" && ins.len() >= 3 && ins[1] == slot)
+                .map(|ins| ins[2])
+                .collect::<Vec<_>>()
+        };
+        let reads_from = |obj: &str| {
+            f.body
+                .iter()
+                .any(|ins| ins[0] == "load" && ins.len() >= 3 && ins[1] == obj && ins[2] == from)
+        };
+        let stored = stores_to(var);
+        f.params.contains(&from)
+            && stores_to(from).is_empty()
+            && !stored.is_empty()
+            && stored.iter().all(|value| {
+                f.body.iter().any(|ins| {
+                    ins[0] == "field"
+                        && ins.len() >= 6
+                        && ins[1] == *value
+                        && reads_from(ins[2])
+                        && !written.contains(ins[5])
+                })
+            })
+    }
+}
+
+/// The fields written by the stores of `funcs` into structs that already
+/// exist, or `None` when one of them has no `mark sets`. The helpers the
+/// emitter makes to take a dead value apart don't count: nothing reads the
+/// value after them.
+fn written_fields<'a>(
+    funcs: &[Func<'a>],
+    fresh_per_fn: &[HashSet<&'a str>],
+) -> Option<HashSet<&'a str>> {
+    let mut written = HashSet::new();
+    for (f, fresh) in funcs.iter().zip(fresh_per_fn) {
+        if is_emitted_unshare(f.name) || is_emitted_release(f.name) || f.name.contains(TUPLE_STACK_CASCADE) {
+            continue;
+        }
+        for (i, ins) in f.body.iter().enumerate() {
+            if ins[0] == "sstore" && !ins.get(1).is_some_and(|obj| fresh.contains(obj)) {
+                written.insert(*f.sets.get(&i)?);
+            }
+        }
+    }
+    Some(written)
 }
 
 /// Every borrowed loop variable read after an instruction in its loop body
@@ -602,6 +670,9 @@ pub(super) fn check_loop_borrows_parsed(parsed: &ParsedIr<'_>) -> Vec<String> {
         }
         for &(var, from) in &f.borrows {
             let is_loop_var = var.starts_with(LOOPVAR_PREFIX);
+            if !is_loop_var && analysis.lasts_the_call(f, var, from) {
+                continue;
+            }
             let region = if is_loop_var {
                 find_loop_body_region(&f.body, var)
             } else {

@@ -2414,6 +2414,13 @@ fn ir_emit_field_slot_read(result_reg: Int, obj_r: Int, field_index: Int, lookup
             kind = ir_retkind(ir_struct_field_lookup[lookup_key])
     ir_emit("field {result_reg} {obj_r} {field_index * 8} {kind} {fname}")
 
+# store into a field of a struct that may already be in use. the count checker
+# needs the field's name, which the store itself leaves out.
+fn ir_emit_field_store(obj_r: Int, field_index: Int, fname: String, value_r: Int):
+    if ir_count_marks:
+        ir_emit("mark sets {fname}")
+    ir_emit("sstore {obj_r} {field_index} {value_r}")
+
 # assign to a struct field target: `obj.field = value`. returns false if the
 # target is not a known struct field (so the caller falls back to other forms).
 fn ir_emit_field_assignment(target_idx: Int, value_idx: Int) -> Bool:
@@ -2472,7 +2479,7 @@ fn ir_emit_field_assignment(target_idx: Int, value_idx: Int) -> Bool:
     # mark before the store: once the value sits in a shared struct another
     # task can read it, and its counts must already be atomic by then
     ir_emit_share_into(obj_r, value_r, fassign_kind)
-    ir_emit("sstore {obj_r} {field_index} {value_r}")
+    ir_emit_field_store(obj_r, field_index, fname, value_r)
     if old_r >= 0:
         ir_rc_release_reg(old_r, fassign_kind)
     if recv_in_flight:
@@ -2505,7 +2512,7 @@ fn ir_emit_field_compound_assignment(target_idx: Int, value_idx: Int, compound_o
     fkind := ir_rc_kind(field_type)
     if fkind.len() > 0:
         ir_emit_share_into(obj_r, res, fkind)
-    ir_emit("sstore {obj_r} {field_index} {res}")
+    ir_emit_field_store(obj_r, field_index, fname, res)
     if fkind.len() > 0 and ir_rc_release_enabled(fkind):
         ir_rc_release_reg(cur, fkind)
     if recv_in_flight:

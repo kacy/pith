@@ -14,6 +14,9 @@ pub(super) struct Func<'a> {
     pub(super) weak_owns: HashSet<&'a str>,
     pub(super) mixed: HashSet<&'a str>,
     pub(super) borrows: Vec<(&'a str, &'a str)>,
+    /// The field each `mark sets FIELD` names, by the index in `body` of the
+    /// store that follows it.
+    pub(super) sets: HashMap<usize, &'a str>,
     pub(super) marked: bool,
     pub(super) body: Vec<Vec<&'a str>>,
 }
@@ -78,6 +81,7 @@ impl<'a> ParsedIr<'a> {
                         weak_owns: HashSet::new(),
                         mixed: HashSet::new(),
                         borrows: Vec::new(),
+                        sets: HashMap::new(),
                         marked: false,
                         body: Vec::new(),
                     });
@@ -95,7 +99,11 @@ impl<'a> ParsedIr<'a> {
                         continue;
                     }
                     if op == "mark" {
-                        if parts.len() >= 3 {
+                        if parts.len() >= 3 && parts[1] == "sets" {
+                            // says nothing about the locals, so it doesn't
+                            // make the function one the balance rule can check
+                            f.sets.insert(f.body.len(), parts[2]);
+                        } else if parts.len() >= 3 {
                             f.marked = true;
                             match parts[1] {
                                 // `owns` names only the family (`struct`); `kind` the type

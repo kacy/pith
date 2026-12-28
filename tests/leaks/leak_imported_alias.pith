@@ -1,0 +1,33 @@
+# a local, a field or a result whose type is an alias from another module was
+# never released: the emitter only knew the aliases of the module it was in.
+import imported_aliases as aliases
+import leakprobe as probe
+from imported_aliases import Label, Pair, Timings
+
+struct Report:
+    timings: Timings
+    pair: aliases.Pair
+    label: Label
+
+fn timings(i: Int) -> Timings:
+    mut out: Timings := {}
+    out["a-{i}"] = i
+    return out
+
+fn report(i: Int) -> Report:
+    pair: Pair := ("p-{i}", i)
+    label: aliases.Label := "l-{i}"
+    return Report(timings(i), pair, label)
+
+fn round(i: Int) -> Int:
+    made := report(i)
+    return timings(i).len() + made.timings.len() + made.pair.0.len() + made.label.len()
+
+fn main():
+    mut checksum := 0
+    for i in 0..probe.rounds():
+        checksum = checksum + round(i)
+    if checksum == 0 - 999:
+        print("impossible")
+    kb := probe.peak_kb()
+    print("{kb}")

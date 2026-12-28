@@ -5206,13 +5206,15 @@ fn check_binary_expression(node: Node, scope_id: Int) -> Int:
 
     left_node := get_node(node.children[0])
     right_node := get_node(node.children[1])
-    # a literal takes the integer type of the other side
-    if is_integer_literal(left_node):
-        note_integer_literal(node.children[0], c_check_expr(node.children[1], scope_id))
-    left := c_check_expr(node.children[0], scope_id)
-    if is_integer_literal(right_node):
-        note_integer_literal(node.children[1], left)
-    right := c_check_expr(node.children[1], scope_id)
+    # a literal takes the integer type of the other side, so that side goes first
+    first := if is_integer_literal(left_node): 1 else: 0
+    first_type := c_check_expr(node.children[first], scope_id)
+    second := node.children[1 - first]
+    if is_integer_literal(get_node(second)):
+        note_integer_literal(second, first_type)
+    second_type := c_check_expr(second, scope_id)
+    left := if first == 0: first_type else: second_type
+    right := if first == 0: second_type else: first_type
 
     # `x == none` is the emptiness test, so an optional on the other side is
     # the whole point. the node-kind arms carry the literal; the tid arms

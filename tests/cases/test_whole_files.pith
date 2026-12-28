@@ -2,6 +2,7 @@
 
 import std.bytes as bytes
 import std.fs as fs
+import std.net.unix as unix
 import std.runtime.fd as fd
 import std.runtime.files as files
 
@@ -36,6 +37,7 @@ fn new_things(dir: String) -> Bool!:
     assert_eq(files.create_new(fresh, evil, 384), 0)
     assert_eq(fs.read(fresh)!, "evil")
     assert_eq(files.create_new(dir + "/no/such", evil, 384), 2)
+    print("new: {fs.write_new(dir + "/new", evil)!}, {why(fs.write_new(dir + "/new", evil))}, {why(fs.write_new(link, evil))}")
     return true
 
 fn directories(dir: String) -> Bool!:
@@ -65,6 +67,9 @@ fn ranges(dir: String) -> Bool!:
     print(parts.join("|"))
     pipe := dir + "/pipe"
     unsafe mkfifo(pipe, 384)
+    socket := unix.listen(dir + "/socket")!
+    print("socket: {why(read_file_bytes_range(dir + "/socket", 0, 5))}")
+    socket.close()
     # a pipe with nobody at the other end isn't waited for
     print("{why(read_file_bytes_range(path, -1, 5))}, {why(read_file_bytes_range(path, 5, -1))}, {why(read_file_bytes_range(pipe, 0, 5))}, {why(read_file_bytes_range(dir, 0, 5))}")
     return true

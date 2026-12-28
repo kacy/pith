@@ -50,6 +50,9 @@ pub MODIFIED := 2
 KIND_BITS := 61440
 KIND_DIRECTORY := 16384
 KIND_REGULAR := 32768
+KIND_SOCKET := 49152
+
+NOT_REGULAR := "not a regular file"
 
 ## the default permissions of a new file, before the process takes its umask away.
 pub ANYONE_WRITES := 438
@@ -62,10 +65,12 @@ pub fn error_text(code: Int) -> String:
 pub fn path_info(path: String, what: Int) -> Int:
     return unsafe pith_file_info(-1, path.pointer(), what)
 
+fn is_kind(mode: Int, kind: Int) -> Bool:
+    return mode >= 0 and bit_and(mode, KIND_BITS) == kind
+
 ## whether a path leads to a directory.
 pub fn is_directory(path: String) -> Bool:
-    mode := path_info(path, MODE)
-    return mode >= 0 and bit_and(mode, KIND_BITS) == KIND_DIRECTORY
+    return is_kind(path_info(path, MODE), KIND_DIRECTORY)
 
 ## create a directory in one that is there. returns 0, or the error code.
 pub fn create_directory(path: String, permissions: Int) -> Int:
@@ -96,6 +101,15 @@ pub fn open_file(path: String, purpose: Int, permissions: Int) -> OpenFile!:
         fail error_text(-number)
     return OpenFile(number)
 
+## open a file on a disk, for reading at any place in it.
+pub fn open_regular(path: String) -> OpenFile!:
+    file := open_file(path, READ_NOW, 0) catch reason:
+        # a socket can't be opened at all, and the reason differs between systems
+        fail if is_kind(path_info(path, MODE), KIND_SOCKET): NOT_REGULAR else: reason
+    if not file.is_regular():
+        fail NOT_REGULAR
+    return file
+
 ## create a file with these permissions and with `count` bytes from an address, which must
 ## be readable. returns 0, or the error code. nothing is left of a file that can't be
 ## written.
@@ -115,7 +129,7 @@ impl OpenFile:
 
     ## whether it's a file on a disk, and not a pipe, a device or a directory.
     fn is_regular() -> Bool:
-        return bit_and(self.info(MODE), KIND_BITS) == KIND_REGULAR
+        return is_kind(self.info(MODE), KIND_REGULAR)
 
     ## add up to `count` bytes to a buffer: the ones from `offset` on, or the ones after
     ## the last read for `NEXT`. returns how many there were, which is 0 at the end of the

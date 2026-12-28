@@ -30,6 +30,9 @@ pub(crate) const COUNT_CHECKER: PithProgram = PithProgram {
     rust_setting: "PITH_COUNT_CHECKER=rust",
 };
 
+/// The package that both read the IR with.
+const SHARED_SOURCES: &str = "backend/ir";
+
 impl PithProgram {
     /// The program to use: what its setting names, the install's, or this
     /// checkout's.
@@ -40,26 +43,27 @@ impl PithProgram {
         if let Some(path) = installed_lib(self.name) {
             return Ok(path.into());
         }
-        let sources = checkout_root().map(|root| root.join(self.sources));
-        let Some(sources) = sources.filter(|dir| dir.is_dir()) else {
+        let root = checkout_root().filter(|root| root.join(self.sources).is_dir());
+        let Some(root) = root else {
             return Err(format!("{} is not in this install. {} works without it", self.name, self.rust_setting));
         };
-        let program = sources.join(self.name);
-        if is_stale(&program, &sources) {
+        let program = root.join(self.sources).join(self.name);
+        if is_stale(&program, &[root.join(self.sources), root.join(SHARED_SOURCES)]) {
             build(&program).map_err(|e| format!("could not build {}: {e}", program.display()))?;
         }
         Ok(program)
     }
 }
 
-/// Whether `program` is missing or older than what made it: the files in
-/// `sources`, and this executable, which writes the files the program reads.
-pub(crate) fn is_stale(program: &Path, sources: &Path) -> bool {
+/// Whether `program` is missing or older than what made it: the files in the
+/// `sources` directories, and this executable, which writes the files the program
+/// reads.
+pub(crate) fn is_stale(program: &Path, sources: &[PathBuf]) -> bool {
     let modified = |path: &Path| fs::metadata(path).and_then(|m| m.modified()).ok();
     let Some(built) = modified(program) else {
         return true;
     };
-    let files = fs::read_dir(sources).into_iter().flatten().flatten().map(|entry| entry.path());
+    let files = sources.iter().filter_map(|dir| fs::read_dir(dir).ok()).flatten().flatten().map(|entry| entry.path());
     files
         .filter(|path| path.extension().is_some_and(|e| e == "pith"))
         .chain(env::current_exe())

@@ -372,19 +372,27 @@ fn find_package_root_discovers_ancestor_manifest_and_returns_none_without_one() 
 
 #[test]
 fn a_program_is_stale_when_a_source_is_newer() {
-    let dir = TempBuildDir::create(&std::env::temp_dir(), false).unwrap();
-    let file = |name: &str, age: u64| {
+    use std::time::{Duration, SystemTime};
+    let sources = TempBuildDir::create(&std::env::temp_dir(), false).unwrap();
+    let shared = TempBuildDir::create(&std::env::temp_dir(), false).unwrap();
+    let file = |dir: &TempBuildDir, name: &str, age: u64| {
         let file = std::fs::File::create(dir.path().join(name)).unwrap();
-        file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(1000) - std::time::Duration::from_secs(age)).unwrap();
+        file.set_modified(SystemTime::now() + Duration::from_secs(1000) - Duration::from_secs(age)).unwrap();
     };
-    let stale = || is_stale(&dir.path().join("llvm_driver"), dir.path());
-    file("lower.pith", 20);
+    let folders = [sources.path().to_path_buf(), shared.path().to_path_buf()];
+    let stale = || is_stale(&sources.path().join("llvm_driver"), &folders);
+    file(&sources, "lower.pith", 20);
+    file(&shared, "ir.pith", 20);
     assert!(stale(), "there is no program yet");
-    file("llvm_driver", 10);
+    file(&sources, "llvm_driver", 10);
     assert!(!stale());
     // an object file that a build left is not a source
-    file("lower.o", 0);
+    file(&sources, "lower.o", 0);
     assert!(!stale());
-    file("lower.pith", 5);
+    file(&sources, "lower.pith", 5);
     assert!(stale());
+    file(&sources, "llvm_driver", 4);
+    assert!(!stale());
+    file(&shared, "ir.pith", 3);
+    assert!(stale(), "the package that it shares is newer");
 }

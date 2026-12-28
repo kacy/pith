@@ -14,7 +14,7 @@
 # whole takes it away. the same goes for a copy that a loop made for itself.
 
 from blocks import Block, blocks_of
-from facts import Facts, Ownership, ResultValue
+from facts import INIT_GLOBALS, RETAINS, Facts, Ownership, ResultValue, is_copying, is_scalar
 from ir import Call, Instruction
 from marked_ir import Function, MarkedIr, makes_plain, operands
 from writes import FIELD, KnownFunction, LIST, MAP, Writes, find_writes
@@ -148,7 +148,7 @@ struct Module:
 fn new_module(facts: Facts, writes: Writes, ir: MarkedIr) -> Module:
     module := Module(facts: facts, writes: writes, ir: ir)
     for known in writes.functions:
-        is_initializer := known.function.name.contains(facts.init_globals)
+        is_initializer := known.function.name.contains(INIT_GLOBALS)
         for instruction in known.function.body:
             match instruction:
                 Instruction.Store(name, _) if not is_initializer and ir.declared_globals.contains(name) => module.written_globals.add(name)
@@ -162,16 +162,16 @@ impl Module:
     ## whether a slot or a global never has a value with a count.
     fn holds_number(function: Function, slot: String) -> Bool:
         kind := if let own = function.kinds.get(slot): own else: self.ir.globals.get(slot).unwrap_or("")
-        return self.facts.is_scalar(kind)
+        return is_scalar(kind)
 
     ## whether the result of an instruction is a number or a literal.
     fn is_plain(function: Function, instruction: Instruction) -> Bool:
         return match instruction:
             Instruction.Load(_, slot) => self.holds_number(function, slot)
-            Instruction.CallFunction(call) | Instruction.CallForPair(_, call) => self.facts.is_scalar(call.kind)
-            Instruction.CallPointer(call) | Instruction.CallClosure(call) => self.facts.is_scalar(call.kind)
-            Instruction.ValueOf(_, _, kind) => self.facts.is_scalar(kind)
-            Instruction.ReadField(field) => self.facts.is_scalar(field.kind)
+            Instruction.CallFunction(call) | Instruction.CallForPair(_, call) => is_scalar(call.kind)
+            Instruction.CallPointer(call) | Instruction.CallClosure(call) => is_scalar(call.kind)
+            Instruction.ValueOf(_, _, kind) => is_scalar(kind)
+            Instruction.ReadField(field) => is_scalar(field.kind)
             _ => makes_plain(instruction)
 
 ## the registers that an instruction reads, with the function that it calls.
@@ -406,7 +406,7 @@ impl Walk:
         if let first = arguments.first():
             if is_release:
                 self.release(first, callee)
-            elif facts.retains.contains(callee) or callee == "pith_struct_weak_retain":
+            elif RETAINS.contains(callee) or callee == "pith_struct_weak_retain":
                 view := self.view_of(first)
                 self.state[first] = view.with_counts(view.counts + 1)
         # the runtime is done with its arguments before it runs a destructor
@@ -517,7 +517,7 @@ fn private_copies(module: Module, function: Function) -> Map[String, String?]:
     for instruction in function.body:
         match instruction:
             Instruction.CallFunction(call) if not call.arguments.is_empty() and not module.writes.is_defined(call.callee) =>
-                if facts.is_copying(call.callee):
+                if is_copying(call.callee):
                     copies[call.result] = if call.callee.ends_with("_borrowed"): call.arguments[0] else: none
                 if not facts.is_release(call.callee):
                     share_arguments(module, shared, call)

@@ -122,7 +122,6 @@ fn release_means_llvm_and_the_setting_decides_otherwise() {
     }
     for release in [false, true] {
         assert_eq!(choose(release, Some("llvm")), Ok(Backend::Llvm));
-        assert_eq!(choose(release, Some("llvm-rust")), Ok(Backend::LlvmRust));
         assert!(choose(release, Some("llmv")).is_err());
     }
 }

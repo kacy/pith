@@ -1,10 +1,10 @@
 //! Build script generating compile-time runtime ABI & ownership tables from
 //! `runtime/abi/runtime_functions.txt` and `runtime_ownership.txt`.
 //!
-//! Both tables are emitted sorted by ABI key so `runtime_imports::runtime_decl`
-//! and `runtime_ownership::runtime_ownership` use O(log N) binary search, while
-//! `RUNTIME_ABI` hashes the raw non-comment lines of `runtime_functions.txt` in
-//! file order to detect stale `ir_driver` binaries and bootstrap seeds.
+//! The function table is emitted sorted by ABI key so `runtime_table::runtime_decl`
+//! can use binary search. The ownership table is a text that the count checker reads.
+//! `RUNTIME_ABI` hashes the raw non-comment lines of `runtime_functions.txt` in file
+//! order to detect stale `ir_driver` binaries and bootstrap seeds.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -26,7 +26,7 @@ fn generate_runtime_table() -> Result<(), String> {
         fs::read_to_string(&abi_path).map_err(|e| format!("{}: {}", abi_path.display(), e))?;
 
     // Collect rows in a BTreeMap keyed by `key` so the generated table is
-    // strictly sorted and `runtime_imports::runtime_decl` can use binary search.
+    // strictly sorted and `runtime_table::runtime_decl` can use binary search.
     let mut rows: BTreeMap<&str, String> = BTreeMap::new();
     // each key's parameter count, and whether it returns the register pair.
     let mut shapes: BTreeMap<&str, (usize, bool)> = BTreeMap::new();
@@ -112,9 +112,7 @@ fn generate_ownership_table(
     println!("cargo:rerun-if-changed={}", path.display());
     let contents = fs::read_to_string(&path).map_err(|e| format!("{}: {}", path.display(), e))?;
 
-    // Collect rows in a BTreeMap keyed by `key` so the generated table is
-    // strictly sorted and `runtime_ownership::runtime_ownership` can use
-    // binary search.
+    // the lines of the text, by key
     let mut rows: BTreeMap<&str, String> = BTreeMap::new();
     for (line_no, raw_line) in contents.lines().enumerate() {
         let line = raw_line.trim();
@@ -147,18 +145,8 @@ fn generate_ownership_table(
                 params.len()
             )));
         }
-        let mut arg_items = Vec::new();
-        for p in &params {
-            arg_items.push(match *p {
-                "-" => "ArgOwnership::Plain",
-                "b" => "ArgOwnership::Borrow",
-                "c" => "ArgOwnership::Consume",
-                other => {
-                    return Err(at(format!(
-                        "unknown parameter token '{other}'; use -, b or c"
-                    )))
-                }
-            });
+        if let Some(other) = params.iter().find(|p| !["-", "b", "c"].contains(p)) {
+            return Err(at(format!("unknown parameter token '{other}'; use -, b or c")));
         }
         let result_text = parts[2].trim();
         if result_text.starts_with("pair:") != returns_pair {
@@ -167,20 +155,10 @@ fn generate_ownership_table(
                  whether it returns the register pair"
             )));
         }
-        let result = parse_result_token(result_text, params.len()).map_err(at)?;
-        rows.insert(
-            key,
-            format!(
-                "    RuntimeOwnership {{ key: \"{key}\", args: &[{}], result: {result} }},\n",
-                arg_items.join(", ")
-            ),
-        );
+        let result = result_text.strip_prefix("pair:").unwrap_or(result_text);
+        check_result_token(result, params.len()).map_err(at)?;
+        rows.insert(key, format!("runtime {key} {result} {}", params.join(" ")).trim_end().to_string());
     }
-    let mut table = String::from("const RUNTIME_OWNERSHIP: &[RuntimeOwnership] = &[\n");
-    for row in rows.values() {
-        table.push_str(row);
-    }
-    table.push_str("];\n");
     let missing: Vec<&str> = shapes
         .keys()
         .copied()
@@ -194,39 +172,21 @@ fn generate_ownership_table(
             missing.join(", ")
         ));
     }
+    let text: Vec<String> = rows.into_values().collect();
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").map_err(|e| e.to_string())?);
-    fs::write(out_dir.join("runtime_ownership_table.rs"), table).map_err(|e| e.to_string())
+    fs::write(out_dir.join("runtime_ownership.txt"), text.join("\n")).map_err(|e| e.to_string())
 }
 
-// `-`, `own`, `borrow:N`, or one of those after `pair:` for a function that
-// returns the (flag, payload) register pair.
-fn parse_result_token(text: &str, nparams: usize) -> Result<String, String> {
-    let (pair, rest) = match text.strip_prefix("pair:") {
-        Some(rest) => (true, rest),
-        None => (false, text),
-    };
-    let value =
-        match rest {
-            "-" => "ResultValue::Plain".to_string(),
-            "own" => "ResultValue::Own".to_string(),
-            _ => match rest
-                .strip_prefix("borrow:")
-                .and_then(|n| n.parse::<usize>().ok())
-            {
-                Some(n) if n < nparams => format!("ResultValue::Borrow({n})"),
-                Some(n) => {
-                    return Err(format!(
-                        "result borrows from argument {n}, but there are {nparams}"
-                    ))
-                }
-                None => return Err(format!(
-                    "unknown result token '{text}'; use -, own or borrow:N, optionally after pair:"
-                )),
-            },
-        };
-    Ok(format!(
-        "ResultOwnership {{ pair: {pair}, value: {value} }}"
-    ))
+// `-`, `own` or `borrow:N`
+fn check_result_token(text: &str, nparams: usize) -> Result<(), String> {
+    if text == "-" || text == "own" {
+        return Ok(());
+    }
+    match text.strip_prefix("borrow:").and_then(|n| n.parse::<usize>().ok()) {
+        Some(n) if n < nparams => Ok(()),
+        Some(n) => Err(format!("result borrows from argument {n}, but there are {nparams}")),
+        None => Err(format!("unknown result token '{text}'; use -, own or borrow:N, optionally after pair:")),
+    }
 }
 
 fn parse_type_list(text: &str) -> Result<Vec<&str>, String> {

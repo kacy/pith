@@ -117,12 +117,6 @@ mod tests {
                 "loop_calls::LOOP_PRESERVE_LIVE_CALLS",
                 crate::loop_calls::LOOP_PRESERVE_LIVE_CALLS,
             ),
-            ("count_check::RETAINS", crate::count_check::RETAINS),
-            ("count_check::RELEASES", crate::count_check::RELEASES),
-            (
-                "untagged_stores::UNTAGGED_CTORS",
-                crate::count_check::untagged_stores::UNTAGGED_CTORS,
-            ),
         ];
         let mut missing = Vec::new();
         for &(group, keys) in groups {
@@ -130,11 +124,6 @@ mod tests {
                 if runtime_decl(key).is_none() {
                     missing.push(format!("{group}: `{key}`"));
                 }
-            }
-        }
-        for &(key, _, _) in crate::count_check::untagged_stores::TAG_DEPENDENT_STORES {
-            if runtime_decl(key).is_none() {
-                missing.push(format!("untagged_stores::TAG_DEPENDENT_STORES: `{key}`"));
             }
         }
         assert!(

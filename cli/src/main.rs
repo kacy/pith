@@ -9,6 +9,8 @@
 //!   the IR from `compiler/ir_driver`, which it builds from
 //!   `compiler/bootstrap/ir_driver.ir` when that is missing or stale.
 //! - `build-ir <file.ir> <out>` compiles IR text, such as `PITH_DUMP_IR` writes.
+//! - `runtime-facts <directory>` writes down what the LLVM backend and the count checker
+//!   have to know about the runtime, for their tests.
 
 mod count_check;
 mod driver;
@@ -23,6 +25,8 @@ mod toolchain;
 mod tests;
 
 use pipeline::{compile_to_object, object_from_ir, write_object_and_link, Backend, Object};
+use pith_backend_shared::count_facts::count_facts;
+use std::path::Path;
 use std::process::Command;
 use std::{env, fs};
 
@@ -58,6 +62,8 @@ fn run_cli() -> Result<(), String> {
             link(&object_from_ir(&text, Backend::choose(false)?)?, output, false)
         }
         ["build-ir", ..] => Err("Error: build-ir requires an IR file and an output path".into()),
+        ["runtime-facts", directory] => write_runtime_facts(Path::new(directory)),
+        ["runtime-facts", ..] => Err("Error: runtime-facts requires a directory".into()),
         _ => start_frontend(&args),
     }
 }
@@ -69,6 +75,14 @@ fn compile(source: &str, output: &str, options: &[&str]) -> Result<(), String> {
     let backend = Backend::choose(options.contains(&"--release"))?;
     let object = compile_to_object(source, options.contains(&"--tests"), backend)?;
     link(&object, output, options.contains(&"--quiet"))
+}
+
+/// Write `facts.txt` for the count checker, and `runtime.txt` and `prelude.ll` for the
+/// LLVM backend.
+fn write_runtime_facts(directory: &Path) -> Result<(), String> {
+    let llvm = pith_backend_llvm::handoff(0).map_err(|e| e.to_string())?;
+    let written = fs::write(directory.join("facts.txt"), count_facts()).and_then(|()| llvm.write(directory));
+    written.map_err(|e| format!("Error writing to {}: {e}", directory.display()))
 }
 
 /// Write the object file beside the executable, as `<output>.o`, and link it.

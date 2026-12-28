@@ -7,7 +7,7 @@
 # the place matters. what a list holds stays when a field or a map is written.
 
 import std.collections as collections
-from facts import Facts, set_of
+from facts import TUPLE_STACK_CASCADE, Facts, is_emitted_unshare, is_evicting
 from ir import Call, FieldRead, Instruction
 from marked_ir import Function, MarkedIr
 
@@ -86,10 +86,17 @@ fn fresh_allocations(function: Function) -> Set[String]:
             _ => continue
     return fresh
 
+# the names in a list, as a set.
+fn set_of(words: List[String]) -> Set[String]:
+    mut set: Set[String] := {}
+    for word in words:
+        set.add(word)
+    return set
+
 ## whether a stack tuple's cascade releases only numbers, strings, bytes and locks,
 ## which its name spells out. that runs no destructor of the program's.
-fn has_plain_fields(facts: Facts, callee: String) -> Bool:
-    if let parts = callee.split_once(facts.tuple_stack_cascade):
+fn has_plain_fields(callee: String) -> Bool:
+    if let parts = callee.split_once(TUPLE_STACK_CASCADE):
         letters := until(parts.1, "_")
         return letters != "" and collections.all(letters.chars(), fn(letter: String) => "0sby".contains(letter))
     return false
@@ -266,7 +273,7 @@ impl Writes:
     ## a helper of the emitter's takes its own argument apart, which only runs
     ## destructors.
     fn helper_places(name: String) -> Int:
-        is_harmless := self.facts.is_emitted_unshare(name) or has_plain_fields(self.facts, name)
+        is_harmless := is_emitted_unshare(name) or has_plain_fields(name)
         return if is_harmless: 0 else: self.destructor_places
 
     ## where the instruction at `at` in a function can take a value out of.
@@ -295,7 +302,7 @@ impl Writes:
             return places
         mut places := 0
         # a byte buffer holds no counted value
-        if self.facts.is_evicting(callee) and not callee.starts_with("byte_buffer_"):
+        if is_evicting(callee) and not callee.starts_with("byte_buffer_"):
             places = match callee.strip_prefix("pith_").unwrap_or(callee):
                 name if name.starts_with("list_") => LIST
                 name if name.starts_with("map_") or name.starts_with("set_") => MAP

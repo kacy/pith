@@ -1,0 +1,80 @@
+# objects.pith - structs, tuples and closures in memory
+
+from lowering import Lowering, signed
+
+impl Lowering:
+    ## where a struct has a field.
+    fn address_at(object: String, offset: Int) -> String:
+        pointer := self.instruction("inttoptr i64 {object} to ptr")
+        return self.instruction("getelementptr inbounds i8, ptr {pointer}, i64 {offset}")
+
+    ## the same, tested first in a quarantine build.
+    fn field_address(object: String, offset: Int) -> String:
+        if self.runtime.is_on("quarantine"):
+            self.statement("call void @pith.quarantine(i64 {object})")
+        return self.address_at(object, offset)
+
+    ## read a field.
+    pub fn load_field(result: String, object: String, offset: Int):
+        at := self.field_address(self.value(object), offset)
+        self.set(result, self.instruction("load i64, ptr {at}, align 8, !tbaa !3"))
+
+    ## set a field, by its number.
+    pub fn store_field(object: String, field: Int, register: String):
+        base := self.value(object)
+        value := self.value(register)
+        self.store_word(value, self.field_address(base, field * 8))
+
+    fn store_word(value: String, at: String):
+        self.statement("store i64 {value}, ptr {at}, align 8, !tbaa !3")
+
+    ## a new struct whose fields the caller stores next, all of them.
+    pub fn new_struct(fields: Int) -> String:
+        pointer := self.instruction("call ptr @pith_struct_alloc_unset(i64 {fields})")
+        value := self.instruction("ptrtoint ptr {pointer} to i64")
+        self.vouched.add(value)
+        return value
+
+    ## make a struct with these fields.
+    pub fn allocate_struct(result: String, fields: List[String]):
+        value := if fields.is_empty(): "0" else: self.new_struct(fields.len())
+        for field, i in fields:
+            self.store_word(field, self.address_at(value, i * 8))
+        self.set(result, value)
+
+    ## room on the stack for a value that does not outlive the function.
+    fn stack_slot(size: Int) -> String:
+        name := "%slot{self.new_number()}"
+        self.reserve(name, "[{size} x i8]", 8)
+        return name
+
+    fn store_at(slot: String, offset: Int, value: String, mark: Int):
+        at := self.instruction("getelementptr inbounds i8, ptr {slot}, i64 {offset}")
+        self.statement("store {value}, ptr {at}, !tbaa !{mark}")
+
+    ## make a closure on the stack.
+    pub fn stack_closure(result: String, function: String):
+        layout := self.runtime
+        slot := self.stack_slot(layout.number("CLOSURE_SIZE"))
+        self.store_at(slot, layout.number("CLOSURE_MAGIC_OFFSET"), "i32 {signed(layout.number("CLOSURE_MAGIC"), 32)}", 6)
+        self.store_at(slot, layout.number("CLOSURE_FUNC_PTR_OFFSET"), "ptr {self.function_named(function)}", 6)
+        self.store_at(slot, layout.number("CLOSURE_REF_COUNT_OFFSET"), "i64 1", 6)
+        self.store_at(slot, layout.number("CLOSURE_ENV_TAGS_OFFSET"), "i64 0", 6)
+        self.store_at(slot, layout.number("CLOSURE_ENV_TAGS_OFFSET") + 8, "i64 0", 6)
+        self.store_at(slot, layout.number("CLOSURE_CYCLE_FLAGS_OFFSET"), "i8 0", 6)
+        self.store_at(slot, layout.number("CLOSURE_OVERFLOW_OFFSET"), "i64 0", 6)
+        self.set(result, self.instruction("ptrtoint ptr {slot} to i64"))
+
+    ## make a struct on the stack, with fields that are not set yet.
+    pub fn stack_tuple(result: String, fields: Int):
+        layout := self.runtime
+        header := layout.number("STRUCT_HEADER")
+        slot := self.stack_slot(header + fields * 8)
+        self.store_at(slot, 0, "i32 {layout.number("STRUCT_MAGIC")}", 4)
+        self.store_at(slot, layout.number("STRUCT_STRONG_OFFSET"), "i32 1", 5)
+        self.store_at(slot, layout.number("STRUCT_WEAK_OFFSET"), "i32 1", 4)
+        self.store_at(slot, layout.number("STRUCT_DEAD_OFFSET"), "i32 0", 4)
+        self.store_at(slot, layout.number("STRUCT_SIZE_OFFSET"), "i64 {fields * 8}", 4)
+        self.store_at(slot, layout.number("STRUCT_DTOR_OFFSET"), "i64 0", 4)
+        data := self.instruction("getelementptr inbounds i8, ptr {slot}, i64 {header}")
+        self.set(result, self.instruction("ptrtoint ptr {data} to i64"))

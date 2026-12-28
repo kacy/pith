@@ -14,7 +14,7 @@
 # functions.
 
 import std.bytes as bytes
-from ir_text import byte_at, decimal, lines_of
+from text import byte_at, decimal, lines_of
 
 ## the first metadata number used here: the prelude's stay below it. two flags and
 ## a type follow it, then a scope for each function, then the places.
@@ -38,27 +38,38 @@ struct Place:
     line: Int
     caller: Int
 
+## some places, each once.
+struct Places:
+    all: List[Place] = []
+    ## the index of each, by its key
+    known: Map[Int, Int] = {}
+
 ## the source functions and files of a program, for its traces.
 pub struct Sources:
-    pub files: List[String]
-    pub functions: List[SourceFunction]
+    pub files: List[String] = []
+    pub functions: List[SourceFunction] = []
     ## in the order of their metadata numbers
-    places: List[Place]
-    numbers: Map[Int, Int]
+    places: Places = Places()
 
 ## sources with nothing in them yet.
 pub fn new_sources() -> Sources:
-    return Sources(files: [], functions: [], places: [], numbers: {})
+    return Sources()
 
 fn pack_location(file: Int, line: Int) -> Int:
     kept_file := if file > MAX_FILE: 0 else: file
     kept_line := if line >= LINES: LINES - 1 else: line
     return kept_file * LINES + kept_line
 
-## one key for a place. a program has far fewer than a million functions and
-## four million places.
-fn place_key(function: Int, line: Int, caller: Int) -> Int:
-    return (function * LINES + line) * 4194304 + caller
+impl Places:
+    ## the index of a place, which is added when it is new.
+    fn index(function: Int, line: Int, caller: Int) -> Int:
+        # a program has far fewer than a million functions and four million places
+        key := (function * LINES + line) * 4194304 + caller
+        if let index = self.known.get(key):
+            return index
+        self.known[key] = self.all.len()
+        self.all.push(Place(function, line, caller))
+        return self.all.len() - 1
 
 ## the module's descriptor, as an llvm name.
 pub fn descriptor(module: Int) -> String:
@@ -101,13 +112,7 @@ impl Sources:
     ## the metadata number of a line in a function, which was inlined at the place
     ## numbered `caller` unless that is 0.
     pub fn place(function: Int, line: Int, caller: Int) -> Int:
-        key := place_key(function, line, caller)
-        if let number = self.numbers.get(key):
-            return number
-        number := SCOPES + self.functions.len() + self.places.len()
-        self.places.push(Place(function, line, caller))
-        self.numbers[key] = number
-        return number
+        return SCOPES + self.functions.len() + self.places.index(function, line, caller)
 
     ## the debug info for the functions in one module.
     pub fn metadata(functions: List[Int]) -> String:
@@ -125,7 +130,7 @@ impl Sources:
         # whether each place is in one of these functions, or inlined there
         mut is_here: List[Bool] := []
         scopes := mine.copy()
-        for place in self.places:
+        for place in self.places.all:
             here := if place.caller == 0: mine[place.function] else: is_here[place.caller - first]
             is_here.push(here)
             if here:
@@ -133,7 +138,7 @@ impl Sources:
         for function, number in self.functions:
             if scopes[number]:
                 text.write_string_utf8("!{self.scope(number)} = distinct !DISubprogram(name: \"{number}\", file: !DIFile(filename: \"{number}\", directory: \"\"), line: {function.line}, scopeLine: {function.line}, type: !{UNIT + 3}, spFlags: DISPFlagDefinition, unit: !{UNIT})\n")
-        for place, number in self.places:
+        for place, number in self.places.all:
             if is_here[number]:
                 inlined := if place.caller == 0: "" else: ", inlinedAt: !{place.caller}"
                 text.write_string_utf8("!{first + number} = !DILocation(line: {place.line}, scope: !{self.scope(place.function)}{inlined})\n")
@@ -145,9 +150,9 @@ impl Sources:
         format := format_of(assembly)
         begins := "{format.label}func_begin"
         ends := "{format.label}func_end"
-        tables := new_tables(self, format)
+        tables := Tables(sources: self, format: format)
         # the comment of the last `.loc`, until some code needs it
-        mut pending := ""
+        mut pending: String? := none
         mut is_debug := false
         for line in lines_of(assembly):
             code := line.trim()
@@ -159,35 +164,34 @@ impl Sources:
             if is_debug or code.starts_with(".cfi_") or is_numbered_file(code):
                 continue
             if code.starts_with(".loc"):
-                pending = comment_of(code)
+                pending = comment_in(code)
                 continue
             if code.starts_with(begins) and code.ends_with(":"):
                 tables.begin(code.substring(begins.len(), code.len() - 1))
-                pending = ""
+                pending = none
             elif code.starts_with(ends):
                 tables.end()
-            elif pending != "" and stops(code):
-                label := tables.mark(pending)
-                if label != "":
+            elif stops(code):
+                if let label = tables.mark(pending.unwrap_or("")):
                     out.write_line_utf8("{label}:")
-                pending = ""
+                pending = none
             out.write_line_utf8(line)
         tables.write(out, module, modules)
         return out.string()
 
-fn comment_of(code: String) -> String:
+## the comment at the end of a line.
+fn comment_in(code: String) -> String?:
     for sign in ["# ", "// ", "; "]:
-        at := code.index_of(sign)
-        if at >= 0:
-            return code.substring(at + sign.len(), code.len())
-    return ""
+        if let parts = code.split_once(sign):
+            return parts.1
+    return none
+
+fn is_digit(byte: Int) -> Bool:
+    return byte >= 48 and byte <= 57
 
 ## whether this is a `.file 3 "name"` line, which belongs to the debug info.
 fn is_numbered_file(code: String) -> Bool:
-    if not code.starts_with(".file"):
-        return false
-    rest := code.substring(5, code.len()).trim()
-    return not rest.is_empty() and byte_at(rest, 0) >= 48 and byte_at(rest, 0) <= 57
+    return code.starts_with(".file") and leading_digits(code.substring(5, code.len()).trim()) != ""
 
 ## whether a trace can name the address of this instruction: that of a call, or
 ## of a trap.
@@ -196,7 +200,7 @@ fn stops(code: String) -> Bool:
         return true
     mut end := 0
     while end < code.len() and byte_at(code, end) != 32 and byte_at(code, end) != 9:
-        end = end + 1
+        end += 1
     return match code.substring(0, end):
         "bl" | "blr" | "ud2" | "udf" => true
         _ => false
@@ -204,26 +208,38 @@ fn stops(code: String) -> Bool:
 ## the digits a text starts with, or "".
 fn leading_digits(text: String) -> String:
     mut end := 0
-    while end < text.len() and byte_at(text, end) >= 48 and byte_at(text, end) <= 57:
-        end = end + 1
+    while end < text.len() and is_digit(byte_at(text, end)):
+        end += 1
     return text.substring(0, end)
+
+## the place that a part of a comment names, such as `4:9`.
+fn place_in(text: String) -> Place?:
+    if let parts = text.trim().split_once(":"):
+        if let function = decimal(parts.0):
+            if let line = decimal(leading_digits(parts.1)):
+                return Place(function, line, 0)
+    return none
 
 ## one function's code.
 struct Symbol:
     ## the number in its begin and end labels
     label: String
-    ## its number in `Sources.functions`, or -1 while no call has named it
-    source: Int
+    ## its number in `Sources.functions`, or none while no call has named it
+    source: Int? = none
     ## its part of `Tables.lines`
     first_line: Int
     end_line: Int
 
 ## the text all names and paths are slices of.
 struct Strings:
-    text: ByteBuffer
-    known: Map[String, Int]
+    text: ByteBuffer = bytes.buffer()
+    known: Map[String, Int] = {}
 
 impl Strings:
+    ## where a text is, and its length.
+    fn slice(text: String) -> String:
+        return "{self.offset(text)},{text.len()}"
+
     fn offset(text: String) -> Int:
         if text.is_empty():
             return 0
@@ -234,121 +250,107 @@ impl Strings:
         self.known[text] = offset
         return offset
 
+## a function as the tables have it.
+struct Named:
+    ## the slice with its name
+    name: String = "0,0"
+    ## the file and line it starts at
+    location: Int = 0
+
 struct Tables:
     sources: Sources
     format: Format
-    symbols: List[Symbol]
-    is_open: Bool
-    ## for each entry, the place at its label
-    lines: List[Int]
-    ## the callers here are places in this list, counted from 1
-    places: List[Place]
-    numbers: Map[Int, Int]
-
-fn new_tables(sources: Sources, format: Format) -> Tables:
-    return Tables(sources: sources, format: format, symbols: [], is_open: false, lines: [], places: [], numbers: {})
+    symbols: List[Symbol] = []
+    ## the function that the code read last is in
+    current: Symbol? = none
+    ## for each entry, the number of the place at its label
+    lines: List[Int] = []
+    ## a place's number is its index here plus one, and so is `caller`
+    places: Places = Places()
+    names: Map[Int, Named] = {}
+    strings: Strings = Strings()
 
 impl Tables:
     fn begin(label: String):
         start := self.lines.len()
-        self.symbols.push(Symbol(label: label, source: -1, first_line: start, end_line: start))
-        self.is_open = true
+        symbol := Symbol(label: label, first_line: start, end_line: start)
+        self.symbols.push(symbol)
+        self.current = symbol
 
     fn end():
-        if self.is_open:
-            self.symbols[self.symbols.len() - 1].end_line = self.lines.len()
-        self.is_open = false
-
-    fn number(place: Place) -> Int:
-        key := place_key(place.function, place.line, place.caller)
-        if let number = self.numbers.get(key):
-            return number
-        self.places.push(place)
-        self.numbers[key] = self.places.len()
-        return self.places.len()
+        if let symbol = self.current:
+            symbol.end_line = self.lines.len()
+        self.current = none
 
     ## record that the code from here on is at the place a comment describes, and
-    ## return the label to put there. "" when it still is, or when there is no
+    ## return the label to put there. none when it still is, or when there is no
     ## place in the comment.
-    fn mark(comment: String) -> String:
-        if not self.is_open:
-            return ""
-        symbol := self.symbols[self.symbols.len() - 1]
-        mut chain: List[Place] := []
-        for part in comment.split_exact("@["):
-            text := part.trim()
-            function := leading_digits(text)
-            rest := text.substring(function.len(), text.len())
-            if function.is_empty() or not rest.starts_with(":"):
-                return ""
-            line := leading_digits(rest.substring(1, rest.len()))
-            if line.is_empty():
-                return ""
-            chain.push(Place(decimal(function).unwrap_or(0), decimal(line).unwrap_or(0), 0))
-        symbol.source = chain[chain.len() - 1].function
-        mut number := 0
-        for i in 0..chain.len():
-            place := chain[chain.len() - 1 - i]
-            number = self.number(Place(place.function, place.line, number))
-        if self.lines.len() > symbol.first_line and self.lines[self.lines.len() - 1] == number:
-            return ""
-        self.lines.push(number)
-        return "{self.format.label}pith_at{self.lines.len() - 1}"
+    fn mark(comment: String) -> String?:
+        if let symbol = self.current:
+            mut chain: List[Place] := []
+            for part in comment.split_exact("@["):
+                if let place = place_in(part):
+                    chain.push(place)
+                else:
+                    return none
+            chain.reverse()
+            symbol.source = chain[0].function
+            mut number := 0
+            for place in chain:
+                number = self.places.index(place.function, place.line, number) + 1
+            if self.lines.len() > symbol.first_line and self.lines.last() == number:
+                return none
+            self.lines.push(number)
+            return "{self.format.label}pith_at{self.lines.len() - 1}"
+        return none
 
     fn write(out: ByteBuffer, module: Int, modules: Int):
-        strings := Strings(text: bytes.buffer(), known: {})
-        # "name offset,name length" of each function, and where it is defined
-        mut names: Map[Int, String] := {}
-        mut defined: Map[Int, Int] := {}
         # the names go in the order the code first needs them
-        for place in self.places:
-            self.name(place.function, strings, names, defined)
+        for place in self.places.all:
+            self.add_name(place.function)
         for symbol in self.symbols:
-            self.name(symbol.source, strings, names, defined)
+            if let source = symbol.source:
+                self.add_name(source)
 
         format := self.format
         l := format.label
         out.write_string_utf8("\t.section\t{format.addresses}\n\t.p2align\t3\n{l}pith_symbols:\n")
         mut known := 0
         for symbol in self.symbols:
-            if symbol.source < 0:
-                continue
-            known = known + 1
-            name := names.get(symbol.source).unwrap_or("0,0")
-            at := defined.get(symbol.source).unwrap_or(0)
-            label := symbol.label
-            out.write_string_utf8("\t.quad\t{l}func_begin{label}\n\t.long\t{l}func_end{label}-{l}func_begin{label},{name},{at},{symbol.first_line},{symbol.end_line - symbol.first_line}\n")
-        mut files: List[String] := []
-        for file in self.sources.files:
-            files.push("\t.long\t{strings.offset(file)},{file.len()}\n")
+            if let source = symbol.source:
+                known += 1
+                about := self.named(source)
+                label := symbol.label
+                out.write_string_utf8("\t.quad\t{l}func_begin{label}\n\t.long\t{l}func_end{label}-{l}func_begin{label},{about.name},{about.location},{symbol.first_line},{symbol.end_line - symbol.first_line}\n")
+        files := self.sources.files.map(fn(file: String) => "\t.long\t{self.strings.slice(file)}\n")
         next := if module + 1 < modules: format.descriptor(module + 1) else: "0"
         own := format.descriptor(module)
         out.write_string_utf8("\t.globl\t{own}\n\t{format.hidden}\t{own}\n{own}:\n")
         out.write_string_utf8("\t.quad\t{l}pith_symbols,{known},{l}pith_lines,{self.lines.len()},{l}pith_files,{files.len()}\n")
-        out.write_string_utf8("\t.quad\t{l}pith_strings,{strings.text.len()},{l}pith_places,{self.places.len()},{next}\n")
+        out.write_string_utf8("\t.quad\t{l}pith_strings,{self.strings.text.len()},{l}pith_places,{self.places.all.len()},{next}\n")
 
         out.write_string_utf8("\t.section\t{format.constants}\n\t.p2align\t2\n{l}pith_lines:\n")
         for symbol in self.symbols:
             for line in symbol.first_line..symbol.end_line:
                 out.write_string_utf8("\t.long\t{l}pith_at{line}-{l}func_begin{symbol.label},{self.lines[line]}\n")
         out.write_string_utf8("{l}pith_places:\n")
-        for place in self.places:
-            name := names.get(place.function).unwrap_or("0,0")
-            out.write_string_utf8("\t.long\t{name},{self.location(place, defined)},{place.caller}\n")
+        for place in self.places.all:
+            out.write_string_utf8("\t.long\t{self.named(place.function).name},{self.location(place)},{place.caller}\n")
         out.write_string_utf8("{l}pith_files:\n{files.join("")}{l}pith_strings:\n")
-        write_byte_lines(out, strings.text.take_bytes())
+        write_byte_lines(out, self.strings.text.take_bytes())
 
-    fn name(function: Int, strings: Strings, names: Map[Int, String], defined: Map[Int, Int]):
-        if function < 0 or function >= self.sources.functions.len() or names.contains_key(function):
-            return
-        source := self.sources.functions[function]
-        names[function] = "{strings.offset(source.name)},{source.name.len()}"
-        defined[function] = pack_location(source.file, source.line)
+    fn add_name(function: Int):
+        if not self.names.contains_key(function):
+            if let source = self.sources.functions.get(function):
+                self.names[function] = Named(self.strings.slice(source.name), pack_location(source.file, source.line))
 
-    fn location(place: Place, defined: Map[Int, Int]) -> Int:
+    fn named(function: Int) -> Named:
+        return self.names.get(function).unwrap_or(Named())
+
+    fn location(place: Place) -> Int:
         # llvm gives code it merged from several lines the line 0
         if place.line == 0:
-            return defined.get(place.function).unwrap_or(0)
+            return self.named(place.function).location
         return pack_location(self.sources.functions[place.function].file, place.line)
 
 fn write_byte_lines(out: ByteBuffer, text: Bytes):
@@ -358,7 +360,7 @@ fn write_byte_lines(out: ByteBuffer, text: Bytes):
         for i in start..min(start + 32, text.len()):
             values.push("{text[i]}")
         out.write_string_utf8("\t.byte\t{values.join(",")}\n")
-        start = start + 32
+        start += 32
 
 ## the `.long` lines after a label, without the directive.
 fn words_at(assembly: String, label: String) -> List[String]:

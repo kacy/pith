@@ -1,0 +1,339 @@
+# calls.pith - calls of functions, closures and the runtime
+#
+# what the runtime does in a few instructions is a function in `prelude.ll`, named
+# `@pith.<name>`, which llvm inlines.
+
+import objects
+from inline_calls import InlineForm, conversion_limits, inline_form
+from ir import Call, Instruction
+from ir_text import IrFunction
+from lowering import Lowering, MOSTLY, return_type, signed, words_text
+from program import symbol_of
+from runtime_info import KEEPS_LISTS, LIST, RuntimeFunction, element_kind, is_list_store, read_kind
+
+## how many fields of an object the lines from `start` on store, from the first one
+## on and with nothing between them.
+fn fields_stored(code: List[Instruction], start: Int, object: String) -> Int:
+    mut count := 0
+    while let Instruction.StoreField(base, field, _) = code.get(start + count):
+        if base != object or field != count:
+            break
+        count += 1
+    return count
+
+impl Lowering:
+    ## a call of a name, which can be a struct, a closure in a variable, a function
+    ## of the program's own, or one of the runtime.
+    pub fn call(call: Call):
+        name := call.callee
+        values := self.values(call.arguments)
+        if self.program.structs.contains(name):
+            self.allocate_struct(call.result, values)
+            return
+        if not self.variables.contains(name):
+            if let function = self.program.functions.get(name):
+                self.call_function(call.result, function, values)
+                return
+        if self.variables.contains(name) or self.program.globals.contains_key(name):
+            closure := self.instruction("load i64, ptr {self.address(name)}, align 8")
+            self.call_closure(call.result, closure, values)
+            return
+        self.call_runtime(call, values)
+
+    fn call_function(result: String, function: IrFunction, values: List[String]):
+        name := function.name
+        if function.params.len() != values.len():
+            self.fail_with("{name} takes {function.params.len()} arguments, not {values.len()}")
+        elif return_type(function.retkind) != "i64":
+            self.fail_with("call to {name} in {self.function.name} must be an rcall: it returns a pair")
+        else:
+            self.set(result, self.instruction("call i64 {symbol_of(name)}({words_text(values)}){self.program.keeps(name)}"))
+
+    ## a call of the function that a register points at.
+    pub fn call_pointer(call: Call):
+        values := self.values(call.arguments)
+        callee := self.instruction("inttoptr i64 {self.value(call.callee)} to ptr")
+        self.set(call.result, self.instruction("call i64 {callee}({words_text(values)})"))
+
+    ## a call of a closure, which is its function's first argument.
+    pub fn call_closure(result: String, closure: String, values: List[String]):
+        mut callee := ""
+        if self.runtime.is_on("quarantine"):
+            address := self.instruction("call i64 @pith_closure_get_fn(i64 {closure})")
+            callee = self.instruction("inttoptr i64 {address} to ptr")
+        else:
+            callee = self.instruction("call ptr @pith.closure_fn(i64 {closure}, i1 {self.vouched.contains(closure)})")
+        mut all := [closure]
+        all.extend(values)
+        self.set(result, self.instruction("call i64 {callee}({words_text(all)})"))
+
+    ## a call whose result is a flag and a value.
+    pub fn call_for_pair(flag: String, call: Call):
+        name := call.callee
+        values := self.values(call.arguments)
+        if let elements = self.covered_elements():
+            element := self.instruction("getelementptr inbounds i64, ptr {elements}, i64 {values[1]}")
+            self.set(flag, "1")
+            self.set(call.result, self.instruction("load i64, ptr {element}, align 8, !tbaa !2"))
+            return
+        mut returns := "\{i64, i64}"
+        if let function = self.program.functions.get(name):
+            returns = return_type(function.retkind)
+        pair := self.instruction("call {returns} {self.pair_callee(name, values)}")
+        self.set(flag, self.instruction("extractvalue {returns} {pair}, 0"))
+        value := self.instruction("extractvalue {returns} {pair}, 1")
+        if returns.contains("double"):
+            self.set_double(call.result, value)
+        else:
+            self.set(call.result, value)
+
+    ## the function that a call for a pair reaches, with its arguments.
+    fn pair_callee(name: String, values: List[String]) -> String:
+        if name == "pith_list_get_opt_pair" and values.len() == 2 and not self.runtime.is_on("quarantine"):
+            return "@pith.list_get_opt({words_text(values)})"
+        if self.program.functions.contains_key(name):
+            return "{symbol_of(name)}({words_text(values)}){self.program.keeps(name)}"
+        if let function = self.runtime.functions.get(name):
+            return self.runtime_callee(name, function, values)
+        self.fail_with("rcall to unknown function {name}")
+        return ""
+
+    ## a runtime function with its arguments, each as the type it takes.
+    fn runtime_callee(name: String, function: RuntimeFunction, values: List[String]) -> String:
+        if function.params.len() != values.len():
+            self.fail_with("{function.symbol} takes {function.params.len()} arguments, not {values.len()}")
+            return ""
+        mut arguments: List[String] := []
+        for kind, i in function.params:
+            value := match kind:
+                "i64" => values[i]
+                "double" => self.as_double(values[i])
+                _ => self.instruction("trunc i64 {values[i]} to {kind}")
+            arguments.push("{kind} {value}")
+        return "@{function.symbol}({arguments.join(", ")}){self.program.keeps(name)}"
+
+    fn call_runtime(call: Call, values: List[String]):
+        if not self.runtime.is_on("quarantine"):
+            if let value = self.inline_call(call, values):
+                self.finish_call(call, value)
+                return
+        if let function = self.runtime.functions.get(call.callee):
+            text := "call {function.returns} {self.runtime_callee(call.callee, function, values)}"
+            match function.returns:
+                "void" =>
+                    self.statement(text)
+                    self.set(call.result, "0")
+                "double" => self.set_double(call.result, self.instruction(text))
+                _ => self.finish_call(call, self.instruction(text))
+        else:
+            self.fail_with("call to unknown function {call.callee} in {self.function.name}")
+
+    ## a call that returns an optional in one word gives 0 for none, and the value
+    ## plus one for the rest.
+    fn finish_call(call: Call, value: String):
+        if call.kind != "result_int" and call.kind != "result_bool":
+            self.set(call.result, value)
+            return
+        is_none := self.instruction("icmp eq i64 {value}, 0")
+        more := self.instruction("add i64 {value}, 1")
+        self.set(call.result, self.instruction("select i1 {is_none}, i64 0, i64 {more}"))
+
+    ## the result of a runtime call written as a few instructions, or none when this
+    ## one has no such form.
+    fn inline_call(call: Call, values: List[String]) -> String?:
+        name := call.callee
+        if let elements = self.covered_elements():
+            return self.covered_access(elements, call, values)
+        if values.len() == 1:
+            if let value = self.inline_release(call, values[0]):
+                return value
+        if name == "pith_cstring_eq" and values.len() == 2:
+            return self.compare_literal(call, values)
+        if name == "pith_list_get_value_strict" and values.len() == 2 and call.kind == "float":
+            return self.as_word(self.instruction("call double @pith.list_get_strict_float({words_text(values)})"))
+        if let kind = read_kind(name):
+            if kind != LIST:
+                return self.read_view(self.view(kind, values[0]), name, values)
+        if let form = inline_form(name):
+            return if form.count == values.len(): self.call_form(form, values) else: none
+        if is_list_store(name) and values.len() == 3:
+            return self.store_element(name, values)
+        if values.len() == 1:
+            return self.convert(name, values[0])
+        return self.raw_access(name, values)
+
+    fn call_form(form: InlineForm, values: List[String]) -> String:
+        vouch := if form.takes_vouch: ", i1 {self.vouched.contains(values[0])}" else: ""
+        text := "call {form.returns} @{form.callee}({words_text(values)}{vouch}{form.extra})"
+        if form.returns == "void":
+            self.statement(text)
+            return "0"
+        return self.instruction(text)
+
+    ## the address of the elements that the call on this line reads or stores one
+    ## of, when a batch's test covers it.
+    fn covered_elements() -> String?:
+        if let copy = self.loop_copy:
+            return copy.inside.get(self.line)
+        return none
+
+    ## read or store an element that a batch's test covers.
+    fn covered_access(elements: String, call: Call, values: List[String]) -> String:
+        if element_kind(call.callee) != LIST:
+            element := self.instruction("getelementptr inbounds i8, ptr {elements}, i64 {values[1]}")
+            byte := self.instruction("load i8, ptr {element}, align 1, !tbaa !2")
+            return self.instruction("zext i8 {byte} to i64")
+        element := self.instruction("getelementptr inbounds i64, ptr {elements}, i64 {values[1]}")
+        if values.len() > 2:
+            self.statement("store i64 {values[2]}, ptr {element}, align 8, !tbaa !2")
+            return if call.callee.ends_with("_checked"): "1" else: "0"
+        if call.kind == "float":
+            return self.as_word(self.instruction("load double, ptr {element}, align 8, !tbaa !2"))
+        return self.instruction("load i64, ptr {element}, align 8, !tbaa !2")
+
+    ## read the length, the address or some of the bytes that a view gives.
+    fn read_view(view: String, name: String, values: List[String]) -> String?:
+        match name:
+            "bytes_len" | "string_len" | "pith_cstring_len" => return self.count_of(view)
+            "pith_bytes_data_ptr" => return self.instruction("ptrtoint ptr {self.start_of(view)} to i64")
+            _ =>
+                if let form = inline_form(name):
+                    return self.instruction("call i64 @{form.callee}(\{ptr, i64} {view}, {words_text(values)}{form.extra})")
+                return none
+
+    ## a retain, a release or an allocation that is simpler than the call.
+    fn inline_release(call: Call, value: String) -> String?:
+        match call.callee:
+            "pith_cstring_retain" | "pith_cstring_release" =>
+                if value == "0" or self.literal_prefix(call.arguments[0]) != none:
+                    return "0"
+                if call.callee == "pith_cstring_retain":
+                    return none
+                self.statement("call void @pith.str_release(i64 {value})")
+                return "0"
+            "pith_struct_release" => return if value == "0": "0" else: none
+            "pith_list_release_handle" | "pith_map_release_handle" | "pith_set_release_handle" | "pith_bytes_release" | "pith_closure_release" =>
+                # a null handle has nothing to release, and a variable without a
+                # value yet holds null
+                if value != "0":
+                    guard := if call.callee == "pith_closure_release": "release_const" else: "release"
+                    self.statement("call void @pith.{guard}(i64 {value}, ptr @{self.runtime.functions[call.callee].symbol})")
+                return "0"
+            "pith_struct_alloc" =>
+                # only one that is filled at once needs no zeros
+                fields := fields_stored(self.code, self.line + 1, call.result)
+                return if fields > 0 and value == "{fields}": self.new_struct(fields) else: none
+            _ => return none
+
+    ## compare a string with a literal, whose first two bytes are known here. none
+    ## when neither is one.
+    fn compare_literal(call: Call, values: List[String]) -> String?:
+        for literal in [1, 0]:
+            if let prefix = self.literal_prefix(call.arguments[literal]):
+                bytes := "i8 {signed(prefix % 256, 8)}, i8 {signed(prefix / 256, 8)}"
+                return self.instruction("call i64 @pith.str_eq_lit(i64 {values[1 - literal]}, i64 {values[literal]}, {bytes})")
+        return none
+
+    ## a conversion between number types.
+    fn convert(name: String, value: String) -> String?:
+        if let limits = conversion_limits(name):
+            return self.instruction("call i64 @pith.fit(i64 {value}, {limits})")
+        match name:
+            "Int64" | "pith_wrapping_uint64" => return value
+            "pith_int_to_float" | "to_float" => return self.as_word(self.instruction("sitofp i64 {value} to double"))
+            "pith_float_to_int" | "to_int" => return self.instruction("call i64 @pith.float_to_int(double {self.as_double(value)})")
+            "pith_sqrt" | "sqrt" => return self.as_word(self.instruction("call double @llvm.sqrt.f64(double {self.as_double(value)})"))
+            "pith_wrapping_int8" => return self.wrap("sext", value, 8)
+            "pith_wrapping_int16" => return self.wrap("sext", value, 16)
+            "pith_wrapping_int32" => return self.wrap("sext", value, 32)
+            "pith_wrapping_uint8" => return self.wrap("zext", value, 8)
+            "pith_wrapping_uint16" => return self.wrap("zext", value, 16)
+            "pith_wrapping_uint32" => return self.wrap("zext", value, 32)
+            _ => return none
+
+    fn wrap(extend: String, value: String, bits: Int) -> String:
+        low := self.instruction("trunc i64 {value} to i{bits}")
+        return self.instruction("{extend} i{bits} {low} to i64")
+
+    ## a load or store of raw memory.
+    fn raw_access(name: String, values: List[String]) -> String?:
+        if values.len() == 2 and name.starts_with("pith_load_u"):
+            bits := name.substring(11, name.len())
+            at := self.raw_address(values)
+            loaded := self.instruction("load i{bits}, ptr {at}, align 1, !tbaa !2")
+            return if bits == "64": loaded else: self.instruction("zext i{bits} {loaded} to i64")
+        if values.len() == 3 and name == "pith_store_u64":
+            at := self.raw_address(values)
+            self.statement("store i64 {values[2]}, ptr {at}, align 1, !tbaa !2")
+            return "0"
+        return none
+
+    fn raw_address(values: List[String]) -> String:
+        at := self.instruction("add i64 {values[0]}, {values[1]}")
+        return self.instruction("inttoptr i64 {at} to ptr")
+
+    ## store a list element, in the runtime when the list holds handles or the
+    ## index is out of range.
+    fn store_element(name: String, values: List[String]) -> String:
+        n := self.new_number()
+        base := self.instruction("call ptr @pith.list_base(i64 {values[0]})")
+        data := self.instruction("call ptr @pith.list_data(ptr {base})")
+        is_plain := self.instruction("call i1 @pith.list_settable(ptr {base}, i64 {values[1]})")
+        self.out.write_string_utf8("  br i1 {is_plain}, label %sf{n}, label %ss{n}{MOSTLY}\nsf{n}:\n")
+        element := self.instruction("getelementptr inbounds i64, ptr {data}, i64 {values[1]}")
+        self.out.write_string_utf8("  store i64 {values[2]}, ptr {element}, align 8, !tbaa !2\n  br label %sd{n}\nss{n}:\n")
+        rest := "@cold.{name}({words_text(values)}) cold{self.program.keeps(name)}"
+        next := "  br label %sd{n}\nsd{n}:\n"
+        if name.ends_with("_checked"):
+            stored := self.instruction("call preserve_allcc i64 {rest}")
+            self.out.write_string_utf8(next)
+            return self.instruction("phi i64 [1, %sf{n}], [{stored}, %ss{n}]")
+        self.statement("call preserve_allcc void {rest}")
+        self.out.write_string_utf8(next)
+        return "0"
+
+    ## the bits of a count that say which parts are integers. a join split in groups
+    ## has none: its parts no longer line up with the bits.
+    fn integer_bits(count: Int, parts: Int, most: Int) -> Int:
+        shift := self.runtime.number("JOIN_INT_SHIFT")
+        return if parts > most: 0 else: bit_shl(bit_shr(count, shift), shift)
+
+    ## call a runtime join, with its arguments padded to the number it takes.
+    fn call_join(name: String, first: List[String], parts: List[String], count: Int) -> String:
+        mut values := first
+        values.extend(parts)
+        while values.len() < count:
+            values.push("0")
+        return self.instruction("call i64 @{name}({words_text(values)}){KEEPS_LISTS}")
+
+    ## join some parts to a new string.
+    pub fn concat(result: String, count: Int, registers: List[String]):
+        mut parts := self.values(registers)
+        most := self.runtime.number("CONCAT_MANY_MAX")
+        bits := self.integer_bits(count, parts.len(), most)
+        # the text so far is the first part of the next group
+        mut joined: List[String] := []
+        while not parts.is_empty():
+            taken := min(most - joined.len(), parts.len())
+            size := joined.len() + taken
+            mut group := joined.copy()
+            group.extend(parts.slice(0, taken))
+            next := self.call_join("pith_concat_cstr_many", ["{bit_or(size, bits)}"], group, most + 1)
+            for text in joined:
+                self.statement("call void @pith_cstring_release(i64 {text}){KEEPS_LISTS}")
+            joined = [next]
+            parts = parts.slice(taken, parts.len())
+        self.set(result, joined.first().unwrap_or("0"))
+
+    ## add some parts to a string, the first of them.
+    pub fn append(result: String, count: Int, registers: List[String]):
+        values := self.values(registers)
+        mut joined := values[0]
+        mut parts := values.slice(1, values.len())
+        most := self.runtime.number("APPEND_MANY_MAX")
+        bits := self.integer_bits(count, parts.len(), most)
+        while not parts.is_empty():
+            size := min(most, parts.len())
+            joined = self.call_join("pith_cstring_append_many", ["{bit_or(size, bits)}", joined], parts.slice(0, size), most + 2)
+            parts = parts.slice(size, parts.len())
+        self.set(result, joined)

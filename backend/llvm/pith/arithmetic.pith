@@ -1,0 +1,104 @@
+# arithmetic.pith - the instructions of one or two numbers, and of constants
+
+from ir import Instruction
+from lowering import Held, Lowering, RARELY
+from runtime_info import KEEPS_HEADERS
+from text import integer_operand
+
+## the operations that are one llvm instruction.
+PLAIN := {
+    "add": "add", "sub": "sub", "mul": "mul", "addnsw": "add nsw", "band": "and", "and": "and", "bor": "or", "or": "or",
+    "bxor": "xor"
+}
+
+## the operations that stop the program when they overflow.
+CHECKED := {"addc": "sadd", "subc": "ssub", "mulc": "smul", "uaddc": "uadd", "usubc": "usub", "umulc": "umul"}
+
+## llvm's names for the compares of integers.
+COMPARES := {
+    "eq": "eq", "neq": "ne", "lt": "slt", "gt": "sgt", "lte": "sle", "gte": "sge", "ult": "ult", "ugt": "ugt",
+    "ulte": "ule", "ugte": "uge"
+}
+
+## llvm's names for the compares of doubles.
+FLOAT_COMPARES := {"feq": "oeq", "fneq": "une", "flt": "olt", "fgt": "ogt", "flte": "ole", "fgte": "oge"}
+
+impl Lowering:
+    ## set a register to a constant integer.
+    pub fn integer(result: String, text: String):
+        if let value = integer_operand(text):
+            self.set(result, "{value}")
+        else:
+            self.fail_with("bad integer constant {text} in {self.function.name}")
+
+    ## set a register to a constant float.
+    pub fn float(result: String, text: String):
+        value := parse_float(text) catch:
+            self.fail_with("bad float {text} in {self.function.name}")
+            return
+        self.set(result, "{float_to_bits(value)}")
+
+    ## set a register to the address of a literal.
+    pub fn literal(result: String, id: String):
+        if let literal = self.program.literal_ids.get(id):
+            self.hold(result, Held(value: literal.address, prefix: literal.prefix))
+        else:
+            self.fail_with("no string {id} for {self.function.name}")
+
+    ## lower an operation of two values.
+    pub fn binary(op: String, result: String, left: String, right: String):
+        if op.starts_with("f"):
+            self.float_binary(op, result, self.double(left), self.double(right))
+            return
+        a := self.value(left)
+        b := self.value(right)
+        if let operation = PLAIN.get(op):
+            self.set(result, self.instruction("{operation} i64 {a}, {b}"))
+            return
+        if let condition = COMPARES.get(op):
+            self.set_bool(result, self.instruction("icmp {condition} i64 {a}, {b}"))
+            return
+        if let operation = CHECKED.get(op):
+            self.set(result, self.checked(operation, result, a, b))
+            return
+        value := match op:
+            "shl" => self.shift("shl", a, b)
+            "shr" => self.shift("lshr", a, b)
+            "rotl32" => self.rotate_half("fshl", a, b)
+            "rotr32" => self.rotate_half("fshr", a, b)
+            "rotl64" => self.instruction("call i64 @llvm.fshl.i64(i64 {a}, i64 {a}, i64 {b})")
+            "rotr64" => self.instruction("call i64 @llvm.fshr.i64(i64 {a}, i64 {a}, i64 {b})")
+            "concat" => self.instruction("call i64 @pith_concat_cstr(i64 {a}, i64 {b}){KEEPS_HEADERS}")
+            _ => self.instruction("call i64 @pith.{op}(i64 {a}, i64 {b})")
+        self.set(result, value)
+
+    fn float_binary(op: String, result: String, a: String, b: String):
+        if let condition = FLOAT_COMPARES.get(op):
+            self.set_bool(result, self.instruction("fcmp {condition} double {a}, {b}"))
+        else:
+            self.set_double(result, self.instruction("{op} double {a}, {b}"))
+
+    ## an operation that stops the program when it overflows.
+    fn checked(operation: String, result: String, a: String, b: String) -> String:
+        if self.fits(result):
+            # a scan reads the elements a moment before the loop does, so its promise
+            # is not one to build undefined behaviour on
+            no_wrap := if self.copy_kind() == "V": "" else: " nsw"
+            return self.instruction("{operation.substring(1, operation.len())}{no_wrap} i64 {a}, {b}")
+        done := self.with_overflow(operation, a, b)
+        n := self.new_number()
+        self.out.write_string_utf8("  br i1 {done.1}, label %of{n}, label %ok{n}{RARELY}\nof{n}:\n")
+        self.statement("call void {self.runtime.trap}")
+        self.out.write_string_utf8("  unreachable\nok{n}:\n")
+        return done.0
+
+    fn shift(operation: String, a: String, b: String) -> String:
+        amount := self.instruction("call i64 @pith.fit(i64 {b}, i64 0, i64 63)")
+        return self.instruction("{operation} i64 {a}, {amount}")
+
+    ## turn the low 32 bits of a word.
+    fn rotate_half(operation: String, a: String, b: String) -> String:
+        low := self.instruction("trunc i64 {a} to i32")
+        amount := self.instruction("trunc i64 {b} to i32")
+        turned := self.instruction("call i32 @llvm.{operation}.i32(i32 {low}, i32 {low}, i32 {amount})")
+        return self.instruction("zext i32 {turned} to i64")

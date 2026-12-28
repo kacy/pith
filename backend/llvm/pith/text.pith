@@ -1,0 +1,143 @@
+# text.pith - lines, names, numbers and literals as the compiler's ir spells them
+
+import std.bits as bits
+import std.bytes as bytes
+
+## one byte of a text, from 0 to 255.
+pub fn byte_at(text: String, i: Int) -> Int:
+    return bit_and(ord(text[i]), 255)
+
+## the lines of a text, without the line ends.
+pub fn lines_of(text: String) -> List[String]:
+    mut lines := text.split_exact("\n")
+    if lines.last() == "":
+        lines.pop()
+    return lines
+
+## some names in order.
+pub fn sorted_names(names: Set[String]) -> List[String]:
+    mut all: List[String] := []
+    for name in names:
+        all.push(name)
+    return all.sort()
+
+## a decimal integer, or none for anything else.
+pub fn decimal(text: String) -> Int?:
+    value := parse_int(text) catch:
+        return none
+    return value
+
+fn digit_of(byte: Int) -> Int:
+    return match byte:
+        48..=57 => byte - 48
+        65..=70 => byte - 55
+        97..=102 => byte - 87
+        _ => 99
+
+fn radix_of(text: String) -> Int:
+    return match text.substring(0, 2):
+        "0x" | "0X" => 16
+        "0b" | "0B" => 2
+        "0o" | "0O" => 8
+        _ => 10
+
+## the 64 bits that digits name, read as a signed integer. none when they need
+## more than 64, or are not digits.
+fn word_from(digits: String, radix: Int) -> Int?:
+    if digits.is_empty():
+        return none
+    # the high and low 32 bits, so that no step can overflow
+    mut high := 0
+    mut low := 0
+    for i in 0..digits.len():
+        digit := digit_of(byte_at(digits, i))
+        if digit >= radix:
+            return none
+        low = low * radix + digit
+        high = high * radix + low / 4294967296
+        low = low % 4294967296
+        if high >= 4294967296:
+            return none
+    return bit_or(bits.shl(high, 32), low)
+
+## an integer operand as the ir spells it: decimal, or with a 0x, 0b or 0o
+## prefix. a value of 2^63 or more stands for the negative one with its bits.
+pub fn integer_operand(text: String) -> Int?:
+    if let value = decimal(text):
+        return value
+    negative := text.starts_with("-")
+    digits := if negative: text.substring(1, text.len()) else: text
+    radix := radix_of(digits)
+    if radix == 10:
+        return if negative: none else: word_from(digits, 10)
+    word := word_from(digits.substring(2, digits.len()), radix)
+    if not negative:
+        return word
+    if let value = word:
+        # -2^63 is its own negation
+        if value < 0:
+            return if value == bits.shl(1, 63): value else: none
+        return 0 - value
+    return none
+
+## the byte that two bytes of a literal stand for, or none when they are two.
+fn escaped(byte: Int, next: Int) -> Int?:
+    return match byte:
+        # two braces stand for one
+        123 | 125 => if next == byte: byte else: none
+        92 => after_backslash(next)
+        _ => none
+
+fn after_backslash(byte: Int) -> Int?:
+    return match byte:
+        110 => 10
+        116 => 9
+        114 => 13
+        48 => 0
+        34 | 92 | 123 | 125 => byte
+        _ => none
+
+## what lies between the quotes of a `string ID "..."` line, with its escapes
+## decoded.
+pub fn literal_bytes(line: String) -> Bytes:
+    first := line.index_of("\"")
+    mut start := max(first, 0)
+    mut end := line.len()
+    if end - start >= 2 and first >= 0 and line.ends_with("\""):
+        start += 1
+        end -= 1
+    text := bytes.buffer()
+    while start < end:
+        byte := byte_at(line, start)
+        decoded := if start + 1 < end: escaped(byte, byte_at(line, start + 1)) else: none
+        text.write_byte(decoded.unwrap_or(byte))
+        start += if decoded == none: 1 else: 2
+    return text.take_bytes()
+
+test "integers are 64 bits, signed or not":
+    assert_eq(integer_operand("42").unwrap_or(0), 42)
+    assert_eq(integer_operand("-9223372036854775808").unwrap_or(0), bits.shl(1, 63))
+    assert_eq(integer_operand("0xFFFFFFFFFFFFFFFF").unwrap_or(0), -1)
+    assert_eq(integer_operand("18446744073709551615").unwrap_or(0), -1)
+    assert_eq(integer_operand("-0x8000000000000000").unwrap_or(0), bits.shl(1, 63))
+    assert_eq(integer_operand("-0x10").unwrap_or(0), -16)
+    assert_eq(integer_operand("0b101").unwrap_or(0), 5)
+    assert_eq(integer_operand("0o17").unwrap_or(0), 15)
+    for text in ["", "-", "0x", "12a", "0b2", "18446744073709551616", "-0x8000000000000001"]:
+        assert(integer_operand(text) == none)
+
+test "literals decode their escapes":
+    cases := {
+        "string 1 \"a\\nb\\tc\"": "a\nb\tc",
+        "string 1 \"say \\\"\"": "say \"",
+        "string 1 \"a \\\\ b\"": "a \\ b",
+        "string 1 \"\\q\"": "\\q",
+        "string 1 \"café\"": "café",
+        "string 1 \"\"": ""
+    }
+    for line, wanted in cases:
+        assert_eq(bytes.to_string_utf8(literal_bytes(line)) catch "bad", wanted)
+    # two braces stand for one, an escaped brace is one, and so is a lone one
+    open := bytes.from_string_utf8("\{")
+    for text in ["\{\{", "\\\{", "\{"]:
+        assert(literal_bytes("string 1 \"{text}\"") == open)

@@ -5,8 +5,13 @@
 # call them, so that llvm can still inline them there.
 
 import std.bytes as bytes
-from lower import lower_function, return_type
-from program import COPIED_LINES, Literal, Program, symbol_of
+from std.collections import any
+from declarations import Literal
+from ir_text import IrFunction
+from lower import lower_function
+from lowering import return_type
+from program import COPIED_LINES, Program, symbol_of
+from text import sorted_names
 from traces import descriptor
 
 ## ir lines one module aims for, when the caller names no count.
@@ -34,33 +39,34 @@ pub struct Module:
     ## the functions it defines, by number
     pub members: List[Int]
     ## whether it holds one huge function, which is worth only the cheap passes
-    pub is_cheap: Bool
+    pub is_cheap: Bool = false
     ## the functions it has copies of, in order
-    copied: List[Int]
+    copied: List[Int] = []
 
 ## a lowered function, and what its text names.
 struct Body:
+    function: IrFunction
     ## from its return type on: the linkage goes ahead of it
     text: String
-    functions: List[Int]
-    literals: Set[String]
-    globals: Set[String]
+    functions: List[Int] = []
+    literals: Set[String] = {}
+    globals: Set[String] = {}
+    ## the module that defines it, and whether another module names it
+    home: Int = 0
+    is_shared: Bool = false
 
 ## everything a module's text is made of.
 pub struct ModuleWriter:
     program: Program
     pub modules: List[Module]
+    ## the functions, by number
     bodies: List[Body]
-    ## the module that defines each function
-    home: List[Int]
-    ## whether another module names each function
-    is_shared: List[Bool]
     ## what starts each module
     start: String
     attributes: String
 
-fn lines_in(program: Program, number: Int) -> Int:
-    return program.order[number].body.len()
+fn is_main(body: Body) -> Bool:
+    return body.function.name == "main"
 
 ## lower a function and find the names in its text, which are spelled
 ## `@"p.<function>"`, `@"s.<literal>"` and `@"g.<global>"`.
@@ -69,7 +75,7 @@ fn read_body(program: Program, numbers: Map[String, Int], number: Int) -> Body!:
     data := bytes.from_string_utf8(text)
     mark := bytes.from_string_utf8("@\"")
     mut found: Set[Int] := {}
-    mut body := Body(text: text, functions: [], literals: {}, globals: {})
+    body := Body(program.order[number], text)
     mut at := bytes.index_of_from(data, mark, 0)
     while at >= 0:
         start := at + 4
@@ -91,8 +97,8 @@ fn read_body(program: Program, numbers: Map[String, Int], number: Int) -> Body!:
 ## stands alone.
 fn plan_modules(program: Program) -> List[Module]:
     mut total := 0
-    for _, number in program.order:
-        total = total + lines_in(program, number) + FUNCTION_COST
+    for function in program.order:
+        total += function.body.len() + FUNCTION_COST
     asked := program.runtime.shards()
     count := if asked == 0: (total + MODULE_LINES - 1) / MODULE_LINES else: asked
     is_split := count > 1
@@ -100,19 +106,19 @@ fn plan_modules(program: Program) -> List[Module]:
     mut modules: List[Module] := []
     mut run: List[Int] := []
     mut size := 0
-    for _, number in program.order:
-        lines := lines_in(program, number)
+    for function, number in program.order:
+        lines := function.body.len()
         if is_split and lines > HUGE_LINES:
-            modules.push(Module(members: [number], is_cheap: true, copied: []))
+            modules.push(Module(members: [number], is_cheap: true))
             continue
         run.push(number)
-        size = size + lines + FUNCTION_COST
+        size += lines + FUNCTION_COST
         if is_split and size >= target:
-            modules.push(Module(members: run, is_cheap: false, copied: []))
+            modules.push(Module(run))
             run = []
             size = 0
     if not run.is_empty():
-        modules.push(Module(members: run, is_cheap: false, copied: []))
+        modules.push(Module(run))
     return modules
 
 ## lower a program and plan its modules.
@@ -121,21 +127,15 @@ pub fn new_module_writer(program: Program) -> ModuleWriter!:
     for function, number in program.order:
         numbers[function.name] = number
     mut bodies: List[Body] := []
-    mut home: List[Int] := []
-    mut is_shared: List[Bool] := []
     for _, number in program.order:
         bodies.push(read_body(program, numbers, number)!)
-        home.push(0)
-        is_shared.push(false)
     mut start := program.runtime.prelude
     mut attributes := ATTRIBUTES
     if program.runtime.is_on("address"):
         # clang then checks every load and store in the code, inline paths included
         start = start.replace("alwaysinline nounwind \{", "alwaysinline nounwind sanitize_address \{")
         attributes = attributes.replace("attributes #0 = \{", "attributes #0 = \{ sanitize_address")
-    mut writer := ModuleWriter(
-        program: program, modules: plan_modules(program), bodies: bodies, home: home, is_shared: is_shared,
-        start: start + program.runtime.declarations, attributes: attributes)
+    writer := ModuleWriter(program, plan_modules(program), bodies, start + program.runtime.declarations, attributes)
     writer.share_functions()
     return writer
 
@@ -149,15 +149,15 @@ impl ModuleWriter:
     fn share_functions():
         for module, at in self.modules:
             for number in module.members:
-                self.home[number] = at
+                self.bodies[number].home = at
         for module, at in self.modules:
             if not module.is_cheap:
                 module.copied = self.copies_for(module, at)
             for list in [module.members, module.copied]:
                 for number in list:
                     for callee in self.bodies[number].functions:
-                        if self.home[callee] != at:
-                            self.is_shared[callee] = true
+                        if self.bodies[callee].home != at:
+                            self.bodies[callee].is_shared = true
 
     ## the short functions of other modules that a module calls.
     fn copies_for(module: Module, at: Int) -> List[Int]:
@@ -168,9 +168,9 @@ impl ModuleWriter:
             mut next: List[Int] := []
             for number in edge:
                 for callee in self.bodies[number].functions:
-                    if self.home[callee] == at or known.contains(callee) or lines_in(self.program, callee) > COPIED_LINES:
-                        continue
-                    if self.program.order[callee].name != "main":
+                    body := self.bodies[callee]
+                    is_short := body.function.body.len() <= COPIED_LINES and not is_main(body)
+                    if is_short and body.home != at and not known.contains(callee):
                         known.add(callee)
                         next.push(callee)
             copies.extend(next)
@@ -217,14 +217,12 @@ impl ModuleWriter:
         mut callees: List[Int] := []
         for number in functions:
             for callee in self.bodies[number].functions:
-                if self.home[callee] != at and not known.contains(callee):
+                if self.bodies[callee].home != at and not known.contains(callee):
                     known.add(callee)
                     callees.push(callee)
         for callee in callees.sort():
-            function := self.program.order[callee]
-            mut parameters: List[String] := []
-            for _ in function.params:
-                parameters.push("i64")
+            function := self.bodies[callee].function
+            parameters := function.params.map(fn(name: String) => "i64")
             out.write_string_utf8("declare hidden {return_type(function.retkind)} {symbol_of(function.name)}({parameters.join(", ")}) nounwind nomerge\n")
 
     ## the assembly of a module, with trace tables in place of debug info.
@@ -243,23 +241,16 @@ impl ModuleWriter:
         else:
             self.declare_data(out, functions)
         self.declare_functions(out, functions, at)
-        for number in module.members:
-            if self.program.order[number].name == "main":
-                out.write_string_utf8("@{descriptor(0)} = external hidden constant i8\n")
-        for number in module.members:
-            is_main := self.program.order[number].name == "main"
-            linkage := if is_main: "" elif self.is_shared[number]: "hidden" else: "internal"
+        defined := module.members.map(fn(number: Int) => self.bodies[number])
+        if any(defined, is_main):
+            out.write_string_utf8("@{descriptor(0)} = external hidden constant i8\n")
+        for body in defined:
+            linkage := if is_main(body): "" elif body.is_shared: "hidden" else: "internal"
             out.write_string_utf8("define {linkage} ")
-            out.write_string_utf8(self.bodies[number].text)
+            out.write_string_utf8(body.text)
         for number in module.copied:
             out.write_string_utf8("define available_externally hidden ")
             out.write_string_utf8(self.bodies[number].text)
         out.write_string_utf8(self.program.sources.metadata(functions))
         out.write_string_utf8(self.attributes)
         return out.string()
-
-fn sorted_names(names: Set[String]) -> List[String]:
-    mut all: List[String] := []
-    for name in names:
-        all.push(name)
-    return all.sort()

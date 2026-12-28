@@ -14,13 +14,7 @@ use super::symtab::{build_dense_file_table, emit_overflow_trap_table, emit_symta
 use crate::{CodeGen, CompileError};
 use cranelift::prelude::*;
 use cranelift_module::{DataId, FuncId, Linkage, Module};
-use pith_backend_shared::closure_opt::{build_closure_opt_ctx, optimize_closures, ClosureOptCtx};
-use pith_backend_shared::dce::{
-    collect_live_globals_and_strings, filter_tracer_reg_body, live_functions,
-};
-use pith_backend_shared::ir::{
-    decode_string_literal, ir_functions, is_count_mark, parse_i64_operand,
-};
+use pith_backend_shared::ir::{decode_string_literal, ir_functions, parse_i64_operand};
 use pith_backend_shared::ir_symbols::{
     CC_REGISTER_TRACERS, GLOBAL_SHADOW_PREFIX, INIT_GLOBALS, INIT_GLOBALS_PREFIX,
 };
@@ -28,8 +22,9 @@ use pith_backend_shared::loop_calls::*;
 use pith_backend_shared::options::CompileOptions;
 use std::collections::{HashMap, HashSet};
 
-/// Compile IR text to native code via Cranelift, reading build knobs once from
-/// the environment via [`CompileOptions::from_env`].
+/// Compile the text of a program's finished IR to native code via Cranelift, reading
+/// build knobs once from the environment via [`CompileOptions::from_env`]. Every
+/// function and declaration in it is compiled.
 pub fn compile_from_ir(
     codegen: &mut CodeGen,
     ir_text: &str,
@@ -46,20 +41,9 @@ pub fn compile_from_ir_with_options(
     runtime_funcs: &HashMap<String, FuncId>,
     options: &CompileOptions,
 ) -> Result<HashMap<String, FuncId>, CompileError> {
-    // `mark` lines are notes for the count checker and generate nothing. they
-    // go before any pass reads the text, so they can't split a pattern the
-    // rewrites below look for and change the code (see docs/ir-contract.md).
-    let lines: Vec<&str> = ir_text.lines().filter(|line| !is_count_mark(line)).collect();
+    let lines: Vec<&str> = ir_text.lines().collect();
     let functions = ir_functions(&lines);
-    let live = live_functions(&functions);
-    let is_live = |name: &str| live.as_ref().map_or(true, |set| set.contains(name));
-    let live_func_names: HashSet<&str> = functions
-        .iter()
-        .filter(|f| is_live(f.name))
-        .map(|f| f.name)
-        .collect();
-    let (live_globals, mut live_strings) =
-        collect_live_globals_and_strings(&functions, live.as_ref());
+    let func_names: HashSet<&str> = functions.iter().map(|f| f.name).collect();
 
     let externs = declare_externs(codegen, &lines)?;
     let mut declared_funcs: HashMap<String, FuncId> = HashMap::new();
@@ -176,15 +160,11 @@ pub fn compile_from_ir_with_options(
             }
             "global" if parts.len() >= 3 => {
                 let gname = parts[1].to_string();
-                let global_is_live = live_globals
-                    .as_ref()
-                    .map_or(true, |set| set.contains(&gname));
-                if global_is_live && !global_data.contains_key(&gname) {
+                if !global_data.contains_key(&gname) {
                     let init_kind = parts[2];
                     use cranelift_module::DataDescription;
                     // Rename global if it conflicts with a function name or existing symbol
-                    let data_name = if declared_funcs.contains_key(&gname)
-                        || live_func_names.contains(gname.as_str())
+                    let data_name = if func_names.contains(gname.as_str())
                         || codegen.module.get_name(&gname).is_some()
                     {
                         format!("{GLOBAL_SHADOW_PREFIX}{gname}")
@@ -216,9 +196,6 @@ pub fn compile_from_ir_with_options(
                     global_data.insert(gname.clone(), data_id);
                     if init_kind.starts_with("str:") {
                         let str_id = &init_kind[4..]; // e.g., "m0s0"
-                        if let Some(ref mut s_used) = live_strings {
-                            s_used.insert(str_id.to_string());
-                        }
                         str_globals.push((gname, str_id.to_string()));
                     }
                 }
@@ -232,7 +209,7 @@ pub fn compile_from_ir_with_options(
                 const MAX_IR_PARAMS: usize = 256;
                 in_func = true;
                 let name = parts[1];
-                if !declared_funcs.contains_key(name) && is_live(name) {
+                if !declared_funcs.contains_key(name) {
                     let nparam: usize = parts[2].parse().map_err(|_| {
                         CompileError::ModuleError(format!(
                             "IR consumer: invalid parameter count '{}' in function '{}'",
@@ -280,16 +257,11 @@ pub fn compile_from_ir_with_options(
         }
     }
 
-    // Declare live string literal data, deduplicating identical static `.rodata`
+    // Declare string literal data, deduplicating identical static `.rodata`
     // payloads across modules (literals are immutable with static magic).
     let mut string_lits: HashMap<String, DataId> = HashMap::new();
     let mut content_to_data: HashMap<&str, DataId> = HashMap::new();
     for (idx, content) in &string_data {
-        if let Some(ref s_used) = live_strings {
-            if !s_used.contains(idx.as_str()) {
-                continue;
-            }
-        }
         if !string_lits.contains_key(idx) {
             if let Some(&existing_id) = content_to_data.get(content.as_str()) {
                 string_lits.insert(idx.clone(), existing_id);
@@ -307,14 +279,6 @@ pub fn compile_from_ir_with_options(
             }
         }
     }
-
-    let func_names: HashSet<&str> = declared_funcs.keys().map(String::as_str).collect();
-    let global_names: HashSet<&str> = global_data.keys().map(String::as_str).collect();
-    let closure_opt_ctx = if options.inline_small_fns && fast_paths {
-        build_closure_opt_ctx(&functions, &func_names, &global_names, &struct_names)
-    } else {
-        ClosureOptCtx::empty()
-    };
 
     let module_ctx = ModuleCtx {
         runtime_funcs,
@@ -337,7 +301,7 @@ pub fn compile_from_ir_with_options(
     let (live_files, ir_to_dense_file) =
         build_dense_file_table(&func_meta, &declared_funcs, &ir_files);
 
-    // Pass 2: compile live function bodies (first definition wins for duplicates)
+    // Pass 2: compile function bodies (first definition wins for duplicates)
     let mut compiled_funcs: HashSet<&str> = HashSet::with_capacity(declared_funcs.len());
     let mut built: Vec<BuiltFunc> = Vec::with_capacity(declared_funcs.len());
     for function in &functions {
@@ -358,32 +322,6 @@ pub fn compile_from_ir_with_options(
             }
         }
         let param_names = &function.params;
-        let filtered_body: Option<Vec<&str>> = match &live {
-            Some(live_set) if function.name.contains(CC_REGISTER_TRACERS) => {
-                Some(filter_tracer_reg_body(&function.body, live_set))
-            }
-            _ => None,
-        };
-        let initial_body: &[&str] = filtered_body.as_deref().unwrap_or(&function.body);
-
-        let owned_body: Option<Vec<String>> = optimize_closures(
-            initial_body,
-            function.name,
-            param_names,
-            &closure_opt_ctx,
-            &func_names,
-            &global_names,
-            &struct_names,
-        );
-
-        let owned_refs: Vec<&str>;
-        let final_body: &[&str] = match &owned_body {
-            Some(lines) => {
-                owned_refs = lines.iter().map(String::as_str).collect();
-                &owned_refs
-            }
-            None => initial_body,
-        };
         let (dense_file_id, def_line, display_name) = match func_meta.get(function.name) {
             Some((ir_fid, ln, disp)) => (
                 ir_to_dense_file.get(ir_fid).copied().unwrap_or(0),
@@ -402,7 +340,7 @@ pub fn compile_from_ir_with_options(
             function.name,
             function.retkind,
             param_names,
-            final_body,
+            &function.body,
             dense_file_id,
             def_line,
         )?;

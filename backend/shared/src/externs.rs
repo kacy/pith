@@ -1,8 +1,8 @@
 //! Functions of C libraries that a program calls: the IR's `extern` and
 //! `link` lines.
 
-/// The machine type of a C function's parameter or result. The IR passes
-/// every value as a word, so a backend cuts an argument to a narrower type and
+/// The machine type of a C function's parameter or result. The IR hands
+/// over every value as a word, so a backend cuts an argument to a narrower type and
 /// widens a narrower result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MachineType {

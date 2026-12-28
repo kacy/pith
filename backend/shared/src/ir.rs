@@ -188,11 +188,6 @@ pub fn ir_functions<'a>(lines: &[&'a str]) -> Vec<IrFunction<'a>> {
     out
 }
 
-pub fn is_count_mark(line: &str) -> bool {
-    let line = line.trim_start();
-    line == "mark" || line.starts_with("mark ")
-}
-
 /// A `-> T!` function whose ok value fits one register returns two values
 /// instead of a heap-allocated result box: `(is_ok: i64, payload)`. The payload
 /// carries the ok value when is_ok=1, else the error-message string pointer.

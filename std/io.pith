@@ -257,12 +257,6 @@ impl StringBuffer:
             return
         self.buf.clear()
 
-    fn buffered() -> BufferedWriter:
-        return buffered_writer(self, DEFAULT_CHUNK_SIZE)
-
-    fn buffered_chunked(chunk_size: Int) -> BufferedWriter:
-        return buffered_writer(self, chunk_size)
-
 impl Writer for StringBuffer:
     fn write(data: String) -> Int!:
         if self.closed:
@@ -2018,10 +2012,6 @@ impl BytesReader for StringReader:
     fn read_bytes(max_bytes: Int) -> Bytes!:
         return encode_utf8(string_reader_read(self, max_bytes)!)
 
-impl BytesWriter for StringBuffer:
-    fn write_bytes(data: Bytes) -> Int!:
-        return write_all(self, decode_utf8(data)!)
-
 impl TcpStream:
     fn read(max_bytes: Int) -> String!:
         return decode_utf8(self.read_bytes(max_bytes)!)
@@ -2431,8 +2421,8 @@ test "io buffered read_line_opt tells an empty line from the end":
     assert(blank.read_line_opt()! == none)
 
 test "io buffered string writers flush by chunk size":
-    out := string_buffer()
-    writer := out.buffered_chunked(5)
+    out := memory_writer()
+    writer := buffered_writer(out, 5)
 
     assert_eq(writer.write("hi")!, 2)
     assert_eq(out.string(), "")
@@ -2488,15 +2478,14 @@ test "io buffered text readers and writers deregister on close":
     buffered.close()
     source.close()
 
-    target := string_buffer()
-    writer := target.buffered_chunked(4)
+    target := memory_writer()
+    writer := buffered_writer(target, 4)
     writer.write("abcdef")!
     writer.flush()!
     writer.close()
     assert_eq(writer.write("zz")!, 0)
     writer.close()
     assert_eq(target.string(), "abcdef")
-    target.close()
 
 test "io string buffer counts and keeps every write":
     buf := string_buffer()
@@ -2642,7 +2631,7 @@ fn abandon_one_of_each(i: Int) -> Int!:
     buf.write("x")!
     cursor := bytes_reader(bytes.from_string_utf8("abc"))
     text := string_reader("one two").buffered()
-    out := string_buffer().buffered()
+    out := buffered_writer(memory_writer(), 0)
     out.write("unflushed")!
     raw := bytes_reader(bytes.from_string_utf8("raw")).buffered()
     target := memory_writer()
@@ -2678,12 +2667,12 @@ test "io close then drop, and a second close, are no-ops":
 
 # a buffered writer's destructor does not flush: what it held is lost, as it
 # is when close() runs first.
-fn abandon_writer(target: StringBuffer):
-    writer := target.buffered()
+fn abandon_writer(target: MemoryWriter):
+    writer := buffered_writer(target, 0)
     writer.write("never flushed") catch 0
 
 test "io a dropped buffered writer does not flush":
-    target := string_buffer()
+    target := memory_writer()
     abandon_writer(target)
     assert_eq(target.string(), "")
 
@@ -2734,8 +2723,7 @@ test "bounded read_until and read_head enforce cap on cached fast path and EOF":
     assert(is_read_until_limit_error(res3.err))
 
 test "buffered writers accumulate many small writes in linear time":
-    target_str := string_buffer()
-    defer target_str.close()
+    target_str := memory_writer()
     tw := buffered_writer(target_str, 65536)
     defer tw.close()
     for i in 0..4000:

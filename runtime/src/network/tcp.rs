@@ -107,8 +107,8 @@ fn tcp_listen_impl(host: &str, port: i64) -> ResultPair {
 pub unsafe extern "C" fn pith_tcp_listen(addr: *const i8, port: i64) -> ResultPair {
     // the first socket of the process is where SIGPIPE stops being fatal: a peer
     // that hangs up mid-response must give this server an EPIPE to handle, not a
-    // signal that kills it. see signals::ignore_sigpipe.
-    crate::signals::ignore_sigpipe();
+    // signal that kills it. see signals::pith_ignore_sigpipe.
+    crate::signals::pith_ignore_sigpipe();
     // SAFETY: Caller guarantees `addr` is null or a valid null-terminated C string.
     unsafe { with_cstr_str_or_empty(addr, |host| tcp_listen_impl(host, port)) }
 }
@@ -151,7 +151,7 @@ fn tcp_connect_impl(host: &str, port: i64) -> ResultPair {
 pub unsafe extern "C" fn pith_tcp_connect(addr: *const i8, port: i64) -> ResultPair {
     // as in pith_tcp_listen: a client writing to a server that closed first must
     // see EPIPE rather than be killed.
-    crate::signals::ignore_sigpipe();
+    crate::signals::pith_ignore_sigpipe();
     // SAFETY: Caller guarantees `addr` is null or a valid null-terminated C string.
     unsafe { with_cstr_str_or_empty(addr, |host| tcp_connect_impl(host, port)) }
 }

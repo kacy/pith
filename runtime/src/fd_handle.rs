@@ -429,6 +429,12 @@ impl Guard {
         self.fd
     }
 
+    /// keep the hold without the guard, until `release` ends it.
+    pub(crate) fn keep(self) -> RawFd {
+        let guard = std::mem::ManuallyDrop::new(self);
+        guard.fd
+    }
+
     /// has the handle been closed since the guard was taken? a call that wakes
     /// from a park asks this before retrying its syscall, so a close that
     /// landed while it slept ends the call with an error rather than a read
@@ -516,6 +522,13 @@ pub(crate) fn mark_shutdown(guard: &Guard) {
         }
     }
     wake_waiters(guard.fd());
+}
+
+/// end the hold that `Guard::keep` left on `handle`.
+pub(crate) fn release(handle: i64) {
+    if let Some((fd, _, slot)) = resolve_slot(handle) {
+        release_slot(fd as RawFd, slot);
+    }
 }
 
 /// drop one hold on `slot`. the user count reaching zero on a handle that has

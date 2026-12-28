@@ -130,14 +130,15 @@ pub(crate) fn deadline_after_ms(ms: i64) -> Option<Instant> {
     Instant::now().checked_add(Duration::from_millis(clamped))
 }
 
+mod pipe;
 mod transfer;
 mod wait;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use transfer::{
-    read_yielding, socket_read_blocking, socket_read_yielding, socket_write_blocking,
-    socket_write_yielding, write_yielding, WriteError,
+    socket_read_blocking, socket_read_yielding, socket_write_blocking, socket_write_yielding,
+    WriteError,
 };
 pub(crate) use wait::{
     signal_wake_fd, wait_guarded_active, wait_guarded_level, wait_ready,

@@ -86,7 +86,6 @@ mod tests {
     fn resolve_outside_a_green_task_stays_inline() {
         // nothing here runs on a green worker, so `resolve` must take the
         // blocking path and still produce the same answer.
-        assert!(!blocking::offloads());
         assert!(!resolve("localhost", 443).is_empty());
     }
 

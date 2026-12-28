@@ -56,7 +56,7 @@ fn unix_listen_impl(path_str: &str) -> Result<i64, String> {
 /// handle compatible with `tcp_read*`, `tcp_write*`, `tcp_close`, and deadlines.
 #[no_mangle]
 pub unsafe extern "C" fn pith_unix_listen(path: *const i8) -> ResultPair {
-    crate::signals::ignore_sigpipe();
+    crate::signals::pith_ignore_sigpipe();
     // SAFETY: Caller guarantees `path` is null or a valid null-terminated C string.
     unsafe { path_result("unix_listen", path, unix_listen_impl) }
 }
@@ -82,7 +82,7 @@ fn unix_connect_impl(path_str: &str) -> Result<i64, String> {
 /// returning a socket handle compatible with `tcp_read*`, `tcp_write*`, and `tcp_close`.
 #[no_mangle]
 pub unsafe extern "C" fn pith_unix_connect(path: *const i8) -> ResultPair {
-    crate::signals::ignore_sigpipe();
+    crate::signals::pith_ignore_sigpipe();
     // SAFETY: Caller guarantees `path` is null or a valid null-terminated C string.
     unsafe { path_result("unix_connect", path, unix_connect_impl) }
 }

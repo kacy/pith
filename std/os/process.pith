@@ -10,11 +10,15 @@
 #
 #   code := process.run_shell("ls -la")
 
-from std.io import ProcessStdin, ProcessStdout, ProcessStderr, buffered_writer
-from std.concurrent import Context, BlockingError, WaitError, blocking_failed, background, with_timeout
+from std.concurrent import Context, BlockingError, WaitError, as_blocking, background, with_timeout
 import std.bytes as bytes
+import std.io as io
+import std.runtime.pipe as pipe
 import std.runtime.process as children
 import std.time as time
+
+# how much of a stream is read or written at once
+CHUNK_SIZE := 4096
 
 # a process command builder with argv, cwd, and env overrides.
 pub struct Command:
@@ -28,10 +32,16 @@ pub struct Command:
 # of them dies. close() says when. neither waits for the child or kills it.
 pub struct Process:
     pub child: children.Child
-    wait_started: AtomicInt
-    wait_done: Channel[Int]
-    wait_code: AtomicInt
-    wait_finished: AtomicInt
+
+# what a child reads: its stdin.
+pub struct InputPipe:
+    child: children.Child
+
+# what a child prints: its stdout or its stderr.
+pub struct OutputPipe:
+    child: children.Child
+    # none for a child that was started without a pipe for it
+    end: pipe.Pipe?
 
 # captured process output. status is the exit code, or 128 plus the signal
 # number when a signal ended the child, as a shell reports it.
@@ -99,60 +109,6 @@ impl Command:
     fn output_ctx(ctx: Context) -> Output!BlockingError:
         return output_ctx(self, ctx)
 
-fn make_process(child: children.Child) -> Process:
-    return Process(child, AtomicInt(0), Channel[Int](1), AtomicInt(-1), AtomicInt(0))
-
-fn run_single_waiter(child: children.Child, done: Channel[Int], code_cell: AtomicInt, finished: AtomicInt):
-    code := child.wait()
-    code_cell.store(code)
-    finished.store(1)
-    done.try_send(code)
-    done.close()
-
-fn ensure_waiter(process: Process):
-    if process.wait_started.compare_set(0, 1):
-        task := spawn run_single_waiter(process.child, process.wait_done, process.wait_code, process.wait_finished)
-        task.detach()
-
-fn read_stdout_into(process: Process, ch: Channel[String!]):
-    ch.send(process.stdout().read_all())
-    ch.close()
-
-fn read_stderr_into(process: Process, ch: Channel[String!]):
-    ch.send(process.stderr().read_all())
-    ch.close()
-
-fn wait_error(ctx: Context) -> WaitError:
-    if ctx.error_code() == 2:
-        return WaitError.DeadlineExceeded
-    return WaitError.Cancelled
-
-fn start_or_fail(cmd: Command) -> Process!BlockingError:
-    started := start(cmd)
-    if started.is_err:
-        fail blocking_failed(started.err)
-    return started.ok
-
-# waits for a process while respecting cancellation and deadlines.
-# at most one waiter task is ever spawned per Process, so repeated timeouts
-# never leak tasks or race against a subsequent wait().
-pub fn wait_ctx(process: Process, ctx: Context) -> Int!WaitError:
-    if process.wait_finished.load() != 0:
-        return process.wait_code.load()
-    if ctx.is_cancelled():
-        fail wait_error(ctx)
-    ensure_waiter(process)
-    while true:
-        if process.wait_finished.load() != 0:
-            return process.wait_code.load()
-        if ctx.is_cancelled():
-            fail wait_error(ctx)
-        picked := select:
-            done_val := process.wait_done.recv() => 1
-            timeout 1 => 0
-        if picked == 1 or process.wait_finished.load() != 0:
-            return process.wait_code.load()
-
 # starts a process without waiting for it.
 pub fn start(cmd: Command) -> Process!:
     return start_with(cmd, children.Streams.Piped)!
@@ -160,7 +116,7 @@ pub fn start(cmd: Command) -> Process!:
 fn start_with(cmd: Command, streams: children.Streams) -> Process!:
     child := children.start(cmd.program, cmd.argv, cmd.cwd_path, cmd.variables, streams) catch reason:
         fail children.failure("could not start", cmd.program, reason)
-    return make_process(child)
+    return Process(child)
 
 # starts a process on this one's own input, output and error streams, so what
 # it prints appears as it runs and it can use the terminal. its stdin(),
@@ -204,83 +160,47 @@ pub fn text(cmd: Command) -> String!ExitError:
 pub fn text_trimmed(cmd: Command) -> String!ExitError:
     return output_checked(cmd)!.stdout.trim()
 
-fn recv_pipe_ctx(ch: Channel[String!], ctx: Context) -> String?!BlockingError:
-    while true:
-        picked := select:
-            got := ch.recv() => (1, got)
-            timeout 1 => (0, none)
-        if picked.0 == 1:
-            if let res = picked.1:
-                if res.is_err:
-                    fail blocking_failed(res.err)
-                return res.ok
-            return ""
-        if ctx.is_cancelled():
-            fail wait_error(ctx).to_blocking()
-        if ch.is_closed():
-            return ""
-
-# runs a command with cancellation and captures stdout and stderr.
+# runs a command with cancellation and captures stdout and stderr. ends the command when the
+# context is over first.
 pub fn output_ctx(cmd: Command, ctx: Context) -> Output!BlockingError:
-    if ctx.is_cancelled():
-        fail wait_error(ctx).to_blocking()
-    process := start_or_fail(cmd)!
+    ctx.check() catch over:
+        fail over.to_blocking()
+    process := as_blocking(start(cmd))!
     defer process.close()
-    stdout_ch := Channel[String!](1)
-    stderr_ch := Channel[String!](1)
-    stdout_task := spawn read_stdout_into(process, stdout_ch)
-    stderr_task := spawn read_stderr_into(process, stderr_ch)
-    wait_result := process.wait_ctx(ctx)
-    if wait_result.is_err:
+    # both at the same time, as the child waits when nothing reads one of them
+    errors := spawn read_all_from(process.stderr(), ctx)
+    output := read_all_from(process.stdout(), ctx)
+    printed_errors := await errors
+    ended := process.wait_ctx(ctx)
+    if ended.is_err:
         process.kill()
         process.wait()
-        # close parent pipe ends before joining reader tasks so a grandchild
-        # process that inherited stdout/stderr cannot deadlock past the deadline.
-        process.close()
-        await stdout_task
-        await stderr_task
-        fail wait_result.err.to_blocking()
-    stdout := recv_pipe_ctx(stdout_ch, ctx)
-    if stdout.is_err:
-        process.close()
-        await stdout_task
-        await stderr_task
-        fail stdout.err
-    stderr := recv_pipe_ctx(stderr_ch, ctx)
-    if stderr.is_err:
-        process.close()
-        await stdout_task
-        await stderr_task
-        fail stderr.err
-    await stdout_task
-    await stderr_task
-    return Output(wait_result.ok, stdout.ok.unwrap_or(""), stderr.ok.unwrap_or(""))
+    status := ended catch over:
+        fail over.to_blocking()
+    return Output(status, bytes.to_string_lossy(output!), bytes.to_string_lossy(printed_errors!))
+
+fn read_all_from(printed: OutputPipe, ctx: Context) -> Bytes!BlockingError:
+    return printed.read_all_bytes_ctx(ctx)
 
 impl Process:
-    fn stdin() -> ProcessStdin:
-        return ProcessStdin(self.child)
+    fn stdin() -> InputPipe:
+        return InputPipe(self.child)
 
-    fn stdout() -> ProcessStdout:
-        return ProcessStdout(self.child)
+    fn stdout() -> OutputPipe:
+        return OutputPipe(self.child, self.child.output)
 
-    fn stderr() -> ProcessStderr:
-        return ProcessStderr(self.child)
+    fn stderr() -> OutputPipe:
+        return OutputPipe(self.child, self.child.errors)
 
     fn wait() -> Int:
-        if self.wait_finished.load() != 0:
-            return self.wait_code.load()
-        if self.wait_started.compare_set(0, 1):
-            code := self.child.wait()
-            self.wait_code.store(code)
-            self.wait_finished.store(1)
-            self.wait_done.try_send(code)
-            self.wait_done.close()
-            return code
-        self.wait_done.recv()
-        return self.wait_code.load()
+        return self.child.wait()
 
+    # waits for the child while respecting cancellation and deadlines.
     fn wait_ctx(ctx: Context) -> Int!WaitError:
-        return wait_ctx(self, ctx)
+        if let status = self.try_wait():
+            return status
+        ctx.wait_until(fn(most_ms: Int) => self.child.ended(most_ms))!
+        return self.wait()
 
     # the signal that ended the child, or none when it exited by itself or still
     # runs. wait() reports a signal as 128 plus its number, which a child can
@@ -302,10 +222,92 @@ impl Process:
     fn close():
         self.child.close()
 
-# the pipe methods (ProcessStdin's write family, and the read family of
-# ProcessStdout and ProcessStderr) are declared once in std.io, the
-# structs' home module, and resolve from here. a second impl block here
-# would make the answering body depend on module order, so E263 rejects it.
+impl io.BytesWriter for InputPipe:
+    fn write_bytes(data: Bytes) -> Int!:
+        return self.child.write(data)
+
+    fn write_bytes_ctx(ctx: Context, data: Bytes) -> Int!BlockingError:
+        io.wait_blocking(ctx, fn(most_ms: Int) => ready(self.child.input, false, most_ms))!
+        return as_blocking(self.write_bytes(data))!
+
+impl io.Writer for InputPipe:
+    fn write(data: String) -> Int!:
+        return self.write_bytes(bytes.from_string_utf8(data))
+
+impl io.Closer for InputPipe:
+    # close the child's stdin, so a child that reads to the end of its input, such as sort,
+    # sees that end. flush a buffered writer over it first. a later write fails, and a
+    # second close does nothing.
+    fn close():
+        self.child.close_input()
+
+impl InputPipe:
+    fn write_ctx(ctx: Context, data: String) -> Int!BlockingError:
+        return self.write_bytes_ctx(ctx, bytes.from_string_utf8(data))
+
+    fn write_all(data: String) -> Int!:
+        return self.write_all_bytes(bytes.from_string_utf8(data))
+
+    fn write_all_ctx(ctx: Context, data: String) -> Int!BlockingError:
+        return self.write_all_bytes_ctx(ctx, bytes.from_string_utf8(data))
+
+    fn write_all_bytes(data: Bytes) -> Int!:
+        return io.write_all_bytes(self, data)
+
+    fn write_all_bytes_ctx(ctx: Context, data: Bytes) -> Int!BlockingError:
+        return io.write_all_bytes_ctx(self, ctx, data)
+
+    fn buffered_writer() -> io.BufferedWriter:
+        return io.buffered_writer(self, CHUNK_SIZE)
+
+    fn buffered_bytes_writer() -> io.BufferedBytesWriter:
+        return io.buffered_bytes_writer(self, CHUNK_SIZE)
+
+impl io.BytesReader for OutputPipe:
+    fn read_bytes(max_bytes: Int) -> Bytes!:
+        return children.read(self.end, max_bytes)
+
+    fn read_bytes_ctx(ctx: Context, max_bytes: Int) -> Bytes!BlockingError:
+        io.wait_blocking(ctx, fn(most_ms: Int) => ready(self.end, true, most_ms))!
+        return as_blocking(self.read_bytes(max_bytes))!
+
+impl io.Reader for OutputPipe:
+    fn read(max_bytes: Int) -> String!:
+        return self.read_bytes(max_bytes)!.to_string_utf8()
+
+impl OutputPipe:
+    fn read_ctx(ctx: Context, max_bytes: Int) -> String!BlockingError:
+        return io.text_ctx(self.read_bytes_ctx(ctx, max_bytes)!)
+
+    fn read_all() -> String!:
+        return self.read_all_bytes()!.to_string_utf8()
+
+    fn read_all_ctx(ctx: Context) -> String!BlockingError:
+        return io.text_ctx(self.read_all_bytes_ctx(ctx)!)
+
+    fn read_exact_bytes(count: Int) -> Bytes!:
+        return io.read_exact_bytes(self, count)
+
+    fn read_exact_bytes_ctx(ctx: Context, count: Int) -> Bytes!BlockingError:
+        return io.read_exact_bytes_ctx(self, ctx, count)
+
+    fn read_all_bytes() -> Bytes!:
+        return children.rest_of(self.end)
+
+    fn read_all_bytes_ctx(ctx: Context) -> Bytes!BlockingError:
+        return io.read_all_bytes_ctx(self, ctx, CHUNK_SIZE)
+
+    fn buffered_reader() -> io.BufferedReader:
+        return io.buffered_reader(self, CHUNK_SIZE)
+
+    fn buffered_bytes_reader() -> io.BufferedBytesReader:
+        return io.buffered_bytes_reader(self, CHUNK_SIZE)
+
+# `Pipe.ready` for a pipe that a child may not have. nothing waits for one that it hasn't.
+fn ready(end: pipe.Pipe?, to_read: Bool, most_ms: Int) -> Bool:
+    if let open = end:
+        return open.ready(to_read, most_ms)
+    return true
 
 impl Output:
     fn success() -> Bool:
@@ -327,7 +329,7 @@ impl Output:
 
 # starts a shell command as a child process.
 pub fn start_shell(command_text: String) -> Process!:
-    return make_process(children.start_shell(command_text)!)
+    return Process(children.start_shell(command_text)!)
 
 # runs a shell command and returns its exit status, or 128 plus the signal
 # number when a signal ended it.
@@ -378,7 +380,7 @@ test "process stdin close lets a child read to the end":
 
 test "process stdin takes a buffered writer that flushes before the close":
     counter := command("wc").arg("-l").start()!
-    writer := buffered_writer(counter.stdin(), 0)
+    writer := counter.stdin().buffered_writer()
     writer.write("one" + "\n" + "two" + "\n")!
     writer.flush()!
     writer.close()

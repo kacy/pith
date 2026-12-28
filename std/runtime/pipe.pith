@@ -17,6 +17,7 @@ extern "pith":
     fn pith_pipe_hold(handle: Int) -> Int
     fn pith_pipe_release(handle: Int)
     fn pith_pipe_wait(handle: Int, to_read: Int) -> Int
+    fn pith_pipe_ready(handle: Int, to_read: Int, timeout_ms: Int) -> Int
     fn pith_pipe_close(handle: Int) -> Int
 
 # how much `read_rest` asks for at once
@@ -76,6 +77,11 @@ impl Pipe:
     ## closed first.
     fn wait(to_read: Bool) -> Bool:
         return (unsafe pith_pipe_wait(self.handle, if to_read: 1 else: 0)) == fd.READY
+
+    ## wait until a read or a write returns at once, but for at most `most_ms`, or for as long
+    ## as it takes when that is below 0. returns false when the time is up.
+    fn ready(to_read: Bool, most_ms: Int) -> Bool:
+        return (unsafe pith_pipe_ready(self.handle, if to_read: 1 else: 0, most_ms)) != 0
 
     ## add up to `count` bytes to a buffer. returns how many, which is 0 once the pipe is
     ## empty and nothing can write to it any more.

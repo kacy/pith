@@ -988,10 +988,6 @@ fn parse_json_or_fail(text: String) -> Int!:
         fail "invalid json"
     return handle
 
-fn ctx_blocking_error(ctx: Context) -> BlockingError:
-    if ctx.error_code() == 2:
-        return blocking_deadline_exceeded()
-    return blocking_cancelled()
 fn byte_eq(data: Bytes, idx: Int, value: Int) -> Bool:
     return data[idx] == value
 fn decode_utf8(data: Bytes) -> String!:
@@ -7994,8 +7990,8 @@ pub fn serve_listener_connection(listener_fd: Int, handler: fn(HttpRequestBytes)
 
 # serves one request like serve_one(), but respects cancellation and deadlines.
 pub fn serve_one_ctx(reader: BufferedBytesReader, writer: BufferedBytesWriter, handler: fn(HttpRequestBytes) -> HttpResponse, ctx: Context) -> Int!BlockingError:
-    if ctx.is_cancelled():
-        fail ctx_blocking_error(ctx)
+    ctx.check() catch over:
+        fail over.to_blocking()
     conn := server_conn(buffered_source(reader), writer, handler, server_config())
     got := read_server_request(conn, 0, false)
     if got.is_err:
@@ -8004,11 +8000,11 @@ pub fn serve_one_ctx(reader: BufferedBytesReader, writer: BufferedBytesWriter, h
     req := got.ok.req
     if req.head.is_empty() and req.method_text == "":
         return 0
-    if ctx.is_cancelled():
-        fail ctx_blocking_error(ctx)
+    ctx.check() catch over:
+        fail over.to_blocking()
     resp := run_handler(handler, req)
-    if ctx.is_cancelled():
-        fail ctx_blocking_error(ctx)
+    ctx.check() catch over:
+        fail over.to_blocking()
     sent := write_server_response(conn.src, writer, req, resp, standalone_connection(resp, ""))
     if sent.is_err:
         fail blocking_failed(sent.err)

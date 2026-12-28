@@ -5,7 +5,7 @@
 //! wait when another task closes the pipe.
 
 use super::set_nonblocking;
-use super::wait::wait_guarded;
+use super::wait::{wait_guarded, wait_guarded_level};
 use crate::fd_handle::{self, FdKind};
 use std::io;
 use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
@@ -76,6 +76,14 @@ pub extern "C" fn pith_pipe_release(handle: i64) {
 pub extern "C" fn pith_pipe_wait(handle: i64, to_read: i64) -> i64 {
     fd_handle::acquire(handle, FdKind::Pipe)
         .map_or(-1, |guard| wait_guarded(&guard, to_read != 0, -1))
+}
+
+/// Wait until a pipe can be read or written, but for at most `timeout_ms`. Returns 1 then, 0
+/// once the time is up, and -1 when it's closed.
+#[no_mangle]
+pub extern "C" fn pith_pipe_ready(handle: i64, to_read: i64, timeout_ms: i64) -> i64 {
+    fd_handle::acquire(handle, FdKind::Pipe)
+        .map_or(-1, |guard| wait_guarded_level(&guard, to_read != 0, timeout_ms))
 }
 
 /// Close a pipe, and end the calls that wait for it. Returns 0 when it was closed already.

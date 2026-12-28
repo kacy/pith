@@ -106,7 +106,7 @@ fn ask_unattended():
         UNATTENDED.children = running
 
 ## a status as a shell has it: the exit code, or 128 and the number of the signal that ended
-## the program. it's -1 for a child that is running or that was closed.
+## the program. it's -1 for a child that is running or that was closed while it was.
 pub fn shell_status(status: Int) -> Int:
     return if status >= ENDED_BY_SIGNAL: status - ENDED_BY_SIGNAL + 128 else: max(status, -1)
 
@@ -120,43 +120,49 @@ impl Child:
             self.status = ask(self.number)
         return self.status
 
-    ## how the child is doing: a number below 0 while it runs and after `close`, its exit
-    ## code, or `ENDED_BY_SIGNAL` and the number of the signal that ended it.
+    ## how the child is doing: a number below 0 while it runs and once it was closed while it
+    ## did, its exit code, or `ENDED_BY_SIGNAL` and the number of the signal that ended it.
     fn look() -> Int:
         locked self.mu:
             return self.update()
 
+    ## wait until the child has ended or was closed, but for at most `most_ms`, or without a
+    ## limit when that is below 0. returns whether it has. where the system can't tell when a
+    ## child ends, that can be false before the time is up.
+    fn ended(most_ms: Int) -> Bool:
+        mut end: pipe.Pipe? := none
+        locked self.mu:
+            if self.update() != RUNNING:
+                return true
+            # the number still is the child's, as only `update` gives it up
+            end = pipe.end_of_child(self.number)
+        if let has_end = end:
+            has_end.ready(true, most_ms)
+        elif most_ms > 0:
+            sleep(min(most_ms, LOOK_EVERY_MS))
+        return self.look() != RUNNING
+
     ## wait until the child has ended. returns its `shell_status`.
     fn wait() -> Int:
-        while true:
-            mut end: pipe.Pipe? := none
-            locked self.mu:
-                if self.update() != RUNNING:
-                    return shell_status(self.status)
-                # the number still is the child's, as only `update` gives it up
-                end = pipe.end_of_child(self.number)
-            mut waited := false
-            if let ended = end:
-                waited = ended.wait(true)
-            if not waited:
-                sleep(LOOK_EVERY_MS)
-        return -1
+        while not self.ended(-1):
+            sleep(LOOK_EVERY_MS)
+        return shell_status(self.look())
 
-    ## end the child. returns false when it was closed or can't be ended.
+    ## end the child. returns false when that can't be done, as for one that was closed.
     fn kill() -> Bool:
         locked self.mu:
             if self.status == RUNNING:
                 return unsafe kill(Int32(self.number), Int32(SIGKILL)) == 0
             return self.status != LOST
 
-    ## close the pipes, which ends the calls that wait for them, and forget the child. it
-    ## can go on running.
+    ## close the pipes, which ends the calls that wait for them, and forget the child if it
+    ## still runs. it can go on running.
     fn close():
         locked self.mu:
             if self.update() == RUNNING:
                 locked UNATTENDED.mu:
                     UNATTENDED.children.push(self.number)
-            self.status = LOST
+                self.status = LOST
         for end in [self.input, self.output, self.errors]:
             if let open = end:
                 open.close()
@@ -293,7 +299,8 @@ pub struct Output:
     pub output: Bytes
     pub errors: Bytes
 
-fn rest_of(end: pipe.Pipe?) -> Bytes!:
+## read all that a child goes on to print.
+pub fn rest_of(end: pipe.Pipe?) -> Bytes!:
     if let open = end:
         return open.read_rest()!
     return bytes.empty()

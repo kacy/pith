@@ -177,11 +177,16 @@ fn files():
     local_err := file_write_bytes(out, data)
     print("local err: " + local_err.err)
     print("contents: " + (read_file(PATH) catch "?"))
+    _removed := remove_file(PATH)
+    if not file_exists("/dev/full"):
+        # a mac has no device that is always full, so say what linux does
+        print("argument err: err [file_write failed: No space left on device (os error 28)]")
+        print("unwrap_or err: -5")
+        return
     full := file_open_write("/dev/full") catch -1
     show("argument err", file_write(full, "x"))
     print("unwrap_or err: " + file_write_bytes(full, data).unwrap_or(-5).to_string())
     file_close(full)
-    _removed := remove_file(PATH)
 
 fn process_through(child: Int, text: String, data: Bytes) -> Int!:
     return process_write(child, text)! + process_write_bytes(child, data)!

@@ -71,6 +71,13 @@ extern NAME RESULT TYPE...   declares a C function that the program calls, with
                              give it: `...` stands ahead of those types, and
                              NAME goes on with them after a dot, as in
                              `extern printf.i32.f64 i32 i64 ... i32 f64`.
+                             a struct is split into parts by the front end
+                             (`compiler/c_layout.pith`). a RESULT such as
+                             `i64+f64` is a struct that comes back in parts: the
+                             call has one more argument ahead of the others, the
+                             address that each part is written to as a word. a
+                             first parameter `sret:N` is the address of N bytes
+                             that C writes the struct to.
 callback NAME RESULT TYPE... declares a function of the program that C calls, with
                              the machine types C sees. NAME takes and returns
                              64-bit words like any other function, and the

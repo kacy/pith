@@ -143,8 +143,7 @@ fn main():
 ```
 
 `clock_gettime` fills in a struct of two 64-bit numbers, so the buffer is 16 bytes and the
-seconds are at the start of it. That's how you read any C struct: work out where each
-field is, and load it from there.
+seconds are at the start of it. To read more than the first field, declare the struct.
 
 | Call | What it does |
 |---|---|
@@ -155,7 +154,66 @@ field is, and load it from there.
 | `Pointer(address)` | A pointer from an address. `Pointer(0)` is null |
 | `text.pointer()`, `data.pointer()` | Where a `String`'s or a `Bytes`' data starts, valid while the value is in scope |
 
-`T` is an integer type, `Float`, `Bool` or `Pointer`. You can leave out an offset of 0.
+`T` is an integer type, `Float`, `Float32`, `Bool`, `Pointer`, or a struct from an
+`extern` block. You can leave out an offset of 0.
+
+## Use a C struct
+
+Put the struct in an `extern` block, with its fields in the order that the C header has
+them. It then has C's layout wherever C sees it:
+
+```pith
+extern "c":
+    struct Quotient:
+        whole: Int32
+        rest: Int32
+
+    fn div(numerator: Int32, denominator: Int32) -> Quotient
+
+fn main():
+    parts := unsafe div(17, 5)
+    print("{parts.whole} and {parts.rest} left over")
+```
+
+```
+3 and 2 left over
+```
+
+In your program it's a struct like any other. You make one with `Quotient(3, 2)`, and it
+can have methods. C gets a copy, so it can't change yours.
+
+When a C function takes a pointer to a struct, give it a `Buffer`, and load the struct
+from there. To pass one that's filled in already, `store` it first:
+
+```pith
+import std.c as c
+
+extern "c":
+    struct Time:
+        seconds: Int
+        nanoseconds: Int
+
+    fn clock_getres(clock: Int32, into: Pointer) -> Int32
+    fn nanosleep(time: Pointer, left: Pointer) -> Int32
+
+fn sleep_for(time: Time) -> Int!:
+    room := c.buffer(16)!
+    unsafe:
+        room.pointer().store[Time](time)
+        if nanosleep(room.pointer(), Pointer(0)) != 0:
+            fail c.error_text(c.errno())
+        clock_getres(0, room.pointer())
+        return room.pointer().load[Time]().nanoseconds
+
+fn main():
+    print("{sleep_for(Time(0, 1000)).is_ok}")
+```
+
+A field is an integer type, `Float`, `Float32`, `Bool`, `Pointer`, or another struct from
+an `extern` block. For a `char *`, use `Pointer`. For an array inside a struct, declare a
+field for each element. C puts padding between fields so that each one starts at a multiple
+of its own size, and Pith does the same. A struct that the header marks as packed needs
+`load` and `store` with the offset of each field.
 
 ## Read what C returns
 
@@ -244,9 +302,11 @@ means, as in "No such file or directory".
 
 ## What you can't do
 
-- **Pass or return a struct by value.** A pointer to one is fine.
 - **Call a function that C gives you a pointer to.** Write a small C function that calls it.
-- **Give C a function that takes or returns a `float`.** Only `double` works there.
+- **Give C a function that takes or returns a `float` or a struct.** A `double` or a pointer
+  works there.
+- **Pass a struct to a function that takes `...`**, or get one back from it.
+- **Use a `union`, a bit field or a packed struct.** Read them from memory with `load`.
 - **`spawn` a C function.** Call it from a Pith function, and spawn that.
 
 A C call runs on the task's own stack, which is 1 MiB, so a library that needs a lot of

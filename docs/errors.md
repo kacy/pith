@@ -1901,11 +1901,14 @@ is unsafe:
 ### E325: a declaration that C can't have
 
 A function in an `extern` block takes and returns integers, `Float`, `Float32`, `Bool`
-and `Pointer`. It can also take a `String` or a `Bytes`, which C gets as a pointer. Any
-other type reports here, and so do:
+and `Pointer`, and structs that are declared in an `extern` block. It can also take a
+`String` or a `Bytes`, which C gets as a pointer. Any other type reports here, and so do:
 
 - a `String` or a `Bytes` result. Return a `Pointer`, and copy the data with `std.c`.
 - type parameters, a default value or a body
+- a struct in an `extern` block with a field of another type, one that contains itself, or
+  one with type parameters
+- a struct by value in a function that takes `...`
 - a name that Pith's runtime uses: `main`, or one that starts with `pith_`
 - two declarations of one function with different types, in any two modules
 - a library name with characters that can't be in one

@@ -1,0 +1,262 @@
+# reduce.pith - make a program with a finding smaller
+#
+# the program is cut into chunks: a declaration, or a statement of main. each one is
+# left out in turn, and stays out when the finding is still there. this goes on until
+# no chunk can go.
+
+import std.fs as fs
+import std.os.path as path
+from generate import generate
+from oracle import Oracle, Outcome
+from program import File, Options, write_files
+from reports import Finding
+from rng import seed_text
+from std.collections import any
+from std.strings import is_alnum, lines, trim_left
+
+MAIN_HEADER := "fn main():"
+LAST_STATEMENT := "print(\"done\")"
+
+## some lines that go or stay together.
+struct Chunk:
+    ## the place of its file
+    file: Int
+    text: String
+    ## whether it always stays
+    is_fixed: Bool
+
+## which chunks could go, and how many programs it took to find out.
+struct Cut:
+    removed: List[Bool]
+    runs: Int
+
+pub struct Reduction:
+    pub seed: Int
+    pub options: Options
+    ## its directory is OUT/work
+    pub oracle: Oracle
+    pub out: String
+    ## the class of the finding to keep, or none for the first one
+    pub class: String?
+
+impl Reduction:
+    ## write the smallest program that still has the finding, and a report.
+    pub fn run() -> Bool!:
+        program := generate(self.seed, self.options)
+        outcome := self.oracle.examine(program.files, program.expected)!
+        target := self.finding_in(outcome)!
+        print("seed {seed_text(self.seed)} reproduces [{target.class}] {target.signature}")
+        still_fails := fn(files: List[File]) -> Bool!:
+            return has_finding(self.oracle.examine(files, none)!, target)
+        mut files := program.files
+        if files.len() > 1:
+            merged := [merge_modules(files)]
+            if still_fails(merged)!:
+                print("helper modules inlined into main")
+                files = merged
+        chunks := split_chunks(files)
+        cut := cut_down(chunks, fn(removed: List[Bool]) => still_fails(without(files, chunks, removed)))!
+        smallest := without(files, chunks, cut.removed)
+        fs.remove_tree(self.oracle.directory)
+        write_files(self.out, smallest)!
+        dropped := cut.removed.filter(fn(is_removed: Bool) => is_removed).len()
+        before := count_lines(program.files)
+        after := count_lines(smallest)
+        mut report := ["seed: {seed_text(self.seed)}", "class: {target.class}", "signature: {target.signature}"]
+        if let mismatch = target.mismatch:
+            report.extend(["expected line: {mismatch.expected}", "actual line: {mismatch.actual}"])
+        report.extend([
+            "chunks: {chunks.len()} total, {dropped} dropped",
+            "lines: {before} -> {after}",
+            "probe runs: {cut.runs}",
+            "repro: pith build main.pith && ./main",
+            ""
+        ])
+        write_files(self.out, [File("report.txt", report.join("\n"))])!
+        print("reduced {before} -> {after} lines ({dropped} of {chunks.len()} chunks dropped, {cut.runs} probe runs)")
+        print("minimal case written to {self.out}")
+        return true
+
+    ## the finding that the smaller program has to keep.
+    fn finding_in(outcome: Outcome) -> Finding!:
+        wanted := outcome.findings.filter(fn(finding: Finding) => finding.class == self.class.unwrap_or(finding.class))
+        if let finding = wanted.first():
+            return finding
+        kind := if let class = self.class: " {class}" else: ""
+        classes := outcome.findings.map(fn(finding: Finding) => finding.class).join(", ")
+        got := if classes == "": "clean run" else: classes
+        fail "seed {seed_text(self.seed)} does not reproduce a{kind} finding (got: {got})"
+
+fn count_lines(files: List[File]) -> Int:
+    return files.reduce(0, fn(sum: Int, file: File) => sum + lines(file.content).len())
+
+## whether a program still has the finding.
+fn has_finding(outcome: Outcome, target: Finding) -> Bool:
+    if let mismatch = target.mismatch:
+        # lines move when chunks go, so look for the wrong line anywhere
+        if let stdout = outcome.stdout:
+            printed := lines(stdout)
+            is_wrong := mismatch.actual == "<missing>" or printed.contains(mismatch.actual)
+            return is_wrong and not printed.contains(mismatch.expected)
+        return false
+    return any(outcome.findings, fn(finding: Finding) => finding.class == target.class and finding.signature == target.signature)
+
+fn indent_of(line: String) -> Int:
+    return line.len() - trim_left(line).len()
+
+## cut files into chunks. a line that is empty, or indented below the one that starts a
+## chunk, belongs to that chunk.
+fn split_chunks(files: List[File]) -> List[Chunk]:
+    mut chunks: List[Chunk] := []
+    for file, place in files:
+        mut indent := 0
+        for line in lines(file.content):
+            text := line.trim()
+            if text != "" and indent_of(line) <= indent:
+                chunks.push(Chunk(place, line + "\n", line == MAIN_HEADER or indent > 0 and text == LAST_STATEMENT))
+            elif let chunk = chunks.last():
+                chunk.text += line + "\n"
+            if line == MAIN_HEADER:
+                # from here on each statement is a chunk
+                indent = 4
+    return chunks
+
+## the files without the chunks that are removed. a file with nothing left goes too.
+fn without(files: List[File], chunks: List[Chunk], removed: List[Bool]) -> List[File]:
+    kept := files.map(fn(file: File) => File(file.name, ""))
+    for chunk, i in chunks:
+        if not removed[i]:
+            kept[chunk.file].content += chunk.text
+    return kept.filter(fn(file: File) => file.content.trim() != "")
+
+## leave out as many chunks as possible. `still_fails` says whether the program without
+## the removed ones has the finding.
+fn cut_down(chunks: List[Chunk], still_fails: fn(List[Bool]) -> Bool!) -> Cut!:
+    removed := chunks.map(fn(chunk: Chunk) => false)
+    mut runs := 0
+    mut has_changed := true
+    while has_changed:
+        has_changed = false
+        for chunk, i in chunks:
+            if removed[i] or chunk.is_fixed:
+                continue
+            removed[i] = true
+            runs += 1
+            if still_fails(removed)!:
+                has_changed = true
+            else:
+                removed[i] = false
+    return Cut(removed, runs)
+
+fn is_import(line: String) -> Bool:
+    return line.starts_with("import ") or line.starts_with("from ")
+
+## put the declarations of the helper modules into main.
+fn merge_modules(files: List[File]) -> File:
+    mut merged := ""
+    for file in files:
+        in_main := file.name == "main.pith"
+        for line in lines(file.content):
+            if is_import(line) or not in_main and line.starts_with("#"):
+                continue
+            merged += (if in_main: line else: line.strip_prefix("pub ").unwrap_or(line)) + "\n"
+        if not in_main:
+            merged += "\n"
+    for alias in ["ma.", "mb.", "mx."]:
+        merged = without_alias(merged, alias)
+    return File("main.pith", merged)
+
+## remove an alias where a name starts with it: `ma.` goes, but not from `Gamma.`.
+fn without_alias(text: String, alias: String) -> String:
+    parts := text.split_exact(alias)
+    mut out := parts[0]
+    for i in 1..parts.len():
+        if parts[i - 1] == "" and i > 1 or ends_in_name(parts[i - 1]):
+            out += alias
+        out += parts[i]
+    return out
+
+fn ends_in_name(text: String) -> Bool:
+    if text == "":
+        return false
+    last := text[text.len() - 1]
+    return is_alnum(last) or last == "_" or last == "."
+
+## some chunks for the tests. the ones at the places in `fixed` always stay.
+fn numbered_chunks(count: Int, fixed: List[Int]) -> List[Chunk]:
+    mut chunks: List[Chunk] := []
+    for i in 0..count:
+        chunks.push(Chunk(0, "{i}\n", fixed.contains(i)))
+    return chunks
+
+test "chunks go until only the failing pair is left":
+    cut := cut_down(numbered_chunks(5, []), fn(removed: List[Bool]) -> Bool!:
+        return not removed[1] and not removed[3]
+    )!
+    assert_eq(cut.removed, [true, false, true, false, true])
+
+test "a fixed chunk stays":
+    cut := cut_down(numbered_chunks(4, [0, 3]), fn(removed: List[Bool]) -> Bool!:
+        return true
+    )!
+    assert_eq(cut.removed, [false, true, true, false])
+
+test "chunks are tried again until none can go":
+    # the first chunk can go only after the last one has
+    cut := cut_down(numbered_chunks(3, []), fn(removed: List[Bool]) -> Bool!:
+        return removed[2] or not removed[0]
+    )!
+    assert_eq(cut.removed, [true, true, true])
+    assert(cut.runs > 3)
+
+test "every chunk stays when the finding goes with any of them":
+    cut := cut_down(numbered_chunks(3, []), fn(removed: List[Bool]) -> Bool!:
+        return false
+    )!
+    assert_eq(cut.removed, [false, false, false])
+    assert_eq(cut.runs, 3)
+
+test "declarations and statements of main are chunks":
+    source := [
+        "# generated program",
+        "struct Pack0:",
+        "    label: String",
+        "",
+        "fn blend1(a: Int) -> Int:",
+        "    return a",
+        "",
+        "fn main():",
+        "    s0 := Pack0(\"x\")",
+        "    print(\"p1: {{s0.label}}\")",
+        "    if s0.label.len() > 0:",
+        "        print(\"long\")",
+        "    print(\"done\")",
+        ""
+    ]
+    files := [File("main.pith", source.join("\n"))]
+    chunks := split_chunks(files)
+    # a comment, a struct, a function, the header of main and four statements
+    assert_eq(chunks.map(fn(chunk: Chunk) => chunk.is_fixed), [false, false, false, true, false, false, false, true])
+    assert_eq(chunks[1].text, "struct Pack0:\n    label: String\n\n")
+    assert_eq(chunks[6].text, "    if s0.label.len() > 0:\n        print(\"long\")\n")
+    everything := chunks.map(fn(chunk: Chunk) => false)
+    assert_eq(without(files, chunks, everything)[0].content, files[0].content)
+    everything[6] = true
+    assert_eq(without(files, chunks, everything)[0].content, files[0].content.replace(chunks[6].text, ""))
+
+test "a file without chunks goes":
+    files := [File("a.pith", "one\n"), File("main.pith", "two\n")]
+    left := without(files, split_chunks(files), [true, false])
+    assert_eq(left.map(fn(file: File) => file.name), ["main.pith"])
+
+test "an alias goes where a name starts with it":
+    source := "av0 := ma.blend3(1)\ne := Phase.Gamma.ma\nx := mb.carry(ma.weigh(2)) + x.ma.y\n"
+    assert_eq(without_alias(without_alias(source, "ma."), "mb."), "av0 := blend3(1)\ne := Phase.Gamma.ma\nx := carry(weigh(2)) + x.ma.y\n")
+
+test "helper modules are put into main":
+    helper := "# generated helper module\npub struct Vault1:\n    tag: Int\n\npub fn carry2(a: Int) -> Int:\n    return a\n\n"
+    main_source := "# generated program\nimport genmod_a as ma\nfrom genmod_a import Vault1\n\nfn main():\n    v := ma.carry2(3)\n"
+    merged := merge_modules([File("genmod_a.pith", helper), File("main.pith", main_source)])
+    assert_eq(merged.name, "main.pith")
+    declared := "struct Vault1:\n    tag: Int\n\nfn carry2(a: Int) -> Int:\n    return a\n\n\n"
+    assert_eq(merged.content, declared + "# generated program\n\nfn main():\n    v := carry2(3)\n")

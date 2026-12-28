@@ -29,7 +29,7 @@ import std.text.scanner as scanner
 import std.time as time_mod
 import std.trace as trace
 import std.uuid as uuid
-from std.concurrent import Context, BlockingError, blocking_cancelled, blocking_deadline_exceeded, blocking_failed
+from std.concurrent import Context, BlockingError, blocking_failed
 from std.io import BufferedBytesReader, BufferedBytesWriter, BufferedReader, TcpStream, FileStream
 import std.io as io
 # ===============================================================
@@ -3728,9 +3728,8 @@ fn run_taker_isolated(taker: ConnectionTaker, src: ByteSource):
 
 # run the taker a handler left on the connection it came in on, provided `resp`
 # is still the response `take_connection` returned (not replaced by middleware).
-# clears read/write deadlines AND kernel SO_RCVTIMEO/SO_SNDTIMEO (`tcp_set_timeout`)
-# so long-lived tunnels (WebSocket, etc.) are not killed after std.web's 5s
-# HTTP/1.1 connection timeout.
+# clears the deadlines and the read timeout, so that std.web's 5 s timeout for
+# http/1.1 connections doesn't end a long-lived tunnel, such as a websocket.
 fn run_connection_taker(src: ByteSource, resp: HttpResponse) -> Bool:
     if let taker = pending_taker:
         pending_taker = none

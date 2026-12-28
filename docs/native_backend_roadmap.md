@@ -70,26 +70,16 @@ The compiler also reached a self-hosting fixed point, enforced by
 ## The LLVM backend in Pith
 
 LLVM reads its input as text, so a backend for it needs no library and can be
-written in any language. `backend/llvm/pith/` is a complete one in Pith, and
-`PITH_BACKEND=llvm` uses it. It reads the same text IR as the Rust version in
-`backend/llvm/src/`, writes the same modules byte for byte, and runs the same LLVM
-commands. `make llvm-versions-check` compares
-the two on every program in the repository.
+written in any language. `backend/llvm/pith/` is one in Pith. It replaced a Rust version
+after both had written the same modules, byte for byte, for every program in the
+repository. The static count checker, `backend/shared/pith/`, moved in the same way.
 
-What has moved:
+What is still in Rust:
 
-- Lowering, dead code removal, the loop analysis, and the stack trace tables
-- The closure passes, which the Rust version shares with Cranelift through
-  `backend/shared/src/closure_opt/`
-- The static count checker, which is a program of its own in `backend/shared/pith/`
-
-What is still open:
-
-- The Rust versions are still there, as `PITH_BACKEND=llvm-rust` and
-  `PITH_COUNT_CHECKER=rust`.
-- The final link with the runtime is in Rust.
-- The runtime's object layouts and function table are defined in Rust.
-  `backend/llvm/src/handoff.rs` writes them to files that the Pith version reads.
+- The Cranelift backend, and the closure passes and dead code removal that it uses.
+- The final link with the runtime.
+- The runtime's object layouts and function table. `backend/llvm/src/handoff.rs` writes
+  them to files that the LLVM backend reads.
 
 ## Example ergonomics
 

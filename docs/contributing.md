@@ -96,13 +96,11 @@ string as the language, so the block is still highlighted as Pith.
 - The native program that compiles and links: `cli/src/`
 - Self-hosted implementation: `compiler/`
 - IR parsing, IR passes, linking and build options: `backend/shared/src/`
-- The count checker: `backend/shared/pith/` (Pith) and `backend/shared/src/count_check/`
-  (Rust). Both must print the same report, so a change to one goes into the other.
-  Run `make count-marks-check-only` after it
+- The count checker: `backend/shared/pith/`. Run `make backend-tests` and
+  `make count-marks-check-only` after a change
 - Cranelift lowering and native code generation: `backend/cranelift/src/`
-- The LLVM backend: `backend/llvm/src/` (Rust) and `backend/llvm/pith/` (Pith).
-  Both must write the same LLVM text, so a change to one goes into the other.
-  Run `make llvm-check` and `make llvm-versions-check` after it
+- The LLVM backend: `backend/llvm/pith/`. Run `make backend-tests` and `make llvm-check`
+  after a change
 - What an IR instruction looks like to those two Pith programs: `backend/ir/ir.pith`.
   A new instruction goes there first, and `pith test backend/ir/ir.pith` checks it
 - Runtime support: `runtime/src/`, with its ABI tables in `runtime/abi/`

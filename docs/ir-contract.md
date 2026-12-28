@@ -402,25 +402,19 @@ instruction. When two paths disagree where they join, it also prints the
 difference. `PITH_CHECK_COUNTS=only` reports and stops before code
 generation, for tools that want only the report.
 
-The checker is a Pith program, `count_checker`. A release has it in `lib/`. In a
-checkout, `pith` builds it the first time that it is needed, and again when its
-sources change. `PITH_COUNT_CHECKER` names another build of it. The value `rust`
-selects the version in `backend/shared/src/count_check/`, which does the same
-checks. For IR that the compiler writes, both versions must print the same report, byte
-for byte, so a change to one goes into the other. They can differ on a malformed line,
-such as a call with too few arguments. The Pith version reports the function as
-undecided, and the Rust version may still check it. The Pith version reads the runtime's
-ownership table and the names of the emitter's helpers from a file that `handoff.rs`
-writes.
+The checker is a Pith program, `count_checker`, in `backend/shared/pith/`. A release has
+it in `lib/`. In a checkout, `pith` builds it the first time that it is needed, and again
+when its sources change. `PITH_COUNT_CHECKER` names another build of it. It reads the
+runtime's ownership table from a file that `pith` writes, and has the names of the
+emitter's helpers in `facts.pith`.
 
 The build itself never fails on a finding. It does fail when the checker can't be
 started, stops with an error, or prints no report. `make count-marks-check-only`,
 which CI runs, checks the test programs, the examples, the benchmarks, the compiler, the
-Pith programs in `backend/` and the tools, with both versions. It fails on any
-unbalanced function or borrow finding, on any function that the checker can't settle,
-and on any difference between the two reports. On 2026-12-27 it covered 1,347 programs,
-and all 194,613 functions with marks balance. `make pithgen-check` does the same for
-random programs ([tools/pithgen](../tools/pithgen/README.md)).
+Pith programs in `backend/` and the tools. It fails on any unbalanced function or borrow
+finding, and on any function that the checker can't settle. On 2026-12-27 it covered
+1,347 programs, and all 194,613 functions with marks balance. `make pithgen-check` does
+the same for random programs ([tools/pithgen](../tools/pithgen/README.md)).
 
 Where two paths join, the counts of each slot have to agree. If one path holds one
 count of a value and the other holds two, the checker reports both numbers. A function
@@ -444,11 +438,11 @@ The borrow rule relies on some facts that it can't check in the IR:
   releases the old value as its last step. New runtime functions must do the same.
 - No other task changes the value. The IR doesn't say which values two tasks share.
 
-`tests/count_marks/borrows.txt` has a small case for each part of the rule, with the
-findings that both versions must give. `balance.txt` next to it does the same for the
-balance rule. Programs in `tests/cases/` test the emitter's
-side when they run, such as `test_operand_pinned_across_sibling.pith`,
-`test_match_view_pinned.pith` and `test_higher_order_walk_copy.pith`.
+`tests/count_marks/borrows.txt` has a small case for each part of the rule, with its
+findings. `balance.txt` next to it does the same for the balance rule. Programs in
+`tests/cases/` test the emitter's side when they run, such as
+`test_operand_pinned_across_sibling.pith`, `test_match_view_pinned.pith` and
+`test_higher_order_walk_copy.pith`.
 
 The checker models the register-pair ABI (`rcall`, `ret2`): the payload holds
 one count, the ok value's or the error's, and a plain ok payload holds it
@@ -785,8 +779,8 @@ be. They are the targets for tightening, not settled behavior:
 | Combining & validating IR | `compiler/ir_driver.pith` |
 | Parsing the IR | `backend/shared/src/ir.rs` and, in Pith, `backend/ir/ir.pith` |
 | Lowering the IR to Cranelift | `backend/cranelift/src/ir_consumer/` |
-| Lowering the IR to LLVM | `backend/llvm/src/` and, in Pith, `backend/llvm/pith/` |
-| Static RC count verification | `backend/shared/pith/` and, in Rust, `backend/shared/src/count_check/` |
+| Lowering the IR to LLVM | `backend/llvm/pith/` |
+| Static RC count verification | `backend/shared/pith/` |
 | Shared `__*` IR symbol conventions | `backend/shared/src/ir_symbols.rs` |
 | Runtime struct/tag ABI layouts | `runtime/src/abi.rs` & `runtime/src/child_kind.rs` |
 | Runtime function signatures | `runtime/abi/runtime_functions.txt` → `build.rs` |

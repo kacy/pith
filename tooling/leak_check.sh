@@ -347,8 +347,8 @@ cases=(
   "tests/leaks/leak_std_byte_buffers SHAPE=4"
   "tests/leaks/leak_db_wire_buffers SHAPE=1"
   "tests/leaks/leak_db_wire_buffers SHAPE=2"
-  tests/leaks/leak_output_ctx_failed_reader
-  "tests/leaks/leak_output_ctx_failed_reader PITH_GREEN=0"
+  tests/leaks/leak_output_ctx
+  "tests/leaks/leak_output_ctx PITH_GREEN=0"
   tests/leaks/leak_list_store_miss
   tests/leaks/leak_isolated_failure
   tests/leaks/leak_struct_tuple_field

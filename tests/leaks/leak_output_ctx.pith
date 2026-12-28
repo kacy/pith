@@ -1,0 +1,31 @@
+# process.output_ctx reads the child's stdout and stderr on two tasks. both have to be over,
+# and what they read given back, also when the deadline comes first and the child is ended.
+# every tenth child here prints to both and then sleeps past its deadline. the round count is
+# divided down because every round starts a program.
+import leakprobe as probe
+import std.concurrent as concurrent
+import std.os.process as process
+
+fn nothing():
+    return
+
+# the task table grows for each task until it has some size
+fn warm_up():
+    for _ in 0..60000:
+        await spawn nothing()
+
+fn main():
+    warm_up()
+    mut late := 0
+    rounds := probe.rounds() / 250
+    for i in 0..rounds:
+        is_slow := i % 10 == 0
+        rest := if is_slow: "; exec sleep 9" else: ""
+        limit := concurrent.with_timeout(concurrent.background(), if is_slow: 20 else: 20000)
+        done := process.command("sh").args(["-c", "printf '%16384s' x; printf '%16384s' x >&2" + rest]).output_ctx(limit.0)
+        limit.1.cancel()
+        if done.is_err:
+            late += 1
+    if late != (rounds + 9) / 10:
+        print("{late} of {rounds} were late")
+    print("{probe.peak_kb()}")

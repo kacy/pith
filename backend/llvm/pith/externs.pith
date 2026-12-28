@@ -42,14 +42,16 @@ pub fn read_extern(words: List[String]) -> ExternFunction!:
     return ExternFunction(name: words[1], result: types[0], params: types.slice(1, types.len()))
 
 impl ExternFunction:
+    ## `nobuiltin` keeps every call that the program makes. llvm knows functions such as
+    ## `memset` and `free` by name, and would drop a wipe of memory that is freed next.
     pub fn declaration() -> String:
         params := self.params.map(fn(param: MachineType) => param.name + param.attribute)
-        return "declare {self.result.name} @{self.name}({params.join(", ")}) nounwind nomerge\n"
+        return "declare {self.result.name} @{self.name}({params.join(", ")}) nobuiltin nounwind nomerge\n"
 
 test "a C function is declared with its machine types":
     line := "extern f i32 i8 u16 f64 bool i64"
-    assert_eq(read_extern(line.split(" "))!.declaration(), "declare i32 @f(i8 signext, i16 zeroext, double, i1 zeroext, i64) nounwind nomerge\n")
-    assert_eq(read_extern(["extern", "g", "void"])!.declaration(), "declare void @g() nounwind nomerge\n")
+    assert_eq(read_extern(line.split(" "))!.declaration(), "declare i32 @f(i8 signext, i16 zeroext, double, i1 zeroext, i64) nobuiltin nounwind nomerge\n")
+    assert_eq(read_extern(["extern", "g", "void"])!.declaration(), "declare void @g() nobuiltin nounwind nomerge\n")
 
 test "an extern line needs known types":
     assert(read_extern(["extern", "f", "i128"]).is_err)

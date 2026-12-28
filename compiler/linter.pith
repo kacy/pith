@@ -20,7 +20,7 @@
 #   E270 — a path falls off the end of a body that returns a value (also
 #          a checker error)
 
-from ast import Node, get_node, unwrap_pub, binding_name, parse_import_spec
+from ast import Node, get_node, unwrap_pub, binding_name, extern_library, parse_import_spec
 from errors import Diagnostic
 from std.strings import lines_keep_empty
 from return_paths import missing_return_sites
@@ -158,8 +158,9 @@ fn lint_fn_decl(node: Node, node_idx: Int, is_pub: Bool):
     if name.contains("["):
         return
 
-    # E300: function name must be snake_case (skip main)
-    if name != "main":
+    # E300: function name must be snake_case (skip main, and a C function,
+    # which has the name that its library gave it)
+    if name != "main" and extern_library(node) == "":
         check_snake_case(name, "function", node.line, node.col)
 
     # E304: public function missing doc comment

@@ -5,7 +5,7 @@
 # count it holds there is a leak. most other differences can't be settled.
 
 import std.collections as collections
-from domain import Boundary, COUNTED_READ, EMPTIED, Held, NULL, ON_BOTH_PATHS, ON_EITHER_PATH, ReadFrom, in_order, is_same, new_held, renamed_field
+from domain import Boundary, COUNTED_READ, EMPTIED, Held, NULL, ON_BOTH_PATHS, ON_EITHER_PATH, ReadFrom, Undecided, in_order, is_same, new_held, renamed_field
 
 ## an object that the same slots hold on both paths, with a different count.
 pub struct Mismatch:
@@ -165,7 +165,7 @@ fn shared_borrows(a: Boundary, b: Boundary) -> Map[String, List[String]]:
 
 ## the same boundary with an object for each of those groups of slots, and one for each
 ## other slot of the objects they are part of. `side` is 0 for the first path.
-fn with_split_borrows(boundary: Boundary, shared: Map[String, List[String]], side: Int) -> Boundary!:
+fn with_split_borrows(boundary: Boundary, shared: Map[String, List[String]], side: Int) -> Boundary!Undecided:
     if shared.is_empty():
         return boundary
     mut groups: Map[String, List[List[String]]] := {}
@@ -186,7 +186,7 @@ fn with_split_borrows(boundary: Boundary, shared: Map[String, List[String]], sid
             if found.len() == 1:
                 names[object] = new_held(found[0], 0, false).object
             elif boundary.objects.contains_key(object):
-                fail "{held.slots.join("|")} is a shell that only some of its slots hold on the other path"
+                fail Undecided.Because("{held.slots.join("|")} is a shell that only some of its slots hold on the other path")
     mut out := renamed(boundary, names)
     for object in groups.keys():
         out.held.remove(object)
@@ -215,7 +215,7 @@ impl Join:
                 self.renamed[object] = merged.object
                 self.paired.add(object)
 
-    fn join_held() -> Int!:
+    fn join_held() -> Int!Undecided:
         mut single: List[Held] := []
         for object, held in self.a.held:
             if self.paired.contains(object):
@@ -244,7 +244,7 @@ impl Join:
         return slots.filter(fn(slot: String) => written.contains_key(slot)).is_empty()
 
     ## an object that only one path has.
-    fn join_single(held: Held) -> Int!:
+    fn join_single(held: Held) -> Int!Undecided:
         is_in_a := self.a.held.contains_key(held.object)
         nulls := if is_in_a: self.b_nulls else: self.a_nulls
         in_nulls := held.slots.filter(fn(slot: String) => nulls.contains(slot))
@@ -259,7 +259,7 @@ impl Join:
             # a slot that only one path wrote to can't be read after the join. without a
             # count there is nothing to lose
             return if held.count > 0: self.keep_count(held, is_in_a)! else: 0
-        fail "{held.slots.join("|")} holds {held_text(self.a.held.get(held.object))} on one path and {held_text(self.b.held.get(held.object))} on the other"
+        fail Undecided.Because("{held.slots.join("|")} holds {held_text(self.a.held.get(held.object))} on one path and {held_text(self.b.held.get(held.object))} on the other")
 
     ## whether a slot of this object has a null on one of the paths.
     fn has_null(held: Held) -> Bool:
@@ -269,7 +269,7 @@ impl Join:
     ## up is still a leak at the return. but when the other path has other values in these
     ## slots, those have to add up to the same count. a value that the join matched with
     ## another one has a count for that one.
-    fn keep_count(held: Held, is_in_a: Bool) -> Int!:
+    fn keep_count(held: Held, is_in_a: Bool) -> Int!Undecided:
         others := objects_by_slot(if is_in_a: self.b else: self.a)
         mut there: Map[String, Int] := {}
         for slot in held.slots:
@@ -284,7 +284,7 @@ impl Join:
         for _, other in there:
             count += other
         if there.is_empty() or count == held.count:
-            fail "{held.slots.join("|")} holds {held.count} count(s) on one path, and other slots do on the other"
+            fail Undecided.Because("{held.slots.join("|")} holds {held.count} count(s) on one path, and other slots do on the other")
         if is_in_a:
             self.mismatches.push(Mismatch(object: held.object, first: held.count, second: count))
             self.disputed.add(held.object)
@@ -298,10 +298,10 @@ impl Join:
 
     ## a null holds nothing, so a slot that is null on one path and never written on
     ## the other is no difference. it stays a null only where both paths say so.
-    fn join_nulls() -> Int!:
+    fn join_nulls() -> Int!Undecided:
         for _, held in self.out.held:
             if self.has_null(held):
-                fail "nulls differ: {set_text(self.a_nulls)} vs {set_text(self.b_nulls)}"
+                fail Undecided.Because("nulls differ: {set_text(self.a_nulls)} vs {set_text(self.b_nulls)}")
         self.out.nulls = collections.set_intersection(self.a_nulls, self.b_nulls)
         return 0
 
@@ -328,7 +328,7 @@ impl Join:
             self.borrowed[pair] = held.object
 
     ## the objects that only registers hold.
-    fn join_loose() -> Int!:
+    fn join_loose() -> Int!Undecided:
         mut unsettled: List[String] := []
         for object, count in self.a.loose:
             if let other = self.b.loose.get(object):
@@ -348,7 +348,7 @@ impl Join:
         if unsettled.is_empty():
             return 0
         object := unsettled.sort()[0]
-        fail "register object {object} holds {self.a.loose[object]} on one path and {self.b.loose[object]} on the other"
+        fail Undecided.Because("register object {object} holds {self.a.loose[object]} on one path and {self.b.loose[object]} on the other")
 
     ## an object with a count on one path at most. the other path never made it, or
     ## borrows it.
@@ -430,7 +430,7 @@ impl Join:
 
 ## what two paths agree on where they meet. fails with the difference when that can't
 ## be settled.
-pub fn join(first: Boundary, second: Boundary) -> Joined!:
+pub fn join(first: Boundary, second: Boundary) -> Joined!Undecided:
     if is_same(first, second):
         return Joined(boundary: first)
     a_named := without_slots(first, names_in_registers(first, second))
@@ -439,9 +439,9 @@ pub fn join(first: Boundary, second: Boundary) -> Joined!:
     a := with_split_borrows(a_named, shared, 0)!
     b := with_split_borrows(b_named, shared, 1)!
     if not collections.sets_equal(a.unknowns, b.unknowns):
-        fail "slots of unknown kind differ: {set_text(a.unknowns)} vs {set_text(b.unknowns)}"
+        fail Undecided.Because("slots of unknown kind differ: {set_text(a.unknowns)} vs {set_text(b.unknowns)}")
     if not collections.sets_equal(emptied_fields(a), emptied_fields(b)):
-        fail "emptied fields differ: {set_text(emptied_fields(a))} vs {set_text(emptied_fields(b))}"
+        fail Undecided.Because("emptied fields differ: {set_text(emptied_fields(a))} vs {set_text(emptied_fields(b))}")
     out := Boundary(
         aliases: agreed(a.aliases, b.aliases),
         unknowns: a.unknowns,

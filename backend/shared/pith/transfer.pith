@@ -1,7 +1,7 @@
 # transfer.pith - what each instruction does to the state of the balance rule
 
 import std.collections as collections
-from domain import BORROWED, COUNTED_READ, EMPTIED, NONE_IS_NULL, NULL, NullTest, OWNED, PLAIN, RESULT_SHELL, ReadFrom, SHARED_SHELL, SHELL, STACK_CLOSURE, STACK_SHELL, State, Tag, TagTest, UNKNOWN, is_object, object_of
+from domain import BORROWED, COUNTED_READ, EMPTIED, NONE_IS_NULL, NULL, NullTest, OWNED, PLAIN, RESULT_SHELL, ReadFrom, SHARED_SHELL, SHELL, STACK_CLOSURE, STACK_SHELL, State, Tag, TagTest, UNKNOWN, Undecided, is_object, object_of
 from facts import Ownership, ResultValue
 from function_check import FunctionCheck, SlotClass
 from ir import Call, FieldRead, Instruction
@@ -43,7 +43,7 @@ pub fn not_known(line: Instruction) -> String:
 
 impl Transfer:
     ## run one instruction, and say whether the function returned.
-    pub fn run(instruction: Instruction) -> Bool!:
+    pub fn run(instruction: Instruction) -> Bool!Undecided:
         self.check.current = instruction
         match instruction:
             Instruction.Label(_, _) | Instruction.Jump(_) | Instruction.Branch(_, _, _) => return false
@@ -64,7 +64,7 @@ impl Transfer:
             Instruction.Load(result, slot) => self.set(result, self.loaded(slot)!)
             Instruction.Store(slot, value) => self.store(slot, value)
             # the short form does not say what it reads
-            Instruction.ReadField(field) if field.kind == "" => fail "instruction field"
+            Instruction.ReadField(field) if field.kind == "" => fail Undecided.Because("instruction field")
             Instruction.ReadField(field) => self.read_field(field)
             Instruction.StoreField(object, index, value) =>
                 self.store_field(object, index, value)!
@@ -83,7 +83,7 @@ impl Transfer:
             Instruction.ReturnPair(flag, value) =>
                 self.return_pair(flag, value)
                 return true
-            Instruction.Unknown(_) => fail not_known(instruction)
+            Instruction.Unknown(_) => fail Undecided.Because(not_known(instruction))
         return false
 
     fn set(register: String, value: String):
@@ -112,11 +112,11 @@ impl Transfer:
         return if let object = self.state.object_in(register): self.state.count(object) else: 0
 
     ## give up one count through a register. `why` names what does it.
-    fn take(register: String, why: String) -> Int!:
+    fn take(register: String, why: String) -> Int!Undecided:
         state := self.state
         object := state.value(register)
         if object == UNKNOWN:
-            fail MEETS_UNKNOWN
+            fail Undecided.Because(MEETS_UNKNOWN)
         if not is_object(object):
             return 0
         count := state.count(object)
@@ -162,14 +162,14 @@ impl Transfer:
                 if not state.is(shell, RESULT_SHELL):
                     self.check.problems.push("{why} frees shell `{shell}` without releasing owned field `{field}` (leak)")
 
-    fn loaded(slot: String) -> String!:
+    fn loaded(slot: String) -> String!Undecided:
         class := self.check.class_of(slot)
         if class == SlotClass.Scalar:
             return PLAIN
         if let held = self.state.slots.get(slot):
             return held
         if class != SlotClass.Carrier:
-            fail "a counted slot is read before it is written"
+            fail Undecided.Because("a counted slot is read before it is written")
         return PLAIN
 
     fn store(slot: String, register: String):
@@ -257,7 +257,7 @@ impl Transfer:
             self.note_read(value, "{self.base_of(optional)}:1")
         self.set(target, value)
 
-    fn store_field(base: String, index: Int, register: String) -> Int!:
+    fn store_field(base: String, index: Int, register: String) -> Int!Undecided:
         state := self.state
         if state.spend_weak_credit(register):
             return 0
@@ -289,7 +289,7 @@ impl Transfer:
     fn report_overwrite(field: String):
         self.check.problems.push("sstore overwrites owned field `{field}` without releasing previous value (leak)")
 
-    fn allocate(target: String, kind: String, values: List[String]) -> Int!:
+    fn allocate(target: String, kind: String, values: List[String]) -> Int!Undecided:
         state := self.state
         is_shell := is_tuple(kind)
         object := self.new_object(target, 1)
@@ -324,15 +324,15 @@ impl Transfer:
 
     ## what a runtime function does with counts. none for a closure or a function of the
     ## program's own, even when it has the name of a runtime function.
-    fn runtime_ownership(callee: String) -> Ownership?!:
+    fn runtime_ownership(callee: String) -> Ownership?!Undecided:
         if self.check.ir.function_names.contains(callee) or self.is_closure_call(callee):
             return none
         if let ownership = self.check.facts.runtime.get(callee):
             return ownership
-        fail NOT_DEFINED
+        fail Undecided.Because(NOT_DEFINED)
 
     ## a call of a function by its name. returns the value of its result.
-    fn call(call: Call) -> String!:
+    fn call(call: Call) -> String!Undecided:
         facts := self.check.facts
         callee := call.callee
         first := call.arguments.first().unwrap_or("")
@@ -373,10 +373,10 @@ impl Transfer:
                     return held
         return none
 
-    fn retain(register: String) -> Int!:
+    fn retain(register: String) -> Int!Undecided:
         value := self.state.value(register)
         if value == UNKNOWN:
-            fail MEETS_UNKNOWN
+            fail Undecided.Because(MEETS_UNKNOWN)
         if is_object(value):
             if self.state.field_of.contains_key(value):
                 self.state.note(value, COUNTED_READ)
@@ -394,7 +394,7 @@ impl Transfer:
 
     ## one of the emitter's helpers gives up a shell's count, and releases its fields
     ## when that was the last.
-    fn release_with_fields(callee: String, register: String) -> Int!:
+    fn release_with_fields(callee: String, register: String) -> Int!Undecided:
         shell := self.state.object_in(register)
         self.take(register, callee)!
         if let object = shell:
@@ -445,7 +445,7 @@ impl Transfer:
         return not is_weak
 
     ## any other call of a function by its name.
-    fn other_call(call: Call) -> String!:
+    fn other_call(call: Call) -> String!Undecided:
         if call.callee == "pith_struct_set_dtor" and self.state.value(call.arguments.get(1).unwrap_or("")) != NULL:
             if let shell = self.state.object_in(call.arguments.first().unwrap_or("")):
                 self.attach_destructor(shell)
@@ -479,7 +479,7 @@ impl Transfer:
                 _ => return
 
     ## give up the counts of the arguments that a runtime call takes over.
-    fn consume(call: Call, ownership: Ownership) -> Int!:
+    fn consume(call: Call, ownership: Ownership) -> Int!Undecided:
         for index in ownership.consumed:
             if let argument = call.arguments.get(index):
                 self.take(argument, call.callee)!
@@ -513,9 +513,9 @@ impl Transfer:
             state.note_field("{object}:1", OWNED)
 
     ## a call that returns a flag and a payload in two registers.
-    fn call_for_pair(flag: String, call: Call) -> Int!:
+    fn call_for_pair(flag: String, call: Call) -> Int!Undecided:
         if call.kind == "unknown":
-            fail MEETS_UNKNOWN
+            fail Undecided.Because(MEETS_UNKNOWN)
         is_counted := self.check.facts.is_counted(call.kind)
         is_receive := call.callee == "pith_channel_recv_pair" or call.callee == "pith_channel_try_recv_pair"
         mut is_borrowed := false

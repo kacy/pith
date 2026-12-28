@@ -1,9 +1,13 @@
 # The LLVM backend
 
-`PITH_BACKEND=llvm pith build app.pith` compiles a program with LLVM. Cranelift is still
-the default: it compiles faster, and LLVM's output runs faster. This backend needs
-`clang`, `opt`, `llc` and `ld` on the path, from LLVM 19 or later. For stack traces that
-name the callers of inlined functions, use LLVM 21 or later.
+`pith build --release app.pith` compiles a program with LLVM. Cranelift is the default: it
+compiles faster, and LLVM's output runs faster. `PITH_BACKEND=llvm` selects this backend
+for every build, which is what the test suites use.
+
+The backend needs `clang`, `opt` and `llc` from LLVM 19 or later, and `ld`. It takes LLVM
+from the path, or else the newest one in the directories where Homebrew and the Linux
+distributions put it (`LLVM_HOMES` in `tools.rs`). For stack traces that name the callers
+of inlined functions, use LLVM 21 or later.
 
 The input is the same text IR that the Cranelift backend reads. The output is a set of
 LLVM modules, which the LLVM tools compile in parallel and `ld -r` joins into one object.

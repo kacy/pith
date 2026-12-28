@@ -1,0 +1,217 @@
+# std.crypto.blake2b - the BLAKE2b hash (RFC 7693)
+#
+# a hash with digests of up to 64 bytes. with a key it is a message authentication
+# code, and needs no HMAC around it.
+
+import std.bits as bits
+import std.bytes as bytes
+import std.encoding as encoding
+
+pub MAX_DIGEST_LEN := 64
+pub MAX_KEY_LEN := 64
+
+# bytes per block, and the words of the state that a block is mixed into.
+BLOCK_LEN := 128
+STATE_WORDS := 16
+
+# the same starting words as SHA-512.
+INITIAL: List[Int] := [
+    7640891576956012808, -4942790177534073029, 4354685564936845355, -6534734903238641935,
+    5840696475078001361, -7276294671716946913, 2270897969802886507, 6620516959819538809,
+]
+
+# the message word that each step takes: 16 for each of the 12 rounds.
+SCHEDULE: List[Int] := [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3,
+    11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4,
+    7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8,
+    9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13,
+    2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9,
+    12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11,
+    13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10,
+    6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5,
+    10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3,
+]
+
+# the BLAKE2b digest of `data`, `size` bytes long (1 to 64).
+pub fn digest(data: Bytes, size: Int) -> Bytes!:
+    return keyed_digest(data, bytes.empty(), size)!
+
+# the digest of `data` under a key of up to 64 bytes. compare one with an expected
+# value through `std.crypto.subtle`, which takes the same time for every input.
+pub fn keyed_digest(data: Bytes, key: Bytes, size: Int) -> Bytes!:
+    if size < 1 or size > MAX_DIGEST_LEN:
+        fail "a BLAKE2b digest has 1 to {MAX_DIGEST_LEN} bytes, not {size}"
+    if key.len() > MAX_KEY_LEN:
+        fail "a BLAKE2b key has at most {MAX_KEY_LEN} bytes, not {key.len()}"
+    hash := INITIAL.copy()
+    hash[0] = bits.xor(hash[0], 0x01010000 + key.len() * 256 + size)
+    input := if key.is_empty(): data else: bytes.concat(padded(key, 0), data)
+
+    # the last block is mixed in as the last one even when it is full
+    mut start := 0
+    while start + BLOCK_LEN < input.len():
+        compress(hash, input, start, start + BLOCK_LEN, false)
+        start += BLOCK_LEN
+    compress(hash, padded(input, start), 0, input.len(), true)
+
+    output := bytes.buffer_with_capacity(MAX_DIGEST_LEN)
+    for word in hash:
+        output.write_word(word, 8)
+    return output.take_bytes().slice(0, size)
+
+# the lowercase hex of a 64-byte digest.
+pub fn hex_digest(data: Bytes) -> String:
+    return encoding.to_hex(digest(data, MAX_DIGEST_LEN) catch bytes.empty())
+
+# the rest of `data` from `start`, filled up to one block with zeros.
+fn padded(data: Bytes, start: Int) -> Bytes:
+    block := bytes.buffer_with_capacity(BLOCK_LEN)
+    block.write(data.slice(start, data.len()))
+    while block.len() < BLOCK_LEN:
+        block.write_byte(0)
+    return block.take_bytes()
+
+# mixes the block at `start` into the hash. `count` is how many bytes of input the
+# hash has taken with this block.
+fn compress(hash: List[Int], data: Bytes, start: Int, count: Int, last: Bool):
+    m: List[Int] := []
+    for i in 0..STATE_WORDS:
+        m.push(bytes.read_word(data, start + i * 8, 8))
+    mut v0 := hash[0]
+    mut v1 := hash[1]
+    mut v2 := hash[2]
+    mut v3 := hash[3]
+    mut v4 := hash[4]
+    mut v5 := hash[5]
+    mut v6 := hash[6]
+    mut v7 := hash[7]
+    mut v8 := INITIAL[0]
+    mut v9 := INITIAL[1]
+    mut v10 := INITIAL[2]
+    mut v11 := INITIAL[3]
+    mut v12 := bits.xor(INITIAL[4], count)
+    mut v13 := INITIAL[5]
+    mut v14 := if last: bits.invert(INITIAL[6]) else: INITIAL[6]
+    mut v15 := INITIAL[7]
+    mut round := 0
+    while round < SCHEDULE.len():
+        v0 = v0.wrapping_add(v4).wrapping_add(m[SCHEDULE[round + 0]])
+        v12 = bits.rotr64(bits.xor(v12, v0), 32)
+        v8 = v8.wrapping_add(v12)
+        v4 = bits.rotr64(bits.xor(v4, v8), 24)
+        v0 = v0.wrapping_add(v4).wrapping_add(m[SCHEDULE[round + 1]])
+        v12 = bits.rotr64(bits.xor(v12, v0), 16)
+        v8 = v8.wrapping_add(v12)
+        v4 = bits.rotr64(bits.xor(v4, v8), 63)
+        v1 = v1.wrapping_add(v5).wrapping_add(m[SCHEDULE[round + 2]])
+        v13 = bits.rotr64(bits.xor(v13, v1), 32)
+        v9 = v9.wrapping_add(v13)
+        v5 = bits.rotr64(bits.xor(v5, v9), 24)
+        v1 = v1.wrapping_add(v5).wrapping_add(m[SCHEDULE[round + 3]])
+        v13 = bits.rotr64(bits.xor(v13, v1), 16)
+        v9 = v9.wrapping_add(v13)
+        v5 = bits.rotr64(bits.xor(v5, v9), 63)
+        v2 = v2.wrapping_add(v6).wrapping_add(m[SCHEDULE[round + 4]])
+        v14 = bits.rotr64(bits.xor(v14, v2), 32)
+        v10 = v10.wrapping_add(v14)
+        v6 = bits.rotr64(bits.xor(v6, v10), 24)
+        v2 = v2.wrapping_add(v6).wrapping_add(m[SCHEDULE[round + 5]])
+        v14 = bits.rotr64(bits.xor(v14, v2), 16)
+        v10 = v10.wrapping_add(v14)
+        v6 = bits.rotr64(bits.xor(v6, v10), 63)
+        v3 = v3.wrapping_add(v7).wrapping_add(m[SCHEDULE[round + 6]])
+        v15 = bits.rotr64(bits.xor(v15, v3), 32)
+        v11 = v11.wrapping_add(v15)
+        v7 = bits.rotr64(bits.xor(v7, v11), 24)
+        v3 = v3.wrapping_add(v7).wrapping_add(m[SCHEDULE[round + 7]])
+        v15 = bits.rotr64(bits.xor(v15, v3), 16)
+        v11 = v11.wrapping_add(v15)
+        v7 = bits.rotr64(bits.xor(v7, v11), 63)
+        v0 = v0.wrapping_add(v5).wrapping_add(m[SCHEDULE[round + 8]])
+        v15 = bits.rotr64(bits.xor(v15, v0), 32)
+        v10 = v10.wrapping_add(v15)
+        v5 = bits.rotr64(bits.xor(v5, v10), 24)
+        v0 = v0.wrapping_add(v5).wrapping_add(m[SCHEDULE[round + 9]])
+        v15 = bits.rotr64(bits.xor(v15, v0), 16)
+        v10 = v10.wrapping_add(v15)
+        v5 = bits.rotr64(bits.xor(v5, v10), 63)
+        v1 = v1.wrapping_add(v6).wrapping_add(m[SCHEDULE[round + 10]])
+        v12 = bits.rotr64(bits.xor(v12, v1), 32)
+        v11 = v11.wrapping_add(v12)
+        v6 = bits.rotr64(bits.xor(v6, v11), 24)
+        v1 = v1.wrapping_add(v6).wrapping_add(m[SCHEDULE[round + 11]])
+        v12 = bits.rotr64(bits.xor(v12, v1), 16)
+        v11 = v11.wrapping_add(v12)
+        v6 = bits.rotr64(bits.xor(v6, v11), 63)
+        v2 = v2.wrapping_add(v7).wrapping_add(m[SCHEDULE[round + 12]])
+        v13 = bits.rotr64(bits.xor(v13, v2), 32)
+        v8 = v8.wrapping_add(v13)
+        v7 = bits.rotr64(bits.xor(v7, v8), 24)
+        v2 = v2.wrapping_add(v7).wrapping_add(m[SCHEDULE[round + 13]])
+        v13 = bits.rotr64(bits.xor(v13, v2), 16)
+        v8 = v8.wrapping_add(v13)
+        v7 = bits.rotr64(bits.xor(v7, v8), 63)
+        v3 = v3.wrapping_add(v4).wrapping_add(m[SCHEDULE[round + 14]])
+        v14 = bits.rotr64(bits.xor(v14, v3), 32)
+        v9 = v9.wrapping_add(v14)
+        v4 = bits.rotr64(bits.xor(v4, v9), 24)
+        v3 = v3.wrapping_add(v4).wrapping_add(m[SCHEDULE[round + 15]])
+        v14 = bits.rotr64(bits.xor(v14, v3), 16)
+        v9 = v9.wrapping_add(v14)
+        v4 = bits.rotr64(bits.xor(v4, v9), 63)
+        round += STATE_WORDS
+    hash[0] = bits.xor(hash[0], bits.xor(v0, v8))
+    hash[1] = bits.xor(hash[1], bits.xor(v1, v9))
+    hash[2] = bits.xor(hash[2], bits.xor(v2, v10))
+    hash[3] = bits.xor(hash[3], bits.xor(v3, v11))
+    hash[4] = bits.xor(hash[4], bits.xor(v4, v12))
+    hash[5] = bits.xor(hash[5], bits.xor(v5, v13))
+    hash[6] = bits.xor(hash[6], bits.xor(v6, v14))
+    hash[7] = bits.xor(hash[7], bits.xor(v7, v15))
+
+test "blake2b matches the RFC, and digests of other lengths":
+    assert_eq(hex_digest(bytes.from_string_utf8("abc")), "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923")
+    assert_eq(hex_digest(bytes.empty()), "786a02f742015903c6c6fd852552d272912f4740e15847618a86e217f71f5419d25e1031afee585313896444934eb04b903a685b1448b755d56f701afe9be2ce")
+    fox := bytes.from_string_utf8("The quick brown fox jumps over the lazy dog")
+    assert_eq(encoding.to_hex(digest(fox, 20)!), "3c523ed102ab45a37d54f5610d5a983162fde84f")
+    assert_eq(encoding.to_hex(digest(fox, 32)!), "01718cec35cd3d796dd00020e0bfecb473ad23457d063b75eff29c0ffa2e58a9")
+    assert_eq(encoding.to_hex(digest(fox, 48)!), "b7c81b228b6bd912930e8f0b5387989691c1cee1e65aade4da3b86a3c9f678fc8018f6ed9e2906720c8d2a3aeda9c03d")
+
+# the bytes 0, 1, 2 and so on, which the official vectors hash.
+fn counting(size: Int) -> Bytes:
+    data := bytes.buffer()
+    for i in 0..size:
+        data.write_byte(i % 256)
+    return data.take_bytes()
+
+struct Vector:
+    size: Int
+    keyed: Bool
+    want: String
+
+test "blake2b matches the official vectors on both sides of a block's end":
+    vectors := [
+        Vector(0, true, "10ebb67700b1868efb4417987acf4690ae9d972fb7a590c2f02871799aaa4786b5e996e8f0f4eb981fc214b005f42d2ff4233499391653df7aefcbc13fc51568"),
+        Vector(1, true, "961f6dd1e4dd30f63901690c512e78e4b45e4742ed197c3c5e45c549fd25f2e4187b0bc9fe30492b16b0d0bc4ef9b0f34c7003fac09a5ef1532e69430234cebd"),
+        Vector(64, true, "65676d800617972fbd87e4b9514e1c67402b7a331096d3bfac22f1abb95374abc942f16e9ab0ead33b87c91968a6e509e119ff07787b3ef483e1dcdccf6e3022"),
+        Vector(128, true, "72065ee4dd91c2d8509fa1fc28a37c7fc9fa7d5b3f8ad3d0d7a25626b57b1b44788d4caf806290425f9890a3a2a35a905ab4b37acfd0da6e4517b2525c9651e4"),
+        Vector(129, true, "64475dfe7600d7171bea0b394e27c9b00d8e74dd1e416a79473682ad3dfdbb706631558055cfc8a40e07bd015a4540dcdea15883cbbf31412df1de1cd4152b91"),
+        Vector(255, true, "142709d62e28fcccd0af97fad0f8465b971e82201dc51070faa0372aa43e92484be1c1e73ba10906d5d1853db6a4106e0a7bf9800d373d6dee2d46d62ef2a461"),
+        Vector(128, false, "2319e3789c47e2daa5fe807f61bec2a1a6537fa03f19ff32e87eecbfd64b7e0e8ccff439ac333b040f19b0c4ddd11a61e24ac1fe0f10a039806c5dcc0da3d115"),
+        Vector(129, false, "f59711d44a031d5f97a9413c065d1e614c417ede998590325f49bad2fd444d3e4418be19aec4e11449ac1a57207898bc57d76a1bcf3566292c20c683a5c4648f"),
+    ]
+    for vector in vectors:
+        key := if vector.keyed: counting(64) else: bytes.empty()
+        assert_eq(encoding.to_hex(keyed_digest(counting(vector.size), key, 64)!), vector.want)
+    assert_eq(encoding.to_hex(keyed_digest(counting(255), counting(64), 32)!), "fe7b76a61787c089141f9e10fca1e5092488d89c62ea793fb2c5b1f849b4f2cb")
+
+test "blake2b refuses lengths it can't have":
+    data := bytes.from_string_utf8("data")
+    assert(digest(data, 0).is_err)
+    assert(digest(data, 65).is_err)
+    assert(keyed_digest(data, counting(65), 64).is_err)
+    assert(digest(bytes.empty(), 1).is_ok)

@@ -39,7 +39,7 @@ from 2026-12-24 is in [history.md](history.md).
 - The machine is a Ryzen 9 9950X. Each program is pinned to one half of it
   (CPUs 0-7 and 16-23) and gets 16 workers.
 - Versions: Pith at `81b37144` with Cranelift 0.130 and LLVM 23.1.5, Go 1.27.5,
-  Rust 1.100.1, GCC 16.2.1 and Blood 0.0.23.
+  Rust 1.100.1, GCC 16.2.1 and Blood 0.0.25.
 - `pith build` runs with its defaults, so the programs work on any x86-64 CPU.
   Blood builds with `--release` for `x86-64-v3`, Rust with `-O`, and C and C++
   with `-O2`.
@@ -216,37 +216,42 @@ building the input. `hash_kernels.c` computes CRC32 from tables, and
 (c) GCC removes the allocation from `cyclic_graph.c`, so the C++ port with
 `shared_ptr` is the one to compare with.
 
-(d) `binary_trees` was run again at `760abadf`, with the C and Blood programs,
-after Pith stopped allocating enum variants without fields.
+(d) `binary_trees` was run again at `760abadf`, with the C program, after Pith
+stopped allocating enum variants without fields.
 
 ### Against Blood
 
 [Blood](https://blood-lang.org) is a young systems language that compiles
-through LLVM. The rows are sorted from Pith's best to its worst.
+through LLVM. These rows, the tools and the compile times below were run again at
+`de0689d3` with Blood 0.0.25. The rows are sorted from Pith's best to its worst.
 
 | benchmark | args | Cranelift | LLVM | Blood | Cranelift/Blood | LLVM/Blood |
 |---|---|---:|---:|---:|---:|---:|
-| tight_loop | `2000000000` | 352.9 | 9.9 | 382.0 | 0.92x | 0.03x |
-| map_update/string_100k | `string 5000000 100000` | 63.8 | 64.5 | 64.7 | 0.99x | 1.00x |
-| mandelbrot | `4000` | 637.3 | 593.9 | 585.9 | 1.09x | 1.01x |
-| search_index/parallel | `parallel 25000 160000 16` | 258.7 | 209.3 | 203.6 | 1.27x | 1.03x |
-| spectral_norm | `2500` | 290.0 | 184.8 | 179.6 | 1.61x | 1.03x |
-| ast_eval | `12 800` | 126.9 | 123.7 | 113.1 | 1.12x | 1.09x |
-| json_encode/writer | `writer 20000` | 51.7 | 43.7 | 39.6 | 1.31x | 1.10x |
-| fannkuch_redux | `10` | 167.6 | 156.9 | 140.0 | 1.20x | 1.12x |
-| search_index/single | `single 40000 12000` | 352.2 | 305.5 | 251.8 | 1.40x | 1.21x |
-| levenshtein | `80 350 650` | 1230.4 | 1131.2 | 885.3 | 1.39x | 1.28x |
-| map_update/int | `int 100000000 64` | 283.4 | 293.2 | 226.5 | 1.25x | 1.29x |
-| map_update/string | `string 50000000 64` | 332.8 | 337.3 | 247.1 | 1.35x | 1.37x |
-| map_update/string_1k | `string 5000000 1000` | 38.7 | 39.8 | 27.0 | 1.43x | 1.47x |
-| nbody | `5000000` | 189.5 | 200.8 | 112.5 | 1.68x | 1.78x |
-| map_churn/string_struct | `string_struct 60000 16` | 104.4 | 93.4 | 50.2 | 2.08x | 1.86x |
-| binary_trees (d) | `16` | 168.7 | 149.8 | 72.6 | 2.32x | 2.06x |
-| map_churn/int_struct | `int_struct 100000 20` | 156.7 | 142.4 | 57.6 | 2.72x | 2.47x |
+| tight_loop | `2000000000` | 352.5 | 9.8 | 382.2 | 0.92x | 0.03x |
+| mandelbrot | `4000` | 637.5 | 593.4 | 585.7 | 1.09x | 1.01x |
+| spectral_norm | `2500` | 289.8 | 183.4 | 179.5 | 1.61x | 1.02x |
+| map_update/string_100k | `string 5000000 100000` | 63.5 | 65.8 | 63.5 | 1.00x | 1.04x |
+| ast_eval | `12 800` | 124.9 | 123.1 | 112.7 | 1.11x | 1.09x |
+| search_index/parallel (e) | `parallel 25000 160000 16` | 261.9 | 210.5 | 190.5 | 1.37x | 1.10x |
+| fannkuch_redux | `10` | 167.2 | 156.3 | 139.5 | 1.20x | 1.12x |
+| search_index/single | `single 40000 12000` | 354.4 | 304.4 | 249.7 | 1.42x | 1.22x |
+| levenshtein | `80 350 650` | 1231.2 | 1131.1 | 884.8 | 1.39x | 1.28x |
+| map_update/int | `int 100000000 64` | 283.6 | 309.1 | 225.6 | 1.26x | 1.37x |
+| map_update/string | `string 50000000 64` | 335.9 | 345.5 | 236.0 | 1.42x | 1.46x |
+| map_update/string_1k | `string 5000000 1000` | 38.8 | 39.3 | 26.2 | 1.48x | 1.50x |
+| json_encode/writer | `writer 20000` | 52.0 | 43.8 | 28.7 | 1.81x | 1.53x |
+| nbody | `5000000` | 187.0 | 199.1 | 112.6 | 1.66x | 1.77x |
+| map_churn/string_struct | `string_struct 60000 16` | 103.3 | 92.3 | 50.0 | 2.07x | 1.85x |
+| binary_trees | `16` | 168.3 | 148.0 | 72.3 | 2.33x | 2.05x |
+| map_churn/int_struct | `int_struct 100000 20` | 155.9 | 140.8 | 57.7 | 2.70x | 2.44x |
 
-Cranelift's build is faster than Blood on 2 of 17 rows, and LLVM's is within
-12% of Blood on 7 of the 16 that it runs as written. The largest gaps have
-known causes:
+(e) Blood's time varies on this row. In 11 more rounds it took 179 ms, and
+LLVM's build 211 ms.
+
+Cranelift's build is faster than Blood on `tight_loop` and level with it on
+`map_update/string_100k`. LLVM's is within 12% of Blood on 6 of the 16 rows that
+it runs as written. `json_encode/writer` was 1.10x in the last sweep, before Blood
+0.0.25 made it 27% faster. Some of the largest gaps have known causes:
 
 - `binary_trees`: a node in Blood's program is a box with one owner and two
   optional boxes in it. In Pith it is a counted object: a tag and two pointers
@@ -255,7 +260,7 @@ known causes:
   pointer to a counted object.
 - `nbody`: the number of bodies is a constant in Blood's type, so LLVM unrolls
   the loop over them. A Pith list has its length at run time. (The Rust port
-  takes 113.4 ms.)
+  takes 113.2 ms.)
 
 #### Command-line tools
 
@@ -266,57 +271,57 @@ match. `pjq` and `pawk` cover filters, projections and totals, and `jq`, `bjq`,
 
 | workload | Cranelift | LLVM | bgrep | rg | grep |
 |---|---:|---:|---:|---:|---:|
-| std/ literal -l | 2.01 | 2.01 | 1.36 | 3.47 | 2.20 |
-| std/ literal -n | 2.06 | 2.02 | 1.49 | 3.41 | 3.56 |
-| /usr/include literal -l | 30.35 | 31.34 | 24.86 | 28.61 | 173.24 |
-| /usr/include literal -i -l | 30.72 | 32.35 | 25.05 | 32.44 | 190.92 |
-| /usr/include regex -l | 32.37 | 31.88 | 25.85 | 29.49 | 329.43 |
-| log literal -c (1 worker) | 8.18 | 8.43 | 8.85 | 10.05 | 24.22 |
-| log literal -c | 10.39 | 10.21 | 4.06 | 10.69 | 24.88 |
-| log literal lines | 10.35 | 10.33 | 5.27 | 10.43 | 25.05 |
-| log literal -i -c | 10.38 | 10.43 | 4.17 | 14.42 | 26.58 |
-| log regex -c, ERROR\|WARN | 10.43 | 10.86 | 5.76 | 24.18 | 21.21 |
-| log regex -c, ERROR.*500 | 11.23 | 10.98 | 6.97 | 23.28 | 37.34 |
+| std/ literal -l | 1.97 | 2.03 | 1.27 | 4.50 | 2.20 |
+| std/ literal -n | 2.11 | 2.09 | 1.48 | 3.48 | 3.53 |
+| /usr/include literal -l | 31.09 | 30.87 | 25.06 | 28.88 | 171.77 |
+| /usr/include literal -i -l | 31.40 | 32.04 | 24.69 | 32.20 | 190.60 |
+| /usr/include regex -l | 31.43 | 31.12 | 25.41 | 29.27 | 329.12 |
+| log literal -c (1 worker) | 8.11 | 8.20 | 8.84 | 9.57 | 24.06 |
+| log literal -c | 9.99 | 9.79 | 3.86 | 9.28 | 24.52 |
+| log literal lines | 10.04 | 10.40 | 4.67 | 10.65 | 24.77 |
+| log literal -i -c | 9.99 | 10.45 | 4.04 | 12.84 | 26.33 |
+| log regex -c, ERROR\|WARN | 10.81 | 10.41 | 5.19 | 23.76 | 21.18 |
+| log regex -c, ERROR.*500 | 11.52 | 11.30 | 6.95 | 23.07 | 36.87 |
 
 | workload | Cranelift | LLVM | bjq | jq |
 |---|---:|---:|---:|---:|
-| extract -r | 70.63 | 49.56 | 44.72 | 521.11 |
-| project -c | 94.55 | 69.59 | 55.85 | 723.82 |
-| count | 64.29 | 45.71 | 275.64 | 519.14 |
-| sum | 70.65 | 48.35 | 302.72 | 552.94 |
-| sum (8 workers) | 25.99 | 23.03 | 299.86 | 552.90 |
-| array extract -r | 17.47 | 11.77 | 10.38 | 129.85 |
+| extract -r | 70.83 | 49.65 | 41.93 | 518.16 |
+| project -c | 94.62 | 68.22 | 52.98 | 726.52 |
+| count | 63.80 | 45.15 | 266.80 | 516.32 |
+| sum | 68.10 | 47.53 | 304.92 | 554.40 |
+| sum (8 workers) | 25.88 | 22.73 | 309.00 | 555.49 |
+| array extract -r | 17.87 | 11.70 | 10.10 | 128.35 |
 
 | workload | Cranelift | LLVM | bawk2 | gawk |
 |---|---:|---:|---:|---:|
-| filter, count | 17.49 | 11.53 | 25.02 | 68.64 |
-| filter, sum | 20.57 | 13.77 | 27.82 | 78.61 |
-| filter, sum (8 workers) | 10.55 | 9.67 | 27.61 | 79.47 |
-| filter, print | 23.68 | 17.42 | 28.81 | 84.92 |
-| filter, sum, gsub | 24.76 | 15.99 | 65.67 | 150.47 |
-| filter, sum, gsub (8 workers) | 11.31 | 10.24 | 65.20 | 149.92 |
+| filter, count | 17.18 | 11.31 | 24.09 | 68.13 |
+| filter, sum | 20.01 | 13.74 | 25.90 | 79.68 |
+| filter, sum (8 workers) | 10.58 | 10.08 | 26.13 | 79.39 |
+| filter, print | 24.02 | 17.12 | 28.35 | 82.99 |
+| filter, sum, gsub | 24.49 | 16.02 | 57.28 | 151.00 |
+| filter, sum, gsub (8 workers) | 11.06 | 10.29 | 57.58 | 151.71 |
 
 | workload | Cranelift | LLVM | bfd | fd | find |
 |---|---:|---:|---:|---:|---:|
-| std/ all files | 0.53 | 0.54 | 0.61 | 4.13 | 0.48 |
-| /usr/include .h files | 5.30 | 5.34 | 4.13 | 10.16 | 18.07 |
-| /usr/include name has socket | 4.22 | 4.24 | 3.77 | 9.21 | 17.03 |
-| /usr/include depth 2 | 1.97 | 1.93 | 1.59 | 5.95 | 3.21 |
-| /usr/include directories | 4.29 | 4.20 | 3.92 | 8.94 | 14.37 |
-| /usr/include .h files (1 worker) | 13.63 | 12.61 | 10.42 | 25.22 | 18.29 |
+| std/ all files | 0.52 | 0.53 | 0.57 | 3.88 | 0.46 |
+| /usr/include .h files | 5.43 | 5.42 | 4.13 | 9.62 | 18.42 |
+| /usr/include name has socket | 4.12 | 4.06 | 3.81 | 10.11 | 16.85 |
+| /usr/include depth 2 | 1.95 | 1.95 | 1.55 | 5.84 | 3.24 |
+| /usr/include directories | 4.27 | 4.26 | 3.83 | 10.07 | 14.15 |
+| /usr/include .h files (1 worker) | 12.89 | 12.88 | 9.82 | 32.24 | 17.74 |
 
 | workload | Cranelift | LLVM | bdu | du |
 |---|---:|---:|---:|---:|
-| /usr/share/doc -sb | 2.45 | 2.45 | 2.22 | 7.46 |
-| std/ -sb | 0.54 | 0.56 | 0.91 | 0.42 |
-| /usr/include -sb | 6.67 | 6.64 | 16.02 | 36.92 |
-| /usr/include -b -d 1 | 6.75 | 6.50 | 16.70 | 37.21 |
-| /usr/include -sb (1 worker) | 38.50 | 37.97 | 37.01 | 39.42 |
+| /usr/share/doc -sb | 2.45 | 2.45 | 2.24 | 6.95 |
+| std/ -sb | 0.56 | 0.56 | 0.86 | 0.43 |
+| /usr/include -sb | 6.43 | 6.52 | 17.62 | 36.82 |
+| /usr/include -b -d 1 | 6.81 | 6.80 | 18.28 | 36.93 |
+| /usr/include -sb (1 worker) | 36.36 | 35.65 | 35.42 | 39.15 |
 
 Pith's tools are ahead of Blood's on every `pawk` row, on the `pjq` totals
-(4.3x on `count`) and on `pdu` in `/usr/include` with several workers (2.4x).
+(4.2x on `count`) and on `pdu` in `/usr/include` with several workers (2.7x).
 Blood's are ahead on `pgrep` with several workers, on `pfd` in `/usr/include`,
-and on `pjq` when it prints what it finds, where the LLVM build is 11 to 25%
+and on `pjq` when it prints what it finds, where the LLVM build is 16 to 29%
 behind. `pgrep` reads a file in pieces and does not map it into memory, because
 a mapped file that another program cuts short ends the process.
 
@@ -487,15 +492,15 @@ time of the LLVM tools, which run in parallel.
 
 | program | Cranelift | LLVM | Blood | size, Cranelift | size, LLVM |
 |---|---:|---:|---:|---:|---:|
-| hello | 0.02 s | 0.04 s | - | 440 KB | 439 KB |
-| `spectral_norm` | 0.03 s | 0.09 s | 0.33 s | 680 KB | 677 KB |
-| `map_update` | 0.03 s | 0.07 s | 0.34 s | 683 KB | 682 KB |
-| `json_encode` | 0.11 s | 0.29 s | 0.39 s | 811 KB | 803 KB |
-| `search_index` | 0.07 s | 0.37 s | 0.52 s | 853 KB | 835 KB |
-| `tools/pgrep` | 0.23 s | 0.59 s | - | 1426 KB | 1315 KB |
-| `bench/http_server` | 0.44 s | 0.75 s | - | 1631 KB | 1478 KB |
-| `examples/gateway` | 2.69 s | 2.73 s | - | 7882 KB | 6125 KB |
-| the compiler | 2.96 s | 4.03 s | - | 9601 KB | 8272 KB |
+| hello | 0.02 s | 0.06 s | - | 440 KB | 439 KB |
+| `spectral_norm` | 0.03 s | 0.10 s | 0.31 s | 680 KB | 677 KB |
+| `map_update` | 0.03 s | 0.09 s | 0.33 s | 683 KB | 682 KB |
+| `json_encode` | 0.11 s | 0.30 s | 0.38 s | 811 KB | 803 KB |
+| `search_index` | 0.07 s | 0.39 s | 0.51 s | 853 KB | 836 KB |
+| `tools/pgrep` | 0.23 s | 0.61 s | - | 1427 KB | 1316 KB |
+| `bench/http_server` | 0.44 s | 0.77 s | - | 1632 KB | 1479 KB |
+| `examples/gateway` | 2.66 s | 2.83 s | - | 7882 KB | 6125 KB |
+| the compiler | 2.91 s | 4.15 s | - | 9606 KB | 8282 KB |
 
 Every build compiled a source that Blood's build store had not seen. `pith`
 rebuilds the whole program each time.

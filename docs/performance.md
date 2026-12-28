@@ -60,14 +60,14 @@ Rust versions were written for this project; faster ports are welcome.
 ## Against Blood
 
 [bench/README.md](../bench/README.md#against-blood) also compares Pith with
-[Blood](https://blood-lang.org) 0.0.23, a language that compiles through LLVM,
+[Blood](https://blood-lang.org) 0.0.25, a language that compiles through LLVM,
 on 17 rows and five command-line tools.
 
 Blood is faster on most of the 17 rows. Pith's LLVM build is within 12% of it
-on 7, among them `mandelbrot`, `spectral_norm`, `search_index/parallel`,
-`ast_eval` and `json_encode`. The largest gaps are `map_churn` (1.9x and 2.5x),
-`binary_trees` (2.1x) and `nbody` (1.8x), and the page linked above has
-their causes.
+on 6: `mandelbrot`, `spectral_norm`, `map_update` with 100,000 string keys,
+`ast_eval`, `search_index/parallel` and `fannkuch_redux`. The largest gaps are
+`map_churn` (1.9x and 2.4x), `binary_trees` (2.0x), `nbody` (1.8x) and
+`json_encode` (1.5x). The page linked above has the causes of the first three.
 
 With the tools, `pawk` is ahead of Blood's `bawk2` on every row, `pjq` is about
 4 times as fast as `bjq` on totals, and `pdu` takes less than half the time of

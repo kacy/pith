@@ -94,12 +94,10 @@ fn number(text: String) -> Int?:
         return none
     return value
 
-## the arguments that the count at `at` announces, or none when there are fewer.
+## the words after the count at `at`, or none when there are more or fewer than it says.
 fn counted(words: List[String], at: Int) -> List[String]?:
-    if let count = number(words[at]):
-        if count >= 0 and count < words.len() - at:
-            return words.slice(at + 1, at + 1 + count)
-    return none
+    after := words.slice(at + 1, words.len())
+    return if number(words[at]) == after.len(): after else: none
 
 fn call_in(words: List[String], result: Int) -> Call?:
     if let arguments = counted(words, result + 3):
@@ -372,7 +370,7 @@ test "an instruction names the registers it uses":
         assert_eq("{read.writes().join(" ")} < {read.reads().join(" ")}", uses)
 
 test "a line with something missing is not an instruction":
-    for text in ["call 1 f int 2 3", "call 1 f int", "load 1", "add 1 2", "frobnicate 1", "sstore 1 x 2", "ret"]:
+    for text in ["call 1 f int 2 3", "call 1 f int 1 2 3", "call 1 f int", "load 1", "add 1 2", "frobnicate 1", "sstore 1 x 2", "ret"]:
         match instruction(text):
             Instruction.Unknown(words) => assert_eq(words.join(" "), text)
             _ => assert(false)

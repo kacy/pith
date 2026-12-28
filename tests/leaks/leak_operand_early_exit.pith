@@ -1,0 +1,88 @@
+# an operand that is ready when a later one leaves the function goes back on that exit.
+# a fresh optional, tuple or result was left behind there, and a value wrapped for an
+# optional parameter was released as the value instead of as the wrapper.
+import leakprobe as probe
+
+struct Box:
+    items: List[Int]
+
+impl Box:
+    fn plus(other: Box?, n: Int) -> Int:
+        return self.items.len() + n
+
+    fn both(pair: (String, Int), n: Int) -> Int:
+        return pair.1 + n
+
+fn pair_of(at: Int) -> (String, Int):
+    return ("p{at}", at)
+
+fn parse(text: String) -> Int!:
+    if text.len() > 100:
+        fail "too long {text}"
+    return text.len()
+
+fn named(text: String) -> String!:
+    if text.len() > 100:
+        fail "too long {text}"
+    return text + "!"
+
+fn takes_pair(pair: (String, Int), n: Int) -> Int:
+    return pair.1 + n
+
+fn takes_result(value: String!, n: Int) -> Int:
+    return (value catch "").len() + n
+
+fn takes_text(value: String?, n: Int) -> Int:
+    return value.unwrap_or("").len() + n
+
+fn tuple_arg(waiting: Map[Int, Int], at: Int) -> Int!:
+    return takes_pair(pair_of(at), waiting[at])
+
+fn result_arg(waiting: Map[Int, Int], at: Int) -> Int!:
+    return takes_result(named("r{at}"), waiting[at])
+
+fn text_arg(waiting: Map[Int, Int], at: Int) -> Int!:
+    return takes_text("r{at}", waiting[at])
+
+fn text_try(at: Int) -> Int!:
+    return takes_text("r{at}", parse("{"x".repeat(200)}{at}")!)
+
+fn method_arg(boxes: Map[Int, Box], waiting: Map[Int, Int], at: Int) -> Int!:
+    return Box([at]).plus(boxes.get(0), waiting[at])
+
+fn method_pair(waiting: Map[Int, Int], at: Int) -> Int!:
+    return Box([at]).both(pair_of(at), waiting[at])
+
+fn receiver(boxes: Map[Int, Box], more: Map[Int, Box], at: Int) -> Int!:
+    return boxes.get(0).unwrap_or(more[at]).items.len()
+
+fn receiver_text(names: Map[Int, String], at: Int) -> Int!:
+    return pair_of(at).0.replace("p", names[at]).len()
+
+fn listed(names: Map[Int, String], at: Int) -> Int!:
+    values: List[String?] := ["a{at}", none, names[at]]
+    return values.len()
+
+fn closure_arg(run: fn(String?, Int) -> Int, waiting: Map[Int, Int], at: Int) -> Int!:
+    return run("c{at}", waiting[at])
+
+fn main():
+    boxes := {0: Box([1])}
+    more: Map[Int, Box] := {}
+    waiting: Map[Int, Int] := {}
+    names: Map[Int, String] := {}
+    mut checksum := 0
+    for i in 0..probe.rounds():
+        checksum += tuple_arg(waiting, i) catch 1
+        checksum += result_arg(waiting, i) catch 1
+        checksum += text_arg(waiting, i) catch 1
+        checksum += text_try(i) catch 1
+        checksum += method_arg(boxes, waiting, i) catch 1
+        checksum += method_pair(waiting, i) catch 1
+        checksum += receiver(boxes, more, i) catch 1
+        checksum += receiver_text(names, i) catch 1
+        checksum += listed(names, i) catch 1
+        checksum += closure_arg(fn(text: String?, n: Int) => text.unwrap_or("").len() + n, waiting, i) catch 1
+    if checksum == -1:
+        print("impossible")
+    print("{probe.peak_kb()}")

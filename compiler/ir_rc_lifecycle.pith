@@ -2175,6 +2175,17 @@ pub fn ir_owned_operand_kind(expr_idx: Int, expr_type: String) -> String:
         return kind
     return ""
 
+# the kind that an early exit releases a fresh operand under, or "" when it holds
+# no count. a wrapped value is released as the shell around it, and a result box
+# with its payload. `f(m.get(k), xs[i])` leaked the shell when `xs[i]` missed, and
+# `f(a + b, xs[i])` with a `String?` parameter released the shell as a string.
+fn ir_fresh_operand_kind(expr_idx: Int) -> String:
+    if ir_expr_is_fresh_optional_shell(expr_idx) or ir_expr_is_fresh_tuple(expr_idx):
+        return "tuple"
+    if ir_expr_is_fresh_result_box(expr_idx):
+        return "result:{c_get_expr_type(expr_idx)}"
+    return ir_owned_operand_kind(expr_idx, ir_infer_type(expr_idx))
+
 # put the operand just emitted for a call in flight while the operands after
 # it are built, so a `!` among them that leaves the function releases it with
 # the locals: its own count when it is owned, or the pin's (`pin_kind`). the
@@ -2183,7 +2194,7 @@ pub fn ir_owned_operand_kind(expr_idx: Int, expr_type: String) -> String:
 pub fn ir_inflight_operand(expr_idx: Int, r: Int, pin_kind: String) -> Bool:
     mut kind := pin_kind
     if kind.len() == 0:
-        kind = ir_owned_operand_kind(expr_idx, ir_infer_type(expr_idx))
+        kind = ir_fresh_operand_kind(expr_idx)
     if kind.len() == 0:
         return false
     ir_inflight_push(r, kind)

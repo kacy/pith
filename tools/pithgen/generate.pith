@@ -1,6 +1,7 @@
 # generate.pith - make a program from a seed
 
 import blocks
+import branches
 import declarations
 import functions
 import ownership
@@ -38,7 +39,13 @@ pub fn generate(seed: Int, options: Options) -> Program:
     generator.declare_module(0)
     if features.ownership:
         generator.declare_ownership_helpers()
-    generator.write_main()
+    generator.write_blocks()
+    generator.use_any_kinds()
+    # a program for one shape or for the leak check has nothing else in it
+    if options.shapes == none and not options.in_rounds:
+        generator.use_branches(seed)
+    generator.write(["print(\"done\")"])
+    generator.expect("done")
     return Program(generator.files(), generator.expected)
 
 impl Generator:
@@ -71,7 +78,8 @@ impl Generator:
         if uses.interface_bound:
             self.declare_bound_function()
 
-    fn write_main():
+    ## write the blocks of main, in a random order.
+    fn write_blocks():
         uses := self.features
         blocks := [
             Block(true, fn(g: Generator) => g.use_structs()),
@@ -92,9 +100,6 @@ impl Generator:
         for block in blocks:
             if block.is_used:
                 block.write(self)
-        self.use_any_kinds()
-        self.write(["print(\"done\")"])
-        self.expect("done")
 
     ## the text of each module, with main last.
     fn files() -> List[File]:

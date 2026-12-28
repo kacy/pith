@@ -1,0 +1,156 @@
+# branches.pith - functions whose value comes out of an `if`, a `match` or a `select`
+
+import branch_forms
+import std.bits as bits
+from branch_forms import Branches, Form, Reach, Reader, with_value
+from branch_values import ALL_RESULTS, HELPERS, Result, Says, pack
+from generator import Generator, indented
+from rng import names_from, new_rng
+from values import Env, Value
+
+## makes the choices for these functions differ from those for the rest of the program.
+SEED_CHANGE := 0x6272616e63686573
+
+## a local that a function sets before its last expression.
+struct Step:
+    name: String
+    value: fn(Env) -> Value
+
+## a function while it is written.
+struct Body:
+    lines: List[String] = []
+    steps: List[Step] = []
+    reach: Reach
+
+impl Body:
+    ## add an expression, after the `start` of its line.
+    fn add(start: String, form: Form):
+        self.lines.extend(form.before)
+        self.lines.push(start + form.head)
+        self.lines.extend(form.arms)
+
+    ## let the lines after this use a local.
+    fn know(name: String, result: Result, value: fn(Env) -> Value):
+        self.steps.push(Step(name, value))
+        self.reach = self.reach.with(name, result)
+
+    ## add a local with a new pack.
+    fn add_pack(name: String, tag: String):
+        self.lines.push("mut {name} := bmake(\"{tag}\", n)")
+        self.know(name, Result.Pack, fn(env: Env) => pack(tag, env["n"].number()))
+
+    ## what the function returns, when `last` is the value of its last expression.
+    fn run(given: Env, last: fn(Env) -> Value) -> Value:
+        env := given.copy()
+        for step in self.steps:
+            env[step.name] = step.value(env)
+        return last(env)
+
+impl Branches:
+    ## write the body of a function, and get the value of its last expression.
+    fn write_body(body: Body, result: Result) -> fn(Env) -> Value:
+        name := result.name()
+        roll := self.rng.below(8)
+        match roll:
+            0 | 1 =>
+                form := self.form(result, body.reach)
+                body.add(if roll == 1 and form.can_end: "" else: "return ", form)
+                return form.value
+            2 =>
+                value := self.inline(result, 2, body.reach)
+                body.lines.push("return bpass_{result.letter()}({value.code})")
+                return value.value
+            3 =>
+                # the second value can use the first
+                first_result := self.rng.pick(ALL_RESULTS)
+                first := self.name("first")
+                body.know(first, first_result, self.bind(body, first, first_result))
+                second := self.name("second")
+                value := self.bind(body, second, result)
+                body.lines.extend(["bjunk()", "return {second}"])
+                return value
+            4 =>
+                # a list holds the value too, and either of them comes back
+                value_name := self.name("value")
+                all := self.name("all")
+                value := self.bind(body, value_name, result)
+                body.lines.extend([
+                    "mut {all}: List[{name}] := []",
+                    "{all}.push({value_name})",
+                    "return if n == {self.rng.range(1, 3)}: {all}[0] else: {value_name}"
+                ])
+                return value
+            5 => return self.write_loop(body, result)
+            6 =>
+                # the value replaces another
+                value_name := self.name("value")
+                body.lines.push("mut {value_name}: {name} := {self.exact(result, body.reach).code}")
+                form := self.form(result, body.reach)
+                body.add("{value_name} = ", form)
+                body.lines.extend(["bjunk()", "return {value_name}"])
+                return form.value
+            _ =>
+                # the owner goes away before the value is used
+                owner := self.name("owner")
+                value_name := self.name("value")
+                body.add_pack(owner, owner)
+                value := self.bind(body, value_name, result)
+                body.lines.extend(["{owner} = bmake(\"next\", n)", "bjunk()", "return {value_name}"])
+                return value
+
+    ## a loop that keeps the value of its last turn.
+    fn write_loop(body: Body, result: Result) -> fn(Env) -> Value:
+        last := self.name("last")
+        turn := self.name("turn")
+        value_name := self.name("value")
+        start := self.exact(result, body.reach)
+        inside := Body(reach: Reach(body.reach.names, turn))
+        value := self.bind(inside, value_name, result)
+        body.lines.extend(["mut {last}: {result.name()} := {start.code}", "for i in 0..3:", "    {turn} := n + i"])
+        body.lines.extend(indented(inside.lines))
+        body.lines.extend(["    bjunk()", "    {last} = {value_name}", "return {last}"])
+        return fn(env: Env) => value(with_value(env, turn, Value.Number(env["n"].number() + 2)))
+
+    ## add a local with a random value.
+    fn bind(body: Body, name: String, result: Result) -> fn(Env) -> Value:
+        form := self.form(result, body.reach)
+        is_typed := form.says != Says.All or self.rng.chance(50)
+        type_name := if is_typed: ": {result.name()}" else: ""
+        body.add("{name}{type_name} := ", form)
+        return form.value
+
+impl Generator:
+    ## some branch functions, with the calls in main. they don't depend on the rest of
+    ## the program, and have names of their own.
+    pub fn use_branches(seed: Int):
+        branches := Branches(new_rng(bits.xor(seed, SEED_CHANGE)), names_from(1))
+        kept := pack("keep", 9)
+        self.declare(0, HELPERS)
+        self.write(["bkeep := bmake(\"keep\", 9)"])
+        for index in 0..branches.rng.range(3, 6):
+            result := branches.rng.pick(ALL_RESULTS)
+            body := Body(reach: Reach([Reader("p", Result.Pack)], "n"))
+            if branches.rng.chance(50):
+                local := branches.name("own")
+                body.add_pack(local, branches.name("tag"))
+            last := branches.write_body(body, result)
+            self.declare(0, ["", "fn bvalue{index}(p: BPack, n: Int) -> {result.name()}:"])
+            self.declare(0, indented(body.lines))
+            for n in [-1, 1, 2, 3]:
+                value := body.run({"p": kept, "n": Value.Number(n)}, last)
+                self.print_branch(branches, index, result, n, result.shown(value))
+        self.write(["print(\"branch kept: {{bshow_k(bkeep)}} {{bshow_l(bkeep.names)}}\")"])
+        self.expect("branch kept: {Result.Pack.shown(kept)} name-keep-9-on-the-heap")
+        self.declare(0, [""])
+
+    ## call a branch function, and show what it returns once or twice.
+    fn print_branch(branches: Branches, index: Int, result: Result, n: Int, shown: String):
+        call := "bvalue{index}(bkeep, {n})"
+        show := "bshow_{result.letter()}"
+        if branches.rng.chance(50):
+            self.write(["print(\"branch {index}: {{{show}({call})}}\")"])
+            self.expect("branch {index}: {shown}")
+            return
+        name := branches.name("got")
+        self.write(["{name} := {call}", "print(\"branch {index}: {{{show}({name})}} {{{show}({name})}}\")"])
+        self.expect("branch {index}: {shown} {shown}")

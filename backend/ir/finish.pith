@@ -1,0 +1,80 @@
+# finish.pith - the last steps on a program's ir, ahead of either backend
+
+from closures import find_closures
+from copies import Scope
+from functions import FunctionText, ProgramText, read_program_text
+from ir import Instruction
+from reach import Reach, find_reach
+
+## what the names in a program stand for.
+fn scope_of(functions: List[FunctionText], declarations: List[String]) -> Scope:
+    scope := Scope()
+    for function in functions:
+        scope.functions[function.name] = function
+    for line in declarations:
+        words := line.split(" ")
+        match words[0]:
+            "global" => scope.globals.add(words[1])
+            "struct" => scope.structs.add(words[1])
+            "struct_alias" if scope.structs.contains(words[2]) => scope.structs.add(words[1])
+            _ => continue
+    return scope
+
+## the declarations that the live functions of a program need.
+fn live_declarations(program: ProgramText, reach: Reach) -> List[String]:
+    mut kept: List[String] := []
+    mut literals: Set[String] := {}
+    for line in program.declarations:
+        if line.starts_with("global "):
+            words := line.split(" ")
+            if reach.uses(words[1]):
+                kept.push(line)
+                if let literal = words[2].strip_prefix("str:"):
+                    literals.add(literal)
+        elif not line.starts_with("func_meta ") or reach.is_live(line.split(" ")[1]):
+            kept.push(line)
+    return kept.filter(fn(line: String) => not line.starts_with("string ") or is_used(line.split(" ")[1], reach, literals))
+
+fn is_used(literal: String, reach: Reach, others: Set[String]) -> Bool:
+    return reach.uses_literal(literal) or others.contains(literal)
+
+## a program without what it can't run and without its marks. its declarations come
+## first. `has_direct_closures` says to take closures apart as well, where the whole of
+## their use is in sight.
+pub fn finished(lines: List[String], has_direct_closures: Bool) -> List[String]:
+    program := read_program_text(lines)
+    reach := find_reach(program)
+    functions := reach.functions(program)
+    mut out := live_declarations(program, reach)
+    closures := find_closures(if has_direct_closures: functions else: [], scope_of(functions, out))
+    for function in functions:
+        out.extend(function.head)
+        if has_direct_closures and closures.can_change(function.name, reach):
+            out.extend(closures.optimized(function).map(fn(line: Instruction) => line.text()))
+        else:
+            out.extend(function.lines)
+        out.push("endfunc")
+    return out
+
+fn finish(texts: List[String], has_direct_closures: Bool) -> String:
+    return finished(texts.join("; ").split("; "), has_direct_closures).join("; ")
+
+test "a finished program has only what it uses, and its declarations first":
+    program := [
+        "string 1 \"used\"; string 2 \"unused\"; string 3 \"start\"; global a 0; global b 0; global c str:3; func_meta main 1 1 \"main\"",
+        "func dead 0 int; strref 1 2; load 2 b; ret 1; endfunc; func_meta dead 1 9 \"dead\"",
+        "func main 0 int; mark own 1; strref 1 1; load 2 a; load 3 c; ret 1; endfunc"
+    ]
+    assert_eq(
+        finish(program, false),
+        "string 1 \"used\"; string 3 \"start\"; global a 0; global c str:3; func_meta main 1 1 \"main\"; "
+        + "func main 0 int; strref 1 1; load 2 a; load 3 c; ret 1; endfunc")
+
+test "a caller is changed and the function that it calls stays":
+    program := [
+        "func inc 1 int; param x word; load 1 x; iconst 2 1; addc 3 1 2; ret 3; endfunc",
+        "func main 0 int; iconst 1 4; call 2 inc int 1 1; ret 2; endfunc"
+    ]
+    assert(finish(program, false).ends_with("iconst 1 4; call 2 inc int 1 1; ret 2; endfunc"))
+    text := finish(program, true)
+    assert(text.ends_with("iconst 1 4; iconst 3 1; addc 2 1 3; ret 2; endfunc") and text.starts_with(program[0]))

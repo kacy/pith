@@ -4,9 +4,8 @@
 import std.bytes as bytes
 from std.collections import any
 from externs import ExternFunction, read_extern
-from ir import Instruction
-from ir_text import IrFunction
-from text import byte_at, decimal, integer_operand, literal_bytes
+from ir import number
+from text import byte_at, integer_operand, literal_bytes
 from traces import SourceFunction, Sources, new_sources
 
 pub struct Literal:
@@ -21,33 +20,6 @@ pub struct Literal:
     ## the first byte, plus 256 times the second
     pub prefix: Int
 
-## the globals and literals that the functions to compile use.
-pub struct Used:
-    ## false for ir without a `main`, where everything stays
-    is_known: Bool
-    globals: Set[String] = {}
-    literals: Set[String] = {}
-
-## what some functions use.
-pub fn used_by(order: List[IrFunction], is_known: Bool) -> Used:
-    used := Used(is_known)
-    for function in order:
-        for instruction in function.body:
-            match instruction:
-                Instruction.Literal(_, id) => used.literals.add(id)
-                Instruction.Store(name, _) | Instruction.Load(_, name) => used.globals.add(name)
-                Instruction.CallFunction(call) => used.globals.add(call.callee)
-                _ => continue
-    return used
-
-impl Used:
-    fn has_global(name: String) -> Bool:
-        return not self.is_known or self.globals.contains(name)
-
-    ## whether something uses a literal.
-    pub fn has_literal(id: String) -> Bool:
-        return not self.is_known or self.literals.contains(id)
-
 ## a function's `func_meta` line.
 struct Described:
     ## the id of its file
@@ -55,7 +27,7 @@ struct Described:
     line: Int
     name: String
 
-## the declarations of a program, but for the globals that nothing uses.
+## the declarations of a program.
 pub struct Declarations:
     pub literals: List[Literal] = []
     ## file paths by id
@@ -99,9 +71,8 @@ fn initial_value(text: String) -> Int?:
         "list" | "map" | "set" | "set_int" => 0
         _ => if text.starts_with("str:"): 0 else: integer_operand(text)
 
-## read the lines outside functions, and add the literals that globals start as to
-## the used ones. fails when a global starts as nothing known.
-pub fn read_declarations(lines: List[String], used: Used) -> Declarations!:
+## read the lines outside functions. fails when a global starts as nothing known.
+pub fn read_declarations(lines: List[String]) -> Declarations!:
     found := Declarations()
     for line in lines:
         words := line.split(" ")
@@ -109,19 +80,17 @@ pub fn read_declarations(lines: List[String], used: Used) -> Declarations!:
             "string" => found.literals.push(read_literal(words[1], line))
             "file" => found.files[words[1]] = quoted_text(line)
             "func_meta" if words.len() > 4 and not found.described.contains_key(words[1]) =>
-                found.described[words[1]] = Described(words[2], decimal(words[3]).unwrap_or(0), quoted_text(line))
+                found.described[words[1]] = Described(words[2], number(words[3]).unwrap_or(0), quoted_text(line))
             "struct" => found.structs.add(words[1])
             "extern" => found.externs["c.{words[1]}"] = read_extern(words)!
             "struct_alias" if found.structs.contains(words[2]) => found.structs.add(words[1])
-            "global" if used.has_global(words[1]) =>
+            "global" =>
                 if let value = initial_value(words[2]):
                     found.globals.get_or_insert(words[1], value)
                 else:
                     fail "bad global initializer {words[2]} for {words[1]}"
                 if words[2].starts_with("str:"):
-                    literal := words[2].substring(4, words[2].len())
-                    found.literal_globals.push((words[1], literal))
-                    used.literals.add(literal)
+                    found.literal_globals.push((words[1], words[2].substring(4, words[2].len())))
             _ => continue
     return found
 
@@ -132,13 +101,13 @@ fn is_thunk(name: String) -> Bool:
     return any(["__fnval_", "__iface_"], fn(kind: String) => name.starts_with(kind) or name.contains("_{kind}"))
 
 impl Declarations:
-    ## what stack traces call each function, and the files they are in.
-    pub fn sources_of(order: List[IrFunction]) -> Sources:
+    ## what stack traces call each of some functions, and the files they are in.
+    pub fn sources_of(functions: List[String]) -> Sources:
         sources := new_sources()
         mut numbers: Map[String, Int] := {}
-        for function in order:
-            source := SourceFunction(name: function.name, file: 0, line: 0)
-            if let about = self.described.get(function.name):
+        for function in functions:
+            source := SourceFunction(name: function, file: 0, line: 0)
+            if let about = self.described.get(function):
                 source.line = about.line
                 if about.name != "":
                     source.name = about.name
@@ -147,7 +116,7 @@ impl Declarations:
                         sources.files.push(path)
                         numbers[about.file] = sources.files.len()
                     source.file = numbers[about.file]
-            if is_thunk(function.name):
+            if is_thunk(function):
                 source.name = ""
             sources.functions.push(source)
         return sources

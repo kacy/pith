@@ -12,6 +12,7 @@ from type_names import separate_entry_types, separate_import_types
 from errors import render_diagnostics, render_diagnostics_for_path, has_errors, unreadable_source_message
 from ir_extern import ir_extern_lines
 from ir_module_emit import ir_prof_str_us, ir_prof_p1_us, ir_prof_p2_us, ir_prof_body_us
+from ir.finish import finished
 import std.time as time
 
 struct CliArgs:
@@ -19,13 +20,19 @@ struct CliArgs:
     emit_tests: Bool
     emit_combined: Bool
     validate_combined: Bool
+    # leave out what the program can't run, ahead of a backend
+    is_finished: Bool
+    # and take closures apart
+    has_direct_closures: Bool
 
 struct ParsedModule:
     root: Int
     import_roots: List[Int]
 
 fn usage():
-    print("usage: ir_driver [--combined] [--tests] [--validate] <file.pith>")
+    print("usage: ir_driver [--combined] [--tests] [--validate] [--live | --optimize] <file.pith>")
+    print("       ir_driver (--live | --optimize) <file.ir>")
+    print("  --live leaves out what the program can't run, and --optimize takes closures apart as well")
 
 fn next_space(text: String, start: Int) -> Int:
     mut i := start
@@ -232,23 +239,27 @@ fn parse_args() -> CliArgs:
     mut emit_tests := false
     mut emit_combined := false
     mut validate_combined := false
-    for arg, i in a:
-        if i == 0:
-            continue
-        if arg == "--tests":
-            emit_tests = true
-        elif arg == "--combined":
-            emit_combined = true
-        elif arg == "--validate":
-            validate_combined = true
-        else:
-            path = arg
+    mut is_finished := false
+    mut has_direct_closures := false
+    for arg in a.slice(1, a.len()):
+        match arg:
+            "--tests" => emit_tests = true
+            "--combined" => emit_combined = true
+            "--validate" => validate_combined = true
+            "--live" => is_finished = true
+            "--optimize" =>
+                is_finished = true
+                has_direct_closures = true
+            _ if arg.starts_with("--") =>
+                path = ""
+                break
+            _ => path = arg
 
     if path == "":
         usage()
         exit(1)
 
-    return CliArgs(path, emit_tests, emit_combined, validate_combined)
+    return CliArgs(path, emit_tests, emit_combined, validate_combined, is_finished, has_direct_closures)
 
 fn parse_and_check(path: String) -> ParsedModule!:
     source := read_file(path) catch:
@@ -429,7 +440,10 @@ fn module_declares_main(root: Int) -> Bool:
             return true
     return false
 
-fn emit_combined_file(path: String, emit_tests: Bool, validate_combined: Bool) -> String!:
+# the ir of a whole program, ready for a backend when `args` says so.
+fn emit_combined_file(args: CliArgs) -> String!:
+    path := args.path
+    emit_tests := args.emit_tests
     show_timings := env("PITH_TIMINGS") == "1"
     t0 := time.mono_millis()
     parsed := parse_and_check(path)!
@@ -476,32 +490,41 @@ fn emit_combined_file(path: String, emit_tests: Bool, validate_combined: Bool) -
     end_combined_strings()
 
     combined_lines := drop_repeated_function_bodies(all_lines)
-    if validate_combined:
+    if args.validate_combined:
         validate_combined_ir_contract(combined_lines)
     t4 := time.mono_millis()
+    lines := if args.is_finished: finished(combined_lines, args.has_direct_closures) else: combined_lines
+    t5 := time.mono_millis()
     if show_timings:
-        print_err("ir_driver timings: parse_check={t1 - t0}ms reach={t2 - t1}ms emit={t3 - t2}ms (str={ir_prof_str_us / 1000}ms p1={ir_prof_p1_us / 1000}ms p2={ir_prof_p2_us / 1000}ms body={ir_prof_body_us / 1000}ms) dedup={t4 - t3}ms modules={all_roots.len()} lines={combined_lines.len()}")
-    print(combined_lines.join("\n"))
+        print_err("ir_driver timings: parse_check={t1 - t0}ms reach={t2 - t1}ms emit={t3 - t2}ms (str={ir_prof_str_us / 1000}ms p1={ir_prof_p1_us / 1000}ms p2={ir_prof_p2_us / 1000}ms body={ir_prof_body_us / 1000}ms) dedup={t4 - t3}ms finish={t5 - t4}ms modules={all_roots.len()} lines={combined_lines.len()}")
+    print(lines.join("\n"))
     return ""
 
 fn main() -> Int:
     parsed := parse_args()
-    path := parsed.path
-    emit_tests := parsed.emit_tests
-    emit_combined := parsed.emit_combined
-    validate_combined := parsed.validate_combined
     count_mode := env("PITH_CHECK_COUNTS")
     set_count_marks(count_mode == "1" or count_mode == "2" or count_mode == "only")
     # a failure that reaches here, such as an error rendering a diagnostic,
     # has printed nothing, so it is reported rather than ending with no ir and
     # a clean exit
-    emitted := emit_single_file_or_combined(path, emit_tests, emit_combined, validate_combined)
+    emitted := emit(parsed)
     if emitted.is_err:
         print("ir_driver: {emitted.err}")
         return 1
     return 0
 
-fn emit_single_file_or_combined(path: String, emit_tests: Bool, emit_combined: Bool, validate_combined: Bool) -> String!:
-    if emit_combined:
-        return emit_combined_file(path, emit_tests, validate_combined)!
-    return emit_single_file(path, emit_tests)!
+fn emit(args: CliArgs) -> String!:
+    if args.path.ends_with(".ir"):
+        return finish_ir_file(args)!
+    if args.emit_combined or args.is_finished:
+        return emit_combined_file(args)!
+    return emit_single_file(args.path, args.emit_tests)!
+
+# finish ir that an earlier run wrote. a build that checks counts needs the marks
+# first and the finished ir after that.
+fn finish_ir_file(args: CliArgs) -> String!:
+    if not args.is_finished:
+        fail "an .ir file needs --live or --optimize"
+    lines := read_file(args.path)!.split_exact("\n")
+    print(finished(lines, args.has_direct_closures).join("\n"))
+    return ""

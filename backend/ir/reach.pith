@@ -1,0 +1,198 @@
+# reach.pith - what a program can run, which leaves out the rest
+
+from std.collections import flat_map
+from functions import FunctionText, ProgramText, functions_in
+
+pub CC_REGISTER_TRACERS := "__cc_register_tracers"
+pub INIT_GLOBALS := "__init_globals"
+
+## a part of a function that registers what traces each type.
+struct Part:
+    lines: List[String]
+    ## the destructor of the type, or none for lines that register nothing
+    destructor: String? = none
+    ## what traces the type. none for one that has a `Drop` of its own to call.
+    tracer: String? = none
+
+## the register and the function of a line that takes a function's address.
+fn address_in(line: String?) -> (String, String)?:
+    words := line.unwrap_or("").split(" ")
+    return if words.len() == 3 and words[0] == "funcref": (words[1], words[2]) else: none
+
+fn passes_on(line: String?, name: String, arguments: List[String]) -> Bool:
+    words := line.unwrap_or("").split(" ")
+    return words.len() > 4 and words[0] == "call" and words[2] == name and words.slice(5, words.len()).join(" ") == arguments.join(" ")
+
+## the part that starts at a line.
+fn part_at(lines: List[String], at: Int) -> Part:
+    if let first = address_in(lines[at]):
+        if passes_on(lines.get(at + 1), "pith_cc_register_user_drop", [first.0]):
+            return Part(lines.slice(at, at + 2), first.1)
+        if let second = address_in(lines.get(at + 1)):
+            if passes_on(lines.get(at + 2), "pith_cc_register_tracer", [first.0, second.0]):
+                return Part(lines.slice(at, at + 3), first.1, second.1)
+    return Part([lines[at]])
+
+fn parts_of(lines: List[String]) -> List[Part]:
+    mut parts: List[Part] := []
+    mut at := 0
+    while at < lines.len():
+        part := part_at(lines, at)
+        parts.push(part)
+        at += part.lines.len()
+    return parts
+
+## what a program can run, and what that uses.
+pub struct Reach:
+    ## the first function of each name
+    texts: Map[String, FunctionText] = {}
+    ## the live functions
+    live: Set[String] = {}
+    ## live functions whose lines have not been looked at
+    work: List[String] = []
+    ## every variable, global and function that live lines name
+    names: Set[String] = {}
+    ## the numbers of the strings that they use
+    literals: Set[String] = {}
+    ## the functions that each live function calls, and those that work with closures
+    calls: Map[String, List[String]] = {}
+    pub closure_users: Set[String] = {}
+
+impl Reach:
+    fn add(name: String):
+        if self.texts.contains_key(name) and not self.live.contains(name):
+            self.live.add(name)
+            self.work.push(name)
+
+    fn mention(name: String):
+        if not self.names.contains(name):
+            self.names.add(name)
+            self.add(name)
+
+    ## note what a line of the function `user` names.
+    fn follow(user: String, line: String):
+        words := line.split(" ")
+        match words[0]:
+            "load" | "funcref" => self.mention(words[2])
+            "store" => self.mention(words[1])
+            "strref" => self.literals.add(words[2])
+            "rcall" => self.mention(words[3])
+            "call" =>
+                self.mention(words[2])
+                if self.texts.contains_key(words[2]):
+                    self.calls.get_or_insert(user, []).push(words[2])
+            "closure_ref" | "closure_stack" =>
+                self.mention(words[2])
+                self.closure_users.add(user)
+            "callc" => self.closure_users.add(user)
+            _ => return
+
+    fn finish():
+        while let name = self.work.pop():
+            for line in self.texts[name].lines:
+                self.follow(name, line)
+
+    ## find the live functions from `main` and what runs ahead of it.
+    fn find_live():
+        mut parts: List[Part] := []
+        for name, text in self.texts:
+            if name.contains(CC_REGISTER_TRACERS):
+                self.live.add(name)
+                own := parts_of(text.lines)
+                parts.extend(own)
+                for part in own:
+                    if part.destructor == none:
+                        self.follow(name, part.lines[0])
+            elif name == "main" or name.starts_with(INIT_GLOBALS):
+                self.add(name)
+        self.finish()
+        mut before := -1
+        while before != self.live.len():
+            before = self.live.len()
+            # a tracer is live once live code uses its destructor
+            for part in parts:
+                if self.live.contains(part.destructor.unwrap_or("")):
+                    self.add(part.tracer.unwrap_or(""))
+            self.finish()
+
+    ## whether a function can run.
+    pub fn is_live(name: String) -> Bool:
+        return self.live.contains(name)
+
+    ## whether live code names a global, or anything else with this name.
+    pub fn uses(name: String) -> Bool:
+        return self.names.contains(name)
+
+    ## whether it uses a string, by its number.
+    pub fn uses_literal(id: String) -> Bool:
+        return self.literals.contains(id)
+
+    ## the functions of the program that a live one calls by name.
+    pub fn calls_of(name: String) -> List[String]:
+        return self.calls.get(name).unwrap_or([])
+
+    ## a registering function's lines without the registrations for destructors that
+    ## no live function uses, which would each keep a tracer alive.
+    fn live_registrations(lines: List[String]) -> List[String]:
+        kept := parts_of(lines).filter(fn(part: Part) => part.destructor == none or self.live.contains(part.destructor.unwrap_or("")))
+        return flat_map(kept, fn(part: Part) => part.lines)
+
+    ## the live functions, in order.
+    pub fn functions(program: ProgramText) -> List[FunctionText]:
+        live := program.functions.filter(fn(text: FunctionText) => self.live.contains(text.name) and self.texts[text.name] == text)
+        for text in live:
+            if text.name.contains(CC_REGISTER_TRACERS):
+                text.lines = self.live_registrations(text.lines)
+        return live
+
+## what a program can run: what `main` reaches. everything is live in one without a
+## `main`.
+pub fn find_reach(program: ProgramText) -> Reach:
+    reach := Reach()
+    for text in program.functions:
+        reach.texts.get_or_insert(text.name, text)
+    if reach.texts.contains_key("main"):
+        reach.find_live()
+    else:
+        for name in reach.texts.keys():
+            reach.add(name)
+        reach.finish()
+    return reach
+
+fn live_in(texts: List[String]) -> List[FunctionText]:
+    program := ProgramText(functions: functions_in(texts))
+    return find_reach(program).functions(program)
+
+fn names_to_run(texts: List[String]) -> String:
+    return live_in(texts).map(fn(text: FunctionText) => text.name).sort().join(" ")
+
+test "a function is live when main or a startup function names it":
+    lines := [
+        "func main 0 int; funcref 1 cb; ret 1; endfunc",
+        "func cb 0 int; call 1 deep int 0; closure_ref 2 lambda; load 3 value; rcall 4 5 pair int 0; ret 1; endfunc",
+        "func deep 0 int; iconst 1 0; ret 1; endfunc",
+        "func lambda 0 int; iconst 1 0; ret 1; endfunc",
+        "func value 0 int; iconst 1 0; ret 1; endfunc",
+        "func pair 0 result_reg; iconst 1 0; ret2 1 1; endfunc",
+        "func __init_globals 0 int; iconst 1 0; ret 1; endfunc",
+        "func dead 0 int; call 1 deader int 0; ret 1; endfunc",
+        "func deader 0 int; iconst 1 0; ret 1; endfunc"
+    ]
+    assert_eq(names_to_run(lines), "__init_globals cb deep lambda main pair value")
+    assert_eq(names_to_run(["func helper 0 int; endfunc"]), "helper")
+
+test "a tracer is live when its destructor is":
+    lines := [
+        "func main 0 int; funcref 1 dtor_used; ret 1; endfunc",
+        "func dtor_used 1 void; param p; ret 0; endfunc",
+        "func trace_used 1 void; param p; ret 0; endfunc",
+        "func dtor_unused 1 void; param p; ret 0; endfunc",
+        "func trace_unused 1 void; param p; ret 0; endfunc",
+        "func m___cc_register_tracers_m0 0 int",
+        "funcref 1 dtor_used; funcref 2 trace_used; call 3 pith_cc_register_tracer void 2 1 2",
+        "funcref 4 dtor_unused; funcref 5 trace_unused; call 6 pith_cc_register_tracer void 2 4 5",
+        "funcref 7 dtor_unused; call 8 pith_cc_register_user_drop void 1 7",
+        "iconst 9 0; ret 9; endfunc"
+    ]
+    assert_eq(names_to_run(lines), "dtor_used m___cc_register_tracers_m0 main trace_used")
+    assert_eq(live_in(lines)[3].lines.len(), 5)

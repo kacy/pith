@@ -1,10 +1,14 @@
 //! Source → text IR → contract validation → object → linked binary.
+//!
+//! `ir_driver` finishes the IR before a backend reads it: it leaves out what the
+//! program can't run, and takes closures apart where it can (`backend/ir/finish.pith`).
 
-use crate::count_check::check_counts_from_env;
+use crate::count_check::{check_counts, CountCheck};
 use crate::driver::{bootstrap_ir_driver_from_seed, find_ir_driver, ir_runtime_abi, IR_ABI_PREFIX};
 use crate::pith_program::LLVM_DRIVER;
 use crate::temp_run::{describe_exit, TempBuildDir};
 use crate::toolchain::{apply_compiler_env, combined_output, safe_arg_path};
+use pith_backend_shared::options::CompileOptions;
 use pith_backend_shared::runtime_table::RUNTIME_ABI;
 use std::env;
 use std::fs;
@@ -46,19 +50,32 @@ pub(crate) fn dump_ir_if_requested(ir_text: &str) {
     }
 }
 
-pub(crate) fn get_ir_from_compiler(path: &str, emit_tests: bool) -> Result<String, String> {
+/// The option that has `ir_driver` finish the IR. Closures stay whole in a build that
+/// watches every access to one.
+fn finishing_option() -> Result<&'static str, String> {
+    let options = CompileOptions::from_env().map_err(|e| format!("Error compiling: {e}"))?;
+    Ok(if options.inline_small_fns && options.fast_paths() { "--optimize" } else { "--live" })
+}
+
+/// Finish the text of a program's IR.
+fn finished(ir_text: &str) -> Result<String, String> {
+    let private = TempBuildDir::create(&env::temp_dir(), false).map_err(|e| e.to_string())?;
+    let file = private.path().join("program.ir");
+    fs::write(&file, ir_text).map_err(|e| format!("Error writing {}: {e}", file.display()))?;
+    get_ir_from_compiler(&file.to_string_lossy(), &[finishing_option()?])
+}
+
+/// The IR that `ir_driver` makes of a file.
+pub(crate) fn get_ir_from_compiler(path: &str, options: &[&str]) -> Result<String, String> {
     let driver = match find_ir_driver(path)? {
         Some(driver) => driver,
         None => bootstrap_ir_driver_from_seed()?,
     };
     let mut command = Command::new(&driver);
     apply_compiler_env(&mut command);
-    command.arg("--combined");
-    if emit_tests {
-        command.arg("--tests");
-    }
     let safe_path = safe_arg_path(path);
     let output = command
+        .args(options)
         .arg(&safe_path)
         .output()
         .map_err(|e| format!("Error getting IR: run ir_driver: {}", e))?;
@@ -120,8 +137,26 @@ pub(crate) fn compile_to_object(path: &str, emit_tests: bool, backend: Backend) 
     // the ir driver says nothing when it cannot read its input, which would
     // be reported as a compiler bug, so a missing file is caught here
     readable_source(path)?;
-    let ir_text = get_ir_from_compiler(path, emit_tests)?;
-    object_from_ir(&ir_text, backend)
+    let mut options = vec!["--combined"];
+    options.extend(emit_tests.then_some("--tests"));
+    // the count checker reads marks, which finished ir does not have
+    if CountCheck::from_env().is_some() {
+        return object_from_unfinished_ir(&get_ir_from_compiler(path, &options)?, backend);
+    }
+    options.push(finishing_option()?);
+    object_from_ir(&get_ir_from_compiler(path, &options)?, backend)
+}
+
+/// Compile IR that may hold marks and functions that the program can't run.
+pub(crate) fn object_from_unfinished_ir(ir_text: &str, backend: Backend) -> Result<Object, String> {
+    if !has_functions(ir_text) {
+        return Err("Error compiling: the IR has no functions".into());
+    }
+    check_ir(ir_text)?;
+    if let Some(check) = CountCheck::from_env() {
+        check_counts(ir_text, check)?;
+    }
+    object_from_checked_ir(&finished(ir_text)?, backend)
 }
 
 /// Ok when `path` is a regular file this process can open for reading.
@@ -137,7 +172,13 @@ pub(crate) fn check_readable_file(path: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Compile finished IR.
 pub(crate) fn object_from_ir(ir_text: &str, backend: Backend) -> Result<Object, String> {
+    check_ir(ir_text)?;
+    object_from_checked_ir(ir_text, backend)
+}
+
+fn check_ir(ir_text: &str) -> Result<(), String> {
     // dump before validating: the dump exists to debug bad IR, so it must
     // fire even when (especially when) the contract check rejects it
     dump_ir_if_requested(ir_text);
@@ -151,9 +192,10 @@ pub(crate) fn object_from_ir(ir_text: &str, backend: Backend) -> Result<Object, 
             ));
         }
     }
-    validate_combined_ir_contract(ir_text)?;
-    check_counts_from_env(ir_text)?;
+    validate_combined_ir_contract(ir_text)
+}
 
+fn object_from_checked_ir(ir_text: &str, backend: Backend) -> Result<Object, String> {
     let (bytes, functions) = match backend {
         Backend::Llvm => llvm_object(ir_text),
         Backend::Cranelift => cranelift_object(ir_text),
@@ -190,9 +232,6 @@ pub(crate) fn write_object_and_link(
 
 /// Compile through the LLVM backend, a Pith program that works in files.
 fn llvm_object(ir_text: &str) -> Result<(Vec<u8>, usize), String> {
-    if !has_functions(ir_text) {
-        return Err("Error compiling: the IR has no functions".into());
-    }
     pith_backend_llvm::check_tools()?;
     let driver = LLVM_DRIVER.find()?;
     let keep = env::var("PITH_LLVM_KEEP").is_ok();

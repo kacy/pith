@@ -24,7 +24,7 @@ mod toolchain;
 #[cfg(test)]
 mod tests;
 
-use pipeline::{compile_to_object, object_from_ir, write_object_and_link, Backend, Object};
+use pipeline::{compile_to_object, object_from_unfinished_ir, write_object_and_link, Backend, Object};
 use pith_backend_shared::count_facts::count_facts;
 use std::path::Path;
 use std::process::Command;
@@ -59,7 +59,7 @@ fn run_cli() -> Result<(), String> {
         ["compile", ..] => Err("Error: compile requires a source file and an output path".into()),
         ["build-ir", ir, output] => {
             let text = fs::read_to_string(ir).map_err(|e| format!("Error reading {ir}: {e}"))?;
-            link(&object_from_ir(&text, Backend::choose(false)?)?, output, false)
+            link(&object_from_unfinished_ir(&text, Backend::choose(false)?)?, output, false)
         }
         ["build-ir", ..] => Err("Error: build-ir requires an IR file and an output path".into()),
         ["runtime-facts", directory] => write_runtime_facts(Path::new(directory)),

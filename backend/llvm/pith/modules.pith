@@ -7,10 +7,9 @@
 import std.bytes as bytes
 from std.collections import any
 from declarations import Literal
-from ir_text import IrFunction
 from lower import lower_function
 from lowering import return_type
-from program import COPIED_LINES, Program, symbol_of
+from program import COPIED_LINES, IrFunction, Program, symbol_of
 from text import sorted_names
 from traces import descriptor
 
@@ -98,7 +97,7 @@ fn read_body(program: Program, numbers: Map[String, Int], number: Int) -> Body!:
 fn plan_modules(program: Program) -> List[Module]:
     mut total := 0
     for function in program.order:
-        total += function.body.len() + FUNCTION_COST
+        total += function.code.len() + FUNCTION_COST
     asked := program.runtime.shards()
     count := if asked == 0: (total + MODULE_LINES - 1) / MODULE_LINES else: asked
     is_split := count > 1
@@ -107,7 +106,7 @@ fn plan_modules(program: Program) -> List[Module]:
     mut run: List[Int] := []
     mut size := 0
     for function, number in program.order:
-        lines := function.body.len()
+        lines := function.code.len()
         if is_split and lines > HUGE_LINES:
             modules.push(Module(members: [number], is_cheap: true))
             continue
@@ -172,7 +171,7 @@ impl ModuleWriter:
             for number in edge:
                 for callee in self.bodies[number].functions:
                     body := self.bodies[callee]
-                    is_short := body.function.body.len() <= COPIED_LINES and not is_main(body)
+                    is_short := body.function.code.len() <= COPIED_LINES and not is_main(body)
                     if is_short and body.home != at and not known.contains(callee):
                         known.add(callee)
                         next.push(callee)

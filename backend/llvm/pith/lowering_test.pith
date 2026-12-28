@@ -7,6 +7,8 @@
 
 import std.fs as fs
 from std.collections import all, any, count_where
+from ir.closures import CAPTURES
+from ir.finish import finished
 from loops import MAX_BATCHED_LINES
 from modules import ModuleWriter, new_module_writer
 from program import read_program
@@ -45,7 +47,8 @@ fn runtime_with(options: Map[String, Int]) -> RuntimeInfo!:
     return parse_runtime_info(lines.join("\n"), fs.read("{directory}/prelude.ll")!)!
 
 fn modules_of(ir: String, options: Map[String, Int]) -> ModuleWriter!:
-    return new_module_writer(read_program(ir.replace(NEXT, "\n"), runtime_with(options)!)!)!
+    text := finished(ir.split(NEXT), true).join("\n")
+    return new_module_writer(read_program(text, runtime_with(options)!)!)!
 
 fn is_refused(ir: String) -> Bool:
     return modules_of(ir, {"shards": 1}).is_err
@@ -481,3 +484,6 @@ test "a call that became its runtime call keeps both lines":
     assert(own.1.starts_with("line: 8, ") and not own.1.contains("inlinedAt"))
     read := place_of(text, f, "@pith.list_get_strict")!
     assert(read.1.starts_with("line: 4, ") and read.1.ends_with("inlinedAt: {own.0})"))
+
+test "the closure passes know how much a closure holds":
+    assert_eq(runtime_with({})!.number("CLOSURE_ENV_SLOTS"), CAPTURES)

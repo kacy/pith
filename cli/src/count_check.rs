@@ -8,13 +8,31 @@ use pith_backend_shared::count_facts::count_facts;
 use std::{env, fs};
 use std::process::Command;
 
-pub(crate) fn check_counts_from_env(ir_text: &str) -> Result<(), String> {
-    let mode = env::var("PITH_CHECK_COUNTS").unwrap_or_default();
-    if !matches!(mode.as_str(), "1" | "2" | "only") {
-        return Ok(());
+/// What `PITH_CHECK_COUNTS` asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CountCheck {
+    Report,
+    /// say more about each function
+    Details,
+    /// report, and compile nothing
+    Only,
+}
+
+impl CountCheck {
+    pub(crate) fn from_env() -> Option<Self> {
+        match env::var("PITH_CHECK_COUNTS").ok()?.as_str() {
+            "1" => Some(Self::Report),
+            "2" => Some(Self::Details),
+            "only" => Some(Self::Only),
+            _ => None,
+        }
     }
-    eprint!("{}", report(ir_text, mode == "2").map_err(|e| format!("Error checking counts: {e}"))?);
-    if mode == "only" {
+}
+
+pub(crate) fn check_counts(ir_text: &str, check: CountCheck) -> Result<(), String> {
+    let details = check == CountCheck::Details;
+    eprint!("{}", report(ir_text, details).map_err(|e| format!("Error checking counts: {e}"))?);
+    if check == CountCheck::Only {
         return Err("Error compiling: Module error: stopped after the count check (PITH_CHECK_COUNTS=only)".into());
     }
     Ok(())

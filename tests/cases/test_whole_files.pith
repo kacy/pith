@@ -1,0 +1,151 @@
+# the builtins that read and write whole files, and what std.fs builds on them
+
+import std.bytes as bytes
+import std.fs as fs
+import std.runtime.fd as fd
+import std.runtime.files as files
+
+extern "c":
+    fn symlink(target: String, path: String) -> Int32
+    fn truncate(path: String, size: Int) -> Int32
+    fn mkfifo(path: String, permissions: UInt32) -> Int32
+
+EEXIST := 17
+
+# the reason of a failure, without the path and the number that depend on the system
+fn reason(message: String) -> String:
+    return message.split(": ")[2].split(" (os error ")[0]
+
+fn why[T](result: T!) -> String:
+    return if result.is_ok: "worked" else: reason(result.err)
+
+# a file or a directory that must be new isn't made through a link, or over a file
+fn new_things(dir: String) -> Bool!:
+    kept := dir + "/kept"
+    link := dir + "/link"
+    fs.write(kept, "keep")!
+    unsafe symlink(kept, link)
+    evil := bytes.from_string_utf8("evil")
+    assert_eq(files.create_new(link, evil, 384), EEXIST)
+    assert_eq(files.create_new(kept, evil, 384), EEXIST)
+    assert_eq(fd.create_directory(link, 448), EEXIST)
+    assert_eq(fs.read(kept)!, "keep")
+    # it can be read by its owner alone, so the owner can take that away again
+    fresh := dir + "/fresh"
+    assert_eq(files.create_new(fresh, evil, 384), 0)
+    assert_eq(fs.read(fresh)!, "evil")
+    assert_eq(files.create_new(dir + "/no/such", evil, 384), 2)
+    return true
+
+fn directories(dir: String) -> Bool!:
+    deep := dir + "/a/b/c"
+    assert(mkdir(deep) and dir_exists(deep) and mkdir(deep) and mkdir(deep + "//"))
+    assert(mkdir(""))
+    fs.write(dir + "/a/file", "text")!
+    assert(not mkdir(dir + "/a/file") and not mkdir(dir + "/a/file/under"))
+    assert(not dir_exists(dir + "/a/file") and file_exists(dir + "/a/file"))
+    assert(not fs.remove_empty_dir(dir + "/a/b") and fs.remove_empty_dir(deep))
+    assert(not file_exists(deep) and not remove_file(deep) and not remove_file(dir + "/a"))
+    unsafe symlink(dir + "/a", dir + "/way")
+    assert(dir_exists(dir + "/way"))
+    assert_eq(fs.real_path(dir + "/way/./b/..")!, fs.real_path(dir + "/a")!)
+    print("no such path: {why(fs.real_path(deep))}")
+    unsafe symlink(dir + "/gone", dir + "/broken")
+    assert(not file_exists(dir + "/broken"))
+    assert(rename_file(dir + "/a/file", dir + "/a/moved") and not rename_file(dir + "/a/file", dir + "/x"))
+    return true
+
+fn ranges(dir: String) -> Bool!:
+    path := dir + "/digits"
+    fs.write(path, "0123456789")!
+    mut parts: List[String] := []
+    for at in [(0, 4), (4, 100), (9, 1), (10, 5), (99, 5), (3, 0)]:
+        parts.push(read_file_bytes_range(path, at.0, at.1)!.to_string_utf8()!)
+    print(parts.join("|"))
+    pipe := dir + "/pipe"
+    unsafe mkfifo(pipe, 384)
+    # a pipe with nobody at the other end isn't waited for
+    print("{why(read_file_bytes_range(path, -1, 5))}, {why(read_file_bytes_range(path, 5, -1))}, {why(read_file_bytes_range(pipe, 0, 5))}, {why(read_file_bytes_range(dir, 0, 5))}")
+    return true
+
+fn contents(dir: String) -> Bool!:
+    path := dir + "/data"
+    # sizes around the ones that a read asks for at once
+    for size in [0, 1, 31, 32, 33, 65535, 65536, 65537, 300001]:
+        text := "x".repeat(size)
+        write_file(path, text)!
+        assert_eq(read_file(path)!.len(), size)
+        assert(read_file_bytes(path)! == bytes.from_string_utf8(text))
+        assert_eq(fs.size(path)!, size)
+    # a write replaces what was there, and an append adds to it
+    write_file(path, "short")!
+    append_file(path, " and é")!
+    append_file_bytes(path, bytes.from_string_utf8("!"))!
+    print(read_file(path)!)
+    assert(fs.modified_nanos(path)! > 1700000000000000000)
+    # part of a letter isn't text, wherever it is in one
+    letter := "é"
+    for before in [0, 5, 31, 32, 70]:
+        broken := "x".repeat(before) + letter[0] + "y".repeat(40)
+        assert(write_file(path, broken).is_err)
+    print(why(write_file(path, letter[1])))
+    write_file_bytes(path, bytes.from_string_utf8(letter).slice(0, 1))!
+    print(why(read_file(path)))
+    assert_eq(read_file_bytes(path)!.len(), 1)
+    print("{why(read_file(dir))}, {why(write_file(dir, "x"))}, {why(append_file(dir + "/no/such", "x"))}, {why(read_file(""))}")
+    return true
+
+# a file that says it has more than any memory holds is an error, and not a crash
+fn too_large(dir: String) -> Bool!:
+    path := dir + "/huge"
+    write_file(path, "")!
+    # some file systems don't allow a file of 7 EiB, and then it stays empty
+    if unsafe truncate(path, 8070450532247928832) == 0:
+        assert_eq(why(read_file(path)), "out of memory")
+        assert_eq(why(read_file_bytes(path)), "out of memory")
+        assert_eq(read_file_bytes_range(path, 8070450532247928830, 100)!.len(), 2)
+    return true
+
+# the system makes up what is in some files, and says that they have no size
+fn made_up_files() -> Bool!:
+    path := "/proc/self/status"
+    if file_exists(path):
+        assert(read_file(path)!.contains("Pid:") and read_file_bytes_range(path, 0, 5)!.len() == 5)
+        assert_eq(why(write_file("/dev/full", "x")), "No space left on device")
+    return true
+
+fn check() -> Bool!:
+    dir := fs.make_temp_dir("pith-whole-files")!
+    defer fs.remove_tree(dir)
+    new_things(dir)!
+    directories(dir)!
+    ranges(dir)!
+    contents(dir)!
+    too_large(dir)!
+    made_up_files()!
+    return true
+
+# tasks that share a file each see all of what one of them wrote, or nothing
+fn many_at_once() -> Int!:
+    dir := fs.make_temp_dir("pith-whole-files-many")!
+    defer fs.remove_tree(dir)
+    mut tasks: List[Task[Int!]] := []
+    for i in 0..200:
+        tasks.push(spawn round_trip("{dir}/{i}", i * 997))
+    mut sum := 0
+    for task in tasks:
+        sum += (await task)!
+    return sum
+
+fn round_trip(path: String, size: Int) -> Int!:
+    write_file(path, "z".repeat(size))!
+    append_file(path, "end")!
+    text := read_file(path)!
+    assert(text.ends_with("end") and remove_file(path) and not file_exists(path))
+    return text.len()
+
+fn main():
+    first := check()
+    print(if first.is_ok: "true" else: first.err)
+    print("{(await spawn check()) catch false}")
+    print("{many_at_once() catch -1}")

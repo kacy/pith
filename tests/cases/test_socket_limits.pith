@@ -1,0 +1,150 @@
+# how long socket calls wait, and what ends them early: read and write deadlines, a
+# shutdown, and a close from another task. the read timeout, which starts over with each
+# read, is in test_socket_read_timeout.
+
+import std.bytes as bytes
+import std.net.tcp as tcp
+import std.time as time
+
+PORT := 20953
+
+# how long the deadlines here are, and how much longer a slow machine may take
+DEADLINE_MS := 200
+SLACK_MS := 5000
+
+# the two ends of a new connection
+struct Pair:
+    ours: Int
+    theirs: Int
+
+impl Pair:
+    fn close():
+        tcp.close(self.ours)
+        tcp.close(self.theirs)
+
+fn connect_pair() -> Pair!:
+    listener := tcp.listen("127.0.0.1", PORT)!
+    ours := tcp.connect("127.0.0.1", PORT)!
+    theirs := tcp.accept(listener)!
+    tcp.close(listener)
+    return Pair(ours, theirs)
+
+# say how a call failed, and whether that took as long as a deadline
+fn report(name: String, failure: String, start: Int):
+    spent := time.mono_millis() - start
+    in_time := spent >= DEADLINE_MS - 20 and spent < DEADLINE_MS + SLACK_MS
+    print("{name}: {failure}, in time: {in_time}")
+
+# send a byte every 20 ms until the other end is gone
+fn drip(fd: Int):
+    while tcp.write(fd, ".").is_ok:
+        sleep(20)
+
+# each read here gets a byte long before its timeout, and only the deadline ends the series
+fn a_deadline_ends_a_series_of_reads() -> Bool!:
+    pair := connect_pair()!
+    tcp.set_timeout(pair.ours, DEADLINE_MS * 10)
+    tcp.set_read_deadline(pair.ours, DEADLINE_MS)
+    start := time.mono_millis()
+    peer := spawn drip(pair.theirs)
+    mut got := 0
+    mut failure := ""
+    while failure.is_empty():
+        read := tcp.read(pair.ours, 1)
+        if read.is_err:
+            failure = read.err
+        got += 1
+    report("drip", failure, start)
+    print("several reads: {got > 2}")
+    pair.close()
+    await peer
+    return true
+
+# what is there already can be read after the deadline
+fn a_late_read_gets_what_is_there() -> Bool!:
+    pair := connect_pair()!
+    tcp.set_read_deadline(pair.ours, 10)
+    tcp.write_all(pair.theirs, "early")!
+    sleep(50)
+    print("late: {tcp.read(pair.ours, 16)!}")
+    print("then: {tcp.read(pair.ours, 16).err}")
+    tcp.set_read_deadline(pair.ours, 0)
+    tcp.write_all(pair.theirs, "again")!
+    print("without a deadline: {tcp.read(pair.ours, 16)!}")
+    pair.close()
+    return true
+
+# nobody reads, so the writes fill the buffers and then wait
+fn a_write_deadline_ends_a_write() -> Bool!:
+    pair := connect_pair()!
+    tcp.set_write_deadline(pair.ours, DEADLINE_MS)
+    start := time.mono_millis()
+    data := bytes.from_string_utf8("x".repeat(1000000))
+    mut failure := ""
+    while failure.is_empty():
+        wrote := tcp.write_all_bytes(pair.ours, data)
+        if wrote.is_err:
+            failure = wrote.err
+    report("write", failure, start)
+    pair.close()
+    return true
+
+fn read_failure(fd: Int) -> String:
+    return tcp.read(fd, 16).err
+
+fn accept_failure(listener: Int) -> String:
+    return tcp.accept(listener).err
+
+fn a_close_ends_a_read() -> Bool!:
+    pair := connect_pair()!
+    reader := spawn read_failure(pair.ours)
+    sleep(30)
+    tcp.close(pair.ours)
+    print("closed under a read: {await reader}")
+    print("the other end: [{tcp.read(pair.theirs, 16)!}]")
+    pair.close()
+    return true
+
+fn a_shutdown_ends_what_waits() -> Bool!:
+    listener := tcp.listen("127.0.0.1", PORT)!
+    accepts := [spawn accept_failure(listener), spawn accept_failure(listener)]
+    sleep(30)
+    print("shutdown: {tcp_shutdown(listener)}")
+    for one in accepts:
+        print("under an accept: {await one}")
+    tcp.close(listener)
+    print("shutdown after close: {tcp_shutdown(listener)}")
+    pair := connect_pair()!
+    reader := spawn tcp.read(pair.ours, 16)
+    sleep(30)
+    tcp_shutdown(pair.ours)
+    print("under a read: [{(await reader)!}]")
+    print("write after it: {tcp.write(pair.ours, "x").is_err}")
+    pair.close()
+    return true
+
+fn waiting_for_readiness() -> Bool!:
+    pair := connect_pair()!
+    print("nothing to read: {tcp_wait_readable(pair.ours, 0)} {tcp_wait_readable(pair.ours, 20)}")
+    print("room to write: {tcp_wait_writable(pair.ours, 0)} {tcp_wait_writable(pair.ours, -1)}")
+    tcp.write_all(pair.theirs, "x")!
+    print("something to read: {tcp_wait_readable(pair.ours, -1)}")
+    tcp.close(pair.ours)
+    print("closed: {tcp_wait_readable(pair.ours, -1)}")
+    pair.close()
+    return true
+
+fn run_all() -> Bool!:
+    a_deadline_ends_a_series_of_reads()!
+    a_late_read_gets_what_is_there()!
+    a_write_deadline_ends_a_write()!
+    a_close_ends_a_read()!
+    a_shutdown_ends_what_waits()!
+    waiting_for_readiness()!
+    return true
+
+fn main() -> Int!:
+    # in a task and then in the main thread, which waits in another way
+    (await spawn run_all())!
+    run_all()!
+    return 0

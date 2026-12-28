@@ -1,0 +1,55 @@
+# the hosts, ports and paths that socket calls take, and what they say about others.
+
+import std.bytes as bytes
+import std.fs as fs
+import std.net.tcp as tcp
+
+PORT := 20955
+
+fn text_with_nul() -> String!:
+    text := bytes.buffer()
+    text.write_byte(0)
+    return bytes.to_string_utf8(text.take_bytes())!
+
+fn show(name: String, result: Int!):
+    print("{name}: {if result.is_ok: "ok" else: result.err}")
+
+# connect to a listener, and print the address of each end as the other one sees it
+fn dial(listen_host: String, host: String) -> Bool!:
+    listener := tcp.listen(listen_host, PORT)!
+    ours := tcp.connect(host, PORT)!
+    theirs := tcp.accept(listener)!
+    from_host := tcp.peer_address(theirs).split_once(":{PORT}")
+    print("[{listen_host}] [{host}]: {tcp.peer_address(ours)}, a client has a port of its own: {from_host == none}")
+    print("a listener has no peer: [{tcp.peer_address(listener)}]")
+    tcp.close(ours)
+    print("a closed socket has none either: [{tcp.peer_address(ours)}]")
+    tcp.close(theirs)
+    tcp.close(listener)
+    return true
+
+fn main() -> Int!:
+    dial("127.0.0.1", "127.0.0.1")!
+    # any address of this machine, and this machine
+    dial("", "")!
+    print("looked up: {dns_resolve("127.0.0.1")!}, {dns_resolve("[::1]")!}")
+    show("no such port", tcp.connect("127.0.0.1", 65536))
+    show("a negative port", tcp.listen("127.0.0.1", -1))
+    zero := text_with_nul()!
+    show("a zero in a host", tcp.connect("127.0.0.1{zero}.example", PORT))
+    show("a zero in a path", unix_connect("/tmp/{zero}"))
+    show("no path", unix_listen(""))
+    show("a long path", unix_connect("/tmp/" + "x".repeat(200)))
+    dir := fs.make_temp_dir("pith-sockets")!
+    path := "{dir}/s"
+    listener := unix_listen(path)!
+    print("the same path again fails: {unix_listen(path).is_err}")
+    ours := unix_connect(path)!
+    theirs := unix_accept(listener)!
+    tcp.write_all(ours, "over a path")!
+    print(tcp.read(theirs, 64)!)
+    print("a unix socket has no address: [{tcp.peer_address(ours)}]")
+    for fd in [ours, theirs, listener]:
+        tcp.close(fd)
+    fs.remove_all(dir)
+    return 0

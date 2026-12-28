@@ -354,14 +354,14 @@ impl Inner {
 }
 /// the registration half of `sleep_task`, split out so it can be exercised
 /// without a live coroutine to suspend. pushes a timer deadline and its waiter
-/// under the lock.
+/// under the lock, and returns their registration id.
 pub(super) fn register_timer(
     poller: &Poller,
     at: Instant,
     task: usize,
     outcome_seq: u64,
     outcome: &'static AtomicU64,
-) {
+) -> u64 {
     let mut inner = lock_inner(poller);
     let seq = inner.take_seq();
     inner.timers.insert(
@@ -379,6 +379,7 @@ pub(super) fn register_timer(
         target: DeadlineTarget::Timer,
     });
     inner.publish(&poller.busy, &poller.nearest_deadline_ns);
+    seq
 }
 
 /// the reactor wait duration for one blocking poll: `cap`, or less if a

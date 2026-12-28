@@ -403,6 +403,33 @@ pub(crate) fn sleep_task(ms: i64, task: usize) {
         green::park_current(task);
     }
 }
+
+/// park the current green task until something wakes it, or until `at`. a task
+/// that is woken before its time takes the timer back. called only from inside
+/// green task `task`. it may also return early, so the caller checks what it
+/// waits for.
+pub(crate) fn park_until(at: Instant, task: usize) {
+    let (Some(index), Some(outcome)) = (green::current_worker(), green::io_outcome_slot(task)) else {
+        return;
+    };
+    ensure_all_reactors();
+    let poller = poller(index);
+    let outcome_seq = arm_outcome(outcome);
+    let timer = register_timer(poller, at, task, outcome_seq, outcome);
+    green::park_current(task);
+    let was_pending = outcome.compare_exchange(
+        pack_outcome(outcome_seq, PENDING),
+        pack_outcome(outcome_seq, READY),
+        AtomicOrdering::AcqRel,
+        AtomicOrdering::Acquire,
+    );
+    if was_pending.is_ok() {
+        let mut inner = lock_inner(poller);
+        inner.timers.remove(&timer);
+        inner.publish(&poller.busy, &poller.nearest_deadline_ns);
+    }
+}
+
 /// poll worker `index`'s sockets without blocking. a busy worker calls this
 /// between tasks so the tasks whose sockets became ready get queued even while
 /// it always has other work. returns whether any task was woken. free when the
@@ -641,6 +668,7 @@ fn harvest_for_test(poller: &Poller, worker_index: usize, inner: &mut Inner) -> 
 // Keep the non-Linux netpoll fallback compiling and tested on Linux CI so
 // cross-module re-export regressions cannot slip past PR checks.
 #[cfg(test)]
+#[allow(dead_code)]
 mod fallback;
 
 #[cfg(test)]

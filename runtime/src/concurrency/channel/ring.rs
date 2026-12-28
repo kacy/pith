@@ -105,6 +105,23 @@ impl Ring {
         enq.saturating_sub(deq)
     }
 
+    /// whether `try_dequeue` would find a value.
+    pub(super) fn has_value(&self) -> bool {
+        let pos = self.dequeue_pos.0.load(Ordering::Acquire);
+        let sequence = self.buffer[pos & self.mask].sequence.load(Ordering::Acquire);
+        // a later sequence is another dequeuer's work, which this look came
+        // too late for
+        sequence > pos
+    }
+
+    /// whether `try_enqueue` would find a free slot, on a ring that is open.
+    pub(super) fn has_room(&self, capacity: usize) -> bool {
+        let pos = self.enqueue_pos.0.load(Ordering::Acquire) & !CLOSED_BIT;
+        let is_within = self.exact
+            || pos.saturating_sub(self.dequeue_pos.0.load(Ordering::Acquire)) < capacity;
+        is_within && self.buffer[pos & self.mask].sequence.load(Ordering::Acquire) >= pos
+    }
+
     /// non-destructively visit every committed payload currently queued in the
     /// ring. called only by the cycle collector while the world is stopped, so
     /// no mutator is concurrently enqueuing or dequeuing.

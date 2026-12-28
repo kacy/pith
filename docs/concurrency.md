@@ -128,10 +128,15 @@ nobody was listening
 the value, their types can differ.
 
 `timeout` is in milliseconds. Add a `default` arm if you don't want to wait at all.
-It runs when nothing else is ready.
+It runs when nothing else is ready. Name a value `_` if you only care that it arrived:
+`_ := stop.recv() => return`.
+
+If several arms are ready, they take turns. The channels, and the values you send, are
+worked out once, before the wait starts.
 
 A closed channel is always ready to receive. Its arm gets the values sent before the
 close, and `none` after that. This is how a `select` notices `ctx.done()`.
+An arm that sends to a closed channel never runs.
 
 ## Cancel work, or give it a deadline
 

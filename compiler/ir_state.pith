@@ -26,7 +26,8 @@ from ir_common import ir_global_storage_symbol, ir_import_target_name, ir_push_s
 pub struct IrEmitHooks:
     pub emit_expr: fn(Int) -> Int
     pub emit_value: fn(Int) -> Int
-    pub emit_block: fn(Int) -> Int
+    # a block, and the pattern that has just bound names for it or -1
+    pub emit_block: fn(Int, Int) -> Int
     pub emit_ret: fn(Int)
 
 ## callbacks handed to decode lowering for expressions, target-typed values,
@@ -413,6 +414,8 @@ pub mut ir_last_lambda_symbol := ""
 pub mut ir_rc_locals: List[String] := []
 ## RC kinds parallel to ir_rc_locals.
 pub mut ir_rc_local_kinds: List[String] := []
+## for each name bound so far, whether the release of its value can run a `drop`.
+pub mut ir_locals_may_drop: Map[String, Bool] := {}
 ## names the RC prologue could not track under a single kind.
 pub mut ir_untracked_rc_binds: List[String] := []
 ## pat_variant bindings proven borrowed from an unmodified boxed-enum parameter.
@@ -489,7 +492,8 @@ pub mut ir_defer_nodes: List[Int] := []
 pub mut ir_defer_is_err: List[Int] := []
 ## loop-variable slot snapshot in force where each defer was registered.
 pub mut ir_defer_loop_slots: List[Map[String, String]] := []
-## hidden mutex slot name for locked-stmt unlock defers, or "" for AST defers.
+## the slot an entry without a statement works on: the hidden mutex a `locked` block
+## unlocks, or the name a block releases. "" for AST defers.
 pub mut ir_defer_unlock_slots: List[String] := []
 ## block-scope start offsets into ir_defer_nodes.
 pub mut ir_defer_scope_starts: List[Int] := []
@@ -579,6 +583,7 @@ pub struct IrFuncFrame:
     pub borrowed_pat_binds: List[String]
     pub return_move_candidates: Set[String]
     pub return_moved_names: Set[String]
+    pub locals_may_drop: Map[String, Bool]
     pub shared_err_label: String
     pub shared_oob_label: String
     pub kinded_rc_binds: List[String]
@@ -655,6 +660,7 @@ fn ir_reset_func_body_globals():
     ir_local_lambda_targets = {}
     ir_rc_locals = []
     ir_rc_local_kinds = []
+    ir_locals_may_drop = {}
     ir_untracked_rc_binds = []
     ir_borrowed_pat_binds = []
     ir_return_move_candidates = {}
@@ -740,6 +746,7 @@ pub fn ir_enter_nested_func() -> IrFuncFrame:
         ir_borrowed_pat_binds,
         ir_return_move_candidates,
         ir_return_moved_names,
+        ir_locals_may_drop,
         ir_shared_err_label,
         ir_shared_oob_label,
         ir_kinded_rc_binds,
@@ -831,6 +838,7 @@ pub fn ir_leave_nested_func(saved: IrFuncFrame):
     ir_borrowed_pat_binds = saved.borrowed_pat_binds
     ir_return_move_candidates = saved.return_move_candidates
     ir_return_moved_names = saved.return_moved_names
+    ir_locals_may_drop = saved.locals_may_drop
     ir_shared_err_label = saved.shared_err_label
     ir_shared_oob_label = saved.shared_oob_label
     ir_kinded_rc_binds = saved.kinded_rc_binds
@@ -1173,6 +1181,21 @@ pub fn ir_defer_register_unlock_borrowed(slot: String):
     ir_defer_is_err.push(0)
     ir_defer_loop_slots.push({})
     ir_defer_unlock_slots.push(slot)
+
+## the entry of a name whose value is released when the block that binds it ends.
+pub IR_DEFER_RELEASE := -3
+
+## release the value of `name` when the innermost block ends. a function's exit
+## leaves that to its cleanup, which knows what the return hands over.
+pub fn ir_defer_register_release(name: String):
+    ir_defer_nodes.push(IR_DEFER_RELEASE)
+    ir_defer_is_err.push(0)
+    ir_defer_loop_slots.push({})
+    ir_defer_unlock_slots.push(name)
+
+## whether a `locked` block around this point holds its mutex.
+pub fn ir_defer_holds_lock() -> Bool:
+    return ir_defer_nodes.contains(-1) or ir_defer_nodes.contains(-2)
 
 ## record loop-entry defer and in-flight depths so break/continue clean up loop-local scopes.
 pub fn ir_defer_loop_enter():

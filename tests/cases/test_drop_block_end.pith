@@ -1,0 +1,180 @@
+# a name lets go of its value at the end of the block that made it, on every way out
+# of the block
+
+struct Door:
+    name: String
+
+impl Drop for Door:
+    fn drop():
+        print("  shut {self.name}")
+
+enum Found:
+    One(Door)
+    Pair(Door, String)
+    Nothing
+
+fn open(name: String) -> Door:
+    print("  open {name}")
+    return Door(name + "")
+
+fn maybe_open(name: String) -> Door?:
+    if name == "":
+        return none
+    return open(name)
+
+fn try_open(name: String) -> Door!:
+    if name == "":
+        fail "no name"
+    return open(name)
+
+fn branches(n: Int):
+    if n == 0:
+        door := open("if")
+        print("  in {door.name}")
+    elif n == 1:
+        door := open("elif")
+        print("  in {door.name}")
+    else:
+        door := open("else")
+        print("  in {door.name}")
+    print("  after")
+
+fn loops():
+    for i in 0..4:
+        door := open("for {i}")
+        if i == 1:
+            continue
+        inner := open("inner {i}")
+        if i == 2:
+            break
+        print("  end of pass {i} {inner.name} {door.name}")
+    mut left := 2
+    while left > 0:
+        door := open("while {left}")
+        left -= 1
+        print("  {door.name}")
+
+# the returned value goes to the caller, and the others at the exit
+fn returned(early: Bool) -> Door:
+    if early:
+        other := open("other")
+        door := open("returned")
+        print("  {other.name}")
+        return door
+    return open("late")
+
+fn failing(name: String) -> Int!:
+    if name != "never":
+        first := open("first")
+        second := try_open(name)!
+        print("  {first.name} {second.name}")
+    return 1
+
+fn deferred():
+    if true:
+        door := open("deferred")
+        defer print("  defer sees {door.name}")
+        print("  body")
+    print("  after")
+
+fn patterns():
+    if let door = maybe_open("if let"):
+        print("  {door.name}")
+    print("  after")
+    mut names := ["b", "a"]
+    while let name = names.pop():
+        if let door = maybe_open(name):
+            if name == "b":
+                continue
+            print("  {door.name}")
+    for found in [Found.One(open("one")), Found.Pair(open("pair"), "note"), Found.Nothing]:
+        match found:
+            Found.One(door) =>
+                print("  {door.name}")
+            Found.Pair(door, note) =>
+                print("  {door.name} {note}")
+            Found.Nothing => print("  nothing")
+    print("  after")
+
+# a value that something outside the block holds stays open
+fn kept() -> List[Door]:
+    mut doors: List[Door] := []
+    mut last: Door? := none
+    if doors.len() == 0:
+        a := open("kept a")
+        b := open("kept b")
+        doors.push(a)
+        last = b
+        print("  end of block")
+    if let door = last:
+        print("  last is {door.name}")
+    print("  end")
+    return doors
+
+fn closures():
+    mut say := fn() => "nothing"
+    if true:
+        door := open("captured")
+        say = fn() => door.name
+        print("  end of block")
+    print("  {say()}")
+    say = fn() => "nothing"
+    print("  {say()}")
+
+# one name for two types
+fn shared_name(n: Int):
+    if n > 0:
+        x := open("x")
+        print("  {x.name}")
+    else:
+        x := n + 1
+        print("  {x}")
+    if n > 1:
+        x := [open("in a list")]
+        print("  {x.len()}")
+    print("  after")
+
+fn later():
+    if true:
+        mut door: Door? := none
+        door = maybe_open("later")
+        pair := (open("left"), open("right"))
+        print("  {pair.0.name} {door != none}")
+    print("  after")
+
+# a value bound under a lock waits until the function returns, after the lock is free
+fn under_lock(mu: Mutex):
+    locked mu:
+        door := open("locked")
+        if door.name != "":
+            inner := open("locked inner")
+            print("  {inner.name}")
+    print("  unlocked")
+
+fn main():
+    for n in 0..3:
+        branches(n)
+    print("loops")
+    loops()
+    print("returned")
+    print("  {returned(true).name}")
+    print("  {returned(false).name}")
+    print("failing")
+    print("  {failing("fine") catch 0}")
+    print("  {failing("") catch 0}")
+    print("deferred")
+    deferred()
+    print("patterns")
+    patterns()
+    print("kept")
+    print("  {kept().len()}")
+    print("closures")
+    closures()
+    print("shared name")
+    for n in 0..3:
+        shared_name(n)
+    print("later")
+    later()
+    print("under lock")
+    under_lock(Mutex())
+    print("done")

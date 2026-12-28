@@ -184,6 +184,25 @@ You can't assign to an outside variable from inside a closure (E269), because on
 would change. Return the new value, or keep it in a list, a map or a struct field, as `seen`
 does.
 
+Write `_` for a parameter you don't use, as in `fn(_: Int, name: String) => name`.
+
+A method without a call is a closure too. It holds the value in front of the dot:
+
+```pith
+fn main():
+    known := {"ada", "bo"}
+    print(["bo", "cyd", "ada"].filter(known.contains).join(", "))
+```
+
+```
+bo, ada
+```
+
+A method of your own has its parameter types written down, so `check := seen.has` works
+anywhere. A built-in one like `contains` takes them from the function it's passed to, or
+from a type you write: `check: fn(String) -> Bool := known.contains`. For a method with type
+parameters, write the closure yourself.
+
 ## Build structs
 
 Name the fields when two have the same type, or when one is a `Bool`. Give a field a default

@@ -8,16 +8,23 @@ from checker_diagnostics import report_error, report_error_with_fix
 from checker_modules import split_variant_pattern_name
 from types import TypeInfo, get_type_info, TID_BOOL
 
+# the name of an optional's empty constructor, and the one that stands for every
+# constructor. no variant can have either name.
+NO_VALUE := "none"
+ANY_CONSTRUCTOR := "_"
+
 # ---------------------------------------------------------------
 # exhaustiveness checking
 # ---------------------------------------------------------------
 
 ## summarize a match arm's outer pattern into an exhaustiveness coverage key.
-pub fn collect_arm_pattern_bindings(pat: Node) -> String:
+## a binding on an optional subject unwraps, and so does a struct pattern, so each
+## matches every present value but not none.
+pub fn collect_arm_pattern_bindings(pat: Node, subject_is_optional: Bool) -> String:
     if pat.kind == "pat_wildcard":
         return "_"
     if pat.kind == "pat_binding":
-        return "_"
+        return if subject_is_optional: "Some" else: "_"
     if pat.kind == "pat_bool":
         return pat.value
     if pat.kind == "pat_variant":
@@ -30,13 +37,13 @@ pub fn collect_arm_pattern_bindings(pat: Node) -> String:
         return pat.value
     if pat.kind == "pat_string":
         return pat.value
-    if pat.kind == "pat_tuple":
-        # a tuple of bindings and wildcards matches anything
+    if pat.kind == "pat_tuple" or pat.kind == "pat_struct":
+        # bindings and wildcards alone match anything
         for sub_idx in pat.children:
             sub := get_node(sub_idx)
             if sub.kind != "pat_binding" and sub.kind != "pat_wildcard":
                 return ""
-        return "_"
+        return if subject_is_optional: "Some" else: "_"
     if pat.kind == "pat_none":
         return "None"
     return ""
@@ -60,11 +67,11 @@ pub fn check_match_exhaustiveness(subject_type: Int, arm_values: List[String], a
         if check_enum_exhaustiveness(subj_info, arm_values):
             check_nested_exhaustiveness(subject_type, arm_patterns)
         return
-    if subj_info.kind == "tuple":
+    if subj_info.kind == "tuple" or subj_info.kind == "struct":
         check_nested_exhaustiveness(subject_type, arm_patterns)
         return
     if subj_info.kind == "optional":
-        # Optional needs both Some (or every variant of an inner enum) and None
+        # Optional needs both Some (or patterns that cover an inner enum or struct) and None
         # patterns, or a wildcard.
         mut has_some := false
         mut has_none := false
@@ -73,18 +80,12 @@ pub fn check_match_exhaustiveness(subject_type: Int, arm_values: List[String], a
                 has_some = true
             if v == "None" or v == "_":
                 has_none = true
-        if subj_info.inner >= 0 and get_type_info(subj_info.inner).kind == "enum":
+        if is_taken_apart(subj_info.inner):
             inner_info := get_type_info(subj_info.inner)
-            if not has_some:
-                if check_enum_exhaustiveness(inner_info, arm_values):
-                    if not has_none:
-                        report_error("E204", "non-exhaustive match on Optional: add 'None' case or wildcard (_)")
-                    else:
-                        check_nested_exhaustiveness(subject_type, arm_patterns)
-                    return
+            missed := not has_some and inner_info.kind == "enum" and not check_enum_exhaustiveness(inner_info, arm_values)
             if not has_none:
                 report_error("E204", "non-exhaustive match on Optional: add 'None' case or wildcard (_)")
-            elif has_some:
+            elif not missed:
                 check_nested_exhaustiveness(subject_type, arm_patterns)
             return
         if not has_some:
@@ -141,95 +142,93 @@ fn check_nested_exhaustiveness(subject_type: Int, arm_patterns: List[Int]):
 # of the column types matches no row, where the witness spells that value as
 # one pattern per column, and (false, []) when the rows cover every value.
 #
-# a column of an enum, optional-enum, Bool or tuple type is split by
-# constructor: the rows that can match one variant (or `none`, or `true`, or
-# the tuple) go on with that constructor's sub-patterns as new columns. a
-# column no row tests with a constructor, and a column of any other type, is
-# covered only by its wildcard rows. splitting only where a pattern does keeps
-# the walk as deep as the patterns, so a recursive enum ends.
+# a column of an enum, Bool, tuple or struct type, or an optional of an enum or
+# a struct, is split by constructor: the rows that can match one variant (or
+# `none`, or `true`, or the tuple) go on with that constructor's sub-patterns as
+# new columns. a column no row tests with a constructor, and a column of any
+# other type, is covered only by its wildcard rows. splitting only where a
+# pattern does keeps the walk as deep as the patterns, so a recursive enum ends.
 #
 # `top_level` is true only for the match's outer subject column: a bare
 # `pat_binding` on a top-level optional unwraps and covers every present
-# variant (not `none`), whereas a nested `pat_binding` binds the whole `Enum?`
-# and covers both `none` and every variant.
+# value (not `none`), whereas a nested `pat_binding` binds the whole optional
+# and covers both.
 fn uncovered_pattern_values(rows: List[List[Int]], types: List[Int], top_level: Bool) -> (Bool, List[String]):
     mut witness: List[String] := []
     if types.len() == 0:
         return (rows.len() == 0, witness)
-    head := types[0]
     mut rest: List[Int] := []
     for t, ti in types:
         if ti > 0:
             rest.push(t)
-    info := get_type_info(head)
-    mut form := ""
-    mut enum_info := info
-    if head == TID_BOOL:
-        form = "bool"
-    elif info.kind == "tuple":
-        form = "tuple"
-    elif info.kind == "enum":
-        form = "variant"
-    elif info.kind == "optional" and info.inner >= 0 and get_type_info(info.inner).kind == "enum":
-        form = "optional_enum"
-        enum_info = get_type_info(info.inner)
-    if form.len() == 0 or not pattern_column_tests_constructor(rows):
-        inner := uncovered_pattern_values(specialize_pattern_rows(rows, "default", "", 0, top_level), rest, false)
+    ctors := if pattern_column_tests_constructor(rows): constructors_of(types[0]) else: []
+    if ctors.len() == 0:
+        inner := uncovered_pattern_values(specialize_pattern_rows(rows, ANY_CONSTRUCTOR, 0, top_level), rest, false)
         if inner.0:
             witness.push("_")
             witness.extend(inner.1)
         return (inner.0, witness)
-    mut ctors: List[String] := []
-    mut ctor_types: List[List[Int]] := []
-    mut no_fields: List[Int] := []
-    if form == "bool":
-        ctors = ["true", "false"]
-        ctor_types = [no_fields, no_fields]
-    elif form == "tuple":
-        ctors = [""]
-        ctor_types = [info.elements]
-    elif form == "optional_enum":
-        ctors.push("__none")
-        ctor_types.push(no_fields)
-        for v, vi in enum_info.variants:
-            ctors.push(v)
-            if vi < enum_info.variant_types.len():
-                ctor_types.push(enum_info.variant_types[vi])
-            else:
-                ctor_types.push(no_fields)
-    else:
-        for v, vi in info.variants:
-            ctors.push(v)
-            if vi < info.variant_types.len():
-                ctor_types.push(info.variant_types[vi])
-            else:
-                ctor_types.push(no_fields)
-    for ctor, ci in ctors:
-        fields := ctor_types[ci]
+    for ctor in ctors:
+        arity := ctor.types.len()
         mut sub_types: List[Int] := []
-        sub_types.extend(fields)
+        sub_types.extend(ctor.types)
         sub_types.extend(rest)
-        inner := uncovered_pattern_values(specialize_pattern_rows(rows, form, ctor, fields.len(), top_level), sub_types, false)
+        inner := uncovered_pattern_values(specialize_pattern_rows(rows, ctor.name, arity, top_level), sub_types, false)
         if inner.0:
-            mut args: List[String] := []
-            for w, wi in inner.1:
-                if wi < fields.len():
-                    args.push(w)
-            if form == "bool":
-                witness.push(ctor)
-            elif form == "tuple":
-                witness.push("(" + args.join(", ") + ")")
-            elif form == "optional_enum" and ctor == "__none":
-                witness.push("none")
-            elif args.len() > 0:
-                witness.push(strip_generic_params(enum_info.name) + "." + ctor + "(" + args.join(", ") + ")")
-            else:
-                witness.push(strip_generic_params(enum_info.name) + "." + ctor)
-            for w, wi in inner.1:
-                if wi >= fields.len():
-                    witness.push(w)
+            witness.push(ctor.spelled(inner.1.slice(0, arity)))
+            witness.extend(inner.1.slice(arity, inner.1.len()))
             return (true, witness)
     return (false, witness)
+
+# one way to build a value: a variant, `none`, `true`, or the only way there is to
+# build a tuple or a struct, which has no name.
+struct Constructor:
+    name: String
+    # what it holds
+    types: List[Int] = []
+    # how a message writes it, and the names of what it holds if they have any
+    shown: String = ""
+    fields: List[String] = []
+
+impl Constructor:
+    # this constructor with `args`, as a pattern
+    fn spelled(args: List[String]) -> String:
+        if self.fields.len() == 0:
+            return if args.len() == 0: self.shown else: "{self.shown}({args.join(", ")})"
+        mut tested: List[String] := []
+        for arg, i in args:
+            if arg != "_":
+                tested.push("{self.fields[i]}: {arg}")
+        return "{self.shown}({if tested.len() == 0: "..." else: tested.join(", ")})"
+
+# every constructor of a type that patterns can take apart, or [] for any other.
+fn constructors_of(tid: Int) -> List[Constructor]:
+    if tid == TID_BOOL:
+        return [Constructor("true", [], "true"), Constructor("false", [], "false")]
+    if tid < 0:
+        return []
+    info := get_type_info(tid)
+    shown := strip_generic_params(info.name)
+    if info.kind == "tuple":
+        return [Constructor("", info.elements)]
+    if info.kind == "struct":
+        return [Constructor("", info.field_types, shown, info.fields)]
+    mut out: List[Constructor] := []
+    if info.kind == "optional" and is_taken_apart(info.inner):
+        out.push(Constructor(NO_VALUE, [], NO_VALUE))
+        out.extend(constructors_of(info.inner))
+    elif info.kind == "enum":
+        for variant, i in info.variants:
+            types := if i < info.variant_types.len(): info.variant_types[i] else: []
+            out.push(Constructor(variant, types, shown + "." + variant))
+    return out
+
+# whether a pattern can take apart the value inside an optional of this type.
+fn is_taken_apart(tid: Int) -> Bool:
+    if tid < 0:
+        return false
+    kind := get_type_info(tid).kind
+    return kind == "enum" or kind == "struct"
 
 # whether some row's first pattern tests a constructor rather than matching
 # every value
@@ -252,59 +251,48 @@ fn pattern_tests_constructor(pat_idx: Int) -> Bool:
         return false
     return true
 
+# whether a pattern that is neither a binding nor a wildcard matches values that
+# the constructor `name` builds.
+fn pattern_tests(pat: Node, name: String) -> Bool:
+    return match pat.kind:
+        "pat_variant" => split_variant_pattern_name(pat.value).1 == name
+        "pat_bool" => pat.value == name
+        "pat_none" => name == NO_VALUE
+        "pat_tuple" | "pat_struct" => name == ""
+        _ => false
+
 # the rows that can match constructor `ctor` of the first column, each with
-# that column replaced by the constructor's `arity` sub-patterns. form is
-# "variant", "optional_enum", "bool" or "tuple"; "default" keeps the rows whose
-# first pattern matches every value and drops the column.
-fn specialize_pattern_rows(rows: List[List[Int]], form: String, ctor: String, arity: Int, top_level: Bool) -> List[List[Int]]:
+# that column replaced by the constructor's `arity` sub-patterns.
+# ANY_CONSTRUCTOR keeps the rows whose first pattern matches every value and
+# drops the column.
+fn specialize_pattern_rows(rows: List[List[Int]], ctor: String, arity: Int, top_level: Bool) -> List[List[Int]]:
     mut out: List[List[Int]] := []
     for row in rows:
-        specialize_pattern_row(row[0], row, form, ctor, arity, top_level, out)
+        specialize_pattern_row(row[0], row, ctor, arity, top_level, out)
     return out
 
-fn specialize_pattern_row(head: Int, row: List[Int], form: String, ctor: String, arity: Int, top_level: Bool, out: List[List[Int]]):
+fn specialize_pattern_row(head: Int, row: List[Int], ctor: String, arity: Int, top_level: Bool, out: List[List[Int]]):
     mut next: List[Int] := []
-    mut wild := head < 0
     if head >= 0:
         pat := get_node(head)
         if pat.kind == "pat_or":
             for alt in pat.children:
-                specialize_pattern_row(alt, row, form, ctor, arity, top_level, out)
+                specialize_pattern_row(alt, row, ctor, arity, top_level, out)
             return
-        if pat.kind == "pat_wildcard":
-            wild = true
-        elif pat.kind == "pat_binding":
+        if pat.kind == "pat_binding":
             # a top-level binding on an optional subject matches only present
-            # values (every variant), never `none`.
-            if form == "optional_enum" and ctor == "__none" and top_level:
+            # values, never `none`.
+            if ctor == NO_VALUE and top_level:
                 return
-            wild = true
-        if not wild:
-            if form == "default":
-                return
-            if form == "variant":
-                if pat.kind != "pat_variant" or split_variant_pattern_name(pat.value).1 != ctor:
-                    return
-            elif form == "optional_enum":
-                if ctor == "__none":
-                    if pat.kind != "pat_none":
-                        return
-                elif pat.kind != "pat_variant" or split_variant_pattern_name(pat.value).1 != ctor:
-                    return
-            elif form == "bool":
-                if pat.kind != "pat_bool" or pat.value != ctor:
-                    return
-            elif pat.kind != "pat_tuple":
+        elif pat.kind != "pat_wildcard":
+            if not pattern_tests(pat, ctor):
                 return
             # a sub-pattern count the checker already refused reads as all
             # wildcards, so the rows keep one shape
             if pat.children.len() == arity:
                 next.extend(pat.children)
-            else:
-                wild = true
-    if wild and form != "default":
-        for k in 0..arity:
-            next.push(-1)
+    while next.len() < arity:
+        next.push(-1)
     for c, ci in row:
         if ci > 0:
             next.push(c)

@@ -794,8 +794,6 @@ pub struct Inbox:
         mut owed: Int
         # whether the peer has ended its side, and needs no more credit
         mut ended: Bool
-        # when the task that is waiting in take_until gives up, or 0
-        mut due: Int
 
 # what arrived while Inbox.ready was full: DATA, then the event that followed it
 # if there was one.
@@ -805,7 +803,7 @@ struct LateEvents:
 
 # an inbox with room for `capacity` events before it starts to join them.
 pub fn new_inbox(capacity: Int) -> Inbox:
-    return Inbox(ready: Channel[StreamEvent](capacity), late: none, window: DEFAULT_INITIAL_WINDOW, owed: 0, ended: false, due: 0)
+    return Inbox(ready: Channel[StreamEvent](capacity), late: none, window: DEFAULT_INITIAL_WINDOW, owed: 0, ended: false)
 
 impl Inbox:
     # leave `event` for the stream's task, without ever waiting. `padding` is what
@@ -853,34 +851,14 @@ impl Inbox:
             return event
         return self.ready.recv()
 
-    # take, for at most `wait_ms`. the first value is false when that ran out.
-    pub fn take_within(wait_ms: Int) -> (Bool, StreamEvent?):
-        if let event = self.try_take():
-            return (true, event)
-        return select:
-            received := self.ready.recv() => (true, received)
-            timeout wait_ms => (false, none)
-
     # take, until `due`, a time.mono_millis() timestamp. after that it returns a
-    # reset with EXPIRED_RESET, which expire() has to leave here. a select with a
-    # timeout needs no such help, but it looks at the channel only every
-    # millisecond, and an upload waits here once for every window it sends.
+    # reset with EXPIRED_RESET.
     pub fn take_until(due: Int) -> StreamEvent?:
         if let event = self.try_take():
             return event
-        locked self.mu:
-            self.due = due
-        event := self.ready.recv()
-        locked self.mu:
-            self.due = 0
-        return event
-
-    # wake a task that has waited in take_until for too long.
-    pub fn expire(now: Int):
-        locked self.mu:
-            if self.due > 0 and now >= self.due and self.ready.len() == 0:
-                self.due = 0
-                self.ready.try_send(reset_event(EXPIRED_RESET))
+        return select:
+            event := self.ready.recv() => event
+            timeout due - time.mono_millis() => reset_event(EXPIRED_RESET)
 
     # the late data, once `ready` is empty. the reader puts nothing in `ready`
     # while there is any, so what is there came first.
@@ -1710,13 +1688,9 @@ fn assemble_response_core(inbox: Inbox, has_deadline: Bool, deadline_ms: Int) ->
     while true:
         mut opt: StreamEvent? := none
         if has_deadline:
-            remaining := deadline_ms - time.mono_millis()
-            if remaining <= 0:
+            if time.mono_millis() >= deadline_ms:
                 fail REQUEST_DEADLINE_EXCEEDED
-            picked := inbox.take_within(remaining)
-            if not picked.0:
-                fail REQUEST_DEADLINE_EXCEEDED
-            opt = picked.1
+            opt = inbox.take_until(deadline_ms)
         else:
             opt = inbox.take()
         if opt == none:
@@ -1727,7 +1701,7 @@ fn assemble_response_core(inbox: Inbox, has_deadline: Bool, deadline_ms: Int) ->
             # nothing to assemble across frames — return it directly.
             return Response(status_from(event.headers), event.headers, event.trailers, event.data)
         if event.kind == STREAM_RESET:
-            fail reset_failure(event.error_code)
+            fail if event.error_code == EXPIRED_RESET: REQUEST_DEADLINE_EXCEEDED else: reset_failure(event.error_code)
         if event.kind == STREAM_HEADERS:
             if not got_headers:
                 headers = event.headers
@@ -2907,10 +2881,10 @@ test "an inbox hands out joined data after what came before it":
     joined := inbox.take()?
     assert_eq(joined.data.to_string_utf8()!, "cde")
     assert(not joined.end)
-    last := inbox.take_within(1000)
-    assert(last.0)
-    assert(last.1?.end)
-    assert(not inbox.take_within(1).0)
+    last := inbox.take_until(time.mono_millis() + 1000)
+    assert(last?.end)
+    expired := inbox.take_until(time.mono_millis() + 1)
+    assert_eq(expired?.error_code, EXPIRED_RESET)
     # a reset ends a late stream too, and headers that end nothing are refused
     for _ in 0..3:
         inbox.deliver(data_event(bytes.from_string_utf8("f"), false))

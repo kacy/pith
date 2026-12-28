@@ -117,6 +117,9 @@ Variables:
   a continue leaves it to the next pass through the match. Without the pin,
   `match h.c: x => h.c = other` freed `x` while the arm still read it. A
   match whose arms keep storage pays nothing.
+- The names in a variant or a struct pattern each take a count, which the exit
+  cleanup releases. A struct's field needs one because the arm can assign to it:
+  in `match p: Person(name: n) => p.name = other`, `n` outlives the field's value.
 - A match owns a subject that nothing else holds: a call's result, a literal
   such as `match (mode, load(i))`, or a joined string
   (`ir_match_subject_is_owned`). It releases the subject when the arm ends. If
@@ -250,7 +253,9 @@ Call arguments:
   destructor for the payload), or the channel's own free drains whatever was
   never received and releases each value by the payload tag the constructor
   recorded. When send returns `0` (a full or closed channel), the call site
-  (and a failed `select` send probe) releases that count instead.
+  releases that count instead. A `select` arm hands its counts of the channel
+  and the value to the runtime, which releases the value if the arm did not
+  send it.
 - A callee that may hand an argument straight back out takes no count on
   either branch, so the caller takes one on the *result* instead.
   `m.get_default(k, d)` returns `d` unchanged when the key is missing and
@@ -879,8 +884,21 @@ task on drop) implement `Drop`. What each io type releases is listed in
 docs/io_foundation.md, and the full set across std is in
 docs/destructors_roadmap.md ("stage 2").
 
+A local's count is released by the function's exit cleanup
+(`ir_rc_cleanup_order`). Names whose type can reach a user `Drop` go first, in
+reverse order of binding, and plain memory follows in the order it was bound. A
+name bound in a nested block releases its count at the end of the block instead
+when its type can reach a user `Drop` (`ir_node_type_may_drop`). That release
+is an entry on the defer stack (`ir_defer_register_release`), so it runs in
+order with the block's `defer`s on a fall-through, a `break` and a `continue`.
+It works like a rebind to nothing: it empties the slot, so the exit cleanup
+that a `return` or a failure runs finds nothing left there. A name bound while
+a `locked` block holds its mutex gets no entry, because its `drop` may take the
+same lock.
+
 `tests/cases/test_drop_hook` pins where the hook fires (scope exit, a
 rebind, a list or a struct field dying, a value returned to a caller),
+`tests/cases/test_drop_block_end` every way out of a nested block,
 `tests/cases/test_drop_lend` what a `drop` body may still do with `self`,
 `tests/cases/test_drop_generic` the same points for a generic struct over
 several type arguments and across modules,

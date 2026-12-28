@@ -103,6 +103,9 @@ followed up to 60 seconds. Any other `4xx` drops the batch.
 Up to 2,048 finished spans wait in memory, and at most 256 of them from one trace. After
 that, new ones are dropped.
 
+Requests that `std.otlp` makes to your collector don't become spans. If you write an
+exporter of your own, call `trace.pause(true)` in the task that sends.
+
 ## Count things
 
 ```pith

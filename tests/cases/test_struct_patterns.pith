@@ -1,0 +1,129 @@
+# a struct pattern is written the way the struct is made: a pattern for each field in
+# order, or the names of the fields it tests
+
+import struct_pattern_shapes as shapes
+from struct_pattern_shapes import Account, Event
+from struct_pattern_shapes import Account as Ledger
+
+struct Point:
+    x: Int
+    y: Int
+
+struct Line:
+    start: Point
+    end: Point
+    label: String
+
+struct Person:
+    name: String
+    tags: List[String]
+    home: Point? = none
+
+struct Box[T]:
+    value: T
+    note: String
+
+enum Shape:
+    Dot(Point)
+    Path(List[Point], Line)
+    Empty
+
+type Spot = Point
+
+fn place(p: Point) -> String:
+    return match p:
+        Point(0, 0) => "origin"
+        Point(x: 0) => "on the y axis"
+        Point(y: 0, x: x) if x > 100 => "far out"
+        Point(1 | 2, y) => "near {y}"
+        Point(x, y) => "{x}, {y}"
+
+# every field is covered without a catch-all arm
+fn flags(pair: Box[Bool]) -> String:
+    return match pair:
+        Box(true, note) => "yes {note}"
+        Box(value: false, note: note) => "no {note}"
+
+fn length(line: Line) -> Int:
+    match line:
+        Line(start: Point(x: a), end: Point(x: b)) => return b - a
+
+fn name_of(person: Person?) -> String:
+    return match person:
+        Person(name: "ada") => "the first"
+        Person(name: name, home: Point(x, _)) => "{name} at {x}"
+        Person(name, tags, none) => "{name} {tags.len()}"
+        none => "nobody"
+
+fn describe(shape: Shape) -> String:
+    return match shape:
+        Shape.Dot(Point(x: 0)) => "a dot on the axis"
+        Shape.Dot(Spot(x, y)) => "a dot at {x} {y}"
+        Shape.Path(points, Line(label: label, end: Point(_, y))) => "{label} {points.len()} {y}"
+        Shape.Empty => "nothing"
+
+fn person(name: String, tags: List[String], home: Point?) -> Person:
+    return Person(name + "", tags, home)
+
+fn swap[T](box: Box[T], other: T) -> (T, String):
+    match box:
+        Box(value, note) =>
+            box.value = other
+            box.note = "taken"
+            return (value, note)
+
+fn main():
+    for p in [Point(0, 0), Point(0, 4), Point(500, 0), Point(2, 9), Point(7, 8)]:
+        print(place(p))
+    print(flags(Box(true, "a")) + " " + flags(Box(false, "b")))
+    line := Line(Point(1, 2), Point(9, 4), "diagonal")
+    print(length(line).to_string())
+
+    for one in [person("ada", [], none), person("bo", ["x", "y"], none), person("cy", [], Point(3, 4))]:
+        print(name_of(one))
+    print(name_of(none))
+
+    for shape in [Shape.Dot(Point(0, 1)), Shape.Dot(Point(5, 6)), Shape.Path([Point(1, 1)], line), Shape.Empty]:
+        print(describe(shape))
+
+    # a binding owns what it holds, whatever the arm does to the struct
+    mut who := person("dee", ["one", "two"], none)
+    match who:
+        Person(name, tags, _) =>
+            who.name = "someone " + "else"
+            who.tags = []
+            who = person("other", [], none)
+            print("{name} {tags.join("+")} {who.name}")
+    taken := swap(Box("first" + "", "kept" + ""), "second")
+    print("{taken.0} {taken.1}")
+    print(swap(Box([1, 2], "list"), [3]).0.len().to_string())
+
+    # one pattern at a time
+    if let Person(name, _, Point(x, y)) = person("eve", [], Point(5, 6)):
+        print("{name} {x} {y}")
+    maybe: Person? := person("fay", ["t"], none)
+    if let Person(name: name, tags: tags) = maybe:
+        print("{name} {tags[0]}")
+    say := if let Point(x: 3, y: y) = Point(3, 12): "y is {y}" else: "no"
+    print(say)
+    mut left := [person("gus", [], none), person("hal", [], none)]
+    while let Person(name: name) = left.pop():
+        print(name)
+
+    # through an import: by name, by module and by another name
+    match Event.Opened(Account("ivy", 12)):
+        Event.Opened(shapes.Account(name: name, balance: 0)) => print("empty {name}")
+        Event.Opened(Account(name: name, balance: n)) => print("{name} {n}")
+        shapes.Event.Closed => print("closed")
+    match Account("joe"):
+        shapes.Account("ivy", _, _) => print("ivy")
+        Ledger(name, balance, _) => print("{name} {balance}")
+
+    # inside a tuple, and with alternatives that bind the same name
+    match (Point(1, 2), "pair" + ""):
+        (Point(x: 0), text) => print(text)
+        (Point(1, y), text) => print("{text} {y}")
+        _ => print("other")
+    match Point(4, 6):
+        Point(x: 4, y: n) | Point(x: n, y: 4) => print(n.to_string())
+        _ => print("neither")

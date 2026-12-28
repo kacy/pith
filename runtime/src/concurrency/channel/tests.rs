@@ -630,3 +630,156 @@ fn buffered_close_race_drains_every_committed_send() {
         unsafe { pith_channel_release(ch) };
     }
 }
+
+// --- select ------------------------------------------------------------------
+
+/// run a select on `channels`: an arm sends where it has a value, and receives
+/// otherwise. the arm that went on, and what it received. the counts that the
+/// select takes over are added here.
+fn select(arms: &[(i64, Option<i64>)], timeout_ms: i64) -> (i64, Option<i64>) {
+    let select = pith_select_new();
+    unsafe {
+        for &(channel, value) in arms {
+            pith_channel_retain(channel);
+            match value {
+                Some(value) => pith_select_send(select, channel, value),
+                None => pith_select_recv(select, channel),
+            }
+        }
+        let arm = pith_select_wait(select, timeout_ms);
+        let received = shell(pith_select_received(select));
+        (arm, (*received == 1).then(|| *received.add(1)))
+    }
+}
+
+/// no select has left an entry or a gate on the channel.
+fn assert_quiet(channel: i64) {
+    unsafe {
+        with_channel(channel, |t| {
+            assert!(lock_state(&t.inner.state).selects.is_empty());
+            for role in [Role::Sender, Role::Receiver] {
+                assert_eq!(t.inner.parked(role).load(Ordering::SeqCst), 0);
+            }
+        })
+    }
+    .expect("a live channel");
+}
+
+#[test]
+fn a_select_that_times_out_leaves_nothing_behind() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for capacity in [0, 2] {
+        let a = pith_channel_new(capacity, 0);
+        let b = pith_channel_new(capacity, 0);
+        // the same channel in two arms: a select doesn't meet itself
+        for timeout_ms in [i64::MIN, 0, 5] {
+            assert_eq!(
+                select(&[(a, None), (b, None), (a, None)], timeout_ms),
+                (-1, None)
+            );
+        }
+        assert_eq!(select(&[], 0), (-1, None));
+        for channel in [a, b] {
+            assert_quiet(channel);
+            unsafe { pith_channel_release(channel) };
+        }
+    }
+}
+
+// a value that no arm sent goes back by the channel's payload tag, and the
+// select's own counts keep the channels alive while it waits.
+#[test]
+fn a_select_gives_back_what_it_holds() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // the payloads are channels too, so each release of a value is a free
+    let full = pith_channel_new(1, 8);
+    assert_eq!(unsafe { pith_channel_send(full, pith_channel_new(1, 0)) }, 1);
+    let before = frees();
+    assert_eq!(
+        select(&[(full, Some(pith_channel_new(1, 0)))], 5),
+        (-1, None)
+    );
+    assert_eq!(frees(), before + 1, "the value that was not sent");
+    unsafe { pith_channel_release(full) };
+    assert_eq!(frees(), before + 3, "the channel and the value in it");
+
+    let quiet = pith_channel_new(0, 0);
+    let feed = pith_channel_new(0, 0);
+    let waiting = std::thread::spawn(move || select(&[(quiet, None), (feed, None)], i64::MAX));
+    while unsafe { with_channel(feed, |t| lock_state(&t.inner.state).selects.len()) } != Some(1) {
+        std::thread::yield_now();
+    }
+    let before = frees();
+    unsafe { pith_channel_release(quiet) };
+    assert_eq!(frees(), before, "the select still waits on it");
+    assert_eq!(unsafe { pith_channel_send(feed, 7) }, 1);
+    assert_eq!(waiting.join().unwrap(), (1, Some(7)));
+    assert_eq!(frees(), before + 1, "the select had the last count");
+    unsafe { pith_channel_release(feed) };
+}
+
+#[test]
+fn a_close_wakes_a_waiting_select() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for capacity in [0, 1] {
+        let ch = pith_channel_new(capacity, 0);
+        let waiting = std::thread::spawn(move || select(&[(ch, None)], i64::MAX));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert_eq!(unsafe { pith_channel_close(ch) }, 1);
+        assert_eq!(waiting.join().unwrap(), (0, None));
+        // a send to a closed channel never goes on
+        assert_eq!(select(&[(ch, Some(1))], 1), (-1, None));
+        assert_quiet(ch);
+        unsafe { pith_channel_release(ch) };
+    }
+}
+
+// threads that each send in one select and receive in another, on channels in
+// different orders. every value arrives once, whoever it meets.
+#[test]
+fn selects_meet_on_shared_channels() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    const THREADS: i64 = 6;
+    const ROUNDS: i64 = 3000;
+    for capacity in [0, 1] {
+        let channels: [i64; 3] = std::array::from_fn(|_| pith_channel_new(capacity, 0));
+        let threads: Vec<_> = (0..THREADS)
+            .map(|thread| {
+                std::thread::spawn(move || {
+                    let (mut sent, mut received, mut round) = (0, 0, 0);
+                    while round < ROUNDS {
+                        let at = ((thread + round) % 3) as usize;
+                        let value = thread * ROUNDS + round;
+                        let arms = [
+                            (channels[at], Some(value)),
+                            (channels[(at + 1) % 3], None),
+                            (channels[(at + 2) % 3], None),
+                        ];
+                        match select(&arms, 200) {
+                            (0, None) => sent += value,
+                            (1 | 2, Some(value)) => received += value,
+                            // the others are done, so nobody is left to meet
+                            (-1, None) => return (sent, received),
+                            other => panic!("unexpected {other:?}"),
+                        }
+                        round += 1;
+                    }
+                    (sent, received)
+                })
+            })
+            .collect();
+        let mut balance = 0;
+        for thread in threads {
+            let (sent, received) = thread.join().unwrap();
+            balance += sent - received;
+        }
+        for channel in channels {
+            while let (0, Some(value)) = select(&[(channel, None)], 0) {
+                balance -= value;
+            }
+            assert_quiet(channel);
+            unsafe { pith_channel_release(channel) };
+        }
+        assert_eq!(balance, 0);
+    }
+}

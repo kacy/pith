@@ -81,6 +81,9 @@ error[E201]: undefined variable 'foo'
               ^^^
 ```
 
+The name of a struct or an enum is not a value, so using it as one is this error
+too. Make a value with `Point(1, 2)`, or name a variant with `Color.Red`.
+
 `mod.name(...)` reaches only what `mod` itself declares. Every module's
 top-level names live in one shared table, and without this check the lookup
 falls through to a function some unrelated module declared, then emits a call
@@ -197,6 +200,15 @@ on an enum value instance (`s.Unit`), and a method call that writes type
 arguments on a name the receiver's type does not declare as a method with
 type parameters, such as a builtin (`s.len[Int]()`) or a field.
 
+A field or a method written after the name of a type is this error as well,
+because only a value has them. Write `p.x` for a `p` of type `Point`, and not
+`Point.x`.
+
+A method without a call, as in `names.filter(seen.has)`, is a closure that calls
+it. The error is reported when there is no such method, when the method has type
+parameters, and when it is a built-in method and nothing says which function
+type it goes to. Write the closure in the last two cases.
+
 ```
 error[E209]: String has no method 'len' that takes type arguments
 ```
@@ -234,6 +246,15 @@ error[E212]: Color has no variant 'Teal'
 
 A pattern has the wrong number of fields for the enum variant, or
 `(a, b) := value` has a different number of names than the tuple has elements.
+A struct pattern without field names needs a pattern for every field. To test
+only some of them, name them:
+
+```
+error[E213]: Point has 2 fields, but pattern has 1
+  34 |         Point(1) => print("too few")
+               ^
+  fix: name the fields to test, as in Point(x: ...)
+```
 
 ### E214: reserved
 
@@ -464,7 +485,8 @@ alternatives bind different names or types (`Shape.Size(n) | Shape.Dot`
 would leave `n` unset when `Dot` matched), `(a, b) := value` with a value that
 is not a tuple, a range pattern against a `Float`
 subject, or a range pattern bound that is mutable, a parameter, or not a
-compile-time integer constant.
+compile-time integer constant. A struct pattern can't test a `weak` field: read
+the field first, and match its value.
 
 ```
 error[E228]: 'Red' is a variant of Color, but a bare name in a pattern is a binding that matches every value
@@ -522,6 +544,13 @@ This usually happens with deeply nested generic types or recursive type definiti
 
 ```
 error[E233]: type nesting too deep
+```
+
+A type alias that stands for itself, directly or through another alias, is this
+error too. Declare a struct or an enum for a type that contains itself.
+
+```
+error[E233]: the type alias 'Row' refers to itself
 ```
 
 ### E234: invalid fail target
@@ -642,8 +671,9 @@ and named fields (`Point: cannot mix positional and named fields`).
 
 ### E245: invalid if let / while let pattern
 
-`if let`, `elif let`, and `while let` take a variant pattern (which destructures
-like a match arm) or a bare binding (which unwraps an optional subject).
+`if let`, `elif let`, and `while let` take a variant or a struct pattern (which
+destructures like a match arm) or a bare binding (which unwraps an optional
+subject).
 Anything else (a literal pattern, or a bare binding against a non-optional) is
 rejected.
 

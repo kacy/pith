@@ -194,7 +194,7 @@ plain call and every runtime error still exits.
 
 ### The builtin
 
-`isolate_call(f: fn() -> Int) -> String` runs `f` and returns `""`, or the
+`isolate_call(f: fn()) -> String` runs `f` and returns `""`, or the
 message of the runtime error that stopped it. The runtime error itself prints
 nothing in that case; the caller decides what to report. The std servers use
 it. A program can call it too, but it makes no promise about the state the
@@ -227,8 +227,7 @@ stderr:
 pith runtime error in GET /items/9: list index out of bounds: 9 for list of length 3 (use .get(i) for Optional access)
 stack trace:
   at item_handler (app.pith:14)
-  at std.net.http.store_handler_response (std/net/http.pith:7466)
-  at std.net.http.call_isolated.<lambda> (std/net/http.pith:7487)
+  at std.net.http.call_isolated.<lambda> (std/net/http.pith:7800)
 ```
 
 The method and path are the request's. std.web routes inside the handler, so

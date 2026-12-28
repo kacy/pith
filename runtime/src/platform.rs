@@ -28,8 +28,7 @@ pub extern "C" fn pith_exit(code: i64) {
 ///
 /// from inside a green task this parks the *task* on the reactor's timer heap
 /// and gives the worker back: a sleeping task must not stall every other task
-/// queued on its worker (`select`'s idle probe sleeps in a loop, so two idle
-/// selects blocking their workers could occupy a whole two-worker pool).
+/// queued on its worker.
 /// `current_task()` is `None` on the main thread, on any plain OS thread, and
 /// on the whole os-thread backend, and there blocking the thread is exactly
 /// right. on non-linux there is no reactor and `netpoll`'s fallback blocks the

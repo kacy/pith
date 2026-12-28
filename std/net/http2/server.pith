@@ -680,13 +680,6 @@ impl Server:
                 verdict = QUIET_IDLE
         return verdict
 
-    # end the wait of every handler whose request body is overdue at `now`.
-    fn expire_bodies(now: Int):
-        locked self.mu:
-            for stream_id in self.active:
-                if let inbox = self.streams.get(stream_id):
-                    inbox.expire(now)
-
     # register a new stream's inbox in the table and record it active. the stream
     # also gets a send window (seeded at the client's advertised initial window)
     # and a credit channel, so the handler can stream a response body under flow
@@ -1392,13 +1385,10 @@ fn writer_loop(conn: ServerConn, outbound: Channel[Outbound], response_room: Cha
 
 # --- the handler task (one per stream) ---
 
-# the next event of a request whose head is in. when it does not arrive by
-# `due`, a time.mono_millis() timestamp, the connection's watcher ends the wait
-# with an EXPIRED_RESET event. 0 is no total limit, and the event then has
-# CONNECTION_TIMEOUT_MS.
+# the next event of a request whose head is in, or an EXPIRED_RESET event when it
+# does not arrive by `due`, a time.mono_millis() timestamp. 0 is no total limit,
+# and the event then has CONNECTION_TIMEOUT_MS.
 fn next_body_event(inbox: Inbox, due: Int) -> StreamEvent?:
-    if let ready = inbox.try_take():
-        return ready
     return inbox.take_until(if due > 0: due else: time.mono_millis() + CONNECTION_TIMEOUT_MS)
 
 fn declared_content_length(fields: List[hpack.HeaderField]) -> Int:
@@ -1488,12 +1478,6 @@ impl io.BytesWriter for StreamDataWriter:
 struct H2ProducerOutcome:
     mut failed: Bool
 
-fn run_h2_producer_isolated(producer: fn(io.BytesWriter) -> Int!, writer: StreamDataWriter, out: H2ProducerOutcome) -> Int:
-    finished := producer(writer)
-    if finished.is_err:
-        out.failed = true
-    return 1
-
 # run the producer a handler left (see http.stream_response) over this stream: the
 # head, then a DATA frame per piece, flow controlled like any body. a producer
 # that fails or traps, or a client that went away, resets the stream without
@@ -1507,7 +1491,11 @@ fn send_streamed_response(server: Server, stream_id: Int, req: http.HttpRequestB
         server.forget(stream_id)
         return
     outcome := H2ProducerOutcome(false)
-    trap := isolate_call(fn() -> Int => run_h2_producer_isolated(producer, StreamDataWriter(server, stream_id), outcome))
+    trap := isolate_call(fn():
+        finished := producer(StreamDataWriter(server, stream_id))
+        if finished.is_err:
+            outcome.failed = true
+    )
     if trap != "":
         http.report_handler_failure(req, trap)
         server.reset(stream_id, frames.ERROR_INTERNAL_ERROR)
@@ -1626,7 +1614,7 @@ fn handle_streaming_stream(server: Server, stream_id: Int, inbox: Inbox):
     stream := ServerStream(server, stream_id, inbox, head.ok, first.end)
     # a runtime error inside the handler fails this stream alone: it is
     # reported and the stream is reset (docs/failure_isolation.md).
-    failure := isolate_call(fn() -> Int => server.handlers.stream_handler(stream))
+    failure := isolate_call(fn() => server.handlers.stream_handler(stream))
     if failure != "":
         http.report_handler_failure(stream.request, failure)
         server.reset(stream_id, frames.ERROR_INTERNAL_ERROR)
@@ -2253,7 +2241,6 @@ fn watch_connection(server: Server):
         if server.closed.load() != 0:
             return
         now := time.mono_millis()
-        server.expire_bodies(now)
         server.forgive_resets()
         verdict := server.check_quiet(now)
         if verdict == QUIET_PING:

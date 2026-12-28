@@ -125,8 +125,9 @@ request is counted as a `500`, and the circuit breaker sees a failure.
 
 ## Contain a crash yourself
 
-The servers use a builtin called `isolate_call`, and you can too. It takes a
-`fn() -> Int`, and returns `""` or the message of the error that stopped it:
+The servers use a builtin called `isolate_call`, and you can too. It takes a function
+without parameters, and returns `""` or the message of the error that stopped it. The
+function returns nothing or an `Int`, which is dropped:
 
 ```pith
 fn main():

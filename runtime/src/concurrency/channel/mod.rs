@@ -12,6 +12,7 @@ mod buffered;
 mod handle;
 mod park;
 mod ring;
+mod select;
 #[cfg(test)]
 mod tests;
 
@@ -22,10 +23,15 @@ use handle::{
 };
 use park::{block_on_channel, lock_state, wake_green, wake_parked, wake_receivers, wake_senders};
 use ring::{EnqueueStatus, Ring};
+pub use select::{
+    pith_select_end, pith_select_new, pith_select_received, pith_select_recv, pith_select_send,
+    pith_select_wait,
+};
+use select::{give_to_select, notify_selects, take_from_select};
 use crate::concurrency::green;
 use crate::ffi_util::ResultPair;
 use crate::runtime_core::{optional_from, optional_pair};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 
 #[cfg(test)]
@@ -41,10 +47,6 @@ pub(crate) use handle::{
     cycle_drop_channel_shell, release_channel,
 };
 pub use handle::{pith_channel_release, pith_channel_retain};
-
-/// round-robin start for `pith_select_next_index`, so a `select` over several
-/// ready channels does not always favor the first arm.
-static SELECT_COUNTER: AtomicI64 = AtomicI64::new(0);
 
 #[no_mangle]
 pub extern "C" fn pith_channel_new(capacity: i64, payload_tag: i64) -> i64 {
@@ -63,6 +65,7 @@ pub extern "C" fn pith_channel_new(capacity: i64, payload_tag: i64) -> i64 {
         os_senders_waiting: 0,
         green_receivers: Vec::new(),
         green_senders: Vec::new(),
+        selects: Vec::new(),
     };
     let ptr = Box::into_raw(Box::new(TaggedChannel {
         magic: CHANNEL_MAGIC,
@@ -118,11 +121,13 @@ fn channel_send_impl(park: &ParkCount, t: &TaggedChannel, value: i64) -> i64 {
     // only an unbuffered channel gets here: a buffered one took the ring
     // path above. a closed channel refuses the send.
     while !state.closed {
+        if give_to_select(&mut state, value) {
+            return 1;
+        }
         // offer the value as soon as the slot is free, not only once a
-        // receiver is parked: a receiver that polls (`try_recv`, which
-        // `select` and `recv_ctx` use) never parks, so a sender that
-        // waited for one never met it and the select ran to its
-        // timeout. the send still returns only once the value is taken.
+        // receiver is parked: a receiver that polls with `try_recv` never
+        // parks, so a sender that waited for one never met it. the send
+        // still returns only once the value is taken.
         if state.pending_value.is_none() {
             let handoffs_before = state.deliveries;
             state.pending_value = Some(PendingValue::Blocking(value));
@@ -176,6 +181,9 @@ fn channel_try_send_impl(t: &TaggedChannel, value: i64) -> i64 {
     if state.closed {
         return 0;
     }
+    if give_to_select(&mut state, value) {
+        return 1;
+    }
 
     if state.receiver_waiting == 0 || state.pending_value.is_some() {
         return 0;
@@ -226,6 +234,9 @@ fn channel_recv_impl(park: &ParkCount, t: &TaggedChannel) -> Option<i64> {
         if state.closed {
             return None;
         }
+        if let Some(value) = take_from_select(&mut state) {
+            return Some(value);
+        }
 
         // announce that a receiver is now waiting so a blocked sender can deposit
         // (the unbuffered rendezvous handshake). only senders need this; waking a
@@ -263,7 +274,10 @@ fn channel_try_recv_impl(t: &TaggedChannel) -> Option<i64> {
         wake_senders(inner, &mut state);
         return Some(pending.value());
     }
-    None
+    if state.closed {
+        return None;
+    }
+    take_from_select(&mut state)
 }
 
 #[inline(always)]
@@ -326,8 +340,10 @@ fn channel_close_impl(t: &TaggedChannel) -> i64 {
     // notify_one because there is no bound on how many are parked.
     inner.senders.notify_all();
     inner.receivers.notify_all();
-    wake_green(&mut state, Role::Sender);
-    wake_green(&mut state, Role::Receiver);
+    for role in [Role::Sender, Role::Receiver] {
+        wake_green(&mut state, role);
+        notify_selects(&state, role);
+    }
     crate::perf_count(&crate::PERF_CHANNEL_CLOSES, 1);
     1
 }
@@ -384,13 +400,3 @@ pub unsafe extern "C" fn pith_channel_is_closed(handle: i64) -> i64 {
     // SAFETY: `handle` is validated by `with_channel` before borrowing the channel.
     unsafe { with_channel(handle, channel_is_closed_impl) }.unwrap_or(1)
 }
-
-#[no_mangle]
-pub extern "C" fn pith_select_next_index(count: i64) -> i64 {
-    if count <= 1 {
-        return 0;
-    }
-    let next = SELECT_COUNTER.fetch_add(1, Ordering::Relaxed);
-    next.rem_euclid(count)
-}
-

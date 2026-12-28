@@ -568,6 +568,14 @@ fn export_over_grpc(cfg: Target, full_method: String, body: Bytes) -> Bool!:
 
 # --- export dispatch --------------------------------------------------------
 
+# send an encoded request over the target's protocol. it makes no spans.
+fn export(cfg: Target, signal_path: String, body: Bytes) -> Bool!:
+    was_paused := trace.pause(true)
+    defer trace.pause(was_paused)
+    if cfg.protocol == PROTOCOL_GRPC:
+        return export_over_grpc(cfg, grpc_method_for(signal_path), body)!
+    return post_with_retry(cfg, signal_path, body)
+
 # export these spans to the collector's /v1/traces. an empty list is a no-op
 # (returns true). the target's protocol selects the transport: http/protobuf
 # POSTs the body, grpc makes a unary TraceService/Export call with the identical
@@ -578,9 +586,7 @@ pub fn export_traces(cfg: Target, spans: List[trace.Span]) -> Bool!:
     encoded := encode_traces(cfg, spans)
     if encoded.is_err:
         fail "otlp: encode traces: " + encoded.err.message
-    if cfg.protocol == PROTOCOL_GRPC:
-        return export_over_grpc(cfg, grpc_method_for("/v1/traces"), encoded.ok)!
-    return post_with_retry(cfg, "/v1/traces", encoded.ok)
+    return export(cfg, "/v1/traces", encoded.ok)!
 
 # export these metric samples to the collector's /v1/metrics. an empty list is a
 # no-op (returns true). the target's protocol selects the transport: http/protobuf
@@ -592,9 +598,7 @@ pub fn export_metrics(cfg: Target, samples: List[metrics.MetricSample]) -> Bool!
     encoded := encode_metrics(cfg, samples)
     if encoded.is_err:
         fail "otlp: encode metrics: " + encoded.err.message
-    if cfg.protocol == PROTOCOL_GRPC:
-        return export_over_grpc(cfg, grpc_method_for("/v1/metrics"), encoded.ok)!
-    return post_with_retry(cfg, "/v1/metrics", encoded.ok)
+    return export(cfg, "/v1/metrics", encoded.ok)!
 
 # --- tests ------------------------------------------------------------------
 
@@ -891,6 +895,32 @@ test "empty exports are a no-op":
     cfg := target("svc", "http://127.0.0.1:4318", PROTOCOL_HTTP)
     assert(export_traces(cfg, empty_spans)!)
     assert(export_metrics(cfg, empty_samples)!)
+
+fn accept_exports(listener: Int):
+    while true:
+        fd := tcp_accept(listener) catch -1
+        if fd < 0:
+            return
+        tcp_read_bytes(fd, 65536) catch bytes.empty()
+        tcp_write_bytes(fd, bytes.from_string_utf8("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")) catch 0
+        tcp_close(fd)
+
+test "an export makes no span of its own":
+    listener := tcp_listen("127.0.0.1", 18967)!
+    defer tcp_close(listener)
+    spawn accept_exports(listener)
+    trace.set_active(true)
+    trace.set_sink(true)
+    defer trace.set_active(false)
+    defer trace.set_sink(false)
+    trace.clear_context()
+    trace.start("work").end()
+    cfg := target("svc", "http://127.0.0.1:18967", PROTOCOL_HTTP)
+    assert(export_traces(cfg, trace.drain_finished_spans())!)
+    assert_eq(trace.drain_finished_spans().len(), 0)
+    # the task's own spans go on
+    trace.start("more").end()
+    assert_eq(trace.drain_finished_spans().len(), 1)
 
 test "each attribute type encodes to its AnyValue field":
     trace.set_active(true)

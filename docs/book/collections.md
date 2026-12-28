@@ -62,6 +62,9 @@ blog, docs, shop
 `fn(site: Site) => site.name` is a function without a name. It can use the
 variables around it.
 
+If a method already does the job, pass the method. With a set of names called
+`muted`, `names.filter(muted.contains)` keeps the names that are in it.
+
 **Important:** `sort` returns a sorted copy and leaves the original alone. Assign
 the result, as in `names = names.sort()`. A bare `names.sort()` on its own line
 is a compile error.

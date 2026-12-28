@@ -1,0 +1,35 @@
+# an arm can hold a return, a break or a continue on its line, like a match arm, and
+# `_` takes a value that nobody reads. a select whose arms all return ends a function.
+fn wait_for_stop(stop: Channel[Int]):
+    while true:
+        select:
+            _ := stop.recv() => return
+            timeout 1000 => print("late")
+
+fn first(a: Channel[Int], b: Channel[Int]) -> Int:
+    mut n := 0
+    while true:
+        select:
+            got := a.recv() => return got.unwrap_or(-1)
+            _ := b.recv() => continue
+            timeout 5 => break
+    return n
+
+fn one_of(a: Channel[Int]) -> String:
+    select:
+        got := a.recv() => return "got {got.unwrap_or(-1)}"
+        default => return "nothing"
+
+fn main():
+    a := Channel[Int](1)
+    b := Channel[Int](1)
+    b.send(1)
+    print("{first(a, b)}")
+    a.send(4)
+    print("{first(a, b)}")
+    print(one_of(a))
+    a.send(5)
+    print(one_of(a))
+    a.close()
+    wait_for_stop(a)
+    print("stopped")

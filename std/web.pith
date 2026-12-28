@@ -609,13 +609,11 @@ fn observe_instruments(route: String, method: String) -> ObserveInstruments:
 struct WebHandlerBox:
     mut resp: http.HttpResponse?
 
-fn run_web_next_isolated(next: fn(Request) -> http.HttpResponse, req: Request, out: WebHandlerBox) -> Int:
-    out.resp = next(req)
-    return 1
-
 fn call_web_isolated(next: fn(Request) -> http.HttpResponse, req: Request) -> (http.HttpResponse, Bool):
     out := WebHandlerBox(none)
-    failure := isolate_call(fn() -> Int => run_web_next_isolated(next, req, out))
+    failure := isolate_call(fn():
+        out.resp = next(req)
+    )
     if failure == "":
         if let resp = out.resp:
             return (resp, false)

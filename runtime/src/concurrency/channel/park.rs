@@ -2,6 +2,7 @@
 
 use super::handle::{ChannelInner, ChannelState, ParkCount, Role};
 use super::ring::Ring;
+use super::select::notify_selects;
 use crate::concurrency::green;
 use std::sync::atomic::Ordering;
 use std::sync::{Condvar, Mutex, MutexGuard};
@@ -201,11 +202,7 @@ pub(super) fn block_on_buffered_recv<'a>(
 /// else (os-thread waiters, green senders) gets the plain wake-and-re-check.
 pub(super) fn wake_parked(inner: &ChannelInner, ring: &Ring, role: Role) {
     std::sync::atomic::fence(Ordering::SeqCst);
-    let gate = match role {
-        Role::Receiver => &inner.parked_receivers,
-        Role::Sender => &inner.parked_senders,
-    };
-    if gate.load(Ordering::Relaxed) == 0 {
+    if inner.parked(role).load(Ordering::Relaxed) == 0 {
         return;
     }
     let state = lock_state(&inner.state);
@@ -250,6 +247,7 @@ pub(super) fn wake_parked_locked(
 }
 
 fn wake_waiters_locked(inner: &ChannelInner, state: &mut ChannelState, role: Role) {
+    notify_selects(state, role);
     let (cvar, os_waiting) = match role {
         Role::Receiver => (&inner.receivers, state.os_receivers_waiting),
         Role::Sender => (&inner.senders, state.os_senders_waiting),

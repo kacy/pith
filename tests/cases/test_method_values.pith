@@ -1,0 +1,123 @@
+# a method without a call is a closure that calls it
+
+struct Seen:
+    mut names: Set[String] = {}
+
+impl Seen:
+    fn has(name: String) -> Bool:
+        return self.names.contains(name)
+
+    fn note(name: String):
+        self.names.add(name)
+
+    fn without(names: List[String]) -> List[String]:
+        return names.filter(self.lacks)
+
+    fn lacks(name: String) -> Bool:
+        return not self.has(name)
+
+struct Point:
+    x: Int
+    y: Int
+
+impl Point:
+    fn plus(other: Point) -> Point:
+        return Point(self.x + other.x, self.y + other.y)
+
+    fn shifted(dx: Int, dy: Int) -> Point:
+        return Point(self.x + dx, self.y + dy)
+
+    fn text() -> String:
+        return "({self.x}, {self.y})"
+
+struct Table[T]:
+    rows: Map[String, T]
+
+impl Table[T]:
+    fn find(name: String) -> T?:
+        return self.rows.get(name)
+
+    fn matching(names: List[String]) -> List[T?]:
+        return names.map(self.find)
+
+enum Scale:
+    Same
+    By(Int)
+
+impl Scale:
+    fn apply(n: Int) -> Int:
+        return match self:
+            Scale.Same => n
+            Scale.By(factor) => n * factor
+
+interface Reader:
+    fn read(name: String) -> Int!
+
+struct Lengths:
+    limit: Int
+
+impl Reader for Lengths:
+    fn read(name: String) -> Int!:
+        if name.len() > self.limit:
+            fail "{name} is too long"
+        return name.len()
+
+fn made(label: String) -> Seen:
+    print("made {label}")
+    seen := Seen()
+    seen.note(label)
+    return seen
+
+fn each(names: List[String], visit: fn(String)):
+    for name in names:
+        visit(name)
+
+fn total(names: List[String], read: fn(String) -> Int!) -> Int!:
+    mut sum := 0
+    for name in names:
+        sum += read(name)!
+    return sum
+
+fn combine(points: List[Point], join: fn(Point, Point) -> Point) -> Point:
+    return join(points[0], points[1])
+
+fn main():
+    names := ["ada", "bo", "cyd"]
+
+    # a declared method, from a name, from self and from an expression
+    seen := Seen()
+    each(["bo", "cyd"], seen.note)
+    print(names.filter(seen.has).join(" "))
+    print(seen.without(names).join(" "))
+    # the receiver is evaluated once
+    print(names.filter(made("ada").has).join(" "))
+
+    # held in a local, a struct field and a list
+    move := Point(1, 2).shifted
+    print(move(3, 4).text())
+    texts := [Point(5, 6), Point(7, 8)].map(fn(p: Point) => p.text)
+    for text in texts:
+        print(text())
+    print(combine([Point(1, 1), Point(2, 3)], fn(a: Point, b: Point) => a.plus(b)).text())
+
+    # generic owners, enums and interface values
+    ages := Table({"ada": 36, "bo": 7})
+    for age in ages.matching(names):
+        print(age.unwrap_or(-1).to_string())
+    titles := Table({"cyd": "dr"})
+    print(names.map(titles.find).map(fn(title: String?) => title.unwrap_or("-")).join(" "))
+    print([1, 2].map(Scale.By(4).apply).map(fn(n: Int) => n.to_string()).join(" "))
+    reader: Reader := Lengths(3)
+    print((total(names, reader.read) catch -1).to_string())
+    print((total(["long name"], reader.read) catch -1).to_string())
+
+    # methods of the built-in types take their parameters from where they go
+    allowed := {"bo", "cyd"}
+    print(names.filter(allowed.contains).join(" "))
+    mut kept: List[String] := []
+    each(names, kept.push)
+    print(kept.len().to_string())
+    rooms := {"ada": 1, "bo": 2}
+    print(names.map(rooms.get).filter(fn(room: Int?) => room != none).len().to_string())
+    starts: fn(String) -> Bool := "ada lovelace".starts_with
+    print("{starts("ada")} {starts("bo")}")

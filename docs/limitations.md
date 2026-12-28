@@ -23,10 +23,12 @@ edges](book/rough-edges.md).
   integer, with `|` and guards. A variable, a parameter or a `Float` is an error (E228).
   For a limit you only know at run time, use a guard: `n if n < limit => ...`.
 - **`while let` is a statement**. `if let` can also be an expression, if it has an
-  `else`. Both take a variant pattern or a name for an optional's value. A literal, as
-  in `if let 3 = f():`, is E245. For an optional enum,
+  `else`. Both take a variant pattern, a struct pattern or a name for an optional's
+  value. A literal, as in `if let 3 = f():`, is E245. For an optional enum or struct,
   `if let Shape.Circle(r) = maybe_shape:` looks inside the optional for you, and so does
   `match`, which needs a `none` arm.
+- **A struct pattern takes no lock**. It can't read a field declared in a `guard` block
+  (E271) or a `weak` field (E228). Read the field first, and match its value.
 - **An unannotated `none` takes its type from the first assignment**. After
   `mut x := none` and `x = 5`, `x` is an `Int?`, and `x = "s"` is an error. If the first
   assignment is far away, write the type yourself.
@@ -202,9 +204,6 @@ edges](book/rough-edges.md).
   another branch of the same `if` or `match` and before any `return` that follows. It
   counts as changed if you change it anywhere in the function. Reorder the code, or read
   what you need before you hand it over.
-- **Two `select`s can't meet on an unbuffered channel**. If one task sends in a `select`
-  and the other receives in one, neither sees the other waiting. Give the channel room
-  for one value, `Channel[Int](1)`, or use a plain `send` or `recv` on one side.
 - **A blocked pipe read under `PITH_GREEN=0` ignores a close**. If you close a child's
   pipe from another task, a read that's already waiting returns only when the child
   writes or exits. With the default backend, it returns at once.

@@ -2075,19 +2075,18 @@ fn grpc_serve_stream(stream: h2server.ServerStream, dispatch: fn(String, GrpcStr
     defer forget_live_stream(live)
     # a runtime error inside the method fails the call with INTERNAL. finish
     # is a no-op when the method already finished before it failed.
-    failure := isolate_call(fn() -> Int => dispatch_stream(call, dispatch))
+    failure := isolate_call(fn() => dispatch_stream(call, dispatch))
     if failure != "":
         http.report_handler_failure(stream.request, failure)
         call.finish(GRPC_INTERNAL, "internal error")
     return 0
 
-fn dispatch_stream(call: GrpcStream, dispatch: fn(String, GrpcStream) -> Int!GrpcError) -> Int:
+fn dispatch_stream(call: GrpcStream, dispatch: fn(String, GrpcStream) -> Int!GrpcError):
     result := dispatch(call.full_method(), call)
     if result.is_err:
         call.finish(result.err.status, result.err.message)
     else:
         call.finish_ok()
-    return 0
 
 # serve grpc over plaintext http/2 (h2c) with a stream-level dispatch: `dispatch`
 # receives the full method path and a live GrpcStream, and drives the rpc

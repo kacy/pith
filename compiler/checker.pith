@@ -20,14 +20,14 @@
 from types import TypeInfo, ti_struct, ti_enum, ti_function, ti_optional, ti_result, ti_tuple, ti_list, ti_map, ti_task, add_type_info, set_type_info, register_type_name, register_qualified_type_name, lookup_type_id, lookup_qualified_type_id, lookup_entry_type_id, get_type_info, get_type_name, is_numeric_type, is_integer_type, is_error_type, is_none_type, initialize_type_table, TypeTableSnapshot, take_type_table_snapshot, restore_type_table_snapshot, TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, TID_ERR, TID_NONE, TID_POINTER, type_text
 from type_names import type_name_in, written_name
 from scope import reset_scope_arena, create_scope, binding_is_captured_past, define_binding, define_binding_at, lookup_binding, lookup_binding_index, lookup_binding_decl_node, binding_module_of_decl, lookup_binding_decl_node_in_module, binding_is_module_level, binding_is_local, set_binding_type_at, lookup_binding_owned_by, lookup_binding_index_preferring, binding_type_at, binding_decl_node_at, module_declared_top_level, set_defining_module, is_binding_mutable, get_scope_return_type, is_in_loop_scope, create_function_scope, create_loop_scope, ScopeSnapshot, take_scope_snapshot, restore_scope_snapshot
-from ast import Node, add_node, get_node, set_node_value, node_kind, node_value, node_child_count, node_child, append_node_child, rewrite_node, discard_arm_values, from_import_names, from_import_name_aliases, from_import_alias_receiver, unwrap_tail_match, binding_name, extern_library, strip_generic_params
+from ast import Node, add_node, get_node, set_node_value, node_kind, node_value, node_child_count, node_child, append_node_child, rewrite_node, replace_node, discard_arm_values, from_import_names, from_import_name_aliases, from_import_alias_receiver, unwrap_tail_match, binding_name, extern_library, strip_generic_params
 from errors import Diagnostic, has_errors
 from lexer import int_literal_magnitude
 from checker_modules import module_generic_target_name, module_default_alias, module_import_target_name, split_qualified_name, split_variant_pattern_name
 import checker_tables as ct
 from checker_tables import CheckerTablesSnapshot, c_set_expr_type, c_has_expr_type, record_definition, register_struct_instance_meta, struct_instance_decl_of, register_enum_instance_meta, enum_instance_decl_of, register_struct_decl_module, register_generic_decl_module, generic_decl_module_of, has_generic_decl_module, register_impl_method_module, declaration_module, struct_declared_module, is_runtime_buffer_type, register_interface_decl_node, interface_declaration_node, register_implementation, has_implementation_key, declaration_has_generic_params, is_interface_type, interface_value_blocker, is_interface_value_type, encode_tid_list
 import checker_guards as cg
-from checker_guards import GuardStateSnapshot, register_struct_field_guard, struct_field_guard_of, register_struct_field_frozen, register_struct_field_weak, locked_paths_contains, push_locked_path, pop_locked_path, swap_locked_paths, restore_locked_paths, enter_guard_lambda, leave_guard_lambda, guard_of_value, path_is_held, all_shards_are_held, shard_index_key_pair, require_held_key, require_sharded_held_key, check_guarded_field, locked_path_text, locked_path_key, locked_path_names, locked_body_reassigns, locked_path_has_indexed_prefix, note_locked_path_fields, buffer_path, note_field_write, note_shared_field_site, check_guard_rules, check_lock_escapes_in_block, holds_shared_buffer_type
+from checker_guards import GuardStateSnapshot, register_struct_field_guard, struct_field_guard_of, is_weak_field, register_struct_field_frozen, register_struct_field_weak, locked_paths_contains, push_locked_path, pop_locked_path, swap_locked_paths, restore_locked_paths, enter_guard_lambda, leave_guard_lambda, guard_of_value, path_is_held, all_shards_are_held, shard_index_key_pair, require_held_key, require_sharded_held_key, check_guarded_field, locked_path_text, locked_path_key, locked_path_names, locked_body_reassigns, locked_path_has_indexed_prefix, note_locked_path_fields, buffer_path, note_field_write, note_shared_field_site, check_guard_rules, check_lock_escapes_in_block, holds_shared_buffer_type
 from driver import dr_is_trusted_std_bytes_file
 from checker_equality import reset_equality_state, types_structurally_equal, types_compatible
 from checker_extern import check_extern_function, check_unsafe_use, is_memory_type
@@ -68,7 +68,7 @@ mut generic_inference_subst: Map[String, Int] := {}
 mut last_branch_value_expr := -1
 # set when a pattern binding is refused for naming a variant, so the match
 # that holds it does not also call the arms after it unreachable.
-mut variant_binding_rejected := false
+mut pattern_rejected := false
 
 # --- generic bodies walked per specialization --------------------------
 # the substitution in force while a generic body is walked against one set
@@ -284,6 +284,20 @@ mut lambda_inferred_return := -1
 # callee AST index currently being checked as the direct callee of a call expr,
 # so `holding` functions are allowed there and rejected as bare function values.
 mut checking_direct_callee_idx := -1
+# the expression before the dot of the member being checked. only there may the
+# name of a type stand, as in `Color.Red`.
+mut checking_receiver_idx := -1
+# the type aliases of the module being registered that nothing has used yet, each with
+# its declaration, and those whose type is being read right now.
+mut waiting_aliases: Map[String, Int] := {}
+mut waiting_aliases_module := ""
+mut settling_aliases: Set[String] := {}
+# the value of a lambda node that stands for a method without a call (see
+# check_method_value). its parameters have no written types: they take those of the
+# method.
+METHOD_VALUE := "method"
+## the name that a method value gives a receiver without one
+pub METHOD_RECEIVER := "__receiver"
 # tail match_expr AST index and expected return type for the enclosing body,
 # so inline arms of a tail match undergo full return-type validation.
 mut checking_tail_match_node := -1
@@ -352,7 +366,7 @@ pub fn initialize_checker(file_path: String):
     checked_module_paths.clear()
     generic_inference_subst.clear()
     last_branch_value_expr = -1
-    variant_binding_rejected = false
+    pattern_rejected = false
     active_subst_params.clear()
     active_subst_args.clear()
     generic_call_subst.clear()
@@ -386,6 +400,9 @@ pub fn initialize_checker(file_path: String):
     checker_lambda_scope = -1
     lambda_inferred_return = -1
     checking_direct_callee_idx = -1
+    checking_receiver_idx = -1
+    waiting_aliases = {}
+    settling_aliases = {}
     checking_tail_match_node = -1
     checking_tail_match_return_type = -1
     checking_indexed_base_idx = -1
@@ -738,6 +755,7 @@ fn resolve_named_type(name: String) -> Int:
         dparts := name.split(".")
         if dparts.len() == 2 and suppress_unknown_type_for.contains_key(dparts[0]):
             return TID_ERR
+    settle_waiting_alias(name)
     # module-scoped resolution wins so same-named structs in different modules
     # never collide; it falls through to the global table when it doesn't apply.
     scoped := resolve_type_name_module_scoped(name)
@@ -1027,16 +1045,24 @@ pub fn c_register_all(root_idx: Int):
 # give every plain struct and enum of the module its type id, with no fields
 # or variants yet, before any of them is registered. a field or a payload can
 # then name a type declared further down the file, or the enum it belongs to
-# (`Folder(List[Entry])`); registration fills each one in.
+# (`Folder(List[Entry])`); registration fills each one in. a generic type is
+# registered whole, and an alias waits for its first use.
 fn predeclare_types(root: Node):
+    waiting_aliases = {}
+    waiting_aliases_module = current_checker_module_path
     for child in root.children:
         mut idx := child
         if node_kind(idx) == "pub":
             idx = node_child(idx, 0)
         node := get_node(idx)
+        if node.kind == "type_alias":
+            waiting_aliases.insert(node.value, idx)
         if node.kind != "struct_decl" and node.kind != "enum_decl":
             continue
-        if is_reserved_type_name(node.value) or declaration_has_generic_params(node):
+        if is_reserved_type_name(node.value):
+            continue
+        if declaration_has_generic_params(node):
+            register_generic_declaration(node.value, idx)
             continue
         mut empty_names: List[String] := []
         mut empty_ints: List[Int] := []
@@ -1088,7 +1114,7 @@ fn register_declaration(node_idx: Int, is_pub: Bool):
     elif node.kind == "impl_decl":
         register_implementation_declaration(node_idx, node)
     elif node.kind == "type_alias":
-        register_type_alias_declaration(node)
+        settle_waiting_alias(node.value)
     elif node.kind == "binding":
         # handled in pass 2
         return
@@ -1656,11 +1682,26 @@ fn build_interface_type_name(base: String, args: List[String]) -> String:
 # pass 1 — type alias
 # ---------------------------------------------------------------
 
-fn register_type_alias_declaration(node: Node):
-    name := node.value
-    if node.children.len() > 0:
-        target := resolve_type_implementation(node.children[0])
+# register the alias `name` of the module being registered, unless a use above its
+# declaration has done so.
+fn settle_waiting_alias(name: String):
+    if not waiting_aliases.contains_key(name) or waiting_aliases_module != current_checker_module_path:
+        return
+    alias_idx := waiting_aliases[name]
+    if settling_aliases.contains(name):
+        report_error_at(alias_idx, "E233", "the type alias '" + name + "' refers to itself")
+        register_module_type_name(name, TID_ERR)
+        waiting_aliases.remove(name)
+        return
+    settling_aliases.add(name)
+    target := resolve_type_implementation(node_child(alias_idx, 0))
+    settling_aliases.remove(name)
+    if waiting_aliases.contains_key(name):
         register_module_type_name(name, target)
+        # an alias of an enum names its variants too, and the enum's name is a binding
+        if get_type_info(target).kind == "enum":
+            define_binding_at(current_scope, name, target, false, alias_idx)
+        waiting_aliases.remove(name)
 
 # ---------------------------------------------------------------
 # helpers
@@ -4530,16 +4571,13 @@ fn check_let_pattern(pat_idx: Int, subj_idx: Int, branch_scope: Int, outer_scope
     if is_error_type(subj_type):
         return
     pat := get_node(pat_idx)
-    if pat.kind == "pat_variant":
-        # on an optional enum the variant pattern matches the payload of a
-        # some: `if let Shape.Circle(r) = maybe_shape`
-        info := get_type_info(subj_type)
-        if info.kind == "optional" and info.inner >= 0 and get_type_info(info.inner).kind == "enum":
-            check_pattern_match(pat_idx, info.inner, branch_scope)
-            return
-        check_pattern_match(pat_idx, subj_type, branch_scope)
+    if pat.kind == "pat_variant" or pat.kind == "pat_struct":
+        # on an optional the pattern matches the payload of a some:
+        # `if let Shape.Circle(r) = maybe_shape`
+        check_pattern_match(pat_idx, pattern_subject_type(pat.kind, subj_type), branch_scope)
         return
     if pat.kind == "pat_binding":
+        c_set_expr_type(pat_idx, subj_type)
         note_nested_binding_name(pat.value, pat_idx, branch_scope)
         reject_variant_named_binding(pat_idx, pat.value, subj_type)
         info := get_type_info(subj_type)
@@ -4548,7 +4586,7 @@ fn check_let_pattern(pat_idx: Int, subj_idx: Int, branch_scope: Int, outer_scope
             return
         report_error("E245", form + " with a bare binding needs an optional subject, got " + type_text(subj_type))
         return
-    report_error("E245", form + " supports variant patterns and optional bindings")
+    report_error("E245", form + " supports variant and struct patterns, and optional bindings")
 
 fn check_if_let_statement(node: Node, scope_id: Int):
     # children: [pattern, subject, then-block, else-block?]
@@ -4860,7 +4898,7 @@ fn check_expression_implementation(node_idx: Int, scope_id: Int) -> Int:
         # a closure body runs whenever it is called, so the locks held where
         # it is made say nothing about it
         saved_locked := swap_locked_paths([])
-        lambda_tid := check_lambda_expression(node, scope_id)
+        lambda_tid := check_lambda_expression(node_idx, node, scope_id)
         restore_locked_paths(saved_locked)
         return lambda_tid
     if (node.kind == "list" or node.kind == "map") and node.children.len() == 0:
@@ -5000,6 +5038,8 @@ fn check_identifier(node_idx: Int, name: String, scope_id: Int) -> Int:
         if owned_idx >= 0:
             decl_idx := binding_decl_node_at(owned_idx)
             note_definition(node_idx, decl_idx)
+            if refuse_type_as_value(node_idx, name, decl_idx):
+                return TID_ERR
             if decl_idx >= 0:
                 check_module_binding_access(node_idx, name, decl_idx, scope_id)
             elif node_idx != checking_direct_callee_idx and is_builtin_binding(name, owned_idx) and get_type_info(binding_type_at(owned_idx)).kind == "function":
@@ -5023,13 +5063,55 @@ fn check_identifier(node_idx: Int, name: String, scope_id: Int) -> Int:
                 return TID_ERR
             report_error_with_fix_at(node_idx, "E201", "'" + name + "' belongs to another module and is not imported here", "import it where it is defined")
             return TID_ERR
-        note_definition(node_idx, lookup_binding_decl_node(scope_id, name))
-        return tid
-    # check if it's a generic decl name — suppress false "undefined" errors
+        decl_idx := lookup_binding_decl_node(scope_id, name)
+        note_definition(node_idx, decl_idx)
+        return if refuse_type_as_value(node_idx, name, decl_idx): TID_ERR else: tid
+    # a generic declaration has no type until it is used, so its name is not undefined
     if has_generic_declaration(name):
+        decl_idx := get_generic_declaration_index(name)
+        record_definition(node_idx, decl_idx)
+        refuse_type_as_value(node_idx, name, decl_idx)
         return TID_ERR
     report_error_at(node_idx, "E201", "undefined variable: " + name)
     return TID_ERR
+
+fn declares_type(decl_idx: Int) -> Bool:
+    if decl_idx < 0:
+        return false
+    kind := node_kind(decl_idx)
+    return kind == "struct_decl" or kind == "enum_decl" or kind == "type_alias"
+
+# report the name of a struct or an enum that is written where a value belongs.
+# there is nothing to read behind it.
+fn refuse_type_as_value(node_idx: Int, name: String, decl_idx: Int) -> Bool:
+    if node_idx == checking_direct_callee_idx or node_idx == checking_receiver_idx or not declares_type(decl_idx):
+        return false
+    fix := if node_kind(decl_idx) == "struct_decl": "make a value first, as in {name}(...)" else: "name a variant, as in {name}.Variant"
+    report_error_with_fix_at(node_idx, "E201", "'{name}' is a type, not a value", fix)
+    return true
+
+# the type of the expression before a dot, which may also be the name of a type.
+fn check_receiver(receiver_idx: Int, scope_id: Int) -> Int:
+    saved := checking_receiver_idx
+    checking_receiver_idx = receiver_idx
+    receiver_type := c_check_expr(receiver_idx, scope_id)
+    checking_receiver_idx = saved
+    return receiver_type
+
+# whether the expression before a dot names a type rather than a value of it.
+fn names_type(receiver_idx: Int) -> Bool:
+    receiver := get_node(receiver_idx)
+    # `Slot.Empty` is a value, though it is defined where the enum is
+    is_name := receiver.kind == "ident" or (receiver.kind == "field_access" and names_module_alias(receiver.children[0]))
+    return is_name and ct.definition_of_contains(receiver_idx) and declares_type(ct.definition_of_get(receiver_idx))
+
+# report a field or a method that is reached through the name of a type.
+fn refuse_member_of_type(receiver_idx: Int, member: String) -> Bool:
+    if not names_type(receiver_idx):
+        return false
+    name := node_value(receiver_idx)
+    report_error_with_fix("E209", "{name} is a type, and only a value of it has '{member}'", "write '{member}' after a value of type {name}")
+    return true
 
 # "list", "map" or "set" when == on a value of this type would compare
 # collection handles, including through an optional, and "" otherwise. a
@@ -5950,6 +6032,8 @@ fn check_function_call(node: Node, scope_id: Int) -> Int:
                 return check_assertion_equality(name, arg_indices, scope_id)
         if (name == "map" or name == "filter" or name == "reduce") and not is_program_name(name, scope_id):
             return check_higher_order_builtin(name, arg_indices, scope_id)
+        if name == "isolate_call" and not is_program_name(name, scope_id):
+            return check_isolate_call(arg_indices, scope_id)
         # check if it's a struct constructor, of the type that this module means by the
         # name. another module can have a type of its own with that name.
         mut struct_tid := resolve_type_name_module_scoped(name)
@@ -6440,6 +6524,21 @@ fn call_arg_expr_index(arg_idx: Int) -> Int:
             return arg_node.children[0]
     return arg_idx
 
+# isolate_call runs a function and reports what stopped it, if anything did. the
+# function returns nothing, or an Int, which is dropped.
+fn check_isolate_call(arg_indices: List[Int], scope_id: Int) -> Int:
+    if arg_indices.len() != 1:
+        report_error("E207", "isolate_call expects 1 argument, got " + arg_indices.len().to_string())
+        return TID_ERR
+    work_idx := call_arg_expr_index(arg_indices[0])
+    note_literal_target(work_idx, add_type_info(ti_function([], TID_VOID)))
+    work_tid := c_check_expr(work_idx, scope_id)
+    work := get_type_info(work_tid)
+    is_accepted := work.kind == "function" and work.param_types.is_empty() and (work.return_type == TID_VOID or work.return_type == TID_INT)
+    if not is_error_type(work_tid) and not is_accepted:
+        report_error_at(work_idx, "E219", "argument type mismatch: expected fn(), got " + type_text(work_tid))
+    return TID_STRING
+
 fn check_higher_order_builtin(name: String, arg_indices: List[Int], scope_id: Int) -> Int:
     return match name:
         "map" => check_list_map_builtin(arg_indices, scope_id)
@@ -6559,11 +6658,19 @@ fn check_reduce_arguments(elem: Int, init_arg: Int, fn_arg: Int, fn_position: St
 # list (its element type is info.inner), so these take one fewer argument than
 # the free-function forms above: list.map(fn), list.filter(fn), list.reduce(init, fn).
 
+# the type of the function that a list method calls with `param_types`. a method value
+# like `table.get` reads its parameter types from there.
+fn check_callback(arg_idx: Int, param_types: List[Int], scope_id: Int) -> Int:
+    callback_idx := call_arg_expr_index(arg_idx)
+    if node_kind(callback_idx) == "field_access" or node_value(callback_idx) == METHOD_VALUE:
+        literal_targets.insert(callback_idx, add_type_info(ti_function(param_types, TID_ERR)))
+    return c_check_expr(callback_idx, scope_id)
+
 fn check_list_map_method(info: TypeInfo, args: List[Int], scope_id: Int) -> Int:
     if args.len() != 1:
         report_error("E207", "map expects 1 argument, got " + args.len().to_string())
         return TID_ERR
-    fn_tid := c_check_expr(call_arg_expr_index(args[0]), scope_id)
+    fn_tid := check_callback(args[0], [info.inner], scope_id)
     if is_error_type(fn_tid):
         return TID_ERR
     fn_info := get_type_info(fn_tid)
@@ -6582,7 +6689,7 @@ fn check_list_filter_method(info: TypeInfo, args: List[Int], scope_id: Int) -> I
     if args.len() != 1:
         report_error("E207", "filter expects 1 argument, got " + args.len().to_string())
         return TID_ERR
-    fn_tid := c_check_expr(call_arg_expr_index(args[0]), scope_id)
+    fn_tid := check_callback(args[0], [info.inner], scope_id)
     if is_error_type(fn_tid):
         return TID_ERR
     fn_info := get_type_info(fn_tid)
@@ -7642,6 +7749,114 @@ fn check_generic_enum_variant_construction(call_idx: Int, decl_idx: Int, variant
         vi += 1
     return tid
 
+# the type parameters of a method's owner, and what each stands for on one receiver
+struct TypeArguments:
+    names: List[String]
+    tids: List[Int]
+
+# what the signatures of a receiver's methods have to be resolved with: the type
+# arguments of its generic struct or enum, and its associated types.
+fn receiver_type_arguments(receiver_tid: Int) -> TypeArguments:
+    mut names: List[String] := []
+    mut tids := generic_instance_args_of(receiver_tid)
+    if tids.len() > 0:
+        base := generic_instance_base_of(receiver_tid)
+        if base.len() > 0 and has_generic_declaration(base):
+            names = collect_generic_parameter_names(get_node(get_generic_declaration_index(base)))
+    owner := extract_base_type_name(get_type_name(receiver_tid))
+    if type_assoc_names.contains_key(owner):
+        for assoc in type_assoc_names[owner].split(","):
+            binding := owner + "." + assoc
+            if assoc_type_binding.contains_key(binding):
+                names.push(assoc)
+                tids.push(assoc_type_binding[binding])
+    return TypeArguments(names, tids)
+
+# ---------------------------------------------------------------
+# methods as values
+# ---------------------------------------------------------------
+
+# a method without a call, as in `names.filter(seen.has)`, is a closure that calls it.
+# the receiver is evaluated once, where the closure is made. a receiver that is more
+# than a name is first bound to one: `make().has` reads as
+# `match make(): r => fn(a) => r.has(a)`.
+fn check_method_value(node_idx: Int, receiver_tid: Int, name: String, scope_id: Int) -> Int:
+    params := method_parameter_types(receiver_tid, name, literal_targets.get_default(node_idx, -1))
+    if params.is_error:
+        message := type_text(receiver_tid) + " has no field '" + name + "'"
+        if params.may_be_method:
+            report_error_with_fix("E209", message, "if '{name}' is a method, call it, or write a closure that calls it")
+        else:
+            report_error("E209", message)
+        return TID_ERR
+    node := get_node(node_idx)
+    receiver_idx := node.children[0]
+    receiver_kind := node_kind(receiver_idx)
+    is_name := receiver_kind == "ident" or receiver_kind == "self"
+    mut arguments := [if is_name: receiver_idx else: add_node("ident", METHOD_RECEIVER, [], node.line, node.col)]
+    mut parts: List[Int] := []
+    for position in 0..params.tids.len():
+        argument := "__argument_{position}"
+        parts.push(add_node("param", argument, [], node.line, node.col))
+        arguments.push(add_node("ident", argument, [], node.line, node.col))
+    call := add_node("method_call", name, arguments, node.line, node.col)
+    parts.push(add_node("body", "", [call], node.line, node.col))
+    if is_name:
+        replace_node(node_idx, "lambda", METHOD_VALUE, parts)
+    else:
+        closure := add_node("lambda", METHOD_VALUE, parts, node.line, node.col)
+        body := add_node("body", "", [closure], node.line, node.col)
+        arm := add_node("arm", "", [add_node("pat_binding", METHOD_RECEIVER, [], node.line, node.col), body], node.line, node.col)
+        replace_node(node_idx, "match_expr", "", [receiver_idx, arm])
+    if literal_targets.contains_key(node_idx):
+        note_literal_target(node_idx, literal_targets[node_idx])
+    return c_check_expr(node_idx, scope_id)
+
+struct MethodParameters:
+    tids: List[Int] = []
+    is_error: Bool = false
+    # for an error, whether the name could still be a method, which a call would find
+    may_be_method: Bool = false
+
+# the parameter types of a method that is used as a value. a method that the program
+# declares has them written down. one of the compiler's own takes them from `expected`,
+# the function type the value goes to, and its call is checked against them.
+fn method_parameter_types(receiver_tid: Int, name: String, expected: Int) -> MethodParameters:
+    if is_interface_value_type(receiver_tid):
+        decl_idx := interface_method_declaration(receiver_tid, name)
+        return signature_parameters(decl_idx, TypeArguments([], []))
+    key := user_method_declaration_key(receiver_tid, name)
+    if key.len() > 0:
+        return signature_parameters(get_method_declaration_index(key), receiver_type_arguments(receiver_tid))
+    receiver := get_type_info(receiver_tid)
+    if receiver.kind == "struct" or receiver.kind == "enum":
+        return MethodParameters(is_error: true)
+    info := get_type_info(expected)
+    if expected < 0 or info.kind != "function":
+        return MethodParameters(is_error: true, may_be_method: true)
+    return MethodParameters(info.param_types)
+
+fn signature_parameters(decl_idx: Int, types: TypeArguments) -> MethodParameters:
+    if decl_idx < 0 or declaration_has_generic_params(get_node(decl_idx)):
+        return MethodParameters(is_error: true, may_be_method: decl_idx >= 0)
+    # the types come from the signature's own module, not the caller's
+    signature_scope := enter_signature_scope(decl_idx)
+    tids := collect_function_param_types_with_subst(get_node(decl_idx), types.names, types.tids)
+    leave_signature_scope(signature_scope)
+    return MethodParameters(tids)
+
+# give each parameter of the closure behind a method value the type that the method
+# takes there. a generic body is checked once for each set of types, so this is done on
+# every check of it.
+fn type_method_value(lambda_idx: Int, scope_id: Int):
+    parts := get_node(lambda_idx).children
+    call := get_node(get_node(parts[parts.len() - 1]).children[0])
+    receiver_tid := c_check_expr(call.children[0], scope_id)
+    params := method_parameter_types(receiver_tid, call.value, literal_targets.get_default(lambda_idx, -1))
+    for tid, i in params.tids:
+        if i < parts.len() - 1:
+            c_set_expr_type(parts[i], tid)
+
 fn check_method_call(node: Node, scope_id: Int) -> Int:
     # node.value = method name
     # children[0] = receiver
@@ -7764,7 +7979,7 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
             report_error_at_name(checker_current_node_index(), "E212", type_text(inst_tid) + " has no variant or method '" + method_name + "'")
             return TID_ERR
 
-    mut receiver_type := c_check_expr(node.children[0], scope_id)
+    mut receiver_type := check_receiver(node.children[0], scope_id)
     if is_error_type(receiver_type) and recv_node.kind == "ident":
         receiver_type = type_open_receiver(node.children[0], method_name, arg_indices, scope_id)
         if unsettled_receivers.contains_key(node.children[0]):
@@ -7773,6 +7988,7 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
                 return TID_INT
             return if method_name == "is_empty": TID_BOOL else: TID_VOID
     if is_error_type(receiver_type):
+        refuse_member_of_type(node.children[0], method_name)
         return TID_ERR
     mut recv_info := get_type_info(receiver_type)
     mut dispatch_type := receiver_type
@@ -7805,6 +8021,8 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
     # parameter bound to a Drop type too.
     if method_name == "drop" and type_implements_drop(dispatch_type):
         report_error_with_fix("E320", type_text(dispatch_type) + ".drop() runs automatically when the last reference is released; it cannot be called directly", "let the value go out of scope, or give the type a close method that releases the resource and leaves the value safe to drop")
+        return TID_ERR
+    if recv_info.kind != "enum" and refuse_member_of_type(node.children[0], method_name):
         return TID_ERR
 
     if dispatch_type == TID_POINTER:
@@ -7904,28 +8122,15 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
     type_name := get_type_name(dispatch_type)
     key := user_method_declaration_key(dispatch_type, method_name)
     if key.len() > 0:
+        if refuse_member_of_type(node.children[0], method_name):
+            return TID_ERR
         note_definition(checker_current_node_index(), get_method_declaration_index(key))
         fill_default_arguments(checker_current_node_index(), get_method_declaration_index(key), arg_indices)
         method_node := get_node(get_method_declaration_index(key))
         queue_dispatched_method(get_method_declaration_index(key), dispatch_type)
-        # if the receiver is a generic struct or enum instance, build a
-        # substitution map (T -> Int, ...) so the method signature resolves concretely
-        mut struct_params: List[String] := []
-        mut struct_args := generic_instance_args_of(dispatch_type)
-        if struct_args.len() > 0:
-            base := generic_instance_base_of(dispatch_type)
-            if base.len() > 0 and has_generic_declaration(base):
-                sdecl := get_node(get_generic_declaration_index(base))
-                struct_params = collect_generic_parameter_names(sdecl)
-        # associated-type bindings for the receiver resolve like extra type
-        # params (Item -> Int) so a method typed `-> Item` resolves here too
-        assoc_base := extract_base_type_name(type_name)
-        if type_assoc_names.contains_key(assoc_base):
-            for an in type_assoc_names[assoc_base].split(","):
-                bkey := assoc_base + "." + an
-                if assoc_type_binding.contains_key(bkey):
-                    struct_params.push(an)
-                    struct_args.push(assoc_type_binding[bkey])
+        receiver_types := receiver_type_arguments(dispatch_type)
+        struct_params := receiver_types.names
+        struct_args := receiver_types.tids
         # a method's own type parameters (`fn run[T](v: T) -> T`) are fixed by
         # this call's arguments, so those have to be checked before the
         # signature resolves. the types land in the expression cache and the
@@ -8754,6 +8959,8 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
                 mod_decl := binding_decl_node_at(mod_bind_idx)
                 if mod_decl >= 0:
                     note_definition(node_idx, mod_decl)
+                    if refuse_type_as_value(node_idx, obj_name + "." + field_name, mod_decl):
+                        return TID_ERR
                     check_module_binding_access(node_idx, field_name, mod_decl, scope_id)
                 return binding_type_at(mod_bind_idx)
             # the same unqualified lookups as the call path, under the same
@@ -8764,12 +8971,16 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
                     q_decl := binding_decl_node_at(q_idx)
                     if q_decl >= 0:
                         note_definition(node_idx, q_decl)
+                        if refuse_type_as_value(node_idx, obj_name + "." + field_name, q_decl):
+                            return TID_ERR
                         check_module_binding_access(node_idx, field_name, q_decl, scope_id)
                     return binding_type_at(q_idx)
             f_idx := lookup_binding_index_preferring(scope_id, field_name, module_path, [])
             if f_idx >= 0 and binding_decl_node_at(f_idx) >= 0:
                 f_decl := binding_decl_node_at(f_idx)
                 note_definition(node_idx, f_decl)
+                if refuse_type_as_value(node_idx, obj_name + "." + field_name, f_decl):
+                    return TID_ERR
                 check_module_binding_access(node_idx, field_name, f_decl, scope_id)
                 return binding_type_at(f_idx)
             report_error("E209", "module '" + obj_name + "' has no function '" + field_name + "'")
@@ -8826,10 +9037,15 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
         report_error_at_name(node_idx, "E212", type_text(inst_tid) + " has no variant '" + field_name + "'")
         return TID_ERR
 
-    obj_type := c_check_expr(obj_node_idx, scope_id)
+    obj_type := check_receiver(obj_node_idx, scope_id)
+    obj_info := get_type_info(obj_type)
+    # a variant of a generic enum comes through here too, when nothing has settled
+    # the type arguments of the enum yet
+    is_variant := names_type(obj_node_idx) and node_kind(ct.definition_of_get(obj_node_idx)) != "struct_decl"
+    if not is_variant and refuse_member_of_type(obj_node_idx, field_name):
+        return TID_ERR
     if is_error_type(obj_type):
         return TID_ERR
-    obj_info := get_type_info(obj_type)
     if obj_info.kind == "struct":
         for fidx in 0..obj_info.fields.len():
             if obj_info.fields[fidx] == field_name:
@@ -8840,8 +9056,7 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
                 if fidx < obj_info.field_types.len():
                     return obj_info.field_types[fidx]
                 return TID_ERR
-        report_error("E209", type_text(obj_type) + " has no field '" + field_name + "'")
-        return TID_ERR
+        return check_method_value(node_idx, obj_type, field_name, scope_id)
     if obj_info.kind == "tuple":
         # parse field name as integer index
         idx := parse_integer_string(field_name)
@@ -8866,10 +9081,8 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
     # payload variant without arguments or accessing a variant on an enum value
     # instance is rejected here.
     if obj_info.kind == "enum":
-        is_enum_type_ref := ct.definition_of_contains(obj_node_idx) and get_node(ct.definition_of_get(obj_node_idx)).kind == "enum_decl"
-        if not is_enum_type_ref:
-            report_error("E209", type_text(obj_type) + " has no field '" + field_name + "'")
-            return TID_ERR
+        if not names_type(obj_node_idx):
+            return check_method_value(node_idx, obj_type, field_name, scope_id)
         for vi in 0..obj_info.variants.len():
             if obj_info.variants[vi] == field_name:
                 if vi < obj_info.variant_types.len() and obj_info.variant_types[vi].len() > 0:
@@ -8878,8 +9091,7 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
                 return obj_type
         report_error_at_name(node_idx, "E212", type_text(obj_type) + " has no variant '" + field_name + "'")
         return TID_ERR
-    report_error("E209", type_text(obj_type) + " has no field '" + field_name + "'")
-    return TID_ERR
+    return check_method_value(node_idx, obj_type, field_name, scope_id)
 
 ## parse a non-negative decimal integer string, returning -1 on invalid input.
 pub fn parse_integer_string(s: String) -> Int:
@@ -9256,8 +9468,9 @@ fn check_select_recv_arm(arm_idx: Int, arm: Node, scope_id: Int) -> Int:
     if is_error_type(recv_type):
         return TID_ERR
     arm_scope := create_scope(scope_id)
-    note_nested_binding_name(arm.value, arm_idx, arm_scope)
-    define_binding_at(arm_scope, arm.value, recv_type, false, arm_idx)
+    if arm.value != "":
+        note_nested_binding_name(arm.value, arm_idx, arm_scope)
+        define_binding_at(arm_scope, arm.value, recv_type, false, arm_idx)
     return check_select_arm_body(arm, 1, arm_scope)
 
 fn check_select_send_arm(arm: Node, scope_id: Int) -> Int:
@@ -9446,7 +9659,7 @@ fn check_match_expression(node_idx: Int, scope_id: Int) -> Int:
         if arm_node.kind == "arm":
             if catch_all_seen:
                 report_error_with_fix_at(child, "E205", "unreachable match arm: an earlier arm without a guard matches every value", "remove this arm, or move it above the catch-all arm")
-            variant_binding_rejected = false
+            pattern_rejected = false
             arm_type := check_match_arm(arm_node, subject_type, scope_id, tail_expected)
             branch_exprs.push(last_branch_value_expr)
             branch_types.push(arm_type)
@@ -9458,19 +9671,15 @@ fn check_match_expression(node_idx: Int, scope_id: Int) -> Int:
                 pat := get_node(arm_node.children[0])
                 if pat.kind == "pat_or":
                     for alt in pat.children:
-                        av := collect_arm_pattern_bindings(get_node(alt))
+                        av := collect_arm_pattern_bindings(get_node(alt), subject_is_optional)
                         if av.len() > 0:
                             arm_values.push(av)
                 else:
-                    mut pv := collect_arm_pattern_bindings(pat)
-                    # a binding on an optional subject unwraps, so it
-                    # matches every present value but not none.
-                    if subject_is_optional and pat.kind == "pat_binding":
-                        pv = "Some"
-                    # a binding named like a variant is already an error
-                    # of its own; calling the arms after it unreachable too
-                    # only repeats it.
-                    if pv == "_" and not variant_binding_rejected:
+                    pv := collect_arm_pattern_bindings(pat, subject_is_optional)
+                    # a binding named like a variant, or a struct pattern that is
+                    # wrong about the fields, is already an error of its own;
+                    # calling the arms after it unreachable too only repeats it.
+                    if pv == "_" and not pattern_rejected:
                         catch_all_seen = true
                     if pv.len() > 0:
                         arm_values.push(pv)
@@ -9677,13 +9886,13 @@ fn check_pattern_match(pat_idx: Int, expected_type: Int, scope_id: Int):
         return
     if pat.kind == "pat_int":
         if is_integer_type(expected_type) == false:
-            report_error("E228", "integer pattern cannot match " + type_text(expected_type))
+            report_error_at(pat_idx, "E228", "integer pattern cannot match " + type_text(expected_type))
             return
         check_int_literal_range(pat_idx, pat.value, expected_type)
         return
     if pat.kind == "pat_range":
         if is_integer_type(expected_type) == false:
-            report_error("E228", "range pattern cannot match " + type_text(expected_type))
+            report_error_at(pat_idx, "E228", "range pattern cannot match " + type_text(expected_type))
             return
         for bound in pat.children:
             if node_kind(bound) == "pat_int":
@@ -9703,15 +9912,15 @@ fn check_pattern_match(pat_idx: Int, expected_type: Int, scope_id: Int):
         return
     if pat.kind == "pat_float":
         if expected_type != TID_FLOAT:
-            report_error("E228", "float pattern cannot match " + type_text(expected_type))
+            report_error_at(pat_idx, "E228", "float pattern cannot match " + type_text(expected_type))
         return
     if pat.kind == "pat_string":
         if expected_type != TID_STRING:
-            report_error("E228", "string pattern cannot match " + type_text(expected_type))
+            report_error_at(pat_idx, "E228", "string pattern cannot match " + type_text(expected_type))
         return
     if pat.kind == "pat_bool":
         if expected_type != TID_BOOL:
-            report_error("E228", "bool pattern cannot match " + type_text(expected_type))
+            report_error_at(pat_idx, "E228", "bool pattern cannot match " + type_text(expected_type))
         return
     if pat.kind == "pat_none":
         # the emitter tests an optional's flag, which a value of any other
@@ -9721,6 +9930,9 @@ fn check_pattern_match(pat_idx: Int, expected_type: Int, scope_id: Int):
         return
     if pat.kind == "pat_variant":
         check_variant_pattern_match(pat_idx, pat, expected_type, scope_id)
+        return
+    if pat.kind == "pat_struct":
+        check_struct_pattern_match(pat_idx, pat, expected_type, scope_id)
         return
     if pat.kind == "pat_or":
         check_or_pattern_match(pat, expected_type, scope_id)
@@ -9744,7 +9956,7 @@ fn reject_variant_named_binding(pat_idx: Int, name: String, subject_type: Int):
     if info.kind != "enum" or not info.variants.contains(name):
         return
     enum_name := extract_base_type_name(info.name)
-    variant_binding_rejected = true
+    pattern_rejected = true
     report_error_with_fix_at(pat_idx, "E228", "'" + name + "' is a variant of " + enum_name + ", but a bare name in a pattern is a binding that matches every value", "write " + enum_name + "." + name + " to match the variant")
 
 # Each alternative of an or-pattern must match the same type. Alternatives may
@@ -9816,7 +10028,7 @@ fn collect_pattern_bindings(pat_idx: Int, out: List[Int]):
     for child in pat.children:
         collect_pattern_bindings(child, out)
 
-# whether a pattern's written enum name means the generic enum `base`. a name
+# whether a pattern's written type name means the generic type `base`. a name
 # written through a module alias (`lib.Opt`) means that module's declaration and
 # nothing else.
 fn pattern_names_generic(type_name: String, base: String) -> Bool:
@@ -9831,6 +10043,44 @@ fn pattern_names_generic(type_name: String, base: String) -> Bool:
         decl_idx = get_generic_declaration_index(type_name)
     return decl_idx >= 0 and node_value(decl_idx) == base
 
+# the type that a variant or a struct pattern matches on a subject of type `tid`:
+# the subject's own, or the one inside one layer of optional, as in `if let`. do
+# not unwrap `Shape??`.
+fn pattern_subject_type(pat_kind: String, tid: Int) -> Int:
+    if tid < 0:
+        return tid
+    info := get_type_info(tid)
+    wanted := if pat_kind == "pat_struct": "struct" else: "enum"
+    if info.kind == "optional" and info.inner >= 0 and get_type_info(info.inner).kind == wanted:
+        return info.inner
+    return tid
+
+# the name of the type that a pattern writes as `written`. the subject's type
+# needs no import to be matched, and another module's type may share its name.
+fn pattern_type_name(written: String, target_type: Int) -> String:
+    if target_type < 0 or written.contains(".") or resolve_type_name_module_scoped(written) >= 0:
+        return written
+    subject_name := extract_base_type_name(get_type_info(target_type).name)
+    return if written_name(subject_name) == written: subject_name else: written
+
+# the type that a pattern names, or -1.
+fn pattern_named_type(type_name: String, target_type: Int) -> Int:
+    # a generic type registers only its instances (Opt[Int]), never the bare
+    # base, so a pattern's `Opt.Some` finds nothing by name and used to die
+    # here with "unknown type". the subject already names the instance, and
+    # its base name says whether the pattern is talking about that same type,
+    # so resolve the pattern against the subject. a pattern naming a
+    # DIFFERENT type keeps its table lookup and still fails the mismatch
+    # check of its caller.
+    if target_type >= 0:
+        info := get_type_info(target_type)
+        if (info.kind == "enum" or info.kind == "struct") and pattern_names_generic(type_name, extract_base_type_name(info.name)):
+            return target_type
+    tid := resolve_type_name_module_scoped(type_name)
+    if tid >= 0:
+        return tid
+    return if type_name.contains("."): resolve_type_by_module_basename(type_name) else: lookup_type_id(type_name)
+
 fn check_variant_pattern_match(pat_idx: Int, pat: Node, expected_type: Int, scope_id: Int):
     # value: "EnumName.VariantName", or "alias.EnumName.VariantName" for an
     # enum named through a module import
@@ -9838,38 +10088,12 @@ fn check_variant_pattern_match(pat_idx: Int, pat: Node, expected_type: Int, scop
     parts := split_variant_pattern_name(pat.value)
     if parts.1.len() == 0:
         return
-    mut type_name := parts.0
     variant_name := parts.1
-    # a variant pattern also matches one layer of optional enum (`Shape.Circle(r)`
-    # against `Shape?`), matching `if let`. do not unwrap `Shape??`.
-    mut target_type := expected_type
-    if target_type >= 0:
-        tinfo := get_type_info(target_type)
-        if tinfo.kind == "optional" and tinfo.inner >= 0 and get_type_info(tinfo.inner).kind == "enum":
-            target_type = tinfo.inner
-    mut enum_tid := resolve_type_name_module_scoped(type_name)
-    if enum_tid < 0 and target_type >= 0 and not type_name.contains("."):
-        # the subject's enum needs no import to be matched. write its own name
-        # into the pattern, which another module's enum may share
-        subject_enum := extract_base_type_name(get_type_info(target_type).name)
-        if written_name(subject_enum) == type_name and subject_enum != type_name:
-            type_name = subject_enum
-            set_node_value(pat_idx, type_name + "." + variant_name)
-    if enum_tid < 0 and not type_name.contains("."):
-        enum_tid = lookup_type_id(type_name)
-    if enum_tid < 0 and type_name.contains("."):
-        enum_tid = resolve_type_by_module_basename(type_name)
-    # a generic enum registers only its instances (Opt[Int]), never the bare
-    # base, so a pattern's `Opt.Some` finds nothing by name and used to die
-    # here with "unknown type". the subject already names the instance, and
-    # its base name says whether the pattern is talking about that same enum
-    # — so resolve the pattern against the subject. a pattern naming a
-    # DIFFERENT enum keeps its table lookup and still fails the mismatch
-    # check below.
-    if target_type >= 0:
-        einfo := get_type_info(target_type)
-        if einfo.kind == "enum" and pattern_names_generic(type_name, extract_base_type_name(einfo.name)):
-            enum_tid = target_type
+    target_type := pattern_subject_type(pat.kind, expected_type)
+    type_name := pattern_type_name(parts.0, target_type)
+    if type_name != parts.0:
+        set_node_value(pat_idx, type_name + "." + variant_name)
+    enum_tid := pattern_named_type(type_name, target_type)
     if enum_tid < 0:
         report_error_at(pat_idx, "E202", "unknown type: " + type_name)
         return
@@ -9901,6 +10125,70 @@ fn check_variant_pattern_match(pat_idx: Int, pat: Node, expected_type: Int, scop
         vidx += 1
     if found == false:
         report_error_at_name(pat_idx, "E212", type_name + " has no variant '" + variant_name + "'")
+
+# a struct pattern is written the way the struct is made: `Point(0, y)` has a
+# pattern for every field in order, and `Point(x: 0)` names the ones it tests.
+# afterwards its children are one pattern for each field in order, with a wildcard
+# for a field that it leaves out.
+fn check_struct_pattern_match(pat_idx: Int, pat: Node, expected_type: Int, scope_id: Int):
+    target_type := pattern_subject_type(pat.kind, expected_type)
+    type_name := pattern_type_name(pat.value, target_type)
+    struct_tid := pattern_named_type(type_name, target_type)
+    if struct_tid < 0:
+        report_error_at(pat_idx, "E202", "unknown type: " + type_name)
+        return
+    info := get_type_info(struct_tid)
+    if info.kind != "struct":
+        fix := if info.kind == "enum": "name a variant, as in {type_name}.{info.variants.first().unwrap_or("Variant")}" else: "match the value itself"
+        report_error_with_fix_at(pat_idx, "E228", type_name + " is not a struct", fix)
+        return
+    if struct_tid != target_type:
+        report_error_at(pat_idx, "E228", "struct pattern type " + type_name + " does not match expected type " + type_text(expected_type))
+        return
+    fields := struct_pattern_fields(pat_idx, pat, type_name, info)
+    if fields.len() < pat.children.len():
+        pattern_rejected = true
+    mut slots: List[Int] := []
+    for field, i in info.fields:
+        slot := fields.get_default(field, -1)
+        if slot >= 0 and node_kind(slot) != "pat_wildcard":
+            check_pattern_field(slot, struct_tid, info, i)
+        slots.push(if slot >= 0: slot else: add_node("pat_wildcard", "_", [], pat.line, pat.col))
+    replace_node(pat_idx, pat.kind, type_name, slots)
+    for slot, i in slots:
+        check_nested_pattern_match(slot, info.field_types[i], scope_id)
+
+# the pattern for each field that a struct pattern gives.
+fn struct_pattern_fields(pat_idx: Int, pat: Node, type_name: String, info: TypeInfo) -> Map[String, Int]:
+    mut fields: Map[String, Int] := {}
+    is_named := pat.children.len() > 0 and node_kind(pat.children[0]) == "pat_field"
+    if not is_named and pat.children.len() != info.fields.len():
+        report_error_with_fix_at(pat_idx, "E213", "{type_name} has {info.fields.len()} fields, but pattern has {pat.children.len()}", "name the fields to test, as in {type_name}({info.fields.first().unwrap_or("field")}: ...)")
+        return fields
+    for child, i in pat.children:
+        node := get_node(child)
+        name := if is_named: node.value else: info.fields[i]
+        if (node.kind == "pat_field") != is_named:
+            report_error_at(child, "E243", type_name + ": cannot mix positional and named fields")
+        elif not info.fields.contains(name):
+            report_error_at(child, "E240", type_name + " has no field '" + name + "'")
+        elif fields.contains_key(name):
+            report_error_at(child, "E241", type_name + ": field '" + name + "' matched more than once")
+        else:
+            fields.insert(name, if is_named: node.children[0] else: child)
+    return fields
+
+# whether a pattern may read a field: the field is visible here, and a plain read
+# is all it takes.
+fn check_pattern_field(at: Int, struct_tid: Int, info: TypeInfo, i: Int):
+    name := info.fields[i]
+    guard := struct_field_guard_of(struct_tid, name)
+    if not check_field_visible(at, struct_tid, info, i):
+        return
+    if guard != "":
+        report_error_with_fix_at(at, "E271", "'" + name + "' is guarded by '" + guard + "', and a pattern takes no lock", "read the field inside `locked`, and match the value")
+    elif is_weak_field(struct_tid, name):
+        report_error_with_fix_at(at, "E228", "'" + name + "' is a weak field, which a pattern cannot read", "read the field first, and match the value")
 
 fn check_tuple_pattern_match(pat: Node, expected_type: Int, scope_id: Int):
     info := get_type_info(expected_type)
@@ -9938,17 +10226,23 @@ fn check_nested_pattern_match(sub_pat: Int, slot_type: Int, scope_id: Int):
 # lambda expression
 # ---------------------------------------------------------------
 
-fn check_lambda_expression(node: Node, scope_id: Int) -> Int:
+fn check_lambda_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
     # children: params..., body (last child is the expression body or body node)
     mut params: List[Int] := []
     lambda_scope := create_scope(scope_id)
     mut body_idx := -1
     # -1 when the lambda declares no return type, which is the common case
     mut declared_return := -1
+    if node.value == METHOD_VALUE:
+        type_method_value(node_idx, scope_id)
     for child in node.children:
         cn := get_node(child)
         if cn.kind == "param":
-            if cn.children.len() > 0:
+            if node.value == METHOD_VALUE:
+                ptid := c_get_expr_type(child)
+                params.push(ptid)
+                define_binding_at(lambda_scope, cn.value, ptid, false, child)
+            elif cn.children.len() > 0:
                 ptid := resolve_type_implementation(cn.children[0])
                 params.push(ptid)
                 pname := extract_binding_name(cn.value)
@@ -10126,6 +10420,9 @@ fn note_literal_target(value_idx: Int, target_tid: Int):
     # it is stored into
     if kind == "lambda":
         target := get_type_info(target_tid)
+        if node_value(value_idx) == METHOD_VALUE:
+            literal_targets.insert(value_idx, target_tid)
+            return
         parts := get_node(value_idx).children
         returns := parts.filter(fn(part: Int) => node_kind(part) == "returns")
         if target.kind == "function" and returns.is_empty() and parts.len() > 0:
@@ -11069,7 +11366,7 @@ pub struct CheckerSnapshot:
     pub checked_module_paths: Map[String, Bool]
     pub generic_inference_subst: Map[String, Int]
     pub last_branch_value_expr: Int
-    pub variant_binding_rejected: Bool
+    pub pattern_rejected: Bool
     pub active_subst_params: List[String]
     pub active_subst_args: List[Int]
     pub generic_call_subst: Map[Int, String]
@@ -11154,7 +11451,7 @@ pub fn take_checker_snapshot() -> CheckerSnapshot:
         checked_module_paths: checked_module_paths.copy(),
         generic_inference_subst: generic_inference_subst.copy(),
         last_branch_value_expr: last_branch_value_expr,
-        variant_binding_rejected: variant_binding_rejected,
+        pattern_rejected: pattern_rejected,
         active_subst_params: active_subst_params.copy(),
         active_subst_args: active_subst_args.copy(),
         generic_call_subst: generic_call_subst.copy(),
@@ -11240,7 +11537,7 @@ pub fn restore_checker_snapshot(s: CheckerSnapshot):
     checked_module_paths = s.checked_module_paths.copy()
     generic_inference_subst = s.generic_inference_subst.copy()
     last_branch_value_expr = s.last_branch_value_expr
-    variant_binding_rejected = s.variant_binding_rejected
+    pattern_rejected = s.pattern_rejected
     active_subst_params = s.active_subst_params.copy()
     active_subst_args = s.active_subst_args.copy()
     generic_call_subst = s.generic_call_subst.copy()
@@ -11302,6 +11599,9 @@ pub fn restore_checker_snapshot(s: CheckerSnapshot):
     checker_lambda_scope = s.checker_lambda_scope
     lambda_inferred_return = s.lambda_inferred_return
     checking_direct_callee_idx = -1
+    checking_receiver_idx = -1
+    waiting_aliases = {}
+    settling_aliases = {}
     checking_tail_match_node = -1
     checking_tail_match_return_type = -1
     checking_indexed_base_idx = -1

@@ -1,0 +1,188 @@
+# two selects meet on an unbuffered channel, like any sender and receiver. each value
+# arrives once, whichever side comes first and whatever else the selects wait for.
+import std.concurrent as concurrent
+
+struct Parcel:
+    name: String
+
+impl Drop for Parcel:
+    fn drop():
+        print("  dropped {self.name}")
+
+fn send_in_select(ch: Channel[Int], other: Channel[Int], first: Int, count: Int) -> Int:
+    mut sent := 0
+    for i in 0..count:
+        select:
+            ch.send(first + i) =>
+                sent += 1
+            got := other.recv() =>
+                print("never: {got.unwrap_or(-1)}")
+            timeout 20000 =>
+                print("a send timed out")
+    return sent
+
+fn send_plainly(ch: Channel[Int], first: Int, count: Int) -> Int:
+    for i in 0..count:
+        ch.send(first + i)
+    return count
+
+# the sum of what one receiver got until the stop came
+fn sum_in_select(ch: Channel[Int], stop: Channel[Int]) -> Int:
+    mut sum := 0
+    while true:
+        select:
+            got := ch.recv() =>
+                sum += got.unwrap_or(0)
+            _ := stop.recv() =>
+                return sum
+            timeout 20000 =>
+                print("a receive timed out")
+                return sum
+    return sum
+
+fn sum_plainly(ch: Channel[Int]) -> Int:
+    mut sum := 0
+    while let got = ch.recv():
+        sum += got
+    return sum
+
+fn many_to_many():
+    ch := Channel[Int]()
+    stop := Channel[Int]()
+    quiet := Channel[Int]()
+    receivers := [spawn sum_in_select(ch, stop), spawn sum_in_select(ch, stop), spawn sum_in_select(ch, stop)]
+    senders := [spawn send_in_select(ch, quiet, 0, 1000), spawn send_in_select(ch, quiet, 1000, 1000), spawn send_plainly(ch, 2000, 1000)]
+    mut sent := 0
+    for sender in senders:
+        sent += await sender
+    stop.close()
+    mut sum := 0
+    for receiver in receivers:
+        sum += await receiver
+    print("sent {sent}, sum {sum}")
+
+fn selects_to_plain_receivers():
+    ch := Channel[Int]()
+    quiet := Channel[Int]()
+    receivers := [spawn sum_plainly(ch), spawn sum_plainly(ch)]
+    senders := [spawn send_in_select(ch, quiet, 0, 500), spawn send_in_select(ch, quiet, 500, 500)]
+    for sender in senders:
+        await sender
+    ch.close()
+    mut sum := 0
+    for receiver in receivers:
+        sum += await receiver
+    print("sum {sum}")
+
+# each of these waits to send to the next one or to receive from the one before
+fn link(before: Channel[Int], next: Channel[Int], rounds: Int) -> Int:
+    mut balance := 0
+    for _ in 0..rounds:
+        select:
+            next.send(1) =>
+                balance -= 1
+            got := before.recv() =>
+                balance += got.unwrap_or(0)
+            timeout 50 =>
+                return balance
+    return balance
+
+fn ring():
+    channels := [Channel[Int](), Channel[Int](), Channel[Int](), Channel[Int]()]
+    links := [
+        spawn link(channels[0], channels[1], 2000), spawn link(channels[1], channels[2], 2000),
+        spawn link(channels[2], channels[3], 2000), spawn link(channels[3], channels[0], 2000)
+    ]
+    mut balance := 0
+    for task in links:
+        balance += await task
+    print("balance {balance}")
+
+fn count_calls(calls: List[String], name: String, ch: Channel[Parcel]) -> Channel[Parcel]:
+    calls.push(name)
+    return ch
+
+fn parcel(calls: List[String], name: String) -> Parcel:
+    calls.push(name)
+    return Parcel(name + "")
+
+# the channels and values are evaluated once, in order, however long the wait is. a value
+# that isn't sent goes when the select ends.
+fn operands():
+    calls: List[String] := []
+    full := Channel[Parcel](1)
+    full.send(Parcel("queued"))
+    select:
+        count_calls(calls, "full", full).send(parcel(calls, "unsent")) => print("never")
+        got := count_calls(calls, "empty", Channel[Parcel]()).recv() => print("never")
+        timeout 30 => print("timed out after {calls}")
+    if let first = full.try_recv():
+        print("  received {first.name}")
+
+fn answer(ch: Channel[Int], ms: Int, value: Int) -> Bool:
+    sleep(ms)
+    return ch.send(value)
+
+fn close_later(ch: Channel[Int], ms: Int) -> Bool:
+    sleep(ms)
+    return ch.close()
+
+fn wait_for_either(a: Channel[Int], b: Channel[Int]) -> String:
+    return select:
+        got := a.recv() => "a {got.unwrap_or(-1)}"
+        got := b.recv() => "b {got.unwrap_or(-1)}"
+
+# a select without a timeout is woken by a buffered send, by an unbuffered one and by a close
+fn woken():
+    buffered := Channel[Int](4)
+    unbuffered := Channel[Int]()
+    first := spawn answer(buffered, 20, 1)
+    print(wait_for_either(unbuffered, buffered))
+    second := spawn answer(unbuffered, 20, 2)
+    print(wait_for_either(unbuffered, buffered))
+    third := spawn close_later(unbuffered, 20)
+    print(wait_for_either(unbuffered, buffered))
+    print("{await first} {await second} {await third}")
+
+# try_send and try_recv meet a waiting select too
+fn tries():
+    ch := Channel[Int]()
+    quiet := Channel[Int]()
+    receiver := spawn sum_in_select(ch, quiet)
+    while not ch.try_send(5):
+        sleep(1)
+    quiet.close()
+    print("sum {await receiver}")
+    sender := spawn send_in_select(ch, Channel[Int](), 9, 1)
+    mut got := ch.try_recv()
+    while got == none:
+        sleep(1)
+        got = ch.try_recv()
+    print("got {got.unwrap_or(0)}, sent {await sender}")
+
+# the same channel in two arms of one select, which doesn't meet itself
+fn alone():
+    ch := Channel[Int]()
+    picked := select:
+        ch.send(1) => "sent"
+        got := ch.recv() => "received"
+        timeout 20 => "nobody else"
+    print(picked)
+
+fn first_of(a: Channel[Int], b: Channel[Int]) -> Int:
+    select:
+        got := a.recv() => return got.unwrap_or(0)
+        got := b.recv() => return got.unwrap_or(0) * 10
+
+fn main():
+    many_to_many()
+    selects_to_plain_receivers()
+    ring()
+    operands()
+    print("after the operands")
+    woken()
+    tries()
+    alone()
+    ready := Channel[Int](1)
+    ready.send(4)
+    print("{first_of(Channel[Int](), ready)}")

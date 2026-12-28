@@ -1217,23 +1217,21 @@ fn parse_match_arm() -> Int:
         mut guard_children: List[Int] := [guard_expr]
         children.push(add_node_from_mark("guard", "", guard_children, guard_mark))
 
-    expect("fat_arrow")
-
-    # body: a block, or one line. an inline return, fail, break or continue is a
-    # one-statement block, so `Err(e) => fail e` reads the way the block form does
-    if check("newline"):
-        children.push(parse_block())
-    elif check("kw_return") or check("kw_fail") or check("kw_break") or check("kw_continue"):
-        stmt := parse_statement()
-        children.push(add_node_at_node("block", "", [stmt], stmt))
-    else:
-        children.push(parse_inline_arm_body())
+    children.push(parse_arm_body())
 
     return add_node_from_mark("arm", "", children, mark)
 
-# the rest of an arm that fits on its line: a value, or an assignment, which is a
-# block of one statement
-fn parse_inline_arm_body() -> Int:
+# what follows an arm's pattern or channel operation: a block, or one line with a
+# value or a statement. an inline return, fail, break or continue is a
+# one-statement block, so `Err(e) => fail e` reads the way the block form does, and
+# so is an assignment.
+fn parse_arm_body() -> Int:
+    expect("fat_arrow")
+    if check("newline"):
+        return parse_block()
+    if check("kw_return") or check("kw_fail") or check("kw_break") or check("kw_continue"):
+        stmt := parse_statement()
+        return add_node_at_node("block", "", [stmt], stmt)
     body := parse_expr_stmt_or_assignment()
     kind := if node_kind(body) == "assignment": "block" else: "body"
     return add_node_at_node(kind, "", [body], body)
@@ -1257,34 +1255,24 @@ fn parse_select_arm() -> Int:
     mark := current_token_position
     if check("kw_default"):
         advance_token()
-        expect("fat_arrow")
-        return add_node_from_mark("select_default_arm", "", parse_select_arm_body(), mark)
+        return add_node_from_mark("select_default_arm", "", [parse_arm_body()], mark)
 
     if check("kw_timeout"):
         advance_token()
         timeout_expr := parse_expression()
-        expect("fat_arrow")
-        mut children := [timeout_expr]
-        children.extend(parse_select_arm_body())
-        return add_node_from_mark("select_timeout_arm", "", children, mark)
+        return add_node_from_mark("select_timeout_arm", "", [timeout_expr, parse_arm_body()], mark)
 
-    if check("identifier") and _peek_ahead_kind(1) == "colon_eq":
+    # `_` binds no name
+    is_unnamed := check("underscore")
+    if (check("identifier") or is_unnamed) and _peek_ahead_kind(1) == "colon_eq":
         name_tok := advance_token()
         advance_token()
         recv_expr := parse_expression()
-        expect("fat_arrow")
-        mut children := [recv_expr]
-        children.extend(parse_select_arm_body())
-        return add_node_from_mark("select_recv_arm", name_tok.value, children, mark)
+        name := if is_unnamed: "" else: name_tok.value
+        return add_node_from_mark("select_recv_arm", name, [recv_expr, parse_arm_body()], mark)
 
     send_expr := parse_expression()
-    expect("fat_arrow")
-    mut children := [send_expr]
-    children.extend(parse_select_arm_body())
-    return add_node_from_mark("select_send_arm", "", children, mark)
-
-fn parse_select_arm_body() -> List[Int]:
-    return [if check("newline"): parse_block() else: parse_inline_arm_body()]
+    return add_node_from_mark("select_send_arm", "", [send_expr, parse_arm_body()], mark)
 
 fn parse_lambda() -> Int:
     mark := current_token_position
@@ -1350,15 +1338,22 @@ fn parse_lambda_param() -> Int:
             modifiers = modifiers + " ref"
         else:
             modifiers = "ref"
-    name_tok := expect("identifier")
+    mut name := ""
+    if check("underscore"):
+        # a parameter that the body does not use. each gets a name that no source can
+        # spell twice, so `fn(_, _)` has two parameters.
+        advance_token()
+        name = "__unused_{tok_line(mark)}_{tok_col(mark)}"
+    else:
+        name = expect("identifier").value
 
     mut children: List[Int] := []
     if match_tok("colon"):
         children.push(parse_type_expr())
 
     if modifiers.len() > 0:
-        return add_node_from_mark("param", name_tok.value + " " + modifiers, children, mark)
-    return add_node_from_mark("param", name_tok.value, children, mark)
+        name = name + " " + modifiers
+    return add_node_from_mark("param", name, children, mark)
 
 fn parse_string_interpolation() -> Int:
     mark := current_token_position
@@ -1555,6 +1550,26 @@ fn parse_range_bound() -> Int:
     expect("int_lit")
     return add_leaf_from_mark("pat_int", val, mark)
 
+# the patterns in the brackets of a tuple, a variant or a struct, up to the `)`.
+# a struct pattern may name its fields, as in `Point(x: 0)`.
+fn parse_pattern_list(may_name_fields: Bool) -> List[Int]:
+    expect("lparen")
+    mut patterns: List[Int] := []
+    if not check("rparen"):
+        patterns.push(parse_listed_pattern(may_name_fields))
+        while match_tok("comma"):
+            patterns.push(parse_listed_pattern(may_name_fields))
+    expect("rparen")
+    return patterns
+
+fn parse_listed_pattern(may_name_fields: Bool) -> Int:
+    if not may_name_fields or not check("identifier") or _peek_ahead_kind(1) != "colon":
+        return parse_pattern_alternatives()
+    mark := current_token_position
+    field := advance_token()
+    expect("colon")
+    return add_node_from_mark("pat_field", field.value, [parse_pattern_alternatives()], mark)
+
 fn parse_pattern_nested() -> Int:
     # token via _cur_tok_kind/_cur_tok_value
     mark := current_token_position
@@ -1636,6 +1651,12 @@ fn parse_pattern_nested() -> Int:
             hi_node := parse_range_bound()
             mut range_children: List[Int] := [lo_node, hi_node]
             return add_node_from_mark("pat_range", range_kind, range_children, mark)
+        # struct pattern: Type(fields)
+        if check("lparen"):
+            mut struct_name := type_tok.value
+            if from_import_renames.contains_key(struct_name):
+                struct_name = from_import_alias_receiver(struct_name) + "." + from_import_renames[struct_name]
+            return add_node_from_mark("pat_struct", struct_name, parse_pattern_list(true), mark)
         # variant pattern: Type.Variant or Type.Variant(fields), with the
         # enum optionally named through a module alias: alias.Type.Variant;
         # or module-qualified constant range pattern: `mod.LO..=mod.HI`
@@ -1652,6 +1673,9 @@ fn parse_pattern_nested() -> Int:
                 hi_node := parse_range_bound()
                 mut range_children: List[Int] := [lo_node, hi_node]
                 return add_node_from_mark("pat_range", range_kind, range_children, mark)
+            # a struct named through a module alias: alias.Type(fields)
+            if check("lparen") and import_aliases.contains_key(type_tok.value):
+                return add_node_from_mark("pat_struct", type_tok.value + "." + variant_tok.value, parse_pattern_list(true), mark)
             mut enum_name := type_tok.value
             if check("dot"):
                 # the first name was a module alias: keep it on the enum, so
@@ -1662,34 +1686,17 @@ fn parse_pattern_nested() -> Int:
             elif from_import_renames.contains_key(enum_name):
                 enum_name = from_import_alias_receiver(enum_name) + "." + from_import_renames[enum_name]
 
+            mut fields: List[Int] := []
             if check("lparen"):
-                advance_token()
-                mut fields: List[Int] := []
-                if not check("rparen"):
-                    fields.push(parse_pattern_alternatives())
-                    while match_tok("comma"):
-                        fields.push(parse_pattern_alternatives())
-                expect("rparen")
-                pat := add_node_from_mark("pat_variant", enum_name + "." + variant_tok.value, fields, mark)
-                set_node_name_position(pat, variant_tok.line, variant_tok.column)
-                return pat
-
-            mut empty: List[Int] := []
-            pat := add_node_from_mark("pat_variant", enum_name + "." + variant_tok.value, empty, mark)
+                fields = parse_pattern_list(false)
+            pat := add_node_from_mark("pat_variant", enum_name + "." + variant_tok.value, fields, mark)
             set_node_name_position(pat, variant_tok.line, variant_tok.column)
             return pat
 
         return add_leaf_with_position("pat_binding", type_tok.value)
 
     if _cur_tok_kind() == "lparen":
-        advance_token()
-        mut patterns: List[Int] := []
-        if not check("rparen"):
-            patterns.push(parse_pattern_alternatives())
-            while match_tok("comma"):
-                patterns.push(parse_pattern_alternatives())
-        expect("rparen")
-        return add_node_from_mark("pat_tuple", "", patterns, mark)
+        return add_node_from_mark("pat_tuple", "", parse_pattern_list(false), mark)
 
     # unexpected token: report it (an err token already was) and advance,
     # so the caller's loop cannot spin on it
@@ -1797,6 +1804,11 @@ fn skip_nested_block() -> Int:
     report_nesting_overflow("blocks nested too deep: more than {max_block_depth} levels")
     nesting_overflow = false
     skip_newlines()
+    skip_indented_block()
+    return add_leaf_with_position("error", "blocks nested too deep")
+
+# skip a block whole, from its indent through the dedent that closes it
+fn skip_indented_block():
     mut open := 0
     while not check("eof"):
         kind := _cur_tok_kind()
@@ -1807,7 +1819,6 @@ fn skip_nested_block() -> Int:
             open -= 1
             if open <= 0:
                 break
-    return add_leaf_with_position("error", "blocks nested too deep")
 
 fn parse_statement() -> Int:
     # token via _cur_tok_kind/_cur_tok_value
@@ -2437,6 +2448,20 @@ fn skip_to_line_end():
     while not check("newline") and not check("eof") and not check("dedent"):
         advance_token()
 
+# a line at the top level that starts no declaration: report it once and skip it,
+# with the block indented under it.
+fn skip_stray_declaration() -> Int:
+    # an err token was already reported by report_lexer_error_tokens
+    if not check("err"):
+        parser_report_error_at_next("E242", "expected declaration", "")
+    if not check("indent"):
+        advance_token()
+        skip_to_line_end()
+        match_tok("newline")
+    if check("indent"):
+        skip_indented_block()
+    return add_leaf_with_position("error", "expected declaration")
+
 fn parse_top_level_decl() -> Int:
     is_pub := match_tok("kw_pub")
 
@@ -2470,15 +2495,9 @@ fn parse_top_level_decl() -> Int:
         elif _peek_ahead_kind(1) == "colon" and looks_like_binding():
             decl = parse_binding()
         else:
-            parser_report_error_here("E242", "expected declaration", "")
-            advance_token()
-            decl = add_leaf_with_position("error", "expected declaration")
+            decl = skip_stray_declaration()
     else:
-        # an err token was already reported by report_lexer_error_tokens
-        if cur_kind != "err":
-            parser_report_error_here("E242", "expected declaration", "")
-        advance_token()
-        decl = add_leaf_with_position("error", "expected declaration")
+        decl = skip_stray_declaration()
 
     if is_threadlocal:
         mut tl_children: List[Int] := [decl]
@@ -2927,13 +2946,11 @@ fn parse_impl_decl() -> Int:
 fn parse_type_alias_decl() -> Int:
     advance_token()
     name_tok := expect("identifier")
-    generics := parse_optional_generic_params()
+    if check("lbracket"):
+        parser_report_error_at_next("E240", "a type alias takes no type parameters", "write the type arguments, as in `type Names = List[String]`, or declare a generic struct")
+        parse_generic_params()
     expect("eq")
-    type_node := parse_type_expr()
-    mut children: List[Int] := [type_node]
-    # store generic_param nodes for generic type aliases
-    children.extend(generics)
-    idx := add_node_with_position("type_alias", name_tok.value, children)
+    idx := add_node_with_position("type_alias", name_tok.value, [parse_type_expr()])
     set_node_name_position(idx, name_tok.line, name_tok.column)
     return idx
 

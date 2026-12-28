@@ -108,6 +108,19 @@ pub(crate) fn sleep_task(ms: i64, _task: usize) {
     std::thread::sleep(std::time::Duration::from_millis(ms as u64));
 }
 
+/// let other tasks run, and return to green task `task` soon. there is no timer
+/// heap here to wake it at `at`, so the caller checks what it waits for each
+/// time.
+pub(crate) fn park_until(at: std::time::Instant, task: usize) {
+    let left = at.saturating_duration_since(std::time::Instant::now());
+    {
+        let _native = crate::cycle::native_bracket();
+        std::thread::sleep(left.min(std::time::Duration::from_millis(1)));
+    }
+    crate::concurrency::green::wake(task);
+    crate::concurrency::green::park_current(task);
+}
+
 /// no-op: without a reactor there is no per-fd registration to tear down. the
 /// linux build cleans up parked waiters here; a `poll` wait owns its fd for the
 /// length of one call and leaves nothing behind.

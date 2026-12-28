@@ -26,7 +26,8 @@ from ir_common import ir_global_storage_symbol, ir_import_target_name, ir_push_s
 pub struct IrEmitHooks:
     pub emit_expr: fn(Int) -> Int
     pub emit_value: fn(Int) -> Int
-    pub emit_block: fn(Int) -> Int
+    # a block, and the pattern that has just bound names for it or -1
+    pub emit_block: fn(Int, Int) -> Int
     pub emit_ret: fn(Int)
 
 ## callbacks handed to decode lowering for expressions, target-typed values,
@@ -489,7 +490,8 @@ pub mut ir_defer_nodes: List[Int] := []
 pub mut ir_defer_is_err: List[Int] := []
 ## loop-variable slot snapshot in force where each defer was registered.
 pub mut ir_defer_loop_slots: List[Map[String, String]] := []
-## hidden mutex slot name for locked-stmt unlock defers, or "" for AST defers.
+## the slot an entry without a statement works on: the hidden mutex a `locked` block
+## unlocks, or the name a block releases. "" for AST defers.
 pub mut ir_defer_unlock_slots: List[String] := []
 ## block-scope start offsets into ir_defer_nodes.
 pub mut ir_defer_scope_starts: List[Int] := []
@@ -1173,6 +1175,21 @@ pub fn ir_defer_register_unlock_borrowed(slot: String):
     ir_defer_is_err.push(0)
     ir_defer_loop_slots.push({})
     ir_defer_unlock_slots.push(slot)
+
+## the entry of a name whose value is released when the block that binds it ends.
+pub IR_DEFER_RELEASE := -3
+
+## release the value of `name` when the innermost block ends. a function's exit
+## leaves that to its cleanup, which knows what the return hands over.
+pub fn ir_defer_register_release(name: String):
+    ir_defer_nodes.push(IR_DEFER_RELEASE)
+    ir_defer_is_err.push(0)
+    ir_defer_loop_slots.push({})
+    ir_defer_unlock_slots.push(name)
+
+## whether a `locked` block around this point holds its mutex.
+pub fn ir_defer_holds_lock() -> Bool:
+    return ir_defer_nodes.contains(-1) or ir_defer_nodes.contains(-2)
 
 ## record loop-entry defer and in-flight depths so break/continue clean up loop-local scopes.
 pub fn ir_defer_loop_enter():

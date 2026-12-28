@@ -46,8 +46,9 @@ of structs still holds the same structs.
 
 ## When a value is freed
 
-A name holds on to its value until the function returns. That's true even for a
-name you made inside an `if` or a loop body:
+A name lets go of its value at the end of the block it was made in, whether the
+block ends normally, by a `break` or a `continue`, or with a `return`. If nothing
+else holds the value, it's freed there:
 
 ```pith
 struct Lease:
@@ -70,15 +71,20 @@ fn main():
 
 ```
 using db-1
-after the block
 released db-1
+after the block
 back in main
 ```
 
-In a loop, each pass replaces the value from the one before, so they don't pile up.
+Names made in the same block go in reverse order, the last one first, and after
+the block's `defer`s.
 
-If you need something released sooner, put the work in its own function, or close it
-yourself.
+Two things wait a little longer:
+
+- A value whose release runs no `drop` is only memory, so the compiler can keep it
+  until the function returns.
+- A name made while a `locked` block holds its mutex keeps its value until the
+  function returns, after the unlock. Its `drop` may need the same lock.
 
 ## Break a loop with `weak`
 

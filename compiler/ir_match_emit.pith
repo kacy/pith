@@ -121,11 +121,11 @@ fn ir_emit_match_arm_enter(arm: IrMatchArm, subj_r: Int, subj_type: String, subj
 # emit one arm's body as the function's return value. an expression body
 # goes through the full return contract (hooks.emit_ret is ir_emit_return_value):
 # defers, borrow retain, optional/result wrap, and tracked local cleanup.
-fn ir_emit_match_arm_return(body_idx: Int, hooks: IrEmitHooks):
-    if get_node(body_idx).kind == "block":
-        hooks.emit_block(body_idx)
+fn ir_emit_match_arm_return(arm: IrMatchArm, hooks: IrEmitHooks):
+    if node_kind(arm.body_idx) == "block":
+        hooks.emit_block(arm.body_idx, arm.pat_idx)
         return
-    hooks.emit_ret(unwrap_arm_expr(body_idx))
+    hooks.emit_ret(unwrap_arm_expr(arm.body_idx))
     # emit_ret already sets this on every exit path; kept as belt-and-braces
     # because emit_ret is a caller-supplied callback.
     ir_last_was_ret = true
@@ -355,7 +355,7 @@ pub fn ir_emit_match_return(node: Node, hooks: IrEmitHooks, subj_owned: Bool, al
     while i < node.children.len():
         arm := ir_parse_match_arm(get_node(node.children[i]))
         next_l := ir_emit_match_arm_enter(arm, subj_r, subj_type, subj_release, alias_release, hooks, alias_track)
-        ir_emit_match_arm_return(arm.body_idx, hooks)
+        ir_emit_match_arm_return(arm, hooks)
         if alias_release.len() > 0:
             alias_track(subj_r, alias_release, false)
             if not ir_last_was_ret:
@@ -776,12 +776,12 @@ fn ir_emit_pattern_bindings(pat_idx: Int, subj_r: Int, subj_type: String, counte
                 slot_r := ir_emit_pattern_slot(pat.kind, value_r, i, kinds, "__payload")
                 ir_emit_pattern_bindings(sub_idx, slot_r, kind, true)
 
-## emit one arm's body into `result_temp` (or run a block body).
-pub fn ir_emit_match_arm_body(body_idx: Int, result_temp: String, hooks: IrEmitHooks):
-    if get_node(body_idx).kind == "block":
-        hooks.emit_block(body_idx)
+# emit one arm's body into `result_temp` (or run a block body).
+fn ir_emit_match_arm_body(arm: IrMatchArm, result_temp: String, hooks: IrEmitHooks):
+    if node_kind(arm.body_idx) == "block":
+        hooks.emit_block(arm.body_idx, arm.pat_idx)
         return
-    val_r := hooks.emit_value(unwrap_arm_expr(body_idx))
+    val_r := hooks.emit_value(unwrap_arm_expr(arm.body_idx))
     ir_emit("store {result_temp} {val_r}")
     ir_last_was_ret = false
 
@@ -815,7 +815,7 @@ pub fn ir_emit_match_expr(node: Node, hooks: IrEmitHooks, subj_owned: Bool, valu
         next_l := ir_emit_match_arm_enter(arm, subj_r, subj_type, subj_release, alias_release, hooks, alias_track)
         if get_node(arm.body_idx).kind != "block":
             stored_result = true
-        ir_emit_match_arm_body(arm.body_idx, result_temp, hooks)
+        ir_emit_match_arm_body(arm, result_temp, hooks)
         if alias_release.len() > 0:
             alias_track(subj_r, alias_release, false)
             # the arm's value is in the temp with a count of its own

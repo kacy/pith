@@ -882,8 +882,19 @@ task on drop) implement `Drop`. What each io type releases is listed in
 docs/io_foundation.md, and the full set across std is in
 docs/destructors_roadmap.md ("stage 2").
 
+A local's count is released by the function's exit cleanup, in reverse order
+of binding. A name bound in a nested block releases its count at the end of the
+block instead when its type can reach a user `Drop` (`ir_node_type_may_drop`).
+That release is an entry on the defer stack (`ir_defer_register_release`), so
+it runs in order with the block's `defer`s on a fall-through, a `break` and a
+`continue`. It works like a rebind to nothing: it empties the slot, so the exit
+cleanup that a `return` or a failure runs finds nothing left there. A name
+bound while a `locked` block holds its mutex gets no entry, because its `drop`
+may take the same lock.
+
 `tests/cases/test_drop_hook` pins where the hook fires (scope exit, a
 rebind, a list or a struct field dying, a value returned to a caller),
+`tests/cases/test_drop_block_end` every way out of a nested block,
 `tests/cases/test_drop_lend` what a `drop` body may still do with `self`,
 `tests/cases/test_drop_generic` the same points for a generic struct over
 several type arguments and across modules,

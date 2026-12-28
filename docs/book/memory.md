@@ -16,7 +16,7 @@ The price is the counting itself, which is a little work each time a value is
 stored or dropped. The compiler removes the counts it can prove it doesn't need.
 
 It also means cleanup happens at a predictable moment. A name lets go of its value
-when the function returns, and a file closes when the last thing using it lets go.
+at the end of its block, and a file closes when the last thing using it lets go.
 Still, call `close()` or use `defer` when the timing matters.
 
 ## The case it can't handle

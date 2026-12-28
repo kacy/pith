@@ -273,7 +273,7 @@ pub(super) fn enqueue_fresh(id: TaskId) {
 /// (`worker_loop`), so one side always sees the other.
 pub(super) fn wake_searcher() {
     let sched = scheduler();
-    let n = sched.workers.len();
+    let n = sched.size;
     // Fast-path read-only checks before taking a locked CAS on `searching`:
     // - If all configured workers are already started, we only need to wake a
     //   parked worker when `parked_workers > 0` and no searcher is active.

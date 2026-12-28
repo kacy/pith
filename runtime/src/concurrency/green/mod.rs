@@ -76,7 +76,7 @@ mod wake;
 mod worker;
 
 use fiber::*;
-use hold::{is_held, note_slow_call};
+use hold::{is_held, leave_pool, note_slow_call, rejoin_pool, start_spare_worker, SPARE_WORKERS};
 use preempt::*;
 use queues::*;
 use run::*;
@@ -110,6 +110,9 @@ pub(crate) mod word {
 struct Scheduler {
     /// every task's `SyncBlock`, indexed by task id.
     sync: SyncArena,
+    /// how many workers the pool runs. `workers` has `SPARE_WORKERS` more, and one of
+    /// those starts when every other is stuck in a call (see `hold`).
+    size: usize,
     workers: Vec<Worker>,
     injector: CacheLine<StealQueue>,
     /// workers looking for fresh work in other workers' queues. a fresh spawn
@@ -124,7 +127,7 @@ struct Scheduler {
     /// `idle_wait`). checked with `SeqCst` in `wake_searcher` so spawns skip
     /// the `searching` CAS and worker scan whenever every worker is already awake.
     parked_workers: CacheLine<AtomicUsize>,
-    /// number of OS worker threads started so far (`0..=workers.len()`).
+    /// number of OS worker threads started so far (`0..=size`, plus the spares).
     /// workers start lazily on demand in `wake_searcher` so short-lived
     /// programs do not spawn and tear down `nproc` OS threads for 1 task.
     started_workers: CacheLine<AtomicUsize>,
@@ -178,6 +181,10 @@ thread_local! {
     /// choose between parking the task and waiting on a condvar, which is
     /// what lets one channel serve both kinds of waiter.
     static CURRENT_TASK: Cell<Option<TaskId>> = const { Cell::new(None) };
+
+    /// the task that C called back from (see `callback.rs`). `CURRENT_TASK` is `None`
+    /// for that long.
+    static SUSPENDED_TASK: Cell<Option<TaskId>> = const { Cell::new(None) };
 }
 
 // ---------------------------------------------------------------------------
@@ -234,12 +241,47 @@ pub(crate) fn current_task() -> Option<TaskId> {
     CURRENT_TASK.with(|c| c.get())
 }
 
+/// the green task whose stack this thread is on: `current_task()`, or the one that C
+/// called back from, which can't park.
+#[inline(never)]
+pub(crate) fn running_task() -> Option<TaskId> {
+    current_task().or_else(|| SUSPENDED_TASK.with(|c| c.get()))
+}
+
+/// what this thread was doing when C called a function of the program.
+#[derive(Clone, Copy)]
+pub(crate) struct Suspended {
+    task: Option<TaskId>,
+    worker: Option<usize>,
+}
+
+/// put the running task aside until `resume`, and leave the pool with it. a thread that
+/// has done so already has nothing more to put aside.
+#[inline(never)]
+pub(crate) fn suspend() -> Suspended {
+    let task = CURRENT_TASK.with(|c| c.take());
+    if task.is_some() {
+        SUSPENDED_TASK.with(|c| c.set(task));
+    }
+    Suspended { task, worker: leave_pool() }
+}
+
+/// undo `suspend`, given what it returned.
+#[inline(never)]
+pub(crate) fn resume(suspended: Suspended) {
+    rejoin_pool(suspended.worker);
+    if suspended.task.is_some() {
+        SUSPENDED_TASK.with(|c| c.set(None));
+        CURRENT_TASK.with(|c| c.set(suspended.task));
+    }
+}
+
 /// the green task running on this thread and the `(bottom, top)` bounds of its
 /// stack mapping (including the `PROT_NONE` guard page at `[bottom, bottom + page)`),
 /// or `None` when no task runs here. async-signal-safe: only reads a thread-local
 /// cell, the scheduler's `OnceLock` and the lock-free arena.
 pub(crate) fn running_task_stack_bounds() -> Option<(TaskId, usize, usize)> {
-    let id = current_task()?;
+    let id = running_task()?;
     let block = SCHEDULER.get()?.sync.get(id)?;
     let bottom = block.stack_bottom.load(AtomicOrdering::Relaxed);
     let top = block.stack_top.load(AtomicOrdering::Relaxed);
@@ -291,6 +333,11 @@ pub(super) fn cache_owner() -> Option<usize> {
 /// how many green workers the pool runs. builds the scheduler if needed, but
 /// does not start its threads.
 pub(crate) fn pool_size() -> usize {
+    scheduler().size
+}
+
+/// how many workers there can be, spares included.
+pub(crate) fn max_workers() -> usize {
     scheduler().workers.len()
 }
 
@@ -307,7 +354,7 @@ fn set_current_worker(index: Option<usize>) {
 /// TLS load while `current_task_tls` distinguishes a green task's map from an
 /// OS thread's `TLS_GLOBALS`.
 #[inline]
-fn swap_task_identity(
+pub(super) fn swap_task_identity(
     task: Option<TaskId>,
     tls: *mut TlsMap,
 ) -> (Option<TaskId>, *mut TlsMap) {
@@ -329,9 +376,7 @@ fn swap_task_identity(
 #[cfg_attr(any(pith_asan, pith_tsan, not(target_os = "linux")), inline(never))]
 #[cfg_attr(not(any(pith_asan, pith_tsan, not(target_os = "linux"))), inline)]
 pub(crate) fn current_task_tls() -> Option<*mut TlsMap> {
-    if CURRENT_TASK.with(|c| c.get()).is_none() {
-        return None;
-    }
+    running_task()?;
     let ptr = crate::runtime_core::tls::active_tls_map();
     if ptr.is_null() {
         None
@@ -356,8 +401,8 @@ fn scheduler() -> &'static Scheduler {
                 libc::atexit(dump_stats);
             }
         }
-        let n = worker_count();
-        let workers = (0..n)
+        let size = worker_count();
+        let workers = (0..size + SPARE_WORKERS)
             .map(|_| Worker {
                 local: StealQueue::default(),
                 pinned: Mutex::new(PinnedQueue::default()),
@@ -377,6 +422,7 @@ fn scheduler() -> &'static Scheduler {
             .collect();
         Scheduler {
             sync: SyncArena::new(),
+            size,
             workers,
             injector: CacheLine::default(),
             searching: CacheLine(AtomicUsize::new(0)),
@@ -404,7 +450,7 @@ fn migration_on() -> bool {
 /// avoid spinning when only a single worker exists.
 #[inline(always)]
 pub(crate) fn num_workers() -> usize {
-    SCHEDULER.get().map_or(1, |s| s.workers.len())
+    SCHEDULER.get().map_or(1, |s| s.size)
 }
 
 /// how many worker threads to run: `available_parallelism`, at least 1.
@@ -428,7 +474,7 @@ fn worker_count() -> usize {
 /// rendezvous can never scan the gap between the thread starting and
 /// registering itself.
 pub(super) fn spawn_worker_thread(index: usize) {
-    let n = scheduler().workers.len();
+    let n = scheduler().size;
     let cycle_slot = crate::cycle::mutator_slot_for_spawn();
     let name = format!("pith-green-{index}");
     if let Err(err) = crate::threads::start(Some(name), move || worker_loop(index, cycle_slot)) {
@@ -436,7 +482,7 @@ pub(super) fn spawn_worker_thread(index: usize) {
     }
 }
 
-/// start all configured worker threads up to `workers.len()`, provided at least
+/// start all configured worker threads up to `size`, provided at least
 /// one real worker has already been started (or `force` is true).
 ///
 /// short-lived programs with 0-3 spawns stay lazy (starting workers on demand
@@ -452,7 +498,7 @@ pub(crate) fn ensure_all_workers(force: bool) {
     let Some(sched) = SCHEDULER.get() else {
         return;
     };
-    let n = sched.workers.len();
+    let n = sched.size;
     let mut cur = sched.started_workers.load(AtomicOrdering::Acquire);
     if !force && cur == 0 {
         return;

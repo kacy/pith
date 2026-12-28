@@ -35,7 +35,7 @@ const INLINE_LOCKS: usize = 4;
 
 /// one catch frame. `sp` is the stack pointer `isolate_enter` saved after
 /// pushing the callee-saved registers, and `isolate_resume` restores it.
-struct Frame {
+pub(crate) struct Frame {
     sp: usize,
     prev: *mut Frame,
     /// the runtime error that unwound the call, once there is one.
@@ -216,8 +216,15 @@ fn head() -> *mut Frame {
     }
 }
 
+/// the catch frames of the running task or thread, which has none from here on.
+pub(crate) fn take_frames() -> *mut Frame {
+    let frame = head();
+    set_head(std::ptr::null_mut());
+    frame
+}
+
 #[inline]
-fn set_head(frame: *mut Frame) {
+pub(crate) fn set_head(frame: *mut Frame) {
     match crate::concurrency::green::current_task_tls() {
         // SAFETY: as in `head`.
         Some(map) => unsafe { (*map).isolation = frame as usize },

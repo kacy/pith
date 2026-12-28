@@ -150,7 +150,7 @@ thread_local! {
 
 /// The running task, or this os thread when no green task is running.
 fn current_owner() -> u64 {
-    if let Some(task) = crate::concurrency::green::current_task() {
+    if let Some(task) = crate::concurrency::green::running_task() {
         return (task as u64) | (1 << 63);
     }
     thread_mark()

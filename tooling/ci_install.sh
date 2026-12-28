@@ -48,6 +48,9 @@ for attempt in 1 2 3; do
     exit 0
   fi
   echo "install attempt $attempt stalled or failed"
+  # an install that the time limit stopped can leave packages half configured,
+  # and apt-get then refuses to run at all until dpkg finishes them.
+  timeout 120 sudo dpkg --configure -a
   if [ "$attempt" = 1 ]; then
     sed -i -E 's#https?://[a-z0-9.-]*archive\.ubuntu\.com/ubuntu#http://archive.ubuntu.com/ubuntu#g' "$parts"/* 2> /dev/null
   fi

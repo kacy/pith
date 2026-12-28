@@ -1,13 +1,12 @@
 //! Module-level IR compilation driver: Pass 1/2 orchestration and `main`
 //! startup prologue.
 
-use super::externs::declare_externs;
+use super::externs::declare_c_functions;
 use super::fast_paths::string_lit_addr;
 #[cfg(test)]
 pub(super) use super::inliner::is_inline_candidate;
 use super::inliner::{define_with_inlining, BuiltFunc};
 use super::instrumentation::{cached_data_gv, declare_sanitize_hooks};
-use super::ir_values::push_return_types;
 use super::lower::{compile_ir_function_with_loc, ModuleCtx};
 use super::post_passes::loop_hoist::HoistCallSets;
 use super::symtab::{build_dense_file_table, emit_overflow_trap_table, emit_symtab_data};
@@ -45,7 +44,8 @@ pub fn compile_from_ir_with_options(
     let functions = ir_functions(&lines);
     let func_names: HashSet<&str> = functions.iter().map(|f| f.name).collect();
 
-    let externs = declare_externs(codegen, &lines)?;
+    let c_functions = declare_c_functions(codegen, &lines)?;
+    let extern_symbols: HashSet<&str> = c_functions.externs.values().map(|(_, function)| function.symbol()).collect();
     let mut declared_funcs: HashMap<String, FuncId> = HashMap::new();
     let mut string_data: Vec<(String, String)> = Vec::new();
     let mut ir_files: HashMap<u32, String> = HashMap::new();
@@ -132,7 +132,7 @@ pub fn compile_from_ir_with_options(
             continue;
         }
         match parts[0] {
-            "runtime_abi" | "extern" | "link" => {}
+            "runtime_abi" | "extern" | "callback" | "link" => {}
             tok if tok.starts_with(';') || tok.starts_with('#') || tok.starts_with("//") => {}
             "file" if parts.len() >= 3 => {
                 if let Ok(file_id) = parts[1].parse::<u32>() {
@@ -222,17 +222,13 @@ pub fn compile_from_ir_with_options(
                             nparam, MAX_IR_PARAMS, name
                         )));
                     }
-                    let mut sig = codegen.module.make_signature();
-                    for _ in 0..nparam {
-                        sig.params.push(AbiParam::new(types::I64));
-                    }
-                    push_return_types(&mut sig.returns, parts.get(3).copied().unwrap_or(""));
+                    let sig = c_functions.signature(codegen, name, nparam, parts[3])?;
                     let linkage = if name == "main" {
                         Linkage::Export
                     } else {
                         Linkage::Local
                     };
-                    let symbol = if externs.contains_key(&format!("c.{name}")) {
+                    let symbol = if extern_symbols.contains(name) {
                         format!("{GLOBAL_SHADOW_PREFIX}{name}")
                     } else {
                         name.to_string()
@@ -283,7 +279,7 @@ pub fn compile_from_ir_with_options(
     let module_ctx = ModuleCtx {
         runtime_funcs,
         declared_funcs: &declared_funcs,
-        externs: &externs,
+        c_functions: &c_functions,
         string_lits: &string_lits,
         struct_names: &struct_names,
         global_data: &global_data,

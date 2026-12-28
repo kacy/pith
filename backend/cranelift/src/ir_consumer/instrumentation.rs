@@ -85,11 +85,20 @@ pub(super) fn coerce_call_args(
         .map(|p| p.value_type)
         .collect();
     for (arg, ty) in args.iter_mut().zip(param_types) {
-        if ty == types::F64 {
-            *arg = builder.ins().bitcast(types::F64, MemFlags::new(), *arg);
-        } else if ty == types::I32 || ty == types::I16 || ty == types::I8 {
-            *arg = builder.ins().ireduce(ty, *arg);
-        }
+        *arg = coerce_word(builder, *arg, ty);
+    }
+}
+
+/// A word as the value of a type that it stands for.
+pub(super) fn coerce_word(builder: &mut FunctionBuilder<'_>, word: Value, ty: Type) -> Value {
+    if ty == types::F32 {
+        let wide = builder.ins().bitcast(types::F64, MemFlags::new(), word);
+        return builder.ins().fdemote(ty, wide);
+    }
+    match ty {
+        types::I64 => word,
+        types::F64 => builder.ins().bitcast(ty, MemFlags::new(), word),
+        _ => builder.ins().ireduce(ty, word),
     }
 }
 

@@ -52,7 +52,7 @@ pub extern "C" fn pith_green_cross_thread_probe() -> i64 {
     // build the scheduler without starting its workers: the two identities
     // below are posed by this thread and a plain spawned thread, and a real
     // worker draining queues would race the hand-off.
-    let n = scheduler().workers.len();
+    let n = scheduler().size;
     if n < 2 {
         return -1;
     }

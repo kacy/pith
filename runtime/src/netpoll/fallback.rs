@@ -33,7 +33,7 @@ static PARKS: OnceLock<Vec<Park>> = OnceLock::new();
 
 fn park_spot(index: usize) -> &'static Park {
     &PARKS.get_or_init(|| {
-        (0..green::pool_size())
+        (0..green::max_workers())
             .map(|_| Park {
                 notified: Mutex::new(false),
                 cv: Condvar::new(),

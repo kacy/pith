@@ -52,26 +52,33 @@ impl Lowering:
         else:
             self.set(result, self.instruction("call i64 {symbol_of(name)}({words_text(values)}){self.program.keeps(name)}"))
 
-    fn call_extern(result: String, function: ExternFunction, values: List[String]):
+    # a struct that comes back in parts goes to the address that the first value has
+    fn call_extern(result: String, function: ExternFunction, given: List[String]):
+        first := if function.parts.is_empty(): 0 else: 1
+        values := given.slice(first, given.len())
         if function.params.len() != values.len():
-            self.fail_with("{function.name} takes {function.params.len()} arguments, not {values.len()}")
+            self.fail_with("{function.symbol} takes {function.params.len()} arguments, not {values.len()}")
             return
         mut arguments: List[String] := []
         for param, i in function.params:
-            value := match param.name:
-                "i64" => values[i]
-                "double" => self.as_double(values[i])
-                _ => self.instruction("trunc i64 {values[i]} to {param.name}")
-            arguments.push("{param.name}{param.attribute} {value}")
+            arguments.push("{param.name}{param.attribute} {self.to_machine(param, values[i])}")
         returns := function.result
-        text := "call {returns.name} @{function.name}({arguments.join(", ")})"
+        text := "{function.call_start()}({arguments.join(", ")})"
+        if not function.parts.is_empty():
+            parts := self.instruction(text)
+            for part, i in function.parts:
+                value := self.instruction("extractvalue {returns.name} {parts}, {i}")
+                address := self.instruction("inttoptr i64 {self.instruction("add i64 {given[0]}, {i * 8}")} to ptr")
+                self.statement("store {part} {value}, ptr {address}, align 8")
+            self.set(result, "0")
+            return
         match returns.name:
             "void" =>
                 self.statement(text)
                 self.set(result, "0")
             "double" => self.set_double(result, self.instruction(text))
-            "i64" => self.set(result, self.instruction(text))
-            _ => self.set(result, self.instruction("{returns.widen} {returns.name} {self.instruction(text)} to i64"))
+            "float" => self.set_double(result, self.instruction("fpext float {self.instruction(text)} to double"))
+            _ => self.set(result, self.to_word(returns, self.instruction(text)))
 
     ## a call of the function that a register points at.
     pub fn call_pointer(call: Call):

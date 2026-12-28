@@ -1859,11 +1859,13 @@ error[E322]: sort returns a sorted copy, and nothing uses it here
   fix: assign it, as in `xs = xs.sort()`
 ```
 
-### E323: a builtin used as a value
+### E323: a function that only a call can name
 
 A builtin such as `read_file` or `print` can be called, but it is not a function
 value: it can't be bound to a name, stored or passed. Use a closure that calls
 it. Functions from the standard library's modules don't have this limit.
+
+A function with type parameters has it too, because a call is what gives it its types.
 
 ```
 error[E323]: 'read_file' is a builtin, and only a call can name it
@@ -1898,15 +1900,22 @@ is unsafe:
 
 ### E325: a declaration that C can't have
 
-A function in an `extern` block takes and returns integers, `Float`, `Bool` and
-`Pointer`. It can also take a `String` or a `Bytes`, which C gets as a pointer. Any
-other type reports here, and so do:
+A function in an `extern` block takes and returns integers, `Float`, `Float32`, `Bool`
+and `Pointer`, and structs that are declared in an `extern` block. It can also take a
+`String` or a `Bytes`, which C gets as a pointer. Any other type reports here, and so do:
 
 - a `String` or a `Bytes` result. Return a `Pointer`, and copy the data with `std.c`.
 - type parameters, a default value or a body
+- a struct in an `extern` block with a field of another type, one that contains itself, or
+  one with type parameters
+- a struct by value in a function that takes `...`
 - a name that Pith's runtime uses: `main`, or one that starts with `pith_`
 - two declarations of one function with different types, in any two modules
 - a library name with characters that can't be in one
+- `Pointer(name)` of a function that C can't call: a closure, one with a parameter or a
+  result of any other type, one that takes `...`, or one with more than 6 integers and
+  pointers or 8 floats
+- `Float32` outside an `extern` block, `load` and `store`
 - `load` or `store` of a type that memory can't hold, such as `p.load[String]()`
 
 ```

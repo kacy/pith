@@ -1,0 +1,19 @@
+# counts and the cycle collector only know the threads that pith started, so a function
+# that c calls on one of its own must not run.
+
+extern "c":
+    fn pthread_create(thread: Pointer, attributes: Pointer, start: Pointer, argument: Pointer) -> Int32
+    fn pthread_join(thread: Int, result: Pointer) -> Int32
+    fn malloc(size: Int) -> Pointer
+
+fn start(argument: Pointer) -> Pointer:
+    print("not here")
+    return argument
+
+fn main():
+    print("before")
+    thread := unsafe malloc(8)
+    unsafe:
+        pthread_create(thread, Pointer(0), Pointer(start), Pointer(0))
+        pthread_join(thread.load[Int](), Pointer(0))
+    print("not here")

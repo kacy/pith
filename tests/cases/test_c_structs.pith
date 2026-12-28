@@ -1,0 +1,96 @@
+# structs with C's layout: in calls, in memory, and as values like any other struct
+import c_structs_helper as helper
+from c_structs_helper import div
+
+extern "c":
+    struct LongDiv:
+        quotient: Int
+        remainder: Int
+
+    struct Address:
+        value: UInt32
+
+    fn ldiv(numerator: Int, denominator: Int) -> LongDiv
+    fn inet_ntoa(address: Address) -> Pointer
+    fn malloc(size: Int) -> Pointer
+    fn free(memory: Pointer)
+    fn strlen(text: Pointer) -> Int
+
+extern "m":
+    pub struct Complex:
+        mut real: Float
+        imaginary: Float = 0.0
+
+    struct SmallComplex:
+        real: Float32
+        imaginary: Float32
+
+    fn cabs(z: Complex) -> Float
+    fn csqrt(z: Complex) -> Complex
+    fn conjf(z: SmallComplex) -> SmallComplex
+    fn cabsf(z: SmallComplex) -> Float32
+
+extern "c":
+    # a struct can hold one that is declared after it
+    struct Record:
+        kind: UInt8
+        corner: Corner
+        next: Pointer
+        is_last: Bool
+
+    struct Corner:
+        x: Int16
+        weight: Float
+
+impl Complex:
+    fn squared() -> Complex:
+        return Complex(self.real * self.real - self.imaginary * self.imaginary, 2.0 * self.real * self.imaginary)
+
+struct Shape:
+    name: String
+    center: Complex
+
+impl Drop for Record:
+    fn drop():
+        print("drop record {self.kind}")
+
+fn quotients(count: Int) -> List[helper.Div]:
+    mut found: List[helper.Div] := []
+    for i in 1..count + 1:
+        found.push(unsafe div(100, Int32(i)))
+    return found
+
+fn offset_of(name: String) -> Int!:
+    if name == "corner":
+        return 8
+    fail "no field {name}"
+
+fn in_memory() -> Int!:
+    memory := unsafe malloc(80)
+    defer unsafe free(memory)
+    unsafe:
+        memory.store[Record](Record(7, Corner(-2, 0.5), Pointer(0), true), 40)
+        print("{memory.load[UInt8](40)} {memory.load[Int16](48)} {memory.load[Float](56)} {memory.load[Bool](72)}")
+        record := memory.load[Record](40)
+        corner := memory.offset(40).load[Corner](offset_of("corner")!)
+        print("{record.corner.x} {record.next.is_null()} {corner.weight} {corner}")
+        # the struct is let go when the offset can't be worked out
+        memory.store[Corner](Corner(1, 1.0), offset_of("height")!)
+    return 0
+
+fn main():
+    print("{quotients(3).map(fn(d: helper.Div) => "{d.quotient}+{d.remainder}").join(" ")}")
+    print("{unsafe ldiv(-17000000000, 5000000001)} {unsafe helper.div(7, 2).remainder}")
+    shape := Shape("dot", Complex(-3.0, 4.0))
+    root := unsafe csqrt(shape.center)
+    print("{root} {root.squared()} {unsafe cabs(shape.center)} {unsafe cabs(Complex(2.5))}")
+    root.real = 9.0
+    print("{unsafe csqrt(root).real > 3.0} {unsafe cabsf(conjf(SmallComplex(3.0, -4.0)))} {unsafe conjf(SmallComplex(0.5, 0.25))}")
+    print("{(unsafe Pointer(csqrt)).is_null()}")
+    text := unsafe inet_ntoa(Address(16777343))
+    print("{unsafe strlen(text)} {in_memory().err}")
+    tasks := [1, 2, 3].map(fn(n: Int) => spawn quotients(n * 100))
+    mut total := 0
+    for task in tasks:
+        total += (await task).len()
+    print("{total}")

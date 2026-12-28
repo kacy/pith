@@ -352,14 +352,14 @@ fn pop_fresh(index: usize) -> Option<TaskId> {
         debug_assert_stealable(id);
         return Some(id);
     }
-    // proportional batch from the injector: when fewer than `workers.len()`
+    // proportional batch from the injector: when fewer than `size`
     // tasks wait (e.g. channel pipelines), this takes exactly 1 task so tasks
     // spread evenly; when a large fan-out sits queued, each worker takes a
-    // fair share `remaining / workers.len()` into its stealable `local` queue,
+    // fair share `remaining / size` into its stealable `local` queue,
     // amortizing the injector lock without starving peers.
     let id = sched
         .injector
-        .try_pop_fair_batch(&sched.workers[index].local, sched.workers.len())?;
+        .try_pop_fair_batch(&sched.workers[index].local, sched.size)?;
     debug_assert_stealable(id);
     Some(id)
 }

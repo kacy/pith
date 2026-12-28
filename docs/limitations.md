@@ -87,9 +87,8 @@ edges](book/rough-edges.md).
 - **A generic body is checked only at the types the program uses**. A mistake that only
   matters for `String` shows up when somebody calls the function with a `String`. The
   error names the type, as in `bad[String]`.
-- **C calls have gaps**. You can't call a variadic function such as `printf`, pass a
-  struct by value, hand C a callback, or use C's `float`. [Call a C library](c.md) has
-  the details.
+- **C calls have gaps**. You can't call a function pointer that C gives you, or declare a
+  `union` or a packed struct. [Call a C library](c.md) has the details.
 - **Destructor limits**. The experimental cycle collector skips any loop that reaches a
   struct with a `Drop`, so that loop leaks. [Memory and ownership](ownership.md)
   explains how to break it.

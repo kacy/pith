@@ -3,6 +3,7 @@
 
 pub mod atomic_int;
 pub mod blocking;
+pub mod callback;
 pub mod channel;
 pub mod green;
 pub mod mutex;
@@ -17,6 +18,7 @@ pub use atomic_int::{
     pith_atomic_int_compare_set, pith_atomic_int_fetch_add, pith_atomic_int_fetch_sub,
     pith_atomic_int_get, pith_atomic_int_new, pith_atomic_int_set,
 };
+pub use callback::{pith_callback_enter, pith_callback_leave};
 pub use channel::{
     pith_channel_cap, pith_channel_close, pith_channel_is_closed, pith_channel_len,
     pith_channel_new, pith_channel_recv, pith_channel_release, pith_channel_retain,

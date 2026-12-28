@@ -570,6 +570,18 @@ fn ir_generic_enum_instance_dtor(ename: String, tid: Int) -> String:
     ir_generic_enum_dtor_kinds.insert(sym, sig)
     return sym
 
+## build a struct from the registers of its fields, which it takes over. `tid` is its
+## type id, or -1.
+pub fn ir_emit_struct_of(name: String, tid: Int, field_regs: List[Int]) -> Int:
+    r := ir_reg()
+    count_r := ir_reg()
+    ir_emit("iconst {count_r} {field_regs.len()}")
+    ir_emit_call1(r, "__struct_alloc", "struct:" + name, count_r)
+    for field_r, i in field_regs:
+        ir_emit("sstore {r} {i} {field_r}")
+    ir_emit_attach_instance_dtor(r, name, tid)
+    return r
+
 # attach a freshly built struct's destructor, preferring the per-instance one
 # when the construction's checked type names a generic instance whose resolved
 # fields hold something releasable.

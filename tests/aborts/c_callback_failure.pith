@@ -1,0 +1,23 @@
+# c stands between a function that it calls and an isolate_call further out, so a runtime
+# error in the function stops the program.
+
+extern "c":
+    fn qsort(base: Pointer, count: Int, size: Int, compare: Pointer)
+    fn malloc(size: Int) -> Pointer
+
+fn compare(a: Pointer, b: Pointer) -> Int32:
+    empty: List[Int] := []
+    # one that is inside the function is caught
+    message := isolate_call(fn() -> Int => empty[1])
+    print(message)
+    return Int32(empty[2])
+
+fn main():
+    memory := unsafe malloc(16)
+    unsafe memory.store[Int](2)
+    unsafe memory.store[Int](1, 8)
+    message := isolate_call(fn() -> Int:
+        unsafe qsort(memory, 2, 8, Pointer(compare))
+        return 0
+    )
+    print("not here: {message}")

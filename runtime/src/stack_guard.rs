@@ -83,6 +83,17 @@ thread_local! {
     /// `[low, high)` usable bounds of this OS thread's stack for bounds-checked
     /// frame-pointer unwinding, `(0, 0)` until `enter_thread` (or lazy query).
     static THREAD_STACK_BOUNDS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+
+    /// whether `enter_thread` has run.
+    static RUNS_PITH: Cell<bool> = const { Cell::new(false) };
+}
+
+/// whether this thread is one that runs pith code. a thread that a C library started
+/// isn't: counts may be plain while the runtime has started no other (see `threads.rs`),
+/// and the cycle collector wouldn't wait for it.
+#[inline(never)]
+pub(crate) fn runs_pith() -> bool {
+    RUNS_PITH.with(|r| r.get())
 }
 
 #[cfg(not(any(pith_asan, pith_tsan)))]
@@ -182,6 +193,7 @@ pub(crate) fn current_thread_stack_bounds(allow_lazy_query: bool) -> Option<(usi
 /// out of line so that address never lands in a caller's frame.
 #[inline(never)]
 pub fn enter_thread() {
+    RUNS_PITH.with(|r| r.set(true));
     #[cfg(not(any(pith_asan, pith_tsan)))]
     {
         static INSTALL: std::sync::Once = std::sync::Once::new();

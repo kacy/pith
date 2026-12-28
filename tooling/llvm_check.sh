@@ -72,6 +72,9 @@ for name in $failed; do
   fi
 done
 
+echo "--- calls to and from a C library, both backends ---"
+bash tooling/c_library_check.sh cranelift llvm || bad=1
+
 echo "--- random loops, both backends ---"
 ./target/release/pith build tools/fuzz-loops/fuzz_loops.pith >/dev/null
 ./tools/fuzz-loops/fuzz_loops --count 60 || bad=1

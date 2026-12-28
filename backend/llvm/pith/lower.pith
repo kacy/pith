@@ -32,12 +32,17 @@ impl Lowering:
         if name == "main":
             self.start_program()
         self.lines(Span(0, self.code.len() - 1))
-        returns := return_type(self.function.retkind)
+        mut returns := return_type(self.function.retkind)
         if not self.is_terminated:
             self.statement("ret {returns} {if returns == "i64": "0" else: "zeroinitializer"}")
         mut parameters: List[String] := []
         for _, i in params:
             parameters.push("i64 %a{i}")
+        if let callback = self.program.callbacks.get(name):
+            returns = "{callback.returns().attribute} {callback.returns().name}".trim()
+            # some machines leave anything above a narrow argument, so nothing is said of it
+            for param, i in callback.params:
+                parameters[i] = "{param.name} %a{i}"
         head := "{returns} {symbol_of(name)}({parameters.join(", ")}) #0 align 64 !dbg !{self.program.sources.scope(self.number)}"
         return "{head} \{\nentry:\n{self.slots.string()}{self.out.string()}}}\n\n"
 
@@ -265,6 +270,11 @@ impl Lowering:
         return self.instruction("icmp ne i64 {self.value(condition)}, 0")
 
     fn return_value(register: String):
+        if let callback = self.program.callbacks.get(self.function.name):
+            returns := callback.returns()
+            self.statement("ret {returns.name} {self.to_machine(returns, self.value(register))}")
+            self.is_terminated = true
+            return
         is_plain_main := self.function.name == "main" and self.function.retkind != "int"
         self.statement("ret i64 {if is_plain_main: "0" else: self.value(register)}")
         self.is_terminated = true

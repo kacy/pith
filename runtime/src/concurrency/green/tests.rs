@@ -540,7 +540,7 @@ fn parked_task_wakes_once_onto_owner_pinned_queue() {
 #[test]
 fn idle_peer_steals_from_a_busy_owners_pinned_queue() {
     let _guard = PREEMPT_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    if scheduler().workers.len() < 2 {
+    if scheduler().size < 2 {
         return;
     }
     set_current_worker(Some(0));
@@ -601,7 +601,7 @@ fn idle_peer_steals_from_a_busy_owners_pinned_queue() {
 fn tasks_behind_a_stuck_call_are_handed_out() {
     let _guard = PREEMPT_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let workers = &scheduler().workers;
-    if workers.len() < 4 {
+    if scheduler().size < 4 {
         return;
     }
     while take_pinned_on_0().is_some() {}
@@ -785,7 +785,7 @@ fn a_stray_wake_leaves_no_duplicate_waitgroup_or_mutex_waiter() {
 fn a_mutex_unlock_leaves_the_waiter_on_its_owner() {
     use crate::concurrency::mutex::*;
     let _guard = PREEMPT_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    if scheduler().workers.len() < 2 || !scheduler().migrate {
+    if scheduler().size < 2 || !scheduler().migrate {
         return;
     }
     set_current_worker(Some(0));
@@ -841,7 +841,7 @@ fn a_green_wait_without_a_pidfd_keeps_the_process_lock_free() {
     let _guard = PREEMPT_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     // the last worker, so the timers this sweeps are not worker 0's, which
     // the netpoll tests drive by hand.
-    let worker = scheduler().workers.len() - 1;
+    let worker = scheduler().size - 1;
     if worker == 0 {
         return;
     }

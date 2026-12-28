@@ -65,7 +65,25 @@ file ID "path"               registers a 1-based normalized source file path
 extern NAME RESULT TYPE...   declares a C function that the program calls, with
                              the machine types of its result and parameters:
                              `i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64`,
-                             `f64`, `bool`, and `void` for no result.
+                             `f32`, `f64`, `bool`, and `void` for no result.
+                             the IR calls it `c.NAME`. a function that takes
+                             `...` has a line for each list of types that calls
+                             give it: `...` stands ahead of those types, and
+                             NAME goes on with them after a dot, as in
+                             `extern printf.i32.f64 i32 i64 ... i32 f64`.
+                             a struct is split into parts by the front end
+                             (`compiler/c_layout.pith`). a RESULT such as
+                             `i64+f64` is a struct that comes back in parts: the
+                             call has one more argument ahead of the others, the
+                             address that each part is written to as a word. a
+                             first parameter `sret:N` is the address of N bytes
+                             that C writes the struct to.
+callback NAME RESULT TYPE... declares a function of the program that C calls, with
+                             the machine types C sees. NAME takes and returns
+                             64-bit words like any other function, and the
+                             backend converts them at its entry and its `ret`.
+                             a `funcref` of NAME, or of a C function as `c.NAME`,
+                             is the address that C can call.
 link LIBRARY                 a library to link, as the linker's `-l` takes it.
 func_meta SYM FILE LINE "display"
                              attaches a 1-based file ID, definition line, and

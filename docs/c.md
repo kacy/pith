@@ -77,6 +77,7 @@ type gives wrong answers, or a crash.
 | `int8_t`, `uint8_t`, `unsigned char` | `Int8`, `UInt8` |
 | `bool` | `Bool` |
 | `double` | `Float` |
+| `float` | `Float32` |
 | `const char *` that C reads | `String` |
 | `const void *` that C reads | `Bytes` |
 | Any other pointer | `Pointer` |
@@ -85,10 +86,41 @@ type gives wrong answers, or a crash.
 You can write a plain number for any of the integer types, as in `abs(-7)`. To turn a
 sized integer into an `Int`, call `to_int()`.
 
+`Float32` only has a meaning in an `extern` block and in `load` and `store`. Your program
+sees a `Float`, which is rounded to 32 bits when C gets it.
+
 A `String` or a `Bytes` stays alive during the call. If C keeps the pointer after it
 returns, that's a bug, so copy the data into memory from `malloc` first. C must not write
 to either one. A `String` with a zero byte in it looks shorter to C, because that's how C
 marks the end.
+
+## Call a function that takes any number of arguments
+
+End the parameters with `...`, as the C header does. Each call can then add integers,
+`Float`, `Bool`, `String`, `Bytes` and `Pointer` values:
+
+```pith
+import std.c as c
+
+extern "c":
+    fn snprintf(into: Pointer, size: Int, format: String, ...) -> Int32
+
+fn price(cents: Int) -> String!:
+    text := c.buffer(32)!
+    unsafe snprintf(text.pointer(), 32, "%ld.%02ld", cents / 100, cents % 100)
+    return text.text()!
+
+fn main():
+    print(price(1999) catch "?")
+```
+
+```
+19.99
+```
+
+C finds out from the format how many arguments there are and what types they have, so a
+format that doesn't match them is a bug that nothing reports. An `Int` is `%ld`, an
+`Int32` is `%d`, and a `Float` is `%f`.
 
 ## Give C somewhere to write
 
@@ -111,8 +143,7 @@ fn main():
 ```
 
 `clock_gettime` fills in a struct of two 64-bit numbers, so the buffer is 16 bytes and the
-seconds are at the start of it. That's how you read any C struct: work out where each
-field is, and load it from there.
+seconds are at the start of it. To read more than the first field, declare the struct.
 
 | Call | What it does |
 |---|---|
@@ -123,7 +154,66 @@ field is, and load it from there.
 | `Pointer(address)` | A pointer from an address. `Pointer(0)` is null |
 | `text.pointer()`, `data.pointer()` | Where a `String`'s or a `Bytes`' data starts, valid while the value is in scope |
 
-`T` is an integer type, `Float`, `Bool` or `Pointer`. You can leave out an offset of 0.
+`T` is an integer type, `Float`, `Float32`, `Bool`, `Pointer`, or a struct from an
+`extern` block. You can leave out an offset of 0.
+
+## Use a C struct
+
+Put the struct in an `extern` block, with its fields in the order that the C header has
+them. It then has C's layout wherever C sees it:
+
+```pith
+extern "c":
+    struct Quotient:
+        whole: Int32
+        rest: Int32
+
+    fn div(numerator: Int32, denominator: Int32) -> Quotient
+
+fn main():
+    parts := unsafe div(17, 5)
+    print("{parts.whole} and {parts.rest} left over")
+```
+
+```
+3 and 2 left over
+```
+
+In your program it's a struct like any other. You make one with `Quotient(3, 2)`, and it
+can have methods. C gets a copy, so it can't change yours.
+
+When a C function takes a pointer to a struct, give it a `Buffer`, and load the struct
+from there. To pass one that's filled in already, `store` it first:
+
+```pith
+import std.c as c
+
+extern "c":
+    struct Time:
+        seconds: Int
+        nanoseconds: Int
+
+    fn clock_getres(clock: Int32, into: Pointer) -> Int32
+    fn nanosleep(time: Pointer, left: Pointer) -> Int32
+
+fn sleep_for(time: Time) -> Int!:
+    room := c.buffer(16)!
+    unsafe:
+        room.pointer().store[Time](time)
+        if nanosleep(room.pointer(), Pointer(0)) != 0:
+            fail c.error_text(c.errno())
+        clock_getres(0, room.pointer())
+        return room.pointer().load[Time]().nanoseconds
+
+fn main():
+    print("{sleep_for(Time(0, 1000)).is_ok}")
+```
+
+A field is an integer type, `Float`, `Float32`, `Bool`, `Pointer`, or another struct from
+an `extern` block. For a `char *`, use `Pointer`. For an array inside a struct, declare a
+field for each element. C leaves room between fields so that each number starts at a
+multiple of its own size, and Pith does the same. A struct that the header marks as packed
+needs `load` and `store` with the offset of each field.
 
 ## Read what C returns
 
@@ -155,6 +245,55 @@ fn main():
     print("{block.memory.is_null()}")
 ```
 
+## Give C a function to call
+
+Some C functions take a pointer to one of yours. `Pointer(name)` is the address of a
+function that C can call:
+
+```pith
+import std.c as c
+
+extern "c":
+    fn qsort(base: Pointer, count: Int, size: Int, compare: Pointer)
+
+fn by_size(a: Pointer, b: Pointer) -> Int32:
+    left := unsafe a.load[Int]()
+    right := unsafe b.load[Int]()
+    return if left < right: Int32(-1) elif left > right: Int32(1) else: Int32(0)
+
+fn smallest(values: List[Int]) -> Int!:
+    memory := c.buffer(values.len() * 8)!
+    for value, i in values:
+        unsafe memory.pointer().store[Int](value, i * 8)
+    unsafe qsort(memory.pointer(), values.len(), 8, Pointer(by_size))
+    return unsafe memory.pointer().load[Int]()
+
+fn main():
+    print("{smallest([30, 10, 20]) catch 0}")
+```
+
+```
+10
+```
+
+The function has to be declared at the top level, in this module or in another one. It
+takes integers, `Float`, `Bool` and `Pointer`, and returns one of those or nothing. It can
+have up to 6 integers and pointers, and 8 floats. A closure doesn't work, because C has
+nowhere to keep what it captured. Most C libraries pass a `void *` along for that, so give
+them a pointer to what the function needs.
+
+Nothing checks that the function has the parameters C expects.
+
+Three things are different while C is calling your function:
+
+- **It has to run on the thread that called C.** If a library calls it from a thread of its
+  own, the program stops with an error.
+- **A runtime error stops the program**, even inside an `isolate_call` around the C call.
+  An `isolate_call` inside your function works as usual.
+- **The task can't move or make room for others.** When the function waits for a channel, a
+  lock or a socket, its thread waits too. If that happens to every thread, Pith starts up
+  to 16 more, so a function that waits for another task gets its answer.
+
 ## Handle errors
 
 Many C functions return -1 and leave a code in `errno`. Read it with `c.errno()` right
@@ -163,11 +302,11 @@ means, as in "No such file or directory".
 
 ## What you can't do
 
-- **Call a function with `...` in its declaration**, such as `printf` or `open`. Some machines pass those arguments in another way. Write a small C
-  function that wraps the one you need.
-- **Pass or return a struct by value.** A pointer to one is fine.
-- **Pass a Pith function to C**, as a callback.
-- **Use `float`.** Only `double` works.
+- **Call a function that C gives you a pointer to.** Write a small C function that calls it.
+- **Give C a function that takes or returns a `float` or a struct.** A `double` or a pointer
+  works there.
+- **Pass a struct to a function that takes `...`**, or get one back from it.
+- **Use a `union`, a bit field or a packed struct.** Read them from memory with `load`.
 - **`spawn` a C function.** Call it from a Pith function, and spawn that.
 
 A C call runs on the task's own stack, which is 1 MiB, so a library that needs a lot of

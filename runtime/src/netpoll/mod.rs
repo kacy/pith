@@ -193,7 +193,7 @@ static REACTORS_READY: OnceLock<()> = OnceLock::new();
 
 fn ensure_all_reactors() {
     REACTORS_READY.get_or_init(|| {
-        for p in pollers() {
+        for p in &pollers()[..green::pool_size()] {
             let _ = p.sys();
         }
     });
@@ -205,7 +205,7 @@ fn lock_inner(poller: &Poller) -> std::sync::MutexGuard<'_, Inner> {
 }
 
 fn pollers() -> &'static [Poller] {
-    POLLERS.get_or_init(|| (0..green::pool_size()).map(|_| Poller::new()).collect())
+    POLLERS.get_or_init(|| (0..green::max_workers()).map(|_| Poller::new()).collect())
 }
 
 /// the poller of worker `index`.
@@ -432,14 +432,14 @@ pub(crate) fn park_until(at: Instant, task: usize) {
 
 /// poll worker `index`'s sockets without blocking. a busy worker calls this
 /// between tasks so the tasks whose sockets became ready get queued even while
-/// it always has other work. returns whether any task was woken. free when the
-/// worker has nothing registered.
+/// it always has other work, and the monitor calls it for a worker that a call holds.
+/// returns whether any task was woken. free when the worker has nothing registered.
 pub(crate) fn poll_ready(index: usize) -> bool {
     has_waiters(index) && poll(index, Duration::ZERO, false)
 }
 
 /// is a task waiting on one of worker `index`'s sockets or timers? only that
-/// worker polls them.
+/// worker polls them while it can.
 pub(crate) fn has_waiters(index: usize) -> bool {
     POLLERS
         .get()

@@ -26,6 +26,20 @@ pub fn platform() -> String:
     unsafe uname(description.pointer())
     return (description.text() catch "").to_lower()
 
+# return the kind of processor that the program was built for: "x86_64" or "aarch64",
+# or the name that `uname` has for another one.
+pub fn arch() -> String:
+    description := c.buffer(4096) catch:
+        return ""
+    unsafe uname(description.pointer())
+    # the machine is the fifth name, and each has as much room as the system's longest
+    room := if platform() == "linux": 65 else: 256
+    name := unsafe c.text(description.pointer().offset(4 * room)) catch ""
+    return match name:
+        "arm64" => "aarch64"
+        "amd64" => "x86_64"
+        _ => name
+
 # return the system temp directory.
 pub fn temp_dir() -> String:
     return os_temp_dir()

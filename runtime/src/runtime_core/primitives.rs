@@ -457,6 +457,18 @@ pub extern "C" fn pith_float_to_bits(value: f64) -> i64 {
     value.to_bits() as i64
 }
 
+/// The number that a C `float` has, from its bits.
+#[no_mangle]
+pub extern "C" fn pith_float_from_bits32(bits: i64) -> f64 {
+    f32::from_bits(bits as u32).into()
+}
+
+/// The bits of the C `float` nearest to a number.
+#[no_mangle]
+pub extern "C" fn pith_float_to_bits32(value: f64) -> i64 {
+    (value as f32).to_bits().into()
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn pith_log_info(msg: *const i8) {
     // SAFETY: `msg` is null or a valid null-terminated C string.

@@ -19,6 +19,11 @@
 //!   mount. the tasks waiting behind it go to other workers
 //!   (`hand_out_pinned`), and every call goes to a pool thread for a while
 //!   (`note_slow_call`).
+//!
+//! a function that C calls can wait for anything, and its worker can do nothing else
+//! until it returns. that is a hold which nobody can refuse, so the worker gives away
+//! what is waiting (`leave_pool`), and the monitor polls its sockets and timers. when
+//! such calls hold every worker, the monitor starts another one (`start_spare_worker`).
 
 use super::*;
 
@@ -35,6 +40,9 @@ impl Drop for HeldWorker {
 
 /// how many monitor ticks calls stay off the workers after a slow one.
 const SLOW_CALL_EPOCHS: u64 = 100;
+
+/// how many workers can start on top of the pool's own.
+pub(super) const SPARE_WORKERS: usize = 16;
 
 /// the monitor epoch before which no worker may be held.
 static NO_HOLD_BEFORE: AtomicU64 = AtomicU64::new(0);
@@ -68,7 +76,7 @@ fn step(calls: &AtomicU64) {
 pub(crate) fn hold_worker() -> Option<HeldWorker> {
     let index = cache_owner()?;
     let sched = scheduler();
-    if index + 1 == sched.workers.len()
+    if index + 1 >= sched.size
         || PREEMPT_EPOCH.load(AtomicOrdering::Relaxed) < NO_HOLD_BEFORE.load(AtomicOrdering::Relaxed)
         || crate::netpoll::has_waiters(index)
         || sched.workers[index].search_token.load(AtomicOrdering::Relaxed)
@@ -79,6 +87,55 @@ pub(crate) fn hold_worker() -> Option<HeldWorker> {
     step(calls);
     let held = HeldWorker { calls };
     (!has_any_work(index)).then_some(held)
+}
+
+/// take the calling thread out of the pool while C runs a function on it: its worker is
+/// held, and the thread is as good as any other to the code that follows. returns the
+/// worker for `rejoin_pool`, or `None` on a thread that isn't one.
+pub(super) fn leave_pool() -> Option<usize> {
+    let index = cache_owner()?;
+    let sched = scheduler();
+    let worker = &sched.workers[index];
+    step(&worker.calls);
+    if worker.search_token.swap(false, AtomicOrdering::SeqCst) {
+        stop_searching();
+    }
+    let next = with_own_cache(|cache| cache.runnext.take()).flatten();
+    CACHE_OWNER.with(|c| c.set(None));
+    set_current_worker(None);
+    let mut waiting = next.or_else(|| pop_deferred(index));
+    while let Some(id) = waiting {
+        push_pinned_fifo(index, id);
+        waiting = pop_deferred(index);
+    }
+    if worker.pinned_total.load(AtomicOrdering::SeqCst) != 0 {
+        sched.behind_call.store(true, AtomicOrdering::SeqCst);
+        wake_searcher();
+    }
+    Some(index)
+}
+
+/// undo `leave_pool`, given what it returned.
+pub(super) fn rejoin_pool(worker: Option<usize>) {
+    if let Some(index) = worker {
+        set_current_worker(worker);
+        CACHE_OWNER.with(|c| c.set(worker));
+        step(&scheduler().workers[index].calls);
+    }
+}
+
+/// start a worker on top of the `active` ones, which are all stuck in a call. without it
+/// a call that waits for a task would wait forever.
+pub(super) fn start_spare_worker(active: usize) {
+    let sched = scheduler();
+    if active < sched.workers.len()
+        && sched
+            .started_workers
+            .compare_exchange(active, active + 1, AtomicOrdering::SeqCst, AtomicOrdering::SeqCst)
+            .is_ok()
+    {
+        spawn_worker_thread(active);
+    }
 }
 
 /// the monitor's check of one worker. `seen` is the worker's call count at the
@@ -103,7 +160,7 @@ mod tests {
     /// nothing on a machine whose last worker that would be.
     fn as_worker_1(body: impl FnOnce(&'static Worker)) {
         let _guard = PREEMPT_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        if scheduler().workers.len() < 3 {
+        if scheduler().size < 3 {
             return;
         }
         let worker = &scheduler().workers[1];
@@ -162,10 +219,30 @@ mod tests {
     #[test]
     fn the_last_worker_and_other_threads_are_never_held() {
         as_worker_1(|_| {
-            CACHE_OWNER.with(|c| c.set(Some(scheduler().workers.len() - 1)));
+            CACHE_OWNER.with(|c| c.set(Some(scheduler().size - 1)));
             assert!(hold_worker().is_none());
             CACHE_OWNER.with(|c| c.set(None));
             assert!(hold_worker().is_none());
+        });
+    }
+
+    // with a task waiting this would start a worker, which would run the other tests'
+    // tasks. tests/cases/test_c_callbacks.pith covers that.
+    #[test]
+    fn a_worker_that_c_calls_back_on_leaves_the_pool() {
+        as_worker_1(|worker| {
+            set_current_worker(Some(1));
+            let left = leave_pool();
+            assert_eq!(left, Some(1));
+            assert_eq!((cache_owner(), current_worker()), (None, None));
+            assert!(is_held(worker));
+            assert_eq!(leave_pool(), None, "it has left already");
+            rejoin_pool(None);
+            assert!(is_held(worker));
+            rejoin_pool(left);
+            assert_eq!((cache_owner(), current_worker()), (Some(1), Some(1)));
+            assert!(!is_held(worker));
+            set_current_worker(None);
         });
     }
 

@@ -199,7 +199,8 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
     pub(super) fn lower_funcref(&mut self, line: &str, parts: &[&str]) -> Result<(), CompileError> {
         let reg = parse_reg(parts[1], line, self.func_name)?;
         let fname = parts[2];
-        if let Some(&fid) = self.mctx.declared_funcs.get(fname) {
+        let c_function = || self.mctx.c_functions.externs.get(fname).map(|(fid, _)| fid);
+        if let Some(&fid) = self.mctx.declared_funcs.get(fname).or_else(c_function) {
             let fref = cached_func_ref(
                 self.codegen,
                 &mut self.builder,

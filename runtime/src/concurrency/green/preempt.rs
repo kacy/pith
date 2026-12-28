@@ -225,7 +225,8 @@ pub(super) fn start_monitor() {
 /// any stale request on that worker. for that it only reads and writes atomics
 /// (each worker's `running_task`/`running_since`/`resumes`/`preempt_state` and
 /// the doorbell/epoch). a worker stuck in a system call also has its pinned
-/// queue emptied, under that queue's lock (`hand_out_pinned`).
+/// queue emptied, under that queue's lock (`hand_out_pinned`), and its sockets and timers
+/// polled.
 pub(super) fn monitor_loop() {
     let sched = scheduler();
     let mut calls_seen = vec![0; sched.workers.len()];
@@ -236,6 +237,7 @@ pub(super) fn monitor_loop() {
         let now = PREEMPT_EPOCH.fetch_add(1, AtomicOrdering::Relaxed) + 1;
 
         let active = sched.started_workers.load(AtomicOrdering::Acquire);
+        let mut held = 0;
         for (index, calls_seen) in calls_seen[..active].iter_mut().enumerate() {
             let worker = &sched.workers[index];
             // a task inside a system call cannot yield. leave its request until
@@ -244,6 +246,8 @@ pub(super) fn monitor_loop() {
             if note_slow_call(worker, calls_seen, now) {
                 clear_worker_preempt(worker);
                 hand_out_pinned(index, active);
+                crate::netpoll::poll_ready(index);
+                held += 1;
                 continue;
             }
             // a running task shows a nonzero id here; 0 means the worker is idle
@@ -259,6 +263,9 @@ pub(super) fn monitor_loop() {
             } else {
                 clear_worker_preempt(worker);
             }
+        }
+        if held == active && held > 0 {
+            start_spare_worker(active);
         }
     }
 }

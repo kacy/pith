@@ -42,6 +42,9 @@ mut interface_decl_index: Map[String, Int] := {}
 # C function name -> the machine types of its result and parameters
 mut extern_signatures: Map[String, String] := {}
 
+# type id of a struct in an `extern` block -> its declaration
+mut extern_structs: Map[Int, Int] := {}
+
 # ---------------------------------------------------------------
 # reset & snapshots
 # ---------------------------------------------------------------
@@ -62,6 +65,7 @@ pub struct CheckerTablesSnapshot:
     pub implementation_set: Map[String, Int]
     pub interface_decl_index: Map[String, Int]
     pub extern_signatures: Map[String, String]
+    pub extern_structs: Map[Int, Int]
 
 ## clear every shared table in place for a fresh check run.
 pub fn reset_checker_tables():
@@ -79,6 +83,7 @@ pub fn reset_checker_tables():
     implementation_set.clear()
     interface_decl_index.clear()
     extern_signatures.clear()
+    extern_structs.clear()
 
 ## capture a snapshot of all shared checker lookup tables.
 pub fn take_checker_tables_snapshot() -> CheckerTablesSnapshot:
@@ -96,7 +101,8 @@ pub fn take_checker_tables_snapshot() -> CheckerTablesSnapshot:
         impl_method_modules: impl_method_modules.copy(),
         implementation_set: implementation_set.copy(),
         interface_decl_index: interface_decl_index.copy(),
-        extern_signatures: extern_signatures.copy())
+        extern_signatures: extern_signatures.copy(),
+        extern_structs: extern_structs.copy())
 
 ## restore all shared checker lookup tables from a prior snapshot.
 pub fn restore_checker_tables_snapshot(s: CheckerTablesSnapshot):
@@ -114,6 +120,7 @@ pub fn restore_checker_tables_snapshot(s: CheckerTablesSnapshot):
     implementation_set = s.implementation_set.copy()
     interface_decl_index = s.interface_decl_index.copy()
     extern_signatures = s.extern_signatures.copy()
+    extern_structs = s.extern_structs.copy()
 
 # ---------------------------------------------------------------
 # expression types & definitions
@@ -180,6 +187,14 @@ pub fn record_extern_signature(name: String, signature: String) -> String:
 ## the machine types that record_extern_signature noted.
 pub fn extern_signature(name: String) -> String:
     return extern_signatures.get_default(name, "")
+
+## note a struct that has C's layout.
+pub fn register_extern_struct(tid: Int, decl_idx: Int):
+    extern_structs[tid] = decl_idx
+
+## the declaration of a struct that has C's layout, or -1 for any other type.
+pub fn extern_struct_declaration(tid: Int) -> Int:
+    return extern_structs.get_default(tid, -1)
 
 # ---------------------------------------------------------------
 # instance metadata & declaration module ownership

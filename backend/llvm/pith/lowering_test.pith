@@ -368,6 +368,11 @@ test "only a struct that is filled at once skips the zeroing":
         f := making(stores)!
         assert(not f.contains("alloc_unset") and f.contains("@pith_struct_alloc("))
 
+test "a function that C calls extends its narrow parameters itself":
+    f := lowered("callback f i8 u8 i32; func f 2 int; param a word; param b word; load 1 a; load 2 b; add 3 1 2; ret 3; endfunc; func main 0 int; funcref 1 f; ret 1; endfunc; ")!
+    assert(f.starts_with("internal signext i8 @\"p.f\"(i8 %a0, i32 %a1)"))
+    assert(f.contains("zext i8 %a0 to i64") and f.contains("sext i32 %a1 to i64"))
+
 test "a variant without fields is looked up inline":
     f := lowered(program("iconst 30 1; call 31 pith_unit_variant struct:E 1 30; store t 31; "))!
     assert(f.contains("call i64 @pith.unit_variant(i64 1)"))

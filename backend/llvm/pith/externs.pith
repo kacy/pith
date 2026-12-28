@@ -1,12 +1,14 @@
 # externs.pith - functions of C libraries, and the machine types they take
 #
 # an `extern` line gives a function's machine types. a word is cut to a narrower
-# type on the way in, and a narrower result is widened to a word.
+# type on the way in, and a narrower result is widened to a word. a `callback` line does
+# the same for a function of the program that C calls, the other way around.
 
 ## a machine type of the ir, as llvm spells it.
 pub struct MachineType:
     pub name: String
-    ## what the callee may expect of the bits above a narrow argument
+    ## how a call fills the bits above a narrow argument, and a callback those above its
+    ## result
     pub attribute: String = ""
     ## the instruction that widens a result to a word, or "" for one that is a word
     pub widen: String = ""
@@ -14,6 +16,7 @@ pub struct MachineType:
 MACHINE_TYPES := {
     "i64": MachineType("i64"),
     "f64": MachineType("double"),
+    "f32": MachineType("float"),
     "void": MachineType("void"),
     "bool": MachineType(name: "i1", attribute: " zeroext", widen: "zext"),
     "i8": MachineType(name: "i8", attribute: " signext", widen: "sext"),
@@ -24,34 +27,88 @@ MACHINE_TYPES := {
     "u32": MachineType(name: "i32", widen: "zext")
 }
 
+# where C writes a struct that it returns
+fn result_address(size: String) -> MachineType:
+    return MachineType("ptr", " sret([{size} x i8]) align 8")
+
 pub struct ExternFunction:
-    pub name: String
+    ## what the linker calls it
+    pub symbol: String
     pub result: MachineType
+    ## the types of a struct that comes back in several parts, or none for any other result
+    pub parts: List[String] = []
     pub params: List[MachineType]
+    ## how many parameters come before `...`, or none for a function without it
+    fixed: Int? = none
 
 ## read the words of an `extern` line.
 pub fn read_extern(words: List[String]) -> ExternFunction!:
     mut types: List[MachineType] := []
+    mut parts: List[String] := []
+    mut fixed: Int? := none
     for word in words.slice(2, words.len()):
-        if let known = MACHINE_TYPES.get(word):
+        if word == "...":
+            fixed = types.len() - 1
+        elif word.starts_with("sret:"):
+            types.push(result_address(word.substring(5, word.len())))
+        elif word.contains("+") and types.is_empty():
+            for part in word.split("+"):
+                if let known = MACHINE_TYPES.get(part):
+                    parts.push(known.name)
+                else:
+                    fail "the C function {words[1]} has the unknown type {word}"
+            types.push(MachineType("{{ {parts.join(", ")} }}"))
+        elif let known = MACHINE_TYPES.get(word):
             types.push(known)
         else:
             fail "the C function {words[1]} has the unknown type {word}"
     if types.is_empty():
         fail "the C function {words[1]} has no types"
-    return ExternFunction(name: words[1], result: types[0], params: types.slice(1, types.len()))
+    # the name of one that takes `...` goes on with the types of a call
+    symbol := words[1].split(".")[0]
+    return ExternFunction(symbol: symbol, result: types[0], parts: parts, params: types.slice(1, types.len()), fixed: fixed)
 
 impl ExternFunction:
+    ## what a function that C calls gives back. one with nothing to give returns a word,
+    ## as the rest of the program's do, and C doesn't look at it.
+    pub fn returns() -> MachineType:
+        return if self.result.name == "void": MACHINE_TYPES["i64"] else: self.result
+
+    fn declared_params() -> String:
+        fixed := self.params.slice(0, self.fixed.unwrap_or(self.params.len()))
+        mut params := fixed.map(fn(param: MachineType) => param.name + param.attribute)
+        if self.fixed != none:
+            params.push("...")
+        return "({params.join(", ")})"
+
     ## `nobuiltin` keeps every call that the program makes. llvm knows functions such as
     ## `memset` and `free` by name, and would drop a wipe of memory that is freed next.
     pub fn declaration() -> String:
-        params := self.params.map(fn(param: MachineType) => param.name + param.attribute)
-        return "declare {self.result.name} @{self.name}({params.join(", ")}) nobuiltin nounwind nomerge\n"
+        return "declare {self.result.name} @{self.symbol}{self.declared_params()} nobuiltin nounwind nomerge\n"
+
+    ## how a call starts. llvm wants to see the types of a function that takes `...`.
+    pub fn call_start() -> String:
+        types := if self.fixed != none: self.declared_params() + " " else: ""
+        return "call {self.result.name} {types}@{self.symbol}"
 
 test "a C function is declared with its machine types":
-    line := "extern f i32 i8 u16 f64 bool i64"
-    assert_eq(read_extern(line.split(" "))!.declaration(), "declare i32 @f(i8 signext, i16 zeroext, double, i1 zeroext, i64) nobuiltin nounwind nomerge\n")
+    line := "extern f i32 i8 u16 f64 bool i64 f32"
+    assert_eq(read_extern(line.split(" "))!.declaration(), "declare i32 @f(i8 signext, i16 zeroext, double, i1 zeroext, i64, float) nobuiltin nounwind nomerge\n")
     assert_eq(read_extern(["extern", "g", "void"])!.declaration(), "declare void @g() nobuiltin nounwind nomerge\n")
+
+test "a struct comes back in parts or in memory":
+    parts := read_extern("extern f i64+f64 i64".split(" "))!
+    assert_eq(parts.declaration(), "declare {{ i64, double }} @f(i64) nobuiltin nounwind nomerge\n")
+    assert_eq(parts.parts.join(" "), "i64 double")
+    memory := read_extern("extern f void sret:24 f64".split(" "))!
+    assert_eq(memory.declaration(), "declare void @f(ptr sret([24 x i8]) align 8, double) nobuiltin nounwind nomerge\n")
+
+test "the types of a call follow the name of a function that takes `...`":
+    printf := read_extern("extern printf.i32.f64 i32 i64 ... i32 f64".split(" "))!
+    assert_eq(printf.declaration(), "declare i32 @printf(i64, ...) nobuiltin nounwind nomerge\n")
+    assert_eq(printf.call_start(), "call i32 (i64, ...) @printf")
+    assert_eq(printf.params.len(), 3)
+    assert_eq(read_extern(["extern", "g", "void"])!.call_start(), "call void @g")
 
 test "an extern line needs known types":
     assert(read_extern(["extern", "f", "i128"]).is_err)

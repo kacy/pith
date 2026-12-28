@@ -5,6 +5,7 @@
 # computed it, and a label `a` is the block `L.a`.
 
 import std.bytes as bytes
+from externs import MachineType
 from forks import Fork
 from ir import Instruction, number
 from loops import Counted
@@ -187,6 +188,23 @@ impl Lowering:
     pub fn as_word(value: String) -> String:
         return self.instruction("bitcast double {value} to i64")
 
+    ## a word as the value of a machine type that it stands for.
+    pub fn to_machine(kind: MachineType, word: String) -> String:
+        return match kind.name:
+            "i64" => word
+            "double" => self.as_double(word)
+            "float" => self.instruction("fptrunc double {self.as_double(word)} to float")
+            "ptr" => self.instruction("inttoptr i64 {word} to ptr")
+            _ => self.instruction("trunc i64 {word} to {kind.name}")
+
+    ## a value of a machine type as a word.
+    pub fn to_word(kind: MachineType, value: String) -> String:
+        return match kind.name:
+            "i64" => value
+            "double" => self.as_word(value)
+            "float" => self.as_word(self.instruction("fpext float {value} to double"))
+            _ => self.instruction("{kind.widen} {kind.name} {value} to i64")
+
     ## note what a register holds from here on.
     pub fn hold(register: String, held: Held):
         if number(register).unwrap_or(-1) < 0:
@@ -297,6 +315,8 @@ impl Lowering:
 
     ## the symbol of a function that a value refers to.
     pub fn function_named(name: String) -> String:
+        if let function = self.program.externs.get(name):
+            return "@{function.symbol}"
         if not self.program.functions.contains_key(name):
             self.fail_with("reference to unknown function {name} in {self.function.name}")
         return symbol_of(name)

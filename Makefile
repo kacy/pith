@@ -928,6 +928,11 @@ fuzz-check: build
 llvm-check: build self-host-ir-driver
 	@bash tooling/llvm_check.sh
 
+# calls between a program and a C library that is compiled for the check. llvm-check runs
+# it too.
+c-library-check: build self-host-ir-driver
+	@bash tooling/c_library_check.sh cranelift llvm
+
 # the unit tests of the llvm backend, the count checker and the ir reader.
 backend-tests: build self-host-ir-driver
 	@bash tooling/backend_tests.sh

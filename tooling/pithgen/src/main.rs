@@ -6,14 +6,14 @@
 //               [--fail-on-findings]
 //   pithgen reduce --seed N --pith PATH --out DIR [--class CLASS]
 //
-// all three take the generation options: --pending-shapes adds the
-// ownership shapes whose fixes have not landed, --shapes LIST emits exactly
-// those shapes (names, ids, or a..b), and --leak runs each shape in rounds
+// all three take the generation options: --shapes LIST emits exactly those
+// ownership shapes (names, ids, or a..b), and --leak runs each shape in rounds
 // for the leak oracle.
 //
 // oracle classes:
 //   check-crash     pith check dies by signal, or fails with no diagnostic
 //   build-fail      pith check accepts but pith build fails (always a bug)
+//   count-check     the count checker reports a function, or can't settle it
 //   build-crash     pith build dies by signal
 //   run-crash       the built binary dies by SIGSEGV/SIGABRT/SIGILL; a
 //                   valgrind rerun folds the fault-site class into the
@@ -27,6 +27,7 @@
 //   leak            with --leak: an ownership shape's peak resident set grows
 //                   with its round count
 
+mod branches;
 mod eval;
 mod gen;
 mod oracle;
@@ -44,7 +45,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         eprintln!(
-            "usage: pithgen gen --seed N [--out DIR] | pithgen run --seeds A..B --pith PATH --out DIR [--valgrind] [--sanitize] [--keep-all] [--fail-on-findings] | pithgen reduce --seed N --pith PATH --out DIR [--class CLASS]; generation options: [--pending-shapes] [--shapes LIST] [--leak]"
+            "usage: pithgen gen --seed N [--out DIR] | pithgen run --seeds A..B --pith PATH --out DIR [--valgrind] [--sanitize] [--keep-all] [--fail-on-findings] | pithgen reduce --seed N --pith PATH --out DIR [--class CLASS]; generation options: [--shapes LIST] [--leak]"
         );
         std::process::exit(2);
     }

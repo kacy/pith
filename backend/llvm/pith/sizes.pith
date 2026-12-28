@@ -1,0 +1,396 @@
+# sizes.pith - how large the values in a counted loop can get in one batch
+#
+# an operation whose result has a bound needs no overflow check once a test ahead
+# of the batch shows that the bound fits. an element access at a fixed distance
+# from the counter needs no bounds check in the same way.
+#
+# lines here count from the loop's label.
+
+from ir_text import decimal, op_of
+from loops import Counted, Span, UNKNOWN, definitions
+from program import Program
+from runtime_info import LIST, NO_ELEMENT, element_kind, is_list_store, is_releasing_store, length_kind
+
+## most passes between two polls. after a pass that calls something there is always
+## one.
+pub BATCH := 512
+
+## no access or element is further than this from the counter.
+MAX_OFFSET := 1048576
+
+## how large a value can get during one batch, as a recipe that the outer loop
+## evaluates on the values it holds when the batch starts.
+pub enum Size:
+    ## an unsigned number, by its 64 bits
+    Constant(Int)
+    ## a variable's size now
+    Now(String)
+    ## the larger of the counter now and the batch's stop
+    Counter
+    ## the largest element this batch reads at counter + offset in a list
+    ## variable, found by reading them all first
+    Scan(String, Int)
+    Add(Size, Size)
+    Mul(Size, Size)
+    Max(Size, Size)
+
+## an element of a list variable, at counter + offset.
+pub struct Element:
+    pub variable: String
+    pub offset: Int
+
+## an element read or store at counter + offset in a list, bytes or string
+## variable that the loop does not reassign.
+pub struct Access:
+    pub line: Int
+    pub variable: String
+    pub offset: Int
+    pub kind: Int
+    pub is_store: Bool
+
+## two list variables that have to hold different lists.
+pub struct Apart:
+    pub read: String
+    pub stored: String
+
+## operations by result register, and a bound on each result.
+pub struct Covered:
+    pub registers: List[String]
+    pub sizes: List[Size]
+
+## bounds the values in one counted loop. a value with no bound gives none, and an
+## operation that needs it keeps its check.
+pub struct Sizes:
+    program: Program
+    ## this function's variables. another task may write a global mid-batch.
+    variables: Set[String]
+    counted: Counted
+    code: List[List[String]]
+    defined: Map[String, Int]
+    ## variables whose bound is being worked out
+    busy: List[String]
+    ## element reads whose size a scan can find, by result register
+    scans: Map[String, Element]
+    nothing: List[String]
+
+## what can be said about the values in a loop, given its lines.
+pub fn new_sizes(program: Program, variables: Set[String], counted: Counted, code: List[List[String]]) -> Sizes:
+    defined := definitions(code, Span(0, code.len() - 1))
+    return Sizes(program: program, variables: variables, counted: counted, code: code, defined: defined, busy: [], scans: {}, nothing: [])
+
+## the function a line calls, or "" for another line.
+fn call_name(words: List[String]) -> String:
+    return match op_of(words):
+        "call" => words[2]
+        "rcall" => words[3]
+        _ => ""
+
+fn call_argument(words: List[String], i: Int) -> String:
+    return words[(if words[0] == "call": 5 else: 6) + i]
+
+fn is_checked(op: String) -> Bool:
+    return op == "addc" or op == "subc" or op == "mulc"
+
+## the elements that a recipe reads.
+fn add_scans(size: Size, found: Map[String, Element]):
+    match size:
+        Size.Scan(variable, offset) =>
+            # the key sorts by variable, then by offset
+            place := "{offset + MAX_OFFSET}".pad_left(8, "0")
+            found["{variable} {place}"] = Element(variable, offset)
+        Size.Add(a, b) | Size.Mul(a, b) | Size.Max(a, b) =>
+            add_scans(a, found)
+            add_scans(b, found)
+        _ => return
+
+## the elements that any of these recipes reads, each once, by variable and
+## offset.
+pub fn scanned_elements(sizes: List[Size]) -> List[Element]:
+    mut found: Map[String, Element] := {}
+    for size in sizes:
+        add_scans(size, found)
+    mut elements: List[Element] := []
+    for key in found.keys().sort():
+        elements.push(found[key])
+    return elements
+
+impl Sizes:
+    fn definition(register: String) -> List[String]:
+        line := self.defined.get(register).unwrap_or(-1)
+        return if line < 0: self.nothing else: self.code[line]
+
+    fn constant(register: String) -> Int?:
+        words := self.definition(register)
+        if op_of(words) != "iconst":
+            return none
+        return decimal(words[2])
+
+    fn pair(left: String, right: String, how: fn(Size, Size) -> Size) -> Size?:
+        if let a = self.register(left):
+            if let b = self.register(right):
+                return how(a, b)
+        return none
+
+    fn register(name: String) -> Size?:
+        words := self.definition(name)
+        match op_of(words):
+            "iconst" =>
+                if let value = decimal(words[2]):
+                    # the size of -2^63 is 2^63, which has the same bits
+                    return Size.Constant(if value < 0 and value != -9223372036854775808: 0 - value else: value)
+                return none
+            "load" => return self.variable(words[2])
+            "shl" =>
+                shift := self.constant(words[3]).unwrap_or(-1)
+                if shift < 0 or shift > 62:
+                    return none
+                if let value = self.register(words[2]):
+                    return Size.Mul(value, Size.Constant(bit_shl(1, shift)))
+                return none
+            "addc" | "subc" | "addnsw" => return self.pair(words[2], words[3], fn(a: Size, b: Size) => Size.Add(a, b))
+            "mulc" => return self.pair(words[2], words[3], fn(a: Size, b: Size) => Size.Mul(a, b))
+            "div" => return self.register(words[2])
+            "mod" => return self.register(words[3])
+            "band" | "and" =>
+                # a mask that is a constant with a clear sign bit
+                for i in 2..4:
+                    mask := self.constant(words[i]).unwrap_or(-1)
+                    if mask >= 0:
+                        return Size.Constant(mask)
+                return none
+            "eq" | "neq" | "lt" | "gt" | "lte" | "gte" | "ult" | "ugt" | "ulte" | "ugte" => return Size.Constant(1)
+            "call" => return self.call(name, words)
+            _ => return none
+
+    fn call(register: String, words: List[String]) -> Size?:
+        if let element = self.scans.get(register):
+            return Size.Scan(element.variable, element.offset)
+        if not self.program.is_builtin(words[2], self.variables):
+            return none
+        return match words[2]:
+            "bytes_get" | "bytes_get_strict" | "byte_at" | "pith_cstring_byte_at" | "pith_cstring_byte_at_strict" => Size.Constant(256)
+            "min" | "max" => self.pair(words[5], words[6], fn(a: Size, b: Size) => Size.Max(a, b))
+            _ => none
+
+    ## the lines that store to a variable.
+    fn stores(variable: String) -> List[Int]:
+        mut found: List[Int] := []
+        for words, line in self.code:
+            if op_of(words) == "store" and words[1] == variable:
+                found.push(line)
+        return found
+
+    ## the k for which a register holds counter + k at a line, for the counter the
+    ## pass began with.
+    fn offset(register: String, at: Int) -> Int?:
+        words := self.definition(register)
+        mut found: Int? := none
+        match op_of(words):
+            "load" =>
+                found = self.loaded_offset(register, words[2], at)
+            "addc" | "add" | "addnsw" =>
+                found = self.moved_offset(words, at, 1)
+            "subc" | "sub" =>
+                found = self.moved_offset(words, at, -1)
+            _ => return none
+        if let offset = found:
+            if offset > 0 - MAX_OFFSET and offset < MAX_OFFSET:
+                return offset
+        return none
+
+    fn moved_offset(words: List[String], at: Int, sign: Int) -> Int?:
+        if let start = self.offset(words[2], at):
+            if let more = self.constant(words[3]):
+                # further than this is out of range anyway
+                if more > -4 * MAX_OFFSET and more < 4 * MAX_OFFSET:
+                    return start + sign * more
+        return none
+
+    fn loaded_offset(register: String, variable: String, at: Int) -> Int?:
+        if variable == self.counted.counter:
+            moved := self.counted.moved[self.defined[register]]
+            return if moved == UNKNOWN: none else: moved
+        if not self.variables.contains(variable):
+            return none
+        # a copy of the counter, made on every pass ahead of this read. a store of
+        # the variable to itself is not one.
+        stores := self.stores(variable)
+        if stores.len() != 1 or stores[0] >= at:
+            return none
+        store := stores[0]
+        entry := self.first_line()
+        if entry < 0 or store <= entry:
+            return none
+        for line in entry + 1..store:
+            if op_of(self.code[line]) == "label":
+                return none
+        return self.offset(self.code[store][2], store)
+
+    ## the line where every pass starts, or -1 when its label is not in the loop.
+    fn first_line() -> Int:
+        for words, line in self.code:
+            if op_of(words) == "label" and words[1] == self.counted.stay:
+                return if self.counted.exit != "": line else: 0
+        return -1
+
+    ## the variable that a register was loaded from, if the loop never stores to
+    ## it. "" for any other.
+    fn fixed_variable(register: String) -> String:
+        words := self.definition(register)
+        if op_of(words) != "load" or not self.variables.contains(words[2]) or not self.stores(words[2]).is_empty():
+            return ""
+        return words[2]
+
+    ## the accesses that one test per batch can cover.
+    pub fn accesses() -> List[Access]:
+        mut found: List[Access] := []
+        for words, line in self.code:
+            name := call_name(words)
+            kind := element_kind(name)
+            if kind == NO_ELEMENT or not self.program.is_builtin(name, self.variables):
+                continue
+            mut is_covered := false
+            variable := self.fixed_variable(call_argument(words, 0))
+            if variable != "":
+                if let offset = self.offset(call_argument(words, 1), line):
+                    found.push(Access(line: line, variable: variable, offset: offset, kind: kind, is_store: is_list_store(name)))
+                    is_covered = true
+            # a store that may release the old element could free a list this loop
+            # only borrows, unless the test shows that it holds plain words
+            if not is_covered and is_releasing_store(name):
+                return []
+        return found
+
+    fn needs_check(words: List[String]) -> Bool:
+        return is_checked(op_of(words)) and not self.counted.steps.contains(words[1])
+
+    ## the checked operations with a bound, and the bounds.
+    pub fn covered() -> Covered:
+        mut found := Covered(registers: [], sizes: [])
+        for words in self.code:
+            if self.needs_check(words):
+                if let size = self.register(words[1]):
+                    found.registers.push(words[1])
+                    found.sizes.push(size)
+        return found
+
+    ## whether reading a batch's integers first could leave the loop with no check
+    ## at all, so that it can run as vector code. if so, `scans` is filled in and
+    ## the result names the lists scanned and the lists stored to, which must
+    ## differ. a list both read and stored to keeps its scanned values only when
+    ## each pass reads an element before it stores the same one.
+    pub fn scan(accesses: List[Access]) -> List[Apart]?:
+        mut reads: List[Access] := []
+        mut stores: List[Access] := []
+        for access in accesses:
+            words := self.code[access.line]
+            if access.is_store:
+                stores.push(access)
+            elif access.kind == LIST and words[0] == "call" and words[3] != "float":
+                reads.push(access)
+        if reads.is_empty() or not self.is_simple(accesses) or not keep_values(reads, stores):
+            return none
+        mut checks := 0
+        mut branches := 0
+        for words in self.code:
+            if self.needs_check(words):
+                checks = checks + 1
+            if op_of(words) == "brif":
+                branches = branches + 1
+        if self.covered().registers.len() == checks:
+            return none
+        for access in reads:
+            self.scans[self.code[access.line][1]] = Element(access.variable, access.offset)
+        covered := self.covered()
+        # two words at a time, only a straight loop from one list into another
+        # makes up for reading the list twice
+        is_copy := branches == 1 and not stores.is_empty() and scanned_elements(covered.sizes).len() == 1
+        if covered.registers.len() != checks or not (is_copy or self.program.runtime.is_on("wide")):
+            self.scans.clear()
+            return none
+        mut pairs: List[Apart] := []
+        for access in reads:
+            for store in stores:
+                if store.variable != access.variable:
+                    pairs.push(Apart(access.variable, store.variable))
+        return pairs
+
+    ## whether the loop only computes, and reads and stores elements that a test
+    ## covers.
+    fn is_simple(accesses: List[Access]) -> Bool:
+        mut covered: Set[Int] := {}
+        for access in accesses:
+            covered.add(access.line)
+        for words, line in self.code:
+            is_ok := match op_of(words):
+                "call" => covered.contains(line) or self.only_computes(words[2])
+                "rcall" => covered.contains(line)
+                "sstore" | "div" | "mod" => false
+                _ => true
+            if not is_ok:
+                return false
+        return true
+
+    ## whether a call only computes. a function of the program's own with one of
+    ## these names can do anything.
+    fn only_computes(name: String) -> Bool:
+        if not self.program.is_builtin(name, self.variables):
+            return false
+        return name == "min" or name == "max" or length_kind(name) != NO_ELEMENT
+
+    fn variable(name: String) -> Size?:
+        if name == self.counted.counter:
+            return Size.Counter
+        if self.busy.contains(name) or not self.variables.contains(name):
+            return none
+        self.busy.push(name)
+        size := self.stored_size(name)
+        self.busy.pop()
+        return size
+
+    ## the bound on a variable, from all the loop stores to it.
+    fn stored_size(name: String) -> Size?:
+        mut held := Size.Now(name)
+        mut grows: Size? := none
+        for line in self.stores(name):
+            source := self.code[line][2]
+            step := self.step_of(name, self.definition(source))
+            if let bound = self.register(if step == "": source else: step):
+                if step == "":
+                    held = Size.Max(held, bound)
+                    continue
+                # `v = v + step`, once a pass, moves v by at most BATCH steps
+                total := Size.Mul(bound, Size.Constant(BATCH))
+                if let growth = grows:
+                    grows = Size.Add(growth, total)
+                else:
+                    grows = total
+            else:
+                return none
+        if let growth = grows:
+            return Size.Add(held, growth)
+        return held
+
+    ## the register that a line adds to a variable or takes from it, or "".
+    fn step_of(variable: String, words: List[String]) -> String:
+        op := op_of(words)
+        if op != "addc" and op != "subc":
+            return ""
+        if self.is_load_of(words[2], variable):
+            return words[3]
+        if op == "addc" and self.is_load_of(words[3], variable):
+            return words[2]
+        return ""
+
+    fn is_load_of(register: String, variable: String) -> Bool:
+        words := self.definition(register)
+        return op_of(words) == "load" and words[2] == variable
+
+## whether each store to a list that is also read comes after the read, and to
+## the same element.
+fn keep_values(reads: List[Access], stores: List[Access]) -> Bool:
+    for access in reads:
+        for store in stores:
+            if store.variable == access.variable and (store.offset != access.offset or store.line <= access.line):
+                return false
+    return true

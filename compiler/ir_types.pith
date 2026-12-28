@@ -9,7 +9,7 @@ from checker import c_get_expr_type, c_is_interface_value_type
 from types import TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, TypeInfo, get_type_info, get_type_name, lookup_declared_type_id, lookup_type_id
 from ir_ast_helpers import ir_unwrap_pub_node
 from ir_metadata import ir_is_float_returning_func, ir_is_bool_returning_func, ir_is_int_returning_func, ir_is_string_returning_func, ir_is_bytes_returning_func, ir_is_list_returning_func, ir_is_list_string_returning_func, ir_is_string_returning_method
-from ir_state import ir_type_aliases, ir_type_alias_nodes, ir_struct_names, ir_struct_field_lookup, ir_struct_field_index_lookup, ir_struct_decl_nodes, ir_struct_field_default_nodes, ir_struct_drop_symbols, ir_boxed_enums, ir_enum_payload_kinds, ir_enum_variant_lists, ir_generic_enum_eq_tids, ir_is_decl_tparam, ir_dtor_memo, ir_func_returns, ir_impl_methods, ir_impl_method_specializations, ir_assoc_bindings, ir_var_types, ir_global_kinds, ir_local_sym, ir_used_enum_eqs
+from ir_state import ir_type_aliases, ir_type_alias_nodes, ir_struct_names, ir_struct_field_lookup, ir_struct_field_index_lookup, ir_struct_decl_nodes, ir_struct_field_default_nodes, ir_struct_drop_symbols, ir_boxed_enums, ir_enum_payload_kinds, ir_enum_variant_lists, ir_generic_enum_eq_tids, ir_is_decl_tparam, ir_dtor_memo, ir_func_returns, ir_impl_method_specializations, ir_assoc_bindings, ir_var_types, ir_global_kinds, ir_local_sym, ir_used_enum_eqs
 
 # ===========================================================================
 # Type alias, hint, retkind, and checked-tid translation
@@ -186,6 +186,13 @@ pub fn ir_bytes_keyed_type(expr_idx: Int, obj_type: String) -> String:
     if key_info.kind == "primitive" and key_info.name == "Bytes":
         return obj_type + "_bytes"
     return obj_type
+
+## emission kind of the elements of a list or a set expression, or "unknown".
+pub fn ir_iterable_element_kind(expr_idx: Int) -> String:
+    tid := c_get_expr_type(expr_idx)
+    if tid >= 0 and get_type_info(tid).kind == "set":
+        return ir_type_from_tid(get_type_info(tid).inner)
+    return ir_list_element_kind(expr_idx)
 
 ## emission kind of the elements of a list expression, or "unknown".
 pub fn ir_list_element_kind(expr_idx: Int) -> String:
@@ -419,11 +426,11 @@ pub fn ir_resolve_plain_type_node(type_idx: Int) -> String:
         return "tuple"
     return ""
 
-## emission kind of field `field_index` read from the struct declaration AST.
-pub fn ir_struct_field_kind_from_decl(struct_name: String, field_index: Int) -> String:
+# the type node that a struct's declaration gives field `field_index`, or -1.
+fn ir_struct_field_type_node(struct_name: String, field_index: Int) -> Int:
     layout_name := ir_struct_layout_name(struct_name)
     if not ir_struct_decl_nodes.contains_key(layout_name):
-        return ""
+        return -1
     decl := get_node(ir_struct_decl_nodes[layout_name])
     mut current_index := 0
     for child in decl.children:
@@ -431,11 +438,57 @@ pub fn ir_struct_field_kind_from_decl(struct_name: String, field_index: Int) -> 
         if field_node.kind != "field":
             continue
         if current_index == field_index:
-            if field_node.children.len() > 0:
-                return ir_resolve_plain_type_node(field_node.children[0])
-            return ""
+            return if field_node.children.is_empty(): -1 else: field_node.children[0]
         current_index += 1
-    return ""
+    return -1
+
+## emission kind of field `field_index` read from the struct declaration AST.
+pub fn ir_struct_field_kind_from_decl(struct_name: String, field_index: Int) -> String:
+    type_idx := ir_struct_field_type_node(struct_name, field_index)
+    return if type_idx < 0: "" else: ir_resolve_plain_type_node(type_idx)
+
+## the emission kinds of the values inside a list, a map, a tuple, an optional or
+## a result of type `tid`, at any depth. empty for any other type, and when the
+## kind of one of them isn't known.
+pub fn ir_held_kinds(tid: Int) -> List[String]:
+    mut kinds: List[String] := []
+    if tid < 0 or not ir_is_holder_kind(get_type_info(tid).kind) or not ir_collect_held_kinds(tid, kinds):
+        return []
+    return kinds
+
+fn ir_is_holder_kind(kind: String) -> Bool:
+    return kind == "list" or kind == "map" or kind == "tuple" or kind == "optional" or kind == "result"
+
+# add the kinds inside `tid` to `kinds`. false when one of them isn't known.
+fn ir_collect_held_kinds(tid: Int, kinds: List[String]) -> Bool:
+    if tid < 0:
+        return false
+    info := get_type_info(tid)
+    if info.kind == "list" or info.kind == "optional":
+        return ir_collect_held_kinds(info.inner, kinds)
+    if info.kind == "map":
+        return ir_collect_held_kinds(info.key_type, kinds) and ir_collect_held_kinds(info.value_type, kinds)
+    if info.kind == "result":
+        return ir_collect_held_kinds(info.inner, kinds) and ir_collect_held_kinds(info.value_type, kinds)
+    if info.kind == "tuple":
+        for element in info.elements:
+            if not ir_collect_held_kinds(element, kinds):
+                return false
+        return true
+    kind := ir_type_from_tid(tid)
+    if kind.len() == 0:
+        return false
+    if not kinds.contains(kind):
+        kinds.push(kind)
+    return true
+
+## the type id of field `field_index` of a struct, or -1.
+pub fn ir_struct_field_tid(struct_name: String, field_index: Int) -> Int:
+    tid := lookup_type_id(struct_name)
+    if tid < 0:
+        return -1
+    field_types := get_type_info(tid).field_types
+    return if field_index < field_types.len(): field_types[field_index] else: -1
 
 ## map an emission kind back to its primitive or struct type id, or -1.
 pub fn ir_field_kind_tid(kind: String) -> Int:

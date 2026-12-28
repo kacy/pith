@@ -55,12 +55,11 @@ pub(crate) fn offloads() -> bool {
     offload_target().is_some()
 }
 
-/// Run `inline` directly inside a cycle-collector `native_bracket()` when the
-/// caller is not on a green worker that needs offloading, or build an owned job
-/// with `make_job` and dispatch it onto `pool` otherwise.
+/// Run `inline` on this thread when the call may be made here, or build an
+/// owned job with `make_job` and hand it to `pool` otherwise.
 ///
-/// Keeps the zero-copy fast path for OS-thread callers while guaranteeing that
-/// the inline blocking syscall cannot forget its `native_bracket()`.
+/// Keeps a call made here free of copies, and guarantees that it cannot forget
+/// its cycle-collector `native_bracket()`.
 pub(crate) fn run_or_inline<T, FI, FJ, F>(pool: &'static Pool, inline: FI, make_job: FJ) -> T
 where
     T: Default + Send + 'static,
@@ -68,15 +67,14 @@ where
     FJ: FnOnce() -> F,
     F: FnOnce() -> T + Send + 'static,
 {
-    if !offloads() {
-        let _native = crate::cycle::native_bracket();
-        return inline();
+    match pool.place() {
+        Place::Here(_here) => contained(inline),
+        Place::Pool(task) => hand_over(pool, task, make_job()),
     }
-    run(pool, make_job())
 }
 
 /// run `work` on a pool thread and park until it finishes, or run it right here
-/// when there is no worker to protect.
+/// when there is no worker to protect or this one may be held for it.
 ///
 /// the inline arm covers the os-thread backend (blocking is what a thread is
 /// for, and the pool would only add a handoff) and a green program calling from
@@ -86,23 +84,39 @@ where
     T: Default + Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
-    let Some(task) = offload_target() else {
-        let _native = crate::cycle::native_bracket();
-        return work();
-    };
+    match pool.place() {
+        Place::Here(_here) => contained(work),
+        Place::Pool(task) => hand_over(pool, task, work),
+    }
+}
+
+/// where a job runs.
+enum Place {
+    /// on the calling thread, for as long as the guards live.
+    Here(Here),
+    /// on a pool thread, while the green task named here waits for it.
+    Pool(usize),
+}
+
+/// what a system call made on the calling thread needs: its worker held, if it
+/// is on one, and the cycle collector told that the thread is away.
+struct Here {
+    _held: Option<green::HeldWorker>,
+    _native: crate::cycle::NativeBracket,
+}
+
+/// run `work` on a pool thread, with `task`, the caller, waiting for it.
+fn hand_over<T, F>(pool: &'static Pool, task: usize, work: F) -> T
+where
+    T: Default + Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
     let shard = pool.select_shard();
     let slot = Arc::new(Slot::<T>::new());
     let publish = Arc::clone(&slot);
     let job: Job = Box::new(move || {
-        // a panic here would strand the parked task forever. contain it and
-        // report the default, which every caller already reads as failure: an
-        // empty answer, a zero byte count, a `None`.
-        //
-        // the closure is only unwind-safe in the sense that matters (nothing
-        // it captures outlives the job), so assert it rather than pushing the
-        // bound onto every caller.
-        let value = std::panic::catch_unwind(AssertUnwindSafe(work)).unwrap_or_default();
-        if publish.complete(value) {
+        // a panic here would strand the parked task forever.
+        if publish.complete(contained(work)) {
             green::wake(task);
         }
     });
@@ -128,6 +142,16 @@ where
             return slot.take();
         }
     }
+}
+
+/// run `work`, and answer a panic with the default, which every caller already
+/// reads as failure: an empty answer, a zero byte count, a `None`.
+///
+/// the closure is only unwind-safe in the sense that matters (nothing it
+/// captures outlives the call), so assert it rather than pushing the bound
+/// onto every caller.
+fn contained<T: Default>(work: impl FnOnce() -> T) -> T {
+    std::panic::catch_unwind(AssertUnwindSafe(work)).unwrap_or_default()
 }
 
 /// how long a task waits on-CPU for its job before it gives up and parks.
@@ -440,6 +464,8 @@ pub(crate) struct Pool {
     /// burst (or a hostile caller) spawn threads without bound, so jobs past
     /// this many in flight queue up instead.
     max_threads_per_shard: usize,
+    /// may a worker with nothing else to do run a job itself? (see `brief`)
+    brief: bool,
     /// round-robin cursor when a caller is not pinned to a green worker.
     next_shard: AtomicUsize,
     shards: [Shard; MAX_SHARDS],
@@ -473,6 +499,7 @@ impl Pool {
             name,
             num_shards: active_shards,
             max_threads_per_shard: per_shard,
+            brief: false,
             next_shard: AtomicUsize::new(0),
             shards: [
                 Shard::new(),
@@ -493,6 +520,29 @@ impl Pool {
                 Shard::new(),
             ],
         }
+    }
+
+    /// mark this pool's jobs as calls that usually answer at once, such as a
+    /// read from the page cache. a worker with nothing else to do then runs
+    /// one itself, on the task's stack, instead of handing it over.
+    pub(crate) const fn brief(mut self) -> Self {
+        self.brief = true;
+        self
+    }
+
+    /// decide where the caller's job runs.
+    fn place(&self) -> Place {
+        let held = match offload_target() {
+            None => None,
+            Some(task) => match self.brief.then(green::hold_worker).flatten() {
+                None => return Place::Pool(task),
+                held => held,
+            },
+        };
+        Place::Here(Here {
+            _held: held,
+            _native: crate::cycle::native_bracket(),
+        })
     }
 
     /// pick the shard for this submission. green workers hash stably to a

@@ -1,0 +1,47 @@
+# mandelbrot: n x n Mandelbrot set as a binary PBM on stdout, 50 iterations,
+# single-threaded.
+#
+# usage: mandelbrot <n>
+
+import std.bytes as bytes
+import std.io as io
+
+fn render(n: Int) -> Bytes:
+    out := bytes.buffer_with_capacity((n + 7) / 8 * n + 32)
+    out.write_string_utf8("P4\n{n} {n}\n")
+    size := n.to_float()
+    for y in 0..n:
+        ci := 2.0 * y.to_float() / size - 1.0
+        mut bits := 0
+        for x in 0..n:
+            cr := 2.0 * x.to_float() / size - 1.5
+            mut zr := 0.0
+            mut zi := 0.0
+            mut tr := 0.0
+            mut ti := 0.0
+            mut i := 0
+            while i < 50 and tr + ti <= 4.0:
+                zi = 2.0 * zr * zi + ci
+                zr = tr - ti + cr
+                tr = zr * zr
+                ti = zi * zi
+                i = i + 1
+            bits = bits * 2
+            if tr + ti <= 4.0:
+                bits = bits + 1
+            if x % 8 == 7:
+                out.write_byte(bits)
+                bits = 0
+        if n % 8 != 0:
+            out.write_byte(bit_shl(bits, 8 - n % 8))
+    return out.take_bytes()
+
+fn main() -> Int!:
+    argv := args()
+    mut n := 200
+    if argv.len() > 1:
+        p := parse_int(argv[1])
+        if p.is_ok:
+            n = p.ok
+    io.write_stdout_bytes(render(n))!
+    return 0

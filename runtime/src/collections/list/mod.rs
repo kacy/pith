@@ -3,6 +3,7 @@
 //! The storage is a Rust `Vec` behind a `#[repr(C)]` header whose field
 //! offsets the codegen reads directly for its inlined fast paths.
 
+use crate::runtime_core::VecParts;
 use crate::handle_registry;
 
 mod ctor;
@@ -51,12 +52,9 @@ pub struct ListImpl {
     pub type_tag: ListTypeTag,
     /// Element data as byte vectors
     pub elements: Vec<Vec<u8>>,
-    /// Packed storage for 8-byte values and handles.
-    pub values8: Vec<i64>,
-    /// Cached pointer to 8-byte storage for native inlined reads.
-    pub values8_ptr: *const i64,
-    /// Cached length for 8-byte storage.
-    pub values8_len: usize,
+    /// Packed storage for 8-byte values and handles, which generated code
+    /// reads and appends to. It stays empty for any other element size.
+    pub(crate) values8: VecParts<i64>,
     /// Bit 0: this list sits in the cycle collector's suspect buffer.
     /// Bit 7: shared (`share::CONTAINER_SHARED_FLAG`).
     /// Appended at the end so the `offset_of!` constants the codegen imports
@@ -86,8 +84,9 @@ pub enum ListTypeTag {
 }
 
 pub const LIST_IMPL_ELEM_SIZE_OFFSET: i32 = std::mem::offset_of!(ListImpl, elem_size) as i32;
-pub const LIST_IMPL_VALUES8_PTR_OFFSET: i32 = std::mem::offset_of!(ListImpl, values8_ptr) as i32;
-pub const LIST_IMPL_VALUES8_LEN_OFFSET: i32 = std::mem::offset_of!(ListImpl, values8_len) as i32;
+pub const LIST_IMPL_VALUES8_PTR_OFFSET: i32 = std::mem::offset_of!(ListImpl, values8.ptr) as i32;
+pub const LIST_IMPL_VALUES8_LEN_OFFSET: i32 = std::mem::offset_of!(ListImpl, values8.len) as i32;
+pub const LIST_IMPL_VALUES8_CAP_OFFSET: i32 = std::mem::offset_of!(ListImpl, values8.cap) as i32;
 pub const LIST_IMPL_TYPE_TAG_OFFSET: i32 = std::mem::offset_of!(ListImpl, type_tag) as i32;
 /// The Primitive tag's discriminant, for the codegen fast path: primitive
 /// elements carry no counts, so an in-bounds store needs no retain/release.
@@ -101,20 +100,16 @@ impl ListImpl {
     pub(super) fn new(elem_size: usize, type_tag: ListTypeTag) -> Self {
         crate::perf_count(&crate::PERF_LIST_NEWS, 1);
         crate::alloc_sites::record("list");
-        let mut list = ListImpl {
+        ListImpl {
             magic: LIST_MAGIC,
             rc: std::sync::atomic::AtomicU32::new(1),
             elements: Vec::new(),
-            values8: Vec::new(),
-            values8_ptr: std::ptr::null(),
-            values8_len: 0,
+            values8: Vec::new().into(),
             elem_size,
             type_tag,
             cycle_flags: std::sync::atomic::AtomicU8::new(0),
             identity: 0,
-        };
-        list.sync_value_view();
-        list
+        }
     }
 
     pub(crate) fn uses_value_storage(&self) -> bool {
@@ -153,20 +148,6 @@ impl ListImpl {
         false
     }
 
-    pub(crate) fn sync_value_view(&mut self) {
-        if self.uses_value_storage() {
-            self.values8_len = self.values8.len();
-            self.values8_ptr = if self.values8_len == 0 {
-                std::ptr::null()
-            } else {
-                self.values8.as_ptr()
-            };
-        } else {
-            self.values8_len = 0;
-            self.values8_ptr = std::ptr::null();
-        }
-    }
-
     pub(crate) fn len(&self) -> usize {
         if self.uses_value_storage() {
             self.values8.len()
@@ -189,9 +170,7 @@ impl ListImpl {
     #[cfg(test)]
     pub(super) fn push(&mut self, elem: &[u8]) {
         if self.uses_value_storage() {
-            let value = Self::read_i64_padded(elem);
-            self.values8.push(value);
-            self.sync_value_view();
+            self.push_value(Self::read_i64_padded(elem));
         } else {
             self.elements.push(elem.to_vec());
         }
@@ -211,8 +190,7 @@ impl ListImpl {
     pub(super) fn insert_value_at(&mut self, index: usize, value: i64) {
         if self.uses_value_storage() {
             let idx = index.min(self.values8.len());
-            self.values8.insert(idx, value);
-            self.sync_value_view();
+            self.values8.with_vec(|v| v.insert(idx, value));
         } else {
             let bytes = value.to_ne_bytes();
             let elem_len = self.elem_size.min(bytes.len());
@@ -224,14 +202,12 @@ impl ListImpl {
     #[inline(always)]
     pub(super) fn push_value(&mut self, value: i64) {
         if self.uses_value_storage() {
-            if self.values8.capacity() == 0 {
-                self.values8 = crate::runtime_core::pool::list_buf_pool_take(8);
+            if self.values8.cap == 0 {
+                self.values8 = crate::runtime_core::pool::list_buf_pool_take(8).into();
             }
-            self.values8.push(value);
-            // the view after a push is never empty, so this is
-            // sync_value_view without its branches
-            self.values8_len = self.values8.len();
-            self.values8_ptr = self.values8.as_ptr();
+            if !self.values8.push_in_place(value) {
+                self.values8.with_vec(|v| v.push(value));
+            }
         } else {
             let bytes = value.to_ne_bytes();
             let elem_len = self.elem_size.min(bytes.len());
@@ -245,31 +221,13 @@ impl ListImpl {
     /// full one has to grow.
     #[inline(always)]
     pub(super) fn push_word_in_place(&mut self, value: i64) -> bool {
-        let len = self.values8.len();
-        if self.type_tag != ListTypeTag::Primitive
-            || !self.uses_value_storage()
-            || len == self.values8.capacity()
-        {
-            return false;
-        }
-        // SAFETY: `len` is below the capacity, so the slot is inside the
-        // buffer, and writing it initializes the element the new length adds.
-        unsafe {
-            self.values8.as_mut_ptr().add(len).write(value);
-            self.values8.set_len(len + 1);
-        }
-        // an empty list caches a null pointer whatever room it has, so the
-        // pointer is set here even though the buffer did not move
-        self.values8_len = len + 1;
-        self.values8_ptr = self.values8.as_ptr();
-        true
+        // only a list of 8-byte elements ever has a buffer here
+        self.type_tag == ListTypeTag::Primitive && self.values8.push_in_place(value)
     }
 
     fn pop_value(&mut self) -> Option<i64> {
         if self.uses_value_storage() {
-            let popped = self.values8.pop();
-            self.sync_value_view();
-            popped
+            self.values8.with_vec(Vec::pop)
         } else {
             self.elements.pop().map(|elem| Self::read_i64_padded(&elem))
         }
@@ -321,9 +279,8 @@ impl ListImpl {
     pub(super) fn remove(&mut self, index: usize) -> Option<Vec<u8>> {
         if self.uses_value_storage() {
             if index < self.values8.len() {
-                let removed = Some(self.values8.remove(index).to_ne_bytes().to_vec());
-                self.sync_value_view();
-                removed
+                let removed = self.values8.with_vec(|v| v.remove(index));
+                Some(removed.to_ne_bytes().to_vec())
             } else {
                 None
             }
@@ -337,7 +294,6 @@ impl ListImpl {
     pub(super) fn clear(&mut self) {
         if self.uses_value_storage() {
             self.values8.clear();
-            self.sync_value_view();
         } else {
             self.elements.clear();
         }
@@ -426,9 +382,7 @@ pub(super) fn take_elements_for_release(impl_ref: &mut ListImpl) -> (ListTypeTag
         return (tag, Vec::new());
     }
     if impl_ref.uses_value_storage() {
-        let vals = std::mem::take(&mut impl_ref.values8);
-        impl_ref.sync_value_view();
-        (tag, vals)
+        (tag, impl_ref.values8.take())
     } else {
         let mut vals = Vec::with_capacity(impl_ref.len());
         for i in 0..impl_ref.len() {
@@ -695,6 +649,7 @@ pub extern "C" fn pith_auto_len(ptr: i64) -> i64 {
         };
         pith_list_len(list)
     } else {
-        crate::strings::pith_cstring_len(ptr as *const i8)
+        // SAFETY: a value with a length is a list or a string, and it is not null.
+        unsafe { crate::strings::pith_cstring_len(ptr as *const i8) }
     }
 }

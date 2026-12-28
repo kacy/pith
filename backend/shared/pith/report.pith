@@ -1,0 +1,33 @@
+# report.pith - what the count checker prints
+#
+# `count_check/report.rs` has to print the same.
+
+from balance import CountReport, check_counts
+from borrows import check_borrows
+from facts import Facts
+from marked_ir import MarkedIr
+from untagged_stores import check_untagged_stores
+
+## check a program by every rule, and return the lines to print. `with_details` adds
+## a line for each function that was not decided.
+pub fn check_program(facts: Facts, ir: MarkedIr, with_details: Bool) -> List[String]:
+    mut lines := count_lines(check_counts(facts, ir), with_details)
+    for problem in check_borrows(facts, ir):
+        lines.push("  borrow: {problem}")
+    for problem in check_untagged_stores(facts, ir):
+        lines.push("  borrow: {problem}")
+    return lines
+
+fn count_lines(report: CountReport, with_details: Bool) -> List[String]:
+    mut lines := ["count check: {report.balanced} balanced, {report.unbalanced} unbalanced, {report.undecided} undecided, {report.without_marks} without marks"]
+    for problem in report.problems:
+        lines.push("  unbalanced: {problem}")
+    if not report.reasons.is_empty():
+        reasons := report.reasons.keys().sort().map(fn(reason: String) => "{report.reasons[reason]} {reason}")
+        lines.push("  undecided: {reasons.join(", ")}")
+    if with_details:
+        for detail in report.join_details:
+            lines.push("  join: {detail}")
+        for function in report.undecided_functions:
+            lines.push("  undecided fn: {function}")
+    return lines

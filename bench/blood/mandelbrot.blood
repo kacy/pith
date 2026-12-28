@@ -1,0 +1,44 @@
+/// Mandelbrot: n x n Mandelbrot set as a binary PBM on stdout, 50 iterations,
+/// single-threaded.
+namespace mandelbrot
+
+fn render(n: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity((n + 7) / 8 * n + 32)
+    out.push_str("P4\n$n $n\n")
+    let size = n.to_f64()
+    for y in 0..n {
+        let ci = 2.0 * y.to_f64() / size - 1.0
+        let bits: u8 = 0
+        for x in 0..n {
+            let cr = 2.0 * x.to_f64() / size - 1.5
+            let zr: f64 = 0.0
+            let zi: f64 = 0.0
+            let tr: f64 = 0.0
+            let ti: f64 = 0.0
+            let i: u64 = 0
+            while i < 50 && tr + ti <= 4.0 {
+                zi = 2.0 * zr * zi + ci
+                zr = tr - ti + cr
+                tr = zr * zr
+                ti = zi * zi
+                i += 1
+            }
+            bits = (bits << 1) | (if tr + ti <= 4.0 { 1 } else { 0 })
+            if x % 8 == 7 {
+                out.push_byte(bits)
+                bits = 0
+            }
+        }
+        if n % 8 != 0 { out.push_byte(bits << (8 - n % 8).to_u8()) }
+    }
+    out
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let argv = std.os.args()
+        let n = if argv.len() > 0 { std.num.parse_u64(argv[0]) ?? 200 } else { 200 }
+        let image = render(n)
+        try { std.sys.Stdio.write_out(image.view_of())?; 0 } catch { std.sys.IoError { .. } => 1 }
+    }
+}

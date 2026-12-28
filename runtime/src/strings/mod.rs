@@ -47,8 +47,13 @@ pub(crate) unsafe fn cstr_len_fast(cstr: *const i8) -> usize {
     unsafe { cstr_len_slow(cstr) as usize }
 }
 
+/// The length in bytes, or 0 for null.
+///
+/// # Safety
+///
+/// `cstr` is null or points to a NUL-terminated string.
 #[no_mangle]
-pub extern "C" fn pith_cstring_len(cstr: *const i8) -> i64 {
+pub unsafe extern "C" fn pith_cstring_len(cstr: *const i8) -> i64 {
     if cstr.is_null() {
         return 0;
     }

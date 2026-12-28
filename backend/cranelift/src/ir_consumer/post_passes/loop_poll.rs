@@ -38,7 +38,7 @@ use cranelift::codegen::ir::{
 use cranelift::codegen::loop_analysis::{Loop, LoopAnalysis};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use super::loop_bce::{decode_bool_cmp, match_affine_iv, value_def_block};
+use super::counted_loop::{copy_inst, decode_bool_cmp, match_affine_iv, value_def_block};
 use super::loop_hoist::{function_trivial_copies, is_pure};
 use super::stack_slot_elim;
 
@@ -332,19 +332,8 @@ fn block_like(func: &mut Function, like: &[Value]) -> (Block, Vec<Value>) {
 }
 
 /// Append a copy of `inst` to `block`, reading its values through `map`.
-fn copy_inst(
-    func: &mut Function,
-    inst: Inst,
-    block: Block,
-    map: &HashMap<Value, Value>,
-) -> Inst {
-    let ctrl_type = func.dfg.ctrl_typevar(inst);
-    let data = func.dfg.insts[inst];
-    let copy = func.dfg.make_inst(data);
-    func.dfg.make_inst_results(copy, ctrl_type);
-    func.dfg
-        .map_inst_values(copy, |v| map.get(&v).copied().unwrap_or(v));
-    func.srclocs[copy] = func.srclocs[inst];
+fn append_copy(func: &mut Function, inst: Inst, block: Block, map: &HashMap<Value, Value>) -> Inst {
+    let copy = copy_inst(func, inst, map);
     func.layout.append_inst(copy, block);
     copy
 }
@@ -446,7 +435,7 @@ fn split(func: &mut Function, lp: &Counted) -> SplitBatch {
         .filter(|&inst| Some(inst) != func.layout.last_inst(lp.header))
         .collect();
     for inst in computed {
-        let copy = copy_inst(func, inst, batch_done, &now);
+        let copy = append_copy(func, inst, batch_done, &now);
         now.insert(func.dfg.first_result(inst), func.dfg.first_result(copy));
     }
     let new = |v: Value| now.get(&v).copied().unwrap_or(v);
@@ -477,14 +466,14 @@ fn split(func: &mut Function, lp: &Counted) -> SplitBatch {
     // the safepoint itself, moved out here
     let old = &lp.polls[0];
     let none = HashMap::new();
-    let addr = copy_inst(func, old.addr, poll, &none);
+    let addr = append_copy(func, old.addr, poll, &none);
     let addr = func.dfg.first_result(addr);
     let mut cur = FuncCursor::new(func).at_bottom(poll);
     let flag = cur.ins().load(types::I32, MemFlags::new(), addr, 0);
     let requested = cur.ins().icmp_imm(IntCC::NotEqual, flag, 0);
     cur.ins()
         .brif(requested, call_block, &[], next_batch, &[]);
-    copy_inst(func, old.call, call_block, &none);
+    append_copy(func, old.call, call_block, &none);
     FuncCursor::new(func)
         .at_bottom(call_block)
         .ins()
@@ -847,7 +836,7 @@ fn unroll4_pure_inner(func: &mut Function, batch: &SplitBatch) {
                 accum_deltas.entry(param_idx).or_default().push(mapped_delta);
                 continue;
             }
-            let copy = copy_inst(func, orig_inst, inner4, &val_map);
+            let copy = append_copy(func, orig_inst, inner4, &val_map);
             let orig_res: Vec<Value> = func.dfg.inst_results(orig_inst).to_vec();
             let new_res: Vec<Value> = func.dfg.inst_results(copy).to_vec();
             for (or, nr) in orig_res.into_iter().zip(new_res.into_iter()) {

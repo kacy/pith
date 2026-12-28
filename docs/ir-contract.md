@@ -2,10 +2,12 @@
 
 The Pith compiler is split in two. The self-hosted front end
 (`compiler/*.pith`) type-checks a program and lowers it to a small text IR.
-The Rust back end reads that text (`backend/shared/src/ir.rs`) and
-hands it to Cranelift for native code (`backend/cranelift/src/ir_consumer/`). This document is the contract between
-them: the instruction set, the type vocabulary, the ABI conventions, and the
-rules about what the consumer accepts and what it rejects.
+A back end, the consumer in this document, turns that text into native code.
+There are two: the default one uses Cranelift
+(`backend/cranelift/src/ir_consumer/`), and the optional one uses LLVM
+(`backend/llvm/`). This document is the contract between the front end and
+either of them: the instruction set, the type vocabulary, the ABI conventions,
+and the rules about what the consumer accepts and what it rejects.
 
 It is meant to be authoritative. When the emitter and the consumer disagree,
 one of them has a bug; this file says what the agreement is supposed to be.
@@ -228,7 +230,9 @@ store VARNAME REG           write REG into the named variable slot.
 load REG VARNAME            read the named variable into REG.
 field REG OBJ OFFSET KIND NAME    read the field at byte OFFSET of OBJ. KIND is
                                   the field's type (drives result tracking);
-                                  NAME is for readability only.
+                                  NAME is for readability only. The word
+                                  `lasts` after NAME says that the value stays
+                                  alive until the function returns.
 field REG OBJ INDEX               legacy short form: INDEX is a field index,
                                   offset = INDEX * 8, result kind unknown.
 sstore STRUCT_REG FIELD_IDX VALUE_REG   store VALUE into field FIELD_IDX of a struct.
@@ -311,8 +315,8 @@ label NAME cold             a branch target on a rare path, such as an error
 loc LINE                    sets the current 1-based source line for subsequent
                             instructions in the function body. Emitted sparsely
                             when the line changes; ignored by optimization and
-                            count-check passes, and lowered to Cranelift
-                            `SourceLoc` entries in the static `.rodata` line table.
+                            count-check passes. a back end writes them to the
+                            static `.rodata` line table that stack traces read.
 ```
 
 ## Count marks
@@ -328,24 +332,30 @@ mark kind NAME KIND         a local's or parameter's kind. seeded globals are
                             left out unless the function rebinds the name.
 mark owns NAME KIND         the exit cleanup releases NAME, so the emitter
                             counts it as holding one count of KIND.
-mark borrow NAME FROM       NAME holds no count of its own: it borrows from the
-                            value in slot FROM, which must stay alive and
-                            unchanged while NAME is used. a list loop's
-                            variable borrows from the loop's iterable this way
-                            when the body can't drop the element.
-                            a loop over a map's values borrows from the map
-                            itself, and FROM is the map's name.
+mark sets FIELD KIND        the `sstore` that follows writes FIELD of a struct
+                            that already exists, and the field's type has this
+                            KIND. a store without this mark fills a struct the
+                            function has just made.
+mark holds REG KIND...      the list, map, tuple, optional or result in register
+                            REG has values of these kinds inside it, at any
+                            depth. without this mark, a release of REG could
+                            run any destructor.
+mark payload REG KIND...    the kind of the value in the optional in register
+                            REG, or of the value and the error of the result.
+                            the instruction that reads one can give its kind as
+                            `unknown`.
 mark mixed NAME             NAME holds different kinds on different paths; a
                             side slot records which, and the cleanup reads it.
 mark untracked NAME         NAME is never released by the cleanup.
 ```
 
-A function's `kind`, `owns`, `mixed` and `untracked` marks come just before
-its `endfunc`. A loop's marks come where the loop sets up its slots. A
-slot with no mark is one the emitter made for a scalar, such as the flag a
-short-circuit `and` keeps. An enum with no payload variant is marked `int`,
-since it lowers to an integer tag. Functions the emitter makes itself, such as
-destructors and enum equality, carry none.
+A function's `kind`, `owns`, `mixed` and `untracked` marks come just before its
+`endfunc`. A loop's marks come where the loop sets up its slots, and a `sets`,
+`holds` or `payload` mark comes next to the instruction it describes. A slot with no mark is
+one the emitter made for a scalar, such as the flag a short-circuit `and` keeps.
+An enum with no payload variant is marked `int`, since it lowers to an integer
+tag. Functions the emitter makes itself, such as destructors and enum equality,
+carry no marks for their slots.
 
 A user function borrows every parameter: the caller keeps its count. A
 parameter with an `owns` mark is one the function's prologue retains, and
@@ -354,38 +364,79 @@ case, and `runtime/abi/runtime_ownership.txt` says how; `build.rs`
 refuses a runtime function without a row there.
 
 `PITH_CHECK_COUNTS=1 pith build file.pith` also runs the count checker
-(`backend/shared/src/count_check/`) on the marked IR before the
-backend drops the marks. It prints, on stderr, how many functions balance,
+(`backend/shared/pith/`) on the marked IR before either
+backend reads it. It prints, on stderr, how many functions balance,
 how many don't, and how many it couldn't settle, with each unbalanced
 function and the instruction that made the count in question. It checks three
 rules:
 
 - Balance: on every path, each count a function takes is given up exactly
   once, by a release, a store into a holder, or the return.
-- Borrow: a loop variable marked `borrow` is not read after the loop body
-  could have dropped what it borrows from, through an evicting method such
-  as `clear` or `pop`, a store into the same storage, or a call into a
-  function that writes it. A call the checker knows nothing about counts as
-  a write.
+- Borrow: a function doesn't use a value that it holds no count of after something
+  could have dropped the value. A value read from a field, an element or a global has
+  only its owner's count. For each register and slot, the checker tracks the places
+  that hold the value (a list, a map, or a field or global) and the names whose counts
+  keep it there. An instruction can drop the value if it takes something out of one of
+  those places. Examples are an evicting method such as `clear` or `pop`, a store over
+  a field that doesn't hold a number, and a call to a function that does one of these.
+  A release counts as what the destructors that it can run do, and a call the checker
+  knows nothing about can take a value out of any place. The release of a count that
+  keeps the value drops it too. A retain protects the value until that count is given
+  up. A call to a function of the program must also not drop its own arguments, or the
+  closure that it runs, unless the caller holds a count of them.
 - Untagged stores: a counted value is not stored into an untagged container
   (which cannot release it on teardown), and no struct is instantiated over an
   `<error>` placeholder type.
 
-`PITH_CHECK_COUNTS=2` adds the join details and the names of the balanced
-functions. `PITH_CHECK_COUNTS=only` reports and stops before code
+`PITH_CHECK_COUNTS=2` adds each undecided function with the reason and the
+instruction. When two paths disagree where they join, it also prints the
+difference. `PITH_CHECK_COUNTS=only` reports and stops before code
 generation, for tools that want only the report.
 
-The build itself never fails on a finding. `make count-marks-check-only`,
-which CI runs, checks every corpus program and example and fails on any
-unbalanced function or borrow finding. A function the checker can't settle
-is counted as undecided and doesn't fail the target. Across the 883-program
-corpus (2026-12-04), 443,199 checked function instances balance, 0 are
-unbalanced, and 150 are undecided (99.97% balanced), with undecided cases
-limited to generic method calls without a summary, slots read past a join,
-values of unsettled kind, and raw word slots in JSON decoders. Subsequent
-hardening strengthened the checker with `tuple_stack` stack-shell leak
-detection and `loop_borrows` tracking across local aliases, `optflag` reads,
-and consuming calls.
+The checker is a Pith program, `count_checker`. A release has it in `lib/`. In a
+checkout, `pith` builds it the first time that it is needed, and again when its
+sources change. `PITH_COUNT_CHECKER` names another build of it. The value `rust`
+selects the version in `backend/shared/src/count_check/`, which does the same
+checks. Both versions must print the same report, byte for byte, so a change
+to one goes into the other. The Pith version reads the runtime's ownership table and
+the names of the emitter's helpers from a file that `handoff.rs` writes.
+
+The build itself never fails on a finding. It does fail when the checker can't be
+started, stops with an error, or prints no report. `make count-marks-check-only`,
+which CI runs, checks the test programs, the examples, the benchmarks, the compiler, the
+Pith programs in `backend/` and the tools, with both versions. It fails on any
+unbalanced function or borrow finding, on any function that the checker can't settle,
+and on any difference between the two reports. On 2026-12-27 it covered 1,347 programs,
+and all 194,613 functions with marks balance. `make pithgen-check` does the same for
+random programs ([tooling/pithgen](../tooling/pithgen/README.md)).
+
+Where two paths join, the counts of each slot have to agree. If one path holds one
+count of a value and the other holds two, the checker reports both numbers. A function
+is undecided when it can't tell, such as when a slot has a value of unknown kind on one
+path only.
+
+Nothing writes to a tuple, to the payload of an enum or to what a closure captured, so
+only a release of the whole drops what is inside. The same holds for the copy of a map
+or list that a loop walks, when the function uses that copy for nothing else. A field
+read marked `lasts` keeps its value for the whole call, and the checker reports a mark
+that isn't true.
+
+The borrow rule relies on some facts that it can't check in the IR:
+
+- The marks are correct. The checker doesn't follow a slot marked `int`, and a `holds`
+  mark decides which destructors a release can run.
+- `runtime_ownership.txt` says which runtime results are borrowed, and from which
+  argument.
+- A runtime function is done with its arguments before it runs a destructor. For
+  example, `clear` empties the list before it releases the elements, and a map insert
+  releases the old value as its last step. New runtime functions must do the same.
+- No other task changes the value. The IR doesn't say which values two tasks share.
+
+`tests/count_marks/borrows.txt` has a small case for each part of the rule, with the
+findings that both versions must give. `balance.txt` next to it does the same for the
+balance rule. Programs in `tests/cases/` test the emitter's
+side when they run, such as `test_operand_pinned_across_sibling.pith`,
+`test_match_view_pinned.pith` and `test_higher_order_walk_copy.pith`.
 
 The checker models the register-pair ABI (`rcall`, `ret2`): the payload holds
 one count, the ok value's or the error's, and a plain ok payload holds it
@@ -414,7 +465,7 @@ count of its own is one more owner of the value it shares with a local. A count
 given up that a path never held is reported even when a later join leaves the
 function otherwise unsettled.
 
-The checker was tested by mutation: delete one release, or duplicate one, in
+The balance rule was tested by mutation: delete one release, or duplicate one, in
 a function it balances, and see whether it flags that function. A mutant
 that releases a null (a local not yet assigned on that path) changes nothing
 and is left out of the score; a retain put before the release tells which
@@ -424,6 +475,13 @@ holds one. On `examples/api_gateway.pith`, where 3522 functions balance, it caug
 `tests/cases/test_process_command.pith` it caught 298 of 298. Before the doubled
 release that unsettles a later join was reported, the gateway scores were
 248 of 249 and 426 of 427, and 296 of 298.
+
+The borrow rule was tested with two compilers that were broken on purpose. One left out
+the counts for loop variables and borrowed names, and the other left out the counts that
+protect operands and `match` names. Each built 940 programs, which ran with
+`PITH_QUARANTINE=1`. Of these runs, 68 crashed or gave a different result, and the
+checker flagged every one of those programs. This leaves out one test that prints its
+own peak memory use, because that number changes from run to run.
 
 Marks generate no code. The consumer drops every `mark` line before its first
 pass, so a mark can't split a pattern its rewrites match, and a build with
@@ -587,7 +645,7 @@ IR/runtime boundary for different purposes:
 | `10` | - | `SYNC` (closure environments and kinded-local release) |
 
 **Synthesized `__*` symbol conventions.** Shared magic prefix/name agreements
-between the self-hosted emitter, the Cranelift consumer, and the count checker
+between the self-hosted emitter, the back ends, and the count checker
 are centralized in `backend/shared/src/ir_symbols.rs` (`__g_`,
 `__cc_register_tracers`, `__init_globals`, `__init_globals_`,
 `__tuple_cascade_`, `__tuple_stack_cascade_`, `__result_arg_release_`,
@@ -620,7 +678,8 @@ shapes alongside backend-native inline fast paths:
   while the consumer retains fallback dispatch for older IR tests.
 
 These are distinct from code-generation choices that belong in the back end
-regardless: the consumer inlines `bytes_get`, `bytes_get_strict`, `bytes_len`,
+regardless. The LLVM back end makes its own (see
+[its README](../backend/llvm/README.md)). The Cranelift one inlines `bytes_get`, `bytes_get_strict`, `bytes_len`,
 `bytes_read_word`, Cranelift `v128` 16-byte SIMD masks (`bytes_mask_eq16`,
 `bytes_mask_any4_16`, `bytes_mask_lt16`), `byte_buffer_{len,write_byte,write_word}`,
 `pith_bytes_data_ptr`, raw load/store helpers (`pith_load_u*`, `pith_store_u64`),
@@ -671,6 +730,12 @@ cover these cases:
   of a runtime call disagrees with `runtime_functions.txt`. Before the check,
   the destination register got a zero nobody wrote
 
+`validate_combined_ir_contract` (`backend/shared/src/ir.rs`) runs before either
+back end. It names the line of an instruction with too few operands, or with an
+argument count that differs from the arguments it has, and refuses a `func`
+without its `endfunc`. A back end can therefore index the operands of any
+instruction it receives.
+
 The driver checks the emitter's side of the same agreement before the consumer
 sees it: `ir_driver --combined --validate <file>` refuses a call whose return
 kind names a struct without the `struct:` prefix, a function defined more than
@@ -708,7 +773,8 @@ be. They are the targets for tightening, not settled behavior:
 | Combining & validating IR | `compiler/ir_driver.pith` |
 | Parsing the IR | `backend/shared/src/ir.rs` |
 | Lowering the IR to Cranelift | `backend/cranelift/src/ir_consumer/` |
-| Static RC count verification | `backend/shared/src/count_check/` |
+| Lowering the IR to LLVM | `backend/llvm/src/` and, in Pith, `backend/llvm/pith/` |
+| Static RC count verification | `backend/shared/pith/` and, in Rust, `backend/shared/src/count_check/` |
 | Shared `__*` IR symbol conventions | `backend/shared/src/ir_symbols.rs` |
 | Runtime struct/tag ABI layouts | `runtime/src/abi.rs` & `runtime/src/child_kind.rs` |
 | Runtime function signatures | `runtime/abi/runtime_functions.txt` → `build.rs` |

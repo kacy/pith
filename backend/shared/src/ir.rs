@@ -3,71 +3,85 @@
 use crate::runtime_table::AbiType;
 use crate::CompileError;
 
-/// Validate combined IR wire-contract syntax (`call`, `callc`, `salloc`, `field`)
-/// without allocating per-line token vectors.
+/// Check that every function has its end, and every instruction the operands its
+/// form needs (docs/ir-contract.md), so a back end can index them.
 pub fn validate_combined_ir_contract(ir_text: &str) -> Result<(), String> {
-    for (index, raw_line) in ir_text.lines().enumerate() {
-        let line_no = index + 1;
-        let line = raw_line.trim();
-        if line.starts_with("call ") || line.starts_with("callc ") {
-            let op = if line.starts_with("callc ") { "callc" } else { "call" };
-            let mut parts = line.split_whitespace();
-            let _op = parts.next();
-            let _dst = parts.next();
-            let _target = parts.next();
-            let Some(retkind) = parts.next() else {
-                return Err(format!(
-                    "IR contract error on line {}: malformed {}",
-                    line_no, op
-                ));
-            };
-            let Some(nargs) = parts.next() else {
-                return Err(format!(
-                    "IR contract error on line {}: malformed {}",
-                    line_no, op
-                ));
-            };
-            if retkind.parse::<usize>().is_ok() || nargs.parse::<usize>().is_err() {
-                return Err(format!(
-                    "IR contract error on line {}: {} instructions must include an explicit return kind",
-                    line_no, op
-                ));
+    let mut open = None;
+    for (index, line) in ir_text.lines().map(str::trim).enumerate() {
+        let at = |e: String| format!("IR contract error on line {}: {e}", index + 1);
+        check_operands(line).map_err(at)?;
+        if let Some(function) = line.strip_prefix("func ") {
+            if let Some(before) = open.replace(function) {
+                return Err(at(format!("no endfunc for 'func {before}'")));
             }
-        } else if line.starts_with("salloc ") {
-            let mut parts = line.split_whitespace();
-            let _op = parts.next();
-            let _dst = parts.next();
-            let Some(kind) = parts.next() else {
-                return Err(format!(
-                    "IR contract error on line {}: malformed salloc",
-                    line_no
-                ));
-            };
-            let Some(nargs) = parts.next() else {
-                return Err(format!(
-                    "IR contract error on line {}: malformed salloc",
-                    line_no
-                ));
-            };
-            if kind.parse::<usize>().is_ok() || nargs.parse::<usize>().is_err() {
-                return Err(format!(
-                    "IR contract error on line {}: salloc instructions must include an explicit type kind and field count",
-                    line_no
-                ));
-            }
-        } else if line.starts_with("field ") {
-            let mut parts = line.split_whitespace();
-            let _op = parts.next();
-            let _dst = parts.next();
-            let _obj = parts.next();
-            let offset = parts.next();
-            if offset.is_none_or(|tok| tok.parse::<i32>().is_err()) {
-                return Err(format!(
-                    "IR contract error on line {}: field instructions must include an explicit offset",
-                    line_no
-                ));
-            }
+        } else if line == "endfunc" {
+            open = None;
         }
+    }
+    match open {
+        Some(function) => Err(format!("IR contract error: no endfunc for 'func {function}'")),
+        None => Ok(()),
+    }
+}
+
+fn check_operands(line: &str) -> Result<(), String> {
+    let mut words = line.split_ascii_whitespace();
+    let op = words.next().unwrap_or("");
+    let needed = match op {
+        "ret" | "jmp" | "label" | "loc" | "struct" => 1,
+        "iconst" | "fconst" | "strref" | "bnot" | "optflag" | "store" | "load" | "funcref"
+        | "closure_ref" | "closure_stack" | "tuple_stack" | "ret2" => 2,
+        "add" | "sub" | "mul" | "div" | "mod" | "udiv" | "urem" | "addnsw" | "addc" | "subc"
+        | "mulc" | "uaddc" | "usubc" | "umulc" | "band" | "bor" | "bxor" | "and" | "or" | "shl"
+        | "shr" | "rotl32" | "rotr32" | "rotl64" | "rotr64" | "eq" | "neq" | "lt" | "gt"
+        | "lte" | "gte" | "ult" | "ugt" | "ulte" | "ugte" | "fadd" | "fsub" | "fmul" | "fdiv"
+        | "feq" | "fneq" | "flt" | "fgt" | "flte" | "fgte" | "concat" | "sstore" | "brif"
+        | "field" | "salloc" | "optval" => 3,
+        "concatn" | "appendn" | "call" | "callc" | "calli" => 4,
+        "rcall" => 5,
+        _ => return Ok(()),
+    };
+    // the first few hold every operand looked at below.
+    let mut operands = [""; 5];
+    let mut given = 0;
+    for word in words {
+        if let Some(operand) = operands.get_mut(given) {
+            *operand = word;
+        }
+        given += 1;
+    }
+    if given < needed {
+        return Err(format!("{op} needs {needed} operands and has {given}"));
+    }
+    // the operand that counts the arguments, and the first argument.
+    let (count, first) = match op {
+        "loc" if operands[0].parse::<u32>().is_err() => {
+            return Err(format!("loc has the line number '{}'", operands[0]));
+        }
+        "sstore" if operands[1].parse::<u32>().is_err() => {
+            return Err(format!("sstore has the field index '{}'", operands[1]));
+        }
+        "field" if operands[2].parse::<i32>().is_err() => {
+            return Err("field instructions must include an explicit offset".into());
+        }
+        "call" | "callc" | "calli" => (3, 4),
+        "rcall" => (4, 5),
+        "salloc" => (2, 3),
+        "concatn" => (1, 2),
+        "appendn" => (1, 3),
+        _ => return Ok(()),
+    };
+    let Ok(mut arguments) = operands[count].parse::<usize>() else {
+        return Err(format!("{op} has the argument count '{}'", operands[count]));
+    };
+    if op == "concatn" || op == "appendn" {
+        // the high byte says which parts are integers.
+        arguments &= 0xff;
+    } else if operands[count - 1].parse::<usize>().is_ok() {
+        return Err(format!("{op} instructions must include an explicit type"));
+    }
+    if given - first != arguments {
+        return Err(format!("{op} counts {arguments} arguments and has {}", given - first));
     }
     Ok(())
 }
@@ -281,6 +295,34 @@ mod tests {
         assert_eq!(decode_string_literal(r#"string 1 "\{x\}""#), "{x}");
         assert_eq!(decode_string_literal(r#"string 1 "\q { }""#), "\\q { }");
         assert_eq!(decode_string_literal("string 1 \"café\""), "café");
+    }
+
+    #[test]
+    fn an_instruction_without_its_operands_is_refused() {
+        let check = |line: &str| validate_combined_ir_contract(&format!("func main 0 int\n{line}\nendfunc\n"));
+        for line in [
+            "load 1 x", "jmp L1", "label L1 cold", "field 1 2 8", "call 1 f int 0", "rcall 1 2 f int 1 3",
+            "salloc 1 Point 2 3 4", "concatn 9 258 3 4", "appendn 76 1 75 73", "tuple_stack 1 2",
+            "string 0 \"load\"", "loc 7", "",
+        ] {
+            assert_eq!(check(line), Ok(()), "{line}");
+        }
+        for (line, message) in [
+            ("load", "load needs 2 operands and has 0"),
+            ("  eq 3 1", "eq needs 3 operands and has 2"),
+            ("call 1 f int 2 3", "call counts 2 arguments and has 1"),
+            ("call 1 f int 1 3 4", "call counts 1 arguments and has 2"),
+            ("rcall 1 2 f int", "rcall needs 5 operands and has 4"),
+            ("calli 1 2 int x", "calli has the argument count 'x'"),
+            ("concatn 9 3 4 5", "concatn counts 3 arguments and has 2"),
+            ("sstore 1 x 2", "sstore has the field index 'x'"),
+            ("loc -1", "loc has the line number '-1'"),
+            ("salloc 1 2 3 4", "salloc instructions must include an explicit type"),
+        ] {
+            assert_eq!(check(line), Err(format!("IR contract error on line 2: {message}")));
+        }
+        assert!(validate_combined_ir_contract("func f 0 int\niconst 1 0\nret 1\n").is_err());
+        assert!(validate_combined_ir_contract("func f 0 int\nret 1\nfunc main 0 int\nret 1\nendfunc\n").is_err());
     }
 
     #[test]

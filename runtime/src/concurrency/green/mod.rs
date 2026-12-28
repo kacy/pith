@@ -62,6 +62,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 mod fiber;
+mod hold;
 mod preempt;
 mod probe;
 mod queues;
@@ -75,6 +76,7 @@ mod wake;
 mod worker;
 
 use fiber::*;
+use hold::{is_held, note_slow_call};
 use preempt::*;
 use queues::*;
 use run::*;
@@ -84,6 +86,7 @@ use task::*;
 use wake::*;
 use worker::*;
 
+pub(crate) use hold::{hold_worker, HeldWorker};
 pub use preempt::{pith_green_maybe_yield, PITH_PREEMPT_REQUESTED};
 pub(crate) use preempt::{clear_gc_preempt, set_gc_preempt};
 pub use probe::{encode_probe, pith_green_cross_thread_probe};
@@ -128,6 +131,9 @@ struct Scheduler {
     /// total green tasks spawned; used to start `pith-green-sysmon` lazily on
     /// the second spawn (a single task has no sibling green task to starve).
     total_spawns: CacheLine<AtomicUsize>,
+    /// a woken task may be waiting for a worker that a system call holds, so a
+    /// worker that stops searching looks for one (`any_behind_call`).
+    behind_call: AtomicBool,
     /// a worker that wakes a task parked on another worker takes it over (see
     /// `claim_parked`); `PITH_GREEN_MIGRATE=0` turns that off. read once,
     /// here, so the wake path pays one load to consult it.
@@ -366,6 +372,7 @@ fn scheduler() -> &'static Scheduler {
                 running_since: AtomicU64::new(0),
                 resumes: AtomicU64::new(0),
                 preempt_state: AtomicU8::new(PREEMPT_IDLE),
+                calls: AtomicU64::new(0),
             })
             .collect();
         Scheduler {
@@ -373,6 +380,7 @@ fn scheduler() -> &'static Scheduler {
             workers,
             injector: CacheLine::default(),
             searching: CacheLine(AtomicUsize::new(0)),
+            behind_call: AtomicBool::new(false),
             parked_workers: CacheLine(AtomicUsize::new(0)),
             started_workers: CacheLine(AtomicUsize::new(0)),
             total_spawns: CacheLine(AtomicUsize::new(0)),

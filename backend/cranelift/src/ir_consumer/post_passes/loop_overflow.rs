@@ -22,19 +22,16 @@ use cranelift::codegen::cursor::{Cursor, FuncCursor};
 use cranelift::codegen::dominator_tree::DominatorTree;
 use cranelift::codegen::flowgraph::ControlFlowGraph;
 use cranelift::codegen::ir::condcodes::{CondCode, IntCC};
-use cranelift::codegen::ir::instructions::BlockArg;
 use cranelift::codegen::ir::{
-    Block, BlockCall, Function, Inst, InstBuilder, InstructionData, Opcode, TrapCode, Type, Value,
-    ValueDef, types,
+    Block, Function, Inst, InstBuilder, InstructionData, Opcode, TrapCode, Value, ValueDef, types,
 };
 use cranelift::codegen::loop_analysis::{Loop, LoopAnalysis};
 use std::collections::{HashMap, HashSet};
 
-use super::loop_bce::{
-    can_clone_inst, decode_bool_cmp, find_loop_exit_brif, match_affine_iv, single_entry_block,
-    value_def_block,
+use super::counted_loop::{
+    Counter, Dropped, Entry, Escapes, Flow, Test, copy_blocks, value_def_block,
 };
-use super::loop_hoist::{const_i64, function_trivial_copies, loop_copies, resolve_copy};
+use super::loop_hoist::{const_i64, function_trivial_copies, resolve_copy};
 
 /// Maximum basic blocks in an innermost loop considered for overflow versioning.
 const MAX_LOOP_BLOCKS: usize = 24;
@@ -275,10 +272,7 @@ enum OverflowGuard {
     /// Prove `0 <= expr <= bound(max_iv) <= limit` (with `limit >= 0`).
     BoundLe { bound: NonnegBound, limit: i64 },
     /// Prove monotonic non-negative accumulator `acc_init + sum(step(iv)) <= i64::MAX`.
-    MonotonicAccum {
-        acc_init: Value,
-        step: NonnegBound,
-    },
+    MonotonicAccum { acc_init: Value, step: NonnegBound },
 }
 
 /// Information about a header block parameter updated solely by `acc + step`
@@ -291,14 +285,14 @@ struct AccumInfo {
 
 fn collect_monotonic_accums(
     func: &Function,
-    cfg: &ControlFlowGraph,
-    loops: &LoopAnalysis,
+    flow: Flow<'_>,
     lp: Loop,
-    header: Block,
+    counter: &Counter,
     entry_args: &[Value],
-    iv_idx: usize,
     copies: &HashMap<Value, Value>,
 ) -> HashMap<Value, AccumInfo> {
+    let Flow { cfg, loops, .. } = flow;
+    let (header, iv_idx) = (counter.header, counter.index);
     let header_params: Vec<Value> = func.dfg.block_params(header).to_vec();
     let mut out = HashMap::new();
 
@@ -544,691 +538,238 @@ fn match_eliminable_overflow_trap(
     None
 }
 
-/// Multiply two unsigned `u64` values and verify the exact 128-bit product fits
-/// in signed `[0, i64::MAX]`.
-fn emit_checked_nonneg_mul(cur: &mut FuncCursor<'_>, a: Value, b: Value) -> (Value, Value) {
-    let hi = cur.ins().umulhi(a, b);
-    let lo = cur.ins().imul(a, b);
-    let hi_zero = cur.ins().icmp_imm(IntCC::Equal, hi, 0);
-    let lo_nonneg = cur.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, lo, 0);
-    let ok = cur.ins().band(hi_zero, lo_nonneg);
-    (lo, ok)
-}
-
-/// Add two values in `[0, i64::MAX]` and verify their exact sum stays in `[0, i64::MAX]`.
-fn emit_checked_nonneg_add(cur: &mut FuncCursor<'_>, a: Value, b: Value) -> (Value, Value) {
-    let sum = cur.ins().iadd(a, b);
-    let ok = cur.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, sum, 0);
-    (sum, ok)
-}
-
-/// Emit `bound(max_iv) <= limit` (and non-negativity of any `inv_bias`),
-/// ANDing all checks into `acc_ok`.
-fn emit_bound_le(
-    cur: &mut FuncCursor<'_>,
-    bound: &NonnegBound,
-    max_iv: Value,
-    limit: i64,
-    mut acc_ok: Value,
-) -> Value {
-    let mut cur_sum: Option<Value> = if bound.coeff == 0 {
-        None
-    } else if bound.coeff == 1 {
-        Some(max_iv)
-    } else {
-        let cv = cur.ins().iconst(types::I64, bound.coeff);
-        let (p, ok) = emit_checked_nonneg_mul(cur, max_iv, cv);
-        acc_ok = cur.ins().band(acc_ok, ok);
-        Some(p)
-    };
-
-    if bound.const_bias > 0 {
-        let bv = cur.ins().iconst(types::I64, bound.const_bias);
-        cur_sum = Some(match cur_sum {
-            Some(s) => {
-                let (s2, ok) = emit_checked_nonneg_add(cur, s, bv);
-                acc_ok = cur.ins().band(acc_ok, ok);
-                s2
-            }
-            None => bv,
-        });
+/// Arithmetic on values from 0 up, in a test that only holds when nothing wraps.
+impl Test<'_, '_> {
+    fn at_least_0(&mut self, v: Value) {
+        let at_least_0 = IntCC::SignedGreaterThanOrEqual;
+        let holds = self.cur.ins().icmp_imm(at_least_0, v, 0);
+        self.and(holds);
     }
 
-    if let Some(inv) = bound.inv_bias {
-        let inv_nn = cur.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, inv, 0);
-        acc_ok = cur.ins().band(acc_ok, inv_nn);
-        cur_sum = Some(match cur_sum {
-            Some(s) => {
-                let (s2, ok) = emit_checked_nonneg_add(cur, s, inv);
-                acc_ok = cur.ins().band(acc_ok, ok);
-                s2
-            }
-            None => inv,
-        });
+    fn mul(&mut self, a: Value, b: Value) -> Value {
+        let high = self.cur.ins().umulhi(a, b);
+        let product = self.cur.ins().imul(a, b);
+        let no_high = self.cur.ins().icmp_imm(IntCC::Equal, high, 0);
+        let at_least_0 = IntCC::SignedGreaterThanOrEqual;
+        let no_sign = self.cur.ins().icmp_imm(at_least_0, product, 0);
+        let fits = self.cur.ins().band(no_high, no_sign);
+        self.and(fits);
+        product
     }
 
-    if limit < i64::MAX {
-        if let Some(s) = cur_sum {
-            let le = cur.ins().icmp_imm(IntCC::SignedLessThanOrEqual, s, limit);
-            acc_ok = cur.ins().band(acc_ok, le);
+    fn mul_const(&mut self, a: Value, by: i64) -> Value {
+        let by = self.cur.ins().iconst(types::I64, by);
+        self.mul(a, by)
+    }
+
+    fn add(&mut self, a: Value, b: Value) -> Value {
+        let sum = self.cur.ins().iadd(a, b);
+        self.at_least_0(sum);
+        sum
+    }
+
+    /// `a + b`, or just `b` when there is no `a`.
+    fn add_to(&mut self, a: Option<Value>, b: Value) -> Value {
+        match a {
+            Some(a) => self.add(a, b),
+            None => b,
         }
     }
-    acc_ok
+
+    /// `bound` is at most `limit` for a counter of `last`, and so for any before it.
+    fn stays_below(&mut self, bound: &NonnegBound, last: Value, limit: i64) {
+        let mut sum = match bound.coeff {
+            0 => None,
+            1 => Some(last),
+            coeff => Some(self.mul_const(last, coeff)),
+        };
+        if bound.const_bias > 0 {
+            let bias = self.cur.ins().iconst(types::I64, bound.const_bias);
+            sum = Some(self.add_to(sum, bias));
+        }
+        if let Some(bias) = bound.inv_bias {
+            self.at_least_0(bias);
+            sum = Some(self.add_to(sum, bias));
+        }
+        if let (Some(sum), true) = (sum, limit < i64::MAX) {
+            let at_most = IntCC::SignedLessThanOrEqual;
+            let fits = self.cur.ins().icmp_imm(at_most, sum, limit);
+            self.and(fits);
+        }
+    }
+
+    /// What starts as `from` and grows by at most `step` on every pass fits a word at
+    /// the end. `counters` is the sum of the counter over all passes.
+    fn sum_fits(
+        &mut self,
+        (from, step): (Value, &NonnegBound),
+        last: Value,
+        passes: Value,
+        counters: Option<Value>,
+    ) {
+        self.at_least_0(from);
+        self.stays_below(step, last, i64::MAX);
+        let mut sum = from;
+        if let (Some(counters), true) = (counters, step.coeff > 0) {
+            let part = match step.coeff {
+                1 => counters,
+                coeff => self.mul_const(counters, coeff),
+            };
+            sum = self.add(sum, part);
+        }
+        if step.const_bias > 0 {
+            let part = self.mul_const(passes, step.const_bias);
+            sum = self.add(sum, part);
+        }
+        if let Some(bias) = step.inv_bias {
+            let part = self.mul(passes, bias);
+            self.add(sum, part);
+        }
+    }
+
+    /// The sum of the counter over all passes: `passes * (start + last) / 2`, with the
+    /// even one of the two halved ahead of the product.
+    fn sum_of_counters(&mut self, start: Value, last: Value, passes: Value) -> Value {
+        let ends = self.cur.ins().iadd(start, last);
+        let is_odd = self.cur.ins().band_imm(passes, 1);
+        let half_passes = self.cur.ins().ushr_imm(passes, 1);
+        let half_ends = self.cur.ins().ushr_imm(ends, 1);
+        let a = self.cur.ins().select(is_odd, passes, half_passes);
+        let b = self.cur.ins().select(is_odd, half_ends, ends);
+        self.mul(a, b)
+    }
 }
 
+/// Whether `lp` stays free of overflow, as a test at `cur`: it runs at least once,
+/// from a counter of 0 or more, and every one of `guards` holds.
+fn overflow_test(
+    cur: &mut FuncCursor<'_>,
+    counter: &Counter,
+    start: Value,
+    guards: &[OverflowGuard],
+) -> Value {
+    let bound = counter.bound;
+    let mut test = Test::new(cur);
+    test.at_least_0(start);
+    let below = if counter.inclusive {
+        IntCC::SignedLessThanOrEqual
+    } else {
+        IntCC::SignedLessThan
+    };
+    let enters = test.cur.ins().icmp(below, start, bound);
+    test.and(enters);
+    let last = if counter.inclusive {
+        let below = IntCC::SignedLessThan;
+        let fits = test.cur.ins().icmp_imm(below, bound, i64::MAX);
+        test.and(fits);
+        bound
+    } else {
+        test.cur.ins().iadd_imm(bound, -1)
+    };
+
+    // what a sum needs is worked out once, and not at all when there is no sum
+    let steps = || {
+        guards.iter().filter_map(|guard| match guard {
+            OverflowGuard::MonotonicAccum { step, .. } => Some(step),
+            OverflowGuard::BoundLe { .. } => None,
+        })
+    };
+    let passes = steps().next().map(|_| {
+        let passes = test.cur.ins().isub(bound, start);
+        if counter.inclusive {
+            test.cur.ins().iadd_imm(passes, 1)
+        } else {
+            passes
+        }
+    });
+    let counters = passes
+        .filter(|_| steps().any(|step| step.coeff > 0))
+        .map(|passes| test.sum_of_counters(start, last, passes));
+    for guard in guards {
+        match (guard, passes) {
+            (OverflowGuard::BoundLe { bound, limit }, _) => test.stays_below(bound, last, *limit),
+            (OverflowGuard::MonotonicAccum { acc_init, step }, Some(passes)) => {
+                test.sum_fits((*acc_init, step), last, passes, counters);
+            }
+            // `passes` is there for any sum, and without it the checks have to stay
+            (OverflowGuard::MonotonicAccum { .. }, None) => {
+                let never = test.cur.ins().iconst(types::I8, 0);
+                test.and(never);
+            }
+        }
+    }
+    test.holds()
+}
+
+/// Copy a loop without the overflow checks that a test ahead of it can stand in for,
+/// and enter the copy when the test holds.
 fn try_version_overflow_loop(
     func: &mut Function,
-    cfg: &ControlFlowGraph,
-    domtree: &DominatorTree,
-    loops: &LoopAnalysis,
+    flow: Flow<'_>,
     lp: Loop,
     blocks: &[Block],
     trivial_copies: &HashMap<Value, Value>,
     overflow_code: TrapCode,
 ) -> bool {
-    let Some(entry) = single_entry_block(func, cfg, loops, lp) else {
+    let copies = flow.copies(func, blocks, trivial_copies);
+    let (Some(entry), Some(counter)) = (
+        Entry::find(func, flow, lp),
+        Counter::find(func, flow, lp, &copies),
+    ) else {
         return false;
     };
-    let header = loops.loop_header(lp);
-    let Some(entry_term) = func.layout.last_inst(entry) else {
-        return false;
-    };
-    let (entry_brif_arm, entry_args) = match func.dfg.insts[entry_term] {
-        InstructionData::Jump {
-            opcode: Opcode::Jump,
-            destination,
-        } if destination.block(&func.dfg.value_lists) == header => {
-            let Some(args): Option<Vec<Value>> = destination
-                .args(&func.dfg.value_lists)
-                .map(|a| a.as_value().map(|v| func.dfg.resolve_aliases(v)))
-                .collect()
-            else {
-                return false;
-            };
-            (None, args)
-        }
-        InstructionData::Brif {
-            opcode: Opcode::Brif,
-            blocks: [b0, b1],
-            ..
-        } => {
-            let m0 = b0.block(&func.dfg.value_lists) == header;
-            let m1 = b1.block(&func.dfg.value_lists) == header;
-            if m0 == m1 {
-                return false;
-            }
-            let (arm_idx, dest) = if m0 { (0usize, b0) } else { (1usize, b1) };
-            let Some(args): Option<Vec<Value>> = dest
-                .args(&func.dfg.value_lists)
-                .map(|a| a.as_value().map(|v| func.dfg.resolve_aliases(v)))
-                .collect()
-            else {
-                return false;
-            };
-            (Some(arm_idx), args)
-        }
-        _ => return false,
-    };
-    let header_params: Vec<Value> = func.dfg.block_params(header).to_vec();
-    if entry_args.len() != header_params.len() {
+    if !flow.is_outside(func, lp, counter.bound) {
         return false;
     }
+    let accums = collect_monotonic_accums(func, flow, lp, &counter, &entry.args, &copies);
 
-    let Some((cond_blk, header_cond, ht_blk, hf_blk, body_on_true)) =
-        find_loop_exit_brif(func, loops, domtree, lp, header)
-    else {
-        return false;
-    };
-    let body_blk = if body_on_true { ht_blk } else { hf_blk };
-    if body_blk == header || !domtree.dominates(cond_blk, body_blk, &func.layout) {
-        return false;
-    }
-
-    let mut copies = loop_copies(func, cfg, domtree, blocks);
-    for (&k, &v) in trivial_copies {
-        copies.entry(k).or_insert(v);
-    }
-    let copies: HashMap<Value, Value> = copies
-        .keys()
-        .map(|&k| (k, resolve_copy(func, &copies, k)))
-        .collect();
-
-    let Some((cc, lhs, rhs)) = decode_bool_cmp(func, &copies, header_cond, body_on_true) else {
-        return false;
-    };
-    let (iv_cand, bound_cand, inclusive) = match cc {
-        IntCC::SignedLessThan => (lhs, rhs, false),
-        IntCC::SignedLessThanOrEqual => (lhs, rhs, true),
-        IntCC::SignedGreaterThan => (rhs, lhs, false),
-        IntCC::SignedGreaterThanOrEqual => (rhs, lhs, true),
-        _ => return false,
-    };
-    let ValueDef::Param(iv_blk, iv_idx) = func.dfg.value_def(iv_cand) else {
-        return false;
-    };
-    if iv_blk != header || func.dfg.value_type(iv_cand) != types::I64 {
-        return false;
-    }
-    let iv = iv_cand;
-    let bound = resolve_copy(func, &copies, bound_cand);
-    if func.dfg.value_type(bound) != types::I64
-        || value_def_block(func, bound).is_none_or(|b| loops.is_in_loop(b, lp))
-    {
-        return false;
-    }
-    let start = entry_args[iv_idx];
-    if func.dfg.value_type(start) != types::I64
-        || value_def_block(func, start).is_none_or(|b| loops.is_in_loop(b, lp))
-    {
-        return false;
-    }
-
-    // Verify every back-edge to `header` inside `lp` is dominated by `body_blk`
-    // and steps `iv` by exactly +1.
-    let mut saw_back_edge = false;
-    for pred in cfg.pred_iter(header) {
-        if !loops.is_in_loop(pred.block, lp) {
-            continue;
-        }
-        if !domtree.dominates(body_blk, pred.block, &func.layout) {
-            return false;
-        }
-        saw_back_edge = true;
-        for dest in func.dfg.insts[pred.inst]
-            .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
-        {
-            if dest.block(&func.dfg.value_lists) != header {
-                continue;
-            }
-            let Some(arg) = dest
-                .args(&func.dfg.value_lists)
-                .nth(iv_idx)
-                .and_then(|a| a.as_value())
-            else {
-                return false;
-            };
-            if match_affine_iv(func, &copies, arg, iv) != Some(1) {
-                return false;
-            }
-        }
-    }
-    if !saw_back_edge {
-        return false;
-    }
-
-    let accums = collect_monotonic_accums(
-        func,
-        cfg,
-        loops,
-        lp,
-        header,
-        &entry_args,
-        iv_idx,
-        &copies,
-    );
-
-    // Scan blocks dominated by `body_blk` for eliminable overflow `trapnz` insts.
-    let mut elim_traps: HashSet<Inst> = HashSet::new();
+    let mut traps: HashSet<Inst> = HashSet::new();
     let mut guards: Vec<OverflowGuard> = Vec::new();
-    for &b in blocks {
-        if !domtree.dominates(body_blk, b, &func.layout) {
+    for &block in blocks {
+        if !flow.dominates(func, counter.body, block) {
             continue;
         }
-        for inst in func.layout.block_insts(b) {
-            if let InstructionData::CondTrap {
-                opcode: Opcode::Trapnz,
-                arg: cond,
-                code,
-            } = func.dfg.insts[inst]
-            {
-                if code != overflow_code {
-                    continue;
-                }
-                if let Some(guard) =
-                    match_eliminable_overflow_trap(func, loops, lp, &copies, iv, &accums, cond)
-                {
-                    elim_traps.insert(inst);
-                    guards.push(guard);
-                }
-            }
-        }
-    }
-    if elim_traps.is_empty() {
-        return false;
-    }
-
-    // Verify all instructions in `blocks` can be cloned cleanly and check for
-    // values defined inside `lp` that escape outside `lp`.
-    let in_loop: HashSet<Block> = blocks.iter().copied().collect();
-    let mut all_loop_defs: HashSet<Value> = HashSet::new();
-    for &b in blocks {
-        for &p in func.dfg.block_params(b) {
-            all_loop_defs.insert(p);
-        }
-        let last = func.layout.last_inst(b);
-        for inst in func.layout.block_insts(b) {
-            if !can_clone_inst(func, inst, Some(inst) == last) {
-                return false;
-            }
-            for &r in func.dfg.inst_results(inst) {
-                all_loop_defs.insert(r);
-            }
-            for dest in func.dfg.insts[inst]
-                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
-            {
-                for arg in dest.args(&func.dfg.value_lists) {
-                    if arg.as_value().is_none() {
-                        return false;
-                    }
-                }
-            }
-        }
-    }
-
-    let mut escaped_defs: Vec<Value> = Vec::new();
-    let mut escaped_seen: HashSet<Value> = HashSet::new();
-    let mut outside_use_blocks: Vec<Block> = Vec::new();
-    let mut outside_block_seen: HashSet<Block> = HashSet::new();
-    for b in func.layout.blocks() {
-        if in_loop.contains(&b) {
-            continue;
-        }
-        for inst in func.layout.block_insts(b) {
-            for raw in func.dfg.inst_values(inst) {
-                let v = func.dfg.resolve_aliases(raw);
-                if all_loop_defs.contains(&v) {
-                    if escaped_seen.insert(v) {
-                        escaped_defs.push(v);
-                    }
-                    if outside_block_seen.insert(b) {
-                        outside_use_blocks.push(b);
-                    }
-                }
-            }
-        }
-    }
-
-    let mut single_exit: Option<Block> = None;
-    if !escaped_defs.is_empty() {
-        let mut exit_targets: HashSet<Block> = HashSet::new();
-        for &b in blocks {
-            for inst in func.layout.block_insts(b) {
-                for dest in func.dfg.insts[inst]
-                    .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
-                {
-                    let t = dest.block(&func.dfg.value_lists);
-                    if !in_loop.contains(&t) {
-                        exit_targets.insert(t);
-                    }
-                }
-            }
-        }
-        if exit_targets.len() != 1 {
-            return false;
-        }
-        let Some(&ex) = exit_targets.iter().next() else {
-            return false;
-        };
-        if !cfg.pred_iter(ex).all(|p| in_loop.contains(&p.block)) {
-            return false;
-        }
-        if !outside_use_blocks
-            .iter()
-            .all(|&ub| domtree.dominates(ex, ub, &func.layout))
-        {
-            return false;
-        }
-        for &v in &escaped_defs {
-            let Some(def_b) = value_def_block(func, v) else {
-                return false;
+        for inst in func.layout.block_insts(block) {
+            let InstructionData::CondTrap { opcode, arg, code } = func.dfg.insts[inst] else {
+                continue;
             };
-            if !domtree.dominates(def_b, ex, &func.layout) {
-                return false;
-            }
-        }
-        single_exit = Some(ex);
-    }
-
-    // Commit phase!
-    func.dfg.resolve_all_aliases();
-
-    // 1. Thread any escaped loop definitions through new block params on `single_exit`.
-    if let Some(ex) = single_exit {
-        let mut pred_seen: HashSet<Inst> = HashSet::new();
-        let exit_pred_insts: Vec<Inst> = cfg
-            .pred_iter(ex)
-            .map(|p| p.inst)
-            .filter(|i| pred_seen.insert(*i))
-            .collect();
-        let mut exit_remap: HashMap<Value, Value> = HashMap::new();
-        for &v in &escaped_defs {
-            let ty = func.dfg.value_type(v);
-            let p = func.dfg.append_block_param(ex, ty);
-            exit_remap.insert(v, p);
-        }
-        let dfg = &mut func.dfg;
-        for pred_inst in exit_pred_insts {
-            for dest in dfg.insts[pred_inst]
-                .branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables)
-            {
-                if dest.block(&dfg.value_lists) == ex {
-                    for &v in &escaped_defs {
-                        dest.append_argument(BlockArg::Value(v), &mut dfg.value_lists);
-                    }
-                }
-            }
-        }
-        for ub in outside_use_blocks {
-            let insts: Vec<Inst> = func.layout.block_insts(ub).collect();
-            for inst in insts {
-                func.dfg
-                    .map_inst_values(inst, |val| exit_remap.get(&val).copied().unwrap_or(val));
-            }
-        }
-    }
-
-    // 1b. Split single-arm `brif` entry edge if needed.
-    let (guard_entry, guard_term) = if let Some(arm_idx) = entry_brif_arm {
-        let pre = func.dfg.make_block();
-        func.layout.insert_block_after(pre, entry);
-        let pre_call = BlockCall::new(pre, [], &mut func.dfg.value_lists);
-        if let InstructionData::Brif {
-            blocks: ref mut br_blocks,
-            ..
-        } = func.dfg.insts[entry_term]
-        {
-            br_blocks[arm_idx] = pre_call;
-        }
-        let args_ba: Vec<BlockArg> = entry_args.iter().map(|&v| BlockArg::Value(v)).collect();
-        let loc = func.srclocs[entry_term].expand(func.params.base_srcloc());
-        let pre_term = {
-            let mut cur = FuncCursor::new(func).at_bottom(pre);
-            cur.set_srcloc(loc);
-            cur.ins().jump(header, &args_ba)
-        };
-        (pre, pre_term)
-    } else {
-        (entry, entry_term)
-    };
-
-    // 2. Clone loop blocks and params for the trap-free fast copy.
-    let mut block_map: HashMap<Block, Block> = HashMap::with_capacity(blocks.len());
-    let mut val_map: HashMap<Value, Value> = HashMap::new();
-    let mut prev_blk = guard_entry;
-    for &orig_b in blocks {
-        let new_b = func.dfg.make_block();
-        func.layout.insert_block_after(new_b, prev_blk);
-        if func.layout.is_cold(orig_b) {
-            func.layout.set_cold(new_b);
-        }
-        prev_blk = new_b;
-        block_map.insert(orig_b, new_b);
-        let orig_params: Vec<(Value, Type)> = func
-            .dfg
-            .block_params(orig_b)
-            .iter()
-            .map(|&p| (p, func.dfg.value_type(p)))
-            .collect();
-        for (op, ty) in orig_params {
-            let np = func.dfg.append_block_param(new_b, ty);
-            val_map.insert(op, np);
-        }
-    }
-
-    // 3. Clone instructions, dropping every proven-dead `trapnz` in `elim_traps`.
-    let mut cloned_insts: Vec<Inst> = Vec::new();
-    let mut block_terms: Vec<(Block, Block, Inst)> = Vec::with_capacity(blocks.len());
-    for &orig_b in blocks {
-        let new_b = block_map[&orig_b];
-        let insts: Vec<Inst> = func.layout.block_insts(orig_b).collect();
-        let Some((&term, body)) = insts.split_last() else {
-            continue;
-        };
-        for &orig_inst in body {
-            if elim_traps.contains(&orig_inst) {
+            if opcode != Opcode::Trapnz || code != overflow_code {
                 continue;
             }
-            let loc = func.srclocs[orig_inst];
-            let expanded_loc = loc.expand(func.params.base_srcloc());
-            let new_inst = match func.dfg.insts[orig_inst] {
-                InstructionData::Call {
-                    opcode: Opcode::Call,
-                    func_ref,
-                    ..
-                } => {
-                    let args: Vec<Value> = func
-                        .dfg
-                        .inst_args(orig_inst)
-                        .iter()
-                        .map(|&v| func.dfg.resolve_aliases(v))
-                        .collect();
-                    let mut cur = FuncCursor::new(func).at_bottom(new_b);
-                    cur.set_srcloc(expanded_loc);
-                    cur.ins().call(func_ref, &args)
-                }
-                _ => {
-                    let data = func.dfg.insts[orig_inst].clone();
-                    let ctrl_ty = func.dfg.ctrl_typevar(orig_inst);
-                    let ni = func.dfg.make_inst(data);
-                    func.dfg.make_inst_results(ni, ctrl_ty);
-                    func.srclocs[ni] = loc;
-                    func.layout.append_inst(ni, new_b);
-                    ni
-                }
-            };
-            let orig_res: Vec<Value> = func.dfg.inst_results(orig_inst).to_vec();
-            let new_res: Vec<Value> = func.dfg.inst_results(new_inst).to_vec();
-            for (or, nr) in orig_res.into_iter().zip(new_res.into_iter()) {
-                val_map.insert(or, nr);
+            let iv = counter.value;
+            if let Some(guard) =
+                match_eliminable_overflow_trap(func, flow.loops, lp, &copies, iv, &accums, arg)
+            {
+                traps.insert(inst);
+                guards.push(guard);
             }
-            cloned_insts.push(new_inst);
         }
-        block_terms.push((orig_b, new_b, term));
     }
-
-    func.dfg.resolve_all_aliases();
-    for ni in cloned_insts {
-        func.dfg
-            .map_inst_values(ni, |v| val_map.get(&v).copied().unwrap_or(v));
+    if traps.is_empty() {
+        return false;
     }
-
-    let map_val = |func: &Function, val_map: &HashMap<Value, Value>, v: Value| -> Value {
-        let rv = func.dfg.resolve_aliases(v);
-        val_map.get(&rv).copied().unwrap_or(rv)
-    };
-    let map_dest = |func: &Function,
-                    block_map: &HashMap<Block, Block>,
-                    val_map: &HashMap<Value, Value>,
-                    dest: BlockCall|
-     -> (Block, Vec<BlockArg>) {
-        let orig_t = dest.block(&func.dfg.value_lists);
-        let mapped_t = block_map.get(&orig_t).copied().unwrap_or(orig_t);
-        let mapped_args: Vec<BlockArg> = dest
-            .args(&func.dfg.value_lists)
-            .map(|a| {
-                a.as_value()
-                    .map(|v| BlockArg::Value(map_val(func, val_map, v)))
-                    .unwrap_or(a)
-            })
-            .collect();
-        (mapped_t, mapped_args)
+    let Some(escapes) = Escapes::find(func, flow, blocks, blocks) else {
+        return false;
     };
 
-    for (_, new_b, term) in block_terms {
-        let loc = func.srclocs[term];
-        let expanded_loc = loc.expand(func.params.base_srcloc());
-        match func.dfg.insts[term] {
-            InstructionData::Jump {
-                opcode: Opcode::Jump,
-                destination,
-            } => {
-                let (t_blk, t_args) = map_dest(func, &block_map, &val_map, destination);
-                let mut cur = FuncCursor::new(func).at_bottom(new_b);
-                cur.set_srcloc(expanded_loc);
-                cur.ins().jump(t_blk, &t_args);
-            }
-            InstructionData::Brif {
-                opcode: Opcode::Brif,
-                arg,
-                blocks: [dt, df],
-            } => {
-                let mapped_arg = map_val(func, &val_map, arg);
-                let (tb, ta) = map_dest(func, &block_map, &val_map, dt);
-                let (fb, fa) = map_dest(func, &block_map, &val_map, df);
-                let mut cur = FuncCursor::new(func).at_bottom(new_b);
-                cur.set_srcloc(expanded_loc);
-                cur.ins().brif(mapped_arg, tb, &ta, fb, &fa);
-            }
-            InstructionData::MultiAry {
-                opcode: Opcode::Return,
-                ..
-            } => {
-                let mapped_args: Vec<Value> = func
-                    .dfg
-                    .inst_args(term)
-                    .iter()
-                    .map(|&v| map_val(func, &val_map, v))
-                    .collect();
-                let mut cur = FuncCursor::new(func).at_bottom(new_b);
-                cur.set_srcloc(expanded_loc);
-                cur.ins().return_(&mapped_args);
-            }
-            _ => {
-                let data = func.dfg.insts[term].clone();
-                let ctrl_ty = func.dfg.ctrl_typevar(term);
-                let ni = func.dfg.make_inst(data);
-                func.dfg.make_inst_results(ni, ctrl_ty);
-                func.dfg
-                    .map_inst_values(ni, |v| val_map.get(&v).copied().unwrap_or(v));
-                func.srclocs[ni] = loc;
-                func.layout.append_inst(ni, new_b);
-            }
-        }
-    }
+    escapes.pass_on(func, flow.cfg);
+    let header = counter.header;
+    let (ahead, jump) = entry.split(func, header);
+    let dropped = Dropped {
+        insts: traps,
+        ..Dropped::default()
+    };
+    let copy = copy_blocks(func, blocks, header, ahead, &dropped);
 
-    // 4. Emit preheader guard before `guard_term` and branch to `fast_header`
-    //    when all overflow safety conditions hold, else fall back to `header`.
-    let fast_header = block_map[&header];
-    let entry_args_ba: Vec<BlockArg> = entry_args.iter().map(|&v| BlockArg::Value(v)).collect();
-    let entry_loc = func.srclocs[guard_term].expand(func.params.base_srcloc());
-
-    let needs_count = guards
-        .iter()
-        .any(|g| matches!(g, OverflowGuard::MonotonicAccum { .. }));
-    let needs_tri = guards.iter().any(|g| {
-        matches!(
-            g,
-            OverflowGuard::MonotonicAccum {
-                step: NonnegBound { coeff, .. },
-                ..
-            } if *coeff > 0
-        )
-    });
-
-    {
-        let mut cur = FuncCursor::new(func).at_inst(guard_term);
-        cur.set_srcloc(entry_loc);
-
-        let start_nn = cur
-            .ins()
-            .icmp_imm(IntCC::SignedGreaterThanOrEqual, start, 0);
-        let enters = if inclusive {
-            cur.ins().icmp(IntCC::SignedLessThanOrEqual, start, bound)
-        } else {
-            cur.ins().icmp(IntCC::SignedLessThan, start, bound)
-        };
-        let mut all_ok = cur.ins().band(start_nn, enters);
-
-        let max_iv = if inclusive {
-            let not_max = cur.ins().icmp_imm(IntCC::SignedLessThan, bound, i64::MAX);
-            all_ok = cur.ins().band(all_ok, not_max);
-            bound
-        } else {
-            cur.ins().iadd_imm(bound, -1)
-        };
-
-        let count_val = if needs_count {
-            let diff = cur.ins().isub(bound, start);
-            Some(if inclusive {
-                cur.ins().iadd_imm(diff, 1)
-            } else {
-                diff
-            })
-        } else {
-            None
-        };
-
-        let tri_val = if needs_tri {
-            count_val.map(|count| {
-                let sum_ends = cur.ins().iadd(start, max_iv);
-                let count_odd = cur.ins().band_imm(count, 1);
-                let count_half = cur.ins().ushr_imm(count, 1);
-                let sum_half = cur.ins().ushr_imm(sum_ends, 1);
-                let tri_a = cur.ins().select(count_odd, count, count_half);
-                let tri_b = cur.ins().select(count_odd, sum_half, sum_ends);
-                let (tri_sum, tri_ok) = emit_checked_nonneg_mul(&mut cur, tri_a, tri_b);
-                all_ok = cur.ins().band(all_ok, tri_ok);
-                tri_sum
-            })
-        } else {
-            None
-        };
-
-        for guard in &guards {
-            match guard {
-                OverflowGuard::BoundLe { bound, limit } => {
-                    all_ok = emit_bound_le(&mut cur, bound, max_iv, *limit, all_ok);
-                }
-                OverflowGuard::MonotonicAccum { acc_init, step } => {
-                    let Some(count) = count_val else {
-                        continue;
-                    };
-                    let acc_nn = cur
-                        .ins()
-                        .icmp_imm(IntCC::SignedGreaterThanOrEqual, *acc_init, 0);
-                    all_ok = cur.ins().band(all_ok, acc_nn);
-                    all_ok = emit_bound_le(&mut cur, step, max_iv, i64::MAX, all_ok);
-
-                    let mut running = *acc_init;
-                    if step.coeff > 0 {
-                        if let Some(tri_sum) = tri_val {
-                            let coeff_term = if step.coeff == 1 {
-                                tri_sum
-                            } else {
-                                let cv = cur.ins().iconst(types::I64, step.coeff);
-                                let (p, ok) = emit_checked_nonneg_mul(&mut cur, tri_sum, cv);
-                                all_ok = cur.ins().band(all_ok, ok);
-                                p
-                            };
-                            let (r2, ok) = emit_checked_nonneg_add(&mut cur, running, coeff_term);
-                            all_ok = cur.ins().band(all_ok, ok);
-                            running = r2;
-                        }
-                    }
-                    if step.const_bias > 0 {
-                        let bv = cur.ins().iconst(types::I64, step.const_bias);
-                        let (bterm, ok1) = emit_checked_nonneg_mul(&mut cur, count, bv);
-                        all_ok = cur.ins().band(all_ok, ok1);
-                        let (r2, ok2) = emit_checked_nonneg_add(&mut cur, running, bterm);
-                        all_ok = cur.ins().band(all_ok, ok2);
-                        running = r2;
-                    }
-                    if let Some(inv) = step.inv_bias {
-                        let (iterm, ok1) = emit_checked_nonneg_mul(&mut cur, count, inv);
-                        all_ok = cur.ins().band(all_ok, ok1);
-                        let (_, ok2) = emit_checked_nonneg_add(&mut cur, running, iterm);
-                        all_ok = cur.ins().band(all_ok, ok2);
-                    }
-                }
-            }
-        }
-
-        cur.ins()
-            .brif(all_ok, fast_header, &entry_args_ba, header, &entry_args_ba);
-    }
-    func.layout.remove_inst(guard_term);
-    for &orig_b in blocks {
-        func.layout.set_cold(orig_b);
+    let line = func.srclocs[jump].expand(func.params.base_srcloc());
+    let mut cur = FuncCursor::new(func).at_inst(jump);
+    cur.set_srcloc(line);
+    let holds = overflow_test(&mut cur, &counter, entry.args[counter.index], &guards);
+    let args = entry.block_args();
+    cur.ins().brif(holds, copy, &args, header, &args);
+    func.layout.remove_inst(jump);
+    for &block in blocks {
+        func.layout.set_cold(block);
     }
     true
 }
@@ -1262,10 +803,8 @@ pub(crate) fn hoist_counted_loop_overflow_checks(
                 has_child.insert(parent);
             }
         }
-        let mut candidates: Vec<Loop> = loops
-            .loops()
-            .filter(|lp| !has_child.contains(lp))
-            .collect();
+        let mut candidates: Vec<Loop> =
+            loops.loops().filter(|lp| !has_child.contains(lp)).collect();
         candidates.sort_by_key(|&lp| loops.loop_header(lp));
 
         let mut did_one = false;
@@ -1286,16 +825,12 @@ pub(crate) fn hoist_counted_loop_overflow_checks(
             if blocks.len() > MAX_LOOP_BLOCKS || inst_count > MAX_LOOP_INSTS {
                 continue;
             }
-            if try_version_overflow_loop(
-                func,
-                &cfg,
-                &domtree,
-                &loops,
-                lp,
-                &blocks,
-                &trivial_copies,
-                overflow_code,
-            ) {
+            let flow = Flow {
+                cfg: &cfg,
+                domtree: &domtree,
+                loops: &loops,
+            };
+            if try_version_overflow_loop(func, flow, lp, &blocks, &trivial_copies, overflow_code) {
                 versioned += 1;
                 did_one = true;
                 break;
@@ -1312,6 +847,7 @@ pub(crate) fn hoist_counted_loop_overflow_checks(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cranelift::codegen::ir::BlockArg;
     use cranelift::codegen::settings;
     use cranelift::codegen::verify_function;
     use cranelift::prelude::*;
@@ -1351,8 +887,7 @@ mod tests {
         let i = b.block_params(header)[0];
         let sum = b.block_params(header)[1];
         let cond = b.ins().icmp(IntCC::SignedLessThan, i, n);
-        b.ins()
-            .brif(cond, body, &[], exit, &[BlockArg::Value(sum)]);
+        b.ins().brif(cond, body, &[], exit, &[BlockArg::Value(sum)]);
 
         b.switch_to_block(body);
         let mul_ov = b.ins().icmp_imm(IntCC::SignedGreaterThan, i, i64::MAX / 3);
@@ -1377,7 +912,10 @@ mod tests {
         verify(&func);
 
         let clif = format!("{}", func.display());
-        assert!(clif.contains("umulhi"), "expected exact umulhi guard:\n{clif}");
+        assert!(
+            clif.contains("umulhi"),
+            "expected exact umulhi guard:\n{clif}"
+        );
         // There should be a cloned loop body with zero `trapnz` instructions.
         let trap_free_mul_body = func.layout.blocks().any(|blk| {
             let has_mul = func
@@ -1492,8 +1030,7 @@ mod tests {
         let i = b.block_params(header)[0];
         let sum = b.block_params(header)[1];
         let cond = b.ins().icmp(IntCC::SignedLessThan, i, n);
-        b.ins()
-            .brif(cond, body, &[], exit, &[BlockArg::Value(sum)]);
+        b.ins().brif(cond, body, &[], exit, &[BlockArg::Value(sum)]);
 
         b.switch_to_block(body);
         // Different trap code must never be hoisted.

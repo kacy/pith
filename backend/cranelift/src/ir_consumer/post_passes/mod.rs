@@ -1,14 +1,21 @@
-//! Post-lowering Cranelift IR optimization passes.
+//! Passes over Cranelift IR that run after inlining, in this order:
 //!
-//! Houses `stack_slot_elim` (same-block store-to-load forwarding and dead-store
-//! elimination for non-escaping stack slots after inlining) and `loop_hoist`
-//! (hoisting loop-invariant list header reads out of loops that do not call
-//! list-mutating functions).
+//! - `stack_slot_elim`: closures and tuples on the stack that no longer need a slot
+//! - `select_fold`: small `if`s that only pick a value, as a `select`
+//! - `range_check`: two compares against constants, as one
+//! - `loop_hoist`: list and bytes headers, read once ahead of a loop. What stays in
+//!   place gets a branch from `handle_checks`
+//! - `loop_bce`: bounds checks in a loop, as one test ahead of it
+//! - `loop_overflow`: overflow checks in a loop, the same way
+//! - `loop_poll`: preemption polls, once per batch of passes
+//! - `float_regs`: floats kept in float registers between operations
+//!
+//! `counted_loop` has what the loop passes share.
 
+mod counted_loop;
 pub(crate) mod float_regs;
 pub(crate) mod handle_checks;
 pub(crate) mod loop_bce;
-pub(crate) mod loop_cond;
 pub(crate) mod loop_hoist;
 pub(crate) mod loop_overflow;
 pub(crate) mod loop_poll;

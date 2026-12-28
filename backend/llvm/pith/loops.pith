@@ -1,0 +1,540 @@
+# loops.pith - the loops whose counter goes up by one until a bound
+#
+# such a loop runs in batches: the program polls once per batch, and one test
+# ahead of a batch can stand for the bounds checks of its passes.
+#
+# lines are words here, and a loop is the run of lines from a label to the last
+# jump back to it. inside a loop, lines count from that label.
+
+from ir_text import op_of, targets
+from program import Program
+from runtime_info import LIST, NO_ELEMENT, is_releasing_store, length_kind
+
+## longest loop worth another copy, in ir lines.
+pub MAX_BATCHED_LINES := 256
+
+## `moved` for a line that finds the counter an unknown way from its start, and
+## for one that no jump reaches.
+pub UNKNOWN := -1
+UNREACHED := -2
+
+## a run of lines: the label it starts with and the last jump back.
+pub struct Span:
+    pub start: Int
+    pub end: Int
+
+## where the jumps of a function go.
+pub struct Jumps:
+    ## the first and the last line that jumps to each label
+    pub sources: Map[String, Span]
+    ## each loop, by its first line
+    pub loops: List[Span]
+
+## the bound a counter is tested against.
+pub enum Bound:
+    Variable(String)
+    Constant(String)
+    ## the length of what a variable holds, by its kind, and a constant to add
+    Length(Int, String, Int)
+
+## a loop whose counter goes up by one on every pass, tested against a bound that
+## nothing in the loop changes.
+pub struct Counted:
+    pub header: String
+    pub counter: String
+    pub bound: Bound
+    ## whether the pass where the counter equals the bound runs too
+    pub has_last: Bool
+    ## the line of the test in the function, and the label it goes to while the
+    ## loop lasts
+    pub test_line: Int
+    pub stay: String
+    ## where a failed test goes, for a loop that tests before each pass. "" for
+    ## one that tests after a pass, and always runs the first.
+    pub exit: String
+    ## registers that hold the next pass's counter
+    pub steps: List[String]
+    ## how far each line finds the counter from where the pass began it
+    pub moved: List[Int]
+    ## whether a pass can leave by another way than the test
+    pub is_early: Bool
+    ## whether a pass can call something, and so has to note that it did
+    pub has_calls: Bool
+    ## whether a batch may run in a copy without checks: a loop that is short, and
+    ## calls nothing that could change what the checks are about
+    pub is_copied: Bool
+    pub lines: Span
+
+## how a pass moves the counter, from one line on.
+struct Walk:
+    moved: List[Int]
+    steps: List[String]
+    ## whether it reached a jump back to the header
+    has_loop: Bool
+
+## a compare of a counter with a bound.
+struct Compare:
+    counter: String
+    op: String
+    bound: Bound
+
+## find where the jumps go, and the loops they make.
+pub fn find_jumps(code: List[List[String]]) -> Jumps:
+    mut labels: Map[String, Int] := {}
+    for words, line in code:
+        if op_of(words) == "label":
+            labels[words[1]] = line
+    mut sources: Map[String, Span] := {}
+    mut ends: Map[Int, Int] := {}
+    for words, line in code:
+        for target in targets(words):
+            if let span = sources.get(target):
+                span.end = line
+            else:
+                sources[target] = Span(line, line)
+            start := labels.get(target).unwrap_or(line)
+            if start < line:
+                ends[start] = line
+    mut loops: List[Span] := []
+    for start in ends.keys().sort():
+        loops.push(Span(start, ends[start]))
+    return Jumps(sources, loops)
+
+## whether every use in a span lies between two lines. something with no use does.
+fn is_within(span: Span?, start: Int, end: Int) -> Bool:
+    if let used = span:
+        return used.start >= start and used.end <= end
+    return true
+
+## every operand of a line that could name a register.
+fn uses(words: List[String]) -> List[String]:
+    return match words[0]:
+        "iconst" | "fconst" | "strref" | "funcref" | "load" | "label" | "jmp" | "loc" | "param" => []
+        "store" => [words[2]]
+        "brif" | "ret" => [words[1]]
+        "ret2" | "sstore" => words.slice(1, words.len())
+        _ => words.slice(2, words.len())
+
+## the line that writes each register in a run of lines, counted from the first of
+## them; -1 for a register written twice.
+pub fn definitions(code: List[List[String]], span: Span) -> Map[String, Int]:
+    mut found: Map[String, Int] := {}
+    for line in 0..span.end - span.start + 1:
+        words := code[span.start + line]
+        if words.len() < 2:
+            continue
+        match words[0]:
+            "store" | "label" | "jmp" | "brif" | "loc" | "sstore" | "ret" | "ret2" => continue
+            _ => define(found, words[1], line)
+        if words[0] == "rcall":
+            define(found, words[2], line)
+    return found
+
+fn define(found: Map[String, Int], register: String, line: Int):
+    found[register] = if found.contains_key(register): -1 else: line
+
+## what a line can be asked about one loop.
+struct LoopReader:
+    program: Program
+    variables: Set[String]
+    ## the loop's lines, and which of them writes each register
+    code: List[List[String]]
+    defined: Map[String, Int]
+    ## for a register that nothing in the loop writes
+    nothing: List[String]
+
+impl LoopReader:
+    fn definition(register: String) -> List[String]:
+        line := self.defined.get(register).unwrap_or(-1)
+        return if line < 0: self.nothing else: self.code[line]
+
+    fn is_load_of(register: String, variable: String) -> Bool:
+        words := self.definition(register)
+        return op_of(words) == "load" and words[2] == variable
+
+    fn is_constant(register: String, value: String) -> Bool:
+        words := self.definition(register)
+        return op_of(words) == "iconst" and words[2] == value
+
+    ## the line of a label, or -1 for one outside the loop.
+    fn label(name: String) -> Int:
+        for words, line in self.code:
+            if op_of(words) == "label" and words[1] == name:
+                return line
+        return -1
+
+    ## whether this is a variable that nothing in the loop stores to.
+    fn is_fixed(name: String) -> Bool:
+        if not self.variables.contains(name):
+            return false
+        for words in self.code:
+            if op_of(words) == "store" and words[1] == name:
+                return false
+        return true
+
+    ## whether a store in the loop could free the list being measured.
+    fn has_release() -> Bool:
+        for words in self.code:
+            if op_of(words) == "call" and is_releasing_store(words[2]):
+                return true
+        return false
+
+    ## the length a register holds, plus a constant.
+    fn length_bound(register: String, more: Int) -> Bound?:
+        call := self.definition(register)
+        if op_of(call) != "call" or not self.program.is_builtin(call[2], self.variables) or self.has_release():
+            return none
+        kind := length_kind(call[2])
+        if kind == NO_ELEMENT:
+            return none
+        source := self.definition(call[5])
+        if op_of(source) != "load" or not self.is_fixed(source[2]):
+            return none
+        return Bound.Length(kind, source[2], more)
+
+    fn bound(register: String) -> Bound?:
+        words := self.definition(register)
+        match op_of(words):
+            "load" => return if self.is_fixed(words[2]): Bound.Variable(words[2]) else: none
+            "iconst" => return Bound.Constant(words[2])
+            "call" => return self.length_bound(register, 0)
+            "subc" | "sub" =>
+                # a length is never negative, so taking a little off can't overflow
+                less := self.definition(words[3])
+                if op_of(less) != "iconst":
+                    return none
+                amount := parse_int(less[2]) catch -1
+                if amount < 0 or amount >= 1048576:
+                    return none
+                return self.length_bound(words[2], 0 - amount)
+            _ => return none
+
+    ## the variable a register was loaded from, if the loop also stores to it.
+    fn counter(register: String) -> String:
+        words := self.definition(register)
+        if op_of(words) != "load" or not self.variables.contains(words[2]) or self.is_fixed(words[2]):
+            return ""
+        return words[2]
+
+    fn compare(register: String) -> Compare?:
+        words := self.definition(register)
+        turned := match op_of(words):
+            "lt" => "gt"
+            "gt" => "lt"
+            "lte" => "gte"
+            "gte" => "lte"
+            _ => ""
+        if turned == "":
+            return none
+        left := self.counter(words[2])
+        if left != "":
+            if let bound = self.bound(words[3]):
+                return Compare(left, words[0], bound)
+        right := self.counter(words[3])
+        if right != "":
+            if let bound = self.bound(words[2]):
+                return Compare(right, turned, bound)
+        return none
+
+    ## the line of the loop's first test: past loads and compares only, through
+    ## jumps that are always taken, as in `while true: if i >= n: break`. -1 when
+    ## there is none.
+    fn first_test() -> Int:
+        mut line := 1
+        while line < self.code.len():
+            words := self.code[line]
+            mut next := line + 1
+            match op_of(words):
+                "" | "loc" | "load" | "iconst" | "label" | "lt" | "gt" | "lte" | "gte" | "subc" | "sub" =>
+                    next = line + 1
+                "call" =>
+                    if length_kind(words[2]) == NO_ELEMENT or not self.program.is_builtin(words[2], self.variables):
+                        return -1
+                "jmp" =>
+                    next = self.label(words[1])
+                "brif" =>
+                    condition := self.definition(words[1])
+                    if op_of(condition) != "iconst" or condition[2] == "0":
+                        return line
+                    next = self.label(words[2])
+                _ => return -1
+            if next <= line:
+                return -1
+            line = next
+        return -1
+
+    ## whether this line adds one to the counter as the pass began it.
+    fn is_step(words: List[String], counter: String, moved: List[Int]) -> Bool:
+        match op_of(words):
+            "add" | "addc" | "addnsw" =>
+                for i in 0..2:
+                    own := words[2 + i]
+                    if self.is_load_of(own, counter) and moved[self.defined[own]] == 0 and self.is_constant(words[3 - i], "1"):
+                        return true
+                return false
+            _ => return false
+
+    ## follow the loop from a line to the jumps back to its header. none when some
+    ## pass does not step the counter by exactly one.
+    fn follow(counter: String, start: Int) -> Walk?:
+        mut walk := Walk(moved: [], steps: [], has_loop: false)
+        for _ in self.code:
+            walk.moved.push(UNKNOWN)
+        mut at: Map[String, Int] := {}
+        mut now := UNREACHED
+        for line in start..self.code.len():
+            words := self.code[line]
+            op := op_of(words)
+            if op == "":
+                continue
+            if op == "label":
+                other := at.get(words[1]).unwrap_or(UNREACHED)
+                if now == UNREACHED:
+                    now = other
+                elif other != UNREACHED and other != now:
+                    now = UNKNOWN
+            if line == start:
+                now = 0
+            walk.moved[line] = max(now, UNKNOWN)
+            if now == UNREACHED:
+                continue
+            for target in targets(words):
+                if target == self.code[0][1]:
+                    if op != "jmp" or now != 1:
+                        return none
+                    walk.has_loop = true
+                known := at.get(target).unwrap_or(now)
+                at[target] = if known == now: now else: UNKNOWN
+            match op:
+                "jmp" | "brif" | "ret" | "ret2" =>
+                    now = UNREACHED
+                "store" =>
+                    if words[1] == counter:
+                        if now != 0 or not self.is_step(self.definition(words[2]), counter, walk.moved):
+                            return none
+                        walk.steps.push(self.definition(words[2])[1])
+                        now = 1
+                _ => continue
+        return walk
+
+    ## whether a jump to this label leaves the loop, at once or in a few lines.
+    fn leaves(target: String, counter: String) -> Bool:
+        line := self.label(target)
+        if line < 0:
+            return true
+        if let walk = self.follow(counter, line):
+            return not walk.has_loop
+        return false
+
+    ## whether a pass can leave by another way than the test.
+    fn has_other_exit(test_line: Int) -> Bool:
+        for words, line in self.code:
+            if line == test_line:
+                continue
+            if op_of(words) == "ret":
+                return true
+            for target in targets(words):
+                if self.label(target) < 0:
+                    return true
+        return false
+
+    fn build(test_line: Int, compare: Compare, has_last: Bool, stay: String, tests_first: Bool) -> Counted?:
+        start := if tests_first: self.label(stay) else: 0
+        if start < 0:
+            return none
+        if let walk = self.follow(compare.counter, start):
+            # the lines up to the test run before any step
+            for line in 0..start:
+                walk.moved[line] = 0
+            mut out := ""
+            for target in targets(self.code[test_line]):
+                if out == "" and target != stay:
+                    out = target
+            if out == "" or not walk.has_loop or not self.leaves(out, compare.counter):
+                return none
+            return Counted(
+                header: self.code[0][1], counter: compare.counter, bound: compare.bound, has_last: has_last, test_line: test_line, stay: stay,
+                exit: if tests_first: out else: "", steps: walk.steps, moved: walk.moved, is_early: self.has_other_exit(test_line),
+                has_calls: false, is_copied: false, lines: Span(0, 0))
+        return none
+
+    ## a loop that tests before each pass.
+    fn tested_first() -> Counted?:
+        test_line := self.first_test()
+        if test_line < 0:
+            return none
+        words := self.code[test_line]
+        if let compare = self.compare(words[1]):
+            # the exit skips whatever the header computes, so that can only be the
+            # bound
+            mut sums := 0
+            for line in 0..test_line:
+                op := op_of(self.code[line])
+                if op == "subc" or op == "sub":
+                    sums = sums + 1
+            allowed := match compare.bound:
+                Bound.Length(_, _, more) => if more != 0: 1 else: 0
+                _ => 0
+            if sums > allowed:
+                return none
+            return match compare.op:
+                "lt" => self.build(test_line, compare, false, words[2], true)
+                "lte" => self.build(test_line, compare, true, words[2], true)
+                "gte" => self.build(test_line, compare, false, words[3], true)
+                _ => self.build(test_line, compare, true, words[3], true)
+        return none
+
+    ## `for i in a..=b` tests for the last pass just ahead of its one step.
+    fn tested_last() -> Counted?:
+        # the last six lines but for source positions, last one first
+        mut ends: List[Int] := []
+        for i in 0..self.code.len():
+            line := self.code.len() - 1 - i
+            op := op_of(self.code[line])
+            if op != "" and op != "loc" and ends.len() < 6:
+                ends.push(line)
+        if ends.len() < 6:
+            return none
+        store := self.code[ends[1]]
+        step := self.code[ends[4]]
+        branch := self.code[ends[5]]
+        if store[0] != "store" or step[0] != "label" or branch[0] != "brif" or branch[2] != step[1]:
+            return none
+        if let compare = self.compare(branch[1]):
+            if compare.op == "lt" and compare.counter == store[1]:
+                return self.build(ends[5], compare, false, branch[2], false)
+        return none
+
+    fn counted() -> Counted?:
+        if let found = self.tested_first():
+            return found
+        return self.tested_last()
+
+## whether a line calls something that is not a few inline instructions.
+pub fn calls_out(words: List[String], program: Program, variables: Set[String]) -> Bool:
+    return match op_of(words):
+        "call" => not program.is_steady_call(words[2]) or variables.contains(words[2])
+        "rcall" => words[3] != "pith_list_get_opt_pair" or not program.is_builtin(words[3], variables)
+        "calli" | "callc" | "concat" | "concatn" | "appendn" | "salloc" | "closure_ref" => true
+        _ => false
+
+## where each register is used, over a whole function.
+fn register_uses(code: List[List[String]]) -> Map[String, Span]:
+    mut used: Map[String, Span] := {}
+    for words, line in code:
+        if words.is_empty():
+            continue
+        for register in uses(words):
+            if let span = used.get(register):
+                span.end = line
+            else:
+                used[register] = Span(line, line)
+    return used
+
+## whether a pass can get from the start of a loop back to it without a call or an
+## inner loop on the way.
+fn has_quiet_pass(lines: List[List[String]], inner: List[Span], program: Program, variables: Set[String]) -> Bool:
+    header := lines[0][1]
+    mut reached: Set[String] := {}
+    reached.add(header)
+    mut is_quiet := false
+    for words, line in lines:
+        if is_inside(inner, line):
+            is_quiet = false
+            continue
+        match op_of(words):
+            "" => continue
+            "label" =>
+                if reached.contains(words[1]):
+                    is_quiet = true
+            "jmp" | "brif" =>
+                if is_quiet:
+                    for target in targets(words):
+                        if target == header:
+                            return true
+                        reached.add(target)
+                is_quiet = false
+            "ret" | "ret2" =>
+                is_quiet = false
+            _ =>
+                if is_quiet and calls_out(words, program, variables):
+                    is_quiet = false
+    return false
+
+fn is_inside(spans: List[Span], line: Int) -> Bool:
+    for span in spans:
+        if line >= span.start and line <= span.end:
+            return true
+    return false
+
+## the loops inside the one at an index, counted from its first line.
+fn inner_loops(loops: List[Span], index: Int) -> List[Span]:
+    outer := loops[index]
+    mut found: List[Span] := []
+    for i in index + 1..loops.len():
+        if loops[i].start > outer.end:
+            break
+        found.push(Span(loops[i].start - outer.start, loops[i].end - outer.start))
+    return found
+
+## the counted loops that can run a batch of passes unpolled, in order: the
+## innermost ones, and those with calls.
+pub fn counted_loops(code: List[List[String]], jumps: Jumps, program: Program, variables: Set[String]) -> List[Counted]:
+    mut found: List[Counted] := []
+    mut used: Map[String, Span] := {}
+    for span, i in jumps.loops:
+        lines := code.slice(span.start, span.end + 1)
+        inner := inner_loops(jumps.loops, i)
+        has_calls := has_call_out(lines, program, variables)
+        # next to an inner loop a poll costs nothing, unless a pass can go by it
+        is_worth := if has_calls: has_quiet_pass(lines, inner, program, variables) else: inner.is_empty()
+        if not is_worth:
+            continue
+        # one way in, and nothing computed in the loop used after it
+        defined := definitions(code, span)
+        if used.is_empty():
+            used = register_uses(code)
+        if not is_closed(lines, span, jumps) or not stays_inside(defined, used, span):
+            continue
+        reader := LoopReader(program: program, variables: variables, code: lines, defined: defined, nothing: [])
+        if let counted = reader.counted():
+            if has_calls and is_list_length(counted.bound) or has_step(lines, inner, counted.counter):
+                continue
+            counted.has_calls = has_calls
+            counted.is_copied = not has_calls and lines.len() <= MAX_BATCHED_LINES
+            counted.is_early = counted.is_early and counted.is_copied
+            counted.test_line = counted.test_line + span.start
+            counted.lines = span
+            found.push(counted)
+    return found
+
+fn is_list_length(bound: Bound) -> Bool:
+    return match bound:
+        Bound.Length(kind, _, _) => kind == LIST
+        _ => false
+
+## whether a line inside one of these spans stores to a variable.
+fn has_step(lines: List[List[String]], spans: List[Span], variable: String) -> Bool:
+    for span in spans:
+        for line in span.start..span.end + 1:
+            if op_of(lines[line]) == "store" and lines[line][1] == variable:
+                return true
+    return false
+
+fn has_call_out(lines: List[List[String]], program: Program, variables: Set[String]) -> Bool:
+    for words in lines:
+        if calls_out(words, program, variables):
+            return true
+    return false
+
+fn is_closed(lines: List[List[String]], span: Span, jumps: Jumps) -> Bool:
+    for line in 1..lines.len():
+        if op_of(lines[line]) == "label" and not is_within(jumps.sources.get(lines[line][1]), span.start, span.end):
+            return false
+    return true
+
+fn stays_inside(defined: Map[String, Int], used: Map[String, Span], span: Span) -> Bool:
+    for register in defined.keys():
+        if not is_within(used.get(register), span.start, span.end):
+            return false
+    return true

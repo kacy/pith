@@ -4,7 +4,7 @@
 use super::arith::OVERFLOW_TRAP_CODE;
 use super::instrumentation::{declare_preempt_yield_stub, define_preempt_yield_stub};
 use super::post_passes::{
-    float_regs, loop_bce, loop_cond, loop_hoist, loop_overflow, loop_poll, range_check,
+    float_regs, loop_bce, loop_hoist, loop_overflow, loop_poll, range_check,
     select_fold, stack_slot_elim,
 };
 use super::symtab::{collect_compiled_sym, CompiledSym};
@@ -73,9 +73,6 @@ fn run_post_inline_passes(
     stack_slot_elim::elim_dead_stack_slots(func);
     select_fold::fold_pure_diamonds(func);
     range_check::fuse_range_checks(func);
-    if loop_cond::merge_loop_conditions(func) {
-        stack_slot_elim::merge_single_pred_jumps(func);
-    }
     loop_hoist::hoist_list_headers_with_calls(func, effective_hoist_calls);
     loop_bce::eliminate_counted_loop_bounds_checks(func, effective_hoist_calls);
     loop_overflow::hoist_counted_loop_overflow_checks(func, overflow_code);

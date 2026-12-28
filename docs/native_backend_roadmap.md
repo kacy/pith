@@ -1,31 +1,35 @@
 # Native backend roadmap
 
-This document was the execution plan for the Cranelift backend: what should
-stay Rust, what should move into Pith, and which language features would make
-the examples read like a finished language instead of backend demos. The four
-migration phases and most of the ergonomics work have landed; this page records
-what was done and what is still open.
+This page records which parts of the native backends are written in Rust, which
+have moved into Pith, and what is still open. It began as the execution plan for
+the Cranelift backend. The four migration phases and most of the ergonomics work
+in that plan have landed. A second backend, on LLVM, followed, and it exists in
+both languages.
+
+The long-term goal is a compiler and backend with as much Pith in them as is
+practical.
 
 Source totals are not written down here, because a copied number is wrong
 within a month and nothing catches it. Run `make status-audit` for the live
 figures: it reports library code and test code separately for `compiler/`,
-`std/`, and the Rust folders (`backend/`, `runtime/`, and `cli/`), with
-comments and blank lines excluded. For per-file Rust sizes, `wc -l` over their
+`std/`, and the Rust in `backend/`, `runtime/`, and `cli/`, and the Pith in
+`backend/`, with comments and blank lines excluded. For per-file Rust sizes, `wc -l` over their
 `src` folders answers the question directly.
 
 ## Keep in Rust
 
 These should remain Rust for the foreseeable future:
 
-- Cranelift lowering and machine-code generation
-- Object emission and linker integration
+- Cranelift lowering and machine-code generation, because Cranelift is a Rust
+  library
 - ARC and heap object management
 - String storage and FFI representation
 - List/map/set storage
 - OS, process, DNS, and socket syscalls
 
-The desired end state keeps some Rust: a thin Rust backend/runtime with the
-language, compiler policy, and most standard-library logic living in Pith.
+The desired end state keeps some Rust: the runtime and the Cranelift backend, with
+the language, compiler policy, the LLVM backend, and most standard-library logic
+living in Pith.
 TLS already follows that line: it lives in `std.net.tls`, `std.net.tls13`,
 `std.net.tls12`, and the Pith-side crypto helpers rather than in a Rust runtime
 module.
@@ -63,6 +67,30 @@ The legacy `PithString` / `pith_string_retain` representation was removed in
 The compiler also reached a self-hosting fixed point, enforced by
 `make bootstrap-verify`.
 
+## The LLVM backend in Pith
+
+LLVM reads its input as text, so a backend for it needs no library and can be
+written in any language. `backend/llvm/pith/` is a complete one in Pith, and
+`PITH_BACKEND=llvm` uses it. It reads the same text IR as the Rust version in
+`backend/llvm/src/`, writes the same modules byte for byte, and runs the same LLVM
+commands. `make llvm-versions-check` compares
+the two on every program in the repository.
+
+What has moved:
+
+- Lowering, dead code removal, the loop analysis, and the stack trace tables
+- The closure passes, which the Rust version shares with Cranelift through
+  `backend/shared/src/closure_opt/`
+- The static count checker, which is a program of its own in `backend/shared/pith/`
+
+What is still open:
+
+- The Rust versions are still there, as `PITH_BACKEND=llvm-rust` and
+  `PITH_COUNT_CHECKER=rust`.
+- The final link with the runtime is in Rust.
+- The runtime's object layouts and function table are defined in Rust.
+  `backend/llvm/src/handoff.rs` writes them to files that the Pith version reads.
+
 ## Example ergonomics
 
 The example corpus showed where the language read like ceremony. Status of each
@@ -90,6 +118,6 @@ item:
 Do not try to do any of the following. Each would fight the architecture
 instead of tightening it.
 
-- Rewrite Cranelift lowering in Pith
+- Rewrite Cranelift lowering in Pith. The LLVM backend is where that work goes
 - Replace low-level runtime storage with Pith code
 - Eliminate Rust entirely

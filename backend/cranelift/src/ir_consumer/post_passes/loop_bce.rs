@@ -24,17 +24,20 @@
 use cranelift::codegen::cursor::{Cursor, FuncCursor};
 use cranelift::codegen::dominator_tree::DominatorTree;
 use cranelift::codegen::flowgraph::ControlFlowGraph;
-use cranelift::codegen::ir::condcodes::{CondCode, IntCC};
-use cranelift::codegen::ir::instructions::BlockArg;
+use cranelift::codegen::ir::condcodes::IntCC;
 use cranelift::codegen::ir::{
-    Block, Function, Inst, InstBuilder, InstructionData, Opcode, Type, Value, ValueDef, types,
+    Block, Function, Inst, InstBuilder, InstructionData, Value, ValueDef, types,
 };
 use cranelift::codegen::loop_analysis::{Loop, LoopAnalysis};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
+use super::counted_loop::{
+    Counter, Dropped, Entry, Escapes, Flow, Test, copy_blocks, copy_inst, decode_bool_cmp,
+    match_affine_iv, single_entry_block, value_def_block,
+};
 use super::loop_hoist::{
-    HoistCallSets, calls_out, const_i64, function_trivial_copies, is_pure, loop_copies,
-    releases_something, resolve_copy, safe_releases_in, single_entry,
+    HoistCallSets, calls_out, const_i64, function_trivial_copies, is_pure, releases_something,
+    resolve_copy, safe_releases_in,
 };
 use super::stack_slot_elim;
 
@@ -66,162 +69,15 @@ const MAX_GUARDS: usize = 24;
 /// Maximum versioning iterations per function (guards against runaway growth).
 const MAX_VERSIONED_LOOPS: usize = 16;
 
-/// Whether `v` is the 0 or 1 of a compare, widened to a word.
-fn is_widened_flag(func: &Function, copies: &HashMap<Value, Value>, v: Value) -> bool {
-    let inst_of = |v: Value| match func.dfg.value_def(resolve_copy(func, copies, v)) {
-        ValueDef::Result(inst, _) => Some(func.dfg.insts[inst]),
-        ValueDef::Param(..) | ValueDef::Union(..) => None,
-    };
-    let Some(InstructionData::Unary {
-        opcode: Opcode::Uextend,
-        arg,
-    }) = inst_of(v)
-    else {
-        return false;
-    };
-    matches!(
-        inst_of(arg),
-        Some(InstructionData::IntCompare { .. } | InstructionData::IntCompareImm { .. })
-    )
-}
+/// A place in a list that a loop reads or stores: the counter plus an offset, and
+/// the list's length.
+type Access = (i64, Value);
 
-/// Unwrap boolean comparisons produced by lowering (`icmp`, optional `uextend`,
-/// optional `icmp_imm eq/ne ..., 0`) into `(cc, lhs, rhs)` representing the
-/// predicate that evaluates to true when `cond != 0` (if `want_true`) or when
-/// `cond == 0` (if `!want_true`).
-pub(super) fn decode_bool_cmp(
+/// Whether `v` has one value while `lp` runs: it is defined ahead of the loop, or
+/// worked out from such values by instructions that can move there.
+fn is_invariant(
     func: &Function,
-    copies: &HashMap<Value, Value>,
-    mut cond: Value,
-    mut want_true: bool,
-) -> Option<(IntCC, Value, Value)> {
-    for _ in 0..4 {
-        cond = resolve_copy(func, copies, cond);
-        let ValueDef::Result(inst, _) = func.dfg.value_def(cond) else {
-            return None;
-        };
-        match func.dfg.insts[inst] {
-            InstructionData::IntCompareImm {
-                opcode: Opcode::IcmpImm,
-                cond: IntCC::Equal,
-                arg,
-                imm,
-            } if i64::from(imm) == 0 => {
-                cond = arg;
-                want_true = !want_true;
-            }
-            InstructionData::IntCompareImm {
-                opcode: Opcode::IcmpImm,
-                cond: IntCC::NotEqual,
-                arg,
-                imm,
-            } if i64::from(imm) == 0 => {
-                cond = arg;
-            }
-            InstructionData::Unary {
-                opcode: Opcode::Uextend | Opcode::Sextend,
-                arg,
-            } => {
-                cond = arg;
-            }
-            // `icmp_imm eq/ne flag, 0` as an inlined body spells it: its CLIF
-            // is kept after legalization, which has no compare with an
-            // immediate
-            InstructionData::IntCompare {
-                opcode: Opcode::Icmp,
-                cond: cc @ (IntCC::Equal | IntCC::NotEqual),
-                args: [flag, zero],
-            } if is_widened_flag(func, copies, flag)
-                && const_i64(func, copies, zero) == Some(0) =>
-            {
-                cond = flag;
-                want_true ^= cc == IntCC::Equal;
-            }
-            InstructionData::IntCompare {
-                opcode: Opcode::Icmp,
-                cond: cc,
-                args: [lhs, rhs],
-            } => {
-                let effective = if want_true { cc } else { cc.complement() };
-                return Some((
-                    effective,
-                    resolve_copy(func, copies, lhs),
-                    resolve_copy(func, copies, rhs),
-                ));
-            }
-            InstructionData::IntCompareImm {
-                opcode: Opcode::IcmpImm,
-                ..
-            } => return None,
-            _ => return None,
-        }
-    }
-    None
-}
-
-/// Return `Some(d)` if `v` equals `iv + d` (for constant `d: i64`).
-pub(super) fn match_affine_iv(
-    func: &Function,
-    copies: &HashMap<Value, Value>,
-    v: Value,
-    iv: Value,
-) -> Option<i64> {
-    let v = resolve_copy(func, copies, v);
-    if v == iv {
-        return Some(0);
-    }
-    let ValueDef::Result(inst, res_idx) = func.dfg.value_def(v) else {
-        return None;
-    };
-    if res_idx != 0 {
-        return None;
-    }
-    match func.dfg.insts[inst] {
-        InstructionData::BinaryImm64 {
-            opcode: Opcode::IaddImm,
-            arg,
-            imm,
-        } => (resolve_copy(func, copies, arg) == iv).then_some(i64::from(imm)),
-        InstructionData::Binary {
-            opcode: Opcode::Iadd | Opcode::SaddOverflow,
-            args: [a, b],
-        } => {
-            if resolve_copy(func, copies, a) == iv {
-                const_i64(func, copies, b)
-            } else if resolve_copy(func, copies, b) == iv {
-                const_i64(func, copies, a)
-            } else {
-                None
-            }
-        }
-        InstructionData::Binary {
-            opcode: Opcode::Isub | Opcode::SsubOverflow,
-            args: [a, b],
-        } => {
-            if resolve_copy(func, copies, a) == iv {
-                let c = const_i64(func, copies, b)?;
-                c.checked_neg()
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
-pub(super) fn value_def_block(func: &Function, v: Value) -> Option<Block> {
-    match func.dfg.value_def(func.dfg.resolve_aliases(v)) {
-        ValueDef::Result(inst, _) => func.layout.inst_block(inst),
-        ValueDef::Param(block, _) => Some(block),
-        _ => None,
-    }
-}
-
-/// Whether `v` is defined outside `lp` or can be cloned as a pure tree of
-/// single-result instructions into the loop preheader without side effects.
-fn is_pure_loop_invariant(
-    func: &Function,
-    loops: &LoopAnalysis,
+    flow: Flow<'_>,
     lp: Loop,
     copies: &HashMap<Value, Value>,
     v: Value,
@@ -231,1533 +87,615 @@ fn is_pure_loop_invariant(
         return false;
     }
     let v = resolve_copy(func, copies, v);
-    let Some(blk) = value_def_block(func, v) else {
-        return false;
-    };
-    if !loops.is_in_loop(blk, lp) {
+    if flow.is_outside(func, lp, v) {
         return true;
     }
     let ValueDef::Result(inst, _) = func.dfg.value_def(v) else {
         return false;
     };
-    if !is_pure(func, inst) || matches!(func.dfg.insts[inst], InstructionData::MultiAry { .. }) {
-        return false;
-    }
-    func.dfg
-        .inst_values(inst)
-        .all(|arg| is_pure_loop_invariant(func, loops, lp, copies, arg, depth + 1))
+    is_pure(func, inst)
+        && !matches!(func.dfg.insts[inst], InstructionData::MultiAry { .. })
+        && func
+            .dfg
+            .inst_values(inst)
+            .all(|arg| is_invariant(func, flow, lp, copies, arg, depth + 1))
 }
 
-/// Ensure a verified pure loop-invariant value is available before `entry_term`
-/// by cloning any in-loop pure defining instructions right before `entry_term`.
-fn materialize_in_entry(
-    func: &mut Function,
-    loops: &LoopAnalysis,
+/// Makes the invariant values of a loop available ahead of it.
+struct Ahead<'a> {
+    flow: Flow<'a>,
     lp: Loop,
-    copies: &HashMap<Value, Value>,
-    entry_term: Inst,
-    v: Value,
-    cache: &mut HashMap<Value, Value>,
-) -> Value {
-    let v = resolve_copy(func, copies, v);
-    if let Some(&mapped) = cache.get(&v) {
-        return mapped;
-    }
-    let Some(blk) = value_def_block(func, v) else {
-        return v;
-    };
-    if !loops.is_in_loop(blk, lp) {
-        cache.insert(v, v);
-        return v;
-    }
-    let ValueDef::Result(orig_inst, _) = func.dfg.value_def(v) else {
-        return v;
-    };
-    let raw_args: Vec<Value> = func.dfg.inst_values(orig_inst).collect();
-    let mut arg_map: HashMap<Value, Value> = HashMap::new();
-    for raw in raw_args {
-        let m = materialize_in_entry(func, loops, lp, copies, entry_term, raw, cache);
-        arg_map.insert(raw, m);
-    }
-    let data = func.dfg.insts[orig_inst].clone();
-    let ctrl_ty = func.dfg.ctrl_typevar(orig_inst);
-    let loc = func.srclocs[orig_inst];
-    let new_inst = func.dfg.make_inst(data);
-    func.dfg.make_inst_results(new_inst, ctrl_ty);
-    func.dfg
-        .map_inst_values(new_inst, |x| arg_map.get(&x).copied().unwrap_or(x));
-    func.srclocs[new_inst] = loc;
-    func.layout.insert_inst(new_inst, entry_term);
-    let new_res = func.dfg.inst_results(new_inst)[0];
-    cache.insert(v, new_res);
-    new_res
+    copies: &'a HashMap<Value, Value>,
+    /// The jump into the loop, which the instructions go in front of.
+    jump: Inst,
+    known: HashMap<Value, Value>,
 }
 
-struct ElimCheck {
-    in_bounds_on_true: bool,
+impl Ahead<'_> {
+    fn value(&mut self, func: &mut Function, v: Value) -> Value {
+        let v = resolve_copy(func, self.copies, v);
+        if let Some(&known) = self.known.get(&v) {
+            return known;
+        }
+        let ahead = match func.dfg.value_def(v) {
+            ValueDef::Result(inst, _) if !self.flow.is_outside(func, self.lp, v) => {
+                self.instruction(func, inst)
+            }
+            _ => v,
+        };
+        self.known.insert(v, ahead);
+        ahead
+    }
+
+    fn instruction(&mut self, func: &mut Function, inst: Inst) -> Value {
+        let args: Vec<Value> = func.dfg.inst_values(inst).collect();
+        let args = args.into_iter().map(|arg| (arg, self.value(func, arg)));
+        let args: HashMap<Value, Value> = args.collect();
+        let copy = copy_inst(func, inst, &args);
+        func.layout.insert_inst(copy, self.jump);
+        func.dfg.first_result(copy)
+    }
+
+    /// The accesses with their lengths ahead of the loop, each of them once.
+    fn accesses(&mut self, func: &mut Function, accesses: &[Access]) -> Vec<Access> {
+        let mut ahead: Vec<Access> = Vec::with_capacity(accesses.len());
+        for &(offset, length) in accesses {
+            let access = (offset, self.value(func, length));
+            if !ahead.contains(&access) {
+                ahead.push(access);
+            }
+        }
+        ahead
+    }
+
+    fn end(&mut self, func: &mut Function, end: End) -> End {
+        match end {
+            End::Invariant(v) => End::Invariant(self.value(func, v)),
+            End::Const(_) | End::Outer(_) => end,
+        }
+    }
 }
 
-/// How an innermost child loop's start or bound relates to the enclosing loop.
+impl Test<'_, '_> {
+    /// `v + offset`, and a flag for whether that fits a word.
+    fn plus(&mut self, v: Value, offset: i64) -> (Value, Value) {
+        let offset = self.cur.ins().iconst(types::I64, offset);
+        let (sum, wraps) = self.cur.ins().sadd_overflow(v, offset);
+        (sum, self.cur.ins().icmp_imm(IntCC::Equal, wraps, 0))
+    }
+
+    /// Every access of a counter that starts at `first` is past the start of its list.
+    fn starts_inside(&mut self, first: Value, accesses: &[Access]) {
+        let mut offsets: Vec<i64> = Vec::new();
+        for &(offset, _) in accesses {
+            if offsets.contains(&offset) {
+                continue;
+            }
+            offsets.push(offset);
+            let at_least_0 = IntCC::SignedGreaterThanOrEqual;
+            let inside = if offset == 0 {
+                self.cur.ins().icmp_imm(at_least_0, first, 0)
+            } else {
+                let (at, fits) = self.plus(first, offset);
+                let inside = self.cur.ins().icmp_imm(at_least_0, at, 0);
+                self.cur.ins().band(fits, inside)
+            };
+            self.and(inside);
+        }
+    }
+
+    /// Every access of a counter that ends at `last` is ahead of the end of its list.
+    fn ends_inside(&mut self, last: Value, accesses: &[Access]) {
+        for &(offset, length) in accesses {
+            let inside = if offset == 0 {
+                self.cur.ins().icmp(IntCC::UnsignedLessThan, last, length)
+            } else {
+                let (at, fits) = self.plus(last, offset);
+                let inside = self.cur.ins().icmp(IntCC::UnsignedLessThan, at, length);
+                self.cur.ins().band(fits, inside)
+            };
+            self.and(inside);
+        }
+    }
+
+    /// The value of an end of an inner loop while the outer counter is `outer`.
+    fn end(&mut self, end: End, outer: Value) -> Value {
+        match end {
+            End::Const(k) => self.cur.ins().iconst(types::I64, k),
+            End::Invariant(v) => v,
+            End::Outer(0) => outer,
+            End::Outer(offset) => {
+                let (sum, fits) = self.plus(outer, offset);
+                self.and(fits);
+                sum
+            }
+        }
+    }
+
+    /// The largest value an inner loop's counter has while the outer one is `outer`.
+    fn last(&mut self, inner: &InnerLoop, outer: Value) -> Value {
+        if let End::Const(bound) = inner.bound {
+            let last = if inner.inclusive { bound } else { bound - 1 };
+            return self.cur.ins().iconst(types::I64, last);
+        }
+        let bound = self.end(inner.bound, outer);
+        let (cc, limit) = if inner.inclusive {
+            (IntCC::SignedLessThan, i64::MAX)
+        } else {
+            (IntCC::SignedGreaterThan, i64::MIN)
+        };
+        let fits = self.cur.ins().icmp_imm(cc, bound, limit);
+        self.and(fits);
+        if inner.inclusive {
+            bound
+        } else {
+            self.cur.ins().iadd_imm(bound, -1)
+        }
+    }
+}
+
+/// Where the counter of an inner loop starts or stops.
 #[derive(Clone, Copy)]
-enum ChildBound {
+enum End {
     Const(i64),
+    /// A value that the outer loop does not change.
     Invariant(Value),
-    OuterPlus(i64),
+    /// The outer loop's counter plus an offset.
+    Outer(i64),
 }
 
-/// Eliminable bounds checks found inside one direct innermost child loop of an
-/// outer counted loop.
-struct ChildLoopPlan {
-    start: ChildBound,
-    bound: ChildBound,
+/// A loop inside the one to copy, with accesses that the same test can cover.
+struct InnerLoop {
+    start: End,
+    bound: End,
     inclusive: bool,
-    guards: Vec<(i64, Value)>,
+    accesses: Vec<Access>,
 }
 
-/// Single outside predecessor block of `lp` whose terminator is `jump` or `brif`.
-pub(super) fn single_entry_block(
-    func: &Function,
-    cfg: &ControlFlowGraph,
-    loops: &LoopAnalysis,
-    lp: Loop,
-) -> Option<Block> {
-    let header = loops.loop_header(lp);
-    let mut outside = cfg
-        .pred_iter(header)
-        .filter(|pred| !loops.is_in_loop(pred.block, lp));
-    let pred = outside.next()?;
-    if outside.next().is_some() {
-        return None;
+impl InnerLoop {
+    /// Whether it runs the same way for every value of the outer counter.
+    fn is_fixed(&self) -> bool {
+        !matches!(self.start, End::Outer(_)) && !matches!(self.bound, End::Outer(_))
     }
-    match func.dfg.insts[pred.inst].opcode() {
-        Opcode::Jump | Opcode::Brif => Some(pred.block),
-        _ => None,
+
+    fn find(
+        func: &Function,
+        flow: Flow<'_>,
+        outer: Loop,
+        counter: &Counter,
+        inner: Loop,
+        copies: &HashMap<Value, Value>,
+    ) -> Option<(Self, Counter)> {
+        let entry = Entry::find(func, flow, inner)?;
+        if !entry.is_jump()
+            || !flow.loops.is_in_loop(entry.block, outer)
+            || !flow.dominates(func, counter.body, entry.block)
+        {
+            return None;
+        }
+        let own = Counter::find(func, flow, inner, copies)?;
+        let end = |v: Value| {
+            let v = resolve_copy(func, copies, v);
+            if let Some(k) = const_i64(func, copies, v) {
+                Some(End::Const(k))
+            } else if let Some(offset) = match_affine_iv(func, copies, v, counter.value) {
+                Some(End::Outer(offset))
+            } else {
+                is_invariant(func, flow, outer, copies, v, 0).then_some(End::Invariant(v))
+            }
+        };
+        let (start, bound, inclusive) =
+            (end(entry.args[own.index])?, end(own.bound)?, own.inclusive);
+        let past_the_end = if inclusive { i64::MAX } else { i64::MIN };
+        if matches!(bound, End::Const(k) if k == past_the_end) {
+            return None;
+        }
+        Some((
+            InnerLoop {
+                start,
+                bound,
+                inclusive,
+                accesses: Vec::new(),
+            },
+            own,
+        ))
+    }
+
+    /// Whether the loop stays inside its lists, as far as the largest value of the
+    /// outer counter, `outer`, decides that.
+    fn last_pass(&self, mut test: Test<'_, '_>, outer: Value) -> Value {
+        if matches!(self.start, End::Outer(_)) {
+            test.end(self.start, outer);
+        }
+        let last = test.last(self, outer);
+        test.ends_inside(last, &self.accesses);
+        if !self.is_fixed() {
+            return test.holds();
+        }
+        // a loop that runs the same way each time can also be one that never runs
+        let (first, bound) = (test.end(self.start, outer), test.end(self.bound, outer));
+        test.starts_inside(first, &self.accesses);
+        let past = if self.inclusive {
+            IntCC::SignedGreaterThan
+        } else {
+            IntCC::SignedGreaterThanOrEqual
+        };
+        let is_empty = test.cur.ins().icmp(past, first, bound);
+        test.or(is_empty)
     }
 }
 
-/// Find the outermost enclosing loop's single-entry preheader that dominates
-/// `entry` and is dominated by every value in `operands` (so pure guard
-/// computations over `operands` can be hoisted there once).
-fn find_hoist_block(
+/// Find the bounds checks that every pass of a loop makes at its counter plus an
+/// offset, against a length that `outer` does not change. Answers the blocks that end
+/// in one, with whether the check passes when its condition is true, and what they
+/// access. `None` if there are none, or too many to test for.
+fn bounds_checks(
     func: &Function,
-    cfg: &ControlFlowGraph,
-    domtree: &DominatorTree,
-    loops: &LoopAnalysis,
+    flow: Flow<'_>,
+    outer: Loop,
+    (lp, counter): (Loop, &Counter),
+    blocks: &[Block],
+    copies: &HashMap<Value, Value>,
+) -> Option<(HashMap<Block, bool>, Vec<Access>)> {
+    let mut checks: HashMap<Block, bool> = HashMap::new();
+    let mut accesses: Vec<Access> = Vec::new();
+    for &block in blocks {
+        if !flow.loops.is_in_loop(block, lp) || !flow.dominates(func, counter.body, block) {
+            continue;
+        }
+        let Some(InstructionData::Brif {
+            arg: cond,
+            blocks: arms,
+            ..
+        }) = func
+            .layout
+            .last_inst(block)
+            .map(|last| func.dfg.insts[last])
+        else {
+            continue;
+        };
+        let Some((cc, lhs, rhs)) = decode_bool_cmp(func, copies, cond, true) else {
+            continue;
+        };
+        let (passes_if_true, index, length) = match cc {
+            IntCC::UnsignedLessThan => (true, lhs, rhs),
+            IntCC::UnsignedGreaterThanOrEqual => (false, lhs, rhs),
+            IntCC::UnsignedGreaterThan => (true, rhs, lhs),
+            IntCC::UnsignedLessThanOrEqual => (false, rhs, lhs),
+            _ => continue,
+        };
+        let inside = arms[usize::from(!passes_if_true)].block(&func.dfg.value_lists);
+        if inside == block || !flow.loops.is_in_loop(inside, lp) {
+            continue;
+        }
+        let Some(offset) = match_affine_iv(func, copies, index, counter.value) else {
+            continue;
+        };
+        if func.dfg.value_type(length) != types::I64
+            || !is_invariant(func, flow, outer, copies, length, 0)
+        {
+            continue;
+        }
+        if !accesses.contains(&(offset, length)) {
+            if accesses.len() >= MAX_GUARDS {
+                return None;
+            }
+            accesses.push((offset, length));
+        }
+        checks.insert(block, passes_if_true);
+    }
+    (!checks.is_empty()).then_some((checks, accesses))
+}
+
+/// A loop whose copy can go without bounds checks.
+struct Plan {
+    entry: Entry,
+    counter: Counter,
+    copies: HashMap<Value, Value>,
+    accesses: Vec<Access>,
+    inner: Vec<InnerLoop>,
+    /// The checks, all of which pass in the copy.
+    dropped: Dropped,
+    /// The blocks that the copy can still get to.
+    blocks: Vec<Block>,
+    escapes: Escapes,
+}
+
+impl Plan {
+    /// `inner` are the loops right inside `lp`.
+    fn find(
+        func: &Function,
+        flow: Flow<'_>,
+        lp: Loop,
+        blocks: &[Block],
+        inner: &[Loop],
+        copies_in_function: &HashMap<Value, Value>,
+    ) -> Option<Self> {
+        let entry = Entry::find(func, flow, lp)?;
+        let copies = flow.copies(func, blocks, copies_in_function);
+        let counter = Counter::find(func, flow, lp, &copies)?;
+        if !is_invariant(func, flow, lp, &copies, counter.bound, 0) {
+            return None;
+        }
+        // an outer loop without a check of its own is left alone: the test for the
+        // inner loop can move out of it, which needs no copy of both
+        let (mut checks, accesses) =
+            bounds_checks(func, flow, lp, (lp, &counter), blocks, &copies)?;
+        let own_checks = checks.len();
+        let mut inner_loops: Vec<InnerLoop> = Vec::new();
+        for &inner in inner {
+            let Some((mut found, own)) = InnerLoop::find(func, flow, lp, &counter, inner, &copies)
+            else {
+                continue;
+            };
+            let left: Vec<Block> = blocks
+                .iter()
+                .copied()
+                .filter(|block| !checks.contains_key(block))
+                .collect();
+            if let Some((more, accesses)) =
+                bounds_checks(func, flow, lp, (inner, &own), &left, &copies)
+            {
+                checks.extend(more);
+                found.accesses = accesses;
+                inner_loops.push(found);
+            }
+        }
+        // a copy of both loops is twice the code, and more values to keep in
+        // registers. one check in the outer loop is not worth that if the test for
+        // each inner loop could move out of the outer one by itself
+        if !inner.is_empty() && own_checks < 2 && inner_loops.iter().all(InnerLoop::is_fixed) {
+            return None;
+        }
+
+        let dropped = Dropped {
+            branches: checks,
+            ..Dropped::default()
+        };
+        let copied = reachable(func, counter.header, blocks, &dropped);
+        if !is_worth_a_copy(
+            func,
+            blocks,
+            &copied,
+            dropped.branches.len(),
+            !inner.is_empty(),
+        ) {
+            return None;
+        }
+        let escapes = Escapes::find(func, flow, blocks, &copied)?;
+        Some(Plan {
+            entry,
+            counter,
+            copies,
+            accesses,
+            inner: inner_loops,
+            dropped,
+            blocks: copied,
+            escapes,
+        })
+    }
+
+    /// Copy the loop, and choose between the two with a test ahead of it.
+    fn carry_out(self, func: &mut Function, flow: Flow<'_>, lp: Loop) {
+        self.escapes.pass_on(func, flow.cfg);
+        let header = self.counter.header;
+        let (ahead, jump) = self.entry.split(func, header);
+        let needs = self.needs(func, flow, lp, jump);
+        let copy = copy_blocks(func, &self.blocks, header, ahead, &self.dropped);
+
+        // each part of the test goes ahead of as many of the loops around this one as
+        // it can, and the parts are joined at the first place where both are known
+        let place = |func: &Function, reads: &[Value]| {
+            let block = outermost_place(func, flow, lp, self.entry.block, ahead, reads);
+            let last = func.layout.last_inst(block).unwrap_or(jump);
+            let at = if block == self.entry.block {
+                jump
+            } else {
+                last
+            };
+            (block, at)
+        };
+        let (first_reads, last_reads) = needs.reads();
+        let (last_block, last_at) = place(func, &last_reads);
+        let (first_block, first_at) = place(func, &first_reads);
+        let line = func.srclocs[jump].expand(func.params.base_srcloc());
+
+        let mut cur = FuncCursor::new(func).at_inst(last_at);
+        cur.set_srcloc(line);
+        let last_holds = needs.last_pass(Test::new(&mut cur));
+        cur.goto_inst(first_at);
+        let start = match needs.known_start {
+            Some(k) if first_block != self.entry.block => cur.ins().iconst(types::I64, k),
+            _ => needs.start,
+        };
+        let first_holds = needs.first_pass(Test::new(&mut cur), start);
+        cur.goto_inst(if flow.dominates(cur.func, last_block, first_block) {
+            first_at
+        } else {
+            last_at
+        });
+        let holds = cur.ins().band(first_holds, last_holds);
+
+        let args = self.entry.block_args();
+        cur.goto_inst(jump);
+        cur.ins().brif(holds, copy, &args, header, &args);
+        func.layout.remove_inst(jump);
+        stack_slot_elim::merge_single_pred_jumps(func);
+    }
+
+    /// What the test is about, in values that are there ahead of `jump`, the one into
+    /// the loop.
+    fn needs(&self, func: &mut Function, flow: Flow<'_>, lp: Loop, jump: Inst) -> Needs {
+        let copies = &self.copies;
+        let start = self.entry.args[self.counter.index];
+        let known_start = const_i64(func, copies, start);
+        let known = HashMap::new();
+        let mut ahead = Ahead {
+            flow,
+            lp,
+            copies,
+            jump,
+            known,
+        };
+        let bound = ahead.value(func, self.counter.bound);
+        let accesses = ahead.accesses(func, &self.accesses);
+        let inner = self.inner.iter().map(|inner| InnerLoop {
+            start: ahead.end(func, inner.start),
+            bound: ahead.end(func, inner.bound),
+            inclusive: inner.inclusive,
+            accesses: ahead.accesses(func, &inner.accesses),
+        });
+        Needs {
+            start,
+            known_start,
+            bound,
+            inclusive: self.counter.inclusive,
+            inner: inner.collect(),
+            accesses,
+        }
+    }
+}
+
+/// What has to be tested ahead of a loop: that its first and its last pass are inside
+/// every list. Those are two tests, as the start of a loop often changes with the loop
+/// around it, and the lists and the bound do not.
+struct Needs {
+    start: Value,
+    known_start: Option<i64>,
+    bound: Value,
+    inclusive: bool,
+    accesses: Vec<Access>,
+    inner: Vec<InnerLoop>,
+}
+
+impl Needs {
+    /// The values that the test of the first pass reads, and those of the last.
+    fn reads(&self) -> (Vec<Value>, Vec<Value>) {
+        let mut first = vec![self.bound];
+        let mut last = vec![self.bound];
+        first.extend(self.known_start.is_none().then_some(self.start));
+        last.extend(self.accesses.iter().map(|&(_, length)| length));
+        for inner in &self.inner {
+            last.extend(inner.accesses.iter().map(|&(_, length)| length));
+            if let End::Invariant(v) = inner.bound {
+                last.push(v);
+            }
+            if let End::Invariant(v) = inner.start {
+                let part = if inner.is_fixed() {
+                    &mut last
+                } else {
+                    &mut first
+                };
+                part.push(v);
+            }
+        }
+        (first, last)
+    }
+
+    fn last_pass(&self, mut test: Test<'_, '_>) -> Value {
+        let last = if self.inclusive {
+            let below = IntCC::SignedLessThan;
+            let fits = test.cur.ins().icmp_imm(below, self.bound, i64::MAX);
+            test.and(fits);
+            self.bound
+        } else {
+            test.cur.ins().iadd_imm(self.bound, -1)
+        };
+        test.ends_inside(last, &self.accesses);
+        for inner in &self.inner {
+            let holds = inner.last_pass(Test::new(test.cur), last);
+            test.and(holds);
+        }
+        test.holds()
+    }
+
+    /// `start` is what the counter starts with.
+    fn first_pass(&self, mut test: Test<'_, '_>, start: Value) -> Value {
+        let below = if self.inclusive {
+            IntCC::SignedLessThanOrEqual
+        } else {
+            IntCC::SignedLessThan
+        };
+        let enters = test.cur.ins().icmp(below, start, self.bound);
+        test.and(enters);
+        test.starts_inside(start, &self.accesses);
+        for inner in self.inner.iter().filter(|inner| !inner.is_fixed()) {
+            let first = test.end(inner.start, start);
+            if matches!(inner.bound, End::Outer(_)) {
+                test.end(inner.bound, start);
+            }
+            test.starts_inside(first, &inner.accesses);
+        }
+        test.holds()
+    }
+}
+
+/// The blocks of a loop that its copy can get to, from the header on.
+fn reachable(func: &Function, header: Block, blocks: &[Block], dropped: &Dropped) -> Vec<Block> {
+    let mut left: HashSet<Block> = blocks.iter().copied().filter(|&b| b != header).collect();
+    let mut found = vec![header];
+    let mut next = 0;
+    while next < found.len() {
+        for block in dropped.successors(func, found[next]) {
+            if left.remove(&block) {
+                found.push(block);
+            }
+        }
+        next += 1;
+    }
+    found
+}
+
+/// Whether the checks that a copy drops make up for the code it adds.
+fn is_worth_a_copy(
+    func: &Function,
+    blocks: &[Block],
+    copied: &[Block],
+    checks: usize,
+    has_inner: bool,
+) -> bool {
+    if !has_inner {
+        return checks * MAX_BLOCKS_PER_CHECK >= blocks.len();
+    }
+    // each check takes its compare, its branch and a block with it
+    let insts: usize = copied
+        .iter()
+        .map(|&block| func.layout.block_insts(block).count())
+        .sum();
+    let blocks = copied.len().saturating_sub(checks);
+    blocks <= MAX_LOOP_BLOCKS
+        && insts.saturating_sub(checks * 2) <= MAX_LOOP_INSTS
+        && checks * MAX_BLOCKS_PER_CHECK >= blocks
+}
+
+/// The block farthest out that comes ahead of `lp` and has all of `reads`: the entry
+/// of `lp`, or the one of a loop around it.
+fn outermost_place(
+    func: &Function,
+    flow: Flow<'_>,
     lp: Loop,
     entry: Block,
-    guard_entry: Block,
-    operands: &[Value],
+    ahead: Block,
+    reads: &[Value],
 ) -> Block {
     let mut best = entry;
-    let mut cur = loops.loop_parent(lp);
-    while let Some(outer_lp) = cur {
-        let Some(outer_entry) = single_entry_block(func, cfg, loops, outer_lp) else {
+    let mut around = flow.loops.loop_parent(lp);
+    while let Some(outer) = around {
+        let Some(place) = single_entry_block(func, flow.cfg, flow.loops, outer) else {
             break;
         };
-        if func.layout.last_inst(outer_entry).is_none()
-            || !domtree.dominates(outer_entry, entry, &func.layout)
-        {
-            break;
-        }
-        let all_avail = operands.iter().all(|&v| {
-            value_def_block(func, v).is_some_and(|def_b| {
-                (guard_entry == entry || def_b != guard_entry)
-                    && domtree.dominates(def_b, outer_entry, &func.layout)
+        let has = |&v: &Value| {
+            value_def_block(func, v).is_some_and(|block| {
+                (ahead == entry || block != ahead) && flow.dominates(func, block, place)
             })
-        });
-        if !all_avail {
+        };
+        if !flow.dominates(func, place, entry) || !reads.iter().all(has) {
             break;
         }
-        best = outer_entry;
-        cur = loops.loop_parent(outer_lp);
+        best = place;
+        around = flow.loops.loop_parent(outer);
     }
     best
-}
-
-/// Emit `start >= 0` (deduplicated per offset) and any `start + offset`
-/// overflow checks for `guards`, ANDed into `acc`.
-fn emit_lo_guards(
-    cur: &mut FuncCursor<'_>,
-    start: Value,
-    guards: &[(i64, Value)],
-    mut acc: Option<Value>,
-) -> Option<Value> {
-    let mut seen_offsets: HashSet<i64> = HashSet::new();
-    for &(offset, _) in guards {
-        if !seen_offsets.insert(offset) {
-            continue;
-        }
-        let check = if offset == 0 {
-            cur.ins()
-                .icmp_imm(IntCC::SignedGreaterThanOrEqual, start, 0)
-        } else {
-            let off_v = cur.ins().iconst(types::I64, offset);
-            let (lo, ov_lo) = cur.ins().sadd_overflow(start, off_v);
-            let no_ov = cur.ins().icmp_imm(IntCC::Equal, ov_lo, 0);
-            let nonneg = cur.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, lo, 0);
-            cur.ins().band(no_ov, nonneg)
-        };
-        acc = Some(match acc {
-            Some(prev) => cur.ins().band(prev, check),
-            None => check,
-        });
-    }
-    acc
-}
-
-/// Emit `(max_iv + offset) <u lim_val` (and overflow checks when `offset != 0`)
-/// for `guards`, ANDed into `acc`.
-fn emit_hi_guards(
-    cur: &mut FuncCursor<'_>,
-    max_iv: Value,
-    guards: &[(i64, Value)],
-    mut acc: Option<Value>,
-) -> Option<Value> {
-    let mut seen: HashSet<(i64, Value)> = HashSet::new();
-    for &(offset, lim_val) in guards {
-        if !seen.insert((offset, lim_val)) {
-            continue;
-        }
-        let check = if offset == 0 {
-            cur.ins().icmp(IntCC::UnsignedLessThan, max_iv, lim_val)
-        } else {
-            let off_v = cur.ins().iconst(types::I64, offset);
-            let (hi, ov_hi) = cur.ins().sadd_overflow(max_iv, off_v);
-            let no_ov = cur.ins().icmp_imm(IntCC::Equal, ov_hi, 0);
-            let hi_lt = cur.ins().icmp(IntCC::UnsignedLessThan, hi, lim_val);
-            cur.ins().band(no_ov, hi_lt)
-        };
-        acc = Some(match acc {
-            Some(prev) => cur.ins().band(prev, check),
-            None => check,
-        });
-    }
-    acc
-}
-
-/// Analyze one direct innermost child loop `child` of outer loop `lp`,
-/// recording any checks on `child`'s induction variable that can be folded into
-/// `lp`'s preheader guard.
-#[allow(clippy::too_many_arguments)]
-fn analyze_child_loop(
-    func: &Function,
-    cfg: &ControlFlowGraph,
-    domtree: &DominatorTree,
-    loops: &LoopAnalysis,
-    lp: Loop,
-    outer_body_blk: Block,
-    outer_iv: Value,
-    child: Loop,
-    outer_blocks: &[Block],
-    copies: &HashMap<Value, Value>,
-    checks: &mut HashMap<Block, ElimCheck>,
-) -> Option<ChildLoopPlan> {
-    let c_entry = single_entry(func, cfg, loops, child)?;
-    if !loops.is_in_loop(c_entry, lp) || !domtree.dominates(outer_body_blk, c_entry, &func.layout) {
-        return None;
-    }
-    let c_header = loops.loop_header(child);
-    let c_entry_term = func.layout.last_inst(c_entry)?;
-    let InstructionData::Jump {
-        opcode: Opcode::Jump,
-        destination: c_entry_dest,
-    } = func.dfg.insts[c_entry_term]
-    else {
-        return None;
-    };
-    if c_entry_dest.block(&func.dfg.value_lists) != c_header {
-        return None;
-    }
-    let c_entry_args: Vec<Value> = c_entry_dest
-        .args(&func.dfg.value_lists)
-        .map(|a| a.as_value().map(|v| func.dfg.resolve_aliases(v)))
-        .collect::<Option<Vec<_>>>()?;
-    let c_header_params = func.dfg.block_params(c_header);
-    if c_entry_args.len() != c_header_params.len() {
-        return None;
-    }
-
-    let (c_cond_blk, c_cond, c_ht, c_hf, c_body_on_true) =
-        find_loop_exit_brif(func, loops, domtree, child, c_header)?;
-    let c_body_blk = if c_body_on_true { c_ht } else { c_hf };
-    if c_body_blk == c_header || !domtree.dominates(c_cond_blk, c_body_blk, &func.layout) {
-        return None;
-    }
-    let (cc, lhs, rhs) = decode_bool_cmp(func, copies, c_cond, c_body_on_true)?;
-    let (c_iv, c_bound_cand, c_inclusive) = match cc {
-        IntCC::SignedLessThan => (lhs, rhs, false),
-        IntCC::SignedLessThanOrEqual => (lhs, rhs, true),
-        IntCC::SignedGreaterThan => (rhs, lhs, false),
-        IntCC::SignedGreaterThanOrEqual => (rhs, lhs, true),
-        _ => return None,
-    };
-    let ValueDef::Param(c_iv_blk, c_iv_idx) = func.dfg.value_def(c_iv) else {
-        return None;
-    };
-    if c_iv_blk != c_header || func.dfg.value_type(c_iv) != types::I64 {
-        return None;
-    }
-
-    let c_start_raw = resolve_copy(func, copies, c_entry_args[c_iv_idx]);
-    if func.dfg.value_type(c_start_raw) != types::I64 {
-        return None;
-    }
-    let start_spec = if let Some(k) = const_i64(func, copies, c_start_raw) {
-        ChildBound::Const(k)
-    } else if let Some(k) = match_affine_iv(func, copies, c_start_raw, outer_iv) {
-        ChildBound::OuterPlus(k)
-    } else if is_pure_loop_invariant(func, loops, lp, copies, c_start_raw, 0) {
-        ChildBound::Invariant(c_start_raw)
-    } else {
-        return None;
-    };
-
-    let c_bound_raw = resolve_copy(func, copies, c_bound_cand);
-    if func.dfg.value_type(c_bound_raw) != types::I64 {
-        return None;
-    }
-    let bound_spec = if let Some(k) = const_i64(func, copies, c_bound_raw) {
-        if (c_inclusive && k == i64::MAX) || (!c_inclusive && k == i64::MIN) {
-            return None;
-        }
-        ChildBound::Const(k)
-    } else if let Some(k) = match_affine_iv(func, copies, c_bound_raw, outer_iv) {
-        ChildBound::OuterPlus(k)
-    } else if is_pure_loop_invariant(func, loops, lp, copies, c_bound_raw, 0) {
-        ChildBound::Invariant(c_bound_raw)
-    } else {
-        return None;
-    };
-
-    // Every back-edge of `child` must be dominated by `c_body_blk` and step `c_iv` by +1.
-    let mut saw_back_edge = false;
-    for pred in cfg.pred_iter(c_header) {
-        if !loops.is_in_loop(pred.block, child) {
-            continue;
-        }
-        if !domtree.dominates(c_body_blk, pred.block, &func.layout) {
-            return None;
-        }
-        saw_back_edge = true;
-        let dests = func.dfg.insts[pred.inst]
-            .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables);
-        for dest in dests {
-            if dest.block(&func.dfg.value_lists) != c_header {
-                continue;
-            }
-            let arg = dest.args(&func.dfg.value_lists).nth(c_iv_idx)?.as_value()?;
-            if match_affine_iv(func, copies, arg, c_iv) != Some(1) {
-                return None;
-            }
-        }
-    }
-    if !saw_back_edge {
-        return None;
-    }
-
-    let mut guards: Vec<(i64, Value)> = Vec::new();
-    let mut guard_seen: HashSet<(i64, Value)> = HashSet::new();
-    let mut local_checks: Vec<(Block, ElimCheck)> = Vec::new();
-    for &b in outer_blocks {
-        if !loops.is_in_loop(b, child)
-            || checks.contains_key(&b)
-            || !domtree.dominates(c_body_blk, b, &func.layout)
-        {
-            continue;
-        }
-        let Some(term) = func.layout.last_inst(b) else {
-            continue;
-        };
-        let InstructionData::Brif {
-            opcode: Opcode::Brif,
-            arg: cond,
-            blocks: [dt, df],
-        } = func.dfg.insts[term]
-        else {
-            continue;
-        };
-        let Some((bcc, blhs, brhs)) = decode_bool_cmp(func, copies, cond, true) else {
-            continue;
-        };
-        let (in_bounds_on_true, idx_val, limit_val) = match bcc {
-            IntCC::UnsignedLessThan => (true, blhs, brhs),
-            IntCC::UnsignedGreaterThanOrEqual => (false, blhs, brhs),
-            IntCC::UnsignedGreaterThan => (true, brhs, blhs),
-            IntCC::UnsignedLessThanOrEqual => (false, brhs, blhs),
-            _ => continue,
-        };
-        let ib_dest = if in_bounds_on_true { dt } else { df };
-        let ib_blk = ib_dest.block(&func.dfg.value_lists);
-        if ib_blk == b || !loops.is_in_loop(ib_blk, child) {
-            continue;
-        }
-        let Some(offset) = match_affine_iv(func, copies, idx_val, c_iv) else {
-            continue;
-        };
-        let limit = resolve_copy(func, copies, limit_val);
-        if func.dfg.value_type(limit) != types::I64
-            || !is_pure_loop_invariant(func, loops, lp, copies, limit, 0)
-        {
-            continue;
-        }
-        if guard_seen.insert((offset, limit)) {
-            if guards.len() >= MAX_GUARDS {
-                return None;
-            }
-            guards.push((offset, limit));
-        }
-        local_checks.push((b, ElimCheck { in_bounds_on_true }));
-    }
-    if guards.is_empty() {
-        return None;
-    }
-    for (b, chk) in local_checks {
-        checks.insert(b, chk);
-    }
-    Some(ChildLoopPlan {
-        start: start_spec,
-        bound: bound_spec,
-        inclusive: c_inclusive,
-        guards,
-    })
-}
-
-pub(super) fn can_clone_inst(func: &Function, inst: Inst, is_terminator: bool) -> bool {
-    if is_terminator {
-        return matches!(
-            func.dfg.insts[inst],
-            InstructionData::Jump {
-                opcode: Opcode::Jump,
-                ..
-            } | InstructionData::Brif {
-                opcode: Opcode::Brif,
-                ..
-            } | InstructionData::MultiAry {
-                opcode: Opcode::Return,
-                ..
-            } | InstructionData::Trap { .. }
-        );
-    }
-    match func.dfg.insts[inst] {
-        InstructionData::Call { opcode, .. } => opcode == Opcode::Call,
-        InstructionData::CallIndirect { .. }
-        | InstructionData::BranchTable { .. }
-        | InstructionData::TryCall { .. }
-        | InstructionData::TryCallIndirect { .. }
-        | InstructionData::ExceptionHandlerAddress { .. }
-        | InstructionData::MultiAry { .. } => false,
-        _ => true,
-    }
-}
-
-/// Walk from a loop header through unconditional jumps or small in-loop guard
-/// diamonds (such as an inlined `len()` fast-path check) to locate the loop's
-/// exit `Brif` block `(cond_blk, cond_val, true_blk, false_blk, body_on_true)`.
-pub(super) fn find_loop_exit_brif(
-    func: &Function,
-    loops: &LoopAnalysis,
-    domtree: &DominatorTree,
-    lp: Loop,
-    header: Block,
-) -> Option<(Block, Value, Block, Block, bool)> {
-    let mut cur = header;
-    for _ in 0..6 {
-        let term = func.layout.last_inst(cur)?;
-        match func.dfg.insts[term] {
-            InstructionData::Jump { destination, .. } => {
-                let target = destination.block(&func.dfg.value_lists);
-                if target == header || !loops.is_in_loop(target, lp) {
-                    return None;
-                }
-                cur = target;
-            }
-            InstructionData::Brif {
-                opcode: Opcode::Brif,
-                arg: cond,
-                blocks: [h_true, h_false],
-            } => {
-                let ht_blk = h_true.block(&func.dfg.value_lists);
-                let hf_blk = h_false.block(&func.dfg.value_lists);
-                if ht_blk == hf_blk {
-                    return None;
-                }
-                let ht_in = loops.is_in_loop(ht_blk, lp);
-                let hf_in = loops.is_in_loop(hf_blk, lp);
-                if ht_in != hf_in {
-                    return Some((cur, cond, ht_blk, hf_blk, ht_in));
-                }
-                if !ht_in {
-                    return None;
-                }
-                let join = find_diamond_join(func, loops, domtree, lp, header, ht_blk, hf_blk)?;
-                cur = join;
-            }
-            _ => return None,
-        }
-    }
-    None
-}
-
-fn find_diamond_join(
-    func: &Function,
-    loops: &LoopAnalysis,
-    domtree: &DominatorTree,
-    lp: Loop,
-    header: Block,
-    a: Block,
-    b: Block,
-) -> Option<Block> {
-    let mut reach_a = Vec::new();
-    let mut stack = vec![(a, 0u8)];
-    while let Some((blk, depth)) = stack.pop() {
-        if blk == header {
-            return None;
-        }
-        if !loops.is_in_loop(blk, lp) || reach_a.contains(&blk) {
-            continue;
-        }
-        reach_a.push(blk);
-        if depth >= 3 {
-            continue;
-        }
-        if let Some(term) = func.layout.last_inst(blk) {
-            for dest in func.dfg.insts[term]
-                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
-            {
-                stack.push((dest.block(&func.dfg.value_lists), depth + 1));
-            }
-        }
-    }
-    let mut stack_b = vec![(b, 0u8)];
-    let mut visited_b = Vec::new();
-    while let Some((blk, depth)) = stack_b.pop() {
-        if blk == header {
-            return None;
-        }
-        if !loops.is_in_loop(blk, lp) || visited_b.contains(&blk) {
-            continue;
-        }
-        visited_b.push(blk);
-        if reach_a.contains(&blk) && domtree.dominates(header, blk, &func.layout) {
-            return Some(blk);
-        }
-        if depth >= 3 {
-            continue;
-        }
-        if let Some(term) = func.layout.last_inst(blk) {
-            for dest in func.dfg.insts[term]
-                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
-            {
-                stack_b.push((dest.block(&func.dfg.value_lists), depth + 1));
-            }
-        }
-    }
-    None
-}
-
-/// Try to version one counted loop `lp` (either innermost or an outer loop
-/// whose direct children are all innermost), returning `true` if `func` was
-/// modified.
-#[allow(clippy::too_many_arguments)]
-fn try_version_loop(
-    func: &mut Function,
-    cfg: &ControlFlowGraph,
-    domtree: &DominatorTree,
-    loops: &LoopAnalysis,
-    lp: Loop,
-    blocks: &[Block],
-    direct_children: &[Loop],
-    calls: &HoistCallSets<'_>,
-    safe_releases: &HashSet<Inst>,
-    trivial_copies: &HashMap<Value, Value>,
-) -> bool {
-    if blocks
-        .iter()
-        .any(|&b| calls_out(func, b, calls, safe_releases))
-    {
-        return false;
-    }
-    let Some(entry) = single_entry_block(func, cfg, loops, lp) else {
-        return false;
-    };
-    let header = loops.loop_header(lp);
-    let Some(entry_term) = func.layout.last_inst(entry) else {
-        return false;
-    };
-    let (entry_brif_arm, entry_args) = match func.dfg.insts[entry_term] {
-        InstructionData::Jump {
-            opcode: Opcode::Jump,
-            destination,
-        } if destination.block(&func.dfg.value_lists) == header => {
-            let Some(args): Option<Vec<Value>> = destination
-                .args(&func.dfg.value_lists)
-                .map(|a| a.as_value().map(|v| func.dfg.resolve_aliases(v)))
-                .collect()
-            else {
-                return false;
-            };
-            (None, args)
-        }
-        InstructionData::Brif {
-            opcode: Opcode::Brif,
-            blocks: [b0, b1],
-            ..
-        } => {
-            let m0 = b0.block(&func.dfg.value_lists) == header;
-            let m1 = b1.block(&func.dfg.value_lists) == header;
-            if m0 == m1 {
-                return false;
-            }
-            let (arm_idx, dest) = if m0 { (0usize, b0) } else { (1usize, b1) };
-            let Some(args): Option<Vec<Value>> = dest
-                .args(&func.dfg.value_lists)
-                .map(|a| a.as_value().map(|v| func.dfg.resolve_aliases(v)))
-                .collect()
-            else {
-                return false;
-            };
-            (Some(arm_idx), args)
-        }
-        _ => return false,
-    };
-    let header_params: Vec<Value> = func.dfg.block_params(header).to_vec();
-    if entry_args.len() != header_params.len() {
-        return false;
-    }
-
-    let Some((cond_blk, header_cond, ht_blk, hf_blk, body_on_true)) =
-        find_loop_exit_brif(func, loops, domtree, lp, header)
-    else {
-        return false;
-    };
-    let body_blk = if body_on_true { ht_blk } else { hf_blk };
-    if body_blk == header || !domtree.dominates(cond_blk, body_blk, &func.layout) {
-        return false;
-    }
-
-    let mut copies = loop_copies(func, cfg, domtree, blocks);
-    for (&k, &v) in trivial_copies {
-        copies.entry(k).or_insert(v);
-    }
-    let copies: HashMap<Value, Value> = copies
-        .keys()
-        .map(|&k| (k, resolve_copy(func, &copies, k)))
-        .collect();
-
-    // Decode header condition for entering `body_blk`: `iv < bound` or `iv <= bound`.
-    let Some((cc, lhs, rhs)) = decode_bool_cmp(func, &copies, header_cond, body_on_true) else {
-        return false;
-    };
-    let (iv_cand, bound_cand, inclusive) = match cc {
-        IntCC::SignedLessThan => (lhs, rhs, false),
-        IntCC::SignedLessThanOrEqual => (lhs, rhs, true),
-        IntCC::SignedGreaterThan => (rhs, lhs, false),
-        IntCC::SignedGreaterThanOrEqual => (rhs, lhs, true),
-        _ => return false,
-    };
-    let ValueDef::Param(iv_blk, iv_idx) = func.dfg.value_def(iv_cand) else {
-        return false;
-    };
-    if iv_blk != header || func.dfg.value_type(iv_cand) != types::I64 {
-        return false;
-    }
-    let iv = iv_cand;
-    let bound = resolve_copy(func, &copies, bound_cand);
-    if func.dfg.value_type(bound) != types::I64
-        || !is_pure_loop_invariant(func, loops, lp, &copies, bound, 0)
-    {
-        return false;
-    }
-    let start = entry_args[iv_idx];
-    if func.dfg.value_type(start) != types::I64 {
-        return false;
-    }
-    if value_def_block(func, start).is_none_or(|b| loops.is_in_loop(b, lp)) {
-        return false;
-    }
-
-    // Verify every back-edge to `header` inside `lp` is dominated by `body_blk`
-    // (so `iv` cannot step past `bound` or wrap via a pre-exit back-edge) and
-    // steps `iv` by exactly +1.
-    let mut saw_back_edge = false;
-    for pred in cfg.pred_iter(header) {
-        if !loops.is_in_loop(pred.block, lp) {
-            continue;
-        }
-        if !domtree.dominates(body_blk, pred.block, &func.layout) {
-            return false;
-        }
-        saw_back_edge = true;
-        let dests = func.dfg.insts[pred.inst]
-            .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables);
-        for dest in dests {
-            if dest.block(&func.dfg.value_lists) != header {
-                continue;
-            }
-            let Some(arg) = dest
-                .args(&func.dfg.value_lists)
-                .nth(iv_idx)
-                .and_then(|a| a.as_value())
-            else {
-                return false;
-            };
-            if match_affine_iv(func, &copies, arg, iv) != Some(1) {
-                return false;
-            }
-        }
-    }
-    if !saw_back_edge {
-        return false;
-    }
-
-    // Scan loop body blocks (strictly dominated by `body_blk`, so `iv` has
-    // already passed the exit condition `iv < bound` / `iv <= bound`) for
-    // affine unsigned bounds checks.
-    let mut checks: HashMap<Block, ElimCheck> = HashMap::new();
-    let mut guard_keys: Vec<(i64, Value)> = Vec::new();
-    let mut guard_seen: HashSet<(i64, Value)> = HashSet::new();
-    for &b in blocks {
-        if !domtree.dominates(body_blk, b, &func.layout) {
-            continue;
-        }
-        let Some(term) = func.layout.last_inst(b) else {
-            continue;
-        };
-        let InstructionData::Brif {
-            opcode: Opcode::Brif,
-            arg: cond,
-            blocks: [dt, df],
-        } = func.dfg.insts[term]
-        else {
-            continue;
-        };
-        let Some((bcc, blhs, brhs)) = decode_bool_cmp(func, &copies, cond, true) else {
-            continue;
-        };
-        let (in_bounds_on_true, idx_val, limit_val) = match bcc {
-            IntCC::UnsignedLessThan => (true, blhs, brhs),
-            IntCC::UnsignedGreaterThanOrEqual => (false, blhs, brhs),
-            IntCC::UnsignedGreaterThan => (true, brhs, blhs),
-            IntCC::UnsignedLessThanOrEqual => (false, brhs, blhs),
-            _ => continue,
-        };
-        let ib_dest = if in_bounds_on_true { dt } else { df };
-        let ib_blk = ib_dest.block(&func.dfg.value_lists);
-        if ib_blk == b || !loops.is_in_loop(ib_blk, lp) {
-            continue;
-        }
-        let Some(offset) = match_affine_iv(func, &copies, idx_val, iv) else {
-            continue;
-        };
-        let limit = resolve_copy(func, &copies, limit_val);
-        if func.dfg.value_type(limit) != types::I64
-            || !is_pure_loop_invariant(func, loops, lp, &copies, limit, 0)
-        {
-            continue;
-        }
-        if guard_seen.insert((offset, limit)) {
-            if guard_keys.len() >= MAX_GUARDS {
-                return false;
-            }
-            guard_keys.push((offset, limit));
-        }
-        checks.insert(
-            b,
-            ElimCheck {
-                in_bounds_on_true,
-            },
-        );
-    }
-    let outer_checks = checks.len();
-    let mut child_plans: Vec<ChildLoopPlan> = Vec::new();
-    if !direct_children.is_empty() {
-        // Only version an outer loop when it eliminates checks of its own;
-        // otherwise hoisting the child loop's guard handles it without cloning
-        // the outer loop.
-        if outer_checks == 0 {
-            return false;
-        }
-        for &child in direct_children {
-            if let Some(plan) = analyze_child_loop(
-                func,
-                cfg,
-                domtree,
-                loops,
-                lp,
-                body_blk,
-                iv,
-                child,
-                blocks,
-                &copies,
-                &mut checks,
-            ) {
-                child_plans.push(plan);
-            }
-        }
-        // Cloning an entire outer+inner loop nest doubles register pressure and
-        // code size. If the outer loop only removes a single check and every
-        // child loop already has outer-invariant bounds (so inner-only BCE
-        // hoists its full guard out of the outer loop on its own), leave the
-        // outer loop alone and let the inner loop version cleanly by itself.
-        let child_uses_outer_iv = child_plans.iter().any(|p| {
-            matches!(p.start, ChildBound::OuterPlus(_))
-                || matches!(p.bound, ChildBound::OuterPlus(_))
-        });
-        if outer_checks < 2 && !child_uses_outer_iv {
-            return false;
-        }
-    }
-    if direct_children.is_empty() && checks.len() * MAX_BLOCKS_PER_CHECK < blocks.len() {
-        return false;
-    }
-
-    // Determine the exact subset of loop blocks reachable in the fast loop once
-    // eliminated bounds checks jump unconditionally to their in-bounds target.
-    let in_loop: HashSet<Block> = blocks.iter().copied().collect();
-    let mut fast_set: HashSet<Block> = HashSet::new();
-    let mut fast_blocks: Vec<Block> = Vec::new();
-    let mut queue: VecDeque<Block> = VecDeque::new();
-    fast_set.insert(header);
-    queue.push_back(header);
-    while let Some(b) = queue.pop_front() {
-        fast_blocks.push(b);
-        let Some(term) = func.layout.last_inst(b) else {
-            continue;
-        };
-        if let Some(chk) = checks.get(&b) {
-            let InstructionData::Brif {
-                blocks: [dt, df], ..
-            } = func.dfg.insts[term]
-            else {
-                return false;
-            };
-            let target = if chk.in_bounds_on_true {
-                dt.block(&func.dfg.value_lists)
-            } else {
-                df.block(&func.dfg.value_lists)
-            };
-            if in_loop.contains(&target) && fast_set.insert(target) {
-                queue.push_back(target);
-            }
-        } else {
-            let dests = func.dfg.insts[term]
-                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables);
-            for dest in dests {
-                let target = dest.block(&func.dfg.value_lists);
-                if in_loop.contains(&target) && fast_set.insert(target) {
-                    queue.push_back(target);
-                }
-            }
-        }
-    }
-    if !direct_children.is_empty() {
-        // Each eliminated check collapses a single-pred jump block and its
-        // bounds compare + branch immediately via `merge_single_pred_jumps`.
-        let post_merge_blocks = fast_blocks.len().saturating_sub(checks.len());
-        let post_merge_insts: usize = fast_blocks
-            .iter()
-            .map(|&b| func.layout.block_insts(b).count())
-            .sum::<usize>()
-            .saturating_sub(checks.len() * 2);
-        if post_merge_blocks > MAX_LOOP_BLOCKS
-            || post_merge_insts > MAX_LOOP_INSTS
-            || checks.len() * MAX_BLOCKS_PER_CHECK < post_merge_blocks
-        {
-            return false;
-        }
-    }
-
-    // Verify all instructions in `fast_blocks` can be cleanly cloned and all
-    // operands used inside `fast_blocks` are defined either outside `lp` or in
-    // `fast_blocks`.
-    let mut fast_def_values: HashSet<Value> = HashSet::new();
-    let mut all_loop_defs: HashSet<Value> = HashSet::new();
-    for &b in blocks {
-        for &p in func.dfg.block_params(b) {
-            all_loop_defs.insert(p);
-            if fast_set.contains(&b) {
-                fast_def_values.insert(p);
-            }
-        }
-        let last = func.layout.last_inst(b);
-        for inst in func.layout.block_insts(b) {
-            if fast_set.contains(&b) && !can_clone_inst(func, inst, Some(inst) == last) {
-                return false;
-            }
-            for &r in func.dfg.inst_results(inst) {
-                all_loop_defs.insert(r);
-                if fast_set.contains(&b) {
-                    fast_def_values.insert(r);
-                }
-            }
-        }
-    }
-    for &b in &fast_blocks {
-        for inst in func.layout.block_insts(b) {
-            for raw in func.dfg.inst_values(inst) {
-                let v = func.dfg.resolve_aliases(raw);
-                if all_loop_defs.contains(&v) && !fast_def_values.contains(&v) {
-                    return false;
-                }
-            }
-            // Also verify branch/jump arguments are all plain `BlockArg::Value`.
-            let dests = func.dfg.insts[inst]
-                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables);
-            for dest in dests {
-                for arg in dest.args(&func.dfg.value_lists) {
-                    if arg.as_value().is_none() {
-                        return false;
-                    }
-                }
-            }
-        }
-    }
-
-    // Check for values defined inside `lp` that are referenced outside `lp`.
-    let mut escaped_defs: Vec<Value> = Vec::new();
-    let mut escaped_seen: HashSet<Value> = HashSet::new();
-    let mut outside_use_blocks: Vec<Block> = Vec::new();
-    let mut outside_block_seen: HashSet<Block> = HashSet::new();
-    for b in func.layout.blocks() {
-        if in_loop.contains(&b) {
-            continue;
-        }
-        for inst in func.layout.block_insts(b) {
-            for raw in func.dfg.inst_values(inst) {
-                let v = func.dfg.resolve_aliases(raw);
-                if all_loop_defs.contains(&v) {
-                    if escaped_seen.insert(v) {
-                        escaped_defs.push(v);
-                    }
-                    if outside_block_seen.insert(b) {
-                        outside_use_blocks.push(b);
-                    }
-                }
-            }
-        }
-    }
-
-    let mut single_exit: Option<Block> = None;
-    if !escaped_defs.is_empty() {
-        // Every escaped value must be defined in `fast_blocks`, all loop exits
-        // must converge at a single `exit_block` reachable only from `lp`, and
-        // `exit_block` must dominate every outside use block.
-        if escaped_defs.iter().any(|v| !fast_def_values.contains(v)) {
-            return false;
-        }
-        let mut exit_targets: HashSet<Block> = HashSet::new();
-        for &b in blocks {
-            for inst in func.layout.block_insts(b) {
-                let dests = func.dfg.insts[inst]
-                    .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables);
-                for dest in dests {
-                    let t = dest.block(&func.dfg.value_lists);
-                    if !in_loop.contains(&t) {
-                        exit_targets.insert(t);
-                    }
-                }
-            }
-        }
-        if exit_targets.len() != 1 {
-            return false;
-        }
-        let Some(&ex) = exit_targets.iter().next() else {
-            return false;
-        };
-        if !cfg.pred_iter(ex).all(|p| in_loop.contains(&p.block)) {
-            return false;
-        }
-        if !outside_use_blocks
-            .iter()
-            .all(|&ub| domtree.dominates(ex, ub, &func.layout))
-        {
-            return false;
-        }
-        // Every escaped value must dominate `ex` so every exit edge can pass it.
-        for &v in &escaped_defs {
-            let Some(def_b) = value_def_block(func, v) else {
-                return false;
-            };
-            if !domtree.dominates(def_b, ex, &func.layout) {
-                return false;
-            }
-        }
-        single_exit = Some(ex);
-    }
-
-    // Commit phase!
-    // Resolve all existing DFG aliases first so `exit_remap`, `val_map`, and
-    // cloned operands operate exclusively on canonical SSA values.
-    func.dfg.resolve_all_aliases();
-
-    // 1. Thread any escaped loop definitions through new block params on `single_exit`.
-    if let Some(ex) = single_exit {
-        let mut pred_seen: HashSet<Inst> = HashSet::new();
-        let exit_pred_insts: Vec<Inst> = cfg
-            .pred_iter(ex)
-            .map(|p| p.inst)
-            .filter(|i| pred_seen.insert(*i))
-            .collect();
-        let mut exit_remap: HashMap<Value, Value> = HashMap::new();
-        for &v in &escaped_defs {
-            let ty = func.dfg.value_type(v);
-            let p = func.dfg.append_block_param(ex, ty);
-            exit_remap.insert(v, p);
-        }
-        let dfg = &mut func.dfg;
-        for pred_inst in exit_pred_insts {
-            let dests = dfg.insts[pred_inst]
-                .branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables);
-            for dest in dests {
-                if dest.block(&dfg.value_lists) == ex {
-                    for &v in &escaped_defs {
-                        dest.append_argument(BlockArg::Value(v), &mut dfg.value_lists);
-                    }
-                }
-            }
-        }
-        for ub in outside_use_blocks {
-            let insts: Vec<Inst> = func.layout.block_insts(ub).collect();
-            for inst in insts {
-                func.dfg
-                    .map_inst_values(inst, |val| exit_remap.get(&val).copied().unwrap_or(val));
-            }
-        }
-    }
-
-    // 1b. If `entry` reaches `header` through one arm of a `brif`, split that
-    //     edge into a dedicated preheader block `guard_entry` ending in a
-    //     `jump header(entry_args...)` so the rest of the commit phase is uniform.
-    let (guard_entry, guard_term) = if let Some(arm_idx) = entry_brif_arm {
-        let pre = func.dfg.make_block();
-        func.layout.insert_block_after(pre, entry);
-        let pre_call = cranelift::codegen::ir::BlockCall::new(pre, [], &mut func.dfg.value_lists);
-        if let InstructionData::Brif {
-            blocks: ref mut br_blocks,
-            ..
-        } = func.dfg.insts[entry_term]
-        {
-            br_blocks[arm_idx] = pre_call;
-        }
-        let args_ba: Vec<BlockArg> = entry_args.iter().map(|&v| BlockArg::Value(v)).collect();
-        let loc = func.srclocs[entry_term].expand(func.params.base_srcloc());
-        let pre_term = {
-            let mut cur = FuncCursor::new(func).at_bottom(pre);
-            cur.set_srcloc(loc);
-            cur.ins().jump(header, &args_ba)
-        };
-        (pre, pre_term)
-    } else {
-        (entry, entry_term)
-    };
-
-    // 2. Materialize `bound`, each guard `limit`, and child-loop invariants in
-    //    `guard_entry` before `guard_term`.
-    let mut entry_cache: HashMap<Value, Value> = HashMap::new();
-    let bound_in_entry =
-        materialize_in_entry(func, loops, lp, &copies, guard_term, bound, &mut entry_cache);
-    let mut resolved_guards: Vec<(i64, Value)> = Vec::with_capacity(guard_keys.len());
-    let mut resolved_guard_seen: HashSet<(i64, Value)> = HashSet::new();
-    for (offset, limit) in guard_keys {
-        let lim_val =
-            materialize_in_entry(func, loops, lp, &copies, guard_term, limit, &mut entry_cache);
-        if resolved_guard_seen.insert((offset, lim_val)) {
-            resolved_guards.push((offset, lim_val));
-        }
-    }
-    let mut resolved_children: Vec<ChildLoopPlan> = Vec::with_capacity(child_plans.len());
-    for plan in child_plans {
-        let start_b = match plan.start {
-            ChildBound::Invariant(v) => ChildBound::Invariant(materialize_in_entry(
-                func,
-                loops,
-                lp,
-                &copies,
-                guard_term,
-                v,
-                &mut entry_cache,
-            )),
-            other => other,
-        };
-        let bound_b = match plan.bound {
-            ChildBound::Invariant(v) => ChildBound::Invariant(materialize_in_entry(
-                func,
-                loops,
-                lp,
-                &copies,
-                guard_term,
-                v,
-                &mut entry_cache,
-            )),
-            other => other,
-        };
-        let mut rguards: Vec<(i64, Value)> = Vec::with_capacity(plan.guards.len());
-        let mut rseen: HashSet<(i64, Value)> = HashSet::new();
-        for (offset, limit) in plan.guards {
-            let lim_val = materialize_in_entry(
-                func,
-                loops,
-                lp,
-                &copies,
-                guard_term,
-                limit,
-                &mut entry_cache,
-            );
-            if rseen.insert((offset, lim_val)) {
-                rguards.push((offset, lim_val));
-            }
-        }
-        resolved_children.push(ChildLoopPlan {
-            start: start_b,
-            bound: bound_b,
-            inclusive: plan.inclusive,
-            guards: rguards,
-        });
-    }
-
-    // 3. Create cloned blocks and block parameters for `fast_blocks`.
-    let mut block_map: HashMap<Block, Block> = HashMap::with_capacity(fast_blocks.len());
-    let mut val_map: HashMap<Value, Value> = HashMap::new();
-    let mut prev_blk = guard_entry;
-    for &orig_b in &fast_blocks {
-        let new_b = func.dfg.make_block();
-        func.layout.insert_block_after(new_b, prev_blk);
-        if func.layout.is_cold(orig_b) {
-            func.layout.set_cold(new_b);
-        }
-        prev_blk = new_b;
-        block_map.insert(orig_b, new_b);
-        let orig_params: Vec<(Value, Type)> = func
-            .dfg
-            .block_params(orig_b)
-            .iter()
-            .map(|&p| (p, func.dfg.value_type(p)))
-            .collect();
-        for (op, ty) in orig_params {
-            let np = func.dfg.append_block_param(new_b, ty);
-            val_map.insert(op, np);
-        }
-    }
-
-    // 4. Clone instructions for each block in `fast_blocks`, replacing eliminated
-    //    bounds checks with unconditional jumps to their in-bounds target.
-    //    Because `fast_blocks` is in BFS order (not necessarily strict RPO),
-    //    do a two-pass clone: first create all non-terminator insts and map
-    //    their results, then remap all operands and emit terminators.
-    let mut cloned_insts: Vec<Inst> = Vec::new();
-    let mut block_terms: Vec<(Block, Block, Inst)> = Vec::with_capacity(fast_blocks.len());
-    for &orig_b in &fast_blocks {
-        let new_b = block_map[&orig_b];
-        let insts: Vec<Inst> = func.layout.block_insts(orig_b).collect();
-        let Some((&term, body)) = insts.split_last() else {
-            continue;
-        };
-        for &orig_inst in body {
-            let loc = func.srclocs[orig_inst];
-            let expanded_loc = loc.expand(func.params.base_srcloc());
-            let new_inst = match func.dfg.insts[orig_inst] {
-                InstructionData::Call {
-                    opcode: Opcode::Call,
-                    func_ref,
-                    ..
-                } => {
-                    let args: Vec<Value> = func
-                        .dfg
-                        .inst_args(orig_inst)
-                        .iter()
-                        .map(|&v| func.dfg.resolve_aliases(v))
-                        .collect();
-                    let mut cur = FuncCursor::new(func).at_bottom(new_b);
-                    cur.set_srcloc(expanded_loc);
-                    cur.ins().call(func_ref, &args)
-                }
-                _ => {
-                    let data = func.dfg.insts[orig_inst].clone();
-                    let ctrl_ty = func.dfg.ctrl_typevar(orig_inst);
-                    let ni = func.dfg.make_inst(data);
-                    func.dfg.make_inst_results(ni, ctrl_ty);
-                    func.srclocs[ni] = loc;
-                    func.layout.append_inst(ni, new_b);
-                    ni
-                }
-            };
-            let orig_res: Vec<Value> = func.dfg.inst_results(orig_inst).to_vec();
-            let new_res: Vec<Value> = func.dfg.inst_results(new_inst).to_vec();
-            for (or, nr) in orig_res.into_iter().zip(new_res.into_iter()) {
-                val_map.insert(or, nr);
-            }
-            cloned_insts.push(new_inst);
-        }
-        block_terms.push((orig_b, new_b, term));
-    }
-
-    // Remap all value operands of cloned non-terminator instructions now that
-    // every cloned definition is in `val_map`.
-    func.dfg.resolve_all_aliases();
-    for ni in cloned_insts {
-        func.dfg
-            .map_inst_values(ni, |v| val_map.get(&v).copied().unwrap_or(v));
-    }
-
-    // Emit remapped terminators for each cloned block.
-    let map_val = |func: &Function, val_map: &HashMap<Value, Value>, v: Value| -> Value {
-        let rv = func.dfg.resolve_aliases(v);
-        val_map.get(&rv).copied().unwrap_or(rv)
-    };
-    let map_dest = |func: &Function,
-                    block_map: &HashMap<Block, Block>,
-                    val_map: &HashMap<Value, Value>,
-                    dest: cranelift::codegen::ir::BlockCall|
-     -> (Block, Vec<BlockArg>) {
-        let orig_t = dest.block(&func.dfg.value_lists);
-        let mapped_t = block_map.get(&orig_t).copied().unwrap_or(orig_t);
-        let mapped_args: Vec<BlockArg> = dest
-            .args(&func.dfg.value_lists)
-            .map(|a| {
-                a.as_value()
-                    .map(|v| BlockArg::Value(map_val(func, val_map, v)))
-                    .unwrap_or(a)
-            })
-            .collect();
-        (mapped_t, mapped_args)
-    };
-
-    for (orig_b, new_b, term) in block_terms {
-        let loc = func.srclocs[term];
-        let expanded_loc = loc.expand(func.params.base_srcloc());
-        if let (
-            Some(chk),
-            InstructionData::Brif {
-                blocks: [dt, df], ..
-            },
-        ) = (checks.get(&orig_b), func.dfg.insts[term])
-        {
-            let ib_dest = if chk.in_bounds_on_true { dt } else { df };
-            let (t_blk, t_args) = map_dest(func, &block_map, &val_map, ib_dest);
-            let mut cur = FuncCursor::new(func).at_bottom(new_b);
-            cur.set_srcloc(expanded_loc);
-            cur.ins().jump(t_blk, &t_args);
-            continue;
-        }
-        match func.dfg.insts[term] {
-            InstructionData::Jump {
-                opcode: Opcode::Jump,
-                destination,
-            } => {
-                let (t_blk, t_args) = map_dest(func, &block_map, &val_map, destination);
-                let mut cur = FuncCursor::new(func).at_bottom(new_b);
-                cur.set_srcloc(expanded_loc);
-                cur.ins().jump(t_blk, &t_args);
-            }
-            InstructionData::Brif {
-                opcode: Opcode::Brif,
-                arg,
-                blocks: [dt, df],
-            } => {
-                let mapped_arg = map_val(func, &val_map, arg);
-                let (tb, ta) = map_dest(func, &block_map, &val_map, dt);
-                let (fb, fa) = map_dest(func, &block_map, &val_map, df);
-                let mut cur = FuncCursor::new(func).at_bottom(new_b);
-                cur.set_srcloc(expanded_loc);
-                cur.ins().brif(mapped_arg, tb, &ta, fb, &fa);
-            }
-            InstructionData::MultiAry {
-                opcode: Opcode::Return,
-                ..
-            } => {
-                let mapped_args: Vec<Value> = func
-                    .dfg
-                    .inst_args(term)
-                    .iter()
-                    .map(|&v| map_val(func, &val_map, v))
-                    .collect();
-                let mut cur = FuncCursor::new(func).at_bottom(new_b);
-                cur.set_srcloc(expanded_loc);
-                cur.ins().return_(&mapped_args);
-            }
-            _ => {
-                let data = func.dfg.insts[term].clone();
-                let ctrl_ty = func.dfg.ctrl_typevar(term);
-                let ni = func.dfg.make_inst(data);
-                func.dfg.make_inst_results(ni, ctrl_ty);
-                func.dfg
-                    .map_inst_values(ni, |v| val_map.get(&v).copied().unwrap_or(v));
-                func.srclocs[ni] = loc;
-                func.layout.append_inst(ni, new_b);
-            }
-        }
-    }
-
-    // 5. Emit preheader guard, hoisting start-independent upper-bound checks
-    //    (and the whole guard when `start` is constant or outer-invariant) out
-    //    of enclosing loops, then replace `jump header(...)` with
-    //    `brif all_ok, fast_header(entry_args...), header(entry_args...)`.
-    let fast_header = block_map[&header];
-    let entry_args_ba: Vec<BlockArg> = entry_args.iter().map(|&v| BlockArg::Value(v)).collect();
-    let entry_loc = func.srclocs[guard_term].expand(func.params.base_srcloc());
-    let start_const = const_i64(func, &copies, start);
-
-    let mut hi_operands: Vec<Value> = Vec::with_capacity(1 + resolved_guards.len());
-    hi_operands.push(bound_in_entry);
-    for &(_, lim_val) in &resolved_guards {
-        hi_operands.push(lim_val);
-    }
-    for child in &resolved_children {
-        if let ChildBound::Invariant(v) = child.bound {
-            hi_operands.push(v);
-        }
-        if matches!(
-            (child.start, child.bound),
-            (
-                ChildBound::Const(_) | ChildBound::Invariant(_),
-                ChildBound::Const(_) | ChildBound::Invariant(_)
-            )
-        ) {
-            if let ChildBound::Invariant(v) = child.start {
-                hi_operands.push(v);
-            }
-        }
-        for &(_, lim_val) in &child.guards {
-            hi_operands.push(lim_val);
-        }
-    }
-
-    let mut lo_operands: Vec<Value> = vec![bound_in_entry];
-    if start_const.is_none() {
-        lo_operands.push(start);
-    }
-    for child in &resolved_children {
-        if !matches!(
-            (child.start, child.bound),
-            (
-                ChildBound::Const(_) | ChildBound::Invariant(_),
-                ChildBound::Const(_) | ChildBound::Invariant(_)
-            )
-        ) {
-            if let ChildBound::Invariant(v) = child.start {
-                lo_operands.push(v);
-            }
-        }
-    }
-
-    let hi_block = find_hoist_block(func, cfg, domtree, loops, lp, entry, guard_entry, &hi_operands);
-    let lo_block = find_hoist_block(func, cfg, domtree, loops, lp, entry, guard_entry, &lo_operands);
-    let hi_term = if hi_block == entry {
-        guard_term
-    } else {
-        func.layout.last_inst(hi_block).unwrap_or(guard_term)
-    };
-    let lo_term = if lo_block == entry {
-        guard_term
-    } else {
-        func.layout.last_inst(lo_block).unwrap_or(guard_term)
-    };
-
-    // 5a. Emit start-independent upper-bound checks into `hi_block` as one flag.
-    let hi_ok: Option<Value> = {
-        let mut cur = FuncCursor::new(func).at_inst(hi_term);
-        cur.set_srcloc(entry_loc);
-
-        let mut acc: Option<Value> = if inclusive {
-            Some(
-                cur.ins()
-                    .icmp_imm(IntCC::SignedLessThan, bound_in_entry, i64::MAX),
-            )
-        } else {
-            None
-        };
-        let max_iv = if inclusive {
-            bound_in_entry
-        } else {
-            cur.ins().iadd_imm(bound_in_entry, -1)
-        };
-        acc = emit_hi_guards(&mut cur, max_iv, &resolved_guards, acc);
-
-        for child in &resolved_children {
-            let mut c_hi: Option<Value> = None;
-            let mut and_into = |cur: &mut FuncCursor<'_>, cond: Value| {
-                c_hi = Some(match c_hi {
-                    Some(prev) => cur.ins().band(prev, cond),
-                    None => cond,
-                });
-            };
-            if let ChildBound::OuterPlus(k) = child.start {
-                if k != 0 {
-                    let kv = cur.ins().iconst(types::I64, k);
-                    let (_, ov) = cur.ins().sadd_overflow(max_iv, kv);
-                    let no_ov = cur.ins().icmp_imm(IntCC::Equal, ov, 0);
-                    and_into(&mut cur, no_ov);
-                }
-            }
-            let max_c = match child.bound {
-                ChildBound::Const(k) => {
-                    let m = if child.inclusive { k } else { k - 1 };
-                    cur.ins().iconst(types::I64, m)
-                }
-                ChildBound::Invariant(v) => {
-                    if child.inclusive {
-                        let ok = cur.ins().icmp_imm(IntCC::SignedLessThan, v, i64::MAX);
-                        and_into(&mut cur, ok);
-                        v
-                    } else {
-                        let ok = cur.ins().icmp_imm(IntCC::SignedGreaterThan, v, i64::MIN);
-                        and_into(&mut cur, ok);
-                        cur.ins().iadd_imm(v, -1)
-                    }
-                }
-                ChildBound::OuterPlus(k) => {
-                    let base = if k == 0 {
-                        max_iv
-                    } else {
-                        let kv = cur.ins().iconst(types::I64, k);
-                        let (sum, ov) = cur.ins().sadd_overflow(max_iv, kv);
-                        let no_ov = cur.ins().icmp_imm(IntCC::Equal, ov, 0);
-                        and_into(&mut cur, no_ov);
-                        sum
-                    };
-                    if child.inclusive {
-                        let ok = cur.ins().icmp_imm(IntCC::SignedLessThan, base, i64::MAX);
-                        and_into(&mut cur, ok);
-                        base
-                    } else {
-                        let ok = cur.ins().icmp_imm(IntCC::SignedGreaterThan, base, i64::MIN);
-                        and_into(&mut cur, ok);
-                        cur.ins().iadd_imm(base, -1)
-                    }
-                }
-            };
-            c_hi = emit_hi_guards(&mut cur, max_c, &child.guards, c_hi);
-
-            let ind_bounds = match (child.start, child.bound) {
-                (ChildBound::Const(s), ChildBound::Const(b)) => Some((
-                    cur.ins().iconst(types::I64, s),
-                    cur.ins().iconst(types::I64, b),
-                )),
-                (ChildBound::Const(s), ChildBound::Invariant(b)) => {
-                    Some((cur.ins().iconst(types::I64, s), b))
-                }
-                (ChildBound::Invariant(s), ChildBound::Const(b)) => {
-                    Some((s, cur.ins().iconst(types::I64, b)))
-                }
-                (ChildBound::Invariant(s), ChildBound::Invariant(b)) => Some((s, b)),
-                _ => None,
-            };
-            if let Some((cs_val, cb_val)) = ind_bounds {
-                c_hi = emit_lo_guards(&mut cur, cs_val, &child.guards, c_hi);
-                if let Some(guards_ok) = c_hi {
-                    let empty = if child.inclusive {
-                        cur.ins().icmp(IntCC::SignedGreaterThan, cs_val, cb_val)
-                    } else {
-                        cur.ins()
-                            .icmp(IntCC::SignedGreaterThanOrEqual, cs_val, cb_val)
-                    };
-                    let child_ok = cur.ins().bor(empty, guards_ok);
-                    acc = Some(match acc {
-                        Some(prev) => cur.ins().band(prev, child_ok),
-                        None => child_ok,
-                    });
-                }
-            } else if let Some(child_hi) = c_hi {
-                acc = Some(match acc {
-                    Some(prev) => cur.ins().band(prev, child_hi),
-                    None => child_hi,
-                });
-            }
-        }
-        acc
-    };
-
-    // 5b. Emit `start`-dependent checks into `lo_block` (hoisted as far as
-    //     `start` allows) and combine with `hi_ok`.
-    let lo_ok: Value = {
-        let mut cur = FuncCursor::new(func).at_inst(lo_term);
-        cur.set_srcloc(entry_loc);
-
-        let start_val = match start_const {
-            Some(k) if lo_block != entry => cur.ins().iconst(types::I64, k),
-            _ => start,
-        };
-        let enters = if inclusive {
-            cur.ins()
-                .icmp(IntCC::SignedLessThanOrEqual, start_val, bound_in_entry)
-        } else {
-            cur.ins()
-                .icmp(IntCC::SignedLessThan, start_val, bound_in_entry)
-        };
-        let mut acc = emit_lo_guards(&mut cur, start_val, &resolved_guards, Some(enters));
-
-        for child in &resolved_children {
-            let independent = matches!(
-                (child.start, child.bound),
-                (
-                    ChildBound::Const(_) | ChildBound::Invariant(_),
-                    ChildBound::Const(_) | ChildBound::Invariant(_)
-                )
-            );
-            if independent {
-                continue;
-            }
-            let min_start_c = match child.start {
-                ChildBound::Const(k) => cur.ins().iconst(types::I64, k),
-                ChildBound::Invariant(v) => v,
-                ChildBound::OuterPlus(k) => {
-                    if k == 0 {
-                        start_val
-                    } else {
-                        let kv = cur.ins().iconst(types::I64, k);
-                        let (sum, ov) = cur.ins().sadd_overflow(start_val, kv);
-                        let no_ov = cur.ins().icmp_imm(IntCC::Equal, ov, 0);
-                        acc = Some(match acc {
-                            Some(prev) => cur.ins().band(prev, no_ov),
-                            None => no_ov,
-                        });
-                        sum
-                    }
-                }
-            };
-            if let ChildBound::OuterPlus(k) = child.bound {
-                if k != 0 {
-                    let kv = cur.ins().iconst(types::I64, k);
-                    let (_, ov) = cur.ins().sadd_overflow(start_val, kv);
-                    let no_ov = cur.ins().icmp_imm(IntCC::Equal, ov, 0);
-                    acc = Some(match acc {
-                        Some(prev) => cur.ins().band(prev, no_ov),
-                        None => no_ov,
-                    });
-                }
-            }
-            acc = emit_lo_guards(&mut cur, min_start_c, &child.guards, acc);
-        }
-        acc.unwrap_or(enters)
-    };
-
-    let all_ok = match hi_ok {
-        None => lo_ok,
-        Some(hi_v) => {
-            // Combine in whichever of `lo_block` / `hi_block` is dominated by
-            // the other so the conjunction itself stays hoisted out of loops.
-            let combine_term = if domtree.dominates(hi_block, lo_block, &func.layout) {
-                lo_term
-            } else {
-                hi_term
-            };
-            let mut cur = FuncCursor::new(func).at_inst(combine_term);
-            cur.set_srcloc(entry_loc);
-            cur.ins().band(lo_ok, hi_v)
-        }
-    };
-
-    {
-        let mut cur = FuncCursor::new(func).at_inst(guard_term);
-        cur.set_srcloc(entry_loc);
-        cur.ins()
-            .brif(all_ok, fast_header, &entry_args_ba, header, &entry_args_ba);
-    }
-    func.layout.remove_inst(guard_term);
-
-    // Collapse newly single-predecessor blocks inside the fast loop body.
-    stack_slot_elim::merge_single_pred_jumps(func);
-    true
 }
 
 /// Whether a loop is small enough to inspect for versioning.
@@ -1854,18 +792,19 @@ pub(crate) fn eliminate_counted_loop_bounds_checks(
             {
                 safe_releases = Some(safe_releases_in(func, &cfg, &rpo, calls, &trivial_copies));
             }
-            if try_version_loop(
-                func,
-                &cfg,
-                &domtree,
-                &loops,
-                lp,
-                &blocks,
-                direct_children,
-                calls,
-                safe_releases.as_ref().unwrap_or(&none),
-                &trivial_copies,
-            ) {
+            let harmless = safe_releases.as_ref().unwrap_or(&none);
+            if blocks.iter().any(|&b| calls_out(func, b, calls, harmless)) {
+                continue;
+            }
+            let flow = Flow {
+                cfg: &cfg,
+                domtree: &domtree,
+                loops: &loops,
+            };
+            if let Some(plan) =
+                Plan::find(func, flow, lp, &blocks, direct_children, &trivial_copies)
+            {
+                plan.carry_out(func, flow, lp);
                 // Do not wastefully version the cold slow copy's child loops.
                 for &child in direct_children {
                     attempted_headers.insert(loops.loop_header(child));
@@ -1886,6 +825,7 @@ pub(crate) fn eliminate_counted_loop_bounds_checks(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cranelift::codegen::ir::{BlockArg, Opcode};
     use cranelift::codegen::ir::{ExternalName, UserExternalName};
     use cranelift::codegen::settings;
     use cranelift::codegen::verify_function;
@@ -2001,7 +941,9 @@ mod tests {
         // Check 2: (j - 1) <u lim_bytes
         let one = b.ins().iconst(types::I64, 1);
         let jm1 = b.ins().isub(j, one);
-        let oob2 = b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, jm1, lim_bytes);
+        let oob2 = b
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, jm1, lim_bytes);
         b.ins().brif(oob2, slow2, &[], read2, &[]);
 
         b.switch_to_block(read2);
@@ -2019,8 +961,10 @@ mod tests {
         let sum = b.ins().iadd(u1, u2);
         let next_acc = b.ins().iadd(acc, sum);
         let j_next = b.ins().iadd_imm(j, 1);
-        b.ins()
-            .jump(header, &[BlockArg::Value(j_next), BlockArg::Value(next_acc)]);
+        b.ins().jump(
+            header,
+            &[BlockArg::Value(j_next), BlockArg::Value(next_acc)],
+        );
 
         b.switch_to_block(exit);
         let ret_val = b.block_params(exit)[0];
@@ -2127,8 +1071,7 @@ mod tests {
         let j = b.block_params(header)[0];
         let acc = b.block_params(header)[1];
         let cond = b.ins().icmp(IntCC::SignedLessThanOrEqual, j, bound);
-        b.ins()
-            .brif(cond, body, &[], exit, &[BlockArg::Value(acc)]);
+        b.ins().brif(cond, body, &[], exit, &[BlockArg::Value(acc)]);
 
         b.switch_to_block(body);
         let ib = b.ins().icmp(IntCC::UnsignedLessThan, j, lim);
@@ -2147,8 +1090,10 @@ mod tests {
         let u = b.block_params(done)[0];
         let next_acc = b.ins().iadd(acc, u);
         let j_next = b.ins().iadd_imm(j, 1);
-        b.ins()
-            .jump(header, &[BlockArg::Value(j_next), BlockArg::Value(next_acc)]);
+        b.ins().jump(
+            header,
+            &[BlockArg::Value(j_next), BlockArg::Value(next_acc)],
+        );
 
         b.switch_to_block(exit);
         let rv = b.block_params(exit)[0];
@@ -2221,8 +1166,10 @@ mod tests {
         let u = b.block_params(done)[0];
         let next_acc = b.ins().iadd(acc, u);
         let j_next = b.ins().iadd_imm(j, 1);
-        b.ins()
-            .jump(header, &[BlockArg::Value(j_next), BlockArg::Value(next_acc)]);
+        b.ins().jump(
+            header,
+            &[BlockArg::Value(j_next), BlockArg::Value(next_acc)],
+        );
 
         b.switch_to_block(exit);
         b.ins().return_(&[acc]);
@@ -2292,8 +1239,10 @@ mod tests {
         b.switch_to_block(body);
         let next_acc = b.ins().iadd(acc, loaded);
         let j_next = b.ins().iadd_imm(j, 1);
-        b.ins()
-            .jump(header, &[BlockArg::Value(j_next), BlockArg::Value(next_acc)]);
+        b.ins().jump(
+            header,
+            &[BlockArg::Value(j_next), BlockArg::Value(next_acc)],
+        );
 
         b.switch_to_block(exit);
         b.ins().return_(&[acc]);
@@ -2947,7 +1896,10 @@ mod tests {
                         imm,
                     } => {
                         let va = vals[&func.dfg.resolve_aliases(arg)];
-                        vals.insert(func.dfg.inst_results(inst)[0], cmp(cond, va, i64::from(imm)));
+                        vals.insert(
+                            func.dfg.inst_results(inst)[0],
+                            cmp(cond, va, i64::from(imm)),
+                        );
                     }
                     InstructionData::IntCompare {
                         opcode: Opcode::Icmp,

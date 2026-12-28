@@ -1,0 +1,52 @@
+# spectral_norm: largest singular value of an infinite matrix by the power
+# method, single-threaded.
+#
+# usage: spectral_norm <n>
+
+import std.fmt as fmt
+import std.math as math
+
+fn eval_a(i: Int, j: Int) -> Float:
+    return 1.0 / ((i + j) * (i + j + 1) / 2 + i + 1).to_float()
+
+fn times_u(n: Int, u: List[Float], out: List[Float]):
+    for i in 0..n:
+        mut sum := 0.0
+        for j in 0..n:
+            sum = sum + eval_a(i, j) * u[j]
+        out[i] = sum
+
+fn trans_times_u(n: Int, u: List[Float], out: List[Float]):
+    for i in 0..n:
+        mut sum := 0.0
+        for j in 0..n:
+            sum = sum + eval_a(j, i) * u[j]
+        out[i] = sum
+
+fn filled(n: Int, value: Float) -> List[Float]:
+    mut xs: List[Float] := []
+    for _ in 0..n:
+        xs.push(value)
+    return xs
+
+fn main():
+    argv := args()
+    mut n := 100
+    if argv.len() > 1:
+        p := parse_int(argv[1])
+        if p.is_ok:
+            n = p.ok
+    u := filled(n, 1.0)
+    v := filled(n, 0.0)
+    tmp := filled(n, 0.0)
+    for _ in 0..10:
+        times_u(n, u, tmp)
+        trans_times_u(n, tmp, v)
+        times_u(n, v, tmp)
+        trans_times_u(n, tmp, u)
+    mut vbv := 0.0
+    mut vv := 0.0
+    for i in 0..n:
+        vbv = vbv + u[i] * v[i]
+        vv = vv + v[i] * v[i]
+    print(fmt.float_fixed(math.sqrt(vbv / vv), 9))

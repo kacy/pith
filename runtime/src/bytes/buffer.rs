@@ -2,107 +2,33 @@
 
 use super::{pith_bytes_from_slice, pith_bytes_from_vec, with_bytes};
 use crate::ffi_util::{with_cstr_bytes, write_result, ResultPair};
-use std::mem::ManuallyDrop;
+use crate::runtime_core::VecParts;
 
 /// Magic word for PithByteBuffer ("PBUF")
 pub const BYTE_BUFFER_MAGIC: u32 = 0x50425546;
 /// Maximum `Vec<u8>` capacity retained inside a pooled `PithByteBuffer`.
 const BYTE_BUFFER_POOL_MAX_CAP: usize = 4096;
 
-/// Mutable single-owner byte buffer with explicit `#[repr(C)]` raw `Vec<u8>`
-/// parts pinned at offsets 0, 8, 16 so Cranelift can inline `write_word`.
+/// Mutable single-owner byte buffer. Its bytes come first, so that generated
+/// code can append to them in place.
 #[repr(C)]
 pub(crate) struct PithByteBuffer {
-    pub(crate) data_ptr: *mut u8,
-    pub(crate) data_len: usize,
-    pub(crate) data_cap: usize,
+    pub(crate) data: VecParts<u8>,
     magic: u32,
 }
 
 /// Layout facts the codegen's inlined `byte_buffer_write_word` fast path reads
 /// directly, exported via `abi`.
-pub const BYTE_BUFFER_DATA_PTR_OFFSET: i32 = std::mem::offset_of!(PithByteBuffer, data_ptr) as i32;
-pub const BYTE_BUFFER_DATA_LEN_OFFSET: i32 = std::mem::offset_of!(PithByteBuffer, data_len) as i32;
-pub const BYTE_BUFFER_DATA_CAP_OFFSET: i32 = std::mem::offset_of!(PithByteBuffer, data_cap) as i32;
+pub const BYTE_BUFFER_DATA_PTR_OFFSET: i32 = std::mem::offset_of!(PithByteBuffer, data.ptr) as i32;
+pub const BYTE_BUFFER_DATA_LEN_OFFSET: i32 = std::mem::offset_of!(PithByteBuffer, data.len) as i32;
+pub const BYTE_BUFFER_DATA_CAP_OFFSET: i32 = std::mem::offset_of!(PithByteBuffer, data.cap) as i32;
 pub const BYTE_BUFFER_MAGIC_OFFSET: i32 = std::mem::offset_of!(PithByteBuffer, magic) as i32;
 pub const BYTE_BUFFER_HANDLE_ALIGN: i64 = std::mem::align_of::<PithByteBuffer>() as i64;
 
 impl PithByteBuffer {
     #[inline(always)]
     fn from_vec(v: Vec<u8>) -> Self {
-        let mut v = ManuallyDrop::new(v);
-        PithByteBuffer {
-            data_ptr: v.as_mut_ptr(),
-            data_len: v.len(),
-            data_cap: v.capacity(),
-            magic: BYTE_BUFFER_MAGIC,
-        }
-    }
-
-    #[inline(always)]
-    fn as_slice(&self) -> &[u8] {
-        // SAFETY: `(data_ptr, data_len)` are valid `Vec<u8>` raw parts (`data_ptr` is non-null).
-        unsafe { std::slice::from_raw_parts(self.data_ptr, self.data_len) }
-    }
-
-    #[inline(always)]
-    fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: `(data_ptr, data_len)` are valid exclusively-owned `Vec<u8>` raw parts.
-        unsafe { std::slice::from_raw_parts_mut(self.data_ptr, self.data_len) }
-    }
-
-    #[inline(always)]
-    fn clear(&mut self) {
-        self.data_len = 0;
-    }
-
-    #[inline(always)]
-    fn with_vec<R>(&mut self, f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
-        struct VecGuard<'a> {
-            buf: &'a mut PithByteBuffer,
-            v: ManuallyDrop<Vec<u8>>,
-        }
-
-        impl Drop for VecGuard<'_> {
-            #[inline(always)]
-            fn drop(&mut self) {
-                self.buf.data_ptr = self.v.as_mut_ptr();
-                self.buf.data_len = self.v.len();
-                self.buf.data_cap = self.v.capacity();
-            }
-        }
-
-        // SAFETY: `(data_ptr, data_len, data_cap)` are exclusively owned `Vec<u8>` raw parts.
-        let v = ManuallyDrop::new(unsafe {
-            Vec::from_raw_parts(self.data_ptr, self.data_len, self.data_cap)
-        });
-        let mut guard = VecGuard { buf: self, v };
-        f(&mut guard.v)
-    }
-
-    #[inline(always)]
-    fn take_vec(&mut self) -> Vec<u8> {
-        let mut empty = ManuallyDrop::new(Vec::<u8>::new());
-        let ptr = std::mem::replace(&mut self.data_ptr, empty.as_mut_ptr());
-        let len = std::mem::replace(&mut self.data_len, 0);
-        let cap = std::mem::replace(&mut self.data_cap, 0);
-        // SAFETY: `(ptr, len, cap)` were valid exclusively owned `Vec<u8>` raw parts.
-        unsafe { Vec::from_raw_parts(ptr, len, cap) }
-    }
-
-    #[inline(always)]
-    fn drop_backing(&mut self) {
-        if self.data_cap > 0 {
-            drop(self.take_vec());
-        } else {
-            self.data_len = 0;
-        }
-    }
-}
-
-impl Drop for PithByteBuffer {
-    fn drop(&mut self) {
-        self.drop_backing();
+        PithByteBuffer { data: v.into(), magic: BYTE_BUFFER_MAGIC }
     }
 }
 
@@ -148,7 +74,7 @@ pub(crate) unsafe fn with_byte_buffer_slice<R>(
     f: impl FnOnce(&[u8]) -> R,
 ) -> Option<R> {
     // SAFETY: Preconditions forwarded from caller.
-    unsafe { with_byte_buffer_ref(handle, |buf| f(buf.as_slice())) }
+    unsafe { with_byte_buffer_ref(handle, |buf| f(&buf.data)) }
 }
 
 /// Validate `handle` as a `PithByteBuffer` and borrow its backing `Vec<u8>`
@@ -164,7 +90,7 @@ pub(crate) unsafe fn with_byte_buffer_vec<R>(
     f: impl FnOnce(&mut Vec<u8>) -> R,
 ) -> Option<R> {
     // SAFETY: Preconditions forwarded from caller.
-    unsafe { with_byte_buffer_mut(handle, |buf| buf.with_vec(f)) }
+    unsafe { with_byte_buffer_mut(handle, |buf| buf.data.with_vec(f)) }
 }
 
 /// Validate `handle` as a `PithByteBuffer` and take ownership of its backing
@@ -177,7 +103,7 @@ pub(crate) unsafe fn with_byte_buffer_vec<R>(
 #[inline(always)]
 pub(crate) unsafe fn take_byte_buffer_vec(handle: i64) -> Option<Vec<u8>> {
     // SAFETY: Preconditions forwarded from caller.
-    unsafe { with_byte_buffer_mut(handle, |buf| buf.take_vec()) }
+    unsafe { with_byte_buffer_mut(handle, |buf| buf.data.take()) }
 }
 
 /// Restore a `Vec<u8>` back into `handle` after a blocking-pool operation.
@@ -191,11 +117,7 @@ pub(crate) unsafe fn restore_byte_buffer_vec(handle: i64, v: Vec<u8>) -> bool {
     // SAFETY: Preconditions forwarded from caller.
     unsafe {
         with_byte_buffer_mut(handle, |buf| {
-            buf.drop_backing();
-            let mut v = ManuallyDrop::new(v);
-            buf.data_ptr = v.as_mut_ptr();
-            buf.data_len = v.len();
-            buf.data_cap = v.capacity();
+            buf.data = v.into();
         })
     }
     .is_some()
@@ -225,10 +147,10 @@ pub unsafe extern "C" fn pith_byte_buffer_free(handle: i64) {
     // SAFETY: Handle was validated, its magic is scrubbed, and no borrow remains live.
     unsafe {
         if !crate::quarantine::on() {
-            if (*ptr).data_cap > BYTE_BUFFER_POOL_MAX_CAP {
-                (*ptr).drop_backing();
+            if (*ptr).data.cap > BYTE_BUFFER_POOL_MAX_CAP {
+                drop((*ptr).data.take());
             } else {
-                (*ptr).clear();
+                (*ptr).data.clear();
             }
             if crate::runtime_core::pool::byte_buffer_pool_return(ptr as *mut u8) {
                 return;
@@ -248,7 +170,7 @@ pub extern "C" fn pith_byte_buffer_new() -> i64 {
         let ptr = pooled as *mut PithByteBuffer;
         // SAFETY: `pooled` is an unowned recycled `PithByteBuffer` box with cleared `data`.
         unsafe {
-            (*ptr).clear();
+            (*ptr).data.clear();
             (*ptr).magic = BYTE_BUFFER_MAGIC;
         }
         return ptr as i64;
@@ -266,9 +188,9 @@ pub extern "C" fn pith_byte_buffer_with_capacity(capacity: i64) -> i64 {
         let ptr = pooled as *mut PithByteBuffer;
         // SAFETY: `pooled` is an unowned recycled `PithByteBuffer` box.
         let ok = unsafe {
-            (*ptr).clear();
-            if cap > (*ptr).data_cap {
-                (*ptr).with_vec(|v| v.try_reserve(cap).is_ok())
+            (*ptr).data.clear();
+            if cap > (*ptr).data.cap {
+                (*ptr).data.with_vec(|v| v.try_reserve(cap).is_ok())
             } else {
                 true
             }
@@ -300,20 +222,20 @@ pub extern "C" fn pith_byte_buffer_with_capacity(capacity: i64) -> i64 {
 #[inline(always)]
 fn append_slice_to_buf(buffer: &mut PithByteBuffer, bytes: &[u8]) {
     let n = bytes.len();
-    if let Some(new_len) = buffer.data_len.checked_add(n) {
-        if new_len <= buffer.data_cap {
+    if let Some(new_len) = buffer.data.len.checked_add(n) {
+        if new_len <= buffer.data.cap {
             if n > 0 {
-                // SAFETY: `n > 0` and `new_len <= data_cap` imply `data_ptr` points to a
+                // SAFETY: `n > 0` and `new_len <= data.cap` imply `data.ptr` points to a
                 // live backing allocation with at least `n` writable spare bytes starting at
-                // `data_len`; `buffer` is exclusively borrowed, so `bytes` cannot overlap.
+                // `data.len`; `buffer` is exclusively borrowed, so `bytes` cannot overlap.
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         bytes.as_ptr(),
-                        buffer.data_ptr.add(buffer.data_len),
+                        buffer.data.ptr.add(buffer.data.len),
                         n,
                     );
                 }
-                buffer.data_len = new_len;
+                buffer.data.len = new_len;
             }
             return;
         }
@@ -324,7 +246,7 @@ fn append_slice_to_buf(buffer: &mut PithByteBuffer, bytes: &[u8]) {
 #[cold]
 #[inline(never)]
 fn append_bytes_to_buf_grow(buffer: &mut PithByteBuffer, bytes: &[u8]) {
-    let ok = buffer.with_vec(|v| {
+    let ok = buffer.data.with_vec(|v| {
         if v.try_reserve(bytes.len()).is_err() {
             return false;
         }
@@ -339,7 +261,7 @@ fn append_bytes_to_buf_grow(buffer: &mut PithByteBuffer, bytes: &[u8]) {
 #[cold]
 #[inline(never)]
 fn byte_buffer_write_byte_grow(buffer: &mut PithByteBuffer, byte: u8) {
-    let ok = buffer.with_vec(|v| {
+    let ok = buffer.data.with_vec(|v| {
         if v.try_reserve(1).is_err() {
             return false;
         }
@@ -430,12 +352,12 @@ fn eight_digits(n: u64) -> u64 {
 fn append_int_to_buf(buffer: &mut PithByteBuffer, value: i64) -> usize {
     /// Room for a sign and three words of digits.
     const MOST: usize = 25;
-    if buffer.data_cap - buffer.data_len < MOST {
+    if buffer.data.cap - buffer.data.len < MOST {
         reserve_spare(buffer, MOST);
     }
-    // SAFETY: `MOST` bytes are spare past `data_len`, the writes below stay
+    // SAFETY: `MOST` bytes are spare past `data.len`, the writes below stay
     // inside them, and `buffer` is exclusively borrowed.
-    let start = unsafe { buffer.data_ptr.add(buffer.data_len) };
+    let start = unsafe { buffer.data.ptr.add(buffer.data.len) };
     let mut written = 0usize;
     let mut put = |word: u64, count: usize| {
         // SAFETY: as above: at most one byte, then three times eight.
@@ -467,7 +389,7 @@ fn append_int_to_buf(buffer: &mut PithByteBuffer, value: i64) -> usize {
         PERF_BYTE_BUFFER_WRITES += 1,
         PERF_BYTE_BUFFER_WRITE_BYTES += written,
     );
-    buffer.data_len += written;
+    buffer.data.len += written;
     written
 }
 
@@ -475,7 +397,7 @@ fn append_int_to_buf(buffer: &mut PithByteBuffer, value: i64) -> usize {
 #[cold]
 #[inline(never)]
 fn reserve_spare(buffer: &mut PithByteBuffer, more: usize) {
-    if !buffer.with_vec(|v| v.try_reserve(more).is_ok()) {
+    if !buffer.data.with_vec(|v| v.try_reserve(more).is_ok()) {
         crate::failure::fail_static("byte buffer allocation failed");
     }
 }
@@ -563,8 +485,8 @@ fn append_json_text(
     /// What may be written past the text itself: `lead`, `trail`, one escape
     /// and the unused end of a word.
     const EXTRA: usize = 32;
-    let from = buffer.data_len;
-    if buffer.data_cap - from < text.len() + EXTRA {
+    let from = buffer.data.len;
+    if buffer.data.cap - from < text.len() + EXTRA {
         reserve_spare(buffer, text.len() + EXTRA);
     }
     // `len` is where the next byte goes, and past it there is always room for
@@ -573,7 +495,7 @@ fn append_json_text(
         // SAFETY: eight bytes are spare past `len`, as above, and `buffer` is
         // exclusively borrowed.
         unsafe {
-            let slot = buffer.data_ptr.add(len).cast::<[u8; 8]>();
+            let slot = buffer.data.ptr.add(len).cast::<[u8; 8]>();
             slot.write_unaligned(word.to_le_bytes());
         }
     };
@@ -601,15 +523,15 @@ fn append_json_text(
             put(buffer, len, escape);
             len += escape_len;
             at += 1;
-            buffer.data_len = len;
-            if buffer.data_cap - len < text.len() - at + EXTRA {
+            buffer.data.len = len;
+            if buffer.data.cap - len < text.len() - at + EXTRA {
                 reserve_spare(buffer, text.len() - at + EXTRA);
             }
         }
     }
     put(buffer, len, trail);
     len += trail_len;
-    buffer.data_len = len;
+    buffer.data.len = len;
     let written = len - from;
     crate::perf_stats!(
         PERF_BYTE_BUFFER_WRITES += 1,
@@ -656,10 +578,10 @@ fn byte_buffer_write_byte_impl(buffer: &mut PithByteBuffer, value: i64) -> i64 {
         return 0;
     }
     crate::perf_stats!(PERF_BYTE_BUFFER_WRITES += 1, PERF_BYTE_BUFFER_WRITE_BYTES += 1);
-    if buffer.data_len < buffer.data_cap {
-        // SAFETY: `data_len < data_cap`, so `data_ptr + data_len` is writable spare capacity.
-        unsafe { *buffer.data_ptr.add(buffer.data_len) = value as u8 };
-        buffer.data_len += 1;
+    if buffer.data.len < buffer.data.cap {
+        // SAFETY: `data.len < data.cap`, so `data.ptr + data.len` is writable spare capacity.
+        unsafe { *buffer.data.ptr.add(buffer.data.len) = value as u8 };
+        buffer.data.len += 1;
         return 1;
     }
     byte_buffer_write_byte_grow(buffer, value as u8);
@@ -675,12 +597,12 @@ pub unsafe extern "C" fn pith_byte_buffer_write_byte(handle: i64, value: i64) ->
 
 #[inline(always)]
 fn byte_buffer_copy_within_impl(buffer: &mut PithByteBuffer, src: i64, len: i64) -> i64 {
-    if src < 0 || len < 0 || (src as usize) >= buffer.data_len {
+    if src < 0 || len < 0 || (src as usize) >= buffer.data.len {
         return 0;
     }
     let src = src as usize;
     let len = len as usize;
-    buffer.with_vec(|data| {
+    buffer.data.with_vec(|data| {
         if data.try_reserve(len).is_err() {
             return 0;
         }
@@ -757,7 +679,7 @@ fn byte_buffer_write_word_impl(buffer: &mut PithByteBuffer, word: i64, count: i6
         PERF_BYTE_BUFFER_WRITES += 1,
         PERF_BYTE_BUFFER_WRITE_BYTES += count as usize,
     );
-    let ok = buffer.with_vec(|data| {
+    let ok = buffer.data.with_vec(|data| {
         if data.try_reserve(8).is_err() {
             return false;
         }
@@ -794,18 +716,18 @@ pub unsafe extern "C" fn pith_byte_buffer_write_word(handle: i64, word: i64, cou
 #[no_mangle]
 pub unsafe extern "C" fn pith_byte_buffer_take_bytes(handle: i64) -> i64 {
     // SAFETY: `handle` is validated by `with_byte_buffer_mut` before borrowing.
-    unsafe { with_byte_buffer_mut(handle, |buf| pith_bytes_from_vec(buf.take_vec())) }.unwrap_or(0)
+    unsafe { with_byte_buffer_mut(handle, |buf| pith_bytes_from_vec(buf.data.take())) }.unwrap_or(0)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn pith_byte_buffer_bytes(handle: i64) -> i64 {
     // SAFETY: `handle` is validated by `with_byte_buffer_ref` before copying its bytes.
-    unsafe { with_byte_buffer_ref(handle, |buf| pith_bytes_from_slice(buf.as_slice())) }.unwrap_or(0)
+    unsafe { with_byte_buffer_ref(handle, |buf| pith_bytes_from_slice(&buf.data)) }.unwrap_or(0)
 }
 
 #[inline(always)]
 fn byte_buffer_string_impl(buffer: &PithByteBuffer) -> *mut i8 {
-    let slice = buffer.as_slice();
+    let slice = &*buffer.data;
     if slice.is_empty() {
         return crate::pith_cstring_empty();
     }
@@ -826,7 +748,7 @@ pub unsafe extern "C" fn pith_byte_buffer_string(handle: i64) -> *mut i8 {
 #[no_mangle]
 pub unsafe extern "C" fn pith_byte_buffer_len(handle: i64) -> i64 {
     // SAFETY: `handle` is validated by `with_byte_buffer_ref` before reading its length.
-    unsafe { with_byte_buffer_ref(handle, |buf| buf.data_len as i64) }.unwrap_or(0)
+    unsafe { with_byte_buffer_ref(handle, |buf| buf.data.len as i64) }.unwrap_or(0)
 }
 
 #[inline(always)]
@@ -834,7 +756,7 @@ fn byte_buffer_get_impl(buffer: &PithByteBuffer, index: i64) -> i64 {
     if index < 0 {
         return 0;
     }
-    buffer.as_slice().get(index as usize).copied().unwrap_or(0) as i64
+    buffer.data.get(index as usize).copied().unwrap_or(0) as i64
 }
 
 #[no_mangle]
@@ -849,7 +771,7 @@ fn byte_buffer_set_impl(buffer: &mut PithByteBuffer, index: i64, value: i64) -> 
         return 0;
     }
     let idx = index as usize;
-    let slice = buffer.as_mut_slice();
+    let slice = &mut *buffer.data;
     if idx >= slice.len() {
         return 0;
     }
@@ -867,5 +789,5 @@ pub unsafe extern "C" fn pith_byte_buffer_set(handle: i64, index: i64, value: i6
 #[no_mangle]
 pub unsafe extern "C" fn pith_byte_buffer_clear(handle: i64) {
     // SAFETY: `handle` is validated by `with_byte_buffer_mut` before clearing.
-    unsafe { with_byte_buffer_mut(handle, |buf| buf.clear()) };
+    unsafe { with_byte_buffer_mut(handle, |buf| buf.data.clear()) };
 }

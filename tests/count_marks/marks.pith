@@ -4,10 +4,25 @@
 struct Item:
     name: String
 
+# a container's mark says what is inside it, at any depth. the destructor has one for
+# each field that it releases
+struct Shelf:
+    items: List[Item]
+    sizes: List[Int]
+    places: Map[String, (Int, Item?)]
+    label: String
+
+struct T:
+    name: String
+
+# it can't here: this `T` is a type parameter, and has nothing to do with the struct
+struct Stack[T]:
+    values: List[T]
+
 mut depth := 0 - 1
 
 fn first_name(items: List[Item]) -> String:
-    # the loop variable borrows each element: the body keeps storage
+    # the loop variable holds no count: the body keeps storage
     for item in items:
         return item.name
     return ""
@@ -28,9 +43,17 @@ fn letters(word: String) -> Int:
             count = count + 1
     return count
 
+fn rename(shelf: Shelf, label: String):
+    # a store in a struct that already exists names the field and its kind
+    shelf.label = label
+
 fn main():
     mut items: List[Item] := []
     items.push(Item(name: "a"))
     label := first_name(items)
     depth = drain(items) + letters(label)
     print(label)
+    shelf := Shelf(items: items, sizes: [1], places: {}, label: "")
+    rename(shelf, label)
+    stack := Stack[T](values: [T(name: label)])
+    print("{shelf.label}{stack.values.len()}")

@@ -1,0 +1,36 @@
+# isolate_call survives an overflow, so whatever the function wrote before it
+# has to be there afterwards, even where a later write would replace it.
+
+struct Progress:
+    mut step: Int
+    mut total: Int
+
+mut stage: Int := 0
+
+fn run(p: Progress, x: Int, y: Int) -> Int:
+    p.step = 1
+    stage = 1
+    p.total = x + y
+    p.step = 2
+    stage = 2
+    return p.total
+
+fn count_up(p: Progress, xs: List[Int]) -> Int:
+    p.total = 0
+    for i in 0..xs.len():
+        p.step = i
+        p.total = p.total + xs[i]
+    p.step = xs.len()
+    return p.total
+
+fn main():
+    p := Progress(0, 0)
+    big := 9223372036854775807
+    message := isolate_call(fn() -> Int => run(p, big, 1))
+    print("{message}: step {p.step}, total {p.total}, stage {stage}")
+    run(p, 3, 4)
+    print("done: step {p.step}, total {p.total}, stage {stage}")
+
+    xs := [5, 6, big, 7]
+    again := isolate_call(fn() -> Int => count_up(p, xs))
+    print("{again}: step {p.step}, total {p.total}")

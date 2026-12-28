@@ -1,14 +1,15 @@
 name: ci
 on:
   push:
-    branches: [main]
+    # the llvm backend is developed on a branch of its own
+    branches: [main, exp/llvm-backend]
   pull_request:
 
-# cancel an older in-flight run on the same PR when new commits land, while
-# letting every push to main run to completion.
+# cancel an older in-flight run on the same PR or branch when new commits land,
+# while letting every push to main run to completion.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 # nothing in ci writes to the repository, so its token is read-only.
 permissions:
@@ -288,7 +289,7 @@ jobs:
         timeout-minutes: 30
         run: |
           # the install is bounded and retried; see the script for why.
-          tooling/ci_install_valgrind.sh
+          tooling/ci_install.sh valgrind
           make memcheck
 
   ir-and-bootstrap:
@@ -340,8 +341,42 @@ jobs:
       - name: memcheck with the box result abi
         timeout-minutes: 30
         run: |
-          tooling/ci_install_valgrind.sh
+          tooling/ci_install.sh valgrind
           make memcheck-result-box
+
+  # the llvm backend, with the oldest llvm it takes and with the newest one in the
+  # runner's archive.
+  llvm:
+    strategy:
+      fail-fast: false
+      matrix:
+        llvm: [19, 22]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: install llvm
+        run: |
+          tooling/ci_install.sh clang-${{ matrix.llvm }} llvm-${{ matrix.llvm }}
+          echo "/usr/lib/llvm-${{ matrix.llvm }}/bin" >> "$GITHUB_PATH"
+
+      - name: build
+        run: cargo build --release
+
+      # neither the modules nor the check depends on the llvm that is installed
+      - name: the pith and rust versions of the backend write the same modules
+        if: matrix.llvm == 22
+        run: make llvm-versions-check
+
+      - name: the test suites on the llvm backend
+        run: make llvm-check
+
+      - name: an installed toolchain finds the backend
+        if: matrix.llvm == 22
+        run: |
+          sh tooling/package_release.sh
+          SMOKE_LLVM=1 sh tooling/smoke_release.sh dist/pith-*.tar.gz
 
   # macOS kqueue reactor and green-thread verification on Apple Silicon.
   macos-green:

@@ -20,17 +20,22 @@ use crate::ir_symbols::{KINDED_RELEASE, RESULT_ARG_RELEASE, RESULT_UNSHARE, TUPL
 use std::collections::BTreeMap;
 
 mod balance;
+mod borrows;
 mod cfg;
 mod domain;
+mod handoff;
 mod ir;
-mod loop_borrows;
+mod join;
+mod report;
 pub(crate) mod untagged_stores;
+mod writes;
 
 #[cfg(test)]
 mod tests;
 
 pub use balance::check_counts;
-pub use loop_borrows::check_loop_borrows;
+pub use handoff::write_handoff;
+pub use report::report;
 pub use untagged_stores::check_untagged_stores;
 
 /// Run all three count/borrow/untagged-store analyses over a single parsed IR
@@ -39,9 +44,9 @@ pub use untagged_stores::check_untagged_stores;
 pub fn check_all(lines: &[&str]) -> (CountReport, Vec<String>, Vec<String>) {
     let parsed = ir::ParsedIr::parse(lines);
     let report = balance::check_counts_parsed(&parsed);
-    let loop_problems = loop_borrows::check_loop_borrows_parsed(&parsed);
+    let borrow_problems = borrows::check_borrows(&parsed);
     let untagged_problems = untagged_stores::check_untagged_stores_parsed(&parsed);
-    (report, loop_problems, untagged_problems)
+    (report, borrow_problems, untagged_problems)
 }
 
 /// Retains are `b` in the ownership table; the checker knows them by name.
@@ -79,6 +84,9 @@ pub(super) const SCALAR_KINDS: &[&str] = &[
 /// Synthetic callee sentinel used when checking indirect `calli`/`callc` calls.
 pub(super) const CALLI_CALLEE: &str = "<calli>";
 
+/// Runtime calls that end the process, so nothing after one runs.
+pub(super) const NEVER_RETURN: &[&str] = &["exit", "skip_test", "pith_runtime_error", "pith_main_error_exit"];
+
 /// Instructions that produce a plain (uncounted) register value in the consumer.
 /// Kept strictly in sync with `ir_consumer/lower/mod.rs`.
 pub(super) const PLAIN_OPS: &[&str] = &[
@@ -107,18 +115,6 @@ pub(super) fn is_emitted_release(callee: &str) -> bool {
 /// the caller owns alone (`ir_emit_result_box_unshare`).
 pub(super) fn is_emitted_unshare(callee: &str) -> bool {
     callee.contains(RESULT_UNSHARE)
-}
-
-/// A kind a generic body left unsubstituted, such as `T`: it may be counted
-/// or not, so the checker can't settle a count on it.
-pub(super) fn kind_of_text(kind: &str) -> &str {
-    let unsubstituted =
-        kind.len() <= 2 && kind.chars().next().is_some_and(|c| c.is_ascii_uppercase());
-    if unsubstituted {
-        "unknown"
-    } else {
-        kind
-    }
 }
 
 pub(super) fn is_counted(kind: &str) -> bool {

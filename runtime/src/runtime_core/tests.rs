@@ -17,7 +17,7 @@ unsafe fn heap_refcount(s: *const i8) -> u32 {
 }
 
 unsafe fn text(s: *const i8) -> String {
-    let len = string::pith_cstring_len(s) as usize;
+    let len = unsafe { string::pith_cstring_len(s) } as usize;
     let bytes = unsafe { std::slice::from_raw_parts(s as *const u8, len) };
     String::from_utf8_lossy(bytes).into_owned()
 }
@@ -213,6 +213,31 @@ fn struct_without_weak_refs_frees_on_last_strong_release() {
         pith_struct_release(s);
         assert_eq!(struct_counts(s).0, 1);
         pith_struct_release(s); // frees; magic scrubbed. no leak, no crash.
+    }
+}
+
+/// Only the fields may differ between the two ways to allocate a struct: a
+/// recycled block has to come back with a new header either way.
+#[test]
+fn a_struct_without_set_fields_still_gets_a_new_header() {
+    extern "C" fn dtor(_: i64) {}
+    let header = |s: i64| unsafe { ((s as usize - STRUCT_HEADER) as *const [u64; STRUCT_HEADER / 8]).read() };
+    for fields in [1, 4, 5, 28, 29, 100] {
+        unsafe {
+            for _ in 0..2 {
+                let (zeroed, unset) = (pith_struct_alloc(fields), pith_struct_alloc_unset(fields));
+                assert_eq!(header(unset), header(zeroed));
+                for field in 0..fields as usize {
+                    assert_eq!((zeroed as *const i64).add(field).read(), 0);
+                    (unset as *mut i64).add(field).write(-1);
+                    (zeroed as *mut i64).add(field).write(-1);
+                }
+                for s in [zeroed, unset] {
+                    pith_struct_set_dtor(s, dtor as *const () as usize as i64);
+                    pith_struct_release(s);
+                }
+            }
+        }
     }
 }
 
@@ -761,7 +786,12 @@ fn cstring_and_list_buf_pools_recycle_and_scrub_magic() {
             assert_eq!(pith_list_len(l), 2);
             pith_list_release_handle(l.ptr as i64);
         }
-        pith_cstring_release(s2);
+        // the release generated code finishes itself frees the same way.
+        pith_cstring_release_last(s2);
+        assert_eq!((base1 as *const u32).read(), 0);
+        let s3 = pith_copy_bytes_to_cstring(b"value-13579");
+        assert_eq!((s3, heap_refcount(s3)), (s1, 1));
+        pith_cstring_release(s3);
     }
 }
 

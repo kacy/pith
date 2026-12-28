@@ -1,0 +1,201 @@
+# function_check.pith - what the balance rule knows about one function, whichever
+# path it follows
+
+from domain import BORROWED, MAYBE_NULL, OWNED, RESULT_SHELL, SHELL, STACK_CLOSURE, STACK_SHELL, State
+from facts import Facts
+from marked_ir import Function, MarkedIr
+
+pub enum SlotClass:
+    ## the cleanup releases it, or it is a global: it holds one count or a null
+    Holder
+    ## a counted slot that holds no count of its own
+    View
+    Scalar
+    ## a temp of the emitter's with no mark: it carries whatever was stored
+    Carrier
+
+pub struct FunctionCheck:
+    pub facts: Facts
+    pub ir: MarkedIr
+    pub function: Function
+    ## unmarked slots that only hold plain values
+    scalar_temps: Set[String]
+    ## the constant in each register that an `iconst` sets
+    pub constants: Map[String, String]
+    ## registers that a retain or a release names. the emitter counts these, even
+    ## where a generic body left their kind open.
+    pub counted_registers: Set[String]
+    ## the slots that the function stores to
+    pub stored_slots: Set[String]
+    ## objects an `rcall` made for a plain payload, which hold a count only when the
+    ## call failed
+    pub plain_payloads: Set[String]
+    ## the problems: counts given up that the path did not hold, and all others
+    pub over_releases: List[String]
+    pub problems: List[String]
+    ## what two paths do not agree on, when that is why the function can't be checked
+    pub join_detail: String
+    ## the instruction that made each object, for messages
+    origins: Map[String, List[String]]
+    ## the instruction that runs now, and the register it sets
+    pub current: List[String]
+    pub target: String
+    ## how many fields were read so far
+    pub reads: Int
+
+## get ready to check a function.
+pub fn new_function_check(facts: Facts, ir: MarkedIr, function: Function) -> FunctionCheck:
+    mut check := FunctionCheck(
+        facts: facts,
+        ir: ir,
+        function: function,
+        scalar_temps: {},
+        constants: {},
+        counted_registers: {},
+        stored_slots: {},
+        plain_payloads: {},
+        over_releases: [],
+        problems: [],
+        join_detail: "",
+        origins: {},
+        current: [],
+        target: "",
+        reads: 0
+    )
+    check.scalar_temps = check.find_scalar_temps()
+    for words in function.body:
+        match words[0]:
+            "call" =>
+                if words.len() > 5 and (facts.retains.contains(words[2]) or facts.releases.contains(words[2])):
+                    check.counted_registers.add(words[5])
+            "store" =>
+                if words.len() > 2:
+                    check.stored_slots.add(words[1])
+            "iconst" =>
+                if words.len() > 2:
+                    check.constants[words[1]] = words[2]
+            _ => continue
+    check.count_what_carriers_hold()
+    return check
+
+impl FunctionCheck:
+    ## a value stored in an unmarked slot is counted when a counted register is
+    ## loaded from the slot.
+    fn count_what_carriers_hold():
+        mut slots: Set[String] := {}
+        for words in self.function.body:
+            if words[0] == "load" and words.len() > 2 and self.counted_registers.contains(words[1]):
+                if self.function.kinds.get(words[2]).unwrap_or("unknown") == "unknown":
+                    slots.add(words[2])
+        for words in self.function.body:
+            if words[0] == "store" and words.len() > 2 and slots.contains(words[1]):
+                self.counted_registers.add(words[2])
+
+    ## the kind of a global or a marked local, or none.
+    pub fn kind_of(name: String) -> String?:
+        if let kind = self.ir.globals.get(name):
+            return kind
+        return self.function.kinds.get(name)
+
+    ## whether a kind says that a value has no count.
+    fn is_plain(kind: String) -> Bool:
+        return kind != "unknown" and not self.facts.is_counted(kind)
+
+    ## the unmarked slots that only ever get plain values, such as the flag of a
+    ## short-circuit `and`.
+    fn find_scalar_temps() -> Set[String]:
+        mut plain: Set[String] := {}
+        mut loads: List[(String, String)] := []
+        mut stores: Map[String, List[String]] := {}
+        for words in self.function.body:
+            op := words[0]
+            count := words.len()
+            if op == "load":
+                if count > 2:
+                    if let kind = self.kind_of(words[2]):
+                        if self.is_plain(kind):
+                            plain.add(words[1])
+                    else:
+                        loads.push((words[1], words[2]))
+            elif op == "store":
+                if count > 2 and self.kind_of(words[1]) == none:
+                    stores.get_or_insert(words[1], []).push(words[2])
+            elif op == "call" or op == "callc" or op == "calli":
+                if count > 3 and self.is_plain(words[3]):
+                    plain.add(words[1])
+            elif op == "field":
+                if count > 4 and self.is_plain(words[4]):
+                    plain.add(words[1])
+            elif op != "strref" and count > 1 and self.facts.plain_ops.contains(op):
+                plain.add(words[1])
+        mut scalars: Set[String] := {}
+        while true:
+            for load in loads:
+                if scalars.contains(load.1):
+                    plain.add(load.0)
+            before := scalars.len()
+            for slot, registers in stores:
+                if not scalars.contains(slot) and has_all(plain, registers):
+                    scalars.add(slot)
+            if scalars.len() == before:
+                return scalars
+        return scalars
+
+    ## what a slot can hold.
+    pub fn class_of(name: String) -> SlotClass:
+        if let kind = self.ir.globals.get(name):
+            return if self.facts.is_counted(kind): SlotClass.Holder else: SlotClass.Scalar
+        if self.function.owns.contains(name):
+            return SlotClass.Holder
+        if let kind = self.function.kinds.get(name):
+            if kind == "unknown":
+                return SlotClass.Carrier
+            return if self.facts.is_counted(kind): SlotClass.View else: SlotClass.Scalar
+        return if self.scalar_temps.contains(name): SlotClass.Scalar else: SlotClass.Carrier
+
+    ## the unmarked slots that the function stores to, except those with plain values.
+    pub fn temps() -> Set[String]:
+        mut temps: Set[String] := {}
+        for slot in self.stored_slots:
+            if self.class_of(slot) == SlotClass.Carrier:
+                temps.add(slot)
+        return temps
+
+    ## the instruction that made an object, or `other` for one that was there at the
+    ## start.
+    pub fn origin(object: String, other: String) -> String:
+        if let words = self.origins.get(object):
+            return words.join(" ")
+        return other
+
+    ## the object that the current instruction makes, named by the register it sets.
+    pub fn new_object(state: State, count: Int) -> String:
+        object := "r{self.target}"
+        mut is_in_slot := false
+        for _, held in state.slots:
+            if held == object:
+                is_in_slot = true
+                break
+        if not is_in_slot:
+            self.drop_old_object(state, object)
+        state.counts[object] = count
+        state.forget(object, MAYBE_NULL)
+        self.origins[object] = self.current
+        return object
+
+    ## the register's last value is gone when its instruction runs again.
+    fn drop_old_object(state: State, object: String):
+        count := state.count(object)
+        if count > 0:
+            self.problems.push("a count is still held when `{self.origin(object, "")}` runs again (leak)")
+        if count == 0 and state.is(object, STACK_SHELL):
+            for field in state.fields_with(object, OWNED):
+                self.problems.push("stack shell `{object}` still holds owned field `{field}` when `{self.origin(object, object)}` runs again (leak)")
+        state.forget(object, SHELL + RESULT_SHELL + STACK_SHELL + STACK_CLOSURE)
+        state.forget_fields(object, OWNED + BORROWED)
+
+fn has_all(set: Set[String], names: List[String]) -> Bool:
+    for name in names:
+        if not set.contains(name):
+            return false
+    return true

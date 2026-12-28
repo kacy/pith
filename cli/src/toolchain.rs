@@ -99,16 +99,19 @@ pub(crate) fn installed_lib(name: &str) -> Option<String> {
     path.exists().then(|| path.to_string_lossy().into_owned())
 }
 
+/// The program that an environment variable names, if it is set.
+pub(crate) fn program_from_env(name: &str) -> Result<Option<String>, String> {
+    match env::var(name) {
+        Ok(path) if Path::new(&path).exists() => Ok(Some(path)),
+        Ok(path) => Err(format!("{name} is set to {path}, which does not exist")),
+        Err(_) => Ok(None),
+    }
+}
+
 /// Find the self-hosted compiler executable.
 pub(crate) fn find_self_hosted_compiler() -> Result<String, String> {
-    if let Ok(path) = env::var("PITH_SELF_HOST") {
-        if Path::new(&path).exists() {
-            return Ok(path);
-        }
-        return Err(format!(
-            "PITH_SELF_HOST is set to {}, which does not exist",
-            path
-        ));
+    if let Some(path) = program_from_env("PITH_SELF_HOST")? {
+        return Ok(path);
     }
     if let Some(path) = installed_lib("pith_main") {
         return Ok(path);

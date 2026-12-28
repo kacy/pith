@@ -47,6 +47,24 @@ const STRUCT_ALLOC_HOOKS: u8 =
 /// work is out of line.
 #[no_mangle]
 pub unsafe extern "C" fn pith_struct_alloc(num_fields: i64) -> i64 {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { struct_alloc::<true>(num_fields) }
+}
+
+/// `pith_struct_alloc` for generated code that stores every field right after
+/// the call. The fields hold whatever the block held before.
+///
+/// # Safety
+/// The caller must store all `num_fields` fields before anything reads the
+/// struct, releases it or can switch tasks.
+#[no_mangle]
+pub unsafe extern "C" fn pith_struct_alloc_unset(num_fields: i64) -> i64 {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { struct_alloc::<false>(num_fields) }
+}
+
+#[inline(always)]
+unsafe fn struct_alloc<const ZERO: bool>(num_fields: i64) -> i64 {
     let switches = crate::switches::get();
     if switches & (STRUCT_ALLOC_HOOKS | crate::switches::STRUCT_POOL) == crate::switches::STRUCT_POOL
         && (1..=STRUCT_POOL_MAX_FIELDS).contains(&num_fields)
@@ -57,7 +75,7 @@ pub unsafe extern "C" fn pith_struct_alloc(num_fields: i64) -> i64 {
             return struct_alloc_miss(size);
         }
         // SAFETY: `base` is an unowned block of `STRUCT_HEADER + size` bytes.
-        return unsafe { struct_init::<true>(base, size) };
+        return unsafe { struct_init::<ZERO>(base, size) };
     }
     // SAFETY: Preconditions forwarded from caller.
     unsafe { struct_alloc_slow(num_fields, switches) }
@@ -127,7 +145,8 @@ unsafe fn struct_alloc_slow(num_fields: i64, switches: u8) -> i64 {
 ///
 /// # Safety
 /// `base` must be an unowned, 8-aligned block of `STRUCT_HEADER + size` bytes,
-/// `size` a non-zero multiple of 8. Without `ZERO` the fields must be zero.
+/// `size` a non-zero multiple of 8. Without `ZERO` the fields must be zero
+/// already, or the caller must store all of them.
 #[inline(always)]
 unsafe fn struct_init<const ZERO: bool>(base: *mut u8, size: usize) -> i64 {
     // SAFETY: Every write stays inside the block the caller hands over.

@@ -1,0 +1,507 @@
+# lowering_test.pith - what the text of the modules has to say, and above all where
+# a check may be missing
+#
+# LLVM_HANDOFF names a directory with the `runtime.txt` and `prelude.ll` that the
+# caller of the backend writes. `make llvm-versions-check` makes one and runs these.
+# none of them needs llvm: `make llvm-check` runs the programs.
+
+import std.fs as fs
+from ir_text import ir_lines, lines_of
+from loops import MAX_BATCHED_LINES
+from modules import ModuleWriter, new_module_writer
+from program import read_program
+from runtime_info import KEEPS_HEADERS, KEEPS_LISTS, RuntimeInfo, parse_runtime_info
+
+# `t = t + xs[i]`
+SUM := "load 10 xs; load 11 i; call 12 pith_list_get_value_strict int 2 10 11; load 13 t; addc 14 13 12; store t 14; "
+
+# `ys[i] = i`
+PUT := "load 20 ys; load 21 i; call 22 pith_list_set_scalar_strict void 3 20 21 21; "
+
+# `i = i + 1`
+STEP := "load 90 i; iconst 91 1; addnsw 92 90 91; store i 92; "
+
+# the blank that ends one instruction and starts the next in the texts here
+NEXT := "; "
+
+# the kinds of code a loop is split into. `O` is the poll between batches, `T` the
+# test ahead of one, `S` and `R` the scan, `F` and `V` the copies of the loop with
+# checks left out, and `L` is all other code.
+KINDS := ["O", "T", "S", "R", "F", "V", "L"]
+
+# what the runtime crate says, with some build options set to other values.
+fn runtime_with(options: Map[String, Int]) -> RuntimeInfo!:
+    directory := env("LLVM_HANDOFF")
+    if directory == "":
+        fail "LLVM_HANDOFF is not set; run make llvm-versions-check"
+    mut lines: List[String] := []
+    for line in lines_of(fs.read("{directory}/runtime.txt")!):
+        words := line.split(" ")
+        if words[0] == "option" and options.contains_key(words[1]):
+            lines.push("option {words[1]} {options[words[1]]}")
+        else:
+            lines.push(line)
+    return parse_runtime_info(lines.join("\n"), fs.read("{directory}/prelude.ll")!)!
+
+fn modules_of(ir: String, options: Map[String, Int]) -> ModuleWriter!:
+    lines := ir_lines(ir.replace(NEXT, "\n"))
+    return new_module_writer(read_program(lines, runtime_with(options)!)!)!
+
+fn is_refused(ir: String) -> Bool:
+    writer := modules_of(ir, {"shards": 1})
+    return writer.is_err
+
+# the part of a text ahead of the first `mark`, or all of it.
+fn ahead_of(text: String, mark: String) -> String:
+    if let parts = text.split_once(mark):
+        return parts.0
+    return text
+
+# the text of a whole program in one module, without the source lines.
+fn emitted(ir: String, options: Map[String, Int]) -> String!:
+    options["shards"] = 1
+    writer := modules_of(ir, options)!
+    assert_eq(writer.modules.len(), 1)
+    mut lines: List[String] := []
+    for line in lines_of(writer.text(0)):
+        lines.push(ahead_of(line, ", !dbg !"))
+    return lines.join("\n") + "\n"
+
+# the definition of the program's function `name`.
+fn definition(text: String, name: String) -> String!:
+    for part in text.split("\ndefine "):
+        if ahead_of(part, "\n").contains("@\"p.{name}\"("):
+            return ahead_of(part, "\n}")
+    fail "{name} is not defined"
+
+# `f(xs, ys, n)`, called by a `main` that passes zeros.
+fn program(body: String) -> String:
+    f := "func f 3 int; param xs word; param ys word; param n word; iconst 1 0; store t 1; {body}label done; load 98 t; ret 98; endfunc; "
+    return "global shared 0; {f}func main 0 int; iconst 1 0; call 2 f int 3 1 1 1; ret 2; endfunc; "
+
+# `f` with `while i < n` around `body` and `step`.
+fn looping(body: String, step: String) -> String:
+    top := "store i 1; label top; load 2 i; load 3 n; lt 4 2 3; brif 4 body done; label body; "
+    return program("{top}{body}{step}jmp top; ")
+
+fn lowered(ir: String) -> String!:
+    return definition(emitted(ir, {})!, "f")!
+
+# the part of `f` that is of one kind.
+fn part(f: String, kind: String) -> String:
+    mut inside := false
+    mut lines: List[String] := []
+    for line in f.split("\n"):
+        if line.starts_with("\""):
+            inside = line.starts_with("\"{kind}")
+        if inside:
+            lines.push(line + "\n")
+    return lines.join("")
+
+# the kinds of code that jump to one kind.
+fn ways_into(f: String, kind: String) -> String:
+    mut ways: List[String] := []
+    for from_kind in KINDS:
+        if from_kind != kind and part(f, from_kind).contains("label %\"{kind}."):
+            ways.push(from_kind)
+    return ways.join("")
+
+fn times(text: String, what: String) -> Int:
+    return text.split(what).len() - 1
+
+fn bounds_checks(text: String) -> Int:
+    return times(text, "@pith.list_get_strict") + times(text, "@pith.list_settable(")
+
+fn overflow_checks(text: String) -> Int:
+    return times(text, ".with.overflow.i64(")
+
+# whether a line of `text` has all of these in it.
+fn has_line(text: String, needed: List[String]) -> Bool:
+    for line in text.split("\n"):
+        mut all := true
+        for each in needed:
+            all = all and "{line}\n".contains(each)
+        if all:
+            return true
+    return false
+
+# the first word of the first line that has `what`, which is the value it makes.
+fn value_of(text: String, what: String) -> String!:
+    for line in text.split("\n"):
+        if line.contains(what):
+            return ahead_of(line.trim(), " ")
+    fail "no line has {what}"
+
+# the labels a jump can go to.
+fn labels_in(jump: String) -> List[String]:
+    mut labels: List[String] := []
+    parts := jump.split("label %")
+    for text in parts.slice(1, parts.len()):
+        labels.push(ahead_of(ahead_of(text, ","), " ").replace("\"", ""))
+    return labels
+
+# whether every way around a loop polls. a copy of a loop goes back to its own start
+# only until its batch ends, so what counts is the way out of the batch.
+fn polls(f: String) -> Bool:
+    mut ways: Map[String, List[String]] := {}
+    mut label := "entry"
+    mut has_poll := false
+    mut last := ""
+    mut lines := f.split("\n")
+    lines.push(":")
+    for line in lines.slice(2, lines.len()):
+        if not line.ends_with(":"):
+            has_poll = has_poll or line.contains("@pith.safepoint(")
+            last = line
+            continue
+        if not has_poll:
+            labels := labels_in(last)
+            is_batched := last.ends_with(", !prof !24")
+            ways[label] = if is_batched: labels.slice(1, labels.len()) else: labels
+        label = line.substring(0, line.len() - 1).replace("\"", "")
+        has_poll = false
+        last = ""
+    # drop blocks that lead nowhere until none is left, or only a cycle is
+    mut before := -1
+    while ways.len() != before:
+        before = ways.len()
+        for name in ways.keys():
+            mut goes_on := false
+            for next in ways[name]:
+                goes_on = goes_on or ways.contains_key(next)
+            if not goes_on:
+                ways.remove(name)
+    return ways.len() == 0
+
+test "a read goes unchecked only where the batch was tested":
+    f := lowered(looping(SUM, STEP))!
+    assert_eq(bounds_checks(part(f, "F")), 0)
+    assert_eq(bounds_checks(part(f, "L")), 1)
+    assert_eq(ways_into(f, "F"), "T")
+    # the batch ends inside the list and does not start below zero
+    tested := part(f, "T")
+    length := value_of(tested, "@pith.list_len8(")!
+    assert(has_line(tested, ["@llvm.smin.i64(", "i64 {length})\n"]))
+    assert(has_line(tested, ["icmp sge i64", ", 0\n"]))
+
+# `f`, reading `xs` at the counter plus or minus an offset.
+fn reading_at(op: String, by: Int) -> String!:
+    read := "call 12 pith_list_get_value_strict int 2 10 16; "
+    return lowered(looping("load 10 xs; load 11 i; iconst 15 {by}; {op} 16 11 15; {read}", STEP))!
+
+test "an index ahead of or behind the counter moves the test":
+    ahead := reading_at("addc", 2)!
+    assert_eq(bounds_checks(part(ahead, "F")), 0)
+    assert(has_line(part(ahead, "T"), ["sub nsw i64", ", 2\n"]))
+    behind := reading_at("subc", 3)!
+    assert_eq(bounds_checks(part(behind, "F")), 0)
+    assert(has_line(part(behind, "T"), ["icmp sge", ", 3\n"]))
+    # an offset that could pass the end of the integers proves nothing
+    far := reading_at("addc", 1_099_511_627_776)!
+    assert_eq(bounds_checks(part(far, "F")), 1)
+
+test "a float is read from its list as one":
+    for kind, i in ["float", "int"]:
+        f := lowered(program("load 1 xs; load 2 n; call 3 pith_list_get_value_strict {kind} 2 1 2; store t 3; "))!
+        assert(f.contains(["call double @pith.list_get_strict_float(", "call i64 @pith.list_get_strict("][i]))
+
+test "a push is inline, and one that hands over the value is a call":
+    for name, i in ["pith_list_push_value", "pith_list_push_value_owned"]:
+        f := lowered(program("load 1 xs; load 2 n; call 3 {name} void 2 1 2; "))!
+        assert(f.contains(["call void @pith.list_push(i64", "call void @pith_list_push_value_owned(i64"][i]))
+
+test "a store goes unchecked only into a list of plain words":
+    f := lowered(looping(PUT, STEP))!
+    assert_eq(bounds_checks(part(f, "F")), 0)
+    assert_eq(bounds_checks(part(f, "L")), 1)
+    # no passes at all for a list whose elements it would have to release
+    tested := part(f, "T")
+    plain := value_of(tested, "@pith.list_plain(")!
+    assert(has_line(tested, ["select i1 {plain}, ", ", i64 0\n"]))
+
+test "a loop that can change the list keeps its bounds checks":
+    owned := "load 30 ys; load 31 n; call 32 pith_list_set_value_owned_strict void 3 30 31 31; "
+    for body in [
+        # the list is replaced
+        "{SUM}load 30 ys; store xs 30; ",
+        # a store that may free it, at an index nothing is known of
+        "{SUM}{owned}",
+        # the index is not the counter, or it is multiplied
+        SUM.replace("load 11 i", "load 11 n"),
+        SUM.replace("load 11 i; ", "load 15 i; mulc 11 15 15; "),
+        # another task may replace the list
+        SUM.replace("load 10 xs", "load 10 shared")
+    ]:
+        f := lowered(looping(body, STEP))!
+        for kind in ["F", "V"]:
+            if part(f, kind) != "":
+                assert_eq(bounds_checks(part(f, kind)), bounds_checks(part(f, "L")))
+
+test "a loop without a plain counter runs checked":
+    in_global := looping(SUM, STEP).replace(" i; ", " shared; ").replace("store i ", "store shared ")
+    for ir in [
+        # it steps by two, down, twice, in one arm, or never
+        looping(SUM, STEP.replace("iconst 91 1", "iconst 91 2")),
+        looping(SUM, STEP.replace("iconst 91 1", "iconst 91 -1")),
+        looping(SUM, STEP + STEP.replace("9", "8")),
+        looping(SUM, "load 30 n; brif 30 yes no; label yes; {STEP}label no; "),
+        looping(SUM, ""),
+        # it sets the counter as well, or moves its bound
+        looping("{SUM}load 30 n; store i 30; ", STEP),
+        looping("{SUM}load 30 t; store n 30; ", STEP),
+        # it counts in a global, or up to one
+        in_global,
+        looping(SUM, STEP).replace("load 3 n", "load 3 shared"),
+        # it calls a closure, or grows a list
+        looping("{SUM}load 30 n; callc 31 30 int 0; ", STEP),
+        looping("{SUM}load 30 xs; call 31 pith_list_push_value void 2 30 30; ", STEP),
+        # a value of it is used after it, or it has a second way in
+        looping(SUM, STEP).replace("load 98 t; ret 98", "ret 2"),
+        looping(SUM, STEP).replace("label top", "load 40 n; brif 40 body top; label top")
+    ]:
+        f := lowered(ir)!
+        assert_eq(part(f, "O") + part(f, "F") + part(f, "V"), "")
+        assert(polls(f))
+
+test "only a short loop gets another copy":
+    for lines in [MAX_BATCHED_LINES - 40, MAX_BATCHED_LINES]:
+        f := lowered(looping(SUM + "load 30 n; ".repeat(lines), STEP))!
+        assert_eq(f.contains("\"F.top\":"), lines < MAX_BATCHED_LINES)
+        assert(f.contains("\"O.top\":") and polls(f))
+
+# the code of a block outside the copies of a loop.
+fn block(f: String, label: String) -> String:
+    return ahead_of(f.split("\"L.{label}\":\n")[1], "\n\"")
+
+test "a loop polls after each pass that called something":
+    call := "load 31 xs; callc 32 31 int 0; "
+    f := lowered(looping("load 30 t; brif 30 rare on; label rare; {call}jmp on; label on; ", STEP))!
+    assert(block(f, "top").contains("store i1 false, ptr %\"c.top\""))
+    assert(block(f, "rare").contains("store i1 true, ptr %\"c.top\""))
+    assert(block(f, "on").contains("load i1, ptr %\"c.top\"") and block(f, "on").contains("@pith.safepoint_if("))
+    assert_eq(part(f, "T") + part(f, "F"), "")
+    assert(polls(f))
+    # with a call on every way, each pass polls as it always did
+    always := lowered(looping(call, STEP))!
+    assert(not always.contains("\"O.top\":") and polls(always))
+
+test "a string that a loop only reads is looked at once":
+    byte := "load 10 xs; load 11 i; call 12 byte_at int 2 10 11; store t 12; "
+    read := "{byte}load 20 xs; call 21 string_len int 1 20; load 31 ys; callc 32 31 int 0; "
+    f := lowered(looping(read, STEP))!
+    assert_eq(times(f, "@pith.str_view("), 1)
+    assert(part(f, "L").contains("@pith.str_byte(\{ptr, i64} %"))
+    assert(part(f, "L").contains("load \{ptr, i64}, ptr %\"w.xs\""))
+    # one that the loop sets is looked at in each pass
+    set := lowered(looping("{read}load 40 ys; store xs 40; ", STEP))!
+    assert(not set.contains("%\"w.xs\"") and part(set, "L").contains("@pith.str_view("))
+    # one that is set before the loop is looked at once more there
+    ahead := lowered(looping(read, STEP).replace("store i 1; ", "store i 1; load 40 ys; store xs 40; "))!
+    assert(ahead.split("ptr %\"x.xs\", align 8\n  %v")[1].contains("ptr %\"w.xs\""))
+    assert_eq(times(ahead, "@pith.str_view("), 2)
+
+test "only the inner of two loops is batched":
+    step := STEP.replace("9", "7").replace("load 70 i", "load 70 j").replace("store i", "store j")
+    inner := "iconst 40 0; store j 40; label in; load 41 j; load 42 n; lt 43 41 42; brif 43 inner outer; label inner; "
+    f := lowered(looping("{inner}{step}jmp in; label outer; ", STEP))!
+    assert(f.contains("\"O.in\":") and not f.contains("\"O.top\":"))
+    assert(polls(f))
+
+test "every loop polls unless the build asks for none":
+    for body in ["", SUM, PUT, "load 30 t; brif 30 done on; label on; "]:
+        ir := looping(body, STEP)
+        f := lowered(ir)!
+        assert(f.contains("\"O.top\":") and polls(f))
+        assert(not definition(emitted(ir, {"preempt": 0})!, "f")!.contains("@pith.safepoint("))
+
+test "arithmetic goes unchecked only when the whole batch fits":
+    f := lowered(looping("load 30 i; iconst 31 3; mulc 32 30 31; load 33 t; addc 34 32 33; store t 34; ", STEP))!
+    assert_eq(overflow_checks(part(f, "F")), 0)
+    assert_eq(overflow_checks(part(f, "L")), 2)
+    assert_eq(ways_into(f, "F"), "T")
+    # the sizes saturate, so a product too large for the test can't pass it
+    tested := part(f, "T")
+    assert(tested.contains("@llvm.umul.with.overflow.i64(") and tested.contains("@llvm.uadd.sat.i64("))
+    assert(tested.contains("select i1 ") and tested.contains(", i64 -1, i64 "))
+    # what a list holds is unknown until it is read, and a value that grows by itself
+    # has no bound
+    for body in [SUM, "load 30 t; addc 31 30 30; store t 31; "]:
+        assert_eq(overflow_checks(part(lowered(looping(body, STEP))!, "F")), 1)
+
+# `f` with `write[i] = read[i] * 3` in its loop.
+fn scaling(read: String, write: String) -> String:
+    product := "load 10 {read}; load 11 i; call 12 pith_list_get_value_strict int 2 10 11; iconst 13 3; mulc 14 12 13; "
+    return looping("{product}load 15 {write}; load 16 i; call 17 pith_list_set_scalar_strict void 3 15 16 14; ", STEP)
+
+test "a scan covers only elements the loop has not written":
+    f := lowered(scaling("xs", "ys"))!
+    assert_eq(overflow_checks(part(f, "V")) + bounds_checks(part(f, "V")), 0)
+    assert_eq(ways_into(f, "V"), "R")
+    assert_eq(ways_into(f, "R"), "S")
+    assert(part(f, "R").contains("@pith.largest("))
+    # two names for one list would let a store change what the scan read
+    tested := part(f, "S")
+    differ := value_of(tested, "icmp ne ptr")!
+    assert(has_line(tested, ["and i1 ", ", {differ}\n"]))
+    # what the scan promises must not become undefined behaviour
+    assert(not part(f, "V").contains("mul nsw"))
+    # a function of the program's own called `max` could store to either list
+    own := "func max 2 int; param a word; param b word; load 1 a; load 2 b; brif 1 store done; label store; "
+    stores := "call 3 pith_list_set_scalar_strict void 3 1 2 2; jmp done; label done; ret 2; endfunc; "
+    calls := scaling("xs", "ys").replace(STEP, "call 40 max int 2 16 14; {STEP}")
+    assert_eq(part(lowered("{calls}{own}{stores}")!, "V"), "")
+    # here each pass reads what the one before it wrote
+    behind := scaling("xs", "xs").replace("load 11 i; ", "load 18 i; iconst 19 1; subc 11 18 19; ")
+    assert_eq(part(lowered(behind)!, "V"), "")
+
+test "arithmetic and division keep their checks":
+    sums := "load 30 n; load 31 t; addc 32 30 31; subc 33 32 31; mulc 34 33 30; "
+    f := lowered(program("{sums}div 35 34 30; mod 36 35 30; store t 36; "))!
+    for check in ["@llvm.sadd.with.overflow", "@llvm.ssub.with.overflow", "@llvm.smul.with.overflow", "@pith.div(", "@pith.mod("]:
+        assert_eq(times(f, check), 1)
+    assert_eq(times(f, runtime_with({})!.trap), 3)
+
+# `f`, making a struct of two fields and then running `stores`.
+fn making(stores: String) -> String!:
+    return lowered(program("load 30 n; iconst 31 2; call 32 pith_struct_alloc int 1 31; {stores}"))!
+
+test "only a struct that is filled at once skips the zeroing":
+    full := making("sstore 32 0 30; sstore 32 1 30; ")!
+    assert(full.contains("@pith_struct_alloc_unset(i64 2)"))
+    for stores in [
+        # a field is missing, or set twice
+        "", "sstore 32 0 30; ", "sstore 32 1 30; ", "sstore 32 0 30; sstore 32 0 30; ",
+        # something runs in between, or a store is to another struct
+        "sstore 32 0 30; call 33 pith_list_len int 1 31; sstore 32 1 30; ",
+        "sstore 32 0 30; sstore 30 1 30; "
+    ]:
+        f := making(stores)!
+        assert(not f.contains("alloc_unset") and f.contains("@pith_struct_alloc("))
+
+test "a variant without fields is looked up inline":
+    f := lowered(program("iconst 30 1; call 31 pith_unit_variant struct:E 1 30; store t 31; "))!
+    assert(f.contains("call i64 @pith.unit_variant(i64 1)"))
+
+test "only a function that leaves headers alone is marked":
+    # a name, what it does, and the mark on a call to it
+    functions := [
+        ("reads", "load 1 a; load 2 b; call 3 pith_list_get_value_strict int 2 1 2; ret 3; ", KEEPS_HEADERS),
+        ("calls_reads", "load 1 a; call 2 reads int 2 1 1; ret 2; ", KEEPS_HEADERS),
+        ("drops_text", "load 1 a; call 2 pith_cstring_release void 1 1; ret 1; ", KEEPS_LISTS),
+        ("grows", "load 1 a; call 2 pith_list_push_value void 2 1 1; ret 1; ", ""),
+        ("calls_grows", "load 1 a; call 2 grows int 2 1 1; ret 2; ", ""),
+        ("replaces", "load 1 a; load 2 b; call 3 pith_list_set_value_owned_strict void 3 1 2 2; ret 1; ", ""),
+        ("drops_struct", "load 1 a; call 2 pith_struct_release void 1 1; ret 1; ", ""),
+        ("runs_pointer", "load 1 a; calli 2 1 int 0; ret 2; ", ""),
+        ("runs_parameter", "load 1 b; call 2 a int 1 1; ret 2; ", "")
+    ]
+    mut ir := ""
+    mut calls := ""
+    for function, i in functions:
+        # long enough that none is taken for a plain name for what it calls
+        ir = ir + "func {function.0} 2 int; param a word; param b word; iconst 9 0; store t 9; {function.1}endfunc; "
+        calls = calls + "call {i + 10} {function.0} int 2 0 0; "
+    text := emitted("{ir}func main 0 int; iconst 0 0; {calls}ret 0; endfunc; ", {})!
+    parts := text.split("\ndefine ")
+    for function in functions:
+        for line in parts[parts.len() - 1].split("\n"):
+            if line.contains("@\"p.{function.0}\"("):
+                assert_eq(line.substring(line.index_of(")") + 1, line.len()), function.2)
+
+test "functions carry what the runtime relies on":
+    text := emitted(looping(SUM, STEP), {})!
+    # a null handle is an ordinary value, the stack has to be walkable, and a deep
+    # recursion has to reach the guard page
+    needed := ["attributes #0", "null_pointer_is_valid", "\"frame-pointer\"=\"all\"", "\"probe-stack\"=\"inline-asm\"", "\"disable-tail-calls\"=\"true\""]
+    assert(has_line(text, needed))
+    mut defined := 0
+    for line in text.split("\n"):
+        if line.starts_with("define ") and (line.contains("@\"p.") or line.contains("@main(")):
+            defined = defined + 1
+            assert(line.contains(" #0 "))
+    assert_eq(defined, 2)
+
+test "a literal has a header that is never counted":
+    ir := "string 1 \"a\\n\"; func main 0 int; strref 1 1; call 2 pith_cstring_release void 1 1; iconst 3 0; ret 3; endfunc; "
+    runtime := runtime_with({})!
+    header := "\{ i32 {runtime.number("CSTRING_STATIC_MAGIC")}, i32 0, i64 2, [3 x i8] c\"a\\0A\\00\" }"
+    literal := "constant \{ i32, i32, i64, [3 x i8] } {header}, align {runtime.number("CSTRING_ALIGN")}"
+    assert(emitted(ir, {})!.contains(literal))
+
+test "a quarantine build asks the runtime about every object":
+    f := definition(emitted(looping("{SUM}load 30 ys; field 31 30 0; ", STEP), {"quarantine": 1})!, "f")!
+    assert(f.contains("@pith.quarantine(") and f.contains("@pith_list_get_value_strict("))
+    assert_eq(part(f, "F") + part(f, "O"), "")
+    assert(not f.contains("@pith.list_"))
+
+test "an address sanitizer build marks its functions":
+    assert(emitted(looping("", STEP), {"address": 1})!.contains("attributes #0 = \{ sanitize_address"))
+
+test "what the backend does not know is an error":
+    ir := looping("", STEP)
+    assert(not is_refused(ir))
+    assert(is_refused(ir.replace("load 3 n", "load 3 nowhere")))
+    assert(is_refused(ir.replace("lt 4 2 3", "compare 4 2 3")))
+    assert(is_refused(ir.replace("lt 4 2 3", "strref 9 nowhere; lt 4 2 3")))
+    # so is a plain call to a function that returns a pair
+    pair := "func pair 0 result_reg; iconst 1 5; ret 1; endfunc; "
+    assert(is_refused(ir.replace("lt 4 2 3", "call 9 pair int 0; lt 4 2 3") + pair))
+
+test "a split program defines each function and literal once":
+    mut ir := "string 1 \"text\"; global shared 0; "
+    for i in 0..6:
+        last := "strref 2 1; call 3 pith_cstring_release void 1 2; "
+        next := if i == 5: last else: "call 2 f{i + 1} int 1 1; "
+        ir = ir + "func f{i} 1 int; param a word; load 1 a; store shared 1; {next}ret 1; endfunc; "
+    writer := modules_of("{ir}func main 0 int; iconst 1 0; call 2 f0 int 1 1; ret 2; endfunc; ", {"shards": 3})!
+    assert(writer.modules.len() > 1)
+    mut text := ""
+    for _, at in writer.modules:
+        text = text + writer.text(at)
+    for name in ["@\"p.f0\"(", "@\"p.f3\"(", "@\"p.f5\"(", "@main("]:
+        mut own := 0
+        for line in text.split("\n"):
+            # a copy made for inlining is marked, and leaves no code behind
+            if line.starts_with("define ") and line.contains(name) and not line.contains("available_externally"):
+                own = own + 1
+        assert_eq(own, 1)
+    for name in ["@\"s.1\" = ", "@\"g.shared\" = "]:
+        mut own := 0
+        for line in text.split("\n"):
+            if line.starts_with(name) and not line.contains("external"):
+                own = own + 1
+        assert_eq(own, 1)
+
+# the metadata of the source line that the first line of `f` with `code` is on.
+fn place_of(text: String, f: String, code: String) -> (String, String)!:
+    for line in f.split("\n"):
+        if line.contains(code):
+            number := line.split("!dbg ")[1]
+            head := "{number} = !DILocation("
+            for entry in text.split("\n"):
+                if entry.starts_with(head):
+                    return (number, entry.substring(head.len(), entry.len()))
+    fail "{code} has no place"
+
+test "every call says which line it is on":
+    names := "file 7 \"dir/app.pith\"; func_meta f 7 3 \"Shape.f\"; "
+    length := "loc 4; load 10 xs; call 11 pith_list_len int 1 10; "
+    writer := modules_of(names + program("{length}loc 5; iconst 12 1; addc 13 11 12; store t 13; "), {"shards": 1})!
+    text := writer.text(0)
+    f := definition(text, "f")!
+    for line in f.split("\n"):
+        assert(not line.contains("call ") or line.contains(", !dbg !"))
+    assert(place_of(text, f, "@pith.list_len")!.1.starts_with("line: 4,"))
+    assert(place_of(text, f, "sadd.with.overflow")!.1.starts_with("line: 5,"))
+    assert(place_of(text, f, "asm sideeffect")!.1.starts_with("line: 5,"))
+
+test "a call that became its runtime call keeps both lines":
+    item := "func item 2 int; param xs word; param i word; loc 4; load 1 xs; load 2 i; "
+    reads := "call 3 pith_list_get_value_strict int 2 1 2; ret 3; endfunc; "
+    body := "loc 8; load 10 xs; iconst 11 1; call 12 item int 2 10 11; store t 12; call 13 pith_list_len int 1 10; "
+    text := modules_of(item + reads + program(body), {"shards": 1})!.text(0)
+    f := definition(text, "f")!
+    own := place_of(text, f, "@pith.list_len")!
+    assert(own.1.starts_with("line: 8, ") and not own.1.contains("inlinedAt"))
+    read := place_of(text, f, "@pith.list_get_strict")!
+    assert(read.1.starts_with("line: 4, ") and read.1.ends_with("inlinedAt: {own.0})"))

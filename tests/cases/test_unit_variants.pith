@@ -1,0 +1,124 @@
+# a variant without fields, in an enum where another variant has some, is a
+# constant that every use shares. this keeps such values in each place that takes
+# a count or gives one up, next to values that really are counted.
+
+enum Shape:
+    Empty
+    Circle(Int)
+    Named(String)
+    Unknown
+
+enum Tree:
+    Leaf
+    Node(Tree, Int, Tree)
+
+enum Maybe[T]:
+    Nothing
+    Just(T)
+
+struct Slot:
+    pub shape: Shape
+    pub spare: Shape?
+
+threadlocal mut current := Shape.Empty
+
+fn text_of(s: Shape) -> String:
+    match s:
+        Shape.Empty => return "empty"
+        Shape.Circle(r) => return "circle {r}"
+        Shape.Named(name) => return "named {name}"
+        Shape.Unknown => return "unknown"
+
+fn pick(i: Int) -> Shape:
+    if i % 4 == 0:
+        return Shape.Empty
+    if i % 4 == 1:
+        return Shape.Circle(i)
+    if i % 4 == 2:
+        return Shape.Named("n{i}")
+    return Shape.Unknown
+
+fn insert(t: Tree, value: Int) -> Tree:
+    match t:
+        Tree.Leaf => return Tree.Node(Tree.Leaf, value, Tree.Leaf)
+        Tree.Node(left, own, right) =>
+            if value < own:
+                return Tree.Node(insert(left, value), own, right)
+            return Tree.Node(left, own, insert(right, value))
+
+fn sum_of(t: Tree) -> Int:
+    return match t:
+        Tree.Leaf => 0
+        Tree.Node(left, own, right) => sum_of(left) + own + sum_of(right)
+
+fn or_zero(m: Maybe[Int]) -> Int:
+    return match m:
+        Maybe.Nothing => 0
+        Maybe.Just(n) => n
+
+fn count_empty(shapes: List[Shape]) -> Int:
+    mut found := 0
+    for s in shapes:
+        if s == Shape.Empty:
+            found = found + 1
+    return found
+
+fn count_often(shapes: List[Shape]) -> Int:
+    mut found := 0
+    for _ in 0..2000:
+        found = found + count_empty(shapes)
+    return found
+
+fn main():
+    # equal by tag, and never equal to another variant
+    print("{Shape.Empty == Shape.Empty} {Shape.Empty == Shape.Unknown} {Shape.Empty == Shape.Circle(0)}")
+
+    # in lists and maps, replaced and removed
+    mut shapes: List[Shape] := []
+    for i in 0..12:
+        shapes.push(pick(i))
+    shapes[1] = Shape.Unknown
+    shapes[0] = Shape.Named("first")
+    print(shapes.map(fn(s: Shape) => text_of(s)).join(", "))
+    mut by_name: Map[String, Shape] := {}
+    for i in 0..8:
+        by_name["k{i % 5}"] = pick(i)
+    by_name.remove("k3")
+    print("{text_of(by_name["k0"])}, {text_of(by_name["k2"])}, {by_name.len()}")
+
+    # in fields, optionals and a global
+    mut slot := Slot(shape: Shape.Empty, spare: none)
+    slot.spare = Shape.Unknown
+    slot.shape = slot.spare.unwrap_or(Shape.Empty)
+    slot.spare = Shape.Empty
+    print("{text_of(slot.shape)}, {text_of(slot.spare.unwrap_or(Shape.Unknown))}")
+    for i in 0..6:
+        current = pick(i)
+    print(text_of(current))
+    current = Shape.Empty
+    print(text_of(current))
+
+    # as the ends of a tree that shares its parts
+    mut tree := Tree.Leaf
+    for v in [5, 2, 8, 1, 9, 3]:
+        tree = insert(tree, v)
+    old := tree
+    tree = insert(tree, 100)
+    print("{sum_of(old)} {sum_of(tree)}")
+
+    # in a generic enum
+    print("{or_zero(Maybe.Just(4)) + or_zero(Maybe.Nothing)}")
+
+    # captured by a closure
+    kept := Shape.Unknown
+    say := fn() => text_of(kept)
+    print("{say()} {say()}")
+
+    # used by several tasks at once
+    mut tasks: List[Task[Int]] := []
+    for _ in 0..8:
+        tasks.push(spawn count_often([Shape.Empty, Shape.Circle(1), Shape.Empty, Shape.Unknown]))
+    mut found := 0
+    for t in tasks:
+        found = found + await t
+    print("{found}")

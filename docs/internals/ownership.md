@@ -25,6 +25,13 @@ no-ops for string literals and null, so emitted code never needs to
 know where a string came from: it can retain or release any string
 register safely.
 
+An enum where some variant has fields is a pointer to a counted
+object that starts with the variant's tag. A variant without fields
+has nothing to own, so its value is a constant in the runtime, one for
+each tag (`runtime/src/runtime_core/unit_variant.rs`). It is laid out
+like the objects next to it, and a retain or release leaves it alone.
+An enum where no variant has fields is a plain integer.
+
 Collections (lists, maps, sets) own their elements. A tagged container
 holds exactly one count per heap element. The count is taken on insert
 and dropped the moment that element leaves, whether it was removed,
@@ -47,6 +54,14 @@ Variables:
 - Binding or assigning a *borrowed* string (a variable read, a
   collection element, a struct field) retains it first. Fresh call
   results already arrive owned.
+- A binding takes no count when nothing can drop its value while the
+  binding is in use (`ir_borrowed_element_binds`). For `row := grid[i]`
+  and `data := self.data`, the emitter checks that the statements after
+  the binding run no code that could drop the value. A field needs no such
+  check when it is read from a parameter that the function never assigns
+  and no code in the program assigns a field of that name: the caller's
+  count keeps the struct for the whole call, and the struct keeps the
+  value (`ir_field_lasts_the_call`).
 - Rebinding or reassigning releases the value being replaced.
 - A colliding binding name across nested blocks, sibling branches/arms, or
   same-scope rebindings (such as a string in one branch and an int in another,
@@ -102,6 +117,15 @@ Variables:
   a continue leaves it to the next pass through the match. Without the pin,
   `match h.c: x => h.c = other` freed `x` while the arm still read it. A
   match whose arms keep storage pays nothing.
+- A match owns a subject that nothing else holds: a call's result, a literal
+  such as `match (mode, load(i))`, or a joined string
+  (`ir_match_subject_is_owned`). It releases the subject when the arm ends. If
+  the value of the match may still read the subject, the match keeps it until
+  the function exits or the match runs again (`ir_match_value_may_view`).
+- The branches of an `if` or a `match` agree on who owns the value. When one
+  branch yields a borrowed string, container, tuple or optional and another a
+  fresh one, the borrowed one takes a count, so the value reads like a call
+  result (`ir_branch_retain_kind`).
 - A module-level global's slot owns its value the same way a local
   does, so assigning one releases what it held. Nothing else would: a
   global is not in any function's exit cleanup, and the store itself
@@ -694,7 +718,8 @@ gaps are all bounded leaks rather than dangling pointers:
   the recorded type. The count checker reports a borrowed counted value
   stored into a container built untagged in the same function, and any
   struct built over an unresolved type parameter (`Bag[<error>]`), whose
-  defaults are stored into elsewhere (`check_untagged_stores` in
+  defaults are stored into elsewhere (`untagged_stores.pith` in
+  `backend/shared/pith/`, and `untagged_stores.rs` in
   `backend/shared/src/count_check/`).
 - **A result or optional bound to a name can leak its payload.** A boxed `T!`
   lowers to a three-slot shell and `Some(v)` of `T?` lowers to a two-slot shell

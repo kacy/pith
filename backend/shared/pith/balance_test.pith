@@ -1,0 +1,730 @@
+# balance_test.pith - programs that keep the balance rule, and the same with one
+# mistake
+#
+# these are the tests of `count_check/tests.rs`. a change to one belongs in the other.
+# `tests/count_marks/balance.txt` has cases that both run, and new ones belong there.
+
+from balance import CountReport, check_counts
+from marked_ir import marked_ir_of
+from test_ir import cases_in, doubled, test_facts, text_of, with_change, without
+
+fn report_on(ir: String) -> CountReport!:
+    return check_counts(test_facts()!, marked_ir_of(ir)!)
+
+## what became of the functions with marks, such as "1 balanced, 1 unbalanced".
+fn outcome(ir: String) -> String!:
+    report := report_on(ir)!
+    mut parts: List[String] := []
+    for part in [(report.balanced, "balanced"), (report.unbalanced, "unbalanced"), (report.undecided, "undecided")]:
+        if part.0 > 0:
+            parts.push("{part.0} {part.1}")
+    return parts.join(", ")
+
+fn problems_of(ir: String) -> String!:
+    return report_on(ir)!.problems.join("\n")
+
+test "counts are reported as the cases say":
+    for case in cases_in("tests/count_marks/balance.txt")!:
+        report := report_on(case.ir.join("; "))!
+        mut findings := report.problems
+        for undecided in report.undecided_functions:
+            findings.push("undecided {undecided}")
+        assert_eq("{case.title}: {findings.join("\n")}", "{case.title}: {case.findings.join("\n")}")
+
+# fn first_name(xs: List[Node]) -> String: for n in xs: return n.name
+FIRST_NAME := text_of([
+    "func first_name 1 string; param xs; load 1 xs; call 2 pith_auto_len int 1 1; iconst 3 0; store __for_idx_0 3",
+    "store __for_len_0 2; store __for_iter_0 1",
+    "label L0; load 4 __for_idx_0; load 5 __for_len_0; lt 6 4 5; brif 6 L1 L3",
+    "label L1; load 7 __for_iter_0; load 8 __for_idx_0; call 9 pith_list_get_value unknown 2 7 8",
+    "store __loopvar_0_n 9; load 10 __loopvar_0_n; field 11 10 0 string name; call 12 pith_cstring_retain void 1 11",
+    "ret 11",
+    "label L3; strref 16 m0s1; ret 16; mark kind __for_idx_0 int; mark kind __for_len_0 int",
+    "mark kind __for_iter_0 list; mark kind __loopvar_0_n struct; mark borrow __loopvar_0_n __for_iter_0",
+    "mark kind xs list; endfunc"
+])
+
+# a `!` that fails in a test reports the error and calls `exit`
+EXIT_WITH_A_LIST := text_of([
+    "func stops 1 int; param is_bad; load 1 is_bad; call 2 pith_list_new_default list 0; brif 1 L1 L2",
+    "label L1 cold; iconst 3 1; call 4 exit unknown 1 3; iconst 5 1; ret 5",
+    "label L2; call 6 pith_list_release_handle void 1 2; iconst 7 0; ret 7; mark kind is_bad bool; endfunc"
+])
+
+test "a path ends where the process does":
+    assert_eq(outcome(EXIT_WITH_A_LIST)!, "1 balanced")
+    assert_eq(outcome(with_change(EXIT_WITH_A_LIST, "exit", "bit_not"))!, "1 unbalanced")
+    # a program's own `exit` returns
+    assert_eq(outcome("func exit 1 int; param n; load 1 n; ret 1; endfunc; {EXIT_WITH_A_LIST}")!, "1 unbalanced")
+
+test "a retained borrow that is returned balances":
+    assert_eq(outcome(FIRST_NAME)!, "1 balanced")
+
+test "a borrow returned without its retain is a release too many":
+    ir := without(FIRST_NAME, "call 12 pith_cstring_retain void 1 11")
+    assert_eq(outcome(ir)!, "1 unbalanced")
+    assert(problems_of(ir)!.contains("more than it took"))
+
+# `return b.to_string_utf8() catch ""`: the payload slot holds the new string where the
+# call succeeds and a literal where it fails, and the catch slot copies it in the
+# first case and releases it in the second
+CATCH_NULLABLE := text_of([
+    "func plain 1 string; param b; load 1 b; call 2 bytes_to_string_utf8 string 1 1; iconst 3 0; neq 4 2 3",
+    "brif 4 L0 L1",
+    "label L0; iconst 5 1; store __lp_flag_3_0 5; store __lp_val_3_0 2; jmp L2",
+    "label L1; iconst 6 0; store __lp_flag_3_0 6; strref 7 m1s56; store __lp_val_3_0 7",
+    "label L2; load 8 __lp_flag_3_0; load 9 __lp_val_3_0; brif 8 L3 L4",
+    "label L3; store __catch_10_3 9; jmp L5",
+    "label L4; call 10 pith_cstring_release void 1 9; strref 11 m1s13; store __catch_10_3 11",
+    "label L5; load 12 __catch_10_3; ret 12; iconst 13 0; ret 13; mark kind b bytes; endfunc"
+])
+
+test "a catch over a string that may be null balances":
+    assert_eq(outcome(CATCH_NULLABLE)!, "1 balanced")
+
+# `return zstd_compress(d) catch bytes.empty()`: the catch slot holds the payload on
+# one path and a new default on the other
+CATCH_FRESH_DEFAULT := text_of([
+    "func make_default 1 string; param b; load 1 b; call 2 bytes_to_string_utf8 string 1 1; ret 2; mark kind b bytes",
+    "endfunc",
+    "func compress 1 string; param data; load 1 data; call 3 bytes_to_string_utf8 string 1 1; iconst 4 0; neq 5 3 4",
+    "brif 5 L9 L10",
+    "label L9; iconst 6 1; store __lp_flag_4_9 6; store __lp_val_4_9 3; jmp L11",
+    "label L10; iconst 7 0; store __lp_flag_4_9 7; strref 8 m12s93; store __lp_val_4_9 8",
+    "label L11; load 9 __lp_flag_4_9; load 10 __lp_val_4_9; brif 9 L12 L13",
+    "label L12; store __catch_11_12 10; jmp L14",
+    "label L13; call 11 pith_cstring_release void 1 10; load 15 data; call 12 make_default string 1 15",
+    "store __catch_11_12 12",
+    "label L14; load 13 __catch_11_12; ret 13; iconst 14 0; ret 14; mark kind data bytes; endfunc"
+])
+
+test "a catch with a new default balances":
+    assert_eq(outcome(CATCH_FRESH_DEFAULT)!, "2 balanced")
+    # the payload is a leak when nothing takes it
+    assert_eq(outcome(without(CATCH_FRESH_DEFAULT, "store __catch_11_12 10"))!, "1 balanced, 1 unbalanced")
+
+# a select's receive arm: the shell is there only when the flag is set
+SELECT_RECV := text_of([
+    "func pick 1 int; param ch; load 14 ch; call 15 pith_channel_try_recv tuple 1 14; optflag 16 15; brif 16 L11 L12",
+    "label L11; store v 15; load 18 v; call 20 pith_struct_release void 1 15; iconst 19 1; ret 19",
+    "label L12; iconst 21 0; ret 21; mark kind ch channel; endfunc"
+])
+
+test "a received shell is released where it came":
+    assert_eq(outcome(SELECT_RECV)!, "1 balanced")
+    assert_eq(outcome(without(SELECT_RECV, "call 20 pith_struct_release void 1 15"))!, "1 unbalanced")
+
+# `x := if c: fresh() else: p`, then another branch before `x` is handed on. the
+# register that reads `x` crosses the second join
+IF_VALUE_ACROSS_JOIN := text_of([
+    "func pick 1 string; param p; iconst 1 1; brif 1 L1 L2",
+    "label L1; call 3 int_to_string string 1 1; store __ifexpr_1 3; jmp L3",
+    "label L2; load 4 p; call 5 pith_cstring_retain void 1 4; store __ifexpr_1 4",
+    "label L3; load 6 __ifexpr_1; iconst 7 1; brif 7 L4 L5",
+    "label L4; jmp L6",
+    "label L5; jmp L6",
+    "label L6; ret 6; mark kind p string; endfunc"
+])
+
+test "a value from a branch that is read after a later join balances":
+    assert_eq(outcome(IF_VALUE_ACROSS_JOIN)!, "1 balanced")
+
+# a field read, retained for a call and released after it
+FIELD_READ_ARG := text_of([
+    "func show 1 int; param settings; load 13 settings; field 14 13 8 string issuer",
+    "call 15 pith_cstring_retain void 1 14; call 16 pith_cstring_len int 1 14; call 17 pith_cstring_release void 1 14",
+    "ret 16; mark kind settings struct; endfunc"
+])
+
+test "a retained field read is released once":
+    assert_eq(outcome(FIELD_READ_ARG)!, "1 balanced")
+    assert_eq(outcome(doubled(FIELD_READ_ARG, "call 17 pith_cstring_release void 1 14"))!, "1 unbalanced")
+
+# a struct read out of a new optional from a thread-local map, retained for a call that
+# returns a pair and released after it
+OPT_PAYLOAD_ARG := text_of([
+    "func flush_state 1 result_reg; param state; iconst 1 0; iconst 2 1; ret2 2 1; mark kind state State; endfunc",
+    "func flush_internal 1 result_reg; param writer; iconst 13 11; funcref 14 tlsinit; iconst 15 3",
+    "call 12 pith_tls_get_or_init_tagged map_int 3 13 14 15; load 16 writer; field 17 16 0 int handle",
+    "call 19 map_get_ikey_opt tuple 2 12 17; optflag 20 19; brif 20 L1127 L1128",
+    "label L1127; field 21 19 8 State value; call 22 pith_struct_release void 1 19; jmp L1129",
+    "label L1128; call 23 pith_struct_release void 1 19; strref 24 m3s210; iconst 25 0; ret2 25 24",
+    "label L1129; call 26 pith_struct_retain void 1 21; rcall 28 29 flush_state int 1 21",
+    "call 30 pith_struct_release void 1 21; ret2 28 29; mark kind writer Writer; endfunc"
+])
+
+test "a retained optional payload is released once":
+    release := "call 30 pith_struct_release void 1 21"
+    assert_eq(outcome(OPT_PAYLOAD_ARG)!, "2 balanced")
+    assert_eq(outcome(without(OPT_PAYLOAD_ARG, release))!, "1 balanced, 1 unbalanced")
+    assert_eq(outcome(doubled(OPT_PAYLOAD_ARG, release))!, "1 balanced, 1 unbalanced")
+
+# a tuple that holds a count on one path, where it gets a destructor, and a null on the
+# other, where it gets none. freeing it hands its payload to nobody, so a read of the
+# payload from before a later block holds no count
+DTOR_AFTER_STORE := text_of([
+    "func pick 1 int; param flag; load 1 flag; brif 1 L1 L2",
+    "label L1; call 2 int_to_string string 1 1; iconst 3 2; call 4 pith_struct_alloc struct:tuple 1 3; sstore 4 1 2",
+    "funcref 5 dtor; call 6 pith_struct_set_dtor void 2 4 5; store picked 4; jmp L3",
+    "label L2; iconst 7 0; iconst 8 2; call 9 pith_struct_alloc struct:tuple 1 8; sstore 9 1 7; store picked 9",
+    "label L3; load 10 picked; field 11 10 8 string 1; iconst 12 0; brif 12 L4 L5",
+    "label L4; jmp L5",
+    "label L5; load 13 picked; call 14 pith_struct_release void 1 13; iconst 15 0; ret 15; mark kind picked tuple",
+    "mark owns picked tuple; endfunc"
+])
+
+test "a destructor takes over the payload of a shell":
+    assert_eq(outcome(DTOR_AFTER_STORE)!, "1 balanced")
+
+# a borrowed result box returned whole goes through the unshare helper, which takes the
+# count that the return retained and hands back a box of its own
+UNSHARE_RETURN := text_of([
+    "func first 1 tuple; param rs; load 1 rs; iconst 2 0; call 3 pith_list_get_value tuple 2 1 2",
+    "call 4 pith_struct_retain void 1 3; call 5 __result_unshare_s0_m0 tuple 1 3; ret 5; mark kind rs list; endfunc"
+])
+
+test "the unshare helper takes its argument and hands back a count":
+    assert_eq(outcome(UNSHARE_RETURN)!, "1 balanced")
+    # without the retain, the helper takes a count that the function never had
+    assert_eq(outcome(without(UNSHARE_RETURN, "call 4 pith_struct_retain void 1 3"))!, "1 unbalanced")
+
+# a local box whose `ok` was read, and which is then returned through the unshare
+# helper. the payload leaves in the box, so the read gets no count
+UNSHARE_AFTER_OK_READ := text_of([
+    "func kept 1 tuple; param i; call 1 mk_pair tuple 1 i; store pf 1; load 2 pf; field 3 2 8 tuple ok",
+    "field 4 3 8 string 1; call 5 pith_print_cstr unknown 1 4; load 6 pf; call 7 __result_unshare_ps_m0 tuple 1 6",
+    "ret 7; mark kind i int; mark kind pf tuple; mark owns pf tuple; endfunc",
+    "func mk_pair 1 tuple; param i; iconst 1 3; call 2 pith_struct_alloc struct:tuple 1 1; ret 2; endfunc"
+])
+
+test "the unshare helper hands the payload on in the box":
+    assert_eq(outcome(UNSHARE_AFTER_OK_READ)!, "1 balanced")
+
+# a null destructor leaves a box a shell. freeing it still hands the payload to its
+# reader, who has to give it up
+DTOR_CLEARED := text_of([
+    "func take 1 string; param i; call 1 mk tuple 1 i; field 2 1 8 string ok; iconst 3 0",
+    "call 4 pith_struct_set_dtor void 2 1 3; call 5 pith_struct_release void 1 1; ret 2; mark kind i int; endfunc",
+    "func mk 1 tuple; param i; iconst 1 3; call 2 pith_struct_alloc struct:tuple 1 1; ret 2; endfunc"
+])
+
+test "a cleared destructor leaves the box a shell":
+    assert_eq(outcome(DTOR_CLEARED)!, "1 balanced")
+
+# a struct of the program's own with a field named `ok`, read across the end of a block.
+# it is no result box, so freeing the struct hands the read nothing
+STRUCT_FIELD_NAMED_OK := text_of([
+    "func tally 1 int; param n; call 1 make_metrics struct:Metrics 0; store metrics 1; load 2 metrics",
+    "field 3 2 8 Counter ok; iconst 4 1; brif 4 L1 L2",
+    "label L1; jmp L2",
+    "label L2; call 5 pith_struct_retain void 1 3; call 6 record void 1 3; call 7 pith_struct_release void 1 3",
+    "load 8 metrics; call 9 pith_struct_release void 1 8; iconst 10 0; ret 10; mark kind metrics Metrics",
+    "mark owns metrics struct; endfunc",
+    "func make_metrics 0 struct:Metrics; iconst 1 1; call 2 pith_struct_alloc struct:Metrics 1 1; ret 2; endfunc",
+    "func record 1 void; param c; iconst 1 0; ret 1; mark kind c Counter; endfunc"
+])
+
+test "a struct field named ok is not a result box":
+    assert_eq(outcome(STRUCT_FIELD_NAMED_OK)!, "2 balanced")
+
+# a checked store keeps the value only when it succeeds. the other arm releases it
+CHECKED_OWNED_STORE := text_of([
+    "func put 2 result_reg; param xs; param i; call 1 int_to_string string 1 i; load 2 xs; load 3 i",
+    "call 4 pith_list_set_value_owned_checked int 3 2 3 1; brif 4 L1 L2",
+    "label L2; call 5 pith_cstring_release void 1 1; strref 6 m1s1; iconst 7 0; ret2 7 6",
+    "label L1; iconst 8 1; iconst 9 0; ret2 8 9; mark kind xs list; endfunc"
+])
+
+test "a checked store gives the value back when it fails":
+    assert_eq(outcome(CHECKED_OWNED_STORE)!, "1 balanced")
+    assert_eq(outcome(without(CHECKED_OWNED_STORE, "call 5 pith_cstring_release void 1 1"))!, "1 unbalanced")
+
+# a fixed-width integer, by the name of its type in the source, is a plain word
+SIZED_INT_RETURN := text_of([
+    "func larger 2 UInt64; param a; param b; load 2 a; load 3 b; ugt 4 2 3; brif 4 L1 L2",
+    "label L1; load 5 a; ret 5",
+    "label L2; load 6 b; ret 6; mark kind a UInt64; mark kind b UInt64; endfunc"
+])
+
+test "a sized integer is not counted":
+    assert_eq(outcome(SIZED_INT_RETURN)!, "1 balanced")
+
+# an owned local that only one path of a branch releases
+BRANCH_RELEASE := text_of([
+    "func pick 1 int; param n; iconst 1 0; store s 1; load 2 s; call 3 int_to_string string 1 2",
+    "call 4 pith_cstring_release void 1 2; store s 3; load 5 n; brif 5 L1 L2",
+    "label L1; load 6 s; call 7 pith_cstring_retain void 1 6; call 8 pith_cstring_release void 1 6; jmp L3",
+    "label L2; jmp L3",
+    "label L3; load 9 s; call 10 pith_cstring_release void 1 9; iconst 11 0; ret 11; mark kind n int",
+    "mark kind s string; mark owns s string; endfunc"
+])
+
+test "a release missing on one branch is reported":
+    assert_eq(outcome(BRANCH_RELEASE)!, "1 balanced")
+    assert_eq(outcome(without(BRANCH_RELEASE, "call 8 pith_cstring_release void 1 6"))!, "1 unbalanced")
+
+# a list retained and released around a call on every pass of a loop
+LOOP_RETAIN := text_of([
+    "func drain 1 int; param xs",
+    "label L1; load 2 xs; call 3 pith_list_len int 1 2; brif 3 L2 L3",
+    "label L2; load 4 xs; call 5 pith_list_retain_handle void 1 4; call 6 pith_list_len int 1 4",
+    "call 7 pith_list_release_handle void 1 4; jmp L1",
+    "label L3; iconst 8 0; ret 8; mark kind xs list; endfunc"
+])
+
+test "a loop that keeps a count on each pass is reported":
+    assert_eq(outcome(LOOP_RETAIN)!, "1 balanced")
+    assert_eq(outcome(without(LOOP_RETAIN, "call 7 pith_list_release_handle void 1 4"))!, "1 unbalanced")
+
+# a closure parameter named like a runtime function, called for a result that is only
+# tested and then released
+CLOSURE_NAMED_WRITE := text_of([
+    "func pump 2 int; param write; param n; load 2 n; call 3 write tuple 1 2; field 4 3 0 bool is_ok; iconst 5 0",
+    "eq 6 4 5; call 7 __result_arg_release_0s_m12 void 1 3; brif 6 L14 L15",
+    "label L14; iconst 8 1; ret 8",
+    "label L15; iconst 9 0; ret 9; mark kind write closure; mark kind n int; endfunc"
+])
+
+test "a closure named like a runtime function hands back a count":
+    assert_eq(outcome(CLOSURE_NAMED_WRITE)!, "1 balanced")
+    assert_eq(outcome(without(CLOSURE_NAMED_WRITE, "call 7 __result_arg_release_0s_m12 void 1 3"))!, "1 unbalanced")
+
+# `await make_task(3)`: the task handle that a call hands back has no count
+AWAIT_RETURNED_TASK := text_of([
+    "func main 0 void; iconst 1 3; call 2 make_task task 1 1; call 3 pith_await unknown 1 2; store total 3",
+    "iconst 8 0; ret 8; mark kind total int; mark untracked total; endfunc",
+    "func make_task 1 task; param n; iconst 2 0; ret 2; mark kind n int; endfunc"
+])
+
+test "an awaited task handle has no count":
+    assert_eq(outcome(AWAIT_RETURNED_TASK)!, "2 balanced")
+
+# a list built, pushed into, passed along and released at the end
+MAIN := text_of([
+    "func main 0 void; iconst 1 0; store xs 1; load 2 xs; call 3 pith_list_new_struct list 0",
+    "call 4 pith_list_release_handle void 1 2; store xs 3; load 5 xs; strref 6 m0s0; iconst 8 1",
+    "call 7 pith_struct_alloc struct:Node 1 8; sstore 7 0 6; call 11 pith_list_push_value_owned void 2 5 7",
+    "load 16 xs; call 17 pith_list_release_handle void 1 16; iconst 18 0; ret 18; mark kind xs list",
+    "mark owns xs list; endfunc"
+])
+
+test "an owned local is released once at the end":
+    release := "call 17 pith_list_release_handle void 1 16"
+    assert_eq(outcome(MAIN)!, "1 balanced")
+    assert_eq(outcome(without(MAIN, release))!, "1 unbalanced")
+    assert(problems_of(without(MAIN, release))!.contains("leak"))
+    assert_eq(outcome(doubled(MAIN, release))!, "1 unbalanced")
+
+test "a new value without a release of the old one leaks":
+    # the first store replaces a null, which needs no release. a second one without a
+    # release drops the count of the first list
+    ir := with_change(MAIN, "store xs 3; ", "store xs 3; load 20 xs; call 21 pith_list_new_struct list 0; store xs 21; ")
+    assert_eq(outcome(ir)!, "1 unbalanced")
+    assert(problems_of(ir)!.contains("leak"))
+    # releasing a null before the first store is fine either way
+    assert_eq(outcome(without(MAIN, "call 4 pith_list_release_handle void 1 2"))!, "1 balanced")
+
+# fn set_value(s: String): self.value = s
+SET_VALUE := text_of([
+    "func Input_set_value 2 void; param self; param s; load 1 s; call 3 pith_cstring_retain void 1 1; load 2 self",
+    "field 5 2 0 string value; call 6 pith_cstring_release void 1 5; sstore 2 0 1; iconst 7 0; ret 7",
+    "mark kind self Input; mark kind s string; endfunc"
+])
+
+test "a field is replaced through a read of it":
+    assert_eq(outcome(SET_VALUE)!, "1 balanced")
+    dangling := with_change(SET_VALUE, "sstore 2 0 1; ", "call 8 pith_cstring_release void 1 1; ")
+    assert_eq(outcome(dangling)!, "1 unbalanced")
+    assert(problems_of(dangling)!.contains("dangles"))
+
+test "a store and then a release of the old value balances":
+    release := "call 6 pith_cstring_release void 1 5; "
+    ir := with_change(SET_VALUE, "{release}sstore 2 0 1; ", "sstore 2 0 1; {release}")
+    assert_eq(outcome(ir)!, "1 balanced")
+    # the old value is a leak when nothing releases it
+    assert_eq(outcome(with_change(ir, release, ""))!, "1 unbalanced")
+
+# `name = value` with a retain on one path, `name = ` a new substring on the other, and
+# both released at the end
+ALIASED := text_of([
+    "func mark 1 void; param s; iconst 1 0; store value 1; iconst 2 0; store name 2; load 3 s",
+    "call 4 pith_cstring_trim string 1 3; store value 4; load 5 value; call 6 pith_cstring_retain void 1 5",
+    "store name 5; iconst 7 1; brif 7 L1 L2",
+    "label L1; load 8 value; iconst 9 0; call 10 pith_cstring_substring string 3 8 9 9; load 11 name",
+    "call 12 pith_cstring_release void 1 11; store name 10; jmp L2",
+    "label L2; load 13 value; call 14 pith_cstring_release void 1 13; load 15 name",
+    "call 16 pith_cstring_release void 1 15; iconst 17 0; ret 17; mark kind s string; mark kind value string",
+    "mark kind name string; mark owns value string; mark owns name string; endfunc"
+])
+
+test "slots that share a value join slots that each have their own":
+    assert_eq(outcome(ALIASED)!, "1 balanced")
+    assert_eq(outcome(without(ALIASED, "call 16 pith_cstring_release void 1 15"))!, "1 unbalanced")
+    # and without the release of the old shared value on one path
+    assert_eq(outcome(without(ALIASED, "call 12 pith_cstring_release void 1 11"))!, "1 unbalanced")
+
+# a result that gets a new value on each pass of a loop. the old one is released through
+# a register read before a branch. the slot holds a null on the first pass
+REBOUND_RESULT := text_of([
+    "func std_time_delay 1 void; param x; iconst 1 0; ret 1; endfunc",
+    "func await_listening 1 bool; param port; iconst 1 0; store probe 1; iconst 2 0; store waited 2",
+    "label L12; load 3 waited; iconst 4 10000; lt 5 3 4; brif 5 L13 L14",
+    "label L13; load 6 probe; strref 7 m53s59; load 8 port; call 9 tcp_connect result_int 2 7 8",
+    "call 10 pith_cstring_release void 1 7; iconst 11 0; neq 12 9 11; brif 12 L15 L16",
+    "label L15; iconst 13 1; sub 14 9 13; iconst 15 1; iconst 16 0; iconst 17 3",
+    "call 18 pith_struct_alloc struct:tuple 1 17; sstore 18 0 15; sstore 18 1 14; sstore 18 2 16",
+    "store __legacy_result_11_15 18; jmp L17",
+    "label L16; strref 19 m53s1109; iconst 20 0; iconst 21 3; call 22 pith_struct_alloc struct:tuple 1 21",
+    "sstore 22 0 20; sstore 22 1 20; sstore 22 2 19; store __legacy_result_11_15 22",
+    "label L17; load 23 __legacy_result_11_15; call 24 __tuple_cascade_0s_m53 void 1 6; store probe 23; load 25 probe",
+    "field 26 25 0 bool is_ok; brif 26 L19 L20",
+    "label L19; load 27 probe; field 28 27 8 int ok; call 29 tcp_close unknown 1 28; iconst 30 1; load 31 probe",
+    "call 32 __tuple_cascade_0s_m53 void 1 31; ret 30",
+    "label L20",
+    "label L18; iconst 33 20; call 34 std_time_delay void 1 33; load 35 waited; iconst 36 20; add 37 35 36",
+    "store waited 37; jmp L12",
+    "label L14; iconst 38 0; load 39 probe; call 40 __tuple_cascade_0s_m53 void 1 39; ret 38; load 41 probe",
+    "call 42 __tuple_cascade_0s_m53 void 1 41; iconst 43 0; ret 43; mark kind __legacy_result_11_15 tuple",
+    "mark kind waited int; mark kind port int; mark kind probe tuple; mark owns probe tuple; mark untracked waited",
+    "endfunc"
+])
+
+test "a result with a new value on each pass of a loop balances":
+    assert_eq(outcome(REBOUND_RESULT)!, "1 balanced")
+    # without the release of the old value, the next pass leaks it
+    assert_eq(outcome(without(REBOUND_RESULT, "call 24 __tuple_cascade_0s_m53 void 1 6"))!, "1 unbalanced")
+
+test "a function without marks is not checked":
+    report := report_on("func helper 1 void; param p; iconst 1 0; ret 1; endfunc")!
+    assert_eq(report.without_marks, 1)
+
+# a program's own `second` comes before the runtime's, which borrows its result
+USER_SHADOWS_RUNTIME := text_of([
+    "func second 1 struct:Node; param a; load 1 a; call 2 pith_struct_retain void 1 1; ret 1; mark kind a Node",
+    "endfunc",
+    "func main 1 int; param a; load 2 a; call 3 second struct:Node 1 2; call 4 pith_struct_release void 1 3",
+    "iconst 5 0; ret 5; mark kind a Node; endfunc"
+])
+
+test "a function named like one of the runtime's hands back a count":
+    assert_eq(outcome(USER_SHADOWS_RUNTIME)!, "2 balanced")
+    assert_eq(outcome(without(USER_SHADOWS_RUNTIME, "call 4 pith_struct_release void 1 3"))!, "1 balanced, 1 unbalanced")
+
+# fn apply(xs: List[Int], f: fn(Int) -> String) -> Int: the emitter keeps the function
+# in a temp and calls it through that
+CALL_THROUGH_TEMP := text_of([
+    "func apply 2 int; param x; param f; load 1 f; store __map_fn_L3 1; load 2 x; call 3 __map_fn_L3 string 1 2",
+    "call 4 pith_cstring_len int 1 3; call 5 pith_cstring_release void 1 3; ret 4; mark kind x int",
+    "mark kind f closure; endfunc"
+])
+
+test "a call through a temp with a closure hands back a count":
+    release := "call 5 pith_cstring_release void 1 3"
+    assert_eq(outcome(CALL_THROUGH_TEMP)!, "1 balanced")
+    assert_eq(outcome(without(CALL_THROUGH_TEMP, release))!, "1 unbalanced")
+    assert_eq(outcome(doubled(CALL_THROUGH_TEMP, release))!, "1 unbalanced")
+
+# fn forward(x: T!) -> T! in a generic body. the payload has the kind `T`, and the
+# retain says that it is counted
+GENERIC_FORWARD := text_of([
+    "func forward 1 result_reg; param x word; load 1 x; field 2 1 0 bool is_ok; brif 2 L0 L1",
+    "label L0; field 3 1 8 unknown ok; call 4 pith_cstring_retain void 1 3; iconst 5 1; ret2 5 3",
+    "label L1; field 6 1 16 unknown err; call 7 pith_cstring_retain void 1 6; iconst 8 0; ret2 8 6; mark kind x tuple",
+    "endfunc"
+])
+
+test "a value of an open kind is counted when the body retains it":
+    assert_eq(outcome(GENERIC_FORWARD)!, "1 balanced")
+    assert_eq(outcome(doubled(GENERIC_FORWARD, "call 4 pith_cstring_retain void 1 3"))!, "1 unbalanced")
+    assert_eq(outcome(doubled(GENERIC_FORWARD, "call 7 pith_cstring_retain void 1 6"))!, "1 unbalanced")
+
+# `m.get(k)` kept as an optional. the payload is retained, and the shell takes that
+# count with its destructor
+KEPT_GETTER := text_of([
+    "func known 1 tuple; param key word; load 1 __g_series; load 2 key; call 3 map_get_opt tuple 2 1 2",
+    "optval 4 3 unknown value; call 5 pith_struct_retain void 1 4; funcref 6 __opt_dtor_struct",
+    "call 7 pith_struct_set_dtor void 2 3 6; ret 3; mark kind key string; endfunc"
+])
+
+test "a kept optional takes the count of its retained payload":
+    global_mark := "mark global __g_series map; "
+    assert_eq(outcome(global_mark + KEPT_GETTER)!, "1 balanced")
+    assert_eq(outcome(global_mark + doubled(KEPT_GETTER, "call 5 pith_struct_retain void 1 4"))!, "1 unbalanced")
+
+# a weak field read. the upgrade hands back a strong count or a null, and the optional
+# built around it owns that count
+WEAK_FIELD_READ := text_of([
+    "func parent_value 1 int; param c word; load 1 c; iconst 2 16; call 3 pith_struct_weak_load_field int 2 1 2",
+    "store __weak_read_1 3; brif 3 L1 L2",
+    "label L1; iconst 4 1; iconst 5 2; call 6 pith_struct_alloc tuple 1 5; sstore 6 0 4; sstore 6 1 3",
+    "funcref 7 __opt_dtor_struct; call 8 pith_struct_set_dtor void 2 6 7; store __weak_read_1 6; jmp L2",
+    "label L2; load 9 __weak_read_1; call 10 pith_struct_release void 1 9; iconst 11 0; ret 11; mark kind c Node",
+    "endfunc"
+])
+
+test "a weak read owns the count that its upgrade took":
+    release := "call 10 pith_struct_release void 1 9"
+    assert_eq(outcome(WEAK_FIELD_READ)!, "1 balanced")
+    assert_eq(outcome(without(WEAK_FIELD_READ, release))!, "1 unbalanced")
+    assert_eq(outcome(doubled(WEAK_FIELD_READ, release))!, "1 unbalanced")
+
+# a weak field of a new struct keeps a weak count and no strong one
+WEAK_FIELD_INIT := text_of([
+    "func make_child 1 struct:Node; param p word; load 1 p; call 2 pith_struct_weak_retain void 1 1; iconst 3 1",
+    "call 4 pith_struct_alloc struct:Node 1 3; sstore 4 0 1; ret 4; mark kind p Node; endfunc"
+])
+
+test "a weak field store hands over no strong count":
+    assert_eq(outcome(WEAK_FIELD_INIT)!, "1 balanced")
+
+# `x := o.unwrap_or(fb)`: the temp holds one count on each path. on the second one it
+# shares the value with `fb`, which holds its own
+UNWRAP_OR_TEMP := text_of([
+    "func pick 1 int; param o word; iconst 1 0; store fb 1; load 2 fb; call 3 int_to_string string 1 2; store fb 3",
+    "load 4 o; optflag 5 4; brif 5 L1 L2",
+    "label L1; optval 6 4 string value; call 7 pith_cstring_retain void 1 6; store __unwrap_or_1 6; jmp L3",
+    "label L2; load 8 fb; call 9 pith_cstring_retain void 1 8; store __unwrap_or_1 8",
+    "label L3; load 10 __unwrap_or_1; store x 10; load 11 x; call 12 pith_cstring_len int 1 11; load 13 fb",
+    "call 14 pith_cstring_release void 1 13; load 15 x; call 16 pith_cstring_release void 1 15; ret 12",
+    "mark kind o tuple; mark kind fb string; mark kind x string; mark owns fb string; mark owns x string; endfunc"
+])
+
+test "a temp with its own count joins a path where it shares an owned value":
+    assert_eq(outcome(UNWRAP_OR_TEMP)!, "1 balanced")
+    assert_eq(outcome(without(UNWRAP_OR_TEMP, "call 16 pith_cstring_release void 1 15"))!, "1 unbalanced")
+    assert_eq(outcome(doubled(UNWRAP_OR_TEMP, "call 14 pith_cstring_release void 1 13"))!, "1 unbalanced")
+
+# `mut cur := cursor`, and `cur = advance(cur)` in a loop. `cursor` shares the value of
+# `cur` before the loop, and borrows on its own after a pass
+CURSOR_LOOP := text_of([
+    "func walk 1 struct:Cursor; param cursor word; iconst 1 0; store cur 1; load 2 cur; load 3 cursor",
+    "call 4 pith_struct_retain void 1 3; call 5 pith_struct_release void 1 2; store cur 3",
+    "label L1; load 6 cur; call 7 done bool 1 6; brif 7 L3 L2",
+    "label L2; load 8 cur; call 9 advance struct:Cursor 1 8; load 10 cur; call 11 pith_struct_release void 1 10",
+    "store cur 9; jmp L1",
+    "label L3; load 12 cursor; call 13 pith_struct_retain void 1 12; load 14 cur",
+    "call 15 pith_struct_release void 1 14; ret 12; mark kind cursor Cursor; mark kind cur Cursor",
+    "mark owns cur struct; endfunc",
+    "func done 1 bool; param c word; iconst 1 1; ret 1; mark kind c Cursor; endfunc",
+    "func advance 1 struct:Cursor; param c word; load 1 c; call 2 pith_struct_retain void 1 1; ret 1",
+    "mark kind c Cursor; endfunc"
+])
+
+test "a parameter copied into a local that a loop changes can be read after the loop":
+    assert_eq(outcome(CURSOR_LOOP)!, "3 balanced")
+    assert_eq(outcome(without(CURSOR_LOOP, "call 11 pith_struct_release void 1 10"))!, "2 balanced, 1 unbalanced")
+    assert_eq(outcome(without(CURSOR_LOOP, "call 13 pith_struct_retain void 1 12"))!, "2 balanced, 1 unbalanced")
+
+# `mut data := arrived`, which one path replaces. that releases the retained copy of the
+# parameter. a second release makes the paths disagree where they join
+REPLACED_COPY := text_of([
+    "func keep 1 int; param arrived word; iconst 1 0; store data 1; load 2 data; load 3 arrived",
+    "call 4 pith_bytes_retain void 1 3; call 5 pith_bytes_release void 1 2; store data 3; call 6 flag bool 0",
+    "brif 6 L1 L2",
+    "label L1; call 7 fresh bytes 0; load 8 data; call 9 pith_bytes_release void 1 8; store data 7; jmp L2",
+    "label L2; load 10 data; call 11 pith_bytes_release void 1 10; iconst 12 0; ret 12; mark kind arrived bytes",
+    "mark kind data bytes; mark owns data bytes; endfunc",
+    "func flag 0 bool; iconst 1 1; ret 1; mark kind x int; endfunc",
+    "func fresh 0 bytes; iconst 2 16; call 1 secure_random_bytes bytes 1 2; ret 1; mark kind x int; endfunc"
+])
+
+test "a release too many is reported when a later join can't be settled":
+    release := "call 9 pith_bytes_release void 1 8"
+    assert_eq(outcome(REPLACED_COPY)!, "3 balanced")
+    assert_eq(outcome(doubled(REPLACED_COPY, release))!, "2 balanced, 1 unbalanced")
+    assert_eq(outcome(without(REPLACED_COPY, release))!, "2 balanced, 1 unbalanced")
+
+test "a struct field released twice is reported":
+    ir := text_of([
+        "func bad 1 void; param b word; load 1 b; field 2 1 0 string name; call 3 pith_cstring_release void 1 2",
+        "load 4 b; field 5 4 0 string name; call 6 pith_cstring_release void 1 5; call 7 int_to_string string 1 4",
+        "sstore 1 0 7; ret; mark kind b Box; endfunc"
+    ])
+    assert_eq(outcome(ir)!, "1 unbalanced")
+
+test "an error string that was released and then returned is reported":
+    ir := text_of([
+        "func inner 0 result_reg; iconst 1 1; iconst 2 42; ret2 1 2; mark kind x int; endfunc",
+        "func bad 0 result_reg; rcall 1 2 inner int 0; brif 1 L1 L2",
+        "label L1; iconst 3 1; ret2 3 2",
+        "label L2; call 4 pith_cstring_release void 1 2; iconst 5 0; ret2 5 2; mark kind x int; endfunc"
+    ])
+    assert_eq(outcome(ir)!, "1 balanced, 1 unbalanced")
+
+test "a shell hands an owned field to one reader":
+    # nothing reads the field, so freeing the shell leaks it
+    unread := text_of([
+        "func leak_shell 0 void; iconst 1 1; call 2 int_to_string string 1 1; iconst 3 2",
+        "call 4 pith_struct_alloc struct:tuple 1 3; sstore 4 1 2; call 5 pith_struct_release void 1 4; ret",
+        "mark kind x int; endfunc"
+    ])
+    assert_eq(outcome(unread)!, "1 unbalanced")
+    # two reads of the field can't both have its count
+    read_twice := text_of([
+        "func dup_shell 0 void; iconst 1 1; call 2 int_to_string string 1 1; iconst 3 2",
+        "call 4 pith_struct_alloc struct:tuple 1 3; sstore 4 1 2; field 5 4 8 string value; field 6 4 8 string value",
+        "call 7 pith_struct_release void 1 4; call 8 pith_cstring_release void 1 5",
+        "call 9 pith_cstring_release void 1 6; ret; mark kind x int; endfunc"
+    ])
+    assert_eq(outcome(read_twice)!, "1 unbalanced")
+
+test "a counted capture in a stack closure is reported":
+    # nothing releases a closure on the stack
+    ir := text_of([
+        "func leak_cap 1 void; param s word; closure_stack 1 target 1; iconst 2 0; load 3 s",
+        "call 4 pith_cstring_retain void 1 3; iconst 5 1; call 6 pith_closure_set_env_rc void 4 1 2 3 5; ret",
+        "mark kind s string; endfunc"
+    ])
+    assert_eq(outcome(ir)!, "1 unbalanced")
+
+test "appendn takes over its first string":
+    ir := text_of([
+        "func bad_append 0 string; iconst 1 7; call 2 int_to_string string 1 1; strref 3 m0s0; appendn 4 2 2 3",
+        "call 5 pith_cstring_release void 1 2; ret 4; mark kind x int; endfunc"
+    ])
+    assert_eq(outcome(ir)!, "1 unbalanced")
+
+test "bnot, callc and salloc balance":
+    ir := text_of([
+        "func helper 1 string; param c word; iconst 1 7; bnot 2 1; load 3 c; callc 4 3 string 1 2",
+        "salloc 5 struct:Wrap 1 4; ret 5; mark kind c closure; endfunc"
+    ])
+    assert_eq(outcome(ir)!, "1 balanced")
+    # the string that a `callc` hands back is a leak when nothing releases it
+    leak := text_of([
+        "func leak_callc 1 void; param c word; load 1 c; callc 2 1 string 0; ret; mark kind c closure; endfunc"
+    ])
+    assert_eq(outcome(leak)!, "1 unbalanced")
+
+test "a weak retain is good for one weak store":
+    ir := text_of([
+        "func bad_strong 1 struct:Node; param p word; load 1 p; call 2 pith_struct_weak_retain void 1 1; iconst 3 2",
+        "call 4 pith_struct_alloc struct:Node 1 3; sstore 4 0 1; sstore 4 1 1; ret 4; mark kind p Node; endfunc"
+    ])
+    assert_eq(outcome(ir)!, "1 unbalanced")
+
+test "a retain without an argument does nothing":
+    ir := text_of([
+        "func f 0 void; mark kind x int; call 1 pith_cstring_retain void 0; ret; endfunc"
+    ])
+    assert_eq(outcome(ir)!, "1 balanced")
+
+test "closure_ref makes a counted closure":
+    ir := text_of([
+        "func ok_closure_ref 0 void; mark kind f closure; closure_ref 1 helper; store f 1; load 2 f",
+        "call 3 pith_closure_release void 1 2; ret; endfunc"
+    ])
+    assert_eq(outcome(ir)!, "1 balanced")
+    assert_eq(outcome(without(ir, "call 3 pith_closure_release void 1 2"))!, "1 unbalanced")
+    assert_eq(outcome(doubled(ir, "call 3 pith_closure_release void 1 2"))!, "1 unbalanced")
+
+test "a weak store needs a weak retain":
+    ir := text_of([
+        "func weak_ok 2 void; param obj word; param target word; mark kind obj Box; mark kind target Node",
+        "mark owns w weak; iconst 1 0; store w 1; load 2 obj; load 3 target; call 4 pith_struct_weak_retain void 1 3",
+        "iconst 5 8; call 6 pith_struct_weak_store_field void 3 2 5 3; load 7 target",
+        "call 8 pith_struct_weak_retain void 1 7; store w 7; load 9 w; call 10 pith_struct_weak_release void 1 9",
+        "iconst 11 0; ret 11; endfunc"
+    ])
+    assert_eq(outcome(ir)!, "1 balanced")
+    field := text_of([
+        "func weak_field_missing_retain 2 void; param obj word; param target word; mark kind obj Box",
+        "mark kind target Node; load 2 obj; load 3 target; iconst 5 8",
+        "call 6 pith_struct_weak_store_field void 3 2 5 3; iconst 7 0; ret 7; endfunc"
+    ])
+    assert_eq(outcome(field)!, "1 unbalanced")
+    local := text_of([
+        "func weak_local_missing_retain 1 void; param target word; mark kind target Node; mark owns w weak",
+        "iconst 1 0; store w 1; load 2 target; store w 2; load 3 w; call 4 pith_struct_weak_release void 1 3",
+        "iconst 5 0; ret 5; endfunc"
+    ])
+    assert_eq(outcome(local)!, "1 unbalanced")
+
+test "the ok field of a borrowed result box holds no count":
+    ir := text_of([
+        "func read_shared_result 1 int; param boxes word; mark kind boxes list; mark kind alias tuple",
+        "mark owns alias tuple; iconst 1 0; load 2 boxes; call 3 pith_list_get_value_strict tuple 2 2 1",
+        "call 4 pith_struct_retain void 1 3; store alias 3; load 5 alias; field 6 5 8 string ok",
+        "call 7 pith_cstring_len int 1 6; load 8 alias; call 9 pith_struct_release void 1 8; ret 7; endfunc"
+    ])
+    assert_eq(outcome(ir)!, "1 balanced")
+    assert_eq(outcome(without(ir, "call 9 pith_struct_release void 1 8"))!, "1 unbalanced")
+
+test "the owned fields of a tuple on the stack are released once":
+    at_return := text_of([
+        "func leak_stack_tuple 0 void; mark kind x int; tuple_stack 1 2; iconst 2 42; call 3 int_to_string string 1 2",
+        "sstore 1 1 3; ret; endfunc"
+    ])
+    assert_eq(outcome(at_return)!, "1 unbalanced")
+    # the tuple is dropped where the block ends
+    at_block_end := text_of([
+        "func leak_stack_tuple_canon 0 void; mark kind x int; tuple_stack 1 2; iconst 2 42",
+        "call 3 int_to_string string 1 2; sstore 1 1 3; iconst 1 0; jmp L1",
+        "label L1; ret; endfunc"
+    ])
+    assert_eq(outcome(at_block_end)!, "1 unbalanced")
+    released := text_of([
+        "func ok_stack_tuple 0 void; mark kind x int; tuple_stack 1 2; iconst 2 42; call 3 int_to_string string 1 2",
+        "sstore 1 1 3; call 4 __tuple_stack_cascade_0s void 1 1; ret; endfunc"
+    ])
+    assert_eq(outcome(released)!, "1 balanced")
+
+test "a cascade over a borrowed field is reported":
+    on_stack := text_of([
+        "func bad_stack_cascade_borrow 1 void; param s word; mark kind s string; tuple_stack 1 2; load 2 s",
+        "sstore 1 1 2; call 3 __tuple_stack_cascade_0s void 1 1; ret; endfunc"
+    ])
+    assert_eq(outcome(on_stack)!, "1 unbalanced")
+    on_heap := text_of([
+        "func bad_heap_cascade_borrow 1 void; param s word; mark kind s string; iconst 1 2",
+        "call 2 pith_struct_alloc struct:tuple 1 1; load 3 s; sstore 2 1 3; call 4 __tuple_cascade_0s void 1 2; ret",
+        "endfunc"
+    ])
+    assert_eq(outcome(on_heap)!, "1 unbalanced")
+
+test "code after a jump does not run":
+    # it does not make the block fall through to the next label either
+    leak := text_of([
+        "func dead_after_jmp 0 void; mark kind x int; iconst 1 1; call 2 int_to_string string 1 1; jmp L2; iconst 9 0",
+        "label L1; call 3 pith_cstring_release void 1 2; ret",
+        "label L2; ret; endfunc"
+    ])
+    assert_eq(outcome(leak)!, "1 unbalanced")
+    release_too_many := text_of([
+        "func dead_release_after_jmp 0 void; mark kind x int; iconst 1 1; call 2 int_to_string string 1 1; jmp L2",
+        "call 9 pith_cstring_release void 1 2; jmp L1",
+        "label L1; ret",
+        "label L2; call 3 pith_cstring_release void 1 2; ret; endfunc"
+    ])
+    assert_eq(outcome(release_too_many)!, "1 balanced")
+
+test "a temp that nothing reads again owns no count":
+    # the second count of `name` waits for its store while a branch comes between
+    between := text_of([
+        "func dead_temp 2 void; param flag word; param s word; mark kind flag int; mark kind s string",
+        "iconst 1 0; store name 1; store other 1; load 2 flag; brif 2 L1 L2",
+        "label L1; load 3 s; call 4 pith_cstring_retain void 1 3; store __ifexpr_1_3 3; jmp L3",
+        "label L2; load 5 s; call 6 pith_cstring_retain void 1 5; store __ifexpr_1_3 5",
+        "label L3; load 7 __ifexpr_1_3; store name 7; load 8 name; call 9 pith_cstring_retain void 1 8",
+        "load 10 flag; brif 10 L4 L5",
+        "label L4; label L5; store other 8; load 11 name; call 12 pith_cstring_release void 1 11",
+        "load 13 other; call 14 pith_cstring_release void 1 13; ret",
+        "mark owns name string; mark owns other string; endfunc"
+    ])
+    assert_eq(outcome(between)!, "1 balanced")
+    # the register loaded from the temp still has the temp's count
+    in_register := text_of([
+        "func temp_in_register 2 void; param flag word; param s word; mark kind flag int; mark kind s string",
+        "load 1 flag; brif 1 L1 L2",
+        "label L1; load 2 s; call 3 pith_cstring_retain void 1 2; store __ifexpr_1_3 2; jmp L3",
+        "label L2; strref 4 m0s0; store __ifexpr_1_3 4",
+        "label L3; load 5 __ifexpr_1_3; load 6 flag; brif 6 L4 L5",
+        "label L4; label L5; call 7 pith_cstring_release void 1 5; ret; endfunc"
+    ])
+    assert_eq(outcome(in_register)!, "1 balanced")
+    leaked := text_of([
+        "func leaked_temp 1 void; param flag word; mark kind flag int; load 1 flag",
+        "call 2 int_to_string string 1 1; store __ifexpr_1_3 2; jmp L1",
+        "label L1; ret; endfunc"
+    ])
+    assert_eq(outcome(leaked)!, "1 unbalanced")

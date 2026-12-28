@@ -32,16 +32,42 @@ if [ "$mode" = "count-marks" ]; then
     echo "marks differ from tests/count_marks/marks.expected"
     exit 1
   }
+
+  # the checker has a rust and a pith version, and both have to print the same.
+  # the settings under test are for the programs, not for the checker itself
+  checker=backend/shared/pith/count_checker
+  clean=(env -u PITH_CHECK_COUNTS -u PITH_SANITIZE -u PITH_QUARANTINE -u PITH_GREEN_PREEMPT PITH_BACKEND=cranelift)
+  cargo build --release --locked --quiet -p pith-backend-shared --example count_check
+  "${clean[@]}" ./target/release/pith build "$checker.pith" -o "$checker" > /dev/null
+  rm -f "$checker.o"
+
+  # no program of the corpus has a finding, so a small ir has one of each kind.
+  # this also writes the facts that the unit tests read
+  mkdir -p "$tmpdir/findings"
+  ./target/release/examples/count_check tests/count_marks/findings.ir "$tmpdir/findings" details > "$tmpdir/rust.out"
+  "$checker" "$tmpdir/findings" details > "$tmpdir/pith.out"
+  for version in rust pith; do
+    diff -u tests/count_marks/findings.expected "$tmpdir/$version.out" || {
+      echo "the $version count checker differs from tests/count_marks/findings.expected"
+      exit 1
+    }
+  done
+  for module in $(grep -l '^test "' backend/shared/pith/*.pith); do
+    "${clean[@]}" COUNT_CHECK_HANDOFF="$tmpdir/findings" ./target/release/pith test "$module" > "$tmpdir/tests.out" 2>&1 || {
+      cat "$tmpdir/tests.out"
+      exit 1
+    }
+  done
 else
   echo "--- IR contract (ir_driver --combined --validate) over the corpus (${jobs} workers) ---"
 fi
 
+# every folder with programs that build and that need no other checkout
 files=()
-for f in tests/cases/test_*.pith examples/*.pith; do
-  [ -f "$f" ] || continue
-  grep -q "^fn main" "$f" || continue
+while IFS= read -r f; do
   files+=("$f")
-done
+done < <(grep -rl --include='*.pith' '^fn main' \
+  tests/cases tests/leaks tests/aborts tests/green tests/live examples bench compiler backend tools | LC_ALL=C sort)
 
 n="${#files[@]}"
 status_dir="$tmpdir/status"
@@ -66,9 +92,16 @@ run_one() {
     if ! cmp -s "$work/plain.ir" "$work/marked.ir"; then
       printf 'MARKS CHANGE THE IR: %s\n' "$f" > "$status_dir/$idx.diff"
     fi
-    PITH_CHECK_COUNTS=only ./target/release/pith build-ir "$work/withmarks.ir" "$work/counts.bin" 2>&1 \
-      | grep -E '^  (unbalanced|borrow): ' > "$work/counts.out" || true
-    if [ -s "$work/counts.out" ]; then
+    if ! ./target/release/examples/count_check "$work/withmarks.ir" "$work" details > "$work/rust.out" 2>&1 \
+      || ! timeout 120 "$checker" "$work" details > "$work/pith.out" 2>&1 \
+      || ! cmp -s "$work/rust.out" "$work/pith.out"; then
+      {
+        printf 'COUNT CHECKERS DIFFER (< rust, > pith): %s\n' "$f"
+        diff "$work/rust.out" "$work/pith.out" | head -n 10 | cut -c 1-200 || true
+      } > "$status_dir/$idx.versions"
+    fi
+    # a function that can't be settled can hide a mistake, so it is a finding here
+    if grep -E '^  (unbalanced|borrow|undecided fn|join): ' "$work/rust.out" > "$work/counts.out"; then
       {
         printf 'COUNT CHECK: %s\n' "$f"
         cat "$work/counts.out"
@@ -102,11 +135,16 @@ if [ "$mode" = "validate" ]; then
   [ "$bad" -eq 0 ]
 else
   bad=0
+  versions=0
   unbalanced=0
   for idx in "${!files[@]}"; do
     if [ -f "$status_dir/$idx.diff" ]; then
       cat "$status_dir/$idx.diff"
       bad=$((bad + 1))
+    fi
+    if [ -f "$status_dir/$idx.versions" ]; then
+      cat "$status_dir/$idx.versions"
+      versions=$((versions + 1))
     fi
     if [ -f "$status_dir/$idx.unbalanced" ]; then
       cat "$status_dir/$idx.unbalanced"
@@ -114,6 +152,6 @@ else
     fi
   done
   echo "compared ${n} programs with and without marks, ${bad} differ"
-  echo "count-checked ${n} programs, ${unbalanced} with findings"
-  [ "$bad" -eq 0 ] && [ "$unbalanced" -eq 0 ]
+  echo "count-checked ${n} programs, ${unbalanced} with findings, ${versions} where the rust and pith versions differ"
+  [ "$bad" -eq 0 ] && [ "$unbalanced" -eq 0 ] && [ "$versions" -eq 0 ]
 fi

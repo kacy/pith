@@ -1,4 +1,3 @@
-use super::loop_borrows::runtime_call_writes;
 use super::*;
 
 fn check(ir: &str) -> CountReport {
@@ -84,11 +83,37 @@ mark kind b bytes
 endfunc
 ";
 
+// a `!` that fails in a test reports the error and calls `exit`
+const EXIT_WITH_A_LIST: &str = "
+func stops 1 int
+param is_bad
+load 1 is_bad
+call 2 pith_list_new_default list 0
+brif 1 L1 L2
+label L1 cold
+iconst 3 1
+call 4 exit unknown 1 3
+iconst 5 1
+ret 5
+label L2
+call 6 pith_list_release_handle void 1 2
+iconst 7 0
+ret 7
+mark kind is_bad bool
+endfunc
+";
+
 #[test]
-fn a_byte_buffer_call_drops_no_stored_value() {
-    assert!(!runtime_call_writes("byte_buffer_take_bytes"));
-    assert!(!runtime_call_writes("byte_buffer_clear"));
-    assert!(runtime_call_writes("list_clear"));
+fn a_path_ends_where_the_process_does() {
+    let outcome = |ir: &str| {
+        let r = check(ir);
+        (r.passed, r.failed, r.undecided)
+    };
+    assert_eq!(outcome(EXIT_WITH_A_LIST), (1, 0, 0));
+    assert_eq!(outcome(&EXIT_WITH_A_LIST.replace("exit", "bit_not")), (0, 1, 0));
+    // a program's own `exit` returns
+    let own = format!("func exit 1 int\nparam n\nload 1 n\nret 1\nendfunc{EXIT_WITH_A_LIST}");
+    assert_eq!(outcome(&own), (0, 1, 0));
 }
 
 #[test]
@@ -959,161 +984,17 @@ endfunc
 
 // fn total(xs: List[Node]) -> Int: for n in xs: sum = sum + n.name.len()
 // the loop as the emitter writes it when the body keeps storage
-const SUM_NAMES: &str = "
-    func total 1 int
-    param xs
-    iconst 1 0
-    store sum 1
-    load 2 xs
-    call 3 pith_auto_len int 1 2
-    iconst 4 0
-    store __for_idx_0 4
-    store __for_len_0 3
-    store __for_iter_0 2
-    label L0
-    load 5 __for_idx_0
-    load 6 __for_len_0
-    lt 7 5 6
-    brif 7 L1 L3
-    label L1
-    load 8 __for_iter_0
-    load 9 __for_idx_0
-    call 10 pith_list_get_value unknown 2 8 9
-    store __loopvar_0_n 10
-    load 11 __loopvar_0_n
-    field 12 11 0 string name
-    call 13 pith_cstring_len int 1 12
-    load 14 sum
-    add 15 14 13
-    store sum 15
-    label L2
-    load 16 __for_idx_0
-    iconst 17 1
-    add 18 16 17
-    store __for_idx_0 18
-    jmp L0
-    label L3
-    load 19 sum
-    ret 19
-    mark kind __for_idx_0 int
-    mark kind __for_len_0 int
-    mark kind __for_iter_0 list
-    mark kind __loopvar_0_n struct
-    mark borrow __loopvar_0_n __for_iter_0
-    mark kind xs list
-    mark kind sum int
-    endfunc
-";
-
-fn borrow_problems(ir: &str) -> Vec<String> {
-    let lines: Vec<&str> = ir.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    check_loop_borrows(&lines)
-}
-
 // the #1270 shape: the body clears the list, then reads the variable
-#[test]
-fn a_borrowed_loop_variable_read_after_a_clear_is_reported() {
-    assert!(borrow_problems(SUM_NAMES).is_empty());
-    let cleared = SUM_NAMES.replace(
-        "load 11 __loopvar_0_n\n",
-        "call 30 list_clear void 1 8\nload 11 __loopvar_0_n\n",
-    );
-    let problems = borrow_problems(&cleared);
-    assert_eq!(problems.len(), 1, "{problems:?}");
-    assert!(problems[0].contains("list_clear"), "{problems:?}");
-}
-
-#[test]
-fn a_call_into_a_function_that_writes_a_global_counts_as_a_drop() {
-    let writer = "global __g_items list\nfunc bump 0 void\nload 1 __g_items\nstore __g_items 1\niconst 2 0\nret 2\nendfunc\n";
-    let keeper = "func peek 0 int\niconst 1 7\nret 1\nendfunc\n";
-    let calls = |callee: &str| {
-        format!(
-            "{writer}{keeper}{}",
-            SUM_NAMES.replace("load 11 __loopvar_0_n\n", &format!("call 30 {callee} int 0\nload 11 __loopvar_0_n\n"))
-        )
-    };
-    assert_eq!(borrow_problems(&calls("bump")).len(), 1);
-    // a function that writes nothing keeps the borrow good
-    assert!(borrow_problems(&calls("peek")).is_empty());
-}
-
+// fn count(plan: Plan) -> Int:
+//     names := plan.names
+//     empty_shelf()
+//     return names.len()
 // fn last(grid: List[List[Int]], i: Int) -> Int:
 //     row := grid[i]
 //     row.push(1)
 //     return row.len()
-const BORROWED_ROW: &str = "
-    func last 2 int
-    param grid
-    param i
-    load 1 grid
-    load 2 i
-    call 3 pith_list_get_value_strict list 2 1 2
-    store row 3
-    load 4 row
-    iconst 5 1
-    call 6 pith_list_push_value void 2 4 5
-    load 7 row
-    call 8 pith_list_len int 1 7
-    ret 8
-    mark borrow row grid
-    mark kind grid list
-    mark kind i int
-    mark kind row list
-    endfunc
-";
-
-#[test]
-fn a_borrowed_binding_read_after_its_element_can_be_dropped_is_reported() {
-    assert!(borrow_problems(BORROWED_ROW).is_empty());
-    let before_read = |line: &str| BORROWED_ROW.replace("load 7 row\n", &format!("{line}\nload 7 row\n"));
-    // a number stored in a list drops nothing
-    let scalar = before_read("call 9 pith_list_set_scalar_strict void 3 4 5 5");
-    assert!(borrow_problems(&scalar).is_empty());
-    for line in [
-        // the outer list loses the element
-        "call 9 list_clear void 1 1",
-        "call 9 pith_list_set_value_strict void 3 1 5 5",
-        // the name the row was read from lets go of the outer list
-        "load 9 grid\ncall 10 pith_list_release_handle void 1 9",
-        "iconst 9 0\nstore grid 9",
-    ] {
-        let problems = borrow_problems(&before_read(line));
-        assert_eq!(problems.len(), 1, "{line}: {problems:?}");
-    }
-    // a map can only give up counts of its own, unless what it gives up runs
-    // a `Drop` that writes
-    let into_a_map = before_read("call 9 map_insert void 3 2 2 5");
-    assert!(borrow_problems(&into_a_map).is_empty());
-    let from_a_map = into_a_map.replace("call 3 pith_list_get_value_strict", "call 3 map_get_strict");
-    assert_eq!(borrow_problems(&from_a_map).len(), 1);
-    let writing_drop = "global __g_seen int\nfunc m___dtor_T 1 void\nparam p\niconst 1 1\nstore __g_seen 1\n\
-        iconst 2 0\nret 2\nendfunc\nfunc make 0 int\niconst 1 1\ncall 2 pith_struct_alloc struct 1 1\n\
-        funcref 3 m___dtor_T\ncall 4 pith_struct_set_dtor void 2 2 3\nret 2\nendfunc\n";
-    assert_eq!(borrow_problems(&format!("{writing_drop}{into_a_map}")).len(), 1);
-    let plain_value = into_a_map.replace(
-        "call 9 map_insert void 3 2 2 5",
-        "call 20 pith_list_len int 1 1\ncall 9 map_insert void 3 2 2 20",
-    );
-    assert!(borrow_problems(&format!("{writing_drop}{plain_value}")).is_empty());
-    // releasing it after the last read is what the exit cleanup does
-    let at_exit = BORROWED_ROW.replace(
-        "ret 8\n",
-        "load 9 grid\ncall 10 pith_list_release_handle void 1 9\nret 8\n",
-    );
-    assert!(borrow_problems(&at_exit).is_empty());
-}
-
 // a loop that binds the row again on every pass reads the new element, so a
 // write at the end of one pass does not reach the next pass's reads
-#[test]
-fn a_binding_made_again_on_each_pass_starts_a_new_borrow() {
-    let looped = BORROWED_ROW
-        .replace("load 1 grid\n", "label L0\nload 1 grid\n")
-        .replace("ret 8\n", "call 9 list_clear void 1 1\nbrif 8 L0 L1\nlabel L1\nret 8\n");
-    assert!(borrow_problems(&looped).is_empty(), "{:?}", borrow_problems(&looped));
-}
-
 #[test]
 fn a_function_without_marks_is_left_out() {
     let r = check("func helper 1 void\nparam p\niconst 1 0\nret 1\nendfunc\n");
@@ -1729,141 +1610,6 @@ endfunc
 
 /// `for _, v in m: print(v)`, where the list of values holds no count: the
 /// name `m` is all that keeps them.
-const BORROWED_VALUES: &str = "
-    func show 1 void
-    param m word
-    mark kind m map
-    load 1 m
-    call 2 pith_map_values_borrowed list 1 1
-    call 3 pith_list_len int 1 2
-    iconst 4 0
-    store __for_idx_0 4
-    store __for_len_0 3
-    store __for_iter_0 2
-    mark kind __for_iter_0 list
-    mark kind __loopvar_0_v string
-    mark borrow __loopvar_0_v m
-    label L0
-    load 5 __for_idx_0
-    load 6 __for_len_0
-    lt 7 5 6
-    brif 7 L1 L3
-    label L1
-    load 8 __for_iter_0
-    load 9 __for_idx_0
-    call 10 pith_list_get_value_unchecked string 2 8 9
-    store __loopvar_0_v 10
-    BODY
-    load 11 __loopvar_0_v
-    call 12 print void 1 11
-    label L2
-    load 13 __for_idx_0
-    iconst 14 1
-    addnsw 15 13 14
-    store __for_idx_0 15
-    jmp L0
-    label L3
-    load 16 __for_iter_0
-    call 17 pith_list_release_handle void 1 16
-    ret
-    endfunc
-";
-
-#[test]
-fn a_loop_that_borrows_a_maps_values_must_keep_the_map() {
-    let with = |body: &str| borrow_problems(&BORROWED_VALUES.replace("BODY", body));
-    assert!(with("").is_empty(), "{:?}", with(""));
-    // giving the name another map lets the old one go, and its values with it
-    for gone in [
-        "call 20 pith_map_new_int map 0
-         store m 20",
-        "load 20 m
-         call 21 pith_map_release_handle void 1 20",
-        "load 20 m
-         call 21 map_clear void 1 20",
-    ] {
-        assert_eq!(with(gone).len(), 1, "{gone}");
-    }
-    // the loop's own slot is not the map
-    assert!(with("load 20 m\n call 21 map_len int 1 20").is_empty());
-}
-
-#[test]
-fn loop_borrows_catches_map_insert_preloaded_reg_and_inner_backedge() {
-    // H-20(4): map_insert eviction + preloaded register read after clear + inner loop back-edge.
-    let map_evict = "
-func evict 1 void
-param m word
-mark kind m map
-mark kind __loopvar_1_v string
-mark borrow __loopvar_1_v m
-label L0
-load 10 __for_idx_1
-load 11 m
-call 12 pith_list_get_value string 2 11 10
-store __loopvar_1_v 12
-load 1 m
-load 2 __loopvar_1_v
-strref 3 m0s0
-call 4 map_insert void 3 1 3 2
-load 5 __loopvar_1_v
-call 6 print void 1 5
-jmp L0
-ret
-endfunc
-";
-    let lines: Vec<&str> = map_evict.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    assert_eq!(check_loop_borrows(&lines).len(), 1);
-
-    let preloaded = "
-func preloaded 1 void
-param xs word
-mark kind xs list
-mark kind __loopvar_1_item string
-mark borrow __loopvar_1_item xs
-label L0
-load 10 __for_idx_1
-load 11 xs
-call 12 pith_list_get_value string 2 11 10
-store __loopvar_1_item 12
-load 1 __loopvar_1_item
-load 2 xs
-call 3 list_clear void 1 2
-call 4 print void 1 1
-jmp L0
-ret
-endfunc
-";
-    let lines: Vec<&str> = preloaded.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    assert_eq!(check_loop_borrows(&lines).len(), 1);
-
-    let inner_loop = "
-func inner 1 void
-param xs word
-mark kind xs list
-mark kind __loopvar_1_item string
-mark borrow __loopvar_1_item xs
-label L0
-load 10 __for_idx_1
-load 11 xs
-call 12 pith_list_get_value string 2 11 10
-store __loopvar_1_item 12
-label L1
-load 1 __loopvar_1_item
-call 2 print void 1 1
-load 3 xs
-call 4 list_clear void 1 3
-iconst 5 1
-brif 5 L1 L2
-label L2
-jmp L0
-ret
-endfunc
-";
-    let lines: Vec<&str> = inner_loop.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    assert_eq!(check_loop_borrows(&lines).len(), 1);
-}
-
 #[test]
 fn zero_arg_retain_does_not_panic() {
     let ir = "
@@ -1978,339 +1724,6 @@ fn weak_store_field_and_weak_local_require_weak_retain() {
         endfunc
     ";
     assert_eq!(check(missing_local_retain).failed, 1);
-}
-
-#[test]
-fn retained_loop_borrow_returned_after_container_release_is_safe() {
-    let safe_ir = "
-        func __dtor_Item 1 void
-        param p word
-        sstore 0 0 0
-        ret
-        endfunc
-        func find_item 1 Item
-        param xs word
-        mark kind xs list
-        mark kind __for_idx_1 int
-        mark kind __for_len_1 int
-        mark owns __for_iter_1 list
-        mark kind __for_iter_1 list
-        mark kind __loopvar_1_item struct
-        mark borrow __loopvar_1_item __for_iter_1
-        iconst 1 0
-        funcref 2 __dtor_Item
-        call 3 pith_struct_set_dtor void 2 1 2
-        load 4 xs
-        store __for_iter_1 4
-        iconst 5 0
-        store __for_idx_1 5
-        label L0
-        load 6 __for_idx_1
-        load 7 __for_iter_1
-        call 8 pith_list_get_value unknown 2 7 6
-        store __loopvar_1_item 8
-        load 9 __loopvar_1_item
-        call 10 pith_struct_retain void 1 9
-        load 11 __for_iter_1
-        call 12 pith_list_release_handle void 1 11
-        iconst 13 1
-        ret2 13 9
-        jmp L0
-        endfunc
-    ";
-    let lines: Vec<&str> = safe_ir.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    let problems = crate::count_check::check_loop_borrows(&lines);
-    assert!(problems.is_empty(), "expected retained early return to be safe, got: {problems:?}");
-}
-
-#[test]
-fn loop_borrows_catches_main_module_dtor_interface_release_and_rcall_kind() {
-    // 1. Main-module destructor `__dtor_Item` (without module prefix) mutating a global
-    //    must be recognized when an `Item` local is released mid-loop.
-    let main_dtor_ir = "
-        struct Item 1
-        func __dtor_Item 1 void
-        param p word
-        load 1 __g_xs
-        iconst 2 1
-        call 3 pith_list_push_int void 2 1 2
-        ret
-        endfunc
-        func bad_main_dtor 0 void
-        mark kind __for_idx_1 int
-        mark kind __for_iter_1 list
-        mark kind __loopvar_1_v string
-        mark borrow __loopvar_1_v __for_iter_1
-        mark kind tmp Item
-        iconst 10 0
-        funcref 11 __dtor_Item
-        call 12 pith_struct_set_dtor void 2 10 11
-        load 1 __g_xs
-        store __for_iter_1 1
-        iconst 2 0
-        store __for_idx_1 2
-        label L0
-        load 3 __for_idx_1
-        load 4 __for_iter_1
-        call 5 pith_list_get_value unknown 2 4 3
-        store __loopvar_1_v 5
-        load 6 tmp
-        call 7 pith_struct_release void 1 6
-        load 8 __loopvar_1_v
-        jmp L0
-        endfunc
-    ";
-    let lines: Vec<&str> = main_dtor_ir.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    let problems = crate::count_check::check_loop_borrows(&lines);
-    assert!(
-        !problems.is_empty(),
-        "expected main-module __dtor_Item release mid-loop to be flagged"
-    );
-
-    // 2. Interface value (type absent from `struct` declarations) released when any
-    //    writing dtor exists must be treated conservatively as writing.
-    let iface_ir = "
-        struct Item 1
-        func __dtor_Item 1 void
-        param p word
-        load 1 __g_xs
-        iconst 2 1
-        call 3 pith_list_push_int void 2 1 2
-        ret
-        endfunc
-        func bad_iface_drop 0 void
-        mark kind __for_idx_1 int
-        mark kind __for_iter_1 list
-        mark kind __loopvar_1_v string
-        mark borrow __loopvar_1_v __for_iter_1
-        mark kind iface_val MyIface
-        iconst 10 0
-        funcref 11 __dtor_Item
-        call 12 pith_struct_set_dtor void 2 10 11
-        load 1 __g_xs
-        store __for_iter_1 1
-        iconst 2 0
-        store __for_idx_1 2
-        label L0
-        load 3 __for_idx_1
-        load 4 __for_iter_1
-        call 5 pith_list_get_value unknown 2 4 3
-        store __loopvar_1_v 5
-        load 6 iface_val
-        call 7 pith_struct_release void 1 6
-        load 8 __loopvar_1_v
-        jmp L0
-        endfunc
-    ";
-    let lines: Vec<&str> = iface_ir.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    let problems = crate::count_check::check_loop_borrows(&lines);
-    assert!(
-        !problems.is_empty(),
-        "expected interface-typed release mid-loop to be flagged when a writing dtor exists"
-    );
-}
-
-#[test]
-fn map_int_and_tuple_stack_cascade_releases_are_flagged_when_writing_drop_exists() {
-    // 1. `map_int` denotes integer keys with an arbitrary value type `V`, so
-    //    releasing a `map_int` mid-loop must be flagged when a writing Drop exists.
-    let map_int_ir = "
-        struct Item 1
-        func __dtor_Item 1 void
-        param p word
-        load 1 __g_xs
-        iconst 2 1
-        call 3 pith_list_push_int void 2 1 2
-        ret
-        endfunc
-        func bad_map_int_drop 0 void
-        mark kind __for_idx_1 int
-        mark kind __for_iter_1 list
-        mark kind __loopvar_1_v string
-        mark borrow __loopvar_1_v __for_iter_1
-        mark kind m map_int
-        iconst 10 0
-        funcref 11 __dtor_Item
-        call 12 pith_struct_set_dtor void 2 10 11
-        load 1 __g_xs
-        store __for_iter_1 1
-        iconst 2 0
-        store __for_idx_1 2
-        label L0
-        load 3 __for_idx_1
-        load 4 __for_iter_1
-        call 5 pith_list_get_value unknown 2 4 3
-        store __loopvar_1_v 5
-        load 6 m
-        call 7 pith_map_release_handle void 1 6
-        load 8 __loopvar_1_v
-        jmp L0
-        endfunc
-    ";
-    let lines: Vec<&str> = map_int_ir.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    let problems = crate::count_check::check_loop_borrows(&lines);
-    assert!(
-        !problems.is_empty(),
-        "expected map_int release mid-loop to be flagged when a writing Drop exists"
-    );
-
-    // 2. `__tuple_stack_cascade_*` releases live payloads of stack-allocated
-    //    Optionals/Results: a cascade that calls `pith_struct_release` must
-    //    respect `has_writing_drop`, while a string-only cascade (`0s`) cannot
-    //    invoke any Drop and remains safe.
-    let stack_cascade_struct_ir = "
-        struct Item 1
-        func __dtor_Item 1 void
-        param p word
-        load 1 __g_xs
-        iconst 2 1
-        call 3 pith_list_push_int void 2 1 2
-        ret
-        endfunc
-        func __tuple_stack_cascade_u0 1 void
-        param p word
-        load 1 p
-        field 2 1 8 unknown ok
-        call 3 pith_struct_release void 1 2
-        ret
-        endfunc
-        func bad_stack_cascade 0 void
-        mark kind __for_idx_1 int
-        mark kind __for_iter_1 list
-        mark kind __loopvar_1_v string
-        mark borrow __loopvar_1_v __for_iter_1
-        mark kind opt tuple
-        iconst 10 0
-        funcref 11 __dtor_Item
-        call 12 pith_struct_set_dtor void 2 10 11
-        load 1 __g_xs
-        store __for_iter_1 1
-        iconst 2 0
-        store __for_idx_1 2
-        label L0
-        load 3 __for_idx_1
-        load 4 __for_iter_1
-        call 5 pith_list_get_value unknown 2 4 3
-        store __loopvar_1_v 5
-        load 6 opt
-        call 7 __tuple_stack_cascade_u0 void 1 6
-        load 8 __loopvar_1_v
-        jmp L0
-        endfunc
-    ";
-    let lines: Vec<&str> = stack_cascade_struct_ir
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    let problems = crate::count_check::check_loop_borrows(&lines);
-    assert!(
-        !problems.is_empty(),
-        "expected struct-releasing __tuple_stack_cascade mid-loop to be flagged when a writing Drop exists"
-    );
-
-    let stack_cascade_str_ir = "
-        struct Item 1
-        func __dtor_Item 1 void
-        param p word
-        load 1 __g_xs
-        iconst 2 1
-        call 3 pith_list_push_int void 2 1 2
-        ret
-        endfunc
-        func __tuple_stack_cascade_0s 1 void
-        param p word
-        load 1 p
-        field 2 1 16 unknown err
-        call 3 pith_cstring_release void 1 2
-        ret
-        endfunc
-        func safe_stack_cascade 0 void
-        mark kind __for_idx_1 int
-        mark kind __for_iter_1 list
-        mark kind __loopvar_1_v string
-        mark borrow __loopvar_1_v __for_iter_1
-        mark kind res tuple
-        iconst 10 0
-        funcref 11 __dtor_Item
-        call 12 pith_struct_set_dtor void 2 10 11
-        load 1 __g_xs
-        store __for_iter_1 1
-        iconst 2 0
-        store __for_idx_1 2
-        label L0
-        load 3 __for_idx_1
-        load 4 __for_iter_1
-        call 5 pith_list_get_value unknown 2 4 3
-        store __loopvar_1_v 5
-        load 6 res
-        call 7 __tuple_stack_cascade_0s void 1 6
-        load 8 __loopvar_1_v
-        jmp L0
-        endfunc
-    ";
-    let lines: Vec<&str> = stack_cascade_str_ir
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    let problems = crate::count_check::check_loop_borrows(&lines);
-    assert!(
-        problems.is_empty(),
-        "string-only __tuple_stack_cascade_0s cannot invoke Drop, got: {:?}",
-        problems
-    );
-}
-
-#[test]
-fn registered_tuple_stack_cascade_zeroing_own_slot_does_not_poison_has_writing_drop() {
-    let ir = "
-        func __tuple_stack_cascade_0s_m0 1 void
-        param p word
-        load 1 p
-        iconst 2 0
-        field 3 1 16 unknown err
-        call 4 pith_cstring_release void 1 3
-        sstore 1 2 2
-        ret
-        endfunc
-        func loop_with_struct_release 1 void
-        param xs word
-        mark kind __for_idx_0 int
-        mark kind __for_iter_0 list
-        mark kind __loopvar_0_job tuple
-        mark borrow __loopvar_0_job __for_iter_0
-        mark kind best tuple
-        iconst 10 3
-        call 11 pith_struct_alloc struct:tuple 1 10
-        funcref 12 __tuple_stack_cascade_0s_m0
-        call 13 pith_struct_set_dtor void 2 11 12
-        load 1 xs
-        store __for_iter_0 1
-        iconst 2 0
-        store __for_idx_0 2
-        label L0
-        load 3 __for_idx_0
-        load 4 __for_iter_0
-        call 5 pith_list_get_value unknown 2 4 3
-        store __loopvar_0_job 5
-        load 6 best
-        call 7 pith_struct_release void 1 6
-        load 8 __loopvar_0_job
-        jmp L0
-        endfunc
-    ";
-    let lines: Vec<&str> = ir
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    let problems = crate::count_check::check_loop_borrows(&lines);
-    assert!(
-        problems.is_empty(),
-        "registered __tuple_stack_cascade_0s_m0 zeroing its own dead slot must not set has_writing_drop, got: {:?}",
-        problems
-    );
 }
 
 #[test]
@@ -2479,210 +1892,139 @@ fn split_blocks_truncates_dead_code_after_terminator() {
     );
 }
 
+// the second count of `name` waits for its store while a branch comes between
+const DEAD_TEMP: &str = "
+func dead_temp 2 void
+param flag word
+param s word
+mark kind flag int
+mark kind s string
+iconst 1 0
+store name 1
+store other 1
+load 2 flag
+brif 2 L1 L2
+label L1
+load 3 s
+call 4 pith_cstring_retain void 1 3
+store __ifexpr_1_3 3
+jmp L3
+label L2
+load 5 s
+call 6 pith_cstring_retain void 1 5
+store __ifexpr_1_3 5
+label L3
+load 7 __ifexpr_1_3
+store name 7
+load 8 name
+call 9 pith_cstring_retain void 1 8
+load 10 flag
+brif 10 L4 L5
+label L4
+label L5
+store other 8
+load 11 name
+call 12 pith_cstring_release void 1 11
+load 13 other
+call 14 pith_cstring_release void 1 13
+ret
+mark owns name string
+mark owns other string
+endfunc
+";
+
+// the register loaded from the temp still has the temp's count
+const TEMP_IN_REGISTER: &str = "
+func temp_in_register 2 void
+param flag word
+param s word
+mark kind flag int
+mark kind s string
+load 1 flag
+brif 1 L1 L2
+label L1
+load 2 s
+call 3 pith_cstring_retain void 1 2
+store __ifexpr_1_3 2
+jmp L3
+label L2
+strref 4 m0s0
+store __ifexpr_1_3 4
+label L3
+load 5 __ifexpr_1_3
+load 6 flag
+brif 6 L4 L5
+label L4
+label L5
+call 7 pith_cstring_release void 1 5
+ret
+endfunc
+";
+
+const LEAKED_TEMP: &str = "
+func leaked_temp 1 void
+param flag word
+mark kind flag int
+load 1 flag
+call 2 int_to_string string 1 1
+store __ifexpr_1_3 2
+jmp L1
+label L1
+ret
+endfunc
+";
+
 #[test]
-fn loop_borrows_catches_released_or_consumed_retain_local_alias_and_optflag() {
-    // CG-H3(1): retain followed by release before list_clear + use must be caught.
-    let retain_then_release = "
-        func bad_rel 1 void
-        param xs word
-        mark kind xs list
-        mark kind __for_idx_1 int
-        mark kind __loopvar_1_item string
-        mark borrow __loopvar_1_item xs
-        label L0
-        load 10 __for_idx_1
-        load 11 xs
-        call 12 pith_list_get_value string 2 11 10
-        store __loopvar_1_item 12
-        load 1 __loopvar_1_item
-        call 2 pith_cstring_retain void 1 1
-        call 3 pith_cstring_release void 1 1
-        load 4 xs
-        call 5 list_clear void 1 4
-        call 6 print void 1 1
-        jmp L0
-        ret
-        endfunc
-    ";
-    let lines: Vec<&str> = retain_then_release
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    assert_eq!(
-        check_loop_borrows(&lines).len(),
-        1,
-        "retain followed by release must clear out_ret"
-    );
+fn a_temp_that_nothing_reads_again_owns_no_count() {
+    for (ir, unbalanced) in [(DEAD_TEMP, 0), (TEMP_IN_REGISTER, 0), (LEAKED_TEMP, 1)] {
+        let r = check(ir);
+        assert_eq!((r.failed, r.undecided), (unbalanced, 0), "{:?}", r);
+    }
+}
 
-    // CG-H3(2): retain followed by consuming call (`pith_channel_send`) before list_clear + use.
-    let retain_then_consume = "
-        func bad_consume 2 void
-        param xs word
-        param ch word
-        mark kind xs list
-        mark kind ch channel
-        mark kind __for_idx_1 int
-        mark kind __loopvar_1_item string
-        mark borrow __loopvar_1_item xs
-        label L0
-        load 10 __for_idx_1
-        load 11 xs
-        call 12 pith_list_get_value string 2 11 10
-        store __loopvar_1_item 12
-        load 1 __loopvar_1_item
-        call 2 pith_cstring_retain void 1 1
-        load 3 ch
-        call 4 pith_channel_send int 2 3 1
-        load 5 xs
-        call 6 list_clear void 1 5
-        call 7 print void 1 1
-        jmp L0
-        ret
-        endfunc
-    ";
-    let lines: Vec<&str> = retain_then_consume
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    assert_eq!(
-        check_loop_borrows(&lines).len(),
-        1,
-        "retain consumed by pith_channel_send must clear out_ret"
-    );
+/// The title, the IR and the findings of each case in a file of `tests/count_marks/`.
+/// `borrows.txt` and `balance.txt` say how the cases are written.
+fn cases(text: &str) -> Vec<(&str, Vec<&str>, Vec<&str>)> {
+    let mut blocks: Vec<(&str, Vec<&str>, Vec<&str>)> = Vec::new();
+    for line in text.lines().filter(|line| !line.is_empty() && !line.starts_with('#')) {
+        if let Some(title) = line.strip_prefix("== ").or(line.strip_prefix("define ")) {
+            blocks.push((title, Vec::new(), Vec::new()));
+            continue;
+        }
+        if let Some(name) = line.strip_prefix("include ") {
+            let included = blocks.iter().find(|block| block.0 == name).unwrap().1.clone();
+            blocks.last_mut().unwrap().1.extend(included);
+            continue;
+        }
+        let (_, ir, findings) = blocks.last_mut().unwrap();
+        if let Some(finding) = line.strip_prefix("> ") {
+            findings.push(finding);
+        } else if let Some(removed) = line.strip_prefix("without ") {
+            ir.remove(ir.iter().position(|ins| *ins == removed).unwrap());
+        } else {
+            ir.extend(line.split("; "));
+        }
+    }
+    blocks
+}
 
-    // Emitted release (`__tuple_cascade_*`) must also clear out_ret.
-    let retain_then_emitted_rel = "
-        func bad_emitted_rel 1 void
-        param xs word
-        mark kind xs list
-        mark kind __for_idx_1 int
-        mark kind __loopvar_1_item tuple
-        mark borrow __loopvar_1_item xs
-        label L0
-        load 10 __for_idx_1
-        load 11 xs
-        call 12 pith_list_get_value tuple 2 11 10
-        store __loopvar_1_item 12
-        load 1 __loopvar_1_item
-        call 2 pith_struct_retain void 1 1
-        call 3 __tuple_cascade_0s void 1 1
-        load 4 xs
-        call 5 list_clear void 1 4
-        call 6 print void 1 1
-        jmp L0
-        ret
-        endfunc
-    ";
-    let lines: Vec<&str> = retain_then_emitted_rel
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    assert_eq!(
-        check_loop_borrows(&lines).len(),
-        1,
-        "retain followed by emitted release must clear out_ret"
-    );
+/// `borrows_test.pith` runs the same cases.
+#[test]
+fn borrowed_values_are_reported_as_the_cases_say() {
+    let cases = cases(include_str!("../../../../tests/count_marks/borrows.txt"));
+    assert!(cases.len() > 40);
+    for (title, ir, findings) in cases {
+        assert_eq!(borrows::check_borrows(&ir::ParsedIr::parse(&ir)), findings, "{title}");
+    }
+}
 
-    // CG-H3(3): unretained borrow stored into local `alias`, then `list_clear`, then `load alias`.
-    let local_alias = "
-        func bad_alias 1 void
-        param xs word
-        mark kind xs list
-        mark kind __for_idx_1 int
-        mark kind __loopvar_1_item string
-        mark borrow __loopvar_1_item xs
-        label L0
-        load 10 __for_idx_1
-        load 11 xs
-        call 12 pith_list_get_value string 2 11 10
-        store __loopvar_1_item 12
-        load 1 __loopvar_1_item
-        store alias 1
-        load 2 xs
-        call 3 list_clear void 1 2
-        load 4 alias
-        call 5 print void 1 4
-        jmp L0
-        ret
-        endfunc
-    ";
-    let lines: Vec<&str> = local_alias
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    assert_eq!(
-        check_loop_borrows(&lines).len(),
-        1,
-        "unretained borrowed alias via store/load must be flagged"
-    );
-
-    // Retained copy stored into local `owned`, then `list_clear`, then `load owned` is SAFE.
-    let retained_copy_safe = "
-        func ok_owned_copy 1 void
-        param xs word
-        mark kind xs list
-        mark kind __for_idx_1 int
-        mark kind __loopvar_1_item string
-        mark borrow __loopvar_1_item xs
-        label L0
-        load 10 __for_idx_1
-        load 11 xs
-        call 12 pith_list_get_value string 2 11 10
-        store __loopvar_1_item 12
-        load 1 __loopvar_1_item
-        call 2 pith_cstring_retain void 1 1
-        store owned 1
-        load 3 xs
-        call 4 list_clear void 1 3
-        load 5 owned
-        call 6 print void 1 5
-        jmp L0
-        ret
-        endfunc
-    ";
-    let lines: Vec<&str> = retained_copy_safe
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    assert!(
-        check_loop_borrows(&lines).is_empty(),
-        "retained local copy must not false-positive"
-    );
-
-    // CG-H3(4): `optflag` reading unretained borrowed register after `list_clear` is caught.
-    let optflag_use = "
-        func bad_optflag 1 void
-        param xs word
-        mark kind xs list
-        mark kind __for_idx_1 int
-        mark kind __loopvar_1_opt tuple
-        mark borrow __loopvar_1_opt xs
-        label L0
-        load 10 __for_idx_1
-        load 11 xs
-        call 12 pith_list_get_value tuple 2 11 10
-        store __loopvar_1_opt 12
-        load 1 __loopvar_1_opt
-        load 2 xs
-        call 3 list_clear void 1 2
-        optflag 4 1
-        jmp L0
-        ret
-        endfunc
-    ";
-    let lines: Vec<&str> = optflag_use
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    assert_eq!(
-        check_loop_borrows(&lines).len(),
-        1,
-        "optflag using borrowed register after list_clear must be flagged"
-    );
+/// `balance_test.pith` runs the same cases.
+#[test]
+fn counts_are_reported_as_the_cases_say() {
+    for (title, ir, findings) in cases(include_str!("../../../../tests/count_marks/balance.txt")) {
+        let report = check_counts(&ir);
+        let undecided = report.undecided_names.iter().map(|name| format!("undecided {name}"));
+        let found: Vec<String> = report.problems.iter().cloned().chain(undecided).collect();
+        assert_eq!(found, findings, "{title}");
+    }
 }

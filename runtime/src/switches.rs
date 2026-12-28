@@ -47,6 +47,11 @@ pub const STRUCT_RETAIN_FAST_MASK: u8 = LOCAL_COUNTS | PERF_STATS | RC_CHECK | Q
 pub const STRUCT_RELEASE_FAST_MASK: u8 =
     LOCAL_COUNTS | PERF_STATS | RC_CHECK | CYCLE_GC | QUARANTINE;
 
+/// The switches that add work to a string allocation, retain or release. With
+/// all of them off, those paths call nothing they do not need, and generated
+/// code may update a string's count in place.
+pub const CSTRING_HOOKS: u8 = PERF_STATS | ALLOC_SITES | CSTRING_DEBUG | QUARANTINE;
+
 /// Process-global settled runtime switch byte, exported so Cranelift inline
 /// fast paths can test `LOCAL_COUNTS` and diagnostic hooks with a single byte load.
 #[no_mangle]

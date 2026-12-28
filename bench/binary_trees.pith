@@ -1,0 +1,39 @@
+# binary_trees: builds and walks many short-lived perfect binary trees,
+# single-threaded.
+#
+# usage: binary_trees <n>
+
+enum Tree:
+    Nil
+    Node(Tree, Tree)
+
+fn bottom_up(depth: Int) -> Tree:
+    if depth == 0:
+        return Tree.Node(Tree.Nil, Tree.Nil)
+    return Tree.Node(bottom_up(depth - 1), bottom_up(depth - 1))
+
+fn check(t: Tree) -> Int:
+    match t:
+        Tree.Nil => return 0
+        Tree.Node(left, right) => return 1 + check(left) + check(right)
+
+fn main():
+    argv := args()
+    mut n := 10
+    if argv.len() > 1:
+        p := parse_int(argv[1])
+        if p.is_ok:
+            n = p.ok
+    min_depth := 4
+    max_depth := max(min_depth + 2, n)
+    print("stretch tree of depth {max_depth + 1}\t check: {check(bottom_up(max_depth + 1))}")
+    long_lived := bottom_up(max_depth)
+    mut depth := min_depth
+    while depth <= max_depth:
+        iterations := bit_shl(1, max_depth - depth + min_depth)
+        mut total := 0
+        for _ in 0..iterations:
+            total = total + check(bottom_up(depth))
+        print("{iterations}\t trees of depth {depth}\t check: {total}")
+        depth = depth + 2
+    print("long lived tree of depth {max_depth}\t check: {check(long_lived)}")

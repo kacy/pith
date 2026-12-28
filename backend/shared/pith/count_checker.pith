@@ -1,0 +1,24 @@
+# count_checker.pith - the reference count checker as a program
+#
+# usage: count_checker DIR [details]
+#
+# DIR holds what the rust side writes there: `program.ir`, the ir with its marks,
+# and `facts.txt`. this prints a line for each thing that it found. the exit status is
+# 0 when it checked the program, whatever it found. docs/ir-contract.md says what it
+# looks for.
+
+import std.fs as fs
+from facts import read_facts
+from marked_ir import read_marked_ir
+from report import check_program
+
+fn main() -> Int!:
+    arguments := args()
+    with_details := arguments.len() == 3 and arguments[2] == "details"
+    if arguments.len() != 2 and not with_details:
+        fail "usage: count_checker DIR [details]"
+    facts := read_facts(arguments[1])!
+    ir := read_marked_ir(fs.read("{arguments[1]}/program.ir")!)!
+    for line in check_program(facts, ir, with_details):
+        print(line)
+    return 0

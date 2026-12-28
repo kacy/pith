@@ -1,0 +1,65 @@
+# fannkuch_redux: pancake flips over every permutation of 1..n,
+# single-threaded.
+#
+# usage: fannkuch_redux <n>
+
+fn fannkuch(n: Int):
+    mut perm: List[Int] := []
+    mut perm1: List[Int] := []
+    mut count: List[Int] := []
+    for i in 0..n:
+        perm.push(0)
+        perm1.push(i)
+        count.push(0)
+    mut max_flips := 0
+    mut checksum := 0
+    mut nperm := 0
+    mut r := n
+    while true:
+        while r != 1:
+            count[r - 1] = r
+            r = r - 1
+        for i in 0..n:
+            perm[i] = perm1[i]
+        mut flips := 0
+        mut k := perm[0]
+        while k != 0:
+            mut lo := 0
+            mut hi := k
+            while lo < hi:
+                t := perm[lo]
+                perm[lo] = perm[hi]
+                perm[hi] = t
+                lo = lo + 1
+                hi = hi - 1
+            flips = flips + 1
+            k = perm[0]
+        if flips > max_flips:
+            max_flips = flips
+        if nperm % 2 == 0:
+            checksum = checksum + flips
+        else:
+            checksum = checksum - flips
+        while true:
+            if r == n:
+                print("{checksum}")
+                print("Pfannkuchen({n}) = {max_flips}")
+                return
+            first := perm1[0]
+            for i in 0..r:
+                perm1[i] = perm1[i + 1]
+            perm1[r] = first
+            count[r] = count[r] - 1
+            if count[r] > 0:
+                break
+            r = r + 1
+        nperm = nperm + 1
+
+fn main():
+    argv := args()
+    mut n := 7
+    if argv.len() > 1:
+        p := parse_int(argv[1])
+        if p.is_ok:
+            n = p.ok
+    fannkuch(n)

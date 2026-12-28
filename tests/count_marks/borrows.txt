@@ -1,0 +1,280 @@
+# What both count checkers have to say about borrowed values (docs/ir-contract.md).
+#
+# `== TITLE` starts a case, and `> TEXT` is a finding that it has to give. A case without
+# one has to give none. The other lines are IR, with `; ` between instructions.
+# `define NAME` starts lines that a case can `include`.
+
+define lists
+global __g_items list
+func rebinds 0 void; load 1 __g_items; store __g_items 1; iconst 2 0; ret 2; endfunc
+func clears 0 void; load 1 __g_items; call 2 list_clear void 1 1; iconst 3 0; ret 3; endfunc
+func looks 0 int; iconst 1 7; ret 1; endfunc
+
+# a type with a destructor that clears a list
+define drop
+global __g_seen list
+struct T 1
+func m___dtor_T 1 void; param p; load 1 __g_seen; call 2 list_clear void 1 1; iconst 3 0; ret 3; endfunc
+func make 0 int; iconst 1 1; call 2 pith_struct_alloc struct 1 1; funcref 3 m___dtor_T; call 4 pith_struct_set_dtor void 2 2 3; ret 2; endfunc
+
+# writes a field. a case puts a mark that says which in front
+define change
+func change 2 void; param plan; param v; load 1 plan; load 2 v; mark sets title string; sstore 1 0 2; iconst 3 0; ret 3; endfunc
+
+# --- what a list, a map and a global hold
+
+== an element is good until its list is cleared
+func f 1 int; param xs; load 1 xs; iconst 2 0; call 3 pith_list_get_value_strict list 2 1 2; store row 3; load 4 row; call 5 pith_list_push_value void 2 4 2
+call 6 list_clear void 1 1; load 7 row; call 8 pith_list_len int 1 7; ret 8; endfunc
+> f: `load 7 row` uses row, which `call 6 list_clear void 1 1` can have dropped
+
+== another value in its place drops an element, and a number in one of its own does not
+func f 1 int; param xs; load 1 xs; iconst 2 0; call 3 pith_list_get_value_strict list 2 1 2; call 4 pith_list_set_scalar_strict void 3 3 2 2; call 5 pith_list_len int 1 3
+call 6 pith_list_set_value_strict void 3 1 2 2; call 7 pith_list_len int 1 3; ret 7; endfunc
+> f: `call 7 pith_list_len int 1 3` uses 3, which `call 6 pith_list_set_value_strict void 3 1 2 2` can have dropped
+
+== a register that was read before the drop
+func f 1 void; param xs; load 1 xs; iconst 2 0; call 3 pith_list_get_value_strict tuple 2 1 2; call 4 list_clear void 1 1; optflag 5 3; ret; endfunc
+> f: `optflag 5 3` uses 3, which `call 4 list_clear void 1 1` can have dropped
+
+== a write to a map drops a value of a map and none of a list
+func f 2 void; param xs; param m; load 1 xs; load 2 m; iconst 3 0; strref 4 m0s0; call 5 pith_list_get_value_strict list 2 1 3; call 6 map_get_strict list 2 2 4
+call 7 map_insert void 3 2 4 1; call 8 pith_list_len int 1 5; call 9 pith_list_len int 1 6; ret; mark holds 2 int; endfunc
+> f: `call 9 pith_list_len int 1 6` uses 6, which `call 7 map_insert void 3 2 4 1` can have dropped
+
+== a call on a byte buffer drops no counted value
+func f 2 void; param xs; param b; load 1 xs; load 2 b; iconst 3 0; call 4 pith_list_get_value_strict string 2 1 3; call 5 byte_buffer_clear void 1 2
+call 6 byte_buffer_take_bytes bytes 1 2; call 7 pith_print_cstr void 1 4; ret; endfunc
+
+== an element of a parameter's list is only dropped by a call that can empty a list
+include lists
+func f 1 void; param xs; load 1 xs; iconst 2 0; call 3 pith_list_get_value_strict string 2 1 2; call 4 looks int 0; call 5 rebinds void 0; call 6 pith_print_cstr void 1 3
+call 7 clears void 0; call 8 pith_print_cstr void 1 3; ret; endfunc
+> f: `call 8 pith_print_cstr void 1 3` uses 3, which `call 7 clears void 0` can have dropped
+
+== an element of a global list also goes when the global gets another list
+include lists
+func f 0 void; load 1 __g_items; iconst 2 0; call 3 pith_list_get_value_strict string 2 1 2; call 4 looks int 0; call 5 pith_print_cstr void 1 3; call 6 rebinds void 0; call 7 pith_print_cstr void 1 3; ret; endfunc
+> f: `call 7 pith_print_cstr void 1 3` uses 3, which `call 6 rebinds void 0` can have dropped
+
+== a count of the global list keeps its elements
+include lists
+func f 0 void; mark owns kept list; load 1 __g_items; call 2 pith_list_retain_handle void 1 1; store kept 1; load 3 kept; iconst 4 0
+call 5 pith_list_get_value_strict string 2 3 4; call 6 rebinds void 0; call 7 pith_print_cstr void 1 5; load 8 kept; call 9 pith_list_release_handle void 1 8; ret; endfunc
+
+# --- fields
+
+== a field goes when a call can write one, unless it writes a number
+include change
+func resize 2 void; param plan; param v; load 1 plan; load 2 v; mark sets size int; sstore 1 1 2; iconst 3 0; ret 3; endfunc
+func f 2 void; param plan; param s; load 1 plan; load 2 s; field 3 1 0 string title; call 4 resize void 2 1 2; call 5 pith_print_cstr void 1 3; call 6 change void 2 1 2; call 7 pith_print_cstr void 1 3; ret; endfunc
+> f: `call 7 pith_print_cstr void 1 3` uses 3, which `call 6 change void 2 1 2` can have dropped
+
+== a field that the ir says lasts the call
+include change
+func f 2 void; param plan; param s; load 1 plan; load 2 s; field 3 1 0 string name lasts; call 4 change void 2 1 2; call 5 pith_print_cstr void 1 3; ret; endfunc
+
+== a field that a store writes does not last the call
+include change
+func f 1 void; param plan; load 1 plan; field 2 1 0 string title lasts; call 3 pith_print_cstr void 1 2; ret; endfunc
+> f: `field 2 1 0 string title lasts` claims a value that may not last the call
+
+== a store that does not say which field it writes could be to any of them
+func change 2 void; param plan; param v; load 1 plan; load 2 v; sstore 1 0 2; ret; endfunc
+func f 1 void; param plan; load 1 plan; field 2 1 0 string name lasts; call 3 pith_print_cstr void 1 2; ret; endfunc
+> f: `field 2 1 0 string name lasts` claims a value that may not last the call
+
+== only a parameter that keeps its value makes a field last the call
+func f 2 void; param plan; param other; load 1 plan; field 2 1 0 string name lasts; load 3 other; store plan 3; call 4 pith_print_cstr void 1 2; ret; endfunc
+func g 1 void; param other; load 1 other; store plan 1; load 2 plan; field 3 2 0 string name lasts; call 4 pith_print_cstr void 1 3; ret; endfunc
+> f: `field 2 1 0 string name lasts` claims a value that may not last the call
+> g: `field 3 2 0 string name lasts` claims a value that may not last the call
+
+== the old value of a field goes with its release, not with the store
+func f 2 void; param plan; param s; load 1 plan; load 2 s; field 3 1 0 string title; call 4 pith_cstring_retain void 1 2; mark sets title string; sstore 1 0 2
+call 5 pith_print_cstr void 1 3; call 6 pith_cstring_release void 1 3; call 7 pith_print_cstr void 1 3; ret; endfunc
+> f: `call 7 pith_print_cstr void 1 3` uses 3, which `call 6 pith_cstring_release void 1 3` can have dropped
+
+# --- values that a call uses
+
+== a call can drop its own argument
+include lists
+func show 1 void; param s; load 1 __g_items; call 2 list_clear void 1 1; load 3 s; call 4 pith_print_cstr void 1 3; ret; endfunc
+func f 1 void; param xs; load 1 xs; iconst 2 0; call 3 pith_list_get_value_strict string 2 1 2; call 4 show void 1 3; ret; endfunc
+> f: `call 4 show void 1 3` can drop 3 while it still uses it
+
+== a count for the call keeps the argument
+include lists
+func show 1 void; param s; load 1 __g_items; call 2 list_clear void 1 1; load 3 s; call 4 pith_print_cstr void 1 3; ret; endfunc
+func f 1 void; param xs; load 1 xs; iconst 2 0; call 3 pith_list_get_value_strict string 2 1 2; call 4 pith_cstring_retain void 1 3; call 5 show void 1 3; call 6 pith_cstring_release void 1 3; ret; endfunc
+
+== the runtime is done with an argument before it drops a value
+func f 1 void; param xs; load 1 xs; iconst 2 0; call 3 pith_list_get_value_strict string 2 1 2; call 4 pith_list_set_value_strict void 3 1 2 3; ret; endfunc
+
+== a call can drop the closure that it runs
+func f 2 void; param plan; param x; load 1 plan; load 2 x; field 3 1 0 closure visit; callc 4 3 void 1 2; ret; endfunc
+> f: `callc 4 3 void 1 2` can drop 3 while it still uses it
+
+== a closure that was made here runs a function that is known
+include lists
+func f 1 void; param xs; load 1 xs; iconst 2 0; call 3 pith_list_get_value_strict string 2 1 2; closure 4 looks 0; callc 5 4 int 0; call 6 pith_print_cstr void 1 3; closure 7 clears 0; callc 8 7 void 0
+call 9 pith_print_cstr void 1 3; ret; endfunc
+> f: `call 9 pith_print_cstr void 1 3` uses 3, which `callc 8 7 void 0` can have dropped
+
+# --- counts of the function's own
+
+== a retain keeps a value until its count is given up
+func f 1 void; param xs; load 1 xs; iconst 2 0; call 3 pith_list_get_value_strict string 2 1 2; call 4 pith_cstring_retain void 1 3; call 5 list_clear void 1 1; call 6 pith_print_cstr void 1 3
+call 7 pith_cstring_release void 1 3; call 8 pith_print_cstr void 1 3; ret; endfunc
+> f: `call 8 pith_print_cstr void 1 3` uses 3, which `call 5 list_clear void 1 1` can have dropped
+
+== a channel takes over the count
+func f 2 void; param xs; param ch; load 1 xs; load 2 ch; iconst 3 0; call 4 pith_list_get_value_strict string 2 1 3; call 5 pith_cstring_retain void 1 4; call 6 pith_channel_send int 2 2 4
+call 7 list_clear void 1 1; call 8 pith_print_cstr void 1 4; ret; endfunc
+> f: `call 8 pith_print_cstr void 1 4` uses 4, which `call 7 list_clear void 1 1` can have dropped
+
+== so does a helper that releases a tuple
+func f 1 void; param xs; load 1 xs; iconst 2 0; call 3 pith_list_get_value_strict tuple 2 1 2; call 4 pith_struct_retain void 1 3; call 5 __tuple_cascade_0s void 1 3; call 6 list_clear void 1 1
+optflag 7 3; ret; endfunc
+> f: `optflag 7 3` uses 3, which `call 6 list_clear void 1 1` can have dropped
+
+== a semaphore's release gives up a permit, not a count
+func f 1 void; param pool; load 1 pool; field 2 1 0 Semaphore slots; call 3 pith_semaphore_release void 1 2; call 4 pith_semaphore_release void 1 2; ret; endfunc
+
+== another name for a borrowed value borrows it too
+func f 1 void; param xs; load 1 xs; iconst 2 0; call 3 pith_list_get_value_strict string 2 1 2; store alias 3; call 4 list_clear void 1 1; load 5 alias; call 6 pith_print_cstr void 1 5; ret; endfunc
+> f: `load 5 alias` uses alias, which `call 4 list_clear void 1 1` can have dropped
+
+== a retained value under another name
+func f 1 void; param xs; load 1 xs; iconst 2 0; call 3 pith_list_get_value_strict string 2 1 2; call 4 pith_cstring_retain void 1 3; store kept 3; call 5 list_clear void 1 1; load 6 kept
+call 7 pith_print_cstr void 1 6; ret; endfunc
+
+== an element goes with the count of its list
+func f 1 void; mark owns ys list; param n; load 1 n; call 2 pith_list_new_default list 0; store ys 2; load 3 ys; iconst 4 0; call 5 pith_list_get_value_strict string 2 3 4; load 6 ys
+iconst 7 0; store ys 7; call 8 pith_print_cstr void 1 5; call 9 pith_list_release_handle void 1 6; call 10 pith_print_cstr void 1 5; ret; endfunc
+> f: `call 10 pith_print_cstr void 1 5` uses 5, which `call 9 pith_list_release_handle void 1 6` can have dropped
+
+== a retained element that is returned after the release of its list
+func f 1 T; mark owns ys list; param n; load 1 n; call 2 pith_list_new_default list 0; store ys 2; load 3 ys; iconst 4 0; call 5 pith_list_get_value_strict T 2 3 4
+call 6 pith_struct_retain void 1 5; load 7 ys; call 8 pith_list_release_handle void 1 7; ret2 4 5; endfunc
+
+# --- tuples, enums, closures and thread-locals
+
+== the name that a match gives a payload goes with the enum
+include change
+func f 1 void; param job; load 1 job; field 2 1 0 State state; field 3 2 0 int __enum_tag; field 4 2 1 string __enum_0; store text 4; load 5 text; call 6 change void 2 1 5; load 7 text
+call 8 pith_print_cstr void 1 7; ret; endfunc
+> f: `call 6 change void 2 1 5` can drop 5 while it still uses it
+> f: `load 7 text` uses text, which `call 6 change void 2 1 5` can have dropped
+
+== nothing writes to the payload of an enum that a parameter keeps
+include change
+func f 2 void; param state; param plan; mark kind state State; load 1 state; field 2 1 0 int __enum_tag; field 3 1 1 string __enum_0; load 4 plan; call 5 change void 2 4 3; call 6 pith_print_cstr void 1 3; ret; endfunc
+
+== a tuple needs what a borrowed value in it needs
+include lists
+func f 1 void; param xs; load 1 xs; iconst 2 0; call 3 pith_list_get_value_strict string 2 1 2; tuple_stack 4 2; sstore 4 0 3; sstore 4 1 2; call 5 clears void 0; field 6 4 0 string 0; call 7 pith_print_cstr void 1 6; ret; endfunc
+> f: `field 6 4 0 string 0` uses 4, which `call 5 clears void 0` can have dropped
+
+== and so does a closure
+func f 1 void; param xs; load 1 xs; iconst 2 0; call 3 pith_list_get_value_strict string 2 1 2; closure 4 shows 1; call 5 pith_closure_set_env void 3 4 2 3; call 6 list_clear void 1 1; call 7 run void 1 4; ret; endfunc
+> f: `call 7 run void 1 4` uses 4, which `call 6 list_clear void 1 1` can have dropped
+
+== a result box leaves its payload to whoever read it
+func f 0 void; call 1 load tuple 0; field 2 1 1 string ok; call 3 pith_struct_release void 1 1; call 4 pith_print_cstr void 1 2; ret; endfunc
+func load 0 tuple; iconst 1 3; call 2 pith_struct_alloc struct:tuple 1 1; ret 2; endfunc
+
+== a tuple does not
+func f 0 void; call 1 pair tuple 0; field 2 1 1 string 1; call 3 pith_struct_release void 1 1; call 4 pith_print_cstr void 1 2; ret; endfunc
+func pair 0 tuple; iconst 1 2; call 2 pith_struct_alloc struct:tuple 1 1; ret 2; endfunc
+> f: `call 4 pith_print_cstr void 1 2` uses 2, which `call 3 pith_struct_release void 1 1` can have dropped
+
+== an optional's value goes with the optional
+func f 1 void; param xs; load 1 xs; iconst 2 0; call 3 pith_list_get_value_strict tuple 2 1 2; optval 4 3 string; call 5 list_clear void 1 1; call 6 pith_print_cstr void 1 4; ret; endfunc
+> f: `call 6 pith_print_cstr void 1 4` uses 4, which `call 5 list_clear void 1 1` can have dropped
+
+== a thread-local is dropped by what can set one
+func starts 0 string; strref 1 m0s0; ret 1; endfunc
+func resets 0 void; iconst 1 0; strref 2 m0s0; funcref 3 starts; call 4 pith_tls_get_or_init string 2 1 3; call 5 pith_tls_set void 2 1 2; call 6 pith_cstring_release void 1 4; ret; endfunc
+func f 0 void; iconst 1 0; funcref 2 starts; call 3 pith_tls_get_or_init string 2 1 2; call 4 pith_print_cstr void 1 3; call 5 resets void 0; call 6 pith_print_cstr void 1 3; ret; endfunc
+> f: `call 6 pith_print_cstr void 1 3` uses 3, which `call 5 resets void 0` can have dropped
+
+== the first read of a thread-local runs its initializer
+include lists
+func starts 0 string; call 1 clears void 0; strref 2 m0s0; ret 2; endfunc
+func f 1 void; param xs; load 1 xs; iconst 2 0; call 3 pith_list_get_value_strict string 2 1 2; funcref 4 starts; call 5 pith_tls_get_or_init string 2 2 4; call 6 pith_print_cstr void 1 3; ret; endfunc
+> f: `call 6 pith_print_cstr void 1 3` uses 3, which `call 5 pith_tls_get_or_init string 2 2 4` can have dropped
+
+# --- paths and loops
+
+== a drop on one path
+func f 2 void; param xs; param flag; mark kind flag bool; load 1 xs; iconst 2 0; call 3 pith_list_get_value_strict string 2 1 2; store row 3; load 4 flag; brif 4 L1 L2
+label L1; load 5 xs; call 6 list_clear void 1 5; jmp L2
+label L2; load 7 row; call 8 pith_print_cstr void 1 7; ret; endfunc
+> f: `load 7 row` uses row, which `call 6 list_clear void 1 5` can have dropped
+
+== a drop at the end of a pass reaches a read at the start of the next
+func f 1 void; param xs; load 1 xs; iconst 2 0; call 3 pith_list_get_value_strict string 2 1 2; store row 3
+label L1; load 4 row; call 5 pith_print_cstr void 1 4; load 6 xs; call 7 list_clear void 1 6; call 8 pith_list_len int 1 6; brif 8 L1 L2
+label L2; ret; endfunc
+> f: `load 4 row` uses row, which `call 7 list_clear void 1 6` can have dropped
+
+== a name that gets a new value on each pass
+func f 1 void; param xs
+label L1; load 1 xs; iconst 2 0; call 3 pith_list_get_value_strict string 2 1 2; store row 3; load 4 row; call 5 pith_print_cstr void 1 4; call 6 list_clear void 1 1; call 7 pith_list_len int 1 1; brif 7 L1 L2
+label L2; ret; endfunc
+
+== a loop over the values of a map needs the map
+func f 1 void; mark owns m map; param n; call 1 map_new map 0; store m 1; load 2 m; call 3 pith_map_values_borrowed list 1 2; store items 3; iconst 4 0
+label L1; load 5 items; call 6 pith_list_get_value_unchecked string 2 5 4; store v 6; load 7 m; call 8 map_len int 1 7; load 9 v; call 10 pith_print_cstr void 1 9; load 11 m; call 12 map_clear void 1 11
+load 13 v; brif 8 L1 L2
+label L2; load 14 items; call 15 pith_list_release_handle void 1 14; ret; endfunc
+> f: `load 13 v` uses v, which `call 12 map_clear void 1 11` can have dropped
+
+== and the field that the map is in
+include change
+func f 2 void; param plan; param s; load 1 plan; load 2 s; field 3 1 0 map names; call 4 pith_map_values_borrowed list 1 3; store items 4; iconst 5 0
+label L1; load 6 items; call 7 pith_list_get_value_unchecked string 2 6 5; store v 7; call 8 change void 2 1 2; load 9 v; call 10 map_len int 1 3; brif 10 L1 L2
+label L2; load 11 items; call 12 pith_list_release_handle void 1 11; ret; endfunc
+> f: `load 9 v` uses v, which `call 8 change void 2 1 2` can have dropped
+> f: `call 10 map_len int 1 3` uses 3, which `call 8 change void 2 1 2` can have dropped
+
+== a loop over a copy of a map's entries only needs the copy
+func f 1 void; param m; load 1 m; call 2 pith_map_entries list 1 1; store items 2; iconst 3 0
+label L1; load 4 items; call 5 pith_list_get_value_unchecked tuple 2 4 3; field 6 5 1 string 1; store v 6; load 7 m; call 8 map_clear void 1 7; load 9 v; call 10 pith_print_cstr void 1 9; call 11 map_len int 1 7; brif 11 L1 L2
+label L2; load 12 items; call 13 pith_list_release_handle void 1 12; ret; endfunc
+
+# --- destructors
+
+== a release can run a destructor that drops a value
+include drop
+func f 2 void; param xs; param t; mark kind t T; load 1 xs; iconst 2 0; call 3 pith_list_get_value_strict string 2 1 2; load 4 t; call 5 pith_struct_release void 1 4; call 6 pith_print_cstr void 1 3; ret; endfunc
+> f: `call 6 pith_print_cstr void 1 3` uses 3, which `call 5 pith_struct_release void 1 4` can have dropped
+
+== a type without a declaration is an interface, and can be any type
+include drop
+func f 2 void; param xs; param t; mark kind t Shape; load 1 xs; iconst 2 0; call 3 pith_list_get_value_strict string 2 1 2; load 4 t; call 5 pith_struct_release void 1 4; call 6 pith_print_cstr void 1 3; ret; endfunc
+> f: `call 6 pith_print_cstr void 1 3` uses 3, which `call 5 pith_struct_release void 1 4` can have dropped
+
+== what a release of a container drops
+include drop
+func f 4 void; param xs; param names; param ids; param ts; mark kind names list_string; mark kind ids map_int; load 1 xs; iconst 2 0; call 3 pith_list_get_value_strict string 2 1 2
+load 4 names; call 5 pith_list_release_handle void 1 4; load 6 ts; mark holds 6 int bool; call 7 pith_list_release_handle void 1 6; call 8 pith_print_cstr void 1 3
+load 9 ts; mark holds 9 int T; call 10 pith_list_release_handle void 1 9; call 11 pith_print_cstr void 1 3
+load 12 ids; call 13 pith_map_release_handle void 1 12; call 14 pith_print_cstr void 1 3; ret; endfunc
+> f: `call 11 pith_print_cstr void 1 3` uses 3, which `call 10 pith_list_release_handle void 1 9` can have dropped
+> f: `call 14 pith_print_cstr void 1 3` uses 3, which `call 13 pith_map_release_handle void 1 12` can have dropped
+
+== the value that an insert replaces can have a destructor
+include drop
+func f 3 void; param xs; param m; param t; mark kind t T; load 1 xs; iconst 2 0; call 3 pith_list_get_value_strict string 2 1 2; load 4 m; load 5 t; call 6 pith_list_len int 1 1; call 7 map_insert_ikey void 3 4 2 6
+call 8 pith_print_cstr void 1 3; call 9 map_insert_ikey void 3 4 2 5; call 10 pith_print_cstr void 1 3; ret; endfunc
+> f: `call 10 pith_print_cstr void 1 3` uses 3, which `call 9 map_insert_ikey void 3 4 2 5` can have dropped
+
+== the name of a stack tuple's helper says what it drops
+include drop
+func __tuple_stack_cascade_u0 1 void; param p; load 1 p; field 2 1 1 unknown ok; call 3 pith_struct_release void 1 2; ret; endfunc
+func __tuple_stack_cascade_0s 1 void; param p; load 1 p; field 2 1 2 unknown err; call 3 pith_cstring_release void 1 2; iconst 4 0; sstore 1 2 4; ret; endfunc
+func f 2 void; param xs; param t; load 1 xs; iconst 2 0; call 3 pith_list_get_value_strict string 2 1 2; load 4 t; call 5 __tuple_stack_cascade_0s void 1 4; call 6 pith_print_cstr void 1 3
+load 7 t; call 8 __tuple_stack_cascade_u0 void 1 7; call 9 pith_print_cstr void 1 3; ret; endfunc
+> f: `call 9 pith_print_cstr void 1 3` uses 3, which `call 8 __tuple_stack_cascade_u0 void 1 7` can have dropped

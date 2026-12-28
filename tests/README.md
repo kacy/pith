@@ -12,7 +12,7 @@ This directory is for regression and negative test fixtures.
   included, are frozen as text, so a diagnostic that moves to another column
   is caught where a code comparison would pass
 - `leaks/` contains the ownership shapes the leak gate measures
-- `count_marks/` contains the golden IR count-mark fixture checked by `make count-marks-check-only`
+- `count_marks/` contains the golden IR count-mark fixture and an IR file with every kind of count checker finding, both checked by `make count-marks-check-only`
 - `pending/` holds reproducers for known-failing compiler defects (not globbed by CI gates)
 - `testrunner/` contains `pith test` runner output, tag, filter, and JSON goldens (`make test-runner-goldens`)
 - `green/` contains green-runtime scheduling and preemption tests

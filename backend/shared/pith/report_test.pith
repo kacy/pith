@@ -1,0 +1,32 @@
+# report_test.pith - the lines that the count checker prints
+
+from marked_ir import marked_ir_of
+from report import check_program
+from test_ir import test_facts, text_of
+
+# one function that balances, one without marks, one that leaks, and two that can't be
+# checked: the slot `a` has no value, and a parameter of unknown kind reaches a join
+# that another path leaves without one
+PROGRAM := text_of([
+    "func fine 0 void; mark kind s string; ret; endfunc; func helper 0 void; ret; endfunc",
+    "func leaks 0 void; mark kind s string; concat 1 2 3; ret; endfunc",
+    "func unset 0 void; mark kind a string; load 1 a; ret; endfunc",
+    "func joins 1 void; param p; mark kind n int; iconst 1 0; load 2 n; brif 2 L1 L2",
+    "label L1; store q 1; jmp L3; label L2; load 3 p; store q 3; jmp L3; label L3; load 4 q; ret; endfunc"
+])
+
+test "a report has a line for each problem and one for the reasons":
+    lines := check_program(test_facts()!, marked_ir_of(PROGRAM)!, false)
+    assert_eq(lines, [
+        "count check: 1 balanced, 1 unbalanced, 2 undecided, 1 without marks",
+        "  unbalanced: leaks: returns holding 1 count(s) it never gave up (leak), from `concat 1 2 3`",
+        "  undecided: 1 a counted slot is read before it is written, 1 paths join with different counts"
+    ])
+
+test "the undecided functions come only when asked for":
+    lines := check_program(test_facts()!, marked_ir_of(PROGRAM)!, true)
+    assert_eq(lines.slice(3, lines.len()), [
+        "  join: joins: at L3: slots of unknown kind differ: \{\"p\"\} vs \{\"p\", \"q\"\}",
+        "  undecided fn: unset: a counted slot is read before it is written, at `load 1 a`",
+        "  undecided fn: joins: paths join with different counts, at `jmp L3`"
+    ])

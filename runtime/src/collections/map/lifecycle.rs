@@ -10,7 +10,7 @@ use crate::collections::{
 
 /// Detached backing storage taken out of a `MapImpl` in O(1) so callers can
 /// drop `&mut MapImpl` (and free the shell on final release) before cascading
-/// child-value releases, without allocating a temporary `Vec<i64>`.
+/// child-value releases.
 pub(super) enum DetachedValues {
     Empty,
     Int8(IntTable),
@@ -42,75 +42,97 @@ impl MapImpl {
     }
 }
 
-/// Release heap values detached by `MapImpl::take_values_for_release`, hoisting
-/// the element-kind dispatch and struct switch load outside the teardown loop.
+/// Maps with at least this many heap values release them in memory order.
+const ORDERED_RELEASE_MIN: usize = 1024;
+
+/// Release heap values detached by `MapImpl::take_values_for_release`.
 ///
 /// # Safety
 /// Every handle in `vals` must hold one count of kind `tag`.
 pub(super) unsafe fn release_taken_values(tag: ListTypeTag, vals: DetachedValues) {
-    if tag == ListTypeTag::Primitive {
-        return;
-    }
-    match vals {
-        DetachedValues::Empty => {}
-        DetachedValues::Int8(map) => match tag {
-            ListTypeTag::Struct => {
-                let switches = crate::switches::get();
-                for raw in map.into_values() {
-                    if raw != 0 {
-                        // SAFETY: Map owned one struct count per detached value.
-                        unsafe { crate::runtime_core::release_struct_for(raw, switches) };
-                    }
-                }
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe {
+        match vals {
+            DetachedValues::Empty => {}
+            DetachedValues::Int8(map) => release_words(tag, map.len(), map.into_values()),
+            DetachedValues::General(map) => {
+                release_words(tag, map.len(), map.into_values().filter_map(|val| val.word()))
             }
-            ListTypeTag::String => {
-                for raw in map.into_values() {
-                    if raw != 0 {
-                        // SAFETY: Map owned one cstring count per detached value.
-                        unsafe { crate::pith_cstring_release(raw as *const i8) };
-                    }
-                }
-            }
-            _ => {
-                for raw in map.into_values() {
-                    // SAFETY: Map owned one count per detached heap value.
-                    unsafe { release_element(tag, raw) };
-                }
-            }
-        },
-        DetachedValues::General(map) => match tag {
-            ListTypeTag::Struct => {
-                let switches = crate::switches::get();
-                for val in map.into_values() {
-                    if let Some(raw) = val.word() {
-                        if raw != 0 {
-                            // SAFETY: Map owned one struct count per detached value.
-                            unsafe { crate::runtime_core::release_struct_for(raw, switches) };
-                        }
-                    }
-                }
-            }
-            ListTypeTag::String => {
-                for val in map.into_values() {
-                    if let Some(raw) = val.word() {
-                        if raw != 0 {
-                            // SAFETY: Map owned one cstring count per detached value.
-                            unsafe { crate::pith_cstring_release(raw as *const i8) };
-                        }
-                    }
-                }
-            }
-            _ => {
-                for val in map.into_values() {
-                    if let Some(raw) = val.word() {
-                        // SAFETY: Map owned one count per detached heap value.
-                        unsafe { release_element(tag, raw) };
-                    }
-                }
-            }
-        },
+        }
     }
 }
+
+/// Release the `len` handles in `words`, in memory order when there are many.
+///
+/// # Safety
+/// Every handle in `words` must hold one count of kind `tag`.
+unsafe fn release_words(tag: ListTypeTag, len: usize, words: impl Iterator<Item = i64>) {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe {
+        if len < ORDERED_RELEASE_MIN {
+            release_each(tag, words);
+        } else {
+            release_each(tag, in_memory_order(words.collect()).into_iter());
+        }
+    }
+}
+
+/// Release every handle in `words`, choosing the kind once for all of them.
+///
+/// # Safety
+/// Every handle in `words` must hold one count of kind `tag`.
+unsafe fn release_each(tag: ListTypeTag, words: impl Iterator<Item = i64>) {
+    let handles = words.filter(|&raw| raw != 0);
+    // SAFETY: The map owned one count of kind `tag` on each handle.
+    unsafe {
+        match tag {
+            ListTypeTag::Struct => {
+                let switches = crate::switches::get();
+                handles.for_each(|raw| crate::runtime_core::release_struct_for(raw, switches));
+            }
+            ListTypeTag::String => handles.for_each(|raw| crate::pith_cstring_release(raw as *const i8)),
+            _ => handles.for_each(|raw| release_element(tag, raw)),
+        }
+    }
+}
+
+/// Put handles in memory order, highest first.
+///
+/// A table holds its values in hash order. Releasing them in that order visits
+/// the heap at random, and it leaves the struct pool's free list in that order
+/// too, so whatever the program builds next is scattered as well. The free list
+/// hands out the last block it was given, so the highest block goes first and
+/// the next structs are laid out upwards.
+///
+/// This is one counting pass with a bucket for every few handles. Handles that
+/// share a bucket are close together and keep the order they came in.
+pub(super) fn in_memory_order(handles: Vec<i64>) -> Vec<i64> {
+    let bounds = |(low, high): (i64, i64), &at: &i64| (low.min(at), high.max(at));
+    let (low, high) = handles.iter().fold((i64::MAX, i64::MIN), bounds);
+    // two at least, so that `shift` stays below the width of the span
+    let buckets = (handles.len() / 4).next_power_of_two().max(2);
+    let span_bits = u64::BITS - (high.wrapping_sub(low) as u64).leading_zeros();
+    let shift = span_bits.saturating_sub(buckets.trailing_zeros());
+    let bucket = |at: i64| (high.wrapping_sub(at) as u64 >> shift) as usize;
+
+    let mut next = vec![0usize; buckets];
+    for &at in &handles {
+        next[bucket(at)] += 1;
+    }
+    // turn each count into the place of the bucket's first handle
+    let mut start = 0;
+    for slot in &mut next {
+        start += std::mem::replace(slot, start);
+    }
+    let mut ordered = vec![0; handles.len()];
+    for &at in &handles {
+        let slot = &mut next[bucket(at)];
+        ordered[*slot] = at;
+        *slot += 1;
+    }
+    ordered
+}
+
 /// Release map and free memory
 pub(crate) unsafe fn pith_map_release(map: PithMap) {
     // SAFETY: `dec_cycle_rc_for_release` validates magic, runs the suspect hook

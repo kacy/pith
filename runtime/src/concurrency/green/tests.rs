@@ -82,7 +82,7 @@ fn coroutine_runs_to_completion() {
 // the preemption tests share the process-global epoch/flag and the task slab,
 // so they must not run concurrently. this lock serializes them; the rest of
 // the suite never touches those globals.
-static PREEMPT_TEST_LOCK: Mutex<()> = Mutex::new(());
+pub(super) static PREEMPT_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 // the overrun predicate is the single definition of "this task has run too
 // long" shared by the monitor and the safe-point. check the boundary: a task
@@ -592,6 +592,61 @@ fn idle_peer_steals_from_a_busy_owners_pinned_queue() {
     set_current_worker(Some(1));
     run_task(id);
     assert_eq!(completion(id), Some(34));
+    set_current_worker(None);
+}
+
+// tasks woken onto a worker whose system call doesn't return go to workers that
+// aren't in a call themselves, which own them from then on.
+#[test]
+fn tasks_behind_a_stuck_call_are_handed_out() {
+    let _guard = PREEMPT_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let workers = &scheduler().workers;
+    if workers.len() < 4 {
+        return;
+    }
+    while take_pinned_on_0().is_some() {}
+    let ids: Vec<TaskId> = (0..3)
+        .map(|n| {
+            let coro = TaskCoroutine::with_stack(
+                corosensei::stack::DefaultStack::new(DEFAULT_STACK_SIZE).expect("stack"),
+                move |yielder: &TaskYielder, _input: ()| -> i64 {
+                    let _finish = publish_yielder(yielder as *const TaskYielder);
+                    park_current(current_task().expect("test body runs inside a task"));
+                    n
+                },
+            );
+            set_current_worker(Some(0));
+            let id = push_ready_task(coro);
+            run_task(id);
+            set_current_worker(None);
+            wake(id);
+            id
+        })
+        .collect();
+
+    // worker 2 is in a call too, so 1 and 3 share the tasks
+    workers[2].calls.store(1, AtomicOrdering::SeqCst);
+    hand_out_pinned(0, 4);
+    workers[2].calls.store(2, AtomicOrdering::SeqCst);
+    assert_eq!(workers[0].pinned_fifo.load(AtomicOrdering::Relaxed), 0);
+    let owners: Vec<_> = ids
+        .iter()
+        .map(|&id| word_owner(sync_block(id).unwrap().word.load(AtomicOrdering::Acquire)))
+        .collect();
+    assert_eq!(owners, [Some(1), Some(3), Some(1)]);
+
+    for (n, (&id, owner)) in ids.iter().zip(owners).enumerate() {
+        let mut pinned = workers[owner.unwrap()].pinned.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(pinned.pop(), Some(id));
+        drop(pinned);
+        set_current_worker(owner);
+        run_task(id);
+        assert_eq!(completion(id), Some(n as i64));
+    }
+    for w in [1, 3] {
+        workers[w].pinned_total.store(0, AtomicOrdering::SeqCst);
+        workers[w].pinned_fifo.store(0, AtomicOrdering::Relaxed);
+    }
     set_current_worker(None);
 }
 

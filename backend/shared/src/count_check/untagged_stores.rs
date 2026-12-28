@@ -23,7 +23,7 @@
 
 use super::cfg::build_block_ranges;
 use super::ir::ParsedIr;
-use super::{is_counted, kind_of_text};
+use super::is_counted;
 use std::collections::HashMap;
 
 /// Constructors of containers that take no count of what is stored in them.
@@ -101,16 +101,16 @@ fn check_function(body: &[Vec<&str>], kinds: &HashMap<&str, &str>) -> Vec<String
     for ins in body {
         match ins[0] {
             "call" | "calli" | "callc" if ins.len() >= 4 => {
-                reg_kind.insert(ins[1], kind_of_text(ins[3]));
+                reg_kind.insert(ins[1], ins[3]);
             }
             "salloc" if ins.len() >= 4 => {
-                reg_kind.insert(ins[1], kind_of_text(ins[2]));
+                reg_kind.insert(ins[1], ins[2]);
             }
             "rcall" if ins.len() >= 5 => {
-                reg_kind.insert(ins[2], kind_of_text(ins[4]));
+                reg_kind.insert(ins[2], ins[4]);
             }
             "optval" if ins.len() >= 4 => {
-                reg_kind.insert(ins[1], kind_of_text(ins[3]));
+                reg_kind.insert(ins[1], ins[3]);
             }
             "concat" | "concatn" | "appendn" if ins.len() >= 2 => {
                 reg_kind.insert(ins[1], "string");
@@ -119,7 +119,7 @@ fn check_function(body: &[Vec<&str>], kinds: &HashMap<&str, &str>) -> Vec<String
                 reg_kind.insert(ins[1], "closure");
             }
             "field" if ins.len() >= 5 => {
-                reg_kind.insert(ins[1], kind_of_text(ins[4]));
+                reg_kind.insert(ins[1], ins[4]);
             }
             "load" if ins.len() >= 3 => {
                 if let Some(k) = kinds.get(ins[2]) {

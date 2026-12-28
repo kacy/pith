@@ -7,6 +7,7 @@ use crate::pipeline::{
     check_readable_file, default_exe_path, driver_failure_message, object_from_ir,
     validate_combined_ir_contract,
 };
+use crate::pith_program::is_stale;
 use crate::temp_run::{create_private_dir, run_temp_paths, TempBuildDir};
 use pith_backend_shared::runtime_table::RUNTIME_ABI;
 use std::fs;
@@ -18,7 +19,7 @@ fn temp_test_dir() -> TempBuildDir {
 
 #[test]
 fn accepts_explicit_call_and_field_contracts() {
-    let ir = "func main 0 unknown\ncall 1 greet string 1 0\nfield 2 1 0 Point name\n";
+    let ir = "func main 0 unknown\ncall 1 greet string 1 0\nfield 2 1 0 Point name\nendfunc\n";
     assert!(validate_combined_ir_contract(ir).is_ok());
 }
 
@@ -343,4 +344,23 @@ fn find_package_root_discovers_ancestor_manifest_and_returns_none_without_one() 
     fs::write(pkg_dir.join("pith.toml"), "[package]\nname = \"demo\"\n").unwrap();
     let found = crate::commands::find_package_root(src_file.to_str().unwrap());
     assert_eq!(found, Some(pkg_dir));
+}
+
+#[test]
+fn a_program_is_stale_when_a_source_is_newer() {
+    let dir = TempBuildDir::create(&std::env::temp_dir(), false).unwrap();
+    let file = |name: &str, age: u64| {
+        let file = std::fs::File::create(dir.path().join(name)).unwrap();
+        file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(1000) - std::time::Duration::from_secs(age)).unwrap();
+    };
+    let stale = || is_stale(&dir.path().join("llvm_driver"), dir.path());
+    file("lower.pith", 20);
+    assert!(stale(), "there is no program yet");
+    file("llvm_driver", 10);
+    assert!(!stale());
+    // an object file that a build left is not a source
+    file("lower.o", 0);
+    assert!(!stale());
+    file("lower.pith", 5);
+    assert!(stale());
 }

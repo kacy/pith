@@ -1,7 +1,8 @@
 //! Canonical block-boundary serialization and join handling for `FuncCheck`.
 
 use super::{FuncCheck, ProblemKind};
-use crate::count_check::domain::{join, rekey_field, Canon, SlotClass, State, Val};
+use crate::count_check::domain::{Canon, SlotClass, State, Val};
+use crate::count_check::join::{join, rekey_field};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 impl FuncCheck<'_, '_> {
@@ -30,10 +31,7 @@ impl FuncCheck<'_, '_> {
                     .iter()
                     .filter(|s| self.class_of(s) == SlotClass::Carrier)
                     .collect();
-                if !owners.is_empty()
-                    && !carriers.is_empty()
-                    && *n == (owners.len() + carriers.len()) as i64
-                {
+                if *n == (owners.len() + carriers.len()) as i64 {
                     owners.extend(carriers);
                 }
                 if names.len() >= 2 && !owners.is_empty() && *n == owners.len() as i64 {

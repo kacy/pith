@@ -1,4 +1,4 @@
-.PHONY: doc-examples-check sanitize-asan sanitize-asan-only sanitize-tsan sanitize-tsan-only pithgen-sanitize check-tls-barriers tls-live-interop tls-go-interop tls-rustls-interop tls-bogo tls-bogo-gate pithgen-check build self-host self-host-ir-driver bootstrap bootstrap-verify bootstrap-ir-checks bootstrap-ir-checks-only bootstrap-ir-fixed-point bootstrap-ir-fixed-point-only bootstrap-ir-invariants bootstrap-ir-invariants-only run-examples run-examples-self run-examples-self-only run-regressions run-regressions-only run-regressions-self run-regressions-self-only run-live-websocket-tests run-live-websocket-tests-self-only db-live-tests parity-examples parity-examples-only check-parse-invalid check-parse-invalid-only check-parse-invalid-self-host check-parse-invalid-self-host-only check-invalid check-invalid-only check-invalid-self-host check-invalid-self-host-only cli-regressions cli-regressions-only cli-regressions-self cli-regressions-self-only package-regressions package-regressions-only test-runner-goldens test-runner-goldens-only abort-goldens abort-goldens-only ir-contract-regressions ir-contract-regressions-only test-std-self test-std-self-only test-self-host-only test-fast-self status-audit check-no-panics check-test-ports safety-check fuzz-check fuzz green-smoke green-threadlocal green-pingpong green-producer-consumer green-waitgroup green-mutex green-semaphore green-barrier green-await-fanin green-echo green-starvation green-pool-wake green-pinned-fairness green-preempted-fairness green-fresh-fairness green-edge-waits green-tests verify-green-corpus verify-green-corpus-only build-corpus-bins-only verify-osthread-corpus verify-osthread-corpus-only docsite docsite-check lsp-check lsp-check-only diag-check diag-check-only input-limits-check input-limits-check-only zstd-pure-bench zstd-encode-check memcheck memcheck-only leak-check leak-check-only run-regressions-result-box-only memcheck-result-box memcheck-result-box-only leak-check-result-box-only check-bootstrap-seed smoke-bootstrap-seed test clean fuzz-surfaces-check fuzz-runtime-check fuzz-surfaces loom-check pithgen-leak count-marks-check-only purl-check cli-tools-check apic-check gzip-interop-check logscan-check parq-check protogen-check rc-check-only refresh-bootstrap-seed sitegen-check test-cycle-gc validate-ir-contract-only zstd-interop-check zstd-pure-check
+.PHONY: doc-examples-check sanitize-asan sanitize-asan-only sanitize-tsan sanitize-tsan-only pithgen-sanitize check-tls-barriers tls-live-interop tls-go-interop tls-rustls-interop tls-bogo tls-bogo-gate pithgen-check build self-host self-host-ir-driver bootstrap bootstrap-verify bootstrap-ir-checks bootstrap-ir-checks-only bootstrap-ir-fixed-point bootstrap-ir-fixed-point-only bootstrap-ir-invariants bootstrap-ir-invariants-only run-examples run-examples-self run-examples-self-only run-regressions run-regressions-only run-regressions-self run-regressions-self-only run-live-websocket-tests run-live-websocket-tests-self-only db-live-tests parity-examples parity-examples-only check-parse-invalid check-parse-invalid-only check-parse-invalid-self-host check-parse-invalid-self-host-only check-invalid check-invalid-only check-invalid-self-host check-invalid-self-host-only cli-regressions cli-regressions-only cli-regressions-self cli-regressions-self-only package-regressions package-regressions-only test-runner-goldens test-runner-goldens-only abort-goldens abort-goldens-only ir-contract-regressions ir-contract-regressions-only test-std-self test-std-self-only test-self-host-only test-fast-self status-audit check-no-panics check-test-ports safety-check fuzz-check fuzz green-smoke green-threadlocal green-pingpong green-producer-consumer green-waitgroup green-mutex green-semaphore green-barrier green-await-fanin green-echo green-starvation green-pool-wake green-pinned-fairness green-preempted-fairness green-fresh-fairness green-edge-waits green-tests verify-green-corpus verify-green-corpus-only build-corpus-bins-only verify-osthread-corpus verify-osthread-corpus-only docsite docsite-check lsp-check lsp-check-only diag-check diag-check-only input-limits-check input-limits-check-only zstd-pure-bench zstd-encode-check memcheck memcheck-only leak-check leak-check-only run-regressions-result-box-only memcheck-result-box memcheck-result-box-only leak-check-result-box-only check-bootstrap-seed smoke-bootstrap-seed test clean fuzz-surfaces-check fuzz-runtime-check fuzz-surfaces llvm-check llvm-driver llvm-versions-check count-checker loom-check pithgen-leak count-marks-check-only purl-check cli-tools-check apic-check gzip-interop-check logscan-check parq-check protogen-check rc-check-only refresh-bootstrap-seed sitegen-check test-cycle-gc validate-ir-contract-only zstd-interop-check zstd-pure-check
 
 
 # prints a bounded account of a failed regression case: exit status, the
@@ -118,6 +118,16 @@ self-host: build
 
 self-host-ir-driver: build
 	./target/release/pith build compiler/ir_driver.pith
+
+# the llvm backend's program. a build with PITH_BACKEND=llvm makes it by itself in
+# a checkout; a release ships it.
+llvm-driver: self-host-ir-driver
+	./target/release/pith build backend/llvm/pith/llvm_driver.pith
+
+# the count checker's program. a build with PITH_CHECK_COUNTS makes it by itself in
+# a checkout; a release ships it.
+count-checker: self-host-ir-driver
+	./target/release/pith build backend/shared/pith/count_checker.pith
 
 # regenerate the tracked ir seed that lets a fresh clone build ir_driver.
 # run this after changes to the ir contract or the emitter so the seed
@@ -540,6 +550,7 @@ status-audit:
 	@echo "std modules: $$(find std -name '*.pith' | wc -l)"
 	@echo "compiler pith lines (library code): $$(git ls-files 'compiler/*.pith' | xargs awk -f tools/loc.awk)"
 	@echo "compiler pith lines (test blocks): $$(git ls-files 'compiler/*.pith' | xargs awk -v want=test -f tools/loc.awk)"
+	@echo "llvm backend pith lines: $$(git ls-files 'backend/*.pith' | xargs awk -f tools/loc.awk)"
 	@echo "std pith lines (library code): $$(git ls-files 'std/*.pith' | xargs awk -f tools/loc.awk)"
 	@echo "std pith lines (test blocks): $$(git ls-files 'std/*.pith' | xargs awk -v want=test -f tools/loc.awk)"
 	@echo "tracked rust lines (library code): $$(git ls-files 'backend/*.rs' 'runtime/*.rs' 'cli/*.rs' | xargs awk -f tools/loc-rs.awk)"
@@ -908,6 +919,15 @@ fuzz-check: build
 	@./target/release/pith build tools/fuzz-tls/fuzz_tls.pith > /dev/null
 	@./tools/fuzz-tls/fuzz_tls --count 400 --seed 1
 
+# the llvm backend (PITH_BACKEND=llvm) under the suites the default one runs,
+# and random loops built with both.
+llvm-check: build self-host-ir-driver
+	@bash tooling/llvm_check.sh
+
+# the llvm backend's rust and pith versions, which have to agree byte for byte.
+llvm-versions-check: build self-host-ir-driver
+	@bash tooling/llvm_versions_check.sh
+
 # open-ended fuzzing: generated + corpus mutation. pass --count / --seed
 # to explore. known findings live in the bulletproof plan; use this to
 # hunt for new silent seams.
@@ -940,7 +960,7 @@ fuzz-runtime-check:
 # any finding is a regression in the checker, the emitter, or the
 # runtime's ownership paths. use tooling/pithgen directly for open-ended
 # hunts and wider ranges.
-pithgen-check: build self-host self-host-ir-driver
+pithgen-check: build self-host self-host-ir-driver count-checker
 	@echo "--- pithgen check (typed programs, fixed seeds, deterministic) ---"
 	@cargo build --release --quiet --manifest-path tooling/pithgen/Cargo.toml
 	@rm -rf .pith-build/pithgen-check
@@ -960,8 +980,8 @@ pithgen-check: build self-host self-host-ir-driver
 # compiler itself against the asan runtime. this is not part of the
 # deterministic gate; it needs the asan runtime and finds, not asserts.
 # PITHGEN_SEEDS overrides the range (default a quick 0..200 smoke), and
-# PITHGEN_FLAGS passes generation options (--pending-shapes, --shapes LIST).
-pithgen-sanitize: build self-host self-host-ir-driver
+# PITHGEN_FLAGS passes generation options (--shapes LIST).
+pithgen-sanitize: build self-host self-host-ir-driver count-checker
 	@echo "--- pithgen sanitize (asan matrix over freelist and green) ---"
 	@test -n "$(PITHGEN_CC)" -a -n "$(PITHGEN_RUNTIME_LIB)" || { echo "set PITHGEN_CC to an asan linker wrapper and PITHGEN_RUNTIME_LIB to an asan-built libpith_runtime.a"; exit 2; }
 	@cargo build --release --quiet --manifest-path tooling/pithgen/Cargo.toml
@@ -975,7 +995,7 @@ pithgen-sanitize: build self-host self-host-ir-driver
 # of the peak resident set grows between a low and a high round count is a
 # finding. plain toolchain; finds, not asserts. PITHGEN_SEEDS and
 # PITHGEN_FLAGS as above.
-pithgen-leak: build self-host self-host-ir-driver
+pithgen-leak: build self-host self-host-ir-driver count-checker
 	@echo "--- pithgen leak (ownership shapes in rounds, peak rss at two counts) ---"
 	@cargo build --release --quiet --manifest-path tooling/pithgen/Cargo.toml
 	@rm -rf .pith-build/pithgen-leak
@@ -1712,8 +1732,10 @@ validate-ir-contract-only:
 # docs/ir-contract.md). a golden program pins the marks themselves, and over
 # the corpus the ir with its marks taken out must be exactly the ir a run
 # without the variable emits, so the marks can't change the generated code.
-# the same marked ir then goes through the checker, and a function it finds
-# unbalanced, or a borrow a write can drop, fails the target.
+# the same marked ir then goes through the rust and the pith version of the
+# checker. a difference between the two fails the target, and so does a function
+# they find unbalanced or can't settle, or a borrow a write can drop. it runs the
+# unit tests of the pith version first.
 count-marks-check-only:
 	@bash tooling/ir_corpus_check.sh count-marks
 
@@ -2157,6 +2179,25 @@ cli-regressions-only:
 	set -e; \
 	if [ $$bad_new1 -ne 0 ] && [ $$bad_new2 -ne 0 ] && [ $$good_new -eq 0 ]; then pass=$$((pass+1)); echo "ok   pith new validates package name"; else echo "FAIL pith new validates package name ($$bad_new1 $$bad_new2 $$good_new)"; fail=$$((fail+1)); fi; \
 	if [ $$insp_api_st -eq 0 ] && echo "$$insp_api" | grep -q "pub fn hello" && [ $$insp_files_st -eq 0 ] && echo "$$insp_files" | grep -q "lib.pith"; then pass=$$((pass+1)); echo "ok   package inspect --api/--files without pkg name"; else echo "FAIL package inspect flags ($$insp_api_st $$insp_files_st)"; echo "$$insp_api"; echo "$$insp_files"; fail=$$((fail+1)); fi; \
+	details=$$(cat tests/count_marks/findings.expected); \
+	short=$$(grep -v -e '^  join: ' -e '^  undecided fn: ' tests/count_marks/findings.expected); \
+	for checker in "-u PITH_COUNT_CHECKER" PITH_COUNT_CHECKER=rust; do \
+		for mode in 1 2 only; do \
+			if [ $$mode = 2 ]; then want=$$details; else want=$$short; fi; \
+			set +e; \
+			out=$$(env $$checker PITH_CHECK_COUNTS=$$mode ./target/release/pith build-ir tests/count_marks/findings.ir "$$tmpdir/findings" 2>&1); \
+			status=$$?; \
+			set -e; \
+			case "$$mode $$status $$out" in "1 0 "*"$$want"* | "2 0 "*"$$want"* | "only 1 "*"$$want"*"stopped after the count check"*) pass=$$((pass+1)); echo "ok   count check $$mode ($$checker)";; *) echo "FAIL count check $$mode ($$checker), exit $$status: $$out"; fail=$$((fail+1));; esac; \
+		done; \
+	done; \
+	for checker in /nonexistent /bin/false /bin/true; do \
+		set +e; \
+		out=$$(PITH_COUNT_CHECKER=$$checker PITH_CHECK_COUNTS=1 ./target/release/pith build-ir tests/count_marks/findings.ir "$$tmpdir/findings" 2>&1); \
+		status=$$?; \
+		set -e; \
+		case "$$status $$out" in "1 "*"Error checking counts: "*"$$checker"*) pass=$$((pass+1)); echo "ok   count checker $$checker is an error";; *) echo "FAIL count checker $$checker is an error (exit $$status): $$out"; fail=$$((fail+1));; esac; \
+	done; \
 	echo "$$pass passed, $$fail failed"; \
 	if [ $$fail -gt 0 ]; then exit 1; fi; \
 	echo "all native cli regressions passed"
@@ -2307,6 +2348,16 @@ ir-contract-regressions-only:
 		pass=$$((pass+1)); echo "ok   list query methods self-host"; \
 	else \
 		echo "FAIL list query methods self-host"; fail=$$((fail+1)); \
+	fi; \
+	if timeout 15 ./compiler/ir_driver --combined tests/cases/test_unit_variants.pith | awk '/^iconst / { slots=$$3 } /^call / && $$3=="pith_struct_alloc" && slots==1 { bad=1 } /^call / && $$3=="pith_unit_variant" { seen=1 } END { exit bad || !seen }'; then \
+		pass=$$((pass+1)); echo "ok   a variant without fields allocates nothing"; \
+	else \
+		echo "FAIL a variant without fields allocates nothing"; fail=$$((fail+1)); \
+	fi; \
+	if PITH_CHECK_COUNTS=only timeout 30 ./target/release/pith build tests/cases/test_await_ownership.pith 2>&1 | grep -q ' 0 unbalanced, 0 undecided'; then \
+		pass=$$((pass+1)); echo "ok   an awaited value has a kind the count checker knows"; \
+	else \
+		echo "FAIL an awaited value has a kind the count checker knows"; fail=$$((fail+1)); \
 	fi; \
 	if timeout 15 ./compiler/ir_driver --combined tests/cases/test_map_count_result_fn.pith | grep -q 'map_add_or_insert'; then \
 		pass=$$((pass+1)); echo "ok   map count-if fuses in result-returning fn (#1130)"; \

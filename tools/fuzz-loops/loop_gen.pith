@@ -1,0 +1,270 @@
+# loop_gen.pith: random functions made of loops over lists, bytes and strings.
+#
+# an optimizing backend drops a bounds or overflow check when it can prove that
+# a loop never needs it. these programs sit where such a proof goes wrong: an
+# index a little ahead of the counter, a counter that skips, a list the loop
+# also writes, a sum that just fits, a loop that stops early. every loop ends,
+# so a run that does not is a finding too.
+
+import std.rand as rand
+
+INDENT := "    "
+
+## what a statement can use: the counters of the loops around it, innermost
+## last, how many loops deep it is, and what `break` and `continue` may do.
+struct Scope:
+    counters: List[String]
+    depth: Int
+    jumps: String
+
+mut names := 0
+
+fn new_name(prefix: String) -> String:
+    names = names + 1
+    return "{prefix}{names}"
+
+fn pick(choices: String) -> String:
+    return rand.choice_string(choices.split("|"))
+
+fn gen_constant() -> String:
+    return pick("0|1|1|2|3|5|7|10|16|31|63|100|255|65535|1048576|2147483647|4294967296|4503599627370497|2305843009213693952|4611686018427387903|9223372036854775807")
+
+fn gen_index(scope: Scope) -> String:
+    mut base := pick("a|0|t % 7|u % 5")
+    if rand.chance(85):
+        base = rand.choice_string(scope.counters)
+    form := rand.int(0, 99)
+    if form < 60:
+        return base
+    if form < 72:
+        return "{base} + {rand.int(1, 3)}"
+    if form < 80:
+        return "{base} - {rand.int(1, 2)}"
+    if form < 86:
+        return "a + {base}"
+    if form < 93:
+        return "n - 1 - {base}"
+    return "ys[{base}] % 16"
+
+fn gen_binary(operator: String, scope: Scope, depth: Int) -> String:
+    return "({gen_value(scope, depth)} {operator} {gen_value(scope, depth)})"
+
+fn gen_value(scope: Scope, depth: Int) -> String:
+    form := rand.int(0, 99)
+    if depth == 0 or form < 22:
+        if rand.chance(50):
+            return rand.choice_string(scope.counters)
+        return pick("t|u|v|a|m|n|state.total|shared")
+    if form < 32:
+        return gen_constant()
+    if form < 48:
+        return "{pick("xs|xs|zs")}[{gen_index(scope)}]"
+    if form < 53:
+        return "{pick("data|chunk")}[{gen_index(scope)}]"
+    if form < 57:
+        return "ord({pick("text|line|line")}[{gen_index(scope)}])"
+    if form < 60:
+        return "xs.get({gen_index(scope)}).unwrap_or(3)"
+    if form < 63:
+        return "rows[{gen_index(scope)}][{gen_index(scope)}]"
+    if form < 65:
+        return "words[{gen_index(scope)}].len()"
+    if form < 75:
+        return gen_binary("+", scope, depth - 1)
+    if form < 82:
+        return gen_binary("-", scope, depth - 1)
+    if form < 88:
+        return gen_binary("*", scope, depth - 1)
+    if form < 91:
+        return gen_binary(pick("/|%"), scope, depth - 1)
+    if form < 93:
+        return "({gen_value(scope, depth - 1)} % {rand.int(1, 13)})"
+    left := gen_value(scope, depth - 1)
+    if form < 95:
+        return "bit_and({left}, {gen_constant()})"
+    if form < 96:
+        return "bit_shl({left}, {rand.int(0, 8)})"
+    call := pick("min|max|bit_or|bit_xor|larger|folded")
+    return "{call}({left}, {gen_value(scope, depth - 1)})"
+
+fn gen_condition(scope: Scope) -> String:
+    operator := pick("<|<=|>|>=|==|!=")
+    return "{gen_value(scope, 1)} {operator} {gen_value(scope, 1)}"
+
+fn gen_block(scope: Scope, indent: String, statements: Int) -> String:
+    mut block := ""
+    for _i in 0..statements:
+        block = block + gen_statement(scope, indent)
+    return block
+
+## a step so short that a backend may take it whether its branch is taken or not.
+fn gen_step(indent: String) -> String:
+    target := pick("t|t|u|v|shared")
+    return "{indent}{INDENT}{target} = {target} {pick("+|-")} {pick("1|1|2|a|t|9223372036854775807")}\n"
+
+fn gen_if(scope: Scope, indent: String) -> String:
+    mut block := "{indent}if {gen_condition(scope)}:\n" + gen_block(scope, indent + INDENT, rand.int(1, 2))
+    if rand.chance(35):
+        block = block + "{indent}elif {gen_condition(scope)}:\n" + gen_step(indent)
+        if rand.chance(70):
+            block = block + "{indent}else:\n" + gen_step(indent)
+        return block
+    if rand.chance(30):
+        block = block + "{indent}else:\n" + gen_block(scope, indent + INDENT, 1)
+    return block
+
+## a way out of the pass or the loop, where the scope has one. a `while` steps
+## its counter by hand, so `continue` has to step it first.
+fn gen_jump(scope: Scope, indent: String) -> String:
+    guard := "{indent}if {gen_condition(scope)}:\n{indent}{INDENT}"
+    if scope.jumps == "while" and rand.chance(50):
+        counter := scope.counters[scope.counters.len() - 1]
+        return "{guard}{counter} = {counter} + 1\n{indent}{INDENT}continue\n"
+    if scope.jumps == "for" and rand.chance(50):
+        return "{guard}continue\n"
+    if scope.jumps == "while" and rand.chance(40):
+        counter := scope.counters[scope.counters.len() - 1]
+        return "{guard}{counter} = {counter} + {rand.int(1, 5)}\n"
+    return "{guard}break\n"
+
+## give the local string or bytes another value: a longer one, which the runtime
+## may make in place, or one that has nothing to do with the old one.
+fn gen_text_change(scope: Scope, indent: String) -> String:
+    form := rand.int(0, 99)
+    if form < 40:
+        return "{indent}if line.len() < 60:\n{indent}{INDENT}line = {pick("line + \"xyz\"|\"{{line}}{{t % 10}}\"|line + line")}\n"
+    if form < 75:
+        return "{indent}line = {pick("text|\"\"|\"lit\"|words[{gen_index(scope)}]|\"v{{t}}\"")}\n"
+    return "{indent}chunk = {pick("data|data.slice(0, bit_and(t, 31))|bytes.from_string_utf8(line)")}\n"
+
+fn gen_statement(scope: Scope, indent: String) -> String:
+    form := rand.int(0, 99)
+    target := pick("t|t|t|u|v|state.total|shared")
+    if form < 30:
+        return "{indent}{target} = {target} {pick("+|+|+|-")} {gen_value(scope, 2)}\n"
+    if form < 38:
+        return "{indent}{target} = {gen_value(scope, 2)}\n"
+    if form < 43:
+        return "{indent}{target} = {target} * {rand.int(1, 5)} + {gen_value(scope, 1)}\n"
+    if form < 54:
+        return "{indent}xs[{gen_index(scope)}] = {gen_value(scope, 2)}\n"
+    if form < 57:
+        return gen_text_change(scope, indent)
+    if form < 60:
+        return "{indent}words[{gen_index(scope)}] = {pick("\"lit\"|\"v{{t % 10}}\"|words[0]")}\n"
+    if form < 63:
+        return "{indent}rows[{gen_index(scope)}] = {pick("[t % 9, 2, 3]|rows[0]|state.xs")}\n"
+    if form < 64:
+        return "{indent}state.xs = [1, 2, 3, t % 10]\n"
+    if form < 65:
+        return "{indent}zs = {pick("xs|ys|[4, t % 10, 6]|state.xs")}\n"
+    if form < 67:
+        row := new_name("row")
+        return "{indent}{row} := rows[{gen_index(scope)}]\n{indent}{row}[0] = t % 100\n"
+    if form < 69:
+        return "{indent}if xs.len() < 60:\n{indent}{INDENT}xs.push({gen_value(scope, 1)})\n"
+    if form < 80:
+        return gen_if(scope, indent)
+    if form < 88:
+        return gen_jump(scope, indent)
+    if scope.depth < 2:
+        return gen_loop(scope.counters, scope.depth, indent)
+    return "{indent}{target} = {gen_value(scope, 2)}\n"
+
+## a loop that may swap the list it reads for a shorter one part of the way.
+fn gen_swap_loop(indent: String) -> String:
+    counter := new_name("i")
+    inside := indent + INDENT
+    read := "{inside}t = t + zs[{counter}]\n"
+    swap := "{inside}if {pick("{counter} == {rand.int(0, 40)}|t > {rand.int(0, 200)}|{counter} == n - 2")}:\n{inside}{INDENT}zs = {pick("xs|[4, 5, 6]|state.xs")}\n"
+    both := if rand.chance(50): read + swap else: swap + read
+    return "{indent}for {counter} in 0..{pick("n|xs.len()|zs.len()")}:\n{both}"
+
+## a loop where each pass builds on what the one before it stored, sometimes
+## through another name for the same list (`zs` starts out as `ys`).
+fn gen_running_loop(indent: String) -> String:
+    counter := new_name("i")
+    stored := "{pick("ys|ys|xs")}[{counter}]"
+    earlier := "{pick("ys|zs|zs|xs")}[{counter} - 1]"
+    return "{indent}for {counter} in 1..{pick("n|xs.len()|n - 1")}:\n{indent}{INDENT}{stored} = {earlier} * {rand.int(1, 4)} + {pick("1|{counter}|a|xs[{counter}]")}\n"
+
+## a loop that only moves list elements, the kind that can run as vector code
+## once its values are known to be small.
+fn gen_element_loop(indent: String) -> String:
+    counter := new_name("i")
+    index := pick("{counter}|{counter}|{counter}|{counter} + 1|{counter} - 1")
+    value := "{pick("xs|xs|ys|zs")}[{index}]"
+    result := pick("{value} * 3|{value} + {counter}|{value} * {counter} - 1|{value} * 1048577 + a|{value} * {value}|min({value}, 100) + n|{value} + ys[{counter}]")
+    statement := pick("ys[{counter}] = {result}|ys[{counter}] = {result}|xs[{counter}] = {result}|t = t + {result}|u = max(u, {result})")
+    return "{indent}for {counter} in {pick("0|0|1|a")}..{pick("n|xs.len()|xs.len() - 1|n - 1")}:\n{indent}{INDENT}{statement}\n"
+
+## a loop, in one of the shapes the front end lowers in its own way. bounds stay
+## small, or close to where the counter starts, so that each loop ends.
+pub fn gen_loop(outer: List[String], depth: Int, indent: String) -> String:
+    form := rand.int(0, 99)
+    if form < 20:
+        return gen_element_loop(indent)
+    if form < 28:
+        return gen_swap_loop(indent)
+    if form < 36:
+        return gen_running_loop(indent)
+    counter := new_name("i")
+    mut counters := outer.copy()
+    counters.push(counter)
+    mut start := pick("0|0|0|1|2|a")
+    mut stop := pick("n|n|n|xs.len()|xs.len() - 1|data.len()|chunk.len()|text.len() - 2|line.len()|12|n - 1|n + a")
+    if rand.chance(8):
+        start = "m - {rand.int(1, 40)}"
+        stop = "m"
+    size := rand.int(1, 4)
+    inside := indent + INDENT
+    shape := rand.int(0, 99)
+    if shape < 45:
+        return "{indent}for {counter} in {start}..{pick("|=")}{stop}:\n" + gen_block(Scope(counters, depth + 1, "for"), inside, size)
+    if shape < 50:
+        return "{indent}for item, {counter} in xs:\n{inside}t = t + item\n" + gen_block(Scope(counters, depth + 1, "for"), inside, size)
+    body := gen_block(Scope(counters, depth + 1, "while"), inside, size)
+    if shape < 58:
+        return "{indent}mut {counter} := n - 1\n{indent}while {counter} >= 0:\n{inside}{counter} = {counter} - {rand.int(1, 2)}\n" + gen_block(Scope(counters, depth + 1, ""), inside, size)
+    mut head := "{indent}while {counter} {pick("<|<|<=")} {stop}:\n"
+    if rand.chance(20):
+        head = "{indent}while {counter} < {stop} and {gen_condition(Scope(counters, depth + 1, ""))}:\n"
+    if rand.chance(25):
+        head = "{indent}while true:\n{inside}if {counter} {pick(">=|>")} {stop}:\n{inside}{INDENT}break\n"
+    if rand.chance(10):
+        head = "{indent}while {stop} > {counter}:\n"
+    step := "{inside}{counter} = {counter} + {pick("1|1|1|1|2|3")}\n"
+    opening := "{indent}mut {counter} := {start}\n{head}"
+    if rand.chance(30):
+        return opening + step + body
+    return opening + body + step
+
+PARAMETERS := "xs: List[Int], ys: List[Int], data: Bytes, text: String, words: List[String], rows: List[List[Int]], state: State, n: Int, m: Int, a: Int"
+
+## sizes around the backends' batch limits, bounds past the end, and values that
+## fit until they are added or multiplied.
+CALLS := [
+    "40, 1, 16, 30, 0",
+    "40, 1, 39, 20, 1",
+    "40, 100000000000000000, 40, 4611686018427387900, 2",
+    "40, 1, 0, -5, -1",
+    "40, 1, 60, 9223372036854775807, -2",
+    "64, 288230376151711744, 33, 64, 0",
+    "513, 3, 513, 9223372036854775806, 0",
+    "700, 1, 600, 1000, 1",
+]
+
+## `prologue`, `functions` functions, and a main that prints one line for each
+## call it makes of each of them.
+pub fn gen_program(prologue: String, functions: Int) -> String:
+    mut source := prologue
+    mut calls := ""
+    for f in 0..functions:
+        name := "loops{f}"
+        mut body := ""
+        for _i in 0..rand.int(1, 2):
+            body = body + gen_loop([], 0, INDENT)
+        source = source + "\nfn {name}({PARAMETERS}) -> Int:\n    mut t := {pick("0|0|1|a")}\n    mut u := {pick("0|1|m")}\n    mut v := 0\n    mut zs := ys\n    mut line := {pick("text|text|\"\"|\"start\"")}\n    mut chunk := data\n{body}    return bit_xor(bit_xor(t, line.len() * 1024 + chunk.len()), bit_xor(u, v))\n"
+        for call in CALLS:
+            calls = calls + "    attempt(\"{name}\", {call}, {name})\n"
+    return "{source}\nfn main():\n{calls}"

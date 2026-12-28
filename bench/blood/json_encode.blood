@@ -1,0 +1,93 @@
+/// Counterpart of Pith's bench/json_encode, `writer` mode: encodes a batch of
+/// 32 events with the standard library's JSON encoder, into a new buffer each
+/// round.
+namespace json_encode
+
+@derive(std.Json)
+struct OrderEvent {
+    active: bool
+    buckets: Vec<i64>
+    id: i64
+    latency_us: i64
+    message: str
+    r#region: str
+    service: str
+}
+
+fn make_batch() -> Vec<OrderEvent> {
+    let services: Vec<str> = ["gateway", "ledger", "billing", "catalog"]
+    let regions: Vec<str> = ["us-east-1", "us-west-2", "eu-central-1", "ap-northeast-1"]
+    let messages: Vec<str> = [
+        "request completed cleanly",
+        "retried upstream \"node-2\" after timeout",
+        "path C:\\logs\\api\nline 2",
+        "cache hit ratio nominal for shard 7",
+    ]
+    let batch: Vec<OrderEvent> = []
+    for i: i64 in 0..32 {
+        let k = (i % 4).to_u64()
+        batch.push(OrderEvent {
+            active: i % 3 != 0,
+            buckets: [10 + i, 25 + i * 2, 100 + i * 5, 500 + i * 11],
+            id: 10000 + i,
+            latency_us: 120 + (i * 37) % 900,
+            message: messages[k].clone(),
+            r#region: regions[k].clone(),
+            service: services[k].clone(),
+        })
+    }
+    batch
+}
+
+fn hash_bytes(data: [u8]) -> i64 {
+    let h: i64 = 1469598103
+    for b in data { h = (h * 131 + b.to_i64()) % 1000000007 }
+    h
+}
+
+/// Writes the batch with the derived encoder, straight into a new buffer. The
+/// encoder counts past the end when the text does not fit, so a batch longer
+/// than the first guess is written again at its full size.
+fn encode_round(batch: Vec<OrderEvent>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.zeroed(8192)
+    let need = encode_into(batch, mut out)
+    if need > out.len() {
+        out.resize(need, 0)
+        need = encode_into(batch, mut out)
+    }
+    out.truncate(need)
+    out
+}
+
+fn encode_into(batch: Vec<OrderEvent>, mut out: std.bytes.Bytes) -> u64 {
+    let at: u64 = 0
+    let cap = out.len()
+    let dst = out.slice_mut(0, cap)
+    std.Json.to_json(batch, mut dst, mut at)
+    at
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let argv = std.os.args()
+        let mode = if argv.len() > 0 { argv[0].clone() } else { "writer" }
+        if mode != "writer" {
+            std.sys.Stdio.eprintln("json_encode: only the writer mode is ported")
+            return 2
+        }
+        let rounds = if argv.len() > 1 { std.num.parse_u64(argv[1]) ?? 20000 } else { 20000 }
+        let batch = make_batch()
+        let total_bytes: u64 = 0
+        let first_hash: i64 = 0
+        let sample_sum: u64 = 0
+        for r in 0..rounds {
+            let raw = encode_round(batch)
+            let data = raw.view_of()
+            let n = data.len()
+            total_bytes += n
+            if r == 0 { first_hash = hash_bytes(data) }
+            sample_sum += data[0].to_u64() + data[n / 2].to_u64() + data[n - 1].to_u64()
+        }
+        try { std.sys.Stdio.write_out("json_encode mode=$mode rounds=$rounds bytes=$total_bytes\nchecksum=$first_hash:$total_bytes:$sample_sum\n")?; 0 } catch { std.sys.IoError { .. } => 1 }
+    }
+}

@@ -6,7 +6,8 @@
 #
 # Settings (environment):
 #   PITH         pith compiler (default: ./target/release/pith if present, else pith)
-#   ARMS         arms to run (default: "pith go rust")
+#   ARMS         arms to run (default: "pith go rust"). llvm is the pith server
+#                built with PITH_BACKEND=llvm
 #   PROFILES     "pipeline:conns" pairs (default: "1:32 1:128 1:256 16:32 16:128")
 #   TRIALS       interleaved rounds per profile; median reported (default: 3)
 #   DURATION     measured run duration (default: 5s)
@@ -56,27 +57,26 @@ echo "building kv_bench driver..." >&2
 go build -o "$work/kv_bench" bench/kv_bench.go
 
 pith_bin=${PITH_SERVER:-}
+llvm_bin=${LLVM_SERVER:-}
 go_bin=${GO_SERVER:-}
 rust_bin=${RUST_SERVER:-}
 cargo_target=${CARGO_TARGET_DIR:-$work/cargo}
 
+# build_pith_arm <backend>: build the pith server and print the binary's path
+build_pith_arm() {
+    local pith=${PITH:-}
+    if [ -z "$pith" ]; then
+        pith=pith
+        [ -x ./target/release/pith ] && pith=./target/release/pith
+    fi
+    echo "building pith arm with $pith and $1..." >&2
+    PITH_BACKEND=$1 "$pith" build bench/kv_server.pith -o "$work/kv_server_$1" >&2
+    echo "$work/kv_server_$1"
+}
 for arm in "${arms[@]}"; do
     case $arm in
-    pith)
-        if [ -z "$pith_bin" ]; then
-            pith=${PITH:-}
-            if [ -z "$pith" ]; then
-                if [ -x ./target/release/pith ]; then
-                    pith=./target/release/pith
-                else
-                    pith=pith
-                fi
-            fi
-            echo "building pith arm with $pith..." >&2
-            "$pith" build bench/kv_server.pith -o "$work/kv_server_pith" >/dev/null
-            pith_bin="$work/kv_server_pith"
-        fi
-        ;;
+    pith) [ -n "$pith_bin" ] || pith_bin=$(build_pith_arm cranelift) ;;
+    llvm) [ -n "$llvm_bin" ] || llvm_bin=$(build_pith_arm llvm) ;;
     go)
         if [ -z "$go_bin" ]; then
             echo "building go arm..." >&2
@@ -104,6 +104,7 @@ start_server() {
     local mk=$3
     case $arm in
     pith) env PITH_GREEN_WORKERS="$workers" taskset -c "$server_cpus" "$pith_bin" "$p" "$mk" >/dev/null 2>&1 & ;;
+    llvm) env PITH_GREEN_WORKERS="$workers" taskset -c "$server_cpus" "$llvm_bin" "$p" "$mk" >/dev/null 2>&1 & ;;
     go)   env GOMAXPROCS="$workers"         taskset -c "$server_cpus" "$go_bin" "$p" "$mk" >/dev/null 2>&1 & ;;
     rust) env TOKIO_WORKERS="$workers"      taskset -c "$server_cpus" "$rust_bin" "$p" "$mk" >/dev/null 2>&1 & ;;
     esac

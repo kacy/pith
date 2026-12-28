@@ -6,7 +6,7 @@ use super::ops::{
     read_fd_into_vec, LIST_DIR_FOLLOW_SYMLINKS, LIST_DIR_SKIP_SYMLINKS, LIST_DIR_WITH_SIZE,
     MAX_BATCH_READ_FILES, MAX_BATCH_TOTAL_BYTES,
 };
-use super::POOL;
+use super::{POOL, TREE_POOL};
 use crate::blocking;
 use crate::bytes::pith_bytes_from_vec;
 use crate::collections::list::{
@@ -836,7 +836,7 @@ pub unsafe extern "C" fn pith_fs_tree_usage(path: *const i8, max_depth: i64) -> 
     unsafe {
         path_result("fs_tree_usage", path, |path| {
             let owned = path.to_owned();
-            blocking::run(&POOL, move || {
+            blocking::run(&TREE_POOL, move || {
                 Outcome::from(tree_usage_at(&owned, clamped_depth))
             })
             .0
@@ -857,7 +857,7 @@ pub unsafe extern "C" fn pith_fs_tree_usage_dedup(path: *const i8, max_depth: i6
     unsafe {
         path_result("fs_tree_usage_dedup", path, |path| {
             let owned = path.to_owned();
-            blocking::run(&POOL, move || {
+            blocking::run(&TREE_POOL, move || {
                 Outcome::from(tree_usage_dedup_at(&owned, clamped_depth))
             })
             .0

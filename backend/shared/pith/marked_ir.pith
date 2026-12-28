@@ -1,0 +1,208 @@
+# marked_ir.pith - the ir and its `mark` lines, cut into words
+#
+# docs/ir-contract.md says what the marks mean.
+
+import std.text as unicode
+
+## one `func ... endfunc` block.
+pub struct Function:
+    pub name: String
+    pub result_kind: String
+    pub params: List[String]
+    ## the kind of each marked local
+    pub kinds: Map[String, String]
+    ## the same, as the ir spells it, but for the locals that only have an `owns`
+    pub raw_kinds: Map[String, String]
+    ## the locals that the exit cleanup releases, and those of them that are weak
+    pub owns: Set[String]
+    pub weak_owns: Set[String]
+    ## the locals whose kind changes by path
+    pub mixed: Set[String]
+    ## the field each `mark sets FIELD` names, by the line in `body` of the store
+    ## that follows it
+    pub sets: Map[Int, String]
+    ## those of the stores above whose field holds a number or a bool
+    pub plain_sets: Set[Int]
+    ## the kinds of the values in the container in a register, from `mark holds`
+    pub holds: Map[String, List[String]]
+    ## the kind of the value in the optional in a register, or of both values of a
+    ## result, from `mark payload`
+    pub payloads: Map[String, List[String]]
+    ## whether it has a mark that says something about its locals
+    pub is_marked: Bool
+    ## its lines, cut into words, without the marks
+    pub body: List[List[String]]
+
+pub struct MarkedIr:
+    text: String
+    pub functions: List[Function]
+    pub function_names: Set[String]
+    ## those that return a constant or nothing. the ir gives no kind for the result of a
+    ## function that is declared without one.
+    pub constant_functions: Set[String]
+    ## the kinds that the `mark global` lines give
+    pub globals: Map[String, String]
+    ## the globals and the structs that the ir declares. a kind that is not declared
+    ## here is an interface, and its name does not say which destructor a release runs.
+    pub declared_globals: Set[String]
+    pub declared_structs: Set[String]
+
+impl MarkedIr:
+    ## every word of the code after an instruction's name. a function that is not
+    ## here is a template that nothing calls.
+    pub fn named_words() -> Set[String]:
+        mut named: Set[String] := {}
+        for line in self.text.split("\n"):
+            words := line.split(" ")
+            if words.is_empty():
+                continue
+            match words[0]:
+                "func" | "mark" | "file" | "func_meta" | "loc" =>
+                    continue
+                _ =>
+                    for i in 1..words.len():
+                        named.add(words[i])
+        return named
+
+## the text with plain spaces for every other kind of white space but line ends.
+fn with_plain_spaces(text: String) -> String!:
+    others := [
+        9, 11, 12, 13, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239,
+        8287, 12288
+    ]
+    mut plain := text
+    for code_point in others:
+        space := unicode.from_code_points([code_point])!
+        if plain.contains(space):
+            plain = plain.replace(space, " ")
+    return plain
+
+fn new_function(words: List[String]) -> Function:
+    return Function(
+        name: words[1],
+        result_kind: if words.len() > 3: words[3] else: "void",
+        params: [],
+        kinds: {},
+        raw_kinds: {},
+        owns: {},
+        weak_owns: {},
+        mixed: {},
+        sets: {},
+        plain_sets: {},
+        holds: {},
+        payloads: {},
+        is_marked: false,
+        body: []
+    )
+
+fn read_mark(function: Function, words: List[String]):
+    if words.len() < 3:
+        return
+    name := words[2]
+    if words[1] == "sets":
+        # this and the next two say nothing about the locals, so the balance rule still
+        # can't check a function that has no other marks
+        function.sets[function.body.len()] = name
+        if words.len() > 3 and (words[3] == "int" or words[3] == "float" or words[3] == "bool"):
+            function.plain_sets.add(function.body.len())
+        return
+    if words[1] == "holds" and words.len() > 3:
+        function.holds[name] = words.slice(3, words.len())
+        return
+    if words[1] == "payload" and words.len() > 3:
+        function.payloads[name] = words.slice(3, words.len())
+        return
+    function.is_marked = true
+    if words[1] == "mixed":
+        function.mixed.add(name)
+        return
+    if words.len() < 4:
+        return
+    match words[1]:
+        "kind" =>
+            function.kinds[name] = words[3]
+            function.raw_kinds[name] = words[3]
+        "owns" =>
+            function.owns.add(name)
+            if words[3] == "weak":
+                function.weak_owns.add(name)
+            # this has only the family, such as `struct`. a `kind` has the type, so it
+            # comes first
+            if not function.kinds.contains_key(name):
+                function.kinds[name] = words[3]
+        _ => return
+
+## read the ir with its marks.
+pub fn read_marked_ir(ir_text: String) -> MarkedIr!:
+    text := with_plain_spaces(ir_text)!
+    mut ir := MarkedIr(text: text, functions: [], function_names: {}, constant_functions: {}, globals: {}, declared_globals: {}, declared_structs: {})
+    mut open: Function? := none
+    for line in text.split("\n"):
+        words := line.split(" ")
+        if words.is_empty():
+            continue
+        op := words[0]
+        if words.len() > 1:
+            match op:
+                "func" =>
+                    function := new_function(words)
+                    ir.functions.push(function)
+                    ir.function_names.add(function.name)
+                    open = function
+                    continue
+                "global" =>
+                    ir.declared_globals.add(words[1])
+                    continue
+                "struct" =>
+                    ir.declared_structs.add(words[1])
+                    continue
+                _ =>
+                    if op == "mark" and words[1] == "global" and words.len() > 3:
+                        ir.globals[words[2]] = words[3]
+                        continue
+        if op == "endfunc":
+            open = none
+        elif op != "loc":
+            if let function = open:
+                if op == "mark":
+                    read_mark(function, words)
+                    continue
+                if op == "param" and words.len() > 1:
+                    function.params.push(words[1])
+                function.body.push(words)
+    for function in ir.functions:
+        if returns_constants(function):
+            ir.constant_functions.add(function.name)
+    return ir
+
+fn returns_constants(function: Function) -> Bool:
+    mut constants: Set[String] := {}
+    for words in function.body:
+        if words[0] == "iconst" and words.len() > 1:
+            constants.add(words[1])
+    for words in function.body:
+        if words[0] == "ret2" or words[0] == "ret" and words.len() > 1 and not constants.contains(words[1]):
+            return false
+    return true
+
+## the registers that an instruction reads.
+pub fn operands(words: List[String]) -> List[String]:
+    count := words.len()
+    match words[0]:
+        "call" | "calli" if count > 5 => return words.slice(5, count)
+        "callc" if count > 4 =>
+            mut read := [words[2]]
+            read.extend(words.slice(5, count))
+            return read
+        "salloc" if count > 4 => return words.slice(4, count)
+        "rcall" if count > 6 => return words.slice(6, count)
+        "sstore" if count > 3 => return [words[1], words[3]]
+        "store" | "field" | "optval" | "optflag" | "ret2" if count > 2 => return [words[2]]
+        "concat" | "eq" | "neq" | "lt" | "gt" | "lte" | "gte" | "add" | "sub" | "mul" | "div" if count > 3 => return [words[2], words[3]]
+        "concatn" | "appendn" if count > 3 => return words.slice(3, count)
+        "ret" | "brif" if count > 1 => return [words[1]]
+        _ => return []
+
+## the ir with its line ends written as `;`, for tests.
+pub fn marked_ir_of(text: String) -> MarkedIr!:
+    return read_marked_ir(text.replace(";", "\n"))!

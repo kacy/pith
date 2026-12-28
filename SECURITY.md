@@ -38,10 +38,11 @@ and [docs/concurrency.md](docs/concurrency.md) lists the sharing rules.
 
 Every pull request and every push to main runs:
 
-- The count checker (`make count-marks-check-only`, backed by `PITH_CHECK_COUNTS=1`
-  / `PITH_CHECK_COUNTS=only`). It fails the build if the retains and releases
-  the compiler placed do not balance. `PITH_SHARING_FULL=1` keeps unreachable
-  functions in the sharing pass when auditing library and `std/` modules.
+- The count checker (`make count-marks-check-only`). It fails the build if the
+  retains and releases the compiler placed do not balance, or if the checker's two
+  versions, in Pith and in Rust, disagree. `PITH_CHECK_COUNTS=1` runs the checker on
+  one program. `PITH_SHARING_FULL=1` keeps unreachable functions in the sharing
+  pass when auditing library and `std/` modules.
 - Valgrind memcheck over a curated set of programs, and leak-growth
   checks that fail if memory use grows over repeated runs.
 - `make check-no-panics`, which scans the Rust runtime and backend for `panic!`,

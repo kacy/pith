@@ -1,0 +1,48 @@
+/// Spectral norm: largest singular value of an infinite matrix by the power
+/// method, single-threaded.
+namespace spectral_norm
+
+@inline
+fn eval_a(i: u64, j: u64) -> f64 { 1.0 / ((i + j) * (i + j + 1) / 2 + i + 1).to_f64() }
+
+fn times_u(u: [f64], mut out: [f64]) {
+    for i in 0..out.len() {
+        let sum: f64 = 0.0
+        for j in 0..u.len() { sum += eval_a(i, j) * u[j] }
+        out[i] = sum
+    }
+}
+
+fn trans_times_u(u: [f64], mut out: [f64]) {
+    for i in 0..out.len() {
+        let sum: f64 = 0.0
+        for j in 0..u.len() { sum += eval_a(j, i) * u[j] }
+        out[i] = sum
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let argv = std.os.args()
+        let n = if argv.len() > 0 { std.num.parse_u64(argv[0]) ?? 100 } else { 100 }
+        let u: Vec<f64> = Vec.filled(n, 1.0)
+        let v: Vec<f64> = Vec.filled(n, 0.0)
+        let tmp: Vec<f64> = Vec.filled(n, 0.0)
+        for _: u64 in 0..10 {
+            times_u(u, mut tmp)
+            trans_times_u(tmp, mut v)
+            times_u(v, mut tmp)
+            trans_times_u(tmp, mut u)
+        }
+        let vbv: f64 = 0.0
+        let vv: f64 = 0.0
+        for i in 0..n {
+            vbv += u[i] * v[i]
+            vv += v[i] * v[i]
+        }
+        let out: str = ""
+        out.push_f64((vbv / vv).sqrt(), 9)
+        out.push("\n")
+        try { std.sys.Stdio.write_out(out)?; 0 } catch { std.sys.IoError { .. } => 1 }
+    }
+}

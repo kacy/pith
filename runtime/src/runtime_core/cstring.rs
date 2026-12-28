@@ -3,6 +3,7 @@
 //! formatters live in `cstring_ops.rs`.
 
 use super::{count_release, count_retain, pith_alloc, pith_layout};
+use crate::switches::CSTRING_HOOKS;
 use std::alloc::Layout;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -194,14 +195,6 @@ pub fn report_leaked_cstrings() {
         eprintln!("  {} x {}", n, k);
     }
 }
-
-// the switches that add work to a string allocation, retain or release.
-// with none of them on, those paths call nothing they do not need; the copies
-// that count, sample and debug live out of line.
-const CSTRING_HOOKS: u8 = crate::switches::PERF_STATS
-    | crate::switches::ALLOC_SITES
-    | crate::switches::CSTRING_DEBUG
-    | crate::switches::QUARANTINE;
 
 /// Allocate a heap cstring with `data_len` data bytes, refcount 1, and the
 /// trailing NUL already written. The caller fills bytes 0..data_len.
@@ -486,15 +479,39 @@ unsafe fn cstring_release<const HOOKED: bool>(s: *const i8) {
                 return;
             }
         }
-        let size = cstring_alloc_size(data_len);
-        // SAFETY: Sole owner; scrub magic before recycling into the per-thread pool
-        // or deallocating with the exact layout used to allocate `base`.
-        unsafe {
-            (base as *mut u32).write(0);
-            if !super::pool::cstring_pool_return(base, size) {
-                std::alloc::dealloc(base, super::pith_layout(size, CSTRING_ALIGN));
-            }
+        // SAFETY: Sole owner of the live string at `base`.
+        unsafe { cstring_free(base, data_len) };
+    }
+}
+
+/// Give a string's block back to the per-thread pool or the allocator.
+///
+/// # Safety
+/// `base` must be the header of a live heap string of `data_len` bytes that
+/// nothing else owns.
+#[inline(always)]
+unsafe fn cstring_free(base: *mut u8, data_len: usize) {
+    let size = cstring_alloc_size(data_len);
+    // SAFETY: Sole owner; the layout is the one `base` was allocated with.
+    unsafe {
+        (base as *mut u32).write(0);
+        if !super::pool::cstring_pool_return(base, size) {
+            std::alloc::dealloc(base, super::pith_layout(size, CSTRING_ALIGN));
         }
+    }
+}
+
+/// The last step of a release that generated code has done the checks of.
+///
+/// # Safety
+/// `s` must be a live heap string with a count of one, held by the caller, with
+/// no `CSTRING_HOOKS` switch on.
+#[no_mangle]
+pub unsafe extern "C" fn pith_cstring_release_last(s: *const i8) {
+    // SAFETY: A heap string has its header in front of its data.
+    unsafe {
+        let base = (s as *mut u8).sub(CSTRING_HEADER_SIZE);
+        cstring_free(base, cstring_data_len(base));
     }
 }
 

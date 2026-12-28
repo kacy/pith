@@ -364,13 +364,41 @@ pub(super) fn wake_searcher() {
 }
 
 /// a searcher found a task. drop its search slot, and if it was the last
-/// searcher and fresh work is still queued, wake another worker to search for
-/// it. that hand-off is how a large fan-out spreads across the pool.
+/// searcher and there is still something to search for, wake another worker to
+/// do so. that hand-off is how a large fan-out spreads across the pool.
 pub(super) fn stop_searching() {
     let sched = scheduler();
-    if sched.searching.fetch_sub(1, AtomicOrdering::SeqCst) == 1 && any_stealable() {
+    if sched.searching.fetch_sub(1, AtomicOrdering::SeqCst) == 1 && (any_stealable() || any_behind_call()) {
         wake_searcher();
     }
+}
+
+/// is a woken task waiting for a worker that a system call holds?
+///
+/// `enqueue_woken` asks for a searcher then, but gets none while another worker
+/// searches. that one may have looked at the held worker already, or may find
+/// other work first, so it asks this before it stops. it gives up its slot
+/// before the look, and the waker raises `behind_call` before it reads
+/// `searching`, so one side always sees the other.
+///
+/// the flag keeps the common case to one load. it is lowered before the workers
+/// are looked at, so one raised meanwhile stays up, and it goes back up for as
+/// long as a task is waiting.
+pub(super) fn any_behind_call() -> bool {
+    let sched = scheduler();
+    if !sched.behind_call.load(AtomicOrdering::SeqCst)
+        || !sched.behind_call.swap(false, AtomicOrdering::SeqCst)
+    {
+        return false;
+    }
+    let waiting = sched
+        .workers
+        .iter()
+        .any(|w| is_held(w) && w.pinned_total.load(AtomicOrdering::SeqCst) != 0);
+    if waiting {
+        sched.behind_call.store(true, AtomicOrdering::SeqCst);
+    }
+    waiting
 }
 
 /// is there fresh work in the injector or in any started worker's local queue?
@@ -402,7 +430,7 @@ pub(super) fn any_stealable_relaxed() -> bool {
 /// push a woken task onto worker `owner`'s shared `pinned` FIFO and publish
 /// its updated lengths (`SeqCst` for `pinned_total`, pairing with `park()`'s
 /// `has_any_work`).
-fn push_pinned_fifo(owner: usize, id: TaskId) {
+pub(super) fn push_pinned_fifo(owner: usize, id: TaskId) {
     let worker = &scheduler().workers[owner];
     let mut pinned = match worker.pinned.try_lock() {
         Ok(g) => g,
@@ -444,6 +472,12 @@ pub(super) fn enqueue_woken(owner: usize, id: TaskId) {
     // cross-worker wake, non-worker wake, or test thread posing as a worker
     // without `CACHE_OWNER`: enqueue onto the owner's shared `pinned` FIFO.
     push_pinned_fifo(owner, id);
+    // an owner held by a system call cannot run the task until the call
+    // returns, so have a peer look for it.
+    if is_held(&scheduler().workers[owner]) {
+        scheduler().behind_call.store(true, AtomicOrdering::SeqCst);
+        wake_searcher();
+    }
     // nudge only the owner. a peer steals from a pinned queue only once the
     // owner has been stuck in one task, so waking a peer here would mostly
     // find nothing to take, and a pipeline whose tasks share one worker leaves

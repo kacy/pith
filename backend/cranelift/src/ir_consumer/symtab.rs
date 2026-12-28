@@ -5,6 +5,7 @@
 use crate::{CodeGen, CompileError};
 use cranelift::codegen::CompiledCode;
 use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
+use pith_backend_shared::ir_symbols::is_thunk;
 use std::collections::HashMap;
 
 pub(super) struct CompiledSym {
@@ -51,11 +52,7 @@ pub(super) fn collect_compiled_sym(
     def_loc: u32,
     code: &CompiledCode,
 ) -> Option<CompiledSym> {
-    let is_synthetic_thunk = func_name.starts_with("__fnval_")
-        || func_name.contains("___fnval_")
-        || func_name.starts_with("__iface_")
-        || func_name.contains("___iface_");
-    if is_synthetic_thunk {
+    if is_thunk(func_name) {
         return None;
     }
     let code_len = code.buffer.total_size();
@@ -227,8 +224,9 @@ pub(super) fn emit_symtab_data(
     let strs_len = strtab.len();
     let strs_data_id = define_ro_table(codegen, "__pith_strtab", 1, strtab)?;
 
-    // SymtabDesc (8 * 8 = 64 bytes, align 8)
-    let mut desc_buf = vec![0u8; 64];
+    // SymtabDesc (11 words, align 8). the last three stay zero: no place table,
+    // because an inlined call keeps its caller's line, and no next descriptor
+    let mut desc_buf = vec![0u8; 88];
     desc_buf[8..16].copy_from_slice(&(syms.len() as u64).to_le_bytes());
     desc_buf[24..32].copy_from_slice(&(line_total as u64).to_le_bytes());
     desc_buf[40..48].copy_from_slice(&(files.len() as u64).to_le_bytes());

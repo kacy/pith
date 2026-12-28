@@ -425,21 +425,23 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
             "strref" if parts.len() >= 3 => {
                 let reg = parse_reg(parts[1], line, self.func_name)?;
                 let str_idx = parts[2];
-                if let Some(&lit_id) = self.mctx.string_lits.get(str_idx) {
-                    let v = string_lit_addr(
-                        self.codegen,
-                        &mut self.builder,
-                        &mut self.data_gv_cache,
-                        lit_id,
-                    );
-                    self.literal_values.insert(v);
-                    if let Some(&prefix) = self.codegen.literal_prefixes.get(&lit_id) {
-                        self.literal_prefixes.insert(v, prefix);
-                    }
-                    self.regs.insert(reg, v);
-                } else {
-                    self.regs.insert(reg, self.builder.ins().iconst(types::I64, 0));
+                let Some(&lit_id) = self.mctx.string_lits.get(str_idx) else {
+                    return Err(CompileError::ModuleError(format!(
+                        "IR consumer: no string {} for {}",
+                        str_idx, self.func_name
+                    )));
+                };
+                let v = string_lit_addr(
+                    self.codegen,
+                    &mut self.builder,
+                    &mut self.data_gv_cache,
+                    lit_id,
+                );
+                self.literal_values.insert(v);
+                if let Some(&prefix) = self.codegen.literal_prefixes.get(&lit_id) {
+                    self.literal_prefixes.insert(v, prefix);
                 }
+                self.regs.insert(reg, v);
             }
 
             "band" | "bor" | "bxor" | "shl" | "shr" | "rotl32" | "rotr32" | "rotl64" | "rotr64"

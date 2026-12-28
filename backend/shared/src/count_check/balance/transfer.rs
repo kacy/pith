@@ -1,9 +1,9 @@
 //! Per-instruction abstract transfer functions for reference-count balance checking.
 
-use super::{FuncCheck, ProblemKind};
+use super::{FuncCheck, ProblemKind, NOT_DEFINED};
 use crate::count_check::domain::{SlotClass, State, TagTest, Val};
 use crate::count_check::{
-    is_counted, is_emitted_release, is_emitted_unshare, kind_of_text, CALLI_CALLEE, PLAIN_OPS,
+    is_counted, is_emitted_release, is_emitted_unshare, CALLI_CALLEE, NEVER_RETURN, PLAIN_OPS,
     RETAINS, SCALAR_KINDS,
 };
 use crate::ir_symbols::TUPLE_STACK_CASCADE;
@@ -24,6 +24,17 @@ impl FuncCheck<'_, '_> {
         }
     }
 
+    /// The kind of a value read out of an optional or a result, from the mark on the
+    /// container when the instruction leaves it out.
+    fn payload_kind<'k>(&'k self, container: &str, kind: &'k str, field: &str) -> &'k str {
+        if kind != "unknown" {
+            return kind;
+        }
+        let payloads = self.f.payloads.get(container).map_or(&[][..], Vec::as_slice);
+        let at = if field == "err" { 1 } else { 0 };
+        payloads.get(at).copied().unwrap_or(kind)
+    }
+
     pub(super) fn val(&self, st: &State, reg: &str) -> Val {
         st.regs.get(reg).cloned().unwrap_or(Val::Plain)
     }
@@ -36,6 +47,8 @@ impl FuncCheck<'_, '_> {
                     if let Some((field, _)) = st.field_of.get(&o).cloned() {
                         if st.owned_fields.remove(&field) {
                             st.field_of.remove(&o);
+                            // the shell still has the value, without a count for it
+                            st.borrowed_shell_fields.insert(field);
                             return Ok(());
                         }
                         let base = field
@@ -192,18 +205,10 @@ impl FuncCheck<'_, '_> {
                         );
                     }
                 }
-                match self.class_of(ins[1]) {
-                    SlotClass::Scalar => {}
-                    SlotClass::Holder => {
-                        let held = match v {
-                            Val::Plain => Val::Null,
-                            other => other,
-                        };
-                        st.slots.insert(slot, held);
-                    }
-                    SlotClass::View | SlotClass::Carrier => {
-                        st.slots.insert(slot, v);
-                    }
+                if self.class_of(ins[1]) != SlotClass::Scalar {
+                    // a literal is like a null: a release of either does nothing
+                    let held = if v == Val::Plain { Val::Null } else { v };
+                    st.slots.insert(slot, held);
                 }
                 Ok(false)
             }
@@ -220,9 +225,10 @@ impl FuncCheck<'_, '_> {
                         st.tag_tests.insert(ins[1].to_string(), (o, kind));
                     }
                 }
-                let v = if kind_of_text(ins[4]) == "unknown" && !counted {
+                let kind = self.payload_kind(ins[2], ins[4], field_name);
+                let v = if kind == "unknown" && !counted {
                     Val::Unknown
-                } else if counted || is_counted(ins[4]) {
+                } else if counted || is_counted(kind) {
                     let o = self.new_obj(st, 0);
                     let index = ins[3].parse::<i64>().map(|b| b / 8).unwrap_or(-1);
                     let base = self.base_key(st, ins[2]);
@@ -383,7 +389,10 @@ impl FuncCheck<'_, '_> {
                 st.regs.insert(ins[1].to_string(), Val::Obj(o));
                 Ok(false)
             }
-            "call" if ins.len() >= 5 => self.call(ins, st).map(|_| false),
+            "call" if ins.len() >= 5 => {
+                self.call(ins, st)?;
+                Ok(NEVER_RETURN.contains(&ins[2]) && !self.user_funcs.contains(ins[2]))
+            }
             // `calli REG PTR KIND N ARGS` and `callc REG CLOSURE_REG KIND N ARGS`
             // both follow the user-function ownership convention.
             "calli" | "callc" if ins.len() >= 5 => {
@@ -398,9 +407,10 @@ impl FuncCheck<'_, '_> {
             }
             "optval" if ins.len() >= 4 => {
                 let counted = self.counted_regs.contains(ins[1]);
-                let v = if kind_of_text(ins[3]) == "unknown" && !counted {
+                let kind = self.payload_kind(ins[2], ins[3], "value");
+                let v = if kind == "unknown" && !counted {
                     Val::Unknown
-                } else if counted || is_counted(ins[3]) {
+                } else if counted || is_counted(kind) {
                     let o = self.new_obj(st, 0);
                     let field = format!("{}:1", self.base_key(st, ins[2]));
                     self.reads += 1;
@@ -592,6 +602,11 @@ impl FuncCheck<'_, '_> {
                         *st.counts.entry(r.clone()).or_insert(0) -= 1;
                         st.counted_reads.remove(&r);
                         rescued_payload = true;
+                    } else if st.field_of.iter().any(|(r, (f, _))| {
+                        *f == payload && st.counts.get(r).copied().unwrap_or(0) == 0
+                    }) {
+                        // read without a count, it still belongs to a container
+                        st.borrowed_shell_fields.insert(payload.clone());
                     }
                 }
                 let bad_borrowed: Vec<String> = st
@@ -723,7 +738,9 @@ impl FuncCheck<'_, '_> {
                 }
             }
         } else if closure_call || callee == CALLI_CALLEE || self.user_funcs.contains(callee) {
-            if typ == "unknown" && !self.counted_regs.contains(dst) {
+            if typ == "unknown" && self.constant_funcs.contains(callee) {
+                Val::Plain
+            } else if typ == "unknown" && !self.counted_regs.contains(dst) {
                 Val::Unknown
             } else if typ == "unknown" || is_counted(typ) {
                 Val::Obj(self.new_obj(st, 1))
@@ -731,7 +748,7 @@ impl FuncCheck<'_, '_> {
                 Val::Plain
             }
         } else {
-            return Err("a call the checker has no summary for".into());
+            return Err(NOT_DEFINED.into());
         };
         if callee == "pith_struct_alloc" && (typ == "struct:tuple" || typ == "tuple") {
             if let Val::Obj(o) = &result {
@@ -790,7 +807,7 @@ impl FuncCheck<'_, '_> {
                 owned = false;
             }
         } else if !closure_call && !self.user_funcs.contains(callee) {
-            return Err("a call the checker has no summary for".into());
+            return Err(NOT_DEFINED.into());
         }
         st.regs.insert(flag.to_string(), Val::Plain);
         if !owned {

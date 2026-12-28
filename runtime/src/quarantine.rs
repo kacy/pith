@@ -337,6 +337,7 @@ mod tests {
         }
         let live = [
             crate::runtime_core::STRUCT_MAGIC,
+            crate::runtime_core::STRUCT_STATIC_MAGIC,
             crate::runtime_core::CSTRING_MAGIC,
             crate::runtime_core::CSTRING_STATIC_MAGIC,
             crate::runtime_core::CLOSURE_MAGIC,

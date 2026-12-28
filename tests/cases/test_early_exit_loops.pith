@@ -1,0 +1,122 @@
+# loops that can stop before their bound: the exit has to land on the same
+# pass, with the same values, wherever the counter starts and however far the
+# loop gets.
+import std.bytes as bytes
+
+fn find(xs: List[Int], start: Int, want: Int) -> Int:
+    mut i := start
+    while i < xs.len():
+        if xs[i] == want:
+            return i
+        i = i + 1
+    return -1
+
+fn sum_until(xs: List[Int], start: Int, stop: Int) -> Int:
+    mut total := 0
+    for i in start..xs.len():
+        if i == stop:
+            break
+        total = total + xs[i] * 2
+    return total
+
+fn skip_spaces(data: Bytes, start: Int) -> Int:
+    mut i := start
+    while i < data.len() and data[i] == 32:
+        i = i + 1
+    return i
+
+fn letters(text: String, start: Int) -> Int:
+    mut count := 0
+    for i in start..=text.len() - 1:
+        if text[i] == "!":
+            return count
+        count = count + 1
+    return 0 - count
+
+# every pass writes, so one pass too many or too few shows in the list
+fn mark(xs: List[Int], start: Int, stop: Int) -> Int:
+    mut i := start
+    while true:
+        if i >= xs.len():
+            return -1
+        xs[i] = xs[i] + 1
+        if i == stop:
+            return i
+        i = i + 1
+
+# reads one past the end unless it finds what it wants first
+fn careless(xs: List[Int], start: Int, want: Int) -> Int:
+    mut i := start
+    while i <= xs.len():
+        if xs[i] == want:
+            return i
+        i = i + 1
+    return -1
+
+fn climb(xs: List[Int], start: Int, top: Int) -> Int:
+    mut total := top
+    for i in start..xs.len():
+        if xs[i] < 0:
+            break
+        total = total + xs[i]
+    return total
+
+fn attempt(body: fn() -> Int) -> String:
+    out := [0]
+    message := isolate_call(fn() -> Int => keep(out, body()))
+    if message == "":
+        return "{out[0]}"
+    return message
+
+fn keep(out: List[Int], value: Int) -> Int:
+    out[0] = value
+    return value
+
+fn main():
+    mut xs: List[Int] := []
+    buf := bytes.buffer()
+    mut text := ""
+    for i in 0..1200:
+        xs.push(i)
+        buf.write_byte(32)
+        text = text + "a"
+    data := buf.bytes()
+
+    for start in [0, 1, 15, 16, 17, 31, 500]:
+        mut found := 0
+        mut sums := 0
+        for stop in [start, 1, 14, 15, 16, 17, 32, 511, 512, 513, 527, 528, 529, 1024, 1199, 1200]:
+            found = found * 3 % 1000003 + find(xs, start, stop)
+            sums = sums * 3 % 1000003 + sum_until(xs, start, stop)
+        print("from {start}: {found} {sums} {skip_spaces(data, start)} {letters(text, start)}")
+
+    for stop in [0, 1, 15, 16, 17, 511, 512, 528, 529, 1100]:
+        gap := bytes.buffer()
+        mut note := ""
+        for _ in 0..stop:
+            gap.write_byte(32)
+            note = note + "b"
+        gap.write_byte(65)
+        print("stop {stop}: {skip_spaces(gap.bytes(), 0)} {letters(note + "!b", 0)}")
+
+    for stop in [0, 15, 16, 17, 527, 528, 1199, 1200]:
+        marked := mark(xs, 0, stop)
+        mut total := 0
+        for i in 0..xs.len():
+            total = total + (xs[i] - i) * (i + 1)
+        print("mark {stop}: {marked} {total}")
+
+    small := [5, 6, 7, 8]
+    print("careless: {attempt(fn() -> Int => careless(small, 0, 8))}")
+    print("careless: {attempt(fn() -> Int => careless(small, 0, 9))}")
+    print("careless: {attempt(fn() -> Int => careless(small, -1, 5))}")
+    print("careless: {attempt(fn() -> Int => careless(xs, 0, -5))}")
+
+    top := 9223372036854775807
+    mut ys: List[Int] := []
+    for i in 0..600:
+        ys.push(if i == 550: -1 else: 1)
+    print("climb: {attempt(fn() -> Int => climb(ys, 0, top - 550))}")
+    print("climb: {attempt(fn() -> Int => climb(ys, 0, top - 549))}")
+    print("climb: {attempt(fn() -> Int => climb(ys, 545, top - 5))}")
+    print("climb: {attempt(fn() -> Int => climb(ys, 551, top - 5))}")

@@ -2,15 +2,15 @@
 # repo's own server on loopback.
 #
 # most rounds reuse an idle connection, and some mix in a gzip body the
-# client decodes or a redirect it follows. every 1024th round asks the server
+# client decodes or a redirect it follows. every 16th round asks the server
 # to close, so the next one dials a new connection and the closed one is
-# released. a per-round leak in the pool, the wire connection's reader and
-# writer, or the response parser moves the peak between the two round counts.
+# released. a leak in the pool, the wire connection's reader and writer, the
+# response parser or either end of a closed connection moves the peak between
+# the two round counts.
 #
-# a new connection is rarer than the rest because the server side costs about
-# 2kb per connection that it does not give back (a connection per round with
-# raw tcp on the client side grows the same way), and that would swamp what
-# this case measures.
+# the gate runs this with one worker thread. each worker keeps some freed
+# memory for itself, and how much depends on how the tasks spread over them,
+# which alone moved the peak by up to 2.5 mb.
 import leakprobe as probe
 import std.compress.gzip as gzip
 import std.net.http as http
@@ -48,7 +48,7 @@ fn listen_port(start: Int) -> Int!:
 fn round(c: http.Client, base: String, i: Int) -> Int:
     mut path := "/plain"
     which := i % 8
-    if i % 1024 == 0:
+    if i % 16 == 0:
         path = "/close"
     elif which == 3:
         path = "/gzip"

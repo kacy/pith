@@ -163,8 +163,7 @@ pub unsafe extern "C" fn pith_list_of(
     unsafe { values.set_len(count) };
     // SAFETY: `list` was freshly allocated above and is exclusively owned.
     let impl_ref = unsafe { &mut *(list.ptr as *mut ListImpl) };
-    impl_ref.values8 = values;
-    impl_ref.sync_value_view();
+    impl_ref.values8 = values.into();
     list
 }
 
@@ -212,7 +211,6 @@ pub(crate) unsafe fn list_from_words(
     }
     // SAFETY: `list` was freshly allocated above and is exclusively owned.
     let impl_ref = unsafe { &mut *(list.ptr as *mut ListImpl) };
-    impl_ref.values8 = words;
-    impl_ref.sync_value_view();
+    impl_ref.values8 = words.into();
     list
 }

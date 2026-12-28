@@ -33,6 +33,8 @@ use cranelift::codegen::loop_analysis::{Loop, LoopAnalysis};
 use pith_runtime::abi::{BYTES_MAGIC_OFFSET, CSTRING_MAGIC_OFFSET, CSTRING_STATIC_MAGIC, LIST_MAGIC};
 use std::collections::{HashMap, HashSet};
 
+use super::counted_loop::copy_inst;
+
 /// The flags the codegen puts on a list or bytes header read, and the mark
 /// this pass looks for. The table region keeps Cranelift's redundant-load pass
 /// from treating element stores as writes to a header while still letting
@@ -46,6 +48,18 @@ use std::collections::{HashMap, HashSet};
 /// proven dereferenceable before loop entry with no intervening releasing call.
 pub(crate) const HEADER_FLAGS: MemFlags =
     MemFlags::new().with_alias_region(Some(AliasRegion::Table));
+
+/// The flags on the read of a struct field whose value stays alive until the
+/// function returns (`lasts` in docs/ir-contract.md), and the mark this pass
+/// looks for. The compiler only says so of a field that nothing stores to once
+/// the struct is made, so the read gets a region that no store uses.
+///
+/// The value is a list, bytes or a string when the function reads it as one.
+/// Its header may then be read wherever the value is known, whatever has been
+/// released or called since. That also holds once the function is inlined:
+/// only its own code uses the value.
+pub(crate) const LASTING_FLAGS: MemFlags =
+    MemFlags::new().with_alias_region(Some(AliasRegion::Vmctx));
 
 /// Runtime function-index sets used by `hoist_list_headers_with_calls`.
 #[derive(Clone, Copy, Default)]
@@ -930,7 +944,10 @@ fn params_read_as_lists(
 /// A path that ends in a trap reads nothing afterwards and constrains nothing.
 /// A path that never leaves a loop proves nothing either, so `v` must also
 /// have a release that can be reached.
+///
+/// A value read with `LASTING_FLAGS` needs no count of the function's own.
 struct HeldCounts {
+    lasting: HashSet<Value>,
     /// One bit per value that some release in the function names.
     index: HashMap<Value, usize>,
     /// For each call that may release something, the values held after it.
@@ -985,8 +1002,13 @@ impl HeldCounts {
             steps.insert(b, here);
         }
         let mut after: HashMap<Inst, Vec<bool>> = HashMap::new();
+        let lasting: HashSet<Value> = rpo
+            .iter()
+            .flat_map(|&b| func.layout.block_insts(b))
+            .filter_map(|inst| lasting_read(func, inst))
+            .collect();
         if index.is_empty() {
-            return HeldCounts { index, after };
+            return HeldCounts { lasting, index, after };
         }
 
         // `certain` starts full and shrinks, `possible` starts empty and grows
@@ -1066,7 +1088,7 @@ impl HeldCounts {
                 }
             }
             if record {
-                return HeldCounts { index, after };
+                return HeldCounts { lasting, index, after };
             }
             // settled: one more pass writes the answers down
             record = !changed;
@@ -1074,6 +1096,9 @@ impl HeldCounts {
     }
 
     fn is_held_after(&self, inst: Inst, v: Value) -> bool {
+        if self.lasting.contains(&v) {
+            return true;
+        }
         match (self.index.get(&v), self.after.get(&inst)) {
             (Some(&i), Some(after)) => after[i],
             _ => false,
@@ -1254,6 +1279,7 @@ fn compute_proven_live(
         HeldCounts::compute(func, rpo, calls, trivial_copies)
     } else {
         HeldCounts {
+            lasting: HashSet::new(),
             index: HashMap::new(),
             after: HashMap::new(),
         }
@@ -1404,6 +1430,12 @@ fn compute_proven_live(
                     if let Some(&res) = func.dfg.inst_results(inst).first() {
                         owned.insert(canon(res), OwnedState::Zero);
                     }
+                }
+                continue;
+            }
+            if let Some(value) = lasting_read(func, inst) {
+                for kind in [HandleKind::List, HandleKind::Bytes, HandleKind::CString] {
+                    live.insert((value, kind.magic_offset()));
                 }
                 continue;
             }
@@ -2027,17 +2059,9 @@ fn try_guarded_preheader(
     func.layout.insert_block_after(guarded_preheader, entry);
 
     for &orig in pure_header_insts {
-        let data = func.dfg.insts[orig].clone();
-        let ctrl_ty = func.dfg.ctrl_typevar(orig);
-        let orig_res = func.dfg.inst_results(orig)[0];
-        let loc = func.srclocs[orig];
-        let new_inst = func.dfg.make_inst(data);
-        func.dfg.make_inst_results(new_inst, ctrl_ty);
-        func.dfg
-            .map_inst_values(new_inst, |v| sub.get(&v).copied().unwrap_or(v));
-        func.srclocs[new_inst] = loc;
+        let new_inst = copy_inst(func, orig, &sub);
         func.layout.insert_inst(new_inst, entry_term);
-        sub.insert(orig_res, func.dfg.inst_results(new_inst)[0]);
+        sub.insert(func.dfg.first_result(orig), func.dfg.first_result(new_inst));
     }
 
     // Thread any escaped `header` defs through new block params on `exit_block`.
@@ -2299,6 +2323,16 @@ pub(super) fn is_header_read(func: &Function, inst: Inst) -> bool {
         func.dfg.insts[inst],
         InstructionData::Load { opcode: Opcode::Load, flags, .. } if flags == HEADER_FLAGS
     )
+}
+
+/// The value `inst` reads, when it is a field that lasts until the function returns.
+fn lasting_read(func: &Function, inst: Inst) -> Option<Value> {
+    match func.dfg.insts[inst] {
+        InstructionData::Load { opcode: Opcode::Load, flags, .. } if flags == LASTING_FLAGS => {
+            func.dfg.inst_results(inst).first().copied()
+        }
+        _ => None,
+    }
 }
 
 /// Whether `inst` computes its result from its arguments alone, so it can
@@ -3076,6 +3110,53 @@ endfunc
             "unsafe release before loop must invalidate proven_live and refuse speculative hoist:\n{}",
             func_bad.display()
         );
+    }
+
+    #[test]
+    fn a_field_that_lasts_the_call_hoists_past_a_release() {
+        // `xs := h.xs` read on one path of the loop only, with a release of
+        // something else before it: just the word `lasts` says `xs` is still there
+        let ir = "\
+func field_borrow 3 int
+param h word
+param n word
+param other word
+load 1 h
+field 2 1 0 list xs lasts
+store xs 2
+load 3 other
+call 4 pith_list_release_handle void 1 3
+iconst 5 0
+store i 5
+store acc 5
+label L0
+load 6 i
+load 7 n
+lt 8 6 7
+brif 8 L1 L4
+label L1
+load 9 acc
+brif 9 L2 L3
+label L2
+load 10 xs
+load 11 i
+call 12 pith_list_get_value_strict int 2 10 11
+store acc 12
+label L3
+load 13 i
+iconst 14 1
+add 15 13 14
+store i 15
+jmp L0
+label L4
+load 16 acc
+ret 16
+endfunc
+";
+        let marked = lower_and_hoist_with_full_sets(ir);
+        assert_eq!(count_in_loop_header_loads(&marked), 0, "{}", marked.display());
+        let plain = lower_and_hoist_with_full_sets(&ir.replace(" lasts", ""));
+        assert!(count_in_loop_header_loads(&plain) > 0, "{}", plain.display());
     }
 
     #[test]

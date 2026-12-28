@@ -28,18 +28,24 @@ pith build tools/pfd/pfd.pith
 
 ## Benchmarks
 
-Measured on 2026-12-24 (`aac3d97d`) on a Ryzen 9 9950X (median of 7 interleaved warm runs writing to a pipe, verifying identical match counts across `pfd`, Blood `v0.0.22` `bfd`, `fd 10.5.2`, and `GNU find 4.11.0`, with `-H -I` so all four tools walk the same entries):
+These are medians of 9 runs in milliseconds from 2026-12-27 (`81b37144`) on a
+Ryzen 9 9950X, start of the process included. `bench/tools_bench.py` runs the
+programs in turns, writes their output to a pipe, and checks that it matches.
+"LLVM" is the tool built with the experimental LLVM backend. The other programs
+are Blood 0.0.23's `bfd`, fd 10.5.2 and GNU find 4.11.0. All of them walk
+hidden and ignored files too.
 
-| Benchmark | `pfd` | `bfd` (Blood 0.0.22) | `fd 10.5.2` | `GNU find 4.11.0` | Matches |
+| workload | Cranelift | LLVM | bfd | fd | find |
 |---|---:|---:|---:|---:|---:|
-| `std/` all files | 0.75 ms | 0.84 ms | 4.37 ms | 0.96 ms | 137 |
-| `/usr/include` `.h` files | 16.87 ms | 13.27 ms | 16.49 ms | 65.88 ms | 27135 |
-| `/usr/include` substring `socket` | 14.79 ms | 12.62 ms | 15.90 ms | 57.53 ms | 161 |
-| `/usr/include` max depth 2 | 3.63 ms | 3.06 ms | 7.84 ms | 7.43 ms | 8943 |
-| `/usr/include` directories only | 17.25 ms | 12.69 ms | 16.53 ms | 52.22 ms | 3809 |
-| `/usr/include` `.h` files (1 worker) | 45.25 ms | 49.35 ms | 69.81 ms | 56.62 ms | 27135 |
+| std/ all files | 0.53 | 0.54 | 0.61 | 4.13 | 0.48 |
+| /usr/include .h files | 5.30 | 5.34 | 4.13 | 10.16 | 18.07 |
+| /usr/include name has socket | 4.22 | 4.24 | 3.77 | 9.21 | 17.03 |
+| /usr/include depth 2 | 1.97 | 1.93 | 1.59 | 5.95 | 3.21 |
+| /usr/include directories | 4.29 | 4.20 | 3.92 | 8.94 | 14.37 |
+| /usr/include .h files (1 worker) | 13.63 | 12.61 | 10.42 | 25.22 | 18.29 |
 
-`pfd` leads all four tools on `std/` (`0.75 ms`, 5.8x faster than `fd`, `0.89x` `bfd`) and on single-worker `/usr/include` `.h` files (`45.25 ms`, 1.5x faster than `fd`, `0.92x` `bfd`). Overall, `pfd` beats `fd` on four of six rows (including `/usr/include` substring `socket` at `14.79` vs `15.90 ms` and max depth 2 at `3.63` vs `7.84 ms`) and stays within 2-4% of `fd` on the other two (`16.87` vs `16.49 ms` and `17.25` vs `16.53 ms`). Across multi-worker `/usr/include` walks, `pfd` runs 2.0-3.9x faster than `GNU find` while trailing `bfd` by 17-36%.
+`pfd` is 1.9 to 7.8 times as fast as `fd`. In `/usr/include` it is 1.3 to 4.0
+times as fast as `find`, and takes 9 to 31% longer than `bfd`.
 
 ## Testing
 

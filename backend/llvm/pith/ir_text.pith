@@ -1,0 +1,378 @@
+# ir_text.pith - the compiler's ir text, read into functions and words
+#
+# also what is left out of a program: the functions, globals and literals that
+# nothing in it can reach.
+
+import std.bits as bits
+import std.bytes as bytes
+
+CC_REGISTER_TRACERS := "__cc_register_tracers"
+INIT_GLOBALS := "__init_globals"
+
+## one `func ... endfunc` block.
+pub struct IrFunction:
+    pub name: String
+    pub retkind: String
+    pub params: List[String]
+    ## its lines but for the parameters, each cut into words
+    pub body: List[List[String]]
+    ## the lines to lower: the body, unless a pass before this one changed it
+    pub code: List[List[String]]
+    ## the parameters and every name the body stores to. a call to one of these
+    ## is a call to the closure it holds, whatever function has the same name
+    pub locals: Set[String]
+
+## one byte of a text, from 0 to 255.
+pub fn byte_at(text: String, i: Int) -> Int:
+    return bit_and(ord(text[i]), 255)
+
+## the lines of a text, without the line ends.
+pub fn lines_of(text: String) -> List[String]:
+    mut lines := text.split_exact("\n")
+    if lines.len() > 0 and lines[lines.len() - 1] == "":
+        lines.pop()
+    return lines
+
+## the first word of a line, or "" for an empty one.
+pub fn op_of(words: List[String]) -> String:
+    if words.is_empty():
+        return ""
+    return words[0]
+
+## the labels a line can jump to.
+pub fn targets(words: List[String]) -> List[String]:
+    return match op_of(words):
+        "jmp" => [words[1]]
+        "brif" => [words[2], words[3]]
+        _ => []
+
+## a decimal integer, or none for anything else.
+pub fn decimal(text: String) -> Int?:
+    value := parse_int(text) catch:
+        return none
+    return value
+
+fn digit_of(byte: Int) -> Int:
+    if byte >= 48 and byte <= 57:
+        return byte - 48
+    if byte >= 97 and byte <= 102:
+        return byte - 87
+    if byte >= 65 and byte <= 70:
+        return byte - 55
+    return 99
+
+fn radix_of(text: String) -> Int:
+    if text.starts_with("0x") or text.starts_with("0X"):
+        return 16
+    if text.starts_with("0b") or text.starts_with("0B"):
+        return 2
+    if text.starts_with("0o") or text.starts_with("0O"):
+        return 8
+    return 10
+
+## the 64 bits that digits name, read as a signed integer. none when they need
+## more than 64, or are not digits.
+fn word_from(digits: String, radix: Int) -> Int?:
+    if digits.is_empty():
+        return none
+    # the high and low 32 bits, so that no step can overflow
+    mut high := 0
+    mut low := 0
+    for i in 0..digits.len():
+        digit := digit_of(byte_at(digits, i))
+        if digit >= radix:
+            return none
+        low = low * radix + digit
+        high = high * radix + low / 4294967296
+        low = low % 4294967296
+        if high >= 4294967296:
+            return none
+    return bit_or(bits.shl(high, 32), low)
+
+## an integer operand as the ir spells it: decimal, or with a 0x, 0b or 0o
+## prefix. a value of 2^63 or more stands for the negative one with its bits.
+pub fn integer_operand(text: String) -> Int?:
+    if let value = decimal(text):
+        return value
+    negative := text.starts_with("-")
+    digits := if negative: text.substring(1, text.len()) else: text
+    radix := radix_of(digits)
+    if radix == 10:
+        return if negative: none else: word_from(digits, 10)
+    word := word_from(digits.substring(2, digits.len()), radix)
+    if not negative:
+        return word
+    if let value = word:
+        # -2^63 is its own negation
+        if value < 0:
+            return if value == bits.shl(1, 63): value else: none
+        return 0 - value
+    return none
+
+## what lies between the quotes of a `string ID "..."` line, with its escapes
+## decoded. two braces stand for one.
+pub fn literal_bytes(line: String) -> Bytes:
+    first := line.index_of("\"")
+    mut start := if first < 0: 0 else: first
+    mut end := line.len()
+    if end - start >= 2 and first >= 0 and byte_at(line, end - 1) == 34:
+        start = start + 1
+        end = end - 1
+    text := bytes.buffer()
+    mut i := start
+    while i < end:
+        byte := byte_at(line, i)
+        decoded := if i + 1 < end: escaped(byte, byte_at(line, i + 1)) else: -1
+        text.write_byte(if decoded < 0: byte else: decoded)
+        i = i + (if decoded < 0: 1 else: 2)
+    return text.take_bytes()
+
+## the byte that two bytes of a literal stand for, or -1.
+fn escaped(byte: Int, next: Int) -> Int:
+    if byte == 123 or byte == 125:
+        return if next == byte: byte else: -1
+    if byte != 92:
+        return -1
+    match next:
+        110 => 10
+        116 => 9
+        114 => 13
+        48 => 0
+        34 | 92 | 123 | 125 => next
+        _ => -1
+
+fn is_count_mark(line: String) -> Bool:
+    trimmed := line.trim()
+    return trimmed == "mark" or trimmed.starts_with("mark ")
+
+## the lines of the ir, without the marks that only the count checker reads.
+pub fn ir_lines(text: String) -> List[String]:
+    mut kept: List[String] := []
+    for line in lines_of(text):
+        if not is_count_mark(line):
+            kept.push(line)
+    return kept
+
+fn read_function(header: List[String], body: List[List[String]]) -> IrFunction:
+    mut params: List[String] := []
+    mut lines: List[List[String]] := []
+    mut locals: Set[String] := {}
+    for words in body:
+        if words.len() > 1 and words[0] == "param":
+            params.push(words[1])
+            locals.add(words[1])
+            continue
+        lines.push(words)
+        if words.len() > 1 and words[0] == "store":
+            locals.add(words[1])
+    retkind := if header.len() > 3: header[3] else: ""
+    return IrFunction(name: header[1], retkind: retkind, params: params, body: lines, code: lines, locals: locals)
+
+## every function in the ir, in order. a name may appear twice: two modules can
+## write the same helper.
+pub fn ir_functions(lines: List[String]) -> List[IrFunction]:
+    mut functions: List[IrFunction] := []
+    mut i := 0
+    while i < lines.len():
+        line := lines[i]
+        i = i + 1
+        if not line.trim().starts_with("func "):
+            continue
+        header := line.split(" ")
+        mut body: List[List[String]] := []
+        while i < lines.len():
+            words := lines[i].split(" ")
+            i = i + 1
+            if op_of(words) == "endfunc":
+                break
+            body.push(words)
+        if header.len() > 1:
+            functions.push(read_function(header, body))
+    return functions
+
+fn is_op(words: List[String], count: Int, op: String) -> Bool:
+    return words.len() == count and words[0] == op
+
+## the destructor and tracer that the three lines from `i` on register, in a
+## `__cc_register_tracers` function. empty when they are no such registration.
+fn tracer_registration(body: List[List[String]], i: Int) -> List[String]:
+    if i + 3 > body.len():
+        return []
+    first := body[i]
+    second := body[i + 1]
+    call := body[i + 2]
+    if not is_op(first, 3, "funcref") or not is_op(second, 3, "funcref") or not is_op(call, 7, "call"):
+        return []
+    if call[2] != "pith_cc_register_tracer" or call[4] != "2" or call[5] != first[1] or call[6] != second[1]:
+        return []
+    return [first[2], second[2]]
+
+## the destructor that the two lines from `i` on register for a type with a
+## `Drop` of its own, or "".
+fn drop_registration(body: List[List[String]], i: Int) -> String:
+    if i + 2 > body.len():
+        return ""
+    first := body[i]
+    call := body[i + 1]
+    if not is_op(first, 3, "funcref") or not is_op(call, 6, "call"):
+        return ""
+    if call[2] != "pith_cc_register_user_drop" or call[4] != "1" or call[5] != first[1]:
+        return ""
+    return first[2]
+
+## a `__cc_register_tracers` body without the registrations of destructors that
+## no live function uses, which would each keep a tracer alive.
+pub fn live_registrations(body: List[List[String]], live: Set[String]) -> List[List[String]]:
+    mut kept: List[List[String]] := []
+    mut i := 0
+    while i < body.len():
+        tracer := tracer_registration(body, i)
+        dropped := if tracer.is_empty(): drop_registration(body, i) else: ""
+        count := if tracer.len() > 0: 3 elif dropped != "": 2 else: 1
+        destructor := if tracer.len() > 0: tracer[0] else: dropped
+        if count == 1 or live.contains(destructor):
+            for line in i..i + count:
+                kept.push(body[line])
+        i = i + count
+    return kept
+
+## the functions `main` can reach.
+struct Reach:
+    ## the first function of each name
+    bodies: Map[String, IrFunction]
+    live: Set[String]
+    ## live functions whose bodies have not been looked at
+    work: List[String]
+
+impl Reach:
+    fn add(name: String):
+        if self.bodies.contains_key(name) and not self.live.contains(name):
+            self.live.add(name)
+            self.work.push(name)
+
+    ## every word of a line may name a function: a call, a funcref, a closure.
+    fn follow(words: List[String]):
+        for i in 1..words.len():
+            self.add(words[i])
+
+    fn finish():
+        while let name = self.work.pop():
+            for words in self.bodies[name].body:
+                self.follow(words)
+
+    ## follow what a registration function does besides registering.
+    fn start_registrations(name: String):
+        body := self.bodies[name].body
+        mut i := 0
+        while i < body.len():
+            if not tracer_registration(body, i).is_empty():
+                i = i + 3
+            elif drop_registration(body, i) != "":
+                i = i + 2
+            else:
+                self.follow(body[i])
+                i = i + 1
+
+    ## a tracer is live once live code uses its destructor.
+    fn add_tracers(name: String):
+        body := self.bodies[name].body
+        for i in 0..body.len():
+            pair := tracer_registration(body, i)
+            if pair.len() == 2 and self.live.contains(pair[0]):
+                self.add(pair[1])
+
+## the names of the functions a program can run, or none for ir without a
+## `main`, where all of them stay.
+pub fn live_functions(functions: List[IrFunction]) -> Set[String]?:
+    mut reach := Reach(bodies: {}, live: {}, work: [])
+    for function in functions:
+        if not reach.bodies.contains_key(function.name):
+            reach.bodies[function.name] = function
+    if not reach.bodies.contains_key("main"):
+        return none
+    mut registering: List[String] := []
+    for name in reach.bodies.keys():
+        if name.contains(CC_REGISTER_TRACERS):
+            registering.push(name)
+            reach.live.add(name)
+        elif name == "main" or name.starts_with(INIT_GLOBALS):
+            reach.add(name)
+    for name in registering:
+        reach.start_registrations(name)
+    reach.finish()
+    mut before := -1
+    while before != reach.live.len():
+        before = reach.live.len()
+        for name in registering:
+            reach.add_tracers(name)
+        reach.finish()
+    return reach.live
+
+## the functions of some ir, for tests, with a `;` for each line end.
+pub fn functions_in(texts: List[String]) -> List[IrFunction]:
+    return ir_functions(ir_lines(texts.join("; ").replace("; ", "\n")))
+
+fn sorted_live(functions: List[IrFunction]) -> String:
+    mut names: List[String] := []
+    if let live = live_functions(functions):
+        for name in live:
+            names.push(name)
+        return names.sort().join(" ")
+    return "all"
+
+test "integers are 64 bits, signed or not":
+    assert_eq(integer_operand("42").unwrap_or(0), 42)
+    assert_eq(integer_operand("-9223372036854775808").unwrap_or(0), bits.shl(1, 63))
+    assert_eq(integer_operand("0xFFFFFFFFFFFFFFFF").unwrap_or(0), -1)
+    assert_eq(integer_operand("18446744073709551615").unwrap_or(0), -1)
+    assert_eq(integer_operand("-0x8000000000000000").unwrap_or(0), bits.shl(1, 63))
+    assert_eq(integer_operand("-0x10").unwrap_or(0), -16)
+    assert_eq(integer_operand("0b101").unwrap_or(0), 5)
+    assert_eq(integer_operand("0o17").unwrap_or(0), 15)
+    for text in ["", "-", "0x", "12a", "0b2", "18446744073709551616", "-0x8000000000000001"]:
+        assert(integer_operand(text) == none)
+
+test "literals decode their escapes":
+    cases := {
+        "string 1 \"a\\nb\\tc\"": "a\nb\tc",
+        "string 1 \"say \\\"\"": "say \"",
+        "string 1 \"a \\\\ b\"": "a \\ b",
+        "string 1 \"\\q\"": "\\q",
+        "string 1 \"café\"": "café",
+        "string 1 \"\"": ""
+    }
+    for line in cases.keys():
+        assert_eq(bytes.to_string_utf8(literal_bytes(line)) catch "bad", cases[line])
+    # two braces stand for one, an escaped brace is one, and so is a lone one
+    open := bytes.from_string_utf8("\{")
+    for text in ["\{\{", "\\\{", "\{"]:
+        assert(literal_bytes("string 1 \"{text}\"") == open)
+
+test "a function is live when main or a startup function names it":
+    functions := functions_in([
+        "func main 0 int; funcref 1 cb; ret 1; endfunc",
+        "func cb 0 int; call 1 deep int 0; ret 1; endfunc",
+        "func deep 0 int; iconst 1 0; ret 1; endfunc",
+        "func __init_globals 0 int; iconst 1 0; ret 1; endfunc",
+        "func dead 0 int; call 1 deader int 0; ret 1; endfunc",
+        "func deader 0 int; iconst 1 0; ret 1; endfunc"
+    ])
+    assert_eq(sorted_live(functions), "__init_globals cb deep main")
+    assert_eq(sorted_live(functions_in(["func helper 0 int; endfunc"])), "all")
+
+test "a tracer is live when its destructor is":
+    functions := functions_in([
+        "func main 0 int; funcref 1 dtor_used; ret 1; endfunc",
+        "func dtor_used 1 void; param p; ret 0; endfunc",
+        "func trace_used 1 void; param p; ret 0; endfunc",
+        "func dtor_unused 1 void; param p; ret 0; endfunc",
+        "func trace_unused 1 void; param p; ret 0; endfunc",
+        "func m___cc_register_tracers_m0 0 int",
+        "funcref 1 dtor_used; funcref 2 trace_used; call 3 pith_cc_register_tracer void 2 1 2",
+        "funcref 4 dtor_unused; funcref 5 trace_unused; call 6 pith_cc_register_tracer void 2 4 5",
+        "funcref 7 dtor_unused; call 8 pith_cc_register_user_drop void 1 7",
+        "iconst 9 0; ret 9; endfunc"
+    ])
+    assert_eq(sorted_live(functions), "dtor_used m___cc_register_tracers_m0 main trace_used")
+    if let live = live_functions(functions):
+        assert_eq(live_registrations(functions[5].body, live).len(), 5)

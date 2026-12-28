@@ -1,0 +1,56 @@
+# prologue.pith: the fixed part of every program loop_gen writes, which adds
+# its functions and a main below this.
+import std.bytes as bytes
+
+struct State:
+    mut total: Int
+    mut xs: List[Int]
+
+mut shared: Int := 0
+
+fn larger(a: Int, b: Int) -> Int:
+    if a > b:
+        return a - 3
+    return b
+
+fn folded(a: Int, b: Int) -> Int:
+    mut result := bit_and(a, 1048575)
+    if b > result:
+        result = result * 2 + bit_and(b, 65535)
+    return result
+
+fn mix(hash: Int, value: Int) -> Int:
+    return bit_xor(bit_and(hash, 1099511627775) * 31, value)
+
+fn keep(answer: List[Int], value: Int) -> Int:
+    answer[0] = value
+    return value
+
+# one call on new values. when a trap stops it, the message and whatever it
+# wrote before that are both part of what the backends have to agree on.
+fn attempt(name: String, size: Int, scale: Int, n: Int, m: Int, a: Int, body: fn(List[Int], List[Int], Bytes, String, List[String], List[List[Int]], State, Int, Int, Int) -> Int):
+    mut xs: List[Int] := []
+    mut ys: List[Int] := []
+    mut words: List[String] := []
+    mut rows: List[List[Int]] := []
+    mut text := ""
+    for i in 0..size:
+        xs.push((i * 37 % 23 - 5) * scale)
+        ys.push(i * 5 % 16)
+        text = text + chr(97 + i % 26)
+        words.push("word{i % 7}")
+        rows.push([i % 19, i, 2, i * 3 % 19, 4])
+    data := bytes.from_string_utf8(text)
+    state := State(1, [5, 6, 7, 8, 9, 10, 11, 12])
+    shared = 2
+    answer := [0]
+    stopped := isolate_call(fn() -> Int => keep(answer, body(xs, ys, data, text, words, rows, state, n, m, a)))
+    mut hash := 7
+    for x in xs:
+        hash = mix(hash, x)
+    for row in rows:
+        for x in row:
+            hash = mix(hash, x)
+    for word in words:
+        hash = mix(hash, word.len())
+    print("{name} {size}/{scale}/{n}/{m}/{a}: {answer[0]} {hash} {xs.len()} {state.total} {state.xs.len()} {shared} {stopped}")

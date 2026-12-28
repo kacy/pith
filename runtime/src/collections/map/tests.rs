@@ -605,6 +605,13 @@ fn a_borrowed_cstr_key_carries_its_length() {
 
 use crate::collections::alloc_probe::allocations_during;
 
+/// How many allocations a hit makes that returns an optional, once it has used up
+/// the shells that this thread's pool got from an earlier test.
+fn allocations_past_the_pool(hit: impl Fn()) -> u64 {
+    while allocations_during(&hit) == 0 {}
+    allocations_during(&hit)
+}
+
 #[test]
 fn string_key_hits_allocate_nothing_for_the_key() {
     unsafe {
@@ -622,13 +629,10 @@ fn string_key_hits_allocate_nothing_for_the_key() {
         );
         // `.get(k)` returns an optional. A hit is a Some shell, a heap
         // allocation by construction; it is the caller's value, not a copy
-        // of the key, so the claim here is that it is the ONLY allocation:
-        // one warm-up call to get the struct pool past its own setup, then
-        // exactly one per hit. A miss is the null pointer and allocates
-        // nothing.
-        pith_map_get_cstr_opt(map, key);
+        // of the key, so the claim here is that it is the ONLY allocation.
+        // A miss is the null pointer and allocates nothing.
         assert_eq!(
-            allocations_during(|| {
+            allocations_past_the_pool(|| {
                 pith_map_get_cstr_opt(map, key);
             }),
             1
@@ -725,9 +729,8 @@ fn bytes_key_hits_allocate_nothing_for_the_key() {
         // as in the string test: a hit's Some shell is the one allocation,
         // and it is the returned value rather than a copy of the key; a
         // miss allocates nothing
-        pith_map_get_bkey_opt(map, key);
         assert_eq!(
-            allocations_during(|| {
+            allocations_past_the_pool(|| {
                 pith_map_get_bkey_opt(map, key);
             }),
             1
@@ -1825,5 +1828,46 @@ fn zero_copy_map_remove_and_bkey_slice_ops_work_and_release_displaced() {
         crate::bytes::pith_bytes_release(bk2);
         crate::bytes::pith_bytes_release(frame);
         pith_map_release_handle(bmap);
+    }
+}
+
+/// Ordering a large map's handles loses and repeats none of them, and the
+/// result goes down through memory, apart from handles a few lines apart.
+#[test]
+fn handles_are_put_in_memory_order() {
+    let scattered = |count: i64, step: i64| (0..count).map(move |i| 0x5555_0000_0000 + (i * 7919) % count * step);
+    for (count, step) in [(1, 64), (2, 64), (1024, 48), (5000, 80), (5000, 1 << 30)] {
+        let handles: Vec<i64> = scattered(count, step).collect();
+        let ordered = in_memory_order(handles.clone());
+        let near = step * 16;
+        assert!(ordered.windows(2).all(|pair| pair[1] < pair[0] + near), "{count} by {step}");
+        let sorted = |mut list: Vec<i64>| {
+            list.sort_unstable();
+            list
+        };
+        assert_eq!(sorted(ordered), sorted(handles));
+    }
+    assert_eq!(in_memory_order(vec![]), []);
+    assert_eq!(in_memory_order(vec![4096; 3]), [4096; 3]);
+    assert_eq!(in_memory_order(vec![i64::MIN, i64::MAX, 0]), [i64::MAX, 0, i64::MIN]);
+}
+
+/// A map large enough to order its values still releases each of them once.
+#[test]
+fn a_large_map_releases_every_value_once() {
+    let struct_code = ListTypeTag::Struct as i64;
+    unsafe {
+        let map = pith_map_new_int().ptr as i64;
+        let held: Vec<i64> = (0..5000).map(|_| crate::runtime_core::pith_struct_alloc(2)).collect();
+        for (key, &value) in held.iter().enumerate() {
+            crate::runtime_core::pith_struct_retain(value);
+            pith_map_insert_ikey_owned_kind(map, key as i64, value, struct_code);
+        }
+        pith_map_insert_ikey_owned_kind(map, -1, 0, struct_code);
+        pith_map_release_handle(map);
+        for value in held {
+            assert_eq!(crate::runtime_core::pith_struct_strong_count(value), 1);
+            crate::runtime_core::pith_struct_release(value);
+        }
     }
 }

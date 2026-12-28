@@ -29,8 +29,8 @@ pub(crate) unsafe fn pith_list_release(list: PithList) {
     let (tag, elems, prim_buf) = unsafe {
         let impl_mut = &mut *(list.ptr as *mut ListImpl);
         let (tag, elems) = take_elements_for_release(impl_mut);
-        let prim_buf = if matches!(tag, ListTypeTag::Primitive) && impl_mut.values8.capacity() > 0 {
-            Some(std::mem::take(&mut impl_mut.values8))
+        let prim_buf = if matches!(tag, ListTypeTag::Primitive) && impl_mut.values8.cap > 0 {
+            Some(impl_mut.values8.take())
         } else {
             None
         };

@@ -2,7 +2,7 @@
 //! stamping, and bootstrap from the tracked IR seed.
 
 use crate::pipeline::{object_from_ir, write_object_and_link};
-use crate::toolchain::{checkout_root, compiler_dirs, installed_lib};
+use crate::toolchain::{checkout_root, compiler_dirs, installed_lib, program_from_env};
 use pith_backend_shared::runtime_table::RUNTIME_ABI;
 use std::env;
 use std::fs;
@@ -119,14 +119,8 @@ pub(crate) fn seed_abi_mismatch(dir: &str, seed_abi: Option<&str>) -> String {
 /// Find the IR driver to compile `source` with. Ok(None) means none was
 /// found and the seed should build one.
 pub(crate) fn find_ir_driver(source: &str) -> Result<Option<String>, String> {
-    if let Ok(path) = env::var("PITH_IR_DRIVER") {
-        if Path::new(&path).exists() {
-            return Ok(Some(path));
-        }
-        return Err(format!(
-            "PITH_IR_DRIVER is set to {}, which does not exist",
-            path
-        ));
+    if let Some(path) = program_from_env("PITH_IR_DRIVER")? {
+        return Ok(Some(path));
     }
     if let Some(path) = installed_lib("ir_driver") {
         // Verify an installed driver's `.abi` stamp when present so a mismatched

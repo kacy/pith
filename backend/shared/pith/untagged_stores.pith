@@ -1,0 +1,204 @@
+# untagged_stores.pith - a borrowed value stored in a container that takes no count
+# of it
+#
+# the balance rule can't see this. a plain store such as `map_insert` leaves the
+# caller its count, and the container takes one of its own. that holds only for a
+# container built with a tag for its elements. one built without takes nothing, so it
+# is left with a value whose only count belongs to someone else, who frees it on the
+# next overwrite. the caller's counts balance either way.
+#
+# this follows each function's untagged containers through its slots and through
+# struct fields. a store that carries the value's kind, such as `map_insert_kind`,
+# lets the container take the value over, so only the plain stores are checked.
+#
+# it also reports a struct built over the error type, such as `struct:Bag[<error>]`.
+# that is an instance whose type parameter was never settled, so its container
+# defaults have no tag, and other functions store in them. a generic owner's method is
+# also in the ir once as a template that nothing calls, so this looks only at `main`
+# and the functions that some instruction names.
+
+from blocks import Block, all_blocks
+from facts import Facts
+from marked_ir import Function, MarkedIr
+
+## the untagged containers that may be in each register and each slot or field, with
+## the instruction that built them.
+struct Untagged:
+    registers: Map[String, String]
+    slots: Map[String, String]
+
+struct UntaggedCheck:
+    facts: Facts
+    ir: MarkedIr
+    function: Function
+    ## the kind of each register, from what set it
+    kinds: Map[String, String]
+
+## "function: problem" for each value stored in a container that takes no count.
+pub fn check_untagged_stores(facts: Facts, ir: MarkedIr) -> List[String]:
+    mut problems: List[String] := []
+    mut over_error: List[(String, String)] := []
+    for function in ir.functions:
+        mut builds_untagged := false
+        for words in function.body:
+            if builds_untagged_container(facts, words):
+                builds_untagged = true
+            if builds_over_error(words):
+                over_error.push((function.name, words.join(" ")))
+        if builds_untagged:
+            check := UntaggedCheck(facts: facts, ir: ir, function: function, kinds: {})
+            for problem in check.problems():
+                problems.push("{function.name}: {problem}")
+    if over_error.is_empty():
+        return problems
+    named := ir.named_words()
+    for found in over_error:
+        if found.0 == "main" or named.contains(found.0):
+            problems.push("{found.0}: `{found.1}` builds a struct over an unresolved type parameter, whose container defaults take no count of what is stored into them")
+    return problems
+
+fn builds_untagged_container(facts: Facts, words: List[String]) -> Bool:
+    return words[0] == "call" and words.len() > 2 and facts.untagged_constructors.contains(words[2])
+
+fn builds_over_error(words: List[String]) -> Bool:
+    if words.len() < 4:
+        return false
+    if words[0] == "salloc":
+        return words[2].contains("<error>")
+    return words[0] == "call" and words[2] == "pith_struct_alloc" and words[3].contains("<error>")
+
+impl UntaggedCheck:
+    fn problems() -> List[String]:
+        for words in self.function.body:
+            self.note_kind(words)
+        blocks := all_blocks(self.function.body)
+        starts := self.states_at_starts(blocks)
+        mut problems: List[String] := []
+        for block, at in blocks:
+            if let start = starts.get(at):
+                state := copy_of(start)
+                for i in block.start..block.end:
+                    words := self.function.body[i]
+                    self.check_store(state, words, problems)
+                    self.run(state, words)
+        return problems
+
+    fn note_kind(words: List[String]):
+        count := words.len()
+        match words[0]:
+            "call" | "calli" | "callc" | "optval" if count > 3 =>
+                self.kinds[words[1]] = words[3]
+            "salloc" if count > 3 =>
+                self.kinds[words[1]] = words[2]
+            "rcall" if count > 4 =>
+                self.kinds[words[2]] = words[4]
+            "field" if count > 4 =>
+                self.kinds[words[1]] = words[4]
+            "concat" | "concatn" | "appendn" if count > 1 =>
+                self.kinds[words[1]] = "string"
+            "closure_ref" if count > 1 =>
+                self.kinds[words[1]] = "closure"
+            "load" if count > 2 =>
+                # a local's kind comes before that of a global with its name
+                if let kind = self.function.kinds.get(words[2]):
+                    self.kinds[words[1]] = kind
+                else:
+                    if let kind = self.ir.globals.get(words[2]):
+                        self.kinds[words[1]] = kind
+            _ => return
+
+    ## a struct field, named by its struct and its index, or none when the struct is
+    ## not known. an allocation has the type `struct:Name`, and a slot's mark `Name`.
+    fn field_of(base: String, index: Int) -> String?:
+        if let kind = self.kinds.get(base):
+            mut name := kind
+            while name.starts_with("struct:"):
+                name = name.substring(7, name.len())
+            return "{name}:{index}"
+        return none
+
+    ## the containers that some path can bring to the start of each block that runs.
+    fn states_at_starts(blocks: List[Block]) -> Map[Int, Untagged]:
+        mut starts := {0: Untagged(registers: {}, slots: {})}
+        mut work := [0]
+        while let at = work.pop():
+            state := copy_of(starts[at])
+            for i in blocks[at].start..blocks[at].end:
+                self.run(state, self.function.body[i])
+            for next in blocks[at].next:
+                mut has_grown := true
+                if let start = starts.get(next):
+                    in_registers := add_missing(start.registers, state.registers)
+                    in_slots := add_missing(start.slots, state.slots)
+                    has_grown = in_registers or in_slots
+                else:
+                    starts[next] = copy_of(state)
+                if has_grown and not work.contains(next):
+                    work.push(next)
+        return starts
+
+    fn run(state: Untagged, words: List[String]):
+        count := words.len()
+        match words[0]:
+            "call" if builds_untagged_container(self.facts, words) =>
+                state.registers[words[1]] = words.join(" ")
+            "load" if count > 2 => copy_entry(state.slots, words[2], state.registers, words[1])
+            "field" if count > 4 => self.read_field(state, words)
+            "store" if count > 2 => copy_entry(state.registers, words[2], state.slots, words[1])
+            "sstore" if count > 3 => self.store_field(state, words)
+            "call" | "calli" | "callc" | "salloc" | "optval" | "concat" | "concatn" | "appendn" | "closure_ref" if count > 1 => state.registers.remove(words[1])
+            "iconst" | "fconst" | "strref" | "funcref" | "tuple_stack" | "closure_stack" | "optflag" if count > 1 => state.registers.remove(words[1])
+            "rcall" if count > 2 =>
+                state.registers.remove(words[1])
+                state.registers.remove(words[2])
+            _ => return
+
+    fn read_field(state: Untagged, words: List[String]):
+        bytes := parse_int(words[3]) catch err:
+            state.registers.remove(words[1])
+            return
+        if let field = self.field_of(words[2], bytes / 8):
+            copy_entry(state.slots, field, state.registers, words[1])
+        else:
+            state.registers.remove(words[1])
+
+    ## a field is named by its struct's type, and other structs of that type may
+    ## hold an untagged container still. so a store of another value clears nothing.
+    fn store_field(state: Untagged, words: List[String]):
+        index := parse_int(words[2]) catch err:
+            return
+        if let built = state.registers.get(words[3]):
+            if let field = self.field_of(words[1], index):
+                state.slots[field] = built
+
+    fn check_store(state: Untagged, words: List[String], problems: List[String]):
+        if words[0] != "call" or words.len() < 5:
+            return
+        if let arguments = self.facts.stores.get(words[2]):
+            container := 5 + arguments.container
+            value := 5 + arguments.value
+            if container >= words.len() or value >= words.len():
+                return
+            if let built = state.registers.get(words[container]):
+                kind := self.kinds.get(words[value]).unwrap_or("unknown")
+                if self.facts.is_counted(kind):
+                    problems.push("`{words.join(" ")}` stores a borrowed {kind} into a container built untagged by `{built}`, which takes no count of it")
+
+fn copy_of(state: Untagged) -> Untagged:
+    return Untagged(registers: state.registers.copy(), slots: state.slots.copy())
+
+## give `target` in `to` what `source` has in `entries`, or nothing.
+fn copy_entry(entries: Map[String, String], source: String, to: Map[String, String], target: String):
+    if let value = entries.get(source):
+        to[target] = value
+    else:
+        to.remove(target)
+
+## add the entries of `more` that `entries` has no key for, and say whether there
+## were any.
+fn add_missing(entries: Map[String, String], more: Map[String, String]) -> Bool:
+    before := entries.len()
+    for key, value in more:
+        if not entries.contains_key(key):
+            entries[key] = value
+    return entries.len() > before

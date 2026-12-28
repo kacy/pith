@@ -484,9 +484,8 @@ thing either way.
   Pith code.
 
 Reading and writing files, looking up host names and hashing passwords go to separate
-thread pools, so they don't hold up anything. The handoff has a cost, though. Reading
-a small cached file in a tight loop is several times slower inside a task than in
-`main`.
+thread pools, so they don't hold up anything. The handoff has a cost, so a system thread
+with no other task to run reads and writes files itself.
 
 ### Stack size
 

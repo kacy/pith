@@ -1,0 +1,123 @@
+# a loop may keep the address and length of a string or bytes value it only
+# reads, and test for a pause once per batch of passes. none of that may show:
+# these change the text between passes, between loops and inside other loops, and
+# call out on some passes only.
+import std.bytes as bytes
+
+mut calls := 0
+
+fn note(value: Int) -> Int:
+    calls = calls + 1
+    return value + calls
+
+fn vowels(text: String) -> Int:
+    mut found := 0
+    for i in 0..text.len():
+        byte := ord(text[i])
+        if byte == 97 or byte == 101 or byte == 105 or byte == 111 or byte == 117:
+            found = found + 1
+        elif byte == 122:
+            found = found + note(0)
+    return found
+
+# words split by hand: most passes call nothing, and those at a space do
+fn split_words(text: String) -> List[String]:
+    mut words: List[String] := []
+    mut start := -1
+    for i in 0..text.len() + 1:
+        is_end := i == text.len()
+        if not is_end and text[i] != " ":
+            if start < 0:
+                start = i
+        elif start >= 0:
+            words.push(text.substring(start, i))
+            start = -1
+    return words
+
+# the text grows while the outer loop runs, and the inner loop reads all of it
+fn grown(rounds: Int) -> String:
+    mut text := ""
+    mut total := 0
+    for round in 0..rounds:
+        text = text + chr(97 + round % 26)
+        mut i := 0
+        while i < text.len():
+            total = total + ord(text[i])
+            i = i + 1
+    return "{text.len()} {total} {text}"
+
+# each loop reads the variable after another change to it
+fn replaced(first: String) -> String:
+    mut text := first
+    mut seen: List[Int] := []
+    for next in ["", "a longer one that needs a new place", "xy", first + first]:
+        mut sum := 0
+        for i in 0..text.len():
+            sum = sum + ord(text[i]) * (i + 1)
+        seen.push(sum)
+        text = next
+    mut last := 0
+    for i in 0..text.len():
+        last = last + ord(text[i])
+    return "{seen} {last}"
+
+fn swapped_bytes(data: Bytes) -> Int:
+    mut current := data
+    mut sum := 0
+    for round in 0..4:
+        for i in 0..current.len():
+            sum = sum * 3 % 1000003 + current[i]
+        current = if round % 2 == 0: data.slice(2, 5) else: data
+    return sum
+
+# a pass can call something that makes the list longer, so the bound moves
+fn growing_list(limit: Int) -> String:
+    mut xs := [1, 2, 3]
+    mut i := 0
+    mut sum := 0
+    while i < xs.len():
+        if xs[i] % 3 == 0 and xs.len() < limit:
+            xs.push(note(xs[i]))
+            xs.push(xs[i] + 3)
+        sum = sum + xs[i]
+        i = i + 1
+    return "{i} {sum} {xs.len()}"
+
+# the counter also steps in a loop inside the pass
+fn skips_spaces(text: String) -> Int:
+    mut i := 0
+    mut letters := 0
+    while i < text.len():
+        while i < text.len() and text[i] == " ":
+            i = i + 1
+        if i < text.len():
+            letters = letters + 1
+            if text[i] == "z":
+                letters = letters + note(0) * 0
+        i = i + 1
+    return letters
+
+# passes around a batch's end, with a call on every 100th
+fn rare_calls(n: Int) -> String:
+    calls = 0
+    mut i := 0
+    mut sum := 0
+    while i <= n:
+        if i % 100 == 99:
+            sum = sum + note(i)
+        else:
+            sum = sum + i
+        i = i + 1
+    return "{i} {sum} {calls}"
+
+fn main():
+    print("{vowels("the lazy dog jumps over a zebra")} {vowels("")} {calls}")
+    print("{split_words("  one two   three four ")} {split_words("")} {split_words("x")}")
+    print(grown(30))
+    print(replaced("short"))
+    print("{swapped_bytes(bytes.from_string_utf8("some bytes"))}")
+    calls = 0
+    print(growing_list(12))
+    print("{skips_spaces("  a bc   z  d ")} {skips_spaces("    ")}")
+    for n in [0, 98, 99, 511, 512, 513, 1024, 1535, 5000]:
+        print(rare_calls(n))

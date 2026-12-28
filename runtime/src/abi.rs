@@ -35,7 +35,7 @@
 //!
 //! ListImpl (ptr points to ListImpl; field offsets exported in `collections::list`):
 //!   [  0] magic: u32 ("PLST"), rc: AtomicU32, identity: u64, ...
-//!   [ ..] data_ptr: *const i64, data_len: usize (for inlined `xs[i]` fast paths)
+//!   [ ..] values8: VecParts<i64> (ptr, len, cap: for inlined `xs[i]` and `push`)
 //!   [ ..] elem_size, type_tag (`ListTypeTag`), cycle_flags
 //!
 //! MapImpl / SetImpl (ptr points to MapImpl / SetImpl):
@@ -46,8 +46,7 @@
 //!   [ 16] data: Vec<u8>         [ ..] rc: AtomicU32, magic: u32 ("PBYT")
 //!
 //! PithByteBuffer (`#[repr(C)]`, single-owner mutable buffer; inline `write_word`):
-//!   [  0] data_ptr: *mut u8     [  8] data_len: usize
-//!   [ 16] data_cap: usize       [ 24] magic: u32 ("PBUF")
+//!   [  0] data: VecParts<u8> (ptr, len, cap)   [ 24] magic: u32 ("PBUF")
 //!
 //! SyncHeader / TaggedChannel (ptr points to header):
 //!   [  0] magic: u32, rc: AtomicUsize, payload
@@ -77,6 +76,12 @@
 //! - `PITH_RUNTIME_SWITCHES: AtomicU8` (`switches`): settled once before `main`;
 //!   read by generated inline struct retain/release fast paths to verify
 //!   `LOCAL_COUNTS` is enabled and no diagnostic/GC hook is active.
+//! - `PITH_ALONE: AtomicBool` (`threads`): true until the runtime starts a second
+//!   thread, and never again after that; read by generated string retains and
+//!   releases, which update the count in place while it holds.
+//! - `PITH_UNIT_VARIANTS: [UnitVariant; 256]` (`runtime_core::unit_variant`): the
+//!   value of an enum variant without fields, for each tag. Generated code uses the
+//!   address of an entry's tag as the value.
 //! - `pith_runtime_start` (`stack_guard`): emitted at the start of `main` to
 //!   arm stack-overflow guards and signal handlers.
 //! - `ResultPair` (`ffi_util`): `#[repr(C)] { is_ok: i64, payload: i64 }`
@@ -118,7 +123,7 @@ pub use crate::bytes::{
 pub use crate::child_kind;
 pub use crate::collections::list::{
     LIST_HANDLE_ALIGN, LIST_IMPL_ELEM_SIZE_OFFSET, LIST_IMPL_TYPE_TAG_OFFSET,
-    LIST_IMPL_VALUES8_LEN_OFFSET, LIST_IMPL_VALUES8_PTR_OFFSET, LIST_MAGIC,
+    LIST_IMPL_VALUES8_CAP_OFFSET, LIST_IMPL_VALUES8_LEN_OFFSET, LIST_IMPL_VALUES8_PTR_OFFSET, LIST_MAGIC,
     LIST_TYPE_TAG_PRIMITIVE,
 };
 pub use crate::runtime_core::{
@@ -131,10 +136,11 @@ pub use crate::runtime_core::{
     PITH_CLOSURE_ENV_SLOTS, STRUCT_DEAD_MASK, STRUCT_DEAD_OFFSET, STRUCT_DTOR_FROM_DATA,
     STRUCT_DTOR_GUARD, STRUCT_DTOR_OFFSET, STRUCT_FLAGS_FROM_DATA, STRUCT_HEADER, STRUCT_MAGIC,
     STRUCT_MAGIC_FROM_DATA, STRUCT_SHARED_MASK, STRUCT_SIZE_OFFSET, STRUCT_STRONG_FROM_DATA,
-    STRUCT_STRONG_OFFSET, STRUCT_WEAK_OFFSET,
+    STRUCT_STRONG_OFFSET, STRUCT_WEAK_OFFSET, UNIT_VARIANTS, UNIT_VARIANT_SIZE,
 };
 pub use crate::switches::{
-    LOCAL_COUNTS as SWITCH_LOCAL_COUNTS, STRUCT_RELEASE_FAST_MASK as SWITCH_STRUCT_RELEASE_FAST_MASK,
+    CSTRING_HOOKS as SWITCH_CSTRING_HOOKS, LOCAL_COUNTS as SWITCH_LOCAL_COUNTS,
+    STRUCT_RELEASE_FAST_MASK as SWITCH_STRUCT_RELEASE_FAST_MASK,
     STRUCT_RETAIN_FAST_MASK as SWITCH_STRUCT_RETAIN_FAST_MASK,
 };
 
@@ -245,8 +251,8 @@ mod tests {
 
     /// Every symbol in `runtime_functions.txt` must exist as a `#[no_mangle] extern "C" fn`
     /// in `runtime/src/` with matching arity, and every `#[no_mangle] extern "C" fn`
-    /// in `runtime/src/` must be accounted for in `runtime_functions.txt` (or the explicit
-    /// test-only allowlist below).
+    /// in `runtime/src/` must be accounted for in `runtime_functions.txt`, a `declare` in
+    /// the llvm backend's prelude, or the explicit test-only allowlist below.
     #[test]
     fn abi_exports_match_runtime_functions_txt() {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -254,11 +260,12 @@ mod tests {
         let abi_dir = manifest_dir.join("abi");
         let funcs_txt =
             std::fs::read_to_string(abi_dir.join("runtime_functions.txt")).expect("read abi");
-
+        let prelude =
+            std::fs::read_to_string(manifest_dir.join("../backend/llvm/src/prelude.ll"))
+                .expect("read prelude");
         let exports = scan_runtime_exports(&src_dir);
-        let mut declared_syms: BTreeMap<String, usize> = BTreeMap::new();
-        let mut missing = Vec::new();
-        let mut arity_mismatch = Vec::new();
+        // each declared symbol, its arity and where it is declared
+        let mut declared: Vec<(&str, usize, String)> = Vec::new();
 
         for (lineno, raw) in funcs_txt.lines().enumerate() {
             let line = raw.trim();
@@ -278,10 +285,25 @@ mod tests {
             } else {
                 parts[2].split(',').count()
             };
-            declared_syms.insert(sym.to_string(), abi_arity);
-            match exports.get(sym) {
-                None => missing.push(format!("{sym} (line {})", lineno + 1)),
-                Some((file, rust_arity)) if *rust_arity != abi_arity => {
+            declared.push((sym, abi_arity, format!("line {}", lineno + 1)));
+        }
+        for line in prelude.lines().filter(|l| l.starts_with("declare ")) {
+            let Some((sym, rest)) = line.split_once('@').and_then(|(_, l)| l.split_once('(')) else {
+                continue;
+            };
+            if !sym.starts_with("pith_") {
+                continue; // an llvm intrinsic
+            }
+            let params = rest.split_once(')').map_or(rest, |(params, _)| params);
+            declared.push((sym, count_params(params), "prelude.ll".into()));
+        }
+
+        let mut missing = Vec::new();
+        let mut arity_mismatch = Vec::new();
+        for (sym, abi_arity, at) in &declared {
+            match exports.get(*sym) {
+                None => missing.push(format!("{sym} ({at})")),
+                Some((file, rust_arity)) if rust_arity != abi_arity => {
                     arity_mismatch.push(format!(
                         "{sym} ({file}): rust arity={rust_arity}, abi arity={abi_arity}"
                     ));
@@ -290,29 +312,29 @@ mod tests {
             }
         }
 
-        // Test-only `extern "C"` exports explicitly exempt from `runtime_functions.txt`.
+        // Test-only `extern "C"` exports, which nothing declares.
         let allowlist: BTreeSet<&str> = ["pith_green_cross_thread_probe"].into_iter().collect();
         let undeclared: Vec<String> = exports
             .iter()
             .filter(|(sym, _)| {
-                !declared_syms.contains_key(sym.as_str()) && !allowlist.contains(sym.as_str())
+                !declared.iter().any(|(name, ..)| name == sym) && !allowlist.contains(sym.as_str())
             })
             .map(|(sym, (file, _))| format!("{sym} ({file})"))
             .collect();
 
         assert!(
             missing.is_empty(),
-            "symbols declared in runtime_functions.txt but missing in runtime/src:\n  {}",
+            "symbols declared for generated code but missing in runtime/src:\n  {}",
             missing.join("\n  ")
         );
         assert!(
             arity_mismatch.is_empty(),
-            "arity mismatch between runtime_functions.txt and runtime/src:\n  {}",
+            "arity mismatch between a declaration and runtime/src:\n  {}",
             arity_mismatch.join("\n  ")
         );
         assert!(
             undeclared.is_empty(),
-            "#[no_mangle] extern \"C\" fns in runtime/src absent from runtime_functions.txt:\n  {}",
+            "#[no_mangle] extern \"C\" fns in runtime/src that nothing declares:\n  {}",
             undeclared.join("\n  ")
         );
     }

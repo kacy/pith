@@ -243,6 +243,12 @@ fn compile_err_for_ir(ir: &str) -> String {
     result.err().expect("compile error").to_string()
 }
 
+#[test]
+fn a_reference_to_a_string_that_is_not_there_is_an_error() {
+    let error = compile_err_for_ir("func main 0 int\nstrref 1 nowhere\nret 1\nendfunc\n");
+    assert!(error.contains("no string nowhere for main"), "{error}");
+}
+
 fn compile_ok_for_ir(ir: &str) {
     let mut codegen = crate::create_codegen().expect("create codegen");
     let runtime_funcs = HashMap::new();
@@ -2272,6 +2278,23 @@ fn int_leading_zeros_inlines_to_clz() {
         !clif.contains(" = call "),
         "pith_int_leading_zeros must have zero runtime calls:\n{clif}"
     );
+}
+
+/// Only a tag that is known here and has a constant saves the call.
+#[test]
+fn a_unit_variant_is_an_address_when_its_tag_has_a_constant() {
+    for (tag, is_constant) in [
+        ("iconst 1 0", true),
+        ("iconst 1 255", true),
+        ("iconst 1 256", false),
+        ("iconst 1 -1", false),
+        ("load 1 x", false),
+    ] {
+        let body = [tag, "call 2 pith_unit_variant struct:E 1 1", "ret 2"];
+        let clif = compile_test_fn(&["x"], &body).display().to_string();
+        assert_eq!(clif.contains("symbol"), is_constant, "{tag}:\n{clif}");
+        assert_eq!(!clif.contains(" = call "), is_constant, "{tag}:\n{clif}");
+    }
 }
 
 #[test]

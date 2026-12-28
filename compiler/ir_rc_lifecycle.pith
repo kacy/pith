@@ -4,19 +4,18 @@
 from ast import Node, get_node, node_child, node_child_count, node_kind, node_value
 from checker import c_argument_widens_to_optional, c_get_expr_type, c_ident_is_shadowed_alias, c_is_interface_value_type, c_result_widening_target
 from types import get_type_info
-from return_paths import statement_always_diverges, statement_always_leaves
+from return_paths import statement_always_diverges
 from ir_ast_helpers import ir_is_binding_kind
 from ir_common import ir_collect_bind_parts, ir_push_string
 from ir_metadata import ir_is_string_returning_method, ir_is_void_method, ir_method_emit_name
-from ir_count_marks import ir_count_mark_name
 from ir_builder import ir_builder_clear_emitted_stores, ir_builder_has_emitted_store, ir_builder_mark_emitted_store, ir_emit, ir_label, ir_reg, ir_zero_reg
-from ir_state import ir_active_fn_bindings, ir_borrowed_pat_binds, ir_boxed_enums, ir_break_stack, ir_count_marks, ir_current_func_returns_result, ir_defer_is_err, ir_defer_nodes, ir_emitting_main_body, ir_fn_arg_lambda_symbols, ir_func_result_ok_kinds, ir_func_returns, ir_generic_spec_fn_bindings, ir_generic_specialization_by_symbol, ir_generic_specialization_keys, ir_generic_specialization_names, ir_generic_specialization_subst_tids, ir_generic_specialization_type_lists, ir_getter_consumed_idx, ir_global_slot_names, ir_inflight_drop, ir_inflight_kinds, ir_inflight_loop_base_stack, ir_inflight_pop, ir_inflight_push, ir_inflight_regs, ir_kinded_rc_binds, ir_kinded_release_symbol, ir_local_sym, ir_loop_iter_kinds, ir_loop_iter_vars, ir_loop_var_slot, ir_module_aliases, ir_module_count, ir_prepass_subject_tids, ir_rc_local_kinds, ir_rc_locals, ir_rc_prologue_captures, ir_result_arg_release_sigs, ir_result_unshare_sigs, ir_return_moved_names, ir_stack_closure_names, ir_stack_closure_regs, ir_stack_tuple_names, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_task_owner_locals, ir_threadlocal_kinds, ir_tuple_cascade_names, ir_tuple_cascade_sigs, ir_tuple_local_tid, ir_tuple_stack_cascade_sigs, ir_untracked_rc_binds, ir_var_regs, ir_weak_capture_names, ir_loop_head_depth
+from ir_state import ir_active_fn_bindings, ir_assigned_field_names, ir_borrowed_pat_binds, ir_boxed_enums, ir_break_stack, ir_current_func_returns_result, ir_defer_is_err, ir_defer_nodes, ir_emitting_main_body, ir_fn_arg_lambda_symbols, ir_func_result_ok_kinds, ir_func_returns, ir_generic_spec_fn_bindings, ir_generic_specialization_by_symbol, ir_generic_specialization_keys, ir_generic_specialization_names, ir_generic_specialization_subst_tids, ir_generic_specialization_type_lists, ir_getter_consumed_idx, ir_global_slot_names, ir_inflight_drop, ir_inflight_kinds, ir_inflight_loop_base_stack, ir_inflight_pop, ir_inflight_push, ir_inflight_regs, ir_kinded_rc_binds, ir_kinded_release_symbol, ir_lasting_field_receivers, ir_local_sym, ir_loop_head_depth, ir_loop_iter_kinds, ir_loop_iter_vars, ir_loop_var_slot, ir_module_aliases, ir_module_count, ir_prepass_subject_tids, ir_rc_local_kinds, ir_rc_locals, ir_rc_prologue_captures, ir_result_arg_release_sigs, ir_result_unshare_sigs, ir_return_moved_names, ir_stack_closure_names, ir_stack_closure_regs, ir_stack_tuple_names, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_task_owner_locals, ir_threadlocal_kinds, ir_tuple_cascade_names, ir_tuple_cascade_sigs, ir_tuple_local_tid, ir_tuple_stack_cascade_sigs, ir_untracked_rc_binds, ir_var_regs, ir_weak_capture_names
 from ir_types import ir_checked_type, ir_is_declared_callable, ir_lookup_name_type, ir_rc_kind, ir_resolve_type_hint, ir_struct_field_default_node, ir_type_from_tid
 from ir_symbols import ResolvedCallee, ir_ident_callee, ir_is_generic_function_name, ir_plain_method_name, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node
 from ir_primitives import ir_call_arg_expr_index, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_label, ir_emit_opt_shell_release, ir_emit_result_value_field, ir_kind_is_struct_header, ir_kinded_code, ir_kinded_release_slot, ir_kinded_tag_slot, ir_rc_release_enabled, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind, ir_string_release_reg
 from ir_match_emit import ir_match_pattern_allows_owned_pin, ir_match_pattern_keeps_subject_free, ir_match_tuple_element_kinds, ir_variant_pattern_kinds_for
 from ir_storage_emit import ir_begin_func_local_names, ir_begin_func_local_names_nodes, ir_emit_local_slot_load, ir_emit_name_load, ir_emit_name_store, ir_name_is_func_local, ir_name_is_threadlocal, ir_tls_key
-from ir_type_infer import ir_call_returns_pair, ir_callee_uses_result_abi, ir_expr_result_kind, ir_generic_name_unresolved, ir_infer_type, ir_interface_coercion, ir_lookup_impl_method_for, ir_method_call_arg_expr, ir_method_call_is_closure_field, ir_method_receiver_type, ir_qualified_enum_name, ir_result_ok_kind_for_expr, ir_string_lit_single_byte, ir_struct_field_is_weak, ir_substitute_type_name, ir_variant_receiver_enum_name
+from ir_type_infer import ir_call_returns_pair, ir_callee_uses_result_abi, ir_expr_result_kind, ir_generic_name_unresolved, ir_infer_type, ir_interface_coercion, ir_lookup_impl_method_for, ir_method_call_arg_expr, ir_method_call_is_closure_field, ir_method_receiver_type, ir_result_ok_kind_for_expr, ir_string_lit_single_byte, ir_struct_field_is_weak, ir_substitute_type_name, ir_variant_receiver_enum_name
 from ir_analysis import IrBodyNameStats, ir_collect_body_name_stats, ir_collect_lambda_parts, ir_count_name_nodes, ir_ident_is_function_value, ir_index_stores_plain_word, ir_is_storage_keeper, ir_lambda_reads_uncounted, ir_node_type_may_drop, ir_reads_mutable_global, ir_result_arg_release_helper_name, ir_result_unshare_helper_name, ir_select_arm_returns_binding, ir_subtree_assigns_name, ir_subtree_binds_name, ir_subtree_keeps_storage, ir_tuple_cascade_helper_name, ir_tuple_cascade_signature, ir_tuple_local_has_rc_payload, ir_tuple_stack_cascade_helper_name, ir_tuple_tids_same_shape, ir_tuple_uses_all_safe, ir_type_name_may_drop, ir_value_mentions_name
 
 # release an in-flight register by the kind it went in with. `result:TID` is a
@@ -345,12 +344,10 @@ pub fn ir_expr_is_borrowed(idx: Int) -> Bool:
             return false
         return not ir_string_method_returns_fresh(mname)
     # a payload-free variant written bare (`Holder.Empty`, or the alias-
-    # qualified `mod.Holder.Empty`) parses as a field access but mints a
-    # fresh box (the field-access emitters route it to ir_emit_variant_alloc).
-    # a field read is a borrow; this is not, and classifying it as one made
-    # every return, bind and argument of a bare variant retain a count the
-    # box already held. `return Holder.Empty` leaked one box per call, on
-    # every boxed enum in the language.
+    # qualified `mod.Holder.Empty`) parses as a field access but is a value of
+    # its own (the field-access emitters route it to ir_emit_variant_alloc). it
+    # is a constant that counts leave alone, so owned is right and saves the
+    # retain that a borrow would get.
     if node.kind == "field_access" and ir_field_access_is_bare_variant(idx):
         return false
     # a field read off an owned temporary receiver hands back a retained value
@@ -1333,6 +1330,11 @@ pub fn ir_untrack_rc_locals(names: List[String]):
 # a binding of a threadlocal string global, `input := parser_input`, also
 # qualifies under the same rules, except that loops are allowed: the value
 # lives in this task's own slot, which nothing outside the range can reach.
+#
+# a struct field, `data := self.data`, qualifies the same way, loops included.
+# when the field lasts the whole call (ir_field_lasts_the_call), nothing the
+# later statements run can drop the value, so any code may follow. a closure
+# or a task takes a count of its own on what it captures.
 fn ir_borrowed_element_binds(body_idx: Int, stats: IrBodyNameStats) -> List[String]:
     mut names: List[String] := []
     if body_idx >= 0:
@@ -1346,19 +1348,8 @@ fn ir_collect_borrowed_element_binds(idx: Int, stats: IrBodyNameStats, names: Li
     for i in 0..node.children.len():
         child := node.children[i]
         if ir_bind_can_borrow_element(node, i, stats):
-            parts := ir_collect_bind_parts(get_node(child))
-            names.push(parts.name)
-            if ir_count_marks:
-                ir_emit("mark borrow {ir_count_mark_name(parts.name)} {ir_borrow_source_name(parts.val_idx)}")
+            names.push(ir_collect_bind_parts(get_node(child)).name)
         ir_collect_borrowed_element_binds(child, stats, names)
-
-# the name a borrowed binding reads from: `xs` of `xs[i]` and of `xs.items`
-fn ir_borrow_source_name(val_idx: Int) -> String:
-    val := get_node(val_idx)
-    if val.kind == "ident":
-        return val.value
-    base := get_node(val.children[0])
-    return if base.kind == "self": "self" else: base.value
 
 # true when the binding at `block.children[pos]` qualifies under the rules
 # listed at ir_borrowed_element_binds. the closing count is what proves the
@@ -1380,6 +1371,7 @@ fn ir_bind_can_borrow_element(block: Node, pos: Int, stats: IrBodyNameStats) -> 
     val := get_node(parts.val_idx)
     mut src := ""
     mut loops_ok := false
+    mut lasts := false
     if val.kind == "ident" and (local_kind == "string" or local_kind == "bytes") and ir_name_is_threadlocal(val.value) and ir_threadlocal_kinds[ir_tls_key(val.value)] == local_kind:
         # a threadlocal string: no other thread or task can reach this task's
         # slot, so only code in the range below could replace the value, and
@@ -1402,6 +1394,13 @@ fn ir_bind_can_borrow_element(block: Node, pos: Int, stats: IrBodyNameStats) -> 
         if ir_rc_local_kind(src).len() == 0 and not ir_var_regs.contains_key(src):
             return false
         loops_ok = true
+        lasts = get_type_info(c_get_expr_type(val.children[0])).kind == "struct" and ir_field_lasts_the_call(src, val.value)
+        # a generic body is lowered once for each set of types, so the answer
+        # from the last time does not stand
+        if lasts:
+            ir_lasting_field_receivers.add(val.children[0])
+        else:
+            ir_lasting_field_receivers.remove(val.children[0])
     else:
         if val.kind != "index" or val.children.len() < 2 or ir_expr_is_fresh_string_index(parts.val_idx):
             return false
@@ -1413,18 +1412,33 @@ fn ir_bind_can_borrow_element(block: Node, pos: Int, stats: IrBodyNameStats) -> 
             return false
         if ir_rc_local_kind(src).len() == 0 and not ir_var_regs.contains_key(src):
             return false
-    if ir_count_name_nodes(parts.val_idx, name) > 0:
+    # the field in `data := self.data` shares the name without reading it
+    reads_itself := if val.kind == "field_access": src == name else: ir_count_name_nodes(parts.val_idx, name) > 0
+    if reads_itself:
         return false
-    if stats.assigned.contains_key(name):
+    if not lasts and stats.assigned.contains_key(name):
         return false
     mut in_range := 0
     mut j := pos + 1
     while j < block.children.len():
-        if not ir_borrow_range_is_safe(block.children[j], src, loops_ok):
+        later := block.children[j]
+        if not lasts and not ir_borrow_range_is_safe(later, src, loops_ok):
             return false
-        in_range = in_range + ir_count_name_nodes(block.children[j], name)
+        in_range = in_range + ir_count_name_nodes(later, name)
         j += 1
     return stats.name_counts.get_default(name, 0) == ir_count_name_nodes(block.children[pos], name) + in_range
+
+# true when the value in `src.field` stays alive for the whole call: `src` is a
+# parameter this body never assigns, so the caller's count keeps the struct,
+# and nothing in the program assigns a field of that name, so the struct keeps
+# the value. a lambda's captures sit in the same table as its parameters, but
+# their counts belong to the closure, so a lambda body doesn't qualify.
+fn ir_field_lasts_the_call(src: String, field: String) -> Bool:
+    if ir_var_regs.contains_key("__closure") or not ir_var_regs.contains_key(src):
+        return false
+    if ir_rc_local_kind(src).len() > 0 or ir_name_is_kinded(src):
+        return false
+    return not ir_assigned_field_names.contains(field)
 
 fn ir_borrow_range_is_safe(idx: Int, src: String, loops_ok: Bool) -> Bool:
     node := get_node(idx)
@@ -3105,8 +3119,8 @@ pub fn ir_optional_subject_is_owned(idx: Int) -> Bool:
         return true
     if ir_is_branching_expr_kind(kind):
         return not ir_expr_is_borrowed(idx)
-    # a bare boxed-enum variant mints a fresh box (ir_emit_variant_alloc), and
-    # a field read off an owned temporary (`counted().0`, `make_box().opt`)
+    # a bare boxed-enum variant is a value of its own (ir_emit_variant_alloc),
+    # and a field read off an owned temporary (`counted().0`, `make_box().opt`)
     # takes a count on the extracted field before freeing the temporary
     # (ir_release_owned_field_receiver). both arrive owned.
     if kind == "field_access":

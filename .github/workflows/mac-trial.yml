@@ -16,6 +16,5 @@ jobs:
           for t in test_empty_write_contract test_runtime_result_pairs test_os_followup test_process_command; do
             gtimeout 60 ./target/release/pith run tests/cases/$t.pith </dev/null 2>&1 | diff - tests/expected/$t.txt && echo "ok $t"
           done || true
-          awk '/^fn main/{m=1} m && /^    [a-z]/ && !/^    return/{print "    print_err(\"line " NR "\")"} {print}' tests/cases/test_oauth2_flows.pith > tests/cases/trial_oauth2.pith
-          for i in 1 2 3; do gtimeout 60 ./target/release/pith run tests/cases/trial_oauth2.pith </dev/null 2>&1 | tail -4; echo "-- $i"; done || true
+          for i in $(seq 1 40); do gtimeout 60 ./target/release/pith run tests/cases/test_oauth2_flows.pith </dev/null 2>&1 | tail -1 & [ $((i % 4)) = 0 ] && wait; done | sort | uniq -c || true
           uname -a; openssl version || true

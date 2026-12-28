@@ -1,4 +1,4 @@
-.PHONY: doc-examples-check sanitize-asan sanitize-asan-only sanitize-tsan sanitize-tsan-only pithgen-sanitize check-tls-barriers tls-live-interop tls-go-interop tls-rustls-interop tls-bogo tls-bogo-gate pithgen-check build self-host self-host-ir-driver bootstrap bootstrap-verify bootstrap-ir-checks bootstrap-ir-checks-only bootstrap-ir-fixed-point bootstrap-ir-fixed-point-only bootstrap-ir-invariants bootstrap-ir-invariants-only run-examples run-examples-self run-examples-self-only run-regressions run-regressions-only run-regressions-self run-regressions-self-only run-live-websocket-tests run-live-websocket-tests-self-only db-live-tests parity-examples parity-examples-only check-parse-invalid check-parse-invalid-only check-parse-invalid-self-host check-parse-invalid-self-host-only check-invalid check-invalid-only check-invalid-self-host check-invalid-self-host-only cli-regressions cli-regressions-only cli-regressions-self cli-regressions-self-only package-regressions package-regressions-only test-runner-goldens test-runner-goldens-only abort-goldens abort-goldens-only ir-contract-regressions ir-contract-regressions-only test-std-self test-std-self-only test-self-host-only test-fast-self status-audit check-no-panics check-test-ports safety-check fuzz-check fuzz green-smoke green-threadlocal green-pingpong green-producer-consumer green-waitgroup green-mutex green-semaphore green-barrier green-await-fanin green-echo green-starvation green-pool-wake green-pinned-fairness green-preempted-fairness green-fresh-fairness green-edge-waits green-tests verify-green-corpus verify-green-corpus-only build-corpus-bins-only verify-osthread-corpus verify-osthread-corpus-only docsite docsite-check lsp-check lsp-check-only diag-check diag-check-only input-limits-check input-limits-check-only zstd-pure-bench zstd-encode-check memcheck memcheck-only leak-check leak-check-only run-regressions-result-box-only memcheck-result-box memcheck-result-box-only leak-check-result-box-only check-bootstrap-seed smoke-bootstrap-seed test clean fuzz-surfaces-check fuzz-runtime-check fuzz-surfaces llvm-check llvm-driver llvm-versions-check count-checker loom-check pithgen-leak count-marks-check-only purl-check cli-tools-check apic-check gzip-interop-check logscan-check parq-check protogen-check rc-check-only refresh-bootstrap-seed sitegen-check test-cycle-gc validate-ir-contract-only zstd-interop-check zstd-pure-check
+.PHONY: doc-examples-check sanitize-asan sanitize-asan-only sanitize-tsan sanitize-tsan-only pithgen-sanitize check-tls-barriers tls-live-interop tls-go-interop tls-rustls-interop tls-bogo tls-bogo-gate pithgen-check build self-host self-host-ir-driver bootstrap bootstrap-verify bootstrap-ir-checks bootstrap-ir-checks-only bootstrap-ir-fixed-point bootstrap-ir-fixed-point-only bootstrap-ir-invariants bootstrap-ir-invariants-only run-examples run-examples-self run-examples-self-only run-regressions run-regressions-only run-regressions-self run-regressions-self-only run-live-websocket-tests run-live-websocket-tests-self-only db-live-tests parity-examples parity-examples-only check-parse-invalid check-parse-invalid-only check-parse-invalid-self-host check-parse-invalid-self-host-only check-invalid check-invalid-only check-invalid-self-host check-invalid-self-host-only cli-regressions cli-regressions-only cli-regressions-self cli-regressions-self-only package-regressions package-regressions-only test-runner-goldens test-runner-goldens-only abort-goldens abort-goldens-only ir-contract-regressions ir-contract-regressions-only test-std-self test-std-self-only test-self-host-only test-fast-self status-audit check-no-panics check-test-ports safety-check fuzz-check fuzz green-smoke green-threadlocal green-pingpong green-producer-consumer green-waitgroup green-mutex green-semaphore green-barrier green-await-fanin green-echo green-starvation green-pool-wake green-pinned-fairness green-preempted-fairness green-fresh-fairness green-edge-waits green-tests verify-green-corpus verify-green-corpus-only build-corpus-bins-only verify-osthread-corpus verify-osthread-corpus-only docsite docsite-check lsp-check lsp-check-only diag-check diag-check-only input-limits-check input-limits-check-only zstd-pure-bench zstd-encode-check memcheck memcheck-only leak-check leak-check-only run-regressions-result-box-only memcheck-result-box memcheck-result-box-only leak-check-result-box-only check-bootstrap-seed smoke-bootstrap-seed test clean fuzz-surfaces-check fuzz-runtime-check fuzz-surfaces llvm-check llvm-driver backend-tests count-checker loom-check pithgen-leak count-marks-check-only purl-check cli-tools-check apic-check gzip-interop-check logscan-check parq-check protogen-check rc-check-only refresh-bootstrap-seed sitegen-check test-cycle-gc validate-ir-contract-only zstd-interop-check zstd-pure-check
 
 
 # prints a bounded account of a failed regression case: exit status, the
@@ -924,9 +924,9 @@ fuzz-check: build
 llvm-check: build self-host-ir-driver
 	@bash tooling/llvm_check.sh
 
-# the llvm backend's rust and pith versions, which have to agree byte for byte.
-llvm-versions-check: build self-host-ir-driver
-	@bash tooling/llvm_versions_check.sh
+# the unit tests of the llvm backend, the count checker and the ir reader.
+backend-tests: build self-host-ir-driver
+	@bash tooling/backend_tests.sh
 
 # open-ended fuzzing: generated + corpus mutation. pass --count / --seed
 # to explore. known findings live in the bulletproof plan; use this to
@@ -1733,10 +1733,8 @@ validate-ir-contract-only:
 # docs/ir-contract.md). a golden program pins the marks themselves, and over
 # the corpus the ir with its marks taken out must be exactly the ir a run
 # without the variable emits, so the marks can't change the generated code.
-# the same marked ir then goes through the rust and the pith version of the
-# checker. a difference between the two fails the target, and so does a function
-# they find unbalanced or can't settle, or a borrow a write can drop. it runs the
-# unit tests of the pith version first.
+# the same marked ir then goes through the checker. a function that it finds
+# unbalanced or can't settle fails the target, and so does a borrow a write can drop.
 count-marks-check-only:
 	@bash tooling/ir_corpus_check.sh count-marks
 
@@ -2205,15 +2203,13 @@ cli-regressions-only:
 	if [ $$insp_api_st -eq 0 ] && echo "$$insp_api" | grep -q "pub fn hello" && [ $$insp_files_st -eq 0 ] && echo "$$insp_files" | grep -q "lib.pith"; then pass=$$((pass+1)); echo "ok   package inspect --api/--files without pkg name"; else echo "FAIL package inspect flags ($$insp_api_st $$insp_files_st)"; echo "$$insp_api"; echo "$$insp_files"; fail=$$((fail+1)); fi; \
 	details=$$(cat tests/count_marks/findings.expected); \
 	short=$$(grep -v -e '^  join: ' -e '^  undecided fn: ' tests/count_marks/findings.expected); \
-	for checker in "-u PITH_COUNT_CHECKER" PITH_COUNT_CHECKER=rust; do \
-		for mode in 1 2 only; do \
-			if [ $$mode = 2 ]; then want=$$details; else want=$$short; fi; \
-			set +e; \
-			out=$$(env $$checker PITH_CHECK_COUNTS=$$mode ./target/release/pith build-ir tests/count_marks/findings.ir "$$tmpdir/findings" 2>&1); \
-			status=$$?; \
-			set -e; \
-			case "$$mode $$status $$out" in "1 0 "*"$$want"* | "2 0 "*"$$want"* | "only 1 "*"$$want"*"stopped after the count check"*) pass=$$((pass+1)); echo "ok   count check $$mode ($$checker)";; *) echo "FAIL count check $$mode ($$checker), exit $$status: $$out"; fail=$$((fail+1));; esac; \
-		done; \
+	for mode in 1 2 only; do \
+		if [ $$mode = 2 ]; then want=$$details; else want=$$short; fi; \
+		set +e; \
+		out=$$(env -u PITH_COUNT_CHECKER PITH_CHECK_COUNTS=$$mode ./target/release/pith build-ir tests/count_marks/findings.ir "$$tmpdir/findings" 2>&1); \
+		status=$$?; \
+		set -e; \
+		case "$$mode $$status $$out" in "1 0 "*"$$want"* | "2 0 "*"$$want"* | "only 1 "*"$$want"*"stopped after the count check"*) pass=$$((pass+1)); echo "ok   count check $$mode";; *) echo "FAIL count check $$mode, exit $$status: $$out"; fail=$$((fail+1));; esac; \
 	done; \
 	for checker in /nonexistent /bin/false /bin/true; do \
 		set +e; \

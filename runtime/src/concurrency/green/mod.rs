@@ -185,6 +185,8 @@ thread_local! {
     /// the task that C called back from (see `callback.rs`). `CURRENT_TASK` is `None`
     /// for that long.
     static SUSPENDED_TASK: Cell<Option<TaskId>> = const { Cell::new(None) };
+    /// the task that waits while this pool thread runs a part of it (see `Errand`).
+    static AWAY_TASK: Cell<Option<TaskId>> = const { Cell::new(None) };
 }
 
 // ---------------------------------------------------------------------------
@@ -246,6 +248,42 @@ pub(crate) fn current_task() -> Option<TaskId> {
 #[inline(never)]
 pub(crate) fn running_task() -> Option<TaskId> {
     current_task().or_else(|| SUSPENDED_TASK.with(|c| c.get()))
+}
+
+/// the green task whose code this thread runs: `running_task()`, or the one that a pool
+/// thread has an errand for. what the code makes and its thread-locals are that task's.
+#[inline(never)]
+pub(crate) fn task_of_code() -> Option<TaskId> {
+    running_task().or_else(|| AWAY_TASK.with(|c| c.get()))
+}
+
+/// a part of a task that a pool thread runs, while the task waits for it.
+pub(crate) struct Errand {
+    task: TaskId,
+    tls: *mut TlsMap,
+}
+
+// SAFETY: the map belongs to the task, which touches nothing before the errand is done.
+unsafe impl Send for Errand {}
+
+impl Errand {
+    /// for the calling task.
+    pub(crate) fn new(task: TaskId) -> Self {
+        Errand {
+            task,
+            tls: current_task_tls().unwrap_or(std::ptr::null_mut()),
+        }
+    }
+
+    /// run it on this thread. what waits in it blocks the thread, as in a callback.
+    #[inline(never)]
+    pub(crate) fn run(self, work: impl FnOnce()) {
+        let (task, tls) = swap_task_identity(None, self.tls);
+        AWAY_TASK.with(|c| c.set(Some(self.task)));
+        work();
+        AWAY_TASK.with(|c| c.set(None));
+        swap_task_identity(task, tls);
+    }
 }
 
 /// what this thread was doing when C called a function of the program.
@@ -376,7 +414,7 @@ pub(super) fn swap_task_identity(
 #[cfg_attr(any(pith_asan, pith_tsan, not(target_os = "linux")), inline(never))]
 #[cfg_attr(not(any(pith_asan, pith_tsan, not(target_os = "linux"))), inline)]
 pub(crate) fn current_task_tls() -> Option<*mut TlsMap> {
-    running_task()?;
+    task_of_code()?;
     let ptr = crate::runtime_core::tls::active_tls_map();
     if ptr.is_null() {
         None

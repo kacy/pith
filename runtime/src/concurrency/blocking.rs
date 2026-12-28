@@ -22,13 +22,11 @@
 //!
 //! ## what may cross to a pool thread
 //!
-//! plain owned data, and nothing else. pith handles are not thread-agnostic
-//! (the struct pool is a thread-local freelist and there is other thread-local
-//! state besides), so a handle allocated on a pool thread and later freed by
-//! the task's worker would cross freelists, silently. jobs therefore return a
-//! `Vec<u8>`, an `i64`, a `bool`, a `std::fs::File`: things the OS or the
-//! global allocator owns. every pith-visible value is built afterwards, back on
-//! the calling task's thread.
+//! a job of the runtime's takes and returns plain owned data: a `Vec<u8>`, an `i64`, a
+//! `bool`. it can't use pith values, since the thread has none of what those need: no
+//! thread-locals, no place in the cycle collector's rendezvous. every pith-visible value is
+//! built afterwards, back on the calling task's thread. `run_program` sets all of that up,
+//! for a job that is code of the program.
 //!
 //! ## one implementation, one pool per kind of work
 //!
@@ -69,6 +67,33 @@ where
     match pool.place() {
         Place::Here(_here) => contained(work),
         Place::Pool(task) => hand_over(pool, task, work),
+    }
+}
+
+/// run a part of the program that makes many system calls, like `run` runs one.
+///
+/// on a pool thread it is still the task's own code, with its thread-locals, and the task
+/// waits for it. so nothing else touches its values meanwhile, and they may cross. it can
+/// wait for anything, as long as the pool has threads for the others.
+pub(crate) fn run_program(pool: &'static Pool, work: impl FnOnce() + Send + 'static) {
+    match pool.place() {
+        Place::Here(here) => {
+            // the thread runs the program, so it isn't away from the cycle collector
+            drop(here);
+            let suspended = green::suspend();
+            work();
+            green::resume(suspended);
+        }
+        Place::Pool(task) => {
+            let errand = green::Errand::new(task);
+            let slot = crate::cycle::mutator_slot_for_spawn();
+            hand_over(pool, task, move || {
+                crate::cycle::adopt_mutator_slot(slot);
+                crate::stack_guard::enter_thread();
+                errand.run(work);
+                crate::cycle::leave_mutators();
+            });
+        }
     }
 }
 

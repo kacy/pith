@@ -397,9 +397,12 @@ The checker is a Pith program, `count_checker`. A release has it in `lib/`. In a
 checkout, `pith` builds it the first time that it is needed, and again when its
 sources change. `PITH_COUNT_CHECKER` names another build of it. The value `rust`
 selects the version in `backend/shared/src/count_check/`, which does the same
-checks. Both versions must print the same report, byte for byte, so a change
-to one goes into the other. The Pith version reads the runtime's ownership table and
-the names of the emitter's helpers from a file that `handoff.rs` writes.
+checks. For IR that the compiler writes, both versions must print the same report, byte
+for byte, so a change to one goes into the other. They can differ on a malformed line,
+such as a call with too few arguments. The Pith version reports the function as
+undecided, and the Rust version may still check it. The Pith version reads the runtime's
+ownership table and the names of the emitter's helpers from a file that `handoff.rs`
+writes.
 
 The build itself never fails on a finding. It does fail when the checker can't be
 started, stops with an error, or prints no report. `make count-marks-check-only`,

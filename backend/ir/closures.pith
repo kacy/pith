@@ -217,7 +217,7 @@ struct Holder:
     variable: String? = none
     ## the line that stores the closure in the variable
     stored: Int = -1
-    ## the lines that clear the variable first
+    ## the lines that clear the variable, before or after
     cleared: List[Int] = []
 
 ## a call that sets a capture of a closure, or reads it.
@@ -243,7 +243,7 @@ impl ClosureView:
         return self.block(line) == self.block(self.made.line) and line > self.made.line
 
     ## the registers and the one variable that hold the closure and nothing else
-    ## but, before it, zero. none when something else could be in them.
+    ## but zero. none when something else could be in them.
     fn holder() -> Holder?:
         held := self.names.held_with(self.made.register)
         if not self.flow.runs(self.made.line) or not all(held.registers, fn(register: String) => self.names.is_written_once(register)):
@@ -300,9 +300,6 @@ impl ClosureView:
     ## be there: it can outlive the function, or the variable that holds it.
     fn lines_only_for_heap() -> List[Int]?:
         if let holder = self.holder():
-            # it may clear the variable on entry, but not later on
-            if not all(holder.cleared, fn(line: Int) => self.block(line) == 0 and self.flow.is_before(line, holder.stored)):
-                return none
             mut extra := holder.cleared.copy()
             mut releases: Set[Int] := {}
             for register in holder.registers:
@@ -317,7 +314,7 @@ impl ClosureView:
                     uses := self.uses_of_result(line, releases)
                     if uses.is_empty():
                         extra.push(line)
-                    elif not self.is_loaded_in_time(line, holder.stored, uses):
+                    elif not self.is_loaded_in_time(line, holder.stored, uses) or self.can_be_cleared(line, holder):
                         return none
                 return extra
             return if self.is_made_before(releases): extra else: none
@@ -348,6 +345,10 @@ impl ClosureView:
         if not self.flow.runs(load):
             return load >= stored
         return self.flow.is_before(stored, load) and all(uses, fn(line: Int) => self.block(line) == self.block(load) and line > load)
+
+    ## whether a load of the closure's variable can find it cleared.
+    fn can_be_cleared(load: Int, holder: Holder) -> Bool:
+        return self.flow.runs(load) and any(holder.cleared, fn(line: Int) => self.flow.runs(line) and self.flow.can_skip(holder.stored, line, load))
 
     ## the captures of a closure that nothing but these lines uses, or none.
     fn captures(holder: Holder) -> Captures?:
@@ -567,6 +568,16 @@ test "a variable cleared again keeps its closure on the heap":
         "callc 4 3 int 1 0; ret 4; endfunc"
     ])
     assert(text.contains("closure_ref 1 adds"))
+
+test "a variable cleared at the end of its block has a closure on the stack":
+    body := "label L0; load 2 g; call 3 makes closure 1 0; store g 3; call 4 pith_closure_release void 1 2; load 5 g; callc 6 5 int 1 0"
+    clear := "load 7 g; iconst 8 0; store g 8; call 9 pith_closure_release void 1 7"
+    start := "func f 1 int; param n word; iconst 1 0; store g 1"
+    text := passes_on([ADDS, MAKES, start, body, clear, "brif 6 L0 L1; label L1; load 10 g; call 11 pith_closure_release void 1 10; ret 6; endfunc"])
+    assert(text.contains("add 6 ") and not text.contains("closure"))
+    # one way to the call goes past the clear and not the store
+    late := "brif 6 L0 L1; label L1; load 10 g; callc 11 10 int 1 0; ret 11; endfunc"
+    assert(passes_on([ADDS, MAKES, start, body, clear, late]).contains("pith_closure_set_env"))
 
 test "a call stays indirect when the closure could be another":
     other := ADDS.replace("adds", "other")

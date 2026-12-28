@@ -107,6 +107,27 @@ impl Flow:
             return first < second
         return not self.reached(start)[end]
 
+    ## whether the function can go from one line to another without `between`.
+    pub fn can_skip(between: Int, first: Int, second: Int) -> Bool:
+        start := self.block_of[first]
+        end := self.block_of[second]
+        skipped := self.block_of[between]
+        if start == end and first < second and not (skipped == start and first < between and between < second):
+            return true
+        if skipped == start and first < between:
+            return false
+        mut seen: Set[Int] := {}
+        mut work := self.after[start].copy()
+        while let block = work.pop():
+            if seen.contains(block):
+                continue
+            seen.add(block)
+            if block == end and not (skipped == end and between < second):
+                return true
+            if block != skipped:
+                work.extend(self.after[block])
+        return false
+
 ## where a function reads and writes each register and variable.
 pub struct Names:
     code: List[Instruction]

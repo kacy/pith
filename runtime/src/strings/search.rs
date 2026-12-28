@@ -912,16 +912,14 @@ mod tests {
     }
 
     #[test]
-    fn cstring_search_and_alias_callers_handle_null_and_invalid_utf8() {
+    fn cstring_search_callers_handle_null_and_invalid_utf8() {
         let invalid = [0xffu8, 0x00];
         let ptr = invalid.as_ptr() as *const i8;
 
         unsafe {
-            assert_eq!(crate::host_fs::pith_fs_write(ptr, b"x\0".as_ptr() as *const i8), 0);
             assert!(crate::ffi_util::unbox_result(crate::process::pith_exec_output(ptr)).is_err());
             assert_eq!(pith_cstring_index_of(std::ptr::null(), ptr), -1);
             assert_eq!(pith_cstring_contains(ptr, b"x\0".as_ptr() as *const i8), 0);
-            assert_eq!(crate::host_fs::pith_is_dir(ptr as i64), 0);
         }
     }
 

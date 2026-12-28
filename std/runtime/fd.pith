@@ -1,0 +1,155 @@
+# std.runtime.fd: open files as the system has them, for the std modules that read and
+# write files.
+#
+# the calls that can wait for a disk or a pipe are `blocking`, so other tasks keep running.
+
+import std.bytes as bytes
+import std.c as c
+
+extern "c":
+    blocking fn read(file: Int32, into: Pointer, count: Int) -> Int
+    blocking fn pread(file: Int32, into: Pointer, count: Int, offset: Int) -> Int
+    blocking fn write(file: Int32, source: Pointer, count: Int) -> Int
+    fn close(file: Int32) -> Int32
+    fn mkdir(path: String, permissions: UInt32) -> Int32
+    fn unlink(path: String) -> Int32
+
+extern "pith":
+    blocking fn pith_file_open(path: String, purpose: Int, permissions: Int) -> Int
+    fn pith_file_info(file: Int, path: Pointer, what: Int) -> Int
+
+# error codes, which are the same on every system
+EINTR := 4
+ENOSPC := 28
+
+# the most that one call reads or writes. macos refuses 2 GiB.
+pub LARGEST_CALL := 1073741824
+
+## the place in a file where the last read stopped, for `read_into`.
+pub NEXT := -1
+
+## what to open a file for, as the runtime numbers it: read a file that is there, ...
+pub READ := 0
+## ... the same, without waiting for the other end of a pipe, ...
+pub READ_NOW := 1
+## ... empty the file, or create it, ...
+pub WRITE := 2
+## ... write to the end of the file, or create it, ...
+pub APPEND := 3
+## ... or create the file, where nothing may be yet, not even a link.
+pub CREATE := 4
+
+## what to ask about a file: its kind and permissions, ...
+MODE := 0
+## ... how many bytes it has, ...
+pub SIZE := 1
+## ... or when it last changed, in nanoseconds since the start of 1970.
+pub MODIFIED := 2
+
+# a file's kind is in these bits of its mode
+KIND_BITS := 61440
+KIND_DIRECTORY := 16384
+KIND_REGULAR := 32768
+
+## the default permissions of a new file, before the process takes its umask away.
+pub ANYONE_WRITES := 438
+
+## a system error as text.
+pub fn error_text(code: Int) -> String:
+    return "{c.error_text(code)} (os error {code})"
+
+## something about the file that a path leads to, or -1 when it can't be looked up.
+pub fn path_info(path: String, what: Int) -> Int:
+    return unsafe pith_file_info(-1, path.pointer(), what)
+
+## whether a path leads to a directory.
+pub fn is_directory(path: String) -> Bool:
+    mode := path_info(path, MODE)
+    return mode >= 0 and bit_and(mode, KIND_BITS) == KIND_DIRECTORY
+
+## create a directory in one that is there. returns 0, or the error code.
+pub fn create_directory(path: String, permissions: Int) -> Int:
+    return if unsafe mkdir(path, UInt32(permissions)) == 0: 0 else: c.errno()
+
+## an open file, which closes with the last use of the value.
+pub struct OpenFile:
+    number: Int
+
+impl Drop for OpenFile:
+    fn drop():
+        unsafe close(Int32(self.number))
+
+# open a file, and return its number, or the error code as a negative number.
+fn open_number(path: String, purpose: Int, permissions: Int) -> Int:
+    while true:
+        number := unsafe pith_file_open(path, purpose, permissions)
+        # a task can move to another thread between two rounds, and errno stays behind
+        code := if number < 0: c.errno() else: 0
+        if code != EINTR:
+            return if code == 0: number else: -code
+    return 0
+
+## open a file, and give a new one these permissions.
+pub fn open_file(path: String, purpose: Int, permissions: Int) -> OpenFile!:
+    number := open_number(path, purpose, permissions)
+    if number < 0:
+        fail error_text(-number)
+    return OpenFile(number)
+
+## create a file with these permissions and with `count` bytes from an address, which must
+## be readable. returns 0, or the error code. nothing is left of a file that can't be
+## written.
+pub unsafe fn create_file(path: String, permissions: Int, start: Pointer, count: Int) -> Int:
+    number := open_number(path, CREATE, permissions)
+    if number < 0:
+        return -number
+    code := OpenFile(number).write_all(start, count)
+    if code != 0:
+        unlink(path)
+    return code
+
+impl OpenFile:
+    ## something about the file, or -1 when it can't be looked up.
+    fn info(what: Int) -> Int:
+        return unsafe pith_file_info(self.number, Pointer(0), what)
+
+    ## whether it's a file on a disk, and not a pipe, a device or a directory.
+    fn is_regular() -> Bool:
+        return bit_and(self.info(MODE), KIND_BITS) == KIND_REGULAR
+
+    ## add up to `count` bytes to a buffer: the ones from `offset` on, or the ones after
+    ## the last read for `NEXT`. returns how many there were, which is 0 at the end of the
+    ## file.
+    fn read_into(buffer: bytes.ByteBuffer, count: Int, offset: Int) -> Int!:
+        room := unsafe buffer.room(count)
+        if room.is_null():
+            fail "out of memory"
+        while true:
+            got := unsafe read_once(self.number, room, count, offset)
+            code := if got < 0: c.errno() else: 0
+            if code == 0:
+                unsafe buffer.grew(got)
+                return got
+            if code != EINTR:
+                fail error_text(code)
+        return 0
+
+    ## write all of `count` bytes at an address, which must be readable. returns 0, or the
+    ## error code.
+    unsafe fn write_all(start: Pointer, count: Int) -> Int:
+        mut written := 0
+        while written < count:
+            wrote := write(Int32(self.number), start.offset(written), min(count - written, LARGEST_CALL))
+            code := if wrote < 0: c.errno() else: 0
+            if wrote == 0:
+                return ENOSPC
+            if code == 0:
+                written += wrote
+            elif code != EINTR:
+                return code
+        return 0
+
+unsafe fn read_once(number: Int, into: Pointer, count: Int, offset: Int) -> Int:
+    if offset == NEXT:
+        return read(Int32(number), into, count)
+    return pread(Int32(number), into, count, offset)

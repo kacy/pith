@@ -149,15 +149,15 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::{Path, PathBuf};
 
-    fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    fn collect_files(dir: &Path, extension: &str, out: &mut Vec<PathBuf>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
-                collect_rs_files(&path, out);
-            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                collect_files(&path, extension, out);
+            } else if path.extension().is_some_and(|e| e == extension) {
                 out.push(path);
             }
         }
@@ -189,7 +189,7 @@ mod tests {
     /// Extract every `#[no_mangle] ... extern "C" fn NAME(PARAMS)` in `src/`.
     fn scan_runtime_exports(src_dir: &Path) -> BTreeMap<String, (String, usize)> {
         let mut files = Vec::new();
-        collect_rs_files(src_dir, &mut files);
+        collect_files(src_dir, "rs", &mut files);
         files.sort();
 
         let mut exports = BTreeMap::new();
@@ -249,10 +249,32 @@ mod tests {
         exports
     }
 
+    /// The functions that the `extern "pith"` blocks of a Pith source declare, with the
+    /// number of their parameters.
+    fn declared_in_pith(source: &str) -> Vec<(&str, usize)> {
+        let mut found = Vec::new();
+        let mut in_block = false;
+        for line in source.lines() {
+            if !line.is_empty() && !line.starts_with(' ') {
+                in_block = line == "extern \"pith\":";
+            }
+            let signature = line.trim().trim_start_matches("pub ").trim_start_matches("blocking ");
+            let Some(rest) = signature.strip_prefix("fn ").filter(|_| in_block) else {
+                continue;
+            };
+            if let Some((name, params)) = rest.split_once('(') {
+                let params = params.split_once(')').map_or(params, |(params, _)| params);
+                found.push((name, count_params(params)));
+            }
+        }
+        found
+    }
+
     /// Every symbol in `runtime_functions.txt` must exist as a `#[no_mangle] extern "C" fn`
     /// in `runtime/src/` with matching arity, and every `#[no_mangle] extern "C" fn`
     /// in `runtime/src/` must be accounted for in `runtime_functions.txt`, a `declare` in
-    /// the llvm backend's prelude, or the explicit test-only allowlist below.
+    /// the llvm backend's prelude, an `extern "pith"` block in `std/`, or the explicit
+    /// test-only allowlist below.
     #[test]
     fn abi_exports_match_runtime_functions_txt() {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -296,6 +318,18 @@ mod tests {
             }
             let params = rest.split_once(')').map_or(rest, |(params, _)| params);
             declared.push((sym, count_params(params), "prelude.ll".into()));
+        }
+
+        let mut std_files = Vec::new();
+        collect_files(&manifest_dir.join("../std"), "pith", &mut std_files);
+        let std_sources: Vec<(String, String)> = std_files
+            .iter()
+            .map(|file| (file.display().to_string(), std::fs::read_to_string(file).expect("read std")))
+            .collect();
+        for (file, source) in &std_sources {
+            for (sym, arity) in declared_in_pith(source) {
+                declared.push((sym, arity, file.clone()));
+            }
         }
 
         let mut missing = Vec::new();

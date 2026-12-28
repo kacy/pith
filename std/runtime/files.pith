@@ -1,0 +1,203 @@
+# std.runtime.files: the builtins that work on whole files and on paths. the compiler adds
+# this module to a program that calls one of them.
+
+import std.bytes as bytes
+import std.c as c
+import std.os.path as paths
+import std.runtime.fd as fd
+
+extern "c":
+    fn access(path: String, mode: Int32) -> Int32
+    fn rename(path: String, new_path: String) -> Int32
+    fn rmdir(path: String) -> Int32
+    fn unlink(path: String) -> Int32
+    blocking fn realpath(path: String, into: Pointer) -> Pointer
+
+# error codes, which are the same on every system
+ENOENT := 2
+
+# the permissions that a new directory starts with, before the umask
+ANYONE_ENTERS := 511
+
+# how much to read at once of a file that doesn't say how large it is
+READ_STEP := 65536
+
+# the most that `read_file_bytes_range` returns
+LARGEST_RANGE := 268435456
+
+LARGEST_INT := 9223372036854775807
+
+# the longest path that the system knows, with room to spare on macos
+LONGEST_PATH := 4096
+
+# the top bit of each byte in a word, which only text that isn't ascii has
+TOP_BITS := -9187201950435737472
+
+# the error of a builtin that works on a path
+fn failure(builtin: String, path: String, reason: String) -> String:
+    return "{builtin} failed: {if path == "": "\"\"" else: path}: {reason}"
+
+# whether text is utf-8. a part that was cut out of a longer text might not be.
+fn is_utf8(text: String) -> Bool:
+    start := text.pointer()
+    count := text.len()
+    # four words at a time, in two halves that the processor can work on side by side
+    mut left := 0
+    mut right := 0
+    for block in 0..count / 32:
+        at := start.offset(block * 32)
+        unsafe:
+            left = bit_or(left, bit_or(at.load[Int](), at.load[Int](8)))
+            right = bit_or(right, bit_or(at.load[Int](16), at.load[Int](24)))
+    mut seen := bit_or(left, right)
+    for at in count - count % 32..count:
+        seen = bit_or(seen, ord(text[at]))
+    return bit_and(seen, TOP_BITS) == 0 or bytes.decode_utf8(bytes.from_string_utf8(text)).is_ok
+
+# ---------------------------------------------------------------
+# reading
+# ---------------------------------------------------------------
+
+# read `count` bytes, or up to the end of the file if that comes first. a file that says
+# how large it is gives all that it has left at once, while a pipe gives what is there.
+fn read_up_to(file: fd.OpenFile, offset: Int, count: Int, size: Int) -> Bytes!:
+    # one byte more than there should be: when it doesn't come, that's the end
+    step := if size > 0: size + 1 else: READ_STEP
+    data := bytes.buffer()
+    # room for all of it now, so that it isn't moved while it grows
+    if (unsafe data.room(min(count, step))).is_null():
+        fail "out of memory"
+    while data.len() < count:
+        so_far := data.len()
+        wanted := min(min(count - so_far, max(step, so_far)), fd.LARGEST_CALL)
+        got := file.read_into(data, wanted, if offset == fd.NEXT: offset else: offset + so_far)!
+        if got == 0 or got < wanted and size > 0:
+            break
+    return data.take_bytes()
+
+fn read_all(path: String) -> Bytes!:
+    file := fd.open_file(path, fd.READ, 0)!
+    return read_up_to(file, fd.NEXT, LARGEST_INT, if file.is_regular(): file.info(fd.SIZE) else: 0)
+
+fn read_range(path: String, offset: Int, max_len: Int) -> Bytes!:
+    if offset < 0 or max_len < 0:
+        fail "the range is negative"
+    file := fd.open_file(path, fd.READ_NOW, 0)!
+    if not file.is_regular():
+        fail "not a regular file"
+    size := file.info(fd.SIZE)
+    count := min(max_len, LARGEST_RANGE)
+    # a file in /proc says that it has nothing
+    left := if size > 0: max(size - offset, 0) else: count
+    return read_up_to(file, offset, min(count, left), size)
+
+fn read_text(path: String) -> String!:
+    return bytes.to_string_utf8(read_all(path)!) catch:
+        fail "stream did not contain valid UTF-8"
+
+## the builtin `read_file`: the text of a file.
+pub fn read_file(path: String) -> String!:
+    return read_text(path) catch reason:
+        fail failure("read_file", path, reason)
+
+## the builtin `read_file_bytes`: everything in a file.
+pub fn read_file_bytes(path: String) -> Bytes!:
+    return read_all(path) catch reason:
+        fail failure("read_file_bytes", path, reason)
+
+## the builtin `read_file_bytes_range`: up to `max_len` bytes from `offset` on, of a file
+## on a disk.
+pub fn read_file_bytes_range(path: String, offset: Int, max_len: Int) -> Bytes!:
+    return read_range(path, offset, max_len) catch reason:
+        fail failure("read_file_bytes_range", path, reason)
+
+# ---------------------------------------------------------------
+# writing
+# ---------------------------------------------------------------
+
+unsafe fn write_all(builtin: String, path: String, purpose: Int, start: Pointer, count: Int) -> Bool!:
+    file := fd.open_file(path, purpose, fd.ANYONE_WRITES) catch reason:
+        fail failure(builtin, path, reason)
+    code := file.write_all(start, count)
+    if code != 0:
+        fail failure(builtin, path, fd.error_text(code))
+    return true
+
+fn write_text(builtin: String, path: String, purpose: Int, text: String) -> Bool!:
+    if not is_utf8(text):
+        fail failure(builtin, path, "the text to write is not valid UTF-8")
+    return unsafe write_all(builtin, path, purpose, text.pointer(), text.len())
+
+fn write_data(builtin: String, path: String, purpose: Int, data: Bytes) -> Bool!:
+    return unsafe write_all(builtin, path, purpose, data.pointer(), data.len())
+
+## the builtin `write_file`: put text in a file, in the place of what it had.
+pub fn write_file(path: String, text: String) -> Bool!:
+    return write_text("write_file", path, fd.WRITE, text)
+
+## the builtin `append_file`: add text to the end of a file.
+pub fn append_file(path: String, text: String) -> Bool!:
+    return write_text("append_file", path, fd.APPEND, text)
+
+## the builtin `write_file_bytes`: put bytes in a file, in the place of what it had.
+pub fn write_file_bytes(path: String, data: Bytes) -> Bool!:
+    return write_data("write_file_bytes", path, fd.WRITE, data)
+
+## the builtin `append_file_bytes`: add bytes to the end of a file.
+pub fn append_file_bytes(path: String, data: Bytes) -> Bool!:
+    return write_data("append_file_bytes", path, fd.APPEND, data)
+
+## create a file that isn't there yet. returns 0, or the error code.
+pub fn create_new(path: String, data: Bytes, permissions: Int) -> Int:
+    return unsafe fd.create_file(path, permissions, data.pointer(), data.len())
+
+# ---------------------------------------------------------------
+# paths
+# ---------------------------------------------------------------
+
+## the builtin `file_exists`: whether a path leads to anything.
+pub fn file_exists(path: String) -> Bool:
+    return unsafe access(path, 0) == 0
+
+## the builtin `dir_exists`: whether a path leads to a directory.
+pub fn dir_exists(path: String) -> Bool:
+    return fd.is_directory(path)
+
+## how many bytes a file has, or -1 when it can't be looked up.
+pub fn file_size(path: String) -> Int:
+    return fd.path_info(path, fd.SIZE)
+
+## when a file last changed, in nanoseconds since the start of 1970, or -1 when it can't
+## be looked up.
+pub fn file_modified(path: String) -> Int:
+    return fd.path_info(path, fd.MODIFIED)
+
+## the builtin `remove_file`.
+pub fn remove_file(path: String) -> Bool:
+    return unsafe unlink(path) == 0
+
+## the builtin `rename_file`, which replaces a file at the new path.
+pub fn rename_file(path: String, new_path: String) -> Bool:
+    return unsafe rename(path, new_path) == 0
+
+## the builtin `mkdir`: create a directory, with the ones around it that aren't there.
+pub fn mkdir(path: String) -> Bool:
+    if path == "":
+        return true
+    mut code := fd.create_directory(path, ANYONE_ENTERS)
+    around := paths.dir(path)
+    if code == ENOENT and around != path and mkdir(around):
+        code = fd.create_directory(path, ANYONE_ENTERS)
+    return code == 0 or dir_exists(path)
+
+## remove a directory with nothing in it.
+pub fn remove_directory(path: String) -> Bool:
+    return unsafe rmdir(path) == 0
+
+## the path without links, `.` and `..` that a path leads to.
+pub fn real_path(path: String) -> String!:
+    into := c.buffer(LONGEST_PATH + 1)!
+    if (unsafe realpath(path, into.pointer())).is_null():
+        fail failure("fs_real_path", path, fd.error_text(c.errno()))
+    return into.text() catch:
+        fail failure("fs_real_path", path, "the resolved path is not valid UTF-8")

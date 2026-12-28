@@ -771,7 +771,7 @@ be. They are the targets for tightening, not settled behavior:
 |---------|------|
 | Producing the IR | `compiler/ir_module_emit.pith`, `compiler/ir_lower.pith`, and the `compiler/ir_*.pith` DAG |
 | Combining & validating IR | `compiler/ir_driver.pith` |
-| Parsing the IR | `backend/shared/src/ir.rs` |
+| Parsing the IR | `backend/shared/src/ir.rs` and, in Pith, `backend/ir/ir.pith` |
 | Lowering the IR to Cranelift | `backend/cranelift/src/ir_consumer/` |
 | Lowering the IR to LLVM | `backend/llvm/src/` and, in Pith, `backend/llvm/pith/` |
 | Static RC count verification | `backend/shared/pith/` and, in Rust, `backend/shared/src/count_check/` |

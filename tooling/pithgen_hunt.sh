@@ -23,7 +23,7 @@ budget_min="${PITHGEN_HUNT_MINUTES:-110}"
 batch="${PITHGEN_HUNT_BATCH:-1000}"
 base="${PITHGEN_HUNT_BASE:-$(( $(date -u +%s) / 86400 * 1000000 ))}"
 out="${PITHGEN_HUNT_OUT:-.pith-build/hunt}"
-pithgen="tooling/pithgen/target/release/pithgen"
+pithgen="tools/pithgen/pithgen"
 
 # the count checker is a pith program too. a build that needed one would make it with
 # the sanitized runtime set below
@@ -32,9 +32,10 @@ if [ ! -x compiler/pith_main ] || [ ! -x compiler/ir_driver ] || [ ! -x backend/
   exit 2
 fi
 echo "--- pithgen hunt: ${budget_min} minutes, batches of ${batch} from seed ${base} ---"
+# before the next lines, which would link pithgen with the sanitized runtime too
+./target/release/pith build tools/pithgen/pithgen.pith >/dev/null
 eval "$(bash tooling/sanitize.sh asan setup | grep -E '^(CC|PITH_RUNTIME_LIB)=')"
 export CC PITH_RUNTIME_LIB PITH_KEEP_SYMBOLS=1
-cargo build --release --quiet --manifest-path tooling/pithgen/Cargo.toml
 
 rm -rf "$out"
 mkdir -p "$out/findings"

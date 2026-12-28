@@ -13,7 +13,7 @@ actually work".
 
 ## Generation
 
-`gen.rs` grows a typed AST over structs, enums (with and without
+`generate.pith` grows a typed tree over structs, enums (with and without
 payloads), interfaces with associated types, generic structs and fns
 (including self-referential `next: T?`), optionals in every position,
 lists/maps/sets, closures, spawn/await/channels, module aliases across
@@ -22,7 +22,7 @@ weighted toward the intersections that have historically broken:
 generics × optionals × cross-module × enum payloads.
 
 Alongside every expression the generator keeps a small semantic tree
-(`eval.rs`) and an environment of the values its locals hold, so each
+(`values.pith`) and an environment of the values its locals hold, so each
 emitted print also appends the line it must produce to the program's
 expected output. This is bookkeeping over the generator's own choices. It
 does not interpret Pith: fn bodies are recorded as they are written and
@@ -32,7 +32,7 @@ whose printed value cannot be pinned (spawn interleavings, for example) are
 not printed. `gen --seed N` shows the prediction after the
 files; `--out` writes it as expected.txt.
 
-`branches.rs` adds a block about the value of an `if`, a `match`, a `select`, a
+`branches.pith` adds a block about the value of an `if`, a `match`, a `select`, a
 `catch` or an `else`. Each arm takes its value from a different place: a literal,
 `none`, a local, a field, a payload that the arm binds, a call, or another
 branch. The block then returns the value, stores it, passes it as an argument or
@@ -57,8 +57,7 @@ expected output is part of the same determinism contract.
 - **build-crash / run-crash**: a signal death anywhere. A clean
   "pith runtime error" exit 1 is a controlled failure and does not count
   as a finding.
-- **run-silent / run-hang**: the binary exits without its final
-  marker, or outlives the timeout.
+- **run-silent**: the binary exits without its final marker.
 - **wrong-output**: the differential oracle. The generator picks every
   literal, every arithmetic operand, and every enum variant, so while it
   builds the tree it also computes the exact line each print must
@@ -171,7 +170,7 @@ make pithgen-leak PITHGEN_SEEDS=0..200
 ## Reducing a finding
 
 ```
-tooling/pithgen/target/release/pithgen reduce \
+tools/pithgen/pithgen reduce \
     --seed 393 --pith ./target/release/pith --out /tmp/reduced [--class run-crash]
 ```
 
@@ -188,21 +187,40 @@ minimal program and a report land in the out dir.
 ## Running it
 
 ```
-cargo build --release --manifest-path tooling/pithgen/Cargo.toml
+./target/release/pith build tools/pithgen/pithgen.pith
 
 # print one program
-tooling/pithgen/target/release/pithgen gen --seed 393
+tools/pithgen/pithgen gen --seed 393
 
 # hunt a seed range against the repo's compiler
-tooling/pithgen/target/release/pithgen run \
+tools/pithgen/pithgen run \
     --seeds 0..500 --pith ./target/release/pith --out /tmp/pithgen
 ```
 
-The crate is deliberately not a member of the compiler workspace and
-has no dependencies, so building it never touches the compiler's
-lockfile or build cache.
+A program that outlives a time limit isn't a finding, since a slow machine can
+cause it too. The summary counts these programs and names their seeds.
 
-## First hunt, for the record
+pithgen is a Pith program, so the compiler under test also builds it. A compiler
+with a serious mistake could stop pithgen from building or running, which fails
+the check as well.
+
+The files:
+
+- `rng.pith`, `kinds.pith`, `values.pith`, `features.pith` and `program.pith`:
+  random choices, types, values, the parts of the language that a program uses,
+  and the finished program
+- `generate.pith`, `generator.pith`, `blocks.pith`, `declarations.pith`,
+  `expressions.pith`, `functions.pith`, `prints.pith` and `tasks.pith`: the typed
+  program
+- `branches.pith`, `branch_forms.pith` and `branch_values.pith`: the branches for
+  a value
+- `ownership.pith`, `ownership_helpers.pith`, `maker.pith`, `owner_shapes.pith`,
+  `loop_shapes.pith` and `call_shapes.pith`: the ownership shapes
+- `child.pith`, `reports.pith` and `oracle.pith`: how a program is run, and what
+  counts as a finding
+- `pithgen.pith`, `hunt.pith` and `reduce.pith`: the three commands
+
+## First hunt
 
 2000 seeds on v0.2.9: 511 hit the recursive-generic-struct checker
 segfault, 299 the aliased no-payload-enum missing-offset build

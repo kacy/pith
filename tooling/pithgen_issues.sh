@@ -37,7 +37,7 @@ while IFS=$'\t' read -r signature class seed dir count; do
     echo "reproduce with the asan runtime (see tooling/sanitize.sh setup):"
     echo
     echo '```'
-    echo "tooling/pithgen/target/release/pithgen run --sanitize --seeds $seed..$((seed + 1)) --pith ./target/release/pith --out /tmp/repro"
+    echo "tools/pithgen/pithgen run --sanitize --seeds $seed..$((seed + 1)) --pith ./target/release/pith --out /tmp/repro"
     echo '```'
     echo
     echo "<details><summary>report</summary>"

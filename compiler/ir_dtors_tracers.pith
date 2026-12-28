@@ -9,7 +9,7 @@
 
 from checker import c_get_expr_type, c_result_widening_target, has_generic_declaration, struct_instance_base_name
 from types import get_type_info, get_type_name, lookup_type_id
-from ir_count_marks import ir_emit_holds_mark
+from ir_count_marks import ir_emit_drop_mark
 from ir_builder import ir_emit, ir_label, ir_reg
 from ir_state import ir_boxed_enums, ir_current_module_has_global_inits, ir_current_module_path, ir_enum_payload_kinds, ir_enum_variant_lists, ir_generic_enum_dtor_base, ir_generic_enum_dtor_kinds, ir_generic_enum_eq_tids, ir_generic_struct_dtor_base, ir_generic_struct_dtor_drop, ir_generic_struct_dtor_kinds, ir_is_decl_tparam, ir_kinded_release_used, ir_local_sym, ir_module_count, ir_optional_tuple_dtor_needed, ir_result_arg_release_sigs, ir_result_unshare_sigs, ir_startup_init_funcs, ir_startup_tracer_funcs, ir_struct_field_index_lookup, ir_struct_names, ir_tracer_memo, ir_tuple_cascade_sigs, ir_tuple_dtor_sigs, ir_tuple_stack_cascade_sigs, ir_used_enum_eqs, ir_used_opt_dtors, ir_used_struct_dtors
 from ir_types import ir_declared_rc_field_kind, ir_enum_needs_dtor, ir_lookup_specialized_method, ir_rc_field_kind, ir_rc_kind, ir_sanitize_symbol, ir_struct_base_name, ir_struct_drop_symbol, ir_struct_field_count, ir_struct_field_name_at, ir_struct_field_tid, ir_struct_field_type_name, ir_struct_needs_dtor, ir_type_from_tid
@@ -737,7 +737,7 @@ pub fn ir_emit_struct_walks(trace: Bool):
                 fr := ir_reg()
                 ir_emit("field {fr} {pr} {i * 8} unknown {fname}")
                 if not trace:
-                    ir_emit_holds_mark(fr, ir_struct_field_tid(sname, i))
+                    ir_emit_drop_mark(fr, ir_struct_field_tid(sname, i))
                 ir_rc_walk_slot(fr, fkind, trace)
         ir_emit_zero_ret_endfunc()
 
@@ -755,7 +755,7 @@ pub fn ir_emit_enum_walks(trace: Bool):
         else:
             if not ir_enum_needs_dtor(ename):
                 continue
-        ir_emit_enum_walk_body(ir_local_sym(ir_rc_walk_prefix(trace) + ename), ir_declared_variant_kinds(ename), trace)
+        ir_emit_enum_walk_body(ir_local_sym(ir_rc_walk_prefix(trace) + ename), ir_declared_variant_kinds(ename), ir_declared_variant_tids(ename), trace)
 
 ## emit per-instance destructors (`trace == false`) or cycle tracers (`trace == true`)
 ## for generic boxed enums instantiated in this module.
@@ -764,7 +764,7 @@ pub fn ir_emit_generic_enum_instance_walks(trace: Bool):
         kinds := ir_generic_enum_variant_kinds(sym)
         if trace and not ir_variant_kinds_have_trace(kinds):
             continue
-        ir_emit_enum_walk_body(ir_local_sym(ir_rc_walk_prefix(trace) + sym), kinds, trace)
+        ir_emit_enum_walk_body(ir_local_sym(ir_rc_walk_prefix(trace) + sym), kinds, [], trace)
 
 ## emit per-instance destructors (`trace == false`) or cycle tracers (`trace == true`)
 ## for generic structs instantiated in this module.
@@ -837,7 +837,12 @@ fn ir_declared_variant_kinds(ename: String) -> List[String]:
             out.push("")
     return out
 
-fn ir_emit_enum_walk_body(symbol: String, variant_kinds: List[String], trace: Bool):
+# the type ids of each variant's payloads, where they are known
+fn ir_declared_variant_tids(ename: String) -> List[List[Int]]:
+    tid := lookup_type_id(ename)
+    return if tid < 0: [] else: get_type_info(tid).variant_types
+
+fn ir_emit_enum_walk_body(symbol: String, variant_kinds: List[String], variant_tids: List[List[Int]], trace: Bool):
     pr := ir_emit_rc_walk_header(symbol)
     tag_r := ir_reg()
     ir_emit("field {tag_r} {pr} 0 int __enum_tag")
@@ -866,6 +871,8 @@ fn ir_emit_enum_walk_body(symbol: String, variant_kinds: List[String], trace: Bo
                     if ir_rc_walk_covers(rk, trace):
                         slot_r := ir_reg()
                         ir_emit("field {slot_r} {pr} {(si + 1) * 8} unknown __p{si}")
+                        if not trace and vi < variant_tids.len() and si < variant_tids[vi].len():
+                            ir_emit_drop_mark(slot_r, variant_tids[vi][si])
                         ir_rc_walk_slot(slot_r, rk, trace)
                     si += 1
                 ir_emit("jmp " + done_l)

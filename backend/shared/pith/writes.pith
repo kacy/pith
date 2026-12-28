@@ -11,8 +11,12 @@ from facts import RUNS_CLOSURE, TUPLE_STACK_CASCADE, Facts, is_emitted_unshare, 
 from ir import Call, FieldRead, Instruction
 from marked_ir import Function, MarkedIr
 
-## the kinds of values without a destructor, that hold no other counted value.
-PLAIN_KINDS := {"int", "float", "bool", "string", "bytes", "AtomicInt", "Mutex", "Semaphore", "WaitGroup"}
+## the kinds of values that hold nothing with a destructor of the program's. a set has only
+## strings and numbers.
+PLAIN_KINDS := {
+    "int", "float", "bool", "string", "bytes", "set", "set_int", "list_string", "AtomicInt", "Mutex", "Semaphore",
+    "WaitGroup"
+}
 
 ## the kinds that are not the name of a struct in the program.
 OTHER_KINDS := {
@@ -344,8 +348,7 @@ impl Writes:
 
     ## what the destructors that a release of a value of this kind can run may do.
     fn release_places(callee: String, kind: String?) -> Int:
-        # strings and numbers have no destructor, and a set has only those. the keys of a
-        # `map_int` are numbers too, but its values may be anything
+        # the keys of a `map_int` are numbers too, but its values may be anything
         if kind == "list_string" or collections.any(["set_release", "cstring", "bytes", "sync"], fn(part: String) => callee.contains(part)):
             return 0
         if callee == "pith_struct_release":

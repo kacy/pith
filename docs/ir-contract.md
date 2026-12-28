@@ -387,10 +387,12 @@ mark sets FIELD KIND        the `sstore` that follows writes FIELD of a struct
                             function has just made.
 mark holds REG KIND...      the list, map, tuple, optional or result in register
                             REG has values of these kinds inside it, at any
-                            depth. without this mark, a release of REG could
-                            run any destructor.
+                            depth. in a destructor, REG can also hold a value of
+                            another type, and KIND is its own. without this
+                            mark, a release of REG could run any destructor.
 mark payload REG KIND...    the kind of the value in the optional in register
-                            REG, or of the value and the error of the result.
+                            REG, or of the value and the error of the result. REG
+                            can also be the second register of an `rcall`.
                             the instruction that reads one can give its kind as
                             `unknown`.
 mark mixed NAME             NAME holds different kinds on different paths; a

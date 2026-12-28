@@ -566,6 +566,16 @@ test "an error string that was released and then returned is reported":
     ])
     assert_eq(outcome(ir)!, "1 balanced, 1 unbalanced")
 
+test "an error that is a plain number has no count to give up":
+    ir := text_of([
+        "func inner 0 result_reg; iconst 1 1; iconst 2 42; ret2 1 2; mark kind x int; endfunc",
+        "func outer 0 result_reg; rcall 1 2 inner int 0; mark payload 2 int int; brif 1 L1 L2",
+        "label L1; iconst 3 1; ret2 3 2",
+        "label L2; iconst 4 7; iconst 5 0; ret2 5 4; mark kind x int; endfunc"
+    ])
+    assert_eq(outcome(ir)!, "2 balanced")
+    assert_eq(outcome(ir.replace("payload 2 int int", "payload 2 int string"))!, "1 balanced, 1 unbalanced")
+
 test "a shell hands an owned field to one reader":
     # nothing reads the field, so freeing the shell leaks it
     unread := text_of([

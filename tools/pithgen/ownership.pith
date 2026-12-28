@@ -1,0 +1,155 @@
+# ownership.pith - the ownership shapes, and the block of main that has them
+#
+# a shape is about whether a value that is still in use has a count of its own. on the
+# normal runtime they run clean. with an address sanitizer, a read of a freed value is
+# an error, and without one it can still give a wrong line.
+
+import call_shapes as calls
+import loop_shapes as loops
+import owner_shapes as owners
+from generator import Generator, indented
+from maker import Maker, Written
+from ownership_helpers import GLOBAL_HELPERS, HELPERS, ROUND_HELPERS
+from std.collections import find_index
+
+struct Shape:
+    name: String
+    write: fn(Maker, String) -> Written
+
+## a shape's place here is its number.
+SHAPES := [
+    Shape("clear", loops.clear),
+    Shape("remove", loops.remove),
+    Shape("set", loops.replace),
+    Shape("call", loops.call),
+    Shape("struct", loops.structs),
+    Shape("global", loops.global_list),
+    Shape("field", owners.field),
+    Shape("method", owners.method),
+    Shape("element", owners.element),
+    Shape("optional", owners.optional),
+    Shape("weaktmp", owners.weak_of_temporary),
+    Shape("weaklive", owners.weak_of_live),
+    Shape("iflet", owners.weak_if_let),
+    Shape("closure", loops.closure),
+    Shape("optbind", owners.optional_local),
+    Shape("ifletclear", owners.cleared_if_let),
+    Shape("match", owners.rebound_match),
+    Shape("return", loops.early_return),
+    Shape("shrink", loops.shrink),
+    Shape("tmpfield", owners.field_of_temporary),
+    Shape("closurefield", owners.closure_field),
+    Shape("nested", loops.nested),
+    Shape("cut", owners.cut_off),
+    Shape("fnfield", calls.field_closure),
+    Shape("fnself", calls.replaced_closure),
+    Shape("fnelem", calls.clearing_closure),
+    Shape("fnelemself", calls.replacing_closure),
+    Shape("viewfield", calls.match_field),
+    Shape("viewstring", calls.match_text),
+    Shape("viewenum", calls.match_enum),
+    Shape("viewelem", calls.match_element),
+    Shape("viewtuple", calls.match_tuple),
+    Shape("viewtail", calls.returning_match),
+    Shape("viewloop", calls.looped_match),
+    Shape("sibcat", calls.joined),
+    Shape("sibinterp", calls.interpolated),
+    Shape("sibtuple", calls.tuple_parts),
+    Shape("sibmapkey", calls.map_key),
+    Shape("sibarg", calls.two_arguments),
+    Shape("sibassign", calls.assigned),
+    Shape("sibindex", calls.indexed),
+    Shape("optstruct", calls.shown_struct),
+    Shape("optlist", calls.shown_list),
+    Shape("optmap", calls.shown_map),
+    Shape("getkept", owners.kept_struct),
+    Shape("getkeptmap", owners.kept_map_value),
+    Shape("getkeptstr", owners.kept_text),
+    Shape("walkfield", loops.map_field),
+    Shape("walkfilter", loops.filter_field),
+    Shape("walkclear", loops.walk_and_clear),
+    Shape("walkpush", loops.walk_and_push),
+    Shape("walkreplace", loops.walk_and_replace),
+    Shape("weakunwrap", owners.weak_unwrap),
+    Shape("weakmatch", owners.weak_match),
+    Shape("weakstore", owners.weak_copy),
+    Shape("weakinterp", owners.weak_in_text)
+]
+
+## the shapes in a list of names, numbers and `a..b` ranges of numbers.
+pub fn shape_numbers(list: String) -> List[Int]!:
+    mut numbers: List[Int] := []
+    for item in list.split(","):
+        if let ends = item.split_once(".."):
+            for number in parse_int(ends.0)!..min(parse_int(ends.1)!, SHAPES.len()):
+                numbers.push(number)
+        else:
+            numbers.push(shape_number(item)!)
+    return numbers
+
+fn shape_number(item: String) -> Int!:
+    if let place = find_index(SHAPES, fn(shape: Shape) => shape.name == item):
+        return place
+    number := parse_int(item) catch SHAPES.len()
+    if number < 0 or number >= SHAPES.len():
+        fail "there is no ownership shape {item}"
+    return number
+
+impl Generator:
+    ## the types and functions that the shapes use.
+    pub fn declare_ownership_helpers():
+        self.declare(0, HELPERS)
+        if not self.features.concurrency:
+            self.declare(0, GLOBAL_HELPERS)
+        if self.options.in_rounds:
+            self.declare(0, ROUND_HELPERS)
+
+    ## write the shapes that were asked for, or some of them.
+    pub fn use_ownership():
+        mut order: List[Int] := []
+        for number in 0..SHAPES.len():
+            order.push(number)
+        self.rng.shuffle(order)
+        if let chosen = self.options.shapes:
+            for number in chosen:
+                self.use_shape(SHAPES[number])
+            return
+        mut used := 0
+        for number in order:
+            if used < 2 or self.rng.chance(30):
+                self.use_shape(SHAPES[number])
+                used += 1
+
+    fn use_shape(shape: Shape):
+        if not self.options.in_rounds:
+            self.write(self.lines_of(shape))
+            return
+        # the shape is a function that main calls a number of times. only the first round
+        # prints, so the output doesn't depend on the number.
+        function := self.names.numbered("oround")
+        round := self.names.numbered("ow")
+        body := self.lines_of(shape).map(fn(line: String) => line.replace("print(", "oput("))
+        self.declare(0, ["", "fn {function}():"])
+        self.declare(0, indented(body))
+        self.write([
+            "og_quiet = false",
+            "mut {round} := 0",
+            "while {round} < orounds():",
+            "    {function}()",
+            "    og_quiet = true",
+            "    {round} = {round} + 1",
+            "print(\"own-kb {shape.name}: {{opeak_kb()}}\")"
+        ])
+        self.expected.push(none)
+
+    ## the statements of a shape. what they print is expected from here on.
+    fn lines_of(shape: Shape) -> List[String]:
+        maker := Maker(self.rng, self.names, self.features.concurrency, shape.name)
+        written := shape.write(maker, maker.name())
+        self.expect("own-{maker.label}: {written.shown}")
+        return written.lines
+
+test "shapes are chosen by name, number and range":
+    assert_eq(shape_numbers("cut,0,53..99")!, [22, 0, 53, 54, 55])
+    for list in ["nothing", "56", "-1", "a..b"]:
+        assert(shape_numbers(list).is_err)

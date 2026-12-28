@@ -365,13 +365,13 @@ fn count_calls_on_null_and_literals_are_noops() {
 
 #[test]
 fn rcall_reaches_a_runtime_pair_builtin() {
-    // parse_int and parse_float return their (is_ok, payload) pair in two
+    // file_open_read and parse_float return their (is_ok, payload) pair in two
     // registers; rcall resolves them from the runtime table, the float
     // payload arriving as bits in an integer word.
     let ir = "string 0 \"12\"\n\
               func main 0 int\n\
               strref 1 0\n\
-              rcall 2 3 parse_int int 1 1\n\
+              rcall 2 3 file_open_read int 1 1\n\
               rcall 4 5 parse_float float 1 1\n\
               ret 3\n\
               endfunc\n";
@@ -382,7 +382,7 @@ fn rcall_reaches_a_runtime_pair_builtin() {
 #[test]
 fn a_plain_call_to_a_runtime_pair_builtin_is_an_error() {
     let err = compile_with_runtime_for_ir(
-        "string 0 \"12\"\nfunc main 0 int\nstrref 1 0\ncall 2 parse_int tuple 1 1\nret 2\nendfunc\n",
+        "string 0 \"12\"\nfunc main 0 int\nstrref 1 0\ncall 2 parse_float tuple 1 1\nret 2\nendfunc\n",
     )
     .expect_err("a plain call to a pair builtin must not compile");
     assert!(err.contains("must be an rcall"), "{err}");

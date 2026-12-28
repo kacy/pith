@@ -10,6 +10,7 @@ from checker import c_generic_node_tids
 from checker_tables import c_get_expr_type, called_declaration, get_definition_of
 from checker_methods import method_tid_key, has_method_declaration, get_method_declaration_index
 from driver import get_resolved_module_path
+from pith_builtins import pith_builtins
 from types import get_type_info, get_type_name, is_error_type
 
 # the kinds of type with no pith methods of their own
@@ -152,7 +153,8 @@ fn collect_functions(idx: Int, module: Int, in_impl: Bool, fns: ProgramFns):
             collect_functions(child, module, true, fns)
 
 # each module's import aliases and `from` names, keyed by "module\tname",
-# pointing at the index of the module they name
+# pointing at the index of the module they name. every module has the builtins that are
+# written in Pith.
 fn record_imports(roots: List[Int], fns: ProgramFns):
     mut by_path: Map[String, Int] := {}
     for r, i in roots:
@@ -160,6 +162,9 @@ fn record_imports(roots: List[Int], fns: ProgramFns):
         if path != "":
             by_path.insert(path, i)
     for r, i in roots:
+        for name, path in pith_builtins():
+            if by_path.contains_key(path):
+                fns.from_names.insert("{i}\t{name}", by_path[path])
         for child in get_node(r).children:
             spec := parse_import_spec(child)
             if spec.kind == "" or not by_path.contains_key(spec.module_path):

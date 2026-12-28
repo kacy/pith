@@ -10,6 +10,7 @@ from ast import get_node, node_count, set_node_value, unwrap_pub, parse_import_s
 from checker_modules import module_default_alias
 from errors import Diagnostic, unreadable_source_diagnostic
 from package_manifest import pm_join_path, pm_normalize_path, pm_abs_path_with_cwd, pm_safe_rel_path, pm_canonical_module_prefix, pm_resolve_locked_package_dir, pm_read_manifest, pm_read_lockfile
+from pith_builtins import builtin_modules
 import std.bytes as bytes
 import std.time as time
 
@@ -1041,6 +1042,14 @@ pub fn resolve_imports(root_idx: Int, source_path: String) -> List[Int]!:
     resolved := resolve_import_list(imports, positions.0, positions.1, source_path)!
     respell_imports(root_idx, source_path)
     return resolved
+
+## the modules with the builtins that are written in Pith, but not the entry file, which
+## can be one of them.
+pub fn resolve_builtin_modules(source_path: String) -> List[Int]!:
+    entry := dr_abs_path(source_path)
+    modules := builtin_modules().filter(fn(module: String) => dr_abs_path(dr_resolve_module_file(module, source_path)) != entry)
+    nowhere := modules.map(fn(_module: String) => 0)
+    return resolve_import_list(modules, nowhere, nowhere, source_path)
 
 # the import walk from a list of module paths rather than a root node,
 # with the line and column of each import declaration alongside for the

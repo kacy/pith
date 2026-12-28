@@ -1,4 +1,4 @@
-//! Number parsing (parse_int, parse_float), the sha-256 block function, and the
+//! Number parsing (parse_float), the sha-256 block function, and the
 //! utf-8 conversions between strings and bytes, each checked against a std or
 //! ring oracle.
 #![no_main]
@@ -21,12 +21,6 @@ unsafe fn take_pair(pair: ResultPair) -> Option<i64> {
     let message = take_cstr(pair.payload as *mut i8).expect("error message");
     assert!(!message.is_empty());
     None
-}
-
-fn trim_ascii(bytes: &[u8]) -> &[u8] {
-    let start = bytes.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(bytes.len());
-    let end = bytes.iter().rposition(|b| !b.is_ascii_whitespace()).map_or(start, |i| i + 1);
-    &bytes[start..end.max(start)]
 }
 
 /// The sha-256 of `content` through the runtime's block function, padded here
@@ -68,15 +62,8 @@ fuzz_target!(|data| {
     let op = input.byte();
     let kind = input.byte();
     unsafe {
-        match op % 5 {
+        match op % 4 {
             0 => {
-                let text = PStr::new(input.rest(), kind);
-                let content = text.content();
-                let got = take_pair(pith_runtime::pith_parse_int(text.ptr()));
-                let want = std::str::from_utf8(trim_ascii(&content)).ok().and_then(|t| t.parse::<i64>().ok());
-                assert_eq!(got, want, "parse_int({content:?})");
-            }
-            1 => {
                 let text = PStr::new(input.rest(), kind);
                 let content = text.content();
                 let got = take_pair(pith_runtime::pith_parse_float(text.ptr()));
@@ -87,13 +74,13 @@ fuzz_target!(|data| {
                     .map(|v| v.to_bits() as i64);
                 assert_eq!(got, want, "parse_float({content:?})");
             }
-            2 => {
+            1 => {
                 let content = input.rest();
                 if let Some(got) = sha256_by_blocks(content) {
                     assert_eq!(got, ring::digest::digest(&ring::digest::SHA256, content).as_ref());
                 }
             }
-            3 => {
+            2 => {
                 // string -> bytes -> string
                 let text = PStr::new(input.rest(), kind);
                 let content = text.content();

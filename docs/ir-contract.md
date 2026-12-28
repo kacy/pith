@@ -715,6 +715,14 @@ exports by `runtime/src/abi.rs` tests). `runtime/abi/runtime_ownership.txt`
 documents RC ownership for every runtime function and is checked 1:1 by
 `build.rs` and `abi.rs`.
 
+A builtin can also be a function in Pith, such as `parse_int` in
+`std/runtime/numbers.pith`. `compiler/pith_builtins.pith` lists these. The driver adds
+their modules to every program, and the function's symbol is the builtin's name, without
+the module's prefix. A call to the builtin has the same form in the IR either way: a
+function in the combined file takes the place of a runtime function with its name. Such
+a builtin has no row in the two tables, because the IR has its body, and the passes read
+that instead.
+
 ## Consumer-side legacy compatibility & fast paths
 
 The consumer keeps only minimal backward-compatibility handling for legacy IR

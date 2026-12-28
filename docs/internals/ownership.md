@@ -253,7 +253,9 @@ Call arguments:
   destructor for the payload), or the channel's own free drains whatever was
   never received and releases each value by the payload tag the constructor
   recorded. When send returns `0` (a full or closed channel), the call site
-  (and a failed `select` send probe) releases that count instead.
+  releases that count instead. A `select` arm hands its counts of the channel
+  and the value to the runtime, which releases the value if the arm did not
+  send it.
 - A callee that may hand an argument straight back out takes no count on
   either branch, so the caller takes one on the *result* instead.
   `m.get_default(k, d)` returns `d` unchanged when the key is missing and

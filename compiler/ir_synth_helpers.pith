@@ -838,67 +838,22 @@ pub fn ir_emit_result_field_access(idx: Int, obj_r: Int, fname: String) -> Int:
                 return ir_emit_result_flag_field(obj_r, fname)
     return -1
 
-fn ir_select_probe_arm_indices(node: Node) -> List[Int]:
-    mut probe_arms: List[Int] := []
-    for arm_idx in node.children:
-        arm_node := get_node(arm_idx)
-        if arm_node.kind == "select_recv_arm" or arm_node.kind == "select_send_arm":
-            probe_arms.push(arm_idx)
-    return probe_arms
-
-## parsed arms of a `select` expression (probe arms, timeout arm, default arm).
+## the arms of a `select`: those with a channel, `timeout` and `default`. an arm that
+## is not there is -1.
 pub struct IrSelectParts:
-    pub probe_arms: List[Int]
-    pub timeout_idx: Int
-    pub default_idx: Int
+    pub channel_arms: List[Int] = []
+    pub timeout_idx: Int = -1
+    pub default_idx: Int = -1
 
 ## collect select parts.
 pub fn ir_collect_select_parts(node: Node) -> IrSelectParts:
-    mut timeout_idx := -1
-    mut default_idx := -1
-    for child in node.children:
-        arm_node := get_node(child)
-        if arm_node.kind == "select_timeout_arm" and timeout_idx < 0:
-            timeout_idx = child
-        elif arm_node.kind == "select_default_arm" and default_idx < 0:
-            default_idx = child
-    return IrSelectParts(ir_select_probe_arm_indices(node), timeout_idx, default_idx)
-
-## emit select offset.
-pub fn ir_emit_select_offset(probe_count: Int) -> String:
-    if probe_count <= 1:
-        return ""
-    offset_name := ir_new_temp_name("select_offset")
-    count_r := ir_reg()
-    ir_emit("iconst {count_r} {probe_count}")
-    seed_r := ir_reg()
-    ir_emit_call1(seed_r, "pith_select_next_index", "int", count_r)
-    ir_emit("store {offset_name} {seed_r}")
-    return offset_name
-
-fn ir_advance_select_offset(probe_count: Int, offset_name: String):
-    if probe_count <= 1:
-        return
-    next_offset_r := ir_reg()
-    cur_offset_r := ir_reg()
-    one_r := ir_reg()
-    count_r := ir_reg()
-    ir_emit("load {cur_offset_r} {offset_name}")
-    ir_emit("iconst {one_r} 1")
-    ir_emit("iconst {count_r} {probe_count}")
-    next_sum_r := ir_reg()
-    ir_emit("add {next_sum_r} {cur_offset_r} {one_r}")
-    ir_emit("mod {next_offset_r} {next_sum_r} {count_r}")
-    ir_emit("store {offset_name} {next_offset_r}")
-
-## emit select wait.
-pub fn ir_emit_select_wait(loop_l: String, probe_count: Int, offset_name: String):
-    ir_advance_select_offset(probe_count, offset_name)
-    delay_r := ir_reg()
-    ir_emit("iconst {delay_r} 1")
-    sleep_r := ir_reg()
-    ir_emit_call1(sleep_r, "sleep", "unknown", delay_r)
-    ir_emit("jmp " + loop_l)
+    parts := IrSelectParts()
+    for arm_idx in node.children:
+        match node_kind(arm_idx):
+            "select_timeout_arm" => parts.timeout_idx = arm_idx
+            "select_default_arm" => parts.default_idx = arm_idx
+            _ => parts.channel_arms.push(arm_idx)
+    return parts
 
 # the method declarations of an interface, in declaration order: the slot
 # layout.

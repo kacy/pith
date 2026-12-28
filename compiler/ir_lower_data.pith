@@ -4,7 +4,7 @@
 # takes IrEmitHooks from ir_lower to evaluate nested expressions and blocks
 # without introducing an import cycle.
 
-from ast import Node, get_node
+from ast import Node, get_node, node_kind
 from checker import c_argument_widens_to_optional, c_argument_widens_to_result, c_get_expr_type, c_interface_coercion, c_result_widening_target
 from types import get_type_info
 from ir_common import ir_copy_var_regs, ir_copy_var_types
@@ -21,7 +21,7 @@ from ir_analysis import ir_callee_runs_user_code, ir_later_operands_drop, ir_sel
 from ir_rc_lifecycle import ir_attach_result_box_dtor, ir_branches_take_counts, ir_expr_is_borrowed, ir_expr_is_fresh_string_index, ir_inflight_field_value, ir_inflight_operand, ir_inflight_pop_n, ir_optional_subject_is_owned, ir_owned_operand_kind, ir_pin_arg_inflight, ir_pin_operand, ir_rc_local_kind, ir_release_fresh_result_arg, ir_release_owned_index_key, ir_release_owned_operand, ir_release_owned_optional_operand, ir_runtime_opt_producer_payload_kind, ir_string_interp_part_owned, ir_unpin_args, ir_unpin_operand
 from ir_display_emit import ir_displayable_struct_name, ir_emit_display_struct, ir_emit_stringify_value, ir_emit_optional_value_to_string, ir_emit_result_value_to_string, ir_interp_spec_align, ir_interp_spec_fill, ir_interp_spec_precision, ir_interp_spec_width
 from ir_dtors_tracers import ir_emit_attach_instance_dtor, ir_emit_attach_tuple_dtor, ir_emit_share_expr, ir_emit_share_reg, ir_emit_variant_alloc
-from ir_synth_helpers import ir_collect_select_parts, ir_emit_ok_result_tuple, ir_emit_select_offset, ir_emit_select_wait, ir_emit_some_over, ir_emit_tuple_literal_stores, ir_interface_methods, ir_interface_slot_target, ir_interface_type_id
+from ir_synth_helpers import ir_collect_select_parts, ir_emit_ok_result_tuple, ir_emit_some_over, ir_emit_tuple_literal_stores, ir_interface_methods, ir_interface_slot_target, ir_interface_type_id, IrSelectParts
 
 # lower a weak field's incoming value to the bare target pointer it should
 # store, taking a weak reference in the process. `none` collapses to 0; an
@@ -996,86 +996,53 @@ pub fn ir_emit_tuple_literal(node: Node, hooks: IrEmitHooks) -> Int:
     ir_emit_attach_tuple_dtor(r, elem_nodes)
     return r
 
-# one try at a receive arm: the optional it got, and whether the channel was
-# closed before the try.
-struct IrSelectRecvProbe:
-    value_r: Int
-    closed_r: Int
-
-# a closed channel is ready: a receive from it answers at once, with `none` when it
-# is empty, and the arm has to see that or the select waits for a value that never
-# comes. the close is read before the receive. nothing is sent after a close, so
-# closed and then empty means empty for good, while the other order could miss a
-# value that arrived between the two.
-fn ir_emit_select_recv_probe(recv_idx: Int, hooks: IrEmitHooks) -> IrSelectRecvProbe:
-    recv_node := get_node(recv_idx)
-    if recv_node.kind != "method_call" or recv_node.children.len() == 0:
-        return IrSelectRecvProbe(ir_zero_reg(), ir_zero_reg())
-    ch_idx := recv_node.children[0]
-    ch_r := hooks.emit_expr(ch_idx)
-    closed_r := ir_reg()
-    ir_emit_call1(closed_r, "pith_channel_is_closed", "bool", ch_r)
-    r := ir_reg()
-    ir_emit_call1(r, "pith_channel_try_recv", "tuple", ch_r)
-    if not ir_expr_is_borrowed(ch_idx):
-        ir_rc_release_reg(ch_r, "channel")
-    # the runtime builds the shell without a destructor, as it does for a
-    # plain receive (ir_runtime_opt_producer_payload_kind)
-    payload_kind := ir_runtime_opt_producer_payload_kind(recv_idx, "pith_channel_try_recv", ir_method_receiver_type(recv_node))
-    if payload_kind.len() > 0:
-        if payload_kind == "tuple":
-            ir_optional_tuple_dtor_needed = true
-        ir_emit_optional_attach_dtor(r, payload_kind)
-    return IrSelectRecvProbe(r, closed_r)
-
-fn ir_emit_select_send_probe(send_idx: Int, hooks: IrEmitHooks) -> Int:
-    send_node := get_node(send_idx)
-    if send_node.kind != "method_call" or send_node.children.len() == 0:
-        return ir_zero_reg()
-    ch_idx := send_node.children[0]
-    ch_r := hooks.emit_expr(ch_idx)
-    ch_owned := not ir_expr_is_borrowed(ch_idx)
-    if ch_owned:
-        ir_inflight_push(ch_r, "channel")
-    arg_idx := ir_method_call_arg_expr(send_node, 0)
-    if arg_idx < 0:
-        if ch_owned:
-            ir_inflight_drop(ch_r)
-            ir_rc_release_reg(ch_r, "channel")
-        return ir_zero_reg()
-    val_r := ir_emit_call_arg_with(arg_idx, hooks)
-    if ch_owned:
-        ir_inflight_drop(ch_r)
-    # a send that lands hands the channel one count, the same as `ch.send(v)`:
-    # a borrowed value takes it here first (unless widened to an optional/result,
-    # in which case `ir_emit_call_arg_with` already built an owned shell).
-    # a probe that fails keeps the value, so that count, or an owned value's
-    # own, is dropped again; the probe is tried once per pass, and its value
-    # is evaluated afresh each time.
-    widens_opt := c_argument_widens_to_optional(arg_idx)
-    widens_res := c_argument_widens_to_result(arg_idx)
-    widens_box := widens_opt or widens_res
-    kind := if widens_box: "tuple" else: ir_rc_kind(ir_infer_type(arg_idx))
-    if kind.len() > 0 and not widens_box and ir_expr_is_borrowed(arg_idx):
-        ir_rc_retain_reg(val_r, kind)
-    ir_attach_result_box_dtor(val_r, arg_idx)
-    if widens_box:
-        ir_emit_share_reg(val_r, "tuple")
-    else:
-        ir_emit_share_expr(val_r, arg_idx)
-    r := ir_reg()
-    ir_emit_call2(r, "pith_channel_try_send", "bool", ch_r, val_r)
-    if ch_owned:
-        ir_rc_release_reg(ch_r, "channel")
-    if kind.len() > 0:
-        sent_l := ir_label()
-        failed_l := ir_label()
-        ir_emit("brif {r} {sent_l} {failed_l}")
-        ir_emit_label(failed_l)
-        ir_rc_release_reg(val_r, kind)
-        ir_emit("jmp " + sent_l)
-        ir_emit_label(sent_l)
+# the channel of a select arm, with a count that the select takes over.
+fn ir_emit_select_channel(call: Node, hooks: IrEmitHooks) -> Int:
+    channel_idx := call.children[0]
+    r := hooks.emit_expr(channel_idx)
+    if ir_expr_is_borrowed(channel_idx):
+        ir_rc_retain_reg(r, "channel")
+    ir_inflight_push(r, "channel")
     return r
+
+# the value that a select arm sends, with a count that goes to the channel, or
+# back when the select goes on with another arm.
+fn ir_emit_select_value(call: Node, hooks: IrEmitHooks) -> Int:
+    arg_idx := ir_method_call_arg_expr(call, 0)
+    r := ir_emit_call_arg_with(arg_idx, hooks)
+    # widening has built a shell of its own around the value
+    is_shell := c_argument_widens_to_optional(arg_idx) or c_argument_widens_to_result(arg_idx)
+    kind := if is_shell: "tuple" else: ir_rc_kind(ir_infer_type(arg_idx))
+    if kind.len() > 0 and not is_shell and ir_expr_is_borrowed(arg_idx):
+        ir_rc_retain_reg(r, kind)
+    ir_attach_result_box_dtor(r, arg_idx)
+    if is_shell:
+        ir_emit_share_reg(r, "tuple")
+    else:
+        ir_emit_share_expr(r, arg_idx)
+    ir_inflight_push(r, kind)
+    return r
+
+# a select in the runtime with the channel arms in order. every channel and value
+# is evaluated before it, once, and is in flight until then: a later operand can
+# leave the function.
+fn ir_emit_select_arms(arms: List[Int], hooks: IrEmitHooks) -> Int:
+    mut channels: List[Int] := []
+    mut values: Map[Int, Int] := {}
+    for arm_idx, at in arms:
+        call := get_node(get_node(arm_idx).children[0])
+        channels.push(ir_emit_select_channel(call, hooks))
+        if node_kind(arm_idx) == "select_send_arm":
+            values[at] = ir_emit_select_value(call, hooks)
+    ir_inflight_pop_n(channels.len() + values.len())
+    select_r := ir_reg()
+    ir_emit_call0(select_r, "pith_select_new", "int")
+    for channel_r, at in channels:
+        if let value_r = values.get(at):
+            ir_emit_call3(ir_reg(), "pith_select_send", "void", select_r, channel_r, value_r)
+        else:
+            ir_emit_call2(ir_reg(), "pith_select_recv", "void", select_r, channel_r)
+    return select_r
 
 fn ir_emit_select_arm_body(body_idx: Int, bind_name: String, bind_r: Int, bind_type: String, hooks: IrEmitHooks) -> Int:
     saved_vars := ir_copy_var_regs(ir_var_regs)
@@ -1106,138 +1073,85 @@ fn ir_emit_select_arm_value(expr_idx: Int, hooks: IrEmitHooks) -> Int:
         return ir_emit_owned_branch_value_with(expr_idx, hooks)
     return ir_emit_call_arg_with(expr_idx, hooks)
 
-fn ir_emit_select_probe_arm(arm_idx: Int, result_temp: String, end_l: String, hooks: IrEmitHooks):
-    arm_node := get_node(arm_idx)
-    if arm_node.kind == "select_recv_arm" and arm_node.children.len() >= 2:
-        probe := ir_emit_select_recv_probe(arm_node.children[0], hooks)
-        maybe_r := probe.value_r
-        ready_r := ir_reg()
-        ir_emit("or {ready_r} {ir_optional_flag_field(maybe_r)} {probe.closed_r}")
-        hit_l := ir_label()
-        next_l := ir_label()
-        ir_emit("brif {ready_r} {hit_l} {next_l}")
-        ir_emit_label(hit_l)
-        # the arm's binding is a local of the arm: the shell the receive
-        # handed over is released when the arm is done with it. anything that
-        # keeps the value took a count of its own. where the arms land as they
-        # are, an arm whose value is the binding hands this count on instead
-        arm_releases_maybe := ir_select_takes_counts or not ir_select_arm_returns_binding(arm_node.children[1], arm_node.value)
-        if arm_releases_maybe:
-            ir_inflight_push(maybe_r, "tuple")
-        body_r := ir_emit_select_arm_body(arm_node.children[1], arm_node.value, maybe_r, ir_checked_type(arm_node.children[0]), hooks)
-        if arm_releases_maybe:
-            ir_inflight_pop()
-            ir_emit_call1(ir_reg(), "pith_struct_release", "void", maybe_r)
-        ir_emit("store {result_temp} {body_r}")
-        ir_emit("jmp " + end_l)
-        ir_emit_label(next_l)
-        # not ready means the receive answered `none`. its count goes back here,
-        # so both ways out of the test leave the same counts behind.
+# the body of the arm that received: its name has the optional with the value.
+fn ir_emit_select_received(arm: Node, select_r: Int, hooks: IrEmitHooks) -> Int:
+    recv_idx := arm.children[0]
+    maybe_r := ir_reg()
+    ir_emit_call1(maybe_r, "pith_select_received", "tuple", select_r)
+    # the runtime builds the shell without a destructor, as it does for a
+    # plain receive (ir_runtime_opt_producer_payload_kind)
+    payload_kind := ir_runtime_opt_producer_payload_kind(recv_idx, "pith_channel_recv", ir_method_receiver_type(get_node(recv_idx)))
+    if payload_kind.len() > 0:
+        if payload_kind == "tuple":
+            ir_optional_tuple_dtor_needed = true
+        ir_emit_optional_attach_dtor(maybe_r, payload_kind)
+    # the arm's binding is a local of the arm: the shell the receive
+    # handed over is released when the arm is done with it. anything that
+    # keeps the value took a count of its own. where the arms land as they
+    # are, an arm whose value is the binding hands this count on instead
+    is_released := ir_select_takes_counts or not ir_select_arm_returns_binding(arm.children[1], arm.value)
+    if is_released:
+        ir_inflight_push(maybe_r, "tuple")
+    body_r := ir_emit_select_arm_body(arm.children[1], arm.value, maybe_r, ir_checked_type(recv_idx), hooks)
+    if is_released:
+        ir_inflight_pop()
         ir_emit_call1(ir_reg(), "pith_struct_release", "void", maybe_r)
-    elif arm_node.kind == "select_send_arm" and arm_node.children.len() >= 2:
-        ready_r := ir_emit_select_send_probe(arm_node.children[0], hooks)
-        hit_l := ir_label()
-        next_l := ir_label()
-        ir_emit("brif {ready_r} {hit_l} {next_l}")
-        ir_emit_label(hit_l)
-        body_r := ir_emit_select_arm_body(arm_node.children[1], "", 0, "", hooks)
-        ir_emit("store {result_temp} {body_r}")
-        ir_emit("jmp " + end_l)
-        ir_emit_label(next_l)
+    return body_r
 
-fn ir_emit_select_deadline(timeout_idx: Int, hooks: IrEmitHooks) -> String:
-    if timeout_idx < 0:
-        return ""
-    deadline_name := ir_new_temp_name("select_deadline")
-    timeout_node := get_node(timeout_idx)
-    timeout_r := hooks.emit_expr(timeout_node.children[0])
-    now_r := ir_reg()
-    ir_emit_call0(now_r, "time", "int")
-    deadline_r := ir_reg()
-    ir_emit("add {deadline_r} {now_r} {timeout_r}")
-    ir_emit("store {deadline_name} {deadline_r}")
-    return deadline_name
+# the arm that the select went on with. it ends the select first, so the body can
+# leave the function.
+fn ir_emit_select_arm(arm_idx: Int, select_r: Int, hooks: IrEmitHooks) -> Int:
+    arm := get_node(arm_idx)
+    if arm.kind == "select_recv_arm":
+        return ir_emit_select_received(arm, select_r, hooks)
+    ir_emit_call1(ir_reg(), "pith_select_end", "void", select_r)
+    # a `default` arm has only a body, and the others something before it
+    return ir_emit_select_arm_body(arm.children[arm.children.len() - 1], "", 0, "", hooks)
 
-fn ir_emit_rotated_select_probes(probe_arms: List[Int], offset_name: String, result_temp: String, end_l: String, hooks: IrEmitHooks):
-    probe_count := probe_arms.len()
-    probe_done_l := ir_label()
-    offset_r := ir_reg()
-    ir_emit("load {offset_r} {offset_name}")
-    for i in 0..probe_count:
-        case_l := ir_label()
-        next_case_l := ir_label()
-        match_r := ir_reg()
-        case_r := ir_reg()
-        ir_emit("iconst {case_r} {i}")
-        ir_emit("eq {match_r} {offset_r} {case_r}")
-        ir_emit("brif {match_r} {case_l} {next_case_l}")
-        ir_emit_label(case_l)
-        mut j := 0
-        while j < probe_count:
-            probe_idx := (i + j) % probe_count
-            ir_emit_select_probe_arm(probe_arms[probe_idx], result_temp, end_l, hooks)
-            j += 1
-        ir_emit("jmp " + probe_done_l)
-        ir_emit_label(next_case_l)
-    ir_emit_label(probe_done_l)
+## the limit of a select that waits without end.
+SELECT_FOREVER := 9223372036854775807
 
-fn ir_emit_select_probes(probe_arms: List[Int], offset_name: String, result_temp: String, end_l: String, hooks: IrEmitHooks):
-    probe_count := probe_arms.len()
-    if probe_count == 0:
-        return
-    if probe_count == 1:
-        ir_emit_select_probe_arm(probe_arms[0], result_temp, end_l, hooks)
-        return
-    ir_emit_rotated_select_probes(probe_arms, offset_name, result_temp, end_l, hooks)
+# how long the select waits, in milliseconds: not at all with a `default` arm, and
+# without end when it has no `timeout` either.
+fn ir_emit_select_limit(parts: IrSelectParts, hooks: IrEmitHooks) -> Int:
+    if parts.default_idx < 0 and parts.timeout_idx >= 0:
+        return hooks.emit_expr(get_node(parts.timeout_idx).children[0])
+    limit_r := ir_reg()
+    ir_emit("iconst {limit_r} {if parts.default_idx >= 0: 0 else: SELECT_FOREVER}")
+    return limit_r
 
-fn ir_emit_select_default(default_idx: Int, result_temp: String, end_l: String, hooks: IrEmitHooks):
-    if default_idx < 0:
-        return
-    default_node := get_node(default_idx)
-    if default_node.children.len() == 0:
-        return
-    body_r := ir_emit_select_arm_body(default_node.children[0], "", 0, "", hooks)
-    ir_emit("store {result_temp} {body_r}")
-    ir_emit("jmp " + end_l)
-
-fn ir_emit_select_timeout(timeout_idx: Int, deadline_name: String, result_temp: String, end_l: String, hooks: IrEmitHooks):
-    if timeout_idx < 0:
-        return
-    now_r := ir_reg()
-    ir_emit_call0(now_r, "time", "int")
-    deadline_r := ir_reg()
-    ir_emit("load {deadline_r} {deadline_name}")
-    expired_r := ir_reg()
-    ir_emit("gte {expired_r} {now_r} {deadline_r}")
-    timeout_l := ir_label()
-    wait_l := ir_label()
-    ir_emit("brif {expired_r} {timeout_l} {wait_l}")
-    ir_emit_label(timeout_l)
-    timeout_node := get_node(timeout_idx)
-    body_r := ir_emit_select_arm_body(timeout_node.children[1], "", 0, "", hooks)
-    ir_emit("store {result_temp} {body_r}")
-    ir_emit("jmp " + end_l)
-    ir_emit_label(wait_l)
-
-## lower select expr.
+## lower select expr. the runtime picks the arm (runtime/src/concurrency/channel/select.rs).
 pub fn ir_emit_select_expr(idx: Int, hooks: IrEmitHooks) -> Int:
-    node := get_node(idx)
     saved_takes := ir_select_takes_counts
     ir_select_takes_counts = ir_branches_take_counts(idx)
     result_temp := ir_new_temp_name("select")
-    parts := ir_collect_select_parts(node)
-    probe_count := parts.probe_arms.len()
-    deadline_name := ir_emit_select_deadline(parts.timeout_idx, hooks)
+    parts := ir_collect_select_parts(get_node(idx))
+    limit_r := ir_emit_select_limit(parts, hooks)
+    select_r := ir_emit_select_arms(parts.channel_arms, hooks)
+    picked_r := ir_reg()
+    ir_emit_call2(picked_r, "pith_select_wait", "int", select_r, limit_r)
 
-    loop_l := ir_label()
+    mut arms := parts.channel_arms.copy()
+    if parts.default_idx >= 0:
+        arms.push(parts.default_idx)
+    elif parts.timeout_idx >= 0:
+        arms.push(parts.timeout_idx)
     end_l := ir_label()
-    ir_emit_label(loop_l)
-
-    offset_name := ir_emit_select_offset(probe_count)
-    ir_emit_select_probes(parts.probe_arms, offset_name, result_temp, end_l, hooks)
-    ir_emit_select_default(parts.default_idx, result_temp, end_l, hooks)
-    ir_emit_select_timeout(parts.timeout_idx, deadline_name, result_temp, end_l, hooks)
-    ir_emit_select_wait(loop_l, probe_count, offset_name)
+    for arm_idx, at in arms:
+        next_l := ir_label()
+        # the last arm is the only one left
+        if at < arms.len() - 1:
+            at_r := ir_reg()
+            ir_emit("iconst {at_r} {at}")
+            is_picked_r := ir_reg()
+            ir_emit("eq {is_picked_r} {picked_r} {at_r}")
+            arm_l := ir_label()
+            ir_emit("brif {is_picked_r} {arm_l} {next_l}")
+            ir_emit_label(arm_l)
+        body_r := ir_emit_select_arm(arm_idx, select_r, hooks)
+        ir_emit("store {result_temp} {body_r}")
+        ir_emit("jmp " + end_l)
+        ir_emit_label(next_l)
     ir_emit_label(end_l)
     ir_select_takes_counts = saved_takes
     r := ir_reg()

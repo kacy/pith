@@ -57,6 +57,15 @@ picked := select:
 
 Use `default` when you want a non-blocking probe. Use `timeout` when you want to wait for a bounded amount of time.
 
+The channels and the values to send are evaluated once, in the order of the
+arms, before the select looks at any channel. The runtime
+(`runtime/src/concurrency/channel/select.rs`) then tries each arm, starting at
+a different one each time. When none can go on, the task leaves an entry on
+every channel and parks. A task on the other side of an unbuffered channel
+completes the entry directly, so two selects can meet there. On a buffered
+channel it wakes the select, which tries its arms again. A value that was not
+sent is released.
+
 ## Contexts
 
 `std.concurrent` keeps cancellation and deadlines explicit.
@@ -532,7 +541,7 @@ runs out of work parks in its own `epoll_wait` or `kevent`, so a socket
 becoming ready wakes the worker that owns the task directly, with no reactor
 thread in between. Sleeping parks there too: a `time.delay` from inside a task
 registers a timer on its worker's deadline heap instead of blocking the worker,
-so a task sleeping out a backoff, or a `select` idling between probes, costs
+so a task sleeping out a backoff, or a `select` waiting for its timeout, costs
 nothing but its own time. See "Which backend to use" for platform defaults and
 tradeoffs.
 

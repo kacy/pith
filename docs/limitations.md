@@ -204,9 +204,6 @@ edges](book/rough-edges.md).
   another branch of the same `if` or `match` and before any `return` that follows. It
   counts as changed if you change it anywhere in the function. Reorder the code, or read
   what you need before you hand it over.
-- **Two `select`s can't meet on an unbuffered channel**. If one task sends in a `select`
-  and the other receives in one, neither sees the other waiting. Give the channel room
-  for one value, `Channel[Int](1)`, or use a plain `send` or `recv` on one side.
 - **A blocked pipe read under `PITH_GREEN=0` ignores a close**. If you close a child's
   pipe from another task, a read that's already waiting returns only when the child
   writes or exits. With the default backend, it returns at once.

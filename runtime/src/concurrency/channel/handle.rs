@@ -2,6 +2,7 @@
 
 use super::park::lock_state;
 use super::ring::{Ring, Slot};
+use super::select::Entry;
 use crate::handle_registry;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
@@ -60,6 +61,8 @@ pub(super) struct ChannelState {
     /// parked here.
     pub(super) green_receivers: Vec<usize>,
     pub(super) green_senders: Vec<usize>,
+    /// the arms of waiting selects, the longest waiting first.
+    pub(super) selects: Vec<Entry>,
 }
 
 impl ChannelState {
@@ -104,6 +107,17 @@ pub(super) struct ChannelInner {
     pub(super) state: Mutex<ChannelState>,
     pub(super) senders: Condvar,
     pub(super) receivers: Condvar,
+}
+
+impl ChannelInner {
+    /// how many waiters of `role` are parked: the gate that a lock-free
+    /// operation reads to know whether it has to wake one.
+    pub(super) fn parked(&self, role: Role) -> &AtomicUsize {
+        match role {
+            Role::Sender => &self.parked_senders,
+            Role::Receiver => &self.parked_receivers,
+        }
+    }
 }
 
 /// "PCHA": the magic word at the front of every channel allocation. a channel

@@ -36,7 +36,11 @@ suite build make --no-print-directory build-corpus-bins-only
 suite corpus make --no-print-directory verify-green-corpus-only
 suite aborts bash tooling/abort_goldens.sh
 suite green make --no-print-directory green-tests
-suite leaks make --no-print-directory leak-check-only
+if [ -r /proc/self/status ]; then
+  suite leaks make --no-print-directory leak-check-only
+else
+  echo "skip the leak check: it reads /proc"
+fi
 
 # whether the default backend gets this corpus case wrong as well, which makes
 # it a problem with the machine

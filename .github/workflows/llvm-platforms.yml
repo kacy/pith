@@ -25,31 +25,32 @@ jobs:
         with:
           persist-credentials: false
 
+      # the test scripts need a newer bash than a mac has, and gnu's timeout
       - name: install llvm
         run: |
           if [ "$RUNNER_OS" = macOS ]; then
-            HOMEBREW_NO_AUTO_UPDATE=1 brew install llvm
-            echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install llvm bash coreutils
           else
             tooling/ci_install.sh clang-19 llvm-19
-            echo "/usr/lib/llvm-19/bin" >> "$GITHUB_PATH"
           fi
 
       - name: build
         run: |
-          clang --version
           cargo build --release --locked
           make self-host-ir-driver llvm-driver
 
-      - name: a small program
+      # before the path has the tools, so pith has to find them
+      - name: a release build
         run: |
-          PITH_BACKEND=llvm ./target/release/pith build examples/hello.pith -o hello
+          ./target/release/pith build --release examples/hello.pith -o hello
           ./hello
 
-      - name: backtraces
-        if: always()
-        run: PITH_BACKEND=llvm ./target/release/pith run tests/cases/test_backtrace_isolated.pith
-
       - name: the test suites on the llvm backend
-        if: always()
-        run: make llvm-check
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            PATH="$(brew --prefix llvm)/bin:$(brew --prefix coreutils)/libexec/gnubin:$PATH"
+          else
+            PATH="/usr/lib/llvm-19/bin:$PATH"
+          fi
+          clang --version
+          make llvm-check

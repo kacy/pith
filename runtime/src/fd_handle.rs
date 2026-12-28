@@ -29,9 +29,8 @@
 //! ```text
 //!   bits 62..32  generation of the most recent open on this number
 //!   bit  31      live: the handle for that generation has not been closed
-//!   bit  30      kind: 0 a socket, 1 a pipe
 //!   bit  29      opened: the number has had a handle at some point
-//!   bit  28      shutdown: `pith_tcp_shutdown` has been called on this handle
+//!   bit  28      shutdown: `pith_handle_shut_down` has been called on this handle
 //!   bits 27..0   users: calls currently holding a guard
 //! ```
 //!
@@ -46,48 +45,34 @@
 //! at one. generations wrap at 2^31 and never collide in practice: a number
 //! would have to be opened two billion times while one stale handle was kept.
 //!
-//! ## deadlines
+//! ## limits
 //!
-//! a socket can also carry a read deadline and a write deadline: an instant
-//! after which a call that would wait gives up instead (see
-//! `fdio::WaitBudget`). they live in two more tables of the same shape, one
-//! word per number, allocated only when a deadline is first set near that
-//! number. `open` clears both, so a new connection never inherits the
-//! deadline of the one that held its number before, and a deadline is set
-//! through a guard, so the number cannot be recycled between the generation
-//! check and the store.
+//! a handle also carries three numbers for `std.runtime.handle`, which keeps its
+//! time limits in them. they live in tables of the same shape, one word per
+//! number, allocated only when a limit is first set near that number. `open`
+//! clears them, so a new connection never inherits the limits of the one that
+//! held its number before, and a limit is set through a guard, so the number
+//! cannot be recycled between the generation check and the store.
 //!
-//! regular files are not here. `host_fs` keys them by a counter that never
-//! recycles and holds the `File` itself, so a stale file handle already fails
-//! to resolve; and fd 0, 1 and 2 belong to the process for its whole life and
-//! are never closed, so the terminal reads them raw.
+//! open files are not here: `std.runtime.fd` closes one with the last use of
+//! the value that holds it. fd 0, 1 and 2 belong to the process for its whole
+//! life and are never closed, so `std.runtime.standard` reads them raw.
 
 use crate::netpoll;
 use std::os::unix::io::RawFd;
 use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
-
-/// what an fd is, which is to say which syscalls are allowed on it. a handle
-/// of one kind handed to the other kind's entry point is refused as stale
-/// rather than reaching a syscall that would report `ENOTSOCK` or worse.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FdKind {
-    Socket,
-    Pipe,
-}
+use std::sync::Mutex;
 
 const GEN_SHIFT: u32 = 32;
 /// 31 bits of generation keep the handle's sign bit clear: every handle is a
 /// positive `i64`, and 0 stays "no handle".
 const GEN_MASK: u64 = 0x7fff_ffff;
 const LIVE: u64 = 1 << 31;
-const PIPE: u64 = 1 << 30;
 /// set by the first open on a number and never cleared, so a closed
 /// generation-zero slot is not mistaken for a number that was never opened
 /// (both would otherwise be all zeros) and the next open bumps the generation.
 const OPENED: u64 = 1 << 29;
-/// set by `mark_shutdown` (`pith_tcp_shutdown`), so passive listening sockets
+/// set by `mark_shutdown` (`pith_handle_shut_down`), so passive listening sockets
 /// on macOS/BSDs (where POSIX `shutdown(2)` fails with `ENOTCONN`) still wake
 /// accept loops and report shutdown cleanly.
 const SHUTDOWN: u64 = 1 << 28;
@@ -155,15 +140,10 @@ const CHUNKS: usize = 4096;
 type Table = [AtomicPtr<AtomicU64>; CHUNKS];
 
 static TABLE: Table = [const { AtomicPtr::new(std::ptr::null_mut()) }; CHUNKS];
-static READ_DEADLINES: Table = [const { AtomicPtr::new(std::ptr::null_mut()) }; CHUNKS];
-static WRITE_DEADLINES: Table = [const { AtomicPtr::new(std::ptr::null_mut()) }; CHUNKS];
-/// the socket's `SO_RCVTIMEO` and `SO_SNDTIMEO` as last read from the kernel,
-/// so that a wait does not ask with a `getsockopt` each time. a word holds the
-/// generation of the handle it was read through in its high half, so a value
-/// is never taken for a later handle on the same number, and in its low half
-/// 0 when nothing is cached, 1 for no timeout, or the milliseconds plus one.
-static READ_TIMEOUTS: Table = [const { AtomicPtr::new(std::ptr::null_mut()) }; CHUNKS];
-static WRITE_TIMEOUTS: Table = [const { AtomicPtr::new(std::ptr::null_mut()) }; CHUNKS];
+/// how many numbers a handle carries for `std.runtime.handle`.
+const LIMIT_COUNT: usize = 3;
+static LIMITS: [Table; LIMIT_COUNT] =
+    [const { [const { AtomicPtr::new(std::ptr::null_mut()) }; CHUNKS] }; LIMIT_COUNT];
 /// bitmask of netpoll worker pollers that currently hold `fd` armed:
 /// bits `0..62` map directly to worker indices `0..62`, and bit `63`
 /// (`POLLER_OVERFLOW_BIT`) is set when any worker `>= 63` registers `fd` (so
@@ -345,13 +325,6 @@ fn users(word: u64) -> u64 {
     word & USERS_MASK
 }
 
-fn kind_bit(kind: FdKind) -> u64 {
-    match kind {
-        FdKind::Socket => 0,
-        FdKind::Pipe => PIPE,
-    }
-}
-
 /// split a handle into its fd and generation. `None` for zero, a negative
 /// value, or anything with the sign bit set, none of which name a descriptor.
 fn split(handle: i64) -> Option<(usize, u64)> {
@@ -375,7 +348,7 @@ fn make_handle(fd: usize, generation: u64) -> i64 {
 /// `close(2)` on a registered number is the one this module runs when its
 /// handle retires. an os-thread reader still blocked on the old description
 /// keeps that description alive in the kernel, not the number.
-pub(crate) fn open(fd: RawFd, kind: FdKind) -> i64 {
+pub(crate) fn open(fd: RawFd) -> i64 {
     if fd < 0 {
         return 0;
     }
@@ -384,10 +357,9 @@ pub(crate) fn open(fd: RawFd, kind: FdKind) -> i64 {
         return 0;
     };
     // the previous handle on this number is dead, so nothing can set a
-    // deadline or last-poller entry for the new generation until this handle
-    // is returned. Note: `POLLER_MASK` is NOT cleared here because
-    // `finish_nonblocking_connect` may arm `fd` in a poller before `open()`.
-    for table in [&READ_DEADLINES, &WRITE_DEADLINES, &LAST_POLLER] {
+    // limit or last-poller entry for the new generation until this handle is
+    // returned.
+    for table in LIMITS.iter().chain([&LAST_POLLER]) {
         if let Some(word) = slot_in(table, fd) {
             word.store(0, Ordering::Release);
         }
@@ -405,7 +377,7 @@ pub(crate) fn open(fd: RawFd, kind: FdKind) -> i64 {
             // the first generation that names it.
             generation = 1;
         }
-        let fresh = (generation << GEN_SHIFT) | LIVE | OPENED | kind_bit(kind);
+        let fresh = (generation << GEN_SHIFT) | LIVE | OPENED;
         match slot.compare_exchange_weak(word, fresh, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => return make_handle(fd, generation),
             Err(current) => word = current,
@@ -419,7 +391,6 @@ pub(crate) fn open(fd: RawFd, kind: FdKind) -> i64 {
 /// closer deferred.
 pub(crate) struct Guard {
     fd: RawFd,
-    handle: i64,
     slot: &'static AtomicU64,
 }
 
@@ -449,8 +420,8 @@ impl Guard {
         (self.slot.load(Ordering::SeqCst) & LIVE) != 0
     }
 
-    /// is the handle both open and not shut down via `pith_tcp_shutdown`?
-    /// used by accept loops so graceful shutdown breaks out immediately on
+    /// is the handle both open and not shut down via `pith_handle_shut_down`?
+    /// a wait asks this, so a graceful shutdown ends an accept loop at once on
     /// macOS and BSDs where `shutdown(2)` on a listening socket fails with
     /// `ENOTCONN`.
     pub(crate) fn is_active(&self) -> bool {
@@ -479,16 +450,15 @@ fn is_live(handle: i64) -> bool {
     generation == self::generation(word) && (word & LIVE) != 0
 }
 
-/// take a hold on `handle` for a syscall of `kind`. `None` when the handle is
-/// stale (closed, never opened, of the other kind, or not a handle at all),
-/// which the caller reports as an ordinary failed call.
-pub(crate) fn acquire(handle: i64, kind: FdKind) -> Option<Guard> {
+/// take a hold on `handle` for a syscall. `None` when the handle is stale
+/// (closed, never opened, or not a handle at all), which the caller reports as
+/// an ordinary failed call.
+pub(crate) fn acquire(handle: i64) -> Option<Guard> {
     let (fd, generation, slot) = resolve_slot(handle)?;
     let mut word = slot.load(Ordering::Acquire);
     loop {
         if generation != self::generation(word)
             || word & LIVE == 0
-            || word & PIPE != kind_bit(kind)
             || users(word) == USERS_MASK
         {
             return None;
@@ -497,7 +467,6 @@ pub(crate) fn acquire(handle: i64, kind: FdKind) -> Option<Guard> {
             Ok(_) => {
                 return Some(Guard {
                     fd: fd as RawFd,
-                    handle,
                     slot,
                 })
             }
@@ -524,28 +493,29 @@ pub(crate) fn mark_shutdown(guard: &Guard) {
     wake_waiters(guard.fd());
 }
 
-/// end the hold that `Guard::keep` left on `handle`.
-pub(crate) fn release(handle: i64) {
-    if let Some((fd, _, slot)) = resolve_slot(handle) {
-        release_slot(fd as RawFd, slot);
-    }
+/// end the hold that `Guard::keep` left on `handle`. returns false when the
+/// handle was closed during it.
+pub(crate) fn release(handle: i64) -> bool {
+    resolve_slot(handle).is_some_and(|(fd, _, slot)| release_slot(fd as RawFd, slot))
 }
 
-/// drop one hold on `slot`. the user count reaching zero on a handle that has
+/// drop one hold on `slot`, and say whether its handle is still open. the user count reaching zero on a handle that has
 /// been closed is the deferred close: this user was the one keeping the number
 /// reserved, so it runs the `close(2)`.
 ///
 /// While any hold is active `users` (bits 27..0) is `>= 1` and the generation
 /// cannot advance, so a single `fetch_sub(1, AcqRel)` can never borrow into
-/// `SHUTDOWN` / `OPENED` / `PIPE` / `LIVE` / `generation` and synchronizes
+/// `SHUTDOWN` / `OPENED` / `LIVE` / `generation` and synchronizes
 /// every prior guard holder's syscall with `finish_close`.
 #[inline]
-fn release_slot(fd: RawFd, slot: &'static AtomicU64) {
+fn release_slot(fd: RawFd, slot: &'static AtomicU64) -> bool {
     let prev = slot.fetch_sub(1, Ordering::AcqRel);
     debug_assert!(users(prev) > 0, "fd_handle user count underflow");
-    if (prev & LIVE) == 0 && users(prev) == 1 {
+    let live = (prev & LIVE) != 0;
+    if !live && users(prev) == 1 {
         finish_close(fd);
     }
+    live
 }
 
 /// the `close(2)` itself, run exactly once per handle, by whichever of the
@@ -562,85 +532,25 @@ fn finish_close(fd: RawFd) {
     }
 }
 
-/// the instant deadlines are stored relative to. a stored word is the
-/// nanoseconds since it plus one, so zero can mean no deadline.
-fn epoch() -> Instant {
-    static EPOCH: OnceLock<Instant> = OnceLock::new();
-    *EPOCH.get_or_init(Instant::now)
+/// one of the numbers that the handle of `guard` carries, which are 0 until
+/// they are set: one load when none was ever set near this number.
+pub(crate) fn limit(guard: &Guard, which: usize) -> i64 {
+    LIMITS
+        .get(which)
+        .and_then(|table| slot_in(table, guard.fd() as usize))
+        .map_or(0, |word| word.load(Ordering::Acquire) as i64)
 }
 
-fn deadline_table(write: bool) -> &'static Table {
-    if write {
-        &WRITE_DEADLINES
-    } else {
-        &READ_DEADLINES
-    }
-}
-
-/// set or clear the read or write deadline of the socket `guard` holds.
-pub(crate) fn set_deadline(guard: &Guard, write: bool, at: Option<Instant>) {
+/// change one of these numbers.
+pub(crate) fn set_limit(guard: &Guard, which: usize, value: i64) {
+    let Some(table) = LIMITS.get(which) else {
+        return;
+    };
     let fd = guard.fd() as usize;
-    let table = deadline_table(write);
-    let Some(at) = at else {
-        if let Some(slot) = slot_in(table, fd) {
-            slot.store(0, Ordering::Release);
-        }
-        return;
-    };
-    let since = at.saturating_duration_since(epoch()).as_nanos();
-    let word = since.min(u64::MAX as u128 - 1) as u64 + 1;
-    if let Some(slot) = slot_or_allocate_in(table, fd) {
-        slot.store(word, Ordering::Release);
+    let word = if value == 0 { slot_in(table, fd) } else { slot_or_allocate_in(table, fd) };
+    if let Some(word) = word {
+        word.store(value as u64, Ordering::Release);
     }
-}
-
-fn timeout_table(write: bool) -> &'static Table {
-    if write {
-        &WRITE_TIMEOUTS
-    } else {
-        &READ_TIMEOUTS
-    }
-}
-
-/// the read or write timeout of the socket `guard` holds as cached, in
-/// milliseconds or -1 for none, or `None` when nothing is cached for it.
-pub(crate) fn cached_timeout(guard: &Guard, write: bool) -> Option<i64> {
-    let (fd, generation) = split(guard.handle)?;
-    let word = slot_in(timeout_table(write), fd)?.load(Ordering::Acquire);
-    if word >> 32 != generation {
-        return None;
-    }
-    match word & 0xffff_ffff {
-        0 => None,
-        1 => Some(-1),
-        code => Some(code as i64 - 1),
-    }
-}
-
-/// cache the read or write timeout of the socket `guard` holds: milliseconds,
-/// -1 for none, or `None` to forget it, so the next wait asks the kernel.
-pub(crate) fn cache_timeout(guard: &Guard, write: bool, ms: Option<i64>) {
-    let Some((fd, generation)) = split(guard.handle) else {
-        return;
-    };
-    let code = match ms {
-        None => 0,
-        Some(ms) if ms <= 0 => 1,
-        Some(ms) => (ms as u64).min(u32::MAX as u64 - 1) + 1,
-    };
-    if let Some(slot) = slot_or_allocate_in(timeout_table(write), fd) {
-        slot.store((generation << 32) | code, Ordering::Release);
-    }
-}
-
-/// the read or write deadline set on `fd`, if there is one: one load when no
-/// deadline was ever set near this number.
-pub(crate) fn deadline(fd: RawFd, write: bool) -> Option<Instant> {
-    let word = slot_in(deadline_table(write), fd as usize)?.load(Ordering::Acquire);
-    if word == 0 {
-        return None;
-    }
-    Some(epoch() + Duration::from_nanos(word - 1))
 }
 
 /// close `handle`. returns true when this call retired it; false for a handle
@@ -649,13 +559,11 @@ pub(crate) fn deadline(fd: RawFd, write: bool) -> Option<Instant> {
 ///
 /// with no call in flight the fd is closed here. with users inside, the handle
 /// is marked dead (no new call can take a hold) and the users are woken: a
-/// socket is shut down in both directions, which returns a blocked `recv`,
-/// `send`, `accept` or `poll` on it with nothing, and the reactor resolves
-/// every parked waiter with a closed outcome. each of those calls then sees the
-/// handle is dead, fails, and drops its guard; the last one runs the close.
-/// a pipe has no shutdown: an os-thread reader blocked on one keeps the number
-/// reserved until its writer speaks or exits, the same time it would have
-/// stayed blocked with the fd closed underneath it.
+/// socket is shut down in both directions, which a `poll` on it notices (a pipe
+/// refuses that, and its waiters have a descriptor of their own to be woken by),
+/// and the reactor resolves every parked waiter with a closed outcome. each of
+/// those calls then sees that the handle is dead, fails, and drops its guard;
+/// the last one runs the close.
 pub(crate) fn close(handle: i64) -> bool {
     let Some((fd, generation, slot)) = resolve_slot(handle) else {
         return false;
@@ -683,12 +591,10 @@ pub(crate) fn close(handle: i64) -> bool {
             match slot.compare_exchange_weak(word, next, Ordering::SeqCst, Ordering::Acquire) {
                 Ok(_) => {
                     let raw_fd = fd as RawFd;
-                    if next & PIPE == 0 {
-                        // SAFETY: shutdown on an fd we hold a temporary user count on;
-                        // finish_close cannot run until release_slot() drops our hold below.
-                        unsafe {
-                            libc::shutdown(raw_fd, libc::SHUT_RDWR);
-                        }
+                    // SAFETY: shutdown on an fd we hold a temporary user count on;
+                    // finish_close cannot run until release_slot() drops our hold below.
+                    unsafe {
+                        libc::shutdown(raw_fd, libc::SHUT_RDWR);
                     }
                     wake_waiters(raw_fd);
                     release_slot(raw_fd, slot);
@@ -739,7 +645,7 @@ mod tests {
     #[test]
     fn the_first_handle_on_a_number_is_the_number_itself() {
         let fd = socket_on(1201);
-        let handle = open(fd, FdKind::Socket);
+        let handle = open(fd);
         assert_eq!(handle, fd as i64);
         assert!(is_live(handle));
         assert!(close(handle));
@@ -747,40 +653,12 @@ mod tests {
     }
 
     #[test]
-    fn a_cached_timeout_belongs_to_the_handle_it_was_read_through() {
-        let fd = socket_on(1207);
-        let first = open(fd, FdKind::Socket);
-        {
-            let guard = acquire(first, FdKind::Socket).expect("live handle");
-            assert_eq!(cached_timeout(&guard, false), None);
-            cache_timeout(&guard, false, Some(250));
-            assert_eq!(cached_timeout(&guard, false), Some(250));
-            assert_eq!(cached_timeout(&guard, true), None);
-            cache_timeout(&guard, true, Some(-1));
-            assert_eq!(cached_timeout(&guard, true), Some(-1));
-            cache_timeout(&guard, false, None);
-            assert_eq!(cached_timeout(&guard, false), None);
-            cache_timeout(&guard, false, Some(5000));
-        }
-        assert!(close(first));
-        // the next handle on the number does not see the old socket's values.
-        let fd = socket_on(1207);
-        let second = open(fd, FdKind::Socket);
-        {
-            let guard = acquire(second, FdKind::Socket).expect("live handle");
-            assert_eq!(cached_timeout(&guard, false), None);
-            assert_eq!(cached_timeout(&guard, true), None);
-        }
-        assert!(close(second));
-    }
-
-    #[test]
     fn a_live_handle_is_accepted_and_a_closed_one_refused() {
         let fd = socket_on(1202);
-        let handle = open(fd, FdKind::Socket);
-        assert_eq!(acquire(handle, FdKind::Socket).map(|g| g.fd()), Some(fd));
+        let handle = open(fd);
+        assert_eq!(acquire(handle).map(|g| g.fd()), Some(fd));
         assert!(close(handle));
-        assert!(acquire(handle, FdKind::Socket).is_none());
+        assert!(acquire(handle).is_none());
         assert!(!is_live(handle));
         // a second close is a no-op, not a second close(2).
         assert!(!close(handle));
@@ -789,38 +667,38 @@ mod tests {
     #[test]
     fn a_recycled_number_gets_a_new_generation_and_the_old_handle_is_refused() {
         let fd = socket_on(1203);
-        let old = open(fd, FdKind::Socket);
+        let old = open(fd);
         assert!(close(old));
         // the kernel hands the number out again; the new handle differs.
         let again = socket_on(1203);
         assert_eq!(again, fd);
-        let new = open(again, FdKind::Socket);
+        let new = open(again);
         assert_ne!(new, old);
         assert_eq!(new & FD_MASK as i64, fd as i64);
-        assert!(acquire(old, FdKind::Socket).is_none());
+        assert!(acquire(old).is_none());
         assert!(!is_live(old));
         assert!(!close(old), "a stale close must not touch the new handle");
         assert!(is_live(new));
-        assert_eq!(acquire(new, FdKind::Socket).map(|g| g.fd()), Some(fd));
+        assert_eq!(acquire(new).map(|g| g.fd()), Some(fd));
         assert!(close(new));
     }
 
     #[test]
     fn a_close_with_a_user_inside_is_deferred_to_that_user() {
         let fd = socket_on(1204);
-        let handle = open(fd, FdKind::Socket);
-        let guard = acquire(handle, FdKind::Socket).expect("live");
+        let handle = open(fd);
+        let guard = acquire(handle).expect("live");
         assert!(close(handle));
         // dead to new callers, and the guard sees it, but the number is still
         // reserved: the kernel has not been told.
-        assert!(acquire(handle, FdKind::Socket).is_none());
+        assert!(acquire(handle).is_none());
         assert!(!guard.is_live());
         assert!(fd_is_open(fd));
         drop(guard);
         assert!(!fd_is_open(fd));
         // and the number, once reopened, is a fresh generation.
         let again = socket_on(1204);
-        let new = open(again, FdKind::Socket);
+        let new = open(again);
         assert_ne!(new, handle);
         assert!(close(new));
     }
@@ -835,10 +713,10 @@ mod tests {
         assert_eq!(unsafe { libc::dup2(fd, 0) }, 0);
         // SAFETY: closing the original; the dup keeps the socket open.
         unsafe { libc::close(fd) };
-        let handle = open(0, FdKind::Socket);
+        let handle = open(0);
         assert_ne!(handle, 0);
         assert_eq!(handle & FD_MASK as i64, 0);
-        assert_eq!(acquire(handle, FdKind::Socket).map(|g| g.fd()), Some(0));
+        assert_eq!(acquire(handle).map(|g| g.fd()), Some(0));
         assert!(is_live(handle));
         // the socket stays on fd 0 for the rest of the process rather than
         // being closed: a freed 0 would be handed to another test's socket
@@ -846,50 +724,36 @@ mod tests {
     }
 
     #[test]
-    fn a_handle_of_one_kind_is_refused_by_the_other() {
-        let fd = socket_on(1205);
-        let handle = open(fd, FdKind::Pipe);
-        assert!(acquire(handle, FdKind::Socket).is_none());
-        assert!(acquire(handle, FdKind::Pipe).is_some());
-        assert!(close(handle));
-    }
-
-    #[test]
-    fn a_deadline_is_kept_until_cleared_and_a_reopen_drops_it() {
+    fn a_reopened_number_has_none_of_the_old_limits() {
         let fd = socket_on(1206);
-        let handle = open(fd, FdKind::Socket);
-        assert_eq!(deadline(fd, false), None);
-        let at = Instant::now() + Duration::from_millis(500);
+        let handle = open(fd);
         {
-            let guard = acquire(handle, FdKind::Socket).expect("live");
-            set_deadline(&guard, false, Some(at));
-            assert_eq!(deadline(fd, true), None);
-            let got = deadline(fd, false).expect("set");
-            assert!(got <= at && at.duration_since(got) < Duration::from_micros(1));
-            set_deadline(&guard, true, Some(at));
-            set_deadline(&guard, false, None);
-            assert_eq!(deadline(fd, false), None);
-            assert!(deadline(fd, true).is_some());
+            let guard = acquire(handle).expect("live");
+            set_limit(&guard, 0, 250);
+            set_limit(&guard, 2, -1);
+            set_limit(&guard, LIMIT_COUNT, 5);
+            assert_eq!([0, 1, 2, LIMIT_COUNT].map(|which| limit(&guard, which)), [250, 0, -1, 0]);
+            set_limit(&guard, 2, 0);
+            assert_eq!(limit(&guard, 2), 0);
         }
         assert!(close(handle));
-        let again = socket_on(1206);
-        let new = open(again, FdKind::Socket);
-        assert_eq!(deadline(fd, true), None, "a new handle starts with no deadline");
+        let new = open(socket_on(1206));
+        assert_eq!(acquire(new).map(|guard| limit(&guard, 0)), Some(0));
         assert!(close(new));
     }
 
     #[test]
     fn values_that_are_not_handles_are_refused() {
-        assert!(acquire(0, FdKind::Socket).is_none());
-        assert!(acquire(-1, FdKind::Socket).is_none());
-        assert!(acquire(i64::MAX, FdKind::Socket).is_none());
+        assert!(acquire(0).is_none());
+        assert!(acquire(-1).is_none());
+        assert!(acquire(i64::MAX).is_none());
         assert!(!is_live(0));
         assert!(!close(0));
         assert!(!close(-1));
         // a number nothing was ever opened on has no slot, and no chunk is
         // allocated to find out.
-        assert!(acquire((CHUNKS * CHUNK - 1) as i64, FdKind::Socket).is_none());
-        assert_eq!(open(-1, FdKind::Socket), 0);
+        assert!(acquire((CHUNKS * CHUNK - 1) as i64).is_none());
+        assert_eq!(open(-1), 0);
     }
 
     #[test]
@@ -917,7 +781,7 @@ mod tests {
     #[test]
     fn last_poller_tracks_worker_and_invalidates_on_reopen() {
         let fd = socket_on(1209);
-        let first = open(fd, FdKind::Socket);
+        let first = open(fd);
         assert_eq!(last_poller(fd), None);
         set_last_poller(fd, 3);
         assert_eq!(last_poller(fd), Some(3));
@@ -927,7 +791,7 @@ mod tests {
         assert_eq!(last_poller(fd), None);
 
         let again = socket_on(1209);
-        let second = open(again, FdKind::Socket);
+        let second = open(again);
         assert_eq!(last_poller(fd), None);
         set_last_poller(fd, 1);
         assert_eq!(last_poller(fd), Some(1));
@@ -938,9 +802,9 @@ mod tests {
     fn guard_fetch_sub_close_race_closes_fd_once() {
         for _ in 0..64 {
             let fd = socket_on(1210);
-            let handle = open(fd, FdKind::Socket);
-            let g1 = acquire(handle, FdKind::Socket).expect("live");
-            let g2 = acquire(handle, FdKind::Socket).expect("live");
+            let handle = open(fd);
+            let g1 = acquire(handle).expect("live");
+            let g2 = acquire(handle).expect("live");
             assert!(g1.is_live() && g1.is_active());
             let closer = std::thread::spawn(move || close(handle));
             let dropper = std::thread::spawn(move || drop(g2));

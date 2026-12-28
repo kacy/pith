@@ -1,7 +1,6 @@
-//! Readiness waiting, deadline budgeting, and socket timeout caching.
+//! Waiting until a file is ready.
 
-use super::transfer::Channel;
-use super::{deadline_after_ms, MAX_WAIT_MS};
+use super::MAX_WAIT_MS;
 use crate::concurrency::green;
 use crate::fd_handle::{self, Guard};
 use crate::netpoll;
@@ -155,15 +154,13 @@ pub(crate) fn signal_wake_fd(wake_w: RawFd) {
     }
 }
 
-/// Map `poll(2)` `revents` into the runtime's tri-state readiness contract:
-/// `1` ready/hangup, `-1` error/invalid.
-fn classify_revents(revents: i16, events: i16) -> i64 {
-    if (revents & libc::POLLNVAL) != 0 || (revents & libc::POLLERR) != 0 {
+/// What `poll(2)` found about a file: `1` when a call on it returns at once, if only with
+/// an error, which then says what is wrong, and `-1` when there is no such file.
+fn classify_revents(revents: i16) -> i64 {
+    if (revents & libc::POLLNVAL) != 0 {
         -1
-    } else if (revents & events) != 0 || (revents & libc::POLLHUP) != 0 {
-        1
     } else {
-        -1
+        1
     }
 }
 
@@ -179,6 +176,26 @@ fn remaining_wait_ms(deadline: Instant) -> Option<i64> {
     Some(nanos.div_ceil(1_000_000).min(i64::MAX as u128) as i64)
 }
 
+/// whether a shutdown of this file ends a `poll` for it. it does for every linux socket, and
+/// closing or shutting down a handle does that first, so such a wait needs no wakeup
+/// descriptor, which takes longer than the rest of a short wait.
+fn shutdown_wakes(fd: i64) -> bool {
+    let mut kind: libc::c_int = 0;
+    let mut size = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    cfg!(target_os = "linux")
+        // SAFETY: the system writes at most `size` bytes, into `kind`, and refuses a file
+        // that isn't a socket.
+        && unsafe {
+            libc::getsockopt(
+                fd as i32,
+                libc::SOL_SOCKET,
+                libc::SO_TYPE,
+                (&mut kind as *mut libc::c_int).cast(),
+                &mut size,
+            )
+        } == 0
+}
+
 fn poll_wait_guarded_fd(fd: i64, events: i16, timeout_ms: i64, live: &dyn Fn() -> bool) -> i64 {
     if !live() {
         return -1;
@@ -187,7 +204,8 @@ fn poll_wait_guarded_fd(fd: i64, events: i16, timeout_ms: i64, live: &dyn Fn() -
         let ready = poll_wait_any_fd(fd, events, 0);
         return if ready == 1 && !live() { -1 } else { ready };
     }
-    let Some(wake) = WakeSignal::open() else {
+    let wake = if shutdown_wakes(fd) { None } else { WakeSignal::open() };
+    let Some(wake) = wake else {
         let ready = poll_wait_any_fd(fd, events, timeout_ms);
         return if ready == 1 && !live() { -1 } else { ready };
     };
@@ -236,7 +254,7 @@ fn poll_wait_guarded_fd(fd: i64, events: i16, timeout_ms: i64, live: &dyn Fn() -
                 if !live() {
                     return -1;
                 }
-                return classify_revents(revents, events);
+                return classify_revents(revents);
             }
             continue;
         }
@@ -281,7 +299,7 @@ pub(crate) fn poll_wait_any_fd(fd: i64, events: i16, timeout_ms: i64) -> i64 {
         // SAFETY: polling one `pollfd` we own for the length of the call.
         let status = unsafe { libc::poll(&mut poll_fd, 1, timeout) };
         if status > 0 {
-            return classify_revents(poll_fd.revents, events);
+            return classify_revents(poll_fd.revents);
         }
         if status == 0 {
             return 0;
@@ -301,9 +319,9 @@ pub(crate) fn poll_wait_any_fd(fd: i64, events: i16, timeout_ms: i64) -> i64 {
 /// this is the seam: the green branch never parks the worker OS thread; the
 /// os-thread branch is an ordinary blocking `poll` and must not spin.
 ///
-/// this is the raw-fd wait, for descriptors that are not handles: a connect in
-/// progress, a pidfd, the terminal. a call on a handle waits through
-/// `wait_guarded`, which also notices the handle being closed under it.
+/// this is the raw-fd wait, for the descriptor that tells a program about signals. a
+/// call on a handle waits through `wait_guarded`, which also notices the handle being
+/// closed under it.
 pub(crate) fn wait_ready(fd: i64, read: bool, timeout_ms: i64) -> i64 {
     if fd <= 0 {
         return -1;
@@ -312,60 +330,30 @@ pub(crate) fn wait_ready(fd: i64, read: bool, timeout_ms: i64) -> i64 {
     wait_ready_unguarded(fd, read, timeout_ms)
 }
 
-/// What `wait_with` is waiting on, encoding both the descriptor and its
-/// liveness predicate without a boolean/closure pair.
-#[derive(Clone, Copy)]
-enum WaitTarget<'a> {
-    Raw(i64),
-    Live(&'a Guard),
-    Active(&'a Guard),
-}
-
-impl WaitTarget<'_> {
-    fn fd(self) -> i64 {
-        match self {
-            WaitTarget::Raw(fd) => fd,
-            WaitTarget::Live(g) | WaitTarget::Active(g) => g.fd() as i64,
-        }
-    }
-
-    fn is_guarded(self) -> bool {
-        !matches!(self, WaitTarget::Raw(_))
-    }
-
-    fn is_live(self) -> bool {
-        match self {
-            WaitTarget::Raw(_) => true,
-            WaitTarget::Live(g) => g.is_live(),
-            WaitTarget::Active(g) => g.is_active(),
-        }
-    }
-}
-
 /// `wait_ready` on a handle's fd. a close that lands while the caller is parked
 /// ends the wait with an error rather than a readiness: the reactor resolves a
-/// parked waiter that way itself, and the `poll` branch (which the closer
-/// wakes by shutting the socket down) asks the handle on the way out.
+/// parked waiter that way itself, and the `poll` branch asks the handle on the
+/// way out. a shutdown ends it too, and with a readiness: the call that waited
+/// then finds the end of the stream, or fails. on macOS and BSDs only the handle
+/// knows about that for a listener, where `shutdown(2)` fails with `ENOTCONN`.
 pub(crate) fn wait_guarded(guard: &Guard, read: bool, timeout_ms: i64) -> i64 {
     crate::perf_stats!(PERF_REACTOR_WAITS += 1);
-    wait_with(WaitTarget::Live(guard), read, timeout_ms)
-}
-
-/// `wait_guarded` for listener accept loops: also breaks out when
-/// `pith_tcp_shutdown` marks the listener shut down (critical on macOS and
-/// BSDs where POSIX `shutdown(2)` fails with `ENOTCONN` on passive sockets).
-pub(crate) fn wait_guarded_active(guard: &Guard, read: bool, timeout_ms: i64) -> i64 {
-    crate::perf_stats!(PERF_REACTOR_WAITS += 1);
-    wait_with(WaitTarget::Active(guard), read, timeout_ms)
+    let waited = wait_with(guard.fd().into(), Some(guard), read, timeout_ms);
+    let is_shut_down = guard.is_live() && !guard.is_active();
+    if waited < 0 && is_shut_down {
+        1
+    } else {
+        waited
+    }
 }
 
 /// `wait_guarded` for a caller that has not just seen its syscall would block,
-/// such as `tcp_wait_readable`. the reactor wakes a task when the fd's readiness
+/// such as `pith_handle_ready`. the reactor wakes a task when the fd's readiness
 /// changes, so a fd that is already ready would never wake it. a green caller
 /// therefore asks the fd first and waits only when it is not ready now.
 pub(crate) fn wait_guarded_level(guard: &Guard, read: bool, timeout_ms: i64) -> i64 {
     match probe(guard.fd() as i64, read, timeout_ms) {
-        Some(1) if !guard.is_live() => -1,
+        Some(_) if !guard.is_live() => -1,
         Some(ready) => ready,
         None => wait_guarded(guard, read, timeout_ms),
     }
@@ -399,143 +387,24 @@ pub(super) fn probe(fd: i64, read: bool, timeout_ms: i64) -> Option<i64> {
 /// "no handle" sentinel throughout the socket code, so the guard stays on
 /// `wait_ready` itself; this seam exists precisely so it never weakens.
 pub(super) fn wait_ready_unguarded(fd: i64, read: bool, timeout_ms: i64) -> i64 {
-    wait_with(WaitTarget::Raw(fd), read, timeout_ms)
+    wait_with(fd, None, read, timeout_ms)
 }
 
-/// the wait all entry points share.
-fn wait_with(target: WaitTarget<'_>, read: bool, timeout_ms: i64) -> i64 {
-    let fd = target.fd();
+/// the wait all entry points share. with a guard, it also ends once the handle
+/// is closed or shut down.
+fn wait_with(fd: i64, guard: Option<&Guard>, read: bool, timeout_ms: i64) -> i64 {
     if fd < 0 {
         return -1;
     }
     let timeout_ms = std::cmp::min(timeout_ms, MAX_WAIT_MS);
-    let live = || target.is_live();
-    match green::current_task() {
-        Some(task) => netpoll::wait_io(fd as RawFd, read, timeout_ms, task, &live),
-        None => {
-            let events = if read { libc::POLLIN } else { libc::POLLOUT };
-            if target.is_guarded() {
-                poll_wait_guarded_fd(fd, events, timeout_ms, &live)
-            } else {
-                poll_wait_any_fd(fd, events, timeout_ms)
-            }
-        }
+    let live = || guard.is_none_or(Guard::is_active);
+    if let Some(task) = green::current_task() {
+        return netpoll::wait_io(fd as RawFd, read, timeout_ms, task, &live);
     }
-}
-
-/// Convert a kernel `timeval` returned by `getsockopt(SO_RCVTIMEO/SO_SNDTIMEO)`
-/// into milliseconds, returning `-1` when unset (`0, 0`), rounding positive
-/// sub-millisecond timeouts up to `1`, and saturating large values to
-/// `MAX_WAIT_MS` without signed overflow.
-pub(super) fn timeval_to_timeout_ms(tv: libc::timeval) -> i64 {
-    if tv.tv_sec == 0 && tv.tv_usec == 0 {
-        return -1;
-    }
-    let ms = (tv.tv_sec as i64)
-        .saturating_mul(1000)
-        .saturating_add((tv.tv_usec as i64).max(0) / 1000);
-    std::cmp::max(1, ms).min(MAX_WAIT_MS)
-}
-
-/// read one of the socket timeout options off `fd` as milliseconds, returning
-/// `-1` for "no deadline". that covers the option being unset, the fd not
-/// being a socket, and the call failing for any other reason. `-1` is the safe
-/// answer to all three: it is what every caller that never set a timeout wants.
-///
-/// a sub-millisecond timeout rounds up to 1 ms rather than down to 0, because
-/// `0` means "do not wait" to `wait_ready` and would turn a 500 µs deadline into
-/// an instant failure.
-pub(super) fn socket_timeout_ms(fd: i64, option: libc::c_int) -> i64 {
-    let mut tv = libc::timeval {
-        tv_sec: 0,
-        tv_usec: 0,
-    };
-    let mut len = std::mem::size_of::<libc::timeval>() as libc::socklen_t;
-    // SAFETY: getsockopt writing a `timeval` of exactly the length we declare,
-    // on an fd pith owns for the duration of the call.
-    let rc = unsafe {
-        libc::getsockopt(
-            fd as i32,
-            libc::SOL_SOCKET,
-            option,
-            &mut tv as *mut libc::timeval as *mut libc::c_void,
-            &mut len,
-        )
-    };
-    if rc != 0 {
-        return -1;
-    }
-    timeval_to_timeout_ms(tv)
-}
-/// `channel.timeout_ms` for the fd `guard` holds, read from the kernel once
-/// per handle and cached after that. `pith_tcp_set_timeout` forgets the cached
-/// value, so the next wait reads the new one back.
-pub(super) fn cached_timeout_ms(guard: &Guard, read: bool, channel: Channel) -> i64 {
-    let write = !read;
-    if let Some(ms) = crate::fd_handle::cached_timeout(guard, write) {
-        return ms;
-    }
-    let ms = channel.timeout_ms(guard.fd() as i64, read);
-    crate::fd_handle::cache_timeout(guard, write, Some(ms));
-    ms
-}
-
-/// the time one retry loop may spend waiting for its fd: asked for the first
-/// time the loop would block, then spent down across the retries after it.
-///
-/// two properties, both of which the shape exists for.
-///
-/// the timeout is only ever asked for on the path that is about to park, so a
-/// read that finds its bytes already there pays nothing for it. the extra
-/// `getsockopt`, made once per handle (see `cached_timeout_ms`), lands exactly
-/// where the caller was going to sleep anyway.
-///
-/// and a wake with nothing behind it cannot restart the clock. the caller asked
-/// for one bounded read, not an unbounded series of bounded waits, so a retry
-/// gets what is left of the original budget rather than a fresh copy of it,
-/// which is also how `SO_RCVTIMEO` bounds the blocking read this mirrors.
-#[derive(Clone, Copy)]
-pub(super) enum WaitBudget {
-    /// the loop has not blocked yet, so nothing has been asked for.
-    Unasked,
-    /// no deadline. a pipe, or a socket with no timeout set (most of them, and
-    /// everything that never calls `set_timeout`).
-    Forever,
-    /// give up once this instant passes.
-    Until(Instant),
-}
-
-impl WaitBudget {
-    /// wait for `fd` to become ready within what is left of the budget,
-    /// resolving the budget from the fd on the first call. returns
-    /// `wait_ready`'s tri-state, with `0` also covering a budget already spent.
-    pub(super) fn wait(&mut self, guard: &Guard, read: bool, channel: Channel) -> i64 {
-        let resolved = match *self {
-            WaitBudget::Unasked => {
-                let per_call = match cached_timeout_ms(guard, read, channel) {
-                    ms if ms > 0 => deadline_after_ms(ms),
-                    _ => None,
-                };
-                // the socket's deadline, when it has one, is a fixed instant,
-                // so whichever of it and the per-call timeout comes first wins.
-                let deadline = crate::fd_handle::deadline(guard.fd(), !read);
-                let budget = match (per_call, deadline) {
-                    (Some(a), Some(b)) => WaitBudget::Until(a.min(b)),
-                    (Some(at), None) | (None, Some(at)) => WaitBudget::Until(at),
-                    (None, None) => WaitBudget::Forever,
-                };
-                *self = budget;
-                budget
-            }
-            settled => settled,
-        };
-        let remaining = match resolved {
-            WaitBudget::Until(at) => match remaining_wait_ms(at) {
-                Some(ms) => ms,
-                None => return 0,
-            },
-            _ => -1,
-        };
-        wait_guarded(guard, read, remaining)
+    let events = if read { libc::POLLIN } else { libc::POLLOUT };
+    if guard.is_some() {
+        poll_wait_guarded_fd(fd, events, timeout_ms, &live)
+    } else {
+        poll_wait_any_fd(fd, events, timeout_ms)
     }
 }

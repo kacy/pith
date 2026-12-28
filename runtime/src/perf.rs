@@ -72,10 +72,6 @@ pub static PERF_CHANNEL_FREES: AtomicUsize = AtomicUsize::new(0);
 pub static PERF_CHANNEL_FREED_BYTES: AtomicUsize = AtomicUsize::new(0);
 pub static PERF_SIGNAL_WAITS: AtomicUsize = AtomicUsize::new(0);
 pub static PERF_SIGNAL_DELIVERIES: AtomicUsize = AtomicUsize::new(0);
-pub static PERF_SOCK_READS: AtomicUsize = AtomicUsize::new(0);
-pub static PERF_SOCK_READ_BYTES: AtomicUsize = AtomicUsize::new(0);
-pub static PERF_SOCK_WRITES: AtomicUsize = AtomicUsize::new(0);
-pub static PERF_SOCK_WRITE_BYTES: AtomicUsize = AtomicUsize::new(0);
 pub static PERF_REACTOR_WAITS: AtomicUsize = AtomicUsize::new(0);
 // green wakes of parked tasks, by where the waker sat relative to the task's
 // worker: the same worker (a userspace handoff), a different worker (a
@@ -313,11 +309,7 @@ pub fn dump_perf_stats() {
         PERF_SIGNAL_DELIVERIES.load(Ordering::Relaxed)
     );
     eprintln!(
-        "  sockets: reads={} read_bytes={} writes={} write_bytes={} reactor_waits={}",
-        PERF_SOCK_READS.load(Ordering::Relaxed),
-        PERF_SOCK_READ_BYTES.load(Ordering::Relaxed),
-        PERF_SOCK_WRITES.load(Ordering::Relaxed),
-        PERF_SOCK_WRITE_BYTES.load(Ordering::Relaxed),
+        "  reactor: waits={}",
         PERF_REACTOR_WAITS.load(Ordering::Relaxed)
     );
     eprintln!(

@@ -1,0 +1,431 @@
+# std.runtime.directory: what is in a directory or under it, for std.fs. the compiler adds
+# this module to a program that calls `list_dir`.
+#
+# all of it makes many system calls in a row, so each function runs as one errand.
+
+import std.bytes as bytes
+import std.c as c
+import std.runtime.errand as errand
+import std.runtime.fd as fd
+import std.runtime.files as files
+
+extern "c":
+    fn calloc(count: Int, size: Int) -> Pointer
+    fn free(memory: Pointer)
+    fn closedir(stream: Pointer) -> Int32
+    fn dirfd(stream: Pointer) -> Int32
+    fn memcpy(to: Pointer, source: Pointer, count: Int) -> Pointer
+    fn strlen(text: Pointer) -> Int
+
+extern "pith":
+    fn pith_directory_open(parent: Int, path: Pointer, follow: Int) -> Pointer
+    fn pith_directory_next(stream: Pointer, entry: Pointer) -> Int
+    fn pith_directory_look_up(parent: Int, name: Pointer, follow: Int, entry: Pointer) -> Int
+    fn pith_directory_remove(parent: Int, name: Pointer, is_directory: Int) -> Int
+
+# where the runtime puts what it finds out about an entry
+NAME := 0
+MODE := 8
+SIZE := 16
+LINKS := 24
+DEVICE := 32
+INODE := 40
+ENTRY_SIZE := 48
+
+# what an entry is. some file systems don't say until it's looked up.
+KIND_BITS := 61440
+UNKNOWN := 0
+DIRECTORY := 16384
+REGULAR := 32768
+LINK := 40960
+
+# the letters D, F and L, which a slab has for them
+MARKS := {DIRECTORY: 68, REGULAR: 70, LINK: 76}
+SHARED_MARK := 72
+
+# there are no more entries
+END := -1
+
+## what `read_slab` finds out about each entry: how large it is, ...
+pub WITH_SIZE := 1
+## ... what a link leads to, and nothing about the link itself, ...
+pub FOLLOW_LINKS := 2
+## ... nothing about links at all, ...
+pub SKIP_LINKS := 4
+## ... or which file it is, when that has more than one name.
+pub WITH_FILE_ID := 8
+
+# the most that a slab can have
+LARGEST_SLAB := 268435456
+
+# the most of one file that a batch reads, and the most of all of them
+LARGEST_FILE := 67108864
+LARGEST_BATCH := 268435456
+
+DEEPEST := 128
+LARGEST_INT := 9223372036854775807
+
+# error codes, which are the same on every system
+ENOENT := 2
+ENFILE := 23
+EMFILE := 24
+
+# what the runtime found out about an entry
+struct Entry:
+    memory: Pointer
+
+impl Drop for Entry:
+    fn drop():
+        unsafe free(self.memory)
+
+fn new_entry() -> Entry:
+    memory := unsafe calloc(1, ENTRY_SIZE)
+    assert(not memory.is_null())
+    return Entry(memory)
+
+impl Entry:
+    fn word(at: Int) -> Int:
+        return unsafe self.memory.load[Int](at)
+
+    fn kind() -> Int:
+        return bit_and(self.word(MODE), KIND_BITS)
+
+    # look up all but the name of what is in an open directory, or of the open file or
+    # directory itself for a null name
+    fn look_up(parent: Int, name: Pointer, follow: Bool) -> Bool:
+        return (unsafe pith_directory_look_up(parent, name, if follow: 1 else: 0, self.memory)) == 0
+
+# an open directory, and its last entry
+struct Directory:
+    stream: Pointer
+    entry: Entry
+    # why it couldn't be opened, or 0
+    error: Int
+
+impl Drop for Directory:
+    fn drop():
+        self.close()
+
+# open a directory. `follow` is for a path that can be a link to one.
+fn open(parent: Int, path: Pointer, follow: Bool, entry: Entry) -> Directory:
+    stream := unsafe pith_directory_open(parent, path, if follow: 1 else: 0)
+    error := if stream.is_null(): c.errno() else: 0
+    return Directory(stream, entry, error)
+
+fn open_path(path: String) -> Directory!:
+    directory := open(fd.HERE, path.pointer(), true, new_entry())
+    if directory.error != 0:
+        fail fd.error_text(directory.error)
+    return directory
+
+impl Directory:
+    fn close():
+        if not self.stream.is_null():
+            unsafe closedir(self.stream)
+            self.stream = Pointer(0)
+
+    # the number of the open directory
+    fn number() -> Int:
+        return (unsafe dirfd(self.stream)).to_int()
+
+    # go to the next entry. returns what it is, or `END`, with 0 in errno if that was all.
+    fn next() -> Int:
+        return unsafe pith_directory_next(self.stream, self.entry.memory)
+
+    # where the name of the entry is until the next one is read
+    fn name() -> Pointer:
+        return Pointer(self.entry.word(NAME))
+
+    # take an entry out. returns 0, or the error code.
+    fn remove(name: Pointer, is_directory: Bool) -> Int:
+        status := unsafe pith_directory_remove(self.number(), name, if is_directory: 1 else: 0)
+        return if status == 0: 0 else: c.errno()
+
+# ---------------------------------------------------------------
+# the entries of one directory
+# ---------------------------------------------------------------
+
+unsafe fn is_ascii(text: Pointer, count: Int) -> Bool:
+    for at in 0..count:
+        if text.load[UInt8](at) > 127:
+            return false
+    return true
+
+unsafe fn add_bytes(data: bytes.ByteBuffer, start: Pointer, count: Int):
+    room := data.room(count)
+    assert(not room.is_null())
+    memcpy(room, start, count)
+    data.grew(count)
+
+# the name of an entry. it has U+FFFD in the place of what isn't UTF-8.
+unsafe fn name_text(name: Pointer) -> String:
+    return bytes.to_string_lossy(c.copy_bytes(name, strlen(name)))
+
+fn read_names(path: String) -> List[String]!:
+    directory := open_path(path)!
+    names: List[String] := []
+    while directory.next() != END:
+        names.push(unsafe name_text(directory.name()))
+    return names
+
+## the builtin `list_dir`: the names of what is in a directory, or none if it can't be read.
+pub fn list_dir(path: String) -> List[String]:
+    return names_of(path)
+
+fn names_of(path: String) -> List[String]:
+    return errand.run(fn() => read_names(path)) catch []
+
+# add an entry to a slab, which has what `read_slab` says
+fn add_entry(slab: bytes.ByteBuffer, mark: Int, entry: Entry, size: Int?, name: Pointer, count: Int):
+    slab.write_word(mark + count * 256, 3)
+    if let bytes_in = size:
+        slab.write_word(bytes_in, 8)
+        if mark == SHARED_MARK:
+            slab.write_word(entry.word(DEVICE), 8)
+            slab.write_word(entry.word(INODE), 8)
+    unsafe add_bytes(slab, name, count)
+
+fn fill_slab(path: String, flags: Int) -> Bytes!:
+    with_size := bit_and(flags, WITH_SIZE) != 0
+    follow := bit_and(flags, FOLLOW_LINKS) != 0
+    skip := bit_and(flags, SKIP_LINKS) != 0
+    with_id := with_size and bit_and(flags, WITH_FILE_ID) != 0
+    directory := open_path(path)!
+    entry := directory.entry
+    number := directory.number()
+    slab := bytes.buffer()
+    while true:
+        mut kind := directory.next()
+        if kind == END:
+            break
+        name := directory.name()
+        if kind == LINK and skip:
+            continue
+        mut is_known := false
+        if kind == UNKNOWN or with_size and (kind == REGULAR or kind == LINK and not follow):
+            is_known = entry.look_up(number, name, false)
+            if kind == UNKNOWN and is_known:
+                kind = entry.kind()
+        if kind == LINK and (skip or follow):
+            is_known = not skip and entry.look_up(number, name, true)
+            kind = if is_known: entry.kind() else: UNKNOWN
+        mut mark := MARKS.get_default(kind, 0)
+        # a pipe, a socket or a device
+        if mark == 0:
+            continue
+        mut size: Int? := none
+        if with_size:
+            has_size := is_known and kind != DIRECTORY
+            size = if has_size: entry.word(SIZE) else: 0
+            if with_id and has_size and entry.word(LINKS) > 1:
+                mark = SHARED_MARK
+        count := unsafe strlen(name)
+        if unsafe is_ascii(name, count):
+            add_entry(slab, mark, entry, size, name, count)
+        else:
+            text := unsafe name_text(name)
+            add_entry(slab, mark, entry, size, text.pointer(), text.len())
+        if slab.len() > LARGEST_SLAB:
+            fail "directory listing exceeds size limit"
+    code := c.errno()
+    if code != 0:
+        fail fd.error_text(code)
+    return slab.take_bytes()
+
+## the entries of a directory in one piece, apart from pipes, sockets and devices. each has
+##
+##   a byte that says what it is: 'D' for a directory, 'F' for a file, 'L' for a link, and
+##   'H' for a file or a link with more than one name
+##   the length of its name in 2 bytes
+##   with `WITH_SIZE`, how many bytes it has in 8 bytes, which is 0 for a directory
+##   for 'H', the device in 8 bytes, and the number of the file on it in 8 more
+##   its name
+##
+## and every number starts with its lowest byte.
+pub fn read_slab(path: String, flags: Int) -> Bytes!:
+    return errand.run(fn() => fill_slab(path, flags))!
+
+# ---------------------------------------------------------------
+# whole trees
+# ---------------------------------------------------------------
+
+# adds up how large the files under a directory are
+struct Count:
+    deepest: Int
+    # whether the files with more than one name go to `shared` and not to `total`
+    keeps_shared: Bool
+    shared: bytes.ByteBuffer
+    total: Int = 0
+    is_too_large: Bool = false
+    # the files with more than one name that were counted, by their device
+    seen: Map[Int, Set[Int]] = {}
+    # the directories that lead to the one being read
+    above: List[(Int, Int)] = []
+
+# whether the process or the system can't open any more files
+fn is_out_of_files(code: Int) -> Bool:
+    return code == EMFILE or code == ENFILE
+
+impl Count:
+    # count the entry that was looked up. returns false when the sum doesn't fit.
+    fn add(entry: Entry) -> Bool!:
+        size := max(entry.word(SIZE), 0)
+        if entry.word(LINKS) > 1:
+            device := entry.word(DEVICE)
+            inode := entry.word(INODE)
+            if not self.seen.contains_key(device):
+                self.seen[device] = {}
+            if self.seen[device].contains(inode):
+                return true
+            self.seen[device].add(inode)
+            if self.keeps_shared:
+                if self.shared.len() > LARGEST_SLAB:
+                    fail "hardlink table exceeds size limit"
+                for word in [device, inode, size]:
+                    self.shared.write_word(word, 8)
+                return true
+        if size > LARGEST_INT - self.total:
+            self.is_too_large = true
+            return false
+        self.total += size
+        return true
+
+    # count what is in a directory, and then what is in the ones inside it, which is left
+    # out where it can't be read. returns false when the sum doesn't fit.
+    fn add_all(directory: Directory, depth: Int) -> Bool!:
+        entry := directory.entry
+        number := directory.number()
+        inside: List[Bytes] := []
+        while true:
+            mut kind := directory.next()
+            if kind == END:
+                break
+            name := directory.name()
+            if kind == UNKNOWN or kind == REGULAR or kind == LINK:
+                if not entry.look_up(number, name, false):
+                    continue
+                kind = entry.kind()
+            if kind == DIRECTORY and depth < self.deepest:
+                inside.push(unsafe c.copy_bytes(name, strlen(name) + 1))
+            elif kind == REGULAR or kind == LINK:
+                if not self.add(entry)!:
+                    return false
+        code := c.errno()
+        if code != 0 and (depth == 0 or is_out_of_files(code)):
+            fail fd.error_text(code)
+        for name, at in inside:
+            child := open(number, name.pointer(), false, entry)
+            if is_out_of_files(child.error):
+                fail fd.error_text(child.error)
+            if child.error != 0:
+                continue
+            # a chain of directories takes no more than one open file at a time
+            if at == inside.len() - 1:
+                directory.close()
+            if not self.add_child(child, depth + 1)!:
+                return false
+        return true
+
+    fn add_child(child: Directory, depth: Int) -> Bool!:
+        if not child.entry.look_up(child.number(), Pointer(0), false):
+            return true
+        id := (child.entry.word(DEVICE), child.entry.word(INODE))
+        # one that is mounted again inside itself
+        if self.above.contains(id):
+            return true
+        self.above.push(id)
+        fits := self.add_all(child, depth)!
+        self.above.pop()
+        return fits
+
+fn count_tree(path: String, deepest: Int, keeps_shared: Bool) -> Count!:
+    root := open_path(path)!
+    count := Count(clamp(deepest, 0, DEEPEST), keeps_shared, bytes.buffer())
+    count.add_child(root, 0)!
+    return count
+
+## how many bytes the files and links under a directory have, down to `deepest` levels
+## below it. a file with more than one name counts once. returns -1 when the sum doesn't
+## fit.
+pub fn tree_size(path: String, deepest: Int) -> Int!:
+    count := errand.run(fn() => count_tree(path, deepest, false))!
+    return if count.is_too_large: -1 else: count.total
+
+## the same without the files that have more than one name. those come after the sum, with
+## 8 bytes each for the device, the number of the file on it, and the size.
+pub fn tree_size_and_shared(path: String, deepest: Int) -> Bytes!:
+    count := errand.run(fn() => count_tree(path, deepest, true))!
+    found := bytes.buffer()
+    found.write_word(if count.is_too_large: -1 else: count.total, 8)
+    if not count.is_too_large:
+        found.write(count.shared.take_bytes())!
+    return found.take_bytes()
+
+# remove what is in a directory. returns whether it is empty then.
+fn remove_all(directory: Directory) -> Bool:
+    while true:
+        kind := directory.next()
+        if kind == END:
+            return c.errno() == 0
+        # the name stays where it is while the directory inside is read
+        name := directory.name()
+        if kind != DIRECTORY:
+            code := directory.remove(name, false)
+            if code == 0 or code == ENOENT:
+                continue
+            if kind != UNKNOWN:
+                return false
+        child := open(directory.number(), name, false, directory.entry)
+        if child.error != 0 or not remove_all(child) or directory.remove(name, true) != 0:
+            return false
+    return true
+
+fn remove_from(path: String) -> Bool:
+    root := open(fd.HERE, path.pointer(), false, new_entry())
+    return root.error == 0 and remove_all(root) and (unsafe pith_directory_remove(fd.HERE, path.pointer(), 1)) == 0
+
+## remove a directory with everything in it. what a link in it leads to stays. returns
+## whether all of it is gone.
+pub fn remove_tree(path: String) -> Bool:
+    return errand.run(fn() => remove_from(path))
+
+# ---------------------------------------------------------------
+# many small files
+# ---------------------------------------------------------------
+
+# all of a file on a disk that has at most `limit` bytes, or nothing
+fn read_small(parent: Int, path: String, purpose: Int, limit: Int, entry: Entry) -> Bytes!:
+    file := fd.open_file_in(parent, path, purpose, 0)!
+    is_regular := entry.look_up(file.number, Pointer(0), false) and entry.kind() == REGULAR
+    size := entry.word(SIZE)
+    data := bytes.buffer()
+    if is_regular and size > 0 and size <= limit:
+        files.read_part(data, file, size, 0, size)!
+    return data.take_bytes()
+
+fn read_each(parent: Int, paths: List[String], purpose: Int) -> List[Bytes]:
+    mut left := LARGEST_BATCH
+    found: List[Bytes] := []
+    entry := new_entry()
+    for path in paths:
+        data := read_small(parent, path, purpose, min(left, LARGEST_FILE), entry) catch bytes.empty()
+        left -= data.len()
+        found.push(data)
+    return found
+
+## what is in each of these files. it is nothing for one that can't be read, one that isn't
+## on a disk, one of more than 64 MiB, and all that come after 256 MiB.
+pub fn read_files(paths: List[String]) -> List[Bytes]:
+    return errand.run(fn() => read_each(fd.HERE, paths, fd.READ_NOW))
+
+fn is_plain_name(name: String) -> Bool:
+    return name != "" and name != "." and name != ".." and not name.contains("/")
+
+fn read_in(path: String, names: List[String]) -> List[Bytes]!:
+    directory := open_path(path)!
+    # an empty path is no file
+    return read_each(directory.number(), names.map(fn(name: String) => if is_plain_name(name): name else: ""), fd.READ_NO_LINK)
+
+## the same for files in a directory, by their names. it is nothing for a link too.
+pub fn read_files_in(path: String, names: List[String]) -> List[Bytes]:
+    return errand.run(fn() => read_in(path, names)) catch names.map(fn(name: String) => bytes.empty())

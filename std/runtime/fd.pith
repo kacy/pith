@@ -15,7 +15,7 @@ extern "c":
     fn unlink(path: String) -> Int32
 
 extern "pith":
-    blocking fn pith_file_open(path: String, purpose: Int, permissions: Int) -> Int
+    blocking fn pith_file_open(parent: Int, path: String, purpose: Int, permissions: Int) -> Int
     fn pith_file_info(file: Int, path: Pointer, what: Int) -> Int
 
 # error codes, which are the same on every system
@@ -31,6 +31,9 @@ pub LARGEST_CALL := 1073741824
 
 ## the place in a file where the last read stopped, for `read_into`.
 pub NEXT := -1
+
+## the directory that the process is in, for the ones that take the number of an open one.
+pub HERE := -1
 
 ## what to open a file for, as the runtime numbers it: read a file that is there, ...
 pub READ := 0
@@ -85,16 +88,17 @@ pub fn create_directory(path: String, permissions: Int) -> Int:
 
 ## an open file, which closes with the last use of the value.
 pub struct OpenFile:
-    number: Int
+    ## what the system calls it, for as long as the value is there
+    pub number: Int
 
 impl Drop for OpenFile:
     fn drop():
         unsafe close(Int32(self.number))
 
 # open a file, and return its number, or the error code as a negative number.
-fn open_number(path: String, purpose: Int, permissions: Int) -> Int:
+fn open_number(parent: Int, path: String, purpose: Int, permissions: Int) -> Int:
     while true:
-        number := unsafe pith_file_open(path, purpose, permissions)
+        number := unsafe pith_file_open(parent, path, purpose, permissions)
         # a task can move to another thread between two rounds, and errno stays behind
         code := if number < 0: c.errno() else: 0
         if code != EINTR:
@@ -103,7 +107,11 @@ fn open_number(path: String, purpose: Int, permissions: Int) -> Int:
 
 ## open a file, and give a new one these permissions.
 pub fn open_file(path: String, purpose: Int, permissions: Int) -> OpenFile!:
-    number := open_number(path, purpose, permissions)
+    return open_file_in(HERE, path, purpose, permissions)!
+
+## the same with a path that starts from an open directory, or from `HERE`.
+pub fn open_file_in(parent: Int, path: String, purpose: Int, permissions: Int) -> OpenFile!:
+    number := open_number(parent, path, purpose, permissions)
     if number < 0:
         fail error_text(-number)
     return OpenFile(number)
@@ -122,7 +130,7 @@ pub fn open_regular(path: String, purpose: Int) -> OpenFile!:
 ## be readable. returns 0, or the error code. nothing is left of a file that can't be
 ## written.
 pub unsafe fn create_file(path: String, permissions: Int, start: Pointer, count: Int) -> Int:
-    number := open_number(path, CREATE, permissions)
+    number := open_number(HERE, path, CREATE, permissions)
     if number < 0:
         return -number
     code := OpenFile(number).write_all(start, count)

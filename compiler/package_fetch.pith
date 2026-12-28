@@ -61,24 +61,18 @@ fn pf_collect_rel_files(root_dir: String, rel_dir: String, depth: Int, out: List
     if depth > PF_MAX_WALK_DEPTH:
         fail "directory nesting exceeds maximum depth (" + PF_MAX_WALK_DEPTH.to_string() + ") in " + root_dir
     cur_dir := if rel_dir.len() > 0: pm_join_path(root_dir, rel_dir) else: root_dir
-    raw := list_dir_entries(cur_dir, 0)
-    if raw.len() == 1 and raw[0] == "":
-        fail "directory not found: " + cur_dir
-    for encoded in raw:
-        if encoded.len() < 3 or encoded[1] != "/":
-            continue
-        kind := encoded[0]
-        name := encoded.substring(2, encoded.len())
+    for entry in fs.list_typed_nofollow(cur_dir)!:
+        name := entry.name
         if pf_skip_dir_entry(name):
             continue
         if pm_has_control_char(name):
             fail "unsafe control character in filename inside " + cur_dir
         rel := if rel_dir.len() > 0: rel_dir + "/" + name else: name
-        if kind == "L":
+        if entry.is_link:
             fail "symlink refused in package tree: " + rel
-        if kind == "D":
+        if entry.is_dir:
             pf_collect_rel_files(root_dir, rel, depth + 1, out)!
-        elif kind == "F":
+        else:
             out.push(rel)
     return true
 
@@ -111,27 +105,22 @@ pub fn pf_verify_dirhash(root_dir: String, expected_hash: String, label: String)
 fn pf_copy_tree_depth(src_dir: String, dest_dir: String, depth: Int) -> Bool!:
     if depth > PF_MAX_WALK_DEPTH:
         fail "directory nesting exceeds maximum depth (" + PF_MAX_WALK_DEPTH.to_string() + ") in " + src_dir
-    raw := list_dir_entries(src_dir, 0)
-    if raw.len() == 1 and raw[0] == "":
-        fail "source directory not found: " + src_dir
+    entries := fs.list_typed_nofollow(src_dir)!
     if not fs.make_dirs(dest_dir):
         fail "could not create directory: " + dest_dir
-    for encoded in raw:
-        if encoded.len() < 3 or encoded[1] != "/":
-            continue
-        kind := encoded[0]
-        name := encoded.substring(2, encoded.len())
+    for entry in entries:
+        name := entry.name
         if pf_skip_dir_entry(name):
             continue
         if pm_has_control_char(name):
             fail "unsafe control character in filename inside " + src_dir
-        if kind == "L":
+        if entry.is_link:
             fail "symlink refused while copying package tree: " + pm_join_path(src_dir, name)
         src_item := pm_join_path(src_dir, name)
         dst_item := pm_join_path(dest_dir, name)
-        if kind == "D":
+        if entry.is_dir:
             pf_copy_tree_depth(src_item, dst_item, depth + 1)!
-        elif kind == "F":
+        else:
             data := fs.read_bytes(src_item)!
             fs.write_bytes(dst_item, data)!
     return true

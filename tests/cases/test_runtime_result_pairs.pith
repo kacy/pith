@@ -191,24 +191,25 @@ fn files() -> Bool!:
     full.close()
     return true
 
-fn process_through(child: Int, text: String, data: Bytes) -> Int!:
-    return process_write(child, text)! + process_write_bytes(child, data)!
+fn process_through(child: io.ProcessStdin, text: String, data: Bytes) -> Int!:
+    return child.write(text)! + child.write_bytes(data)!
 
-fn process_through_twice(child: Int, text: String, data: Bytes) -> Int!:
+fn process_through_twice(child: io.ProcessStdin, text: String, data: Bytes) -> Int!:
     return process_through(child, text, data)! + 1000
 
 fn processes() -> Int!:
     print("-- process writes")
-    child := process_spawn("cat")!
+    cat := io.spawn_process("cat")!
+    child := cat.stdin()
     data := bytes.from_string_utf8("zz")
-    print("catch ok: " + (process_write(child, "hi") catch -1).to_string())
+    print("catch ok: " + (child.write("hi") catch -1).to_string())
     show("two frames ok", process_through_twice(child, "a", data))
-    local_ok := process_write_bytes(child, data)
+    local_ok := child.write_bytes(data)
     print("local ok: " + local_ok.ok.to_string())
-    process_close(child)
-    print("catch err: " + (process_write(child, "x") catch -1).to_string())
+    cat.close()
+    print("catch err: " + (child.write("x") catch -1).to_string())
     show("two frames err", process_through_twice(child, "a", data))
-    local_err := process_write_bytes(child, data)
+    local_err := child.write_bytes(data)
     print("local err: " + local_err.err)
     return 0
 

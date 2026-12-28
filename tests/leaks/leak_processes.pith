@@ -1,0 +1,48 @@
+# programs started in a loop, on the task's own worker and on a pool thread, with the calls
+# that fail and with changes to the environment.
+
+import leakprobe as probe
+import std.env as env
+import std.os as os
+import std.os.process as process
+
+fn failed[T](result: T!) -> Int:
+    return if result.is_ok: 0 else: result.err.len()
+
+# what needs no program
+fn small_round(i: Int) -> Int:
+    os.set_env("PITH_LEAK", "value {i}")
+    mut sum := env.get("PITH_LEAK").unwrap_or("").len() + os.cwd().len()
+    os.unset_env("PITH_LEAK")
+    sum += env.get("PITH_LEAK").unwrap_or("none").len()
+    sum += failed(process.command("no-such-program").arg("x").env("PITH_LEAK", "{i}").start())
+    sum += failed(process.command("true").env("A=B", "x").output())
+    return sum + failed(exec_output("no-such-program")) + exec("")
+
+fn round(i: Int) -> Int!:
+    printed := process.command("cat").arg("/dev/null").env("PITH_LEAK", "{i}").output()!
+    child := process.command("cat").start()!
+    child.stdin().write("text {i}")!
+    child.stdin().close()
+    mut sum := printed.status + child.stdout().read_all()!.len() + child.wait()
+    sum += failed(child.stdin().write("late"))
+    # this one is closed while it runs
+    left := process.command("cat").start()!
+    left.close()
+    return sum + exec_output("echo {i}")!.len() + exec("true")
+
+fn nothing() -> Int:
+    return 0
+
+fn main():
+    # the table of tasks grows for the first forty thousand or so, and then no more
+    mut sum := 0
+    for _ in 0..60000:
+        sum += await spawn nothing()
+    for i in 0..probe.rounds() / 40:
+        sum += small_round(i)
+        if i % 10 == 0:
+            sum += round(i) catch 0
+        if i % 50 == 0:
+            sum += (await spawn round(i)) catch 0
+    print(if sum > 0: "{probe.peak_kb()}" else: "the calls failed")

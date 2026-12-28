@@ -16,18 +16,6 @@ pub(crate) fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, 
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// read-lock a std RwLock through poisoning.
-#[inline]
-pub(crate) fn read_lock<T>(rw: &std::sync::RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
-    rw.read().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// write-lock a std RwLock through poisoning.
-#[inline]
-pub(crate) fn write_lock<T>(rw: &std::sync::RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
-    rw.write().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
 /// wait on a std condvar through poisoning.
 #[inline]
 pub(crate) fn wait<'a, T>(

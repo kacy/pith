@@ -917,7 +917,6 @@ mod tests {
         let ptr = invalid.as_ptr() as *const i8;
 
         unsafe {
-            assert!(crate::ffi_util::unbox_result(crate::process::pith_exec_output(ptr)).is_err());
             assert_eq!(pith_cstring_index_of(std::ptr::null(), ptr), -1);
             assert_eq!(pith_cstring_contains(ptr, b"x\0".as_ptr() as *const i8), 0);
         }

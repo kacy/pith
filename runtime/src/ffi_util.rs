@@ -103,15 +103,6 @@ pub unsafe fn with_cstr_bytes_or_empty<R>(ptr: *const i8, f: impl FnOnce(&[u8]) 
     f(bytes)
 }
 
-/// Copy UTF-8 text from a C string into an owned Rust string.
-///
-/// # Safety
-/// Same requirements as [`with_cstr_str`].
-pub unsafe fn cstr_string(ptr: *const i8) -> Option<String> {
-    // SAFETY: Preconditions forwarded from caller.
-    unsafe { with_cstr_str(ptr, str::to_owned) }
-}
-
 /// Allocate a new null-terminated C string from a Rust `&str`.
 ///
 /// The caller owns the returned pith string handle.
@@ -169,24 +160,6 @@ pub fn write_result(builtin: &str, outcome: Result<usize, String>) -> ResultPair
     match outcome {
         Ok(count) => result_ok(count as i64),
         Err(reason) => result_err(format!("{builtin} failed: {reason}").as_bytes()),
-    }
-}
-
-/// What a fallible builtin's work came to: its value, or why it failed.
-///
-/// The work may run on a pool thread, and `blocking::run` reports a job that
-/// panicked as the default, so the default is a failure with a reason of its own.
-pub struct Outcome<T>(pub Result<T, String>);
-
-impl<T> Default for Outcome<T> {
-    fn default() -> Self {
-        Outcome(Err("the operation did not complete".to_string()))
-    }
-}
-
-impl<T> From<std::io::Result<T>> for Outcome<T> {
-    fn from(result: std::io::Result<T>) -> Self {
-        Outcome(result.map_err(|err| err.to_string()))
     }
 }
 
@@ -309,7 +282,6 @@ mod tests {
         assert!(unsafe { with_cstr_bytes(null, |b| b.to_vec()) }.is_none());
         assert!(unsafe { with_cstr_str(null, str::to_owned) }.is_none());
         assert_eq!(unsafe { with_cstr_str_or_empty(null, str::to_owned) }, "");
-        assert!(unsafe { cstr_string(null) }.is_none());
     }
 
     #[test]
@@ -321,7 +293,6 @@ mod tests {
         assert_eq!(unsafe { with_cstr_bytes(ptr, |b| b.to_vec()) }, Some(invalid[..1].to_vec()));
         assert!(unsafe { with_cstr_str(ptr, str::to_owned) }.is_none());
         assert_eq!(unsafe { with_cstr_str_or_empty(ptr, str::to_owned) }, "");
-        assert!(unsafe { cstr_string(ptr) }.is_none());
     }
 
     #[test]
@@ -333,7 +304,6 @@ mod tests {
         assert_eq!(unsafe { with_cstr_bytes(ptr, |b| b.to_vec()) }, Some(valid[..4].to_vec()));
         assert_eq!(unsafe { with_cstr_str(ptr, str::to_owned) }, Some("pith".to_string()));
         assert_eq!(unsafe { with_cstr_str_or_empty(ptr, str::to_owned) }, "pith");
-        assert_eq!(unsafe { cstr_string(ptr) }, Some("pith".to_string()));
     }
 
     #[test]

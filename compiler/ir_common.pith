@@ -2,7 +2,7 @@
 
 from ast import get_node, Node, strip_generic_params
 from checker_modules import module_default_alias, module_generic_target_name
-from ir_ast_helpers import ir_is_string_literal_kind, ir_unwrap_pub_child
+from ir_ast_helpers import ir_unwrap_pub_child
 
 # --- symbol naming helpers ---
 
@@ -154,7 +154,6 @@ pub fn ir_collect_bind_parts(node: Node) -> IrBindParts:
 # --- cached AST traversals ---
 
 mut ir_root_items_cache: Map[Int, List[Int]] := {}
-mut ir_string_node_cache: Map[Int, List[Int]] := {}
 mut ir_decode_call_cache: Map[Int, List[Int]] := {}
 
 fn ir_is_decode_call_node(node: Node) -> Bool:
@@ -166,36 +165,20 @@ fn ir_is_decode_call_node(node: Node) -> Bool:
     base := get_node(callee.children[0])
     return base.kind == "field_access" and (base.value == "decode" or base.value == "decode_text")
 
-fn ir_collect_string_nodes(idx: Int) -> List[Int]:
-    mut string_nodes: List[Int] := []
-    mut decode_calls: List[Int] := []
-    mut stack: List[Int] := [idx]
-    while let current = stack.pop():
-        node := get_node(current)
-        if ir_is_string_literal_kind(node.kind):
-            string_nodes.push(current)
-        elif ir_is_decode_call_node(node):
-            decode_calls.push(current)
-        stack.extend(node.children)
-    ir_decode_call_cache.insert(idx, decode_calls)
-    return string_nodes
-
-# every typed decode call under root_idx, from the same walk that finds the
-# string literals.
+# every typed decode call under root_idx, cached across module emissions.
+# treat the returned list as read-only.
 pub fn ir_cached_decode_call_nodes(root_idx: Int) -> List[Int]:
-    _nodes := ir_cached_string_nodes(root_idx)
     if ir_decode_call_cache.contains_key(root_idx):
         return ir_decode_call_cache[root_idx]
-    return []
-
-# every string-literal node under root_idx, cached across module emissions.
-# treat the returned list as read-only.
-pub fn ir_cached_string_nodes(root_idx: Int) -> List[Int]:
-    if ir_string_node_cache.contains_key(root_idx):
-        return ir_string_node_cache[root_idx]
-    nodes := ir_collect_string_nodes(root_idx)
-    ir_string_node_cache.insert(root_idx, nodes)
-    return nodes
+    mut decode_calls: List[Int] := []
+    mut stack: List[Int] := [root_idx]
+    while let current = stack.pop():
+        node := get_node(current)
+        if ir_is_decode_call_node(node):
+            decode_calls.push(current)
+        stack.extend(node.children)
+    ir_decode_call_cache.insert(root_idx, decode_calls)
+    return decode_calls
 
 # the top-level declarations of a module, with any `pub` wrapper stripped.
 # cached per root; treat the returned list as read-only.

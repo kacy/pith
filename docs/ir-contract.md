@@ -792,23 +792,15 @@ the kind bare: the contract was violated in 22 corpus programs and, since the
 classifier saw nothing to release, every such returned struct leaked (#1057).
 
 It also refuses a `strref` that names no `string` line anywhere in the
-combined file. Each module's string table is written before its bodies, so a
-literal a body interns for the first time lands after the table has been
-emitted; the consumer reads such a reference as a null string (see the
-soft spots below), and the text goes missing without a diagnostic. That is how
-`parse_float`'s error message came out empty (#1147) and how an index miss in
-a fallible function lost its `index out of bounds` (#1109). A string a body
-refers to belongs in the string prepass in `emit_ir`.
+combined file, as the backends do. They read all `string` lines before any body, so a
+module writes its table after its bodies, and a string is in the table when a
+body refers to it.
 
 These are the known soft spots, where the consumer is quieter than it should
 be. They are the targets for tightening, not settled behavior:
 
 - If `pith_struct_alloc` is somehow absent, a struct construction falls back to a
   zero register instead of failing.
-- A `strref` naming no string reads as a null string instead of failing,
-  because a single-module dump may name a string another compilation unit
-  defines. `--validate` refuses it in a combined file, which is where every
-  string the program uses is defined.
 
 ## Sources of truth
 

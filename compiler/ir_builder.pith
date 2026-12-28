@@ -19,8 +19,6 @@ mut ir_string_indices: Map[String, Int] := {}
 mut ir_string_module_count := 0
 mut ir_combined_strings_active := false
 mut ir_combined_string_symbols: Map[String, String] := {}
-mut ir_collected_string_roots: Map[Int, Bool] := {}
-mut ir_preseeded_error_strings := false
 mut ir_file_ids: Map[String, Int] := {}
 mut ir_next_file_id := 1
 mut ir_emitted_stores: Map[String, Bool] := {}
@@ -133,8 +131,6 @@ pub fn ir_emit(line: String):
 pub fn ir_begin_combined_strings():
     ir_combined_strings_active = true
     ir_combined_string_symbols = {}
-    ir_collected_string_roots = {}
-    ir_preseeded_error_strings = false
     ir_file_ids = {}
     ir_next_file_id = 1
 
@@ -142,8 +138,6 @@ pub fn ir_begin_combined_strings():
 pub fn ir_end_combined_strings():
     ir_combined_strings_active = false
     ir_combined_string_symbols = {}
-    ir_collected_string_roots = {}
-    ir_preseeded_error_strings = false
     ir_file_ids = {}
     ir_next_file_id = 1
 
@@ -180,24 +174,6 @@ pub fn ir_emit_loc(line: Int):
 pub fn ir_reset_loc():
     ir_last_emitted_line = -1
 
-## claim an AST root for string prepass collection; returns false if already collected in a combined build.
-pub fn ir_claim_string_root(root_idx: Int) -> Bool:
-    if not ir_combined_strings_active:
-        return true
-    if ir_collected_string_roots.contains_key(root_idx):
-        return false
-    ir_collected_string_roots.insert(root_idx, true)
-    return true
-
-## claim synthesized error string pre-seeding; returns false if already seeded in a combined build.
-pub fn ir_claim_preseed_error_strings() -> Bool:
-    if not ir_combined_strings_active:
-        return true
-    if ir_preseeded_error_strings:
-        return false
-    ir_preseeded_error_strings = true
-    return true
-
 ## intern a string literal into the module string table and return its symbol.
 pub fn ir_str(s: String) -> String:
     cleaned := ir_strip_quotes(s)
@@ -210,14 +186,8 @@ pub fn ir_str(s: String) -> String:
     ir_string_indices.insert(cleaned, idx)
     return ir_string_symbol_name(idx)
 
-## true when `s` is already in the string table, so a strref to it will resolve.
-pub fn ir_str_interned(s: String) -> Bool:
-    cleaned := ir_strip_quotes(s)
-    if ir_combined_strings_active and ir_combined_string_symbols.contains_key(cleaned):
-        return true
-    return ir_string_indices.contains_key(cleaned)
-
-## write all interned module strings at the head of the IR output.
+## write the module's string table. it comes after the bodies, which add their strings
+## as they refer to them.
 pub fn ir_emit_string_table():
     for value, i in ir_strings:
         sym := ir_string_symbol_name(i)

@@ -1,0 +1,140 @@
+# file streams and files that are read at any place, when one of several tasks closes them
+
+import std.bytes as bytes
+import std.fs as fs
+import std.io as io
+import std.net.unix as unix
+
+extern "c":
+    fn symlink(target: String, path: String) -> Int32
+    fn mkfifo(path: String, permissions: UInt32) -> Int32
+
+CLOSED := "the file is closed"
+
+fn why[T](result: T!) -> String:
+    return if result.is_ok: "worked" else: result.err
+
+# what comes after the path, which depends on the system
+fn reason[T](result: T!) -> String:
+    return why(result).split(": ")[2].split(" (os error ")[0]
+
+fn streams(dir: String) -> Bool!:
+    path := dir + "/lines"
+    out := fs.create(path)!
+    print("{out.write("abc")!} {out.write_bytes(bytes.from_string_utf8("def"))!} {out.write("")!}")
+    # a read goes on where the last one stopped, also when the file grows meanwhile
+    file := fs.open(path)!
+    print("{file.read(3)!} {file.read(100)!} [{file.read(100)!}]")
+    out.write("ghi")!
+    print(file.read(0)!)
+    print(why(file.write("x")))
+    print("{file.write("")!}")
+    out.close()
+    out.close()
+    print("{why(out.write("x"))}, {why(out.write(""))}, {why(out.read(1))}")
+    more := fs.open_append(path)!
+    more.write_all("jkl")!
+    print(fs.read(path)!)
+    print("{reason(fs.open(dir + "/none"))}, {reason(fs.create(dir))}, {reason(fs.open_append(dir + "/no/such"))}")
+    return true
+
+fn places(dir: String) -> Bool!:
+    path := dir + "/places"
+    fs.write(path, "")!
+    file := fs.open_read(path)!
+    print("{file.size} {file.pread(0, 1048576)!.len()}")
+    # it has more now than when it was opened
+    fs.write(path, "grown after open!")!
+    print(file.pread(0, 1048576)!.to_string_utf8()!)
+    known := fs.open_read(path)!
+    fs.append(path, " and again")!
+    data := bytes.buffer()
+    # what it had at first, and what comes after that
+    for at in [(0, 100), (6, 5), (17, 100), (99, 5), (3, 0)]:
+        got := known.pread_into(data, at.0, at.1)!
+        print("{got} {data.string()}")
+    print("{why(known.pread(-1, 5))}, {why(known.pread(0, -5))}")
+    known.close()
+    known.close()
+    print("{why(known.pread(0, 5))} {data.len()}")
+    unsafe symlink(path, dir + "/link")
+    unsafe mkfifo(dir + "/pipe", 384)
+    socket := unix.listen(dir + "/socket")!
+    print("{fs.open_read(dir + "/link")!.size} {fs.open_read_nofollow(path)!.size} {fs.open_read_nofollow(dir + "/link").is_err}")
+    for name in ["pipe", "socket", "", "none"]:
+        print("{name}: {reason(fs.open_read(dir + "/" + name))}")
+    socket.close()
+    if fs.exists("/proc/self/stat"):
+        assert(fs.open_read("/proc/self/stat")!.pread(0, 65536)!.len() > 0)
+    return true
+
+PART := 4096
+PARTS := 64
+
+# each file is full of one letter, so a read that ends up in another file shows
+fn letters(path: String, letter: String) -> fs.ReadFile!:
+    fs.write(path, letter.repeat(PART * PARTS))!
+    return fs.open_read(path)!
+
+# read until the file is closed. returns how many reads there were, or -1 for wrong bytes.
+fn read_on(file: fs.ReadFile, letter: String) -> Int:
+    data := bytes.buffer()
+    mut reads := 0
+    while true:
+        got := file.pread_into(data, reads % PARTS * PART, PART)
+        if got.is_err:
+            return if got.err.ends_with(CLOSED): reads else: -1
+        if got.ok != PART or data.string() != letter.repeat(PART):
+            return -1
+        reads += 1
+    return reads
+
+fn read_stream(file: io.FileStream, letter: String) -> Int:
+    mut sum := 0
+    while true:
+        text := file.read(PART) catch reason:
+            return if reason.ends_with(CLOSED): sum else: -1
+        if text != letter.repeat(text.len()):
+            return -1
+        sum += text.len()
+        # the end can come before the file is closed
+        if text == "":
+            sleep(1)
+    return sum
+
+fn close_later(file: fs.ReadFile, stream: io.FileStream, delay: Int) -> Int:
+    sleep(delay)
+    file.close()
+    stream.close()
+    return 0
+
+# readers of a file that another task closes, while files open that can get its number
+fn closing(dir: String, round: Int) -> Bool!:
+    mut tasks: List[Task[Int]] := []
+    for at in 0..6:
+        letter := chr(97 + at)
+        path := "{dir}/{round} {letter}"
+        file := letters(path, letter)!
+        stream := fs.open(path)!
+        for _ in 0..3:
+            tasks.push(spawn read_on(file, letter))
+            tasks.push(spawn read_stream(stream, letter))
+        tasks.push(spawn close_later(file, stream, at))
+    mut worked := true
+    for task in tasks:
+        worked = await task >= 0 and worked
+    return worked
+
+fn check() -> Bool!:
+    dir := fs.make_temp_dir("pith-shared-files")!
+    defer fs.remove_tree(dir)
+    streams(dir)!
+    places(dir)!
+    mut worked := true
+    for round in 0..20:
+        worked = closing(dir, round)! and worked
+    return worked
+
+fn main():
+    result := check()
+    print(if result.is_ok: "{result.ok}" else: result.err)

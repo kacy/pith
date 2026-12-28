@@ -17,9 +17,12 @@ checks it first, as `std.markdown.terminal` does before it writes styles (see
 
 ## What the tty layer is
 
-It is six runtime calls and nothing else: detect a terminal, enter and leave
-raw mode, ask the window size, read bytes with a timeout, write bytes without
-a newline. Everything above them is ordinary Pith.
+It does six things: detect a terminal, enter and leave raw mode, ask the window
+size, read bytes with a timeout, write bytes without a newline. The runtime does
+the ones that depend on the platform's headers, which are raw mode and the
+window size (`runtime/src/terminal.rs`). The rest is Pith on top of the C
+library, and `std/runtime/standard.pith` has the reads and writes, which
+`std.io` uses too.
 
 ```pith
 from std.term.tty import is_tty, raw_enter, restore, size, read, write_str

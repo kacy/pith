@@ -644,9 +644,8 @@ its error can say no more than `<name> failed`. Every other fallible builtin
 returns the `(is_ok, payload)` pair in two registers instead, reached by
 `rcall`, so the error carries the runtime's own message. That covers the
 parsers (#1140), the byte-count writes, where an empty write is a success of 0
-(#1153), and the calls that fail for reasons outside the program: reading or
-writing a file by path, `list_dir_slab` and `fs_tree_usage*`, connecting, listening,
-resolving a host name and starting a process. The `PAIR_*_FUNCS` tables in
+(#1153), and the calls that fail for reasons outside the program: connecting,
+listening, resolving a host name and starting a process. The `PAIR_*_FUNCS` tables in
 `ir_metadata.pith` list them by the kind of their ok value. An error about
 something the caller named
 reads `<name> failed: <path, address or program>: <reason>`
@@ -733,7 +732,10 @@ extern "pith":
 ```
 
 The call is an ordinary C call (`c.pith_file_info`), so it takes and returns C types and
-the runtime knows nothing about the counts of its arguments. Only names that start with
+the runtime knows nothing about the counts of its arguments. Unlike a C function, it can
+take a Pith function, which it gets as the handle of the closure. The one that does is
+`pith_run_errand`, which calls the closure before it returns, and the passes know it by its
+name (`RUNS_CLOSURE` in `backend/shared/pith/facts.pith`). Only names that start with
 `pith_` can be in such a block, and they can't be in any other. A test in
 `runtime/src/abi.rs` compares the declarations in `std/` with the functions.
 

@@ -143,7 +143,7 @@ closed with the last use of its value.
 | `fs.open_read(path)` | Opens a regular file for `pread` / `pread_into` |
 | `fs.open_read_nofollow(path)` | The same, refusing a trailing symlink (`O_NOFOLLOW`) |
 | `fs.read_bytes_range(path, offset, max_len)` | One-shot positional read from a regular file |
-| `fs.read_bytes_batch(paths)` | Reads a list of regular files in one trip; missing entries, non-regular files and files over 64 MiB return empty `Bytes`, as does whatever passes 256 MiB in one trip of 4096 files |
+| `fs.read_bytes_batch(paths)` | Reads a list of regular files at once, which is faster than one call for each small file; missing entries, non-regular files and files over 64 MiB return empty `Bytes`, and so does everything after the first 256 MiB |
 | `fs.read_dir_files(dir_path, names)` | Opens `dir_path` once and reads single-component names with `openat(O_NOFOLLOW \| O_NONBLOCK)`; traversal names, symlinks, non-regular files and oversized entries return empty `Bytes` |
 
 ## Directories and file trees
@@ -152,7 +152,7 @@ For listing and sizing directory trees:
 
 | Call | What it does |
 | --- | --- |
-| `fs.read_dir(path)`, `fs.read_dir_nofollow(path)` | Direct entries as `Entry` (`path`, `name`, `is_dir`, `size`), following or not following symlinks |
+| `fs.read_dir(path)`, `fs.read_dir_nofollow(path)` | Direct entries as `Entry` (`path`, `name`, `is_dir`, `is_link`, `size`), following or not following symlinks |
 | `fs.list_typed(path)`, `fs.list_typed_nofollow(path)` | Same shape with `size` set to 0 (no per-file `stat` for regular files and directories) |
 | `fs.list_regular_entries(path)` | Only regular files and real directories, skipping symlinks and special files |
 | `fs.dir_slab(path, flags)` | Packed binary directory listing (`flags`: `1` = size, `2` = follow symlinks, `4` = skip symlinks/special files, `8` = hardlink `(dev, ino)` with size) |
@@ -172,6 +172,11 @@ Symlinks are handled deliberately across tree operations:
 - `fs.copy_tree` copies a symlink to a regular file as that file, fails on a symlink to a
   directory or a broken symlink, and skips non-regular files (FIFOs, sockets, devices,
   including symlinks pointing to them).
+
+A file name that isn't valid UTF-8 is listed with the replacement character (U+FFFD) in the
+place of the invalid bytes, so that name doesn't lead back to the file. `fs.remove_tree`,
+`fs.tree_usage` and `fs.tree_usage_dedup` handle such files, since they work with the original
+names.
 
 For pattern-based file discovery with `std.glob`, see
 [Command-line tools](tooling_stdlib.md#find-files).

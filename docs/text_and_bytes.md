@@ -33,6 +33,9 @@ not valid text
 the `é`, which takes two bytes.
 
 `bytes.decode_utf8` does the same, with a `Utf8DecodeError` in place of a plain string error.
+`bytes.to_string_lossy` never fails: it puts the replacement character (U+FFFD) in the place
+of what isn't UTF-8. Use it for text that is only shown to somebody, because the original bytes
+are gone afterwards.
 
 **Note:** `len()` counts bytes on a `String` too. That's the number of characters only while
 the text is plain ASCII. For names, messages and anything else a person typed, use

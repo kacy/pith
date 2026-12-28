@@ -725,13 +725,21 @@ The caveats that come with the green default all come from one fact: a green
 worker runs many tasks, so anything that holds the worker holds all of them,
 where an OS thread would only cost the one task making the call.
 
-File metadata is where the last of that lives. Opening, reading, writing,
-appending, listing a directory and removing a tree all go to the file pool now,
-but `exists`, `size`, `rename`, `mkdir` and removing a single file still call
+File metadata is where the last of that lives. Opening, reading, writing and
+appending are `blocking` C calls, and what goes through a directory or a whole
+tree is an errand (see below), so both can go to a thread pool. But `exists`, `size`, `rename`, `mkdir` and removing a single file still call
 the kernel directly on the worker. Each of those is one lookup that the kernel
 answers out of its cache, which costs about what handing it to another thread
 would; on a slow network mount it is not, and a task doing one there holds its
 worker until it returns. `PITH_GREEN=0` is still the answer if that bites you.
+
+An errand is a function that makes many system calls in a row, such as a walk
+through a directory tree. `errand.run` in `std/runtime/errand.pith` runs all of
+it at once: on the task's own worker when that has nothing else to do, and on a
+pool thread otherwise. On the pool thread it is still the task's code. It sees
+the task's thread-locals, the cycle collector counts it as running Pith code,
+and a runtime error in it has the usual message and stack trace. It must not wait
+for another task.
 
 The pool has a cost too. A file call costs a thread handoff when its worker has
 other tasks to run, or is the last worker. A task that reads small cached files

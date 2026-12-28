@@ -2,14 +2,35 @@
 #
 # the surface mirrors gzip's: compress/decompress plus the bounded variant
 # for untrusted input. unlike the deflate family, the codec itself is the
-# reference implementation linked into the runtime — compression is the one
-# place the repo links a kernel it could in principle write, because the
-# reference encoder is the interop target and matching its ratios and edge
-# cases by hand buys nothing a protocol needs. the safety property lives
-# here all the same: decompression is capped during streaming decode, so a
-# bomb fails at the limit instead of allocating its way to it.
+# reference implementation, libzstd, called as a c library: it is several
+# times as fast as `std.compress.zstd_pure`, and its ratios are what other
+# tools expect. every pith program can link it, because it is part of the
+# runtime library. decompression is capped while the output is being decoded,
+# so a bomb fails at the limit instead of allocating its way to it.
 
 import std.bytes as bytes
+import std.c as c
+
+extern "c":
+    fn ZSTD_compressBound(size: Int) -> Int
+    fn ZSTD_compress(into: Pointer, room: Int, data: Bytes, size: Int, level: Int32) -> Int
+    fn ZSTD_isError(code: Int) -> UInt32
+    fn ZSTD_getFrameContentSize(data: Bytes, size: Int) -> Int
+    fn ZSTD_createDCtx() -> Pointer
+    fn ZSTD_freeDCtx(context: Pointer) -> Int
+    fn ZSTD_DCtx_setParameter(context: Pointer, parameter: Int32, value: Int32) -> Int
+    fn ZSTD_decompressStream(context: Pointer, output: Pointer, input: Pointer) -> Int
+
+# the window a frame may ask for, as a power of two. eight mib is what rfc
+# 8878 recommends that decoders accept, and covers levels 1 to 19. a caller
+# that allows more output than that gets a larger window too, up to 128 mib.
+# without the limit, a frame of twenty bytes could claim 128 mib of memory.
+WINDOW_LOG_MAX: Int32 := 100
+SMALLEST_WINDOW_LOG := 23
+LARGEST_WINDOW_LOG := 27
+
+# what the decoder writes at a time when a frame doesn't say how big it is.
+CHUNK_LEN := 131072
 
 ## the default ceiling on decompressed output: 256 MiB, matching inflate's.
 pub DEFAULT_MAX_OUTPUT := 268435456
@@ -21,12 +42,20 @@ pub DEFAULT_LEVEL := 3
 
 # compress bytes into a zstd frame at the default level.
 pub fn compress(data: Bytes) -> Bytes:
-    return zstd_compress(data, DEFAULT_LEVEL) catch bytes.empty()
+    return compress_level(data, DEFAULT_LEVEL) catch bytes.empty()
 
 # compress at an explicit level, 1 (fastest) to 22 (smallest). a level
 # outside that range falls back to the default.
 pub fn compress_level(data: Bytes, level: Int) -> Bytes!:
-    return zstd_compress(data, level)!
+    known := if level >= 1 and level <= 22: level else: DEFAULT_LEVEL
+    room := c.buffer(unsafe ZSTD_compressBound(data.len()))!
+    size := unsafe ZSTD_compress(room.pointer(), room.size, data, data.len(), Int32(known))
+    if is_error(size):
+        fail "zstd: compression failed"
+    return room.bytes(size)
+
+fn is_error(code: Int) -> Bool:
+    return unsafe ZSTD_isError(code) != 0
 
 ## decompress a zstd frame, holding the output to `DEFAULT_MAX_OUTPUT` —
 ## use decompress_bounded for a different limit.
@@ -40,10 +69,60 @@ pub fn decompress(data: Bytes) -> Bytes!:
 pub fn decompress_bounded(data: Bytes, max_output: Int) -> Bytes!:
     if max_output <= 0:
         fail "zstd: max_output must be positive"
-    result := zstd_decompress(data, max_output)
-    if result.is_err:
+    return decode(data, max_output) catch:
         fail "zstd: invalid frame or output over {max_output} bytes"
-    return result.ok
+
+# the decoder's working memory.
+struct Context:
+    handle: Pointer
+
+impl Drop for Context:
+    fn drop():
+        unsafe ZSTD_freeDCtx(self.handle)
+
+# libzstd describes its input and its output with three words each: where the
+# memory is, how big it is, and how far it got.
+fn area(memory: Pointer, size: Int) -> c.Buffer!:
+    words := c.buffer(24)!
+    unsafe:
+        words.pointer().store[Pointer](memory)
+        words.pointer().store[Int](size, 8)
+    return words
+
+fn position(words: c.Buffer) -> Int:
+    return unsafe words.pointer().load[Int](16)
+
+fn decode(data: Bytes, max_output: Int) -> Bytes!:
+    # the size that the frame says it has. -1 is a frame that doesn't say, and
+    # -2 is not a frame, which the decoder finds out too.
+    declared := unsafe ZSTD_getFrameContentSize(data, data.len())
+    if declared > max_output or declared < -2:
+        fail "too large"
+    context := Context(unsafe ZSTD_createDCtx())
+    mut window_log := SMALLEST_WINDOW_LOG
+    while window_log < LARGEST_WINDOW_LOG and bit_shl(1, window_log) < max_output:
+        window_log += 1
+    if is_error(unsafe ZSTD_DCtx_setParameter(context.handle, WINDOW_LOG_MAX, Int32(window_log))):
+        fail "no decoder"
+
+    chunk := c.buffer(if declared > 0: declared else: min(CHUNK_LEN, max_output))!
+    input := area(data.pointer(), data.len())!
+    output := bytes.buffer()
+    while true:
+        written := area(chunk.pointer(), chunk.size)!
+        rest := unsafe ZSTD_decompressStream(context.handle, written.pointer(), input.pointer())
+        count := position(written)
+        if is_error(rest) or output.len() + count > max_output:
+            fail "malformed or too large"
+        used_up := position(input) == data.len()
+        if used_up and rest == 0 and output.len() == 0:
+            return chunk.bytes(count)
+        output.write(chunk.bytes(count))
+        if used_up and rest == 0:
+            return output.take_bytes()
+        # the decoder wants more input, or it would have filled the chunk
+        if used_up and count < chunk.size:
+            fail "torn"
 
 ## true when the data starts with the zstd frame magic. a cheap routing
 ## check, not a validation — decompress is what decides malformed.

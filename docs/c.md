@@ -287,12 +287,49 @@ Nothing checks that the function has the parameters C expects.
 Three things are different while C is calling your function:
 
 - **It has to run on the thread that called C.** If a library calls it from a thread of its
-  own, the program stops with an error.
+  own, or from a [blocking call](#call-a-function-that-waits), the program stops with an
+  error.
 - **A runtime error stops the program**, even inside an `isolate_call` around the C call.
   An `isolate_call` inside your function works as usual.
 - **The task can't move or make room for others.** When the function waits for a channel, a
   lock or a socket, its thread waits too. If that happens to every thread, Pith starts up
   to 16 more, so a function that waits for another task gets its answer.
+
+## Call a function that waits
+
+A C call runs on one of the threads that run your tasks, and a call that waits keeps that
+thread from running any others. Put `blocking` in front of a function that can take a
+while, such as one that reads a file, runs a query or sleeps:
+
+```pith
+extern "c":
+    blocking fn usleep(microseconds: UInt32) -> Int32
+
+fn nap() -> Int:
+    return (unsafe usleep(100000)).to_int()
+
+fn main():
+    mut naps: List[Task[Int]] := []
+    for _ in 0..1000:
+        naps.push(spawn nap())
+    mut failed := 0
+    for each in naps:
+        failed += await each
+    print("{failed}")
+```
+
+You call it like any other C function. If the thread has other tasks to run, a helper
+thread makes the call, and your task waits for it like it waits for a channel. Up to 1,024
+of these calls can run at once, and more than that wait their turn. When nothing else is
+waiting to run, the call stays on its own thread, which costs about 10 ns more than a plain
+call.
+
+Two consecutive calls can run on different threads. Keep that in mind for a library that
+stores something per thread, or that has to be used from the thread that set it up. `errno`
+does come back with the result, and it's 0 when the call didn't set it.
+
+C can't call one of your functions from a blocking call. The program stops with an error
+if it tries.
 
 ## Handle errors
 
@@ -310,5 +347,4 @@ means, as in "No such file or directory".
 - **`spawn` a C function.** Call it from a Pith function, and spawn that.
 
 A C call runs on the task's own stack, which is 1 MiB, so a library that needs a lot of
-stack belongs in `main` and not in a task. A call that waits, such as `sleep`, takes one of
-the threads that run tasks until it returns.
+stack belongs in `main` and not in a task.

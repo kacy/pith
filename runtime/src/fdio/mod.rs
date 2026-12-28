@@ -38,6 +38,24 @@ pub(crate) fn errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
+/// make this the errno that the next `errno` on this thread reads.
+pub(crate) fn set_errno(code: i32) {
+    // SAFETY: the location is this thread's own.
+    unsafe { *errno_location() = code };
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn errno_location() -> *mut libc::c_int {
+    // SAFETY: `__errno_location` returns the calling thread's errno pointer and is async-signal-safe.
+    unsafe { libc::__errno_location() }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn errno_location() -> *mut libc::c_int {
+    // SAFETY: `__error` returns the calling thread's errno pointer and is async-signal-safe.
+    unsafe { libc::__error() }
+}
+
 /// the errno that the last C call on this thread left behind.
 #[no_mangle]
 pub extern "C" fn pith_errno() -> i64 {

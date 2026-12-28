@@ -1,0 +1,93 @@
+# C functions that another thread calls while the task waits
+
+import std.bytes as bytes
+import std.c as c
+
+extern "c":
+    struct LongDiv:
+        quotient: Int
+        remainder: Int
+
+    pub blocking fn read(file: Int32, into: Pointer, count: Int) -> Int
+    blocking fn write(file: Int32, data: Bytes, count: Int) -> Int
+    blocking fn snprintf(into: Pointer, size: Int, format: String, ...) -> Int32
+    blocking fn strlen(text: String) -> UInt
+    blocking fn ldiv(numerator: Int, denominator: Int) -> LongDiv
+    blocking fn getpid() -> Int32
+    blocking fn free(memory: Pointer)
+    fn malloc(size: Int) -> Pointer
+    fn pipe(ends: Pointer) -> Int32
+    fn close(file: Int32) -> Int32
+
+extern "m":
+    struct SmallComplex:
+        real: Float32
+        imaginary: Float32
+
+    blocking fn ldexp(x: Float, power: Int32) -> Float
+    blocking fn powf(x: Float32, power: Float32) -> Float32
+    blocking fn conjf(z: SmallComplex) -> SmallComplex
+
+# the word means nothing special anywhere else
+fn blocking(blocking: Int) -> Int:
+    return blocking + 1
+
+fn formatted(name: String) -> String!:
+    room := c.buffer(64)!
+    count := unsafe snprintf(room.pointer(), 64, "%s %d %.2f", name, Int32(-7), 2.5)
+    return "{room.text()!} ({count})"
+
+# every kind of argument and result
+fn values() -> String!:
+    parts := unsafe ldiv(-17, 5)
+    z := unsafe conjf(SmallComplex(1.5, 2.0))
+    unsafe free(malloc(8))
+    return "{parts.quotient} {parts.remainder} {unsafe ldexp(0.75, 4)} {unsafe powf(1.5, 3.0)} {z.real} {z.imaginary} {unsafe strlen("four")} {unsafe strlen("")} {unsafe getpid() > 0} {formatted("pith")!}"
+
+# the error comes back from the other thread, and a call that worked leaves none
+fn errors() -> String:
+    failed := unsafe read(-1, Pointer(0), 1)
+    code := c.errno()
+    unsafe getpid()
+    return "{failed} {code} {c.errno()}"
+
+fn both() -> String!:
+    return "{values()!} | {errors()}"
+
+fn read_byte(file: Int32) -> Int!:
+    room := c.buffer(1)!
+    if unsafe read(file, room.pointer(), 1) != 1:
+        fail c.error_text(c.errno())
+    return (unsafe room.pointer().load[UInt8]()).to_int()
+
+# more tasks than there are threads wait for the same pipe, and the one that writes to
+# it still gets its turn
+fn many_readers() -> Int!:
+    ends := c.buffer(8)!
+    unsafe pipe(ends.pointer())
+    from_end := unsafe ends.pointer().load[Int32]()
+    to_end := unsafe ends.pointer().load[Int32](4)
+    mut readers: List[Task[Int!]] := []
+    for _ in 0..300:
+        readers.push(spawn read_byte(from_end))
+    writer := spawn fill(to_end, 300)
+    mut sum := 0
+    for reader in readers:
+        sum += (await reader)!
+    sum += await writer
+    unsafe:
+        close(from_end)
+        close(to_end)
+    return sum
+
+fn fill(file: Int32, count: Int) -> Int:
+    mut written := 0
+    while written < count:
+        written += unsafe write(file, bytes.from_string_utf8("+"), 1)
+    return written
+
+fn main():
+    print(both() catch "failed")
+    print((await spawn both()) catch "failed")
+    print("{many_readers() catch -1}")
+    print("{blocking(1)}")

@@ -9,6 +9,7 @@ import std.bytes as bytes
 extern "c":
     fn calloc(count: Int, size: Int) -> Pointer
     fn free(memory: Pointer)
+    fn memcpy(to: Pointer, source: Pointer, count: Int) -> Pointer
     fn memset(memory: Pointer, byte: Int32, count: Int) -> Pointer
     fn strerror(code: Int32) -> Pointer
     fn strlen(text: Pointer) -> Int
@@ -26,13 +27,11 @@ pub fn error_text(code: Int) -> String:
 ## a copy of `count` bytes at an address, which must be readable.
 pub unsafe fn copy_bytes(start: Pointer, count: Int) -> Bytes:
     copy := bytes.buffer_with_capacity(max(count, 0))
-    mut at := 0
-    while at + 8 <= count:
-        copy.write_word(start.load[Int](at), 8)
-        at += 8
-    while at < count:
-        copy.write_word(start.load[UInt8](at).to_int(), 1)
-        at += 1
+    if count > 0:
+        room := copy.room(count)
+        assert(not room.is_null())
+        memcpy(room, start, count)
+        copy.grew(count)
     return copy.take_bytes()
 
 ## a copy of the text at an address, up to its NUL byte. fails when the address is

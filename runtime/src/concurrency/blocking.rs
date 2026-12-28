@@ -341,6 +341,11 @@ impl Shard {
         }
     }
 
+    /// does every thread that this shard may have run a job, or have one queued for it?
+    fn is_full(&self, max_threads: usize) -> bool {
+        self.running.load(Ordering::Relaxed) + self.queued.load(Ordering::Relaxed) >= max_threads
+    }
+
     /// Enqueue `job` under a single mutex acquisition, notifying `ready` only
     /// when a worker is actually parked on the condvar.
     ///
@@ -558,8 +563,19 @@ impl Pool {
         }
     }
 
-    /// ensure a worker exists on `shard_idx` and enqueue `job` under one lock.
+    /// the shard that takes a job meant for this one: the next one with a thread to
+    /// spare, since the job that ends the wait of all the others may be this one.
+    fn shard_with_room(&self, shard_idx: usize) -> usize {
+        (0..self.num_shards)
+            .map(|step| (shard_idx + step) % self.num_shards)
+            .find(|&at| !self.shards[at].is_full(self.max_threads_per_shard))
+            .unwrap_or(shard_idx)
+    }
+
+    /// ensure a worker exists on `shard_idx`, or on the next shard with room, and
+    /// enqueue `job` under one lock.
     fn submit(&'static self, shard_idx: usize, job: Job) -> Result<(), Job> {
+        let shard_idx = self.shard_with_room(shard_idx);
         let Some(shard) = self.shards.get(shard_idx) else {
             return Err(job);
         };

@@ -78,12 +78,14 @@ extern NAME RESULT TYPE...   declares a C function that the program calls, with
                              address that each part is written to as a word. a
                              first parameter `sret:N` is the address of N bytes
                              that C writes the struct to.
-callback NAME RESULT TYPE... declares a function of the program that C calls, with
-                             the machine types C sees. NAME takes and returns
-                             64-bit words like any other function, and the
-                             backend converts them at its entry and its `ret`.
-                             a `funcref` of NAME, or of a C function as `c.NAME`,
-                             is the address that C can call.
+callback NAME RESULT TYPE... declares a function of the program that C or the
+                             runtime calls, with the machine types C sees. NAME
+                             takes and returns 64-bit words like any other
+                             function, and the backend converts them at its entry
+                             and its `ret`. a `funcref` of NAME, or of a C
+                             function as `c.NAME`, is the address that C can call.
+                             a `blocking` C function gets one that takes the
+                             address of its arguments, for `pith_call_blocking`.
 link LIBRARY                 a library to link, as the linker's `-l` takes it.
 func_meta SYM FILE LINE "display"
                              attaches a 1-based file ID, definition line, and
@@ -717,11 +719,24 @@ documents RC ownership for every runtime function and is checked 1:1 by
 
 A builtin can also be a function in Pith, such as `parse_int` in
 `std/runtime/numbers.pith`. `compiler/pith_builtins.pith` lists these. The driver adds
-their modules to every program, and the function's symbol is the builtin's name, without
-the module's prefix. A call to the builtin has the same form in the IR either way: a
+the module of each one that a source of the program names, and the function's symbol is
+the builtin's name, without the module's prefix. A call to the builtin has the same form in the IR either way: a
 function in the combined file takes the place of a runtime function with its name. Such
 a builtin has no row in the two tables, because the IR has its body, and the passes read
 that instead.
+
+A std module can call a function of the runtime that has no row either. It declares the
+function in a block for the library `"pith"`:
+
+```pith
+extern "pith":
+    fn pith_file_info(file: Int, path: Pointer, what: Int) -> Int
+```
+
+The call is an ordinary C call (`c.pith_file_info`), so it takes and returns C types and
+the runtime knows nothing about the counts of its arguments. Only names that start with
+`pith_` can be in such a block, and they can't be in any other. A test in
+`runtime/src/abi.rs` compares the declarations in `std/` with the functions.
 
 ## Consumer-side legacy compatibility & fast paths
 

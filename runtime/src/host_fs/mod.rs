@@ -1,6 +1,6 @@
 //! file and process-environment entry points.
 //!
-//! ## why half of this file goes through `blocking`
+//! ## why most of this module goes through `blocking`
 //!
 //! a regular file is always reported ready by epoll, however slow the device
 //! behind it is, so the reactor that keeps socket i/o off a green worker cannot
@@ -16,13 +16,10 @@
 //! `Bytes` handle, a C string, a list) is built afterwards, back on the task's
 //! own thread, where the thread-local freelists it comes from live.
 //!
-//! metadata and name operations (`exists`, `size`, `mkdir`, `rename`, the
-//! single-file `remove`) stay direct. each is one syscall that the kernel
-//! answers from its dentry cache in the overwhelmingly common case, which is
-//! the same order of cost as the handoff itself; paying a park to protect
-//! against a slow network mount would make the ordinary case worse for every
-//! program. `remove_tree` and `list_dir` do not get that argument (their cost
-//! grows with the tree), so those are offloaded.
+//! `remove_tree` and `list_dir` are here because their cost grows with the tree. the
+//! operations on one whole file or one path are Pith code, in `std/runtime/files.pith`.
+//! those that move contents make `blocking` C calls, and the others are one syscall that
+//! the kernel nearly always answers from its dentry cache, so they are plain calls.
 
 use crate::blocking::Pool;
 
@@ -42,6 +39,7 @@ pub(super) static TREE_POOL: Pool = Pool::sharded("pith-tree", 16, 16);
 mod env;
 pub mod env_overlay;
 mod handles;
+mod info;
 mod ops;
 #[cfg(test)]
 mod tests;
@@ -49,5 +47,6 @@ mod walk;
 
 pub use env::*;
 pub use handles::*;
+pub use info::*;
 pub use ops::*;
 pub use walk::*;

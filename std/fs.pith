@@ -5,6 +5,8 @@ import std.crypto.random as crypto_random
 import std.encoding as encoding
 import std.os as os
 import std.os.path as path
+import std.runtime.fd as fd
+import std.runtime.files as files
 
 # std.fs — file system operations
 #
@@ -99,7 +101,7 @@ fn temp_path_impl(dir_path: String, prefix: String, suffix: String) -> String:
 fn create_temp_file(dir_path: String, prefix: String, suffix: String, data: Bytes, mode: Int) -> String!:
     for attempt in 0..TEMP_CREATE_ATTEMPTS:
         file_path := temp_path_impl(dir_path, prefix, suffix)
-        errno := fs_create_new(file_path, data, mode)
+        errno := files.create_new(file_path, data, mode)
         if errno == 0:
             return file_path
         if errno != EEXIST:
@@ -113,7 +115,7 @@ fn create_temp_dir(dir_path: String, prefix: String) -> String!:
         fail "could not create temp dir parent: " + dir_path
     for attempt in 0..TEMP_CREATE_ATTEMPTS:
         temp_dir_path := temp_path_impl(dir_path, prefix, "")
-        errno := fs_mkdir_new(temp_dir_path, TEMP_DIR_MODE)
+        errno := fd.create_directory(temp_dir_path, TEMP_DIR_MODE)
         if errno == 0:
             return temp_dir_path
         if errno != EEXIST:
@@ -325,6 +327,14 @@ pub fn write(path: String, data: String) -> Bool!:
 pub fn write_bytes(path: String, data: Bytes) -> Bool!:
     return write_file_bytes(path, data)
 
+# write bytes to a new file. fails when there is something at the path already, even a
+# link to a file that isn't there.
+pub fn write_new(path: String, data: Bytes) -> Bool!:
+    code := files.create_new(path, data, fd.ANYONE_WRITES)
+    if code != 0:
+        fail "write_new failed: {path}: {fd.error_text(code)}"
+    return true
+
 # write text to a temp file and rename it into place.
 pub fn write_atomic(target_path: String, data: String) -> Bool!:
     return write_bytes_atomic_impl(target_path, bytes.from_string_utf8(data))
@@ -370,7 +380,7 @@ pub fn remove(path: String) -> Bool:
 
 # remove an empty directory.
 pub fn remove_empty_dir(path: String) -> Bool:
-    return fs_remove_dir(path)
+    return files.remove_directory(path)
 
 # remove a file tree recursively.
 pub fn remove_tree(path: String) -> Bool:
@@ -560,13 +570,13 @@ pub fn copy_tree(from_path: String, to_path: String) -> Bool!:
 # when any part of it does not exist. to keep a request inside a directory,
 # resolve both and compare: a name can look harmless and still be a link out.
 pub fn real_path(path: String) -> String!:
-    return fs_real_path(path)
+    return files.real_path(path)
 
 # return basic metadata for a path.
 pub fn info(path: String) -> Info!:
     if is_dir(path):
         return Info(path, true, true, 0)
-    size := fs_file_size(path)
+    size := files.file_size(path)
     if size >= 0:
         return Info(path, true, false, size)
     fail "path does not exist: " + path
@@ -586,7 +596,7 @@ pub fn modified(path: String) -> Int!:
 # return when a path was last modified, in nanoseconds since the unix epoch, to tell which
 # of two files is newer. a file system can keep fewer digits.
 pub fn modified_nanos(path: String) -> Int!:
-    nanos := fs_file_mtime(path)
+    nanos := files.file_modified(path)
     if nanos < 0:
         fail "could not read the modification time: " + path
     return nanos

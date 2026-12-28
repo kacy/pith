@@ -90,10 +90,19 @@ thread_local! {
 
 /// whether this thread is one that runs pith code. a thread that a C library started
 /// isn't: counts may be plain while the runtime has started no other (see `threads.rs`),
-/// and the cycle collector wouldn't wait for it.
+/// and the cycle collector wouldn't wait for it. nor is one that makes a C call for
+/// `concurrency::c_call`.
 #[inline(never)]
 pub(crate) fn runs_pith() -> bool {
     RUNS_PITH.with(|r| r.get())
+}
+
+/// run `call`, during which this thread isn't one that runs pith code.
+#[inline(never)]
+pub(crate) fn without_pith(call: impl FnOnce()) {
+    let before = RUNS_PITH.with(|r| r.replace(false));
+    call();
+    RUNS_PITH.with(|r| r.set(before));
 }
 
 #[cfg(not(any(pith_asan, pith_tsan)))]

@@ -29,6 +29,10 @@ pub struct ByteBuffer:
 pub struct ByteArray:
     handle: Int
 
+extern "pith":
+    fn pith_byte_buffer_room(buffer: Int, count: Int) -> Pointer
+    fn pith_byte_buffer_grew(buffer: Int, count: Int)
+
 EMPTY_BYTES := bytes_from_string_utf8("")
 
 # return an empty bytes value. every caller shares one, which is safe because a
@@ -242,6 +246,16 @@ impl ByteBuffer:
     # stays usable and starts out empty again.
     fn free():
         byte_buffer_clear(self.handle)
+
+    ## memory for C to write up to `count` bytes to, which `grew` then adds to the
+    ## buffer. it's null when there isn't that much, and any other method of the buffer
+    ## can move it.
+    unsafe fn room(count: Int) -> Pointer:
+        return pith_byte_buffer_room(self.handle, count)
+
+    ## add the first `count` bytes that C wrote to `room`.
+    unsafe fn grew(count: Int):
+        pith_byte_buffer_grew(self.handle, count)
 
     # move the contents out as bytes, leaving the buffer empty.
     fn take_bytes() -> Bytes:

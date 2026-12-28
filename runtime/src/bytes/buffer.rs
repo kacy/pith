@@ -93,6 +93,37 @@ pub(crate) unsafe fn with_byte_buffer_vec<R>(
     unsafe { with_byte_buffer_mut(handle, |buf| buf.data.with_vec(f)) }
 }
 
+/// Where C can write `count` bytes that follow what a buffer holds, for
+/// `pith_byte_buffer_grew` to make a part of it. Null when there is no memory for them.
+///
+/// # Safety
+/// `handle` must be a valid `PithByteBuffer` handle or garbage, and not
+/// concurrently accessed.
+#[no_mangle]
+pub unsafe extern "C" fn pith_byte_buffer_room(handle: i64, count: i64) -> *mut u8 {
+    let room = |v: &mut Vec<u8>| {
+        v.try_reserve(usize::try_from(count).ok()?).ok()?;
+        Some(v.spare_capacity_mut().as_mut_ptr() as *mut u8)
+    };
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { with_byte_buffer_vec(handle, room) }.flatten().unwrap_or(std::ptr::null_mut())
+}
+
+/// Add the first `count` bytes of that room to the buffer.
+///
+/// # Safety
+/// As for `pith_byte_buffer_room`, and C must have written the bytes.
+#[no_mangle]
+pub unsafe extern "C" fn pith_byte_buffer_grew(handle: i64, count: i64) {
+    let grow = |v: &mut Vec<u8>| {
+        let count = (count.max(0) as usize).min(v.capacity() - v.len());
+        // SAFETY: Caller guarantees that these bytes are written, and they fit.
+        unsafe { v.set_len(v.len() + count) };
+    };
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { with_byte_buffer_vec(handle, grow) };
+}
+
 /// Validate `handle` as a `PithByteBuffer` and take ownership of its backing
 /// `Vec<u8>`, leaving the buffer empty so the `Vec` can be moved to a blocking
 /// pool thread without sending the raw handle across threads.

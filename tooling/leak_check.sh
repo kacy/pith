@@ -368,6 +368,7 @@ cases=(
   tests/leaks/leak_r2_result_and_default_rc
   tests/leaks/leak_r3_ir_rc
   tests/leaks/leak_c_calls
+  tests/leaks/leak_whole_files
   tests/leaks/leak_element_of_temporary
 )
 

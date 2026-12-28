@@ -74,27 +74,15 @@ extern "C" fn handle_signal(sig: libc::c_int) {
     }
     // SAFETY: the errno location is async-signal-safe to fetch and valid for
     // this thread for the length of the handler.
-    let saved_errno = unsafe { *errno_location() };
+    let saved_errno = unsafe { *crate::fdio::errno_location() };
     let byte = sig as u8;
     // SAFETY: a one-byte write to our own non-blocking pipe write end. `write`
     // is async-signal-safe; the return value is deliberately ignored (see the
     // doc comment on a full pipe).
     unsafe {
         libc::write(fd, &byte as *const u8 as *const libc::c_void, 1);
-        *errno_location() = saved_errno;
+        *crate::fdio::errno_location() = saved_errno;
     }
-}
-
-#[cfg(target_os = "linux")]
-fn errno_location() -> *mut libc::c_int {
-    // SAFETY: `__errno_location` returns the calling thread's errno pointer and is async-signal-safe.
-    unsafe { libc::__errno_location() }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn errno_location() -> *mut libc::c_int {
-    // SAFETY: `__error` returns the calling thread's errno pointer and is async-signal-safe.
-    unsafe { libc::__error() }
 }
 
 /// a pipe with both ends close-on-exec and non-blocking. linux sets the flags

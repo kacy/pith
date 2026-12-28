@@ -151,9 +151,16 @@ rows, and `compiler/` builtin/lowering declarations first, run
 `std/*.pith`, and finally run `make self-host-ir-driver refresh-bootstrap-seed
 check-bootstrap-seed smoke-bootstrap-seed`.
 
-A builtin that needs nothing from the runtime can be a function in Pith instead. Put it
-in a module under `std/runtime/`, with its tests, and add its name to
-`compiler/pith_builtins.pith`. It needs no table rows.
+A builtin can be a function in Pith instead. Put it in a module under `std/runtime/`,
+with its tests, and add its name to `compiler/pith_builtins.pith`. It needs no table rows.
+It can call the system through `extern "c"`, and the runtime through `extern "pith"` (see
+[the IR contract](ir-contract.md)). The compiler loads the module only for a program that
+names the builtin, but that program compiles the module too, so keep it small.
+
+To move a builtin from the runtime to Pith, build the compiler once while the runtime
+still has the function: `./target/release/pith compile compiler/ir_driver.pith
+compiler/ir_driver.step`, and move the result to `compiler/ir_driver`. Then remove the
+function and its table rows, run `cargo build --release`, and refresh the seed.
 
 For runtime, memory, and tooling gates, the main targets are:
 `make check-no-panics`, `make check-tls-barriers`, `make count-marks-check-only`,

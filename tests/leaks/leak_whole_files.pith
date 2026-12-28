@@ -1,0 +1,33 @@
+# whole files read and written in a loop, with the calls that fail: a missing file, a
+# directory, text that isn't utf-8, and a range of something without one.
+
+import leakprobe as probe
+import std.bytes as bytes
+import std.fs as fs
+
+fn failed[T](result: T!) -> Int:
+    return if result.is_ok: 0 else: result.err.len()
+
+fn round(dir: String, i: Int) -> Int!:
+    path := "{dir}/file {i % 7}"
+    write_file(path, "line {i}\n".repeat(20))!
+    append_file_bytes(path, bytes.from_string_utf8("é"))!
+    mut sum := read_file(path)!.len() + read_file_bytes(path)!.len()
+    sum += read_file_bytes_range(path, 3, 9)!.len()
+    sum += failed(read_file(dir)) + failed(read_file(path + "/none")) + failed(write_file(dir, path))
+    sum += failed(read_file_bytes_range(dir, 0, 5)) + failed(fs.real_path(path + "/none"))
+    sum += failed(append_file(path, "é"[0]))
+    write_file_bytes(path, bytes.from_string_utf8("é").slice(1, 2))!
+    sum += failed(read_file(path)) + fs.real_path(path)!.len()
+    return if remove_file(path): sum else: 0
+
+fn main():
+    dir := fs.make_temp_dir("pith-leak-files") catch "/tmp"
+    mut sum := 0
+    # each round makes some twenty system calls
+    for i in 0..probe.rounds() / 10:
+        sum += round(dir, i) catch 0
+        if i % 100 == 0:
+            sum += (await spawn round(dir, i)) catch 0
+    fs.remove_tree(dir)
+    print(if sum > 0: "{probe.peak_kb()}" else: "the calls failed")

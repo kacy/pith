@@ -87,7 +87,7 @@ export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=0:detect_stack_use_after_retur
 # it, an http/2 connection's reader) is still unjoined at exit by design. a
 # handle the compiler should have detached shows up in the leak gate instead
 # (tests/leaks/leak_spawn_rebind).
-export TSAN_OPTIONS="${TSAN_OPTIONS:-halt_on_error=0:report_signal_unsafe=0:report_thread_leaks=0:history_size=4}"
+export TSAN_OPTIONS="${TSAN_OPTIONS:-halt_on_error=0:report_signal_unsafe=0:report_thread_leaks=0:history_size=4:allocator_may_return_null=1}"
 export PITH_STRUCT_FREELIST=0
 
 if [ -z "${ASAN_SYMBOLIZER_PATH:-}" ]; then

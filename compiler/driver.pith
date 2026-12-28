@@ -10,7 +10,7 @@ from ast import get_node, node_count, set_node_value, unwrap_pub, parse_import_s
 from checker_modules import module_default_alias
 from errors import Diagnostic, unreadable_source_diagnostic
 from package_manifest import pm_join_path, pm_normalize_path, pm_abs_path_with_cwd, pm_safe_rel_path, pm_canonical_module_prefix, pm_resolve_locked_package_dir, pm_read_manifest, pm_read_lockfile
-from pith_builtins import builtin_modules
+from pith_builtins import builtin_modules_for
 import std.bytes as bytes
 import std.time as time
 
@@ -1043,13 +1043,29 @@ pub fn resolve_imports(root_idx: Int, source_path: String) -> List[Int]!:
     respell_imports(root_idx, source_path)
     return resolved
 
-## the modules with the builtins that are written in Pith, but not the entry file, which
-## can be one of them.
-pub fn resolve_builtin_modules(source_path: String) -> List[Int]!:
+## the modules with the builtins that the program calls and that are written in Pith.
+## `source` is the entry file, whose imports have been read. it can be one of these
+## modules itself.
+pub fn resolve_builtin_modules(source_path: String, source: String) -> List[Int]!:
     entry := dr_abs_path(source_path)
-    modules := builtin_modules().filter(fn(module: String) => dr_abs_path(dr_resolve_module_file(module, source_path)) != entry)
-    nowhere := modules.map(fn(_module: String) => 0)
-    return resolve_import_list(modules, nowhere, nowhere, source_path)
+    mut roots: List[Int] := []
+    mut wanted := builtin_modules_for(source)
+    # these modules have imports, and call builtins too
+    mut next_content := 0
+    while next_content < walk_contents.len() or not wanted.is_empty():
+        while next_content < walk_contents.len():
+            for module in builtin_modules_for(walk_contents[next_content]):
+                wanted.add(module)
+            next_content += 1
+        mut modules: List[String] := []
+        for module in wanted:
+            if dr_abs_path(dr_resolve_module_file(module, source_path)) != entry:
+                modules.push(module)
+        nowhere := modules.map(fn(_module: String) => 0)
+        # the files are read side by side, so the order in which they turn up varies
+        roots.extend(resolve_import_list(modules.sort(), nowhere, nowhere, source_path)!)
+        wanted.clear()
+    return roots
 
 # the import walk from a list of module paths rather than a root node,
 # with the line and column of each import declaration alongside for the

@@ -339,17 +339,18 @@ struct Scanner:
     # lines
     mut group_depth: Int
     mut pending_dedents: Int
-    # a block lambda written inside a group, as in `xs.map(fn(x: Int):` with
-    # the body on the lines below. lambda_header_depths holds the group depth
-    # of each `fn` seen inside a group whose header has not ended yet,
-    # innermost last. when such a header ends in a colon at the end of its
+    # a block written inside a group: a block lambda, as in `xs.map(fn(x: Int):`
+    # with the body on the lines below, or a `match` or `select` as an argument.
+    # block_header_depths holds the group depth of each `fn`, `match` or `select`
+    # seen inside a group whose header has not ended yet, innermost last. when
+    # such a header ends in a colon at the end of its
     # line, the scanner leaves group mode for the body: the block's depth and
     # the indent stack height are saved, and layout tokens come back until a
     # line dedents past the body, which closes the block and resumes the
     # group.
-    mut lambda_header_depths: List[Int]
-    mut lambda_block_depths: List[Int]
-    mut lambda_block_heights: List[Int]
+    mut block_header_depths: List[Int]
+    mut group_block_depths: List[Int]
+    mut group_block_heights: List[Int]
     # the pieces of an interpolated string, queued while the whole literal is
     # scanned and handed out one per next_token() call from pending_head on.
     # each piece carries the span it was cut from, so it reports where it sits
@@ -447,55 +448,74 @@ impl Scanner:
         if length < 0:
             length = 0
         self.current_token_len = length
-        self.track_group_lambda(kind)
+        self.track_group_block(kind)
 
-    # follow block lambda headers inside a group; see lambda_header_depths
-    fn track_group_lambda(kind: String):
-        if kind == "kw_fn":
+    # follow the headers of blocks inside a group; see block_header_depths
+    fn track_group_block(kind: String):
+        if kind == "kw_fn" or kind == "kw_match" or kind == "kw_select":
             if self.group_depth > 0:
-                self.lambda_header_depths.push(self.group_depth)
+                self.block_header_depths.push(self.group_depth)
             return
-        if self.lambda_header_depths.len() == 0:
+        if self.block_header_depths.len() == 0:
             return
         if kind == "rparen" or kind == "rbracket" or kind == "rbrace":
-            while self.lambda_header_depths.len() > 0 and self.lambda_header_depths[self.lambda_header_depths.len() - 1] > self.group_depth:
-                self.lambda_header_depths.pop()
+            while self.block_header_depths.len() > 0 and self.block_header_depths[self.block_header_depths.len() - 1] > self.group_depth:
+                self.block_header_depths.pop()
             return
-        if self.lambda_header_depths[self.lambda_header_depths.len() - 1] != self.group_depth:
+        if self.block_header_depths[self.block_header_depths.len() - 1] != self.group_depth:
             return
         if kind == "comma" or kind == "fat_arrow":
-            self.lambda_header_depths.pop()
+            self.block_header_depths.pop()
             return
         if kind == "colon" and self.is_blank_line():
-            self.lambda_header_depths.pop()
-            self.lambda_block_depths.push(self.group_depth)
-            self.lambda_block_heights.push(self.indent_stack.len())
+            self.block_header_depths.pop()
+            self.group_block_depths.push(self.group_depth)
+            self.group_block_heights.push(self.indent_stack.len())
             self.group_depth = 0
 
-    # a line that dedents past the body of a block lambda opened inside a
+    # a line that dedents past the body of a block opened inside a
     # group closes the body and goes back to the group. returns true when it
     # emitted the closing dedent.
-    fn close_group_lambda(level: Int) -> Bool:
-        if self.lambda_block_heights.len() == 0:
+    fn close_group_block(level: Int) -> Bool:
+        if self.group_block_heights.len() == 0:
             return false
-        height := self.lambda_block_heights[self.lambda_block_heights.len() - 1]
+        height := self.group_block_heights[self.group_block_heights.len() - 1]
         if self.indent_stack.len() == height:
             # the body's first line, unless it is not indented at all
             if level > self.indent_stack[height - 1]:
                 return false
         elif level >= self.indent_stack[height]:
             return false
-        dedents := self.indent_stack.len() - height
-        while self.indent_stack.len() > height:
-            self.indent_stack.pop()
-        self.group_depth = self.lambda_block_depths[self.lambda_block_depths.len() - 1]
-        self.lambda_block_depths.pop()
-        self.lambda_block_heights.pop()
-        if dedents == 0:
+        self.resume_group(height)
+        if self.pending_dedents == 0:
             return false
-        self.pending_dedents = dedents - 1
+        self.pending_dedents -= 1
         self.emit("dedent", "")
         return true
+
+    # end the innermost block opened inside a group and go back to the group. the
+    # dedents that close the block are left pending.
+    fn resume_group(height: Int):
+        self.pending_dedents = self.indent_stack.len() - height
+        while self.indent_stack.len() > height:
+            self.indent_stack.pop()
+        self.group_depth = self.group_block_depths[self.group_block_depths.len() - 1]
+        self.group_block_depths.pop()
+        self.group_block_heights.pop()
+
+    # a closing bracket after the last line of a block opened inside a group, as in
+    # `return x + 1)`, ends the line and the block with it. returns true when it
+    # emitted a token for that; the bracket is scanned after the block is closed.
+    fn close_group_block_at_bracket(byte: Int) -> Bool:
+        is_closing := byte == 41 or byte == 93 or byte == 125
+        if not is_closing or self.group_depth > 0 or self.group_block_heights.is_empty():
+            return false
+        ends_line := self.current_token_kind != "newline" and self.current_token_kind != "dedent"
+        self.resume_group(self.group_block_heights[self.group_block_heights.len() - 1])
+        if ends_line:
+            self.emit("newline", "")
+            return true
+        return self.pending_dedents > 0 and self.scan_token()
 
     # produce the next token. scan_token() returns false when it consumed
     # input without producing a token, such as a blank or comment-only line or
@@ -571,10 +591,10 @@ impl Scanner:
                 return false
 
             level := self.measure_indent()
-            if self.close_group_lambda(level):
+            if self.close_group_block(level):
                 return true
             if self.group_depth > 0:
-                # a block lambda with no indented body; back in the group
+                # a block with no indented body; back in the group
                 self.skip_spaces()
                 return false
             current_indent := self.indent_stack[self.indent_stack.len() - 1]
@@ -612,6 +632,9 @@ impl Scanner:
         b := ord(self.source[self.current_position])
 
         # step 7: dispatch on the byte
+
+        if self.close_group_block_at_bracket(b):
+            return true
 
         # newline
         if b == 10:
@@ -1497,3 +1520,13 @@ test "backslash before newline keeps line and column tracking exact":
     assert_eq(esc_nl[3].line, 2)
     assert_eq(esc_nl[3].column, 1)
     assert_eq(esc_nl[3].offset, 6)
+
+test "a block in brackets ends at a dedent or at the closing bracket":
+    expected := "identifier f,lparen (,kw_match match,identifier n,colon :,newline ,indent ,underscore _,fat_arrow =>,int_lit 1,newline ,dedent ,rparen ),newline ,eof "
+    assert_eq(kinds_and_values(lex("f(match n:\n    _ => 1\n)\n")), expected)
+    assert_eq(kinds_and_values(lex("f(match n:\n    _ => 1)\n")), expected)
+    assert_eq(kinds_and_values(lex("f(match n:\n    _ => 1\n    )\n")), expected)
+
+    # two blocks that end together
+    nested := lex("f(match n:\n    _ => g(fn():\n        1))\n")
+    assert_eq(kinds_and_values(nested), "identifier f,lparen (,kw_match match,identifier n,colon :,newline ,indent ,underscore _,fat_arrow =>,identifier g,lparen (,kw_fn fn,lparen (,rparen ),colon :,newline ,indent ,int_lit 1,newline ,dedent ,rparen ),newline ,dedent ,rparen ),newline ,eof ")

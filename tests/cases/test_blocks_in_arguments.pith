@@ -1,0 +1,76 @@
+# a match or a select written inside brackets, with its arms on the lines below, and
+# a closure that leaves a parameter unnamed
+
+enum Color:
+    Red
+    Mixed(Int)
+    Named(String)
+
+fn quoted(text: String) -> String:
+    return "<{text}>"
+
+fn pair(left: String, right: String) -> String:
+    return left + "|" + right
+
+fn apply(change: fn(Int, String) -> Int) -> Int:
+    return change(3, "three")
+
+fn describe(color: Color) -> String:
+    return pair(match color:
+        Color.Red => "red"
+        Color.Mixed(level) if level > 9 => "strong"
+        Color.Mixed(level) => quoted(match level:
+            0 => "none"
+            _ => level.to_string()
+        )
+        Color.Named(name) => name.trim()
+    , "end")
+
+fn main():
+    for color in [Color.Red, Color.Mixed(12), Color.Mixed(0), Color.Mixed(4), Color.Named(" teal ")]:
+        print(describe(color))
+
+    words := [1, 2, 3].map(fn(n: Int) => match n:
+        1 => "one"
+        2 => "two"
+        _ => "many"
+    )
+    print(words.join(" "))
+
+    labels := [match words.len():
+        3 => "three words"
+        _ => "other"
+    , "last"]
+    print(labels.join(", "))
+
+    ready := Channel[Int](1)
+    ready.send(7)
+    print(quoted(select:
+        value := ready.recv() => value.unwrap_or(0).to_string()
+        default => "empty"
+    ))
+
+    # a condition may end in a match as well
+    total := (match words[0]:
+        "one" => 1
+        _ => 0
+    ) + 10
+    print(total.to_string())
+
+    # the closing bracket may end the last line of the block
+    print(quoted(match total:
+        11 => "eleven"
+        _ => "other"))
+    ages := {"first": match total:
+        11 => 1
+        _ => 2
+    , "second": 3}
+    print("{ages["first"]} {ages["second"]}")
+    print([1, 2].map(fn(n: Int):
+        return n * total).len().to_string())
+
+    print(apply(fn(n: Int, _: String) => n + 1).to_string())
+    print(apply(fn(_: Int, _: String) => 7).to_string())
+    print(apply(fn(_: Int, word: String):
+        return word.len()
+    ).to_string())

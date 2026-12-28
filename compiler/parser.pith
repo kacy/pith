@@ -1350,15 +1350,22 @@ fn parse_lambda_param() -> Int:
             modifiers = modifiers + " ref"
         else:
             modifiers = "ref"
-    name_tok := expect("identifier")
+    mut name := ""
+    if check("underscore"):
+        # a parameter that the body does not use. each gets a name that no source can
+        # spell twice, so `fn(_, _)` has two parameters.
+        advance_token()
+        name = "__unused_{tok_line(mark)}_{tok_col(mark)}"
+    else:
+        name = expect("identifier").value
 
     mut children: List[Int] := []
     if match_tok("colon"):
         children.push(parse_type_expr())
 
     if modifiers.len() > 0:
-        return add_node_from_mark("param", name_tok.value + " " + modifiers, children, mark)
-    return add_node_from_mark("param", name_tok.value, children, mark)
+        name = name + " " + modifiers
+    return add_node_from_mark("param", name, children, mark)
 
 fn parse_string_interpolation() -> Int:
     mark := current_token_position
@@ -1797,6 +1804,11 @@ fn skip_nested_block() -> Int:
     report_nesting_overflow("blocks nested too deep: more than {max_block_depth} levels")
     nesting_overflow = false
     skip_newlines()
+    skip_indented_block()
+    return add_leaf_with_position("error", "blocks nested too deep")
+
+# skip a block whole, from its indent through the dedent that closes it
+fn skip_indented_block():
     mut open := 0
     while not check("eof"):
         kind := _cur_tok_kind()
@@ -1807,7 +1819,6 @@ fn skip_nested_block() -> Int:
             open -= 1
             if open <= 0:
                 break
-    return add_leaf_with_position("error", "blocks nested too deep")
 
 fn parse_statement() -> Int:
     # token via _cur_tok_kind/_cur_tok_value
@@ -2437,6 +2448,20 @@ fn skip_to_line_end():
     while not check("newline") and not check("eof") and not check("dedent"):
         advance_token()
 
+# a line at the top level that starts no declaration: report it once and skip it,
+# with the block indented under it.
+fn skip_stray_declaration() -> Int:
+    # an err token was already reported by report_lexer_error_tokens
+    if not check("err"):
+        parser_report_error_at_next("E242", "expected declaration", "")
+    if not check("indent"):
+        advance_token()
+        skip_to_line_end()
+        match_tok("newline")
+    if check("indent"):
+        skip_indented_block()
+    return add_leaf_with_position("error", "expected declaration")
+
 fn parse_top_level_decl() -> Int:
     is_pub := match_tok("kw_pub")
 
@@ -2470,15 +2495,9 @@ fn parse_top_level_decl() -> Int:
         elif _peek_ahead_kind(1) == "colon" and looks_like_binding():
             decl = parse_binding()
         else:
-            parser_report_error_here("E242", "expected declaration", "")
-            advance_token()
-            decl = add_leaf_with_position("error", "expected declaration")
+            decl = skip_stray_declaration()
     else:
-        # an err token was already reported by report_lexer_error_tokens
-        if cur_kind != "err":
-            parser_report_error_here("E242", "expected declaration", "")
-        advance_token()
-        decl = add_leaf_with_position("error", "expected declaration")
+        decl = skip_stray_declaration()
 
     if is_threadlocal:
         mut tl_children: List[Int] := [decl]

@@ -196,23 +196,25 @@ impl Writes:
                     functions[result] = name
                 Instruction.CallFunction(call) if call.callee == "pith_struct_set_dtor" and call.arguments.len() > 1 =>
                     if let destructor = functions.get(call.arguments[1]):
-                        self.destructors.add(destructor)
-                        self.name_struct(destructor)
+                        self.add_destructor(destructor)
+                # the call can't be read, but it has the register of one somewhere
+                Instruction.Unknown(words) if words.contains("pith_struct_set_dtor") =>
+                    for word in words:
+                        if let destructor = functions.get(word):
+                            self.add_destructor(destructor)
                 _ => continue
 
     ## `module___dtor_Type` and `__dtor_Type` are destructors of `Type`. the type of
     ## an instance goes on after two more underscores.
-    fn name_struct(destructor: String):
+    fn add_destructor(destructor: String):
+        self.destructors.add(destructor)
         at := destructor.last_index_of("___dtor_")
         name := if at >= 0: destructor.substring(at + 8, destructor.len()) else: destructor.strip_prefix("__dtor_").unwrap_or("")
         if name != "":
-            self.add_destructor(name, destructor)
-            self.add_destructor(until(name, "__"), destructor)
-
-    fn add_destructor(name: String, destructor: String):
-        destructors := self.by_struct.get_or_insert(name, [])
-        if not destructors.contains(destructor):
-            destructors.push(destructor)
+            for struct_name in [name, until(name, "__")]:
+                known := self.by_struct.get_or_insert(struct_name, [])
+                if not known.contains(destructor):
+                    known.push(destructor)
 
     ## whether the module has a function of this name.
     pub fn is_defined(name: String) -> Bool:

@@ -407,6 +407,12 @@ test "a line that is not a whole instruction is never passed over":
     assert_eq(report.without_marks, 0)
     assert_eq(report.undecided_functions.join("\n"), "bare: instruction call, at `call 1 pith_print_cstr void 2 3`\nopen: instruction callc, at `callc 2 1`")
 
+test "a function with a line that can't be read may return a counted value":
+    # `next` has no kind for its result, so a caller has to know that it returns a number
+    ir := "func next 0 unknown; iconst 1 0; LINE; ret 1; endfunc; func f 1 struct:T; param c; call 1 next unknown 0; salloc 2 T 1 1; ret 2; mark kind c int; endfunc"
+    assert_eq(report_on(with_change(ir, "LINE; ", ""))!.undecided, 0)
+    assert_eq(report_on(with_change(ir, "LINE", "ret2 1"))!.undecided, 2)
+
 # a program's own `second` comes before the runtime's, which borrows its result
 USER_SHADOWS_RUNTIME := text_of([
     "func second 1 struct:Node; param a; load 1 a; call 2 pith_struct_retain void 1 1; ret 1; mark kind a Node",

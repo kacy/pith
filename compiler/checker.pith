@@ -5052,7 +5052,7 @@ fn check_identifier(node_idx: Int, name: String, scope_id: Int) -> Int:
         if owned_idx >= 0:
             decl_idx := binding_decl_node_at(owned_idx)
             note_definition(node_idx, decl_idx)
-            if refuse_type_as_value(node_idx, name, decl_idx):
+            if refuse_as_value(node_idx, name, decl_idx):
                 return TID_ERR
             if decl_idx >= 0:
                 check_module_binding_access(node_idx, name, decl_idx, scope_id)
@@ -5079,12 +5079,12 @@ fn check_identifier(node_idx: Int, name: String, scope_id: Int) -> Int:
             return TID_ERR
         decl_idx := lookup_binding_decl_node(scope_id, name)
         note_definition(node_idx, decl_idx)
-        return if refuse_type_as_value(node_idx, name, decl_idx): TID_ERR else: tid
+        return if refuse_as_value(node_idx, name, decl_idx): TID_ERR else: tid
     # a generic declaration has no type until it is used, so its name is not undefined
     if has_generic_declaration(name):
         decl_idx := get_generic_declaration_index(name)
         record_definition(node_idx, decl_idx)
-        refuse_type_as_value(node_idx, name, decl_idx)
+        refuse_as_value(node_idx, name, decl_idx)
         return TID_ERR
     report_error_at(node_idx, "E201", "undefined variable: " + name)
     return TID_ERR
@@ -5095,10 +5095,16 @@ fn declares_type(decl_idx: Int) -> Bool:
     kind := node_kind(decl_idx)
     return kind == "struct_decl" or kind == "enum_decl" or kind == "type_alias"
 
-# report the name of a struct or an enum that is written where a value belongs.
-# there is nothing to read behind it.
-fn refuse_type_as_value(node_idx: Int, name: String, decl_idx: Int) -> Bool:
-    if node_idx == checking_direct_callee_idx or node_idx == checking_receiver_idx or not declares_type(decl_idx):
+# report the name of a struct, an enum or a generic function that is written where a value
+# belongs. there is nothing to read behind it, and a call of the function is what gives it
+# its types.
+fn refuse_as_value(node_idx: Int, name: String, decl_idx: Int) -> Bool:
+    if node_idx == checking_direct_callee_idx or node_idx == checking_receiver_idx or decl_idx < 0:
+        return false
+    if node_kind(decl_idx) == "fn_decl" and declaration_has_generic_params(get_node(decl_idx)):
+        report_error_with_fix_at(node_idx, "E323", "'{name}' has type parameters, and only a call can name it", "wrap it in a closure that calls '{name}'")
+        return true
+    if not declares_type(decl_idx):
         return false
     fix := if node_kind(decl_idx) == "struct_decl": "make a value first, as in {name}(...)" else: "name a variant, as in {name}.Variant"
     report_error_with_fix_at(node_idx, "E201", "'{name}' is a type, not a value", fix)
@@ -8981,7 +8987,7 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
                 mod_decl := binding_decl_node_at(mod_bind_idx)
                 if mod_decl >= 0:
                     note_definition(node_idx, mod_decl)
-                    if refuse_type_as_value(node_idx, obj_name + "." + field_name, mod_decl):
+                    if refuse_as_value(node_idx, obj_name + "." + field_name, mod_decl):
                         return TID_ERR
                     check_module_binding_access(node_idx, field_name, mod_decl, scope_id)
                 return binding_type_at(mod_bind_idx)
@@ -8993,7 +8999,7 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
                     q_decl := binding_decl_node_at(q_idx)
                     if q_decl >= 0:
                         note_definition(node_idx, q_decl)
-                        if refuse_type_as_value(node_idx, obj_name + "." + field_name, q_decl):
+                        if refuse_as_value(node_idx, obj_name + "." + field_name, q_decl):
                             return TID_ERR
                         check_module_binding_access(node_idx, field_name, q_decl, scope_id)
                     return binding_type_at(q_idx)
@@ -9001,7 +9007,7 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
             if f_idx >= 0 and binding_decl_node_at(f_idx) >= 0:
                 f_decl := binding_decl_node_at(f_idx)
                 note_definition(node_idx, f_decl)
-                if refuse_type_as_value(node_idx, obj_name + "." + field_name, f_decl):
+                if refuse_as_value(node_idx, obj_name + "." + field_name, f_decl):
                     return TID_ERR
                 check_module_binding_access(node_idx, field_name, f_decl, scope_id)
                 return binding_type_at(f_idx)
@@ -9033,6 +9039,8 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
             report_error_at_name(node_idx, "E212", obj_node.value + " has no variant '" + field_name + "'")
             return TID_ERR
         target := generic_enum_target(node_idx, qualified_enum_idx)
+            if has_generic_declaration(module_name) and refuse_as_value(node_idx, "{obj_name}.{field_name}", get_generic_declaration_index(module_name)):
+                return TID_ERR
         if target >= 0:
             target_info := get_type_info(target)
             for vi in 0..target_info.variants.len():

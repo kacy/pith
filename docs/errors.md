@@ -1859,11 +1859,13 @@ error[E322]: sort returns a sorted copy, and nothing uses it here
   fix: assign it, as in `xs = xs.sort()`
 ```
 
-### E323: a builtin used as a value
+### E323: a function that only a call can name
 
 A builtin such as `read_file` or `print` can be called, but it is not a function
 value: it can't be bound to a name, stored or passed. Use a closure that calls
 it. Functions from the standard library's modules don't have this limit.
+
+A function with type parameters has it too, because a call is what gives it its types.
 
 ```
 error[E323]: 'read_file' is a builtin, and only a call can name it

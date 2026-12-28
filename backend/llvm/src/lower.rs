@@ -9,12 +9,13 @@ use crate::forks::{forks, Fork, Way};
 use crate::loops::{calls_out, counted_loops, definitions, Bound, Counted, Jumps};
 use crate::program::{locals, Forward, Program};
 use crate::runtime_info::{
-    element_call, llvm_type, read_kind, runtime_call, runtime_ret, Kind, KEEPS_HEADERS, KEEPS_LISTS, LIST_STORES, TRAP,
+    element_call, llvm_type, machine_type, read_kind, runtime_call, runtime_ret, Kind, KEEPS_HEADERS, KEEPS_LISTS, LIST_STORES, TRAP,
 };
 use crate::sizes::{Access, Copied, Size, Sizes, BATCH};
 use crate::{err, traces};
 use pith_backend_shared::closure_opt::{build_closure_opt_ctx, optimize_closures};
 use pith_backend_shared::dce::filter_tracer_reg_body;
+use pith_backend_shared::externs::{ExternFunction, MachineType};
 use pith_backend_shared::ir::{parse_i64_operand, IrFunction};
 use pith_backend_shared::ir_symbols::CC_REGISTER_TRACERS;
 use pith_backend_shared::runtime_table::{runtime_decl, RuntimeDecl};
@@ -1290,6 +1291,9 @@ impl<'a> Func<'a> {
             let v = self.ins(&format!("call i64 {}({}){keeps}", sym(name), words(&args)));
             return self.set(dst, v);
         }
+        if let Some(function) = self.program.externs.get(name) {
+            return self.call_extern(dst, function, &args);
+        }
         let Some(decl) = runtime_decl(name) else {
             return err(format!("call to unknown function {name} in {}", self.f.name));
         };
@@ -1309,6 +1313,42 @@ impl<'a> Func<'a> {
             _ => {
                 let v = self.ins(&text);
                 self.finish(dst, v, retkind)
+            }
+        }
+    }
+
+    /// Call a C function, whose arguments and result can be narrower than a word.
+    fn call_extern(&mut self, dst: &str, function: &ExternFunction, args: &[String]) -> Result<(), CompileError> {
+        if function.params.len() != args.len() {
+            return err(format!("{} takes {} arguments, not {}", function.name, function.params.len(), args.len()));
+        }
+        let mut list = Vec::new();
+        for (ty, arg) in function.params.iter().zip(args) {
+            let (name, attribute) = machine_type(*ty);
+            let value = match name {
+                "i64" => arg.clone(),
+                "double" => self.ins(&format!("bitcast i64 {arg} to double")),
+                _ => self.ins(&format!("trunc i64 {arg} to {name}")),
+            };
+            list.push(format!("{name}{attribute} {value}"));
+        }
+        let ret = machine_type(function.result).0;
+        let text = format!("call {ret} @{}({})", function.name, list.join(", "));
+        if ret == "void" {
+            self.stmt(&text);
+            return self.set(dst, "0".into());
+        }
+        let v = self.ins(&text);
+        match function.result {
+            MachineType::Float => self.set_double(dst, &v),
+            MachineType::Int { bits: 64, .. } => self.set(dst, v),
+            MachineType::Int { signed: true, .. } => {
+                let word = self.ins(&format!("sext {ret} {v} to i64"));
+                self.set(dst, word)
+            }
+            _ => {
+                let word = self.ins(&format!("zext {ret} {v} to i64"));
+                self.set(dst, word)
             }
         }
     }
@@ -1510,10 +1550,12 @@ impl<'a> Func<'a> {
                 let v = self.ins(&format!("load i{bits}, ptr {p}, align 1, !tbaa !2"));
                 Some(if bits == "64" { v } else { self.ins(&format!("zext i{bits} {v} to i64")) })
             }
-            ("pith_store_u64", 3) => {
+            ("pith_store_u8" | "pith_store_u16" | "pith_store_u32" | "pith_store_u64", 3) => {
+                let bits = &name["pith_store_u".len()..];
+                let v = if bits == "64" { args[2].clone() } else { self.ins(&format!("trunc i64 {} to i{bits}", args[2])) };
                 let at = self.ins(&format!("add i64 {}, {}", args[0], args[1]));
                 let p = self.ins(&format!("inttoptr i64 {at} to ptr"));
-                self.stmt(&format!("store i64 {}, ptr {p}, align 1, !tbaa !2", args[2]));
+                self.stmt(&format!("store i{bits} {v}, ptr {p}, align 1, !tbaa !2"));
                 Some("0".into())
             }
             (_, 3) if LIST_STORES.contains(&name) => Some(self.store_element(name, args)),

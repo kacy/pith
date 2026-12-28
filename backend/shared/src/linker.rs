@@ -119,10 +119,12 @@ fn safe_linker_path(path: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// Link object files with runtime to create executable
+/// Link object files with runtime to create executable. `libraries` are the
+/// C libraries that the program's own `extern` blocks name.
 pub fn link_executable(
     obj_file: &str,
     runtime_lib: &str,
+    libraries: &[String],
     output: &str,
 ) -> Result<(), CompileError> {
     // the system c compiler drives the link: $CC when set, otherwise `cc`,
@@ -149,6 +151,7 @@ pub fn link_executable(
         .arg(safe_output.as_ref())
         .arg(safe_obj.as_ref())
         .arg(safe_runtime.as_ref())
+        .args(libraries.iter().map(|name| format!("-l{name}")))
         .arg("-lpthread") // Required by our runtime
         .arg("-lm"); // Math library
 
@@ -333,7 +336,7 @@ fn has_rust_source_newer_than(dir: &std::path::Path, lib_time: std::time::System
 }
 
 /// Complete build: compile and link
-pub fn build_executable(obj_file: &str, output: &str) -> Result<(), CompileError> {
+pub fn build_executable(obj_file: &str, libraries: &[String], output: &str) -> Result<(), CompileError> {
     let runtime_lib = get_runtime_lib_path();
 
     // Rebuild runtime if stale
@@ -346,7 +349,7 @@ pub fn build_executable(obj_file: &str, output: &str) -> Result<(), CompileError
         )));
     }
 
-    link_executable(obj_file, &runtime_lib, output)?;
+    link_executable(obj_file, &runtime_lib, libraries, output)?;
 
     Ok(())
 }

@@ -4,6 +4,7 @@
 # `@pith.<name>`, which llvm inlines.
 
 import objects
+from externs import ExternFunction
 from inline_calls import InlineForm, conversion_limits, inline_form
 from ir import Call, Instruction
 from ir_text import IrFunction
@@ -38,6 +39,9 @@ impl Lowering:
             closure := self.instruction("load i64, ptr {self.address(name)}, align 8")
             self.call_closure(call.result, closure, values)
             return
+        if let function = self.program.externs.get(name):
+            self.call_extern(call.result, function, values)
+            return
         self.call_runtime(call, values)
 
     fn call_function(result: String, function: IrFunction, values: List[String]):
@@ -48,6 +52,27 @@ impl Lowering:
             self.fail_with("call to {name} in {self.function.name} must be an rcall: it returns a pair")
         else:
             self.set(result, self.instruction("call i64 {symbol_of(name)}({words_text(values)}){self.program.keeps(name)}"))
+
+    fn call_extern(result: String, function: ExternFunction, values: List[String]):
+        if function.params.len() != values.len():
+            self.fail_with("{function.name} takes {function.params.len()} arguments, not {values.len()}")
+            return
+        mut arguments: List[String] := []
+        for param, i in function.params:
+            value := match param.name:
+                "i64" => values[i]
+                "double" => self.as_double(values[i])
+                _ => self.instruction("trunc i64 {values[i]} to {param.name}")
+            arguments.push("{param.name}{param.attribute} {value}")
+        returns := function.result
+        text := "call {returns.name} @{function.name}({arguments.join(", ")})"
+        match returns.name:
+            "void" =>
+                self.statement(text)
+                self.set(result, "0")
+            "double" => self.set_double(result, self.instruction(text))
+            "i64" => self.set(result, self.instruction(text))
+            _ => self.set(result, self.instruction("{returns.widen} {returns.name} {self.instruction(text)} to i64"))
 
     ## a call of the function that a register points at.
     pub fn call_pointer(call: Call):
@@ -262,9 +287,11 @@ impl Lowering:
             at := self.raw_address(values)
             loaded := self.instruction("load i{bits}, ptr {at}, align 1, !tbaa !2")
             return if bits == "64": loaded else: self.instruction("zext i{bits} {loaded} to i64")
-        if values.len() == 3 and name == "pith_store_u64":
+        if values.len() == 3 and name.starts_with("pith_store_u"):
+            bits := name.substring(12, name.len())
+            value := if bits == "64": values[2] else: self.instruction("trunc i64 {values[2]} to i{bits}")
             at := self.raw_address(values)
-            self.statement("store i64 {values[2]}, ptr {at}, align 1, !tbaa !2")
+            self.statement("store i{bits} {value}, ptr {at}, align 1, !tbaa !2")
             return "0"
         return none
 

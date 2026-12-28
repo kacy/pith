@@ -18,6 +18,7 @@
 //!
 //! - `runtime_table`: generated from `runtime/abi/runtime_functions.txt` (sorted SSOT).
 //! - `runtime_ownership`: generated from `runtime/abi/runtime_ownership.txt`.
+//! - `externs`: the C functions a program calls and the libraries it links.
 //! - `loop_calls`: what the runtime calls a loop makes do to its handles.
 //! - `pith_runtime::abi`: shared heap object offsets, magic words, trap codes, and `child_kind` tags.
 //! - `ir_symbols`: emitter-mangled internal symbol names and prefixes (`__g_`, `__init_globals`, ...).
@@ -25,6 +26,7 @@
 pub mod closure_opt;
 pub mod count_check;
 pub mod dce;
+pub mod externs;
 pub mod ir;
 pub mod ir_symbols;
 pub mod linker;

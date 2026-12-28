@@ -1,0 +1,56 @@
+# externs.pith - functions of C libraries, and the machine types they take
+#
+# an `extern` line gives a function's machine types. a word is cut to a narrower
+# type on the way in, and a narrower result is widened to a word.
+
+## a machine type of the ir, as llvm spells it.
+pub struct MachineType:
+    pub name: String
+    ## what the callee may expect of the bits above a narrow argument
+    pub attribute: String = ""
+    ## the instruction that widens a result to a word, or "" for one that is a word
+    pub widen: String = ""
+
+MACHINE_TYPES := {
+    "i64": MachineType("i64"),
+    "f64": MachineType("double"),
+    "void": MachineType("void"),
+    "bool": MachineType(name: "i1", attribute: " zeroext", widen: "zext"),
+    "i8": MachineType(name: "i8", attribute: " signext", widen: "sext"),
+    "u8": MachineType(name: "i8", attribute: " zeroext", widen: "zext"),
+    "i16": MachineType(name: "i16", attribute: " signext", widen: "sext"),
+    "u16": MachineType(name: "i16", attribute: " zeroext", widen: "zext"),
+    "i32": MachineType(name: "i32", widen: "sext"),
+    "u32": MachineType(name: "i32", widen: "zext")
+}
+
+pub struct ExternFunction:
+    pub name: String
+    pub result: MachineType
+    pub params: List[MachineType]
+
+## read the words of an `extern` line.
+pub fn read_extern(words: List[String]) -> ExternFunction!:
+    mut types: List[MachineType] := []
+    for word in words.slice(2, words.len()):
+        if let known = MACHINE_TYPES.get(word):
+            types.push(known)
+        else:
+            fail "the C function {words[1]} has the unknown type {word}"
+    if types.is_empty():
+        fail "the C function {words[1]} has no types"
+    return ExternFunction(name: words[1], result: types[0], params: types.slice(1, types.len()))
+
+impl ExternFunction:
+    pub fn declaration() -> String:
+        params := self.params.map(fn(param: MachineType) => param.name + param.attribute)
+        return "declare {self.result.name} @{self.name}({params.join(", ")}) nounwind nomerge\n"
+
+test "a C function is declared with its machine types":
+    line := "extern f i32 i8 u16 f64 bool i64"
+    assert_eq(read_extern(line.split(" "))!.declaration(), "declare i32 @f(i8 signext, i16 zeroext, double, i1 zeroext, i64) nounwind nomerge\n")
+    assert_eq(read_extern(["extern", "g", "void"])!.declaration(), "declare void @g() nounwind nomerge\n")
+
+test "an extern line needs known types":
+    assert(read_extern(["extern", "f", "i128"]).is_err)
+    assert(read_extern(["extern", "f"]).is_err)

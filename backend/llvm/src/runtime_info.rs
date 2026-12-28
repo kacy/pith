@@ -1,6 +1,7 @@
 //! What the lowering has to know about the runtime.
 
 use pith_backend_shared::options::TargetCpu;
+use pith_backend_shared::externs::{ExternFunction, MachineType};
 use pith_backend_shared::runtime_table::{runtime_decl, runtime_function_keys, AbiType, RuntimeDecl};
 use pith_runtime::abi::*;
 use std::collections::HashSet;
@@ -197,10 +198,31 @@ pub(crate) fn is_inline_call(name: &str) -> bool {
             | "pith_cstring_byte_at_strict" | "min" | "max" | "pith_min" | "pith_max" | "abs" | "pith_abs" | "clamp" | "pith_clamp"
             | "pith_cstring_len" | "pith_byte_buffer_len" | "pith_closure_get_env" | "pith_int_trailing_zeros" | "pith_int_leading_zeros"
             | "pith_load_u8" | "pith_load_u16" | "pith_load_u32" | "pith_load_u64" | "pith_store_u64"
+            | "pith_store_u8" | "pith_store_u16" | "pith_store_u32"
             | "pith_int_to_float" | "to_float" | "pith_float_to_int" | "to_int" | "pith_sqrt" | "sqrt" | "Int64")
         || name.starts_with("pith_wrapping_")
         || name.starts_with("Int") && name.len() < 6
         || name.starts_with("UInt") && name.len() < 7
+}
+
+/// A machine type of a C function, as llvm spells it, and what the callee may
+/// expect of the bits above a narrow argument.
+pub(crate) fn machine_type(ty: MachineType) -> (&'static str, &'static str) {
+    match ty {
+        MachineType::Void => ("void", ""),
+        MachineType::Float => ("double", ""),
+        MachineType::Bool => ("i1", " zeroext"),
+        MachineType::Int { bits: 8, signed } => ("i8", if signed { " signext" } else { " zeroext" }),
+        MachineType::Int { bits: 16, signed } => ("i16", if signed { " signext" } else { " zeroext" }),
+        MachineType::Int { bits: 32, .. } => ("i32", ""),
+        MachineType::Int { .. } => ("i64", ""),
+    }
+}
+
+/// The declaration of a C function.
+pub(crate) fn extern_declaration(function: &ExternFunction) -> String {
+    let params: Vec<String> = function.params.iter().map(|ty| machine_type(*ty)).map(|(name, attribute)| format!("{name}{attribute}")).collect();
+    format!("declare {} @{}({}) nounwind nomerge\n", machine_type(function.result).0, function.name, params.join(", "))
 }
 
 /// The declarations of the runtime's functions.

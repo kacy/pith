@@ -4,6 +4,7 @@ use crate::modules::COPIED_LINES;
 use crate::runtime_info::{is_inline_call, wide_vectors, KEEPS_HEADERS, KEEPS_LISTS, LIST_STORES};
 use crate::traces::{self, Sources};
 use pith_backend_shared::dce::{collect_live_globals_and_strings, live_functions};
+use pith_backend_shared::externs::{extern_functions, ExternFunction};
 use pith_backend_shared::ir::{decode_string_literal, parse_i64_operand, IrFunction};
 use pith_backend_shared::ir_symbols::{is_thunk, CC_REGISTER_TRACERS, INIT_GLOBALS, INIT_GLOBALS_PREFIX};
 use pith_backend_shared::loop_calls::KEEPING_CALLS;
@@ -30,6 +31,8 @@ pub(crate) struct Program<'a> {
     pub(crate) literals: Vec<Literal>,
     pub(crate) funcs: BTreeMap<&'a str, (usize, &'a str)>,
     pub(crate) globals: BTreeMap<String, i64>,
+    /// C functions, by what the IR calls them
+    pub(crate) externs: BTreeMap<String, ExternFunction<'a>>,
     pub(crate) structs: HashSet<String>,
     /// literal id -> (symbol, first two bytes)
     pub(crate) strings: HashMap<String, (String, [u8; 2])>,
@@ -249,6 +252,7 @@ impl<'a> Program<'a> {
             }
         }
         let declared = declarations(lines, live_globals.as_ref())?;
+        let externs = extern_functions(lines.iter().copied()).map_err(CompileError::ModuleError)?;
         let mut program = Program {
             functions,
             live,
@@ -256,6 +260,7 @@ impl<'a> Program<'a> {
             entry_inits: startup_functions(&funcs),
             funcs,
             globals: declared.globals,
+            externs: externs.into_iter().map(|function| (function.callee(), function)).collect(),
             structs: declared.structs,
             strings: HashMap::new(),
             str_globals: declared.str_globals,

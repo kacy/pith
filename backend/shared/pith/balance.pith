@@ -10,46 +10,62 @@
 # each block runs on the state of the paths into it, until no path brings anything
 # new.
 
-from blocks import Block, blocks_that_run, live_after
+import std.collections as collections
+from blocks import Block, blocks_of, live_after
 from boundaries import boundary_of, join_at, state_of
 from domain import BORROWED, Boundary, MAYBE_NULL, NULL, OWNED, PLAIN, SHARED_SHELL, State, Tag, UNKNOWN, Undecided, is_object, is_same, new_state
 from facts import Facts
 from function_check import FunctionCheck, SlotClass, new_function_check
+from ir import Call, Instruction
 from marked_ir import Function, MarkedIr
-from transfer import NOT_DEFINED, Transfer, new_transfer
+from transfer import NOT_DEFINED, new_transfer, not_known
 
 ## a function that takes more steps than this has no end in sight.
 MOST_STEPS := 200000
 
 pub struct CountReport:
-    pub balanced: Int
-    pub unbalanced: Int
-    pub undecided: Int
-    pub without_marks: Int
+    pub balanced: Int = 0
+    pub unbalanced: Int = 0
+    pub undecided: Int = 0
+    pub without_marks: Int = 0
     ## "function: problem" for each problem of an unbalanced function
-    pub problems: List[String]
+    pub problems: List[String] = []
     ## how many functions each reason left undecided
-    pub reasons: Map[String, Int]
+    pub reasons: Map[String, Int] = {}
     ## for a function undecided where paths join, what they do not agree on there
-    pub join_details: List[String]
+    pub join_details: List[String] = []
     ## "function: reason, at `instruction`"
-    pub undecided_functions: List[String]
+    pub undecided_functions: List[String] = []
+
+impl CountReport:
+    fn add_undecided(name: String, reason: String, at: Instruction):
+        self.undecided += 1
+        self.reasons[reason] = self.reasons.get(reason).unwrap_or(0) + 1
+        self.undecided_functions.push("{name}: {reason}, at `{at.text()}`")
+
+    ## add a function with a line that can't be read, and say whether it has one.
+    fn add_unread(function: Function) -> Bool:
+        if let line = function.unread():
+            self.add_undecided(function.name, not_known(line), line)
+            return true
+        return false
 
 fn sorted_once(problems: List[String]) -> List[String]:
     mut once: List[String] := []
     for problem in problems.sort():
-        if once.is_empty() or once[once.len() - 1] != problem:
+        if once.last() != problem:
             once.push(problem)
     return once
 
-## check every function with marks.
+## check every function with marks. one with a line that can't be read is undecided with
+## or without them.
 pub fn check_counts(facts: Facts, ir: MarkedIr) -> CountReport:
-    mut report := CountReport(balanced: 0, unbalanced: 0, undecided: 0, without_marks: 0, problems: [], reasons: {}, join_details: [], undecided_functions: [])
+    mut report := CountReport()
     for function in ir.functions:
         if function.is_marked:
             check_function(report, new_function_check(facts, ir, function))
-        else:
-            report.without_marks = report.without_marks + 1
+        elif not report.add_unread(function):
+            report.without_marks += 1
     return report
 
 fn check_function(report: CountReport, check: FunctionCheck):
@@ -58,31 +74,30 @@ fn check_function(report: CountReport, check: FunctionCheck):
     # it can't be linked, so nothing in the program calls it. the version of a generic
     # method that no type was put into is like this.
     if reason == NOT_DEFINED:
+        report.add_unread(check.function)
         return
     mut problems := check.over_releases
-    if reason == "":
+    if reason == none:
         problems = sorted_once(check.over_releases)
         problems.extend(sorted_once(check.problems))
     # a count given up that the path never held is a problem even when the paths
     # then disagree: a release too many is what makes them disagree
     if not problems.is_empty():
-        report.unbalanced = report.unbalanced + 1
-        for problem in problems:
-            report.problems.push("{name}: {problem}")
-    elif reason == "":
-        report.balanced = report.balanced + 1
+        report.unbalanced += 1
+        report.problems.extend(problems.map(fn(problem: String) => "{name}: {problem}"))
+        return
+    if let why = reason:
+        report.add_undecided(name, why, check.current)
+        if let detail = check.join_detail:
+            report.join_details.push("{name}: {detail}")
     else:
-        report.undecided = report.undecided + 1
-        report.reasons[reason] = report.reasons.get(reason).unwrap_or(0) + 1
-        report.undecided_functions.push("{name}: {reason}, at `{check.current.join(" ")}`")
-        if check.join_detail != "":
-            report.join_details.push("{name}: {check.join_detail}")
+        report.balanced += 1
 
 ## run the function, and say why it can't be checked, or nothing.
-fn reason_not_checked(check: FunctionCheck) -> String:
+fn reason_not_checked(check: FunctionCheck) -> String?:
     run(check) catch err:
         return reason_of(err)
-    return ""
+    return none
 
 fn reason_of(undecided: Undecided) -> String:
     return match undecided:
@@ -91,9 +106,9 @@ fn reason_of(undecided: Undecided) -> String:
 fn run(check: FunctionCheck) -> Int!Undecided:
     if not check.function.mixed.is_empty():
         fail Undecided.Because("a local whose kind changes by path")
-    blocks := blocks_that_run(check.function.body)
+    blocks := blocks_of(check.function.body)
     temps := check.temps()
-    live := live_after(check.function.body, blocks, temps)
+    live := live_after(blocks, temps)
     mut seen: Map[Int, Boundary] := {}
     mut waiting: Map[Int, List[Boundary]] := {0: [boundary_of(check, first_state(check), "entry")]}
     mut steps := 0
@@ -102,9 +117,9 @@ fn run(check: FunctionCheck) -> Int!Undecided:
     # what all the paths to them say before they run
     while not waiting.is_empty():
         if not waiting.contains_key(at):
-            at = at + 1
+            at += 1
             continue
-        steps = steps + 1
+        steps += 1
         if steps > MOST_STEPS:
             fail Undecided.Because("no fixed point")
         block := blocks[at]
@@ -145,14 +160,14 @@ fn first_state(check: FunctionCheck) -> State:
                     hold(state, name, "param:{name}", 0)
             _ => hold(state, name, "param:{name}", 0)
     mut named: Set[String] := {}
-    for words in check.function.body:
-        if let slot = counted_thread_slot(check, words):
-            if not state.slots.contains_key(slot):
-                hold(state, slot, slot, 1)
-        if words.len() > 2 and words[0] == "load":
-            named.add(words[2])
-        if words.len() > 2 and words[0] == "store":
-            named.add(words[1])
+    for instruction in check.function.body:
+        match instruction:
+            Instruction.Load(_, name) | Instruction.Store(name, _) => named.add(name)
+            Instruction.CallFunction(call) =>
+                if let slot = counted_thread_slot(check, call):
+                    if not state.slots.contains_key(slot):
+                        hold(state, slot, slot, 1)
+            _ => continue
     for name in named:
         if let kind = check.ir.globals.get(name):
             if check.facts.is_counted(kind):
@@ -166,25 +181,21 @@ fn hold(state: State, slot: String, object: String, count: Int):
         state.note(object, MAYBE_NULL)
 
 fn is_loaded_and_counted(check: FunctionCheck, slot: String) -> Bool:
-    for words in check.function.body:
-        if words[0] == "load" and words.len() > 2 and words[2] == slot and check.counted_registers.contains(words[1]):
-            return true
-    return false
+    return collections.any(check.function.body, fn(instruction: Instruction) -> Bool:
+        return match instruction:
+            Instruction.Load(register, name) => name == slot and check.counted_registers.contains(register)
+            _ => false
+    )
 
 ## the thread-local that a call names, when it holds a counted value.
-fn counted_thread_slot(check: FunctionCheck, words: List[String]) -> String?:
-    if words[0] != "call" or words.len() < 6 or not words[2].starts_with("pith_tls_"):
+fn counted_thread_slot(check: FunctionCheck, call: Call) -> String?:
+    if not call.callee.starts_with("pith_tls_"):
         return none
-    mut is_counted := false
-    if words[2].ends_with("_tagged"):
-        tag := check.constants.get(words[words.len() - 1]).unwrap_or("0")
-        is_counted = tag != "0"
-    elif words[2].starts_with("pith_tls_get_or_init"):
-        is_counted = check.facts.is_counted(words[3])
-    if is_counted:
-        if let number = check.constants.get(words[5]):
-            return "tls:{number}"
-    return none
+    mut is_counted := call.callee.starts_with("pith_tls_get_or_init") and check.facts.is_counted(call.kind)
+    if call.callee.ends_with("_tagged"):
+        tag := check.function.constants.get(call.arguments.last().unwrap_or(""))
+        is_counted = tag.unwrap_or("0") != "0"
+    return if is_counted: check.thread_slot(call) else: none
 
 ## forget the temps that nothing reads again, so that a join doesn't take one for the
 ## owner of a count. a temp that is the only slot with an object stays, because the
@@ -204,20 +215,19 @@ fn forget_dead(state: State, temps: Set[String], live: Set[String]):
 ## run the lines of a block, and say whether the function returned there.
 fn run_lines(check: FunctionCheck, block: Block, state: State) -> Bool!Undecided:
     transfer := new_transfer(check, state)
-    for at in block.start..block.end:
-        if transfer.run(check.function.body[at])!:
+    for instruction in block.body:
+        if transfer.run(instruction)!:
             return true
     return false
 
 ## add the blocks that can run after this one to the work.
 fn go_on(check: FunctionCheck, block: Block, state: State, waiting: Map[Int, List[Boundary]]):
     place := "the end of {block.label}"
-    if block.next.len() == 2:
-        test_register := check.function.body[block.end - 1][1]
-        if says_something(state, test_register):
+    if let Instruction.Branch(register, _, _) = block.body.last():
+        if block.next.len() == 2 and says_something(state, register):
             for next, side in block.next:
                 branch := if side == 0: state.copy() else: state
-                settle_branch(branch, test_register, side == 0)
+                settle_branch(branch, register, side == 0)
                 waiting.get_or_insert(next, []).push(boundary_of(check, branch, place))
             return
     boundary := boundary_of(check, state, place)

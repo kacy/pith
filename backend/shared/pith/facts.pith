@@ -4,10 +4,8 @@
 # names the emitter gives its helpers, and the lists of kinds, instructions and
 # calls. they come from `facts.txt`, which `count_check/handoff.rs` writes.
 
+import std.collections as collections
 import std.fs as fs
-
-## what stands for the callee of a call through a register.
-pub CALLI_CALLEE := "<calli>"
 
 ## what a runtime function's result is.
 pub enum ResultValue:
@@ -15,16 +13,21 @@ pub enum ResultValue:
     Plain
     ## the caller gets a count it must give up
     Owned
-    ## valid only while an argument lives and is unchanged
-    Borrowed
+    ## valid only while the argument with this index lives and is unchanged
+    Borrowed(Int)
 
 ## what a runtime function does with counts.
 pub struct Ownership:
     ## the arguments whose count it takes over
     pub consumed: List[Int]
     pub result: ResultValue
-    ## the argument that a borrowed result comes from, or -1
-    pub borrowed_from: Int
+
+impl Ownership:
+    ## whether the result is a part of an argument.
+    pub fn is_borrowed() -> Bool:
+        return match self.result:
+            ResultValue.Borrowed(_) => true
+            _ => false
 
 ## which arguments of a plain store are the container and the value.
 pub struct StoreArguments:
@@ -42,8 +45,6 @@ pub struct Facts:
     pub untagged_constructors: Set[String]
     ## calls that end the process
     pub never_return: Set[String]
-    ## instructions whose result is never counted
-    pub plain_ops: Set[String]
     scalar_kinds: Set[String]
     ## parts of the names of the runtime calls that can drop a stored value
     evicting: List[String]
@@ -93,32 +94,26 @@ impl Facts:
 
     ## whether a runtime call's name says that it can drop a stored value.
     pub fn is_evicting(callee: String) -> Bool:
-        return has_part(callee, self.evicting)
+        return collections.any(self.evicting, fn(part: String) => callee.contains(part))
 
     ## whether it says that the call copies a container for a loop.
     pub fn is_copying(callee: String) -> Bool:
-        return has_part(callee, self.copying)
-
-fn has_part(name: String, parts: List[String]) -> Bool:
-    for part in parts:
-        if name.contains(part):
-            return true
-    return false
+        return collections.any(self.copying, fn(part: String) => callee.contains(part))
 
 fn ownership_of(words: List[String]) -> Ownership!:
     result := match words[2]:
         "-" => ResultValue.Plain
         "own" => ResultValue.Owned
-        _ if words[2].starts_with("borrow:") => ResultValue.Borrowed
-        _ => fail "facts.txt has a result this program does not know: {words[2]}"
+        text if text.starts_with("borrow:") => ResultValue.Borrowed(parse_int(text.substring(7, text.len()))!)
+        text => fail "facts.txt has a result this program does not know: {text}"
     mut consumed: List[Int] := []
-    for i in 3..words.len():
-        if words[i] == "c":
-            consumed.push(i - 3)
-    borrowed_from := parse_int(words[2].strip_prefix("borrow:").unwrap_or("-1"))!
-    return Ownership(consumed: consumed, result: result, borrowed_from: borrowed_from)
+    for word, at in words.slice(3, words.len()):
+        if word == "c":
+            consumed.push(at)
+    return Ownership(consumed: consumed, result: result)
 
-fn set_of(words: List[String]) -> Set[String]:
+## the names in a list, as a set.
+pub fn set_of(words: List[String]) -> Set[String]:
     mut set: Set[String] := {}
     for word in words:
         set.add(word)
@@ -153,7 +148,6 @@ pub fn parse_facts(text: String) -> Facts!:
         releases: set_of(lists["releases"]),
         untagged_constructors: set_of(lists["untagged_constructors"]),
         never_return: set_of(lists["never_return"]),
-        plain_ops: set_of(lists["plain_ops"]),
         scalar_kinds: set_of(lists["scalar_kinds"]),
         evicting: lists["evicting"],
         copying: lists["copying"],

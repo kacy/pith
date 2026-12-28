@@ -2415,8 +2415,15 @@ fn parse_extern_block(decls: List[Int]):
     while not check("dedent") and not check("eof"):
         at := current_token_position
         is_pub := match_tok("kw_pub")
+        # `blocking` is a word like any other outside these blocks
+        next_kind := _peek_ahead_kind(1)
+        is_blocking := _cur_tok_value() == "blocking" and (next_kind == "kw_fn" or next_kind == "kw_struct")
+        if is_blocking:
+            advance_token()
+            if next_kind == "kw_struct":
+                parser_report_error_at_next("E242", "only a function can be `blocking`", "")
         if check("kw_fn") or check("kw_struct"):
-            decl := if check("kw_fn"): parse_extern_fn(library) else: parse_extern_struct(library)
+            decl := if check("kw_fn"): parse_extern_fn(library, is_blocking) else: parse_extern_struct(library)
             decls.push(if is_pub: add_node_with_position("pub", "", [decl]) else: decl)
         else:
             parser_report_error_at_next("E242", "expected a function or a struct of the library", "write the signature of a function: `fn name(count: Int32) -> Int32`")
@@ -2436,13 +2443,15 @@ fn is_library_name(name: String) -> Bool:
             return false
     return true
 
-fn parse_extern_fn(library: String) -> Int:
+fn parse_extern_fn(library: String, is_blocking: Bool) -> Int:
     sig_idx := parse_fn_sig()
     sig := get_node(sig_idx)
     if sig.kind == "fn_decl":
         parser_report_error_at(sig.name_line, sig.name_col, "E325", "the C function '" + sig.value + "' can't have a body", "end its line after the signature")
         return sig_idx
     children := sig.children.copy()
+    if is_blocking:
+        children.push(add_leaf("blocking", "", sig.name_line, sig.name_col))
     children.push(add_leaf("extern", library, sig.name_line, sig.name_col))
     idx := add_node("fn_decl", sig.value, children, sig.line, sig.col)
     set_node_name_position(idx, sig.name_line, sig.name_col)

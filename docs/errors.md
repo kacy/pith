@@ -1900,8 +1900,8 @@ is unsafe:
 
 ### E325: a declaration that C can't have
 
-A function in an `extern` block takes and returns integers, `Float`, `Bool` and
-`Pointer`. It can also take a `String` or a `Bytes`, which C gets as a pointer. Any
+A function in an `extern` block takes and returns integers, `Float`, `Float32`, `Bool`
+and `Pointer`. It can also take a `String` or a `Bytes`, which C gets as a pointer. Any
 other type reports here, and so do:
 
 - a `String` or a `Bytes` result. Return a `Pointer`, and copy the data with `std.c`.
@@ -1909,6 +1909,10 @@ other type reports here, and so do:
 - a name that Pith's runtime uses: `main`, or one that starts with `pith_`
 - two declarations of one function with different types, in any two modules
 - a library name with characters that can't be in one
+- `Pointer(name)` of a function that C can't call: a closure, one with a parameter or a
+  result of any other type, one that takes `...`, or one with more than 6 integers and
+  pointers or 8 floats
+- `Float32` outside an `extern` block, `load` and `store`
 - `load` or `store` of a type that memory can't hold, such as `p.load[String]()`
 
 ```

@@ -71,6 +71,12 @@ extern NAME RESULT TYPE...   declares a C function that the program calls, with
                              give it: `...` stands ahead of those types, and
                              NAME goes on with them after a dot, as in
                              `extern printf.i32.f64 i32 i64 ... i32 f64`.
+callback NAME RESULT TYPE... declares a function of the program that C calls, with
+                             the machine types C sees. NAME takes and returns
+                             64-bit words like any other function, and the
+                             backend converts them at its entry and its `ret`.
+                             a `funcref` of NAME, or of a C function as `c.NAME`,
+                             is the address that C can call.
 link LIBRARY                 a library to link, as the linker's `-l` takes it.
 func_meta SYM FILE LINE "display"
                              attaches a 1-based file ID, definition line, and

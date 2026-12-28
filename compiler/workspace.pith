@@ -1,0 +1,94 @@
+# workspace.pith — the private directory of a build, and the programs that work in it
+#
+# a build has one directory for the files between its steps. it goes away however this
+# process ends: at the end of the build, when a step fails, or when a signal arrives.
+
+import std.c as c
+import std.fs as fs
+import std.os as os
+import std.os.process as process
+import std.signal as signals
+
+extern "c":
+    fn signal(number: Int32, action: Pointer) -> Pointer
+    fn strsignal(number: Int32) -> Pointer
+
+# the two actions for a signal that aren't a handler
+DEFAULT_ACTION := 0
+IGNORE_ACTION := 1
+
+mut workspace := ""
+mut keeps_workspace := false
+
+## make the directory of this process, and return its path.
+pub fn open_workspace() -> String!:
+    workspace = fs.make_temp_dir("pith_run_")!
+    if os.get_env("PITH_LLVM_KEEP") != none:
+        keeps_workspace = true
+        print_err("llvm: keeping {workspace}")
+    if os.get_env("PITH_KEEP_RUN_ARTIFACTS") != none:
+        keeps_workspace = true
+    if not keeps_workspace:
+        watch_signals()!
+    return workspace
+
+## remove the directory, unless a setting keeps it. false when that fails.
+pub fn close_workspace() -> Bool:
+    return keeps_workspace or fs.remove_tree(workspace)
+
+# catch the signals that end this process, and the one for the end of a child, so
+# that a single wait sees them all. a signal that was ignored, as under `nohup`,
+# stays ignored.
+fn watch_signals() -> Bool!:
+    mut watched := [signals.child_ended()]
+    for number in signals.shutdown_signals():
+        if unsafe signal(Int32(number), Pointer(IGNORE_ACTION)).address() != IGNORE_ACTION:
+            watched.push(number)
+    signals.notify(watched)!
+    return true
+
+## run a step of the build on this process's own streams. a step that fails has said
+## why, so it ends this process with the same status.
+pub fn run_step(command: process.Command, name: String) -> Bool!:
+    status := run_to_end(command, name, false)!
+    if status != 0:
+        close_workspace()
+        exit(status)
+    return true
+
+## run a command on this process's own streams, and return its status. a signal that
+## ends this process meanwhile removes the directory first. `takes_ctrl_c` leaves ctrl-c
+## to the command.
+pub fn run_to_end(command: process.Command, name: String, takes_ctrl_c: Bool) -> Int!:
+    child := command.start_attached()!
+    while child.try_wait() == none:
+        caught := signals.wait_forever()
+        if caught < 0:
+            # the signals aren't watched
+            child.wait()
+        elif signals.shutdown_signals().contains(caught) and not (takes_ctrl_c and caught == signals.SIGINT):
+            if not takes_ctrl_c:
+                child.kill()
+            end_with(caught)
+    # a child that a signal ended has no exit code of its own, so say what happened.
+    # the status is the one that a shell reports.
+    if let number = child.signal():
+        # a step that was told to stop has nothing to report
+        if takes_ctrl_c or not signals.shutdown_signals().contains(number):
+            print_err("pith: {name} {crash_text(number)}")
+    return child.wait()
+
+# end this process the way that a signal would have, so that a shell sees the same.
+fn end_with(number: Int):
+    # a linker that is still writing can make a removal fail
+    for _ in 0..20:
+        if close_workspace():
+            break
+        sleep(10)
+    unsafe signal(Int32(number), Pointer(DEFAULT_ACTION))
+    signals.raise_self(number)
+
+fn crash_text(number: Int) -> String:
+    # some systems end the description with the number again
+    description := unsafe c.text(strsignal(Int32(number))) catch "unknown"
+    return "crashed with signal {number} ({description.split(":")[0].to_lower()})"

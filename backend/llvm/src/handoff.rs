@@ -1,16 +1,15 @@
 //! What the Pith program works from besides the IR: the options, and what only the
 //! runtime crate knows.
 
-use crate::err;
-use crate::runtime_info::{llvm_type, prelude, runtime_ret, wide_vectors, LAYOUT, TRAP};
+use crate::runtime_info::{llvm_type, prelude, runtime_ret, LAYOUT, TRAP};
 use pith_backend_shared::loop_calls::KEEPING_CALLS;
-use pith_backend_shared::options::CompileOptions;
+use pith_backend_shared::options::{CompileOptions, TargetCpu};
 use pith_backend_shared::runtime_table::runtime_decls;
 use pith_backend_shared::CompileError;
 use std::fmt::Write;
 use std::path::Path;
 
-/// The files the Pith program reads beside `program.ir` and `tools.txt`.
+/// The files the Pith program reads beside `program.ir`.
 pub struct Handoff {
     /// options, layout numbers and runtime functions, a line each
     pub runtime: String,
@@ -25,29 +24,28 @@ impl Handoff {
     }
 }
 
-/// Whether the build wants the address sanitizer's checks. An error for a kind
-/// of build only the other backend can make.
-fn wants_address_checks(options: &CompileOptions) -> Result<bool, CompileError> {
-    let address = matches!(options.sanitize_hooks, Some((load, _)) if load.starts_with("__asan"));
-    if options.sanitize_hooks.is_some() && !address {
-        return err("PITH_SANITIZE=thread needs the cranelift backend".into());
-    }
-    Ok(address)
-}
-
-pub fn handoff(shards: usize) -> Result<Handoff, CompileError> {
-    handoff_for(shards, &CompileOptions::from_env()?)
-}
-
-fn handoff_for(shards: usize, options: &CompileOptions) -> Result<Handoff, CompileError> {
-    let address = wants_address_checks(options)?;
+pub fn handoff() -> Result<Handoff, CompileError> {
+    let options = CompileOptions::from_env()?;
+    let checks = |kind: &str| options.sanitize_hooks.is_some_and(|(load, _)| load.starts_with(kind));
+    let is_native = TargetCpu::from_env()? == TargetCpu::Native;
+    #[cfg(target_arch = "x86_64")]
+    let has_wide_vectors = std::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let has_wide_vectors = false;
     let mut runtime = String::new();
-    let flags = [("quarantine", options.quarantine), ("preempt", options.green_preempt), ("wide", wide_vectors()), ("address", address)];
-    for (name, on) in flags {
+    for (name, on) in [
+        ("quarantine", options.quarantine),
+        ("preempt", options.green_preempt),
+        ("wide", is_native && has_wide_vectors),
+        ("address", checks("__asan")),
+        ("thread", checks("__tsan")),
+        ("native", is_native),
+        ("x86_64", cfg!(target_arch = "x86_64")),
+    ] {
         let _ = writeln!(runtime, "option {name} {}", usize::from(on));
     }
-    let _ = writeln!(runtime, "option shards {shards}");
-    let _ = writeln!(runtime, "trap {TRAP}");
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let _ = writeln!(runtime, "option cores {cores}\ntrap {TRAP}");
     for (name, value) in LAYOUT {
         let _ = writeln!(runtime, "const {name} {value}");
     }
@@ -60,20 +58,4 @@ fn handoff_for(shards: usize, options: &CompileOptions) -> Result<Handoff, Compi
         let _ = writeln!(runtime, "runtime {} {} {ret} {}", decl.key, decl.symbol, params.join(" "));
     }
     Ok(Handoff { runtime, prelude: prelude() })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_the_address_sanitizer_is_handed_on() {
-        let with = |sanitize_hooks| {
-            let options = CompileOptions { green_preempt: true, quarantine: false, sanitize_hooks, inline_small_fns: true };
-            handoff_for(1, &options).map(|h| h.runtime.lines().find(|l| l.starts_with("option address")).unwrap().to_string())
-        };
-        assert_eq!(with(None).unwrap(), "option address 0");
-        assert_eq!(with(Some(("__asan_load8", "__asan_store8"))).unwrap(), "option address 1");
-        assert!(with(Some(("__tsan_read8", "__tsan_write8"))).is_err());
-    }
 }

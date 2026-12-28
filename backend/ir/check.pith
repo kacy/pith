@@ -1,0 +1,127 @@
+# check.pith - whether the text of a program has the form that its readers rely on
+
+from std.collections import all
+from ir import number
+
+## the types of a C function's result and parameters.
+MACHINE_TYPES := {"void", "bool", "f64", "i8", "u8", "i16", "u16", "i32", "u32", "i64"}
+
+## how many operands an instruction needs. none for a line that is not one of these.
+fn needed_operands(op: String) -> Int?:
+    return match op:
+        "ret" | "jmp" | "label" | "loc" | "struct" | "link" => 1
+        "iconst" | "fconst" | "strref" | "bnot" | "optflag" | "store" | "load" | "funcref" | "closure_ref" | "closure_stack" => 2
+        "tuple_stack" | "ret2" | "struct_alias" | "global" | "string" | "extern" => 2
+        "add" | "sub" | "mul" | "div" | "mod" | "udiv" | "urem" | "addnsw" | "addc" | "subc" | "mulc" | "uaddc" | "usubc" | "umulc" => 3
+        "band" | "bor" | "bxor" | "and" | "or" | "shl" | "shr" | "rotl32" | "rotr32" | "rotl64" | "rotr64" => 3
+        "eq" | "neq" | "lt" | "gt" | "lte" | "gte" | "ult" | "ugt" | "ulte" | "ugte" => 3
+        "fadd" | "fsub" | "fmul" | "fdiv" | "feq" | "fneq" | "flt" | "fgt" | "flte" | "fgte" => 3
+        "concat" | "sstore" | "brif" | "field" | "salloc" | "optval" | "func" => 3
+        "concatn" | "appendn" | "call" | "callc" | "calli" | "func_meta" => 4
+        "rcall" => 5
+        "param" => 1
+        _ => none
+
+## where an instruction has the count of its arguments, and where they start.
+fn arguments_at(op: String) -> (Int, Int)?:
+    return match op:
+        "call" | "callc" | "calli" => (4, 5)
+        "rcall" => (5, 6)
+        "salloc" => (3, 4)
+        "concatn" => (2, 3)
+        "appendn" => (2, 4)
+        _ => none
+
+## fail unless as many arguments follow as the line says.
+fn check_arguments(words: List[String], count_at: Int, first: Int) -> Bool!:
+    op := words[0]
+    if op != "concatn" and op != "appendn" and number(words[count_at - 1]) != none:
+        fail "{op} instructions must include an explicit type"
+    if let count = number(words[count_at]):
+        # the high byte of a join says which parts are integers
+        expected := if op == "concatn" or op == "appendn": count % 256 else: count
+        given := words.len() - first
+        if given != expected:
+            fail "{op} counts {expected} arguments and has {given}"
+        return true
+    fail "{op} has the argument count '{words[count_at]}'"
+
+## a library's name goes to the linker, so it is letters, digits and `_+-.` only.
+fn is_library_name(name: String) -> Bool:
+    return all(name.chars(), is_library_letter)
+
+fn is_library_letter(letter: String) -> Bool:
+    return match ord(letter):
+        43 | 45 | 46 | 48..=57 | 65..=90 | 95 | 97..=122 => true
+        _ => false
+
+fn check_line(line: String) -> Bool!:
+    words := line.split(" ")
+    if words.is_empty():
+        return true
+    op := words[0]
+    needed := needed_operands(op).unwrap_or(0)
+    if words.len() <= needed:
+        fail "{op} needs {needed} operands and has {words.len() - 1}"
+    if let places = arguments_at(op):
+        return check_arguments(words, places.0, places.1)!
+    match op:
+        "loc" if number(words[1]).unwrap_or(-1) < 0 => fail "loc has the line number '{words[1]}'"
+        "sstore" if number(words[2]).unwrap_or(-1) < 0 => fail "sstore has the field index '{words[2]}'"
+        "field" if number(words[3]) == none => fail "field instructions must include an explicit offset"
+        "link" if words.len() != 2 or not is_library_name(words[1]) => fail "link has the library name '{line.substring(5, line.len())}'"
+        "extern" =>
+            for word, at in words.slice(2, words.len()):
+                if not MACHINE_TYPES.contains(word) or word == "void" and at > 0:
+                    fail "extern {words[1]} has the type '{word}'"
+        _ => ()
+    return true
+
+## fail on the first line of a program's text without the operands that its form needs, and
+## on a function without its end (docs/ir-contract.md).
+pub fn check_text(lines: List[String]) -> Bool!:
+    mut open := ""
+    for line, at in lines:
+        check_line(line) catch problem:
+            fail "IR contract error on line {at + 1}: {problem}"
+        if line.starts_with("func "):
+            if open != "":
+                fail "IR contract error on line {at + 1}: no endfunc for '{open}'"
+            open = line
+        elif line == "endfunc":
+            open = ""
+    if open != "":
+        fail "IR contract error: no endfunc for '{open}'"
+    return true
+
+test "a line has the operands that its form needs":
+    for line in [
+        "load 1 x", "jmp L1", "label L1 cold", "field 1 2 8", "field 2 1 0 Point name", "call 1 f int 0", "call 1 greet string 1 0",
+        "rcall 1 2 f int 1 3", "salloc 1 Point 2 3 4", "concatn 9 258 3 4", "appendn 76 1 75 73", "tuple_stack 1 2",
+        "string 0 \"load\"", "loc 7", "", "link sqlite3", "link stdc++", "extern f i32 u8 f64", "extern g void", "mark own 3"
+    ]:
+        assert(check_text(["func main 0 int", line, "endfunc"])!)
+    for line, problem in {
+        "load": "load needs 2 operands and has 0",
+        "eq 3 1": "eq needs 3 operands and has 2",
+        "call 1 greet 1 0": "call instructions must include an explicit type",
+        "call 1 f int 2 3": "call counts 2 arguments and has 1",
+        "call 1 f int 1 3 4": "call counts 1 arguments and has 2",
+        "rcall 1 2 f int": "rcall needs 5 operands and has 4",
+        "calli 1 2 int x": "calli has the argument count 'x'",
+        "concatn 9 3 4 5": "concatn counts 3 arguments and has 2",
+        "field 2 1 Point name": "field instructions must include an explicit offset",
+        "sstore 1 x 2": "sstore has the field index 'x'",
+        "loc -1": "loc has the line number '-1'",
+        "salloc 1 2 3 4": "salloc instructions must include an explicit type",
+        "link a/b": "link has the library name 'a/b'",
+        "link m -Wl,x": "link has the library name 'm -Wl,x'",
+        "extern f i128": "extern f has the type 'i128'",
+        "extern f i32 void": "extern f has the type 'void'",
+        "extern f": "extern needs 2 operands and has 1"
+    }:
+        assert_eq(check_text(["func main 0 int", line, "endfunc"]).err, "IR contract error on line 2: {problem}")
+
+test "a function has its end":
+    assert(check_text(["func f 0 int", "ret 1"]).is_err)
+    assert(check_text(["func f 0 int", "ret 1", "func main 0 int", "ret 1", "endfunc"]).is_err)

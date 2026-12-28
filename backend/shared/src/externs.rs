@@ -1,5 +1,4 @@
-//! Functions of C libraries that a program calls: the IR's `extern` and
-//! `link` lines.
+//! Functions of C libraries that a program calls: the IR's `extern` lines.
 
 /// The machine type of a C function's parameter or result. The IR hands
 /// over every value as a word, so a backend cuts an argument to a narrower type and
@@ -67,19 +66,6 @@ pub fn extern_functions<'a>(lines: impl Iterator<Item = &'a str>) -> Result<Vec<
     lines.filter_map(ExternFunction::parse).collect()
 }
 
-/// The library that a `link` line names, as the linker's `-l` takes it.
-pub fn linked_library(line: &str) -> Option<Result<&str, String>> {
-    let name = line.strip_prefix("link ")?;
-    let is_plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-' | b'.');
-    let is_name = !name.is_empty() && name.bytes().all(is_plain);
-    Some(if is_name { Ok(name) } else { Err(format!("link has the library name '{name}'")) })
-}
-
-/// The libraries that a program links besides the ones the runtime needs.
-pub fn linked_libraries(ir_text: &str) -> Result<Vec<String>, String> {
-    ir_text.lines().filter_map(linked_library).map(|name| name.map(str::to_string)).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -95,12 +81,5 @@ mod tests {
         for bad in ["extern f", "extern f i128", "extern f i32 void"] {
             assert!(ExternFunction::parse(bad).unwrap().is_err(), "{bad}");
         }
-    }
-
-    #[test]
-    fn link_lines_take_plain_library_names() {
-        assert_eq!(linked_libraries("func f 0 int\nlink m\nlink sqlite3").unwrap(), ["m", "sqlite3"]);
-        assert!(linked_libraries("link a/b").is_err());
-        assert!(linked_libraries("link m -Wl,x").is_err());
     }
 }

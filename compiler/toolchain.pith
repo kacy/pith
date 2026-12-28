@@ -1,0 +1,210 @@
+# toolchain.pith — where the parts of a toolchain are, and which of them are out of date
+#
+# an install has them in `lib/`. a checkout has each beside its sources, and builds it
+# when it is needed.
+
+import std.fs as fs
+import std.os.path as paths
+import std.os.process as process
+
+# the ir of `ir_driver`, which every checkout has
+SEED := "compiler/bootstrap/ir_driver.ir"
+
+## the native program, and what it says about this build.
+pub struct Native:
+    pub path: String
+    ## its own directory
+    dir: String
+    ## the runtime's function table, by its hash
+    pub abi: String
+    ## the option that has `ir_driver` finish the ir
+    pub finish: String
+
+## ask the native program about itself. an unknown value of a setting is an error.
+pub fn read_native(path: String) -> Native!:
+    said := process.command(path).arg("build-info").output()!
+    if said.failed():
+        fail said.stderr_trimmed().strip_prefix("error: ").unwrap_or("{path} does not know `build-info`")
+    mut facts: Map[String, String] := {}
+    for line in said.stdout.split("\n"):
+        if let parts = line.split_once(" "):
+            facts[parts.0] = parts.1
+    return Native(path, paths.dir(fs.real_path(path)!), facts["abi"], facts["finish"])
+
+impl Native:
+    ## the checkout that it was built in, or none for an install. a directory named
+    ## `compiler` is not enough, since any project can have one.
+    pub fn checkout() -> String?:
+        mut dir := self.dir
+        for _ in 0..4:
+            if fs.is_file(paths.join(dir, SEED)):
+                return dir
+            dir = paths.dir(dir)
+        return none
+
+    ## the runtime library to link: what PITH_RUNTIME_LIB names, or else the one that was
+    ## built with this program. another one could be for other source code, and the link
+    ## would not notice.
+    pub fn runtime_library() -> String!:
+        named := env("PITH_RUNTIME_LIB")
+        beside := paths.join(self.dir, "libpith_runtime.a")
+        installed := paths.join(self.dir, "../lib/libpith_runtime.a")
+        if named == "":
+            self.rebuild_runtime(beside)!
+        library := if named != "": named elif fs.exists(beside) or not fs.exists(installed): beside else: installed
+        if not fs.exists(library):
+            fail "Runtime library not found at {library}"
+        return library
+
+    # in a checkout, build the runtime again when its sources are newer.
+    fn rebuild_runtime(library: String) -> Bool!:
+        root := self.checkout().unwrap_or("")
+        table := paths.join(root, "runtime/abi/runtime_functions.txt")
+        if root == "" or not fs.exists(table):
+            return false
+        mut sources := [table, paths.join(root, "runtime/build.rs"), paths.join(root, "runtime/Cargo.toml")]
+        sources.extend(files_in(paths.join(root, "runtime/src"), ".rs"))
+        if not is_older(library, sources):
+            return false
+        profile := if paths.base(self.dir) == "debug": [] else: ["--release"]
+        built := process.command("cargo").args(["build", "-p", "pith-runtime"]).args(profile).cwd(root).output()!
+        if built.failed():
+            fail "Failed to rebuild runtime library:\n{built.stderr_trimmed()}"
+        return true
+
+fn modified(path: String) -> Int:
+    return fs.modified_nanos(path) catch -1
+
+# every file under a directory with this ending.
+fn files_in(dir: String, ending: String) -> List[String]:
+    entries := fs.walk(dir) catch []
+    return entries.map(fn(entry: fs.Entry) => entry.path).filter(fn(path: String) => path.ends_with(ending))
+
+## whether a program is missing, or older than one of the files that made it.
+pub fn is_older(program: String, sources: List[String]) -> Bool:
+    built := modified(program)
+    for source in sources:
+        if modified(source) > built:
+            return true
+    return built < 0
+
+## the program that a setting names, or none when it is not set.
+pub fn program_from(setting: String) -> String?!:
+    path := env(setting)
+    if path == "":
+        return none
+    if not fs.exists(path):
+        fail "{setting} is set to {path}, which does not exist"
+    return path
+
+## a program of the install, if there is an install and it has one.
+pub fn installed(name: String) -> String?:
+    home := env("PITH_HOME")
+    path := paths.join(paths.join(home, "lib"), name)
+    return if home != "" and fs.exists(path): path else: none
+
+## the runtime abi that the ir in a file was made for, from its first line, or "" when it
+## does not say.
+pub fn abi_of(ir: String) -> String!:
+    first := fs.read(ir)!.split_once("\n").unwrap_or(("", "")).0
+    return first.strip_prefix("runtime_abi ").unwrap_or("").trim()
+
+## why a checkout can't use its `ir_driver` as it is, or "" when it can. one for another
+## function table can call the wrong function, and one from before the seed is from before
+## a change to what it does.
+fn driver_problem(root: String, abi: String) -> String:
+    driver := paths.join(root, "compiler/ir_driver")
+    if not fs.exists(driver):
+        return "{driver} does not exist"
+    recorded := (fs.read("{driver}.abi") catch "").trim()
+    if recorded == "":
+        return "{driver} has no runtime ABI record"
+    if recorded != abi:
+        return "{driver} was built against runtime ABI {recorded}, and this pith has {abi}"
+    if is_older(driver, [paths.join(root, SEED)]):
+        return "{driver} is older than {paths.join(root, SEED)}"
+    return ""
+
+## the `ir_driver` to compile a source with.
+pub fn find_ir_driver(native: Native, source: String) -> String!:
+    if let named = program_from("PITH_IR_DRIVER")!:
+        return named
+    if let path = installed("ir_driver"):
+        recorded := (fs.read("{path}.abi") catch native.abi).trim()
+        if recorded != native.abi:
+            fail "{path} was built against runtime ABI {recorded}, and this pith has {native.abi}"
+        return path
+    root := native.checkout().unwrap_or("")
+    if root == "":
+        fail "ir_driver is not in this install. Set PITH_IR_DRIVER to its path"
+    driver := paths.join(root, "compiler/ir_driver")
+    problem := driver_problem(root, native.abi)
+    if problem == "":
+        return driver
+    print_err(problem)
+    seed_abi := abi_of(paths.join(root, SEED))!
+    if seed_abi != native.abi:
+        # a change to the function table reaches the seed through a new driver, which only
+        # the old one can build
+        if paths.base(source) == "ir_driver.pith" and fs.exists(driver):
+            print_err("using it to build the new driver")
+            return driver
+        advice := "after a change to runtime/abi/runtime_functions.txt, run make refresh-bootstrap-seed. otherwise build pith from this checkout again (cargo build --release)"
+        fail "{paths.join(root, SEED)} was generated against runtime ABI {seed_abi}, and this pith was built against {native.abi}. {advice}"
+    if process.command(native.path).arg("bootstrap").run_attached()! != 0:
+        fail "could not build {driver}"
+    return driver
+
+## remember which function table a new `ir_driver` was built against.
+pub fn record_abi(program: String, abi: String) -> Bool!:
+    return paths.base(program) != "ir_driver" or fs.write_atomic("{program}.abi", abi)!
+
+# write a file, a while after the one before it.
+fn write_later(path: String, text: String) -> Bool!:
+    sleep(20)
+    return fs.write(path, text)!
+
+test "a program is older than a source that changed after it":
+    dir := fs.make_temp_dir("pith-toolchain-")!
+    defer fs.remove_tree(dir)
+    source := paths.join(dir, "lower.pith")
+    program := paths.join(dir, "lower")
+    write_later(source, "")!
+    assert(is_older(program, [source]))
+    write_later(program, "")!
+    assert(not is_older(program, [source]))
+    # an object that a build left is not a source
+    write_later("{program}.o", "")!
+    assert_eq(files_in(dir, ".pith"), [source])
+    write_later(source, "")!
+    assert(is_older(program, files_in(dir, ".pith")))
+
+test "an ir_driver needs a record of this runtime, and is made after the seed":
+    root := fs.make_temp_dir("pith-toolchain-")!
+    defer fs.remove_tree(root)
+    seed := paths.join(root, SEED)
+    fs.make_dirs(paths.dir(seed))
+    fs.write(seed, "runtime_abi feed\nfunc main 0 int\n")!
+    assert_eq(abi_of(seed)!, "feed")
+    driver := paths.join(root, "compiler/ir_driver")
+    assert(driver_problem(root, "feed").ends_with("does not exist"))
+    write_later(driver, "")!
+    assert(driver_problem(root, "feed").ends_with("has no runtime ABI record"))
+    record_abi(driver, "f00d")!
+    assert(driver_problem(root, "feed").contains("was built against runtime ABI f00d"))
+    record_abi(driver, "feed")!
+    assert_eq(driver_problem(root, "feed"), "")
+    write_later(seed, "func main 0 int\nruntime_abi feed\n")!
+    assert(driver_problem(root, "feed").contains("is older than"))
+    # only the first line says it
+    assert_eq(abi_of(seed)!, "")
+
+test "a checkout is known by its seed":
+    root := fs.make_temp_dir("pith-toolchain-")!
+    defer fs.remove_tree(root)
+    native := Native("pith", paths.join(root, "target/release"), "", "")
+    assert_eq(native.checkout(), none)
+    fs.make_dirs(paths.dir(paths.join(root, SEED)))
+    assert_eq(native.checkout(), none)
+    fs.write(paths.join(root, SEED), "")!
+    assert_eq(native.checkout().unwrap_or(""), root)

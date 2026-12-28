@@ -1,72 +1,100 @@
 # tools.pith - llvm modules to one object, with the llvm tools
-#
-# the commands come from `tools.txt`, which the caller writes. a line there is
-# `<stage> <extension> <command>`: the command reads the file that the one before
-# it wrote, and writes one with that extension.
 
 import std.fs as fs
+import std.os as os
 import std.os.process as process
 from std.concurrent import Context, background, group_limited
+from find_llvm import LLVM, check_version, llvm_in
 from modules import ModuleWriter
-from text import lines_of
+from runtime_info import RuntimeInfo
 
-## the commands that build a program.
+# the passes that do the most for a function too large for the usual ones
+CHEAP_PASSES := "always-inline,function(sroa,early-cse,simplifycfg,dce)"
+
+## one command. it reads the file that the one before it wrote, and writes one with this
+## extension.
+struct Step:
+    extension: String
+    program: String
+    options: String
+
+## how to run llvm for this build. each task makes its own commands from it, so it has no
+## lists.
 pub struct Tools:
+    llvm: LLVM
     ## commands that run at once
-    jobs: Int = 1
-    ## the lines of each stage, without its name. "full" makes assembly of a
-    ## module, "cheap" does so for one huge function, then come "assemble" and
-    ## "link".
-    stages: Map[String, String] = {}
+    jobs: Int
+    ## how much clang optimizes, such as `-O2`
+    level: String
+    ## the options for every use of clang, and for those that compile only
+    target: String
+    compile_only: String
+    ## whether the address sanitizer, which is a pass of clang's own, is on
+    has_checks: Bool
+
+## a setting that is a count.
+pub fn count_setting(name: String, otherwise: Int) -> Int!:
+    if let text = os.get_env(name):
+        return parse_int(text) catch:
+            fail "{name} is '{text}'; it has to be a number"
+    return otherwise
+
+## the tools of an llvm, with the settings of this build.
+pub fn tools_of(llvm: LLVM, runtime: RuntimeInfo) -> Tools!:
+    jobs := max(count_setting("PITH_LLVM_JOBS", runtime.count("cores"))!, 1)
+    level := os.get_env("PITH_LLVM_OPT").unwrap_or("-O2")
+    cpu := if runtime.is_on("native"): "-march=native" else: ""
+    # for some cpus llvm turns `min` and `max` in a loop into jumps, which is much slower
+    # when the cpu can't predict them
+    moves := if runtime.is_on("x86_64"): "-mllvm -x86-cmov-converter=false" else: ""
+    return Tools(llvm, jobs, level, "{env("PITH_LLVM_FLAGS")} {cpu}", moves, runtime.is_on("address"))
 
 ## a module and the file with its assembly, or none for one that failed.
 struct Compiled:
     module: Int
     assembly: String?
 
-## read `tools.txt` in a directory.
-pub fn read_tools(directory: String) -> Tools!:
-    tools := Tools()
-    for line in lines_of(fs.read("{directory}/tools.txt")!):
-        stage := line.split(" ")[0]
-        rest := line.substring(stage.len() + 1, line.len())
-        if stage == "jobs":
-            tools.jobs = parse_int(rest)!
-        else:
-            tools.stages[stage] = tools.stages.get(stage).unwrap_or("") + rest + "\n"
-    return tools
-
-## run a stage on some files, and return the last file it wrote. they are all
+## run some steps on some files, and return the last file they wrote. they are all
 ## named `base` plus an extension. no command starts once `ctx` is cancelled.
-fn run_stage(ctx: Context, commands: String, inputs: List[String], base: String) -> String!:
+fn run_steps(ctx: Context, steps: List[Step], inputs: List[String], base: String) -> String!:
     mut files := inputs
-    for line in lines_of(commands):
+    for step in steps:
         if ctx.is_cancelled():
             fail "another module failed"
-        words := line.split(" ")
-        output := "{base}.{words[0]}"
-        mut arguments := words.slice(2, words.len())
-        arguments.extend(files)
-        arguments.extend(["-o", output])
-        result := process.command(words[1]).args(arguments).output()!
+        output := "{base}.{step.extension}"
+        command := process.command(step.program).args(step.options.split(" "))
+        result := command.args(files).args(["-o", output]).output()!
         if result.failed():
+            check_version(step.program)!
             # a command that a signal ends may say nothing itself
-            fail "{words[1]} failed on {files[0]} (exit status {result.status}):\n{result.stderr}"
+            fail "{step.program} failed on {files[0]} (exit status {result.status}):\n{result.stderr}"
         files = [output]
     return files[0]
 
-fn compile(ctx: Context, commands: String, base: String, module: Int, done: Channel[Compiled]) -> Int!:
-    assembly := run_stage(ctx, commands, ["{base}.ll"], base) catch err:
-        done.send(Compiled(module, none))
-        fail err
-    done.send(Compiled(module, assembly))
-    return 0
-
-fn assemble(ctx: Context, commands: String, assembly: String, base: String) -> Int!:
-    run_stage(ctx, commands, [assembly], base)!
-    return 0
-
 impl Tools:
+    # from a module's text to assembly. a module with one huge function gets few passes.
+    fn to_assembly(is_cheap: Bool) -> List[Step]:
+        if is_cheap and self.level != "-O0" and not self.has_checks:
+            return [
+                Step("bc", self.llvm.tool("opt"), "-passes={CHEAP_PASSES}"),
+                Step("s", self.llvm.tool("llc"), "-O0 -relocation-model=pic -filetype=asm")
+            ]
+        checks := if self.has_checks: "-fsanitize=address" else: ""
+        options := "-S -fPIC -Wno-override-module {self.level} {self.target} {self.compile_only} {checks}"
+        return [Step("s", self.llvm.tool("clang"), options)]
+
+    fn compile(ctx: Context, base: String, module: Int, is_cheap: Bool, done: Channel[Compiled]) -> Int!:
+        assembly := run_steps(ctx, self.to_assembly(is_cheap), ["{base}.ll"], base) catch err:
+            done.send(Compiled(module, none))
+            fail err
+        done.send(Compiled(module, assembly))
+        return 0
+
+    # an arm assembler refuses instructions that its cpu lacks, so it gets the target too.
+    fn assemble(ctx: Context, assembly: String, base: String) -> Int!:
+        run_steps(ctx, [Step("o", self.llvm.tool("clang"), "-c {self.target}")], [assembly], base)!
+        return 0
+
     ## compile the modules in a directory, and leave the program in `all.o` there.
     pub fn build(writer: ModuleWriter, directory: String) -> Int!:
         count := writer.modules.len()
@@ -76,20 +104,31 @@ impl Tools:
         for module, at in writer.modules:
             base := "{directory}/{at}"
             fs.write("{base}.ll", writer.text(at))!
-            commands := self.stages[if module.is_cheap: "cheap" else: "full"]
-            group.go(fn() => compile(ctx, commands, base, at, done))
+            is_cheap := module.is_cheap
+            group.go(fn() => self.compile(ctx, base, at, is_cheap, done))
         # the tables need the whole program, so this task writes them all, as the
         # assembly comes in
         for _ in 0..count:
             if let compiled = done.recv():
                 if let assembly = compiled.assembly:
                     fs.write(assembly, writer.trace_tables(fs.read(assembly)!, compiled.module))!
-                    commands := self.stages["assemble"]
                     base := "{directory}/{compiled.module}"
-                    group.go(fn() => assemble(ctx, commands, assembly, base))
+                    group.go(fn() => self.assemble(ctx, assembly, base))
         group.wait()!
         mut objects: List[String] := []
         for _, at in writer.modules:
             objects.push("{directory}/{at}.o")
-        run_stage(ctx, self.stages["link"], objects, "{directory}/all")!
+        run_steps(ctx, [Step("o", "ld", "-r")], objects, "{directory}/all")!
         return 0
+
+test "every command of llvm is from the directory that was found":
+    tools := Tools(llvm_in("/opt/my llvm/bin"), 1, "-O2", " -march=native", "", false)
+    full := tools.to_assembly(false)
+    assert_eq(full.map(fn(step: Step) => step.program), ["/opt/my llvm/bin/clang"])
+    assert_eq(full[0].options.split(" "), ["-S", "-fPIC", "-Wno-override-module", "-O2", "-march=native"])
+    assert_eq(tools.to_assembly(true).map(fn(step: Step) => step.program), ["/opt/my llvm/bin/opt", "/opt/my llvm/bin/llc"])
+    # the sanitizer is a pass of clang's own, so a huge function goes through clang too
+    tools.has_checks = true
+    checked := tools.to_assembly(true)
+    assert_eq(checked.len(), 1)
+    assert(checked[0].options.ends_with("-fsanitize=address"))

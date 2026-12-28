@@ -735,7 +735,6 @@ field 6 5 8 int y
 ret 6
 endfunc
 ";
-    assert!(pith_backend_shared::ir::validate_combined_ir_contract(ir).is_ok());
     compile_with_runtime_for_ir(ir).expect("callc and salloc must compile cleanly");
 }
 

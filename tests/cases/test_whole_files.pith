@@ -11,6 +11,7 @@ extern "c":
     fn mkfifo(path: String, permissions: UInt32) -> Int32
 
 EEXIST := 17
+LARGEST_INT := 9223372036854775807
 
 # the reason of a failure, without the path and the number that depend on the system
 fn reason(message: String) -> String:
@@ -99,11 +100,11 @@ fn contents(dir: String) -> Bool!:
 fn too_large(dir: String) -> Bool!:
     path := dir + "/huge"
     write_file(path, "")!
-    # some file systems don't allow a file of 7 EiB, and then it stays empty
-    if unsafe truncate(path, 8070450532247928832) == 0:
+    # some file systems don't allow a file of 8 EiB, and then it stays empty
+    if unsafe truncate(path, LARGEST_INT) == 0:
         assert_eq(why(read_file(path)), "out of memory")
         assert_eq(why(read_file_bytes(path)), "out of memory")
-        assert_eq(read_file_bytes_range(path, 8070450532247928830, 100)!.len(), 2)
+        assert_eq(read_file_bytes_range(path, LARGEST_INT - 2, 100)!.len(), 2)
     return true
 
 # the system makes up what is in some files, and says that they have no size

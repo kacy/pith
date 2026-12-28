@@ -1,0 +1,53 @@
+# std.runtime.numbers: the builtins that read numbers from text. the compiler adds this
+# module to a program that calls one of them.
+
+# space, tab, newline, vertical tab, form feed and carriage return
+fn is_space(byte: Int) -> Bool:
+    return byte == 32 or byte >= 9 and byte <= 13
+
+## the builtin `parse_int`: the number in `text`, which can have a sign, and whitespace
+## around it.
+pub fn parse_int(text: String) -> Int!:
+    # most text is a number and nothing else, and 18 digits always fit
+    end := text.len()
+    if end == 0 or end > 18:
+        return parse_any(text)
+    first := ord(text[0])
+    start := if first == ord("-") or first == ord("+"): 1 else: 0
+    mut value := 0
+    for at in start..end:
+        digit := ord(text[at]) - ord("0")
+        if digit < 0 or digit > 9:
+            return parse_any(text)
+        value = value * 10 + digit
+    if start == end:
+        fail "invalid integer"
+    return if first == ord("-"): 0 - value else: value
+
+fn parse_any(text: String) -> Int!:
+    mut at := 0
+    mut end := text.len()
+    while at < end and is_space(ord(text[at])):
+        at += 1
+    while end > at and is_space(ord(text[end - 1])):
+        end -= 1
+    is_negative := at < end and text[at] == "-"
+    if is_negative or at < end and text[at] == "+":
+        at += 1
+    if at == end:
+        fail "invalid integer"
+    # counted down, because the smallest number has no positive twin
+    mut value := 0
+    while at < end:
+        digit := ord(text[at]) - ord("0")
+        if digit < 0 or digit > 9:
+            fail "invalid integer"
+        if value <= -922337203685477580 and (value < -922337203685477580 or digit > 8):
+            fail "integer overflow"
+        value = value * 10 - digit
+        at += 1
+    if is_negative:
+        return value
+    if value == -9223372036854775807 - 1:
+        fail "integer overflow"
+    return 0 - value

@@ -3,6 +3,7 @@
 
 import std.bytes as bytes
 from std.collections import any
+from externs import ExternFunction, read_extern
 from ir import Instruction
 from ir_text import IrFunction
 from text import byte_at, decimal, integer_operand, literal_bytes
@@ -65,6 +66,8 @@ pub struct Declarations:
     pub globals: Map[String, Int] = {}
     ## a global that starts as a literal, and the literal's id
     pub literal_globals: List[(String, String)] = []
+    ## the C functions that the program calls, by the name that the ir calls them
+    pub externs: Map[String, ExternFunction] = {}
 
 fn is_plain(byte: Int) -> Bool:
     return match byte:
@@ -109,6 +112,8 @@ pub fn read_declarations(lines: List[String], used: Used) -> Declarations!:
             "func_meta" if words.len() > 4 and not found.described.contains_key(words[1]) =>
                 found.described[words[1]] = Described(words[2], decimal(words[3]).unwrap_or(0), quoted_text(line))
             "struct" => found.structs.add(words[1])
+            "extern" =>
+                found.externs["c.{words[1]}"] = read_extern(words)!
             "struct_alias" if found.structs.contains(words[2]) => found.structs.add(words[1])
             "global" if used.has_global(words[1]) =>
                 if let value = initial_value(words[2]):

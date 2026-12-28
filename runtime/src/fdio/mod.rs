@@ -38,6 +38,12 @@ pub(crate) fn errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
+/// the errno that the last C call on this thread left behind.
+#[no_mangle]
+pub extern "C" fn pith_errno() -> i64 {
+    errno().into()
+}
+
 /// would this syscall have blocked? (EAGAIN and EWOULDBLOCK are the same value on
 /// linux, but check both for portability of intent.)
 pub(crate) fn is_would_block(err: i32) -> bool {

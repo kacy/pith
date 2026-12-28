@@ -46,6 +46,10 @@
 # itself (an unknown variant) or an editor/linter query about where a
 # declaration starts reads name_line/name_col directly instead of scanning
 # raw source text.
+#
+# is_unsafe says that the node was written inside `unsafe`, or in an
+# `extern` block. on an fn_decl it means that only an unsafe caller may
+# call the function; anywhere else, that the code there may do so.
 pub struct Node:
     pub kind: String
     pub value: String
@@ -55,26 +59,36 @@ pub struct Node:
     pub type_args: Int
     pub name_line: Int
     pub name_col: Int
+    pub is_unsafe: Bool
 
 # global node arena — all nodes live here
 mut nodes: List[Node] := []
+# whether the parser is inside `unsafe`
+mut in_unsafe := false
+
+## mark the nodes added from now on as unsafe, or stop doing so. returns what
+## the setting was, for the caller to put back.
+pub fn swap_unsafe(is_unsafe: Bool) -> Bool:
+    before := in_unsafe
+    in_unsafe = is_unsafe
+    return before
 
 # add a node with children, return its index
 pub fn add_node(kind: String, value: String, children: List[Int], line: Int, col: Int) -> Int:
-    nodes.push(Node(kind, value, children, line, col, -1, line, col))
+    nodes.push(Node(kind, value, children, line, col, -1, line, col, in_unsafe))
     return nodes.len() - 1
 
 # add a node that also carries written type arguments: `type_args` is the
 # index of the "type_args" node they were parsed into. only a method call
 # is built this way.
 pub fn add_node_with_type_args(kind: String, value: String, children: List[Int], type_args: Int, line: Int, col: Int) -> Int:
-    nodes.push(Node(kind, value, children, line, col, type_args, line, col))
+    nodes.push(Node(kind, value, children, line, col, type_args, line, col, in_unsafe))
     return nodes.len() - 1
 
 # add a leaf node (no children), return its index
 pub fn add_leaf(kind: String, value: String, line: Int, col: Int) -> Int:
     mut empty: List[Int] := []
-    nodes.push(Node(kind, value, empty, line, col, -1, line, col))
+    nodes.push(Node(kind, value, empty, line, col, -1, line, col, in_unsafe))
     return nodes.len() - 1
 
 # retrieve a node by index
@@ -84,13 +98,13 @@ pub fn get_node(idx: Int) -> Node:
 # replace a node's value, keeping everything else about it.
 pub fn set_node_value(idx: Int, value: String):
     n := nodes[idx]
-    nodes[idx] = Node(n.kind, value, n.children, n.line, n.col, n.type_args, n.name_line, n.name_col)
+    nodes[idx] = Node(n.kind, value, n.children, n.line, n.col, n.type_args, n.name_line, n.name_col, n.is_unsafe)
 
 # replace a node's value and children, keeping its kind and its place in the
 # file. the checker uses it to turn `s += x` into `s = s + x` for a string.
 pub fn rewrite_node(idx: Int, value: String, children: List[Int]):
     n := nodes[idx]
-    nodes[idx] = Node(n.kind, value, children, n.line, n.col, n.type_args, n.name_line, n.name_col)
+    nodes[idx] = Node(n.kind, value, children, n.line, n.col, n.type_args, n.name_line, n.name_col, n.is_unsafe)
 
 # add `child` as the last child of the node at `idx`. the checker uses it to
 # give a call the default arguments it leaves out.
@@ -99,12 +113,12 @@ pub fn append_node_child(idx: Int, child: Int):
     mut kids: List[Int] := []
     kids.extend(n.children)
     kids.push(child)
-    nodes[idx] = Node(n.kind, n.value, kids, n.line, n.col, n.type_args, n.name_line, n.name_col)
+    nodes[idx] = Node(n.kind, n.value, kids, n.line, n.col, n.type_args, n.name_line, n.name_col, n.is_unsafe)
 
 # record where the name a node carries was written. see Node.
 pub fn set_node_name_position(idx: Int, line: Int, col: Int):
     n := nodes[idx]
-    nodes[idx] = Node(n.kind, n.value, n.children, n.line, n.col, n.type_args, line, col)
+    nodes[idx] = Node(n.kind, n.value, n.children, n.line, n.col, n.type_args, line, col, n.is_unsafe)
 
 # how many nodes the arena holds. every parse appends contiguously, so
 # a count taken before and after a parse brackets that parse's nodes.
@@ -187,7 +201,7 @@ pub fn append_relocated_nodes(taken: List[Node], old_start: Int) -> Int:
         mut type_args := n.type_args
         if type_args >= 0:
             type_args = type_args + shift
-        nodes.push(Node(n.kind, n.value, kids, n.line, n.col, type_args, n.name_line, n.name_col))
+        nodes.push(Node(n.kind, n.value, kids, n.line, n.col, type_args, n.name_line, n.name_col, n.is_unsafe))
     return shift
 
 # a from-import node's value is the module path and then the names it lists,
@@ -244,6 +258,14 @@ pub fn unwrap_pub(idx: Int) -> Int:
     if node.kind == "pub" and node.children.len() > 0:
         return node.children[0]
     return idx
+
+## the library that a function of an `extern` block comes from, or "" for any
+## other declaration.
+pub fn extern_library(decl: Node) -> String:
+    if decl.children.len() == 0:
+        return ""
+    last := get_node(decl.children[decl.children.len() - 1])
+    return if last.kind == "extern": last.value else: ""
 
 ## extract the identifier name from a binding, param, or field node's `value`,
 ## stripping any trailing space-separated modifiers (" mut", " weak", " pub",

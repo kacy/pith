@@ -21,8 +21,12 @@ underscores to break it up (`1_000_000`).
 It has to fit. The range is `-9223372036854775808` to `9223372036854775807`, and anything
 past that is a compile error (E319).
 
-Types don't mix on their own. `3 + 4.5` is an error, and so is adding an `Int` to an
-`Int32`. Convert first:
+A whole number you write takes the type of the place it goes, so `port: UInt16 := 8080`
+works, and so does `port + 1`. `port: UInt16 := 70000` is a compile error, because it
+doesn't fit. Where nothing asks for another type, it's an `Int`.
+
+Types don't mix on their own. `3 + 4.5` is an error, and so is adding an `Int` variable
+to an `Int32`. Convert first:
 
 ```pith
 fn main():
@@ -30,7 +34,9 @@ fn main():
     print("{7.0 / 2.0}")
     print("{(3).to_float() + 4.5}")
     print("{(2.9).to_int()} {(-2.9).to_int()}")
-    print("{Int32(5) + Int32(3)}")
+    count: Int32 := 5
+    total := 40
+    print("{count + 3} {count + Int32(total)} {count.to_int() + total}")
 ```
 
 ```
@@ -38,11 +44,11 @@ fn main():
 3.5
 7.5
 2 -2
-8
+8 45 45
 ```
 
 Whole-number division drops the remainder, and `%` takes the sign of the number on the
-left. `to_int` drops the fraction.
+left. `to_int` drops a `Float`'s fraction, and turns any sized integer into an `Int`.
 
 ## Overflow stops the program
 
@@ -60,7 +66,7 @@ stop. These do too:
 | `Int8(x)`, `UInt16(x)` and the other sized conversions | `x` is outside that type's range |
 | `UInt(x)`, `UInt64(x)` | `x` is negative |
 | `abs(x)` and `-x` | `x` is the lowest value of its type |
-| `f.to_int()` | `f` is too big for an `Int`, or isn't a number |
+| `x.to_int()` | `x` is too big for an `Int`, or is a `Float` that isn't a number |
 | `bit_shl(x, n)`, `bit_shr(x, n)` | `n` isn't between 0 and 63 |
 | `x / 0`, `x % 0` | Always, with `division by zero` |
 

@@ -38,6 +38,7 @@
 
 import std.markdown as markdown
 import std.strings as strings
+from std.collections import any
 from std.markdown import Event, Tag
 from check_pipeline import run_check_pipeline
 from driver import set_source_overlay, clear_source_overlay, dr_find_stdlib_root, get_directory
@@ -185,6 +186,8 @@ fn continues(line: String) -> Bool:
 
 # whether a line at the left margin starts a declaration.
 fn declares(line: String) -> Bool:
+    if line.starts_with("unsafe fn "):
+        return true
     word := line.substring(0, name_end(line, 0))
     if DECLARATION_WORDS.contains("," + word + ","):
         return true
@@ -221,7 +224,7 @@ fn fill_placeholder(line: String) -> String:
 # under it, as in a list of an api's functions.
 fn bare_signature(lines: List[String], i: Int) -> Bool:
     line := lines[i]
-    if not line.starts_with("fn ") and not line.starts_with("pub fn "):
+    if not any(["fn ", "pub fn ", "unsafe fn ", "pub unsafe fn "], fn(start: String) => line.starts_with(start)):
         return false
     mut j := i + 1
     while j < lines.len() and is_blank(lines[j]):
@@ -463,7 +466,10 @@ fn pub_names(file: String) -> Map[String, Bool]:
         if not line.starts_with("pub "):
             continue
         mut at := 4
-        word := line.substring(at, name_end(line, at))
+        mut word := line.substring(at, name_end(line, at))
+        if word == "unsafe":
+            at = at + word.len() + 1
+            word = line.substring(at, name_end(line, at))
         if ",fn,struct,enum,interface,type,mut,".contains("," + word + ","):
             at = at + word.len() + 1
         names[line.substring(at, name_end(line, at))] = true

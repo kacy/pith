@@ -135,7 +135,10 @@ pub fn new_module_writer(program: Program) -> ModuleWriter!:
         # clang then checks every load and store in the code, inline paths included
         start = start.replace("alwaysinline nounwind \{", "alwaysinline nounwind sanitize_address \{")
         attributes = attributes.replace("attributes #0 = \{", "attributes #0 = \{ sanitize_address")
-    writer := ModuleWriter(program, plan_modules(program), bodies, start + program.runtime.declarations, attributes)
+    start = start + program.runtime.declarations
+    for name in program.externs.keys().sort():
+        start = start + program.externs[name].declaration()
+    writer := ModuleWriter(program, plan_modules(program), bodies, start, attributes)
     writer.share_functions()
     return writer
 

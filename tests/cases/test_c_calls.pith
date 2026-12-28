@@ -1,0 +1,114 @@
+# C functions, raw memory, and the code that is allowed to use them
+
+import c_calls_helper as helper
+import std.bytes as bytes
+import std.c as c
+from c_calls_helper import first_byte, process_id
+
+extern "c":
+    fn strlen(text: String) -> UInt
+    fn memcmp(a: Bytes, b: Bytes, size: Int) -> Int32
+    fn malloc(size: Int) -> Pointer
+    fn free(memory: Pointer)
+    fn close(file: Int32) -> Int32
+    fn strtoll(text: Pointer, end: Pointer, base: Int32) -> Int
+    fn toupper(letter: Int32) -> Int32
+    fn time(into: Pointer) -> Int
+
+extern "m":
+    fn cbrt(x: Float) -> Float
+    fn ldexp(x: Float, power: Int32) -> Float
+
+struct Cell:
+    at: Pointer
+
+impl Cell:
+    unsafe fn get() -> Int32:
+        return self.at.load[Int32]()
+
+    unsafe fn put(value: Int32):
+        self.at.store[Int32](value)
+
+impl Drop for Cell:
+    fn drop():
+        unsafe free(self.at)
+        print("cell freed")
+
+fn new_cell() -> Cell:
+    return Cell(unsafe malloc(8))
+
+# a C function that shares its name with one of the program's own
+fn labs(value: Int) -> Int:
+    return value + 1
+
+fn upper(text: String) -> String!:
+    room := c.buffer(text.len())!
+    unsafe:
+        for i in 0..text.len():
+            letter := text.pointer().load[UInt8](i).to_int()
+            room.pointer().store[UInt8](UInt8(toupper(Int32(letter)).to_int()), i)
+    return room.text()!
+
+fn numbers():
+    print("{unsafe helper.abs(-7)} {unsafe cbrt(27.0)} {unsafe ldexp(0.75, 4)}")
+    print("{process_id() > 0} {unsafe time(Pointer(0)) > 1700000000}")
+    print("{labs(4)} {helper.c_labs(-4)}")
+
+fn text_and_bytes() -> Bool!:
+    empty := ""
+    print("{unsafe strlen("hello")} {unsafe strlen(empty)} {unsafe strlen(empty + "ab" + "c")}")
+    a := bytes.from_string_utf8("abc")
+    b := bytes.from_string_utf8("abd")
+    print("{unsafe memcmp(a, b, 2) == 0} {unsafe memcmp(a, b, 3) < 0}")
+    print(upper("shout")!)
+    digits := "42 rest"
+    end := c.buffer(8)!
+    value := unsafe strtoll(digits.pointer(), end.pointer(), 10)
+    rest := unsafe end.pointer().load[Pointer]()
+    print("{value} '{(unsafe c.text(rest))!}'")
+    print("{unsafe c.copy_bytes(digits.pointer(), 9).len()} {unsafe first_byte(rest)}")
+    return true
+
+fn memory():
+    unsafe:
+        p := malloc(64)
+        p.store[Int8](-5)
+        p.store[Int16](-300, 2)
+        p.store[Int32](-70000, 4)
+        p.store[Int](-5000000000, 8)
+        p.store[UInt8](250, 16)
+        p.store[UInt16](65000, 18)
+        p.store[UInt32](4000000000, 20)
+        p.store[UInt64](18446744073709551615, 24)
+        p.store[Float](2.5, 32)
+        p.store[Bool](true, 40)
+        p.store[Bool](false, 41)
+        p.store[Pointer](p.offset(32), 48)
+        print("{p.load[Int8]()} {p.load[Int16](2)} {p.load[Int32](4)} {p.load[Int](8)}")
+        print("{p.load[UInt8](16)} {p.load[UInt16](18)} {p.load[UInt32](20)} {p.load[UInt64](24)}")
+        print("{p.load[Float](32)} {p.load[Bool](40)} {p.load[Bool](41)}")
+        # each store left its neighbors alone
+        print("{p.load[UInt8]()} {p.load[UInt8](16)} {p.load[UInt8](17) == p.load[UInt8](17)}")
+        q := p.load[Pointer](48)
+        print("{q.load[Float]()} {q == p.offset(32)} {q.address() - p.address()} {q.is_null()}")
+        free(p)
+    # the block is not a scope of its own
+    print("{q.is_null()} {Pointer(0).is_null()}")
+
+fn cells() -> Int32:
+    cell := new_cell()
+    unsafe cell.put(41)
+    return unsafe cell.get() + 1
+
+fn errors():
+    closed := unsafe close(-1)
+    code := c.errno()
+    print("{closed} {c.error_text(code)}")
+    print("{(unsafe c.text(Pointer(0))).is_err}")
+
+fn main():
+    numbers()
+    print("{text_and_bytes()}")
+    memory()
+    print("{cells()}")
+    errors()

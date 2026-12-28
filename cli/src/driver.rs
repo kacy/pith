@@ -209,14 +209,14 @@ pub(crate) fn bootstrap_ir_driver_from_seed() -> Result<String, String> {
         }
         eprintln!("building ir_driver from {}", seed);
         let ir_text = fs::read_to_string(&seed).map_err(|e| format!("read {}: {}", seed, e))?;
-        let (bytes, _) =
+        let object =
             object_from_ir(&ir_text, Backend::Cranelift).map_err(|e| format!("seed build failed: {}", e))?;
         // link under a per-process name and rename into place, so parallel
         // builds never run a half-written binary
         let tmp = format!("{}/ir_driver.{}", dir, std::process::id());
         let obj_path = format!("{}.o", tmp);
         let exe_path = format!("{}/ir_driver", dir);
-        let linked = write_object_and_link(&bytes, &obj_path, &tmp);
+        let linked = write_object_and_link(&object, &obj_path, &tmp);
         let _ = fs::remove_file(&obj_path);
         linked.map_err(|e| format!("seed build link failed: {}", e))?;
         // Atomically replace any stale binary via `rename(2)` (no unlink gap

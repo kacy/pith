@@ -4,7 +4,7 @@
 use crate::args::{print_usage, Command as CliCommand, FileArgs, TestOpts};
 use crate::driver::{resolve_driver_for_frontend, stamp_if_ir_driver};
 use crate::pipeline::{
-    compile_to_object, default_exe_path, object_from_ir, readable_source, write_and_link, write_object_and_link, Backend,
+    compile_to_object, default_exe_path, object_from_ir, readable_source, write_and_link, write_object_and_link, Backend, Object,
 };
 use crate::temp_run::{child_exit_code, run_temp_paths, TempBuildDir};
 use crate::toolchain::{apply_compiler_env, apply_program_env, find_self_hosted_compiler, run_frontend_capture};
@@ -134,9 +134,9 @@ pub(crate) fn run(command: CliCommand) -> Result<i32, String> {
     }
 }
 
-fn finish_build(bytes: &[u8], func_count: usize, exe_path: &str) -> Result<(), String> {
-    eprintln!("Compiled {} functions", func_count);
-    write_and_link(bytes, &format!("{}.o", exe_path), exe_path)?;
+fn finish_build(object: &Object, exe_path: &str) -> Result<(), String> {
+    eprintln!("Compiled {} functions", object.functions);
+    write_and_link(object, &format!("{}.o", exe_path), exe_path)?;
     stamp_if_ir_driver(exe_path);
     Ok(())
 }
@@ -153,8 +153,8 @@ fn cmd_build(args: &FileArgs) -> Result<(), String> {
             path
         )
     })?;
-    let (bytes, func_count) = compile_to_object(path, false, Backend::choose(args.release)?)?;
-    finish_build(&bytes, func_count, exe_path)
+    let object = compile_to_object(path, false, Backend::choose(args.release)?)?;
+    finish_build(&object, exe_path)
 }
 
 /// Compile a combined IR text file straight to a native binary. Pairs with
@@ -162,8 +162,8 @@ fn cmd_build(args: &FileArgs) -> Result<(), String> {
 fn cmd_build_ir(ir_path: &str, exe_path: &str) -> Result<(), String> {
     let ir_text =
         fs::read_to_string(ir_path).map_err(|e| format!("Error reading {}: {}", ir_path, e))?;
-    let (bytes, func_count) = object_from_ir(&ir_text, Backend::choose(false)?)?;
-    finish_build(&bytes, func_count, exe_path)
+    let object = object_from_ir(&ir_text, Backend::choose(false)?)?;
+    finish_build(&object, exe_path)
 }
 
 /// Compile `path` (with its tests when `test_opts` is `Some`) to a temporary
@@ -172,7 +172,7 @@ fn cmd_build_ir(ir_path: &str, exe_path: &str) -> Result<(), String> {
 /// `PITH_KEEP_RUN_ARTIFACTS` is set.
 fn compile_and_run(path: &str, release: bool, test_opts: Option<&TestOpts>) -> Result<i32, String> {
     enforce_package_env_flags(path)?;
-    let (bytes, _) = compile_to_object(path, test_opts.is_some(), Backend::choose(release)?)?;
+    let object = compile_to_object(path, test_opts.is_some(), Backend::choose(release)?)?;
     let keep_artifacts = env::var("PITH_KEEP_RUN_ARTIFACTS").is_ok();
     let temp_root = env::temp_dir();
     let dir = TempBuildDir::create(&temp_root, keep_artifacts).map_err(|e| {
@@ -185,7 +185,7 @@ fn compile_and_run(path: &str, release: bool, test_opts: Option<&TestOpts>) -> R
 
     let (exe_path, obj_path) = run_temp_paths(dir.path(), path);
     write_object_and_link(
-        &bytes,
+        &object,
         &obj_path.to_string_lossy(),
         &exe_path.to_string_lossy(),
     )?;

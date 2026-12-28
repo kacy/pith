@@ -161,7 +161,8 @@ pub(crate) fn write(program: &Program<'_>, bodies: &[String], count: usize, addr
     let count = if count == 0 { total.div_ceil(SHARD_LINES) } else { count };
     let plan = plan(program, total, count);
     let data = data(program, if count > 1 { "hidden" } else { "internal" });
-    let start = runtime_info::prelude() + &runtime_info::declarations();
+    let externs: String = program.externs.values().map(runtime_info::extern_declaration).collect();
+    let start = runtime_info::prelude() + &runtime_info::declarations() + &externs;
     let calls = Calls::new(program, bodies, &plan);
     let is_main = |i: usize| program.order[i].name == "main";
 

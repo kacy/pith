@@ -1,6 +1,7 @@
 //! Module-level IR compilation driver: Pass 1/2 orchestration and `main`
 //! startup prologue.
 
+use super::externs::declare_externs;
 use super::fast_paths::string_lit_addr;
 #[cfg(test)]
 pub(super) use super::inliner::is_inline_candidate;
@@ -60,6 +61,7 @@ pub fn compile_from_ir_with_options(
     let (live_globals, mut live_strings) =
         collect_live_globals_and_strings(&functions, live.as_ref());
 
+    let externs = declare_externs(codegen, &lines)?;
     let mut declared_funcs: HashMap<String, FuncId> = HashMap::new();
     let mut string_data: Vec<(String, String)> = Vec::new();
     let mut ir_files: HashMap<u32, String> = HashMap::new();
@@ -146,7 +148,7 @@ pub fn compile_from_ir_with_options(
             continue;
         }
         match parts[0] {
-            "runtime_abi" => {}
+            "runtime_abi" | "extern" | "link" => {}
             tok if tok.starts_with(';') || tok.starts_with('#') || tok.starts_with("//") => {}
             "file" if parts.len() >= 3 => {
                 if let Ok(file_id) = parts[1].parse::<u32>() {
@@ -253,14 +255,19 @@ pub fn compile_from_ir_with_options(
                     } else {
                         Linkage::Local
                     };
-                    if codegen.module.get_name(name).is_some() {
+                    let symbol = if externs.contains_key(&format!("c.{name}")) {
+                        format!("{GLOBAL_SHADOW_PREFIX}{name}")
+                    } else {
+                        name.to_string()
+                    };
+                    if codegen.module.get_name(&symbol).is_some() {
                         return Err(CompileError::ModuleError(format!(
                             "function '{name}' has the name of a runtime symbol; rename it"
                         )));
                     }
                     let func_id = codegen
                         .module
-                        .declare_function(name, linkage, &sig)
+                        .declare_function(&symbol, linkage, &sig)
                         .map_err(|e| CompileError::ModuleError(e.to_string()))?;
                     declared_funcs.insert(name.to_string(), func_id);
                 }
@@ -312,6 +319,7 @@ pub fn compile_from_ir_with_options(
     let module_ctx = ModuleCtx {
         runtime_funcs,
         declared_funcs: &declared_funcs,
+        externs: &externs,
         string_lits: &string_lits,
         struct_names: &struct_names,
         global_data: &global_data,

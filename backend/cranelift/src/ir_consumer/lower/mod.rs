@@ -21,6 +21,7 @@ use crate::{CodeGen, CompileError};
 use cranelift::codegen::ir::{FuncRef, Function, GlobalValue};
 use cranelift::prelude::*;
 use cranelift_module::{DataId, FuncId, Module};
+use pith_backend_shared::externs::ExternFunction;
 use pith_backend_shared::ir::{parse_i64_operand, parse_reg, result_abi_payload_type};
 use pith_backend_shared::runtime_table::AbiType;
 use std::collections::{HashMap, HashSet};
@@ -30,6 +31,8 @@ use std::collections::{HashMap, HashSet};
 pub(super) struct ModuleCtx<'a> {
     pub(super) runtime_funcs: &'a HashMap<String, FuncId>,
     pub(super) declared_funcs: &'a HashMap<String, FuncId>,
+    /// C functions, by what the IR calls them
+    pub(super) externs: &'a HashMap<String, (FuncId, ExternFunction<'a>)>,
     pub(super) string_lits: &'a HashMap<String, DataId>,
     pub(super) struct_names: &'a HashSet<String>,
     pub(super) global_data: &'a HashMap<String, DataId>,

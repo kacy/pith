@@ -322,12 +322,17 @@ pub(super) fn inline_runtime_call(
                 fallback,
             )
         }
-        ("pith_store_u64", 3) => {
+        ("pith_store_u8" | "pith_store_u16" | "pith_store_u32" | "pith_store_u64", 3) => {
             let addr = builder.ins().iadd(args[0], args[1]);
             let flags = MemFlags::new()
                 .with_notrap()
                 .with_endianness(Endianness::Little);
-            builder.ins().store(flags, args[2], addr, 0);
+            match fname {
+                "pith_store_u8" => builder.ins().istore8(flags, args[2], addr, 0),
+                "pith_store_u16" => builder.ins().istore16(flags, args[2], addr, 0),
+                "pith_store_u32" => builder.ins().istore32(flags, args[2], addr, 0),
+                _ => builder.ins().store(flags, args[2], addr, 0),
+            };
             builder.ins().iconst(types::I64, 0)
         }
         ("pith_load_u8" | "pith_load_u16" | "pith_load_u32" | "pith_load_u64", 2) => {

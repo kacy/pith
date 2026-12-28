@@ -108,8 +108,18 @@ pub(crate) fn driver_failure_message(path: &str, output: &str) -> String {
 }
 
 pub(crate) use pith_backend_shared::ir::validate_combined_ir_contract;
+use pith_backend_shared::externs::linked_libraries;
 
-pub(crate) fn compile_to_object(path: &str, emit_tests: bool, backend: Backend) -> Result<(Vec<u8>, usize), String> {
+/// What a backend makes of a program.
+#[derive(Debug)]
+pub(crate) struct Object {
+    bytes: Vec<u8>,
+    pub(crate) functions: usize,
+    /// the C libraries that the program names
+    libraries: Vec<String>,
+}
+
+pub(crate) fn compile_to_object(path: &str, emit_tests: bool, backend: Backend) -> Result<Object, String> {
     // the ir driver says nothing when it cannot read its input, which would
     // be reported as a compiler bug, so a missing file is caught here
     readable_source(path)?;
@@ -130,11 +140,7 @@ pub(crate) fn check_readable_file(path: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn object_from_ir(ir_text: &str, backend: Backend) -> Result<(Vec<u8>, usize), String> {
-    use pith_backend_cranelift::create_codegen;
-    use pith_backend_cranelift::finalize_module;
-    use pith_backend_cranelift::ir_consumer::compile_from_ir;
-
+pub(crate) fn object_from_ir(ir_text: &str, backend: Backend) -> Result<Object, String> {
     // dump before validating: the dump exists to debug bad IR, so it must
     // fire even when (especially when) the contract check rejects it
     dump_ir_if_requested(ir_text);
@@ -151,11 +157,18 @@ pub(crate) fn object_from_ir(ir_text: &str, backend: Backend) -> Result<(Vec<u8>
     validate_combined_ir_contract(ir_text)?;
     check_counts_from_env(ir_text)?;
 
-    match backend {
-        Backend::Llvm => return llvm_object(ir_text, true),
-        Backend::LlvmRust => return llvm_object(ir_text, false),
-        Backend::Cranelift => {}
-    }
+    let (bytes, functions) = match backend {
+        Backend::Llvm => llvm_object(ir_text, true),
+        Backend::LlvmRust => llvm_object(ir_text, false),
+        Backend::Cranelift => cranelift_object(ir_text),
+    }?;
+    Ok(Object { bytes, functions, libraries: linked_libraries(ir_text)? })
+}
+
+fn cranelift_object(ir_text: &str) -> Result<(Vec<u8>, usize), String> {
+    use pith_backend_cranelift::create_codegen;
+    use pith_backend_cranelift::finalize_module;
+    use pith_backend_cranelift::ir_consumer::compile_from_ir;
 
     let mut codegen = create_codegen().map_err(|e| format!("Error creating codegen: {}", e))?;
     let runtime_funcs = pith_backend_cranelift::declare_runtime_functions(&mut codegen.module)
@@ -178,20 +191,20 @@ pub(crate) fn default_exe_path(path: &str) -> Option<&str> {
 
 /// Write an object file to `obj_path` and link it into `exe_path`.
 pub(crate) fn write_object_and_link(
-    bytes: &[u8],
+    object: &Object,
     obj_path: &str,
     exe_path: &str,
 ) -> Result<(), String> {
     use pith_backend_shared::linker::build_executable;
 
-    fs::write(obj_path, bytes).map_err(|e| format!("Error writing object: {}", e))?;
-    build_executable(obj_path, exe_path)
+    fs::write(obj_path, &object.bytes).map_err(|e| format!("Error writing object: {}", e))?;
+    build_executable(obj_path, &object.libraries, exe_path)
         .map_err(|e| format!("Error linking {}: {}", exe_path, e))
 }
 
 /// Write an object file, link it into `exe_path`, and announce the created output.
-pub(crate) fn write_and_link(bytes: &[u8], obj_path: &str, exe_path: &str) -> Result<(), String> {
-    write_object_and_link(bytes, obj_path, exe_path)?;
+pub(crate) fn write_and_link(object: &Object, obj_path: &str, exe_path: &str) -> Result<(), String> {
+    write_object_and_link(object, obj_path, exe_path)?;
     eprintln!("Created: {}", exe_path);
     Ok(())
 }

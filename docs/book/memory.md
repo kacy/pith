@@ -81,6 +81,10 @@ If your program compiles, it won't read freed memory, free something twice or
 write past the end of a buffer, and that holds when several tasks run at once.
 That's the design, and CI checks it on every change.
 
+There's one way out of it. To call a C library, you write `unsafe`, and then keeping
+the promise is up to you and the C code. `grep unsafe` finds every such place in a
+program, and most programs have none. [Call a C library](../c.md) shows how.
+
 It's also a young compiler, so a bug that breaks the promise is possible. If you
 find one, [please report it](https://github.com/kacy/pith/issues).
 

@@ -1,0 +1,35 @@
+# churn what a C call is given and what it returns: text made for one call, bytes
+# that a pointer reads, and a buffer that its Drop frees, on both ways out of a
+# function.
+import leakprobe as probe
+import std.bytes as bytes
+import std.c as c
+
+extern "c":
+    fn strlen(text: String) -> UInt
+    fn memcmp(a: Bytes, b: Bytes, size: Int) -> Int32
+
+fn copied(i: Int, fails: Bool) -> String!:
+    room := c.buffer(64)!
+    words := "round {i}"
+    unsafe:
+        for at in 0..words.len():
+            room.pointer().store[UInt8](words.pointer().load[UInt8](at), at)
+    if fails:
+        fail "stopped at {room.text()!}"
+    return room.text()!
+
+fn round(i: Int) -> Int:
+    text := copied(i, i % 2 == 0) catch "none"
+    a := bytes.from_string_utf8(text)
+    same := unsafe memcmp(a, bytes.from_string_utf8("round"), 4) == 0
+    return if same: unsafe strlen(text + "!").to_int() else: 0
+
+fn main():
+    n := probe.rounds()
+    mut total := 0
+    for i in 0..n:
+        total += round(i)
+    if total == -999:
+        print("impossible")
+    print("{probe.peak_kb()}")

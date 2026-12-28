@@ -1839,3 +1839,57 @@ error[E323]: 'read_file' is a builtin, and only a call can name it
 ```
 
 For example, `f := fn(path: String) => read_file(path)`.
+
+### E324: an unsafe operation in code that isn't marked unsafe
+
+Calling a C function, calling an `unsafe fn`, and reading or writing through a
+`Pointer` all need `unsafe`, because the compiler can't check what they do. Put it
+in front of the expression, or put the lines in an `unsafe:` block.
+
+```
+error[E324]: 'getpid' is a C function, and this code isn't marked unsafe
+  5 |     print("{getpid()}")
+                    ^
+  fix: write `unsafe` in front of the expression, or put the call in an `unsafe:` block
+```
+
+It also reports an unsafe function in a place where nothing would say that the call
+is unsafe:
+
+- as a value, as in `f := getpid`. Use a closure that makes the call.
+- as a method that an interface asks for, or a type's `next` or `show`. Make the
+  method safe to call, and put `unsafe` inside it.
+
+[Call a C library](c.md) explains what the word promises.
+
+### E325: a declaration that C can't have
+
+A function in an `extern` block takes and returns integers, `Float`, `Bool` and
+`Pointer`. It can also take a `String` or a `Bytes`, which C gets as a pointer. Any
+other type reports here, and so do:
+
+- a `String` or a `Bytes` result. Return a `Pointer`, and copy the data with `std.c`.
+- type parameters, a default value or a body
+- a name that Pith's runtime uses: `main`, or one that starts with `pith_`
+- two declarations of one function with different types, in any two modules
+- a library name with characters that can't be in one
+- `load` or `store` of a type that memory can't hold, such as `p.load[String]()`
+
+```
+error[E325]: C can't take a value of type List[Int]
+  2 |     fn sum(values: List[Int]) -> Int32
+                         ^
+```
+
+### E326: a pointer to a value that is about to be freed
+
+`pointer()` gives the address of a `String`'s or a `Bytes`' data, and doesn't keep
+the value alive. On a value that has no name, the address would be useless by the
+next line.
+
+```
+error[E326]: the String is freed before anything can use a pointer to it
+  3 |     p := (name + ".txt").pointer()
+                    ^
+  fix: keep it in a variable first
+```

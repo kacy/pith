@@ -39,6 +39,9 @@ mut impl_method_modules: Map[Int, String] := {}
 mut implementation_set: Map[String, Int] := {}
 mut interface_decl_index: Map[String, Int] := {}
 
+# C function name -> the machine types of its result and parameters
+mut extern_signatures: Map[String, String] := {}
+
 # ---------------------------------------------------------------
 # reset & snapshots
 # ---------------------------------------------------------------
@@ -58,6 +61,7 @@ pub struct CheckerTablesSnapshot:
     pub impl_method_modules: Map[Int, String]
     pub implementation_set: Map[String, Int]
     pub interface_decl_index: Map[String, Int]
+    pub extern_signatures: Map[String, String]
 
 ## clear every shared table in place for a fresh check run.
 pub fn reset_checker_tables():
@@ -74,6 +78,7 @@ pub fn reset_checker_tables():
     impl_method_modules.clear()
     implementation_set.clear()
     interface_decl_index.clear()
+    extern_signatures.clear()
 
 ## capture a snapshot of all shared checker lookup tables.
 pub fn take_checker_tables_snapshot() -> CheckerTablesSnapshot:
@@ -90,7 +95,8 @@ pub fn take_checker_tables_snapshot() -> CheckerTablesSnapshot:
         generic_declaration_modules: generic_declaration_modules.copy(),
         impl_method_modules: impl_method_modules.copy(),
         implementation_set: implementation_set.copy(),
-        interface_decl_index: interface_decl_index.copy())
+        interface_decl_index: interface_decl_index.copy(),
+        extern_signatures: extern_signatures.copy())
 
 ## restore all shared checker lookup tables from a prior snapshot.
 pub fn restore_checker_tables_snapshot(s: CheckerTablesSnapshot):
@@ -107,6 +113,7 @@ pub fn restore_checker_tables_snapshot(s: CheckerTablesSnapshot):
     impl_method_modules = s.impl_method_modules.copy()
     implementation_set = s.implementation_set.copy()
     interface_decl_index = s.interface_decl_index.copy()
+    extern_signatures = s.extern_signatures.copy()
 
 # ---------------------------------------------------------------
 # expression types & definitions
@@ -164,6 +171,15 @@ pub fn called_declaration(idx: Int) -> Int:
     if (node.kind == "call" or node.kind == "method_call") and definition_of.contains_key(idx):
         return definition_of[idx]
     return -1
+
+## note the machine types of a C function: its result, and then its parameters.
+## returns them as an earlier declaration of the same function gave them.
+pub fn record_extern_signature(name: String, signature: String) -> String:
+    return extern_signatures.get_or_insert(name, signature)
+
+## the machine types that record_extern_signature noted.
+pub fn extern_signature(name: String) -> String:
+    return extern_signatures.get_default(name, "")
 
 # ---------------------------------------------------------------
 # instance metadata & declaration module ownership

@@ -1,0 +1,42 @@
+# what code that is not marked `unsafe` can not do, and what can not be unsafe
+import std.c as c
+
+extern "c":
+    fn getpid() -> Int32
+    fn free(memory: Pointer)
+
+unsafe fn peek(p: Pointer) -> UInt8:
+    return p.load[UInt8]()
+
+interface Reads:
+    fn read() -> Int
+
+struct Cell:
+    at: Pointer
+
+impl Reads for Cell:
+    unsafe fn read() -> Int:
+        return self.at.load[Int]()
+
+impl Cell:
+    unsafe fn first() -> UInt8:
+        return peek(self.at)
+
+fn apply(f: fn(Pointer) -> UInt8, p: Pointer) -> UInt8:
+    return f(p)
+
+fn main():
+    print("{getpid()}")
+    p := Pointer(0)
+    print("{peek(p)}")
+    print("{p.load[Int]()}")
+    p.store[Int](5)
+    print("{Cell(p).first()}")
+    print("{unsafe apply(peek, p)}")
+    f := unsafe getpid
+    task := spawn free(p)
+    print("{unsafe c.text(p) catch "none"} {c.text(p) catch "none"}")
+    unsafe:
+        g := fn() => getpid()
+        print("{g()}")
+    print("{g()} {getpid()}")

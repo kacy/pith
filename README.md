@@ -88,7 +88,7 @@ It is short, and it builds one program from the first line to a running server.
   Rust and Pith, takes longer to compile and produces faster code. CI checks
   that the compiler builds an identical copy of itself
   ([docs/architecture.md](docs/architecture.md)).
-- The standard library has 137 modules, all in Pith, including TLS 1.2 and
+- The standard library has 138 modules, all in Pith, including TLS 1.2 and
   1.3, HTTP/1.1 and HTTP/2, gRPC, the Postgres and MySQL wire protocols,
   JSON, YAML, a regex engine and gzip. The cryptographic primitives come
   from the Rust `ring` crate, and zstd links libzstd.
@@ -104,6 +104,8 @@ It is short, and it builds one program from the first line to a running server.
 - A runtime error inside an HTTP or gRPC handler fails that request with a
   500 or `INTERNAL`, and the server keeps running. A stack overflow still
   ends the process ([docs/failure_isolation.md](docs/failure_isolation.md)).
+- An `extern` block declares the functions of a C library, and calling them
+  takes the word `unsafe` ([docs/c.md](docs/c.md)).
 - `pith check`, `lint` and `doc` can print JSON, every diagnostic has a
   stable code, and `pith lsp` works with Neovim and VS Code
   ([docs/editors.md](docs/editors.md)).

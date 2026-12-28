@@ -1,5 +1,6 @@
 //! Text IR parsing, literal decoding and operand validation.
 
+use crate::externs::{linked_library, ExternFunction};
 use crate::runtime_table::AbiType;
 use crate::CompileError;
 
@@ -28,6 +29,8 @@ fn check_operands(line: &str) -> Result<(), String> {
     let mut words = line.split_ascii_whitespace();
     let op = words.next().unwrap_or("");
     let needed = match op {
+        "extern" => return ExternFunction::parse(line).map_or(Ok(()), |found| found.map(drop)),
+        "link" => return linked_library(line).map_or(Ok(()), |name| name.map(drop)),
         "ret" | "jmp" | "label" | "loc" | "struct" => 1,
         "iconst" | "fconst" | "strref" | "bnot" | "optflag" | "store" | "load" | "funcref"
         | "closure_ref" | "closure_stack" | "tuple_stack" | "ret2" => 2,

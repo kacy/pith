@@ -11,6 +11,7 @@ use crate::ir_consumer::ir_values::{get_label, get_reg, normalize_runtime_result
 use crate::CompileError;
 use cranelift::prelude::*;
 use cranelift_module::{FuncId, Module};
+use pith_backend_shared::externs::{ExternFunction, MachineType};
 use pith_backend_shared::ir::{parse_call_shape, parse_reg, retkind_expects_a_value};
 use pith_runtime::abi::{APPEND_MANY_MAX, CONCAT_MANY_MAX};
 
@@ -588,12 +589,51 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
             Ok(())
         } else if let Some(&fid) = self.mctx.runtime_funcs.get(fname) {
             self.lower_direct_call(reg, fname, retkind, fid, true, args)
+        } else if let Some((fid, function)) = self.mctx.externs.get(fname) {
+            self.lower_extern_call(reg, *fid, function, args)
         } else {
             Err(CompileError::ModuleError(format!(
                 "ir consumer: call to unknown function '{}' in {}",
                 fname, self.func_name
             )))
         }
+    }
+
+    /// Call a C function, whose arguments and result can be narrower than a word.
+    fn lower_extern_call(
+        &mut self,
+        reg: usize,
+        fid: FuncId,
+        function: &ExternFunction<'_>,
+        mut args: Vec<Value>,
+    ) -> Result<(), CompileError> {
+        if args.len() != function.params.len() {
+            return Err(CompileError::ModuleError(format!(
+                "{} takes {} arguments, not {}",
+                function.name,
+                function.params.len(),
+                args.len()
+            )));
+        }
+        let fref = cached_func_ref(
+            self.codegen,
+            &mut self.builder,
+            &mut self.func_ref_cache,
+            fid,
+        );
+        coerce_call_args(&mut self.builder, fref, &mut args);
+        let call = self.builder.ins().call(fref, &args);
+        let result = self.builder.func.dfg.inst_results(call).first().copied();
+        let ins = self.builder.ins();
+        let word = match (result, function.result) {
+            (None, _) => ins.iconst(types::I64, 0),
+            (Some(value), MachineType::Float) => ins.bitcast(types::I64, MemFlags::new(), value),
+            (Some(value), MachineType::Int { bits: 64, .. }) => value,
+            (Some(value), MachineType::Int { signed: true, .. }) => ins.sextend(types::I64, value),
+            (Some(value), _) => ins.uextend(types::I64, value),
+        };
+        self.regs.insert(reg, word);
+        Ok(())
     }
 
     pub(super) fn lower_calli(&mut self, line: &str, parts: &[&str]) -> Result<(), CompileError> {

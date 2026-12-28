@@ -57,6 +57,11 @@ struct_alias ALIAS TARGET    makes ALIAS resolve to TARGET's layout.
 global NAME INIT_KIND ...    a module-level global and how to initialize it.
 file ID "path"               registers a 1-based normalized source file path
                              for stack trace metadata.
+extern NAME RESULT TYPE...   declares a C function that the program calls, with
+                             the machine types of its result and parameters:
+                             `i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64`,
+                             `f64`, `bool`, and `void` for no result.
+link LIBRARY                 a library to link, as the linker's `-l` takes it.
 func_meta SYM FILE LINE "display"
                              attaches a 1-based file ID, definition line, and
                              human-readable display name to function SYM.
@@ -685,7 +690,7 @@ regardless. The LLVM back end makes its own (see
 [its README](../backend/llvm/README.md)). The Cranelift one inlines `bytes_get`, `bytes_get_strict`, `bytes_len`,
 `bytes_read_word`, Cranelift `v128` 16-byte SIMD masks (`bytes_mask_eq16`,
 `bytes_mask_any4_16`, `bytes_mask_lt16`), `byte_buffer_{len,write_byte,write_word}`,
-`pith_bytes_data_ptr`, raw load/store helpers (`pith_load_u*`, `pith_store_u64`),
+`pith_bytes_data_ptr`, raw load/store helpers (`pith_load_u*`, `pith_store_u*`),
 `byte_at`, `string_len`, `pith_list_len`, `pith_list_get_value(_unchecked)`,
 `pith_list_get_value_strict`, `pith_list_set_value*`,
 `rcall ... pith_list_get_opt_pair`, struct/weak/closure handle helpers

@@ -306,6 +306,22 @@ fn calculate_distance(x1: Float, y1: Float, x2: Float, y2: Float) -> Float:
     return math.sqrt(dx * dx + dy * dy)
 ```
 
+### C calls and `unsafe`
+
+Keep unsafe code small. Declare C functions without `pub`, and give other modules a safe
+function that checks its arguments, makes the call, and copies the result into a Pith
+value. Mark a function `unsafe fn` only when its caller has to get something right, and
+say what in its doc comment.
+
+```pith
+extern "c":
+    fn isatty(file: Int32) -> Int32
+
+# whether a file descriptor is a terminal.
+pub fn is_terminal(file: Int) -> Bool:
+    return unsafe isatty(Int32(file)) == 1
+```
+
 ## What to avoid
 
 **Cryptic abbreviations.** `g_ooff` is not a name. `buf`, `tmp`, and `cur` are

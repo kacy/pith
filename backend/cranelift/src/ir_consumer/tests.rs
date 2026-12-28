@@ -63,6 +63,7 @@ fn compile_main(ir: &str, sanitize: bool) -> (String, HashMap<String, FuncId>) {
     let mctx = ModuleCtx {
         runtime_funcs: &runtime_funcs,
         declared_funcs: &empty_funcs,
+        externs: &HashMap::new(),
         string_lits: &empty_lits,
         struct_names: &empty_structs,
         global_data: &empty_globals,
@@ -473,6 +474,7 @@ fn closure_get_env_only_skips_validation_for_closure_param() {
     let mctx = ModuleCtx {
         runtime_funcs: &runtime_funcs,
         declared_funcs: &declared_funcs,
+        externs: &HashMap::new(),
         string_lits: &string_lits,
         struct_names: &struct_names,
         global_data: &global_data,
@@ -699,6 +701,7 @@ fn closure_call_respects_fast_paths_and_sanitizes_global_closure() {
     let mctx = ModuleCtx {
         runtime_funcs: &runtime_funcs,
         declared_funcs: &empty_funcs,
+        externs: &HashMap::new(),
         string_lits: &empty_lits,
         struct_names: &empty_structs,
         global_data: &globals,
@@ -863,6 +866,7 @@ fn stale_closure_local_reassignment_does_not_reuse_cached_fn_ptr() {
     let mctx = ModuleCtx {
         runtime_funcs: &runtime_funcs,
         declared_funcs: &declared_funcs,
+        externs: &HashMap::new(),
         string_lits: &empty_lits,
         struct_names: &empty_structs,
         global_data: &empty_globals,
@@ -922,6 +926,7 @@ fn single_def_closure_callc_devirtualizes_to_direct_call() {
     let mctx = ModuleCtx {
         runtime_funcs: &runtime_funcs,
         declared_funcs: &declared_funcs,
+        externs: &HashMap::new(),
         string_lits: &empty_lits,
         struct_names: &empty_structs,
         global_data: &empty_globals,
@@ -982,6 +987,7 @@ fn bytes_read_word_wrapper_remains_inline_candidate_with_hoistable_header() {
     let mctx = ModuleCtx {
         runtime_funcs: &runtime_funcs,
         declared_funcs: &empty_funcs,
+        externs: &HashMap::new(),
         string_lits: &empty_lits,
         struct_names: &empty_structs,
         global_data: &empty_globals,
@@ -1200,6 +1206,7 @@ endfunc
     let mctx = ModuleCtx {
         runtime_funcs: &runtime_funcs,
         declared_funcs: &declared_funcs,
+        externs: &HashMap::new(),
         string_lits: &empty_lits,
         struct_names: &empty_structs,
         global_data: &empty_globals,
@@ -1379,6 +1386,7 @@ endfunc
     let mctx = ModuleCtx {
         runtime_funcs: &runtime,
         declared_funcs: &declared_funcs,
+        externs: &HashMap::new(),
         string_lits: &empty_lits,
         struct_names: &empty_structs,
         global_data: &empty_globals,
@@ -1443,6 +1451,7 @@ fn struct_fast_path_guards_against_4096_byte_null_page() {
     let mctx = ModuleCtx {
         runtime_funcs: &runtime,
         declared_funcs: &empty_funcs,
+        externs: &HashMap::new(),
         string_lits: &empty_lits,
         struct_names: &empty_structs,
         global_data: &empty_globals,
@@ -1547,6 +1556,7 @@ endfunc
     let mctx = ModuleCtx {
         runtime_funcs: &runtime,
         declared_funcs: &empty_funcs,
+        externs: &HashMap::new(),
         string_lits: &empty_lits,
         struct_names: &empty_structs,
         global_data: &globals,
@@ -1627,6 +1637,7 @@ fn compile_test_fn(params: &[&str], body: &[&str]) -> cranelift::codegen::ir::Fu
     let mctx = ModuleCtx {
         runtime_funcs: &runtime_funcs,
         declared_funcs: &empty_funcs,
+        externs: &HashMap::new(),
         string_lits: &empty_lits,
         struct_names: &empty_structs,
         global_data: &empty_globals,
@@ -1924,6 +1935,7 @@ fn interprocedural_header_preserving_user_funcs_admits_pure_and_safe_release_onl
     let mctx = ModuleCtx {
         runtime_funcs: &runtime_funcs,
         declared_funcs: &declared_funcs,
+        externs: &HashMap::new(),
         string_lits: &empty_lits,
         struct_names: &empty_structs,
         global_data: &empty_globals,
@@ -2157,6 +2169,7 @@ fn bytes_mask16_wrappers_remain_inline_candidates_with_hoistable_headers() {
     let mctx = ModuleCtx {
         runtime_funcs: &runtime_funcs,
         declared_funcs: &empty_funcs,
+        externs: &HashMap::new(),
         string_lits: &empty_lits,
         struct_names: &empty_structs,
         global_data: &empty_globals,

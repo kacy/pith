@@ -30,7 +30,9 @@ pub TID_ERR := 15
 # keeps the suppression and still lets `none` be compared: it is accepted
 # only where an optional is expected (see types_structurally_equal).
 pub TID_NONE := 16
-pub TID_FIRST_USER := 17
+# an address, as a plain word. reading or writing what it points at is unsafe.
+pub TID_POINTER := 17
+pub TID_FIRST_USER := 18
 
 # ---------------------------------------------------------------
 # type info — flat struct with string kind tag
@@ -284,6 +286,8 @@ pub fn get_type_name(tid: Int) -> String:
         return "<error>"
     if tid == TID_NONE:
         return "none"
+    if tid == TID_POINTER:
+        return "Pointer"
     if tid < 0:
         return "<unknown>"
     if tid >= tt_types.len():
@@ -388,10 +392,10 @@ pub fn is_none_type(tid: Int) -> Bool:
     return tid == TID_NONE
 
 # ---------------------------------------------------------------
-# initialization — register all 17 builtin types
+# initialization — register all 18 builtin types
 # ---------------------------------------------------------------
 
-# throw away the whole table and re-seed it with the 17 builtins, in
+# throw away the whole table and re-seed it with the 18 builtins, in
 # the order that puts each one at the index its TID_* constant names —
 # the checker and the IR emitter both hard-code those ids, so the order
 # here is load-bearing. everything else in this file assumes it has
@@ -441,6 +445,8 @@ pub fn initialize_type_table():
     # bare-`none` sentinel at index 16. deliberately not registered under a
     # source-visible name: `none` is a value, never something to annotate with.
     add_type_info(ti_primitive("none"))
+    add_type_info(ti_primitive("Pointer"))
+    register_type_name("Pointer", TID_POINTER)
 
 # ---------------------------------------------------------------
 # snapshots — the whole table copied, for a run that resumes from it

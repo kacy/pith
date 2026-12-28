@@ -117,6 +117,33 @@ pub unsafe extern "C" fn pith_load_u64(ptr: i64, idx: i64) -> i64 {
     u64::from_le(raw) as i64
 }
 
+/// Store the low byte of `value` at `ptr + off`. The wider forms store 2, 4 or 8
+/// bytes there, the mirrors of the loads above.
+///
+/// # Safety
+/// The bytes from `ptr + off` up to the width must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn pith_store_u8(ptr: i64, off: i64, value: i64) {
+    // SAFETY: Caller guarantees the byte at `ptr + off` is writable.
+    unsafe { *(ptr as *mut u8).offset(off as isize) = value as u8 };
+}
+
+/// # Safety
+/// As `pith_store_u8`.
+#[no_mangle]
+pub unsafe extern "C" fn pith_store_u16(ptr: i64, off: i64, value: i64) {
+    // SAFETY: Caller guarantees 2 bytes at `ptr + off` are writable.
+    unsafe { std::ptr::write_unaligned((ptr as *mut u8).offset(off as isize) as *mut u16, value as u16) };
+}
+
+/// # Safety
+/// As `pith_store_u8`.
+#[no_mangle]
+pub unsafe extern "C" fn pith_store_u32(ptr: i64, off: i64, value: i64) {
+    // SAFETY: Caller guarantees 4 bytes at `ptr + off` are writable.
+    unsafe { std::ptr::write_unaligned((ptr as *mut u8).offset(off as isize) as *mut u32, value as u32) };
+}
+
 /// Store `value` as the 8 bytes at `ptr + off`, the mirror of
 /// `pith_load_u64`: the generated json decoder writes a struct slot whose
 /// index it holds in a variable with it.

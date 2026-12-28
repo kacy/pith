@@ -9,6 +9,7 @@
 //! in `docs/ir-contract.md`.
 
 mod arith;
+mod externs;
 mod fast_paths;
 mod inliner;
 pub(crate) mod instrumentation;

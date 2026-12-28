@@ -6,6 +6,7 @@
 # none of them needs llvm: `make llvm-check` runs the programs.
 
 import std.fs as fs
+from std.collections import all, any, count_where
 from loops import MAX_BATCHED_LINES
 from modules import ModuleWriter, new_module_writer
 from program import read_program
@@ -47,8 +48,7 @@ fn modules_of(ir: String, options: Map[String, Int]) -> ModuleWriter!:
     return new_module_writer(read_program(ir.replace(NEXT, "\n"), runtime_with(options)!)!)!
 
 fn is_refused(ir: String) -> Bool:
-    writer := modules_of(ir, {"shards": 1})
-    return writer.is_err
+    return modules_of(ir, {"shards": 1}).is_err
 
 # the part of a text ahead of the first `mark`, or all of it.
 fn ahead_of(text: String, mark: String) -> String:
@@ -61,9 +61,7 @@ fn emitted(ir: String, options: Map[String, Int]) -> String!:
     options["shards"] = 1
     writer := modules_of(ir, options)!
     assert_eq(writer.modules.len(), 1)
-    mut lines: List[String] := []
-    for line in lines_of(writer.text(0)):
-        lines.push(ahead_of(line, ", !dbg !"))
+    lines := lines_of(writer.text(0)).map(fn(line: String) => ahead_of(line, ", !dbg !"))
     return lines.join("\n") + "\n"
 
 # the definition of the program's function `name`.
@@ -99,10 +97,7 @@ fn part(f: String, kind: String) -> String:
 
 # the kinds of code that jump to one kind.
 fn ways_into(f: String, kind: String) -> String:
-    mut ways: List[String] := []
-    for from_kind in KINDS:
-        if from_kind != kind and part(f, from_kind).contains("label %\"{kind}."):
-            ways.push(from_kind)
+    ways := KINDS.filter(fn(from_kind: String) => from_kind != kind and part(f, from_kind).contains("label %\"{kind}."))
     return ways.join("")
 
 fn times(text: String, what: String) -> Int:
@@ -116,13 +111,7 @@ fn overflow_checks(text: String) -> Int:
 
 # whether a line of `text` has all of these in it.
 fn has_line(text: String, needed: List[String]) -> Bool:
-    for line in text.split("\n"):
-        mut all := true
-        for each in needed:
-            all = all and "{line}\n".contains(each)
-        if all:
-            return true
-    return false
+    return any(text.split("\n"), fn(line: String) => all(needed, fn(each: String) => "{line}\n".contains(each)))
 
 # the first word of the first line that has `what`, which is the value it makes.
 fn value_of(text: String, what: String) -> String!:
@@ -133,11 +122,8 @@ fn value_of(text: String, what: String) -> String!:
 
 # the labels a jump can go to.
 fn labels_in(jump: String) -> List[String]:
-    mut labels: List[String] := []
     parts := jump.split("label %")
-    for text in parts.slice(1, parts.len()):
-        labels.push(ahead_of(ahead_of(text, ","), " ").replace("\"", ""))
-    return labels
+    return parts.slice(1, parts.len()).map(fn(text: String) => ahead_of(ahead_of(text, ","), " ").replace("\"", ""))
 
 # whether every way around a loop polls. a copy of a loop goes back to its own start
 # only until its batch ends, so what counts is the way out of the batch.
@@ -413,12 +399,9 @@ test "functions carry what the runtime relies on":
     # recursion has to reach the guard page
     needed := ["attributes #0", "null_pointer_is_valid", "\"frame-pointer\"=\"all\"", "\"probe-stack\"=\"inline-asm\"", "\"disable-tail-calls\"=\"true\""]
     assert(has_line(text, needed))
-    mut defined := 0
-    for line in text.split("\n"):
-        if line.starts_with("define ") and (line.contains("@\"p.") or line.contains("@main(")):
-            defined = defined + 1
-            assert(line.contains(" #0 "))
-    assert_eq(defined, 2)
+    defined := text.split("\n").filter(fn(line: String) => line.starts_with("define ") and (line.contains("@\"p.") or line.contains("@main(")))
+    assert(all(defined, fn(line: String) => line.contains(" #0 ")))
+    assert_eq(defined.len(), 2)
 
 test "a literal has a header that is never counted":
     ir := "string 1 \"a\\n\"; func main 0 int; strref 1 1; call 2 pith_cstring_release void 1 1; iconst 3 0; ret 3; endfunc; "
@@ -457,19 +440,13 @@ test "a split program defines each function and literal once":
     mut text := ""
     for _, at in writer.modules:
         text = text + writer.text(at)
+    lines := text.split("\n")
     for name in ["@\"p.f0\"(", "@\"p.f3\"(", "@\"p.f5\"(", "@main("]:
-        mut own := 0
-        for line in text.split("\n"):
-            # a copy made for inlining is marked, and leaves no code behind
-            if line.starts_with("define ") and line.contains(name) and not line.contains("available_externally"):
-                own = own + 1
-        assert_eq(own, 1)
+        # a copy made for inlining is marked, and leaves no code behind
+        own := lines.filter(fn(line: String) => line.starts_with("define ") and line.contains(name))
+        assert_eq(count_where(own, fn(line: String) => not line.contains("available_externally")), 1)
     for name in ["@\"s.1\" = ", "@\"g.shared\" = "]:
-        mut own := 0
-        for line in text.split("\n"):
-            if line.starts_with(name) and not line.contains("external"):
-                own = own + 1
-        assert_eq(own, 1)
+        assert_eq(count_where(lines, fn(line: String) => line.starts_with(name) and not line.contains("external")), 1)
 
 # the metadata of the source line that the first line of `f` with `code` is on.
 fn place_of(text: String, f: String, code: String) -> (String, String)!:

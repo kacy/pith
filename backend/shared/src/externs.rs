@@ -31,19 +31,27 @@ impl MachineType {
     }
 }
 
-/// `extern NAME RESULT [PARAM...]`. The IR calls the function `c.NAME`.
+/// `extern NAME RESULT [PARAM...]`. The IR calls the function `c.NAME`. For one that
+/// takes `...`, the name goes on with the types that a call gives in that place.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ExternFunction<'a> {
     pub name: &'a str,
     pub result: MachineType,
     pub params: Vec<MachineType>,
+    /// How many parameters come before `...`, for a function that has it.
+    pub fixed: Option<usize>,
 }
 
 impl<'a> ExternFunction<'a> {
     pub fn parse(line: &'a str) -> Option<Result<Self, String>> {
-        let mut words = line.strip_prefix("extern ")?.split_ascii_whitespace();
-        let name = words.next().unwrap_or("");
-        let types = words.map(|word| MachineType::parse(word).ok_or_else(|| format!("extern {name} has the unknown type '{word}'")));
+        let words: Vec<&str> = line.strip_prefix("extern ")?.split_ascii_whitespace().collect();
+        let (&name, words) = words.split_first().unwrap_or((&"", &[]));
+        // the result is ahead of the parameters
+        let fixed = words.iter().position(|&word| word == "...").map(|at| at.saturating_sub(1));
+        let types = words
+            .iter()
+            .filter(|&&word| word != "...")
+            .map(|word| MachineType::parse(word).ok_or_else(|| format!("extern {name} has the unknown type '{word}'")));
         Some(types.collect::<Result<Vec<_>, _>>().and_then(|mut types| {
             if types.is_empty() {
                 return Err(format!("extern {name} has no result type"));
@@ -52,13 +60,18 @@ impl<'a> ExternFunction<'a> {
             if types.contains(&MachineType::Void) {
                 return Err(format!("extern {name} has a void parameter"));
             }
-            Ok(ExternFunction { name, result, params: types })
+            Ok(ExternFunction { name, result, params: types, fixed })
         }))
     }
 
     /// What the IR calls it.
     pub fn callee(&self) -> String {
         format!("c.{}", self.name)
+    }
+
+    /// What the linker calls it.
+    pub fn symbol(&self) -> &'a str {
+        self.name.split('.').next().unwrap_or(self.name)
     }
 }
 
@@ -78,6 +91,9 @@ mod tests {
         assert_eq!(found.result, MachineType::Int { bits: 32, signed: true });
         assert_eq!(found.params[1], MachineType::Int { bits: 16, signed: false });
         assert_eq!(found.params[2..], [MachineType::Float { bits: 64 }, MachineType::Bool, MachineType::Float { bits: 32 }]);
+        assert_eq!(found.fixed, None);
+        let printf = ExternFunction::parse("extern printf.i32.f64 i32 i64 ... i32 f64").unwrap().unwrap();
+        assert_eq!((printf.symbol(), printf.fixed, printf.params.len()), ("printf", Some(1), 3));
         assert!(ExternFunction::parse("call 1 f int 0").is_none());
         for bad in ["extern f", "extern f i128", "extern f i32 void"] {
             assert!(ExternFunction::parse(bad).unwrap().is_err(), "{bad}");

@@ -2,6 +2,7 @@
 //! (`calli`), register-pair (`rcall`), and string-join lowering.
 
 use super::FuncLowerer;
+use crate::ir_consumer::externs::variadic_padding;
 use crate::ir_consumer::fast_paths::{
     checked_store_branch, emit_closure_call, inline_cstring_eq_literal, inline_list_get_opt,
     inline_list_set_value_branch, inline_runtime_call, is_noop_count_call, is_null_safe_release,
@@ -621,6 +622,11 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
             &mut self.func_ref_cache,
             fid,
         );
+        if let Some(fixed) = function.fixed {
+            for _ in 0..variadic_padding(function) {
+                args.insert(fixed, self.builder.ins().iconst(types::I64, 0));
+            }
+        }
         coerce_call_args(&mut self.builder, fref, &mut args);
         let call = self.builder.ins().call(fref, &args);
         let result = self.builder.func.dfg.inst_results(call).first().copied();

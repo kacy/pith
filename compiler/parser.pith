@@ -22,6 +22,8 @@ max_depth := 256
 # error is reported while this is set. without it each level reported a
 # missing bracket, and 5,000 open brackets printed 9,000 errors.
 mut nesting_overflow := false
+# whether the declarations being read are those of an `extern` block
+mut in_extern_block := false
 # blocks are counted apart from expressions. this keeps the parser's own
 # recursion bounded even for a file indented ten thousand levels deep.
 mut block_depth := 0
@@ -2409,6 +2411,7 @@ fn parse_extern_block(decls: List[Int]):
     expect("newline")
     expect("indent")
     before := swap_unsafe(true)
+    in_extern_block = true
     while not check("dedent") and not check("eof"):
         at := current_token_position
         is_pub := match_tok("kw_pub")
@@ -2422,6 +2425,7 @@ fn parse_extern_block(decls: List[Int]):
             advance_token()
         skip_newlines()
     swap_unsafe(before)
+    in_extern_block = false
     expect("dedent")
 
 fn is_library_name(name: String) -> Bool:
@@ -2656,9 +2660,19 @@ fn parse_param_list() -> List[Int]:
     params.push(parse_param())
     while match_tok("comma"):
         skip_newlines()
+        if check("ellipsis"):
+            params.push(parse_ellipsis())
+            break
         params.push(parse_param())
     skip_newlines()
     return params
+
+# the `...` of a C function, which stands for any number of arguments of C's types.
+fn parse_ellipsis() -> Int:
+    if not in_extern_block:
+        parser_report_error_at_next("E325", "only a C function can end its parameters with `...`", "take a List")
+    advance_token()
+    return add_leaf_with_position("variadic", "")
 
 fn parse_param() -> Int:
     mut modifiers := ""

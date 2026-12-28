@@ -66,6 +66,11 @@ extern NAME RESULT TYPE...   declares a C function that the program calls, with
                              the machine types of its result and parameters:
                              `i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64`,
                              `f32`, `f64`, `bool`, and `void` for no result.
+                             the IR calls it `c.NAME`. a function that takes
+                             `...` has a line for each list of types that calls
+                             give it: `...` stands ahead of those types, and
+                             NAME goes on with them after a dot, as in
+                             `extern printf.i32.f64 i32 i64 ... i32 f64`.
 link LIBRARY                 a library to link, as the linker's `-l` takes it.
 func_meta SYM FILE LINE "display"
                              attaches a 1-based file ID, definition line, and

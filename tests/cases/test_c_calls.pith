@@ -14,6 +14,7 @@ extern "c":
     fn strtoll(text: Pointer, end: Pointer, base: Int32) -> Int
     fn toupper(letter: Int32) -> Int32
     fn time(into: Pointer) -> Int
+    fn snprintf(into: Pointer, size: Int, format: String, ...) -> Int32
 
 extern "m":
     fn cbrt(x: Float) -> Float
@@ -71,6 +72,24 @@ fn text_and_bytes() -> Bool!:
     print("{unsafe c.copy_bytes(digits.pointer(), 9).len()} {unsafe first_byte(rest)}")
     return true
 
+# C wants to know how many of the arguments in the place of `...` are floats
+fn formatted() -> String!:
+    room := c.buffer(100)!
+    into := room.pointer()
+    mut text := ""
+    unsafe:
+        snprintf(into, 100, "plain")
+        text = text + room.text()!
+        snprintf(into, 100, " %d %u %c %s %ld", Int8(-5), UInt32(4000000000), Int32(65), "and", -5000000000)
+        text = text + room.text()!
+        snprintf(into, 100, " %.1f %d %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f", 1.0, true, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0)
+        text = text + room.text()!
+    return text
+
+fn from_another_module():
+    unsafe helper.dprintf(-1, "%d %f", 1, 2.0)
+    print(c.error_text(c.errno()))
+
 fn memory():
     unsafe:
         p := malloc(64)
@@ -114,6 +133,8 @@ fn errors():
 fn main():
     numbers()
     print("{text_and_bytes()}")
+    print(formatted() catch "failed")
+    from_another_module()
     memory()
     print("{cells()}")
     errors()

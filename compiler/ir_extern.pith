@@ -2,11 +2,13 @@
 #
 # a call of a C function is a `call` of its name after "c.". each function that
 # the program calls has an `extern` line with its machine types, and each library
-# they come from has a `link` line. both go at the end of the program.
+# they come from has a `link` line. both go at the end of the program. a function
+# that takes `...` has a line for each list of types that calls give it, and the
+# name in the line goes on with the types that `...` stands for.
 
-from ast import Node, get_node
+from ast import Node, extern_library, get_node, is_variadic
 from checker import c_get_expr_type
-from checker_extern import is_c_float
+from checker_extern import extra_machine_type, is_c_float
 from checker_tables import extern_signature
 from ir_builder import ir_emit, ir_reg, ir_str
 from ir_primitives import ir_emit_call1, ir_emit_call2, ir_emit_call3
@@ -14,26 +16,35 @@ from ir_state import IrEmitHooks
 from ir_type_infer import ir_method_call_arg_expr, ir_wrap_to_tid
 from types import TID_BOOL, TID_BYTES, TID_FLOAT, TID_INT16, TID_INT32, TID_INT8, TID_STRING, TID_UINT16, TID_UINT32, TID_UINT8
 
-# the C functions that the program calls, and the library of each
+# the C functions that the program calls, by what the ir calls them: their machine
+# types, and the library of each
 mut called_functions: Map[String, String] := {}
+mut called_libraries: Set[String] := {}
 
 ## the ir's name for a C function, which from now on is one the program calls.
-pub fn ir_extern_callee(name: String, library: String) -> String:
-    called_functions[name] = library
+## `arguments` are the types of what the call gives it.
+pub fn ir_extern_callee(decl: Node, arguments: List[Int]) -> String:
+    mut name := decl.value
+    mut types := extern_signature(name)
+    if is_variadic(decl):
+        # the first word is the result
+        fixed := types.split(" ").len() - 1
+        extra := arguments.slice(fixed, arguments.len()).map(extra_machine_type)
+        name = "{name}.{extra.join(".")}"
+        types = "{types} ... {extra.join(" ")}".trim()
+    called_functions[name] = types
+    called_libraries.add(extern_library(decl))
     return "c." + name
 
 ## the lines that declare the C functions that the program calls.
 pub fn ir_extern_lines() -> List[String]:
-    mut lines: List[String] := []
-    mut libraries: List[String] := []
-    for name in called_functions.keys().sort():
-        lines.push("extern {name} {extern_signature(name)}")
-        library := called_functions[name]
+    lines := called_functions.keys().sort().map(fn(name: String) => "extern {name} {called_functions[name]}")
+    mut links: List[String] := []
+    for library in called_libraries:
         # every program has the C library already
-        if library != "c" and not libraries.contains(library):
-            libraries.push(library)
-    for library in libraries.sort():
-        lines.push("link {library}")
+        if library != "c":
+            links.push("link {library}")
+    lines.extend(links.sort())
     return lines
 
 # how many bits a value takes in the memory that `load` or `store` reaches

@@ -46,6 +46,7 @@ pub fn compile_from_ir_with_options(
     let func_names: HashSet<&str> = functions.iter().map(|f| f.name).collect();
 
     let externs = declare_externs(codegen, &lines)?;
+    let extern_symbols: HashSet<&str> = externs.values().map(|(_, function)| function.symbol()).collect();
     let mut declared_funcs: HashMap<String, FuncId> = HashMap::new();
     let mut string_data: Vec<(String, String)> = Vec::new();
     let mut ir_files: HashMap<u32, String> = HashMap::new();
@@ -232,7 +233,7 @@ pub fn compile_from_ir_with_options(
                     } else {
                         Linkage::Local
                     };
-                    let symbol = if externs.contains_key(&format!("c.{name}")) {
+                    let symbol = if extern_symbols.contains(name) {
                         format!("{GLOBAL_SHADOW_PREFIX}{name}")
                     } else {
                         name.to_string()

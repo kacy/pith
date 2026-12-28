@@ -26,33 +26,59 @@ MACHINE_TYPES := {
 }
 
 pub struct ExternFunction:
-    pub name: String
+    ## what the linker calls it
+    pub symbol: String
     pub result: MachineType
     pub params: List[MachineType]
+    ## how many parameters come before `...`, or none for a function without it
+    fixed: Int? = none
 
 ## read the words of an `extern` line.
 pub fn read_extern(words: List[String]) -> ExternFunction!:
     mut types: List[MachineType] := []
+    mut fixed: Int? := none
     for word in words.slice(2, words.len()):
-        if let known = MACHINE_TYPES.get(word):
+        if word == "...":
+            fixed = types.len() - 1
+        elif let known = MACHINE_TYPES.get(word):
             types.push(known)
         else:
             fail "the C function {words[1]} has the unknown type {word}"
     if types.is_empty():
         fail "the C function {words[1]} has no types"
-    return ExternFunction(name: words[1], result: types[0], params: types.slice(1, types.len()))
+    # the name of one that takes `...` goes on with the types of a call
+    symbol := words[1].split(".")[0]
+    return ExternFunction(symbol: symbol, result: types[0], params: types.slice(1, types.len()), fixed: fixed)
 
 impl ExternFunction:
+    fn declared_params() -> String:
+        fixed := self.params.slice(0, self.fixed.unwrap_or(self.params.len()))
+        mut params := fixed.map(fn(param: MachineType) => param.name + param.attribute)
+        if self.fixed != none:
+            params.push("...")
+        return "({params.join(", ")})"
+
     ## `nobuiltin` keeps every call that the program makes. llvm knows functions such as
     ## `memset` and `free` by name, and would drop a wipe of memory that is freed next.
     pub fn declaration() -> String:
-        params := self.params.map(fn(param: MachineType) => param.name + param.attribute)
-        return "declare {self.result.name} @{self.name}({params.join(", ")}) nobuiltin nounwind nomerge\n"
+        return "declare {self.result.name} @{self.symbol}{self.declared_params()} nobuiltin nounwind nomerge\n"
+
+    ## how a call starts. llvm wants to see the types of a function that takes `...`.
+    pub fn call_start() -> String:
+        types := if self.fixed != none: self.declared_params() + " " else: ""
+        return "call {self.result.name} {types}@{self.symbol}"
 
 test "a C function is declared with its machine types":
     line := "extern f i32 i8 u16 f64 bool i64 f32"
     assert_eq(read_extern(line.split(" "))!.declaration(), "declare i32 @f(i8 signext, i16 zeroext, double, i1 zeroext, i64, float) nobuiltin nounwind nomerge\n")
     assert_eq(read_extern(["extern", "g", "void"])!.declaration(), "declare void @g() nobuiltin nounwind nomerge\n")
+
+test "the types of a call follow the name of a function that takes `...`":
+    printf := read_extern("extern printf.i32.f64 i32 i64 ... i32 f64".split(" "))!
+    assert_eq(printf.declaration(), "declare i32 @printf(i64, ...) nobuiltin nounwind nomerge\n")
+    assert_eq(printf.call_start(), "call i32 (i64, ...) @printf")
+    assert_eq(printf.params.len(), 3)
+    assert_eq(read_extern(["extern", "g", "void"])!.call_start(), "call void @g")
 
 test "an extern line needs known types":
     assert(read_extern(["extern", "f", "i128"]).is_err)

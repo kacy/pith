@@ -30,7 +30,7 @@ pith build tools/pawk/pawk.pith
 These are medians of 9 runs in milliseconds from 2026-12-27 (`81b37144`) on a
 Ryzen 9 9950X, start of the process included. `bench/tools_bench.py` runs the
 programs in turns, writes their output to a pipe, and checks that it matches.
-"LLVM" is the tool built with the experimental LLVM backend. The other programs
+"LLVM" is the tool built with `pith build --release`. The other programs
 are Blood 0.0.23's `bawk2` and GNU awk 5.4.1. The input is a TSV file with
 500,000 rows of 6 columns.
 

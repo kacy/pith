@@ -16,9 +16,9 @@ in [bench/README.md](../bench/README.md). Each benchmark runs next to its Go
 1.27.5 and Rust 1.100.1 ports on a Ryzen 9 9950X, pinned to half of its cores,
 for 5 rounds in turns, and every program prints the same output.
 
-Pith has two backends. Cranelift is the default, and LLVM is an experimental
-one that compiles more slowly and makes faster programs
-([backend/llvm/README.md](../backend/llvm/README.md)). The default build is
+Pith has two backends. Cranelift is the default, and LLVM is the one for
+[release builds](#release-builds): it compiles more slowly and makes faster
+programs. The default build is
 faster than Go on 49 of 63 rows and faster than Rust on 32 of 64 (geometric
 means of 0.52x and 0.77x the time). With LLVM it is 52 of 62 and 35 of 63
 (0.45x and 0.67x). Some rows, as median wall time:
@@ -75,15 +75,51 @@ With the tools, `pawk` is ahead of Blood's `bawk2` on every row, `pjq` is about
 `bjq` is ahead when it prints records. Blood has no ports in the server suites,
 so those tables have Pith, Go and Rust only.
 
+Blood's builds need a CPU with AVX2 by default, and Pith's run on any x86-64 CPU.
+That accounts for little of the gap. With both languages built for the same CPUs,
+Pith's LLVM build takes 1.39 times as long as Blood on average for any x86-64 CPU,
+1.36 times for those with AVX2, and 1.39 times for the benchmark machine's own.
+
+## Release builds
+
+`pith build --release` compiles with LLVM:
+
+    pith build --release app.pith
+
+`pith run`, `pith test` and `pith package build` take the option too. Over 60
+benchmarks, a release build takes 11% less time than a default one on average. It
+is more than 3% faster on 36 of them and more than 3% slower on 4. It also takes
+longer to compile, so the default build is the better one while you work on a
+program.
+
+LLVM is not part of Pith. Install version 19 or later first:
+
+| System | Command |
+|---|---|
+| macOS | `brew install llvm` |
+| Ubuntu 24.04 | `sudo apt install clang-19 llvm-19` |
+| Fedora | `sudo dnf install clang llvm` |
+| Arch Linux | `sudo pacman -S clang llvm` |
+
+Pith looks for LLVM on the path and then in the directories that these packages
+use. Builds without `--release` do not need it.
+
+The LLVM backend is newer than the default one. If a program behaves differently
+with `--release`, that is a bug, and a report is welcome.
+
 ## Which CPUs a build runs on
 
 `pith build` compiles for any CPU of the machine's architecture, so a program
 built on a new machine also runs on an old one. Set `PITH_CPU=native` to use
 every instruction the build machine has. The program then needs that CPU or a
-newer one, and stops with an illegal instruction elsewhere. Most programs gain
-little: tight arithmetic loops and byte-level codecs gain the most.
+newer one, and stops with an illegal instruction elsewhere.
 
     PITH_CPU=native pith build app.pith
+
+Most programs gain little from it. On 2026-12-27, the benchmark suite ran at most
+1% faster on average when the programs and the runtime were built for CPUs with
+AVX2. The runtime already looks for newer instructions when it parses JSON,
+searches text or hashes.
 
 ## A note on how these are measured
 

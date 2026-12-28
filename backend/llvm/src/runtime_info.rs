@@ -128,9 +128,10 @@ pub(crate) fn prelude() -> String {
 
 pub(crate) fn wide_vectors() -> bool {
     #[cfg(target_arch = "x86_64")]
-    return matches!(TargetCpu::from_env(), Ok(TargetCpu::Native)) && std::is_x86_feature_detected!("avx2");
+    let has_wide = std::is_x86_feature_detected!("avx2");
     #[cfg(not(target_arch = "x86_64"))]
-    false
+    let has_wide = false;
+    has_wide && matches!(TargetCpu::from_env(), Ok(TargetCpu::Native))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

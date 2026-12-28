@@ -1,11 +1,10 @@
 //! Top-level CLI command handlers returning structured exit codes / errors
 //! so RAII guards always clean up before process exit.
 
-use crate::args::{print_usage, Command as CliCommand, TestOpts};
+use crate::args::{print_usage, Command as CliCommand, FileArgs, TestOpts};
 use crate::driver::{resolve_driver_for_frontend, stamp_if_ir_driver};
 use crate::pipeline::{
-    compile_to_object, default_exe_path, object_from_ir, readable_source, write_and_link,
-    write_object_and_link,
+    compile_to_object, default_exe_path, object_from_ir, readable_source, write_and_link, write_object_and_link, Backend,
 };
 use crate::temp_run::{child_exit_code, run_temp_paths, TempBuildDir};
 use crate::toolchain::{apply_compiler_env, apply_program_env, find_self_hosted_compiler, run_frontend_capture};
@@ -103,16 +102,16 @@ fn enforce_package_env_flags(target_path: &str) -> Result<(), String> {
 
 pub(crate) fn run(command: CliCommand) -> Result<i32, String> {
     match command {
-        CliCommand::Build { path, output } => {
-            cmd_build(&path, output.as_deref())?;
+        CliCommand::Build(args) => {
+            cmd_build(&args)?;
             Ok(0)
         }
         CliCommand::BuildIr { ir_path, output } => {
             cmd_build_ir(&ir_path, &output)?;
             Ok(0)
         }
-        CliCommand::Run { path } => compile_and_run(&path, None),
-        CliCommand::Test(opts) => compile_and_run(&opts.file, Some(&opts)),
+        CliCommand::Run(args) => compile_and_run(&args.path, args.release, None),
+        CliCommand::Test(opts) => compile_and_run(&opts.file, opts.release, Some(&opts)),
         CliCommand::Frontend(args) => delegate_to_frontend(&args),
         CliCommand::Parse { path } => {
             let ast = readable_source(&path).and_then(|_| run_frontend_capture("parse", &path))?;
@@ -142,18 +141,19 @@ fn finish_build(bytes: &[u8], func_count: usize, exe_path: &str) -> Result<(), S
     Ok(())
 }
 
-/// Compile `path` to an executable at `output`, or next to the source
+/// Compile a file to an executable at its `-o` path, or next to the source
 /// without its `.pith` when no output is given. The object file is written
 /// beside the executable as `<exe>.o`.
-fn cmd_build(path: &str, output: Option<&str>) -> Result<(), String> {
+fn cmd_build(args: &FileArgs) -> Result<(), String> {
+    let path = args.path.as_str();
     enforce_package_env_flags(path)?;
-    let exe_path = output.or_else(|| default_exe_path(path)).ok_or_else(|| {
+    let exe_path = args.output.as_deref().or_else(|| default_exe_path(path)).ok_or_else(|| {
         format!(
             "Error: {} does not end in .pith, so there is no default output name; pass -o <out>",
             path
         )
     })?;
-    let (bytes, func_count) = compile_to_object(path, false)?;
+    let (bytes, func_count) = compile_to_object(path, false, Backend::choose(args.release)?)?;
     finish_build(&bytes, func_count, exe_path)
 }
 
@@ -162,7 +162,7 @@ fn cmd_build(path: &str, output: Option<&str>) -> Result<(), String> {
 fn cmd_build_ir(ir_path: &str, exe_path: &str) -> Result<(), String> {
     let ir_text =
         fs::read_to_string(ir_path).map_err(|e| format!("Error reading {}: {}", ir_path, e))?;
-    let (bytes, func_count) = object_from_ir(&ir_text)?;
+    let (bytes, func_count) = object_from_ir(&ir_text, Backend::choose(false)?)?;
     finish_build(&bytes, func_count, exe_path)
 }
 
@@ -170,9 +170,9 @@ fn cmd_build_ir(ir_path: &str, exe_path: &str) -> Result<(), String> {
 /// binary, run it, and return its exit status. The binary and object are built
 /// in a private directory removed automatically on drop unless
 /// `PITH_KEEP_RUN_ARTIFACTS` is set.
-fn compile_and_run(path: &str, test_opts: Option<&TestOpts>) -> Result<i32, String> {
+fn compile_and_run(path: &str, release: bool, test_opts: Option<&TestOpts>) -> Result<i32, String> {
     enforce_package_env_flags(path)?;
-    let (bytes, _) = compile_to_object(path, test_opts.is_some())?;
+    let (bytes, _) = compile_to_object(path, test_opts.is_some(), Backend::choose(release)?)?;
     let keep_artifacts = env::var("PITH_KEEP_RUN_ARTIFACTS").is_ok();
     let temp_root = env::temp_dir();
     let dir = TempBuildDir::create(&temp_root, keep_artifacts).map_err(|e| {

@@ -60,9 +60,38 @@ fn pack_location(file: Int, line: Int) -> Int:
 fn place_key(function: Int, line: Int, caller: Int) -> Int:
     return (function * LINES + line) * 4194304 + caller
 
-## the module's descriptor, as an llvm or assembler name.
+## the module's descriptor, as an llvm name.
 pub fn descriptor(module: Int) -> String:
     return "\"pith.traces.{module}\""
+
+## the names an object format has for what the tables need.
+struct Format:
+    ## what starts a label that stays out of the object
+    label: String
+    ## what the assembler has before the name of an llvm global
+    global_prefix: String
+    hidden: String
+    ## the section for data with addresses in it, and the one for other constants
+    addresses: String
+    constants: String
+
+fn elf() -> Format:
+    return Format(label: ".L", global_prefix: "", hidden: ".hidden", addresses: ".data.rel.ro,\"aw\",@progbits", constants: ".rodata,\"a\",@progbits")
+
+fn mach_o() -> Format:
+    return Format(label: "L", global_prefix: "_", hidden: ".private_extern", addresses: "__DATA,__const", constants: "__TEXT,__const")
+
+## the format of some assembly, which its first section shows.
+fn format_of(assembly: String) -> Format:
+    for line in lines_of(assembly):
+        if line.starts_with("\t.section") or line.starts_with("\t.text"):
+            return if line.contains("__TEXT,"): mach_o() else: elf()
+    return elf()
+
+impl Format:
+    ## the assembler's name for a module's descriptor.
+    fn descriptor(module: Int) -> String:
+        return "\"{self.global_prefix}pith.traces.{module}\""
 
 impl Sources:
     ## the metadata number of a function's scope.
@@ -113,7 +142,10 @@ impl Sources:
     ## the assembly of a module, with trace tables in place of debug info.
     pub fn tables(assembly: String, module: Int, modules: Int) -> String:
         out := bytes.buffer_with_capacity(assembly.len())
-        tables := new_tables(self)
+        format := format_of(assembly)
+        begins := "{format.label}func_begin"
+        ends := "{format.label}func_end"
+        tables := new_tables(self, format)
         # the comment of the last `.loc`, until some code needs it
         mut pending := ""
         mut is_debug := false
@@ -121,7 +153,7 @@ impl Sources:
             code := line.trim()
             if code.starts_with("."):
                 if code.starts_with(".section"):
-                    is_debug = code.contains(".debug_")
+                    is_debug = code.contains(".debug_") or code.contains("__DWARF,")
                 elif code == ".text" or code == ".data" or code == ".bss":
                     is_debug = false
             if is_debug or code.starts_with(".cfi_") or is_numbered_file(code):
@@ -129,10 +161,10 @@ impl Sources:
             if code.starts_with(".loc"):
                 pending = comment_of(code)
                 continue
-            if code.starts_with(".Lfunc_begin") and code.ends_with(":"):
-                tables.begin(code.substring(12, code.len() - 1))
+            if code.starts_with(begins) and code.ends_with(":"):
+                tables.begin(code.substring(begins.len(), code.len() - 1))
                 pending = ""
-            elif code.starts_with(".Lfunc_end"):
+            elif code.starts_with(ends):
                 tables.end()
             elif pending != "" and stops(code):
                 label := tables.mark(pending)
@@ -144,7 +176,7 @@ impl Sources:
         return out.string()
 
 fn comment_of(code: String) -> String:
-    for sign in ["# ", "// "]:
+    for sign in ["# ", "// ", "; "]:
         at := code.index_of(sign)
         if at >= 0:
             return code.substring(at + sign.len(), code.len())
@@ -204,6 +236,7 @@ impl Strings:
 
 struct Tables:
     sources: Sources
+    format: Format
     symbols: List[Symbol]
     is_open: Bool
     ## for each entry, the place at its label
@@ -212,8 +245,8 @@ struct Tables:
     places: List[Place]
     numbers: Map[Int, Int]
 
-fn new_tables(sources: Sources) -> Tables:
-    return Tables(sources: sources, symbols: [], is_open: false, lines: [], places: [], numbers: {})
+fn new_tables(sources: Sources, format: Format) -> Tables:
+    return Tables(sources: sources, format: format, symbols: [], is_open: false, lines: [], places: [], numbers: {})
 
 impl Tables:
     fn begin(label: String):
@@ -260,7 +293,7 @@ impl Tables:
         if self.lines.len() > symbol.first_line and self.lines[self.lines.len() - 1] == number:
             return ""
         self.lines.push(number)
-        return ".Lpith_at{self.lines.len() - 1}"
+        return "{self.format.label}pith_at{self.lines.len() - 1}"
 
     fn write(out: ByteBuffer, module: Int, modules: Int):
         strings := Strings(text: bytes.buffer(), known: {})
@@ -273,7 +306,9 @@ impl Tables:
         for symbol in self.symbols:
             self.name(symbol.source, strings, names, defined)
 
-        out.write_string_utf8("\t.section\t.data.rel.ro,\"aw\",@progbits\n\t.p2align\t3\n.Lpith_symbols:\n")
+        format := self.format
+        l := format.label
+        out.write_string_utf8("\t.section\t{format.addresses}\n\t.p2align\t3\n{l}pith_symbols:\n")
         mut known := 0
         for symbol in self.symbols:
             if symbol.source < 0:
@@ -282,25 +317,25 @@ impl Tables:
             name := names.get(symbol.source).unwrap_or("0,0")
             at := defined.get(symbol.source).unwrap_or(0)
             label := symbol.label
-            out.write_string_utf8("\t.quad\t.Lfunc_begin{label}\n\t.long\t.Lfunc_end{label}-.Lfunc_begin{label},{name},{at},{symbol.first_line},{symbol.end_line - symbol.first_line}\n")
+            out.write_string_utf8("\t.quad\t{l}func_begin{label}\n\t.long\t{l}func_end{label}-{l}func_begin{label},{name},{at},{symbol.first_line},{symbol.end_line - symbol.first_line}\n")
         mut files: List[String] := []
         for file in self.sources.files:
             files.push("\t.long\t{strings.offset(file)},{file.len()}\n")
-        next := if module + 1 < modules: descriptor(module + 1) else: "0"
-        own := descriptor(module)
-        out.write_string_utf8("\t.globl\t{own}\n\t.hidden\t{own}\n{own}:\n")
-        out.write_string_utf8("\t.quad\t.Lpith_symbols,{known},.Lpith_lines,{self.lines.len()},.Lpith_files,{files.len()}\n")
-        out.write_string_utf8("\t.quad\t.Lpith_strings,{strings.text.len()},.Lpith_places,{self.places.len()},{next}\n")
+        next := if module + 1 < modules: format.descriptor(module + 1) else: "0"
+        own := format.descriptor(module)
+        out.write_string_utf8("\t.globl\t{own}\n\t{format.hidden}\t{own}\n{own}:\n")
+        out.write_string_utf8("\t.quad\t{l}pith_symbols,{known},{l}pith_lines,{self.lines.len()},{l}pith_files,{files.len()}\n")
+        out.write_string_utf8("\t.quad\t{l}pith_strings,{strings.text.len()},{l}pith_places,{self.places.len()},{next}\n")
 
-        out.write_string_utf8("\t.section\t.rodata,\"a\",@progbits\n\t.p2align\t2\n.Lpith_lines:\n")
+        out.write_string_utf8("\t.section\t{format.constants}\n\t.p2align\t2\n{l}pith_lines:\n")
         for symbol in self.symbols:
             for line in symbol.first_line..symbol.end_line:
-                out.write_string_utf8("\t.long\t.Lpith_at{line}-.Lfunc_begin{symbol.label},{self.lines[line]}\n")
-        out.write_string_utf8(".Lpith_places:\n")
+                out.write_string_utf8("\t.long\t{l}pith_at{line}-{l}func_begin{symbol.label},{self.lines[line]}\n")
+        out.write_string_utf8("{l}pith_places:\n")
         for place in self.places:
             name := names.get(place.function).unwrap_or("0,0")
             out.write_string_utf8("\t.long\t{name},{self.location(place, defined)},{place.caller}\n")
-        out.write_string_utf8(".Lpith_files:\n{files.join("")}.Lpith_strings:\n")
+        out.write_string_utf8("{l}pith_files:\n{files.join("")}{l}pith_strings:\n")
         write_byte_lines(out, strings.text.take_bytes())
 
     fn name(function: Int, strings: Strings, names: Map[Int, String], defined: Map[Int, Int]):
@@ -373,3 +408,23 @@ test "trace tables take the place of debug info":
     assert_eq(words_at(text, ".Lpith_places").join(" "), wanted.join(" "))
     # the first of two modules names the second one's tables
     assert(text.contains("\"pith.traces.0\":\n") and text.contains(",\"pith.traces.1\"\n"))
+
+test "trace tables for a mac use its object format":
+    sources := new_sources()
+    sources.files.push("app.pith")
+    sources.functions.push(SourceFunction(name: "main", file: 1, line: 1))
+    code := "\t.build_version macos, 13, 0\n\t.section\t__TEXT,__text,regular,pure_instructions\n_main:                                  ; @main\nLfunc_begin0:\n"
+    debug := "Lfunc_end0:\n\t.section\t__DWARF,__debug_line,regular,debug\n\t.long\t99\n"
+    text := sources.tables("{code}\t.loc\t1 7 0 prologue_end              ; 0:7\n\tbl\t_one\n{debug}", 0, 1)
+    expected := [
+        "{code}Lpith_at0:\n\tbl\t_one\nLfunc_end0:",
+        "\t.section\t__DATA,__const\n\t.p2align\t3\nLpith_symbols:",
+        "\t.quad\tLfunc_begin0\n\t.long\tLfunc_end0-Lfunc_begin0,0,4,{pack_location(1, 1)},0,1",
+        "\t.globl\t\"_pith.traces.0\"\n\t.private_extern\t\"_pith.traces.0\"\n\"_pith.traces.0\":",
+        "\t.quad\tLpith_symbols,1,Lpith_lines,1,Lpith_files,1",
+        "\t.quad\tLpith_strings,12,Lpith_places,1,0",
+        "\t.section\t__TEXT,__const\n\t.p2align\t2\nLpith_lines:\n\t.long\tLpith_at0-Lfunc_begin0,1",
+        "Lpith_places:\n\t.long\t0,4,{pack_location(1, 7)},0\nLpith_files:\n\t.long\t4,8\nLpith_strings:",
+        "\t.byte\t109,97,105,110,97,112,112,46,112,105,116,104\n"
+    ].join("\n")
+    assert_eq(text, expected)

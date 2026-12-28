@@ -1,11 +1,11 @@
-use crate::args::{file_args, parse_args, ArgError, Command, TestOpts};
+use crate::args::{file_args, parse_args, ArgError, Command, FileArgs, TestOpts};
 use crate::driver::{
     driver_abi_path, ir_driver_older_than_seed, ir_driver_staleness, ir_runtime_abi,
     seed_runtime_abi, stamp_if_ir_driver,
 };
 use crate::pipeline::{
     check_readable_file, default_exe_path, driver_failure_message, object_from_ir,
-    validate_combined_ir_contract,
+    validate_combined_ir_contract, Backend,
 };
 use crate::pith_program::is_stale;
 use crate::temp_run::{create_private_dir, run_temp_paths, TempBuildDir};
@@ -102,7 +102,7 @@ fn the_seed_records_its_runtime_abi_on_its_first_line() {
 #[test]
 fn ir_for_another_runtime_abi_is_refused() {
     let ir = "runtime_abi 0000000000000000\nfunc main 0 int\niconst 1 0\nret 1\nendfunc\n";
-    let err = object_from_ir(ir).expect_err("another table must be refused");
+    let err = object_from_ir(ir, Backend::Cranelift).expect_err("another table must be refused");
     assert!(
         err.contains("compiled against runtime ABI 0000000000000000"),
         "{err}"
@@ -111,7 +111,7 @@ fn ir_for_another_runtime_abi_is_refused() {
         "runtime_abi {}\nfunc main 0 int\niconst 1 0\nret 1\nendfunc\n",
         RUNTIME_ABI
     );
-    assert!(object_from_ir(&ir).is_ok());
+    assert!(object_from_ir(&ir, Backend::Cranelift).is_ok());
 }
 
 #[test]
@@ -129,15 +129,20 @@ fn the_default_output_strips_only_the_trailing_extension() {
 }
 
 #[test]
-fn build_takes_one_file_and_an_output_path() {
+fn build_takes_one_file_an_output_path_and_release() {
     let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
     let parsed = |list: &[&str], output: bool| file_args("build", &args(list), output);
-    let ok = |path: &str, out: Option<&str>| Ok((path.to_string(), out.map(str::to_string)));
+    let ok = |path: &str, out: Option<&str>| {
+        Ok(FileArgs { path: path.to_string(), output: out.map(str::to_string), release: false })
+    };
 
     assert_eq!(parsed(&["a.pith"], true), ok("a.pith", None));
     assert_eq!(parsed(&["a.pith", "-o", "out"], true), ok("a.pith", Some("out")));
     assert_eq!(parsed(&["-o", "out", "a.pith"], true), ok("a.pith", Some("out")));
     assert_eq!(parsed(&["-"], true), ok("-", None));
+    for list in [&["--release", "a.pith", "-o", "out"], &["a.pith", "-o", "out", "--release"]] {
+        assert_eq!(parsed(list, true), ok("a.pith", Some("out")).map(|args: FileArgs| FileArgs { release: true, ..args }));
+    }
 
     let err = |list: &[&str], output: bool| parsed(list, output).unwrap_err();
     assert_eq!(err(&[], true), "build requires a file argument");
@@ -147,8 +152,8 @@ fn build_takes_one_file_and_an_output_path() {
         "-o is given more than once"
     );
     assert_eq!(
-        err(&["a.pith", "--release"], true),
-        "unknown option '--release' for build"
+        err(&["a.pith", "--fast"], true),
+        "unknown option '--fast' for build"
     );
     assert_eq!(
         err(&["a.pith", "-o", "x"], false),
@@ -158,6 +163,20 @@ fn build_takes_one_file_and_an_output_path() {
         err(&["a.pith", "b.pith"], true),
         "build takes one file, and 'b.pith' is a second one"
     );
+}
+
+#[test]
+fn release_means_llvm_and_the_setting_decides_otherwise() {
+    let choose = Backend::from_setting;
+    for setting in [None, Some(""), Some("cranelift")] {
+        assert_eq!(choose(false, setting), Ok(Backend::Cranelift));
+        assert_eq!(choose(true, setting), Ok(Backend::Llvm));
+    }
+    for release in [false, true] {
+        assert_eq!(choose(release, Some("llvm")), Ok(Backend::Llvm));
+        assert_eq!(choose(release, Some("llvm-rust")), Ok(Backend::LlvmRust));
+        assert!(choose(release, Some("llmv")).is_err());
+    }
 }
 
 #[test]
@@ -184,6 +203,7 @@ fn parse_test_command_options_without_mutating_env() {
             selected_tags: vec!["fast".to_string(), "unit".to_string()],
             excluded_tags: vec!["slow".to_string()],
             json: true,
+            release: false,
         })
     );
     assert_eq!(
@@ -285,25 +305,29 @@ fn zero_arg_commands_use_manifest_root_when_present() {
     let default = Some("src/main.pith");
     assert_eq!(
         crate::args::parse_args_with_default(&argv(&["pith", "build", "-o", "app"]), default),
-        Ok(Command::Build {
+        Ok(Command::Build(FileArgs {
             path: "src/main.pith".to_string(),
             output: Some("app".to_string()),
-        })
+            release: false,
+        }))
     );
     assert_eq!(
-        crate::args::parse_args_with_default(&argv(&["pith", "run"]), default),
-        Ok(Command::Run {
+        crate::args::parse_args_with_default(&argv(&["pith", "run", "--release"]), default),
+        Ok(Command::Run(FileArgs {
             path: "src/main.pith".to_string(),
-        })
+            output: None,
+            release: true,
+        }))
     );
     assert_eq!(
-        crate::args::parse_args_with_default(&argv(&["pith", "test", "--json"]), default),
+        crate::args::parse_args_with_default(&argv(&["pith", "test", "--json", "--release"]), default),
         Ok(Command::Test(TestOpts {
             file: "src/main.pith".to_string(),
             filter: None,
             selected_tags: vec![],
             excluded_tags: vec![],
             json: true,
+            release: true,
         }))
     );
     assert_eq!(

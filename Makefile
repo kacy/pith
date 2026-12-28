@@ -2072,10 +2072,17 @@ cli-regressions-only:
 	set -e; \
 	if [ $$status -eq 0 ] && [ "$$("$$tmpdir/out/named")" = "nested" ]; then pass=$$((pass+1)); echo "ok   build -o names the executable"; else echo "FAIL build -o"; echo "$$out"; fail=$$((fail+1)); fi; \
 	set +e; \
-	out=$$(./target/release/pith build "$$tmpdir/dir.pith/hello.pith" --release 2>&1); \
+	out=$$(./target/release/pith build --release "$$tmpdir/dir.pith/hello.pith" -o "$$tmpdir/out/release" 2>&1); \
 	status=$$?; \
 	set -e; \
-	if [ $$status -ne 0 ] && echo "$$out" | grep -q "unknown option '--release' for build"; then pass=$$((pass+1)); echo "ok   build refuses an unknown option"; else echo "FAIL build unknown option"; echo "$$out"; fail=$$((fail+1)); fi; \
+	if [ $$status -eq 0 ] && [ "$$("$$tmpdir/out/release")" = "nested" ]; then pass=$$((pass+1)); echo "ok   build --release"; \
+	elif [ $$status -ne 0 ] && echo "$$out" | grep -q "needs LLVM .* or later, and it was not found"; then pass=$$((pass+1)); echo "ok   build --release says that llvm is missing"; \
+	else echo "FAIL build --release"; echo "$$out"; fail=$$((fail+1)); fi; \
+	set +e; \
+	out=$$(./target/release/pith build "$$tmpdir/dir.pith/hello.pith" --relase 2>&1); \
+	status=$$?; \
+	set -e; \
+	if [ $$status -ne 0 ] && echo "$$out" | grep -q "unknown option '--relase' for build"; then pass=$$((pass+1)); echo "ok   build refuses an unknown option"; else echo "FAIL build unknown option"; echo "$$out"; fail=$$((fail+1)); fi; \
 	set +e; \
 	out=$$(./target/release/pith run "$$tmpdir/dir.pith/hello.pith" -o x 2>&1); \
 	status=$$?; \

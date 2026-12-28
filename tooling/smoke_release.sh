@@ -37,7 +37,7 @@ test "$(./hello)" = "hello, PITH"
 pith test hello.pith
 PITH_CHECK_COUNTS=1 pith build hello.pith 2>&1 | grep -q "^count check: [1-9]"
 if [ "${SMOKE_LLVM:-}" = 1 ]; then
-    test "$(PITH_BACKEND=llvm pith run hello.pith)" = "hello, PITH"
+    test "$(pith run --release hello.pith)" = "hello, PITH"
 fi
 pith fmt hello.pith > /dev/null
 pith lint hello.pith > /dev/null

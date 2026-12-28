@@ -30,9 +30,9 @@ stable than time columns and carry most of the signal here.
 ## The full suite (2026-12-27)
 
 This sweep runs Pith with both of its backends against Go, Rust, C, C++ and
-Blood. Cranelift is the default backend. LLVM is an experimental one for
-release builds ([backend/llvm/README.md](../backend/llvm/README.md)). The sweep
-from 2026-12-24 is in [history.md](history.md).
+Blood. Cranelift is the default backend, and LLVM is the one that
+`pith build --release` uses. The sweep from 2026-12-24 is in
+[history.md](history.md).
 
 ### Setup
 
@@ -247,6 +247,17 @@ through LLVM. These rows, the tools and the compile times below were run again a
 
 (e) Blood's time varies on this row. In 11 more rounds it took 179 ms, and
 LLVM's build 211 ms.
+
+Blood's default is `x86-64-v3`, which needs AVX2, and Pith's is any x86-64 CPU.
+The choice makes little difference. These are geometric means of the 16 rows
+without `tight_loop`, from 7 rounds on 2026-12-27:
+
+| both languages built for | LLVM/Blood |
+|---|---:|
+| any x86-64 CPU | 1.39x |
+| `x86-64-v3` | 1.36x |
+| the benchmark machine's CPU | 1.39x |
+| each language's default | 1.37x |
 
 Cranelift's build is faster than Blood on `tight_loop` and level with it on
 `map_update/string_100k`. LLVM's is within 12% of Blood on 6 of the 16 rows that

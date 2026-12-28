@@ -9,6 +9,9 @@ pith build main.pith -o lookout
 On Linux you get a 4.6 MB file that depends on the system C library and nothing
 else you'd notice. Copy it to a server together with `sites.txt` and start it.
 
+If you have LLVM installed, `pith build --release` takes longer and makes a faster
+program. [Release builds](../performance.md#release-builds) has the details.
+
 This chapter is about what it does from then on.
 
 ## A bug in one request

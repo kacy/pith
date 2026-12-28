@@ -5,15 +5,24 @@ use std::process::Command as ProcessCommand;
 /// Parsed CLI command ready for execution.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
-    Build { path: String, output: Option<String> },
+    Build(FileArgs),
     BuildIr { ir_path: String, output: String },
-    Run { path: String },
+    Run(FileArgs),
     Test(TestOpts),
     Frontend(Vec<String>),
     Parse { path: String },
     Lex { path: String },
     Version,
     Help,
+}
+
+/// What `pith build` and `pith run` accept.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct FileArgs {
+    pub(crate) path: String,
+    pub(crate) output: Option<String>,
+    /// `--release`: compile with LLVM
+    pub(crate) release: bool,
 }
 
 /// Options accepted by `pith test`.
@@ -24,6 +33,7 @@ pub(crate) struct TestOpts {
     pub(crate) selected_tags: Vec<String>,
     pub(crate) excluded_tags: Vec<String>,
     pub(crate) json: bool,
+    pub(crate) release: bool,
 }
 
 impl TestOpts {
@@ -68,12 +78,9 @@ pub(crate) fn parse_args_with_default(
     }
 
     match args[1].as_str() {
-        "build" => {
-            let (path, output) =
-                file_args_with_default("build", &args[2..], true, default_file)
-                    .map_err(ArgError::Usage)?;
-            Ok(Command::Build { path, output })
-        }
+        "build" => file_args_with_default("build", &args[2..], true, default_file)
+            .map(Command::Build)
+            .map_err(ArgError::Usage),
         "build-ir" => {
             if args.len() < 4 {
                 return Err(ArgError::Raw(
@@ -85,11 +92,9 @@ pub(crate) fn parse_args_with_default(
                 output: args[3].clone(),
             })
         }
-        "run" => {
-            let (path, _) = file_args_with_default("run", &args[2..], false, default_file)
-                .map_err(ArgError::Usage)?;
-            Ok(Command::Run { path })
-        }
+        "run" => file_args_with_default("run", &args[2..], false, default_file)
+            .map(Command::Run)
+            .map_err(ArgError::Usage),
         "test" => parse_test_args(&args[2..], default_file).map(Command::Test),
         "check" => {
             let mut forwarded = args[1..].to_vec();
@@ -139,14 +144,15 @@ fn require_file_arg(args: &[String], command: &str) -> Result<(), ArgError> {
 /// `--filter <substr>` (or `--filter=<substr>`) runs only the tests whose name
 /// contains the substring; `--tag`/`--exclude-tag` select and exclude by the
 /// labels a `test` block carries, and repeat to name more than one; `--json`
-/// reports one record per result rather than prose. Options may come before or
-/// after the file.
+/// reports one record per result rather than prose; `--release` compiles with
+/// LLVM. Options may come before or after the file.
 fn parse_test_args(args: &[String], default_file: Option<&str>) -> Result<TestOpts, ArgError> {
     let mut file: Option<String> = None;
     let mut filter: Option<String> = None;
     let mut selected_tags: Vec<String> = Vec::new();
     let mut excluded_tags: Vec<String> = Vec::new();
     let mut json = false;
+    let mut release = false;
     let mut iter = args.iter();
 
     while let Some(arg) = iter.next() {
@@ -165,6 +171,7 @@ fn parse_test_args(args: &[String], default_file: Option<&str>) -> Result<TestOp
             "--tag" => selected_tags.push(take_val()?),
             "--exclude-tag" => excluded_tags.push(take_val()?),
             "--json" if inline_val.is_none() => json = true,
+            "--release" if inline_val.is_none() => release = true,
             _ if file.is_none() && !arg.starts_with('-') => file = Some(arg.clone()),
             _ => return Err(ArgError::Usage(unexpected_arg("test", arg))),
         }
@@ -179,6 +186,7 @@ fn parse_test_args(args: &[String], default_file: Option<&str>) -> Result<TestOp
         selected_tags,
         excluded_tags,
         json,
+        release,
     })
 }
 
@@ -192,16 +200,16 @@ pub(crate) fn unexpected_arg(command: &str, arg: &str) -> String {
     }
 }
 
-/// The source file and the `-o` output path of `command`, whose arguments
-/// after the command name are `args`. `-o <path>` is accepted before or after
-/// the file when `takes_output` is set. Anything else returns an error, so a
-/// misspelled option is reported rather than ignored.
+/// The source file and the options of `command`, whose arguments after the
+/// command name are `args`. `--release` is accepted before or after the file,
+/// and so is `-o <path>` when `takes_output` is set. Anything else returns an
+/// error, so a misspelled option is reported rather than ignored.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn file_args(
     command: &str,
     args: &[String],
     takes_output: bool,
-) -> Result<(String, Option<String>), String> {
+) -> Result<FileArgs, String> {
     file_args_with_default(command, args, takes_output, None)
 }
 
@@ -210,9 +218,10 @@ fn file_args_with_default(
     args: &[String],
     takes_output: bool,
     default_file: Option<&str>,
-) -> Result<(String, Option<String>), String> {
+) -> Result<FileArgs, String> {
     let mut path = None;
     let mut output = None;
+    let mut release = false;
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
@@ -224,6 +233,11 @@ fn file_args_with_default(
             i += 2;
             continue;
         }
+        if arg == "--release" {
+            release = true;
+            i += 1;
+            continue;
+        }
         if path.is_some() || (arg.starts_with('-') && arg.len() > 1) {
             return Err(unexpected_arg(command, arg));
         }
@@ -233,18 +247,19 @@ fn file_args_with_default(
     let path = path
         .or_else(|| default_file.map(|s| s.to_string()))
         .ok_or_else(|| format!("{} requires a file argument", command))?;
-    Ok((path, output))
+    Ok(FileArgs { path, output, release })
 }
 
 pub(crate) fn print_usage() {
     println!("Usage: pith <command> [args...]");
     println!();
     println!("Commands:");
-    println!("  build [file.pith] [-o <out>]  Compile .pith file (or package root) to native binary");
+    println!("  build [file.pith] [-o <out>] [--release]  Compile .pith file (or package root) to native binary");
     println!("  build-ir <file.ir> <out>  Compile combined IR text to a native binary");
     println!("  run [file.pith]      Compile and run immediately (defaults to pith.toml root)");
     println!("  test [file.pith]     Compile and run tests (defaults to pith.toml root)");
     println!("      [--filter <substr>] [--tag <name>] [--exclude-tag <name>] [--json]");
+    println!("      build, run and test take --release, which compiles with LLVM: faster programs, slower builds. It needs LLVM 19 or later");
     println!("  check [file.pith]    Type-check without generating code (defaults to pith.toml root)");
     println!("  fmt [args...]      Format source files");
     println!("  lint [args...]     Lint source files");
@@ -265,7 +280,7 @@ pub(crate) fn print_usage() {
     println!("  PITH_SELF_HOST    Path to self-hosted compiler (default: compiler/pith_main in this checkout)");
     println!("  PITH_IR_DRIVER    Path to the IR driver (default: compiler/ir_driver in this checkout)");
     println!("  PITH_DUMP_IR      Path to dump combined IR text (for debugging)");
-    println!("  PITH_BACKEND      Set to llvm to compile with LLVM, for faster programs and slower builds (default: cranelift)");
+    println!("  PITH_BACKEND      The backend for builds without --release: cranelift, or llvm as with --release (default: cranelift)");
     println!("  PITH_CPU          Set to native to compile for this machine's CPU only (default: baseline, any CPU of this architecture)");
     println!("  PITH_HASH_SEED    A number that fixes the order maps and sets iterate in (default: random per run)");
 }

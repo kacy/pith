@@ -39,7 +39,7 @@ pith build tools/pgrep/pgrep.pith
 These are medians of 9 runs in milliseconds from 2026-12-27 (`81b37144`) on a
 Ryzen 9 9950X, start of the process included. `bench/tools_bench.py` runs the
 programs in turns, writes their output to a pipe, and checks that it matches.
-"LLVM" is the tool built with the experimental LLVM backend. The other programs
+"LLVM" is the tool built with `pith build --release`. The other programs
 are Blood 0.0.23's `bgrep`, ripgrep 16.0.0 and GNU grep 3.12. All of them
 search hidden and ignored files too, and the log has 100 MB.
 

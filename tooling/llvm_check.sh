@@ -36,12 +36,21 @@ suite build make --no-print-directory build-corpus-bins-only
 suite corpus make --no-print-directory verify-green-corpus-only
 suite aborts bash tooling/abort_goldens.sh
 suite green make --no-print-directory green-tests
-suite leaks make --no-print-directory leak-check-only
+if [ -r /proc/self/status ]; then
+  suite leaks make --no-print-directory leak-check-only
+else
+  echo "skip the leak check: it reads /proc"
+fi
 
-# whether the default backend gets this corpus case wrong as well, which makes
-# it a problem with the machine
+# whether the default backend gets this case wrong as well, which makes it a
+# problem with the machine
 fails_anyway() {
-  [ -f "tests/cases/$1.pith" ] || return 1
+  if [ ! -f "tests/cases/$1.pith" ]; then
+    [ -f "$work/aborts-default" ] ||
+      PITH_BACKEND=cranelift bash tooling/abort_goldens.sh >"$work/aborts-default" 2>&1 || true
+    grep -q "^FAIL $1\b" "$work/aborts-default"
+    return
+  fi
   local out
   out=$(PITH_BACKEND=cranelift timeout 60 ./target/release/pith run "tests/cases/$1.pith" 2>/dev/null) || true
   [ "$out" != "$(cat "tests/expected/$1.txt")" ]

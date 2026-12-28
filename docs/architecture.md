@@ -4,7 +4,7 @@
 
 The compiler is written in Pith. It hands text IR to one of two backends:
 Cranelift, which is the default and compiles quickly, or LLVM, which takes longer
-and produces faster code. `PITH_BACKEND=llvm` selects LLVM.
+and produces faster code. `pith build --release` uses LLVM.
 
 | Folder | Written in | What it holds |
 |---|---|---|

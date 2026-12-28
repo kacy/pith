@@ -113,7 +113,8 @@ It is short, and it builds one program from the first line to a running server.
 Pith is in the same range as Go and Rust on most of the project's benchmark
 suite, and behind on some of it. These are median wall times from 2026-12-27 on
 a Ryzen 9 9950X, pinned to eight cores (16 hardware threads). "Pith" is the
-default build, and "Pith with LLVM" is the experimental LLVM backend:
+default build, and "Pith with LLVM" is `pith build --release`, which needs LLVM
+installed ([docs/performance.md](docs/performance.md#release-builds)):
 
 | Workload | Pith | Pith with LLVM | Go | Rust |
 |---|---:|---:|---:|---:|
@@ -192,7 +193,7 @@ Pith. After that, everything rebuilds from source.
 | Command | What it does |
 |---|---|
 | `pith run <file>` | Compile and run |
-| `pith build <file>` | Compile to a native binary |
+| `pith build <file>` | Compile to a native binary; `--release` for a faster one, with LLVM |
 | `pith test <file>` | Run `test` blocks |
 | `pith check <file>` | Type check |
 | `pith fmt <file>` | Format; `--check` to verify |

@@ -1,7 +1,7 @@
 //! `ir_driver` discovery, ABI/seed staleness verification, atomic `.abi`
 //! stamping, and bootstrap from the tracked IR seed.
 
-use crate::pipeline::{object_from_ir, write_object_and_link};
+use crate::pipeline::{object_from_ir, write_object_and_link, Backend};
 use crate::toolchain::{checkout_root, compiler_dirs, installed_lib, program_from_env};
 use pith_backend_shared::runtime_table::RUNTIME_ABI;
 use std::env;
@@ -210,7 +210,7 @@ pub(crate) fn bootstrap_ir_driver_from_seed() -> Result<String, String> {
         eprintln!("building ir_driver from {}", seed);
         let ir_text = fs::read_to_string(&seed).map_err(|e| format!("read {}: {}", seed, e))?;
         let (bytes, _) =
-            object_from_ir(&ir_text).map_err(|e| format!("seed build failed: {}", e))?;
+            object_from_ir(&ir_text, Backend::Cranelift).map_err(|e| format!("seed build failed: {}", e))?;
         // link under a per-process name and rename into place, so parallel
         // builds never run a half-written binary
         let tmp = format!("{}/ir_driver.{}", dir, std::process::id());

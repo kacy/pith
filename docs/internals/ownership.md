@@ -117,6 +117,9 @@ Variables:
   a continue leaves it to the next pass through the match. Without the pin,
   `match h.c: x => h.c = other` freed `x` while the arm still read it. A
   match whose arms keep storage pays nothing.
+- The names in a variant or a struct pattern each take a count, which the exit
+  cleanup releases. A struct's field needs one because the arm can assign to it:
+  in `match p: Person(name: n) => p.name = other`, `n` outlives the field's value.
 - A match owns a subject that nothing else holds: a call's result, a literal
   such as `match (mode, load(i))`, or a joined string
   (`ir_match_subject_is_owned`). It releases the subject when the arm ends. If

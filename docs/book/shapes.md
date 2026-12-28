@@ -103,6 +103,31 @@ enum Status:
 
 `match` also takes numbers, ranges like `500..=599`, and conditions.
 
+It can look inside a struct too. Write the pattern the way you'd make the
+struct, either with every field in order or with the names of the fields you care
+about:
+
+```pith
+struct Site:
+    name: String
+    slow_after: Int
+
+fn patience(site: Site) -> String:
+    match site:
+        Site(slow_after: 0) => "none"
+        Site(name: "shop") => "plenty, it's the shop"
+        Site(name, limit) => "{name} gets {limit} ms"
+
+fn main():
+    print(patience(Site("shop", 900)))
+    print(patience(Site("blog", 500)))
+```
+
+```
+plenty, it's the shop
+blog gets 500 ms
+```
+
 ## Methods
 
 Functions that belong to a type go in an `impl` block, and reach the value

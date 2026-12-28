@@ -246,6 +246,15 @@ error[E212]: Color has no variant 'Teal'
 
 A pattern has the wrong number of fields for the enum variant, or
 `(a, b) := value` has a different number of names than the tuple has elements.
+A struct pattern without field names needs a pattern for every field. To test
+only some of them, name them:
+
+```
+error[E213]: Point has 2 fields, but pattern has 1
+  34 |         Point(1) => print("too few")
+               ^
+  fix: name the fields to test, as in Point(x: ...)
+```
 
 ### E214: reserved
 
@@ -476,7 +485,8 @@ alternatives bind different names or types (`Shape.Size(n) | Shape.Dot`
 would leave `n` unset when `Dot` matched), `(a, b) := value` with a value that
 is not a tuple, a range pattern against a `Float`
 subject, or a range pattern bound that is mutable, a parameter, or not a
-compile-time integer constant.
+compile-time integer constant. A struct pattern can't test a `weak` field: read
+the field first, and match its value.
 
 ```
 error[E228]: 'Red' is a variant of Color, but a bare name in a pattern is a binding that matches every value
@@ -661,8 +671,9 @@ and named fields (`Point: cannot mix positional and named fields`).
 
 ### E245: invalid if let / while let pattern
 
-`if let`, `elif let`, and `while let` take a variant pattern (which destructures
-like a match arm) or a bare binding (which unwraps an optional subject).
+`if let`, `elif let`, and `while let` take a variant or a struct pattern (which
+destructures like a match arm) or a bare binding (which unwraps an optional
+subject).
 Anything else (a literal pattern, or a bare binding against a non-optional) is
 rejected.
 

@@ -23,10 +23,12 @@ edges](book/rough-edges.md).
   integer, with `|` and guards. A variable, a parameter or a `Float` is an error (E228).
   For a limit you only know at run time, use a guard: `n if n < limit => ...`.
 - **`while let` is a statement**. `if let` can also be an expression, if it has an
-  `else`. Both take a variant pattern or a name for an optional's value. A literal, as
-  in `if let 3 = f():`, is E245. For an optional enum,
+  `else`. Both take a variant pattern, a struct pattern or a name for an optional's
+  value. A literal, as in `if let 3 = f():`, is E245. For an optional enum or struct,
   `if let Shape.Circle(r) = maybe_shape:` looks inside the optional for you, and so does
   `match`, which needs a `none` arm.
+- **A struct pattern takes no lock**. It can't read a field declared in a `guard` block
+  (E271) or a `weak` field (E228). Read the field first, and match its value.
 - **An unannotated `none` takes its type from the first assignment**. After
   `mut x := none` and `x = 5`, `x` is an `Int?`, and `x = "s"` is an error. If the first
   assignment is far away, write the type yourself.

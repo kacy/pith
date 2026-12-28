@@ -22,7 +22,7 @@ from ir_collections_ops import ir_for_loop_item_call_name, ir_for_loop_item_retu
 from ir_match_emit import ir_emit_match_bindings, ir_emit_match_cond
 from ir_type_infer import ir_binary_op_is_comparison, ir_call_returns_pair, ir_extract_param_type, ir_infer_type, ir_int_op, ir_is_pair_builtin, ir_kind_is_owned_optional_payload, ir_legacy_call_result_wraps, ir_lookup_impl_method_name, ir_param_count, ir_plain_compare_operand_ok, ir_substitute_type_name, ir_temp_name, ir_tuple_elem_kind
 from ir_analysis import ir_ident_is_function_value, ir_optional_tuple_payload_kind
-from ir_rc_lifecycle import ir_attach_result_box_dtor, ir_attach_result_box_dtor_for_tid, ir_emit_result_box_release, ir_expr_is_borrowed, ir_extraction_retains, ir_let_unwraps_variant, ir_name_is_weak_read, ir_optional_subject_is_owned, ir_rc_local_kind, ir_release_owned_operand, ir_release_owned_optional_operand
+from ir_rc_lifecycle import ir_attach_result_box_dtor, ir_attach_result_box_dtor_for_tid, ir_emit_result_box_release, ir_expr_is_borrowed, ir_extraction_retains, ir_let_unwraps_payload, ir_name_is_weak_read, ir_optional_subject_is_owned, ir_rc_local_kind, ir_release_owned_operand, ir_release_owned_optional_operand
 from ir_count_marks import ir_count_mark_kind, ir_emit_count_marks
 
 # build a Some that owns its payload. the payload arrives owned either way: a
@@ -1144,7 +1144,7 @@ pub fn ir_emit_let_cond(pat_idx: Int, subj_r: Int, subj_idx: Int) -> Int:
         r := ir_reg()
         ir_emit_optional_none_compare(r, "neq", subj_r)
         return r
-    if ir_let_unwraps_variant(pat_idx, subj_idx):
+    if ir_let_unwraps_payload(pat_idx, subj_idx):
         # a variant pattern on an optional enum matches only a some whose
         # payload is that variant. a none's payload reads as 0, which is no
         # enum to test, so the variant test runs on the some branch only.
@@ -1168,7 +1168,7 @@ pub fn ir_emit_let_cond(pat_idx: Int, subj_r: Int, subj_idx: Int) -> Int:
 ## emit let bindings.
 pub fn ir_emit_let_bindings(pat_idx: Int, subj_r: Int, subj_idx: Int):
     pat := get_node(pat_idx)
-    if ir_let_unwraps_variant(pat_idx, subj_idx):
+    if ir_let_unwraps_payload(pat_idx, subj_idx):
         # the payload is a borrow of the shell; the match binders give each
         # rc binding its own count, as they do on a plain enum subject
         payload_r := ir_optional_value_field(subj_r, c_get_expr_type(subj_idx))

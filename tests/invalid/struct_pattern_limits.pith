@@ -1,0 +1,67 @@
+# a struct pattern names a struct of the subject's type, and fields that exist, are
+# visible and take no more than a plain read
+
+from support.struct_pattern_parts import Vault
+
+struct Point:
+    x: Int
+    y: Int
+
+struct Size:
+    x: Int
+    y: Int
+
+struct Tree:
+    name: String
+    weak parent: Tree? = none
+
+struct Counter:
+    mu: Mutex
+    guard mu:
+        count: Int
+
+enum Side:
+    Left
+    Right
+
+struct Turn:
+    side: Side
+    sharp: Bool
+
+fn point(p: Point):
+    match p:
+        Size(x: 0) => print("another struct")
+        Point(1) => print("too few")
+        Point(z: 1) => print("no such field")
+        Point(x: 1, x: 2) => print("twice")
+        Point(x: 1, 2) => print("mixed")
+        Point(x: "a") => print("another type")
+        Side(1) => print("an enum")
+        Nowhere(1) => print("unknown")
+        _ => print("any other")
+
+fn fields(tree: Tree, counter: Counter, vault: Vault):
+    match tree:
+        Tree(parent: none) => print("root")
+        _ => print("child")
+    match counter:
+        Counter(count: 0) => print("zero")
+        _ => print("some")
+    match vault:
+        Vault(code: 1) => print("open")
+        Vault(name: name) => print(name)
+
+fn covered(turn: Turn, maybe: Point?):
+    match turn:
+        Turn(Side.Left, _) => print("left")
+        Turn(side: Side.Right, sharp: true) => print("sharp right")
+    match maybe:
+        Point(x: 0) => print("on the axis")
+        none => print("none")
+    match maybe:
+        Point(x, y) => print("{x} {y}")
+    if let Point(x: 1) = 3:
+        print("a number")
+
+fn main():
+    point(Point(1, 2))

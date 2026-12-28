@@ -1562,6 +1562,26 @@ fn parse_range_bound() -> Int:
     expect("int_lit")
     return add_leaf_from_mark("pat_int", val, mark)
 
+# the patterns in the brackets of a tuple, a variant or a struct, up to the `)`.
+# a struct pattern may name its fields, as in `Point(x: 0)`.
+fn parse_pattern_list(may_name_fields: Bool) -> List[Int]:
+    expect("lparen")
+    mut patterns: List[Int] := []
+    if not check("rparen"):
+        patterns.push(parse_listed_pattern(may_name_fields))
+        while match_tok("comma"):
+            patterns.push(parse_listed_pattern(may_name_fields))
+    expect("rparen")
+    return patterns
+
+fn parse_listed_pattern(may_name_fields: Bool) -> Int:
+    if not may_name_fields or not check("identifier") or _peek_ahead_kind(1) != "colon":
+        return parse_pattern_alternatives()
+    mark := current_token_position
+    field := advance_token()
+    expect("colon")
+    return add_node_from_mark("pat_field", field.value, [parse_pattern_alternatives()], mark)
+
 fn parse_pattern_nested() -> Int:
     # token via _cur_tok_kind/_cur_tok_value
     mark := current_token_position
@@ -1643,6 +1663,12 @@ fn parse_pattern_nested() -> Int:
             hi_node := parse_range_bound()
             mut range_children: List[Int] := [lo_node, hi_node]
             return add_node_from_mark("pat_range", range_kind, range_children, mark)
+        # struct pattern: Type(fields)
+        if check("lparen"):
+            mut struct_name := type_tok.value
+            if from_import_renames.contains_key(struct_name):
+                struct_name = from_import_alias_receiver(struct_name) + "." + from_import_renames[struct_name]
+            return add_node_from_mark("pat_struct", struct_name, parse_pattern_list(true), mark)
         # variant pattern: Type.Variant or Type.Variant(fields), with the
         # enum optionally named through a module alias: alias.Type.Variant;
         # or module-qualified constant range pattern: `mod.LO..=mod.HI`
@@ -1659,6 +1685,9 @@ fn parse_pattern_nested() -> Int:
                 hi_node := parse_range_bound()
                 mut range_children: List[Int] := [lo_node, hi_node]
                 return add_node_from_mark("pat_range", range_kind, range_children, mark)
+            # a struct named through a module alias: alias.Type(fields)
+            if check("lparen") and import_aliases.contains_key(type_tok.value):
+                return add_node_from_mark("pat_struct", type_tok.value + "." + variant_tok.value, parse_pattern_list(true), mark)
             mut enum_name := type_tok.value
             if check("dot"):
                 # the first name was a module alias: keep it on the enum, so
@@ -1669,34 +1698,17 @@ fn parse_pattern_nested() -> Int:
             elif from_import_renames.contains_key(enum_name):
                 enum_name = from_import_alias_receiver(enum_name) + "." + from_import_renames[enum_name]
 
+            mut fields: List[Int] := []
             if check("lparen"):
-                advance_token()
-                mut fields: List[Int] := []
-                if not check("rparen"):
-                    fields.push(parse_pattern_alternatives())
-                    while match_tok("comma"):
-                        fields.push(parse_pattern_alternatives())
-                expect("rparen")
-                pat := add_node_from_mark("pat_variant", enum_name + "." + variant_tok.value, fields, mark)
-                set_node_name_position(pat, variant_tok.line, variant_tok.column)
-                return pat
-
-            mut empty: List[Int] := []
-            pat := add_node_from_mark("pat_variant", enum_name + "." + variant_tok.value, empty, mark)
+                fields = parse_pattern_list(false)
+            pat := add_node_from_mark("pat_variant", enum_name + "." + variant_tok.value, fields, mark)
             set_node_name_position(pat, variant_tok.line, variant_tok.column)
             return pat
 
         return add_leaf_with_position("pat_binding", type_tok.value)
 
     if _cur_tok_kind() == "lparen":
-        advance_token()
-        mut patterns: List[Int] := []
-        if not check("rparen"):
-            patterns.push(parse_pattern_alternatives())
-            while match_tok("comma"):
-                patterns.push(parse_pattern_alternatives())
-        expect("rparen")
-        return add_node_from_mark("pat_tuple", "", patterns, mark)
+        return add_node_from_mark("pat_tuple", "", parse_pattern_list(false), mark)
 
     # unexpected token: report it (an err token already was) and advance,
     # so the caller's loop cannot spin on it

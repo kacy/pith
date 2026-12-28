@@ -13,7 +13,7 @@ from ir_state import ir_active_fn_bindings, ir_assigned_field_names, ir_borrowed
 from ir_types import ir_checked_type, ir_is_declared_callable, ir_lookup_name_type, ir_rc_kind, ir_resolve_type_hint, ir_struct_field_default_node, ir_type_from_tid
 from ir_symbols import ResolvedCallee, ir_ident_callee, ir_is_generic_function_name, ir_plain_method_name, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node
 from ir_primitives import ir_call_arg_expr_index, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_label, ir_emit_opt_shell_release, ir_emit_result_value_field, ir_kind_is_struct_header, ir_kinded_code, ir_kinded_release_slot, ir_kinded_tag_slot, ir_rc_release_enabled, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind, ir_string_release_reg
-from ir_match_emit import ir_match_pattern_allows_owned_pin, ir_match_pattern_keeps_subject_free, ir_match_tuple_element_kinds, ir_variant_pattern_kinds_for
+from ir_match_emit import ir_match_pattern_allows_owned_pin, ir_match_pattern_keeps_subject_free, ir_match_tuple_element_kinds, ir_pattern_slot_kinds_for
 from ir_storage_emit import ir_begin_func_local_names, ir_begin_func_local_names_nodes, ir_emit_local_slot_load, ir_emit_name_load, ir_emit_name_store, ir_name_is_func_local, ir_name_is_threadlocal, ir_tls_key
 from ir_type_infer import ir_call_returns_pair, ir_callee_uses_result_abi, ir_expr_result_kind, ir_generic_name_unresolved, ir_infer_type, ir_interface_coercion, ir_lookup_impl_method_for, ir_method_call_arg_expr, ir_method_call_is_closure_field, ir_method_receiver_type, ir_result_ok_kind_for_expr, ir_string_lit_single_byte, ir_struct_field_is_weak, ir_substitute_type_name, ir_variant_receiver_enum_name
 from ir_analysis import IrBodyNameStats, ir_collect_body_name_stats, ir_collect_lambda_parts, ir_count_name_nodes, ir_ident_is_function_value, ir_index_stores_plain_word, ir_is_storage_keeper, ir_lambda_reads_uncounted, ir_node_type_may_drop, ir_reads_mutable_global, ir_result_arg_release_helper_name, ir_result_unshare_helper_name, ir_select_arm_returns_binding, ir_subtree_assigns_name, ir_subtree_binds_name, ir_subtree_keeps_storage, ir_tuple_cascade_helper_name, ir_tuple_cascade_signature, ir_tuple_local_has_rc_payload, ir_tuple_stack_cascade_helper_name, ir_tuple_tids_same_shape, ir_tuple_uses_all_safe, ir_type_name_may_drop, ir_value_mentions_name
@@ -1011,8 +1011,8 @@ fn ir_prepass_track_payload_tuple_binds(pat_idx: Int, names: List[String], poiso
 # binding name so a sibling arm or earlier local binding the same name with
 # an owned rc value becomes a kinded local instead of releasing an integer or
 # view under the other binding's rc kind at function exit. stops at
-# pat_variant because variant payload bindings own their own counts and are
-# handled by the pat_variant branch below.
+# pat_variant and pat_struct because the bindings below them own their own counts
+# and are handled by the pat_variant branch below.
 fn ir_prepass_poison_uncounted_pat_binds(pat_idx: Int, names: List[String], poisoned: List[String]):
     pat := get_node(pat_idx)
     if pat.kind == "pat_binding":
@@ -1123,10 +1123,10 @@ fn ir_collect_rc_binds_at(idx: Int, names: List[String], poisoned: List[String])
                         poisoned.push(let_pat.value)
                 else:
                     ir_prepass_track_or_poison(let_pat.value, let_kind, names, poisoned)
-    # a match arm's payload bindings are owned locals too: ir_match_emit
+    # a match arm's payload and field bindings are owned locals too: ir_match_emit
     # retains each rc payload, so track them here for the exit cleanup to
     # release (or transfer on escape), same as any other owned local.
-    if node.kind == "pat_variant" and node.children.len() > 0:
+    if (node.kind == "pat_variant" or node.kind == "pat_struct") and node.children.len() > 0:
         # a generic enum's declaration records parameter names as payload
         # kinds; the instance the pattern matches (the checker records it on
         # the pattern, falling back to the enclosing match's subject) has the
@@ -1138,13 +1138,13 @@ fn ir_collect_rc_binds_at(idx: Int, names: List[String], poisoned: List[String])
         mut fallback_tid := -1
         if ir_prepass_subject_tids.len() > 0:
             fallback_tid = ir_prepass_subject_tids[ir_prepass_subject_tids.len() - 1]
-        variant_kinds := ir_variant_pattern_kinds_for(idx, fallback_tid)
+        slot_kinds := ir_pattern_slot_kinds_for(idx, fallback_tid)
         for sub_idx, pi in node.children:
             sub := get_node(sub_idx)
             if sub.kind == "pat_binding":
                 mut payload_kind := ""
-                if pi < variant_kinds.len():
-                    payload_kind = ir_rc_kind(variant_kinds[pi])
+                if pi < slot_kinds.len():
+                    payload_kind = ir_rc_kind(slot_kinds[pi])
                 # a plain-value slot (empty kind) poisons the name: a sibling
                 # arm may bind it with an rc payload (Zed(Pack, _) versus
                 # Beta(Int, _) sharing x0), and releasing the rc kind at exit
@@ -3094,10 +3094,11 @@ pub fn ir_kind_discards_at_statement(kind: String) -> Bool:
         return true
     return ir_kind_is_struct_header(kind)
 
-# a variant pattern whose subject is an optional: the pattern applies to the
-# payload (see check_let_pattern)
-pub fn ir_let_unwraps_variant(pat_idx: Int, subj_idx: Int) -> Bool:
-    if get_node(pat_idx).kind != "pat_variant":
+# a variant or a struct pattern whose subject is an optional: the pattern applies
+# to the payload (see check_let_pattern)
+pub fn ir_let_unwraps_payload(pat_idx: Int, subj_idx: Int) -> Bool:
+    kind := node_kind(pat_idx)
+    if kind != "pat_variant" and kind != "pat_struct":
         return false
     tid := c_get_expr_type(subj_idx)
     return tid >= 0 and get_type_info(tid).kind == "optional"

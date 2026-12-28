@@ -59,16 +59,17 @@ a modest core.
 
 | | Memory | Passes | Lanes | Measured |
 | --- | --- | --- | --- | --- |
-| The default | 19 MiB | 2 | 1 | ~30 ms |
-| RFC 9106 first option | 2 GiB | 1 | 4 | Over the runtime's 1 GiB cap |
-| RFC 9106 second option | 64 MiB | 3 | 4 | ~230 ms |
+| The default | 19 MiB | 2 | 1 | 14 ms |
+| RFC 9106 first option | 2 GiB | 1 | 4 | Over the 1 GiB cap |
+| RFC 9106 second option | 64 MiB | 3 | 4 | 103 ms |
 
-30 ms is a deliberate middle. It is expensive enough that an attacker who
+The times are from a Ryzen 9 9950X, and a small server takes about twice as long. The
+default is a deliberate middle. It is expensive enough that an attacker who
 steals the database is buying time by the CPU-year, and cheap enough that a
 login endpoint under load is not attacking itself. An auth path that spends a
-quarter of a second per attempt hands anyone with a script a way to saturate
-it. The runtime derives single-threaded, so raising `lanes` costs wall clock
-time instead of saving it.
+tenth of a second or more per attempt hands anyone with a script a way to saturate
+it. The lanes are filled one after the other, so raising `lanes` costs wall clock
+time instead of saving it. At most four hashes run at once, and the rest wait.
 
 To move off the defaults, build a `Params` and use `hash_with`:
 

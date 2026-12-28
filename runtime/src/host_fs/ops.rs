@@ -2,7 +2,7 @@
 
 use super::{POOL, TREE_POOL};
 use crate::blocking;
-use crate::bytes::{pith_bytes_from_slice, pith_bytes_from_vec};
+use crate::bytes::pith_bytes_from_vec;
 use crate::collections::list::{pith_list_new, pith_list_push_value_owned};
 use crate::ffi_util::with_cstr_str;
 
@@ -22,31 +22,11 @@ pub unsafe extern "C" fn pith_remove_tree(path: *const i8) -> i64 {
     blocking::run(&TREE_POOL, move || std::fs::remove_dir_all(path).is_ok()) as i64
 }
 
-/// Maximum bytes returned by a single `pith_read_file_bytes_range` or `pith_file_pread_*` call.
-pub(super) const MAX_RANGE_READ_BYTES: usize = 256 * 1024 * 1024;
-
 /// Maximum files accepted in a single batch read call.
 pub(super) const MAX_BATCH_READ_FILES: usize = 4096;
 
 /// Maximum total bytes accumulated across a single batch read call.
 pub(super) const MAX_BATCH_TOTAL_BYTES: usize = 256 * 1024 * 1024;
-
-/// Result wrapper carrying a reusable `Vec<u8>` buffer across a `blocking::run`
-/// pool handoff so the caller can always restore or recycle the buffer even on
-/// EOF, error, or panic.
-pub(super) struct BufReadOutcome {
-    pub(super) buf: Vec<u8>,
-    pub(super) res: Result<usize, String>,
-}
-
-impl Default for BufReadOutcome {
-    fn default() -> Self {
-        BufReadOutcome {
-            buf: Vec::new(),
-            res: Err("the operation did not complete".to_string()),
-        }
-    }
-}
 
 /// Initial buffer capacity when reading a file whose length is unknown or
 /// reported as zero (e.g., Linux `/proc`, `/sys`, or growing files), avoiding
@@ -233,33 +213,6 @@ fn read_regular_file_fast(path: &str, max_bytes: usize) -> Option<Vec<u8>> {
     let mut buf = Vec::new();
     read_fd_into_vec(file.as_raw_fd(), None, size, &mut buf, true).ok()?;
     Some(buf)
-}
-
-/// Convert a read result carrying a pooled/reusable `Vec<u8>` into a `Bytes`
-/// handle, copying into a tight buffer and recycling the pooled `Vec` on empty
-/// reads, small tails, oversized capacity (>4x utilization waste), or errors.
-pub(super) fn finish_pooled_read(outcome: BufReadOutcome) -> Result<i64, String> {
-    match outcome.res {
-        Ok(0) => {
-            crate::runtime_core::pool::io_buf_pool_return(outcome.buf);
-            Ok(pith_bytes_from_vec(Vec::new()))
-        }
-        Ok(_) => {
-            let cap = outcome.buf.capacity();
-            let len = outcome.buf.len();
-            if cap > 4096 && (len <= 4096 || len <= cap / 4) {
-                let handle = pith_bytes_from_slice(&outcome.buf);
-                crate::runtime_core::pool::io_buf_pool_return(outcome.buf);
-                Ok(handle)
-            } else {
-                Ok(pith_bytes_from_vec(outcome.buf))
-            }
-        }
-        Err(err) => {
-            crate::runtime_core::pool::io_buf_pool_return(outcome.buf);
-            Err(err)
-        }
-    }
 }
 
 /// Read a batch of regular files in a single blocking-pool round-trip.

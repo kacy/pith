@@ -55,24 +55,6 @@ pub(crate) fn offloads() -> bool {
     offload_target().is_some()
 }
 
-/// Run `inline` on this thread when the call may be made here, or build an
-/// owned job with `make_job` and hand it to `pool` otherwise.
-///
-/// Keeps a call made here free of copies, and guarantees that it cannot forget
-/// its cycle-collector `native_bracket()`.
-pub(crate) fn run_or_inline<T, FI, FJ, F>(pool: &'static Pool, inline: FI, make_job: FJ) -> T
-where
-    T: Default + Send + 'static,
-    FI: FnOnce() -> T,
-    FJ: FnOnce() -> F,
-    F: FnOnce() -> T + Send + 'static,
-{
-    match pool.place() {
-        Place::Here(_here) => contained(inline),
-        Place::Pool(task) => hand_over(pool, task, make_job()),
-    }
-}
-
 /// run `work` on a pool thread and park until it finishes, or run it right here
 /// when there is no worker to protect or this one may be held for it.
 ///

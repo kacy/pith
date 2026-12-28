@@ -38,7 +38,6 @@ pub(super) static TREE_POOL: Pool = Pool::sharded("pith-tree", 16, 16);
 
 mod env;
 pub mod env_overlay;
-mod handles;
 mod info;
 mod ops;
 #[cfg(test)]
@@ -46,7 +45,6 @@ mod tests;
 mod walk;
 
 pub use env::*;
-pub use handles::*;
 pub use info::*;
 pub use ops::*;
 pub use walk::*;

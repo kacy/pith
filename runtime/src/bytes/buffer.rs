@@ -124,36 +124,6 @@ pub unsafe extern "C" fn pith_byte_buffer_grew(handle: i64, count: i64) {
     unsafe { with_byte_buffer_vec(handle, grow) };
 }
 
-/// Validate `handle` as a `PithByteBuffer` and take ownership of its backing
-/// `Vec<u8>`, leaving the buffer empty so the `Vec` can be moved to a blocking
-/// pool thread without sending the raw handle across threads.
-///
-/// # Safety
-/// `handle` must be a valid `PithByteBuffer` handle or garbage, and not
-/// concurrently accessed.
-#[inline(always)]
-pub(crate) unsafe fn take_byte_buffer_vec(handle: i64) -> Option<Vec<u8>> {
-    // SAFETY: Preconditions forwarded from caller.
-    unsafe { with_byte_buffer_mut(handle, |buf| buf.data.take()) }
-}
-
-/// Restore a `Vec<u8>` back into `handle` after a blocking-pool operation.
-/// Returns `true` if `handle` was valid, `false` otherwise (dropping `v`).
-///
-/// # Safety
-/// `handle` must be a valid `PithByteBuffer` handle or garbage, and not
-/// concurrently accessed.
-#[inline(always)]
-pub(crate) unsafe fn restore_byte_buffer_vec(handle: i64, v: Vec<u8>) -> bool {
-    // SAFETY: Preconditions forwarded from caller.
-    unsafe {
-        with_byte_buffer_mut(handle, |buf| {
-            buf.data = v.into();
-        })
-    }
-    .is_some()
-}
-
 /// Free a byte buffer: single-owner lifecycle, no refcount. After this
 /// call the handle is dead and fails the magic check.
 ///

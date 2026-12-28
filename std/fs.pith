@@ -1,4 +1,4 @@
-# file streams build on std.io's shared handle-backed surface
+import std.io as io
 from std.io import FileStream
 import std.bytes as bytes
 import std.crypto.random as crypto_random
@@ -27,9 +27,6 @@ FS_IO_CHUNK_SIZE := 4096
 MAX_WALK_DEPTH := 128
 # packed directory slab record kind markers ('D', 'H', 'L').
 
-# how the runtime ends the error for opening a socket, a pipe or a device.
-NOT_REGULAR_FILE := "not a regular file"
-
 # the most files the runtime reads in one trip.
 READ_BATCH_FILES := 4096
 SLAB_KIND_DIR := 68
@@ -50,30 +47,31 @@ pub struct Entry:
     pub is_dir: Bool
     pub size: Int
 
-# an open regular file handle for positional pread(2) reads without shared seek
-# state. `size` caches the file's byte length from open; dropping closes the fd.
+# an open file on a disk, for reading at any place in it. tasks can share one, since a
+# read doesn't move where the others are. `size` is what the file had when it was opened.
+# it closes with the last use of the value.
 pub struct ReadFile:
-    handle: Int
+    file: fd.SharedFile
     pub size: Int
 
 impl ReadFile:
-    # read up to `max_len` bytes starting at `offset` via pread(2), recycling
-    # thread-local I/O buffers across chunk streaming loops.
+    # read up to `max_len` bytes that start at `offset`.
     fn pread(offset: Int, max_len: Int) -> Bytes!:
-        return file_pread_bytes(self.handle, offset, max_len)
+        data := bytes.buffer()
+        self.pread_into(data, offset, max_len)!
+        return data.take_bytes()
 
-    # read up to `max_len` bytes starting at `offset` directly into `buf`,
-    # replacing its contents while reusing its backing capacity.
-    fn pread_into(buf: bytes.ByteArray, offset: Int, max_len: Int) -> Int!:
-        return buf.pread_from_fd(self.handle, offset, max_len)
+    # the same into a buffer, in the place of what it had. a loop that keeps the buffer
+    # reads into the same memory each time.
+    fn pread_into(data: bytes.ByteBuffer, offset: Int, max_len: Int) -> Int!:
+        file := self.file.get() catch reason:
+            fail "pread failed: {reason}"
+        return files.read_part(data, file, self.size, offset, max_len) catch reason:
+            fail "pread failed: {reason}"
 
-    # close the underlying file descriptor immediately. a second close is a no-op.
+    # close the file, as soon as no task is reading it. a second time does nothing.
     fn close():
-        file_close(self.handle)
-
-impl Drop for ReadFile:
-    fn drop():
-        self.close()
+        self.file.close()
 
 # temp names carry 64 bits from the os random source. the name only keeps
 # programs from colliding: what keeps a planted file or symlink from being
@@ -292,18 +290,19 @@ pub fn read_bytes_batch(paths: List[String]) -> List[Bytes]:
 pub fn read_bytes_range(path: String, offset: Int, max_len: Int) -> Bytes!:
     return read_file_bytes_range(path, offset, max_len)
 
-# open a regular file for positional pread(2) reads without blocking on FIFOs
-# or devices (`O_NONBLOCK` + `fstat`). caches `size` on the returned `ReadFile`.
-pub fn open_read(file_path: String) -> ReadFile!:
-    handle := file_open_regular_read(file_path)!
-    return ReadFile(handle, file_handle_size(handle))
+fn open_read_as(path: String, purpose: Int) -> ReadFile!:
+    file := fd.open_regular(path, purpose) catch reason:
+        fail "open_read failed: {path}: {reason}"
+    return ReadFile(fd.share(file), file.info(fd.SIZE))
 
-# open a regular file for positional pread(2) reads without following a
-# trailing symlink or blocking on FIFOs or devices (`O_NOFOLLOW | O_NONBLOCK`
-# + `fstat`). caches `size` on the returned `ReadFile`.
+# open a file on a disk, for reading at any place in it. this fails for a pipe or a
+# device, and doesn't wait for one.
+pub fn open_read(file_path: String) -> ReadFile!:
+    return open_read_as(file_path, fd.READ_NOW)
+
+# the same for a file that the path itself names, and not a link to it.
 pub fn open_read_nofollow(file_path: String) -> ReadFile!:
-    handle := file_open_regular_read_nofollow(file_path)!
-    return ReadFile(handle, file_handle_size(handle))
+    return open_read_as(file_path, fd.READ_NO_LINK)
 
 # read a batch of single-component filenames inside `dir_path` using a single
 # directory fd and `openat(O_NOFOLLOW | O_NONBLOCK)`. invalid/traversal names,
@@ -345,15 +344,15 @@ pub fn append_bytes(path: String, data: Bytes) -> Bool!:
 
 # open an existing file for reading.
 pub fn open(path: String) -> FileStream!:
-    return FileStream(file_open_read(path)!)
+    return io.file_stream(fd.open_shared(path, fd.READ)!)
 
 # create or truncate a file for writing.
 pub fn create(path: String) -> FileStream!:
-    return FileStream(file_open_write(path)!)
+    return io.file_stream(fd.open_shared(path, fd.WRITE)!)
 
 # open a file for appending.
 pub fn open_append(path: String) -> FileStream!:
-    return FileStream(file_open_append(path)!)
+    return io.file_stream(fd.open_shared(path, fd.APPEND)!)
 
 # FileStream's methods live on the struct's home module: std.io declares
 # read/read_all/write/write_all/close and the rest, and they resolve from
@@ -518,7 +517,7 @@ fn copy_read_file_to(rf: ReadFile, to_path: String) -> Bool!:
 fn copy_tree_file(from_path: String, to_path: String) -> Bool!:
     opened := open_read(from_path)
     if opened.is_err:
-        if opened.err.ends_with(NOT_REGULAR_FILE):
+        if opened.err.ends_with(fd.NOT_REGULAR):
             return true
         fail opened.err
     return copy_read_file_to(opened.ok, to_path)
@@ -828,17 +827,17 @@ test "fs open_read supports pread, pread_into, close, and rejects FIFOs":
     assert_eq(rf.pread(10, 4)!.len(), 0)
     assert(rf.pread(-1, 4).is_err)
 
-    arr := bytes.array_with_capacity(16)
-    assert_eq(rf.pread_into(arr, 2, 5)!, 5)
-    assert_eq(arr.bytes().to_string_utf8()!, "cdefg")
-    assert_eq(rf.pread_into(arr, 8, 10)!, 2)
-    assert_eq(arr.bytes().to_string_utf8()!, "ij")
-    assert_eq(rf.pread_into(arr, 99, 4)!, 0)
-    assert_eq(arr.len(), 0)
+    into := bytes.buffer_with_capacity(16)
+    assert_eq(rf.pread_into(into, 2, 5)!, 5)
+    assert_eq(into.bytes().to_string_utf8()!, "cdefg")
+    assert_eq(rf.pread_into(into, 8, 10)!, 2)
+    assert_eq(into.bytes().to_string_utf8()!, "ij")
+    assert_eq(rf.pread_into(into, 99, 4)!, 0)
+    assert_eq(into.len(), 0)
 
     rf.close()
     assert(rf.pread(0, 4).is_err)
-    assert(rf.pread_into(arr, 0, 4).is_err)
+    assert(rf.pread_into(into, 0, 4).is_err)
     assert(open_read(dir).is_err)
     assert(open_read(path.join(dir, "missing")).is_err)
 

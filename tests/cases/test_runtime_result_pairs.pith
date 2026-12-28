@@ -9,6 +9,8 @@
 # valgrind-gated in MEMCHECK_CASES.
 
 import std.bytes as bytes
+import std.fs as fs
+import std.io as io
 
 PATH := "/tmp/pith-test-runtime-result-pairs.txt"
 PORT := 17590
@@ -156,37 +158,38 @@ fn buffers():
     buf.write_string_utf8("!")
     print("len: " + buf.len().to_string())
 
-fn file_through(h: Int, text: String, data: Bytes) -> Int!:
-    return file_write(h, text)! + file_write_bytes(h, data)!
+fn file_through(h: io.FileStream, text: String, data: Bytes) -> Int!:
+    return h.write(text)! + h.write_bytes(data)!
 
-fn file_through_twice(h: Int, text: String, data: Bytes) -> Int!:
+fn file_through_twice(h: io.FileStream, text: String, data: Bytes) -> Int!:
     return file_through(h, text, data)! * 10
 
-fn files():
+fn files() -> Bool!:
     print("-- file writes")
-    out := file_open_write(PATH) catch -1
+    out := fs.create(PATH)!
     data := bytes.from_string_utf8("xy")
-    print("catch ok: " + (file_write(out, "abc") catch -1).to_string())
-    print("bytes catch ok: " + (file_write_bytes(out, data) catch -1).to_string())
+    print("catch ok: " + (out.write("abc") catch -1).to_string())
+    print("bytes catch ok: " + (out.write_bytes(data) catch -1).to_string())
     show("two frames ok", file_through_twice(out, "q", data))
-    local_ok := file_write(out, "")
+    local_ok := out.write("")
     print("local ok: " + local_ok.ok.to_string())
-    file_close(out)
-    print("catch err: " + (file_write(out, "abc") catch -1).to_string())
+    out.close()
+    print("catch err: " + (out.write("abc") catch -1).to_string())
     show("two frames err", file_through_twice(out, "q", data))
-    local_err := file_write_bytes(out, data)
+    local_err := out.write_bytes(data)
     print("local err: " + local_err.err)
     print("contents: " + (read_file(PATH) catch "?"))
     _removed := remove_file(PATH)
     if not file_exists("/dev/full"):
         # a mac has no device that is always full, so say what linux does
-        print("argument err: err [file_write failed: No space left on device (os error 28)]")
+        print("argument err: err [write failed: No space left on device (os error 28)]")
         print("unwrap_or err: -5")
-        return
-    full := file_open_write("/dev/full") catch -1
-    show("argument err", file_write(full, "x"))
-    print("unwrap_or err: " + file_write_bytes(full, data).unwrap_or(-5).to_string())
-    file_close(full)
+        return true
+    full := fs.create("/dev/full")!
+    show("argument err", full.write("x"))
+    print("unwrap_or err: " + full.write_bytes(data).unwrap_or(-5).to_string())
+    full.close()
+    return true
 
 fn process_through(child: Int, text: String, data: Bytes) -> Int!:
     return process_write(child, text)! + process_write_bytes(child, data)!
@@ -250,7 +253,7 @@ fn main() -> Int:
     ints()
     floats()
     buffers()
-    files()
+    files() catch false
     processes() catch 0
     sockets() catch 0
     return 0

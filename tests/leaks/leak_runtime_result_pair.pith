@@ -7,6 +7,8 @@
 # those positions once, so a missed release on any of them grows the peak.
 import leakprobe as probe
 import std.bytes as bytes
+import std.fs as fs
+import std.io as io
 from std.bytes import ByteBuffer
 import std.env as env
 
@@ -72,17 +74,17 @@ fn buffer_round(buf: ByteBuffer, data: Bytes) -> Int:
     buf.clear()
     return acc
 
-fn file_through(h: Int, data: Bytes) -> Int!:
-    return file_write(h, "ab")! + file_write_bytes(h, data)!
+fn file_through(h: io.FileStream, data: Bytes) -> Int!:
+    return h.write("ab")! + h.write_bytes(data)!
 
-fn file_round(h: Int, data: Bytes) -> Int:
+fn file_round(h: io.FileStream, data: Bytes) -> Int:
     mut acc := file_through(h, data) catch 2
-    acc = acc + (file_write(h, "xyz") catch 1)
-    acc = acc + file_write_bytes(h, data).unwrap_or(4)
-    local := file_write(h, "q")
+    acc = acc + (h.write("xyz") catch 1)
+    acc = acc + h.write_bytes(data).unwrap_or(4)
+    local := h.write("q")
     acc = acc + take(local)
-    acc = acc + take(file_write_bytes(h, data))
-    file_write(h, "")
+    acc = acc + take(h.write_bytes(data))
+    h.write("")
     return acc
 
 # the socket and process writes on a closed handle: their failure builds the
@@ -96,7 +98,7 @@ fn stream_round(fd: Int, child: Int, data: Bytes) -> Int:
     acc = acc + take(local)
     return acc
 
-fn shape(s: Int, i: Int, buf: ByteBuffer, sink: Int, closed: Int, child: Int, data: Bytes) -> Int:
+fn shape(s: Int, i: Int, buf: ByteBuffer, sink: io.FileStream, closed: io.FileStream, child: Int, data: Bytes) -> Int:
     if s == 1:
         return int_round((i % 1000).to_string())
     if s == 2:
@@ -117,12 +119,12 @@ fn shape(s: Int, i: Int, buf: ByteBuffer, sink: Int, closed: Int, child: Int, da
         return file_round(closed, data)
     return stream_round(0 - 1, child, data)
 
-fn main():
+fn main() -> Int!:
     s := env.int_or("SHAPE", 1)
     buf := bytes.buffer()
-    sink := file_open_write("/dev/null") catch -1
-    closed := file_open_write("/dev/null") catch -1
-    file_close(closed)
+    sink := fs.create("/dev/null")!
+    closed := fs.create("/dev/null")!
+    closed.close()
     child := process_spawn("true") catch -1
     process_close(child)
     data := bytes.from_string_utf8("abcdef")
@@ -133,6 +135,7 @@ fn main():
         i = i + 1
     if acc < 0:
         print("unreachable")
-    file_close(sink)
+    sink.close()
     kb := probe.peak_kb()
     print("{kb}")
+    return 0

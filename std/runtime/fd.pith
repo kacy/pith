@@ -22,6 +22,10 @@ extern "pith":
 EINTR := 4
 ENOSPC := 28
 
+# what a stream reads at once when it isn't told how much, and the most that it reads.
+DEFAULT_CHUNK := 4096
+LARGEST_CHUNK := 4194304
+
 # the most that one call reads or writes. macos refuses 2 GiB.
 pub LARGEST_CALL := 1073741824
 
@@ -36,8 +40,10 @@ pub READ_NOW := 1
 pub WRITE := 2
 ## ... write to the end of the file, or create it, ...
 pub APPEND := 3
-## ... or create the file, where nothing may be yet, not even a link.
+## ... create the file, where nothing may be yet, not even a link, ...
 pub CREATE := 4
+## ... or read as with `READ_NOW` a file that the path itself names, and not a link to it.
+pub READ_NO_LINK := 5
 
 ## what to ask about a file: its kind and permissions, ...
 MODE := 0
@@ -50,6 +56,10 @@ pub MODIFIED := 2
 KIND_BITS := 61440
 KIND_DIRECTORY := 16384
 KIND_REGULAR := 32768
+KIND_SOCKET := 49152
+
+## why `open_regular` doesn't open a pipe, a socket or a device.
+pub NOT_REGULAR := "not a regular file"
 
 ## the default permissions of a new file, before the process takes its umask away.
 pub ANYONE_WRITES := 438
@@ -62,10 +72,12 @@ pub fn error_text(code: Int) -> String:
 pub fn path_info(path: String, what: Int) -> Int:
     return unsafe pith_file_info(-1, path.pointer(), what)
 
+fn is_kind(mode: Int, kind: Int) -> Bool:
+    return mode >= 0 and bit_and(mode, KIND_BITS) == kind
+
 ## whether a path leads to a directory.
 pub fn is_directory(path: String) -> Bool:
-    mode := path_info(path, MODE)
-    return mode >= 0 and bit_and(mode, KIND_BITS) == KIND_DIRECTORY
+    return is_kind(path_info(path, MODE), KIND_DIRECTORY)
 
 ## create a directory in one that is there. returns 0, or the error code.
 pub fn create_directory(path: String, permissions: Int) -> Int:
@@ -96,6 +108,16 @@ pub fn open_file(path: String, purpose: Int, permissions: Int) -> OpenFile!:
         fail error_text(-number)
     return OpenFile(number)
 
+## open a file on a disk, for reading at any place in it. `purpose` is `READ_NOW` or
+## `READ_NO_LINK`.
+pub fn open_regular(path: String, purpose: Int) -> OpenFile!:
+    file := open_file(path, purpose, 0) catch reason:
+        # a socket can't be opened at all, and the reason differs between systems
+        fail if is_kind(path_info(path, MODE), KIND_SOCKET): NOT_REGULAR else: reason
+    if not file.is_regular():
+        fail NOT_REGULAR
+    return file
+
 ## create a file with these permissions and with `count` bytes from an address, which must
 ## be readable. returns 0, or the error code. nothing is left of a file that can't be
 ## written.
@@ -115,7 +137,7 @@ impl OpenFile:
 
     ## whether it's a file on a disk, and not a pipe, a device or a directory.
     fn is_regular() -> Bool:
-        return bit_and(self.info(MODE), KIND_BITS) == KIND_REGULAR
+        return is_kind(self.info(MODE), KIND_REGULAR)
 
     ## add up to `count` bytes to a buffer: the ones from `offset` on, or the ones after
     ## the last read for `NEXT`. returns how many there were, which is 0 at the end of the
@@ -134,22 +156,78 @@ impl OpenFile:
                 fail error_text(code)
         return 0
 
+    ## write some of the `count` bytes at an address, which must be readable. returns how
+    ## many, or the error code as a negative number.
+    unsafe fn write_some(start: Pointer, count: Int) -> Int:
+        while count > 0:
+            wrote := write(Int32(self.number), start, min(count, LARGEST_CALL))
+            code := if wrote < 0: c.errno() else: 0
+            if code != EINTR:
+                return if code == 0: wrote else: -code
+        return 0
+
     ## write all of `count` bytes at an address, which must be readable. returns 0, or the
     ## error code.
     unsafe fn write_all(start: Pointer, count: Int) -> Int:
         mut written := 0
         while written < count:
-            wrote := write(Int32(self.number), start.offset(written), min(count - written, LARGEST_CALL))
-            code := if wrote < 0: c.errno() else: 0
+            wrote := self.write_some(start.offset(written), count - written)
+            if wrote < 0:
+                return -wrote
             if wrote == 0:
                 return ENOSPC
-            if code == 0:
-                written += wrote
-            elif code != EINTR:
-                return code
+            written += wrote
         return 0
 
 unsafe fn read_once(number: Int, into: Pointer, count: Int, offset: Int) -> Int:
     if offset == NEXT:
         return read(Int32(number), into, count)
     return pread(Int32(number), into, count, offset)
+
+## an open file that tasks can share until one of them closes it.
+pub struct SharedFile:
+    guard mu:
+        file: OpenFile?
+
+## share an open file.
+pub fn share(file: OpenFile) -> SharedFile:
+    return SharedFile(file)
+
+## open a file for a stream, or create it.
+pub fn open_shared(path: String, purpose: Int) -> SharedFile!:
+    file := open_file(path, purpose, ANYONE_WRITES) catch reason:
+        fail "open failed: {path}: {reason}"
+    return SharedFile(file)
+
+impl SharedFile:
+    ## the file, for one operation. it stays open for that, even when another task closes
+    ## it in the meantime.
+    fn get() -> OpenFile!:
+        locked self.mu:
+            if let file = self.file:
+                return file
+        fail "the file is closed"
+
+    ## read up to `max_bytes` that follow the last read. at the end of the file, that's
+    ## none.
+    fn read(max_bytes: Int) -> Bytes!:
+        data := bytes.buffer()
+        count := if max_bytes > 0: min(max_bytes, LARGEST_CHUNK) else: DEFAULT_CHUNK
+        self.get()!.read_into(data, count, NEXT)!
+        return data.take_bytes()
+
+    ## write some of the `count` bytes at an address, which must be readable. returns how
+    ## many.
+    unsafe fn write(start: Pointer, count: Int) -> Int!:
+        wrote := self.get()!.write_some(start, count)
+        if wrote < 0:
+            fail error_text(-wrote)
+        return wrote
+
+    ## close the file, as soon as no task is reading or writing it. a second time does
+    ## nothing.
+    fn close():
+        mut file: OpenFile? := none
+        locked self.mu:
+            file = self.file
+            self.file = none

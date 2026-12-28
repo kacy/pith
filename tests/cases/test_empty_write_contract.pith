@@ -1,8 +1,8 @@
 # the byte-count write builtins' contract, and the std writers built on them.
 #
-# file_write, file_write_bytes, tcp_write, tcp_write_bytes, process_write,
-# process_write_bytes, byte_buffer_write and byte_buffer_write_string_utf8
-# return the number of bytes they wrote. the runtime reports the outcome
+# tcp_write, tcp_write_bytes, process_write, process_write_bytes,
+# byte_buffer_write and byte_buffer_write_string_utf8 return the number of
+# bytes they wrote, and so do the writes of a file stream. the runtime reports the outcome
 # itself, so an empty payload is a success of 0 rather than the zero sentinel
 # the caller used to read as a failure (#1153), and a failure carries its
 # reason: "<name> failed: " and then the os error, or what was wrong with the
@@ -25,40 +25,41 @@ fn show(label: String, r: Int!):
         print(label + ": err [" + r.err + "]")
 
 # `!` carries the count and the runtime's message alike.
-fn both(h: Int, first: String, second: String) -> Int!:
-    return file_write(h, first)! + file_write(h, second)!
+fn both(h: io.FileStream, first: String, second: String) -> Int!:
+    return h.write(first)! + h.write(second)!
 
-fn files():
-    out := file_open_write(PATH) catch -1
-    show("file_write empty", file_write(out, ""))
-    show("file_write abc", file_write(out, "abc"))
-    show("file_write_bytes empty", file_write_bytes(out, bytes.empty()))
-    show("file_write_bytes xy", file_write_bytes(out, bytes.from_string_utf8("xy")))
+fn files() -> Bool!:
+    out := fs.create(PATH)!
+    show("file_write empty", out.write(""))
+    show("file_write abc", out.write("abc"))
+    show("file_write_bytes empty", out.write_bytes(bytes.empty()))
+    show("file_write_bytes xy", out.write_bytes(bytes.from_string_utf8("xy")))
     show("file_write through ! empty+de", both(out, "", "de"))
-    print("file_write empty catch: " + (file_write(out, "") catch -1).to_string())
-    file_close(out)
-    show("file_write empty after close", file_write(out, ""))
-    show("file_write_bytes after close", file_write_bytes(out, bytes.from_string_utf8("z")))
+    print("file_write empty catch: " + (out.write("") catch -1).to_string())
+    out.close()
+    show("file_write empty after close", out.write(""))
+    show("file_write_bytes after close", out.write_bytes(bytes.from_string_utf8("z")))
     show("file_write through ! after close", both(out, "", "de"))
     print("file contents: " + (read_file(PATH) catch "?"))
 
-    input := file_open_read(PATH) catch -1
-    show("file_write empty on a read handle", file_write(input, ""))
-    show("file_write on a read handle", file_write(input, "x"))
-    show("file_write_bytes on a read handle", file_write_bytes(input, bytes.from_string_utf8("x")))
-    file_close(input)
+    input := fs.open(PATH)!
+    show("file_write empty on a read handle", input.write(""))
+    show("file_write on a read handle", input.write("x"))
+    show("file_write_bytes on a read handle", input.write_bytes(bytes.from_string_utf8("x")))
+    input.close()
 
     if not file_exists("/dev/full"):
         # a mac has no device that is always full, so say what linux does
         print("file_write empty to /dev/full: ok 0")
-        print("file_write to /dev/full: err [file_write failed: No space left on device (os error 28)]")
-        print("file_write_bytes to /dev/full: err [file_write_bytes failed: No space left on device (os error 28)]")
-        return
-    full := file_open_write("/dev/full") catch -1
-    show("file_write empty to /dev/full", file_write(full, ""))
-    show("file_write to /dev/full", file_write(full, "x"))
-    show("file_write_bytes to /dev/full", file_write_bytes(full, bytes.from_string_utf8("x")))
-    file_close(full)
+        print("file_write to /dev/full: err [write failed: No space left on device (os error 28)]")
+        print("file_write_bytes to /dev/full: err [write failed: No space left on device (os error 28)]")
+        return true
+    full := fs.create("/dev/full")!
+    show("file_write empty to /dev/full", full.write(""))
+    show("file_write to /dev/full", full.write("x"))
+    show("file_write_bytes to /dev/full", full.write_bytes(bytes.from_string_utf8("x")))
+    full.close()
+    return true
 
 # the buffer writes go through bytes.buffer(): std.bytes keeps the handle
 # private, so a buffer that is not open cannot be named from pith.
@@ -153,7 +154,7 @@ fn wrappers() -> Int!:
     return 0
 
 fn main() -> Int:
-    files()
+    files() catch false
     buffers()
     processes() catch 0
     sockets() catch 0

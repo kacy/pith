@@ -4,12 +4,13 @@
 use std::ffi::c_char;
 
 /// Why a file is opened, as `std.runtime.fd` numbers it.
-const FLAGS: [libc::c_int; 5] = [
+const FLAGS: [libc::c_int; 6] = [
     libc::O_RDONLY,
     libc::O_RDONLY | libc::O_NONBLOCK,
     libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
     libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND,
     libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW,
+    libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW,
 ];
 
 /// Open a file for one of the reasons in `FLAGS`. Returns its number, or -1 with the
@@ -24,7 +25,15 @@ pub unsafe extern "C" fn pith_file_open(path: *const c_char, purpose: i64, permi
         return -1;
     };
     // SAFETY: Caller guarantees `path`.
-    unsafe { libc::open(path, flags | libc::O_CLOEXEC, permissions as libc::c_uint) }.into()
+    let file = unsafe { libc::open(path, flags | libc::O_CLOEXEC, permissions as libc::c_uint) };
+    #[cfg(target_os = "linux")]
+    if file >= 0 && flags & libc::O_NONBLOCK != 0 {
+        // these are read in order, one part after the other. a hint that isn't taken is
+        // no error.
+        // SAFETY: `file` is open.
+        unsafe { libc::posix_fadvise(file, 0, 0, libc::POSIX_FADV_SEQUENTIAL) };
+    }
+    file.into()
 }
 
 /// Look up one thing about an open file, or about the one that `path` leads to when it

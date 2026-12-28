@@ -1,0 +1,82 @@
+# a type may be used above its declaration, whatever it is, and an alias of an enum
+# names the variants of the enum
+
+import enum_alias_shapes as shapes
+from enum_alias_shapes import Tint
+
+fn total(rows: Table) -> Int:
+    mut sum := 0
+    for _, row in rows:
+        for box in row:
+            sum += box.value
+    return sum
+
+fn first(box: Box[String]) -> String:
+    return box.value
+
+type Table = Map[String, Row]
+type Row = List[IntBox]
+type IntBox = Box[Int]
+type Look = Color
+type Glance = Look
+type Found = Lookup[String]
+
+struct Box[T]:
+    value: T
+
+enum Color:
+    Red
+    Mixed(Int)
+
+enum Lookup[T]:
+    Missing
+    Hit(T)
+
+fn describe(look: Look) -> String:
+    return match look:
+        Look.Red => "red"
+        Look.Mixed(level) if level > 5 => "strong {level}"
+        Glance.Mixed(level) => "weak {level}"
+
+fn find(name: String) -> Found:
+    if name == "":
+        return Found.Missing
+    return Found.Hit(name.to_upper())
+
+fn swapped[T](value: T, look: Look) -> (Look, T):
+    if let Look.Mixed(level) = look:
+        return (Look.Mixed(level + 1), value)
+    return (Look.Red, value)
+
+fn main():
+    print(total({"a": [Box(3), Box(4)], "b": [Box(5)]}).to_string())
+    print(first(Box("boxed")))
+
+    for look in [Look.Red, Look.Mixed(9), Glance.Mixed(2), Color.Mixed(6)]:
+        print(describe(look))
+    print("{Look.Red == Color.Red}")
+
+    for name in ["", "ada"]:
+        match find(name):
+            Found.Missing => print("missing")
+            Lookup.Hit(value) => print(value)
+
+    print(describe(swapped("x", Look.Mixed(5)).0))
+    print(describe(swapped(1, Glance.Red).0))
+
+    # through an import, by module and by name
+    print(shapes.Tint.Mixed(3, "teal").label())
+    print(Tint.Plain.label())
+    tint: Tint? := Tint.Mixed(1, "grey")
+    match tint:
+        shapes.Tint.Mixed(level, name) => print("{name} {level}")
+        Tint.Plain => print("plain")
+        none => print("none")
+    maybe := shapes.Maybe.Full(8)
+    match maybe:
+        shapes.Maybe.Full(n) => print(n.to_string())
+        shapes.Maybe.Empty => print("empty")
+
+    # a variable with the name of an alias is the variable
+    Look := Box("local")
+    print(Look.value)

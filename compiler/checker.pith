@@ -287,6 +287,11 @@ mut checking_direct_callee_idx := -1
 # the expression before the dot of the member being checked. only there may the
 # name of a type stand, as in `Color.Red`.
 mut checking_receiver_idx := -1
+# the type aliases of the module being registered that nothing has used yet, each with
+# its declaration, and those whose type is being read right now.
+mut waiting_aliases: Map[String, Int] := {}
+mut waiting_aliases_module := ""
+mut settling_aliases: Set[String] := {}
 # the value of a lambda node that stands for a method without a call (see
 # check_method_value). its parameters have no written types: they take those of the
 # method.
@@ -396,6 +401,8 @@ pub fn initialize_checker(file_path: String):
     lambda_inferred_return = -1
     checking_direct_callee_idx = -1
     checking_receiver_idx = -1
+    waiting_aliases = {}
+    settling_aliases = {}
     checking_tail_match_node = -1
     checking_tail_match_return_type = -1
     checking_indexed_base_idx = -1
@@ -748,6 +755,7 @@ fn resolve_named_type(name: String) -> Int:
         dparts := name.split(".")
         if dparts.len() == 2 and suppress_unknown_type_for.contains_key(dparts[0]):
             return TID_ERR
+    settle_waiting_alias(name)
     # module-scoped resolution wins so same-named structs in different modules
     # never collide; it falls through to the global table when it doesn't apply.
     scoped := resolve_type_name_module_scoped(name)
@@ -1037,16 +1045,24 @@ pub fn c_register_all(root_idx: Int):
 # give every plain struct and enum of the module its type id, with no fields
 # or variants yet, before any of them is registered. a field or a payload can
 # then name a type declared further down the file, or the enum it belongs to
-# (`Folder(List[Entry])`); registration fills each one in.
+# (`Folder(List[Entry])`); registration fills each one in. a generic type is
+# registered whole, and an alias waits for its first use.
 fn predeclare_types(root: Node):
+    waiting_aliases = {}
+    waiting_aliases_module = current_checker_module_path
     for child in root.children:
         mut idx := child
         if node_kind(idx) == "pub":
             idx = node_child(idx, 0)
         node := get_node(idx)
+        if node.kind == "type_alias":
+            waiting_aliases.insert(node.value, idx)
         if node.kind != "struct_decl" and node.kind != "enum_decl":
             continue
-        if is_reserved_type_name(node.value) or declaration_has_generic_params(node):
+        if is_reserved_type_name(node.value):
+            continue
+        if declaration_has_generic_params(node):
+            register_generic_declaration(node.value, idx)
             continue
         mut empty_names: List[String] := []
         mut empty_ints: List[Int] := []
@@ -1098,7 +1114,7 @@ fn register_declaration(node_idx: Int, is_pub: Bool):
     elif node.kind == "impl_decl":
         register_implementation_declaration(node_idx, node)
     elif node.kind == "type_alias":
-        register_type_alias_declaration(node)
+        settle_waiting_alias(node.value)
     elif node.kind == "binding":
         # handled in pass 2
         return
@@ -1666,11 +1682,26 @@ fn build_interface_type_name(base: String, args: List[String]) -> String:
 # pass 1 — type alias
 # ---------------------------------------------------------------
 
-fn register_type_alias_declaration(node: Node):
-    name := node.value
-    if node.children.len() > 0:
-        target := resolve_type_implementation(node.children[0])
+# register the alias `name` of the module being registered, unless a use above its
+# declaration has done so.
+fn settle_waiting_alias(name: String):
+    if not waiting_aliases.contains_key(name) or waiting_aliases_module != current_checker_module_path:
+        return
+    alias_idx := waiting_aliases[name]
+    if settling_aliases.contains(name):
+        report_error_at(alias_idx, "E233", "the type alias '" + name + "' refers to itself")
+        register_module_type_name(name, TID_ERR)
+        waiting_aliases.remove(name)
+        return
+    settling_aliases.add(name)
+    target := resolve_type_implementation(node_child(alias_idx, 0))
+    settling_aliases.remove(name)
+    if waiting_aliases.contains_key(name):
         register_module_type_name(name, target)
+        # an alias of an enum names its variants too, and the enum's name is a binding
+        if get_type_info(target).kind == "enum":
+            define_binding_at(current_scope, name, target, false, alias_idx)
+        waiting_aliases.remove(name)
 
 # ---------------------------------------------------------------
 # helpers
@@ -5051,14 +5082,14 @@ fn declares_type(decl_idx: Int) -> Bool:
     if decl_idx < 0:
         return false
     kind := node_kind(decl_idx)
-    return kind == "struct_decl" or kind == "enum_decl"
+    return kind == "struct_decl" or kind == "enum_decl" or kind == "type_alias"
 
 # report the name of a struct or an enum that is written where a value belongs.
 # there is nothing to read behind it.
 fn refuse_type_as_value(node_idx: Int, name: String, decl_idx: Int) -> Bool:
     if node_idx == checking_direct_callee_idx or node_idx == checking_receiver_idx or not declares_type(decl_idx):
         return false
-    fix := if node_kind(decl_idx) == "enum_decl": "name a variant, as in {name}.Variant" else: "make a value first, as in {name}(...)"
+    fix := if node_kind(decl_idx) == "struct_decl": "make a value first, as in {name}(...)" else: "name a variant, as in {name}.Variant"
     report_error_with_fix_at(node_idx, "E201", "'{name}' is a type, not a value", fix)
     return true
 
@@ -9005,7 +9036,7 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
     obj_info := get_type_info(obj_type)
     # a variant of a generic enum comes through here too, when nothing has settled
     # the type arguments of the enum yet
-    is_variant := names_type(obj_node_idx) and node_kind(ct.definition_of_get(obj_node_idx)) == "enum_decl"
+    is_variant := names_type(obj_node_idx) and node_kind(ct.definition_of_get(obj_node_idx)) != "struct_decl"
     if not is_variant and refuse_member_of_type(obj_node_idx, field_name):
         return TID_ERR
     if is_error_type(obj_type):
@@ -11488,6 +11519,8 @@ pub fn restore_checker_snapshot(s: CheckerSnapshot):
     lambda_inferred_return = s.lambda_inferred_return
     checking_direct_callee_idx = -1
     checking_receiver_idx = -1
+    waiting_aliases = {}
+    settling_aliases = {}
     checking_tail_match_node = -1
     checking_tail_match_return_type = -1
     checking_indexed_base_idx = -1

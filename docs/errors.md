@@ -536,6 +536,13 @@ This usually happens with deeply nested generic types or recursive type definiti
 error[E233]: type nesting too deep
 ```
 
+A type alias that stands for itself, directly or through another alias, is this
+error too. Declare a struct or an enum for a type that contains itself.
+
+```
+error[E233]: the type alias 'Row' refers to itself
+```
+
 ### E234: invalid fail target
 
 The `fail` statement was used in a function that does not return a result type.

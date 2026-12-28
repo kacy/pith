@@ -2946,13 +2946,11 @@ fn parse_impl_decl() -> Int:
 fn parse_type_alias_decl() -> Int:
     advance_token()
     name_tok := expect("identifier")
-    generics := parse_optional_generic_params()
+    if check("lbracket"):
+        parser_report_error_at_next("E240", "a type alias takes no type parameters", "write the type arguments, as in `type Names = List[String]`, or declare a generic struct")
+        parse_generic_params()
     expect("eq")
-    type_node := parse_type_expr()
-    mut children: List[Int] := [type_node]
-    # store generic_param nodes for generic type aliases
-    children.extend(generics)
-    idx := add_node_with_position("type_alias", name_tok.value, children)
+    idx := add_node_with_position("type_alias", name_tok.value, [parse_type_expr()])
     set_node_name_position(idx, name_tok.line, name_tok.column)
     return idx
 

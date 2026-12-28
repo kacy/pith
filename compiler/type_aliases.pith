@@ -6,9 +6,11 @@
 # as something else. this pass runs after checking and before anything is emitted.
 #
 # type_names.pith has given each type a name of its own by then, so an alias is
-# known by its name alone, in every module.
+# known by its name alone, in every module. an alias of an enum also stands before the
+# name of a variant, in `Shade.Red` and in a pattern, and the enum takes its place there.
 
-from ast import Node, from_import_alias_receiver, get_node, parse_import_spec, replace_node, set_node_value, unwrap_pub
+from ast import Node, from_import_alias_receiver, get_node, node_kind, parse_import_spec, replace_node, set_node_value, unwrap_pub
+from checker_tables import definition_of_contains, definition_of_get
 
 struct Alias:
     # the node of the type it stands for, and what it takes to read it
@@ -64,6 +66,18 @@ fn expand_target(alias: Alias):
         alias.is_expanded = true
         expand(alias.target, Scope(alias.receivers, [], true))
 
+# the name of the type that the alias `name` stands for in the end
+fn target_name(name: String) -> String:
+    expand_target(aliases[name])
+    return get_node(aliases[name].target).value
+
+# whether `Shade` or `shapes.Shade` in an expression is an alias, and not a variable
+# with its name. the checker has looked up what it means.
+fn names_alias(idx: Int, node: Node) -> Bool:
+    if node.kind != "ident" and node.kind != "field_access":
+        return false
+    return aliases.contains_key(node.value) and definition_of_contains(idx) and node_kind(definition_of_get(idx)) == "type_alias"
+
 fn expand(idx: Int, outer: Scope):
     node := get_node(idx)
     if node.kind == "type" or node.kind == "generic_type":
@@ -75,6 +89,14 @@ fn expand(idx: Int, outer: Scope):
             return
         if outer.is_shared:
             set_node_value(idx, name)
+    elif node.kind == "pat_variant":
+        dot := node.value.last_index_of(".")
+        name := outer.type_name(node.value.substring(0, dot))
+        if aliases.contains_key(name):
+            set_node_value(idx, target_name(name) + node.value.substring(dot, node.value.len()))
+    elif names_alias(idx, node):
+        replace_node(idx, "ident", target_name(node.value), [])
+        return
     scope := outer.inside(node)
     if node.type_args >= 0:
         expand(node.type_args, scope)

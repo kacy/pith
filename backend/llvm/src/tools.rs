@@ -136,7 +136,8 @@ impl Tools {
         };
         let cores = thread::available_parallelism().map_or(4, |n| n.get());
         let jobs = count("PITH_LLVM_JOBS", cores)?.max(1);
-        let assemble = step("o", &format!("{bin}/clang -c"));
+        // an arm assembler refuses instructions that its cpu lacks
+        let assemble = step("o", &format!("{bin}/clang -c {flags} {cpu}"));
         Ok(Tools { full: vec![clang()], cheap, assemble, link: step("o", "ld -r"), jobs })
     }
 

@@ -1,29 +1,22 @@
 # pith_builtins.pith: the builtins that are written in Pith. each is a function of a
-# std module that no program imports. the compiler adds the module when a program names
-# the builtin, and the function has the builtin's name as its symbol, where it takes the
+# std module that the compiler adds to every program, and what a program doesn't call is
+# left out of it. the function has the builtin's name as its symbol, where it takes the
 # place of the runtime's.
 
-from ast import get_node, node_count
-
 PITH_BUILTINS := {"parse_int": "std.runtime.numbers"}
+
+## the builtins that are written in Pith, each with its module.
+pub fn pith_builtins() -> Map[String, String]:
+    return PITH_BUILTINS
+
+## the modules that have them.
+pub fn builtin_modules() -> List[String]:
+    mut modules: List[String] := []
+    for _name, module in PITH_BUILTINS:
+        if not modules.contains(module):
+            modules.push(module)
+    return modules
 
 ## whether a function of a module is a builtin.
 pub fn is_pith_builtin(module_path: String, name: String) -> Bool:
     return PITH_BUILTINS.get_default(name, "") == module_path
-
-## the builtins that a module can have, each with its module.
-pub fn pith_builtins() -> Map[String, String]:
-    return PITH_BUILTINS
-
-## the modules of the builtins that the nodes from `first` on call.
-pub fn called_builtin_modules(first: Int) -> List[String]:
-    mut modules: List[String] := []
-    for idx in first..node_count():
-        node := get_node(idx)
-        if node.kind == "call" and node.children.len() > 0:
-            callee := get_node(node.children[0])
-            if callee.kind == "ident" and PITH_BUILTINS.contains_key(callee.value):
-                module := PITH_BUILTINS[callee.value]
-                if not modules.contains(module):
-                    modules.push(module)
-    return modules

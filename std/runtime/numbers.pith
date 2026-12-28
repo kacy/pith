@@ -1,9 +1,9 @@
 # std.runtime.numbers: the builtins that read numbers from text. the compiler adds this
 # module to a program that calls one of them.
 
-# space, tab, newline, vertical tab, form feed and carriage return
+# space, tab, newline, form feed and carriage return
 fn is_space(byte: Int) -> Bool:
-    return byte == 32 or byte >= 9 and byte <= 13
+    return byte == 32 or byte >= 9 and byte <= 13 and byte != 11
 
 ## the builtin `parse_int`: the number in `text`, which can have a sign, and whitespace
 ## around it.
@@ -51,3 +51,38 @@ fn parse_any(text: String) -> Int!:
     if value == -9223372036854775807 - 1:
         fail "integer overflow"
     return 0 - value
+
+# the number in `text`, or the error message
+fn outcome(text: String) -> String:
+    result := parse_int(text)
+    return if result.is_ok: "{result.ok}" else: result.err
+
+test "parse_int reads signs and skips whitespace":
+    assert_eq(parse_int("42")!, 42)
+    assert_eq(parse_int("0")!, 0)
+    assert_eq(parse_int("-0")!, 0)
+    assert_eq(parse_int("+5")!, 5)
+    assert_eq(parse_int("-1")!, -1)
+    assert_eq(parse_int("007")!, 7)
+    assert_eq(parse_int("  -17\n")!, -17)
+    assert_eq(parse_int("\t+8\r\n")!, 8)
+
+test "parse_int refuses what is not a number":
+    for text in ["", " ", "-", "+", " - ", "12x", "x12", "1 2", "--1", "+-1", "- 1", "1.5", "1_000", "é", chr(11) + "1", "1234567890123456789x"]:
+        assert_eq(outcome(text), "invalid integer")
+
+test "parse_int reads the smallest and the largest number":
+    for text in ["9223372036854775807", "-9223372036854775808", "999999999999999999", "-999999999999999999", "1000000000000000000"]:
+        assert_eq(outcome(text), text)
+    assert_eq(outcome("0000000000000000000000000012"), "12")
+    for text in ["9223372036854775808", "-9223372036854775809", "9223372036854775810", "99999999999999999999", "99999999999999999999x"]:
+        assert_eq(outcome(text), "integer overflow")
+
+test "parse_int reads back what a number prints as":
+    mut n := 1
+    for step in 0..2000:
+        n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        for shift in [0, 9, 23, 41, 58]:
+            value := bit_shr(n, shift)
+            assert_eq(parse_int("{value}")!, value)
+            assert_eq(parse_int(" {value} ")!, value)

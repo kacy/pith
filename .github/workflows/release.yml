@@ -1,8 +1,8 @@
 name: release
 # builds the toolchain on each supported os and chip, checks that the packed
-# toolchain works from outside a checkout, and attaches the tarballs and
-# install.sh to the release. a pull request that touches the packaging runs
-# the builds without publishing.
+# toolchain works from outside a checkout with both backends, and attaches the
+# tarballs and install.sh to the release. a pull request that touches the
+# packaging runs the builds without publishing.
 on:
   push:
     tags: ["v*"]
@@ -66,8 +66,44 @@ jobs:
             dist/*.tar.gz.sha256
           if-no-files-found: error
 
-  publish:
+  # a release build with the packed toolchain. it needs llvm 19, which the
+  # runners above don't have. nothing here goes into the tarballs.
+  smoke-llvm:
     needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, package: ubuntu-22.04 }
+          - { runner: ubuntu-24.04-arm, package: ubuntu-22.04-arm }
+          - { runner: macos-15, package: macos-15 }
+          - { runner: macos-15-intel, package: macos-15-intel }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
+
+      - name: install llvm
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install llvm
+          else
+            tooling/ci_install.sh clang-19 llvm-19
+          fi
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: pith-${{ matrix.package }}
+          path: dist
+
+      - name: smoke test the package with llvm
+        run: SMOKE_LLVM=1 sh tooling/smoke_release.sh dist/pith-*.tar.gz
+
+  publish:
+    needs: [build, smoke-llvm]
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:

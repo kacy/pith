@@ -1,0 +1,122 @@
+# std.runtime.pipe: pipes between this program and the ones that it starts.
+#
+# a call on this program's end of a pipe never waits in the system. a task that has to wait
+# lets others run on its thread.
+
+import std.bytes as bytes
+import std.c as c
+import std.runtime.fd as fd
+
+extern "c":
+    fn read(file: Int32, into: Pointer, count: Int) -> Int
+    fn write(file: Int32, source: Pointer, count: Int) -> Int
+
+extern "pith":
+    fn pith_pipe_open(to_read: Int, other: Pointer) -> Int
+    fn pith_pipe_to_child(child: Int) -> Int
+    fn pith_pipe_hold(handle: Int) -> Int
+    fn pith_pipe_release(handle: Int)
+    fn pith_pipe_wait(handle: Int, to_read: Int) -> Int
+    fn pith_pipe_close(handle: Int) -> Int
+
+# how much `read_rest` asks for at once
+READ_STEP := 65536
+
+CLOSED := "it is closed"
+
+## this program's end of a pipe. tasks can share it until one of them closes it, which ends
+## the calls that are waiting too.
+pub struct Pipe:
+    handle: Int
+
+impl Drop for Pipe:
+    fn drop():
+        self.close()
+
+## a new pipe: this program's end, to read from or to write to, and the other end.
+pub fn open(to_read: Bool) -> (Pipe, fd.OpenFile)!:
+    other := c.buffer(8)!
+    handle := unsafe pith_pipe_open(if to_read: 1 else: 0, other.pointer())
+    if handle == 0:
+        fail fd.error_text(c.errno())
+    return (Pipe(handle), fd.OpenFile(unsafe other.pointer().load[Int]()))
+
+## something that can be read, as far as `wait` can tell, once a child has ended. there is
+## none where the system can't say when that happens.
+pub fn end_of_child(child: Int) -> Pipe?:
+    handle := unsafe pith_pipe_to_child(child)
+    return if handle == 0: none else: Pipe(handle)
+
+impl Pipe:
+    # the pipe's number, which stays its own until `release`
+    fn hold() -> Int!:
+        number := unsafe pith_pipe_hold(self.handle)
+        if number < 0:
+            fail CLOSED
+        return number
+
+    # release the number after a call that returned `result`. returns the call's error code,
+    # or 0.
+    fn release(result: Int) -> Int:
+        code := if result < 0: c.errno() else: 0
+        unsafe pith_pipe_release(self.handle)
+        return code
+
+    # wait until a call that failed with this code can go on. fails when it never can.
+    fn wait_after(code: Int, to_read: Bool) -> Bool!:
+        if code == fd.EINTR:
+            return true
+        if not fd.is_not_ready(code):
+            fail fd.error_text(code)
+        if not self.wait(to_read):
+            fail CLOSED
+        return true
+
+    ## wait until the pipe can be read or written, or has ended. returns false when it is
+    ## closed first.
+    fn wait(to_read: Bool) -> Bool:
+        return (unsafe pith_pipe_wait(self.handle, if to_read: 1 else: 0)) == fd.READY
+
+    ## add up to `count` bytes to a buffer. returns how many, which is 0 once the pipe is
+    ## empty and nothing can write to it any more.
+    fn read_into(buffer: bytes.ByteBuffer, count: Int) -> Int!:
+        while true:
+            room := unsafe buffer.room(count)
+            if room.is_null():
+                fail "out of memory"
+            number := self.hold()!
+            got := unsafe read(Int32(number), room, count)
+            code := self.release(got)
+            if code == 0:
+                unsafe buffer.grew(got)
+                return got
+            self.wait_after(code, true)!
+        return 0
+
+    ## read some of what there is, or none once nothing can come any more.
+    fn read(max_bytes: Int) -> Bytes!:
+        data := bytes.buffer()
+        self.read_into(data, fd.chunk_size(max_bytes))!
+        return data.take_bytes()
+
+    ## read until nothing can come any more.
+    fn read_rest() -> Bytes!:
+        data := bytes.buffer()
+        while self.read_into(data, READ_STEP)! > 0:
+            continue
+        return data.take_bytes()
+
+    ## write some of these bytes. returns how many.
+    fn write(data: Bytes) -> Int!:
+        while true:
+            number := self.hold()!
+            wrote := if data.is_empty(): 0 else: unsafe write(Int32(number), data.pointer(), data.len())
+            code := self.release(wrote)
+            if code == 0:
+                return wrote
+            self.wait_after(code, false)!
+        return 0
+
+    ## close this end. returns false when it was closed already.
+    fn close() -> Bool:
+        return unsafe pith_pipe_close(self.handle) != 0

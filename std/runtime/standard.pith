@@ -9,17 +9,11 @@ import std.runtime.fd as fd
 extern "pith":
     fn pith_wait_ready(file: Int, to_read: Int, timeout_ms: Int) -> Int
 
-# what `pith_wait_ready` returns when the time was up first, and when the file is ready
+# what `pith_wait_ready` returns when the time was up first
 TIMED_OUT := 0
-READY := 1
 
 # the most that one read asks for
 LARGEST_READ := 65536
-
-# the codes for a file that isn't ready. each system has one of them, and gives the other
-# to something that writing doesn't do.
-AGAIN_LINUX := 11
-AGAIN_MACOS := 35
 
 fn waits(number: Int, to_read: Bool, timeout_ms: Int) -> Int:
     return unsafe pith_wait_ready(number, if to_read: 1 else: 0, timeout_ms)
@@ -33,7 +27,7 @@ pub fn read(number: Int, count: Int, timeout_ms: Int) -> Bytes!:
     ready := waits(number, true, timeout_ms)
     if ready == TIMED_OUT:
         return bytes.empty()
-    if ready != READY:
+    if ready != fd.READY:
         fail "it can't be read"
     data := bytes.buffer()
     if fd.read_from(number, data, min(count, LARGEST_READ), fd.NEXT)! == 0:
@@ -48,7 +42,6 @@ pub fn write(number: Int, data: Bytes) -> Int!:
         if wrote >= 0:
             written += wrote
             continue
-        is_full := wrote == -AGAIN_LINUX or wrote == -AGAIN_MACOS
-        if not is_full or waits(number, false, -1) != READY:
+        if not fd.is_not_ready(-wrote) or waits(number, false, -1) != fd.READY:
             fail fd.error_text(-wrote)
     return written

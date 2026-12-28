@@ -15,6 +15,9 @@ extern "c":
     fn strlen(text: Pointer) -> Int
     fn strnlen(text: Pointer, limit: Int) -> Int
 
+# how many bytes an address has
+ADDRESS_SIZE := 8
+
 ## the error code of the last C call that failed on this thread. read it right
 ## after the call, before anything else can run.
 pub fn errno() -> Int:
@@ -76,6 +79,41 @@ impl Buffer:
 impl Drop for Buffer:
     fn drop():
         unsafe free(self.memory)
+
+## whether text has a NUL byte in it, where C would take the text to end.
+pub fn has_nul(text: String) -> Bool:
+    return (unsafe strlen(text.pointer())) != text.len()
+
+## texts as C takes a list of them, such as the arguments of a program: the address of
+## each, and null after the last.
+pub struct TextList:
+    texts: List[String]
+    addresses: Buffer
+
+## a list of texts for C. fails when one of them has a NUL byte.
+pub fn text_list(texts: List[String]) -> TextList!:
+    # its own list, so that nothing takes a text away while C can see it
+    kept := texts.copy()
+    addresses := buffer((kept.len() + 1) * ADDRESS_SIZE)!
+    for text, at in kept:
+        if has_nul(text):
+            fail "a text for C can't have a NUL byte"
+        unsafe addresses.memory.store[Pointer](text.pointer(), at * ADDRESS_SIZE)
+    return TextList(kept, addresses)
+
+impl TextList:
+    ## where the list starts. it is valid while the value is.
+    fn pointer() -> Pointer:
+        return self.addresses.memory
+
+test "a list of texts ends with null":
+    words := text_list(["one", "", "three"])!
+    texts := words.pointer()
+    unsafe:
+        assert_eq(text(texts.load[Pointer]())!, "one")
+        assert_eq(text(texts.load[Pointer](8))!, "")
+        assert_eq(text(texts.load[Pointer](16))!, "three")
+        assert(texts.load[Pointer](24).is_null())
 
 test "a buffer holds what C writes":
     room := buffer(20)!

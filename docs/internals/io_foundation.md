@@ -118,23 +118,18 @@ as the peer takes, which is the right default for a connection you opened and
 expect an answer on, and the wrong one for a connection some stranger opened.
 
 `tcp.set_timeout(fd, ms)`, or `stream.set_timeout(ms)` on a `TcpStream`, bounds
-it. A read that reaches the deadline with nothing to show for it fails, and the
-error does not distinguish that from a connection that closed; both mean "no
-more bytes are coming". Passing `0` (or less) clears the deadline and puts the
-socket back to waiting indefinitely. The deadline covers one read call, not a
+it. A read that got nothing by then fails with "it timed out", where one on a
+closed socket says "it is closed". Passing `0` (or less) clears the timeout, and
+reads wait for as long as it takes again. The timeout covers one read call, not a
 whole conversation, so a read that returns bytes leaves the next one a full
-deadline again.
+timeout again. `tcp.set_read_deadline` bounds all reads up to a point in time.
 
-The deadline holds on both concurrency backends, through the same mechanism on
-each. It lives on the socket (`SO_RCVTIMEO`), so the OS-thread backend gets it
-from the kernel bounding its blocking read, and the green backend reads the same
-value back and bounds its reactor wait by it. It used to hold only on the
-OS-thread backend, which made every read timeout in the stdlib inert in the
-default configuration: a client that connected and sent nothing pinned a server
-task for good.
+Both hold on both concurrency backends, through the same code. Every socket is
+non-blocking: a call that would have to wait says so, `std.runtime.handle` works
+out how long it may wait from the limits kept with the handle, and the runtime
+waits in the reactor for a green task and in `poll` for a thread.
 
-The deadline does not reach a pipe. `SO_RCVTIMEO` is a socket option, so a
-child process's stdout has no deadline to set and a read on it waits for the
+A child process's pipe has no timeout to set, and a read on it waits for the
 child. Bound a child with `process.run_ctx`/`output_ctx` and a context deadline
 instead. `output_ctx` reads both pipes with the context, so a grandchild that
 holds them open cannot make it wait past the deadline.

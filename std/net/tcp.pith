@@ -149,21 +149,15 @@ pub fn write_all_bytes(fd: Int, data: Bytes) -> Int!:
 
 # Set read timeout in milliseconds (0 = no timeout).
 #
-# a read that reaches the deadline with nothing to show for it fails, exactly as
-# a closed connection does; the error does not distinguish them. zero or less
-# clears the deadline, so the socket waits indefinitely again, which is what a
-# socket that was never given one does.
+# a read that got nothing by then fails with "it timed out". zero or less clears
+# the timeout, so reads wait for as long as it takes again.
 #
-# the deadline means the same thing on both concurrency backends. it is stored on
-# the socket itself (SO_RCVTIMEO), so the os-thread backend gets it from the
-# kernel bounding its blocking read, and the green backend reads the same value
-# back and bounds its reactor wait by it. the deadline covers one read call, not
-# the whole conversation: a read that returns bytes leaves the next one a fresh
-# deadline.
+# the timeout covers one read call, not the whole conversation: a read that
+# returns bytes leaves the next one a fresh timeout. it works the same on both
+# concurrency backends.
 #
-# a fresh connection starts with no deadline on either backend: connect() hands
-# back a socket that waits indefinitely. set this explicitly on a client
-# connection whose reads must be bounded.
+# a fresh connection has no timeout. set this on a client connection whose reads
+# must be bounded.
 pub fn set_timeout(fd: Int, ms: Int):
     tcp_set_timeout(fd, ms)
 

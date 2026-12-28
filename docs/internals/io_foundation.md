@@ -85,7 +85,7 @@ which means the reader is gone. Use them unless you have a specific reason to
 handle the count yourself. The same pair exists at every level:
 
 - FD level: `std.net.tcp`'s `write` / `write_all` / `write_all_bytes`
-- Stream level: `TcpStream`, `FileStream`, `ProcessStdin`
+- Stream level: `TcpStream`, `FileStream`, `InputPipe`
 - TLS: `Conn.write_bytes` is capped at one 16 KiB record, so it too is a partial
   write by construction; `Conn.write_all_bytes` is the loop
 - The buffered writers flush through `write_all`, so they are already correct
@@ -136,10 +136,8 @@ task for good.
 The deadline does not reach a pipe. `SO_RCVTIMEO` is a socket option, so a
 child process's stdout has no deadline to set and a read on it waits for the
 child. Bound a child with `process.run_ctx`/`output_ctx` and a context deadline
-instead: `wait_ctx` spawns at most one shared waiter task per `Process`, and
-`output_ctx` checks context cancellation while draining pipes and closes parent
-pipe ends on timeout or error so grandchildren holding pipes open cannot hang
-past the deadline.
+instead. `output_ctx` reads both pipes with the context, so a grandchild that
+holds them open cannot make it wait past the deadline.
 
 Nothing sets a deadline for you: a fresh connection has no read deadline, on
 either backend. `connect` hands back a socket that waits indefinitely, so a
@@ -193,31 +191,26 @@ task's registry until that task ends.
 ## The buffered readers and writers hold an interface value
 
 A buffered text reader is one type, `BufferedReader`, whatever it reads from.
-Its source is an interface value of type `TextSource`, which has two methods:
-`read_chunk` for a plain read of raw bytes and `read_chunk_ctx` for the same
-read with a context. A refill calls one of them through the interface, and
-nothing else in `read`, `read_line` or `read_until` depends on the source. The
-writer side is the same: `BufferedWriter` flushes into a `TextTarget`, which
-has `write_all` and `write_all_ctx`. The bytes side uses the existing
-interfaces: `BufferedBytesReader` reads from a `BytesReader` and
-`BufferedBytesWriter` writes to a `BytesWriter`.
+Its source is an interface value of type `BytesReader`: `read_bytes` for a plain
+read, and `read_bytes_ctx` for the same read with a context. A refill calls one
+of them through the interface, and nothing else in `read`, `read_line` or
+`read_until` depends on the source. The writer side is the same:
+`BufferedWriter` flushes into a `BytesWriter`. `BufferedBytesReader` and
+`BufferedBytesWriter` use the same two interfaces.
 
 A new source or target needs only an impl of the interface; `buffered_reader`,
 `buffered_writer`, `buffered_bytes_reader` and `buffered_bytes_writer` take
 any value that implements it. Dispatching through the interface costs one
 indirect call per fill or flush.
 
-`TextSource` does not reuse `BytesReader`'s method name because one type cannot
-declare the same method in two interface impls, and the streams already
-implement `BytesReader`.
-
-The deadline-aware reads and writes (`read_ctx`, `read_line_ctx`,
+The reads and writes with a context (`read_ctx`, `read_line_ctx`,
 `read_until_ctx`, `write_ctx`, `flush_ctx`) are a second implementation,
 because they return a different error type and the context has to reach the
-source read itself. Every text buffered reader and writer (`BufferedReader` and
-`BufferedWriter`, regardless of source or target) offers them. A string, a
-string buffer and a file never block, so their `_ctx` calls check the context
-once and then do the plain call.
+source read itself. Every buffered text reader and writer offers them.
+`read_bytes_ctx` and `write_bytes_ctx` are default methods, which look at the
+context once and then do the plain call. That is enough for a string, a string
+buffer and a file, which never block. `TcpStream` and the pipes of
+`std.os.process` have their own versions, which give up while they wait.
 
 Three properties are worth knowing when reading that code, because all are easy
 to lose:
@@ -260,7 +253,7 @@ while true:
 
 ## Closing a child's stdin
 
-`ProcessStdin` implements `Closer`. `close()` closes the write end of the pipe,
+`InputPipe`, which `child.stdin()` returns, implements `Closer`. `close()` closes the write end of the pipe,
 so a child that reads to the end of its input, like `sort` or `wc`, sees end of
 file and can finish. A write after the close fails, and a second close does
 nothing. A `BufferedWriter` over the pipe holds text until it flushes, so

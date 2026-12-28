@@ -115,14 +115,17 @@ TCP stream waits can use contexts the same way through `std.io`:
 
 Process stdio can use the same pattern:
 
-- `ProcessStdout.read_ctx(ctx, max_bytes)`
-- `ProcessStdout.read_all_ctx(ctx)`
-- `ProcessStderr.read_ctx(ctx, max_bytes)`
-- `ProcessStderr.read_all_ctx(ctx)`
-- `ProcessStdin.write_ctx(ctx, data)`
-- `ProcessStdin.write_all_ctx(ctx, data)`
+- `OutputPipe.read_ctx(ctx, max_bytes)`, on a child's `stdout()` or `stderr()`
+- `OutputPipe.read_all_ctx(ctx)`
+- `InputPipe.write_ctx(ctx, data)`, on a child's `stdin()`
+- `InputPipe.write_all_ctx(ctx, data)`
 - `BufferedReader.read_ctx(ctx, max_bytes)` and `read_line_ctx(ctx)`, from
-  `stdout.buffered()` or `stderr.buffered()`
+  `stdout().buffered_reader()`
+- `Process.wait_ctx(ctx)`
+
+All of these wait through `Context.wait_until`, which waits on the handle for at
+most 10 ms at a time and looks at the context in between. They wait before they
+read or write, so a call that gives up has taken nothing from the stream.
 
 Context cancellation is cooperative. Cancelling a context stops the wait but
 does not stop the task itself.
@@ -607,7 +610,7 @@ Pith code, so its loops are preempted like any others. `std.crypto.password`
 lets four hashes run at once, which bounds the memory they hold.
 
 Child processes take neither route. A pipe is pollable where a regular file is
-not, so `ProcessStdout.read` and its siblings park on the reactor the way a
+not, so `OutputPipe.read` and its siblings park on the reactor the way a
 socket does. For `Process.wait`, Linux 5.3+ hands out a `pidfd` that becomes
 readable when a child exits and parks directly on the `epoll` reactor; on macOS
 and BSDs, `Process.wait` asks without blocking every 2 ms and sleeps in between,

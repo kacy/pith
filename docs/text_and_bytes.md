@@ -206,7 +206,7 @@ If you know roughly how big it'll get, start with `bytes.buffer_with_capacity(n)
 
 `ByteArray` is for bytes you change in place. Start with `bytes.array()`,
 `bytes.array_with_capacity(n)`, `bytes.array_from(data)` or `bytes.array_filled(count, value)`,
-and use `get`, `set`, `push`, `write`, `len`, `clear`, `bytes()` or `pread_from_fd`.
+and use `get`, `set`, `push`, `write`, `len`, `clear` or `bytes()`.
 
 A buffer frees its memory when nothing holds it any more, so you rarely need `free`.
 

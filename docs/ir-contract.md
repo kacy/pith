@@ -644,9 +644,8 @@ its error can say no more than `<name> failed`. Every other fallible builtin
 returns the `(is_ok, payload)` pair in two registers instead, reached by
 `rcall`, so the error carries the runtime's own message. That covers the
 parsers (#1140), the byte-count writes, where an empty write is a success of 0
-(#1153), and the calls that fail for reasons outside the program: opening,
-reading or writing a file by path (including `file_open_regular_read*`,
-`file_pread_*`, `list_dir_slab`, and `fs_tree_usage*`), connecting, listening,
+(#1153), and the calls that fail for reasons outside the program: reading or
+writing a file by path, `list_dir_slab` and `fs_tree_usage*`, connecting, listening,
 resolving a host name and starting a process. The `PAIR_*_FUNCS` tables in
 `ir_metadata.pith` list them by the kind of their ok value. An error about
 something the caller named

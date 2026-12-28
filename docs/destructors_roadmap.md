@@ -46,7 +46,7 @@ helpers and holding the structs directly let both move onto `Drop` alongside
 
 | Type | Closer | Lost when skipped | Double close |
 |---|---|---|---|
-| `FileStream` | `close()` | The OS fd and the runtime's file-handle entry | Safe |
+| `FileStream` | `close()` | The OS fd | Safe |
 | `TcpStream` | `close()` | The socket fd and its reactor registration | Safe |
 | `Process` | `close()` | The process-handle entry, up to three pipe fds, and the child goes unreaped | Safe |
 | `BufferedBytesReader` / `BufferedBytesWriter` | `free()` | Four threadlocal map entries each, including the cached `Bytes` | Safe |

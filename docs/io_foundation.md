@@ -118,9 +118,9 @@ fn main() -> Int!:
     rf := fs.open_read("sample.txt")!
     defer rf.close()
     head := rf.pread(0, 4)!
-    buf := bytes.array_with_capacity(16)
+    buf := bytes.buffer()
     n := rf.pread_into(buf, 6, 4)!
-    print("{rf.size} {head.to_string_utf8()!} {n} {buf.bytes().to_string_utf8()!}")
+    print("{rf.size} {head.to_string_utf8()!} {n} {buf.string()}")
     return 0
 ```
 
@@ -130,9 +130,13 @@ fn main() -> Int!:
 
 `open_read` opens with `O_NONBLOCK` and checks `fstat`, so directories, FIFOs, sockets
 and devices fail instead of blocking. `open_read_nofollow` adds `O_NOFOLLOW` and also
-refuses a trailing symlink. `rf.size` caches the file's byte length from open,
-`pread_into` reuses a `bytes.ByteArray`'s backing capacity, and `ReadFile` closes itself
-when dropped (`close()` closes immediately and a second `close()` is a no-op).
+refuses a trailing symlink. `rf.size` is the file's length when it was opened.
+`pread_into` replaces what a `ByteBuffer` has, and uses its memory again.
+
+Several tasks can use one `ReadFile` or `FileStream`, and any of them can close it. A read
+or a write that is already running finishes first. After that, each call fails with
+`the file is closed`, and a second `close()` does nothing. A file that nobody closes is
+closed with the last use of its value.
 
 | Call | What it does |
 | --- | --- |

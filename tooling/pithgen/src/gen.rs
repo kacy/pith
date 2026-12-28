@@ -5,6 +5,7 @@
 // bare `none` in typed positions, and enum variants reached through a module
 // alias — the places compiler bugs have historically lived.
 
+use crate::branches::Branches;
 use crate::eval::{lookup, ArmSem, BaseSem, Body, CmpOp, Env, PickSem, Stmt, Val, E};
 use crate::rng::Rng;
 
@@ -162,29 +163,26 @@ const FN_POOL: &[&str] = &["blend", "carry", "weigh", "stamp", "tally", "probe",
 const FIELD_POOL: &[&str] = &["label", "weight", "count", "tag", "note", "rank", "extra", "inner"];
 /// the ownership shapes by id. a shape prints lines tagged `own-<name>:` (the
 /// shrink shape prints own-grow half the time), and `--shapes` takes names or
-/// ids. ids below OWN_SHAPES_SETTLED run clean on main's toolchain; the rest
-/// are pending (see GenOpts::pending). when their fixes land, set
-/// OWN_SHAPES_SETTLED to OWN_SHAPES and every program draws them.
+/// ids.
 const OWN_SHAPE_NAMES: &[&str] = &[
     "clear", "remove", "set", "call", "struct", "global", "field", "method", "element", "optional",
     "weaktmp", "weaklive", "iflet", "closure", "optbind", "ifletclear", "match", "return", "shrink",
     "tmpfield", "closurefield", "nested", "cut",
-    // pending: closures called out of a holder
+    // closures called out of a holder
     "fnfield", "fnself", "fnelem", "fnelemself",
-    // pending: a catch-all or tuple arm that drops its borrowed subject
+    // a catch-all or tuple arm that drops its borrowed subject
     "viewfield", "viewstring", "viewenum", "viewelem", "viewtuple", "viewtail", "viewloop",
-    // pending: a sibling operand drops what an earlier one read
+    // a sibling operand drops what an earlier one read
     "sibcat", "sibinterp", "sibtuple", "sibmapkey", "sibarg", "sibassign", "sibindex",
-    // pending: interpolating an optional struct, list or map
+    // interpolating an optional struct, list or map
     "optstruct", "optlist", "optmap",
-    // pending: a kept getter optional outlives its container's hold
+    // a kept getter optional outlives its container's hold
     "getkept", "getkeptmap", "getkeptstr",
-    // pending: map, filter and reduce whose function changes what they walk
+    // map, filter and reduce whose function changes what they walk
     "walkfield", "walkfilter", "walkclear", "walkpush", "walkreplace",
-    // pending: consumers of a weak read
+    // consumers of a weak read
     "weakunwrap", "weakmatch", "weakstore", "weakinterp",
 ];
-const OWN_SHAPES_SETTLED: u32 = 23;
 const OWN_SHAPES: u32 = OWN_SHAPE_NAMES.len() as u32;
 
 /// the ownership shape's name for an id
@@ -196,12 +194,6 @@ pub fn shape_name(k: u32) -> &'static str {
 /// options always give the same program.
 #[derive(Clone)]
 pub struct GenOpts {
-    /// `--pending-shapes`: draw the pending ownership shapes too. they
-    /// reproduce bugs main's toolchain still has, so they stay out of the
-    /// default programs (the deterministic gate, the nightly hunt) until the
-    /// fixes land. without it a seed gives the program it gave before they
-    /// were added.
-    pub pending: bool,
     /// emit exactly these ownership shapes in every program, to attribute
     /// findings to one shape
     pub only: Option<Vec<u32>>,
@@ -219,7 +211,6 @@ impl GenOpts {
             .and_then(|i| args.get(i + 1))
             .map(|list| parse_shapes(list));
         GenOpts {
-            pending: args.iter().any(|a| a == "--pending-shapes"),
             only,
             rounds: args.iter().any(|a| a == "--leak"),
         }
@@ -266,7 +257,12 @@ pub fn generate(seed: u64, opts: &GenOpts) -> Program {
     if g.feats.ownership {
         g.emit_ownership_decls();
     }
-    let main_body = g.gen_main();
+    let branches = (g.opts.only.is_none() && !g.opts.rounds).then(|| Branches::new(seed).program());
+    if let Some((functions, ..)) = &branches {
+        g.decl_text[0].push_str(functions);
+        g.decl_text[0].push('\n');
+    }
+    let main_body = g.gen_main(branches.map(|(_, main, expected)| (main, expected)));
     g.render(main_body)
 }
 
@@ -1913,7 +1909,8 @@ impl Gen {
 
     // ---------- main generation ----------
 
-    fn gen_main(&mut self) -> String {
+    /// `branches` is a last block that was made elsewhere, with what it prints.
+    fn gen_main(&mut self, branches: Option<(String, Vec<String>)>) -> String {
         let mut sc = Scope::new(0);
         let mut blocks: Vec<String> = Vec::new();
 
@@ -2005,6 +2002,12 @@ impl Gen {
             }
         }
         blocks.push(filler);
+        if let Some((block, expected)) = branches {
+            blocks.push(block);
+            for line in expected {
+                self.expect(line);
+            }
+        }
 
         let mut out = String::from("fn main():\n");
         for b in blocks {
@@ -3000,8 +3003,9 @@ impl ONode:
         return s
 "#;
         self.decl_text[0].push_str(decls);
-        if self.opts.pending || self.opts.only.is_some() {
-            self.decl_text[0].push_str(PENDING_DECLS);
+        self.decl_text[0].push_str(DROP_DECLS);
+        if !self.feats.concurrency {
+            self.decl_text[0].push_str(GLOBAL_DECLS);
         }
         if self.opts.rounds {
             self.decl_text[0].push_str(ROUNDS_DECLS);
@@ -3011,8 +3015,7 @@ impl ONode:
     fn block_ownership(&mut self, out: &mut String, _sc: &mut Scope) {
         // pick a varied subset so programs differ by seed, but keep the odds
         // high that any given shape appears across a batch
-        let n = if self.opts.pending { OWN_SHAPES } else { OWN_SHAPES_SETTLED };
-        let mut ids: Vec<u32> = (0..n).collect();
+        let mut ids: Vec<u32> = (0..OWN_SHAPES).collect();
         for i in (1..ids.len()).rev() {
             let j = self.rng.below(i + 1);
             ids.swap(i, j);
@@ -3023,7 +3026,7 @@ impl ONode:
         let mut emitted = 0;
         for k in ids {
             // force the first couple regardless so the block is never empty
-            if self.opts.only.is_none() && emitted >= 2 && !self.rng.chance(60) {
+            if self.opts.only.is_none() && emitted >= 2 && !self.rng.chance(30) {
                 continue;
             }
             if self.opts.rounds {
@@ -3350,7 +3353,7 @@ impl ONode:
                 out.push_str("        break\n");
                 self.expect(format!("own-closure: {}", a));
             }
-            _ => self.emit_pending_shape(out, k, &v),
+            _ => self.emit_drop_shape(out, k, &v),
         }
     }
 
@@ -3379,12 +3382,11 @@ impl ONode:
         (code, parts.into_iter().map(|p| p.1).collect())
     }
 
-    /// the pending shapes: the classes #1277 fixes, which main's toolchain
-    /// still gets wrong. each drops the owner of a value it read (or keeps a
+    /// the shapes of the classes #1277 fixed. each drops the owner of a value it read (or keeps a
     /// count it should not) and reads the value after an oscrub, so a freed
     /// value reads back as filler and a stranded count shows as a live weak
     /// edge.
-    fn emit_pending_shape(&mut self, out: &mut String, k: u32, v: &str) {
+    fn emit_drop_shape(&mut self, out: &mut String, k: u32, v: &str) {
         let name = shape_name(k);
         match name {
             "fnfield" => {
@@ -3543,8 +3545,9 @@ impl ONode:
             }
             "sibassign" => {
                 // a store whose value, a call, overwrites the field, the
-                // global or the receiver being stored to
-                match self.rng.below(3) {
+                // receiver or the global being stored to. a program with tasks
+                // can't write a global outside a guard
+                match self.rng.below(if self.feats.concurrency { 2 } else { 3 }) {
                     0 => {
                         let (ac, _) = self.oheap('s');
                         out.push_str(&format!(
@@ -3555,7 +3558,7 @@ impl ONode:
                         out.push_str(&format!("    print(\"own-sibassign: {{{}.name}}\")\n", v));
                         self.expect("own-sibassign: !".to_string());
                     }
-                    1 => {
+                    2 => {
                         out.push_str("    og_name = oset_global()\n");
                         out.push_str("    print(\"own-sibassign: {og_name}\")\n");
                         self.expect("own-sibassign: oouter-global".to_string());
@@ -3807,11 +3810,20 @@ impl ONode:
     }
 }
 
-/// the helpers the pending ownership shapes lean on, appended after the
-/// settled ones. every callee here drops something its caller may still be
+/// a global that the call whose result it gets also writes.
+const GLOBAL_DECLS: &str = r#"
+mut og_name := "ostart"
+
+fn oset_global() -> String:
+    og_name = "oinner" + "-global"
+    oscrub()
+    return "oouter" + "-global"
+"#;
+
+/// the helpers those shapes lean on. every callee here drops something its caller may still be
 /// reading, then oscrubs, so a freed struct or string is reused before the
 /// caller looks at it again.
-const PENDING_DECLS: &str = r#"
+const DROP_DECLS: &str = r#"
 struct OLeaf:
     name: String
 
@@ -3842,8 +3854,6 @@ struct OItems:
 
 struct OBox:
     mut o: ONode
-
-mut og_name := "ostart"
 
 fn oscrub():
     mut junk: List[OLeaf] := []
@@ -3911,11 +3921,6 @@ fn oswap_o(h: OBox) -> String:
     h.o = ONode(name: "oswapped", val: 0, tags: [], next: none, back: none)
     oscrub()
     return "ov" + "-x"
-
-fn oset_global() -> String:
-    og_name = "oinner" + "-global"
-    oscrub()
-    return "oouter" + "-global"
 
 fn oweak_match(v: OWeak) -> String:
     return match v.w:

@@ -960,7 +960,7 @@ fuzz-runtime-check:
 # any finding is a regression in the checker, the emitter, or the
 # runtime's ownership paths. use tooling/pithgen directly for open-ended
 # hunts and wider ranges.
-pithgen-check: build self-host self-host-ir-driver
+pithgen-check: build self-host self-host-ir-driver count-checker
 	@echo "--- pithgen check (typed programs, fixed seeds, deterministic) ---"
 	@cargo build --release --quiet --manifest-path tooling/pithgen/Cargo.toml
 	@rm -rf .pith-build/pithgen-check
@@ -980,7 +980,7 @@ pithgen-check: build self-host self-host-ir-driver
 # compiler itself against the asan runtime. this is not part of the
 # deterministic gate; it needs the asan runtime and finds, not asserts.
 # PITHGEN_SEEDS overrides the range (default a quick 0..200 smoke), and
-# PITHGEN_FLAGS passes generation options (--pending-shapes, --shapes LIST).
+# PITHGEN_FLAGS passes generation options (--shapes LIST).
 pithgen-sanitize: build self-host self-host-ir-driver
 	@echo "--- pithgen sanitize (asan matrix over freelist and green) ---"
 	@test -n "$(PITHGEN_CC)" -a -n "$(PITHGEN_RUNTIME_LIB)" || { echo "set PITHGEN_CC to an asan linker wrapper and PITHGEN_RUNTIME_LIB to an asan-built libpith_runtime.a"; exit 2; }
@@ -1734,8 +1734,8 @@ validate-ir-contract-only:
 # without the variable emits, so the marks can't change the generated code.
 # the same marked ir then goes through the rust and the pith version of the
 # checker. a difference between the two fails the target, and so does a function
-# they find unbalanced or a borrow a write can drop. it runs the unit tests of
-# the pith version first.
+# they find unbalanced or can't settle, or a borrow a write can drop. it runs the
+# unit tests of the pith version first.
 count-marks-check-only:
 	@bash tooling/ir_corpus_check.sh count-marks
 

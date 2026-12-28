@@ -32,6 +32,13 @@ whose printed value cannot be pinned (spawn interleavings, for example) are
 not printed. `gen --seed N` shows the prediction after the
 files; `--out` writes it as expected.txt.
 
+`branches.rs` adds a block about the value of an `if`, a `match`, a `select`, a
+`catch` or an `else`. Each arm takes its value from a different place: a literal,
+`none`, a local, a field, a payload that the arm binds, a call, or another
+branch. The block then returns the value, stores it, passes it as an argument or
+drops it. An arm that takes a count that its neighbor doesn't is a mistake that
+the compiler has made before.
+
 The same seed gives the same program: the PRNG is splitmix64-seeded
 xoshiro256**, and generation never consults time or environment. The
 expected output is part of the same determinism contract.
@@ -43,6 +50,10 @@ expected output is part of the same determinism contract.
 - **build-fail**: check accepts, build fails. Always a bug: this is
   the checked-means-buildable seam, and "IR consumer verifier error"
   here is a compiler defect by definition.
+- **count-check**: every build runs the count checker (`PITH_CHECK_COUNTS`,
+  [docs/ir-contract.md](../../docs/ir-contract.md)). A function that doesn't
+  balance is a finding, and so is one that the checker can't settle. A program
+  with such a mistake often prints the right output, so no other oracle sees it.
 - **build-crash / run-crash**: a signal death anywhere. A clean
   "pith runtime error" exit 1 is a controlled failure and does not count
   as a finding.
@@ -78,7 +89,7 @@ a straight diff.
 
 Most programs (85%) also get an ownership block: fixed helper declarations
 (`ONode` with a strong `next` and a weak `back`, `OHolder`, `OSlot`, a
-global list, churn and refill helpers) and a random subset of 23 shapes aimed
+global list, churn and refill helpers) and a random subset of 56 shapes aimed
 at the emitter's borrow-or-own decision. These are the shapes that have
 broken before, plus their neighbors: a `for` loop whose body clears, removes,
 overwrites or pushes onto the list it walks, directly or through a call, a
@@ -89,11 +100,7 @@ that is then cleared or rebound; early return, `continue` and nested loops
 over mutated lists. Every value they print is a fresh heap string the
 generator computes, so a stale read shows up as filler.
 
-`--pending-shapes` adds 33 more, originally written for the classes #1277
-fixed. Those fixes have landed on main, while the shapes still sit behind
-`--pending-shapes` (and out of the default programs, `pithgen-check` and the
-nightly hunt) until `OWN_SHAPES_SETTLED` is bumped to cover them. Without the
-flag a seed gives the program it gave before they were added. They are: a
+Of the 56, 33 come from the classes that #1277 fixed: a
 closure in a field or a list element called with an argument read from the
 same holder, that overwrites the field, replaces itself or empties its list
 (`fnfield`, `fnself`, `fnelem`, `fnelemself`); a catch-all or tuple arm over
@@ -158,7 +165,7 @@ no std import. A shape that builds a reference cycle on purpose breaks it
 before it returns; one that did not would leak by design.
 
 ```
-make pithgen-leak PITHGEN_SEEDS=0..200 PITHGEN_FLAGS=--pending-shapes
+make pithgen-leak PITHGEN_SEEDS=0..200
 ```
 
 ## Reducing a finding

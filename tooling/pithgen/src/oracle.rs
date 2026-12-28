@@ -604,6 +604,26 @@ fn leak_oracle(seed: u64, exe_s: &str, case_dir: &Path, base_envs: &[(String, St
     }
 }
 
+/// The functions whose reference counts don't balance, or can't be settled, as the
+/// build reports them. A program can have such a mistake and still print what it should.
+fn count_findings(seed: u64, stderr: &str) -> Vec<Finding> {
+    let problems = stderr.lines().filter_map(|line| {
+        let kinds = ["unbalanced", "borrow", "undecided fn"];
+        let (kind, rest) = line.strip_prefix("  ")?.split_once(": ")?;
+        let (_, problem) = rest.split_once(": ").filter(|_| kinds.contains(&kind))?;
+        Some((format!("{kind}: {problem}"), line))
+    });
+    problems
+        .map(|(problem, line)| Finding {
+            seed,
+            class: "count-check".into(),
+            signature: signature_of(&problem),
+            detail: line.trim().into(),
+            wo_pair: None,
+        })
+        .collect()
+}
+
 pub fn run_case(
     seed: u64,
     files: &[(String, String)],
@@ -680,14 +700,11 @@ pub fn run_case(
     // oracle: build after a clean check
     let mut built = false;
     if check_ok && findings.is_empty() {
-        let build = run_with_timeout(
-            &pith_s,
-            &["build", "main.pith"],
-            case_dir,
-            &tc.envs,
-            Duration::from_secs(90),
-        )
-        .expect("spawn pith build");
+        let mut envs = tc.envs.clone();
+        envs.push(("PITH_CHECK_COUNTS".into(), "2".into()));
+        let build = run_with_timeout(&pith_s, &["build", "main.pith"], case_dir, &envs, Duration::from_secs(90))
+            .expect("spawn pith build");
+        findings.extend(count_findings(seed, &build.stderr));
         if build.timed_out {
             hang = Some("build timeout".into());
         } else if let Some(sig) = build.signal {
@@ -823,6 +840,21 @@ pub fn run_case(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_function_with_a_count_mistake_is_a_finding() {
+        let report = "count check: 9 balanced, 1 unbalanced, 1 undecided, 4 without marks\n\
+            \x20 unbalanced: pick_12: gives up 1 count(s) more than it took, on `field 14 11 8 string name`\n\
+            \x20 undecided: 1 paths join with different counts\n\
+            \x20 undecided fn: keep_3: paths join with different counts, at `jmp L7`\n";
+        let signatures: Vec<String> = count_findings(1, report).into_iter().map(|f| f.signature).collect();
+        let expected = [
+            "unbalanced: gives up N count(s) more than it took, on `field N N N string name`",
+            "undecided fn: paths join with different counts, at `jmp LN`",
+        ];
+        assert_eq!(signatures, expected);
+        assert!(count_findings(1, "count check: 9 balanced, 0 unbalanced, 0 undecided, 4 without marks\n").is_empty());
+    }
 
     fn lines(v: &[(&str, bool)]) -> Vec<ExpLine> {
         v.iter()

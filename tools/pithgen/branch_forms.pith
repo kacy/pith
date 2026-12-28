@@ -8,13 +8,13 @@ from branch_values import Branch, Result, Says, field_of, heap_text, pack, said_
 from rng import Names, Rng
 from values import Env, Value
 
-pub struct Reader:
+pub struct Binding:
     pub name: String
     pub result: Result
 
 ## the names that an expression can use.
 pub struct Reach:
-    pub names: List[Reader]
+    pub names: List[Binding]
     ## the `Int` that the conditions look at
     pub number: String
 
@@ -41,7 +41,7 @@ impl Reach:
     ## this, and one more name.
     pub fn with(name: String, result: Result) -> Reach:
         names := self.names.copy()
-        names.push(Reader(name, result))
+        names.push(Binding(name, result))
         return Reach(names, self.number)
 
     ## the value of the `Int`.
@@ -86,7 +86,7 @@ impl Branches:
         return Branch("bmake(\"{tag}\", {reach.number})", Says.All, fn(env: Env) => pack(tag, reach.number_in(env)))
 
     fn named(result: Result, reach: Reach) -> Branch?:
-        known := reach.names.filter(fn(reader: Reader) => reader.result == result)
+        known := reach.names.filter(fn(binding: Binding) => binding.result == result)
         if known.is_empty():
             return none
         name := self.rng.pick(known).name

@@ -34,10 +34,6 @@ impl Drop for Scratch {
     }
 }
 
-fn cstring(text: &str) -> CString {
-    CString::new(text).unwrap()
-}
-
 #[test]
 fn invalid_file_paths_return_safe_defaults() {
     let invalid = [0xffu8, 0x00];

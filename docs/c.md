@@ -211,9 +211,9 @@ fn main():
 
 A field is an integer type, `Float`, `Float32`, `Bool`, `Pointer`, or another struct from
 an `extern` block. For a `char *`, use `Pointer`. For an array inside a struct, declare a
-field for each element. C puts padding between fields so that each one starts at a multiple
-of its own size, and Pith does the same. A struct that the header marks as packed needs
-`load` and `store` with the offset of each field.
+field for each element. C leaves room between fields so that each number starts at a
+multiple of its own size, and Pith does the same. A struct that the header marks as packed
+needs `load` and `store` with the offset of each field.
 
 ## Read what C returns
 

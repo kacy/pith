@@ -366,6 +366,7 @@ cases=(
   tests/leaks/leak_r2_result_and_default_rc
   tests/leaks/leak_r3_ir_rc
   tests/leaks/leak_c_calls
+  tests/leaks/leak_element_of_temporary
 )
 
 # a case file that never made it into the list above measures nothing and says

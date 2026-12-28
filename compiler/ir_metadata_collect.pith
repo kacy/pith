@@ -3,7 +3,7 @@
 
 from ast import Node, get_node, node_count
 from lexer import int_literal_value
-from checker import c_argument_widens_to_optional, c_argument_widens_to_result, c_interface_coercion, collect_generic_parameter_names, decode_tid_list, enum_instance_base_name, enum_instance_tids, enum_instance_type_args, generic_base_identity, get_generic_declaration_index, has_generic_declaration, module_declares_generic, struct_instance_base_name, struct_instance_tids, struct_instance_type_args
+from checker import c_argument_widens_to_optional, c_argument_widens_to_result, c_interface_coercion, collect_generic_parameter_names, decode_tid_list, enum_instance_base_name, enum_instance_tids, enum_instance_type_args, get_generic_declaration_index, has_generic_declaration, struct_instance_base_name, struct_instance_tids, struct_instance_type_args
 from types import get_type_name, lookup_entry_type_id, lookup_qualified_type_id, lookup_type_id
 from type_names import written_name
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind, ir_unwrap_pub_child, ir_unwrap_pub_node
@@ -15,7 +15,7 @@ from ir_types import ir_alias_target_node, ir_checked_type, ir_impl_method_key, 
 from ir_symbols import ir_collect_from_import_renames, ir_collect_preloaded_root_metadata, ir_has_generic_params, ir_is_fn_decl_kind, ir_record_generic_function_decl, ir_record_generic_method_decl, ir_register_import_alias, ir_resolve_map_value_type_node, ir_resolve_type_node, ir_tid_symbol_spelling
 from ir_primitives import ir_emit_call0, ir_emit_call1, ir_emit_call2, ir_emit_label
 from ir_storage_emit import ir_emit_func_header, ir_emit_zero_ret_endfunc, ir_tls_key
-from ir_type_infer import ir_extract_return_type, ir_impl_defines_method, ir_impl_identity_type, ir_impl_interface_base, ir_impl_target_type, ir_infer_type, ir_inherited_default_indices, ir_is_type_node_kind, ir_maybe_register_result_reg, ir_module_root_for_path, ir_owner_type_param_count, ir_result_reg_enabled, ir_struct_field_name, ir_top_level_decl_name, ir_type_node_text
+from ir_type_infer import ir_extract_return_type, ir_impl_defines_method, ir_impl_type_name, ir_impl_interface_base, ir_impl_target_type, ir_infer_type, ir_inherited_default_indices, ir_is_type_node_kind, ir_maybe_register_result_reg, ir_module_root_for_path, ir_owner_type_param_count, ir_result_reg_enabled, ir_struct_field_name, ir_top_level_decl_name, ir_type_node_text
 from ir_analysis import ir_maybe_register_result_reg_method, ir_result_reg_method_ok_kind, ir_scan_new_nodes
 from ir_count_marks import ir_count_mark_kind
 from ir_dtors_tracers import ir_emit_startup_calls
@@ -53,16 +53,14 @@ pub fn ir_collect_struct_field_strings(root_idx: Int):
 # --- per-root declaration caches & immutable constant global table ---
 
 struct CachedStructDecl:
-    bare: String
-    sname: String
+    name: String
     tparams: String
     field_names: List[String]
     field_types: List[String]
     field_defaults: List[Int]
 
 struct CachedEnumDecl:
-    bare: String
-    sname: String
+    name: String
     tparams: String
     variant_names: List[String]
     variant_payloads: List[String]
@@ -221,7 +219,7 @@ fn ir_collect_assoc_bindings_in_root(root_idx: Int, module_path: String):
     ir_index_root_decls_once(root_idx)
     for item_idx in ir_root_assoc_impls_cache[root_idx]:
         actual := get_node(item_idx)
-        impl_type := ir_impl_identity_type(actual, module_path)
+        impl_type := ir_impl_type_name(actual)
         if impl_type.len() > 0:
             mut names: List[String] := []
             for child in actual.children:
@@ -259,22 +257,10 @@ fn ir_record_struct_field(struct_name: String, field_names: List[String], field_
     ir_struct_field_index_lookup.insert(struct_name + "." + field_name, field_index.to_string())
     return updated_fields
 
-fn ir_record_decl_tparams(node: Node, sname: String, bare: String, also_bare: Bool):
-    tparams := collect_generic_parameter_names(node)
-    if tparams.len() == 0:
-        return
-    tp_text := "," + tparams.join(",") + ","
-    ir_generic_decl_tparams.insert(sname, tp_text)
-    if also_bare and sname != bare:
-        ir_generic_decl_tparams.insert(bare, tp_text)
-
 fn ir_apply_cached_struct_decl(node_idx: Int, cached: CachedStructDecl, emit_decl: Bool):
-    sname := cached.sname
-    bare := cached.bare
+    sname := cached.name
     if cached.tparams.len() > 0:
         ir_generic_decl_tparams.insert(sname, cached.tparams)
-        if sname != bare:
-            ir_generic_decl_tparams.insert(bare, cached.tparams)
     ir_struct_decl_nodes.insert(sname, node_idx)
     n := cached.field_names.len()
     mut i := 0
@@ -289,33 +275,17 @@ fn ir_apply_cached_struct_decl(node_idx: Int, cached: CachedStructDecl, emit_dec
         ir_struct_field_index_lookup.insert(sname + "." + fname, i.to_string())
         i += 1
     ir_struct_names.insert(sname, n)
-    if sname != bare:
-        ir_struct_decl_nodes.insert(bare, node_idx)
-        mut j := 0
-        while j < n:
-            fname := cached.field_names[j]
-            ftype := cached.field_types[j]
-            fdef := cached.field_defaults[j]
-            if ftype.len() > 0:
-                ir_struct_field_lookup.insert(bare + "." + fname, ftype)
-            if fdef >= 0:
-                ir_struct_field_default_nodes.insert(bare + "." + fname, fdef)
-            ir_struct_field_index_lookup.insert(bare + "." + fname, j.to_string())
-            j += 1
-        ir_struct_names.insert(bare, n)
     if emit_decl:
         if not ir_local_struct_names.contains(sname):
             ir_local_struct_names.push(sname)
         ir_emit("struct " + sname + " " + cached.field_names.join(" "))
 
-fn ir_collect_struct_decl(node_idx: Int, node: Node, emit_decl: Bool, module_path: String):
+fn ir_collect_struct_decl(node_idx: Int, node: Node, emit_decl: Bool):
     if ir_type_alias_nodes.len() == 0:
         ir_ensure_meta_cache_valid()
         if ir_struct_decl_cache.contains_key(node_idx):
             ir_apply_cached_struct_decl(node_idx, ir_struct_decl_cache[node_idx], emit_decl)
             return
-        bare := ir_base_decl_name(node.value)
-        sname := generic_base_identity(module_path, bare)
         tparams_list := collect_generic_parameter_names(node)
         tp_text := if tparams_list.len() > 0: "," + tparams_list.join(",") + "," else: ""
         mut fnames: List[String] := []
@@ -335,18 +305,14 @@ fn ir_collect_struct_decl(node_idx: Int, node: Node, emit_decl: Bool, module_pat
                         fdef = field_node.children[1]
                 ftypes.push(rtype)
                 fdefs.push(fdef)
-        cached := CachedStructDecl(bare, sname, tp_text, fnames, ftypes, fdefs)
+        cached := CachedStructDecl(ir_base_decl_name(node.value), tp_text, fnames, ftypes, fdefs)
         ir_struct_decl_cache.insert(node_idx, cached)
         ir_apply_cached_struct_decl(node_idx, cached, emit_decl)
         return
-    bare := ir_base_decl_name(node.value)
-    # a generic base whose bare name a second module also declares is filed
-    # under its declaring module's key as well, so an instance built from that
-    # identity finds its own module's layout. the bare entry stays for the call
-    # sites that only have a written name to go on; it is the only entry when
-    # the name is unambiguous, which is every program without such a clash.
-    sname := generic_base_identity(module_path, bare)
-    ir_record_decl_tparams(node, sname, bare, true)
+    sname := ir_base_decl_name(node.value)
+    tparams := collect_generic_parameter_names(node)
+    if tparams.len() > 0:
+        ir_generic_decl_tparams.insert(sname, "," + tparams.join(",") + ",")
     ir_struct_decl_nodes.insert(sname, node_idx)
     mut field_names: List[String] := []
     for child in node.children:
@@ -354,53 +320,34 @@ fn ir_collect_struct_decl(node_idx: Int, node: Node, emit_decl: Bool, module_pat
         if field_node.kind == "field":
             field_names = ir_record_struct_field(sname, field_names, field_node)
     ir_struct_names.insert(sname, field_names.len())
-    if sname != bare:
-        ir_struct_decl_nodes.insert(bare, node_idx)
-        mut bare_fields: List[String] := []
-        for child in node.children:
-            field_node := ir_unwrap_pub_node(child)
-            if field_node.kind == "field":
-                bare_fields = ir_record_struct_field(bare, bare_fields, field_node)
-        ir_struct_names.insert(bare, bare_fields.len())
     if emit_decl:
         if not ir_local_struct_names.contains(sname):
             ir_local_struct_names.push(sname)
         ir_emit("struct " + sname + " " + field_names.join(" "))
 
-fn ir_apply_cached_enum_variants(cached: CachedEnumDecl, target: String):
-    n := cached.variant_names.len()
-    mut i := 0
-    while i < n:
-        vname := cached.variant_names[i]
-        key := target + "." + vname
-        ir_struct_field_lookup.insert(key, target)
+fn ir_apply_cached_enum_decl(cached: CachedEnumDecl, emit_decl: Bool):
+    name := cached.name
+    if cached.tparams.len() > 0:
+        ir_generic_decl_tparams.insert(name, cached.tparams)
+    for vname, i in cached.variant_names:
+        key := name + "." + vname
+        ir_struct_field_lookup.insert(key, name)
         ir_struct_field_index_lookup.insert(key, i.to_string())
         payload := cached.variant_payloads[i]
         if payload.len() > 0:
             ir_enum_payload_kinds.insert(key, payload)
-        i += 1
     if cached.is_boxed:
-        ir_boxed_enums.insert(target, true)
-    ir_enum_variant_lists.insert(target, cached.variant_names.join(","))
-    ir_struct_names.insert(target, n)
+        ir_boxed_enums.insert(name, true)
+    ir_enum_variant_lists.insert(name, cached.variant_names.join(","))
+    ir_struct_names.insert(name, cached.variant_names.len())
+    if emit_decl:
+        ir_emit("struct " + name + " " + cached.variant_names.join(" "))
 
-fn ir_collect_enum_decl(node_idx: Int, node: Node, emit_decl: Bool, module_path: String):
+fn ir_collect_enum_decl(node_idx: Int, node: Node, emit_decl: Bool):
     ir_ensure_meta_cache_valid()
     if ir_enum_decl_cache.contains_key(node_idx):
-        cached := ir_enum_decl_cache[node_idx]
-        if cached.tparams.len() > 0:
-            ir_generic_decl_tparams.insert(cached.sname, cached.tparams)
-            if emit_decl and cached.sname != cached.bare:
-                ir_generic_decl_tparams.insert(cached.bare, cached.tparams)
-        ir_apply_cached_enum_variants(cached, cached.sname)
-        if emit_decl and cached.sname != cached.bare:
-            ir_apply_cached_enum_variants(cached, cached.bare)
-        if emit_decl:
-            ir_emit("struct " + cached.sname + " " + cached.variant_names.join(" "))
+        ir_apply_cached_enum_decl(ir_enum_decl_cache[node_idx], emit_decl)
         return
-    # a generic enum base takes the same identity a generic struct base does,
-    # so two modules declaring the same enum name keep their variants apart.
-    sname := generic_base_identity(module_path, node.value)
     tparams_list := collect_generic_parameter_names(node)
     tp_text := if tparams_list.len() > 0: "," + tparams_list.join(",") + "," else: ""
     mut vnames: List[String] := []
@@ -421,44 +368,9 @@ fn ir_collect_enum_decl(node_idx: Int, node: Node, emit_decl: Bool, module_path:
                 is_boxed = true
             else:
                 vpayloads.push("")
-    cached := CachedEnumDecl(node.value, sname, tp_text, vnames, vpayloads, is_boxed)
+    cached := CachedEnumDecl(node.value, tp_text, vnames, vpayloads, is_boxed)
     ir_enum_decl_cache.insert(node_idx, cached)
-    if tp_text.len() > 0:
-        ir_generic_decl_tparams.insert(sname, tp_text)
-        if emit_decl and sname != node.value:
-            ir_generic_decl_tparams.insert(node.value, tp_text)
-    ir_apply_cached_enum_variants(cached, sname)
-    if emit_decl and sname != node.value:
-        ir_apply_cached_enum_variants(cached, node.value)
-    if emit_decl:
-        ir_emit("struct " + sname + " " + vnames.join(" "))
-
-# file one enum's variants, their payload kinds and its variant count under
-# `sname`, and answer the variant names in order.
-fn ir_record_enum_variants(node: Node, sname: String) -> List[String]:
-    mut variant_names: List[String] := []
-    for child in node.children:
-        variant_node := ir_unwrap_pub_node(child)
-        if variant_node.kind == "variant":
-            variant_index := variant_names.len()
-            variant_names.push(variant_node.value)
-            ir_struct_field_lookup.insert(sname + "." + variant_node.value, sname)
-            ir_struct_field_index_lookup.insert(sname + "." + variant_node.value, variant_index.to_string())
-            if variant_node.children.len() > 0:
-                mut kinds: List[String] := []
-                for type_idx in variant_node.children:
-                    # keep declared generic parameter names un-substituted even when
-                    # called via ir_use_module_names inside an active specialization,
-                    # so per-instance dtor/match resolution sees the real tparams.
-                    mut kind := ir_resolve_plain_type_node(type_idx)
-                    if kind.len() == 0:
-                        kind = "unknown"
-                    kinds.push(kind)
-                ir_enum_payload_kinds.insert(sname + "." + variant_node.value, kinds.join(","))
-                ir_boxed_enums.insert(sname, true)
-    ir_enum_variant_lists.insert(sname, variant_names.join(","))
-    ir_struct_names.insert(sname, variant_names.len())
-    return variant_names
+    ir_apply_cached_enum_decl(cached, emit_decl)
 
 # record the drop method of every `impl Drop for T` in a root, keyed by the
 # declaration node of the struct it names. the struct has to be declared in
@@ -491,48 +403,20 @@ fn ir_root_struct_decl_index(root_idx: Int, name: String) -> Int:
             return item_idx
     return -1
 
-# a generic enum imported by name (`from m import Opt`) whose name a second
-# module also declares is held under m's key only, so this module's bare
-# `Opt.Some` patterns and constructors would find nothing. file it under the
-# bare name too, as the name means here.
-fn ir_collect_from_imported_enums(root_idx: Int):
-    for item_idx in ir_root_items(root_idx):
-        node := get_node(item_idx)
-        if node.kind != "from_import":
-            continue
-        parts := ir_expand_wildcard_import(node.value, root_idx).split(" ")
-        if parts.len() < 2:
-            continue
-        module_root := ir_module_root_for_path(parts[0])
-        if module_root < 0:
-            continue
-        for decl_idx in ir_root_items(module_root):
-            decl := get_node(decl_idx)
-            if decl.kind != "enum_decl" and decl.kind != "enum":
-                continue
-            if not parts.contains(decl.value):
-                continue
-            if generic_base_identity(parts[0], decl.value) != decl.value:
-                _variants := ir_record_enum_variants(decl, decl.value)
-                ir_record_decl_tparams(decl, decl.value, decl.value, false)
-
-fn ir_collect_struct_decls(root_idx: Int, emit_decl: Bool, module_path: String):
+fn ir_collect_struct_decls(root_idx: Int):
     ir_index_root_decls_once(root_idx)
     for item_idx in ir_root_type_decls_cache[root_idx]:
         cn := get_node(item_idx)
         if cn.kind == "struct_decl" or cn.kind == "struct":
-            ir_collect_struct_decl(item_idx, cn, emit_decl, module_path)
+            ir_collect_struct_decl(item_idx, cn, false)
         elif cn.kind == "enum_decl" or cn.kind == "enum":
-            ir_collect_enum_decl(item_idx, cn, emit_decl, module_path)
+            ir_collect_enum_decl(item_idx, cn, false)
 
 # register the struct and enum layouts of the modules in the build that this
 # module does not import. a value can reach this module through a function
 # whose return type is declared in such a module, and writing a field of it or
-# calling a closure stored in one needs the layout. a name this module or a
-# direct import already registered keeps that meaning, and the first module
-# to declare a name wins over later ones, so no two layouts merge under one
-# name. this module never builds these values, so they are marked layout only
-# and get no destructor or tracer here.
+# calling a closure stored in one needs the layout. the names are marked
+# layout only, since the source of this module can't mean one of these types.
 fn ir_collect_layout_only_decls(root_idx: Int, roots: List[Int], paths: List[String]):
     for root, i in roots:
         if root == root_idx or ir_preloaded_import_roots.contains(root):
@@ -543,16 +427,14 @@ fn ir_collect_layout_only_decls(root_idx: Int, roots: List[Int], paths: List[Str
             is_struct := cn.kind == "struct_decl" or cn.kind == "struct"
             if not is_struct and cn.kind != "enum_decl" and cn.kind != "enum":
                 continue
-            bare := if is_struct: ir_base_decl_name(cn.value) else: cn.value
-            sname := generic_base_identity(paths[i], bare)
-            if ir_struct_names.contains_key(sname) or ir_struct_names.contains_key(bare):
+            name := ir_base_decl_name(cn.value)
+            if ir_struct_names.contains_key(name):
                 continue
             if is_struct:
-                ir_collect_struct_decl(item_idx, cn, false, paths[i])
-                ir_layout_only_structs.insert(bare, true)
+                ir_collect_struct_decl(item_idx, cn, false)
             else:
-                ir_collect_enum_decl(item_idx, cn, false, paths[i])
-            ir_layout_only_structs.insert(sname, true)
+                ir_collect_enum_decl(item_idx, cn, false)
+            ir_layout_only_structs.insert(name, true)
         ir_collect_drop_impls(root, paths[i])
 
 # the entry's interfaces, associated types and impl method signatures, when
@@ -613,7 +495,7 @@ fn ir_collect_impl_methods(root_idx: Int, module_path: String):
         mut sigs: List[CachedImplSig] := []
         for item_idx in ir_root_impls_cache[root_idx]:
             node := get_node(item_idx)
-            impl_type := ir_impl_identity_type(node, module_path)
+            impl_type := ir_impl_type_name(node)
             if impl_type.len() == 0:
                 continue
             is_iface := ir_impl_interface_base(node).len() > 0
@@ -637,100 +519,23 @@ fn ir_collect_generic_function_decls_from_root(root_idx: Int, module_path: Strin
         node := get_node(item_idx)
         ir_record_generic_function_decl(item_idx, node, module_path)
 
-# the enum table entries a specialization from another module replaced:
-# their keys, and the values they held before, for ir_restore_enum_tables.
-## saved enum/struct layout tables when switching into another module's namespace.
-pub struct IrEnumTables:
-    pub names: List[String]
-    pub variant_keys: List[String]
-    pub boxed: Map[String, Bool]
-    pub variant_lists: Map[String, String]
-    pub struct_names: Map[String, Int]
-    pub payload_kinds: Map[String, String]
-    pub field_lookup: Map[String, String]
-    pub field_index_lookup: Map[String, String]
-    pub decl_tparams: Map[String, String]
-
-# point the name tables at another module's, so a generic body that module
-# declares resolves its names the way its module does rather than the way the
-# instantiating module does: its imports, for `gather(xs)` and `b.gather(xs)`
-# (#1095), and the generic enums it declares under a name a second module
-# shares, which its body writes bare (`Opt.Some(v)`) and every other module
-# holds under the declaring module's key only. the caller saves and restores
-# the import tables; the enum entries come back from this call.
-pub fn ir_use_module_names(module_path: String) -> IrEnumTables:
-    mut saved := IrEnumTables([], [], {}, {}, {}, {}, {}, {}, {})
+## point the import tables at another module's, so a generic body that module
+## declares resolves `gather(xs)` and `b.gather(xs)` the way its module does
+## rather than the way the instantiating module does (#1095). the caller saves
+## and restores the tables.
+pub fn ir_use_module_names(module_path: String):
     if module_path.len() == 0 or module_path == ir_current_module_path:
-        return saved
+        return
     root := ir_module_root_for_path(module_path)
     if root < 0:
-        return saved
+        return
     ir_import_renames = {}
     ir_module_aliases = {}
     for item_idx in ir_root_items(root):
         ir_collect_import_item(get_node(item_idx), root)
-    for item_idx in ir_root_items(root):
-        node := get_node(item_idx)
-        if node.kind != "enum_decl" and node.kind != "enum":
-            continue
-        name := node.value
-        if generic_base_identity(module_path, name) == name:
-            continue
-        saved.names.push(name)
-        if ir_boxed_enums.contains_key(name):
-            saved.boxed.insert(name, ir_boxed_enums[name])
-        if ir_enum_variant_lists.contains_key(name):
-            saved.variant_lists.insert(name, ir_enum_variant_lists[name])
-        if ir_struct_names.contains_key(name):
-            saved.struct_names.insert(name, ir_struct_names[name])
-        if ir_generic_decl_tparams.contains_key(name):
-            saved.decl_tparams.insert(name, ir_generic_decl_tparams[name])
-        for child in node.children:
-            variant_node := ir_unwrap_pub_node(child)
-            if variant_node.kind != "variant":
-                continue
-            key := name + "." + variant_node.value
-            saved.variant_keys.push(key)
-            if ir_enum_payload_kinds.contains_key(key):
-                saved.payload_kinds.insert(key, ir_enum_payload_kinds[key])
-            if ir_struct_field_lookup.contains_key(key):
-                saved.field_lookup.insert(key, ir_struct_field_lookup[key])
-            if ir_struct_field_index_lookup.contains_key(key):
-                saved.field_index_lookup.insert(key, ir_struct_field_index_lookup[key])
-        ir_boxed_enums.remove(name)
-        ir_generic_decl_tparams.remove(name)
-        ir_record_decl_tparams(node, name, name, false)
-        _variants := ir_record_enum_variants(node, name)
-    return saved
-
-## restore enum tables.
-pub fn ir_restore_enum_tables(saved: IrEnumTables):
-    for name in saved.names:
-        ir_boxed_enums.remove(name)
-        if saved.boxed.contains_key(name):
-            ir_boxed_enums.insert(name, saved.boxed[name])
-        ir_enum_variant_lists.remove(name)
-        if saved.variant_lists.contains_key(name):
-            ir_enum_variant_lists.insert(name, saved.variant_lists[name])
-        ir_struct_names.remove(name)
-        if saved.struct_names.contains_key(name):
-            ir_struct_names.insert(name, saved.struct_names[name])
-        ir_generic_decl_tparams.remove(name)
-        if saved.decl_tparams.contains_key(name):
-            ir_generic_decl_tparams.insert(name, saved.decl_tparams[name])
-    for key in saved.variant_keys:
-        ir_enum_payload_kinds.remove(key)
-        if saved.payload_kinds.contains_key(key):
-            ir_enum_payload_kinds.insert(key, saved.payload_kinds[key])
-        ir_struct_field_lookup.remove(key)
-        if saved.field_lookup.contains_key(key):
-            ir_struct_field_lookup.insert(key, saved.field_lookup[key])
-        ir_struct_field_index_lookup.remove(key)
-        if saved.field_index_lookup.contains_key(key):
-            ir_struct_field_index_lookup.insert(key, saved.field_index_lookup[key])
 
 fn ir_collect_impl_method_signatures(node: Node, module_path: String):
-    impl_type := ir_impl_identity_type(node, module_path)
+    impl_type := ir_impl_type_name(node)
     if impl_type.len() == 0:
         return
     for child in node.children:
@@ -758,10 +563,6 @@ fn ir_impl_owner_tid(impl_type: String, module_path: String) -> Int:
     mut path := module_path
     if path.len() == 0:
         path = ir_current_module_path
-    # the module's own generic of this name has no tid, whatever plain struct
-    # another module registered under the bare name
-    if module_declares_generic(path, impl_type):
-        return -1
     if path.len() > 0:
         qualified := lookup_qualified_type_id(path, impl_type)
         if qualified >= 0:
@@ -1181,9 +982,9 @@ pub fn ir_emit_module_type_decls_only(root_idx: Int):
     for item_idx in ir_root_items(root_idx):
         node := get_node(item_idx)
         if node.kind == "struct_decl" or node.kind == "struct":
-            ir_collect_struct_decl(item_idx, node, true, ir_current_module_path)
+            ir_collect_struct_decl(item_idx, node, true)
         elif node.kind == "enum_decl" or node.kind == "enum":
-            ir_collect_enum_decl(item_idx, node, true, ir_current_module_path)
+            ir_collect_enum_decl(item_idx, node, true)
 
 # the second metadata pass, run once names and generic declarations are
 # known from phase one: index interfaces and associated types across the
@@ -1217,11 +1018,9 @@ pub fn ir_collect_root_phase_two_metadata(root_idx: Int):
 
     mut preload_i := 0
     while preload_i < ir_preloaded_import_roots.len():
-        ir_collect_struct_decls(ir_preloaded_import_roots[preload_i], false, ir_preloaded_import_paths[preload_i])
+        ir_collect_struct_decls(ir_preloaded_import_roots[preload_i])
         ir_collect_drop_impls(ir_preloaded_import_roots[preload_i], ir_preloaded_import_paths[preload_i])
         preload_i += 1
-
-    ir_collect_from_imported_enums(root_idx)
 
     # collect this module's own struct and enum declarations before walking
     # impl blocks, so methods returning a type declared in this module see its
@@ -1229,9 +1028,9 @@ pub fn ir_collect_root_phase_two_metadata(root_idx: Int):
     for item_idx in ir_root_items(root_idx):
         node := get_node(item_idx)
         if node.kind == "struct_decl" or node.kind == "struct":
-            ir_collect_struct_decl(item_idx, node, true, ir_current_module_path)
+            ir_collect_struct_decl(item_idx, node, true)
         elif node.kind == "enum_decl" or node.kind == "enum":
-            ir_collect_enum_decl(item_idx, node, true, ir_current_module_path)
+            ir_collect_enum_decl(item_idx, node, true)
     ir_collect_layout_only_decls(root_idx, method_roots, method_paths)
 
     for impl_i in 0..method_roots.len():
@@ -1257,14 +1056,14 @@ pub fn ir_preregister_all_impl_specializations(root_idx: Int, root: Node):
     for item_idx in ir_root_items(root_idx):
         actual_node := get_node(item_idx)
         if actual_node.kind == "impl_decl":
-            impl_type := ir_impl_identity_type(actual_node, ir_current_module_path)
+            impl_type := ir_impl_type_name(actual_node)
             if impl_type.len() > 0:
                 ir_register_impl_method_specialization_names(actual_node, impl_type, false)
     # pass 2: register inherited interface default methods for generic structs.
     for item_idx in ir_root_items(root_idx):
         actual_node := get_node(item_idx)
         if actual_node.kind == "impl_decl":
-            impl_type := ir_impl_identity_type(actual_node, ir_current_module_path)
+            impl_type := ir_impl_type_name(actual_node)
             if impl_type.len() > 0:
                 ir_register_impl_method_specialization_names(actual_node, impl_type, true)
 

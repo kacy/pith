@@ -81,6 +81,9 @@ error[E201]: undefined variable 'foo'
               ^^^
 ```
 
+The name of a struct or an enum is not a value, so using it as one is this error
+too. Make a value with `Point(1, 2)`, or name a variant with `Color.Red`.
+
 `mod.name(...)` reaches only what `mod` itself declares. Every module's
 top-level names live in one shared table, and without this check the lookup
 falls through to a function some unrelated module declared, then emits a call
@@ -196,6 +199,15 @@ on an `Optional` or `Result` without unwrapping it first, accessing a variant
 on an enum value instance (`s.Unit`), and a method call that writes type
 arguments on a name the receiver's type does not declare as a method with
 type parameters, such as a builtin (`s.len[Int]()`) or a field.
+
+A field or a method written after the name of a type is this error as well,
+because only a value has them. Write `p.x` for a `p` of type `Point`, and not
+`Point.x`.
+
+A method without a call, as in `names.filter(seen.has)`, is a closure that calls
+it. The error is reported when there is no such method, when the method has type
+parameters, and when it is a built-in method and nothing says which function
+type it goes to. Write the closure in the last two cases.
 
 ```
 error[E209]: String has no method 'len' that takes type arguments

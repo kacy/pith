@@ -5,6 +5,7 @@ from ast import Node, extern_library, get_node
 import std.time as time
 from checker import c_argument_widens_to_optional, c_argument_widens_to_result, c_check_method_body_for, c_check_method_specialization, c_check_specialization, c_result_widening_target, collect_generic_parameter_names, decode_tid_list, enum_instance_base_name, enum_instance_tids, enum_instance_type_args, get_generic_declaration_index, has_generic_declaration, struct_instance_base_name, struct_instance_tids, struct_instance_type_args
 from types import get_type_name, lookup_type_id
+from type_names import written_names
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind, ir_unwrap_pub_child, ir_unwrap_pub_node
 from ir_common import ir_base_decl_name, ir_collect_bind_parts, ir_root_items
 from ir_builder import ir_builder_lines, ir_claim_preseed_error_strings, ir_claim_string_root, ir_emit, ir_emit_func_meta, ir_emit_string_table, ir_intern_file, ir_reg, ir_str, TEST_ERROR_VALUE
@@ -15,17 +16,18 @@ from ir_primitives import ir_rc_retain_reg
 from ir_match_emit import ir_function_tail_match
 from ir_decode_emit import ir_emit_config_decode_specialization_body, ir_emit_handle_decode_path_specialization_body, ir_emit_handle_decode_specialization_body, ir_emit_handle_decode_text_path_specialization_body, ir_emit_handle_decode_text_specialization_body, ir_emit_json_decode_object_specialization_body, ir_emit_json_decode_path_specialization_body, ir_emit_json_decode_specialization_body, ir_is_config_decode_specialization, ir_is_handle_decode_path_specialization, ir_is_handle_decode_specialization, ir_is_handle_decode_text_path_specialization, ir_is_handle_decode_text_specialization, ir_is_json_decode_object_specialization, ir_is_json_decode_path_specialization, ir_is_json_decode_specialization, ir_json_intern_nested_specs
 from ir_storage_emit import ir_begin_func_local_names, ir_emit_func_header, ir_emit_zero_ret_endfunc
-from ir_type_infer import ir_extract_optional_inner_type, ir_extract_return_type, ir_find_body, ir_fn_miss_fails, ir_fn_return_result_depth, ir_fn_returns_result, ir_generic_subst_params, ir_impl_defines_method, ir_impl_identity_type, ir_infer_type, ir_inherited_default_indices, ir_map_init_target, ir_optional_inner_kind_of_param_return, ir_param_count, ir_resolve_assoc_in_generic, ir_specialized_optional_inner, ir_struct_instance_for_args
+from ir_type_infer import ir_extract_optional_inner_type, ir_extract_return_type, ir_find_body, ir_fn_miss_fails, ir_fn_return_result_depth, ir_fn_returns_result, ir_generic_subst_params, ir_impl_defines_method, ir_impl_type_name, ir_infer_type, ir_inherited_default_indices, ir_map_init_target, ir_optional_inner_kind_of_param_return, ir_param_count, ir_resolve_assoc_in_generic, ir_specialized_optional_inner, ir_struct_instance_for_args
 from ir_analysis import ir_record_borrow_params, ir_record_closure_params, ir_record_storage_keepers
 from ir_rc_lifecycle import ir_attach_result_box_dtor, ir_emit_rc_cleanup, ir_emit_rc_prologue, ir_emit_rc_prologue_nodes, ir_expr_is_borrowed, ir_fn_bindings_by_param, ir_main_returns_exit_code
 from ir_count_marks import ir_emit_count_marks
 from ir_dtors_tracers import ir_emit_all_enum_eq_fns, ir_emit_cc_register_tracers, ir_emit_enum_walks, ir_emit_generic_enum_instance_walks, ir_emit_generic_struct_instance_walks, ir_emit_kinded_release_helper, ir_emit_optional_tuple_walks, ir_emit_optional_walks, ir_emit_result_arg_release_helpers, ir_emit_result_unshare_helpers, ir_emit_share_expr, ir_emit_share_reg, ir_emit_startup_calls, ir_emit_struct_walks, ir_emit_tuple_cascade_helpers, ir_emit_tuple_walks
 from ir_synth_helpers import ir_append_lambda_bodies, ir_emit_fn_params, ir_emit_fn_params_with_types, ir_emit_interface_adapters, ir_emit_named_param, ir_prepare_func_emission
-from ir_metadata_collect import ir_collect_root_import_metadata, ir_collect_root_phase_one_metadata, ir_collect_root_phase_two_metadata, ir_collect_strings, ir_collect_struct_field_strings, ir_collect_test_decls, ir_emit_global_bindings, ir_emit_module_type_decls_only, ir_emit_test_main, ir_global_needs_runtime_init, ir_preregister_all_impl_specializations, ir_preseed_synthesized_error_strings, ir_register_impl_method_entry, ir_restore_enum_tables, ir_test_decl_tags, ir_use_module_names
+from ir_metadata_collect import ir_collect_root_import_metadata, ir_collect_root_phase_one_metadata, ir_collect_root_phase_two_metadata, ir_collect_strings, ir_collect_struct_field_strings, ir_collect_test_decls, ir_emit_global_bindings, ir_emit_module_type_decls_only, ir_emit_test_main, ir_global_needs_runtime_init, ir_preregister_all_impl_specializations, ir_preseed_synthesized_error_strings, ir_register_impl_method_entry, ir_test_decl_tags, ir_use_module_names
 from ir_lower import ir_block, ir_defer_emit_to_function_frame, ir_emit_value_for_target, ir_expr
 from ir_alpha_rename import ir_alpha_rename_fn, ir_alpha_rename_module, ir_alpha_undo
 
-fn ir_display_name(bare: String) -> String:
+fn ir_display_name(name: String) -> String:
+    bare := written_names(name)
     if ir_current_module_path.len() > 0:
         return ir_current_module_path + "." + bare
     return bare
@@ -39,7 +41,7 @@ fn ir_root_impl_defines_method(root_idx: Int, impl_type: String, method_name: St
     for item_idx in ir_root_items(root_idx):
         actual_node := get_node(item_idx)
         if actual_node.kind == "impl_decl":
-            if ir_impl_identity_type(actual_node, ir_current_module_path) == impl_type:
+            if ir_impl_type_name(actual_node) == impl_type:
                 if ir_impl_defines_method(actual_node, method_name):
                     return true
     return false
@@ -270,7 +272,7 @@ fn ir_emit_generic_specialization(key: String):
     ir_active_generic_module_path = ir_generic_decl_module_paths.get_default(base_name, "")
     saved_import_renames := ir_import_renames
     saved_module_aliases := ir_module_aliases
-    saved_enum_tables := ir_use_module_names(ir_active_generic_module_path)
+    ir_use_module_names(ir_active_generic_module_path)
     ir_prepare_func_emission(ret_type)
     # a return type written as the bare parameter (`-> T`) is an optional
     # whenever the type argument is one, and the return path must then forward
@@ -298,7 +300,7 @@ fn ir_emit_generic_specialization(key: String):
         spec_base = ir_active_generic_module_path + "." + spec_base
     elif ir_current_module_path.len() > 0:
         spec_base = ir_current_module_path + "." + spec_base
-    spec_disp := spec_base + "[" + concrete_types.join(", ") + "]"
+    spec_disp := written_names(spec_base + "[" + concrete_types.join(", ") + "]")
     ir_current_func_display_name = spec_disp
     ir_emit_func_meta(spec_name, spec_file_id, ir_decl_def_line(decl_node), spec_disp)
     if owner_type.len() > 0:
@@ -351,7 +353,6 @@ fn ir_emit_generic_specialization(key: String):
     ir_active_generic_module_path = saved_module_path
     ir_import_renames = saved_import_renames
     ir_module_aliases = saved_module_aliases
-    ir_restore_enum_tables(saved_enum_tables)
     ir_active_fn_bindings = saved_fn_bindings
     ir_current_impl_type = saved_impl_type
     ir_current_impl_subst_params = saved_impl_params
@@ -616,7 +617,7 @@ fn ir_emit_top_level_items(root_idx: Int, root: Node):
                 ir_emit_test_func(item_idx, test_ord)
                 test_ord += 1
         elif actual_node.kind == "impl_decl":
-            impl_type := ir_impl_identity_type(actual_node, ir_current_module_path)
+            impl_type := ir_impl_type_name(actual_node)
             ir_emit_impl_methods(root_idx, actual_node, impl_type)
     if ir_emit_tests:
         ir_emit_test_main(root_idx)
@@ -700,7 +701,7 @@ fn ir_module_needs_full_emit(root_idx: Int) -> Bool:
             if ir_is_node_reachable(item_idx):
                 return true
         elif kind == "impl_decl":
-            impl_type := ir_impl_identity_type(node, ir_current_module_path)
+            impl_type := ir_impl_type_name(node)
             if impl_type.len() > 0 and has_generic_declaration(impl_type):
                 return true
             for child in node.children:

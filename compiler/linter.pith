@@ -27,6 +27,7 @@ from return_paths import missing_return_sites
 from checker import c_get_expr_type, type_implements_drop
 from checker_tables import definition_of_contains, definition_of_get
 from types import get_type_info, is_error_type, lookup_qualified_type_id
+from type_names import type_name_in, written_name
 
 # ---------------------------------------------------------------
 # diagnostics
@@ -127,14 +128,14 @@ fn lint_top_level(node_idx: Int):
     if inner.kind == "fn_decl":
         lint_fn_decl(inner, inner_idx, is_pub)
     elif inner.kind == "struct_decl":
-        check_pascal_case(inner.value, "struct", inner.line, inner.col)
+        check_pascal_case(written_name(inner.value), "struct", inner.line, inner.col)
         l_struct_decls.insert(inner.value, inner_idx)
     elif inner.kind == "enum_decl":
-        check_pascal_case(inner.value, "enum", inner.line, inner.col)
+        check_pascal_case(written_name(inner.value), "enum", inner.line, inner.col)
     elif inner.kind == "interface_decl":
-        check_pascal_case(inner.value, "interface", inner.line, inner.col)
+        check_pascal_case(written_name(inner.value), "interface", inner.line, inner.col)
     elif inner.kind == "type_alias":
-        check_pascal_case(inner.value, "type alias", inner.line, inner.col)
+        check_pascal_case(written_name(inner.value), "type alias", inner.line, inner.col)
     elif inner.kind == "impl_decl":
         lint_impl_decl(inner)
     elif inner.kind == "binding":
@@ -712,7 +713,7 @@ fn l_parking_stream_type(tid: Int, name: String) -> String:
     if name != "accept" and not name.starts_with("read") and not name.starts_with("recv"):
         return ""
     for entry in STREAM_TYPES:
-        if lookup_qualified_type_id(entry.0, entry.1) == tid:
+        if lookup_qualified_type_id(entry.0, type_name_in(entry.0, entry.1)) == tid:
             segments := entry.0.split(".")
             return segments[segments.len() - 1] + "." + entry.1
     return ""

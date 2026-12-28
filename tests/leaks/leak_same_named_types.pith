@@ -1,0 +1,28 @@
+# two modules declare Record and Reply over different fields. a destructor
+# shared by name read an Int field as a String of the other type, which crashed,
+# or passed over the fields the other type does not have, which leaked them.
+import leakprobe as probe
+import same_named_left as left
+import same_named_right as right
+
+fn records(i: Int) -> Int:
+    a := left.Record("left {i}", i, ["tag {i}"])
+    b := right.Record(i, {"part {i}": i}, "right {i}")
+    return a.name.len() + a.tags.len() + b.parts.len() + b.name.len()
+
+fn replies(i: Int) -> Int:
+    first := match left.reply(i):
+        left.Reply.Text(text) => text.len()
+        left.Reply.Code(code) => code % 7
+    second := match right.reply(i):
+        right.Reply.Code(code, text) => code % 7 + text.len()
+        right.Reply.Items(items) => items.len()
+    return first + second
+
+fn main():
+    mut checksum := 0
+    for i in 0..probe.rounds():
+        checksum = checksum + records(i) + replies(i)
+    if checksum < 0:
+        print("impossible")
+    print("{probe.peak_kb()}")

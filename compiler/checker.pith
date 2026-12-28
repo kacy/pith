@@ -18,8 +18,9 @@
 # code does not follow it.
 
 from types import TypeInfo, ti_struct, ti_enum, ti_function, ti_optional, ti_result, ti_tuple, ti_list, ti_map, ti_task, add_type_info, set_type_info, register_type_name, register_qualified_type_name, lookup_type_id, lookup_qualified_type_id, lookup_entry_type_id, get_type_info, get_type_name, is_numeric_type, is_integer_type, is_error_type, is_none_type, initialize_type_table, TypeTableSnapshot, take_type_table_snapshot, restore_type_table_snapshot, TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, TID_ERR, TID_NONE, TID_POINTER, type_text
+from type_names import type_name_in, written_name
 from scope import reset_scope_arena, create_scope, binding_is_captured_past, define_binding, define_binding_at, lookup_binding, lookup_binding_index, lookup_binding_decl_node, binding_module_of_decl, lookup_binding_decl_node_in_module, binding_is_module_level, binding_is_local, set_binding_type_at, lookup_binding_owned_by, lookup_binding_index_preferring, binding_type_at, binding_decl_node_at, module_declared_top_level, set_defining_module, is_binding_mutable, get_scope_return_type, is_in_loop_scope, create_function_scope, create_loop_scope, ScopeSnapshot, take_scope_snapshot, restore_scope_snapshot
-from ast import Node, add_node, get_node, node_kind, node_value, node_child_count, node_child, append_node_child, rewrite_node, discard_arm_values, from_import_names, from_import_name_aliases, from_import_alias_receiver, unwrap_tail_match, binding_name, extern_library, strip_generic_params
+from ast import Node, add_node, get_node, set_node_value, node_kind, node_value, node_child_count, node_child, append_node_child, rewrite_node, discard_arm_values, from_import_names, from_import_name_aliases, from_import_alias_receiver, unwrap_tail_match, binding_name, extern_library, strip_generic_params
 from errors import Diagnostic, has_errors
 from lexer import int_literal_magnitude
 from checker_modules import module_generic_target_name, module_default_alias, module_import_target_name, split_qualified_name, split_variant_pattern_name
@@ -151,20 +152,6 @@ mut struct_field_default_nodes: Map[String, Int] := {}
 # inside a module is also filed under its bare name when that name is
 # not already taken.
 pub mut generic_declaration_map: Map[String, Int] := {}
-# the first module seen to declare a generic under each bare base name, and
-# the bare base names more than one module declares. a generic base has no
-# type id to key by, so every table that describes one keys by its name —
-# and a bare name shared by two modules would merge the two declarations.
-# see generic_base_identity for how the ambiguous ones are told apart.
-mut generic_base_first_module: Map[String, String] := {}
-mut ambiguous_generic_bases: Map[String, Bool] := {}
-# the plain (non-generic) struct and enum names each module declares, keyed
-# "module<TAB>name", and the first module to declare each name. a module's
-# own plain type shadows a generic of the same name from another module
-# (resolve_generic_declaration_key), and a generic whose name another module
-# gives a plain type is ambiguous (note_plain_type_declaration).
-mut module_plain_type_names: Map[String, Bool] := {}
-mut plain_type_first_module: Map[String, String] := {}
 mut checking_test_decl := false
 # associated types: interface base name -> csv of declared type-member names.
 mut interface_assoc_types: Map[String, String] := {}
@@ -330,10 +317,6 @@ pub fn initialize_checker(file_path: String):
     struct_field_default_nodes.clear()
     predeclared_type_ids.clear()
     generic_declaration_map.clear()
-    generic_base_first_module.clear()
-    ambiguous_generic_bases.clear()
-    module_plain_type_names.clear()
-    plain_type_first_module.clear()
     interface_assoc_types.clear()
     assoc_type_binding.clear()
     assoc_type_binding_node.clear()
@@ -1232,7 +1215,6 @@ fn register_struct_declaration(node_idx: Int, node: Node):
     tid := declared_type_id(node_idx, ti_struct(base_name, empty_names, empty_ints, empty_bools, empty_bools))
     register_module_type_name(base_name, tid)
     register_struct_decl_module(tid, current_checker_module_path)
-    note_plain_type_declaration(base_name)
     define_binding_at(current_scope, base_name, tid, false, node_idx)
     # non-generic: resolve field types immediately
     mut field_names: List[String] := []
@@ -1310,7 +1292,6 @@ fn register_enum_declaration(node_idx: Int, node: Node):
             variant_types.push(vtypes)
     tid := declared_type_id(node_idx, ti_enum(base_name, variant_names, variant_types))
     register_module_type_name(base_name, tid)
-    note_plain_type_declaration(base_name)
     define_binding_at(current_scope, base_name, tid, false, node_idx)
 
 # ---------------------------------------------------------------
@@ -1388,20 +1369,9 @@ fn resolve_impl_target_base(type_node: Node, validate: Bool) -> String:
         parts := split_qualified_name(type_node.value)
         if parts.0.len() > 0 and module_aliases.contains_key(parts.0):
             mkey := module_generic_target_name(module_aliases[parts.0], parts.1)
-            if generic_declaration_map.contains_key(mkey):
+            if generic_declaration_map.contains_key(mkey) or lookup_qualified_type_id(module_aliases[parts.0], parts.1) >= 0:
                 return parts.1
     return get_type_node_name(type_node)
-
-# declaring-module alias key for a generic impl target, including cross-module
-# targets spelled through an import alias (`impl Shape for m.Box[T]:`).
-fn impl_target_generic_alias_key(type_node: Node, concrete_name: String) -> String:
-    if type_node.kind == "generic_type" or type_node.kind == "type":
-        parts := split_qualified_name(type_node.value)
-        if parts.0.len() > 0 and module_aliases.contains_key(parts.0):
-            mkey := module_generic_target_name(module_aliases[parts.0], parts.1)
-            if generic_declaration_map.contains_key(mkey) and mkey != concrete_name:
-                return mkey
-    return generic_base_alias_key(concrete_name)
 
 # ---------------------------------------------------------------
 # pass 1 — impl declarations
@@ -1436,14 +1406,6 @@ fn register_implementation_declaration(node_idx: Int, node: Node):
     if concrete_name == "":
         return
 
-    # when the impl targets a generic base, file every entry below under the
-    # declaring module's key as well as the bare one. an instance of a generic
-    # whose bare name two modules share is named from that key, so this is what
-    # its dispatch, interface and associated-type lookups find; the bare entry
-    # stays for every program where the name is unambiguous. see
-    # generic_base_alias_key for why the choice cannot be made here.
-    generic_alias := impl_target_generic_alias_key(target_type_node, concrete_name)
-
     if iface_base != "":
         # record in impl set, keyed on base names so generic instances
         # (FilterIter[Range, Int]) find the impl registered for FilterIter
@@ -1453,10 +1415,6 @@ fn register_implementation_declaration(node_idx: Int, node: Node):
         # "param:N" — see encode_impl_iface_args) so bound-based inference
         # can recover the args and substitute the receiver's instance args
         impl_interface_args.insert(key, encode_impl_iface_args(concrete_name, first_type_node))
-        if generic_alias != "":
-            alias_key := generic_alias + "\t" + iface_base
-            register_implementation(alias_key)
-            impl_interface_args.insert(alias_key, impl_interface_args[key])
         # when the impl named an imported interface through an alias
         # (`impl shapes.Shape for Box[T]:`), also file under the bare interface
         # name so callers importing that interface under a different alias find it.
@@ -1466,10 +1424,6 @@ fn register_implementation_declaration(node_idx: Int, node: Node):
             bare_key := concrete_name + "\t" + bare_iface
             register_implementation(bare_key)
             impl_interface_args.insert(bare_key, impl_interface_args[key])
-            if generic_alias != "":
-                bare_alias_key := generic_alias + "\t" + bare_iface
-                register_implementation(bare_alias_key)
-                impl_interface_args.insert(bare_alias_key, impl_interface_args[key])
 
     # if this impl is for a generic struct, suppress `unknown type` errors for
     # the struct's type parameters while registering its methods so signatures
@@ -1492,14 +1446,9 @@ fn register_implementation_declaration(node_idx: Int, node: Node):
             active_assoc_bindings.insert(cn.value, bound_tid)
             assoc_type_binding.insert(concrete_name + "." + cn.value, bound_tid)
             assoc_type_binding_node.insert(concrete_name + "." + cn.value, cn.children[0])
-            if generic_alias != "":
-                assoc_type_binding.insert(generic_alias + "." + cn.value, bound_tid)
-                assoc_type_binding_node.insert(generic_alias + "." + cn.value, cn.children[0])
             assoc_names_for_type.push(cn.value)
     if assoc_names_for_type.len() > 0:
         type_assoc_names.insert(concrete_name, assoc_names_for_type.join(","))
-        if generic_alias != "":
-            type_assoc_names.insert(generic_alias, assoc_names_for_type.join(","))
 
     # register each method (skip first method_start children)
     mut skip := method_start
@@ -1514,7 +1463,7 @@ fn register_implementation_declaration(node_idx: Int, node: Node):
             cn = get_node(method_node_idx)
         if cn.kind == "fn_decl":
             method_params := suppress_method_type_params(concrete_name, cn)
-            register_method_declaration(concrete_name, generic_alias, method_node_idx, cn, interface_name != "")
+            register_method_declaration(concrete_name, method_node_idx, cn, interface_name != "")
             release_method_type_params(method_params)
             register_impl_method_module(method_node_idx, current_checker_module_path)
     active_assoc_bindings = {}
@@ -1580,12 +1529,8 @@ fn method_owner_type_id(type_name: String) -> Int:
         return scoped
     return lookup_type_id(resolve_imported_type_name(type_name))
 
-# register one impl method. `alias_name` is the declaring module's key for a
-# generic base (see generic_base_alias_key) or "": when it is set, the method
-# is filed under that key too, so a receiver whose generic base name is shared
-# with another module's finds the body its own module declared. pass "" for a
-# concrete type — those are told apart by the owner tid instead.
-fn register_method_declaration(type_name: String, alias_name: String, node_idx: Int, node: Node, from_interface: Bool):
+# register one impl method.
+fn register_method_declaration(type_name: String, node_idx: Int, node: Node, from_interface: Bool):
     mut method_name := node.value
     fn_tid := resolve_function_signature(node)
     key := type_name + "." + method_name
@@ -1634,11 +1579,6 @@ fn register_method_declaration(type_name: String, alias_name: String, node_idx: 
         register_method_owner(key, owner)
     else:
         clear_method_owner(key)
-    if alias_name != "":
-        alias_key := alias_name + "." + method_name
-        method_type_map.insert(alias_key, fn_tid)
-        register_method_signature(alias_key, node_idx)
-        clear_method_owner(alias_key)
 
 # after all interfaces and impls are registered, an `impl Iface for T`
 # inherits every default method (a fn_decl member of the interface) that
@@ -1670,7 +1610,6 @@ fn fill_impl_defaults(node: Node):
     if iface_idx < 0:
         return
     iface_node := get_node(iface_idx)
-    generic_alias := impl_target_generic_alias_key(for_inner, concrete_name)
     for member in iface_node.children:
         mn := get_node(member)
         # a fn_decl member carries a body: it is a default. an abstract
@@ -1687,7 +1626,7 @@ fn fill_impl_defaults(node: Node):
                 provides_own = has_method_declaration(method_tid_key(owner, mn.value))
             if provides_own == false:
                 default_params := suppress_method_type_params(concrete_name, mn)
-                register_method_declaration(concrete_name, generic_alias, member, mn, true)
+                register_method_declaration(concrete_name, member, mn, true)
                 release_method_type_params(default_params)
 
 fn check_type_implements_interface(type_name: String, iface_name: String) -> Bool:
@@ -1752,88 +1691,8 @@ fn register_generic_declaration(name: String, node_idx: Int):
     key := module_generic_target_name(current_checker_module_path, name)
     generic_declaration_map.insert(key, node_idx)
     register_generic_decl_module(node_idx, current_checker_module_path)
-    # a second module declaring a generic under this bare base name makes the
-    # bare name ambiguous from here on. modules are checked one at a time, so
-    # this is only settled once every module has registered — which is why the
-    # identity below is consulted at use time, never at registration time.
-    if generic_base_first_module.contains_key(name):
-        if generic_base_first_module[name] != current_checker_module_path:
-            ambiguous_generic_bases.insert(name, true)
-    else:
-        generic_base_first_module.insert(name, current_checker_module_path)
-    if plain_type_first_module.contains_key(name):
-        if plain_type_first_module[name] != current_checker_module_path:
-            ambiguous_generic_bases.insert(name, true)
     if current_checker_module_path.len() > 0 and generic_declaration_map.contains_key(name) == false:
         generic_declaration_map.insert(name, node_idx)
-
-# record a plain struct or enum this module declares. a generic of the same
-# name in another module makes that generic's bare name ambiguous, exactly as
-# a second generic would: its instances, methods and impls are then keyed by
-# its module's name, so the plain type's bare-name entries cannot answer for
-# them.
-fn note_plain_type_declaration(name: String):
-    module_plain_type_names.insert(current_checker_module_path + "\t" + name, true)
-    if plain_type_first_module.contains_key(name) == false:
-        plain_type_first_module.insert(name, current_checker_module_path)
-    if generic_base_first_module.contains_key(name):
-        if generic_base_first_module[name] != current_checker_module_path:
-            ambiguous_generic_bases.insert(name, true)
-
-# the name every table keys a generic base by. a generic declaration has no
-# type id to key on — only its instances get one — so a struct's methods, its
-# interface impls, its associated-type bindings and its instance names are all
-# filed under the base name. that name is unique in almost every program, and
-# stays bare when it is; when two modules each declare a generic with the same
-# bare name it is not, and the declaration's own module joins the key so the
-# two never merge. deciding this per name rather than always qualifying keeps
-# every program that has no such clash keyed exactly as before, down to the
-# emitted symbols.
-pub fn generic_base_identity(module_path: String, name: String) -> String:
-    if ambiguous_generic_bases.contains_key(name) == false:
-        return name
-    key := module_generic_target_name(module_path, name)
-    if generic_declaration_map.contains_key(key):
-        return key
-    return name
-
-## true when the module at `module_path` ("" for the root file) itself
-## declares a generic struct, enum or function called `name`.
-pub fn module_declares_generic(module_path: String, name: String) -> Bool:
-    key := module_generic_target_name(module_path, name)
-    if generic_declaration_map.contains_key(key) == false:
-        return false
-    decl_idx := generic_declaration_map[key]
-    if not has_generic_decl_module(decl_idx):
-        return false
-    return generic_decl_module_of(decl_idx) == module_path
-
-# the identity of the generic declaration at this AST node index, resolved
-# from the module it was registered in. instantiation names an instance from
-# this, so two modules' `Box[Int]` become two differently named types with
-# two type ids instead of merging into one.
-pub fn generic_declaration_identity(decl_idx: Int) -> String:
-    decl := get_node(decl_idx)
-    if has_generic_decl_module(decl_idx):
-        return generic_base_identity(generic_decl_module_of(decl_idx), decl.value)
-    return decl.value
-
-# the declaring module's key for the generic base `name`, or "" when `name`
-# names no module-declared generic. registration runs one module at a time,
-# long before the last module has had its chance to make a bare base name
-# ambiguous, so a registration site cannot ask generic_base_identity what the
-# key will be — it files its entry under this key as well as the bare one and
-# lets the use site pick. the extra entry is inert in a program with no clash.
-fn generic_base_alias_key(name: String) -> String:
-    decl_idx := get_generic_declaration_index(name)
-    if decl_idx < 0:
-        return ""
-    if not has_generic_decl_module(decl_idx):
-        return ""
-    qualified := module_generic_target_name(generic_decl_module_of(decl_idx), name)
-    if qualified == name:
-        return ""
-    return qualified
 
 # file one named-import source under "module<TAB>name", after the sources
 # already there. the index maps mirror generic_named_import_entries and
@@ -1901,13 +1760,6 @@ fn resolve_generic_declaration_key(name: String) -> String:
         current_key := module_generic_target_name(current_checker_module_path, name)
         if generic_declaration_map.contains_key(current_key):
             return current_key
-    # a plain struct or enum this module declares is what its bare name means
-    # here, even when another module declares a generic of the same name.
-    # without this, the module's impl on its own plain type registered as an
-    # impl on the foreign generic, and a method call on either value ran
-    # whichever body was registered last.
-    if module_plain_type_names.contains_key(current_checker_module_path + "\t" + name):
-        return ""
     if generic_declaration_map.contains_key(name):
         return name
     if current_checker_module_path.len() == 0:
@@ -3660,7 +3512,7 @@ fn default_calls_function(idx: Int) -> Bool:
     if (node.kind == "call" or node.kind == "method_call") and node.children.len() > 0:
         callee := get_node(node.children[0])
         made := c_get_expr_type(idx)
-        builds := made >= 0 and get_type_info(made).name == callee.value
+        builds := made >= 0 and extract_base_type_name(get_type_info(made).name) == callee.value
         # a builtin has no declaration, and is the same function everywhere
         known := lookup_binding_index(builtin_scope_id(), callee.value)
         builtin := node.kind == "call" and known >= 0 and binding_decl_node_at(known) < 0
@@ -5101,13 +4953,18 @@ fn bare_name_import_sources(name: String) -> List[String]:
 fn is_raw_handle_builtin(name: String) -> Bool:
     return name.starts_with("byte_buffer_")
 
+# whether `name` means something the program declares: a local, a function of
+# this module or an imported one. such a name wins over a builtin.
+fn is_program_name(name: String, scope_id: Int) -> Bool:
+    idx := lookup_binding_index_preferring(scope_id, name, current_checker_module_path, bare_name_import_sources(name))
+    return idx >= 0 and binding_decl_node_at(idx) >= 0
+
 # E251 for a raw-handle builtin named outside std.bytes. a function the
 # program declares under the same name is its own and stays callable.
 fn builtin_reachable_here(node_idx: Int, name: String, scope_id: Int) -> Bool:
     if not is_raw_handle_builtin(name) or in_std_bytes():
         return true
-    owned_idx := lookup_binding_index_preferring(scope_id, name, current_checker_module_path, bare_name_import_sources(name))
-    if owned_idx >= 0 and binding_decl_node_at(owned_idx) >= 0:
+    if is_program_name(name, scope_id):
         return true
     report_error_with_fix_at(node_idx, "E251", "'" + name + "' is internal to std.bytes", "use bytes.buffer() or bytes.array() and their methods")
     return false
@@ -5662,7 +5519,7 @@ fn check_config_decode_call(index_node: Node, arg_indices: List[Int], scope_id: 
         report_error("E219", "config.decode target must be a struct, got " + type_text(target_tid))
         return TID_ERR
 
-    cfg_tid := lookup_type_id("Config")
+    cfg_tid := lookup_type_id(type_name_in("std.config", "Config"))
     if cfg_tid < 0:
         report_error("E202", "unknown type: Config")
         return TID_ERR
@@ -5688,7 +5545,7 @@ fn check_config_decode_call(index_node: Node, arg_indices: List[Int], scope_id: 
             if not json_decode_field_supported(field_tid):
                 report_error("E219", "config.decode does not support field '" + field_name + "' of type " + type_text(field_tid))
                 return TID_ERR
-    err_tid := lookup_type_id("ConfigError")
+    err_tid := lookup_type_id(type_name_in("std.config", "ConfigError"))
     if err_tid < 0:
         report_error("E202", "unknown type: ConfigError")
         return TID_ERR
@@ -5821,7 +5678,7 @@ fn check_config_file_decode_call(index_node: Node, arg_indices: List[Int], scope
             if not json_decode_field_supported(field_tid):
                 report_error("E219", "config typed file decode does not support field '" + field_name + "' of type " + type_text(field_tid))
                 return TID_ERR
-    err_tid := lookup_type_id("ConfigError")
+    err_tid := lookup_type_id(type_name_in("std.config", "ConfigError"))
     if err_tid < 0:
         report_error("E202", "unknown type: ConfigError")
         return TID_ERR
@@ -6091,14 +5948,13 @@ fn check_function_call(node: Node, scope_id: Int) -> Int:
         if name == "assert_eq" or name == "assert_ne":
             if lookup_binding(scope_id, name) < 0:
                 return check_assertion_equality(name, arg_indices, scope_id)
-        if name == "map":
-            return check_list_map_builtin(arg_indices, scope_id)
-        if name == "filter":
-            return check_list_filter_builtin(arg_indices, scope_id)
-        if name == "reduce":
-            return check_list_reduce_builtin(arg_indices, scope_id)
-        # check if it's a struct constructor
-        struct_tid := lookup_type_id(name)
+        if (name == "map" or name == "filter" or name == "reduce") and not is_program_name(name, scope_id):
+            return check_higher_order_builtin(name, arg_indices, scope_id)
+        # check if it's a struct constructor, of the type that this module means by the
+        # name. another module can have a type of its own with that name.
+        mut struct_tid := resolve_type_name_module_scoped(name)
+        if struct_tid < 0:
+            struct_tid = lookup_type_id(name)
         if struct_tid >= 0:
             info := get_type_info(struct_tid)
             if info.kind == "struct":
@@ -6584,6 +6440,12 @@ fn call_arg_expr_index(arg_idx: Int) -> Int:
             return arg_node.children[0]
     return arg_idx
 
+fn check_higher_order_builtin(name: String, arg_indices: List[Int], scope_id: Int) -> Int:
+    return match name:
+        "map" => check_list_map_builtin(arg_indices, scope_id)
+        "filter" => check_list_filter_builtin(arg_indices, scope_id)
+        _ => check_list_reduce_builtin(arg_indices, scope_id)
+
 fn check_list_map_builtin(arg_indices: List[Int], scope_id: Int) -> Int:
     if arg_indices.len() != 2:
         report_error("E207", "map expects 2 arguments, got " + arg_indices.len().to_string())
@@ -6849,7 +6711,7 @@ fn infer_subst_from_bounds(decl_node: Node, generic_params: List[String]):
                 concrete_name := extract_base_type_name(get_type_name(concrete_tid))
                 for bound_idx in cn.children:
                     bound_node := get_node(bound_idx)
-                    iface_base := iface_type_base_name(bound_node)
+                    iface_base := name_without_module(iface_type_base_name(bound_node))
                     bound_arg_names := iface_type_arg_names(bound_node)
                     impl_key := concrete_name + "\t" + iface_base
                     if impl_interface_args.contains_key(impl_key):
@@ -6870,6 +6732,12 @@ fn infer_subst_from_bounds(decl_node: Node, generic_params: List[String]):
                                     generic_inference_subst.insert(ban, impl_args[k])
                             k += 1
 
+# `Codec[Int]` for `alias.Codec[Int]`. an interface is filed under its own name,
+# and the bound may come from a module whose aliases this one doesn't have.
+fn name_without_module(name: String) -> String:
+    dot := extract_base_type_name(name).last_index_of(".")
+    return name.substring(dot + 1, name.len())
+
 fn check_type_parameter_bounds(decl_node_idx: Int, subst_map: Map[String, Int]) -> Bool:
     decl_node := get_node(decl_node_idx)
     mut ok := true
@@ -6883,7 +6751,7 @@ fn check_type_parameter_bounds(decl_node_idx: Int, subst_map: Map[String, Int]) 
                 # walk bound children (each is a type node for an interface)
                 for bound_idx in cn.children:
                     bound_node := get_node(bound_idx)
-                    iface_name := get_type_node_name_with_substitution(bound_node, subst_map)
+                    iface_name := name_without_module(get_type_node_name_with_substitution(bound_node, subst_map))
                     if has_interface_declaration(iface_name) == false:
                         report_error("E226", "unknown interface '" + iface_name + "' in bound for '" + param_name + "'")
                         ok = false
@@ -7532,7 +7400,7 @@ fn generic_enum_construction_base(val_node: Node) -> String:
     qualified_idx := module_generic_enum_decl_index(val_node.children[0])
     if qualified_idx >= 0:
         if enum_decl_has_variant(get_node(qualified_idx), normalized_method_name(val_node.value)):
-            return generic_declaration_identity(qualified_idx)
+            return node_value(qualified_idx)
         return ""
     if recv.kind != "ident":
         return ""
@@ -7656,7 +7524,7 @@ fn generic_enum_target(call_idx: Int, decl_idx: Int) -> Int:
         target = get_type_info(target).inner
     if target < 0 or not enum_instance_base_name.contains_key(target):
         return -1
-    if enum_instance_base_name[target] != generic_declaration_identity(decl_idx):
+    if enum_instance_base_name[target] != node_value(decl_idx):
         return -1
     return target
 
@@ -9948,26 +9816,20 @@ fn collect_pattern_bindings(pat_idx: Int, out: List[Int]):
     for child in pat.children:
         collect_pattern_bindings(child, out)
 
-# whether a pattern's written enum name means the generic base an instance
-# was named from. the base is the bare name unless two modules declare it,
-# and then it is the declaring module's key, which the written name reaches
-# through the module's own generic declaration.
-# a name written through a module alias (`lib.Opt`) means that module's
-# declaration and nothing else.
-fn generic_pattern_names_base(type_name: String, base: String) -> Bool:
-    if base == type_name:
+# whether a pattern's written enum name means the generic enum `base`. a name
+# written through a module alias (`lib.Opt`) means that module's declaration and
+# nothing else.
+fn pattern_names_generic(type_name: String, base: String) -> Bool:
+    if type_name == base:
         return true
     mut decl_idx := -1
     parts := split_qualified_name(type_name)
     if parts.1.len() > 0 and module_aliases.contains_key(parts.0):
         key := module_generic_target_name(module_aliases[parts.0], parts.1)
-        if generic_declaration_map.contains_key(key):
-            decl_idx = generic_declaration_map[key]
+        decl_idx = generic_declaration_map.get_default(key, -1)
     else:
         decl_idx = get_generic_declaration_index(type_name)
-    if decl_idx < 0:
-        return false
-    return generic_declaration_identity(decl_idx) == base
+    return decl_idx >= 0 and node_value(decl_idx) == base
 
 fn check_variant_pattern_match(pat_idx: Int, pat: Node, expected_type: Int, scope_id: Int):
     # value: "EnumName.VariantName", or "alias.EnumName.VariantName" for an
@@ -9976,13 +9838,8 @@ fn check_variant_pattern_match(pat_idx: Int, pat: Node, expected_type: Int, scop
     parts := split_variant_pattern_name(pat.value)
     if parts.1.len() == 0:
         return
-    type_name := parts.0
+    mut type_name := parts.0
     variant_name := parts.1
-    mut enum_tid := resolve_type_name_module_scoped(type_name)
-    if enum_tid < 0 and not type_name.contains("."):
-        enum_tid = lookup_type_id(type_name)
-    if enum_tid < 0 and type_name.contains("."):
-        enum_tid = resolve_type_by_module_basename(type_name)
     # a variant pattern also matches one layer of optional enum (`Shape.Circle(r)`
     # against `Shape?`), matching `if let`. do not unwrap `Shape??`.
     mut target_type := expected_type
@@ -9990,6 +9847,18 @@ fn check_variant_pattern_match(pat_idx: Int, pat: Node, expected_type: Int, scop
         tinfo := get_type_info(target_type)
         if tinfo.kind == "optional" and tinfo.inner >= 0 and get_type_info(tinfo.inner).kind == "enum":
             target_type = tinfo.inner
+    mut enum_tid := resolve_type_name_module_scoped(type_name)
+    if enum_tid < 0 and target_type >= 0 and not type_name.contains("."):
+        # the subject's enum needs no import to be matched. write its own name
+        # into the pattern, which another module's enum may share
+        subject_enum := extract_base_type_name(get_type_info(target_type).name)
+        if written_name(subject_enum) == type_name and subject_enum != type_name:
+            type_name = subject_enum
+            set_node_value(pat_idx, type_name + "." + variant_name)
+    if enum_tid < 0 and not type_name.contains("."):
+        enum_tid = lookup_type_id(type_name)
+    if enum_tid < 0 and type_name.contains("."):
+        enum_tid = resolve_type_by_module_basename(type_name)
     # a generic enum registers only its instances (Opt[Int]), never the bare
     # base, so a pattern's `Opt.Some` finds nothing by name and used to die
     # here with "unknown type". the subject already names the instance, and
@@ -9999,7 +9868,7 @@ fn check_variant_pattern_match(pat_idx: Int, pat: Node, expected_type: Int, scop
     # check below.
     if target_type >= 0:
         einfo := get_type_info(target_type)
-        if einfo.kind == "enum" and generic_pattern_names_base(type_name, extract_base_type_name(einfo.name)):
+        if einfo.kind == "enum" and pattern_names_generic(type_name, extract_base_type_name(einfo.name)):
             enum_tid = target_type
     if enum_tid < 0:
         report_error_at(pat_idx, "E202", "unknown type: " + type_name)
@@ -10669,13 +10538,7 @@ fn instantiate_generic_type(decl_idx: Int, type_args: List[Int]) -> Int:
 
 fn instantiate_generic_struct_type(decl_idx: Int, type_args: List[Int]) -> Int:
     decl := get_node(decl_idx)
-    # the instance is named from the declaration's identity, not from its bare
-    # name: with two modules each declaring `Box[T]`, one shared name would
-    # hand the second module's instantiation the first module's type id, and
-    # one type would answer for both — wrong fields, wrong method bodies. the
-    # identity is the bare name in every program without such a clash, so the
-    # instance names and the symbols built from them do not move.
-    base_name := generic_declaration_identity(decl_idx)
+    base_name := decl.value
     inst_name := build_instantiated_type_name(base_name, type_args)
     existing := lookup_type_id(inst_name)
     if existing != -1:
@@ -10731,9 +10594,7 @@ fn instantiate_generic_struct_type(decl_idx: Int, type_args: List[Int]) -> Int:
 
 fn instantiate_generic_enum_type(decl_idx: Int, type_args: List[Int]) -> Int:
     decl := get_node(decl_idx)
-    # named from the declaration's identity for the same reason as the struct
-    # path above: two modules' same-named generic enums must not share a tid.
-    base_name := generic_declaration_identity(decl_idx)
+    base_name := decl.value
     inst_name := build_instantiated_type_name(base_name, type_args)
     existing := lookup_type_id(inst_name)
     if existing != -1:
@@ -11231,10 +11092,6 @@ pub struct CheckerSnapshot:
     pub predeclared_type_ids: Map[Int, Int]
     pub struct_field_default_nodes: Map[String, Int]
     pub generic_declaration_map: Map[String, Int]
-    pub generic_base_first_module: Map[String, String]
-    pub ambiguous_generic_bases: Map[String, Bool]
-    pub module_plain_type_names: Map[String, Bool]
-    pub plain_type_first_module: Map[String, String]
     pub checking_test_decl: Bool
     pub interface_assoc_types: Map[String, String]
     pub assoc_type_binding: Map[String, Int]
@@ -11320,10 +11177,6 @@ pub fn take_checker_snapshot() -> CheckerSnapshot:
         predeclared_type_ids: predeclared_type_ids.copy(),
         struct_field_default_nodes: struct_field_default_nodes.copy(),
         generic_declaration_map: generic_declaration_map.copy(),
-        generic_base_first_module: generic_base_first_module.copy(),
-        ambiguous_generic_bases: ambiguous_generic_bases.copy(),
-        module_plain_type_names: module_plain_type_names.copy(),
-        plain_type_first_module: plain_type_first_module.copy(),
         checking_test_decl: checking_test_decl,
         interface_assoc_types: interface_assoc_types.copy(),
         assoc_type_binding: assoc_type_binding.copy(),
@@ -11410,10 +11263,6 @@ pub fn restore_checker_snapshot(s: CheckerSnapshot):
     predeclared_type_ids = s.predeclared_type_ids.copy()
     struct_field_default_nodes = s.struct_field_default_nodes.copy()
     generic_declaration_map = s.generic_declaration_map.copy()
-    generic_base_first_module = s.generic_base_first_module.copy()
-    ambiguous_generic_bases = s.ambiguous_generic_bases.copy()
-    module_plain_type_names = s.module_plain_type_names.copy()
-    plain_type_first_module = s.plain_type_first_module.copy()
     checking_test_decl = s.checking_test_decl
     interface_assoc_types = s.interface_assoc_types.copy()
     assoc_type_binding = s.assoc_type_binding.copy()

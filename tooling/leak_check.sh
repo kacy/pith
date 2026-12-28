@@ -232,6 +232,7 @@ cases=(
   tests/leaks/leak_or_pattern_subject
   tests/leaks/leak_pair_unwrap_or
   tests/leaks/leak_alias_rebind
+  tests/leaks/leak_same_named_types
   "tests/leaks/leak_select_recv SHAPE=1"
   "tests/leaks/leak_select_recv SHAPE=2"
   "tests/leaks/leak_select_recv SHAPE=3"

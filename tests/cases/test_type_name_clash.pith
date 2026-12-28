@@ -1,0 +1,86 @@
+# several modules, and this file, declare types under the same names with
+# different fields. each name has to keep its own layout, destructor, methods
+# and interfaces: one shared destructor frees an Int as if it were a String.
+import clash_item_a
+import clash_item_b as other
+import clash_item_generic as generic
+from clash_item_b import Shape as OtherShape, Node as Tree
+import std.json as json
+
+struct Item:
+    price: Float
+    owner: String?
+
+impl Item:
+    fn shown() -> String:
+        return "own {self.price} {self.owner.unwrap_or("nobody")}"
+
+pub struct Node:
+    pub id: Int
+    pub names: List[String]
+
+pub struct Countdown:
+    pub left: Int
+
+# the associated type of this impl is called Item as well
+impl Iterator for Countdown:
+    type Item = Int
+
+    fn next() -> Item?:
+        if self.left == 0:
+            return none
+        self.left = self.left - 1
+        return self.left
+
+impl other.Item:
+    fn heavier(by: Float) -> Float:
+        return self.weight + by
+
+fn encoded[T: clash_item_a.Codec](value: T) -> String:
+    return value.encode()
+
+fn describe(shape: OtherShape) -> String:
+    return match shape:
+        OtherShape.Box(item) => "box of {item.count}"
+        OtherShape.Dot(text) => "dot {text}"
+
+fn build(n: Int):
+    first := clash_item_a.Item("first {n}")
+    second := other.Item(count: n, parts: {"k": n, "l": n})
+    third := Item(1.5, "me {n}")
+    held := generic.hold("held {n}")
+    print("{first.shown()} | {second.shown()} | {third.shown()} | {held.value} {held.twice}")
+    print("{encoded(first)} {second.encode("with")} {second.heavier(2.0)}")
+    print("{third}")
+
+fn shapes():
+    match clash_item_a.line(3):
+        clash_item_a.Shape.Dot => print("dot")
+        clash_item_a.Shape.Line(n, item) => print("line {n} {item.label} {item.tags}")
+    print(describe(other.boxed(7)))
+    print(describe(OtherShape.Dot("d{1}")))
+    if let Shape.Box(item) = other.boxed(8):
+        print("found {item.parts}")
+
+fn nodes():
+    chain := clash_item_a.Node("one", clash_item_a.Node("two", none))
+    tree := Tree(1, [Tree(2, []), Tree(3, [])])
+    own := Node(9, ["n{9}"])
+    linked := if let next = chain.next: next.name else: "none"
+    print("{chain.name} {linked} {tree.children.len()} {tree.children[1].value} {own.names}")
+    print("{generic.count_nodes({"a": 1, "b": 2})}")
+    print("{generic.pair_up(own, Node(8, [])).len()}")
+
+fn main():
+    for n in 0..2:
+        build(n)
+    shapes()
+    nodes()
+    print("{clash_item_a.note_length("four") + other.note_lines("a b c")}")
+    mut left: List[Int] := []
+    for value in Countdown(3):
+        left.push(value)
+    print("{left}")
+    decoded := json.decode_text[Node]("{{\"id\": 4, \"names\": [\"x\", \"y\"]}}")
+    if decoded.is_ok:
+        print("{decoded.ok}")

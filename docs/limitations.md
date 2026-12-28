@@ -66,9 +66,6 @@ edges](book/rough-edges.md).
   is its length. A module global with that name doesn't hide it. There's one odd case: a
   call with written type arguments on such a local, as in `text.describe[Int](v)`, is
   read as an index. Give the local another name.
-- **Same-named types in different modules**. Two modules can each have a type with the
-  same name, and each keeps its own methods. Declaring the same method twice on one
-  struct is E263, unless the second is for an interface.
 - **Interface values have no downcasts or equality**. Once a struct is an interface
   value, you can't ask which struct it was or get it back, and `==` compares identity.
   An interface with type parameters, associated types or generic methods can't be used

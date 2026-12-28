@@ -1,0 +1,297 @@
+# type_names.pith: gives two types that share a name a name each
+#
+# every module may declare its own `Item`, but the checker's tables and the
+# emitter's field layouts, destructors and tracers are filed under a type's
+# name. this pass runs after the imports are parsed and before anything is
+# checked. when a program declares one name in several modules, the first
+# declaration keeps it, and each later one is renamed, with every use, to
+# `Item__in_<module>`. from then on a type name means one type.
+#
+# std modules are named first, since the compiler looks a few of their types
+# up by name, and the entry file last, so what the entry declares never
+# changes the name of an imported type. the language server relies on that: it
+# keeps the imports it has checked while the entry file is edited.
+#
+# written_name and written_names turn a name back into what the source says,
+# for anything a person reads.
+
+from ast import binding_name, from_import_alias_receiver, get_node, parse_import_spec, set_node_value, unwrap_pub
+from std.strings import split_keep_empty
+
+# "module\tname" for every type a module declares, and what it is now called
+mut current_names: Map[String, String] := {}
+
+# the first module to declare each name
+mut first_declared_in: Map[String, String] := {}
+
+# new name -> the name in the source, and the module that declares it
+mut renamed_types: Map[String, String] := {}
+mut renamed_in: Map[String, String] := {}
+
+# the names that several modules declare, and the modules with a renamed type
+mut shared_names: Set[String] := {}
+mut modules_with_renames: Set[String] := {}
+
+# the three tables as the imports left them
+mut imports_current: Map[String, String] := {}
+mut imports_first: Map[String, String] := {}
+mut imports_renamed: Map[String, String] := {}
+
+fn type_key(module_path: String, name: String) -> String:
+    return module_path + "\t" + name
+
+fn is_type_declaration(kind: String) -> Bool:
+    return kind == "struct_decl" or kind == "enum_decl" or kind == "interface_decl" or kind == "type_alias"
+
+## the name in the source of a type this pass may have renamed.
+pub fn written_name(name: String) -> String:
+    return renamed_types.get_default(name, name)
+
+## `text` with every renamed type spelled as the source spells it.
+pub fn written_names(text: String) -> String:
+    if renamed_types.len() == 0 or not text.contains("__in_"):
+        return text
+    mut out := text
+    # a longer name first, so `Item__in_a` leaves `Item__in_a_b` whole
+    mut names := renamed_types.keys().sort()
+    names.reverse()
+    for name in names:
+        out = out.replace(name, renamed_types[name])
+    return out
+
+## written_names for a message. when the text names two types that are written
+## the same, each gets its module: `expected one.Item, got two.Item`.
+pub fn told_apart(text: String) -> String:
+    if renamed_types.len() == 0 or not text.contains("__in_"):
+        return text
+    mut out := text
+    for unique, name in renamed_types:
+        if out.contains(unique) and names_type(out, name):
+            out = qualify(out, name, first_declared_in[name])
+            out = qualify(out, unique, renamed_in[unique])
+    return written_names(out)
+
+fn is_name_byte(text: String, at: Int) -> Bool:
+    if at < 0 or at >= text.len():
+        return false
+    b := ord(text[at])
+    return (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95
+
+# whether `text` has `name` as a whole word.
+fn names_type(text: String, name: String) -> Bool:
+    return qualify(text, name, "?") != text
+
+# `text` with the last part of `module_path` before each `name` that stands as a
+# word of its own. a type of the entry file needs no module.
+fn qualify(text: String, name: String, module_path: String) -> String:
+    if module_path == "":
+        return text
+    module_name := module_path.substring(module_path.last_index_of(".") + 1, module_path.len())
+    parts := split_keep_empty(text, name)
+    mut out := parts[0]
+    for i in 1..parts.len():
+        whole := not is_name_byte(out, out.len() - 1) and not is_name_byte(parts[i], 0)
+        out = out + (if whole and not out.ends_with("."): module_name + "." else: "") + name + parts[i]
+    return out
+
+## what the type `name` declared by `module_path` is called in this program.
+pub fn type_name_in(module_path: String, name: String) -> String:
+    return current_names.get_default(type_key(module_path, name), name)
+
+fn name_type(module_path: String, name: String) -> String:
+    if not first_declared_in.contains_key(name):
+        first_declared_in.insert(name, module_path)
+        return name
+    if first_declared_in[name] == module_path:
+        return name
+    owner := if module_path.len() > 0: module_path.replace(".", "_") else: "main"
+    mut unique := name + "__in_" + owner
+    while renamed_types.contains_key(unique):
+        unique = unique + "_"
+    renamed_types.insert(unique, name)
+    renamed_in.insert(unique, module_path)
+    shared_names.add(name)
+    modules_with_renames.add(module_path)
+    return unique
+
+# give each type `root` declares its name, and rename the declarations.
+fn name_declarations(root: Int, module_path: String):
+    for child in get_node(root).children:
+        idx := unwrap_pub(child)
+        node := get_node(idx)
+        if not is_type_declaration(node.kind):
+            continue
+        key := type_key(module_path, node.value)
+        if current_names.contains_key(key):
+            # declared twice in one module, which the checker reports
+            continue
+        unique := name_type(module_path, node.value)
+        current_names.insert(key, unique)
+        if unique != node.value:
+            set_node_value(idx, unique)
+
+# what the renamed types are called in one module: the new name of each that is
+# reached by its bare name, and the module behind each import alias.
+struct TypeScope:
+    bare: Map[String, String]
+    aliases: Map[String, String]
+
+fn bring_into_scope(scope: TypeScope, module_path: String, name: String):
+    key := type_key(module_path, name)
+    if current_names.contains_key(key) and not scope.bare.contains_key(name):
+        scope.bare.insert(name, current_names[key])
+
+# a bare name means the module's own type first, then one imported by name,
+# then one from the first `import *` that declares it. the checker also takes
+# the name of a type that isn't imported in a few places, such as a signature;
+# there it means the first imported module that declares it.
+fn scope_of(root: Int, module_path: String) -> TypeScope:
+    scope := TypeScope({}, {})
+    specs := get_node(root).children.map(fn(child: Int) => parse_import_spec(child))
+    for name in shared_names:
+        bring_into_scope(scope, module_path, name)
+    for spec in specs:
+        if spec.kind == "import":
+            scope.aliases.insert(spec.alias, spec.module_path)
+        for name, i in spec.names:
+            if spec.name_aliases[i].len() > 0:
+                scope.aliases.insert(from_import_alias_receiver(spec.name_aliases[i]), spec.module_path)
+            elif shared_names.contains(name):
+                bring_into_scope(scope, spec.module_path, name)
+    for wildcard in [true, false]:
+        for spec in specs:
+            if spec.is_wildcard == wildcard:
+                for name in shared_names:
+                    bring_into_scope(scope, spec.module_path, name)
+    return TypeScope(only_renamed(scope.bare), scope.aliases)
+
+fn only_renamed(names: Map[String, String]) -> Map[String, String]:
+    mut out: Map[String, String] := {}
+    for name, unique in names:
+        if unique != name:
+            out.insert(name, unique)
+    return out
+
+# whether `scope` reaches any renamed type, so its module has to be walked.
+fn reaches_renamed_type(scope: TypeScope) -> Bool:
+    if scope.bare.len() > 0:
+        return true
+    for _alias, module_path in scope.aliases:
+        if modules_with_renames.contains(module_path):
+            return true
+    return false
+
+# the new spelling of `Item` or `alias.Item`.
+fn renamed_path(path: String, scope: TypeScope) -> String:
+    dot := path.last_index_of(".")
+    if dot < 0:
+        return scope.bare.get_default(path, path)
+    alias := path.substring(0, dot)
+    if not scope.aliases.contains_key(alias):
+        return path
+    return alias + "." + type_name_in(scope.aliases[alias], path.substring(dot + 1, path.len()))
+
+fn rename_node(idx: Int, value: String):
+    if get_node(idx).value != value:
+        set_node_value(idx, value)
+
+fn introduces_name(kind: String) -> Bool:
+    if kind == "generic_param" or kind == "assoc_type" or kind == "assoc_type_bind":
+        return true
+    return kind == "param" or kind == "binding" or kind == "loop_var" or kind == "loop_index"
+
+# `scope` without the names that a type parameter, an associated type or a
+# variable among `children` takes over.
+fn scope_inside(children: List[Int], scope: TypeScope) -> TypeScope:
+    mut inside := scope
+    for child in children:
+        node := get_node(child)
+        if introduces_name(node.kind) and inside.bare.contains_key(binding_name(node.value)):
+            mut bare := inside.bare.copy()
+            bare.remove(binding_name(node.value))
+            inside = TypeScope(bare, scope.aliases)
+    return inside
+
+fn rename_uses(idx: Int, outer: TypeScope):
+    node := get_node(idx)
+    scope := scope_inside(node.children, outer)
+    match node.kind:
+        "type" | "generic_type" | "ident" | "struct_init" => rename_node(idx, renamed_path(node.value, scope))
+        "field_access" | "method_call" => rename_member(idx, scope)
+        "pat_variant" => rename_pattern(idx, scope)
+        _ => ()
+    if node.type_args >= 0:
+        rename_uses(node.type_args, scope)
+    for child in node.children:
+        rename_uses(child, scope)
+
+# `alias.Item`, and `alias.Item(...)`.
+fn rename_member(idx: Int, scope: TypeScope):
+    node := get_node(idx)
+    receiver := get_node(node.children[0])
+    if receiver.kind == "ident" and scope.aliases.contains_key(receiver.value):
+        rename_node(idx, type_name_in(scope.aliases[receiver.value], node.value))
+
+# `Item.variant`, and `alias.Item.variant`.
+fn rename_pattern(idx: Int, scope: TypeScope):
+    value := get_node(idx).value
+    dot := value.last_index_of(".")
+    if dot >= 0:
+        rename_node(idx, renamed_path(value.substring(0, dot), scope) + value.substring(dot, value.len()))
+
+# the names a from-import lists, and the leaf the parser keeps for each.
+fn rename_import(idx: Int):
+    spec := parse_import_spec(idx)
+    if spec.names.len() == 0:
+        return
+    decl := unwrap_pub(idx)
+    mut parts := [spec.module_path]
+    for name, i in spec.names:
+        parts.push(type_name_in(spec.module_path, name))
+        if spec.name_aliases[i].len() > 0:
+            parts.push("as")
+            parts.push(spec.name_aliases[i])
+    rename_node(decl, parts.join(" "))
+    for leaf in get_node(decl).children:
+        rename_node(leaf, type_name_in(spec.module_path, get_node(leaf).value))
+
+fn rename_module(root: Int, module_path: String):
+    scope := scope_of(root, module_path)
+    if not reaches_renamed_type(scope):
+        return
+    for child in get_node(root).children:
+        if parse_import_spec(child).kind == "from_import":
+            rename_import(child)
+        else:
+            rename_uses(child, scope)
+
+## name the types the imported modules declare. `paths` holds the module path of
+## each root. call this once per program, after the imports are parsed and
+## before any of them is checked.
+pub fn separate_import_types(import_roots: List[Int], paths: List[String]):
+    current_names = {}
+    first_declared_in = {}
+    renamed_types = {}
+    renamed_in = {}
+    shared_names = {}
+    modules_with_renames = {}
+    for std_first in [true, false]:
+        for root, i in import_roots:
+            if paths[i].starts_with("std.") == std_first:
+                name_declarations(root, paths[i])
+    if renamed_types.len() > 0:
+        for root, i in import_roots:
+            rename_module(root, paths[i])
+    imports_current = current_names.copy()
+    imports_first = first_declared_in.copy()
+    imports_renamed = renamed_types.copy()
+
+## name the types the entry file declares, after separate_import_types. it can
+## be called again for another version of the entry file with the same imports.
+pub fn separate_entry_types(root: Int):
+    current_names = imports_current.copy()
+    first_declared_in = imports_first.copy()
+    renamed_types = imports_renamed.copy()
+    name_declarations(root, "")
+    if renamed_types.len() > 0:
+        rename_module(root, "")

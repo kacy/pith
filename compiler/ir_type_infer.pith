@@ -4,7 +4,7 @@
 # storage/TLS/header emission lives in ir_storage_emit.pith.
 
 from ast import Node, get_node, node_count, node_kind, node_value
-from checker import c_argument_widens_to_optional, c_generic_call_subst, c_get_expr_type, c_ident_is_shadowed_alias, c_interface_coercion, c_is_interface_value_type, collect_generic_parameter_names, decode_tid_list, enum_instance_base_name, enum_instance_tids, enum_instance_type_args, generic_base_identity, get_generic_declaration_index, has_generic_declaration, struct_instance_base_name, struct_instance_tids, struct_instance_type_args
+from checker import c_argument_widens_to_optional, c_generic_call_subst, c_get_expr_type, c_ident_is_shadowed_alias, c_interface_coercion, c_is_interface_value_type, collect_generic_parameter_names, decode_tid_list, enum_instance_base_name, enum_instance_tids, enum_instance_type_args, get_generic_declaration_index, has_generic_declaration, struct_instance_base_name, struct_instance_tids, struct_instance_type_args
 from checker_tables import c_has_expr_type
 from types import TID_ERR, TID_NONE, TypeInfo, get_type_info, get_type_name, lookup_type_id
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind, ir_unwrap_pub_child, ir_unwrap_pub_node
@@ -305,40 +305,10 @@ pub fn ir_impl_target_type(node: Node) -> String:
             impl_type = child_node.value
     return impl_type
 
-# the impl target's identity name: ir_impl_target_type, with a generic base
-# whose bare name a second module also declares replaced by its declaring
-# module's key. every table the emitter keys by an impl target goes through
-# this, so two modules' `impl Box:` never write over each other's methods,
-# specializations or associated types. an unambiguous name comes back
-# unchanged, which is every name in a program with no such clash.
-pub fn ir_impl_identity_type(node: Node, module_path: String) -> String:
+## the name of the type an impl block is for, without a module in front of it.
+pub fn ir_impl_type_name(node: Node) -> String:
     impl_type := ir_impl_target_type(node)
-    if impl_type.len() == 0:
-        return impl_type
-    dot := impl_type.last_index_of(".")
-    if dot >= 0:
-        alias := impl_type.substring(0, dot)
-        bare := impl_type.substring(dot + 1, impl_type.len())
-        if ir_module_aliases.contains_key(alias):
-            return generic_base_identity(ir_module_aliases[alias], bare)
-        return bare
-    return generic_base_identity(module_path, impl_type)
-
-# the identity of a generic base named through a module alias, for a
-# `mod.Box(...)` call node. the alias says which module's declaration the call
-# means, which is exactly what the bare written name cannot. an alias that
-# names no module, or a name no second module declares generically, gives the
-# name back unchanged.
-pub fn ir_alias_generic_base_identity(idx: Int, name: String) -> String:
-    node := get_node(idx)
-    if node.children.len() == 0:
-        return name
-    recv := get_node(node.children[0])
-    if recv.kind != "ident":
-        return name
-    if not ir_module_aliases.contains_key(recv.value):
-        return name
-    return generic_base_identity(ir_module_aliases[recv.value], name)
+    return impl_type.substring(impl_type.last_index_of(".") + 1, impl_type.len())
 
 # for `impl Iface for Concrete`, the interface's base name; "" for a plain
 # `impl T:` block. the first type child is the interface, a for_type follows.
@@ -1446,18 +1416,6 @@ pub fn ir_interface_coercion(idx: Int) -> Int:
         return -1
     return iface
 
-# the name an alias-qualified enum receiver (`b.Opt` in `b.Opt.Some(x)`) is
-# filed under: its declaring module's identity when another module declares a
-# generic of the same name, as ir_collect_enum_decl files it, and the bare name
-# otherwise. the bare name means whichever declaration this module filed under
-# it, so `b.Opt.Some("x")` built its box with the tag of a.Opt's Some.
-pub fn ir_qualified_enum_name(recv_idx: Int) -> String:
-    name := node_value(recv_idx)
-    sname := ir_alias_generic_base_identity(recv_idx, name)
-    if ir_enum_variant_lists.contains_key(sname):
-        return sname
-    return name
-
 # the enum name a variant-constructor receiver (`Color`, `mod.Color`,
 # `Opt[Int]`, `mod.Chain[String]`, or `Alias[Int]`) refers to, or "" when
 # `recv_idx` is a runtime value expression (such as indexing `xs[0]`).
@@ -1492,7 +1450,7 @@ pub fn ir_variant_receiver_enum_name(recv_idx: Int) -> String:
     if node.kind == "field_access" and node.children.len() > 0:
         alias_node := get_node(node.children[0])
         if alias_node.kind == "ident" and ir_module_aliases.contains_key(alias_node.value) and not c_ident_is_shadowed_alias(node.children[0]):
-            ename := ir_qualified_enum_name(cur)
+            ename := node_value(cur)
             if ir_enum_variant_lists.contains_key(ename):
                 return ename
     return ""

@@ -1,0 +1,48 @@
+# nothing uses the value of a match or select that is a statement, so its arms on one
+# line can have different types, and each arm releases what it made.
+
+fn note(seen: Set[Int], n: Int) -> String:
+    seen.add(n)
+    return "noted {n}"
+
+fn squares(count: Int) -> List[Int]:
+    mut result: List[Int] := []
+    for i in 0..count:
+        result.push(i * i)
+    return result
+
+fn visit(kept: List[Int], seen: Set[Int], names: List[String], n: Int):
+    match n:
+        0 => names.push("zero")
+        1 => note(seen, n)
+        2 => seen.remove(1)
+        3 => kept
+        4 => squares(n)
+        _ if n > 6 => "big {n}"
+        _ => names.len()
+
+fn receive(ready: Channel[String], names: List[String]):
+    select:
+        text := ready.recv() => names.push(text.unwrap_or("closed"))
+        timeout 1000 => names.len()
+
+# the last match of a function that returns a value is that value.
+fn word(n: Int) -> String:
+    match n % 2:
+        0 => "even"
+        _ => "odd"
+    match n:
+        0 => "none"
+        _ => "some {n}"
+
+fn main():
+    kept := squares(3)
+    mut seen: Set[Int] := {}
+    mut names: List[String] := []
+    for n in 0..9:
+        visit(kept, seen, names, n)
+    ready := Channel[String](1)
+    ready.send("from the channel")
+    receive(ready, names)
+    print("{kept} {seen.len()} {names}")
+    print("{word(0)}, {word(3)}")

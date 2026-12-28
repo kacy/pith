@@ -1,7 +1,7 @@
 # pith_main.pith: the command line of pith. `print_help` lists its commands.
 #
-# this program checks, formats, documents and packages. for `build`, `run` and
-# `test` it asks the native program for an executable: see build_cli.pith.
+# build_cli.pith has the commands that compile. they start other programs: `ir_driver`,
+# the backends and the linker.
 
 from lexer import lex_all
 from parser import parse_with_file, parser_diagnostics, parser_has_errors
@@ -16,7 +16,8 @@ from errors import render_diagnostics, render_diagnostics_for_path, render_diagn
 from docgen import doc_extract, doc_format, doc_format_json, doc_check, doc_search
 from doc_examples import check_examples
 from driver import dr_find_package_root
-from build_cli import read_build_arguments, run_build_request
+from build_cli import read_build_arguments, run_build_request, run_tool_command
+from toolchain import read_native
 from package_cli import package_root_path, optional_package_root_path, package_verify_flags, package_verify_flags_at, cmd_package_deps, cmd_package_lock_with, cmd_package_update, cmd_package_fetch, cmd_package_vendor, cmd_package_install_with, cmd_package_add, cmd_package_remove, cmd_package_inspect, cmd_package_context, cmd_new
 from lsp_server import run_lsp_server
 import std.fs as fs
@@ -31,7 +32,7 @@ import std.term.tty as tty
 PITH_VERSION := "0.2.20"
 
 # ---------------------------------------------------------------
-# the native program, which has the code generators and the linker
+# the native program, which has cranelift and knows the runtime
 # ---------------------------------------------------------------
 
 # the directory holding this executable, from argv[0]: the path it was
@@ -115,7 +116,7 @@ fn cmd_build_run_or_test(command: String, arguments: List[String]) -> String!:
         if request.file == "":
             fail command + " requires a file argument"
     _ok := enforce_package_env_flags(request.file)!
-    exit(run_build_request(request, native_backend_path())!)
+    exit(run_build_request(request, read_native(native_backend_path())!)!)
     return ""
 
 # ---------------------------------------------------------------
@@ -399,7 +400,7 @@ fn cmd_package_toolchain(action: String, tail: List[String]) -> String!:
         _ok := package_verify_flags(frozen, offline, PITH_VERSION)!
         rest.insert(0, root)
         request := read_build_arguments(action, rest)!
-        exit(run_build_request(request, native_backend_path())!)
+        exit(run_build_request(request, read_native(native_backend_path())!)!)
     if action == "lint":
         mut json_out := false
         for arg in rest:
@@ -784,6 +785,10 @@ fn run_cli() -> String!:
 
     if command == "build" or command == "run" or command == "test":
         return cmd_build_run_or_test(command, a.slice(2, a.len()))
+
+    if command == "compile" or command == "build-ir":
+        exit(run_tool_command(command, a.slice(2, a.len()), read_native(native_backend_path())!)!)
+        return ""
 
     if command == "lex" or command == "parse":
         if a.len() < 3:

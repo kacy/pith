@@ -102,7 +102,6 @@ build_arm() {
     pith)
         PITH_BACKEND=$([ "$3" = llvm ] && echo llvm || echo cranelift) "$pith" build "bench/$name.pith" > /dev/null
         mv "bench/$name" "$out"
-        rm -f "bench/$name.o"
         ;;
     go:*)
         local src=${spec#go:}

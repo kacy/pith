@@ -3,9 +3,7 @@
 //! ```text
 //!   Pith text IR (`compiler/ir_*.pith` and `backend/ir`, see `docs/ir-contract.md`)
 //!     │
-//!     ├──► `ir`            wire contract validation (`validate_combined_ir_contract`) & parsing
-//!     ├──► a backend       turns the IR into an object
-//!     └──► `linker`        links `.o` with `libpith_runtime.a` into a native executable
+//!     └──► a backend       reads it with `ir` and turns it into an object
 //! ```
 //!
 //! Nothing here depends on a code generator, so a backend can be added or
@@ -16,7 +14,7 @@
 //! - `runtime_table`: generated from `runtime/abi/runtime_functions.txt` (sorted SSOT).
 //! - `count_facts`: `runtime/abi/runtime_ownership.txt` as the count checker reads it, which
 //!   is a Pith program (`backend/shared/pith`).
-//! - `externs`: the C functions a program calls and the libraries it links.
+//! - `externs`: the C functions a program calls.
 //! - `loop_calls`: what the runtime calls a loop makes do to its handles.
 //! - `pith_runtime::abi`: shared heap object offsets, magic words, trap codes, and `child_kind` tags.
 //! - `ir_symbols`: emitter-mangled internal symbol names and prefixes (`__g_`, `__init_globals`, ...).
@@ -25,7 +23,6 @@ pub mod count_facts;
 pub mod externs;
 pub mod ir;
 pub mod ir_symbols;
-pub mod linker;
 pub mod loop_calls;
 pub mod options;
 pub mod runtime_table;

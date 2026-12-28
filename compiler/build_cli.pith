@@ -1,27 +1,16 @@
-# build_cli.pith — `pith build`, `pith run` and `pith test`
+# build_cli.pith — `pith build`, `pith run` and `pith test`, and the two commands for
+# tools, `pith compile` and `pith build-ir`
 #
-# this reads their arguments, asks the native program to compile (`pith compile`,
-# which has the code generators and the linker), runs what came out of it, and
+# this reads their arguments, has pipeline.pith compile, runs what came out of it, and
 # reports how that ended.
 
-import std.c as c
 import std.fs as fs
 import std.os as os
 import std.os.path as paths
 import std.os.process as process
-import std.signal as signals
-
-extern "c":
-    fn signal(number: Int32, action: Pointer) -> Pointer
-    fn strsignal(number: Int32) -> Pointer
-
-# the two actions for a signal that aren't a handler
-DEFAULT_ACTION := 0
-IGNORE_ACTION := 1
-
-# the hash seed that the compiler runs with, so that it builds the same source
-# the same way every time. a program that it starts gets a random one.
-COMPILER_HASH_SEED := "compiler"
+from pipeline import COMPILER_HASH_SEED, Job, compile, compile_ir
+from toolchain import Native
+from workspace import close_workspace, open_workspace, run_to_end
 
 # the settings that the native program makes for this one
 INTERNAL_SETTINGS := ["PITH_NATIVE", "PITH_FRONTEND_STARTED"]
@@ -100,13 +89,42 @@ fn split_option(argument: String) -> (String, String?):
         return (argument, none)
     return (argument.substring(0, at), argument.substring(at + 1, argument.len()))
 
-## compile what was asked for with the native program at `native`, and run it if
-## the command is `run` or `test`. returns the status for this process to exit with.
-pub fn run_build_request(request: BuildRequest, native: String) -> Int!:
+## compile what was asked for, and run it if the command is `run` or `test`. returns the
+## status for this process to exit with.
+pub fn run_build_request(request: BuildRequest, native: Native) -> Int!:
+    job := Job(source: request.file, output: request.output, release: request.release)
     if request.command == "build":
-        output := if request.output != "": request.output else: default_output(request.file)!
-        return compile(request, native, output, []).run_attached()!
-    return compile_and_run(request, native)
+        if job.output == "":
+            job.output = default_output(request.file)!
+        return build(job, compile, native)!
+    job.tests = request.command == "test"
+    job.quiet = true
+    job.work = open_workspace()!
+    status := compile_and_run(request, job, native)
+    close_workspace()
+    return status!
+
+## `pith compile <file.pith> <out> [--tests] [--release] [--quiet]`, and
+## `pith build-ir <file.ir> <out>`. they are for tools, and read no pith.toml.
+pub fn run_tool_command(command: String, arguments: List[String], native: Native) -> Int!:
+    is_source := command == "compile"
+    if arguments.len() < 2 or not is_source and arguments.len() > 2:
+        fail if is_source: "compile requires a source file and an output path" else: "build-ir requires an IR file and an output path"
+    job := Job(source: arguments[0], output: arguments[1])
+    for option in arguments.slice(2, arguments.len()):
+        match option:
+            "--tests" => job.tests = true
+            "--release" => job.release = true
+            "--quiet" => job.quiet = true
+            _ => fail "unknown option '{option}' for compile"
+    return build(job, if is_source: compile else: compile_ir, native)!
+
+fn build(job: Job, steps: fn(Job, Native) -> Bool!, native: Native) -> Int!:
+    job.work = open_workspace()!
+    built := steps(job, native)
+    close_workspace()
+    built!
+    return 0
 
 # the executable that `pith build` writes for a source: its path without the
 # `.pith`. without that ending, the output would replace the source.
@@ -116,82 +134,24 @@ fn default_output(file: String) -> String!:
         fail "{file} does not end in .pith, so there is no default output name; pass -o <out>"
     return output
 
-fn compile(request: BuildRequest, native: String, output: String, options: List[String]) -> process.Command:
-    release := if request.release: ["--release"] else: []
-    return process.command(native).args(["compile", request.file, output]).args(options).args(release)
-
-# build in a private directory that is removed again, however this ends.
-fn compile_and_run(request: BuildRequest, native: String) -> Int!:
-    dir := fs.make_temp_dir("pith_run_")!
-    keep := os.get_env("PITH_KEEP_RUN_ARTIFACTS") != none
-    if not keep:
-        watch_signals()!
-    status := compile_and_run_in(dir, request, native)
-    if not keep:
-        fs.remove_tree(dir)
-    return status!
-
-fn compile_and_run_in(dir: String, request: BuildRequest, native: String) -> Int!:
-    program := paths.join(dir, paths.stem(request.file))
-    options := if request.command == "test": ["--quiet", "--tests"] else: ["--quiet"]
-    compiled := run_to_end(compile(request, native, program, options), "the compiler", dir, false)!
-    if compiled != 0:
-        return compiled
+fn compile_and_run(request: BuildRequest, job: Job, native: Native) -> Int!:
+    # beside no file of the build, whatever the source is called
+    folder := paths.join(job.work, "bin")
+    if not fs.make_dir(folder):
+        fail "cannot create {folder}"
+    job.output = paths.join(folder, paths.stem(request.file))
+    compile(job, native)!
 
     for name in INTERNAL_SETTINGS:
         os.unset_env(name)
+    # the program gets a random seed unless the user chose one
     if env("PITH_HASH_SEED") == COMPILER_HASH_SEED:
         os.unset_env("PITH_HASH_SEED")
-    mut command := process.command(program)
+    mut command := process.command(job.output)
     for name, value in request.settings:
         command = command.env(name, value)
     # ctrl-c is for the program, and this process then reports how it ended
-    return run_to_end(command, request.file, dir, true)!
-
-# catch the signals that end this process, and the one for the end of a child, so
-# that a single wait sees them all. a signal that was ignored, as under `nohup`,
-# stays ignored.
-fn watch_signals() -> Bool!:
-    mut watched := [signals.child_ended()]
-    for number in signals.shutdown_signals():
-        if unsafe signal(Int32(number), Pointer(IGNORE_ACTION)).address() != IGNORE_ACTION:
-            watched.push(number)
-    signals.notify(watched)!
-    return true
-
-# run a command on this process's own streams, and return its status. a signal that
-# ends this process meanwhile removes `dir` first.
-fn run_to_end(command: process.Command, name: String, dir: String, takes_ctrl_c: Bool) -> Int!:
-    child := command.start_attached()!
-    while child.try_wait() == none:
-        caught := signals.wait_forever()
-        if caught < 0:
-            # the signals aren't watched
-            child.wait()
-        elif signals.shutdown_signals().contains(caught) and not (takes_ctrl_c and caught == signals.SIGINT):
-            end_with(caught, dir)
-    # a child that a signal ended has no exit code of its own, so say what happened.
-    # the status is the one that a shell reports.
-    if let number = child.signal():
-        # a compiler that was told to stop has nothing to report
-        if takes_ctrl_c or not signals.shutdown_signals().contains(number):
-            print_err("pith: {name} {crash_text(number)}")
-    return child.wait()
-
-# end this process the way that a signal would have, so that a shell sees the same.
-fn end_with(number: Int, dir: String):
-    # a linker that is still writing can make a removal fail
-    for _ in 0..20:
-        if fs.remove_tree(dir):
-            break
-        sleep(10)
-    unsafe signal(Int32(number), Pointer(DEFAULT_ACTION))
-    signals.raise_self(number)
-
-fn crash_text(number: Int) -> String:
-    # some systems end the description with the number again
-    description := unsafe c.text(strsignal(Int32(number))) catch "unknown"
-    return "crashed with signal {number} ({description.split(":")[0].to_lower()})"
+    return run_to_end(command, request.file, true)!
 
 test "a source and its options are read in any order":
     build := read_build_arguments("build", ["--release", "a.pith", "-o", "out dir/a"])!

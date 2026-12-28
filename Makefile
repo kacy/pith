@@ -134,6 +134,8 @@ count-checker: self-host-ir-driver
 # keeps working without an existing ir_driver binary.
 refresh-bootstrap-seed: self-host-ir-driver
 	PITH_DUMP_IR=compiler/bootstrap/ir_driver.ir ./target/release/pith compile compiler/ir_driver.pith compiler/ir_driver
+	@# pith builds a pith_main from before the seed again
+	@touch compiler/pith_main
 
 # the seed is a generated file, so it goes stale whenever the compiler source
 # it was generated from moves. that is invisible on a branch, because a branch
@@ -156,14 +158,16 @@ check-bootstrap-seed: self-host-ir-driver
 		exit 1; \
 	fi
 
-# what a fresh clone actually does: no ir_driver binary, so the seed has to
-# build one. nothing run in a working tree exercises this, because the binary
-# is already there.
+# what a fresh clone actually does: it has no ir_driver and no pith_main, so the seed
+# has to build them. nothing run in a working tree exercises this, because they are
+# already there.
 smoke-bootstrap-seed: build
 	@rm -rf $(SEED_SMOKE_DIR)
-	@mkdir -p $(SEED_SMOKE_DIR)/compiler/bootstrap $(SEED_SMOKE_DIR)/target/release
+	@mkdir -p $(SEED_SMOKE_DIR)/compiler/bootstrap $(SEED_SMOKE_DIR)/backend $(SEED_SMOKE_DIR)/target/release
 	@cp target/release/pith target/release/libpith_runtime.a $(SEED_SMOKE_DIR)/target/release/
 	@cp compiler/bootstrap/ir_driver.ir $(SEED_SMOKE_DIR)/compiler/bootstrap/
+	@cp compiler/*.pith compiler/pith.toml $(SEED_SMOKE_DIR)/compiler/
+	@cp -r std $(SEED_SMOKE_DIR)/std && cp -r backend/ir $(SEED_SMOKE_DIR)/backend/ir
 	@printf 'fn main() -> Int:\n    print("seed ok")\n    return 0\n' > $(SEED_SMOKE_DIR)/seed_smoke.pith
 	@cd $(SEED_SMOKE_DIR) && ./target/release/pith compile seed_smoke.pith seed_smoke > /dev/null
 	@test -x $(SEED_SMOKE_DIR)/compiler/ir_driver || { echo "the seed did not produce an ir_driver: a fresh clone could not bootstrap"; rm -rf $(SEED_SMOKE_DIR); exit 1; }
@@ -1398,10 +1402,9 @@ verify-green-corpus-only:
 				rc=$$?; \
 				echo "FAIL $$name (green build)"; fail=$$((fail+1)); \
 				$(EXPLAIN_CASE_FAILURE) "$$f" "$$out" "$$err" "$$rc"; \
-				rm -f "$$bin" "$$bin.o"; \
+				rm -f "$$bin"; \
 				continue; \
 			fi; \
-			rm -f "$$bin.o"; \
 		fi; \
 		timeout 60 env PITH_GREEN=1 "$$bin" >"$$out" 2>"$$err"; rc=$$?; \
 		if [ "$$(cat "$$out")" != "$$expected" ]; then \
@@ -2036,7 +2039,7 @@ cli-regressions-only:
 	status=$$?; \
 	set -e; \
 	if [ $$status -ne 0 ] && echo "$$out" | grep -q "ir_driver.ir was generated against runtime ABI 0000000000000000" && [ ! -e "$$tmpdir/abi/compiler/ir_driver" ]; then pass=$$((pass+1)); echo "ok   seed for another runtime abi is refused"; else echo "FAIL seed runtime abi"; echo "$$out"; fail=$$((fail+1)); fi; \
-	cp compiler/ir_driver "$$tmpdir/abi/compiler/ir_driver"; \
+	cp compiler/ir_driver compiler/pith_main "$$tmpdir/abi/compiler/"; \
 	set +e; \
 	out=$$(cd "$$tmpdir/abi" && ./target/release/pith compile prog.pith prog 2>&1); \
 	status=$$?; \
@@ -2216,7 +2219,7 @@ cli-regressions-only:
 		out=$$(PITH_COUNT_CHECKER=$$checker PITH_CHECK_COUNTS=1 ./target/release/pith build-ir tests/count_marks/findings.ir "$$tmpdir/findings" 2>&1); \
 		status=$$?; \
 		set -e; \
-		case "$$status $$out" in "1 "*"Error checking counts: "*"$$checker"*) pass=$$((pass+1)); echo "ok   count checker $$checker is an error";; *) echo "FAIL count checker $$checker is an error (exit $$status): $$out"; fail=$$((fail+1));; esac; \
+		case "$$status $$out" in "1 "*"$$checker"*) pass=$$((pass+1)); echo "ok   count checker $$checker is an error";; *) echo "FAIL count checker $$checker is an error (exit $$status): $$out"; fail=$$((fail+1));; esac; \
 	done; \
 	echo "$$pass passed, $$fail failed"; \
 	if [ $$fail -gt 0 ]; then exit 1; fi; \

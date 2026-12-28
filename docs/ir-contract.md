@@ -752,21 +752,20 @@ cover these cases:
   of a runtime call disagrees with `runtime_functions.txt`. Before the check,
   the destination register got a zero nobody wrote
 
-`validate_combined_ir_contract` (`backend/shared/src/ir.rs`) runs before either
-back end. It names the line of an instruction with too few operands, or with an
-argument count that differs from the arguments it has, and refuses a `func`
-without its `endfunc`. A back end can therefore index the operands of any
-instruction it receives.
+`check_text` (`backend/ir/check.pith`) checks the form of a program's text. It names
+the line of an instruction with too few operands, or with an argument count that
+differs from the arguments it has, and refuses a `func` without its `endfunc`.
+`pith build-ir` runs it on every file, since that text can come from anywhere. The
+emitter's own output is checked by `ir_driver --combined --validate <file>`.
 
-The driver checks the emitter's side of the same agreement before the consumer
-sees it: `ir_driver --combined --validate <file>` refuses a call whose return
-kind names a struct without the `struct:` prefix, a function defined more than
-once, and the other declaration rules the driver knows. `make
-validate-ir-contract-only` runs it over every corpus program with a `main`, and
-CI runs that target. It exists because a call to a function in another module
-that returns a struct defined in a third module used to spell the kind bare:
-the contract was violated in 22 corpus programs and, since the classifier saw
-nothing to release, every such returned struct leaked (#1057).
+That option checks the emitter's side of the same agreement as well: it refuses
+a call whose return kind names a struct without the `struct:` prefix, a
+function defined more than once, and the other declaration rules the driver
+knows. `make validate-ir-contract-only` runs it over every corpus program with
+a `main`, and CI runs that target. It exists because a call to a function in
+another module that returns a struct defined in a third module used to spell
+the kind bare: the contract was violated in 22 corpus programs and, since the
+classifier saw nothing to release, every such returned struct leaked (#1057).
 
 It also refuses a `strref` that names no `string` line anywhere in the
 combined file. Each module's string table is written before its bodies, so a

@@ -37,7 +37,6 @@ if [ "$mode" = "count-marks" ]; then
   checker=backend/shared/pith/count_checker
   env -u PITH_CHECK_COUNTS -u PITH_SANITIZE -u PITH_QUARANTINE -u PITH_GREEN_PREEMPT PITH_BACKEND=cranelift \
     ./target/release/pith build "$checker.pith" -o "$checker" > /dev/null
-  rm -f "$checker.o"
   facts="$tmpdir/facts"
   mkdir -p "$facts"
   ./target/release/pith runtime-facts "$facts"

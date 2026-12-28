@@ -12,7 +12,9 @@ from type_names import separate_entry_types, separate_import_types
 from errors import render_diagnostics, render_diagnostics_for_path, has_errors, unreadable_source_message
 from ir_extern import ir_extern_lines
 from ir_module_emit import ir_prof_str_us, ir_prof_p1_us, ir_prof_p2_us, ir_prof_body_us
+from ir.check import check_text
 from ir.finish import finished
+import std.fs as fs
 import std.time as time
 
 struct CliArgs:
@@ -24,14 +26,16 @@ struct CliArgs:
     is_finished: Bool
     # and take closures apart
     has_direct_closures: Bool
+    # the file to write the ir to, or "" for the standard output
+    output: String
 
 struct ParsedModule:
     root: Int
     import_roots: List[Int]
 
 fn usage():
-    print("usage: ir_driver [--combined] [--tests] [--validate] [--live | --optimize] <file.pith>")
-    print("       ir_driver (--live | --optimize) <file.ir>")
+    print("usage: ir_driver [--combined] [--tests] [--validate] [--live | --optimize] [--output <out.ir>] <file.pith>")
+    print("       ir_driver (--live | --optimize) [--output <out.ir>] <file.ir>")
     print("  --live leaves out what the program can't run, and --optimize takes closures apart as well")
 
 fn next_space(text: String, start: Int) -> Int:
@@ -90,7 +94,7 @@ fn is_explicit_ir_retkind(kind: String) -> Bool:
     return kind == "unknown" or kind == "void" or kind == "int" or kind == "result_int" or kind == "float" or kind == "bool" or kind == "result_bool" or kind == "string" or kind == "bytes" or kind == "list" or kind == "list_string" or kind == "map" or kind == "map_int" or kind == "set" or kind == "set_int" or kind == "tuple" or kind == "closure" or kind == "channel" or kind == "task" or kind == "result_reg" or kind == "result_reg_f"
 
 fn ir_contract_error(line_no: Int, message: String):
-    print("ir contract error on line {line_no}: {message}")
+    print_err("ir contract error on line {line_no}: {message}")
     exit(1)
 
 fn is_bare_declared_retkind(kind: String, struct_names: Map[String, Bool]) -> Bool:
@@ -241,8 +245,15 @@ fn parse_args() -> CliArgs:
     mut validate_combined := false
     mut is_finished := false
     mut has_direct_closures := false
-    for arg in a.slice(1, a.len()):
+    mut output := ""
+    for arg, i in a:
+        if i == 0:
+            continue
+        if a[i - 1] == "--output":
+            output = arg
+            continue
         match arg:
+            "--output" => continue
             "--tests" => emit_tests = true
             "--combined" => emit_combined = true
             "--validate" => validate_combined = true
@@ -259,18 +270,18 @@ fn parse_args() -> CliArgs:
         usage()
         exit(1)
 
-    return CliArgs(path, emit_tests, emit_combined, validate_combined, is_finished, has_direct_closures)
+    return CliArgs(path, emit_tests, emit_combined, validate_combined, is_finished, has_direct_closures, output)
 
 fn parse_and_check(path: String) -> ParsedModule!:
     source := read_file(path) catch:
-        print(unreadable_source_message(path))
+        print_err(unreadable_source_message(path))
         exit(1)
         return ParsedModule(0, [])
     tokens := lex_all(source)
     reset_arena()
     root := parse_with_file(tokens, path)
     if parser_has_errors():
-        print(render_diagnostics(parser_diagnostics(), source))
+        print_err(render_diagnostics(parser_diagnostics(), source))
         exit(1)
 
     init_driver(path)
@@ -278,7 +289,7 @@ fn parse_and_check(path: String) -> ParsedModule!:
     import_roots := resolve_imports(root, path)!
     t_imp1 := time.mono_millis()
     if driver_has_parse_errors():
-        print(render_diagnostics_for_path(get_driver_parse_diagnostics(), path, source)!)
+        print_err(render_diagnostics_for_path(get_driver_parse_diagnostics(), path, source)!)
         exit(1)
 
     separate_import_types(import_roots, import_roots.map(fn(import_root: Int) => get_resolved_module_path(import_root)))
@@ -298,7 +309,7 @@ fn parse_and_check(path: String) -> ParsedModule!:
     if env("PITH_TIMINGS") == "1":
         print_err("ir_driver parse_check: imports={t_imp1 - t_imp0}ms ({import_timing_line()}) check_mods={t_chk1 - t_imp1}ms check_entry={t_shr0 - t_chk1}ms sharing={t_shr1 - t_shr0}ms")
     if has_errors(diags):
-        print(render_diagnostics_for_path(diags, path, source)!)
+        print_err(render_diagnostics_for_path(diags, path, source)!)
         exit(1)
 
     mut roots := import_roots.copy()
@@ -456,8 +467,8 @@ fn emit_combined_file(args: CliArgs) -> String!:
     # to the system linker, which answers with an undefined-reference-to-main
     # dump instead of a diagnosis. a test build generates its own main.
     if not emit_tests and not module_declares_main(root):
-        print(path + ": error[E252]: this file has no main function")
-        print("  fix: `pith build` and `pith run` make an executable. a module without main can be imported, checked and linted, but not built on its own")
+        print_err(path + ": error[E252]: this file has no main function")
+        print_err("  fix: `pith build` and `pith run` make an executable. a module without main can be imported, checked and linted, but not built on its own")
         exit(1)
 
     # every module emits its own prefixed symbols directly and registers any
@@ -491,14 +502,21 @@ fn emit_combined_file(args: CliArgs) -> String!:
 
     combined_lines := drop_repeated_function_bodies(all_lines)
     if args.validate_combined:
+        check_text(combined_lines)!
         validate_combined_ir_contract(combined_lines)
     t4 := time.mono_millis()
     lines := if args.is_finished: finished(combined_lines, args.has_direct_closures) else: combined_lines
     t5 := time.mono_millis()
     if show_timings:
         print_err("ir_driver timings: parse_check={t1 - t0}ms reach={t2 - t1}ms emit={t3 - t2}ms (str={ir_prof_str_us / 1000}ms p1={ir_prof_p1_us / 1000}ms p2={ir_prof_p2_us / 1000}ms body={ir_prof_body_us / 1000}ms) dedup={t4 - t3}ms finish={t5 - t4}ms modules={all_roots.len()} lines={combined_lines.len()}")
-    print(lines.join("\n"))
+    write_ir(args, lines)!
     return ""
+
+fn write_ir(args: CliArgs, lines: List[String]) -> Bool!:
+    if args.output == "":
+        print(lines.join("\n"))
+        return true
+    return fs.write(args.output, lines.join("\n") + "\n")!
 
 fn main() -> Int:
     parsed := parse_args()
@@ -509,7 +527,7 @@ fn main() -> Int:
     # a clean exit
     emitted := emit(parsed)
     if emitted.is_err:
-        print("ir_driver: {emitted.err}")
+        print_err("ir_driver: {emitted.err}")
         return 1
     return 0
 
@@ -526,5 +544,6 @@ fn finish_ir_file(args: CliArgs) -> String!:
     if not args.is_finished:
         fail "an .ir file needs --live or --optimize"
     lines := read_file(args.path)!.split_exact("\n")
-    print(finished(lines, args.has_direct_closures).join("\n"))
+    check_text(lines)!
+    write_ir(args, finished(lines, args.has_direct_closures))!
     return ""

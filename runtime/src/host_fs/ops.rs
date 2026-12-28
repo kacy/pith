@@ -19,7 +19,7 @@ fn file_mtime_at(path_str: &str) -> i64 {
         return -1;
     };
     match modified.duration_since(std::time::UNIX_EPOCH) {
-        Ok(since) => since.as_secs() as i64,
+        Ok(since) => i64::try_from(since.as_nanos()).unwrap_or(i64::MAX),
         Err(_) => -1,
     }
 }
@@ -93,7 +93,7 @@ pub unsafe extern "C" fn pith_file_size(path: *const i8) -> i64 {
     unsafe { with_cstr_str(path, file_size_at) }.unwrap_or(-1)
 }
 
-/// Read a file's modification time, in whole seconds since the unix epoch.
+/// Read a file's modification time, in nanoseconds since the unix epoch.
 /// Returns -1 when metadata cannot be read or the time is before the epoch.
 ///
 /// # Safety

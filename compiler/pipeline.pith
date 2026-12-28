@@ -1,0 +1,226 @@
+# pipeline.pith — from a source to an executable
+#
+# `ir_driver` turns the source into ir. the count checker reads it when a build asks for
+# that. cranelift, in the native program, or the llvm backend turns it into an object, and
+# the system's c compiler links that.
+
+import std.fs as fs
+import std.os as os
+import std.os.path as paths
+import std.os.process as process
+from linking import link
+from toolchain import Native, abi_of, files_in, find_ir_driver, installed, is_older, program_from, read_native, record_abi
+from workspace import run_step
+
+## the hash seed that the compiler runs with, so that it builds the same source the same
+## way every time.
+pub COMPILER_HASH_SEED := "compiler"
+
+# the settings that change what a build makes. they are for the user's program, so the
+# compiler's own programs are built without them.
+BUILD_SETTINGS := [
+    "PITH_BACKEND", "PITH_CPU", "PITH_INLINE", "PITH_GREEN_PREEMPT", "PITH_QUARANTINE", "PITH_SANITIZE", "PITH_CHECK_COUNTS",
+    "PITH_DUMP_IR", "PITH_KEEP_SYMBOLS", "PITH_RUNTIME_LIB"
+]
+
+## what to compile, and how.
+pub struct Job:
+    ## a source, or a file of ir
+    pub source: String
+    pub output: String
+    ## a directory for the files between the steps
+    pub work: String = ""
+    pub release: Bool = false
+    pub tests: Bool = false
+    pub quiet: Bool = false
+
+# a part of the toolchain that is a pith program.
+struct Tool:
+    name: String
+    # its sources in a checkout, which is where it is built too
+    sources: String
+    # the setting that names another build of it
+    setting: String
+
+LLVM_DRIVER := Tool("llvm_driver", "backend/llvm/pith", "PITH_LLVM_DRIVER")
+COUNT_CHECKER := Tool("count_checker", "backend/shared/pith", "PITH_COUNT_CHECKER")
+
+# the package that both read the ir with
+SHARED_SOURCES := "backend/ir"
+
+# whether to compile with llvm: for `--release`, or else when PITH_BACKEND says so.
+fn uses_llvm(release: Bool, setting: String) -> Bool!:
+    return match setting:
+        "" | "cranelift" => release
+        "llvm" => true
+        _ => fail "PITH_BACKEND is '{setting}'; it can be 'cranelift' or 'llvm'"
+
+# a command of the toolchain, with a fixed order of its maps.
+fn compiler_command(program: String, arguments: List[String]) -> process.Command:
+    command := process.command(program).args(arguments)
+    return if env("PITH_HASH_SEED") == "": command.env("PITH_HASH_SEED", COMPILER_HASH_SEED) else: command
+
+## compile a source to an executable.
+pub fn compile(job: Job, native: Native) -> Bool!:
+    # fail now for a setting that no backend knows
+    uses_llvm(job.release, env("PITH_BACKEND"))!
+    mut options := ["--combined"]
+    if job.tests:
+        options.push("--tests")
+    # the count checker reads marks, which finished ir does not have
+    if checks_counts():
+        raw := raw_directory(job)!
+        emit(job.source, options, "{raw}/program.ir", native)!
+        return compile_raw(job, native)!
+    options.push(native.finish)
+    emit(job.source, options, "{job.work}/program.ir", native)!
+    dump_ir("{job.work}/program.ir", native.abi)!
+    return compile_finished(job, native)!
+
+## compile a file of ir, which may have marks and functions that the program can't run.
+pub fn compile_ir(job: Job, native: Native) -> Bool!:
+    abi := abi_of(job.source)!
+    if abi != "" and abi != native.abi:
+        fail "this IR was compiled against runtime ABI {abi}, and this pith was built against {native.abi}: rebuild pith from the checkout the IR came from (cargo build --release)"
+    fs.copy(job.source, "{raw_directory(job)!}/program.ir")!
+    return compile_raw(job, native)!
+
+# run `ir_driver` on a source or a file of ir. it says itself what is wrong with one.
+fn emit(source: String, options: List[String], output: String, native: Native) -> Bool!:
+    driver := find_ir_driver(native, source)!
+    path := if source.starts_with("-"): "./{source}" else: source
+    run_step(compiler_command(driver, options).args(["--output", output, path]), "the compiler")!
+    if not fs.exists(output):
+        fail "{driver} made no IR for {source}, and did not say why. this is a bug in the compiler, and not in the program"
+    return true
+
+# the directory for ir that is not finished.
+fn raw_directory(job: Job) -> String!:
+    raw := "{job.work}/raw"
+    if not fs.make_dirs(raw):
+        fail "cannot create {raw}"
+    return raw
+
+fn compile_raw(job: Job, native: Native) -> Bool!:
+    raw := raw_directory(job)!
+    dump_ir("{raw}/program.ir", native.abi)!
+    if checks_counts():
+        check_counts(job, raw, native)!
+    emit("{raw}/program.ir", [native.finish], "{job.work}/program.ir", native)!
+    return compile_finished(job, native)!
+
+# write the ir where PITH_DUMP_IR says, with the function table that it is for.
+fn dump_ir(ir: String, abi: String) -> Bool!:
+    output := env("PITH_DUMP_IR")
+    if output == "":
+        return false
+    text := fs.read(ir)!
+    fs.write(output, if text.starts_with("runtime_abi "): text else: "runtime_abi {abi}\n{text}")!
+    print_err("IR dumped to {output}")
+    return true
+
+fn checks_counts() -> Bool:
+    return ["1", "2", "only"].contains(env("PITH_CHECK_COUNTS"))
+
+# check a program's reference counts, and print the report. the build goes on whatever it
+# says: a test or a tool reads the lines and decides. anything that keeps the checker from
+# a full report is an error, so one that did not run never looks like one that found
+# nothing.
+fn check_counts(job: Job, raw: String, native: Native) -> Bool!:
+    checker := find_tool(COUNT_CHECKER, job, native)!
+    run_step(process.command(native.path).args(["runtime-facts", raw]), "pith runtime-facts")!
+    details := if env("PITH_CHECK_COUNTS") == "2": ["details"] else: []
+    checked := compiler_command(checker, [raw]).args(details).output() catch problem:
+        fail "cannot check the counts: could not run {checker}: {problem}"
+    if checked.failed():
+        fail "cannot check the counts: {checker} failed with exit code {checked.status}\n{checked.stderr_trimmed()}"
+    if not checked.stdout.starts_with("count check: "):
+        fail "cannot check the counts: {checker} made no report"
+    print_err(checked.stdout.trim())
+    if env("PITH_CHECK_COUNTS") == "only":
+        fail "stopped after the count check (PITH_CHECK_COUNTS=only)"
+    return true
+
+# compile the finished ir in the work directory.
+fn compile_finished(job: Job, native: Native) -> Bool!:
+    ir := "{job.work}/program.ir"
+    quiet := if job.quiet: ["--quiet"] else: []
+    mut object := "{job.work}/program.o"
+    if uses_llvm(job.release, env("PITH_BACKEND"))!:
+        driver := find_tool(LLVM_DRIVER, job, native)!
+        run_step(process.command(native.path).args(["runtime-facts", job.work]), "pith runtime-facts")!
+        run_step(compiler_command(driver, ["build", job.work]).args(quiet), "the LLVM backend")!
+        object = "{job.work}/all.o"
+    else:
+        run_step(process.command(native.path).args(["object", ir, object]).args(quiet), "the native backend")!
+    link(object, libraries_in(fs.read(ir)!), job.output, native)!
+    record_abi(job.output, native.abi)!
+    if not job.quiet:
+        print_err("Created: {job.output}")
+    return true
+
+# the c libraries that a program names. the declarations of finished ir come first.
+fn libraries_in(ir: String) -> List[String]:
+    declarations := ir.split_once("\nfunc ").unwrap_or((ir, "")).0
+    mut libraries: List[String] := []
+    for line in declarations.split("\n"):
+        if let name = line.strip_prefix("link "):
+            libraries.push(name)
+    return libraries
+
+# a tool to run: what its setting names, the install's, or this checkout's, which is
+# built again when its sources change.
+fn find_tool(tool: Tool, job: Job, native: Native) -> String!:
+    if let named = program_from(tool.setting)!:
+        return named
+    if let path = installed(tool.name):
+        return path
+    root := native.checkout().unwrap_or("")
+    sources := paths.join(root, tool.sources)
+    if root == "" or not fs.is_dir(sources):
+        fail "{tool.name} is not in this install. Set {tool.setting} to its path"
+    program := paths.join(sources, tool.name)
+    # the native program writes the files that the tool reads
+    mut inputs := [native.path]
+    inputs.extend(files_in(sources, ".pith"))
+    inputs.extend(files_in(paths.join(root, SHARED_SOURCES), ".pith"))
+    if is_older(program, inputs):
+        build_tool(program, "{job.work}/{tool.name}", native.path)!
+    return program
+
+fn build_tool(program: String, work: String, native: String) -> Bool!:
+    print_err("building {program}")
+    if not fs.make_dirs(work):
+        fail "cannot create {work}"
+    mut saved: Map[String, String] := {}
+    for name in BUILD_SETTINGS:
+        if let value = os.get_env(name):
+            saved[name] = value
+            os.unset_env(name)
+    # it has another name until it is done, so that builds that run at once never start
+    # half of one
+    unfinished := "{program}.{paths.base(paths.dir(work))}"
+    built := compile_tool(Job(source: "{program}.pith", output: unfinished, work: work, quiet: true), native)
+    for name, value in saved:
+        os.set_env(name, value)
+    built!
+    if not fs.rename(unfinished, program):
+        fail "cannot replace {program}"
+    return true
+
+# the native program answers for the settings of this moment.
+fn compile_tool(job: Job, native: String) -> Bool!:
+    return compile(job, read_native(native)!)!
+
+test "release means llvm, and the setting decides otherwise":
+    for setting in ["", "cranelift"]:
+        assert(not uses_llvm(false, setting)!)
+        assert(uses_llvm(true, setting)!)
+    for release in [false, true]:
+        assert(uses_llvm(release, "llvm")!)
+        assert(uses_llvm(release, "llmv").is_err)
+
+test "the libraries come from the declarations":
+    ir := "string 1 \"link no\"\nlink m\nextern f i32\nlink sqlite3\nfunc main 0 int\nlink late\nendfunc\n"
+    assert_eq(libraries_in(ir), ["m", "sqlite3"])
+    assert(libraries_in("func main 0 int\nendfunc").is_empty())

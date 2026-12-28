@@ -182,11 +182,10 @@ To build from source you need [Rust and Cargo](https://rustup.rs/):
 
 ```
 cargo build --release
-make self-host
 ./target/release/pith run examples/hello.pith
 ```
 
-The first build compiles the compiler from a checked-in IR file,
+The first run compiles the compiler from a checked-in IR file,
 `compiler/bootstrap/ir_driver.ir`, because the compiler is written in
 Pith. After that, everything rebuilds from source.
 

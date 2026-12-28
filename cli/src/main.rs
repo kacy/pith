@@ -1,39 +1,34 @@
 //! The native half of `pith`.
 //!
-//! The command line is a Pith program, `compiler/pith_main`. This one starts it,
-//! and does what needs the code generators, the linker, or no Pith program at all,
-//! since it also builds the first ones of a fresh checkout:
+//! The command line, `compiler/pith_main`, is a Pith program, and it does all of the work
+//! but this:
 //!
-//! - `compile <file.pith> <out> [--tests] [--release] [--quiet]` compiles a source
-//!   to an executable. `pith_main` calls it for `build`, `run` and `test`. It gets
-//!   the IR from `compiler/ir_driver`, which it builds from
-//!   `compiler/bootstrap/ir_driver.ir` when that is missing or stale.
-//! - `build-ir <file.ir> <out>` compiles IR text, such as `PITH_DUMP_IR` writes.
+//! - `object <file.ir> <out.o> [--quiet]` compiles finished IR with Cranelift.
+//! - `build-info` prints what a build has to know about this program and its settings.
 //! - `runtime-facts <directory>` writes down what the LLVM backend and the count checker
-//!   have to know about the runtime, for their tests.
+//!   have to know about the runtime.
+//! - `bootstrap` builds the first `ir_driver` and `pith_main` of a checkout.
+//!
+//! Any other command starts `pith_main`.
 
-mod count_check;
-mod driver;
-mod pipeline;
-mod pith_program;
-#[cfg(unix)]
-mod signals;
-mod temp_run;
-mod toolchain;
+mod bootstrap;
+mod frontend;
 
-#[cfg(test)]
-mod tests;
-
-use pipeline::{compile_to_object, object_from_unfinished_ir, write_object_and_link, Backend, Object};
+use pith_backend_cranelift::ir_consumer::compile_from_ir;
 use pith_backend_shared::count_facts::count_facts;
+use pith_backend_shared::options::{CompileOptions, TargetCpu};
+use pith_backend_shared::runtime_table::RUNTIME_ABI;
 use std::path::Path;
-use std::process::Command;
 use std::{env, fs};
+
+/// The first line of the IR that `PITH_DUMP_IR` writes, and so of the seed: the runtime
+/// function table that the IR was made for. Cranelift skips the line.
+const IR_ABI_PREFIX: &str = "runtime_abi ";
 
 fn main() {
     let previous_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
-    let result = std::panic::catch_unwind(run_cli);
+    let result = std::panic::catch_unwind(run);
     std::panic::set_hook(previous_hook);
 
     let message = match result {
@@ -41,7 +36,7 @@ fn main() {
         Ok(Err(message)) => message,
         Err(payload) => format!("internal compiler error: {}", panic_message(payload.as_ref())),
     };
-    eprintln!("{message}");
+    eprintln!("error: {message}");
     std::process::exit(1);
 }
 
@@ -52,77 +47,49 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
     payload.downcast_ref::<String>().map_or("unexpected panic", String::as_str)
 }
 
-fn run_cli() -> Result<(), String> {
+fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["compile", source, output, ref options @ ..] => compile(source, output, options),
-        ["compile", ..] => Err("Error: compile requires a source file and an output path".into()),
-        ["build-ir", ir, output] => {
-            let text = fs::read_to_string(ir).map_err(|e| format!("Error reading {ir}: {e}"))?;
-            link(&object_from_unfinished_ir(&text, Backend::choose(false)?)?, output, false)
+        ["object", ir, output, ref options @ ..] => {
+            let functions = compile_object(Path::new(ir), Path::new(output))?;
+            if !options.contains(&"--quiet") {
+                eprintln!("Compiled {functions} functions");
+            }
+            Ok(())
         }
-        ["build-ir", ..] => Err("Error: build-ir requires an IR file and an output path".into()),
+        ["build-info"] => print_build_info(),
         ["runtime-facts", directory] => write_runtime_facts(Path::new(directory)),
-        ["runtime-facts", ..] => Err("Error: runtime-facts requires a directory".into()),
-        _ => start_frontend(&args),
+        ["bootstrap"] => bootstrap::bootstrap(&frontend::checkout().ok_or("this pith is not in a checkout")?),
+        _ => frontend::start(&args),
     }
 }
 
-fn compile(source: &str, output: &str, options: &[&str]) -> Result<(), String> {
-    if let Some(unknown) = options.iter().find(|o| !["--tests", "--release", "--quiet"].contains(o)) {
-        return Err(format!("Error: unknown option '{unknown}' for compile"));
-    }
-    let backend = Backend::choose(options.contains(&"--release"))?;
-    let object = compile_to_object(source, options.contains(&"--tests"), backend)?;
-    link(&object, output, options.contains(&"--quiet"))
+/// Compile a file of finished IR, and return how many functions it has.
+fn compile_object(ir: &Path, output: &Path) -> Result<usize, String> {
+    let text = fs::read_to_string(ir).map_err(|e| format!("cannot read {}: {e}", ir.display()))?;
+    let mut codegen = pith_backend_cranelift::create_codegen().map_err(|e| e.to_string())?;
+    let runtime = pith_backend_cranelift::declare_runtime_functions(&mut codegen.module).map_err(|e| e.to_string())?;
+    let functions = compile_from_ir(&mut codegen, &text, &runtime).map_err(|e| e.to_string())?;
+    let bytes = pith_backend_cranelift::finalize_module(codegen.module).map_err(|e| e.to_string())?;
+    fs::write(output, bytes).map_err(|e| format!("cannot write {}: {e}", output.display()))?;
+    Ok(functions.len())
+}
+
+/// The runtime's function table by its hash, and the option that has `ir_driver` finish
+/// the IR. Closures stay whole in a build that watches every access to one. A setting
+/// that no build accepts is an error here, ahead of any work.
+fn print_build_info() -> Result<(), String> {
+    TargetCpu::from_env().map_err(|e| e.to_string())?;
+    let options = CompileOptions::from_env().map_err(|e| e.to_string())?;
+    let is_direct = options.inline_small_fns && options.fast_paths();
+    println!("abi {RUNTIME_ABI}\nfinish {}", if is_direct { "--optimize" } else { "--live" });
+    Ok(())
 }
 
 /// Write `facts.txt` for the count checker, and `runtime.txt` and `prelude.ll` for the
 /// LLVM backend.
 fn write_runtime_facts(directory: &Path) -> Result<(), String> {
-    let llvm = pith_backend_llvm::handoff(0).map_err(|e| e.to_string())?;
+    let llvm = pith_backend_llvm::handoff().map_err(|e| e.to_string())?;
     let written = fs::write(directory.join("facts.txt"), count_facts()).and_then(|()| llvm.write(directory));
-    written.map_err(|e| format!("Error writing to {}: {e}", directory.display()))
-}
-
-/// Write the object file beside the executable, as `<output>.o`, and link it.
-fn link(object: &Object, output: &str, quiet: bool) -> Result<(), String> {
-    if !quiet {
-        eprintln!("Compiled {} functions", object.functions);
-    }
-    write_object_and_link(object, &format!("{output}.o"), output)?;
-    driver::stamp_if_ir_driver(output);
-    if !quiet {
-        eprintln!("Created: {output}");
-    }
-    Ok(())
-}
-
-/// Set for `pith_main`. One from before `compile` existed would start this program
-/// for `build` again, and so on without an end.
-const STARTED: &str = "PITH_FRONTEND_STARTED";
-
-/// Become `pith_main`, with these arguments.
-fn start_frontend(args: &[String]) -> Result<(), String> {
-    let frontend = pith_program::FRONTEND.find().map_err(|e| format!("Error: {e}"))?;
-    if env::var_os(STARTED).is_some() {
-        return Err(format!("Error: {} is older than this pith. Build it again with `make self-host`", frontend.display()));
-    }
-    let mut command = Command::new(&frontend);
-    toolchain::apply_compiler_env(&mut command);
-    command.args(args).env(STARTED, "1").env("PITH_NATIVE", env::current_exe().map_err(|e| e.to_string())?);
-    Err(format!("Error: could not run {}: {}", frontend.display(), replace_process(&mut command)))
-}
-
-#[cfg(unix)]
-fn replace_process(command: &mut Command) -> std::io::Error {
-    std::os::unix::process::CommandExt::exec(command)
-}
-
-#[cfg(not(unix))]
-fn replace_process(command: &mut Command) -> std::io::Error {
-    match command.status() {
-        Ok(status) => std::process::exit(status.code().unwrap_or(1)),
-        Err(error) => error,
-    }
+    written.map_err(|e| format!("cannot write to {}: {e}", directory.display()))
 }

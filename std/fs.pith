@@ -581,10 +581,15 @@ pub fn size(path: String) -> Int!:
 
 # return when a path was last modified, in whole seconds since the unix epoch.
 pub fn modified(path: String) -> Int!:
-    seconds := fs_file_mtime(path)
-    if seconds < 0:
+    return modified_nanos(path)! / 1_000_000_000
+
+# return when a path was last modified, in nanoseconds since the unix epoch, to tell which
+# of two files is newer. a file system can keep fewer digits.
+pub fn modified_nanos(path: String) -> Int!:
+    nanos := fs_file_mtime(path)
+    if nanos < 0:
         fail "could not read the modification time: " + path
-    return seconds
+    return nanos
 
 # build a temp path candidate without creating it. another process can take
 # the name before it is used; make_temp_file and make_temp_dir create the
@@ -661,6 +666,13 @@ test "fs reports when a file was last modified":
     assert(stamp >= before - 1)
     assert(stamp <= time() / 1000 + 1)
     assert(modified(dir + "/missing").is_err)
+    # nanoseconds tell apart two writes in one second
+    first := modified_nanos(file_path)!
+    assert_eq(first / 1_000_000_000, stamp)
+    sleep(20)
+    assert(write(file_path, "y")!)
+    assert(modified_nanos(file_path)! > first)
+    assert(modified_nanos(dir + "/missing").is_err)
     assert(remove(file_path))
     assert(remove_empty_dir(dir))
 

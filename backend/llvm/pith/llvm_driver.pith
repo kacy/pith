@@ -1,23 +1,26 @@
 # llvm_driver.pith - the llvm backend as a program
 #
 # usage: llvm_driver emit DIR
-#        llvm_driver build DIR
+#        llvm_driver build DIR [--quiet]
 #
-# DIR holds what `pith build` writes there: `program.ir`, `runtime.txt`,
-# `prelude.ll` and `tools.txt`. `emit` writes the llvm modules next
-# to them, as `0.ll`, `1.ll` and so on, with `modules.txt`, which says how to
-# compile each. `build` compiles them to `all.o` as well, and prints the number of
-# functions.
+# DIR holds what `pith build` puts there: `program.ir`, and `runtime.txt` and
+# `prelude.ll` from `pith runtime-facts`. `emit` writes the llvm modules next to them, as
+# `0.ll`, `1.ll` and so on, with `modules.txt`, which says how to compile each. `build`
+# compiles them to `all.o` as well.
 
 import std.fs as fs
 import std.time as time
+from find_llvm import find_llvm
 from modules import ModuleWriter, new_module_writer
 from program import read_program
 from runtime_info import read_runtime_info
-from tools import read_tools
+from tools import count_setting, tools_of
 
 fn read_modules(directory: String) -> ModuleWriter!:
     runtime := read_runtime_info(directory)!
+    if runtime.is_on("thread"):
+        fail "PITH_SANITIZE=thread needs the cranelift backend"
+    runtime.shards = count_setting("PITH_LLVM_SHARDS", 0)!
     return new_module_writer(read_program(fs.read("{directory}/program.ir")!, runtime)!)!
 
 fn emit(directory: String) -> Int!:
@@ -29,23 +32,24 @@ fn emit(directory: String) -> Int!:
     fs.write("{directory}/modules.txt", plan.join(""))!
     return 0
 
-fn build(directory: String) -> Int!:
+fn build(directory: String, is_quiet: Bool) -> Int!:
     began := time.mono_millis()
     writer := read_modules(directory)!
     written := time.mono_millis()
-    tools := read_tools(directory)!
+    runtime := writer.program.runtime
+    tools := tools_of(find_llvm(runtime.is_on("x86_64"))!, runtime)!
     tools.build(writer, directory)!
     if env("PITH_LLVM_TIME") != "":
         done := time.mono_millis()
         print_err("llvm: emit {written - began} ms, tools {done - written} ms, {writer.modules.len()} modules")
-    print("{writer.function_count()}")
+    if not is_quiet:
+        print_err("Compiled {writer.function_count()} functions")
     return 0
 
 fn main() -> Int!:
     arguments := args()
-    if arguments.len() == 3:
-        match arguments[1]:
-            "emit" => return emit(arguments[2])!
-            "build" => return build(arguments[2])!
-            _ => fail "unknown command {arguments[1]}"
-    fail "usage: llvm_driver emit|build DIR"
+    match arguments.slice(1, 2).join(""):
+        "emit" if arguments.len() == 3 => return emit(arguments[2])!
+        "build" if arguments.len() == 3 => return build(arguments[2], false)!
+        "build" if arguments.len() == 4 and arguments[3] == "--quiet" => return build(arguments[2], true)!
+        _ => fail "usage: llvm_driver emit DIR | build DIR [--quiet]"

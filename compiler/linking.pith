@@ -1,0 +1,79 @@
+# linking.pith — an object, the runtime and the c libraries to an executable
+
+import std.os as os
+import std.os.path as paths
+import std.os.process as process
+from std.collections import all
+from toolchain import Native
+from workspace import run_step
+
+# keep out of the executable what the program never calls, such as the runtime's tls in a
+# hello world. apple's linker has its own words for that, has no libdl, and warns about a
+# library that is named twice.
+APPLE_ARGUMENTS := ["-Wl,-dead_strip", "-Wl,-w"]
+OTHER_ARGUMENTS := ["-ldl", "-Wl,--gc-sections"]
+
+# a path that starts like an option or a response file would be read as one.
+fn as_path(path: String) -> String:
+    return if path.starts_with("-") or path.starts_with("@"): "./{path}" else: path
+
+# whether `cc` can link with lld, which is much faster than its own linker. a directory of
+# the path that depends on where the user is can't answer for one that does not.
+fn can_use_lld(cc: String) -> Bool:
+    for dir in env("PATH").split(":"):
+        if file_exists(paths.join(dir, "ld.lld")):
+            if not paths.is_abs(dir):
+                return false
+            probe := process.command(cc).args(["-fuse-ld=lld", "-Wl,--version"]).output() catch:
+                return false
+            return probe.success()
+    return false
+
+# the argument that chooses a linker: what PITH_LD names, or else lld when it is there.
+fn linker_choice(cc: String, setting: String) -> List[String]!:
+    name := setting.trim()
+    match name.to_lower():
+        "" => return if can_use_lld(cc): ["-fuse-ld=lld"] else: []
+        "default" | "system" | "off" | "0" => return []
+        _ => ()
+    if name.starts_with("-") or name.starts_with(".") or not all(name.chars(), is_name_letter):
+        fail "Invalid PITH_LD value `{name}`: expected a linker name such as lld, bfd, gold, mold, or default"
+    return ["-fuse-ld={name}"]
+
+fn is_name_letter(letter: String) -> Bool:
+    return match ord(letter):
+        45 | 46 | 48..=57 | 65..=90 | 95 | 97..=122 => true
+        _ => false
+
+## link an object to an executable with the system's c compiler, or the one that CC names.
+## `libraries` are the c libraries that the program's own `extern` blocks name.
+pub fn link(object: String, libraries: List[String], output: String, native: Native) -> Bool!:
+    runtime := native.runtime_library()!
+    named := env("CC")
+    cc := if named != "": named else: "cc"
+    is_apple := os.platform() == "darwin"
+    mut arguments := if is_apple: [] else: linker_choice(cc, env("PITH_LD"))!
+    arguments.extend(["-o", as_path(output), as_path(object), as_path(runtime)])
+    arguments.extend(libraries.map(fn(name: String) => "-l{name}"))
+    arguments.extend(["-lpthread", "-lm"])
+    arguments.extend(if is_apple: APPLE_ARGUMENTS else: OTHER_ARGUMENTS)
+    # without its symbols, an executable is a quarter of the size. a profiler needs them.
+    if env("PITH_KEEP_SYMBOLS") != "1":
+        arguments.push(if is_apple: "-Wl,-x" else: "-s")
+    run_step(process.command(cc).args(arguments), "the linker") catch problem:
+        fail "Failed to run linker `{cc}`: {problem} (install a c compiler, or set CC)"
+    return true
+
+test "a path is not taken for an option":
+    assert_eq(as_path("-Wl,--version"), "./-Wl,--version")
+    assert_eq(as_path("@flags.rsp"), "./@flags.rsp")
+    assert_eq(as_path("out.o"), "out.o")
+    assert_eq(as_path("/tmp/-out.o"), "/tmp/-out.o")
+
+test "PITH_LD names a linker and nothing else":
+    assert_eq(linker_choice("cc", "lld")!, ["-fuse-ld=lld"])
+    assert_eq(linker_choice("cc", " bfd ")!, ["-fuse-ld=bfd"])
+    for off in ["default", "system", "OFF", "0"]:
+        assert(linker_choice("cc", off)!.is_empty())
+    for bad in ["-Wl,--evil", "../ld.lld", "lld;id"]:
+        assert(linker_choice("cc", bad).is_err)

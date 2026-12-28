@@ -1,6 +1,5 @@
 //! What the lowering has to know about the runtime.
 
-use pith_backend_shared::options::TargetCpu;
 use pith_backend_shared::runtime_table::{AbiType, RuntimeDecl};
 use pith_runtime::abi::*;
 use std::fmt::Write;
@@ -117,14 +116,6 @@ pub(crate) fn prelude() -> String {
         );
     }
     text
-}
-
-pub(crate) fn wide_vectors() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    let has_wide = std::is_x86_feature_detected!("avx2");
-    #[cfg(not(target_arch = "x86_64"))]
-    let has_wide = false;
-    has_wide && matches!(TargetCpu::from_env(), Ok(TargetCpu::Native))
 }
 
 #[cfg(test)]

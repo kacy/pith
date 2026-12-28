@@ -8,15 +8,15 @@ and produces faster code. `pith build --release` uses LLVM.
 
 | Folder | Written in | What it holds |
 |---|---|---|
-| `compiler/` | Pith | frontend, tools, import resolution, type checker, concurrency analyses, and IR emitter |
+| `compiler/` | Pith | the command line, frontend, tools, import resolution, type checker, concurrency analyses, IR emitter, and the steps from a source to an executable |
 | `backend/ir/` | Pith | the package for work on the IR: reading its instructions, dead code removal and the closure passes. `ir_driver`, the count checker and the LLVM backend use it |
-| `backend/shared/src/` | Rust | what does not depend on a code generator: IR parsing and validation, build options, linking, and the table of runtime functions |
+| `backend/shared/src/` | Rust | what does not depend on a code generator: IR parsing, build options, and the table of runtime functions |
 | `backend/shared/pith/` | Pith | the static count checker that `PITH_CHECK_COUNTS` runs |
 | `backend/cranelift/` | Rust | Cranelift code generation and its passes |
-| `backend/llvm/pith/` | Pith | the LLVM backend: it writes LLVM modules as text and runs the LLVM tools |
-| `backend/llvm/src/` | Rust | what tells the LLVM backend about the runtime, finds the LLVM tools and starts it |
+| `backend/llvm/pith/` | Pith | the LLVM backend: it writes LLVM modules as text, finds the LLVM tools and runs them |
+| `backend/llvm/src/` | Rust | what tells the LLVM backend about the runtime |
 | `runtime/` | Rust | the runtime library linked into every program, and its ABI tables in `runtime/abi/` |
-| `cli/` | Rust | the native program: it starts the command line, which is `compiler/pith_main`, and it compiles and links |
+| `cli/` | Rust | the native program: it starts the command line, which is `compiler/pith_main`, runs Cranelift for it, and builds the first compiler of a checkout |
 | `std/` | Pith | the standard library |
 
 `backend/shared` must not depend on either code generator. Code that needs a
@@ -33,7 +33,7 @@ The active pipeline is:
 2. Parse tokens into an AST
 3. Type-check, resolve imports, and run concurrency/sharing checks
 4. Emit Pith text IR (each module emits its own prefixed symbols directly)
-5. Optionally validate IR contracts and run the static reference-count checker
+5. Optionally check the form of the IR and run the static reference-count checker
 6. Lower text IR with the selected backend and write an object file
 7. Link the object file with the Rust runtime using the system C compiler (`$CC`, defaulting to `cc`)
 
@@ -79,7 +79,9 @@ scheduling, storage, syscall-facing helpers, and code generation.
 - **Type aliases**: `compiler/type_aliases.pith` (runs after the checker and writes each use of an alias as the type it stands for, so the emitter never sees one)
 - **Type checker**: `compiler/checker.pith` (core expression/statement checking), `compiler/checker_tables.pith`, `compiler/checker_builtins.pith`, `compiler/checker_modules.pith`, `compiler/checker_interfaces.pith`, `compiler/checker_methods.pith`, `compiler/checker_type_intern.pith`, `compiler/checker_guards.pith`, `compiler/checker_equality.pith`, `compiler/checker_exhaustiveness.pith`, `compiler/checker_diagnostics.pith`, `compiler/scope.pith`, `compiler/types.pith`, `compiler/return_paths.pith`
 - **Concurrency & sharing safety**: `compiler/program_graph.pith` (shared call graph built once per check), `compiler/sharing_lint.pith` (orchestrator), `compiler/sharing_globals.pith`, `compiler/sharing_closures.pith`, `compiler/sharing_alias.pith`, `compiler/lock_order.pith`
-- **CLI & developer tools**: `compiler/pith_main.pith` (the command line), `compiler/build_cli.pith` (`build`, `run` and `test`), `compiler/linter.pith`, `compiler/formatter.pith`, `compiler/docgen.pith`, `compiler/doc_examples.pith`, package manager (`compiler/package_manifest.pith` shared with `driver.pith`, `package_manifest_edit.pith`, `package_semver.pith`, `package_fetch.pith`, `package_resolve.pith`, `package_cli.pith`), and `compiler/lsp_{server,state,features,navigation,tokens}.pith`
+- **CLI & developer tools**: `compiler/pith_main.pith` (the command line), `compiler/build_cli.pith` (`build`, `run`, `test`, `compile` and `build-ir`), `compiler/linter.pith`, `compiler/formatter.pith`, `compiler/docgen.pith`, `compiler/doc_examples.pith`, package manager (`compiler/package_manifest.pith` shared with `driver.pith`, `package_manifest_edit.pith`, `package_semver.pith`, `package_fetch.pith`, `package_resolve.pith`, `package_cli.pith`), and `compiler/lsp_{server,state,features,navigation,tokens}.pith`
+
+- **From a source to an executable**: `compiler/pipeline.pith` (runs the steps in order: `ir_driver`, the count checker, a backend, the linker), `compiler/toolchain.pith` (finds those programs and the runtime library, and tells which are out of date), `compiler/linking.pith` (the command for the system's C compiler), `compiler/workspace.pith` (the private directory of a build, which is removed when the build ends or a signal stops it)
 
 ### 2. Self-hosted IR emitter (`compiler/ir_*.pith`)
 
@@ -97,12 +99,12 @@ lower layer needs to invoke expression lowering:
 
 ### 3. Backends & CLI (`backend/shared/`, `backend/cranelift/`, `backend/llvm/`, `cli/`)
 
-- **Shared contract modules (`backend/shared/src/`)**: `ir.rs` (text IR parser & structural validator), `ir_symbols.rs` (all `__*` IR naming conventions), `options.rs` (centralized `PITH_*` env knobs), `linker.rs`, `runtime_table.rs` (generated from `runtime/abi/runtime_functions.txt`, with O(log N) binary lookup), `count_facts.rs` (`runtime_ownership.txt` as the count checker reads it), `loop_calls.rs` (what the runtime calls in a loop do to its handles)
+- **Shared contract modules (`backend/shared/src/`)**: `ir.rs` (text IR parser), `ir_symbols.rs` (all `__*` IR naming conventions), `options.rs` (centralized `PITH_*` env knobs), `runtime_table.rs` (generated from `runtime/abi/runtime_functions.txt`, with O(log N) binary lookup), `count_facts.rs` (`runtime_ownership.txt` as the count checker reads it), `loop_calls.rs` (what the runtime calls in a loop do to its handles)
 - **Cranelift lowering (`backend/cranelift/src/ir_consumer/`)**: `module.rs` (data/func declarations, startup prologue), `inliner.rs` (inlining & parallel Cranelift compilation), `symtab.rs`, `lower/{mod,calls,memory}.rs`, `arith.rs`, `ir_values.rs`, `fast_paths/{mod,bytes,cfg,closure,cstring,list,structs}.rs`, `passes/{mod,nonneg,scans}.rs`, `post_passes/{mod,counted_loop,float_regs,handle_checks,loop_bce,loop_hoist,loop_overflow,loop_poll,range_check,select_fold,stack_slot_elim}.rs`, `instrumentation.rs`
-- **LLVM lowering (`backend/llvm/`)**: `pith/`, which `backend/llvm/README.md` describes file by file. In `src/`, `handoff.rs` & `runtime_info.rs` write the runtime's layout and function table to files for it, `prelude.ll` holds the runtime fast paths as LLVM IR, and `tools.rs` finds LLVM
-- **IR package in Pith (`backend/ir/`)**: `ir.pith` (the `Instruction` enum, its reader, and which registers each instruction reads and writes), `functions.pith` (a program's text, cut into functions and declarations), and the passes that `ir_driver` runs last: `finish.pith` with `reach` (dead code removal), `closures`, `copies` and `flow` (the closure passes)
+- **LLVM lowering (`backend/llvm/`)**: `pith/`, which `backend/llvm/README.md` describes file by file. In `src/`, `handoff.rs` & `runtime_info.rs` write the runtime's layout and function table to files for it, and `prelude.ll` holds the runtime fast paths as LLVM IR
+- **IR package in Pith (`backend/ir/`)**: `ir.pith` (the `Instruction` enum, its reader, and which registers each instruction reads and writes), `functions.pith` (a program's text, cut into functions and declarations), `check.pith` (whether every line has the operands that its form needs), and the passes that `ir_driver` runs last: `finish.pith` with `reach` (dead code removal), `closures`, `copies` and `flow` (the closure passes)
 - **Static count checker (`backend/shared/pith/`)**: `count_checker.pith` (the program), `marked_ir.pith` & `facts.pith` (what it reads), `blocks.pith`, `balance.pith` with `function_check`, `domain`, `transfer`, `boundaries` & `join`, `borrows.pith` with `writes`, `untagged_stores.pith`, `report.pith`
-- **Native program (`cli/src/`)**: `main.rs` (`compile`, `build-ir`, and starting `pith_main` for everything else), `driver.rs` (`ir_driver` discovery, ABI staleness & bootstrap seed handling), `pith_program.rs` (finds and builds the command line, the LLVM backend and the count checker, which are Pith programs), `count_check.rs` (`PITH_CHECK_COUNTS`), `pipeline.rs` (object emission & linking), `toolchain.rs`, `temp_run.rs`
+- **Native program (`cli/src/`)**: `main.rs` (`object`, which is Cranelift, and `build-info` and `runtime-facts`, which tell the Pith programs about this build and the runtime), `frontend.rs` (finds `pith_main` and starts it for every other command), `bootstrap.rs` (builds `ir_driver` from its seed and `pith_main` with that)
 
 ### 4. Rust runtime & ABI (`runtime/`, `runtime/abi/`)
 
@@ -121,7 +123,9 @@ lower layer needs to invoke expression lowering:
 
 If a change requires repeated lex/parse/check setup, it belongs in
 `compiler/check_pipeline.pith` or `compiler/driver.pith`.
-If a change only affects object output or linking, it belongs in `backend/`.
+If a change only affects object output, it belongs in `backend/`. If it affects which
+programs a build runs, or linking, it belongs in `compiler/pipeline.pith` and the modules
+that it uses.
 
 ## Change map
 
@@ -158,7 +162,7 @@ If a change only affects object output or linking, it belongs in `backend/`.
 ### Change CLI or language server behavior
 
 - Commands and their options: `compiler/pith_main.pith`, and `compiler/build_cli.pith` for `build`, `run` and `test`
-- Compiling to an executable: `cli/src/`
+- Compiling to an executable: `compiler/{pipeline,toolchain,linking,workspace}.pith`
 - Language server: `compiler/lsp_{server,state,features,navigation,tokens}.pith` and `std/lsp/{transport,protocol}.pith`
 
 ## Mental model for new contributors
@@ -167,7 +171,8 @@ Start at the CLI entry point, then follow one command end to end:
 
 1. `compiler/pith_main.pith` → `check_pipeline.pith`
 2. `compiler/driver.pith` → `checker.pith` → `sharing_lint.pith`
-3. `compiler/build_cli.pith` → `cli/src/main.rs` → `pipeline.rs`
-4. `compiler/ir_driver.pith` → `ir_module_emit.pith` → `backend/cranelift/src/ir_consumer/module.rs`
+3. `compiler/build_cli.pith` → `pipeline.pith` → `linking.pith`
+4. `compiler/ir_driver.pith` → `ir_module_emit.pith` → `backend/ir/finish.pith`
+5. `cli/src/main.rs` → `backend/cranelift/src/ir_consumer/module.rs`
 
 That path shows the full compiler lifecycle across every layer with minimal noise.

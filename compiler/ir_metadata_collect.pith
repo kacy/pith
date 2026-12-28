@@ -10,12 +10,12 @@ from ir_ast_helpers import ir_binding_name, ir_is_binding_kind, ir_unwrap_pub_ch
 from ir_common import ir_base_decl_name, ir_cached_string_nodes, ir_collect_bind_parts, ir_global_storage_symbol, ir_import_impl_method_name, ir_import_target_name, ir_root_items
 from ir_metadata import ir_sentinel_result_builtin_names
 from ir_builder import ir_emit, ir_label, ir_reg, ir_str
-from ir_state import ir_all_module_paths, ir_all_module_roots, ir_assoc_bindings, ir_boxed_enums, ir_collecting_entry_impls, ir_count_marks, ir_current_global_symbol, ir_current_module_path, ir_entry_root, ir_enum_payload_kinds, ir_enum_variant_lists, ir_func_result_ok_kinds, ir_func_returns, ir_generic_decl_tparams, ir_global_map_value_types, ir_impl_method_owner, ir_impl_methods, ir_import_renames, ir_interface_decl_index, ir_layout_only_structs, ir_local_func_names, ir_local_struct_names, ir_local_sym, ir_module_aliases, ir_mutable_global_names, ir_next_tls_slot, ir_preloaded_import_paths, ir_preloaded_import_roots, ir_record_global_slot, ir_record_global_type, ir_reset_import_metadata, ir_reset_phase_one_metadata, ir_reset_phase_two_metadata, ir_result_reg_blocked, ir_result_reg_funcs, ir_struct_decl_nodes, ir_struct_drop_symbols, ir_struct_field_default_nodes, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_struct_names, ir_test_source_file, ir_threadlocal_kinds, ir_threadlocal_slots, ir_type_alias_nodes, ir_type_aliases, ir_type_assoc_names
-from ir_types import ir_alias_target_node, ir_checked_type, ir_impl_method_key, ir_impl_tid_key, ir_register_one_specialized_method_name, ir_resolve_assoc_type, ir_resolve_plain_type_node, ir_retkind
+from ir_state import ir_all_module_paths, ir_all_module_roots, ir_assoc_bindings, ir_boxed_enums, ir_collecting_entry_impls, ir_count_marks, ir_current_global_symbol, ir_current_module_path, ir_entry_root, ir_enum_payload_kinds, ir_enum_variant_lists, ir_func_result_ok_kinds, ir_func_returns, ir_generic_decl_tparams, ir_global_map_value_types, ir_impl_method_owner, ir_impl_methods, ir_import_renames, ir_interface_decl_index, ir_layout_only_structs, ir_local_func_names, ir_local_struct_names, ir_local_sym, ir_module_aliases, ir_mutable_global_names, ir_next_tls_slot, ir_preloaded_import_paths, ir_preloaded_import_roots, ir_record_global_slot, ir_record_global_type, ir_reset_import_metadata, ir_reset_phase_one_metadata, ir_reset_phase_two_metadata, ir_result_reg_blocked, ir_result_reg_funcs, ir_struct_decl_nodes, ir_struct_drop_symbols, ir_struct_field_default_nodes, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_struct_names, ir_test_source_file, ir_threadlocal_kinds, ir_threadlocal_slots, ir_type_assoc_names
+from ir_types import ir_checked_type, ir_impl_method_key, ir_impl_tid_key, ir_register_one_specialized_method_name, ir_resolve_assoc_type, ir_resolve_plain_type_node, ir_retkind
 from ir_symbols import ir_collect_from_import_renames, ir_collect_preloaded_root_metadata, ir_has_generic_params, ir_is_fn_decl_kind, ir_record_generic_function_decl, ir_record_generic_method_decl, ir_register_import_alias, ir_resolve_map_value_type_node, ir_resolve_type_node, ir_tid_symbol_spelling
 from ir_primitives import ir_emit_call0, ir_emit_call1, ir_emit_call2, ir_emit_label
 from ir_storage_emit import ir_emit_func_header, ir_emit_zero_ret_endfunc, ir_tls_key
-from ir_type_infer import ir_extract_return_type, ir_impl_defines_method, ir_impl_type_name, ir_impl_interface_base, ir_impl_target_type, ir_infer_type, ir_inherited_default_indices, ir_is_type_node_kind, ir_maybe_register_result_reg, ir_module_root_for_path, ir_owner_type_param_count, ir_result_reg_enabled, ir_struct_field_name, ir_top_level_decl_name, ir_type_node_text
+from ir_type_infer import ir_extract_return_type, ir_impl_defines_method, ir_impl_type_name, ir_impl_interface_base, ir_impl_target_type, ir_infer_type, ir_inherited_default_indices, ir_is_type_node_kind, ir_maybe_register_result_reg, ir_module_root_for_path, ir_owner_type_param_count, ir_result_reg_enabled, ir_struct_field_name, ir_top_level_decl_name
 from ir_analysis import ir_maybe_register_result_reg_method, ir_result_reg_method_ok_kind, ir_scan_new_nodes
 from ir_count_marks import ir_count_mark_kind
 from ir_dtors_tracers import ir_emit_startup_calls
@@ -238,92 +238,49 @@ fn ir_index_interfaces_in_root(root_idx: Int):
         actual := get_node(item_idx)
         ir_interface_decl_index.insert(actual.value, item_idx)
 
-fn ir_record_struct_field(struct_name: String, field_names: List[String], field_node: Node) -> List[String]:
-    field_name := ir_struct_field_name(field_node)
-    mut updated_fields := field_names
-    field_index := updated_fields.len()
-    updated_fields.push(field_name)
-    if field_node.children.len() > 0:
-        type_node := get_node(ir_alias_target_node(field_node.children[0]))
-        # a closure field (fn_type) must be recorded too, or the struct's
-        # destructor won't know to release it and the closure leaks. so must
-        # a tuple field: unrecorded, it was a plain word, and the struct's
-        # last release stranded the tuple and everything in it. a result
-        # field is the same, with its box and payload.
-        if type_node.kind == "type" or type_node.kind == "generic_type" or type_node.kind == "optional_type" or type_node.kind == "fn_type" or type_node.kind == "tuple_type" or type_node.kind == "result_type":
-            ir_struct_field_lookup.insert(struct_name + "." + field_name, ir_resolve_type_node(field_node.children[0]))
-        if field_node.children.len() > 1:
-            ir_struct_field_default_nodes.insert(struct_name + "." + field_name, field_node.children[1])
-    ir_struct_field_index_lookup.insert(struct_name + "." + field_name, field_index.to_string())
-    return updated_fields
-
 fn ir_apply_cached_struct_decl(node_idx: Int, cached: CachedStructDecl, emit_decl: Bool):
-    sname := cached.name
+    name := cached.name
     if cached.tparams.len() > 0:
-        ir_generic_decl_tparams.insert(sname, cached.tparams)
-    ir_struct_decl_nodes.insert(sname, node_idx)
-    n := cached.field_names.len()
-    mut i := 0
-    while i < n:
-        fname := cached.field_names[i]
-        ftype := cached.field_types[i]
-        fdef := cached.field_defaults[i]
-        if ftype.len() > 0:
-            ir_struct_field_lookup.insert(sname + "." + fname, ftype)
-        if fdef >= 0:
-            ir_struct_field_default_nodes.insert(sname + "." + fname, fdef)
-        ir_struct_field_index_lookup.insert(sname + "." + fname, i.to_string())
-        i += 1
-    ir_struct_names.insert(sname, n)
+        ir_generic_decl_tparams.insert(name, cached.tparams)
+    ir_struct_decl_nodes.insert(name, node_idx)
+    for fname, i in cached.field_names:
+        key := name + "." + fname
+        if cached.field_types[i].len() > 0:
+            ir_struct_field_lookup.insert(key, cached.field_types[i])
+        if cached.field_defaults[i] >= 0:
+            ir_struct_field_default_nodes.insert(key, cached.field_defaults[i])
+        ir_struct_field_index_lookup.insert(key, i.to_string())
+    ir_struct_names.insert(name, cached.field_names.len())
     if emit_decl:
-        if not ir_local_struct_names.contains(sname):
-            ir_local_struct_names.push(sname)
-        ir_emit("struct " + sname + " " + cached.field_names.join(" "))
+        if not ir_local_struct_names.contains(name):
+            ir_local_struct_names.push(name)
+        ir_emit("struct " + name + " " + cached.field_names.join(" "))
+
+# the type parameters of a declaration as ir_generic_decl_tparams keeps them.
+fn ir_tparams_text(node: Node) -> String:
+    names := collect_generic_parameter_names(node)
+    return if names.len() > 0: "," + names.join(",") + "," else: ""
 
 fn ir_collect_struct_decl(node_idx: Int, node: Node, emit_decl: Bool):
-    if ir_type_alias_nodes.len() == 0:
-        ir_ensure_meta_cache_valid()
-        if ir_struct_decl_cache.contains_key(node_idx):
-            ir_apply_cached_struct_decl(node_idx, ir_struct_decl_cache[node_idx], emit_decl)
-            return
-        tparams_list := collect_generic_parameter_names(node)
-        tp_text := if tparams_list.len() > 0: "," + tparams_list.join(",") + "," else: ""
-        mut fnames: List[String] := []
-        mut ftypes: List[String] := []
-        mut fdefs: List[Int] := []
-        for child in node.children:
-            field_node := ir_unwrap_pub_node(child)
-            if field_node.kind == "field":
-                fnames.push(ir_struct_field_name(field_node))
-                mut rtype := ""
-                mut fdef := -1
-                if field_node.children.len() > 0:
-                    type_node := get_node(ir_alias_target_node(field_node.children[0]))
-                    if type_node.kind == "type" or type_node.kind == "generic_type" or type_node.kind == "optional_type" or type_node.kind == "fn_type" or type_node.kind == "tuple_type" or type_node.kind == "result_type":
-                        rtype = ir_resolve_type_node(field_node.children[0])
-                    if field_node.children.len() > 1:
-                        fdef = field_node.children[1]
-                ftypes.push(rtype)
-                fdefs.push(fdef)
-        cached := CachedStructDecl(ir_base_decl_name(node.value), tp_text, fnames, ftypes, fdefs)
-        ir_struct_decl_cache.insert(node_idx, cached)
-        ir_apply_cached_struct_decl(node_idx, cached, emit_decl)
+    ir_ensure_meta_cache_valid()
+    if ir_struct_decl_cache.contains_key(node_idx):
+        ir_apply_cached_struct_decl(node_idx, ir_struct_decl_cache[node_idx], emit_decl)
         return
-    sname := ir_base_decl_name(node.value)
-    tparams := collect_generic_parameter_names(node)
-    if tparams.len() > 0:
-        ir_generic_decl_tparams.insert(sname, "," + tparams.join(",") + ",")
-    ir_struct_decl_nodes.insert(sname, node_idx)
-    mut field_names: List[String] := []
+    mut fnames: List[String] := []
+    mut ftypes: List[String] := []
+    mut fdefs: List[Int] := []
     for child in node.children:
         field_node := ir_unwrap_pub_node(child)
         if field_node.kind == "field":
-            field_names = ir_record_struct_field(sname, field_names, field_node)
-    ir_struct_names.insert(sname, field_names.len())
-    if emit_decl:
-        if not ir_local_struct_names.contains(sname):
-            ir_local_struct_names.push(sname)
-        ir_emit("struct " + sname + " " + field_names.join(" "))
+            fnames.push(ir_struct_field_name(field_node))
+            # every type counts, a closure, a tuple and a result too: one that is
+            # not recorded is a plain word, which the destructor doesn't release
+            is_typed := field_node.children.len() > 0 and ir_is_type_node_kind(get_node(field_node.children[0]).kind)
+            ftypes.push(if is_typed: ir_resolve_type_node(field_node.children[0]) else: "")
+            fdefs.push(if field_node.children.len() > 1: field_node.children[1] else: -1)
+    cached := CachedStructDecl(ir_base_decl_name(node.value), ir_tparams_text(node), fnames, ftypes, fdefs)
+    ir_struct_decl_cache.insert(node_idx, cached)
+    ir_apply_cached_struct_decl(node_idx, cached, emit_decl)
 
 fn ir_apply_cached_enum_decl(cached: CachedEnumDecl, emit_decl: Bool):
     name := cached.name
@@ -348,8 +305,6 @@ fn ir_collect_enum_decl(node_idx: Int, node: Node, emit_decl: Bool):
     if ir_enum_decl_cache.contains_key(node_idx):
         ir_apply_cached_enum_decl(ir_enum_decl_cache[node_idx], emit_decl)
         return
-    tparams_list := collect_generic_parameter_names(node)
-    tp_text := if tparams_list.len() > 0: "," + tparams_list.join(",") + "," else: ""
     mut vnames: List[String] := []
     mut vpayloads: List[String] := []
     mut is_boxed := false
@@ -368,7 +323,7 @@ fn ir_collect_enum_decl(node_idx: Int, node: Node, emit_decl: Bool):
                 is_boxed = true
             else:
                 vpayloads.push("")
-    cached := CachedEnumDecl(node.value, tp_text, vnames, vpayloads, is_boxed)
+    cached := CachedEnumDecl(node.value, ir_tparams_text(node), vnames, vpayloads, is_boxed)
     ir_enum_decl_cache.insert(node_idx, cached)
     ir_apply_cached_enum_decl(cached, emit_decl)
 
@@ -488,7 +443,7 @@ fn ir_build_cached_impl_sig(impl_node: Node, impl_type: String, is_iface: Bool, 
 
 fn ir_collect_impl_methods(root_idx: Int, module_path: String):
     ir_index_root_decls_once(root_idx)
-    if module_path.len() > 0 and not ir_collecting_entry_impls and ir_type_alias_nodes.len() == 0:
+    if module_path.len() > 0 and not ir_collecting_entry_impls:
         if ir_root_impl_sigs_cache.contains_key(root_idx):
             ir_apply_cached_impl_sigs(ir_root_impl_sigs_cache[root_idx], module_path)
             return
@@ -684,25 +639,6 @@ pub fn ir_emit_test_main(root_idx: Int):
     ir_emit_call1(ir_reg(), "exit", "unknown", summary_r)
     ir_emit_zero_ret_endfunc()
 
-# the module's type aliases. every target node is recorded first, so a
-# target that names another alias (`Map[Id,String]`) is written out in full
-# whichever order the two are declared in. an alias of a plain or generic
-# type also gets that text in ir_type_aliases, for the resolvers that only
-# have a name; an optional, tuple, function or result target has no such
-# spelling and is reached through ir_alias_target_node alone.
-fn ir_collect_type_aliases(root_idx: Int):
-    for item_idx in ir_root_items(root_idx):
-        node := get_node(item_idx)
-        if node.kind == "type_alias":
-            for tc in node.children:
-                if ir_is_type_node_kind(get_node(tc).kind):
-                    ir_type_alias_nodes.insert(node.value, tc)
-                    break
-    for name, val in ir_type_alias_nodes:
-        target := ir_type_node_text(val, 0)
-        if target.len() > 0:
-            ir_type_aliases.insert(name, target)
-
 fn ir_collect_import_item(node: Node, root_idx: Int):
     if node.kind == "import":
         ir_register_import_alias(node.value)
@@ -739,12 +675,10 @@ fn ir_register_alias_structs(root_idx: Int):
     for item_idx in ir_root_items(root_idx):
         cn := get_node(item_idx)
         if cn.kind == "type_alias":
-            aname := cn.value
-            if ir_type_aliases.contains_key(aname):
-                target := ir_type_aliases[aname]
-                if ir_struct_names.contains_key(target):
-                    ir_struct_names.insert(aname, ir_struct_names[target])
-                    ir_emit("struct_alias " + aname + " " + target)
+            target := get_node(cn.children[0]).value
+            if ir_struct_names.contains_key(target):
+                ir_struct_names.insert(cn.value, ir_struct_names[target])
+                ir_emit("struct_alias " + cn.value + " " + target)
 
 fn ir_record_function_return(node: Node):
     bare := ir_base_decl_name(node.value)
@@ -765,7 +699,7 @@ fn ir_record_function_return_as(name: String, node: Node, home_module: String):
 
 fn ir_record_returns_clause(name: String, returns_node: Node):
     for type_idx in returns_node.children:
-        type_node := get_node(ir_alias_target_node(type_idx))
+        type_node := get_node(type_idx)
         # a function that returns a function type is still a declared callable,
         # and recording it is what keeps it out of a lambda's capture set: the
         # capture blocker is built from this table's keys, so a name missing
@@ -790,7 +724,7 @@ fn ir_emit_global_binding(node: Node, is_threadlocal: Bool):
     mut global_type := ""
     mut global_map_value_type := ""
     for gc in node.children:
-        gcn := get_node(ir_alias_target_node(gc))
+        gcn := get_node(gc)
         if gcn.kind == "type" or gcn.kind == "generic_type" or gcn.kind == "optional_type" or gcn.kind == "result_type" or gcn.kind == "tuple_type" or gcn.kind == "fn_type":
             global_type = ir_resolve_type_node(gc)
             if global_map_value_type.len() == 0:
@@ -946,7 +880,7 @@ pub fn ir_collect_root_phase_one_metadata(root_idx: Int):
         if preload_i < ir_preloaded_import_paths.len():
             module_path = ir_preloaded_import_paths[preload_i]
         ir_index_root_decls_once(root)
-        if module_path.len() > 0 and ir_type_alias_nodes.len() == 0:
+        if module_path.len() > 0:
             if ir_root_fn_sigs_cache.contains_key(root):
                 ir_apply_cached_fn_sigs(ir_root_fn_sigs_cache[root])
             else:
@@ -966,7 +900,6 @@ pub fn ir_collect_root_phase_one_metadata(root_idx: Int):
                 ir_record_function_return_as(ir_import_target_name(module_path, node.value), node, module_path)
         ir_collect_generic_function_decls_from_root(root, module_path)
 
-    ir_collect_type_aliases(root_idx)
     for item_idx in ir_root_items(root_idx):
         node := get_node(item_idx)
         ir_collect_import_item(node, root_idx)

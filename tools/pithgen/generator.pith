@@ -1,0 +1,174 @@
+# generator.pith - the state of generating one program, and the helpers that write it
+#
+# whatever a program refers to comes from here, so it exists and has the right type.
+# each local of main has its value in `env`, so a print also gives the line that the
+# program has to write.
+
+from features import Features
+from kinds import Declared, Kind
+from program import Options
+from prints import Print
+from rng import Names, Rng
+from values import Env, Expression, Value
+
+pub struct Local:
+    pub name: String
+    pub kind: Kind
+
+## the locals that an expression can use, and the module it is in.
+pub struct Scope:
+    pub module: Int
+    pub locals: List[Local] = []
+
+## a function that expressions can call. a generic one has `Kind.Parameter` in it.
+pub struct Function:
+    pub name: String
+    pub module: Int
+    pub params: List[Local]
+    pub result: Kind
+    ## what it returns for some arguments
+    pub call: fn(List[Value]) -> Value
+
+## a function that sends values over a channel. a generic one has no payload type.
+pub struct Sender:
+    pub name: String
+    pub payload: Kind?
+
+## what the methods of the interface return for a struct.
+pub struct Implementation:
+    ## the place of the struct
+    pub place: Int
+    ## the associated type
+    pub item: Kind
+    pub first: fn(Value) -> Value
+    pub pick: fn(Value) -> Value
+
+## a generic function over the interface. it returns what `pick` or `first` does.
+pub struct BoundFunction:
+    pub name: String
+    pub picks: Bool
+
+pub struct Generator:
+    pub rng: Rng
+    pub names: Names
+    pub options: Options
+    pub features: Features
+    pub declared: Declared
+    pub functions: List[Function] = []
+    pub generic_functions: List[Function] = []
+    pub senders: List[Sender] = []
+    ## a function that calls the function it is given, and one that can fail
+    pub apply: String = ""
+    pub fallible: String = ""
+    ## the name of the interface, when there is one
+    pub interface_name: String = ""
+    pub implementations: List[Implementation] = []
+    pub bound_function: BoundFunction? = none
+    ## the lines that each module declares
+    pub modules: List[List[String]]
+    ## the locals of main and their values
+    pub scope: Scope = Scope(0)
+    pub env: Env = {}
+    ## the body of main
+    pub main: List[String] = []
+    pub expected: List[String?] = []
+
+impl Scope:
+    ## add a local.
+    pub fn add(name: String, kind: Kind):
+        self.locals.push(Local(name, kind))
+
+    ## the names of the locals that `wanted` picks by their type.
+    pub fn names_where(wanted: fn(Kind) -> Bool) -> List[String]:
+        return self.locals.filter(fn(local: Local) => wanted(local.kind)).map(fn(local: Local) => local.name)
+
+    ## the names of the locals of a type.
+    pub fn names_of(kind: Kind) -> List[String]:
+        return self.names_where(fn(known: Kind) => known == kind)
+
+## the lines of a block, one level deeper.
+pub fn indented(lines: List[String]) -> List[String]:
+    return lines.map(fn(line: String) => if line == "": line else: "    {line}")
+
+## how the module `viewer` spells the import of another.
+pub fn module_alias(module: Int, viewer: Int) -> String:
+    if viewer == 2:
+        return "mx"
+    return if module == 1: "ma" else: "mb"
+
+impl Generator:
+    ## a new name that starts with one of these words.
+    pub fn new_name(words: List[String]) -> String:
+        return self.names.numbered(self.rng.pick(words))
+
+    ## add lines to what a module declares.
+    pub fn declare(module: Int, lines: List[String]):
+        self.modules[module].extend(lines)
+
+    ## how code in the module `viewer` calls a function. types are imported by name,
+    ## and functions are reached through their module.
+    pub fn callee(function: Function, viewer: Int) -> String:
+        if function.module == viewer:
+            return function.name
+        return "{module_alias(function.module, viewer)}.{function.name}"
+
+    ## the line that makes a local. an optional says its type, because its value would
+    ## give the type inside, and so does an empty value.
+    pub fn binding(name: String, kind: Kind, code: String) -> String:
+        if kind.is_optional() or ["[]", "{{}}", "none"].contains(code):
+            return "{name}: {self.declared.name_of(kind)} := {code}"
+        return "{name} := {code}"
+
+    ## add lines to main.
+    pub fn write(lines: List[String]):
+        self.main.extend(lines)
+
+    ## add a line to the output that is expected.
+    pub fn expect(line: String):
+        self.expected.push(line)
+
+    ## let the expressions in main use a local that it has already.
+    pub fn know(name: String, kind: Kind, value: Value) -> Local:
+        self.scope.add(name, kind)
+        self.env[name] = value
+        return Local(name, kind)
+
+    ## make a local of main.
+    pub fn bind(stem: String, kind: Kind, code: String, value: Value) -> Local:
+        name := self.names.numbered(stem)
+        self.write([self.binding(name, kind, code)])
+        return self.know(name, kind, value)
+
+    ## make a local of main from an expression.
+    pub fn bind_expression(stem: String, kind: Kind, expression: Expression) -> Local:
+        return self.bind(stem, kind, expression.code, expression.value(self.env))
+
+    ## a `print` of a value with a label of its own.
+    pub fn numbered_print(name: String, kind: Kind) -> Print:
+        label := self.names.numbered("p")
+        return self.declared.print_of("{label}: ", name, kind, "{label} ok")
+
+    ## write a `print` of a local of main.
+    pub fn show_as(print: Print, local: Local):
+        self.write([print.code])
+        self.expect(print.line(self.env[local.name]))
+
+    ## print a local of main.
+    pub fn show(local: Local):
+        self.show_as(self.numbered_print(local.name, local.kind), local)
+
+    ## print a local of main. an enum gets a `match`, and an optional enum an `if let`
+    ## with one inside.
+    pub fn inspect(local: Local):
+        value := self.env[local.name]
+        match local.kind:
+            Kind.Enum(place) =>
+                self.write(self.declared.match_on(local.name, place))
+                self.expect(self.declared.match_line(place, value))
+            Kind.Optional(Kind.Enum(place)) =>
+                inside := self.names.numbered("got")
+                self.write(["if let {inside} = {local.name}:"])
+                self.write(indented(self.declared.match_on(inside, place)))
+                if not value.is_absent():
+                    self.expect(self.declared.match_line(place, value))
+            _ => self.show(local)

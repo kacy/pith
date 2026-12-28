@@ -1,0 +1,148 @@
+# declarations.pith - the structs, enums and the interface of a generated program
+
+import expressions
+from generator import Generator, Implementation, Scope
+from kinds import EnumDef, Field, Kind, StructDef, VariantDef, first_field
+from values import Env, Value
+
+STRUCT_NAMES := ["Pack", "Crate", "Badge", "Relay", "Prism", "Vault", "Ledger", "Spool"]
+ENUM_NAMES := ["Phase", "Route", "Verdict", "Pulse", "Grade", "Stage"]
+INTERFACE_NAMES := ["Source", "Gauge", "Sink"]
+FIELD_NAMES := ["label", "weight", "count", "tag", "note", "rank", "extra", "inner"]
+VARIANT_NAMES := ["Alpha", "Beta", "Gamma", "Delta", "Omega", "Zed"]
+
+## what a helper module puts before each declaration.
+pub fn visibility(module: Int) -> String:
+    return if module == 0: "" else: "pub "
+
+impl Generator:
+    ## a struct whose first field can be printed.
+    pub fn declare_struct(module: Int):
+        name := self.new_name(STRUCT_NAMES)
+        first := if self.rng.chance(55): Kind.Int else: Kind.Text
+        mut fields := [Field(self.new_name(FIELD_NAMES), first)]
+        for _ in 0..self.rng.range(1, 2):
+            kind := self.any_kind(module, 1)
+            fields.push(Field(self.new_name(FIELD_NAMES), kind))
+        if self.features.weak_references and module == 0 and self.rng.chance(40):
+            earlier := self.declared.structs_in(module)
+            if not earlier.is_empty():
+                target := Kind.Optional(Kind.Struct(self.rng.pick(earlier), []))
+                fields.push(Field(self.new_name(FIELD_NAMES), target, true))
+        self.add_struct(StructDef(name, module, fields))
+
+    ## the struct with a type parameter. main has one at most.
+    pub fn declare_generic_struct():
+        name := self.new_name(STRUCT_NAMES)
+        tag := if self.rng.chance(50): Kind.Text else: Kind.Int
+        mut fields := [Field("inner", Kind.Parameter), Field("tag", tag)]
+        if self.features.optional_parameter:
+            fields.push(Field("peer", Kind.Optional(Kind.Parameter)))
+        if self.features.self_reference:
+            own := Kind.Struct(self.declared.structs.len(), [Kind.Parameter])
+            fields.push(Field("next", Kind.Optional(own)))
+        self.add_struct(StructDef(name, 0, fields, true))
+
+    fn add_struct(definition: StructDef):
+        # it can name itself, so it has to be known before its fields are written
+        self.declared.structs.push(definition)
+        public := visibility(definition.module)
+        parameter := if definition.is_generic: "[T]" else: ""
+        mut lines := ["{public}struct {definition.name}{parameter}:"]
+        for field in definition.fields:
+            strength := if field.is_weak: "weak " else: ""
+            lines.push("    {public}{strength}{field.name}: {self.declared.name_of(field.kind)}")
+        lines.push("")
+        self.declare(definition.module, lines)
+
+    ## an enum with at least one variant that has no payload.
+    pub fn declare_enum(module: Int):
+        name := self.new_name(ENUM_NAMES)
+        count := self.rng.range(2, 3)
+        # start at any of the names, so that enums differ
+        start := self.rng.below(VARIANT_NAMES.len())
+        mut variants: List[VariantDef] := []
+        mut has_bare := false
+        for i in 0..count:
+            is_bare := self.rng.chance(45) or i == count - 1 and not has_bare
+            has_bare = has_bare or is_bare
+            payload := if is_bare: [] else: self.payload_kinds(module)
+            variants.push(VariantDef(VARIANT_NAMES[(start + i) % VARIANT_NAMES.len()], payload))
+        public := visibility(module)
+        mut lines := ["{public}enum {name}:"]
+        for variant in variants:
+            payload := if variant.payload.is_empty(): "" else: "({self.declared.names_of(variant.payload)})"
+            lines.push("    {variant.name}{payload}")
+        lines.push("")
+        self.declare(module, lines)
+        self.declared.enums.push(EnumDef(name, module, variants))
+
+    fn payload_kinds(module: Int) -> List[Kind]:
+        mut kinds: List[Kind] := []
+        for _ in 0..self.rng.range(1, 2):
+            kind := match self.rng.weighted([35, 30, 15, 10, 10]):
+                0 => Kind.Int
+                1 => Kind.Text
+                2 => Kind.List(Kind.Int)
+                3 => Kind.Struct(self.rng.pick(self.declared.structs_seen_by(module)), [])
+                _ => Kind.Optional(Kind.Int)
+            kinds.push(kind)
+        return kinds
+
+    ## the interface, and one or two structs of main with it.
+    pub fn declare_interface():
+        name := self.new_name(INTERFACE_NAMES)
+        mut lines := ["interface {name}:", "    type Item", "    fn first() -> Item"]
+        if self.features.optional_item:
+            lines.push("    fn pick() -> Item?")
+        lines.push("")
+        self.declare(0, lines)
+        self.interface_name = name
+        # `pick` looks at a number of the struct's
+        places := self.declared.structs_in(0).filter(fn(place: Int) => first_field(self.declared.structs[place].fields, Kind.Int) != none)
+        if places.is_empty():
+            return
+        for i in 0..self.rng.range(1, min(places.len(), 2)):
+            self.implement(places[i], i == 0 and self.features.enum_item)
+
+    fn implement(place: Int, has_enum_item: Bool):
+        item := self.item_kind(has_enum_item)
+        definition := self.declared.structs[place]
+        scope := Scope(0)
+        for field in definition.fields:
+            if not field.is_weak:
+                scope.add("self.{field.name}", field.kind)
+        first := self.expression(item, 1, scope)
+        mut lines := [
+            "impl {self.interface_name} for {definition.name}:",
+            "    type Item = {self.declared.name_of(item)}",
+            "    fn first() -> Item:",
+            "        return {first.code}"
+        ]
+        mut pick := fn(receiver: Value) => Value.Absent
+        if self.features.optional_item:
+            picked := self.expression(item, 1, scope)
+            limit := self.rng.range(0, 5)
+            guard := first_field(definition.fields, Kind.Int).value()
+            lines.extend([
+                "    fn pick() -> Item?:",
+                "        if self.{definition.fields[guard].name} > {limit}:",
+                "            return {picked.code}",
+                "        return none"
+            ])
+            pick = fn(receiver: Value) => if receiver.parts()[guard].number() > limit: picked.value(fields_env(definition, receiver)) else: Value.Absent
+        lines.push("")
+        self.declare(0, lines)
+        self.implementations.push(Implementation(place, item, fn(receiver: Value) => first.value(fields_env(definition, receiver)), pick))
+
+    fn item_kind(is_enum: Bool) -> Kind:
+        if is_enum:
+            return Kind.Enum(self.rng.pick(self.declared.enums_seen_by(0)))
+        return if self.rng.chance(50): Kind.Int else: Kind.Text
+
+## the fields of a struct, as its own methods see them.
+fn fields_env(definition: StructDef, receiver: Value) -> Env:
+    mut env: Env := {}
+    for field, i in definition.fields:
+        env["self.{field.name}"] = receiver.parts()[i]
+    return env

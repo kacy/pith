@@ -1,0 +1,94 @@
+# std.c - help for programs that call C libraries
+#
+# an `extern` block declares C functions, and the calls are unsafe. this module has
+# what most of them need: memory for C to write into, copies of what C returns, and
+# the error that a call left behind.
+
+import std.bytes as bytes
+
+extern "c":
+    fn calloc(count: Int, size: Int) -> Pointer
+    fn free(memory: Pointer)
+    fn strerror(code: Int32) -> Pointer
+    fn strlen(text: Pointer) -> Int
+    fn strnlen(text: Pointer, limit: Int) -> Int
+
+## the error code of the last C call that failed on this thread. read it right
+## after the call, before anything else can run.
+pub fn errno() -> Int:
+    return os_errno()
+
+## what an error code means, such as "No such file or directory".
+pub fn error_text(code: Int) -> String:
+    return unsafe text(strerror(Int32(code))) catch "error {code}"
+
+## a copy of `count` bytes at an address, which must be readable.
+pub unsafe fn copy_bytes(start: Pointer, count: Int) -> Bytes:
+    copy := bytes.buffer_with_capacity(max(count, 0))
+    mut at := 0
+    while at + 8 <= count:
+        copy.write_word(start.load[Int](at), 8)
+        at += 8
+    while at < count:
+        copy.write_word(start.load[UInt8](at).to_int(), 1)
+        at += 1
+    return copy.take_bytes()
+
+## a copy of the text at an address, up to its NUL byte. fails when the address is
+## null or the text isn't UTF-8.
+pub unsafe fn text(start: Pointer) -> String!:
+    if start.is_null():
+        fail "null has no text"
+    return bytes.to_string_utf8(copy_bytes(start, strlen(start)))!
+
+## memory for C to read and write, which is freed with the last use of the value.
+pub struct Buffer:
+    memory: Pointer
+    pub size: Int
+
+## a buffer of `size` zero bytes.
+pub fn buffer(size: Int) -> Buffer!:
+    if size < 0:
+        fail "a buffer can't have {size} bytes"
+    memory := unsafe calloc(max(size, 1), 1)
+    if memory.is_null():
+        fail "no memory for a buffer of {size} bytes"
+    return Buffer(memory, size)
+
+impl Buffer:
+    ## where the memory starts. it is valid while the buffer is.
+    pub fn pointer() -> Pointer:
+        return self.memory
+
+    ## a copy of the first `count` bytes, or of all of them if there are fewer.
+    pub fn bytes(count: Int) -> Bytes:
+        return unsafe copy_bytes(self.memory, clamp(count, 0, self.size))
+
+    ## a copy of the text at the start, up to its NUL byte or the end. fails when it
+    ## isn't UTF-8.
+    pub fn text() -> String!:
+        return bytes.to_string_utf8(self.bytes(unsafe strnlen(self.memory, self.size)))!
+
+impl Drop for Buffer:
+    fn drop():
+        unsafe free(self.memory)
+
+test "a buffer holds what C writes":
+    room := buffer(20)!
+    assert_eq(room.bytes(99).len(), 20)
+    unsafe:
+        room.pointer().store[UInt8](104)
+        room.pointer().store[UInt8](105, 1)
+        room.pointer().store[Int](7, 8)
+    assert_eq(room.text()!, "hi")
+    assert_eq(room.bytes(9)[8], 7)
+    assert(buffer(-1).is_err)
+
+test "text is copied up to its end":
+    word := "seventeen letters"
+    assert_eq((unsafe text(word.pointer()))!, word)
+    assert_eq((unsafe text(word.pointer().offset(10)))!, "letters")
+    assert((unsafe text(Pointer(0))).is_err)
+
+test "an error code has a meaning":
+    assert_eq(error_text(2), "No such file or directory")

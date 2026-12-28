@@ -12,7 +12,8 @@
 from check_pipeline import run_check_pipeline, run_parse_only, last_timing_line, last_module_timing_lines, last_parse_only_ms, last_closure_files
 from driver import file_for_node, node_range_for_file, dr_read_source
 from checker import c_get_expr_type, get_definition_of
-from types import type_text, TID_ERR
+from types import shown_type, TID_ERR
+from type_names import written_name
 from ast import get_node, node_count, unwrap_pub, strip_generic_params, binding_name
 from errors import Diagnostic
 from lexer import lex_all
@@ -488,7 +489,7 @@ pub fn hover_result(uri: String, line0: Int, character: Int) -> Int:
     mut name := ""
     mut decl_idx := -1
     if best_idx >= 0:
-        name = type_text(c_get_expr_type(best_idx))
+        name = shown_type(c_get_expr_type(best_idx))
         defs := get_definition_of()
         if defs.contains_key(best_idx):
             decl_idx = defs[best_idx]
@@ -502,7 +503,7 @@ pub fn hover_result(uri: String, line0: Int, character: Int) -> Int:
                     use_node := get_node(use_idx)
                     if use_node.line == pos.line and file_for_node(use_idx) == path:
                         candidate := val
-                        if get_node(candidate).value == word:
+                        if bare_symbol_name(get_node(candidate).value) == word:
                             decl_idx = candidate
     # the expression walk misses the commonest hover there is — a name
     # on its declaration line, whose binding node sits at the line's
@@ -515,7 +516,7 @@ pub fn hover_result(uri: String, line0: Int, character: Int) -> Int:
             fallback = binding_by_name(word)
         if fallback.0 < 0:
             return -1
-        name = type_text(fallback.0)
+        name = shown_type(fallback.0)
         if name == "" or name == "<error>":
             return -1
         decl_idx = fallback.1
@@ -547,7 +548,7 @@ fn symbol_kind_number(node_kind: String) -> Int:
 
 ## a declaration name without any generic parameter brackets.
 pub fn bare_symbol_name(value: String) -> String:
-    return strip_generic_params(value)
+    return written_name(strip_generic_params(value))
 
 fn decl_keyword(node_kind: String) -> String:
     if node_kind == "fn_decl":
@@ -682,7 +683,7 @@ pub fn document_symbols(uri: String) -> Int:
         kind_num := symbol_kind_number(child.kind)
         if kind_num == 0:
             continue
-        name := strip_generic_params(child.value)
+        name := bare_symbol_name(child.value)
         entry := symbol_information_json(uri, text, child.kind, kind_num, name, PithPos(child.name_line, child.name_col), PithPos(child.line, child.col), mode)
         json.array_push(arr, entry)
     return arr
@@ -712,7 +713,7 @@ pub fn workspace_symbols(query: String) -> Int:
             kind_num := symbol_kind_number(child.kind)
             if kind_num == 0:
                 continue
-            name := strip_generic_params(child.value)
+            name := bare_symbol_name(child.value)
             if needle != "" and not name.to_lower().contains(needle):
                 continue
             path := file_for_node(decl_idx)

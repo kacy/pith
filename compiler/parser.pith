@@ -1652,8 +1652,6 @@ fn parse_pattern_nested() -> Int:
                 hi_node := parse_range_bound()
                 mut range_children: List[Int] := [lo_node, hi_node]
                 return add_node_from_mark("pat_range", range_kind, range_children, mark)
-            # a pattern names its enum bare, so an enum imported under
-            # another name is matched under its own
             mut enum_name := type_tok.value
             if check("dot"):
                 # the first name was a module alias: keep it on the enum, so
@@ -1662,7 +1660,7 @@ fn parse_pattern_nested() -> Int:
                 enum_name = type_tok.value + "." + variant_tok.value
                 variant_tok = expect("identifier")
             elif from_import_renames.contains_key(enum_name):
-                enum_name = from_import_renames[enum_name]
+                enum_name = from_import_alias_receiver(enum_name) + "." + from_import_renames[enum_name]
 
             if check("lparen"):
                 advance_token()

@@ -50,7 +50,8 @@ pub struct Group:
     token: CancelToken
     tasks: List[Task[Int!]]
     slots: Semaphore
-    watch_stop: AtomicInt
+    # closed when the group no longer needs to know that its parent ended
+    watch_stop: Channel[Bool]
     failure: GroupFailure
 
 # the first failure in a group, shared by its tasks. it is recorded when a unit
@@ -79,7 +80,15 @@ fn context_wait_error(ctx: Context) -> WaitError:
     # raw would report a deadline expiry as a plain cancellation.
     return error_code_to_wait(ctx.error_code())
 
-fn make_child_context(parent: Context, deadline_ms: Int) -> (Context, CancelToken):
+# the timeout of a context without a deadline, longer than any program runs
+NO_DEADLINE_MS := 9223372036854775807
+
+# how long a waiting send_ctx takes to notice that the channel was closed
+CLOSE_CHECK_MS := 10
+
+# a context that ends with `parent` or at its deadline. a close of `stop` ends the
+# watch, and none means to watch until the context has ended.
+fn make_child_context(parent: Context, deadline_ms: Int, stop: Channel[Bool]? = none) -> (Context, CancelToken):
     err := AtomicInt(0)
     done_ch := Channel[Bool]()
     ctx := Context(done_ch, err, deadline_ms)
@@ -88,8 +97,15 @@ fn make_child_context(parent: Context, deadline_ms: Int) -> (Context, CancelToke
     if pcode != 0:
         mark_context(done_ch, err, pcode)
         return (ctx, token)
-    spawn watch_parent(parent, done_ch, err)
+    spawn watch_context(parent, ctx, stop.unwrap_or(done_ch))
     return (ctx, token)
+
+fn watch_context(parent: Context, ctx: Context, stop: Channel[Bool]):
+    while not ctx.is_cancelled():
+        select:
+            _ := stop.recv() => return
+            _ := parent.done().recv() => mark_context(ctx.done_ch, ctx.err, max(parent.error_code(), 1))
+            timeout ctx.wait_ms() => ()
 
 # claim the error cell for one reason and, if we won the claim, signal
 # cancellation by closing the done channel. compare_set makes the claim
@@ -97,47 +113,6 @@ fn make_child_context(parent: Context, deadline_ms: Int) -> (Context, CancelToke
 fn mark_context(done_ch: Channel[Bool], err: AtomicInt, code: Int):
     if err.compare_set(0, code):
         done_ch.close()
-
-fn make_group_context(parent: Context, stop: AtomicInt) -> (Context, CancelToken):
-    err := AtomicInt(0)
-    done_ch := Channel[Bool]()
-    ctx := Context(done_ch, err, -1)
-    token := CancelToken(done_ch, err)
-    pcode := parent.error_code()
-    if pcode != 0:
-        mark_context(done_ch, err, pcode)
-        return (ctx, token)
-    spawn watch_parent_stoppable(parent, done_ch, err, stop)
-    return (ctx, token)
-
-fn watch_parent_stoppable(parent: Context, done_ch: Channel[Bool], err: AtomicInt, stop: AtomicInt):
-    while err.load() == 0 and stop.load() == 0:
-        code := parent.error_code()
-        if code != 0:
-            mark_context(done_ch, err, code)
-            return
-        if parent.done().is_closed():
-            mark_context(done_ch, err, 1)
-            return
-        time.delay(1)
-
-fn watch_parent(parent: Context, done_ch: Channel[Bool], err: AtomicInt):
-    while err.load() == 0:
-        code := parent.error_code()
-        if code != 0:
-            mark_context(done_ch, err, code)
-            return
-        if parent.done().is_closed():
-            mark_context(done_ch, err, 1)
-            return
-        time.delay(1)
-
-fn watch_deadline(done_ch: Channel[Bool], err: AtomicInt, at_ms: Int):
-    while err.load() == 0:
-        if time.now() >= at_ms:
-            mark_context(done_ch, err, 2)
-            return
-        time.delay(1)
 
 # one unit of group work. the permit is taken here rather than in go() so that
 # submitting to a full group does not block the submitting task — a group holds
@@ -164,11 +139,10 @@ fn after_worker(ch: Channel[Int], ms: Int):
     ch.close()
 
 fn ticker_worker(ch: Channel[Int], stop_ch: Channel[Bool], ms: Int):
-    while stop_ch.len() == 0:
-        time.delay(ms)
-        if stop_ch.len() > 0:
-            return
-        ch.try_send(time.now())
+    while true:
+        select:
+            _ := stop_ch.recv() => return
+            timeout ms => ch.try_send(time.now())
 
 ## return a root context that is never cancelled on its own.
 pub fn background() -> Context:
@@ -180,10 +154,7 @@ pub fn with_cancel(parent: Context) -> (Context, CancelToken):
 
 # derive a child context that cancels at a deadline.
 pub fn with_deadline(parent: Context, at_ms: Int) -> (Context, CancelToken):
-    pair := make_child_context(parent, at_ms)
-    ctx := pair.0
-    spawn watch_deadline(ctx.done_ch, ctx.err, at_ms)
-    return (ctx, pair.1)
+    return make_child_context(parent, at_ms)
 
 # derive a child context that cancels after a timeout.
 pub fn with_timeout(parent: Context, ms: Int) -> (Context, CancelToken):
@@ -215,8 +186,8 @@ pub fn group(parent: Context) -> Group:
 ## rooms sharing ten connections. submitting never blocks; work waits for a
 ## permit inside its own task.
 pub fn group_limited(parent: Context, limit: Int) -> Group:
-    stop := AtomicInt(0)
-    pair := make_group_context(parent, stop)
+    stop := Channel[Bool]()
+    pair := make_child_context(parent, -1, stop)
     pending: List[Task[Int!]] := []
     mut permits := limit
     if permits < 1:
@@ -240,20 +211,29 @@ pub fn send_ctx[T](ch: Channel[T], ctx: Context, value: T) -> Bool!WaitError:
             return false
         if ctx.is_cancelled():
             fail context_wait_error(ctx)
-        time.delay(1)
+        select:
+            ch.send(value) => return true
+            _ := ctx.done().recv() => ()
+            timeout min(ctx.wait_ms(), CLOSE_CHECK_MS) => ()
 
 # receive with cancellation support.
 pub fn recv_ctx[T](ch: Channel[T], ctx: Context) -> RecvResult[T]!WaitError:
     while true:
-        picked := select:
-            value := ch.recv() => (1, value)
-            timeout 1 => (0, none)
-        if picked.0 == 1:
-            if let v = picked.1:
-                return RecvResult.Value(v)
-            return RecvResult.Closed
+        # what the channel has goes before a context that has ended
+        select:
+            value := ch.recv() => return received(value)
+            default => ()
         if ctx.is_cancelled():
             fail context_wait_error(ctx)
+        select:
+            value := ch.recv() => return received(value)
+            _ := ctx.done().recv() => ()
+            timeout ctx.wait_ms() => ()
+
+fn received[T](value: T?) -> RecvResult[T]:
+    if let v = value:
+        return RecvResult.Value(v)
+    return RecvResult.Closed
 
 ## ask the experimental cycle collector for a collection right now and wait
 ## for the attempt to finish. returns true when a collection ran, false when
@@ -302,14 +282,11 @@ impl Context:
             return code
         # a deadline is data, not an event: it is set once when the context
         # is built and never changes, so whether it has passed is a question
-        # the clock can answer on its own. leaving that answer to
-        # watch_deadline made it wait on a task being scheduled, and under
-        # load a caller could see a live context well after its deadline had
-        # gone by. claiming the cell here does exactly what the watcher would
-        # have done, and compare_set inside mark_context keeps the two from
-        # both winning — so this is the same answer, not a new one, just no
-        # longer delayed until a task gets a turn. the watcher stays for the
-        # context nobody asks about, whose done channel still has to close.
+        # the clock can answer. to leave the answer to watch_context would
+        # make it wait for that task to get a turn, and under load a caller
+        # could see a live context well after its deadline. the watcher is
+        # there for a context that nobody asks about, whose done channel
+        # still has to close.
         if self.deadline_ms < 0 or time.now() < self.deadline_ms:
             return 0
         mark_context(self.done_ch, self.err, 2)
@@ -321,6 +298,10 @@ impl Context:
         if self.deadline_ms < 0:
             return none
         return self.deadline_ms
+
+    # how long a wait can take before the deadline has to be looked at again
+    fn wait_ms() -> Int:
+        return if self.deadline_ms < 0: NO_DEADLINE_MS else: max(self.deadline_ms - time.now(), 0)
 
 impl GroupFailure:
     # keep `message` if nothing has failed yet.
@@ -365,7 +346,7 @@ impl Group:
             await task
         # stop the parent-context watcher now that every task in the group has
         # finished, without cancelling self.ctx when all tasks succeeded.
-        self.watch_stop.store(1)
+        self.watch_stop.close()
         if let message = self.failure.first():
             fail message
         return 0
@@ -377,7 +358,7 @@ impl Group:
 
 impl Drop for Group:
     fn drop():
-        self.watch_stop.store(1)
+        self.watch_stop.close()
 
 impl CancelToken:
     fn cancel():
@@ -597,7 +578,7 @@ test "child context derived from cancelled parent cancels immediately and child 
     assert_eq(child.0.error_code(), 1)
 
     # Cancelling a child whose parent stays live closes the child's done_ch
-    # and lets watch_parent exit cleanly instead of parking forever.
+    # and lets watch_context exit cleanly instead of parking forever.
     c2 := with_cancel(background())
     c2.1.cancel()
     assert(c2.0.is_cancelled())
@@ -606,5 +587,39 @@ test "child context derived from cancelled parent cancels immediately and child 
 test "group wait stops its parent watcher without cancelling a successful group context":
     g := group(background())
     g.wait()!
-    assert_eq(g.watch_stop.load(), 1)
+    assert(g.watch_stop.is_closed())
     assert(not g.ctx.is_cancelled())
+
+fn close_soon(ch: Channel[Int]):
+    time.delay(5)
+    ch.close()
+
+fn cancel_soon(token: CancelToken):
+    time.delay(5)
+    token.cancel()
+
+test "a wait with a context ends with the channel, the context or its parent":
+    parent := with_cancel(background())
+    ctx := with_timeout(parent.0, 60000).0
+    closing := Channel[Int]()
+    spawn close_soon(closing)
+    assert(not (send_ctx(closing, ctx, 1)!))
+    assert(match recv_ctx(closing, ctx)!:
+        RecvResult.Value(_) => false
+        RecvResult.Closed => true
+    )
+
+    quiet := Channel[Int]()
+    late := send_ctx(quiet, with_timeout(parent.0, 5).0, 1)
+    assert(late.is_err and late.err == WaitError.DeadlineExceeded)
+    spawn cancel_soon(parent.1)
+    ended := recv_ctx(quiet, ctx)
+    assert(ended.is_err and ended.err == WaitError.Cancelled)
+
+    # a value that is there goes before the end of the context
+    ready := Channel[Int](1)
+    ready.send(7)
+    assert(match recv_ctx(ready, ctx)!:
+        RecvResult.Value(v) => v == 7
+        RecvResult.Closed => false
+    )

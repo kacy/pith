@@ -136,6 +136,7 @@ worked out once, before the wait starts.
 
 A closed channel is always ready to receive. Its arm gets the values sent before the
 close, and `none` after that. This is how a `select` notices `ctx.done()`.
+An arm that sends to a closed channel never runs.
 
 ## Cancel work, or give it a deadline
 

@@ -40,6 +40,20 @@ fn ir_emit_weak_payload(val_idx: Int) -> Int:
 fn ir_emit_call_arg(expr_idx: Int) -> Int:
     return ir_emit_call_arg_with(expr_idx, ir_lower_hooks())
 
+# emit an expression without a value where one is stored or returned, and give a
+# zero for it. it is lowered as a statement, so that
+# `lists.get_or_insert(k, []).push(x)` gives back the count on the list that `push`
+# hands on.
+fn ir_emit_void_value(expr_idx: Int) -> Int:
+    ir_stmt(expr_idx)
+    return ir_zero_reg()
+
+# emit the value of a branch that lands as is
+fn ir_emit_branch_value(expr_idx: Int) -> Int:
+    if c_get_expr_type(expr_idx) == TID_VOID:
+        return ir_emit_void_value(expr_idx)
+    return ir_emit_call_arg(expr_idx)
+
 fn ir_emit_owned_branch_value(expr_idx: Int) -> Int:
     return ir_emit_owned_branch_value_with(expr_idx, ir_lower_hooks())
 
@@ -1690,7 +1704,7 @@ fn ir_expr_complex(idx: Int, node: Node) -> Int:
             mr := ir_emit_match_expr(node, owned_hooks, subj_owned, false, alias_release, ir_match_alias_track, ir_release_inflight_kind)
             ir_opt_pair_consumed_idx = saved_opt
             return mr
-        plain_hooks := IrEmitHooks(ir_emit_call_arg, ir_emit_call_arg, ir_block, ir_emit_return_value)
+        plain_hooks := IrEmitHooks(ir_emit_call_arg, ir_emit_branch_value, ir_block, ir_emit_return_value)
         may_view := ir_match_value_may_view(idx)
         if may_view:
             # the value may read the subject, so the subject can't go at the
@@ -1702,7 +1716,7 @@ fn ir_expr_complex(idx: Int, node: Node) -> Int:
     if kind == "if_expr" or kind == "if_let_expr":
         if ir_branches_take_counts(idx):
             return ir_emit_if_or_let_expr(idx, node, ir_emit_owned_branch_value, true)
-        return ir_emit_if_or_let_expr(idx, node, ir_emit_call_arg, false)
+        return ir_emit_if_or_let_expr(idx, node, ir_emit_branch_value, false)
     if kind == "method_call":
         upsert_r := ir_try_emit_map_upsert_method(idx)
         if upsert_r >= 0:
@@ -1854,6 +1868,11 @@ fn ir_emit_return_value(expr_child: Int):
     if node_kind(expr_child) == "none_lit":
         ir_return_move_candidates = {}
         r = ir_zero_reg()
+    elif expr_tid == TID_VOID:
+        # the last arm of a function without a return type can be a call without a
+        # value, such as `map.remove(key)`
+        ir_return_move_candidates = {}
+        r = ir_emit_void_value(expr_child)
     elif ir_current_func_return_kind == "result_reg" and not wraps_nested_result:
         # forwarding handshake: a direct pair-returning call (an rcall or
         # a legacy-builtin wrap) hands its (flag, payload) registers
@@ -1882,10 +1901,6 @@ fn ir_emit_return_value(expr_child: Int):
     mut exclude := ""
     expr_node := get_node(expr_child)
     result_kind := ir_expr_result_kind(expr_child)
-    # the last arm of a function without a return type can be a call without a value,
-    # such as `map.remove(key)`. its register is the receiver's
-    if expr_tid == TID_VOID:
-        r = ir_zero_reg()
     # a plain value widening into a `T?!` payload (check_return_statement)
     widened_payload := ir_current_func_optional_inner_kind.len() == 0 and c_argument_widens_to_optional(expr_child)
     # a whole result returned under the register abi leaves as its payload,

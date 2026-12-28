@@ -1,0 +1,71 @@
+# a builtin without a value hands its receiver back. as the whole of a match arm, of a
+# branch or of a lambda's body, such a call left a fresh receiver behind.
+import leakprobe as probe
+
+struct Holder:
+    items: List[Int]
+
+fn mk(i: Int) -> List[Int]:
+    return [i, i + 1]
+
+fn may_fail(i: Int) -> Int!:
+    if i % 2 == 0:
+        fail "even {i}"
+    return i
+
+fn arm(lists: Map[String, List[Int]], i: Int):
+    match i % 3:
+        0 => lists.get_or_insert("a", []).push(i)
+        1 => mk(i).push(i)
+        _ => lists.clear()
+
+fn nested(lists: Map[String, List[Int]], i: Int):
+    match i % 2:
+        0 => match i % 4:
+            0 => lists.get_or_insert("n", []).push(i)
+            _ => mk(i).reverse()
+        _ => Holder([i]).items.push(0)
+
+fn branch(lists: Map[String, List[Int]], i: Int):
+    either := fn(n: Int) => if n % 2 == 0: lists.get_or_insert("b", []).push(n) else: mk(n).reverse()
+    either(i)
+
+fn after(lists: Map[String, List[Int]], i: Int) -> Int:
+    match i % 2:
+        0 => lists.get_or_insert("c", []).push(i)
+        _ => mk(i).reverse()
+    return lists.len()
+
+fn in_closure(lists: Map[String, List[Int]], i: Int):
+    add := fn(n: Int) => lists.get_or_insert("d", []).push(n)
+    add(i)
+    pick := fn(n: Int) -> Void:
+        match n % 2:
+            0 => lists.get_or_insert("e", []).push(n)
+            _ => mk(n).reverse()
+    pick(i)
+
+fn caught(lists: Map[String, List[Int]], i: Int) -> Int:
+    n := may_fail(i) catch:
+        lists.get_or_insert("f", []).push(i)
+        return 0
+    return n
+
+fn from_optional(found: Holder?, i: Int):
+    match found:
+        none => mk(i).reverse()
+        holder => holder.items.push(i)
+
+fn main():
+    mut checksum := 0
+    for i in 0..probe.rounds():
+        mut lists: Map[String, List[Int]] := {}
+        arm(lists, i)
+        nested(lists, i)
+        branch(lists, i)
+        in_closure(lists, i)
+        checksum += after(lists, i) + caught(lists, i)
+        from_optional(if i % 2 == 0: Holder([i]) else: none, i)
+    if checksum == -1:
+        print("impossible")
+    print("{probe.peak_kb()}")

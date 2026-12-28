@@ -41,7 +41,7 @@ impl Lowering:
     ## set a register to the address of a literal.
     pub fn literal(result: String, id: String):
         if let literal = self.program.literal_ids.get(id):
-            self.registers[result] = Held(value: literal.address, prefix: literal.prefix)
+            self.hold(result, Held(value: literal.address, prefix: literal.prefix))
         else:
             self.fail_with("no string {id} for {self.function.name}")
 
@@ -80,21 +80,17 @@ impl Lowering:
 
     ## an operation that stops the program when it overflows.
     fn checked(operation: String, result: String, a: String, b: String) -> String:
-        if let copy = self.loop_copy:
-            # the batch's size test showed that this one fits
-            if copy.fits.contains(result):
-                # a scan reads the elements a moment before the loop does, so its
-                # promise is not one to build undefined behaviour on
-                no_wrap := if copy.kind == "V": "" else: " nsw"
-                return self.instruction("{operation.substring(1, operation.len())}{no_wrap} i64 {a}, {b}")
-        pair := self.instruction("call \{i64, i1} @llvm.{operation}.with.overflow.i64(i64 {a}, i64 {b})")
-        value := self.instruction("extractvalue \{i64, i1} {pair}, 0")
-        is_over := self.instruction("extractvalue \{i64, i1} {pair}, 1")
+        if self.fits(result):
+            # a scan reads the elements a moment before the loop does, so its promise
+            # is not one to build undefined behaviour on
+            no_wrap := if self.copy_kind() == "V": "" else: " nsw"
+            return self.instruction("{operation.substring(1, operation.len())}{no_wrap} i64 {a}, {b}")
+        done := self.with_overflow(operation, a, b)
         n := self.new_number()
-        self.out.write_string_utf8("  br i1 {is_over}, label %of{n}, label %ok{n}{RARELY}\nof{n}:\n")
+        self.out.write_string_utf8("  br i1 {done.1}, label %of{n}, label %ok{n}{RARELY}\nof{n}:\n")
         self.statement("call void {self.runtime.trap}")
         self.out.write_string_utf8("  unreachable\nok{n}:\n")
-        return value
+        return done.0
 
     fn shift(operation: String, a: String, b: String) -> String:
         amount := self.instruction("call i64 @pith.fit(i64 {b}, i64 0, i64 63)")

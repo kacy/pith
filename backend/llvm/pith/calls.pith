@@ -3,17 +3,13 @@
 # what the runtime does in a few instructions is a function in `prelude.ll`, named
 # `@pith.<name>`, which llvm inlines.
 
+import objects
 from inline_calls import InlineForm, conversion_limits, inline_form
 from ir import Call, Instruction
 from ir_text import IrFunction
-import objects
-from lowering import Lowering, MOSTLY, return_type, words_text
+from lowering import Lowering, MOSTLY, return_type, signed, words_text
 from program import symbol_of
 from runtime_info import KEEPS_LISTS, LIST, RuntimeFunction, element_kind, is_list_store, read_kind
-
-## one byte of a literal's prefix as a signed number.
-fn signed_byte(byte: Int) -> Int:
-    return if byte > 127: byte - 256 else: byte
 
 ## how many fields of an object the lines from `start` on store, from the first one
 ## on and with nothing between them.
@@ -234,7 +230,7 @@ impl Lowering:
     fn compare_literal(call: Call, values: List[String]) -> String?:
         for literal in [1, 0]:
             if let prefix = self.literal_prefix(call.arguments[literal]):
-                bytes := "i8 {signed_byte(prefix % 256)}, i8 {signed_byte(prefix / 256)}"
+                bytes := "i8 {signed(prefix % 256, 8)}, i8 {signed(prefix / 256, 8)}"
                 return self.instruction("call i64 @pith.str_eq_lit(i64 {values[1 - literal]}, i64 {values[literal]}, {bytes})")
         return none
 

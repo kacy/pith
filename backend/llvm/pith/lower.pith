@@ -4,15 +4,15 @@
 # and does the jumps between them.
 
 import arithmetic
-from batches import Batch, access_key, is_short
 import calls
 import facts
+import objects
+from batches import Batch, access_key, is_short
 from forks import Fork, Way
 from ir import Instruction
 from jumps import Span
 from loops import Counted
 from lowering import Lowering, LoopCopy, MOSTLY, RARELY, new_lowering, return_type
-import objects
 from program import Program, symbol_of
 from sizes import Access, new_sizes
 
@@ -208,11 +208,6 @@ impl Lowering:
             return if loop.is_early and not loop.lines.contains(self.line): "\"L.{label}\"" else: "\"O.{label}\""
         return "\"L.{label}\""
 
-    fn copy_kind() -> String:
-        if let copy = self.loop_copy:
-            return copy.kind
-        return "L"
-
     ## poll ahead of a jump that goes back.
     fn safepoint(label: String, other: String):
         if self.runtime.is_on("preempt") and (self.seen.contains(label) or self.seen.contains(other)):
@@ -289,12 +284,6 @@ impl Lowering:
                 if not self.fits(result):
                     return false
         return true
-
-    ## whether a batch's test covers an operation.
-    fn fits(result: String) -> Bool:
-        if let copy = self.loop_copy:
-            return copy.fits.contains(result)
-        return false
 
     ## run both ways of a fork, and keep what the one it takes would set.
     fn run_both(fork: Fork):

@@ -161,10 +161,8 @@ impl Lowering:
             Size.Mul(a, b) =>
                 left := self.size_value(a, batch)
                 right := self.size_value(b, batch)
-                pair := self.instruction("call \{i64, i1} @llvm.umul.with.overflow.i64(i64 {left}, i64 {right})")
-                value := self.instruction("extractvalue \{i64, i1} {pair}, 0")
-                is_over := self.instruction("extractvalue \{i64, i1} {pair}, 1")
-                return self.instruction("select i1 {is_over}, i64 -1, i64 {value}")
+                done := self.with_overflow("umul", left, right)
+                return self.instruction("select i1 {done.1}, i64 -1, i64 {done.0}")
 
     fn magnitude(value: String) -> String:
         return self.instruction("call i64 @llvm.abs.i64(i64 {value}, i1 false)")

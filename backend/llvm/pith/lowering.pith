@@ -11,6 +11,7 @@ from ir_text import IrFunction
 from loops import Counted
 from program import Forward, Program, symbol_of
 from runtime_info import RuntimeInfo, view_reader
+from text import decimal
 
 ## marks an access to a global as one that no header shares.
 GLOBAL_MARK := ", !tbaa !25"
@@ -54,7 +55,7 @@ pub struct Lowering:
     pub code: List[Instruction]
     ## the calls, by line, that became the runtime call they forward to
     pub forwarded: Map[Int, Forward] = {}
-    pub registers: Map[String, Held] = {}
+    registers: Map[String, Held] = {}
     pub variables: Set[String] = {}
     ## the lines that store to each variable. a parameter has one at line -1.
     pub stores: Map[String, List[Int]] = {}
@@ -104,6 +105,10 @@ pub fn return_type(kind: String) -> String:
 ## some words as the arguments of a call.
 pub fn words_text(arguments: List[String]) -> String:
     return if arguments.is_empty(): "" else: "i64 " + arguments.join(", i64 ")
+
+## a number of so many bits as llvm prints it, with its sign.
+pub fn signed(value: Int, bits: Int) -> Int:
+    return if value >= bit_shl(1, bits - 1): value - bit_shl(1, bits) else: value
 
 ## a function of a program, by its number, with nothing lowered yet.
 pub fn new_lowering(program: Program, number: Int) -> Lowering:
@@ -184,17 +189,41 @@ impl Lowering:
     pub fn as_word(value: String) -> String:
         return self.instruction("bitcast double {value} to i64")
 
+    ## note what a register holds from here on.
+    pub fn hold(register: String, held: Held):
+        if decimal(register).unwrap_or(-1) < 0:
+            self.fail_with("bad register {register} in {self.function.name}")
+        self.registers[register] = held
+
     ## set a register to a value.
     pub fn set(register: String, value: String):
-        self.registers[register] = Held(value)
+        self.hold(register, Held(value))
 
     ## set a register to a double.
     pub fn set_double(register: String, value: String):
-        self.registers[register] = Held(self.as_word(value), value)
+        self.hold(register, Held(self.as_word(value), value))
 
     ## set a register to a truth value.
     pub fn set_bool(register: String, value: String):
         self.set(register, self.instruction("zext i1 {value} to i64"))
+
+    ## the result of an operation, and whether it is too large.
+    pub fn with_overflow(operation: String, a: String, b: String) -> (String, String):
+        pair := self.instruction("call \{i64, i1} @llvm.{operation}.with.overflow.i64(i64 {a}, i64 {b})")
+        value := self.instruction("extractvalue \{i64, i1} {pair}, 0")
+        return (value, self.instruction("extractvalue \{i64, i1} {pair}, 1"))
+
+    ## what the labels of the code being lowered start with.
+    pub fn copy_kind() -> String:
+        if let copy = self.loop_copy:
+            return copy.kind
+        return "L"
+
+    ## whether a batch's test showed that an operation can't overflow.
+    pub fn fits(result: String) -> Bool:
+        if let copy = self.loop_copy:
+            return copy.fits.contains(result)
+        return false
 
     ## the first two bytes of the literal that a register holds the address of.
     pub fn literal_prefix(register: String) -> Int?:
@@ -226,7 +255,7 @@ impl Lowering:
             value := self.load_variable(name)
             if name == "__closure" and self.vouched.contains("%a0"):
                 self.vouched.add(value)
-            self.registers[register] = Held(value: value, prefix: self.literal_variables.get(name))
+            self.hold(register, Held(value: value, prefix: self.literal_variables.get(name)))
         elif self.program.globals.contains_key(name):
             self.set(register, self.instruction("load i64, ptr {self.address(name)}, align 8{GLOBAL_MARK}"))
         elif self.program.structs.contains(name):

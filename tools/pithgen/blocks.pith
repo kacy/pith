@@ -1,0 +1,268 @@
+# blocks.pith - the parts of main, one for each part of the language that is in use
+#
+# each part makes some locals and prints them. a part can use the locals of the ones
+# before it.
+
+import expressions
+from generator import Function, Generator, Implementation, Local, indented, module_alias
+from kinds import EnumDef, Kind, VariantDef, plain_struct
+from prints import Print
+from std.collections import any, find_index
+from values import Expression, Value, codes, literal, number_literal, values_of
+
+impl Generator:
+    ## structs without type parameters.
+    pub fn use_structs():
+        for _ in 0..self.rng.range(1, 2):
+            kind := plain_struct(self.rng.pick(self.declared.structs_seen_by(0)))
+            self.show(self.bind_expression("s", kind, self.in_main(kind, 2)))
+
+    ## the generic struct, with one or two type arguments.
+    pub fn use_generic_struct():
+        place := self.declared.generic_struct()
+        for _ in 0..self.rng.range(1, 2):
+            argument := self.argument_kind()
+            kind := Kind.Struct(place, [argument])
+            made := self.bind_expression("g", kind, self.in_main(kind, 2))
+            self.show(made)
+            for field, i in self.declared.structs[place].fields:
+                value := self.env[made.name].parts()[i]
+                if field.name == "peer":
+                    self.use_peer("{made.name}.peer", argument, value)
+                elif field.name == "next":
+                    tag := Print("print(\"next {{nx.tag}}\")", fn(next: Value) => "next {next.parts()[1].shown()}")
+                    self.match_optional("{made.name}.next", "nx", tag, "next end", value)
+
+    ## the field that is an optional of the type parameter.
+    fn use_peer(path: String, argument: Kind, value: Value):
+        match self.rng.weighted([35, 30, 35]):
+            0 => self.show(self.bind("m", Kind.Optional(argument), path, value))
+            1 => self.print_if_absent(path, "peer none", value)
+            _ => self.match_optional(path, "pv", self.declared.print_of("peer ", "pv", argument, "peer set"), "peer empty", value)
+
+    ## print a line when an optional is `none`.
+    fn print_if_absent(code: String, line: String, value: Value):
+        self.write(["if {code} == none:", "    print(\"{line}\")"])
+        if value.is_absent():
+            self.expect(line)
+
+    ## a `match` on an optional: a `print` of what is in it, or the line `absent`.
+    fn match_optional(code: String, name: String, present: Print, absent: String, value: Value):
+        self.write(["match {code}:", "    {name} => {present.code}", "    none => print(\"{absent}\")"])
+        self.expect(if value.is_absent(): absent else: present.line(value))
+
+    ## an enum.
+    pub fn use_enum():
+        kind := Kind.Enum(self.rng.below(self.declared.enums.len()))
+        self.inspect(self.bind_expression("e", kind, self.in_main(kind, 2)))
+
+    ## the structs with the interface.
+    pub fn use_interface():
+        for implementation in self.implementations:
+            self.use_implementation(implementation)
+
+    fn use_implementation(implementation: Implementation):
+        kind := plain_struct(implementation.place)
+        item := implementation.item
+        receiver := self.bind_expression("o", kind, self.in_main(kind, 2))
+        first := implementation.first(self.env[receiver.name])
+        pick := implementation.pick(self.env[receiver.name])
+        self.inspect(self.bind("f", item, "{receiver.name}.first()", first))
+        if self.features.optional_item:
+            picked := self.bind("u", Kind.Optional(item), "{receiver.name}.pick()", pick)
+            if item.is_plain():
+                self.show_as(self.declared.print_of("picked: ", picked.name, picked.kind, ""), picked)
+            else:
+                self.inspect(picked)
+                self.print_if_absent(picked.name, "pick none", pick)
+        if let bound = self.bound_function:
+            if self.rng.chance(70):
+                result := if bound.picks: Kind.Optional(item) else: item
+                self.inspect(self.bind("k", result, "{bound.name}({receiver.name})", if bound.picks: pick else: first))
+
+    ## the generic functions.
+    pub fn use_generic_functions():
+        for function in self.generic_functions:
+            if self.rng.chance(25):
+                continue
+            for _ in 0..self.rng.range(1, 2):
+                self.call_generic(function)
+
+    fn call_generic(function: Function):
+        argument := self.argument_kind()
+        mut is_explicit := self.rng.chance(45)
+        mut given: List[Expression] := []
+        for kind in function.kinds():
+            concrete := kind.with_argument(argument)
+            made := self.in_main(concrete, 2)
+            if not concrete.is_optional():
+                given.push(made)
+                continue
+            # a plain value isn't made an optional here, so the argument has to be one
+            # already. it doesn't give the type parameter either.
+            given.push(expressions.local(self.bind_expression("oa", concrete, made).name))
+            if kind == Kind.Optional(Kind.Parameter):
+                is_explicit = true
+        type_argument := if is_explicit: "[{self.declared.name_of(argument)}]" else: ""
+        code := "{self.callee(function, 0)}{type_argument}({codes(given)})"
+        self.inspect(self.bind("r", function.result.with_argument(argument), code, function.call(values_of(given, self.env))))
+
+    ## call a function without type parameters, and print the result.
+    fn show_call(stem: String, function: Function, given: List[Expression]):
+        self.show(self.bind_expression(stem, function.result, self.call_with(function, given, self.scope)))
+
+    ## an optional that has a value and one that is `none`.
+    pub fn use_optionals():
+        inner := if self.rng.chance(55): Kind.Int else: Kind.Text
+        kind := Kind.Optional(inner)
+        present := self.bind_expression("op", kind, self.in_main(inner, 1))
+        absent := self.bind_expression("op", kind, expressions.none_literal())
+        for local in [present, absent]:
+            self.probe(local, inner)
+
+    fn probe(local: Local, inner: Kind):
+        name := local.name
+        value := self.env[name]
+        match self.rng.weighted([30, 30, 20, 20]):
+            0 =>
+                self.write(["if {name} != none:", "    print(\"{name} set\")"])
+                if not value.is_absent():
+                    self.expect("{name} set")
+                self.print_if_absent(name, "{name} unset", value)
+            1 => self.show(local)
+            2 =>
+                inside := self.names.numbered("got")
+                print := self.numbered_print(inside, inner)
+                self.write(["if let {inside} = {name}:", "    {print.code}"])
+                if not value.is_absent():
+                    self.expect(print.line(value))
+            _ => self.match_optional(name, "w", self.declared.print_of("some ", "w", inner, "some"), "none arm", value)
+
+    ## lists and a map.
+    pub fn use_collections():
+        self.use_list()
+        # an empty list as an argument
+        takes_list := fn(function: Function) => any(function.kinds(), fn(kind: Kind) => kind.is_list())
+        if let place = find_index(self.functions, takes_list):
+            function := self.functions[place]
+            mut given: List[Expression] := []
+            for kind in function.kinds():
+                given.push(if kind.is_list(): literal("[]", Value.Items([])) else: self.in_main(kind, 1))
+            self.show_call("z", function, given)
+        if self.rng.chance(60):
+            self.use_map()
+        if self.rng.chance(40):
+            name := self.names.numbered("nn")
+            first := self.in_main(Kind.List(Kind.Int), 1)
+            second := self.in_main(Kind.List(Kind.Int), 1)
+            self.write(["{name} := [{first.code}, {second.code}]", "print(\"nested: {{{name}.len()}} {{{name}[0].len()}}\")"])
+            self.expect("nested: 2 {first.value(self.env).length()}")
+
+    fn use_list():
+        element := match self.rng.weighted([40, 30, 30]):
+            0 => Kind.Int
+            1 => Kind.Text
+            _ => self.argument_kind()
+        name := self.names.numbered("xs")
+        self.write(["mut {name}: List[{self.declared.name_of(element)}] := []"])
+        mut values: List[Value] := []
+        for _ in 0..self.rng.range(2, 3):
+            pushed := self.in_main(element, 1)
+            values.push(pushed.value(self.env))
+            self.write(["{name}.push({pushed.code})"])
+        self.write(["print(\"len: {{{name}.len()}}\")"])
+        self.expect("len: {values.len()}")
+        place := self.rng.below(2)
+        self.show(self.bind("el", element, "{name}[{place}]", values[place]))
+        self.know(name, Kind.List(element), Value.Items(values))
+
+    fn use_map():
+        kind := if self.rng.chance(60): Kind.Int else: Kind.Text
+        name := self.names.numbered("mp")
+        inserted := self.in_main(kind, 1)
+        self.write([
+            "mut {name}: Map[String, {self.declared.name_of(kind)}] := {{}}",
+            "{name}.insert(\"k1\", {inserted.code})"
+        ])
+        code := "{name}.get_default(\"k1\", {self.in_main(kind, 0).code})"
+        self.show(self.bind("mv", kind, code, inserted.value(self.env)))
+
+    ## bind and print a number that is known here.
+    fn show_number(stem: String, code: String, number: Int):
+        self.show(self.bind(stem, Kind.Int, code, Value.Number(number)))
+
+    ## a closure over a local, called here and by another function.
+    pub fn use_closures():
+        captured := self.rng.range(1, 20)
+        local := self.bind_expression("c", Kind.Int, number_literal(captured))
+        name := self.names.numbered("fx")
+        has_block := not self.rng.chance(60)
+        if has_block:
+            self.write([
+                "{name} := fn(x: Int):",
+                "    mut acc := x + {local.name}",
+                "    if acc > 50:",
+                "        acc = acc + 1",
+                "    return acc"
+            ])
+        else:
+            self.write(["{name} := fn(x: Int) => x + {local.name}"])
+        # no sum gets to 50, so both forms give the same
+        first := self.rng.range(0, 9)
+        self.show_number("d", "{name}({first})", first + captured)
+        if self.apply == "":
+            return
+        second := self.rng.range(0, 9)
+        self.show_number("d", "{self.apply}({name}, {second})", second + captured)
+        if self.rng.chance(50):
+            third := self.rng.range(0, 5)
+            self.show_number("d", "{self.apply}(fn(y: Int) => y * 2 + {local.name}, {third})", third * 2 + captured)
+
+    ## functions and enum variants of the helper modules, through the module's alias.
+    pub fn use_aliases():
+        if let place = find_index(self.functions, fn(function: Function) => function.module > 0):
+            function := self.functions[place]
+            mut given: List[Expression] := []
+            for kind in function.kinds():
+                given.push(self.in_main(kind, 1))
+            self.show_call("av", function, given)
+        if let place = find_index(self.declared.enums, fn(definition: EnumDef) => definition.module > 0):
+            variants := self.declared.enums[place].variants
+            if self.features.bare_variant_alias:
+                if let bare = find_index(variants, fn(variant: VariantDef) => variant.payload.is_empty()):
+                    self.use_variant("an", place, bare, [])
+            if self.rng.chance(60):
+                if let full = find_index(variants, fn(variant: VariantDef) => not variant.payload.is_empty()):
+                    mut payload: List[Expression] := []
+                    for kind in variants[full].payload:
+                        payload.push(if kind.is_optional(): expressions.none_literal() else: self.in_main(kind, 1))
+                    self.use_variant("ap", place, full, payload)
+
+    fn use_variant(stem: String, place: Int, chosen: Int, payload: List[Expression]):
+        definition := self.declared.enums[place]
+        name := "{module_alias(definition.module, 0)}.{definition.name}.{definition.variants[chosen].name}"
+        code := if payload.is_empty(): name else: "{name}({codes(payload)})"
+        self.inspect(self.bind(stem, Kind.Enum(place), code, Value.Variant(chosen, values_of(payload, self.env))))
+
+    ## a weak reference to a struct that a local still holds.
+    pub fn use_weak_reference():
+        kind := plain_struct(self.rng.pick(self.declared.structs_in(0)))
+        strong := self.bind_expression("st", kind, self.in_main(kind, 1))
+        name := self.names.numbered("wk")
+        self.write(["weak {name} := {strong.name}"])
+        self.match_optional(name, "alive", self.declared.print_of("live ", "alive", kind, "live"), "gone", self.env[strong.name])
+
+    ## a function that can fail, with a `catch`.
+    pub fn use_results():
+        good := self.rng.range(0, 20)
+        self.show_number("rr", "{self.fallible}({good}) catch (0 - 1)", good * 2)
+        bad := self.rng.range(1, 5)
+        self.show_number("rr", "{self.fallible}((0 - {bad})) catch (0 - 9)", -9)
+
+    ## locals of any type.
+    pub fn use_any_kinds():
+        for _ in 0..self.rng.range(1, 3):
+            kind := self.any_kind(0, 2)
+            local := self.bind_expression("v", kind, self.in_main(kind, 2))
+            if self.rng.chance(70):
+                self.show(local)

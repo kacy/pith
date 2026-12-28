@@ -1,0 +1,80 @@
+# tasks.pith - the part of main that spawns tasks and receives what they send
+
+import expressions
+import functions
+from generator import Generator, Sender
+from kinds import Kind
+from values import number_literal
+
+## the names that a loop over a channel uses.
+struct Receiving:
+    channel: String
+    task: String
+    seen: String
+    turn: String
+
+impl Generator:
+    ## a task for each function that sends, and one with a closure.
+    pub fn use_tasks():
+        for sender in self.senders:
+            count := self.rng.range(2, 5)
+            if let payload = sender.payload:
+                self.use_sender(sender, payload, count)
+            else:
+                self.use_generic_sender(sender, count)
+        if self.features.spawn_closure:
+            self.spawn_closure()
+
+    fn use_sender(sender: Sender, payload: Kind, count: Int):
+        channel := self.names.numbered("ch")
+        self.write(["{channel} := Channel[{self.declared.name_of(payload)}]({self.rng.range(1, 4)})"])
+        task := self.names.numbered("tk")
+        self.write(["{task} := spawn {sender.name}({channel}, {count})"])
+        seen := self.names.numbered("sn")
+        self.receive(Receiving(channel, task, seen, self.names.numbered("i")), count, "seen")
+        if let Kind.Enum(place) = payload:
+            name := self.names.numbered("lp")
+            last := self.in_main(payload, 1)
+            self.write(["{name} := {last.code}"])
+            self.write(self.declared.match_on(name, place))
+            self.expect(self.declared.match_line(place, last.value(self.env)))
+
+    fn use_generic_sender(sender: Sender, count: Int):
+        payload := self.payload_kind()
+        channel := self.names.numbered("gc")
+        self.write(["{channel} := Channel[{self.declared.name_of(payload)}]({count})"])
+        sent := self.in_main(payload, 1)
+        task := self.names.numbered("gt")
+        type_argument := if self.rng.chance(50): "[{self.declared.name_of(payload)}]" else: ""
+        self.write(["{task} := spawn {sender.name}{type_argument}({channel}, {sent.code}, {count})"])
+        turn := self.names.numbered("i")
+        self.receive(Receiving(channel, task, self.names.numbered("sn"), turn), count, "gseen")
+
+    ## count what comes over a channel, and wait for the task.
+    fn receive(names: Receiving, count: Int, label: String):
+        received := self.names.numbered("rc")
+        self.write([
+            "mut {names.seen} := 0",
+            "mut {names.turn} := 0",
+            "while {names.turn} < {count}:",
+            "    {received} := {names.channel}.recv()",
+            "    if {received} != none:",
+            "        {names.seen} = {names.seen} + 1",
+            "    {names.turn} = {names.turn} + 1",
+            "await {names.task}",
+            "print(\"{label}: {{{names.seen}}}\")"
+        ])
+        self.expect("{label}: {count}")
+
+    fn spawn_closure():
+        captured := self.rng.range(1, 30)
+        local := self.bind_expression("b", Kind.Int, number_literal(captured))
+        task := self.names.numbered("ct")
+        given := self.rng.range(0, 9)
+        result := self.names.numbered("cw")
+        self.write([
+            "{task} := spawn {self.apply}(fn(y: Int) => y + {local.name}, {given})",
+            "{result} := await {task}",
+            "print(\"closure task: {{{result}}}\")"
+        ])
+        self.expect("closure task: {captured + given}")

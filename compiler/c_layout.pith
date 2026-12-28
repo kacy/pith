@@ -142,7 +142,7 @@ fn parts_of(argument: Int, kind: String, rules: CallRules) -> List[CPart]:
 ## an argument that goes on the stack.
 pub struct CSpill:
     pub argument: Int
-    ## "i64" for the address of a struct's copy
+    ## "i64" for the address of a struct's copy, and for an integer that has a whole word
     pub kind: String
     pub offset: Int
 
@@ -216,7 +216,9 @@ impl CallPlan:
     fn spill(argument: Int, kind: String, has_only_floats: Bool):
         packs := self.rules == CallRules.Apple and (has_only_floats or not is_c_struct(kind))
         start := round_up(self.stack_size, if packs: align_of(kind) else: 8)
-        self.spilled.push(CSpill(argument, kind, start))
+        # C can count on the bits above a small integer
+        fills_word := not packs and not is_c_struct(kind) and not has_only_floats
+        self.spilled.push(CSpill(argument, if fills_word: "i64" else: kind, start))
         self.stack_size = start + (if packs: size_of(kind) else: round_up(size_of(kind), 8))
 
     ## the types of the call, as the ir's `extern` line has them.
@@ -270,7 +272,7 @@ test "a struct is never split between registers and the stack":
     words.insert(0, "i64")
     arm := plan_call(words, "void", CallRules.Arm)
     assert_eq((arm.integers.len(), arm.padding(), arm.stack_words()), (7, 1, 3))
-    assert_eq(arm.spilled.map(fn(spill: CSpill) => "{spill.kind}@{spill.offset}").join(" "), "(i64,i64)@0 i32@16")
+    assert_eq(arm.spilled.map(fn(spill: CSpill) => "{spill.kind}@{spill.offset}").join(" "), "(i64,i64)@0 i64@16")
 
 fn places(arguments: List[String], rules: CallRules) -> String:
     return plan_call(arguments, "void", rules).spilled.map(fn(spill: CSpill) => spill.offset.to_string()).join(" ")

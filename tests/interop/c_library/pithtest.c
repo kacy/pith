@@ -4,6 +4,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 
 float half(float x) { return x / 2.0f; }
 
@@ -88,6 +89,9 @@ double crowded_floats(double a, double b, double c, struct vec3 d, struct vec2 e
     return a + 2 * b + 3 * c + 4 * (d.x + 2 * d.y + 3 * d.z) + 5 * (e.x + 2 * e.y) + 6 * f + 7 * (g.a + 2 * g.b + 3 * g.c + 4 * g.d) +
            8 * h + 9 * (i.x + 2 * i.y + 3 * i.z) + 10 * j + 11 * (k.x + 2 * k.y) + 12 * l + 13 * (m.x + 2 * m.n + 3 * m.y) + 14 * n.x;
 }
+
+// text and bytes next to a struct
+int64_t count_from(const char *text, struct pair p, const uint8_t *data) { return (int64_t)strlen(text + p.a) * 100 + data[p.b]; }
 
 // memory that holds structs
 

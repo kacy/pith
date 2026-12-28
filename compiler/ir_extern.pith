@@ -48,6 +48,9 @@ fn ir_extern_callee(decl: Node, arguments: List[Int]) -> String:
         extra := arguments.slice(fixed, arguments.len()).map(extra_machine_type)
         name = "{name}.{extra.join(".")}"
         types = "{types} ... {extra.join(" ")}".trim()
+    kinds := types.split(" ")
+    if not kinds.filter(is_c_struct).is_empty():
+        types = plan_call(kinds.slice(1, kinds.len()), kinds[0], host_rules()).signature()
     called_functions[name] = types
     called_libraries.add(extern_library(decl))
     return "c." + name
@@ -219,17 +222,17 @@ fn ir_emit_part(part: CPart, word_r: Int) -> Int:
     return word_r
 
 # a call that passes or returns a struct. `kinds` are the C types of the result and then
-# the arguments.
-fn ir_emit_struct_call(decl: Node, kinds: List[String], argument_tids: List[Int], argument_regs: List[Int], result_tid: Int) -> Int:
+# the arguments, and `given_words` are the arguments, with a struct as it is here.
+fn ir_emit_struct_call(decl: Node, kinds: List[String], argument_tids: List[Int], given_words: List[Int], result_tid: Int) -> Int:
     returns := kinds[0]
     arguments := kinds.slice(1, kinds.len())
     plan := plan_call(arguments, returns, host_rules())
     # a struct is copied to memory with C's layout first, unless it goes on the stack whole
-    mut words := argument_regs.copy()
+    mut words := given_words.copy()
     for kind, i in arguments:
         if is_c_struct(kind) and plan.spilled.filter(fn(spill: CSpill) => spill.argument == i and is_c_struct(spill.kind)).is_empty():
             words[i] = ir_emit_stack_room(size_of(kind))
-            ir_emit_write_c(argument_tids[i], kind, words[i], ir_emit_zero(), argument_regs[i])
+            ir_emit_write_c(argument_tids[i], kind, words[i], ir_emit_zero(), given_words[i])
     mut given: List[Int] := []
     mut result_address_r := -1
     if is_c_struct(returns):
@@ -248,10 +251,8 @@ fn ir_emit_struct_call(decl: Node, kinds: List[String], argument_tids: List[Int]
             ir_emit_write_c(argument_tids[spill.argument], spill.kind, stack_r, ir_emit_const(spill.offset), words[spill.argument])
         for at in 0..plan.stack_words():
             given.push(ir_emit_load_as("i64", stack_r, ir_emit_const(at * 8)))
-    called_functions[decl.value] = plan.signature()
-    called_libraries.add(extern_library(decl))
     r := ir_reg()
-    ir_emit_call_text(r, "c." + decl.value, if is_c_struct(returns): "int" else: ir_type_from_tid(result_tid), given.len(), ir_join_arg_regs(given))
+    ir_emit_call_text(r, ir_extern_callee(decl, argument_tids), if is_c_struct(returns): "int" else: ir_type_from_tid(result_tid), given.len(), ir_join_arg_regs(given))
     if not is_c_struct(returns):
         return r
     if plan.results.len() == 1:
@@ -267,12 +268,12 @@ fn ir_emit_struct_call(decl: Node, kinds: List[String], argument_tids: List[Int]
 
 ## call a C function with these arguments.
 pub fn ir_emit_c_call(decl: Node, argument_tids: List[Int], argument_regs: List[Int], result_tid: Int) -> Int:
-    kinds := extern_signature(decl.value).split(" ")
-    if not kinds.filter(is_c_struct).is_empty():
-        return ir_emit_struct_call(decl, kinds, argument_tids, argument_regs, result_tid)
     mut words: List[Int] := []
     for argument_r, i in argument_regs:
         words.push(ir_emit_address_of(argument_tids[i], argument_r))
+    kinds := extern_signature(decl.value).split(" ")
+    if not kinds.filter(is_c_struct).is_empty():
+        return ir_emit_struct_call(decl, kinds, argument_tids, words, result_tid)
     r := ir_reg()
     ir_emit_call_text(r, ir_extern_callee(decl, argument_tids), ir_type_from_tid(result_tid), words.len(), ir_join_arg_regs(words))
     return r

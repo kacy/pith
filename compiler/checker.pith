@@ -284,6 +284,9 @@ mut lambda_inferred_return := -1
 # callee AST index currently being checked as the direct callee of a call expr,
 # so `holding` functions are allowed there and rejected as bare function values.
 mut checking_direct_callee_idx := -1
+# the expression before the dot of the member being checked. only there may the
+# name of a type stand, as in `Color.Red`.
+mut checking_receiver_idx := -1
 # tail match_expr AST index and expected return type for the enclosing body,
 # so inline arms of a tail match undergo full return-type validation.
 mut checking_tail_match_node := -1
@@ -386,6 +389,7 @@ pub fn initialize_checker(file_path: String):
     checker_lambda_scope = -1
     lambda_inferred_return = -1
     checking_direct_callee_idx = -1
+    checking_receiver_idx = -1
     checking_tail_match_node = -1
     checking_tail_match_return_type = -1
     checking_indexed_base_idx = -1
@@ -5000,6 +5004,8 @@ fn check_identifier(node_idx: Int, name: String, scope_id: Int) -> Int:
         if owned_idx >= 0:
             decl_idx := binding_decl_node_at(owned_idx)
             note_definition(node_idx, decl_idx)
+            if refuse_type_as_value(node_idx, name, decl_idx):
+                return TID_ERR
             if decl_idx >= 0:
                 check_module_binding_access(node_idx, name, decl_idx, scope_id)
             elif node_idx != checking_direct_callee_idx and is_builtin_binding(name, owned_idx) and get_type_info(binding_type_at(owned_idx)).kind == "function":
@@ -5023,13 +5029,55 @@ fn check_identifier(node_idx: Int, name: String, scope_id: Int) -> Int:
                 return TID_ERR
             report_error_with_fix_at(node_idx, "E201", "'" + name + "' belongs to another module and is not imported here", "import it where it is defined")
             return TID_ERR
-        note_definition(node_idx, lookup_binding_decl_node(scope_id, name))
-        return tid
-    # check if it's a generic decl name — suppress false "undefined" errors
+        decl_idx := lookup_binding_decl_node(scope_id, name)
+        note_definition(node_idx, decl_idx)
+        return if refuse_type_as_value(node_idx, name, decl_idx): TID_ERR else: tid
+    # a generic declaration has no type until it is used, so its name is not undefined
     if has_generic_declaration(name):
+        decl_idx := get_generic_declaration_index(name)
+        record_definition(node_idx, decl_idx)
+        refuse_type_as_value(node_idx, name, decl_idx)
         return TID_ERR
     report_error_at(node_idx, "E201", "undefined variable: " + name)
     return TID_ERR
+
+fn declares_type(decl_idx: Int) -> Bool:
+    if decl_idx < 0:
+        return false
+    kind := node_kind(decl_idx)
+    return kind == "struct_decl" or kind == "enum_decl"
+
+# report the name of a struct or an enum that is written where a value belongs.
+# there is nothing to read behind it.
+fn refuse_type_as_value(node_idx: Int, name: String, decl_idx: Int) -> Bool:
+    if node_idx == checking_direct_callee_idx or node_idx == checking_receiver_idx or not declares_type(decl_idx):
+        return false
+    fix := if node_kind(decl_idx) == "enum_decl": "name a variant, as in {name}.Variant" else: "make a value first, as in {name}(...)"
+    report_error_with_fix_at(node_idx, "E201", "'{name}' is a type, not a value", fix)
+    return true
+
+# the type of the expression before a dot, which may also be the name of a type.
+fn check_receiver(receiver_idx: Int, scope_id: Int) -> Int:
+    saved := checking_receiver_idx
+    checking_receiver_idx = receiver_idx
+    receiver_type := c_check_expr(receiver_idx, scope_id)
+    checking_receiver_idx = saved
+    return receiver_type
+
+# whether the expression before a dot names a type rather than a value of it.
+fn names_type(receiver_idx: Int) -> Bool:
+    receiver := get_node(receiver_idx)
+    # `Slot.Empty` is a value, though it is defined where the enum is
+    is_name := receiver.kind == "ident" or (receiver.kind == "field_access" and names_module_alias(receiver.children[0]))
+    return is_name and ct.definition_of_contains(receiver_idx) and declares_type(ct.definition_of_get(receiver_idx))
+
+# report a field or a method that is reached through the name of a type.
+fn refuse_member_of_type(receiver_idx: Int, member: String) -> Bool:
+    if not names_type(receiver_idx):
+        return false
+    name := node_value(receiver_idx)
+    report_error_with_fix("E209", "{name} is a type, and only a value of it has '{member}'", "write '{member}' after a value of type {name}")
+    return true
 
 # "list", "map" or "set" when == on a value of this type would compare
 # collection handles, including through an optional, and "" otherwise. a
@@ -7764,7 +7812,7 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
             report_error_at_name(checker_current_node_index(), "E212", type_text(inst_tid) + " has no variant or method '" + method_name + "'")
             return TID_ERR
 
-    mut receiver_type := c_check_expr(node.children[0], scope_id)
+    mut receiver_type := check_receiver(node.children[0], scope_id)
     if is_error_type(receiver_type) and recv_node.kind == "ident":
         receiver_type = type_open_receiver(node.children[0], method_name, arg_indices, scope_id)
         if unsettled_receivers.contains_key(node.children[0]):
@@ -7773,6 +7821,7 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
                 return TID_INT
             return if method_name == "is_empty": TID_BOOL else: TID_VOID
     if is_error_type(receiver_type):
+        refuse_member_of_type(node.children[0], method_name)
         return TID_ERR
     mut recv_info := get_type_info(receiver_type)
     mut dispatch_type := receiver_type
@@ -7805,6 +7854,8 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
     # parameter bound to a Drop type too.
     if method_name == "drop" and type_implements_drop(dispatch_type):
         report_error_with_fix("E320", type_text(dispatch_type) + ".drop() runs automatically when the last reference is released; it cannot be called directly", "let the value go out of scope, or give the type a close method that releases the resource and leaves the value safe to drop")
+        return TID_ERR
+    if recv_info.kind != "enum" and refuse_member_of_type(node.children[0], method_name):
         return TID_ERR
 
     if dispatch_type == TID_POINTER:
@@ -7904,6 +7955,8 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
     type_name := get_type_name(dispatch_type)
     key := user_method_declaration_key(dispatch_type, method_name)
     if key.len() > 0:
+        if refuse_member_of_type(node.children[0], method_name):
+            return TID_ERR
         note_definition(checker_current_node_index(), get_method_declaration_index(key))
         fill_default_arguments(checker_current_node_index(), get_method_declaration_index(key), arg_indices)
         method_node := get_node(get_method_declaration_index(key))
@@ -8754,6 +8807,8 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
                 mod_decl := binding_decl_node_at(mod_bind_idx)
                 if mod_decl >= 0:
                     note_definition(node_idx, mod_decl)
+                    if refuse_type_as_value(node_idx, obj_name + "." + field_name, mod_decl):
+                        return TID_ERR
                     check_module_binding_access(node_idx, field_name, mod_decl, scope_id)
                 return binding_type_at(mod_bind_idx)
             # the same unqualified lookups as the call path, under the same
@@ -8764,12 +8819,16 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
                     q_decl := binding_decl_node_at(q_idx)
                     if q_decl >= 0:
                         note_definition(node_idx, q_decl)
+                        if refuse_type_as_value(node_idx, obj_name + "." + field_name, q_decl):
+                            return TID_ERR
                         check_module_binding_access(node_idx, field_name, q_decl, scope_id)
                     return binding_type_at(q_idx)
             f_idx := lookup_binding_index_preferring(scope_id, field_name, module_path, [])
             if f_idx >= 0 and binding_decl_node_at(f_idx) >= 0:
                 f_decl := binding_decl_node_at(f_idx)
                 note_definition(node_idx, f_decl)
+                if refuse_type_as_value(node_idx, obj_name + "." + field_name, f_decl):
+                    return TID_ERR
                 check_module_binding_access(node_idx, field_name, f_decl, scope_id)
                 return binding_type_at(f_idx)
             report_error("E209", "module '" + obj_name + "' has no function '" + field_name + "'")
@@ -8826,10 +8885,15 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
         report_error_at_name(node_idx, "E212", type_text(inst_tid) + " has no variant '" + field_name + "'")
         return TID_ERR
 
-    obj_type := c_check_expr(obj_node_idx, scope_id)
+    obj_type := check_receiver(obj_node_idx, scope_id)
+    obj_info := get_type_info(obj_type)
+    # a variant of a generic enum comes through here too, when nothing has settled
+    # the type arguments of the enum yet
+    is_variant := names_type(obj_node_idx) and node_kind(ct.definition_of_get(obj_node_idx)) == "enum_decl"
+    if not is_variant and refuse_member_of_type(obj_node_idx, field_name):
+        return TID_ERR
     if is_error_type(obj_type):
         return TID_ERR
-    obj_info := get_type_info(obj_type)
     if obj_info.kind == "struct":
         for fidx in 0..obj_info.fields.len():
             if obj_info.fields[fidx] == field_name:
@@ -8866,8 +8930,7 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
     # payload variant without arguments or accessing a variant on an enum value
     # instance is rejected here.
     if obj_info.kind == "enum":
-        is_enum_type_ref := ct.definition_of_contains(obj_node_idx) and get_node(ct.definition_of_get(obj_node_idx)).kind == "enum_decl"
-        if not is_enum_type_ref:
+        if not names_type(obj_node_idx):
             report_error("E209", type_text(obj_type) + " has no field '" + field_name + "'")
             return TID_ERR
         for vi in 0..obj_info.variants.len():
@@ -11302,6 +11365,7 @@ pub fn restore_checker_snapshot(s: CheckerSnapshot):
     checker_lambda_scope = s.checker_lambda_scope
     lambda_inferred_return = s.lambda_inferred_return
     checking_direct_callee_idx = -1
+    checking_receiver_idx = -1
     checking_tail_match_node = -1
     checking_tail_match_return_type = -1
     checking_indexed_base_idx = -1

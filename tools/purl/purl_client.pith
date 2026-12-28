@@ -826,10 +826,9 @@ pub fn write_output_target(spec: RequestSpec, out_path: String, data: Bytes, app
             fail "purl: write error: failed to append '{out_path}': {ok.err}"
         return data.len()
     # Under -J (--remote-header-name), match curl by refusing to clobber an
-    # existing file or follow a planted symlink (O_CREAT | O_EXCL | O_NOFOLLOW).
+    # existing file or follow a planted symlink.
     if spec.remote_header_name and (spec.remote_name or spec.remote_name_all):
-        rc := fs_create_new(out_path, data, 420)
-        if rc != 0:
+        if fs.write_new(out_path, data).is_err:
             fail "purl: write error: refusing to overwrite existing file or symlink '{out_path}' under -J"
         return data.len()
     ok := fs.write_bytes(out_path, data)

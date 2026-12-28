@@ -1,0 +1,90 @@
+# prints.pith - the statements that print a value, with the line each one gives
+
+from kinds import Declared, EnumDef, Kind, VariantDef
+from values import Value
+
+## a `print`, and the line it prints for a value.
+pub struct Print:
+    pub code: String
+    pub line: fn(Value) -> String
+
+## what stands for a value in a `print`, and the text it gives.
+struct Shown:
+    code: String
+    ## whether it can go inside the string, in braces
+    is_inline: Bool
+    text: fn(Value) -> String
+
+fn shown_value(name: String, is_inline: Bool) -> Shown:
+    return Shown(name, is_inline, fn(value: Value) => value.shown())
+
+fn shown_or(name: String, code: String, fallback: String) -> Shown:
+    text := fn(value: Value) => if value.is_absent(): fallback else: value.shown()
+    return Shown("{name}.unwrap_or({code})", code == fallback, text)
+
+impl Declared:
+    ## how to print the value of `name`, or none for a type that has no short form.
+    fn shown(name: String, kind: Kind) -> Shown?:
+        return match kind:
+            Kind.Int | Kind.Text => shown_value(name, true)
+            Kind.Bool => shown_value("{name}.to_string()", false)
+            Kind.List(_) | Kind.Map(_, _) => Shown("{name}.len()", true, fn(value: Value) => "{value.length()}")
+            Kind.Optional(Kind.Int) => shown_or(name, "0", "0")
+            Kind.Optional(Kind.Text) => shown_or(name, "\"?\"", "?")
+            Kind.Struct(place, arguments) => self.shown_field(name, place, arguments)
+            _ => none
+
+    ## a struct is printed as its first number or string.
+    fn shown_field(name: String, place: Int, arguments: List[Kind]) -> Shown?:
+        for field, i in self.fields_of(place, arguments):
+            if field.kind.is_plain():
+                return Shown("{name}.{field.name}", true, fn(value: Value) => value.parts()[i].shown())
+        return none
+
+    ## a `print` of `label` and the value of `name`, or of `otherwise` alone.
+    pub fn print_of(label: String, name: String, kind: Kind, otherwise: String) -> Print:
+        if let shown = self.shown(name, kind):
+            rest := if shown.is_inline: "{{{shown.code}}}\"" else: "\" + {shown.code}"
+            return Print("print(\"{label}{rest})", fn(value: Value) => label + shown.text(value))
+        return Print("print(\"{otherwise}\")", fn(value: Value) => otherwise)
+
+    ## a `match` on an enum that prints the variant and its first payload.
+    pub fn match_on(name: String, place: Int) -> List[String]:
+        definition := self.enums[place]
+        mut lines := ["match {name}:"]
+        for variant in definition.variants:
+            lines.push("    {definition.name}.{variant.pattern("x")} => {self.variant_print(variant).code}")
+        return lines
+
+    ## what that `match` prints for a value.
+    pub fn match_line(place: Int, value: Value) -> String:
+        return self.variant_print(self.enums[place].variants[value.variant()]).line(value)
+
+    fn variant_print(variant: VariantDef) -> Print:
+        if variant.payload.is_empty():
+            return Print("print(\"{variant.name} hit\")", fn(value: Value) => "{variant.name} hit")
+        first := self.print_of("{variant.name} ", "x0", variant.payload[0], "{variant.name} bound")
+        return Print(first.code, fn(value: Value) => first.line(value.parts()[0]))
+
+test "values are printed in a string or added to one":
+    declared := Declared()
+    number := declared.print_of("a: ", "v1", Kind.Int, "a")
+    assert_eq(number.code, "print(\"a: {{v1}}\")")
+    assert_eq(number.line(Value.Number(3)), "a: 3")
+    text := declared.print_of("b: ", "v2", Kind.Optional(Kind.Text), "b")
+    assert_eq(text.code, "print(\"b: \" + v2.unwrap_or(\"?\"))")
+    assert_eq(text.line(Value.Absent), "b: ?")
+    other := declared.print_of("c: ", "v3", Kind.Enum(0), "c ok")
+    assert_eq(other.code, "print(\"c ok\")")
+    assert_eq(other.line(Value.Absent), "c ok")
+
+test "a match prints the variant and its first payload":
+    route := EnumDef("Route1", 0, [VariantDef("Zed", [Kind.Int, Kind.Bool]), VariantDef("Alpha", [])])
+    declared := Declared(enums: [route])
+    assert_eq(declared.match_on("e2", 0), [
+        "match e2:",
+        "    Route1.Zed(x0, x1) => print(\"Zed {{x0}}\")",
+        "    Route1.Alpha => print(\"Alpha hit\")"
+    ])
+    assert_eq(declared.match_line(0, Value.Variant(0, [Value.Number(5), Value.Flag(true)])), "Zed 5")
+    assert_eq(declared.match_line(0, Value.Variant(1, [])), "Alpha hit")

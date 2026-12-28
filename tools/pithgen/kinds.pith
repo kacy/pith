@@ -1,0 +1,185 @@
+# kinds.pith - the types of a generated program, and the structs and enums it declares
+#
+# main is module 0, and it sees the helper modules 1 and 2. module 2 also sees 1.
+
+import std.collections as collections
+
+pub enum Kind:
+    Int
+    Text
+    Bool
+    Optional(Kind)
+    List(Kind)
+    Map(Kind, Kind)
+    ## a struct, by its place in `Declared.structs`, and its type arguments
+    Struct(Int, List[Kind])
+    ## an enum, by its place in `Declared.enums`
+    Enum(Int)
+    ## the type parameter of a generic struct or function
+    Parameter
+
+pub struct Field:
+    pub name: String
+    pub kind: Kind
+    pub is_weak: Bool = false
+
+pub struct StructDef:
+    pub name: String
+    pub module: Int
+    pub fields: List[Field]
+    pub is_generic: Bool = false
+
+pub struct VariantDef:
+    pub name: String
+    pub payload: List[Kind]
+
+pub struct EnumDef:
+    pub name: String
+    pub module: Int
+    pub variants: List[VariantDef]
+
+## the structs and enums declared so far.
+pub struct Declared:
+    pub structs: List[StructDef] = []
+    pub enums: List[EnumDef] = []
+
+impl Kind:
+    ## this type with `argument` in place of the type parameter.
+    pub fn with_argument(argument: Kind) -> Kind:
+        return match self:
+            Kind.Parameter => argument
+            Kind.Optional(inner) => Kind.Optional(inner.with_argument(argument))
+            Kind.List(element) => Kind.List(element.with_argument(argument))
+            Kind.Struct(place, own) => Kind.Struct(place, own.map(fn(kind: Kind) => kind.with_argument(argument)))
+            _ => self
+
+    ## whether this is an optional.
+    pub fn is_optional() -> Bool:
+        return match self:
+            Kind.Optional(_) => true
+            _ => false
+
+    ## whether this is a list.
+    pub fn is_list() -> Bool:
+        return match self:
+            Kind.List(_) => true
+            _ => false
+
+    ## whether an interpolation can print a value of this type as it is.
+    pub fn is_plain() -> Bool:
+        return self == Kind.Int or self == Kind.Text
+
+impl VariantDef:
+    ## how a `match` spells the variant. its payload gets names that start with `stem`.
+    pub fn pattern(stem: String) -> String:
+        if self.payload.is_empty():
+            return self.name
+        mut bound: List[String] := []
+        for i in 0..self.payload.len():
+            bound.push("{stem}{i}")
+        return "{self.name}({bound.join(", ")})"
+
+## a struct without type arguments.
+pub fn plain_struct(place: Int) -> Kind:
+    return Kind.Struct(place, [])
+
+## whether code in the module `viewer` can use what `module` declares.
+pub fn can_see(viewer: Int, module: Int) -> Bool:
+    return viewer == module or viewer == 0 or viewer == 2 and module == 1
+
+impl Declared:
+    ## a type as the program spells it.
+    pub fn name_of(kind: Kind) -> String:
+        return match kind:
+            Kind.Int => "Int"
+            Kind.Text => "String"
+            Kind.Bool => "Bool"
+            Kind.Optional(inner) => "{self.name_of(inner)}?"
+            Kind.List(element) => "List[{self.name_of(element)}]"
+            Kind.Map(key, value) => "Map[{self.name_of(key)}, {self.name_of(value)}]"
+            Kind.Struct(place, arguments) => self.structs[place].name + self.bracketed(arguments)
+            Kind.Enum(place) => self.enums[place].name
+            Kind.Parameter => "T"
+
+    fn bracketed(arguments: List[Kind]) -> String:
+        if arguments.is_empty():
+            return ""
+        return "[{self.names_of(arguments)}]"
+
+    ## some types, with commas between them.
+    pub fn names_of(kinds: List[Kind]) -> String:
+        mut names: List[String] := []
+        for kind in kinds:
+            names.push(self.name_of(kind))
+        return names.join(", ")
+
+    ## the fields of a struct type. those of the type parameter's type have the type
+    ## argument's.
+    pub fn fields_of(place: Int, arguments: List[Kind]) -> List[Field]:
+        fields := self.structs[place].fields
+        if let argument = arguments.first():
+            return fields.map(fn(field: Field) => Field(field.name, field.kind.with_argument(argument), field.is_weak))
+        return fields
+
+    ## the place of the generic struct, when there is one.
+    pub fn generic_struct() -> Int:
+        return collections.find_index(self.structs, fn(definition: StructDef) => definition.is_generic).value()
+
+    fn structs_where(wanted: fn(StructDef) -> Bool) -> List[Int]:
+        mut places: List[Int] := []
+        for definition, place in self.structs:
+            if not definition.is_generic and wanted(definition):
+                places.push(place)
+        return places
+
+    fn enums_where(wanted: fn(EnumDef) -> Bool) -> List[Int]:
+        mut places: List[Int] := []
+        for definition, place in self.enums:
+            if wanted(definition):
+                places.push(place)
+        return places
+
+    ## the structs without type parameters that a module can use.
+    pub fn structs_seen_by(viewer: Int) -> List[Int]:
+        return self.structs_where(fn(definition: StructDef) => can_see(viewer, definition.module))
+
+    ## those that the module declares itself.
+    pub fn structs_in(module: Int) -> List[Int]:
+        return self.structs_where(fn(definition: StructDef) => definition.module == module)
+
+    ## the enums that a module can use.
+    pub fn enums_seen_by(viewer: Int) -> List[Int]:
+        return self.enums_where(fn(definition: EnumDef) => can_see(viewer, definition.module))
+
+    ## those that the module declares itself.
+    pub fn enums_in(module: Int) -> List[Int]:
+        return self.enums_where(fn(definition: EnumDef) => definition.module == module)
+
+    ## the names that another module has to import from this one.
+    pub fn names_in(module: Int) -> List[String]:
+        mut names: List[String] := []
+        for definition in self.structs:
+            if definition.module == module:
+                names.push(definition.name)
+        for definition in self.enums:
+            if definition.module == module:
+                names.push(definition.name)
+        return names
+
+## the place of the first field of a type.
+pub fn first_field(fields: List[Field], kind: Kind) -> Int?:
+    return collections.find_index(fields, fn(field: Field) => field.kind == kind)
+
+test "types are spelled as the program declares them":
+    pack := StructDef("Pack0", 1, [Field("inner", Kind.Parameter)], true)
+    declared := Declared(structs: [pack], enums: [EnumDef("Phase1", 2, [])])
+    generic := Kind.Struct(0, [Kind.Parameter])
+    assert_eq(declared.name_of(Kind.Optional(generic.with_argument(Kind.List(Kind.Text)))), "Pack0[List[String]]?")
+    assert_eq(declared.name_of(Kind.Map(Kind.Int, Kind.Enum(0))), "Map[Int, Phase1]")
+    assert(declared.fields_of(0, [Kind.Bool])[0].kind == Kind.Bool)
+
+test "helper module 2 sees module 1, and main sees both":
+    declared := Declared(enums: [EnumDef("A", 0, []), EnumDef("B", 1, []), EnumDef("C", 2, [])])
+    assert_eq(declared.enums_seen_by(0), [0, 1, 2])
+    assert_eq(declared.enums_seen_by(1), [1])
+    assert_eq(declared.enums_seen_by(2), [1, 2])

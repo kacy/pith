@@ -65,7 +65,7 @@ file ID "path"               registers a 1-based normalized source file path
 extern NAME RESULT TYPE...   declares a C function that the program calls, with
                              the machine types of its result and parameters:
                              `i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64`,
-                             `f64`, `bool`, and `void` for no result.
+                             `f32`, `f64`, `bool`, and `void` for no result.
 link LIBRARY                 a library to link, as the linker's `-l` takes it.
 func_meta SYM FILE LINE "display"
                              attaches a 1-based file ID, definition line, and

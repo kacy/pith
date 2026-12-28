@@ -30,7 +30,7 @@ import checker_guards as cg
 from checker_guards import GuardStateSnapshot, register_struct_field_guard, struct_field_guard_of, is_weak_field, register_struct_field_frozen, register_struct_field_weak, locked_paths_contains, push_locked_path, pop_locked_path, swap_locked_paths, restore_locked_paths, enter_guard_lambda, leave_guard_lambda, guard_of_value, path_is_held, all_shards_are_held, shard_index_key_pair, require_held_key, require_sharded_held_key, check_guarded_field, locked_path_text, locked_path_key, locked_path_names, locked_body_reassigns, locked_path_has_indexed_prefix, note_locked_path_fields, buffer_path, note_field_write, note_shared_field_site, check_guard_rules, check_lock_escapes_in_block, holds_shared_buffer_type
 from driver import dr_is_trusted_std_bytes_file
 from checker_equality import reset_equality_state, types_structurally_equal, types_compatible
-from checker_extern import check_extern_function, check_unsafe_use, is_memory_type
+from checker_extern import C_FLOAT, check_extern_function, check_unsafe_use, is_memory_type
 from checker_exhaustiveness import collect_arm_pattern_bindings, check_match_exhaustiveness
 from checker_type_intern import intern_list_type, intern_set_type, intern_map_type, intern_task_type, intern_channel_type
 from checker_builtins import is_builtin_binding, register_builtin_types, builtin_scope_id, set_builtin_scope_id
@@ -248,6 +248,8 @@ mut caught_error_type := TID_ERR
 # type-resolution recursion guard and active type node for error reporting
 mut type_resolve_depth := 0
 mut resolving_type_node := -1
+# whether the type is one that C sees, where `Float32` has a meaning
+mut resolving_c_types := false
 
 # module-level binding names and shadow-walk state (E266)
 mut c_module_global_names: List[String] := []
@@ -772,6 +774,11 @@ fn resolve_named_type(name: String) -> Int:
         recovered := resolve_type_by_module_basename(name)
         if recovered >= 0:
             return recovered
+        if name == C_FLOAT:
+            if resolving_c_types:
+                return TID_FLOAT
+            report_error_with_fix_at(resolving_type_node, "E325", "Float32 is only for C functions and for memory that a Pointer reads", "use Float, which C calls double")
+            return TID_ERR
         if resolving_type_node >= 0:
             report_error_at(resolving_type_node, "E202", "unknown type: " + name)
         else:
@@ -1166,6 +1173,13 @@ fn register_function_declaration(node_idx: Int, node: Node, is_pub: Bool):
             define_binding_at(current_scope, module_generic_target_name(current_checker_module_path, name), fn_tid, false, node_idx)
 
 fn resolve_function_signature(node: Node) -> Int:
+    before := resolving_c_types
+    resolving_c_types = extern_library(node) != ""
+    signature := resolve_signature_types(node)
+    resolving_c_types = before
+    return signature
+
+fn resolve_signature_types(node: Node) -> Int:
     mut params: List[Int] := []
     mut ret := TID_VOID
     for child in node.children:
@@ -1203,7 +1217,7 @@ fn check_weak_field(fname: String, ftid: Int):
 # an imported module's internal channels stop working with no error. reject the
 # name instead of letting it shadow.
 fn is_reserved_type_name(name: String) -> Bool:
-    reserved := ["Int", "Float", "Bool", "String", "Bytes", "Void", "List", "Map", "Channel", "Task", "Mutex", "WaitGroup", "Semaphore", "AtomicInt", "Pointer"]
+    reserved := ["Int", "Float", "Bool", "String", "Bytes", "Void", "List", "Map", "Channel", "Task", "Mutex", "WaitGroup", "Semaphore", "AtomicInt", "Pointer", "Float32"]
     for r in reserved:
         if name == r:
             return true
@@ -8493,7 +8507,10 @@ fn check_memory_access(node: Node, method: String, written_types: List[Int], arg
     if written_types.len() != 1:
         report_error_with_fix("E221", method + " takes the type of the value, got " + written_types.len().to_string() + " types", "write it in brackets, such as " + method + "[UInt8](...)")
         return TID_ERR
+    before := resolving_c_types
+    resolving_c_types = true
     tid := resolve_type_implementation(written_types[0])
+    resolving_c_types = before
     if is_error_type(tid):
         return TID_ERR
     if not is_memory_type(tid):

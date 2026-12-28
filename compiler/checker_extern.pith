@@ -30,9 +30,20 @@ MACHINE_TYPES := {
     TID_VOID: "void"
 }
 
+## the name of C's `float`. it is a Float that takes 32 bits in memory and in calls.
+pub C_FLOAT := "Float32"
+
+## whether a type, as the program writes it, is C's `float`.
+pub fn is_c_float(type_idx: Int) -> Bool:
+    return get_node(type_idx).value == C_FLOAT
+
 # the machine type of a value, or "" when C can't have one of this type.
 fn machine_type(tid: Int) -> String:
     return MACHINE_TYPES.get_default(tid, "")
+
+# the machine type of a parameter or a result, from its type and how it is written.
+fn written_machine_type(tid: Int, type_idx: Int) -> String:
+    return if tid == TID_FLOAT and is_c_float(type_idx): "f32" else: machine_type(tid)
 
 ## whether a Pointer can read and write values of this type.
 pub fn is_memory_type(tid: Int) -> Bool:
@@ -58,7 +69,7 @@ pub fn check_extern_function(decl_idx: Int, param_types: List[Int], return_type:
         if part.kind != "param" or words.len() >= param_types.len():
             continue
         tid := param_types[words.len()]
-        word := machine_type(tid)
+        word := written_machine_type(tid, part.children[0])
         words.push(word)
         if is_error_type(tid):
             return
@@ -76,7 +87,7 @@ pub fn check_extern_function(decl_idx: Int, param_types: List[Int], return_type:
     if machine_type(return_type) == "":
         report_error_at(returns_idx, "E325", "C can't return a value of type " + type_text(return_type))
         return
-    signature := "{machine_type(return_type)} {words.join(" ")}".trim()
+    signature := "{written_machine_type(return_type, returns_idx)} {words.join(" ")}".trim()
     if record_extern_signature(name, signature) != signature:
         report_error_at_name(decl_idx, "E325", "the C function '" + name + "' is declared with other types elsewhere in the program")
 

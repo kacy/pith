@@ -11,7 +11,8 @@ use std::collections::HashMap;
 fn abi_param(ty: MachineType) -> Option<AbiParam> {
     let (bits, signed) = match ty {
         MachineType::Void => return None,
-        MachineType::Float => return Some(AbiParam::new(types::F64)),
+        MachineType::Float { bits: 32 } => return Some(AbiParam::new(types::F32)),
+        MachineType::Float { .. } => return Some(AbiParam::new(types::F64)),
         MachineType::Bool => (8, false),
         MachineType::Int { bits, signed } => (bits, signed),
     };

@@ -627,7 +627,11 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
         let ins = self.builder.ins();
         let word = match (result, function.result) {
             (None, _) => ins.iconst(types::I64, 0),
-            (Some(value), MachineType::Float) => ins.bitcast(types::I64, MemFlags::new(), value),
+            (Some(value), MachineType::Float { bits: 32 }) => {
+                let wide = ins.fpromote(types::F64, value);
+                self.builder.ins().bitcast(types::I64, MemFlags::new(), wide)
+            }
+            (Some(value), MachineType::Float { .. }) => ins.bitcast(types::I64, MemFlags::new(), value),
             (Some(value), MachineType::Int { bits: 64, .. }) => value,
             (Some(value), MachineType::Int { signed: true, .. }) => ins.sextend(types::I64, value),
             (Some(value), _) => ins.uextend(types::I64, value),

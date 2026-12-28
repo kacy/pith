@@ -85,8 +85,11 @@ pub(super) fn coerce_call_args(
         .map(|p| p.value_type)
         .collect();
     for (arg, ty) in args.iter_mut().zip(param_types) {
-        if ty == types::F64 {
+        if ty.is_float() {
             *arg = builder.ins().bitcast(types::F64, MemFlags::new(), *arg);
+            if ty == types::F32 {
+                *arg = builder.ins().fdemote(types::F32, *arg);
+            }
         } else if ty == types::I32 || ty == types::I16 || ty == types::I8 {
             *arg = builder.ins().ireduce(ty, *arg);
         }

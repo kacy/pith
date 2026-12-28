@@ -4,8 +4,9 @@
 # the program calls has an `extern` line with its machine types, and each library
 # they come from has a `link` line. both go at the end of the program.
 
-from ast import Node
+from ast import Node, get_node
 from checker import c_get_expr_type
+from checker_extern import is_c_float
 from checker_tables import extern_signature
 from ir_builder import ir_emit, ir_reg, ir_str
 from ir_primitives import ir_emit_call1, ir_emit_call2, ir_emit_call3
@@ -35,13 +36,13 @@ pub fn ir_extern_lines() -> List[String]:
         lines.push("link {library}")
     return lines
 
-# how many bits a type takes in memory
-fn ir_memory_bits(tid: Int) -> Int:
+# how many bits a value takes in the memory that `load` or `store` reaches
+fn ir_memory_bits(node: Node, tid: Int) -> Int:
     if tid == TID_BOOL or tid == TID_INT8 or tid == TID_UINT8:
         return 8
     if tid == TID_INT16 or tid == TID_UINT16:
         return 16
-    if tid == TID_INT32 or tid == TID_UINT32:
+    if tid == TID_INT32 or tid == TID_UINT32 or tid == TID_FLOAT and is_c_float(get_node(node.type_args).children[0]):
         return 32
     return 64
 
@@ -58,16 +59,17 @@ fn ir_emit_offset(node: Node, position: Int, hooks: IrEmitHooks) -> Int:
 
 fn ir_emit_memory_load(idx: Int, node: Node, address_r: Int, hooks: IrEmitHooks) -> Int:
     tid := c_get_expr_type(idx)
+    bits := ir_memory_bits(node, tid)
     offset_r := ir_emit_offset(node, 0, hooks)
     word_r := ir_reg()
-    ir_emit_call2(word_r, "pith_load_u{ir_memory_bits(tid)}", "int", address_r, offset_r)
+    ir_emit_call2(word_r, "pith_load_u{bits}", "int", address_r, offset_r)
     if tid == TID_BOOL:
         r := ir_reg()
         ir_emit("neq {r} {word_r} {ir_emit_zero()}")
         return r
     if tid == TID_FLOAT:
         r := ir_reg()
-        ir_emit_call1(r, "float_from_bits", "float", word_r)
+        ir_emit_call1(r, if bits == 32: "pith_float_from_bits32" else: "float_from_bits", "float", word_r)
         return r
     if tid == TID_INT8 or tid == TID_INT16 or tid == TID_INT32:
         return ir_wrap_to_tid(tid, word_r)
@@ -76,14 +78,15 @@ fn ir_emit_memory_load(idx: Int, node: Node, address_r: Int, hooks: IrEmitHooks)
 fn ir_emit_memory_store(node: Node, address_r: Int, hooks: IrEmitHooks) -> Int:
     value_idx := ir_method_call_arg_expr(node, 0)
     tid := c_get_expr_type(value_idx)
+    bits := ir_memory_bits(node, tid)
     mut value_r := hooks.emit_expr(value_idx)
     if tid == TID_FLOAT:
         word_r := ir_reg()
-        ir_emit_call1(word_r, "float_to_bits", "int", value_r)
+        ir_emit_call1(word_r, if bits == 32: "pith_float_to_bits32" else: "float_to_bits", "int", value_r)
         value_r = word_r
     offset_r := ir_emit_offset(node, 1, hooks)
     r := ir_reg()
-    ir_emit_call3(r, "pith_store_u{ir_memory_bits(tid)}", "void", address_r, offset_r, value_r)
+    ir_emit_call3(r, "pith_store_u{bits}", "void", address_r, offset_r, value_r)
     return r
 
 ## a method of a Pointer, which is a plain word.

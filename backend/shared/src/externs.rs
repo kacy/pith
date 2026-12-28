@@ -7,7 +7,7 @@
 pub enum MachineType {
     Void,
     Bool,
-    Float,
+    Float { bits: u8 },
     Int { bits: u8, signed: bool },
 }
 
@@ -17,7 +17,8 @@ impl MachineType {
         match word {
             "void" => Some(MachineType::Void),
             "bool" => Some(MachineType::Bool),
-            "f64" => Some(MachineType::Float),
+            "f32" => Some(MachineType::Float { bits: 32 }),
+            "f64" => Some(MachineType::Float { bits: 64 }),
             "i8" => int(8, true),
             "u8" => int(8, false),
             "i16" => int(16, true),
@@ -72,11 +73,11 @@ mod tests {
 
     #[test]
     fn extern_lines_give_the_machine_types() {
-        let found = ExternFunction::parse("extern f i32 i8 u16 f64 bool").unwrap().unwrap();
+        let found = ExternFunction::parse("extern f i32 i8 u16 f64 bool f32").unwrap().unwrap();
         assert_eq!(found.callee(), "c.f");
         assert_eq!(found.result, MachineType::Int { bits: 32, signed: true });
         assert_eq!(found.params[1], MachineType::Int { bits: 16, signed: false });
-        assert_eq!(found.params[2..], [MachineType::Float, MachineType::Bool]);
+        assert_eq!(found.params[2..], [MachineType::Float { bits: 64 }, MachineType::Bool, MachineType::Float { bits: 32 }]);
         assert!(ExternFunction::parse("call 1 f int 0").is_none());
         for bad in ["extern f", "extern f i128", "extern f i32 void"] {
             assert!(ExternFunction::parse(bad).unwrap().is_err(), "{bad}");

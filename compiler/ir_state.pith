@@ -414,6 +414,8 @@ pub mut ir_last_lambda_symbol := ""
 pub mut ir_rc_locals: List[String] := []
 ## RC kinds parallel to ir_rc_locals.
 pub mut ir_rc_local_kinds: List[String] := []
+## for each name bound so far, whether the release of its value can run a `drop`.
+pub mut ir_locals_may_drop: Map[String, Bool] := {}
 ## names the RC prologue could not track under a single kind.
 pub mut ir_untracked_rc_binds: List[String] := []
 ## pat_variant bindings proven borrowed from an unmodified boxed-enum parameter.
@@ -581,6 +583,7 @@ pub struct IrFuncFrame:
     pub borrowed_pat_binds: List[String]
     pub return_move_candidates: Set[String]
     pub return_moved_names: Set[String]
+    pub locals_may_drop: Map[String, Bool]
     pub shared_err_label: String
     pub shared_oob_label: String
     pub kinded_rc_binds: List[String]
@@ -657,6 +660,7 @@ fn ir_reset_func_body_globals():
     ir_local_lambda_targets = {}
     ir_rc_locals = []
     ir_rc_local_kinds = []
+    ir_locals_may_drop = {}
     ir_untracked_rc_binds = []
     ir_borrowed_pat_binds = []
     ir_return_move_candidates = {}
@@ -742,6 +746,7 @@ pub fn ir_enter_nested_func() -> IrFuncFrame:
         ir_borrowed_pat_binds,
         ir_return_move_candidates,
         ir_return_moved_names,
+        ir_locals_may_drop,
         ir_shared_err_label,
         ir_shared_oob_label,
         ir_kinded_rc_binds,
@@ -833,6 +838,7 @@ pub fn ir_leave_nested_func(saved: IrFuncFrame):
     ir_borrowed_pat_binds = saved.borrowed_pat_binds
     ir_return_move_candidates = saved.return_move_candidates
     ir_return_moved_names = saved.return_moved_names
+    ir_locals_may_drop = saved.locals_may_drop
     ir_shared_err_label = saved.shared_err_label
     ir_shared_oob_label = saved.shared_oob_label
     ir_kinded_rc_binds = saved.kinded_rc_binds

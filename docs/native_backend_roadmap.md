@@ -76,8 +76,8 @@ repository. The static count checker, `backend/shared/pith/`, moved in the same 
 
 What is still in Rust:
 
-- The Cranelift backend, and the closure passes and dead code removal that it uses.
-- The final link with the runtime.
+- The Cranelift backend.
+- Parsing and validating the IR for the Cranelift backend, and the final link with the runtime.
 - The runtime's object layouts and function table. `backend/llvm/src/handoff.rs` writes
   them to files that the LLVM backend reads.
 

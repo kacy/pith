@@ -9,8 +9,8 @@ and produces faster code. `pith build --release` uses LLVM.
 | Folder | Written in | What it holds |
 |---|---|---|
 | `compiler/` | Pith | frontend, tools, import resolution, type checker, concurrency analyses, and IR emitter |
-| `backend/ir/` | Pith | the package that reads IR instructions into values, for the count checker and the LLVM backend |
-| `backend/shared/src/` | Rust | what does not depend on a code generator: IR parsing, dead code removal, closure optimization, build options, linking, and the static count checker in Rust |
+| `backend/ir/` | Pith | the package for work on the IR: reading its instructions, dead code removal and the closure passes. `ir_driver`, the count checker and the LLVM backend use it |
+| `backend/shared/src/` | Rust | what does not depend on a code generator: IR parsing and validation, build options, linking, and the table of runtime functions |
 | `backend/shared/pith/` | Pith | the static count checker that `PITH_CHECK_COUNTS` runs |
 | `backend/cranelift/` | Rust | Cranelift code generation and its passes |
 | `backend/llvm/pith/` | Pith | the LLVM backend: it writes LLVM modules as text and runs the LLVM tools |
@@ -43,7 +43,7 @@ End to end, that is:
 pith source (.pith)
   -> self-hosted frontend: lex, parse, check, sharing/lock-order lint
   -> self-hosted IR emitter (ir_emitter.pith / ir_module_emit.pith / ir_lower.pith DAG) -> text IR
-  -> backend/shared/ (parse text IR, prune dead code, optimize closures)
+  -> backend/ir/, also in ir_driver (remove dead code, take closures apart) -> finished text IR
   -> one of
        backend/cranelift/ (text IR -> Cranelift IR -> machine code)
        backend/llvm/ (text IR -> LLVM modules -> clang, opt and llc in parallel -> ld -r)
@@ -97,11 +97,10 @@ lower layer needs to invoke expression lowering:
 
 ### 3. Backends & CLI (`backend/shared/`, `backend/cranelift/`, `backend/llvm/`, `cli/`)
 
-- **Shared contract modules (`backend/shared/src/`)**: `ir_symbols.rs` (all `__*` IR naming conventions), `options.rs` (centralized `PITH_*` env knobs), `linker.rs`, `runtime_table.rs` (generated from `runtime/abi/runtime_functions.txt`, with O(log N) binary lookup), `count_facts.rs` (`runtime_ownership.txt` as the count checker reads it), `loop_calls.rs` (what the runtime calls in a loop do to its handles)
-- **Shared IR passes (`backend/shared/src/`)**: `ir.rs` (text IR parser & structural validator), `dce.rs` (reachability pruning), `closure_opt/{mod,inline,stack_promote,devirt,scalar_replace,ir_cfg}.rs`
+- **Shared contract modules (`backend/shared/src/`)**: `ir.rs` (text IR parser & structural validator), `ir_symbols.rs` (all `__*` IR naming conventions), `options.rs` (centralized `PITH_*` env knobs), `linker.rs`, `runtime_table.rs` (generated from `runtime/abi/runtime_functions.txt`, with O(log N) binary lookup), `count_facts.rs` (`runtime_ownership.txt` as the count checker reads it), `loop_calls.rs` (what the runtime calls in a loop do to its handles)
 - **Cranelift lowering (`backend/cranelift/src/ir_consumer/`)**: `module.rs` (data/func declarations, startup prologue), `inliner.rs` (inlining & parallel Cranelift compilation), `symtab.rs`, `lower/{mod,calls,memory}.rs`, `arith.rs`, `ir_values.rs`, `fast_paths/{mod,bytes,cfg,closure,cstring,list,structs}.rs`, `passes/{mod,nonneg,scans}.rs`, `post_passes/{mod,counted_loop,float_regs,handle_checks,loop_bce,loop_hoist,loop_overflow,loop_poll,range_check,select_fold,stack_slot_elim}.rs`, `instrumentation.rs`
-- **LLVM lowering (`backend/llvm/`)**: `pith/`, which `backend/llvm/README.md` describes file by file. It has its own form of the closure passes (`closures.pith`, `copies.pith`, `flow.pith`) and of the reachability pruning (`reach.pith`). In `src/`, `handoff.rs` & `runtime_info.rs` write the runtime's layout and function table to files for it, `prelude.ll` holds the runtime fast paths as LLVM IR, and `tools.rs` finds LLVM
-- **IR instructions in Pith (`backend/ir/ir.pith`)**: the `Instruction` enum, its reader, and which registers each instruction reads and writes. Both Pith programs depend on it as a package
+- **LLVM lowering (`backend/llvm/`)**: `pith/`, which `backend/llvm/README.md` describes file by file. In `src/`, `handoff.rs` & `runtime_info.rs` write the runtime's layout and function table to files for it, `prelude.ll` holds the runtime fast paths as LLVM IR, and `tools.rs` finds LLVM
+- **IR package in Pith (`backend/ir/`)**: `ir.pith` (the `Instruction` enum, its reader, and which registers each instruction reads and writes), `functions.pith` (a program's text, cut into functions and declarations), and the passes that `ir_driver` runs last: `finish.pith` with `reach` (dead code removal), `closures`, `copies` and `flow` (the closure passes)
 - **Static count checker (`backend/shared/pith/`)**: `count_checker.pith` (the program), `marked_ir.pith` & `facts.pith` (what it reads), `blocks.pith`, `balance.pith` with `function_check`, `domain`, `transfer`, `boundaries` & `join`, `borrows.pith` with `writes`, `untagged_stores.pith`, `report.pith`
 - **Native program (`cli/src/`)**: `main.rs` (`compile`, `build-ir`, and starting `pith_main` for everything else), `driver.rs` (`ir_driver` discovery, ABI staleness & bootstrap seed handling), `pith_program.rs` (finds and builds the command line, the LLVM backend and the count checker, which are Pith programs), `count_check.rs` (`PITH_CHECK_COUNTS`), `pipeline.rs` (object emission & linking), `toolchain.rs`, `temp_run.rs`
 

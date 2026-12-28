@@ -22,10 +22,15 @@ There are two kinds of line: **declarations** that set up the module (strings,
 functions, structs, globals) and **instructions** that make up a function body.
 The consumer reads the whole file in two passes. The first declares every
 function and piece of data so calls can resolve regardless of order, and the
-second compiles each function body. When a `main` function is present, a
-reachability pass runs before pass 1 so only live functions, live globals, live
-cycle-collector tracer registrations, and deduplicated live string literals are
-declared and compiled.
+second compiles each function body.
+
+`ir_driver` finishes the IR before the consumer reads it
+(`backend/ir/finish.pith`). With `--live`, it writes only the functions that `main`
+and the startup functions can reach, with the globals, the string literals and the
+cycle-collector registrations that those functions use. The declarations come
+first. A program without a `main` keeps every function. With `--optimize`, it also
+runs the [closure passes](#closure-passes). Without either option,
+`ir_driver --combined` writes everything that the emitter makes.
 
 Values inside a body live in **registers**, written as bare integers (`1`, `2`,
 `8`). A register is assigned once by the instruction that produces it and read
@@ -291,12 +296,9 @@ closure_stack REG NAME      the same closure, built in a stack slot of the
                             with a count, and for a lambda passed to a
                             parameter the callee only calls, which holds
                             its counted captures without a count. the
-                            backend's pre-lowering `closure_opt` pass also
-                            inlines small closure factories/combinators,
-                            promotes non-escaping uncounted `closure_ref`s
-                            to `closure_stack`, devirtualizes monomorphic
-                            `callc` sites, and scalar-replaces inlined
-                            stack closures.
+                            closure passes also turn a `closure_ref` into
+                            one of these when its closure does not escape
+                            and holds no counts.
 tuple_stack REG N           REG = a struct of N fields in a stack slot of the
                             current frame, with the header pith_struct_alloc
                             writes. never released: the emitter uses it for
@@ -323,6 +325,22 @@ loc LINE                    sets the current 1-based source line for subsequent
                             count-check passes. a back end writes them to the
                             static `.rodata` line table that stack traces read.
 ```
+
+## Closure passes
+
+A backend can't see through a call to a closure, so `ir_driver --optimize` rewrites
+the IR of functions that make or call closures (`backend/ir/closures.pith` and
+`backend/ir/copies.pith`):
+
+- It copies small functions with no jumps into their callers: those that make a
+  closure or take one, lambdas, and arithmetic of a few lines.
+- A `closure_ref` becomes a `closure_stack` when the closure does not outlive the
+  function and holds no counts.
+- A `callc` becomes a `call` when only one lambda can be in the register.
+- A closure whose every use is in sight goes away. Its captures become variables.
+
+`pith` asks for `--optimize`, or for `--live` when `PITH_INLINE=0`, `PITH_SANITIZE`
+or `PITH_QUARANTINE` is set, so that those builds keep every access to a closure.
 
 ## Count marks
 
@@ -373,11 +391,10 @@ case, and `runtime/abi/runtime_ownership.txt` says how; `build.rs`
 refuses a runtime function without a row there.
 
 `PITH_CHECK_COUNTS=1 pith build file.pith` also runs the count checker
-(`backend/shared/pith/`) on the marked IR before either
-backend reads it. It prints, on stderr, how many functions balance,
-how many don't, and how many it couldn't settle, with each unbalanced
-function and the instruction that made the count in question. It checks three
-rules:
+(`backend/shared/pith/`) on the marked IR, before `ir_driver` finishes it and a
+backend reads it. It prints, on stderr, how many functions balance, how many don't,
+and how many it couldn't settle, with each unbalanced function and the instruction
+that made the count in question. It checks three rules:
 
 - Balance: on every path, each count a function takes is given up exactly
   once, by a release, a store into a holder, or the return.
@@ -489,9 +506,9 @@ protect operands and `match` names. Each built 940 programs, which ran with
 checker flagged every one of those programs. This leaves out one test that prints its
 own peak memory use, because that number changes from run to run.
 
-Marks generate no code. The consumer drops every `mark` line before its first
-pass, so a mark can't split a pattern its rewrites match, and a build with
-marks produces the same object code as one without. Without the variable, no
+Marks generate no code. `ir_driver` drops every `mark` line when it finishes the IR,
+before the closure passes, so a mark can't split a pattern that a pass matches, and a
+build with marks produces the same object code as one without. Without the variable, no
 marks are written, and the dumped IR and the bootstrap seed are unchanged.
 
 ## The type vocabulary
@@ -697,11 +714,10 @@ regardless. The LLVM back end makes its own (see
 `pith_int_to_float`, `pith_int_leading_zeros` via `clz`,
 `pith_int_trailing_zeros` via `ctz`, `sqrt`, `pith_abs`, `min`, `max`, `clamp`)
 as fast paths, falling back to the runtime helper when needed. Inlining,
-parallel Cranelift function compilation, post-lowering CLIF passes (including
-`loop_bce`, `loop_overflow`, and `loop_poll`), and low-level closure
-specialization (`closure_opt`) are the back end's job; language-level type
-dispatch, stdlib fusion, and optional-pair selection live in the self-hosted
-front end.
+parallel Cranelift function compilation, and post-lowering CLIF passes (including
+`loop_bce`, `loop_overflow`, and `loop_poll`) are the back end's job; language-level
+type dispatch, stdlib fusion, and optional-pair selection live in the self-hosted
+front end. The closure passes run between the two.
 
 The two strict getters, what `bytes[i]` and `xs[i]` lower to, keep their abort
 semantics through the fallback. The inline path performs the runtime's own

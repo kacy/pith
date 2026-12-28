@@ -10,7 +10,7 @@ from checker_diagnostics import checker_current_file_path, checker_is_reporting,
 from checker_tables import c_get_expr_type, called_declaration, definition_of_contains, definition_of_get, field_write_key, interface_implementer_tids, is_interface_value_type, is_runtime_buffer_type
 from errors import Diagnostic
 from scope import get_scope_return_type, binding_module_of_decl, lookup_binding_decl_node_in_module
-from types import get_type_info, get_type_name, is_error_type, is_none_type, TID_BYTES, TID_STRING
+from types import get_type_info, get_type_name, is_error_type, is_none_type, shown_type, TID_BYTES, TID_STRING
 
 # the methods that change a list, a map or a set in place
 pub COLLECTION_MUTATORS := ",push,pop,insert,remove,take,clear,set,sort,sort_by,reverse,extend,append,truncate,remove_at,push_front,pop_front,swap,fill,retain,drain,add,discard,put,get_or_insert,"
@@ -385,7 +385,7 @@ pub fn buffer_path(tid: Int, seen: Map[Int, Bool]) -> String:
                 continue
             inner := buffer_path(impl_tid, seen)
             if inner != "":
-                return join_buffer_path(get_type_name(impl_tid), inner)
+                return join_buffer_path(shown_type(impl_tid), inner)
         return ""
     for fname, i in info.fields:
         if struct_field_guards.contains_key(tid.to_string() + "." + fname) or struct_field_frozen.contains_key(tid.to_string() + "." + fname):
@@ -567,7 +567,7 @@ fn reassigned_counted_field(tid: Int, seen: Map[Int, Bool]) -> (String, String):
         for impl_tid in interface_implementer_tids(info.name):
             found := reassigned_counted_field(impl_tid, seen)
             if found.0 != "":
-                return (get_type_name(impl_tid) + "." + found.0, found.1)
+                return (shown_type(impl_tid) + "." + found.0, found.1)
         return none_found
     for fname, i in info.fields:
         fkey := "{tid}.{fname}"
@@ -609,12 +609,12 @@ pub fn capture_refusal(tid: Int) -> String:
     mut seen: Map[Int, Bool] := {}
     path := buffer_path(tid, seen)
     if path == ".":
-        return "a " + get_type_name(tid) + " holding a collection"
+        return "a " + shown_type(tid) + " holding a collection"
     if path != "":
-        return "a " + get_type_name(tid) + " whose field '" + path + "' is a collection outside a `guard` block"
+        return "a " + shown_type(tid) + " whose field '" + path + "' is a collection outside a `guard` block"
     reassigned := reassigned_field_of(tid)
     if reassigned != "":
-        return "a " + get_type_name(tid) + " whose field " + reassigned
+        return "a " + shown_type(tid) + " whose field " + reassigned
     return ""
 
 ## whether a struct type's field is declared `frozen`
@@ -640,7 +640,7 @@ pub fn shared_field_errors() -> List[Diagnostic]:
         if bp != "":
             node := get_node(site.at)
             if site.code == "E248":
-                out.push(Diagnostic("error", "E248", site.lead + " this " + get_type_name(site.tid) + ": its field '" + bp + "' is a collection outside a `guard` block, and both threads would reach the same buffer", site.file, node.line, node.col, "move the field into a `guard` block, or hand over a copy built in the call"))
+                out.push(Diagnostic("error", "E248", site.lead + " this " + shown_type(site.tid) + ": its field '" + bp + "' is a collection outside a `guard` block, and both threads would reach the same buffer", site.file, node.line, node.col, "move the field into a `guard` block, or hand over a copy built in the call"))
             else:
                 out.push(Diagnostic("error", site.code, site.lead + ", and its field '" + bp + "' is a shared buffer that outlives the lock", site.file, node.line, node.col, "copy what is needed inside the block, or move the field into a `guard` block"))
             continue
@@ -653,7 +653,7 @@ pub fn shared_field_errors() -> List[Diagnostic]:
         field := segments[segments.len() - 1]
         node := get_node(site.at)
         if site.code == "E248":
-            out.push(Diagnostic("error", "E248", site.lead + " this " + get_type_name(site.tid) + ": its field '" + found.0 + "' is reassigned at " + written_at + ", and a write while the other task reads it frees the value being read", site.file, node.line, node.col, "move '" + field + "' into a `guard` block, stop reassigning it once the value is built, or hand over a copy built in the call"))
+            out.push(Diagnostic("error", "E248", site.lead + " this " + shown_type(site.tid) + ": its field '" + found.0 + "' is reassigned at " + written_at + ", and a write while the other task reads it frees the value being read", site.file, node.line, node.col, "move '" + field + "' into a `guard` block, stop reassigning it once the value is built, or hand over a copy built in the call"))
         else:
             out.push(Diagnostic("error", site.code, site.lead + ", and its field '" + found.0 + "' is reassigned at " + written_at + ", so a write under the lock frees the value read after the block", site.file, node.line, node.col, "copy what is needed inside the block, move '" + field + "' into a `guard` block, or stop reassigning it once the value is built"))
     for lsite in locked_path_field_sites:

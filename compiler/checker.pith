@@ -18,8 +18,9 @@
 # code does not follow it.
 
 from types import TypeInfo, ti_struct, ti_enum, ti_function, ti_optional, ti_result, ti_tuple, ti_list, ti_map, ti_task, add_type_info, set_type_info, register_type_name, register_qualified_type_name, lookup_type_id, lookup_qualified_type_id, lookup_entry_type_id, get_type_info, get_type_name, is_numeric_type, is_integer_type, is_error_type, is_none_type, initialize_type_table, TypeTableSnapshot, take_type_table_snapshot, restore_type_table_snapshot, TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, TID_ERR, TID_NONE, TID_POINTER, type_text
+from type_names import type_name_in, written_name
 from scope import reset_scope_arena, create_scope, binding_is_captured_past, define_binding, define_binding_at, lookup_binding, lookup_binding_index, lookup_binding_decl_node, binding_module_of_decl, lookup_binding_decl_node_in_module, binding_is_module_level, binding_is_local, set_binding_type_at, lookup_binding_owned_by, lookup_binding_index_preferring, binding_type_at, binding_decl_node_at, module_declared_top_level, set_defining_module, is_binding_mutable, get_scope_return_type, is_in_loop_scope, create_function_scope, create_loop_scope, ScopeSnapshot, take_scope_snapshot, restore_scope_snapshot
-from ast import Node, add_node, get_node, node_kind, node_value, node_child_count, node_child, append_node_child, rewrite_node, discard_arm_values, from_import_names, from_import_name_aliases, from_import_alias_receiver, unwrap_tail_match, binding_name, extern_library, strip_generic_params
+from ast import Node, add_node, get_node, set_node_value, node_kind, node_value, node_child_count, node_child, append_node_child, rewrite_node, discard_arm_values, from_import_names, from_import_name_aliases, from_import_alias_receiver, unwrap_tail_match, binding_name, extern_library, strip_generic_params
 from errors import Diagnostic, has_errors
 from lexer import int_literal_magnitude
 from checker_modules import module_generic_target_name, module_default_alias, module_import_target_name, split_qualified_name, split_variant_pattern_name
@@ -1388,7 +1389,7 @@ fn resolve_impl_target_base(type_node: Node, validate: Bool) -> String:
         parts := split_qualified_name(type_node.value)
         if parts.0.len() > 0 and module_aliases.contains_key(parts.0):
             mkey := module_generic_target_name(module_aliases[parts.0], parts.1)
-            if generic_declaration_map.contains_key(mkey):
+            if generic_declaration_map.contains_key(mkey) or lookup_qualified_type_id(module_aliases[parts.0], parts.1) >= 0:
                 return parts.1
     return get_type_node_name(type_node)
 
@@ -5662,7 +5663,7 @@ fn check_config_decode_call(index_node: Node, arg_indices: List[Int], scope_id: 
         report_error("E219", "config.decode target must be a struct, got " + type_text(target_tid))
         return TID_ERR
 
-    cfg_tid := lookup_type_id("Config")
+    cfg_tid := lookup_type_id(type_name_in("std.config", "Config"))
     if cfg_tid < 0:
         report_error("E202", "unknown type: Config")
         return TID_ERR
@@ -5688,7 +5689,7 @@ fn check_config_decode_call(index_node: Node, arg_indices: List[Int], scope_id: 
             if not json_decode_field_supported(field_tid):
                 report_error("E219", "config.decode does not support field '" + field_name + "' of type " + type_text(field_tid))
                 return TID_ERR
-    err_tid := lookup_type_id("ConfigError")
+    err_tid := lookup_type_id(type_name_in("std.config", "ConfigError"))
     if err_tid < 0:
         report_error("E202", "unknown type: ConfigError")
         return TID_ERR
@@ -5821,7 +5822,7 @@ fn check_config_file_decode_call(index_node: Node, arg_indices: List[Int], scope
             if not json_decode_field_supported(field_tid):
                 report_error("E219", "config typed file decode does not support field '" + field_name + "' of type " + type_text(field_tid))
                 return TID_ERR
-    err_tid := lookup_type_id("ConfigError")
+    err_tid := lookup_type_id(type_name_in("std.config", "ConfigError"))
     if err_tid < 0:
         report_error("E202", "unknown type: ConfigError")
         return TID_ERR
@@ -6849,7 +6850,7 @@ fn infer_subst_from_bounds(decl_node: Node, generic_params: List[String]):
                 concrete_name := extract_base_type_name(get_type_name(concrete_tid))
                 for bound_idx in cn.children:
                     bound_node := get_node(bound_idx)
-                    iface_base := iface_type_base_name(bound_node)
+                    iface_base := name_without_module(iface_type_base_name(bound_node))
                     bound_arg_names := iface_type_arg_names(bound_node)
                     impl_key := concrete_name + "\t" + iface_base
                     if impl_interface_args.contains_key(impl_key):
@@ -6880,10 +6881,16 @@ fn check_type_parameter_bounds(decl_node_idx: Int, subst_map: Map[String, Int]) 
             if subst_map.contains_key(param_name):
                 inferred_tid := subst_map[param_name]
                 type_name := get_type_name(inferred_tid)
+# `Codec[Int]` for `alias.Codec[Int]`. an interface is filed under its own name,
+# and the bound may come from a module whose aliases this one doesn't have.
+fn name_without_module(name: String) -> String:
+    dot := extract_base_type_name(name).last_index_of(".")
+    return name.substring(dot + 1, name.len())
+
                 # walk bound children (each is a type node for an interface)
                 for bound_idx in cn.children:
                     bound_node := get_node(bound_idx)
-                    iface_name := get_type_node_name_with_substitution(bound_node, subst_map)
+                    iface_name := name_without_module(get_type_node_name_with_substitution(bound_node, subst_map))
                     if has_interface_declaration(iface_name) == false:
                         report_error("E226", "unknown interface '" + iface_name + "' in bound for '" + param_name + "'")
                         ok = false
@@ -9976,13 +9983,8 @@ fn check_variant_pattern_match(pat_idx: Int, pat: Node, expected_type: Int, scop
     parts := split_variant_pattern_name(pat.value)
     if parts.1.len() == 0:
         return
-    type_name := parts.0
+    mut type_name := parts.0
     variant_name := parts.1
-    mut enum_tid := resolve_type_name_module_scoped(type_name)
-    if enum_tid < 0 and not type_name.contains("."):
-        enum_tid = lookup_type_id(type_name)
-    if enum_tid < 0 and type_name.contains("."):
-        enum_tid = resolve_type_by_module_basename(type_name)
     # a variant pattern also matches one layer of optional enum (`Shape.Circle(r)`
     # against `Shape?`), matching `if let`. do not unwrap `Shape??`.
     mut target_type := expected_type
@@ -10000,6 +10002,18 @@ fn check_variant_pattern_match(pat_idx: Int, pat: Node, expected_type: Int, scop
     if target_type >= 0:
         einfo := get_type_info(target_type)
         if einfo.kind == "enum" and generic_pattern_names_base(type_name, extract_base_type_name(einfo.name)):
+    mut enum_tid := resolve_type_name_module_scoped(type_name)
+    if enum_tid < 0 and target_type >= 0 and not type_name.contains("."):
+        # the subject's enum needs no import to be matched. write its own name
+        # into the pattern, which another module's enum may share
+        subject_enum := extract_base_type_name(get_type_info(target_type).name)
+        if written_name(subject_enum) == type_name and subject_enum != type_name:
+            type_name = subject_enum
+            set_node_value(pat_idx, type_name + "." + variant_name)
+    if enum_tid < 0 and not type_name.contains("."):
+        enum_tid = lookup_type_id(type_name)
+    if enum_tid < 0 and type_name.contains("."):
+        enum_tid = resolve_type_by_module_basename(type_name)
             enum_tid = target_type
     if enum_tid < 0:
         report_error_at(pat_idx, "E202", "unknown type: " + type_name)

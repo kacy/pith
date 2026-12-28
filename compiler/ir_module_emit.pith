@@ -5,6 +5,7 @@ from ast import Node, extern_library, get_node
 import std.time as time
 from checker import c_argument_widens_to_optional, c_argument_widens_to_result, c_check_method_body_for, c_check_method_specialization, c_check_specialization, c_result_widening_target, collect_generic_parameter_names, decode_tid_list, enum_instance_base_name, enum_instance_tids, enum_instance_type_args, get_generic_declaration_index, has_generic_declaration, struct_instance_base_name, struct_instance_tids, struct_instance_type_args
 from types import get_type_name, lookup_type_id
+from type_names import written_names
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind, ir_unwrap_pub_child, ir_unwrap_pub_node
 from ir_common import ir_base_decl_name, ir_collect_bind_parts, ir_root_items
 from ir_builder import ir_builder_lines, ir_claim_preseed_error_strings, ir_claim_string_root, ir_emit, ir_emit_func_meta, ir_emit_string_table, ir_intern_file, ir_reg, ir_str, TEST_ERROR_VALUE
@@ -25,7 +26,8 @@ from ir_metadata_collect import ir_collect_root_import_metadata, ir_collect_root
 from ir_lower import ir_block, ir_defer_emit_to_function_frame, ir_emit_value_for_target, ir_expr
 from ir_alpha_rename import ir_alpha_rename_fn, ir_alpha_rename_module, ir_alpha_undo
 
-fn ir_display_name(bare: String) -> String:
+fn ir_display_name(name: String) -> String:
+    bare := written_names(name)
     if ir_current_module_path.len() > 0:
         return ir_current_module_path + "." + bare
     return bare
@@ -298,7 +300,7 @@ fn ir_emit_generic_specialization(key: String):
         spec_base = ir_active_generic_module_path + "." + spec_base
     elif ir_current_module_path.len() > 0:
         spec_base = ir_current_module_path + "." + spec_base
-    spec_disp := spec_base + "[" + concrete_types.join(", ") + "]"
+    spec_disp := written_names(spec_base + "[" + concrete_types.join(", ") + "]")
     ir_current_func_display_name = spec_disp
     ir_emit_func_meta(spec_name, spec_file_id, ir_decl_def_line(decl_node), spec_disp)
     if owner_type.len() > 0:

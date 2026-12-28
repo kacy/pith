@@ -10,8 +10,9 @@ from parser import parse_with_file, parser_diagnostics, parser_has_errors
 from ast import reset_arena, get_node, node_count, truncate_arena, take_nodes_from, append_relocated_nodes
 from driver import init_driver, begin_driver, resolve_imports, resolve_import_list, respell_imports, find_imports, import_positions, record_entry_node_range, dr_read_source, get_driver_parse_diagnostics, driver_has_parse_errors, get_resolved_module_path, get_resolved_module_file, set_source_overlay, clear_source_overlays, file_for_node, import_timing_line, import_module_timings, walk_module_files, walk_is_unchanged, DriverSnapshot, take_driver_snapshot, restore_driver_snapshot
 from checker import initialize_checker, set_checker_module_path, set_checker_file_path, c_run_module, get_definition_of, CheckerSnapshot, take_checker_snapshot, restore_checker_snapshot
-from errors import Diagnostic
+from errors import Diagnostic, has_errors
 from sharing_lint import add_sharing_errors
+from type_names import separate_entry_types, separate_import_types
 import std.time as time
 
 # where the last run's wall time went, in milliseconds per phase. the
@@ -174,6 +175,7 @@ fn same_imports(imports: List[String]) -> Bool:
 ## check every imported module root in dependency order, recording per-module
 ## check timings. shared by the cached pipeline, plain pipeline, and ir_driver.
 pub fn check_import_roots(import_roots: List[Int]):
+    separate_import_types(import_roots, import_roots.map(fn(root: Int) => get_resolved_module_path(root)))
     for imp_root in import_roots:
         module_file := get_resolved_module_file(imp_root)
         set_checker_module_path(get_resolved_module_path(imp_root))
@@ -189,6 +191,7 @@ fn check_entry(path: String, root: Int, import_roots: List[Int], resolved: Int, 
     set_checker_module_path("")
     set_checker_file_path(path)
     entry_started := time.mono_nanos()
+    separate_entry_types(root)
     mut diags := c_run_module(root)
     if run_sharing:
         diags = add_sharing_errors(diags, root, path, import_roots)
@@ -502,6 +505,21 @@ test "closure cache misses when the entry's import list changes":
     assert_eq(second.diags.len(), 0)
     assert_eq(second.import_roots.len(), 2)
     assert_eq(file_for_node(second.import_roots[1]), "__cache3_b.pith")
+    clear_closure_cache()
+    clear_source_overlays()
+
+test "closure cache tells an entry type from an imported one of the same name":
+    set_source_overlay("__cache4_util.pith", "pub struct Item:\n    pub label: String\n\npub fn make() -> Item:\n    return Item(\"a\")\n")
+    enable_closure_cache()
+    uses := "fn main():\n    print(__cache4_util.make().label + Item(1).count.to_string())\n"
+    # the first check of the entry fills the cache, and the others answer from
+    # it as the entry's own Item comes, goes and comes back
+    for declared in [true, false, true]:
+        own := if declared: "struct Item:\n    count: Int\n\n" else: ""
+        set_source_overlay("__cache4_main.pith", "import __cache4_util\n\n" + own + uses)
+        outcome := run_check_pipeline("__cache4_main.pith")!
+        assert(outcome.parse_ok and outcome.import_ok)
+        assert_eq(has_errors(outcome.diags), not declared)
     clear_closure_cache()
     clear_source_overlays()
 

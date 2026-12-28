@@ -303,9 +303,10 @@ pub(crate) const MAX_HEAD_FRAMES: usize = 48;
 /// Maximum number of bottom frames retained when a deep stack overflows the
 /// head buffer (e.g. mutual recursion), keeping `main` / task entry visible.
 pub(crate) const MAX_TAIL_FRAMES: usize = 8;
-/// Upper bound on frame-pointer steps walked per capture (covers deep stacks
-/// up to ~64 MiB while staying bounded against corrupted chains).
-const MAX_WALK_STEPS: usize = 2_000_000;
+/// Upper bound on frame-pointer steps walked per capture. It covers a 64 MiB
+/// stack of the smallest frames, 16 bytes, and stays bounded against corrupted
+/// chains.
+const MAX_WALK_STEPS: usize = 64 * 1024 * 1024 / 16;
 
 /// Fixed-size, stack-allocated captured backtrace (zero heap allocations).
 #[derive(Clone, Copy)]

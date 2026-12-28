@@ -103,7 +103,9 @@ impl Sources {
     /// debug info.
     pub fn tables(&self, assembly: &str, at: usize, modules: usize) -> String {
         let mut out = String::with_capacity(assembly.len());
-        let mut tables = Tables::new(self);
+        let format = Format::of(assembly);
+        let (begins, ends) = (format!("{}func_begin", format.label), format!("{}func_end", format.label));
+        let mut tables = Tables::new(self, format);
         // the comment of the last `.loc`, until some code needs it
         let mut pending = "";
         let mut debug = false;
@@ -111,7 +113,7 @@ impl Sources {
             let code = line.trim_start();
             if code.starts_with('.') {
                 if code.starts_with(".section") {
-                    debug = code.contains(".debug_");
+                    debug = code.contains(".debug_") || code.contains("__DWARF,");
                 } else if matches!(code, ".text" | ".data" | ".bss") {
                     debug = false;
                 }
@@ -120,16 +122,16 @@ impl Sources {
                 continue;
             }
             if code.starts_with(".loc") {
-                pending = code.split_once("# ").or(code.split_once("// ")).map_or("", |(_, comment)| comment);
+                pending = ["# ", "// ", "; "].iter().find_map(|sign| code.split_once(sign)).map_or("", |(_, comment)| comment);
                 continue;
             }
             if code.starts_with(".file") && code[5..].trim_start().starts_with(|c: char| c.is_ascii_digit()) {
                 continue;
             }
-            if let Some(n) = code.strip_prefix(".Lfunc_begin").and_then(|n| n.strip_suffix(':')) {
+            if let Some(n) = code.strip_prefix(&begins).and_then(|n| n.strip_suffix(':')) {
                 tables.begin(n);
                 pending = "";
-            } else if code.starts_with(".Lfunc_end") {
+            } else if code.starts_with(&ends) {
                 tables.end();
             } else if !pending.is_empty() && stops(code) {
                 if let Some(label) = tables.mark(pending) {
@@ -152,6 +154,42 @@ fn stops(code: &str) -> bool {
     op.starts_with("call") || matches!(op, "bl" | "blr" | "ud2" | "udf")
 }
 
+/// The names an object format has for what the tables need.
+struct Format {
+    /// what starts a label that stays out of the object
+    label: &'static str,
+    /// what the assembler has before the name of an LLVM global
+    global: &'static str,
+    hidden: &'static str,
+    /// the section for data with addresses in it, and the one for other constants
+    addresses: &'static str,
+    constants: &'static str,
+}
+
+const ELF: Format = Format {
+    label: ".L",
+    global: "",
+    hidden: ".hidden",
+    addresses: ".data.rel.ro,\"aw\",@progbits",
+    constants: ".rodata,\"a\",@progbits",
+};
+
+const MACH_O: Format =
+    Format { label: "L", global: "_", hidden: ".private_extern", addresses: "__DATA,__const", constants: "__TEXT,__const" };
+
+impl Format {
+    /// The format of some assembly, which its first section shows.
+    fn of(assembly: &str) -> &'static Format {
+        let first = assembly.lines().find(|line| line.starts_with("\t.section") || line.starts_with("\t.text"));
+        if first.is_some_and(|line| line.contains("__TEXT,")) { &MACH_O } else { &ELF }
+    }
+
+    /// The assembler's name for the descriptor of module `at`.
+    fn descriptor(&self, at: usize) -> String {
+        descriptor(at).replacen('"', &format!("\"{}", self.global), 1)
+    }
+}
+
 /// The number a `.loc` comment starts with, and what follows it.
 fn number(text: &str) -> Option<(u32, &str)> {
     let end = text.find(|c: char| !c.is_ascii_digit()).unwrap_or(text.len());
@@ -168,6 +206,7 @@ struct Symbol {
 
 struct Tables<'a> {
     sources: &'a Sources,
+    format: &'static Format,
     symbols: Vec<Symbol>,
     open: bool,
     /// for each entry, the place at its label
@@ -178,8 +217,8 @@ struct Tables<'a> {
 }
 
 impl<'a> Tables<'a> {
-    fn new(sources: &'a Sources) -> Self {
-        Tables { sources, symbols: Vec::new(), open: false, lines: Vec::new(), places: Vec::new(), numbers: HashMap::new() }
+    fn new(sources: &'a Sources, format: &'static Format) -> Self {
+        Tables { sources, format, symbols: Vec::new(), open: false, lines: Vec::new(), places: Vec::new(), numbers: HashMap::new() }
     }
 
     fn begin(&mut self, label: &str) {
@@ -217,7 +256,7 @@ impl<'a> Tables<'a> {
             return None;
         }
         self.lines.push(place);
-        Some(format!(".Lpith_at{}", self.lines.len() - 1))
+        Some(format!("{}pith_at{}", self.format.label, self.lines.len() - 1))
     }
 
     fn write(&self, out: &mut String, at: usize, modules: usize) {
@@ -235,47 +274,48 @@ impl<'a> Tables<'a> {
             (0..sources.functions.len()).map(|f| used.get(&f).copied().unwrap_or_default()).collect()
         };
         let of = |f: usize| named.get(f).copied().unwrap_or_default();
+        let Format { label: l, hidden, addresses, constants, .. } = self.format;
 
-        out.push_str("\t.section\t.data.rel.ro,\"aw\",@progbits\n\t.p2align\t3\n.Lpith_symbols:\n");
+        let _ = writeln!(out, "\t.section\t{addresses}\n\t.p2align\t3\n{l}pith_symbols:");
         let known: Vec<&Symbol> = self.symbols.iter().filter(|s| s.source.is_some()).collect();
         for s in &known {
             let (name, len, defined) = of(s.source.unwrap_or(usize::MAX));
             let _ = writeln!(
                 out,
-                "\t.quad\t.Lfunc_begin{0}\n\t.long\t.Lfunc_end{0}-.Lfunc_begin{0},{name},{len},{defined},{1},{2}",
+                "\t.quad\t{l}func_begin{0}\n\t.long\t{l}func_end{0}-{l}func_begin{0},{name},{len},{defined},{1},{2}",
                 s.label, s.lines.start, s.lines.len()
             );
         }
         // read before it is written, so the lengths below are final
         let files: Vec<(u32, u32)> = sources.files.iter().map(|f| strings.add(f)).collect();
-        let next = if at + 1 < modules { descriptor(at + 1) } else { "0".into() };
-        let name = descriptor(at);
+        let next = if at + 1 < modules { self.format.descriptor(at + 1) } else { "0".into() };
+        let name = self.format.descriptor(at);
         let _ = writeln!(
             out,
-            "\t.globl\t{name}\n\t.hidden\t{name}\n{name}:\n\
-             \t.quad\t.Lpith_symbols,{},.Lpith_lines,{},.Lpith_files,{}\n\
-             \t.quad\t.Lpith_strings,{},.Lpith_places,{},{next}",
+            "\t.globl\t{name}\n\t{hidden}\t{name}\n{name}:\n\
+             \t.quad\t{l}pith_symbols,{},{l}pith_lines,{},{l}pith_files,{}\n\
+             \t.quad\t{l}pith_strings,{},{l}pith_places,{},{next}",
             known.len(), self.lines.len(), files.len(), strings.text.len(), self.places.len()
         );
 
-        out.push_str("\t.section\t.rodata,\"a\",@progbits\n\t.p2align\t2\n.Lpith_lines:\n");
+        let _ = writeln!(out, "\t.section\t{constants}\n\t.p2align\t2\n{l}pith_lines:");
         for s in &self.symbols {
             for line in s.lines.clone() {
-                let _ = writeln!(out, "\t.long\t.Lpith_at{line}-.Lfunc_begin{},{}", s.label, self.lines[line]);
+                let _ = writeln!(out, "\t.long\t{l}pith_at{line}-{l}func_begin{},{}", s.label, self.lines[line]);
             }
         }
-        out.push_str(".Lpith_places:\n");
+        let _ = writeln!(out, "{l}pith_places:");
         for &(f, line, caller) in &self.places {
             let (name, len, defined) = of(f);
             // LLVM gives code it merged from several lines the line 0
             let at = if line == 0 { defined } else { pack_loc(unpack_loc(defined).0, line) };
             let _ = writeln!(out, "\t.long\t{name},{len},{at},{caller}");
         }
-        out.push_str(".Lpith_files:\n");
+        let _ = writeln!(out, "{l}pith_files:");
         for (offset, len) in files {
             let _ = writeln!(out, "\t.long\t{offset},{len}");
         }
-        out.push_str(".Lpith_strings:\n");
+        let _ = writeln!(out, "{l}pith_strings:");
         for chunk in strings.text.as_bytes().chunks(32) {
             let bytes: Vec<String> = chunk.iter().map(u8::to_string).collect();
             let _ = writeln!(out, "\t.byte\t{}", bytes.join(","));

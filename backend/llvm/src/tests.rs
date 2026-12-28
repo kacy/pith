@@ -559,3 +559,34 @@ main:
     // the first of two modules names the second one's tables
     assert!(tables.contains("\"pith.traces.0\":\n") && tables.contains(",\"pith.traces.1\"\n"), "{tables}");
 }
+
+#[test]
+fn trace_tables_for_a_mac_use_its_object_format() {
+    let mut sources = Sources::default();
+    sources.files.push("app.pith".into());
+    sources.functions.push(traces::Function { name: "main".into(), defined: pack_loc(1, 1) });
+    let code = "\
+\t.build_version macos, 13, 0
+\t.section\t__TEXT,__text,regular,pure_instructions
+_main:                                  ; @main
+Lfunc_begin0:
+";
+    let assembly = format!(
+        "{code}\t.loc\t1 7 0 prologue_end              ; 0:7\n\tbl\t_one\nLfunc_end0:\n\
+         \t.section\t__DWARF,__debug_line,regular,debug\n\t.long\t99\n"
+    );
+    let line = pack_loc(1, 7);
+    let expected = format!(
+        "{code}Lpith_at0:\n\tbl\t_one\nLfunc_end0:\n\
+         \t.section\t__DATA,__const\n\t.p2align\t3\nLpith_symbols:\n\
+         \t.quad\tLfunc_begin0\n\t.long\tLfunc_end0-Lfunc_begin0,0,4,{},0,1\n\
+         \t.globl\t\"_pith.traces.0\"\n\t.private_extern\t\"_pith.traces.0\"\n\"_pith.traces.0\":\n\
+         \t.quad\tLpith_symbols,1,Lpith_lines,1,Lpith_files,1\n\
+         \t.quad\tLpith_strings,12,Lpith_places,1,0\n\
+         \t.section\t__TEXT,__const\n\t.p2align\t2\nLpith_lines:\n\t.long\tLpith_at0-Lfunc_begin0,1\n\
+         Lpith_places:\n\t.long\t0,4,{line},0\nLpith_files:\n\t.long\t4,8\nLpith_strings:\n\
+         \t.byte\t109,97,105,110,97,112,112,46,112,105,116,104\n",
+        pack_loc(1, 1)
+    );
+    assert_eq!(sources.tables(&assembly, 0, 1), expected);
+}

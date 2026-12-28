@@ -1,0 +1,58 @@
+# calls to and from the functions of pithtest.c
+import std.c as c
+
+extern "pithtest":
+    fn half(x: Float32) -> Float32
+    fn mix(a: Float32, b: Float, c: Int32, d: Float32) -> Float
+    fn ten_floats(a: Float32, b: Float32, c: Float32, d: Float32, e: Float32, f: Float32, g: Float32, h: Float32, i: Float32, j: Float32) -> Float32
+    fn ten_integers(a: Int8, b: UInt8, c: Int16, d: UInt16, e: Int32, f: UInt32, g: Int, h: Int, i: Int8, j: UInt16) -> Int
+    fn is_negative(x: Int8) -> Bool
+    fn apply(f: Pointer, a: Float, b: Float) -> Float
+    fn apply_narrow(f: Pointer, sign: Int32) -> Int32
+    fn apply_mixed(f: Pointer, data: Pointer) -> Float
+    fn apply_test(f: Pointer, x: Int) -> Bool
+    fn apply_eight(f: Pointer) -> Float
+    fn repeat(times: Int32, f: Pointer, data: Pointer)
+
+fn minus(a: Float, b: Float) -> Float:
+    return a - b
+
+fn narrow(a: Int8, b: UInt8, c: Int16, d: UInt16, e: Int32, f: UInt32) -> Int8:
+    print("  {a} {b} {c} {d} {e} {f}")
+    return Int8(a.to_int() * 2)
+
+fn mixed(a: Int, b: Float, c: Int32, d: Float, data: Pointer, yes: Bool) -> Float:
+    print("  {a} {b} {c} {d} {unsafe data.load[Int]()} {yes}")
+    return a.to_float() + b + d
+
+fn is_even(x: Int) -> Bool:
+    return x % 2 == 0
+
+fn eight(a: Float, b: Float, c: Float, d: Float, e: Float, f: Float, g: Float, h: Float) -> Float:
+    return a + 2.0 * b + 3.0 * c + 4.0 * d + 5.0 * e + 6.0 * f + 7.0 * g + 8.0 * h
+
+fn count(data: Pointer):
+    unsafe data.store[Int](data.load[Int]() + 1)
+
+fn calls():
+    print("half {unsafe half(5.0)}")
+    print("mix {unsafe mix(1.5, 2.5, Int32(-3), 0.25)}")
+    print("ten floats {unsafe ten_floats(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0)}")
+    print("ten integers {unsafe ten_integers(Int8(-1), UInt8(200), Int16(-300), UInt16(65000), Int32(-70000), UInt32(4000000000), -7, 8, Int8(-9), UInt16(60000))}")
+    print("negative {unsafe is_negative(Int8(-1))} {unsafe is_negative(Int8(1))}")
+
+fn calls_back() -> Int!:
+    room := c.buffer(8)!
+    data := room.pointer()
+    unsafe data.store[Int](40)
+    print("apply {unsafe apply(Pointer(minus), 3.0, 1.25)}")
+    print("narrow {unsafe apply_narrow(Pointer(narrow), Int32(1))} {unsafe apply_narrow(Pointer(narrow), Int32(-1))}")
+    print("mixed {unsafe apply_mixed(Pointer(mixed), data)}")
+    print("test {unsafe apply_test(Pointer(is_even), 3)} {unsafe apply_test(Pointer(is_even), 4)}")
+    print("eight {unsafe apply_eight(Pointer(eight))}")
+    unsafe repeat(Int32(2), Pointer(count), data)
+    return unsafe data.load[Int]()
+
+fn main():
+    calls()
+    print("repeat {calls_back() catch 0}")

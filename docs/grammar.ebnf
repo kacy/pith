@@ -226,21 +226,26 @@ errdefer_stmt = "errdefer" , ( ":" , block | statement ) ;
 (* binding — immutable by default *)
 binding       = [ "mut" | "weak" ] , IDENT , [ ":" , type_expr ] , ":=" , expression ;
 
+(* the elements of a tuple, in a block. `_` skips one.                     *)
+tuple_binding = "(" , tuple_name , { "," , tuple_name } , [ "," ] , ")" , ":=" , expression ;
+tuple_name    = [ "mut" ] , IDENT | "_" ;
+
 (* assignment — only for mut bindings *)
 assignment    = lvalue , assign_op , expression ;
 assign_op     = "=" | "+=" | "-=" | "*=" | "/=" ;
 lvalue        = IDENT , { "." , IDENT | "[" , expression , "]" } ;
 
 (* control flow *)
-if_stmt       = "if" , expression , ":" , block
-              , { "elif" , expression , ":" , block }
+if_stmt       = "if" , condition , ":" , block
+              , { "elif" , condition , ":" , block }
               , [ "else" , ":" , block ] ;
+condition     = expression | let_condition ;
 
 (* one-pattern conditional. a variant pattern destructures like a match   *)
 (* arm; on an optional enum subject it matches the payload of a some, and  *)
-(* a none takes the else. a bare binding unwraps an optional subject.     *)
-if_let_stmt   = "if" , "let" , pattern , "=" , expression , ":" , block
-              , [ "else" , ":" , block ] ;
+(* a none takes the next branch. a bare binding unwraps an optional        *)
+(* subject.                                                                *)
+let_condition = "let" , pattern , "=" , expression ;
 
 (* for iterates a value (any type providing `fn next() -> T?`) or a range. *)
 (* `..` is exclusive of the upper bound, `..=` inclusive. ranges appear    *)

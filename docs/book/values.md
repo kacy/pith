@@ -91,8 +91,7 @@ fn main():
 
 To write a literal brace, double it: `{{`.
 
-`+` joins two strings. `+=` doesn't work on strings yet, so write
-`text = text + "more"`.
+`+` joins two strings, and `text += "more"` adds to the end of one.
 
 ## Numbers
 

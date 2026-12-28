@@ -1,0 +1,67 @@
+# `+=` on a string field, element, local and global, with values that replace the text
+# they are added to and values that leave the function, and the elements of a tuple
+# binding.
+import leakprobe as probe
+
+struct Page:
+    mut title: String
+    mut lines: List[String]
+
+mut log := ""
+
+fn pair(i: Int) -> (String, List[String]):
+    return ("t{i}", ["a{i}", "b"])
+
+fn rename(page: Page, i: Int) -> String:
+    page.title = "replaced{i}"
+    page.lines[0] = "fresh{i}"
+    return "-tail{i}"
+
+fn may_fail(i: Int) -> String!:
+    if i % 3 == 0:
+        fail "no {i}"
+    return "m{i}"
+
+fn risky(page: Page, names: Map[String, String], i: Int) -> Int!:
+    page.title += may_fail(i)!
+    page.lines[1] += may_fail(i + 1)!
+    names["k{i % 5}"] += may_fail(i + 2)!
+    names["missing{i}"] += "x"
+    return 1
+
+fn pick(i: Int) -> String:
+    maybe: String? := if i % 2 == 0: "a{i}" else: none
+    if i % 7 == 0:
+        return "seven"
+    elif let text = maybe:
+        return text + "!"
+    elif i % 5 == 0:
+        return "five{i}"
+    else:
+        return "none"
+
+fn main():
+    mut checksum := 0
+    names := {"k0": "", "k1": "", "k2": "", "k3": "", "k4": ""}
+    for i in 0..probe.rounds():
+        page := Page("p{i}", ["x{i}", "y{i}"])
+        page.title += rename(page, i)
+        page.lines[0] += rename(page, i)
+        page.title += page.lines[1]
+        checksum += risky(page, names, i) catch 0
+        if names["k{i % 5}"].len() > 100:
+            names["k{i % 5}"] = ""
+        (name, mut lines) := pair(i)
+        lines.push(name)
+        lines[0] += name
+        (_, _) := pair(i)
+        mut text := "s"
+        text += name
+        text += text
+        log += "{i}"
+        if log.len() > 1000:
+            log = ""
+        checksum += pick(i).len() + text.len() + lines[0].len()
+    if checksum == -1:
+        print("impossible")
+    print("{probe.peak_kb()}")

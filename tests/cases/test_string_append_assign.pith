@@ -1,0 +1,80 @@
+# `+=` on a string: a local, a global, a field, and list and map elements. the
+# value can read what it is added to, and it can replace it.
+struct Page:
+    mut title: String
+    mut lines: List[String]
+
+impl Page:
+    fn add(text: String):
+        self.title += text
+
+mut log := ""
+
+fn note(text: String) -> Int:
+    log += text
+    log += ";"
+    return log.len()
+
+fn rename(page: Page) -> String:
+    page.title = "new"
+    page.lines[0] = "first"
+    return "-tail"
+
+fn index(calls: List[Int]) -> Int:
+    calls.push(1)
+    return 0
+
+fn may_fail(ok: Bool) -> String!:
+    if not ok:
+        fail "no"
+    return "yes"
+
+fn try_append(page: Page, ok: Bool) -> Int!:
+    page.title += may_fail(ok)!
+    page.lines[1] += may_fail(ok)!
+    return page.title.len()
+
+fn try_missing(names: Map[String, String]) -> Int!:
+    names["missing"] += "x"
+    return 1
+
+fn repeat[T](first: T, second: T) -> List[T]:
+    return [first, second]
+
+fn main():
+    mut text := "a"
+    before := text
+    for i in 0..3:
+        text += "-{i}"
+    text += text
+    print("{text} {before}")
+
+    print("{note("one")} {note("two")} {log}")
+
+    page := Page("old", ["x", "y"])
+    kept := page.title
+    page.title += "er"
+    page.title += page.title
+    page.add("!")
+    page.add(page.title)
+    print("{page.title} {kept}")
+    page.title += rename(page)
+    page.lines[0] += rename(page)
+    page.lines[1] += page.lines[0] + page.lines[1]
+    print("{page.title} {page.lines}")
+
+    calls: List[Int] := []
+    page.lines[index(calls)] += "once"
+    print("{page.lines[0]} {calls.len()}")
+
+    names := {"k1": "v"}
+    names["k{1}"] += "w"
+    names["k1"] += names["k1"]
+    print("{names["k1"]}")
+
+    print("{try_append(page, true) catch -1} {try_append(page, false) catch -1} {page.title} {page.lines[1]}")
+    print("{try_missing(names) catch -1} {names.len()}")
+
+    mut words := repeat("p", "q")
+    words[1] += "r"
+    print("{words}")

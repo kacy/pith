@@ -232,7 +232,8 @@ error[E212]: Color has no variant 'Teal'
 
 ### E213: wrong field count in pattern
 
-A pattern has the wrong number of fields for the enum variant.
+A pattern has the wrong number of fields for the enum variant, or
+`(a, b) := value` has a different number of names than the tuple has elements.
 
 ### E214: reserved
 
@@ -259,9 +260,19 @@ error[E216]: cannot assign to immutable variable 'x'
 An operator was used with types that don't support it.
 
 ```
-error[E217]: operator '+' not supported for types Bool and Bool
-  2 | true + false
-      ^^^^^^^^^^
+error[E217]: operator + requires numeric type, got Bool
+  2 |     print("{true + false}")
+                         ^
+```
+
+`+` and `+=` also join a `String` with another `String`. Any other value has to
+be turned into text first:
+
+```
+error[E217]: operator + joins a String with another String, got Int
+  3 |     s += 1
+             ^
+  fix: put the value in the text, as in "{value}"
 ```
 
 `==` and `!=` on a list, map or set report here too. On a collection they
@@ -447,7 +458,8 @@ name that equals a variant of the matched enum is also E228: a bare name is a
 binding that matches every value, so the variant has to be written qualified.
 So is `none` against a value that is not optional, an or-pattern whose
 alternatives bind different names or types (`Shape.Size(n) | Shape.Dot`
-would leave `n` unset when `Dot` matched), a range pattern against a `Float`
+would leave `n` unset when `Dot` matched), `(a, b) := value` with a value that
+is not a tuple, a range pattern against a `Float`
 subject, or a range pattern bound that is mutable, a parameter, or not a
 compile-time integer constant.
 

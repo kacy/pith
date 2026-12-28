@@ -7,7 +7,7 @@
 //! program, since C stands between it and an `isolate_call` further out.
 //!
 //! C has to call from the thread that called C. One from a thread of its own stops the
-//! program: see `stack_guard::runs_pith`.
+//! program, and so does one from a `blocking` C function: see `stack_guard::runs_pith`.
 
 use super::green;
 use crate::failure::{self, Frame};
@@ -30,7 +30,9 @@ const _: () = assert!(size_of::<Interrupted>() == WORDS * 8);
 #[no_mangle]
 pub unsafe extern "C" fn pith_callback_enter(interrupted: i64) {
     if !crate::stack_guard::runs_pith() {
-        runtime_fatal!("C called a Pith function from a thread that Pith didn't start");
+        runtime_fatal!(
+            "C called a Pith function from a thread that Pith didn't start, or from a blocking call"
+        );
     }
     let frame = failure::take_frames();
     let suspended = green::suspend();

@@ -253,3 +253,23 @@ fn first_difference(one: String, other: String) -> Mismatch:
         if a != b:
             return Mismatch(i, a, b)
     return Mismatch(0, "", "")
+
+test "a difference is found past the end of the shorter output":
+    differs := first_difference("a\nb\n", "a\nb\nc 3\n")
+    assert_eq(differs.line, 2)
+    assert_eq(differs.expected, "<end>")
+    assert_eq(differs.actual, "c 3")
+
+test "a shape raises the peak above the one before it":
+    peaks := [Peak("cut", 1000), Peak("shrink", 1250)]
+    assert_eq(raised_by(peaks, 0), 1000)
+    assert_eq(raised_by(peaks, 1), 250)
+
+test "a report of the sanitizer counts once":
+    report := "==1==ERROR: AddressSanitizer: heap-use-after-free on address 0x7b\n    #0 0x55 in opair pith_module\n"
+    run := Ended(code: 0, signal: none, timed_out: false, stdout: "", stderr: report)
+    outcome := Outcome()
+    outcome.add_sanitized("first", run)
+    outcome.add_sanitized("second", run)
+    assert_eq(outcome.findings.len(), 1)
+    assert(outcome.findings[0].detail.starts_with("first\n"))

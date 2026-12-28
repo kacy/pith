@@ -680,13 +680,6 @@ impl Server:
                 verdict = QUIET_IDLE
         return verdict
 
-    # end the wait of every handler whose request body is overdue at `now`.
-    fn expire_bodies(now: Int):
-        locked self.mu:
-            for stream_id in self.active:
-                if let inbox = self.streams.get(stream_id):
-                    inbox.expire(now)
-
     # register a new stream's inbox in the table and record it active. the stream
     # also gets a send window (seeded at the client's advertised initial window)
     # and a credit channel, so the handler can stream a response body under flow
@@ -1392,13 +1385,10 @@ fn writer_loop(conn: ServerConn, outbound: Channel[Outbound], response_room: Cha
 
 # --- the handler task (one per stream) ---
 
-# the next event of a request whose head is in. when it does not arrive by
-# `due`, a time.mono_millis() timestamp, the connection's watcher ends the wait
-# with an EXPIRED_RESET event. 0 is no total limit, and the event then has
-# CONNECTION_TIMEOUT_MS.
+# the next event of a request whose head is in, or an EXPIRED_RESET event when it
+# does not arrive by `due`, a time.mono_millis() timestamp. 0 is no total limit,
+# and the event then has CONNECTION_TIMEOUT_MS.
 fn next_body_event(inbox: Inbox, due: Int) -> StreamEvent?:
-    if let ready = inbox.try_take():
-        return ready
     return inbox.take_until(if due > 0: due else: time.mono_millis() + CONNECTION_TIMEOUT_MS)
 
 fn declared_content_length(fields: List[hpack.HeaderField]) -> Int:
@@ -2251,7 +2241,6 @@ fn watch_connection(server: Server):
         if server.closed.load() != 0:
             return
         now := time.mono_millis()
-        server.expire_bodies(now)
         server.forgive_resets()
         verdict := server.check_quiet(now)
         if verdict == QUIET_PING:

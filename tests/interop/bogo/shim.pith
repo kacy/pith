@@ -41,10 +41,21 @@ fn xor_transform(data: Bytes) -> Bytes!:
         index = index + 1
     return out.bytes()
 
+# read and drop what the runner still sends, until it closes. exiting with unread
+# bytes resets the connection, and the runner is still writing when a record is
+# refused, so it would see the reset and not the alert. the reference shim does
+# the same.
+fn drain(fd: Int):
+    tcp.set_read_deadline(fd, 1000)
+    while true:
+        left := tcp_read_bytes(fd, 4096) catch bytes.empty()
+        if left.len() == 0:
+            return
+
 # the post-handshake exchange: echo until the peer closes, transforming each
 # byte so the runner can tell live traffic from a reflection. either close
 # flavor ends the exchange, matching the reference shim.
-fn exchange(conn: tls.Conn, writes_first: Bool, shuts_down: Bool) -> Int:
+fn exchange(conn: tls.Conn, fd: Int, writes_first: Bool, shuts_down: Bool) -> Int:
     if writes_first:
         wrote := conn.write_all("hello")
         if wrote.is_err:
@@ -62,6 +73,7 @@ fn exchange(conn: tls.Conn, writes_first: Bool, shuts_down: Bool) -> Int:
             if read.err == "tcp_read_bytes failed" or strings.starts_with_any(read.err, ["tls alert "]) or read.err == "tls connection is unusable after an earlier record error":
                 done = true
             else:
+                drain(fd)
                 fail_test("connection failed: " + read.err)
         elif read.ok.len() == 0:
             done = true
@@ -185,7 +197,7 @@ fn main() -> Int!:
             conn := listener.handshake(stream.fd)!
             if expect_version != 0 and conn.version() != expect_version:
                 fail_test("wrong version negotiated")
-            exchange(conn, writes_first, shuts_down)
+            exchange(conn, stream.fd, writes_first, shuts_down)
             round = round + 1
         return 0
 
@@ -222,6 +234,6 @@ fn main() -> Int!:
         conn := tls.client(stream, "test", cfg)!
         if expect_version != 0 and conn.version() != expect_version:
             fail_test("wrong version negotiated")
-        exchange(conn, writes_first, shuts_down)
+        exchange(conn, stream.fd, writes_first, shuts_down)
         round = round + 1
     return 0

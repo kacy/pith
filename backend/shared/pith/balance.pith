@@ -13,7 +13,7 @@
 import std.collections as collections
 from blocks import Block, blocks_of, live_after
 from boundaries import boundary_of, join_at, state_of
-from domain import BORROWED, Boundary, MAYBE_NULL, NULL, OWNED, PLAIN, SHARED_SHELL, State, Tag, UNKNOWN, Undecided, is_object, is_same, new_state
+from domain import BORROWED, Boundary, MAYBE_NULL, NULL, OWNED, PLAIN, SHARED_SHELL, State, Tag, UNKNOWN, is_object, is_same
 from facts import Facts
 from function_check import FunctionCheck, SlotClass, new_function_check
 from ir import Call, Instruction
@@ -95,17 +95,13 @@ fn check_function(report: CountReport, check: FunctionCheck):
 
 ## run the function, and say why it can't be checked, or nothing.
 fn reason_not_checked(check: FunctionCheck) -> String?:
-    run(check) catch err:
-        return reason_of(err)
+    run(check) catch reason:
+        return reason
     return none
 
-fn reason_of(undecided: Undecided) -> String:
-    return match undecided:
-        Undecided.Because(reason) => reason
-
-fn run(check: FunctionCheck) -> Int!Undecided:
+fn run(check: FunctionCheck) -> Int!:
     if not check.function.mixed.is_empty():
-        fail Undecided.Because("a local whose kind changes by path")
+        fail "a local whose kind changes by path"
     blocks := blocks_of(check.function.body)
     temps := check.temps()
     live := live_after(blocks, temps)
@@ -121,7 +117,7 @@ fn run(check: FunctionCheck) -> Int!Undecided:
             continue
         steps += 1
         if steps > MOST_STEPS:
-            fail Undecided.Because("no fixed point")
+            fail "no fixed point"
         block := blocks[at]
         start := join_all(check, block, seen.get(at), waiting[at])!
         waiting.remove(at)
@@ -139,18 +135,18 @@ fn run(check: FunctionCheck) -> Int!Undecided:
     return 0
 
 ## what the paths that arrive at a block agree on, with what earlier ones said.
-fn join_all(check: FunctionCheck, block: Block, earlier: Boundary?, arrivals: List[Boundary]) -> Boundary!Undecided:
+fn join_all(check: FunctionCheck, block: Block, earlier: Boundary?, arrivals: List[Boundary]) -> Boundary!:
     mut start := earlier.unwrap_or(arrivals[0])
     for boundary in arrivals:
         start = join_at(check, start, boundary, block.label) catch err:
-            check.join_detail = "at {block.label}: {reason_of(err)}"
-            fail Undecided.Because("paths join with different counts")
+            check.join_detail = "at {block.label}: {err}"
+            fail "paths join with different counts"
     return start
 
 ## the state at the start of the function: a counted parameter is borrowed, and a
 ## global or a thread-local that the function names holds one count or a null.
 fn first_state(check: FunctionCheck) -> State:
-    mut state := new_state()
+    state := State()
     for name in check.function.params:
         match check.class_of(name):
             SlotClass.Scalar => continue
@@ -213,7 +209,7 @@ fn forget_dead(state: State, temps: Set[String], live: Set[String]):
             state.slots.remove(slot)
 
 ## run the lines of a block, and say whether the function returned there.
-fn run_lines(check: FunctionCheck, block: Block, state: State) -> Bool!Undecided:
+fn run_lines(check: FunctionCheck, block: Block, state: State) -> Bool!:
     transfer := new_transfer(check, state)
     for instruction in block.body:
         if transfer.run(instruction)!:
@@ -266,9 +262,6 @@ fn settle_branch(state: State, register: String, is_set: Bool):
 fn settle_as_null(state: State, object: String):
     state.counts[object] = 0
     for held in [state.registers, state.slots]:
-        mut names: List[String] := []
-        for name, value in held:
-            if value == object:
-                names.push(name)
-        for name in names:
-            held[name] = NULL
+        for name in held.keys():
+            if held[name] == object:
+                held[name] = NULL

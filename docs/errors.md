@@ -1365,7 +1365,8 @@ reported by `pith lint`).
 
 ### E300: snake_case required (warning)
 
-Function names, variable names, and method names must use `snake_case`.
+Function names, variable names, and method names must use `snake_case`. A
+function in an `extern` block keeps the name that its C library gave it.
 
 ```
 warning[E300]: function name 'GetUser' should be snake_case

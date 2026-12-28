@@ -118,11 +118,9 @@ See [docs/failure_isolation.md](docs/failure_isolation.md).
   See [docs/tls.md](docs/tls.md).
 - Passwords: Argon2id with m=19456 KiB, t=2, p=1. Costs parsed from
   a stored hash are capped, so a crafted hash cannot force a huge
-  allocation. Argon2id and BLAKE2b volatile-zeroize intermediate secret
-  buffers on every exit path through RAII guards (`write_volatile` plus a
-  `SeqCst` fence), and Argon2id hashing (along with OS CA loading) runs on
-  a dedicated 4-thread blocking pool (`CRYPTO_POOL`) so it does not stall
-  green workers.
+  allocation, and at most four hashes run at once. The memory that a hash
+  filled is overwritten with zeros before it is freed. The password itself
+  is an ordinary `String`, which is not.
 - JWT: `alg: none` is refused, and the token's `alg` must match the
   one the caller names. Signature and token comparisons are constant
   time through `std.crypto.subtle` (`constant_time_eq`, backed by

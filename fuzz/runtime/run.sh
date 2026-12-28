@@ -24,7 +24,7 @@ out="${3:-$root/target/fuzz-runtime}"
 shift $(( $# < 3 ? $# : 3 ))
 targets=("$@")
 if [ ${#targets[@]} -eq 0 ]; then
-    targets=(json encoding strings bytes zstd)
+    targets=(json encoding strings bytes)
 fi
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
@@ -33,7 +33,7 @@ build="${CARGO_TARGET_DIR:-$out/build}"
 
 # sanitizer coverage the way cargo-fuzz sets it up, plus recoverable asan:
 # the report hook in src/lib.rs aborts on every report but one known pattern.
-# the C side (libzstd, ring) gets the same instrumentation through cc.
+# the C side (ring) gets the same instrumentation through cc.
 export RUSTC_BOOTSTRAP=1
 export RUSTFLAGS="-Zsanitizer=address -Zsanitizer-recover=address -Cforce-frame-pointers=yes \
 -Cpasses=sancov-module -Cllvm-args=-sanitizer-coverage-level=4 \
@@ -71,14 +71,9 @@ seed json map-list '\x00\x00\x07\x04\x00\x07\x01{"key":{"p":[1],"q":[]}}'
 seed json deep '\x00\x00\x06\x04\x04\x00\x05\x01{"tags":[[[1]],[[2,3]]]}'
 seed encoding int '\x00\x00 -9223372036854775808 '
 seed encoding float '\x01\x00 1.5e300'
-seed encoding b64-round '\x02\x00hello, world'
-seed encoding b64-decode '\x03\x00aGVsbG8sIHdvcmxk=='
-seed encoding hex-round '\x04\x02\xff\x00\x10abc'
-seed encoding hex-decode '\x05\x00DEADbeef00'
-seed encoding ints '\x06\x00\x04\x03'
-seed encoding sha '\x07\x00abc'
-seed encoding utf8 '\x08\x00caf\xc3\xa9'
-seed encoding utf8-sub '\x09\x00\x00\x01\x00\x05caf\xc3\xa9!'
+seed encoding sha '\x02\x00abc'
+seed encoding utf8 '\x03\x00caf\xc3\xa9'
+seed encoding utf8-sub '\x04\x00\x00\x01\x00\x05caf\xc3\xa9!'
 seed strings substring '\x00\x00\x0chello, world\x00\x02\x00\x08'
 seed strings utf8 '\x00\x00\x09h\xc3\xa9llo\xe2\x82\xac\x00\x02\x00\x04'
 seed strings char-at '\x01\x02\x05abcde\x00\x03'
@@ -94,14 +89,10 @@ seed strings format '\x0a\x00\x00\x08<*-12'
 seed strings pstring '\x0b\x00\x05h\xc3\xa9yo\x00\x01\x00\x04yo'
 seed bytes ops '\x00\x00\x08abcdefgh\x01\x00\x00\x03\x02\x00\x00\x01\x00\x05\x05\x00\x00\x02\x04\x08\x08\x00\x0a\x00\x00\x00\x04\x0e\x00\x10\x00\x00\x00'
 seed bytes buffer '\x07\x00\x00\x41\x0c\x00\x07\x01\x02\x03\x04\x00\x00\x04\x0a\x00\x00\x00\x00\x06\x0e\x00\x0f\x00\x10\x00\x00\x08'
-seed zstd round '\x01\x00\x03\x02the quick brown fox jumps over the lazy dog the quick brown fox'
-seed zstd frame '\x00\x00\x40\x28\xb5\x2f\xfd\x04\x68\x6d\x00\x00\x38\x68\x65\x6c\x6c\x6f\x20\x68\x01\x00\x41\x8a\x11\x17\x5e\xae\x0d'
-seed zstd raw-block '\x00\x00\x02\x28\xb5\x2f\xfd\x00\x58\x19\x00\x00\x61\x62\x63'
 
 max_len() {
     case "$1" in
         json) echo 4096 ;;
-        zstd) echo 8192 ;;
         *) echo 1024 ;;
     esac
 }

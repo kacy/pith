@@ -12,10 +12,9 @@ use std::fs;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
-/// Offload pool for CPU/IO-heavy crypto operations (Argon2id password hashing
-/// and OS CA bundle loading) so green workers stay responsive and cycle-GC STW
-/// never times out waiting for them.
-static CRYPTO_POOL: blocking::Pool = blocking::Pool::new("pith-crypto", 4);
+/// Offload pool for reading the OS CA bundle, so green workers stay responsive
+/// and cycle-GC STW never times out waiting for them.
+static CRYPTO_POOL: blocking::Pool = blocking::Pool::new("pith-crypto", 1);
 
 struct EcdhKeyEntry {
     public_key: Vec<u8>,
@@ -162,60 +161,6 @@ fn x25519_shared_secret_impl(entry: &EcdhKeyEntry, peer: &[u8]) -> i64 {
         pith_bytes_from_vec(secret.to_vec())
     })
     .unwrap_or(0)
-}
-
-fn blake2b_impl(data: &[u8], key: &[u8], out_len: i64) -> i64 {
-    if out_len < 1 || out_len > crate::blake2b::MAX_OUT_LEN as i64 {
-        return 0;
-    }
-    match crate::blake2b::hash(out_len as usize, key, data) {
-        Some(digest) => pith_bytes_from_vec(digest),
-        None => 0,
-    }
-}
-
-fn argon2id_impl(
-    password: &[u8],
-    salt: &[u8],
-    passes: i64,
-    memory_kib: i64,
-    lanes: i64,
-    out_len: i64,
-) -> i64 {
-    // the argon2 module re-validates ranges; these checks only make the
-    // i64 -> u32/usize conversions safe
-    if passes < 0 || memory_kib < 0 || lanes < 0 || out_len < 0 {
-        return 0;
-    }
-    if passes > u32::MAX as i64 || memory_kib > u32::MAX as i64 || lanes > u32::MAX as i64 {
-        return 0;
-    }
-    let passes = passes as u32;
-    let memory_kib = memory_kib as u32;
-    let lanes = lanes as u32;
-    let out_len = out_len as usize;
-    // Offload onto `CRYPTO_POOL` when on a green worker (and wrap in a
-    // `native_bracket()` when running inline) so password hashing never
-    // starves green tasks or stalls cycle-GC stop-the-world.
-    let tag_opt = blocking::run_or_inline(
-        &CRYPTO_POOL,
-        || crate::argon2::argon2id(password, salt, b"", b"", passes, memory_kib, lanes, out_len).ok(),
-        || {
-            let mut pw = password.to_vec();
-            let s = salt.to_vec();
-            move || {
-                let res =
-                    crate::argon2::argon2id(&pw, &s, b"", b"", passes, memory_kib, lanes, out_len)
-                        .ok();
-                crate::argon2::zeroize_bytes(&mut pw);
-                res
-            }
-        },
-    );
-    match tag_opt {
-        Some(tag) => pith_bytes_from_vec(tag),
-        None => 0,
-    }
 }
 
 /// encrypt `plaintext` and append the tag. every argument is a bytes handle;
@@ -578,36 +523,6 @@ pub unsafe extern "C" fn pith_crypto_sign_ecdsa_p256_sha256_pkcs8(pkcs8: i64, me
 pub unsafe extern "C" fn pith_crypto_sign_ecdsa_p256_sha256_asn1_pkcs8(pkcs8: i64, message: i64) -> i64 {
     // SAFETY: Handles validated inside `sign_ecdsa`.
     unsafe { sign_ecdsa(&signature::ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8, message) }
-}
-
-/// BLAKE2b digest of `data`, keyed when `key` is non-empty. `out_len` selects
-/// the digest length (1 to 64 bytes). Returns a bytes handle, or 0 on invalid
-/// input.
-#[no_mangle]
-pub unsafe extern "C" fn pith_crypto_blake2b(data: i64, key: i64, out_len: i64) -> i64 {
-    // SAFETY: Both handles are validated by `with_bytes2` before borrowing their slices.
-    unsafe { with_bytes2(data, key, |d, k| blake2b_impl(d, k, out_len)) }.unwrap_or(0)
-}
-
-/// Argon2id tag for `password` and `salt` with the given time cost (passes),
-/// memory cost (KiB), and parallelism. Returns a bytes handle, or 0 when a
-/// parameter is out of range (including the runtime's memory-cost cap).
-#[no_mangle]
-pub unsafe extern "C" fn pith_crypto_argon2id(
-    password: i64,
-    salt: i64,
-    passes: i64,
-    memory_kib: i64,
-    lanes: i64,
-    out_len: i64,
-) -> i64 {
-    // SAFETY: Both handles are validated by `with_bytes2` before borrowing their slices.
-    unsafe {
-        with_bytes2(password, salt, |pw, s| {
-            argon2id_impl(pw, s, passes, memory_kib, lanes, out_len)
-        })
-    }
-    .unwrap_or(0)
 }
 
 #[no_mangle]

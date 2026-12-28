@@ -1895,6 +1895,11 @@ cli-regressions-only:
 	lint_out=$$(./target/release/pith lint --json "$$tmpdir/lint_pos.pith" 2>/dev/null); \
 	set -e; \
 	case "$$lint_out" in *'"code":"E300"'*'"line":0'*) echo "FAIL lint --json positions"; fail=$$((fail+1));; *'"code":"E300"'*'"line":'*) pass=$$((pass+1)); echo "ok   lint --json positions";; *) echo "FAIL lint --json positions"; fail=$$((fail+1));; esac; \
+	printf 'extern "c":\n    fn getProgname() -> Pointer\n\nfn main():\n    return\n' > "$$tmpdir/lint_extern.pith"; \
+	set +e; \
+	extern_out=$$(./target/release/pith lint --json "$$tmpdir/lint_extern.pith" 2>/dev/null); \
+	set -e; \
+	case "$$extern_out" in *'"code":"E300"'*) echo "FAIL lint C name exempt"; fail=$$((fail+1));; *) pass=$$((pass+1)); echo "ok   lint C name exempt";; esac; \
 	printf 'struct Node:\n    next: Node?\n\nfn main():\n    return\n' > "$$tmpdir/lint_cycle.pith"; \
 	printf 'struct Node:\n    weak next: Node?\n\nfn main():\n    return\n' > "$$tmpdir/lint_weak.pith"; \
 	printf 'struct Entry:\n    children: List[Entry]\n\nfn main():\n    return\n' > "$$tmpdir/lint_tree.pith"; \

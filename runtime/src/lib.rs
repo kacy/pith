@@ -22,7 +22,7 @@
 //!   [`host_fs`] (files + `env_overlay`), [`process`], [`signals`],
 //!   [`terminal`], [`platform`].
 //! - **Stdlib Native Kernels**: [`json`], [`hash_blocks`], [`crypto`],
-//!   [`argon2`], [`blake2b`], [`encoding`], [`zstd_codec`].
+//!   [`encoding`].
 //! - **Test Runner**: [`test_harness`] (`pith test` fork-per-test assertions).
 //!
 //! Every `#[no_mangle] extern "C"` entrypoint is checked 1:1 against
@@ -136,13 +136,13 @@ pub mod signals;
 pub mod terminal;
 
 // --- Stdlib Native Kernels ---
-pub mod argon2;
-pub mod blake2b;
 pub mod crypto;
 pub mod encoding;
 pub mod hash_blocks;
 pub mod json;
-pub mod zstd_codec;
+// `std.compress.zstd` calls libzstd from Pith, and this is what puts it into
+// the runtime library.
+extern crate zstd_sys as _;
 
 // --- Built-in Test Runner ---
 pub mod test_harness;

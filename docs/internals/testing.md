@@ -427,7 +427,7 @@ other kinds of test, all wired through the `Makefile`:
   has an open issue gets a comment instead. The findings are also kept as a
   workflow artifact for 30 days.
 - **Runtime fuzzing.** `fuzz/runtime` holds libFuzzer targets for the
-  runtime's JSON, encoding, string, bytes and zstd functions, built with
+  runtime's JSON, encoding, string and bytes functions, built with
   AddressSanitizer. `fuzz/runtime/run.sh 60` runs each one for 60 seconds and
   needs clang and the `rust-src` component. CI only checks that the targets
   compile (`make fuzz-runtime-check`).

@@ -1,6 +1,6 @@
-//! The text codecs in encoding.rs (parse_int, parse_float, base64, hex, the
-//! int formatters), the sha-256 block function, and the utf-8 conversions
-//! between strings and bytes, each checked against a std or ring oracle.
+//! Number parsing (parse_int, parse_float), the sha-256 block function, and the
+//! utf-8 conversions between strings and bytes, each checked against a std or
+//! ring oracle.
 #![no_main]
 
 use pith_runtime::bytes::{pith_bytes_from_string_utf8, pith_bytes_substring_utf8, pith_bytes_to_string_utf8};
@@ -9,7 +9,7 @@ use pith_runtime::collections::list::{
 };
 use pith_runtime::ffi_util::ResultPair;
 use pith_runtime::hash_blocks::pith_sha256_blocks;
-use pith_runtime_fuzz::{cstr_vec, fuzz_target, take_bytes, take_cstr, Input, PBytes, PStr};
+use pith_runtime_fuzz::{fuzz_target, take_bytes, take_cstr, Input, PBytes, PStr};
 
 /// Take a fallible builtin's pair: the ok value, or None after releasing
 /// the owned error message.
@@ -27,22 +27,6 @@ fn trim_ascii(bytes: &[u8]) -> &[u8] {
     let start = bytes.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(bytes.len());
     let end = bytes.iter().rposition(|b| !b.is_ascii_whitespace()).map_or(start, |i| i + 1);
     &bytes[start..end.max(start)]
-}
-
-fn hex_of(bytes: &[u8]) -> Vec<u8> {
-    bytes.iter().flat_map(|b| format!("{b:02x}").into_bytes()).collect()
-}
-
-/// The length base64 text decodes to, or None when it is not valid: at most
-/// two `=`, which must complete a group of four, and no lone last digit.
-fn b64_decoded_len(text: &[u8]) -> Option<usize> {
-    let digits = text.iter().rposition(|&b| b != b'=').map_or(0, |i| i + 1);
-    let padding = text.len() - digits;
-    let valid = padding <= 2
-        && (padding == 0 || text.len() % 4 == 0)
-        && digits % 4 != 1
-        && text[..digits].iter().all(|b| b.is_ascii_alphanumeric() || b"+/".contains(b));
-    valid.then_some(digits * 3 / 4)
 }
 
 /// The sha-256 of `content` through the runtime's block function, padded here
@@ -84,7 +68,7 @@ fuzz_target!(|data| {
     let op = input.byte();
     let kind = input.byte();
     unsafe {
-        match op % 10 {
+        match op % 5 {
             0 => {
                 let text = PStr::new(input.rest(), kind);
                 let content = text.content();
@@ -104,56 +88,12 @@ fuzz_target!(|data| {
                 assert_eq!(got, want, "parse_float({content:?})");
             }
             2 => {
-                // encode then decode is the identity
-                let text = PStr::new(input.rest(), kind);
-                let content = text.content();
-                let encoded = pith_runtime::pith_b64_encode(text.ptr());
-                let encoded_bytes = cstr_vec(encoded).expect("b64_encode");
-                assert_eq!(encoded_bytes.len(), content.len().div_ceil(3) * 4);
-                let decoded = take_bytes(pith_runtime::pith_b64_decode(encoded)).expect("b64_decode");
-                pith_runtime::pith_cstring_release(encoded);
-                assert_eq!(decoded, content);
-            }
-            3 => {
-                // decode of arbitrary text: the input fixes whether it is
-                // valid, and the length when it is
-                let text = PStr::new(input.rest(), kind);
-                let content = text.content();
-                let decoded = take_bytes(pith_runtime::pith_b64_decode(text.ptr()));
-                assert_eq!(decoded.map(|d| d.len()), b64_decoded_len(&content), "b64_decode({content:?})");
-            }
-            4 => {
-                let text = PStr::new(input.rest(), kind);
-                let content = text.content();
-                let encoded = pith_runtime::pith_hex_encode(text.ptr());
-                assert_eq!(cstr_vec(encoded).expect("hex_encode"), hex_of(&content));
-                let decoded = take_bytes(pith_runtime::pith_from_hex(encoded)).expect("from_hex");
-                pith_runtime::pith_cstring_release(encoded);
-                assert_eq!(decoded, content);
-            }
-            5 => {
-                let text = PStr::new(input.rest(), kind);
-                let content = text.content();
-                let decoded = take_bytes(pith_runtime::pith_from_hex(text.ptr()));
-                if content.len() % 2 == 1 || !content.iter().all(u8::is_ascii_hexdigit) {
-                    assert!(decoded.is_none());
-                } else {
-                    assert_eq!(hex_of(&decoded.expect("from_hex")), content.to_ascii_lowercase());
-                }
-            }
-            6 => {
-                let n = input.int();
-                assert_eq!(take_cstr(pith_runtime::pith_int_to_hex(n)), Some(format!("{n:x}").into_bytes()));
-                assert_eq!(take_cstr(pith_runtime::pith_int_to_oct(n)), Some(format!("{n:o}").into_bytes()));
-                assert_eq!(take_cstr(pith_runtime::pith_int_to_bin(n)), Some(format!("{n:b}").into_bytes()));
-            }
-            7 => {
                 let content = input.rest();
                 if let Some(got) = sha256_by_blocks(content) {
                     assert_eq!(got, ring::digest::digest(&ring::digest::SHA256, content).as_ref());
                 }
             }
-            8 => {
+            3 => {
                 // string -> bytes -> string
                 let text = PStr::new(input.rest(), kind);
                 let content = text.content();

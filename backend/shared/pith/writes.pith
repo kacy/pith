@@ -7,7 +7,7 @@
 # the place matters. what a list holds stays when a field or a map is written.
 
 import std.collections as collections
-from facts import TUPLE_STACK_CASCADE, Facts, is_emitted_unshare, is_evicting
+from facts import RUNS_CLOSURE, TUPLE_STACK_CASCADE, Facts, is_emitted_unshare, is_evicting
 from ir import Call, FieldRead, Instruction
 from marked_ir import Function, MarkedIr
 
@@ -324,6 +324,8 @@ impl Writes:
         if callee.starts_with("pith_tls_get_or_init"):
             # the first read of a thread-local runs its initializer
             return if let initializer = call.arguments.get(1): self.places_through(known, initializer) else: ANYWHERE
+        if callee == RUNS_CLOSURE:
+            return self.places_through(known, call.arguments[0])
         # C can only get at the program's values by calling it back
         if callee.starts_with("c."):
             return self.ir.callbacks.reduce(0, fn(places: Int, name: String) => bit_or(places, self.places.get(name).unwrap_or(0)))

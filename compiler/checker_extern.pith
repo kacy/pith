@@ -125,7 +125,8 @@ pub fn check_extern_function(decl_idx: Int, param_types: List[Int], return_type:
     decl := get_node(decl_idx)
     name := decl.value
     # std calls functions of the runtime that have no other use through a block for "pith"
-    if name.starts_with("pith_") != (extern_library(decl) == "pith") or name == "main":
+    in_runtime := extern_library(decl) == "pith"
+    if name.starts_with("pith_") != in_runtime or name == "main":
         report_error_at_name(decl_idx, "E325", "'" + name + "' belongs to Pith's runtime, so it can't be a C function")
         return
     if declaration_has_generic_params(decl):
@@ -140,7 +141,8 @@ pub fn check_extern_function(decl_idx: Int, param_types: List[Int], return_type:
         if part.kind != "param" or words.len() >= param_types.len():
             continue
         tid := param_types[words.len()]
-        word := c_type(tid, part.children[0])
+        # the runtime can call a closure, which C can't
+        word := if in_runtime and get_type_info(tid).kind == "function": "i64" else: c_type(tid, part.children[0])
         words.push(word)
         if is_error_type(tid):
             return

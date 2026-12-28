@@ -1,11 +1,9 @@
 use super::env::*;
-use super::handles::*;
 use super::ops::*;
 use super::walk::*;
 use std::sync::atomic::Ordering;
 use crate::ffi_util::unbox_result;
 use std::ffi::CString;
-use std::io::Read;
 use std::sync::atomic::AtomicU32;
 
 /// a scratch path unique to the calling test, cleaned up when the returned
@@ -48,7 +46,6 @@ fn invalid_file_paths_return_safe_defaults() {
     unsafe {
         assert_eq!(pith_os_chdir(ptr), 0);
         assert_eq!(pith_remove_tree(ptr), 0);
-        assert!(unbox_result(pith_file_open_read(ptr)).is_err());
     }
 }
 

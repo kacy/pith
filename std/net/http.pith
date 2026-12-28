@@ -3724,12 +3724,11 @@ impl io.BytesWriter for ConnectionWriter:
     fn write_bytes(data: Bytes) -> Int!:
         return write_connection(self.src, data)!
 
-fn run_taker_isolated(taker: ConnectionTaker, src: ByteSource) -> Int:
+fn run_taker_isolated(taker: ConnectionTaker, src: ByteSource):
     prev_fd := active_taken_socket
     active_taken_socket = src.socket
     taker.run(ConnectionReader(src), ConnectionWriter(src)) catch 0
     active_taken_socket = prev_fd
-    return 1
 
 # run the taker a handler left on the connection it came in on, provided `resp`
 # is still the response `take_connection` returned (not replaced by middleware).
@@ -3745,7 +3744,7 @@ fn run_connection_taker(src: ByteSource, resp: HttpResponse) -> Bool:
         tcp_set_read_deadline(src.socket, 0)
         tcp_set_write_deadline(src.socket, 0)
         tcp_set_timeout(src.socket, 0)
-        failure := isolate_call(fn() -> Int => run_taker_isolated(taker, src))
+        failure := isolate_call(fn() => run_taker_isolated(taker, src))
         active_taken_socket = 0
         if failure != "":
             print_err("pith runtime error in connection taker: {failure}")
@@ -3806,12 +3805,6 @@ impl io.BytesWriter for StreamedBodyWriter:
 struct StreamProducerOutcome:
     mut err: String
 
-fn run_stream_producer_isolated(producer: fn(io.BytesWriter) -> Int!, bw: StreamedBodyWriter, out: StreamProducerOutcome) -> Int:
-    res := producer(bw)
-    if res.is_err:
-        out.err = res.err
-    return 1
-
 fn streamed_head_bytes(resp: HttpResponse, chunked: Bool, connection: String, is_head: Bool) -> Bytes!:
     # the framing field takes the body's length from here, and a sized stream has
     # declared one
@@ -3837,7 +3830,11 @@ fn write_streamed_response(src: ByteSource, writer: BufferedBytesWriter, req: Ht
         return closing != "close"
     bw := StreamedBodyWriter(src, writer, chunked, declared, 0)
     outcome := StreamProducerOutcome("")
-    trap := isolate_call(fn() -> Int => run_stream_producer_isolated(producer, bw, outcome))
+    trap := isolate_call(fn():
+        produced := producer(bw)
+        if produced.is_err:
+            outcome.err = produced.err
+    )
     if trap != "":
         report_handler_failure(req, trap)
         return false
@@ -7779,10 +7776,6 @@ fn run_handler(handler: fn(HttpRequestBytes) -> HttpResponse, req: HttpRequestBy
 struct HandlerResult:
     response: HttpResponse?
 
-fn store_handler_response(out: HandlerResult, handler: fn(HttpRequestBytes) -> HttpResponse, req: HttpRequestBytes) -> Int:
-    out.response = handler(req)
-    return 1
-
 # the answer to a request whose handler stopped at a runtime error: a 500 that
 # closes the connection, since the failed handler may have left it mid-body.
 # http/2 drops the Connection header as hop-by-hop.
@@ -7803,7 +7796,9 @@ pub fn call_isolated(handler: fn(HttpRequestBytes) -> HttpResponse, req: HttpReq
     out := HandlerResult(none)
     nested := serving_request
     serving_request = true
-    failure := isolate_call(fn() -> Int => store_handler_response(out, handler, req))
+    failure := isolate_call(fn():
+        out.response = handler(req)
+    )
     serving_request = nested
     if failure == "":
         if let resp = out.response:

@@ -1488,12 +1488,6 @@ impl io.BytesWriter for StreamDataWriter:
 struct H2ProducerOutcome:
     mut failed: Bool
 
-fn run_h2_producer_isolated(producer: fn(io.BytesWriter) -> Int!, writer: StreamDataWriter, out: H2ProducerOutcome) -> Int:
-    finished := producer(writer)
-    if finished.is_err:
-        out.failed = true
-    return 1
-
 # run the producer a handler left (see http.stream_response) over this stream: the
 # head, then a DATA frame per piece, flow controlled like any body. a producer
 # that fails or traps, or a client that went away, resets the stream without
@@ -1507,7 +1501,11 @@ fn send_streamed_response(server: Server, stream_id: Int, req: http.HttpRequestB
         server.forget(stream_id)
         return
     outcome := H2ProducerOutcome(false)
-    trap := isolate_call(fn() -> Int => run_h2_producer_isolated(producer, StreamDataWriter(server, stream_id), outcome))
+    trap := isolate_call(fn():
+        finished := producer(StreamDataWriter(server, stream_id))
+        if finished.is_err:
+            outcome.failed = true
+    )
     if trap != "":
         http.report_handler_failure(req, trap)
         server.reset(stream_id, frames.ERROR_INTERNAL_ERROR)
@@ -1626,7 +1624,7 @@ fn handle_streaming_stream(server: Server, stream_id: Int, inbox: Inbox):
     stream := ServerStream(server, stream_id, inbox, head.ok, first.end)
     # a runtime error inside the handler fails this stream alone: it is
     # reported and the stream is reset (docs/failure_isolation.md).
-    failure := isolate_call(fn() -> Int => server.handlers.stream_handler(stream))
+    failure := isolate_call(fn() => server.handlers.stream_handler(stream))
     if failure != "":
         http.report_handler_failure(stream.request, failure)
         server.reset(stream_id, frames.ERROR_INTERNAL_ERROR)

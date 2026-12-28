@@ -1161,13 +1161,11 @@ fn copy_client_hello_info(info: ClientHelloInfo) -> ClientHelloInfo:
 struct ConfigHookBox:
     mut result: ConfigHookResult?
 
-fn run_config_hook_isolated(hook: fn(ConfigHookContext) -> ConfigHookResult, ctx: ConfigHookContext, out: ConfigHookBox) -> Int:
-    out.result = hook(ctx)
-    return 1
-
 fn call_config_hook_isolated(hook: fn(ConfigHookContext) -> ConfigHookResult, ctx: ConfigHookContext, label: String) -> ConfigHookResult!:
     out := ConfigHookBox(none)
-    trap := isolate_call(fn() -> Int => run_config_hook_isolated(hook, ctx, out))
+    trap := isolate_call(fn():
+        out.result = hook(ctx)
+    )
     if trap != "":
         print_err("pith runtime error in tls {label}: {trap}")
         bt := backtrace_last_error()

@@ -6004,6 +6004,8 @@ fn check_function_call(node: Node, scope_id: Int) -> Int:
                 return check_assertion_equality(name, arg_indices, scope_id)
         if (name == "map" or name == "filter" or name == "reduce") and not is_program_name(name, scope_id):
             return check_higher_order_builtin(name, arg_indices, scope_id)
+        if name == "isolate_call" and not is_program_name(name, scope_id):
+            return check_isolate_call(arg_indices, scope_id)
         # check if it's a struct constructor, of the type that this module means by the
         # name. another module can have a type of its own with that name.
         mut struct_tid := resolve_type_name_module_scoped(name)
@@ -6493,6 +6495,21 @@ fn call_arg_expr_index(arg_idx: Int) -> Int:
         if arg_node.children.len() > 0:
             return arg_node.children[0]
     return arg_idx
+
+# isolate_call runs a function and reports what stopped it, if anything did. the
+# function returns nothing, or an Int, which is dropped.
+fn check_isolate_call(arg_indices: List[Int], scope_id: Int) -> Int:
+    if arg_indices.len() != 1:
+        report_error("E207", "isolate_call expects 1 argument, got " + arg_indices.len().to_string())
+        return TID_ERR
+    work_idx := call_arg_expr_index(arg_indices[0])
+    note_literal_target(work_idx, add_type_info(ti_function([], TID_VOID)))
+    work_tid := c_check_expr(work_idx, scope_id)
+    work := get_type_info(work_tid)
+    is_accepted := work.kind == "function" and work.param_types.is_empty() and (work.return_type == TID_VOID or work.return_type == TID_INT)
+    if not is_error_type(work_tid) and not is_accepted:
+        report_error_at(work_idx, "E219", "argument type mismatch: expected fn(), got " + type_text(work_tid))
+    return TID_STRING
 
 fn check_higher_order_builtin(name: String, arg_indices: List[Int], scope_id: Int) -> Int:
     return match name:

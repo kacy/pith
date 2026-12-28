@@ -81,14 +81,25 @@ pub struct Link:
 # off mid-flight means anyway.
 mut trace_active := false
 
+# whether this task makes no spans for now (see pause)
+threadlocal mut is_paused := false
+
 # turn tracing on or off process-wide. std.obs.init sets this from the
 # environment; until then start() is a no-op.
 pub fn set_active(on: Bool):
     trace_active = on
 
-# whether tracing is currently active.
+# whether tracing is currently active, for this task.
 pub fn is_active() -> Bool:
-    return trace_active
+    return trace_active and not is_paused
+
+## stop making spans in this task, or go on with them. returns whether they were
+## stopped before. an exporter pauses while it sends, so that its own requests
+## don't become spans that it has to send next.
+pub fn pause(on: Bool) -> Bool:
+    was_paused := is_paused
+    is_paused = on
+    return was_paused
 
 # the current span per os thread. a fresh thread (including a spawned task)
 # starts with no active span; propagate across a spawn with current_context()
@@ -303,7 +314,7 @@ fn sample_child(trace_id: String, parent_sampled: Bool) -> Bool:
 # says no, the span still gets ids and becomes current (so context propagates)
 # but is not recorded — recording=false keeps it out of the export buffer.
 pub fn start_kind(name: String, kind: Int) -> Span:
-    if not trace_active:
+    if not is_active():
         return no_op_span()
     mut trace_id := cur_trace_id
     parent_id := cur_span_id

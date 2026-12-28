@@ -1,0 +1,285 @@
+# c_layout.pith - where C keeps the fields of a struct, and how one travels by value
+#
+# a C type is written as its machine type, or as the types of a struct's fields in
+# parentheses: "(f32,(i8,i64))". every system has its own rules for the registers that the
+# fields of a struct go in. they are all here: a backend only gets calls whose arguments
+# are integers and floats.
+#
+# an argument that C expects on the stack is laid out by `plan_call` too. the call passes
+# those bytes as words, behind zeros that use up the integer registers.
+
+import std.os as os
+
+SIZES := {
+    "bool": 1,
+    "i8": 1,
+    "u8": 1,
+    "i16": 2,
+    "u16": 2,
+    "i32": 4,
+    "u32": 4,
+    "f32": 4,
+    "i64": 8,
+    "f64": 8
+}
+
+## a field and where it starts, in bytes.
+pub struct CField:
+    pub kind: String
+    pub offset: Int
+
+## whether a C type is a struct.
+pub fn is_c_struct(kind: String) -> Bool:
+    return kind.starts_with("(")
+
+fn round_up(size: Int, unit: Int) -> Int:
+    return (size + unit - 1) / unit * unit
+
+# the types between the parentheses of a struct
+fn member_kinds(kind: String) -> List[String]:
+    mut kinds: List[String] := []
+    mut depth := 0
+    mut start := 1
+    for at in 1..kind.len():
+        match kind[at]:
+            "(" => depth += 1
+            ")" if depth > 0 => depth -= 1
+            "," | ")" if depth == 0 =>
+                kinds.push(kind.substring(start, at))
+                start = at + 1
+            _ => ()
+    return kinds
+
+fn align_of(kind: String) -> Int:
+    if not is_c_struct(kind):
+        return SIZES[kind]
+    mut largest := 1
+    for member in member_kinds(kind):
+        largest = max(largest, align_of(member))
+    return largest
+
+## the fields of a struct. one that is a struct counts as one.
+pub fn fields_of(kind: String) -> List[CField]:
+    mut fields: List[CField] := []
+    mut end := 0
+    for member in member_kinds(kind):
+        start := round_up(end, align_of(member))
+        fields.push(CField(member, start))
+        end = start + size_of(member)
+    return fields
+
+## how many bytes a C type takes.
+pub fn size_of(kind: String) -> Int:
+    if not is_c_struct(kind):
+        return SIZES[kind]
+    fields := fields_of(kind)
+    last := fields[fields.len() - 1]
+    return round_up(last.offset + size_of(last.kind), align_of(kind))
+
+# the fields of a struct and of the structs in it
+fn scalars_of(kind: String) -> List[CField]:
+    if not is_c_struct(kind):
+        return [CField(kind, 0)]
+    mut scalars: List[CField] := []
+    for field in fields_of(kind):
+        for scalar in scalars_of(field.kind):
+            scalars.push(CField(scalar.kind, field.offset + scalar.offset))
+    return scalars
+
+fn is_float(kind: String) -> Bool:
+    return kind == "f32" or kind == "f64"
+
+## the rules for calls: x86-64 as every Unix has them, AArch64, and AArch64 as Apple has it.
+pub enum CallRules:
+    X86
+    Arm
+    Apple
+
+impl CallRules:
+    fn integer_registers() -> Int:
+        return if self == CallRules.X86: 6 else: 8
+
+## the rules of the machine that this runs on.
+pub fn host_rules() -> CallRules:
+    if os.arch() != "aarch64":
+        return CallRules.X86
+    return if os.platform() == "darwin": CallRules.Apple else: CallRules.Arm
+
+FLOAT_REGISTERS := 8
+
+# the largest struct that travels in integer registers
+LARGEST_IN_REGISTERS := 16
+
+## something that a call passes: an argument, or a part of one that is a struct.
+pub struct CPart:
+    ## which argument it's from
+    pub argument: Int
+    ## the type that it travels as
+    pub kind: String
+    ## where the part starts in the struct, or none for a whole argument. for a struct
+    ## that is the address of a copy.
+    pub offset: Int? = none
+    ## how many bytes of the struct it is
+    pub size: Int = 8
+
+## the parts of a struct when it travels in registers. empty for one that is too large.
+fn parts_of(argument: Int, kind: String, rules: CallRules) -> List[CPart]:
+    scalars := scalars_of(kind)
+    first := scalars[0].kind
+    if rules != CallRules.X86 and is_float(first) and scalars.len() <= 4 and scalars.filter(fn(field: CField) => field.kind != first).is_empty():
+        # each of up to four floats of one size has a register
+        return scalars.map(fn(field: CField) => CPart(argument, "f64", field.offset, SIZES[field.kind]))
+    mut parts: List[CPart] := []
+    if size_of(kind) > LARGEST_IN_REGISTERS:
+        return parts
+    for word in 0..round_up(size_of(kind), 8) / 8:
+        inside := scalars.filter(fn(field: CField) => field.offset / 8 == word)
+        # x86-64 has a word of floats alone in a float register
+        floats_only := rules == CallRules.X86 and inside.filter(fn(field: CField) => not is_float(field.kind)).is_empty()
+        parts.push(CPart(argument, if floats_only: "f64" else: "i64", word * 8))
+    return parts
+
+## an argument that goes on the stack.
+pub struct CSpill:
+    pub argument: Int
+    ## "i64" for the address of a struct's copy
+    pub kind: String
+    pub offset: Int
+
+## how to pass the arguments of a call, in the order that the backends get them:
+## integers, padding, floats, and the words of the stack.
+pub struct CallPlan:
+    pub integers: List[CPart] = []
+    pub floats: List[CPart] = []
+    pub spilled: List[CSpill] = []
+    ## how many bytes the spilled arguments take
+    pub mut stack_size: Int = 0
+    ## the parts that a struct comes back in. empty when C writes it to memory.
+    pub results: List[CPart] = []
+    rules: CallRules
+    returns: String
+
+## plan a call of a function with these types.
+pub fn plan_call(arguments: List[String], returns: String, rules: CallRules) -> CallPlan:
+    results := if is_c_struct(returns): parts_of(0, returns, rules) else: []
+    plan := CallPlan(rules: rules, returns: returns, results: results)
+    mut integers_left := rules.integer_registers()
+    mut floats_left := FLOAT_REGISTERS
+    if plan.has_result_address() and rules == CallRules.X86:
+        # the address has an integer register here, and one of its own on AArch64
+        integers_left -= 1
+    for argument, i in arguments:
+        mut kind := argument
+        mut parts: List[CPart] := []
+        if is_c_struct(kind):
+            parts = parts_of(i, kind, rules)
+            if parts.is_empty() and rules != CallRules.X86:
+                kind = "i64"
+        if not is_c_struct(kind):
+            parts = [CPart(i, kind)]
+        floats := parts.filter(fn(part: CPart) => is_float(part.kind))
+        integers := parts.filter(fn(part: CPart) => not is_float(part.kind))
+        if not parts.is_empty() and integers.len() <= integers_left and floats.len() <= floats_left:
+            integers_left -= integers.len()
+            floats_left -= floats.len()
+            plan.integers.extend(integers)
+            plan.floats.extend(floats)
+            continue
+        if rules != CallRules.X86:
+            # nothing after this gets a register that this didn't fit in
+            integers_left = if integers.is_empty(): integers_left else: 0
+            floats_left = if floats.is_empty(): floats_left else: 0
+        plan.spill(i, kind, floats.len() == parts.len())
+    return plan
+
+fn repeated(kind: String, count: Int) -> List[String]:
+    return "{kind} ".repeat(count).split(" ")
+
+impl CallPlan:
+    ## whether C writes the result to memory that the call gives it.
+    pub fn has_result_address() -> Bool:
+        return is_c_struct(self.returns) and self.results.is_empty()
+
+    ## how many words the arguments on the stack take.
+    pub fn stack_words() -> Int:
+        return round_up(self.stack_size, 8) / 8
+
+    ## how many integer registers to fill so that the words after them go on the stack.
+    pub fn padding() -> Int:
+        if self.spilled.is_empty():
+            return 0
+        used := self.integers.len() + (if self.has_result_address() and self.rules == CallRules.X86: 1 else: 0)
+        return self.rules.integer_registers() - used
+
+    # put an argument on the stack. each starts at a word, but Apple packs numbers and
+    # structs of floats.
+    fn spill(argument: Int, kind: String, has_only_floats: Bool):
+        packs := self.rules == CallRules.Apple and (has_only_floats or not is_c_struct(kind))
+        start := round_up(self.stack_size, if packs: align_of(kind) else: 8)
+        self.spilled.push(CSpill(argument, kind, start))
+        self.stack_size = start + (if packs: size_of(kind) else: round_up(size_of(kind), 8))
+
+    ## the types of the call, as the ir's `extern` line has them.
+    pub fn signature() -> String:
+        mut words := [self.returns]
+        if self.has_result_address():
+            words = ["void", "sret:{size_of(self.returns)}"]
+        elif is_c_struct(self.returns):
+            words = [self.results.map(fn(part: CPart) => part.kind).join("+")]
+        words.extend(self.integers.map(fn(part: CPart) => part.kind))
+        words.extend(repeated("i64", self.padding()))
+        words.extend(self.floats.map(fn(part: CPart) => part.kind))
+        words.extend(repeated("i64", self.stack_words()))
+        return words.join(" ")
+
+fn offsets(kind: String) -> List[Int]:
+    return fields_of(kind).map(fn(field: CField) => field.offset)
+
+test "fields are where C has them":
+    assert_eq("{offsets("(i8,i32,i8,f64,bool)")}", "[0, 4, 8, 16, 24]")
+    assert_eq(size_of("(i8,i32,i8,f64,bool)"), 32)
+    assert_eq(size_of("(i8,i16,i8)"), 6)
+    nested := "(i8,(i8,(i16,i8)),f32)"
+    assert_eq("{offsets(nested)}", "[0, 2, 8]")
+    assert_eq(size_of(nested), 12)
+    assert_eq(scalars_of(nested).map(fn(field: CField) => "{field.kind}@{field.offset}").join(" "), "i8@0 i8@2 i16@4 i8@6 f32@8")
+
+fn signatures(arguments: List[String], returns: String) -> String:
+    return [CallRules.X86, CallRules.Arm, CallRules.Apple].map(fn(rules: CallRules) => plan_call(arguments, returns, rules).signature()).join("; ")
+
+test "small structs travel in registers":
+    assert_eq(signatures(["(i32,i32)", "i8"], "(i64,i64)"), "i64+i64 i64 i8; i64+i64 i64 i8; i64+i64 i64 i8")
+    assert_eq(signatures(["(f32,f32)"], "(f32,f32)"), "f64 f64; f64+f64 f64 f64; f64+f64 f64 f64")
+    assert_eq(signatures(["(f64,i32)"], "(i64,f64)"), "i64+f64 i64 f64; i64+i64 i64 i64; i64+i64 i64 i64")
+    # a float next to an integer in one word goes where the integer does
+    assert_eq(signatures(["(f32,i32)"], "(f32,f32,f32)"), "f64+f64 i64; f64+f64+f64 i64; f64+f64+f64 i64")
+
+test "large structs travel in memory":
+    large := "(i64,i64,i64)"
+    assert_eq(signatures([large], large), "void sret:24 i64 i64 i64 i64 i64 i64 i64 i64; void sret:24 i64; void sret:24 i64")
+    floats := "(f64,f64,f64)"
+    assert_eq(signatures([floats], floats), "void sret:24 i64 i64 i64 i64 i64 i64 i64 i64; f64+f64+f64 f64 f64 f64; f64+f64+f64 f64 f64 f64")
+
+test "a struct is never split between registers and the stack":
+    words := repeated("i64", 5)
+    words.extend(["(i64,i64)", "i32"])
+    x86 := plan_call(words, "void", CallRules.X86)
+    # the register that the struct didn't use is there for the next argument
+    assert_eq((x86.integers.len(), x86.padding(), x86.stack_words()), (6, 0, 2))
+    words.insert(0, "i64")
+    words.insert(0, "i64")
+    arm := plan_call(words, "void", CallRules.Arm)
+    assert_eq((arm.integers.len(), arm.padding(), arm.stack_words()), (7, 1, 3))
+    assert_eq(arm.spilled.map(fn(spill: CSpill) => "{spill.kind}@{spill.offset}").join(" "), "(i64,i64)@0 i32@16")
+
+fn places(arguments: List[String], rules: CallRules) -> String:
+    return plan_call(arguments, "void", rules).spilled.map(fn(spill: CSpill) => spill.offset.to_string()).join(" ")
+
+test "Apple packs what goes on the stack":
+    floats := repeated("f64", 7)
+    floats.extend(["(f32,f32,f32)", "f32", "(f32,f32)", "f64"])
+    assert_eq(places(floats, CallRules.Arm), "0 16 24 32")
+    assert_eq(places(floats, CallRules.Apple), "0 12 16 24")
+    integers := repeated("i64", 8)
+    integers.extend(["i8", "i16", "(i8,i8)", "bool"])
+    assert_eq(places(integers, CallRules.Apple), "0 2 8 16")

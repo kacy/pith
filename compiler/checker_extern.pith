@@ -1,13 +1,14 @@
 # checker_extern.pith — C functions and code that is allowed to call them
 #
-# an `extern` block declares functions of a C library, which the compiler takes
-# at their word: E325 is for a declaration that C can't have. calling one is
+# an `extern` block declares functions and structs of a C library, which the compiler
+# takes at their word: E325 is for a declaration that C can't have. calling one is
 # unsafe, and so is calling an `unsafe fn`: E324 is for a call outside `unsafe`.
 
 from ast import Node, extern_library, get_node, is_variadic
+from c_layout import is_c_struct
 from checker_diagnostics import report_error_at, report_error_at_name, report_error_with_fix_at
-from checker_tables import declaration_has_generic_params, extern_signature, record_extern_signature
-from types import TID_BOOL, TID_BYTES, TID_FLOAT, TID_INT, TID_INT16, TID_INT32, TID_INT64, TID_INT8, TID_POINTER, TID_STRING, TID_UINT, TID_UINT16, TID_UINT32, TID_UINT64, TID_UINT8, TID_VOID, TypeInfo, is_error_type, type_text
+from checker_tables import declaration_has_generic_params, extern_signature, extern_struct_declaration, record_extern_signature
+from types import TID_BOOL, TID_BYTES, TID_FLOAT, TID_INT, TID_INT16, TID_INT32, TID_INT64, TID_INT8, TID_POINTER, TID_STRING, TID_UINT, TID_UINT16, TID_UINT32, TID_UINT64, TID_UINT8, TID_VOID, TypeInfo, get_type_info, is_error_type, type_text
 
 # the machine type that a value has when C gets it. a String and a Bytes go as the
 # address of their text or bytes.
@@ -49,12 +50,73 @@ pub fn extra_machine_type(tid: Int) -> String:
         "void" => ""
         word => word
 
-# the machine type of a parameter or a result, from its type and how it is written.
-fn written_machine_type(tid: Int, type_idx: Int) -> String:
-    return if tid == TID_FLOAT and is_c_float(type_idx): "f32" else: machine_type(tid)
+# the structs whose fields are being looked at, to stop at one that contains itself
+mut open_structs: Set[Int] := {}
+
+## the C type of a parameter, a result or a field, from its type and how it is written: a
+## machine type, or the fields of a struct as c_layout.pith has them. "" when C can't have
+## one of this type.
+pub fn c_type(tid: Int, type_idx: Int) -> String:
+    if tid == TID_FLOAT and is_c_float(type_idx):
+        return "f32"
+    decl_idx := extern_struct_declaration(tid)
+    if decl_idx < 0:
+        return machine_type(tid)
+    if open_structs.contains(tid):
+        return ""
+    open_structs.add(tid)
+    types := field_c_types(tid, decl_idx)
+    open_structs.remove(tid)
+    return if types.is_empty() or types.contains(""): "" else: "({types.join(",")})"
+
+# the C type of each field of a struct
+fn field_c_types(tid: Int, decl_idx: Int) -> List[String]:
+    field_types := get_type_info(tid).field_types
+    mut types: List[String] := []
+    for child in get_node(decl_idx).children:
+        field := get_node(child)
+        if field.kind == "field" and types.len() < field_types.len():
+            field_type := field_types[types.len()]
+            is_text := field_type == TID_STRING or field_type == TID_BYTES or field_type == TID_VOID
+            types.push(if is_text: "" else: c_type(field_type, field.children[0]))
+    return types
+
+## check a struct of an `extern` block.
+pub fn check_extern_struct(tid: Int, decl_idx: Int):
+    decl := get_node(decl_idx)
+    if declaration_has_generic_params(decl):
+        report_error_at_name(decl_idx, "E325", "the C struct '{decl.value}' can't have type parameters")
+        return
+    if tid < 0:
+        return
+    open_structs.add(tid)
+    types := field_c_types(tid, decl_idx)
+    open_structs.remove(tid)
+    mut at := 0
+    for child in decl.children:
+        field := get_node(child)
+        if field.kind != "field" or at >= types.len():
+            continue
+        field_type := get_type_info(tid).field_types[at]
+        if types[at] == "" and not is_error_type(field_type):
+            report_c_type(field.children[0], field_type, "a C struct can't have a field")
+        at += 1
+
+# report a type that C can't have. a struct can be one that it has.
+fn report_c_type(type_idx: Int, tid: Int, problem: String):
+    message := "{problem} of type {type_text(tid)}"
+    if get_type_info(tid).kind == "struct" and extern_struct_declaration(tid) < 0:
+        report_error_with_fix_at(type_idx, "E325", message, "move the struct to an `extern` block, which gives it C's layout")
+    elif tid == TID_STRING or tid == TID_BYTES:
+        report_error_with_fix_at(type_idx, "E325", message, "use a Pointer, and copy what it points at with std.c")
+    else:
+        report_error_at(type_idx, "E325", message)
 
 ## whether a Pointer can read and write values of this type.
 pub fn is_memory_type(tid: Int) -> Bool:
+    return is_number_or_pointer(tid) or extern_struct_declaration(tid) >= 0
+
+fn is_number_or_pointer(tid: Int) -> Bool:
     return tid != TID_STRING and tid != TID_BYTES and tid != TID_VOID and machine_type(tid) != ""
 
 ## check a function of an `extern` block, whose parameters and result have these
@@ -77,25 +139,27 @@ pub fn check_extern_function(decl_idx: Int, param_types: List[Int], return_type:
         if part.kind != "param" or words.len() >= param_types.len():
             continue
         tid := param_types[words.len()]
-        word := written_machine_type(tid, part.children[0])
+        word := c_type(tid, part.children[0])
         words.push(word)
         if is_error_type(tid):
             return
         if word == "" or word == "void":
-            report_error_at(part.children[0], "E325", "C can't take a value of type " + type_text(tid))
+            report_c_type(part.children[0], tid, "C can't take a value")
             return
         if part.children.len() > 1:
             report_error_at(part.children[1], "E325", "a parameter of the C function '" + name + "' can't have a default")
             return
     if is_error_type(return_type):
         return
-    if return_type == TID_STRING or return_type == TID_BYTES:
-        report_error_with_fix_at(returns_idx, "E325", "C can't return a value of type " + type_text(return_type), "return a Pointer, and copy what it points at with std.c")
+    returns := c_type(return_type, returns_idx)
+    if return_type == TID_STRING or return_type == TID_BYTES or returns == "":
+        report_c_type(returns_idx, return_type, "C can't return a value")
         return
-    if machine_type(return_type) == "":
-        report_error_at(returns_idx, "E325", "C can't return a value of type " + type_text(return_type))
+    words.insert(0, returns)
+    if is_variadic(decl) and not words.filter(is_c_struct).is_empty():
+        report_error_at_name(decl_idx, "E325", "the C function '{name}' takes `...`, so it can't take or return a struct by value")
         return
-    signature := "{written_machine_type(return_type, returns_idx)} {words.join(" ")}".trim()
+    signature := words.join(" ")
     if record_extern_signature(name, signature) != signature:
         report_error_at_name(decl_idx, "E325", "the C function '" + name + "' is declared with other types elsewhere in the program")
 
@@ -115,10 +179,13 @@ pub fn check_c_callback(use_idx: Int, decl_idx: Int, signature: TypeInfo):
             report_error_at(use_idx, "E325", "'{decl.value}' takes `...`, and a pointer to it wouldn't say what a call gives it")
         return
     for tid in signature.param_types:
-        if not is_memory_type(tid):
+        if extern_struct_declaration(tid) >= 0:
+            report_error_at(use_idx, "E325", "'{decl.value}' takes a struct by value, which works for calls to C and not for calls from it")
+            return
+        if not is_number_or_pointer(tid):
             report_error_with_fix_at(use_idx, "E325", "'{decl.value}' takes a value of type {type_text(tid)}, which C can't give it", "take a Pointer, and copy what it points at")
             return
-    if signature.return_type != TID_VOID and not is_memory_type(signature.return_type):
+    if signature.return_type != TID_VOID and not is_number_or_pointer(signature.return_type):
         report_error_at(use_idx, "E325", "'{decl.value}' returns a value of type {type_text(signature.return_type)}, which C can't take")
         return
     floats := signature.param_types.filter(fn(tid: Int) => tid == TID_FLOAT).len()

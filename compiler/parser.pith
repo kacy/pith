@@ -5,7 +5,7 @@
 
 from lexer import int_literal_magnitude, tok_kind, tok_value, tok_line, tok_col, tok_offset, tok_len, tok_count, load_tokens, push_tokens, pop_tokens
 from std.pith.lexer import Token, lex_interpolation, unescape_interp_expr, interp_raw_offsets, split_format_spec
-from ast import add_node, add_node_with_type_args, add_leaf, get_node, node_count, set_node_value, set_node_name_position, node_child, node_kind, from_import_alias_receiver, swap_unsafe
+from ast import add_node, add_node_with_type_args, add_leaf, append_node_child, get_node, node_count, set_node_value, set_node_name_position, node_child, node_kind, from_import_alias_receiver, swap_unsafe
 from errors import Diagnostic
 
 # ---------------------------------------------------------------
@@ -2397,7 +2397,7 @@ fn guard_error_here(message: String, fix: String):
     at := position_from_mark(current_token_position)
     parser_report_error_at(at.0, at.1, "E274", message, fix)
 
-# `extern "name":` lists functions of a C library. each lands as a declaration of
+# `extern "name":` lists functions and structs of a C library. each lands as a declaration of
 # its own, a function with no body and with the library as a last child. calling
 # one is unsafe, since the compiler can't check what it declares.
 fn parse_extern_block(decls: List[Int]):
@@ -2415,11 +2415,11 @@ fn parse_extern_block(decls: List[Int]):
     while not check("dedent") and not check("eof"):
         at := current_token_position
         is_pub := match_tok("kw_pub")
-        if check("kw_fn"):
-            decl := parse_extern_fn(library)
+        if check("kw_fn") or check("kw_struct"):
+            decl := if check("kw_fn"): parse_extern_fn(library) else: parse_extern_struct(library)
             decls.push(if is_pub: add_node_with_position("pub", "", [decl]) else: decl)
         else:
-            parser_report_error_at_next("E242", "expected a function of the library", "write its signature: `fn name(count: Int32) -> Int32`")
+            parser_report_error_at_next("E242", "expected a function or a struct of the library", "write the signature of a function: `fn name(count: Int32) -> Int32`")
             skip_to_line_end()
         if current_token_position == at:
             advance_token()
@@ -2446,6 +2446,13 @@ fn parse_extern_fn(library: String) -> Int:
     children.push(add_leaf("extern", library, sig.name_line, sig.name_col))
     idx := add_node("fn_decl", sig.value, children, sig.line, sig.col)
     set_node_name_position(idx, sig.name_line, sig.name_col)
+    return idx
+
+# a struct with C's layout. it ends with the mark that a C function ends with.
+fn parse_extern_struct(library: String) -> Int:
+    idx := parse_struct_decl()
+    decl := get_node(idx)
+    append_node_child(idx, add_leaf("extern", library, decl.name_line, decl.name_col))
     return idx
 
 fn skip_to_line_end():

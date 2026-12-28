@@ -20,7 +20,7 @@ from ir_type_infer import ir_bytes_keyed_target, ir_container_store_takes_count,
 from ir_analysis import ir_callee_runs_user_code, ir_later_operands_drop, ir_select_arm_returns_binding, ir_subtree_assigns_name, ir_subtree_keeps_storage, ir_subtree_mentions_ident
 from ir_rc_lifecycle import ir_attach_result_box_dtor, ir_branches_take_counts, ir_expr_is_borrowed, ir_expr_is_fresh_string_index, ir_inflight_field_value, ir_inflight_operand, ir_inflight_pop_n, ir_optional_subject_is_owned, ir_owned_operand_kind, ir_pin_arg_inflight, ir_pin_operand, ir_rc_local_kind, ir_release_fresh_result_arg, ir_release_owned_index_key, ir_release_owned_operand, ir_release_owned_optional_operand, ir_runtime_opt_producer_payload_kind, ir_string_interp_part_owned, ir_unpin_args, ir_unpin_operand
 from ir_display_emit import ir_displayable_struct_name, ir_emit_display_struct, ir_emit_stringify_value, ir_emit_optional_value_to_string, ir_emit_result_value_to_string, ir_interp_spec_align, ir_interp_spec_fill, ir_interp_spec_precision, ir_interp_spec_width
-from ir_dtors_tracers import ir_emit_attach_instance_dtor, ir_emit_attach_tuple_dtor, ir_emit_share_expr, ir_emit_share_reg, ir_emit_variant_alloc
+from ir_dtors_tracers import ir_emit_struct_of, ir_emit_attach_tuple_dtor, ir_emit_share_expr, ir_emit_share_reg, ir_emit_variant_alloc
 from ir_synth_helpers import ir_collect_select_parts, ir_emit_ok_result_tuple, ir_emit_some_over, ir_emit_tuple_literal_stores, ir_interface_methods, ir_interface_slot_target, ir_interface_type_id, IrSelectParts
 
 # lower a weak field's incoming value to the bare target pointer it should
@@ -586,14 +586,7 @@ fn ir_emit_struct_named_init(sname: String, arg_nodes: List[Int], tid: Int, hook
         field_idx += 1
     ir_inflight_pop_n(inflight)
 
-    r := ir_reg()
-    field_count_r := ir_reg()
-    ir_emit("iconst {field_count_r} {total_fields}")
-    ir_emit_call1(r, "__struct_alloc", "struct:" + sname, field_count_r)
-    for field_reg, fi in field_regs:
-        ir_emit("sstore {r} {fi} {field_reg}")
-    ir_emit_attach_instance_dtor(r, sname, tid)
-    return r
+    return ir_emit_struct_of(sname, tid, field_regs)
 
 ## lower struct positional init.
 pub fn ir_emit_struct_positional_init(sname: String, arg_nodes: List[Int], tid: Int, hooks: IrEmitHooks) -> Int:
@@ -647,14 +640,7 @@ pub fn ir_emit_struct_positional_init(sname: String, arg_nodes: List[Int], tid: 
         field_idx += 1
     ir_inflight_pop_n(inflight)
 
-    r := ir_reg()
-    field_count_r := ir_reg()
-    ir_emit("iconst {field_count_r} {total_fields}")
-    ir_emit_call1(r, "__struct_alloc", "struct:" + sname, field_count_r)
-    for field_reg, fi in field_regs:
-        ir_emit("sstore {r} {fi} {field_reg}")
-    ir_emit_attach_instance_dtor(r, sname, tid)
-    return r
+    return ir_emit_struct_of(sname, tid, field_regs)
 
 ## lower struct init.
 pub fn ir_emit_struct_init(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:

@@ -1,6 +1,6 @@
 # churn what a C call is given and what it returns: text made for one call, bytes
-# that a pointer reads, a buffer that its Drop frees, on both ways out of a function, and
-# the values of a function that C calls.
+# that a pointer reads, a buffer that its Drop frees, on both ways out of a function, the
+# values of a function that C calls, and structs with C's layout.
 import leakprobe as probe
 import std.bytes as bytes
 import std.c as c
@@ -9,6 +9,16 @@ extern "c":
     fn strlen(text: String) -> UInt
     fn memcmp(a: Bytes, b: Bytes, size: Int) -> Int32
     fn qsort(base: Pointer, count: Int, size: Int, compare: Pointer)
+
+    struct Quotient:
+        whole: Int
+        rest: Int
+
+    struct Pair:
+        first: Quotient
+        second: Quotient
+
+    fn ldiv(numerator: Int, denominator: Int) -> Quotient
 
 fn copied(i: Int, fails: Bool) -> String!:
     room := c.buffer(64)!
@@ -32,6 +42,20 @@ fn smallest(i: Int) -> Int!:
     unsafe qsort(room.pointer(), 3, 8, Pointer(by_text))
     return unsafe room.pointer().load[Int]()
 
+fn offset(i: Int) -> Int!:
+    if i % 2 == 0:
+        fail "no room for {i}"
+    return 8
+
+# the struct that a call returns, two in one, and one whose place isn't known
+fn structs(i: Int) -> Int!:
+    room := c.buffer(40)!
+    unsafe:
+        room.pointer().store[Pair](Pair(ldiv(i, 7), ldiv(i, 5)))
+        pair := room.pointer().load[Pair]()
+        room.pointer().store[Quotient](Quotient(pair.first.rest, i), offset(i)!)
+        return room.pointer().load[Quotient](8).whole + ldiv(pair.second.whole, 3).rest
+
 fn round(i: Int) -> Int:
     text := copied(i, i % 2 == 0) catch "none"
     a := bytes.from_string_utf8(text)
@@ -42,7 +66,7 @@ fn main():
     n := probe.rounds()
     mut total := 0
     for i in 0..n:
-        total += round(i) + (smallest(i) catch 0)
+        total += round(i) + (smallest(i) catch 0) + (structs(i) catch 0)
     if total == -999:
         print("impossible")
     print("{probe.peak_kb()}")

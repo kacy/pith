@@ -35,10 +35,10 @@ fn is_upper(character: String) -> Bool:
     return code >= 65 and code <= 90
 
 fn is_signature_keyword(word: String) -> Bool:
-    return word == "pub" or word == "fn" or word == "struct" or word == "enum" or word == "trait" or word == "impl" or word == "mut" or word == "for"
+    return word == "pub" or word == "fn" or word == "struct" or word == "enum" or word == "interface" or word == "impl" or word == "unsafe" or word == "mut" or word == "for"
 
 fn introduces_a_name(word: String) -> Bool:
-    return word == "fn" or word == "struct" or word == "enum" or word == "trait"
+    return word == "fn" or word == "struct" or word == "enum" or word == "interface"
 
 fn span(class_name: String, text: String) -> String:
     return "<span class=" + quoted(class_name) + ">" + text + "</span>"
@@ -209,7 +209,7 @@ fn first_line(text: String) -> String:
 
 # --- items -------------------------------------------------------------
 
-# the trait belongs in a method's anchor: a type can carry both an inherent
+# the interface belongs in a method's anchor: a type can carry both an inherent
 # `read` and the `read` that satisfies Reader, and they are different methods.
 fn item_id(module_name: String, item: Item) -> String:
     if item.owner != "" and item.via != "":
@@ -250,7 +250,7 @@ fn render_members(label: String, entries: List[String]) -> String:
     return out.string()
 
 # a type renders as a card: its own declaration, then its fields or variants,
-# then its inherent methods, then one group per trait it implements.
+# then its inherent methods, then one group per interface it implements.
 fn render_type_card(module: Module, type_item: Item) -> String:
     module_name := module.name
     out := io.string_buffer()
@@ -269,9 +269,9 @@ fn render_type_card(module: Module, type_item: Item) -> String:
         for method in inherent:
             members.write(render_item(module_name, method, "item"))
 
-    for trait_name in traits_of(module, type_item.name):
-        members.write("<h3>impl " + escape_html(trait_name) + "</h3>")
-        for method in methods_for(module, type_item.name, trait_name):
+    for interface_name in interfaces_of(module, type_item.name):
+        members.write("<h3>impl " + escape_html(interface_name) + "</h3>")
+        for method in methods_for(module, type_item.name, interface_name):
             members.write(render_item(module_name, method, "item"))
 
     members_html := members.string()
@@ -297,7 +297,7 @@ fn items_of_kind(module: Module, kind: String) -> List[Item]:
     return out
 
 fn is_type_kind(kind: String) -> Bool:
-    return kind == "struct" or kind == "enum" or kind == "trait"
+    return kind == "struct" or kind == "enum" or kind == "interface"
 
 fn methods_for(module: Module, owner: String, via: String) -> List[Item]:
     mut out: List[Item] := []
@@ -306,19 +306,19 @@ fn methods_for(module: Module, owner: String, via: String) -> List[Item]:
             out.push(item)
     return out
 
-# the traits a type implements, in the order the impl blocks appear.
-fn traits_of(module: Module, owner: String) -> List[String]:
-    mut traits: List[String] := []
+# the interfaces a type implements, in the order the impl blocks appear.
+fn interfaces_of(module: Module, owner: String) -> List[String]:
+    mut interfaces: List[String] := []
     for item in module.items:
         if item.kind != "method" or item.owner != owner or item.via == "":
             continue
         mut seen := false
-        for known in traits:
+        for known in interfaces:
             if known == item.via:
                 seen = true
         if not seen:
-            traits.push(item.via)
-    return traits
+            interfaces.push(item.via)
+    return interfaces
 
 fn has_type_named(module: Module, name: String) -> Bool:
     for item in module.items:

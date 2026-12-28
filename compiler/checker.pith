@@ -5102,13 +5102,18 @@ fn bare_name_import_sources(name: String) -> List[String]:
 fn is_raw_handle_builtin(name: String) -> Bool:
     return name.starts_with("byte_buffer_")
 
+# whether `name` means something the program declares: a local, a function of
+# this module or an imported one. such a name wins over a builtin.
+fn is_program_name(name: String, scope_id: Int) -> Bool:
+    idx := lookup_binding_index_preferring(scope_id, name, current_checker_module_path, bare_name_import_sources(name))
+    return idx >= 0 and binding_decl_node_at(idx) >= 0
+
 # E251 for a raw-handle builtin named outside std.bytes. a function the
 # program declares under the same name is its own and stays callable.
 fn builtin_reachable_here(node_idx: Int, name: String, scope_id: Int) -> Bool:
     if not is_raw_handle_builtin(name) or in_std_bytes():
         return true
-    owned_idx := lookup_binding_index_preferring(scope_id, name, current_checker_module_path, bare_name_import_sources(name))
-    if owned_idx >= 0 and binding_decl_node_at(owned_idx) >= 0:
+    if is_program_name(name, scope_id):
         return true
     report_error_with_fix_at(node_idx, "E251", "'" + name + "' is internal to std.bytes", "use bytes.buffer() or bytes.array() and their methods")
     return false
@@ -6092,14 +6097,13 @@ fn check_function_call(node: Node, scope_id: Int) -> Int:
         if name == "assert_eq" or name == "assert_ne":
             if lookup_binding(scope_id, name) < 0:
                 return check_assertion_equality(name, arg_indices, scope_id)
-        if name == "map":
-            return check_list_map_builtin(arg_indices, scope_id)
-        if name == "filter":
-            return check_list_filter_builtin(arg_indices, scope_id)
-        if name == "reduce":
-            return check_list_reduce_builtin(arg_indices, scope_id)
-        # check if it's a struct constructor
-        struct_tid := lookup_type_id(name)
+        if (name == "map" or name == "filter" or name == "reduce") and not is_program_name(name, scope_id):
+            return check_higher_order_builtin(name, arg_indices, scope_id)
+        # check if it's a struct constructor, of the type that this module means by the
+        # name. another module can have a type of its own with that name.
+        mut struct_tid := resolve_type_name_module_scoped(name)
+        if struct_tid < 0:
+            struct_tid = lookup_type_id(name)
         if struct_tid >= 0:
             info := get_type_info(struct_tid)
             if info.kind == "struct":
@@ -6585,6 +6589,12 @@ fn call_arg_expr_index(arg_idx: Int) -> Int:
             return arg_node.children[0]
     return arg_idx
 
+fn check_higher_order_builtin(name: String, arg_indices: List[Int], scope_id: Int) -> Int:
+    return match name:
+        "map" => check_list_map_builtin(arg_indices, scope_id)
+        "filter" => check_list_filter_builtin(arg_indices, scope_id)
+        _ => check_list_reduce_builtin(arg_indices, scope_id)
+
 fn check_list_map_builtin(arg_indices: List[Int], scope_id: Int) -> Int:
     if arg_indices.len() != 2:
         report_error("E207", "map expects 2 arguments, got " + arg_indices.len().to_string())
@@ -6871,6 +6881,12 @@ fn infer_subst_from_bounds(decl_node: Node, generic_params: List[String]):
                                     generic_inference_subst.insert(ban, impl_args[k])
                             k += 1
 
+# `Codec[Int]` for `alias.Codec[Int]`. an interface is filed under its own name,
+# and the bound may come from a module whose aliases this one doesn't have.
+fn name_without_module(name: String) -> String:
+    dot := extract_base_type_name(name).last_index_of(".")
+    return name.substring(dot + 1, name.len())
+
 fn check_type_parameter_bounds(decl_node_idx: Int, subst_map: Map[String, Int]) -> Bool:
     decl_node := get_node(decl_node_idx)
     mut ok := true
@@ -6881,12 +6897,6 @@ fn check_type_parameter_bounds(decl_node_idx: Int, subst_map: Map[String, Int]) 
             if subst_map.contains_key(param_name):
                 inferred_tid := subst_map[param_name]
                 type_name := get_type_name(inferred_tid)
-# `Codec[Int]` for `alias.Codec[Int]`. an interface is filed under its own name,
-# and the bound may come from a module whose aliases this one doesn't have.
-fn name_without_module(name: String) -> String:
-    dot := extract_base_type_name(name).last_index_of(".")
-    return name.substring(dot + 1, name.len())
-
                 # walk bound children (each is a type node for an interface)
                 for bound_idx in cn.children:
                     bound_node := get_node(bound_idx)
@@ -9992,16 +10002,6 @@ fn check_variant_pattern_match(pat_idx: Int, pat: Node, expected_type: Int, scop
         tinfo := get_type_info(target_type)
         if tinfo.kind == "optional" and tinfo.inner >= 0 and get_type_info(tinfo.inner).kind == "enum":
             target_type = tinfo.inner
-    # a generic enum registers only its instances (Opt[Int]), never the bare
-    # base, so a pattern's `Opt.Some` finds nothing by name and used to die
-    # here with "unknown type". the subject already names the instance, and
-    # its base name says whether the pattern is talking about that same enum
-    # — so resolve the pattern against the subject. a pattern naming a
-    # DIFFERENT enum keeps its table lookup and still fails the mismatch
-    # check below.
-    if target_type >= 0:
-        einfo := get_type_info(target_type)
-        if einfo.kind == "enum" and generic_pattern_names_base(type_name, extract_base_type_name(einfo.name)):
     mut enum_tid := resolve_type_name_module_scoped(type_name)
     if enum_tid < 0 and target_type >= 0 and not type_name.contains("."):
         # the subject's enum needs no import to be matched. write its own name
@@ -10014,6 +10014,16 @@ fn check_variant_pattern_match(pat_idx: Int, pat: Node, expected_type: Int, scop
         enum_tid = lookup_type_id(type_name)
     if enum_tid < 0 and type_name.contains("."):
         enum_tid = resolve_type_by_module_basename(type_name)
+    # a generic enum registers only its instances (Opt[Int]), never the bare
+    # base, so a pattern's `Opt.Some` finds nothing by name and used to die
+    # here with "unknown type". the subject already names the instance, and
+    # its base name says whether the pattern is talking about that same enum
+    # — so resolve the pattern against the subject. a pattern naming a
+    # DIFFERENT enum keeps its table lookup and still fails the mismatch
+    # check below.
+    if target_type >= 0:
+        einfo := get_type_info(target_type)
+        if einfo.kind == "enum" and generic_pattern_names_base(type_name, extract_base_type_name(einfo.name)):
             enum_tid = target_type
     if enum_tid < 0:
         report_error_at(pat_idx, "E202", "unknown type: " + type_name)

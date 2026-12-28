@@ -32,7 +32,7 @@ pub struct FseTable:
 ## pack a symbol, bit count, and base into one table entry. read_ncount
 ## caps the accuracy log at 22, so base stays under 2^22 and the three
 ## fields never collide.
-pub fn fse_entry(symbol: Int, nbits: Int, base: Int) -> Int:
+fn fse_entry(symbol: Int, nbits: Int, base: Int) -> Int:
     return symbol + bits.shl(nbits, 8) + bits.shl(base, 16)
 
 ## the symbol a packed entry emits.
@@ -123,12 +123,12 @@ fn bit_length(v: Int) -> Int:
 ## an fse decoder positioned in a backward stream. init reads `log` bits for
 ## the starting state; each step emits the current state's symbol, then reads
 ## that entry's bits to move to the next state.
-pub struct FseDecoder:
+struct FseDecoder:
     table: FseTable
     state: Int
 
 ## start a decoder by reading the initial state from the backward stream.
-pub fn fse_decoder(table: FseTable, reader: stream.BackReader) -> FseDecoder:
+fn fse_decoder(table: FseTable, reader: stream.BackReader) -> FseDecoder:
     return FseDecoder(table, reader.read(table.log))
 
 impl FseDecoder:
@@ -149,7 +149,7 @@ impl FseDecoder:
 ## that emit it, in the order the decoder assigns them. the encoder walks a
 ## symbol backward and, at each step, picks the state that will decode to it
 ## and records the low bits of the previous state.
-pub fn build_encode_states(counts: List[Int], log: Int) -> List[List[Int]]:
+fn build_encode_states(counts: List[Int], log: Int) -> List[List[Int]]:
     table := build_decode_table(counts, log)
     mut by_symbol: List[List[Int]] := []
     for s in 0..counts.len():
@@ -164,7 +164,7 @@ pub fn build_encode_states(counts: List[Int], log: Int) -> List[List[Int]]:
 # last symbol), and for each earlier symbol finds the slot whose base-range
 # reaches the next state, recording the low bits that bridge them. the init
 # state is written first so the decoder reads it first.
-pub fn fse_encode(symbols: List[Int], counts: List[Int], log: Int) -> List[Int]:
+fn fse_encode(symbols: List[Int], counts: List[Int], log: Int) -> List[Int]:
     table := build_decode_table(counts, log)
     slots := build_encode_states(counts, log)
 
@@ -200,7 +200,7 @@ pub fn fse_encode(symbols: List[Int], counts: List[Int], log: Int) -> List[Int]:
     return w.finish()
 
 # decode `count` symbols from a backward stream built by fse_encode.
-pub fn fse_decode_all(data: Bytes, counts: List[Int], log: Int, count: Int) -> List[Int]:
+fn fse_decode_all(data: Bytes, counts: List[Int], log: Int, count: Int) -> List[Int]:
     table := build_decode_table(counts, log)
     reader := stream.back_reader(data, 0, data.len())
     dec := fse_decoder(table, reader)

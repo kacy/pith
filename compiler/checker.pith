@@ -2466,7 +2466,7 @@ fn check_implementation_declaration(node: Node):
             if cn.is_unsafe and (method_start == 2 or cn.value == "next" or cn.value == "show"):
                 # nothing at a call through the interface, or in a `for` loop or an
                 # interpolated string, would say that the call is unsafe
-                report_error_at(method_idx, "E324", "'" + cn.value + "' can be called by code that doesn't name it, so it can't be an unsafe function")
+                report_error_at_name(method_idx, "E324", "'" + cn.value + "' can be called by code that doesn't name it, so it can't be an unsafe function")
             if method_start == 2 and fn_decl_has_holding(method_idx):
                 report_error_at(method_idx, "E272", "interface impl method '" + cn.value + "' cannot declare holding — callers through the interface cannot enforce the lock")
             elif (cn.value == "next" or cn.value == "show") and fn_decl_has_holding(method_idx):
@@ -5114,7 +5114,9 @@ fn note_definition(use_idx: Int, decl_idx: Int):
     record_definition(use_idx, decl_idx)
     if use_idx >= 0 and decl_idx >= 0:
         kind := node_kind(use_idx)
-        check_unsafe_use(use_idx, decl_idx, kind == "call" or kind == "method_call" or use_idx == checking_direct_callee_idx)
+        # `self` means the method it is in
+        if kind != "self":
+            check_unsafe_use(use_idx, decl_idx, kind == "call" or kind == "method_call" or use_idx == checking_direct_callee_idx)
 
 fn check_identifier(node_idx: Int, name: String, scope_id: Int) -> Int:
     if not builtin_reachable_here(node_idx, name, scope_id):

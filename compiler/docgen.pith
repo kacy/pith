@@ -145,43 +145,27 @@ fn source_lines(source: String) -> List[String]:
         lines.push("")
     return lines
 
-# extract the name from a pub declaration line.
-# "pub fn abs(x: Int) -> Int" -> "abs"
-# "pub struct Foo:" -> "Foo"
-# "pub enum Color:" -> "Color"
-fn extract_documentation_name(line: String) -> String:
-    trimmed := trim_whitespace(line)
-    mut rest := ""
-    if string_starts_with(trimmed, "pub fn "):
-        rest = trimmed.substring(7, trimmed.len())
-    elif string_starts_with(trimmed, "pub struct "):
-        rest = trimmed.substring(11, trimmed.len())
-    elif string_starts_with(trimmed, "pub enum "):
-        rest = trimmed.substring(9, trimmed.len())
-    else:
-        return ""
-    # find end of name: ( or : or space or end
-    mut end := 0
-    while end < rest.len():
-        ch := rest[end]
-        if ch == "(" or ch == ":" or ch == " " or ch == "[":
-            break
-        end += 1
-    return rest.substring(0, end)
+# how the lines that documentation covers start, and what each declares
+DECLARATION_STARTS := [
+    ("pub fn ", "fn"),
+    ("pub unsafe fn ", "fn"),
+    ("pub struct ", "struct"),
+    ("pub enum ", "enum")
+]
 
-# extract the kind from a pub declaration line.
-fn extract_documentation_kind(line: String) -> String:
-    trimmed := trim_whitespace(line)
-    if string_starts_with(trimmed, "pub fn "):
-        return "fn"
-    if string_starts_with(trimmed, "pub struct "):
-        return "struct"
-    if string_starts_with(trimmed, "pub enum "):
-        return "enum"
-    return ""
-
-fn is_public_documentation_decl(trimmed: String) -> Bool:
-    return string_starts_with(trimmed, "pub fn ") or string_starts_with(trimmed, "pub struct ") or string_starts_with(trimmed, "pub enum ")
+# the kind and the name that a line declares, or two empty strings.
+# "pub fn abs(x: Int) -> Int" gives "fn" and "abs"
+fn documented_declaration(line: String) -> (String, String):
+    trimmed := line.trim()
+    for start in DECLARATION_STARTS:
+        (prefix, kind) := start
+        if trimmed.starts_with(prefix):
+            rest := trimmed.substring(prefix.len(), trimmed.len())
+            mut end := 0
+            while end < rest.len() and not "(: [".contains(rest[end]):
+                end += 1
+            return (kind, rest.substring(0, end))
+    return ("", "")
 
 fn comment_block_documents_pub(lines: List[String], start: Int) -> Bool:
     mut j := start
@@ -192,7 +176,7 @@ fn comment_block_documents_pub(lines: List[String], start: Int) -> Bool:
         if trimmed[0] == "#":
             j += 1
             continue
-        return is_public_documentation_decl(trimmed)
+        return documented_declaration(trimmed).0 != ""
     return false
 
 # extract the signature from a pub declaration line (strip trailing colon).
@@ -282,9 +266,8 @@ pub fn doc_extract(source: String):
         trimmed := d_trim_left(lines[i])
 
         # check for pub fn/struct/enum
-        if is_public_documentation_decl(trimmed):
-            name := extract_documentation_name(trimmed)
-            kind := extract_documentation_kind(trimmed)
+        (kind, name) := documented_declaration(trimmed)
+        if kind != "":
             sig := extract_documentation_signature(trimmed)
 
             # look back for doc comment on preceding line(s)
@@ -469,3 +452,8 @@ test "find_doc_separator requires trailing space after em-dash so multibyte UTF-
     # Extracting a header with no trailing space after em-dash does not abort
     doc_extract("# mod " + emdash + "é\npub fn f() -> Int:\n    return 1\n")
     assert_eq(d_mod_name, "mod " + emdash + "é")
+
+test "an unsafe function is documented like any other":
+    doc_extract("# mod - about\n\n# reads a byte.\npub unsafe fn peek(p: Pointer) -> UInt8:\n    return p.load[UInt8]()\n")
+    assert_eq((d_names[0], d_kinds[0], d_docs[0]), ("peek", "fn", "reads a byte."))
+    assert_eq(d_sigs[0], "pub unsafe fn peek(p: Pointer) -> UInt8")

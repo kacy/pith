@@ -5,7 +5,7 @@
 # unsafe, and so is calling an `unsafe fn`: E324 is for a call outside `unsafe`.
 
 from ast import Node, extern_library, get_node
-from checker_diagnostics import report_error_at, report_error_with_fix_at
+from checker_diagnostics import report_error_at, report_error_at_name, report_error_with_fix_at
 from checker_tables import declaration_has_generic_params, extern_signature, record_extern_signature
 from types import TID_BOOL, TID_BYTES, TID_FLOAT, TID_INT, TID_INT16, TID_INT32, TID_INT64, TID_INT8, TID_POINTER, TID_STRING, TID_UINT, TID_UINT16, TID_UINT32, TID_UINT64, TID_UINT8, TID_VOID, is_error_type, type_text
 
@@ -44,10 +44,10 @@ pub fn check_extern_function(decl_idx: Int, param_types: List[Int], return_type:
     decl := get_node(decl_idx)
     name := decl.value
     if name.starts_with("pith_") or name == "main":
-        report_error_at(decl_idx, "E325", "'" + name + "' belongs to Pith's runtime, so it can't be a C function")
+        report_error_at_name(decl_idx, "E325", "'" + name + "' belongs to Pith's runtime, so it can't be a C function")
         return
     if declaration_has_generic_params(decl):
-        report_error_at(decl_idx, "E325", "the C function '" + name + "' can't have type parameters")
+        report_error_at_name(decl_idx, "E325", "the C function '" + name + "' can't have type parameters")
         return
     mut words: List[String] := []
     mut returns_idx := decl_idx
@@ -78,7 +78,7 @@ pub fn check_extern_function(decl_idx: Int, param_types: List[Int], return_type:
         return
     signature := "{machine_type(return_type)} {words.join(" ")}".trim()
     if record_extern_signature(name, signature) != signature:
-        report_error_at(decl_idx, "E325", "the C function '" + name + "' is declared with other types elsewhere in the program")
+        report_error_at_name(decl_idx, "E325", "the C function '" + name + "' is declared with other types elsewhere in the program")
 
 ## report a use of an unsafe function that isn't a call, or a call of one outside
 ## `unsafe`.

@@ -162,6 +162,14 @@ fn parser_report_error_here(code: String, message: String, fix: String):
     pos := parser_error_position()
     parser_report_error_at(pos.0, pos.1, code, message, fix)
 
+# parser_report_error_here points at the last token that made sense. this points
+# at the first that didn't.
+fn parser_report_error_at_next(code: String, message: String, fix: String):
+    mut i := current_token_position
+    while i < tok_count() - 1 and tok_kind(i) == "comment":
+        i += 1
+    parser_report_error_at(tok_line(i), tok_col(i), code, message, fix)
+
 # an error token's value is either a descriptive message the lexer
 # built (an unterminated string, a bad dedent) or the raw offending
 # character. a multi-word value is already a message; anything else is
@@ -2397,7 +2405,7 @@ fn parse_extern_block(decls: List[Int]):
             decl := parse_extern_fn(library)
             decls.push(if is_pub: add_node_with_position("pub", "", [decl]) else: decl)
         else:
-            parser_report_error_here("E242", "expected a function of the library", "write its signature: `fn name(count: Int32) -> Int32`")
+            parser_report_error_at_next("E242", "expected a function of the library", "write its signature: `fn name(count: Int32) -> Int32`")
             skip_to_line_end()
         if current_token_position == at:
             advance_token()
@@ -2484,9 +2492,10 @@ fn parse_top_level_decl() -> Int:
 # counts as unsafe.
 fn parse_fn_decl() -> Int:
     is_unsafe := match_tok("kw_unsafe")
-    before := swap_unsafe(is_unsafe)
     if is_unsafe and not check("kw_fn"):
-        parser_report_error_here("E242", "expected a function after `unsafe`", "outside a function, `unsafe` marks a function: `unsafe fn name():`")
+        parser_report_error_at_next("E242", "expected a function after `unsafe`", "outside a function, `unsafe` marks a function: `unsafe fn name():`")
+        return parse_top_level_decl()
+    before := swap_unsafe(is_unsafe)
     decl := parse_whole_fn()
     swap_unsafe(before)
     return decl

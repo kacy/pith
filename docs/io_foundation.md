@@ -28,6 +28,7 @@ fn main() -> Int!:
 | `fs.read_bytes(path)` | The file as `Bytes` |
 | `fs.write(path, text)`, `fs.write_bytes(path, data)` | Replaces the file |
 | `fs.append(path, text)`, `fs.append_bytes(path, data)` | Adds to the end |
+| `fs.write_new(path, data)` | Creates the file. Fails if something is there already, even a link |
 | `fs.write_atomic(path, text)`, `fs.write_bytes_atomic(path, data)` | Writes a temporary file, then renames it into place |
 
 Use `write_atomic` for anything another program might be reading. It sees the old file

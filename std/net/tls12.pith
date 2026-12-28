@@ -131,13 +131,6 @@ fn prf_for_suite(suite: Int, secret: Bytes, label: String, seed: Bytes, length: 
 pub fn extended_master_secret(pre_master: Bytes, session_hash: Bytes) -> Bytes!:
     return prf_sha256(pre_master, "extended master secret", session_hash, 48)
 
-# The rfc 5246 §8.1 master secret, for a peer that does not speak rfc 7627.
-# Safe to accept here because the attacks the extended form closes need
-# session resumption or renegotiation to exploit, and this stack refuses both
-# on 1.2.
-pub fn classic_master_secret(pre_master: Bytes, client_random: Bytes, server_random: Bytes) -> Bytes!:
-    return prf_sha256(pre_master, "master secret", client_random.concat(server_random), 48)
-
 # The record-protection key material for one direction pair, expanded from the
 # master secret. For an AEAD suite there are no MAC keys: a GCM suite has a
 # 16-byte key and a 4-byte implicit salt per direction; a ChaCha20-Poly1305
@@ -163,16 +156,6 @@ pub fn key_block(master: Bytes, server_random: Bytes, client_random: Bytes, key_
     pos = pos + iv_len
     server_iv := bytes.slice(material, pos, pos + iv_len)
     return KeyBlock(client_key, server_key, client_iv, server_iv)
-
-# The Finished message verify_data: PRF(master, label, SHA256(transcript))[0..12].
-# The label is "client finished" or "server finished".
-pub fn finished_verify_data(master: Bytes, label: String, handshake_hash: Bytes) -> Bytes!:
-    return prf_sha256(master, label, handshake_hash, 12)
-
-# SHA-256 over the handshake transcript, the input to Finished and to the
-# Extended Master Secret session hash.
-pub fn handshake_hash_sha256(transcript: Bytes) -> Bytes:
-    return hash.sha256_bytes(transcript)
 
 # The suite's handshake hash: sha-384 for the rfc 5289 aes-256 suites,
 # sha-256 for the rest.

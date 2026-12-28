@@ -23,6 +23,10 @@ EC_PUBLIC := "04c9cf1aff5814fc4bcc3a568fc9f653af15f167e93a62fbd94d48049bd96888f3
 ED_PKCS8 := "302e020100300506032b6570042204203c45f8def30c9ff29dd61917167a63c8f61e3e44a33b7605314216b213aed1a2"
 ED_PUBLIC := "dfba27d215d5f538d67a960089fe937079ff88f3206553fd8c1d197a4be10881"
 
+# the slow token request is with the server, and its source has been closed
+slow_asked := Channel[Bool](1)
+slow_closed := Channel[Bool](1)
+
 guard srv:
     mut expected_challenge := ""
     mut expected_nonce := ""
@@ -91,7 +95,8 @@ fn handle_token(req: web.Request) -> http.HttpResponse:
         ok_params := auth.len() == 0 and req.form_value("client_id") == "params-client" and req.form_value("client_secret") == "params-secret"
         ok_slow := auth == expected_basic("slow-client", "slow-secret")
         if ok_slow:
-            sleep(60)
+            slow_asked.send(true)
+            _closed := slow_closed.recv()
             return http.json(200, "{{\"access_token\":\"slow-tok\",\"token_type\":\"Bearer\",\"expires_in\":3600}}")
         if not ok_basic and not ok_params:
             return http.json(401, "{{\"error\":\"invalid_client\"}}")
@@ -255,8 +260,9 @@ fn main() -> Int!:
     slow_cfg := oauth2.config("slow-client", meta.token_endpoint).with_secret("slow-secret")
     slow_src := oauth2.client_credentials_source(slow_cfg)
     in_flight_task := spawn slow_src.token()
-    sleep(15)
+    _asked := slow_asked.recv()
     slow_src.close()
+    slow_closed.send(true)
     res_in_flight := await in_flight_task
     assert(res_in_flight.is_err)
     assert(res_in_flight.err.contains("closed"))

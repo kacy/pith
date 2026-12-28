@@ -203,7 +203,9 @@ fn statement_always_exits(idx: Int, count_loop_jumps: Bool, exit_shadowed: Bool)
             i += 1
         return true
     if kind == "match_expr":
-        return match_always_exits(node, count_loop_jumps, exit_shadowed)
+        return arms_always_exit(node.children.slice(1, node.children.len()), count_loop_jumps, exit_shadowed)
+    if kind == "select_expr":
+        return arms_always_exit(node.children, count_loop_jumps, exit_shadowed)
     if kind == "while_stmt":
         if node.children.len() < 2:
             return false
@@ -226,24 +228,17 @@ fn statement_always_exits(idx: Int, count_loop_jumps: Bool, exit_shadowed: Bool)
         return true
     return false
 
-fn match_always_exits(node: Node, count_loop_jumps: Bool, exit_shadowed: Bool) -> Bool:
-    if node.children.len() < 2:
-        return false
-    mut skip := 1
-    for arm_idx in node.children:
-        if skip > 0:
-            skip -= 1
-            continue
-        arm := get_node(arm_idx)
-        if arm.kind != "arm" or arm.children.len() < 2:
+# whether every arm of a match or a select leaves. the body is an arm's last child.
+fn arms_always_exit(arms: List[Int], count_loop_jumps: Bool, exit_shadowed: Bool) -> Bool:
+    for arm_idx in arms:
+        if let body_idx = get_node(arm_idx).children.last():
+            body := get_node(body_idx)
+            is_empty := body.kind == "body" and body.children.is_empty()
+            if is_empty or not statement_always_exits(unwrap_arm_expr(body_idx), count_loop_jumps, exit_shadowed):
+                return false
+        else:
             return false
-        body_idx := arm.children[arm.children.len() - 1]
-        bn := get_node(body_idx)
-        if bn.kind == "body" and bn.children.len() == 0:
-            return false
-        if not statement_always_exits(unwrap_arm_expr(body_idx), count_loop_jumps, exit_shadowed):
-            return false
-    return true
+    return not arms.is_empty()
 
 fn if_always_exits(node: Node, count_loop_jumps: Bool, exit_shadowed: Bool) -> Bool:
     # children: [condition, then, elif..., else?]

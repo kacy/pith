@@ -1217,23 +1217,21 @@ fn parse_match_arm() -> Int:
         mut guard_children: List[Int] := [guard_expr]
         children.push(add_node_from_mark("guard", "", guard_children, guard_mark))
 
-    expect("fat_arrow")
-
-    # body: a block, or one line. an inline return, fail, break or continue is a
-    # one-statement block, so `Err(e) => fail e` reads the way the block form does
-    if check("newline"):
-        children.push(parse_block())
-    elif check("kw_return") or check("kw_fail") or check("kw_break") or check("kw_continue"):
-        stmt := parse_statement()
-        children.push(add_node_at_node("block", "", [stmt], stmt))
-    else:
-        children.push(parse_inline_arm_body())
+    children.push(parse_arm_body())
 
     return add_node_from_mark("arm", "", children, mark)
 
-# the rest of an arm that fits on its line: a value, or an assignment, which is a
-# block of one statement
-fn parse_inline_arm_body() -> Int:
+# what follows an arm's pattern or channel operation: a block, or one line with a
+# value or a statement. an inline return, fail, break or continue is a
+# one-statement block, so `Err(e) => fail e` reads the way the block form does, and
+# so is an assignment.
+fn parse_arm_body() -> Int:
+    expect("fat_arrow")
+    if check("newline"):
+        return parse_block()
+    if check("kw_return") or check("kw_fail") or check("kw_break") or check("kw_continue"):
+        stmt := parse_statement()
+        return add_node_at_node("block", "", [stmt], stmt)
     body := parse_expr_stmt_or_assignment()
     kind := if node_kind(body) == "assignment": "block" else: "body"
     return add_node_at_node(kind, "", [body], body)
@@ -1257,34 +1255,24 @@ fn parse_select_arm() -> Int:
     mark := current_token_position
     if check("kw_default"):
         advance_token()
-        expect("fat_arrow")
-        return add_node_from_mark("select_default_arm", "", parse_select_arm_body(), mark)
+        return add_node_from_mark("select_default_arm", "", [parse_arm_body()], mark)
 
     if check("kw_timeout"):
         advance_token()
         timeout_expr := parse_expression()
-        expect("fat_arrow")
-        mut children := [timeout_expr]
-        children.extend(parse_select_arm_body())
-        return add_node_from_mark("select_timeout_arm", "", children, mark)
+        return add_node_from_mark("select_timeout_arm", "", [timeout_expr, parse_arm_body()], mark)
 
-    if check("identifier") and _peek_ahead_kind(1) == "colon_eq":
+    # `_` binds no name
+    is_unnamed := check("underscore")
+    if (check("identifier") or is_unnamed) and _peek_ahead_kind(1) == "colon_eq":
         name_tok := advance_token()
         advance_token()
         recv_expr := parse_expression()
-        expect("fat_arrow")
-        mut children := [recv_expr]
-        children.extend(parse_select_arm_body())
-        return add_node_from_mark("select_recv_arm", name_tok.value, children, mark)
+        name := if is_unnamed: "" else: name_tok.value
+        return add_node_from_mark("select_recv_arm", name, [recv_expr, parse_arm_body()], mark)
 
     send_expr := parse_expression()
-    expect("fat_arrow")
-    mut children := [send_expr]
-    children.extend(parse_select_arm_body())
-    return add_node_from_mark("select_send_arm", "", children, mark)
-
-fn parse_select_arm_body() -> List[Int]:
-    return [if check("newline"): parse_block() else: parse_inline_arm_body()]
+    return add_node_from_mark("select_send_arm", "", [send_expr, parse_arm_body()], mark)
 
 fn parse_lambda() -> Int:
     mark := current_token_position

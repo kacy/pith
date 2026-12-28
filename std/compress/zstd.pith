@@ -29,8 +29,11 @@ WINDOW_LOG_MAX: Int32 := 100
 SMALLEST_WINDOW_LOG := 23
 LARGEST_WINDOW_LOG := 27
 
-# what the decoder writes at a time when a frame doesn't say how big it is.
+# what the decoder writes at a time: a small frame that says how big it is comes
+# out in one piece. a larger claim gets no more memory than this until the data
+# for it arrives.
 CHUNK_LEN := 131072
+LARGEST_CHUNK_LEN := 1048576
 
 ## the default ceiling on decompressed output: 256 MiB, matching inflate's.
 pub DEFAULT_MAX_OUTPUT := 268435456
@@ -99,13 +102,15 @@ fn decode(data: Bytes, max_output: Int) -> Bytes!:
     if declared > max_output or declared < -2:
         fail "too large"
     context := Context(unsafe ZSTD_createDCtx())
+    if context.handle.is_null():
+        fail "no memory for a decoder"
     mut window_log := SMALLEST_WINDOW_LOG
     while window_log < LARGEST_WINDOW_LOG and bit_shl(1, window_log) < max_output:
         window_log += 1
     if is_error(unsafe ZSTD_DCtx_setParameter(context.handle, WINDOW_LOG_MAX, Int32(window_log))):
         fail "no decoder"
 
-    chunk := c.buffer(if declared > 0: declared else: min(CHUNK_LEN, max_output))!
+    chunk := c.buffer(if declared > 0: min(declared, LARGEST_CHUNK_LEN) else: min(CHUNK_LEN, max_output))!
     input := area(data.pointer(), data.len())!
     output := bytes.buffer()
     while true:
@@ -190,3 +195,35 @@ test "garbage is refused, not decoded":
     torn.write_byte(0x2F)
     torn.write_byte(0xFD)
     assert(decompress(torn.take_bytes()).is_err)
+
+# frames that the zstd tool wrote for text that it read from a pipe, so they
+# don't say how big their content is.
+SMALL_WINDOW_FRAME := "28b52ffd0458a1000068656c6c6f2073747265616d696e67207a73746451bc5b27"
+WIDE_WINDOW_FRAME := "28b52ffd0478c90000736d616c6c207061796c6f61642068756765207769" + "6e646f775bca4478"
+
+test "a frame without a size decodes under a small bound":
+    frame := from_hex(SMALL_WINDOW_FRAME)!
+    assert_eq(decompress_bounded(frame, 64)!.to_string_utf8()!, "hello streaming zstd")
+    assert_eq(decompress_bounded(frame, 20)!.len(), 20)
+    assert(decompress_bounded(frame, 19).is_err)
+
+test "a window larger than the bound allows is refused":
+    frame := from_hex(WIDE_WINDOW_FRAME)!
+    assert(decompress_bounded(frame, 1024).is_err)
+    assert_eq(decompress_bounded(frame, 64 * 1024 * 1024)!.to_string_utf8()!, "small payload huge window")
+
+test "frames one after the other decode as one":
+    a := compress_string("first ")
+    b := compress_string("second")
+    both := bytes.concat(a, b)
+    assert_eq(decompress_string(both)!, "first second")
+    assert(decompress_bounded(both, 11).is_err)
+    assert(decompress(bytes.concat(both, bytes.from_string_utf8("rest"))).is_err)
+
+test "a frame larger than one chunk decodes, and a cut one doesn't":
+    raw := bytes.from_string_utf8("abcdefg".repeat(LARGEST_CHUNK_LEN / 2))
+    packed := compress(raw)
+    assert(decompress(packed)! == raw)
+    assert(decompress_bounded(packed, raw.len() - 1).is_err)
+    for missing in [1, 2, packed.len() / 2, packed.len() - 1]:
+        assert(decompress(packed.slice(0, packed.len() - missing)).is_err)

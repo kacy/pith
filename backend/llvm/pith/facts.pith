@@ -1,0 +1,168 @@
+# facts.pith - what the lowering finds out about a function ahead of its first line:
+# its variables, and what its loops may assume
+
+from std.collections import all, any
+from forks import find_forks
+from ir import Call, Instruction
+from jumps import Jumps, Span, find_jumps, label_in, read_loop
+from loops import Counted, calls_out, counted_loops
+from lowering import Lowering
+from program import is_opaque
+from runtime_info import LIST, read_kind
+
+## a list, bytes or string variable whose header a loop reads.
+struct HeaderRead:
+    variable: String
+    kind: Int
+
+## the variables that every store gives a float. assume that all are, and drop one
+## at a store of anything else until no more go.
+fn find_float_variables(code: List[Instruction], variables: Set[String]) -> Set[String]:
+    # the registers with a float, and the variable that others were loaded from
+    mut floats: Set[String] := {}
+    mut loaded: Map[String, String] := {}
+    mut stored: Map[String, List[String]] := {}
+    for instruction in code:
+        match instruction:
+            Instruction.Load(register, name) =>
+                loaded[register] = name
+            Instruction.Store(name, value) if variables.contains(name) => stored.get_or_insert(name, []).push(value)
+            Instruction.Float(register, _) | Instruction.Binary("fadd" | "fsub" | "fmul" | "fdiv", register, _, _) => floats.add(register)
+            Instruction.ReadField(field) if field.kind == "float" => floats.add(field.result)
+            Instruction.CallFunction(call) if call.kind == "float" => floats.add(call.result)
+            _ => continue
+    mut before := -1
+    while before != stored.len():
+        before = stored.len()
+        for name in stored.keys():
+            if not all(stored[name], fn(value: String) => floats.contains(value) or stored.contains_key(loaded.get(value).unwrap_or(""))):
+                stored.remove(name)
+    mut found: Set[String] := {}
+    for name in stored.keys():
+        found.add(name)
+    return found
+
+impl Lowering:
+    ## a call to a function that only passes its arguments on is a call to what it
+    ## passes them to.
+    pub fn follow_forwards():
+        locals := self.function.locals
+        for instruction, line in self.code:
+            if let Instruction.CallFunction(call) = instruction:
+                if let forward = self.program.forwards.get(call.callee):
+                    if not locals.contains(call.callee) and not locals.contains(forward.name):
+                        self.code[line] = Instruction.CallFunction(Call(call.result, forward.name, forward.kind, call.arguments))
+                        self.forwarded[line] = forward
+
+    ## give each variable a slot, and note what is known about the values it gets.
+    pub fn declare_variables():
+        for name, i in self.function.params:
+            self.reserve("%\"x.{name}\"", "i64", 8)
+            self.statement("store i64 %a{i}, ptr %\"x.{name}\", align 8")
+            self.variables.add(name)
+            self.stores[name] = [-1]
+            self.set("{i}", "%a{i}")
+        for instruction, line in self.code:
+            if let Instruction.Store(name, _) = instruction:
+                self.stores.get_or_insert(name, []).push(line)
+                if not self.program.globals.contains_key(name) and not self.variables.contains(name):
+                    self.reserve("%\"x.{name}\"", "i64", 8)
+                    self.statement("store i64 0, ptr %\"x.{name}\", align 8")
+                    self.variables.add(name)
+        self.float_variables = find_float_variables(self.code, self.variables)
+        self.find_literal_variables()
+
+    fn find_literal_variables():
+        for instruction, line in self.code:
+            if let Instruction.Literal(register, id) = instruction:
+                if let Instruction.Store(name, value) = self.code.get(line + 1):
+                    if value == register and self.stores[name].len() == 1 and self.variables.contains(name):
+                        if let literal = self.program.literal_ids.get(id):
+                            self.literal_variables[name] = literal.prefix
+
+    ## find the loops that run in batches, and what the others gain from.
+    pub fn find_loops():
+        for instruction in self.code:
+            if let Instruction.Label(name, true) = instruction:
+                self.cold.add(name)
+        jumps := find_jumps(self.code)
+        self.forks = find_forks(self.code, jumps, self.variables)
+        if self.runtime.is_on("quarantine"):
+            return
+        if self.runtime.is_on("preempt"):
+            for loop in counted_loops(self.code, jumps, self.program, self.variables):
+                self.add_counted(loop)
+            self.find_touches(jumps)
+        self.find_views(jumps)
+
+    fn add_counted(loop: Counted):
+        self.counted[loop.header] = loop
+        self.tests[loop.test_line] = loop
+        self.reserve("%\"n.{loop.header}\"", "i64", 8)
+        if loop.has_calls:
+            self.reserve("%\"c.{loop.header}\"", "i1", 1)
+            for line in loop.lines.start..=loop.lines.end:
+                if calls_out(self.code[line], self.program, self.variables):
+                    self.noted.get_or_insert(line, []).push(loop.header)
+
+    ## find the variables whose text or bytes a loop reads and never sets. a view of
+    ## what they hold, taken when they are set, saves the loop from looking at the
+    ## header again after every call that could have written to memory.
+    fn find_views(jumps: Jumps):
+        mut found: Map[String, Int] := {}
+        for span in jumps.loops:
+            for read in self.reads(span):
+                if read.kind != LIST and not self.is_set_in(span, read.variable):
+                    found.get_or_insert(read.variable, read.kind)
+        for name in found.keys().sort():
+            self.reserve("%\"w.{name}\"", "\{ptr, i64}", 8)
+            self.keep_view(name, found[name], self.load_slot("x.{name}"))
+        self.views = found
+
+    fn is_set_in(span: Span, variable: String) -> Bool:
+        return any(self.stores[variable], fn(line: Int) => span.contains(line))
+
+    ## the variables whose elements or length a loop reads, with the kind of those.
+    fn reads(span: Span) -> List[HeaderRead]:
+        mut found: List[HeaderRead] := []
+        loop := read_loop(span.of(self.code))
+        for instruction in loop.lines:
+            if let call = instruction.named_call():
+                if let kind = read_kind(call.callee):
+                    if let name = loop.loaded(call.arguments[0]):
+                        is_known := any(found, fn(read: HeaderRead) => read.variable == name and read.kind == kind)
+                        if not is_known and self.variables.contains(name) and self.program.is_builtin(call.callee, self.variables):
+                            found.push(HeaderRead(name, kind))
+        return found
+
+    ## whether an instruction can't change or free a header.
+    fn is_steady(instruction: Instruction) -> Bool:
+        if let call = instruction.named_call():
+            name := call.callee
+            is_kept := self.program.is_builtin(name, self.variables) and self.program.keeps_lists(name)
+            return not self.variables.contains(name) and (is_kept or self.program.keeps(name) != "")
+        return not is_opaque(instruction)
+
+    ## find the lists whose headers are worth reading ahead of each loop: those it
+    ## can't change or free, held in a variable set once, before it. such a variable
+    ## is live when the loop starts, since the loop reads it.
+    fn find_touches(jumps: Jumps):
+        mut done := 0
+        for span in jumps.loops:
+            if span.start < done or self.is_copied(label_in(self.code[span.start])):
+                continue
+            if not all(span.of(self.code), fn(line: Instruction) => self.is_steady(line)):
+                continue
+            mut lists: List[String] := []
+            for read in self.reads(span):
+                stores := self.stores[read.variable]
+                if read.kind == LIST and stores.len() == 1 and stores[0] < span.start:
+                    lists.push(read.variable)
+            done = span.end
+            self.touches[span.start] = lists
+
+    ## whether a label starts a counted loop that has a copy without checks.
+    fn is_copied(header: String) -> Bool:
+        if let loop = self.counted.get(header):
+            return loop.is_copied
+        return false

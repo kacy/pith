@@ -1,0 +1,119 @@
+# jumps.pith - where the jumps of a function go, and the loops they make
+
+from ir import Instruction
+
+## a run of lines, with both of its ends.
+pub struct Span:
+    pub start: Int
+    pub end: Int
+
+impl Span:
+    ## whether a line is one of these.
+    pub fn contains(line: Int) -> Bool:
+        return line >= self.start and line <= self.end
+
+    ## its lines of a function.
+    pub fn of(code: List[Instruction]) -> List[Instruction]:
+        return code.slice(self.start, self.end + 1)
+
+## where the jumps of a function go.
+pub struct Jumps:
+    ## the first and the last line that jumps to each label
+    pub sources: Map[String, Span] = {}
+    ## each loop, by its first line: from its label to the last jump back
+    pub loops: List[Span] = []
+
+## a store to a variable.
+pub struct Stored:
+    pub line: Int
+    pub value: String
+
+## the lines of a loop, counted from its label.
+pub struct LoopCode:
+    ## its label
+    pub header: String
+    pub lines: List[Instruction]
+    ## the line that writes each register, or -1 for one that two lines write
+    written: Map[String, Int] = {}
+
+## the label that a line is, or "" for another line.
+pub fn label_in(instruction: Instruction) -> String:
+    return match instruction:
+        Instruction.Label(name, _) => name
+        _ => ""
+
+## make the span of a name reach a line.
+pub fn extend(spans: Map[String, Span], name: String, line: Int):
+    span := spans.get_or_insert(name, Span(line, line))
+    span.end = line
+
+## find where the jumps go, and the loops they make.
+pub fn find_jumps(code: List[Instruction]) -> Jumps:
+    mut labels: Map[String, Int] := {}
+    for instruction, line in code:
+        if let Instruction.Label(name, _) = instruction:
+            labels[name] = line
+    jumps := Jumps()
+    mut ends: Map[Int, Int] := {}
+    for instruction, line in code:
+        for target in instruction.targets():
+            extend(jumps.sources, target, line)
+            start := labels.get(target).unwrap_or(line)
+            if start < line:
+                ends[start] = line
+    for start in ends.keys().sort():
+        jumps.loops.push(Span(start, ends[start]))
+    return jumps
+
+## read the lines of a loop.
+pub fn read_loop(lines: List[Instruction]) -> LoopCode:
+    loop := LoopCode(label_in(lines[0]), lines)
+    for instruction, line in lines:
+        for register in instruction.writes():
+            loop.written[register] = if loop.written.contains_key(register): -1 else: line
+    return loop
+
+impl LoopCode:
+    ## every register that a line writes.
+    pub fn registers() -> List[String]:
+        return self.written.keys()
+
+    ## the one line that writes a register, or none.
+    pub fn line_of(register: String) -> Int?:
+        line := self.written.get(register).unwrap_or(-1)
+        return if line < 0: none else: line
+
+    ## what a register holds the result of. none for one that comes from outside, or
+    ## that two lines write.
+    pub fn definition(register: String) -> Instruction?:
+        line := self.written.get(register).unwrap_or(-1)
+        return if line < 0: none else: self.lines[line]
+
+    ## the constant in a register, as the ir spells it.
+    pub fn constant(register: String) -> String?:
+        if let Instruction.Integer(_, value) = self.definition(register):
+            return value
+        return none
+
+    ## the variable that a register was loaded from.
+    pub fn loaded(register: String) -> String?:
+        if let Instruction.Load(_, name) = self.definition(register):
+            return name
+        return none
+
+    ## the line of a label, or none for one outside the loop.
+    pub fn label(name: String) -> Int?:
+        for instruction, line in self.lines:
+            if let Instruction.Label(own, _) = instruction:
+                if own == name:
+                    return line
+        return none
+
+    ## the stores to a variable.
+    pub fn stores(variable: String) -> List[Stored]:
+        mut found: List[Stored] := []
+        for instruction, line in self.lines:
+            if let Instruction.Store(name, value) = instruction:
+                if name == variable:
+                    found.push(Stored(line, value))
+        return found

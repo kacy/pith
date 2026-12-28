@@ -1,9 +1,10 @@
-# flow.pith - the blocks of a function and what each of its lines reads and writes
+# flow.pith - the blocks of a function, and where it reads and writes its names
 #
-# the closure passes ask these questions. a line that they don't know gets no
-# answer, and they then leave the function alone.
+# the closure passes use this. they leave a function alone when one of its lines is
+# not known.
 
-from ir_text import decimal, op_of, targets
+from ir import Instruction
+from text import decimal
 
 ## a function with more blocks than this is left alone.
 MAX_BLOCKS := 512
@@ -11,143 +12,69 @@ MAX_BLOCKS := 512
 ## the line that writes a parameter's register: the function starts with it.
 BEFORE_THE_CODE := -1
 
-NO_RESULT := {"label", "jmp", "brif", "ret", "ret2", "store", "sstore", "param"}
-
-READS_NOTHING := {
-    "label", "jmp", "param", "iconst", "fconst", "strref", "funcref", "closure_ref", "closure_stack", "tuple_stack",
-    "load"
-}
-
-READS_TWO := {
-    "band", "bor", "bxor", "shl", "shr", "rotl32", "rotr32", "rotl64", "rotr64", "and", "or", "fadd", "fsub", "fmul",
-    "fdiv", "feq", "fneq", "flt", "fgt", "flte", "fgte", "add", "sub", "mul", "div", "mod", "addc", "subc", "mulc",
-    "uaddc", "usubc", "umulc", "addnsw", "udiv", "urem", "ult", "ugt", "ulte", "ugte", "eq", "neq", "lt", "gt", "lte",
-    "gte", "concat"
-}
-
-## whether a line is none of the program's code: a source position, a mark, a
-## comment, or empty.
-pub fn is_note(words: List[String]) -> Bool:
-    op := op_of(words)
-    return op == "" or op == "loc" or op == "mark" or op.starts_with(";") or op.starts_with("#") or op.starts_with("//")
-
-## whether an operation takes two registers and has a result.
-pub fn is_binary(op: String) -> Bool:
-    return READS_TWO.contains(op)
-
-## `found` and the positions from `start` up to `end`.
-fn positions(found: List[Int], start: Int, end: Int) -> List[Int]:
-    for i in start..end:
-        found.push(i)
-    return found
-
-## `found` and the positions of the arguments that the count at `at` announces, or
-## none when the line is shorter than that.
-fn with_arguments(found: List[Int], words: List[String], at: Int) -> List[Int]?:
-    if words.len() <= at:
-        return none
-    if let count = decimal(words[at]):
-        if count >= 0 and count <= words.len() - at - 1:
-            return positions(found, at + 1, at + 1 + count)
-    return none
-
-## which words of a line name a register that it reads, or none for a line that
-## is not known.
-pub fn reads(words: List[String]) -> List[Int]?:
-    if is_note(words):
-        return []
-    op := words[0]
-    count := words.len()
-    if READS_NOTHING.contains(op):
-        return []
-    if is_binary(op):
-        return if count >= 4: [2, 3] else: none
-    match op:
-        "brif" => return if count >= 4: [1] else: none
-        "ret" => return if count >= 2: [1] else: none
-        "ret2" => return if count >= 3: [1, 2] else: none
-        "store" | "bnot" | "optflag" => return if count >= 3: [2] else: none
-        "sstore" => return if count >= 4: [1, 3] else: none
-        "optval" => return if count == 5: [2] else: none
-        "field" => return if count >= 4: [2] else: none
-        "concatn" => return if count >= 4: positions([], 3, count) else: none
-        "appendn" => return if count >= 5: positions([], 3, count) else: none
-        "salloc" => return with_arguments([], words, 3)
-        "call" => return with_arguments([], words, 4)
-        "callc" | "calli" => return with_arguments([2], words, 4)
-        "rcall" => return with_arguments([], words, 5)
-        _ => return none
-
-## which words of a line name a register that it writes.
-pub fn writes(words: List[String]) -> List[Int]:
-    if words.len() < 2 or is_note(words) or NO_RESULT.contains(words[0]):
-        return []
-    return if words[0] == "rcall": [1, 2] else: [1]
-
-## the function that a line calls by name, or "".
-pub fn called(words: List[String]) -> String:
-    match op_of(words):
-        "call" => return words[2]
-        "rcall" => return words[3]
-        _ => return ""
+## whether a line is none of the program's code.
+pub fn is_note(instruction: Instruction) -> Bool:
+    return match instruction:
+        Instruction.Note | Instruction.Location(_) => true
+        _ => false
 
 ## the blocks of a function. the first starts it, and each label starts one.
 pub struct Flow:
     ## the block of each line, or -1 for a line that follows a jump, which
     ## nothing runs
-    pub block_of: List[Int]
+    pub block_of: List[Int] = []
     ## the lines of each block, without its label
-    pub blocks: List[List[Int]]
-    pub before: List[List[Int]]
-    after: List[List[Int]]
+    pub blocks: List[List[Int]] = []
+    pub before: List[List[Int]] = []
+    after: List[List[Int]] = []
     ## what `reached` found, by the block it left out
-    known: Map[Int, List[Bool]]
-
-fn add_edge(flow: Flow, start: Int, end: Int):
-    if not flow.after[start].contains(end):
-        flow.after[start].push(end)
-        flow.before[end].push(start)
-
-fn add_block(flow: Flow):
-    flow.blocks.push([])
-    flow.before.push([])
-    flow.after.push([])
+    known: Map[Int, List[Bool]] = {}
 
 ## the blocks of a function, or none when it has too many.
-pub fn find_flow(code: List[List[String]]) -> Flow?:
-    flow := Flow(block_of: [], blocks: [], before: [], after: [], known: {})
+pub fn find_flow(code: List[Instruction]) -> Flow?:
+    flow := Flow()
+    flow.add_block()
     mut labels: Map[String, Int] := {}
-    add_block(flow)
-    for words in code:
-        if op_of(words) == "label":
-            labels[words[1]] = flow.blocks.len()
-            add_block(flow)
+    for instruction in code:
+        if let Instruction.Label(name, _) = instruction:
+            labels[name] = flow.add_block()
     if flow.blocks.len() > MAX_BLOCKS:
         return none
     mut block := 0
     mut is_over := false
-    for words, line in code:
-        op := op_of(words)
-        if op == "label":
-            next := labels[words[1]]
+    for instruction, line in code:
+        if let Instruction.Label(name, _) = instruction:
+            next := labels[name]
             if not is_over:
-                add_edge(flow, block, next)
+                flow.add_edge(block, next)
             block = next
             is_over = false
-        if is_over or is_note(words):
+            flow.block_of.push(block)
+            continue
+        if is_over or is_note(instruction):
             flow.block_of.push(-1)
             continue
         flow.block_of.push(block)
-        if op == "label":
-            continue
         flow.blocks[block].push(line)
-        for target in targets(words):
+        for target in instruction.targets():
             if let next = labels.get(target):
-                add_edge(flow, block, next)
-        is_over = op == "jmp" or op == "brif" or op == "ret" or op == "ret2"
+                flow.add_edge(block, next)
+        is_over = instruction.is_last()
     return flow
 
 impl Flow:
+    ## add a block, and return its number.
+    fn add_block() -> Int:
+        self.blocks.push([])
+        self.before.push([])
+        self.after.push([])
+        return self.blocks.len() - 1
+
+    fn add_edge(start: Int, end: Int):
+        if not self.after[start].contains(end):
+            self.after[start].push(end)
+            self.before[end].push(start)
+
     ## which blocks the function can get to without running the block `without`. -1
     ## leaves out none.
     fn reached(without: Int) -> List[Bool]:
@@ -158,12 +85,9 @@ impl Flow:
             found.push(false)
         mut work: List[Int] := if without == 0: [] else: [0]
         while let block = work.pop():
-            if found[block]:
-                continue
-            found[block] = true
-            for next in self.after[block]:
-                if next != without:
-                    work.push(next)
+            if not found[block]:
+                found[block] = true
+                work.extend(self.after[block].filter(fn(next: Int) => next != without))
         self.known[without] = found
         return found
 
@@ -186,58 +110,44 @@ impl Flow:
 
 ## where a function reads and writes each register and variable.
 pub struct Names:
-    code: List[List[String]]
+    code: List[Instruction]
     ## the lines that write each register
-    pub written: Map[String, List[Int]]
+    pub written: Map[String, List[Int]] = {}
     ## the lines that read each register
-    pub read: Map[String, List[Int]]
+    read: Map[String, List[Int]] = {}
     ## the lines that store to each variable
-    pub stores: Map[String, List[Int]]
+    pub stores: Map[String, List[Int]] = {}
     ## the lines that load each variable
-    pub loads: Map[String, List[Int]]
-
-fn add_line(found: Map[String, List[Int]], name: String, line: Int):
-    if let lines = found.get(name):
-        lines.push(line)
-    else:
-        found[name] = [line]
+    loads: Map[String, List[Int]] = {}
 
 ## read what a function with so many parameters does with its names. none when it
 ## has a line that is not known.
-pub fn find_names(code: List[List[String]], parameters: Int) -> Names?:
-    names := Names(code: code, written: {}, read: {}, stores: {}, loads: {})
+pub fn find_names(code: List[Instruction], parameters: Int) -> Names?:
+    names := Names(code)
     for i in 0..parameters:
         names.written["{i}"] = [BEFORE_THE_CODE]
-    for words, line in code:
-        for at in writes(words):
-            add_line(names.written, words[at], line)
-        if let positions = reads(words):
-            for at in positions:
-                add_line(names.read, words[at], line)
-        else:
-            return none
-        match op_of(words):
-            "store" => add_line(names.stores, words[1], line)
-            "load" => add_line(names.loads, words[2], line)
+    for instruction, line in code:
+        for register in instruction.writes():
+            names.written.get_or_insert(register, []).push(line)
+        for register in instruction.reads():
+            names.read.get_or_insert(register, []).push(line)
+        match instruction:
+            Instruction.Store(name, _) => names.stores.get_or_insert(name, []).push(line)
+            Instruction.Load(_, name) => names.loads.get_or_insert(name, []).push(line)
+            Instruction.Unknown(_) => return none
             _ => continue
     return names
 
 ## a closure and every name it goes by.
 pub struct Held:
     pub registers: List[String]
-    pub variables: List[String]
+    pub variables: List[String] = []
 
 impl Names:
     ## whether exactly one line writes a register. a parameter counts as written on
     ## entry.
     pub fn is_written_once(register: String) -> Bool:
-        if let lines = self.written.get(register):
-            return lines.len() == 1
-        return false
-
-    ## whether no line reads a register.
-    pub fn is_unread(register: String) -> Bool:
-        return not self.read.contains_key(register)
+        return self.written.get(register).unwrap_or([]).len() == 1
 
     ## the lines that read a register.
     pub fn readers(register: String) -> List[Int]:
@@ -249,35 +159,49 @@ impl Names:
 
     ## the integer that a register always holds.
     pub fn constant(register: String) -> Int?:
-        if not self.is_written_once(register):
-            return none
-        line := self.written[register][0]
-        if line == BEFORE_THE_CODE or op_of(self.code[line]) != "iconst":
-            return none
-        return decimal(self.code[line][2])
+        if self.is_written_once(register):
+            if let Instruction.Integer(_, value) = self.code.get(self.written[register][0]):
+                return decimal(value)
+        return none
 
     ## the registers and variables that a register's value can get to through
     ## stores and loads.
     pub fn held_with(register: String) -> Held:
-        held := Held(registers: [register], variables: [])
+        held := Held([register])
         mut at := 0
         while at < held.registers.len():
             for line in self.readers(held.registers[at]):
-                words := self.code[line]
-                if words[0] == "store" and not held.variables.contains(words[1]):
-                    held.variables.push(words[1])
-                    for load in self.loads_of(words[1]):
-                        loaded := self.code[load][1]
-                        if not held.registers.contains(loaded):
-                            held.registers.push(loaded)
-            at = at + 1
+                if let Instruction.Store(name, _) = self.code[line]:
+                    if not held.variables.contains(name):
+                        held.variables.push(name)
+                        self.add_loaded(name, held.registers)
+            at += 1
         return held
 
-## the lines of a function after some are dropped and others replaced. a line in
-## both is dropped.
-pub fn edited(code: List[List[String]], dropped: Set[Int], replaced: Map[Int, List[String]]) -> List[List[String]]:
-    mut out: List[List[String]] := []
-    for words, line in code:
-        if not dropped.contains(line):
-            out.push(replaced.get(line).unwrap_or(words))
-    return out
+    fn add_loaded(variable: String, registers: List[String]):
+        for line in self.loads_of(variable):
+            for register in self.code[line].writes():
+                if not registers.contains(register):
+                    registers.push(register)
+
+## some changes to a function's lines.
+pub struct Changes:
+    ## dropping a line takes precedence over replacing it
+    pub dropped: Set[Int] = {}
+    pub replaced: Map[Int, Instruction] = {}
+
+impl Changes:
+    ## drop some lines.
+    pub fn drop(lines: List[Int]):
+        for line in lines:
+            self.dropped.add(line)
+
+    ## the lines with the changes made.
+    pub fn applied_to(code: List[Instruction]) -> List[Instruction]:
+        if self.dropped.is_empty() and self.replaced.is_empty():
+            return code
+        mut out: List[Instruction] := []
+        for instruction, line in code:
+            if not self.dropped.contains(line):
+                out.push(self.replaced.get(line).unwrap_or(instruction))
+        return out

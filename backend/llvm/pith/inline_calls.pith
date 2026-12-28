@@ -6,67 +6,52 @@ pub struct InlineForm:
     ## runtime call, where it is an error.
     pub count: Int
     pub callee: String
-    pub returns: String
+    pub returns: String = "i64"
     ## whether the last argument says that the first one is a live object for
     ## certain
-    pub takes_vouch: Bool
+    pub takes_vouch: Bool = false
     ## arguments after the call's own
-    pub extra: String
-
-fn returns_word(count: Int, name: String) -> InlineForm:
-    return InlineForm(count: count, callee: "pith.{name}", returns: "i64", takes_vouch: false, extra: "")
-
-fn returns_nothing(count: Int, name: String) -> InlineForm:
-    return InlineForm(count: count, callee: "pith.{name}", returns: "void", takes_vouch: false, extra: "")
-
-fn intrinsic(count: Int, name: String, extra: String) -> InlineForm:
-    return InlineForm(count: count, callee: "llvm.{name}.i64", returns: "i64", takes_vouch: false, extra: extra)
-
-fn vouched(count: Int, name: String, returns: String) -> InlineForm:
-    return InlineForm(count: count, callee: "pith.{name}", returns: returns, takes_vouch: true, extra: "")
+    pub extra: String = ""
 
 ## the inline form of a runtime call, or none.
 pub fn inline_form(name: String) -> InlineForm?:
     return match name:
-        "pith_list_get_value_strict" => returns_word(2, "list_get_strict")
-        "pith_list_get_value" | "pith_list_get_value_unchecked" => returns_word(2, "list_get")
-        "pith_list_len" => returns_word(1, "list_len")
-        "pith_list_push_value" => returns_nothing(2, "list_push")
-        "bytes_get" => returns_word(2, "bytes_get")
-        "bytes_get_strict" => returns_word(2, "bytes_get_strict")
-        "bytes_read_word" => returns_word(3, "bytes_read_word")
-        "bytes_mask_eq16" => returns_word(3, "bytes_mask_eq16")
-        "bytes_mask_lt16" => returns_word(3, "bytes_mask_lt16")
-        "bytes_mask_any4_16" => returns_word(6, "bytes_mask_any4_16")
-        "byte_buffer_len" | "pith_byte_buffer_len" => returns_word(1, "buffer_len")
-        "byte_buffer_write_byte" | "pith_byte_buffer_write_byte" => returns_word(2, "buffer_write_byte")
-        "byte_buffer_write_word" | "pith_byte_buffer_write_word" => returns_word(3, "buffer_write_word")
-        "byte_at" | "pith_cstring_byte_at" => text_byte("pith_cstring_byte_at")
-        "pith_cstring_byte_at_strict" => text_byte("pith_cstring_byte_at_strict")
-        "pith_unit_variant" => returns_word(1, "unit_variant")
-        "pith_struct_retain" => returns_nothing(1, "struct_retain")
-        "pith_cstring_retain" => returns_nothing(1, "str_retain")
-        "pith_struct_release" => returns_nothing(1, "struct_release")
-        "pith_struct_set_dtor" => vouched(2, "struct_set_dtor", "void")
-        "pith_struct_weak_load_field" => returns_word(2, "weak_load")
-        "pith_struct_weak_store_field" => returns_nothing(3, "weak_store")
-        "pith_share_into" => returns_nothing(3, "share_into")
-        "pith_closure_get_env" => vouched(2, "closure_get_env", "i64")
-        "pith_closure_set_env" => vouched(3, "closure_set_env", "void")
-        "abs" | "pith_abs" => returns_word(1, "abs")
-        "clamp" | "pith_clamp" => returns_word(3, "clamp")
-        "min" | "pith_min" => intrinsic(2, "smin", "")
-        "max" | "pith_max" => intrinsic(2, "smax", "")
-        "pith_int_trailing_zeros" => intrinsic(1, "cttz", ", i1 false")
-        "pith_int_leading_zeros" => intrinsic(1, "ctlz", ", i1 false")
+        "pith_list_get_value_strict" => InlineForm(2, "pith.list_get_strict")
+        "pith_list_get_value" | "pith_list_get_value_unchecked" => InlineForm(2, "pith.list_get")
+        "pith_list_len" => InlineForm(1, "pith.list_len")
+        "pith_list_push_value" => InlineForm(2, "pith.list_push", "void")
+        "bytes_get" => InlineForm(2, "pith.bytes_get")
+        "bytes_get_strict" => InlineForm(2, "pith.bytes_get_strict")
+        "bytes_read_word" => InlineForm(3, "pith.bytes_read_word")
+        "bytes_mask_eq16" => InlineForm(3, "pith.bytes_mask_eq16")
+        "bytes_mask_lt16" => InlineForm(3, "pith.bytes_mask_lt16")
+        "bytes_mask_any4_16" => InlineForm(6, "pith.bytes_mask_any4_16")
+        "byte_buffer_len" | "pith_byte_buffer_len" => InlineForm(1, "pith.buffer_len")
+        "byte_buffer_write_byte" | "pith_byte_buffer_write_byte" => InlineForm(2, "pith.buffer_write_byte")
+        "byte_buffer_write_word" | "pith_byte_buffer_write_word" => InlineForm(3, "pith.buffer_write_word")
+        "byte_at" | "pith_cstring_byte_at" => InlineForm(count: 2, callee: "pith.str_byte", extra: ", ptr @pith_cstring_byte_at")
+        "pith_cstring_byte_at_strict" => InlineForm(count: 2, callee: "pith.str_byte", extra: ", ptr @pith_cstring_byte_at_strict")
+        "pith_unit_variant" => InlineForm(1, "pith.unit_variant")
+        "pith_struct_retain" => InlineForm(1, "pith.struct_retain", "void")
+        "pith_cstring_retain" => InlineForm(1, "pith.str_retain", "void")
+        "pith_struct_release" => InlineForm(1, "pith.struct_release", "void")
+        "pith_struct_set_dtor" => InlineForm(count: 2, callee: "pith.struct_set_dtor", returns: "void", takes_vouch: true)
+        "pith_struct_weak_load_field" => InlineForm(2, "pith.weak_load")
+        "pith_struct_weak_store_field" => InlineForm(3, "pith.weak_store", "void")
+        "pith_share_into" => InlineForm(3, "pith.share_into", "void")
+        "pith_closure_get_env" => InlineForm(count: 2, callee: "pith.closure_get_env", takes_vouch: true)
+        "pith_closure_set_env" => InlineForm(count: 3, callee: "pith.closure_set_env", returns: "void", takes_vouch: true)
+        "abs" | "pith_abs" => InlineForm(1, "pith.abs")
+        "clamp" | "pith_clamp" => InlineForm(3, "pith.clamp")
+        "min" | "pith_min" => InlineForm(2, "llvm.smin.i64")
+        "max" | "pith_max" => InlineForm(2, "llvm.smax.i64")
+        "pith_int_trailing_zeros" => InlineForm(count: 1, callee: "llvm.cttz.i64", extra: ", i1 false")
+        "pith_int_leading_zeros" => InlineForm(count: 1, callee: "llvm.ctlz.i64", extra: ", i1 false")
         _ => none
 
-fn text_byte(slow: String) -> InlineForm:
-    return InlineForm(count: 2, callee: "pith.str_byte", returns: "i64", takes_vouch: false, extra: ", ptr @{slow}")
-
 ## the least value and the distance to the greatest that a conversion lets
-## through, as arguments of `@pith.fit`. "" for another call.
-pub fn fit_text(name: String) -> String:
+## through, as arguments of `@pith.fit`.
+pub fn conversion_limits(name: String) -> String?:
     return match name:
         "Int8" => "i64 -128, i64 255"
         "Int16" => "i64 -32768, i64 65535"
@@ -75,4 +60,4 @@ pub fn fit_text(name: String) -> String:
         "UInt16" => "i64 0, i64 65535"
         "UInt32" => "i64 0, i64 4294967295"
         "UInt" | "UInt64" => "i64 0, i64 9223372036854775807"
-        _ => ""
+        _ => none

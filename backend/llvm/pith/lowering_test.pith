@@ -6,11 +6,11 @@
 # none of them needs llvm: `make llvm-check` runs the programs.
 
 import std.fs as fs
-from ir_text import ir_lines, lines_of
 from loops import MAX_BATCHED_LINES
 from modules import ModuleWriter, new_module_writer
 from program import read_program
 from runtime_info import KEEPS_HEADERS, KEEPS_LISTS, RuntimeInfo, parse_runtime_info
+from text import lines_of
 
 # `t = t + xs[i]`
 SUM := "load 10 xs; load 11 i; call 12 pith_list_get_value_strict int 2 10 11; load 13 t; addc 14 13 12; store t 14; "
@@ -44,8 +44,7 @@ fn runtime_with(options: Map[String, Int]) -> RuntimeInfo!:
     return parse_runtime_info(lines.join("\n"), fs.read("{directory}/prelude.ll")!)!
 
 fn modules_of(ir: String, options: Map[String, Int]) -> ModuleWriter!:
-    lines := ir_lines(ir.replace(NEXT, "\n"))
-    return new_module_writer(read_program(lines, runtime_with(options)!)!)!
+    return new_module_writer(read_program(ir.replace(NEXT, "\n"), runtime_with(options)!)!)!
 
 fn is_refused(ir: String) -> Bool:
     writer := modules_of(ir, {"shards": 1})

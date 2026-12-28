@@ -5,7 +5,7 @@
 
 from lexer import int_literal_magnitude, tok_kind, tok_value, tok_line, tok_col, tok_offset, tok_len, tok_count, load_tokens, push_tokens, pop_tokens
 from std.pith.lexer import Token, lex_interpolation, unescape_interp_expr, interp_raw_offsets, split_format_spec
-from ast import add_node, add_node_with_type_args, add_leaf, get_node, node_count, set_node_value, set_node_name_position, node_child, node_kind, from_import_alias_receiver
+from ast import add_node, add_node_with_type_args, add_leaf, get_node, node_count, set_node_value, set_node_name_position, node_child, node_kind, from_import_alias_receiver, swap_unsafe
 from errors import Diagnostic
 
 # ---------------------------------------------------------------
@@ -525,9 +525,18 @@ fn parse_tuple_type() -> Int:
 pub fn parse_expression() -> Int:
     if not enter_nesting():
         return add_leaf_with_position("error", "max recursion_depth exceeded")
-    left := parse_catch_expression()
+    left := if check("kw_unsafe"): parse_unsafe_expression() else: parse_catch_expression()
     recursion_depth -= 1
     return left
+
+# `unsafe expr`, which covers the whole expression. there is no node for it: each
+# node of the expression says that it is unsafe.
+fn parse_unsafe_expression() -> Int:
+    advance_token()
+    before := swap_unsafe(true)
+    expr := parse_catch_expression()
+    swap_unsafe(before)
+    return expr
 
 # set while a statement header (`if`, `while`, `for`, `match` and the like)
 # is parsed, where the colon after the expression opens the statement's own
@@ -688,6 +697,9 @@ fn parse_multiplicative_expression() -> Int:
 # so it counts against max_depth the same way.
 fn parse_unary() -> Int:
     kind := _cur_tok_kind()
+    if kind == "kw_unsafe":
+        parser_report_error_here("E240", "`unsafe` covers a whole expression, so it goes first", "move `unsafe` to the start of the expression")
+        return parse_unsafe_expression()
     if kind != "kw_not" and kind != "kw_spawn" and kind != "kw_await" and kind != "minus":
         return parse_postfix()
     if not enter_nesting():
@@ -1692,6 +1704,12 @@ fn parse_block() -> Int:
 fn parse_block_after(prefix: List[Int]) -> Int:
     if block_depth >= max_block_depth:
         return skip_nested_block()
+    mut stmts: List[Int] := prefix
+    parse_indented_statements(stmts)
+    return add_node_with_position("block", "", stmts)
+
+# the statements of an indented block, which go on the end of `stmts`
+fn parse_indented_statements(stmts: List[Int]):
     block_depth += 1
     expect("newline")
     expect("indent")
@@ -1700,10 +1718,12 @@ fn parse_block_after(prefix: List[Int]) -> Int:
     saved_header := in_header_expression
     in_header_expression = false
 
-    mut stmts: List[Int] := prefix
     while not check("dedent") and not check("eof"):
         before := current_token_position
-        if looks_like_tuple_binding():
+        is_unsafe_block := check("kw_unsafe") and _peek_ahead_kind(1) == "colon"
+        if is_unsafe_block:
+            parse_unsafe_block(stmts)
+        elif looks_like_tuple_binding():
             parse_tuple_binding(stmts)
         else:
             stmts.push(parse_statement())
@@ -1711,7 +1731,7 @@ fn parse_block_after(prefix: List[Int]) -> Int:
             parser_report_error_here("E242", "parser stalled in block", "")
             stmts.push(add_leaf_with_position("error", "parser stalled in block"))
             advance_token()
-        else:
+        elif not is_unsafe_block:
             expect_statement_end(stmts[stmts.len() - 1])
         begin_statement()
         skip_newlines()
@@ -1719,7 +1739,17 @@ fn parse_block_after(prefix: List[Int]) -> Int:
     in_header_expression = saved_header
     block_depth -= 1
 
-    return add_node_with_position("block", "", stmts)
+# `unsafe:` and a block. it opens no scope, so its statements go on the end of
+# `stmts` with the ones around it, and each of their nodes says that it is unsafe.
+fn parse_unsafe_block(stmts: List[Int]):
+    advance_token()
+    advance_token()
+    if block_depth >= max_block_depth:
+        stmts.push(skip_nested_block())
+        return
+    before := swap_unsafe(true)
+    parse_indented_statements(stmts)
+    swap_unsafe(before)
 
 # the kind of the last token consumed, comments skipped
 fn _prev_tok_kind() -> String:
@@ -2148,6 +2178,7 @@ pub fn parse_with_file(token_list: List[Token], file_path: String) -> Int:
     parser_diag_list = []
     import_aliases = {}
     from_import_renames = {}
+    swap_unsafe(false)
     load_tokens(report_bad_escapes(token_list))
 
     # a lexer error token is a hard lexical error. surface every one up
@@ -2179,6 +2210,8 @@ pub fn parse_with_file(token_list: List[Token], file_path: String) -> Int:
             before := current_token_position
             if at_guard_block():
                 parse_module_guard_block(decls)
+            elif check("kw_extern"):
+                parse_extern_block(decls)
             else:
                 decls.push(parse_top_level_decl())
             if current_token_position == before:
@@ -2343,6 +2376,55 @@ fn guard_error_here(message: String, fix: String):
     at := position_from_mark(current_token_position)
     parser_report_error_at(at.0, at.1, "E274", message, fix)
 
+# `extern "name":` lists functions of a C library. each lands as a declaration of
+# its own, a function with no body and with the library as a last child. calling
+# one is unsafe, since the compiler can't check what it declares.
+fn parse_extern_block(decls: List[Int]):
+    advance_token()
+    name_tok := expect("string_lit")
+    # the token has its quotes, and is empty when the name was missing
+    library := if name_tok.value == "": "c" else: name_tok.value.substring(1, name_tok.value.len() - 1)
+    if not is_library_name(library):
+        parser_report_error_at(name_tok.line, name_tok.column, "E325", "'" + library + "' is not the name of a library", "write the name that the linker's -l option takes, such as \"sqlite3\"")
+    expect("colon")
+    expect("newline")
+    expect("indent")
+    before := swap_unsafe(true)
+    while not check("dedent") and not check("eof"):
+        at := current_token_position
+        is_pub := match_tok("kw_pub")
+        if check("kw_fn"):
+            decl := parse_extern_fn(library)
+            decls.push(if is_pub: add_node_with_position("pub", "", [decl]) else: decl)
+        else:
+            parser_report_error_here("E242", "expected a function of the library", "write its signature: `fn name(count: Int32) -> Int32`")
+            skip_to_line_end()
+        if current_token_position == at:
+            advance_token()
+        skip_newlines()
+    swap_unsafe(before)
+    expect("dedent")
+
+fn is_library_name(name: String) -> Bool:
+    if name == "" or name.starts_with("-"):
+        return false
+    for i in 0..name.len():
+        if not "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-+.".contains(name[i]):
+            return false
+    return true
+
+fn parse_extern_fn(library: String) -> Int:
+    sig_idx := parse_fn_sig()
+    sig := get_node(sig_idx)
+    if sig.kind == "fn_decl":
+        parser_report_error_at(sig.name_line, sig.name_col, "E325", "the C function '" + sig.value + "' can't have a body", "end its line after the signature")
+        return sig_idx
+    children := sig.children.copy()
+    children.push(add_leaf("extern", library, sig.name_line, sig.name_col))
+    idx := add_node("fn_decl", sig.value, children, sig.line, sig.col)
+    set_node_name_position(idx, sig.name_line, sig.name_col)
+    return idx
+
 fn skip_to_line_end():
     while not check("newline") and not check("eof") and not check("dedent"):
         advance_token()
@@ -2358,7 +2440,7 @@ fn parse_top_level_decl() -> Int:
     cur_kind := _cur_tok_kind()
 
     mut decl := 0
-    if cur_kind == "kw_fn":
+    if cur_kind == "kw_fn" or cur_kind == "kw_unsafe":
         decl = parse_fn_decl()
     elif cur_kind == "kw_struct":
         decl = parse_struct_decl()
@@ -2398,7 +2480,18 @@ fn parse_top_level_decl() -> Int:
         return add_node_with_position("pub", "", children)
     return decl
 
+# a function, with `unsafe` in front or not. all of an unsafe function's body
+# counts as unsafe.
 fn parse_fn_decl() -> Int:
+    is_unsafe := match_tok("kw_unsafe")
+    before := swap_unsafe(is_unsafe)
+    if is_unsafe and not check("kw_fn"):
+        parser_report_error_here("E242", "expected a function after `unsafe`", "outside a function, `unsafe` marks a function: `unsafe fn name():`")
+    decl := parse_whole_fn()
+    swap_unsafe(before)
+    return decl
+
+fn parse_whole_fn() -> Int:
     advance_token()
     name_tok := expect("identifier")
 

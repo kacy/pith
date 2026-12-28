@@ -4,10 +4,10 @@
 # imports ir_lower_data for constructor/variant lowering and takes IrEmitHooks
 # from ir_lower to keep the module graph a strict DAG.
 
-from ast import Node, get_node, node_kind, node_value
+from ast import Node, extern_library, get_node, node_kind, node_value
 from checker import c_argument_widens_to_optional, c_argument_widens_to_result, c_get_expr_type, c_is_interface_value_type, wrapping_conversion_target
-from checker_tables import c_has_expr_type
-from types import TID_INT8, TID_INT16, TID_INT32, TID_UINT, TID_UINT8, TID_UINT16, TID_UINT32, TID_UINT64, get_type_info, is_integer_type, lookup_type_id
+from checker_tables import c_has_expr_type, called_declaration
+from types import TID_BYTES, TID_INT8, TID_INT16, TID_INT32, TID_UINT, TID_UINT8, TID_UINT16, TID_UINT32, TID_UINT64, TID_POINTER, TID_STRING, get_type_info, is_integer_type, lookup_type_id
 from ir_common import ir_unpack_field_index
 from ir_metadata import ir_builtin_result_retkind, ir_is_bool_returning_method, ir_is_void_method, ir_method_emit_name, ir_obj_type_is_primitive, ir_opt_getter_pair_name, ir_primitive_method_call_name
 from ir_builder import ir_emit, ir_label, ir_new_temp_name, ir_reg, ir_zero_reg
@@ -17,6 +17,7 @@ from ir_symbols import ResolvedCallee, ir_is_generic_function_name, ir_is_generi
 from ir_primitives import ir_call_arg_expr_index, ir_emit_call1, ir_emit_call2, ir_emit_call_text, ir_emit_callc_text, ir_emit_label, ir_emit_opt_shell_release, ir_emit_optional_attach_dtor, ir_emit_result_flag_field, ir_emit_result_ok_field_typed, ir_emit_result_store_error_branch, ir_emit_result_value_field, ir_emit_simple_binary, ir_join_arg_regs, ir_method_call_arg_regs, ir_optional_flag_field, ir_optional_value_as, ir_optional_value_field, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind
 from ir_collections_ops import ir_emit_list_contains_from_index, ir_emit_list_filter_loop, ir_emit_list_index_search_loop, ir_emit_list_is_empty, ir_emit_list_map_loop, ir_emit_list_missing_index_result, ir_emit_list_reduce_loop, ir_is_list_runtime_type
 from ir_decode_emit import ir_emit_handle_decode_call, ir_emit_handle_decode_file_call, ir_emit_handle_decode_path_call, ir_emit_index_config_decode_call, ir_emit_json_decode_call, ir_emit_json_decode_file_call, ir_emit_json_decode_object_call, ir_emit_json_decode_path_call, ir_is_handle_decode_callee, ir_is_json_decode_callee
+from ir_extern import ir_emit_address_of, ir_emit_pointer_method, ir_extern_callee
 from ir_storage_emit import ir_emit_element_tag_const, ir_emit_tls_load, ir_name_is_func_local, ir_name_is_threadlocal
 from ir_type_infer import ir_alias_generic_base_identity, ir_checked_struct_field_index, ir_bound_fn_target, ir_call_retkind_for_name, ir_call_returns_pair, ir_callee_is_function_expr, ir_callee_uses_result_abi, ir_channel_send_needs_retain, ir_container_store_takes_count, ir_devirtualized_lambda_target, ir_explicit_generic_concrete_types, ir_generic_kinds_from_subst, ir_infer_type, ir_is_channel_send_name, ir_is_local_generic_callee, ir_legacy_call_result_wraps, ir_list_ctor_for_elem_kind, ir_list_kind_store_name, ir_lookup_impl_method_for, ir_map_get_or_insert_kind_name, ir_map_kind_store_name, ir_method_call_arg_expr, ir_method_call_is_closure_field, ir_method_receiver_type, ir_owned_container_store_name, ir_queue_generic_call, ir_queue_generic_method_call, ir_specialize_static_callee, ir_store_learns_kind, ir_temp_name, ir_variant_receiver_enum_name, ir_wrap_to_tid
 from ir_analysis import ir_call_needs_no_pins, ir_callee_runs_user_code, ir_later_operands_drop, ir_local_closure_arg_positions, ir_result_arg_release_helper_name, ir_subtree_keeps_storage, ir_tuple_cascade_signature, ir_tuple_stack_cascade_helper_name
@@ -1102,12 +1103,37 @@ fn ir_emit_indirect_expr_call(idx: Int, node: Node, callee_idx: Int, hooks: IrEm
         ir_rc_release_reg(callee_r, "closure")
     return r
 
+# a call of a C function, which borrows what it is given and returns a plain
+# word, or -1 for any other call. the arguments keep a count of their own while
+# it runs, since other tasks can run too.
+fn ir_emit_extern_call(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
+    decl_idx := called_declaration(idx)
+    if decl_idx < 0:
+        return -1
+    decl := get_node(decl_idx)
+    library := extern_library(decl)
+    if library == "":
+        return -1
+    mut arg_pins: List[String] := []
+    arg_regs := ir_collect_call_arg_regs(node, 1, [], true, arg_pins, hooks)
+    mut words: List[Int] := []
+    for arg_r, i in arg_regs:
+        words.push(ir_emit_address_of(c_get_expr_type(ir_call_arg_expr_index(node.children[i + 1])), arg_r))
+    r := ir_reg()
+    ir_emit_call_text(r, ir_extern_callee(decl.value, library), ir_infer_type(idx), words.len(), ir_join_arg_regs(words))
+    ir_release_owned_args(node, 1, arg_regs)
+    ir_unpin_args(arg_regs, arg_pins)
+    return r
+
 ## lower a static or indirect call expression.
 # lower a call whose callee is written as a name. after the special forms
 # (an indexed decode call, a call through a function-valued expression) it
 # resolves the callee: a loop variable, a local bound to a known lambda, a
 # local/threadlocal/module-global closure variable, or a direct/builtin call.
 pub fn ir_emit_static_call(idx: Int, node: Node, hooks: IrEmitHooks, decode_hooks: IrDecodeHooks) -> Int:
+    extern_r := ir_emit_extern_call(idx, node, hooks)
+    if extern_r >= 0:
+        return extern_r
     mut explicit_generic_types: List[String] := []
     if node.children.len() > 0:
         callee_node := get_node(node.children[0])
@@ -1311,6 +1337,10 @@ fn ir_emit_typed_receiver_method(idx: Int, hooks: IrEmitHooks, emit_opt_check: f
         recv_tid := c_get_expr_type(node.children[0])
         if recv_tid >= 0:
             recv_info := get_type_info(recv_tid)
+            if recv_tid == TID_POINTER:
+                return ir_emit_pointer_method(idx, node, mname, hooks)
+            if mname == "pointer" and (recv_tid == TID_STRING or recv_tid == TID_BYTES):
+                return ir_emit_address_of(recv_tid, hooks.emit_expr(node.children[0]))
             if recv_info.kind == "primitive" and (mname == "wrapping_add" or mname == "wrapping_sub" or mname == "wrapping_mul"):
                 # the plain op wraps at 64 bits, and a narrow type then
                 # wraps into its own range
@@ -1319,6 +1349,14 @@ fn ir_emit_typed_receiver_method(idx: Int, hooks: IrEmitHooks, emit_opt_check: f
                 out_r := ir_reg()
                 ir_emit_simple_binary(out_r, mname.replace("wrapping_", ""), obj_r, arg_r)
                 return ir_wrap_to_tid(recv_tid, out_r)
+            if mname == "to_int" and is_integer_type(recv_tid):
+                obj_r := hooks.emit_expr(node.children[0])
+                if recv_tid != TID_UINT and recv_tid != TID_UINT64:
+                    return obj_r
+                # the conversion to UInt stops the program when the top bit is set
+                out_r := ir_reg()
+                ir_emit_call1(out_r, "UInt", "int", obj_r)
+                return out_r
             wrap_target := wrapping_conversion_target(mname)
             if recv_info.kind == "primitive" and wrap_target.len() > 0:
                 obj_r := hooks.emit_expr(node.children[0])
@@ -1755,6 +1793,9 @@ pub fn ir_emit_method_call(idx: Int, hooks: IrEmitHooks, emit_opt_check: fn(Int,
     typed_r := ir_emit_typed_receiver_method(idx, hooks, emit_opt_check)
     if typed_r >= 0:
         return typed_r
+    extern_r := ir_emit_extern_call(idx, get_node(idx), hooks)
+    if extern_r >= 0:
+        return extern_r
     alias_r := ir_emit_module_alias_method(idx, hooks)
     if alias_r >= 0:
         return alias_r

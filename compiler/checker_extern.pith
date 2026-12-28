@@ -1,0 +1,93 @@
+# checker_extern.pith — C functions and code that is allowed to call them
+#
+# an `extern` block declares functions of a C library, which the compiler takes
+# at their word: E325 is for a declaration that C can't have. calling one is
+# unsafe, and so is calling an `unsafe fn`: E324 is for a call outside `unsafe`.
+
+from ast import Node, extern_library, get_node
+from checker_diagnostics import report_error_at, report_error_with_fix_at
+from checker_tables import declaration_has_generic_params, extern_signature, record_extern_signature
+from types import TID_BOOL, TID_BYTES, TID_FLOAT, TID_INT, TID_INT16, TID_INT32, TID_INT64, TID_INT8, TID_POINTER, TID_STRING, TID_UINT, TID_UINT16, TID_UINT32, TID_UINT64, TID_UINT8, TID_VOID, is_error_type, type_text
+
+# the machine type that a value has when C gets it. a String and a Bytes go as the
+# address of their text or bytes.
+MACHINE_TYPES := {
+    TID_INT: "i64",
+    TID_UINT: "i64",
+    TID_INT64: "i64",
+    TID_UINT64: "i64",
+    TID_POINTER: "i64",
+    TID_STRING: "i64",
+    TID_BYTES: "i64",
+    TID_INT8: "i8",
+    TID_INT16: "i16",
+    TID_INT32: "i32",
+    TID_UINT8: "u8",
+    TID_UINT16: "u16",
+    TID_UINT32: "u32",
+    TID_FLOAT: "f64",
+    TID_BOOL: "bool",
+    TID_VOID: "void"
+}
+
+# the machine type of a value, or "" when C can't have one of this type.
+fn machine_type(tid: Int) -> String:
+    return MACHINE_TYPES.get_default(tid, "")
+
+## whether a Pointer can read and write values of this type.
+pub fn is_memory_type(tid: Int) -> Bool:
+    return tid != TID_STRING and tid != TID_BYTES and tid != TID_VOID and machine_type(tid) != ""
+
+## check a function of an `extern` block, whose parameters and result have these
+## types, and note its machine types for the emitter.
+pub fn check_extern_function(decl_idx: Int, param_types: List[Int], return_type: Int):
+    decl := get_node(decl_idx)
+    name := decl.value
+    if name.starts_with("pith_") or name == "main":
+        report_error_at(decl_idx, "E325", "'" + name + "' belongs to Pith's runtime, so it can't be a C function")
+        return
+    if declaration_has_generic_params(decl):
+        report_error_at(decl_idx, "E325", "the C function '" + name + "' can't have type parameters")
+        return
+    mut words: List[String] := []
+    mut returns_idx := decl_idx
+    for child in decl.children:
+        part := get_node(child)
+        if part.kind == "returns":
+            returns_idx = part.children[0]
+        if part.kind != "param" or words.len() >= param_types.len():
+            continue
+        tid := param_types[words.len()]
+        word := machine_type(tid)
+        words.push(word)
+        if is_error_type(tid):
+            return
+        if word == "" or word == "void":
+            report_error_at(part.children[0], "E325", "C can't take a value of type " + type_text(tid))
+            return
+        if part.children.len() > 1:
+            report_error_at(part.children[1], "E325", "a parameter of the C function '" + name + "' can't have a default")
+            return
+    if is_error_type(return_type):
+        return
+    if return_type == TID_STRING or return_type == TID_BYTES:
+        report_error_with_fix_at(returns_idx, "E325", "C can't return a value of type " + type_text(return_type), "return a Pointer, and copy what it points at with std.c")
+        return
+    if machine_type(return_type) == "":
+        report_error_at(returns_idx, "E325", "C can't return a value of type " + type_text(return_type))
+        return
+    signature := "{machine_type(return_type)} {words.join(" ")}".trim()
+    if record_extern_signature(name, signature) != signature:
+        report_error_at(decl_idx, "E325", "the C function '" + name + "' is declared with other types elsewhere in the program")
+
+## report a use of an unsafe function that isn't a call, or a call of one outside
+## `unsafe`.
+pub fn check_unsafe_use(use_idx: Int, decl_idx: Int, is_call: Bool):
+    decl := get_node(decl_idx)
+    if not decl.is_unsafe or decl.kind != "fn_decl":
+        return
+    if not is_call:
+        report_error_with_fix_at(use_idx, "E324", "'" + decl.value + "' is unsafe, and only a call can name it", "wrap it in a closure that calls '" + decl.value + "'")
+    elif not get_node(use_idx).is_unsafe:
+        about := if extern_library(decl) != "": "a C function" else: "an unsafe function"
+        report_error_with_fix_at(use_idx, "E324", "'" + decl.value + "' is " + about + ", and this code isn't marked unsafe", "write `unsafe` in front of the expression, or put the call in an `unsafe:` block")

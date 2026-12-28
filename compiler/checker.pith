@@ -17,9 +17,9 @@
 # prefix from when every module shared one flat symbol namespace; newer
 # code does not follow it.
 
-from types import TypeInfo, ti_struct, ti_enum, ti_function, ti_optional, ti_result, ti_tuple, ti_list, ti_map, ti_task, add_type_info, set_type_info, register_type_name, register_qualified_type_name, lookup_type_id, lookup_qualified_type_id, lookup_entry_type_id, get_type_info, get_type_name, is_numeric_type, is_integer_type, is_error_type, is_none_type, initialize_type_table, TypeTableSnapshot, take_type_table_snapshot, restore_type_table_snapshot, TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, TID_ERR, TID_NONE, type_text
+from types import TypeInfo, ti_struct, ti_enum, ti_function, ti_optional, ti_result, ti_tuple, ti_list, ti_map, ti_task, add_type_info, set_type_info, register_type_name, register_qualified_type_name, lookup_type_id, lookup_qualified_type_id, lookup_entry_type_id, get_type_info, get_type_name, is_numeric_type, is_integer_type, is_error_type, is_none_type, initialize_type_table, TypeTableSnapshot, take_type_table_snapshot, restore_type_table_snapshot, TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, TID_ERR, TID_NONE, TID_POINTER, type_text
 from scope import reset_scope_arena, create_scope, binding_is_captured_past, define_binding, define_binding_at, lookup_binding, lookup_binding_index, lookup_binding_decl_node, binding_module_of_decl, lookup_binding_decl_node_in_module, binding_is_module_level, binding_is_local, set_binding_type_at, lookup_binding_owned_by, lookup_binding_index_preferring, binding_type_at, binding_decl_node_at, module_declared_top_level, set_defining_module, is_binding_mutable, get_scope_return_type, is_in_loop_scope, create_function_scope, create_loop_scope, ScopeSnapshot, take_scope_snapshot, restore_scope_snapshot
-from ast import Node, add_node, get_node, node_kind, node_value, node_child_count, node_child, append_node_child, rewrite_node, from_import_names, from_import_name_aliases, from_import_alias_receiver, unwrap_tail_match, binding_name, strip_generic_params
+from ast import Node, add_node, get_node, node_kind, node_value, node_child_count, node_child, append_node_child, rewrite_node, from_import_names, from_import_name_aliases, from_import_alias_receiver, unwrap_tail_match, binding_name, extern_library, strip_generic_params
 from errors import Diagnostic, has_errors
 from lexer import int_literal_magnitude
 from checker_modules import module_generic_target_name, module_default_alias, module_import_target_name, split_qualified_name, split_variant_pattern_name
@@ -29,6 +29,7 @@ import checker_guards as cg
 from checker_guards import GuardStateSnapshot, register_struct_field_guard, struct_field_guard_of, register_struct_field_frozen, register_struct_field_weak, locked_paths_contains, push_locked_path, pop_locked_path, swap_locked_paths, restore_locked_paths, enter_guard_lambda, leave_guard_lambda, guard_of_value, path_is_held, all_shards_are_held, shard_index_key_pair, require_held_key, require_sharded_held_key, check_guarded_field, locked_path_text, locked_path_key, locked_path_names, locked_body_reassigns, locked_path_has_indexed_prefix, note_locked_path_fields, buffer_path, note_field_write, note_shared_field_site, check_guard_rules, check_lock_escapes_in_block, holds_shared_buffer_type
 from driver import dr_is_trusted_std_bytes_file
 from checker_equality import reset_equality_state, types_structurally_equal, types_compatible
+from checker_extern import check_extern_function, check_unsafe_use, is_memory_type
 from checker_exhaustiveness import collect_arm_pattern_bindings, check_match_exhaustiveness
 from checker_type_intern import intern_list_type, intern_set_type, intern_map_type, intern_task_type, intern_channel_type
 from checker_builtins import is_builtin_binding, register_builtin_types, builtin_scope_id, set_builtin_scope_id
@@ -1193,7 +1194,7 @@ fn check_weak_field(fname: String, ftid: Int):
 # an imported module's internal channels stop working with no error. reject the
 # name instead of letting it shadow.
 fn is_reserved_type_name(name: String) -> Bool:
-    reserved := ["Int", "Float", "Bool", "String", "Bytes", "Void", "List", "Map", "Channel", "Task", "Mutex", "WaitGroup", "Semaphore", "AtomicInt"]
+    reserved := ["Int", "Float", "Bool", "String", "Bytes", "Void", "List", "Map", "Channel", "Task", "Mutex", "WaitGroup", "Semaphore", "AtomicInt", "Pointer"]
     for r in reserved:
         if name == r:
             return true
@@ -2293,6 +2294,9 @@ fn check_declaration(node_idx: Int):
     if node.kind == "fn_decl" or node.kind == "struct_decl" or node.kind == "enum_decl":
         check_declaration_type_bounds(node)
     if node.kind == "fn_decl":
+        if extern_library(node) != "":
+            check_extern_declaration(node_idx, node)
+            return
         prev_fn := current_checked_fn_idx
         current_checked_fn_idx = node_idx
         check_function_declaration(node)
@@ -2360,6 +2364,10 @@ fn check_function_declaration(node: Node):
             param_idx += 1
         elif cn.kind == "body":
             check_body_holding(node, child, fn_scope)
+
+fn check_extern_declaration(node_idx: Int, node: Node):
+    signature := get_type_info(lookup_binding(current_scope, node.value))
+    check_extern_function(node_idx, signature.param_types, signature.return_type)
 
 fn check_function_body(node_idx: Int, scope_id: Int):
     if c_module_global_names.len() > 0:
@@ -2455,6 +2463,10 @@ fn check_implementation_declaration(node: Node):
             method_idx = cn.children[0]
             cn = get_node(method_idx)
         if cn.kind == "fn_decl":
+            if cn.is_unsafe and (method_start == 2 or cn.value == "next" or cn.value == "show"):
+                # nothing at a call through the interface, or in a `for` loop or an
+                # interpolated string, would say that the call is unsafe
+                report_error_at(method_idx, "E324", "'" + cn.value + "' can be called by code that doesn't name it, so it can't be an unsafe function")
             if method_start == 2 and fn_decl_has_holding(method_idx):
                 report_error_at(method_idx, "E272", "interface impl method '" + cn.value + "' cannot declare holding — callers through the interface cannot enforce the lock")
             elif (cn.value == "next" or cn.value == "show") and fn_decl_has_holding(method_idx):
@@ -2515,6 +2527,8 @@ fn check_implementation_declaration(node: Node):
                         resolved_method_idx = get_method_declaration_index(mkey)
                 if not own_in_impl and resolved_method_idx >= 0 and resolved_method_idx != member and fn_decl_has_holding(resolved_method_idx):
                     report_error_at(resolved_method_idx, "E272", "interface impl method '" + mn.value + "' cannot declare holding; callers through " + iface_base + " cannot enforce the lock")
+                if not own_in_impl and resolved_method_idx >= 0 and get_node(resolved_method_idx).is_unsafe:
+                    report_error_at(resolved_method_idx, "E324", "'" + mn.value + "' can be called through " + iface_base + ", so it can't be an unsafe function")
                 if mn.kind == "fn_decl":
                     # a default the impl didn't override: type-check it here
                     if not is_generic_target and own_in_impl == false:
@@ -4225,7 +4239,7 @@ fn check_assignment(node_idx: Int, scope_id: Int):
         op = "="
         value_idx = add_node("binary", "add", [read, value_idx], node.line, node.col)
         rewrite_node(node_idx, op, [target_idx, value_idx])
-    if op == "=":
+    if op == "=" or is_integer_literal(get_node(value_idx)):
         note_literal_target(value_idx, target_type)
     val_type := c_check_expr(value_idx, scope_id)
     if op == "=" and is_error_type(target_type):
@@ -4922,8 +4936,9 @@ fn check_expression_implementation(node_idx: Int, scope_id: Int) -> Int:
     tid_string := lookup_type_id("String")
     tid_bool := lookup_type_id("Bool")
     if node.kind == "int_lit":
-        check_int_literal_range(node_idx, node.value, tid_int)
-        return tid_int
+        tid := literal_targets.get_default(node_idx, tid_int)
+        check_int_literal_range(node_idx, node.value, tid)
+        return tid
     if node.kind == "float_lit":
         return tid_float
     if node.kind == "string_lit":
@@ -5093,6 +5108,14 @@ fn builtin_reachable_here(node_idx: Int, name: String, scope_id: Int) -> Bool:
     report_error_with_fix_at(node_idx, "E251", "'" + name + "' is internal to std.bytes", "use bytes.buffer() or bytes.array() and their methods")
     return false
 
+# note which declaration a name or a call means. an unsafe function can only be
+# called, and only by unsafe code.
+fn note_definition(use_idx: Int, decl_idx: Int):
+    record_definition(use_idx, decl_idx)
+    if use_idx >= 0 and decl_idx >= 0:
+        kind := node_kind(use_idx)
+        check_unsafe_use(use_idx, decl_idx, kind == "call" or kind == "method_call" or use_idx == checking_direct_callee_idx)
+
 fn check_identifier(node_idx: Int, name: String, scope_id: Int) -> Int:
     if not builtin_reachable_here(node_idx, name, scope_id):
         return TID_ERR
@@ -5113,7 +5136,7 @@ fn check_identifier(node_idx: Int, name: String, scope_id: Int) -> Int:
         owned_idx := lookup_binding_index_preferring(scope_id, name, current_checker_module_path, bare_name_import_sources(name))
         if owned_idx >= 0:
             decl_idx := binding_decl_node_at(owned_idx)
-            record_definition(node_idx, decl_idx)
+            note_definition(node_idx, decl_idx)
             if decl_idx >= 0:
                 check_module_binding_access(node_idx, name, decl_idx, scope_id)
             elif node_idx != checking_direct_callee_idx and is_builtin_binding(name, owned_idx) and get_type_info(binding_type_at(owned_idx)).kind == "function":
@@ -5137,7 +5160,7 @@ fn check_identifier(node_idx: Int, name: String, scope_id: Int) -> Int:
                 return TID_ERR
             report_error_with_fix_at(node_idx, "E201", "'" + name + "' belongs to another module and is not imported here", "import it where it is defined")
             return TID_ERR
-        record_definition(node_idx, lookup_binding_decl_node(scope_id, name))
+        note_definition(node_idx, lookup_binding_decl_node(scope_id, name))
         return tid
     # check if it's a generic decl name — suppress false "undefined" errors
     if has_generic_declaration(name):
@@ -5181,7 +5204,12 @@ fn check_binary_expression(node: Node, scope_id: Int) -> Int:
 
     left_node := get_node(node.children[0])
     right_node := get_node(node.children[1])
+    # a literal takes the integer type of the other side
+    if is_integer_literal(left_node):
+        note_integer_literal(node.children[0], c_check_expr(node.children[1], scope_id))
     left := c_check_expr(node.children[0], scope_id)
+    if is_integer_literal(right_node):
+        note_integer_literal(node.children[1], left)
     right := c_check_expr(node.children[1], scope_id)
 
     # `x == none` is the emptiness test, so an optional on the other side is
@@ -5426,10 +5454,11 @@ fn check_unary_expression(node: Node, scope_id: Int) -> Int:
     # a negated literal is checked whole, so `-9223372036854775808`, the
     # smallest Int, is allowed though its digits alone do not fit
     if node.value == "negate" and node_kind(node.children[0]) == "int_lit":
-        tid_int := lookup_type_id("Int")
-        check_int_literal_range(checker_current_node_index(), "-" + node_value(node.children[0]), tid_int)
-        c_set_expr_type(node.children[0], tid_int)
-        return tid_int
+        at_idx := checker_current_node_index()
+        tid := literal_targets.get_default(at_idx, TID_INT)
+        check_int_literal_range(at_idx, "-" + node_value(node.children[0]), tid)
+        c_set_expr_type(node.children[0], tid)
+        return tid
     operand := c_check_expr(node.children[0], scope_id)
     if is_error_type(operand):
         return TID_ERR
@@ -6030,7 +6059,7 @@ fn check_function_call(node: Node, scope_id: Int) -> Int:
                     return check_channel_constructor(callee_node, arg_indices, scope_id)
         explicit_name := check_explicit_generic_callee_name(callee_node)
         if explicit_name.len() > 0 and has_generic_declaration(explicit_name):
-            record_definition(checker_current_node_index(), get_generic_declaration_index(explicit_name))
+            note_definition(checker_current_node_index(), get_generic_declaration_index(explicit_name))
             gdecl := get_node(get_generic_declaration_index(explicit_name))
             if gdecl.kind == "struct_decl":
                 return check_generic_struct_call_explicit(explicit_name, callee_node, arg_indices, scope_id)
@@ -7099,7 +7128,7 @@ fn reject_untyped_type_argument(params: List[String], subst_args: List[Int], arg
 
 fn check_generic_function_call(name: String, arg_indices: List[Int], scope_id: Int) -> Int:
     decl_idx := get_generic_declaration_index(name)
-    record_definition(checker_current_node_index(), decl_idx)
+    note_definition(checker_current_node_index(), decl_idx)
     fill_default_arguments(checker_current_node_index(), decl_idx, arg_indices)
     decl_node := get_node(decl_idx)
     generic_params := collect_generic_parameter_names(decl_node)
@@ -7815,7 +7844,7 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
             if callee_type < 0:
                 report_undefined_module_function(recv_name, method_name, arg_indices, scope_id)
                 return TID_ERR
-            record_definition(checker_current_node_index(), lookup_binding_decl_node(scope_id, module_name))
+            note_definition(checker_current_node_index(), lookup_binding_decl_node(scope_id, module_name))
             return check_callable_type_with_args(callee_type, arg_indices, scope_id)
 
     # a generic enum's bare name has no type id — only instances like
@@ -7901,6 +7930,14 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
     if method_name == "drop" and type_implements_drop(dispatch_type):
         report_error_with_fix("E320", type_text(dispatch_type) + ".drop() runs automatically when the last reference is released; it cannot be called directly", "let the value go out of scope, or give the type a close method that releases the resource and leaves the value safe to drop")
         return TID_ERR
+
+    if dispatch_type == TID_POINTER:
+        return check_pointer_method_call(node, method_name, arg_indices, scope_id)
+    if method_name == "pointer" and (dispatch_type == TID_STRING or dispatch_type == TID_BYTES):
+        expect_no_arguments(method_name, arg_indices)
+        if not is_kept_value(node.children[0]):
+            report_error_with_fix("E326", "the " + type_text(dispatch_type) + " is freed before anything can use a pointer to it", "keep it in a variable first")
+        return TID_POINTER
 
     # type arguments written at the call (`x.describe[Int](v)`) belong to a
     # user-declared method with type parameters of its own, and the method
@@ -7991,7 +8028,7 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
     type_name := get_type_name(dispatch_type)
     key := user_method_declaration_key(dispatch_type, method_name)
     if key.len() > 0:
-        record_definition(checker_current_node_index(), get_method_declaration_index(key))
+        note_definition(checker_current_node_index(), get_method_declaration_index(key))
         fill_default_arguments(checker_current_node_index(), get_method_declaration_index(key), arg_indices)
         method_node := get_node(get_method_declaration_index(key))
         queue_dispatched_method(get_method_declaration_index(key), dispatch_type)
@@ -8323,7 +8360,7 @@ fn check_int_method_call(method: String, recv_tid: Int, args: List[Int], scope_i
     if method == "to_float":
         expect_no_arguments(method, args)
         return tid_float
-    if method == "trailing_zeros" or method == "leading_zeros":
+    if method == "to_int" or method == "trailing_zeros" or method == "leading_zeros":
         expect_no_arguments(method, args)
         return lookup_type_id("Int")
     # `+`, `-` and `*` stop the program when the result does not fit. these
@@ -8340,6 +8377,57 @@ fn check_int_method_call(method: String, recv_tid: Int, args: List[Int], scope_i
         return lookup_type_id(target)
     report_error("E209", "Int has no method '" + method + "'")
     return TID_ERR
+
+# whether a value is in a variable, a field or an element, or is a literal, so
+# that it outlives the expression it is in.
+fn is_kept_value(idx: Int) -> Bool:
+    node := get_node(idx)
+    if node.kind == "field_access" or node.kind == "index":
+        return is_kept_value(node.children[0])
+    return node.kind == "ident" or node.kind == "self" or node.kind == "string_lit"
+
+fn check_pointer_method_call(node: Node, method: String, args: List[Int], scope_id: Int) -> Int:
+    written_types := method_call_type_arguments(node)
+    if method == "load" or method == "store":
+        return check_memory_access(node, method, written_types, args, scope_id)
+    if written_types.len() > 0:
+        report_error("E221", method + " expects 0 type arguments, got " + written_types.len().to_string())
+        return TID_ERR
+    if method == "is_null":
+        expect_no_arguments(method, args)
+        return TID_BOOL
+    if method == "address":
+        expect_no_arguments(method, args)
+        return TID_INT
+    if method == "offset":
+        expect_one_typed_argument(method, args, TID_INT, scope_id)
+        return TID_POINTER
+    report_error("E209", "Pointer has no method '" + method + "'")
+    return TID_ERR
+
+# `p.load[T](offset)` and `p.store[T](value, offset)`, whose offset is in bytes and
+# can be left out.
+fn check_memory_access(node: Node, method: String, written_types: List[Int], args: List[Int], scope_id: Int) -> Int:
+    values := if method == "store": 1 else: 0
+    if written_types.len() != 1:
+        report_error_with_fix("E221", method + " takes the type of the value, got " + written_types.len().to_string() + " types", "write it in brackets, such as " + method + "[UInt8](...)")
+        return TID_ERR
+    tid := resolve_type_implementation(written_types[0])
+    if is_error_type(tid):
+        return TID_ERR
+    if not is_memory_type(tid):
+        report_error_at(written_types[0], "E325", "a Pointer can't " + method + " a value of type " + type_text(tid))
+        return TID_ERR
+    if args.len() < values or args.len() > values + 1:
+        report_error("E207", method + " expects " + (if values == 1: "a value and an offset" else: "an offset") + ", got " + args.len().to_string() + " arguments")
+        return TID_ERR
+    if not node.is_unsafe:
+        report_error_with_fix("E324", "nothing checks what a Pointer points at, and this code isn't marked unsafe", "write `unsafe` in front of the expression, or put it in an `unsafe:` block")
+    if values == 1:
+        check_argument_type(args[0], tid, scope_id)
+    if args.len() > values:
+        check_argument_type(args[values], TID_INT, scope_id)
+    return if values == 1: TID_VOID else: tid
 
 fn check_float_method_call(method: String, args: List[Int], scope_id: Int) -> Int:
     tid_string := lookup_type_id("String")
@@ -8789,7 +8877,7 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
             if mod_bind_idx >= 0:
                 mod_decl := binding_decl_node_at(mod_bind_idx)
                 if mod_decl >= 0:
-                    record_definition(node_idx, mod_decl)
+                    note_definition(node_idx, mod_decl)
                     check_module_binding_access(node_idx, field_name, mod_decl, scope_id)
                 return binding_type_at(mod_bind_idx)
             # the same unqualified lookups as the call path, under the same
@@ -8799,13 +8887,13 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
                 if q_idx >= 0:
                     q_decl := binding_decl_node_at(q_idx)
                     if q_decl >= 0:
-                        record_definition(node_idx, q_decl)
+                        note_definition(node_idx, q_decl)
                         check_module_binding_access(node_idx, field_name, q_decl, scope_id)
                     return binding_type_at(q_idx)
             f_idx := lookup_binding_index_preferring(scope_id, field_name, module_path, [])
             if f_idx >= 0 and binding_decl_node_at(f_idx) >= 0:
                 f_decl := binding_decl_node_at(f_idx)
-                record_definition(node_idx, f_decl)
+                note_definition(node_idx, f_decl)
                 check_module_binding_access(node_idx, field_name, f_decl, scope_id)
                 return binding_type_at(f_idx)
             report_error("E209", "module '" + obj_name + "' has no function '" + field_name + "'")
@@ -8828,7 +8916,7 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
                     if target_info.variants[vi] == field_name and vi < target_info.variant_types.len() and target_info.variant_types[vi].len() > 0:
                         report_error_at_name(node_idx, "E207", field_name + " expects " + target_info.variant_types[vi].len().to_string() + " arguments, got 0")
                         return TID_ERR
-                record_definition(node_idx, gdecl_idx)
+                note_definition(node_idx, gdecl_idx)
                 return target
     qualified_enum_idx := module_generic_enum_decl_index(obj_node_idx)
     if qualified_enum_idx >= 0:
@@ -10123,11 +10211,27 @@ fn element_type_with_none(elem_type: Int) -> Int:
         return elem_type
     return add_type_info(ti_optional(elem_type))
 
+fn is_integer_literal(node: Node) -> Bool:
+    return node.kind == "int_lit" or (node.kind == "unary" and node.value == "negate" and node_kind(node.children[0]) == "int_lit")
+
+# give an integer literal the integer type it is stored into or used with, which
+# can be the payload of an optional or a result. it is an Int anywhere else.
+fn note_integer_literal(idx: Int, target_tid: Int):
+    info := get_type_info(target_tid)
+    if (info.kind == "optional" or info.kind == "result") and info.inner >= 0:
+        note_integer_literal(idx, info.inner)
+    elif is_integer_type(target_tid):
+        literal_targets.insert(idx, target_tid)
+    else:
+        literal_targets.remove(idx)
+
 # note the type a value is about to be stored into, when the value is a
-# collection literal or a call that may construct a generic struct (see
-# literal_targets).
+# literal or a call that may construct a generic struct (see literal_targets).
 fn note_literal_target(value_idx: Int, target_tid: Int):
     if value_idx < 0 or target_tid < 0:
+        return
+    if is_integer_literal(get_node(value_idx)):
+        note_integer_literal(value_idx, target_tid)
         return
     kind := node_kind(value_idx)
     if kind == "call" or kind == "method_call" or kind == "field_access":
@@ -10437,6 +10541,10 @@ fn check_spawn_expression(node: Node, scope_id: Int) -> Int:
     inner := c_check_expr(node.children[0], scope_id)
     restore_locked_paths(saved_locked)
     if is_error_type(inner):
+        return TID_ERR
+    callee := called_declaration(node.children[0])
+    if callee >= 0 and extern_library(get_node(callee)) != "":
+        report_error_with_fix("E232", "spawn can't call a C function directly", "call it from a function, and spawn that")
         return TID_ERR
     # the callee of a plain call is child 0, and a method call's receiver is
     # evaluated in the task like its arguments

@@ -1,0 +1,121 @@
+# ir_extern.pith — C functions, and memory reached through a Pointer
+#
+# a call of a C function is a `call` of its name after "c.". each function that
+# the program calls has an `extern` line with its machine types, and each library
+# they come from has a `link` line. both go at the end of the program.
+
+from ast import Node
+from checker import c_get_expr_type
+from checker_tables import extern_signature
+from ir_builder import ir_emit, ir_reg, ir_str
+from ir_primitives import ir_emit_call1, ir_emit_call2, ir_emit_call3
+from ir_state import IrEmitHooks
+from ir_type_infer import ir_method_call_arg_expr, ir_wrap_to_tid
+from types import TID_BOOL, TID_BYTES, TID_FLOAT, TID_INT16, TID_INT32, TID_INT8, TID_STRING, TID_UINT16, TID_UINT32, TID_UINT8
+
+# the C functions that the program calls, and the library of each
+mut called_functions: Map[String, String] := {}
+
+## the ir's name for a C function, which from now on is one the program calls.
+pub fn ir_extern_callee(name: String, library: String) -> String:
+    called_functions[name] = library
+    return "c." + name
+
+## the lines that declare the C functions that the program calls.
+pub fn ir_extern_lines() -> List[String]:
+    mut lines: List[String] := []
+    mut libraries: List[String] := []
+    for name in called_functions.keys().sort():
+        lines.push("extern {name} {extern_signature(name)}")
+        library := called_functions[name]
+        # every program has the C library already
+        if library != "c" and not libraries.contains(library):
+            libraries.push(library)
+    for library in libraries.sort():
+        lines.push("link {library}")
+    return lines
+
+# how many bits a type takes in memory
+fn ir_memory_bits(tid: Int) -> Int:
+    if tid == TID_BOOL or tid == TID_INT8 or tid == TID_UINT8:
+        return 8
+    if tid == TID_INT16 or tid == TID_UINT16:
+        return 16
+    if tid == TID_INT32 or tid == TID_UINT32:
+        return 32
+    return 64
+
+fn ir_emit_zero() -> Int:
+    r := ir_reg()
+    ir_emit("iconst {r} 0")
+    return r
+
+# the offset is the argument at `position`, or 0 when it is left out
+fn ir_emit_offset(node: Node, position: Int, hooks: IrEmitHooks) -> Int:
+    if node.children.len() > position + 1:
+        return hooks.emit_expr(ir_method_call_arg_expr(node, position))
+    return ir_emit_zero()
+
+fn ir_emit_memory_load(idx: Int, node: Node, address_r: Int, hooks: IrEmitHooks) -> Int:
+    tid := c_get_expr_type(idx)
+    offset_r := ir_emit_offset(node, 0, hooks)
+    word_r := ir_reg()
+    ir_emit_call2(word_r, "pith_load_u{ir_memory_bits(tid)}", "int", address_r, offset_r)
+    if tid == TID_BOOL:
+        r := ir_reg()
+        ir_emit("neq {r} {word_r} {ir_emit_zero()}")
+        return r
+    if tid == TID_FLOAT:
+        r := ir_reg()
+        ir_emit_call1(r, "float_from_bits", "float", word_r)
+        return r
+    if tid == TID_INT8 or tid == TID_INT16 or tid == TID_INT32:
+        return ir_wrap_to_tid(tid, word_r)
+    return word_r
+
+fn ir_emit_memory_store(node: Node, address_r: Int, hooks: IrEmitHooks) -> Int:
+    value_idx := ir_method_call_arg_expr(node, 0)
+    tid := c_get_expr_type(value_idx)
+    mut value_r := hooks.emit_expr(value_idx)
+    if tid == TID_FLOAT:
+        word_r := ir_reg()
+        ir_emit_call1(word_r, "float_to_bits", "int", value_r)
+        value_r = word_r
+    offset_r := ir_emit_offset(node, 1, hooks)
+    r := ir_reg()
+    ir_emit_call3(r, "pith_store_u{ir_memory_bits(tid)}", "void", address_r, offset_r, value_r)
+    return r
+
+## a method of a Pointer, which is a plain word.
+pub fn ir_emit_pointer_method(idx: Int, node: Node, method: String, hooks: IrEmitHooks) -> Int:
+    address_r := hooks.emit_expr(node.children[0])
+    if method == "load":
+        return ir_emit_memory_load(idx, node, address_r, hooks)
+    if method == "store":
+        return ir_emit_memory_store(node, address_r, hooks)
+    if method == "address":
+        return address_r
+    r := ir_reg()
+    if method == "is_null":
+        ir_emit("eq {r} {address_r} {ir_emit_zero()}")
+    else:
+        ir_emit("add {r} {address_r} {hooks.emit_expr(ir_method_call_arg_expr(node, 0))}")
+    return r
+
+## the address of a string's text or of the first of some bytes.
+pub fn ir_emit_address_of(tid: Int, value_r: Int) -> Int:
+    r := ir_reg()
+    if tid == TID_STRING:
+        # the runtime takes 0 for an empty string, and C needs its NUL byte
+        empty_r := ir_reg()
+        ir_emit("strref {empty_r} {ir_str("")}")
+        is_null_r := ir_reg()
+        ir_emit("eq {is_null_r} {value_r} {ir_emit_zero()}")
+        instead_r := ir_reg()
+        ir_emit("mul {instead_r} {is_null_r} {empty_r}")
+        ir_emit("add {r} {value_r} {instead_r}")
+        return r
+    if tid != TID_BYTES:
+        return value_r
+    ir_emit_call1(r, "pith_bytes_data_ptr", "int", value_r)
+    return r

@@ -16,7 +16,7 @@ from domain import BORROWED, Boundary, MAYBE_NULL, NULL, OWNED, PLAIN, SHARED_SH
 from facts import Facts
 from function_check import FunctionCheck, SlotClass, new_function_check
 from marked_ir import Function, MarkedIr
-from transfer import Transfer, new_transfer
+from transfer import NOT_DEFINED, Transfer, new_transfer
 
 ## a function that takes more steps than this has no end in sight.
 MOST_STEPS := 200000
@@ -34,11 +34,6 @@ pub struct CountReport:
     pub join_details: List[String]
     ## "function: reason, at `instruction`"
     pub undecided_functions: List[String]
-
-## a block that has to run, with a state that reaches it.
-struct Arrival:
-    block: Int
-    boundary: Boundary
 
 fn sorted_once(problems: List[String]) -> List[String]:
     mut once: List[String] := []
@@ -60,6 +55,10 @@ pub fn check_counts(facts: Facts, ir: MarkedIr) -> CountReport:
 fn check_function(report: CountReport, check: FunctionCheck):
     name := check.function.name
     reason := reason_not_checked(check)
+    # it can't be linked, so nothing in the program calls it. the version of a generic
+    # method that no type was put into is like this.
+    if reason == NOT_DEFINED:
+        return
     mut problems := check.over_releases
     if reason == "":
         problems = sorted_once(check.over_releases)
@@ -92,36 +91,46 @@ fn reason_of(undecided: Undecided) -> String:
 fn run(check: FunctionCheck) -> Int!Undecided:
     if not check.function.mixed.is_empty():
         fail Undecided.Because("a local whose kind changes by path")
-    for name in check.function.kinds.keys():
-        # a json decoder that the emitter made keeps its struct in a slot that it
-        # calls a plain word
-        if name.starts_with(check.facts.json_field):
-            fail Undecided.Because("a JSON decoder's raw word slots")
     blocks := blocks_that_run(check.function.body)
     temps := check.temps()
     live := live_after(check.function.body, blocks, temps)
     mut seen: Map[Int, Boundary] := {}
-    mut work := [Arrival(block: 0, boundary: boundary_of(check, first_state(check), "entry"))]
+    mut waiting: Map[Int, List[Boundary]] := {0: [boundary_of(check, first_state(check), "entry")]}
     mut steps := 0
-    while let arrival = work.pop():
+    mut at := 0
+    # the first block that something waits for comes next, so that most blocks have
+    # what all the paths to them say before they run
+    while not waiting.is_empty():
+        if not waiting.contains_key(at):
+            at = at + 1
+            continue
         steps = steps + 1
         if steps > MOST_STEPS:
             fail Undecided.Because("no fixed point")
-        block := blocks[arrival.block]
-        mut start := arrival.boundary
-        if let earlier = seen.get(arrival.block):
-            start = join_at(check, earlier, arrival.boundary, block.label) catch err:
-                check.join_detail = "at {block.label}: {reason_of(err)}"
-                fail Undecided.Because("paths join with different counts")
+        block := blocks[at]
+        start := join_all(check, block, seen.get(at), waiting[at])!
+        waiting.remove(at)
+        if let earlier = seen.get(at):
             if is_same(start, earlier):
                 continue
-        seen[arrival.block] = start
+        seen[at] = start
         state := state_of(start)
         if run_lines(check, block, state)!:
             continue
-        forget_dead(state, temps, live[arrival.block])
-        go_on(check, block, state, work)
+        forget_dead(state, temps, live[at])
+        go_on(check, block, state, waiting)
+        for next in block.next:
+            at = min(at, next)
     return 0
+
+## what the paths that arrive at a block agree on, with what earlier ones said.
+fn join_all(check: FunctionCheck, block: Block, earlier: Boundary?, arrivals: List[Boundary]) -> Boundary!Undecided:
+    mut start := earlier.unwrap_or(arrivals[0])
+    for boundary in arrivals:
+        start = join_at(check, start, boundary, block.label) catch err:
+            check.join_detail = "at {block.label}: {reason_of(err)}"
+            fail Undecided.Because("paths join with different counts")
+    return start
 
 ## the state at the start of the function: a counted parameter is borrowed, and a
 ## global or a thread-local that the function names holds one count or a null.
@@ -201,7 +210,7 @@ fn run_lines(check: FunctionCheck, block: Block, state: State) -> Bool!Undecided
     return false
 
 ## add the blocks that can run after this one to the work.
-fn go_on(check: FunctionCheck, block: Block, state: State, work: List[Arrival]):
+fn go_on(check: FunctionCheck, block: Block, state: State, waiting: Map[Int, List[Boundary]]):
     place := "the end of {block.label}"
     if block.next.len() == 2:
         test_register := check.function.body[block.end - 1][1]
@@ -209,11 +218,11 @@ fn go_on(check: FunctionCheck, block: Block, state: State, work: List[Arrival]):
             for next, side in block.next:
                 branch := if side == 0: state.copy() else: state
                 settle_branch(branch, test_register, side == 0)
-                work.push(Arrival(block: next, boundary: boundary_of(check, branch, place)))
+                waiting.get_or_insert(next, []).push(boundary_of(check, branch, place))
             return
     boundary := boundary_of(check, state, place)
     for next in block.next:
-        work.push(Arrival(block: next, boundary: boundary))
+        waiting.get_or_insert(next, []).push(boundary)
 
 fn says_something(state: State, register: String) -> Bool:
     if state.conditional_takes.contains_key(register) or state.null_tests.contains_key(register) or state.object_in(register) != none:

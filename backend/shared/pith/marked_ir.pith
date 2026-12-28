@@ -3,7 +3,6 @@
 # docs/ir-contract.md says what the marks mean.
 
 import std.text as unicode
-from facts import kind_of_text
 
 ## one `func ... endfunc` block.
 pub struct Function:
@@ -26,6 +25,9 @@ pub struct Function:
     pub plain_sets: Set[Int]
     ## the kinds of the values in the container in a register, from `mark holds`
     pub holds: Map[String, List[String]]
+    ## the kind of the value in the optional in a register, or of both values of a
+    ## result, from `mark payload`
+    pub payloads: Map[String, List[String]]
     ## whether it has a mark that says something about its locals
     pub is_marked: Bool
     ## its lines, cut into words, without the marks
@@ -35,6 +37,9 @@ pub struct MarkedIr:
     text: String
     pub functions: List[Function]
     pub function_names: Set[String]
+    ## those that return a constant or nothing. the ir gives no kind for the result of a
+    ## function that is declared without one.
+    pub constant_functions: Set[String]
     ## the kinds that the `mark global` lines give
     pub globals: Map[String, String]
     ## the globals and the structs that the ir declares. a kind that is not declared
@@ -85,6 +90,7 @@ fn new_function(words: List[String]) -> Function:
         sets: {},
         plain_sets: {},
         holds: {},
+        payloads: {},
         is_marked: false,
         body: []
     )
@@ -94,14 +100,17 @@ fn read_mark(function: Function, words: List[String]):
         return
     name := words[2]
     if words[1] == "sets":
-        # this and `holds` say nothing about the locals, so the balance rule still can't
-        # check a function that has no other marks
+        # this and the next two say nothing about the locals, so the balance rule still
+        # can't check a function that has no other marks
         function.sets[function.body.len()] = name
         if words.len() > 3 and (words[3] == "int" or words[3] == "float" or words[3] == "bool"):
             function.plain_sets.add(function.body.len())
         return
     if words[1] == "holds" and words.len() > 3:
         function.holds[name] = words.slice(3, words.len())
+        return
+    if words[1] == "payload" and words.len() > 3:
+        function.payloads[name] = words.slice(3, words.len())
         return
     function.is_marked = true
     if words[1] == "mixed":
@@ -111,7 +120,7 @@ fn read_mark(function: Function, words: List[String]):
         return
     match words[1]:
         "kind" =>
-            function.kinds[name] = kind_of_text(words[3])
+            function.kinds[name] = words[3]
             function.raw_kinds[name] = words[3]
         "owns" =>
             function.owns.add(name)
@@ -120,13 +129,13 @@ fn read_mark(function: Function, words: List[String]):
             # this has only the family, such as `struct`. a `kind` has the type, so it
             # comes first
             if not function.kinds.contains_key(name):
-                function.kinds[name] = kind_of_text(words[3])
+                function.kinds[name] = words[3]
         _ => return
 
 ## read the ir with its marks.
 pub fn read_marked_ir(ir_text: String) -> MarkedIr!:
     text := with_plain_spaces(ir_text)!
-    mut ir := MarkedIr(text: text, functions: [], function_names: {}, globals: {}, declared_globals: {}, declared_structs: {})
+    mut ir := MarkedIr(text: text, functions: [], function_names: {}, constant_functions: {}, globals: {}, declared_globals: {}, declared_structs: {})
     mut open: Function? := none
     for line in text.split("\n"):
         words := line.split(" ")
@@ -149,7 +158,7 @@ pub fn read_marked_ir(ir_text: String) -> MarkedIr!:
                     continue
                 _ =>
                     if op == "mark" and words[1] == "global" and words.len() > 3:
-                        ir.globals[words[2]] = kind_of_text(words[3])
+                        ir.globals[words[2]] = words[3]
                         continue
         if op == "endfunc":
             open = none
@@ -161,7 +170,20 @@ pub fn read_marked_ir(ir_text: String) -> MarkedIr!:
                 if op == "param" and words.len() > 1:
                     function.params.push(words[1])
                 function.body.push(words)
+    for function in ir.functions:
+        if returns_constants(function):
+            ir.constant_functions.add(function.name)
     return ir
+
+fn returns_constants(function: Function) -> Bool:
+    mut constants: Set[String] := {}
+    for words in function.body:
+        if words[0] == "iconst" and words.len() > 1:
+            constants.add(words[1])
+    for words in function.body:
+        if words[0] == "ret2" or words[0] == "ret" and words.len() > 1 and not constants.contains(words[1]):
+            return false
+    return true
 
 ## the registers that an instruction reads.
 pub fn operands(words: List[String]) -> List[String]:

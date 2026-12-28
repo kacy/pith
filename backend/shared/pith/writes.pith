@@ -59,7 +59,7 @@ pub fn find_writes(facts: Facts, ir: MarkedIr) -> Writes:
         places: {},
         destructor_places: 0,
         fresh: ir.functions.map(fn(function: Function) => fresh_allocations(function)),
-        kinds: ir.functions.map(fn(function: Function) => register_kinds(function)),
+        kinds: ir.functions.map(fn(function: Function) => register_kinds(ir, function)),
         holds: ir.functions.map(fn(function: Function) => held_kinds(function)),
         made: ir.functions.map(fn(function: Function) => made_functions(function)),
         written_fields: none
@@ -107,7 +107,7 @@ pub fn evicts_from(facts: Facts, callee: String) -> Int:
     return if name.starts_with("tls_set"): FIELD else: ANYWHERE
 
 ## the kind of each register in a function, where the ir says it.
-fn register_kinds(function: Function) -> Map[String, String]:
+fn register_kinds(ir: MarkedIr, function: Function) -> Map[String, String]:
     mut kinds: Map[String, String] := {}
     for words in function.body:
         count := words.len()
@@ -116,7 +116,7 @@ fn register_kinds(function: Function) -> Map[String, String]:
         match words[0]:
             "load" if count > 2 =>
                 register = words[1]
-                kind = function.raw_kinds.get(words[2]).unwrap_or("")
+                kind = function.raw_kinds.get(words[2]).unwrap_or(ir.globals.get(words[2]).unwrap_or(""))
             "call" if count > 3 =>
                 register = words[1]
                 kind = words[3]

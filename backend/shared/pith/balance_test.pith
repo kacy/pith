@@ -2,10 +2,11 @@
 # mistake
 #
 # these are the tests of `count_check/tests.rs`. a change to one belongs in the other.
+# `tests/count_marks/balance.txt` has cases that both run, and new ones belong there.
 
 from balance import CountReport, check_counts
 from marked_ir import marked_ir_of
-from test_ir import doubled, test_facts, text_of, with_change, without
+from test_ir import cases_in, doubled, test_facts, text_of, with_change, without
 
 fn report_on(ir: String) -> CountReport!:
     return check_counts(test_facts()!, marked_ir_of(ir)!)
@@ -21,6 +22,14 @@ fn outcome(ir: String) -> String!:
 
 fn problems_of(ir: String) -> String!:
     return report_on(ir)!.problems.join("\n")
+
+test "counts are reported as the cases say":
+    for case in cases_in("tests/count_marks/balance.txt")!:
+        report := report_on(case.ir.join("; "))!
+        mut findings := report.problems
+        for undecided in report.undecided_functions:
+            findings.push("undecided {undecided}")
+        assert_eq("{case.title}: {findings.join("\n")}", "{case.title}: {case.findings.join("\n")}")
 
 # fn first_name(xs: List[Node]) -> String: for n in xs: return n.name
 FIRST_NAME := text_of([

@@ -1,0 +1,122 @@
+# What both count checkers have to say about counts that a function takes and gives up
+# (docs/ir-contract.md).
+#
+# `borrows.txt` says how a case is written. Here `without INSTRUCTION` also takes one
+# instruction out of the lines before it. A finding that starts with `undecided` is a
+# function that the checker can't settle.
+
+# --- the kind of a value
+
+define short name
+func wrap 1 tuple; param v word; load 1 v; call 2 pith_struct_retain void 1 1; iconst 3 1; iconst 5 2; call 4 pith_struct_alloc tuple 1 5; sstore 4 0 3; sstore 4 1 1
+funcref 6 __opt_dtor_struct; call 7 pith_struct_set_dtor void 2 4 6; ret 4; mark kind v Pt; endfunc
+
+== a struct can have a name of two letters
+include short name
+
+== a struct with a name of two letters is counted like any other
+include short name
+without call 2 pith_struct_retain void 1 1
+> wrap: pith_struct_set_dtor attaches a destructor to shell `r4` holding borrowed field `r4:1`
+
+# the read of a payload leaves out its kind, and the mark on the result has it
+define a result passed on
+func fwd 1 result_reg; param x word; load 1 x; mark payload 1 list string; field 2 1 0 bool is_ok; brif 2 L64 L65
+label L64; field 3 1 8 unknown ok; call 4 pith_list_retain_handle void 1 3; store __ret_pair_val_3_64 3; jmp L66
+label L65; field 5 1 16 unknown err; call 6 pith_cstring_retain void 1 5; store __ret_pair_val_3_64 5; jmp L66
+label L66; load 8 __ret_pair_val_3_64; ret2 2 8; mark kind x tuple; endfunc
+
+== the list in a result is passed on with a count
+include a result passed on
+
+== the list in a result is passed on without a count
+include a result passed on
+without call 4 pith_list_retain_handle void 1 3
+> fwd: gives up 1 count(s) more than it took, on `@__ret_pair_val_3_64`
+> fwd: paths reach L66 holding 0 and 1 count(s) of `@__ret_pair_val_3_64`
+
+== a number in a result has no count
+func fwd 1 int; param x word; load 1 x; mark payload 1 int string; field 3 1 8 unknown ok; store got 3; load 4 got; ret 4; mark kind x tuple; endfunc
+
+# a method without a declared result, in an arm of a match
+define an arm without a value
+func act 1 int; param c word; load 1 c; brif 1 L1 L2
+label L1; load 2 c; call 3 note unknown 1 2; store __match_1_3 3; jmp L3
+label L2; jmp L3
+label L3; load 4 __match_1_3; ret 1; mark kind c int; endfunc
+
+== a call that returns nothing has no value for a match to hold
+include an arm without a value
+func note 1 unknown; param c word; iconst 1 0; ret 1; mark kind c int; endfunc
+
+== a call that returns some value can have a count
+include an arm without a value
+func note 1 unknown; param c word; load 1 c; ret 1; mark kind c unknown; endfunc
+> undecided act: paths join with different counts, at `jmp L3`
+
+# a map keeps the value that it gives in an optional
+define a map read
+func find 2 tuple; param m word; param key word; load 1 m; load 2 key; call 3 map_get_opt tuple 2 1 2; optval 4 3 unknown value; call 5 pith_struct_retain void 1 4
+funcref 6 __opt_dtor_struct; call 7 pith_struct_set_dtor void 2 3 6; mark payload 3 Series; ret 3; mark kind m map; mark kind key string; endfunc
+
+== an optional from a map owns a count of its value
+include a map read
+
+== an optional from a map frees a value that the map still has
+include a map read
+without call 5 pith_struct_retain void 1 4
+> find: pith_struct_set_dtor attaches a destructor to shell `r3` holding borrowed field `r3:1`
+
+# --- a value that is given up twice
+
+define a payload and its tuple
+func parse 0 int; rcall 1 2 make bytes 0; tuple_stack 3 3; iconst 4 0; sstore 3 0 1; sstore 3 1 2; sstore 3 2 4; store data 3
+load 5 data; field 6 5 8 bytes ok; call 7 pith_bytes_retain void 1 6; call 8 bytes_len int 1 6; call 9 pith_bytes_release void 1 6
+load 10 data; call 11 __tuple_stack_cascade_bs_m1 void 1 10; ret 8; mark kind data tuple; mark owns data tuple; endfunc
+func make 0 result_reg; iconst 1 1; iconst 2 16; call 3 secure_random_bytes bytes 1 2; ret2 1 3; endfunc
+
+== a payload that is read out has a count of its own
+include a payload and its tuple
+
+== a tuple releases a payload that was already given up
+include a payload and its tuple
+without call 7 pith_bytes_retain void 1 6
+> parse: __tuple_stack_cascade_bs_m1 cascades over stack shell `r3` holding borrowed field `r3:1`
+
+# --- paths that join
+
+define a name or a literal
+func label_of 1 string; param name word; load 1 name; strref 2 m0s0; call 3 pith_cstring_eq bool 2 1 2; brif 3 L1 L2
+label L1; strref 4 m0s1; store __match_1_3 4; jmp L3
+label L2; load 5 name; call 6 pith_cstring_retain void 1 5; store __match_1_3 5; jmp L3
+label L3; load 7 __match_1_3; ret 7; mark kind name string; endfunc
+
+== a temp holds the count of a parameter's value, or a literal
+include a name or a literal
+
+== a temp holds a parameter's value without a count, or a literal
+include a name or a literal
+without call 6 pith_cstring_retain void 1 5
+> label_of: gives up 1 count(s) more than it took, on `@__match_1_3`
+
+define one list or two
+func either 1 int; param i word; call 1 pith_list_new_default list 0; store held 1; load 2 i; brif 2 L1 L2
+label L1; load 3 held; call 4 pith_list_retain_handle void 1 3; store __match_1_3 3; jmp L3
+label L2; call 5 pith_list_new_default list 0; store __match_1_3 5; jmp L3
+label L3; load 6 __match_1_3; call 7 pith_list_release_handle void 1 6; load 8 held; call 9 pith_list_release_handle void 1 8; ret 2
+mark kind held list; mark kind i int; mark owns held list; endfunc
+
+== two slots share a list with two counts, or have one each
+include one list or two
+
+== two slots share a list with one count, or have one each
+include one list or two
+without call 4 pith_list_retain_handle void 1 3
+> either: gives up 1 count(s) more than it took, on `@__match_1_3`
+> either: pith_list_release_handle gives up a count it doesn't hold (register 6)
+> either: paths reach L3 holding 0 and 1 count(s) of `@__match_1_3`
+
+# --- a function that can't be part of a program
+
+== nothing is said of a function that calls one which nothing defines
+func next 1 int; param self word; load 1 self; call 2 Box_T_missing string 1 1; ret 1; mark kind self Box; endfunc

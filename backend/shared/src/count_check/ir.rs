@@ -1,7 +1,6 @@
 //! Single-pass IR and count-mark tokenizer shared by the balance,
 //! loop-borrow, and untagged-store checkers.
 
-use super::kind_of_text;
 use std::collections::{HashMap, HashSet};
 
 pub(super) struct Func<'a> {
@@ -20,12 +19,15 @@ pub(super) struct Func<'a> {
     pub(super) plain_sets: HashSet<usize>,
     /// The kinds of the values inside the container in a register, from `mark holds`.
     pub(super) holds: HashMap<&'a str, Vec<&'a str>>,
+    /// The kind of the value in the optional in a register, or of both values of a
+    /// result, from `mark payload`.
+    pub(super) payloads: HashMap<&'a str, Vec<&'a str>>,
     pub(super) marked: bool,
     pub(super) body: Vec<Vec<&'a str>>,
 }
 
 pub(super) struct ParsedIr<'a> {
-    /// Globals named by `mark global NAME KIND`, normalized via `kind_of_text`.
+    /// Globals named by `mark global NAME KIND`.
     pub(super) globals: HashMap<&'a str, &'a str>,
     /// Globals declared by `global NAME ...` lines (for `writes` and `borrows`).
     pub(super) global_decls: HashSet<&'a str>,
@@ -35,6 +37,9 @@ pub(super) struct ParsedIr<'a> {
     pub(super) struct_decls: HashSet<&'a str>,
     /// All declared user function names.
     pub(super) user_funcs: HashSet<&'a str>,
+    /// Those that return a constant or nothing. The IR gives no kind for the result of a
+    /// function that is declared without one.
+    pub(super) constant_funcs: HashSet<&'a str>,
     /// Every token referenced by any non-`func`/non-`mark` line (used by
     /// `untagged_stores` to tell called functions from unspecialized templates).
     pub(super) named_tokens: HashSet<&'a str>,
@@ -67,7 +72,7 @@ impl<'a> ParsedIr<'a> {
                     struct_decls.insert(parts[1]);
                 }
                 "mark" if parts.len() >= 4 && parts[1] == "global" => {
-                    globals.insert(parts[2], kind_of_text(parts[3]));
+                    globals.insert(parts[2], parts[3]);
                 }
                 "func" if parts.len() >= 2 => {
                     if let Some(f) = cur.take() {
@@ -86,6 +91,7 @@ impl<'a> ParsedIr<'a> {
                         sets: HashMap::new(),
                         plain_sets: HashSet::new(),
                         holds: HashMap::new(),
+                        payloads: HashMap::new(),
                         marked: false,
                         body: Vec::new(),
                     });
@@ -104,7 +110,7 @@ impl<'a> ParsedIr<'a> {
                     }
                     if op == "mark" {
                         if parts.len() >= 3 && parts[1] == "sets" {
-                            // this and `holds` say nothing about the locals, so they
+                            // this and the next two say nothing about the locals, so they
                             // don't make the function one the balance rule can check
                             f.sets.insert(f.body.len(), parts[2]);
                             if matches!(parts.get(3), Some(&("int" | "float" | "bool"))) {
@@ -112,12 +118,14 @@ impl<'a> ParsedIr<'a> {
                             }
                         } else if parts.len() >= 4 && parts[1] == "holds" {
                             f.holds.insert(parts[2], parts[3..].to_vec());
+                        } else if parts.len() >= 4 && parts[1] == "payload" {
+                            f.payloads.insert(parts[2], parts[3..].to_vec());
                         } else if parts.len() >= 3 {
                             f.marked = true;
                             match parts[1] {
                                 // `owns` names only the family (`struct`); `kind` the type
                                 "kind" if parts.len() >= 4 => {
-                                    f.kinds.insert(parts[2], kind_of_text(parts[3]));
+                                    f.kinds.insert(parts[2], parts[3]);
                                     f.raw_kinds.insert(parts[2], parts[3]);
                                 }
                                 "owns" if parts.len() >= 4 => {
@@ -125,7 +133,7 @@ impl<'a> ParsedIr<'a> {
                                     if parts[3] == "weak" {
                                         f.weak_owns.insert(parts[2]);
                                     }
-                                    f.kinds.entry(parts[2]).or_insert(kind_of_text(parts[3]));
+                                    f.kinds.entry(parts[2]).or_insert(parts[3]);
                                 }
                                 "mixed" => {
                                     f.mixed.insert(parts[2]);
@@ -146,15 +154,26 @@ impl<'a> ParsedIr<'a> {
             funcs.push(f);
         }
 
+        let constant_funcs = funcs.iter().filter(|f| returns_constants(f)).map(|f| f.name).collect();
         Self {
             globals,
             global_decls,
             struct_decls,
             user_funcs,
+            constant_funcs,
             named_tokens,
             funcs,
         }
     }
+}
+
+fn returns_constants(f: &Func<'_>) -> bool {
+    let constants: HashSet<&str> = f.body.iter().filter(|ins| ins[0] == "iconst" && ins.len() > 1).map(|ins| ins[1]).collect();
+    f.body.iter().all(|ins| match ins[0] {
+        "ret" => ins.len() < 2 || constants.contains(ins[1]),
+        "ret2" => false,
+        _ => true,
+    })
 }
 
 /// The registers that an instruction reads.

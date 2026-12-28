@@ -25,7 +25,6 @@ fn facts() -> String {
         ("result_arg_release", RESULT_ARG_RELEASE),
         ("kinded_release", KINDED_RELEASE),
         ("result_unshare", RESULT_UNSHARE),
-        ("json_field", JSON_FIELD_PREFIX),
         ("init_globals", INIT_GLOBALS),
         ("weak_tag", &weak_tag),
     ];

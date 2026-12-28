@@ -25,6 +25,7 @@ mod cfg;
 mod domain;
 mod handoff;
 mod ir;
+mod join;
 mod report;
 pub(crate) mod untagged_stores;
 mod writes;
@@ -114,18 +115,6 @@ pub(super) fn is_emitted_release(callee: &str) -> bool {
 /// the caller owns alone (`ir_emit_result_box_unshare`).
 pub(super) fn is_emitted_unshare(callee: &str) -> bool {
     callee.contains(RESULT_UNSHARE)
-}
-
-/// A kind a generic body left unsubstituted, such as `T`: it may be counted
-/// or not, so the checker can't settle a count on it.
-pub(super) fn kind_of_text(kind: &str) -> &str {
-    let unsubstituted =
-        kind.len() <= 2 && kind.chars().next().is_some_and(|c| c.is_ascii_uppercase());
-    if unsubstituted {
-        "unknown"
-    } else {
-        kind
-    }
 }
 
 pub(super) fn is_counted(kind: &str) -> bool {

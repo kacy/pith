@@ -62,12 +62,12 @@ else
   echo "--- IR contract (ir_driver --combined --validate) over the corpus (${jobs} workers) ---"
 fi
 
+# every folder with programs that build and that need no other checkout
 files=()
-for f in tests/cases/test_*.pith examples/*.pith compiler/*.pith backend/*/pith/*.pith tools/*/*.pith; do
-  [ -f "$f" ] || continue
-  grep -q "^fn main" "$f" || continue
+while IFS= read -r f; do
   files+=("$f")
-done
+done < <(grep -rl --include='*.pith' '^fn main' \
+  tests/cases tests/leaks tests/aborts tests/green tests/live examples bench compiler backend tools | LC_ALL=C sort)
 
 n="${#files[@]}"
 status_dir="$tmpdir/status"
@@ -100,7 +100,8 @@ run_one() {
         diff "$work/rust.out" "$work/pith.out" | head -n 10 | cut -c 1-200 || true
       } > "$status_dir/$idx.versions"
     fi
-    if grep -E '^  (unbalanced|borrow): ' "$work/rust.out" > "$work/counts.out"; then
+    # a function that can't be settled can hide a mistake, so it is a finding here
+    if grep -E '^  (unbalanced|borrow|undecided fn|join): ' "$work/rust.out" > "$work/counts.out"; then
       {
         printf 'COUNT CHECK: %s\n' "$f"
         cat "$work/counts.out"

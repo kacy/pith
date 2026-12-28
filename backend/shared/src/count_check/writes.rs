@@ -115,11 +115,11 @@ fn strip_struct_prefix(k: &str) -> &str {
 
 /// The kind of each register in a function, where the IR says it: whether a
 /// release of the value can run a destructor depends on it.
-fn register_raw_kinds<'a>(f: &Func<'a>) -> HashMap<&'a str, &'a str> {
+fn register_raw_kinds<'a>(f: &Func<'a>, globals: &HashMap<&'a str, &'a str>) -> HashMap<&'a str, &'a str> {
     let mut kinds: HashMap<&'a str, &'a str> = HashMap::new();
     for ins in &f.body {
         let (reg, kind) = match ins[0] {
-            "load" if ins.len() >= 3 => (ins[1], f.raw_kinds.get(ins[2]).copied()),
+            "load" if ins.len() >= 3 => (ins[1], f.raw_kinds.get(ins[2]).or_else(|| globals.get(ins[2])).copied()),
             "call" if ins.len() >= 4 => (ins[1], Some(ins[3])),
             "rcall" if ins.len() >= 5 => (ins[2], Some(ins[4])),
             "field" if ins.len() >= 5 => (ins[1], Some(ins[4])),
@@ -216,7 +216,7 @@ fn tuple_stack_cascade_is_pod_only(callee: &str) -> bool {
 impl<'a, 'p> WriteAnalysis<'a, 'p> {
     pub(super) fn build(parsed: &'p ParsedIr<'a>) -> Self {
         let dtors = collect_dtors(&parsed.funcs);
-        let reg_kinds = parsed.funcs.iter().map(register_raw_kinds).collect();
+        let reg_kinds = parsed.funcs.iter().map(|f| register_raw_kinds(f, &parsed.globals)).collect();
         let fresh_per_fn = parsed
             .funcs
             .iter()

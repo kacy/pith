@@ -1,11 +1,11 @@
 # transfer.pith - what each instruction does to the state of the balance rule
 
 from domain import BORROWED, COUNTED_READ, EMPTIED, FieldRead, NONE_IS_NULL, NULL, NullTest, OWNED, PLAIN, RESULT_SHELL, SHARED_SHELL, SHELL, STACK_CLOSURE, STACK_SHELL, State, Tag, TagTest, UNKNOWN, Undecided, is_object, object_of
-from facts import CALLI_CALLEE, Ownership, ResultValue, kind_of_text
+from facts import CALLI_CALLEE, Ownership, ResultValue
 from function_check import FunctionCheck, SlotClass
 
 MEETS_UNKNOWN := "a value of unknown kind meets a count"
-NO_SUMMARY := "a call the checker has no summary for"
+pub NOT_DEFINED := "a call of a function that nothing defines"
 
 ## calls that keep the count of an argument only when they succeed, which their
 ## result says.
@@ -131,6 +131,8 @@ impl Transfer:
         if let read = state.field_of.get(object):
             if state.forget_field(read.field, OWNED):
                 state.field_of.remove(object)
+                # the shell still has the value, without a count for it
+                state.note_field(read.field, BORROWED)
                 return true
             if not state.is(object_of(read.field), SHELL) and not state.field_is(read.field, EMPTIED):
                 state.note_field(read.field, EMPTIED)
@@ -168,12 +170,9 @@ impl Transfer:
         if self.check.function.weak_owns.contains(slot):
             if not self.state.spend_weak_credit(register) and is_object(value):
                 self.check.over_releases.push("store into weak slot `{slot}` without a preceding pith_struct_weak_retain")
-        match self.check.class_of(slot):
-            SlotClass.Scalar => return
-            SlotClass.Holder =>
-                self.state.slots[slot] = if value == PLAIN: NULL else: value
-            _ =>
-                self.state.slots[slot] = value
+        if self.check.class_of(slot) != SlotClass.Scalar:
+            # a literal is like a null: a release of either does nothing
+            self.state.slots[slot] = if value == PLAIN: NULL else: value
 
     fn compare(target: String, is_equal: Bool, left: String, right: String):
         state := self.state
@@ -203,7 +202,7 @@ impl Transfer:
     ## value that stands for a plain or an unknown one.
     fn new_read(target: String, kind: String) -> String:
         is_counted := self.check.counted_registers.contains(target)
-        if not is_counted and kind_of_text(kind) == "unknown":
+        if not is_counted and kind == "unknown":
             return UNKNOWN
         if is_counted or self.check.facts.is_counted(kind):
             return self.check.new_object(self.state, 0)
@@ -221,7 +220,7 @@ impl Transfer:
         if offset == "0" and (name == "is_ok" or name == "is_some"):
             if let object = self.state.object_in(words[2]):
                 self.state.tag_tests[target] = TagTest(object: object, tag: if name == "is_ok": Tag.IsOk else: Tag.IsSome)
-        value := self.new_read(target, words[4])
+        value := self.new_read(target, self.payload_kind(words[2], words[4], name))
         if is_object(value):
             base := self.base_of(words[2])
             bytes := parse_int(offset) catch -8
@@ -232,6 +231,15 @@ impl Transfer:
                     self.state.note_field(field, OWNED)
             self.note_read(value, field)
         self.set(target, value)
+
+    ## the kind of a value read out of an optional or a result, from the mark on the
+    ## container when the instruction leaves it out.
+    fn payload_kind(container: String, kind: String, field: String) -> String:
+        if kind != "unknown":
+            return kind
+        payloads := self.check.function.payloads.get(container).unwrap_or([])
+        at := if field == "err": 1 else: 0
+        return if at < payloads.len(): payloads[at] else: kind
 
     ## whether a slot marked with a kind other than a tuple holds this object, so that
     ## it is a struct of the program's own.
@@ -245,7 +253,7 @@ impl Transfer:
 
     ## `optval REG BASE KIND NAME`
     fn read_optional(words: List[String]):
-        value := self.new_read(words[1], words[3])
+        value := self.new_read(words[1], self.payload_kind(words[2], words[3], "value"))
         if is_object(value):
             self.note_read(value, "{self.base_of(words[2])}:1")
         self.set(words[1], value)
@@ -437,6 +445,10 @@ impl Transfer:
                 state.add_count(reader, -1)
                 state.forget(reader, COUNTED_READ)
                 state.forget_field(payload, BORROWED)
+            else:
+                # read without a count, it still belongs to a container
+                if state.last_read(payload, false) != none:
+                    state.note_field(payload, BORROWED)
         for field in state.forget_fields(shell, BORROWED):
             self.check.over_releases.push("pith_struct_set_dtor attaches a destructor to shell `{shell}` holding borrowed field `{field}`")
 
@@ -470,7 +482,9 @@ impl Transfer:
         if let ownership = self.runtime_ownership(callee):
             return self.runtime_call(target, callee, kind, arguments, ownership)!
         if callee != CALLI_CALLEE and not self.check.ir.function_names.contains(callee) and not self.is_closure_call(callee):
-            fail Undecided.Because(NO_SUMMARY)
+            fail Undecided.Because(NOT_DEFINED)
+        if kind == "unknown" and self.check.ir.constant_functions.contains(callee):
+            return PLAIN
         return self.owned_result(target, kind)
 
     fn owned_result(target: String, kind: String) -> String:
@@ -564,7 +578,7 @@ impl Transfer:
                 return 0
         else:
             if not self.check.ir.function_names.contains(callee) and not self.is_closure_call(callee):
-                fail Undecided.Because(NO_SUMMARY)
+                fail Undecided.Because(NOT_DEFINED)
         self.set(flag, PLAIN)
         is_receive := callee == "pith_channel_recv_pair" or callee == "pith_channel_try_recv_pair"
         if is_receive and not is_counted:

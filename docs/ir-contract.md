@@ -340,14 +340,18 @@ mark holds REG KIND...      the list, map, tuple, optional or result in register
                             REG has values of these kinds inside it, at any
                             depth. without this mark, a release of REG could
                             run any destructor.
+mark payload REG KIND...    the kind of the value in the optional in register
+                            REG, or of the value and the error of the result.
+                            the instruction that reads one can give its kind as
+                            `unknown`.
 mark mixed NAME             NAME holds different kinds on different paths; a
                             side slot records which, and the cleanup reads it.
 mark untracked NAME         NAME is never released by the cleanup.
 ```
 
 A function's `kind`, `owns`, `mixed` and `untracked` marks come just before its
-`endfunc`. A loop's marks come where the loop sets up its slots, and a `sets` or
-`holds` mark comes next to the instruction it describes. A slot with no mark is
+`endfunc`. A loop's marks come where the loop sets up its slots, and a `sets`,
+`holds` or `payload` mark comes next to the instruction it describes. A slot with no mark is
 one the emitter made for a scalar, such as the flag a short-circuit `and` keeps.
 An enum with no payload variant is marked `int`, since it lowers to an integer
 tag. Functions the emitter makes itself, such as destructors and enum equality,
@@ -399,13 +403,17 @@ the names of the emitter's helpers from a file that `handoff.rs` writes.
 
 The build itself never fails on a finding. It does fail when the checker can't be
 started, stops with an error, or prints no report. `make count-marks-check-only`,
-which CI runs, checks every corpus program and example, the compiler, the Pith
-programs in `backend/` and the tools, with both versions. It fails on any unbalanced
-function or borrow finding, and on any difference between the two reports. A function
-that the checker can't settle is undecided, which doesn't fail the target. On
-2026-12-27 the target covered 963 programs: 149,234 functions balance, none is
-unbalanced, and 243 (0.16%) are undecided. Most of the undecided functions read a slot
-after two paths join or call a generic method without a summary.
+which CI runs, checks the test programs, the examples, the benchmarks, the compiler, the
+Pith programs in `backend/` and the tools, with both versions. It fails on any
+unbalanced function or borrow finding, on any function that the checker can't settle,
+and on any difference between the two reports. On 2026-12-27 it covered 1,347 programs,
+and all 194,613 functions with marks balance. `make pithgen-check` does the same for
+random programs ([tooling/pithgen](../tooling/pithgen/README.md)).
+
+Where two paths join, the counts of each slot have to agree. If one path holds one
+count of a value and the other holds two, the checker reports both numbers. A function
+is undecided when it can't tell, such as when a slot has a value of unknown kind on one
+path only.
 
 Nothing writes to a tuple, to the payload of an enum or to what a closure captured, so
 only a release of the whole drops what is inside. The same holds for the copy of a map
@@ -425,7 +433,8 @@ The borrow rule relies on some facts that it can't check in the IR:
 - No other task changes the value. The IR doesn't say which values two tasks share.
 
 `tests/count_marks/borrows.txt` has a small case for each part of the rule, with the
-findings that both versions must give. Programs in `tests/cases/` test the emitter's
+findings that both versions must give. `balance.txt` next to it does the same for the
+balance rule. Programs in `tests/cases/` test the emitter's
 side when they run, such as `test_operand_pinned_across_sibling.pith`,
 `test_match_view_pinned.pith` and `test_higher_order_walk_copy.pith`.
 

@@ -12,8 +12,7 @@ use super::cfg::{live_after, split_blocks};
 use super::domain::{Canon, SlotClass, State, TagTest, Val};
 use super::ir::{Func, ParsedIr};
 use super::{is_counted, CountReport, PLAIN_OPS, RELEASES, RETAINS};
-use crate::ir_symbols::JSON_FIELD_PREFIX;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Classification of balance findings so over-releases are reported even when
 /// a downstream join goes undecided (replacing brittle substring matching).
@@ -29,6 +28,8 @@ pub(super) struct Problem {
     pub(super) message: String,
 }
 
+const NOT_DEFINED: &str = "a call of a function that nothing defines";
+
 /// Check every function in the IR text and report what was found.
 pub fn check_counts(lines: &[&str]) -> CountReport {
     let parsed = ParsedIr::parse(lines);
@@ -36,8 +37,6 @@ pub fn check_counts(lines: &[&str]) -> CountReport {
 }
 
 pub(super) fn check_counts_parsed(parsed: &ParsedIr<'_>) -> CountReport {
-    let globals = &parsed.globals;
-    let user_funcs = &parsed.user_funcs;
     let funcs = &parsed.funcs;
     let mut report = CountReport::default();
     for f in funcs {
@@ -45,8 +44,13 @@ pub(super) fn check_counts_parsed(parsed: &ParsedIr<'_>) -> CountReport {
             report.unmarked += 1;
             continue;
         }
-        let mut checker = FuncCheck::new(f, globals, user_funcs);
+        let mut checker = FuncCheck::new(f, parsed);
         let outcome = checker.run();
+        // It can't be linked, so nothing in the program calls it. The version of a
+        // generic method that no type was put into is like this.
+        if outcome.as_ref().is_err_and(|reason| reason == NOT_DEFINED) {
+            continue;
+        }
         // A count given up that the path never held is a finding even when a
         // later join leaves the rest of the function unsettled: the doubled
         // release is what made the paths disagree.
@@ -94,6 +98,7 @@ pub(super) struct FuncCheck<'a, 'f> {
     pub(super) f: &'f Func<'a>,
     pub(super) globals: &'f HashMap<&'a str, &'a str>,
     pub(super) user_funcs: &'f HashSet<&'a str>,
+    pub(super) constant_funcs: &'f HashSet<&'a str>,
     pub(super) scalar_temps: HashSet<&'a str>,
     /// The integer constant each `iconst` register holds (for TLS slot IDs and capture tags).
     pub(super) consts: HashMap<&'a str, &'a str>,
@@ -130,15 +135,12 @@ fn forget_dead_temps(st: &mut State, is_dead: impl Fn(&str) -> bool) {
 }
 
 impl<'a, 'f> FuncCheck<'a, 'f> {
-    fn new(
-        f: &'f Func<'a>,
-        globals: &'f HashMap<&'a str, &'a str>,
-        user_funcs: &'f HashSet<&'a str>,
-    ) -> Self {
+    fn new(f: &'f Func<'a>, parsed: &'f ParsedIr<'a>) -> Self {
         let mut c = FuncCheck {
             f,
-            globals,
-            user_funcs,
+            globals: &parsed.globals,
+            user_funcs: &parsed.user_funcs,
+            constant_funcs: &parsed.constant_funcs,
             scalar_temps: HashSet::new(),
             consts: HashMap::new(),
             plain_ok_payloads: HashSet::new(),
@@ -318,11 +320,6 @@ impl<'a, 'f> FuncCheck<'a, 'f> {
         if !self.f.mixed.is_empty() {
             return Err("a local whose kind changes by path".into());
         }
-        // A generated JSON decoder keeps its struct in a slot it records as
-        // a plain word, so the struct's count can't be followed.
-        if self.f.kinds.keys().any(|k| k.starts_with(JSON_FIELD_PREFIX)) {
-            return Err("a JSON decoder's raw word slots".into());
-        }
         let (blocks, succ, order) = split_blocks(&self.f.body);
         let temps: HashSet<&str> = self
             .stored_slots
@@ -383,24 +380,19 @@ impl<'a, 'f> FuncCheck<'a, 'f> {
         }
         let entry = self.canon(&st, "entry");
         let mut seen: HashMap<usize, Canon> = HashMap::new();
-        let mut work: Vec<(usize, Canon)> = vec![(0, entry)];
+        let mut waiting: BTreeMap<usize, Vec<Canon>> = BTreeMap::from([(0, vec![entry])]);
         let mut steps = 0usize;
-        while let Some((b, key)) = work.pop() {
+        // the first block that something waits for comes next, so that most
+        // blocks have what all the paths to them say before they run
+        while let Some((b, arrivals)) = waiting.pop_first() {
             steps += 1;
             if steps > 200_000 {
                 return Err("no fixed point".into());
             }
-            let key = match seen.get(&b) {
-                Some(prev) => match self.join_at(prev, &key, &order[b]) {
-                    Ok(merged) if merged == *prev => continue,
-                    Ok(merged) => merged,
-                    Err(why) => {
-                        self.join_detail = format!("at {}: {}", order[b], why);
-                        return Err("paths join with different counts".into());
-                    }
-                },
-                None => key,
-            };
+            let key = self.join_all(seen.get(&b), arrivals, &order[b])?;
+            if seen.get(&b) == Some(&key) {
+                continue;
+            }
             seen.insert(b, key.clone());
             let mut st = self.from_canon(&key);
             let mut ended = false;
@@ -489,18 +481,31 @@ impl<'a, 'f> FuncCheck<'a, 'f> {
                         side.tag_tests.clear();
                         side.strong_count_of.clear();
                         let out = self.canon(&side, &format!("the end of {}", order[b]));
-                        work.push((*s, out));
+                        waiting.entry(*s).or_default().push(out);
                     }
                     continue;
                 }
             }
             let out = self.canon(&st, &format!("the end of {}", order[b]));
             for s in &succ[b] {
-                work.push((*s, out.clone()));
+                waiting.entry(*s).or_default().push(out.clone());
             }
         }
         self.problems.sort();
         self.problems.dedup();
         Ok(())
+    }
+
+    /// What the paths that arrive at a block agree on, with what earlier ones said.
+    fn join_all(&mut self, earlier: Option<&Canon>, arrivals: Vec<Canon>, label: &str) -> Result<Canon, String> {
+        let mut arrivals = arrivals.into_iter();
+        let mut start = earlier.cloned().or_else(|| arrivals.next()).unwrap_or_default();
+        for arrival in arrivals {
+            start = self.join_at(&start, &arrival, label).map_err(|why| {
+                self.join_detail = format!("at {label}: {why}");
+                "paths join with different counts".to_string()
+            })?;
+        }
+        Ok(start)
     }
 }

@@ -3,6 +3,7 @@
 # COUNT_CHECK_HANDOFF names a directory with the `facts.txt` that the rust side
 # writes. `make count-marks-check-only` makes one and runs the tests.
 
+import std.fs as fs
 from facts import Facts, read_facts
 
 ## what the rust side knows.
@@ -30,3 +31,34 @@ pub fn doubled(ir: String, line: String) -> String:
     mut words := line.split(" ")
     words[1] = "999"
     return with_change(ir, "{line}; ", "{line}; {words.join(" ")}; ")
+
+## a case of `tests/count_marks/`, or lines that other cases include.
+pub struct Case:
+    pub title: String
+    pub ir: List[String]
+    pub findings: List[String]
+
+## the cases in a file. `borrows.txt` and `balance.txt` say how they are written.
+pub fn cases_in(path: String) -> List[Case]!:
+    mut cases: List[Case] := []
+    mut by_title: Map[String, Case] := {}
+    for line in fs.read(path)!.split("\n"):
+        if line.is_empty() or line.starts_with("#"):
+            continue
+        first := line.split(" ")[0]
+        rest := line.substring(first.len() + 1, line.len())
+        match first:
+            "==" | "define" =>
+                started := Case(title: rest, ir: [], findings: [])
+                cases.push(started)
+                by_title[rest] = started
+            "include" => cases[cases.len() - 1].ir.extend(by_title[rest].ir)
+            "without" =>
+                ir := cases[cases.len() - 1].ir
+                if let at = ir.index_of(rest):
+                    ir.remove(at)
+                else:
+                    fail "a case has no `{rest}` to take out"
+            ">" => cases[cases.len() - 1].findings.push(rest)
+            _ => cases[cases.len() - 1].ir.extend(line.split("; "))
+    return cases

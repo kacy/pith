@@ -1982,26 +1982,49 @@ fn a_temp_that_nothing_reads_again_owns_no_count() {
     }
 }
 
-/// `tests/count_marks/borrows.txt` says how its cases are written. `borrows_test.pith`
-/// runs the same ones.
-#[test]
-fn borrowed_values_are_reported_as_the_cases_say() {
+/// The title, the IR and the findings of each case in a file of `tests/count_marks/`.
+/// `borrows.txt` and `balance.txt` say how the cases are written.
+fn cases(text: &str) -> Vec<(&str, Vec<&str>, Vec<&str>)> {
     let mut blocks: Vec<(&str, Vec<&str>, Vec<&str>)> = Vec::new();
-    let text = include_str!("../../../../tests/count_marks/borrows.txt");
     for line in text.lines().filter(|line| !line.is_empty() && !line.starts_with('#')) {
         if let Some(title) = line.strip_prefix("== ").or(line.strip_prefix("define ")) {
             blocks.push((title, Vec::new(), Vec::new()));
-        } else if let Some(finding) = line.strip_prefix("> ") {
-            blocks.last_mut().unwrap().2.push(finding);
-        } else if let Some(name) = line.strip_prefix("include ") {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix("include ") {
             let included = blocks.iter().find(|block| block.0 == name).unwrap().1.clone();
             blocks.last_mut().unwrap().1.extend(included);
+            continue;
+        }
+        let (_, ir, findings) = blocks.last_mut().unwrap();
+        if let Some(finding) = line.strip_prefix("> ") {
+            findings.push(finding);
+        } else if let Some(removed) = line.strip_prefix("without ") {
+            ir.remove(ir.iter().position(|ins| *ins == removed).unwrap());
         } else {
-            blocks.last_mut().unwrap().1.extend(line.split("; "));
+            ir.extend(line.split("; "));
         }
     }
-    assert!(blocks.len() > 40);
-    for (title, ir, findings) in blocks {
+    blocks
+}
+
+/// `borrows_test.pith` runs the same cases.
+#[test]
+fn borrowed_values_are_reported_as_the_cases_say() {
+    let cases = cases(include_str!("../../../../tests/count_marks/borrows.txt"));
+    assert!(cases.len() > 40);
+    for (title, ir, findings) in cases {
         assert_eq!(borrows::check_borrows(&ir::ParsedIr::parse(&ir)), findings, "{title}");
+    }
+}
+
+/// `balance_test.pith` runs the same cases.
+#[test]
+fn counts_are_reported_as_the_cases_say() {
+    for (title, ir, findings) in cases(include_str!("../../../../tests/count_marks/balance.txt")) {
+        let report = check_counts(&ir);
+        let undecided = report.undecided_names.iter().map(|name| format!("undecided {name}"));
+        let found: Vec<String> = report.problems.iter().cloned().chain(undecided).collect();
+        assert_eq!(found, findings, "{title}");
     }
 }

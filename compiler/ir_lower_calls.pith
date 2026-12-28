@@ -381,49 +381,6 @@ fn ir_try_emit_buf_write_int(idx: Int, recv_idx: Int, arg_idx: Int, is_struct_bu
             ir_rc_release_reg(regs[0], recv_kind)
     return r
 
-# fuse `tcp.write_all_bytes(fd, buf.bytes())` (or `byte_buffer_bytes(h)`)
-# directly into `pith_tcp_write_all_buf(fd, handle)` via the pair Result ABI.
-fn ir_try_emit_tcp_write_all_buf(idx: Int, node: Node, call_name: String, imported: Bool, hooks: IrEmitHooks) -> Int:
-    if not imported or call_name != "std_net_tcp_write_all_bytes" or node.children.len() != 3:
-        return -1
-    if ir_is_declared_callable("pith_tcp_write_all_buf"):
-        return -1
-    fd_idx := ir_call_arg_expr_index(node.children[1])
-    arg1_idx := ir_call_arg_expr_index(node.children[2])
-    if fd_idx < 0 or arg1_idx < 0:
-        return -1
-    an := get_node(arg1_idx)
-    mut target_idx := -1
-    mut is_struct_buf := false
-    mut handle_off := 0
-    if an.kind == "method_call" and an.children.len() == 1 and ir_plain_method_name(an.value) == "bytes":
-        recv_type := ir_method_receiver_type(an)
-        impl_name := ir_lookup_impl_method_for(an.children[0], recv_type, "bytes")
-        if ir_is_std_byte_buffer_impl_name(impl_name, "bytes"):
-            target_idx = an.children[0]
-            is_struct_buf = true
-            handle_off = ir_byte_buffer_handle_offset(recv_type)
-    elif an.kind == "call" and an.children.len() == 2:
-        callee := ir_resolve_static_callee(an.children[0])
-        if not callee.imported and (callee.name == "byte_buffer_bytes" or callee.name == "pith_byte_buffer_bytes") and not ir_callee_runs_user_code(an.children[0]):
-            target_idx = ir_call_arg_expr_index(an.children[1])
-    if target_idx < 0:
-        return -1
-    exprs: List[Int] := [fd_idx, target_idx]
-    mut pins: List[String] := []
-    regs := ir_emit_expr_list_pinned(exprs, pins, hooks)
-    mut h_r := regs[1]
-    if is_struct_buf:
-        h_r = ir_reg()
-        ir_emit("field {h_r} {regs[1]} {handle_off} int handle")
-    ir_rcall_current_idx = idx
-    r := ir_emit_result_reg_call(ir_reg(), "pith_tcp_write_all_buf", 2, " {regs[0]} {h_r}")
-    ir_rcall_current_idx = -1
-    ir_unpin_args(regs, pins)
-    if is_struct_buf:
-        ir_release_owned_operand(target_idx, regs[1], ir_infer_type(target_idx))
-    return r
-
 # emit the call instruction (explicit closure callc, pair-ABI rcall,
 # devirtualized closure call, or plain call), attach any transferring
 # runtime-getter destructor, release owned arguments, unpin arguments,
@@ -1201,9 +1158,6 @@ pub fn ir_emit_static_call(idx: Int, node: Node, hooks: IrEmitHooks, decode_hook
             byte_r := ir_emit_byte_operand_with(ir_call_arg_expr_index(node.children[1]), hooks)
             if byte_r >= 0:
                 return byte_r
-        tcp_buf_r := ir_try_emit_tcp_write_all_buf(idx, node, callee.name, callee.imported, hooks)
-        if tcp_buf_r >= 0:
-            return tcp_buf_r
         if not callee.imported and (callee.name == "byte_buffer_write_string_utf8" or callee.name == "pith_byte_buffer_write_string_utf8") and not ir_is_declared_callable(callee.name) and node.children.len() == 3:
             raw_buf_r := ir_try_emit_buf_write_int(idx, ir_call_arg_expr_index(node.children[1]), ir_call_arg_expr_index(node.children[2]), false, 0, hooks)
             if raw_buf_r >= 0:
@@ -1552,9 +1506,6 @@ fn ir_emit_module_alias_method(idx: Int, hooks: IrEmitHooks) -> Int:
             generic_ret_type := ir_infer_type(idx)
             mut no_explicit_types: List[String] := []
             call_name = ir_queue_generic_call(call_name, idx, no_explicit_types, generic_ret_type)
-        tcp_buf_r := ir_try_emit_tcp_write_all_buf(idx, node, call_name, true, hooks)
-        if tcp_buf_r >= 0:
-            return tcp_buf_r
         mut arg_pins: List[String] := []
         arg_regs := ir_collect_call_arg_regs(node, 1, [], not ir_call_needs_no_pins(call_name), arg_pins, hooks)
         mut closure_kind := ""

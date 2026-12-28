@@ -1,0 +1,398 @@
+# std.runtime.socket: the builtins for tcp and unix sockets, and for looking up a host. the
+# compiler adds this module to a program that calls one of them.
+#
+# a socket is a handle of `std.runtime.handle`.
+
+import std.bytes as bytes
+import std.c as c
+import std.runtime.fd as fd
+import std.runtime.handle as handles
+import std.runtime.standard as standard
+
+extern "c":
+    fn bind(file: Int32, name: Pointer, length: UInt32) -> Int32
+    fn connect(file: Int32, name: Pointer, length: UInt32) -> Int32
+    fn getpeername(file: Int32, name: Pointer, length: Pointer) -> Int32
+    fn inet_ntop(family: Int32, address: Pointer, into: Pointer, room: UInt32) -> Pointer
+    fn listen(file: Int32, most_waiting: Int32) -> Int32
+    fn read(file: Int32, into: Pointer, count: Int) -> Int
+
+extern "pith":
+    fn pith_ignore_sigpipe()
+    fn pith_net_accept(listener: Int) -> Int
+    blocking fn pith_net_look_up(host: String, port: String, into: Pointer, most: Int) -> Int
+    fn pith_net_numeric(host: String, port: String, into: Pointer) -> Int
+    fn pith_net_open(family: Int, to_listen: Int) -> Int
+    fn pith_net_unix(path: Pointer, count: Int, into: Pointer) -> Int
+
+# the runtime's `Address`: how long the system's address is, and from `NAME` on the address
+# itself, which has room for any kind
+ADDRESS_SIZE := 136
+NAME := 8
+NAME_SIZE := 128
+
+# the family of an ipv4 address. ipv6 has another number on each system
+IPV4 := 2
+
+# where the parts of an ip address are, which is the same on every system
+PORT_AT := 2
+IPV4_AT := 4
+IPV6_AT := 8
+SCOPE_AT := 24
+
+# the most room that an address needs as text, with the zero at the end
+TEXT_SIZE := 46
+
+# a host with more addresses than this gets its first ones tried
+MOST_ADDRESSES := 32
+
+LARGEST_PORT := 65535
+
+# how many connections may wait at a listener. the system lowers it to its own limit, which
+# is 4096 on current linux. with less room, linux drops what a burst has too much, and each
+# of those clients waits for 200 ms or longer before it tries again.
+MOST_WAITING := 65535
+
+# the error codes that say a connection isn't there yet: linux has the first, macos the other
+STILL_CONNECTING := [115, 36]
+
+EBADF := 9
+
+# the codes, on linux or on macos, for a connection that failed while it waited to be
+# accepted. the next one may be fine
+LOST_ONE := [fd.EINTR, 53, 71, 100, 103]
+
+# ... and for no memory or no free number, which passes when another connection ends
+NO_ROOM := [12, 23, 24, 55, 105]
+
+# how long to wait before a call that found no room tries again. it doubles each time
+SHORTEST_PAUSE_MS := 5
+LONGEST_PAUSE_MS := 200
+
+# how often a program says that connections are waiting
+REPORT_EVERY := 10000000000
+STDERR := 2
+
+# when it said so last, by the clock of `time_nanos`, or 0
+LAST_REPORT := AtomicInt(0)
+
+# the addresses of a host, as the system has them
+struct Addresses:
+    memory: c.Buffer
+    count: Int
+
+fn room_for(count: Int) -> Addresses!:
+    return Addresses(c.buffer(count * ADDRESS_SIZE)!, count)
+
+impl Addresses:
+    # where an address starts, with its length before it
+    fn start(at: Int) -> Pointer:
+        return unsafe self.memory.pointer().offset(at * ADDRESS_SIZE)
+
+    fn name(at: Int) -> Pointer:
+        return unsafe self.start(at).offset(NAME)
+
+    fn length(at: Int) -> UInt32:
+        return unsafe self.start(at).load[UInt32]()
+
+    fn family(at: Int) -> Int:
+        # linux has it in two bytes, the low one first. macos has the length in the first
+        # byte, and the family in the second
+        second := unsafe self.name(at).load[UInt8](1).to_int()
+        return if second != 0: second else: unsafe self.name(at).load[UInt8]().to_int()
+
+    # the ip address as text, or "" when it isn't one
+    fn host(at: Int) -> String!:
+        name := self.name(at)
+        text := c.buffer(TEXT_SIZE)!
+        unsafe:
+            address := name.offset(if self.family(at) == IPV4: IPV4_AT else: IPV6_AT)
+            inet_ntop(Int32(self.family(at)), address, text.pointer(), UInt32(TEXT_SIZE))
+        return text.text()
+
+    # the ip address with its port, such as "127.0.0.1:80" and "[::1]:80"
+    fn host_and_port(at: Int) -> String!:
+        host := self.host(at)!
+        if host.is_empty():
+            return ""
+        name := self.name(at)
+        port := unsafe name.load[UInt8](PORT_AT).to_int() * 256 + name.load[UInt8](PORT_AT + 1).to_int()
+        if self.family(at) == IPV4:
+            return "{host}:{port}"
+        # which network a local address is on
+        scope := unsafe name.load[UInt32](SCOPE_AT).to_int()
+        return if scope == 0: "[{host}]:{port}" else: "[{host}%{scope}]:{port}"
+
+# the addresses of a host, the ones to try first at the start
+fn look_up(host: String, port: Int) -> Addresses!:
+    if c.has_nul(host):
+        fail "a host name can't have a NUL byte"
+    if port < 0 or port > LARGEST_PORT:
+        fail "a port is a number from 0 to {LARGEST_PORT}"
+    # an ipv6 address can be in brackets, as in a url
+    is_bracketed := host.starts_with("[") and host.ends_with("]")
+    name := if is_bracketed: host.substring(1, host.len() - 1) else: host
+    one := room_for(1)!
+    if unsafe pith_net_numeric(name, port.to_string(), one.start(0)) == 1:
+        return one
+    found := room_for(MOST_ADDRESSES)!
+    count := unsafe pith_net_look_up(name, port.to_string(), found.start(0), MOST_ADDRESSES)
+    if count == 0:
+        fail "no address found for this host name"
+    return Addresses(found.memory, count)
+
+fn unix_address(path: String) -> Addresses!:
+    if path.is_empty():
+        fail "the socket path is empty"
+    if c.has_nul(path):
+        fail "the socket path has a NUL byte"
+    address := room_for(1)!
+    if unsafe pith_net_unix(path.pointer(), path.len(), address.start(0)) == 0:
+        fail "the socket path is too long"
+    return address
+
+fn new_socket(family: Int, to_listen: Bool) -> Int!:
+    # a write to a socket whose other end is gone must fail, and not end the program
+    unsafe pith_ignore_sigpipe()
+    socket := unsafe pith_net_open(family, if to_listen: 1 else: 0)
+    if socket < 0:
+        fail fd.error_text(-socket)
+    return socket
+
+# the socket that `start` makes for the first of these addresses where that works
+fn first_socket(addresses: Addresses, start: fn(Addresses, Int) -> Int!) -> Int!:
+    mut reason := ""
+    for at in 0..addresses.count:
+        socket := start(addresses, at)
+        if socket.is_ok:
+            return socket.ok
+        reason = socket.err
+    fail reason
+
+fn listen_at(addresses: Addresses, at: Int) -> Int!:
+    socket := new_socket(addresses.family(at), true)!
+    number := Int32(handles.hold(socket)!)
+    mut result := unsafe bind(number, addresses.name(at), addresses.length(at))
+    if result == 0:
+        result = unsafe listen(number, Int32(MOST_WAITING))
+    code := handles.release(socket, result.to_int())
+    if code != 0:
+        handles.close(socket)
+        fail handles.failure(code)
+    return socket
+
+fn connect_to(addresses: Addresses, at: Int) -> Int!:
+    socket := new_socket(addresses.family(at), false)!
+    finish_connecting(socket, addresses, at) catch reason:
+        handles.close(socket)
+        fail reason
+    return socket
+
+fn longer(pause_ms: Int) -> Int:
+    return min(pause_ms * 2, LONGEST_PAUSE_MS)
+
+# connect a socket, and wait until it is. fails when it can't be.
+fn finish_connecting(socket: Int, addresses: Addresses, at: Int) -> Bool!:
+    mut pause_ms := SHORTEST_PAUSE_MS
+    while true:
+        number := handles.hold(socket)!
+        started := unsafe connect(Int32(number), addresses.name(at), addresses.length(at))
+        code := handles.release(socket, started.to_int())
+        if code == 0:
+            return true
+        if code == fd.EINTR or STILL_CONNECTING.contains(code):
+            break
+        if not fd.is_not_ready(code):
+            fail handles.failure(code)
+        # no more connections may wait at a unix socket, and nothing tells when they can
+        sleep(pause_ms)
+        pause_ms = longer(pause_ms)
+    while handles.wait(socket, false, -1) > 0:
+        code := connect_result(socket)!
+        if code == 0:
+            return true
+        if not fd.is_not_ready(code):
+            fail handles.failure(code)
+    fail handles.CLOSED
+
+# how it went with a socket that was connecting: 0, or the error code
+fn connect_result(socket: Int) -> Int!:
+    peer := room_for(1)!
+    number := handles.hold(socket)!
+    is_connected := unsafe ask_peer(number, peer)
+    # there is nothing to read without a connection, so this fails, and says why there is none
+    got := if is_connected: 0 else: unsafe read(Int32(number), peer.start(0), 1)
+    code := handles.release(socket, got)
+    if code == 0 and not is_connected:
+        fail "the connection ended at once"
+    return code
+
+# store the address of the other end of a socket. returns false when there is none
+unsafe fn ask_peer(number: Int, peer: Addresses) -> Bool:
+    peer.start(0).store[UInt32](UInt32(NAME_SIZE))
+    return getpeername(Int32(number), peer.name(0), peer.start(0)) == 0
+
+fn peer_of(socket: Int) -> String!:
+    peer := room_for(1)!
+    number := handles.hold(socket)!
+    is_connected := unsafe ask_peer(number, peer)
+    handles.release(socket, 0)
+    return if is_connected: peer.host_and_port(0)! else: ""
+
+# accept a connection. having no memory or no free number for it isn't a failure: the client
+# waits in the system's queue meanwhile, and a server that gave up could be stopped by
+# anyone who holds enough connections open.
+fn accept(listener: Int) -> Int!:
+    mut pause_ms := SHORTEST_PAUSE_MS
+    while true:
+        socket := unsafe pith_net_accept(listener)
+        if socket > 0:
+            return socket
+        code := -socket
+        if fd.is_not_ready(code):
+            if handles.wait(listener, true, -1) < 0:
+                fail handles.CLOSED
+        elif NO_ROOM.contains(code):
+            report_waiting(code)
+            sleep(pause_ms)
+            pause_ms = longer(pause_ms)
+        elif not LOST_ONE.contains(code):
+            fail if code == EBADF: handles.CLOSED else: fd.error_text(code)
+    return 0
+
+# say on stderr that connections are waiting, since the server looks fine and answers no one
+# new, which is hard to work out from outside
+fn report_waiting(code: Int):
+    now := time_nanos()
+    last := LAST_REPORT.load()
+    if last != 0 and now - last < REPORT_EVERY or not LAST_REPORT.compare_set(last, now):
+        return
+    line := "pith: new connections are waiting: {fd.error_text(code)}\n"
+    standard.write(STDERR, bytes.from_string_utf8(line)) catch 0
+
+# what a failed call says about the address that it was given
+fn failure(name: String, address: String, reason: String) -> String:
+    shown := if address.is_empty(): "\"\"" else: address
+    return "{name} failed: {shown}: {reason}"
+
+## the builtin `tcp_connect`: connect to a host, at the first of its addresses that answers.
+pub fn tcp_connect(host: String, port: Int) -> Int!:
+    name := if host.is_empty(): "127.0.0.1" else: host
+    socket := connect_to_host(name, port) catch reason:
+        fail failure("tcp_connect", "{name}:{port}", reason)
+    return socket
+
+fn connect_to_host(host: String, port: Int) -> Int!:
+    return first_socket(look_up(host, port)!, connect_to)
+
+## the builtin `tcp_listen`: a listener for connections to one of this machine's addresses,
+## or to any of them for "".
+pub fn tcp_listen(host: String, port: Int) -> Int!:
+    name := if host.is_empty(): "0.0.0.0" else: host
+    socket := listen_at_host(name, port) catch reason:
+        fail failure("tcp_listen", "{name}:{port}", reason)
+    return socket
+
+fn listen_at_host(host: String, port: Int) -> Int!:
+    return first_socket(look_up(host, port)!, listen_at)
+
+## the builtin `tcp_accept`: wait for the next connection to a listener.
+pub fn tcp_accept(listener: Int) -> Int!:
+    socket := accept(listener) catch reason:
+        fail "tcp_accept failed: {reason}"
+    return socket
+
+## the builtin `unix_connect`: connect to the unix socket at a path.
+pub fn unix_connect(path: String) -> Int!:
+    socket := connect_to_path(path) catch reason:
+        fail failure("unix_connect", path, reason)
+    return socket
+
+fn connect_to_path(path: String) -> Int!:
+    return connect_to(unix_address(path)!, 0)
+
+## the builtin `unix_listen`: a listener at a path, where nothing may be yet.
+pub fn unix_listen(path: String) -> Int!:
+    socket := listen_at_path(path) catch reason:
+        fail failure("unix_listen", path, reason)
+    return socket
+
+fn listen_at_path(path: String) -> Int!:
+    return listen_at(unix_address(path)!, 0)
+
+## the builtin `unix_accept`: wait for the next connection to a unix listener.
+pub fn unix_accept(listener: Int) -> Int!:
+    socket := accept(listener) catch reason:
+        fail "unix_accept failed: {reason}"
+    return socket
+
+## the builtin `dns_resolve`: the first ip address of a host.
+pub fn dns_resolve(host: String) -> String!:
+    address := first_address(host) catch reason:
+        fail failure("dns_resolve", host, reason)
+    return address
+
+fn first_address(host: String) -> String!:
+    return look_up(host, 0)!.host(0)
+
+## the builtin `tcp_read`: read up to `max_bytes` as text, or "" at the end of the stream.
+pub fn tcp_read(socket: Int, max_bytes: Int) -> String!:
+    data := handles.read_some(socket, handles.Kind.Socket, fd.chunk_size(max_bytes)) catch reason:
+        fail "tcp_read failed: {reason}"
+    return bytes.to_string_lossy(data)
+
+## the builtin `tcp_read_bytes`: read up to `max_bytes`, or none at the end of the stream.
+pub fn tcp_read_bytes(socket: Int, max_bytes: Int) -> Bytes!:
+    data := handles.read_some(socket, handles.Kind.Socket, fd.chunk_size(max_bytes)) catch reason:
+        fail "tcp_read_bytes failed: {reason}"
+    return data
+
+## the builtin `tcp_write`: write some of a text. returns how many bytes.
+pub fn tcp_write(socket: Int, data: String) -> Int!:
+    wrote := unsafe handles.write_some(socket, handles.Kind.Socket, data.pointer(), data.len()) catch reason:
+        fail "tcp_write failed: {reason}"
+    return wrote
+
+## the builtin `tcp_write_bytes`: write some bytes. returns how many.
+pub fn tcp_write_bytes(socket: Int, data: Bytes) -> Int!:
+    wrote := unsafe handles.write_some(socket, handles.Kind.Socket, data.pointer(), data.len()) catch reason:
+        fail "tcp_write_bytes failed: {reason}"
+    return wrote
+
+## the builtin `tcp_wait_readable`: wait until a read returns at once, but for at most
+## `timeout_ms`, or for as long as it takes when that is negative. returns 1 then, 0 when the
+## time is up, and -1 when the socket is closed.
+pub fn tcp_wait_readable(socket: Int, timeout_ms: Int) -> Int:
+    return handles.ready(socket, true, timeout_ms)
+
+## the builtin `tcp_wait_writable`: the same for a write.
+pub fn tcp_wait_writable(socket: Int, timeout_ms: Int) -> Int:
+    return handles.ready(socket, false, timeout_ms)
+
+## the builtin `tcp_peer_address`: the address and port of the other end, or "" when there is
+## none.
+pub fn tcp_peer_address(socket: Int) -> String:
+    return peer_of(socket) catch ""
+
+## the builtin `tcp_set_timeout`: how long each read may wait, or 0 for as long as it takes.
+pub fn tcp_set_timeout(socket: Int, ms: Int):
+    handles.set_limit(socket, handles.READ_TIMEOUT, ms)
+
+## the builtin `tcp_set_read_deadline`: how long from now reads may wait, or 0 for as long as
+## it takes.
+pub fn tcp_set_read_deadline(socket: Int, ms: Int):
+    handles.set_limit(socket, handles.READ_DEADLINE, ms)
+
+## the builtin `tcp_set_write_deadline`: the same for writes.
+pub fn tcp_set_write_deadline(socket: Int, ms: Int):
+    handles.set_limit(socket, handles.WRITE_DEADLINE, ms)
+
+## the builtin `tcp_shutdown`: end the stream in both directions without closing the socket,
+## so that the task that owns it can do that. returns 1, or 0 when it is closed.
+pub fn tcp_shutdown(socket: Int) -> Int:
+    return if handles.shut_down(socket): 1 else: 0
+
+## the builtin `tcp_close`: close a socket or a listener, which ends the calls that wait for
+## it. a second time does nothing.
+pub fn tcp_close(socket: Int):
+    handles.close(socket)

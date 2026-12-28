@@ -653,8 +653,7 @@ something the caller named
 reads `<name> failed: <path or address>: <reason>`
 (`ffi_util::named_result`). The self-hosted emitter fuses
 `ByteBuffer.write_string_utf8(n.to_string())` directly into
-`pith_byte_buffer_write_int`, `tcp.write_all_bytes(fd, buf.bytes())` directly
-into `pith_tcp_write_all_buf`, and temporary substring/buffer/slice map keys
+`pith_byte_buffer_write_int`, and temporary substring/buffer/slice map keys
 directly into `pith_map_*_{cstr_substr,cstr_buf,bkey_slice}*` without backend
 wrapper scanning. The payload is the ok value
 (a float as its bits) when `is_ok` is 1, and an owned error string when it is

@@ -7786,7 +7786,11 @@ fn receiver_type_arguments(receiver_tid: Int) -> TypeArguments:
 fn check_method_value(node_idx: Int, receiver_tid: Int, name: String, scope_id: Int) -> Int:
     params := method_parameter_types(receiver_tid, name, literal_targets.get_default(node_idx, -1))
     if params.is_error:
-        report_error_with_fix("E209", type_text(receiver_tid) + " has no field '" + name + "'", "if '{name}' is a method, call it, or write a closure that calls it")
+        message := type_text(receiver_tid) + " has no field '" + name + "'"
+        if params.may_be_method:
+            report_error_with_fix("E209", message, "if '{name}' is a method, call it, or write a closure that calls it")
+        else:
+            report_error("E209", message)
         return TID_ERR
     node := get_node(node_idx)
     receiver_idx := node.children[0]
@@ -7814,6 +7818,8 @@ fn check_method_value(node_idx: Int, receiver_tid: Int, name: String, scope_id: 
 struct MethodParameters:
     tids: List[Int] = []
     is_error: Bool = false
+    # for an error, whether the name could still be a method, which a call would find
+    may_be_method: Bool = false
 
 # the parameter types of a method that is used as a value. a method that the program
 # declares has them written down. one of the compiler's own takes them from `expected`,
@@ -7825,15 +7831,17 @@ fn method_parameter_types(receiver_tid: Int, name: String, expected: Int) -> Met
     key := user_method_declaration_key(receiver_tid, name)
     if key.len() > 0:
         return signature_parameters(get_method_declaration_index(key), receiver_type_arguments(receiver_tid))
-    info := get_type_info(expected)
-    has_methods := get_type_info(receiver_tid).kind != "struct" and get_type_info(receiver_tid).kind != "enum"
-    if expected < 0 or info.kind != "function" or not has_methods:
+    receiver := get_type_info(receiver_tid)
+    if receiver.kind == "struct" or receiver.kind == "enum":
         return MethodParameters(is_error: true)
+    info := get_type_info(expected)
+    if expected < 0 or info.kind != "function":
+        return MethodParameters(is_error: true, may_be_method: true)
     return MethodParameters(info.param_types)
 
 fn signature_parameters(decl_idx: Int, types: TypeArguments) -> MethodParameters:
     if decl_idx < 0 or declaration_has_generic_params(get_node(decl_idx)):
-        return MethodParameters(is_error: true)
+        return MethodParameters(is_error: true, may_be_method: decl_idx >= 0)
     # the types come from the signature's own module, not the caller's
     signature_scope := enter_signature_scope(decl_idx)
     tids := collect_function_param_types_with_subst(get_node(decl_idx), types.names, types.tids)

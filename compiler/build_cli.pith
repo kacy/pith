@@ -1,0 +1,231 @@
+# build_cli.pith — `pith build`, `pith run` and `pith test`
+#
+# this reads their arguments, asks the native program to compile (`pith compile`,
+# which has the code generators and the linker), runs what came out of it, and
+# reports how that ended.
+
+import std.c as c
+import std.fs as fs
+import std.os as os
+import std.os.path as paths
+import std.os.process as process
+import std.signal as signals
+
+extern "c":
+    fn signal(number: Int32, action: Pointer) -> Pointer
+    fn strsignal(number: Int32) -> Pointer
+
+# the two actions for a signal that aren't a handler
+DEFAULT_ACTION := 0
+IGNORE_ACTION := 1
+
+# the hash seed that the compiler runs with, so that it builds the same source
+# the same way every time. a program that it starts gets a random one.
+COMPILER_HASH_SEED := "compiler"
+
+# the settings that the native program makes for this one
+INTERNAL_SETTINGS := ["PITH_NATIVE", "PITH_FRONTEND_STARTED"]
+
+## what the arguments of `build`, `run` or `test` ask for.
+pub struct BuildRequest:
+    pub command: String
+    ## the source, or "" when the arguments name none
+    pub file: String
+    ## where `build` writes the executable, or "" for its usual place
+    pub output: String
+    pub release: Bool
+    ## what `test` tells the program: which tests to run, and how to report
+    pub settings: Map[String, String]
+
+fn unexpected_argument(command: String, argument: String) -> String:
+    if argument.starts_with("-") and argument.len() > 1:
+        return "unknown option '{argument}' for {command}"
+    return "{command} takes one file, and '{argument}' is a second one"
+
+## read the arguments that follow `command`. options and the file can come in any
+## order, and an argument that isn't known is an error.
+pub fn read_build_arguments(command: String, arguments: List[String]) -> BuildRequest!:
+    mut file := ""
+    mut output := ""
+    mut release := false
+    settings: Map[String, String] := {}
+    mut tags: List[String] := []
+    mut excluded_tags: List[String] := []
+    mut i := 0
+    while i < arguments.len():
+        argument := arguments[i]
+        i += 1
+        if argument == "--release":
+            release = true
+            continue
+        if command == "build" and argument == "-o":
+            if i == arguments.len():
+                fail "-o needs an output path"
+            if output != "":
+                fail "-o is given more than once"
+            output = arguments[i]
+            i += 1
+            continue
+        if command == "test" and argument == "--json":
+            settings["PITH_TEST_JSON"] = "1"
+            continue
+        (option, inline) := split_option(argument)
+        if command == "test" and ["--filter", "--tag", "--exclude-tag"].contains(option):
+            mut value := inline
+            if value == none:
+                value = arguments.get(i)
+                i += 1
+            if value == none:
+                fail "{option} needs a value"
+            text := value.unwrap_or("")
+            match option:
+                "--filter" => settings.insert("PITH_TEST_FILTER", text)
+                "--tag" => tags.push(text)
+                _ => excluded_tags.push(text)
+            continue
+        if file != "" or (argument.starts_with("-") and argument.len() > 1):
+            fail unexpected_argument(command, argument)
+        file = argument
+
+    if not tags.is_empty():
+        settings["PITH_TEST_TAGS"] = tags.join(",")
+    if not excluded_tags.is_empty():
+        settings["PITH_TEST_EXCLUDE_TAGS"] = excluded_tags.join(",")
+    return BuildRequest(command, file, output, release, settings)
+
+# `--filter=text` as the option and its value.
+fn split_option(argument: String) -> (String, String?):
+    at := argument.index_of("=")
+    if at < 0:
+        return (argument, none)
+    return (argument.substring(0, at), argument.substring(at + 1, argument.len()))
+
+## compile what was asked for with the native program at `native`, and run it if
+## the command is `run` or `test`. returns the status for this process to exit with.
+pub fn run_build_request(request: BuildRequest, native: String) -> Int!:
+    if request.command == "build":
+        output := if request.output != "": request.output else: default_output(request.file)!
+        return compile(request, native, output, []).run_attached()!
+    return compile_and_run(request, native)
+
+# the executable that `pith build` writes for a source: its path without the
+# `.pith`. without that ending, the output would replace the source.
+fn default_output(file: String) -> String!:
+    output := file.strip_suffix(".pith").unwrap_or("")
+    if output == "" or output.ends_with("/"):
+        fail "{file} does not end in .pith, so there is no default output name; pass -o <out>"
+    return output
+
+fn compile(request: BuildRequest, native: String, output: String, options: List[String]) -> process.Command:
+    release := if request.release: ["--release"] else: []
+    return process.command(native).args(["compile", request.file, output]).args(options).args(release)
+
+# build in a private directory that is removed again, however this ends.
+fn compile_and_run(request: BuildRequest, native: String) -> Int!:
+    dir := fs.make_temp_dir("pith_run_")!
+    keep := os.get_env("PITH_KEEP_RUN_ARTIFACTS") != none
+    if not keep:
+        watch_signals()!
+    status := compile_and_run_in(dir, request, native)
+    if not keep:
+        fs.remove_tree(dir)
+    return status!
+
+fn compile_and_run_in(dir: String, request: BuildRequest, native: String) -> Int!:
+    program := paths.join(dir, paths.stem(request.file))
+    options := if request.command == "test": ["--quiet", "--tests"] else: ["--quiet"]
+    compiled := run_to_end(compile(request, native, program, options), "the compiler", dir, false)!
+    if compiled != 0:
+        return compiled
+
+    for name in INTERNAL_SETTINGS:
+        os.unset_env(name)
+    if env("PITH_HASH_SEED") == COMPILER_HASH_SEED:
+        os.unset_env("PITH_HASH_SEED")
+    mut command := process.command(program)
+    for name, value in request.settings:
+        command = command.env(name, value)
+    # ctrl-c is for the program, and this process then reports how it ended
+    return run_to_end(command, request.file, dir, true)!
+
+# catch the signals that end this process, and the one for the end of a child, so
+# that a single wait sees them all. a signal that was ignored, as under `nohup`,
+# stays ignored.
+fn watch_signals() -> Bool!:
+    mut watched := [signals.child_ended()]
+    for number in signals.shutdown_signals():
+        if unsafe signal(Int32(number), Pointer(IGNORE_ACTION)).address() != IGNORE_ACTION:
+            watched.push(number)
+    signals.notify(watched)!
+    return true
+
+# run a command on this process's own streams, and return its status. a signal that
+# ends this process meanwhile removes `dir` first.
+fn run_to_end(command: process.Command, name: String, dir: String, takes_ctrl_c: Bool) -> Int!:
+    child := command.start_attached()!
+    while child.try_wait() == none:
+        caught := signals.wait_forever()
+        if caught < 0:
+            # the signals aren't watched
+            child.wait()
+        elif signals.shutdown_signals().contains(caught) and not (takes_ctrl_c and caught == signals.SIGINT):
+            end_with(caught, dir)
+    # a child that a signal ended has no exit code of its own, so say what happened.
+    # the status is the one that a shell reports.
+    if let number = child.signal():
+        # a compiler that was told to stop has nothing to report
+        if takes_ctrl_c or not signals.shutdown_signals().contains(number):
+            print_err("pith: {name} {crash_text(number)}")
+    return child.wait()
+
+# end this process the way that a signal would have, so that a shell sees the same.
+fn end_with(number: Int, dir: String):
+    # a linker that is still writing can make a removal fail
+    for _ in 0..20:
+        if fs.remove_tree(dir):
+            break
+        sleep(10)
+    unsafe signal(Int32(number), Pointer(DEFAULT_ACTION))
+    signals.raise_self(number)
+
+fn crash_text(number: Int) -> String:
+    # some systems end the description with the number again
+    description := unsafe c.text(strsignal(Int32(number))) catch "unknown"
+    return "crashed with signal {number} ({description.split(":")[0].to_lower()})"
+
+test "a source and its options are read in any order":
+    build := read_build_arguments("build", ["--release", "a.pith", "-o", "out dir/a"])!
+    assert_eq(build.file, "a.pith")
+    assert_eq(build.output, "out dir/a")
+    assert(build.release)
+    run := read_build_arguments("run", ["a.pith"])!
+    assert_eq(run.file, "a.pith")
+    assert(not run.release)
+    assert_eq(read_build_arguments("run", [])!.file, "")
+
+test "an argument that is not known is an error":
+    assert_eq(read_build_arguments("run", ["a.pith", "-o", "x"]).err, "unknown option '-o' for run")
+    assert_eq(read_build_arguments("build", ["--relase", "a.pith"]).err, "unknown option '--relase' for build")
+    assert_eq(read_build_arguments("build", ["a.pith", "b.pith"]).err, "build takes one file, and 'b.pith' is a second one")
+    assert_eq(read_build_arguments("build", ["a.pith", "-o"]).err, "-o needs an output path")
+    assert_eq(read_build_arguments("build", ["-o", "x", "-o", "y", "a.pith"]).err, "-o is given more than once")
+    assert_eq(read_build_arguments("test", ["a.pith", "--json=1"]).err, "unknown option '--json=1' for test")
+    assert_eq(read_build_arguments("test", ["a.pith", "--filter"]).err, "--filter needs a value")
+
+test "the options of test become settings of the program":
+    request := read_build_arguments("test", ["--tag", "fast", "a.pith", "--filter=two words", "--tag=net", "--json", "--exclude-tag", "slow"])!
+    assert_eq(request.file, "a.pith")
+    assert_eq(request.settings["PITH_TEST_FILTER"], "two words")
+    assert_eq(request.settings["PITH_TEST_TAGS"], "fast,net")
+    assert_eq(request.settings["PITH_TEST_EXCLUDE_TAGS"], "slow")
+    assert_eq(request.settings["PITH_TEST_JSON"], "1")
+    assert(read_build_arguments("test", ["a.pith"])!.settings.is_empty())
+    # an empty filter is a filter
+    assert_eq(read_build_arguments("test", ["a.pith", "--filter", ""])!.settings["PITH_TEST_FILTER"], "")
+
+test "the default output is the source without its ending":
+    assert_eq(default_output("dir/a.pith")!, "dir/a")
+    assert_eq(default_output("foo.pith/a.pith")!, "foo.pith/a")
+    assert(default_output("a.txt").is_err)
+    assert(default_output(".pith").is_err)
+    assert(default_output("dir/.pith").is_err)

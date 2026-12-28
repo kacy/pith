@@ -1,5 +1,4 @@
-//! What a signal such as Ctrl-C does to `pith` while it has a temporary
-//! directory, or a program of the user's that is running.
+//! What a signal such as Ctrl-C does to `pith` while it has a temporary directory.
 
 use std::ffi::c_void;
 use std::io::Read;
@@ -14,7 +13,6 @@ const SIGINT: i32 = 2;
 const SIGTERM: i32 = 15;
 const SIG_DFL: usize = 0;
 const SIG_IGN: usize = 1;
-const SIG_ERR: usize = usize::MAX;
 
 unsafe extern "C" {
     fn signal(sig: i32, handler: usize) -> usize;
@@ -86,26 +84,5 @@ fn remove_and_end(sig: i32) {
     unsafe {
         signal(sig, SIG_DFL);
         raise(sig);
-    }
-}
-
-/// While this lives, Ctrl-C interrupts the program that `pith run` started and
-/// not `pith`, which then reports how the program ended.
-pub(crate) struct IgnoreSigint(usize);
-
-impl IgnoreSigint {
-    /// Enter this only after `Command::spawn()`: a child inherits an ignored signal.
-    pub(crate) fn enter() -> Self {
-        // SAFETY: ignoring a signal is always allowed. `Drop` restores the action.
-        Self(unsafe { signal(SIGINT, SIG_IGN) })
-    }
-}
-
-impl Drop for IgnoreSigint {
-    fn drop(&mut self) {
-        if self.0 != SIG_ERR {
-            // SAFETY: the action is the one that `signal` returned.
-            unsafe { signal(SIGINT, self.0) };
-        }
     }
 }

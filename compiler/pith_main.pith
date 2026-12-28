@@ -1,47 +1,7 @@
-# pith_main.pith — self-hosted compiler CLI
+# pith_main.pith: the command line of pith. `print_help` lists its commands.
 #
-# usage:
-#   pith build <file.pith>      compile to native binary
-#   pith build <file> -o <out>  compile to the given output path
-#   pith run <file.pith>        compile and run
-#   pith test <file.pith>       run test declarations
-#   pith test <file> [--filter <substr>] [--tag <name>] [--exclude-tag <name>]
-#                    [--json]          flags are forwarded to the runner
-#   pith check <file.pith>      type check (human-readable output)
-#   pith check --json <file>  machine-readable diagnostics
-#   pith fmt <file.pith>...     format source code
-#   pith fmt --check <file>...  check if already formatted
-#   pith lint <file.pith>...    lint for convention violations
-#   pith lint --json <file>...  lint with JSON output
-#   pith doc <file.pith>        generate documentation
-#   pith doc <topic>            show docs/<topic>.md in the terminal
-#   pith doc <file.md>          show a markdown file in the terminal
-#   pith doc --json <file>    documentation as JSON
-#   pith doc --check <file>...  check all pub items documented, or for a
-#                             .md file that its pith code blocks type check
-#   pith doc search <query>   search stdlib docs
-#   pith package check        type check package root [--frozen] [--offline]
-#   pith package build        build package root [-o <out>] [--frozen] [--offline]
-#   pith package run          run package root [--frozen] [--offline]
-#   pith package test         run package root tests [--frozen] [--offline]
-#   pith package lint         lint package root
-#   pith package doc          generate package root documentation
-#   pith package deps         list dependencies, overrides, and status
-#   pith package add <src>    add a path, git, or tarball dependency
-#   pith package remove <n>   remove a dependency and prune pith.lock
-#   pith package lock         resolve dependency graph (MVS) and write pith.lock
-#   pith package update [n]   re-resolve tags/branches/versions in pith.lock
-#   pith package fetch        download and hash-verify locked dependencies
-#   pith package vendor       copy locked dependencies into .pith/vendor/
-#   pith package install      resolve, fetch, and write pith.lock [--refresh]
-#   pith package inspect [pkg] inspect current package or dependency
-#   pith package context [pkg] emit an agent-readable package summary
-#   pith new <name>           scaffold new package
-#   pith lsp                  run the language server over stdio
-#   pith lex <file.pith>        print token stream
-#   pith parse <file.pith>      print AST
-#   pith version              print version
-#   pith help                 print usage
+# this program checks, formats, documents and packages. for `build`, `run` and
+# `test` it asks the native program for an executable: see build_cli.pith.
 
 from lexer import lex_all
 from parser import parse_with_file, parser_diagnostics, parser_has_errors
@@ -56,9 +16,9 @@ from errors import render_diagnostics, render_diagnostics_for_path, render_diagn
 from docgen import doc_extract, doc_format, doc_format_json, doc_check, doc_search
 from doc_examples import check_examples
 from driver import dr_find_package_root
+from build_cli import read_build_arguments, run_build_request
 from package_cli import package_root_path, optional_package_root_path, package_verify_flags, package_verify_flags_at, cmd_package_deps, cmd_package_lock_with, cmd_package_update, cmd_package_fetch, cmd_package_vendor, cmd_package_install_with, cmd_package_add, cmd_package_remove, cmd_package_inspect, cmd_package_context, cmd_new
 from lsp_server import run_lsp_server
-import std.bytes as bytes
 import std.fs as fs
 import std.markdown as markdown
 import std.markdown.terminal as terminal
@@ -71,9 +31,8 @@ import std.term.tty as tty
 PITH_VERSION := "0.2.20"
 
 # ---------------------------------------------------------------
-# native backend passthrough
-# build/run/test still go through the Rust backend, but this CLI now forwards
-# those commands so the self-hosted binary is usable in bootstrap verification.
+# the native program, which has the code generators and the linker
+# ---------------------------------------------------------------
 
 # the directory holding this executable, from argv[0]: the path it was
 # started by, or the PATH entry that holds it when it was started by bare
@@ -147,92 +106,17 @@ fn native_backend_path() -> String:
     exit(1)
     return ""
 
-# true when `s` contains any ASCII control/whitespace character or any
-# Unicode White_Space codepoint that `exec`'s `split_whitespace` would
-# split into extra argv tokens.
-fn has_whitespace_or_control(s: String) -> Bool:
-    raw := bytes.from_string_utf8(s)
-    n := raw.len()
-    mut i := 0
-    while i < n:
-        b := raw[i]
-        if b <= 32 or b == 127:
-            return true
-        if b == 194 and i + 1 < n:
-            b1 := raw[i + 1]
-            if b1 == 133 or b1 == 160:
-                return true
-        elif b == 225 and i + 2 < n:
-            if raw[i + 1] == 154 and raw[i + 2] == 128:
-                return true
-        elif b == 226 and i + 2 < n:
-            b1 := raw[i + 1]
-            b2 := raw[i + 2]
-            if b1 == 128 and ((b2 >= 128 and b2 <= 138) or b2 == 168 or b2 == 169 or b2 == 175):
-                return true
-            if b1 == 129 and b2 == 159:
-                return true
-        elif b == 227 and i + 2 < n:
-            if raw[i + 1] == 128 and raw[i + 2] == 128:
-                return true
-        i += 1
-    return false
-
-# the backend is spawned without a shell, but `exec` splits its command
-# line on whitespace, so no argument can carry whitespace or be empty.
-# the guards below refuse such values rather than passing split tokens
-# down; the native cli takes such paths, and the runner reads every
-# selection flag from the environment too, which is the way to pass a
-# value with a space through this wrapper.
-fn backend_command(command: String, path: String, extra: List[String]) -> String:
-    if path.len() == 0 or has_whitespace_or_control(path):
-        if path.contains(" "):
-            print_err("error: self-hosted " + command + " cannot pass a path containing a space to the backend; run the native cli (target/release/pith " + command + ") for this path instead")
-        else:
-            print_err("error: self-hosted " + command + " cannot pass a path containing whitespace or control characters to the backend; run the native cli (target/release/pith " + command + ") for this path instead")
-        exit(1)
-    backend := native_backend_path()
-    if backend.len() == 0 or has_whitespace_or_control(backend):
-        if backend.contains(" "):
-            print_err("error: the native backend path " + backend + " contains a space, which self-hosted " + command + " cannot pass on; set PITH_NATIVE to a path without spaces")
-        else:
-            print_err("error: the native backend path " + backend + " contains whitespace or control characters, which self-hosted " + command + " cannot pass on; set PITH_NATIVE to a clean path")
-        exit(1)
-    mut parts := [backend, command, path]
-    for arg in extra:
-        if arg.len() == 0 or has_whitespace_or_control(arg):
-            if arg.contains(" "):
-                print_err("error: self-hosted " + command + " cannot pass an argument containing a space to the backend; pass the value through the environment instead")
-            else:
-                print_err("error: self-hosted " + command + " cannot pass an empty argument or one containing whitespace or control characters to the backend; pass the value through the environment instead")
-            exit(1)
-        parts.push(arg)
-    return parts.join(" ")
-
-# `exec` answers -1 when the backend could not be started at all, which
-# would otherwise surface as a bare exit status 255.
-fn run_backend_command(command: String, path: String, extra: List[String]) -> String!:
-    line := backend_command(command, path, extra)
-    status := exec(line)
-    if status == -1:
-        print_err("error: could not start the native backend: " + line)
-        exit(1)
-    if status != 0:
-        exit(status)
+# build, run or test the file that `arguments` name, or the package root when they
+# name none, and end with the status that it gives.
+fn cmd_build_run_or_test(command: String, arguments: List[String]) -> String!:
+    mut request := read_build_arguments(command, arguments)!
+    if request.file == "":
+        request.file = optional_package_root_path()
+        if request.file == "":
+            fail command + " requires a file argument"
+    _ok := enforce_package_env_flags(request.file)!
+    exit(run_build_request(request, native_backend_path())!)
     return ""
-
-# every argument after the path goes to the backend untouched, so `-o` on
-# build and `--filter`, `--tag`, `--exclude-tag` and `--json` on test mean the
-# same thing here as they do on the native cli, and an option the backend does
-# not take is refused there. the wrapper does not read them.
-fn cmd_build(path: String, extra: List[String]) -> String!:
-    return run_backend_command("build", path, extra)
-
-fn cmd_run(path: String, extra: List[String]) -> String!:
-    return run_backend_command("run", path, extra)
-
-fn cmd_test(path: String, extra: List[String]) -> String!:
-    return run_backend_command("test", path, extra)
 
 # ---------------------------------------------------------------
 # check command
@@ -460,11 +344,14 @@ fn paged(text: String) -> Bool:
         return false
     defer fs.remove(file)
     written := fs.write(file, text) catch false
-    if not written or has_whitespace_or_control(file):
+    if not written:
         return false
+    # the setting can have options, as in `less -S`
+    words := pager.split(" ").filter(fn(word: String) => word != "")
+    mut command := process.command(words[0]).args(words.slice(1, words.len())).arg(file)
     if env("LESS") == "":
-        _set := os.set_env("LESS", "FRX")
-    return exec(pager + " " + file) != -1
+        command = command.env("LESS", "FRX")
+    return command.run_attached().is_ok
 
 fn cmd_doc_search(query: String) -> String!:
     result := doc_search(query, ".")!
@@ -508,18 +395,11 @@ fn cmd_package_toolchain(action: String, tail: List[String]) -> String!:
                 exit(1)
         _ok := package_verify_flags(frozen, offline, PITH_VERSION)!
         return cmd_check(root, json_out)
-    if action == "build":
+    if action == "build" or action == "run" or action == "test":
         _ok := package_verify_flags(frozen, offline, PITH_VERSION)!
-        _set := os.set_env("PITH_PKG_ENV_VERIFIED", "1")
-        return cmd_build(root, rest)
-    if action == "run":
-        _ok := package_verify_flags(frozen, offline, PITH_VERSION)!
-        _set := os.set_env("PITH_PKG_ENV_VERIFIED", "1")
-        return cmd_run(root, rest)
-    if action == "test":
-        _ok := package_verify_flags(frozen, offline, PITH_VERSION)!
-        _set := os.set_env("PITH_PKG_ENV_VERIFIED", "1")
-        return cmd_test(root, rest)
+        rest.insert(0, root)
+        request := read_build_arguments(action, rest)!
+        exit(run_build_request(request, native_backend_path())!)
     if action == "lint":
         mut json_out := false
         for arg in rest:
@@ -678,53 +558,76 @@ fn cmd_parse(path: String) -> String!:
 # ---------------------------------------------------------------
 
 fn print_version():
-    print("pith " + PITH_VERSION + " (self-hosted)")
+    print("pith " + PITH_VERSION)
 
 fn print_help():
-    print("pith — the pith programming language compiler")
+    print("pith, the compiler and tools of the Pith programming language")
     print("")
     print("usage: pith <command> [options] [file]")
     print("")
     print("commands:")
-    print("  build <file.pith>        compile to native binary")
-    print("    [-o <out>]             write the executable to <out>")
-    print("  run <file.pith>          compile and run")
-    print("  test <file.pith>         run test declarations")
+    print("  build [file.pith]         compile to a native binary")
+    print("    [-o <out>]              write it to <out>")
+    print("  run [file.pith]           compile and run")
+    print("  test [file.pith]          run the test declarations")
     print("    [--filter <substr>] [--tag <name>] [--exclude-tag <name>] [--json]")
-    print("  check <file.pith>        type check (human-readable)")
-    print("  check --json <file>    type check (JSON output)")
-    print("  fmt <file.pith>...       format source code")
-    print("  fmt --check <file>...  check formatting")
-    print("  lint <file.pith>...      lint for conventions")
-    print("  lint --json <file>...  lint (JSON output)")
-    print("  doc <file.pith>          generate documentation")
-    print("  doc --json <file>      documentation (JSON output)")
-    print("  doc --check <file>...  check all pub items documented, or the pith code in a .md file")
-    print("  doc <topic>            show a guide from docs/ in the terminal, such as markdown")
-    print("  doc <file.md>          show a markdown file in the terminal")
-    print("  doc search <query>     search stdlib documentation")
-    print("  package check          type check package root [--frozen] [--offline]")
-    print("  package build          build package root [-o <out>] [--release] [--frozen] [--offline]")
-    print("  package run            run package root [--frozen] [--offline]")
-    print("  package test           run package root tests [--frozen] [--offline]")
-    print("  package lint           lint package root")
-    print("  package doc            generate package root documentation")
-    print("  package deps           list package dependencies")
-    print("  package add <src>      add a path, git, or tarball dependency")
-    print("  package remove <name>  remove a dependency and update pith.lock")
-    print("  package lock           resolve dependencies and write pith.lock [--frozen] [--offline]")
-    print("  package update [name]  re-resolve tags/branches/versions in pith.lock")
-    print("  package fetch          download and verify locked packages [--frozen] [--offline]")
-    print("  package vendor         copy locked packages into .pith/vendor/")
-    print("  package install        fetch dependencies and write pith.lock [--refresh]")
-    print("  package inspect [pkg]  inspect current package or dependency")
-    print("  package context [pkg]  emit agent-readable package context")
-    print("  new <name>             scaffold new package")
-    print("  lsp                    run the language server over stdio")
-    print("  lex <file.pith>          print token stream")
-    print("  parse <file.pith>        print AST")
-    print("  version                print version")
-    print("  help                   print this help")
+    print("    [--release]             for build, run and test: compile with LLVM, for faster")
+    print("                            programs and slower builds. needs LLVM 19 or later")
+    print("  check [file.pith]         type check")
+    print("    [--json]                print the diagnostics as JSON")
+    print("  fmt <file.pith>...        format source code")
+    print("    [--check]               only say which files are not formatted")
+    print("  lint <file.pith>...       lint for conventions")
+    print("    [--json]                print the findings as JSON")
+    print("  doc <file.pith>           generate documentation")
+    print("    [--json]                print it as JSON")
+    print("  doc --check <file>...     check that all pub items are documented, or the pith")
+    print("                            code in a .md file")
+    print("  doc <topic>               show a guide from docs/, such as markdown")
+    print("  doc <file.md>             show a markdown file")
+    print("  doc search <query>        search the documentation of the standard library")
+    print("  new <name>                create a new package")
+    print("  package check             type check the package root")
+    print("  package build             build the package root [-o <out>] [--release]")
+    print("  package run               run the package root [--release]")
+    print("  package test              run the tests of the package root")
+    print("  package lint              lint the package root")
+    print("  package doc               generate documentation for the package root")
+    print("  package deps              list the dependencies")
+    print("  package add <src>         add a path, git, or tarball dependency")
+    print("  package remove <name>     remove a dependency and update pith.lock")
+    print("  package lock              resolve the dependencies and write pith.lock")
+    print("  package update [name]     resolve tags, branches and versions in pith.lock again")
+    print("  package fetch             download and verify the locked packages")
+    print("  package vendor            copy the locked packages into .pith/vendor/")
+    print("  package install           fetch the dependencies and write pith.lock [--refresh]")
+    print("  package inspect [pkg]     show this package or a dependency")
+    print("  package context [pkg]     print a summary of a package for tools to read")
+    print("    [--frozen] [--offline]  for package commands: like PITH_FROZEN and PITH_OFFLINE")
+    print("  lsp                       run the language server over stdio")
+    print("  lex <file.pith>           print the tokens")
+    print("  parse <file.pith>         print the syntax tree")
+    print("  build-ir <file.ir> <out>  compile the IR that PITH_DUMP_IR wrote")
+    print("  version                   print the version")
+    print("  help                      print this help")
+    print("")
+    print("build, run, test and check take the root that pith.toml names when no file is given")
+    print("")
+    print("environment:")
+    print("  PITH_HOME                 the toolchain directory, which holds std (default: the one")
+    print("                            this program is in)")
+    print("  PITH_CACHE_DIR            where packages are cached (default: ~/.cache/pith/pkg)")
+    print("  PITH_FROZEN               1 to fail when pith.lock is not up to date")
+    print("  PITH_OFFLINE              1 to never use the network")
+    print("  PITH_BACKEND              the backend without --release: cranelift, or llvm as with")
+    print("                            --release (default: cranelift)")
+    print("  PITH_CPU                  native to compile for the CPU of this machine only")
+    print("                            (default: baseline, any CPU of this architecture)")
+    print("  PITH_HASH_SEED            a number that fixes the order maps and sets iterate in")
+    print("                            (default: random per run)")
+    print("  PITH_DUMP_IR              a file to write the IR of the program to")
+    print("  PITH_SELF_HOST            another build of this program")
+    print("  PITH_IR_DRIVER            another build of the program that emits the IR")
 
 # ---------------------------------------------------------------
 # CLI entry point
@@ -879,88 +782,18 @@ fn run_cli() -> String!:
         exit(run_lsp_server(PITH_VERSION))
         return ""
 
-    if command == "build":
-        mut tail := a.slice(2, a.len())
-        mut build_file := ""
-        mut build_flags: List[String] := []
-        mut bi := 0
-        while bi < tail.len():
-            if tail[bi] == "-o":
-                build_flags.push(tail[bi])
-                if bi + 1 < tail.len():
-                    build_flags.push(tail[bi + 1])
-                bi += 2
-            elif build_file.len() == 0 and not tail[bi].starts_with("-"):
-                build_file = tail[bi]
-                bi += 1
-            else:
-                build_flags.push(tail[bi])
-                bi += 1
-        if build_file.len() == 0:
-            build_file = optional_package_root_path()
-            if build_file.len() == 0:
-                print_err("usage: pith build <file.pith> [-o <out>]")
-                exit(1)
-        _ok := enforce_package_env_flags(build_file)!
-        _result := cmd_build(build_file, build_flags)!
-        return ""
+    if command == "build" or command == "run" or command == "test":
+        return cmd_build_run_or_test(command, a.slice(2, a.len()))
 
-    if command == "run":
+    if command == "lex" or command == "parse":
         if a.len() < 3:
-            pkg_root := optional_package_root_path()
-            if pkg_root.len() > 0:
-                _ok := enforce_package_env_flags(pkg_root)!
-                _result := cmd_run(pkg_root, [])!
-                return ""
-            print_err("usage: pith run <file.pith>")
+            print_err("usage: pith " + command + " <file.pith>")
             exit(1)
-        _ok := enforce_package_env_flags(a[2])!
-        _result := cmd_run(a[2], a.slice(3, a.len()))!
-        return ""
+        return if command == "lex": cmd_lex(a[2]) else: cmd_parse(a[2])
 
-    if command == "test":
-        mut tail := a.slice(2, a.len())
-        mut test_file := ""
-        mut test_flags: List[String] := []
-        mut ti := 0
-        while ti < tail.len():
-            if tail[ti] == "--filter" or tail[ti] == "--tag" or tail[ti] == "--exclude-tag":
-                test_flags.push(tail[ti])
-                if ti + 1 < tail.len():
-                    test_flags.push(tail[ti + 1])
-                ti += 2
-            elif test_file.len() == 0 and not tail[ti].starts_with("-"):
-                test_file = tail[ti]
-                ti += 1
-            else:
-                test_flags.push(tail[ti])
-                ti += 1
-        if test_file.len() == 0:
-            test_file = optional_package_root_path()
-            if test_file.len() == 0:
-                print_err("usage: pith test <file.pith>")
-                exit(1)
-        _ok := enforce_package_env_flags(test_file)!
-        _result := cmd_test(test_file, test_flags)!
-        return ""
-
-    if a.len() < 3:
-        print("usage: pith " + command + " <file.pith>")
-        exit(1)
-
-    path := a[2]
-
-    if command == "lex":
-        _result := cmd_lex(path)!
-
-    elif command == "parse":
-        _result := cmd_parse(path)!
-
-    else:
-        print("unknown command: " + command)
-        print_help()
-        exit(1)
-
+    print_err("unknown command: " + command)
+    print_help()
+    exit(1)
     return ""
 
 # an error that nothing below handled fails the command with a message
@@ -972,30 +805,10 @@ fn main():
         print_err("error: " + result.err)
         exit(1)
 
-test "PKG-C12 and CHK-H3: backend lookup ignores CWD and rejects all whitespace or control chars":
-    for cand in native_backend_candidates():
-        assert(cand != "./target/release/pith")
-        assert(cand != "../target/release/pith")
-    assert(has_whitespace_or_control("a b"))
-    assert(has_whitespace_or_control("a\tb"))
-    assert(has_whitespace_or_control("a\nb"))
-    assert(has_whitespace_or_control("a\rb"))
-    assert(has_whitespace_or_control("a" + chr(11) + "b"))
-    assert(has_whitespace_or_control("a" + chr(12) + "b"))
-    assert(has_whitespace_or_control("a" + chr(127) + "b"))
-    # Unicode NBSP (C2 A0) and Ideographic Space (E3 80 80)
-    nbsp_buf := bytes.buffer()
-    nbsp_buf.write_byte(194)!
-    nbsp_buf.write_byte(160)!
-    nbsp := bytes.to_string_utf8(nbsp_buf.take_bytes())!
-    ideo_buf := bytes.buffer()
-    ideo_buf.write_byte(227)!
-    ideo_buf.write_byte(128)!
-    ideo_buf.write_byte(128)!
-    ideo := bytes.to_string_utf8(ideo_buf.take_bytes())!
-    assert(has_whitespace_or_control("x" + nbsp + "y"))
-    assert(has_whitespace_or_control("x" + ideo + "y"))
-    assert(not has_whitespace_or_control("plain_arg-1.2/foo"))
+test "the native program is never looked for in the working directory":
+    for candidate in native_backend_candidates():
+        assert(candidate != "./target/release/pith")
+        assert(candidate != "../target/release/pith")
 
     repo_root := os_getcwd()
     pith_main_bin := paths.join(repo_root, "compiler/pith_main")
@@ -1018,13 +831,17 @@ test "PKG-C12 and CHK-H3: backend lookup ignores CWD and rejects all whitespace 
     assert_eq(b_res.status, 0)
     assert(not file_exists(marker))
 
-    # CHK-H3: tab and Unicode NBSP arguments must be refused
-    tab_res := process.command(pith_main_bin).args(["test", src, "--filter", "a\tb"]).cwd(tmp).output()!
-    assert(tab_res.status != 0)
-    assert(tab_res.stderr.contains("whitespace"))
-    nbsp_res := process.command(pith_main_bin).args(["test", src, "--filter", "a" + nbsp + "b"]).cwd(tmp).output()!
-    assert(nbsp_res.status != 0)
-    assert(nbsp_res.stderr.contains("whitespace"))
+    # a path and an argument reach the program as they are, whatever is in them
+    spaced := paths.join(tmp, "a \"b\"\t$c")
+    assert(fs.make_dirs(spaced))
+    tests := paths.join(spaced, "two words.pith")
+    assert(fs.write(tests, "test \"a  b\":\n    assert(true)\n\ntest \"a b\":\n    assert(true)\n")!)
+    tested := process.command(pith_main_bin).args(["test", tests, "--filter", "a  b"]).cwd(tmp).output()!
+    assert_eq(tested.status, 0)
+    assert(tested.stdout.contains("1 passed"))
+    built := process.command(pith_main_bin).args(["build", tests, "-o", paths.join(spaced, "out put")]).cwd(tmp).output()!
+    assert_eq(built.status, 0)
+    assert(file_exists(paths.join(spaced, "out put")))
 
 test "PKG-C13, PKG-C15, and CHK-H6: frozen env enforcement, deep package isolation, and trusted std/bytes":
     repo_root := os_getcwd()

@@ -1,5 +1,6 @@
-//! Two parts of this toolchain are Pith programs that it runs: the LLVM backend and
-//! the count checker. This finds them, and builds them in a checkout.
+//! Three parts of this toolchain are Pith programs that it runs: the command line,
+//! the LLVM backend and the count checker. This finds them, and builds them in a
+//! checkout.
 
 use crate::toolchain::{checkout_root, installed_lib, program_from_env};
 use std::path::{Path, PathBuf};
@@ -12,25 +13,38 @@ pub(crate) struct PithProgram {
     sources: &'static str,
     /// The setting that names another build of it.
     setting: &'static str,
-    /// The setting that selects the version in Rust.
-    rust_setting: &'static str,
+    /// What to do in an install that doesn't have it.
+    without: &'static str,
+    /// Whether to build it again when its sources change. For the command line that
+    /// would mean that no command works while a change to the compiler is wrong.
+    follows_sources: bool,
 }
+
+pub(crate) const FRONTEND: PithProgram = PithProgram {
+    name: "pith_main",
+    sources: "compiler",
+    setting: "PITH_SELF_HOST",
+    without: "Set PITH_SELF_HOST to its path",
+    follows_sources: false,
+};
 
 pub(crate) const LLVM_DRIVER: PithProgram = PithProgram {
     name: "llvm_driver",
     sources: "backend/llvm/pith",
     setting: "PITH_LLVM_DRIVER",
-    rust_setting: "PITH_BACKEND=llvm-rust",
+    without: "PITH_BACKEND=llvm-rust works without it",
+    follows_sources: true,
 };
 
 pub(crate) const COUNT_CHECKER: PithProgram = PithProgram {
     name: "count_checker",
     sources: "backend/shared/pith",
     setting: "PITH_COUNT_CHECKER",
-    rust_setting: "PITH_COUNT_CHECKER=rust",
+    without: "PITH_COUNT_CHECKER=rust works without it",
+    follows_sources: true,
 };
 
-/// The package that both read the IR with.
+/// The package that the last two read the IR with.
 const SHARED_SOURCES: &str = "backend/ir";
 
 impl PithProgram {
@@ -45,10 +59,11 @@ impl PithProgram {
         }
         let root = checkout_root().filter(|root| root.join(self.sources).is_dir());
         let Some(root) = root else {
-            return Err(format!("{} is not in this install. {} works without it", self.name, self.rust_setting));
+            return Err(format!("{} is not in this install. {}", self.name, self.without));
         };
         let program = root.join(self.sources).join(self.name);
-        if is_stale(&program, &[root.join(self.sources), root.join(SHARED_SOURCES)]) {
+        let stale = || is_stale(&program, &[root.join(self.sources), root.join(SHARED_SOURCES)]);
+        if !program.exists() || self.follows_sources && stale() {
             build(&program).map_err(|e| format!("could not build {}: {e}", program.display()))?;
         }
         Ok(program)
@@ -87,7 +102,7 @@ fn build(program: &Path) -> Result<(), String> {
             command.env_remove(&*name);
         }
     }
-    let done = command.arg("build").arg(&source).arg("-o").arg(&unfinished).output();
+    let done = command.arg("compile").arg(&source).arg(&unfinished).output();
     let _ = fs::remove_file(format!("{}.o", unfinished.display()));
     let done = done.map_err(|e| e.to_string())?;
     if !done.status.success() {

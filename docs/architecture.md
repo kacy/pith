@@ -16,7 +16,7 @@ and produces faster code. `pith build --release` uses LLVM.
 | `backend/llvm/pith/` | Pith | the LLVM backend: it writes LLVM modules as text and runs the LLVM tools |
 | `backend/llvm/src/` | Rust | the same LLVM backend in Rust, and what tells the Pith one about the runtime |
 | `runtime/` | Rust | the runtime library linked into every program, and its ABI tables in `runtime/abi/` |
-| `cli/` | Rust | the `pith` command |
+| `cli/` | Rust | the native program: it starts the command line, which is `compiler/pith_main`, and it compiles and links |
 | `std/` | Pith | the standard library |
 
 `backend/shared` must not depend on either code generator. Code that needs a
@@ -80,7 +80,7 @@ scheduling, storage, syscall-facing helpers, and code generation.
 - **Import driver & pipeline**: `compiler/driver.pith` (import graph, manifest/stdlib discovery, source overlays), `compiler/check_pipeline.pith` (reusable lex → parse → import → check pipeline with incremental closure cache)
 - **Type checker**: `compiler/checker.pith` (core expression/statement checking), `compiler/checker_tables.pith`, `compiler/checker_builtins.pith`, `compiler/checker_modules.pith`, `compiler/checker_interfaces.pith`, `compiler/checker_methods.pith`, `compiler/checker_type_intern.pith`, `compiler/checker_guards.pith`, `compiler/checker_equality.pith`, `compiler/checker_exhaustiveness.pith`, `compiler/checker_diagnostics.pith`, `compiler/scope.pith`, `compiler/types.pith`, `compiler/return_paths.pith`
 - **Concurrency & sharing safety**: `compiler/program_graph.pith` (shared call graph built once per check), `compiler/sharing_lint.pith` (orchestrator), `compiler/sharing_globals.pith`, `compiler/sharing_closures.pith`, `compiler/sharing_alias.pith`, `compiler/lock_order.pith`
-- **CLI & developer tools**: `compiler/pith_main.pith`, `compiler/linter.pith`, `compiler/formatter.pith`, `compiler/docgen.pith`, `compiler/doc_examples.pith`, package manager (`compiler/package_manifest.pith` shared with `driver.pith`, `package_manifest_edit.pith`, `package_semver.pith`, `package_fetch.pith`, `package_resolve.pith`, `package_cli.pith`), and `compiler/lsp_{server,state,features,navigation,tokens}.pith`
+- **CLI & developer tools**: `compiler/pith_main.pith` (the command line), `compiler/build_cli.pith` (`build`, `run` and `test`), `compiler/linter.pith`, `compiler/formatter.pith`, `compiler/docgen.pith`, `compiler/doc_examples.pith`, package manager (`compiler/package_manifest.pith` shared with `driver.pith`, `package_manifest_edit.pith`, `package_semver.pith`, `package_fetch.pith`, `package_resolve.pith`, `package_cli.pith`), and `compiler/lsp_{server,state,features,navigation,tokens}.pith`
 
 ### 2. Self-hosted IR emitter (`compiler/ir_*.pith`)
 
@@ -105,7 +105,7 @@ lower layer needs to invoke expression lowering:
 - **IR instructions in Pith (`backend/ir/ir.pith`)**: the `Instruction` enum, its reader, and which registers each instruction reads and writes. Both Pith programs depend on it as a package
 - **Static count checker (`backend/shared/pith/`)**: `count_checker.pith` (the program), `marked_ir.pith` & `facts.pith` (what it reads), `blocks.pith`, `balance.pith` with `function_check`, `domain`, `transfer`, `boundaries` & `join`, `borrows.pith` with `writes`, `untagged_stores.pith`, `report.pith`
 - **Static count checker in Rust (`backend/shared/src/count_check/`)**: `ir.rs`, `cfg.rs`, `domain.rs`, `balance/{mod,canon,transfer}.rs`, `borrows.rs` with `writes.rs`, `untagged_stores.rs`, `report.rs`, and `handoff.rs` (writes the files that the Pith version reads)
-- **Native CLI (`cli/src/`)**: `main.rs`, `args.rs`, `commands.rs`, `driver.rs` (`ir_driver` discovery, ABI staleness & bootstrap seed handling), `pith_program.rs` (finds and builds the LLVM backend and the count checker, which are Pith programs), `count_check.rs` (`PITH_CHECK_COUNTS`), `pipeline.rs` (object emission & linking), `toolchain.rs`, `temp_run.rs`
+- **Native program (`cli/src/`)**: `main.rs` (`compile`, `build-ir`, and starting `pith_main` for everything else), `driver.rs` (`ir_driver` discovery, ABI staleness & bootstrap seed handling), `pith_program.rs` (finds and builds the command line, the LLVM backend and the count checker, which are Pith programs), `count_check.rs` (`PITH_CHECK_COUNTS`), `pipeline.rs` (object emission & linking), `toolchain.rs`, `temp_run.rs`
 
 ### 4. Rust runtime & ABI (`runtime/`, `runtime/abi/`)
 
@@ -160,17 +160,17 @@ If a change only affects object output or linking, it belongs in `backend/`.
 
 ### Change CLI or language server behavior
 
-- Self-hosted CLI: `compiler/pith_main.pith`
-- Native backend CLI: `cli/src/`
+- Commands and their options: `compiler/pith_main.pith`, and `compiler/build_cli.pith` for `build`, `run` and `test`
+- Compiling to an executable: `cli/src/`
 - Language server: `compiler/lsp_{server,state,features,navigation,tokens}.pith` and `std/lsp/{transport,protocol}.pith`
 
 ## Mental model for new contributors
 
 Start at the CLI entry point, then follow one command end to end:
 
-1. `cli/src/main.rs` → `commands.rs` → `pipeline.rs`
-2. `compiler/pith_main.pith` → `check_pipeline.pith`
-3. `compiler/driver.pith` → `checker.pith` → `sharing_lint.pith`
+1. `compiler/pith_main.pith` → `check_pipeline.pith`
+2. `compiler/driver.pith` → `checker.pith` → `sharing_lint.pith`
+3. `compiler/build_cli.pith` → `cli/src/main.rs` → `pipeline.rs`
 4. `compiler/ir_driver.pith` → `ir_module_emit.pith` → `backend/cranelift/src/ir_consumer/module.rs`
 
 That path shows the full compiler lifecycle across every layer with minimal noise.

@@ -179,16 +179,6 @@ fn cranelift_object(ir_text: &str) -> Result<(Vec<u8>, usize), String> {
     Ok((bytes, funcs.len()))
 }
 
-/// The executable `pith build` writes for `path`: the path without its
-/// trailing `.pith`. Only the last extension goes, so a directory named
-/// `foo.pith` keeps its name. None when nothing would be left of the file
-/// name, or when there is no `.pith` to strip and the output would
-/// overwrite the source.
-pub(crate) fn default_exe_path(path: &str) -> Option<&str> {
-    path.strip_suffix(".pith")
-        .filter(|stem| !stem.is_empty() && !stem.ends_with('/'))
-}
-
 /// Write an object file to `obj_path` and link it into `exe_path`.
 pub(crate) fn write_object_and_link(
     object: &Object,
@@ -200,13 +190,6 @@ pub(crate) fn write_object_and_link(
     fs::write(obj_path, &object.bytes).map_err(|e| format!("Error writing object: {}", e))?;
     build_executable(obj_path, &object.libraries, exe_path)
         .map_err(|e| format!("Error linking {}: {}", exe_path, e))
-}
-
-/// Write an object file, link it into `exe_path`, and announce the created output.
-pub(crate) fn write_and_link(object: &Object, obj_path: &str, exe_path: &str) -> Result<(), String> {
-    write_object_and_link(object, obj_path, exe_path)?;
-    eprintln!("Created: {}", exe_path);
-    Ok(())
 }
 
 /// Compile through the LLVM backend, which works in files. It has a

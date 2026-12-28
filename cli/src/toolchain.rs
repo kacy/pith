@@ -71,16 +71,6 @@ pub(crate) fn apply_compiler_env(command: &mut Command) {
     }
 }
 
-/// The environment for running a program that was just built: `PITH_HOME`, and
-/// not the compiler's hash seed, which this process has when the self-hosted
-/// front end started it.
-pub(crate) fn apply_program_env(command: &mut Command) {
-    apply_pith_home(command);
-    if env::var("PITH_HASH_SEED").as_deref() == Ok(COMPILER_HASH_SEED) {
-        command.env_remove("PITH_HASH_SEED");
-    }
-}
-
 /// The trusted compiler directories that may hold the ir driver, the
 /// self-hosted compiler and the seed: only the checkout this binary was built
 /// in (never untrusted CWD `./compiler` or `../compiler`). Callers that need
@@ -108,28 +98,6 @@ pub(crate) fn program_from_env(name: &str) -> Result<Option<String>, String> {
     }
 }
 
-/// Find the self-hosted compiler executable.
-pub(crate) fn find_self_hosted_compiler() -> Result<String, String> {
-    if let Some(path) = program_from_env("PITH_SELF_HOST")? {
-        return Ok(path);
-    }
-    if let Some(path) = installed_lib("pith_main") {
-        return Ok(path);
-    }
-
-    let candidates: Vec<String> = compiler_dirs()
-        .iter()
-        .map(|dir| format!("{}/pith_main", dir))
-        .collect();
-    if let Some(found) = candidates.iter().find(|c| Path::new(c).exists()) {
-        return Ok(found.clone());
-    }
-    Err(format!(
-        "self-hosted compiler not found; tried {}. Build it with `make self-host`, or set PITH_SELF_HOST to its path",
-        candidates.join(", ")
-    ))
-}
-
 /// Guard a file path passed to a subprocess against leading `-` option injection.
 pub(crate) fn safe_arg_path(path: &str) -> String {
     if path.starts_with('-') {
@@ -137,32 +105,4 @@ pub(crate) fn safe_arg_path(path: &str) -> String {
     } else {
         path.to_string()
     }
-}
-
-/// Run a self-hosted compiler subcommand (`parse` or `lex`) on `path` and
-/// capture its stdout.
-pub(crate) fn run_frontend_capture(subcommand: &str, path: &str) -> Result<String, String> {
-    let compiler = find_self_hosted_compiler()?;
-    let safe_path = safe_arg_path(path);
-
-    let mut cmd = Command::new(&compiler);
-    apply_compiler_env(&mut cmd);
-    let output = cmd
-        .args([subcommand, safe_path.as_str()])
-        .output()
-        .map_err(|e| format!("Failed to run compiler: {}", e))?;
-
-    if !output.status.success() {
-        if subcommand == "lex" {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(format!("Lex error: {}", stderr));
-        }
-        let combined = combined_output(&output);
-        if combined.trim().is_empty() {
-            return Err("Parse error".to_string());
-        }
-        return Err(combined);
-    }
-
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }

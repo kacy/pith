@@ -1,11 +1,11 @@
-//! Private 0o700 temporary build directory (RAII) and child exit-status
-//! formatting for `pith run` and `pith test`.
+//! Private 0o700 temporary directories (RAII) and what to say about a program that
+//! failed.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 /// A private temporary build directory removed automatically on drop, and when a
-/// signal such as Ctrl-C ends the process, unless `keep` is set (`PITH_KEEP_RUN_ARTIFACTS`, `PITH_LLVM_KEEP`).
+/// signal such as Ctrl-C ends the process, unless `keep` is set (`PITH_LLVM_KEEP`).
 pub(crate) struct TempBuildDir {
     path: PathBuf,
     keep: bool,
@@ -36,8 +36,8 @@ impl Drop for TempBuildDir {
     }
 }
 
-/// A new directory under `parent` that only this user can enter, for
-/// `pith run`, `pith test` and the LLVM backend to build in. The name carries
+/// A new directory under `parent` that only this user can enter, for the LLVM
+/// backend to build in. The name carries
 /// a random part, and creating the directory fails when anything exists at the
 /// path, a symlink included, so nothing planted in a shared temp directory is
 /// followed or overwritten, and other users cannot reach the object and
@@ -66,15 +66,6 @@ pub(crate) fn create_private_dir(parent: &Path) -> std::io::Result<PathBuf> {
             Err(e) => return Err(e),
         }
     }
-}
-
-pub(crate) fn run_temp_paths(dir: &Path, source_path: &str) -> (PathBuf, PathBuf) {
-    let stem = Path::new(source_path).file_stem().unwrap_or("main".as_ref());
-    let exe_path = dir.join(stem);
-    // Append `.o` instead of replacing extension so `<name>.o.pith` never
-    // collides with `exe_path == obj_path`.
-    let obj_path = dir.join(format!("{}.o", stem.to_string_lossy()));
-    (exe_path, obj_path)
 }
 
 pub(crate) fn describe_exit(status: &std::process::ExitStatus) -> String {
@@ -119,26 +110,5 @@ pub(crate) fn describe_exit(status: &std::process::ExitStatus) -> String {
     match status.code() {
         Some(c) => format!("failed with exit code {}", c),
         None => "failed".to_string(),
-    }
-}
-
-/// The status `pith run` and `pith test` exit with when the program failed.
-/// A program that exited passes its code through. One killed by a signal
-/// has no code and would otherwise leave a bare exit 1 with nothing said,
-/// so this names the signal on stderr and exits with 128 plus its number,
-/// the status a shell reports for it.
-pub(crate) fn child_exit_code(path: &str, status: &std::process::ExitStatus) -> i32 {
-    if let Some(code) = status.code() {
-        return code;
-    }
-    eprintln!("pith: {} {}", path, describe_exit(status));
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        128 + status.signal().unwrap_or(0)
-    }
-    #[cfg(not(unix))]
-    {
-        1
     }
 }

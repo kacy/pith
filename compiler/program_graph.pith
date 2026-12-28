@@ -571,6 +571,28 @@ fn impl_interface_and_target(impl_node: Node) -> List[String]:
         return ["", iface]
     return [iface, target]
 
+# the methods of each `impl T:` that have the name of a default method, by "T.method"
+fn methods_named_as_defaults(roots: List[Int], defaults: Map[String, List[Int]]) -> Map[String, List[Int]]:
+    mut names: Set[String] := {}
+    for _, of_interface in defaults:
+        for d_idx in of_interface:
+            names.add(get_node(d_idx).value)
+    mut methods: Map[String, List[Int]] := {}
+    for r in roots:
+        for child in get_node(r).children:
+            tn := get_node(unwrap_pub(child))
+            if tn.kind != "impl_decl":
+                continue
+            pair := impl_interface_and_target(tn)
+            if pair[0] != "":
+                continue
+            for mc in tn.children:
+                m_idx := unwrap_pub(mc)
+                mn := get_node(m_idx)
+                if mn.kind == "fn_decl" and names.contains(mn.value):
+                    methods.get_or_insert("{pair[1]}.{mn.value}", []).push(m_idx)
+    return methods
+
 fn collect_iface_metadata(
     roots: List[Int],
     iface_decl_methods: Map[Int, Bool],
@@ -613,6 +635,7 @@ fn collect_iface_metadata(
                     iface_defaults_by_name.insert(iname, defaults)
         free_fns_by_module.insert(mod_i, mfree)
 
+    own_methods := methods_named_as_defaults(roots, iface_defaults_by_name)
     for r in roots:
         for child in get_node(r).children:
             top := unwrap_pub(child)
@@ -632,6 +655,8 @@ fn collect_iface_metadata(
                     if iface_defaults_by_name.contains_key(iface):
                         for d_idx in iface_defaults_by_name[iface]:
                             list.push(d_idx)
+                            # the type's own method of that name takes the default's place
+                            list.extend(own_methods.get_default("{target}.{get_node(d_idx).value}", []))
                     iface_impls_by_type.insert(target, list)
 
 fn mark_type_reached(

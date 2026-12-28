@@ -55,6 +55,8 @@ pub struct Writes:
     ## the fields that the module writes in a struct that already exists. none when a
     ## store does not say which field it writes.
     written_fields: Set[String]? = none
+    ## what `evicts_from` said of each call
+    evictions: Map[String, Int] = {}
 
 ## look through a whole module.
 pub fn find_writes(facts: Facts, ir: MarkedIr) -> Writes:
@@ -95,18 +97,6 @@ fn has_plain_fields(facts: Facts, callee: String) -> Bool:
 ## the text up to the first `mark`.
 fn until(text: String, mark: String) -> String:
     return if let parts = text.split_once(mark): parts.0 else: text
-
-## where a runtime call can take a value out of a container, apart from what the
-## destructor of that value does.
-pub fn evicts_from(facts: Facts, callee: String) -> Int:
-    # a byte buffer holds no counted value
-    if callee.starts_with("byte_buffer_") or not facts.is_evicting(callee):
-        return 0
-    return match callee.strip_prefix("pith_").unwrap_or(callee):
-        name if name.starts_with("list_") => LIST
-        name if name.starts_with("map_") or name.starts_with("set_") => MAP
-        name if name.starts_with("tls_set") => FIELD
-        _ => ANYWHERE
 
 ## the kind of each register in a function, where the ir says it.
 fn register_kinds(ir: MarkedIr, function: Function) -> Map[String, String]:
@@ -297,6 +287,22 @@ impl Writes:
             return self.places.get(target).unwrap_or(0)
         return ANYWHERE
 
+    ## where a runtime call can take a value out of a container, apart from what the
+    ## destructor of that value does.
+    pub fn evicts_from(callee: String) -> Int:
+        if let places = self.evictions.get(callee):
+            return places
+        mut places := 0
+        # a byte buffer holds no counted value
+        if self.facts.is_evicting(callee) and not callee.starts_with("byte_buffer_"):
+            places = match callee.strip_prefix("pith_").unwrap_or(callee):
+                name if name.starts_with("list_") => LIST
+                name if name.starts_with("map_") or name.starts_with("set_") => MAP
+                name if name.starts_with("tls_set") => FIELD
+                _ => ANYWHERE
+        self.evictions[callee] = places
+        return places
+
     fn call_places(known: KnownFunction, call: Call) -> Int:
         callee := call.callee
         if self.facts.is_release(callee):
@@ -313,7 +319,7 @@ impl Writes:
         # a function that the ownership table does not have may do anything
         if not self.facts.runtime.contains_key(callee):
             return ANYWHERE
-        places := evicts_from(self.facts, callee)
+        places := self.evicts_from(callee)
         # a pop hands the value to its caller, and runs no destructor
         if places == 0 or callee.contains("pop"):
             return places

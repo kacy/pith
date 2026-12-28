@@ -13,12 +13,11 @@
 # what a tuple, an enum or a closure holds never changes, so only a release of the
 # whole takes it away. the same goes for a copy that a loop made for itself.
 
-import std.collections as collections
 from blocks import Block, blocks_of
 from facts import Facts, Ownership, ResultValue
 from ir import Call, Instruction
 from marked_ir import Function, MarkedIr, makes_plain, operands
-from writes import FIELD, KnownFunction, LIST, MAP, Writes, evicts_from, find_writes
+from writes import FIELD, KnownFunction, LIST, MAP, Writes, find_writes
 
 ## stands for the thread-local storage as a root.
 THREADLOCALS := "threadlocals"
@@ -50,8 +49,12 @@ fn with_all(known: List[String], more: List[String]) -> List[String]:
     all.extend(new)
     return all
 
+# this runs for each value at each release, so it makes no closure
 fn has_any(names: List[String], wanted: List[String]) -> Bool:
-    return collections.any(names, fn(name: String) => wanted.contains(name))
+    for name in names:
+        if wanted.contains(name):
+            return true
+    return false
 
 impl View:
     fn copy() -> View:
@@ -508,7 +511,7 @@ fn private_copies(module: Module, function: Function) -> Map[String, String?]:
                 if facts.is_copying(call.callee):
                     copies[call.result] = if call.callee.ends_with("_borrowed"): call.arguments[0] else: none
                 if not facts.is_release(call.callee):
-                    share_arguments(facts, shared, call)
+                    share_arguments(module, shared, call)
             Instruction.Load(to, source) | Instruction.Store(to, source) if copies.contains_key(source) =>
                 copies[to] = copies[source]
                 same.push((to, source))
@@ -536,9 +539,9 @@ fn private_copies(module: Module, function: Function) -> Map[String, String?]:
     return copies
 
 ## add the arguments that a runtime call keeps or changes.
-fn share_arguments(facts: Facts, shared: Set[String], call: Call):
-    if evicts_from(facts, call.callee) == 0:
-        if let ownership = facts.runtime.get(call.callee):
+fn share_arguments(module: Module, shared: Set[String], call: Call):
+    if module.writes.evicts_from(call.callee) == 0:
+        if let ownership = module.facts.runtime.get(call.callee):
             for index in ownership.consumed:
                 if index < call.arguments.len():
                     shared.add(call.arguments[index])

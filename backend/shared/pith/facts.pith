@@ -59,6 +59,8 @@ pub struct Facts:
     pub init_globals: String
     ## the tag of a closure's weak capture
     pub weak_tag: String
+    ## what `is_helper` said of each name
+    helpers: Map[String, Bool] = {}
 
 impl Facts:
     ## whether a value of this kind has a count.
@@ -86,7 +88,11 @@ impl Facts:
 
     ## whether this is one of the three helpers above. each takes a value apart.
     pub fn is_helper(callee: String) -> Bool:
-        return self.is_emitted_release(callee) or self.is_emitted_unshare(callee) or self.is_stack_cascade(callee)
+        if let known = self.helpers.get(callee):
+            return known
+        is_one := self.is_emitted_release(callee) or self.is_emitted_unshare(callee) or self.is_stack_cascade(callee)
+        self.helpers[callee] = is_one
+        return is_one
 
     ## whether a call gives up a count of its first argument.
     pub fn is_release(callee: String) -> Bool:

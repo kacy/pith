@@ -42,13 +42,8 @@ cargo build --release --locked
 make self-host-ir-driver self-host llvm-driver count-checker
 
 cli_version=$(./target/release/pith version)
-self_host_version=$(./compiler/pith_main version)
 if [ "$cli_version" != "pith $version" ]; then
     echo "error: target/release/pith version ($cli_version) != pith $version" >&2
-    exit 1
-fi
-if [ "$self_host_version" != "pith $version (self-hosted)" ]; then
-    echo "error: compiler/pith_main version ($self_host_version) != pith $version (self-hosted)" >&2
     exit 1
 fi
 

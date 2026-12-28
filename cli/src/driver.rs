@@ -2,9 +2,8 @@
 //! stamping, and bootstrap from the tracked IR seed.
 
 use crate::pipeline::{object_from_ir, write_object_and_link, Backend};
-use crate::toolchain::{checkout_root, compiler_dirs, installed_lib, program_from_env};
+use crate::toolchain::{compiler_dirs, installed_lib, program_from_env};
 use pith_backend_shared::runtime_table::RUNTIME_ABI;
-use std::env;
 use std::fs;
 use std::path::Path;
 
@@ -232,27 +231,4 @@ pub(crate) fn bootstrap_ir_driver_from_seed() -> Result<String, String> {
         "No IR driver found: none of {} holds ir_driver or bootstrap/ir_driver.ir. Build one with `make self-host-ir-driver`, or set PITH_IR_DRIVER to its path",
         dirs.join(", ")
     ))
-}
-
-/// Resolve a fresh checkout `ir_driver` to pass via `PITH_IR_DRIVER` when
-/// delegating commands to `pith_main`.
-pub(crate) fn resolve_driver_for_frontend() -> Option<String> {
-    if env::var("PITH_IR_DRIVER").is_ok() {
-        return None;
-    }
-    let root = checkout_root()?;
-    let dir = root.join("compiler");
-    let ir_driver = dir.join("ir_driver");
-    if !ir_driver.exists() {
-        return None;
-    }
-    let dir_str = dir.to_string_lossy();
-    let driver_str = ir_driver.to_string_lossy();
-    if ir_driver_staleness(&dir_str, &driver_str).is_none() {
-        Some(driver_str.into_owned())
-    } else if seed_runtime_abi(&dir_str).as_deref() == Some(RUNTIME_ABI) {
-        bootstrap_ir_driver_from_seed().ok()
-    } else {
-        None
-    }
 }

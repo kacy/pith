@@ -2,8 +2,12 @@
 #
 # small wrappers around cwd, env, and temp-path operations.
 
+import std.c as c
 import std.env as env
 import std.os.path as path
+
+extern "c":
+    fn uname(into: Pointer) -> Int32
 
 # return the current working directory.
 pub fn cwd() -> String:
@@ -12,6 +16,15 @@ pub fn cwd() -> String:
 # change the current working directory.
 pub fn chdir(next_dir: String) -> Bool:
     return os_chdir(next_dir)
+
+# return the name of the operating system as `uname` prints it, in lowercase:
+# "linux", "darwin" for macos, or the name of a bsd.
+pub fn platform() -> String:
+    # the description starts with the name. no system's is larger than this.
+    description := c.buffer(4096) catch:
+        return ""
+    unsafe uname(description.pointer())
+    return (description.text() catch "").to_lower()
 
 # return the system temp directory.
 pub fn temp_dir() -> String:
@@ -78,3 +91,6 @@ test "os can set and unset environment variables":
     assert_eq(get_env(key).unwrap_or(""), "value")
     assert(unset_env(key))
     assert(get_env(key) == none)
+
+test "the platform has a name":
+    assert(["linux", "darwin", "freebsd", "openbsd", "netbsd"].contains(platform()))

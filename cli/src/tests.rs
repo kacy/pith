@@ -1,14 +1,13 @@
-use crate::args::{file_args, parse_args, ArgError, Command, FileArgs, TestOpts};
 use crate::driver::{
     driver_abi_path, ir_driver_older_than_seed, ir_driver_staleness, ir_runtime_abi,
     seed_runtime_abi, stamp_if_ir_driver,
 };
 use crate::pipeline::{
-    check_readable_file, default_exe_path, driver_failure_message, object_from_ir,
+    check_readable_file, driver_failure_message, object_from_ir,
     validate_combined_ir_contract, Backend,
 };
 use crate::pith_program::is_stale;
-use crate::temp_run::{create_private_dir, run_temp_paths, TempBuildDir};
+use crate::temp_run::{create_private_dir, TempBuildDir};
 use pith_backend_shared::runtime_table::RUNTIME_ABI;
 use std::fs;
 use std::time::{Duration, SystemTime};
@@ -115,57 +114,6 @@ fn ir_for_another_runtime_abi_is_refused() {
 }
 
 #[test]
-fn the_default_output_strips_only_the_trailing_extension() {
-    assert_eq!(default_exe_path("hello.pith"), Some("hello"));
-    assert_eq!(
-        default_exe_path("foo.pith/hello.pith"),
-        Some("foo.pith/hello")
-    );
-    assert_eq!(default_exe_path("a.pith.pith"), Some("a.pith"));
-    assert_eq!(default_exe_path("hello"), None);
-    assert_eq!(default_exe_path("foo.pith/hello"), None);
-    assert_eq!(default_exe_path(".pith"), None);
-    assert_eq!(default_exe_path("dir/.pith"), None);
-}
-
-#[test]
-fn build_takes_one_file_an_output_path_and_release() {
-    let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
-    let parsed = |list: &[&str], output: bool| file_args("build", &args(list), output);
-    let ok = |path: &str, out: Option<&str>| {
-        Ok(FileArgs { path: path.to_string(), output: out.map(str::to_string), release: false })
-    };
-
-    assert_eq!(parsed(&["a.pith"], true), ok("a.pith", None));
-    assert_eq!(parsed(&["a.pith", "-o", "out"], true), ok("a.pith", Some("out")));
-    assert_eq!(parsed(&["-o", "out", "a.pith"], true), ok("a.pith", Some("out")));
-    assert_eq!(parsed(&["-"], true), ok("-", None));
-    for list in [&["--release", "a.pith", "-o", "out"], &["a.pith", "-o", "out", "--release"]] {
-        assert_eq!(parsed(list, true), ok("a.pith", Some("out")).map(|args: FileArgs| FileArgs { release: true, ..args }));
-    }
-
-    let err = |list: &[&str], output: bool| parsed(list, output).unwrap_err();
-    assert_eq!(err(&[], true), "build requires a file argument");
-    assert_eq!(err(&["a.pith", "-o"], true), "-o needs an output path");
-    assert_eq!(
-        err(&["a.pith", "-o", "x", "-o", "y"], true),
-        "-o is given more than once"
-    );
-    assert_eq!(
-        err(&["a.pith", "--fast"], true),
-        "unknown option '--fast' for build"
-    );
-    assert_eq!(
-        err(&["a.pith", "-o", "x"], false),
-        "unknown option '-o' for build"
-    );
-    assert_eq!(
-        err(&["a.pith", "b.pith"], true),
-        "build takes one file, and 'b.pith' is a second one"
-    );
-}
-
-#[test]
 fn release_means_llvm_and_the_setting_decides_otherwise() {
     let choose = Backend::from_setting;
     for setting in [None, Some(""), Some("cranelift")] {
@@ -177,43 +125,6 @@ fn release_means_llvm_and_the_setting_decides_otherwise() {
         assert_eq!(choose(release, Some("llvm-rust")), Ok(Backend::LlvmRust));
         assert!(choose(release, Some("llmv")).is_err());
     }
-}
-
-#[test]
-fn parse_test_command_options_without_mutating_env() {
-    let argv = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
-    let cmd = parse_args(&argv(&[
-        "pith",
-        "test",
-        "--filter",
-        "math",
-        "--tag=fast",
-        "--tag",
-        "unit",
-        "--exclude-tag=slow",
-        "--json",
-        "foo.pith",
-    ]))
-    .expect("valid test args");
-    assert_eq!(
-        cmd,
-        Command::Test(TestOpts {
-            file: "foo.pith".to_string(),
-            filter: Some("math".to_string()),
-            selected_tags: vec!["fast".to_string(), "unit".to_string()],
-            excluded_tags: vec!["slow".to_string()],
-            json: true,
-            release: false,
-        })
-    );
-    assert_eq!(
-        parse_args(&argv(&["pith", "test", "--filter"])),
-        Err(ArgError::Usage("--filter needs a value".to_string()))
-    );
-    assert_eq!(
-        parse_args(&argv(&["pith", "test"])),
-        Err(ArgError::Usage("test requires a file argument".to_string()))
-    );
 }
 
 #[test]
@@ -261,15 +172,6 @@ fn indented_legacy_call_and_field_are_rejected() {
 }
 
 #[test]
-fn dot_o_pith_source_keeps_distinct_object_and_exe_paths() {
-    let dir = std::path::Path::new("/tmp/pith-run-test");
-    let (exe, obj) = run_temp_paths(dir, "sample.o.pith");
-    assert_ne!(exe, obj);
-    assert_eq!(exe, dir.join("sample.o"));
-    assert_eq!(obj, dir.join("sample.o.o"));
-}
-
-#[test]
 fn stamp_if_ir_driver_writes_abi_atomically() {
     let tmp = temp_test_dir();
     let driver = tmp.path().join("ir_driver");
@@ -297,77 +199,6 @@ fn a_checkout_is_known_by_its_seed() {
     assert_eq!(crate::toolchain::checkout_above(&exe), None);
     fs::write(root.join("compiler/bootstrap/ir_driver.ir"), "").unwrap();
     assert_eq!(crate::toolchain::checkout_above(&exe), Some(root.to_path_buf()));
-}
-
-#[test]
-fn zero_arg_commands_use_manifest_root_when_present() {
-    let argv = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
-    let default = Some("src/main.pith");
-    assert_eq!(
-        crate::args::parse_args_with_default(&argv(&["pith", "build", "-o", "app"]), default),
-        Ok(Command::Build(FileArgs {
-            path: "src/main.pith".to_string(),
-            output: Some("app".to_string()),
-            release: false,
-        }))
-    );
-    assert_eq!(
-        crate::args::parse_args_with_default(&argv(&["pith", "run", "--release"]), default),
-        Ok(Command::Run(FileArgs {
-            path: "src/main.pith".to_string(),
-            output: None,
-            release: true,
-        }))
-    );
-    assert_eq!(
-        crate::args::parse_args_with_default(&argv(&["pith", "test", "--json", "--release"]), default),
-        Ok(Command::Test(TestOpts {
-            file: "src/main.pith".to_string(),
-            filter: None,
-            selected_tags: vec![],
-            excluded_tags: vec![],
-            json: true,
-            release: true,
-        }))
-    );
-    assert_eq!(
-        crate::args::parse_args_with_default(&argv(&["pith", "check", "--json"]), default),
-        Ok(Command::Frontend(argv(&["check", "--json", "src/main.pith"])))
-    );
-}
-
-#[test]
-fn manifest_root_parser_handles_quoted_hashes_and_rejects_traversal() {
-    assert_eq!(
-        crate::parse_package_root_from_manifest(
-            "[package]\nroot = \"src/a#b.pith\" # trailing comment\n"
-        ),
-        Some("src/a#b.pith".to_string())
-    );
-    assert_eq!(
-        crate::parse_package_root_from_manifest("[package]\nroot = \"../../etc/passwd\"\n"),
-        None
-    );
-    assert_eq!(
-        crate::parse_package_root_from_manifest("[package]\nroot = \"/abs.pith\"\n"),
-        None
-    );
-}
-
-#[test]
-fn find_package_root_discovers_ancestor_manifest_and_returns_none_without_one() {
-    let tmp = temp_test_dir();
-    let nested = tmp.path().join("pkg").join("src").join("sub");
-    fs::create_dir_all(&nested).unwrap();
-    let src_file = nested.join("app.pith");
-    fs::write(&src_file, "fn main() -> Int:\n    return 0\n").unwrap();
-
-    // No pith.toml in tmp tree yet: stop before leaving tmp only if parent has none;
-    // put a pith.toml in tmp/pkg and verify it resolves to tmp/pkg.
-    let pkg_dir = tmp.path().join("pkg");
-    fs::write(pkg_dir.join("pith.toml"), "[package]\nname = \"demo\"\n").unwrap();
-    let found = crate::commands::find_package_root(src_file.to_str().unwrap());
-    assert_eq!(found, Some(pkg_dir));
 }
 
 #[test]

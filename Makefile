@@ -114,26 +114,26 @@ safety-check: build check-no-panics
 
 # build the self-hosted compiler using the Cranelift backend
 self-host: build
-	./target/release/pith build compiler/pith_main.pith
+	./target/release/pith compile compiler/pith_main.pith compiler/pith_main
 
 self-host-ir-driver: build
-	./target/release/pith build compiler/ir_driver.pith
+	./target/release/pith compile compiler/ir_driver.pith compiler/ir_driver
 
 # the llvm backend's program. a build with PITH_BACKEND=llvm makes it by itself in
 # a checkout; a release ships it.
 llvm-driver: self-host-ir-driver
-	./target/release/pith build backend/llvm/pith/llvm_driver.pith
+	./target/release/pith compile backend/llvm/pith/llvm_driver.pith backend/llvm/pith/llvm_driver
 
 # the count checker's program. a build with PITH_CHECK_COUNTS makes it by itself in
 # a checkout; a release ships it.
 count-checker: self-host-ir-driver
-	./target/release/pith build backend/shared/pith/count_checker.pith
+	./target/release/pith compile backend/shared/pith/count_checker.pith backend/shared/pith/count_checker
 
 # regenerate the tracked ir seed that lets a fresh clone build ir_driver.
 # run this after changes to the ir contract or the emitter so the seed
 # keeps working without an existing ir_driver binary.
 refresh-bootstrap-seed: self-host-ir-driver
-	PITH_DUMP_IR=compiler/bootstrap/ir_driver.ir ./target/release/pith build compiler/ir_driver.pith
+	PITH_DUMP_IR=compiler/bootstrap/ir_driver.ir ./target/release/pith compile compiler/ir_driver.pith compiler/ir_driver
 
 # the seed is a generated file, so it goes stale whenever the compiler source
 # it was generated from moves. that is invisible on a branch, because a branch
@@ -143,7 +143,7 @@ refresh-bootstrap-seed: self-host-ir-driver
 # never touches the tracked file, and it is meaningful only on a branch that
 # is up to date with the trunk.
 check-bootstrap-seed: self-host-ir-driver
-	@PITH_DUMP_IR=$(SEED_CHECK_TMP) ./target/release/pith build compiler/ir_driver.pith > /dev/null
+	@PITH_DUMP_IR=$(SEED_CHECK_TMP) ./target/release/pith compile compiler/ir_driver.pith compiler/ir_driver > /dev/null
 	@if cmp -s $(SEED_CHECK_TMP) compiler/bootstrap/ir_driver.ir; then \
 		echo "bootstrap seed matches the emitter source"; \
 		rm -f $(SEED_CHECK_TMP); \
@@ -165,7 +165,7 @@ smoke-bootstrap-seed: build
 	@cp target/release/pith target/release/libpith_runtime.a $(SEED_SMOKE_DIR)/target/release/
 	@cp compiler/bootstrap/ir_driver.ir $(SEED_SMOKE_DIR)/compiler/bootstrap/
 	@printf 'fn main() -> Int:\n    print("seed ok")\n    return 0\n' > $(SEED_SMOKE_DIR)/seed_smoke.pith
-	@cd $(SEED_SMOKE_DIR) && ./target/release/pith build seed_smoke.pith > /dev/null
+	@cd $(SEED_SMOKE_DIR) && ./target/release/pith compile seed_smoke.pith seed_smoke > /dev/null
 	@test -x $(SEED_SMOKE_DIR)/compiler/ir_driver || { echo "the seed did not produce an ir_driver: a fresh clone could not bootstrap"; rm -rf $(SEED_SMOKE_DIR); exit 1; }
 	@test "$$($(SEED_SMOKE_DIR)/seed_smoke)" = "seed ok" || { echo "a program built from the seed-built driver did not run correctly"; rm -rf $(SEED_SMOKE_DIR); exit 1; }
 	@rm -rf $(SEED_SMOKE_DIR)
@@ -174,7 +174,7 @@ smoke-bootstrap-seed: build
 # rebuild the self-hosted compiler using the Cranelift-compiled version of itself
 bootstrap: self-host
 	@echo "--- stage 1: compile with current Cranelift binary ---"
-	./target/release/pith build compiler/pith_main.pith
+	./target/release/pith compile compiler/pith_main.pith compiler/pith_main
 	@echo "--- stage 1 binary test ---"
 	./compiler/pith_main version
 
@@ -243,7 +243,7 @@ bootstrap-ir-fixed-point-only:
 	pass=0; fail=0; \
 	trap 'rm -rf "$$tmpdir"' EXIT; \
 	if [ ! -x ./compiler/ir_driver ]; then \
-		timeout 120 ./target/release/pith build compiler/ir_driver.pith >/dev/null; \
+		timeout 120 ./target/release/pith compile compiler/ir_driver.pith compiler/ir_driver >/dev/null; \
 	fi; \
 	for target in $(BOOTSTRAP_IR_REBUILD_TARGETS); do \
 		timeout 120 ./compiler/pith_main build "$$target" >/dev/null; \
@@ -2033,13 +2033,13 @@ cli-regressions-only:
 	printf 'runtime_abi 0000000000000000\nfunc main 0 int\niconst 1 0\nret 1\nendfunc\n' > "$$tmpdir/abi/compiler/bootstrap/ir_driver.ir"; \
 	printf 'fn main():\n    print("hi")\n' > "$$tmpdir/abi/prog.pith"; \
 	set +e; \
-	out=$$(cd "$$tmpdir/abi" && ./target/release/pith build prog.pith 2>&1); \
+	out=$$(cd "$$tmpdir/abi" && ./target/release/pith compile prog.pith prog 2>&1); \
 	status=$$?; \
 	set -e; \
 	if [ $$status -ne 0 ] && echo "$$out" | grep -q "ir_driver.ir was generated against runtime ABI 0000000000000000" && [ ! -e "$$tmpdir/abi/compiler/ir_driver" ]; then pass=$$((pass+1)); echo "ok   seed for another runtime abi is refused"; else echo "FAIL seed runtime abi"; echo "$$out"; fail=$$((fail+1)); fi; \
 	cp compiler/ir_driver "$$tmpdir/abi/compiler/ir_driver"; \
 	set +e; \
-	out=$$(cd "$$tmpdir/abi" && ./target/release/pith build prog.pith 2>&1); \
+	out=$$(cd "$$tmpdir/abi" && ./target/release/pith compile prog.pith prog 2>&1); \
 	status=$$?; \
 	set -e; \
 	if [ $$status -ne 0 ] && echo "$$out" | grep -q "compiler/ir_driver has no runtime ABI record" && [ ! -e "$$tmpdir/abi/prog" ]; then pass=$$((pass+1)); echo "ok   unrecorded driver is not trusted"; else echo "FAIL unrecorded driver"; echo "$$out"; fail=$$((fail+1)); fi; \
@@ -2076,6 +2076,17 @@ cli-regressions-only:
 	status=$$?; \
 	set -e; \
 	if [ $$status -eq 0 ] && [ "$$("$$tmpdir/out/named")" = "nested" ]; then pass=$$((pass+1)); echo "ok   build -o names the executable"; else echo "FAIL build -o"; echo "$$out"; fail=$$((fail+1)); fi; \
+	set +e; \
+	out=$$(./target/release/pith compile "$$tmpdir/dir.pith/hello.pith" 2>&1); \
+	status=$$?; \
+	set -e; \
+	if [ $$status -eq 1 ] && echo "$$out" | grep -q "compile requires a source file and an output path"; then pass=$$((pass+1)); echo "ok   compile needs an output"; else echo "FAIL compile needs an output"; echo "$$out"; fail=$$((fail+1)); fi; \
+	printf '#!/bin/sh\nexec "$$PITH_NATIVE" "$$@"\n' > "$$tmpdir/old_main"; chmod +x "$$tmpdir/old_main"; \
+	set +e; \
+	out=$$(PITH_SELF_HOST="$$tmpdir/old_main" timeout 20 ./target/release/pith build "$$tmpdir/dir.pith/hello.pith" 2>&1); \
+	status=$$?; \
+	set -e; \
+	if [ $$status -eq 1 ] && echo "$$out" | grep -q "old_main is older than this pith"; then pass=$$((pass+1)); echo "ok   an old command line does not start itself again"; else echo "FAIL an old command line"; echo "$$out"; fail=$$((fail+1)); fi; \
 	set +e; \
 	out=$$(./target/release/pith build --release "$$tmpdir/dir.pith/hello.pith" -o "$$tmpdir/out/release" 2>&1); \
 	status=$$?; \
@@ -2436,7 +2447,7 @@ test: build
 	@echo "=== Step 6: verify combined ir contract ==="
 	@$(MAKE) --no-print-directory ir-contract-regressions-only
 	@echo "=== Step 7: build self-hosted compiler via Cranelift ==="
-	./target/release/pith build compiler/pith_main.pith
+	./target/release/pith compile compiler/pith_main.pith compiler/pith_main
 	@echo "=== Step 8: run regression cases through self-hosted compiler ==="
 	@$(MAKE) --no-print-directory run-regressions-self-only
 	@echo "=== Step 9: run invalid parse examples through self-hosted parser ==="

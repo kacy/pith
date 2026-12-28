@@ -1,0 +1,31 @@
+# a child on this process's own streams, and how it ended
+
+import std.os.process as process
+
+fn shell(script: String) -> process.Command:
+    return process.command("/bin/sh").args(["-c", script, "sh", "two words"])
+
+fn main() -> Int!:
+    print("before")
+    print("status {shell("echo \"child got [$1]\"; exit 3").run_attached()!}")
+    print("errors {shell("echo \"on the error stream\" >&2").run_attached()!}")
+
+    ended := shell("kill -TERM $$").start_attached()!
+    print("signalled {ended.wait()} {ended.signal()}")
+    exited := shell("exit 143").start_attached()!
+    print("exited {exited.wait()} {exited.signal()}")
+    piped := shell("kill -KILL $$").start()!
+    print("piped {piped.wait()} {piped.signal()}")
+
+    waiting := process.command("cat").start()!
+    print("running {waiting.try_wait()}")
+    waiting.kill()
+    waiting.wait()
+    print("ended {waiting.try_wait()}")
+
+    # there is no pipe to a child that uses these streams
+    quiet := shell("exit 0").start_attached()!
+    print("pipe {quiet.stdout().read_all()}")
+    print("status {quiet.wait()}")
+    print(process.command("no-such-program").run_attached().err)
+    return 0

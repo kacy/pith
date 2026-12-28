@@ -90,6 +90,10 @@ SERVER_HANDSHAKE_TIMEOUT_MS := 10000
 # the same bound for a handshake dial() runs. longer, because a client may
 # reach a distant or busy server, and the server side has its own bound.
 CLIENT_HANDSHAKE_TIMEOUT_MS := 30000
+# how long, and for how many bytes, a server keeps reading from a client that it
+# refused: see let_client_read_alert.
+REFUSED_CLIENT_WAIT_MS := 1000
+REFUSED_CLIENT_MAX_BYTES := 65536
 TLS_HANDSHAKE_CLIENT_HELLO := 1
 TLS_HANDSHAKE_SERVER_HELLO := 2
 TLS_HANDSHAKE_NEW_SESSION_TICKET := 4
@@ -3175,17 +3179,6 @@ fn native_server_handshake(stream: TcpStream, config: Config) -> Conn!:
                 if early_data_records > 64 or early_data_skipped > tls13.MAX_PLAINTEXT_RECORD:
                     fail refuse_sealed_with(stream, cipher, server_app_keys.key, server_app_keys.iv, ALERT_UNEXPECTED_MESSAGE, "too much skipped tls early data")
                 continue
-            # the peer is likely mid-flight (early data after a retry, say);
-            # closing with unread records queued turns the close into a tcp
-            # reset that destroys the alert before the peer reads it. drain
-            # whatever is already queued — under a short clock so an idle peer
-            # cannot hold the refusal hostage — then alert.
-            tcp_set_timeout(stream.fd, 200)
-            mut drained := 0
-            while drained < 64:
-                drained += 1
-                native_read_record(stream) catch:
-                    break
             fail refuse_sealed_with(stream, cipher, server_app_keys.key, server_app_keys.iv, ALERT_BAD_RECORD_MAC, "tls client record failed to open")
         inner := opened_client_record.ok
         client_hs_seq += 1
@@ -3857,12 +3850,26 @@ fn read_client_ca_bundle(path: String) -> String!:
         fail "tls client ca bundle is empty"
     return roots_pem
 
+# read and drop what a refused client still sends, until it closes. closing a
+# socket that has unread bytes resets the connection, and a client that is still
+# writing then sees the reset and not the alert that says why it was refused. a
+# tls 1.3 client is, since its certificate isn't the last thing that it sends.
+fn let_client_read_alert(fd: Int):
+    tcp_set_read_deadline(fd, REFUSED_CLIENT_WAIT_MS)
+    mut left := REFUSED_CLIENT_MAX_BYTES
+    while left > 0:
+        dropped := (tcp_read_bytes(fd, left) catch bytes.empty()).len()
+        if dropped == 0:
+            return
+        left -= dropped
+
 # count a failed handshake and close the socket it came in on.
 fn note_failed_handshake(fd: Int):
     mut counted := false
     while not counted:
         current := server_handshake_failure_count.load()
         counted = server_handshake_failure_count.compare_set(current, current + 1)
+    let_client_read_alert(fd)
     tcp_close(fd)
 
 impl Config:

@@ -1,18 +1,15 @@
-//! Pith native CLI driver (`pith`).
+//! The native half of `pith`.
 //!
-//! # Command Flow
+//! The command line is a Pith program, `compiler/pith_main`. This one starts it,
+//! and does what needs the code generators, the linker, or no Pith program at all,
+//! since it also builds the first ones of a fresh checkout:
 //!
-//! - `build` / `run` / `test`: invokes `compiler/ir_driver` (bootstrapping it
-//!   from `compiler/bootstrap/ir_driver.ir` when absent or stale) to produce
-//!   combined text IR, compiles it via `pith_backend_cranelift::ir_consumer`, and links
-//!   against `libpith_runtime.a`.
-//! - `build-ir`: compiles a combined text IR file directly (`PITH_DUMP_IR` / seed).
-//! - `check` / `fmt` / `lint` / `lsp` / `doc` / `new` / `package`:
-//!   delegates to the self-hosted frontend binary (`compiler/pith_main`).
-//! - `parse` / `lex`: captures self-hosted frontend output for diagnostics.
+//! - `compile <file.pith> <out> [--tests] [--release] [--quiet]` compiles a source
+//!   to an executable. `pith_main` calls it for `build`, `run` and `test`. It gets
+//!   the IR from `compiler/ir_driver`, which it builds from
+//!   `compiler/bootstrap/ir_driver.ir` when that is missing or stale.
+//! - `build-ir <file.ir> <out>` compiles IR text, such as `PITH_DUMP_IR` writes.
 
-mod args;
-mod commands;
 mod count_check;
 mod driver;
 mod pipeline;
@@ -25,165 +22,93 @@ mod toolchain;
 #[cfg(test)]
 mod tests;
 
+use pipeline::{compile_to_object, object_from_ir, write_object_and_link, Backend, Object};
+use std::process::Command;
+use std::{env, fs};
+
 fn main() {
     let previous_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
     let result = std::panic::catch_unwind(run_cli);
     std::panic::set_hook(previous_hook);
 
-    match result {
-        Ok(0) => {}
-        Ok(code) => std::process::exit(code),
-        Err(payload) => {
-            eprintln!(
-                "internal compiler error: {}",
-                panic_message(payload.as_ref())
-            );
-            std::process::exit(1);
-        }
-    }
+    let message = match result {
+        Ok(Ok(())) => return,
+        Ok(Err(message)) => message,
+        Err(payload) => format!("internal compiler error: {}", panic_message(payload.as_ref())),
+    };
+    eprintln!("{message}");
+    std::process::exit(1);
 }
 
-fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
     if let Some(message) = payload.downcast_ref::<&str>() {
-        return (*message).to_string();
+        return message;
     }
-    if let Some(message) = payload.downcast_ref::<String>() {
-        return message.clone();
-    }
-    "unexpected panic".to_string()
+    payload.downcast_ref::<String>().map_or("unexpected panic", String::as_str)
 }
 
-/// Strip a `#` comment outside single/double quotes.
-fn strip_toml_comment(raw: &str) -> &str {
-    let bytes = raw.as_bytes();
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (i, &b) in bytes.iter().enumerate() {
-        if escaped {
-            escaped = false;
-            continue;
+fn run_cli() -> Result<(), String> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["compile", source, output, ref options @ ..] => compile(source, output, options),
+        ["compile", ..] => Err("Error: compile requires a source file and an output path".into()),
+        ["build-ir", ir, output] => {
+            let text = fs::read_to_string(ir).map_err(|e| format!("Error reading {ir}: {e}"))?;
+            link(&object_from_ir(&text, Backend::choose(false)?)?, output, false)
         }
-        if in_double {
-            if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_double = false;
-            }
-        } else if in_single {
-            if b == b'\'' {
-                in_single = false;
-            }
-        } else if b == b'"' {
-            in_double = true;
-        } else if b == b'\'' {
-            in_single = true;
-        } else if b == b'#' {
-            return raw[..i].trim();
-        }
+        ["build-ir", ..] => Err("Error: build-ir requires an IR file and an output path".into()),
+        _ => start_frontend(&args),
     }
-    raw.trim()
 }
 
-/// Validate that a `[package].root` path stays strictly inside the package root.
-fn is_safe_package_root(path: &str) -> bool {
-    if path.is_empty()
-        || path.starts_with('/')
-        || path.starts_with('-')
-        || path.ends_with('/')
-        || path.contains("//")
-        || path.contains('\\')
-        || path.bytes().any(|b| b < 32 || b == 127)
-    {
-        return false;
+fn compile(source: &str, output: &str, options: &[&str]) -> Result<(), String> {
+    if let Some(unknown) = options.iter().find(|o| !["--tests", "--release", "--quiet"].contains(o)) {
+        return Err(format!("Error: unknown option '{unknown}' for compile"));
     }
-    if path.len() >= 2 && path.as_bytes()[1] == b':' {
-        return false;
-    }
-    !path.split('/').any(|part| part.is_empty() || part == "." || part == "..")
+    let backend = Backend::choose(options.contains(&"--release"))?;
+    let object = compile_to_object(source, options.contains(&"--tests"), backend)?;
+    link(&object, output, options.contains(&"--quiet"))
 }
 
-/// Extract a validated `[package].root` path from `pith.toml` text.
-pub(crate) fn parse_package_root_from_manifest(text: &str) -> Option<String> {
-    let mut section = String::new();
-    for raw in text.lines() {
-        let line = strip_toml_comment(raw);
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with("[[") && line.ends_with("]]") {
-            section = "other".to_string();
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            section = line[1..line.len() - 1].trim().to_string();
-            continue;
-        }
-        if section.is_empty() || section == "package" {
-            if let Some((k, v)) = line.split_once('=') {
-                if k.trim() == "root" {
-                    let v = v.trim();
-                    let unquoted = if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
-                        &v[1..v.len() - 1]
-                    } else if v.len() >= 2 && v.starts_with('\'') && v.ends_with('\'') {
-                        &v[1..v.len() - 1]
-                    } else {
-                        return None;
-                    };
-                    if is_safe_package_root(unquoted) {
-                        return Some(unquoted.to_string());
-                    }
-                    return None;
-                }
-            }
-        }
+/// Write the object file beside the executable, as `<output>.o`, and link it.
+fn link(object: &Object, output: &str, quiet: bool) -> Result<(), String> {
+    if !quiet {
+        eprintln!("Compiled {} functions", object.functions);
     }
-    Some("lib.pith".to_string())
+    write_object_and_link(object, &format!("{output}.o"), output)?;
+    driver::stamp_if_ir_driver(output);
+    if !quiet {
+        eprintln!("Created: {output}");
+    }
+    Ok(())
 }
 
-/// Read `[package].root` from `./pith.toml` when present in the current directory.
-fn detect_package_root_file(raw_args: &[String]) -> Option<String> {
-    let cmd = raw_args.get(1).map(|s| s.as_str()).unwrap_or("");
-    if !matches!(cmd, "build" | "run" | "test" | "check") {
-        return None;
+/// Set for `pith_main`. One from before `compile` existed would start this program
+/// for `build` again, and so on without an end.
+const STARTED: &str = "PITH_FRONTEND_STARTED";
+
+/// Become `pith_main`, with these arguments.
+fn start_frontend(args: &[String]) -> Result<(), String> {
+    let frontend = pith_program::FRONTEND.find().map_err(|e| format!("Error: {e}"))?;
+    if env::var_os(STARTED).is_some() {
+        return Err(format!("Error: {} is older than this pith. Build it again with `make self-host`", frontend.display()));
     }
-    let manifest_path = std::path::Path::new("pith.toml");
-    if !manifest_path.is_file() {
-        return None;
-    }
-    let text = std::fs::read_to_string(manifest_path).ok()?;
-    parse_package_root_from_manifest(&text)
+    let mut command = Command::new(&frontend);
+    toolchain::apply_compiler_env(&mut command);
+    command.args(args).env(STARTED, "1").env("PITH_NATIVE", env::current_exe().map_err(|e| e.to_string())?);
+    Err(format!("Error: could not run {}: {}", frontend.display(), replace_process(&mut command)))
 }
 
-fn run_cli() -> i32 {
-    let raw_args: Vec<String> = std::env::args().collect();
-    let default_root = detect_package_root_file(&raw_args);
-    match args::parse_args_with_default(&raw_args, default_root.as_deref()) {
-        Ok(cmd) => match commands::run(cmd) {
-            Ok(code) => code,
-            Err(err) => {
-                eprintln!("{}", err);
-                1
-            }
-        },
-        Err(args::ArgError::MissingCommand) => {
-            args::print_usage();
-            1
-        }
-        Err(args::ArgError::UnknownCommand(name)) => {
-            eprintln!("Unknown command: {}", name);
-            args::print_usage();
-            1
-        }
-        Err(args::ArgError::Usage(message)) => {
-            eprintln!("Error: {}", message);
-            eprintln!("Run 'pith help' for usage.");
-            1
-        }
-        Err(args::ArgError::Raw(message)) => {
-            eprintln!("Error: {}", message);
-            1
-        }
+#[cfg(unix)]
+fn replace_process(command: &mut Command) -> std::io::Error {
+    std::os::unix::process::CommandExt::exec(command)
+}
+
+#[cfg(not(unix))]
+fn replace_process(command: &mut Command) -> std::io::Error {
+    match command.status() {
+        Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+        Err(error) => error,
     }
 }

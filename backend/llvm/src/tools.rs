@@ -76,7 +76,10 @@ fn find_llvm<'a>(path: &OsStr, homes: impl IntoIterator<Item = &'a Path>) -> Opt
 
 fn installed_llvm() -> Result<PathBuf, String> {
     let found = find_llvm(&env::var_os("PATH").unwrap_or_default(), LLVM_HOMES.map(Path::new));
-    let how = if cfg!(target_os = "macos") {
+    let how = if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        // homebrew has no prebuilt llvm for an intel mac
+        "LLVM's own package, as docs/performance.md shows"
+    } else if cfg!(target_os = "macos") {
         "`brew install llvm`"
     } else {
         "your package manager, for example `sudo apt install clang-19 llvm-19`"

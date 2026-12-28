@@ -439,10 +439,8 @@ other kinds of test, all wired through the `Makefile`:
   place. See below.
 - **The runner's own output.** `make test-runner-goldens` runs
   `tests/testrunner/fixture.pith` eleven ways and
-  `tests/testrunner/no_tests.pith` once through the native `pith test`
-  driver, plus eight cases through the self-hosted `compiler/pith_main` wrapper,
-  comparing every line against the 13 golden files in
-  `tests/testrunner/expected/`. The JSON records are a contract with whatever
+  `tests/testrunner/no_tests.pith` once, and compares every line with the
+  golden files in `tests/testrunner/expected/`. The JSON records are a contract with whatever
   reads them, so they are pinned line for line instead of grepped: a record
   that silently drops a field still passes a grep and breaks every reader.
   Durations vary, so `"duration_ms":<n>` is rewritten to `"duration_ms":<ms>`

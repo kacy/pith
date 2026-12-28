@@ -50,9 +50,9 @@ module.
    graph, and emitting directly module-prefixed symbols live in the self-hosted
    driver and emitter (`compiler/ir_driver.pith` combines streams, deduplicates
    bodies, and validates contracts without post-hoc textual rewriting).
-   `cli/src/` (`main.rs`, `args.rs`, `pipeline.rs`, `driver.rs`,
-   `commands.rs`, `toolchain.rs`, `temp_run.rs`) reads IR, lowers it, and links
-   or runs the result.
+   So does the command line: `compiler/pith_main.pith` reads the arguments of
+   every command, and `compiler/build_cli.pith` runs what was built. `cli/src/`
+   starts `pith_main`, gets IR from the driver, lowers it, and links the result.
 3. **Remove duplicated high-level runtime logic.** The Rust JSON, TOML, and
    URL/path paths and the "smart" conversion helpers are deleted. Parsing,
    formatting, and user-facing APIs live in std; the runtime owns primitive FFI

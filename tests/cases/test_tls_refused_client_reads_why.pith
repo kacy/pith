@@ -1,0 +1,41 @@
+# a tls server that refuses a client says why in an alert. a client that is still
+# writing at that moment reads the alert too. closing the socket while it has unread
+# bytes would reset the connection, and the client's next write would fail first.
+
+import std.bytes as bytes
+import std.net.tcp as tcp
+import std.net.tls as tls
+import std.time as time
+
+PORT := 24610
+
+fn serve_one(listener: tls.Listener, out: Channel[String]):
+    refused := listener.accept()
+    out.send(if refused.is_err: "refused" else: "accepted")
+
+fn main() -> Int!:
+    config := tls.server_config("tests/live/fixtures/localhost.crt", "tests/live/fixtures/localhost.key")!
+    listener := tls.listen("127.0.0.1", PORT, config)!
+    out := Channel[String](1)
+    spawn serve_one(listener, out)
+
+    client := tcp.connect("127.0.0.1", PORT)!
+    # a handshake record that isn't a client hello, and more after it
+    record := bytes.buffer()
+    for value in [22, 3, 1, 0, 4, 99, 0, 0, 0]:
+        record.write_byte(value)!
+    for _ in 0..500:
+        record.write_byte(0)!
+    tcp.write_all_bytes(client, record.bytes())!
+    time.delay(200)
+    second := tcp.write_all(client, "more")
+    print("second write {if second.is_ok: "went out" else: second.err}")
+    tcp.set_read_deadline(client, 5000)
+    alert := tcp_read_bytes(client, 64) catch bytes.empty()
+    # the first byte of an alert record is 21, and the first of its payload is 2, fatal
+    print("alert {alert.len() >= 7 and alert[0] == 21 and alert[5] == 2}")
+    tcp.close(client)
+    print(out.recv().unwrap_or("silent"))
+    listener.close()
+    config.close()
+    return 0

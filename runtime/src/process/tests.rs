@@ -127,7 +127,7 @@ fn a_program_that_cannot_start_is_named_without_its_arguments() {
         let none = pith_list_new(8, 1);
         let (program, cwd) = (c"no-such-program".as_ptr(), c"".as_ptr());
         assert_eq!(
-            unbox_result(pith_process_spawn_argv(program, argv, cwd, none, none)),
+            unbox_result(pith_process_spawn_argv(program, argv, cwd, none, none, 0)),
             Err(format!("process_spawn_argv failed: no-such-program: {missing}"))
         );
         assert_eq!(

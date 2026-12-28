@@ -92,7 +92,8 @@ string as the language, so the block is still highlighted as Pith.
 
 ## Where to work
 
-- Native backend CLI: `cli/src/` (`main.rs`, `args.rs`, `commands.rs`, `driver.rs`, `pipeline.rs`, `toolchain.rs`, `temp_run.rs`)
+- Commands and their options: `compiler/pith_main.pith` and `compiler/build_cli.pith`. Run `make self-host` after a change
+- The native program that compiles and links: `cli/src/`
 - Self-hosted implementation: `compiler/`
 - IR parsing, IR passes, linking and build options: `backend/shared/src/`
 - The count checker: `backend/shared/pith/` (Pith) and `backend/shared/src/count_check/`

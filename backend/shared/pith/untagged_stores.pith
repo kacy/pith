@@ -17,22 +17,36 @@
 # also in the ir once as a template that nothing calls, so this looks only at `main`
 # and the functions that some instruction names.
 
-from blocks import Block, all_blocks
+from blocks import Block, blocks_of
 from facts import Facts
+from ir import Call, Instruction
 from marked_ir import Function, MarkedIr
 
 ## the untagged containers that may be in each register and each slot or field, with
 ## the instruction that built them.
 struct Untagged:
-    registers: Map[String, String]
-    slots: Map[String, String]
+    registers: Map[String, String] = {}
+    slots: Map[String, String] = {}
+
+impl Untagged:
+    fn copy() -> Untagged:
+        return Untagged(registers: self.registers.copy(), slots: self.slots.copy())
+
+    ## add what `more` has and this doesn't, and say whether there was any.
+    fn grow(more: Untagged) -> Bool:
+        before := self.registers.len() + self.slots.len()
+        for register, built in more.registers:
+            self.registers.get_or_insert(register, built)
+        for slot, built in more.slots:
+            self.slots.get_or_insert(slot, built)
+        return self.registers.len() + self.slots.len() > before
 
 struct UntaggedCheck:
     facts: Facts
     ir: MarkedIr
     function: Function
     ## the kind of each register, from what set it
-    kinds: Map[String, String]
+    kinds: Map[String, String] = {}
 
 ## "function: problem" for each value stored in a container that takes no count.
 pub fn check_untagged_stores(facts: Facts, ir: MarkedIr) -> List[String]:
@@ -40,15 +54,15 @@ pub fn check_untagged_stores(facts: Facts, ir: MarkedIr) -> List[String]:
     mut over_error: List[(String, String)] := []
     for function in ir.functions:
         mut builds_untagged := false
-        for words in function.body:
-            if builds_untagged_container(facts, words):
-                builds_untagged = true
-            if builds_over_error(words):
-                over_error.push((function.name, words.join(" ")))
+        for instruction in function.body:
+            match instruction:
+                Instruction.CallFunction(call) if facts.untagged_constructors.contains(call.callee) =>
+                    builds_untagged = true
+                _ if builds_over_error(instruction) => over_error.push((function.name, instruction.text()))
+                _ => continue
         if builds_untagged:
-            check := UntaggedCheck(facts: facts, ir: ir, function: function, kinds: {})
-            for problem in check.problems():
-                problems.push("{function.name}: {problem}")
+            check := UntaggedCheck(facts: facts, ir: ir, function: function)
+            problems.extend(check.problems().map(fn(problem: String) => "{function.name}: {problem}"))
     if over_error.is_empty():
         return problems
     named := ir.named_words()
@@ -57,54 +71,50 @@ pub fn check_untagged_stores(facts: Facts, ir: MarkedIr) -> List[String]:
             problems.push("{found.0}: `{found.1}` builds a struct over an unresolved type parameter, whose container defaults take no count of what is stored into them")
     return problems
 
-fn builds_untagged_container(facts: Facts, words: List[String]) -> Bool:
-    return words[0] == "call" and words.len() > 2 and facts.untagged_constructors.contains(words[2])
-
-fn builds_over_error(words: List[String]) -> Bool:
-    if words.len() < 4:
-        return false
-    if words[0] == "salloc":
-        return words[2].contains("<error>")
-    return words[0] == "call" and words[2] == "pith_struct_alloc" and words[3].contains("<error>")
+fn builds_over_error(instruction: Instruction) -> Bool:
+    return match instruction:
+        Instruction.Allocate(_, name, _) => name.contains("<error>")
+        Instruction.CallFunction(call) => call.callee == "pith_struct_alloc" and call.kind.contains("<error>")
+        _ => false
 
 impl UntaggedCheck:
     fn problems() -> List[String]:
-        for words in self.function.body:
-            self.note_kind(words)
-        blocks := all_blocks(self.function.body)
+        for instruction in self.function.body:
+            self.note_kind(instruction)
+        blocks := blocks_of(self.function.body)
         starts := self.states_at_starts(blocks)
         mut problems: List[String] := []
         for block, at in blocks:
             if let start = starts.get(at):
-                state := copy_of(start)
-                for i in block.start..block.end:
-                    words := self.function.body[i]
-                    self.check_store(state, words, problems)
-                    self.run(state, words)
+                state := start.copy()
+                for instruction in block.body:
+                    if let Instruction.CallFunction(call) = instruction:
+                        if let problem = self.problem_with(state, call):
+                            problems.push("`{instruction.text()}` {problem}")
+                    self.run(state, instruction)
         return problems
 
-    fn note_kind(words: List[String]):
-        count := words.len()
-        match words[0]:
-            "call" | "calli" | "callc" | "optval" if count > 3 =>
-                self.kinds[words[1]] = words[3]
-            "salloc" if count > 3 =>
-                self.kinds[words[1]] = words[2]
-            "rcall" if count > 4 =>
-                self.kinds[words[2]] = words[4]
-            "field" if count > 4 =>
-                self.kinds[words[1]] = words[4]
-            "concat" | "concatn" | "appendn" if count > 1 =>
-                self.kinds[words[1]] = "string"
-            "closure_ref" if count > 1 =>
-                self.kinds[words[1]] = "closure"
-            "load" if count > 2 =>
+    fn note_kind(instruction: Instruction):
+        match instruction:
+            Instruction.CallFunction(call) | Instruction.CallForPair(_, call) =>
+                self.kinds[call.result] = call.kind
+            Instruction.CallPointer(call) | Instruction.CallClosure(call) =>
+                self.kinds[call.result] = call.kind
+            Instruction.ValueOf(result, _, kind) | Instruction.Allocate(result, kind, _) =>
+                self.kinds[result] = kind
+            Instruction.ReadField(field) =>
+                self.kinds[field.result] = field.kind
+            Instruction.Binary("concat", result, _, _) | Instruction.Concat(result, _, _) | Instruction.Append(result, _, _) =>
+                self.kinds[result] = "string"
+            Instruction.ClosureOf(result, _) =>
+                self.kinds[result] = "closure"
+            Instruction.Load(result, name) =>
                 # a local's kind comes before that of a global with its name
-                if let kind = self.function.kinds.get(words[2]):
-                    self.kinds[words[1]] = kind
+                if let kind = self.function.kinds.get(name):
+                    self.kinds[result] = kind
                 else:
-                    if let kind = self.ir.globals.get(words[2]):
-                        self.kinds[words[1]] = kind
+                    if let kind = self.ir.globals.get(name):
+                        self.kinds[result] = kind
             _ => return
 
     ## a struct field, named by its struct and its index, or none when the struct is
@@ -112,80 +122,53 @@ impl UntaggedCheck:
     fn field_of(base: String, index: Int) -> String?:
         if let kind = self.kinds.get(base):
             mut name := kind
-            while name.starts_with("struct:"):
-                name = name.substring(7, name.len())
+            while let rest = name.strip_prefix("struct:"):
+                name = rest
             return "{name}:{index}"
         return none
 
     ## the containers that some path can bring to the start of each block that runs.
     fn states_at_starts(blocks: List[Block]) -> Map[Int, Untagged]:
-        mut starts := {0: Untagged(registers: {}, slots: {})}
+        mut starts := {0: Untagged()}
         mut work := [0]
         while let at = work.pop():
-            state := copy_of(starts[at])
-            for i in blocks[at].start..blocks[at].end:
-                self.run(state, self.function.body[i])
+            state := starts[at].copy()
+            for instruction in blocks[at].body:
+                self.run(state, instruction)
             for next in blocks[at].next:
-                mut has_grown := true
-                if let start = starts.get(next):
-                    in_registers := add_missing(start.registers, state.registers)
-                    in_slots := add_missing(start.slots, state.slots)
-                    has_grown = in_registers or in_slots
-                else:
-                    starts[next] = copy_of(state)
-                if has_grown and not work.contains(next):
+                is_new := not starts.contains_key(next)
+                has_grown := starts.get_or_insert(next, Untagged()).grow(state)
+                if (is_new or has_grown) and not work.contains(next):
                     work.push(next)
         return starts
 
-    fn run(state: Untagged, words: List[String]):
-        count := words.len()
-        match words[0]:
-            "call" if builds_untagged_container(self.facts, words) =>
-                state.registers[words[1]] = words.join(" ")
-            "load" if count > 2 => copy_entry(state.slots, words[2], state.registers, words[1])
-            "field" if count > 4 => self.read_field(state, words)
-            "store" if count > 2 => copy_entry(state.registers, words[2], state.slots, words[1])
-            "sstore" if count > 3 => self.store_field(state, words)
-            "call" | "calli" | "callc" | "salloc" | "optval" | "concat" | "concatn" | "appendn" | "closure_ref" if count > 1 => state.registers.remove(words[1])
-            "iconst" | "fconst" | "strref" | "funcref" | "tuple_stack" | "closure_stack" | "optflag" if count > 1 => state.registers.remove(words[1])
-            "rcall" if count > 2 =>
-                state.registers.remove(words[1])
-                state.registers.remove(words[2])
-            _ => return
+    fn run(state: Untagged, instruction: Instruction):
+        match instruction:
+            Instruction.CallFunction(call) if self.facts.untagged_constructors.contains(call.callee) =>
+                state.registers[call.result] = instruction.text()
+            Instruction.Load(result, slot) => copy_entry(state.slots, slot, state.registers, result)
+            Instruction.Store(slot, value) => copy_entry(state.registers, value, state.slots, slot)
+            Instruction.ReadField(field) => copy_entry(state.slots, self.field_of(field.object, field.offset / 8).unwrap_or(""), state.registers, field.result)
+            # a field is named by its struct's type, and other structs of that type may
+            # hold an untagged container still. so a store of another value clears nothing.
+            Instruction.StoreField(object, index, value) =>
+                if let built = state.registers.get(value):
+                    if let field = self.field_of(object, index):
+                        state.slots[field] = built
+            _ =>
+                for register in instruction.writes():
+                    state.registers.remove(register)
 
-    fn read_field(state: Untagged, words: List[String]):
-        bytes := parse_int(words[3]) catch err:
-            state.registers.remove(words[1])
-            return
-        if let field = self.field_of(words[2], bytes / 8):
-            copy_entry(state.slots, field, state.registers, words[1])
-        else:
-            state.registers.remove(words[1])
-
-    ## a field is named by its struct's type, and other structs of that type may
-    ## hold an untagged container still. so a store of another value clears nothing.
-    fn store_field(state: Untagged, words: List[String]):
-        index := parse_int(words[2]) catch err:
-            return
-        if let built = state.registers.get(words[3]):
-            if let field = self.field_of(words[1], index):
-                state.slots[field] = built
-
-    fn check_store(state: Untagged, words: List[String], problems: List[String]):
-        if words[0] != "call" or words.len() < 5:
-            return
-        if let arguments = self.facts.stores.get(words[2]):
-            container := 5 + arguments.container
-            value := 5 + arguments.value
-            if container >= words.len() or value >= words.len():
-                return
-            if let built = state.registers.get(words[container]):
-                kind := self.kinds.get(words[value]).unwrap_or("unknown")
+    ## what is wrong with a call that stores a value in a container.
+    fn problem_with(state: Untagged, call: Call) -> String?:
+        if let arguments = self.facts.stores.get(call.callee):
+            container := call.arguments.get(arguments.container).unwrap_or("")
+            if let value = call.arguments.get(arguments.value):
+                kind := self.kinds.get(value).unwrap_or("unknown")
                 if self.facts.is_counted(kind):
-                    problems.push("`{words.join(" ")}` stores a borrowed {kind} into a container built untagged by `{built}`, which takes no count of it")
-
-fn copy_of(state: Untagged) -> Untagged:
-    return Untagged(registers: state.registers.copy(), slots: state.slots.copy())
+                    if let built = state.registers.get(container):
+                        return "stores a borrowed {kind} into a container built untagged by `{built}`, which takes no count of it"
+        return none
 
 ## give `target` in `to` what `source` has in `entries`, or nothing.
 fn copy_entry(entries: Map[String, String], source: String, to: Map[String, String], target: String):
@@ -193,12 +176,3 @@ fn copy_entry(entries: Map[String, String], source: String, to: Map[String, Stri
         to[target] = value
     else:
         to.remove(target)
-
-## add the entries of `more` that `entries` has no key for, and say whether there
-## were any.
-fn add_missing(entries: Map[String, String], more: Map[String, String]) -> Bool:
-    before := entries.len()
-    for key, value in more:
-        if not entries.contains_key(key):
-            entries[key] = value
-    return entries.len() > before

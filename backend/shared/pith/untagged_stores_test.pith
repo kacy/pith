@@ -17,7 +17,7 @@ fn field_store(constructor: String) -> List[String]:
         "func main 0 void; mark kind saved Saved; mark kind src Src; mark owns saved struct; param src",
         "call 56 {constructor} map 0; iconst 59 1; call 58 pith_struct_alloc struct:Saved 1 59; sstore 58 0 56",
         "store saved 58; load 87 saved; field 88 87 0 map lists; strref 89 m0s3; load 90 src",
-        "field 91 90 0 string name; call 92 map_insert void 3 88 89 91; ret; endfunc"
+        "field 91 90 0 string name; call 92 map_insert void 3 88 89 91; iconst 99 0; ret 99; endfunc"
     ]
 
 test "a string stored in an untagged map of a field is reported":
@@ -31,7 +31,7 @@ test "a struct built over the error type is reported":
     problems := problems_of([
         "func make__string 0 struct:Bag; call 0 pith_map_new_default map 0; iconst 2 1",
         "call 1 pith_struct_alloc struct:Bag[<error>] 1 2; sstore 1 0 0; ret 1; endfunc",
-        "func main 0 void; call 3 make__string struct:Bag 0; ret; endfunc"
+        "func main 0 void; call 3 make__string struct:Bag 0; iconst 99 0; ret 99; endfunc"
     ])!
     assert_eq(problems.len(), 1)
     assert(problems[0].contains("Bag[<error>]"))
@@ -48,7 +48,7 @@ test "a store that carries the kind of the value is fine":
     problems := problems_of([
         "func f 1 void; param s; mark kind s string; call 1 pith_list_new_default list 0; store xs 1; load 2 xs",
         "load 3 s; iconst 4 1; call 5 list_push_kind void 3 2 3 4; load 6 xs; iconst 7 9",
-        "call 8 pith_list_push_value void 2 6 7; ret; endfunc"
+        "call 8 pith_list_push_value void 2 6 7; iconst 99 0; ret 99; endfunc"
     ])!
     assert(problems.is_empty())
 
@@ -56,7 +56,7 @@ test "a slot that gets a tagged list later is not reported":
     problems := problems_of([
         "func f 1 void; param s; mark kind s string; call 1 pith_list_new_default list 0; store xs 1",
         "call 2 pith_list_new_cstr list 0; store xs 2; load 3 xs; load 4 s",
-        "call 5 pith_list_push_value void 2 3 4; ret; endfunc"
+        "call 5 pith_list_push_value void 2 3 4; iconst 99 0; ret 99; endfunc"
     ])!
     assert(problems.is_empty())
 
@@ -65,7 +65,7 @@ test "a slot with an untagged list on one path is reported":
         "func f 2 void; param cond; param s; mark kind s string; load 1 cond; brif 1 L1 L2",
         "label L1; call 2 pith_list_new_default list 0; store xs 2; jmp L3",
         "label L2; call 3 pith_list_new_cstr list 0; store xs 3; jmp L3",
-        "label L3; load 4 xs; load 5 s; call 6 pith_list_push_value_owned void 2 4 5; ret; endfunc"
+        "label L3; load 4 xs; load 5 s; call 6 pith_list_push_value_owned void 2 4 5; iconst 99 0; ret 99; endfunc"
     ])!
     assert_eq(problems.len(), 1)
     assert(problems[0].contains("pith_list_push_value_owned"))
@@ -75,6 +75,7 @@ test "the results of concat, rcall and closure_ref are counted":
     problems := problems_of([
         "func f 1 void; param s; mark kind s string; call 1 pith_list_new_default list 0; load 2 s; concat 3 2 2",
         "call 4 pith_list_push_value void 2 1 3; rcall 5 6 make_str string 0",
-        "call 7 pith_list_set_value_owned void 3 1 5 6; closure_ref 8 f; call 9 list_insert void 3 1 5 8; ret; endfunc"
+        "call 7 pith_list_set_value_owned void 3 1 5 6; closure_ref 8 f; call 9 list_insert void 3 1 5 8",
+        "iconst 99 0; ret 99; endfunc"
     ])!
     assert_eq(problems.len(), 3)

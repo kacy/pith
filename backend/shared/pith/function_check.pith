@@ -1,9 +1,11 @@
 # function_check.pith - what the balance rule knows about one function, whichever
 # path it follows
 
+import std.collections as collections
 from domain import BORROWED, MAYBE_NULL, OWNED, RESULT_SHELL, SHELL, STACK_CLOSURE, STACK_SHELL, State
 from facts import Facts
-from marked_ir import Function, MarkedIr
+from ir import Call, Instruction
+from marked_ir import Function, MarkedIr, makes_plain
 
 pub enum SlotClass:
     ## the cleanup releases it, or it is a global: it holds one count or a null
@@ -19,61 +21,37 @@ pub struct FunctionCheck:
     pub ir: MarkedIr
     pub function: Function
     ## unmarked slots that only hold plain values
-    scalar_temps: Set[String]
-    ## the constant in each register that an `iconst` sets
-    pub constants: Map[String, String]
+    scalar_temps: Set[String] = {}
     ## registers that a retain or a release names. the emitter counts these, even
     ## where a generic body left their kind open.
-    pub counted_registers: Set[String]
+    pub counted_registers: Set[String] = {}
     ## the slots that the function stores to
-    pub stored_slots: Set[String]
+    pub stored_slots: Set[String] = {}
     ## objects an `rcall` made for a plain payload, which hold a count only when the
     ## call failed
-    pub plain_payloads: Set[String]
+    pub plain_payloads: Set[String] = {}
     ## the problems: counts given up that the path did not hold, and all others
-    pub over_releases: List[String]
-    pub problems: List[String]
+    pub over_releases: List[String] = []
+    pub problems: List[String] = []
     ## what two paths do not agree on, when that is why the function can't be checked
-    pub join_detail: String
+    pub join_detail: String? = none
     ## the instruction that made each object, for messages
-    origins: Map[String, List[String]]
-    ## the instruction that runs now, and the register it sets
-    pub current: List[String]
-    pub target: String
+    origins: Map[String, Instruction] = {}
+    ## the instruction that runs now
+    pub current: Instruction = Instruction.Note
     ## how many fields were read so far
-    pub reads: Int
+    pub reads: Int = 0
 
 ## get ready to check a function.
 pub fn new_function_check(facts: Facts, ir: MarkedIr, function: Function) -> FunctionCheck:
-    mut check := FunctionCheck(
-        facts: facts,
-        ir: ir,
-        function: function,
-        scalar_temps: {},
-        constants: {},
-        counted_registers: {},
-        stored_slots: {},
-        plain_payloads: {},
-        over_releases: [],
-        problems: [],
-        join_detail: "",
-        origins: {},
-        current: [],
-        target: "",
-        reads: 0
-    )
+    mut check := FunctionCheck(facts: facts, ir: ir, function: function)
     check.scalar_temps = check.find_scalar_temps()
-    for words in function.body:
-        match words[0]:
-            "call" =>
-                if words.len() > 5 and (facts.retains.contains(words[2]) or facts.releases.contains(words[2])):
-                    check.counted_registers.add(words[5])
-            "store" =>
-                if words.len() > 2:
-                    check.stored_slots.add(words[1])
-            "iconst" =>
-                if words.len() > 2:
-                    check.constants[words[1]] = words[2]
+    for instruction in function.body:
+        match instruction:
+            Instruction.CallFunction(call) if facts.retains.contains(call.callee) or facts.releases.contains(call.callee) =>
+                if let register = call.arguments.first():
+                    check.counted_registers.add(register)
+            Instruction.Store(slot, _) => check.stored_slots.add(slot)
             _ => continue
     check.count_what_carriers_hold()
     return check
@@ -83,13 +61,17 @@ impl FunctionCheck:
     ## loaded from the slot.
     fn count_what_carriers_hold():
         mut slots: Set[String] := {}
-        for words in self.function.body:
-            if words[0] == "load" and words.len() > 2 and self.counted_registers.contains(words[1]):
-                if self.function.kinds.get(words[2]).unwrap_or("unknown") == "unknown":
-                    slots.add(words[2])
-        for words in self.function.body:
-            if words[0] == "store" and words.len() > 2 and slots.contains(words[1]):
-                self.counted_registers.add(words[2])
+        for instruction in self.function.body:
+            match instruction:
+                Instruction.Load(register, slot) if self.counted_registers.contains(register) and self.has_open_kind(slot) => slots.add(slot)
+                _ => continue
+        for instruction in self.function.body:
+            match instruction:
+                Instruction.Store(slot, register) if slots.contains(slot) => self.counted_registers.add(register)
+                _ => continue
+
+    fn has_open_kind(slot: String) -> Bool:
+        return self.function.kinds.get(slot).unwrap_or("unknown") == "unknown"
 
     ## the kind of a global or a marked local, or none.
     pub fn kind_of(name: String) -> String?:
@@ -107,27 +89,23 @@ impl FunctionCheck:
         mut plain: Set[String] := {}
         mut loads: List[(String, String)] := []
         mut stores: Map[String, List[String]] := {}
-        for words in self.function.body:
-            op := words[0]
-            count := words.len()
-            if op == "load":
-                if count > 2:
-                    if let kind = self.kind_of(words[2]):
+        for instruction in self.function.body:
+            match instruction:
+                Instruction.Load(register, slot) =>
+                    if let kind = self.kind_of(slot):
                         if self.is_plain(kind):
-                            plain.add(words[1])
+                            plain.add(register)
                     else:
-                        loads.push((words[1], words[2]))
-            elif op == "store":
-                if count > 2 and self.kind_of(words[1]) == none:
-                    stores.get_or_insert(words[1], []).push(words[2])
-            elif op == "call" or op == "callc" or op == "calli":
-                if count > 3 and self.is_plain(words[3]):
-                    plain.add(words[1])
-            elif op == "field":
-                if count > 4 and self.is_plain(words[4]):
-                    plain.add(words[1])
-            elif op != "strref" and count > 1 and self.facts.plain_ops.contains(op):
-                plain.add(words[1])
+                        loads.push((register, slot))
+                Instruction.Store(slot, register) if self.kind_of(slot) == none =>
+                    stores.get_or_insert(slot, []).push(register)
+                Instruction.CallFunction(call) | Instruction.CallPointer(call) | Instruction.CallClosure(call) if self.is_plain(call.kind) => plain.add(call.result)
+                Instruction.ReadField(field) if self.is_plain(field.kind) => plain.add(field.result)
+                Instruction.Literal(_, _) => continue
+                _ if makes_plain(instruction) =>
+                    for register in instruction.writes():
+                        plain.add(register)
+                _ => continue
         mut scalars: Set[String] := {}
         while true:
             for load in loads:
@@ -135,7 +113,7 @@ impl FunctionCheck:
                     plain.add(load.0)
             before := scalars.len()
             for slot, registers in stores:
-                if not scalars.contains(slot) and has_all(plain, registers):
+                if not scalars.contains(slot) and collections.all(registers, fn(register: String) => plain.contains(register)):
                     scalars.add(slot)
             if scalars.len() == before:
                 return scalars
@@ -161,22 +139,22 @@ impl FunctionCheck:
                 temps.add(slot)
         return temps
 
+    ## the thread-local slot that the first argument of a call names.
+    pub fn thread_slot(call: Call) -> String?:
+        if let first = call.arguments.first():
+            if let number = self.function.constants.get(first):
+                return "tls:{number}"
+        return none
+
     ## the instruction that made an object, or `other` for one that was there at the
     ## start.
     pub fn origin(object: String, other: String) -> String:
-        if let words = self.origins.get(object):
-            return words.join(" ")
-        return other
+        return if let maker = self.origins.get(object): maker.text() else: other
 
-    ## the object that the current instruction makes, named by the register it sets.
-    pub fn new_object(state: State, count: Int) -> String:
-        object := "r{self.target}"
-        mut is_in_slot := false
-        for _, held in state.slots:
-            if held == object:
-                is_in_slot = true
-                break
-        if not is_in_slot:
+    ## the object that the current instruction makes in a register.
+    pub fn new_object(state: State, register: String, count: Int) -> String:
+        object := "r{register}"
+        if not collections.any(state.slots.values(), fn(held: String) => held == object):
             self.drop_old_object(state, object)
         state.counts[object] = count
         state.forget(object, MAYBE_NULL)
@@ -193,9 +171,3 @@ impl FunctionCheck:
                 self.problems.push("stack shell `{object}` still holds owned field `{field}` when `{self.origin(object, object)}` runs again (leak)")
         state.forget(object, SHELL + RESULT_SHELL + STACK_SHELL + STACK_CLOSURE)
         state.forget_fields(object, OWNED + BORROWED)
-
-fn has_all(set: Set[String], names: List[String]) -> Bool:
-    for name in names:
-        if not set.contains(name):
-            return false
-    return true

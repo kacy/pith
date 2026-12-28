@@ -12,22 +12,20 @@ from untagged_stores import check_untagged_stores
 ## a line for each function that was not decided.
 pub fn check_program(facts: Facts, ir: MarkedIr, with_details: Bool) -> List[String]:
     mut lines := count_lines(check_counts(facts, ir), with_details)
-    for problem in check_borrows(facts, ir):
-        lines.push("  borrow: {problem}")
-    for problem in check_untagged_stores(facts, ir):
-        lines.push("  borrow: {problem}")
+    lines.extend(marked("borrow", check_borrows(facts, ir)))
+    lines.extend(marked("borrow", check_untagged_stores(facts, ir)))
     return lines
+
+fn marked(kind: String, findings: List[String]) -> List[String]:
+    return findings.map(fn(finding: String) => "  {kind}: {finding}")
 
 fn count_lines(report: CountReport, with_details: Bool) -> List[String]:
     mut lines := ["count check: {report.balanced} balanced, {report.unbalanced} unbalanced, {report.undecided} undecided, {report.without_marks} without marks"]
-    for problem in report.problems:
-        lines.push("  unbalanced: {problem}")
+    lines.extend(marked("unbalanced", report.problems))
     if not report.reasons.is_empty():
         reasons := report.reasons.keys().sort().map(fn(reason: String) => "{report.reasons[reason]} {reason}")
         lines.push("  undecided: {reasons.join(", ")}")
     if with_details:
-        for detail in report.join_details:
-            lines.push("  join: {detail}")
-        for function in report.undecided_functions:
-            lines.push("  undecided fn: {function}")
+        lines.extend(marked("join", report.join_details))
+        lines.extend(marked("undecided fn", report.undecided_functions))
     return lines

@@ -219,6 +219,8 @@ fn new_walk(module: Module, known: KnownFunction) -> Walk:
     return walk
 
 impl Walk:
+    ## walk through the blocks until no path brings anything new, and return the uses that
+    ## come too late.
     fn run() -> List[Late]:
         blocks := blocks_of(self.known.function.body)
         made_in := blocks.map(made_by)
@@ -234,11 +236,7 @@ impl Walk:
                 self.state = starts[b].copy()
                 # a register that this block makes again had another value before
                 self.rename_roots(made_in[b])
-                self.found = []
-                for instruction, i in block.body:
-                    self.at = block.start + i
-                    self.step(instruction)
-                found[b] = self.found
+                found[b] = self.run_block(block)
                 for name in self.state.keys():
                     if made_in[b].contains(name) and not crossing.contains(name):
                         self.state.remove(name)
@@ -253,7 +251,15 @@ impl Walk:
             all.extend(found.get(b).unwrap_or([]))
         return all
 
-    ## fill `last_reads`, and return the registers that another block reads.
+    fn run_block(block: Block) -> List[Late]:
+        self.found = []
+        for instruction, i in block.body:
+            self.at = block.start + i
+            self.step(instruction)
+        return self.found
+
+    ## fill `last_reads`, and return the registers that another block reads, or code that
+    ## never runs.
     fn find_last_reads(blocks: List[Block], made_in: List[Set[String]]) -> Set[String]:
         mut crossing: Set[String] := {}
         for block, b in blocks:
@@ -263,6 +269,9 @@ impl Walk:
                         self.last_reads[register] = block.start + i
                     else:
                         crossing.add(register)
+            for instruction in block.dead:
+                for register in reads(instruction):
+                    crossing.add(register)
         for _, owner in self.private:
             if let map = owner:
                 crossing.add(map)

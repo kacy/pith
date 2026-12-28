@@ -1,0 +1,327 @@
+# std.crypto.argon2 - the Argon2id password hash (RFC 9106)
+#
+# a hash that needs a chosen amount of memory and time, so that guessing passwords is
+# expensive. `std.crypto.password` is the way to store a password: it adds the salt,
+# the text format and the check. this module is the hash by itself.
+#
+# the lanes are filled one after the other. more of them change the result, as the RFC
+# says, and don't make it faster.
+
+import std.bits as bits
+import std.bytes as bytes
+import std.c as c
+import std.crypto.blake2b as blake2b
+import std.encoding as encoding
+
+VERSION := 19
+# the number of the variant: 0 is Argon2d and 1 is Argon2i.
+ARGON2ID := 2
+
+pub MIN_SALT_LEN := 8
+pub MAX_SALT_LEN := 1024
+pub MIN_TAG_LEN := 4
+pub MAX_TAG_LEN := 1024
+pub MAX_PASSES := 1024
+pub MAX_LANES := 64
+# 1 GiB. the amount can come from a file or a request, so it has a limit.
+pub MAX_MEMORY_KIB := 1048576
+
+BLOCK_LEN := 1024
+BLOCK_WORDS := 128
+# each lane is filled in four parts, and a part can only refer to finished parts of the
+# other lanes.
+SLICES := 4
+
+# how much work a hash takes: passes over the memory, KiB of memory, and lanes.
+pub struct Cost:
+    pub passes: Int
+    pub memory_kib: Int
+    pub lanes: Int
+
+# the Argon2id tag of a password, `tag_len` bytes long.
+pub fn tag(password: Bytes, salt: Bytes, cost: Cost, tag_len: Int) -> Bytes!:
+    return keyed_tag(password, salt, bytes.empty(), bytes.empty(), cost, tag_len)!
+
+# the tag with a secret key and associated data mixed in. either can be empty.
+pub fn keyed_tag(password: Bytes, salt: Bytes, secret: Bytes, associated: Bytes, cost: Cost, tag_len: Int) -> Bytes!:
+    check_range("salt length", salt.len(), MIN_SALT_LEN, MAX_SALT_LEN)!
+    check_range("tag length", tag_len, MIN_TAG_LEN, MAX_TAG_LEN)!
+    check_range("pass count", cost.passes, 1, MAX_PASSES)!
+    check_range("lane count", cost.lanes, 1, MAX_LANES)!
+    check_range("memory in KiB", cost.memory_kib, 8 * cost.lanes, MAX_MEMORY_KIB)!
+
+    start := bytes.buffer()
+    for word in [cost.lanes, tag_len, cost.memory_kib, cost.passes, VERSION, ARGON2ID]:
+        start.write_word(word, 4)
+    for part in [password, salt, secret, associated]:
+        start.write_word(part.len(), 4)
+        start.write(part)
+
+    segment_len := cost.memory_kib / (SLICES * cost.lanes)
+    lane_len := segment_len * SLICES
+    room := c.buffer(lane_len * cost.lanes * BLOCK_LEN)!
+    defer room.wipe()
+    scratch := c.buffer(4 * BLOCK_LEN)!
+    defer scratch.wipe()
+    matrix := Matrix(room.pointer(), scratch.pointer(), cost.lanes, lane_len, segment_len, cost.passes)
+    matrix.fill(blake2b.digest(start.take_bytes(), 64)!)!
+    return long_digest(matrix.last_column(), tag_len)!
+
+fn check_range(what: String, value: Int, low: Int, high: Int) -> Bool!:
+    if value < low or value > high:
+        fail "an Argon2 {what} is between {low} and {high}, not {value}"
+    return true
+
+# a digest of any length: one of BLAKE2b up to 64 bytes, and the first halves of a
+# chain of them for more.
+fn long_digest(data: Bytes, size: Int) -> Bytes!:
+    first := bytes.buffer()
+    first.write_word(size, 4)
+    first.write(data)
+    mut link := blake2b.digest(first.take_bytes(), min(size, 64))!
+    output := bytes.buffer()
+    while size - output.len() > 64:
+        output.write(link.slice(0, 32))
+        link = blake2b.digest(link, min(size - output.len(), 64))!
+    output.write(link)
+    return output.take_bytes()
+
+# the memory that a hash fills, as a row of 1 KiB blocks for each lane. `scratch` has
+# room for four more. every offset below comes from a lane and a column that are in
+# range, so each load and store is inside one of the two.
+struct Matrix:
+    memory: Pointer
+    scratch: Pointer
+    lanes: Int
+    lane_len: Int
+    segment_len: Int
+    passes: Int
+
+impl Matrix:
+    fn block(lane: Int, column: Int) -> Pointer:
+        return self.memory.offset((lane * self.lane_len + column) * BLOCK_LEN)
+
+    fn fill(seed: Bytes) -> Bool!:
+        for lane in 0..self.lanes:
+            for column in 0..2:
+                input := bytes.buffer()
+                input.write(seed)
+                input.write_word(column, 4)
+                input.write_word(lane, 4)
+                first := long_digest(input.take_bytes(), BLOCK_LEN)!
+                block := self.block(lane, column)
+                for i in 0..BLOCK_WORDS:
+                    unsafe block.store[Int](bytes.read_word(first, i * 8, 8), i * 8)
+        for pass in 0..self.passes:
+            for part in 0..SLICES:
+                for lane in 0..self.lanes:
+                    self.fill_segment(pass, part, lane)
+        return true
+
+    # fills one part of a lane. each block is mixed from the one before it and an
+    # earlier block. the choice of the earlier one must not depend on the password
+    # during the first half of the first pass, so it comes from a counter there.
+    fn fill_segment(pass: Int, part: Int, lane: Int):
+        from_counter := pass == 0 and part < 2
+        addresses := self.scratch.offset(BLOCK_LEN)
+        counter := self.scratch.offset(2 * BLOCK_LEN)
+        if from_counter:
+            for word, i in [pass, lane, part, self.lanes * self.lane_len, self.passes, ARGON2ID, 0]:
+                unsafe counter.store[Int](word, i * 8)
+        # the first two blocks of a lane are there already
+        skipped := if pass == 0 and part == 0: 2 else: 0
+        if from_counter and skipped > 0:
+            self.next_addresses(addresses, counter)
+        for index in skipped..self.segment_len:
+            column := part * self.segment_len + index
+            previous := self.block(lane, if column == 0: self.lane_len - 1 else: column - 1)
+            if from_counter and index % BLOCK_WORDS == 0:
+                self.next_addresses(addresses, counter)
+            choice := if from_counter: unsafe addresses.load[Int](index % BLOCK_WORDS * 8) else: unsafe previous.load[Int]()
+            other := if pass == 0 and part == 0: lane else: bits.shr(choice, 32) % self.lanes
+            earlier := self.block(other, self.reference_column(pass, part, index, bits.mask32(choice), other == lane))
+            unsafe fill_block(previous, earlier, self.block(lane, column), self.scratch, pass > 0)
+
+    # fills `addresses` with the next 128 choices.
+    fn next_addresses(addresses: Pointer, counter: Pointer):
+        unsafe:
+            zero := self.scratch.offset(3 * BLOCK_LEN)
+            counter.store[Int](counter.load[Int](6 * 8) + 1, 6 * 8)
+            fill_block(zero, counter, addresses, self.scratch, false)
+            fill_block(zero, addresses, addresses, self.scratch, false)
+
+    # the column of the earlier block. `choice` picks one of the blocks that are
+    # finished, and recent ones are more likely.
+    fn reference_column(pass: Int, part: Int, index: Int, choice: Int, same_lane: Bool) -> Int:
+        finished := if pass == 0: part * self.segment_len else: self.lane_len - self.segment_len
+        usable := if same_lane: finished + index - 1 elif index == 0: finished - 1 else: finished
+        skewed := bits.shr(choice.wrapping_mul(choice), 32)
+        back := bits.shr(usable * skewed, 32)
+        oldest := if pass == 0 or part == SLICES - 1: 0 else: (part + 1) * self.segment_len
+        return (oldest + usable - 1 - back) % self.lane_len
+
+    # the last blocks of all the lanes, combined.
+    fn last_column() -> Bytes:
+        output := bytes.buffer_with_capacity(BLOCK_LEN)
+        for i in 0..BLOCK_WORDS:
+            mut word := 0
+            for lane in 0..self.lanes:
+                word = bits.xor(word, unsafe self.block(lane, self.lane_len - 1).load[Int](i * 8))
+            output.write_word(word, 8)
+        return output.take_bytes()
+
+# mixes two blocks into `target`, on top of what it holds when `keep` is true. the
+# three can be the same block. `work` is one block of scratch memory.
+unsafe fn fill_block(first: Pointer, second: Pointer, target: Pointer, work: Pointer, keep: Bool):
+    for i in 0..BLOCK_WORDS:
+        at := i * 8
+        word := bits.xor(first.load[Int](at), second.load[Int](at))
+        work.store[Int](word, at)
+        target.store[Int](if keep: bits.xor(word, target.load[Int](at)) else: word, at)
+    # a block is eight rows of eight 16-byte cells
+    for row in 0..8:
+        permute(work.offset(row * 128), 16)
+    for column in 0..8:
+        permute(work.offset(column * 16), 128)
+    for i in 0..BLOCK_WORDS:
+        at := i * 8
+        target.store[Int](bits.xor(target.load[Int](at), work.load[Int](at)), at)
+
+# one BLAKE2b round over eight 16-byte cells that are `stride` bytes apart, with a
+# multiplication in place of the message.
+unsafe fn permute(cells: Pointer, stride: Int):
+    mut v0 := cells.load[Int](0)
+    mut v1 := cells.load[Int](8)
+    mut v2 := cells.load[Int](stride)
+    mut v3 := cells.load[Int](stride + 8)
+    mut v4 := cells.load[Int](stride * 2)
+    mut v5 := cells.load[Int](stride * 2 + 8)
+    mut v6 := cells.load[Int](stride * 3)
+    mut v7 := cells.load[Int](stride * 3 + 8)
+    mut v8 := cells.load[Int](stride * 4)
+    mut v9 := cells.load[Int](stride * 4 + 8)
+    mut v10 := cells.load[Int](stride * 5)
+    mut v11 := cells.load[Int](stride * 5 + 8)
+    mut v12 := cells.load[Int](stride * 6)
+    mut v13 := cells.load[Int](stride * 6 + 8)
+    mut v14 := cells.load[Int](stride * 7)
+    mut v15 := cells.load[Int](stride * 7 + 8)
+    v0 = multiply_add(v0, v4)
+    v12 = bits.rotr64(bits.xor(v12, v0), 32)
+    v8 = multiply_add(v8, v12)
+    v4 = bits.rotr64(bits.xor(v4, v8), 24)
+    v0 = multiply_add(v0, v4)
+    v12 = bits.rotr64(bits.xor(v12, v0), 16)
+    v8 = multiply_add(v8, v12)
+    v4 = bits.rotr64(bits.xor(v4, v8), 63)
+    v1 = multiply_add(v1, v5)
+    v13 = bits.rotr64(bits.xor(v13, v1), 32)
+    v9 = multiply_add(v9, v13)
+    v5 = bits.rotr64(bits.xor(v5, v9), 24)
+    v1 = multiply_add(v1, v5)
+    v13 = bits.rotr64(bits.xor(v13, v1), 16)
+    v9 = multiply_add(v9, v13)
+    v5 = bits.rotr64(bits.xor(v5, v9), 63)
+    v2 = multiply_add(v2, v6)
+    v14 = bits.rotr64(bits.xor(v14, v2), 32)
+    v10 = multiply_add(v10, v14)
+    v6 = bits.rotr64(bits.xor(v6, v10), 24)
+    v2 = multiply_add(v2, v6)
+    v14 = bits.rotr64(bits.xor(v14, v2), 16)
+    v10 = multiply_add(v10, v14)
+    v6 = bits.rotr64(bits.xor(v6, v10), 63)
+    v3 = multiply_add(v3, v7)
+    v15 = bits.rotr64(bits.xor(v15, v3), 32)
+    v11 = multiply_add(v11, v15)
+    v7 = bits.rotr64(bits.xor(v7, v11), 24)
+    v3 = multiply_add(v3, v7)
+    v15 = bits.rotr64(bits.xor(v15, v3), 16)
+    v11 = multiply_add(v11, v15)
+    v7 = bits.rotr64(bits.xor(v7, v11), 63)
+    v0 = multiply_add(v0, v5)
+    v15 = bits.rotr64(bits.xor(v15, v0), 32)
+    v10 = multiply_add(v10, v15)
+    v5 = bits.rotr64(bits.xor(v5, v10), 24)
+    v0 = multiply_add(v0, v5)
+    v15 = bits.rotr64(bits.xor(v15, v0), 16)
+    v10 = multiply_add(v10, v15)
+    v5 = bits.rotr64(bits.xor(v5, v10), 63)
+    v1 = multiply_add(v1, v6)
+    v12 = bits.rotr64(bits.xor(v12, v1), 32)
+    v11 = multiply_add(v11, v12)
+    v6 = bits.rotr64(bits.xor(v6, v11), 24)
+    v1 = multiply_add(v1, v6)
+    v12 = bits.rotr64(bits.xor(v12, v1), 16)
+    v11 = multiply_add(v11, v12)
+    v6 = bits.rotr64(bits.xor(v6, v11), 63)
+    v2 = multiply_add(v2, v7)
+    v13 = bits.rotr64(bits.xor(v13, v2), 32)
+    v8 = multiply_add(v8, v13)
+    v7 = bits.rotr64(bits.xor(v7, v8), 24)
+    v2 = multiply_add(v2, v7)
+    v13 = bits.rotr64(bits.xor(v13, v2), 16)
+    v8 = multiply_add(v8, v13)
+    v7 = bits.rotr64(bits.xor(v7, v8), 63)
+    v3 = multiply_add(v3, v4)
+    v14 = bits.rotr64(bits.xor(v14, v3), 32)
+    v9 = multiply_add(v9, v14)
+    v4 = bits.rotr64(bits.xor(v4, v9), 24)
+    v3 = multiply_add(v3, v4)
+    v14 = bits.rotr64(bits.xor(v14, v3), 16)
+    v9 = multiply_add(v9, v14)
+    v4 = bits.rotr64(bits.xor(v4, v9), 63)
+    cells.store[Int](v0, 0)
+    cells.store[Int](v1, 8)
+    cells.store[Int](v2, stride)
+    cells.store[Int](v3, stride + 8)
+    cells.store[Int](v4, stride * 2)
+    cells.store[Int](v5, stride * 2 + 8)
+    cells.store[Int](v6, stride * 3)
+    cells.store[Int](v7, stride * 3 + 8)
+    cells.store[Int](v8, stride * 4)
+    cells.store[Int](v9, stride * 4 + 8)
+    cells.store[Int](v10, stride * 5)
+    cells.store[Int](v11, stride * 5 + 8)
+    cells.store[Int](v12, stride * 6)
+    cells.store[Int](v13, stride * 6 + 8)
+    cells.store[Int](v14, stride * 7)
+    cells.store[Int](v15, stride * 7 + 8)
+
+# a + b + 2ab, with the low halves of a and b in the product.
+fn multiply_add(a: Int, b: Int) -> Int:
+    return a.wrapping_add(b).wrapping_add(bits.mask32(a).wrapping_mul(bits.mask32(b)).wrapping_mul(2))
+
+fn repeated(byte: Int, count: Int) -> Bytes:
+    data := bytes.buffer()
+    for _ in 0..count:
+        data.write_byte(byte)
+    return data.take_bytes()
+
+test "argon2id matches the RFC's vector":
+    found := keyed_tag(repeated(1, 32), repeated(2, 16), repeated(3, 8), repeated(4, 12), Cost(3, 32, 4), 32)!
+    assert_eq(encoding.to_hex(found), "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659")
+
+fn sample(salt: String, cost: Cost, tag_len: Int) -> Bytes!:
+    return tag(bytes.from_string_utf8("password"), bytes.from_string_utf8(salt), cost, tag_len)!
+
+test "every argon2 input changes the tag":
+    base := sample("somesalt", Cost(2, 64, 1), 32)!
+    assert_eq(base, sample("somesalt", Cost(2, 64, 1), 32)!)
+    assert_ne(base, sample("othersalt", Cost(2, 64, 1), 32)!)
+    assert_ne(base, sample("somesalt", Cost(3, 64, 1), 32)!)
+    assert_ne(base, sample("somesalt", Cost(2, 128, 1), 32)!)
+    assert_ne(base, sample("somesalt", Cost(2, 64, 2), 32)!)
+    # a longer tag isn't a shorter one with more on the end
+    long := sample("somesalt", Cost(1, 8, 1), 128)!
+    assert_eq(long.len(), 128)
+    assert_ne(long.slice(0, 100), sample("somesalt", Cost(1, 8, 1), 100)!)
+
+test "argon2 refuses costs and lengths out of range":
+    assert(sample("short", Cost(1, 8, 1), 32).is_err)
+    assert(sample("somesalt", Cost(0, 8, 1), 32).is_err)
+    assert(sample("somesalt", Cost(1, 8, 0), 32).is_err)
+    assert(sample("somesalt", Cost(1, 15, 2), 32).is_err)
+    assert(sample("somesalt", Cost(1, MAX_MEMORY_KIB + 1, 1), 32).is_err)
+    assert(sample("somesalt", Cost(1, 8, 1), 3).is_err)
+    assert(sample("somesalt", Cost(1, 8, 1), 1025).is_err)
+    assert(sample("somesalt", Cost(1, 8, 1), 4).is_ok)

@@ -11,9 +11,10 @@ mod memory;
 pub(super) use calls::join_int_bits;
 
 use super::arith::{emit_bits_op, emit_checked_int_arith, emit_checked_int_div_or_mod, iconst_of};
+use super::externs::{word_of, CFunctions};
 use super::fast_paths::string_lit_addr;
-use super::instrumentation::{emit_preempt_safepoint, SanitizeHooks};
-use super::ir_values::{get_label, get_reg, push_return_types};
+use super::instrumentation::{coerce_word, emit_preempt_safepoint, SanitizeHooks};
+use super::ir_values::{get_label, get_reg};
 use super::module::emit_main_prologue;
 use super::passes::nonneg::{var_ranges, IntRange};
 use super::passes::scans::scan_known_closures;
@@ -21,7 +22,6 @@ use crate::{CodeGen, CompileError};
 use cranelift::codegen::ir::{FuncRef, Function, GlobalValue};
 use cranelift::prelude::*;
 use cranelift_module::{DataId, FuncId, Module};
-use pith_backend_shared::externs::ExternFunction;
 use pith_backend_shared::ir::{parse_i64_operand, parse_reg, result_abi_payload_type};
 use pith_backend_shared::runtime_table::AbiType;
 use std::collections::{HashMap, HashSet};
@@ -31,8 +31,7 @@ use std::collections::{HashMap, HashSet};
 pub(super) struct ModuleCtx<'a> {
     pub(super) runtime_funcs: &'a HashMap<String, FuncId>,
     pub(super) declared_funcs: &'a HashMap<String, FuncId>,
-    /// C functions, by what the IR calls them
-    pub(super) externs: &'a HashMap<String, (FuncId, ExternFunction<'a>)>,
+    pub(super) c_functions: &'a CFunctions<'a>,
     pub(super) string_lits: &'a HashMap<String, DataId>,
     pub(super) struct_names: &'a HashSet<String>,
     pub(super) global_data: &'a HashMap<String, DataId>,
@@ -159,10 +158,8 @@ pub(super) fn compile_ir_function_with_loc(
     }
     let mut ctx = codegen.module.make_context();
 
-    for _ in param_names {
-        ctx.func.signature.params.push(AbiParam::new(types::I64));
-    }
-    push_return_types(&mut ctx.func.signature.returns, func_retkind);
+    let callback = mctx.c_functions.callbacks.get(func_name);
+    ctx.func.signature = mctx.c_functions.signature(codegen, func_name, param_names.len(), func_retkind)?;
 
     let mut builder_ctx = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(&mut ctx.func, &mut builder_ctx);
@@ -192,10 +189,14 @@ pub(super) fn compile_ir_function_with_loc(
 
     for (i, name) in param_names.iter().enumerate() {
         if i < block_params.len() {
+            let word = match callback {
+                Some(callback) => word_of(&mut builder, block_params[i], callback.params[i]),
+                None => block_params[i],
+            };
             let var = builder.declare_var(types::I64);
-            builder.def_var(var, block_params[i]);
+            builder.def_var(var, word);
             named_vars.insert(name.clone(), var);
-            regs.insert(i, block_params[i]);
+            regs.insert(i, word);
         }
     }
 
@@ -589,6 +590,8 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
                     }
                 } else {
                     let val = get_reg(&self.regs, parts[1])?;
+                    let ty = self.builder.func.signature.returns[0].value_type;
+                    let val = coerce_word(&mut self.builder, val, ty);
                     self.builder.ins().return_(&[val]);
                 }
                 self.terminated = true;

@@ -324,9 +324,9 @@ impl Writes:
         if callee.starts_with("pith_tls_get_or_init"):
             # the first read of a thread-local runs its initializer
             return if let initializer = call.arguments.get(1): self.places_through(known, initializer) else: ANYWHERE
-        # C has no way to call back into the program
+        # C can only get at the program's values by calling it back
         if callee.starts_with("c."):
-            return 0
+            return self.ir.callbacks.reduce(0, fn(places: Int, name: String) => bit_or(places, self.places.get(name).unwrap_or(0)))
         # a function that the ownership table does not have may do anything
         if not self.facts.runtime.contains_key(callee):
             return ANYWHERE

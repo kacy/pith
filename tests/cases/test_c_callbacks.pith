@@ -1,0 +1,88 @@
+# functions that C calls: in tasks, one inside another, and while they wait
+
+import c_callbacks_helper as helper
+from c_callbacks_helper import descending
+
+extern "c":
+    fn qsort(base: Pointer, count: Int, size: Int, compare: Pointer)
+    fn bsearch(key: Pointer, base: Pointer, count: Int, size: Int, compare: Pointer) -> Pointer
+    fn malloc(size: Int) -> Pointer
+    fn free(memory: Pointer)
+
+struct Seen:
+    text: String
+
+threadlocal mut depth: Int := 0
+threadlocal mut seen: List[Seen] := []
+questions := Channel[Int](0)
+answers := Channel[Int](0)
+lock := Mutex()
+
+unsafe fn ascending(a: Pointer, b: Pointer) -> Int32:
+    left := a.load[Int]()
+    right := b.load[Int]()
+    return if left < right: Int32(-1) elif left > right: Int32(1) else: Int32(0)
+
+# keeps values of its own, and drops them
+fn noting(a: Pointer, b: Pointer) -> Int32:
+    seen.push(Seen("{unsafe a.load[Int]()} and {unsafe b.load[Int]()}"))
+    if seen.len() > 2:
+        seen.clear()
+    return unsafe ascending(a, b)
+
+# waits for another task, sleeps, takes a lock, and calls C again
+fn waiting(a: Pointer, b: Pointer) -> Int32:
+    depth = depth + 1
+    questions.send(depth)
+    answer := answers.recv()
+    sleep(1)
+    lock.lock()
+    lock.unlock()
+    inner := sorted([3, 1, 2], unsafe Pointer(ascending))
+    return if inner[0] == 1 and answer == depth * 2: unsafe ascending(a, b) else: Int32(0)
+
+fn sorted(values: List[Int], compare: Pointer) -> List[Int]:
+    memory := unsafe malloc(values.len() * 8)
+    for value, i in values:
+        unsafe memory.store[Int](value, i * 8)
+    unsafe qsort(memory, values.len(), 8, compare)
+    mut found: List[Int] := []
+    for i in 0..values.len():
+        found.push(unsafe memory.load[Int](i * 8))
+    unsafe free(memory)
+    return found
+
+fn answer_all():
+    while let question = questions.recv():
+        answers.send(question * 2)
+
+fn in_a_task(first: Int) -> Bool:
+    found := sorted([first + 5, first, first + 3], Pointer(waiting))
+    return found[0] == first and found[2] == first + 5 and depth > 1
+
+fn find(values: List[Int], wanted: Int) -> Int:
+    memory := unsafe malloc(values.len() * 8 + 8)
+    defer unsafe free(memory)
+    for value, i in values:
+        unsafe memory.store[Int](value, i * 8)
+    key := memory.offset(values.len() * 8)
+    unsafe key.store[Int](wanted)
+    found := unsafe bsearch(key, memory, values.len(), 8, unsafe Pointer(ascending))
+    return if found.is_null(): -1 else: (found.address() - memory.address()) / 8
+
+fn main():
+    values := [5, 2, 9, 1]
+    print("{sorted(values, unsafe Pointer(ascending))}")
+    print("{sorted(values, Pointer(descending))} {sorted(values, Pointer(helper.descending))}")
+    print("{sorted(values, Pointer(noting))}")
+    print("{find([1, 4, 6], 6)} {find([1, 4, 6], 5)}")
+
+    answering := spawn answer_all()
+    first := spawn in_a_task(10)
+    second := spawn in_a_task(20)
+    print("{await first} {await second} {depth}")
+    questions.close()
+    await answering
+
+    release := unsafe Pointer(free)
+    print("{release.is_null()}")

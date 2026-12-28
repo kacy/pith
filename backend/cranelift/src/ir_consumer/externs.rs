@@ -1,11 +1,14 @@
-//! Imports of the C functions that a program calls.
+//! Imports of the C functions that a program calls, and its own functions that C calls.
 
+use super::ir_values::push_return_types;
 use crate::{CodeGen, CompileError};
 use cranelift::codegen::binemit::Reloc;
 use cranelift::prelude::*;
 use cranelift_module::{FuncId, Linkage, Module, ModuleReloc, ModuleRelocTarget, ModuleResult};
-use pith_backend_shared::externs::{extern_functions, ExternFunction, MachineType};
+use pith_backend_shared::externs::{c_functions, ExternFunction, MachineType};
 use std::collections::HashMap;
+
+const WORD: MachineType = MachineType::Int { bits: 64, signed: true };
 
 /// The value C passes for a machine type, which says how the bits above a
 /// narrow one are filled. None for void.
@@ -25,14 +28,38 @@ fn abi_param(ty: MachineType) -> Option<AbiParam> {
     })
 }
 
-/// Import the functions that the IR's `extern` lines declare, keyed by what
-/// the IR calls them.
-pub(super) fn declare_externs<'a>(
-    codegen: &mut CodeGen,
-    lines: &[&'a str],
-) -> Result<HashMap<String, (FuncId, ExternFunction<'a>)>, CompileError> {
+/// The functions that C and the program call each other by.
+#[derive(Default)]
+pub(super) struct CFunctions<'a> {
+    /// C functions, by what the IR calls them.
+    pub(super) externs: HashMap<String, (FuncId, ExternFunction<'a>)>,
+    /// The program's functions that C calls, by name.
+    pub(super) callbacks: HashMap<&'a str, ExternFunction<'a>>,
+}
+
+impl CFunctions<'_> {
+    /// The types of a function of the program: words, unless C calls it.
+    pub(super) fn signature(&self, codegen: &CodeGen, name: &str, params: usize, retkind: &str) -> Result<Signature, CompileError> {
+        if let Some(callback) = self.callbacks.get(name) {
+            if callback.params.len() != params {
+                return Err(CompileError::ModuleError(format!("callback {name} doesn't have the function's {params} parameters")));
+            }
+            // a function always returns something, which C doesn't look at when it wants nothing
+            let result = if callback.result == MachineType::Void { WORD } else { callback.result };
+            return Ok(signature(codegen, &callback.params, result));
+        }
+        let mut sig = codegen.module.make_signature();
+        sig.params.resize(params, AbiParam::new(types::I64));
+        push_return_types(&mut sig.returns, retkind);
+        Ok(sig)
+    }
+}
+
+/// Read the IR's `extern` and `callback` lines, and import the functions of the first.
+pub(super) fn declare_c_functions<'a>(codegen: &mut CodeGen, lines: &[&'a str]) -> Result<CFunctions<'a>, CompileError> {
+    let read = |kind| c_functions(lines.iter().copied(), kind).map_err(CompileError::ModuleError);
     let mut externs = HashMap::new();
-    for function in extern_functions(lines.iter().copied()).map_err(CompileError::ModuleError)? {
+    for function in read("extern")? {
         let id = match function.fixed {
             Some(fixed) => define_variadic_stub(codegen, &function, fixed),
             None => {
@@ -43,7 +70,22 @@ pub(super) fn declare_externs<'a>(
         .map_err(|e| CompileError::ModuleError(e.to_string()))?;
         externs.insert(function.callee(), (id, function));
     }
-    Ok(externs)
+    let callbacks = read("callback")?.into_iter().map(|function| (function.name, function)).collect();
+    Ok(CFunctions { externs, callbacks })
+}
+
+/// A value of a machine type as a word.
+pub(super) fn word_of(builder: &mut FunctionBuilder<'_>, value: Value, ty: MachineType) -> Value {
+    match ty {
+        MachineType::Int { bits: 64, .. } => value,
+        MachineType::Int { signed: true, .. } => builder.ins().sextend(types::I64, value),
+        MachineType::Float { bits: 32 } => {
+            let wide = builder.ins().fpromote(types::F64, value);
+            builder.ins().bitcast(types::I64, MemFlags::new(), wide)
+        }
+        MachineType::Float { .. } => builder.ins().bitcast(types::I64, MemFlags::new(), value),
+        _ => builder.ins().uextend(types::I64, value),
+    }
 }
 
 fn signature(codegen: &CodeGen, params: &[MachineType], result: MachineType) -> Signature {
@@ -86,11 +128,10 @@ const JUMP: (&[u8], u32, Reloc, i64) = if cfg!(target_arch = "aarch64") {
 /// Define a function that goes on to one that takes `...`, for one list of argument
 /// types.
 fn define_variadic_stub(codegen: &mut CodeGen, function: &ExternFunction<'_>, fixed: usize) -> ModuleResult<FuncId> {
-    let word = MachineType::Int { bits: 64, signed: true };
     let mut params = function.params.clone();
     if VARIADIC_ON_STACK {
-        params[fixed..].fill(word);
-        params.splice(fixed..fixed, vec![word; variadic_padding(function)]);
+        params[fixed..].fill(WORD);
+        params.splice(fixed..fixed, vec![WORD; variadic_padding(function)]);
     }
     let sig = signature(codegen, &params, function.result);
     let stub = codegen.module.declare_function(function.name, Linkage::Local, &sig)?;

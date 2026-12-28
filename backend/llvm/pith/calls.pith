@@ -58,12 +58,7 @@ impl Lowering:
             return
         mut arguments: List[String] := []
         for param, i in function.params:
-            value := match param.name:
-                "i64" => values[i]
-                "double" => self.as_double(values[i])
-                "float" => self.instruction("fptrunc double {self.as_double(values[i])} to float")
-                _ => self.instruction("trunc i64 {values[i]} to {param.name}")
-            arguments.push("{param.name}{param.attribute} {value}")
+            arguments.push("{param.name}{param.attribute} {self.to_machine(param, values[i])}")
         returns := function.result
         text := "{function.call_start()}({arguments.join(", ")})"
         match returns.name:
@@ -72,8 +67,7 @@ impl Lowering:
                 self.set(result, "0")
             "double" => self.set_double(result, self.instruction(text))
             "float" => self.set_double(result, self.instruction("fpext float {self.instruction(text)} to double"))
-            "i64" => self.set(result, self.instruction(text))
-            _ => self.set(result, self.instruction("{returns.widen} {returns.name} {self.instruction(text)} to i64"))
+            _ => self.set(result, self.to_word(returns, self.instruction(text)))
 
     ## a call of the function that a register points at.
     pub fn call_pointer(call: Call):

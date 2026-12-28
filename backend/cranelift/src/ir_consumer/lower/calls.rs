@@ -2,7 +2,7 @@
 //! (`calli`), register-pair (`rcall`), and string-join lowering.
 
 use super::FuncLowerer;
-use crate::ir_consumer::externs::variadic_padding;
+use crate::ir_consumer::externs::{variadic_padding, word_of};
 use crate::ir_consumer::fast_paths::{
     checked_store_branch, emit_closure_call, inline_cstring_eq_literal, inline_list_get_opt,
     inline_list_set_value_branch, inline_runtime_call, is_noop_count_call, is_null_safe_release,
@@ -12,7 +12,7 @@ use crate::ir_consumer::ir_values::{get_label, get_reg, normalize_runtime_result
 use crate::CompileError;
 use cranelift::prelude::*;
 use cranelift_module::{FuncId, Module};
-use pith_backend_shared::externs::{ExternFunction, MachineType};
+use pith_backend_shared::externs::ExternFunction;
 use pith_backend_shared::ir::{parse_call_shape, parse_reg, retkind_expects_a_value};
 use pith_runtime::abi::{APPEND_MANY_MAX, CONCAT_MANY_MAX};
 
@@ -590,7 +590,7 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
             Ok(())
         } else if let Some(&fid) = self.mctx.runtime_funcs.get(fname) {
             self.lower_direct_call(reg, fname, retkind, fid, true, args)
-        } else if let Some((fid, function)) = self.mctx.externs.get(fname) {
+        } else if let Some((fid, function)) = self.mctx.c_functions.externs.get(fname) {
             self.lower_extern_call(reg, *fid, function, args)
         } else {
             Err(CompileError::ModuleError(format!(
@@ -630,17 +630,9 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
         coerce_call_args(&mut self.builder, fref, &mut args);
         let call = self.builder.ins().call(fref, &args);
         let result = self.builder.func.dfg.inst_results(call).first().copied();
-        let ins = self.builder.ins();
-        let word = match (result, function.result) {
-            (None, _) => ins.iconst(types::I64, 0),
-            (Some(value), MachineType::Float { bits: 32 }) => {
-                let wide = ins.fpromote(types::F64, value);
-                self.builder.ins().bitcast(types::I64, MemFlags::new(), wide)
-            }
-            (Some(value), MachineType::Float { .. }) => ins.bitcast(types::I64, MemFlags::new(), value),
-            (Some(value), MachineType::Int { bits: 64, .. }) => value,
-            (Some(value), MachineType::Int { signed: true, .. }) => ins.sextend(types::I64, value),
-            (Some(value), _) => ins.uextend(types::I64, value),
+        let word = match result {
+            Some(value) => word_of(&mut self.builder, value, function.result),
+            None => self.builder.ins().iconst(types::I64, 0),
         };
         self.regs.insert(reg, word);
         Ok(())

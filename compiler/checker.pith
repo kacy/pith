@@ -30,7 +30,7 @@ import checker_guards as cg
 from checker_guards import GuardStateSnapshot, register_struct_field_guard, struct_field_guard_of, is_weak_field, register_struct_field_frozen, register_struct_field_weak, locked_paths_contains, push_locked_path, pop_locked_path, swap_locked_paths, restore_locked_paths, enter_guard_lambda, leave_guard_lambda, guard_of_value, path_is_held, all_shards_are_held, shard_index_key_pair, require_held_key, require_sharded_held_key, check_guarded_field, locked_path_text, locked_path_key, locked_path_names, locked_body_reassigns, locked_path_has_indexed_prefix, note_locked_path_fields, buffer_path, note_field_write, note_shared_field_site, check_guard_rules, check_lock_escapes_in_block, holds_shared_buffer_type
 from driver import dr_is_trusted_std_bytes_file
 from checker_equality import reset_equality_state, types_structurally_equal, types_compatible
-from checker_extern import C_FLOAT, check_extern_function, check_unsafe_use, extra_machine_type, is_memory_type
+from checker_extern import C_FLOAT, check_c_callback, check_extern_function, check_unsafe_use, extra_machine_type, is_memory_type
 from checker_exhaustiveness import collect_arm_pattern_bindings, check_match_exhaustiveness
 from checker_type_intern import intern_list_type, intern_set_type, intern_map_type, intern_task_type, intern_channel_type
 from checker_builtins import is_builtin_binding, register_builtin_types, builtin_scope_id, set_builtin_scope_id
@@ -6054,6 +6054,8 @@ fn check_function_call(node: Node, scope_id: Int) -> Int:
             return check_higher_order_builtin(name, arg_indices, scope_id)
         if name == "isolate_call" and not is_program_name(name, scope_id):
             return check_isolate_call(arg_indices, scope_id)
+        if name == "Pointer" and arg_indices.len() == 1 and names_function(call_arg_expr_index(arg_indices[0]), scope_id):
+            return check_function_pointer(call_arg_expr_index(arg_indices[0]), scope_id)
         # check if it's a struct constructor, of the type that this module means by the
         # name. another module can have a type of its own with that name.
         mut struct_tid := resolve_type_name_module_scoped(name)
@@ -6563,6 +6565,32 @@ fn check_isolate_call(arg_indices: List[Int], scope_id: Int) -> Int:
     if not is_error_type(work_tid) and not is_accepted:
         report_error_at(work_idx, "E219", "argument type mismatch: expected fn(), got " + type_text(work_tid))
     return TID_STRING
+
+# whether an expression is a function or a closure, by its look. its type says so too, but
+# checking it would report an unsafe function here.
+fn names_function(expr_idx: Int, scope_id: Int) -> Bool:
+    node := get_node(expr_idx)
+    if node.kind == "lambda":
+        return true
+    tid := match node.kind:
+        "ident" => lookup_binding(scope_id, node.value)
+        "field_access" => c_check_expr(expr_idx, scope_id)
+        _ => TID_ERR
+    return tid >= 0 and get_type_info(tid).kind == "function"
+
+# `Pointer(f)` is the address of a function, in the form that C calls.
+fn check_function_pointer(name_idx: Int, scope_id: Int) -> Int:
+    before := checking_direct_callee_idx
+    checking_direct_callee_idx = name_idx
+    tid := c_check_expr(name_idx, scope_id)
+    checking_direct_callee_idx = before
+    if is_error_type(tid):
+        return TID_ERR
+    decl_idx := if ct.definition_of_contains(name_idx): ct.definition_of_get(name_idx) else: -1
+    if fn_decl_has_holding(decl_idx):
+        report_error_at(name_idx, "E271", "'" + get_node(decl_idx).value + "' declares holding, and C doesn't hold its lock")
+    check_c_callback(name_idx, decl_idx, get_type_info(tid))
+    return TID_POINTER
 
 fn check_higher_order_builtin(name: String, arg_indices: List[Int], scope_id: Int) -> Int:
     return match name:
@@ -9011,6 +9039,8 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
                     return TID_ERR
                 check_module_binding_access(node_idx, field_name, f_decl, scope_id)
                 return binding_type_at(f_idx)
+            if has_generic_declaration(module_name) and refuse_as_value(node_idx, "{obj_name}.{field_name}", get_generic_declaration_index(module_name)):
+                return TID_ERR
             report_error("E209", "module '" + obj_name + "' has no function '" + field_name + "'")
             return TID_ERR
 
@@ -9039,8 +9069,6 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
             report_error_at_name(node_idx, "E212", obj_node.value + " has no variant '" + field_name + "'")
             return TID_ERR
         target := generic_enum_target(node_idx, qualified_enum_idx)
-            if has_generic_declaration(module_name) and refuse_as_value(node_idx, "{obj_name}.{field_name}", get_generic_declaration_index(module_name)):
-                return TID_ERR
         if target >= 0:
             target_info := get_type_info(target)
             for vi in 0..target_info.variants.len():

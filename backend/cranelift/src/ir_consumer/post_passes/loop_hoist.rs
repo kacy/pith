@@ -2849,7 +2849,7 @@ endfunc
         let mctx = crate::ir_consumer::lower::ModuleCtx {
             runtime_funcs: &runtime_funcs,
             declared_funcs: &declared,
-            externs: &HashMap::new(),
+            c_functions: &Default::default(),
             string_lits: &empty_str_lits,
             struct_names: &empty_structs,
             global_data: &empty_globals,
@@ -2943,7 +2943,7 @@ endfunc
         let mctx = crate::ir_consumer::lower::ModuleCtx {
             runtime_funcs: &runtime_funcs,
             declared_funcs: &declared,
-            externs: &HashMap::new(),
+            c_functions: &Default::default(),
             string_lits: &empty_str_lits,
             struct_names: &empty_structs,
             global_data: &empty_globals,

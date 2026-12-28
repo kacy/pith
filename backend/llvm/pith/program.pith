@@ -42,6 +42,8 @@ pub struct Program:
     pub globals: Map[String, Int]
     ## the C functions that it calls, by the name that the ir calls them
     pub externs: Map[String, ExternFunction]
+    ## its own functions that C calls, by name
+    pub callbacks: Map[String, ExternFunction]
     pub structs: Set[String]
     ## the literals to write, and every one by id
     pub literals: List[Literal] = []
@@ -232,6 +234,10 @@ pub fn read_program(text: String, runtime: RuntimeInfo) -> Program!:
     for function in order:
         functions[function.name] = function
     declared := read_declarations(read.declarations)!
+    for name, callback in declared.callbacks:
+        if let function = functions.get(name):
+            if function.params.len() != callback.params.len():
+                fail "callback {name} doesn't have the function's {function.params.len()} parameters"
     program := Program(
         runtime: runtime,
         functions: functions,
@@ -240,6 +246,7 @@ pub fn read_program(text: String, runtime: RuntimeInfo) -> Program!:
         structs: declared.structs,
         literal_globals: declared.literal_globals,
         externs: declared.externs,
+        callbacks: declared.callbacks,
         startup: startup_functions(functions),
         sources: declared.sources_of(read.functions.map(fn(function: FunctionText) => function.name))
     )

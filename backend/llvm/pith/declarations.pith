@@ -40,6 +40,8 @@ pub struct Declarations:
     pub literal_globals: List[(String, String)] = []
     ## the C functions that the program calls, by the name that the ir calls them
     pub externs: Map[String, ExternFunction] = {}
+    ## the program's functions that C calls, by name
+    pub callbacks: Map[String, ExternFunction] = {}
 
 fn is_plain(byte: Int) -> Bool:
     return match byte:
@@ -83,6 +85,7 @@ pub fn read_declarations(lines: List[String]) -> Declarations!:
                 found.described[words[1]] = Described(words[2], number(words[3]).unwrap_or(0), quoted_text(line))
             "struct" => found.structs.add(words[1])
             "extern" => found.externs["c.{words[1]}"] = read_extern(words)!
+            "callback" => found.callbacks[words[1]] = read_extern(words)!
             "struct_alias" if found.structs.contains(words[2]) => found.structs.add(words[1])
             "global" =>
                 if let value = initial_value(words[2]):
@@ -98,7 +101,7 @@ pub fn read_declarations(lines: List[String]) -> Declarations!:
 ## interface method. a stack trace leaves these out. the module's own prefix can
 ## come first.
 fn is_thunk(name: String) -> Bool:
-    return any(["__fnval_", "__iface_"], fn(kind: String) => name.starts_with(kind) or name.contains("_{kind}"))
+    return any(["__fnval_", "__iface_", "__callback_"], fn(kind: String) => name.starts_with(kind) or name.contains("_{kind}"))
 
 impl Declarations:
     ## what stack traces call each of some functions, and the files they are in.

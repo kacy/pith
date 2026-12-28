@@ -4,10 +4,10 @@
 # at their word: E325 is for a declaration that C can't have. calling one is
 # unsafe, and so is calling an `unsafe fn`: E324 is for a call outside `unsafe`.
 
-from ast import Node, extern_library, get_node
+from ast import Node, extern_library, get_node, is_variadic
 from checker_diagnostics import report_error_at, report_error_at_name, report_error_with_fix_at
 from checker_tables import declaration_has_generic_params, extern_signature, record_extern_signature
-from types import TID_BOOL, TID_BYTES, TID_FLOAT, TID_INT, TID_INT16, TID_INT32, TID_INT64, TID_INT8, TID_POINTER, TID_STRING, TID_UINT, TID_UINT16, TID_UINT32, TID_UINT64, TID_UINT8, TID_VOID, is_error_type, type_text
+from types import TID_BOOL, TID_BYTES, TID_FLOAT, TID_INT, TID_INT16, TID_INT32, TID_INT64, TID_INT8, TID_POINTER, TID_STRING, TID_UINT, TID_UINT16, TID_UINT32, TID_UINT64, TID_UINT8, TID_VOID, TypeInfo, is_error_type, type_text
 
 # the machine type that a value has when C gets it. a String and a Bytes go as the
 # address of their text or bytes.
@@ -37,8 +37,8 @@ pub C_FLOAT := "Float32"
 pub fn is_c_float(type_idx: Int) -> Bool:
     return get_node(type_idx).value == C_FLOAT
 
-# the machine type of a value, or "" when C can't have one of this type.
-fn machine_type(tid: Int) -> String:
+## the machine type of a value, or "" when C can't have one of this type.
+pub fn machine_type(tid: Int) -> String:
     return MACHINE_TYPES.get_default(tid, "")
 
 ## the machine type of an argument in the place of `...`, where C makes a narrow integer
@@ -98,6 +98,32 @@ pub fn check_extern_function(decl_idx: Int, param_types: List[Int], return_type:
     signature := "{written_machine_type(return_type, returns_idx)} {words.join(" ")}".trim()
     if record_extern_signature(name, signature) != signature:
         report_error_at_name(decl_idx, "E325", "the C function '" + name + "' is declared with other types elsewhere in the program")
+
+# how many arguments a function that C calls can have. they all go in registers.
+CALLBACK_WORDS := 6
+CALLBACK_FLOATS := 8
+
+## check the function whose address C gets from `Pointer(f)`, by its declaration and its
+## type. a C function has an address of its own.
+pub fn check_c_callback(use_idx: Int, decl_idx: Int, signature: TypeInfo):
+    if decl_idx < 0 or get_node(decl_idx).kind != "fn_decl":
+        report_error_with_fix_at(use_idx, "E325", "C can only call a function by its name, and this is a closure", "declare a function, and have C pass it a Pointer to what it needs")
+        return
+    decl := get_node(decl_idx)
+    if extern_library(decl) != "":
+        if is_variadic(decl):
+            report_error_at(use_idx, "E325", "'{decl.value}' takes `...`, and a pointer to it wouldn't say what a call gives it")
+        return
+    for tid in signature.param_types:
+        if not is_memory_type(tid):
+            report_error_with_fix_at(use_idx, "E325", "'{decl.value}' takes a value of type {type_text(tid)}, which C can't give it", "take a Pointer, and copy what it points at")
+            return
+    if signature.return_type != TID_VOID and not is_memory_type(signature.return_type):
+        report_error_at(use_idx, "E325", "'{decl.value}' returns a value of type {type_text(signature.return_type)}, which C can't take")
+        return
+    floats := signature.param_types.filter(fn(tid: Int) => tid == TID_FLOAT).len()
+    if floats > CALLBACK_FLOATS or signature.param_types.len() - floats > CALLBACK_WORDS:
+        report_error_at(use_idx, "E325", "C can call a function with at most {CALLBACK_WORDS} integers and pointers and {CALLBACK_FLOATS} floats")
 
 ## report a use of an unsafe function that isn't a call, or a call of one outside
 ## `unsafe`.

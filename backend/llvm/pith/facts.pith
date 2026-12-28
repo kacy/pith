@@ -56,12 +56,14 @@ impl Lowering:
 
     ## give each variable a slot, and note what is known about the values it gets.
     pub fn declare_variables():
+        callback := self.program.callbacks.get(self.function.name)
         for name, i in self.function.params:
+            value := if let types = callback: self.to_word(types.params[i], "%a{i}") else: "%a{i}"
             self.reserve("%\"x.{name}\"", "i64", 8)
-            self.statement("store i64 %a{i}, ptr %\"x.{name}\", align 8")
+            self.statement("store i64 {value}, ptr %\"x.{name}\", align 8")
             self.variables.add(name)
             self.stores[name] = [-1]
-            self.set("{i}", "%a{i}")
+            self.set("{i}", value)
         for instruction, line in self.code:
             if let Instruction.Store(name, _) = instruction:
                 self.stores.get_or_insert(name, []).push(line)

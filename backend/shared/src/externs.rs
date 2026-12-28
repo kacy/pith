@@ -1,4 +1,5 @@
-//! Functions of C libraries that a program calls: the IR's `extern` lines.
+//! Functions of C libraries that a program calls, and its own that C calls: the IR's
+//! `extern` and `callback` lines.
 
 /// The machine type of a C function's parameter or result. The IR hands
 /// over every value as a word, so a backend cuts an argument to a narrower type and
@@ -33,6 +34,8 @@ impl MachineType {
 
 /// `extern NAME RESULT [PARAM...]`. The IR calls the function `c.NAME`. For one that
 /// takes `...`, the name goes on with the types that a call gives in that place.
+///
+/// `callback NAME RESULT [PARAM...]` is for a function of the program that C calls.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ExternFunction<'a> {
     pub name: &'a str,
@@ -43,22 +46,27 @@ pub struct ExternFunction<'a> {
 }
 
 impl<'a> ExternFunction<'a> {
-    pub fn parse(line: &'a str) -> Option<Result<Self, String>> {
-        let words: Vec<&str> = line.strip_prefix("extern ")?.split_ascii_whitespace().collect();
-        let (&name, words) = words.split_first().unwrap_or((&"", &[]));
+    /// Read a line that starts with `kind`.
+    fn parse(line: &'a str, kind: &str) -> Option<Result<Self, String>> {
+        let mut words = line.split_ascii_whitespace();
+        if words.next() != Some(kind) {
+            return None;
+        }
+        let name = words.next().unwrap_or("");
+        let words: Vec<&str> = words.collect();
         // the result is ahead of the parameters
         let fixed = words.iter().position(|&word| word == "...").map(|at| at.saturating_sub(1));
         let types = words
             .iter()
             .filter(|&&word| word != "...")
-            .map(|word| MachineType::parse(word).ok_or_else(|| format!("extern {name} has the unknown type '{word}'")));
+            .map(|word| MachineType::parse(word).ok_or_else(|| format!("{kind} {name} has the unknown type '{word}'")));
         Some(types.collect::<Result<Vec<_>, _>>().and_then(|mut types| {
             if types.is_empty() {
-                return Err(format!("extern {name} has no result type"));
+                return Err(format!("{kind} {name} has no result type"));
             }
             let result = types.remove(0);
             if types.contains(&MachineType::Void) {
-                return Err(format!("extern {name} has a void parameter"));
+                return Err(format!("{kind} {name} has a void parameter"));
             }
             Ok(ExternFunction { name, result, params: types, fixed })
         }))
@@ -75,9 +83,12 @@ impl<'a> ExternFunction<'a> {
     }
 }
 
-/// The C functions that a program declares.
-pub fn extern_functions<'a>(lines: impl Iterator<Item = &'a str>) -> Result<Vec<ExternFunction<'a>>, String> {
-    lines.filter_map(ExternFunction::parse).collect()
+/// The functions in a program's lines of a kind, `extern` or `callback`.
+pub fn c_functions<'a>(
+    lines: impl Iterator<Item = &'a str>,
+    kind: &str,
+) -> Result<Vec<ExternFunction<'a>>, String> {
+    lines.filter_map(|line| ExternFunction::parse(line, kind)).collect()
 }
 
 #[cfg(test)]
@@ -86,17 +97,17 @@ mod tests {
 
     #[test]
     fn extern_lines_give_the_machine_types() {
-        let found = ExternFunction::parse("extern f i32 i8 u16 f64 bool f32").unwrap().unwrap();
+        let found = ExternFunction::parse("extern f i32 i8 u16 f64 bool f32", "extern").unwrap().unwrap();
         assert_eq!(found.callee(), "c.f");
         assert_eq!(found.result, MachineType::Int { bits: 32, signed: true });
         assert_eq!(found.params[1], MachineType::Int { bits: 16, signed: false });
         assert_eq!(found.params[2..], [MachineType::Float { bits: 64 }, MachineType::Bool, MachineType::Float { bits: 32 }]);
         assert_eq!(found.fixed, None);
-        let printf = ExternFunction::parse("extern printf.i32.f64 i32 i64 ... i32 f64").unwrap().unwrap();
+        let printf = ExternFunction::parse("extern printf.i32.f64 i32 i64 ... i32 f64", "extern").unwrap().unwrap();
         assert_eq!((printf.symbol(), printf.fixed, printf.params.len()), ("printf", Some(1), 3));
-        assert!(ExternFunction::parse("call 1 f int 0").is_none());
+        assert!(ExternFunction::parse("call 1 f int 0", "extern").is_none());
         for bad in ["extern f", "extern f i128", "extern f i32 void"] {
-            assert!(ExternFunction::parse(bad).unwrap().is_err(), "{bad}");
+            assert!(ExternFunction::parse(bad, "extern").unwrap().is_err(), "{bad}");
         }
     }
 }

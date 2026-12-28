@@ -1,7 +1,8 @@
 # externs.pith - functions of C libraries, and the machine types they take
 #
 # an `extern` line gives a function's machine types. a word is cut to a narrower
-# type on the way in, and a narrower result is widened to a word.
+# type on the way in, and a narrower result is widened to a word. a `callback` line does
+# the same for a function of the program that C calls, the other way around.
 
 ## a machine type of the ir, as llvm spells it.
 pub struct MachineType:
@@ -51,6 +52,11 @@ pub fn read_extern(words: List[String]) -> ExternFunction!:
     return ExternFunction(symbol: symbol, result: types[0], params: types.slice(1, types.len()), fixed: fixed)
 
 impl ExternFunction:
+    ## what a function that C calls gives back. one with nothing to give returns a word,
+    ## as the rest of the program's do, and C doesn't look at it.
+    pub fn returns() -> MachineType:
+        return if self.result.name == "void": MACHINE_TYPES["i64"] else: self.result
+
     fn declared_params() -> String:
         fixed := self.params.slice(0, self.fixed.unwrap_or(self.params.len()))
         mut params := fixed.map(fn(param: MachineType) => param.name + param.attribute)

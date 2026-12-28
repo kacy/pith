@@ -271,7 +271,7 @@ extern "C" fn on_sigill(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut 
     }
     // not ours: restore the default action and let the process die of SIGILL
     // as it would have. a fault re-raises itself when the instruction runs
-    // again; a signal someone sent (code <= 0) does not, so send it again.
+    // again; a signal someone sent does not, so send it again.
     // SAFETY: `libc::sigaction` is a C POD struct valid to zero-initialize.
     let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
     action.sa_sigaction = libc::SIG_DFL;
@@ -280,7 +280,7 @@ extern "C" fn on_sigill(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut 
         libc::sigemptyset(&mut action.sa_mask);
         libc::sigaction(sig, &action, std::ptr::null_mut());
     }
-    if code <= 0 {
+    if crate::stack_guard::may_be_sent(code) {
         // SAFETY: `raise` is async-signal-safe.
         unsafe { libc::raise(sig) };
     }

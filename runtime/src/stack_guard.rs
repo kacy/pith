@@ -404,6 +404,13 @@ fn main_thread_guard_and_bounds(page: usize) -> ((usize, usize), (usize, usize))
     (guard, (low.max(page), high))
 }
 
+/// whether a signal with this `si_code` may have been sent rather than raised by a
+/// fault. macos gives a sent signal the code of a fault, so there it may always be.
+/// sending a fault again only ends the process a little earlier.
+pub(crate) fn may_be_sent(code: libc::c_int) -> bool {
+    code <= 0 || cfg!(target_vendor = "apple")
+}
+
 /// the SIGSEGV and SIGBUS handler. see the module comment for what it
 /// decides and why every call in it is async-signal-safe.
 #[cfg(not(any(pith_asan, pith_tsan)))]
@@ -465,7 +472,7 @@ extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, context: *m
     }
     // a fault re-raises itself when the instruction runs again; a signal
     // someone sent does not, so send it again.
-    if code <= 0 {
+    if may_be_sent(code) {
         // SAFETY: `raise` is async-signal-safe.
         unsafe { libc::raise(sig) };
     }

@@ -1,0 +1,21 @@
+name: mac-trial
+on:
+  push:
+    branches: [mac-cases]
+permissions:
+  contents: read
+jobs:
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install coreutils && cargo build --release && make self-host-ir-driver
+      - name: cases
+        run: |
+          for t in test_empty_write_contract test_runtime_result_pairs test_os_followup test_process_command; do
+            gtimeout 60 ./target/release/pith run tests/cases/$t.pith </dev/null 2>&1 | diff - tests/expected/$t.txt && echo "ok $t"
+          done || true
+          awk '/^fn main/{m=1} m && /^    [a-z]/ && !/^    return/{print "    print_err(\"line " NR "\")"} {print}' tests/cases/test_oauth2_flows.pith > tests/cases/trial_oauth2.pith
+          for i in 1 2 3; do gtimeout 60 ./target/release/pith run tests/cases/trial_oauth2.pith </dev/null 2>&1 | tail -4; echo "-- $i"; done || true
+          uname -a; openssl version || true

@@ -1,5 +1,5 @@
-//! process-level builtins: exit, sleep, clocks, reading a stdin line, `exec`,
-//! the shared random number generator, and float formatting.
+//! process-level builtins: exit, sleep, clocks, reading a stdin line, the
+//! environment, the shared random number generator, and float formatting.
 
 use crate::ffi_util::with_cstr_bytes;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -371,5 +371,4 @@ mod tests {
         all.dedup();
         assert_eq!(all.len(), total, "two concurrent draws returned the same value");
     }
-
 }

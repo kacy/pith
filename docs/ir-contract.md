@@ -645,10 +645,10 @@ returns the `(is_ok, payload)` pair in two registers instead, reached by
 `rcall`, so the error carries the runtime's own message. That covers the
 parsers (#1140), the byte-count writes, where an empty write is a success of 0
 (#1153), and the calls that fail for reasons outside the program: connecting,
-listening, resolving a host name and starting a process. The `PAIR_*_FUNCS` tables in
+listening and resolving a host name. The `PAIR_*_FUNCS` tables in
 `ir_metadata.pith` list them by the kind of their ok value. An error about
 something the caller named
-reads `<name> failed: <path, address or program>: <reason>`
+reads `<name> failed: <path or address>: <reason>`
 (`ffi_util::named_result`). The self-hosted emitter fuses
 `ByteBuffer.write_string_utf8(n.to_string())` directly into
 `pith_byte_buffer_write_int`, `tcp.write_all_bytes(fd, buf.bytes())` directly

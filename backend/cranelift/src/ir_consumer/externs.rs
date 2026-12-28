@@ -3,6 +3,7 @@
 use super::ir_values::push_return_types;
 use crate::{CodeGen, CompileError};
 use cranelift::codegen::binemit::Reloc;
+use cranelift::codegen::ir::ArgumentPurpose;
 use cranelift::prelude::*;
 use cranelift_module::{FuncId, Linkage, Module, ModuleReloc, ModuleRelocTarget, ModuleResult};
 use pith_backend_shared::externs::{c_functions, ExternFunction, MachineType};
@@ -11,10 +12,10 @@ use std::collections::HashMap;
 const WORD: MachineType = MachineType::Int { bits: 64, signed: true };
 
 /// The value C passes for a machine type, which says how the bits above a
-/// narrow one are filled. None for void.
+/// narrow one are filled.
 fn abi_param(ty: MachineType) -> Option<AbiParam> {
     let (bits, signed) = match ty {
-        MachineType::Void => return None,
+        MachineType::ResultAddress => return Some(AbiParam::special(types::I64, ArgumentPurpose::StructReturn)),
         MachineType::Float { bits: 32 } => return Some(AbiParam::new(types::F32)),
         MachineType::Float { .. } => return Some(AbiParam::new(types::F64)),
         MachineType::Bool => (8, false),
@@ -45,8 +46,8 @@ impl CFunctions<'_> {
                 return Err(CompileError::ModuleError(format!("callback {name} doesn't have the function's {params} parameters")));
             }
             // a function always returns something, which C doesn't look at when it wants nothing
-            let result = if callback.result == MachineType::Void { WORD } else { callback.result };
-            return Ok(signature(codegen, &callback.params, result));
+            let results = if callback.results.is_empty() { &[WORD][..] } else { &callback.results };
+            return Ok(signature(codegen, &callback.params, results));
         }
         let mut sig = codegen.module.make_signature();
         sig.params.resize(params, AbiParam::new(types::I64));
@@ -63,7 +64,7 @@ pub(super) fn declare_c_functions<'a>(codegen: &mut CodeGen, lines: &[&'a str]) 
         let id = match function.fixed {
             Some(fixed) => define_variadic_stub(codegen, &function, fixed),
             None => {
-                let sig = signature(codegen, &function.params, function.result);
+                let sig = signature(codegen, &function.params, &function.results);
                 codegen.module.declare_function(function.name, Linkage::Import, &sig)
             }
         }
@@ -88,10 +89,10 @@ pub(super) fn word_of(builder: &mut FunctionBuilder<'_>, value: Value, ty: Machi
     }
 }
 
-fn signature(codegen: &CodeGen, params: &[MachineType], result: MachineType) -> Signature {
+fn signature(codegen: &CodeGen, params: &[MachineType], results: &[MachineType]) -> Signature {
     let mut sig = codegen.module.make_signature();
     sig.params.extend(params.iter().copied().filter_map(abi_param));
-    sig.returns.extend(abi_param(result));
+    sig.returns.extend(results.iter().copied().filter_map(abi_param));
     sig
 }
 
@@ -133,7 +134,7 @@ fn define_variadic_stub(codegen: &mut CodeGen, function: &ExternFunction<'_>, fi
         params[fixed..].fill(WORD);
         params.splice(fixed..fixed, vec![WORD; variadic_padding(function)]);
     }
-    let sig = signature(codegen, &params, function.result);
+    let sig = signature(codegen, &params, &function.results);
     let stub = codegen.module.declare_function(function.name, Linkage::Local, &sig)?;
     let empty = codegen.module.make_signature();
     let target = codegen.module.declare_function(function.symbol(), Linkage::Import, &empty)?;

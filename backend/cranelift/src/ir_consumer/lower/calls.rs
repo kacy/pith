@@ -600,7 +600,8 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
         }
     }
 
-    /// Call a C function, whose arguments and result can be narrower than a word.
+    /// Call a C function, whose arguments and result can be narrower than a word. A struct
+    /// that comes back in parts goes to the address that the first argument has.
     fn lower_extern_call(
         &mut self,
         reg: usize,
@@ -608,6 +609,7 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
         function: &ExternFunction<'_>,
         mut args: Vec<Value>,
     ) -> Result<(), CompileError> {
+        let parts_go_to = (function.results.len() > 1 && !args.is_empty()).then(|| args.remove(0));
         if args.len() != function.params.len() {
             return Err(CompileError::ModuleError(format!(
                 "{} takes {} arguments, not {}",
@@ -629,11 +631,16 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
         }
         coerce_call_args(&mut self.builder, fref, &mut args);
         let call = self.builder.ins().call(fref, &args);
-        let result = self.builder.func.dfg.inst_results(call).first().copied();
-        let word = match result {
-            Some(value) => word_of(&mut self.builder, value, function.result),
-            None => self.builder.ins().iconst(types::I64, 0),
+        let results = self.builder.func.dfg.inst_results(call).to_vec();
+        let word = match (parts_go_to, results.first()) {
+            (None, Some(&value)) => word_of(&mut self.builder, value, function.results[0]),
+            _ => self.builder.ins().iconst(types::I64, 0),
         };
+        if let Some(address) = parts_go_to {
+            for (part, at) in results.into_iter().zip(0..) {
+                self.builder.ins().store(MemFlags::trusted(), part, address, at * 8);
+            }
+        }
         self.regs.insert(reg, word);
         Ok(())
     }

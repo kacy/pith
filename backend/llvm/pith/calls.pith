@@ -52,7 +52,10 @@ impl Lowering:
         else:
             self.set(result, self.instruction("call i64 {symbol_of(name)}({words_text(values)}){self.program.keeps(name)}"))
 
-    fn call_extern(result: String, function: ExternFunction, values: List[String]):
+    # a struct that comes back in parts goes to the address that the first value has
+    fn call_extern(result: String, function: ExternFunction, given: List[String]):
+        first := if function.parts.is_empty(): 0 else: 1
+        values := given.slice(first, given.len())
         if function.params.len() != values.len():
             self.fail_with("{function.symbol} takes {function.params.len()} arguments, not {values.len()}")
             return
@@ -61,6 +64,14 @@ impl Lowering:
             arguments.push("{param.name}{param.attribute} {self.to_machine(param, values[i])}")
         returns := function.result
         text := "{function.call_start()}({arguments.join(", ")})"
+        if not function.parts.is_empty():
+            parts := self.instruction(text)
+            for part, i in function.parts:
+                value := self.instruction("extractvalue {returns.name} {parts}, {i}")
+                address := self.instruction("inttoptr i64 {self.instruction("add i64 {given[0]}, {i * 8}")} to ptr")
+                self.statement("store {part} {value}, ptr {address}, align 8")
+            self.set(result, "0")
+            return
         match returns.name:
             "void" =>
                 self.statement(text)

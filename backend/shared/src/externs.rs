@@ -6,17 +6,17 @@
 /// widens a narrower result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MachineType {
-    Void,
     Bool,
     Float { bits: u8 },
     Int { bits: u8, signed: bool },
+    /// Where C writes a struct that it returns.
+    ResultAddress,
 }
 
 impl MachineType {
     fn parse(word: &str) -> Option<Self> {
         let int = |bits, signed| Some(MachineType::Int { bits, signed });
         match word {
-            "void" => Some(MachineType::Void),
             "bool" => Some(MachineType::Bool),
             "f32" => Some(MachineType::Float { bits: 32 }),
             "f64" => Some(MachineType::Float { bits: 64 }),
@@ -27,6 +27,7 @@ impl MachineType {
             "i32" => int(32, true),
             "u32" => int(32, false),
             "i64" => int(64, true),
+            _ if word.starts_with("sret:") => Some(MachineType::ResultAddress),
             _ => None,
         }
     }
@@ -35,11 +36,15 @@ impl MachineType {
 /// `extern NAME RESULT [PARAM...]`. The IR calls the function `c.NAME`. For one that
 /// takes `...`, the name goes on with the types that a call gives in that place.
 ///
+/// RESULT is `void`, a type, or the types of the parts that a struct comes back in, such as
+/// `i64+f64`. The call then has one more argument ahead of the others, the address that the
+/// parts go to.
+///
 /// `callback NAME RESULT [PARAM...]` is for a function of the program that C calls.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ExternFunction<'a> {
     pub name: &'a str,
-    pub result: MachineType,
+    pub results: Vec<MachineType>,
     pub params: Vec<MachineType>,
     /// How many parameters come before `...`, for a function that has it.
     pub fixed: Option<usize>,
@@ -53,23 +58,15 @@ impl<'a> ExternFunction<'a> {
             return None;
         }
         let name = words.next().unwrap_or("");
-        let words: Vec<&str> = words.collect();
-        // the result is ahead of the parameters
-        let fixed = words.iter().position(|&word| word == "...").map(|at| at.saturating_sub(1));
-        let types = words
-            .iter()
-            .filter(|&&word| word != "...")
-            .map(|word| MachineType::parse(word).ok_or_else(|| format!("{kind} {name} has the unknown type '{word}'")));
-        Some(types.collect::<Result<Vec<_>, _>>().and_then(|mut types| {
-            if types.is_empty() {
-                return Err(format!("{kind} {name} has no result type"));
-            }
-            let result = types.remove(0);
-            if types.contains(&MachineType::Void) {
-                return Err(format!("{kind} {name} has a void parameter"));
-            }
-            Ok(ExternFunction { name, result, params: types, fixed })
-        }))
+        let Some(result) = words.next() else {
+            return Some(Err(format!("{kind} {name} has no result type")));
+        };
+        let params: Vec<&str> = words.collect();
+        let fixed = params.iter().position(|&word| word == "...");
+        let read = |word: &str| MachineType::parse(word).ok_or_else(|| format!("{kind} {name} has the unknown type '{word}'"));
+        let results = result.split('+').filter(|&word| word != "void").map(read).collect::<Result<_, _>>();
+        let params = params.into_iter().filter(|&word| word != "...").map(read).collect::<Result<_, _>>();
+        Some(results.and_then(|results| Ok(ExternFunction { name, results, params: params?, fixed })))
     }
 
     /// What the IR calls it.
@@ -99,12 +96,16 @@ mod tests {
     fn extern_lines_give_the_machine_types() {
         let found = ExternFunction::parse("extern f i32 i8 u16 f64 bool f32", "extern").unwrap().unwrap();
         assert_eq!(found.callee(), "c.f");
-        assert_eq!(found.result, MachineType::Int { bits: 32, signed: true });
+        assert_eq!(found.results, [MachineType::Int { bits: 32, signed: true }]);
         assert_eq!(found.params[1], MachineType::Int { bits: 16, signed: false });
         assert_eq!(found.params[2..], [MachineType::Float { bits: 64 }, MachineType::Bool, MachineType::Float { bits: 32 }]);
         assert_eq!(found.fixed, None);
         let printf = ExternFunction::parse("extern printf.i32.f64 i32 i64 ... i32 f64", "extern").unwrap().unwrap();
         assert_eq!((printf.symbol(), printf.fixed, printf.params.len()), ("printf", Some(1), 3));
+        let parts = ExternFunction::parse("extern f i64+f64 i64", "extern").unwrap().unwrap();
+        assert_eq!((parts.results.len(), parts.params.len()), (2, 1));
+        let memory = ExternFunction::parse("extern f void sret:24", "extern").unwrap().unwrap();
+        assert_eq!((memory.results.len(), memory.params), (0, vec![MachineType::ResultAddress]));
         assert!(ExternFunction::parse("call 1 f int 0", "extern").is_none());
         for bad in ["extern f", "extern f i128", "extern f i32 void"] {
             assert!(ExternFunction::parse(bad, "extern").unwrap().is_err(), "{bad}");

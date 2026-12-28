@@ -55,6 +55,14 @@ fn is_library_letter(letter: String) -> Bool:
         43 | 45 | 46 | 48..=57 | 65..=90 | 95 | 97..=122 => true
         _ => false
 
+# a struct comes back from C in parts, such as `i64+f64`, or in memory that the first
+# parameter points at, such as `sret:24`.
+fn is_result_type(word: String) -> Bool:
+    return word == "void" or all(word.split_exact("+"), fn(part: String) => part != "void" and MACHINE_TYPES.contains(part))
+
+fn is_result_address(word: String) -> Bool:
+    return word.starts_with("sret:") and number(word.substring(5, word.len())).unwrap_or(0) > 0
+
 ## fail unless the result and parameters of a function that C and the program share have
 ## machine types. `...` can follow the first parameter of a C function.
 fn check_c_types(kind: String, name: String, types: List[String]) -> Bool!:
@@ -62,7 +70,9 @@ fn check_c_types(kind: String, name: String, types: List[String]) -> Bool!:
     for word, at in types:
         if word == "..." and at > 1 and not is_variadic and kind == "extern":
             is_variadic = true
-        elif not MACHINE_TYPES.contains(word) or word == "void" and at > 0:
+        elif at == 0 and is_result_type(word) or at == 1 and is_result_address(word):
+            continue
+        elif at == 0 or word == "void" or not MACHINE_TYPES.contains(word):
             fail "{kind} {name} has the type '{word}'"
     return true
 
@@ -106,7 +116,7 @@ test "a line has the operands that its form needs":
     for line in [
         "load 1 x", "jmp L1", "label L1 cold", "field 1 2 8", "field 2 1 0 Point name", "call 1 f int 0", "call 1 greet string 1 0",
         "rcall 1 2 f int 1 3", "salloc 1 Point 2 3 4", "concatn 9 258 3 4", "appendn 76 1 75 73", "tuple_stack 1 2",
-        "string 0 \"load\"", "loc 7", "", "link sqlite3", "link stdc++", "extern f i32 u8 f64", "extern g void", "extern h.f64 i32 i64 ... f64", "callback f void i32", "mark own 3"
+        "string 0 \"load\"", "loc 7", "", "link sqlite3", "link stdc++", "extern f i32 u8 f64", "extern g void", "extern h.f64 i32 i64 ... f64", "extern s i64+f64 i64", "extern t void sret:24 i64", "callback f void i32", "mark own 3"
     ]:
         assert(check_text(["func main 0 int", line, "endfunc"])!)
     for line, problem in {
@@ -126,6 +136,9 @@ test "a line has the operands that its form needs":
         "link m -Wl,x": "link has the library name 'm -Wl,x'",
         "extern f i128": "extern f has the type 'i128'",
         "extern f i32 void": "extern f has the type 'void'",
+        "extern f i64+x i32": "extern f has the type 'i64+x'",
+        "extern f i64 i32 sret:8": "extern f has the type 'sret:8'",
+        "extern f void sret:x": "extern f has the type 'sret:x'",
         "extern f. i32 ...": "extern f. has the type '...'",
         "callback f i32 i64 ... f64": "callback f has the type '...'",
         "extern f": "extern needs 2 operands and has 1"

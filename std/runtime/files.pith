@@ -58,12 +58,12 @@ fn is_utf8(text: String) -> Bool:
 # reading
 # ---------------------------------------------------------------
 
-# read `count` bytes, or up to the end of the file if that comes first. a file that says
+# add `count` bytes to a buffer, or what comes before the end of the file. a file that says
 # how large it is gives all that it has left at once, while a pipe gives what is there.
-fn read_up_to(file: fd.OpenFile, offset: Int, count: Int, size: Int) -> Bytes!:
+# returns how many there were.
+fn read_up_to(data: bytes.ByteBuffer, file: fd.OpenFile, offset: Int, count: Int, size: Int) -> Int!:
     # one byte more than there should be: when it doesn't come, that's the end
     step := if size > 0: min(size, LARGEST_INT - 1) + 1 else: READ_STEP
-    data := bytes.buffer()
     # room for all of it now, so that it isn't moved while it grows
     if (unsafe data.room(min(count, step))).is_null():
         fail "out of memory"
@@ -73,21 +73,31 @@ fn read_up_to(file: fd.OpenFile, offset: Int, count: Int, size: Int) -> Bytes!:
         got := file.read_into(data, wanted, if offset == fd.NEXT: offset else: offset + so_far)!
         if got == 0 or got < wanted and size > 0:
             break
-    return data.take_bytes()
+    return data.len()
 
 fn read_all(path: String) -> Bytes!:
     file := fd.open_file(path, fd.READ, 0)!
-    return read_up_to(file, fd.NEXT, LARGEST_INT, if file.is_regular(): file.info(fd.SIZE) else: 0)
+    data := bytes.buffer()
+    read_up_to(data, file, fd.NEXT, LARGEST_INT, if file.is_regular(): file.info(fd.SIZE) else: 0)!
+    return data.take_bytes()
 
-fn read_range(path: String, offset: Int, max_len: Int) -> Bytes!:
+## put up to `max_len` bytes from `offset` on in a buffer, in the place of what it had.
+## `size` is what the file had when it was opened. returns how many bytes there were.
+pub fn read_part(data: bytes.ByteBuffer, file: fd.OpenFile, size: Int, offset: Int, max_len: Int) -> Int!:
+    data.clear()
     if offset < 0 or max_len < 0:
         fail "the range is negative"
-    file := fd.open_regular(path)!
-    size := file.info(fd.SIZE)
     count := min(max_len, LARGEST_RANGE)
-    # a file in /proc says that it has nothing
-    left := if size > 0: max(size - offset, 0) else: count
-    return read_up_to(file, offset, min(count, left), size)
+    if offset < size:
+        return read_up_to(data, file, offset, min(count, size - offset), size)
+    # there can still be something: a file can grow, and one in /proc has no size
+    return read_up_to(data, file, offset, count, 0)
+
+fn read_range(path: String, offset: Int, max_len: Int) -> Bytes!:
+    file := fd.open_regular(path, fd.READ_NOW)!
+    data := bytes.buffer()
+    read_part(data, file, file.info(fd.SIZE), offset, max_len)!
+    return data.take_bytes()
 
 fn read_text(path: String) -> String!:
     return bytes.to_string_utf8(read_all(path)!) catch:

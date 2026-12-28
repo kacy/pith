@@ -201,6 +201,50 @@ pub fn to_string_utf8(data: Bytes) -> String!:
         fail text.err.message
     return text.ok
 
+# how many bytes a character has that starts with this one, or 0 if none does.
+fn sequence_length(first: Int) -> Int:
+    return match first:
+        _ if first < 128 => 1
+        _ if first >= 194 and first < 224 => 2
+        _ if first >= 224 and first < 240 => 3
+        _ if first >= 240 and first < 245 => 4
+        _ => 0
+
+# whether a byte can be the second one of a character. some would start one that is too
+# long, half of a surrogate pair, or beyond the last character.
+fn can_follow(first: Int, second: Int) -> Bool:
+    lowest := match first:
+        224 => 160
+        240 => 144
+        _ => 128
+    highest := match first:
+        237 => 159
+        244 => 143
+        _ => 191
+    return second >= lowest and second <= highest
+
+# decode utf-8 bytes, with U+FFFD in the place of what isn't utf-8. a character that ends
+# too early gets one for all of its bytes.
+pub fn to_string_lossy(data: Bytes) -> String:
+    text := decode_utf8(data)
+    if text.is_ok:
+        return text.ok
+    out := buffer()
+    mut start := 0
+    while start < data.len():
+        first := data[start]
+        wanted := sequence_length(first)
+        mut count := 1
+        while count < wanted and start + count < data.len() and can_follow(if count == 1: first else: 0, data[start + count]):
+            count += 1
+        if count == wanted:
+            out.write_range(data, start, count)
+        else:
+            # U+FFFD
+            out.write_word(12435439, 3)
+        start += count
+    return out.string()
+
 # decode a byte range as utf-8 in one step. equivalent to
 # to_string_utf8(slice(data, start, end)) but without the intermediate
 # byte-slice allocation, which matters in tight scanning loops.
@@ -342,11 +386,6 @@ impl ByteArray:
     fn clear():
         byte_buffer_clear(self.handle)
 
-    # positional pread(2) from an open file handle directly into this byte
-    # array, replacing its contents while reusing its backing capacity.
-    fn pread_from_fd(file_handle: Int, offset: Int, max_len: Int) -> Int!:
-        return file_pread_into(self.handle, file_handle, offset, max_len)
-
 impl Drop for ByteBuffer:
     fn drop():
         byte_buffer_free(self.handle)
@@ -402,6 +441,16 @@ test "bytes decode utf8 surfaces typed errors":
     assert(invalid.err.message.contains("utf"))
     assert(compat.is_err)
     assert(compat.err.contains("utf"))
+
+test "a character that isn't utf-8 has a replacement":
+    broken := array()
+    # é, a lone byte, a cut euro sign, a surrogate, a cut 4-byte character, and an a
+    for byte in [195, 169, 255, 226, 130, 237, 160, 128, 240, 159, 152, 97]:
+        broken.push(byte)!
+    text := to_string_lossy(broken.bytes())
+    assert_eq(text, "é��" + "���" + "�a")
+    assert_eq(to_string_lossy(from_string_utf8("naïve €")), "naïve €")
+    assert_eq(to_string_lossy(empty()), "")
 
 test "byte buffers write and reset":
     out := buffer()

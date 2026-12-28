@@ -371,10 +371,14 @@ pub(crate) fn wait_guarded_level(guard: &Guard, read: bool, timeout_ms: i64) -> 
     }
 }
 
-/// `wait_ready_unguarded` for a caller that has not just seen its syscall
-/// would block; see `wait_guarded_level`.
-pub(crate) fn wait_ready_level(fd: i64, read: bool, timeout_ms: i64) -> i64 {
-    probe(fd, read, timeout_ms).unwrap_or_else(|| wait_ready_unguarded(fd, read, timeout_ms))
+/// `wait_ready_unguarded` for `std.runtime.standard`, which can't make its files
+/// non-blocking and so asks before each read; see `wait_guarded_level`. returns `1` when
+/// `file` is ready, `0` once the time is up, and `-1` when it can't be waited for. a
+/// negative `timeout_ms` waits for as long as it takes.
+#[no_mangle]
+pub extern "C" fn pith_wait_ready(file: i64, to_read: i64, timeout_ms: i64) -> i64 {
+    let read = to_read != 0;
+    probe(file, read, timeout_ms).unwrap_or_else(|| wait_ready_unguarded(file, read, timeout_ms))
 }
 
 /// a green task's answer without parking, when `poll` with no timeout gives
@@ -391,10 +395,10 @@ pub(super) fn probe(fd: i64, read: bool, timeout_ms: i64) -> Option<i64> {
 }
 
 /// `wait_ready` without the `fd <= 0` guard, for the one caller that
-/// legitimately waits on fd 0: the terminal builtins reading stdin. `0` is a
+/// legitimately waits on fd 0: a read of standard input. `0` is a
 /// "no handle" sentinel throughout the socket code, so the guard stays on
 /// `wait_ready` itself; this seam exists precisely so it never weakens.
-pub(crate) fn wait_ready_unguarded(fd: i64, read: bool, timeout_ms: i64) -> i64 {
+pub(super) fn wait_ready_unguarded(fd: i64, read: bool, timeout_ms: i64) -> i64 {
     wait_with(WaitTarget::Raw(fd), read, timeout_ms)
 }
 

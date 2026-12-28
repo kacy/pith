@@ -8,6 +8,8 @@
 # result handed to a function.
 import leakprobe as probe
 import std.bytes as bytes
+import std.fs as fs
+import std.io as io
 from std.bytes import ByteBuffer
 
 fn counted(r: Int!) -> Int:
@@ -15,10 +17,10 @@ fn counted(r: Int!) -> Int:
         return r.ok
     return r.err.len()
 
-fn through_try(buf: ByteBuffer, h: Int, data: Bytes) -> Int!:
-    return buf.write(data)! + file_write(h, "ab")! + file_write_bytes(h, data)!
+fn through_try(buf: ByteBuffer, h: io.FileStream, data: Bytes) -> Int!:
+    return buf.write(data)! + h.write("ab")! + h.write_bytes(data)!
 
-fn churn_round(buf: ByteBuffer, sink: Int, closed: Int, data: Bytes, empty: Bytes) -> Int:
+fn churn_round(buf: ByteBuffer, sink: io.FileStream, closed: io.FileStream, data: Bytes, empty: Bytes) -> Int:
     mut acc := 0
     # success, a bound result read by field
     r := buf.write(data)
@@ -30,24 +32,24 @@ fn churn_round(buf: ByteBuffer, sink: Int, closed: Int, data: Bytes, empty: Byte
     acc = acc + (through_try(buf, sink, empty) catch 0)
     acc = acc + (through_try(buf, closed, data) catch -1)
     # catch on either path
-    acc = acc + (file_write(sink, "xyz") catch 0)
-    acc = acc + (file_write(closed, "xyz") catch 0)
-    acc = acc + (file_write_bytes(closed, data) catch 0)
+    acc = acc + (sink.write("xyz") catch 0)
+    acc = acc + (closed.write("xyz") catch 0)
+    acc = acc + (closed.write_bytes(data) catch 0)
     # a discarded statement
-    file_write_bytes(sink, data)
-    file_write(closed, "x")
+    sink.write_bytes(data)
+    closed.write("x")
     # handed to a function, the failure's message read there
-    acc = acc + counted(file_write(closed, ""))
+    acc = acc + counted(closed.write(""))
     acc = acc + counted(buf.write_string_utf8("pq"))
     buf.clear()
     return acc
 
-fn main():
+fn main() -> Int!:
     n := probe.rounds()
     buf := bytes.buffer()
-    sink := file_open_write("/dev/null") catch -1
-    closed := file_open_write("/dev/null") catch -1
-    file_close(closed)
+    sink := fs.create("/dev/null")!
+    closed := fs.create("/dev/null")!
+    closed.close()
     data := bytes.from_string_utf8("abcdef")
     empty := bytes.empty()
     mut i := 0
@@ -57,6 +59,7 @@ fn main():
         i = i + 1
     if acc < 0:
         print("unreachable")
-    file_close(sink)
+    sink.close()
     kb := probe.peak_kb()
     print("{kb}")
+    return 0

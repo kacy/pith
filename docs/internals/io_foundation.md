@@ -95,9 +95,10 @@ target: a socket, a file, a child's stdin, a byte buffer. It makes no syscall,
 so it cannot tell you whether the peer is still there, but it still fails on a
 handle that was never opened or has been closed. A write that fails carries the
 reason in its error: `tcp_write failed: Broken pipe (os error 32)` for a peer
-that hung up, `file_write failed: Bad file descriptor (os error 9)` for a file
-opened for reading, `file_write failed: invalid or closed file handle` for a
-closed one. The `<name> failed: ` prefix names the builtin underneath. Before
+that hung up, `write failed: Bad file descriptor (os error 9)` for a file
+opened for reading, `write failed: the file is closed` for a closed one. The
+`<name> failed: ` prefix names the method of a file stream, or the builtin
+under any other target. Before
 #1153 an empty write came back as an error with no reason attached. The
 `write_all` loops stop on a write that accepts nothing, and a non-empty write
 never returns 0 without an error, so they still end when the reader is gone.

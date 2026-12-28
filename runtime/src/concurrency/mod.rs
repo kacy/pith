@@ -6,6 +6,7 @@ pub mod blocking;
 pub mod c_call;
 pub mod callback;
 pub mod channel;
+pub mod errand;
 pub mod green;
 pub mod mutex;
 pub mod scheduler;
@@ -27,6 +28,7 @@ pub use channel::{
     pith_channel_send, pith_channel_try_recv, pith_channel_try_send, pith_select_end,
     pith_select_new, pith_select_received, pith_select_recv, pith_select_send, pith_select_wait,
 };
+pub use errand::pith_run_errand;
 pub use mutex::{pith_mutex_lock, pith_mutex_new, pith_mutex_unlock};
 pub use semaphore::{pith_semaphore_acquire, pith_semaphore_new, pith_semaphore_release};
 pub use sync_handle::{pith_sync_release, pith_sync_retain};

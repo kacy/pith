@@ -246,6 +246,13 @@ pub(crate) fn adopt_mutator_slot(slot: Option<Arc<MutatorSlot>>) {
     });
 }
 
+/// Give the calling thread's slot back, on a thread that goes on without running any more
+/// of the program.
+#[inline(never)]
+pub(crate) fn leave_mutators() {
+    let _ = MY_MUTATOR.try_with(|cell| cell.borrow_mut().take());
+}
+
 /// Mark a pre-registered spawn slot as exited when thread creation fails
 /// before the child ever starts to adopt it. Without this, the slot would
 /// stay `MUTATOR_RUNNING` forever and block every future stop-the-world pass.

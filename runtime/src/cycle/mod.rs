@@ -55,7 +55,7 @@ pub use collect::{
     CYCLE_COLLECTIONS, CYCLE_GRAVEYARD_FREED, CYCLE_ROOTS_EXAMINED, CYCLE_WHITES_FREED,
 };
 pub(crate) use stw::{
-    abandon_mutator_slot, adopt_mutator_slot, mutator_gate, mutator_slot_for_spawn, native_bracket,
+    abandon_mutator_slot, adopt_mutator_slot, leave_mutators, mutator_gate, mutator_slot_for_spawn, native_bracket,
     register_main_mutator, stop_requested, MutatorSlot, NativeBracket,
 };
 pub use suspects::{

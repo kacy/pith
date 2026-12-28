@@ -1,10 +1,11 @@
-# file streams build on std.io's shared handle-backed surface
+import std.io as io
 from std.io import FileStream
 import std.bytes as bytes
 import std.crypto.random as crypto_random
 import std.encoding as encoding
 import std.os as os
 import std.os.path as path
+import std.runtime.directory as directory
 import std.runtime.fd as fd
 import std.runtime.files as files
 
@@ -26,12 +27,6 @@ FS_IO_CHUNK_SIZE := 4096
 # instead of overflowing the stack.
 MAX_WALK_DEPTH := 128
 # packed directory slab record kind markers ('D', 'H', 'L').
-
-# how the runtime ends the error for opening a socket, a pipe or a device.
-NOT_REGULAR_FILE := "not a regular file"
-
-# the most files the runtime reads in one trip.
-READ_BATCH_FILES := 4096
 SLAB_KIND_DIR := 68
 SLAB_KIND_HARDLINK := 72
 SLAB_KIND_LINK := 76
@@ -49,31 +44,34 @@ pub struct Entry:
     pub name: String
     pub is_dir: Bool
     pub size: Int
+    # whether it's a link that wasn't followed
+    pub is_link: Bool = false
 
-# an open regular file handle for positional pread(2) reads without shared seek
-# state. `size` caches the file's byte length from open; dropping closes the fd.
+# an open file on a disk, for reading at any place in it. tasks can share one, since a
+# read doesn't move where the others are. `size` is what the file had when it was opened.
+# it closes with the last use of the value.
 pub struct ReadFile:
-    handle: Int
+    file: fd.SharedFile
     pub size: Int
 
 impl ReadFile:
-    # read up to `max_len` bytes starting at `offset` via pread(2), recycling
-    # thread-local I/O buffers across chunk streaming loops.
+    # read up to `max_len` bytes that start at `offset`.
     fn pread(offset: Int, max_len: Int) -> Bytes!:
-        return file_pread_bytes(self.handle, offset, max_len)
+        data := bytes.buffer()
+        self.pread_into(data, offset, max_len)!
+        return data.take_bytes()
 
-    # read up to `max_len` bytes starting at `offset` directly into `buf`,
-    # replacing its contents while reusing its backing capacity.
-    fn pread_into(buf: bytes.ByteArray, offset: Int, max_len: Int) -> Int!:
-        return buf.pread_from_fd(self.handle, offset, max_len)
+    # the same into a buffer, in the place of what it had. a loop that keeps the buffer
+    # reads into the same memory each time.
+    fn pread_into(data: bytes.ByteBuffer, offset: Int, max_len: Int) -> Int!:
+        file := self.file.get() catch reason:
+            fail "pread failed: {reason}"
+        return files.read_part(data, file, self.size, offset, max_len) catch reason:
+            fail "pread failed: {reason}"
 
-    # close the underlying file descriptor immediately. a second close is a no-op.
+    # close the file, as soon as no task is reading it. a second time does nothing.
     fn close():
-        file_close(self.handle)
-
-impl Drop for ReadFile:
-    fn drop():
-        self.close()
+        self.file.close()
 
 # temp names carry 64 bits from the os random source. the name only keeps
 # programs from colliding: what keeps a planted file or symlink from being
@@ -137,13 +135,13 @@ fn dir_entry_prefix(dir_path: String) -> String:
         return "/"
     return trimmed + "/"
 
-# one decoded record from a packed directory slab (`list_dir_slab`).
+# one decoded record from a packed directory slab (`dir_slab`).
 struct SlabRecord:
     kind: Int
     name: String
     size: Int
 
-# decode a packed binary directory slab from `list_dir_slab` into typed records,
+# decode a packed binary directory slab from `dir_slab` into typed records,
 # skipping empty names and clamping negative sizes.
 # record layout:
 #   without size: [kind: u8 ('D'/'F'/'L')] [name_len: u16 LE] [name_utf8]
@@ -177,7 +175,7 @@ fn decode_dir_slab(slab: Bytes, with_size: Bool) -> List[SlabRecord]!:
         records.push(SlabRecord(kind, name, entry_size))
     return records
 
-# decode a packed binary directory slab from `list_dir_slab` into typed entries.
+# decode a packed binary directory slab from `dir_slab` into typed entries.
 fn parse_dir_slab(dir_path: String, slab: Bytes, with_size: Bool) -> List[Entry]!:
     records := decode_dir_slab(slab, with_size)!
     mut entries: List[Entry] := []
@@ -185,7 +183,7 @@ fn parse_dir_slab(dir_path: String, slab: Bytes, with_size: Bool) -> List[Entry]
         return entries
     prefix := dir_entry_prefix(dir_path)
     for rec in records:
-        entries.push(Entry(prefix + rec.name, rec.name, rec.kind == SLAB_KIND_DIR, rec.size))
+        entries.push(Entry(prefix + rec.name, rec.name, rec.kind == SLAB_KIND_DIR, rec.size, rec.kind == SLAB_KIND_LINK))
     return entries
 
 # add what is under `dir_path` to `entries`. a link is listed as the file or
@@ -197,7 +195,7 @@ fn parse_dir_slab(dir_path: String, slab: Bytes, with_size: Bool) -> List[Entry]
 fn walk_dir_into(entries: List[Entry], dir_path: String, depth: Int, inside: String) -> List[Entry]!:
     if depth > MAX_WALK_DEPTH:
         fail "maximum directory walk depth exceeded: " + dir_path
-    slab := list_dir_slab(dir_path, 1)!
+    slab := dir_slab(dir_path, directory.WITH_SIZE)!
     records := decode_dir_slab(slab, true)!
     if records.len() == 0:
         return entries
@@ -273,51 +271,34 @@ pub fn read(path: String) -> String!:
 pub fn read_bytes(path: String) -> Bytes!:
     return read_file_bytes(path)
 
-# read a batch of regular files as raw bytes in a single blocking-pool trip.
-# entries that cannot be read, are not regular files or hold more than 64 MiB
-# return empty `Bytes`, and so does everything past 256 MiB in one trip. a long
-# list takes one trip for every 4096 paths.
+# read many files on a disk at once. what comes back is empty for a file that can't be read,
+# one of more than 64 MiB, and all that come after 256 MiB. this is faster than one call
+# for each file when they are small.
 pub fn read_bytes_batch(paths: List[String]) -> List[Bytes]:
-    if paths.len() <= READ_BATCH_FILES:
-        return read_file_bytes_batch(paths)
-    mut out: List[Bytes] := []
-    mut start := 0
-    while start < paths.len():
-        end := min(start + READ_BATCH_FILES, paths.len())
-        out.extend(read_file_bytes_batch(paths.slice(start, end)))
-        start = end
-    return out
+    return directory.read_files(paths)
 
 # read up to `max_len` bytes from a regular file starting at `offset` (`pread`).
 pub fn read_bytes_range(path: String, offset: Int, max_len: Int) -> Bytes!:
     return read_file_bytes_range(path, offset, max_len)
 
-# open a regular file for positional pread(2) reads without blocking on FIFOs
-# or devices (`O_NONBLOCK` + `fstat`). caches `size` on the returned `ReadFile`.
+fn open_read_as(path: String, purpose: Int) -> ReadFile!:
+    file := fd.open_regular(path, purpose) catch reason:
+        fail "open_read failed: {path}: {reason}"
+    return ReadFile(fd.share(file), file.info(fd.SIZE))
+
+# open a file on a disk, for reading at any place in it. this fails for a pipe or a
+# device, and doesn't wait for one.
 pub fn open_read(file_path: String) -> ReadFile!:
-    handle := file_open_regular_read(file_path)!
-    return ReadFile(handle, file_handle_size(handle))
+    return open_read_as(file_path, fd.READ_NOW)
 
-# open a regular file for positional pread(2) reads without following a
-# trailing symlink or blocking on FIFOs or devices (`O_NOFOLLOW | O_NONBLOCK`
-# + `fstat`). caches `size` on the returned `ReadFile`.
+# the same for a file that the path itself names, and not a link to it.
 pub fn open_read_nofollow(file_path: String) -> ReadFile!:
-    handle := file_open_regular_read_nofollow(file_path)!
-    return ReadFile(handle, file_handle_size(handle))
+    return open_read_as(file_path, fd.READ_NO_LINK)
 
-# read a batch of single-component filenames inside `dir_path` using a single
-# directory fd and `openat(O_NOFOLLOW | O_NONBLOCK)`. invalid/traversal names,
-# symlinks, non-regular files, and oversized entries return empty `Bytes`.
+# the same for files in a directory, by their names. what comes back is empty for a link
+# too, and for a name with a `/` in it.
 pub fn read_dir_files(dir_path: String, names: List[String]) -> List[Bytes]:
-    if names.len() <= READ_BATCH_FILES:
-        return fs_read_dir_files(dir_path, names)
-    mut out: List[Bytes] := []
-    mut start := 0
-    while start < names.len():
-        end := min(start + READ_BATCH_FILES, names.len())
-        out.extend(fs_read_dir_files(dir_path, names.slice(start, end)))
-        start = end
-    return out
+    return directory.read_files_in(dir_path, names)
 
 # write text to a file, replacing existing contents.
 pub fn write(path: String, data: String) -> Bool!:
@@ -353,15 +334,15 @@ pub fn append_bytes(path: String, data: Bytes) -> Bool!:
 
 # open an existing file for reading.
 pub fn open(path: String) -> FileStream!:
-    return FileStream(file_open_read(path)!)
+    return io.file_stream(fd.open_shared(path, fd.READ)!)
 
 # create or truncate a file for writing.
 pub fn create(path: String) -> FileStream!:
-    return FileStream(file_open_write(path)!)
+    return io.file_stream(fd.open_shared(path, fd.WRITE)!)
 
 # open a file for appending.
 pub fn open_append(path: String) -> FileStream!:
-    return FileStream(file_open_append(path)!)
+    return io.file_stream(fd.open_shared(path, fd.APPEND)!)
 
 # FileStream's methods live on the struct's home module: std.io declares
 # read/read_all/write/write_all/close and the rest, and they resolve from
@@ -387,7 +368,7 @@ pub fn remove_tree(path: String) -> Bool:
     if not exists(path):
         return true
     if is_dir(path):
-        return fs_remove_tree(path)
+        return directory.remove_tree(path) or remove(path)
     return remove(path)
 
 # remove a path recursively.
@@ -427,50 +408,33 @@ pub fn make_dirs(dir_path: String) -> Bool:
 pub fn list(path: String) -> List[String]:
     return list_dir(path)
 
+fn read_entries(dir_path: String, flags: Int) -> List[Entry]!:
+    return parse_dir_slab(dir_path, dir_slab(dir_path, flags)!, bit_and(flags, directory.WITH_SIZE) != 0)!
+
 # list direct entries with path metadata (follows symlinks; 0 stats for dirs,
 # 1 stat per file).
 pub fn read_dir(dir_path: String) -> List[Entry]!:
-    slab := list_dir_slab(dir_path, 3)!
-    return parse_dir_slab(dir_path, slab, true)
+    return read_entries(dir_path, directory.WITH_SIZE + directory.FOLLOW_LINKS)!
 
 # list direct entries with path metadata without following symlinks (symlinks
 # are reported as non-directory entries with their lstat size).
 pub fn read_dir_nofollow(dir_path: String) -> List[Entry]!:
-    slab := list_dir_slab(dir_path, 1)!
-    return parse_dir_slab(dir_path, slab, true)
-
-# raw "<D|F><size>/<name>" entries without following symlinks, for zero-Entry walks.
-pub fn read_dir_raw_nofollow(dir_path: String) -> List[String]!:
-    raw := list_dir_entries(dir_path, 1)
-    if raw.len() == 1 and raw[0] == "":
-        fail "not a directory: " + dir_path
-    return raw
+    return read_entries(dir_path, directory.WITH_SIZE)!
 
 # list direct entries with type classification only (`size` is 0; uses d_type
 # with 0 stat syscalls for regular files and directories, following symlinks).
 pub fn list_typed(dir_path: String) -> List[Entry]!:
-    slab := list_dir_slab(dir_path, 2)!
-    return parse_dir_slab(dir_path, slab, false)
+    return read_entries(dir_path, directory.FOLLOW_LINKS)!
 
 # list direct entries with type classification only, without following symlinks
 # (0 stat syscalls for regular files, directories, and symlinks).
 pub fn list_typed_nofollow(dir_path: String) -> List[Entry]!:
-    slab := list_dir_slab(dir_path, 0)!
-    return parse_dir_slab(dir_path, slab, false)
-
-# raw "<D|F>/<name>" entries without following symlinks (0 stat syscalls),
-# for zero-Entry directory walks.
-pub fn list_typed_raw_nofollow(dir_path: String) -> List[String]!:
-    raw := list_dir_entries(dir_path, 0)
-    if raw.len() == 1 and raw[0] == "":
-        fail "not a directory: " + dir_path
-    return raw
+    return read_entries(dir_path, 0)!
 
 # list only regular files and real directories, skipping symlinks and special
 # files (FIFOs, sockets, devices) with 0 stat syscalls.
 pub fn list_regular_entries(dir_path: String) -> List[Entry]!:
-    slab := list_dir_slab(dir_path, 4)!
-    return parse_dir_slab(dir_path, slab, false)
+    return read_entries(dir_path, directory.SKIP_LINKS)!
 
 # packed binary directory listing (`flags`: 1=with_size, 2=follow_symlinks,
 # 4=skip_symlinks, 8=with_hardlinks). record format:
@@ -478,20 +442,23 @@ pub fn list_regular_entries(dir_path: String) -> List[Entry]!:
 #   with size:    [kind: u8] [name_len: u16 LE] [size: u64 LE] [name_utf8]
 #   hardlink ('H', flags & 8): [kind: u8] [name_len: u16 LE] [size: u64 LE] [dev: u64 LE] [ino: u64 LE] [name_utf8]
 pub fn dir_slab(dir_path: String, flags: Int) -> Bytes!:
-    return list_dir_slab(dir_path, flags)
+    return directory.read_slab(dir_path, flags) catch reason:
+        fail "could not read directory: {dir_path}: {reason}"
 
 # recursively sum apparent byte sizes under `dir_path` up to `max_depth`
 # (clamped to 0..=128), deduplicating hardlinked regular files by (dev, ino).
 # returns -1 when the cumulative total overflows signed 64-bit Int.
 pub fn tree_usage(dir_path: String, max_depth: Int) -> Int!:
-    return fs_tree_usage(dir_path, max_depth)
+    return directory.tree_size(dir_path, max_depth) catch reason:
+        fail "could not read directory: {dir_path}: {reason}"
 
 # recursively sum apparent byte sizes under `dir_path` up to `max_depth`
 # (clamped to 0..=128), returning `[unique_total: i64 LE]` followed by 24-byte
 # `[dev: u64 LE, ino: u64 LE, size: u64 LE]` records for regular files with
 # `nlink > 1` so callers can deduplicate hardlinks across multiple roots.
 pub fn tree_usage_dedup(dir_path: String, max_depth: Int) -> Bytes!:
-    return fs_tree_usage_dedup(dir_path, max_depth)
+    return directory.tree_size_and_shared(dir_path, max_depth) catch reason:
+        fail "could not read directory: {dir_path}: {reason}"
 
 # copy one file from one path to another.
 pub fn copy(from_path: String, to_path: String) -> Bool!:
@@ -526,7 +493,7 @@ fn copy_read_file_to(rf: ReadFile, to_path: String) -> Bool!:
 fn copy_tree_file(from_path: String, to_path: String) -> Bool!:
     opened := open_read(from_path)
     if opened.is_err:
-        if opened.err.ends_with(NOT_REGULAR_FILE):
+        if opened.err.ends_with(fd.NOT_REGULAR):
             return true
         fail opened.err
     return copy_read_file_to(opened.ok, to_path)
@@ -537,7 +504,7 @@ fn copy_tree_depth(from_path: String, to_path: String, depth: Int) -> Bool!:
     if is_dir(from_path):
         if not make_dirs(to_path):
             fail "could not create dir: " + to_path
-        slab := list_dir_slab(from_path, 0)!
+        slab := dir_slab(from_path, 0)!
         records := decode_dir_slab(slab, false)!
         if records.len() == 0:
             return true
@@ -836,17 +803,17 @@ test "fs open_read supports pread, pread_into, close, and rejects FIFOs":
     assert_eq(rf.pread(10, 4)!.len(), 0)
     assert(rf.pread(-1, 4).is_err)
 
-    arr := bytes.array_with_capacity(16)
-    assert_eq(rf.pread_into(arr, 2, 5)!, 5)
-    assert_eq(arr.bytes().to_string_utf8()!, "cdefg")
-    assert_eq(rf.pread_into(arr, 8, 10)!, 2)
-    assert_eq(arr.bytes().to_string_utf8()!, "ij")
-    assert_eq(rf.pread_into(arr, 99, 4)!, 0)
-    assert_eq(arr.len(), 0)
+    into := bytes.buffer_with_capacity(16)
+    assert_eq(rf.pread_into(into, 2, 5)!, 5)
+    assert_eq(into.bytes().to_string_utf8()!, "cdefg")
+    assert_eq(rf.pread_into(into, 8, 10)!, 2)
+    assert_eq(into.bytes().to_string_utf8()!, "ij")
+    assert_eq(rf.pread_into(into, 99, 4)!, 0)
+    assert_eq(into.len(), 0)
 
     rf.close()
     assert(rf.pread(0, 4).is_err)
-    assert(rf.pread_into(arr, 0, 4).is_err)
+    assert(rf.pread_into(into, 0, 4).is_err)
     assert(open_read(dir).is_err)
     assert(open_read(path.join(dir, "missing")).is_err)
 

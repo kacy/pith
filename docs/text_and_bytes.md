@@ -33,6 +33,9 @@ not valid text
 the `é`, which takes two bytes.
 
 `bytes.decode_utf8` does the same, with a `Utf8DecodeError` in place of a plain string error.
+`bytes.to_string_lossy` never fails: it puts the replacement character (U+FFFD) in the place
+of what isn't UTF-8. Use it for text that is only shown to somebody, because the original bytes
+are gone afterwards.
 
 **Note:** `len()` counts bytes on a `String` too. That's the number of characters only while
 the text is plain ASCII. For names, messages and anything else a person typed, use
@@ -206,7 +209,7 @@ If you know roughly how big it'll get, start with `bytes.buffer_with_capacity(n)
 
 `ByteArray` is for bytes you change in place. Start with `bytes.array()`,
 `bytes.array_with_capacity(n)`, `bytes.array_from(data)` or `bytes.array_filled(count, value)`,
-and use `get`, `set`, `push`, `write`, `len`, `clear`, `bytes()` or `pread_from_fd`.
+and use `get`, `set`, `push`, `write`, `len`, `clear` or `bytes()`.
 
 A buffer frees its memory when nothing holds it any more, so you rarely need `free`.
 

@@ -1,0 +1,50 @@
+# directories listed, added up and removed in a loop, on the task's own worker and on a pool
+# thread, with the calls that fail.
+
+import leakprobe as probe
+import std.bytes as bytes
+import std.fs as fs
+import std.runtime.errand as errand
+
+# a character that ends too early
+ODD := bytes.from_string_utf8("aé").slice(0, 2)
+
+struct Note:
+    text: String
+
+fn failed[T](result: T!) -> Int:
+    return if result.is_ok: 0 else: result.err.len()
+
+# values that go into an errand and come out of it
+fn carried(name: String) -> Int:
+    held := [Note(name)]
+    made := errand.run(fn() -> List[Note]:
+        held.push(Note(name + "!"))
+        return held.map(fn(note: Note) => Note(note.text + "?"))
+    )
+    return made.len() + held.len()
+
+fn round(dir: String, i: Int) -> Int!:
+    tree := "{dir}/tree {i % 3}"
+    if not fs.make_dirs(tree + "/a/b"):
+        fail "no directory"
+    write_file(tree + "/a/file", "text {i}")!
+    write_file(tree + "/a/b/é", "more")!
+    mut sum := fs.list(tree).len() + fs.read_dir(tree + "/a")!.len() + fs.dir_slab(tree + "/a/b", 9)!.len()
+    sum += fs.tree_usage(tree, 128)! + fs.tree_usage_dedup(tree, 128)!.len()
+    sum += fs.read_dir_files(tree + "/a", ["file", "none", "b"])[0].len()
+    sum += fs.read_bytes_batch([tree + "/a/file", tree + "/none"])[0].len()
+    sum += failed(fs.read_dir(tree + "/none")) + failed(fs.tree_usage(tree + "/a/file", 128))
+    sum += fs.list(tree + "/none").len() + carried(tree) + bytes.to_string_lossy(ODD).len()
+    return if fs.remove_tree(tree): sum else: 0
+
+fn main():
+    dir := fs.make_temp_dir("pith-leak-directories") catch "/tmp"
+    mut sum := 0
+    # each round makes about a hundred system calls
+    for i in 0..probe.rounds() / 50:
+        sum += round(dir, i) catch 0
+        if i % 50 == 0:
+            sum += (await spawn round(dir, i)) catch 0
+    fs.remove_tree(dir)
+    print(if sum > 0: "{probe.peak_kb()}" else: "the calls failed")

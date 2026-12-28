@@ -1,0 +1,209 @@
+# listing, adding up and removing directories that have more in them than plain files
+
+import std.bytes as bytes
+import std.c as c
+import std.fs as fs
+
+extern "c":
+    fn mkfifo(path: String, permissions: UInt32) -> Int32
+    fn symlink(target: String, path: String) -> Int32
+    fn link(target: String, path: String) -> Int32
+    fn truncate(path: String, size: Int) -> Int32
+    fn creat(path: Pointer, permissions: UInt32) -> Int32
+    fn close(file: Int32) -> Int32
+
+WITH_SIZE := 1
+FOLLOW_LINKS := 2
+SKIP_LINKS := 4
+WITH_FILE_ID := 8
+
+fn works(status: Int32):
+    assert_eq(status.to_int(), 0)
+
+# the records of a slab in order, as `kind name size`, and `=` for each other name of a file
+fn records(slab: Bytes, flags: Int) -> String:
+    mut found: List[String] := []
+    mut ids: List[String] := []
+    mut at := 0
+    while at < slab.len():
+        kind := if slab[at] == ord("H"): "H" else: if slab[at] == ord("D"): "D" else: if slab[at] == ord("F"): "F" else: "L"
+        count := bytes.read_word(slab, at + 1, 2)
+        at += 3
+        mut size := ""
+        if bit_and(flags, WITH_SIZE) != 0:
+            size = " {bytes.read_word(slab, at, 8)}"
+            at += 8
+        if kind == "H":
+            ids.push("{bytes.read_word(slab, at, 8)}:{bytes.read_word(slab, at + 8, 8)}")
+            at += 16
+        found.push(kind + " " + bytes.to_string_lossy(bytes.slice(slab, at, at + count)) + size)
+        at += count
+    same := ids.len() > 1 and ids[0] == ids[1]
+    return found.sort().join(", ") + (if same: " (one file)" else: "")
+
+fn show_slab(dir: String, flags: Int) -> Bool!:
+    print("{flags}: {records(fs.dir_slab(dir, flags)!, flags)}")
+    return true
+
+fn show_entries(name: String, entries: List[fs.Entry]):
+    texts := entries.map(fn(entry: fs.Entry) -> String:
+        kind := if entry.is_dir: "D" else: if entry.is_link: "L" else: "F"
+        return "{kind} {entry.name} {entry.size}"
+    )
+    print("{name}: {texts.sort().join(", ")}")
+
+fn listing(root: String) -> Bool!:
+    dir := root + "/listing"
+    assert(fs.make_dirs(dir + "/sub"))
+    fs.write(dir + "/hello.txt", "hello")!
+    works(unsafe symlink("sub", dir + "/link_dir"))
+    works(unsafe symlink("hello.txt", dir + "/link_file"))
+    works(unsafe symlink("missing", dir + "/link_gone"))
+    works(unsafe mkfifo(dir + "/pipe", UInt32(384)))
+    show_slab(dir, 0)!
+    show_slab(dir, WITH_SIZE + FOLLOW_LINKS)!
+    show_slab(dir, SKIP_LINKS)!
+    show_entries("read_dir", fs.read_dir(dir)!)
+    show_entries("list_typed", fs.list_typed(dir)!)
+    show_entries("list_typed_nofollow", fs.list_typed_nofollow(dir)!)
+    show_entries("list_regular_entries", fs.list_regular_entries(dir)!)
+    print("list: {fs.list(dir).sort().join(", ")}")
+    print("empty: {fs.dir_slab(dir + "/sub", WITH_SIZE)!.len()} {fs.list(dir + "/sub").len()}")
+    print("no directory: {fs.dir_slab(dir + "/nope", 0).is_err} {fs.dir_slab(dir + "/hello.txt", 0).is_err}")
+    print("no names: {fs.list(dir + "/nope").len()} {fs.list(dir + "/hello.txt").len()}")
+    return true
+
+# a file whose name isn't UTF-8. some file systems don't take one.
+fn odd_name(root: String) -> Bool!:
+    dir := root + "/odd"
+    assert(fs.make_dirs(dir))
+    name := bytes.buffer()
+    name.write_string_utf8(dir + "/caf")!
+    name.write_byte(233)!
+    name.write_string_utf8(".txt")!
+    name.write_byte(0)!
+    path := name.bytes()
+    file := unsafe creat(path.pointer(), UInt32(384))
+    names := fs.list(dir)
+    slab := records(fs.dir_slab(dir, WITH_SIZE)!, WITH_SIZE)
+    if file.to_int() >= 0:
+        works(unsafe close(file))
+        assert_eq(names.join(","), "caf�.txt")
+        assert_eq(slab, "F caf�.txt 0")
+        assert(fs.remove_tree(dir))
+        assert(not fs.exists(dir))
+    return true
+
+fn shared_files(root: String) -> Bool!:
+    dir := root + "/shared"
+    assert(fs.make_dirs(dir + "/sub"))
+    fs.write(dir + "/alone", "12345")!
+    fs.write(dir + "/one", "abcdefghij")!
+    works(unsafe link(dir + "/one", dir + "/two"))
+    show_slab(dir, WITH_SIZE + WITH_FILE_ID)!
+    show_slab(dir, WITH_FILE_ID)!
+    works(unsafe link(dir + "/one", dir + "/sub/three"))
+    print("tree: {fs.tree_usage(dir, 128)!}")
+    found := fs.tree_usage_dedup(dir, 128)!
+    print("apart: {bytes.read_word(found, 0, 8)} and {(found.len() - 8) / 24} of {bytes.read_word(found, 24, 8)}")
+    print("no tree: {fs.tree_usage(dir + "/nope", 128).is_err} {fs.tree_usage_dedup(dir + "/alone", 128).is_err}")
+    return true
+
+fn trees(root: String) -> Bool!:
+    dir := root + "/tree"
+    assert(fs.make_dirs(dir + "/a/b"))
+    fs.write(dir + "/top", "1234567890")!
+    fs.write(dir + "/a/b/leaf", "abcd")!
+    # a link back to the top has the size of its text, and isn't followed
+    works(unsafe symlink("..", dir + "/a/loop"))
+    print("depth: {fs.tree_usage(dir, 0)!} {fs.tree_usage(dir, 1)!} {fs.tree_usage(dir, 2)!} {fs.tree_usage(dir, -5)!}")
+
+    # two files that are too large together, where the file system has room for such ones
+    big := root + "/big"
+    assert(fs.make_dirs(big))
+    mut made := 0
+    for name in ["/one", "/two"]:
+        fs.write(big + name, "")!
+        if (unsafe truncate(big + name, 9223372036854771712)).to_int() == 0:
+            made += 1
+    if made == 2:
+        assert_eq(fs.tree_usage(big, 128)!, -1)
+        assert_eq(bytes.read_word(fs.tree_usage_dedup(big, 128)!, 0, 8), -1)
+    return true
+
+fn many_files(root: String) -> Bool!:
+    dir := root + "/files"
+    assert(fs.make_dirs(dir + "/nested"))
+    fs.write(root + "/secret", "secret")!
+    fs.write(dir + "/a", "alpha")!
+    fs.write(dir + "/b", "beta")!
+    fs.write(dir + "/empty", "")!
+    fs.write(dir + "/nested/inner", "inner")!
+    works(unsafe symlink("../secret", dir + "/escape"))
+    works(unsafe mkfifo(dir + "/pipe", UInt32(384)))
+    names := ["a", "../secret", "nested/inner", ".", "..", "", "escape", "pipe", "nested", "missing", "empty", "b"]
+    show := fn(found: List[Bytes]) -> String => found.map(fn(data: Bytes) => "'" + bytes.to_string_lossy(data) + "'").join(" ")
+    print("in a directory: {show(fs.read_dir_files(dir, names))}")
+    print("in none: {show(fs.read_dir_files(dir + "/nope", ["a", "b"]))}")
+    # a path can lead anywhere, and through a link
+    print("by path: {show(fs.read_bytes_batch(names.map(fn(name: String) => dir + "/" + name)))}")
+    print("none: {fs.read_bytes_batch([]).len()}")
+    return true
+
+fn removing(root: String) -> Bool!:
+    dir := root + "/removing"
+    kept := root + "/kept"
+    assert(fs.make_dirs(kept))
+    fs.write(kept + "/file", "kept")!
+    assert(fs.make_dirs(dir + "/x/y"))
+    for number in 0..500:
+        fs.write("{dir}/x/{number}", "")!
+    works(unsafe symlink("../kept", dir + "/link"))
+    works(unsafe symlink("../kept/file", dir + "/link_file"))
+    works(unsafe mkfifo(dir + "/x/pipe", UInt32(384)))
+    works(unsafe symlink("removing", root + "/to_removing"))
+    # only the link goes
+    print("a link: {fs.remove_tree(root + "/to_removing")} {fs.exists(root + "/to_removing")} {fs.list(dir + "/x").len()}")
+    print("a tree: {fs.remove_tree(dir)} {fs.exists(dir)} {fs.read(kept + "/file")!}")
+    print("nothing: {fs.remove_tree(dir)}")
+
+    mut deep := root + "/deep"
+    top := deep
+    for _ in 0..300:
+        deep = deep + "/d"
+    assert(fs.make_dirs(deep))
+    print("deep: {fs.tree_usage(top, 128)!} {fs.remove_tree(top)} {fs.exists(top)}")
+    return true
+
+fn all(root: String) -> Bool!:
+    listing(root)!
+    odd_name(root)!
+    shared_files(root)!
+    trees(root)!
+    many_files(root)!
+    removing(root)!
+    return true
+
+# the same in several tasks at once, with nothing to print
+fn quietly(number: Int) -> Int!:
+    root := fs.make_temp_dir("pith-directories-")!
+    dir := root + "/a"
+    assert(fs.make_dirs(dir + "/b"))
+    for file in 0..40:
+        fs.write("{dir}/b/{file}", "{number}")!
+    mut sum := 0
+    for _ in 0..20:
+        sum += fs.tree_usage(root, 128)! + fs.list(dir + "/b").len() + fs.read_dir(dir)!.len()
+    assert(fs.remove_tree(root))
+    return sum
+
+fn main() -> Int!:
+    root := fs.make_temp_dir("pith-directories-")!
+    all(root)!
+    assert(fs.remove_tree(root))
+    tasks := [0, 1, 2, 3, 4, 5].map(fn(number: Int) => spawn quietly(number))
+    mut sum := 0
+    for task in tasks:
+        sum += (await task)!
+    print("tasks: {sum}")
+    return 0

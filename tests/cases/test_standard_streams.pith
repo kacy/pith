@@ -1,0 +1,143 @@
+# standard input, output and error, with pipes and a terminal of our own in their place
+
+import std.bytes as bytes
+import std.c as c
+import std.io as io
+import std.os as os
+import std.term.tty as tty
+
+extern "c":
+    fn pipe(ends: Pointer) -> Int32
+    fn dup(file: Int32) -> Int32
+    fn dup2(file: Int32, number: Int32) -> Int32
+    fn close(file: Int32) -> Int32
+    fn write(file: Int32, data: Pointer, count: Int) -> Int
+    blocking fn read(file: Int32, into: Pointer, count: Int) -> Int
+    fn fcntl(file: Int32, what: Int32, ...) -> Int32
+    fn posix_openpt(flags: Int32) -> Int32
+    fn grantpt(file: Int32) -> Int32
+    fn unlockpt(file: Int32) -> Int32
+    fn ptsname(file: Int32) -> Pointer
+    fn open(path: Pointer, flags: Int32, ...) -> Int32
+    fn ioctl(file: Int32, request: Int, ...) -> Int32
+
+SET_FLAGS := 4
+
+fn works(status: Int32):
+    assert(status.to_int() >= 0)
+
+# both ends of a new pipe
+fn new_pipe() -> (Int32, Int32):
+    ends := c.buffer(8).ok
+    works(unsafe pipe(ends.pointer()))
+    return (unsafe ends.pointer().load[Int32](0), unsafe ends.pointer().load[Int32](4))
+
+fn send(file: Int32, text: String):
+    assert_eq(unsafe write(file, text.pointer(), text.len()), text.len())
+
+fn text_of(data: Bytes) -> String:
+    return bytes.to_string_lossy(data)
+
+fn send_later(file: Int32) -> Int:
+    sleep(20)
+    send(file, "later")
+    return 0
+
+fn input() -> Bool!:
+    (reader, writer) := new_pipe()
+    works(unsafe dup2(reader, Int32(0)))
+    works(unsafe close(reader))
+    print("terminal: {tty.is_tty(0)} {tty.is_tty(-1)} {tty.is_tty(99)}")
+    send(writer, "ab")
+    print("there: {text_of(tty.read(16, 1000)!)}")
+    print("nothing: {tty.read(16, 20)!.len()} {tty.read(16, 0)!.len()}")
+    sender := spawn send_later(writer)
+    print("after a wait: {text_of(tty.read(16, -1)!)}")
+    await sender
+    send(writer, "one two")
+    print("a part: {text_of(tty.read(3, 0)!)}")
+    print("no bytes wanted: {tty.read(0, 0).err}")
+    works(unsafe close(writer))
+    print("the rest: {text_of(io.read_stdin_bytes()!)}")
+    print("the end: {tty.read(16, 1000).err} {io.read_stdin_bytes()!.len()}")
+    return true
+
+# read from a file until it ends, slowly at first. returns how much there was.
+fn drain(file: Int32) -> Int:
+    memory := c.buffer(50000).ok
+    mut total := 0
+    while true:
+        if total < 200000:
+            sleep(1)
+        got := unsafe read(file, memory.pointer(), 50000)
+        if got <= 0:
+            return total
+        total += got
+    return total
+
+# more than fits in a pipe at once
+fn output(is_blocking: Bool) -> Bool!:
+    (reader, writer) := new_pipe()
+    if not is_blocking:
+        works(unsafe fcntl(writer, Int32(SET_FLAGS), if os.platform() == "linux": Int32(2048) else: Int32(4)))
+    kept := unsafe dup(Int32(2))
+    works(unsafe dup2(writer, Int32(2)))
+    works(unsafe close(writer))
+    drained := spawn drain(reader)
+    data := bytes.array_filled(1000000, 120)!
+    wrote := io.write_stderr_bytes(data.bytes())
+    works(unsafe dup2(kept, Int32(2)))
+    works(unsafe close(kept))
+    print("output: {wrote!} {await drained}")
+    works(unsafe close(reader))
+    return true
+
+# the end of a pipe that is only for reading
+fn not_for_writing():
+    (reader, writer) := new_pipe()
+    kept := unsafe dup(Int32(2))
+    works(unsafe dup2(reader, Int32(2)))
+    works(unsafe close(reader))
+    works(unsafe close(writer))
+    wrote := io.write_stderr("anyone?")
+    works(unsafe dup2(kept, Int32(2)))
+    works(unsafe close(kept))
+    print("not for writing: {wrote.err}")
+
+fn terminal() -> Bool!:
+    no_control := if os.platform() == "linux": 256 else: 131072
+    far := unsafe posix_openpt(Int32(2 + no_control))
+    works(far)
+    works(unsafe grantpt(far))
+    works(unsafe unlockpt(far))
+    near := unsafe open(ptsname(far), Int32(2 + no_control))
+    works(near)
+    # 40 rows and 120 columns
+    size := c.buffer(8)!
+    unsafe size.pointer().store[Int](40 + 120 * 65536)
+    request := if os.platform() == "linux": 21524 else: 2148037735
+    works(unsafe ioctl(near, request, size.pointer()))
+    works(unsafe dup2(near, Int32(0)))
+    send(far, "typed\n")
+    line := text_of(tty.read(16, 1000)!)
+    kept := unsafe dup(Int32(1))
+    works(unsafe dup2(near, Int32(1)))
+    found := tty.size()
+    wrote := tty.write_str("shown")
+    works(unsafe dup2(kept, Int32(1)))
+    works(unsafe close(kept))
+    print("terminal: {tty.is_tty(0)} {found!.0}x{found!.1} {wrote!} {line.trim()}")
+    works(unsafe close(near))
+    return true
+
+fn main() -> Int!:
+    input()!
+    output(true)!
+    output(false)!
+    not_for_writing()
+    terminal()!
+    # and all of it in a task, where a wait doesn't hold up the others
+    (await spawn input())!
+    (await spawn output(true))!
+    (await spawn output(false))!
+    return 0

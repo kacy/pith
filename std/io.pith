@@ -12,6 +12,8 @@
 # handle-backed in-memory adapters are included so the helpers are easy to test.
 
 import std.bytes as bytes
+import std.runtime.fd as fd
+import std.runtime.standard as standard
 import std.time as time
 from std.bytes import ByteBuffer
 from std.concurrent import Context, BlockingError, blocking_cancelled, blocking_deadline_exceeded, blocking_failed, background
@@ -180,7 +182,7 @@ struct TcpStream:
     pub fd: Int
 
 struct FileStream:
-    pub handle: Int
+    file: fd.SharedFile
 
 # the child process a Process and its pipe views stand for. the process and
 # every view share one of these, so the child is closed when the last of them
@@ -713,29 +715,30 @@ fn tcp_stream_set_timeout(stream: TcpStream, ms: Int):
 fn tcp_stream_close(stream: TcpStream):
     tcp_close(stream.fd)
 
-fn file_stream_open_read(path: String) -> FileStream!:
-    return FileStream(file_open_read(path)!)
+# a stream over an open file. std.fs has the functions that open one by its path.
+pub fn file_stream(file: fd.SharedFile) -> FileStream:
+    return FileStream(file)
 
-fn file_stream_open_write(path: String) -> FileStream!:
-    return FileStream(file_open_write(path)!)
-
-fn file_stream_open_append(path: String) -> FileStream!:
-    return FileStream(file_open_append(path)!)
+fn open_file_stream(path: String, purpose: Int) -> FileStream!:
+    return FileStream(fd.open_shared(path, purpose)!)
 
 fn file_stream_read(stream: FileStream, max_bytes: Int) -> String!:
     return decode_utf8(file_stream_read_bytes(stream, max_bytes)!)
 
 fn file_stream_read_bytes(stream: FileStream, max_bytes: Int) -> Bytes!:
-    return file_read_bytes(stream.handle, max_bytes)
+    return stream.file.read(max_bytes) catch reason:
+        fail "read failed: {reason}"
 
 fn file_stream_write(stream: FileStream, data: String) -> Int!:
-    return file_stream_write_bytes(stream, encode_utf8(data))
+    return (unsafe stream.file.write(data.pointer(), data.len())) catch reason:
+        fail "write failed: {reason}"
 
 fn file_stream_write_bytes(stream: FileStream, data: Bytes) -> Int!:
-    return file_write_bytes(stream.handle, data)
+    return (unsafe stream.file.write(data.pointer(), data.len())) catch reason:
+        fail "write failed: {reason}"
 
 fn file_stream_close(stream: FileStream):
-    file_close(stream.handle)
+    stream.file.close()
 
 # spawn a shell command and return a process handle.
 pub fn spawn_process(command: String) -> Process!:
@@ -1310,7 +1313,7 @@ pub fn read_file_text(path: String) -> String!:
 
 # read a whole file as text with an explicit chunk size.
 pub fn read_file_text_chunked(path: String, chunk_size: Int) -> String!:
-    stream := file_stream_open_read(path)!
+    stream := open_file_stream(path, fd.READ)!
     defer stream.close()
     return read_all_file_stream_chunked(stream, chunk_size)
 
@@ -1325,7 +1328,7 @@ pub fn write_file_text(path: String, data: String) -> Int!:
 
 # write text to a file with an explicit chunk size.
 pub fn write_file_text_chunked(path: String, data: String, chunk_size: Int) -> Int!:
-    stream := file_stream_open_write(path)!
+    stream := open_file_stream(path, fd.WRITE)!
     defer stream.close()
     writer := stream.buffered_writer_chunked(chunk_size)
     # `write` already counts everything it accepted, whether it went to the file
@@ -1343,7 +1346,7 @@ pub fn append_file_text(path: String, data: String) -> Int!:
 
 # append text to a file with an explicit chunk size.
 pub fn append_file_text_chunked(path: String, data: String, chunk_size: Int) -> Int!:
-    stream := file_stream_open_append(path)!
+    stream := open_file_stream(path, fd.APPEND)!
     defer stream.close()
     writer := stream.buffered_writer_chunked(chunk_size)
     # see `write_file_text_chunked`: the flush is for its effect, not its count.
@@ -2990,10 +2993,8 @@ impl Closer for FileStream:
     fn close():
         file_stream_close(self)
 
-# a file nobody closes is closed when its last value dies. a file handle is
-# never reissued, so a close() before that leaves the destructor nothing to do.
-# a file is unbuffered here: every write has reached the os by the time it
-# returns, so nothing is lost.
+# a file nobody closes is closed when its last value dies. a file is unbuffered here:
+# every write has reached the os by the time it returns, so nothing is lost.
 impl Drop for FileStream:
     fn drop():
         self.close()
@@ -3024,20 +3025,13 @@ pub struct StdErr:
     pub fd: Int
 
 fn stdio_read_bytes(fd: Int, max_bytes: Int) -> Bytes!:
-    if max_bytes <= 0:
-        return bytes.empty()
-    got := term_read(fd, max_bytes, -1)
-    if got.is_err:
-        return bytes.empty()
-    return got.ok
+    return standard.read(fd, max_bytes, -1) catch bytes.empty()
 
 fn stdio_write_bytes(fd: Int, data: Bytes) -> Int!:
     if data.is_empty():
         return 0
-    n := term_write(fd, data)
-    if n < 0:
-        fail "io: failed writing to fd {fd}"
-    return n
+    return standard.write(fd, data) catch reason:
+        fail "io: failed writing to fd {fd}: {reason}"
 
 # Return a stream handle for the current process's standard input (fd 0).
 pub fn std_in() -> StdIn:

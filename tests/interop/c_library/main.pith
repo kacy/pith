@@ -14,6 +14,74 @@ extern "pithtest":
     fn apply_eight(f: Pointer) -> Float
     fn repeat(times: Int32, f: Pointer, data: Pointer)
 
+    struct Pair:
+        a: Int32
+        b: Int8
+
+    struct Vec2:
+        x: Float32
+        y: Float32
+
+    struct Vec3:
+        x: Float32
+        y: Float32
+        z: Float32
+
+    struct Vec4:
+        a: Float
+        b: Float
+        c: Float
+        d: Float
+
+    struct Mixed:
+        x: Float
+        n: Int32
+        y: Float32
+
+    struct Tail:
+        n: Int
+        x: Float32
+
+    struct Three:
+        a: Int
+        b: Int
+        c: Int
+
+    struct Inner:
+        kind: UInt8
+        level: Int16
+
+    struct Outer:
+        first: Inner
+        weight: Float32
+        second: Inner
+        on: Bool
+
+    struct Wide:
+        left: Three
+        at: Vec2
+        mark: UInt16
+
+    struct One:
+        x: Float
+
+    fn change_pair(p: Pair) -> Pair
+    fn change_vec2(v: Vec2, by: Float32) -> Vec2
+    fn change_vec3(by: Float32, v: Vec3) -> Vec3
+    fn change_vec4(v: Vec4) -> Vec4
+    fn change_mixed(m: Mixed) -> Mixed
+    fn change_tail(t: Tail) -> Tail
+    fn change_three(by: Int32, t: Three) -> Three
+    fn change_outer(o: Outer) -> Outer
+    fn change_wide(w: Wide) -> Wide
+    fn change_one(o: One) -> One
+    fn crowded_integers(a: Int, b: Int, c: Int, d: Int, e: Int, f: Three, g: Pair, h: Int, unused: Pointer, i: Tail, j: Int8, k: Pair, l: Int16, m: Three, n: Bool) -> Float
+    fn crowded_floats(a: Float, b: Float, c: Float, d: Vec3, e: Vec2, f: Float32, g: Vec4, h: Float32, i: Vec3, j: Float32, k: Vec2, l: Float, m: Mixed, n: One) -> Float
+    fn sum_pairs(pairs: Pointer, count: Int32) -> Int32
+    fn fill_outer(into: Pointer)
+    fn size_of_outer() -> Int
+    fn size_of_wide() -> Int
+
 fn minus(a: Float, b: Float) -> Float:
     return a - b
 
@@ -53,6 +121,38 @@ fn calls_back() -> Int!:
     unsafe repeat(Int32(2), Pointer(count), data)
     return unsafe data.load[Int]()
 
+fn structs():
+    unsafe:
+        print("{change_pair(Pair(41, Int8(-127)))}")
+        print("{change_vec2(Vec2(1.5, 2.5), 0.25)}")
+        print("{change_vec3(0.5, Vec3(1.0, 2.0, 3.0))}")
+        print("{change_vec4(Vec4(1.0, 2.0, 3.0, 4.0))}")
+        print("{change_mixed(Mixed(1.5, 7, 2.25))}")
+        print("{change_tail(Tail(-3, 0.75))}")
+        print("{change_three(10, Three(1, 2, 3))}")
+        outer := change_outer(Outer(Inner(1, -2), 1.25, Inner(254, 300), false))
+        print("{outer.first} {outer.weight} {outer.second} {outer.on}")
+        wide := change_wide(Wide(Three(1, 2, 3), Vec2(4.0, 5.0), 65534))
+        print("{wide.left} {wide.at} {wide.mark}")
+        print("{change_one(One(10.0))}")
+        three := Three(1, 2, 3)
+        print("{crowded_integers(1, 2, 3, 4, 5, three, Pair(6, 7), 8, Pointer(0), Tail(9, 1.5), -10, Pair(-11, 12), -13, three, true)}")
+        vec3 := Vec3(1.0, 2.0, 3.0)
+        print("{crowded_floats(1.0, 2.0, 3.0, vec3, Vec2(4.0, 5.0), 6.0, Vec4(7.0, 8.0, 9.0, 10.0), 11.0, vec3, 12.0, Vec2(13.0, 14.0), 15.0, Mixed(16.0, 17, 18.0), One(19.0))}")
+
+fn structs_in_memory() -> String!:
+    room := c.buffer(64)!
+    unsafe:
+        for i in 0..3:
+            room.pointer().store[Pair](Pair(Int32(i + 1), 10), i * 8)
+        sum := sum_pairs(room.pointer(), 3)
+        fill_outer(room.pointer().offset(4))
+        outer := room.pointer().load[Outer](4)
+        inner := room.pointer().offset(4).load[Inner](8)
+        return "sum {sum} {outer} {inner.level} {size_of_outer()} {size_of_wide()}"
+
 fn main():
     calls()
     print("repeat {calls_back() catch 0}")
+    structs()
+    print(structs_in_memory() catch "none")

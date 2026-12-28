@@ -45,3 +45,60 @@ void repeat(int times, void (*f)(void *), void *data) {
         f(data);
     }
 }
+
+// structs by value: each function changes what it gets, so a field in the wrong place
+// shows in the output
+
+struct pair { int32_t a; int8_t b; };
+struct vec2 { float x, y; };
+struct vec3 { float x, y, z; };
+struct vec4 { double a, b, c, d; };
+struct mixed { double x; int32_t n; float y; };
+struct tail { int64_t n; float x; };
+struct three { int64_t a, b, c; };
+struct inner { uint8_t kind; int16_t level; };
+struct outer { struct inner first; float weight; struct inner second; bool on; };
+struct wide { struct three left; struct vec2 at; uint16_t mark; };
+struct one { double x; };
+
+struct pair change_pair(struct pair p) { return (struct pair){p.a + 1, (int8_t)(p.b - 1)}; }
+struct vec2 change_vec2(struct vec2 v, float by) { return (struct vec2){v.x + by, v.y - by}; }
+struct vec3 change_vec3(float by, struct vec3 v) { return (struct vec3){v.x + by, v.y + 2 * by, v.z + 3 * by}; }
+struct vec4 change_vec4(struct vec4 v) { return (struct vec4){v.d, v.c, v.b, v.a}; }
+struct mixed change_mixed(struct mixed m) { return (struct mixed){m.y, -m.n, (float)m.x}; }
+struct tail change_tail(struct tail t) { return (struct tail){t.n * 2, t.x * 2}; }
+struct three change_three(int32_t by, struct three t) { return (struct three){t.a + by, t.b * by, t.c - by}; }
+struct outer change_outer(struct outer o) {
+    return (struct outer){{(uint8_t)(o.second.kind + 1), o.second.level}, o.weight * 2, {o.first.kind, (int16_t)(o.first.level - 1)}, !o.on};
+}
+struct wide change_wide(struct wide w) {
+    return (struct wide){{w.left.c, w.left.b, w.left.a}, {w.at.y, w.at.x}, (uint16_t)(w.mark + 1)};
+}
+struct one change_one(struct one o) { return (struct one){o.x / 4}; }
+
+// a struct that doesn't fit in the registers that are left, and what comes after it
+double crowded_integers(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, struct three f, struct pair g, int64_t h,
+                        void *unused, struct tail i, int8_t j, struct pair k, int16_t l, struct three m, bool n) {
+    return a + 2 * b + 3 * c + 4 * d + 5 * e + 6 * (f.a + 2 * f.b + 3 * f.c) + 7 * (g.a + 2 * g.b) + 8 * h +
+           9 * (i.n + 2 * i.x) + 10 * j + 11 * (k.a + 2 * k.b) + 12 * l + 13 * (m.a + 2 * m.b + 3 * m.c) + (n ? 0.5 : 0) + (unused ? 1000 : 0);
+}
+
+double crowded_floats(double a, double b, double c, struct vec3 d, struct vec2 e, float f, struct vec4 g, float h, struct vec3 i,
+                      float j, struct vec2 k, double l, struct mixed m, struct one n) {
+    return a + 2 * b + 3 * c + 4 * (d.x + 2 * d.y + 3 * d.z) + 5 * (e.x + 2 * e.y) + 6 * f + 7 * (g.a + 2 * g.b + 3 * g.c + 4 * g.d) +
+           8 * h + 9 * (i.x + 2 * i.y + 3 * i.z) + 10 * j + 11 * (k.x + 2 * k.y) + 12 * l + 13 * (m.x + 2 * m.n + 3 * m.y) + 14 * n.x;
+}
+
+// memory that holds structs
+
+int32_t sum_pairs(const struct pair *pairs, int count) {
+    int32_t sum = 0;
+    for (int i = 0; i < count; i++) {
+        sum += pairs[i].a * pairs[i].b;
+    }
+    return sum;
+}
+
+void fill_outer(struct outer *into) { *into = (struct outer){{200, -300}, 0.5f, {7, 32000}, true}; }
+int64_t size_of_outer(void) { return sizeof(struct outer); }
+int64_t size_of_wide(void) { return sizeof(struct wide); }

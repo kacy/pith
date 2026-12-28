@@ -1,0 +1,380 @@
+# ir.pith - the instructions of the ir, as values to match on
+#
+# docs/ir-contract.md describes each one. a register is the text of its number, and a
+# variable, a label or a function is its name.
+
+## a call, and where its results go.
+pub struct Call:
+    pub result: String
+    ## what is called: a function by name, or the register with a pointer to one or
+    ## with a closure
+    pub callee: String
+    ## the kind of the result
+    pub kind: String
+    pub arguments: List[String]
+
+## a read of a field.
+pub struct FieldRead:
+    pub result: String
+    pub object: String
+    ## in bytes
+    pub offset: Int
+    ## the field's kind and name, or "" for each in the short form
+    pub kind: String
+    pub name: String
+    ## whether the value stays alive until the function returns
+    pub is_lasting: Bool
+
+pub enum Instruction:
+    ## a name, and whether it is on a rare path
+    Label(String, Bool)
+    Jump(String)
+    ## a condition, where to go when it is set, and where when it is not
+    Branch(String, String, String)
+    Return(String)
+    ## a flag and a value
+    ReturnPair(String, String)
+    ## a result, and a constant as the ir spells it
+    Integer(String, String)
+    Float(String, String)
+    ## a result, and the number of a string
+    Literal(String, String)
+    ## a result, and the name of a function
+    FunctionAddress(String, String)
+    ClosureOf(String, String)
+    StackClosureOf(String, String)
+    ## a result, and how many fields
+    StackTuple(String, Int)
+    ## a result and a variable
+    Load(String, String)
+    ## a variable and a value
+    Store(String, String)
+    ReadField(FieldRead)
+    ## an object, the number of a field, and a value
+    StoreField(String, Int, String)
+    ## a result and an optional
+    HasValue(String, String)
+    ## a result, an optional, and the kind of what it holds
+    ValueOf(String, String, String)
+    ## a result and a value
+    Not(String, String)
+    ## an operation, a result, and two values
+    Binary(String, String, String, String)
+    ## a result, the count word, and the parts of a string. bit 8 + i of the count is
+    ## set when part i is an integer.
+    Concat(String, Int, List[String])
+    ## the same, where the first part is the string to append to
+    Append(String, Int, List[String])
+    ## a result, a struct, and its fields
+    Allocate(String, String, List[String])
+    CallFunction(Call)
+    ## a register for the flag, and the call
+    CallForPair(String, Call)
+    CallPointer(Call)
+    CallClosure(Call)
+    ## a parameter's name. its kind, which nothing reads, is left out.
+    Parameter(String)
+    ## a line of the source
+    Location(Int)
+    ## a mark, a comment, or an empty line
+    Note
+    ## a line that is none of these, in words
+    Unknown(List[String])
+
+## the operations of two values.
+BINARY := {
+    "add", "sub", "mul", "div", "mod", "addc", "subc", "mulc", "uaddc", "usubc", "umulc", "addnsw", "udiv", "urem",
+    "band", "bor", "bxor", "and", "or", "shl", "shr", "rotl32", "rotr32", "rotl64", "rotr64", "eq", "neq", "lt", "gt",
+    "lte", "gte", "ult", "ugt", "ulte", "ugte", "fadd", "fsub", "fmul", "fdiv", "feq", "fneq", "flt", "fgt", "flte",
+    "fgte", "concat"
+}
+
+fn number(text: String) -> Int?:
+    value := parse_int(text) catch:
+        return none
+    return value
+
+## the words after the count at `at`, or none when there are more or fewer than it says.
+fn counted(words: List[String], at: Int) -> List[String]?:
+    after := words.slice(at + 1, words.len())
+    return if number(words[at]) == after.len(): after else: none
+
+fn call_in(words: List[String], result: Int) -> Call?:
+    if let arguments = counted(words, result + 3):
+        return Call(words[result], words[result + 1], words[result + 2], arguments)
+    return none
+
+fn read_field(words: List[String]) -> Instruction?:
+    if let offset = number(words[3]):
+        # the short form has the number of the field in place of its offset
+        is_short := words.len() < 6
+        return Instruction.ReadField(FieldRead(
+            result: words[1],
+            object: words[2],
+            offset: if is_short: offset * 8 else: offset,
+            kind: if is_short: "" else: words[4],
+            name: if is_short: "" else: words[5],
+            is_lasting: words.len() > 6 and words[6] == "lasts"
+        ))
+    return none
+
+fn is_note(op: String) -> Bool:
+    return op == "" or op == "mark" or op.starts_with(";") or op.starts_with("#") or op.starts_with("//")
+
+## the instruction that a line's words say, or none when there is no such one.
+fn known(words: List[String]) -> Instruction?:
+    count := words.len()
+    match words[0]:
+        "label" if count > 1 => return Instruction.Label(words[1], count > 2 and words[2] == "cold")
+        "jmp" if count > 1 => return Instruction.Jump(words[1])
+        "brif" if count > 3 => return Instruction.Branch(words[1], words[2], words[3])
+        "ret" if count > 1 => return Instruction.Return(words[1])
+        "ret2" if count > 2 => return Instruction.ReturnPair(words[1], words[2])
+        "iconst" if count > 2 => return Instruction.Integer(words[1], words[2])
+        "fconst" if count > 2 => return Instruction.Float(words[1], words[2])
+        "strref" if count > 2 => return Instruction.Literal(words[1], words[2])
+        "funcref" if count > 2 => return Instruction.FunctionAddress(words[1], words[2])
+        "closure_ref" if count > 2 => return Instruction.ClosureOf(words[1], words[2])
+        "closure_stack" if count > 2 => return Instruction.StackClosureOf(words[1], words[2])
+        "load" if count > 2 => return Instruction.Load(words[1], words[2])
+        "store" if count > 2 => return Instruction.Store(words[1], words[2])
+        "optflag" if count > 2 => return Instruction.HasValue(words[1], words[2])
+        "optval" if count > 3 => return Instruction.ValueOf(words[1], words[2], words[3])
+        "bnot" if count > 2 => return Instruction.Not(words[1], words[2])
+        "field" if count > 3 => return read_field(words)
+        "param" if count > 1 => return Instruction.Parameter(words[1])
+        "tuple_stack" if count > 2 =>
+            if let fields = number(words[2]):
+                return Instruction.StackTuple(words[1], fields)
+        "sstore" if count > 3 =>
+            if let field = number(words[2]):
+                return Instruction.StoreField(words[1], field, words[3])
+        "concatn" if count > 3 =>
+            if let parts = number(words[2]):
+                return Instruction.Concat(words[1], parts, words.slice(3, count))
+        "appendn" if count > 4 =>
+            if let parts = number(words[2]):
+                return Instruction.Append(words[1], parts, words.slice(3, count))
+        "salloc" if count > 3 =>
+            if let fields = counted(words, 3):
+                return Instruction.Allocate(words[1], words[2], fields)
+        "call" if count > 4 =>
+            if let call = call_in(words, 1):
+                return Instruction.CallFunction(call)
+        "calli" if count > 4 =>
+            if let call = call_in(words, 1):
+                return Instruction.CallPointer(call)
+        "callc" if count > 4 =>
+            if let call = call_in(words, 1):
+                return Instruction.CallClosure(call)
+        "rcall" if count > 5 =>
+            if let call = call_in(words, 2):
+                return Instruction.CallForPair(words[1], call)
+        "loc" => return Instruction.Location(if count > 1: number(words[1]).unwrap_or(0) else: 0)
+        _ =>
+            if count > 3 and BINARY.contains(words[0]):
+                return Instruction.Binary(words[0], words[1], words[2], words[3])
+    return none
+
+## read one line of a function, cut into words.
+pub fn read_instruction(words: List[String]) -> Instruction:
+    if words.is_empty() or is_note(words[0]):
+        return Instruction.Note
+    return known(words).unwrap_or(Instruction.Unknown(words))
+
+fn line(op: String, words: List[String]) -> String:
+    return if words.is_empty(): op else: "{op} {words.join(" ")}"
+
+impl Call:
+    fn text(op: String) -> String:
+        return line("{op} {self.result} {self.callee} {self.kind} {self.arguments.len()}", self.arguments)
+
+    ## what a call through a register reads.
+    fn registers() -> List[String]:
+        mut read := [self.callee]
+        read.extend(self.arguments)
+        return read
+
+    fn renamed(register: fn(String) -> String, callee: String) -> Call:
+        return Call(register(self.result), callee, self.kind, self.arguments.map(register))
+
+impl FieldRead:
+    fn text() -> String:
+        if self.kind == "":
+            return "field {self.result} {self.object} {self.offset / 8}"
+        last := if self.is_lasting: " lasts" else: ""
+        return "field {self.result} {self.object} {self.offset} {self.kind} {self.name}{last}"
+
+    fn renamed(register: fn(String) -> String) -> FieldRead:
+        return FieldRead(
+            result: register(self.result),
+            object: register(self.object),
+            offset: self.offset,
+            kind: self.kind,
+            name: self.name,
+            is_lasting: self.is_lasting
+        )
+
+impl Instruction:
+    ## the registers that it writes.
+    pub fn writes() -> List[String]:
+        return match self:
+            Instruction.Integer(result, _) | Instruction.Float(result, _) | Instruction.Literal(result, _) => [result]
+            Instruction.FunctionAddress(result, _) | Instruction.ClosureOf(result, _) | Instruction.StackClosureOf(result, _) => [result]
+            Instruction.StackTuple(result, _) | Instruction.Load(result, _) | Instruction.HasValue(result, _) => [result]
+            Instruction.ValueOf(result, _, _) | Instruction.Not(result, _) | Instruction.Binary(_, result, _, _) => [result]
+            Instruction.Concat(result, _, _) | Instruction.Append(result, _, _) | Instruction.Allocate(result, _, _) => [result]
+            Instruction.ReadField(field) => [field.result]
+            Instruction.CallFunction(call) | Instruction.CallPointer(call) | Instruction.CallClosure(call) => [call.result]
+            Instruction.CallForPair(flag, call) => [flag, call.result]
+            _ => []
+
+    ## the registers that it reads.
+    pub fn reads() -> List[String]:
+        return match self:
+            Instruction.Branch(value, _, _) | Instruction.Return(value) | Instruction.Store(_, value) => [value]
+            Instruction.HasValue(_, value) | Instruction.ValueOf(_, value, _) | Instruction.Not(_, value) => [value]
+            Instruction.ReturnPair(first, second) | Instruction.Binary(_, _, first, second) => [first, second]
+            Instruction.StoreField(first, _, second) => [first, second]
+            Instruction.ReadField(field) => [field.object]
+            Instruction.Concat(_, _, values) | Instruction.Append(_, _, values) | Instruction.Allocate(_, _, values) => values
+            Instruction.CallFunction(call) | Instruction.CallForPair(_, call) => call.arguments
+            Instruction.CallPointer(call) | Instruction.CallClosure(call) => call.registers()
+            _ => []
+
+    ## the labels that it can go to.
+    pub fn targets() -> List[String]:
+        return match self:
+            Instruction.Jump(label) => [label]
+            Instruction.Branch(_, taken, other) => [taken, other]
+            _ => []
+
+    ## whether the next line runs only when something jumps to it.
+    pub fn is_last() -> Bool:
+        return match self:
+            Instruction.Jump(_) | Instruction.Branch(_, _, _) | Instruction.Return(_) | Instruction.ReturnPair(_, _) => true
+            _ => false
+
+    ## the call that it makes of a function by its name.
+    pub fn named_call() -> Call?:
+        match self:
+            Instruction.CallFunction(call) | Instruction.CallForPair(_, call) => return call
+            _ => return none
+
+    ## the same with other names for its registers and variables.
+    pub fn renamed(register: fn(String) -> String, variable: fn(String) -> String) -> Instruction:
+        return match self:
+            Instruction.Branch(value, taken, other) => Instruction.Branch(register(value), taken, other)
+            Instruction.Return(value) => Instruction.Return(register(value))
+            Instruction.ReturnPair(flag, value) => Instruction.ReturnPair(register(flag), register(value))
+            Instruction.Integer(result, value) => Instruction.Integer(register(result), value)
+            Instruction.Float(result, value) => Instruction.Float(register(result), value)
+            Instruction.Literal(result, literal) => Instruction.Literal(register(result), literal)
+            Instruction.FunctionAddress(result, name) => Instruction.FunctionAddress(register(result), name)
+            Instruction.ClosureOf(result, name) => Instruction.ClosureOf(register(result), name)
+            Instruction.StackClosureOf(result, name) => Instruction.StackClosureOf(register(result), name)
+            Instruction.StackTuple(result, fields) => Instruction.StackTuple(register(result), fields)
+            Instruction.Load(result, name) => Instruction.Load(register(result), variable(name))
+            Instruction.Store(name, value) => Instruction.Store(variable(name), register(value))
+            Instruction.ReadField(field) => Instruction.ReadField(field.renamed(register))
+            Instruction.StoreField(object, field, value) => Instruction.StoreField(register(object), field, register(value))
+            Instruction.HasValue(result, value) => Instruction.HasValue(register(result), register(value))
+            Instruction.ValueOf(result, value, kind) => Instruction.ValueOf(register(result), register(value), kind)
+            Instruction.Not(result, value) => Instruction.Not(register(result), register(value))
+            Instruction.Binary(op, result, a, b) => Instruction.Binary(op, register(result), register(a), register(b))
+            Instruction.Concat(result, count, parts) => Instruction.Concat(register(result), count, parts.map(register))
+            Instruction.Append(result, count, parts) => Instruction.Append(register(result), count, parts.map(register))
+            Instruction.Allocate(result, name, fields) => Instruction.Allocate(register(result), name, fields.map(register))
+            Instruction.CallFunction(call) => Instruction.CallFunction(call.renamed(register, call.callee))
+            Instruction.CallForPair(flag, call) => Instruction.CallForPair(register(flag), call.renamed(register, call.callee))
+            Instruction.CallPointer(call) => Instruction.CallPointer(call.renamed(register, register(call.callee)))
+            Instruction.CallClosure(call) => Instruction.CallClosure(call.renamed(register, register(call.callee)))
+            _ => self
+
+    ## the line that says it.
+    pub fn text() -> String:
+        return match self:
+            Instruction.Label(name, is_cold) => if is_cold: "label {name} cold" else: "label {name}"
+            Instruction.Jump(label) => "jmp {label}"
+            Instruction.Branch(value, taken, other) => "brif {value} {taken} {other}"
+            Instruction.Return(value) => "ret {value}"
+            Instruction.ReturnPair(flag, value) => "ret2 {flag} {value}"
+            Instruction.Integer(result, value) => "iconst {result} {value}"
+            Instruction.Float(result, value) => "fconst {result} {value}"
+            Instruction.Literal(result, literal) => "strref {result} {literal}"
+            Instruction.FunctionAddress(result, name) => "funcref {result} {name}"
+            Instruction.ClosureOf(result, name) => "closure_ref {result} {name}"
+            Instruction.StackClosureOf(result, name) => "closure_stack {result} {name}"
+            Instruction.StackTuple(result, fields) => "tuple_stack {result} {fields}"
+            Instruction.Load(result, name) => "load {result} {name}"
+            Instruction.Store(name, value) => "store {name} {value}"
+            Instruction.ReadField(field) => field.text()
+            Instruction.StoreField(object, field, value) => "sstore {object} {field} {value}"
+            Instruction.HasValue(result, value) => "optflag {result} {value}"
+            Instruction.ValueOf(result, value, kind) => "optval {result} {value} {kind} value"
+            Instruction.Not(result, value) => "bnot {result} {value}"
+            Instruction.Binary(op, result, a, b) => "{op} {result} {a} {b}"
+            Instruction.Concat(result, count, parts) => line("concatn {result} {count}", parts)
+            Instruction.Append(result, count, parts) => line("appendn {result} {count}", parts)
+            Instruction.Allocate(result, name, fields) => line("salloc {result} {name} {fields.len()}", fields)
+            Instruction.CallFunction(call) => call.text("call")
+            Instruction.CallForPair(flag, call) => call.text("rcall {flag}")
+            Instruction.CallPointer(call) => call.text("calli")
+            Instruction.CallClosure(call) => call.text("callc")
+            Instruction.Parameter(name) => "param {name}"
+            Instruction.Location(number) => "loc {number}"
+            Instruction.Note => ""
+            Instruction.Unknown(words) => words.join(" ")
+
+LINES := [
+    "label a", "label a cold", "jmp a", "brif 1 a b", "ret 1", "ret2 1 2", "iconst 1 0x10", "fconst 1 2.5", "strref 1 4",
+    "funcref 1 f", "closure_ref 1 f", "closure_stack 1 f", "tuple_stack 1 3", "load 1 x", "store x 1", "field 1 2 3",
+    "field 1 2 16 int size", "field 1 2 16 string name lasts", "sstore 1 0 2", "optflag 1 2", "optval 1 2 int value",
+    "bnot 1 2", "add 1 2 3", "concat 1 2 3", "concatn 1 258 2 3", "appendn 1 2 4 5 6", "salloc 1 Point 2 4 5",
+    "call 1 f int 2 3 4", "call 1 f void 0", "rcall 1 2 f string 1 3", "calli 1 2 int 1 3", "callc 1 2 int 1 3", "param x",
+    "loc 12"
+]
+
+fn instruction(text: String) -> Instruction:
+    return read_instruction(text.split(" "))
+
+test "every instruction reads back as it was":
+    for text in LINES:
+        read := instruction(text)
+        assert_eq(read.text(), text)
+        match read:
+            Instruction.Unknown(_) | Instruction.Note => assert(false)
+            _ => continue
+
+test "a renamed instruction reads and writes the new registers":
+    for text in LINES:
+        read := instruction(text)
+        other := read.renamed(fn(register: String) => "r{register}", fn(name: String) => "v{name}")
+        assert_eq(other.reads().join(" "), read.reads().map(fn(register: String) => "r{register}").join(" "))
+        assert_eq(other.writes().join(" "), read.writes().map(fn(register: String) => "r{register}").join(" "))
+        assert_eq(other.targets().join(" "), read.targets().join(" "))
+    assert_eq(instruction("store x 1").renamed(fn(r: String) => r, fn(name: String) => "v{name}").text(), "store vx 1")
+
+test "an instruction names the registers it uses":
+    cases := {
+        "callc 1 2 int 1 3": "1 < 2 3",
+        "rcall 1 2 f string 1 3": "1 2 < 3",
+        "sstore 1 0 2": " < 1 2",
+        "field 1 2 16 int size": "1 < 2",
+        "appendn 1 2 4 5 6": "1 < 4 5 6",
+        "brif 1 a b": " < 1",
+        "iconst 1 5": "1 < "
+    }
+    for text, uses in cases:
+        read := instruction(text)
+        assert_eq("{read.writes().join(" ")} < {read.reads().join(" ")}", uses)
+
+test "a line with something missing is not an instruction":
+    for text in ["call 1 f int 2 3", "call 1 f int 1 2 3", "call 1 f int", "load 1", "add 1 2", "frobnicate 1", "sstore 1 x 2", "ret"]:
+        match instruction(text):
+            Instruction.Unknown(words) => assert_eq(words.join(" "), text)
+            _ => assert(false)
+    for text in ["", "mark kind x int", "# a comment", "; another"]:
+        match instruction(text):
+            Instruction.Note => continue
+            _ => assert(false)

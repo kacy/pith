@@ -19,14 +19,18 @@ There is one version in Pith, which is used by default, and one in Rust.
 | | Rust, in `src/` | Pith, in `pith/` |
 |---|---|---|
 | Use it with | `PITH_BACKEND=llvm-rust` | `PITH_BACKEND=llvm` |
-| Reading a program | `program.rs`, `runtime_info.rs` | `program.pith`, `ir_text.pith`, `runtime_info.pith` |
-| Lowering | `lower.rs` | `lower.pith`, `inline_calls.pith` |
-| Loops with one check for many passes | `loops.rs`, `sizes.rs` | `loops.pith`, `sizes.pith` |
+| Reading a program | `program.rs`, `runtime_info.rs` | `program.pith`, `ir_text.pith`, `text.pith`, `declarations.pith`, `reach.pith`, `runtime_info.pith` |
+| Lowering | `lower.rs` | `lower.pith`, `lowering.pith`, `facts.pith`, `arithmetic.pith`, `calls.pith`, `inline_calls.pith`, `objects.pith` |
+| Loops with one check for many passes | `loops.rs`, `sizes.rs`, `lower.rs` | `jumps.pith`, `loops.pith`, `sizes.pith`, `batches.pith` |
 | Short branches that run both ways | `forks.rs` | `forks.pith` |
 | Closure passes | `backend/shared/src/closure_opt` | `closures.pith`, `copies.pith`, `flow.pith` |
 | Writing the modules | `modules.rs` | `modules.pith` |
 | Stack trace tables | `traces.rs` | `traces.pith` |
 | Running the LLVM tools | `tools.rs` | `tools.pith` |
+
+The Pith version reads each IR line into an `Instruction`, which `backend/ir/ir.pith`
+defines, and matches on it. `lowering.pith` holds the state of one function, and
+`lower.pith` goes through its lines.
 
 The Pith version is a program, `llvm_driver`. A release has it in `lib/`. In a checkout,
 `pith` builds it with Cranelift the first time that it is needed, and again when its

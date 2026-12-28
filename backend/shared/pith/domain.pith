@@ -73,53 +73,38 @@ pub struct NullTest:
     ## whether a set test means that the object is there
     pub is_there: Bool
 
-## the field that an object was read from, and how many reads came before.
-pub struct FieldRead:
+## the field that an object was read from, and its place among the reads.
+pub struct ReadFrom:
     pub field: String
     pub order: Int
 
-## why a function can't be checked.
+## why a function can't be checked. this has a type of its own because a plain error can
+## also come from a bad index, and a mistake in this program has to stop it.
 pub enum Undecided:
     Because(String)
 
+## what is known at one point of a function. an empty state holds nothing.
 pub struct State:
     ## how many counts the function holds on each object
-    pub counts: Map[String, Int]
-    pub slots: Map[String, String]
-    pub registers: Map[String, String]
+    pub counts: Map[String, Int] = {}
+    pub slots: Map[String, String] = {}
+    pub registers: Map[String, String] = {}
     ## what is known about each object and field, where there is something
-    pub objects: Map[String, Int]
-    pub fields: Map[String, Int]
-    pub field_of: Map[String, FieldRead]
+    pub objects: Map[String, Int] = {}
+    pub fields: Map[String, Int] = {}
+    pub field_of: Map[String, ReadFrom] = {}
     ## the weak counts taken through a register. each covers one weak store.
-    pub weak_credits: Map[String, Int]
+    pub weak_credits: Map[String, Int] = {}
     ## registers that say something about an object
-    pub null_tests: Map[String, NullTest]
-    pub tag_tests: Map[String, TagTest]
+    pub null_tests: Map[String, NullTest] = {}
+    pub tag_tests: Map[String, TagTest] = {}
     ## the result of a send, with the object that it took a count of. the channel
     ## keeps the count only when the send succeeds.
-    pub conditional_takes: Map[String, String]
+    pub conditional_takes: Map[String, String] = {}
     ## registers with the strong count of an object, and registers that say whether that
     ## is one
-    pub strong_count_of: Map[String, String]
-    pub unique_tests: Map[String, String]
-
-## the state of a function that holds nothing.
-pub fn new_state() -> State:
-    return State(
-        counts: {},
-        slots: {},
-        registers: {},
-        objects: {},
-        fields: {},
-        field_of: {},
-        weak_credits: {},
-        null_tests: {},
-        tag_tests: {},
-        conditional_takes: {},
-        strong_count_of: {},
-        unique_tests: {}
-    )
+    pub strong_count_of: Map[String, String] = {}
+    pub unique_tests: Map[String, String] = {}
 
 ## whether a slot or a register with this holds an object.
 pub fn is_object(value: String) -> Bool:
@@ -212,12 +197,9 @@ impl State:
         self.forget_reads(fn(other: String) => other == field)
 
     fn forget_reads(is_gone: fn(String) -> Bool):
-        mut gone: List[String] := []
-        for reader, read in self.field_of:
-            if is_gone(read.field):
-                gone.push(reader)
-        for reader in gone:
-            self.field_of.remove(reader)
+        for reader in self.field_of.keys():
+            if is_gone(self.field_of[reader].field):
+                self.field_of.remove(reader)
 
     ## the last object read from a field, of those that hold a count or of those that
     ## hold none.
@@ -280,40 +262,24 @@ pub fn new_held(slots: List[String], count: Int, maybe_null: Bool) -> Held:
 ## on every path. nothing changes one of these after it is made.
 pub struct Boundary:
     ## the objects that slots hold, by name
-    pub held: Map[String, Held]
+    pub held: Map[String, Held] = {}
     ## slots that hold no count of their own and share an owned slot's value, with
     ## that slot
-    pub aliases: Map[String, String]
-    pub nulls: Set[String]
+    pub aliases: Map[String, String] = {}
+    pub nulls: Set[String] = {}
     ## slots with a value of unknown kind
-    pub unknowns: Set[String]
+    pub unknowns: Set[String] = {}
     ## the count of each object that only registers hold. it is 0 for a borrowed
     ## value that a later retain or release can still reach.
-    pub loose: Map[String, Int]
+    pub loose: Map[String, Int] = {}
     ## the field that each of those was read from
-    pub reads: Map[String, FieldRead]
+    pub reads: Map[String, ReadFrom] = {}
     ## what each register holds: an object or `NULL`
-    pub registers: Map[String, String]
-    pub objects: Map[String, Int]
-    pub fields: Map[String, Int]
-    pub weak_credits: Map[String, Int]
-    pub unique_tests: Map[String, String]
-
-## a boundary with nothing in it.
-pub fn new_boundary() -> Boundary:
-    return Boundary(
-        held: {},
-        aliases: {},
-        nulls: {},
-        unknowns: {},
-        loose: {},
-        reads: {},
-        registers: {},
-        objects: {},
-        fields: {},
-        weak_credits: {},
-        unique_tests: {}
-    )
+    pub registers: Map[String, String] = {}
+    pub objects: Map[String, Int] = {}
+    pub fields: Map[String, Int] = {}
+    pub weak_credits: Map[String, Int] = {}
+    pub unique_tests: Map[String, String] = {}
 
 ## a field with its object's name changed to what `names` has for it.
 pub fn renamed_field(names: Map[String, String], field: String) -> String:
@@ -333,35 +299,25 @@ pub fn in_order(objects: List[Held]) -> List[Held]:
     # a space comes before every character of a name
     return algo.sort_by_key(objects, fn(held: Held) => held.slots.join(" "))
 
-fn same_values[V](a: Map[String, V], b: Map[String, V]) -> Bool:
+## whether two maps have the same keys, each with values that `is_same` says are the same.
+fn same_entries[V](a: Map[String, V], b: Map[String, V], is_same: fn(V, V) -> Bool) -> Bool:
     if a.len() != b.len():
         return false
     for key, value in a:
         if let other = b.get(key):
-            if value == other:
+            if is_same(value, other):
                 continue
         return false
     return true
+
+fn same_values[V](a: Map[String, V], b: Map[String, V]) -> Bool:
+    return same_entries(a, b, fn(one: V, other: V) => one == other)
 
 fn same_held(a: Map[String, Held], b: Map[String, Held]) -> Bool:
-    if a.len() != b.len():
-        return false
-    for object, held in a:
-        if let other = b.get(object):
-            if held.count == other.count and held.maybe_null == other.maybe_null:
-                continue
-        return false
-    return true
+    return same_entries(a, b, fn(one: Held, other: Held) => one.count == other.count and one.maybe_null == other.maybe_null)
 
-fn same_reads(a: Map[String, FieldRead], b: Map[String, FieldRead]) -> Bool:
-    if a.len() != b.len():
-        return false
-    for object, read in a:
-        if let other = b.get(object):
-            if read.order == other.order and read.field == other.field:
-                continue
-        return false
-    return true
+fn same_reads(a: Map[String, ReadFrom], b: Map[String, ReadFrom]) -> Bool:
+    return same_entries(a, b, fn(one: ReadFrom, other: ReadFrom) => one.order == other.order and one.field == other.field)
 
 ## whether two boundaries say the same.
 pub fn is_same(a: Boundary, b: Boundary) -> Bool:

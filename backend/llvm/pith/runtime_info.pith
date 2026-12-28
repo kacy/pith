@@ -4,7 +4,7 @@
 # `runtime.txt`, which the caller writes next to the ir.
 
 import std.fs as fs
-from ir_text import lines_of
+from text import lines_of
 
 ## the marks for a call that can't change a list, bytes or string header, and
 ## for one that can change a string's header, by freeing it, but no other.
@@ -13,7 +13,6 @@ pub KEEPS_LISTS := ", !tbaa !27"
 
 ## what a runtime call reads or stores one element of, in the order the lowering
 ## visits them.
-pub NO_ELEMENT := -1
 pub LIST := 0
 pub BYTES := 1
 pub TEXT := 2
@@ -45,15 +44,15 @@ pub struct RuntimeFunction:
     pub params: List[String]
 
 pub struct RuntimeInfo:
-    options: Map[String, Int]
-    layout: Map[String, Int]
+    options: Map[String, Int] = {}
+    layout: Map[String, Int] = {}
     ## the instruction that stops the program on an overflow
-    pub trap: String
+    pub trap: String = ""
     ## calls that leave the headers a loop holds alone
-    pub keeps: Set[String]
-    pub functions: Map[String, RuntimeFunction]
+    pub keeps: Set[String] = {}
+    pub functions: Map[String, RuntimeFunction] = {}
     ## one declaration for each symbol
-    pub declarations: String
+    pub declarations: String = ""
     pub prelude: String
 
 impl RuntimeInfo:
@@ -75,32 +74,29 @@ pub fn read_runtime_info(directory: String) -> RuntimeInfo!:
 
 ## the same, from the text of both.
 pub fn parse_runtime_info(text: String, prelude: String) -> RuntimeInfo!:
-    mut options: Map[String, Int] := {}
-    mut layout: Map[String, Int] := {}
-    mut keeps: Set[String] := {}
-    mut functions: Map[String, RuntimeFunction] := {}
+    info := RuntimeInfo(prelude: prelude)
     mut declared: Set[String] := {}
     mut declarations: List[String] := []
-    mut trap := ""
     for line in lines_of(text):
         words := line.split(" ")
         match words[0]:
             "option" =>
-                options[words[1]] = parse_int(words[2])!
+                info.options[words[1]] = parse_int(words[2])!
             "const" =>
-                layout[words[1]] = parse_int(words[2])!
+                info.layout[words[1]] = parse_int(words[2])!
             "trap" =>
-                trap = line.substring(5, line.len())
-            "keeps" => keeps.add(words[1])
+                info.trap = line.substring(5, line.len())
+            "keeps" => info.keeps.add(words[1])
             "runtime" =>
                 returns := words[3].replace(",", ", ")
                 function := RuntimeFunction(symbol: words[2], returns: returns, params: words.slice(4, words.len()))
-                functions[words[1]] = function
+                info.functions[words[1]] = function
                 if not declared.contains(function.symbol):
                     declared.add(function.symbol)
                     declarations.push("declare {returns} @{function.symbol}({function.params.join(", ")}) nounwind nomerge\n")
             _ => fail "runtime.txt has a line this program does not know: {line}"
-    return RuntimeInfo(options, layout, trap, keeps, functions, declarations.join(""), prelude)
+    info.declarations = declarations.join("")
+    return info
 
 ## whether a runtime function stores a list element.
 pub fn is_list_store(name: String) -> Bool:
@@ -112,28 +108,28 @@ pub fn is_releasing_store(name: String) -> Bool:
     return is_list_store(name) and not name.contains("scalar")
 
 ## what a runtime call reads or stores one element of.
-pub fn element_kind(name: String) -> Int:
-    match name:
+pub fn element_kind(name: String) -> Int?:
+    return match name:
         "pith_list_get_value_strict" | "pith_list_get_value" | "pith_list_get_value_unchecked" | "pith_list_get_opt_pair" => LIST
         "bytes_get_strict" | "bytes_get" => BYTES
         "byte_at" | "pith_cstring_byte_at" | "pith_cstring_byte_at_strict" => TEXT
-        _ => if is_list_store(name): LIST else: NO_ELEMENT
+        _ => if is_list_store(name): LIST else: none
 
 ## what a length call measures.
-pub fn length_kind(name: String) -> Int:
-    match name:
+pub fn length_kind(name: String) -> Int?:
+    return match name:
         "pith_list_len" => LIST
         "bytes_len" => BYTES
         "string_len" | "pith_cstring_len" => TEXT
-        _ => NO_ELEMENT
+        _ => none
 
 ## what a runtime call reads the elements or the length of, in its first argument.
-pub fn read_kind(name: String) -> Int:
+pub fn read_kind(name: String) -> Int?:
     match name:
-        "pith_bytes_data_ptr" | "bytes_read_word" | "bytes_mask_eq16" | "bytes_mask_lt16" | "bytes_mask_any4_16" => BYTES
+        "pith_bytes_data_ptr" | "bytes_read_word" | "bytes_mask_eq16" | "bytes_mask_lt16" | "bytes_mask_any4_16" => return BYTES
         _ =>
             kind := element_kind(name)
-            return if kind == NO_ELEMENT: length_kind(name) else: kind
+            return if kind == none: length_kind(name) else: kind
 
 ## the prelude function that gives the address and count of bytes or text.
 pub fn view_reader(kind: Int) -> String:

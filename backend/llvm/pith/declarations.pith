@@ -1,0 +1,150 @@
+# declarations.pith - what the lines outside functions declare: literals, globals,
+# structs, and what stack traces call each function
+
+import std.bytes as bytes
+from std.collections import any
+from ir import Instruction
+from ir_text import IrFunction
+from text import byte_at, decimal, integer_operand, literal_bytes
+from traces import SourceFunction, Sources, new_sources
+
+pub struct Literal:
+    pub id: String
+    ## its bytes as llvm writes them, and how many there are
+    pub text: String
+    pub length: Int
+    ## the symbol of the first literal with this text
+    pub symbol: String
+    ## the address of its first byte
+    pub address: String = ""
+    ## the first byte, plus 256 times the second
+    pub prefix: Int
+
+## the globals and literals that the functions to compile use.
+pub struct Used:
+    ## false for ir without a `main`, where everything stays
+    is_known: Bool
+    globals: Set[String] = {}
+    literals: Set[String] = {}
+
+## what some functions use.
+pub fn used_by(order: List[IrFunction], is_known: Bool) -> Used:
+    used := Used(is_known)
+    for function in order:
+        for instruction in function.body:
+            match instruction:
+                Instruction.Literal(_, id) => used.literals.add(id)
+                Instruction.Store(name, _) | Instruction.Load(_, name) => used.globals.add(name)
+                Instruction.CallFunction(call) => used.globals.add(call.callee)
+                _ => continue
+    return used
+
+impl Used:
+    fn has_global(name: String) -> Bool:
+        return not self.is_known or self.globals.contains(name)
+
+    ## whether something uses a literal.
+    pub fn has_literal(id: String) -> Bool:
+        return not self.is_known or self.literals.contains(id)
+
+## a function's `func_meta` line.
+struct Described:
+    ## the id of its file
+    file: String
+    line: Int
+    name: String
+
+## the declarations of a program, but for the globals that nothing uses.
+pub struct Declarations:
+    pub literals: List[Literal] = []
+    ## file paths by id
+    files: Map[String, String] = {}
+    described: Map[String, Described] = {}
+    pub structs: Set[String] = {}
+    ## each global and what it starts as
+    pub globals: Map[String, Int] = {}
+    ## a global that starts as a literal, and the literal's id
+    pub literal_globals: List[(String, String)] = []
+
+fn is_plain(byte: Int) -> Bool:
+    return match byte:
+        32 | 48..=57 | 65..=90 | 97..=122 => true
+        _ => false
+
+fn read_literal(id: String, line: String) -> Literal:
+    content := literal_bytes(line)
+    text := bytes.buffer()
+    for i in 0..content.len():
+        byte := content[i]
+        if is_plain(byte):
+            text.write_byte(byte)
+        else:
+            text.write_byte(92)
+            text.write_byte(byte_at("0123456789ABCDEF", byte / 16))
+            text.write_byte(byte_at("0123456789ABCDEF", byte % 16))
+    first := if content.len() > 0: content[0] else: 0
+    second := if content.len() > 1: content[1] else: 0
+    return Literal(id: id, text: text.string(), length: content.len(), symbol: "@\"s.{id}\"", prefix: first + 256 * second)
+
+fn quoted_text(line: String) -> String:
+    return bytes.to_string_utf8(literal_bytes(line)) catch ""
+
+## what a global starts as. a literal, a list, a map or a set is only made when the
+## program runs.
+fn initial_value(text: String) -> Int?:
+    return match text:
+        "list" | "map" | "set" | "set_int" => 0
+        _ => if text.starts_with("str:"): 0 else: integer_operand(text)
+
+## read the lines outside functions, and add the literals that globals start as to
+## the used ones. fails when a global starts as nothing known.
+pub fn read_declarations(lines: List[String], used: Used) -> Declarations!:
+    found := Declarations()
+    for line in lines:
+        words := line.split(" ")
+        match words.first().unwrap_or(""):
+            "string" => found.literals.push(read_literal(words[1], line))
+            "file" =>
+                found.files[words[1]] = quoted_text(line)
+            "func_meta" if words.len() > 4 and not found.described.contains_key(words[1]) =>
+                found.described[words[1]] = Described(words[2], decimal(words[3]).unwrap_or(0), quoted_text(line))
+            "struct" => found.structs.add(words[1])
+            "struct_alias" if found.structs.contains(words[2]) => found.structs.add(words[1])
+            "global" if used.has_global(words[1]) =>
+                if let value = initial_value(words[2]):
+                    found.globals.get_or_insert(words[1], value)
+                else:
+                    fail "bad global initializer {words[2]} for {words[1]}"
+                if words[2].starts_with("str:"):
+                    literal := words[2].substring(4, words[2].len())
+                    found.literal_globals.push((words[1], literal))
+                    used.literals.add(literal)
+            _ => continue
+    return found
+
+## whether a function is a thunk the compiler made for a function value or an
+## interface method. a stack trace leaves these out. the module's own prefix can
+## come first.
+fn is_thunk(name: String) -> Bool:
+    return any(["__fnval_", "__iface_"], fn(kind: String) => name.starts_with(kind) or name.contains("_{kind}"))
+
+impl Declarations:
+    ## what stack traces call each function, and the files they are in.
+    pub fn sources_of(order: List[IrFunction]) -> Sources:
+        sources := new_sources()
+        mut numbers: Map[String, Int] := {}
+        for function in order:
+            source := SourceFunction(name: function.name, file: 0, line: 0)
+            if let about = self.described.get(function.name):
+                source.line = about.line
+                if about.name != "":
+                    source.name = about.name
+                if let path = self.files.get(about.file):
+                    if not numbers.contains_key(about.file):
+                        sources.files.push(path)
+                        numbers[about.file] = sources.files.len()
+                    source.file = numbers[about.file]
+            if is_thunk(function.name):
+                source.name = ""
+            sources.functions.push(source)
+        return sources

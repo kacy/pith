@@ -1,0 +1,172 @@
+# batches.pith - the tests ahead of a counted loop's batch
+#
+# a counted loop gets more blocks: `O.a` polls and sizes a batch, `T.a` tests what
+# the batch needs, and `F.a` and `V.a` are copies of the loop without the checks
+# that the test covers. `S.a` and `R.a` read the elements ahead of `V.a`.
+
+from std.collections import any, group_by, max_of
+from loops import Bound, Counted
+from lowering import Lowering, MOSTLY
+from runtime_info import LIST
+from sizes import Access, Apart, BATCH, Size, scanned_elements
+from text import decimal
+
+## fewest passes in a batch worth reading the elements for first.
+SCAN_PASSES := 32
+
+## a counted loop's batch, as its outer loop sets it up.
+pub struct Batch:
+    pub loop: Counted
+    ## the values of the counter when the batch starts and where it stops
+    counter: String
+    stop: String
+    ## whether there is a pass left to make
+    pub goes_on: String
+    ## the address of the elements that each access reads or stores one of
+    pub elements: Map[String, String] = {}
+    ## what the scans found, by variable and offset
+    scanned: Map[String, String] = {}
+
+## a key that is the same for all accesses to one variable's elements.
+pub fn access_key(access: Access) -> String:
+    return element_key(access.variable, access.kind)
+
+fn element_key(variable: String, kind_or_offset: Int) -> String:
+    return "{variable} {kind_or_offset}"
+
+## whether a loop makes too few passes to repay a scan.
+pub fn is_short(bound: Bound) -> Bool:
+    if let Bound.Constant(text) = bound:
+        passes := decimal(text).unwrap_or(-1)
+        return passes >= 0 and passes < SCAN_PASSES
+    return false
+
+impl Lowering:
+    ## poll, then size a batch: up to min(counter + BATCH, bound).
+    pub fn open_batch(loop: Counted) -> Batch:
+        self.block_label("O", loop.header)
+        self.statement("call void @pith.safepoint()")
+        counter := self.load_variable(loop.counter)
+        bound := self.bound_value(loop.bound)
+        # a pass where the counter equals the bound is left to the checked copy
+        far := self.combined("sadd.sat", counter, "{BATCH}")
+        stop := self.combined("smin", far, bound)
+        self.statement("store i64 {stop}, ptr %\"n.{loop.header}\", align 8")
+        goes_on := self.instruction("icmp {if loop.has_last: "sle" else: "slt"} i64 {counter}, {bound}")
+        return Batch(loop, counter, stop, goes_on)
+
+    fn bound_value(bound: Bound) -> String:
+        match bound:
+            Bound.Variable(name) => return self.load_variable(name)
+            Bound.Constant(value) => return value
+            Bound.Length(kind, name, more) =>
+                handle := self.load_variable(name)
+                length := if kind == LIST: self.instruction("call i64 @pith.list_len(i64 {handle})") else: self.count_of(self.view(kind, handle))
+                return self.instruction("add nsw i64 {length}, {more}")
+
+    ## the test ahead of a batch: whether every access is in bounds and every value
+    ## fits. it goes to the block of the kind `next` when they do.
+    pub fn test_batch(batch: Batch, accesses: List[Access], sizes: List[Size], next: String):
+        header := batch.loop.header
+        self.block_label("T", header)
+        # every access is in bounds when the first pass is and the last is, so the
+        # batch ends where the shortest list does. that is found on its own, so it
+        # can move out of any loop around this one.
+        mut shortest: String? := none
+        groups := group_by(accesses, access_key)
+        for key in groups.keys().sort():
+            length := self.element_view(batch, groups[key])
+            shortest = if let known = shortest: self.combined("smin", known, length) else: length
+        if let length = shortest:
+            batch.stop = self.combined("smin", batch.stop, length)
+        mut fits := self.instruction("icmp slt i64 {batch.counter}, {batch.stop}")
+        if not accesses.is_empty():
+            lowest := max_of(accesses.map(fn(access: Access) => 0 - access.offset))
+            above := self.instruction("icmp sge i64 {batch.counter}, {lowest}")
+            fits = self.instruction("and i1 {fits}, {above}")
+        small := self.all_fit(sizes, batch)
+        fits = self.instruction("and i1 {fits}, {small}")
+        if not accesses.is_empty():
+            whole := self.load_slot("n.{header}")
+            end := self.instruction("select i1 {fits}, i64 {batch.stop}, i64 {whole}")
+            self.statement("store i64 {end}, ptr %\"n.{header}\", align 8")
+        self.statement("br i1 {fits}, label %\"{next}.{header}\", label %\"L.{header}\"{MOSTLY}")
+
+    ## read the elements' address and the count for the variable that some of a
+    ## batch's accesses are to. the result is how far the counter can go.
+    fn element_view(batch: Batch, accesses: List[Access]) -> String:
+        first := accesses[0]
+        handle := self.load_variable(first.variable)
+        mut data := ""
+        mut length := ""
+        if first.kind == LIST:
+            base := self.instruction("call ptr @pith.list_base(i64 {handle})")
+            length = self.instruction("call i64 @pith.list_len8(ptr {base})")
+            data = self.instruction("call ptr @pith.list_data(ptr {base})")
+            if any(accesses, fn(access: Access) => access.is_store):
+                is_plain := self.instruction("call i1 @pith.list_plain(ptr {base})")
+                length = self.instruction("select i1 {is_plain}, i64 {length}, i64 0")
+        else:
+            view := self.view(first.kind, handle)
+            data = self.start_of(view)
+            length = self.count_of(view)
+        batch.elements[access_key(first)] = data
+        last := max(0, max_of(accesses.map(fn(access: Access) => access.offset)))
+        return if last == 0: length else: self.instruction("sub nsw i64 {length}, {last}")
+
+    ## read the elements of a batch ahead of it, for the copy without any check.
+    ## only a batch long enough repays that, and once a scan finds a value too large
+    ## this loop gives up on it.
+    pub fn scan_batch(batch: Batch, apart: List[Apart], sizes: List[Size]):
+        header := batch.loop.header
+        self.reserve("%\"b.{header}\"", "i1", 1)
+        self.slots.write_string_utf8("  store i1 true, ptr %\"b.{header}\", align 1\n")
+        self.block_label("S", header)
+        is_worth := self.instruction("load i1, ptr %\"b.{header}\", align 1")
+        passes := self.instruction("sub i64 {batch.stop}, {batch.counter}")
+        is_long := self.instruction("icmp sge i64 {passes}, {SCAN_PASSES}")
+        mut goes_on := self.instruction("and i1 {is_worth}, {is_long}")
+        for pair in apart:
+            read := batch.elements[element_key(pair.read, LIST)]
+            stored := batch.elements[element_key(pair.stored, LIST)]
+            differ := self.instruction("icmp ne ptr {read}, {stored}")
+            goes_on = self.instruction("and i1 {goes_on}, {differ}")
+        self.statement("br i1 {goes_on}, label %\"R.{header}\", label %\"F.{header}\"")
+        self.block_label("R", header)
+        for element in scanned_elements(sizes):
+            data := batch.elements[element_key(element.variable, LIST)]
+            start := self.instruction("getelementptr i64, ptr {data}, i64 {element.offset}")
+            largest := self.instruction("call i64 @pith.largest(ptr {start}, i64 {batch.counter}, i64 {batch.stop})")
+            batch.scanned[element_key(element.variable, element.offset)] = largest
+        small := self.all_fit(sizes, batch)
+        self.statement("store i1 {small}, ptr %\"b.{header}\", align 1")
+        self.statement("br i1 {small}, label %\"V.{header}\", label %\"F.{header}\"{MOSTLY}")
+
+    ## whether no value that `sizes` bounds can pass the top of the signed range.
+    fn all_fit(sizes: List[Size], batch: Batch) -> String:
+        mut worst := "0"
+        for size in sizes:
+            worst = self.combined("umax", worst, self.size_value(size, batch))
+        return self.instruction("icmp sge i64 {worst}, 0")
+
+    ## compute a size, saturating at the top of the unsigned range.
+    fn size_value(size: Size, batch: Batch) -> String:
+        match size:
+            Size.Constant(value) => return "{value}"
+            Size.Now(name) => return self.magnitude(self.load_variable(name))
+            Size.Scan(name, offset) => return batch.scanned[element_key(name, offset)]
+            Size.Counter => return self.combined("umax", self.magnitude(batch.counter), self.magnitude(batch.stop))
+            Size.Add(a, b) => return self.combined("uadd.sat", self.size_value(a, batch), self.size_value(b, batch))
+            Size.Max(a, b) => return self.combined("umax", self.size_value(a, batch), self.size_value(b, batch))
+            Size.Mul(a, b) =>
+                left := self.size_value(a, batch)
+                right := self.size_value(b, batch)
+                done := self.with_overflow("umul", left, right)
+                return self.instruction("select i1 {done.1}, i64 -1, i64 {done.0}")
+
+    fn magnitude(value: String) -> String:
+        return self.instruction("call i64 @llvm.abs.i64(i64 {value}, i1 false)")
+
+    ## combine two values with an llvm intrinsic.
+    fn combined(operation: String, a: String, b: String) -> String:
+        return self.instruction("call i64 @llvm.{operation}.i64(i64 {a}, i64 {b})")

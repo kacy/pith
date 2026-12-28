@@ -1,8 +1,10 @@
 # transfer.pith - what each instruction does to the state of the balance rule
 
-from domain import BORROWED, COUNTED_READ, EMPTIED, FieldRead, NONE_IS_NULL, NULL, NullTest, OWNED, PLAIN, RESULT_SHELL, SHARED_SHELL, SHELL, STACK_CLOSURE, STACK_SHELL, State, Tag, TagTest, UNKNOWN, Undecided, is_object, object_of
-from facts import CALLI_CALLEE, Ownership, ResultValue
+import std.collections as collections
+from domain import BORROWED, COUNTED_READ, EMPTIED, NONE_IS_NULL, NULL, NullTest, OWNED, PLAIN, RESULT_SHELL, ReadFrom, SHARED_SHELL, SHELL, STACK_CLOSURE, STACK_SHELL, State, Tag, TagTest, UNKNOWN, Undecided, is_object, object_of
+from facts import Ownership, ResultValue
 from function_check import FunctionCheck, SlotClass
+from ir import Call, FieldRead, Instruction
 
 MEETS_UNKNOWN := "a value of unknown kind meets a count"
 pub NOT_DEFINED := "a call of a function that nothing defines"
@@ -22,12 +24,8 @@ OWNED_OPTIONAL_RESULTS := {
 
 ## the instructions of one block, as they change its state.
 pub struct Transfer:
-    check: FunctionCheck
-    state: State
-
-## run the instructions of a block on this state.
-pub fn new_transfer(check: FunctionCheck, state: State) -> Transfer:
-    return Transfer(check: check, state: state)
+    pub check: FunctionCheck
+    pub state: State
 
 fn inverted(tag: Tag) -> Tag:
     return match tag:
@@ -39,70 +37,79 @@ fn inverted(tag: Tag) -> Tag:
 fn is_tuple(kind: String) -> Bool:
     return kind == "struct:tuple" or kind == "tuple"
 
+## the reason for a line that is not a whole instruction.
+pub fn not_known(line: Instruction) -> String:
+    return "instruction {line.text().split(" ")[0]}"
+
 impl Transfer:
     ## run one instruction, and say whether the function returned.
-    pub fn run(words: List[String]) -> Bool!Undecided:
-        op := words[0]
-        count := words.len()
-        self.check.current = words
-        self.check.target = if count > 1: words[1] else: ""
-        match op:
-            "param" | "label" | "jmp" | "brif" | "runtime_abi" => return false
-            "load" if count > 2 => self.set(words[1], self.loaded(words[2])!)
-            "store" if count > 2 => self.store(words[1], words[2])
-            "call" if count > 4 =>
-                self.call(words[1], words[2], words[3], words.slice(5, count))!
-                return self.check.facts.never_return.contains(words[2]) and not self.check.ir.function_names.contains(words[2])
-            # a call through a register or a closure follows the convention of the
-            # program's own functions
-            "calli" | "callc" if count > 4 =>
-                self.call(words[1], CALLI_CALLEE, words[3], words.slice(5, count))!
-            "rcall" if count > 5 =>
-                self.pair_call(words)!
-            "iconst" if count > 2 => self.set(words[1], if words[2] == "0": NULL else: PLAIN)
-            "eq" | "neq" if count > 3 => self.compare(words[1], op == "eq", words[2], words[3])
-            "field" if count > 4 => self.read_field(words)
-            "optval" if count > 3 => self.read_optional(words)
-            "optflag" if count > 2 => self.test_optional(words[1], words[2])
-            "sstore" if count > 3 =>
-                self.store_field(words[1], words[2], words[3])!
-            "salloc" if count > 3 =>
-                self.allocate(words)!
-            "concat" | "concatn" | "closure_ref" if count > 1 => self.set(words[1], self.check.new_object(self.state, 1))
-            "appendn" if count > 3 =>
-                self.take(words[3], op)!
-                self.set(words[1], self.check.new_object(self.state, 1))
-            "tuple_stack" if count > 1 => self.make_on_stack(words[1], SHELL + STACK_SHELL)
-            "closure_stack" if count > 1 => self.make_on_stack(words[1], STACK_CLOSURE)
-            "ret2" if count > 2 =>
-                self.return_pair(words[1], words[2])
+    pub fn run(instruction: Instruction) -> Bool!Undecided:
+        self.check.current = instruction
+        match instruction:
+            Instruction.Label(_, _) | Instruction.Jump(_) | Instruction.Branch(_, _, _) => return false
+            Instruction.Parameter(_) | Instruction.Location(_) | Instruction.Note => return false
+            Instruction.Integer(result, value) => self.set(result, if value == "0": NULL else: PLAIN)
+            Instruction.Binary("eq", result, left, right) => self.compare(result, true, left, right)
+            Instruction.Binary("neq", result, left, right) => self.compare(result, false, left, right)
+            Instruction.Binary("concat", result, _, _) | Instruction.Concat(result, _, _) | Instruction.ClosureOf(result, _) => self.make(result, 1)
+            Instruction.Binary(_, result, _, _) | Instruction.Not(result, _) | Instruction.Float(result, _) => self.set(result, PLAIN)
+            Instruction.Literal(result, _) | Instruction.FunctionAddress(result, _) => self.set(result, PLAIN)
+            Instruction.Append(result, _, parts) =>
+                self.take(parts[0], "appendn")!
+                self.make(result, 1)
+            Instruction.StackTuple(result, _) => self.make_on_stack(result, SHELL + STACK_SHELL)
+            Instruction.StackClosureOf(result, _) => self.make_on_stack(result, STACK_CLOSURE)
+            Instruction.Allocate(result, kind, fields) =>
+                self.allocate(result, kind, fields)!
+            Instruction.Load(result, slot) => self.set(result, self.loaded(slot)!)
+            Instruction.Store(slot, value) => self.store(slot, value)
+            # the short form does not say what it reads
+            Instruction.ReadField(field) if field.kind == "" => fail Undecided.Because("instruction field")
+            Instruction.ReadField(field) => self.read_field(field)
+            Instruction.StoreField(object, index, value) =>
+                self.store_field(object, index, value)!
+            Instruction.HasValue(result, optional) => self.test_optional(result, optional)
+            Instruction.ValueOf(result, optional, kind) => self.read_optional(result, optional, kind)
+            Instruction.CallFunction(call) =>
+                self.set(call.result, self.call(call)!)
+                return self.check.facts.never_return.contains(call.callee) and not self.check.ir.function_names.contains(call.callee)
+            Instruction.CallForPair(flag, call) =>
+                self.call_for_pair(flag, call)!
+            # a call through a register follows the convention of the program's own functions
+            Instruction.CallPointer(call) | Instruction.CallClosure(call) => self.set(call.result, self.owned_result(call))
+            Instruction.Return(value) =>
+                self.return_value(value)
                 return true
-            "ret" =>
-                self.return_value(if count > 1: words[1] else: "")
+            Instruction.ReturnPair(flag, value) =>
+                self.return_pair(flag, value)
                 return true
-            _ =>
-                if not self.check.facts.plain_ops.contains(op):
-                    fail Undecided.Because("instruction {op}")
-                if count > 1:
-                    self.set(words[1], PLAIN)
+            Instruction.Unknown(_) => fail Undecided.Because(not_known(instruction))
         return false
 
     fn set(register: String, value: String):
         self.state.registers[register] = value
+
+    fn new_object(register: String, count: Int) -> String:
+        return self.check.new_object(self.state, register, count)
+
+    fn make(register: String, count: Int):
+        self.set(register, self.new_object(register, count))
+
+    fn make_on_stack(register: String, bits: Int):
+        self.make(register, 0)
+        self.state.note(self.state.value(register), bits)
 
     ## what a register is called in the name of a field, so that a read and a store
     ## through two loads of the same struct name the same field.
     fn base_of(register: String) -> String:
         return self.state.object_in(register).unwrap_or("reg{register}")
 
-    fn is_constant(register: String, value: String) -> Bool:
-        return self.check.constants.get(register) == value
+    fn constant(register: String) -> String?:
+        return self.check.function.constants.get(register)
 
     ## the count of the object in a register, or 0 when it holds none.
     fn count_in(register: String) -> Int:
-        if let object = self.state.object_in(register):
-            return self.state.count(object)
-        return 0
+        return if let object = self.state.object_in(register): self.state.count(object) else: 0
 
     ## give up one count through a register. `why` names what does it.
     fn take(register: String, why: String) -> Int!Undecided:
@@ -175,21 +182,24 @@ impl Transfer:
             self.state.slots[slot] = if value == PLAIN: NULL else: value
 
     fn compare(target: String, is_equal: Bool, left: String, right: String):
-        state := self.state
-        for sides in [(left, right), (right, left)]:
-            if state.value(sides.1) == NULL:
-                if let object = state.object_in(sides.0):
-                    state.null_tests[target] = NullTest(object: object, is_there: not is_equal)
-        for sides in [(left, right), (right, left)]:
-            is_zero := self.is_constant(sides.1, "0")
-            is_one := self.is_constant(sides.1, "1")
-            if let known = state.tag_tests.get(sides.0):
-                if is_zero or is_one:
-                    state.tag_tests[target] = TagTest(object: known.object, tag: if is_equal == is_one: known.tag else: inverted(known.tag))
-            if is_equal and is_one:
-                if let object = state.strong_count_of.get(sides.0):
-                    state.unique_tests[target] = object
+        self.compare_with(target, is_equal, left, right)
+        self.compare_with(target, is_equal, right, left)
         self.set(target, PLAIN)
+
+    ## what a test says about a register when the other side is a null, a 0 or a 1.
+    fn compare_with(target: String, is_equal: Bool, register: String, other: String):
+        state := self.state
+        if state.value(other) == NULL:
+            if let object = state.object_in(register):
+                state.null_tests[target] = NullTest(object: object, is_there: not is_equal)
+        is_one := self.constant(other) == "1"
+        if not is_one and self.constant(other) != "0":
+            return
+        if let known = state.tag_tests.get(register):
+            state.tag_tests[target] = TagTest(object: known.object, tag: if is_equal == is_one: known.tag else: inverted(known.tag))
+        if is_equal and is_one:
+            if let object = state.strong_count_of.get(register):
+                state.unique_tests[target] = object
 
     fn test_optional(target: String, register: String):
         if let object = self.state.object_in(register):
@@ -204,68 +214,55 @@ impl Transfer:
         is_counted := self.check.counted_registers.contains(target)
         if not is_counted and kind == "unknown":
             return UNKNOWN
-        if is_counted or self.check.facts.is_counted(kind):
-            return self.check.new_object(self.state, 0)
-        return PLAIN
+        return if is_counted or self.check.facts.is_counted(kind): self.new_object(target, 0) else: PLAIN
 
     fn note_read(object: String, field: String):
-        self.check.reads = self.check.reads + 1
-        self.state.field_of[object] = FieldRead(field: field, order: self.check.reads)
+        self.check.reads += 1
+        self.state.field_of[object] = ReadFrom(field: field, order: self.check.reads)
 
-    ## `field REG BASE OFFSET KIND NAME`
-    fn read_field(words: List[String]):
-        target := words[1]
-        offset := words[3]
-        name := if words.len() > 5: words[5] else: ""
-        if offset == "0" and (name == "is_ok" or name == "is_some"):
-            if let object = self.state.object_in(words[2]):
-                self.state.tag_tests[target] = TagTest(object: object, tag: if name == "is_ok": Tag.IsOk else: Tag.IsSome)
-        value := self.new_read(target, self.payload_kind(words[2], words[4], name))
+    fn read_field(field: FieldRead):
+        if field.offset == 0 and (field.name == "is_ok" or field.name == "is_some"):
+            if let object = self.state.object_in(field.object):
+                self.state.tag_tests[field.result] = TagTest(object: object, tag: if field.name == "is_ok": Tag.IsOk else: Tag.IsSome)
+        value := self.new_read(field.result, self.payload_kind(field.object, field.kind, field.name))
         if is_object(value):
-            base := self.base_of(words[2])
-            bytes := parse_int(offset) catch -8
-            field := "{base}:{bytes / 8}"
-            if name == "ok" and offset == "8" or name == "err" and offset == "16":
+            base := self.base_of(field.object)
+            key := "{base}:{field.offset / 8}"
+            if field.name == "ok" and field.offset == 8 or field.name == "err" and field.offset == 16:
                 if self.state.count(base) > 0 and not self.is_in_struct_slot(base):
                     self.state.note(base, SHELL + RESULT_SHELL)
-                    self.state.note_field(field, OWNED)
-            self.note_read(value, field)
-        self.set(target, value)
+                    self.state.note_field(key, OWNED)
+            self.note_read(value, key)
+        self.set(field.result, value)
 
     ## the kind of a value read out of an optional or a result, from the mark on the
     ## container when the instruction leaves it out.
     fn payload_kind(container: String, kind: String, field: String) -> String:
-        if kind != "unknown":
-            return kind
-        payloads := self.check.function.payloads.get(container).unwrap_or([])
-        at := if field == "err": 1 else: 0
-        return if at < payloads.len(): payloads[at] else: kind
+        if kind == "unknown":
+            if let payloads = self.check.function.payloads.get(container):
+                return payloads.get(if field == "err": 1 else: 0).unwrap_or(kind)
+        return kind
 
     ## whether a slot marked with a kind other than a tuple holds this object, so that
     ## it is a struct of the program's own.
     fn is_in_struct_slot(object: String) -> Bool:
         for slot, held in self.state.slots:
-            if held == object:
-                if let kind = self.check.function.kinds.get(slot):
-                    if kind != "tuple":
-                        return true
+            if held == object and self.check.function.kinds.get(slot).unwrap_or("tuple") != "tuple":
+                return true
         return false
 
-    ## `optval REG BASE KIND NAME`
-    fn read_optional(words: List[String]):
-        value := self.new_read(words[1], self.payload_kind(words[2], words[3], "value"))
+    fn read_optional(target: String, optional: String, kind: String):
+        value := self.new_read(target, self.payload_kind(optional, kind, "value"))
         if is_object(value):
-            self.note_read(value, "{self.base_of(words[2])}:1")
-        self.set(words[1], value)
+            self.note_read(value, "{self.base_of(optional)}:1")
+        self.set(target, value)
 
-    fn store_field(base: String, index: String, register: String) -> Int!Undecided:
+    fn store_field(base: String, index: Int, register: String) -> Int!Undecided:
         state := self.state
         if state.spend_weak_credit(register):
             return 0
         field := "{self.base_of(base)}:{index}"
-        mut is_into_shell := false
-        if let shell = state.object_in(base):
-            is_into_shell = state.is(shell, SHELL)
+        is_into_shell := if let shell = state.object_in(base): state.is(shell, SHELL) else: false
         if is_into_shell and self.count_in(register) <= 0:
             state.forget_field(field, BORROWED)
             if is_object(state.value(register)):
@@ -292,18 +289,13 @@ impl Transfer:
     fn report_overwrite(field: String):
         self.check.problems.push("sstore overwrites owned field `{field}` without releasing previous value (leak)")
 
-    ## `salloc REG TYPE COUNT ARGS`
-    fn allocate(words: List[String]) -> Int!Undecided:
+    fn allocate(target: String, kind: String, values: List[String]) -> Int!Undecided:
         state := self.state
-        is_shell := is_tuple(words[2])
-        size := parse_int(words[3]) catch 0
-        object := self.check.new_object(state, 1)
+        is_shell := is_tuple(kind)
+        object := self.new_object(target, 1)
         if is_shell:
-            state.note(object, SHELL)
-            if size == 3 and self.is_result_box(words):
-                state.note(object, RESULT_SHELL)
-        for index in 0..min(size, words.len() - 4):
-            register := words[index + 4]
+            state.note(object, if self.is_result_box(values): SHELL + RESULT_SHELL else: SHELL)
+        for register, index in values:
             if state.spend_weak_credit(register):
                 continue
             field := "{object}:{index}"
@@ -314,91 +306,72 @@ impl Transfer:
             self.take(register, "salloc")!
             if is_shell:
                 state.note_field(field, OWNED)
-        self.set(words[1], object)
+        self.set(target, object)
         return 0
 
-    ## whether a shell of three holds a flag, a value and an error, with the value or the
-    ## error empty.
-    fn is_result_box(words: List[String]) -> Bool:
-        if words.len() < 5 or not self.is_constant(words[4], "0") and not self.is_constant(words[4], "1"):
+    ## whether a shell holds a flag, a value and an error, with the value or the error
+    ## empty.
+    fn is_result_box(values: List[String]) -> Bool:
+        if values.len() != 3 or not ["0", "1"].contains(self.constant(values[0]).unwrap_or("")):
             return false
-        for i in 5..min(words.len(), 7):
-            value := self.state.value(words[i])
-            if value == NULL or value == PLAIN:
-                return true
-        return false
-
-    fn make_on_stack(target: String, bits: Int):
-        object := self.check.new_object(self.state, 0)
-        self.state.note(object, bits)
-        self.set(target, object)
-
-    ## the thread-local slot that a constant in this register names, when it holds a
-    ## counted value.
-    fn thread_slot(register: String) -> String?:
-        if let number = self.check.constants.get(register):
-            slot := "tls:{number}"
-            if self.state.slots.contains_key(slot):
-                return slot
-        return none
+        return collections.any([self.state.value(values[1]), self.state.value(values[2])], fn(value: String) => value == NULL or value == PLAIN)
 
     ## whether a call is to a closure in a slot. a slot can have the name of a function.
     fn is_closure_call(callee: String) -> Bool:
         if self.check.kind_of(callee) == "closure":
             return true
-        if self.check.ir.function_names.contains(callee) or self.check.facts.runtime.contains_key(callee):
-            return false
-        return self.check.stored_slots.contains(callee)
+        return not self.check.facts.runtime.contains_key(callee) and self.check.stored_slots.contains(callee)
 
-    ## what a runtime function does with counts. none for another function, or for a
-    ## closure or a function of the program's with the same name.
-    fn runtime_ownership(callee: String) -> Ownership?:
+    ## what a runtime function does with counts. none for a closure or a function of the
+    ## program's own, even when it has the name of a runtime function.
+    fn runtime_ownership(callee: String) -> Ownership?!Undecided:
         if self.check.ir.function_names.contains(callee) or self.is_closure_call(callee):
             return none
-        return self.check.facts.runtime.get(callee)
+        if let ownership = self.check.facts.runtime.get(callee):
+            return ownership
+        fail Undecided.Because(NOT_DEFINED)
 
-    ## `call REG CALLEE KIND COUNT ARGS`
-    fn call(target: String, callee: String, kind: String, arguments: List[String]) -> Int!Undecided:
+    ## a call of a function by its name. returns the value of its result.
+    fn call(call: Call) -> String!Undecided:
         facts := self.check.facts
-        first := if arguments.is_empty(): "" else: arguments[0]
+        callee := call.callee
+        first := call.arguments.first().unwrap_or("")
         if callee == "pith_struct_weak_upgrade" or callee == "pith_struct_weak_load_field":
-            self.set(target, self.check.new_object(self.state, 1))
-        elif facts.is_stack_cascade(callee):
+            return self.new_object(call.result, 1)
+        if facts.is_stack_cascade(callee):
             self.release_stack_fields(callee, first)
-            self.set(target, PLAIN)
-        elif callee.starts_with("pith_tls_") and self.use_thread_slot(target, callee, kind, arguments):
-            return 0
-        elif facts.is_emitted_release(callee):
+            return PLAIN
+        if let value = self.thread_value(call):
+            return value
+        if facts.is_emitted_release(callee):
             self.release_with_fields(callee, first)!
-            self.set(target, PLAIN)
-        elif facts.is_emitted_unshare(callee):
+            return PLAIN
+        if facts.is_emitted_unshare(callee):
             self.take(first, callee)!
-            self.set(target, self.check.new_object(self.state, 1))
-        elif facts.retains.contains(callee):
+            return self.new_object(call.result, 1)
+        if facts.retains.contains(callee):
             self.retain(first)!
-            self.set(target, PLAIN)
-        else:
-            result := self.other_call(target, callee, kind, arguments)!
-            if is_object(result):
-                self.note_result(result, callee, kind, arguments)
-            self.set(target, result)
-        return 0
+            return PLAIN
+        result := self.other_call(call)!
+        if is_object(result):
+            self.note_result(result, call)
+        return result
 
-    ## read or set a counted thread-local. say whether this call was one of those.
-    fn use_thread_slot(target: String, callee: String, kind: String, arguments: List[String]) -> Bool:
-        is_store := callee.starts_with("pith_tls_set")
-        if arguments.is_empty() or not is_store and not callee.starts_with("pith_tls_get_or_init"):
-            return false
-        if let slot = self.thread_slot(arguments[0]):
-            if is_store:
-                value := if arguments.len() > 1: self.state.value(arguments[1]) else: PLAIN
-                self.state.slots[slot] = if value == PLAIN or value == NULL: self.check.new_object(self.state, 1) else: value
-                self.set(target, PLAIN)
-                return true
-            if self.check.facts.is_counted(kind):
-                self.set(target, self.state.slots[slot])
-                return true
-        return false
+    ## read or set a counted thread-local. returns the value of the call's result, or none
+    ## when the call does something else.
+    fn thread_value(call: Call) -> String?:
+        is_store := call.callee.starts_with("pith_tls_set")
+        if not is_store and not call.callee.starts_with("pith_tls_get_or_init"):
+            return none
+        if let slot = self.check.thread_slot(call):
+            if let held = self.state.slots.get(slot):
+                if is_store:
+                    value := self.state.value(call.arguments.get(1).unwrap_or(""))
+                    self.state.slots[slot] = if value == PLAIN or value == NULL: self.new_object(call.result, 1) else: value
+                    return PLAIN
+                if self.check.facts.is_counted(call.kind):
+                    return held
+        return none
 
     fn retain(register: String) -> Int!Undecided:
         value := self.state.value(register)
@@ -460,132 +433,101 @@ impl Transfer:
     ## `pith_closure_set_env_rc CLOSURE INDEX VALUE TAG`. say whether it takes over a
     ## count of the value.
     fn capture(arguments: List[String]) -> Bool:
-        tag := if arguments.len() > 3: self.check.constants.get(arguments[3]).unwrap_or("") else: ""
+        tag := self.constant(arguments.get(3).unwrap_or(""))
         is_weak := tag == self.check.facts.weak_tag
         if is_weak:
             self.spend_weak(arguments[2], "pith_closure_set_env_rc captures")
         if tag == "0":
             return false
-        if not arguments.is_empty():
-            if let closure = self.state.object_in(arguments[0]):
-                if self.state.is(closure, STACK_CLOSURE):
-                    self.check.problems.push("pith_closure_set_env_rc stores a counted capture into a stack closure that is never released (leak)")
+        if let closure = self.state.object_in(arguments.first().unwrap_or("")):
+            if self.state.is(closure, STACK_CLOSURE):
+                self.check.problems.push("pith_closure_set_env_rc stores a counted capture into a stack closure that is never released (leak)")
         return not is_weak
 
-    ## any other call. returns the value of its result.
-    fn other_call(target: String, callee: String, kind: String, arguments: List[String]) -> String!Undecided:
-        if callee == "pith_struct_set_dtor" and not arguments.is_empty():
-            is_cleared := arguments.len() > 1 and self.state.value(arguments[1]) == NULL
-            if let shell = self.state.object_in(arguments[0]):
-                if not is_cleared:
-                    self.attach_destructor(shell)
-        if let ownership = self.runtime_ownership(callee):
-            return self.runtime_call(target, callee, kind, arguments, ownership)!
-        if callee != CALLI_CALLEE and not self.check.ir.function_names.contains(callee) and not self.is_closure_call(callee):
-            fail Undecided.Because(NOT_DEFINED)
-        if kind == "unknown" and self.check.ir.constant_functions.contains(callee):
+    ## any other call of a function by its name.
+    fn other_call(call: Call) -> String!Undecided:
+        if call.callee == "pith_struct_set_dtor" and self.state.value(call.arguments.get(1).unwrap_or("")) != NULL:
+            if let shell = self.state.object_in(call.arguments.first().unwrap_or("")):
+                self.attach_destructor(shell)
+        if let ownership = self.runtime_ownership(call.callee)!:
+            self.note_weak_counts(call)
+            if call.callee != "pith_closure_set_env_rc" or self.capture(call.arguments):
+                self.consume(call, ownership)!
+            return self.runtime_result(call, ownership.result)
+        if call.kind == "unknown" and self.check.ir.constant_functions.contains(call.callee):
             return PLAIN
-        return self.owned_result(target, kind)
+        return self.owned_result(call)
 
-    fn owned_result(target: String, kind: String) -> String:
-        if kind == "unknown" and not self.check.counted_registers.contains(target):
+    fn owned_result(call: Call) -> String:
+        if call.kind == "unknown" and not self.check.counted_registers.contains(call.result):
             return UNKNOWN
-        if kind == "unknown" or self.check.facts.is_counted(kind):
-            return self.check.new_object(self.state, 1)
-        return PLAIN
+        is_counted := call.kind == "unknown" or self.check.facts.is_counted(call.kind)
+        return if is_counted: self.new_object(call.result, 1) else: PLAIN
 
-    fn runtime_call(target: String, callee: String, kind: String, arguments: List[String], ownership: Ownership) -> String!Undecided:
+    ## what a runtime call does with weak counts, and with a test for the only strong one.
+    fn note_weak_counts(call: Call):
         state := self.state
-        mut takes_counts := true
-        if not arguments.is_empty():
-            match callee:
+        if let first = call.arguments.first():
+            match call.callee:
                 "pith_struct_strong_count" =>
-                    if let object = state.object_in(arguments[0]):
-                        state.strong_count_of[target] = object
-                "pith_struct_weak_retain" =>
-                    state.weak_credits[arguments[0]] = state.weak_credits.get(arguments[0]).unwrap_or(0) + 1
+                    if let object = state.object_in(first):
+                        state.strong_count_of[call.result] = object
+                "pith_struct_weak_retain" => add_one(state.weak_credits, first)
                 "pith_struct_weak_release" =>
-                    state.spend_weak_credit(arguments[0])
-                "pith_struct_weak_store_field" =>
-                    if arguments.len() > 2:
-                        self.spend_weak(arguments[2], "pith_struct_weak_store_field stores")
-                "pith_closure_set_env_rc" =>
-                    takes_counts = self.capture(arguments)
-                _ =>
-                    takes_counts = true
-        if takes_counts:
-            self.consume(target, callee, arguments, ownership)!
-        return self.runtime_result(target, kind, ownership.result)
+                    state.spend_weak_credit(first)
+                "pith_struct_weak_store_field" if call.arguments.len() > 2 => self.spend_weak(call.arguments[2], "pith_struct_weak_store_field stores")
+                _ => return
 
-    fn consume(target: String, callee: String, arguments: List[String], ownership: Ownership) -> Int!Undecided:
+    ## give up the counts of the arguments that a runtime call takes over.
+    fn consume(call: Call, ownership: Ownership) -> Int!Undecided:
         for index in ownership.consumed:
-            if index >= arguments.len():
-                break
-            self.take(arguments[index], callee)!
-            if CONDITIONAL_TAKES.contains(callee):
-                if let object = self.state.object_in(arguments[index]):
-                    self.state.conditional_takes[target] = object
+            if let argument = call.arguments.get(index):
+                self.take(argument, call.callee)!
+                if CONDITIONAL_TAKES.contains(call.callee):
+                    if let object = self.state.object_in(argument):
+                        self.state.conditional_takes[call.result] = object
         return 0
 
-    fn runtime_result(target: String, kind: String, result: ResultValue) -> String:
-        if self.check.facts.is_scalar(kind):
+    fn runtime_result(call: Call, result: ResultValue) -> String:
+        if self.check.facts.is_scalar(call.kind):
             return PLAIN
         match result:
-            ResultValue.Owned =>
-                if kind == "unknown":
-                    return self.owned_result(target, kind)
-                return self.check.new_object(self.state, 1)
-            ResultValue.Plain =>
-                return if self.check.facts.is_counted(kind): self.check.new_object(self.state, 0) else: PLAIN
-            ResultValue.Borrowed =>
+            ResultValue.Owned => return if call.kind == "unknown": self.owned_result(call) else: self.new_object(call.result, 1)
+            ResultValue.Plain => return if self.check.facts.is_counted(call.kind): self.new_object(call.result, 0) else: PLAIN
+            ResultValue.Borrowed(_) =>
                 # the container that it was borrowed from has a count of it too
-                object := self.check.new_object(self.state, 0)
+                object := self.new_object(call.result, 0)
                 self.state.note(object, SHARED_SHELL)
                 return object
 
     ## what is known of a call's result besides its count.
-    fn note_result(object: String, callee: String, kind: String, arguments: List[String]):
+    fn note_result(object: String, call: Call):
         state := self.state
-        if callee == "pith_struct_alloc" and is_tuple(kind):
-            state.note(object, SHELL)
-            if not arguments.is_empty() and self.is_constant(arguments[0], "3"):
-                state.note(object, RESULT_SHELL)
-        elif OPTIONAL_RESULTS.contains(callee):
+        if call.callee == "pith_struct_alloc" and is_tuple(call.kind):
+            is_result := self.constant(call.arguments.first().unwrap_or("")) == "3"
+            state.note(object, if is_result: SHELL + RESULT_SHELL else: SHELL)
+        elif OPTIONAL_RESULTS.contains(call.callee):
             state.note(object, SHELL + NONE_IS_NULL)
-        elif OWNED_OPTIONAL_RESULTS.contains(callee):
+        elif OWNED_OPTIONAL_RESULTS.contains(call.callee):
             state.note(object, SHELL + NONE_IS_NULL)
             state.note_field("{object}:1", OWNED)
 
-    ## `rcall FLAG PAYLOAD CALLEE KIND COUNT ARGS`, a call that returns a flag and a
-    ## payload in two registers.
-    fn pair_call(words: List[String]) -> Int!Undecided:
-        flag := words[1]
-        payload := words[2]
-        callee := words[3]
-        kind := words[4]
-        arguments := words.slice(6, words.len())
-        self.check.target = payload
-        if kind == "unknown":
+    ## a call that returns a flag and a payload in two registers.
+    fn call_for_pair(flag: String, call: Call) -> Int!Undecided:
+        if call.kind == "unknown":
             fail Undecided.Because(MEETS_UNKNOWN)
-        is_counted := self.check.facts.is_counted(kind)
-        if let ownership = self.runtime_ownership(callee):
-            for index in ownership.consumed:
-                if index < arguments.len():
-                    self.take(arguments[index], callee)!
-            if ownership.result == ResultValue.Borrowed:
-                self.set(flag, PLAIN)
-                self.set(payload, if is_counted: self.check.new_object(self.state, 0) else: PLAIN)
-                return 0
-        else:
-            if not self.check.ir.function_names.contains(callee) and not self.is_closure_call(callee):
-                fail Undecided.Because(NOT_DEFINED)
+        is_counted := self.check.facts.is_counted(call.kind)
+        is_receive := call.callee == "pith_channel_recv_pair" or call.callee == "pith_channel_try_recv_pair"
+        mut is_borrowed := false
+        if let ownership = self.runtime_ownership(call.callee)!:
+            self.consume(call, ownership)!
+            is_borrowed = ownership.is_borrowed()
         self.set(flag, PLAIN)
-        is_receive := callee == "pith_channel_recv_pair" or callee == "pith_channel_try_recv_pair"
-        if is_receive and not is_counted:
-            self.set(payload, PLAIN)
+        if not is_counted and (is_borrowed or is_receive):
+            self.set(call.result, PLAIN)
             return 0
-        object := self.check.new_object(self.state, 1)
-        self.set(payload, object)
+        object := self.new_object(call.result, if is_borrowed: 0 else: 1)
+        self.set(call.result, object)
         if is_receive:
             self.state.null_tests[flag] = NullTest(object: object, is_there: true)
         elif not is_counted:
@@ -596,30 +538,27 @@ impl Transfer:
 
     fn return_value(register: String):
         kind := self.check.function.result_kind
-        mut counts := self.state.counts.copy()
         if kind == "unknown" or self.check.facts.is_counted(kind):
             if let object = self.state.object_in(register):
-                counts[object] = self.state.count(object) - 1
-        self.check_return(counts)
+                self.state.add_count(object, -1)
+        self.check_return()
 
     fn return_pair(flag: String, register: String):
-        mut counts := self.state.counts.copy()
         if let object = self.state.object_in(register):
-            count := self.state.count(object)
-            is_ok := self.check.constants.get(flag).unwrap_or("0") != "0"
+            is_ok := self.constant(flag).unwrap_or("0") != "0"
             # a plain payload that came from another call has no count to give up
-            if not is_ok or count != 0 or not self.check.plain_payloads.contains(object):
-                counts[object] = count - 1
-        self.check_return(counts)
+            if not is_ok or self.state.count(object) != 0 or not self.check.plain_payloads.contains(object):
+                self.state.add_count(object, -1)
+        self.check_return()
 
     ## report the counts that are left over or missing at a return.
-    fn check_return(counts: Map[String, Int]):
+    fn check_return():
         state := self.state
         for field, bits in state.fields:
             if bit_and(bits, EMPTIED) != 0:
                 self.check.problems.push("releases a field's value and returns without storing a new one (it dangles)")
             object := object_of(field)
-            if bit_and(bits, OWNED) != 0 and state.is(object, STACK_SHELL) and counts.get(object).unwrap_or(0) == 0:
+            if bit_and(bits, OWNED) != 0 and state.is(object, STACK_SHELL) and state.count(object) == 0:
                 self.check.problems.push("returns with stack shell `{object}` still holding owned field `{field}` (leak), from `{self.check.origin(object, object)}`")
         for register, credit in state.weak_credits:
             self.check.problems.push("returns holding {credit} weak count(s) on `{register}` without storing or releasing (leak)")
@@ -627,14 +566,17 @@ impl Transfer:
         mut kept: Map[String, Int] := {}
         for slot, held in state.slots:
             if is_object(held) and (self.check.ir.globals.contains_key(slot) or slot.starts_with("tls:")):
-                kept[held] = kept.get(held).unwrap_or(0) + 1
+                add_one(kept, held)
         mut missing: List[String] := []
-        for object, count in counts:
+        for object, count in state.counts:
             extra := count - kept.get(object).unwrap_or(0)
             if extra > 0:
                 self.check.problems.push("returns holding {extra} count(s) it never gave up (leak), from `{self.check.origin(object, object)}`")
             elif extra < 0:
                 missing.push(object)
         for object in missing.sort():
-            short := kept.get(object).unwrap_or(0) - counts[object]
+            short := kept.get(object).unwrap_or(0) - state.counts[object]
             self.check.over_releases.push("gives up {short} count(s) more than it took, on `{self.check.origin(object, object)}`")
+
+fn add_one(counts: Map[String, Int], key: String):
+    counts[key] = counts.get(key).unwrap_or(0) + 1

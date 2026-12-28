@@ -1,0 +1,140 @@
+# reach.pith - what a program can run, which leaves out the rest
+
+from std.collections import flat_map, lists_equal
+from ir import Call, Instruction
+from ir_text import FunctionText, IrFunction, read_function, text_in
+
+pub CC_REGISTER_TRACERS := "__cc_register_tracers"
+pub INIT_GLOBALS := "__init_globals"
+
+## a part of a function that registers what traces each type.
+struct Part:
+    lines: List[Instruction]
+    ## the destructor of the type, or none for lines that register nothing
+    destructor: String? = none
+    ## what traces the type. none for one that has a `Drop` of its own to call.
+    tracer: String? = none
+
+fn passes_on(call: Call, name: String, arguments: List[String]) -> Bool:
+    return call.callee == name and lists_equal(call.arguments, arguments)
+
+## the part at the start of some lines.
+fn first_part(lines: List[Instruction]) -> Part:
+    if let Instruction.FunctionAddress(first, destructor) = lines[0]:
+        if let Instruction.CallFunction(call) = lines.get(1):
+            if passes_on(call, "pith_cc_register_user_drop", [first]):
+                return Part(lines.slice(0, 2), destructor)
+        if let Instruction.FunctionAddress(second, tracer) = lines.get(1):
+            if let Instruction.CallFunction(call) = lines.get(2):
+                if passes_on(call, "pith_cc_register_tracer", [first, second]):
+                    return Part(lines, destructor, tracer)
+    return Part(lines.slice(0, 1))
+
+fn parts_of(body: List[Instruction]) -> List[Part]:
+    mut parts: List[Part] := []
+    mut at := 0
+    while at < body.len():
+        part := first_part(body.slice(at, min(at + 3, body.len())))
+        parts.push(part)
+        at += part.lines.len()
+    return parts
+
+## a registering function's lines without the registrations for destructors that no
+## live function uses, which would each keep a tracer alive.
+fn live_registrations(body: List[Instruction], live: Set[String]) -> List[Instruction]:
+    kept := parts_of(body).filter(fn(part: Part) => part.destructor == none or live.contains(part.destructor.unwrap_or("")))
+    return flat_map(kept, fn(part: Part) => part.lines)
+
+## the functions `main` can reach.
+struct Reach:
+    ## the first function of each name
+    texts: Map[String, FunctionText] = {}
+    live: Set[String] = {}
+    ## live functions whose lines have not been looked at
+    work: List[String] = []
+
+impl Reach:
+    fn add(name: String):
+        if self.texts.contains_key(name) and not self.live.contains(name):
+            self.live.add(name)
+            self.work.push(name)
+
+    ## every word of a line may name a function: a call, a funcref, a closure.
+    fn follow(line: String):
+        for word, i in line.split(" "):
+            if i > 0:
+                self.add(word)
+
+    fn finish():
+        while let name = self.work.pop():
+            for line in self.texts[name].lines:
+                self.follow(line)
+
+    ## find the live functions from `main` and what runs ahead of it.
+    fn find_live():
+        mut parts: List[Part] := []
+        for name, text in self.texts:
+            if name.contains(CC_REGISTER_TRACERS):
+                self.live.add(name)
+                parts.extend(parts_of(read_function(text).body))
+            elif name == "main" or name.starts_with(INIT_GLOBALS):
+                self.add(name)
+        for part in parts:
+            if part.destructor == none:
+                self.follow(part.lines[0].text())
+        self.finish()
+        mut before := -1
+        while before != self.live.len():
+            before = self.live.len()
+            # a tracer is live once live code uses its destructor
+            for part in parts:
+                if self.live.contains(part.destructor.unwrap_or("")):
+                    self.add(part.tracer.unwrap_or(""))
+            self.finish()
+
+## the functions that a program can run, in order: the first of each name, and all
+## of those for ir without a `main`.
+pub fn functions_to_run(texts: List[FunctionText]) -> List[IrFunction]:
+    reach := Reach()
+    for text in texts:
+        reach.texts.get_or_insert(text.name, text)
+    firsts := texts.filter(fn(text: FunctionText) => reach.texts[text.name] == text)
+    if not reach.texts.contains_key("main"):
+        return firsts.map(read_function)
+    reach.find_live()
+    live := firsts.filter(fn(text: FunctionText) => reach.live.contains(text.name)).map(read_function)
+    for function in live:
+        if function.name.contains(CC_REGISTER_TRACERS):
+            function.code = live_registrations(function.body, reach.live)
+    return live
+
+fn names_to_run(lines: List[String]) -> String:
+    return functions_to_run(text_in(lines).functions).map(fn(function: IrFunction) => function.name).sort().join(" ")
+
+test "a function is live when main or a startup function names it":
+    lines := [
+        "func main 0 int; funcref 1 cb; ret 1; endfunc",
+        "func cb 0 int; call 1 deep int 0; ret 1; endfunc",
+        "func deep 0 int; iconst 1 0; ret 1; endfunc",
+        "func __init_globals 0 int; iconst 1 0; ret 1; endfunc",
+        "func dead 0 int; call 1 deader int 0; ret 1; endfunc",
+        "func deader 0 int; iconst 1 0; ret 1; endfunc"
+    ]
+    assert_eq(names_to_run(lines), "__init_globals cb deep main")
+    assert_eq(names_to_run(["func helper 0 int; endfunc"]), "helper")
+
+test "a tracer is live when its destructor is":
+    lines := [
+        "func main 0 int; funcref 1 dtor_used; ret 1; endfunc",
+        "func dtor_used 1 void; param p; ret 0; endfunc",
+        "func trace_used 1 void; param p; ret 0; endfunc",
+        "func dtor_unused 1 void; param p; ret 0; endfunc",
+        "func trace_unused 1 void; param p; ret 0; endfunc",
+        "func m___cc_register_tracers_m0 0 int",
+        "funcref 1 dtor_used; funcref 2 trace_used; call 3 pith_cc_register_tracer void 2 1 2",
+        "funcref 4 dtor_unused; funcref 5 trace_unused; call 6 pith_cc_register_tracer void 2 4 5",
+        "funcref 7 dtor_unused; call 8 pith_cc_register_user_drop void 1 7",
+        "iconst 9 0; ret 9; endfunc"
+    ]
+    assert_eq(names_to_run(lines), "dtor_used m___cc_register_tracers_m0 main trace_used")
+    assert_eq(functions_to_run(text_in(lines).functions)[3].code.len(), 5)

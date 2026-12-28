@@ -1,142 +1,120 @@
-# blocks.pith - a function's lines, split into basic blocks
+# blocks.pith - a function's instructions, split into basic blocks
 
+import std.collections as collections
+from ir import Instruction, read_instruction
 from marked_ir import operands
 
-## a run of lines that only starts at its first line.
+## a run of instructions that only starts at its first one.
 pub struct Block:
-    ## the label it starts at, or another name for a block without one
+    ## the label it starts at
     pub label: String
-    ## its lines are those from `start` up to `end`
+    ## the place of its first instruction in the function
     pub start: Int
-    pub end: Int
+    pub body: List[Instruction] = []
+    ## the lines between the jump or return at its end and the next label. they never run.
+    pub dead: List[Instruction] = []
     ## the blocks that can run after it
-    pub next: List[Int]
-
-fn new_block(label: String, start: Int) -> Block:
-    return Block(label: label, start: start, end: start, next: [])
-
-fn is_terminator(op: String) -> Bool:
-    return op == "jmp" or op == "brif" or op == "ret" or op == "ret2"
-
-fn is_label(words: List[String]) -> Bool:
-    return words[0] == "label" and words.len() > 1
+    pub next: List[Int] = []
 
 ## find what can run after each block. a jump to a label that is not there goes
 ## nowhere.
-fn connect(blocks: List[Block], body: List[List[String]]):
+fn connect(blocks: List[Block]):
     mut at_label: Map[String, Int] := {}
     for block, at in blocks:
         at_label[block.label] = at
     for block, at in blocks:
-        last := if block.end > block.start: body[block.end - 1] else: [""]
-        mut targets: List[String] := []
-        if last[0] == "jmp" and last.len() > 1:
-            targets = [last[1]]
-        elif last[0] == "brif" and last.len() > 3:
-            targets = [last[2], last[3]]
-        elif last[0] != "ret" and last[0] != "ret2" and at + 1 < blocks.len():
-            block.next.push(at + 1)
-        for target in targets:
-            if let next = at_label.get(target):
+        last := block.body.last().unwrap_or(Instruction.Note)
+        for label in last.targets():
+            if let next = at_label.get(label):
                 block.next.push(next)
+        if not last.is_last() and at + 1 < blocks.len():
+            block.next.push(at + 1)
 
-## the blocks from each label to the first terminator after it. what lies between
-## that and the next label never runs, and is in no block.
-pub fn blocks_that_run(body: List[List[String]]) -> List[Block]:
-    mut current := new_block("entry", 0)
+## the blocks of a function, from each label to the first jump or return after it.
+pub fn blocks_of(body: List[Instruction]) -> List[Block]:
+    mut current := Block(label: "entry", start: 0)
     mut blocks := [current]
     mut has_ended := false
-    for words, at in body:
-        if is_label(words):
-            current = new_block(words[1], at + 1)
-            blocks.push(current)
-            has_ended = false
-        elif not has_ended:
-            current.end = at + 1
-            has_ended = is_terminator(words[0])
-    connect(blocks, body)
-    return blocks
-
-## the blocks from each label and from each line after a terminator. every line is
-## in one of them.
-pub fn all_blocks(body: List[List[String]]) -> List[Block]:
-    mut current := new_block("", 0)
-    mut blocks := [current]
-    mut has_ended := false
-    for words, at in body:
-        if at > 0 and (has_ended or is_label(words)):
-            current = new_block("", at)
-            blocks.push(current)
-        if is_label(words):
-            current.label = words[1]
-        current.end = at + 1
-        has_ended = is_terminator(words[0])
-    connect(blocks, body)
+    for instruction, at in body:
+        match instruction:
+            Instruction.Label(name, _) =>
+                current = Block(label: name, start: at + 1)
+                blocks.push(current)
+                has_ended = false
+            _ if has_ended =>
+                current.dead.push(instruction)
+            _ =>
+                current.body.push(instruction)
+                has_ended = instruction.is_last()
+    connect(blocks)
     return blocks
 
 ## what a block does to the slots that `live_after` looks at.
 struct Effect:
     ## those it reads before it writes them
-    reads: Set[String]
-    writes: Set[String]
+    reads: Set[String] = {}
+    writes: Set[String] = {}
 
-fn effect_of(body: List[List[String]], block: Block, slots: Set[String], loaded: Map[String, String]) -> Effect:
-    effect := Effect(reads: {}, writes: {})
-    mut at := block.end - 1
-    while at >= block.start:
-        words := body[at]
-        at = at - 1
-        if words[0] == "store" and words.len() > 2 and slots.contains(words[1]):
-            effect.reads.remove(words[1])
-            effect.writes.add(words[1])
-        # a call can name the slot of a closure
-        if (words[0] == "load" or words[0] == "call") and words.len() > 2 and slots.contains(words[2]):
-            effect.reads.add(words[2])
-        for register in operands(words):
+impl Effect:
+    fn read(slot: String):
+        if not self.writes.contains(slot):
+            self.reads.add(slot)
+
+fn effect_of(block: Block, slots: Set[String], loaded: Map[String, String]) -> Effect:
+    effect := Effect()
+    for instruction in block.body:
+        for register in operands(instruction):
             if let slot = loaded.get(register):
-                effect.reads.add(slot)
+                effect.read(slot)
+        match instruction:
+            Instruction.Load(_, slot) if slots.contains(slot) => effect.read(slot)
+            # a call can name the slot of a closure
+            Instruction.CallFunction(call) if slots.contains(call.callee) => effect.read(call.callee)
+            Instruction.Store(slot, _) if slots.contains(slot) => effect.writes.add(slot)
+            _ => continue
     return effect
 
 ## which of `slots` can still be read after each block, before a store gives them
 ## another value. to use a register loaded from a slot is to read the slot.
-pub fn live_after(body: List[List[String]], blocks: List[Block], slots: Set[String]) -> List[Set[String]]:
+pub fn live_after(blocks: List[Block], slots: Set[String]) -> List[Set[String]]:
     mut loaded: Map[String, String] := {}
-    for block in blocks:
-        for at in block.start..block.end:
-            words := body[at]
-            if words[0] == "load" and words.len() > 2 and slots.contains(words[2]):
-                loaded[words[1]] = words[2]
-    effects := blocks.map(fn(block: Block) => effect_of(body, block, slots, loaded))
     mut after: List[Set[String]] := []
-    for _ in blocks:
+    for block in blocks:
         after.push({})
+        for instruction in block.body:
+            match instruction:
+                Instruction.Load(register, slot) if slots.contains(slot) =>
+                    loaded[register] = slot
+                _ => continue
+    effects := blocks.map(fn(block: Block) => effect_of(block, slots, loaded))
     mut has_changed := not slots.is_empty()
     while has_changed:
         has_changed = false
-        mut at := blocks.len() - 1
-        while at >= 0:
+        for i in 1..=blocks.len():
+            at := blocks.len() - i
             live := after[at]
             before := live.len()
             for next in blocks[at].next:
                 for slot in effects[next].reads:
                     live.add(slot)
-                for slot in after[next].copy():
-                    if not effects[next].writes.contains(slot):
-                        live.add(slot)
+                for slot in collections.set_difference(after[next], effects[next].writes):
+                    live.add(slot)
             has_changed = has_changed or live.len() != before
-            at = at - 1
     return after
 
-fn next_of(blocks: List[Block]) -> String:
-    return blocks.map(fn(block: Block) => "{block.start}-{block.end}{block.next}").join(" ")
+fn texts_of(body: List[Instruction]) -> List[String]:
+    return body.map(fn(instruction: Instruction) => instruction.text())
 
-test "lines between a terminator and the next label are in no block":
-    body := "iconst 1 1;jmp L2;iconst 9 0;label L1;ret;label L2;brif 1 L1 L3".split(";").map(fn(line: String) => line.split(" "))
-    assert_eq(next_of(blocks_that_run(body)), "0-2[2] 4-5[] 6-7[1]")
-    assert_eq(next_of(all_blocks(body)), "0-2[3] 2-3[2] 3-5[] 5-7[2]")
+fn body_of(text: String) -> List[Instruction]:
+    return text.split("; ").map(fn(line: String) => read_instruction(line.split(" ")))
+
+test "lines between a terminator and the next label are not in the body of a block":
+    blocks := blocks_of(body_of("iconst 1 1; jmp L2; iconst 9 0; label L1; ret 1; label L2; brif 1 L1 L3; ret 1"))
+    texts := blocks.map(fn(block: Block) => "{block.start} {texts_of(block.body)} {texts_of(block.dead)} {block.next}")
+    assert_eq(texts, ["0 [iconst 1 1, jmp L2] [iconst 9 0] [2]", "4 [ret 1] [] []", "6 [brif 1 L1 L3] [ret 1] [1]"])
 
 test "a slot is live until the last read before a store":
-    body := "store t 1;brif 1 L1 L2;label L1;load 2 t;jmp L2;label L2;store t 3;label L3;load 4 t;brif 4 L3 L4;label L4;load 5 u;jmp L5;label L5;ret 5".split(";").map(fn(line: String) => line.split(" "))
-    after := live_after(body, blocks_that_run(body), {"t", "u"})
+    blocks := blocks_of(body_of("store t 1; brif 1 L1 L2; label L1; load 2 t; jmp L2; label L2; store t 3; label L3; load 4 t; brif 4 L3 L4; label L4; load 5 u; jmp L5; label L5; ret 5"))
+    after := live_after(blocks, {"t", "u"})
     assert_eq(after.map(fn(slots: Set[String]) => slots.contains("t")), [true, false, true, true, false, false])
     assert_eq(after.map(fn(slots: Set[String]) => slots.contains("u")), [true, true, true, true, true, false])

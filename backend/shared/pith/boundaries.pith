@@ -1,7 +1,7 @@
 # boundaries.pith - turn a state into a boundary at the end of a block, and back into a
 # state at the start of the next one
 
-from domain import Boundary, COUNTED_READ, EMPTIED, FieldRead, Held, MAYBE_NULL, NULL, OWNED, STACK_SHELL, State, UNKNOWN, Undecided, add_bits, in_order, is_object, new_boundary, new_held, new_state, object_of, renamed_field
+from domain import Boundary, COUNTED_READ, EMPTIED, Held, MAYBE_NULL, NULL, OWNED, ReadFrom, STACK_SHELL, State, UNKNOWN, Undecided, add_bits, in_order, is_object, new_held, object_of, renamed_field
 from function_check import FunctionCheck, SlotClass
 from join import join
 
@@ -9,14 +9,14 @@ from join import join
 struct Closing:
     check: FunctionCheck
     state: State
-    out: Boundary
+    out: Boundary = Boundary()
     ## the new name of each object that something still holds. a null keeps its own.
-    names: Map[String, String]
+    names: Map[String, String] = {NULL: NULL}
 
 ## the state at the end of a block, or at the start of the function, which `place`
 ## names for messages. reports the counts that nothing holds any longer.
 pub fn boundary_of(check: FunctionCheck, state: State, place: String) -> Boundary:
-    closing := Closing(check: check, state: state, out: new_boundary(), names: {NULL: NULL})
+    closing := Closing(check: check, state: state)
     closing.name_objects(place)
     closing.keep_slots_and_registers()
     closing.keep_what_is_known(place)
@@ -48,9 +48,7 @@ impl Closing:
 
     fn name_held(object: String, slots: List[String], count: Int):
         maybe_null := self.state.is(object, MAYBE_NULL)
-        mut owners: List[String] := []
-        if slots.len() > 1:
-            owners = self.owners_of(slots, count)
+        owners := if slots.len() > 1: self.owners_of(slots, count) else: []
         if owners.is_empty() or owners.len() != count:
             held := new_held(slots, count, maybe_null)
             self.out.held[held.object] = held
@@ -102,7 +100,7 @@ impl Closing:
         for object, read in self.state.field_of:
             if let name = self.names.get(object):
                 if self.out.loose.contains_key(name):
-                    self.out.reads[name] = FieldRead(field: renamed_field(self.names, read.field), order: read.order)
+                    self.out.reads[name] = ReadFrom(field: renamed_field(self.names, read.field), order: read.order)
         for field, bits in self.state.fields:
             self.keep_field(field, bits, place)
         self.out.weak_credits = self.state.weak_credits.copy()
@@ -113,7 +111,7 @@ impl Closing:
     fn keep_object_bits(name: String, bits: Int):
         mut kept := bits - bit_and(bits, MAYBE_NULL)
         if not self.out.loose.contains_key(name):
-            kept = kept - bit_and(kept, COUNTED_READ)
+            kept -= bit_and(kept, COUNTED_READ)
         if kept != 0:
             add_bits(self.out.objects, name, kept)
 
@@ -128,21 +126,22 @@ impl Closing:
 
 ## the state that a block starts with.
 pub fn state_of(boundary: Boundary) -> State:
-    mut state := new_state()
-    state.registers = boundary.registers.copy()
-    state.objects = boundary.objects.copy()
-    state.fields = boundary.fields.copy()
-    state.field_of = boundary.reads.copy()
-    state.weak_credits = boundary.weak_credits.copy()
-    state.unique_tests = boundary.unique_tests.copy()
-    state.counts = boundary.loose.copy()
+    state := State(
+        counts: boundary.loose.copy(),
+        registers: boundary.registers.copy(),
+        objects: boundary.objects.copy(),
+        fields: boundary.fields.copy(),
+        field_of: boundary.reads.copy(),
+        weak_credits: boundary.weak_credits.copy(),
+        unique_tests: boundary.unique_tests.copy()
+    )
     mut slot_count := 0
     for object, held in boundary.held:
         state.counts[object] = held.count
         if held.maybe_null:
             state.note(object, MAYBE_NULL)
         fill_slots(state, held)
-        slot_count = slot_count + held.slots.len()
+        slot_count += held.slots.len()
     if slot_count != state.slots.len():
         # two objects can name the same slot after a join that paired their values. the
         # slot holds the last of them

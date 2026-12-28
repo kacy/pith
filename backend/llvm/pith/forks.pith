@@ -5,25 +5,32 @@
 # by itself, but not when a third way leads to the same end, and after `elif` one
 # always does.
 
-from ir_text import functions_in, op_of
-from loops import Jumps, find_jumps
+from flow import is_note
+from ir import Instruction
+from ir_text import functions_in
+from jumps import Jumps, find_jumps
 
 ## most lines on one way, without its store.
 MAX_WAY_LINES := 3
 
+## what a way does at its end.
+pub struct Setting:
+    pub variable: String
+    pub register: String
+
 ## one way from a branch to where both meet.
 pub struct Way:
     ## the lines to run, none of which another line could notice
-    pub lines: List[Int]
-    ## the variable set at the end and the register it is set to, or "" twice
-    pub variable: String
-    pub register: String
+    pub lines: List[Int] = []
+    ## none for a way that does nothing
+    pub sets: Setting? = none
     ## the label it goes to, and the line after it
-    end: String
-    after: Int
+    end: String = ""
+    after: Int = 0
 
 ## a branch and both of its ways.
 pub struct Fork:
+    pub condition: String
     pub taken: Way
     pub other: Way
     ## the label where they meet, and the last line that belongs to the fork
@@ -32,15 +39,15 @@ pub struct Fork:
 
 ## the forks of a function by the line of their branch. only `variables` may be
 ## set: another thread could see a store to a global that should not have happened.
-pub fn find_forks(code: List[List[String]], jumps: Jumps, variables: Set[String]) -> Map[Int, Fork]:
+pub fn find_forks(code: List[Instruction], jumps: Jumps, variables: Set[String]) -> Map[Int, Fork]:
     mut forks: Map[Int, Fork] := {}
-    for words, line in code:
-        if op_of(words) == "brif":
-            if let taken = read_way(code, line + 1, words[2], line, jumps, variables):
-                if let other = read_way(code, taken.after, words[3], line, jumps, variables):
+    for instruction, line in code:
+        if let Instruction.Branch(condition, first, second) = instruction:
+            if let taken = read_way(code, line + 1, first, line, jumps, variables):
+                if let other = read_way(code, taken.after, second, line, jumps, variables):
                     last := other.after - 1
                     if taken.end == other.end and has_other_way(jumps, taken.end, line, last):
-                        forks[line] = Fork(taken: taken, other: other, end: taken.end, last: last)
+                        forks[line] = Fork(condition, taken, other, taken.end, last)
     return forks
 
 ## whether a line outside the fork jumps to its end.
@@ -49,57 +56,60 @@ fn has_other_way(jumps: Jumps, end: String, first: Int, last: Int) -> Bool:
         return source.start < first or source.end > last
     return false
 
-## the way that starts at a line with its label, or none when it does more than set
-## one variable to a sum.
-fn read_way(code: List[List[String]], start: Int, label: String, branch: Int, jumps: Jumps, variables: Set[String]) -> Way?:
-    way := Way(lines: [], variable: "", register: "", end: "", after: 0)
-    mut has_label := false
-    mut sums: Set[String] := {}
-    for line in start..code.len():
-        words := code[line]
-        op := op_of(words)
-        if op == "" or op == "loc":
-            continue
-        if not has_label:
-            # a cold way is one that hardly ever runs
-            if op != "label" or words.len() != 2 or words[1] != label or not is_only_from(jumps, label, branch):
-                return none
-            has_label = true
-            continue
-        if op == "jmp" or op == "label":
-            way.end = words[1]
-            way.after = if op == "jmp": line + 1 else: line
-            return way
-        if way.variable != "":
-            return none
-        match op:
-            "load" | "iconst" => way.lines.push(line)
-            "add" | "sub" | "addnsw" | "addc" | "subc" =>
-                way.lines.push(line)
-                sums.add(words[1])
-            "store" =>
-                if not variables.contains(words[1]) or not sums.contains(words[2]):
-                    return none
-                way.variable = words[1]
-                way.register = words[2]
-            _ => return none
-        if way.lines.len() > MAX_WAY_LINES:
-            return none
-    return none
-
 fn is_only_from(jumps: Jumps, label: String, line: Int) -> Bool:
     if let source = jumps.sources.get(label):
         return source.start == line and source.end == line
     return false
 
+## the way that starts at a line with its label, or none when it does more than set
+## one variable to a sum.
+fn read_way(code: List[Instruction], start: Int, label: String, branch: Int, jumps: Jumps, variables: Set[String]) -> Way?:
+    way := Way()
+    mut has_label := false
+    mut sums: Set[String] := {}
+    for line in start..code.len():
+        instruction := code[line]
+        if is_note(instruction):
+            continue
+        if not has_label:
+            # a cold way is one that hardly ever runs
+            match instruction:
+                Instruction.Label(name, false) if name == label and is_only_from(jumps, label, branch) =>
+                    has_label = true
+                _ => return none
+            continue
+        match instruction:
+            Instruction.Jump(end) =>
+                way.end = end
+                way.after = line + 1
+                return way
+            Instruction.Label(end, _) =>
+                way.end = end
+                way.after = line
+                return way
+            _ if way.sets != none => return none
+            Instruction.Load(_, _) | Instruction.Integer(_, _) => way.lines.push(line)
+            Instruction.Binary("add" | "sub" | "addnsw" | "addc" | "subc", result, _, _) =>
+                way.lines.push(line)
+                sums.add(result)
+            Instruction.Store(name, value) if variables.contains(name) and sums.contains(value) =>
+                way.sets = Setting(name, value)
+            _ => return none
+        if way.lines.len() > MAX_WAY_LINES:
+            return none
+    return none
+
+fn shown(way: Way) -> String:
+    if let set = way.sets:
+        return "{set.variable}={set.register}"
+    return "="
+
 ## the forks of some code, as `branch: variable=register variable=register -> end`.
 fn forks_in(body: String) -> String:
     code := functions_in(["func f 2 int; param i word; param j word; {body}; ret 0; endfunc"])[0].code
-    forks := find_forks(code, find_jumps(code), {"i", "j"})
     mut found: List[String] := []
-    for line in forks.keys():
-        fork := forks[line]
-        found.push("{line}: {fork.taken.variable}={fork.taken.register} {fork.other.variable}={fork.other.register} -> {fork.end}, {fork.last}")
+    for line, fork in find_forks(code, find_jumps(code), {"i", "j"}):
+        found.push("{line}: {shown(fork.taken)} {shown(fork.other)} -> {fork.end}, {fork.last}")
     return found.join("; ")
 
 # after a first `if` that goes to L9 as well

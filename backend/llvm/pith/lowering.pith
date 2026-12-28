@@ -1,0 +1,304 @@
+# lowering.pith - the state of lowering one function, and the helpers that write
+# its llvm text
+#
+# a variable is a stack slot named `x.<name>`, a register is the llvm value that
+# computed it, and a label `a` is the block `L.a`.
+
+import std.bytes as bytes
+from forks import Fork
+from ir import Instruction
+from ir_text import IrFunction
+from loops import Counted
+from program import Forward, Program, symbol_of
+from runtime_info import RuntimeInfo, view_reader
+from text import decimal
+
+## marks an access to a global as one that no header shares.
+GLOBAL_MARK := ", !tbaa !25"
+
+## branch weights: the first way is rare, or the second is.
+pub RARELY := ", !prof !0"
+pub MOSTLY := ", !prof !9"
+
+## what a counted loop's unchecked copy may leave out.
+pub struct LoopCopy:
+    ## what its labels start with: "F" when some operations keep their checks, "V"
+    ## when a scan of the elements showed that none needs one
+    pub kind: String
+    pub labels: Set[String]
+    ## checked operations that fit, by result register
+    pub fits: Set[String]
+    ## the elements' address for the reads and stores in bounds, by line
+    pub inside: Map[Int, String]
+
+## the address and count of the bytes or text that a value holds.
+pub struct View:
+    pub kind: Int
+    pub value: String
+
+## what a register holds.
+pub struct Held:
+    pub value: String
+    ## the same as a double, for one that was computed as such
+    pub float: String? = none
+    ## the first two bytes of the literal that it is the address of
+    pub prefix: Int? = none
+
+pub struct Lowering:
+    pub program: Program
+    pub runtime: RuntimeInfo
+    pub function: IrFunction
+    ## the function's number in the sources
+    pub number: Int
+    ## the metadata number of the source line being lowered
+    pub place: Int
+    pub code: List[Instruction]
+    ## the calls, by line, that became the runtime call they forward to
+    pub forwarded: Map[Int, Forward] = {}
+    registers: Map[String, Held] = {}
+    pub variables: Set[String] = {}
+    ## the lines that store to each variable. a parameter has one at line -1.
+    pub stores: Map[String, List[Int]] = {}
+    ## variables that only ever hold floats, kept as such so that a loop's running
+    ## values stay in float registers
+    pub float_variables: Set[String] = {}
+    ## variables whose only value is a literal, and its first two bytes
+    pub literal_variables: Map[String, Int] = {}
+    pub slots: ByteBuffer = bytes.buffer()
+    pub out: ByteBuffer = bytes.buffer()
+    next: Int = 0
+    ## labels already passed: a jump to one of these goes back
+    pub seen: Set[String] = {}
+    ## labels on rare paths
+    pub cold: Set[String] = {}
+    pub is_terminated: Bool = false
+    ## loops that poll once per batch, by header
+    pub counted: Map[String, Counted] = {}
+    ## the counted loop that each line tests for
+    pub tests: Map[Int, Counted] = {}
+    ## the loops that have to know about the call on each line, by header
+    pub noted: Map[Int, List[String]] = {}
+    ## set while lowering an unchecked copy
+    pub loop_copy: LoopCopy? = none
+    ## the line being lowered
+    pub line: Int = 0
+    ## values that hold a live closure or a new struct for certain
+    pub vouched: Set[String] = {}
+    ## the branches to run both ways of, by line
+    pub forks: Map[Int, Fork] = {}
+    ## the lists whose headers to read ahead of the loop that starts at each line
+    pub touches: Map[Int, List[String]] = {}
+    ## the variables with a view of their text or bytes kept next to them
+    pub views: Map[String, Int] = {}
+    ## that view, for a value loaded from such a variable
+    viewed: Map[String, View] = {}
+    ## the first thing that went wrong
+    pub problem: String? = none
+
+## the return type of a function whose result is of this kind.
+pub fn return_type(kind: String) -> String:
+    return match kind:
+        "result_reg" => "\{i64, i64}"
+        "result_reg_f" => "\{i64, double}"
+        _ => "i64"
+
+## some words as the arguments of a call.
+pub fn words_text(arguments: List[String]) -> String:
+    return if arguments.is_empty(): "" else: "i64 " + arguments.join(", i64 ")
+
+## a number of so many bits as llvm prints it, with its sign.
+pub fn signed(value: Int, bits: Int) -> Int:
+    return if value >= bit_shl(1, bits - 1): value - bit_shl(1, bits) else: value
+
+## a function of a program, by its number, with nothing lowered yet.
+pub fn new_lowering(program: Program, number: Int) -> Lowering:
+    function := program.order[number]
+    line := program.sources.functions[number].line
+    return Lowering(
+        program: program,
+        runtime: program.runtime,
+        function: function,
+        number: number,
+        place: program.sources.place(number, line, 0),
+        code: function.code.copy()
+    )
+
+impl Lowering:
+    ## note that the function can't be lowered.
+    pub fn fail_with(problem: String):
+        if self.problem == none:
+            self.problem = problem
+
+    ## write one instruction. a call says which source line it is on, for stack
+    ## traces.
+    pub fn statement(text: String):
+        self.out.write_string_utf8("  ")
+        self.out.write_string_utf8(text)
+        self.end_statement(text)
+
+    fn end_statement(text: String):
+        if text.starts_with("call "):
+            self.out.write_string_utf8(", !dbg !{self.place}\n")
+        else:
+            self.out.write_byte(10)
+
+    ## write an instruction with a result, and return the result's name.
+    pub fn instruction(text: String) -> String:
+        name := "%v{self.new_number()}"
+        self.out.write_string_utf8("  {name} = ")
+        self.out.write_string_utf8(text)
+        self.end_statement(text)
+        return name
+
+    ## a number for a name that nothing else in the function has.
+    pub fn new_number() -> Int:
+        self.next += 1
+        return self.next - 1
+
+    ## start the block of a label, of one kind.
+    pub fn block_label(kind: String, label: String):
+        self.out.write_string_utf8("\"{kind}.{label}\":\n")
+
+    ## make room for a value for as long as the function runs.
+    pub fn reserve(name: String, kind: String, align: Int):
+        self.slots.write_string_utf8("  {name} = alloca {kind}, align {align}\n")
+
+    ## the llvm value of a register.
+    pub fn value(register: String) -> String:
+        if let held = self.registers.get(register):
+            return held.value
+        self.fail_with("missing register {register} in {self.function.name}")
+        return "0"
+
+    ## the values of some registers.
+    pub fn values(registers: List[String]) -> List[String]:
+        return registers.map(fn(register: String) => self.value(register))
+
+    ## the value of a register as a double.
+    pub fn double(register: String) -> String:
+        if let held = self.registers.get(register):
+            if let float = held.float:
+                return float
+        return self.as_double(self.value(register))
+
+    ## a word as the double with its bits.
+    pub fn as_double(value: String) -> String:
+        return self.instruction("bitcast i64 {value} to double")
+
+    ## a double as the word with its bits.
+    pub fn as_word(value: String) -> String:
+        return self.instruction("bitcast double {value} to i64")
+
+    ## note what a register holds from here on.
+    pub fn hold(register: String, held: Held):
+        if decimal(register).unwrap_or(-1) < 0:
+            self.fail_with("bad register {register} in {self.function.name}")
+        self.registers[register] = held
+
+    ## set a register to a value.
+    pub fn set(register: String, value: String):
+        self.hold(register, Held(value))
+
+    ## set a register to a double.
+    pub fn set_double(register: String, value: String):
+        self.hold(register, Held(self.as_word(value), value))
+
+    ## set a register to a truth value.
+    pub fn set_bool(register: String, value: String):
+        self.set(register, self.instruction("zext i1 {value} to i64"))
+
+    ## the result of an operation, and whether it is too large.
+    pub fn with_overflow(operation: String, a: String, b: String) -> (String, String):
+        pair := self.instruction("call \{i64, i1} @llvm.{operation}.with.overflow.i64(i64 {a}, i64 {b})")
+        value := self.instruction("extractvalue \{i64, i1} {pair}, 0")
+        return (value, self.instruction("extractvalue \{i64, i1} {pair}, 1"))
+
+    ## what the labels of the code being lowered start with.
+    pub fn copy_kind() -> String:
+        if let copy = self.loop_copy:
+            return copy.kind
+        return "L"
+
+    ## whether a batch's test showed that an operation can't overflow.
+    pub fn fits(result: String) -> Bool:
+        if let copy = self.loop_copy:
+            return copy.fits.contains(result)
+        return false
+
+    ## the first two bytes of the literal that a register holds the address of.
+    pub fn literal_prefix(register: String) -> Int?:
+        if let held = self.registers.get(register):
+            return held.prefix
+        return none
+
+    ## where a variable or a global is.
+    pub fn address(name: String) -> String:
+        return if self.variables.contains(name): "%\"x.{name}\"" else: "@\"g.{name}\""
+
+    ## read a stack slot.
+    pub fn load_slot(name: String) -> String:
+        return self.instruction("load i64, ptr %\"{name}\", align 8")
+
+    ## load a variable, and the view kept with it.
+    pub fn load_variable(name: String) -> String:
+        value := self.load_slot("x.{name}")
+        if let kind = self.views.get(name):
+            view := self.instruction("load \{ptr, i64}, ptr %\"w.{name}\", align 8")
+            self.viewed[value] = View(kind, view)
+        return value
+
+    ## read a variable or a global.
+    pub fn load(register: String, name: String):
+        if self.float_variables.contains(name):
+            self.set_double(register, self.instruction("load double, ptr {self.address(name)}, align 8"))
+        elif self.variables.contains(name):
+            value := self.load_variable(name)
+            if name == "__closure" and self.vouched.contains("%a0"):
+                self.vouched.add(value)
+            self.hold(register, Held(value: value, prefix: self.literal_variables.get(name)))
+        elif self.program.globals.contains_key(name):
+            self.set(register, self.instruction("load i64, ptr {self.address(name)}, align 8{GLOBAL_MARK}"))
+        elif self.program.structs.contains(name):
+            self.set(register, "0")
+        else:
+            self.fail_with("unknown load source {name} in {self.function.name}")
+
+    ## set a variable or a global.
+    pub fn store(name: String, register: String):
+        if self.float_variables.contains(name):
+            self.statement("store double {self.double(register)}, ptr {self.address(name)}, align 8")
+            return
+        value := self.value(register)
+        mark := if self.variables.contains(name): "" else: GLOBAL_MARK
+        self.statement("store i64 {value}, ptr {self.address(name)}, align 8{mark}")
+        if let kind = self.views.get(name):
+            self.keep_view(name, kind, value)
+
+    ## take a view of the value that a variable was just set to.
+    pub fn keep_view(name: String, kind: Int, value: String):
+        view := self.new_view(kind, value)
+        self.statement("store \{ptr, i64} {view}, ptr %\"w.{name}\", align 8")
+
+    fn new_view(kind: Int, value: String) -> String:
+        return self.instruction("call \{ptr, i64} @pith.{view_reader(kind)}(i64 {value})")
+
+    ## a view of a value: the one kept with the variable it came from, or a new one.
+    pub fn view(kind: Int, value: String) -> String:
+        if let known = self.viewed.get(value):
+            if known.kind == kind:
+                return known.value
+        return self.new_view(kind, value)
+
+    ## the address in a view.
+    pub fn start_of(view: String) -> String:
+        return self.instruction("extractvalue \{ptr, i64} {view}, 0")
+
+    ## the count in a view.
+    pub fn count_of(view: String) -> String:
+        return self.instruction("extractvalue \{ptr, i64} {view}, 1")
+
+    ## the symbol of a function that a value refers to.
+    pub fn function_named(name: String) -> String:
+        if not self.program.functions.contains_key(name):
+            self.fail_with("reference to unknown function {name} in {self.function.name}")
+        return symbol_of(name)

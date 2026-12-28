@@ -13,6 +13,7 @@
 
 import std.bytes as bytes
 import std.runtime.fd as fd
+import std.runtime.standard as standard
 import std.time as time
 from std.bytes import ByteBuffer
 from std.concurrent import Context, BlockingError, blocking_cancelled, blocking_deadline_exceeded, blocking_failed, background
@@ -3024,20 +3025,13 @@ pub struct StdErr:
     pub fd: Int
 
 fn stdio_read_bytes(fd: Int, max_bytes: Int) -> Bytes!:
-    if max_bytes <= 0:
-        return bytes.empty()
-    got := term_read(fd, max_bytes, -1)
-    if got.is_err:
-        return bytes.empty()
-    return got.ok
+    return standard.read(fd, max_bytes, -1) catch bytes.empty()
 
 fn stdio_write_bytes(fd: Int, data: Bytes) -> Int!:
     if data.is_empty():
         return 0
-    n := term_write(fd, data)
-    if n < 0:
-        fail "io: failed writing to fd {fd}"
-    return n
+    return standard.write(fd, data) catch reason:
+        fail "io: failed writing to fd {fd}: {reason}"
 
 # Return a stream handle for the current process's standard input (fd 0).
 pub fn std_in() -> StdIn:

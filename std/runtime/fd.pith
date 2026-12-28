@@ -151,28 +151,12 @@ impl OpenFile:
     ## the last read for `NEXT`. returns how many there were, which is 0 at the end of the
     ## file.
     fn read_into(buffer: bytes.ByteBuffer, count: Int, offset: Int) -> Int!:
-        room := unsafe buffer.room(count)
-        if room.is_null():
-            fail "out of memory"
-        while true:
-            got := unsafe read_once(self.number, room, count, offset)
-            code := if got < 0: c.errno() else: 0
-            if code == 0:
-                unsafe buffer.grew(got)
-                return got
-            if code != EINTR:
-                fail error_text(code)
-        return 0
+        return read_from(self.number, buffer, count, offset)!
 
     ## write some of the `count` bytes at an address, which must be readable. returns how
     ## many, or the error code as a negative number.
     unsafe fn write_some(start: Pointer, count: Int) -> Int:
-        while count > 0:
-            wrote := write(Int32(self.number), start, min(count, LARGEST_CALL))
-            code := if wrote < 0: c.errno() else: 0
-            if code != EINTR:
-                return if code == 0: wrote else: -code
-        return 0
+        return write_to(self.number, start, count)
 
     ## write all of `count` bytes at an address, which must be readable. returns 0, or the
     ## error code.
@@ -191,6 +175,30 @@ unsafe fn read_once(number: Int, into: Pointer, count: Int, offset: Int) -> Int:
     if offset == NEXT:
         return read(Int32(number), into, count)
     return pread(Int32(number), into, count, offset)
+
+## `OpenFile.read_into` for a file that has its number from somewhere else.
+pub fn read_from(number: Int, buffer: bytes.ByteBuffer, count: Int, offset: Int) -> Int!:
+    room := unsafe buffer.room(count)
+    if room.is_null():
+        fail "out of memory"
+    while true:
+        got := unsafe read_once(number, room, count, offset)
+        code := if got < 0: c.errno() else: 0
+        if code == 0:
+            unsafe buffer.grew(got)
+            return got
+        if code != EINTR:
+            fail error_text(code)
+    return 0
+
+## `OpenFile.write_some` for a file that has its number from somewhere else.
+pub unsafe fn write_to(number: Int, start: Pointer, count: Int) -> Int:
+    while count > 0:
+        wrote := write(Int32(number), start, min(count, LARGEST_CALL))
+        code := if wrote < 0: c.errno() else: 0
+        if code != EINTR:
+            return if code == 0: wrote else: -code
+    return 0
 
 ## an open file that tasks can share until one of them closes it.
 pub struct SharedFile:

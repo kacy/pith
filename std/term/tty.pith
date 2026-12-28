@@ -1,10 +1,9 @@
 # std.term.tty — raw terminal access: mode, size, and byte i/o
 #
-# the thin pith face over the six terminal builtins. everything here talks to
-# the controlling terminal directly: raw mode swaps line-editing for byte
-# delivery, size asks the kernel for the window, read waits for bytes with a
-# timeout, and write puts bytes on the screen exactly as given — no newline,
-# no buffering. the higher layers (std.term.input, std.term.session) build the
+# everything here talks to the controlling terminal directly: raw mode swaps
+# line-editing for byte delivery, size asks the kernel for the window, read
+# waits for bytes with a timeout, and write puts bytes on the screen exactly
+# as given: no newline, no buffering. the higher layers (std.term.input, std.term.session) build the
 # event stream and lifecycle on top; programs normally want those, not this.
 #
 #   from std.term.tty import is_tty, raw_enter, restore, write_str
@@ -18,6 +17,15 @@
 # back a working shell. a SIGKILL or a segfault bypasses that hook; `reset`
 # at the shell recovers.
 import std.bytes as bytes
+import std.runtime.standard as standard
+
+extern "c":
+    fn isatty(file: Int32) -> Int32
+
+extern "pith":
+    fn pith_term_raw_enter(file: Int) -> Int
+    fn pith_term_restore() -> Int
+    fn pith_term_size(file: Int) -> Int
 
 # read this much per read call unless the caller asks for less. one terminal
 # burst (a paste, a mouse drag) fits comfortably; anything longer arrives on
@@ -26,25 +34,25 @@ READ_CHUNK := 4096
 
 # is this file descriptor a terminal? 0 is stdin, 1 is stdout.
 pub fn is_tty(fd: Int) -> Bool:
-    return term_is_tty(fd)
+    return fd >= 0 and fd <= 2 and (unsafe isatty(Int32(fd))) == 1
 
 # switch stdin to raw mode: no line buffering, no echo, no signal keys —
 # ctrl-c arrives as byte 3, one keypress per byte. saves the current state
 # the first time so restore() can put it back; calling it twice keeps the
 # original saved state. false when stdin is not a terminal.
 pub fn raw_enter() -> Bool:
-    return term_raw_enter(0)
+    return unsafe pith_term_raw_enter(0) == 1
 
 # put the terminal back the way raw_enter() found it. safe to call any number
 # of times, including when raw mode was never entered.
 pub fn restore() -> Bool:
-    return term_restore(0)
+    return unsafe pith_term_restore() == 1
 
 # the terminal size as (cols, rows). fails when stdout is not a terminal or
 # the kernel cannot say — after a resize signal this is how the new size is
 # learned.
 pub fn size() -> (Int, Int)!:
-    packed := term_size(1)
+    packed := unsafe pith_term_size(1)
     if packed < 0:
         fail "not a terminal"
     return (packed % 65536, packed / 65536)
@@ -55,8 +63,7 @@ pub fn size() -> (Int, Int)!:
 # failure means the terminal is gone (end of file or a read error), and the
 # session is over.
 pub fn read(max: Int, timeout_ms: Int) -> Bytes!:
-    got := term_read(0, max, timeout_ms)!
-    return got
+    return standard.read(0, max, timeout_ms)!
 
 # read with the default chunk size.
 pub fn read_chunk(timeout_ms: Int) -> Bytes!:
@@ -65,10 +72,8 @@ pub fn read_chunk(timeout_ms: Int) -> Bytes!:
 # write bytes to the terminal exactly as given, looping until every byte is
 # out. returns the count written. no newline is appended.
 pub fn write(data: Bytes) -> Int!:
-    n := term_write(1, data)
-    if n < 0:
-        fail "terminal write failed"
-    return n
+    return standard.write(1, data) catch reason:
+        fail "terminal write failed: {reason}"
 
 # write a string's utf-8 bytes to the terminal. the plain-text counterpart of
 # write(); print() is not usable here because it always appends a newline.

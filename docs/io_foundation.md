@@ -221,6 +221,9 @@ If a signal ended the program, the status is 128 plus the signal's number. A pro
 exit with such a status by itself too. To tell the two apart, start it, wait for it, and
 call `child.signal()`, which is `none` when no signal ended it.
 
+`child.wait()` waits for the program to end. `child.try_wait()` doesn't: it is `none` while
+the program runs, and the status after that.
+
 `process.run_shell(text)`, `output_shell(text)` and `start_shell(text)` do go through a
 shell.
 

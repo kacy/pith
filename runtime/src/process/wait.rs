@@ -157,15 +157,15 @@ pub(super) fn poll_until_exit(handle: i64) -> i64 {
     }
 }
 
-/// the number of the signal that ended a child, or 0 when it exited by itself,
-/// still runs, or is unknown.
+/// how a child ended, without waiting for it: its exit code, or 256 plus the
+/// number of the signal that ended it. -1 while it runs, or when it is unknown.
 #[no_mangle]
-pub extern "C" fn pith_process_signal(handle: i64) -> i64 {
+pub extern "C" fn pith_process_status(handle: i64) -> i64 {
     use std::os::unix::process::ExitStatusExt;
 
     let mut handles = crate::sync::lock(process_handles());
     let status = handles.get_mut(&handle).and_then(|entry| entry.child.try_wait().ok()?);
-    status.and_then(|status| status.signal()).map_or(0, i64::from)
+    status.map_or(-1, |status| status.signal().map_or_else(|| exit_code(status), |signal| 256 + i64::from(signal)))
 }
 
 /// Wait for a spawned process to finish, returns exit code

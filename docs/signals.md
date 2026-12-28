@@ -207,6 +207,7 @@ got SIGTERM
 | `wait(ms)` | The next signal, 0 if none came in time, or -1 if you aren't listening |
 | `wait_forever()` | The next signal |
 | `name(signal)` | Its name |
+| `child_ended()` | The signal that comes when a program you started has ended. Its number depends on the system |
 | `raise_self(signal)` | Sends one to this program. Good for tests |
 | `pid()` | This program's process ID |
 

@@ -15,6 +15,9 @@ from std.concurrent import Context, BlockingError, WaitError, blocking_failed, b
 import std.bytes as bytes
 import std.time as time
 
+# what process_status adds to the number of the signal that ended a child.
+ENDED_BY_SIGNAL := 256
+
 # a process command builder with argv, cwd, and env overrides.
 pub struct Command:
     pub program: String
@@ -292,10 +295,19 @@ impl Process:
     # runs. wait() reports a signal as 128 plus its number, which a child can
     # exit with too.
     fn signal() -> Int?:
-        number := process_signal(self.handle.id)
-        if number == 0:
+        status := process_status(self.handle.id)
+        if status < ENDED_BY_SIGNAL:
             return none
-        return number
+        return status - ENDED_BY_SIGNAL
+
+    # the status that wait() would return, or none while the child runs.
+    fn try_wait() -> Int?:
+        status := process_status(self.handle.id)
+        if status < 0:
+            return none
+        if status >= ENDED_BY_SIGNAL:
+            return status - ENDED_BY_SIGNAL + 128
+        return status
 
     fn kill() -> Bool:
         return process_kill(self.handle.id)

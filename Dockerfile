@@ -7,8 +7,7 @@ WORKDIR /src
 COPY . .
 
 RUN cargo build --release --locked && \
-    ./target/release/pith compile compiler/ir_driver.pith compiler/ir_driver && \
-    ./target/release/pith compile compiler/pith_main.pith compiler/pith_main && \
+    ./target/release/pith bootstrap && \
     ./target/release/pith compile backend/llvm/pith/llvm_driver.pith backend/llvm/pith/llvm_driver && \
     ./target/release/pith compile backend/shared/pith/count_checker.pith backend/shared/pith/count_checker
 

@@ -116,13 +116,13 @@ check_case() {
   if ! (cd "$work" && CC="$wrapper" PITH_KEEP_SYMBOLS=1 PITH_RUNTIME_LIB="$runtime_lib" \
       timeout 300 "$pith" build "$name.pith") >/dev/null 2>&1; then
     echo "FAIL $name build"
-    rm -f "$exe" "$exe.o"
+    rm -f "$exe"
     return
   fi
   for backend in $backends; do
     run_case "$work" "$name" "$backend"
   done
-  rm -f "$exe" "$exe.o"
+  rm -f "$exe"
 }
 
 run_case() {

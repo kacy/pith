@@ -43,11 +43,11 @@ build_one() {
   local bin="${out_dir}/${name}"
   local err="${status_dir}/${idx}.err"
   if timeout 120 ./target/release/pith build "$src" -o "$bin" > /dev/null 2> "$err"; then
-    rm -f "${bin}.o" "$err"
+    rm -f "$err"
   else
     printf 'FAIL %s (build)\n' "$name" > "${status_dir}/${idx}.fail"
     head -n 40 "$err" | sed -e 's/^/  /' >> "${status_dir}/${idx}.fail"
-    rm -f "$bin" "${bin}.o" "$err"
+    rm -f "$bin" "$err"
   fi
 }
 

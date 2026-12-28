@@ -34,6 +34,7 @@ cases=(
   tests/leaks/leak_direct_store
   tests/leaks/leak_operand_early_exit
   tests/leaks/leak_void_branch_call
+  tests/leaks/leak_string_append_assign
   tests/leaks/leak_struct_store
   tests/leaks/leak_loop_var_slot
   tests/leaks/leak_binding_shadow_forms

@@ -14,7 +14,6 @@ Use it for things you'd be happy to fix on a Sunday.
   `sets_equal` from `std.collections` (for maps, compare lengths and keys). On
   structs, `==` asks whether they're the same struct, not whether the fields
   match.
-- **`+=` doesn't work on strings.**
 - **Map keys are integers, `String` or `Bytes`.** To key by anything else, make
   a string out of it.
 - **Maps and sets have no order.** It changes every time the program runs. Sort the

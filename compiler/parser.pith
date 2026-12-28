@@ -1703,14 +1703,16 @@ fn parse_block_after(prefix: List[Int]) -> Int:
     mut stmts: List[Int] := prefix
     while not check("dedent") and not check("eof"):
         before := current_token_position
-        stmt := parse_statement()
-        stmts.push(stmt)
+        if looks_like_tuple_binding():
+            parse_tuple_binding(stmts)
+        else:
+            stmts.push(parse_statement())
         if current_token_position == before:
             parser_report_error_here("E242", "parser stalled in block", "")
             stmts.push(add_leaf_with_position("error", "parser stalled in block"))
             advance_token()
         else:
-            expect_statement_end(stmt)
+            expect_statement_end(stmts[stmts.len() - 1])
         begin_statement()
         skip_newlines()
     expect("dedent")
@@ -1889,6 +1891,42 @@ fn looks_like_binding() -> Bool:
             continue
         return false
 
+# whether the statement starts with names in parentheses and a `:=` after them
+fn looks_like_tuple_binding() -> Bool:
+    if not check("lparen"):
+        return false
+    mut i := 1
+    while ["identifier", "underscore", "kw_mut", "comma"].contains(_peek_ahead_kind(i)):
+        i += 1
+    return i > 1 and _peek_ahead_kind(i) == "rparen" and _peek_ahead_kind(i + 1) == "colon_eq"
+
+# `(a, mut b, _) := expr` binds the elements of a tuple. it is a binding of the
+# tuple, under a name made from its place in the file and with the number of
+# elements as a modifier, and then a binding of each named element. all of
+# them go on the end of `stmts`.
+fn parse_tuple_binding(stmts: List[Int]):
+    open := expect("lparen")
+    hidden := "__tuple_{open.line}_{open.column}"
+    mut elements: List[Int] := []
+    mut count := 0
+    while not check("rparen"):
+        modifier := if match_tok("kw_mut"): " mut" else: ""
+        if modifier == "" and match_tok("underscore"):
+            count += 1
+        else:
+            name := expect("identifier")
+            tuple := add_node("ident", hidden, [], name.line, name.column)
+            element := add_node("field_access", "{count}", [tuple], name.line, name.column)
+            elements.push(add_node("binding", name.value + modifier, [element], name.line, name.column))
+            count += 1
+        if not match_tok("comma"):
+            break
+    expect("rparen")
+    expect("colon_eq")
+    value := parse_expression()
+    stmts.push(add_node("binding", "{hidden} of {count}", [value], open.line, open.column))
+    stmts.extend(elements)
+
 fn parse_binding() -> Int:
     mut is_mut := false
     mut is_weak := false
@@ -1937,6 +1975,17 @@ fn parse_expr_stmt_or_assignment() -> Int:
 
     return expr
 
+# the branches from the `elif` at the current token on, as a block that holds an
+# `if` of their own. `if let` has only an `else`, and `if` has no `elif let`, so
+# those branches go under the `else`.
+fn parse_elif_as_else() -> Int:
+    if not enter_nesting():
+        skip_to_line_end()
+        return add_leaf_with_position("error", "max recursion_depth exceeded")
+    rest := parse_if_stmt()
+    recursion_depth -= 1
+    return add_node_at_node("block", "", [rest], rest)
+
 fn parse_if_stmt() -> Int:
     advance_token()
     if check("kw_let"):
@@ -1951,6 +2000,9 @@ fn parse_if_stmt() -> Int:
 
     # elif branches
     while check("kw_elif"):
+        if _peek_ahead_kind(1) == "kw_let":
+            children.push(add_node_with_position("else", "", [parse_elif_as_else()]))
+            return add_node_with_position("if_stmt", "", children)
         advance_token()
         elif_cond := parse_header_expression()
         expect("colon")
@@ -2023,8 +2075,8 @@ fn parse_while_stmt() -> Int:
     mut children: List[Int] := [condition, body]
     return add_node_with_position("while_stmt", "", children)
 
-# if let PATTERN = expr: ... [else: ...] — a one-arm match with an optional
-# else. a bare-binding pattern unwraps an optional subject.
+# if let PATTERN = expr: ... [elif ...: ...] [else: ...] is a one-arm match with an
+# optional else. a bare-binding pattern unwraps an optional subject.
 fn parse_if_let_stmt() -> Int:
     advance_token()
     pattern := parse_pattern()
@@ -2033,7 +2085,9 @@ fn parse_if_let_stmt() -> Int:
     expect("colon")
     then_block := parse_block()
     mut children: List[Int] := [pattern, subject, then_block]
-    if check("kw_else"):
+    if check("kw_elif"):
+        children.push(parse_elif_as_else())
+    elif check("kw_else"):
         advance_token()
         expect("colon")
         children.push(parse_block())

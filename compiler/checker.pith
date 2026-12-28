@@ -19,7 +19,7 @@
 
 from types import TypeInfo, ti_struct, ti_enum, ti_function, ti_optional, ti_result, ti_tuple, ti_list, ti_map, ti_task, add_type_info, set_type_info, register_type_name, register_qualified_type_name, lookup_type_id, lookup_qualified_type_id, lookup_entry_type_id, get_type_info, get_type_name, is_numeric_type, is_integer_type, is_error_type, is_none_type, initialize_type_table, TypeTableSnapshot, take_type_table_snapshot, restore_type_table_snapshot, TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, TID_ERR, TID_NONE, type_text
 from scope import reset_scope_arena, create_scope, binding_is_captured_past, define_binding, define_binding_at, lookup_binding, lookup_binding_index, lookup_binding_decl_node, binding_module_of_decl, lookup_binding_decl_node_in_module, binding_is_module_level, binding_is_local, set_binding_type_at, lookup_binding_owned_by, lookup_binding_index_preferring, binding_type_at, binding_decl_node_at, module_declared_top_level, set_defining_module, is_binding_mutable, get_scope_return_type, is_in_loop_scope, create_function_scope, create_loop_scope, ScopeSnapshot, take_scope_snapshot, restore_scope_snapshot
-from ast import Node, get_node, node_kind, node_value, node_child_count, node_child, append_node_child, from_import_names, from_import_name_aliases, from_import_alias_receiver, unwrap_tail_match, binding_name, strip_generic_params
+from ast import Node, add_node, get_node, node_kind, node_value, node_child_count, node_child, append_node_child, rewrite_node, from_import_names, from_import_name_aliases, from_import_alias_receiver, unwrap_tail_match, binding_name, strip_generic_params
 from errors import Diagnostic, has_errors
 from lexer import int_literal_magnitude
 from checker_modules import module_generic_target_name, module_default_alias, module_import_target_name, split_qualified_name, split_variant_pattern_name
@@ -2939,7 +2939,7 @@ fn check_statement(node_idx: Int, scope_id: Int):
     if node.kind == "binding":
         check_binding_statement(node_idx, scope_id)
     elif node.kind == "assignment":
-        check_assignment(node, scope_id)
+        check_assignment(node_idx, scope_id)
     elif node.kind == "return":
         check_return_statement(node, scope_id)
     elif node.kind == "fail":
@@ -4077,6 +4077,9 @@ fn check_binding_statement(node_idx: Int, scope_id: Int):
         check_weak_binding(node_idx, scope_id, name)
         return
     note_nested_binding_name(name, node_idx, scope_id)
+    if node.value.contains(" of "):
+        check_tuple_binding(node_idx, scope_id)
+        return
     # children: [type_expr?, value_expr]
     # if 2 children -> first is type annotation, second is value
     # if 1 child -> no annotation, child is value
@@ -4144,6 +4147,27 @@ fn check_binding_statement(node_idx: Int, scope_id: Int):
             if gbase != "":
                 report_error_at(node.children[0], "E262", "cannot infer the type arguments of generic enum '" + gbase + "' from this constructor; annotate the binding")
 
+# the binding of the whole tuple in `(a, b) := expr`, whose value the parser
+# writes as the hidden name and the number of names on the left
+# (parse_tuple_binding). a value that does not fit is reported here once, and
+# the names are left without a type.
+fn check_tuple_binding(node_idx: Int, scope_id: Int):
+    node := get_node(node_idx)
+    name := extract_binding_name(node.value)
+    count := node.value.substring(name.len() + 4, node.value.len())
+    mut val_type := c_check_expr(node.children[0], scope_id)
+    if is_error_type(val_type) == false:
+        info := get_type_info(val_type)
+        if info.kind != "tuple":
+            report_error("E228", "a binding of {count} names in parentheses needs a tuple, got " + type_text(val_type))
+            val_type = TID_ERR
+        elif info.elements.len().to_string() != count:
+            report_error("E213", "the binding has {count} names, but the tuple has {info.elements.len()} elements")
+            val_type = TID_ERR
+        else:
+            c_set_expr_type(node_idx, val_type)
+    define_binding_at(scope_id, name, val_type, false, node_idx)
+
 # `weak name := expr` holds its struct target without keeping it alive.
 # the binding's type is the optional of the target's type — every read
 # yields the target, or none once it has been reclaimed — mirroring a
@@ -4171,13 +4195,15 @@ fn check_weak_binding(node_idx: Int, scope_id: Int, name: String):
 # assignment statement
 # ---------------------------------------------------------------
 
-fn check_assignment(node: Node, scope_id: Int):
+fn check_assignment(node_idx: Int, scope_id: Int):
+    node := get_node(node_idx)
     # node.value is the operator: "=", "+=", "-=", "*=", "/="
     # children[0] is target, children[1] is value
     if node.children.len() < 2:
         return
+    mut op := node.value
     target_idx := node.children[0]
-    value_idx := node.children[1]
+    mut value_idx := node.children[1]
     target_node := get_node(target_idx)
     # check target mutability
     if target_node.kind == "ident":
@@ -4191,10 +4217,18 @@ fn check_assignment(node: Node, scope_id: Int):
             report_error_with_fix("E269", "cannot assign to '" + target_node.value + "' inside a closure: a closure captures a copy, so the variable outside would not change", "return the new value from the closure, or keep the state in a struct field or a collection the closure can update")
             return
     mut target_type := c_check_expr(target_idx, scope_id)
-    if node.value == "=":
+    # `s += x` on a string variable becomes `s = s + x`, which the emitter
+    # already appends in place. a field or an element keeps the `+=`, so what
+    # it is reached through is evaluated once.
+    if op == "+=" and target_type == TID_STRING and target_node.kind == "ident":
+        read := add_node("ident", target_node.value, [], target_node.line, target_node.col)
+        op = "="
+        value_idx = add_node("binary", "add", [read, value_idx], node.line, node.col)
+        rewrite_node(node_idx, op, [target_idx, value_idx])
+    if op == "=":
         note_literal_target(value_idx, target_type)
     val_type := c_check_expr(value_idx, scope_id)
-    if node.value == "=" and is_error_type(target_type):
+    if op == "=" and is_error_type(target_type):
         target_type = type_open_target(target_idx, value_idx, val_type, scope_id)
     if target_node.kind == "field_access" and target_node.children.len() >= 1:
         note_field_write(c_get_expr_type(target_node.children[0]), target_node.value, target_idx)
@@ -4243,7 +4277,6 @@ fn check_assignment(node: Node, scope_id: Int):
                     return
     if is_error_type(target_type):
         return
-    op := node.value
     # these two accept a value the target can be built from, which is a plain
     # assignment's question. a compound assignment asks a different one: it
     # reads the target, applies an operator and writes it back, so an optional
@@ -4268,8 +4301,10 @@ fn check_assignment(node: Node, scope_id: Int):
                 report_error_at(value_idx, "E200", "type mismatch: expected " + type_text(target_type) + ", got " + type_text(val_type))
     else:
         # compound assignment: +=, -=, *=, /=
-        if is_numeric_type(target_type) == false:
-            report_error("E217", "operator " + op + " requires numeric type, got " + type_text(target_type))
+        joins_text := op == "+=" and target_type == TID_STRING
+        if is_numeric_type(target_type) == false and not joins_text:
+            accepted := if op == "+=": "a number or a String" else: "a number"
+            report_error("E217", "operator {op} needs {accepted}, got " + type_text(target_type))
         elif target_type != val_type:
             report_error_at(value_idx, "E200", "type mismatch: expected " + type_text(target_type) + ", got " + type_text(val_type))
 
@@ -5175,6 +5210,8 @@ fn check_binary_expression(node: Node, scope_id: Int) -> Int:
         if left == tid_string:
             if right == tid_string:
                 return tid_string
+            report_error_with_fix("E217", "operator + joins a String with another String, got " + type_text(right), "put the value in the text, as in \"{{value}}\"")
+            return TID_ERR
 
     # arithmetic operators: add, sub, mul, div, mod
     if op == "add":

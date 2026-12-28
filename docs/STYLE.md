@@ -255,8 +255,9 @@ for chunk in chunks:
 counts[key] += 1
 ```
 
-Compound assignment does not work on strings (E217), so write `s = s + ...`
-or use `io.string_buffer()` in a loop.
+`+=` also adds text to the end of a string. A variable or a field grows in
+place, so it is fine in a loop. An element of a list or a map is copied each
+time: build long text in a variable and store it once.
 
 Name the fields when you build a struct whose fields share a type, or one that
 takes booleans. A reader should not have to open the declaration to know which

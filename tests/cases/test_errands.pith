@@ -1,0 +1,84 @@
+# pith code that the runtime runs on a thread of its own, away from the other tasks
+
+import std.runtime.errand as errand
+import std.runtime.files as files
+
+extern "c":
+    fn usleep(microseconds: UInt32) -> Int32
+
+struct Note:
+    text: String
+
+struct Counted:
+    label: String
+    seen: List[String]
+
+impl Drop for Counted:
+    fn drop():
+        self.seen.push(self.label)
+
+threadlocal mut notes: List[String] := []
+
+# what an errand makes, changes and drops belongs to the task
+fn in_a_task(number: Int) -> Int:
+    notes.push("task {number}")
+    held := [Note("a{number}"), Note("b{number}")]
+    seen: List[String] := []
+    made := errand.run(fn() -> List[Note]:
+        notes.push("errand {number}")
+        gone := Counted("gone {number}", seen)
+        held.push(Note("{gone.label}!"))
+        unsafe usleep(200)
+        return held.map(fn(note: Note) => Note(note.text + "+"))
+    )
+    texts := made.map(fn(note: Note) => note.text).join(" ")
+    assert_eq(texts, "a{number}+ b{number}+ gone {number}!+")
+    assert_eq(notes.join(" "), "task {number} errand {number}")
+    assert_eq(seen.join(" "), "gone {number}")
+    return held.len()
+
+fn reads(path: String) -> Int:
+    # an errand can wait for calls that would move to another thread otherwise
+    return errand.run(fn() => (read_file(path) catch "").len())
+
+fn fails() -> Int!:
+    return errand.run(fn() -> Int!:
+        fail "no luck"
+    )!
+
+fn sleeps() -> Int:
+    return errand.run(fn() -> Int:
+        unsafe usleep(20000)
+        return 1
+    )
+
+fn ticks(done: AtomicInt) -> Int:
+    mut count := 0
+    while done.load() == 0:
+        sleep(1)
+        count += 1
+    return count
+
+fn main():
+    print("{errand.run(fn() => 1 + 1)} {fails() catch -1}")
+    mut tasks: List[Task[Int]] := []
+    for number in 0..200:
+        tasks.push(spawn in_a_task(number))
+    mut total := 0
+    for task in tasks:
+        total += await task
+    print("{total} {notes.len()}")
+    path := "/etc/passwd"
+    print("{(await spawn reads(path)) == files.file_size(path)}")
+
+    # many of them at once hold up no other task
+    done := AtomicInt(0)
+    ticking := spawn ticks(done)
+    mut sleeping: List[Task[Int]] := []
+    for _ in 0..200:
+        sleeping.push(spawn sleeps())
+    mut slept := 0
+    for task in sleeping:
+        slept += await task
+    done.store(1)
+    print("{slept} {await ticking >= 3}")

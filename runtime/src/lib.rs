@@ -22,7 +22,7 @@
 //!   [`host_fs`] (files + `env_overlay`), [`process`], [`signals`],
 //!   [`terminal`], [`platform`].
 //! - **Stdlib Native Kernels**: [`json`], [`hash_blocks`], [`crypto`],
-//!   [`argon2`], [`blake2b`], [`encoding`], [`zstd_codec`].
+//!   [`encoding`], [`zstd_codec`].
 //! - **Test Runner**: [`test_harness`] (`pith test` fork-per-test assertions).
 //!
 //! Every `#[no_mangle] extern "C"` entrypoint is checked 1:1 against
@@ -136,8 +136,6 @@ pub mod signals;
 pub mod terminal;
 
 // --- Stdlib Native Kernels ---
-pub mod argon2;
-pub mod blake2b;
 pub mod crypto;
 pub mod encoding;
 pub mod hash_blocks;

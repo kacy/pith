@@ -1,0 +1,52 @@
+# aliases of every kind of type, declared in another module and used for locals,
+# fields, parameters and results. the program reads a value of the wrong shape, or
+# never gives it up, when the emitter doesn't know what an alias stands for.
+import alias_shapes as shapes
+from alias_shapes import Color, Made, Make, Maybe, Paint, Pair, Point, Spot, Spots
+
+struct Holder:
+    spots: Spots
+    pair: Pair
+    maybe: Maybe
+    make: Make
+    dotted: shapes.Spots
+
+fn first[T](xs: List[T]) -> T:
+    return xs[0]
+
+fn pair(n: Int) -> Pair:
+    p: Pair := ("p{n}", n)
+    return p
+
+fn maybe(n: Int) -> Maybe:
+    m: Maybe := if n == 1: none else: "m{n}"
+    return m
+
+fn made(n: Int) -> Made:
+    if n == 1:
+        fail "bad"
+    return "made{n}"
+
+fn paint(p: Paint) -> String:
+    return match p:
+        Color.Red => "red"
+        Color.Named(s) => s
+
+fn work(n: Int) -> String:
+    a: Spot := Point(n, "a{n}")
+    make: Make := fn(i: Int) => "f{n}{i}"
+    h := Holder([a], pair(n), maybe(n), make, shapes.spots(n))
+    t := shapes.table(n)
+    d: shapes.T := {"q": "z{n}"}
+    call := h.make
+    maybe_name := h.maybe.unwrap_or("none")
+    named := paint(Color.Named("c{n}"))
+    made_name := made(n) catch "caught"
+    firsts := first(["x{n}"])
+    k := t["k"]
+    q := d["q"]
+    return "{a.name} {h.spots[0].name} {h.pair.0} {maybe_name} {call(3)} {h.dotted[0].name} {k} {q} {made_name} {named} {firsts}"
+
+fn main():
+    for i in 0..3:
+        print(work(i))

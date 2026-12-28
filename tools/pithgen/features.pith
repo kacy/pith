@@ -1,0 +1,74 @@
+# features.pith - which parts of the language a generated program uses
+
+from rng import Rng
+
+pub struct Features:
+    ## main and up to two helper modules
+    pub module_count: Int
+    pub generic_structs: Bool = false
+    ## a generic struct with a field of its own type
+    pub self_reference: Bool = false
+    ## and one with an optional of its type parameter
+    pub optional_parameter: Bool = false
+    pub enums: Bool = false
+    pub interfaces: Bool = false
+    ## an interface whose associated type is an enum
+    pub enum_item: Bool = false
+    ## and one with a method that returns an optional of it
+    pub optional_item: Bool = false
+    ## a generic function that takes any type with the interface
+    pub interface_bound: Bool = false
+    pub generic_functions: Bool = false
+    pub optionals: Bool = false
+    pub collections: Bool = false
+    pub closures: Bool = false
+    pub concurrency: Bool = false
+    pub spawn_generic: Bool = false
+    pub spawn_closure: Bool = false
+    ## functions and enum variants reached through a module's alias
+    pub aliases: Bool = false
+    pub bare_variant_alias: Bool = false
+    pub weak_references: Bool = false
+    pub results: Bool = false
+    ## a generic function in a helper module that uses that module's own types
+    pub cross_generic: Bool = false
+    pub ownership: Bool = false
+
+## choose what a program has in it. the odds favor the combinations that have broken
+## before: generics, optionals, several modules and enum payloads.
+pub fn choose_features(rng: Rng) -> Features:
+    chosen := Features(module_count: 1 + rng.weighted([45, 35, 20]))
+    chosen.generic_structs = rng.chance(55)
+    if chosen.generic_structs:
+        chosen.self_reference = rng.chance(45)
+        chosen.optional_parameter = rng.chance(55)
+    chosen.enums = rng.chance(75)
+    chosen.interfaces = rng.chance(35)
+    if chosen.interfaces:
+        chosen.enum_item = rng.chance(55)
+        chosen.optional_item = rng.chance(60)
+        chosen.interface_bound = rng.chance(45)
+    chosen.generic_functions = rng.chance(60)
+    chosen.optionals = rng.chance(80)
+    chosen.collections = rng.chance(60)
+    chosen.closures = rng.chance(40)
+    chosen.concurrency = rng.chance(35)
+    if chosen.concurrency:
+        chosen.spawn_generic = rng.chance(35)
+        chosen.spawn_closure = rng.chance(35)
+    if chosen.module_count > 1:
+        chosen.aliases = rng.chance(70)
+        chosen.bare_variant_alias = chosen.aliases and rng.chance(50)
+        chosen.cross_generic = rng.chance(60)
+    if chosen.enum_item or chosen.bare_variant_alias or chosen.cross_generic:
+        chosen.enums = true
+    chosen.weak_references = rng.chance(25)
+    chosen.results = rng.chance(30)
+    # the sanitizer hunt is about these shapes, so most programs have some
+    chosen.ownership = rng.chance(85)
+    # no program should be next to empty
+    major := [chosen.generic_structs, chosen.enums, chosen.interfaces, chosen.generic_functions, chosen.collections, chosen.concurrency]
+    if major.filter(fn(used: Bool) => used).len() < 2:
+        chosen.enums = true
+        chosen.collections = true
+    return chosen

@@ -1,0 +1,114 @@
+# type_aliases.pith: writes each use of a type alias as the type it stands for
+#
+# the checker sees through an alias by type id, but the emitter reads the types
+# that the source writes. an alias from another module was a name it didn't know,
+# so a local, a field or a parameter of that type was never released, or was read
+# as something else. this pass runs after checking and before anything is emitted.
+#
+# type_names.pith has given each type a name of its own by then, so an alias is
+# known by its name alone, in every module.
+
+from ast import Node, from_import_alias_receiver, get_node, parse_import_spec, replace_node, set_node_value, unwrap_pub
+
+struct Alias:
+    # the node of the type it stands for, and what it takes to read it
+    target: Int
+    receivers: Set[String]
+    is_expanded: Bool = false
+
+mut aliases: Map[String, Alias] := {}
+
+# what a type name can mean at one place in a module.
+struct Scope:
+    # the names that stand for an imported module before a dot
+    receivers: Set[String]
+    # the type parameters and associated types, which are never aliases
+    parameters: List[String] = []
+    # inside the type of an alias. any module may take a copy of it, so a type
+    # there is named without its module, which only this module may import
+    is_shared: Bool = false
+
+## replace every use of an alias in the modules at `roots`.
+pub fn expand_type_aliases(roots: List[Int]):
+    aliases = {}
+    for root in roots:
+        children := get_node(root).children
+        for child in children:
+            node := get_node(unwrap_pub(child))
+            if node.kind == "type_alias":
+                aliases[node.value] = Alias(node.children[0], import_names(children))
+    if aliases.len() == 0:
+        return
+    for _name, alias in aliases:
+        expand_target(alias)
+    for root in roots:
+        children := get_node(root).children
+        scope := Scope(import_names(children))
+        for child in children:
+            if get_node(unwrap_pub(child)).kind != "type_alias":
+                expand(child, scope)
+
+fn import_names(children: List[Int]) -> Set[String]:
+    mut names: Set[String] := {}
+    for child in children:
+        spec := parse_import_spec(child)
+        if spec.kind == "import":
+            names.add(spec.alias)
+        for alias in spec.name_aliases:
+            if alias.len() > 0:
+                names.add(from_import_alias_receiver(alias))
+    return names
+
+fn expand_target(alias: Alias):
+    if not alias.is_expanded:
+        alias.is_expanded = true
+        expand(alias.target, Scope(alias.receivers, [], true))
+
+fn expand(idx: Int, outer: Scope):
+    node := get_node(idx)
+    if node.kind == "type" or node.kind == "generic_type":
+        name := outer.type_name(node.value)
+        if aliases.contains_key(name) and not outer.parameters.contains(name):
+            expand_target(aliases[name])
+            target := get_node(aliases[name].target)
+            replace_node(idx, target.kind, target.value, target.children)
+            return
+        if outer.is_shared:
+            set_node_value(idx, name)
+    scope := outer.inside(node)
+    if node.type_args >= 0:
+        expand(node.type_args, scope)
+    for child in node.children:
+        expand(child, scope)
+
+impl Scope:
+    # `name` without the module that it is written with.
+    fn type_name(name: String) -> String:
+        dot := name.last_index_of(".")
+        if dot > 0 and self.receivers.contains(name.substring(0, dot)):
+            return name.substring(dot + 1, name.len())
+        return name
+
+    # this scope with the type parameters and associated types of `node`.
+    fn inside(node: Node) -> Scope:
+        mut parameters := impl_parameters(node)
+        for child in node.children:
+            kind := get_node(child).kind
+            if kind == "generic_param" or kind == "assoc_type" or kind == "assoc_type_bind":
+                parameters.push(get_node(child).value)
+        if parameters.len() == 0:
+            return self
+        parameters.extend(self.parameters)
+        return Scope(self.receivers, parameters, self.is_shared)
+
+# the type parameters of an impl, which only its target names: the `T` of
+# `impl Box[T]` and of `impl Shape for Box[T]`.
+fn impl_parameters(node: Node) -> List[String]:
+    if node.kind != "impl_decl":
+        return []
+    mut target := get_node(node.children[0])
+    if node.children.len() > 1 and get_node(node.children[1]).kind == "for_type":
+        target = get_node(get_node(node.children[1]).children[0])
+    if target.kind != "generic_type":
+        return []
+    return target.children.map(fn(argument: Int) => get_node(argument).value)

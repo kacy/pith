@@ -1,0 +1,222 @@
+# branch_values.pith - the types and the values of the branch functions
+#
+# a branch function gives a string, a list or a struct that is new, that is `none`, or
+# that is part of something else. most of them come out of a `BPack`, which has a field
+# of each type.
+
+from std.collections import find_index
+from values import Env, Value
+
+## the declarations that every program with branch functions has. each `bshow` makes
+## garbage before it reads its argument, so a value that was freed too early shows up
+## as other text.
+pub HELPERS := [
+    "",
+    "struct BInner:",
+    "    text: String",
+    "",
+    "enum BSlot:",
+    "    Empty",
+    "    Text(String)",
+    "    Maybe(String?)",
+    "",
+    "struct BPack:",
+    "    maybe: String?",
+    "    empty: String?",
+    "    inner: BInner?",
+    "    names: List[String]?",
+    "    text: String",
+    "    pair: (String?, Int)",
+    "    count: Int?",
+    "    slot: BSlot",
+    "",
+    "fn bmake(tag: String, n: Int) -> BPack:",
+    "    slot := match n:",
+    "        1 => BSlot.Empty",
+    "        2 => BSlot.Text(\"slot-{{tag}}-{{n}}-on-the-heap\")",
+    "        _ => BSlot.Maybe(\"deep-{{tag}}-{{n}}-on-the-heap\")",
+    "    return BPack(\"maybe-{{tag}}-{{n}}-on-the-heap\", none, BInner(\"inner-{{tag}}-{{n}}-on-the-heap\"), [\"name-{{tag}}-{{n}}-on-the-heap\"], \"text-{{tag}}-{{n}}-on-the-heap\", (\"pair-{{tag}}-{{n}}-on-the-heap\", n), n, slot)",
+    "",
+    "fn bload(tag: String, n: Int) -> BPack!:",
+    "    if n < 0:",
+    "        fail \"no pack {{tag}} {{n}}\"",
+    "    return bmake(tag, n)",
+    "",
+    "fn bjunk() -> Int:",
+    "    mut packs: List[BPack] := []",
+    "    for i in 0..12:",
+    "        packs.push(bmake(\"junk\", 100 + i))",
+    "    return packs.len()",
+    "",
+    "fn bpass_s(v: String?) -> String?:",
+    "    return v",
+    "",
+    "fn bpass_i(v: BInner?) -> BInner?:",
+    "    return v",
+    "",
+    "fn bpass_l(v: List[String]?) -> List[String]?:",
+    "    return v",
+    "",
+    "fn bpass_n(v: Int?) -> Int?:",
+    "    return v",
+    "",
+    "fn bpass_t(v: String) -> String:",
+    "    return v",
+    "",
+    "fn bpass_p(v: (String?, Int)) -> (String?, Int):",
+    "    return v",
+    "",
+    "fn bpass_k(v: BPack) -> BPack:",
+    "    return v",
+    "",
+    "fn bshow_s(v: String?) -> String:",
+    "    bjunk()",
+    "    return v.unwrap_or(\"none\")",
+    "",
+    "fn bshow_i(v: BInner?) -> String:",
+    "    bjunk()",
+    "    return v.unwrap_or(BInner(\"none\")).text",
+    "",
+    "fn bshow_l(v: List[String]?) -> String:",
+    "    bjunk()",
+    "    return v.unwrap_or([\"none\"]).join(\"|\")",
+    "",
+    "fn bshow_n(v: Int?) -> String:",
+    "    bjunk()",
+    "    return \"{{v.unwrap_or(-7)}}\"",
+    "",
+    "fn bshow_t(v: String) -> String:",
+    "    bjunk()",
+    "    return v",
+    "",
+    "fn bshow_p(v: (String?, Int)) -> String:",
+    "    bjunk()",
+    "    return \"{{v.0.unwrap_or(\"none\")}}/{{v.1}}\"",
+    "",
+    "fn bshow_k(v: BPack) -> String:",
+    "    bjunk()",
+    "    return \"{{v.text}} {{v.maybe.unwrap_or(\"none\")}}\""
+]
+
+## the fields of a `BPack`, in order.
+PACK_FIELDS := ["maybe", "empty", "inner", "names", "text", "pair", "count", "slot"]
+
+## the type of a branch function's value.
+pub enum Result:
+    OptionalText
+    ## a `BInner?`, with the text in it as its value
+    OptionalInner
+    ## a `List[String]?`, with its only element as its value
+    OptionalList
+    OptionalInt
+    Text
+    ## a `(String?, Int)`
+    Pair
+    Pack
+
+pub ALL_RESULTS := [
+    Result.OptionalText,
+    Result.OptionalInner,
+    Result.OptionalList,
+    Result.OptionalInt,
+    Result.Text,
+    Result.Pair,
+    Result.Pack
+]
+
+## how much the code of an expression says about its type.
+pub enum Says:
+    ## `none`, or a tuple with one
+    Nothing
+    ## the type in an optional
+    Inside
+    All
+
+## an expression, its value, and what it says about its type.
+pub struct Branch:
+    pub code: String
+    pub says: Says
+    pub value: fn(Env) -> Value
+
+impl Result:
+    ## the type as the program spells it.
+    pub fn name() -> String:
+        return match self:
+            Result.OptionalText => "String?"
+            Result.OptionalInner => "BInner?"
+            Result.OptionalList => "List[String]?"
+            Result.OptionalInt => "Int?"
+            Result.Text => "String"
+            Result.Pair => "(String?, Int)"
+            Result.Pack => "BPack"
+
+    ## what the names of the helpers for this type end in.
+    pub fn letter() -> String:
+        return match self:
+            Result.OptionalText => "s"
+            Result.OptionalInner => "i"
+            Result.OptionalList => "l"
+            Result.OptionalInt => "n"
+            Result.Text => "t"
+            Result.Pair => "p"
+            Result.Pack => "k"
+
+    ## whether `none` is a value of this type.
+    pub fn is_optional() -> Bool:
+        return self.name().ends_with("?")
+
+    ## what the `bshow` helper for this type prints for a value.
+    pub fn shown(value: Value) -> String:
+        return match self:
+            Result.Pair => "{Result.OptionalText.shown(value.parts()[0])}/{value.parts()[1].shown()}"
+            Result.Pack => "{field_of(value, "text").shown()} {field_of(value, "maybe").shown()}"
+            Result.OptionalInt => if value.is_absent(): "-7" else: value.shown()
+            _ => if value.is_absent(): "none" else: value.shown()
+
+## what some branches of one expression say together. one of them can say that the value
+## is an optional, and another what is in it.
+pub fn said_by(branches: List[Branch]) -> Says:
+    all := branches.map(fn(branch: Branch) => branch.says)
+    if all.contains(Says.All) or all.contains(Says.Inside) and all.contains(Says.Nothing):
+        return Says.All
+    return if all.contains(Says.Inside): Says.Inside else: Says.Nothing
+
+## a string that the program makes at run time.
+pub fn heap_text(stem: String, number: Int) -> Value:
+    return Value.Text("{stem}-{number}-on-the-heap")
+
+## what `bmake` gives.
+pub fn pack(tag: String, number: Int) -> Value:
+    slot := match number:
+        1 => Value.Variant(0, [])
+        2 => Value.Variant(1, [heap_text("slot-{tag}", number)])
+        _ => Value.Variant(2, [heap_text("deep-{tag}", number)])
+    return Value.Record([
+        heap_text("maybe-{tag}", number),
+        Value.Absent,
+        heap_text("inner-{tag}", number),
+        heap_text("name-{tag}", number),
+        heap_text("text-{tag}", number),
+        Value.Record([heap_text("pair-{tag}", number), Value.Number(number)]),
+        Value.Number(number),
+        slot
+    ])
+
+## a field of a `BPack`.
+pub fn field_of(pack: Value, name: String) -> Value:
+    place := find_index(PACK_FIELDS, fn(known: String) => known == name)
+    return pack.parts()[place.value()]
+
+test "values are shown as the helpers print them":
+    kept := pack("keep", 2)
+    assert_eq(Result.Pack.shown(kept), "text-keep-2-on-the-heap maybe-keep-2-on-the-heap")
+    assert_eq(Result.Pair.shown(field_of(kept, "pair")), "pair-keep-2-on-the-heap/2")
+    assert_eq(Result.OptionalText.shown(field_of(kept, "empty")), "none")
+    assert_eq(Result.OptionalInt.shown(Value.Absent), "-7")
+
+test "a missing value and a plain one say the type together":
+    nothing := Branch("none", Says.Nothing, fn(env: Env) => Value.Absent)
+    inside := Branch("1", Says.Inside, fn(env: Env) => Value.Number(1))
+    assert(said_by([nothing, nothing]) == Says.Nothing)
+    assert(said_by([inside, inside]) == Says.Inside)
+    assert(said_by([inside, nothing]) == Says.All)

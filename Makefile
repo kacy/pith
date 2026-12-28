@@ -958,13 +958,14 @@ fuzz-runtime-check:
 # every one checks, builds, and runs to its final marker — checked means
 # buildable means runnable. the seed range is fixed and known clean, so
 # any finding is a regression in the checker, the emitter, or the
-# runtime's ownership paths. use tooling/pithgen directly for open-ended
+# runtime's ownership paths. use tools/pithgen directly for open-ended
 # hunts and wider ranges.
 pithgen-check: build self-host self-host-ir-driver count-checker
 	@echo "--- pithgen check (typed programs, fixed seeds, deterministic) ---"
-	@cargo build --release --quiet --manifest-path tooling/pithgen/Cargo.toml
+	@for f in $$(grep -l '^test "' tools/pithgen/*.pith); do ./target/release/pith test $$f > /dev/null || exit 1; done
+	@./target/release/pith build tools/pithgen/pithgen.pith > /dev/null
 	@rm -rf .pith-build/pithgen-check
-	@tooling/pithgen/target/release/pithgen run --seeds 0..150 \
+	@tools/pithgen/pithgen run --seeds 0..150 \
 		--pith ./target/release/pith --out "$(CURDIR)/.pith-build/pithgen-check" \
 		--fail-on-findings
 
@@ -974,7 +975,7 @@ pithgen-check: build self-host self-host-ir-driver count-checker
 # cstring header probe aside), a crash, or a divergence between the settings.
 # PITHGEN_CC names a linker wrapper that adds the sanitizer runtime and
 # PITHGEN_RUNTIME_LIB an asan-built libpith_runtime.a (see
-# tooling/pithgen/README.md); they reach the generated programs' builds as CC
+# tools/pithgen/README.md); they reach the generated programs' builds as CC
 # and PITH_RUNTIME_LIB. they have their own names because a plain CC or
 # PITH_RUNTIME_LIB would also reach the prerequisite builds here and link the
 # compiler itself against the asan runtime. this is not part of the
@@ -984,10 +985,10 @@ pithgen-check: build self-host self-host-ir-driver count-checker
 pithgen-sanitize: build self-host self-host-ir-driver count-checker
 	@echo "--- pithgen sanitize (asan matrix over freelist and green) ---"
 	@test -n "$(PITHGEN_CC)" -a -n "$(PITHGEN_RUNTIME_LIB)" || { echo "set PITHGEN_CC to an asan linker wrapper and PITHGEN_RUNTIME_LIB to an asan-built libpith_runtime.a"; exit 2; }
-	@cargo build --release --quiet --manifest-path tooling/pithgen/Cargo.toml
+	@./target/release/pith build tools/pithgen/pithgen.pith > /dev/null
 	@rm -rf .pith-build/pithgen-sanitize
 	@CC="$(PITHGEN_CC)" PITH_RUNTIME_LIB="$(PITHGEN_RUNTIME_LIB)" PITH_KEEP_SYMBOLS=1 \
-		tooling/pithgen/target/release/pithgen run \
+		tools/pithgen/pithgen run \
 		--sanitize --seeds $${PITHGEN_SEEDS:-0..200} $(PITHGEN_FLAGS) \
 		--pith ./target/release/pith --out "$(CURDIR)/.pith-build/pithgen-sanitize"
 
@@ -997,9 +998,9 @@ pithgen-sanitize: build self-host self-host-ir-driver count-checker
 # PITHGEN_FLAGS as above.
 pithgen-leak: build self-host self-host-ir-driver count-checker
 	@echo "--- pithgen leak (ownership shapes in rounds, peak rss at two counts) ---"
-	@cargo build --release --quiet --manifest-path tooling/pithgen/Cargo.toml
+	@./target/release/pith build tools/pithgen/pithgen.pith > /dev/null
 	@rm -rf .pith-build/pithgen-leak
-	@tooling/pithgen/target/release/pithgen run \
+	@tools/pithgen/pithgen run \
 		--leak --seeds $${PITHGEN_SEEDS:-0..100} $(PITHGEN_FLAGS) \
 		--pith ./target/release/pith --out "$(CURDIR)/.pith-build/pithgen-leak"
 

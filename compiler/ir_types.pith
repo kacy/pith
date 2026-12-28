@@ -9,28 +9,15 @@ from checker import c_get_expr_type, c_is_interface_value_type
 from types import TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, TypeInfo, get_type_info, get_type_name, lookup_declared_type_id, lookup_type_id
 from ir_ast_helpers import ir_unwrap_pub_node
 from ir_metadata import ir_is_float_returning_func, ir_is_bool_returning_func, ir_is_int_returning_func, ir_is_string_returning_func, ir_is_bytes_returning_func, ir_is_list_returning_func, ir_is_list_string_returning_func, ir_is_string_returning_method
-from ir_state import ir_type_aliases, ir_type_alias_nodes, ir_struct_names, ir_struct_field_lookup, ir_struct_field_index_lookup, ir_struct_decl_nodes, ir_struct_field_default_nodes, ir_struct_drop_symbols, ir_boxed_enums, ir_enum_payload_kinds, ir_enum_variant_lists, ir_generic_enum_eq_tids, ir_is_decl_tparam, ir_dtor_memo, ir_func_returns, ir_impl_method_specializations, ir_assoc_bindings, ir_var_types, ir_global_kinds, ir_local_sym, ir_used_enum_eqs
+from ir_state import ir_struct_names, ir_struct_field_lookup, ir_struct_field_index_lookup, ir_struct_decl_nodes, ir_struct_field_default_nodes, ir_struct_drop_symbols, ir_boxed_enums, ir_enum_payload_kinds, ir_enum_variant_lists, ir_generic_enum_eq_tids, ir_is_decl_tparam, ir_dtor_memo, ir_func_returns, ir_impl_method_specializations, ir_assoc_bindings, ir_var_types, ir_global_kinds, ir_local_sym, ir_used_enum_eqs
 
 # ===========================================================================
 # Type alias, hint, retkind, and checked-tid translation
 # ===========================================================================
 
-## the type node an annotation stands for, following type aliases up to 16 hops.
-pub fn ir_alias_target_node(type_idx: Int) -> Int:
-    mut idx := type_idx
-    mut hops := 0
-    while idx >= 0 and hops < 16:
-        tn := get_node(idx)
-        if tn.kind != "type" or not ir_type_alias_nodes.contains_key(tn.value):
-            return idx
-        idx = ir_type_alias_nodes[tn.value]
-        hops += 1
-    return idx
-
-## resolve a written type name through aliases and the struct table to an emission kind.
+## resolve a written type name through the struct table to an emission kind.
 pub fn ir_resolve_type_hint(type_name: String) -> String:
-    mut resolved := ir_type_aliases.get_default(type_name, type_name)
-    resolved = resolved.strip_prefix("opaque:").unwrap_or(resolved)
+    resolved := type_name.strip_prefix("opaque:").unwrap_or(type_name)
     if resolved == "String":
         return "string"
     if resolved == "Bytes":
@@ -408,7 +395,7 @@ pub fn ir_struct_field_type_name(struct_name: String, field_name: String) -> Str
 
 ## resolve a type annotation AST node without generic substitution.
 pub fn ir_resolve_plain_type_node(type_idx: Int) -> String:
-    type_node := get_node(ir_alias_target_node(type_idx))
+    type_node := get_node(type_idx)
     if type_node.kind == "type":
         return ir_resolve_type_hint(type_node.value)
     if type_node.kind == "generic_type":

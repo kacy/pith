@@ -11,8 +11,8 @@ from ir_ast_helpers import ir_binding_name, ir_is_binding_kind, ir_unwrap_pub_ch
 from ir_common import ir_base_decl_name
 from ir_metadata import ir_builtin_result_ok_kind, ir_builtin_result_retkind, ir_is_bool_returning_method, ir_is_pair_builtin_name, ir_method_emit_name
 from ir_builder import ir_emit, ir_label, ir_reg
-from ir_state import ir_active_fn_bindings, ir_active_generic_concrete_types, ir_active_generic_params, ir_all_module_paths, ir_all_module_roots, ir_assoc_bindings, ir_closure_return_kinds, ir_current_arc_func, ir_current_impl_subst_args, ir_current_impl_subst_params, ir_current_impl_type, ir_enum_variant_lists, ir_exact_int_arith, ir_func_result_ok_kinds, ir_func_returns, ir_generic_decl_indices, ir_generic_method_owners, ir_global_map_value_types, ir_impl_method_owner, ir_impl_methods, ir_interface_coercion_bypass, ir_interface_decl_index, ir_lasting_field_receivers, ir_local_lambda_targets, ir_local_sym, ir_map_value_types, ir_module_aliases, ir_module_count, ir_plain_int_arith, ir_preloaded_import_paths, ir_preloaded_import_roots, ir_result_reg_flag, ir_result_reg_funcs, ir_struct_decl_nodes, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_struct_names, ir_type_alias_nodes
-from ir_types import ir_alias_target_node, ir_bytes_keyed_type, ir_checked_index_type, ir_checked_result_kind, ir_checked_type, ir_declared_callable_ir_retkind, ir_declared_callable_return_type, ir_impl_method_key, ir_impl_tid_key, ir_is_declared_callable, ir_known_collection_method_return_type, ir_known_collection_return_type, ir_known_scalar_return_type, ir_known_string_method_return_type, ir_literal_expr_type, ir_lookup_name_type, ir_rc_kind, ir_resolve_assoc_type, ir_resolve_type_hint, ir_retkind, ir_strip_type_args, ir_struct_field_count, ir_struct_field_name_at, ir_struct_field_type_name, ir_struct_layout_name, ir_type_from_tid, ir_unary_expr_type
+from ir_state import ir_active_fn_bindings, ir_active_generic_concrete_types, ir_active_generic_params, ir_all_module_paths, ir_all_module_roots, ir_assoc_bindings, ir_closure_return_kinds, ir_current_arc_func, ir_current_impl_subst_args, ir_current_impl_subst_params, ir_current_impl_type, ir_enum_variant_lists, ir_exact_int_arith, ir_func_result_ok_kinds, ir_func_returns, ir_generic_decl_indices, ir_generic_method_owners, ir_global_map_value_types, ir_impl_method_owner, ir_impl_methods, ir_interface_coercion_bypass, ir_interface_decl_index, ir_lasting_field_receivers, ir_local_lambda_targets, ir_local_sym, ir_map_value_types, ir_module_aliases, ir_module_count, ir_plain_int_arith, ir_preloaded_import_paths, ir_preloaded_import_roots, ir_result_reg_flag, ir_result_reg_funcs, ir_struct_decl_nodes, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_struct_names
+from ir_types import ir_bytes_keyed_type, ir_checked_index_type, ir_checked_result_kind, ir_checked_type, ir_declared_callable_ir_retkind, ir_declared_callable_return_type, ir_impl_method_key, ir_impl_tid_key, ir_is_declared_callable, ir_known_collection_method_return_type, ir_known_collection_return_type, ir_known_scalar_return_type, ir_known_string_method_return_type, ir_literal_expr_type, ir_lookup_name_type, ir_rc_kind, ir_resolve_assoc_type, ir_resolve_type_hint, ir_retkind, ir_strip_type_args, ir_struct_field_count, ir_struct_field_name_at, ir_struct_field_type_name, ir_struct_layout_name, ir_type_from_tid, ir_unary_expr_type
 from ir_symbols import ResolvedCallee, ir_collect_generic_param_names, ir_generic_owner_param_count, ir_has_generic_params, ir_is_fn_decl_kind, ir_is_generic_function_name, ir_is_generic_method_name, ir_param_name_at, ir_plain_method_name, ir_queue_generic_specialization, ir_queue_generic_specialization_for_tids, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node, ir_resolve_type_node_with_subst, ir_specialize_type_name
 from ir_primitives import ir_emit_call1, ir_kind_is_struct_header, ir_result_field_kind
 from ir_storage_emit import ir_name_is_func_local
@@ -33,7 +33,7 @@ pub fn ir_struct_fn_field_return_kind(struct_name: String, field_name: String) -
         field_node := ir_unwrap_pub_node(child)
         if field_node.kind == "field" and ir_struct_field_name(field_node) == field_name:
             if field_node.children.len() > 0:
-                tn := get_node(ir_alias_target_node(field_node.children[0]))
+                tn := get_node(field_node.children[0])
                 if tn.kind == "fn_type" and tn.children.len() > 0:
                     last := get_node(tn.children[tn.children.len() - 1])
                     if last.kind == "returns" and last.children.len() > 0:
@@ -142,7 +142,7 @@ fn ir_generic_result_ok_kind(name: String, concrete_types: List[String]) -> Stri
         if returns_node.kind != "returns":
             continue
         for type_idx in returns_node.children:
-            type_node := get_node(ir_alias_target_node(type_idx))
+            type_node := get_node(type_idx)
             if type_node.kind == "result" or type_node.kind == "result_type":
                 if type_node.children.len() > 0:
                     return ir_retkind(ir_resolve_type_node_with_subst(type_node.children[0], generic_params, concrete_types))
@@ -1674,7 +1674,7 @@ pub fn ir_extract_return_type(fn_idx: Int) -> String:
         cn := get_node(child)
         if cn.kind == "returns":
             for returns_child in cn.children:
-                rn := get_node(ir_alias_target_node(returns_child))
+                rn := get_node(returns_child)
                 if rn.kind == "type" or rn.kind == "generic_type" or rn.kind == "result_type" or rn.kind == "optional_type":
                     return ir_resolve_type_node(returns_child)
     return "unknown"
@@ -1697,7 +1697,7 @@ pub fn ir_optional_inner_type_of_tid(tid: Int) -> String:
 pub fn ir_optional_inner_type_of_node(type_idx: Int) -> String:
     if type_idx < 0:
         return ""
-    tn := get_node(ir_alias_target_node(type_idx))
+    tn := get_node(type_idx)
     if tn.kind == "optional_type" and tn.children.len() > 0:
         return ir_resolve_type_node(tn.children[0])
     return ""
@@ -1709,7 +1709,7 @@ pub fn ir_extract_optional_inner_type(fn_idx: Int) -> String:
         cn := get_node(child)
         if cn.kind == "returns":
             for returns_child in cn.children:
-                rn := get_node(ir_alias_target_node(returns_child))
+                rn := get_node(returns_child)
                 if rn.kind == "optional_type" and rn.children.len() > 0:
                     return ir_resolve_type_node(rn.children[0])
     return ""
@@ -1724,7 +1724,7 @@ pub fn ir_fn_miss_fails(fn_idx: Int) -> Bool:
         cn := get_node(child)
         if cn.kind == "returns":
             for returns_child in cn.children:
-                rn := get_node(ir_alias_target_node(returns_child))
+                rn := get_node(returns_child)
                 if rn.kind == "result_type":
                     return rn.children.len() < 2 or ir_resolve_type_node(rn.children[1]) == "string"
     return false
@@ -1768,7 +1768,7 @@ fn ir_type_name_result_depth(raw: String) -> Int:
     return depth
 
 fn ir_type_node_result_depth(type_idx: Int) -> Int:
-    rn := get_node(ir_alias_target_node(type_idx))
+    rn := get_node(type_idx)
     if rn.kind == "result_type" or (rn.kind == "generic_type" and rn.value == "Result"):
         if rn.children.len() > 0:
             return 1 + ir_type_node_result_depth(rn.children[0])
@@ -2037,27 +2037,6 @@ pub fn ir_module_root_for_path(module_path: String) -> Int:
 ## is type node kind.
 pub fn ir_is_type_node_kind(kind: String) -> Bool:
     return kind == "type" or kind == "generic_type" or kind == "optional_type" or kind == "tuple_type" or kind == "fn_type" or kind == "result_type"
-
-# a type node written back as text with each alias replaced by what it
-# names, or "" for a form with no plain spelling. depth stops an alias that
-# names itself.
-pub fn ir_type_node_text(type_idx: Int, depth: Int) -> String:
-    if depth > 16:
-        return ""
-    tn := get_node(type_idx)
-    if tn.kind == "type":
-        if ir_type_alias_nodes.contains_key(tn.value):
-            return ir_type_node_text(ir_type_alias_nodes[tn.value], depth + 1)
-        return tn.value
-    if tn.kind != "generic_type":
-        return ""
-    mut args: List[String] := []
-    for child in tn.children:
-        arg := ir_type_node_text(child, depth + 1)
-        if arg.len() == 0:
-            return ""
-        args.push(arg)
-    return tn.value + "[" + args.join(",") + "]"
 
 # the name a top-level declaration binds, or "" for one that binds none.
 pub fn ir_top_level_decl_name(node: Node) -> String:

@@ -1,0 +1,123 @@
+# generate.pith - make a program from a seed
+
+import blocks
+import branches
+import declarations
+import functions
+import ownership
+import tasks
+from features import choose_features
+from generator import Generator, indented, module_alias
+from program import File, Options, Program
+from rng import new_rng
+
+## the files of the helper modules.
+MODULE_NAMES := ["", "genmod_a", "genmod_b"]
+
+## a part of main, and whether the program has it.
+struct Block:
+    is_used: Bool
+    write: fn(Generator)
+
+## the program of a seed. the same seed and options always give the same one.
+pub fn generate(seed: Int, options: Options) -> Program:
+    rng := new_rng(seed)
+    features := choose_features(rng)
+    if options.shapes != none:
+        features.ownership = true
+    generator := Generator(rng: rng, options: options, features: features)
+    for module in 1..features.module_count:
+        generator.declare_module(module)
+    generator.declare_module(0)
+    if features.ownership:
+        generator.declare_ownership_helpers()
+    generator.write_blocks()
+    generator.use_any_kinds()
+    # a program for one shape or for the leak check has nothing else in it
+    if options.shapes == none and not options.in_rounds:
+        generator.use_branches(seed)
+    generator.write(["print(\"done\")"])
+    generator.expect("done")
+    return Program(generator.files(), generator.expected)
+
+impl Generator:
+    fn declare_module(module: Int):
+        uses := self.features
+        in_main := module == 0
+        for _ in 0..self.rng.range(1, 2):
+            self.declare_struct(module)
+        if uses.enums:
+            for _ in 0..self.rng.range(1, if in_main: 2 else: 1):
+                self.declare_enum(module)
+        if in_main and uses.generic_structs:
+            self.declare_generic_struct()
+        if in_main and uses.interfaces:
+            self.declare_interface()
+        for _ in 0..self.rng.range(1, 2):
+            self.declare_function(module)
+        if uses.generic_functions and (in_main or self.rng.chance(40)):
+            self.declare_generic_function(module)
+        if not in_main:
+            if uses.cross_generic:
+                self.declare_cross_generic(module)
+            return
+        if uses.results:
+            self.declare_fallible()
+        if uses.closures or uses.spawn_closure:
+            self.declare_apply()
+        if uses.concurrency:
+            self.declare_senders()
+        if uses.interface_bound:
+            self.declare_bound_function()
+
+    ## write the blocks of main, in a random order.
+    fn write_blocks():
+        uses := self.features
+        blocks := [
+            Block(true, fn(g: Generator) => g.use_structs()),
+            Block(uses.generic_structs, fn(g: Generator) => g.use_generic_struct()),
+            Block(uses.enums, fn(g: Generator) => g.use_enum()),
+            Block(uses.interfaces, fn(g: Generator) => g.use_interface()),
+            Block(uses.generic_functions, fn(g: Generator) => g.use_generic_functions()),
+            Block(uses.optionals, fn(g: Generator) => g.use_optionals()),
+            Block(uses.collections, fn(g: Generator) => g.use_collections()),
+            Block(uses.closures, fn(g: Generator) => g.use_closures()),
+            Block(uses.concurrency, fn(g: Generator) => g.use_tasks()),
+            Block(uses.aliases, fn(g: Generator) => g.use_aliases()),
+            Block(uses.weak_references, fn(g: Generator) => g.use_weak_reference()),
+            Block(uses.results, fn(g: Generator) => g.use_results()),
+            Block(uses.ownership, fn(g: Generator) => g.use_ownership())
+        ]
+        self.rng.shuffle(blocks)
+        for block in blocks:
+            if block.is_used:
+                block.write(self)
+
+    ## the text of each module, with main last.
+    fn files() -> List[File]:
+        mut files: List[File] := []
+        mut head := ["# generated program"]
+        for module in 1..self.features.module_count:
+            head.extend(self.imports(module, 0))
+            mut lines := ["# generated helper module"]
+            if module == 2:
+                lines.extend(self.imports(1, 2))
+                lines.push("")
+            lines.extend(self.modules[module])
+            files.push(File("{MODULE_NAMES[module]}.pith", text_of(lines)))
+        if self.features.module_count > 1:
+            head.push("")
+        head.extend(self.modules[0])
+        head.push("fn main():")
+        head.extend(indented(self.main))
+        files.push(File("main.pith", text_of(head)))
+        return files
+
+    ## how the module `viewer` imports another one, and its types by name.
+    fn imports(module: Int, viewer: Int) -> List[String]:
+        name := MODULE_NAMES[module]
+        types := self.declared.names_in(module).join(", ")
+        return ["import {name} as {module_alias(module, viewer)}", "from {name} import {types}"]
+
+fn text_of(lines: List[String]) -> String:
+    return lines.join("\n") + "\n"

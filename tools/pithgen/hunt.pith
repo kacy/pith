@@ -1,0 +1,191 @@
+# hunt.pith - test the compiler with the programs of a range of seeds
+#
+# OUT/findings has a directory for each program with a finding: the program, its
+# expected and its real output, and the findings in finding.txt. OUT/findings/report.txt
+# has a line for each finding.
+
+import std.fmt as fmt
+import std.fs as fs
+import std.os.path as path
+import std.time as time
+from generate import generate
+from oracle import Oracle, Outcome
+from program import File, Options, Program, write_files
+from reports import Finding
+from rng import seed_text
+from std.collections import sort_by_key
+
+## how many programs there are between two lines about the progress.
+PROGRESS_STEP := 50
+
+## the seeds from `first` up to `end`, which isn't one of them.
+pub struct Seeds:
+    pub first: Int
+    pub end: Int
+
+pub struct Hunt:
+    pub seeds: Seeds
+    pub options: Options
+    ## its directory is set for each program
+    pub oracle: Oracle
+    pub out: String
+    ## keep the programs without a finding too
+    pub keeps_all: Bool
+
+## a program that took too long, and what it was at.
+struct Hang:
+    seed: Int
+    what: String
+
+## what a hunt has seen so far.
+pub struct Tally:
+    pub programs: Int = 0
+    pub accepted: Int = 0
+    pub rejected: Int = 0
+    pub lines: Int = 0
+    pub open_lines: Int = 0
+    ## the seeds of the refused programs, by error code
+    pub rejections: Map[String, List[Int]] = {}
+    pub hangs: List[Hang] = []
+    pub findings: Int = 0
+    ## the seeds of the findings, by class and signature with a tab between them
+    pub signatures: Map[String, List[Int]] = {}
+
+impl Seeds:
+    ## how many seeds there are. they go up to 2^64, so they count as unsigned numbers.
+    pub fn count() -> Int:
+        if self.first.wrapping_uint64() >= self.end.wrapping_uint64():
+            return 0
+        return self.end.wrapping_sub(self.first)
+
+impl Hunt:
+    ## generate and test the program of each seed.
+    pub fn run() -> Tally!:
+        tally := Tally()
+        started := time.mono_millis()
+        fs.make_dirs(path.join(self.out, "cases"))
+        fs.make_dirs(path.join(self.out, "findings"))
+        count := self.seeds.count()
+        for step in 0..count:
+            self.try_seed(self.seeds.first.wrapping_add(step), tally)!
+            if tally.programs % PROGRESS_STEP == 0:
+                print_err("[{tally.programs}/{count}] accepted {tally.accepted} rejected {tally.rejected} findings {tally.findings} ({seconds_since(started)}s)")
+        for line in tally.summary(self.seeds):
+            print(line)
+        print("elapsed: {seconds_since(started)}s")
+        return tally
+
+    fn try_seed(seed: Int, tally: Tally) -> Bool!:
+        program := generate(seed, self.options)
+        directory := path.join(self.out, "cases/case_{seed_text(seed)}")
+        self.oracle.directory = directory
+        outcome := self.oracle.examine(program.files, program.expected)!
+        tally.add(seed, program, outcome)
+        if not outcome.findings.is_empty():
+            self.keep(seed, program, outcome)!
+        fs.remove_tree(directory)
+        if self.keeps_all:
+            program.write_to(directory)!
+        return true
+
+    ## write a program with findings to the output directory.
+    fn keep(seed: Int, program: Program, outcome: Outcome) -> Bool!:
+        findings := path.join(self.out, "findings")
+        directory := path.join(findings, "seed_{seed_text(seed)}_{outcome.findings[0].class}")
+        fs.remove_tree(directory)
+        program.write_to(directory)!
+        if let stdout = outcome.stdout:
+            write_files(directory, [File("stdout.txt", stdout)])!
+        report := outcome.findings.map(fn(finding: Finding) => report_of(seed, finding)).join("")
+        write_files(directory, [File("finding.txt", report)])!
+        for finding in outcome.findings:
+            fs.append(path.join(findings, "report.txt"), "{seed_text(seed)}\t{finding.class}\t{finding.signature}\n")!
+        return true
+
+fn seconds_since(started: Int) -> Int:
+    return (time.mono_millis() - started + 500) / 1000
+
+## a finding as finding.txt has it. scripts read the first lines.
+fn report_of(seed: Int, finding: Finding) -> String:
+    return "seed: {seed_text(seed)}\nclass: {finding.class}\nsignature: {finding.signature}\ndetail:\n{finding.detail}\n---\n"
+
+fn percent(part: Int, whole: Int, digits: Int) -> String:
+    share := if whole == 0: 0.0 else: part.to_float() * 100.0 / whole.to_float()
+    return fmt.float_fixed(share, digits)
+
+impl Tally:
+    fn add(seed: Int, program: Program, outcome: Outcome):
+        self.programs += 1
+        self.lines += program.expected.len()
+        self.open_lines += program.open_lines()
+        if let what = outcome.hang:
+            self.hangs.push(Hang(seed, what))
+        if outcome.is_accepted:
+            self.accepted += 1
+        if let code = outcome.rejection:
+            self.rejected += 1
+            self.rejections.get_or_insert(code, []).push(seed)
+        for finding in outcome.findings:
+            self.findings += 1
+            self.signatures.get_or_insert("{finding.class}\t{finding.signature}", []).push(seed)
+
+    ## the lines that end a hunt. scripts read the ones about accepted programs and
+    ## findings.
+    fn summary(seeds: Seeds) -> List[String]:
+        checked := self.accepted + self.rejected
+        mut lines := [
+            "== pithgen summary ==",
+            "seeds: {seed_text(seeds.first)}..{seed_text(seeds.end)} ({self.programs} programs)",
+            "check-accepted: {self.accepted} / {checked} attempted ({percent(self.accepted, checked, 1)}%)",
+            "expected lines: {self.lines} total, {self.open_lines} wildcard ({percent(self.open_lines, self.lines, 2)}%)"
+        ]
+        if not self.rejections.is_empty():
+            lines.push("rejections by code:")
+            # the most frequent ones come first
+            for code in sort_by_key(self.rejections.keys().sort(), fn(code: String) => -self.rejections[code].len()):
+                refused := self.rejections[code]
+                lines.push("  {code}: {refused.len()} (sample seed {seed_text(refused[0])})")
+        if not self.hangs.is_empty():
+            lines.push("hangs/timeouts: {self.hangs.len()}")
+            for hang in self.hangs.slice(0, min(self.hangs.len(), 10)):
+                lines.push("  seed {seed_text(hang.seed)}: {hang.what}")
+        lines.push("findings: {self.findings} total, {self.signatures.len()} distinct signatures")
+        for key in self.signatures.keys().sort():
+            found := self.signatures[key]
+            parts := key.split_once("\t").value()
+            more := if found.len() > 5: ",..." else: ""
+            shown := found.slice(0, min(found.len(), 5)).map(seed_text).join(",")
+            lines.push("  [{parts.0}] x{found.len()} seeds [{shown}{more}]")
+            lines.push("      {parts.1}")
+        return lines
+
+test "a range of seeds can use all 64 bits":
+    assert_eq(Seeds(3, 7).count(), 4)
+    assert_eq(Seeds(7, 3).count(), 0)
+    # -1 stands for 2^64 - 1
+    assert_eq(Seeds(-5, -1).count(), 4)
+    assert_eq(Seeds(-1, 3).count(), 0)
+
+test "the summary groups what a hunt found":
+    tally := Tally()
+    program := Program(files: [], expected: ["a: 1", none])
+    for seed in 0..7:
+        tally.add(seed, program, Outcome(is_accepted: true, findings: [Finding("run-crash", "binary died: SIGSEGV", "")]))
+    tally.add(7, program, Outcome(rejection: "E209"))
+    tally.add(8, program, Outcome(rejection: "E300"))
+    tally.add(9, program, Outcome(rejection: "E300"))
+    tally.add(10, program, Outcome(hang: "check timeout"))
+    assert_eq(tally.summary(Seeds(0, 11)), [
+        "== pithgen summary ==",
+        "seeds: 0..11 (11 programs)",
+        "check-accepted: 7 / 10 attempted (70.0%)",
+        "expected lines: 22 total, 11 wildcard (50.00%)",
+        "rejections by code:",
+        "  E300: 2 (sample seed 8)",
+        "  E209: 1 (sample seed 7)",
+        "hangs/timeouts: 1",
+        "  seed 10: check timeout",
+        "findings: 7 total, 1 distinct signatures",
+        "  [run-crash] x7 seeds [0,1,2,3,4,...]",
+        "      binary died: SIGSEGV"
+    ])

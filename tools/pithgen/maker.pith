@@ -1,0 +1,64 @@
+# maker.pith - what the ownership shapes are written with
+#
+# a shape is a few statements that drop the owner of a value and then read the value.
+# the helpers it calls are in ownership_helpers.pith. each shape prints one line, which
+# starts with its label.
+
+from rng import Names, Rng
+
+pub struct Maker:
+    pub rng: Rng
+    pub names: Names
+    ## whether the program has tasks. one with tasks can't write to a global.
+    pub has_tasks: Bool
+    pub label: String
+
+## a string of the program: the code that makes it, and the text it gives.
+pub struct Made:
+    pub code: String
+    pub text: String
+
+## the statements of a shape, and what they print after the label.
+pub struct Written:
+    pub lines: List[String]
+    pub shown: String
+
+impl Maker:
+    ## a new local.
+    pub fn name() -> String:
+        return self.names.numbered("ow")
+
+    ## a string literal that is in the program once.
+    pub fn literal(tag: String) -> Made:
+        text := "{self.names.numbered("{tag}-")}-ownpayload-xxxxxxxx"
+        return Made("\"{text}\"", text)
+
+    ## a string that is made at run time. a literal is never freed, so a late read of
+    ## one goes unseen.
+    pub fn heap(tag: String) -> Made:
+        literal := self.literal(tag)
+        return Made("{literal.code} + \"-h\"", "{literal.text}-h")
+
+    ## the `print` of a shape.
+    pub fn print(shown: String) -> String:
+        return "print(\"own-{self.label}: {shown}\")"
+
+## an `ONode`.
+pub fn node(name: Made, value: Int, tags: String = "") -> String:
+    return "ONode(name: {name.code}, val: {value}, tags: [{tags}], next: none, back: none)"
+
+## an `OLeaf`.
+pub fn leaf(name: Made) -> String:
+    return "OLeaf(name: {name.code})"
+
+## a local that is a list of strings.
+pub fn text_list(name: String, items: List[Made]) -> String:
+    return "mut {name}: List[String] := [{codes_of(items)}]"
+
+## the code of some strings, with commas between them.
+pub fn codes_of(items: List[Made]) -> String:
+    return items.map(fn(item: Made) => item.code).join(", ")
+
+## the texts of some strings.
+pub fn texts_of(items: List[Made]) -> List[String]:
+    return items.map(fn(item: Made) => item.text)

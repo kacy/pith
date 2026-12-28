@@ -1,0 +1,221 @@
+# functions.pith - the functions of a generated program
+#
+# each one is declared together with a function of ours that gives its result, so a
+# call in main has a value too.
+
+import expressions
+from declarations import visibility
+from generator import BoundFunction, Function, Generator, Local, Scope, Sender, indented
+from kinds import Field, Kind, VariantDef, first_field, plain_struct
+from values import Env, Expression, Value, codes, literal, number_literal, values_of
+
+FUNCTION_NAMES := ["blend", "carry", "weigh", "stamp", "tally", "probe", "gather", "settle"]
+
+## the body of a function: some locals, perhaps an early return, and a result.
+struct Body:
+    ## the parameters, and the locals after them
+    scope: Scope
+    values: List[Expression] = []
+    condition: Expression? = none
+    early: Expression? = none
+    result: Expression
+
+## a number that is read from a value: a field, a length or a fixed number.
+struct Reading:
+    code: String
+    number: fn(Value) -> Int
+
+impl Body:
+    ## what the function returns.
+    fn run(arguments: List[Value]) -> Value:
+        mut env: Env := {}
+        for argument, i in arguments:
+            env[self.scope.locals[i].name] = argument
+        for value, i in self.values:
+            env[self.scope.locals[arguments.len() + i].name] = value.value(env)
+        if let condition = self.condition:
+            if condition.value(env).is_true():
+                return self.early.value().value(env)
+        return self.result.value(env)
+
+impl Generator:
+    ## a function without type parameters, with random parameters and a random body.
+    pub fn declare_function(module: Int):
+        name := self.new_name(FUNCTION_NAMES)
+        mut params: List[Local] := []
+        for _ in 0..self.rng.range(1, 2):
+            kind := self.parameter_kind(module)
+            params.push(Local(self.names.numbered("a"), kind))
+        result := self.any_kind(module, 1)
+        scope := Scope(module)
+        scope.locals.extend(params)
+        mut lines: List[String] := []
+        mut values: List[Expression] := []
+        for _ in 0..self.rng.range(0, 2):
+            kind := self.any_kind(module, 1)
+            value := self.expression(kind, 1, scope)
+            local := self.names.numbered("t")
+            lines.push(self.binding(local, kind, value.code))
+            values.push(value)
+            scope.add(local, kind)
+        mut condition: Expression? := none
+        mut early: Expression? := none
+        if self.rng.chance(35):
+            holds := self.expression(Kind.Bool, 1, scope)
+            value := self.expression(result, 1, scope)
+            lines.extend(["if {holds.code}:", "    return {value.code}"])
+            condition = holds
+            early = value
+        last := self.expression(result, 2, scope)
+        lines.push("return {last.code}")
+        body := Body(scope: scope, values: values, condition: condition, early: early, result: last)
+        function := Function(name, module, params, result, fn(arguments: List[Value]) => body.run(arguments))
+        self.write_function(function, "", lines)
+        self.functions.push(function)
+
+    fn parameter_kind(module: Int) -> Kind:
+        if self.features.optionals and self.rng.chance(25):
+            return Kind.Optional(if self.rng.chance(60): Kind.Int else: Kind.Text)
+        return self.any_kind(module, 1)
+
+    fn write_function(function: Function, type_parameters: String, body: List[String]):
+        mut params: List[String] := []
+        for param in function.params:
+            params.push("{param.name}: {self.declared.name_of(param.kind)}")
+        head := "{visibility(function.module)}fn {function.name}{type_parameters}({params.join(", ")})"
+        self.declare(function.module, ["{head} -> {self.declared.name_of(function.result)}:"])
+        self.declare(function.module, indented(body))
+        self.declare(function.module, [""])
+
+    fn add_generic(function: Function, body: List[String]):
+        self.write_function(function, "[T]", body)
+        self.generic_functions.push(function)
+
+    ## a generic function. some take an optional of the type parameter, or return the
+    ## generic struct.
+    pub fn declare_generic_function(module: Int):
+        name := self.new_name(FUNCTION_NAMES)
+        own := Kind.Parameter
+        match self.rng.weighted([25, 25, 25, 25]):
+            0 =>
+                same := fn(given: List[Value]) => given[0]
+                self.add_generic(Function(name, module, [Local("v", own)], own, same), ["held := v", "return held"])
+            1 =>
+                params := [Local("xs", Kind.List(own)), Local("fb", own)]
+                first := fn(given: List[Value]) => given[0].parts().first().unwrap_or(given[1])
+                self.add_generic(Function(name, module, params, own, first), ["if xs.len() > 0:", "    return xs[0]", "return fb"])
+            2 =>
+                params := [Local("tag", Kind.Text), Local("v", Kind.Optional(own))]
+                probe := fn(given: List[Value]) => Value.Text(given[0].text() + if given[1].is_absent(): "-none" else: "-some")
+                body := ["if v == none:", "    return tag + \"-none\"", "return tag + \"-some\""]
+                self.add_generic(Function(name, module, params, Kind.Text, probe), body)
+            _ =>
+                # only main can see the generic struct
+                if module == 0 and self.features.generic_structs:
+                    self.declare_wrapper(name)
+                    return
+                params := [Local("a", own), Local("b", Kind.Optional(Kind.Int))]
+                read := fn(given: List[Value]) => if given[1].is_absent(): Value.Number(7) else: given[1]
+                self.add_generic(Function(name, module, params, Kind.Int, read), ["return b.unwrap_or(7)"])
+
+    ## a function that puts its argument into the generic struct.
+    fn declare_wrapper(name: String):
+        place := self.declared.generic_struct()
+        definition := self.declared.structs[place]
+        fields := definition.fields.map(filler)
+        wrap := fn(given: List[Value]) => Value.Record(values_of(fields, {"v": given[0]}))
+        function := Function(name, 0, [Local("v", Kind.Parameter)], Kind.Struct(place, [Kind.Parameter]), wrap)
+        self.add_generic(function, ["return {definition.name}({codes(fields)})"])
+
+    ## a generic function in a helper module that uses the module's own types. a copy of
+    ## it for another module has to reach them from there.
+    pub fn declare_cross_generic(module: Int):
+        struct_place := self.rng.pick(self.declared.structs_in(module))
+        enum_place := self.rng.pick(self.declared.enums_in(module))
+        name := self.new_name(FUNCTION_NAMES)
+        target := self.declared.enums[enum_place]
+        mut body := ["bonus := match e:"]
+        mut bonuses: List[Reading] := []
+        for variant in target.variants:
+            bonus := self.bonus_of(variant)
+            body.push("    {target.name}.{variant.pattern("b")} => {bonus.code}")
+            bonuses.push(bonus)
+        fields := self.declared.structs[struct_place].fields
+        base := self.field_reading("p", fields, first_field(fields, Kind.Int).unwrap_or(0))
+        body.push("return {base.code} + bonus")
+        params := [Local("v", Kind.Parameter), Local("p", plain_struct(struct_place)), Local("e", Kind.Enum(enum_place))]
+        blend := fn(given: List[Value]) => Value.Number(base.number(given[1]).wrapping_add(bonuses[given[2].variant()].number(given[2])))
+        self.add_generic(Function(name, module, params, Kind.Int, blend), body)
+
+    ## the number that a variant adds: one from its first payload, or a fixed one.
+    fn bonus_of(variant: VariantDef) -> Reading:
+        if variant.payload.is_empty():
+            number := self.rng.range(1, 9)
+            return Reading("{number}", fn(value: Value) => number)
+        first := self.reading("b0", variant.payload[0])
+        return Reading(first.code, fn(value: Value) => first.number(value.parts()[0]))
+
+    ## a number from a value: itself, its length, or one from its first field.
+    fn reading(name: String, kind: Kind) -> Reading:
+        match kind:
+            Kind.Int => return Reading(name, fn(value: Value) => value.number())
+            Kind.Struct(place, _) => return self.field_reading(name, self.declared.structs[place].fields, 0)
+            Kind.Optional(_) =>
+                fallback := self.rng.range(1, 9)
+                return Reading("{name}.unwrap_or({fallback})", fn(value: Value) => if value.is_absent(): fallback else: value.number())
+            _ => return Reading("{name}.len()", fn(value: Value) => value.length())
+
+    fn field_reading(name: String, fields: List[Field], place: Int) -> Reading:
+        field := self.reading("{name}.{fields[place].name}", fields[place].kind)
+        return Reading(field.code, fn(value: Value) => field.number(value.parts()[place]))
+
+    ## a function that can fail.
+    pub fn declare_fallible():
+        self.fallible = self.new_name(FUNCTION_NAMES)
+        self.declare(0, ["fn {self.fallible}(n: Int) -> Int!:", "    if n < 0:", "        fail \"negative input\"", "    return n * 2", ""])
+
+    ## a function that calls the function it is given.
+    pub fn declare_apply():
+        self.apply = self.new_name(FUNCTION_NAMES)
+        self.declare(0, ["fn {self.apply}(f: fn(Int) -> Int, x: Int) -> Int:", "    return f(x)", ""])
+
+    ## a type to send over a channel.
+    pub fn payload_kind() -> Kind:
+        enums := self.declared.enums_seen_by(0)
+        return match self.rng.weighted([35, 20, if enums.is_empty(): 0 else: 25, 20]):
+            0 => Kind.Int
+            1 => Kind.Text
+            2 => Kind.Enum(self.rng.pick(enums))
+            _ => plain_struct(self.rng.pick(self.declared.structs_seen_by(0)))
+
+    ## the functions that main spawns. a generic one sends the value it is given.
+    pub fn declare_senders():
+        payload := self.payload_kind()
+        name := self.new_name(FUNCTION_NAMES)
+        sent := self.expression(payload, 1, Scope(0, [Local("n", Kind.Int)]))
+        self.declare_sender("{name}(ch: Channel[{self.declared.name_of(payload)}], n: Int)", sent.code)
+        self.senders.push(Sender(name, payload))
+        if self.features.spawn_generic:
+            generic_name := self.new_name(FUNCTION_NAMES)
+            self.declare_sender("{generic_name}[T](ch: Channel[T], v: T, n: Int)", "v")
+            self.senders.push(Sender(generic_name, none))
+
+    fn declare_sender(head: String, sent: String):
+        self.declare(0, ["fn {head}:", "    mut i := 0", "    while i < n:", "        ch.send({sent})", "        i = i + 1", ""])
+
+    ## the generic function that takes any struct with the interface.
+    pub fn declare_bound_function():
+        name := self.new_name(FUNCTION_NAMES)
+        picks := self.features.optional_item and self.rng.chance(50)
+        result := if picks: "T.Item?" else: "T.Item"
+        method := if picks: "pick" else: "first"
+        self.declare(0, ["fn {name}[T: {self.interface_name}](c: T) -> {result}:", "    return c.{method}()", ""])
+        self.bound_function = BoundFunction(name, picks)
+
+## what a wrapper puts into a field: its argument `v`, or a value that is always there.
+fn filler(field: Field) -> Expression:
+    return match field.kind:
+        Kind.Parameter => Expression("v", fn(env: Env) => env["v"])
+        Kind.Text => literal("\"w\"", Value.Text("w"))
+        Kind.Int => number_literal(1)
+        _ => expressions.none_literal()

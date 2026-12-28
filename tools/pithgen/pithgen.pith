@@ -1,0 +1,121 @@
+# pithgen.pith - test the compiler with random programs
+#
+#   pithgen gen --seed N [--out DIR]
+#   pithgen run --seeds A..B --pith PATH --out DIR
+#   pithgen reduce --seed N --pith PATH --out DIR [--class CLASS]
+#
+# `gen` prints or writes the program of a seed. `run` builds and runs the programs of
+# some seeds, and compares what they print with what they should. `reduce` makes a
+# program with a finding smaller. oracle.pith has the classes of findings.
+
+import std.cli as cli
+import std.os.path as path
+from generate import generate
+from hunt import Hunt, Seeds
+from oracle import Checks, Oracle, find_toolchain
+from ownership import shape_numbers
+from program import File, Options
+from reduce import Reduction
+from rng import parse_seed
+from std.strings import strip_suffix
+
+fn spec() -> cli.Cli:
+    out := "the directory for the results"
+    pith := cli.required_option("pith", "", "the compiler to test")
+    leak := cli.flag("leak", "", "run each ownership shape in rounds, and compare the peak memory")
+    sanitize := cli.flag("sanitize", "", "run each program with an address sanitizer in several settings")
+    shapes := cli.option("shapes", "", "the ownership shapes to use: names, numbers or ranges such as 3..7", "")
+    return cli.app("pithgen", "test the compiler with random programs", [shapes, leak], [], [
+        cli.command("gen", "print the program of a seed, or write it to --out", [
+            cli.option("seed", "", "the seed", "0"),
+            cli.option("out", "", out, "")
+        ], []),
+        cli.command("run", "test the programs of --seeds A..B", [
+            cli.required_option("seeds", "", "the first seed and the one after the last"),
+            pith,
+            cli.required_option("out", "", out),
+            sanitize,
+            cli.flag("valgrind", "", "run each program under valgrind too"),
+            cli.flag("keep-all", "", "keep the programs without a finding"),
+            cli.flag("fail-on-findings", "", "exit with 1 when there is a finding")
+        ], []),
+        cli.command("reduce", "make the program of a seed smaller while it has a finding", [
+            cli.required_option("seed", "", "the seed"),
+            pith,
+            cli.required_option("out", "", out),
+            sanitize,
+            cli.option("class", "", "the class of the finding", "")
+        ], [])
+    ])
+
+fn run_gen(options: Options, given: cli.Parsed) -> Bool!:
+    program := generate(parse_seed(cli.string(given, "seed"))!, options)
+    out := cli.string(given, "out")
+    if out != "":
+        program.write_to(out)!
+        print("wrote {program.files.len()} file(s) + expected.txt to {out}")
+        return true
+    mut text := program.files.map(fn(file: File) => "==== {file.name} ====\n{file.content}").join("")
+    text += "==== expected stdout ====\n{program.expected_text()}"
+    print(strip_suffix(text, "\n"))
+    return true
+
+fn oracle_of(options: Options, given: cli.Parsed) -> Oracle!:
+    checks := Checks(
+        with_valgrind: cli.flag_value(given, "valgrind"),
+        with_leaks: options.in_rounds,
+        with_sanitizer: cli.flag_value(given, "sanitize")
+    )
+    if checks.with_leaks and checks.with_sanitizer:
+        # the sanitizer takes so much memory that a leak doesn't show
+        fail "--leak runs on the plain toolchain, not with --sanitize"
+    return Oracle(find_toolchain(cli.string(given, "pith"))!, checks, "")
+
+fn run_hunt(options: Options, given: cli.Parsed) -> Bool!:
+    ends := cli.string(given, "seeds").split_exact("..")
+    if ends.len() != 2:
+        fail "--seeds must look like 0..200"
+    tally := Hunt(
+        seeds: Seeds(parse_seed(ends[0])!, parse_seed(ends[1])!),
+        options: options,
+        oracle: oracle_of(options, given)!,
+        out: cli.string(given, "out"),
+        keeps_all: cli.flag_value(given, "keep-all")
+    ).run()!
+    if cli.flag_value(given, "fail-on-findings") and tally.findings > 0:
+        exit(1)
+    return true
+
+fn run_reduction(options: Options, given: cli.Parsed) -> Bool!:
+    out := cli.string(given, "out")
+    oracle := oracle_of(options, given)!
+    oracle.directory = path.join(out, "work")
+    class := cli.string(given, "class")
+    return Reduction(
+        seed: parse_seed(cli.string(given, "seed"))!,
+        options: options,
+        oracle: oracle,
+        out: out,
+        class: if class == "": none else: class
+    ).run()!
+
+fn dispatch(arguments: List[String]) -> Bool!:
+    parsed := cli.parse(spec(), arguments)
+    if parsed.is_err:
+        fail parsed.err.message
+    given := parsed.ok
+    shapes := cli.string(given, "shapes")
+    options := Options(in_rounds: cli.flag_value(given, "leak"))
+    if shapes != "":
+        options.shapes = shape_numbers(shapes)!
+    return match given.command:
+        "gen" => run_gen(options, given)!
+        "run" => run_hunt(options, given)!
+        "reduce" => run_reduction(options, given)!
+        _ => fail cli.help(spec())
+
+fn main():
+    done := dispatch(args().slice(1, args().len()))
+    if done.is_err:
+        print_err(done.err)
+        exit(2)

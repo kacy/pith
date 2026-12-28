@@ -420,7 +420,7 @@ Pith programs in `backend/` and the tools, with both versions. It fails on any
 unbalanced function or borrow finding, on any function that the checker can't settle,
 and on any difference between the two reports. On 2026-12-27 it covered 1,347 programs,
 and all 194,613 functions with marks balance. `make pithgen-check` does the same for
-random programs ([tooling/pithgen](../tooling/pithgen/README.md)).
+random programs ([tools/pithgen](../tools/pithgen/README.md)).
 
 Where two paths join, the counts of each slot have to agree. If one path holds one
 count of a value and the other holds two, the checker reports both numbers. A function

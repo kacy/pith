@@ -355,6 +355,7 @@ cases=(
   "tests/leaks/leak_unmarked_cycle PITH_CYCLE_GC=1"
   "tests/leaks/leak_map_value_cycle PITH_CYCLE_GC=1"
   tests/leaks/leak_aliased_collection
+  tests/leaks/leak_imported_alias
   tests/leaks/leak_exit_paths
   tests/leaks/leak_nested_display
   tests/leaks/leak_result_local_shared_box

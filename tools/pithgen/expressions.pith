@@ -1,0 +1,258 @@
+# expressions.pith - random expressions of a type
+#
+# a local of the type comes first, then a field of a local, a call, and last a form
+# that every value of the type can have. some expressions sit where bugs have been: a
+# bare `none`, an empty list as an argument, an optional of a type parameter.
+
+from generator import Function, Generator, Scope
+from kinds import Kind, can_see
+from values import Env, Expression, Value, codes, literal, number_literal, values_of
+
+## a field of a local.
+struct Path:
+    owner: String
+    field: String
+    place: Int
+
+## the value of a local.
+pub fn local(name: String) -> Expression:
+    return Expression(name, fn(env: Env) => env[name])
+
+## a missing optional.
+pub fn none_literal() -> Expression:
+    return literal("none", Value.Absent)
+
+fn flag_literal(flag: Bool) -> Expression:
+    return literal("{flag}", Value.Flag(flag))
+
+fn number_of(code: String, value: fn(Env) -> Int) -> Expression:
+    return Expression(code, fn(env: Env) => Value.Number(value(env)))
+
+fn text_of(code: String, value: fn(Env) -> String) -> Expression:
+    return Expression(code, fn(env: Env) => Value.Text(value(env)))
+
+fn flag_of(code: String, value: fn(Env) -> Bool) -> Expression:
+    return Expression(code, fn(env: Env) => Value.Flag(value(env)))
+
+fn has_length(kind: Kind) -> Bool:
+    return match kind:
+        Kind.List(_) | Kind.Map(_, _) | Kind.Text => true
+        _ => false
+
+fn compare(operator: String, left: Int, right: Int) -> Bool:
+    return match operator:
+        "<" => left < right
+        ">" => left > right
+        "==" => left == right
+        _ => left != right
+
+fn count_different(keys: List[Value]) -> Int:
+    mut seen: Set[String] := {}
+    for key in keys:
+        seen.add(key.shown())
+    return seen.len()
+
+impl Function:
+    ## the types of its parameters.
+    pub fn kinds() -> List[Kind]:
+        mut kinds: List[Kind] := []
+        for param in self.params:
+            kinds.push(param.kind)
+        return kinds
+
+impl Generator:
+    ## a random type for the type parameter.
+    pub fn argument_kind() -> Kind:
+        return match self.rng.weighted([45, 35, 20]):
+            0 => Kind.Int
+            1 => Kind.Text
+            _ => Kind.Struct(self.rng.pick(self.declared.structs_seen_by(0)), [])
+
+    ## a random type that a module can use. at depth 0 it has no other type in it.
+    pub fn any_kind(module: Int, depth: Int) -> Kind:
+        structs := self.declared.structs_seen_by(module)
+        enums := self.declared.enums_seen_by(module)
+        mut weights := [28, 18, 8]
+        weights.extend(if depth > 0: [10, 10, 5] else: [0, 0, 0])
+        weights.push(if structs.is_empty(): 0 else: 12)
+        weights.push(if enums.is_empty(): 0 else: 9)
+        match self.rng.weighted(weights):
+            0 => return Kind.Int
+            1 => return Kind.Text
+            2 => return Kind.Bool
+            3 => return Kind.Optional(self.any_kind(module, 0))
+            4 => return Kind.List(self.any_kind(module, 0))
+            5 =>
+                key := if self.rng.chance(60): Kind.Text else: Kind.Int
+                return Kind.Map(key, self.any_kind(module, 0))
+            6 => return Kind.Struct(self.rng.pick(structs), [])
+            _ => return Kind.Enum(self.rng.pick(enums))
+
+    ## an expression of a type. `depth` is how many more levels it may have.
+    pub fn expression(kind: Kind, depth: Int, scope: Scope) -> Expression:
+        if let known = self.known_value(kind, depth, scope):
+            return known
+        # what goes into a struct, a variant or a `Bool` can be at depth 0 already
+        inside := max(depth - 1, 0)
+        return match kind:
+            Kind.Int => self.number(depth, scope)
+            Kind.Text => self.text(depth, scope)
+            Kind.Bool => self.condition(inside, scope)
+            Kind.Optional(inner) => if depth == 0 or self.rng.chance(22): none_literal() else: self.expression(inner, inside, scope)
+            Kind.List(element) => self.list(element, depth, scope)
+            Kind.Map(key, value) => self.map(key, value, depth, scope)
+            Kind.Struct(place, arguments) => self.construct(place, arguments, inside, scope)
+            Kind.Enum(place) => self.variant(place, inside, scope)
+            # only a local can have the type of the type parameter
+            Kind.Parameter => local(scope.names_of(kind)[0])
+
+    ## an expression in main.
+    pub fn in_main(kind: Kind, depth: Int) -> Expression:
+        return self.expression(kind, depth, self.scope)
+
+    ## some expressions of the same type.
+    fn several(count: Int, kind: Kind, depth: Int, scope: Scope) -> List[Expression]:
+        mut made: List[Expression] := []
+        for _ in 0..count:
+            made.push(self.expression(kind, depth, scope))
+        return made
+
+    ## a local, a field of one, or a call, when there is one of this type.
+    fn known_value(kind: Kind, depth: Int, scope: Scope) -> Expression?:
+        locals := scope.names_of(kind)
+        if not locals.is_empty() and self.rng.chance(40):
+            return local(self.rng.pick(locals))
+        if depth == 0:
+            return none
+        paths := self.paths_to(kind, scope)
+        if not paths.is_empty() and self.rng.chance(25):
+            path := self.rng.pick(paths)
+            return Expression("{path.owner}.{path.field}", fn(env: Env) => env[path.owner].parts()[path.place])
+        callable := self.functions.filter(fn(function: Function) => function.result == kind and can_see(scope.module, function.module))
+        if not callable.is_empty() and self.rng.chance(25):
+            return self.call_of(self.rng.pick(callable), depth - 1, scope)
+        return none
+
+    fn paths_to(kind: Kind, scope: Scope) -> List[Path]:
+        mut paths: List[Path] := []
+        for known in scope.locals:
+            if let Kind.Struct(place, arguments) = known.kind:
+                for field, i in self.declared.fields_of(place, arguments):
+                    if not field.is_weak and field.kind == kind:
+                        paths.push(Path(known.name, field.name, i))
+        return paths
+
+    ## a call of a function with random arguments.
+    pub fn call_of(function: Function, depth: Int, scope: Scope) -> Expression:
+        mut arguments: List[Expression] := []
+        for kind in function.kinds():
+            arguments.push(self.expression(kind, depth, scope))
+        return self.call_with(function, arguments, scope)
+
+    ## a call of a function with these arguments.
+    pub fn call_with(function: Function, arguments: List[Expression], scope: Scope) -> Expression:
+        code := "{self.callee(function, scope.module)}({codes(arguments)})"
+        return Expression(code, fn(env: Env) => function.call(values_of(arguments, env)))
+
+    fn number(depth: Int, scope: Scope) -> Expression:
+        if depth > 0 and self.rng.chance(30):
+            sides := self.several(2, Kind.Int, depth - 1, scope)
+            left := sides[0]
+            right := sides[1]
+            if self.rng.chance(70):
+                return number_of("({left.code} + {right.code})", fn(env: Env) => left.value(env).number().wrapping_add(right.value(env).number()))
+            return number_of("({left.code} * {right.code})", fn(env: Env) => left.value(env).number().wrapping_mul(right.value(env).number()))
+        if depth > 0 and self.rng.chance(20):
+            measurable := scope.names_where(has_length)
+            if not measurable.is_empty():
+                name := self.rng.pick(measurable)
+                return number_of("{name}.len()", fn(env: Env) => env[name].length())
+        return number_literal(self.rng.range(0, 99))
+
+    fn text(depth: Int, scope: Scope) -> Expression:
+        if depth > 0 and self.rng.chance(25):
+            sides := self.several(2, Kind.Text, depth - 1, scope)
+            left := sides[0]
+            right := sides[1]
+            return text_of("({left.code} + {right.code})", fn(env: Env) => left.value(env).text() + right.value(env).text())
+        if depth > 0 and self.rng.chance(20):
+            number := self.expression(Kind.Int, depth - 1, scope)
+            return text_of("{number.code}.to_string()", fn(env: Env) => number.value(env).shown())
+        text := self.names.numbered("s")
+        return literal("\"{text}\"", Value.Text(text))
+
+    fn condition(depth: Int, scope: Scope) -> Expression:
+        match self.rng.weighted([25, 30, 20, 25]):
+            0 => return flag_literal(self.rng.chance(50))
+            1 =>
+                sides := self.several(2, Kind.Int, depth, scope)
+                left := sides[0]
+                right := sides[1]
+                operator := self.rng.pick(["<", ">", "==", "!="])
+                return flag_of("({left.code} {operator} {right.code})", fn(env: Env) => compare(operator, left.value(env).number(), right.value(env).number()))
+            2 =>
+                optionals := scope.names_where(fn(kind: Kind) => kind.is_optional())
+                if optionals.is_empty():
+                    return flag_literal(true)
+                name := self.rng.pick(optionals)
+                wants_none := self.rng.chance(50)
+                operator := if wants_none: "==" else: "!="
+                return flag_of("({name} {operator} none)", fn(env: Env) => env[name].is_absent() == wants_none)
+            _ =>
+                text := self.expression(Kind.Text, depth, scope)
+                limit := self.rng.range(0, 3)
+                return flag_of("({text.code}.len() > {limit})", fn(env: Env) => text.value(env).length() > limit)
+
+    fn list(element: Kind, depth: Int, scope: Scope) -> Expression:
+        if depth == 0 or self.rng.chance(15):
+            return literal("[]", Value.Items([]))
+        elements := self.several(self.rng.range(1, 3), element, depth - 1, scope)
+        return Expression("[{codes(elements)}]", fn(env: Env) => Value.Items(values_of(elements, env)))
+
+    fn map(key_kind: Kind, value_kind: Kind, depth: Int, scope: Scope) -> Expression:
+        if depth == 0 or self.rng.chance(30):
+            return literal("{{}}", Value.Entries(0))
+        mut pairs: List[String] := []
+        mut keys: List[Expression] := []
+        for _ in 0..self.rng.range(1, 2):
+            key := self.expression(key_kind, 0, scope)
+            value := self.expression(value_kind, depth - 1, scope)
+            pairs.push("{key.code}: {value.code}")
+            keys.push(key)
+        return Expression("{{{pairs.join(", ")}}}", fn(env: Env) => Value.Entries(count_different(values_of(keys, env))))
+
+    fn construct(place: Int, arguments: List[Kind], depth: Int, scope: Scope) -> Expression:
+        fields := self.declared.fields_of(place, arguments)
+        mut values: List[Expression] := []
+        for field in fields:
+            values.push(if field.is_weak: none_literal() else: self.expression(field.kind, depth, scope))
+        mut name := self.declared.structs[place].name
+        mut inside := codes(values)
+        if arguments.is_empty():
+            if self.rng.chance(25):
+                mut named: List[String] := []
+                for field, i in fields:
+                    named.push("{field.name}: {values[i].code}")
+                inside = named.join(", ")
+        elif self.rng.chance(75):
+            name = "{name}[{self.declared.names_of(arguments)}]"
+        return Expression("{name}({inside})", fn(env: Env) => Value.Record(values_of(values, env)))
+
+    fn variant(place: Int, depth: Int, scope: Scope) -> Expression:
+        definition := self.declared.enums[place]
+        chosen := self.rng.below(definition.variants.len())
+        variant := definition.variants[chosen]
+        name := "{definition.name}.{variant.name}"
+        if variant.payload.is_empty():
+            return literal(name, Value.Variant(chosen, []))
+        mut payload: List[Expression] := []
+        for kind in variant.payload:
+            payload.push(if kind.is_optional(): self.optional_payload(kind, scope) else: self.expression(kind, depth, scope))
+        return Expression("{name}({codes(payload)})", fn(env: Env) => Value.Variant(chosen, values_of(payload, env)))
+
+    ## an optional in a payload is `none` or a local that is an optional already.
+    fn optional_payload(kind: Kind, scope: Scope) -> Expression:
+        locals := scope.names_of(kind)
+        if not locals.is_empty() and self.rng.chance(50):
+            return local(self.rng.pick(locals))
+        return none_literal()

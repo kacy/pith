@@ -1,0 +1,109 @@
+# child.pith - run a program with a time limit
+
+import std.bytes as bytes
+import std.os.process as process
+import std.time as time
+
+## how long to wait before each look at whether the program has ended.
+POLL_MILLIS := 5
+SECOND := 1000
+CHUNK := 65536
+
+SIGNAL_NAMES := {4: "SIGILL", 6: "SIGABRT", 8: "SIGFPE", 9: "SIGKILL", 11: "SIGSEGV"}
+
+## a program to run.
+pub struct Job:
+    pub program: String
+    pub arguments: List[String] = []
+    pub directory: String
+    pub environment: Map[String, String]
+    pub seconds: Int
+
+## how a program ended, and what it printed.
+pub struct Ended:
+    ## the exit code, or none after a signal
+    pub code: Int?
+    pub signal: Int?
+    ## whether the time limit ended it. it has a signal then too.
+    pub timed_out: Bool
+    pub stdout: String
+    pub stderr: String
+
+impl Ended:
+    ## whether the program ended by itself without an error.
+    pub fn succeeded() -> Bool:
+        return self.code == 0
+
+    ## the exit code as the findings show it.
+    pub fn shown_code() -> String:
+        return if let code = self.code: "Some({code})" else: "None"
+
+    ## everything it printed.
+    pub fn output() -> String:
+        return self.stdout + self.stderr
+
+    ## the name of the signal that ended it.
+    pub fn signal_name() -> String?:
+        if let signal = self.signal:
+            return SIGNAL_NAMES.get(signal).unwrap_or("signal")
+        return none
+
+impl Job:
+    ## run the program until it ends or its time is up. its output is kept either way.
+    pub fn run() -> Ended!:
+        mut command := process.command(self.program).args(self.arguments).cwd(self.directory)
+        for name in self.environment.keys():
+            command = command.env(name, self.environment[name])
+        deadline := time.mono_millis() + self.seconds * SECOND
+        child := command.start()!
+        defer child.close()
+        child.stdin().close()
+        stdout := spawn gather(fn() => child.stdout().read_bytes(CHUNK))
+        stderr := spawn gather(fn() => child.stderr().read_bytes(CHUNK))
+        while child.try_wait() == none and time.mono_millis() < deadline:
+            time.delay(POLL_MILLIS)
+        timed_out := child.try_wait() == none
+        if timed_out:
+            child.kill()
+        status := child.wait()
+        signal := child.signal()
+        if timed_out:
+            # a program that it started can still have the other ends of the pipes
+            child.close()
+        return Ended(if signal == none: status else: none, signal, timed_out, await stdout, await stderr)
+
+## read until there is nothing more. output that isn't text counts as none.
+fn gather(read: fn() -> Bytes!) -> String:
+    output := bytes.buffer()
+    mut chunk := read() catch bytes.empty()
+    while not chunk.is_empty():
+        output.write(chunk) catch 0
+        chunk = read() catch bytes.empty()
+    return output.take_bytes().to_string_utf8() catch ""
+
+fn shell(script: String, seconds: Int) -> Ended!:
+    return Job("sh", ["-c", script], "/", {"PITHGEN_WORD": "set"}, seconds).run()
+
+test "a program's output, exit code and signal are kept":
+    ended := shell("echo $PITHGEN_WORD; pwd; echo problem >&2; exit 3", 10)!
+    assert_eq(ended.stdout, "set\n/\n")
+    assert_eq(ended.stderr, "problem\n")
+    assert(ended.code == 3 and ended.signal == none and not ended.timed_out)
+    killed := shell("kill -SEGV $$", 10)!
+    assert(killed.code == none)
+    assert_eq(killed.signal_name().unwrap_or(""), "SIGSEGV")
+
+test "a program that takes too long is stopped, and its output is kept":
+    started := time.mono_millis()
+    # the shell is stopped, and `sleep` goes on with the pipes
+    ended := shell("echo before; sleep 5; echo after", 1)!
+    assert(time.mono_millis() - started < 4 * SECOND)
+    assert(ended.timed_out)
+    assert_eq(ended.stdout, "before\n")
+    assert_eq(ended.signal_name().unwrap_or(""), "SIGKILL")
+
+test "output that isn't text counts as none":
+    assert_eq(shell("printf 'a\\377b'", 10)!.stdout, "")
+
+test "a program that isn't there is an error":
+    assert(Job("/nothing/here", [], "/", {}, 1).run().is_err)

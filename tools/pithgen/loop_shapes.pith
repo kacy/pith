@@ -1,0 +1,186 @@
+# loop_shapes.pith - ownership shapes that change what they walk
+#
+# a `for` loop, a `map`, a `filter` or a `reduce` over a list, whose body or function
+# empties the list, replaces it or adds to it.
+
+from maker import Made, Maker, Written, codes_of, node, text_list, texts_of
+
+## a loop that changes its list and then reads the element it is at.
+fn changed_loop(maker: Maker, name: String, change: List[String]) -> Written:
+    first := maker.literal("a")
+    lines := [text_list(name, [first, maker.literal("b")]), "for s in {name}:"]
+    lines.extend(change.map(fn(line: String) => "    {line}"))
+    lines.extend(["    {maker.print("{{s}}")}", "    break"])
+    return Written(lines, first.text)
+
+## the loop clears its list.
+pub fn clear(maker: Maker, name: String) -> Written:
+    return changed_loop(maker, name, ["{name}.clear()", "orefill({name})"])
+
+## the loop removes the element it is at.
+pub fn remove(maker: Maker, name: String) -> Written:
+    return changed_loop(maker, name, ["{name}.remove(0)", "orefill({name})"])
+
+## the loop puts another string in the place it is at.
+pub fn replace(maker: Maker, name: String) -> Written:
+    return changed_loop(maker, name, ["{name}[0] = \"oset-ownpayload-xxxxxx\"", "orefill({name})"])
+
+## the change is in a function that gets the list.
+pub fn call(maker: Maker, name: String) -> Written:
+    return changed_loop(maker, name, ["owipe({name})"])
+
+## the elements are structs with a list of their own.
+pub fn structs(maker: Maker, name: String) -> Written:
+    first := maker.literal("a")
+    tag := maker.literal("t")
+    return Written([
+        "mut {name}: List[ONode] := [{node(first, 1, tag.code)}]",
+        "for p in {name}:",
+        "    {name}.clear()",
+        "    orefill_nodes({name})",
+        "    {maker.print("{{p.name}} {{p.tags.len()}} {{p.tags[0]}}")}",
+        "    break"
+    ], "{first.text} 1 {tag.text}")
+
+## the list is a global, which a function changes.
+pub fn global_list(maker: Maker, _name: String) -> Written:
+    first := maker.literal("g")
+    second := maker.literal("g")
+    return Written([
+        "og_xs = [{first.code}, {second.code}]",
+        "for s in og_xs:",
+        "    oclear_global()",
+        "    {maker.print("{{s}}")}",
+        "    break"
+    ], first.text)
+
+## a closure has the list, and the loop calls it.
+pub fn closure(maker: Maker, name: String) -> Written:
+    first := maker.literal("c")
+    second := maker.literal("c")
+    clearing := maker.name()
+    return Written([
+        text_list(name, [first, second]),
+        "{clearing} := fn():",
+        "    {name}.clear()",
+        "for s in {name}:",
+        "    orun_then_read({clearing}, s)",
+        "    {maker.print("{{s}}")}",
+        "    break"
+    ], first.text)
+
+## a function returns the element after it has cleared the list.
+pub fn early_return(maker: Maker, name: String) -> Written:
+    first := maker.literal("r")
+    second := maker.literal("r")
+    return Written([
+        text_list(name, [first, second]),
+        maker.print("{{ofirst_after_clear({name})}} {{{name}.len()}}")
+    ], "{first.text} 0")
+
+## a loop without a `break`. it ends where the list ends after a removal, and it doesn't
+## go on to what was added.
+pub fn shrink(maker: Maker, name: String) -> Written:
+    items := [maker.literal("w"), maker.literal("w"), maker.literal("w"), maker.literal("w")]
+    count := maker.name()
+    if maker.rng.chance(50):
+        return Written([
+            text_list(name, items),
+            "mut {count} := 0",
+            "for s in {name}:",
+            "    {name}.remove({name}.len() - 1)",
+            "    {count} = {count} + 1",
+            "    if s.len() == 0:",
+            "        continue",
+            maker.print("{{{count}}} {{{name}.len()}}")
+        ], "2 2")
+    maker.label = "grow"
+    return Written([
+        text_list(name, [items[0], items[1]]),
+        "mut {count} := 0",
+        "for s in {name}:",
+        "    {name}.push(s + s)",
+        "    {count} = {count} + 1",
+        maker.print("{{{count}}} {{{name}.len()}} {{{name}[3]}}")
+    ], "2 4 {items[1].text}{items[1].text}")
+
+## the inner of two loops clears a list of the outer one's element.
+pub fn nested(maker: Maker, name: String) -> Written:
+    first := maker.literal("n")
+    tag := maker.literal("t")
+    return Written([
+        "{name}: List[ONode] := [{node(first, 1, tag.code)}]",
+        "for p in {name}:",
+        "    for t in p.tags:",
+        "        p.tags.clear()",
+        "        orefill(p.tags)",
+        "        {maker.print("{{p.name}} {{t}}")}",
+        "        break",
+        "    break"
+    ], "{first.text} {tag.text}")
+
+## a list in a struct, walked with a function that replaces both the list and itself.
+fn walk_in_holder(maker: Maker, name: String, walk: String, ending: String) -> Written:
+    items := [maker.heap("w"), maker.heap("w"), maker.heap("w")]
+    walked := maker.name()
+    return Written([
+        "{name} := OItems(items: [{codes_of(items)}], f: oplain)",
+        "oinstall_walk({name})",
+        "{walked} := {name}.items.{walk}",
+        maker.print("{{{walked}.join(\",\")}}")
+    ], texts_of(items).map(fn(text: String) => text + ending).join(","))
+
+## `map` with a function from the same struct as the list.
+pub fn map_field(maker: Maker, name: String) -> Written:
+    return walk_in_holder(maker, name, "map({name}.f)", "!")
+
+## `filter` with a closure that calls that function.
+pub fn filter_field(maker: Maker, name: String) -> Written:
+    return walk_in_holder(maker, name, "filter(fn(s: String) => {name}.f(s).len() > 0)", "")
+
+## a `map`, `filter` or `reduce`, and what it makes of two strings.
+struct Walk:
+    call: String
+    ## the parameters and the result type of its function
+    signature: String
+    result: String
+    ## how to print what it returns
+    read: String
+    shown: String
+
+## a list that the function of its own `map`, `filter` or `reduce` changes. it has
+## `length` elements after that.
+fn changed_walk(maker: Maker, name: String, change: String, length: Int) -> Written:
+    first := maker.heap("w")
+    second := maker.heap("w")
+    function := maker.name()
+    walked := maker.name()
+    a := first.text
+    b := second.text
+    joined := "{walked}.join(\",\")"
+    walk := maker.rng.pick([
+        Walk("map({function})", "(s: String) -> String", "s + \"?\"", joined, "{a}?,{b}?"),
+        Walk("filter({function})", "(s: String) -> Bool", "s.len() > 0", joined, "{a},{b}"),
+        Walk("reduce(\"\", {function})", "(acc: String, s: String) -> String", "acc + s", walked, "{a}{b}")
+    ])
+    return Written([
+        text_list(name, [first, second]),
+        "{function} := fn{walk.signature}:",
+        "    {change}",
+        "    oscrub()",
+        "    return {walk.result}",
+        "{walked} := {name}.{walk.call}",
+        maker.print("{{{walk.read}}} {{{name}.len()}}")
+    ], "{walk.shown} {length}")
+
+## the function clears the list.
+pub fn walk_and_clear(maker: Maker, name: String) -> Written:
+    return changed_walk(maker, name, "{name}.clear()", 0)
+
+## the function adds to the list.
+pub fn walk_and_push(maker: Maker, name: String) -> Written:
+    return changed_walk(maker, name, "{name}.push(\"ogrow\" + \"-x\")", 4)
+
+## the function replaces the first element.
+pub fn walk_and_replace(maker: Maker, name: String) -> Written:
+    return changed_walk(maker, name, "{name}[0] = \"oother\" + \"-x\"", 2)

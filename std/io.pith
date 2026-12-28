@@ -13,6 +13,7 @@
 
 import std.bytes as bytes
 import std.runtime.fd as fd
+import std.runtime.process as children
 import std.runtime.standard as standard
 import std.time as time
 from std.bytes import ByteBuffer
@@ -184,26 +185,20 @@ struct TcpStream:
 struct FileStream:
     file: fd.SharedFile
 
-# the child process a Process and its pipe views stand for. the process and
-# every view share one of these, so the child is closed when the last of them
-# dies: a pipe view outlives a Process that went out of scope. closing gives
-# back the runtime's entry and the pipe fds. it neither waits for the child nor
-# kills it: a child still running is reaped without blocking once it exits.
-pub struct ProcessHandle:
-    pub id: Int
-
-# a child process started by spawn_process.
+# a child process started by spawn_process. it shares the child with the views of its pipes,
+# so the child is closed when the last of them dies, and a view can outlive the Process.
+# closing it closes the pipes, and neither waits for the child nor ends it.
 struct Process:
-    pub handle: ProcessHandle
+    pub child: children.Child
 
 struct ProcessStdin:
-    pub handle: ProcessHandle
+    pub child: children.Child
 
 struct ProcessStdout:
-    pub handle: ProcessHandle
+    pub child: children.Child
 
 struct ProcessStderr:
-    pub handle: ProcessHandle
+    pub child: children.Child
 
 impl StringReader:
     fn read(max_bytes: Int) -> String!:
@@ -742,25 +737,25 @@ fn file_stream_close(stream: FileStream):
 
 # spawn a shell command and return a process handle.
 pub fn spawn_process(command: String) -> Process!:
-    return Process(ProcessHandle(process_spawn(command)!))
+    return Process(children.start_shell(command)!)
 
 fn process_stdin(process: Process) -> ProcessStdin:
-    return ProcessStdin(process.handle)
+    return ProcessStdin(process.child)
 
 fn process_stdout(process: Process) -> ProcessStdout:
-    return ProcessStdout(process.handle)
+    return ProcessStdout(process.child)
 
 fn process_stderr(process: Process) -> ProcessStderr:
-    return ProcessStderr(process.handle)
+    return ProcessStderr(process.child)
 
 fn process_stdin_write_bytes(writer: ProcessStdin, data: Bytes) -> Int!:
-    return process_write_bytes(writer.handle.id, data)
+    return writer.child.write(data)!
 
 fn process_stdout_read_bytes(reader: ProcessStdout, max_bytes: Int) -> Bytes!:
-    return process_read_bytes(reader.handle.id, max_bytes)
+    return children.read(reader.child.output, max_bytes)!
 
 fn process_stderr_read_bytes(reader: ProcessStderr, max_bytes: Int) -> Bytes!:
-    return process_read_err_bytes(reader.handle.id, max_bytes)
+    return children.read(reader.child.errors, max_bytes)!
 
 fn process_stdin_write_worker(writer: ProcessStdin, data: String) -> Int!:
     return process_stdin_write(writer, data)
@@ -781,13 +776,13 @@ fn process_stderr_read_bytes_worker(reader: ProcessStderr, max_bytes: Int) -> By
     return process_stderr_read_bytes(reader, max_bytes)
 
 fn wait_process(process: Process) -> Int:
-    return process_wait(process.handle.id)
+    return process.child.wait()
 
 fn kill_process(process: Process) -> Bool:
-    return process_kill(process.handle.id)
+    return process.child.kill()
 
 fn close_process(process: Process):
-    process.handle.close()
+    process.child.close()
 
 fn empty_string_parts() -> List[String]:
     return []
@@ -2624,7 +2619,7 @@ impl Closer for ProcessStdin:
     # end of its input (sort, wc) sees end of file. flush a buffered writer
     # over it first. a later write fails, and a second close is a no-op.
     fn close():
-        process_close_stdin(self.handle.id)
+        self.child.close_input()
 
 impl BytesWriter for ProcessStdin:
     fn write_bytes(data: Bytes) -> Int!:
@@ -2778,19 +2773,6 @@ impl Process:
 impl Closer for Process:
     fn close():
         close_process(self)
-
-impl ProcessHandle:
-    # give back the runtime's entry for the child and close its pipes, which
-    # ends a read another task is parked in. a second close is a no-op: process
-    # ids are never reissued.
-    fn close():
-        process_close(self.id)
-
-# the child is closed when the last Process or pipe view naming it dies. this
-# is close(), so it does not wait for the child or kill it.
-impl Drop for ProcessHandle:
-    fn drop():
-        self.close()
 
 impl TcpStream:
     fn read(max_bytes: Int) -> String!:

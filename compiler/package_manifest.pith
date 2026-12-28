@@ -1,9 +1,10 @@
 # package_manifest.pith — pith.toml and pith.lock reader and path helpers
 #
 # Shared between the compiler import driver (ir_driver) and the package CLI
-# (pith_main). Kept read-only and free of stdlib imports so ir_driver and its
-# bootstrap seed stay small; editing, validation, and lockfile writing live in
-# package_manifest_edit.pith.
+# (pith_main). Kept read-only so ir_driver and its bootstrap seed stay small;
+# editing, validation, and lockfile writing live in package_manifest_edit.pith.
+
+import std.os as os
 
 ## Package metadata parsed from the `[package]` table of `pith.toml`.
 pub struct PackageMetadata:
@@ -89,7 +90,7 @@ pub fn pm_normalize_path(raw: String) -> String:
         return "."
     return joined
 
-## Resolve `raw` against a pre-fetched `cwd` without invoking `os_getcwd()`.
+## Resolve `raw` against a pre-fetched `cwd` without invoking `os.cwd()`.
 pub fn pm_abs_path_with_cwd(raw: String, cwd: String) -> String:
     if raw.starts_with("/"):
         return pm_normalize_path(raw)
@@ -101,7 +102,7 @@ pub fn pm_abs_path_with_cwd(raw: String, cwd: String) -> String:
 pub fn pm_abs_path(raw: String) -> String:
     if raw.starts_with("/"):
         return pm_normalize_path(raw)
-    return pm_abs_path_with_cwd(raw, os_getcwd())
+    return pm_abs_path_with_cwd(raw, os.cwd())
 
 ## Return true if `text` contains any ASCII control character (< 0x20 or 0x7f).
 pub fn pm_has_control_char(text: String) -> Bool:

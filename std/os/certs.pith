@@ -3,12 +3,28 @@
 # this is intentionally tiny: native tls needs a way to load trusted roots
 # without going through rustls.
 
-# return the operating system certificate root bundle as pem text.
+import std.bytes as bytes
+import std.env as env
+
+# where the systems keep them
+BUNDLES := [
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+]
+
+# return the operating system certificate root bundle as pem text. SSL_CERT_FILE names
+# another bundle to try first.
 pub fn roots_pem() -> String!:
-    data := os_cert_roots_pem()
-    if data == "":
-        fail "system certificate roots not found"
-    return data
+    mut paths := [env.str_or("SSL_CERT_FILE", "")]
+    paths.extend(BUNDLES)
+    for path in paths:
+        # a bundle can have comments that aren't UTF-8
+        text := bytes.to_string_lossy(read_file_bytes(path) catch bytes.empty())
+        if text.contains("-----BEGIN CERTIFICATE-----"):
+            return text
+    fail "system certificate roots not found"
 
 test "system roots helper is callable":
     roots := roots_pem()

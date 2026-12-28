@@ -35,7 +35,7 @@ pub NAMED_DECLS := ",fn_decl,struct_decl,enum_decl,interface_decl,test_decl,"
 # name alone when the receiver's type does not say whose method it is.
 # `implicit` holds the calls the lowering makes at a node without the source
 # spelling them (see implicit_calls), and `implicit_nodes` marks the nodes
-# built for them.
+# built for them. `in_runtime` marks the modules under std.runtime.
 pub struct ProgramFns:
     pub nodes: List[Int]
     pub modules: List[Int]
@@ -50,10 +50,11 @@ pub struct ProgramFns:
     pub iface_decl_methods: Map[Int, Bool]
     pub live: Map[Int, Bool]
     pub pruned: Bool
+    pub in_runtime: List[Bool]
 
 ## build the whole-program function, method, and import index once for `roots`.
 pub fn build_program_fns(roots: List[Int]) -> ProgramFns:
-    fns := ProgramFns(nodes: [], modules: [], free_fns: {}, methods_by_name: {}, aliases: {}, from_names: {}, module_of: {}, defs: get_definition_of(), implicit: {}, implicit_nodes: {}, iface_decl_methods: {}, live: {}, pruned: false)
+    fns := ProgramFns(nodes: [], modules: [], free_fns: {}, methods_by_name: {}, aliases: {}, from_names: {}, module_of: {}, defs: get_definition_of(), implicit: {}, implicit_nodes: {}, iface_decl_methods: {}, live: {}, pruned: false, in_runtime: roots.map(is_runtime_module))
     for r, i in roots:
         collect_functions(r, i, false, fns)
     record_imports(roots, fns)
@@ -61,10 +62,11 @@ pub fn build_program_fns(roots: List[Int]) -> ProgramFns:
 
 ## whether any module in `roots` contains a `spawn` expression (ignoring
 ## colocated `test` blocks of imported modules, which are never compiled or run
-## when building the entry module).
+## when building the entry module). the tasks of std.runtime are the runtime's own:
+## they touch nothing that the program can change, so they don't make it share anything.
 pub fn program_has_spawn(roots: List[Int]) -> Bool:
     for r, i in roots:
-        if first_spawn(r, i != 0) >= 0:
+        if not is_runtime_module(r) and first_spawn(r, i != 0) >= 0:
             return true
     return false
 
@@ -184,7 +186,7 @@ fn record_imports(roots: List[Int], fns: ProgramFns):
 ## matter.
 pub fn collect_call_targets(idx: Int, module: Int, fns: ProgramFns, out: List[Int]) -> Int:
     node := get_node(idx)
-    if node.kind == "spawn":
+    if node.kind == "spawn" and not fns.in_runtime[module]:
         return idx
     resolve_call(idx, module, fns, out)
     resolve_function_name(idx, module, fns, out)
@@ -776,6 +778,9 @@ pub fn prune_dead_std(roots: List[Int], fns: ProgramFns):
 ## whether the sharing passes judge function `idx`.
 pub fn is_live_fn(fns: ProgramFns, idx: Int) -> Bool:
     return not fns.pruned or fns.live.contains_key(idx)
+
+fn is_runtime_module(root: Int) -> Bool:
+    return get_resolved_module_path(root).starts_with("std.runtime.")
 
 fn is_std_module(root: Int) -> Bool:
     path := get_resolved_module_path(root)

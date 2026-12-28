@@ -10,29 +10,24 @@
 #
 #   code := process.run_shell("ls -la")
 
-from std.io import ProcessHandle, ProcessStdin, ProcessStdout, ProcessStderr, buffered_writer
+from std.io import ProcessStdin, ProcessStdout, ProcessStderr, buffered_writer
 from std.concurrent import Context, BlockingError, WaitError, blocking_failed, background, with_timeout
 import std.bytes as bytes
+import std.runtime.process as children
 import std.time as time
-
-# what process_status adds to the number of the signal that ended a child.
-ENDED_BY_SIGNAL := 256
 
 # a process command builder with argv, cwd, and env overrides.
 pub struct Command:
     pub program: String
     pub argv: List[String]
     pub cwd_path: String
-    pub env_keys: List[String]
-    pub env_values: List[String]
+    pub variables: Map[String, String]
 
 # a running child process. it shares the child with the pipe views its
 # stdin(), stdout() and stderr() return, and the child is closed when the last
-# of them dies (see std.io.ProcessHandle): close() says when, and a process
-# nobody closes no longer leaks its entry and pipe fds. neither waits for the
-# child or kills it.
+# of them dies. close() says when. neither waits for the child or kills it.
 pub struct Process:
-    pub handle: ProcessHandle
+    pub child: children.Child
     wait_started: AtomicInt
     wait_done: Channel[Int]
     wait_code: AtomicInt
@@ -53,32 +48,26 @@ pub struct ExitError:
 
 # starts a command builder for one program.
 pub fn command(program: String) -> Command:
-    return Command(program, [], "", [], [])
+    return Command(program, [], "", {})
 
 impl Command:
     fn arg(value: String) -> Command:
         argv := self.argv.copy()
         argv.push(value)
-        return Command(self.program, argv, self.cwd_path, self.env_keys.copy(), self.env_values.copy())
+        return Command(self.program, argv, self.cwd_path, self.variables.copy())
 
     fn args(values: List[String]) -> Command:
         argv := self.argv.copy()
         argv.extend(values)
-        return Command(self.program, argv, self.cwd_path, self.env_keys.copy(), self.env_values.copy())
+        return Command(self.program, argv, self.cwd_path, self.variables.copy())
 
     fn env(name: String, value: String) -> Command:
-        keys := self.env_keys.copy()
-        values := self.env_values.copy()
-        idx := keys.index_of(name)
-        if idx != none:
-            values[idx.unwrap_or(0)] = value
-        else:
-            keys.push(name)
-            values.push(value)
-        return Command(self.program, self.argv.copy(), self.cwd_path, keys, values)
+        variables := self.variables.copy()
+        variables[name] = value
+        return Command(self.program, self.argv.copy(), self.cwd_path, variables)
 
     fn cwd(path: String) -> Command:
-        return Command(self.program, self.argv.copy(), path, self.env_keys.copy(), self.env_values.copy())
+        return Command(self.program, self.argv.copy(), path, self.variables.copy())
 
     fn start() -> Process!:
         return start(self)
@@ -110,11 +99,11 @@ impl Command:
     fn output_ctx(ctx: Context) -> Output!BlockingError:
         return output_ctx(self, ctx)
 
-fn make_process(handle_id: Int) -> Process:
-    return Process(ProcessHandle(handle_id), AtomicInt(0), Channel[Int](1), AtomicInt(-1), AtomicInt(0))
+fn make_process(child: children.Child) -> Process:
+    return Process(child, AtomicInt(0), Channel[Int](1), AtomicInt(-1), AtomicInt(0))
 
-fn run_single_waiter(handle_id: Int, done: Channel[Int], code_cell: AtomicInt, finished: AtomicInt):
-    code := process_wait(handle_id)
+fn run_single_waiter(child: children.Child, done: Channel[Int], code_cell: AtomicInt, finished: AtomicInt):
+    code := child.wait()
     code_cell.store(code)
     finished.store(1)
     done.try_send(code)
@@ -122,7 +111,7 @@ fn run_single_waiter(handle_id: Int, done: Channel[Int], code_cell: AtomicInt, f
 
 fn ensure_waiter(process: Process):
     if process.wait_started.compare_set(0, 1):
-        task := spawn run_single_waiter(process.handle.id, process.wait_done, process.wait_code, process.wait_finished)
+        task := spawn run_single_waiter(process.child, process.wait_done, process.wait_code, process.wait_finished)
         task.detach()
 
 fn read_stdout_into(process: Process, ch: Channel[String!]):
@@ -166,16 +155,18 @@ pub fn wait_ctx(process: Process, ctx: Context) -> Int!WaitError:
 
 # starts a process without waiting for it.
 pub fn start(cmd: Command) -> Process!:
-    return spawn_process(cmd, false)!
+    return start_with(cmd, children.Streams.Piped)!
 
-fn spawn_process(cmd: Command, attached: Bool) -> Process!:
-    return make_process(process_spawn_argv(cmd.program, cmd.argv, cmd.cwd_path, cmd.env_keys, cmd.env_values, attached)!)
+fn start_with(cmd: Command, streams: children.Streams) -> Process!:
+    child := children.start(cmd.program, cmd.argv, cmd.cwd_path, cmd.variables, streams) catch reason:
+        fail children.failure("could not start", cmd.program, reason)
+    return make_process(child)
 
 # starts a process on this one's own input, output and error streams, so what
 # it prints appears as it runs and it can use the terminal. its stdin(),
 # stdout() and stderr() have no pipe to read or write.
 pub fn start_attached(cmd: Command) -> Process!:
-    return spawn_process(cmd, true)!
+    return start_with(cmd, children.Streams.Shared)!
 
 # runs a command like start_attached does, and returns its exit status.
 pub fn run_attached(cmd: Command) -> Int!:
@@ -193,9 +184,9 @@ pub fn run_ctx(cmd: Command, ctx: Context) -> Int!BlockingError:
 
 # runs a command and captures its stdout and stderr.
 pub fn output(cmd: Command) -> Output!:
-    handle := process_output_argv(cmd.program, cmd.argv, cmd.cwd_path, cmd.env_keys, cmd.env_values)!
-    defer process_output_close(handle)
-    return Output(process_output_status(handle), process_output_stdout(handle), process_output_stderr(handle))
+    ran := children.run(cmd.program, cmd.argv, cmd.cwd_path, cmd.variables) catch reason:
+        fail children.failure("could not run", cmd.program, reason)
+    return Output(children.shell_status(ran.status), bytes.to_string_lossy(ran.output), bytes.to_string_lossy(ran.errors))
 
 # runs a command and fails when the exit status is nonzero.
 pub fn output_checked(cmd: Command) -> Output!ExitError:
@@ -267,19 +258,19 @@ pub fn output_ctx(cmd: Command, ctx: Context) -> Output!BlockingError:
 
 impl Process:
     fn stdin() -> ProcessStdin:
-        return ProcessStdin(self.handle)
+        return ProcessStdin(self.child)
 
     fn stdout() -> ProcessStdout:
-        return ProcessStdout(self.handle)
+        return ProcessStdout(self.child)
 
     fn stderr() -> ProcessStderr:
-        return ProcessStderr(self.handle)
+        return ProcessStderr(self.child)
 
     fn wait() -> Int:
         if self.wait_finished.load() != 0:
             return self.wait_code.load()
         if self.wait_started.compare_set(0, 1):
-            code := process_wait(self.handle.id)
+            code := self.child.wait()
             self.wait_code.store(code)
             self.wait_finished.store(1)
             self.wait_done.try_send(code)
@@ -295,25 +286,21 @@ impl Process:
     # runs. wait() reports a signal as 128 plus its number, which a child can
     # exit with too.
     fn signal() -> Int?:
-        status := process_status(self.handle.id)
-        if status < ENDED_BY_SIGNAL:
+        status := self.child.look()
+        if status < children.ENDED_BY_SIGNAL:
             return none
-        return status - ENDED_BY_SIGNAL
+        return status - children.ENDED_BY_SIGNAL
 
     # the status that wait() would return, or none while the child runs.
     fn try_wait() -> Int?:
-        status := process_status(self.handle.id)
-        if status < 0:
-            return none
-        if status >= ENDED_BY_SIGNAL:
-            return status - ENDED_BY_SIGNAL + 128
-        return status
+        status := self.child.look()
+        return if status < 0: none else: children.shell_status(status)
 
     fn kill() -> Bool:
-        return process_kill(self.handle.id)
+        return self.child.kill()
 
     fn close():
-        self.handle.close()
+        self.child.close()
 
 # the pipe methods (ProcessStdin's write family, and the read family of
 # ProcessStdout and ProcessStderr) are declared once in std.io, the
@@ -340,17 +327,17 @@ impl Output:
 
 # starts a shell command as a child process.
 pub fn start_shell(command_text: String) -> Process!:
-    return make_process(process_spawn(command_text)!)
+    return make_process(children.start_shell(command_text)!)
 
 # runs a shell command and returns its exit status, or 128 plus the signal
 # number when a signal ended it.
 pub fn run_shell(command_text: String) -> Int:
-    return exec(command_text)
+    return children.exec(command_text)
 
 # runs a shell command and returns stdout. fails when the command cannot
 # start or a signal ends it; a nonzero exit still returns its stdout.
 pub fn output_shell(command_text: String) -> String!:
-    return exec_output(command_text)
+    return children.exec_output(command_text)!
 
 test "process command builder stores argv cwd and env":
     cmd := command("tool").arg("one").args(["two", "three"]).cwd("/tmp").env("MODE", "dev")
@@ -360,9 +347,7 @@ test "process command builder stores argv cwd and env":
     assert(cmd.argv[0] == "one")
     assert(cmd.argv[2] == "three")
     assert(cmd.cwd_path == "/tmp")
-    assert_eq(cmd.env_keys.len(), 1)
-    assert(cmd.env_keys[0] == "MODE")
-    assert(cmd.env_values[0] == "dev")
+    assert_eq(cmd.variables, {"MODE": "dev"})
 
 test "process output helpers classify status":
     ok := Output(0, " pith" + "\n", "")

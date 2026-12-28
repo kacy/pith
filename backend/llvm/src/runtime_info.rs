@@ -219,10 +219,12 @@ pub(crate) fn machine_type(ty: MachineType) -> (&'static str, &'static str) {
     }
 }
 
-/// The declaration of a C function.
+/// The declaration of a C function. `nobuiltin` keeps every call that the program makes:
+/// LLVM knows functions such as `memset` and `free` by name, and would drop a wipe of
+/// memory that is freed next.
 pub(crate) fn extern_declaration(function: &ExternFunction) -> String {
     let params: Vec<String> = function.params.iter().map(|ty| machine_type(*ty)).map(|(name, attribute)| format!("{name}{attribute}")).collect();
-    format!("declare {} @{}({}) nounwind nomerge\n", machine_type(function.result).0, function.name, params.join(", "))
+    format!("declare {} @{}({}) nobuiltin nounwind nomerge\n", machine_type(function.result).0, function.name, params.join(", "))
 }
 
 /// The declarations of the runtime's functions.

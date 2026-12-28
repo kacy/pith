@@ -430,6 +430,9 @@ a mismatch: the branches settle on the value's optional, so
 `match v: none => none; x => x` is a `T?`, and a value beside its own optional
 settles on the optional the same way.
 
+The arms of a `match` or `select` that is a statement of its own can have
+different types, because nothing uses their values.
+
 ### E226: interface constraint violation
 
 A type doesn't satisfy the interface bounds required by a generic parameter.

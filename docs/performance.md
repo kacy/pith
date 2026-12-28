@@ -96,13 +96,26 @@ LLVM is not part of Pith. Install version 19 or later first:
 
 | System | Command |
 |---|---|
-| macOS | `brew install llvm` |
+| macOS, Apple silicon | `brew install llvm` |
+| macOS, Intel | LLVM's own package, below |
 | Ubuntu 24.04 | `sudo apt install clang-19 llvm-19` |
 | Fedora | `sudo dnf install clang llvm` |
 | Arch Linux | `sudo pacman -S clang llvm` |
 
 Pith looks for LLVM on the path and then in the directories that these packages
 use. Builds without `--release` do not need it.
+
+Homebrew no longer has prebuilt packages for Intel Macs, so `brew install llvm`
+compiles LLVM there, which takes hours. Version 19 of LLVM is the last one with a
+package for them. It is a download of 1.5 GB, and Pith needs only three of its
+programs:
+
+```sh
+name=LLVM-19.1.7-macOS-X64
+curl -LO https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/$name.tar.xz
+tar -xJf $name.tar.xz $name/bin/clang $name/bin/clang-19 $name/bin/opt $name/bin/llc
+export PATH="$PWD/$name/bin:$PATH"
+```
 
 The LLVM backend is newer than the default one. If a program behaves differently
 with `--release`, that is a bug, and a report is welcome.

@@ -100,6 +100,17 @@ pub fn set_node_value(idx: Int, value: String):
     n := nodes[idx]
     nodes[idx] = Node(n.kind, value, n.children, n.line, n.col, n.type_args, n.name_line, n.name_col, n.is_unsafe)
 
+## make the arms of a `match` or `select` run as statements. an arm on one line ends
+## in a `body` that gives the whole its value, and a `block` gives none.
+pub fn discard_arm_values(idx: Int):
+    for child in nodes[idx].children:
+        arm := nodes[child]
+        if arm.kind.ends_with("arm") and arm.children.len() > 0:
+            last := arm.children[arm.children.len() - 1]
+            n := nodes[last]
+            if n.kind == "body":
+                nodes[last] = Node("block", n.value, n.children, n.line, n.col, n.type_args, n.name_line, n.name_col, n.is_unsafe)
+
 # replace a node's value and children, keeping its kind and its place in the
 # file. the checker uses it to turn `s += x` into `s = s + x` for a string.
 pub fn rewrite_node(idx: Int, value: String, children: List[Int]):

@@ -124,7 +124,8 @@ fn main():
 nobody was listening
 ```
 
-`select` gives you a value, so every arm has to produce the same type.
+`select` gives you a value, so every arm has to produce the same type. If you don't use
+the value, their types can differ.
 
 `timeout` is in milliseconds. Add a `default` arm if you don't want to wait at all.
 It runs when nothing else is ready.

@@ -10,6 +10,7 @@
 
 import std.bytes as bytes
 import std.c as c
+import std.encoding as encoding
 
 extern "c":
     fn ZSTD_compressBound(size: Int) -> Int
@@ -202,13 +203,13 @@ SMALL_WINDOW_FRAME := "28b52ffd0458a1000068656c6c6f2073747265616d696e67207a73746
 WIDE_WINDOW_FRAME := "28b52ffd0478c90000736d616c6c207061796c6f61642068756765207769" + "6e646f775bca4478"
 
 test "a frame without a size decodes under a small bound":
-    frame := from_hex(SMALL_WINDOW_FRAME)!
+    frame := encoding.from_hex(SMALL_WINDOW_FRAME)!
     assert_eq(decompress_bounded(frame, 64)!.to_string_utf8()!, "hello streaming zstd")
     assert_eq(decompress_bounded(frame, 20)!.len(), 20)
     assert(decompress_bounded(frame, 19).is_err)
 
 test "a window larger than the bound allows is refused":
-    frame := from_hex(WIDE_WINDOW_FRAME)!
+    frame := encoding.from_hex(WIDE_WINDOW_FRAME)!
     assert(decompress_bounded(frame, 1024).is_err)
     assert_eq(decompress_bounded(frame, 64 * 1024 * 1024)!.to_string_utf8()!, "small payload huge window")
 

@@ -1,18 +1,16 @@
-# ir_metadata_collect.pith: string prepass and phase 1/2 metadata collectors
+# ir_metadata_collect.pith: phase 1/2 metadata collectors
 # for imports, type aliases, structs, enums, impls, Drop, and globals.
 
 from ast import Node, get_node, node_count
 from lexer import int_literal_value
 from checker import c_argument_widens_to_optional, c_argument_widens_to_result, c_interface_coercion, collect_generic_parameter_names, decode_tid_list, enum_instance_base_name, enum_instance_tids, enum_instance_type_args, get_generic_declaration_index, has_generic_declaration, struct_instance_base_name, struct_instance_tids, struct_instance_type_args
 from types import get_type_name, lookup_entry_type_id, lookup_qualified_type_id, lookup_type_id
-from type_names import written_name
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind, ir_unwrap_pub_child, ir_unwrap_pub_node
-from ir_common import ir_base_decl_name, ir_cached_string_nodes, ir_collect_bind_parts, ir_global_storage_symbol, ir_import_impl_method_name, ir_import_target_name, ir_root_items
-from ir_metadata import ir_sentinel_result_builtin_names
+from ir_common import ir_base_decl_name, ir_collect_bind_parts, ir_global_storage_symbol, ir_import_impl_method_name, ir_import_target_name, ir_root_items
 from ir_builder import ir_emit, ir_label, ir_reg, ir_str
-from ir_state import ir_all_module_paths, ir_all_module_roots, ir_assoc_bindings, ir_boxed_enums, ir_collecting_entry_impls, ir_count_marks, ir_current_global_symbol, ir_current_module_path, ir_entry_root, ir_enum_payload_kinds, ir_enum_variant_lists, ir_func_result_ok_kinds, ir_func_returns, ir_generic_decl_tparams, ir_global_map_value_types, ir_impl_method_owner, ir_impl_methods, ir_import_renames, ir_interface_decl_index, ir_layout_only_structs, ir_local_func_names, ir_local_struct_names, ir_local_sym, ir_module_aliases, ir_mutable_global_names, ir_next_tls_slot, ir_preloaded_import_paths, ir_preloaded_import_roots, ir_record_global_slot, ir_record_global_type, ir_reset_import_metadata, ir_reset_phase_one_metadata, ir_reset_phase_two_metadata, ir_result_reg_blocked, ir_result_reg_funcs, ir_struct_decl_nodes, ir_struct_drop_symbols, ir_struct_field_default_nodes, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_struct_names, ir_test_source_file, ir_threadlocal_kinds, ir_threadlocal_slots, ir_type_assoc_names
+from ir_state import ir_all_module_paths, ir_all_module_roots, ir_assoc_bindings, ir_boxed_enums, ir_collecting_entry_impls, ir_count_marks, ir_current_global_symbol, ir_current_module_path, ir_entry_root, ir_enum_payload_kinds, ir_enum_variant_lists, ir_func_result_ok_kinds, ir_func_returns, ir_generic_decl_tparams, ir_global_map_value_types, ir_impl_method_owner, ir_impl_methods, ir_import_renames, ir_interface_decl_index, ir_layout_only_structs, ir_local_func_names, ir_local_struct_names, ir_module_aliases, ir_mutable_global_names, ir_next_tls_slot, ir_preloaded_import_paths, ir_preloaded_import_roots, ir_record_global_slot, ir_record_global_type, ir_reset_import_metadata, ir_reset_phase_one_metadata, ir_reset_phase_two_metadata, ir_result_reg_blocked, ir_result_reg_funcs, ir_struct_decl_nodes, ir_struct_drop_symbols, ir_struct_field_default_nodes, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_struct_names, ir_test_source_file, ir_threadlocal_kinds, ir_threadlocal_slots, ir_type_assoc_names
 from ir_types import ir_checked_type, ir_impl_method_key, ir_impl_tid_key, ir_register_one_specialized_method_name, ir_resolve_assoc_type, ir_resolve_plain_type_node, ir_retkind
-from ir_symbols import ir_collect_from_import_renames, ir_collect_preloaded_root_metadata, ir_has_generic_params, ir_is_fn_decl_kind, ir_record_generic_function_decl, ir_record_generic_method_decl, ir_register_import_alias, ir_resolve_map_value_type_node, ir_resolve_type_node, ir_tid_symbol_spelling
+from ir_symbols import ir_collect_from_import_renames, ir_collect_preloaded_root_metadata, ir_function_symbol, ir_has_generic_params, ir_is_fn_decl_kind, ir_record_generic_function_decl, ir_record_generic_method_decl, ir_register_import_alias, ir_resolve_map_value_type_node, ir_resolve_type_node, ir_tid_symbol_spelling
 from ir_primitives import ir_emit_call0, ir_emit_call1, ir_emit_call2, ir_emit_label
 from ir_storage_emit import ir_emit_func_header, ir_emit_zero_ret_endfunc, ir_tls_key
 from ir_type_infer import ir_extract_return_type, ir_impl_defines_method, ir_impl_type_name, ir_impl_interface_base, ir_impl_target_type, ir_infer_type, ir_inherited_default_indices, ir_is_type_node_kind, ir_maybe_register_result_reg, ir_module_root_for_path, ir_owner_type_param_count, ir_result_reg_enabled, ir_struct_field_name, ir_top_level_decl_name
@@ -20,35 +18,6 @@ from ir_analysis import ir_maybe_register_result_reg_method, ir_result_reg_metho
 from ir_count_marks import ir_count_mark_kind
 from ir_dtors_tracers import ir_emit_startup_calls
 from ir_synth_helpers import ir_prepare_func_emission
-
-# --- collect strings (iterative to avoid deep recursion crashes) ---
-pub fn ir_collect_strings(idx: Int):
-    nodes := ir_cached_string_nodes(idx)
-    for node_idx in nodes:
-        ir_str(get_node(node_idx).value)
-
-## collect struct field strings.
-pub fn ir_collect_struct_field_strings(root_idx: Int):
-    for item_idx in ir_root_items(root_idx):
-        actual := ir_unwrap_pub_node(item_idx)
-        if actual.kind == "struct_decl" or actual.kind == "struct":
-            # the string table is emitted before function bodies, so the
-            # labels the synthesized struct display uses must be interned
-            # here, not when the display code emits.
-            ir_str(written_name(actual.value) + "(")
-            ir_str(")")
-            ir_str("...")
-            mut first := true
-            for child in actual.children:
-                field_node := get_node(child)
-                if field_node.kind == "field":
-                    fname := ir_struct_field_name(field_node)
-                    ir_str(fname)
-                    if first:
-                        ir_str(fname + ": ")
-                        first = false
-                    else:
-                        ir_str(", " + fname + ": ")
 
 # --- per-root declaration caches & immutable constant global table ---
 
@@ -682,7 +651,7 @@ fn ir_register_alias_structs(root_idx: Int):
 
 fn ir_record_function_return(node: Node):
     bare := ir_base_decl_name(node.value)
-    sym := ir_local_sym(bare)
+    sym := ir_function_symbol(node)
     ir_local_func_names.insert(bare, sym)
     ir_record_function_return_as(sym, node, ir_current_module_path)
 
@@ -828,20 +797,6 @@ pub fn ir_global_needs_runtime_init(cn: Node) -> Bool:
     if vk == "string_lit" or vk == "string" or vk == "str_lit":
         return false
     return true
-
-# the text of every error a body synthesizes rather than reads from the
-# source: the "<name> failed" message of a sentinel builtin's wrapped
-# result, and the messages an index miss, a `?` on none and a `.value()` on
-# none propagate. no
-# literal holds them, so the collector cannot see them, and a body that
-# interned one itself would add it after the table was written, where the
-# backend refuses the reference to it (#1147, #1109).
-pub fn ir_preseed_synthesized_error_strings():
-    for builtin_name in ir_sentinel_result_builtin_names():
-        ir_str(builtin_name + " failed")
-    _index_id := ir_str("index out of bounds")
-    _unwrap_id := ir_str("unwrap of none")
-    _value_id := ir_str("value() on none")
 
 ## collect root import metadata.
 pub fn ir_collect_root_import_metadata(root_idx: Int):

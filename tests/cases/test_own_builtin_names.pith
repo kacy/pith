@@ -1,0 +1,50 @@
+# a program can have functions with the names of builtins. it calls its own, and the
+# runtime and std still get theirs.
+import std.bytes as bytes
+import std.encoding as encoding
+import std.env as env
+import std.fs as fs
+import std.os as os
+
+struct Point:
+    x: Int
+
+fn ord(text: String) -> Int:
+    return text.len()
+
+fn chr(code: Int) -> String:
+    return "<{code}>"
+
+fn int_to_string(n: Int) -> String:
+    return "mine"
+
+fn string_len(text: String) -> Int:
+    return -1
+
+fn read_file(path: String) -> String:
+    return "my {path}"
+
+fn parse_int(text: String) -> Int!:
+    if text == "":
+        fail "nothing to parse"
+    return text.len() * 100
+
+fn min(a: Int, b: Int) -> Int:
+    return a * 10 + b
+
+fn apply(change: fn(Int) -> String, n: Int) -> String:
+    return change(n)
+
+fn main():
+    print("{ord("abc")} {chr(65)} {int_to_string(3)} {string_len("four")} {read_file("notes")} {min(4, 2)}")
+    print("{parse_int("42") catch 0} {parse_int("").is_err}")
+    print("{apply(chr, 7)} {[1, 2].map(int_to_string)}")
+    # the runtime makes these texts, and std reads this number
+    print("{7} {(8).to_string()} {[3, 4]} {Point(12)} {"four".len()}")
+    print(encoding.to_hex(bytes.from_string_utf8("az")))
+    os.set_env("OWN_NAMES_PORT", "8080")
+    print("{env.int_or("OWN_NAMES_PORT", -1)}")
+    path := fs.temp_path("own-names", ".txt")
+    print("{fs.write(path, "text") catch false} {fs.read(path) catch "unread"} {fs.remove(path)}")
+    done := spawn chr(9)
+    print(await done)

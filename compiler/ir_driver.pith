@@ -11,7 +11,7 @@ from type_aliases import expand_type_aliases
 from type_names import separate_entry_types, separate_import_types
 from errors import render_diagnostics, render_diagnostics_for_path, has_errors, unreadable_source_message
 from ir_extern import ir_extern_lines
-from ir_module_emit import ir_prof_str_us, ir_prof_p1_us, ir_prof_p2_us, ir_prof_body_us
+from ir_module_emit import ir_prof_p1_us, ir_prof_p2_us, ir_prof_body_us
 from ir.check import check_text
 from ir.finish import finished
 import std.fs as fs
@@ -181,16 +181,13 @@ fn validate_field_contract(line_no: Int, line: String, parts: List[String]):
         return
     ir_contract_error(line_no, "field instructions must use an explicit numeric offset or tuple index: " + line)
 
-# every strref has to name a string some module's table defines. each
-# module's table is written before its bodies, so a literal a body interns
-# for the first time lands in a table nobody writes again, and the consumer
-# reads the reference as a null string: the text silently goes missing
-# (#1147, #1109). a string a body refers to belongs in the prepass.
+# every strref has to name a string in some module's table. the backends refuse any
+# other.
 fn validate_strref_contract(line_no: Int, parts: List[String], string_names: Map[String, Bool]):
     if parts.len() < 3 or parts[0] != "strref":
         return
     if not string_names.contains_key(parts[2]):
-        ir_contract_error(line_no, "strref " + parts[2] + " names no string in any string table; intern it in the string prepass")
+        ir_contract_error(line_no, "strref " + parts[2] + " names no string in any string table")
 
 fn validate_callc_retkind(line_no: Int, parts: List[String], struct_names: Map[String, Bool]):
     if parts.len() < 5 or parts[0] != "callc":
@@ -508,7 +505,7 @@ fn emit_combined_file(args: CliArgs) -> String!:
     lines := if args.is_finished: finished(combined_lines, args.has_direct_closures) else: combined_lines
     t5 := time.mono_millis()
     if show_timings:
-        print_err("ir_driver timings: parse_check={t1 - t0}ms reach={t2 - t1}ms emit={t3 - t2}ms (str={ir_prof_str_us / 1000}ms p1={ir_prof_p1_us / 1000}ms p2={ir_prof_p2_us / 1000}ms body={ir_prof_body_us / 1000}ms) dedup={t4 - t3}ms finish={t5 - t4}ms modules={all_roots.len()} lines={combined_lines.len()}")
+        print_err("ir_driver timings: parse_check={t1 - t0}ms reach={t2 - t1}ms emit={t3 - t2}ms (p1={ir_prof_p1_us / 1000}ms p2={ir_prof_p2_us / 1000}ms body={ir_prof_body_us / 1000}ms) dedup={t4 - t3}ms finish={t5 - t4}ms modules={all_roots.len()} lines={combined_lines.len()}")
     write_ir(args, lines)!
     return ""
 

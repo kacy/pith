@@ -9,6 +9,9 @@
 # is why the golden checks the captured value is still readable afterwards.
 import leakprobe as probe
 
+struct Seen:
+    mut text: String = ""
+
 fn round(i: Int) -> Int:
     mut acc := 0
 
@@ -33,6 +36,19 @@ fn round(i: Int) -> Int:
         plain := n * 2
         return xs.len() + plain
     acc = acc + h(i)
+
+    # a body that ends without a return, and one that returns early
+    seen := Seen()
+    note := fn(n: Int):
+        text := "note-{n}-body"
+        if n % 2 == 0:
+            return
+        parsed := parse_int(text)
+        if parsed.is_err:
+            seen.text = text
+    note(i)
+    note(i + 1)
+    acc = acc + seen.text.len()
 
     return acc
 

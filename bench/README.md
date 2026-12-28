@@ -345,10 +345,10 @@ a mapped file that another program cuts short ends the process.
   `closure_error` on the stack, and Rust closures are unboxed. Pith builds a
   closure in a stack slot when it is called by name or passed as a lambda
   literal to a call-only parameter (`closure_stack`), and its pre-lowering
-  closure pass (`closure_opt`) inlines small straight-line closure factories
+  closure passes (`backend/ir`) inline small straight-line closure factories
   and combinators (such as `make_adder` and `apply_twice` in `closure_error`),
-  promotes provably non-escaping uncounted closures to `closure_stack`,
-  devirtualizes monomorphic `callc` sites across the CFG, and scalar-replaces
+  promote provably non-escaping uncounted closures to `closure_stack`,
+  devirtualize monomorphic `callc` sites across the CFG, and scalar-replace
   inlined stack closures. Closures that genuinely escape their caller, capture
   reference-counted values, or keep overlapping instances alive across loop
   iterations still allocate on the heap.

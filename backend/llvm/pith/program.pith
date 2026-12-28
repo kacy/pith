@@ -2,19 +2,27 @@
 
 import std.algo as algo
 from std.collections import any
-from closures import find_closures
-from copies import Scope
-from declarations import Literal, Used, read_declarations, used_by
+from declarations import Literal, read_declarations
 from externs import ExternFunction
 from ir import Call, Instruction
-from ir_text import IrFunction, read_text
-from reach import CC_REGISTER_TRACERS, INIT_GLOBALS, functions_to_run
+from ir.functions import FunctionText, read_program_text, stored_names
+from ir.reach import CC_REGISTER_TRACERS, INIT_GLOBALS
 from runtime_info import KEEPS_HEADERS, KEEPS_LISTS, RuntimeInfo, is_inline_call, is_releasing_store
+from text import lines_of
 from traces import Sources
 
 ## a function this short is copied into each module that calls it, so it can still
 ## be inlined there.
 pub COPIED_LINES := 40
+
+pub struct IrFunction:
+    pub name: String
+    pub retkind: String
+    pub params: List[String]
+    pub code: List[Instruction]
+    ## the parameters and every name that the code stores to. a call to one of these is
+    ## a call to the closure it holds, whatever function has the same name
+    pub locals: Set[String]
 
 ## a function that only passes its arguments to a runtime call, so that a call to
 ## it can be that runtime call.
@@ -35,7 +43,7 @@ pub struct Program:
     ## the C functions that it calls, by the name that the ir calls them
     pub externs: Map[String, ExternFunction]
     pub structs: Set[String]
-    ## the literals to write, and every live one by id
+    ## the literals to write, and every one by id
     pub literals: List[Literal] = []
     pub literal_ids: Map[String, Literal] = {}
     ## a global that starts as a literal, and the literal's id
@@ -102,14 +110,11 @@ impl Program:
             return self.leaves.contains(name)
         return is_inline_call(name) and not self.globals.contains_key(name)
 
-    ## keep the literals that something uses, and give those with the same text
-    ## one symbol.
-    fn keep_literals(literals: List[Literal], used: Used):
+    ## give the literals with the same text one symbol.
+    fn keep_literals(literals: List[Literal]):
         header := self.runtime.number("CSTRING_HEADER_SIZE")
         mut firsts: Map[String, Literal] := {}
         for literal in literals:
-            if not used.has_literal(literal.id):
-                continue
             first := firsts.get_or_insert(literal.text, literal)
             if first == literal:
                 self.literals.push(literal)
@@ -123,7 +128,7 @@ impl Program:
         count := function.params.len()
         mut line := 0
         mut code: List[Instruction] := []
-        for instruction in function.body:
+        for instruction in function.code:
             match instruction:
                 Instruction.Location(at) =>
                     if code.len() <= count:
@@ -145,7 +150,7 @@ impl Program:
     ## no call but inline ones and other leaves.
     fn is_leaf(function: IrFunction) -> Bool:
         mut seen: Set[String] := {}
-        for instruction in function.body:
+        for instruction in function.code:
             is_short := match instruction:
                 Instruction.CallFunction(call) => self.is_steady_call(call.callee) and not is_releasing_store(call.callee) and not function.locals.contains(call.callee)
                 Instruction.CallForPair(_, _) => false
@@ -158,7 +163,7 @@ impl Program:
 
     ## a leaf may call an earlier-found leaf, so look until nothing is added.
     fn find_leaves():
-        short := self.order.filter(fn(function: IrFunction) => function.body.len() <= COPIED_LINES)
+        short := self.order.filter(fn(function: IrFunction) => function.code.len() <= COPIED_LINES)
         mut before := -1
         while before != self.leaves.len():
             before = self.leaves.len()
@@ -170,7 +175,7 @@ impl Program:
     ## something else that `mark` is not true of.
     fn calls_that_keep(function: IrFunction, mark: String) -> List[String]?:
         mut own: List[String] := []
-        for instruction in function.body:
+        for instruction in function.code:
             if let call = instruction.named_call():
                 if self.functions.contains_key(call.callee) and not function.locals.contains(call.callee):
                     own.push(call.callee)
@@ -215,25 +220,18 @@ fn startup_functions(functions: Map[String, IrFunction]) -> List[String]:
         startup.push(INIT_GLOBALS)
     return startup
 
-fn names_in(globals: Map[String, Int]) -> Set[String]:
-    mut names: Set[String] := {}
-    for name in globals.keys():
-        names.add(name)
-    return names
+fn read_function(text: FunctionText) -> IrFunction:
+    code := text.code()
+    return IrFunction(name: text.name, retkind: text.retkind, params: text.params, code: code, locals: stored_names(text.params, code))
 
-## read a program from the text of its ir.
+## read a program from the text of its finished ir.
 pub fn read_program(text: String, runtime: RuntimeInfo) -> Program!:
-    read := read_text(text)
-    order := functions_to_run(read.functions)
+    read := read_program_text(lines_of(text))
+    order := read.functions.map(read_function)
     mut functions: Map[String, IrFunction] := {}
     for function in order:
         functions[function.name] = function
-    used := used_by(order, functions.contains_key("main"))
-    declared := read_declarations(read.declarations, used)!
-    scope := Scope(functions: functions, globals: names_in(declared.globals), structs: declared.structs)
-    closures := find_closures(order, scope, runtime.number("CLOSURE_ENV_SLOTS"))
-    for function in order:
-        function.code = closures.optimized(function)
+    declared := read_declarations(read.declarations)!
     program := Program(
         runtime: runtime,
         functions: functions,
@@ -243,9 +241,9 @@ pub fn read_program(text: String, runtime: RuntimeInfo) -> Program!:
         literal_globals: declared.literal_globals,
         externs: declared.externs,
         startup: startup_functions(functions),
-        sources: declared.sources_of(order)
+        sources: declared.sources_of(read.functions.map(fn(function: FunctionText) => function.name))
     )
-    program.keep_literals(declared.literals, used)
+    program.keep_literals(declared.literals)
     for function, number in order:
         if let forward = program.forward_of(function, number):
             program.forwards[function.name] = forward

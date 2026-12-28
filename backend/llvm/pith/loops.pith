@@ -4,12 +4,11 @@
 # ahead of a batch can stand for the bounds checks of its passes.
 
 from std.collections import all, any, count_where
-from flow import is_note
-from ir import Instruction
+from ir import Instruction, number
+from ir.flow import is_note
 from jumps import Jumps, LoopCode, Span, Stored, extend, label_in, read_loop
 from program import Program, is_opaque, joins_text
 from runtime_info import LIST, is_releasing_store, length_kind
-from text import decimal
 
 ## longest loop worth another copy, in ir lines.
 pub MAX_BATCHED_LINES := 256
@@ -128,7 +127,7 @@ impl LoopReader:
             Instruction.Integer(_, value) => return Bound.Constant(value)
             Instruction.Binary("subc" | "sub", _, whole, less) =>
                 # a length is never negative, so taking a little off can't overflow
-                amount := decimal(self.code.constant(less).unwrap_or("")).unwrap_or(-1)
+                amount := number(self.code.constant(less).unwrap_or("")).unwrap_or(-1)
                 return if amount >= 0 and amount < 1048576: self.length_bound(whole, 0 - amount) else: none
             _ => return self.length_bound(register, 0)
 
@@ -367,8 +366,8 @@ fn register_uses(code: List[Instruction]) -> Map[String, Span]:
     for instruction, line in code:
         for register in instruction.reads():
             extend(used, register, line)
-        if let number = number_in(instruction):
-            extend(used, "{number}", line)
+        if let named = number_in(instruction):
+            extend(used, "{named}", line)
     return used
 
 ## whether a pass can get from the start of a loop back to it without a call or an

@@ -6,10 +6,9 @@
 
 from std.collections import all, any
 from flow import is_note
-from ir import Call, Instruction
-from ir_text import IrFunction, functions_in, stored_names, text_of
+from functions import FunctionText, functions_in, stored_names, text_of
+from ir import Call, Instruction, number, read_instruction
 from reach import CC_REGISTER_TRACERS, INIT_GLOBALS
-from text import decimal
 
 ## the longest function to copy, without its return.
 MAX_LINES := 24
@@ -25,9 +24,9 @@ pub CLOSURE := "__closure"
 
 ## what the names in a program stand for.
 pub struct Scope:
-    pub functions: Map[String, IrFunction]
-    pub globals: Set[String]
-    pub structs: Set[String]
+    pub functions: Map[String, FunctionText] = {}
+    pub globals: Set[String] = {}
+    pub structs: Set[String] = {}
 
 impl Scope:
     ## whether a variable is a global one.
@@ -41,7 +40,7 @@ impl Scope:
 
 ## a function that can be copied into its callers.
 pub struct Small:
-    pub function: IrFunction
+    pub function: FunctionText
     ## its lines before the return
     code: List[Instruction]
     result: String
@@ -70,10 +69,11 @@ fn is_ending(instruction: Instruction) -> Bool:
 
 ## cut a function without jumps at its return. none for any other, and for one that
 ## is too long.
-fn cut_at_return(function: IrFunction) -> Small?:
+fn cut_at_return(function: FunctionText) -> Small?:
     mut code: List[Instruction] := []
     mut result: String? := none
-    for instruction in function.body:
+    for line in function.lines:
+        instruction := read_instruction(line.split(" "))
         if is_note(instruction):
             continue
         if result != none:
@@ -92,7 +92,7 @@ fn cut_at_return(function: IrFunction) -> Small?:
     return none
 
 ## whether a function's names mean the same inside a caller.
-fn has_plain_names(function: IrFunction, scope: Scope) -> Bool:
+fn has_plain_names(function: FunctionText, scope: Scope) -> Bool:
     name := function.name
     if name == "main" or name.starts_with(INIT_GLOBALS) or name.contains(CC_REGISTER_TRACERS):
         return false
@@ -104,7 +104,7 @@ fn has_plain_names(function: IrFunction, scope: Scope) -> Bool:
     return true
 
 ## read a function that could be copied, or none.
-pub fn read_small(function: IrFunction, scope: Scope) -> Small?:
+pub fn read_small(function: FunctionText, scope: Scope) -> Small?:
     if has_one_result(function.retkind) and has_plain_names(function, scope):
         if let small = cut_at_return(function):
             small.count_names()
@@ -144,9 +144,9 @@ impl Small:
     ## the parameter whose register this is, for one that always holds what the
     ## caller gave.
     fn given(register: String) -> Int?:
-        if let number = decimal(register):
-            if number >= 0 and number < self.function.params.len() and self.is_kept(number) and not self.written.contains_key(register):
-                return number
+        if let parameter = number(register):
+            if parameter >= 0 and parameter < self.function.params.len() and self.is_kept(parameter) and not self.written.contains_key(register):
+                return parameter
         return none
 
     ## whether every register is written before a line reads it.
@@ -230,12 +230,12 @@ fn last_register(code: List[Instruction]) -> Int:
     for instruction in code:
         for registers in [instruction.writes(), instruction.reads()]:
             for register in registers:
-                last = max(last, decimal(register).unwrap_or(0))
+                last = max(last, number(register).unwrap_or(0))
     return last
 
 ## a function to copy others into. the variables of copy `n` start with `__inl_`
 ## and `n`, counted from `first`.
-pub fn new_site(function: IrFunction, code: List[Instruction], first: Int) -> Site:
+pub fn new_site(function: FunctionText, code: List[Instruction], first: Int) -> Site:
     next := max(last_register(code), function.params.len()) + 1
     return Site(name: function.name, code: code, locals: stored_names(function.params, code), next: next, count: first)
 
@@ -339,7 +339,7 @@ fn copies_in(texts: List[String]) -> String:
         for function in functions:
             if let copied = read_small(function, scope):
                 small[function.name] = copied
-        site := new_site(caller, caller.code, 0)
+        site := new_site(caller, caller.code(), 0)
         site.copy_all(small, {}, scope, 1)
         return text_of(site.code)
     return ""
@@ -369,3 +369,18 @@ test "only short functions without jumps are copied":
     ]:
         text := copies_in(["func g 1 int; param a word; {rest}", "func f 1 int; param x word; call 7 g int 1 0; ret 7; endfunc"])
         assert(text.contains("call 7 g int 1 0"))
+
+test "a parameter whose register changes keeps its value in a variable":
+    twice := "func twice 1 int; param p word; load 1 p; iconst 2 10; add 3 1 2; iconst 1 99; add 4 3 1; ret 4; endfunc"
+    assert(copies_in([twice, "func f 1 int; param x word; call 7 twice int 1 0; ret 7; endfunc"]).starts_with("store __inl_0_p 0; load 8 __inl_0_p"))
+    # the register of a parameter that is stored to is not what the caller gave
+    changed := "func changed 1 int; param p word; iconst 1 10; store p 1; ret 0; endfunc"
+    assert_eq(copies_in([changed, "func f 1 int; param x word; call 7 changed int 1 0; ret 7; endfunc"]), "call 7 changed int 1 0; ret 7")
+
+test "a variable with the name of a function or a struct is renamed too":
+    text := copies_in([
+        "func h 1 int; param x word; load 1 x; ret 1; endfunc",
+        "func g 1 int; param x word; load 1 x; store h 1; load 2 h; store Item 2; load 3 Item; ret 3; endfunc",
+        "func f 1 int; param x word; call 7 g int 1 0; ret 7; endfunc"
+    ])
+    assert_eq(text, "store __inl_0_h 0; load 8 __inl_0_h; store __inl_0_Item 8; load 7 __inl_0_Item; ret 7")

@@ -95,7 +95,9 @@ string as the language, so the block is still highlighted as Pith.
 - Commands and their options: `compiler/pith_main.pith` and `compiler/build_cli.pith`. Run `make self-host` after a change
 - The native program that compiles and links: `cli/src/`
 - Self-hosted implementation: `compiler/`
-- IR parsing, IR passes, linking and build options: `backend/shared/src/`
+- Dead code removal and the closure passes: `backend/ir/`. Run `make backend-tests` and
+  `make self-host-ir-driver` after a change
+- IR parsing in Rust, linking and build options: `backend/shared/src/`
 - The count checker: `backend/shared/pith/`. Run `make backend-tests` and
   `make count-marks-check-only` after a change
 - Cranelift lowering and native code generation: `backend/cranelift/src/`

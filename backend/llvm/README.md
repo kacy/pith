@@ -9,7 +9,8 @@ from the path, or else the newest one in the directories where Homebrew and the 
 distributions put it (`LLVM_HOMES` in `tools.rs`). For stack traces that name the callers
 of inlined functions, use LLVM 21 or later.
 
-The input is the same text IR that the Cranelift backend reads. The output is a set of
+The input is the same text IR that the Cranelift backend reads, without dead code and
+with closures taken apart where possible (`backend/ir/finish.pith`). The output is a set of
 LLVM modules, which the LLVM tools compile in parallel and `ld -r` joins into one object.
 
 ## The files
@@ -20,8 +21,7 @@ its sources change, which takes less than a second.
 
 | Step | Files in `pith/` |
 |---|---|
-| Reading a program | `program.pith`, `ir_text.pith`, `text.pith`, `declarations.pith`, `reach.pith`, `runtime_info.pith` |
-| Closure passes | `closures.pith`, `copies.pith`, `flow.pith` |
+| Reading a program | `program.pith`, `text.pith`, `declarations.pith`, `externs.pith`, `runtime_info.pith` |
 | Lowering | `lower.pith`, `lowering.pith`, `facts.pith`, `arithmetic.pith`, `calls.pith`, `inline_calls.pith`, `objects.pith` |
 | Loops with one check for many passes | `jumps.pith`, `loops.pith`, `sizes.pith`, `batches.pith` |
 | Short branches that run both ways | `forks.pith` |
@@ -29,7 +29,7 @@ its sources change, which takes less than a second.
 | Stack trace tables | `traces.pith` |
 | Running the LLVM tools | `tools.pith` |
 
-Each IR line becomes an `Instruction`, which `backend/ir/ir.pith` defines. `lowering.pith`
+Each IR line becomes an `Instruction`, which the package in `backend/ir/` defines. `lowering.pith`
 holds the state of one function, and `lower.pith` goes through its lines.
 
 The crate in `src/` holds what only the native program knows. `handoff.rs` writes two

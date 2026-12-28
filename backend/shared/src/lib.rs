@@ -1,11 +1,9 @@
 //! What every Pith backend needs, whichever code generator it drives.
 //!
 //! ```text
-//!   Pith text IR (`compiler/ir_*.pith`, see `docs/ir-contract.md`)
+//!   Pith text IR (`compiler/ir_*.pith` and `backend/ir`, see `docs/ir-contract.md`)
 //!     │
 //!     ├──► `ir`            wire contract validation (`validate_combined_ir_contract`) & parsing
-//!     ├──► `dce`           reachability from `main` / startup inits; dead fn/global/string pruning
-//!     ├──► `closure_opt`   closure inlining, promotion and devirtualization on the IR text
 //!     ├──► a backend       turns the IR into an object
 //!     └──► `linker`        links `.o` with `libpith_runtime.a` into a native executable
 //! ```
@@ -23,9 +21,7 @@
 //! - `pith_runtime::abi`: shared heap object offsets, magic words, trap codes, and `child_kind` tags.
 //! - `ir_symbols`: emitter-mangled internal symbol names and prefixes (`__g_`, `__init_globals`, ...).
 
-pub mod closure_opt;
 pub mod count_facts;
-pub mod dce;
 pub mod externs;
 pub mod ir;
 pub mod ir_symbols;

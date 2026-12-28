@@ -5021,6 +5021,13 @@ fn is_program_name(name: String, scope_id: Int) -> Bool:
     idx := lookup_binding_index_preferring(scope_id, name, current_checker_module_path, bare_name_import_sources(name))
     return idx >= 0 and binding_decl_node_at(idx) >= 0
 
+# the same for a generic function or type, which has no binding. the table of those has
+# every module's under their bare names.
+fn is_program_generic(name: String) -> Bool:
+    if not has_generic_declaration(name):
+        return false
+    return current_module_imports_name(name) or declaration_module(get_generic_declaration_index(name)) == current_checker_module_path
+
 # E251 for a raw-handle builtin named outside std.bytes. a function the
 # program declares under the same name is its own and stays callable.
 fn builtin_reachable_here(node_idx: Int, name: String, scope_id: Int) -> Bool:
@@ -5085,8 +5092,7 @@ fn check_identifier(node_idx: Int, name: String, scope_id: Int) -> Int:
             # no concrete binding exists at all.
             if has_generic_declaration(name):
                 return TID_ERR
-            report_error_with_fix_at(node_idx, "E201", "'" + name + "' belongs to another module and is not imported here", "import it where it is defined")
-            return TID_ERR
+            return report_not_imported(node_idx, name)
         decl_idx := lookup_binding_decl_node(scope_id, name)
         note_definition(node_idx, decl_idx)
         return if refuse_as_value(node_idx, name, decl_idx): TID_ERR else: tid
@@ -5097,6 +5103,10 @@ fn check_identifier(node_idx: Int, name: String, scope_id: Int) -> Int:
         refuse_as_value(node_idx, name, decl_idx)
         return TID_ERR
     report_error_at(node_idx, "E201", "undefined variable: " + name)
+    return TID_ERR
+
+fn report_not_imported(node_idx: Int, name: String) -> Int:
+    report_error_with_fix_at(node_idx, "E201", "'" + name + "' belongs to another module and is not imported here", "import it where it is defined")
     return TID_ERR
 
 fn declares_type(decl_idx: Int) -> Bool:
@@ -6057,9 +6067,8 @@ fn check_function_call(node: Node, scope_id: Int) -> Int:
         # every case had to be spelled out inline instead. a module that defines
         # or imports its own assert_eq still wins: the builtin only fills a name
         # nothing else has claimed.
-        if name == "assert_eq" or name == "assert_ne":
-            if lookup_binding(scope_id, name) < 0:
-                return check_assertion_equality(name, arg_indices, scope_id)
+        if (name == "assert_eq" or name == "assert_ne") and not is_program_name(name, scope_id) and not is_program_generic(name):
+            return check_assertion_equality(name, arg_indices, scope_id)
         if (name == "map" or name == "filter" or name == "reduce") and not is_program_name(name, scope_id):
             return check_higher_order_builtin(name, arg_indices, scope_id)
         if name == "isolate_call" and not is_program_name(name, scope_id):
@@ -6100,13 +6109,14 @@ fn check_function_call(node: Node, scope_id: Int) -> Int:
                 imported_decl := get_node(get_generic_declaration_index(imported_key))
                 if imported_decl.kind == "fn_decl":
                     return check_generic_function_call(imported_key, arg_indices, scope_id)
-        existing_fn := lookup_binding(scope_id, name)
-        if existing_fn >= 0:
-            existing_info := get_type_info(existing_fn)
-            if existing_info.kind == "function":
-                return check_function_call_expression(callee_idx, arg_indices, scope_id)
+        # a function of the same name that another module declares is not the one meant
+        visible := lookup_binding_index_preferring(scope_id, name, current_checker_module_path, bare_name_import_sources(name))
+        if visible >= 0 and get_type_info(binding_type_at(visible)).kind == "function":
+            return check_function_call_expression(callee_idx, arg_indices, scope_id)
         # check if it's a generic declaration
         if has_generic_declaration(name):
+            if not is_program_generic(name):
+                return report_not_imported(callee_idx, name)
             gdecl := get_node(get_generic_declaration_index(name))
             if gdecl.kind == "struct_decl":
                 return check_generic_struct_constructor(name, arg_indices, scope_id)

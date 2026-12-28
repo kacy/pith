@@ -211,11 +211,15 @@ Build the command with `.arg(value)`, `.args(list)`, `.env(name, value)` and
 | `.text()`, `.text_trimmed()` | What it printed. A non-zero status is an error |
 | `.run()` | The exit status. The output is thrown away |
 | `.start()` | A running process |
+| `.run_attached()` | The exit status. The program uses your terminal, or whatever your input and output are |
+| `.start_attached()` | A running process that does the same |
 
 The error from `.output_checked()` and `.text()` has the same three fields. If the program
 couldn't start, its `status` is -1.
 
-If a signal ended the program, the status is 128 plus the signal's number.
+If a signal ended the program, the status is 128 plus the signal's number. A program can
+exit with such a status by itself too. To tell the two apart, start it, wait for it, and
+call `child.signal()`, which is `none` when no signal ended it.
 
 `process.run_shell(text)`, `output_shell(text)` and `start_shell(text)` do go through a
 shell.

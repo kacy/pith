@@ -116,10 +116,14 @@ fn spawn_piped_command(mut command: Command) -> Result<i64, String> {
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map(pith_store_process_handle)
-        .map_err(|err| err.to_string())
+        .stderr(Stdio::piped());
+    spawn_attached_command(command)
+}
+
+/// start a child on this process's own input, output and error streams, except
+/// those that `command` sets.
+fn spawn_attached_command(mut command: Command) -> Result<i64, String> {
+    command.spawn().map(pith_store_process_handle).map_err(|err| err.to_string())
 }
 
 fn run_output_command(command: Command) -> Result<i64, String> {
@@ -151,11 +155,11 @@ pub unsafe extern "C" fn pith_process_spawn_argv(
     cwd: *const i8,
     env_keys: PithList,
     env_values: PithList,
+    attached: i64,
 ) -> ResultPair {
+    let spawn = if attached == 0 { spawn_piped_command } else { spawn_attached_command };
     // SAFETY: Caller guarantees `program`, `cwd`, and all list elements are valid C strings or null.
-    unsafe {
-        run_argv_command("process_spawn_argv", program, argv, cwd, env_keys, env_values, spawn_piped_command)
-    }
+    unsafe { run_argv_command("process_spawn_argv", program, argv, cwd, env_keys, env_values, spawn) }
 }
 
 #[no_mangle]

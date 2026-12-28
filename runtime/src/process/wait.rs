@@ -157,6 +157,17 @@ pub(super) fn poll_until_exit(handle: i64) -> i64 {
     }
 }
 
+/// the number of the signal that ended a child, or 0 when it exited by itself,
+/// still runs, or is unknown.
+#[no_mangle]
+pub extern "C" fn pith_process_signal(handle: i64) -> i64 {
+    use std::os::unix::process::ExitStatusExt;
+
+    let mut handles = crate::sync::lock(process_handles());
+    let status = handles.get_mut(&handle).and_then(|entry| entry.child.try_wait().ok()?);
+    status.and_then(|status| status.signal()).map_or(0, i64::from)
+}
+
 /// Wait for a spawned process to finish, returns exit code
 ///
 /// Off a green task this is a plain blocking wait. On one, the

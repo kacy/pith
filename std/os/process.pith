@@ -83,6 +83,12 @@ impl Command:
     fn run() -> Int!:
         return run(self)
 
+    fn start_attached() -> Process!:
+        return start_attached(self)
+
+    fn run_attached() -> Int!:
+        return run_attached(self)
+
     fn output() -> Output!:
         return output(self)
 
@@ -157,8 +163,20 @@ pub fn wait_ctx(process: Process, ctx: Context) -> Int!WaitError:
 
 # starts a process without waiting for it.
 pub fn start(cmd: Command) -> Process!:
-    handle := process_spawn_argv(cmd.program, cmd.argv, cmd.cwd_path, cmd.env_keys, cmd.env_values)!
-    return make_process(handle)
+    return spawn_process(cmd, false)!
+
+fn spawn_process(cmd: Command, attached: Bool) -> Process!:
+    return make_process(process_spawn_argv(cmd.program, cmd.argv, cmd.cwd_path, cmd.env_keys, cmd.env_values, attached)!)
+
+# starts a process on this one's own input, output and error streams, so what
+# it prints appears as it runs and it can use the terminal. its stdin(),
+# stdout() and stderr() have no pipe to read or write.
+pub fn start_attached(cmd: Command) -> Process!:
+    return spawn_process(cmd, true)!
+
+# runs a command like start_attached does, and returns its exit status.
+pub fn run_attached(cmd: Command) -> Int!:
+    return start_attached(cmd)!.wait()
 
 # runs a command and returns its exit status.
 pub fn run(cmd: Command) -> Int!:
@@ -269,6 +287,15 @@ impl Process:
 
     fn wait_ctx(ctx: Context) -> Int!WaitError:
         return wait_ctx(self, ctx)
+
+    # the signal that ended the child, or none when it exited by itself or still
+    # runs. wait() reports a signal as 128 plus its number, which a child can
+    # exit with too.
+    fn signal() -> Int?:
+        number := process_signal(self.handle.id)
+        if number == 0:
+            return none
+        return number
 
     fn kill() -> Bool:
         return process_kill(self.handle.id)

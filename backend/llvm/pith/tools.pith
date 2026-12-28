@@ -13,20 +13,20 @@ from text import lines_of
 ## the commands that build a program.
 pub struct Tools:
     ## commands that run at once
-    jobs: Int
+    jobs: Int = 1
     ## the lines of each stage, without its name. "full" makes assembly of a
     ## module, "cheap" does so for one huge function, then come "assemble" and
     ## "link".
-    stages: Map[String, String]
+    stages: Map[String, String] = {}
 
-## a module and the file with its assembly, or "" for one that failed.
+## a module and the file with its assembly, or none for one that failed.
 struct Compiled:
     module: Int
-    assembly: String
+    assembly: String?
 
 ## read `tools.txt` in a directory.
 pub fn read_tools(directory: String) -> Tools!:
-    mut tools := Tools(jobs: 1, stages: {})
+    tools := Tools()
     for line in lines_of(fs.read("{directory}/tools.txt")!):
         stage := line.split(" ")[0]
         rest := line.substring(stage.len() + 1, line.len())
@@ -57,7 +57,7 @@ fn run_stage(ctx: Context, commands: String, inputs: List[String], base: String)
 
 fn compile(ctx: Context, commands: String, base: String, module: Int, done: Channel[Compiled]) -> Int!:
     assembly := run_stage(ctx, commands, ["{base}.ll"], base) catch err:
-        done.send(Compiled(module, ""))
+        done.send(Compiled(module, none))
         fail err
     done.send(Compiled(module, assembly))
     return 0
@@ -81,14 +81,12 @@ impl Tools:
         # the tables need the whole program, so this task writes them all, as the
         # assembly comes in
         for _ in 0..count:
-            compiled := done.recv().unwrap_or(Compiled(0, ""))
-            if compiled.assembly == "":
-                continue
-            tables := writer.trace_tables(fs.read(compiled.assembly)!, compiled.module)
-            fs.write(compiled.assembly, tables)!
-            commands := self.stages["assemble"]
-            base := "{directory}/{compiled.module}"
-            group.go(fn() => assemble(ctx, commands, compiled.assembly, base))
+            if let compiled = done.recv():
+                if let assembly = compiled.assembly:
+                    fs.write(assembly, writer.trace_tables(fs.read(assembly)!, compiled.module))!
+                    commands := self.stages["assemble"]
+                    base := "{directory}/{compiled.module}"
+                    group.go(fn() => assemble(ctx, commands, assembly, base))
         group.wait()!
         mut objects: List[String] := []
         for _, at in writer.modules:

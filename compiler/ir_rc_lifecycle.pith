@@ -3140,6 +3140,10 @@ pub fn ir_optional_subject_is_owned(idx: Int) -> Bool:
         if node.children.len() > 0 and ir_field_receiver_is_owned_temp(node.children[0]):
             return ir_rc_kind(ir_infer_type(idx)).len() > 0
         return false
+    # a character of a string is a new one, and an element read off a temporary
+    # container (`f()[0]`) takes a count before the container goes
+    if kind == "index":
+        return not ir_expr_is_borrowed(idx)
     # a `!` over a fresh result box (call, method_call, await) releases the
     # result box and hands out its optional payload owned; a `!` over a
     # borrowed local/field keeps the box and payload with its owner.

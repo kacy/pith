@@ -1,7 +1,8 @@
 # docgen.pith — documentation extractor for pith source files
 #
 # walks source text line by line (same approach as the formatter)
-# to extract module headers and doc comments above pub declarations.
+# to extract module headers and doc comments above pub declarations and
+# above the methods of pub types.
 #
 #   pith doc <file.pith>          human-readable documentation
 #   pith doc --json <file.pith>   JSON output for agents
@@ -11,14 +12,20 @@ import std.io as io
 import std.text.scanner as scanner
 from driver import dr_find_stdlib_root_from_dir
 
-# --- state: parallel lists, one entry per documented item ---
+# a declaration that other modules can use.
+struct DocItem:
+    # a method has its type in front, as in `Buffer.text`
+    name: String
+    kind: String
+    signature: String
+    doc: String
+    # whether `--check` asks for a comment. it lets a method go without one
+    # unless its author wrote `pub`, which changes nothing else on a method.
+    needs_doc: Bool
 
-mut d_count: Int := 0
-mut d_names: List[String] := []
-mut d_kinds: List[String] := []
-mut d_sigs: List[String] := []
-mut d_docs: List[String] := []
+# --- state: what the last extraction found ---
 
+mut d_items: List[DocItem] := []
 mut d_mod_name: String := ""
 mut d_mod_desc: String := ""
 mut d_header_lines: List[String] := []
@@ -150,7 +157,8 @@ DECLARATION_STARTS := [
     ("pub fn ", "fn"),
     ("pub unsafe fn ", "fn"),
     ("pub struct ", "struct"),
-    ("pub enum ", "enum")
+    ("pub enum ", "enum"),
+    ("pub interface ", "interface")
 ]
 
 # the kind and the name that a line declares, or two empty strings.
@@ -159,13 +167,47 @@ fn documented_declaration(line: String) -> (String, String):
     trimmed := line.trim()
     for start in DECLARATION_STARTS:
         (prefix, kind) := start
-        if trimmed.starts_with(prefix):
-            rest := trimmed.substring(prefix.len(), trimmed.len())
-            mut end := 0
-            while end < rest.len() and not "(: [".contains(rest[end]):
-                end += 1
-            return (kind, rest.substring(0, end))
+        if let rest = trimmed.strip_prefix(prefix):
+            return (kind, name_at_start(rest))
     return ("", "")
+
+# the name that some text starts with, up to its parameters or its type.
+fn name_at_start(text: String) -> String:
+    mut end := 0
+    while end < text.len() and not "(: [".contains(text[end]):
+        end += 1
+    return text.substring(0, end)
+
+# the pub types that a module declares.
+fn public_types(lines: List[String]) -> Set[String]:
+    mut types: Set[String] := {}
+    for line in lines:
+        (kind, name) := documented_declaration(line)
+        if kind != "" and kind != "fn":
+            types.add(name)
+    return types
+
+# the type that an `impl` line gives methods to, or "" for one whose methods aren't
+# called by name: `drop` runs by itself.
+fn impl_type(line: String) -> String:
+    head := line.strip_prefix("impl ").unwrap_or("")
+    at := head.index_of(" for ")
+    if at < 0:
+        return name_at_start(head)
+    if head.substring(0, at) == "Drop":
+        return ""
+    return name_at_start(head.substring(at + 5, head.len()))
+
+# the method of `owner` that a line declares, or none.
+fn documented_method(line: String, owner: String, doc: String) -> DocItem?:
+    trimmed := line.trim()
+    declared := trimmed.strip_prefix("pub ").unwrap_or(trimmed)
+    for prefix in ["fn ", "unsafe fn "]:
+        if let rest = declared.strip_prefix(prefix):
+            name := owner + "." + name_at_start(rest)
+            signature := extract_documentation_signature(prefix + owner + "." + rest)
+            return DocItem(name, "method", signature, doc, declared != trimmed)
+    return none
 
 fn comment_block_documents_pub(lines: List[String], start: Int) -> Bool:
     mut j := start
@@ -211,11 +253,7 @@ fn get_separator_length(s: String, pos: Int) -> Int:
 
 # reset all state for a new extraction.
 fn reset_docgen_state():
-    d_count = 0
-    d_names = []
-    d_kinds = []
-    d_sigs = []
-    d_docs = []
+    d_items = []
     d_mod_name = ""
     d_mod_desc = ""
     d_header_lines = []
@@ -261,38 +299,30 @@ pub fn doc_extract(source: String):
 
     d_header_end = i
 
-    # scan for pub declarations
+    # scan for pub declarations, and for the methods of pub types
+    types := public_types(lines)
+    mut owner := ""
     while i < lines.len():
-        trimmed := d_trim_left(lines[i])
-
-        # check for pub fn/struct/enum
-        (kind, name) := documented_declaration(trimmed)
-        if kind != "":
-            sig := extract_documentation_signature(trimmed)
-
-            # look back for doc comment on preceding line(s)
-            # don't look past the module header
-            mut doc := ""
-            mut back := i - 1
-            while back >= d_header_end:
-                prev := d_trim_left(lines[back])
-                if prev.len() > 0 and prev[0] == "#":
-                    comment_text := strip_comment_markers(lines[back])
-                    if doc == "":
-                        doc = comment_text
-                    else:
-                        doc = comment_text + " " + doc
-                    back -= 1
-                else:
-                    break
-
-            d_names.push(name)
-            d_kinds.push(kind)
-            d_sigs.push(sig)
-            d_docs.push(doc)
-            d_count += 1
-
+        line := lines[i]
+        is_top_level := line != "" and not line.starts_with(" ")
+        if is_top_level and not line.starts_with("#"):
+            owner = impl_type(line)
+        doc := comment_above(lines, i)
+        if is_top_level:
+            (kind, name) := documented_declaration(line)
+            if kind != "":
+                d_items.push(DocItem(name, kind, extract_documentation_signature(line), doc, true))
+        elif types.contains(owner):
+            if let method = documented_method(line, owner, doc):
+                d_items.push(method)
         i += 1
+
+# the comment in the lines before `at`, as one line. it stops at the module's header.
+fn comment_above(lines: List[String], at: Int) -> String:
+    mut start := at
+    while start > d_header_end and lines[start - 1].trim().starts_with("#"):
+        start -= 1
+    return lines.slice(start, at).map(strip_comment_markers).join(" ")
 
 # format extracted docs as human-readable text.
 pub fn doc_format() -> String:
@@ -325,12 +355,12 @@ pub fn doc_format() -> String:
                     buf.write("  {line}\n")
 
     # items
-    if d_count > 0:
+    if not d_items.is_empty():
         buf.write("\n")
-        for sig, i in d_sigs:
-            buf.write("{sig}\n")
-            if d_docs[i] != "":
-                buf.write("  {d_docs[i]}\n")
+        for item in d_items:
+            buf.write("{item.signature}\n")
+            if item.doc != "":
+                buf.write("  {item.doc}\n")
             buf.write("\n")
 
     return buf.string()
@@ -339,10 +369,10 @@ pub fn doc_format() -> String:
 pub fn doc_format_json() -> String:
     buf := io.string_buffer()
     buf.write("{{\"module\":\"{d_escape_json_string(d_mod_name)}\",\"description\":\"{d_escape_json_string(d_mod_desc)}\",\"items\":[")
-    for name, i in d_names:
+    for item, i in d_items:
         if i > 0:
             buf.write(",")
-        buf.write("{{\"name\":\"{d_escape_json_string(name)}\",\"kind\":\"{d_escape_json_string(d_kinds[i])}\",\"signature\":\"{d_escape_json_string(d_sigs[i])}\",\"doc\":\"{d_escape_json_string(d_docs[i])}\"}}")
+        buf.write("{{\"name\":\"{d_escape_json_string(item.name)}\",\"kind\":\"{item.kind}\",\"signature\":\"{d_escape_json_string(item.signature)}\",\"doc\":\"{d_escape_json_string(item.doc)}\"}}")
     buf.write("]}}")
     return buf.string()
 
@@ -350,9 +380,9 @@ pub fn doc_format_json() -> String:
 # prints warnings for undocumented items. returns count of missing docs.
 pub fn doc_check() -> Int:
     mut missing := 0
-    for doc, i in d_docs:
-        if doc == "":
-            print("  missing doc: {d_sigs[i]}")
+    for item in d_items:
+        if item.doc == "" and item.needs_doc:
+            print("  missing doc: {item.signature}")
             missing += 1
     return missing
 
@@ -417,10 +447,10 @@ pub fn doc_search(query: String, start_dir: String) -> String!:
         mod_match := contains_case_insensitive(display_mod, query) or contains_case_insensitive(d_mod_desc, query)
 
         # check item-level matches
-        mut matching_items: List[Int] := []
-        for name, i in d_names:
-            if contains_case_insensitive(name, query) or contains_case_insensitive(d_docs[i], query) or contains_case_insensitive(d_sigs[i], query):
-                matching_items.push(i)
+        mut matching_items: List[DocItem] := []
+        for item in d_items:
+            if contains_case_insensitive(item.doc, query) or contains_case_insensitive(item.signature, query):
+                matching_items.push(item)
 
         if mod_match or matching_items.len() > 0:
             found = true
@@ -429,14 +459,9 @@ pub fn doc_search(query: String, start_dir: String) -> String!:
             else:
                 buf.write("\n  {display_mod}\n")
 
-            if mod_match:
-                # module name/description matched: show all items
-                for sig in d_sigs:
-                    buf.write("    {sig}\n")
-            else:
-                # only specific items matched: show those
-                for idx in matching_items:
-                    buf.write("    {d_sigs[idx]}\n")
+            # a match in the module's name or description shows all of its items
+            for item in if mod_match: d_items else: matching_items:
+                buf.write("    {item.signature}\n")
 
     if not found:
         buf.write("\n  no results\n")
@@ -455,5 +480,49 @@ test "find_doc_separator requires trailing space after em-dash so multibyte UTF-
 
 test "an unsafe function is documented like any other":
     doc_extract("# mod - about\n\n# reads a byte.\npub unsafe fn peek(p: Pointer) -> UInt8:\n    return p.load[UInt8]()\n")
-    assert_eq((d_names[0], d_kinds[0], d_docs[0]), ("peek", "fn", "reads a byte."))
-    assert_eq(d_sigs[0], "pub unsafe fn peek(p: Pointer) -> UInt8")
+    assert_eq((d_items[0].name, d_items[0].kind, d_items[0].doc), ("peek", "fn", "reads a byte."))
+    assert_eq(d_items[0].signature, "pub unsafe fn peek(p: Pointer) -> UInt8")
+
+test "the methods of a public type are documented":
+    source := [
+        "# mod - about",
+        "",
+        "pub struct Box[T]:",
+        "    value: T",
+        "",
+        "impl Box[T]:",
+        "    # what is in it,",
+        "    # as it is.",
+        "    fn get() -> T:",
+        "        return self.value",
+        "",
+        "    pub unsafe fn raw() -> Pointer:",
+        "        return Pointer(0)",
+        "",
+        "impl Show for Box:",
+        "    fn show() -> String:",
+        "        return \"box\"",
+        "",
+        "impl Drop for Box:",
+        "    fn drop():",
+        "        print(\"dropped\")",
+        "",
+        "struct Hidden:",
+        "    value: Int",
+        "",
+        "impl Hidden:",
+        "    # nobody else can name this type.",
+        "    fn get() -> Int:",
+        "        return self.value",
+        "",
+        "# has one method.",
+        "pub interface Source:",
+        "    fn read() -> Int",
+        "",
+        "fn helper():",
+        "    print(\"no\")"
+    ].join("\n")
+    doc_extract(source)
+    assert_eq(d_items.map(fn(item: DocItem) => item.signature).join("; "), "pub struct Box[T]; fn Box.get() -> T; unsafe fn Box.raw() -> Pointer; fn Box.show() -> String; pub interface Source")
+    assert_eq((d_items[1].name, d_items[1].kind, d_items[1].doc), ("Box.get", "method", "what is in it, as it is."))
+    assert_eq(d_items.filter(fn(item: DocItem) => item.needs_doc and item.doc == "").map(fn(item: DocItem) => item.name).join(" "), "Box Box.raw")

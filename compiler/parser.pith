@@ -1189,13 +1189,20 @@ fn parse_match_expr() -> Int:
 
     mut children: List[Int] := [subject]
     while not check("dedent") and not check("eof"):
-        arm := parse_match_arm()
-        children.push(arm)
-        if check("newline"):
-            advance_token()
+        children.push(parse_match_arm())
+        expect_arm_end()
     expect("dedent")
 
     return add_node_from_mark("match_expr", "", children, mark)
+
+# an arm ends at a line end, or at the dedent that closed its body. anything else is
+# reported once and skipped, so that the next line is read as the next arm.
+fn expect_arm_end():
+    if not check("newline") and not check("eof") and _prev_tok_kind() != "dedent":
+        if not check("err"):
+            parser_report_error_here("E240", "expected a line end after the arm but found " + _cur_tok_kind(), "put a longer body on its own lines, indented under the `=>`")
+        skip_to_line_end()
+    match_tok("newline")
 
 fn parse_match_arm() -> Int:
     mark := current_token_position
@@ -1212,22 +1219,24 @@ fn parse_match_arm() -> Int:
 
     expect("fat_arrow")
 
-    # body: inline expression or block. an inline return, fail, break or
-    # continue is a one-statement block, so `Err(e) => fail e` reads the way
-    # the block form does
+    # body: a block, or one line. an inline return, fail, break or continue is a
+    # one-statement block, so `Err(e) => fail e` reads the way the block form does
     if check("newline"):
-        body := parse_block()
-        children.push(body)
+        children.push(parse_block())
     elif check("kw_return") or check("kw_fail") or check("kw_break") or check("kw_continue"):
         stmt := parse_statement()
-        mut stmts: List[Int] := [stmt]
-        children.push(add_node_at_node("block", "", stmts, stmt))
+        children.push(add_node_at_node("block", "", [stmt], stmt))
     else:
-        body_expr := parse_expression()
-        mut body_children: List[Int] := [body_expr]
-        children.push(add_node_at_node("body", "", body_children, body_expr))
+        children.push(parse_inline_arm_body())
 
     return add_node_from_mark("arm", "", children, mark)
+
+# the rest of an arm that fits on its line: a value, or an assignment, which is a
+# block of one statement
+fn parse_inline_arm_body() -> Int:
+    body := parse_expr_stmt_or_assignment()
+    kind := if node_kind(body) == "assignment": "block" else: "body"
+    return add_node_at_node(kind, "", [body], body)
 
 fn parse_select_expr() -> Int:
     mark := current_token_position
@@ -1238,10 +1247,8 @@ fn parse_select_expr() -> Int:
 
     mut children: List[Int] := []
     while not check("dedent") and not check("eof"):
-        arm := parse_select_arm()
-        children.push(arm)
-        if check("newline"):
-            advance_token()
+        children.push(parse_select_arm())
+        expect_arm_end()
     expect("dedent")
 
     return add_node_from_mark("select_expr", "", children, mark)
@@ -1277,12 +1284,7 @@ fn parse_select_arm() -> Int:
     return add_node_from_mark("select_send_arm", "", children, mark)
 
 fn parse_select_arm_body() -> List[Int]:
-    if check("newline"):
-        body := parse_block()
-        return [body]
-    body_expr := parse_expression()
-    mut body_children := [body_expr]
-    return [add_node_at_node("body", "", body_children, body_expr)]
+    return [if check("newline"): parse_block() else: parse_inline_arm_body()]
 
 fn parse_lambda() -> Int:
     mark := current_token_position

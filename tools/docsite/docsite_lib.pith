@@ -18,7 +18,7 @@ import std.strings as strings
 # a single documented declaration.
 #
 # `owner` is the receiving type for a method and empty otherwise. `via` names
-# the trait when the method came from a trait impl, which is what keeps an
+# the interface when the method came from an interface's impl, which is what keeps an
 # inherent `read` distinct from the `read` that satisfies `Reader`.
 pub struct Item:
     pub kind: String
@@ -102,8 +102,8 @@ fn declaration_kind(trimmed: String) -> String:
         return "struct"
     if trimmed.starts_with("pub enum "):
         return "enum"
-    if trimmed.starts_with("pub trait "):
-        return "trait"
+    if trimmed.starts_with("pub interface "):
+        return "interface"
     return ""
 
 # a module constant is `pub NAME := value` — a pub line that is not one of the
@@ -114,6 +114,14 @@ fn is_constant_declaration(trimmed: String) -> Bool:
     if declaration_kind(trimmed) != "":
         return false
     return trimmed.contains(":=")
+
+# the signature of a method that a line declares, or "". every method is public, so a
+# `pub` in front of it says nothing.
+fn method_signature(trimmed: String) -> String:
+    declared := trimmed.strip_prefix("pub ").unwrap_or(trimmed)
+    if declared.starts_with("fn ") or declared.starts_with("unsafe fn "):
+        return strip_trailing_colon(declared)
+    return ""
 
 fn name_after(trimmed: String, prefix: String) -> String:
     rest := trimmed.substring(prefix.len(), trimmed.len())
@@ -130,16 +138,16 @@ fn declaration_name(trimmed: String, kind: String) -> String:
         return name_after(trimmed, "pub struct ")
     if kind == "enum":
         return name_after(trimmed, "pub enum ")
-    if kind == "trait":
-        return name_after(trimmed, "pub trait ")
+    if kind == "interface":
+        return name_after(trimmed, "pub interface ")
     return ""
 
 fn constant_name(trimmed: String) -> String:
     return name_after(trimmed, "pub ")
 
 # `impl Iterator for Range:` puts methods on Range to satisfy Iterator;
-# `impl ByteBuffer:` puts them on ByteBuffer directly. returns (type, trait),
-# with an empty trait for an inherent impl.
+# `impl ByteBuffer:` puts them on ByteBuffer directly. returns (type, interface),
+# with an empty interface for an inherent impl.
 fn impl_target(trimmed: String) -> (String, String):
     mut body := trimmed.substring(5, trimmed.len())
     if body.len() > 0 and body[body.len() - 1] == ":":
@@ -217,7 +225,7 @@ pub fn extract_module(source: String, module_name: String, rel_path: String) -> 
     header_end := cursor
     mut items: List[Item] := []
     mut current_type := ""
-    mut current_trait := ""
+    mut current_interface := ""
 
     mut i := header_end
     while i < lines.len():
@@ -229,22 +237,24 @@ pub fn extract_module(source: String, module_name: String, rel_path: String) -> 
             if trimmed.starts_with("impl "):
                 target := impl_target(trimmed)
                 current_type = target.0
-                current_trait = target.1
+                current_interface = target.1
             else:
                 current_type = ""
-                current_trait = ""
+                current_interface = ""
 
         kind := declaration_kind(trimmed)
         if indent == 0 and kind != "":
             mut detail: List[String] := []
-            if kind == "struct" or kind == "enum":
+            if kind != "fn":
                 detail = indented_block(lines, i + 1)
             items.push(Item(kind, declaration_name(trimmed, kind), strip_trailing_colon(trimmed), doc_above(lines, i, header_end), "", "", detail))
         elif indent == 0 and is_constant_declaration(trimmed):
             items.push(Item("const", constant_name(trimmed), trimmed, doc_above(lines, i, header_end), "", "", []))
-        elif indent > 0 and current_type != "" and trimmed.starts_with("fn "):
-            signature := strip_trailing_colon(trimmed)
-            items.push(Item("method", name_after(trimmed, "fn "), signature, doc_above(lines, i, header_end), current_type, current_trait, []))
+        elif indent > 0 and current_type != "":
+            signature := method_signature(trimmed)
+            if signature != "":
+                name := name_after(signature.strip_prefix("unsafe ").unwrap_or(signature), "fn ")
+                items.push(Item("method", name, signature, doc_above(lines, i, header_end), current_type, current_interface, []))
 
         i += 1
 

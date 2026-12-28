@@ -1,0 +1,42 @@
+# an arm on one line can be an assignment, in a match and in a select.
+
+struct Totals:
+    pub up: Int
+    pub names: List[String]
+
+enum Event:
+    Up(Int)
+    Named(String)
+    Reset
+    Other
+
+fn count(events: List[Event]) -> Totals:
+    totals := Totals(0, [])
+    mut last := ""
+    for event in events:
+        match event:
+            Event.Up(by) => totals.up += by
+            Event.Named(name) => last = name + "!"
+            Event.Reset => totals.up = 0
+            Event.Other => totals.names.push("other")
+        match last:
+            "" => totals.up -= 0
+            _ if last == "a!" => totals.names = [last, "kept"]
+            _ => totals.names[0] = last
+        last = ""
+    return totals
+
+fn first(ready: Channel[Int]) -> Int:
+    mut got := 0
+    select:
+        value := ready.recv() => got = value.unwrap_or(-1)
+        timeout 1000 => got = -2
+    return got
+
+fn main():
+    totals := count([Event.Up(2), Event.Named("a"), Event.Up(5), Event.Named("b"), Event.Other])
+    print("{totals.up} {totals.names}")
+    print("{count([Event.Up(2), Event.Reset]).up}")
+    ready := Channel[Int](1)
+    ready.send(7)
+    print("{first(ready)}")

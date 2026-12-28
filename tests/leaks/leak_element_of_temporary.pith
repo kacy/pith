@@ -1,0 +1,100 @@
+# churn an element read off a list that a call returns, in each form that looks at one:
+# a match with and without a return, `if let`, `unwrap_or` and a comparison with none.
+import leakprobe as probe
+
+enum Shape:
+    Tagged(List[String])
+    Plain
+
+struct Box:
+    pub shapes: List[Shape]
+    pub name: String?
+
+fn shapes(n: Int) -> List[Shape]:
+    return [Shape.Plain, Shape.Tagged(["t-{n}"])]
+
+fn boxes(n: Int) -> List[Box]:
+    return [Box(shapes(n), "name-{n}")]
+
+fn maybe(n: Int) -> List[String?]:
+    return ["m-{n}", none]
+
+fn results(n: Int) -> List[String]:
+    return ["r-{n}", "s"]
+
+fn returns(k: Int) -> Int:
+    match shapes(k)[1]:
+        Shape.Tagged(found) => return found[0].len()
+        _ => return 0
+
+fn values(k: Int) -> Int:
+    return match shapes(k)[1]:
+        Shape.Tagged(found) => found[0].len()
+        _ => 0
+
+fn statement(k: Int) -> Int:
+    mut n := 0
+    match shapes(k)[1]:
+        Shape.Tagged(found) =>
+            n += found.len()
+        _ =>
+            n += 0
+    return n
+
+fn text(k: Int) -> Int:
+    return match results(k)[0]:
+        "r-1" => 1
+        other => other.len()
+
+fn if_let(k: Int) -> Int:
+    if let m = maybe(k)[0]:
+        return m.len()
+    return 0
+
+fn or_else(k: Int) -> Int:
+    return maybe(k)[0].unwrap_or("x").len()
+
+fn matched_optional(k: Int) -> Int:
+    return match maybe(k)[0]:
+        none => 0
+        m => m.len()
+
+fn map_index(k: Int) -> Int:
+    m := {"a": shapes(k)}
+    return match m["a"][1]:
+        Shape.Tagged(found) => found.len()
+        _ => 0
+
+fn char_index(k: Int) -> Int:
+    word := "word-{k}"
+    return match word[k % 5]:
+        "w" => 1
+        "o" => 2
+        c => c.len()
+
+fn is_none(k: Int) -> Int:
+    return if maybe(k)[0] == none: 0 else: 1
+
+fn field(k: Int) -> Int:
+    if let n = boxes(k)[0].name:
+        return n.len()
+    return 0
+
+# a closure is checked and released like a function
+fn in_closure(k: Int) -> Int:
+    longest := fn(n: Int) -> String:
+        match shapes(n)[1]:
+            Shape.Tagged(found) => return found[0]
+            _ => return ""
+    return longest(k).len()
+
+fn main():
+    n := probe.rounds()
+    mut total := 0
+    for i in 0..n:
+        total += returns(i) + values(i) + statement(i) + text(i)
+        total += if_let(i) + or_else(i) + matched_optional(i) + is_none(i)
+        total += map_index(i) + char_index(i) + field(i) + in_closure(i)
+    if total == -999:
+        print("impossible")
+    print("{probe.peak_kb()}")

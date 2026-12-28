@@ -1,0 +1,71 @@
+# an element read off a list that a call returns outlives the list. it is counted, and
+# whoever looks at it gives the count back, also when an arm returns.
+
+enum Shape:
+    Tagged(List[String])
+    Plain
+
+struct Box:
+    pub name: String?
+    pub shape: Shape
+
+fn shapes(n: Int) -> List[Shape]:
+    return [Shape.Plain, Shape.Tagged(["t-{n}"])]
+
+fn names(n: Int) -> List[String?]:
+    return ["name-{n}", none]
+
+fn boxes(n: Int) -> List[Box]:
+    return [Box("box-{n}", Shape.Tagged(["inner-{n}"]))]
+
+fn returned(n: Int, at: Int) -> String:
+    match shapes(n)[at]:
+        Shape.Tagged(found) => return found[0]
+        _ => return "plain"
+
+fn whole(n: Int) -> Shape:
+    return match shapes(n)[1]:
+        Shape.Plain => Shape.Plain
+        other => other
+
+fn bound(n: Int, at: Int) -> String:
+    if let name = names(n)[at]:
+        return name
+    return "none"
+
+fn kept(n: Int) -> String?:
+    return match names(n)[0]:
+        none => "nothing"
+        name => name
+
+fn letters(word: String) -> String:
+    mut out := ""
+    for i in 0..word.len():
+        out += match word[i]:
+            "a" => "A"
+            other => other + "."
+    return out
+
+fn main():
+    print("{returned(1, 1)} {returned(2, 0)}")
+    match whole(3):
+        Shape.Tagged(found) => print(found[0])
+        _ => print("plain")
+    print("{bound(4, 0)} {bound(5, 1)}")
+    print("{names(6)[0].unwrap_or("x")} {names(7)[1].unwrap_or("x")}")
+    print("{names(8)[0] == none} {names(9)[1] == none}")
+    print("{kept(10)}")
+    if let name = boxes(11)[0].name:
+        print(name)
+    match boxes(12)[0].shape:
+        Shape.Tagged(found) => print(found[0])
+        _ => print("plain")
+    mut held: List[String] := []
+    for i in 0..3:
+        if let name = names(i)[0]:
+            held.push(name)
+        match shapes(i)[1]:
+            Shape.Tagged(found) => held.push(found[0])
+            _ => print("plain")
+    print(held.join(" "))
+    print(letters("banana"))

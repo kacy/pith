@@ -359,8 +359,12 @@ A function's `kind`, `owns`, `mixed` and `untracked` marks come just before its
 `holds` or `payload` mark comes next to the instruction it describes. A slot with no mark is
 one the emitter made for a scalar, such as the flag a short-circuit `and` keeps.
 An enum with no payload variant is marked `int`, since it lowers to an integer
-tag. Functions the emitter makes itself, such as destructors and enum equality,
-carry no marks for their slots.
+tag.
+
+The checker skips a function without marks, so each function that comes from the source
+has one, and so do closures, spawned calls and the adapters for functions used as values.
+One with no local of its own gets `mark kind _ int`, which names no slot. Functions that
+the emitter makes itself, such as destructors and tracers, carry no marks.
 
 A user function borrows every parameter: the caller keeps its count. A
 parameter with an `owns` mark is one the function's prologue retains, and

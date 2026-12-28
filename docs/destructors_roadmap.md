@@ -410,8 +410,7 @@ the shapes that pin it.
 Status: done for `Config`; the io readers, writers, buffers and cursors
 (with `io.BufferedReader` and `io.BufferedWriter` unifying the earlier
 per-source buffered text readers and writers), `io.FileStream`, `fs.ReadFile`,
-and processes (through a shared `io.ProcessHandle` that pipe views keep
-alive), `ByteBuffer`, `ByteArray` and `X25519KeyPair`; WebSocket sessions (no
+and processes (through a shared `Child` that pipe views keep alive), `ByteBuffer`, `ByteArray` and `X25519KeyPair`; WebSocket sessions (no
 close frame on drop); `tls.Conn` and `tls.Listener` (`conn_from_handle` and
 `listener_from_handle` were removed, and a dropped conn sends no close_notify);
 `http.ClientConn` (`close()` now frees its reader and writer as well, while its

@@ -169,9 +169,10 @@ so a value nobody closed releases what it holds when its last value dies:
   under it closes then if nothing else holds the file.
 - `FileStream` closes its file.
 - A `Process` and its `stdin()`, `stdout()` and `stderr()` views share one
-  `ProcessHandle`, so the child is closed when the last of them dies. A view
-  outlives the `Process` it came from. Closing does not wait for the child or
-  kill it, and a child still running is reaped without blocking once it exits.
+  `Child` (`std/runtime/process.pith`), so the child is closed when the last of
+  them dies. A view outlives the `Process` it came from. Closing does not wait
+  for the child or kill it. A child that is still running is reaped by a later
+  start or close, once it has ended.
 - `std.bytes.ByteBuffer` and `ByteArray` free their storage when the last
   value naming them dies. A buffer's `free()` and `take_bytes()` hand the
   contents back early and leave an empty buffer that still works.

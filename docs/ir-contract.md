@@ -78,12 +78,14 @@ extern NAME RESULT TYPE...   declares a C function that the program calls, with
                              address that each part is written to as a word. a
                              first parameter `sret:N` is the address of N bytes
                              that C writes the struct to.
-callback NAME RESULT TYPE... declares a function of the program that C calls, with
-                             the machine types C sees. NAME takes and returns
-                             64-bit words like any other function, and the
-                             backend converts them at its entry and its `ret`.
-                             a `funcref` of NAME, or of a C function as `c.NAME`,
-                             is the address that C can call.
+callback NAME RESULT TYPE... declares a function of the program that C or the
+                             runtime calls, with the machine types C sees. NAME
+                             takes and returns 64-bit words like any other
+                             function, and the backend converts them at its entry
+                             and its `ret`. a `funcref` of NAME, or of a C
+                             function as `c.NAME`, is the address that C can call.
+                             a `blocking` C function gets one that takes the
+                             address of its arguments, for `pith_call_blocking`.
 link LIBRARY                 a library to link, as the linker's `-l` takes it.
 func_meta SYM FILE LINE "display"
                              attaches a 1-based file ID, definition line, and

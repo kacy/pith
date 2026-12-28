@@ -1,0 +1,272 @@
+# reports.pith - turn what a failed program or compiler printed into a finding
+#
+# a finding has a class and a signature. the signature leaves out what differs from
+# program to program, so that the same mistake gives the same one.
+
+from program import expected_line
+from std.strings import is_digit, lines, words
+
+pub struct Finding:
+    pub class: String
+    pub signature: String
+    pub detail: String
+    ## the first line that differs, for a wrong output
+    pub mismatch: Mismatch? = none
+
+## a line of the output that isn't the expected one.
+pub struct Mismatch:
+    pub line: Int
+    pub expected: String
+    pub actual: String
+
+## lines of the compiler that say what went wrong, with the most telling first.
+KEY_MARKERS := [
+    "IR consumer verifier error",
+    "IR contract error",
+    "error getting IR",
+    "Error getting IR",
+    "verifier error",
+    "internal error",
+    "error"
+]
+
+ASAN_MARKER := "ERROR: AddressSanitizer:"
+
+## put `N` in place of each number. an error code such as E240 can stay.
+pub fn without_numbers(line: String, keeps_codes: Bool = false) -> String:
+    mut out := ""
+    mut in_number := false
+    mut is_kept := false
+    for c in line.chars():
+        is_number := is_digit(c)
+        if is_number and not in_number:
+            is_kept = keeps_codes and out.ends_with("E")
+            if not is_kept:
+                out += "N"
+        if not is_number or is_kept:
+            out += c
+        in_number = is_number
+    return out
+
+## the signature of a line that the compiler or the runtime printed.
+pub fn signature_of(line: String) -> String:
+    # the rest of this one names a function of the program
+    if line.contains("unknown load source"):
+        return "ir consumer: unknown load source in a re-emitted generic body"
+    return without_numbers(line, keeps_codes: true).trim()
+
+fn first_with(all: List[String], marker: String) -> String?:
+    return all.filter(fn(line: String) => line.contains(marker)).first()
+
+## the line that says most about a failure, or else the last one.
+pub fn key_line(output: String) -> String:
+    all := lines(output)
+    for marker in KEY_MARKERS:
+        if let line = first_with(all, marker):
+            return line.trim()
+    return all.map(fn(line: String) => line.trim()).filter(fn(line: String) => line != "").last().unwrap_or("")
+
+## the code of the first error that the checker reports.
+pub fn first_error_code(output: String) -> String:
+    if let parts = output.split_once("error[E"):
+        return "E" + parts.1.split_exact("]")[0]
+    return "none"
+
+## the last lines of a text.
+pub fn tail(text: String, count: Int) -> String:
+    all := lines(text)
+    return all.slice(max(all.len() - count, 0), all.len()).join("\n")
+
+## the first line of the output that isn't as expected.
+pub fn compare_output(output: String, expected: List[String?]) -> Mismatch?:
+    actual := lines(output)
+    for i in 0..max(actual.len(), expected.len()):
+        both := i < actual.len() and i < expected.len()
+        if not both or expected[i] != none and expected[i] != actual[i]:
+            return Mismatch(i, expected_at(expected, i), actual.get(i).unwrap_or("<missing>"))
+    return none
+
+fn expected_at(expected: List[String?], place: Int) -> String:
+    return if place < expected.len(): expected_line(expected[place]) else: "<end>"
+
+## a finding for an output that isn't as expected. it shows the lines around the first
+## one that differs.
+pub fn wrong_output(output: String, expected: List[String?]) -> Finding?:
+    if let mismatch = compare_output(output, expected):
+        actual := lines(output)
+        place := mismatch.line
+        mut detail := ""
+        for i in max(place - 2, 0)..min(place + 3, max(actual.len(), expected.len())):
+            mark := if i == place: ">>" else: "  "
+            detail += "{mark} line {i}: expected '{expected_at(expected, i)}' actual '{actual.get(i).unwrap_or("<missing>")}'\n"
+        wanted := without_numbers(mismatch.expected)
+        got := without_numbers(mismatch.actual)
+        return Finding("wrong-output", "wrong-output at line {place}: expected '{wanted}' got '{got}'", detail, mismatch)
+    return none
+
+## a finding for each function whose reference counts the build can't balance. a program
+## can have such a mistake and still print what it should.
+pub fn count_findings(build_errors: String) -> List[Finding]:
+    mut findings: List[Finding] := []
+    for line in lines(build_errors):
+        if let problem = count_problem(line):
+            findings.push(Finding("count-check", signature_of(problem), line.trim()))
+    return findings
+
+## the problem in a line such as `  unbalanced: name: problem`, without the name.
+fn count_problem(line: String) -> String?:
+    parts := line.split_exact(": ")
+    if parts.len() < 3 or not ["  unbalanced", "  borrow", "  undecided fn"].contains(parts[0]):
+        return none
+    return "{parts[0]}: {parts.slice(2, parts.len()).join(": ")}"
+
+## a finding for each report of the address sanitizer. its signature has the innermost
+## function of the program in the access, the release and the allocation, because the
+## functions of the runtime above them say little.
+pub fn sanitizer_findings(errors: String) -> List[Finding]:
+    mut findings: List[Finding] := []
+    for report, i in errors.split_exact(ASAN_MARKER):
+        if i > 0 and not is_header_probe(report):
+            detail := lines(ASAN_MARKER + report)
+            kind := words(detail[0].substring(ASAN_MARKER.len(), detail[0].len())).first().unwrap_or("unknown")
+            signature := without_numbers("{kind} {frames_of(detail)}")
+            findings.push(Finding("sanitizer", signature, detail.slice(0, min(detail.len(), 24)).join("\n")))
+    return findings
+
+## whether this is a read just outside a static string of the runtime, where the header
+## of an allocated one would be. that read is known, and does no harm.
+fn is_header_probe(report: String) -> Bool:
+    near_static := report.contains("before global variable 'alloc_") or report.contains("after global variable 'alloc_")
+    return near_static and report.contains("global-buffer-overflow")
+
+fn frames_of(report: List[String]) -> String:
+    mut frames := ["-", "-", "-"]
+    mut section := 0
+    for line in report:
+        if line.contains("freed by thread"):
+            section = 1
+        elif line.contains("previously allocated by thread"):
+            section = 2
+        elif line.starts_with("SUMMARY:"):
+            break
+        if frames[section] == "-":
+            frames[section] = program_frame(line).unwrap_or("-")
+    return "use:{frames[0]} free:{frames[1]} alloc:{frames[2]}"
+
+## the function in a line of a stack trace, when it is one of the program's. those have
+## `pith_module` after the name, except for `main`.
+fn program_frame(line: String) -> String?:
+    if line.trim().starts_with("#"):
+        if let parts = line.split_once(" in "):
+            if let name = words(parts.1).first():
+                return if name == "main" or parts.1.contains("pith_module"): name else: none
+    return none
+
+## what kind of address a crash was at, from the errors of valgrind.
+pub fn fault_kind(errors: String) -> String?:
+    for line in lines(errors):
+        for marker in ["at address 0x", "Address 0x"]:
+            if let parts = line.split_once(marker):
+                if let digits = leading_hex(parts.1):
+                    # up to 0xfff, and up to 0xfffff
+                    return if digits <= 3: "null-ish" else: if digits <= 5: "small-int-as-pointer" else: "other"
+    return none
+
+## how many digits a hex number at the start of a text has, without zeros before it.
+fn leading_hex(text: String) -> Int?:
+    mut length := 0
+    mut has_digits := false
+    for c in text.chars():
+        if not "0123456789abcdefABCDEF".contains(c):
+            break
+        has_digits = true
+        if length > 0 or c != "0":
+            length += 1
+    return if has_digits: length else: none
+
+test "a function with a count mistake is a finding":
+    report := [
+        "count check: 9 balanced, 1 unbalanced, 1 undecided, 4 without marks",
+        "  unbalanced: pick_12: gives up 1 count(s) more than it took, on `field 14 11 8 string name`",
+        "  undecided: 1 paths join with different counts",
+        "  undecided fn: keep_3: paths join with different counts, at `jmp L7`"
+    ]
+    assert_eq(count_findings(report.join("\n")).map(fn(finding: Finding) => finding.signature), [
+        "unbalanced: gives up N count(s) more than it took, on `field N N N string name`",
+        "undecided fn: paths join with different counts, at `jmp LN`"
+    ])
+    assert(count_findings("count check: 9 balanced, 0 unbalanced, 0 undecided, 4 without marks\n").is_empty())
+
+test "the same output has no mismatch":
+    assert(compare_output("a: 1\nb: 2\n", ["a: 1", "b: 2"]) == none)
+
+test "the first line that differs is the mismatch":
+    mismatch := compare_output("a: 1\nb: 9\nc: 4\n", ["a: 1", "b: 2", "c: 3"]).value()
+    assert_eq(mismatch.line, 1)
+    assert_eq(mismatch.expected, "b: 2")
+    assert_eq(mismatch.actual, "b: 9")
+
+test "any line will do for an open one":
+    assert(compare_output("a: 1\nanything\nc: 3\n", ["a: 1", none, "c: 3"]) == none)
+
+test "missing and extra lines are mismatches":
+    missing := compare_output("a: 1\n", ["a: 1", "b: 2"]).value()
+    assert_eq("{missing.line} {missing.actual}", "1 <missing>")
+    extra := compare_output("a: 1\nb: 2\nextra\n", ["a: 1", "b: 2"]).value()
+    assert_eq("{extra.line} {extra.expected}", "2 <end>")
+    assert_eq(compare_output("", [none]).value().expected, "<any>")
+
+test "a wrong output is shown with the lines around it":
+    finding := wrong_output("a: 1\nb: 30\n", ["a: 1", "b: 2", "c: 3"]).value()
+    assert_eq(finding.signature, "wrong-output at line 1: expected 'b: N' got 'b: N'")
+    assert_eq(lines(finding.detail), [
+        "   line 0: expected 'a: 1' actual 'a: 1'",
+        ">> line 1: expected 'b: 2' actual 'b: 30'",
+        "   line 2: expected 'c: 3' actual '<missing>'"
+    ])
+
+test "both ways that valgrind gives an address are read":
+    invalid := "==1== Invalid read of size 8\n==1==  Address 0x10 is not stack'd, malloc'd or (recently) free'd\n"
+    assert_eq(fault_kind(invalid).unwrap_or(""), "null-ish")
+    unmapped := "==1==  Access not within mapped region at address 0x4F22A8\n"
+    assert_eq(fault_kind(unmapped).unwrap_or(""), "other")
+    assert(fault_kind("nothing here") == none)
+
+test "an address is null, a small number or something else":
+    for address in ["0", "8", "00000fff"]:
+        assert_eq(fault_kind("Address 0x{address} is not").unwrap_or(""), "null-ish")
+    assert_eq(fault_kind("Address 0x4f22 is not").unwrap_or(""), "small-int-as-pointer")
+    assert_eq(fault_kind("Address 0x7f0012345678 is not").unwrap_or(""), "other")
+
+test "sanitizer reports are told apart by the program's functions":
+    probe := [
+        "==1==ERROR: AddressSanitizer: global-buffer-overflow on address 0x55 at pc 0x66",
+        "READ of size 16",
+        "  0x55 is located 0 bytes before global variable 'alloc_pool' defined in ..."
+    ]
+    assert(sanitizer_findings(probe.join("\n")).is_empty())
+    report := [
+        "==1==ERROR: AddressSanitizer: heap-use-after-free on address 0x7b at pc 0x55 bp 0x7f sp 0x7f",
+        "READ of size 4 at 0x7b thread T0",
+        "    #0 0x55 in pith_struct_release (/x/main+0xac)",
+        "    #1 0x56 in __tuple_cascade_u0_m1 pith_module",
+        "freed by thread T0 here:",
+        "    #0 0x57 in free (/x/main+0x1)",
+        "    #1 0x58 in main (/x/main+0x2)",
+        "previously allocated by thread T0 here:",
+        "    #1 0x59 in pith_struct_alloc (/x/main+0x3)",
+        "    #2 0x5a in opair pith_module",
+        "SUMMARY: AddressSanitizer: heap-use-after-free"
+    ]
+    findings := sanitizer_findings(report.join("\n"))
+    assert_eq(findings.len(), 1)
+    assert_eq(findings[0].signature, "heap-use-after-free use:__tuple_cascade_uN_mN free:main alloc:opair")
+    assert(findings[0].detail.starts_with("ERROR: AddressSanitizer: heap-use-after-free on"))
+
+test "a signature has no numbers except for error codes":
+    assert_eq(signature_of("  main.pith:14:2: error[E240]: no `x12` "), "main.pith:N:N: error[E240]: no `xN`")
+    assert_eq(key_line("one\nan error\nverifier error: here \nlast\n"), "verifier error: here")
+    assert_eq(key_line("one\n two \n\n"), "two")
+    assert_eq(first_error_code("a: error[E209]: no\nerror[E300]"), "E209")
+    assert_eq(first_error_code("fine"), "none")
+    assert_eq(tail("a\nb\nc\n", 2), "b\nc")

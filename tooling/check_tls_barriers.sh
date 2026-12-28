@@ -61,6 +61,7 @@ pith_runtime::share::thread_mark
 pith_runtime::cycle::stw::mutator_slot
 pith_runtime::cycle::stw::existing_mutator_slot
 pith_runtime::cycle::stw::adopt_mutator_slot
+pith_runtime::cycle::stw::leave_mutators
 pith_runtime::cycle::stw::set_on_collector
 pith_runtime::cycle::thread::collector_main
 pith_runtime::cycle::collect::collector_visit

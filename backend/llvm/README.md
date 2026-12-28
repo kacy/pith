@@ -6,7 +6,7 @@ for every build, which is what the test suites use.
 
 The backend needs `clang`, `opt` and `llc` from LLVM 19 or later, and `ld`. It takes LLVM
 from the path, or else the newest one in the directories where Homebrew and the Linux
-distributions put it (`LLVM_HOMES` in `tools.rs`). For stack traces that name the callers
+distributions put it (`LLVM_HOMES` in `find_llvm.pith`). For stack traces that name the callers
 of inlined functions, use LLVM 21 or later.
 
 The input is the same text IR that the Cranelift backend reads, without dead code and
@@ -27,15 +27,15 @@ its sources change, which takes less than a second.
 | Short branches that run both ways | `forks.pith` |
 | Writing the modules | `modules.pith` |
 | Stack trace tables | `traces.pith` |
-| Running the LLVM tools | `tools.pith` |
+| Finding and running the LLVM tools | `find_llvm.pith`, `tools.pith` |
 
 Each IR line becomes an `Instruction`, which the package in `backend/ir/` defines. `lowering.pith`
 holds the state of one function, and `lower.pith` goes through its lines.
 
 The crate in `src/` holds what only the native program knows. `handoff.rs` writes two
 files: `runtime.txt`, with the layout of the runtime's objects and the list of runtime
-functions, and `prelude.ll`, the runtime's fast paths as LLVM IR. `tools.rs` finds LLVM,
-writes the list of commands and starts `llvm_driver`.
+functions, and `prelude.ll`, the runtime's fast paths as LLVM IR. `pith runtime-facts
+<directory>` puts them where `llvm_driver` looks for them.
 
 ## Settings
 

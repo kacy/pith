@@ -20,7 +20,8 @@ make run-regressions-self
 make bootstrap
 ```
 
-If `./compiler/pith_main` does not exist yet, build it first:
+If `./compiler/pith_main` does not exist yet, or after a change to the compiler, build it
+first:
 
 ```
 make self-host
@@ -93,11 +94,13 @@ string as the language, so the block is still highlighted as Pith.
 ## Where to work
 
 - Commands and their options: `compiler/pith_main.pith` and `compiler/build_cli.pith`. Run `make self-host` after a change
-- The native program that compiles and links: `cli/src/`
+- The steps of a build, the programs that they need, and linking: `compiler/pipeline.pith`,
+  `toolchain.pith`, `linking.pith` and `workspace.pith`. Run `make self-host` after a change
+- The native program, which runs Cranelift and builds the first compiler of a checkout: `cli/src/`
 - Self-hosted implementation: `compiler/`
 - Dead code removal and the closure passes: `backend/ir/`. Run `make backend-tests` and
   `make self-host-ir-driver` after a change
-- IR parsing in Rust, linking and build options: `backend/shared/src/`
+- IR parsing in Rust, and build options: `backend/shared/src/`
 - The count checker: `backend/shared/pith/`. Run `make backend-tests` and
   `make count-marks-check-only` after a change
 - Cranelift lowering and native code generation: `backend/cranelift/src/`
@@ -125,12 +128,11 @@ make bootstrap
 ## The tracked bootstrap seed
 
 `compiler/bootstrap/ir_driver.ir` is a generated file, never written by hand.
-It exists so a machine with no `ir_driver` binary can build one, which is the
-only way a fresh clone gets off the ground. `pith` also rebuilds
-`compiler/ir_driver` from it when the seed is newer than the binary, as it is
-after a pull or checkout that moved the compiler, because the old binary still
-emits the old IR. Apart from that, nothing in a working tree reads the seed, so
-it goes stale quietly.
+The compiler is written in Pith, so a fresh clone has nothing to compile it with.
+`pith bootstrap` builds `compiler/ir_driver` from the seed with Cranelift, and
+`compiler/pith_main` with that. `pith` runs it by itself when `pith_main` is missing or
+older than the seed, as it is after a pull or checkout that moved the compiler. Apart
+from that, nothing in a working tree reads the seed, so it goes stale quietly.
 
 Regenerate it whenever you change anything the compiler emits from. That is
 more than the emitter: `ir_driver.pith` imports the parser and the checker, so

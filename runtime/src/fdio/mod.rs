@@ -140,8 +140,7 @@ pub(crate) use transfer::{
     socket_write_yielding, write_yielding, WriteError,
 };
 pub(crate) use wait::{
-    signal_wake_fd, wait_guarded_active, wait_guarded_level, wait_ready, wait_ready_level,
-    wait_ready_unguarded,
+    signal_wake_fd, wait_guarded_active, wait_guarded_level, wait_ready,
 };
 #[cfg(any(
     not(any(

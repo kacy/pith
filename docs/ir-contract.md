@@ -294,6 +294,12 @@ tracers. `ir_driver` simply concatenates module line streams, deduplicates
 repeated function bodies, and validates the combined IR without post-hoc
 textual rewriting.
 
+A function of the entry module has the prefix `main.`, as in `main.parse`. A program
+can then declare a function with the name of a builtin or a runtime function, and the
+runtime and `std` still call theirs. `main` keeps its name, and so does a generic
+function, whose specializations have their types in the symbol. A module's prefix has
+no dot in it, so the two can't meet.
+
 **Function values**
 
 ```

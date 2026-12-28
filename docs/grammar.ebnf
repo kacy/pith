@@ -279,9 +279,11 @@ mutex_path    = ( IDENT | "self" ) , { "." , IDENT | "[" , ( IDENT | INT ) , "]"
 match_stmt    = "match" , expression , ":" , NEWLINE
               , INDENT , { match_arm , NEWLINE } , DEDENT ;
 
-(* an arm body that leaves (return, fail, break, continue) may sit on the  *)
-(* arm's line, as `Err(e) => fail e`; it runs as a one-statement block.    *)
-match_arm     = arm_pattern , [ "if" , expression ] , "=>" , ( expression | arm_exit | block ) ;
+(* an arm body that leaves (return, fail, break, continue) or assigns may  *)
+(* sit on the arm's line, as `Err(e) => fail e` or `Up(n) => total += n`;  *)
+(* it runs as a one-statement block.                                       *)
+match_arm     = arm_pattern , [ "if" , expression ] , "=>" , ( inline_body | arm_exit | block ) ;
+inline_body   = expression | assignment ;
 arm_exit      = return_stmt | fail_stmt | break_stmt | continue_stmt ;
 
 return_stmt   = "return" , [ expression ] ;
@@ -336,10 +338,11 @@ pattern_list  = arm_pattern , { "," , arm_pattern } ;
 expression    = select_expr | [ "unsafe" ] , catch_expr ;
 
 select_expr   = "select" , ":" , NEWLINE , INDENT , select_arm , { NEWLINE , select_arm } , DEDENT ;
-select_arm    = IDENT , ":=" , postfix_expr , "=>" , expression
-              | postfix_expr , "=>" , expression
-              | "timeout" , expression , "=>" , expression
-              | "default" , "=>" , expression ;
+select_arm    = IDENT , ":=" , postfix_expr , "=>" , select_body
+              | postfix_expr , "=>" , select_body
+              | "timeout" , expression , "=>" , select_body
+              | "default" , "=>" , select_body ;
+select_body   = inline_body | block ;
 
 (* catch — fallback when the left side is a failed result. the block form
    runs the block on the error path instead of producing a value; the block

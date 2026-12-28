@@ -1,4 +1,4 @@
-//! Source → text IR → contract validation → Cranelift object → linked binary.
+//! Source → text IR → contract validation → object → linked binary.
 
 use crate::count_check::check_counts_from_env;
 use crate::driver::{bootstrap_ir_driver_from_seed, find_ir_driver, ir_runtime_abi, IR_ABI_PREFIX};
@@ -9,6 +9,31 @@ use pith_backend_shared::runtime_table::RUNTIME_ABI;
 use std::env;
 use std::fs;
 use std::process::Command;
+
+/// What compiles a program's IR to an object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Backend {
+    Cranelift,
+    Llvm,
+    /// The version of the LLVM backend in Rust.
+    LlvmRust,
+}
+
+impl Backend {
+    /// LLVM for `--release`, or else what `PITH_BACKEND` says.
+    pub(crate) fn choose(release: bool) -> Result<Self, String> {
+        Self::from_setting(release, env::var("PITH_BACKEND").ok().as_deref())
+    }
+
+    pub(crate) fn from_setting(release: bool, setting: Option<&str>) -> Result<Self, String> {
+        match setting {
+            Some("llvm-rust") => Ok(Self::LlvmRust),
+            Some("llvm") => Ok(Self::Llvm),
+            None | Some("cranelift" | "") => Ok(if release { Self::Llvm } else { Self::Cranelift }),
+            Some(other) => Err(format!("PITH_BACKEND is '{other}'; it can be 'cranelift', 'llvm' or 'llvm-rust'")),
+        }
+    }
+}
 
 pub(crate) fn dump_ir_if_requested(ir_text: &str) {
     if let Ok(dump_path) = env::var("PITH_DUMP_IR") {
@@ -84,12 +109,12 @@ pub(crate) fn driver_failure_message(path: &str, output: &str) -> String {
 
 pub(crate) use pith_backend_shared::ir::validate_combined_ir_contract;
 
-pub(crate) fn compile_to_object(path: &str, emit_tests: bool) -> Result<(Vec<u8>, usize), String> {
+pub(crate) fn compile_to_object(path: &str, emit_tests: bool, backend: Backend) -> Result<(Vec<u8>, usize), String> {
     // the ir driver says nothing when it cannot read its input, which would
     // be reported as a compiler bug, so a missing file is caught here
     readable_source(path)?;
     let ir_text = get_ir_from_compiler(path, emit_tests)?;
-    object_from_ir(&ir_text)
+    object_from_ir(&ir_text, backend)
 }
 
 /// Ok when `path` is a regular file this process can open for reading.
@@ -105,7 +130,7 @@ pub(crate) fn check_readable_file(path: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn object_from_ir(ir_text: &str) -> Result<(Vec<u8>, usize), String> {
+pub(crate) fn object_from_ir(ir_text: &str, backend: Backend) -> Result<(Vec<u8>, usize), String> {
     use pith_backend_cranelift::create_codegen;
     use pith_backend_cranelift::finalize_module;
     use pith_backend_cranelift::ir_consumer::compile_from_ir;
@@ -126,11 +151,10 @@ pub(crate) fn object_from_ir(ir_text: &str) -> Result<(Vec<u8>, usize), String> 
     validate_combined_ir_contract(ir_text)?;
     check_counts_from_env(ir_text)?;
 
-    match env::var("PITH_BACKEND").as_deref() {
-        Ok("llvm") => return llvm_object(ir_text, true),
-        Ok("llvm-rust") => return llvm_object(ir_text, false),
-        Ok("cranelift" | "") | Err(_) => {}
-        Ok(other) => return Err(format!("PITH_BACKEND is '{other}'; it can be 'cranelift', 'llvm' or 'llvm-rust'")),
+    match backend {
+        Backend::Llvm => return llvm_object(ir_text, true),
+        Backend::LlvmRust => return llvm_object(ir_text, false),
+        Backend::Cranelift => {}
     }
 
     let mut codegen = create_codegen().map_err(|e| format!("Error creating codegen: {}", e))?;
@@ -172,13 +196,13 @@ pub(crate) fn write_and_link(bytes: &[u8], obj_path: &str, exe_path: &str) -> Re
     Ok(())
 }
 
-/// Compile through the experimental LLVM backend, which works in files. It has a
+/// Compile through the LLVM backend, which works in files. It has a
 /// version in Pith, which is a program of its own, and one in Rust.
 fn llvm_object(ir_text: &str, in_pith: bool) -> Result<(Vec<u8>, usize), String> {
     if !has_functions(ir_text) {
         return Err("Error compiling: the IR has no functions".into());
     }
-    pith_backend_llvm::check_tools().map_err(|e| e.to_string())?;
+    pith_backend_llvm::check_tools()?;
     let driver = in_pith.then(|| LLVM_DRIVER.find()).transpose()?;
     let keep = env::var("PITH_LLVM_KEEP").is_ok();
     let private = TempBuildDir::create(&env::temp_dir(), keep).map_err(|e| e.to_string())?;

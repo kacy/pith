@@ -17,7 +17,7 @@ and produces faster code. `pith build --release` uses LLVM.
 | `backend/llvm/src/` | Rust | what tells the LLVM backend about the runtime |
 | `runtime/` | Rust | the runtime library linked into every program, and its ABI tables in `runtime/abi/` |
 | `cli/` | Rust | the native program: it starts the command line, which is `compiler/pith_main`, runs Cranelift for it, and builds the first compiler of a checkout |
-| `std/` | Pith | the standard library |
+| `std/` | Pith | the standard library, and in `std/runtime/` the builtins that are written in Pith |
 
 `backend/shared` must not depend on either code generator. Code that needs a
 Cranelift type belongs in `backend/cranelift`, and code that writes LLVM IR belongs

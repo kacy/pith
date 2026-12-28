@@ -151,6 +151,10 @@ rows, and `compiler/` builtin/lowering declarations first, run
 `std/*.pith`, and finally run `make self-host-ir-driver refresh-bootstrap-seed
 check-bootstrap-seed smoke-bootstrap-seed`.
 
+A builtin that needs nothing from the runtime can be a function in Pith instead. Put it
+in a module under `std/runtime/`, with its tests, and add its name to
+`compiler/pith_builtins.pith`. It needs no table rows.
+
 For runtime, memory, and tooling gates, the main targets are:
 `make check-no-panics`, `make check-tls-barriers`, `make count-marks-check-only`,
 `make rc-check-only`, `make leak-check-only`, `make test-std-self`,

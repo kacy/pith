@@ -25,8 +25,10 @@ base="${PITHGEN_HUNT_BASE:-$(( $(date -u +%s) / 86400 * 1000000 ))}"
 out="${PITHGEN_HUNT_OUT:-.pith-build/hunt}"
 pithgen="tooling/pithgen/target/release/pithgen"
 
-if [ ! -x compiler/pith_main ] || [ ! -x compiler/ir_driver ]; then
-  echo "pithgen checks programs with compiler/pith_main; run make self-host self-host-ir-driver first" >&2
+# the count checker is a pith program too. a build that needed one would make it with
+# the sanitized runtime set below
+if [ ! -x compiler/pith_main ] || [ ! -x compiler/ir_driver ] || [ ! -x backend/shared/pith/count_checker ]; then
+  echo "pithgen needs three pith programs; run make self-host self-host-ir-driver count-checker first" >&2
   exit 2
 fi
 echo "--- pithgen hunt: ${budget_min} minutes, batches of ${batch} from seed ${base} ---"

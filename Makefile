@@ -981,7 +981,7 @@ pithgen-check: build self-host self-host-ir-driver count-checker
 # deterministic gate; it needs the asan runtime and finds, not asserts.
 # PITHGEN_SEEDS overrides the range (default a quick 0..200 smoke), and
 # PITHGEN_FLAGS passes generation options (--shapes LIST).
-pithgen-sanitize: build self-host self-host-ir-driver
+pithgen-sanitize: build self-host self-host-ir-driver count-checker
 	@echo "--- pithgen sanitize (asan matrix over freelist and green) ---"
 	@test -n "$(PITHGEN_CC)" -a -n "$(PITHGEN_RUNTIME_LIB)" || { echo "set PITHGEN_CC to an asan linker wrapper and PITHGEN_RUNTIME_LIB to an asan-built libpith_runtime.a"; exit 2; }
 	@cargo build --release --quiet --manifest-path tooling/pithgen/Cargo.toml
@@ -995,7 +995,7 @@ pithgen-sanitize: build self-host self-host-ir-driver
 # of the peak resident set grows between a low and a high round count is a
 # finding. plain toolchain; finds, not asserts. PITHGEN_SEEDS and
 # PITHGEN_FLAGS as above.
-pithgen-leak: build self-host self-host-ir-driver
+pithgen-leak: build self-host self-host-ir-driver count-checker
 	@echo "--- pithgen leak (ownership shapes in rounds, peak rss at two counts) ---"
 	@cargo build --release --quiet --manifest-path tooling/pithgen/Cargo.toml
 	@rm -rf .pith-build/pithgen-leak

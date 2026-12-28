@@ -6,6 +6,14 @@ on:
   schedule:
     - cron: "17 6 * * *"
   workflow_dispatch:
+  # a schedule only runs on the default branch, so the branch the llvm backend is
+  # developed on runs this for each push instead
+  push:
+    branches: [exp/llvm-backend]
+
+concurrency:
+  group: sanitizers-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 
 permissions:
   contents: read
@@ -14,6 +22,10 @@ jobs:
   asan:
     runs-on: ubuntu-latest
     timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [cranelift, llvm]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -25,11 +37,21 @@ jobs:
       - name: build the ir driver from the seed
         run: ./target/release/pith run examples/hello.pith > /dev/null
 
+      - name: install llvm and build the llvm driver
+        if: matrix.backend == 'llvm'
+        run: |
+          tooling/ci_install.sh clang-22 llvm-22
+          echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
+          make llvm-driver
+
       - name: corpus, examples and std tests under asan
         run: make sanitize-asan-only
+        env:
+          PITH_BACKEND: ${{ matrix.backend }}
 
-  # the same programs under the race detector. tsan rebuilds std with
-  # -Zbuild-std, which needs the rust-src component.
+  # the same programs under the race detector, which only the cranelift backend
+  # supports. tsan rebuilds std with -Zbuild-std, which needs the rust-src
+  # component.
   tsan:
     runs-on: ubuntu-latest
     timeout-minutes: 240
@@ -67,7 +89,7 @@ jobs:
       - name: build
         run: |
           cargo build --release
-          make self-host self-host-ir-driver
+          make self-host self-host-ir-driver count-checker
 
       - name: hunt
         run: |
@@ -75,7 +97,7 @@ jobs:
           bash tooling/pithgen_hunt.sh 2>&1 | tee hunt.log
           cat .pith-build/hunt/summary.md >> "$GITHUB_STEP_SUMMARY"
         env:
-          PITHGEN_HUNT_MINUTES: "110"
+          PITHGEN_HUNT_MINUTES: ${{ github.event_name == 'push' && '30' || '110' }}
 
       - name: summary of a failed hunt
         if: failure()
@@ -95,7 +117,7 @@ jobs:
           retention-days: 30
 
       - name: file issues
-        if: failure()
+        if: failure() && github.ref == 'refs/heads/main'
         run: bash tooling/pithgen_issues.sh .pith-build/hunt
         env:
           GH_TOKEN: ${{ github.token }}

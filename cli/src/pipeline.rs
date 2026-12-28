@@ -15,8 +15,6 @@ use std::process::Command;
 pub(crate) enum Backend {
     Cranelift,
     Llvm,
-    /// The version of the LLVM backend in Rust.
-    LlvmRust,
 }
 
 impl Backend {
@@ -27,10 +25,9 @@ impl Backend {
 
     pub(crate) fn from_setting(release: bool, setting: Option<&str>) -> Result<Self, String> {
         match setting {
-            Some("llvm-rust") => Ok(Self::LlvmRust),
             Some("llvm") => Ok(Self::Llvm),
             None | Some("cranelift" | "") => Ok(if release { Self::Llvm } else { Self::Cranelift }),
-            Some(other) => Err(format!("PITH_BACKEND is '{other}'; it can be 'cranelift', 'llvm' or 'llvm-rust'")),
+            Some(other) => Err(format!("PITH_BACKEND is '{other}'; it can be 'cranelift' or 'llvm'")),
         }
     }
 }
@@ -158,8 +155,7 @@ pub(crate) fn object_from_ir(ir_text: &str, backend: Backend) -> Result<Object, 
     check_counts_from_env(ir_text)?;
 
     let (bytes, functions) = match backend {
-        Backend::Llvm => llvm_object(ir_text, true),
-        Backend::LlvmRust => llvm_object(ir_text, false),
+        Backend::Llvm => llvm_object(ir_text),
         Backend::Cranelift => cranelift_object(ir_text),
     }?;
     Ok(Object { bytes, functions, libraries: linked_libraries(ir_text)? })
@@ -192,21 +188,20 @@ pub(crate) fn write_object_and_link(
         .map_err(|e| format!("Error linking {}: {}", exe_path, e))
 }
 
-/// Compile through the LLVM backend, which works in files. It has a
-/// version in Pith, which is a program of its own, and one in Rust.
-fn llvm_object(ir_text: &str, in_pith: bool) -> Result<(Vec<u8>, usize), String> {
+/// Compile through the LLVM backend, a Pith program that works in files.
+fn llvm_object(ir_text: &str) -> Result<(Vec<u8>, usize), String> {
     if !has_functions(ir_text) {
         return Err("Error compiling: the IR has no functions".into());
     }
     pith_backend_llvm::check_tools()?;
-    let driver = in_pith.then(|| LLVM_DRIVER.find()).transpose()?;
+    let driver = LLVM_DRIVER.find()?;
     let keep = env::var("PITH_LLVM_KEEP").is_ok();
     let private = TempBuildDir::create(&env::temp_dir(), keep).map_err(|e| e.to_string())?;
     let dir = private.path();
     if keep {
         eprintln!("llvm: keeping {}", dir.display());
     }
-    let functions = pith_backend_llvm::build(ir_text, dir, driver.as_deref()).map_err(|e| e.to_string())?;
+    let functions = pith_backend_llvm::build(ir_text, dir, &driver).map_err(|e| e.to_string())?;
     let bytes = fs::read(dir.join("all.o")).map_err(|e| e.to_string())?;
     Ok((bytes, functions))
 }

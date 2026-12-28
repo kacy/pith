@@ -3,7 +3,7 @@
 
 import std.collections as collections
 from domain import BORROWED, MAYBE_NULL, OWNED, RESULT_SHELL, SHELL, STACK_CLOSURE, STACK_SHELL, State
-from facts import Facts
+from facts import RELEASES, RETAINS, Facts, has_count
 from ir import Call, Instruction
 from marked_ir import Function, MarkedIr, makes_plain
 
@@ -48,7 +48,7 @@ pub fn new_function_check(facts: Facts, ir: MarkedIr, function: Function) -> Fun
     check.scalar_temps = check.find_scalar_temps()
     for instruction in function.body:
         match instruction:
-            Instruction.CallFunction(call) if facts.retains.contains(call.callee) or facts.releases.contains(call.callee) =>
+            Instruction.CallFunction(call) if RETAINS.contains(call.callee) or RELEASES.contains(call.callee) =>
                 if let register = call.arguments.first():
                     check.counted_registers.add(register)
             Instruction.Store(slot, _) => check.stored_slots.add(slot)
@@ -81,7 +81,7 @@ impl FunctionCheck:
 
     ## whether a kind says that a value has no count.
     fn is_plain(kind: String) -> Bool:
-        return kind != "unknown" and not self.facts.is_counted(kind)
+        return kind != "unknown" and not has_count(kind)
 
     ## the unmarked slots that only ever get plain values, such as the flag of a
     ## short-circuit `and`.
@@ -122,13 +122,13 @@ impl FunctionCheck:
     ## what a slot can hold.
     pub fn class_of(name: String) -> SlotClass:
         if let kind = self.ir.globals.get(name):
-            return if self.facts.is_counted(kind): SlotClass.Holder else: SlotClass.Scalar
+            return if has_count(kind): SlotClass.Holder else: SlotClass.Scalar
         if self.function.owns.contains(name):
             return SlotClass.Holder
         if let kind = self.function.kinds.get(name):
             if kind == "unknown":
                 return SlotClass.Carrier
-            return if self.facts.is_counted(kind): SlotClass.View else: SlotClass.Scalar
+            return if has_count(kind): SlotClass.View else: SlotClass.Scalar
         return if self.scalar_temps.contains(name): SlotClass.Scalar else: SlotClass.Carrier
 
     ## the unmarked slots that the function stores to, except those with plain values.

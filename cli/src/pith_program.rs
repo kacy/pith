@@ -32,7 +32,7 @@ pub(crate) const LLVM_DRIVER: PithProgram = PithProgram {
     name: "llvm_driver",
     sources: "backend/llvm/pith",
     setting: "PITH_LLVM_DRIVER",
-    without: "PITH_BACKEND=llvm-rust works without it",
+    without: "Set PITH_LLVM_DRIVER to its path",
     follows_sources: true,
 };
 
@@ -40,7 +40,7 @@ pub(crate) const COUNT_CHECKER: PithProgram = PithProgram {
     name: "count_checker",
     sources: "backend/shared/pith",
     setting: "PITH_COUNT_CHECKER",
-    without: "PITH_COUNT_CHECKER=rust works without it",
+    without: "Set PITH_COUNT_CHECKER to its path",
     follows_sources: true,
 };
 

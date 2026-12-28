@@ -450,9 +450,9 @@ other kinds of test, all wired through the `Makefile`:
   error and stack-overflow messages along with native `file:line` stack traces
   and `PITH_BACKTRACE=0`, `make loom-check` model-checks the runtime's
   concurrency protocols, `make check-tls-barriers` audits thread-local access
-  in the runtime archive, `make count-marks-check-only` runs the unit tests of
-  the count checker, verifies static RC balance across the corpus and compares the
-  checker's Rust and Pith versions, and CI runs `macos-green` on macOS 15 to verify
+  in the runtime archive, `make backend-tests` runs the unit tests of the LLVM
+  backend and the count checker, `make count-marks-check-only` verifies static RC
+  balance across the corpus, and CI runs `macos-green` on macOS 15 to verify
   the kqueue reactor and green-thread default on Apple Silicon.
 
 ## The crash guard

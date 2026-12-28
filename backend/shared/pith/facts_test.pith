@@ -1,0 +1,34 @@
+# facts_test.pith - what the checker knows about the runtime's functions
+
+from facts import COPYING, EVICTING, NEVER_RETURN, RELEASES, RETAINS, TAGGED_STORES, UNTAGGED_CONSTRUCTORS, ResultValue
+from std.collections import any
+from test_ir import test_facts
+
+test "every runtime function in a list is one that the runtime has":
+    facts := test_facts()!
+    mut unknown: List[String] := []
+    for list in [RETAINS, RELEASES, UNTAGGED_CONSTRUCTORS, NEVER_RETURN]:
+        for name in list:
+            if not facts.runtime.contains_key(name):
+                unknown.push(name)
+    for name, _ in TAGGED_STORES:
+        if not facts.runtime.contains_key(name):
+            unknown.push(name)
+    assert_eq(unknown.join(" "), "")
+
+test "every part of a name is in the name of a runtime function":
+    names := test_facts()!.runtime.keys()
+    mut parts := EVICTING.copy()
+    parts.extend(COPYING)
+    unknown := parts.filter(fn(part: String) => not any(names, fn(name: String) => name.contains(part)))
+    assert_eq(unknown.join(" "), "")
+
+test "a push takes over its value, and a read borrows from its list":
+    facts := test_facts()!
+    push := facts.runtime["pith_list_push_value_owned"]
+    assert_eq(push.consumed, [1])
+    get := facts.runtime["pith_list_get_value"]
+    assert_eq(get.consumed.len(), 0)
+    match get.result:
+        ResultValue.Borrowed(argument) => assert_eq(argument, 0)
+        _ => assert(false)

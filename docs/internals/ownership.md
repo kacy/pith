@@ -719,8 +719,7 @@ gaps are all bounded leaks rather than dangling pointers:
   stored into a container built untagged in the same function, and any
   struct built over an unresolved type parameter (`Bag[<error>]`), whose
   defaults are stored into elsewhere (`untagged_stores.pith` in
-  `backend/shared/pith/`, and `untagged_stores.rs` in
-  `backend/shared/src/count_check/`).
+  `backend/shared/pith/`).
 - **A result or optional bound to a name can leak its payload.** A boxed `T!`
   lowers to a three-slot shell and `Some(v)` of `T?` lowers to a two-slot shell
   (`none` is null). Releasing a shell without a payload destructor frees those

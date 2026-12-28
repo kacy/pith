@@ -3,11 +3,10 @@
 //! ```text
 //!   Pith text IR (`compiler/ir_*.pith`, see `docs/ir-contract.md`)
 //!     │
-//!     ├──► `count_check`   optional static RC balance, loop-borrow & untagged-store analysis
 //!     ├──► `ir`            wire contract validation (`validate_combined_ir_contract`) & parsing
 //!     ├──► `dce`           reachability from `main` / startup inits; dead fn/global/string pruning
 //!     ├──► `closure_opt`   closure inlining, promotion and devirtualization on the IR text
-//!     ├──► a backend       `backend/cranelift` turns the IR into an object
+//!     ├──► a backend       turns the IR into an object
 //!     └──► `linker`        links `.o` with `libpith_runtime.a` into a native executable
 //! ```
 //!
@@ -17,14 +16,15 @@
 //! # Runtime ABI Contract
 //!
 //! - `runtime_table`: generated from `runtime/abi/runtime_functions.txt` (sorted SSOT).
-//! - `runtime_ownership`: generated from `runtime/abi/runtime_ownership.txt`.
+//! - `count_facts`: `runtime/abi/runtime_ownership.txt` as the count checker reads it, which
+//!   is a Pith program (`backend/shared/pith`).
 //! - `externs`: the C functions a program calls and the libraries it links.
 //! - `loop_calls`: what the runtime calls a loop makes do to its handles.
 //! - `pith_runtime::abi`: shared heap object offsets, magic words, trap codes, and `child_kind` tags.
 //! - `ir_symbols`: emitter-mangled internal symbol names and prefixes (`__g_`, `__init_globals`, ...).
 
 pub mod closure_opt;
-pub mod count_check;
+pub mod count_facts;
 pub mod dce;
 pub mod externs;
 pub mod ir;
@@ -32,7 +32,6 @@ pub mod ir_symbols;
 pub mod linker;
 pub mod loop_calls;
 pub mod options;
-pub mod runtime_ownership;
 pub mod runtime_table;
 
 #[derive(Debug)]

@@ -1,11 +1,70 @@
 # facts.pith - what the count checker has to know about the runtime and the emitter
 #
-# the rust side owns these facts: what each runtime function does with counts, the
-# names the emitter gives its helpers, and the lists of kinds, instructions and
-# calls. they come from `facts.txt`, which `count_check/handoff.rs` writes.
+# what each runtime function does with counts comes from the runtime's own table, in
+# `facts.txt`, which `pith runtime-facts` writes. a list here names runtime functions
+# as well, and a test looks for each of them in that table.
 
 import std.collections as collections
 import std.fs as fs
+
+## each of these gives its argument one more count.
+pub RETAINS := {
+    "pith_cstring_retain", "pith_list_retain_handle", "pith_map_retain_handle",
+    "pith_set_retain_handle", "pith_closure_retain", "pith_struct_retain", "pith_bytes_retain",
+    "pith_sync_retain", "pith_channel_retain"
+}
+
+## each of these gives up one count of its argument.
+pub RELEASES := {
+    "pith_cstring_release", "pith_list_release_handle", "pith_map_release_handle",
+    "pith_set_release_handle", "pith_closure_release", "pith_struct_release", "pith_bytes_release",
+    "pith_sync_release", "pith_channel_release"
+}
+
+## constructors of containers that take no count of what is stored in them.
+pub UNTAGGED_CONSTRUCTORS := {"pith_map_new_default", "pith_map_new_int", "pith_map_new_bytes", "pith_list_new_default"}
+
+## stores that count the value only when the container, their first argument, was
+## built with a tag. the number says which argument the value is.
+pub TAGGED_STORES := {
+    "map_insert": 2, "map_insert_ikey": 2, "map_insert_bkey": 2,
+    "pith_map_insert_cstr_owned": 2, "pith_map_insert_ikey_owned": 2, "pith_map_insert_bkey_owned": 2,
+    "map_get_or_insert": 2, "map_get_or_insert_ikey": 2, "map_get_or_insert_bkey": 2,
+    "pith_list_push_value": 1, "pith_list_push_value_owned": 1,
+    "pith_list_set_value": 2, "pith_list_set_value_owned": 2,
+    "pith_list_set_value_strict": 2, "pith_list_set_value_owned_strict": 2,
+    "pith_list_set_value_checked": 2, "pith_list_set_value_owned_checked": 2,
+    "list_insert": 2, "pith_list_insert_value_owned": 2
+}
+
+## calls that end the process.
+pub NEVER_RETURN := {"exit", "skip_test", "pith_runtime_error", "pith_main_error_exit"}
+
+## the kinds that never have a count: numbers, and the handle of a task.
+SCALAR_KINDS := {
+    "int", "bool", "float", "void", "Void", "uint", "byte", "char", "i32", "u8", "task", "UInt",
+    "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64", "Pointer"
+}
+
+## parts of the names of the runtime calls that can drop a stored value.
+pub EVICTING := [
+    "clear", "remove", "pop", "set_value", "set_kind", "map_insert", "take", "store_u64", "tls_set"
+]
+
+## and of those that copy what a container holds into a new one, for a loop.
+pub COPYING := ["map_entries", "map_values", "set_to_list", "list_slice_copy"]
+
+## how the names of the emitter's helpers start: a tuple's cascade, the same for a
+## tuple on the stack, a fallible argument's release, the release that looks at a side
+## slot's kind code, and the one that hands back a result box the caller owns alone.
+TUPLE_CASCADE := "__tuple_cascade_"
+pub TUPLE_STACK_CASCADE := "__tuple_stack_cascade_"
+RESULT_ARG_RELEASE := "__result_arg_release_"
+KINDED_RELEASE := "__kinded_release_m"
+RESULT_UNSHARE := "__result_unshare_"
+
+## is in the names of the functions that give the globals their first values.
+pub INIT_GLOBALS := "__init_globals"
 
 ## what a runtime function's result is.
 pub enum ResultValue:
@@ -29,82 +88,55 @@ impl Ownership:
             ResultValue.Borrowed(_) => true
             _ => false
 
-## which arguments of a plain store are the container and the value.
-pub struct StoreArguments:
-    pub container: Int
-    pub value: Int
-
 pub struct Facts:
     ## the runtime functions, by the name the ir calls them
-    pub runtime: Map[String, Ownership]
-    ## stores that count the value only when the container was built with a tag
-    pub stores: Map[String, StoreArguments]
-    pub retains: Set[String]
-    pub releases: Set[String]
-    ## constructors of containers that take no count of what is stored in them
-    pub untagged_constructors: Set[String]
-    ## calls that end the process
-    pub never_return: Set[String]
-    scalar_kinds: Set[String]
-    ## parts of the names of the runtime calls that can drop a stored value
-    evicting: List[String]
-    ## and of those that copy what a container holds into a new one, for a loop
-    copying: List[String]
-    tuple_cascade: String
-    result_arg_release: String
-    kinded_release: String
-    result_unshare: String
-    pub tuple_stack_cascade: String
-    ## is in the names of the functions that give the globals their first values
-    pub init_globals: String
+    pub runtime: Map[String, Ownership] = {}
     ## the tag of a closure's weak capture
-    pub weak_tag: String
+    pub weak_tag: String = ""
     ## what `is_helper` said of each name
     helpers: Map[String, Bool] = {}
 
+## whether a value of this kind has a count.
+pub fn has_count(kind: String) -> Bool:
+    return kind != "unknown" and not SCALAR_KINDS.contains(kind) and not kind.starts_with("result_reg")
+
+## whether this is one of the kinds that never have a count.
+pub fn is_scalar(kind: String) -> Bool:
+    return SCALAR_KINDS.contains(kind)
+
+## whether this is a release helper that the emitter writes into a module. each gives
+## up its first argument's count.
+pub fn is_emitted_release(callee: String) -> Bool:
+    return callee.contains(TUPLE_CASCADE) or callee.contains(RESULT_ARG_RELEASE) or callee.contains(KINDED_RELEASE)
+
+## whether this is the helper that hands back a result box the caller owns alone.
+pub fn is_emitted_unshare(callee: String) -> Bool:
+    return callee.contains(RESULT_UNSHARE)
+
+## whether this helper releases the fields of a tuple on the stack.
+pub fn is_stack_cascade(callee: String) -> Bool:
+    return callee.contains(TUPLE_STACK_CASCADE)
+
+## whether a runtime call's name says that it can drop a stored value.
+pub fn is_evicting(callee: String) -> Bool:
+    return collections.any(EVICTING, fn(part: String) => callee.contains(part))
+
+## whether it says that the call copies a container for a loop.
+pub fn is_copying(callee: String) -> Bool:
+    return collections.any(COPYING, fn(part: String) => callee.contains(part))
+
 impl Facts:
-    ## whether a value of this kind has a count.
-    pub fn is_counted(kind: String) -> Bool:
-        return kind != "unknown" and not self.scalar_kinds.contains(kind) and not kind.starts_with("result_reg")
-
-    ## whether this is one of the kinds that never have a count.
-    pub fn is_scalar(kind: String) -> Bool:
-        return self.scalar_kinds.contains(kind)
-
-    ## whether this is a release helper that the emitter writes into a module: a
-    ## tuple's cascade, a fallible argument's release, or the release that looks at
-    ## a side slot's kind code. each gives up its first argument's count.
-    pub fn is_emitted_release(callee: String) -> Bool:
-        return callee.contains(self.tuple_cascade) or callee.contains(self.result_arg_release) or callee.contains(self.kinded_release)
-
-    ## whether this is the helper that hands back a result box the caller owns
-    ## alone.
-    pub fn is_emitted_unshare(callee: String) -> Bool:
-        return callee.contains(self.result_unshare)
-
-    ## whether this helper releases the fields of a tuple on the stack.
-    pub fn is_stack_cascade(callee: String) -> Bool:
-        return callee.contains(self.tuple_stack_cascade)
-
-    ## whether this is one of the three helpers above. each takes a value apart.
+    ## whether this is one of the emitter's helpers. each takes a value apart.
     pub fn is_helper(callee: String) -> Bool:
         if let known = self.helpers.get(callee):
             return known
-        is_one := self.is_emitted_release(callee) or self.is_emitted_unshare(callee) or self.is_stack_cascade(callee)
+        is_one := is_emitted_release(callee) or is_emitted_unshare(callee) or is_stack_cascade(callee)
         self.helpers[callee] = is_one
         return is_one
 
     ## whether a call gives up a count of its first argument.
     pub fn is_release(callee: String) -> Bool:
-        return self.is_helper(callee) or self.releases.contains(callee) or callee == "pith_struct_weak_release"
-
-    ## whether a runtime call's name says that it can drop a stored value.
-    pub fn is_evicting(callee: String) -> Bool:
-        return collections.any(self.evicting, fn(part: String) => callee.contains(part))
-
-    ## whether it says that the call copies a container for a loop.
-    pub fn is_copying(callee: String) -> Bool:
-        return collections.any(self.copying, fn(part: String) => callee.contains(part))
+        return self.is_helper(callee) or RELEASES.contains(callee) or callee == "pith_struct_weak_release"
 
 fn ownership_of(words: List[String]) -> Ownership!:
     result := match words[2]:
@@ -118,47 +150,17 @@ fn ownership_of(words: List[String]) -> Ownership!:
             consumed.push(at)
     return Ownership(consumed: consumed, result: result)
 
-## the names in a list, as a set.
-pub fn set_of(words: List[String]) -> Set[String]:
-    mut set: Set[String] := {}
-    for word in words:
-        set.add(word)
-    return set
-
 ## read `facts.txt` in a directory.
 pub fn read_facts(directory: String) -> Facts!:
     return parse_facts(fs.read("{directory}/facts.txt")!)!
 
 ## the same, from its text.
 pub fn parse_facts(text: String) -> Facts!:
-    mut names: Map[String, String] := {}
-    mut lists: Map[String, List[String]] := {}
-    mut runtime: Map[String, Ownership] := {}
-    mut stores: Map[String, StoreArguments] := {}
+    facts := Facts()
     for line in text.split("\n"):
         words := line.split(" ")
         match words[0]:
-            "name" => names[words[1]] = words[2]
-            "list" => lists[words[1]] = words.slice(2, words.len())
-            "store" =>
-                stores[words[1]] = StoreArguments(container: parse_int(words[2])!, value: parse_int(words[3])!)
-            "runtime" => runtime[words[1]] = ownership_of(words)!
+            "runtime" => facts.runtime[words[1]] = ownership_of(words)!
+            "weak_tag" => facts.weak_tag = words[1]
             _ => fail "facts.txt has a line this program does not know: {line}"
-    return Facts(
-        runtime: runtime,
-        stores: stores,
-        retains: set_of(lists["retains"]),
-        releases: set_of(lists["releases"]),
-        untagged_constructors: set_of(lists["untagged_constructors"]),
-        never_return: set_of(lists["never_return"]),
-        scalar_kinds: set_of(lists["scalar_kinds"]),
-        evicting: lists["evicting"],
-        copying: lists["copying"],
-        tuple_cascade: names["tuple_cascade"],
-        result_arg_release: names["result_arg_release"],
-        kinded_release: names["kinded_release"],
-        result_unshare: names["result_unshare"],
-        tuple_stack_cascade: names["tuple_stack_cascade"],
-        init_globals: names["init_globals"],
-        weak_tag: names["weak_tag"]
-    )
+    return facts

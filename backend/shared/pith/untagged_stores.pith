@@ -18,7 +18,7 @@
 # and the functions that some instruction names.
 
 from blocks import Block, blocks_of
-from facts import Facts
+from facts import TAGGED_STORES, UNTAGGED_CONSTRUCTORS, has_count
 from ir import Call, Instruction
 from marked_ir import Function, MarkedIr
 
@@ -42,26 +42,25 @@ impl Untagged:
         return self.registers.len() + self.slots.len() > before
 
 struct UntaggedCheck:
-    facts: Facts
     ir: MarkedIr
     function: Function
     ## the kind of each register, from what set it
     kinds: Map[String, String] = {}
 
 ## "function: problem" for each value stored in a container that takes no count.
-pub fn check_untagged_stores(facts: Facts, ir: MarkedIr) -> List[String]:
+pub fn check_untagged_stores(ir: MarkedIr) -> List[String]:
     mut problems: List[String] := []
     mut over_error: List[(String, String)] := []
     for function in ir.functions:
         mut builds_untagged := false
         for instruction in function.body:
             match instruction:
-                Instruction.CallFunction(call) if facts.untagged_constructors.contains(call.callee) =>
+                Instruction.CallFunction(call) if UNTAGGED_CONSTRUCTORS.contains(call.callee) =>
                     builds_untagged = true
                 _ if builds_over_error(instruction) => over_error.push((function.name, instruction.text()))
                 _ => continue
         if builds_untagged:
-            check := UntaggedCheck(facts: facts, ir: ir, function: function)
+            check := UntaggedCheck(ir: ir, function: function)
             problems.extend(check.problems().map(fn(problem: String) => "{function.name}: {problem}"))
     if over_error.is_empty():
         return problems
@@ -142,7 +141,7 @@ impl UntaggedCheck:
 
     fn run(state: Untagged, instruction: Instruction):
         match instruction:
-            Instruction.CallFunction(call) if self.facts.untagged_constructors.contains(call.callee) =>
+            Instruction.CallFunction(call) if UNTAGGED_CONSTRUCTORS.contains(call.callee) =>
                 state.registers[call.result] = instruction.text()
             Instruction.Load(result, slot) => copy_entry(state.slots, slot, state.registers, result)
             Instruction.Store(slot, value) => copy_entry(state.registers, value, state.slots, slot)
@@ -159,12 +158,11 @@ impl UntaggedCheck:
 
     ## what is wrong with a call that stores a value in a container.
     fn problem_with(state: Untagged, call: Call) -> String?:
-        if let arguments = self.facts.stores.get(call.callee):
-            container := call.arguments.get(arguments.container).unwrap_or("")
-            if let value = call.arguments.get(arguments.value):
+        if let at = TAGGED_STORES.get(call.callee):
+            if let value = call.arguments.get(at):
                 kind := self.kinds.get(value).unwrap_or("unknown")
-                if self.facts.is_counted(kind):
-                    if let built = state.registers.get(container):
+                if has_count(kind):
+                    if let built = state.registers.get(call.arguments[0]):
                         return "stores a borrowed {kind} into a container built untagged by `{built}`, which takes no count of it"
         return none
 

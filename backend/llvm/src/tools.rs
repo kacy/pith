@@ -1,14 +1,12 @@
-//! LLVM modules to one object, with the LLVM tools: clang, opt, llc and ld.
+//! Finds LLVM and starts the Pith program with the commands to run.
 
-use crate::{emit, err, handoff, LlvmModule};
+use crate::{err, handoff};
 use pith_backend_shared::options::{CompileOptions, TargetCpu};
 use pith_backend_shared::CompileError;
 use std::ffi::OsStr;
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
 use std::{env, fs, thread};
 
 /// One command: it reads the file the step before it wrote, and writes one with
@@ -18,9 +16,8 @@ struct Step {
     command: Vec<String>,
 }
 
-/// The commands that build a program. The Pith version of the backend runs the
-/// same ones.
-pub struct Tools {
+/// The commands that build a program.
+struct Tools {
     /// from a module's text to assembly
     full: Vec<Step>,
     /// the same, for a module with one huge function
@@ -114,7 +111,7 @@ fn shards() -> Result<usize, CompileError> {
 }
 
 impl Tools {
-    pub fn from_env() -> Result<Self, CompileError> {
+    fn from_env() -> Result<Self, CompileError> {
         Self::with_llvm(&installed_llvm().or_else(err)?)
     }
 
@@ -144,8 +141,8 @@ impl Tools {
         Ok(Tools { full: vec![clang()], cheap, assemble, link: step("o", "ld -r"), jobs })
     }
 
-    /// The commands, a line each, for the Pith version.
-    pub fn text(&self) -> String {
+    /// The commands, a line each.
+    fn text(&self) -> String {
         let mut lines = vec![format!("jobs {}", self.jobs)];
         let mut add = |name: &str, step: &Step| lines.push(format!("{name} {} {}", step.output, step.command.join(" ")));
         self.full.iter().for_each(|s| add("full", s));
@@ -154,66 +151,30 @@ impl Tools {
         add("link", &self.link);
         lines.join("\n") + "\n"
     }
-
-    fn build_module(&self, module: &LlvmModule, at: usize, dir: &Path) -> Result<(), CompileError> {
-        let shard = &module.shards[at];
-        let file = |extension: &str| dir.join(format!("{at}.{extension}"));
-        io(fs::write(file("ll"), &shard.text), "write")?;
-        let mut input = "ll";
-        for step in if shard.cheap { &self.cheap } else { &self.full } {
-            run(&step.command, &[file(input).as_path()], &file(step.output))?;
-            input = step.output;
-        }
-        let assembly = io(fs::read_to_string(file(input)), "read")?;
-        io(fs::write(file(input), module.sources.tables(&assembly, at, module.shards.len())), "write")?;
-        run(&self.assemble.command, &[file(input).as_path()], &file(self.assemble.output))
-    }
-
-    /// Compile the modules in `dir`, and leave the program in `all.o` there.
-    fn build(&self, module: &LlvmModule, dir: &Path) -> Result<(), CompileError> {
-        let count = module.shards.len();
-        let next = AtomicUsize::new(0);
-        let work = || {
-            while let Some(at) = Some(next.fetch_add(1, Ordering::Relaxed)).filter(|at| *at < count) {
-                self.build_module(module, at, dir)?;
-            }
-            Ok(())
-        };
-        thread::scope(|scope| {
-            let workers: Vec<_> = (0..self.jobs.min(count)).map(|_| scope.spawn(work)).collect();
-            workers.into_iter().try_for_each(|w| w.join().unwrap_or_else(|_| err("a worker stopped".into())))
-        })?;
-        let objects: Vec<_> = (0..count).map(|at| dir.join(format!("{at}.{}", self.assemble.output))).collect();
-        let objects: Vec<&Path> = objects.iter().map(|o| o.as_path()).collect();
-        run(&self.link.command, &objects, &dir.join("all.o"))
-    }
 }
 
-fn run(command: &[String], inputs: &[&Path], output: &Path) -> Result<(), CompileError> {
-    let done = Command::new(&command[0]).args(&command[1..]).args(inputs).arg("-o").arg(output).output();
-    let done = io(done, &command[0])?;
-    if done.status.success() {
-        return Ok(());
-    }
-    // a command that a signal ends may say nothing itself
-    err(format!("{} failed on {} ({}):\n{}", command[0], inputs[0].display(), done.status, String::from_utf8_lossy(&done.stderr)))
-}
-
-/// Compile a program to `dir/all.o`, and return how many functions it has.
-///
-/// `driver` is a build of the backend's Pith version to do it with. Without one,
-/// the Rust version in this crate does it.
-pub fn build(ir_text: &str, dir: &Path, driver: Option<&Path>) -> Result<usize, CompileError> {
-    let built = match driver {
-        Some(driver) => build_with(driver, ir_text, dir),
-        None => build_here(ir_text, dir),
-    };
-    built.or_else(|error| match installed_version() {
+/// Compile a program to `dir/all.o` with `driver`, a build of the Pith program, and
+/// return how many functions it has.
+pub fn build(ir_text: &str, dir: &Path, driver: &Path) -> Result<usize, CompileError> {
+    run(ir_text, dir, driver).or_else(|error| match installed_version() {
         Some(version) if version < OLDEST_LLVM => {
             err(format!("clang is version {version}, and this backend needs LLVM {OLDEST_LLVM} or later"))
         }
         _ => Err(error),
     })
+}
+
+fn run(ir_text: &str, dir: &Path, driver: &Path) -> Result<usize, CompileError> {
+    io(handoff(shards()?)?.write(dir), "write")?;
+    io(fs::write(dir.join("program.ir"), ir_text), "write")?;
+    io(fs::write(dir.join("tools.txt"), Tools::from_env()?.text()), "write")?;
+    let done = io(Command::new(driver).arg("build").arg(dir).output(), driver.display())?;
+    let said = String::from_utf8_lossy(&done.stderr);
+    if !done.status.success() {
+        return err(format!("{}: {said}", driver.display()));
+    }
+    eprint!("{said}");
+    String::from_utf8_lossy(&done.stdout).trim().parse().or_else(|_| err(format!("{} printed no function count", driver.display())))
 }
 
 /// An error if this machine lacks a tool that the backend runs.
@@ -234,39 +195,6 @@ fn installed_version() -> Option<u32> {
 fn major_version(text: &str) -> Option<u32> {
     let version = text.split_once("clang version ")?.1;
     version.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
-}
-
-/// Compile with the Pith version. `PITH_LLVM_COMPARE` does it with the Rust one
-/// too, and wants the same object.
-fn build_with(driver: &Path, ir_text: &str, dir: &Path) -> Result<usize, CompileError> {
-    io(handoff(shards()?)?.write(ir_text, dir), "write")?;
-    io(fs::write(dir.join("tools.txt"), Tools::from_env()?.text()), "write")?;
-    let done = io(Command::new(driver).arg("build").arg(dir).output(), driver.display())?;
-    let said = String::from_utf8_lossy(&done.stderr);
-    if !done.status.success() {
-        return err(format!("{}: {said}", driver.display()));
-    }
-    eprint!("{said}");
-    if env::var("PITH_LLVM_COMPARE").is_ok() {
-        let here = dir.join("rust");
-        io(fs::create_dir(&here), "create")?;
-        build_here(ir_text, &here)?;
-        if io(fs::read(here.join("all.o")), "read")? != io(fs::read(dir.join("all.o")), "read")? {
-            return err("the two versions of the backend wrote different objects".into());
-        }
-    }
-    String::from_utf8_lossy(&done.stdout).trim().parse().or_else(|_| err(format!("{} printed no function count", driver.display())))
-}
-
-fn build_here(ir_text: &str, dir: &Path) -> Result<usize, CompileError> {
-    let began = Instant::now();
-    let module = emit(ir_text, shards()?)?;
-    let emitted = began.elapsed();
-    Tools::from_env()?.build(&module, dir)?;
-    if env::var("PITH_LLVM_TIME").is_ok() {
-        eprintln!("llvm: emit {emitted:?}, tools {:?}, {} modules", began.elapsed() - emitted, module.shards.len());
-    }
-    Ok(module.functions)
 }
 
 #[cfg(test)]

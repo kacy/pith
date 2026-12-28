@@ -14,7 +14,7 @@ and produces faster code. `pith build --release` uses LLVM.
 | `backend/shared/pith/` | Pith | the static count checker that `PITH_CHECK_COUNTS` runs |
 | `backend/cranelift/` | Rust | Cranelift code generation and its passes |
 | `backend/llvm/pith/` | Pith | the LLVM backend: it writes LLVM modules as text and runs the LLVM tools |
-| `backend/llvm/src/` | Rust | the same LLVM backend in Rust, and what tells the Pith one about the runtime |
+| `backend/llvm/src/` | Rust | what tells the LLVM backend about the runtime, finds the LLVM tools and starts it |
 | `runtime/` | Rust | the runtime library linked into every program, and its ABI tables in `runtime/abi/` |
 | `cli/` | Rust | the native program: it starts the command line, which is `compiler/pith_main`, and it compiles and links |
 | `std/` | Pith | the standard library |
@@ -23,11 +23,9 @@ and produces faster code. `pith build --release` uses LLVM.
 Cranelift type belongs in `backend/cranelift`, and code that writes LLVM IR belongs
 in `backend/llvm`.
 
-The two versions of the LLVM backend write the same modules, byte for byte.
-[backend/llvm/README.md](../backend/llvm/README.md) shows how to choose between them
-and which file matches which. The two versions of the count checker print the same
-report. [IR contract](ir-contract.md#count-marks) describes the checks and how to
-choose a version.
+[backend/llvm/README.md](../backend/llvm/README.md) lists the files and settings of the
+LLVM backend. [IR contract](ir-contract.md#count-marks) describes what the count checker
+looks for.
 
 The active pipeline is:
 
@@ -63,8 +61,7 @@ maintain and verify the checked-in `compiler/bootstrap/ir_driver.ir` seed,
 byte-for-byte fixed-point convergence on the deterministic corpus, and
 `make count-marks-check-only` runs the static RC balance/borrow/store verifier
 across the corpus. `make llvm-check` runs the test suites on the LLVM backend, and
-`make llvm-versions-check` compares its two versions on every program in the
-repository.
+`make backend-tests` runs the unit tests of the LLVM backend and the count checker.
 
 Networking and protocol layers live mostly in the Pith stdlib: `std.net.http`,
 `std.net.http2`, `std.net.grpc`, `std.net.websocket`, and the native TLS stack
@@ -100,13 +97,12 @@ lower layer needs to invoke expression lowering:
 
 ### 3. Backends & CLI (`backend/shared/`, `backend/cranelift/`, `backend/llvm/`, `cli/`)
 
-- **Shared contract modules (`backend/shared/src/`)**: `ir_symbols.rs` (all `__*` IR naming conventions), `options.rs` (centralized `PITH_*` env knobs), `linker.rs`, `runtime_table.rs` & `runtime_ownership.rs` (generated from `runtime/abi/*.txt` with O(log N) binary lookup), `loop_calls.rs` (what the runtime calls in a loop do to its handles)
+- **Shared contract modules (`backend/shared/src/`)**: `ir_symbols.rs` (all `__*` IR naming conventions), `options.rs` (centralized `PITH_*` env knobs), `linker.rs`, `runtime_table.rs` (generated from `runtime/abi/runtime_functions.txt`, with O(log N) binary lookup), `count_facts.rs` (`runtime_ownership.txt` as the count checker reads it), `loop_calls.rs` (what the runtime calls in a loop do to its handles)
 - **Shared IR passes (`backend/shared/src/`)**: `ir.rs` (text IR parser & structural validator), `dce.rs` (reachability pruning), `closure_opt/{mod,inline,stack_promote,devirt,scalar_replace,ir_cfg}.rs`
 - **Cranelift lowering (`backend/cranelift/src/ir_consumer/`)**: `module.rs` (data/func declarations, startup prologue), `inliner.rs` (inlining & parallel Cranelift compilation), `symtab.rs`, `lower/{mod,calls,memory}.rs`, `arith.rs`, `ir_values.rs`, `fast_paths/{mod,bytes,cfg,closure,cstring,list,structs}.rs`, `passes/{mod,nonneg,scans}.rs`, `post_passes/{mod,counted_loop,float_regs,handle_checks,loop_bce,loop_hoist,loop_overflow,loop_poll,range_check,select_fold,stack_slot_elim}.rs`, `instrumentation.rs`
-- **LLVM lowering (`backend/llvm/`)**: `src/{program,runtime_info,loops,sizes,forks,lower,modules,traces,tools}.rs`, with a file of the same name in `pith/` for each. The Pith version splits `lower` and `program` into more files, which `backend/llvm/README.md` lists. `src/prelude.ll` holds the runtime fast paths as LLVM IR, which both versions use. The Pith version also has `closures.pith`, `copies.pith` and `flow.pith`, its form of `closure_opt`. `src/handoff.rs` writes the runtime's layout and function table to files for it
+- **LLVM lowering (`backend/llvm/`)**: `pith/`, which `backend/llvm/README.md` describes file by file. It has its own form of the closure passes (`closures.pith`, `copies.pith`, `flow.pith`) and of the reachability pruning (`reach.pith`). In `src/`, `handoff.rs` & `runtime_info.rs` write the runtime's layout and function table to files for it, `prelude.ll` holds the runtime fast paths as LLVM IR, and `tools.rs` finds LLVM
 - **IR instructions in Pith (`backend/ir/ir.pith`)**: the `Instruction` enum, its reader, and which registers each instruction reads and writes. Both Pith programs depend on it as a package
 - **Static count checker (`backend/shared/pith/`)**: `count_checker.pith` (the program), `marked_ir.pith` & `facts.pith` (what it reads), `blocks.pith`, `balance.pith` with `function_check`, `domain`, `transfer`, `boundaries` & `join`, `borrows.pith` with `writes`, `untagged_stores.pith`, `report.pith`
-- **Static count checker in Rust (`backend/shared/src/count_check/`)**: `ir.rs`, `cfg.rs`, `domain.rs`, `balance/{mod,canon,transfer}.rs`, `borrows.rs` with `writes.rs`, `untagged_stores.rs`, `report.rs`, and `handoff.rs` (writes the files that the Pith version reads)
 - **Native program (`cli/src/`)**: `main.rs` (`compile`, `build-ir`, and starting `pith_main` for everything else), `driver.rs` (`ir_driver` discovery, ABI staleness & bootstrap seed handling), `pith_program.rs` (finds and builds the command line, the LLVM backend and the count checker, which are Pith programs), `count_check.rs` (`PITH_CHECK_COUNTS`), `pipeline.rs` (object emission & linking), `toolchain.rs`, `temp_run.rs`
 
 ### 4. Rust runtime & ABI (`runtime/`, `runtime/abi/`)
@@ -151,7 +147,7 @@ If a change only affects object output or linking, it belongs in `backend/`.
 - IR emitter: `compiler/ir_module_emit.pith`, `compiler/ir_lower.pith`, and the layered `compiler/ir_*.pith` modules above
 - IR driver & validator: `compiler/ir_driver.pith`
 - Cranelift lowering: `backend/cranelift/src/ir_consumer/` (the IR instruction format and ABI are specified in [ir-contract.md](ir-contract.md), which is authoritative for both sides)
-- LLVM lowering: `backend/llvm/src/` and `backend/llvm/pith/`. Make the same change in both, then run `make llvm-versions-check`
+- LLVM lowering: `backend/llvm/pith/`. Run `make backend-tests` and `make llvm-check` after a change
 - Runtime support: `runtime/src/` plus `runtime/abi/{runtime_functions,runtime_ownership}.txt` (verified 1:1 by `cargo test`)
 
 ### Add or change TLS or protocol behavior

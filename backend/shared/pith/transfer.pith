@@ -2,7 +2,7 @@
 
 import std.collections as collections
 from domain import BORROWED, COUNTED_READ, EMPTIED, NONE_IS_NULL, NULL, NullTest, OWNED, PLAIN, RESULT_SHELL, ReadFrom, SHARED_SHELL, SHELL, STACK_CLOSURE, STACK_SHELL, State, Tag, TagTest, UNKNOWN, Undecided, is_object, object_of
-from facts import Ownership, ResultValue
+from facts import NEVER_RETURN, RETAINS, Ownership, ResultValue, has_count, is_emitted_release, is_emitted_unshare, is_scalar, is_stack_cascade
 from function_check import FunctionCheck, SlotClass
 from ir import Call, FieldRead, Instruction
 
@@ -72,7 +72,7 @@ impl Transfer:
             Instruction.ValueOf(result, optional, kind) => self.read_optional(result, optional, kind)
             Instruction.CallFunction(call) =>
                 self.set(call.result, self.call(call)!)
-                return self.check.facts.never_return.contains(call.callee) and not self.check.ir.function_names.contains(call.callee)
+                return NEVER_RETURN.contains(call.callee) and not self.check.ir.function_names.contains(call.callee)
             Instruction.CallForPair(flag, call) =>
                 self.call_for_pair(flag, call)!
             # a call through a register follows the convention of the program's own functions
@@ -127,7 +127,7 @@ impl Transfer:
             self.check.over_releases.push("{why} gives up a count it doesn't hold (register {register})")
         state.counts[object] = count - 1
         if count == 1 and state.is(object, SHELL):
-            if not self.check.facts.is_emitted_release(why) and not self.check.facts.is_emitted_unshare(why):
+            if not is_emitted_release(why) and not is_emitted_unshare(why):
                 self.free_shell(object, why)
         return 0
 
@@ -214,7 +214,7 @@ impl Transfer:
         is_counted := self.check.counted_registers.contains(target)
         if not is_counted and kind == "unknown":
             return UNKNOWN
-        return if is_counted or self.check.facts.is_counted(kind): self.new_object(target, 0) else: PLAIN
+        return if is_counted or has_count(kind): self.new_object(target, 0) else: PLAIN
 
     fn note_read(object: String, field: String):
         self.check.reads += 1
@@ -338,18 +338,18 @@ impl Transfer:
         first := call.arguments.first().unwrap_or("")
         if callee == "pith_struct_weak_upgrade" or callee == "pith_struct_weak_load_field":
             return self.new_object(call.result, 1)
-        if facts.is_stack_cascade(callee):
+        if is_stack_cascade(callee):
             self.release_stack_fields(callee, first)
             return PLAIN
         if let value = self.thread_value(call):
             return value
-        if facts.is_emitted_release(callee):
+        if is_emitted_release(callee):
             self.release_with_fields(callee, first)!
             return PLAIN
-        if facts.is_emitted_unshare(callee):
+        if is_emitted_unshare(callee):
             self.take(first, callee)!
             return self.new_object(call.result, 1)
-        if facts.retains.contains(callee):
+        if RETAINS.contains(callee):
             self.retain(first)!
             return PLAIN
         result := self.other_call(call)!
@@ -369,7 +369,7 @@ impl Transfer:
                     value := self.state.value(call.arguments.get(1).unwrap_or(""))
                     self.state.slots[slot] = if value == PLAIN or value == NULL: self.new_object(call.result, 1) else: value
                     return PLAIN
-                if self.check.facts.is_counted(call.kind):
+                if has_count(call.kind):
                     return held
         return none
 
@@ -461,7 +461,7 @@ impl Transfer:
     fn owned_result(call: Call) -> String:
         if call.kind == "unknown" and not self.check.counted_registers.contains(call.result):
             return UNKNOWN
-        is_counted := call.kind == "unknown" or self.check.facts.is_counted(call.kind)
+        is_counted := call.kind == "unknown" or has_count(call.kind)
         return if is_counted: self.new_object(call.result, 1) else: PLAIN
 
     ## what a runtime call does with weak counts, and with a test for the only strong one.
@@ -489,11 +489,11 @@ impl Transfer:
         return 0
 
     fn runtime_result(call: Call, result: ResultValue) -> String:
-        if self.check.facts.is_scalar(call.kind):
+        if is_scalar(call.kind):
             return PLAIN
         match result:
             ResultValue.Owned => return if call.kind == "unknown": self.owned_result(call) else: self.new_object(call.result, 1)
-            ResultValue.Plain => return if self.check.facts.is_counted(call.kind): self.new_object(call.result, 0) else: PLAIN
+            ResultValue.Plain => return if has_count(call.kind): self.new_object(call.result, 0) else: PLAIN
             ResultValue.Borrowed(_) =>
                 # the container that it was borrowed from has a count of it too
                 object := self.new_object(call.result, 0)
@@ -516,7 +516,7 @@ impl Transfer:
     fn call_for_pair(flag: String, call: Call) -> Int!Undecided:
         if call.kind == "unknown":
             fail Undecided.Because(MEETS_UNKNOWN)
-        is_counted := self.check.facts.is_counted(call.kind)
+        is_counted := has_count(call.kind)
         is_receive := call.callee == "pith_channel_recv_pair" or call.callee == "pith_channel_try_recv_pair"
         mut is_borrowed := false
         if let ownership = self.runtime_ownership(call.callee)!:
@@ -538,7 +538,7 @@ impl Transfer:
 
     fn return_value(register: String):
         kind := self.check.function.result_kind
-        if kind == "unknown" or self.check.facts.is_counted(kind):
+        if kind == "unknown" or has_count(kind):
             if let object = self.state.object_in(register):
                 self.state.add_count(object, -1)
         self.check_return()

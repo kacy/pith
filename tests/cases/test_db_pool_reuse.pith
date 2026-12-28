@@ -60,8 +60,9 @@ fn pg_serve(fd: Int, close_after_reply: Bool):
         request := tcp_read_bytes(fd, 65536) catch bytes.empty()
         if request.len() == 0:
             break
-        # a Sync that arrives on its own after CopyFail was already answered
-        if request[0] != 83:
+        # the Sync after a CopyFail has its answer already. it is 5 bytes, and the next
+        # request can arrive with it.
+        if request[0] != 83 or request.len() > 5:
             tcp.write_all_bytes(fd, pg_reply(request)) catch 0
         if close_after_reply:
             break

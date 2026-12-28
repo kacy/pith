@@ -24,13 +24,13 @@ import std.hash as hash
 # ---------------------------------------------------------------
 
 # The protocol version on the wire for TLS 1.2 (0x0303).
-pub TLS12_VERSION := 771
+TLS12_VERSION := 771
 
 # TLS record content types (shared with 1.3's wire framing).
-pub TLS12_CONTENT_CHANGE_CIPHER_SPEC := 20
-pub TLS12_CONTENT_ALERT := 21
-pub TLS12_CONTENT_HANDSHAKE := 22
-pub TLS12_CONTENT_APPLICATION_DATA := 23
+TLS12_CONTENT_CHANGE_CIPHER_SPEC := 20
+TLS12_CONTENT_ALERT := 21
+TLS12_CONTENT_HANDSHAKE := 22
+TLS12_CONTENT_APPLICATION_DATA := 23
 
 # Handshake message types used by a TLS 1.2 handshake.
 pub TLS12_HELLO_REQUEST := 0
@@ -43,7 +43,7 @@ pub TLS12_SERVER_HELLO_DONE := 14
 pub TLS12_CERTIFICATE_VERIFY := 15
 pub TLS12_CLIENT_KEY_EXCHANGE := 16
 pub TLS12_FINISHED := 20
-pub TLS12_NEW_SESSION_TICKET := 4
+TLS12_NEW_SESSION_TICKET := 4
 
 # The six cipher suites this fallback offers, all ECDHE + AEAD (aes-128-gcm,
 # aes-256-gcm, and chacha20-poly1305, each with an rsa and an ecdsa variant).
@@ -95,7 +95,7 @@ fn p_hash_sha256(secret: Bytes, seed: Bytes, length: Int) -> Bytes!:
     return bytes.slice(out.bytes(), 0, length)
 
 # The TLS 1.2 PRF: PRF(secret, label, seed) = P_SHA256(secret, label ++ seed).
-pub fn prf_sha256(secret: Bytes, label: String, seed: Bytes, length: Int) -> Bytes!:
+fn prf_sha256(secret: Bytes, label: String, seed: Bytes, length: Int) -> Bytes!:
     return p_hash_sha256(secret, bytes.concat(bytes.from_string_utf8(label), seed), length)
 
 fn p_hash_sha384(secret: Bytes, seed: Bytes, length: Int) -> Bytes!:
@@ -108,7 +108,7 @@ fn p_hash_sha384(secret: Bytes, seed: Bytes, length: Int) -> Bytes!:
     return bytes.slice(out.bytes(), 0, length)
 
 # The SHA-384 PRF the aes-256-gcm suites use (rfc 5289 §2).
-pub fn prf_sha384(secret: Bytes, label: String, seed: Bytes, length: Int) -> Bytes!:
+fn prf_sha384(secret: Bytes, label: String, seed: Bytes, length: Int) -> Bytes!:
     return p_hash_sha384(secret, bytes.concat(bytes.from_string_utf8(label), seed), length)
 
 # True for the rfc 5289 suites whose PRF and handshake hash are sha-384.
@@ -128,7 +128,7 @@ fn prf_for_suite(suite: Int, secret: Bytes, label: String, seed: Bytes, length: 
 # and the handshake session hash. This binds the master secret to the full
 # handshake transcript, defeating the triple-handshake class; it is always
 # offered and always taken when the peer agrees.
-pub fn extended_master_secret(pre_master: Bytes, session_hash: Bytes) -> Bytes!:
+fn extended_master_secret(pre_master: Bytes, session_hash: Bytes) -> Bytes!:
     return prf_sha256(pre_master, "extended master secret", session_hash, 48)
 
 # The record-protection key material for one direction pair, expanded from the
@@ -144,7 +144,7 @@ pub struct KeyBlock:
 # Expand the key block: PRF(master, "key expansion", server_random ++ client_random).
 # The layout for an AEAD suite (no MAC keys) is client_key, server_key,
 # client_iv, server_iv (RFC 5246 section 6.3 with zero-length MAC keys).
-pub fn key_block(master: Bytes, server_random: Bytes, client_random: Bytes, key_len: Int, iv_len: Int) -> KeyBlock!:
+fn key_block(master: Bytes, server_random: Bytes, client_random: Bytes, key_len: Int, iv_len: Int) -> KeyBlock!:
     seed := bytes.concat(server_random, client_random)
     material := prf_sha256(master, "key expansion", seed, 2 * key_len + 2 * iv_len)!
     mut pos := 0
@@ -226,13 +226,13 @@ pub fn suite_is_ecdsa(suite: Int) -> Bool:
 
 # The AEAD key length for the suite (16 for AES-128-GCM, 32 for AES-256-GCM
 # and ChaCha20).
-pub fn suite_key_len(suite: Int) -> Int:
+fn suite_key_len(suite: Int) -> Int:
     if suite_uses_chacha(suite) or suite_uses_sha384(suite):
         return 32
     return 16
 
 # The write-IV length for the suite (4-byte GCM salt, 12-byte ChaCha IV).
-pub fn suite_iv_len(suite: Int) -> Int:
+fn suite_iv_len(suite: Int) -> Int:
     if suite_uses_chacha(suite):
         return 12
     return 4
@@ -243,11 +243,11 @@ pub fn suite_iv_len(suite: Int) -> Int:
 
 # The sentinel a TLS-1.3-capable server writes into the last 8 bytes of its
 # ServerHello random when it negotiates TLS 1.2 ("DOWNGRD" followed by 0x01).
-pub fn downgrade_sentinel_tls12() -> Bytes:
+fn downgrade_sentinel_tls12() -> Bytes:
     return bytes.concat(bytes.from_string_utf8("DOWNGRD"), single_byte(1))
 
 # The variant marking a downgrade to TLS 1.1 or below ("DOWNGRD" + 0x00).
-pub fn downgrade_sentinel_tls11() -> Bytes:
+fn downgrade_sentinel_tls11() -> Bytes:
     return bytes.concat(bytes.from_string_utf8("DOWNGRD"), single_byte(0))
 
 # A one-byte Bytes value.
@@ -454,7 +454,7 @@ pub EXT_EC_POINT_FORMATS := 11
 # format list that fills the data exactly and includes uncompressed (0).
 # Every implementation must support uncompressed, so a list without it can
 # never interoperate.
-pub fn validate_ec_point_formats(data: Bytes) -> Bool!:
+fn validate_ec_point_formats(data: Bytes) -> Bool!:
     r := binary.reader(data)
     list_len := checked_read(binary.read_u8(r))!
     formats := checked_bytes(binary.read_bytes(r, list_len))!

@@ -45,11 +45,11 @@ EXT_PSK_KEY_EXCHANGE_MODES := 45
 EXT_TLS_FLAGS := 62
 pub EXT_SUPPORTED_GROUPS := 10
 EXT_SIGNATURE_ALGORITHMS := 13
-pub EXT_COOKIE := 44
-pub EXT_EARLY_DATA := 42
-pub EXT_SERVER_CERTIFICATE_TYPE := 20
-pub EXT_ENCRYPTED_CLIENT_HELLO := 65037
-pub EXT_CERTIFICATE_AUTHORITIES := 47
+EXT_COOKIE := 44
+EXT_EARLY_DATA := 42
+EXT_SERVER_CERTIFICATE_TYPE := 20
+EXT_ENCRYPTED_CLIENT_HELLO := 65037
+EXT_CERTIFICATE_AUTHORITIES := 47
 pub EXT_SUPPORTED_VERSIONS := 43
 # extensions a combined 1.2+1.3 ClientHello adds for the 1.2 fallback: extended
 # master secret (rfc 7627) and renegotiation_info (rfc 5746). a 1.3 server
@@ -137,7 +137,7 @@ pub struct ClientHello:
     pub psk_binder_input: Bytes
 
 # parsed tls 1.3 encrypted extensions.
-pub struct EncryptedExtensions:
+struct EncryptedExtensions:
     pub alpn_protocol: String
 
 # one certificate entry from a tls 1.3 Certificate message.
@@ -277,7 +277,7 @@ fn validate_ec_point_formats(data: Bytes) -> Bool!:
 # Validate the shape of a certificate_authorities extension (rfc 8446 §4.2.4):
 # a u16-prefixed list of u16-prefixed distinguished names that fills the data
 # exactly. The names themselves are opaque here.
-pub fn validate_certificate_authorities(data: Bytes) -> Bool!:
+fn validate_certificate_authorities(data: Bytes) -> Bool!:
     r := binary.reader(data)
     list_len := checked_read(binary.read_u16_be(r))!
     list := checked_bytes(binary.read_bytes(r, list_len))!
@@ -915,7 +915,7 @@ pub fn client_hello_psk_binder_input_for_cipher(cipher: Int, server_name: String
 ## Encode the ClientHello prefix used when computing a SHA-256 PSK binder. The
 ## key share offer must match the real ClientHello exactly, so this takes the
 ## same p256_public_key.
-pub fn client_hello_psk_binder_input(server_name: String, random: Bytes, session_id: Bytes, x25519_public_key: Bytes, p256_public_key: Bytes, alpn_protocols: List[String], psk_identity: Bytes, psk_obfuscated_ticket_age: Int) -> Bytes!:
+fn client_hello_psk_binder_input(server_name: String, random: Bytes, session_id: Bytes, x25519_public_key: Bytes, p256_public_key: Bytes, alpn_protocols: List[String], psk_identity: Bytes, psk_obfuscated_ticket_age: Int) -> Bytes!:
     return client_hello_psk_binder_input_for_cipher(CIPHER_TLS_AES_128_GCM_SHA256, server_name, random, session_id, x25519_public_key, p256_public_key, alpn_protocols, psk_identity, psk_obfuscated_ticket_age)
 
 fn parse_alpn_protocol_list(data: Bytes) -> List[String]!:
@@ -1162,7 +1162,7 @@ pub fn parse_client_hello(body: Bytes) -> ClientHello!:
     return ClientHello(legacy_version, random, session_id, parsed.server_name, cipher_suites, parsed.supported_versions, parsed.key_share.group, parsed.key_share.key_share, parsed.signature_schemes, parsed.alpn_protocols, parsed.psk_mode_dhe, parsed.psk.identity, parsed.psk.binder, parsed.psk.obfuscated_ticket_age, parsed.psk.binder_input)
 
 # encode a tls 1.3 server hello.
-pub fn encode_server_hello(random: Bytes, session_id: Bytes, cipher_suite: Int, x25519_public_key: Bytes) -> Bytes!:
+fn encode_server_hello(random: Bytes, session_id: Bytes, cipher_suite: Int, x25519_public_key: Bytes) -> Bytes!:
     return encode_server_hello_with_options(random, session_id, cipher_suite, x25519_public_key, GROUP_X25519, -1)
 
 ## Encode a ServerHello with optional selected PSK identity.
@@ -1193,7 +1193,7 @@ pub fn encode_server_hello_with_options(random: Bytes, session_id: Bytes, cipher
 # The fixed ServerHello random that marks a HelloRetryRequest: the sha-256 of
 # "HelloRetryRequest". A ServerHello carrying it is a retry request, not a
 # hello.
-pub fn hello_retry_request_random() -> Bytes:
+fn hello_retry_request_random() -> Bytes:
     return HELLO_RETRY_REQUEST_RANDOM
 
 # Whether a ServerHello body carries the HelloRetryRequest random.
@@ -1892,7 +1892,7 @@ pub fn parse_server_hello(body: Bytes) -> ServerHello!:
     return ServerHello(legacy_version, random, session_id, cipher_suite, supported_version, key_share_group, key_share, selected_psk_identity)
 
 ## Parse an EncryptedExtensions handshake body.
-pub fn parse_encrypted_extensions(body: Bytes) -> EncryptedExtensions!:
+fn parse_encrypted_extensions(body: Bytes) -> EncryptedExtensions!:
     r := binary.reader(body)
     extension_len := checked_read(binary.read_u16_be(r))!
     extensions := checked_bytes(binary.read_bytes(r, extension_len))!
@@ -1935,7 +1935,7 @@ pub fn parse_certificate_message(body: Bytes) -> CertificateMessage!:
     return CertificateMessage(context, entries)
 
 # encode a tls 1.3 EncryptedExtensions handshake message.
-pub fn encode_encrypted_extensions() -> Bytes!:
+fn encode_encrypted_extensions() -> Bytes!:
     return encode_encrypted_extensions_with_alpn("")
 
 ## Encode EncryptedExtensions with an optional selected ALPN protocol.
@@ -2060,7 +2060,7 @@ pub fn parse_key_update(body: Bytes) -> Bool!:
 
 # the next-generation application traffic secret (RFC 8446 §7.2):
 # HKDF-Expand-Label(secret, "traffic upd", "", Hash.length).
-pub fn next_application_traffic_secret_sha256(secret: Bytes) -> Bytes!:
+fn next_application_traffic_secret_sha256(secret: Bytes) -> Bytes!:
     return hkdf_expand_label_sha256(secret, "traffic upd", bytes.empty(), 32)
 
 ## Parse a NewSessionTicket handshake body. Any extensions block (e.g.
@@ -2199,7 +2199,7 @@ pub fn alert_description_name(desc: Int) -> String:
     return "alert {desc}"
 
 # encode a tls 1.3 hkdf label.
-pub fn hkdf_label(label: String, context: Bytes, length: Int) -> Bytes!:
+fn hkdf_label(label: String, context: Bytes, length: Int) -> Bytes!:
     full_label := "tls13 " + label
     label_bytes := bytes.from_string_utf8(full_label)
     if length < 0 or length > 65535:
@@ -2218,15 +2218,15 @@ pub fn hkdf_label(label: String, context: Bytes, length: Int) -> Bytes!:
     return out.take_bytes()
 
 # run tls 1.3 hkdf-expand-label with sha-256.
-pub fn hkdf_expand_label_sha256(secret: Bytes, label: String, context: Bytes, length: Int) -> Bytes!:
+fn hkdf_expand_label_sha256(secret: Bytes, label: String, context: Bytes, length: Int) -> Bytes!:
     return kdf.hkdf_expand_sha256(secret, hkdf_label(label, context, length)!, length)
 
 # hash raw encoded handshake bytes with sha-256.
-pub fn transcript_hash_sha256(transcript: Bytes) -> Bytes:
+fn transcript_hash_sha256(transcript: Bytes) -> Bytes:
     return hash.sha256_bytes(transcript)
 
 # hash a list of decoded handshake messages with sha-256.
-pub fn handshake_transcript_hash_sha256(messages: List[HandshakeMessage]) -> Bytes!:
+fn handshake_transcript_hash_sha256(messages: List[HandshakeMessage]) -> Bytes!:
     out := bytes.buffer()
     defer out.free()
     for message in messages:
@@ -2234,73 +2234,73 @@ pub fn handshake_transcript_hash_sha256(messages: List[HandshakeMessage]) -> Byt
     return transcript_hash_sha256(out.bytes())
 
 # derive a tls 1.3 sha-256 secret for the current transcript.
-pub fn derive_secret_sha256(secret: Bytes, label: String, transcript: Bytes) -> Bytes!:
+fn derive_secret_sha256(secret: Bytes, label: String, transcript: Bytes) -> Bytes!:
     return hkdf_expand_label_sha256(secret, label, transcript_hash_sha256(transcript), 32)
 
 # derive a tls 1.3 sha-256 secret from a precomputed transcript hash.
-pub fn derive_secret_from_hash_sha256(secret: Bytes, label: String, transcript_hash: Bytes) -> Bytes!:
+fn derive_secret_from_hash_sha256(secret: Bytes, label: String, transcript_hash: Bytes) -> Bytes!:
     if transcript_hash.len() != 32:
         fail "tls transcript hash must be 32 bytes"
     return hkdf_expand_label_sha256(secret, label, transcript_hash, 32)
 
 # derive the tls 1.3 handshake secret from an x25519 shared secret.
-pub fn handshake_secret_sha256(shared_secret: Bytes) -> Bytes!:
+fn handshake_secret_sha256(shared_secret: Bytes) -> Bytes!:
     # rfc 8446 §7.1: for non-PSK handshakes, Early-Secret = HKDF-Extract("", 0^32)
     # and Derive-Secret(Early-Secret, "derived", "") are protocol constants
     # (DERIVED_EMPTY_NO_PSK_SHA256), verified against RFC 8448 vectors in tests.
     return kdf.hkdf_extract_sha256(DERIVED_EMPTY_NO_PSK_SHA256, shared_secret)
 
 ## Derive the TLS 1.3 early secret from a PSK.
-pub fn early_secret_from_psk_sha256(psk: Bytes) -> Bytes:
+fn early_secret_from_psk_sha256(psk: Bytes) -> Bytes:
     # rfc 8446: Early-Secret = HKDF-Extract(salt = "", ikm = psk). an empty
     # salt happens to equal the zero salt after hmac key padding, but spell it
     # the way the rfc does.
     return kdf.hkdf_extract_sha256(bytes.empty(), psk)
 
 ## Derive the TLS 1.3 handshake secret from an early secret and shared secret.
-pub fn handshake_secret_from_early_secret_sha256(early_secret: Bytes, shared_secret: Bytes) -> Bytes!:
+fn handshake_secret_from_early_secret_sha256(early_secret: Bytes, shared_secret: Bytes) -> Bytes!:
     derived := derive_secret_from_hash_sha256(early_secret, "derived", EMPTY_HASH_SHA256)!
     return kdf.hkdf_extract_sha256(derived, shared_secret)
 
 # derive the tls 1.3 master secret from the handshake secret.
-pub fn master_secret_sha256(handshake_secret: Bytes) -> Bytes!:
+fn master_secret_sha256(handshake_secret: Bytes) -> Bytes!:
     derived := derive_secret_from_hash_sha256(handshake_secret, "derived", EMPTY_HASH_SHA256)!
     # rfc 8446: Master-Secret = HKDF-Extract(derived, 32 zero bytes). the ikm
     # is the zero secret, not an empty string (see handshake_secret_sha256).
     return kdf.hkdf_extract_sha256(derived, ZERO_SECRET_SHA256)
 
 # derive the client handshake traffic secret.
-pub fn client_handshake_traffic_secret_sha256(handshake_secret: Bytes, transcript: Bytes) -> Bytes!:
+fn client_handshake_traffic_secret_sha256(handshake_secret: Bytes, transcript: Bytes) -> Bytes!:
     return derive_secret_sha256(handshake_secret, "c hs traffic", transcript)
 
 # derive the server handshake traffic secret.
-pub fn server_handshake_traffic_secret_sha256(handshake_secret: Bytes, transcript: Bytes) -> Bytes!:
+fn server_handshake_traffic_secret_sha256(handshake_secret: Bytes, transcript: Bytes) -> Bytes!:
     return derive_secret_sha256(handshake_secret, "s hs traffic", transcript)
 
 # derive the tls 1.3 finished key for hmac-sha256.
-pub fn finished_key_sha256(base_key: Bytes) -> Bytes!:
+fn finished_key_sha256(base_key: Bytes) -> Bytes!:
     return hkdf_expand_label_sha256(base_key, "finished", bytes.empty(), 32)
 
 ## Derive the resumption master secret.
-pub fn resumption_master_secret_sha256(master_secret: Bytes, transcript: Bytes) -> Bytes!:
+fn resumption_master_secret_sha256(master_secret: Bytes, transcript: Bytes) -> Bytes!:
     return derive_secret_sha256(master_secret, "res master", transcript)
 
 ## Derive a resumption PSK from the resumption master secret.
-pub fn resumption_psk_sha256(resumption_master_secret: Bytes, ticket_nonce: Bytes) -> Bytes!:
+fn resumption_psk_sha256(resumption_master_secret: Bytes, ticket_nonce: Bytes) -> Bytes!:
     return hkdf_expand_label_sha256(resumption_master_secret, "resumption", ticket_nonce, 32)
 
 ## Derive the binder key for a resumption PSK.
-pub fn resumption_binder_key_sha256(psk: Bytes) -> Bytes!:
+fn resumption_binder_key_sha256(psk: Bytes) -> Bytes!:
     early_secret := early_secret_from_psk_sha256(psk)
     return derive_secret_from_hash_sha256(early_secret, "res binder", EMPTY_HASH_SHA256)
 
 ## Compute PSK binder verify data for a ClientHello binder input.
-pub fn resumption_binder_verify_data_sha256(psk: Bytes, client_hello_input: Bytes) -> Bytes!:
+fn resumption_binder_verify_data_sha256(psk: Bytes, client_hello_input: Bytes) -> Bytes!:
     binder_key := resumption_binder_key_sha256(psk)!
     return hmac.sha256(finished_key_sha256(binder_key)!, transcript_hash_sha256(client_hello_input))
 
 # calculate tls 1.3 finished verify data from raw transcript bytes.
-pub fn finished_verify_data_sha256(base_key: Bytes, transcript: Bytes) -> Bytes!:
+fn finished_verify_data_sha256(base_key: Bytes, transcript: Bytes) -> Bytes!:
     return hmac.sha256(finished_key_sha256(base_key)!, transcript_hash_sha256(transcript))
 
 # verify tls 1.3 finished data against raw transcript bytes.
@@ -2308,11 +2308,11 @@ pub fn finished_verify_data_sha256(base_key: Bytes, transcript: Bytes) -> Bytes!
 # the finished mac is a secret, so it is compared in constant time. a
 # short-circuiting compare would leak how many leading bytes matched and let an
 # attacker forge the mac one byte at a time.
-pub fn verify_finished_sha256(base_key: Bytes, transcript: Bytes, expected: Bytes) -> Bool!:
+fn verify_finished_sha256(base_key: Bytes, transcript: Bytes, expected: Bytes) -> Bool!:
     return subtle.equal(finished_verify_data_sha256(base_key, transcript)!, expected)
 
 # build the server CertificateVerify input for tls 1.3 sha-256.
-pub fn server_certificate_verify_input_sha256(transcript: Bytes) -> Bytes!:
+fn server_certificate_verify_input_sha256(transcript: Bytes) -> Bytes!:
     return certificate_verify_context(SERVER_CERT_VERIFY_CONTEXT, transcript_hash_sha256(transcript))
 
 # build the client CertificateVerify input for tls 1.3 sha-256.
@@ -2325,7 +2325,7 @@ pub fn certificate_verify_scheme_allowed(scheme: Int) -> Bool:
     return scheme != SIG_RSA_PKCS1_SHA256 and scheme != SIG_RSA_PKCS1_SHA384 and scheme != SIG_RSA_PKCS1_SHA512
 
 # verify a tls 1.3 server CertificateVerify signature.
-pub fn verify_server_certificate_sha256(public_key: Bytes, scheme: Int, transcript: Bytes, signed: Bytes) -> Bool!:
+fn verify_server_certificate_sha256(public_key: Bytes, scheme: Int, transcript: Bytes, signed: Bytes) -> Bool!:
     if not certificate_verify_scheme_allowed(scheme):
         return false
     return verify_certificate_signature(public_key, scheme, server_certificate_verify_input_sha256(transcript)!, signed)
@@ -2354,92 +2354,92 @@ fn zero_secret_sha384() -> Bytes:
     return ZERO_SECRET_SHA384
 
 # hkdf-expand-label (rfc 8446 §7.1) over sha-384.
-pub fn hkdf_expand_label_sha384(secret: Bytes, label: String, context: Bytes, length: Int) -> Bytes!:
+fn hkdf_expand_label_sha384(secret: Bytes, label: String, context: Bytes, length: Int) -> Bytes!:
     return kdf.hkdf_expand_sha384(secret, hkdf_label(label, context, length)!, length)
 
 # hash raw encoded handshake bytes with sha-384.
-pub fn transcript_hash_sha384(transcript: Bytes) -> Bytes:
+fn transcript_hash_sha384(transcript: Bytes) -> Bytes:
     return hash.sha384_bytes(transcript)
 
 # derive a tls 1.3 sha-384 secret for the current transcript.
-pub fn derive_secret_sha384(secret: Bytes, label: String, transcript: Bytes) -> Bytes!:
+fn derive_secret_sha384(secret: Bytes, label: String, transcript: Bytes) -> Bytes!:
     return hkdf_expand_label_sha384(secret, label, transcript_hash_sha384(transcript), 48)
 
 # derive a tls 1.3 sha-384 secret from a precomputed transcript hash.
-pub fn derive_secret_from_hash_sha384(secret: Bytes, label: String, transcript_hash: Bytes) -> Bytes!:
+fn derive_secret_from_hash_sha384(secret: Bytes, label: String, transcript_hash: Bytes) -> Bytes!:
     if transcript_hash.len() != 48:
         fail "tls transcript hash must be 48 bytes"
     return hkdf_expand_label_sha384(secret, label, transcript_hash, 48)
 
 # derive the tls 1.3 handshake secret (sha-384) from an x25519 shared secret.
-pub fn handshake_secret_sha384(shared_secret: Bytes) -> Bytes!:
+fn handshake_secret_sha384(shared_secret: Bytes) -> Bytes!:
     return kdf.hkdf_extract_sha384(DERIVED_EMPTY_NO_PSK_SHA384, shared_secret)
 
 ## Derive the TLS 1.3 early secret (sha-384) from a PSK.
-pub fn early_secret_from_psk_sha384(psk: Bytes) -> Bytes:
+fn early_secret_from_psk_sha384(psk: Bytes) -> Bytes:
     return kdf.hkdf_extract_sha384(bytes.empty(), psk)
 
 ## Derive the TLS 1.3 handshake secret (sha-384) from an early and shared secret.
-pub fn handshake_secret_from_early_secret_sha384(early_secret: Bytes, shared_secret: Bytes) -> Bytes!:
+fn handshake_secret_from_early_secret_sha384(early_secret: Bytes, shared_secret: Bytes) -> Bytes!:
     derived := derive_secret_from_hash_sha384(early_secret, "derived", EMPTY_HASH_SHA384)!
     return kdf.hkdf_extract_sha384(derived, shared_secret)
 
 # derive the tls 1.3 master secret (sha-384) from the handshake secret.
-pub fn master_secret_sha384(handshake_secret: Bytes) -> Bytes!:
+fn master_secret_sha384(handshake_secret: Bytes) -> Bytes!:
     derived := derive_secret_from_hash_sha384(handshake_secret, "derived", EMPTY_HASH_SHA384)!
     return kdf.hkdf_extract_sha384(derived, ZERO_SECRET_SHA384)
 
 # advance a sha-384 application traffic secret for a KeyUpdate.
-pub fn next_application_traffic_secret_sha384(secret: Bytes) -> Bytes!:
+fn next_application_traffic_secret_sha384(secret: Bytes) -> Bytes!:
     return hkdf_expand_label_sha384(secret, "traffic upd", bytes.empty(), 48)
 
 # derive the tls 1.3 finished key for hmac-sha384.
-pub fn finished_key_sha384(base_key: Bytes) -> Bytes!:
+fn finished_key_sha384(base_key: Bytes) -> Bytes!:
     return hkdf_expand_label_sha384(base_key, "finished", bytes.empty(), 48)
 
 ## Derive the resumption master secret (sha-384).
-pub fn resumption_master_secret_sha384(master_secret: Bytes, transcript: Bytes) -> Bytes!:
+fn resumption_master_secret_sha384(master_secret: Bytes, transcript: Bytes) -> Bytes!:
     return derive_secret_sha384(master_secret, "res master", transcript)
 
 ## Derive a resumption PSK (sha-384) from the resumption master secret.
-pub fn resumption_psk_sha384(resumption_master_secret: Bytes, ticket_nonce: Bytes) -> Bytes!:
+fn resumption_psk_sha384(resumption_master_secret: Bytes, ticket_nonce: Bytes) -> Bytes!:
     return hkdf_expand_label_sha384(resumption_master_secret, "resumption", ticket_nonce, 48)
 
 ## Derive the binder key for a resumption PSK (sha-384).
-pub fn resumption_binder_key_sha384(psk: Bytes) -> Bytes!:
+fn resumption_binder_key_sha384(psk: Bytes) -> Bytes!:
     early_secret := early_secret_from_psk_sha384(psk)
     return derive_secret_from_hash_sha384(early_secret, "res binder", EMPTY_HASH_SHA384)
 
 ## Compute PSK binder verify data (sha-384) for a ClientHello binder input.
-pub fn resumption_binder_verify_data_sha384(psk: Bytes, client_hello_input: Bytes) -> Bytes!:
+fn resumption_binder_verify_data_sha384(psk: Bytes, client_hello_input: Bytes) -> Bytes!:
     binder_key := resumption_binder_key_sha384(psk)!
     return hmac.sha384(finished_key_sha384(binder_key)!, transcript_hash_sha384(client_hello_input))
 
 # calculate tls 1.3 finished verify data (sha-384) from raw transcript bytes.
-pub fn finished_verify_data_sha384(base_key: Bytes, transcript: Bytes) -> Bytes!:
+fn finished_verify_data_sha384(base_key: Bytes, transcript: Bytes) -> Bytes!:
     return hmac.sha384(finished_key_sha384(base_key)!, transcript_hash_sha384(transcript))
 
 # verify tls 1.3 finished data (sha-384) against raw transcript bytes, in
 # constant time (the mac is a secret; see verify_finished_sha256).
-pub fn verify_finished_sha384(base_key: Bytes, transcript: Bytes, expected: Bytes) -> Bool!:
+fn verify_finished_sha384(base_key: Bytes, transcript: Bytes, expected: Bytes) -> Bool!:
     return subtle.equal(finished_verify_data_sha384(base_key, transcript)!, expected)
 
 # build the server CertificateVerify input for tls 1.3 sha-384.
-pub fn server_certificate_verify_input_sha384(transcript: Bytes) -> Bytes!:
+fn server_certificate_verify_input_sha384(transcript: Bytes) -> Bytes!:
     return certificate_verify_context(SERVER_CERT_VERIFY_CONTEXT, transcript_hash_sha384(transcript))
 
 # build the client CertificateVerify input for tls 1.3 sha-384.
-pub fn client_certificate_verify_input_sha384(transcript: Bytes) -> Bytes!:
+fn client_certificate_verify_input_sha384(transcript: Bytes) -> Bytes!:
     return certificate_verify_context(CLIENT_CERT_VERIFY_CONTEXT, transcript_hash_sha384(transcript))
 
 # verify a tls 1.3 server CertificateVerify signature (sha-384 transcript).
-pub fn verify_server_certificate_sha384(public_key: Bytes, scheme: Int, transcript: Bytes, signed: Bytes) -> Bool!:
+fn verify_server_certificate_sha384(public_key: Bytes, scheme: Int, transcript: Bytes, signed: Bytes) -> Bool!:
     if not certificate_verify_scheme_allowed(scheme):
         return false
     return verify_certificate_signature(public_key, scheme, server_certificate_verify_input_sha384(transcript)!, signed)
 
 ## Verify a TLS 1.3 client CertificateVerify signature (sha-384 transcript).
-pub fn verify_client_certificate_sha384(public_key: Bytes, scheme: Int, transcript: Bytes, signed: Bytes) -> Bool!:
+fn verify_client_certificate_sha384(public_key: Bytes, scheme: Int, transcript: Bytes, signed: Bytes) -> Bool!:
     if not certificate_verify_scheme_allowed(scheme):
         return false
     return verify_certificate_signature(public_key, scheme, client_certificate_verify_input_sha384(transcript)!, signed)
@@ -2467,7 +2467,7 @@ pub fn ech_accept_confirmation_for_cipher(cipher: Int, client_random: Bytes, lab
 # stack supports (aes-128-gcm, chacha20) uses sha-256.
 
 # whether a 1.3 cipher suite runs the sha-384 key schedule.
-pub fn suite_uses_sha384(cipher: Int) -> Bool:
+fn suite_uses_sha384(cipher: Int) -> Bool:
     return cipher == CIPHER_TLS_AES_256_GCM_SHA384
 
 # hash raw encoded handshake bytes with the suite's hash.

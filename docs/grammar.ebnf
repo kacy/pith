@@ -89,6 +89,7 @@ KEYWORD       = "fn" | "if" | "elif" | "else" | "for" | "in" | "while" | "let"
               | "self" | "true" | "false" | "none"
               | "and" | "or" | "not" | "catch"
               | "spawn" | "await"
+              | "extern" | "unsafe"
               | "test" ;
 
 
@@ -115,7 +116,13 @@ top_level_decl = [ "pub" ] , ( fn_decl
                               | type_alias
                               | test_decl
                               | guard_block
+                              | extern_block
                               | [ "threadlocal" ] , binding ) , NEWLINE ;
+
+(* functions of a C library, by the name that the linker's -l takes. they    *)
+(* have no body, and each can be `pub`.                                    *)
+extern_block  = "extern" , STRING_LIT , ":" , NEWLINE
+              , INDENT , { [ "pub" ] , fn_sig , NEWLINE } , DEDENT ;
 
 (* a guard block declares a mutex, or n of them, and the mut globals it   *)
 (* protects. `guard` is a keyword only here and in a struct body.          *)
@@ -132,7 +139,8 @@ tag_list      = "[" , IDENT , { "," , IDENT } , "]" ;
 (* ------------------------------------------------------------------ *)
 
 (* functions *)
-fn_decl       = "fn" , IDENT , [ generic_params ] , "(" , [ param_list ] , ")"
+(* the body of an `unsafe` function is unsafe code, and so is a call of one  *)
+fn_decl       = [ "unsafe" ] , "fn" , IDENT , [ generic_params ] , "(" , [ param_list ] , ")"
               , [ "->" , type_expr ] , [ where_clause ] , [ holding ] , ":" , block ;
 
 where_clause  = "where" , generic_param , { "," , generic_param } ;
@@ -211,6 +219,7 @@ statement     = binding
               | while_stmt
               | while_let
               | locked_stmt
+              | unsafe_block
               | match_stmt
               | defer_stmt
               | errdefer_stmt
@@ -262,6 +271,9 @@ while_let     = "while" , "let" , pattern , "=" , expression , ":" , block ;
 (* holds a mutex for the block and releases it on every exit. `locked` is  *)
 (* a keyword only here, followed by a name or `self`.                       *)
 locked_stmt   = "locked" , mutex_path , ":" , block ;
+(* the block may call C functions and unsafe functions, and use pointers.  *)
+(* its names stay in scope after it.                                       *)
+unsafe_block  = "unsafe" , ":" , block ;
 mutex_path    = ( IDENT | "self" ) , { "." , IDENT | "[" , ( IDENT | INT ) , "]" } ;
 
 match_stmt    = "match" , expression , ":" , NEWLINE
@@ -320,7 +332,8 @@ pattern_list  = arm_pattern , { "," , arm_pattern } ;
 (*   ? ! (postfix)                                                     *)
 (*   call, index, field access                                         *)
 
-expression    = select_expr | catch_expr ;
+(* `unsafe` covers the whole expression, so it only goes first *)
+expression    = select_expr | [ "unsafe" ] , catch_expr ;
 
 select_expr   = "select" , ":" , NEWLINE , INDENT , select_arm , { NEWLINE , select_arm } , DEDENT ;
 select_arm    = IDENT , ":=" , postfix_expr , "=>" , expression

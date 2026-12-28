@@ -3512,7 +3512,7 @@ fn default_calls_function(idx: Int) -> Bool:
     if (node.kind == "call" or node.kind == "method_call") and node.children.len() > 0:
         callee := get_node(node.children[0])
         made := c_get_expr_type(idx)
-        builds := made >= 0 and get_type_info(made).name == callee.value
+        builds := made >= 0 and extract_base_type_name(get_type_info(made).name) == callee.value
         # a builtin has no declaration, and is the same function everywhere
         known := lookup_binding_index(builtin_scope_id(), callee.value)
         builtin := node.kind == "call" and known >= 0 and binding_decl_node_at(known) < 0
@@ -9816,6 +9816,21 @@ fn collect_pattern_bindings(pat_idx: Int, out: List[Int]):
     for child in pat.children:
         collect_pattern_bindings(child, out)
 
+# whether a pattern's written enum name means the generic enum `base`. a name
+# written through a module alias (`lib.Opt`) means that module's declaration and
+# nothing else.
+fn pattern_names_generic(type_name: String, base: String) -> Bool:
+    if type_name == base:
+        return true
+    mut decl_idx := -1
+    parts := split_qualified_name(type_name)
+    if parts.1.len() > 0 and module_aliases.contains_key(parts.0):
+        key := module_generic_target_name(module_aliases[parts.0], parts.1)
+        decl_idx = generic_declaration_map.get_default(key, -1)
+    else:
+        decl_idx = get_generic_declaration_index(type_name)
+    return decl_idx >= 0 and node_value(decl_idx) == base
+
 fn check_variant_pattern_match(pat_idx: Int, pat: Node, expected_type: Int, scope_id: Int):
     # value: "EnumName.VariantName", or "alias.EnumName.VariantName" for an
     # enum named through a module import
@@ -9853,7 +9868,7 @@ fn check_variant_pattern_match(pat_idx: Int, pat: Node, expected_type: Int, scop
     # check below.
     if target_type >= 0:
         einfo := get_type_info(target_type)
-        if einfo.kind == "enum" and name_without_module(type_name) == extract_base_type_name(einfo.name):
+        if einfo.kind == "enum" and pattern_names_generic(type_name, extract_base_type_name(einfo.name)):
             enum_tid = target_type
     if enum_tid < 0:
         report_error_at(pat_idx, "E202", "unknown type: " + type_name)

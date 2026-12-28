@@ -23,6 +23,7 @@ static POOL: Pool = Pool::sharded("pith-c", 16, 64).brief();
 #[no_mangle]
 pub unsafe extern "C" fn pith_call_blocking(call: i64, words: i64) {
     // SAFETY: Caller guarantees it is a function of this type.
+    // panic-guard: the emitter passes the address of a caller that it made with this type.
     let call = unsafe { std::mem::transmute::<i64, unsafe extern "C" fn(i64)>(call) };
     let code = blocking::run(&POOL, move || {
         set_errno(0);

@@ -1,0 +1,255 @@
+# oracle.pith - check, build and run a program, and tell what went wrong
+#
+# the classes of findings:
+#   check-crash       `pith check` dies, or fails without an error message
+#   build-fail        `pith build` refuses a program that `pith check` accepts
+#   count-check       the count checker reports a function, or can't settle it
+#   build-crash       `pith build` dies
+#   run-crash         the program dies
+#   run-silent        the program ends early and doesn't say why
+#   wrong-output      the program prints something else than expected
+#   valgrind          valgrind finds a memory error
+#   leak              a shape's peak memory grows with its number of rounds
+#   sanitizer         the address sanitizer reports an error
+#   nondeterministic  the output depends on a setting of the runtime
+
+import std.fs as fs
+import std.os.path as path
+from child import Ended, Job
+from program import File, write_files
+from reports import Finding, Mismatch, count_findings, fault_kind, first_error_code, key_line, sanitizer_findings, signature_of, tail, without_numbers, wrong_output
+from std.collections import any
+from std.strings import lines
+
+## the compiler to test, and the environment that it runs in.
+pub struct Toolchain:
+    pub pith: String
+    ## the compiler that `pith` starts
+    pub compiler: String
+    pub environment: Map[String, String]
+
+ASAN_OPTIONS := "detect_leaks=0:detect_stack_use_after_return=0:allocator_may_return_null=1:halt_on_error=0"
+
+## how many rounds the leak check compares, and how much more memory the higher number
+## can take, in kilobytes. PITHGEN_LEAK_ROUNDS and PITHGEN_LEAK_LIMIT_KB replace them.
+LEAK_ROUNDS := "5000,25000"
+LEAK_LIMIT := 256
+
+## which checks a program that runs goes through.
+pub struct Checks:
+    pub with_valgrind: Bool = false
+    ## compare the peak memory for a low and a high number of rounds
+    pub with_leaks: Bool = false
+    ## run it with an address sanitizer, and with different settings
+    pub with_sanitizer: Bool = false
+
+pub struct Oracle:
+    pub toolchain: Toolchain
+    pub checks: Checks
+    ## where programs are written and built. it is emptied each time.
+    pub directory: String
+
+pub struct Outcome:
+    pub findings: List[Finding] = []
+    ## what took too long
+    pub hang: String? = none
+    pub is_accepted: Bool = false
+    ## the code of the first error, when the checker refuses the program
+    pub rejection: String? = none
+    ## what a run without an error printed
+    pub stdout: String? = none
+
+impl Outcome:
+    fn add(class: String, signature: String, detail: String):
+        self.findings.push(Finding(class, signature, detail))
+
+    ## add a finding when the output isn't as expected.
+    fn compare(expected: List[String?]?):
+        if let wanted = expected:
+            if let finding = wrong_output(self.stdout.unwrap_or(""), wanted):
+                self.findings.push(finding)
+
+    ## add what a run with the sanitizer reports, and each kind of report once.
+    fn add_sanitized(label: String, run: Ended):
+        if run.timed_out:
+            self.hang = "run timeout under {label}"
+            return
+        if let signal = run.signal_name():
+            self.add("run-crash", "binary died: {signal} (freelist/green matrix)", "{label}\n{tail(run.stderr, 8)}")
+        for finding in sanitizer_findings(run.stderr):
+            if not any(self.findings, fn(known: Finding) => known.signature == finding.signature):
+                self.add("sanitizer", finding.signature, "{label}\n{finding.detail}")
+
+## find the compiler that belongs to a `pith` program.
+pub fn find_toolchain(pith: String) -> Toolchain!:
+    program := fs.real_path(pith)!
+    mut root := path.dir(program)
+    while not fs.exists(path.join(root, "compiler/pith_main")):
+        if root == path.dir(root):
+            fail "could not find compiler/pith_main above {program}"
+        root = path.dir(root)
+    compiler := path.join(root, "compiler/pith_main")
+    driver := path.join(root, "compiler/ir_driver")
+    return Toolchain(program, compiler, {"PITH_SELF_HOST": compiler, "PITH_IR_DRIVER": driver})
+
+impl Oracle:
+    ## check, build and run a program. without expected lines its output isn't compared.
+    pub fn examine(files: List[File], expected: List[String?]?) -> Outcome!:
+        fs.remove_tree(self.directory)
+        write_files(self.directory, files)!
+        # the program is started from its own directory, so a relative path won't do
+        self.directory = fs.real_path(self.directory)!
+        outcome := Outcome()
+        if self.check(outcome)! and self.build(outcome)! and fs.exists(self.program()):
+            if self.checks.with_sanitizer:
+                self.run_sanitized(outcome, expected)
+            else:
+                self.run_plain(outcome, expected)!
+        return outcome
+
+    fn program() -> String:
+        return path.join(self.directory, "main")
+
+    ## run a program in the directory, with the toolchain's environment and `settings`.
+    fn run(program: String, arguments: List[String], settings: Map[String, String], seconds: Int) -> Ended!:
+        environment := self.toolchain.environment.copy()
+        for name in settings.keys():
+            environment[name] = settings[name]
+        return Job(program, arguments, self.directory, environment, seconds).run()!
+
+    fn check(outcome: Outcome) -> Bool!:
+        check := self.run(self.toolchain.pith, ["check", "main.pith"], {}, 30)!
+        if check.succeeded():
+            outcome.is_accepted = true
+        elif check.timed_out:
+            outcome.hang = "check timeout"
+        elif let signal = check.signal_name():
+            outcome.add("check-crash", "pith check died: {signal}", tail(check.output(), 6))
+        elif check.output().contains("error["):
+            outcome.rejection = first_error_code(check.output())
+        else:
+            # `pith` doesn't say when the checker dies, so ask the checker itself
+            direct := self.run(self.toolchain.compiler, ["check", "main.pith"], {}, 30)!
+            mut signature := "pith check failed with no diagnostic (pith_main exit {direct.shown_code()})"
+            if let signal = direct.signal_name():
+                signature = "pith_main check died: {signal}"
+            outcome.add("check-crash", signature, tail(direct.output(), 6))
+        return outcome.is_accepted
+
+    fn build(outcome: Outcome) -> Bool!:
+        build := self.run(self.toolchain.pith, ["build", "main.pith"], {"PITH_CHECK_COUNTS": "2"}, 90)!
+        outcome.findings.extend(count_findings(build.stderr))
+        if build.timed_out:
+            outcome.hang = "build timeout"
+        elif let signal = build.signal_name():
+            outcome.add("build-crash", "pith build died: {signal}", tail(build.output(), 6))
+        elif not build.succeeded():
+            key := key_line("{build.stdout}\n{build.stderr}")
+            outcome.add("build-fail", signature_of(key), tail(build.output(), 6))
+        return build.succeeded()
+
+    fn run_plain(outcome: Outcome, expected: List[String?]?) -> Bool!:
+        run := self.run(self.program(), [], {}, 10)!
+        if run.timed_out:
+            outcome.hang = "run timeout (possible hang/deadlock)"
+        elif let signal = run.signal_name():
+            place := if let kind = self.fault_place(): " [{kind}]" else: ""
+            outcome.add("run-crash", "binary died: {signal}{place}", tail(run.output(), 6))
+        elif not run.succeeded():
+            if not run.output().contains("runtime error"):
+                outcome.add("run-silent", "nonzero exit {run.shown_code()} with no runtime error message", tail(run.output(), 6))
+        elif not run.stdout.contains("done"):
+            outcome.add("run-silent", "exit 0 without reaching the final marker", tail(run.output(), 6))
+        else:
+            outcome.stdout = run.stdout
+            outcome.compare(expected)
+            if self.checks.with_leaks and outcome.findings.is_empty():
+                self.compare_peaks(outcome)
+            if self.checks.with_valgrind and outcome.findings.is_empty():
+                self.run_valgrind(outcome)
+        return true
+
+    fn valgrind() -> Ended!:
+        return self.run("valgrind", ["--error-exitcode=9", "--quiet", self.program()], {}, 60)!
+
+    ## the kind of address that the program crashed at, when valgrind can tell.
+    fn fault_place() -> String?:
+        crashed := self.valgrind()
+        return if crashed.is_ok: fault_kind(crashed.ok.stderr) else: none
+
+    fn run_valgrind(outcome: Outcome):
+        run := self.valgrind()
+        if run.is_ok and run.ok.code == 9:
+            key := key_line("{run.ok.stdout}\n{run.ok.stderr}")
+            outcome.add("valgrind", signature_of(key), tail(run.ok.stderr, 10))
+
+    ## the most memory that a program for the leak check had used after each shape.
+    fn peaks(rounds: String) -> List[Peak]:
+        mut peaks: List[Peak] := []
+        run := self.run(self.program(), [], {"PITH_LEAK_ROUNDS": rounds}, 120)
+        if run.is_ok and run.ok.succeeded():
+            for line in lines(run.ok.stdout):
+                if let report = line.strip_prefix("own-kb "):
+                    if let parts = report.split_once(": "):
+                        peaks.push(Peak(parts.0, parse_int(parts.1.trim()) catch 0))
+        return peaks
+
+    ## compare how far each shape raises the peak memory for two numbers of rounds. one
+    ## that keeps a value in each round raises it by that much more for more rounds.
+    fn compare_peaks(outcome: Outcome):
+        rounds := (env_opt("PITHGEN_LEAK_ROUNDS").unwrap_or(LEAK_ROUNDS)).split_once(",").value()
+        limit := parse_int(env_opt("PITHGEN_LEAK_LIMIT_KB").unwrap_or("")) catch LEAK_LIMIT
+        low := self.peaks(rounds.0)
+        high := self.peaks(rounds.1)
+        for i in 0..min(low.len(), high.len()):
+            shape := low[i].shape
+            few := raised_by(low, i)
+            many := raised_by(high, i)
+            if many - few > limit:
+                detail := "shape {shape}: {few} kb at {rounds.0} rounds, {many} kb at {rounds.1} rounds"
+                outcome.add("leak", "peak rss grows with rounds in ownership shape {shape}", detail)
+
+    ## run the program with and without the reuse of freed structs, and with both kinds
+    ## of tasks. without the reuse, a late read is in memory that the sanitizer guards.
+    fn run_sanitized(outcome: Outcome, expected: List[String?]?):
+        mut outputs: List[Labeled] := []
+        for green in ["1", "0"]:
+            for reuse in ["0", "1"]:
+                label := "FREELIST={reuse} GREEN={green}"
+                settings := {"PITH_STRUCT_FREELIST": reuse, "PITH_GREEN": green, "ASAN_OPTIONS": ASAN_OPTIONS}
+                run := self.run(self.program(), [], settings, 30)
+                if run.is_ok:
+                    outcome.add_sanitized(label, run.ok)
+                    if not run.ok.timed_out:
+                        outputs.push(Labeled(label, run.ok.stdout))
+        if let first = outputs.first():
+            if let other = outputs.filter(fn(output: Labeled) => output.text != first.text).first():
+                differs := first_difference(first.text, other.text)
+                signature := "output differs between settings: '{without_numbers(differs.expected)}' vs '{without_numbers(differs.actual)}'"
+                place := "line {differs.line}: '{differs.expected}' vs '{differs.actual}'"
+                outcome.add("nondeterministic", signature, "{first.label} vs {other.label}\n{place}")
+            outcome.stdout = first.text
+            outcome.compare(expected)
+
+## the peak memory of a program after one of its shapes, in kilobytes.
+struct Peak:
+    shape: String
+    size: Int
+
+## an output, and the settings that gave it.
+struct Labeled:
+    label: String
+    text: String
+
+fn raised_by(peaks: List[Peak], place: Int) -> Int:
+    return peaks[place].size - if place == 0: 0 else: peaks[place - 1].size
+
+fn first_difference(one: String, other: String) -> Mismatch:
+    left := lines(one)
+    right := lines(other)
+    for i in 0..max(left.len(), right.len()):
+        a := left.get(i).unwrap_or("<end>")
+        b := right.get(i).unwrap_or("<end>")
+        if a != b:
+            return Mismatch(i, a, b)
+    return Mismatch(0, "", "")

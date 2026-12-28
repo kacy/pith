@@ -1,5 +1,8 @@
 # program.pith - a generated program, what it should print, and how to ask for one
 
+import std.fs as fs
+import std.os.path as path
+
 pub struct File:
     pub name: String
     pub content: String
@@ -21,10 +24,22 @@ pub struct Options:
 pub fn expected_line(line: String?) -> String:
     return line.unwrap_or("<any>")
 
+## write files into a directory, which is made when it isn't there.
+pub fn write_files(directory: String, files: List[File]) -> Bool!:
+    fs.make_dirs(directory)
+    for file in files:
+        fs.write(path.join(directory, file.name), file.content)!
+    return true
+
 impl Program:
     ## the expected output as the text of a file.
     pub fn expected_text() -> String:
         return self.expected.map(fn(line: String?) => expected_line(line) + "\n").join("")
+
+    ## write the program and its expected output into a directory.
+    pub fn write_to(directory: String) -> Bool!:
+        write_files(directory, self.files)!
+        return write_files(directory, [File("expected.txt", self.expected_text())])!
 
     ## how many expected lines match anything.
     pub fn open_lines() -> Int:

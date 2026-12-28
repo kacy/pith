@@ -111,6 +111,7 @@ pub(crate) use pith_backend_shared::ir::validate_combined_ir_contract;
 use pith_backend_shared::externs::linked_libraries;
 
 /// What a backend makes of a program.
+#[derive(Debug)]
 pub(crate) struct Object {
     bytes: Vec<u8>,
     pub(crate) functions: usize,

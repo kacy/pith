@@ -13,6 +13,7 @@
 import std.bytes as bytes
 import std.fs as fs
 import std.io as io
+import std.os.process as process
 import std.net.tcp as tcp
 
 PATH := "/tmp/pith-test-empty-write-contract.txt"
@@ -100,7 +101,7 @@ fn sockets() -> Int!:
     return 0
 
 fn processes() -> Int!:
-    child := io.spawn_process("cat")!
+    child := process.start_shell("cat")!
     input := child.stdin()
     show("process_write empty", input.write(""))
     show("process_write hi", input.write("hi"))
@@ -112,7 +113,7 @@ fn processes() -> Int!:
     # a child that has exited has no reader on its stdin, so a write is EPIPE,
     # which used to kill this process with SIGPIPE when no socket had been
     # opened first. this runs before any socket is.
-    gone := io.spawn_process("true")!
+    gone := process.start_shell("true")!
     gone.wait()
     show("process_write empty to an exited child", gone.stdin().write(""))
     show("process_write to an exited child", gone.stdin().write("x"))
@@ -137,10 +138,10 @@ fn wrappers() -> Int!:
     show("FileStream.write_all empty", stream.write_all(""))
     stream.close()
 
-    child := io.spawn_process("cat")!
+    child := process.start_shell("cat")!
     stdin := child.stdin()
-    show("ProcessStdin.write empty", stdin.write(""))
-    show("ProcessStdin.write_bytes empty", stdin.write_bytes(bytes.empty()))
+    show("InputPipe.write empty", stdin.write(""))
+    show("InputPipe.write_bytes empty", stdin.write_bytes(bytes.empty()))
     child.close()
 
     listener := tcp_listen("127.0.0.1", PORT + 1)!

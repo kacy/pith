@@ -11,6 +11,7 @@
 import std.bytes as bytes
 import std.fs as fs
 import std.io as io
+import std.os.process as process
 
 PATH := "/tmp/pith-test-runtime-result-pairs.txt"
 PORT := 17590
@@ -191,15 +192,15 @@ fn files() -> Bool!:
     full.close()
     return true
 
-fn process_through(child: io.ProcessStdin, text: String, data: Bytes) -> Int!:
+fn process_through(child: process.InputPipe, text: String, data: Bytes) -> Int!:
     return child.write(text)! + child.write_bytes(data)!
 
-fn process_through_twice(child: io.ProcessStdin, text: String, data: Bytes) -> Int!:
+fn process_through_twice(child: process.InputPipe, text: String, data: Bytes) -> Int!:
     return process_through(child, text, data)! + 1000
 
 fn processes() -> Int!:
     print("-- process writes")
-    cat := io.spawn_process("cat")!
+    cat := process.start_shell("cat")!
     child := cat.stdin()
     data := bytes.from_string_utf8("zz")
     print("catch ok: " + (child.write("hi") catch -1).to_string())

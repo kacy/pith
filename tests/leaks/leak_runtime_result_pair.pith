@@ -9,6 +9,7 @@ import leakprobe as probe
 import std.bytes as bytes
 import std.fs as fs
 import std.io as io
+import std.os.process as process
 from std.bytes import ByteBuffer
 import std.env as env
 
@@ -88,7 +89,7 @@ fn file_round(h: io.FileStream, data: Bytes) -> Int:
     return acc
 
 # the socket and process writes on a closed handle, which fail with a message of their own
-fn stream_round(fd: Int, child: io.ProcessStdin, data: Bytes) -> Int:
+fn stream_round(fd: Int, child: process.InputPipe, data: Bytes) -> Int:
     mut acc := tcp_write(fd, "ab") catch 2
     acc = acc + tcp_write_bytes(fd, data).unwrap_or(4)
     acc = acc + take(tcp_write(fd, "q"))
@@ -97,7 +98,7 @@ fn stream_round(fd: Int, child: io.ProcessStdin, data: Bytes) -> Int:
     acc = acc + take(local)
     return acc
 
-fn shape(s: Int, i: Int, buf: ByteBuffer, sink: io.FileStream, closed: io.FileStream, child: io.ProcessStdin, data: Bytes) -> Int:
+fn shape(s: Int, i: Int, buf: ByteBuffer, sink: io.FileStream, closed: io.FileStream, child: process.InputPipe, data: Bytes) -> Int:
     if s == 1:
         return int_round((i % 1000).to_string())
     if s == 2:
@@ -124,7 +125,7 @@ fn main() -> Int!:
     sink := fs.create("/dev/null")!
     closed := fs.create("/dev/null")!
     closed.close()
-    gone := io.spawn_process("true")!
+    gone := process.start_shell("true")!
     child := gone.stdin()
     gone.close()
     data := bytes.from_string_utf8("abcdef")

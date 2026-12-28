@@ -1,8 +1,9 @@
 import std.io as io
+import std.os.process as process
 
 fn main() -> Int!:
-    stdout_proc := io.spawn_process("printf 'alpha\nbeta\r\ngamma'")!
-    stdout_reader := stdout_proc.stdout().buffered_chunked(2)
+    stdout_proc := process.start_shell("printf 'alpha\nbeta\r\ngamma'")!
+    stdout_reader := io.buffered_reader(stdout_proc.stdout(), 2)
     print(stdout_reader.read(3)!)
     print(stdout_reader.read_line()!)
     print(stdout_reader.read_line()!)
@@ -10,8 +11,8 @@ fn main() -> Int!:
     print(stdout_proc.wait().to_string())
     stdout_proc.close()
 
-    stderr_proc := io.spawn_process("printf 'warn\nfatal' >&2")!
-    stderr_reader := stderr_proc.stderr().buffered_chunked(1)
+    stderr_proc := process.start_shell("printf 'warn\nfatal' >&2")!
+    stderr_reader := io.buffered_reader(stderr_proc.stderr(), 1)
     print(stderr_reader.read_line()!)
     print(stderr_reader.read_line()!)
     print("[" + stderr_reader.read_line()! + "]")

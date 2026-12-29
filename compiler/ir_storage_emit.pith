@@ -8,7 +8,7 @@ from ast import get_node
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind
 from ir_common import ir_import_target_name
 from ir_builder import ir_emit, ir_reg, ir_reset_loc
-from ir_state import ir_active_generic_module_path, ir_current_global_symbol, ir_current_module_path, ir_func_local_names, ir_global_kinds, ir_global_slot_names, ir_import_renames, ir_loop_var_slot, ir_map_value_types, ir_threadlocal_kinds, ir_threadlocal_slots, ir_tls_key_in, ir_var_regs, ir_var_types
+from ir_state import ir_emitted_functions, ir_internal_error, ir_active_generic_module_path, ir_current_global_symbol, ir_current_module_path, ir_func_local_names, ir_global_kinds, ir_global_slot_names, ir_import_renames, ir_loop_var_slot, ir_map_value_types, ir_threadlocal_kinds, ir_threadlocal_slots, ir_tls_key_in, ir_var_regs, ir_var_types
 from ir_types import ir_rc_kind, ir_retkind
 from ir_symbols import ir_import_global_name
 from ir_primitives import ir_kind_is_struct_header
@@ -17,6 +17,9 @@ from ir_primitives import ir_kind_is_struct_header
 
 ## emit a `func NAME NPARAMS RETKIND` header line into the current IR buffer.
 pub fn ir_emit_func_header(name: String, param_count: Int, ret_type: String):
+    if ir_emitted_functions.contains(name):
+        ir_internal_error("two functions have the symbol `{name}`")
+    ir_emitted_functions.add(name)
     ir_reset_loc()
     ir_emit("func {name} {param_count} {ir_retkind(ret_type)}")
 

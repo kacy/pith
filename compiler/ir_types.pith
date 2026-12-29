@@ -591,7 +591,7 @@ pub fn ir_enum_eq_symbol_for_tid(tid: Int) -> String:
     if not ir_boxed_enums.contains_key(base):
         return ""
     if full.contains("["):
-        sym := ir_local_sym("__enum_eq_" + ir_sanitize_symbol(full))
+        sym := ir_local_sym("__enum_eq_" + full)
         ir_generic_enum_eq_tids.insert(sym, tid)
         return sym
     ir_used_enum_eqs.insert(base, true)
@@ -692,22 +692,6 @@ pub fn ir_impl_method_key(type_name: String, method_name: String) -> String:
 pub fn ir_impl_tid_key(tid: Int, method_name: String) -> String:
     return "#{tid}.{method_name}"
 
-## turn a type-qualified name (e.g. MapIter[Range,Int]) into a legal IR symbol.
-pub fn ir_sanitize_symbol(name: String) -> String:
-    mut out := ""
-    mut i := 0
-    while i < name.len():
-        c := name[i]
-        if c == "[" or c == "]" or c == "," or c == ":" or c == ".":
-            out = out + "_"
-        elif c == " ":
-            i += 1
-            continue
-        else:
-            out = out + c
-        i += 1
-    return out
-
 ## drop `[T]` type arguments from a type name.
 pub fn ir_strip_type_args(name: String) -> String:
     return strip_generic_params(name)
@@ -750,14 +734,9 @@ pub fn ir_lookup_specialized_method(type_name: String, method_name: String) -> S
         return ""
     return ir_impl_method_specializations[key]
 
-## register one generic-method specialization symbol under its instance key.
-pub fn ir_register_one_specialized_method_name(method_node: Node, base_impl_type: String, instance_type: String, arg_names: List[String]):
-    orig_name := method_node.value
-    mut suffix := ""
-    for an in arg_names:
-        suffix = suffix + "_" + ir_sanitize_symbol(an)
-    full_name := ir_local_sym(ir_method_symbol(base_impl_type + suffix, orig_name))
-    method_key := ir_impl_method_key(instance_type, orig_name)
-    if ir_impl_method_specializations.contains_key(method_key):
-        return
-    ir_impl_method_specializations.insert(method_key, full_name)
+## register the symbol of a method of `instance_type`, an instance of a generic type that has
+## no type parameters of its own: `MapIter[Range,Int].next`. the first one counts.
+pub fn ir_register_instance_method(instance_type: String, method_name: String):
+    method_key := ir_impl_method_key(instance_type, method_name)
+    if not ir_impl_method_specializations.contains_key(method_key):
+        ir_impl_method_specializations.insert(method_key, ir_local_sym(ir_method_symbol(instance_type, method_name)))

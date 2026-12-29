@@ -38,6 +38,14 @@ pub struct DeferredLine:
     pub inflight: Int
     pub open_loops: Int
 
+## a generic function or method that something calls with certain type arguments.
+pub struct GenericInstance:
+    ## the symbol of its declaration
+    pub declaration: String
+    pub type_arguments: List[Int]
+    ## the functions that its closure parameters are, as ir_fn_arg_bindings writes them
+    pub bindings: String
+
 # ===========================================================================
 # Tier 1 — Build-level config & cross-module persistent registries
 # ===========================================================================
@@ -108,6 +116,8 @@ pub mut ir_interface_type_ids: Map[String, Int] := {}
 ## "InstanceType.method" -> specialized method IR symbol (persistent across modules).
 pub mut ir_impl_method_specializations: Map[String, String] := {}
 ## the function that builds each imported module's globals (`__init_globals_*`), by module
+## the symbols of the functions that the program has so far, over all its modules.
+pub mut ir_emitted_functions: Set[String] := {}
 ## path. the entry module's `main` calls them after all tracers, in ir_startup_order.
 pub mut ir_startup_init_funcs: Map[String, String] := {}
 ## the paths of the imported modules in the order in which they build their globals.
@@ -141,6 +151,7 @@ pub fn ir_is_node_reachable(idx: Int) -> Bool:
 
 ## clear the cross-module startup initializer and tracer lists before a new combined build.
 pub fn reset_startup_init_funcs():
+    ir_emitted_functions = {}
     ir_startup_init_funcs = {}
     ir_startup_tracer_funcs = []
 
@@ -286,24 +297,14 @@ pub mut ir_type_assoc_names: Map[String, String] := {}
 pub mut ir_generic_decl_indices: Map[String, Int] := {}
 ## generic declaration symbol -> declaring module path.
 pub mut ir_generic_decl_module_paths: Map[String, String] := {}
-## queued specialization keys in first-request order.
-pub mut ir_generic_specialization_keys: List[String] := []
-## specialization key -> emitted IR function symbol.
-pub mut ir_generic_specialization_names: Map[String, String] := {}
-## specialization key -> tab-joined concrete kind list.
-pub mut ir_generic_specialization_type_lists: Map[String, String] := {}
-## specialization key -> 1 once emitted.
-pub mut ir_generic_emitted_specializations: Map[String, Int] := {}
+## the instances that the module being emitted needs, by symbol, and their symbols in the
+## order of the first request.
+pub mut ir_generic_instances: Map[String, GenericInstance] := {}
+pub mut ir_generic_instance_queue: List[String] := []
 ## generic method symbol -> owning impl type name.
 pub mut ir_generic_method_owners: Map[String, String] := {}
 ## generic method symbol -> number of owner type parameters.
 pub mut ir_generic_method_owner_param_counts: Map[String, Int] := {}
-## specialization symbol -> first requesting key (deduplication).
-pub mut ir_generic_specialization_by_symbol: Map[String, String] := {}
-## specialization key -> comma-joined checker type-argument tids.
-pub mut ir_generic_specialization_subst_tids: Map[String, String] := {}
-## specialization key -> bound closure-parameter specialization descriptor.
-pub mut ir_generic_spec_fn_bindings: Map[String, String] := {}
 
 ## active generic parameter names during specialization emission.
 pub mut ir_active_generic_params: List[String] := []
@@ -992,15 +993,10 @@ pub fn ir_reset_module_state():
     ir_type_assoc_names = {}
     ir_generic_decl_indices = {}
     ir_generic_decl_module_paths = {}
-    ir_generic_specialization_keys = []
-    ir_generic_specialization_names = {}
-    ir_generic_specialization_type_lists = {}
-    ir_generic_emitted_specializations = {}
+    ir_generic_instances = {}
+    ir_generic_instance_queue = []
     ir_generic_method_owners = {}
     ir_generic_method_owner_param_counts = {}
-    ir_generic_specialization_by_symbol = {}
-    ir_generic_specialization_subst_tids = {}
-    ir_generic_spec_fn_bindings = {}
     ir_active_generic_params = []
     ir_active_generic_concrete_types = []
     ir_active_generic_module_path = ""

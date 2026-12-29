@@ -2,15 +2,15 @@
 # for imports, type aliases, structs, enums, impls, Drop, and globals.
 
 from ast import Node, get_node, node_count
-from checker import collect_generic_parameter_names, decode_tid_list, enum_instance_base_name, enum_instance_tids, enum_instance_type_args, get_generic_declaration_index, has_generic_declaration, struct_instance_base_name, struct_instance_tids, struct_instance_type_args
+from checker import collect_generic_parameter_names, enum_instance_base_name, enum_instance_tids, get_generic_declaration_index, has_generic_declaration, struct_instance_base_name, struct_instance_tids
 from global_values import constant_global_text, is_converted_value
 from types import get_type_name, lookup_entry_type_id, lookup_qualified_type_id, lookup_type_id
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind, ir_unwrap_pub_child, ir_unwrap_pub_node
 from ir_common import ir_base_decl_name, ir_collect_bind_parts, ir_global_storage_symbol, ir_import_impl_method_name, ir_import_target_name, ir_method_symbol, ir_root_items
 from ir_builder import ir_emit, ir_intern_file, ir_label, ir_reg, ir_str
 from ir_state import ir_has_all_layouts, ir_active_generic_module_path, ir_all_module_paths, ir_all_module_roots, ir_assoc_bindings, ir_boxed_enums, ir_collecting_entry_impls, ir_count_marks, ir_current_global_symbol, ir_current_module_path, ir_current_source_file_id, ir_entry_root, ir_enum_payload_kinds, ir_enum_variant_lists, ir_func_result_ok_kinds, ir_func_returns, ir_generic_decl_tparams, ir_global_map_value_types, ir_impl_method_owner, ir_impl_methods, ir_import_renames, ir_interface_decl_index, ir_layout_only_structs, ir_local_func_names, ir_local_struct_names, ir_module_aliases, ir_module_source_files, ir_mutable_global_names, ir_next_tls_slot, ir_own_import_renames, ir_own_module_aliases, ir_preloaded_import_paths, ir_preloaded_import_roots, ir_record_global_slot, ir_record_global_type, ir_reset_import_metadata, ir_reset_phase_one_metadata, ir_reset_phase_two_metadata, ir_result_reg_blocked, ir_result_reg_funcs, ir_struct_decl_nodes, ir_struct_drop_symbols, ir_struct_field_default_nodes, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_struct_names, ir_test_source_file, ir_threadlocal_kinds, ir_threadlocal_slots, ir_type_assoc_names
-from ir_types import ir_checked_type, ir_impl_method_key, ir_impl_tid_key, ir_register_one_specialized_method_name, ir_resolve_assoc_type, ir_resolve_plain_type_node, ir_retkind
-from ir_symbols import ir_collect_from_import_renames, ir_collect_preloaded_root_metadata, ir_function_symbol, ir_has_generic_params, ir_is_fn_decl_kind, ir_record_generic_function_decl, ir_record_generic_method_decl, ir_register_import_alias, ir_resolve_map_value_type_node, ir_resolve_type_node, ir_tid_symbol_spelling
+from ir_types import ir_checked_type, ir_impl_method_key, ir_impl_tid_key, ir_register_instance_method, ir_resolve_assoc_type, ir_resolve_plain_type_node, ir_retkind
+from ir_symbols import ir_collect_from_import_renames, ir_collect_preloaded_root_metadata, ir_function_symbol, ir_has_generic_params, ir_is_fn_decl_kind, ir_record_generic_function_decl, ir_record_generic_method_decl, ir_register_import_alias, ir_resolve_map_value_type_node, ir_resolve_type_node
 from ir_primitives import ir_emit_call0, ir_emit_call1, ir_emit_call2, ir_emit_label
 from ir_storage_emit import ir_emit_func_header, ir_emit_zero_ret_endfunc, ir_tls_key
 from ir_type_infer import ir_extract_return_type, ir_impl_defines_method, ir_impl_type_name, ir_impl_interface_base, ir_impl_target_type, ir_infer_type, ir_inherited_default_indices, ir_is_type_node_kind, ir_maybe_register_result_reg, ir_module_root_for_path, ir_owner_type_param_count, ir_result_reg_enabled, ir_struct_field_name, ir_top_level_decl_name
@@ -851,24 +851,17 @@ fn ir_register_impl_method_specialization_names(impl_node: Node, impl_type: Stri
         inst_base := if is_enum: enum_instance_base_name.get_default(inst_tid, "") else: struct_instance_base_name.get_default(inst_tid, "")
         if inst_base != impl_type:
             continue
-        raw_args := if is_enum: enum_instance_type_args.get_default(inst_tid, "") else: struct_instance_type_args.get_default(inst_tid, "")
-        if raw_args.len() == 0:
-            continue
-        arg_tids := decode_tid_list(raw_args)
-        mut arg_spellings: List[String] := []
-        for at in arg_tids:
-            arg_spellings.push(ir_tid_symbol_spelling(at))
         instance_type_name := get_type_name(inst_tid)
         if not defaults_only:
             for child in impl_node.children:
                 child_node := ir_unwrap_pub_node(child)
                 # a method with type parameters of its own has no per-instance
                 # copy: each call queues a specialization keyed by the instance
-                # and the method's own arguments (ir_queue_generic_method_call)
+                # and the method's own arguments (ir_queue_generic_call)
                 if child_node.kind == "fn_decl" and not ir_has_generic_params(child_node):
-                    ir_register_one_specialized_method_name(child_node, impl_type, instance_type_name, arg_spellings)
+                    ir_register_instance_method(instance_type_name, child_node.value)
         else:
             for default_idx in ir_inherited_default_indices(impl_node):
                 default_node := get_node(default_idx)
                 if default_node.kind == "fn_decl" and not ir_has_generic_params(default_node):
-                    ir_register_one_specialized_method_name(default_node, impl_type, instance_type_name, arg_spellings)
+                    ir_register_instance_method(instance_type_name, default_node.value)

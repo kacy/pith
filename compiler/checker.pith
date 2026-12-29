@@ -537,13 +537,10 @@ pub fn process_import_aliases(root_idx: Int):
 # whichever was built first handed the other its field types. spelling the
 # element out separates them.
 #
-# a named leaf (a struct, an enum, a primitive) already names itself, so it
-# comes back exactly as before: an instance over named arguments only keeps
-# the name it has always had, and the symbols built from that name do not
-# move. the composite spellings use only letters, digits and the bracket and
-# comma that ir_sanitize_symbol already folds to underscores, which is why
-# `?`, `!` and the arrow do not appear here even where they would read better.
-fn instance_type_arg_name(tid: Int) -> String:
+# a named leaf (a struct, an enum, a primitive) already names itself. the symbols of
+# the emitter have these names too: no two types of a program share one, and there is
+# no space in it.
+pub fn instance_type_arg_name(tid: Int) -> String:
     if tid < 0:
         return get_type_name(tid)
     info := get_type_info(tid)
@@ -11194,10 +11191,18 @@ fn queue_function_specialization(decl_idx: Int, self_tid: Int, tids: List[Int]):
 fn queue_method_specialization(method_idx: Int, inst_tid: Int):
     if generic_body_check_mode == "off" or method_idx < 0 or inst_tid < 0:
         return
-    entry := "M\t{method_idx}\t{inst_tid}"
+    entry := method_entry(method_idx, inst_tid)
     if generic_body_checked.contains_key(entry) or generic_body_queued.contains_key(entry):
         return
     queue_body(entry, method_idx, get_type_name(inst_tid))
+
+fn method_entry(method_idx: Int, inst_tid: Int) -> String:
+    return "M\t{method_idx}\t{inst_tid}"
+
+## whether the program calls the method at `method_idx` on the instance `inst_tid`, so that
+## its body was checked against that instance.
+pub fn c_method_is_dispatched(method_idx: Int, inst_tid: Int) -> Bool:
+    return generic_body_checked.contains_key(method_entry(method_idx, inst_tid))
 
 fn queue_body(entry: String, decl_idx: Int, type_arguments: String):
     request := request_instance(decl_idx, type_arguments)

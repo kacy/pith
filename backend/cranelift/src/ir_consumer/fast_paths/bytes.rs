@@ -23,36 +23,39 @@ use std::collections::HashMap;
 const ELEM_FLAGS: MemFlags = MemFlags::new().with_alias_region(Some(AliasRegion::Heap));
 const ELEM_LE_FLAGS: MemFlags = ELEM_FLAGS.with_endianness(Endianness::Little);
 
-/// Read a `PithBytes` header without a branch, returning `(len, data_ptr)`, both
-/// of them 0 for an invalid handle. Uses the zeroed `.rodata`
-/// `PITH_INVALID_HANDLE_SENTINEL` as a guaranteed-readable stand-in for handles that
-/// can't be an address, so the loads carry `loop_hoist::HEADER_FLAGS`
-/// (`notrap + can_move + AliasRegion::Table`) without ever touching `.text` or
-/// reading past `magic` on non-`PithBytes` pointers. The fields come before `magic`,
-/// so their loads don't have to wait for the test of it.
+/// Read a `PithBytes` header without a branch, returning `(valid, len,
+/// data_ptr)`. Uses the zeroed `.rodata` `PITH_INVALID_HANDLE_SENTINEL` as a
+/// guaranteed-readable stand-in for invalid handles so the loads carry
+/// `loop_hoist::HEADER_FLAGS` (`notrap + can_move + AliasRegion::Table`) without
+/// ever touching `.text` or reading past `magic` on non-`PithBytes` pointers.
+/// `loop_hoist` and `handle_checks` match this form. `loop_hoist` takes any read through
+/// `magic_base` for one of the magic word, so the fields have to go through `safe_base`.
 fn bytes_header(
     codegen: &mut CodeGen,
     builder: &mut FunctionBuilder<'_>,
     data_gv_cache: &mut HashMap<DataId, GlobalValue>,
     sentinel_data: DataId,
     bytes: Value,
-) -> (Value, Value) {
+) -> (Value, Value, Value) {
     let addressable = handle_is_addressable(builder, bytes, BYTES_HANDLE_ALIGN);
     let sentinel = sentinel_addr(codegen, builder, data_gv_cache, sentinel_data);
-    let base = builder.ins().select(addressable, bytes, sentinel);
+    let magic_base = builder.ins().select(addressable, bytes, sentinel);
     let flags = loop_hoist::HEADER_FLAGS;
     let magic = builder
         .ins()
-        .load(types::I32, flags, base, BYTES_MAGIC_OFFSET);
-    let valid = builder
+        .load(types::I32, flags, magic_base, BYTES_MAGIC_OFFSET);
+    let magic_ok = builder
         .ins()
         .icmp_imm(IntCC::Equal, magic, BYTES_MAGIC as i64);
-    let zero = builder.ins().iconst(types::I64, 0);
-    let mut field = |offset| {
-        let value = builder.ins().load(types::I64, flags, base, offset);
-        builder.ins().select(valid, value, zero)
-    };
-    (field(BYTES_DATA_LEN_OFFSET), field(BYTES_DATA_PTR_OFFSET))
+    let valid = builder.ins().band(addressable, magic_ok);
+    let safe_base = builder.ins().select(valid, bytes, sentinel);
+    let len = builder
+        .ins()
+        .load(types::I64, flags, safe_base, BYTES_DATA_LEN_OFFSET);
+    let data_ptr = builder
+        .ins()
+        .load(types::I64, flags, safe_base, BYTES_DATA_PTR_OFFSET);
+    (valid, len, data_ptr)
 }
 
 pub(super) fn inline_bytes_get(
@@ -67,7 +70,9 @@ pub(super) fn inline_bytes_get(
     let done = builder.create_block();
     builder.append_block_param(done, types::I64);
 
-    let (limit, data_ptr) = bytes_header(codegen, builder, data_gv_cache, sentinel_data, bytes);
+    let (valid, len, data_ptr) =
+        bytes_header(codegen, builder, data_gv_cache, sentinel_data, bytes);
+    let limit = builder.ins().select(valid, len, zero);
     let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, index, limit);
     exit_unless(builder, in_bounds, done, [zero]);
 
@@ -92,7 +97,10 @@ pub(super) fn inline_bytes_get_strict(
     fallback: FuncRef,
 ) -> Value {
     let (done, slow) = strict_path_blocks(builder);
-    let (limit, data_ptr) = bytes_header(codegen, builder, data_gv_cache, sentinel_data, bytes);
+    let (valid, len, data_ptr) =
+        bytes_header(codegen, builder, data_gv_cache, sentinel_data, bytes);
+    let zero = builder.ins().iconst(types::I64, 0);
+    let limit = builder.ins().select(valid, len, zero);
     let out_of_bounds = builder
         .ins()
         .icmp(IntCC::UnsignedGreaterThanOrEqual, index, limit);
@@ -109,6 +117,7 @@ pub(super) fn inline_bytes_get_strict(
 }
 
 /// Inline `bytes.len()` or `pith_bytes_data_ptr()` via the hoistable `Bytes` header read.
+/// Both are 0 for an invalid handle, which is what the sentinel has.
 pub(super) fn inline_bytes_field(
     codegen: &mut CodeGen,
     builder: &mut FunctionBuilder<'_>,
@@ -117,7 +126,7 @@ pub(super) fn inline_bytes_field(
     bytes: Value,
     want_len: bool,
 ) -> Value {
-    let (len, data_ptr) = bytes_header(codegen, builder, data_gv_cache, sentinel_data, bytes);
+    let (_, len, data_ptr) = bytes_header(codegen, builder, data_gv_cache, sentinel_data, bytes);
     if want_len {
         len
     } else {
@@ -139,8 +148,10 @@ pub(super) fn inline_bytes_read_word(
     count: Value,
     fallback: FuncRef,
 ) -> Value {
-    let (limit, data_ptr) = bytes_header(codegen, builder, data_gv_cache, sentinel_data, bytes);
+    let (valid, len, data_ptr) =
+        bytes_header(codegen, builder, data_gv_cache, sentinel_data, bytes);
     let zero = builder.ins().iconst(types::I64, 0);
+    let limit = builder.ins().select(valid, len, zero);
     // Valid offsets satisfy 0 <= off <= limit - 8 (i.e. off <u limit - 7 when
     // limit >= 8, and never when limit < 8). All inputs here are loop-invariant.
     let has_eight = builder
@@ -196,8 +207,10 @@ fn inline_bytes_mask16<'a>(
     fallback_args: &[Value],
     cmp_chunk: impl FnOnce(&mut FunctionBuilder<'a>, Value) -> Value,
 ) -> Value {
-    let (limit, data_ptr) = bytes_header(codegen, builder, data_gv_cache, sentinel_data, bytes);
+    let (valid, len, data_ptr) =
+        bytes_header(codegen, builder, data_gv_cache, sentinel_data, bytes);
     let zero = builder.ins().iconst(types::I64, 0);
+    let limit = builder.ins().select(valid, len, zero);
     let has_16 = builder
         .ins()
         .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, limit, 16);

@@ -15,8 +15,9 @@
 # documentSymbol uses, falling back to the raw node position when the
 # scan finds nothing.
 
-from checker import get_definition_of, c_get_expr_type
+from checker import get_definition_of, c_get_expr_type, c_is_exported
 from checker_methods import all_method_keys
+from checker_tables import struct_declared_module
 from scope import all_binding_names, all_binding_types, all_binding_decl_nodes
 from driver import file_for_node, node_range_for_file, dr_read_source, imported_file, walk_module_files
 from types import get_type_name, get_type_info, TID_ERR
@@ -658,7 +659,10 @@ fn member_entries(path: String, line1: Int, line_text: String, dot_off: Int) -> 
         tid := c_get_expr_type(best)
         info := get_type_info(tid)
         if info.kind == "struct":
-            for field in info.fields:
+            of_this_file := struct_declared_module(tid) == ""
+            for field, i in info.fields:
+                if not of_this_file and i < info.field_pub.len() and not info.field_pub[i]:
+                    continue
                 entries.push(item_entry(RANK_THIS_FILE, field, 5))
         prefix := strip_generic_params(get_type_name(tid)) + "."
         for key in all_method_keys():
@@ -673,8 +677,8 @@ fn completion_keywords() -> List[String]:
     return ["fn", "struct", "enum", "interface", "impl", "if", "elif", "else", "while", "for", "in", "match", "return", "spawn", "await", "select", "defer", "errdefer", "locked", "unsafe", "extern", "test", "pub", "mut", "import", "from", "catch", "fail", "break", "continue", "true", "false", "none", "and", "or", "not", "timeout", "default"]
 
 # identifier completion: every binding name the last run defined
-# (module aliases and builtins included), then the keywords, each ranked by
-# where it was declared. bindings whose type is a function complete as
+# (module aliases and builtins included) that this file has or can import,
+# then the keywords, each ranked by where it was declared. bindings whose type is a function complete as
 # functions.
 fn identifier_entries(path: String) -> List[String]:
     mut entries: List[String] := []
@@ -685,9 +689,11 @@ fn identifier_entries(path: String) -> List[String]:
         kind := if i < tids.len() and get_type_info(tids[i]).kind == "function": 3 else: 6
         mut rank := RANK_BUILTIN
         if i < decls.len() and decls[i] >= 0:
-            rank = RANK_OTHER_FILE
-            if file_for_node(decls[i]) == path:
-                rank = RANK_THIS_FILE
+            rank = RANK_THIS_FILE
+            if file_for_node(decls[i]) != path:
+                if not c_is_exported(decls[i], name):
+                    continue
+                rank = RANK_OTHER_FILE
         entries.push(item_entry(rank, name, kind))
     for keyword in completion_keywords():
         entries.push(item_entry(RANK_KEYWORD, keyword, 14))

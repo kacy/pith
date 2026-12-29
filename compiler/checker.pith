@@ -7231,21 +7231,23 @@ fn reject_untyped_type_argument(params: List[String], subst_args: List[Int], arg
     return false
 
 # give a literal the type of its parameter when that is an array, before the arguments fix
-# the type parameters in `names`. the type of an array depends on none of them.
+# the type parameters in `names`. the elements of an array can't have the type of one.
 fn note_array_arguments(decl_idx: Int, names: List[String], arg_indices: List[Int]):
     signature_scope := enter_signature_scope(decl_idx)
-    mut at := 0
-    for child in get_node(decl_idx).children:
-        param := get_node(child)
-        if param.kind == "param" and at < arg_indices.len():
-            if param.children.len() > 0:
-                written := get_node(param.children[0])
-                is_array := written.kind == "generic_type" and written.value == "Array"
-                if is_array or written.kind == "type" and not names.contains(written.value):
-                    tid := resolve_type_implementation(param.children[0])
-                    if is_array_type(tid):
-                        note_literal_target(argument_expression_index(arg_indices[at]), tid)
-            at += 1
+    params := get_node(decl_idx).children.filter(fn(child: Int) => node_kind(child) == "param")
+    for param, i in params:
+        types := get_node(param).children
+        if i >= arg_indices.len() or types.len() == 0 or type_node_mentions(types[0], names):
+            continue
+        written := get_node(types[0])
+        mut tid := TID_ERR
+        if written.kind == "generic_type" and written.value == "Array":
+            tid = resolve_type_implementation(types[0])
+        elif written.kind == "type":
+            # an alias. the lookup leaves an unknown name to the check of the signature
+            tid = resolve_type_name_module_scoped(written.value)
+        if is_array_type(tid):
+            note_literal_target(argument_expression_index(arg_indices[i]), tid)
     leave_signature_scope(signature_scope)
 
 fn check_generic_function_call(name: String, arg_indices: List[Int], scope_id: Int) -> Int:

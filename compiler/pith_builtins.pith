@@ -107,32 +107,18 @@ pub fn builtin_method(type_name: String, name: String) -> String:
     prefix := TYPES_WITH_METHODS.get(type_name).unwrap_or("")
     return if prefix != "" and PITH_BUILTINS.contains_key(prefix + name): prefix + name else: ""
 
-# whether a source may have a text like `{name:>10}`, which `format_pad` makes
-fn may_pad(source: String) -> Bool:
-    mut at := source.index_of(":")
-    while at >= 0 and at + 2 < source.len():
-        code := ord(source[at + 1])
-        # a digit, or `<`, `>` or `^`
-        if code >= ord("0") and code <= ord("9") or code == ord("<") or code == ord(">") or code == ord("^"):
-            return true
-        at = pith_cstring_index_of_from(source, ":", at + 1)
-    return false
-
-## the modules with the builtins that a source may call: it has their names somewhere.
-pub fn builtin_modules_for(source: String) -> Set[String]:
-    mut modules: Set[String] := {}
-    if source.contains("assert"):
-        modules.add(ASSERTIONS)
-    if may_pad(source):
-        modules.add(TEXT)
-    # what makes a value of a type names it, so there is no need to look for the methods
-    if source.contains("Semaphore") or source.contains("WaitGroup"):
-        modules.add(SYNC)
-    for name, module in PITH_BUILTINS:
-        called := if name.starts_with(STRING_METHOD): "." + name.substring(STRING_METHOD.len(), name.len()) else: name
-        if not modules.contains(module) and source.contains(called):
-            modules.add(module)
-    return modules
+## the module with the builtin that a node of the syntax tree may call, or "" for none. the types
+## are not known yet, so any method with the name of a String method counts.
+pub fn builtin_module_for(kind: String, name: String) -> String:
+    # what makes a value of these types names it, so there is no need to look for the methods
+    if name == "Semaphore" or name == "WaitGroup":
+        return SYNC
+    return match kind:
+        "interp_spec" => TEXT
+        "ident" if name == "assert" or name == "assert_eq" or name == "assert_ne" => ASSERTIONS
+        "method_call" | "field_access" if PITH_BUILTINS.contains_key(STRING_METHOD + name) => TEXT
+        "ident" | "method_call" | "field_access" => PITH_BUILTINS.get_default(name, "")
+        _ => ""
 
 ## the names of a module's builtins.
 pub fn builtins_of(module_path: String) -> List[String]:

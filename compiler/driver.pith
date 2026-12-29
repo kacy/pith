@@ -6,11 +6,11 @@
 
 from lexer import lex_all
 from parser import parse_with_file, parser_diagnostics, parser_has_errors
-from ast import get_node, node_count, set_node_value, unwrap_pub, parse_import_spec
+from ast import get_node, node_count, node_kind, node_value, set_node_value, unwrap_pub, parse_import_spec
 from checker_modules import module_default_alias
 from errors import Diagnostic, unreadable_source_diagnostic
 from package_manifest import pm_join_path, pm_normalize_path, pm_abs_path_with_cwd, pm_safe_rel_path, pm_canonical_module_prefix, pm_resolve_locked_package_dir, pm_read_manifest, pm_read_lockfile
-from pith_builtins import TESTING, builtin_modules_for
+from pith_builtins import TESTING, builtin_module_for
 import std.bytes as bytes
 import std.os as os
 import std.time as time
@@ -1057,23 +1057,24 @@ pub fn resolve_imports(root_idx: Int, source_path: String) -> List[Int]!:
     return resolved
 
 ## the modules with the builtins that the program calls and that are written in Pith.
-## `source` is the entry file, whose imports have been read. it can be one of the files that
-## these modules need, and then the program has it as a module too.
-pub fn resolve_builtin_modules(source_path: String, source: String, emit_tests: Bool) -> List[Int]!:
+## the entry file and its imports have been parsed. it can be one of the files that these
+## modules need, and then the program has it as a module too.
+pub fn resolve_builtin_modules(source_path: String, emit_tests: Bool) -> List[Int]!:
     entry := dr_abs_path(source_path)
     files_being_checked.remove(entry)
     visited_files.remove(entry)
     mut roots: List[Int] := []
-    mut wanted := builtin_modules_for(source)
+    mut wanted: Set[String] := {}
     if emit_tests:
         wanted.add(TESTING)
     # these modules have imports, and call builtins too
-    mut next_content := 0
-    while next_content < walk_contents.len() or not wanted.is_empty():
-        while next_content < walk_contents.len():
-            for module in builtin_modules_for(walk_contents[next_content]):
+    mut next_node := 0
+    while next_node < node_count() or not wanted.is_empty():
+        while next_node < node_count():
+            module := builtin_module_for(node_kind(next_node), node_value(next_node))
+            if module != "":
                 wanted.add(module)
-            next_content += 1
+            next_node += 1
         mut modules: List[String] := []
         for module in wanted:
             modules.push(module)

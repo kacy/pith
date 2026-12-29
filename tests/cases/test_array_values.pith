@@ -1,0 +1,116 @@
+# an array is a value: every assignment, argument and return copies it
+
+TABLE: Array[Int, 4] := [10, 20, 30, 40]
+mut COUNTS: Array[Int, 3] := Array[Int, 3](7)
+
+fn total(numbers: Array[Int, 3]) -> Int:
+    return numbers[0] + numbers[1] + numbers[2]
+
+fn doubled(numbers: Array[Int, 3]) -> Array[Int, 3]:
+    return [numbers[0] * 2, numbers[1] * 2, numbers[2] * 2]
+
+fn reversed(numbers: Array[Int, 3]) -> Array[Int, 3]:
+    return [numbers[2], numbers[1], numbers[0]]
+
+fn bumped(mut numbers: Array[Int, 3]) -> Array[Int, 3]:
+    numbers[0] += 100
+    return numbers
+
+fn both(a: Array[Int, 3], b: Array[Int, 3]) -> Int:
+    return total(a) * 1000 + total(b)
+
+fn bump_counts() -> Int:
+    COUNTS[0] += 1
+    return COUNTS[0]
+
+fn counts_then(numbers: Array[Int, 3], n: Int) -> Int:
+    return numbers[0] * 100 + n
+
+fn reads_global_late(numbers: Array[Int, 3]) -> Int:
+    bump_counts()
+    return numbers[0]
+
+fn fib(n: Int) -> Array[Int, 2]:
+    if n == 0:
+        return [0, 1]
+    before := fib(n - 1)
+    return [before[1], before[0] + before[1]]
+
+fn main():
+    a: Array[Int, 3] := [1, 2, 3]
+    mut b := a
+    b[0] = 9
+    print("{a} {b}")
+    b = reversed(b)
+    print("{b}")
+    b = [b[2], b[1], b[0]]
+    print("{b}")
+    b = doubled(doubled(b))
+    print("{b} {total(b)} {both(a, a)}")
+    c := bumped(a)
+    print("{a} {c}")
+    mut grid: Array[Array[Int, 3], 2] := [a, [4, 5, 6]]
+    grid[0] = grid[1]
+    grid[1][2] = 60
+    print("{grid}")
+    grid[0] = bumped(grid[0])
+    grid[1] = [grid[1][2], grid[0][0], grid[1][1]]
+    print("{grid}")
+    mut row := grid[1]
+    row[0] = -1
+    print("{grid[1]} {row}")
+    grid = [grid[1], grid[0]]
+    print("{grid}")
+    print("{counts_then(COUNTS, bump_counts())} {COUNTS}")
+    print("{reads_global_late(COUNTS)} {COUNTS}")
+    COUNTS = [COUNTS[1], bump_counts(), COUNTS[0]]
+    print("{COUNTS} {TABLE} {TABLE.len()} {TABLE == [10, 20, 30, 40]} {TABLE != [10, 20, 30, 41]}")
+    for x in a:
+        print("{x}")
+    for line, i in grid:
+        print("{i}: {line}")
+    for x, i in b:
+        b[2] = 0
+        print("{i} {x}")
+    print("{b}")
+    mut sum := 0
+    for i in 0..a.len():
+        sum += a[i]
+    print("{sum}")
+    picked := if sum > 5: a else: b
+    named := match sum:
+        6 => doubled(picked)
+        _ => [0, 0, 0]
+    print("{picked} {named}")
+    print("{a.to_list().map(fn(x: Int) => x + 1)}")
+    print("{fib(50)}")
+    # two variables that change places
+    mut first := a
+    mut second := c
+    kept := first
+    first = second
+    second = kept
+    print("{first} {second} {kept}")
+    # a new array made from the parts of the old one
+    mut rows: Array[Array[Int, 3], 3] := [first, second, [0, 0, 0]]
+    rows = [rows[2], rows[0], rows[1]]
+    rows[2] = [rows[1][0], rows[2][0], rows[0][0]]
+    print("{rows}")
+    for row in rows:
+        rows[1] = [7, 7, 7]
+        rows[2] = row
+        print("{row}")
+    print("{rows}")
+    # a closure has arrays of its own
+    twice := fn(n: Int) -> Int:
+        mut own: Array[Int, 2] := [n, n]
+        own[0] += own[1]
+        return own[0]
+    print("{twice(21)}")
+    if a == [1, 2, 3] and second == a and first != a:
+        print("compared")
+
+test "assertions take arrays":
+    assert_eq(fib(3), [2, 3])
+    assert_ne(fib(3), [2, 4])
+    assert(fib(1) == [1, 1])

@@ -1,7 +1,7 @@
 //! What `std/runtime/table.pith` and `std/runtime/sets.pith` need of the runtime.
 
 use super::key::hash_keys;
-use super::list::{list_from_words, ListImpl, ListTypeTag, PithList};
+use super::list::{list_from_words, ListTypeTag, PithList};
 use std::hash::{BuildHasher, Hasher};
 
 /// A number that only this process knows, or that `PITH_HASH_SEED` gives.
@@ -22,26 +22,34 @@ pub unsafe extern "C" fn pith_hash_text(start: *const u8, count: i64) -> i64 {
     hasher.finish() as i64
 }
 
-/// A list of `count` zeros.
+/// Tell the processor that the memory at `address` is needed soon. The address can be any.
 #[no_mangle]
-pub extern "C" fn pith_number_list(count: i64) -> PithList {
-    // SAFETY: a list of numbers holds no counts.
-    unsafe { list_from_words(vec![0; count as usize], ListTypeTag::Primitive, false) }
+pub extern "C" fn pith_prefetch(address: *const u8) {
+    crate::runtime_core::pool::prefetch(address);
 }
 
-/// A list of `count` strings that are still to be stored, each of them null.
-#[no_mangle]
-pub extern "C" fn pith_text_list(count: i64) -> PithList {
-    // SAFETY: the list has no count of a null string.
-    unsafe { list_from_words(vec![0; count as usize], ListTypeTag::String, false) }
-}
-
-/// Where the elements of a list are.
+/// A list of the `count` numbers at `words`.
 ///
 /// # Safety
-/// `list` must be a live list whose elements take a word each.
+/// `words` must be initialized memory of `count` words from `malloc`, and `count` more
+/// than 0. The memory belongs to the list then.
 #[no_mangle]
-pub unsafe extern "C" fn pith_list_words(list: *const ListImpl) -> *const i64 {
+pub unsafe extern "C" fn pith_number_list(words: *mut i64, count: i64) -> PithList {
+    // SAFETY: forwarded from the caller. Rust's allocator is `malloc`.
+    unsafe { list_of(words, count, ListTypeTag::Primitive) }
+}
+
+/// The same for strings. The counts that they have are for the list.
+///
+/// # Safety
+/// As for `pith_number_list`, and each word must be a string.
+#[no_mangle]
+pub unsafe extern "C" fn pith_text_list(words: *mut i64, count: i64) -> PithList {
     // SAFETY: forwarded from the caller.
-    unsafe { (*list).values8.as_ptr() }
+    unsafe { list_of(words, count, ListTypeTag::String) }
+}
+
+unsafe fn list_of(words: *mut i64, count: i64, tag: ListTypeTag) -> PithList {
+    // SAFETY: forwarded from the caller.
+    unsafe { list_from_words(Vec::from_raw_parts(words, count as usize, count as usize), tag, false) }
 }

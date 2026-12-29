@@ -4,6 +4,7 @@
 import std.bytes as bytes
 import std.c as c
 import std.os.path as paths
+import std.runtime.child as children
 import std.runtime.environment as environment
 import std.runtime.fd as fd
 import std.runtime.pipe as pipe
@@ -24,7 +25,6 @@ extern "c":
     fn sigemptyset(signals: Pointer) -> Int32
     fn sigaddset(signals: Pointer, signal: Int32) -> Int32
     fn access(path: String, mode: Int32) -> Int32
-    fn waitpid(child: Int32, status: Pointer, options: Int32) -> Int32
     fn kill(child: Int32, signal: Int32) -> Int32
 
 extern "pith":
@@ -36,7 +36,6 @@ SIGPIPE := 13
 ENOENT := 2
 EACCES := 13
 CAN_RUN := 1
-WITHOUT_WAITING := 1
 SET_DEFAULT_SIGNALS := 4
 SET_BLOCKED_SIGNALS := 8
 
@@ -48,12 +47,6 @@ SIGNALS_ROOM := 256
 DEFAULT_PATH := "/bin:/usr/bin"
 
 SHELL := "/bin/sh"
-
-## a child's status is its exit code, or this and the number of the signal that ended it, or
-## one of the numbers below 0.
-pub ENDED_BY_SIGNAL := 256
-RUNNING := -1
-LOST := -2
 
 # how long to wait between two looks at a child, where the system can't tell when it ends
 LOOK_EVERY_MS := 2
@@ -85,30 +78,18 @@ struct Unattended:
 
 UNATTENDED := Unattended([])
 
-# the status of a child. once it has ended, that can be asked only once, and its number may
-# belong to another program afterwards.
-fn ask(child: Int) -> Int:
-    room := c.buffer(8) catch:
-        return RUNNING
-    found := (unsafe waitpid(Int32(child), room.pointer(), Int32(WITHOUT_WAITING))).to_int()
-    if found != child:
-        return if found == 0: RUNNING else: LOST
-    status := (unsafe room.pointer().load[Int32]()).to_int()
-    signal := bit_and(status, 127)
-    return if signal == 0: bit_and(status / 256, 255) else: ENDED_BY_SIGNAL + signal
-
 fn ask_unattended():
     locked UNATTENDED.mu:
         mut running: List[Int] := []
         for child in UNATTENDED.children:
-            if ask(child) == RUNNING:
+            if children.status(child) == children.RUNNING:
                 running.push(child)
         UNATTENDED.children = running
 
 ## a status as a shell has it: the exit code, or 128 and the number of the signal that ended
 ## the program. it's -1 for a child that is running or that was closed while it was.
 pub fn shell_status(status: Int) -> Int:
-    return if status >= ENDED_BY_SIGNAL: status - ENDED_BY_SIGNAL + 128 else: max(status, -1)
+    return if status >= children.ENDED_BY_SIGNAL: status - children.ENDED_BY_SIGNAL + 128 else: max(status, -1)
 
 impl Drop for Child:
     fn drop():
@@ -116,8 +97,8 @@ impl Drop for Child:
 
 impl Child:
     fn update() -> Int holding self.mu:
-        if self.status == RUNNING:
-            self.status = ask(self.number)
+        if self.status == children.RUNNING:
+            self.status = children.status(self.number)
         return self.status
 
     ## how the child is doing: a number below 0 while it runs and once it was closed while it
@@ -132,7 +113,7 @@ impl Child:
     fn ended(most_ms: Int) -> Bool:
         mut end: pipe.Pipe? := none
         locked self.mu:
-            if self.update() != RUNNING:
+            if self.update() != children.RUNNING:
                 return true
             # the number still is the child's, as only `update` gives it up
             end = pipe.end_of_child(self.number)
@@ -140,7 +121,7 @@ impl Child:
             has_end.ready(true, most_ms)
         elif most_ms > 0:
             sleep(min(most_ms, LOOK_EVERY_MS))
-        return self.look() != RUNNING
+        return self.look() != children.RUNNING
 
     ## wait until the child has ended. returns its `shell_status`.
     fn wait() -> Int:
@@ -151,18 +132,18 @@ impl Child:
     ## end the child. returns false when that can't be done, as for one that was closed.
     fn kill() -> Bool:
         locked self.mu:
-            if self.status == RUNNING:
+            if self.status == children.RUNNING:
                 return unsafe kill(Int32(self.number), Int32(SIGKILL)) == 0
-            return self.status != LOST
+            return self.status != children.LOST
 
     ## close the pipes, which ends the calls that wait for them, and forget the child if it
     ## still runs. it can go on running.
     fn close():
         locked self.mu:
-            if self.update() == RUNNING:
+            if self.update() == children.RUNNING:
                 locked UNATTENDED.mu:
                     UNATTENDED.children.push(self.number)
-                self.status = LOST
+                self.status = children.LOST
         for end in [self.input, self.output, self.errors]:
             if let open = end:
                 open.close()
@@ -281,7 +262,7 @@ pub fn start(program: String, arguments: List[String], directory: String, variab
     ask_unattended()
     child := c.buffer(8)!
     check(unsafe posix_spawn(child.pointer(), path, actions, setup.settings.pointer(), argument_list.pointer(), environment_list.pointer()))!
-    return Child((unsafe child.pointer().load[Int32]()).to_int(), ours[0], ours[1], ours[2], RUNNING)
+    return Child((unsafe child.pointer().load[Int32]()).to_int(), ours[0], ours[1], ours[2], children.RUNNING)
 
 ## start a shell that runs a command, with pipes to this program.
 pub fn start_shell(command: String) -> Child!:
@@ -338,6 +319,6 @@ pub fn exec_output(command: String) -> String!:
         fail failure("exec_output failed:", "", "no program named")
     ran := run(parts[0], parts.slice(1, parts.len()), "", {}) catch reason:
         fail failure("exec_output failed:", parts[0], reason)
-    if ran.status >= ENDED_BY_SIGNAL:
-        fail failure("exec_output failed:", parts[0], "ended by signal {ran.status - ENDED_BY_SIGNAL}")
+    if ran.status >= children.ENDED_BY_SIGNAL:
+        fail failure("exec_output failed:", parts[0], "ended by signal {ran.status - children.ENDED_BY_SIGNAL}")
     return bytes.to_string_lossy(ran.output)

@@ -320,7 +320,7 @@ pub unsafe extern "C" fn pith_display_entries(keys: i64, values: i64, key_kind: 
         3 => (0, unsafe { cstr_to_display(key as *const i8) }),
         // SAFETY: Caller guarantees that the key is Bytes.
         -1 => (0, unsafe { crate::bytes::with_bytes(key, crate::collections::table::bytes_text) }.unwrap_or_default()),
-        4 => (key as u64 as i128, key.to_string()),
+        4 => (key as u64 as i128, (key as u64).to_string()),
         _ => (key as i128, key.to_string()),
     };
     // SAFETY: Preconditions forwarded from caller.

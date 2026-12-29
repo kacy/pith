@@ -3493,23 +3493,14 @@ fn check_locked_statement(node: Node, scope_id: Int):
 # binding statement
 # ---------------------------------------------------------------
 
-# True when both types are Optional wrappings of the same inner type. Type
-# interning duplicates `T?` on every annotation site (add_type_info doesn't
-# dedupe), so `mut a: Int? := 5; mut b: Int? := 5` gives `a` and `b`
-# different tids even though the shape is identical. Used to let == and !=
-# pass structural check when both sides are the same Optional.
-fn optional_types_match(a: Int, b: Int) -> Bool:
-    if a < 0 or b < 0:
-        return false
-    a_info := get_type_info(a)
-    b_info := get_type_info(b)
-    if a_info.kind != "optional" or b_info.kind != "optional":
-        return false
-    if a_info.inner < 0 or b_info.inner < 0:
-        return false
-    if a_info.inner == b_info.inner:
+# whether `==` and `!=` accept two operands of these types. an optional, a tuple or a result
+# type gets a new id at every place that writes it, so those are compared by shape.
+fn types_compare(a: Int, b: Int) -> Bool:
+    if a == b or optional_plain_comparison(a, b):
         return true
-    return types_structurally_equal(a_info.inner, b_info.inner)
+    kind := get_type_info(a).kind
+    has_shape := kind == "optional" or kind == "tuple" or kind == "result"
+    return has_shape and get_type_info(b).kind == kind and types_structurally_equal(a, b)
 
 # `x == 5` with x: Int? — the mixed comparison, where exactly one side is an
 # optional and the other is a plain value of its inner type. every other typed
@@ -5512,12 +5503,12 @@ fn check_binary_expression(node: Node, scope_id: Int) -> Int:
             report_error_with_fix("E217", "operator " + symbol + " is not defined on a " + coll + ": it would compare identity, not contents", equality_collection_fix(coll))
             return TID_ERR
     if op == "eq":
-        if left != right and optional_types_match(left, right) == false and optional_plain_comparison(left, right) == false:
+        if not types_compare(left, right):
             report_error("E217", "operator == type mismatch: " + type_text(left) + " vs " + type_text(right))
             return TID_ERR
         return tid_bool
     if op == "neq":
-        if left != right and optional_types_match(left, right) == false and optional_plain_comparison(left, right) == false:
+        if not types_compare(left, right):
             report_error("E217", "operator != type mismatch: " + type_text(left) + " vs " + type_text(right))
             return TID_ERR
         return tid_bool

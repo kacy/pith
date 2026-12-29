@@ -112,6 +112,8 @@ cases=(
   "tests/leaks/leak_sync_primitive_drop SHAPE=2"
   "tests/leaks/leak_sync_primitive_drop SHAPE=3"
   "tests/leaks/leak_sync_primitive_drop SHAPE=4"
+  "tests/leaks/leak_sync_primitive_drop SHAPE=5"
+  "tests/leaks/leak_sync_primitive_drop SHAPE=5 PITH_GREEN=0"
   tests/leaks/leak_cross_module_struct_return
   "tests/leaks/leak_optional_tuple_return SHAPE=1"
   "tests/leaks/leak_optional_tuple_return SHAPE=2"

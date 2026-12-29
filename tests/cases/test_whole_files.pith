@@ -74,6 +74,16 @@ fn ranges(dir: String) -> Bool!:
     print("{why(read_file_bytes_range(path, -1, 5))}, {why(read_file_bytes_range(path, 5, -1))}, {why(read_file_bytes_range(pipe, 0, 5))}, {why(read_file_bytes_range(dir, 0, 5))}")
     return true
 
+# linux gives at most 4096 bytes of a file in /sys at once, however many it has
+fn in_parts() -> Bool!:
+    path := "/sys/kernel/btf/vmlinux"
+    if file_exists(path):
+        size := fs.size(path)!
+        assert_eq(read_file_bytes(path)!.len(), size)
+        assert_eq(fs.read_bytes_batch([path])[0].len(), size)
+        assert_eq(read_file_bytes_range(path, 5000, 10000)!.len(), 10000)
+    return true
+
 fn contents(dir: String) -> Bool!:
     path := dir + "/data"
     # sizes around the ones that a read asks for at once
@@ -129,6 +139,7 @@ fn check() -> Bool!:
     contents(dir)!
     too_large(dir)!
     made_up_files()!
+    in_parts()!
     return true
 
 # tasks that share a file each see all of what one of them wrote, or nothing

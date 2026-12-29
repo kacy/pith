@@ -1,0 +1,56 @@
+# a read or a write on a unix socket gives up when its context ends, and takes nothing
+# from the stream. it used to look at the context once and then wait for the other end.
+
+import std.bytes as bytes
+import std.concurrent as concurrent
+import std.fs as fs
+import std.io as io
+import std.net.unix as unix
+import std.os.path as path
+import std.time as time
+
+fn limit(ms: Int) -> concurrent.Context:
+    return concurrent.with_timeout(concurrent.background(), ms).0
+
+fn say_late(stream: unix.UnixStream):
+    sleep(60)
+    stream.write_all("late") catch 0
+
+fn cancel_late(token: concurrent.CancelToken):
+    sleep(60)
+    token.cancel()
+
+fn run(dir: String) -> Bool!:
+    listener := unix.listen(path.join(dir, "ctx.sock"))!
+    ours := unix.connect(listener.path)!
+    theirs := listener.accept()!
+
+    start := time.mono_millis()
+    nothing := ours.read_bytes_ctx(limit(50), 16)
+    print("read past its deadline: {nothing.is_err and nothing.err.is_deadline_exceeded()}")
+    print("in time: {time.mono_millis() - start < 5000}")
+
+    pair := concurrent.with_cancel(concurrent.background())
+    spawn cancel_late(pair.1)
+    cancelled := io.read_exact_bytes_ctx(ours, pair.0, 16)
+    print("cancelled read: {cancelled.is_err and cancelled.err.is_cancelled()}")
+
+    spawn say_late(theirs)
+    late := ours.read_bytes_ctx(limit(5000), 16)
+    print("read: {late.is_ok and late.ok.to_string_utf8()! == "late"}")
+
+    # the other end reads nothing, so the buffers fill up
+    stuck := io.write_all_bytes_ctx(ours, limit(50), bytes.from_string_utf8("x".repeat(8000000)))
+    print("write past its deadline: {stuck.is_err and stuck.err.is_deadline_exceeded()}")
+    print("it sent a part: {theirs.read_bytes(100)!.len()}")
+
+    ours.close()
+    closed := ours.read_bytes_ctx(limit(5000), 16)
+    print("read after close: {closed.is_err and closed.err.is_failed()}")
+    return true
+
+fn main():
+    dir := fs.make_temp_dir("pith-unix-ctx-") catch ""
+    ran := run(dir)
+    fs.remove_tree(dir)
+    print(if ran.is_ok: "done" else: "failed: {ran.err}")

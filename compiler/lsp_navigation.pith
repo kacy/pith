@@ -18,9 +18,9 @@
 from checker import get_definition_of, c_get_expr_type
 from checker_methods import all_method_keys
 from scope import all_binding_names, all_binding_types, all_binding_decl_nodes
-from driver import file_for_node, node_range_for_file, dr_read_source
+from driver import file_for_node, node_range_for_file, dr_read_source, imported_file, walk_module_files
 from types import get_type_name, get_type_info, TID_ERR
-from ast import Node, get_node, node_count, binding_name, strip_generic_params
+from ast import Node, get_node, node_count, binding_name, parse_import_spec, strip_generic_params
 from lsp_state import PithPos, uri_to_path, path_to_uri, document_text, get_position_encoding, line_col_to_lsp_pos, lsp_pos_to_line_col, text_line, is_ident_byte, word_at
 from lsp_features import analysis_is_checked, find_decl_position, token_length_at, bare_symbol_name, word_starts_at, word_col_in_line
 import std.json as json
@@ -194,6 +194,84 @@ fn use_node_at(path: String, pos: PithPos, word: String) -> Int:
     return best
 
 # ---------------------------------------------------------------
+# names of types
+# ---------------------------------------------------------------
+
+# the checker's map covers values. it has no annotations, patterns or impl targets, so
+# the uses of a type's name come from the tree of each file and from its imports. the
+# tree has the name that type_names.pith gave the type, which can be longer than the
+# name in the source.
+
+fn is_type_decl(kind: String) -> Bool:
+    return kind == "struct_decl" or kind == "enum_decl" or kind == "interface_decl" or kind == "type_alias"
+
+# the type whose name is under the cursor, in its declaration or in a use, or -1.
+fn type_decl_at(path: String, pos: PithPos, word: String) -> Int:
+    for idx in 0..node_count():
+        node := get_node(idx)
+        if is_type_decl(node.kind) and bare_symbol_name(node.value) == word:
+            for site in type_sites(idx, path):
+                if site.path == path and site.line == pos.line and site.col <= pos.col and pos.col <= site.col + site.len:
+                    return idx
+    return -1
+
+# every place that writes the name of the type declared at `decl_idx`, its declaration
+# first, in `path` and the files of the last analysis. a place can be listed twice.
+fn type_sites(decl_idx: Int, path: String) -> List[Site]:
+    decl := get_node(decl_idx)
+    mut sites := [Site(file_for_node(decl_idx), decl.name_line, decl.name_col, bare_symbol_name(decl.value).len())]
+    add_type_uses(sites, decl_idx, path)
+    for file in walk_module_files():
+        if file != path:
+            add_type_uses(sites, decl_idx, file)
+    return sites
+
+fn add_type_uses(sites: List[Site], decl_idx: Int, file: String):
+    name := get_node(decl_idx).value
+    written_len := bare_symbol_name(name).len()
+    defs := get_definition_of()
+    decl_file := file_for_node(decl_idx)
+    nodes := node_range_for_file(file)
+    # how this file writes the type: `Point`, `shapes.Point`, or both
+    mut spellings: List[String] := []
+    if file == decl_file:
+        spellings.push(name)
+    for idx in nodes.0..nodes.1:
+        node := get_node(idx)
+        if node.kind != "import" and node.kind != "from_import":
+            continue
+        spec := parse_import_spec(idx)
+        if imported_file(file, spec.module_path) != decl_file:
+            continue
+        if spec.kind == "import":
+            spellings.push(spec.alias + "." + name)
+        elif spec.is_wildcard:
+            spellings.push(name)
+        for listed, i in spec.names:
+            if listed == name:
+                leaf := get_node(node.children[i])
+                sites.push(Site(file, leaf.line, leaf.col, written_len))
+                if spec.name_aliases[i] == "":
+                    spellings.push(name)
+    if spellings.is_empty():
+        return
+    for idx in nodes.0..nodes.1:
+        node := get_node(idx)
+        kind := node.kind
+        if kind == "type" or kind == "generic_type" or kind == "pat_struct" or kind == "pat_variant":
+            written := if kind == "pat_variant": node.value.substring(0, node.value.last_index_of(".")) else: node.value
+            if spellings.contains(written):
+                sites.push(Site(file, node.line, node.col + written.len() - name.len(), written_len))
+        elif kind == "ident" and spellings.contains(node.value):
+            # a local can have the same name
+            if not defs.contains_key(idx) or defs[idx] == decl_idx:
+                sites.push(Site(file, node.line, node.col, written_len))
+        elif (kind == "field_access" or kind == "method_call") and node.value == name:
+            receiver := get_node(node.children[0])
+            if receiver.kind == "ident" and spellings.contains(receiver.value + "." + name):
+                sites.push(Site(file, node.name_line, node.name_col, written_len))
+
+# ---------------------------------------------------------------
 # definition
 # ---------------------------------------------------------------
 
@@ -207,11 +285,13 @@ pub fn definition_location(uri: String, line0: Int, character: Int) -> Int:
     text := document_text(uri)
     pos := lsp_pos_to_line_col(text, line0, character, get_position_encoding())
     word := word_at(text_line(text, pos.line - 1), pos.col)
-    use_idx := use_node_at(path, pos, word)
-    if use_idx < 0:
-        return -1
-    defs := get_definition_of()
-    site := decl_site(defs[use_idx])
+    mut decl_idx := type_decl_at(path, pos, word)
+    if decl_idx < 0:
+        use_idx := use_node_at(path, pos, word)
+        if use_idx < 0:
+            return -1
+        decl_idx = get_definition_of()[use_idx]
+    site := decl_site(decl_idx)
     if site.path == "" or site.line == 0:
         return -1
     return location_json(site)
@@ -255,6 +335,9 @@ fn location_json_with_text(site: Site, text: String) -> Int:
 # scanned identifier spans the cursor (so a function name and its parameters
 # on the same header line resolve independently). -1 when neither matches.
 fn decl_node_at(path: String, text: String, pos: PithPos, word: String) -> Int:
+    type_idx := type_decl_at(path, pos, word)
+    if type_idx >= 0:
+        return type_idx
     use_idx := use_node_at(path, pos, word)
     defs := get_definition_of()
     if use_idx >= 0:
@@ -316,19 +399,24 @@ pub fn references_locations(uri: String, line0: Int, character: Int, include_dec
     mut text_cache: Map[String, String] := {}
     text_cache.insert(path, text)
     mut sites: List[Site] := []
-    for use_idx, val in defs:
-        if val != decl_idx:
-            continue
-        node := get_node(use_idx)
-        use_path := file_for_node(use_idx)
-        use_text := cached_file_text(text_cache, use_path)
-        span := token_length_at(text_line(use_text, node.line - 1), node.col)
-        sites.push(Site(use_path, node.line, node.col, span))
-    if include_decl:
-        decl_path := file_for_node(decl_idx)
-        d := decl_site_with_text(decl_idx, decl_path, cached_file_text(text_cache, decl_path))
-        if d.line > 0:
-            sites.push(d)
+    if is_type_decl(get_node(decl_idx).kind):
+        sites = type_sites(decl_idx, path)
+        if not include_decl:
+            sites.remove(0)
+    else:
+        for use_idx, val in defs:
+            if val != decl_idx:
+                continue
+            node := get_node(use_idx)
+            use_path := file_for_node(use_idx)
+            use_text := cached_file_text(text_cache, use_path)
+            span := token_length_at(text_line(use_text, node.line - 1), node.col)
+            sites.push(Site(use_path, node.line, node.col, span))
+        if include_decl:
+            decl_path := file_for_node(decl_idx)
+            d := decl_site_with_text(decl_idx, decl_path, cached_file_text(text_cache, decl_path))
+            if d.line > 0:
+                sites.push(d)
     mut last_key := ""
     for s in sort_sites(sites):
         key := s.path + ":{s.line}:{s.col}"
@@ -370,10 +458,16 @@ fn valid_new_name(name: String) -> Bool:
 # would touch the other sites anyway breaks the program silently, so the
 # empty list comes back and the whole rename is refused. the same happens
 # when the declaration's identifier cannot be pinned to a line.
-fn rename_sites(decl_idx: Int, name: String) -> List[Site]:
+fn rename_sites(decl_idx: Int, name: String, path: String) -> List[Site]:
     defs := get_definition_of()
     mut sites: List[Site] := []
     mut none_found: List[Site] := []
+    if is_type_decl(get_node(decl_idx).kind):
+        sites = type_sites(decl_idx, path)
+        for site in sites:
+            if not word_starts_at(text_line(file_text(site.path), site.line - 1), site.col, name):
+                return none_found
+        return sites
     for use_idx, val in defs:
         if val != decl_idx:
             continue
@@ -424,7 +518,7 @@ pub fn prepare_rename_range(uri: String, line0: Int, character: Int) -> Int:
     decl_idx := decl_node_at(path, text, pos, word)
     if decl_idx < 0:
         return -1
-    if rename_sites(decl_idx, word).len() == 0:
+    if rename_sites(decl_idx, word, path).len() == 0:
         return -1
     mut start_col := pos.col
     while start_col > 1 and is_ident_byte(ord(line_text[start_col - 2])):
@@ -450,7 +544,7 @@ pub fn rename_workspace_edit(uri: String, line0: Int, character: Int, new_name: 
     decl_idx := decl_node_at(path, text, pos, word)
     if decl_idx < 0:
         return -1
-    sites := rename_sites(decl_idx, word)
+    sites := rename_sites(decl_idx, word, path)
     if sites.len() == 0:
         return -1
     changes := json.make_object()

@@ -239,6 +239,8 @@ struct JsonPool:
     parse_start_nodes: Int
     key_cache_hashes: List[Int]
     key_cache_strs: List[String]
+    # whether an integer that Int doesn't hold parses, as a float
+    takes_wide_ints: Bool = false
 
 # a task's ids run upward from its number times this.
 JSON_TASK_ID_SPAN := 1099511627776
@@ -1740,6 +1742,9 @@ fn parse_value_bytes_in(pool: JsonPool, input: Bytes, n: Int, depth: Int) -> Int
             return new_node_in(pool, JsonKind.Int, acc)
         int_val := json_byte_read_int(input, start)
         if not int_val.ok or int_val.next_pos != pos:
+            wide := json_float_of_text(bytes.substring_utf8(input, start, pos) catch "")
+            if pool.takes_wide_ints and wide.ok:
+                return new_node_in(pool, JsonKind.Float, float_to_bits(wide.value))
             pool.parser_error = true
             return -1
         return new_node_in(pool, JsonKind.Int, int_val.value)
@@ -2086,7 +2091,11 @@ fn read_members[T](input: Bytes, start: Int, size: Int, pos: Int, depth: Int, ta
 fn read_nodes[T](input: Bytes) -> T!JsonDecodeError:
     mark := pool_mark_node_id()
     defer pool_restore(mark)
-    return decode_object[T](parse_bytes_required(input)!)!
+    # as read_object does: one can go into a Float field, or belong to no field
+    json_pool.takes_wide_ints = true
+    root := parse_bytes_required(input)
+    json_pool.takes_wide_ints = false
+    return decode_object[T](root!)!
 
 # the compiler writes the body of this one for a T too (compiler/ir_decode_emit.pith). it
 # calls field_int, field_list[T] and so on, by the types of T's fields.
@@ -2125,9 +2134,11 @@ fn node_elements[T](array: Int, path: String) -> List[T]!JsonDecodeError:
 
 fn node_members[T](object: Int, path: String) -> Map[String, T]!JsonDecodeError:
     mut out: Map[String, T] := {}
+    # object_get looks at one member after the other, which takes too long for each of many
+    last_values := object_entries(object)
     for i in 0..object_member_count(object):
         key := object_member_key(object, i)
-        out.insert(key, node_value[T](object_get(object, key), path + "." + key, -1)!)
+        out.insert(key, node_value[T](last_values[key], path + "." + key, -1)!)
     return out
 
 # an element of a list or a map. the compiler writes the body, a call of node_int, node_list[T]

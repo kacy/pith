@@ -22,14 +22,15 @@ import std.fs as fs
 import std.json as json_mod
 import std.log as log
 import std.metrics as metrics
-import std.net.url as url_mod
 import std.net.tls as tls
+import std.net.url as url_mod
 import std.os.path as path_mod
+import std.runtime.socket as socket
 import std.text.scanner as scanner
 import std.time as time_mod
 import std.trace as trace
 import std.uuid as uuid
-from std.concurrent import Context, BlockingError, blocking_failed
+from std.concurrent import Context, BlockingError, as_blocking, blocking_failed
 from std.io import BufferedBytesReader, BufferedBytesWriter, BufferedReader, TcpStream, FileStream
 import std.io as io
 # ===============================================================
@@ -3710,6 +3711,14 @@ impl io.BytesReader for ConnectionReader:
     fn read_bytes(max_bytes: Int) -> Bytes!:
         return source_read_available(self.src, max_bytes)!
 
+    # gives up while there is nothing to read. a tls record that has started to arrive is
+    # read to its end.
+    fn read_bytes_ctx(ctx: Context, max_bytes: Int) -> Bytes!BlockingError:
+        src := self.src
+        held := if src.use_tls: src.conn.pending_len() else: src.reader.cached_len()
+        io.wait_blocking(ctx, fn(most_ms: Int) => held > 0 or tcp_wait_readable(src.socket, most_ms) != 0)!
+        return as_blocking(source_read_available(src, max_bytes))!
+
 # the write half of a taken connection, usable from any task.
 struct ConnectionWriter:
     src: ByteSource
@@ -3754,13 +3763,7 @@ fn run_connection_taker(src: ByteSource, resp: HttpResponse) -> Bool:
 fn write_connection(src: ByteSource, data: Bytes) -> Int!:
     if src.use_tls:
         return src.conn.write_all_bytes(data)
-    mut total := 0
-    while total < data.len():
-        wrote := tcp_write_bytes(src.socket, data.slice(total, data.len()))!
-        if wrote <= 0:
-            fail "http: connection write returned 0"
-        total = total + wrote
-    return total
+    return socket.write_all_bytes(src.socket, data)
 
 # one chunk of a chunked body, framed. an empty piece would end the body, so it
 # writes nothing.

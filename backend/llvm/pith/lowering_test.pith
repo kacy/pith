@@ -446,8 +446,12 @@ test "a quarantine build asks the runtime about every object":
     assert_eq(part(f, "F") + part(f, "O"), "")
     assert(not f.contains("@pith.list_"))
 
-test "an address sanitizer build marks its functions":
-    assert(emitted(looping("", STEP), {"address": 1})!.contains("attributes #0 = \{ sanitize_address"))
+test "an address sanitizer build marks its functions and keeps its globals":
+    ir := looping("store shared 1; ", STEP)
+    checked := emitted(ir, {"address": 1})!
+    assert(checked.contains("attributes #0 = \{ sanitize_address"))
+    assert(checked.contains("@\"g.shared\" = hidden "))
+    assert(emitted(ir, {})!.contains("@\"g.shared\" = internal "))
 
 test "what the backend does not know is an error":
     ir := looping("", STEP)

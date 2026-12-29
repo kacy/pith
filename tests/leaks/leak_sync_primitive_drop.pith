@@ -4,7 +4,7 @@
 # that, every Mutex, WaitGroup, Semaphore and AtomicInt lived for the life of
 # the process (issue #1291: 40 bytes a mutex).
 # one SHAPE per registration in tooling/leak_check.sh: 1 Mutex, 2 WaitGroup,
-# 3 Semaphore, 4 AtomicInt.
+# 3 Semaphore, 4 AtomicInt, 5 a task that waits for one of each.
 import std.env as env
 import leakprobe as probe
 
@@ -55,6 +55,26 @@ fn atomic_round(i: Int) -> Int:
     all := [held.cell]
     return all.len() + held.cell.load()
 
+fn pass_all(mu: Mutex, sem: Semaphore, wg: WaitGroup):
+    mu.lock()
+    mu.unlock()
+    sem.acquire()
+    wg.done()
+
+fn waiting_round() -> Int:
+    mu := Mutex()
+    sem := Semaphore(1)
+    wg := WaitGroup()
+    mu.lock()
+    sem.acquire()
+    wg.add(1)
+    task := spawn pass_all(mu, sem, wg)
+    mu.unlock()
+    sem.release()
+    wg.wait()
+    await task
+    return 1
+
 fn round(shape: Int, i: Int) -> Int:
     if shape == 2:
         return waitgroup_round(i)
@@ -62,6 +82,8 @@ fn round(shape: Int, i: Int) -> Int:
         return semaphore_round(i)
     if shape == 4:
         return atomic_round(i)
+    if shape == 5:
+        return waiting_round()
     return mutex_round(i)
 
 fn main():

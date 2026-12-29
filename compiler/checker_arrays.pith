@@ -1,0 +1,107 @@
+# checker_arrays.pith: the rules of `Array[T, N]`
+#
+# an array is kept in the place that declares it: a variable, a struct's field or another
+# array. a list, an optional and every other type keep one word for a value, so an array
+# can't be a part of them.
+
+from ast import get_node, node_kind, node_value
+from checker_diagnostics import checker_reported_at, report_error_at, report_error_with_fix_at
+from checker_type_intern import intern_array_type, intern_list_type
+from lexer import int_literal_magnitude
+from types import MAX_ARRAY_BYTES, TID_BOOL, TID_ERR, get_type_info, is_array_type, is_error_type, is_numeric_type, program_has_arrays, stored_bytes, type_text
+
+WAY_OUT := "use a list, which `to_list()` makes from an array, or a struct that holds the array"
+
+## the type `Array[T, N]`, where `parts` are the nodes of T and N, and `elem` is the type of
+## T. it is reported when it can't exist, and is the error type then. `params` are the type
+## parameters that have a type here.
+pub fn make_array_type(at_idx: Int, parts: List[Int], elem: Int, params: List[String]) -> Int:
+    if parts.len() != 2:
+        report_error_at(at_idx, "E221", "Array takes a type and a length, as in Array[Int, 4]")
+        return TID_ERR
+    if is_error_type(elem):
+        return TID_ERR
+    if params.contains(node_value(parts[0])):
+        if not checker_reported_at(at_idx, "E330"):
+            report_error_with_fix_at(at_idx, "E330", "the elements of an array can't have the type of a type parameter", "use a list, or write the type")
+        return TID_ERR
+    length_idx := parts[1]
+    if not (is_numeric_type(elem) or elem == TID_BOOL or is_array_type(elem)):
+        report_error_with_fix_at(at_idx, "E330", "an array holds numbers, Bool or other arrays, and not {type_text(elem)}", "use a list")
+        return TID_ERR
+    kind := node_kind(length_idx)
+    if kind != "int_lit" and kind != "array_length":
+        report_error_at(length_idx, "E330", "the length of an array is a number, written out")
+        return TID_ERR
+    length := int_literal_magnitude(node_value(length_idx))
+    if length.0 == 0 and not length.1:
+        report_error_at(length_idx, "E330", "an array has at least one element")
+        return TID_ERR
+    most := MAX_ARRAY_BYTES / stored_bytes(elem)
+    if length.1 or length.0 < 0 or length.0 > most:
+        report_error_with_fix_at(length_idx, "E330", "an array takes at most {MAX_ARRAY_BYTES} bytes, which is {most} elements of {type_text(elem)}", "use a list")
+        return TID_ERR
+    return intern_array_type(elem, length.0)
+
+## report a type that keeps an array where only one word fits, and return whether it did.
+pub fn refuse_misplaced_array(at_idx: Int, tid: Int) -> Bool:
+    if not program_has_arrays() or not misplaces_array(tid):
+        return false
+    if get_type_info(tid).kind == "function":
+        report_error_with_fix_at(at_idx, "E330", "a function that takes or returns an array can't be a value, and this is {type_text(tid)}", "call the function by its name, or {WAY_OUT}")
+    else:
+        report_error_with_fix_at(at_idx, "E330", "only a variable, a field or another array can hold an array, and this is {type_text(tid)}", WAY_OUT)
+    return true
+
+## report an array where `place` can't have one, and return whether it did.
+pub fn refuse_array(at_idx: Int, tid: Int, place: String) -> Bool:
+    if not is_array_type(tid):
+        return false
+    report_error_with_fix_at(at_idx, "E330", "{place} can't be an array, and this is {type_text(tid)}", WAY_OUT)
+    return true
+
+## report the arrays in the signature of a method of an interface, whose callers don't know
+## which method they reach.
+pub fn refuse_array_signature(method_idx: Int):
+    for child in get_node(method_idx).children:
+        part := get_node(child)
+        if (part.kind == "param" or part.kind == "returns") and part.children.len() > 0 and names_array(part.children[0]):
+            report_error_with_fix_at(part.children[0], "E330", "a method of an interface can't take or return an array", WAY_OUT)
+
+fn names_array(type_idx: Int) -> Bool:
+    return node_kind(type_idx) == "generic_type" and node_value(type_idx) == "Array"
+
+fn misplaces_array(tid: Int) -> Bool:
+    if tid < 0:
+        return false
+    info := get_type_info(tid)
+    return match info.kind:
+        "list" | "set" | "optional" | "task" | "channel" => is_misplaced_part(info.inner)
+        "map" => is_misplaced_part(info.value_type)
+        "result" => is_misplaced_part(info.inner) or is_misplaced_part(info.value_type)
+        "tuple" => not info.elements.filter(is_misplaced_part).is_empty()
+        "function" => is_misplaced_part(info.return_type) or not info.param_types.filter(is_misplaced_part).is_empty()
+        _ => false
+
+fn is_misplaced_part(tid: Int) -> Bool:
+    return is_array_type(tid) or misplaces_array(tid)
+
+## the type of `to_list()` on an array: an array in it becomes a list too.
+pub fn array_as_list_type(tid: Int) -> Int:
+    inner := get_type_info(tid).inner
+    return intern_list_type(if is_array_type(inner): array_as_list_type(inner) else: inner)
+
+## check an index that is a number in the source against the length of the array.
+pub fn check_array_index(index_idx: Int, array_tid: Int) -> Bool:
+    node := get_node(index_idx)
+    is_negative := node.kind == "unary" and node.value == "negate"
+    literal := if is_negative: get_node(node.children[0]) else: node
+    if literal.kind != "int_lit":
+        return true
+    at := int_literal_magnitude(literal.value)
+    length := get_type_info(array_tid).length
+    if not at.1 and at.0 >= 0 and at.0 < length and (at.0 == 0 or not is_negative):
+        return true
+    sign := if is_negative: "-" else: ""
+    report_error_at(index_idx, "E331", "index {sign}{literal.value} is outside {type_text(array_tid)}, whose last index is {length - 1}")
+    return false

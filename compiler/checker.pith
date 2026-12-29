@@ -17,10 +17,10 @@
 # prefix from when every module shared one flat symbol namespace; newer
 # code does not follow it.
 
-from types import TypeInfo, ti_struct, ti_enum, ti_function, ti_optional, ti_result, ti_tuple, ti_list, ti_map, ti_task, add_type_info, set_type_info, register_type_name, register_qualified_type_name, lookup_type_id, lookup_qualified_type_id, lookup_entry_type_id, get_type_info, get_type_name, is_numeric_type, is_integer_type, is_error_type, is_none_type, initialize_type_table, TypeTableSnapshot, take_type_table_snapshot, restore_type_table_snapshot, TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, TID_ERR, TID_NONE, TID_POINTER, type_text
+from types import TypeInfo, ti_struct, ti_enum, ti_function, ti_optional, ti_result, ti_tuple, ti_list, ti_map, ti_task, add_type_info, set_type_info, register_type_name, register_qualified_type_name, lookup_type_id, lookup_qualified_type_id, lookup_entry_type_id, get_type_info, get_type_name, is_array_type, is_numeric_type, is_integer_type, is_error_type, is_none_type, initialize_type_table, TypeTableSnapshot, take_type_table_snapshot, restore_type_table_snapshot, TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, TID_ERR, TID_NONE, TID_POINTER, type_text
 from type_names import type_name_in, written_name
 from scope import reset_scope_arena, create_scope, binding_is_captured_past, define_binding, define_binding_at, lookup_binding, lookup_binding_index, lookup_binding_decl_node, binding_module_of_decl, lookup_binding_decl_node_in_module, binding_is_module_level, binding_is_local, set_binding_type_at, lookup_module_member, lookup_binding_index_preferring, binding_type_at, binding_decl_node_at, module_declared_top_level, set_defining_module, binding_mutable_at, get_scope_return_type, is_in_loop_scope, create_function_scope, create_loop_scope, ScopeSnapshot, take_scope_snapshot, restore_scope_snapshot
-from ast import Node, add_node, get_node, set_node_value, node_kind, node_value, node_child_count, node_child, append_node_child, rewrite_node, replace_node, discard_arm_values, from_import_names, from_import_name_aliases, from_import_alias_of, from_import_alias_receiver, unwrap_tail_match, binding_name, extern_library, is_variadic, strip_generic_params
+from ast import Node, add_node, get_node, set_node_value, node_kind, node_value, node_child_count, node_child, append_node_child, rewrite_node, replace_node, wrap_node, discard_arm_values, from_import_names, from_import_name_aliases, from_import_alias_of, from_import_alias_receiver, unwrap_tail_match, binding_name, extern_library, is_variadic, strip_generic_params
 from errors import Diagnostic, has_errors
 from lexer import int_literal_magnitude
 from checker_modules import module_generic_target_name, module_default_alias, module_import_target_name, split_qualified_name, split_variant_pattern_name
@@ -29,6 +29,7 @@ from checker_tables import CheckerTablesSnapshot, c_set_expr_type, c_has_expr_ty
 import checker_guards as cg
 from checker_guards import GuardStateSnapshot, register_struct_field_guard, struct_field_guard_of, is_weak_field, register_struct_field_frozen, register_struct_field_weak, locked_paths_contains, push_locked_path, pop_locked_path, swap_locked_paths, restore_locked_paths, enter_guard_lambda, leave_guard_lambda, guard_of_value, path_is_held, all_shards_are_held, shard_index_key_pair, require_held_key, require_sharded_held_key, check_guarded_field, locked_path_text, locked_path_key, locked_path_names, locked_body_reassigns, locked_path_has_indexed_prefix, note_locked_path_fields, buffer_path, note_field_write, note_shared_field_site, check_guard_rules, check_lock_escapes_in_block, holds_shared_buffer_type
 from driver import dr_is_trusted_std_bytes_file
+from checker_arrays import array_as_list_type, check_array_index, make_array_type, refuse_array, refuse_array_signature, refuse_misplaced_array
 from checker_equality import reset_equality_state, types_structurally_equal, types_compatible
 from checker_extern import C_FLOAT, check_c_callback, check_extern_function, check_extern_struct, check_unsafe_use, extra_machine_type, is_memory_type
 from checker_exhaustiveness import collect_arm_pattern_bindings, check_match_exhaustiveness
@@ -622,8 +623,12 @@ fn resolve_type_implementation(node_idx: Int) -> Int:
         resolving_type_node = node_idx
         result = resolve_named_type(node.value)
         resolving_type_node = outer_type_node
+    elif node.kind == "generic_type" and node.value == "Array":
+        result = make_array_type(node_idx, node.children, resolve_type_implementation(node.children[0]), active_subst_params)
     elif node.kind == "generic_type":
         result = resolve_generic_type_from_node(node)
+    elif node.kind == "array_length":
+        report_error_at(node_idx, "E202", "{node.value} is not a type, and only an Array has a length")
     elif node.kind == "optional_type":
         inner := resolve_type_implementation(node.children[0])
         if is_error_type(inner):
@@ -652,7 +657,7 @@ fn resolve_type_implementation(node_idx: Int) -> Int:
                 ret = resolve_type_implementation(cn.children[0])
         result = add_type_info(ti_function(params, ret))
     type_resolve_depth -= 1
-    return result
+    return if refuse_misplaced_array(node_idx, result): TID_ERR else: result
 
 fn resolve_imported_type_name(name: String) -> String:
     parts := split_qualified_name(name)
@@ -974,6 +979,10 @@ fn resolve_assoc_type_of_instance(inst_tid: Int, member: String) -> Int:
 
 # resolve with a substitution map for generic params
 fn resolve_type_with_substitution_map(node_idx: Int, subst_params: List[String], subst_args: List[Int]) -> Int:
+    tid := substituted_type(node_idx, subst_params, subst_args)
+    return if refuse_misplaced_array(node_idx, tid): TID_ERR else: tid
+
+fn substituted_type(node_idx: Int, subst_params: List[String], subst_args: List[Int]) -> Int:
     if node_idx < 0:
         return TID_ERR
     node := get_node(node_idx)
@@ -1001,6 +1010,9 @@ fn resolve_type_with_substitution_map(node_idx: Int, subst_params: List[String],
                 return TID_ERR
             i += 1
         return resolve_named_type(node.value)
+    if node.kind == "generic_type" and node.value == "Array":
+        elem := resolve_type_with_substitution_map(node.children[0], subst_params, subst_args)
+        return make_array_type(node_idx, node.children, elem, subst_params)
     if node.kind == "generic_type":
         mut type_args: List[Int] := []
         for child in node.children:
@@ -1255,7 +1267,7 @@ fn check_weak_field(fname: String, ftid: Int):
 # an imported module's internal channels stop working with no error. reject the
 # name instead of letting it shadow.
 fn is_reserved_type_name(name: String) -> Bool:
-    reserved := ["Int", "Float", "Bool", "String", "Bytes", "Void", "List", "Map", "Channel", "Task", "Mutex", "WaitGroup", "Semaphore", "AtomicInt", "Pointer", "Float32"]
+    reserved := ["Int", "Float", "Bool", "String", "Bytes", "Void", "List", "Array", "Map", "Channel", "Task", "Mutex", "WaitGroup", "Semaphore", "AtomicInt", "Pointer", "Float32"]
     for r in reserved:
         if name == r:
             return true
@@ -1349,6 +1361,7 @@ fn register_struct_declaration(node_idx: Int, node: Node):
                 resolving_c_types = extern_library(node) != ""
                 ftid := resolve_type_implementation(cn.children[0])
                 resolving_c_types = before
+                refuse_array(cn.children[0], ftid, "a field")
                 field_types.push(ftid)
                 if cn.value.contains(" weak"):
                     check_weak_field(fname, ftid)
@@ -1401,6 +1414,7 @@ fn register_enum_declaration(node_idx: Int, node: Node):
             mut vtypes: List[Int] := []
             for vc in cn.children:
                 vtypes.push(resolve_type_implementation(vc))
+                refuse_array(vc, vtypes[vtypes.len() - 1], "the payload of a variant")
             variant_types.push(vtypes)
     tid := declared_type_id(node_idx, ti_enum(base_name, variant_names, variant_types))
     register_module_type_name(base_name, tid)
@@ -1441,6 +1455,7 @@ fn register_interface_declaration(node_idx: Int, node: Node):
         cn := get_node(child)
         if cn.kind == "fn_decl" or cn.kind == "fn_sig":
             register_impl_method_module(child, current_checker_module_path)
+            refuse_array_signature(child)
             if cn.kind == "fn_decl":
                 interface_default_method_decls.insert(child, true)
             if fn_decl_has_holding(child):
@@ -1555,6 +1570,7 @@ fn register_implementation_declaration(node_idx: Int, node: Node):
         cn := get_node(child)
         if cn.kind == "assoc_type_bind":
             bound_tid := resolve_type_implementation(cn.children[0])
+            refuse_array(cn.children[0], bound_tid, "an associated type")
             active_assoc_bindings.insert(cn.value, bound_tid)
             assoc_type_binding.insert(concrete_name + "." + cn.value, bound_tid)
             assoc_type_binding_node.insert(concrete_name + "." + cn.value, cn.children[0])
@@ -2211,6 +2227,7 @@ fn check_declaration(node_idx: Int):
         enter_guard_lambda()
         check_declaration(node.children[0])
         leave_guard_lambda()
+        refuse_array(node.children[0], c_get_expr_type(node.children[0]), "a threadlocal")
         return
     if node.kind == "fn_decl" or node.kind == "impl_decl" or node.kind == "struct_decl":
         check_interface_value_types(node)
@@ -2284,7 +2301,7 @@ fn check_function_declaration(node: Node):
         if cn.kind == "param":
             pname := extract_binding_name(cn.value)
             if param_idx < fn_info.param_types.len():
-                define_binding_at(fn_scope, pname, fn_info.param_types[param_idx], cn.value.contains("mut"), child)
+                define_binding_at(fn_scope, pname, fn_info.param_types[param_idx], cn.value.contains(" mut"), child)
             note_fn_binding_name(pname, child)
             param_idx += 1
         elif cn.kind == "body":
@@ -3940,6 +3957,9 @@ fn collection_literal_coerces(value_idx: Int, target_tid: Int, scope_id: Int) ->
         # around it is the emitter's to build, which is what this records.
         optional_widened_arguments.insert(value_idx, true)
         return true
+    if node.kind == "list" and target_info.kind == "array":
+        note_literal_target(value_idx, target_tid)
+        return c_get_expr_type(value_idx) == target_tid or c_check_expr(value_idx, scope_id) == target_tid
     if node.kind == "list" and target_info.kind == "list":
         for child in node.children:
             if literal_element_coerces(child, target_info.inner, scope_id) == false:
@@ -4217,6 +4237,36 @@ fn check_global_target(target_idx: Int) -> Bool:
         return false
     return true
 
+# whether the variable with this name can be assigned from here.
+fn check_variable_target(target_idx: Int, scope_id: Int) -> Bool:
+    name := node_value(target_idx)
+    own_idx := own_binding_index(scope_id, name)
+    # a name that only other modules bind is reported where the target is checked
+    is_foreign := own_idx < 0 and lookup_binding_index(scope_id, name) >= 0
+    if not is_foreign and not binding_mutable_at(own_idx):
+        report_immutable(target_idx, binding_decl_node_at(own_idx))
+        return false
+    # a closure captures by value, so the write would land on its copy
+    # and never reach the variable outside. it used to be accepted and
+    # silently dropped.
+    if checker_lambda_scope >= 0 and binding_is_captured_past(scope_id, name, checker_lambda_scope):
+        report_error_with_fix("E269", "cannot assign to '" + name + "' inside a closure: a closure captures a copy, so the variable outside would not change", "return the new value from the closure, or keep the state in a struct field or a collection the closure can update")
+        return false
+    return true
+
+# whether the elements of a checked array can be assigned. an array is a value, so a store
+# into it changes the variable that has it.
+fn check_array_target(array_idx: Int, scope_id: Int) -> Bool:
+    node := get_node(array_idx)
+    if node.kind == "index":
+        return check_array_target(node.children[0], scope_id)
+    if node.kind == "ident":
+        return check_variable_target(array_idx, scope_id) and (not binding_is_module_level(scope_id, node.value) or check_global_target(array_idx))
+    if names_module_member(array_idx):
+        return check_global_target(array_idx)
+    refuse_target(array_idx)
+    return false
+
 fn check_assignment(node_idx: Int, scope_id: Int):
     node := get_node(node_idx)
     # node.value is the operator: "=", "+=", "-=", "*=", "/="
@@ -4232,24 +4282,15 @@ fn check_assignment(node_idx: Int, scope_id: Int):
         refuse_target(target_idx)
         return
     # check target mutability
-    if target_node.kind == "ident":
-        own_idx := own_binding_index(scope_id, target_node.value)
-        # a name that only other modules bind is reported where the target is checked
-        is_foreign := own_idx < 0 and lookup_binding_index(scope_id, target_node.value) >= 0
-        if not is_foreign and not binding_mutable_at(own_idx):
-            report_immutable(target_idx, binding_decl_node_at(own_idx))
-            return
-        # a closure captures by value, so the write would land on its copy
-        # and never reach the variable outside. it used to be accepted and
-        # silently dropped.
-        if checker_lambda_scope >= 0 and binding_is_captured_past(scope_id, target_node.value, checker_lambda_scope):
-            report_error_with_fix("E269", "cannot assign to '" + target_node.value + "' inside a closure: a closure captures a copy, so the variable outside would not change", "return the new value from the closure, or keep the state in a struct field or a collection the closure can update")
-            return
+    if target_node.kind == "ident" and not check_variable_target(target_idx, scope_id):
+        return
     mut target_type := c_check_expr(target_idx, scope_id)
     is_member := names_module_member(target_idx)
     if is_member and is_error_type(target_type):
         return
     if (is_member or (target_node.kind == "ident" and binding_is_module_level(scope_id, target_node.value))) and not check_global_target(target_idx):
+        return
+    if target_node.kind == "index" and is_array_type(c_get_expr_type(target_node.children[0])) and not check_array_target(target_node.children[0], scope_id):
         return
     # `s += x` on a string variable becomes `s = s + x`, which the emitter
     # already appends in place. a field or an element keeps the `+=`, so what
@@ -4828,7 +4869,7 @@ fn check_for_statement(node: Node, scope_id: Int):
         iter_info := get_type_info(iter_type)
         if iter_type == tid_string:
             elem_type = tid_string
-        elif iter_info.kind == "list":
+        elif iter_info.kind == "list" or iter_info.kind == "array":
             elem_type = iter_info.inner
         elif iter_info.kind == "map":
             elem_type = iter_info.key_type
@@ -4905,6 +4946,9 @@ pub fn c_check_expr(node_idx: Int, scope_id: Int) -> Int:
     else:
         result = check_expression_implementation(node_idx, scope_id)
     checker_restore_current_node(prev)
+    # a function can take an array, and only a call can name one that does
+    if node_idx != checking_direct_callee_idx and refuse_misplaced_array(node_idx, result):
+        result = TID_ERR
     c_set_expr_type(node_idx, result)
     return result
 
@@ -5003,12 +5047,12 @@ fn check_expression_implementation(node_idx: Int, scope_id: Int) -> Int:
             cn := get_node(child)
             if cn.kind == "interp_spec":
                 check_format_spec_numbers(child, cn.value)
-                spec_tid := c_check_expr(cn.children[0], scope_id)
+                spec_tid := read_as_list(cn.children[0], c_check_expr(cn.children[0], scope_id), scope_id)
                 if is_error_type(spec_tid) == false:
                     if type_supports_stringify(spec_tid) == false:
                         report_error("E219", "string interpolation requires a stringifiable value, got " + type_text(spec_tid))
             elif cn.kind != "lit":
-                expr_tid := c_check_expr(child, scope_id)
+                expr_tid := read_as_list(child, c_check_expr(child, scope_id), scope_id)
                 if is_error_type(expr_tid) == false:
                     if type_supports_stringify(expr_tid) == false:
                         report_error("E219", "string interpolation requires a stringifiable value, got " + type_text(expr_tid))
@@ -5047,6 +5091,8 @@ fn check_expression_implementation(node_idx: Int, scope_id: Int) -> Int:
         lambda_tid := check_lambda_expression(node_idx, node, scope_id)
         restore_locked_paths(saved_locked)
         return lambda_tid
+    if node.kind == "list" and is_array_type(literal_targets.get_default(node_idx, TID_ERR)):
+        return check_array_literal(node_idx, node, literal_targets[node_idx], scope_id)
     if (node.kind == "list" or node.kind == "map") and node.children.len() == 0:
         return type_empty_literal(node_idx)
     if node.kind == "list":
@@ -5190,6 +5236,8 @@ fn check_identifier(node_idx: Int, name: String, scope_id: Int) -> Int:
     tid := lookup_binding(scope_id, name)
     if tid >= 0:
         note_closure_capture(name, scope_id)
+        if checker_lambda_scope >= 0 and binding_is_captured_past(scope_id, name, checker_lambda_scope) and refuse_array(node_idx, tid, "a variable that a closure captures"):
+            return TID_ERR
         # the shared global scope holds every module's top-level names at
         # once and answers with whichever module registered the name
         # last. that is the wrong binding whenever another module
@@ -5355,6 +5403,7 @@ fn check_binary_expression(node: Node, scope_id: Int) -> Int:
     second := node.children[1 - first]
     if is_integer_literal(get_node(second)):
         note_integer_literal(second, first_type)
+    note_array_beside(second, first_type)
     second_type := c_check_expr(second, scope_id)
     left := if first == 0: first_type else: second_type
     right := if first == 0: second_type else: first_type
@@ -5780,6 +5829,8 @@ fn resolve_explicit_generic_type_arg(type_arg: Node) -> Int:
         base = check_explicit_generic_callee_name(type_arg)
     if base.len() == 0:
         return TID_ERR
+    if base == "Array":
+        return make_array_type(type_arg.children[0], type_arg.children.slice(1, type_arg.children.len()), resolve_explicit_type_arg(type_arg.children[1]), active_subst_params)
     mut args: List[Int] := []
     mut i := 1
     while i < type_arg.children.len():
@@ -5910,6 +5961,8 @@ fn check_function_call(node: Node, scope_id: Int) -> Int:
             if obj_node.kind == "ident":
                 if obj_node.value == "Channel":
                     return check_channel_constructor(callee_node, arg_indices, scope_id)
+                if obj_node.value == "Array":
+                    return check_array_constructor(callee_idx, arg_indices, scope_id)
         explicit_name := check_explicit_generic_callee_name(callee_node)
         if explicit_name.len() > 0 and has_generic_declaration(explicit_name):
             note_definition(checker_current_node_index(), get_generic_declaration_index(explicit_name))
@@ -6416,8 +6469,9 @@ fn check_assertion_equality(name: String, arg_indices: List[Int], scope_id: Int)
     if second_node.kind == "arg":
         if second_node.children.len() > 0:
             second_expr = second_node.children[0]
-    t1 := c_check_expr(first_expr, scope_id)
-    t2 := c_check_expr(second_expr, scope_id)
+    note_array_beside(second_expr, c_check_expr(first_expr, scope_id))
+    t1 := read_as_list(first_expr, c_get_expr_type(first_expr), scope_id)
+    t2 := read_as_list(second_expr, c_check_expr(second_expr, scope_id), scope_id)
     if is_error_type(t1) == false:
         if is_error_type(t2) == false:
             if t1 != t2 and types_structurally_equal(t1, t2) == false:
@@ -6793,6 +6847,8 @@ fn check_type_parameter_bounds(decl_node_idx: Int, subst_map: Map[String, Int]) 
             param_name := cn.value
             if subst_map.contains_key(param_name):
                 inferred_tid := subst_map[param_name]
+                if refuse_array(checker_current_node_index(), inferred_tid, "the type parameter '{param_name}'"):
+                    return false
                 type_name := get_type_name(inferred_tid)
                 # walk bound children (each is a type node for an interface)
                 for bound_idx in cn.children:
@@ -6961,6 +7017,8 @@ fn infer_generic_subst_from_type_node(type_idx: Int, actual_tid: Int, generic_pa
             if actual_info.kind == "list" and node.children.len() > 0:
                 return infer_generic_subst_from_type_node(node.children[0], actual_info.inner, generic_params)
             return true
+        if node.value == "Array":
+            return actual_info.kind != "array" or infer_generic_subst_from_type_node(node.children[0], actual_info.inner, generic_params)
         if node.value == "Set":
             if actual_info.kind == "set" and node.children.len() > 0:
                 return infer_generic_subst_from_type_node(node.children[0], actual_info.inner, generic_params)
@@ -8029,6 +8087,13 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
         result := check_set_method_call(method_name, recv_info, arg_indices, scope_id)
         if method_table_answered(result):
             return result
+
+    if recv_info.kind == "array":
+        if method_name == "len" or method_name == "to_list":
+            expect_no_arguments(method_name, arg_indices)
+            return if method_name == "len": TID_INT else: array_as_list_type(receiver_type)
+        report_error_with_fix("E209", type_text(receiver_type) + " has no method '" + method_name + "'", "call it on `to_list()`, which copies the elements into a list")
+        return TID_ERR
 
     # channel methods
     if recv_info.kind == "channel":
@@ -9110,6 +9175,11 @@ fn check_index_expression(node: Node, scope_id: Int) -> Int:
             report_error("E217", "list index must be integer, got " + type_text(idx_type))
             return TID_ERR
         return obj_info.inner
+    if obj_info.kind == "array":
+        if not is_integer_type(idx_type):
+            report_error("E217", "array index must be integer, got " + type_text(idx_type))
+            return TID_ERR
+        return if check_array_index(node.children[1], obj_type): obj_info.inner else: TID_ERR
     if obj_info.kind == "map":
         if idx_type != obj_info.key_type:
             report_error("E217", "map key type mismatch: expected " + type_text(obj_info.key_type) + ", got " + type_text(idx_type))
@@ -9490,6 +9560,7 @@ fn check_if_expr_tail(node: Node, start_idx: Int, init_result: Int, branch_exprs
                 econd := c_check_expr(cn.children[0], scope_id)
                 if is_error_type(econd) == false and econd != TID_BOOL:
                     report_error("E200", "condition must be Bool, got " + type_text(econd))
+                note_array_beside(cn.children[1], result_type)
                 etype := check_if_expr_branch(cn.children[1], scope_id)
                 if node_kind(cn.children[1]) != "block":
                     branch_exprs.push(cn.children[1])
@@ -9499,6 +9570,7 @@ fn check_if_expr_tail(node: Node, start_idx: Int, init_result: Int, branch_exprs
             if cn.children.len() >= 3:
                 elif_scope := create_scope(scope_id)
                 check_let_pattern(cn.children[0], cn.children[1], elif_scope, scope_id, "if let")
+                note_array_beside(cn.children[2], result_type)
                 etype := check_if_expr_branch(cn.children[2], elif_scope)
                 if node_kind(cn.children[2]) != "block":
                     branch_exprs.push(cn.children[2])
@@ -9506,6 +9578,7 @@ fn check_if_expr_tail(node: Node, start_idx: Int, init_result: Int, branch_exprs
                 result_type = merge_if_expr_branch_type(result_type, etype)
         else:
             # else branch
+            note_array_beside(child, result_type)
             etype := check_if_expr_branch(child, scope_id)
             if node_kind(child) != "block":
                 branch_exprs.push(child)
@@ -9564,7 +9637,7 @@ fn check_match_expression(node_idx: Int, scope_id: Int) -> Int:
     checking_tail_match_node = -1
     checking_tail_match_return_type = -1
     subject_type := c_check_expr(node.children[0], scope_id)
-    if is_error_type(subject_type):
+    if is_error_type(subject_type) or refuse_array(node.children[0], subject_type, "the value of a match"):
         checking_tail_match_node = saved_tail_node
         checking_tail_match_return_type = saved_tail_ret
         return TID_ERR
@@ -9586,6 +9659,7 @@ fn check_match_expression(node_idx: Int, scope_id: Int) -> Int:
             if catch_all_seen:
                 report_error_with_fix_at(child, "E205", "unreachable match arm: an earlier arm without a guard matches every value", "remove this arm, or move it above the catch-all arm")
             pattern_rejected = false
+            note_array_beside(arm_node.children[arm_node.children.len() - 1], result_type)
             arm_type := check_match_arm(arm_node, subject_type, scope_id, tail_expected)
             branch_exprs.push(last_branch_value_expr)
             branch_types.push(arm_type)
@@ -10363,7 +10437,7 @@ fn note_literal_target(value_idx: Int, target_tid: Int):
     if kind == "list" or kind == "map" or kind == "tuple":
         literal_targets.insert(value_idx, target_tid)
     node := get_node(value_idx)
-    if (kind == "list" or kind == "set") and (info.kind == "list" or info.kind == "set"):
+    if (kind == "list" or kind == "set") and (info.kind == "list" or info.kind == "array" or info.kind == "set"):
         for child in node.children:
             note_literal_target(child, info.inner)
     elif kind == "map" and info.kind == "map":
@@ -10449,6 +10523,42 @@ fn check_interface_element(value_idx: Int, iface_tid: Int, scope_id: Int):
     if interface_value_accepts(value_idx, actual, iface_tid):
         return
     report_error_at(value_idx, "E219", "element type mismatch: expected " + type_text(iface_tid) + ", got " + type_text(actual))
+
+# a literal takes the type of an array that it stands beside: the other side of `==`, or an
+# earlier branch.
+fn note_array_beside(value_idx: Int, beside_tid: Int):
+    if is_array_type(beside_tid):
+        note_literal_target(value_idx, beside_tid)
+
+# `[a, b, c]` where an array is wanted. it has the type of the array even when it was reported,
+# so that nothing is reported twice.
+fn check_array_literal(node_idx: Int, node: Node, array_tid: Int, scope_id: Int) -> Int:
+    info := get_type_info(array_tid)
+    if node.children.len() != info.length:
+        report_error_at(node_idx, "E200", "{type_text(array_tid)} has {info.length} elements, and this literal has {node.children.len()}")
+    for child in node.children:
+        tid := c_check_expr(child, scope_id)
+        if not reject_untyped_collection(child, tid, info.inner, scope_id, "E219", "element ") and not types_compatible(tid, info.inner):
+            report_error_at(child, "E219", "element type mismatch: expected {type_text(info.inner)}, got {type_text(tid)}")
+    return array_tid
+
+# `Array[T, N](value)`, an array that has the value in every element.
+fn check_array_constructor(callee_idx: Int, arg_indices: List[Int], scope_id: Int) -> Int:
+    callee := get_node(callee_idx)
+    parts := callee.children.slice(1, callee.children.len())
+    tid := make_array_type(callee_idx, parts, resolve_explicit_type_arg(parts[0]), active_subst_params)
+    if is_error_type(tid):
+        return TID_ERR
+    expect_one_typed_argument(type_text(tid), arg_indices, get_type_info(tid).inner, scope_id)
+    return tid
+
+# replace a checked array with a list of its elements, where the rest of the compiler
+# handles lists. `tid` is the type of the expression, and the result is the new one.
+fn read_as_list(idx: Int, tid: Int, scope_id: Int) -> Int:
+    if not is_array_type(tid):
+        return tid
+    wrap_node(idx, "method_call", "to_list")
+    return c_check_expr(idx, scope_id)
 
 fn check_list_expression(node: Node, scope_id: Int) -> Int:
     tid_err := lookup_type_id("<error>")
@@ -10804,6 +10914,7 @@ fn instantiate_generic_struct_type(decl_idx: Int, type_args: List[Int]) -> Int:
             field_mut.push(is_mut)
             if cn.children.len() > 0:
                 ftid := resolve_type_with_substitution_map(cn.children[0], generic_params, type_args)
+                refuse_array(cn.children[0], ftid, "a field")
                 field_types.push(ftid)
                 if cn.value.contains(" weak"):
                     check_weak_field(fname, ftid)
@@ -10847,6 +10958,7 @@ fn instantiate_generic_enum_type(decl_idx: Int, type_args: List[Int]) -> Int:
             mut vtypes: List[Int] := []
             for vc in cn.children:
                 vtypes.push(resolve_type_with_substitution_map(vc, generic_params, type_args))
+                refuse_array(vc, vtypes[vtypes.len() - 1], "the payload of a variant")
             variant_types.push(vtypes)
     set_type_info(tid, ti_enum(inst_name, variant_names, variant_types))
     generic_type_inst_depth -= 1

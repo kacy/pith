@@ -430,3 +430,34 @@ pub(super) fn emit_checked_int_div_or_mod(
     Ok(builder.block_params(done)[0])
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_product_with_a_comparison_is_a_select() {
+        let mut func = Function::new();
+        func.signature.params.push(AbiParam::new(types::I64));
+        func.signature.returns.push(AbiParam::new(types::I64));
+        let mut ctx = FunctionBuilderContext::new();
+        let mut b = FunctionBuilder::new(&mut func, &mut ctx);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let x = b.block_params(entry)[0];
+        let is_null = b.ins().icmp_imm(IntCC::Equal, x, 0);
+        let flag = b.ins().uextend(types::I64, is_null);
+        let choice = emit_product(&mut b, x, flag);
+        let product = emit_product(&mut b, choice, x);
+        b.ins().return_(&[product]);
+        b.seal_all_blocks();
+        b.finalize();
+
+        let opcode = |value| match func.dfg.value_def(value) {
+            ValueDef::Result(inst, _) => func.dfg.insts[inst].opcode(),
+            _ => Opcode::Nop,
+        };
+        assert_eq!(opcode(choice), Opcode::Select);
+        assert_eq!(opcode(product), Opcode::Imul);
+    }
+}

@@ -2291,6 +2291,13 @@ fn an_array_index_is_tested_only_when_the_ir_asks() {
 }
 
 #[test]
+fn an_array_in_a_struct_is_at_its_offset() {
+    let clif = with_array("array_field 3 2 16 40\narray_copy 1 3 40");
+    assert!(clif.contains("iadd_imm v"), "{clif}");
+    assert_eq!(clif.matches("load.i64 v").count(), 5, "{clif}");
+}
+
+#[test]
 fn a_long_array_is_copied_by_a_call() {
     let short = with_array("array ys 40\narray_addr 3 ys\narray_copy 3 1 40");
     let long = with_array("array ys 4096\narray zs 4096\narray_addr 3 ys\narray_addr 4 zs\narray_copy 3 4 4096");

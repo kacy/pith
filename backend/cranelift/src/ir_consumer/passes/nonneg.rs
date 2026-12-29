@@ -417,6 +417,7 @@ fn is_single_dest_ir_op(op: &str) -> bool {
             | "closure_stack"
             | "tuple_stack"
             | "array_addr"
+            | "array_field"
             | "array_at"
     )
 }

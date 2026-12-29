@@ -1,11 +1,13 @@
-//! Arrays whose length is part of their type: `array`, `array_addr`, `array_at`,
-//! `array_load`, `array_store` and `array_copy`.
+//! Arrays whose length is part of their type: `array`, `array_addr`, `array_field`,
+//! `array_at`, `array_load`, `array_store` and `array_copy`.
 //!
 //! A register with an array's address is not a word: it is in `array_addresses`
 //! alone, so an instruction that takes a word can't use it.
 
 use super::FuncLowerer;
-use crate::ir_consumer::instrumentation::{cached_data_gv, runtime_func_ref};
+use crate::ir_consumer::instrumentation::{
+    cached_data_gv, emit_sanitize_check, emit_struct_access_checks, runtime_func_ref,
+};
 use crate::ir_consumer::ir_values::{get_label, get_reg};
 use crate::CompileError;
 use cranelift::codegen::ir::{StackSlot, TrapCode};
@@ -76,6 +78,23 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
                 };
                 self.array_addresses.insert(parse_reg(reg, line, self.func_name)?, address);
             }
+            ["array_field", reg, object, offset, _] => {
+                let object = get_reg(&self.regs, object)?;
+                let offset = offset.parse().map_err(|_| self.array_error("a bad offset", line))?;
+                emit_struct_access_checks(
+                    self.codegen,
+                    &mut self.builder,
+                    &mut self.func_ref_cache,
+                    self.mctx.runtime_funcs,
+                    self.mctx.quarantine,
+                    self.mctx.sanitize,
+                    false,
+                    object,
+                    offset,
+                )?;
+                let address = self.builder.ins().iadd_imm(object, i64::from(offset));
+                self.array_addresses.insert(parse_reg(reg, line, self.func_name)?, address);
+            }
             ["array_at", reg, size, array, index, count, miss] => {
                 let size = parse_i64_operand(size, "array size", line, self.func_name)?;
                 let address = self.element_address(size, array, index, count, miss, line)?;
@@ -84,6 +103,7 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
             ["array_load", reg, kind, array, index, count, miss] => {
                 let (ty, signed) = element_type(kind).ok_or_else(|| self.array_error("a bad element kind", line))?;
                 let address = self.element_address(ty.bytes().into(), array, index, count, miss, line)?;
+                self.report_access(false, ty, address);
                 let element = self.builder.ins().load(ty, MemFlags::trusted(), address, 0);
                 let word = match ty {
                     types::I64 => element,
@@ -102,6 +122,7 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
                     types::F64 => self.builder.ins().bitcast(types::F64, MemFlags::new(), word),
                     _ => self.builder.ins().ireduce(ty, word),
                 };
+                self.report_access(true, ty, address);
                 self.builder.ins().store(MemFlags::trusted(), element, address, 0);
             }
             ["array_copy", to, from, size] => {
@@ -113,6 +134,14 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
             _ => return Err(self.array_error("a malformed array instruction", line)),
         }
         Ok(())
+    }
+
+    /// Tell the sanitizer of an access, when the build has one. Its hooks are for words.
+    fn report_access(&mut self, write: bool, ty: Type, address: Value) {
+        if ty.bytes() == 8 {
+            let hooks = self.mctx.sanitize;
+            emit_sanitize_check(self.codegen, &mut self.builder, &mut self.func_ref_cache, hooks, write, address, 0);
+        }
     }
 
     /// The address of an element, after the test that its index is one of the array's.

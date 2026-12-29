@@ -6,7 +6,7 @@
 # of re-walking every module AST four times.
 
 from ast import Node, add_node, get_node, unwrap_pub, binding_name, strip_generic_params, parse_import_spec, from_import_alias_receiver
-from checker import c_generic_node_tids, c_user_method
+from checker import c_generic_node_tids, c_text_method, c_user_method
 from checker_tables import c_get_expr_type, called_declaration, get_definition_of, is_interface_value_type
 from checker_methods import method_tid_key, has_method_declaration, get_method_declaration_index
 from driver import get_resolved_module_path
@@ -364,11 +364,9 @@ fn push_show_for_type(tid: Int, by_name: Bool, fns: ProgramFns, seen: Map[Int, B
         push_show_for_type(element, by_name, fns, seen, out)
     if info.kind != "struct":
         return
-    mut key := method_tid_key(tid, "show")
-    if not has_method_declaration(key):
-        key = strip_generic_params(get_type_name(tid)) + ".show"
-    if has_method_declaration(key):
-        out.push(get_method_declaration_index(key))
+    show_idx := c_text_method(tid)
+    if show_idx >= 0:
+        out.push(show_idx)
         return
     if by_name and get_type_name(tid).contains("[") and fns.methods_by_name.contains_key("show"):
         # a generic instance whose show() the name does not find

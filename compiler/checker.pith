@@ -5074,12 +5074,12 @@ fn check_expression_implementation(node_idx: Int, scope_id: Int) -> Int:
                 check_format_spec_numbers(child, cn.value)
                 spec_tid := c_check_expr(cn.children[0], scope_id)
                 if is_error_type(spec_tid) == false:
-                    if type_supports_stringify(spec_tid) == false:
+                    if not check_has_text(spec_tid):
                         report_error("E219", "string interpolation requires a stringifiable value, got " + type_text(spec_tid))
             elif cn.kind != "lit":
                 expr_tid := c_check_expr(child, scope_id)
                 if is_error_type(expr_tid) == false:
-                    if type_supports_stringify(expr_tid) == false:
+                    if not check_has_text(expr_tid):
                         report_error("E219", "string interpolation requires a stringifiable value, got " + type_text(expr_tid))
         return tid_string
     if node.kind == "if_expr":
@@ -5146,6 +5146,50 @@ fn check_expression_implementation(node_idx: Int, scope_id: Int) -> Int:
     if node.kind == "await":
         return check_await_expression(node, scope_id)
     return TID_ERR
+
+# whether a value of type `tid` has a text, for a place that makes it.
+fn check_has_text(tid: Int) -> Bool:
+    if not type_supports_stringify(tid):
+        return false
+    mut seen: Map[Int, Bool] := {}
+    queue_text_methods(tid, seen)
+    return true
+
+# queue the `show()` of each generic instance that the text of a value of type `tid` can
+# call. no call in the source names it.
+fn queue_text_methods(tid: Int, seen: Map[Int, Bool]):
+    if seen.contains_key(tid) or not type_supports_stringify(tid):
+        return
+    seen.insert(tid, true)
+    show_idx := c_text_method(tid)
+    if show_idx >= 0:
+        queue_dispatched_method(show_idx, tid)
+        return
+    info := get_type_info(tid)
+    for inner in [info.inner, info.key_type, info.value_type]:
+        queue_text_methods(inner, seen)
+    for inner in info.elements:
+        queue_text_methods(inner, seen)
+    for inner in info.field_types:
+        queue_text_methods(inner, seen)
+
+## the `show() -> String` that makes the text of a value of type `tid`, or -1. a method of
+## that name with another signature is like any other method.
+pub fn c_text_method(tid: Int) -> Int:
+    if tid < 0 or get_type_info(tid).kind != "struct":
+        return -1
+    decl_idx := c_user_method(tid, "show")
+    if decl_idx < 0:
+        return -1
+    decl_node := get_node(decl_idx)
+    owner_idx := generic_instance_decl_of(tid)
+    params := if owner_idx < 0: [] else: collect_generic_parameter_names(get_node(owner_idx))
+    args := generic_instance_args_of(tid)
+    saved := enter_signature_scope(decl_idx)
+    is_plain := not declaration_has_generic_params(decl_node) and collect_function_param_types_with_subst(decl_node, params, args).is_empty()
+    makes_text := collect_function_return_type_with_subst(decl_node, params, args) == TID_STRING
+    leave_signature_scope(saved)
+    return if is_plain and makes_text: decl_idx else: -1
 
 ## whether a value of type `tid` has a text, for a string that shows it.
 pub fn type_supports_stringify(tid: Int) -> Bool:
@@ -6541,6 +6585,8 @@ fn check_assertion_equality(name: String, arg_indices: List[Int], scope_id: Int)
         mut type_args: List[Int] := []
         type_args.push(t1)
         record_generic_call_subst(type_args)
+        # a failure shows both
+        check_has_text(t1)
     return TID_VOID
 
 fn call_arg_expr_index(arg_idx: Int) -> Int:
@@ -8435,7 +8481,7 @@ fn check_result_method_call(method: String, info: TypeInfo, args: List[Int], sco
     tid_string := lookup_type_id("String")
     if method == "to_string":
         expect_no_arguments(method, args)
-        if type_supports_stringify(info.inner) == false or type_supports_stringify(info.value_type) == false:
+        if not check_has_text(info.inner) or not check_has_text(info.value_type):
             report_error("E219", "result.to_string requires stringifiable ok and err values")
             return TID_ERR
         return tid_string

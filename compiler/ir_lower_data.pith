@@ -219,49 +219,18 @@ fn ir_string_interp_expr_part(expr_idx: Int, hooks: IrEmitHooks) -> Int:
         ir_opt_pair_consumed_idx = expr_idx
     mut part_r := hooks.emit_expr(expr_idx)
     ir_opt_pair_consumed_idx = saved_opt
-    part_type := ir_infer_type(expr_idx)
-    if part_type == "string":
-        return part_r
-    if part_type == "bool":
-        converted := ir_reg()
-        ir_emit_call1(converted, "bool_to_string", "string", part_r)
-        return converted
-    if part_type == "float":
-        converted := ir_reg()
-        ir_emit_call1(converted, "float_to_string", "string", part_r)
-        return converted
-    if part_type == "int":
-        converted := ir_reg()
-        if ir_is_unsigned_word(part_tid):
-            ir_emit_call1(converted, "uint_to_string", "string", part_r)
-        else:
-            ir_emit_call1(converted, "int_to_string", "string", part_r)
-        return converted
-    if part_tid >= 0:
-        part_info := get_type_info(part_tid)
-        if part_info.kind == "result":
-            # a fresh result box (a call's) dies once rendered, its payload
-            # with it: `"{parse_int(s)}"` leaked the box every time
-            text_r := ir_emit_result_value_to_string(part_r, part_tid)
-            ir_release_fresh_result_arg(expr_idx, part_r)
-            return text_r
-        if part_info.kind == "optional":
-            text_r := ir_emit_optional_value_to_string(part_r, part_tid)
-            # a fresh shell (a call result, a weak read) is the part's own
-            ir_release_owned_optional_operand(expr_idx, part_r)
-            return text_r
-        # a collection or struct part dies once rendered when nothing else
-        # holds it, like a call result (`"{names()}"`): before this every such
-        # part leaked. a borrowed one is left alone.
-        if part_info.kind == "list" or part_info.kind == "map" or part_info.kind == "set" or part_info.kind == "tuple":
-            text_r := ir_emit_stringify_value(part_r, part_tid)
-            ir_release_fresh_operand(expr_idx, part_r)
-            return text_r
-    if ir_displayable_struct_name(part_type).len() > 0:
-        text_r := ir_emit_display_struct(part_r, part_type, part_tid)
-        ir_release_owned_operand(expr_idx, part_r, part_type)
-        return text_r
-    return part_r
+    kind := get_type_info(part_tid).kind
+    text_r := ir_emit_stringify_value(part_r, part_tid)
+    # a part that nothing else holds, like the result of a call, dies once it is shown
+    if kind == "result":
+        ir_release_fresh_result_arg(expr_idx, part_r)
+    elif kind == "optional":
+        ir_release_owned_optional_operand(expr_idx, part_r)
+    elif kind == "list" or kind == "map" or kind == "set" or kind == "tuple":
+        ir_release_fresh_operand(expr_idx, part_r)
+    elif kind == "struct":
+        ir_release_owned_operand(expr_idx, part_r, ir_infer_type(expr_idx))
+    return text_r
 
 # --- string interpolation ---
 fn ir_string_interp_part_reg(child: Int, hooks: IrEmitHooks) -> Int:

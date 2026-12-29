@@ -1,6 +1,6 @@
 # checker_type_intern.pith — shared generic type interning
 
-from types import ti_list, ti_map, ti_set, ti_task, ti_channel, add_type_info, get_type_count, register_type_name, lookup_type_id, get_type_name, get_type_info
+from types import ti_array, ti_list, ti_map, ti_set, ti_task, ti_channel, add_type_info, get_type_count, register_type_name, lookup_type_id, get_type_name, get_type_info
 
 # interning keys must name the type unambiguously. display names print
 # unnamed composites bare ("List", "fn"), which once merged
@@ -16,6 +16,8 @@ fn intern_key_name(tid: Int) -> String:
     info := get_type_info(tid)
     if info.kind == "list":
         return "List[" + intern_key_name(info.inner) + "]"
+    if info.kind == "array":
+        return array_key_name(info.inner, info.length)
     if info.kind == "set":
         return "Set[" + intern_key_name(info.inner) + "]"
     if info.kind == "task":
@@ -70,6 +72,19 @@ pub fn intern_list_type(elem: Int) -> Int:
         register_type_name(name, tid)
         return tid
     return existing
+
+fn array_key_name(elem: Int, length: Int) -> String:
+    return "Array[{intern_key_name(elem)};{length}]"
+
+# the one type id for `Array[elem, length]`.
+pub fn intern_array_type(elem: Int, length: Int) -> Int:
+    name := array_key_name(elem, length)
+    existing := lookup_type_id(name)
+    if existing >= 0:
+        return existing
+    tid := add_type_info(ti_array(elem, length))
+    register_type_name(name, tid)
+    return tid
 
 # the one type id for `Set[elem]`, on the same contract as
 # intern_list_type: created on first use, shared afterwards. reached

@@ -3,11 +3,13 @@
 # numbers, Strings or Bytes, and each kind has its own functions.
 #
 # `add` and `contains` are called most. they call the search for a short text themselves, so
-# that they don't have to save registers for the one for a longer text.
+# that they don't have to save registers for the one for a longer text. a String comes to
+# them as its address, or as null, which has the length 0.
 
-from std.runtime.table import SHORT, TEXT, WORD, Table, clear_table, copy_numbers, copy_table, has_texts, new_table, remove_entry, seek_number, seek_short, seek_text, texts_of
+from std.runtime.table import SHORT, TEXT, WORD, Table, clear_table, copy_numbers, copy_table, has_texts, new_table, remove_entry, seek_long, seek_number, seek_short, seek_text, texts_of
 
 extern "pith":
+    fn pith_cstring_len(text: Pointer) -> Int
     fn pith_number_list(count: Int) -> List[Int]
     fn pith_list_words(numbers: List[Int]) -> Pointer
     fn pith_string_copy(start: Pointer, length: Int) -> String
@@ -37,13 +39,12 @@ pub fn set_add_int(set: Table, number: Int):
     seek_number(set, number, true)
 
 ## `set.add(text)`.
-pub fn set_add(set: Table, text: String):
-    start := unsafe text.pointer()
-    count := text.len()
+pub fn set_add(set: Table, text: Pointer):
+    count := unsafe pith_cstring_len(text)
     if count <= SHORT:
-        unsafe seek_short(set, start, count, true)
+        unsafe seek_short(set, text, count, true)
     else:
-        unsafe seek_text(set, start, count, true)
+        unsafe seek_long(set, text, count, true)
 
 ## `set.add(data)`.
 pub fn set_add_bytes(set: Table, data: Bytes):
@@ -51,19 +52,18 @@ pub fn set_add_bytes(set: Table, data: Bytes):
         unsafe seek_text(set, data.pointer(), data.len(), true)
     elif not set_contains_bytes(set, data):
         # the set keeps a String
-        set_add(set, unsafe pith_string_copy(data.pointer(), data.len()))
+        text := unsafe pith_string_copy(data.pointer(), data.len())
+        set_add(set, unsafe text.pointer())
 
 ## `set.contains(number)`.
 pub fn set_contains_int(set: Table, number: Int) -> Bool:
     return seek_number(set, number, false) >= 0
 
 ## `set.contains(text)`.
-pub fn set_contains(set: Table, text: String) -> Bool:
-    start := unsafe text.pointer()
-    count := text.len()
-    if count <= SHORT:
-        return (unsafe seek_short(set, start, count, false)) >= 0
-    return (unsafe seek_text(set, start, count, false)) >= 0
+pub fn set_contains(set: Table, text: Pointer) -> Bool:
+    count := unsafe pith_cstring_len(text)
+    slot := if count <= SHORT: unsafe seek_short(set, text, count, false) else: unsafe seek_long(set, text, count, false)
+    return slot >= 0
 
 ## `set.contains(data)`.
 pub fn set_contains_bytes(set: Table, data: Bytes) -> Bool:

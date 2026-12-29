@@ -7,6 +7,7 @@
 
 use super::with_bytes;
 use crate::collections::list::{with_list_mut_handle, ListTypeTag};
+use crate::strings::search::bits_of;
 
 /// How many bytes a mask is for.
 const BLOCK: usize = 64;
@@ -25,21 +26,7 @@ fn mask_of(block: &[u8; BLOCK], test: impl Fn(u8) -> bool) -> u64 {
     for (hit, &byte) in hits.iter_mut().zip(block) {
         *hit = if test(byte) { 0xff } else { 0 };
     }
-    let mut mask = 0;
-    #[cfg(target_arch = "x86_64")]
-    for (i, group) in hits.chunks_exact(16).enumerate() {
-        use std::arch::x86_64::{_mm_loadu_si128, _mm_movemask_epi8};
-        // SAFETY: a group has 16 bytes, and every x86-64 CPU has these instructions.
-        let bits = unsafe { _mm_movemask_epi8(_mm_loadu_si128(group.as_ptr().cast())) };
-        mask |= u64::from(bits as u16) << (i * 16);
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    for (i, word) in hits.chunks_exact(8).enumerate() {
-        let ones = u64::from_le_bytes(word.try_into().unwrap_or_default()) & 0x0101_0101_0101_0101;
-        // the product has the lowest bit of every byte in its highest byte
-        mask |= (ones.wrapping_mul(0x0102_0408_1020_4080) >> 56) << (i * 8);
-    }
-    mask
+    bits_of(&hits)
 }
 
 /// What a block has to know about the ones before it.

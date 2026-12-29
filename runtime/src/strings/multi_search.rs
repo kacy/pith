@@ -10,8 +10,11 @@
 use crate::bytes::{with_bytes, with_bytes3, with_bytes_obj};
 use crate::collections::list::{with_list_ref_handle, ListTypeTag};
 use crate::ffi_util::with_cstr_bytes;
-use crate::strings::search::find_any_byte;
 use crate::strings::substring::{find_from as find_exact_from, pair_second_offset_case};
+
+fn find_any_byte(text: &[u8], members: &[u8]) -> Option<usize> {
+    crate::strings::search::find_any_from(text, members, 0)
+}
 
 /// Return `(or_mask, target)` for branchless byte matching:
 /// - When `ascii_case && b.is_ascii_alphabetic()`, returns `(0x20, b | 0x20)` so

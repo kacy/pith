@@ -1,644 +1,359 @@
-//! Byte/substring search, SSE2/SWAR multi-byte scanning, prefix/suffix,
-//! padding, and string repetition builtins.
+//! The search for a part of a text, and for one of a few bytes, which looks at up to 64 places
+//! at once. `std/runtime/search.pith` has the search for several parts, and for letters in
+//! either case.
+//!
+//! LLVM makes the vector instructions out of plain loops, for whatever CPU the runtime is
+//! built for. On x86-64 each loop is there twice, and the second one is for AVX2.
 
 use crate::ffi_util::with_cstr_bytes2;
 
-fn index_of_impl(h_bytes: &[u8], n_bytes: &[u8]) -> i64 {
-    match crate::substring::find(h_bytes, n_bytes) {
-        Some(at) => at as i64,
-        None => -1,
-    }
+/// With fewer places than this, `memmem` is as fast as a pair, and a set of 8 bytes is as fast
+/// as a smaller one.
+const FEW_PLACES: usize = 32;
+
+/// How many places can have the pair without the part, before `memmem` does the rest. There
+/// can be one more for every 8 places.
+const WRONG_PLACES: usize = 64;
+
+/// A byte of `first`, and one of `second` that is `distance` bytes after it. Without `BOTH`
+/// the second doesn't matter. The members of a set are the first bytes of a word.
+#[derive(Clone, Copy)]
+struct Pair<const MEMBERS: usize, const BOTH: bool> {
+    first: u64,
+    second: u64,
+    distance: usize,
 }
 
-/// Byte offset of the first occurrence of needle in haystack, or -1. An
-/// empty needle is found at 0.
-///
-/// # Safety
-/// Both arguments must be null or valid null-terminated C strings
-#[no_mangle]
-pub unsafe extern "C" fn pith_cstring_index_of(haystack: *const i8, needle: *const i8) -> i64 {
-    // SAFETY: Both arguments are null or valid null-terminated C strings.
-    unsafe { with_cstr_bytes2(haystack, needle, index_of_impl) }.unwrap_or(-1)
+/// Whether a set has a byte. It looks at every member, since a loop with one way out is what
+/// LLVM can make vectors of.
+#[inline(always)]
+fn contains<const MEMBERS: usize>(set: u64, byte: u8) -> bool {
+    let mut found = false;
+    for &member in &set.to_le_bytes()[..MEMBERS] {
+        found |= member == byte;
+    }
+    found
 }
 
-/// Byte offset of the first occurrence of `needle` in `haystack` at or after
-/// `start`, or -1 when absent or out of bounds. Uses SIMD substring search.
-///
-/// # Safety
-/// Both string arguments must be null or valid null-terminated C strings.
-#[no_mangle]
-pub unsafe extern "C" fn pith_cstring_index_of_from(
-    haystack: *const i8,
-    needle: *const i8,
-    start: i64,
-) -> i64 {
-    // SAFETY: Both arguments are null or valid null-terminated C strings.
-    unsafe {
-        with_cstr_bytes2(haystack, needle, |h_bytes, n_bytes| {
-            let start_idx = start.max(0) as usize;
-            if n_bytes.is_empty() {
-                return if start_idx <= h_bytes.len() {
-                    start_idx as i64
-                } else {
-                    -1
-                };
-            }
-            crate::substring::find_from(h_bytes, n_bytes, start_idx)
-                .map_or(-1, |idx| idx as i64)
-        })
-    }
-    .unwrap_or(-1)
-}
-
-/// Byte offset of the first byte in `haystack` at or after `start` that equals
-/// any byte of `needles`, or -1 when absent. Uses SSE2/SWAR `find_any_byte`.
-///
-/// # Safety
-/// Both string arguments must be null or valid null-terminated C strings.
-#[no_mangle]
-pub unsafe extern "C" fn pith_cstring_index_of_any_from(
-    haystack: *const i8,
-    needles: *const i8,
-    start: i64,
-) -> i64 {
-    // SAFETY: Both arguments are null or valid null-terminated C strings.
-    unsafe {
-        with_cstr_bytes2(haystack, needles, |h_bytes, n_bytes| {
-            let start_idx = start.max(0) as usize;
-            if start_idx >= h_bytes.len() || n_bytes.is_empty() {
-                return -1;
-            }
-            find_any_byte(&h_bytes[start_idx..], n_bytes)
-                .map_or(-1, |rel| (start_idx + rel) as i64)
-        })
-    }
-    .unwrap_or(-1)
-}
-
-/// Offset of the first byte of `haystack` that equals any byte of `set`, or
-/// `None`. Uses AVX2/SSE2/SSSE3 on x86_64, NEON on AArch64, and SWAR / 256-bit
-/// bitset fallbacks for short haystacks and large sets.
-/// - `set.len() == 1`: delegates to `memchr`.
-/// - `set.len() in 2..=4`: unrolled vector equality (AVX2 64B, SSE2 16B, NEON 32B) + SWAR.
-/// - `set.len() in 5..=8`: 2-LUT nibble classifier (`lo_lut[b & 15] & hi_lut[b >> 4] != 0`,
-///   zero false positives since each byte receives a unique bit `1 << i`) via AVX2 `vpshufb`,
-///   SSSE3 `pshufb`, or NEON `vqtbl1q_u8`.
-/// - `set.len() > 8`: 256-bit `[u64; 4]` membership table.
-pub(crate) fn find_any_byte(haystack: &[u8], set: &[u8]) -> Option<usize> {
-    const LOW: u64 = 0x0101_0101_0101_0101;
-    const HIGH: u64 = 0x8080_8080_8080_8080;
-    match set.len() {
-        0 => return None,
-        1 => return crate::substring::find(haystack, set),
-        2..=4 => {}
-        5..=8 => {
-            #[cfg(target_arch = "x86_64")]
-            {
-                if haystack.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
-                    // SAFETY: AVX2 availability was just verified on this CPU,
-                    // `haystack.len() >= 32`, and `set.len()` is in `5..=8`.
-                    return unsafe { find_any_byte_lut_avx2(haystack, set) };
-                }
-                if haystack.len() >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
-                    // SAFETY: SSSE3 availability was just verified on this CPU,
-                    // `haystack.len() >= 16`, and `set.len()` is in `5..=8`.
-                    return unsafe { find_any_byte_lut_ssse3(haystack, set) };
-                }
-            }
-            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-            {
-                if haystack.len() >= 16 {
-                    // SAFETY: NEON is mandatory on all aarch64 targets, `haystack.len() >= 16`,
-                    // and `set.len()` is in `5..=8`.
-                    return unsafe { find_any_byte_lut_neon(haystack, set) };
-                }
-            }
-            return find_any_byte_bitset(haystack, set);
-        }
-        _ => return find_any_byte_bitset(haystack, set),
-    }
+/// The place of every byte that is 0xff, as bits. The others are 0. There are 8, 16, 32 or 64
+/// bytes.
+#[inline(always)]
+pub(crate) fn bits_of(hits: &[u8]) -> u64 {
+    let mut bits = 0;
     #[cfg(target_arch = "x86_64")]
-    {
-        if haystack.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 availability was just verified on this CPU, `haystack.len() >= 32`,
-            // and `set.len()` is in `2..=4`.
-            return unsafe { find_any_byte_avx2_impl(haystack, set) };
+    if hits.len() >= 16 {
+        for (i, group) in hits.chunks_exact(16).enumerate() {
+            use std::arch::x86_64::{_mm_loadu_si128, _mm_movemask_epi8};
+            // SAFETY: a group has 16 bytes, and every x86-64 CPU has these instructions.
+            let group = unsafe { _mm_movemask_epi8(_mm_loadu_si128(group.as_ptr().cast())) };
+            bits |= u64::from(group as u16) << (i * 16);
         }
-        if haystack.len() >= 16 {
-            return find_any_byte_sse2(haystack, set);
-        }
+        return bits;
     }
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    {
-        if haystack.len() >= 16 {
-            // SAFETY: NEON is mandatory on all aarch64 targets, `haystack.len() >= 16`,
-            // and `set.len()` is in `2..=4`.
-            return unsafe { find_any_byte_neon(haystack, set) };
-        }
+    for (i, word) in hits.chunks_exact(8).enumerate() {
+        let ones = u64::from_le_bytes(word.try_into().unwrap_or_default()) & 0x0101_0101_0101_0101;
+        // the product has the lowest bit of every byte in its highest byte
+        bits |= (ones.wrapping_mul(0x0102_0408_1020_4080) >> 56) << (i * 8);
     }
-    // unused slots repeat the first byte, so every set runs the same four
-    // tests with no loop over its length.
-    let mut splat = [LOW * set[0] as u64; 4];
-    for (slot, &b) in splat.iter_mut().zip(set) {
-        *slot = LOW * b as u64;
-    }
-    let hits = |w: u64| {
-        let mut hit = 0;
-        for s in splat {
-            let x = w ^ s;
-            hit |= x.wrapping_sub(LOW) & !x & HIGH;
+    bits
+}
+
+/// Fewer than 8 bytes, and zeros after them. It reads some of them twice, which takes fewer
+/// branches than one at a time.
+///
+/// # Safety
+/// There are `count` bytes to read at `start`.
+#[inline(always)]
+unsafe fn few_bytes(start: *const u8, count: usize) -> [u8; 8] {
+    // SAFETY: each read is inside of the `count` bytes.
+    let word = unsafe {
+        let byte = |at: usize| u64::from(*start.add(at)) << (at * 8);
+        let half = |at: usize| u64::from(start.add(at).cast::<u32>().read_unaligned().to_le()) << (at * 8);
+        match count {
+            4.. => half(0) | half(count - 4),
+            1.. => byte(0) | byte(count / 2) | byte(count - 1),
+            0 => 0,
         }
-        hit
     };
-    let mut words = haystack.chunks_exact(8);
-    let mut at = 0;
-    for word in &mut words {
-        let hit = hits(u64::from_le_bytes(word.try_into().unwrap_or([0; 8])));
-        if hit != 0 {
-            return Some(at + (hit.trailing_zeros() / 8) as usize);
+    word.to_le_bytes()
+}
+
+impl<const MEMBERS: usize, const BOTH: bool> Pair<MEMBERS, BOTH> {
+    /// The first of `N` places that has the pair. `there` has the bytes at the distance after
+    /// each place.
+    #[inline(always)]
+    fn find_in_block<const N: usize>(self, here: &[u8; N], there: &[u8; N]) -> Option<usize> {
+        let mut hits = [0; N];
+        let mut any = 0;
+        for i in 0..N {
+            let hit = contains::<MEMBERS>(self.first, here[i]) & (!BOTH | contains::<MEMBERS>(self.second, there[i]));
+            hits[i] = if hit { 0xff } else { 0 };
+            any |= hits[i];
         }
-        at += 8;
+        if any == 0 {
+            return None;
+        }
+        hits.chunks(32).enumerate().find_map(|(i, half)| {
+            let bits = bits_of(half);
+            (bits != 0).then(|| i * 32 + bits.trailing_zeros() as usize)
+        })
     }
-    let tail = words.remainder();
-    if tail.is_empty() {
+
+    /// The first of `count` places, in blocks of `N`. There are at least that many: the last
+    /// block starts early enough to be a whole one.
+    ///
+    /// # Safety
+    /// There are `count` bytes to read at `start`, and at `distance` bytes after it.
+    #[inline(always)]
+    unsafe fn find_in_blocks<const N: usize>(self, start: *const u8, count: usize) -> Option<usize> {
+        let last = count - N;
+        let mut at = 0;
+        loop {
+            // SAFETY: `at + N` is `count` at most.
+            let (here, there) = unsafe { (&*start.add(at).cast(), &*start.add(at + self.distance).cast()) };
+            if let Some(place) = self.find_in_block::<N>(here, there) {
+                return Some(at + place);
+            }
+            if at == last {
+                return None;
+            }
+            at = last.min(at + N);
+        }
+    }
+
+    /// The first of `count` places, which are 32 or more.
+    ///
+    /// # Safety
+    /// As for `find_in_blocks`.
+    #[inline(always)]
+    unsafe fn find_in_many(self, start: *const u8, count: usize) -> Option<usize> {
+        // SAFETY: the caller's promise.
+        unsafe {
+            if count >= 64 {
+                self.find_in_blocks::<64>(start, count)
+            } else {
+                self.find_in_blocks::<32>(start, count)
+            }
+        }
+    }
+
+    /// The first of `count` places, which are fewer than 32.
+    ///
+    /// # Safety
+    /// As for `find_in_blocks`.
+    #[inline(always)]
+    unsafe fn find_in_few(self, start: *const u8, count: usize) -> Option<usize> {
+        // SAFETY: the caller's promise.
+        unsafe {
+            match count {
+                16.. => self.find_in_blocks::<16>(start, count),
+                8.. => self.find_in_blocks::<8>(start, count),
+                _ => {
+                    let there = if BOTH { few_bytes(start.add(self.distance), count) } else { [0; 8] };
+                    self.find_in_block(&few_bytes(start, count), &there).filter(|&at| at < count)
+                }
+            }
+        }
+    }
+
+    /// The first of `count` places, with the best loop for this CPU.
+    ///
+    /// # Safety
+    /// As for `find_in_blocks`.
+    #[inline(always)]
+    unsafe fn first_place(self, start: *const u8, count: usize) -> Option<usize> {
+        let Pair { first, second, distance } = self;
+        // SAFETY: the caller's promise, and the CPU was asked for AVX2.
+        unsafe {
+            if count < FEW_PLACES {
+                return self.find_in_few(start, count);
+            }
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                return find_with_avx2::<MEMBERS, BOTH>(start, count, distance, first, second);
+            }
+            find_with_baseline::<MEMBERS, BOTH>(start, count, distance, first, second)
+        }
+    }
+}
+
+/// `find_in_many` for a CPU with AVX2. The pair is not one argument, because it would go
+/// through memory then.
+///
+/// # Safety
+/// As for `find_in_blocks`, and the CPU has AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn find_with_avx2<const MEMBERS: usize, const BOTH: bool>(start: *const u8, count: usize, distance: usize, first: u64, second: u64) -> Option<usize> {
+    // SAFETY: the caller's promise.
+    unsafe { Pair::<MEMBERS, BOTH> { first, second, distance }.find_in_many(start, count) }
+}
+
+/// `find_in_many` for any CPU.
+///
+/// # Safety
+/// As for `find_in_blocks`.
+#[inline(never)]
+unsafe fn find_with_baseline<const MEMBERS: usize, const BOTH: bool>(start: *const u8, count: usize, distance: usize, first: u64, second: u64) -> Option<usize> {
+    // SAFETY: the caller's promise.
+    unsafe { Pair::<MEMBERS, BOTH> { first, second, distance }.find_in_many(start, count) }
+}
+
+/// The first place at `start` or after it where a text has a part. An empty part is at `start`.
+#[inline(always)]
+pub(crate) fn find_from(text: &[u8], part: &[u8], start: usize) -> Option<usize> {
+    find(text.get(start..)?, part).map(|at| start + at)
+}
+
+#[inline(always)]
+fn find(text: &[u8], part: &[u8]) -> Option<usize> {
+    let last = match part {
+        [] => return Some(0),
+        [byte] => {
+            // SAFETY: `memchr` reads the text, and no more.
+            let found = unsafe { libc::memchr(text.as_ptr().cast(), i32::from(*byte), text.len()) };
+            return place_of(found, text);
+        }
+        _ => part.len() - 1,
+    };
+    if last >= text.len() {
         return None;
     }
-    // the last one to seven bytes. a haystack of eight or more is tested
-    // through its final eight bytes: the ones that overlap the word before
-    // were just found clean, so the lowest flag is still a real match. a
-    // shorter one is assembled into a word a byte at a time (a copy into a
-    // buffer would be a call, and reading the buffer back as a word stalls),
-    // and flags in the unused bytes are masked off.
-    let (word, base, live) = match haystack.last_chunk::<8>() {
-        Some(last) => (u64::from_le_bytes(*last), haystack.len() - 8, u64::MAX),
-        None => {
-            let mut word = 0;
-            for (i, &b) in tail.iter().enumerate() {
-                word |= (b as u64) << (8 * i);
-            }
-            (word, 0, u64::MAX >> (64 - 8 * tail.len()))
-        }
-    };
-    let hit = hits(word) & live;
-    if hit != 0 {
-        return Some(base + (hit.trailing_zeros() / 8) as usize);
-    }
-    None
-}
-
-/// `find_any_byte` with AVX2 for haystacks of 32 bytes or more and sets of
-/// 2 to 4 bytes: unrolled 64 bytes per step when available, then 32 bytes, and
-/// an overlapping final 32-byte window. Specializes 2/3/4-byte sets to avoid
-/// redundant compares and ORs on the common 2-byte case (e.g. `"`/`\`, `E`/`W`).
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-fn find_any_byte_avx2_impl(haystack: &[u8], set: &[u8]) -> Option<usize> {
-    use std::arch::x86_64::{
-        __m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_or_si256,
-        _mm256_set1_epi8,
-    };
-    let ptr = haystack.as_ptr();
-    let len = haystack.len();
-    let last = len - 32;
-    let n0 = _mm256_set1_epi8(set[0] as i8);
-    let n1 = _mm256_set1_epi8(set[1] as i8);
-    if set.len() == 2 {
-        let mut at = 0usize;
-        while at + 32 < last {
-            // SAFETY: `at + 32 < last = len - 32`, so both 32-byte loads stay in `haystack`.
-            let (m0, m1) = unsafe {
-                let b0 = _mm256_loadu_si256(ptr.add(at) as *const __m256i);
-                let b1 = _mm256_loadu_si256(ptr.add(at + 32) as *const __m256i);
-                (
-                    _mm256_or_si256(_mm256_cmpeq_epi8(b0, n0), _mm256_cmpeq_epi8(b0, n1)),
-                    _mm256_or_si256(_mm256_cmpeq_epi8(b1, n0), _mm256_cmpeq_epi8(b1, n1)),
-                )
-            };
-            if _mm256_movemask_epi8(_mm256_or_si256(m0, m1)) != 0 {
-                let h0 = _mm256_movemask_epi8(m0) as u32;
-                if h0 != 0 {
-                    return Some(at + h0.trailing_zeros() as usize);
-                }
-                let h1 = _mm256_movemask_epi8(m1) as u32;
-                return Some(at + 32 + h1.trailing_zeros() as usize);
-            }
-            at += 64;
-        }
-        while at < last {
-            // SAFETY: `at < last = len - 32`.
-            let m = unsafe {
-                let b = _mm256_loadu_si256(ptr.add(at) as *const __m256i);
-                _mm256_or_si256(_mm256_cmpeq_epi8(b, n0), _mm256_cmpeq_epi8(b, n1))
-            };
-            let hit = _mm256_movemask_epi8(m) as u32;
-            if hit != 0 {
-                return Some(at + hit.trailing_zeros() as usize);
-            }
-            at += 32;
-        }
-        // SAFETY: `last = len - 32`.
-        let m = unsafe {
-            let b = _mm256_loadu_si256(ptr.add(last) as *const __m256i);
-            _mm256_or_si256(_mm256_cmpeq_epi8(b, n0), _mm256_cmpeq_epi8(b, n1))
-        };
-        let hit = _mm256_movemask_epi8(m) as u32;
-        return if hit != 0 {
-            Some(last + hit.trailing_zeros() as usize)
-        } else {
-            None
-        };
-    }
-
-    let n2 = _mm256_set1_epi8(set[2] as i8);
-    let n3 = _mm256_set1_epi8(if set.len() >= 4 { set[3] } else { set[2] } as i8);
-    let four = set.len() >= 4;
-    let cmp32 = |block: __m256i| -> __m256i {
-        let a = _mm256_or_si256(_mm256_cmpeq_epi8(block, n0), _mm256_cmpeq_epi8(block, n1));
-        if four {
-            let b = _mm256_or_si256(_mm256_cmpeq_epi8(block, n2), _mm256_cmpeq_epi8(block, n3));
-            _mm256_or_si256(a, b)
-        } else {
-            _mm256_or_si256(a, _mm256_cmpeq_epi8(block, n2))
-        }
-    };
-    let mut at = 0usize;
-    while at + 32 < last {
-        // SAFETY: `at + 32 < last = len - 32`.
-        let (m0, m1) = unsafe {
-            let b0 = _mm256_loadu_si256(ptr.add(at) as *const __m256i);
-            let b1 = _mm256_loadu_si256(ptr.add(at + 32) as *const __m256i);
-            (cmp32(b0), cmp32(b1))
-        };
-        if _mm256_movemask_epi8(_mm256_or_si256(m0, m1)) != 0 {
-            let h0 = _mm256_movemask_epi8(m0) as u32;
-            if h0 != 0 {
-                return Some(at + h0.trailing_zeros() as usize);
-            }
-            let h1 = _mm256_movemask_epi8(m1) as u32;
-            return Some(at + 32 + h1.trailing_zeros() as usize);
-        }
-        at += 64;
-    }
-    while at < last {
-        // SAFETY: `at < last = len - 32`.
-        let hit = _mm256_movemask_epi8(cmp32(unsafe {
-            _mm256_loadu_si256(ptr.add(at) as *const __m256i)
-        })) as u32;
-        if hit != 0 {
-            return Some(at + hit.trailing_zeros() as usize);
-        }
-        at += 32;
-    }
-    // SAFETY: `last = len - 32`.
-    let hit = _mm256_movemask_epi8(cmp32(unsafe {
-        _mm256_loadu_si256(ptr.add(last) as *const __m256i)
-    })) as u32;
-    if hit != 0 {
-        return Some(last + hit.trailing_zeros() as usize);
-    }
-    None
-}
-
-/// `find_any_byte` for a haystack of sixteen bytes or more and a set of two to
-/// four: sixteen bytes per step, one compare per set byte. The last partial
-/// block is tested through the haystack's final sixteen bytes, and the ones
-/// that overlap the block before were just found clean.
-#[cfg(target_arch = "x86_64")]
-fn find_any_byte_sse2(haystack: &[u8], set: &[u8]) -> Option<usize> {
-    // SAFETY: SSE2 is part of the x86_64 baseline.
-    unsafe { find_any_byte_sse2_impl(haystack, set) }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "sse2")]
-fn find_any_byte_sse2_impl(haystack: &[u8], set: &[u8]) -> Option<usize> {
-    use std::arch::x86_64::{
-        __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8,
-    };
-    let mut needles = [_mm_set1_epi8(set[0] as i8); 4];
-    for (slot, &b) in needles.iter_mut().zip(set) {
-        *slot = _mm_set1_epi8(b as i8);
-    }
-    let hits = |at: usize| {
-        // SAFETY: Caller only passes `at <= haystack.len() - 16`, so 16 bytes lie inside `haystack`.
-        let block = unsafe { _mm_loadu_si128(haystack.as_ptr().add(at) as *const __m128i) };
-        let any = _mm_or_si128(
-            _mm_or_si128(_mm_cmpeq_epi8(block, needles[0]), _mm_cmpeq_epi8(block, needles[1])),
-            _mm_or_si128(_mm_cmpeq_epi8(block, needles[2]), _mm_cmpeq_epi8(block, needles[3])),
-        );
-        _mm_movemask_epi8(any) as u32
-    };
-    let last = haystack.len() - 16;
+    let places = text.len() - last;
+    // a last byte that is the same as the first says little in a row of that byte
+    let distance = if last > 1 && part[last] == part[0] { last - 1 } else { last };
+    let pair = Pair::<1, true> { first: u64::from(part[0]), second: u64::from(part[distance]), distance };
     let mut at = 0;
-    while at < last {
-        let hit = hits(at);
-        if hit != 0 {
-            return Some(at + hit.trailing_zeros() as usize);
+    let mut wrong_places = 0;
+    while places - at >= FEW_PLACES && wrong_places < WRONG_PLACES + at / 8 {
+        // SAFETY: the text has `last` bytes after the last of its places.
+        at += unsafe { pair.first_place(text.as_ptr().add(at), places - at) }?;
+        if text[at..].starts_with(part) {
+            return Some(at);
         }
-        at += 16;
+        at += 1;
+        wrong_places += 1;
     }
-    let hit = hits(last);
-    if hit != 0 {
-        return Some(last + hit.trailing_zeros() as usize);
-    }
-    None
+    let rest = &text[at..];
+    // SAFETY: `memmem` reads the rest and the part, and no more.
+    let found = unsafe { libc::memmem(rest.as_ptr().cast(), rest.len(), part.as_ptr().cast(), part.len()) };
+    place_of(found, text)
 }
 
+/// The place of what a C function found in a text, or none for null.
+fn place_of(found: *mut libc::c_void, text: &[u8]) -> Option<usize> {
+    (!found.is_null()).then(|| found as usize - text.as_ptr() as usize)
+}
+
+/// The first place at `start` or after it where a text has one of `members`.
 #[inline(always)]
-fn find_any_byte_bitset(haystack: &[u8], set: &[u8]) -> Option<usize> {
-    let mut table = [0u64; 4];
-    for &b in set {
-        table[(b >> 6) as usize] |= 1 << (b & 63);
-    }
-    haystack
-        .iter()
-        .position(|&b| (table[(b >> 6) as usize] >> (b & 63)) & 1 != 0)
+pub(crate) fn find_any_from(text: &[u8], members: &[u8], start: usize) -> Option<usize> {
+    let rest = text.get(start..)?;
+    let is_long = rest.len() >= FEW_PLACES;
+    let place = match members.len() {
+        0 => None,
+        1 => find(rest, members),
+        2 if is_long => find_member::<2>(members, rest),
+        2..=4 => find_member::<4>(members, rest),
+        5..=8 => find_member::<8>(members, rest),
+        _ => {
+            let mut is_member = [false; 256];
+            members.iter().for_each(|&member| is_member[usize::from(member)] = true);
+            rest.iter().position(|&byte| is_member[usize::from(byte)])
+        }
+    };
+    place.map(|at| start + at)
 }
 
-/// Build 16-byte low/high nibble lookup tables assigning unique bit `1 << i` to
-/// each byte `set[i]` (`set.len() <= 8`). Because each byte owns a distinct bit,
-/// `lo_lut[b & 0x0F] & hi_lut[b >> 4] != 0` has zero false positives.
-#[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_endian = "little")))]
+/// The first place where a text has one of 2 to 8 members.
 #[inline(always)]
-fn build_nibble_luts(set: &[u8]) -> ([u8; 16], [u8; 16]) {
-    let mut lo = [0u8; 16];
-    let mut hi = [0u8; 16];
-    for (i, &b) in set.iter().take(8).enumerate() {
-        let bit = 1u8 << i;
-        lo[(b & 0x0F) as usize] |= bit;
-        hi[(b >> 4) as usize] |= bit;
-    }
-    (lo, hi)
+fn find_member<const MEMBERS: usize>(members: &[u8], text: &[u8]) -> Option<usize> {
+    let pair = Pair::<MEMBERS, false> { first: set_of(members), second: 0, distance: 0 };
+    // SAFETY: the whole text can be read, and there is no second byte.
+    unsafe { pair.first_place(text.as_ptr(), text.len()) }
 }
 
-/// `find_any_byte` with AVX2 2-LUT `vpshufb` for `set.len() in 5..=8` and `haystack.len() >= 32`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-fn find_any_byte_lut_avx2(haystack: &[u8], set: &[u8]) -> Option<usize> {
-    use std::arch::x86_64::{
-        __m128i, __m256i, _mm256_and_si256, _mm256_broadcastsi128_si256, _mm256_cmpeq_epi8,
-        _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_or_si256, _mm256_set1_epi8,
-        _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_srli_epi16, _mm256_testz_si256,
-        _mm_loadu_si128,
-    };
-    let (lo_arr, hi_arr) = build_nibble_luts(set);
-    // SAFETY: `lo_arr` and `hi_arr` are 16-byte stack arrays.
-    let (lo_tbl, hi_tbl) = unsafe {
-        (
-            _mm256_broadcastsi128_si256(_mm_loadu_si128(lo_arr.as_ptr() as *const __m128i)),
-            _mm256_broadcastsi128_si256(_mm_loadu_si128(hi_arr.as_ptr() as *const __m128i)),
-        )
-    };
-    let nib_mask = _mm256_set1_epi8(0x0F);
-    let zero = _mm256_setzero_si256();
-    let ptr = haystack.as_ptr();
-    let last = haystack.len() - 32;
-
-    let classify = |v: __m256i| -> __m256i {
-        let lo = _mm256_shuffle_epi8(lo_tbl, _mm256_and_si256(v, nib_mask));
-        let hi = _mm256_shuffle_epi8(hi_tbl, _mm256_and_si256(_mm256_srli_epi16(v, 4), nib_mask));
-        _mm256_and_si256(lo, hi)
-    };
-
-    let mut at = 0usize;
-    while at + 32 < last {
-        // SAFETY: `at + 32 < last = len - 32`, so both 32-byte loads stay in `haystack`.
-        let (h0, h1) = unsafe {
-            let b0 = _mm256_loadu_si256(ptr.add(at) as *const __m256i);
-            let b1 = _mm256_loadu_si256(ptr.add(at + 32) as *const __m256i);
-            (classify(b0), classify(b1))
-        };
-        let any = _mm256_or_si256(h0, h1);
-        if _mm256_testz_si256(any, any) == 0 {
-            let m0 = !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(h0, zero)) as u32);
-            if m0 != 0 {
-                return Some(at + m0.trailing_zeros() as usize);
-            }
-            let m1 = !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(h1, zero)) as u32);
-            return Some(at + 32 + m1.trailing_zeros() as usize);
-        }
-        at += 64;
+/// A word with 2 to 8 members. It has the bytes at both ends, which are the same ones for a
+/// few members: then the first 2 or 4 bytes of the word have all of them.
+#[inline(always)]
+fn set_of(members: &[u8]) -> u64 {
+    if let (Some(&head), Some(&tail)) = (members.first_chunk(), members.last_chunk()) {
+        return u64::from(u32::from_le_bytes(head)) | u64::from(u32::from_le_bytes(tail)) << 32;
     }
-    while at < last {
-        // SAFETY: `at < last = len - 32`, so a 32-byte load stays in `haystack`.
-        let h = classify(unsafe { _mm256_loadu_si256(ptr.add(at) as *const __m256i) });
-        let m = !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(h, zero)) as u32);
-        if m != 0 {
-            return Some(at + m.trailing_zeros() as usize);
-        }
-        at += 32;
-    }
-    // SAFETY: `last = len - 32`, so the final overlapping 32-byte load stays in `haystack`.
-    let h = classify(unsafe { _mm256_loadu_si256(ptr.add(last) as *const __m256i) });
-    let m = !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(h, zero)) as u32);
-    if m != 0 {
-        return Some(last + m.trailing_zeros() as usize);
-    }
-    None
+    let last = u64::from(members[members.len() - 1]);
+    u64::from(members[0]) | u64::from(members[1]) << 8 | (last | last << 8) * 0x0001_0001_0001_0000
 }
 
-/// `find_any_byte` with SSSE3 2-LUT `pshufb` for `set.len() in 5..=8` and `haystack.len() >= 16`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "ssse3")]
-fn find_any_byte_lut_ssse3(haystack: &[u8], set: &[u8]) -> Option<usize> {
-    use std::arch::x86_64::{
-        __m128i, _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
-        _mm_setzero_si128, _mm_shuffle_epi8, _mm_srli_epi16,
-    };
-    let (lo_arr, hi_arr) = build_nibble_luts(set);
-    // SAFETY: `lo_arr` and `hi_arr` are 16-byte stack arrays.
-    let (lo_tbl, hi_tbl) = unsafe {
-        (
-            _mm_loadu_si128(lo_arr.as_ptr() as *const __m128i),
-            _mm_loadu_si128(hi_arr.as_ptr() as *const __m128i),
-        )
-    };
-    let nib_mask = _mm_set1_epi8(0x0F);
-    let zero = _mm_setzero_si128();
-    let ptr = haystack.as_ptr();
-    let last = haystack.len() - 16;
-
-    let hit_mask = |at: usize| -> u32 {
-        // SAFETY: Caller passes `at <= haystack.len() - 16`, so 16 bytes stay inside `haystack`.
-        let v = unsafe { _mm_loadu_si128(ptr.add(at) as *const __m128i) };
-        let lo = _mm_shuffle_epi8(lo_tbl, _mm_and_si128(v, nib_mask));
-        let hi = _mm_shuffle_epi8(hi_tbl, _mm_and_si128(_mm_srli_epi16(v, 4), nib_mask));
-        let h = _mm_and_si128(lo, hi);
-        (!(_mm_movemask_epi8(_mm_cmpeq_epi8(h, zero)) as u32)) & 0xFFFF
-    };
-
-    let mut at = 0usize;
-    while at < last {
-        let m = hit_mask(at);
-        if m != 0 {
-            return Some(at + m.trailing_zeros() as usize);
-        }
-        at += 16;
-    }
-    let m = hit_mask(last);
-    if m != 0 {
-        return Some(last + m.trailing_zeros() as usize);
-    }
-    None
+/// A place for Pith, which has -1 for none.
+fn place_or_minus_one(place: Option<usize>) -> i64 {
+    place.map_or(-1, |at| at as i64)
 }
 
-/// Convert a 16-lane `0x00`/`0xFF` NEON mask into a 64-bit nibble mask (4 bits
-/// per lane, little-endian), so `trailing_zeros() / 4` gives the lowest set lane.
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-#[target_feature(enable = "neon")]
-#[inline]
-pub(crate) fn neon_movemask_nibble(mask_ff: std::arch::aarch64::uint8x16_t) -> u64 {
-    use std::arch::aarch64::{vget_lane_u64, vreinterpret_u64_u8, vreinterpretq_u16_u8, vshrn_n_u16};
-    let nibs = vshrn_n_u16(vreinterpretq_u16_u8(mask_ff), 4);
-    vget_lane_u64(vreinterpret_u64_u8(nibs), 0)
+/// The first place at `start` or after it where a text has a part, or -1. An empty part is at
+/// `start`.
+///
+/// # Safety
+/// `text` and `part` are null or strings.
+#[no_mangle]
+pub unsafe extern "C" fn pith_cstring_index_of_from(text: *const i8, part: *const i8, start: i64) -> i64 {
+    // SAFETY: the caller's promise.
+    let place = unsafe { with_cstr_bytes2(text, part, |text, part| find_from(text, part, start.max(0) as usize)) };
+    place_or_minus_one(place.flatten())
 }
 
-/// `find_any_byte` with AArch64 NEON for `set.len() in 2..=4` and `haystack.len() >= 16`:
-/// 32-byte unrolled `vceqq_u8` + `vorrq_u8` + `vmaxvq_u8` fast reject.
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-#[target_feature(enable = "neon")]
-fn find_any_byte_neon(haystack: &[u8], set: &[u8]) -> Option<usize> {
-    use std::arch::aarch64::{uint8x16_t, vceqq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vorrq_u8};
-    let ptr = haystack.as_ptr();
-    let last = haystack.len() - 16;
-    let n0 = vdupq_n_u8(set[0]);
-    let n1 = vdupq_n_u8(set[1]);
-    let n2 = if set.len() >= 3 { vdupq_n_u8(set[2]) } else { n1 };
-    let n3 = if set.len() >= 4 { vdupq_n_u8(set[3]) } else { n2 };
-    let slen = set.len();
+/// The first place at `start` or after it where a text has a byte of `members`, or -1.
+///
+/// # Safety
+/// `text` and `members` are null or strings.
+#[no_mangle]
+pub unsafe extern "C" fn pith_cstring_index_of_any_from(text: *const i8, members: *const i8, start: i64) -> i64 {
+    // SAFETY: the caller's promise.
+    let place = unsafe { with_cstr_bytes2(text, members, |text, members| find_any_from(text, members, start.max(0) as usize)) };
+    place_or_minus_one(place.flatten())
+}
 
-    let cmp16 = |b: uint8x16_t| -> uint8x16_t {
-        let a = vorrq_u8(vceqq_u8(b, n0), vceqq_u8(b, n1));
-        if slen == 2 {
-            a
-        } else if slen == 3 {
-            vorrq_u8(a, vceqq_u8(b, n2))
+/// The first of `count` places from `start` on that has a byte of `first`, and a byte of
+/// `second` at `distance` bytes after it, or -1. A set is the 8 bytes of a word. It is faster
+/// with 1, 2 or 4 bytes that repeat until the word is full.
+///
+/// # Safety
+/// There are `count` bytes to read at `start`, and at `distance` bytes after it.
+#[no_mangle]
+pub unsafe extern "C" fn pith_find_pair(start: *const u8, count: i64, distance: i64, first: u64, second: u64) -> i64 {
+    let (count, distance) = (count as usize, distance as usize);
+    let repeats_after = |bytes: u32| [first, second].iter().all(|set| set.rotate_right(bytes * 8) == *set);
+    // SAFETY: the caller's promise.
+    let place = unsafe {
+        if count < FEW_PLACES {
+            Pair::<8, true> { first, second, distance }.first_place(start, count)
+        } else if repeats_after(1) {
+            Pair::<1, true> { first, second, distance }.first_place(start, count)
+        } else if repeats_after(2) {
+            Pair::<2, true> { first, second, distance }.first_place(start, count)
+        } else if repeats_after(4) {
+            Pair::<4, true> { first, second, distance }.first_place(start, count)
         } else {
-            vorrq_u8(a, vorrq_u8(vceqq_u8(b, n2), vceqq_u8(b, n3)))
+            Pair::<8, true> { first, second, distance }.first_place(start, count)
         }
     };
-
-    let mut at = 0usize;
-    while at + 16 < last {
-        // SAFETY: `at + 16 < last = len - 16`, so both 16-byte loads stay in `haystack`.
-        let (b0, b1) = unsafe { (vld1q_u8(ptr.add(at)), vld1q_u8(ptr.add(at + 16))) };
-        let (m0, m1) = (cmp16(b0), cmp16(b1));
-        if vmaxvq_u8(vorrq_u8(m0, m1)) != 0 {
-            let h0 = neon_movemask_nibble(m0);
-            if h0 != 0 {
-                return Some(at + (h0.trailing_zeros() / 4) as usize);
-            }
-            let h1 = neon_movemask_nibble(m1);
-            return Some(at + 16 + (h1.trailing_zeros() / 4) as usize);
-        }
-        at += 32;
-    }
-    while at < last {
-        // SAFETY: `at < last = len - 16`.
-        let m = cmp16(unsafe { vld1q_u8(ptr.add(at)) });
-        if vmaxvq_u8(m) != 0 {
-            let h = neon_movemask_nibble(m);
-            return Some(at + (h.trailing_zeros() / 4) as usize);
-        }
-        at += 16;
-    }
-    // SAFETY: `last = len - 16`.
-    let m = cmp16(unsafe { vld1q_u8(ptr.add(last)) });
-    if vmaxvq_u8(m) != 0 {
-        let h = neon_movemask_nibble(m);
-        return Some(last + (h.trailing_zeros() / 4) as usize);
-    }
-    None
+    place_or_minus_one(place)
 }
 
-/// `find_any_byte` with AArch64 NEON 2-LUT `vqtbl1q_u8` for `set.len() in 5..=8` and `haystack.len() >= 16`.
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-#[target_feature(enable = "neon")]
-fn find_any_byte_lut_neon(haystack: &[u8], set: &[u8]) -> Option<usize> {
-    use std::arch::aarch64::{
-        uint8x16_t, vandq_u8, vceqzq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vmvnq_u8, vorrq_u8,
-        vqtbl1q_u8, vshrq_n_u8,
-    };
-    let (lo_arr, hi_arr) = build_nibble_luts(set);
-    // SAFETY: `lo_arr` and `hi_arr` are 16-byte stack arrays.
-    let (lo_tbl, hi_tbl) = unsafe { (vld1q_u8(lo_arr.as_ptr()), vld1q_u8(hi_arr.as_ptr())) };
-    let nib_mask = vdupq_n_u8(0x0F);
-    let ptr = haystack.as_ptr();
-    let last = haystack.len() - 16;
+// A compiler from before `std/runtime/text.pith` had these methods calls the functions below.
 
-    let classify = |v: uint8x16_t| -> uint8x16_t {
-        let lo = vqtbl1q_u8(lo_tbl, vandq_u8(v, nib_mask));
-        let hi = vqtbl1q_u8(hi_tbl, vshrq_n_u8(v, 4));
-        vandq_u8(lo, hi)
-    };
-
-    let mut at = 0usize;
-    while at + 16 < last {
-        // SAFETY: `at + 16 < last = len - 16`.
-        let (b0, b1) = unsafe { (vld1q_u8(ptr.add(at)), vld1q_u8(ptr.add(at + 16))) };
-        let (h0, h1) = (classify(b0), classify(b1));
-        if vmaxvq_u8(vorrq_u8(h0, h1)) != 0 {
-            if vmaxvq_u8(h0) != 0 {
-                let m0 = neon_movemask_nibble(vmvnq_u8(vceqzq_u8(h0)));
-                return Some(at + (m0.trailing_zeros() / 4) as usize);
-            }
-            let m1 = neon_movemask_nibble(vmvnq_u8(vceqzq_u8(h1)));
-            return Some(at + 16 + (m1.trailing_zeros() / 4) as usize);
-        }
-        at += 32;
-    }
-    while at < last {
-        // SAFETY: `at < last = len - 16`.
-        let h = classify(unsafe { vld1q_u8(ptr.add(at)) });
-        if vmaxvq_u8(h) != 0 {
-            let m = neon_movemask_nibble(vmvnq_u8(vceqzq_u8(h)));
-            return Some(at + (m.trailing_zeros() / 4) as usize);
-        }
-        at += 16;
-    }
-    // SAFETY: `last = len - 16`.
-    let h = classify(unsafe { vld1q_u8(ptr.add(last)) });
-    if vmaxvq_u8(h) != 0 {
-        let m = neon_movemask_nibble(vmvnq_u8(vceqzq_u8(h)));
-        return Some(last + (m.trailing_zeros() / 4) as usize);
-    }
-    None
-}
-
-#[inline(always)]
-fn index_of_any_impl(h_bytes: &[u8], set_bytes: &[u8]) -> i64 {
-    match find_any_byte(h_bytes, set_bytes) {
-        Some(at) => at as i64,
-        None => -1,
-    }
-}
-
-/// Byte offset of the first byte of `haystack` that is any of the bytes of
-/// `set`, or -1. One pass, where a `contains` per byte walks the string once
-/// for each. The set is read as bytes, so it is meant for ascii delimiters.
-///
-/// # Safety
-/// Both arguments must be null or valid null-terminated C strings
 #[no_mangle]
-pub unsafe extern "C" fn pith_cstring_index_of_any(haystack: *const i8, set: *const i8) -> i64 {
-    // SAFETY: Both arguments are null or valid null-terminated C strings.
-    unsafe { with_cstr_bytes2(haystack, set, index_of_any_impl) }.unwrap_or(-1)
+pub unsafe extern "C" fn pith_cstring_index_of(a: *const i8, b: *const i8) -> i64 {
+    unsafe { pith_cstring_index_of_from(a, b, 0) }
 }
 
-#[inline(always)]
-fn contains_impl(h_bytes: &[u8], n_bytes: &[u8]) -> i64 {
-    i64::from(crate::substring::find(h_bytes, n_bytes).is_some())
-}
-
-/// 1 when needle occurs in haystack, else 0. An empty needle is contained
-/// in every string.
-///
-/// # Safety
-/// Both arguments must be null or valid null-terminated C strings
 #[no_mangle]
-pub unsafe extern "C" fn pith_cstring_contains(haystack: *const i8, needle: *const i8) -> i64 {
-    // SAFETY: Both arguments are null or valid null-terminated C strings.
-    unsafe { with_cstr_bytes2(haystack, needle, contains_impl) }.unwrap_or(0)
+pub unsafe extern "C" fn pith_cstring_contains(a: *const i8, b: *const i8) -> i64 {
+    unsafe { i64::from(pith_cstring_index_of_from(a, b, 0) >= 0) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pith_cstring_index_of_any(a: *const i8, b: *const i8) -> i64 {
+    unsafe { pith_cstring_index_of_any_from(a, b, 0) }
 }
 
 #[no_mangle]
@@ -659,162 +374,86 @@ pub unsafe extern "C" fn pith_cstring_ends_with(s: *const i8, suffix: *const i8)
 mod tests {
     use super::*;
 
-    /// The word-at-a-time search has to agree with the obvious loop for every
-    /// set size, match position and tail length, including the bytes whose
-    /// neighbours make the zero-byte test over-report (a 0x01 above a match).
+    /// Texts of a few different bytes, so that every kind of place comes up often.
+    struct Texts(u32);
+
+    impl Texts {
+        fn below(&mut self, limit: usize) -> usize {
+            self.0 = self.0.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (self.0 >> 16) as usize % limit
+        }
+
+        fn text(&mut self, count: usize, kinds: usize) -> Vec<u8> {
+            (0..count).map(|_| self.below(kinds) as u8 ^ 0x80).collect()
+        }
+    }
+
     #[test]
-    fn find_any_byte_matches_a_byte_loop() {
-        let naive = |h: &[u8], set: &[u8]| h.iter().position(|b| set.contains(b));
-        let sets: [&[u8]; 6] = [b"", b",", b",\"", b",\"\n", b"\x00\x01\x80\xff", b",;:|\t\n"];
-        let mut state = 0x2545_f491_4f6c_dd1du64;
-        for len in 0..165 {
-            let trials = if len < 70 { 150 } else { 40 };
-            for _ in 0..trials {
-                let hay: Vec<u8> = (0..len)
-                    .map(|_| {
-                        state ^= state << 13;
-                        state ^= state >> 7;
-                        state ^= state << 17;
-                        // a small alphabet, so the sets match often
-                        b"ab,\"\n\x00\x01\x02\x80\xff;x"[(state % 12) as usize]
-                    })
-                    .collect();
-                for set in sets {
-                    assert_eq!(find_any_byte(&hay, set), naive(&hay, set), "{hay:?} {set:?}");
-                    #[cfg(target_arch = "x86_64")]
-                    if hay.len() >= 16 && (2..=4).contains(&set.len()) {
-                        assert_eq!(find_any_byte_sse2(&hay, set), naive(&hay, set));
-                    }
+    fn every_block_size_and_set_size_agrees_with_a_simple_loop() {
+        let mut texts = Texts(1);
+        let mut found = 0;
+        for round in 0..30_000 {
+            let kinds = [3, 40, 256][round % 3];
+            let (distance, count, size) = (texts.below(20), texts.below(200), 2 + texts.below(7));
+            let text = texts.text(count + distance, kinds);
+            let (mut first, mut second) = (texts.text(size, kinds), texts.text(size, kinds));
+            if texts.below(4) == 0 {
+                first = vec![first[0]; 2];
+                second = vec![second[0]; 2];
+            }
+            let expected = (0..count).find(|&at| first.contains(&text[at]) && second.contains(&text[at + distance]));
+            let (one, other) = (set_of(&first), set_of(&second));
+            // SAFETY: the text has `distance` bytes after the last place.
+            unsafe {
+                assert_eq!(pith_find_pair(text.as_ptr(), count as i64, distance as i64, one, other), place_or_minus_one(expected), "{text:?} {first:?} {second:?} {distance}");
+                if count >= FEW_PLACES {
+                    assert_eq!(find_with_baseline::<8, true>(text.as_ptr(), count, distance, one, other), expected);
                 }
             }
+            found += usize::from(expected.is_some());
         }
-        unsafe {
-            let hay = b"plain,field\0".as_ptr() as *const i8;
-            assert_eq!(pith_cstring_index_of_any(hay, b"\"\n,\0".as_ptr() as *const i8), 5);
-            assert_eq!(pith_cstring_index_of_any(hay, b";\0".as_ptr() as *const i8), -1);
-            assert_eq!(pith_cstring_index_of_any(hay, b"\0".as_ptr() as *const i8), -1);
-            assert_eq!(pith_cstring_index_of_any(std::ptr::null(), hay), -1);
-        }
+        assert!((5_000..25_000).contains(&found), "{found} of the texts have the pair");
     }
 
     #[test]
-    fn cstring_search_callers_handle_null_and_invalid_utf8() {
-        let invalid = [0xffu8, 0x00];
-        let ptr = invalid.as_ptr() as *const i8;
-
-        unsafe {
-            assert_eq!(pith_cstring_index_of(std::ptr::null(), ptr), -1);
-            assert_eq!(pith_cstring_contains(ptr, b"x\0".as_ptr() as *const i8), 0);
+    fn a_part_and_a_set_agree_with_a_simple_loop() {
+        let mut texts = Texts(2);
+        let mut found = 0;
+        for round in 0..60_000 {
+            let kinds = [2, 5, 256][round % 3];
+            let (count, size, start) = (texts.below(300), texts.below(12), texts.below(100));
+            let text = texts.text(count, kinds);
+            let part = if texts.below(2) == 0 || count < 100 { texts.text(size, kinds) } else { text[count - size..].to_vec() };
+            let expected = (start..=count).find(|&at| text[at..].starts_with(&part));
+            let expected_any = (start..count).find(|&at| part.contains(&text[at]));
+            assert_eq!(find_from(&text, &part, start), expected, "{text:?} {part:?} {start}");
+            assert_eq!(find_any_from(&text, &part, start), expected_any, "{text:?} {part:?} {start}");
+            found += usize::from(expected.is_some());
         }
-    }
-
-    fn index_of(haystack: &str, needle: &str) -> i64 {
-        let h = std::ffi::CString::new(haystack).unwrap();
-        let n = std::ffi::CString::new(needle).unwrap();
-        unsafe { pith_cstring_index_of(h.as_ptr(), n.as_ptr()) }
-    }
-
-    fn contains(haystack: &str, needle: &str) -> i64 {
-        let h = std::ffi::CString::new(haystack).unwrap();
-        let n = std::ffi::CString::new(needle).unwrap();
-        unsafe { pith_cstring_contains(h.as_ptr(), n.as_ptr()) }
+        assert!((10_000..50_000).contains(&found), "{found} of the texts have the part");
     }
 
     #[test]
-    fn index_of_and_contains_edge_cases() {
-        assert_eq!(index_of("", ""), 0);
-        assert_eq!(index_of("abc", ""), 0);
-        assert_eq!(contains("", ""), 1);
-        assert_eq!(contains("abc", ""), 1);
-        assert_eq!(index_of("", "a"), -1);
-        assert_eq!(index_of("ab", "abc"), -1);
-        assert_eq!(contains("ab", "abc"), 0);
-        assert_eq!(index_of("needle in a haystack", "needle"), 0);
-        assert_eq!(index_of("a haystack ends in a needle", "needle"), 21);
-        assert_eq!(index_of("abc", "abc"), 0);
-        assert_eq!(index_of("abc", "c"), 2);
-        assert_eq!(contains("abc", "c"), 1);
-        assert_eq!(index_of("aaaaaaab", "ab"), 6);
-        assert_eq!(index_of("aaaaaaaa", "ab"), -1);
-        assert_eq!(index_of("aaaa", "aa"), 0);
-        assert_eq!(contains("aaaaaaaa", "ab"), 0);
-        assert_eq!(index_of("abcabd", "abd"), 3);
-        assert_eq!(index_of("ababac", "abac"), 2);
-        assert_eq!(index_of("ababab", "abac"), -1);
-        assert_eq!(contains("xxabcxxabcdxx", "abcd"), 1);
-        assert_eq!(index_of("héllo wörld", "ö"), 8);
-        assert_eq!(index_of("héllo wörld", "wörld"), 7);
-        assert_eq!(contains("héllo wörld", "ü"), 0);
+    fn a_part_that_almost_matches_everywhere_is_found() {
+        // more wrong places than the pair allows, so `memmem` does the rest
+        let mut text = b"aabaaaab".repeat(400);
+        text.extend_from_slice(b"aabbaaab");
+        assert_eq!(find(&text, b"aabbaaab"), Some(3200));
+        assert_eq!(find(&text, b"aabbbaab"), None);
+        assert_eq!(find(&[b'a'; 5000], b"aaaab"), None);
+        assert_eq!(find(&[0; 100], &[0; 100]), Some(0));
     }
 
     #[test]
-    fn cstring_index_of_from_and_any_from_cover_simd_and_edges() {
-        let hay = c"0123456789abcdef0123456789abcdef_ERROR_middle_WARN_tail_FATAL".as_ptr();
+    fn a_null_string_has_nothing_and_a_negative_start_is_0() {
+        let text = c"0123456789abcdef_ERROR".as_ptr();
+        // SAFETY: each pointer is null or a string.
         unsafe {
-            assert_eq!(pith_cstring_index_of_from(hay, c"ERROR".as_ptr(), 0), 33);
-            assert_eq!(pith_cstring_index_of_from(hay, c"ERROR".as_ptr(), -10), 33);
-            assert_eq!(pith_cstring_index_of_from(hay, c"ERROR".as_ptr(), 33), 33);
-            assert_eq!(pith_cstring_index_of_from(hay, c"ERROR".as_ptr(), 34), -1);
-            assert_eq!(pith_cstring_index_of_from(hay, c"WARN".as_ptr(), 34), 46);
-            assert_eq!(pith_cstring_index_of_from(hay, c"".as_ptr(), 5), 5);
-            assert_eq!(pith_cstring_index_of_from(hay, c"".as_ptr(), 9999), -1);
+            assert_eq!(pith_cstring_index_of_from(text, c"ERROR".as_ptr(), -10), 17);
+            assert_eq!(pith_cstring_index_of_from(text, c"ERROR".as_ptr(), 9999), -1);
             assert_eq!(pith_cstring_index_of_from(std::ptr::null(), c"a".as_ptr(), 0), -1);
-
-            let starts = c"EWF".as_ptr();
-            assert_eq!(pith_cstring_index_of_any_from(hay, starts, 0), 33);
-            assert_eq!(pith_cstring_index_of_any_from(hay, starts, 34), 46);
-            assert_eq!(pith_cstring_index_of_any_from(hay, starts, 47), 56);
-            assert_eq!(pith_cstring_index_of_any_from(hay, starts, 57), -1);
-            assert_eq!(pith_cstring_index_of_any_from(hay, c"Z".as_ptr(), 0), -1);
-            assert_eq!(pith_cstring_index_of_any_from(hay, c"".as_ptr(), 0), -1);
-            assert_eq!(pith_cstring_index_of_any_from(hay, starts, 9999), -1);
-            assert_eq!(pith_cstring_index_of_any_from(std::ptr::null(), starts, 0), -1);
-        }
-    }
-
-    #[test]
-    fn find_any_byte_lut_5_to_8_sets_zero_false_positives_across_boundaries() {
-        let naive = |h: &[u8], set: &[u8]| h.iter().position(|b| set.contains(b));
-        let sets: [&[u8]; 5] = [
-            b"abcde",
-            b"{}[]:,",
-            b"\"\\{}[]:",
-            b"\x00\x1f\x22\x5c\x7b\x7d\x80\xff",
-            b"aa\x01\xfe\x7f\x80",
-        ];
-        // Exhaustively verify zero false positives across every byte value 0..=255
-        // for every 5..=8 byte set at all positions in 0..=140.
-        let all_bytes: Vec<u8> = (0u8..=255).collect();
-        for set in sets {
-            for start in 0..=255 {
-                let hay = &all_bytes[start..];
-                let expected = naive(hay, set);
-                assert_eq!(find_any_byte(hay, set), expected, "set={set:?} start={start}");
-                #[cfg(target_arch = "x86_64")]
-                if hay.len() >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
-                    assert_eq!(
-                        unsafe { find_any_byte_lut_ssse3(hay, set) },
-                        expected,
-                        "ssse3 set={set:?} start={start}"
-                    );
-                }
-            }
-            // No-match haystacks across 0..150 bytes containing bytes sharing low or high nibbles
-            // with `set` bytes (e.g. if 0x2C ',' and 0x7B '{' are in set, 0x2B '+' and 0x7C '|' share nibbles!).
-            let decoy: Vec<u8> = (0u8..=255).filter(|b| !set.contains(b)).collect();
-            for len in [0usize, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, decoy.len()] {
-                let hay = &decoy[..len];
-                assert_eq!(find_any_byte(hay, set), None, "decoy set={set:?} len={len}");
-                // Place a single real match at the first, middle, and last byte
-                if len > 0 {
-                    for &pos in &[0usize, len / 2, len - 1] {
-                        let mut mutated = hay.to_vec();
-                        mutated[pos] = set[set.len() - 1];
-                        assert_eq!(find_any_byte(&mutated, set), Some(pos), "hit set={set:?} len={len} pos={pos}");
-                    }
-                }
-            }
+            assert_eq!(pith_cstring_index_of_any_from(text, c"_E".as_ptr(), -10), 16);
+            assert_eq!(pith_cstring_index_of_any_from(std::ptr::null(), c"a".as_ptr(), 0), -1);
         }
     }
 }
-

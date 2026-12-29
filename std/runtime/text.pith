@@ -7,6 +7,7 @@ extern "pith":
     fn pith_string_copy(start: Pointer, length: Int) -> String
 
 extern "c":
+    fn memcmp(one: Pointer, other: Pointer, count: Int) -> Int32
     fn memcpy(to: Pointer, source: Pointer, count: Int) -> Pointer
     fn memset(memory: Pointer, byte: Int32, count: Int) -> Pointer
 
@@ -19,6 +20,31 @@ TOP_BITS := -9187201950435737472
 CASE_BITS := 0x2020202020202020
 
 LETTERS := 26
+
+# ---------------------------------------------------------------
+# looking
+# ---------------------------------------------------------------
+
+## `text.index_of(part)`: the first place that has the part, or -1. "" is at 0.
+pub fn string_index_of(text: String, part: String) -> Int:
+    return pith_cstring_index_of_from(text, part, 0)
+
+## `text.contains(part)`: whether the text has the part somewhere.
+pub fn string_contains(text: String, part: String) -> Bool:
+    return pith_cstring_index_of_from(text, part, 0) >= 0
+
+## `text.index_of_any(members)`: the first place that has a byte of `members`, or -1.
+pub fn string_index_of_any(text: String, members: String) -> Int:
+    return pith_cstring_index_of_any_from(text, members, 0)
+
+## `text.starts_with(prefix)`: whether the text has the prefix at its start.
+pub fn string_starts_with(text: String, prefix: String) -> Bool:
+    return prefix.len() <= text.len() and (unsafe memcmp(text.pointer(), prefix.pointer(), prefix.len())) == 0
+
+## `text.ends_with(suffix)`: whether the text has the suffix at its end.
+pub fn string_ends_with(text: String, suffix: String) -> Bool:
+    at := text.len() - suffix.len()
+    return at >= 0 and (unsafe memcmp(text.pointer().offset(at), suffix.pointer(), suffix.len())) == 0
 
 # ---------------------------------------------------------------
 # changing

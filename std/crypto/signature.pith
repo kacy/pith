@@ -8,92 +8,127 @@
 import std.bytes as bytes
 import std.encoding as encoding
 
+extern "pith":
+    fn pith_signature_verify(scheme: Int, key: Bytes, key_len: Int, message: Bytes, message_len: Int, signature: Bytes, signature_len: Int) -> Int
+    fn pith_signature_sign(scheme: Int, key: Bytes, key_len: Int, message: Bytes, message_len: Int, signature: Pointer, room: Int) -> Int
+
+# the numbers of the schemes in the runtime
+ED25519 := 1
+ECDSA_P256_SHA256_ASN1 := 2
+# the runtime verifies this one and doesn't sign with it
+ECDSA_P256_SHA384_ASN1 := 3
+ECDSA_P384_SHA384_ASN1 := 4
+RSA_PKCS1_SHA256 := 5
+RSA_PKCS1_SHA384 := 6
+RSA_PKCS1_SHA512 := 7
+RSA_PSS_SHA256 := 8
+RSA_PSS_SHA384 := 9
+RSA_PSS_SHA512 := 10
+# r and s as they are, without asn.1. the runtime signs with this one and doesn't verify it
+ECDSA_P256_SHA256_FIXED := 11
+
+# the longest signature that the runtime makes, by an rsa key of 4096 bits
+SIGNATURE_ROOM := 512
+
+fn verify(scheme: Int, public_key: Bytes, message: Bytes, signature: Bytes) -> Bool:
+    return unsafe pith_signature_verify(scheme, public_key, public_key.len(), message, message.len(), signature, signature.len()) != 0
+
+fn sign(scheme: Int, pkcs8_private_key: Bytes, message: Bytes) -> Bytes!:
+    signature := bytes.buffer_with_capacity(SIGNATURE_ROOM)
+    unsafe:
+        size := pith_signature_sign(scheme, pkcs8_private_key, pkcs8_private_key.len(), message, message.len(), signature.room(SIGNATURE_ROOM), SIGNATURE_ROOM)
+        if size == 0:
+            fail "the private key can't make this signature"
+        signature.grew(size)
+    # a copy, which has no more room than it needs
+    return signature.bytes()
+
 # verify an ed25519 signature.
 pub fn verify_ed25519(public_key: Bytes, message: Bytes, signature: Bytes) -> Bool:
-    return crypto_verify_ed25519(public_key, message, signature)
+    return verify(ED25519, public_key, message, signature)
 
 # verify an ecdsa p-256 sha-256 signature encoded as asn.1 der.
 pub fn verify_ecdsa_p256_sha256_asn1(public_key: Bytes, message: Bytes, signature: Bytes) -> Bool:
-    return crypto_verify_ecdsa_p256_sha256_asn1(public_key, message, signature)
+    return verify(ECDSA_P256_SHA256_ASN1, public_key, message, signature)
 
 # verify an ecdsa p-384 sha-384 signature encoded as asn.1 der.
 pub fn verify_ecdsa_p384_sha384_asn1(public_key: Bytes, message: Bytes, signature: Bytes) -> Bool:
-    return crypto_verify_ecdsa_p384_sha384_asn1(public_key, message, signature)
+    return verify(ECDSA_P384_SHA384_ASN1, public_key, message, signature)
 
 # verify an rsa pkcs#1 v1.5 sha-256 signature.
 pub fn verify_rsa_pkcs1_sha256(public_key: Bytes, message: Bytes, signature: Bytes) -> Bool:
-    return crypto_verify_rsa_pkcs1_sha256(public_key, message, signature)
+    return verify(RSA_PKCS1_SHA256, public_key, message, signature)
 
 # verify an rsa pkcs#1 v1.5 sha-384 signature.
 pub fn verify_rsa_pkcs1_sha384(public_key: Bytes, message: Bytes, signature: Bytes) -> Bool:
-    return crypto_verify_rsa_pkcs1_sha384(public_key, message, signature)
+    return verify(RSA_PKCS1_SHA384, public_key, message, signature)
 
 # verify an rsa-pss sha-256 signature.
 pub fn verify_rsa_pss_sha256(public_key: Bytes, message: Bytes, signature: Bytes) -> Bool:
-    return crypto_verify_rsa_pss_sha256(public_key, message, signature)
+    return verify(RSA_PSS_SHA256, public_key, message, signature)
 
 # verify an ecdsa signature over sha-384 made with a p-256 key (asn.1 der).
 # tls 1.2's legacy code points bind the hash but not the curve, so a p-256
 # certificate may sign sha-384 there.
 pub fn verify_ecdsa_p256_sha384_asn1(public_key: Bytes, message: Bytes, signature: Bytes) -> Bool:
-    return crypto_verify_ecdsa_p256_sha384_asn1(public_key, message, signature)
+    return verify(ECDSA_P256_SHA384_ASN1, public_key, message, signature)
 
 # verify an rsa pss signature over sha-384.
 pub fn verify_rsa_pss_sha384(public_key: Bytes, message: Bytes, signature: Bytes) -> Bool:
-    return crypto_verify_rsa_pss_sha384(public_key, message, signature)
+    return verify(RSA_PSS_SHA384, public_key, message, signature)
 
 # verify an rsa pss signature over sha-512.
 pub fn verify_rsa_pss_sha512(public_key: Bytes, message: Bytes, signature: Bytes) -> Bool:
-    return crypto_verify_rsa_pss_sha512(public_key, message, signature)
+    return verify(RSA_PSS_SHA512, public_key, message, signature)
 
 # verify an rsa pkcs#1 v1.5 signature over sha-512.
 pub fn verify_rsa_pkcs1_sha512(public_key: Bytes, message: Bytes, signature: Bytes) -> Bool:
-    return crypto_verify_rsa_pkcs1_sha512(public_key, message, signature)
+    return verify(RSA_PKCS1_SHA512, public_key, message, signature)
 
 # sign with an rsa pkcs#8 private key using pss and sha-256.
 pub fn sign_rsa_pss_sha256_pkcs8(pkcs8_private_key: Bytes, message: Bytes) -> Bytes!:
-    return crypto_sign_rsa_pss_sha256_pkcs8(pkcs8_private_key, message)!
+    return sign(RSA_PSS_SHA256, pkcs8_private_key, message)!
 
 # sign with an rsa pkcs#8 private key using pkcs#1 v1.5 and sha-256.
 pub fn sign_rsa_pkcs1_sha256_pkcs8(pkcs8_private_key: Bytes, message: Bytes) -> Bytes!:
-    return crypto_sign_rsa_pkcs1_sha256_pkcs8(pkcs8_private_key, message)!
+    return sign(RSA_PKCS1_SHA256, pkcs8_private_key, message)!
 
 # sign with an ed25519 pkcs#8 private key. deterministic: the same key and
 # message always produce the same 64-byte signature.
 pub fn sign_ed25519_pkcs8(pkcs8_private_key: Bytes, message: Bytes) -> Bytes!:
-    return crypto_sign_ed25519_pkcs8(pkcs8_private_key, message)!
+    return sign(ED25519, pkcs8_private_key, message)!
 
 # sign with a p-256 pkcs#8 private key using ecdsa and sha-256. the signature
 # comes back as raw r‖s (64 bytes), the form jws carries; wrap it in asn.1 der
 # yourself if an x.509 consumer needs it.
 pub fn sign_ecdsa_p256_sha256_pkcs8(pkcs8_private_key: Bytes, message: Bytes) -> Bytes!:
-    return crypto_sign_ecdsa_p256_sha256_pkcs8(pkcs8_private_key, message)!
+    return sign(ECDSA_P256_SHA256_FIXED, pkcs8_private_key, message)!
 
 # sign with a p-256 pkcs#8 private key using ecdsa and sha-256, returning the
 # signature as asn.1 der — the form x.509 and tls carry, unlike the raw r‖s of
 # sign_ecdsa_p256_sha256_pkcs8 above.
 pub fn sign_ecdsa_p256_sha256_asn1_pkcs8(pkcs8_private_key: Bytes, message: Bytes) -> Bytes!:
-    return crypto_sign_ecdsa_p256_sha256_asn1_pkcs8(pkcs8_private_key, message)!
+    return sign(ECDSA_P256_SHA256_ASN1, pkcs8_private_key, message)!
 
 # sign with an rsa pkcs#8 private key using pss and sha-384.
 pub fn sign_rsa_pss_sha384_pkcs8(pkcs8_private_key: Bytes, message: Bytes) -> Bytes!:
-    return crypto_sign_rsa_pss_sha384_pkcs8(pkcs8_private_key, message)!
+    return sign(RSA_PSS_SHA384, pkcs8_private_key, message)!
 
 # sign with an rsa pkcs#8 private key using pss and sha-512.
 pub fn sign_rsa_pss_sha512_pkcs8(pkcs8_private_key: Bytes, message: Bytes) -> Bytes!:
-    return crypto_sign_rsa_pss_sha512_pkcs8(pkcs8_private_key, message)!
+    return sign(RSA_PSS_SHA512, pkcs8_private_key, message)!
 
 # sign with an rsa pkcs#8 private key using pkcs#1 v1.5 and sha-384.
 pub fn sign_rsa_pkcs1_sha384_pkcs8(pkcs8_private_key: Bytes, message: Bytes) -> Bytes!:
-    return crypto_sign_rsa_pkcs1_sha384_pkcs8(pkcs8_private_key, message)!
+    return sign(RSA_PKCS1_SHA384, pkcs8_private_key, message)!
 
 # sign with an rsa pkcs#8 private key using pkcs#1 v1.5 and sha-512.
 pub fn sign_rsa_pkcs1_sha512_pkcs8(pkcs8_private_key: Bytes, message: Bytes) -> Bytes!:
-    return crypto_sign_rsa_pkcs1_sha512_pkcs8(pkcs8_private_key, message)!
+    return sign(RSA_PKCS1_SHA512, pkcs8_private_key, message)!
 
 # sign with a p-384 pkcs#8 private key using ecdsa and sha-384, asn.1 der.
 pub fn sign_ecdsa_p384_sha384_asn1_pkcs8(pkcs8_private_key: Bytes, message: Bytes) -> Bytes!:
-    return crypto_sign_ecdsa_p384_sha384_asn1_pkcs8(pkcs8_private_key, message)!
+    return sign(ECDSA_P384_SHA384_ASN1, pkcs8_private_key, message)!
 
 test "rsa pss/pkcs1 sha-384 and sha-512 signatures round-trip":
     key := encoding.pem_decode(read_file("tests/live/fixtures/sig-rsa2048-pkcs8.pem")!)!.body

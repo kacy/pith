@@ -11,16 +11,13 @@ from ir_ast_helpers import ir_binding_name, ir_is_binding_kind, ir_unwrap_pub_ch
 from ir_common import ir_base_decl_name
 from ir_metadata import ir_builtin_result_ok_kind, ir_builtin_result_retkind, ir_is_bool_returning_method, ir_is_pair_builtin_name, ir_method_emit_name, ir_obj_type_is_primitive
 from ir_builder import ir_emit, ir_label, ir_reg
-from ir_state import ir_active_fn_bindings, ir_active_generic_concrete_types, ir_active_generic_params, ir_all_module_paths, ir_all_module_roots, ir_assoc_bindings, ir_closure_return_kinds, ir_current_arc_func, ir_current_impl_subst_args, ir_current_impl_subst_params, ir_current_impl_type, ir_enum_variant_lists, ir_exact_int_arith, ir_func_result_ok_kinds, ir_func_returns, ir_generic_decl_indices, ir_generic_method_owners, ir_global_map_value_types, ir_impl_method_owner, ir_impl_methods, ir_interface_coercion_bypass, ir_interface_decl_index, ir_lasting_field_receivers, ir_local_lambda_targets, ir_local_sym, ir_map_value_types, ir_module_aliases, ir_module_count, ir_plain_int_arith, ir_preloaded_import_paths, ir_preloaded_import_roots, ir_result_reg_flag, ir_result_reg_funcs, ir_struct_decl_nodes, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_struct_names, ir_generic_specialization_keys
+from ir_state import ir_active_fn_bindings, ir_active_generic_concrete_types, ir_active_generic_params, ir_all_module_paths, ir_all_module_roots, ir_assoc_bindings, ir_closure_return_kinds, ir_current_arc_func, ir_current_impl_subst_args, ir_current_impl_subst_params, ir_current_impl_type, ir_enum_variant_lists, ir_exact_int_arith, ir_func_result_ok_kinds, ir_func_returns, ir_generic_decl_indices, ir_generic_method_owners, ir_impl_method_owner, ir_impl_methods, ir_interface_coercion_bypass, ir_interface_decl_index, ir_lasting_field_receivers, ir_local_lambda_targets, ir_local_sym, ir_module_aliases, ir_module_count, ir_plain_int_arith, ir_preloaded_import_paths, ir_preloaded_import_roots, ir_result_reg_flag, ir_result_reg_funcs, ir_struct_decl_nodes, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_struct_names, ir_generic_specialization_keys
 from ir_types import ir_bytes_keyed_type, ir_checked_index_type, ir_checked_result_kind, ir_checked_type, ir_declared_callable_ir_retkind, ir_declared_callable_return_type, ir_impl_method_key, ir_impl_tid_key, ir_is_declared_callable, ir_known_collection_method_return_type, ir_known_collection_return_type, ir_known_scalar_return_type, ir_known_string_method_return_type, ir_literal_expr_type, ir_lookup_name_type, ir_rc_kind, ir_resolve_assoc_type, ir_resolve_type_hint, ir_retkind, ir_strip_type_args, ir_struct_field_count, ir_struct_field_name_at, ir_struct_field_type_name, ir_struct_layout_name, ir_type_from_tid, ir_unary_expr_type
 from ir_symbols import ResolvedCallee, ir_collect_generic_param_names, ir_generic_owner_param_count, ir_has_generic_params, ir_is_fn_decl_kind, ir_is_generic_function_name, ir_is_generic_method_name, ir_plain_method_name, ir_queue_generic_specialization, ir_queue_generic_specialization_for_tids, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node, ir_resolve_type_node_with_subst, ir_specialize_type_name
-from pith_builtins import MAPS_IN_PITH, builtin_method, is_pith_builtin
+from pith_builtins import builtin_method, is_pith_builtin
 from ir_primitives import ir_emit_call1, ir_kind_is_struct_header, ir_result_field_kind
 from ir_storage_emit import ir_name_is_func_local
 from ir_collections_ops import ir_lookup_map_value_type_for_expr
-
-fn ir_lookup_map_value_type(name: String) -> String:
-    return ir_map_value_types.get_default(name, "")
 
 # the ir return kind of a struct's fn-value field (e.g. `make: fn() -> T!`),
 # or "" when the field isn't a fn_type. a `self.make()` call is a closure-field
@@ -246,30 +243,6 @@ fn ir_struct_field_has_mark(struct_name: String, field_name: String, mark: Strin
 ## is sync primitive name.
 pub fn ir_is_sync_primitive_name(name: String) -> Bool:
     return name == "Mutex" or name == "WaitGroup" or name == "Semaphore" or name == "AtomicInt"
-
-# a map target whose value type is string picks the heap-value
-# constructor for empty literals, so runtime inserts retain
-pub fn ir_map_init_target(name: String, target_type: String) -> String:
-    mut val_type := ir_lookup_map_value_type(name)
-    if val_type.len() == 0 and ir_global_map_value_types.contains_key(name):
-        val_type = ir_global_map_value_types[name]
-    return ir_map_target_of_values(target_type, val_type)
-
-# the same for a map stored into the variable at `target_idx`. its checked type says what
-# the values are, where a name can be a global of two modules.
-pub fn ir_map_store_target(target_idx: Int, name: String, target_type: String) -> String:
-    tid := c_get_expr_type(target_idx)
-    if tid < 0 or get_type_info(tid).kind != "map":
-        return ir_map_init_target(name, target_type)
-    return ir_map_target_of_values(target_type, ir_type_from_tid(get_type_info(tid).value_type))
-
-fn ir_map_target_of_values(target_type: String, val_type: String) -> String:
-    if val_type == "string":
-        if target_type == "map":
-            return "map_str_val"
-        if target_type == "map_int":
-            return "map_int_str_val"
-    return target_type
 
 ## callee uses result abi.
 pub fn ir_callee_uses_result_abi(callee: ResolvedCallee, idx: Int) -> Bool:
@@ -731,7 +704,7 @@ pub fn ir_infer_type(idx: Int) -> String:
 ## it needs the destructor emitted for its own signature rather than one of
 ## these uniform walks. see ir_optional_tuple_payload_kind.
 pub fn ir_kind_is_owned_optional_payload(kind: String) -> Bool:
-    if kind == "struct" or kind == "list" or kind == "map":
+    if kind == "struct" or kind == "list":
         return true
     return kind == "bytes" or kind == "closure" or kind == "string" or kind == "channel" or kind == "sync"
 
@@ -766,14 +739,11 @@ pub fn ir_empty_literal_is_typed(val_idx: Int, vn: Node) -> Bool:
     return checked.starts_with("list") or checked.starts_with("map") or checked.starts_with("set")
 
 # the empty-init target with the literal's key flavor applied: "set" becomes
-# "set_bytes" and "map" or "map_str_val" becomes "map_bytes" or
-# "map_bytes_str_val" when the checker typed the literal at val_idx as
-# bytes-keyed. every other target passes through.
+# "set_bytes" and "map" becomes "map_bytes" when the checker typed the literal
+# at val_idx as bytes-keyed. every other target passes through.
 pub fn ir_bytes_keyed_target(val_idx: Int, target_type: String) -> String:
     if target_type == "set" or target_type == "map":
         return ir_bytes_keyed_type(val_idx, target_type)
-    if target_type == "map_str_val" and ir_bytes_keyed_type(val_idx, "map") == "map_bytes":
-        return "map_bytes_str_val"
     return target_type
 
 ## checked target type.
@@ -1053,18 +1023,16 @@ pub fn ir_type_is_scalar_word(type_hint: String) -> Bool:
 # picked correctly there, and routing it through the kind store would rewrite
 # every string insert in the tree for no change in ownership.
 fn ir_store_learns_kind(store_kind: String) -> Bool:
-    if store_kind == "list" or store_kind == "map":
-        return true
-    if ir_kind_is_struct_header(store_kind):
+    if store_kind == "list" or ir_kind_is_struct_header(store_kind):
         return true
     return store_kind == "bytes" or store_kind == "closure" or store_kind == "channel" or store_kind == "sync"
 
 ## whether a store of a value uses `store`, which carries the value's kind, or is "" where a
-## container has no such store. a map of std.runtime.maps learns that its values are Strings too.
+## container has no such store. a map learns that its values are Strings from a store too.
 pub fn ir_store_carries_kind(store: String, store_kind: String) -> Bool:
     if store == "":
         return false
-    return ir_store_learns_kind(store_kind) or (MAPS_IN_PITH and store_kind == "string" and store.starts_with("map_"))
+    return ir_store_learns_kind(store_kind) or (store_kind == "string" and store.starts_with("map_"))
 
 # the map store that carries the value's kind with it, or "" when this is not
 # a map store.
@@ -1124,7 +1092,7 @@ pub fn ir_container_store_takes_count(store_kind: String) -> Bool:
         return true
     if store_kind == "channel" or store_kind == "sync":
         return true
-    return store_kind == "list" or store_kind == "map" or store_kind == "closure"
+    return store_kind == "list" or store_kind == "closure"
 
 # the variant of a container store that takes the caller's count instead of
 # adding one of its own, or "" for a store with no such variant.
@@ -1145,12 +1113,6 @@ pub fn ir_owned_container_store_name(emit_name: String) -> String:
         return "pith_list_push_value_owned"
     if emit_name == "set" or emit_name == "pith_list_set_value":
         return "pith_list_set_value_owned"
-    if emit_name == "insert" or emit_name == "map_insert":
-        return "pith_map_insert_cstr_owned"
-    if emit_name == "map_insert_ikey":
-        return "pith_map_insert_ikey_owned"
-    if emit_name == "map_insert_bkey":
-        return "pith_map_insert_bkey_owned"
     # insert is push with an index, and was the one container store left
     # without a transferring variant. for want of it the caller had to keep its
     # count on a fresh container. `xs.insert(0, {1, 2})` stranded the set,
@@ -1167,8 +1129,6 @@ pub fn ir_list_ctor_for_elem_kind(elem_kind: String) -> String:
         return "__list_new_list"
     if ir_kind_is_struct_header(elem_kind):
         return "__list_new_struct"
-    if elem_kind == "map":
-        return "__list_new_map"
     if elem_kind == "bytes":
         return "__list_new_bytes"
     # a route table or a middleware chain is a List of closures. untagged it
@@ -1203,8 +1163,6 @@ pub fn ir_tuple_elem_code(kind: String) -> String:
         return "s"
     if kind == "list":
         return "l"
-    if kind == "map":
-        return "m"
     if kind == "bytes":
         return "b"
     if kind == "struct":
@@ -1225,8 +1183,6 @@ pub fn ir_tuple_dtor_code_kind(code: String) -> String:
         return "string"
     if code == "l":
         return "list"
-    if code == "m":
-        return "map"
     if code == "b":
         return "bytes"
     if code == "u":

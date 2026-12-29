@@ -11,7 +11,6 @@ from types import get_type_info
 from ir_builder import ir_emit, ir_reg, ir_str, ir_label, ir_new_temp_name, ir_zero_reg
 from ir_common import ir_parse_field_index, ir_unpack_field_index
 from ir_metadata import ir_runtime_call_name
-from pith_builtins import MAPS_IN_PITH
 from ir_state import ir_last_was_ret, ir_local_sym, ir_var_types, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_kinded_release_symbol, ir_kinded_release_used, ir_func_result_ok_kinds, ir_opt_pair_flag_regs, ir_opt_pair_val_regs, ir_opt_pair_kinds, ir_used_opt_dtors, ir_used_struct_dtors, ir_current_func_return_kind, ir_result_reg_funcs
 from ir_types import ir_enum_eq_symbol_for_tid, ir_is_declared_callable, ir_rc_kind, ir_retkind, ir_type_from_tid, ir_struct_base_name, ir_struct_needs_dtor
 
@@ -309,7 +308,7 @@ pub fn ir_string_release_reg(r: Int):
 
 ## true when `kind` lives behind a struct header (`struct` or `tuple`).
 pub fn ir_kind_is_struct_header(kind: String) -> Bool:
-    return kind == "struct" or kind == "tuple" or kind == "map" and MAPS_IN_PITH
+    return kind == "struct" or kind == "tuple"
 
 ## true when `kind` names a reference-counted value.
 pub fn ir_rc_release_enabled(kind: String) -> Bool:
@@ -323,8 +322,6 @@ pub fn ir_rc_retain_reg(r: Int, kind: String):
         ir_emit_call1(ir_reg(), "pith_list_retain_handle", "void", r)
     elif ir_kind_is_struct_header(kind):
         ir_emit_call1(ir_reg(), "pith_struct_retain", "void", r)
-    elif kind == "map":
-        ir_emit_call1(ir_reg(), "pith_map_retain_handle", "void", r)
     elif kind == "bytes":
         ir_emit_call1(ir_reg(), "pith_bytes_retain", "void", r)
     elif kind == "closure":
@@ -344,8 +341,6 @@ pub fn ir_cc_visit_code(kind: String) -> Int:
         return 2
     if ir_kind_is_struct_header(kind):
         return 6
-    if kind == "map":
-        return 3
     if kind == "bytes":
         return 5
     if kind == "closure":
@@ -376,8 +371,6 @@ pub fn ir_rc_release_reg(r: Int, kind: String):
                 ir_rc_release_reg(ir_opt_pair_val_regs[r], pay_kind)
             return
         ir_emit_call1(ir_reg(), "pith_struct_release", "void", r)
-    elif kind == "map":
-        ir_emit_call1(ir_reg(), "pith_map_release_handle", "void", r)
     elif kind == "bytes":
         ir_emit_call1(ir_reg(), "pith_bytes_release", "void", r)
     elif kind == "closure":
@@ -398,8 +391,6 @@ pub fn ir_kinded_code(kind: String) -> Int:
         return 2
     if ir_kind_is_struct_header(kind):
         return 6
-    if kind == "map":
-        return 3
     if kind == "bytes":
         return 5
     if kind == "closure":
@@ -412,7 +403,7 @@ pub fn ir_kinded_code(kind: String) -> Int:
 
 ## map a kinded-local side-slot code back to its RC kind, or "".
 pub fn ir_kinded_code_kind(code: Int) -> String:
-    kinds := ["", "string", "list", "map", "", "bytes", "struct", "closure", "", "channel", "sync"]
+    kinds := ["", "string", "list", "", "", "bytes", "struct", "closure", "", "channel", "sync"]
     if code < 0 or code >= kinds.len():
         return ""
     return kinds[code]
@@ -445,34 +436,26 @@ pub fn ir_kinded_rebind(name: String, kind: String):
 # Optionals & weak references
 # ===========================================================================
 
-# the search of std.runtime.maps for each kind of key that a function of the runtime's maps has
-TABLE_SEARCHES := {"_cstr_substr": "map_find_substring", "_cstr_buf": "map_find_buffer", "_bkey_slice": "map_find_slice", "_cstr_opt": "map_find", "_ikey_opt": "map_find_ikey", "_bkey_opt": "map_find_bkey"}
+# how the names of the searches in std.runtime.maps start
+MAP_SEARCH := "map_find"
 
-fn ir_table_search(name: String) -> String:
-    if name.starts_with("pith_map_"):
-        for key, search in TABLE_SEARCHES:
-            if name.contains(key):
-                return search
-    return ""
-
-## call the search of std.runtime.maps in place of `name`: a register with where the value is,
-## or null.
-pub fn ir_emit_table_find(name: String, arg_count: Int, arg_text: String) -> Int:
+## call a search of a map: a register with where the value is, or null.
+pub fn ir_emit_map_find(search: String, arg_count: Int, arg_text: String) -> Int:
     place_r := ir_reg()
-    ir_emit("call {place_r} {ir_table_search(name)} int {arg_count}{arg_text}")
+    ir_emit("call {place_r} {search} int {arg_count}{arg_text}")
     return place_r
 
-## call a runtime getter that returns whether there is a value, and the value or 0. a map of
-## std.runtime.maps gives the address of the value or null.
+## find a value: whether there is one, and the value or 0. `name` is one that
+## `ir_opt_getter_pair_name` returns, or another search of a map.
 pub fn ir_emit_getter_pair(flag_r: Int, val_r: Int, name: String, kind: String, arg_count: Int, arg_text: String):
-    if not MAPS_IN_PITH or ir_table_search(name) == "":
+    if not name.starts_with(MAP_SEARCH):
         ir_emit("rcall {flag_r} {val_r} {name} {kind} {arg_count}{arg_text}")
         return
     slot := ir_new_temp_name("map_value")
     zero_r := ir_reg()
     ir_emit("iconst {zero_r} 0")
     ir_emit("store {slot} {zero_r}")
-    place_r := ir_emit_table_find(name, arg_count, arg_text)
+    place_r := ir_emit_map_find(name, arg_count, arg_text)
     ir_emit("neq {flag_r} {place_r} {zero_r}")
     found_l := ir_label()
     done_l := ir_label()

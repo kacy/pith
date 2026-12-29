@@ -246,7 +246,7 @@ pub fn ir_expr_is_borrowed(idx: Int) -> Bool:
         # and a function returning a channel retains a borrowed one on the
         # way out. classified as a borrow, the bind retained a second count
         # and every channel outlived its single release.
-        if expr_kind == "list" or expr_kind == "map" or expr_kind == "bytes" or expr_kind == "struct" or expr_kind == "closure" or expr_kind == "tuple" or expr_kind == "channel" or expr_kind == "sync":
+        if expr_kind == "list" or expr_kind == "bytes" or expr_kind == "struct" or expr_kind == "closure" or expr_kind == "tuple" or expr_kind == "channel" or expr_kind == "sync":
             return false
     if node.kind == "method_call":
         # a module-qualified call (`mod.helper(...)`) parses as a method call
@@ -423,7 +423,7 @@ fn ir_select_value_is_binding(idx: Int, v: Int) -> Bool:
 # out: its box has rules of its own.
 fn ir_branch_retain_kind(idx: Int) -> String:
     kind := ir_rc_kind(ir_infer_type(idx))
-    if kind == "string" or kind == "list" or kind == "map" or kind == "bytes":
+    if kind == "string" or kind == "list" or kind == "bytes":
         return kind
     if kind == "struct" or kind == "closure" or kind == "channel" or kind == "sync":
         return kind
@@ -1382,7 +1382,7 @@ fn ir_bind_can_borrow_element(block: Node, pos: Int, stats: IrBodyNameStats) -> 
     parts := ir_collect_bind_parts(bind)
     name := parts.name
     local_kind := ir_rc_local_kind(name)
-    is_field_borrow_kind := local_kind == "string" or local_kind == "bytes" or local_kind == "list" or local_kind == "map" or local_kind == "struct"
+    is_field_borrow_kind := local_kind == "string" or local_kind == "bytes" or local_kind == "list" or local_kind == "struct"
     if parts.val_idx < 0 or not is_field_borrow_kind:
         return false
     # `v: Shape := h.square` builds a new interface value around the field
@@ -1763,7 +1763,7 @@ pub fn ir_emit_rc_prologue(body_idx: Int):
     mut has_borrowable_local := false
     mut has_closure_local := false
     for lk in ir_rc_local_kinds:
-        if lk == "string" or lk == "bytes" or lk == "list" or lk == "map" or lk == "struct":
+        if lk == "string" or lk == "bytes" or lk == "list" or lk == "struct":
             has_borrowable_local = true
         elif lk == "closure":
             has_closure_local = true
@@ -2317,9 +2317,7 @@ pub fn ir_release_owned_operand(expr_idx: Int, reg: Int, expr_type: String):
 # because a fresh string has shapes (an s[i] char, a concat) that no rc kind
 # describes.
 fn ir_owned_arg_kind_releases(arg_kind: String) -> Bool:
-    if arg_kind == "struct" or arg_kind == "closure" or arg_kind == "channel" or arg_kind == "sync":
-        return true
-    return arg_kind == "list" or arg_kind == "map"
+    return arg_kind == "struct" or arg_kind == "closure" or arg_kind == "channel" or arg_kind == "sync" or arg_kind == "list"
 
 # a fresh optional written straight into a call argument dies with the call
 # it fed. three shapes produce one: a call returning an optional
@@ -2954,7 +2952,7 @@ pub fn ir_index_container_is_owned_temp(container_idx: Int) -> Bool:
     if ir_expr_is_borrowed(container_idx):
         return false
     container := ir_infer_type(container_idx)
-    # by its type, because the kind of a map in Pith is that of a struct
+    # by its type, because the kind of a map is that of a struct
     if container == "map" or container == "map_int":
         return true
     kind := ir_rc_kind(container)
@@ -3125,9 +3123,7 @@ pub fn ir_discarded_branch_value_is_owned(idx: Int) -> Bool:
 # nothing else names what it left behind. a string has its own release, which
 # runs for statement kinds this set does not cover.
 pub fn ir_kind_discards_at_statement(kind: String) -> Bool:
-    if kind == "list" or kind == "map":
-        return true
-    if kind == "bytes" or kind == "closure" or kind == "channel" or kind == "sync":
+    if kind == "list" or kind == "bytes" or kind == "closure" or kind == "channel" or kind == "sync":
         return true
     return ir_kind_is_struct_header(kind)
 

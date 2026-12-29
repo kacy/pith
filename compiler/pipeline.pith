@@ -20,18 +20,17 @@ pub COMPILER_HASH_SEED := "compiler"
 # compiler's own programs are built without them.
 BUILD_SETTINGS := [
     "PITH_BACKEND", "PITH_CPU", "PITH_INLINE", "PITH_GREEN_PREEMPT", "PITH_QUARANTINE", "PITH_SANITIZE", "PITH_CHECK_COUNTS",
-    "PITH_DUMP_IR", "PITH_KEEP_SYMBOLS", "PITH_RUNTIME_LIB", "PITH_MAPS", "PITH_LLVM_FLAGS", "PITH_LLVM_OPT"
+    "PITH_DUMP_IR", "PITH_KEEP_SYMBOLS", "PITH_RUNTIME_LIB", "PITH_LLVM_FLAGS", "PITH_LLVM_OPT"
 ]
 
 # the program that the library is made of, and the other files that a checkout makes it from
 LIBRARY_SOURCE := "std/runtime/library.pith"
 LIBRARY_INPUTS := ["std/runtime/maps.pith", "std/runtime/sets.pith", "std/runtime/table.pith", "compiler/ir_driver"]
 
-# what the library is compiled with: the maps that are written in Pith, whichever ones a
-# program uses, and searches that are part of the functions that need them. that takes the
-# backend longer, but no program waits for it, and one call less makes a search faster. each
+# what llvm compiles the library with. the searches are part of the functions that need them:
+# that takes longer, but no program waits for it, and one call less makes a search faster. each
 # function has a section, so that the linker can leave out those that a program doesn't call.
-LIBRARY_SETTINGS := {"PITH_MAPS": "pith", "PITH_LLVM_FLAGS": "-ffunction-sections -mllvm -inline-threshold=2000"}
+LIBRARY_FLAGS := "-ffunction-sections -mllvm -inline-threshold=2000"
 
 ## what to compile, and how.
 pub struct Job:
@@ -187,12 +186,10 @@ fn update_library(library: String, job: Job, native: Native) -> Bool!:
     return build_part(library, "{job.work}/library", fn(work: String, output: String) => compile_library(source, work, output, is_llvm, native.path))!
 
 fn compile_library(source: String, work: String, output: String, is_llvm: Bool, native: String) -> Bool!:
-    for name, value in LIBRARY_SETTINGS:
-        os.set_env(name, value)
+    os.set_env("PITH_LLVM_FLAGS", LIBRARY_FLAGS)
     job := Job(source: source, output: output, work: work, release: is_llvm, quiet: true)
     built := write_library(job, read_native(native)!)
-    for name in LIBRARY_SETTINGS.keys():
-        os.unset_env(name)
+    os.unset_env("PITH_LLVM_FLAGS")
     return built!
 
 fn write_library(job: Job, native: Native) -> Bool!:

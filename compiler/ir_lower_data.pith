@@ -509,8 +509,6 @@ fn ir_emit_field_default(sname: String, tid: Int, field_name: String, default_id
                 key_info := get_type_info(info.key_type)
                 if key_info.kind == "primitive" and key_info.name == "Bytes":
                     target = "map_bytes"
-            if ir_rc_kind(ir_type_from_tid(info.value_type)) == "string":
-                target = target + "_str_val"
             ctor := ir_empty_collection_init_call_name("map", 0, target)
             if ctor.len() > 0:
                 r := ir_reg()
@@ -824,36 +822,12 @@ pub fn ir_emit_map_literal(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
         if info.kind == "map" and info.value_type >= 0:
             val_target = ir_type_from_tid(info.value_type)
             val_inner = ir_optional_inner_type_of_tid(info.value_type)
-    # the value flavor comes from the checked value type where there is one:
-    # an empty literal has no first entry to read it off, which is why `f({})`
-    # for a Map[String, String] built a map that owned none of the strings put
-    # into it. the first-entry probe stays as the fallback for a literal the
-    # checker left untyped.
-    mut val_is_string := false
-    if val_target.len() > 0:
-        val_is_string = ir_rc_kind(val_target) == "string"
-    elif node.children.len() > 0:
-        entry0 := get_node(node.children[0])
-        if entry0.kind == "entry" and entry0.children.len() >= 2:
-            val_is_string = ir_infer_type(entry0.children[1]) == "string"
-    mut store_name := "map_insert"
     if has_int_keys:
-        store_name = "map_insert_ikey"
-        if val_is_string:
-            ir_emit_call0(map_r, "__map_new_int_str_val", "map_int")
-        else:
-            ir_emit_call0(map_r, "__map_new_int", "map_int")
-    elif has_bytes_keys:
-        store_name = "map_insert_bkey"
-        if val_is_string:
-            ir_emit_call0(map_r, "__map_new_bytes_str_val", "map")
-        else:
-            ir_emit_call0(map_r, "__map_new_bytes", "map")
-    elif val_is_string:
-        ir_emit_call0(map_r, "__map_new_str_val", "map")
+        ir_emit_call0(map_r, "map_new_int", "map_int")
     else:
-        ir_emit_call0(map_r, "__map_new", "map")
-    ir_inflight_push(map_r, "map")
+        ir_emit_call0(map_r, "map_new", "map")
+    store_name := if has_int_keys: "map_insert_ikey" elif has_bytes_keys: "map_insert_bkey" else: "map_insert"
+    ir_inflight_push(map_r, "struct")
     for child in node.children:
         ir_emit_map_entry_insert(map_r, store_name, get_node(child), val_target, val_inner, hooks)
     ir_inflight_drop(map_r)

@@ -18,7 +18,7 @@ from ir_primitives import ir_rc_retain_reg
 from ir_match_emit import ir_function_tail_match
 from ir_decode_emit import ir_emit_decoder_body
 from ir_storage_emit import ir_emit_func_header, ir_emit_zero_ret_endfunc
-from ir_type_infer import ir_extract_optional_inner_type, ir_extract_return_type, ir_find_body, ir_fn_miss_fails, ir_fn_return_result_depth, ir_fn_returns_result, ir_generic_subst_params, ir_impl_defines_method, ir_impl_type_name, ir_infer_type, ir_inherited_default_indices, ir_map_init_target, ir_optional_inner_kind_of_param_return, ir_param_count, ir_resolve_assoc_in_generic, ir_specialized_optional_inner, ir_struct_instance_for_args
+from ir_type_infer import ir_extract_optional_inner_type, ir_extract_return_type, ir_find_body, ir_fn_miss_fails, ir_fn_return_result_depth, ir_fn_returns_result, ir_generic_subst_params, ir_impl_defines_method, ir_impl_type_name, ir_infer_type, ir_inherited_default_indices, ir_optional_inner_kind_of_param_return, ir_param_count, ir_resolve_assoc_in_generic, ir_specialized_optional_inner, ir_struct_instance_for_args
 from ir_analysis import ir_record_borrow_params, ir_record_closure_params, ir_record_storage_keepers
 from ir_rc_lifecycle import ir_attach_result_box_dtor, ir_emit_rc_cleanup, ir_emit_rc_prologue, ir_emit_rc_prologue_nodes, ir_expr_is_borrowed, ir_fn_bindings_by_param, ir_main_returns_exit_code
 from ir_count_marks import ir_emit_count_marks
@@ -522,10 +522,9 @@ fn ir_emit_tls_thunks(root: Node):
         ir_prepare_func_emission(target)
         ir_emit_func_header(ir_local_sym("__tlsinit_" + gname), 0, target)
         ir_emit_rc_prologue(parts.val_idx)
-        gtarget := ir_map_init_target(gname, target)
-        r := ir_emit_value_for_target(parts.val_idx, gtarget)
+        r := ir_emit_value_for_target(parts.val_idx, target)
         gkind := ir_rc_kind(target)
-        if gkind.len() > 0 and gtarget != "tuple" and ir_expr_is_borrowed(parts.val_idx):
+        if gkind.len() > 0 and target != "tuple" and ir_expr_is_borrowed(parts.val_idx):
             ir_rc_retain_reg(r, gkind)
         ir_attach_result_box_dtor(r, parts.val_idx)
         ir_emit_rc_cleanup("")
@@ -564,10 +563,9 @@ fn ir_emit_init_globals(root: Node):
                 target = ir_resolve_type_node(parts.type_idx)
             if target.len() == 0:
                 target = ir_infer_type(parts.val_idx)
-            gtarget := ir_map_init_target(gname, target)
-            r := ir_emit_value_for_target(parts.val_idx, gtarget)
+            r := ir_emit_value_for_target(parts.val_idx, target)
             gkind := ir_rc_kind(target)
-            if gkind.len() > 0 and gtarget != "tuple" and ir_expr_is_borrowed(parts.val_idx):
+            if gkind.len() > 0 and target != "tuple" and ir_expr_is_borrowed(parts.val_idx):
                 ir_rc_retain_reg(r, gkind)
             ir_attach_result_box_dtor(r, parts.val_idx)
             if c_argument_widens_to_optional(parts.val_idx) and not c_argument_widens_to_result(parts.val_idx):

@@ -12,17 +12,13 @@ TEXT := "std.runtime.text"
 SYNC := "std.runtime.sync"
 ## the one with what a program does with a Set. `names.len()` is a call of its `set_len`.
 pub SETS := "std.runtime.sets"
-## the same for a Map, when `MAPS_IN_PITH` says so.
+## the same for a Map.
 pub MAPS := "std.runtime.maps"
-## the module with the struct that a set is, the function that frees its memory, and the one that
+## the module with the struct that a set and a map are, the function that frees its memory, and the one that
 ## shows its values to the runtime.
 pub TABLE := "std.runtime.table"
 pub TABLE_DROP := "Table_drop"
 pub TABLE_TRACE := "trace_table"
-
-## whether a Map is such a struct too. this is a trial: without `PITH_MAPS=pith` in the
-## environment of the compiler, maps are those of the runtime.
-pub MAPS_IN_PITH := env_opt("PITH_MAPS").unwrap_or("") == "pith"
 
 ## the modules whose builtins are also in the library: an object that is made with the compiler,
 ## so that a build links them and doesn't compile them. std.runtime.library is its program.
@@ -35,7 +31,7 @@ STRING_METHOD := "string_"
 ## the emitter's names of the types that have such methods.
 pub TYPES_WITH_METHODS := {"string": STRING_METHOD, "Semaphore": "semaphore_", "WaitGroup": "waitgroup_"}
 
-ALWAYS_IN_PITH := {
+BUILTINS_WITHOUT_MAPS := {
     "parse_int": "std.runtime.numbers",
     "format_time": "std.runtime.calendar",
     "random_float": "std.runtime.random",
@@ -131,6 +127,7 @@ ALWAYS_IN_PITH := {
     "set_to_list_bytes": SETS,
     "set_equal": SETS,
     "set_equal_int": SETS,
+    TABLE_TRACE: TABLE,
 }
 
 # what a program does with a Map. `_ikey` is for a number as the key, and `_bkey` for Bytes.
@@ -146,17 +143,16 @@ fn for_key(name: String, key: String) -> String:
             return name.substring(0, name.len() - end.len()) + key + end
     return name + key
 
-fn with_maps(others: Map[String, String]) -> Map[String, String]:
-    mut all := others.copy()
+fn all_builtins() -> Map[String, String]:
+    mut all := BUILTINS_WITHOUT_MAPS.copy()
     for name in MAP_BUILTINS:
         all[name] = MAPS
     for name in MAP_KEY_BUILTINS:
         for key in ["", "_ikey", "_bkey"]:
             all[for_key(name, key)] = MAPS
-    all[TABLE_TRACE] = TABLE
     return all
 
-PITH_BUILTINS := if MAPS_IN_PITH: with_maps(ALWAYS_IN_PITH) else: ALWAYS_IN_PITH
+PITH_BUILTINS := all_builtins()
 
 ## the builtins that are written in Pith, each with its module.
 pub fn pith_builtins() -> Map[String, String]:
@@ -170,14 +166,12 @@ pub fn builtin_method(type_name: String, name: String) -> String:
 # the modules of the names that a program calls builtins by, and of the types whose methods
 # are builtins. a method of a String has its own name, without the start of the builtin's.
 fn modules_by_name() -> Map[String, String]:
-    mut modules := {"Set": SETS, "Semaphore": SYNC, "WaitGroup": SYNC, "assert": ASSERTIONS, "assert_eq": ASSERTIONS, "assert_ne": ASSERTIONS}
+    mut modules := {"Set": SETS, "Map": MAPS, "Semaphore": SYNC, "WaitGroup": SYNC, "assert": ASSERTIONS, "assert_eq": ASSERTIONS, "assert_ne": ASSERTIONS}
     for name, module in PITH_BUILTINS:
         if name.starts_with(STRING_METHOD):
             modules[name.substring(STRING_METHOD.len(), name.len())] = module
         elif not [SETS, MAPS, TABLE, SYNC].contains(module):
             modules[name] = module
-    if MAPS_IN_PITH:
-        modules["Map"] = MAPS
     return modules
 
 MODULES_BY_NAME := modules_by_name()
@@ -198,7 +192,7 @@ pub fn builtin_modules_of(start: Int, end: Int) -> Set[String]:
     mut used_as_sets: Set[String] := {}
     for idx in start..end:
         node := get_node(idx)
-        if node.kind == "map" and MAPS_IN_PITH:
+        if node.kind == "map":
             modules.add(MAPS)
         if node.kind == "set":
             modules.add(SETS)

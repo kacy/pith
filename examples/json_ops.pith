@@ -1,8 +1,8 @@
 # json_ops: reading and writing JSON with std.json.
 #
 # handles order webhooks from a shop. a well-formed body decodes straight into
-# typed structs; a malformed one is rejected with the reason. the reply is
-# built node by node and encoded, and an archived copy goes to disk and back.
+# typed structs; a malformed one is rejected with the reason. the reply is a
+# struct as well, and an archived copy goes to disk and back.
 
 import std.fs as fs
 import std.json as json
@@ -20,6 +20,13 @@ struct Order:
     pub items: List[Item]
     pub gift_wrap: Bool = false
 
+# the reply the shop expects
+struct Receipt:
+    pub order: Int
+    pub status: String
+    pub total_cents: Int
+    pub skus: List[String]
+
 # the archived copy only needs two of the receipt's fields; the rest are skipped
 struct ArchivedReceipt:
     pub order: Int
@@ -28,24 +35,18 @@ struct ArchivedReceipt:
 fn order_total(order: Order) -> Int:
     return order.items.reduce(0, fn(sum: Int, item: Item) => sum + item.quantity * item.unit_cents)
 
-# the reply the shop expects, built as a tree and encoded once
-fn receipt(order: Order) -> Int:
-    skus := json.make_array()
-    for item in order.items:
-        json.array_push(skus, json.make_string(item.sku))
-    reply := json.make_object()
-    json.object_set(reply, "order", json.make_int(order.id))
-    json.object_set(reply, "status", json.make_string("accepted"))
-    json.object_set(reply, "total_cents", json.make_int(order_total(order)))
-    json.object_set(reply, "skus", skus)
-    return reply
+fn receipt(order: Order) -> Receipt:
+    skus := order.items.map(fn(item: Item) => item.sku)
+    return Receipt(order.id, "accepted", order_total(order), skus)
 
 fn handle(body: String) -> String:
     order := json.decode_text[Order](body) catch err:
         return "rejected: {err.message}"
     wrap := if order.gift_wrap: ", gift wrapped" else: ""
     print("order {order.id} for {order.customer}: {order.items.len()} line(s){wrap}")
-    return json.encode(receipt(order))
+    # the counterpart of decode_text: every public field, in the order of the struct
+    return json.encode_value(receipt(order)) catch err:
+        return "no reply: {err}"
 
 fn main() -> Int!json.JsonDecodeError:
     # a literal brace in a pith string is doubled, since { starts interpolation

@@ -5630,24 +5630,31 @@ fn check_unary_expression(node: Node, scope_id: Int) -> Int:
 # the part that depends on the fields of T (ir_decode_emit.pith).
 DECODER_MODULES := ["std.json", "std.toml", "std.yaml", "std.config"]
 
-# whether the generic function `decl_idx` can make a `target`, which matters if it's a
-# decoder. a decoder's own module makes parts of a document too, so its calls aren't checked.
+# whether the generic function `decl_idx` can make a `target`, or write one, which matters if
+# it's a decoder or json.encode_value. their own modules handle parts of a document too, so
+# the calls there aren't checked.
 fn check_decode_target(decl_idx: Int, target: Int) -> Bool:
     module := declaration_module(decl_idx)
     if module == current_checker_module_path or not DECODER_MODULES.contains(module) or is_error_type(target):
         return true
     called := module.split(".")[1] + "." + strip_generic_params(get_node(decl_idx).value)
-    if get_type_info(target).kind != "struct":
-        report_error("E219", "{called} makes a struct, not {type_text(target)}")
+    writes := called == "json.encode_value"
+    if get_type_info(target).kind != "struct" or has_no_known_fields(target):
+        report_error("E219", "{called} {if writes: "writes" else: "makes"} a struct, not {type_text(target)}")
         return false
     visited: Map[Int, Bool] := {}
     problem := undecodable(target, module == "std.json", "", [], visited)
     if problem != "":
-        report_error("E219", "{called} cannot make {type_text(target)}: {problem}")
+        report_error("E219", "{called} cannot {if writes: "write" else: "make"} {type_text(target)}: {problem}")
     return problem == ""
 
-# what keeps a decoder from making the value at `path`, whose type is `tid`, or "". every
-# decoder makes String, Int, Bool, structs with public fields, and optionals of those. json
+# whether a type only looks like a struct without fields: an interface or a builtin type.
+fn has_no_known_fields(tid: Int) -> Bool:
+    return is_interface_type(tid) or ["Mutex", "WaitGroup", "Semaphore", "AtomicInt"].contains(get_type_name(tid))
+
+# what keeps a decoder from making the value at `path`, whose type is `tid`, or "".
+# json.encode_value refuses the same, so that what it writes can be read back. every decoder
+# makes String, Int, Bool, structs with public fields, and optionals of those. json
 # has Float, List and Map[String, T] as well. a null in a list or a map has no meaning that
 # the decoders agree on, so an element isn't optional.
 #
@@ -5660,7 +5667,7 @@ fn undecodable(tid: Int, in_json: Bool, path: String, holders: List[Int], visite
         "optional" if get_type_info(info.inner).kind != "optional" => return undecodable(info.inner, in_json, path, [], visited)
         "list" if in_json and get_type_info(info.inner).kind != "optional" => return undecodable(info.inner, in_json, path, [], visited)
         "map" if in_json and info.key_type == lookup_type_id("String") and get_type_info(info.value_type).kind != "optional" => return undecodable(info.value_type, in_json, path, [], visited)
-        "struct" =>
+        "struct" if not has_no_known_fields(tid) =>
             if holders.contains(tid):
                 return "'{path}' is in another {type_text(tid)}, and so on without an end"
             if visited.contains_key(tid):
@@ -5673,7 +5680,7 @@ fn undecodable(tid: Int, in_json: Bool, path: String, holders: List[Int], visite
                 if not info.field_pub[i]:
                     return "'{field}' is private"
                 if is_weak_field(tid, name):
-                    return "'{field}' is weak, so nothing would own its value"
+                    return "'{field}' is weak, so nothing would own a decoded value"
                 problem := undecodable(info.field_types[i], in_json, field, inside, visited)
                 if problem != "":
                     return problem
@@ -7107,7 +7114,7 @@ fn check_generic_function_call(name: String, arg_indices: List[Int], scope_id: I
     if reject_untyped_type_argument(generic_params, subst_args, arg_indices, arg_types, scope_id):
         return TID_ERR
     # check interface bounds
-    if check_type_parameter_bounds(decl_idx, generic_inference_subst) == false:
+    if check_type_parameter_bounds(decl_idx, generic_inference_subst) == false or not check_decode_target(decl_idx, subst_args[0]):
         return TID_ERR
     record_generic_call_subst(subst_args)
     queue_function_specialization(decl_idx, -1, subst_args)

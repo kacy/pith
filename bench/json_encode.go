@@ -5,9 +5,10 @@
 //
 //   writer  typed []OrderEvent slice marshaled directly
 //   dom     dynamic []map[string]any built fresh each round and marshaled
+//   value   a struct that holds the slice, marshaled directly
 //
 // build: go build -o bench/json_encode_go bench/json_encode.go
-// run:   ./bench/json_encode_go <writer|dom> <rounds>
+// run:   ./bench/json_encode_go <writer|dom|value> <rounds>
 package main
 
 import (
@@ -25,6 +26,10 @@ type OrderEvent struct {
 	Message   string  `json:"message"`
 	Region    string  `json:"region"`
 	Service   string  `json:"service"`
+}
+
+type OrderBatch struct {
+	Events []OrderEvent `json:"events"`
 }
 
 func argText(i int, fallback string) string {
@@ -95,6 +100,7 @@ func main() {
 	mode := argText(1, "writer")
 	rounds := argInt(2, 20000)
 	batch := makeBatch()
+	orders := OrderBatch{Events: batch}
 	var totalBytes int64
 	var firstHash int64
 	var sampleSum int64
@@ -103,6 +109,8 @@ func main() {
 		var err error
 		if mode == "dom" {
 			raw, err = encodeDomRound(batch)
+		} else if mode == "value" {
+			raw, err = json.Marshal(orders)
 		} else {
 			raw, err = json.Marshal(batch)
 		}

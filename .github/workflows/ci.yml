@@ -406,6 +406,13 @@ jobs:
           ./target/release/pith build --release examples/hello.pith -o hello
           ./hello
 
+      # arm reads a thread-local in another way than x86-64
+      - name: thread-locals of a task that changes threads
+        if: runner.os == 'Linux'
+        run: |
+          make check-tls-barriers
+          cargo test --release --locked -p pith-runtime --test cross_thread_resume
+
       - name: the test suites on the llvm backend
         run: |
           if [ "$RUNNER_OS" = macOS ]; then
@@ -454,4 +461,5 @@ jobs:
           ./target/release/pith run tests/cases/test_concurrent_runtime.pith
           ./target/release/pith run tests/cases/test_select_runtime.pith
           ./target/release/pith run tests/cases/test_mutex_runtime.pith
+          ./target/release/pith run tests/cases/test_byte_masks_and_tasks.pith
           PITH_GREEN=0 ./target/release/pith run tests/cases/test_backtrace_isolated.pith

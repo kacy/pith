@@ -1,0 +1,92 @@
+# json.encode_value takes the types that json.decode makes. every other one is refused, with
+# the name of the field and the reason.
+import std.json as json
+
+enum Color:
+    Red
+    Green
+
+interface Named:
+    fn name() -> String
+
+struct User:
+    pub id: Int
+
+impl Named for User:
+    fn name() -> String:
+        return "ann"
+
+struct Sized:
+    pub port: UInt16
+
+struct Wide:
+    pub size: UInt
+
+struct Pair:
+    pub at: (Int, Int)
+
+struct Tags:
+    pub tags: Set[String]
+
+struct Paint:
+    pub color: Color
+
+struct ByNumber:
+    pub names: Map[Int, String]
+
+struct Gaps:
+    pub scores: List[Int?]
+
+struct Holder:
+    pub held: Named
+
+# a guarded field needs its lock, and the lock itself has no json text.
+struct Counter:
+    pub id: Int
+    pub mu: Mutex
+    guard mu:
+        pub mut total: Int
+
+struct Secret:
+    pub id: Int
+    word: String
+
+struct Outer:
+    pub groups: Map[String, List[Secret]]
+
+struct Item:
+    pub id: Int
+    pub weak owner: User?
+
+struct Box[T]:
+    pub held: T
+
+fn reply[T](value: T) -> String!:
+    return json.encode_value(value)
+
+fn find(id: Int) -> User?:
+    return User(id)
+
+fn main():
+    print("{json.encode_value(Sized(UInt16(1)))}")
+    print("{json.encode_value(Wide(UInt(1)))}")
+    print("{json.encode_value(Pair((1, 2)))}")
+    print("{json.encode_value(Tags({"a"}))}")
+    print("{json.encode_value(Paint(Color.Red))}")
+    print("{json.encode_value(ByNumber({1: "a"}))}")
+    print("{json.encode_value(Gaps([1]))}")
+    print("{json.encode_value(Holder(User(1)))}")
+    print("{json.encode_value(Counter(1, Mutex(), 2))}")
+    print("{json.encode_value(Secret(1, "x"))}")
+    print("{json.encode_value(Outer({}))}")
+    print("{json.encode_value(Item(1, User(2)))}")
+    print("{json.encode_value(Box({1}))}")
+    print("{reply(Secret(1, "x"))}")
+    print("{json.encode_value([User(1)])}")
+    print("{json.encode_value({"a": User(1)})}")
+    print("{json.encode_value(find(1))}")
+    print("{json.encode_value("text")}")
+    print("{json.encode_value(Mutex())}")
+    # a decoder can't make a mutex or an interface value either
+    print("{json.decode_text[Counter]("x").is_ok}")
+    print("{json.decode_text[Holder]("x").is_ok}")

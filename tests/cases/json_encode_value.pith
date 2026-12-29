@@ -1,0 +1,221 @@
+# json.encode_value writes a struct as json text. the compiler writes the code for each
+# type, so every kind of field is here, in the first, a middle and the last place.
+
+import std.bytes as bytes
+import std.json as json
+
+struct Point:
+    pub x: Int
+    pub y: Int
+
+struct Named:
+    pub name: String
+
+struct Strings:
+    pub a: String
+    pub b: String
+    pub a_key_longer_than_a_word: String
+    pub d: String
+
+struct Mixed:
+    pub active: Bool
+    pub label: String
+    pub count: Int
+    pub ratio: Float
+    pub note: String?
+    pub limit: Int?
+    pub share: Float?
+    pub open: Bool?
+    pub point: Point
+    pub other: Point?
+    pub last: Bool
+
+struct Containers:
+    pub ints: List[Int]
+    pub texts: List[String]
+    pub flags: List[Bool]
+    pub numbers: List[Float]
+    pub points: List[Point]
+    pub grid: List[List[Int]]
+    pub counts: Map[String, Int]
+    pub names: Map[String, String]
+    pub places: Map[String, Point]
+    pub groups: Map[String, List[Map[String, Bool]]]
+    pub maybe: List[Int]?
+
+struct Tree:
+    pub name: String
+    pub next: Tree?
+    pub children: List[Tree]
+    pub by_name: Map[String, Tree]
+
+struct Box[T]:
+    pub held: T
+    pub label: String = "box"
+
+# a generic function hands its own type argument on
+fn reply[T](value: T) -> String!:
+    return json.encode_value(value)
+
+fn leaf(name: String) -> Tree:
+    return Tree(name, none, [], {})
+
+# a chain of `levels` structs, so that the last list or map is one level further in
+fn chain(levels: Int) -> Tree:
+    mut root := leaf("0")
+    for i in 1..levels:
+        outer := leaf("{i}")
+        match i % 3:
+            0 => outer.next = root
+            1 => outer.children.push(root)
+            _ => outer.by_name["k"] = root
+        root = outer
+    return root
+
+struct Deep:
+    pub next: Deep?
+
+fn deep(levels: Int) -> Deep:
+    mut root := Deep(none)
+    for _ in 1..levels:
+        root = Deep(root)
+    return root
+
+# a chain that ends in a list or a map
+struct End[T]:
+    pub next: End[T]?
+    pub items: T
+
+fn end[T](levels: Int, items: T) -> End[T]:
+    mut root := End[T](none, items)
+    for _ in 1..levels:
+        root = End[T](root, items)
+    return root
+
+fn length_or_error(made: String!) -> String:
+    if made.is_ok:
+        return "{made.ok.len()} bytes"
+    return made.err
+
+fn show_kinds() -> Int!:
+    print(json.encode_value(Point(1, -9223372036854775807 - 1))!)
+    print(json.encode_value(Named("ann"))!)
+    print(json.encode_value(Strings("1", "", "3", "4"))!)
+    print(json.encode_value(Mixed(true, "l", 12345, 0.5, none, none, none, none, Point(1, 2), none, true))!)
+    print(json.encode_value(Mixed(false, "", 0, -1e300, "n", 7, 2.25, false, Point(-1, 9999), Point(10000, 3), false))!)
+    print(json.encode_value(Containers([], [], [], [], [], [], {}, {}, {}, {}, none))!)
+    print(json.encode_value(Containers(
+        [1],
+        ["a", "b"],
+        [true, false, true],
+        [1.0, 0.1],
+        [Point(1, 2), Point(3, 4)],
+        [[1, 2], [], [3]],
+        {"one": 1},
+        {"k": "v"},
+        {"home": Point(0, 0)},
+        {"g": [{"t": true}, {}]},
+        [5, 6]
+    ))!)
+    print(reply(Box(3))!)
+    print(reply(Box([Named("in a box")]))!)
+    inner := Box("text", "inner")
+    print(json.encode_value[Box[Box[String]]](Box(inner, "outer"))!)
+    return 0
+
+# the order of a map differs in each run
+fn show_order() -> Int!:
+    mut counts: Map[String, Int] := {}
+    for key in ["b", "", "a", "é", "B", "ab", "~", "\"", "a\"", "10", "9", "z", "😀", "�", " "]:
+        counts[key] = counts.len()
+    print(json.encode_value(Box(counts))!)
+    return 0
+
+fn show_texts() -> Int!:
+    control := [8, 12, 1, 31, 127].map(fn(code: Int) => chr(code)).join("")
+    for text in ["say \"hi\"", "back\\slash", "a\nb\tc\rd", control, "é 中 😀", "/", "0123456\"89abcdef\n"]:
+        print(json.encode_value(Strings(text, text, text, text))!)
+        print(json.encode_value(Box({text: [text]}))!)
+    # a byte that isn't utf-8 goes out as it is, as from json.encode
+    bad := bytes.buffer()
+    for byte in [97, 255, 34, 98]:
+        bad.write_byte(byte)!
+    text := bad.string()
+    made := json.encode_value(Named(text))!
+    print("{made == json.encode(json.of("name", text))} {made.len()} {ord(made[10])}")
+    return 0
+
+fn show_numbers() -> Int!:
+    print(json.encode_value(Box([0, 9, 10, 9999, 10000, -1, 9223372036854775807]))!)
+    print(json.encode_value(Box([0.0, 1e15, 1e-7, 123456789.125, 5e-324, 1.7976931348623157e308, 1.0 / 0.0, -1.0 / 0.0, 0.0 / 0.0]))!)
+    return 0
+
+fn show_limits() -> Int!:
+    # 257 objects and lists in each other are the most
+    for levels in [256, 257, 258]:
+        print("{levels} structs: {length_or_error(json.encode_value(deep(levels)))}")
+    for levels in [256, 257]:
+        numbers: List[Int] := []
+        counts: Map[String, Int] := {}
+        print("{levels} structs and a list: {length_or_error(json.encode_value(end(levels, numbers)))}")
+        print("{levels} structs and a map: {length_or_error(json.encode_value(end(levels, counts)))}")
+    for levels in [128, 154, 155, 400]:
+        print("a chain of {levels}: {length_or_error(json.encode_value(chain(levels)))}")
+    loop := leaf("loop")
+    loop.next = loop
+    print("through an optional: {length_or_error(json.encode_value(loop))}")
+    listed := leaf("listed")
+    listed.children = [leaf("x"), listed, listed]
+    print("through a list: {length_or_error(json.encode_value(listed))}")
+    mapped := leaf("mapped")
+    mapped.by_name = {"a": leaf("x"), "b": mapped, "c": mapped}
+    print("through a map: {length_or_error(json.encode_value(mapped))}")
+    loop.next = none
+    listed.children = []
+    mapped.by_name = {}
+    print(json.encode_value(listed)!)
+    return 0
+
+mut closed := 0
+
+# the destructor writes a global, so it could take a value away from the encoder. none runs
+# while a value is written: the caller has a count of all of them.
+struct Session:
+    pub id: Int
+    pub tags: List[String]
+    pub children: List[Session]
+    pub by_name: Map[String, Session]
+    pub previous: Session?
+
+impl Drop for Session:
+    fn drop():
+        closed += 1
+
+fn session(id: Int) -> Session:
+    return Session(id, ["t{id}"], [], {}, none)
+
+fn show_destructors() -> Int!:
+    root := session(1)
+    root.children.push(session(2))
+    root.by_name["b"] = session(3)
+    root.previous = session(4)
+    print(json.encode_value(root)!)
+    print("closed while it is in use: {closed}")
+    return 0
+
+fn show_in_a_task() -> String:
+    show_limits() catch err:
+        return err
+    return "done"
+
+fn main() -> Int!:
+    show_kinds()!
+    show_order()!
+    show_texts()!
+    show_numbers()!
+    show_destructors()!
+    print("closed after that: {closed}")
+    show_limits()!
+    task := spawn show_in_a_task()
+    print(await task)
+    return 0

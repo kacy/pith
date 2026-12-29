@@ -1,0 +1,34 @@
+# json.encode_value of a struct with every kind of field, once with a text as the answer
+# and once with an error half way, because the struct holds itself.
+import leakprobe as probe
+import std.json as json
+
+struct Node:
+    pub id: Int
+    pub name: String
+    pub ratio: Float
+    pub note: String?
+    pub tags: List[String]
+    pub counts: Map[String, Int]
+    pub children: List[Node]
+    pub by_name: Map[String, Node]
+    pub next: Node?
+
+fn node(id: Int) -> Node:
+    return Node(id, "node {id}", 0.5, "note {id}", ["a{id}", "b"], {"k{id}": id, "a": 1}, [], {}, none)
+
+fn main():
+    mut size := 0
+    for i in 0..probe.rounds():
+        root := node(i)
+        root.children.push(node(i + 1))
+        root.by_name["n{i}"] = node(i + 2)
+        size += (json.encode_value(root) catch "").len()
+        if i % 16 == 0:
+            root.next = root
+            if json.encode_value(root).is_ok:
+                size = 0
+            root.next = none
+    if size == 0:
+        print("impossible")
+    print("{probe.peak_kb()}")

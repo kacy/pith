@@ -4,9 +4,10 @@
 //
 //   writer  serde_json::to_vec on typed Vec<OrderEvent>
 //   dom     dynamic serde_json::Value::Array built fresh each round + to_vec
+//   value   a struct that holds the slice, serialized directly
 //
 // build: cargo build --release --manifest-path bench/json_encode_rust/Cargo.toml
-// run:   ./bench/json_encode_rust/target/release/json_encode_rust <writer|dom> <rounds>
+// run:   ./bench/json_encode_rust/target/release/json_encode_rust <writer|dom|value> <rounds>
 
 use std::env;
 
@@ -22,6 +23,11 @@ struct OrderEvent {
     message: String,
     region: String,
     service: String,
+}
+
+#[derive(Serialize)]
+struct OrderBatch {
+    events: Vec<OrderEvent>,
 }
 
 fn arg_text(i: usize, fallback: &str) -> String {
@@ -95,15 +101,20 @@ fn encode_dom_round(batch: &[OrderEvent]) -> Vec<u8> {
 fn main() {
     let mode = arg_text(1, "writer");
     let rounds = arg_int(2, 20000);
-    let batch = make_batch();
+    let orders = OrderBatch {
+        events: make_batch(),
+    };
+    let batch = &orders.events;
     let mut total_bytes: i64 = 0;
     let mut first_hash: i64 = 0;
     let mut sample_sum: i64 = 0;
     for r in 0..rounds {
         let raw = if mode == "dom" {
-            encode_dom_round(&batch)
+            encode_dom_round(batch)
+        } else if mode == "value" {
+            serde_json::to_vec(&orders).unwrap()
         } else {
-            serde_json::to_vec(&batch).unwrap()
+            serde_json::to_vec(batch).unwrap()
         };
         let n = raw.len();
         total_bytes += n as i64;

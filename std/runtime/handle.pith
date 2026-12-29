@@ -8,22 +8,21 @@
 import std.bytes as bytes
 import std.c as c
 import std.runtime.fd as fd
+import std.runtime.handle_table as table
+from std.runtime.handle_table import State
 
 extern "c":
     fn read(file: Int32, into: Pointer, count: Int) -> Int
     fn recv(file: Int32, into: Pointer, count: Int, flags: Int32) -> Int
     fn send(file: Int32, source: Pointer, count: Int, flags: Int32) -> Int
+    fn shutdown(file: Int32, sides: Int32) -> Int32
     fn write(file: Int32, source: Pointer, count: Int) -> Int
 
 extern "pith":
-    fn pith_handle_hold(handle: Int) -> Int
-    fn pith_handle_release(handle: Int) -> Int
-    fn pith_handle_wait(handle: Int, to_read: Int, timeout_ms: Int) -> Int
-    fn pith_handle_ready(handle: Int, to_read: Int, timeout_ms: Int) -> Int
-    fn pith_handle_close(handle: Int) -> Int
-    fn pith_handle_shut_down(handle: Int) -> Int
-    fn pith_handle_limit(handle: Int, which: Int) -> Int
-    fn pith_handle_set_limit(handle: Int, which: Int, value: Int)
+    fn pith_file_ended(number: Int)
+    fn pith_file_forget(number: Int)
+    fn pith_file_ready(number: Int, to_read: Int, timeout_ms: Int, state: Pointer) -> Int
+    fn pith_file_wait(number: Int, to_read: Int, timeout_ms: Int, state: Pointer) -> Int
 
 ## what a handle is for. sockets have system calls of their own, which are a little faster and
 ## refuse everything else.
@@ -60,18 +59,52 @@ NEVER := 0
 # instead of an error code: the handle was closed during the call
 WAS_CLOSED := -1
 
+# the error code for too many open files, which is the same on every system
+EMFILE := 24
+
+# the codes, on linux and on macos, for a shutdown of a socket that isn't connected
+NOT_CONNECTED := [107, 57]
+
+# what `shutdown` ends: reading and writing. it has this number on every system
+BOTH_SIDES := 2
+
+## the handle for a file that a call just opened, which returned its number. a number below 0
+## is the error code of the call, which this returns too.
+pub fn of_new(number: Int) -> Int:
+    if number < 0:
+        return number
+    handle := table.open(number)
+    if handle == 0:
+        fd.close_number(number)
+        return -EMFILE
+    return handle
+
 ## the number behind a handle, which stays the file's until `release`.
 pub fn hold(handle: Int) -> Int!:
-    number := unsafe pith_handle_hold(handle)
+    number := table.hold(handle)
     if number < 0:
         fail CLOSED
     return number
+
+# end a hold, and close the file after the last one of a closed handle. returns false when
+# the handle was closed during the hold.
+fn let_go(handle: Int) -> Bool:
+    state := table.release(handle)
+    finish(handle, state)
+    return state == State.Open
+
+# close the file of a handle when nobody uses it any more
+fn finish(handle: Int, state: State):
+    if state == State.Unused:
+        number := table.number_of(handle)
+        unsafe pith_file_forget(number)
+        fd.close_number(number)
 
 ## end a hold after a system call that returned `result`. returns 0, or the code of what
 ## went wrong, for `failure` and `wait_after`.
 pub fn release(handle: Int, result: Int) -> Int:
     code := if result < 0: c.errno() else: 0
-    is_open := unsafe pith_handle_release(handle) != 0
+    is_open := let_go(handle)
     # a close ends the stream, which looks as if the other end had done it
     return if is_open or result > 0: code else: WAS_CLOSED
 
@@ -79,24 +112,32 @@ pub fn release(handle: Int, result: Int) -> Int:
 pub fn failure(code: Int) -> String:
     return if code == WAS_CLOSED: CLOSED else: fd.error_text(code)
 
-fn side(to_read: Bool) -> Int:
-    return if to_read: 1 else: 0
-
 ## wait until a read or a write returns at once, but for at most `most_ms`, or for as long
 ## as it takes when that is negative. returns 1 then, 0 when the time is up, and -1 when the
 ## handle is closed.
 pub fn ready(handle: Int, to_read: Bool, most_ms: Int) -> Int:
-    return unsafe pith_handle_ready(handle, side(to_read), most_ms)
+    return wait_with_hold(handle, to_read, most_ms, true)
 
 ## wait until a call that just found the file not to be ready can go on, or for at most
 ## `most_ms`. returns what `ready` does.
 pub fn wait(handle: Int, to_read: Bool, most_ms: Int) -> Int:
-    return unsafe pith_handle_wait(handle, side(to_read), most_ms)
+    return wait_with_hold(handle, to_read, most_ms, false)
+
+# hold a handle for a wait. `asks_first` is for a file that may be ready already.
+fn wait_with_hold(handle: Int, to_read: Bool, most_ms: Int, asks_first: Bool) -> Int:
+    number := table.hold(handle)
+    if number < 0:
+        return -1
+    side := if to_read: 1 else: 0
+    state := table.state_of(handle)
+    found := unsafe if asks_first: pith_file_ready(number, side, most_ms, state) else: pith_file_wait(number, side, most_ms, state)
+    let_go(handle)
+    return found
 
 # when a call that waits now must end by the limits of the handle, or `NEVER`
 fn end_by_limits(handle: Int, to_read: Bool) -> Int:
-    deadline := unsafe pith_handle_limit(handle, if to_read: READ_DEADLINE else: WRITE_DEADLINE)
-    most := if to_read: unsafe pith_handle_limit(handle, READ_TIMEOUT) else: 0
+    deadline := table.limit(handle, if to_read: READ_DEADLINE else: WRITE_DEADLINE)
+    most := if to_read: table.limit(handle, READ_TIMEOUT) else: 0
     if most == 0:
         return deadline
     end := time_nanos() + most
@@ -182,13 +223,34 @@ pub unsafe fn write_some(handle: Int, kind: Kind, start: Pointer, count: Int) ->
 ## close a handle, which ends the calls that wait for it. returns false when it was closed
 ## already.
 pub fn close(handle: Int) -> Bool:
-    return unsafe pith_handle_close(handle) != 0
+    state := table.close(handle)
+    finish(handle, state)
+    if state == State.Closing:
+        # calls still use the file. a `poll` for a socket notices the shutdown
+        number := table.number_of(handle)
+        unsafe:
+            shutdown(Int32(number), Int32(BOTH_SIDES))
+            pith_file_ended(number)
+        let_go(handle)
+    return state != State.Stale
 
 ## shut a socket down in both directions, without closing it: the calls that wait for it
 ## end, and so does the stream for the other end. returns false when it is closed or the
 ## system refuses.
 pub fn shut_down(handle: Int) -> Bool:
-    return unsafe pith_handle_shut_down(handle) != 0
+    number := table.hold(handle)
+    if number < 0:
+        return false
+    # macos refuses it for a listener and wakes nobody, so the handle remembers it
+    is_done := (unsafe shutdown(Int32(number), Int32(BOTH_SIDES))) == 0 or NOT_CONNECTED.contains(c.errno())
+    table.note_shut_down(handle)
+    unsafe pith_file_ended(number)
+    let_go(handle)
+    return is_done
+
+## whether a handle is open, and not shut down.
+pub fn is_active(handle: Int) -> Bool:
+    return table.is_active(handle)
 
 ## change one of the limits of a handle: `ms` milliseconds, or none when that isn't
 ## positive. a deadline counts from now.
@@ -198,4 +260,6 @@ pub fn set_limit(handle: Int, which: Int, ms: Int):
         limit = min(ms, LONGEST_MS) * NANOS_PER_MS
         if which != READ_TIMEOUT:
             limit += time_nanos()
-    unsafe pith_handle_set_limit(handle, which, limit)
+    if table.hold(handle) >= 0:
+        table.set_limit(handle, which, limit)
+        let_go(handle)

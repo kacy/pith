@@ -2,15 +2,86 @@
 
 use super::MAX_WAIT_MS;
 use crate::concurrency::green;
-use crate::fd_handle::{self, Guard};
 use crate::netpoll;
 use std::os::unix::io::RawFd;
+use std::sync::atomic::{fence, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+/// The state that `std.runtime.handle_table` keeps of a handle. Whoever waits holds the
+/// handle, so the state stays that of this handle.
+#[derive(Clone, Copy)]
+pub(super) struct HandleState<'a>(pub(super) &'a AtomicU64);
+
+impl HandleState<'_> {
+    /// these two are the same in `handle_table.pith`.
+    pub(super) const LIVE: u64 = 1 << 31;
+    pub(super) const SHUT_DOWN: u64 = 1 << 28;
+
+    /// A wait notes first where it is going to wait, and then looks here. A close or a
+    /// shutdown changes the state first, and then looks for waits. Both have a fence between
+    /// the two steps, so one of them sees the other.
+    fn load(self) -> u64 {
+        fence(Ordering::SeqCst);
+        self.0.load(Ordering::Acquire)
+    }
+
+    fn is_live(self) -> bool {
+        self.load() & Self::LIVE != 0
+    }
+
+    /// whether the handle is open, and not shut down.
+    fn is_active(self) -> bool {
+        self.load() & (Self::LIVE | Self::SHUT_DOWN) == Self::LIVE
+    }
+}
+
+/// The threads that wait in `poll` for a file with a handle: the file, and what wakes the
+/// thread. `main` waits like this, and every task does with `PITH_GREEN=0`.
+static WAITING_THREADS: Mutex<Vec<(RawFd, RawFd)>> = Mutex::new(Vec::new());
+/// How many there are, so that a close asks for no lock when there are none.
+static WAITING_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// One of these threads, for as long as it waits.
+struct WaitingThread {
+    entry: (RawFd, RawFd),
+}
+
+impl WaitingThread {
+    fn new(fd: RawFd, wake: RawFd) -> Self {
+        let mut threads = crate::sync::lock(&WAITING_THREADS);
+        threads.push((fd, wake));
+        WAITING_COUNT.fetch_add(1, Ordering::SeqCst);
+        Self { entry: (fd, wake) }
+    }
+}
+
+impl Drop for WaitingThread {
+    fn drop(&mut self) {
+        let mut threads = crate::sync::lock(&WAITING_THREADS);
+        if let Some(at) = threads.iter().position(|entry| *entry == self.entry) {
+            threads.swap_remove(at);
+        }
+        WAITING_COUNT.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Wake the threads that wait for this file.
+pub(super) fn wake_threads(fd: RawFd) {
+    if WAITING_COUNT.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    for (file, wake) in crate::sync::lock(&WAITING_THREADS).iter() {
+        if *file == fd {
+            signal_wake_fd(*wake);
+        }
+    }
+}
+
 /// Scoped per-wait wakeup descriptor used only when a non-green OS thread
-/// (`main` or `PITH_GREEN=0`) blocks in `poll(2)` on a guarded fd.
+/// (`main` or `PITH_GREEN=0`) blocks in `poll(2)` on a file with a handle.
 ///
-/// Created on entry to `poll_wait_guarded_fd` and closed on Drop so non-green
+/// Created on entry to `poll_for_handle` and closed on Drop so non-green
 /// threads never accumulate permanent file descriptors in TLS (which would
 /// otherwise grow `/proc/self/fd` on the thread's first `EAGAIN` wait).
 /// Uses a single `eventfd(2)` on Linux and a self-pipe on other Unix targets.
@@ -55,7 +126,7 @@ impl WakeSignal {
 impl Drop for WakeSignal {
     fn drop(&mut self) {
         // SAFETY: closing the private `eventfd` owned by this call; the
-        // `NonGreenWaitGuard` referencing `self.fd` dropped first.
+        // `WaitingThread` referencing `self.fd` dropped first.
         unsafe {
             libc::close(self.fd);
         }
@@ -119,7 +190,7 @@ impl WakeSignal {
 impl Drop for WakeSignal {
     fn drop(&mut self) {
         // SAFETY: closing the private pipe owned by this call; the
-        // `NonGreenWaitGuard` referencing `self.w` dropped first.
+        // `WaitingThread` referencing `self.w` dropped first.
         unsafe {
             libc::close(self.r);
             libc::close(self.w);
@@ -128,13 +199,13 @@ impl Drop for WakeSignal {
 }
 
 /// Wake a non-green thread parked on a `WakeSignal` descriptor.
-/// Caller must hold `NON_GREEN_WAITERS` so `wake_w` cannot be closed concurrently.
-pub(crate) fn signal_wake_fd(wake_w: RawFd) {
+/// Caller must hold `WAITING_THREADS` so `wake_w` cannot be closed concurrently.
+pub(super) fn signal_wake_fd(wake_w: RawFd) {
     #[cfg(target_os = "linux")]
     {
         let one: u64 = 1;
         // SAFETY: `wake_w` is an open `eventfd` kept alive until the waiter's
-        // `NonGreenWaitGuard` drops (which acquires `NON_GREEN_WAITERS`).
+        // `WaitingThread` drops (which acquires `WAITING_THREADS`).
         unsafe {
             let _ = libc::write(
                 wake_w,
@@ -147,7 +218,7 @@ pub(crate) fn signal_wake_fd(wake_w: RawFd) {
     {
         let byte = 1u8;
         // SAFETY: `wake_w` is an open pipe write end kept alive until the
-        // waiter's `NonGreenWaitGuard` drops (which acquires `NON_GREEN_WAITERS`).
+        // waiter's `WaitingThread` drops (which acquires `WAITING_THREADS`).
         unsafe {
             let _ = libc::write(wake_w, (&byte as *const u8).cast(), 1);
         }
@@ -196,7 +267,7 @@ fn shutdown_wakes(fd: i64) -> bool {
         } == 0
 }
 
-fn poll_wait_guarded_fd(fd: i64, events: i16, timeout_ms: i64, live: &dyn Fn() -> bool) -> i64 {
+fn poll_for_handle(fd: i64, events: i16, timeout_ms: i64, live: &dyn Fn() -> bool) -> i64 {
     if !live() {
         return -1;
     }
@@ -210,9 +281,9 @@ fn poll_wait_guarded_fd(fd: i64, events: i16, timeout_ms: i64, live: &dyn Fn() -
         return if ready == 1 && !live() { -1 } else { ready };
     };
     // Drop order matters: `_reg` is declared after `wake` so `_reg` drops
-    // first (unlinking `wake.write_fd()` under `NON_GREEN_WAITERS`) before
+    // first (unlinking `wake.write_fd()` under `WAITING_THREADS`) before
     // `wake` closes the underlying descriptor(s).
-    let _reg = fd_handle::register_non_green_waiter(fd as RawFd, wake.write_fd());
+    let _reg = WaitingThread::new(fd as RawFd, wake.write_fd());
     if !live() {
         return -1;
     }
@@ -309,37 +380,36 @@ pub(crate) fn poll_wait_any_fd(fd: i64, events: i16, timeout_ms: i64) -> i64 {
     }
 }
 
-/// `wait_ready` on a handle's fd. a close that lands while the caller is parked
+/// `wait_ready` for a file with a handle. a close that lands while the caller is parked
 /// ends the wait with an error rather than a readiness: the reactor resolves a
 /// parked waiter that way itself, and the `poll` branch asks the handle on the
 /// way out. a shutdown ends it too, and with a readiness: the call that waited
 /// then finds the end of the stream, or fails. on macOS and BSDs only the handle
 /// knows about that for a listener, where `shutdown(2)` fails with `ENOTCONN`.
-pub(crate) fn wait_guarded(guard: &Guard, read: bool, timeout_ms: i64) -> i64 {
+pub(super) fn wait_for_handle(fd: i64, state: HandleState, read: bool, timeout_ms: i64) -> i64 {
     crate::perf_stats!(PERF_REACTOR_WAITS += 1);
-    let waited = wait_with(guard.fd().into(), Some(guard), read, timeout_ms);
-    let is_shut_down = guard.is_live() && !guard.is_active();
-    if waited < 0 && is_shut_down {
+    let waited = wait_with(fd, Some(state), read, timeout_ms);
+    if waited < 0 && state.is_live() && !state.is_active() {
         1
     } else {
         waited
     }
 }
 
-/// `wait_guarded` for a caller that has not just seen its syscall would block,
-/// such as `pith_handle_ready`. the reactor wakes a task when the fd's readiness
+/// `wait_for_handle` for a caller that has not just seen its syscall would block,
+/// such as `pith_file_ready`. the reactor wakes a task when the fd's readiness
 /// changes, so a fd that is already ready would never wake it. a green caller
 /// therefore asks the fd first and waits only when it is not ready now.
-pub(crate) fn wait_guarded_level(guard: &Guard, read: bool, timeout_ms: i64) -> i64 {
-    match probe(guard.fd() as i64, read, timeout_ms) {
-        Some(_) if !guard.is_live() => -1,
+pub(super) fn wait_for_handle_level(fd: i64, state: HandleState, read: bool, timeout_ms: i64) -> i64 {
+    match probe(fd, read, timeout_ms) {
+        Some(_) if !state.is_live() => -1,
         Some(ready) => ready,
-        None => wait_guarded(guard, read, timeout_ms),
+        None => wait_for_handle(fd, state, read, timeout_ms),
     }
 }
 
 /// `wait_ready` for `std.runtime.standard`, which can't make its files
-/// non-blocking and so asks before each read; see `wait_guarded_level`. returns `1` when
+/// non-blocking and so asks before each read; see `wait_for_handle_level`. returns `1` when
 /// `file` is ready, `0` once the time is up, and `-1` when it can't be waited for. a
 /// negative `timeout_ms` waits for as long as it takes.
 #[no_mangle]
@@ -370,26 +440,26 @@ pub(super) fn probe(fd: i64, read: bool, timeout_ms: i64) -> Option<i64> {
 /// os-thread branch is an ordinary blocking `poll` and must not spin.
 ///
 /// this is the raw-fd wait, for a standard stream and for the pipe that tells a program
-/// about signals. a call on a handle waits through `wait_guarded`, which also notices the
+/// about signals. a call on a handle waits through `wait_for_handle`, which also notices the
 /// handle being closed under it.
 pub(super) fn wait_ready(fd: i64, read: bool, timeout_ms: i64) -> i64 {
     wait_with(fd, None, read, timeout_ms)
 }
 
-/// the wait all entry points share. with a guard, it also ends once the handle
+/// the wait all entry points share. with the state of a handle, it also ends once that
 /// is closed or shut down.
-fn wait_with(fd: i64, guard: Option<&Guard>, read: bool, timeout_ms: i64) -> i64 {
+fn wait_with(fd: i64, state: Option<HandleState>, read: bool, timeout_ms: i64) -> i64 {
     if fd < 0 {
         return -1;
     }
     let timeout_ms = std::cmp::min(timeout_ms, MAX_WAIT_MS);
-    let live = || guard.is_none_or(Guard::is_active);
+    let live = || state.is_none_or(HandleState::is_active);
     if let Some(task) = green::current_task() {
         return netpoll::wait_io(fd as RawFd, read, timeout_ms, task, &live);
     }
     let events = if read { libc::POLLIN } else { libc::POLLOUT };
-    if guard.is_some() {
-        poll_wait_guarded_fd(fd, events, timeout_ms, &live)
+    if state.is_some() {
+        poll_for_handle(fd, events, timeout_ms, &live)
     } else {
         poll_wait_any_fd(fd, events, timeout_ms)
     }

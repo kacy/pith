@@ -17,7 +17,7 @@
 //! - **Concurrency**: [`concurrency`] (green-thread work-stealing scheduler,
 //!   OS-thread tasks, channels, `Mutex`/`WaitGroup`/`Semaphore`/`AtomicInt`,
 //!   and `blocking` syscall thread pools).
-//! - **OS, I/O & Networking**: [`fd_handle`], [`fdio`], [`netpoll`] (Linux
+//! - **OS, I/O & Networking**: [`fdio`], [`netpoll`] (Linux
 //!   epoll reactor + non-Linux fallback), [`network`] (TCP, Unix sockets, DNS),
 //!   [`host_fs`] (files + `env_overlay`), [`process`], [`signals`],
 //!   [`terminal`], [`platform`].
@@ -103,7 +103,6 @@ pub mod strings;
 pub mod concurrency;
 
 // --- OS, I/O, Networking & Process ---
-pub mod fd_handle;
 pub mod fdio;
 pub mod host_fs;
 // the netpoller builds on Linux (epoll) and macOS/BSDs (kqueue). everywhere

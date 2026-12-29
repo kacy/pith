@@ -1,188 +1,151 @@
 //! What `std.runtime.handle` needs for the files that tasks share and wait for: sockets, and
 //! pipes to other programs.
 //!
-//! Reading, writing and time limits are in Pith. What is here depends on the table of
-//! handles (`fd_handle`) or on the reactor.
+//! The handles are in Pith, and so are reading, writing, closing and time limits. What is
+//! here depends on the reactor. It takes the number of a file, which its caller holds.
 
-use super::wait::{wait_guarded, wait_guarded_level};
-use crate::fd_handle;
-use std::io;
-use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
-
-/// A handle for a new descriptor, which closes it.
-pub(crate) fn register(file: OwnedFd) -> io::Result<i64> {
-    match fd_handle::open(file.as_raw_fd()) {
-        0 => Err(io::Error::from_raw_os_error(libc::EMFILE)),
-        handle => {
-            let _ = file.into_raw_fd();
-            Ok(handle)
-        }
-    }
-}
-
-/// The number behind a handle, which stays the file's until `pith_handle_release`. -1 when
-/// the handle is closed.
-#[no_mangle]
-pub extern "C" fn pith_handle_hold(handle: i64) -> i64 {
-    fd_handle::acquire(handle).map_or(-1, |guard| guard.keep().into())
-}
-
-/// End one `pith_handle_hold`. Returns 0 when the handle was closed during it.
-#[no_mangle]
-pub extern "C" fn pith_handle_release(handle: i64) -> i64 {
-    fd_handle::release(handle).into()
-}
+use super::wait::{wait_for_handle, wait_for_handle_level, wake_threads, HandleState};
+use crate::netpoll;
+use std::os::unix::io::RawFd;
+use std::sync::atomic::AtomicU64;
 
 /// Wait until a file that a call just found not to be ready can be read or written, but for
 /// at most `timeout_ms`, or for as long as it takes when that is negative. Returns 1 when
 /// the call can go on, which it can too once the socket is shut down, 0 when the time is up,
 /// and -1 when the handle is closed or the system can't wait for the file.
+///
+/// # Safety
+/// `state` is the state of a handle in `std.runtime.handle_table`. The caller holds the
+/// handle, and `number` is its file's.
 #[no_mangle]
-pub extern "C" fn pith_handle_wait(handle: i64, to_read: i64, timeout_ms: i64) -> i64 {
-    fd_handle::acquire(handle)
-        .map_or(-1, |guard| wait_guarded(&guard, to_read != 0, timeout_ms))
+pub unsafe extern "C" fn pith_file_wait(
+    number: i64,
+    to_read: i64,
+    timeout_ms: i64,
+    state: *const AtomicU64,
+) -> i64 {
+    // SAFETY: Guaranteed by the caller.
+    let state = HandleState(unsafe { &*state });
+    wait_for_handle(number, state, to_read != 0, timeout_ms)
 }
 
 /// The same for a file that no call has asked yet.
+///
+/// # Safety
+/// As for `pith_file_wait`.
 #[no_mangle]
-pub extern "C" fn pith_handle_ready(handle: i64, to_read: i64, timeout_ms: i64) -> i64 {
-    fd_handle::acquire(handle)
-        .map_or(-1, |guard| wait_guarded_level(&guard, to_read != 0, timeout_ms))
+pub unsafe extern "C" fn pith_file_ready(
+    number: i64,
+    to_read: i64,
+    timeout_ms: i64,
+    state: *const AtomicU64,
+) -> i64 {
+    // SAFETY: Guaranteed by the caller.
+    let state = HandleState(unsafe { &*state });
+    wait_for_handle_level(number, state, to_read != 0, timeout_ms)
 }
 
-/// Close a handle, and end the calls that wait for it. Returns 0 when it was closed already.
+/// End the waits for a file, whose handle was just closed or shut down. The caller holds the
+/// handle, or the number could be another file's by now. For a socket it has called
+/// `shutdown` first, which is what wakes the threads on Linux (see `shutdown_wakes`).
 #[no_mangle]
-pub extern "C" fn pith_handle_close(handle: i64) -> i64 {
-    fd_handle::close(handle).into()
+pub extern "C" fn pith_file_ended(number: i64) {
+    netpoll::on_close(number as RawFd);
+    wake_threads(number as RawFd);
 }
 
-/// Shut a socket down in both directions, which ends the calls that wait for it. The handle
-/// stays open. Returns 0 when it is closed or the system refuses.
+/// Forget a file that nobody uses any more, right before it's closed.
 #[no_mangle]
-pub extern "C" fn pith_handle_shut_down(handle: i64) -> i64 {
-    let Some(guard) = fd_handle::acquire(handle) else {
-        return 0;
-    };
-    // SAFETY: the guard keeps the descriptor open.
-    let refused = unsafe { libc::shutdown(guard.fd(), libc::SHUT_RDWR) } != 0;
-    // macOS says ENOTCONN for a listener and wakes nobody, so the handle remembers it, and
-    // wakes the tasks itself
-    let ok = !refused || super::errno() == libc::ENOTCONN;
-    fd_handle::mark_shutdown(&guard);
-    ok.into()
-}
-
-/// One of the three numbers that `std.runtime.handle` keeps with a handle, which are 0 at
-/// first. 0 when the handle is closed.
-#[no_mangle]
-pub extern "C" fn pith_handle_limit(handle: i64, which: i64) -> i64 {
-    fd_handle::acquire(handle).map_or(0, |guard| fd_handle::limit(&guard, which as usize))
-}
-
-/// Change one of these numbers. Nothing happens when the handle is closed.
-#[no_mangle]
-pub extern "C" fn pith_handle_set_limit(handle: i64, which: i64, value: i64) {
-    if let Some(guard) = fd_handle::acquire(handle) {
-        fd_handle::set_limit(&guard, which as usize, value);
-    }
+pub extern "C" fn pith_file_forget(number: i64) {
+    netpoll::forget(number as RawFd);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::net::Shutdown;
+    use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+    use std::thread;
     use std::time::{Duration, Instant};
 
-    /// a handle for one end of a pair of sockets, and the other end.
-    fn open_pair() -> (i64, UnixStream) {
-        let (ours, theirs) = UnixStream::pair().expect("a pair of sockets");
-        ours.set_nonblocking(true).expect("non-blocking");
-        (register(ours.into()).expect("a handle"), theirs)
+    /// a file with the state of a handle, and the other end of the file.
+    struct Held {
+        file: UnixStream,
+        state: AtomicU64,
     }
 
-    fn is_open(fd: i32) -> bool {
-        // SAFETY: asks for the flags of a descriptor, whether or not it's open.
-        unsafe { libc::fcntl(fd, libc::F_GETFD) >= 0 }
-    }
+    impl Held {
+        fn pair() -> (Arc<Held>, UnixStream) {
+            let (file, theirs) = UnixStream::pair().expect("a pair of sockets");
+            (Arc::new(Held { file, state: AtomicU64::new(HandleState::LIVE) }), theirs)
+        }
 
-    #[test]
-    fn a_closed_handle_keeps_its_number_until_the_last_release() {
-        let (handle, _theirs) = open_pair();
-        let fd = pith_handle_hold(handle) as i32;
-        assert_eq!(pith_handle_close(handle), 1);
-        assert_eq!(pith_handle_close(handle), 0);
-        assert_eq!(pith_handle_hold(handle), -1);
-        assert_eq!(pith_handle_wait(handle, 0, -1), -1);
-        assert_eq!(pith_handle_ready(handle, 0, -1), -1);
-        assert!(is_open(fd), "the number is still the socket's");
-        assert_eq!(pith_handle_release(handle), 0);
-    }
+        fn number(&self) -> i64 {
+            self.file.as_raw_fd().into()
+        }
 
-    #[test]
-    fn a_release_says_whether_the_handle_is_open() {
-        let (handle, _theirs) = open_pair();
-        assert!(pith_handle_hold(handle) >= 0);
-        assert_eq!(pith_handle_release(handle), 1);
-        assert_eq!(pith_handle_close(handle), 1);
+        fn wait(&self, to_read: bool, timeout_ms: i64) -> i64 {
+            // SAFETY: the state lives as long as the file.
+            unsafe { pith_file_wait(self.number(), to_read.into(), timeout_ms, &self.state) }
+        }
+
+        fn ready(&self, to_read: bool, timeout_ms: i64) -> i64 {
+            // SAFETY: As above.
+            unsafe { pith_file_ready(self.number(), to_read.into(), timeout_ms, &self.state) }
+        }
+
+        /// change the state while a thread waits, and return what the wait does.
+        fn wait_until(self: Arc<Held>, state: u64) -> i64 {
+            let waiting = Arc::clone(&self);
+            let waiter = thread::spawn(move || waiting.wait(true, -1));
+            thread::sleep(Duration::from_millis(30));
+            self.state.store(state, Ordering::SeqCst);
+            self.file.shutdown(Shutdown::Both).expect("shut down");
+            pith_file_ended(self.number());
+            waiter.join().expect("the waiter panicked")
+        }
     }
 
     #[test]
     fn a_close_ends_a_wait() {
-        let (handle, _theirs) = open_pair();
-        let waiter = std::thread::spawn(move || pith_handle_wait(handle, 1, -1));
-        std::thread::sleep(Duration::from_millis(30));
-        assert_eq!(pith_handle_close(handle), 1);
-        assert_eq!(waiter.join().expect("the waiter panicked"), -1);
+        let (held, _theirs) = Held::pair();
+        assert_eq!(Arc::clone(&held).wait_until(0), -1);
+        assert_eq!(held.wait(false, -1), -1);
+        assert_eq!(held.ready(false, -1), -1);
+        assert_eq!(held.ready(false, 0), -1);
     }
 
     #[test]
-    fn a_shutdown_ends_a_wait_and_leaves_the_handle_open() {
-        let (handle, _theirs) = open_pair();
-        let waiter = std::thread::spawn(move || pith_handle_wait(handle, 1, -1));
-        std::thread::sleep(Duration::from_millis(30));
-        assert_eq!(pith_handle_shut_down(handle), 1);
-        assert_eq!(waiter.join().expect("the waiter panicked"), 1);
-        assert_eq!(pith_handle_wait(handle, 1, -1), 1);
-        assert_eq!(pith_handle_close(handle), 1);
-        assert_eq!(pith_handle_shut_down(handle), 0);
+    fn a_shutdown_ends_a_wait_as_if_the_file_was_ready() {
+        let (held, _theirs) = Held::pair();
+        let shut_down = HandleState::LIVE | HandleState::SHUT_DOWN;
+        assert_eq!(Arc::clone(&held).wait_until(shut_down), 1);
+        assert_eq!(held.wait(true, -1), 1);
     }
 
     #[test]
     fn a_wait_ends_when_the_other_end_writes_or_closes() {
-        let (handle, mut theirs) = open_pair();
+        let (held, mut theirs) = Held::pair();
         theirs.write_all(b"x").expect("written");
-        assert_eq!(pith_handle_wait(handle, 1, -1), 1);
-        assert_eq!(pith_handle_ready(handle, 1, 0), 1);
+        assert_eq!(held.wait(true, -1), 1);
+        assert_eq!(held.ready(true, 0), 1);
         drop(theirs);
-        assert_eq!(pith_handle_ready(handle, 1, i64::MAX), 1);
-        assert_eq!(pith_handle_close(handle), 1);
+        assert_eq!(held.ready(true, i64::MAX), 1);
     }
 
     #[test]
     fn a_wait_has_a_limit() {
-        let (handle, _theirs) = open_pair();
+        let (held, _theirs) = Held::pair();
         let start = Instant::now();
-        assert_eq!(pith_handle_ready(handle, 1, 0), 0);
-        assert_eq!(pith_handle_wait(handle, 1, 40), 0);
-        assert_eq!(pith_handle_ready(handle, 1, 40), 0);
+        assert_eq!(held.ready(true, 0), 0);
+        assert_eq!(held.wait(true, 40), 0);
+        assert_eq!(held.ready(true, 40), 0);
         assert!(start.elapsed() >= Duration::from_millis(80));
         // there is room for more at once
-        assert_eq!(pith_handle_ready(handle, 0, 0), 1);
-        assert_eq!(pith_handle_close(handle), 1);
-    }
-
-    #[test]
-    fn limits_go_with_the_handle() {
-        let (handle, _theirs) = open_pair();
-        assert_eq!(pith_handle_limit(handle, 0), 0);
-        pith_handle_set_limit(handle, 0, 250);
-        pith_handle_set_limit(handle, 2, 7);
-        let limits = [0, 1, 2].map(|which| pith_handle_limit(handle, which));
-        assert_eq!(limits, [250, 0, 7]);
-        assert_eq!(pith_handle_close(handle), 1);
-        assert_eq!(pith_handle_limit(handle, 0), 0);
-        pith_handle_set_limit(handle, 0, 9);
-        assert_eq!(pith_handle_limit(handle, 0), 0);
+        assert_eq!(held.ready(false, 0), 1);
     }
 }

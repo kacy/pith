@@ -1,10 +1,12 @@
 # std.runtime.pipe: pipes between this program and the ones that it starts.
 
+import std.bytes as bytes
 import std.c as c
 import std.runtime.fd as fd
 import std.runtime.handle as handles
 
 extern "pith":
+    # both return the number of a file, or the error code as a negative number
     fn pith_pipe_open(to_read: Int, other: Pointer) -> Int
     fn pith_pipe_to_child(child: Int) -> Int
 
@@ -23,16 +25,20 @@ impl Drop for Pipe:
 ## a new pipe: this program's end, to read from or to write to, and the other end.
 pub fn open(to_read: Bool) -> (Pipe, fd.OpenFile)!:
     other := c.buffer(8)!
-    handle := unsafe pith_pipe_open(if to_read: 1 else: 0, other.pointer())
-    if handle == 0:
-        fail fd.error_text(c.errno())
-    return (Pipe(handle), fd.OpenFile(unsafe other.pointer().load[Int]()))
+    number := unsafe pith_pipe_open(if to_read: 1 else: 0, other.pointer())
+    if number < 0:
+        fail fd.error_text(-number)
+    theirs := fd.OpenFile(unsafe other.pointer().load[Int]())
+    handle := handles.of_new(number)
+    if handle < 0:
+        fail fd.error_text(-handle)
+    return (Pipe(handle), theirs)
 
 ## something that can be read, as far as `ready` can tell, once a child has ended. there is
 ## none where the system can't say when that happens.
 pub fn end_of_child(child: Int) -> Pipe?:
-    handle := unsafe pith_pipe_to_child(child)
-    return if handle == 0: none else: Pipe(handle)
+    handle := handles.of_new(unsafe pith_pipe_to_child(child))
+    return if handle < 0: none else: Pipe(handle)
 
 ## close this program's ends of the pipes to another one. what waits for any of them fails, and
 ## never sees how the other program reacts to the first close, such as an end of its output
@@ -71,3 +77,31 @@ impl Pipe:
     ## close this end. returns false when it was closed already.
     fn close() -> Bool:
         return handles.close(self.handle)
+
+test "a pipe that is held stays open after a close":
+    ends := open(true)!
+    pipe := ends.0
+    handles.hold(pipe.handle)!
+    assert(pipe.close())
+    assert(not pipe.close())
+    # nobody could write if this end was gone
+    assert_eq(unsafe ends.1.write_some("x".pointer(), 1), 1)
+    assert_eq(handles.failure(handles.release(pipe.handle, 0)), handles.CLOSED)
+
+test "the last release after a close closes a pipe":
+    ends := open(false)!
+    pipe := ends.0
+    handles.hold(pipe.handle)!
+    assert(pipe.close())
+    handles.release(pipe.handle, 0)
+    # this waits for as long as somebody can write
+    assert_eq(ends.1.read_into(bytes.buffer(), 1, fd.NEXT)!, 0)
+
+test "a close ends the reads that wait for a pipe":
+    ends := open(true)!
+    pipe := ends.0
+    readers := [spawn pipe.read(1), spawn pipe.read(1), spawn pipe.read_rest()]
+    sleep(20)
+    assert(pipe.close())
+    for reader in readers:
+        assert_eq((await reader).err, handles.CLOSED)

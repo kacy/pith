@@ -18,6 +18,8 @@
 #
 # the others are the limits that `std.runtime.handle` keeps with a handle.
 #
+# the runtime reads bits 28 and 31 too, while a call waits (`runtime/src/fdio/wait.rs`).
+#
 # `make loom-check` runs these functions side by side in every order that the memory model
 # allows (`runtime/loom_pith/models/handle_table.pith`). change the model with the code.
 
@@ -71,10 +73,14 @@ pub enum State:
     ## it wasn't open
     Stale
 
+## the number of the file that a handle is for.
+pub fn number_of(handle: Int) -> Int:
+    return bit_and(handle, NUMBER)
+
 # the record of a handle's number, or null when that never had a handle. a value that isn't a
 # handle can have a record too, but `is_open_in` is false for it.
 fn record_of(handle: Int) -> Pointer:
-    number := bit_and(handle, NUMBER)
+    number := number_of(handle)
     if number >= NUMBERS:
         return Pointer(0)
     unsafe:
@@ -137,7 +143,7 @@ pub fn hold(handle: Int) -> Int:
         while is_open_in(state, handle) and bit_and(state, USERS) < MOST_USERS:
             seen := pith_atomic_compare_set(record, state, state.wrapping_add(1))
             if seen == state:
-                return bit_and(handle, NUMBER)
+                return number_of(handle)
             state = seen
     return -1
 
@@ -186,6 +192,10 @@ pub fn note_shut_down(handle: Int):
             state = if seen == state: state + SHUT_DOWN else: seen
         # as in `close`
         pith_atomic_fence()
+
+## where the state of a handle is, for a wait in the runtime. the caller holds the handle.
+pub fn state_of(handle: Int) -> Pointer:
+    return record_of(handle)
 
 ## whether a handle is open, and its socket not shut down.
 pub fn is_active(handle: Int) -> Bool:

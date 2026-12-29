@@ -343,9 +343,10 @@ fn direct_module_roots(root: Int, roots_by_path: Map[String, Int]) -> List[Int]:
 
 # the order in which modules are checked and set up. what a module imports comes before it,
 # and the modules with builtins come before the program's own, which can call a builtin as
-# they set up their globals.
+# they set up their globals. those of std that the program imports don't, and stay ahead.
 fn builtins_first(program_roots: List[Int], builtin_roots: List[Int]) -> List[Int]:
-    mut every := builtin_roots.copy()
+    mut every := program_roots.filter(fn(root: Int) => get_resolved_module_path(root).starts_with("std."))
+    every.extend(builtin_roots)
     every.extend(program_roots)
     roots_by_path := module_root_map(every)
     mut ordered: List[Int] := []

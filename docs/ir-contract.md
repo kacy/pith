@@ -378,7 +378,9 @@ cleanup doesn't say which locals the emitter believes own a count.
 ```
 mark global NAME KIND       a global's kind, after its `global` line.
 mark kind NAME KIND         a local's or parameter's kind. seeded globals are
-                            left out unless the function rebinds the name.
+                            left out unless the function rebinds the name. NAME
+                            can also be a register with the value of an `await`
+                            whose `call` line gives the kind as `unknown`.
 mark owns NAME KIND         the exit cleanup releases NAME, so the emitter
                             counts it as holding one count of KIND.
 mark sets FIELD KIND        the `sstore` that follows writes FIELD of a struct
@@ -401,9 +403,10 @@ mark untracked NAME         NAME is never released by the cleanup.
 ```
 
 A function's `kind`, `owns`, `mixed` and `untracked` marks come just before its
-`endfunc`. A loop's marks come where the loop sets up its slots, and a `sets`,
-`holds` or `payload` mark comes next to the instruction it describes. A slot with no mark is
-one the emitter made for a scalar, such as the flag a short-circuit `and` keeps.
+`endfunc`. A loop's marks come where the loop sets up its slots. A `sets`, `holds` or
+`payload` mark, or the `kind` of a register, comes next to the instruction it describes.
+A slot with no mark is one the emitter made for a scalar, such as the flag a
+short-circuit `and` keeps.
 An enum with no payload variant is marked `int`, since it lowers to an integer
 tag.
 

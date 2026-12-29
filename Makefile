@@ -1811,7 +1811,7 @@ zstd-pure-check:
 # shape (including the block-boundary and single-byte-run edges), the system
 # zstd binary decompresses each frame, and the result must byte-compare to
 # the input. the pure decoder must also read every frame back, and the size
-# table against `zstd -3` keeps the ratios honest.
+# table shows the ratios next to those of `zstd -3`.
 
 zstd-encode-check:
 	@echo "--- pure-pith zstd encoder interop ---"

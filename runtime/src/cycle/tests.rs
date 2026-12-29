@@ -461,7 +461,7 @@ fn stop_eventually() -> bool {
 
 /// a congested process (unrelated tests holding running mutator slots for
 /// longer than the retry ceiling) makes a stop-success assertion hang or
-/// flake rather than fail honestly. the property is still pinned by the
+/// fail at random. the property is still pinned by the
 /// solo-process leak gate, so these tests step aside loudly instead.
 fn skip_congested(test: &str) {
     eprintln!("{test}: skipped, the process never quiesced under concurrent tests");

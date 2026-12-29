@@ -350,7 +350,7 @@ fn resolved_now(options: Options) -> Int:
     if options.now > 0:
         return options.now
     # rfc 7519 numeric dates are unix seconds; time.now() is milliseconds.
-    # comparing claims against the raw millisecond clock made every honestly
+    # comparing claims against the raw millisecond clock made every correctly
     # stamped token look a thousand times older than it was.
     return time.now() / 1000
 
@@ -753,8 +753,8 @@ test "a tampered token does not verify, whichever segment was touched":
         assert(forged != token)
         assert_token_refused(forged, reasons[which])
 
-    # and a segment replaced wholesale rather than nudged: real claims, honestly
-    # encoded, saying something their signature never covered.
+    # and a segment replaced wholesale rather than nudged: real claims, correctly
+    # encoded, that say something their signature never covered.
     fields := strings.split_n(token, ".", MAX_FIELDS)
     forged_claims := encoding.b64_url_raw_encode(bytes.from_string_utf8("{{\"sub\":\"admin\"}}"))
     assert_token_refused(fields[0] + "." + forged_claims + "." + fields[2], "token signature does not verify")
@@ -762,7 +762,7 @@ test "a tampered token does not verify, whichever segment was touched":
 test "the system clock compares in seconds, not milliseconds":
     # every other time test pins the clock with at_time, so this is the only
     # exercise of the default path. it once compared claims against the raw
-    # millisecond clock, which made every honestly stamped token look a
+    # millisecond clock, which made every correctly stamped token look a
     # thousand times older than it was.
     live := sign_hs256("{{\"iat\":" + (time.now() / 1000).to_string() + ",\"exp\":" + (time.now() / 1000 + 3600).to_string() + "}}", secret())!
     stale := sign_hs256("{{\"exp\":" + (time.now() / 1000 - 3600).to_string() + "}}", secret())!

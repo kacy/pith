@@ -89,6 +89,9 @@ pub enum Instruction:
     ArrayRoom(String, Int)
     ## a result, and the storage, parameter or global that it is the address of
     ArrayAddress(String, String)
+    ## a result, which is the address of an array in a struct: the struct, how many bytes
+    ## into it the array is, and the size of the array
+    ArrayField(String, String, Int, Int)
     ## a result, which is the address of an array in an array
     ArrayAt(String, Element)
     ## a result
@@ -205,6 +208,10 @@ fn known(words: List[String]) -> Instruction?:
             if let size = number(words[2]):
                 return Instruction.ArrayRoom(words[1], size)
         "array_addr" if count > 2 => return Instruction.ArrayAddress(words[1], words[2])
+        "array_field" if count > 4 =>
+            if let offset = number(words[3]):
+                if let size = number(words[4]):
+                    return Instruction.ArrayField(words[1], words[2], offset, size)
         "array_at" if count > 6 =>
             if let element = element_in(words):
                 return Instruction.ArrayAt(words[1], element)
@@ -281,7 +288,8 @@ impl Instruction:
             Instruction.StackTuple(result, _) | Instruction.Load(result, _) | Instruction.HasValue(result, _) => [result]
             Instruction.ValueOf(result, _, _) | Instruction.Not(result, _) | Instruction.Binary(_, result, _, _) => [result]
             Instruction.Concat(result, _, _) | Instruction.Append(result, _, _) | Instruction.Allocate(result, _, _) => [result]
-            Instruction.ArrayAddress(result, _) | Instruction.ArrayAt(result, _) | Instruction.ArrayLoad(result, _) => [result]
+            Instruction.ArrayAddress(result, _) | Instruction.ArrayField(result, _, _, _) => [result]
+            Instruction.ArrayAt(result, _) | Instruction.ArrayLoad(result, _) => [result]
             Instruction.ReadField(field) => [field.result]
             Instruction.CallFunction(call) | Instruction.CallPointer(call) | Instruction.CallClosure(call) => [call.result]
             Instruction.CallForPair(flag, call) => [flag, call.result]
@@ -295,6 +303,7 @@ impl Instruction:
             Instruction.ReturnPair(first, second) | Instruction.Binary(_, _, first, second) => [first, second]
             Instruction.StoreField(first, _, second) => [first, second]
             Instruction.ReadField(field) => [field.object]
+            Instruction.ArrayField(_, object, _, _) => [object]
             Instruction.ArrayAt(_, element) | Instruction.ArrayLoad(_, element) => [element.array, element.index]
             Instruction.ArrayStore(value, element) => [value, element.array, element.index]
             Instruction.ArrayCopy(to, source, _) => [to, source]
@@ -349,6 +358,7 @@ impl Instruction:
             Instruction.Allocate(result, name, fields) => Instruction.Allocate(register(result), name, fields.map(register))
             Instruction.ArrayRoom(name, size) => Instruction.ArrayRoom(variable(name), size)
             Instruction.ArrayAddress(result, name) => Instruction.ArrayAddress(register(result), variable(name))
+            Instruction.ArrayField(result, object, offset, size) => Instruction.ArrayField(register(result), register(object), offset, size)
             Instruction.ArrayAt(result, element) => Instruction.ArrayAt(register(result), element.renamed(register))
             Instruction.ArrayLoad(result, element) => Instruction.ArrayLoad(register(result), element.renamed(register))
             Instruction.ArrayStore(value, element) => Instruction.ArrayStore(register(value), element.renamed(register))
@@ -391,6 +401,7 @@ impl Instruction:
             Instruction.CallClosure(call) => call.text("callc")
             Instruction.ArrayRoom(name, size) => "array {name} {size}"
             Instruction.ArrayAddress(result, name) => "array_addr {result} {name}"
+            Instruction.ArrayField(result, object, offset, size) => "array_field {result} {object} {offset} {size}"
             Instruction.ArrayAt(result, element) => element.text("array_at", result)
             Instruction.ArrayLoad(result, element) => element.text("array_load", result)
             Instruction.ArrayStore(value, element) => element.text("array_store", value)
@@ -406,7 +417,7 @@ LINES := [
     "field 1 2 16 int size", "field 1 2 16 string name lasts", "sstore 1 0 2", "optflag 1 2", "optval 1 2 int value",
     "bnot 1 2", "add 1 2 3", "concat 1 2 3", "concatn 1 258 2 3", "appendn 1 2 4 5 6", "salloc 1 Point 2 4 5",
     "call 1 f int 2 3 4", "call 1 f void 0", "rcall 1 2 f string 1 3", "calli 1 2 int 1 3", "callc 1 2 int 1 3", "param x",
-    "loc 12", "array xs 40", "array_addr 1 xs", "array_at 1 32 2 3 4 trap", "array_load 1 f64 2 3 4 -", "array_store 1 u8 2 3 4 L5",
+    "loc 12", "array xs 40", "array_addr 1 xs", "array_field 1 2 16 40", "array_at 1 32 2 3 4 trap", "array_load 1 f64 2 3 4 -", "array_store 1 u8 2 3 4 L5",
     "array_copy 1 2 40"
 ]
 

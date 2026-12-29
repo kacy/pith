@@ -23,7 +23,7 @@ pub struct Storage:
     pub is_writable: Bool
     ## the name of the array that it is, or is a part of
     root: String = ""
-    ## whether a function that is called can write to it by its name
+    ## whether a function that is called can write to it in another way
     is_exposed: Bool = false
 
 ## the arrays that a program's functions share.
@@ -97,6 +97,7 @@ impl ArrayCheck:
                 Instruction.ArrayAddress(result, name) =>
                     if let storage = self.storage_of(name):
                         self.addresses[result] = storage
+                Instruction.ArrayField(result, object, _, size) => self.addresses[result] = Storage(size, true, object, true)
                 Instruction.ArrayAt(result, element) =>
                     if let around = self.addresses.get(element.array):
                         self.addresses[result] = Storage(number(element.kind).unwrap_or(0), around.is_writable, around.root, around.is_exposed)
@@ -143,7 +144,7 @@ impl ArrayCheck:
             if given == none or wanted == none or not has_place(given.value(), wanted.value()):
                 fail "argument {at + 1} of {call.callee} is the wrong array"
             if given.value().is_exposed:
-                fail "a global for argument {at + 1} of {call.callee}, which can write to it"
+                fail "a global or a field for argument {at + 1} of {call.callee}, which can write to it"
             if wanted.value().is_writable and count_where(call.arguments, fn(other: String) => self.root_of(other) == given.value().root) > 1:
                 fail "the result of {call.callee} in one of its arguments"
         return true
@@ -161,6 +162,11 @@ impl ArrayCheck:
             Instruction.ArrayAddress(_, name) =>
                 if self.storage_of(name) == none:
                     fail "{name} is not an array"
+            Instruction.ArrayField(_, object, offset, size) =>
+                if self.has_address([object]):
+                    fail "an address as a struct"
+                if offset < 0 or offset % 8 != 0 or size < 1:
+                    fail "a wrong place in a struct"
             Instruction.ArrayAt(_, element) =>
                 self.array_around(element, number(element.kind).unwrap_or(0))!
             Instruction.ArrayLoad(_, element) =>
@@ -234,7 +240,7 @@ ROOM := "func f 1 int; param n word; array xs 40; array ys 40; array m 80; array
 test "the array instructions may use an address":
     for line in [
         "array_load 9 f64 1 0 5 trap", "array_store 0 i64 1 0 5 L1", "array_at 4 40 3 0 2 -; array_copy 4 1 40", "array_copy 1 2 40",
-        "array_addr 4 table; array_store 0 u8 4 0 80 trap", "store n 0", "store other 0", "call 5 takes int 2 0 1", "call 5 gives void 1 2", "array_addr 4 lasting; call 5 takes int 2 0 4", "call 5 changes void 2 2 1",
+        "array_addr 4 table; array_store 0 u8 4 0 80 trap", "store n 0", "store other 0", "call 5 takes int 2 0 1", "call 5 gives void 1 2", "array_addr 4 lasting; call 5 takes int 2 0 4", "array_field 4 0 16 40; array_copy 4 1 40", "call 5 changes void 2 2 1",
         "rcall 5 6 takes int 2 0 1", "array_load 9 u8 1 0 40 trap"
     ]:
         assert_eq(problem_in([
@@ -270,7 +276,11 @@ test "an address goes nowhere else":
         "array_at 4 40 3 0 3 trap": "3 elements of 40 bytes in an array of 80",
         "array_copy 1 3 40": "a copy of 40 bytes from an array of 80 to one of 40",
         "array_copy 1 0 40": "register 0 has no array",
-        "array_addr 4 table; array_at 5 40 4 0 2 -; call 9 takes int 2 0 5": "a global for argument 2 of takes, which can write to it",
+        "array_addr 4 table; array_at 5 40 4 0 2 -; call 9 takes int 2 0 5": "a global or a field for argument 2 of takes, which can write to it",
+        "array_field 4 0 16 40; call 9 takes int 2 0 4": "a global or a field for argument 2 of takes, which can write to it",
+        "array_field 4 0 16 40; store v 4": "an address in the variable v",
+        "array_field 4 1 16 40": "an address as a struct",
+        "array_field 4 0 12 40": "a wrong place in a struct",
         "call 9 changes void 2 1 1": "the result of changes in one of its arguments",
         "array_at 4 40 3 0 2 -; array_at 5 40 3 0 2 -; call 9 changes void 2 4 5": "the result of changes in one of its arguments",
         "array_addr 4 other": "other is not an array",

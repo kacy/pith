@@ -356,6 +356,10 @@ array NAME BYTES            storage for the array NAME in the frame. each NAME
                             function together 262,144.
 array_addr REG NAME         REG = the address of the array NAME, which is one of
                             the frame, a parameter or a global.
+array_field REG OBJ OFFSET BYTES
+                            REG = the address of an array of BYTES bytes that is
+                            OFFSET bytes into the struct OBJ. it is good for as
+                            long as something has a count of the struct.
 array_at REG SIZE A I COUNT MISS
                             REG = the address of the array that is element I of
                             array A. the elements have SIZE bytes, and COUNT is
@@ -379,7 +383,8 @@ A parameter of kind `array:BYTES` is only read: a function that changes its para
 copies it first. A function that returns an array takes the address to write it to as
 its last parameter, of kind `result:BYTES`, and returns 0. That address never belongs
 to one of the arguments. A global can be an argument only when it is marked `lasts`,
-because the callee could write to another one while it reads the parameter.
+and an array in a struct can't be one: the callee could write to either while it reads
+the parameter, or release the struct.
 
 `finished` (`backend/ir/finish.pith`) refuses a program that breaks any of this, in
 every build and for both backends. As a second check, each backend keeps these

@@ -48,7 +48,7 @@ pith source (.pith)
        backend/cranelift/ (text IR -> Cranelift IR -> machine code)
        backend/llvm/ (text IR -> LLVM modules -> clang, opt and llc in parallel -> ld -r)
   -> object file (.o)
-  -> system linker ($CC / cc) + libpith_runtime, and pith_library for sets and maps
+  -> system linker ($CC / cc) + libpith_runtime, and pith_library for sets, maps and channels
   -> native executable
 ```
 

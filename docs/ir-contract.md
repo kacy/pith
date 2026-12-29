@@ -247,10 +247,9 @@ The callee is either a declared function whose retkind is `result_reg` or
 `result_reg_f`, or a runtime builtin whose row in `runtime_functions.txt`
 returns `I64,I64` (including both fallible Result builtins and consumed
 zero-allocation optional getters such as `pith_list_{get,first,last}_opt_pair`).
-`channel_recv_pair` and `channel_try_recv_pair` are functions
-of the first kind, in `std.runtime.channel`. A `float` payload
-from a runtime builtin arrives as the f64's bits in the second integer word,
-where a `result_reg_f` function returns an actual f64; the consumer handles
+`channel_recv_pair` and `channel_try_recv_pair` are functions of the first kind,
+in the Pith library. A `float` payload from a runtime builtin arrives as the
+f64's bits in the second integer word, where a `result_reg_f` function returns an actual f64; the consumer handles
 both. A plain `call` to a pair-returning callee is a consumer error, as is an
 `rcall` to anything else, and `ir_driver --validate` rejects both before the
 consumer sees them.
@@ -772,9 +771,9 @@ the thread sanitizer only knows the operations of code that it has instrumented.
 
 ### The Pith library
 
-The builtins for sets and maps are in `std/runtime/table.pith`, `sets.pith` and
-`maps.pith`. A build would spend more time on these modules than on a small program, so
-they are compiled once, into the object `pith_library.cranelift.o` or
+The builtins for sets, maps and channels are in `std/runtime/table.pith`, `sets.pith`,
+`maps.pith` and `channel.pith`. A build would spend more time on these modules than on a
+small program, so they are compiled once, into the object `pith_library.cranelift.o` or
 `pith_library.llvm.o`. It is beside `libpith_runtime.a` in a release. In a checkout it is
 in `target/release/`, and `pith` makes it when a program first needs it, and again when the
 compiler or one of the modules changes. A release without the object for a backend compiles
@@ -791,7 +790,7 @@ therefore has no frames of the library. Arithmetic that traps would stop a progr
 message, so the modules use `wrapping_add` and similar functions, or check for an overflow
 and call `pith_runtime_error`.
 
-`ir_driver --with-library` leaves the three modules out of a program. Dead code removal then
+`ir_driver --with-library` leaves these modules out of a program. Dead code removal then
 writes an `import` line for each function of the library that live code calls. `main` calls
 `library.start` ahead of the program's own globals. If the program needs nothing else from
 the library, the call is removed and the object is not linked.

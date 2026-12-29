@@ -45,8 +45,8 @@ any values still queued are released with it. `PITH_PERF_STATS=1` reports
 `channels:` line; docs/channel_ownership.md has the design.
 
 The methods of a channel and `select` are Pith functions in
-`std/runtime/channel.pith`. The compiler adds this module to a program that names
-the type, so other programs don't pay for it. The runtime
+`std/runtime/channel.pith`. A program links the functions of this module that it
+calls from the [Pith library](../ir-contract.md#the-pith-library). The runtime
 (`runtime/src/concurrency/`) keeps what depends on the platform or on the
 scheduler: `channel.rs` makes and frees channels, and shows them to the cycle
 collector, and `parking.rs` lets a task or a thread sleep and wakes it.

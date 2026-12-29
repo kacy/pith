@@ -126,7 +126,8 @@ edges](book/rough-edges.md).
   the parsed document.
 - **TOML has no dates or times**. `std.toml` reads the rest of TOML v1.0. A document
   with a date or a time in it is an error, so put the value in quotes. An integer has to
-  fit an `Int`.
+  fit an `Int`. A value more than 128 levels deep is refused, where each table in a
+  header or a dotted key is a level.
 - **Plaintext HTTP/2 needs its own listener**. `web.listen_tls` speaks HTTP/2 or
   HTTP/1.1, whichever the client asks for. Without TLS, call `listen_h2c` for HTTP/2.
   `std.net.http` on its own is HTTP/1.1.

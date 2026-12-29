@@ -19,6 +19,8 @@ pub struct Native:
     pub abi: String
     ## the option that has `ir_driver` finish the ir
     pub finish: String
+    ## whether the settings of this build are those that the library is compiled with
+    pub fits_library: Bool
 
 ## ask the native program about itself. an unknown value of a setting is an error.
 pub fn read_native(path: String) -> Native!:
@@ -29,7 +31,7 @@ pub fn read_native(path: String) -> Native!:
     for line in said.stdout.split("\n"):
         if let parts = line.split_once(" "):
             facts[parts.0] = parts.1
-    return Native(path, paths.dir(fs.real_path(path)!), facts["abi"], facts["finish"])
+    return Native(path, paths.dir(fs.real_path(path)!), facts["abi"], facts["finish"], facts["library"] == "yes")
 
 impl Native:
     ## the checkout that it was built in, or none for an install. a directory named
@@ -55,6 +57,16 @@ impl Native:
         if not fs.exists(library):
             fail "Runtime library not found at {library}"
         return library
+
+    ## where the library for a backend is, or none for an install that came without it. in a
+    ## checkout, it may have to be built first.
+    pub fn library(backend: String) -> String?:
+        name := "pith_library.{backend}.o"
+        beside := paths.join(self.dir, name)
+        installed := paths.join(self.dir, "../lib/{name}")
+        if self.checkout() != none:
+            return beside
+        return if fs.exists(beside): beside elif fs.exists(installed): installed else: none
 
     # in a checkout, build the runtime again when its sources are newer.
     fn rebuild_runtime(library: String) -> Bool!:
@@ -202,7 +214,7 @@ test "an ir_driver needs a record of this runtime, and is made after the seed":
 test "a checkout is known by its seed":
     root := fs.make_temp_dir("pith-toolchain-")!
     defer fs.remove_tree(root)
-    native := Native("pith", paths.join(root, "target/release"), "", "")
+    native := Native("pith", paths.join(root, "target/release"), "", "", false)
     assert_eq(native.checkout(), none)
     fs.make_dirs(paths.dir(paths.join(root, SEED)))
     assert_eq(native.checkout(), none)

@@ -1,9 +1,9 @@
 from lexer import lex_all
 from parser import parse_with_file, parser_diagnostics, parser_has_errors
-from pith_builtins import MAPS, SETS, TABLE
+from pith_builtins import LIBRARY, LIBRARY_MODULES, MAPS, SETS, TABLE, library_builtins
 from ast import reset_arena, get_node, unwrap_pub
 from ir_metadata import ir_builtin_result_ok_kind, ir_builtin_result_retkind, ir_is_opt_pair_builtin_name, ir_is_pair_builtin_name
-from ir_emitter import begin_combined_strings, clear_reachable_nodes, emit_ir, emit_ir_lines, end_combined_strings, reset_startup_init_funcs, set_import_roots, set_all_module_roots, set_all_module_files, set_entry_root, set_startup_order, set_current_module_path, set_current_source_file, set_reachable_nodes, set_test_mode, set_test_source_file, set_count_marks
+from ir_emitter import add_startup_call, begin_combined_strings, clear_reachable_nodes, emit_ir, emit_ir_lines, end_combined_strings, reset_startup_init_funcs, set_import_roots, set_all_module_roots, set_all_module_files, set_entry_root, set_startup_order, set_current_module_path, set_current_source_file, set_reachable_nodes, set_test_mode, set_test_source_file, set_count_marks
 from driver import init_driver, resolve_builtin_modules, resolve_imports, get_driver_parse_diagnostics, driver_has_parse_errors, get_resolved_module_path, get_resolved_module_file, find_imports, import_timing_line, startup_order
 from checker import initialize_checker, set_checker_module_path, set_checker_file_path, c_run_module
 from program_graph import reachable_fn_nodes
@@ -15,6 +15,7 @@ from ir_extern import ir_extern_lines
 from ir_module_emit import ir_prof_p1_us, ir_prof_p2_us, ir_prof_body_us
 from ir.check import check_text
 from ir.finish import finished
+from ir.reach import LIBRARY_START
 import std.fs as fs
 import std.time as time
 
@@ -27,6 +28,10 @@ struct CliArgs:
     is_finished: Bool
     # and take closures apart
     has_direct_closures: Bool
+    # leave the functions of the library to the linker
+    has_library: Bool
+    # write the library: a program whose builtins others call
+    is_library: Bool
     # the file to write the ir to, or "" for the standard output
     output: String
 
@@ -243,6 +248,8 @@ fn parse_args() -> CliArgs:
     mut validate_combined := false
     mut is_finished := false
     mut has_direct_closures := false
+    mut has_library := false
+    mut is_library := false
     mut output := ""
     for arg, i in a:
         if i == 0:
@@ -256,6 +263,8 @@ fn parse_args() -> CliArgs:
             "--combined" => emit_combined = true
             "--validate" => validate_combined = true
             "--live" => is_finished = true
+            "--with-library" => has_library = true
+            "--library" => is_library = true
             "--optimize" =>
                 is_finished = true
                 has_direct_closures = true
@@ -268,9 +277,9 @@ fn parse_args() -> CliArgs:
         usage()
         exit(1)
 
-    return CliArgs(path, emit_tests, emit_combined, validate_combined, is_finished, has_direct_closures, output)
+    return CliArgs(path, emit_tests, emit_combined, validate_combined, is_finished, has_direct_closures, has_library, is_library, output)
 
-fn parse_and_check(path: String, emit_tests: Bool) -> ParsedModule!:
+fn parse_and_check(path: String, emit_tests: Bool, linked: List[String]) -> ParsedModule!:
     source := read_file(path) catch:
         print_err(unreadable_source_message(path))
         exit(1)
@@ -285,7 +294,7 @@ fn parse_and_check(path: String, emit_tests: Bool) -> ParsedModule!:
     init_driver(path)
     t_imp0 := time.mono_millis()
     import_roots := resolve_imports(root, path)!
-    import_roots.extend(resolve_builtin_modules(path, emit_tests)!)
+    import_roots.extend(resolve_builtin_modules(path, emit_tests, linked)!)
     t_imp1 := time.mono_millis()
     if driver_has_parse_errors():
         print_err(render_diagnostics_for_path(get_driver_parse_diagnostics(), path, source)!)
@@ -437,7 +446,9 @@ fn configure_all_module_roots(import_roots: List[Int]):
         all_files.push(normalize_ir_source_file(get_resolved_module_file(import_root), mpath))
     set_all_module_roots(import_roots, all_paths)
     set_all_module_files(all_paths, all_files)
-    set_startup_order(startup_order(import_roots).map(fn(import_root: Int) => get_resolved_module_path(import_root)))
+    mut order := [LIBRARY]
+    order.extend(startup_order(import_roots).map(fn(import_root: Int) => get_resolved_module_path(import_root)))
+    set_startup_order(order)
 
 fn emit_module_ir_lines(root: Int, import_roots: List[Int], module_path: String, source_file: String, emit_tests: Bool) -> List[String]:
     configure_emitter(import_roots, emit_tests)
@@ -446,7 +457,7 @@ fn emit_module_ir_lines(root: Int, import_roots: List[Int], module_path: String,
     return emit_ir_lines(root)
 
 fn emit_single_file(path: String, emit_tests: Bool) -> String!:
-    parsed := parse_and_check(path, emit_tests)!
+    parsed := parse_and_check(path, emit_tests, [])!
     reset_startup_init_funcs()
     set_test_source_file(if emit_tests: path else: "")
     configure_all_module_roots(parsed.import_roots)
@@ -467,13 +478,30 @@ fn module_declares_main(root: Int) -> Bool:
             return true
     return false
 
+fn library_functions() -> List[String]:
+    mut names := library_builtins()
+    names.push(LIBRARY_START)
+    return names
+
+# a program as the library: others can call its builtins, and its `main` is what they call first.
+fn as_library(lines: List[String]) -> List[String]:
+    mut out := library_functions().map(fn(name: String) => "export {name}")
+    for line in lines:
+        words := line.split(" ")
+        if words.len() > 1 and words[0].starts_with("func") and words[1] == "main":
+            words[1] = LIBRARY_START
+            out.push(words.join(" "))
+        else:
+            out.push(line)
+    return out
+
 # the ir of a whole program, ready for a backend when `args` says so.
 fn emit_combined_file(args: CliArgs) -> String!:
     path := args.path
     emit_tests := args.emit_tests
     show_timings := env("PITH_TIMINGS") == "1"
     t0 := time.mono_millis()
-    parsed := parse_and_check(path, emit_tests)!
+    parsed := parse_and_check(path, emit_tests, if args.has_library: LIBRARY_MODULES else: [])!
     t1 := time.mono_millis()
     set_test_source_file(if emit_tests: path else: "")
     root := parsed.root
@@ -490,6 +518,8 @@ fn emit_combined_file(args: CliArgs) -> String!:
     # startup initializers into ir_startup_init_funcs; the entry module's main
     # calls them in the driver's startup_order.
     reset_startup_init_funcs()
+    if args.has_library:
+        add_startup_call(LIBRARY, LIBRARY_START)
     begin_combined_strings()
     mut all_roots: List[Int] := [root]
     all_roots.extend(parsed.import_roots)
@@ -516,12 +546,12 @@ fn emit_combined_file(args: CliArgs) -> String!:
     clear_reachable_nodes()
     end_combined_strings()
 
-    combined_lines := drop_repeated_function_bodies(all_lines)
+    combined_lines := drop_repeated_function_bodies(if args.is_library: as_library(all_lines) else: all_lines)
     if args.validate_combined:
         check_text(combined_lines)!
         validate_combined_ir_contract(combined_lines)
     t4 := time.mono_millis()
-    lines := if args.is_finished: finished(combined_lines, args.has_direct_closures) else: combined_lines
+    lines := if args.is_finished: finished(combined_lines, args.has_direct_closures, if args.has_library: library_functions() else: []) else: combined_lines
     t5 := time.mono_millis()
     if show_timings:
         print_err("ir_driver timings: parse_check={t1 - t0}ms reach={t2 - t1}ms emit={t3 - t2}ms (p1={ir_prof_p1_us / 1000}ms p2={ir_prof_p2_us / 1000}ms body={ir_prof_body_us / 1000}ms) dedup={t4 - t3}ms finish={t5 - t4}ms modules={all_roots.len()} lines={combined_lines.len()}")
@@ -561,5 +591,5 @@ fn finish_ir_file(args: CliArgs) -> String!:
         fail "an .ir file needs --live or --optimize"
     lines := read_file(args.path)!.split_exact("\n")
     check_text(lines)!
-    write_ir(args, finished(lines, args.has_direct_closures))!
+    write_ir(args, finished(lines, args.has_direct_closures, []))!
     return ""

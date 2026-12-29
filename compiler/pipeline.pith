@@ -20,8 +20,17 @@ pub COMPILER_HASH_SEED := "compiler"
 # compiler's own programs are built without them.
 BUILD_SETTINGS := [
     "PITH_BACKEND", "PITH_CPU", "PITH_INLINE", "PITH_GREEN_PREEMPT", "PITH_QUARANTINE", "PITH_SANITIZE", "PITH_CHECK_COUNTS",
-    "PITH_DUMP_IR", "PITH_KEEP_SYMBOLS", "PITH_RUNTIME_LIB"
+    "PITH_DUMP_IR", "PITH_KEEP_SYMBOLS", "PITH_RUNTIME_LIB", "PITH_MAPS", "PITH_LLVM_FLAGS", "PITH_LLVM_OPT"
 ]
+
+# the program that the library is made of, and the other files that a checkout makes it from
+LIBRARY_SOURCE := "std/runtime/library.pith"
+LIBRARY_INPUTS := ["std/runtime/maps.pith", "std/runtime/sets.pith", "std/runtime/table.pith", "compiler/ir_driver"]
+
+# what the library is compiled with: the maps that are written in Pith, whichever ones a
+# program uses, and searches that are part of the functions that need them. that takes the
+# backend longer, but no program waits for it, and one call less makes a search faster.
+LIBRARY_SETTINGS := {"PITH_MAPS": "pith", "PITH_LLVM_FLAGS": "-mllvm -inline-threshold=2000"}
 
 ## what to compile, and how.
 pub struct Job:
@@ -73,6 +82,8 @@ pub fn compile(job: Job, native: Native) -> Bool!:
         emit(job.source, options, "{raw}/program.ir", native)!
         return compile_raw(job, native)!
     options.push(native.finish)
+    if find_library(job, native)! != none:
+        options.push("--with-library")
     emit(job.source, options, "{job.work}/program.ir", native)!
     dump_ir("{job.work}/program.ir", native.abi)!
     return compile_finished(job, native)!
@@ -141,32 +152,75 @@ fn check_counts(job: Job, raw: String, native: Native) -> Bool!:
         fail "stopped after the count check (PITH_CHECK_COUNTS=only)"
     return true
 
-# compile the finished ir in the work directory.
-fn compile_finished(job: Job, native: Native) -> Bool!:
-    ir := "{job.work}/program.ir"
+# compile the finished ir in the work directory to an object.
+fn make_object(job: Job, native: Native) -> String!:
     quiet := if job.quiet: ["--quiet"] else: []
-    mut object := "{job.work}/program.o"
     if uses_llvm(job.release, env("PITH_BACKEND"))!:
         driver := find_tool(LLVM_DRIVER, job, native)!
         run_step(process.command(native.path).args(["runtime-facts", job.work]), "pith runtime-facts")!
         run_step(compiler_command(driver, ["build", job.work]).args(quiet), "the LLVM backend")!
-        object = "{job.work}/all.o"
-    else:
-        run_step(process.command(native.path).args(["object", ir, object]).args(quiet), "the native backend")!
-    link(object, libraries_in(fs.read(ir)!), job.output, native)!
+        return "{job.work}/all.o"
+    object := "{job.work}/program.o"
+    run_step(process.command(native.path).args(["object", "{job.work}/program.ir", object]).args(quiet), "the native backend")!
+    return object
+
+# where the library for this build is, or none when the build has to compile its functions
+# itself. the library has the usual settings, and a build that shows or checks the whole ir
+# needs them in there.
+fn find_library(job: Job, native: Native) -> String?!:
+    if not native.fits_library or checks_counts() or env("PITH_DUMP_IR") != "":
+        return none
+    return native.library(if uses_llvm(job.release, env("PITH_BACKEND"))!: "llvm" else: "cranelift")
+
+# compile the library again in a checkout where the compiler or its sources are newer.
+fn update_library(library: String, job: Job, native: Native) -> Bool!:
+    root := native.checkout().unwrap_or("")
+    source := paths.join(root, LIBRARY_SOURCE)
+    is_llvm := uses_llvm(job.release, env("PITH_BACKEND"))!
+    mut inputs := LIBRARY_INPUTS.map(fn(input: String) => paths.join(root, input))
+    inputs.extend([native.path, source])
+    if is_llvm:
+        inputs.push(find_tool(LLVM_DRIVER, job, native)!)
+    if root == "" or not is_older(library, inputs):
+        return false
+    return build_part(library, "{job.work}/library", fn(work: String, output: String) => compile_library(source, work, output, is_llvm, native.path))!
+
+fn compile_library(source: String, work: String, output: String, is_llvm: Bool, native: String) -> Bool!:
+    for name, value in LIBRARY_SETTINGS:
+        os.set_env(name, value)
+    job := Job(source: source, output: output, work: work, release: is_llvm, quiet: true)
+    built := write_library(job, read_native(native)!)
+    for name in LIBRARY_SETTINGS.keys():
+        os.unset_env(name)
+    return built!
+
+fn write_library(job: Job, native: Native) -> Bool!:
+    emit(job.source, ["--combined", "--library", native.finish], "{job.work}/program.ir", native)!
+    return fs.copy(make_object(job, native)!, job.output)!
+
+# compile the finished ir in the work directory, and link it.
+fn compile_finished(job: Job, native: Native) -> Bool!:
+    ir := fs.read("{job.work}/program.ir")!
+    mut objects := [make_object(job, native)!]
+    if not declared_in(ir, "import").is_empty():
+        if let library = find_library(job, native)!:
+            update_library(library, job, native)!
+            objects.push(library)
+    link(objects, declared_in(ir, "link"), job.output, native)!
     record_abi(job.output, native.abi)!
     if not job.quiet:
         print_err("Created: {job.output}")
     return true
 
-# the c libraries that a program names. the declarations of finished ir come first.
-fn libraries_in(ir: String) -> List[String]:
+# what the lines of one kind declare, such as the c libraries that a program names. the
+# declarations of finished ir come first.
+fn declared_in(ir: String, kind: String) -> List[String]:
     declarations := ir.split_once("\nfunc ").unwrap_or((ir, "")).0
-    mut libraries: List[String] := []
+    mut names: List[String] := []
     for line in declarations.split("\n"):
-        if let name = line.strip_prefix("link "):
-            libraries.push(name)
-    return libraries
+        if let name = line.strip_prefix(kind + " "):
+            names.push(name)
+    return names
 
 # a tool to run: what its setting names, the install's, or this checkout's, which is
 # built again when its sources change.
@@ -185,10 +239,12 @@ fn find_tool(tool: Tool, job: Job, native: Native) -> String!:
     inputs.extend(files_in(sources, ".pith"))
     inputs.extend(files_in(paths.join(root, SHARED_SOURCES), ".pith"))
     if is_older(program, inputs):
-        build_tool(program, "{job.work}/{tool.name}", native.path)!
+        build_part(program, "{job.work}/{tool.name}", fn(work: String, output: String) => compile_tool(Job(source: "{program}.pith", output: output, work: work, quiet: true), native.path))!
     return program
 
-fn build_tool(program: String, work: String, native: String) -> Bool!:
+# build a part of the toolchain in the directory `work`, without the settings of the program
+# that needs it.
+fn build_part(program: String, work: String, make: fn(String, String) -> Bool!) -> Bool!:
     print_err("building {program}")
     if not fs.make_dirs(work):
         fail "cannot create {work}"
@@ -200,7 +256,7 @@ fn build_tool(program: String, work: String, native: String) -> Bool!:
     # it has another name until it is done, so that builds that run at once never start
     # half of one
     unfinished := "{program}.{paths.base(paths.dir(work))}"
-    built := compile_tool(Job(source: "{program}.pith", output: unfinished, work: work, quiet: true), native)
+    built := make(work, unfinished)
     for name, value in saved:
         os.set_env(name, value)
     built!
@@ -222,5 +278,5 @@ test "release means llvm, and the setting decides otherwise":
 
 test "the libraries come from the declarations":
     ir := "string 1 \"link no\"\nlink m\nextern f i32\nlink sqlite3\nfunc main 0 int\nlink late\nendfunc\n"
-    assert_eq(libraries_in(ir), ["m", "sqlite3"])
-    assert(libraries_in("func main 0 int\nendfunc").is_empty())
+    assert_eq(declared_in(ir, "link"), ["m", "sqlite3"])
+    assert(declared_in("func main 0 int\nendfunc", "link").is_empty())

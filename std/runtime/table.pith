@@ -797,3 +797,47 @@ test "a table is sound after each change":
                 assert_eq(room_of(table), limit(count_of(table)))
             clear_table(table)
             assert_sound(table)
+
+test "an entry that is added again gets its slot again":
+    table := new_table(WORD)
+    for i in 0..100:
+        seek(table, i, true)
+    for i in 0..100:
+        slot := seek(table, i, false)
+        remove_entry(table, slot)
+        seek(table, i, true)
+        assert_eq(seek(table, i, false), slot)
+    # so the table doesn't use up its room
+    assert_eq(room_of(table), limit(128) - 100)
+    assert_sound(table)
+
+test "a loop comes to each text once":
+    for held in 1..20:
+        table := new_table(TEXT)
+        for i in 0..held:
+            seek(table, i, true)
+        # with 4 slots, there is memory for the copies of their bytes too
+        texts := allocate(held * 2 * WORD)
+        end := unsafe copy_texts(table, texts)
+        assert_eq(end.address() - texts.address(), held * WORD)
+        mut sum := 0
+        for text in unsafe pith_text_list(texts, held):
+            sum += parse_int(text)!
+        assert_eq(sum, held * (held - 1) / 2)
+
+test "a copy grows like any other table":
+    for held in [1, 3, 4, 7, 14, 25, 100]:
+        for size in [WORD, TEXT]:
+            table := new_table(size)
+            for i in 0..held:
+                seek(table, i, true)
+            copy := copy_table(table)
+            assert_sound(copy)
+            for i in held..held * 5:
+                seek(copy, i, true)
+                assert_sound(copy)
+            assert_eq(copy.len, held * 5)
+            for i in 0..held * 5:
+                assert(seek(copy, i, false) >= 0)
+                assert_eq(seek(table, i, false) >= 0, i < held)
+            assert_sound(table)

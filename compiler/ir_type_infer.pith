@@ -4,14 +4,14 @@
 # storage/TLS/header emission lives in ir_storage_emit.pith.
 
 from ast import Node, get_node, node_count, node_kind, node_value
-from checker import c_argument_widens_to_optional, c_generic_call_subst, c_get_expr_type, c_ident_is_shadowed_alias, c_interface_coercion, c_is_interface_value_type, collect_generic_parameter_names, decode_tid_list, enum_instance_base_name, enum_instance_tids, enum_instance_type_args, get_generic_declaration_index, has_generic_declaration, struct_instance_base_name, struct_instance_tids, struct_instance_type_args
+from checker import c_impl_adds_method, c_argument_widens_to_optional, c_generic_call_subst, c_get_expr_type, c_ident_is_shadowed_alias, c_interface_coercion, c_is_interface_value_type, collect_generic_parameter_names, decode_tid_list, enum_instance_base_name, enum_instance_tids, enum_instance_type_args, get_generic_declaration_index, has_generic_declaration, struct_instance_base_name, struct_instance_tids, struct_instance_type_args
 from checker_tables import c_has_expr_type
 from types import TID_ERR, TID_NONE, TypeInfo, get_type_info, get_type_name, lookup_type_id
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind, ir_unwrap_pub_child, ir_unwrap_pub_node
 from ir_common import ir_base_decl_name
-from ir_metadata import ir_builtin_result_ok_kind, ir_builtin_result_retkind, ir_is_bool_returning_method, ir_is_pair_builtin_name, ir_method_emit_name
+from ir_metadata import ir_builtin_result_ok_kind, ir_builtin_result_retkind, ir_is_bool_returning_method, ir_is_pair_builtin_name, ir_method_emit_name, ir_obj_type_is_primitive
 from ir_builder import ir_emit, ir_label, ir_reg
-from ir_state import ir_active_fn_bindings, ir_active_generic_concrete_types, ir_active_generic_params, ir_all_module_paths, ir_all_module_roots, ir_assoc_bindings, ir_closure_return_kinds, ir_current_arc_func, ir_current_impl_subst_args, ir_current_impl_subst_params, ir_current_impl_type, ir_enum_variant_lists, ir_exact_int_arith, ir_func_result_ok_kinds, ir_func_returns, ir_generic_decl_indices, ir_generic_method_owners, ir_global_map_value_types, ir_impl_method_owner, ir_impl_methods, ir_interface_coercion_bypass, ir_interface_decl_index, ir_lasting_field_receivers, ir_local_lambda_targets, ir_local_sym, ir_map_value_types, ir_module_aliases, ir_module_count, ir_plain_int_arith, ir_preloaded_import_paths, ir_preloaded_import_roots, ir_result_reg_flag, ir_result_reg_funcs, ir_struct_decl_nodes, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_struct_names
+from ir_state import ir_active_fn_bindings, ir_active_generic_concrete_types, ir_active_generic_params, ir_all_module_paths, ir_all_module_roots, ir_assoc_bindings, ir_closure_return_kinds, ir_current_arc_func, ir_current_impl_subst_args, ir_current_impl_subst_params, ir_current_impl_type, ir_enum_variant_lists, ir_exact_int_arith, ir_func_result_ok_kinds, ir_func_returns, ir_generic_decl_indices, ir_generic_method_owners, ir_global_map_value_types, ir_impl_method_owner, ir_impl_methods, ir_interface_coercion_bypass, ir_interface_decl_index, ir_lasting_field_receivers, ir_local_lambda_targets, ir_local_sym, ir_map_value_types, ir_module_aliases, ir_module_count, ir_plain_int_arith, ir_preloaded_import_paths, ir_preloaded_import_roots, ir_result_reg_flag, ir_result_reg_funcs, ir_struct_decl_nodes, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_struct_names, ir_generic_specialization_keys
 from ir_types import ir_bytes_keyed_type, ir_checked_index_type, ir_checked_result_kind, ir_checked_type, ir_declared_callable_ir_retkind, ir_declared_callable_return_type, ir_impl_method_key, ir_impl_tid_key, ir_is_declared_callable, ir_known_collection_method_return_type, ir_known_collection_return_type, ir_known_scalar_return_type, ir_known_string_method_return_type, ir_literal_expr_type, ir_lookup_name_type, ir_rc_kind, ir_resolve_assoc_type, ir_resolve_type_hint, ir_retkind, ir_strip_type_args, ir_struct_field_count, ir_struct_field_name_at, ir_struct_field_type_name, ir_struct_layout_name, ir_type_from_tid, ir_unary_expr_type
 from ir_symbols import ResolvedCallee, ir_collect_generic_param_names, ir_generic_owner_param_count, ir_has_generic_params, ir_is_fn_decl_kind, ir_is_generic_function_name, ir_is_generic_method_name, ir_plain_method_name, ir_queue_generic_specialization, ir_queue_generic_specialization_for_tids, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node, ir_resolve_type_node_with_subst, ir_specialize_type_name
 from pith_builtins import is_pith_builtin, string_method
@@ -776,7 +776,9 @@ pub fn ir_method_receiver_type(node: Node) -> String:
     # wins and would misroute self.method() to that type.
     recv0 := get_node(node.children[0])
     if recv0.kind == "self" and ir_current_impl_type.len() > 0:
-        return ir_current_impl_type
+        # a built-in type has its methods under the emitter's name for it
+        kind := ir_resolve_type_hint(ir_current_impl_type)
+        return if ir_obj_type_is_primitive(kind): kind else: ir_current_impl_type
     recv_tid := c_get_expr_type(node.children[0])
     if recv_tid >= 0:
         recv_info := get_type_info(recv_tid)
@@ -1264,8 +1266,8 @@ pub fn ir_result_reg_enabled() -> Bool:
 # register `name` for the two-register result ABI when it qualifies. the gate
 # is per-FUNCTION and must be decided before any call site emits, which is why
 # it runs during return-clause registration. narrow on purpose: no generics
-# (specializations re-emit bodies under substitution), no `main` (the entry
-# glue expects one return), and only ok payloads that fit one integer
+# (ir_queue_specialization decides for each of their specializations), no `main` (the
+# entry glue expects one return), and only ok payloads that fit one integer
 # register (ir_result_reg_ok_kind_fits: a Float! has no f64 pair yet, and an
 # optional or tuple payload is more than one word). the error payload is
 # whatever `fail` produced, always a single register, released by the
@@ -1285,14 +1287,35 @@ pub fn ir_maybe_register_result_reg(name: String, node: Node, home_module: Strin
     ok_kind := ir_func_result_ok_kinds[name]
     if not ir_result_reg_ok_kind_fits(ok_kind):
         return
-    # a declaration containing a lambda or a spawn is excluded: their bodies
-    # are emitted as separate single-return functions while the enclosing
-    # function's return kind is still in effect, so a `fail` or `!` inside
-    # one would try to return the pair from a function that has no pair.
+    if not ir_has_nested_body(node):
+        ir_result_reg_funcs.insert(name, true)
+
+# whether a function has a lambda or a spawn in it. one that does can't return the pair:
+# the nested body is emitted as a function with one return value while the return kind of
+# the function around it is still in effect, so a `fail` or `!` inside it would try to
+# return a pair.
+fn ir_has_nested_body(node: Node) -> Bool:
     for child_idx in node.children:
         if ir_node_contains_lambda_or_spawn(child_idx):
-            return
-    ir_result_reg_funcs.insert(name, true)
+            return true
+    return false
+
+## the symbol of the generic function `name` for these type arguments, which gets emitted.
+## like a plain function, it returns its result as a pair when the ok value fits.
+pub fn ir_queue_specialization(name: String, tids: List[Int], ret_type: String) -> String:
+    queued := ir_generic_specialization_keys.len()
+    symbol := ir_queue_generic_specialization_for_tids(name, tids, ret_type)
+    if ir_generic_specialization_keys.len() == queued or not ir_result_reg_enabled():
+        return symbol
+    decl_idx := ir_generic_decl_indices.get_default(name, -1)
+    if decl_idx < 0 or ir_fn_return_result_depth(decl_idx) != 1 or ir_has_nested_body(get_node(decl_idx)):
+        return symbol
+    ok_kind := ir_generic_result_ok_kind(name, tids.map(ir_type_from_tid))
+    # `T.Item` hasn't been resolved to a type here
+    if ir_result_reg_ok_kind_fits(ok_kind) and not ok_kind.contains("."):
+        ir_result_reg_funcs.insert(symbol, true)
+        ir_func_result_ok_kinds.insert(symbol, ok_kind)
+    return symbol
 
 mut ir_lambda_spawn_memo: Map[Int, Bool] := {}
 mut ir_lambda_spawn_arena_n := 0
@@ -1844,6 +1867,10 @@ fn ir_checked_receiver_tid(recv_idx: Int, type_name: String) -> Int:
 # with no usable tid (generic bodies, emit-only receivers) the name-keyed
 # lookup answers as before.
 pub fn ir_lookup_impl_method_for(recv_idx: Int, type_name: String, method_name: String) -> String:
+    if ir_obj_type_is_primitive(type_name):
+        added := ir_added_method(recv_idx, method_name)
+        if added.len() > 0:
+            return added
     tid := ir_checked_receiver_tid(recv_idx, type_name)
     if tid >= 0:
         tid_key := ir_impl_tid_key(tid, method_name)
@@ -1866,6 +1893,15 @@ pub fn ir_queue_generic_method_call(idx: Int, node: Node, base_name: String) -> 
     ret_type := ir_infer_type(idx)
     mut no_explicit_types: List[String] := []
     return ir_queue_generic_call(base_name, idx, no_explicit_types, ret_type)
+
+# the function for a method that an `impl` in the program adds to a String, a Bytes, a
+# number or a Bool, or "". the emitter's name for the type doesn't say which number it is.
+fn ir_added_method(recv_idx: Int, method_name: String) -> String:
+    is_self := node_kind(recv_idx) == "self" and ir_current_impl_type.len() > 0
+    tid := if is_self: lookup_type_id(ir_current_impl_type) else: c_get_expr_type(recv_idx)
+    if tid < 0 or not c_impl_adds_method(tid, method_name):
+        return ""
+    return ir_impl_methods.get_default(ir_impl_method_key(get_type_name(tid), method_name), "")
 
 # how many type parameters an impl target declares: the generic struct's
 # bracket list for `impl Box:` on a `struct Box[T]`, 0 for a concrete type.
@@ -1974,7 +2010,7 @@ pub fn ir_queue_generic_call(name: String, idx: Int, explicit_types: List[String
             if tid < 0 or tid == TID_ERR:
                 all_real = false
         if all_real:
-            return ir_queue_generic_specialization_for_tids(name, tids, ret_type)
+            return ir_queue_specialization(name, tids, ret_type)
     return ir_queue_generic_specialization(name, explicit_types, ret_type)
 
 fn ir_resolve_explicit_generic_type_arg(type_idx: Int) -> String:

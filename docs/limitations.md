@@ -46,11 +46,11 @@ edges](book/rough-edges.md).
 - **Maps and sets have no order**. `keys()` and a `for` loop can give a different order
   on every run, so sort when it matters. To repeat a run's order while you debug, set
   `PITH_HASH_SEED` to a number.
-- **Some runtime errors stop the process**. A list index out of range, a missing map key
-  and `.value()` on `none` print `pith runtime error: ...` and exit. In a function that
-  returns `T!` or `T!String`, they become an error you can catch. Division by zero and
-  integer overflow exit either way. To avoid the question, use `xs.get(i)` and
-  `m.get(k)`, which return an optional.
+- **Some runtime errors stop the process**. A list index out of range, a missing map key,
+  `.value()` on `none` and `.ok` of a failed result print `pith runtime error: ...` and
+  exit. In a function that returns `T!` or `T!String`, they become an error you can catch.
+  Division by zero and integer overflow exit either way. To avoid the question, use
+  `xs.get(i)` and `m.get(k)`, which return an optional.
 
   In an HTTP, WebSocket or gRPC handler, a crash like these ends only that request, and
   the server keeps going. The client gets a 500, or `INTERNAL` from gRPC, or a closed

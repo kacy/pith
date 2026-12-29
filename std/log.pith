@@ -417,29 +417,6 @@ fn format_console_time(ts: Int) -> String:
     cached_console_ts_str = rendered
     return rendered
 
-fn field_value_text(field: Field) -> String:
-    if field.kind == "int":
-        return field.int_value.to_string()
-    if field.kind == "float":
-        return field.float_value.to_string()
-    if field.kind == "bool":
-        return field.bool_value.to_string()
-    return field.string_value
-
-# a control character written raw lets logged input end the line and forge
-# the next record, or drive the terminal reading the log.
-fn is_control_byte(code: Int) -> Bool:
-    return code < 32 or code == 127
-
-fn has_control(text: String) -> Bool:
-    n := text.len()
-    mut i := 0
-    while i < n:
-        if is_control_byte(ord(text[i])):
-            return true
-        i += 1
-    return false
-
 fn first_escape_index(text: String, quoted: Bool) -> Int:
     n := text.len()
     mut i := 0
@@ -538,16 +515,6 @@ fn write_escaped(buf: ByteBuffer, text: String, quoted: Bool):
                 i += width - 1
         i += 1
 
-# escape the control characters in `text`, and with `quoted` also the quote
-# and the backslash, for text written inside quotes.
-fn escape_text(text: String, quoted: Bool) -> String:
-    first := first_escape_index(text, quoted)
-    if first < 0:
-        return text
-    buf := bytes.buffer_with_capacity(text.len() + 16)
-    write_escaped(buf, text, quoted)
-    return buf.string()
-
 fn needs_console_quotes(value: String) -> Bool:
     n := value.len()
     if n == 0:
@@ -572,13 +539,14 @@ fn needs_console_key_quotes(key: String) -> Bool:
         i += 1
     return false
 
-fn console_escape(value: String) -> String:
-    return escape_text(value, true)
-
 # console text outside quotes: a message, a target or a trace id. only the
 # control characters change.
 fn console_plain(text: String) -> String:
-    return escape_text(text, false)
+    if first_escape_index(text, false) < 0:
+        return text
+    buf := bytes.buffer_with_capacity(text.len() + 16)
+    write_escaped(buf, text, false)
+    return buf.string()
 
 fn write_console_field(buf: ByteBuffer, field: Field, leading_space: Bool) -> Bool:
     if field.kind == "raw":
@@ -620,9 +588,6 @@ fn render_console_field(field: Field) -> String:
     buf := bytes.buffer_with_capacity(64)
     _wrote := write_console_field(buf, field, false)
     return buf.string()
-
-fn json_escape(text: String) -> String:
-    return escape_text(text, true)
 
 fn write_json_field_value(buf: ByteBuffer, field: Field):
     if field.kind == "int":

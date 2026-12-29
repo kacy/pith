@@ -1,0 +1,64 @@
+# `.ok` and `.err` of a result: the slot that is filled reads as its value, and the
+# other one fails a function that returns a result.
+struct Box:
+    pub name: String
+    pub items: List[Int] = []
+
+enum Shape:
+    Dot
+    Sized(Int, String)
+
+fn box(n: Int) -> Box!:
+    if n < 0:
+        fail "no box {n}"
+    return Box("box {n}", [n])
+
+fn shape(n: Int) -> Shape!:
+    if n < 0:
+        fail "no shape {n}"
+    return if n == 0: Shape.Dot else: Shape.Sized(n, "shape {n}")
+
+fn callback(n: Int) -> (fn() -> Int)!:
+    if n < 0:
+        fail "no callback {n}"
+    return fn() => n * 2
+
+fn name_of(n: Int) -> String!:
+    defer print("  name_of({n}) ends")
+    return box(n).ok.name
+
+fn name_of_kept(n: Int) -> String!:
+    made := box(n)
+    label := "kept"
+    return label + " " + made.ok.name
+
+fn sides_of(n: Int) -> Int!:
+    return match shape(n).ok:
+        Shape.Dot => 0
+        Shape.Sized(sides, _) => sides
+
+fn call_of(n: Int) -> Int!:
+    made := callback(n).ok
+    return made()
+
+fn reason_of(n: Int) -> String!:
+    return box(n).err
+
+fn show(text: String, r: String!):
+    print(if r.is_ok: "{text}: {r.ok}" else: "{text} failed: {r.err}")
+
+fn main():
+    for n in [2, -2]:
+        show("name", name_of(n))
+        show("kept name", name_of_kept(n))
+        show("reason", reason_of(n))
+        sides := sides_of(n)
+        print(if sides.is_ok: "sides: {sides.ok}" else: "sides failed: {sides.err}")
+        called := call_of(n)
+        print(if called.is_ok: "call: {called.ok}" else: "call failed: {called.err}")
+    # the check reads the result once, and a read does not use it up
+    mut made := box(5)
+    made.ok.items.push(6)
+    print("{made.ok.items} {made.ok.name}")
+    made = box(-5)
+    print(made.err)

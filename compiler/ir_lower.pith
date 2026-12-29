@@ -1049,6 +1049,16 @@ fn ir_emit_miss_return(message: String):
         else:
             ir_emit_ret_err_value(err_r)
 
+# the codes of `pith_runtime_error`, as runtime/src/runtime_core/mod.rs has them
+ERR_VALUE_ON_NONE := 6
+ERR_OK_OF_FAILED := 8
+ERR_ERR_OF_OK := 9
+
+fn ir_emit_runtime_error(code: Int):
+    code_r := ir_reg()
+    ir_emit("iconst {code_r} {code}")
+    ir_emit_call1(ir_reg(), "pith_runtime_error", "int", code_r)
+
 # `.value()` on a none stops with a runtime error, or fails a fallible
 # function the way an index miss does. a none is the null pointer, so there
 # is no shell to free on that path. the payload read used to run
@@ -1067,11 +1077,32 @@ fn ir_emit_optional_value_check(obj_r: Int, owns_shell: Bool):
             ir_emit_opt_shell_release(obj_r)
         ir_emit_miss_return("value() on none")
     else:
-        code_r := ir_reg()
-        ir_emit("iconst {code_r} 6")
-        ir_emit_call1(ir_reg(), "pith_runtime_error", "int", code_r)
+        ir_emit_runtime_error(ERR_VALUE_ON_NONE)
         ir_emit("jmp " + some_l)
     ir_emit_label(some_l)
+
+# `.ok` of a failed result and `.err` of one that did not fail stop the same way
+# as `.value()` on a none. the slot holds a zero, which is a null handle for a
+# struct, an enum, a closure or an interface value.
+fn ir_emit_result_slot_check(recv_idx: Int, box_r: Int, fname: String):
+    recv_tid := c_get_expr_type(recv_idx)
+    if recv_tid < 0 or get_type_info(recv_tid).kind != "result":
+        return
+    has_ok_r := ir_emit_result_flag_field(box_r, "is_ok")
+    filled_l := ir_label()
+    empty_l := ir_label()
+    if fname == "ok":
+        ir_emit("brif {has_ok_r} {filled_l} {empty_l}")
+    else:
+        ir_emit("brif {has_ok_r} {empty_l} {filled_l}")
+    ir_emit_label(empty_l)
+    if ir_current_func_miss_fails:
+        ir_release_fresh_result_receiver(recv_idx, box_r, -1, "")
+        ir_emit_miss_return(if fname == "ok": "ok of a failed result" else: "err of a result that did not fail")
+    else:
+        ir_emit_runtime_error(if fname == "ok": ERR_OK_OF_FAILED else: ERR_ERR_OF_OK)
+        ir_emit("jmp " + filled_l)
+    ir_emit_label(filled_l)
 
 # `xs[i] = v` inside a fallible function fails the function on a bad index,
 # the way `xs[i]` does. `owned_kind` is the kind of a value the store would
@@ -1509,6 +1540,8 @@ fn ir_emit_field_access_expr(idx: Int, node: Node) -> Int:
         obj_r := ir_expr(node.children[0])
         # result fields are special: `.ok` and status checks read the tagged value,
         # not a struct field.
+        if fname == "ok" or fname == "err":
+            ir_emit_result_slot_check(node.children[0], obj_r, fname)
         result_r := ir_emit_result_field_access(idx, obj_r, fname)
         if result_r >= 0:
             ir_release_fresh_result_receiver(node.children[0], obj_r, result_r, fname)

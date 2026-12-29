@@ -23,7 +23,8 @@ At the end of the block, whether you got there by:
 - `return`, `break` or `continue`
 - `fail`
 - a `!` or `?` that passes an error on
-- a bad index, a missing key or a `.value()` on `none`, in a function that returns `T!`
+- a bad index, a missing key, a `.value()` on `none` or the `.ok` of a failed result, in a
+  function that returns `T!`
 
 A `defer` inside an `if` runs when the `if` ends, before the rest of the function:
 

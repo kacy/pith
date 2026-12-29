@@ -234,6 +234,8 @@ struct JsonPool:
     open_scope_depth: Int
     parser_position: Int
     parser_error: Bool
+    # the limit that the document went over, MAX_PARSE_DEPTH or MAX_NODES, or 0
+    parser_limit: Int
     parse_start_nodes: Int
     key_cache_hashes: List[Int]
     key_cache_strs: List[String]
@@ -309,6 +311,7 @@ fn new_json_pool() -> JsonPool:
         0,
         0,
         false,
+        0,
         0,
         kc_hashes,
         kc_strs,
@@ -1176,9 +1179,11 @@ fn pool_commit_array(pool: JsonPool, arr_idx: Int, direct: Bool, flat_start: Int
 fn parse_value_in(pool: JsonPool, input: String, n: Int, depth: Int) -> Int:
     # every value is one node
     if pool.node_kinds.len() - pool.parse_start_nodes >= MAX_NODES:
+        pool.parser_limit = MAX_NODES
         pool.parser_error = true
         return -1
     if depth >= MAX_PARSE_DEPTH:
+        pool.parser_limit = MAX_PARSE_DEPTH
         pool.parser_error = true
         return -1
     mut pos := pool.parser_position
@@ -1535,9 +1540,11 @@ fn parse_string_bytes_in(pool: JsonPool, input: Bytes, n: Int) -> String:
 # without copying the full input to a `String`.
 fn parse_value_bytes_in(pool: JsonPool, input: Bytes, n: Int, depth: Int) -> Int:
     if pool.node_kinds.len() - pool.parse_start_nodes >= MAX_NODES:
+        pool.parser_limit = MAX_NODES
         pool.parser_error = true
         return -1
     if depth >= MAX_PARSE_DEPTH:
+        pool.parser_limit = MAX_PARSE_DEPTH
         pool.parser_error = true
         return -1
     mut pos := pool.parser_position
@@ -1766,6 +1773,7 @@ fn json_parse(input: String) -> Int:
     pool := json_pool
     pool.parser_position = 0
     pool.parser_error = false
+    pool.parser_limit = 0
     pool.parse_start_nodes = pool.node_kinds.len()
     start_id := pool.next_node_id
     scratch_arr_base := pool.scratch_arr_items.len()
@@ -1791,6 +1799,7 @@ fn json_parse_bytes(input: Bytes) -> Int:
     pool := json_pool
     pool.parser_position = 0
     pool.parser_error = false
+    pool.parser_limit = 0
     pool.parse_start_nodes = pool.node_kinds.len()
     start_id := pool.next_node_id
     scratch_arr_base := pool.scratch_arr_items.len()
@@ -2197,7 +2206,9 @@ pub fn parse_bytes_required(input: Bytes) -> Int!JsonDecodeError:
     if root < 0:
         if bytes.decode_utf8(input).is_err:
             fail JsonDecodeError("invalid json: the text is not utf-8")
-        fail JsonDecodeError("invalid json at byte {json_pool.parser_position}")
+        limit := json_pool.parser_limit
+        reason := if limit == MAX_PARSE_DEPTH: ": values are nested more than {limit} deep" elif limit == MAX_NODES: ": more than {limit} values" else: ""
+        fail JsonDecodeError("invalid json at byte {json_pool.parser_position}{reason}")
     return root
 
 ## decodes a parsed json object handle into a concrete struct.
@@ -3676,6 +3687,12 @@ test "json parse errors report the byte where the parse stopped":
     assert(required.is_err)
     assert_eq(required.err.message, "invalid json at byte 5")
     assert(parse_bytes_required(bytes.from_string_utf8("[1, 2]")).is_ok)
+    # an array in 128 others is one too many
+    deepest := "[".repeat(MAX_PARSE_DEPTH) + "]".repeat(MAX_PARSE_DEPTH)
+    assert(parse_bytes_required(bytes.from_string_utf8(deepest)).is_ok)
+    deep := parse_bytes_required(bytes.from_string_utf8("[" + deepest + "]"))
+    assert_eq(deep.err.message, "invalid json at byte 128: values are nested more than 128 deep")
+    assert_eq(parse_bytes_required(gap).err.message, "invalid json at byte 3")
 
 test "json parses nested arrays without interleaving corruption":
     # a child array parsed between two parent pushes must not land inside the

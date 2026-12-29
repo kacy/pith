@@ -70,6 +70,41 @@ error[E223]: list elements must be the same type: expected Circle, got Square
 **Note:** the conversion is one value at a time. A `List[Circle]` you already have doesn't
 turn into a `List[Shape]`. Build a new list and push each element.
 
+## Built-in types
+
+A `String`, a `Bytes`, a `Bool` or a number can implement an interface too:
+
+```pith
+interface Label:
+    fn label() -> String
+
+impl Label for Int:
+    fn label() -> String:
+        return "#{self}"
+
+impl Label for String:
+    fn label() -> String:
+        return self.to_upper()
+
+fn main():
+    labels: List[Label] := [7, "seven"]
+    for l in labels:
+        print(l.label())
+    size := 42
+    print(size.label())
+```
+
+```
+#7
+SEVEN
+#42
+```
+
+Each number type needs an `impl` of its own: this one is for `Int`, and an `Int32` doesn't
+have the method. If the type already has a method of that name, as `String` has `trim`, a
+call on the value still runs the type's own. Lists, maps, sets, tuples and optionals can't
+implement an interface. Put one in a struct, and write the `impl` for the struct.
+
 ## Interface value or generic?
 
 `fn area_of[T: Shape](s: T)` also takes any shape. The difference is when the type is
@@ -99,9 +134,6 @@ usual struct header.
 - **Compare contents.** `==` asks whether two names hold the same interface value.
   Convert the same circle twice and you get two values that aren't equal.
 - **Build an interface out of others.** Interfaces can't include each other.
-
-A default method that calls another method on `self` also doesn't work when you implement
-the interface for a built-in type such as `Int`. It works for your own types.
 
 ### Interfaces that can't be values
 

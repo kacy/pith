@@ -3,6 +3,7 @@
 # renders diagnostics with source context, underlines, and fix
 # suggestions.
 
+import std.json as json
 from std.strings import lines_keep_empty
 
 # one problem to report, from any stage — the lexer, parser, checker or
@@ -243,39 +244,23 @@ pub fn first_invalid_utf8(data: Bytes) -> Int:
 
 # render diagnostics as JSON.
 pub fn render_diagnostics_json(diags: List[Diagnostic]) -> String:
-    # one object per slot, joined once — appending each object to the
-    # array text rebuilt the whole array every time, which is the same
-    # quadratic shape the human renderer above had, and nothing caps
-    # how many diagnostics a broken file produces.
-    mut objects: List[String] := []
+    scope := json.open_scope()
+    defer json.close_scope(scope)
+    items := json.make_array()
     for d in diags:
-        objects.push(render_diagnostic_json(d))
-    return "[" + objects.join(",") + "]" + "\n"
+        item := json.make_object()
+        json.object_set(item, "file", text_or_null(d.file))
+        json.object_set(item, "severity", json.make_string(d.severity))
+        json.object_set(item, "code", text_or_null(d.code))
+        json.object_set(item, "message", json.make_string(d.message))
+        json.object_set(item, "line", json.make_int(d.line))
+        json.object_set(item, "col", json.make_int(d.col))
+        json.object_set(item, "fix", text_or_null(d.fix))
+        json.array_push(items, item)
+    return json.encode(items) + "\n"
 
-# render a single diagnostic as a JSON object.
-fn render_diagnostic_json(d: Diagnostic) -> String:
-    file_json := if d.file != "": "\"{escape_json_string(d.file)}\"" else: "null"
-    code_json := if d.code != "": "\"{escape_json_string(d.code)}\"" else: "null"
-    fix_json := if d.fix != "": "\"{escape_json_string(d.fix)}\"" else: "null"
-    return "{{\"file\":{file_json},\"severity\":\"{escape_json_string(d.severity)}\",\"code\":{code_json},\"message\":\"{escape_json_string(d.message)}\",\"line\":{d.line},\"col\":{d.col},\"fix\":{fix_json}}}"
-
-# escape a string for JSON output.
-fn escape_json_string(s: String) -> String:
-    quote := "\""
-    backslash := "\\"
-    mut output := ""
-    for ch in s:
-        if ch == quote:
-            output = output + backslash + quote
-        elif ch == backslash:
-            output = output + backslash + backslash
-        elif ch == "\n":
-            output = output + backslash + "n"
-        elif ch == "\t":
-            output = output + backslash + "t"
-        else:
-            output = output + ch
-    return output
+fn text_or_null(text: String) -> Int:
+    return if text == "": json.make_null() else: json.make_string(text)
 
 # count errors in a diagnostic list.
 pub fn count_errors(diags: List[Diagnostic]) -> Int:

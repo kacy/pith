@@ -16,8 +16,9 @@ from ir_common import ir_base_decl_name
 from ir_builder import ir_emit, ir_reg, ir_str, ir_label, ir_new_temp_name
 from ir_state import ir_active_generic_module_path, ir_current_source_file, ir_result_reg_funcs, ir_var_types
 from ir_types import ir_type_from_tid, ir_rc_kind, ir_struct_field_default_node
-from ir_symbols import ir_queue_generic_specialization_for_tids, ir_resolve_generic_module_call_name
-from ir_primitives import ir_emit_call1, ir_emit_call_text, ir_emit_cold_label, ir_emit_empty_struct, ir_emit_err_result_tuple_raw, ir_emit_label, ir_emit_ok_result_tuple_raw, ir_emit_optional_none_value, ir_emit_optional_of, ir_emit_registered_rcall_boxed_into, ir_emit_registered_rcall_pair, ir_emit_result_flag_field, ir_rc_release_reg
+from ir_symbols import ir_resolve_generic_module_call_name
+from ir_type_infer import ir_queue_specialization
+from ir_primitives import ir_emit_call1, ir_emit_call_text, ir_emit_cold_label, ir_emit_empty_struct, ir_emit_label, ir_emit_optional_none_value, ir_emit_optional_of, ir_emit_registered_rcall_pair, ir_emit_result_flag_field, ir_emit_return_call, ir_emit_return_err, ir_emit_return_ok, ir_rc_release_reg
 from ir_lower import ir_emit_default_elsewhere
 from ir_json_read_emit import ir_emit_decode_body, ir_emit_read_array_body, ir_emit_read_members_body, ir_emit_read_object_body
 
@@ -77,18 +78,12 @@ fn value_function(group: String, tid: Int) -> String:
         "map" => info.value_type
         _ => tid
     name := ir_resolve_generic_module_call_name(ir_active_generic_module_path, "{group}_{info.kind}")
-    return ir_queue_generic_specialization_for_tids(name, [inner], "tuple")
+    return ir_queue_specialization(name, [inner], "tuple")
 
 # the body of node_value[T]: a call of the function that reads a T.
 fn ir_emit_node_value_body(decl_idx: Int, tid: Int):
     arguments := own_arguments(decl_idx)
-    function := value_function("node", tid)
-    result := ir_reg()
-    if ir_result_reg_funcs.contains_key(function):
-        ir_emit_registered_rcall_boxed_into(result, function, arguments.count, arguments.text)
-    else:
-        ir_emit_call_text(result, function, "tuple", arguments.count, arguments.text)
-    ir_emit("ret {result}")
+    ir_emit_return_call(value_function("node", tid), arguments.count, arguments.text)
     ir_emit("endfunc")
 
 # a value that a later failure has to release, and the label where that starts.
@@ -120,7 +115,7 @@ fn ir_emit_decode_fields_body(decl_idx: Int, tid: Int):
     made := ir_emit_empty_struct(info.name, values.len())
     for value, i in values:
         ir_emit("sstore {made} {i} {value}")
-    ir_emit("ret {ir_emit_ok_result_tuple_raw(made)}")
+    ir_emit_return_ok(made)
     if not values.is_empty():
         while let last = held.pop():
             ir_emit_cold_label(last.label)
@@ -128,7 +123,7 @@ fn ir_emit_decode_fields_body(decl_idx: Int, tid: Int):
         ir_emit_cold_label(first_l)
         error := ir_reg()
         ir_emit("load {error} {error_name}")
-        ir_emit("ret {ir_emit_err_result_tuple_raw(error)}")
+        ir_emit_return_err(error)
     ir_emit("endfunc")
 
 # read one field. without a value, a field with a default gets that, and one of an optional

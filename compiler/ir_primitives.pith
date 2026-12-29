@@ -11,7 +11,7 @@ from types import get_type_info
 from ir_builder import ir_emit, ir_reg, ir_str, ir_label, ir_new_temp_name, ir_zero_reg
 from ir_common import ir_parse_field_index, ir_unpack_field_index
 from ir_metadata import ir_runtime_call_name
-from ir_state import ir_last_was_ret, ir_local_sym, ir_var_types, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_kinded_release_symbol, ir_kinded_release_used, ir_func_result_ok_kinds, ir_opt_pair_flag_regs, ir_opt_pair_val_regs, ir_opt_pair_kinds, ir_used_opt_dtors, ir_used_struct_dtors
+from ir_state import ir_last_was_ret, ir_local_sym, ir_var_types, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_kinded_release_symbol, ir_kinded_release_used, ir_func_result_ok_kinds, ir_opt_pair_flag_regs, ir_opt_pair_val_regs, ir_opt_pair_kinds, ir_used_opt_dtors, ir_used_struct_dtors, ir_current_func_return_kind, ir_result_reg_funcs
 from ir_types import ir_enum_eq_symbol_for_tid, ir_is_declared_callable, ir_rc_kind, ir_retkind, ir_type_from_tid, ir_struct_base_name, ir_struct_needs_dtor
 
 # ===========================================================================
@@ -1106,22 +1106,32 @@ pub fn ir_emit_registered_rcall_pair(fname: String, arg_count: Int, arg_text: St
     ir_emit(line)
     return IrRcallPair(flag_r, val_r)
 
-## emit an rcall to a pair-returning function and fold (flag, payload) into a result box in `result_reg`.
-pub fn ir_emit_registered_rcall_boxed_into(result_reg: Int, fname: String, arg_count: Int, arg_text: String):
-    pair := ir_emit_registered_rcall_pair(fname, arg_count, arg_text)
-    temp_name := ir_new_temp_name("rreg_box")
-    ir_var_types.insert(temp_name, "tuple")
-    ok_l := ir_label()
-    err_l := ir_label()
-    merge_l := ir_label()
-    ir_emit("brif {pair.flag_r} {ok_l} {err_l}")
-    ir_emit("label " + ok_l)
-    ir_emit("store {temp_name} {ir_emit_ok_result_tuple_raw(pair.val_r)}")
-    ir_emit("jmp " + merge_l)
-    ir_emit("label " + err_l)
-    ir_emit("store {temp_name} {ir_emit_err_result_tuple_raw(pair.val_r)}")
-    ir_emit("label " + merge_l)
-    ir_emit("load {result_reg} {temp_name}")
+## end a body that the compiler writes with `ok_r` as the ok value of its result.
+pub fn ir_emit_return_ok(ok_r: Int):
+    if ir_current_func_return_kind != "result_reg":
+        ir_emit("ret {ir_emit_ok_result_tuple_raw(ok_r)}")
+        return
+    one := ir_reg()
+    ir_emit("iconst {one} 1")
+    ir_emit("ret2 {one} {ok_r}")
+
+## end a body that the compiler writes with `err_r` as the error of its result.
+pub fn ir_emit_return_err(err_r: Int):
+    if ir_current_func_return_kind != "result_reg":
+        ir_emit("ret {ir_emit_err_result_tuple_raw(err_r)}")
+        return
+    ir_emit("ret2 {ir_zero_reg()} {err_r}")
+
+## end a body that the compiler writes with a call of `fname`. both have results of the
+## same type, so they return them in the same way.
+pub fn ir_emit_return_call(fname: String, arg_count: Int, arg_text: String):
+    if ir_result_reg_funcs.contains_key(fname):
+        pair := ir_emit_registered_rcall_pair(fname, arg_count, arg_text)
+        ir_emit("ret2 {pair.flag_r} {pair.val_r}")
+        return
+    result := ir_reg()
+    ir_emit_call_text(result, fname, "tuple", arg_count, arg_text)
+    ir_emit("ret {result}")
 
 ## unbias a single-register `+1` sentinel ok value.
 pub fn ir_decode_result_value(value_reg: Int, result_kind: String) -> Int:

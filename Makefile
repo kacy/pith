@@ -1887,6 +1887,9 @@ cli-regressions-only:
 	status=$$?; \
 	set -e; \
 	if [ $$status -ne 0 ]; then case "$$out" in '['*'"code":"E'*) pass=$$((pass+1)); echo "ok   check --json diagnostics";; *) echo "FAIL check --json diagnostics"; fail=$$((fail+1));; esac; else echo "FAIL check --json diagnostics (exited 0)"; fail=$$((fail+1)); fi; \
+	printf '# page\n\n# a bell \007 here\npub fn one():\n    return\n' > "$$tmpdir/bell.pith"; \
+	out=$$(./target/release/pith doc --json "$$tmpdir/bell.pith" 2>&1 || true); \
+	case "$$out" in *'a bell \u0007 here'*) pass=$$((pass+1)); echo "ok   doc --json escapes control characters";; *) echo "FAIL doc --json escapes control characters"; fail=$$((fail+1));; esac; \
 	set +e; \
 	./target/release/pith test tests/cases/test_test_declarations.pith >/dev/null 2>&1; \
 	status=$$?; \

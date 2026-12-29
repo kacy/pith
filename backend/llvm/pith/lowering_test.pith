@@ -11,7 +11,7 @@ from ir.closures import CAPTURES
 from ir.finish import finished
 from loops import MAX_BATCHED_LINES
 from modules import Module, ModuleWriter, new_module_writer
-from program import read_program
+from program import COPIED_LINES, read_program
 from runtime_info import KEEPS_HEADERS, KEEPS_LISTS, RuntimeInfo, parse_runtime_info
 from text import lines_of
 
@@ -49,7 +49,7 @@ fn runtime_with(options: Map[String, Int]) -> RuntimeInfo!:
     return runtime
 
 fn modules_of(ir: String, options: Map[String, Int]) -> ModuleWriter!:
-    text := finished(ir.split(NEXT), true).join("\n")
+    text := finished(ir.split(NEXT), true)!.join("\n")
     return new_module_writer(read_program(text, runtime_with(options)!)!)!
 
 fn is_refused(ir: String) -> Bool:
@@ -498,6 +498,49 @@ test "an address sanitizer build marks its functions and keeps its globals":
     assert(checked.contains("attributes #0 = \{ sanitize_address"))
     assert(checked.contains("@\"g.shared\" = hidden "))
     assert(emitted(ir, {})!.contains("@\"g.shared\" = internal "))
+
+# `f` with the array `xs` of five elements, and the lines of a program around it.
+fn with_array(body: String, rest: String) -> String:
+    return "global table array:40; " + program("array xs 40; array_addr 50 xs; iconst 51 3; {body}; ") + rest
+
+test "an array's address is a pointer into the frame":
+    f := lowered(with_array("array_load 52 f64 50 51 5 trap; store t 52", ""))!
+    assert(has_line(f, ["%\"a.xs\" = alloca [40 x i8], align 16"]))
+    assert(has_line(f, ["load double, ptr %v", "align 8, !tbaa !33"]))
+    assert(not has_line(f, ["ptrtoint", "a.xs"]))
+
+test "an index is tested once, and only when the ir asks for it":
+    trap := lowered(with_array("array_store 51 i32 50 51 10 trap", ""))!
+    assert_eq(times(trap, "icmp ult i64 3, 10"), 1)
+    assert(has_line(trap, ["call void @pith_array_index_error(i64 3, i64 10) cold"]))
+    assert(has_line(trap, ["store i32", "align 4"]))
+    label := lowered(with_array("array_load 52 u8 50 51 40 done; store t 52", ""))!
+    assert(has_line(label, ["br i1", "label %\"L.done\", !prof !9"]))
+    assert(has_line(label, ["zext i8"]))
+    assert(not label.contains("pith_array_index_error"))
+    none_asked := lowered(with_array("array_at 53 8 50 51 5 -; array_load 52 i16 53 51 4 -; store t 52", ""))!
+    assert(not none_asked.contains("icmp ult"))
+    assert(has_line(none_asked, ["getelementptr inbounds [8 x i8]"]))
+
+test "a function reads the arrays that it takes and writes the one it returns":
+    ir := with_array("array ys 40; array_addr 55 ys; call 56 g void 2 50 55; array_addr 57 table; array_copy 57 55 40", "func g 2 void; param from array:40; param to result:40; array_addr 2 from; array_addr 3 to; array_copy 3 2 40; iconst 4 0; ret 4; endfunc")
+    text := emitted(ir, {})!
+    kinds := "ptr noalias nocapture readonly dereferenceable(40) %a0, ptr noalias nocapture dereferenceable(40) %a1"
+    assert(has_line(text, ["i64 @\"p.g\"({kinds})"]))
+    assert(has_line(text, ["call i64 @\"p.g\"(ptr %\"a.xs\", ptr %\"a.ys\")"]))
+    assert(has_line(text, ["@\"g.table\" = internal global [40 x i8] zeroinitializer, align 16"]))
+    # a module that only calls the function says the same of it, once it is too long to copy
+    long := ir.replace("iconst 4 0; ret 4", "iconst 4 0; " + "iconst 5 0; ".repeat(COPIED_LINES) + "ret 4")
+    writer := modules_of(long, {"shards": 3})!
+    declared := ["declare hidden i64 @\"p.g\"(ptr noalias nocapture readonly dereferenceable(40), ptr noalias nocapture dereferenceable(40))"]
+    mut texts := ""
+    for at in 0..writer.modules.len():
+        texts += writer.text(at)
+    assert(has_line(texts, declared))
+
+test "no word can be an array":
+    for line in ["store t 50", "add 52 50 51", "call 52 f int 3 50 51 51", "array_load 52 i64 51 51 5 trap"]:
+        assert(is_refused(with_array(line, "")))
 
 test "what the backend does not know is an error":
     ir := looping("", STEP)

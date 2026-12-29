@@ -1305,5 +1305,7 @@ define internal preserve_allcc void @cold.pith_struct_retain(i64 %a0) noinline c
 !21 = !{!19, !19, i64 0}
 !30 = !{!"struct pool", !19, i64 0}
 !31 = !{!30, !30, i64 0}
+!32 = !{!"array", !19, i64 0}
+!33 = !{!32, !32, i64 0}
 !26 = !{!29, !29, i64 0}
 !27 = !{!28, !28, i64 0}

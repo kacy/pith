@@ -55,6 +55,11 @@ pub struct Lowering:
     ## the calls, by line, that became the runtime call they forward to
     pub forwarded: Map[Int, Forward] = {}
     registers: Map[String, Held] = {}
+    ## the arrays in the frame and in the parameters, by name
+    pub arrays: Map[String, String] = {}
+    ## the registers with the address of an array, which is not a word and so not in
+    ## `registers`
+    pub addresses: Map[String, String] = {}
     pub variables: Set[String] = {}
     ## the lines that store to each variable. a parameter has one at line -1.
     pub stores: Map[String, List[Int]] = {}
@@ -102,6 +107,18 @@ pub fn return_type(kind: String) -> String:
         "result_reg" => "\{i64, i64}"
         "result_reg_f" => "\{i64, double}"
         _ => "i64"
+
+## the types of a function's parameters. an array is only read through its address, and
+## no other one is written through the address that the result goes to.
+pub fn parameter_types(function: IrFunction) -> List[String]:
+    mut types: List[String] := []
+    for at in 0..function.params.len():
+        if let storage = function.arrays.get(at):
+            access := if storage.is_writable: "" else: " readonly"
+            types.push("ptr noalias nocapture{access} dereferenceable({storage.size})")
+        else:
+            types.push("i64")
+    return types
 
 ## some words as the arguments of a call.
 pub fn words_text(arguments: List[String]) -> String:
@@ -236,6 +253,23 @@ impl Lowering:
         if let copy = self.loop_copy:
             return copy.kind
         return "L"
+
+    ## whether a label starts a small loop that polls once ahead.
+    pub fn polls_ahead(header: String) -> Bool:
+        if let loop = self.small.get(header):
+            return loop.polls_ahead
+        return false
+
+    ## the block that a jump to a label goes to.
+    pub fn block(label: String) -> String:
+        if let copy = self.loop_copy:
+            if copy.labels.contains(label):
+                return "\"{copy.kind}.{label}\""
+        if let loop = self.counted.get(label):
+            return if loop.is_early and not loop.lines.contains(self.line): "\"L.{label}\"" else: "\"O.{label}\""
+        if self.polls_ahead(label) and not self.small[label].loop.lines.contains(self.line):
+            return "\"O.{label}\""
+        return "\"L.{label}\""
 
     ## whether a batch's test showed that an operation can't overflow.
     pub fn fits(result: String) -> Bool:

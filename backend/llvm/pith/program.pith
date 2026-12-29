@@ -5,6 +5,7 @@ from std.collections import any
 from declarations import Literal, read_declarations
 from externs import ExternFunction
 from ir import Call, Instruction
+from ir.arrays import Storage, array_parameters
 from ir.functions import FunctionText, read_program_text, stored_names
 from ir.reach import CC_REGISTER_TRACERS, INIT_GLOBALS
 from runtime_info import KEEPS_HEADERS, KEEPS_LISTS, RuntimeInfo, is_inline_call, is_releasing_store
@@ -19,6 +20,8 @@ pub struct IrFunction:
     pub name: String
     pub retkind: String
     pub params: List[String]
+    ## the storage that a parameter has the address of, by its number
+    pub arrays: Map[Int, Storage]
     pub code: List[Instruction]
     ## the parameters and every name that the code stores to. a call to one of these is
     ## a call to the closure it holds, whatever function has the same name
@@ -40,6 +43,8 @@ pub struct Program:
     pub functions: Map[String, IrFunction]
     pub order: List[IrFunction]
     pub globals: Map[String, Int]
+    ## the bytes of each global that is an array
+    pub arrays: Map[String, Int]
     ## the C functions that it calls, by the name that the ir calls them
     pub externs: Map[String, ExternFunction]
     ## its own functions that C calls, by name
@@ -224,7 +229,7 @@ fn startup_functions(functions: Map[String, IrFunction]) -> List[String]:
 
 fn read_function(text: FunctionText) -> IrFunction:
     code := text.code()
-    return IrFunction(name: text.name, retkind: text.retkind, params: text.params, code: code, locals: stored_names(text.params, code))
+    return IrFunction(name: text.name, retkind: text.retkind, params: text.params, arrays: array_parameters(text), code: code, locals: stored_names(text.params, code))
 
 ## read a program from the text of its finished ir.
 pub fn read_program(text: String, runtime: RuntimeInfo) -> Program!:
@@ -243,6 +248,7 @@ pub fn read_program(text: String, runtime: RuntimeInfo) -> Program!:
         functions: functions,
         order: order,
         globals: declared.globals,
+        arrays: declared.arrays,
         structs: declared.structs,
         literal_globals: declared.literal_globals,
         externs: declared.externs,

@@ -4,6 +4,7 @@
 # and does the jumps between them.
 
 import arithmetic
+import arrays
 import calls
 import facts
 import objects
@@ -12,7 +13,7 @@ from forks import Fork, Way
 from ir import Instruction
 from jumps import Span
 from loops import Counted
-from lowering import Lowering, LoopCopy, MOSTLY, RARELY, new_lowering, return_type
+from lowering import Lowering, LoopCopy, MOSTLY, RARELY, new_lowering, parameter_types, return_type
 from program import Program, symbol_of
 from sizes import Access, new_sizes
 
@@ -36,8 +37,8 @@ impl Lowering:
         if not self.is_terminated:
             self.statement("ret {returns} {if returns == "i64": "0" else: "zeroinitializer"}")
         mut parameters: List[String] := []
-        for _, i in params:
-            parameters.push("i64 %a{i}")
+        for kind, i in parameter_types(self.function):
+            parameters.push("{kind} %a{i}")
         if let callback = self.program.callbacks.get(name):
             returns = "{callback.returns().attribute} {callback.returns().name}".trim()
             # some machines leave anything above a narrow argument, so nothing is said of it
@@ -125,6 +126,13 @@ impl Lowering:
             Instruction.StackClosureOf(result, name) => self.stack_closure(result, name)
             Instruction.StackTuple(result, fields) => self.stack_tuple(result, fields)
             Instruction.Allocate(result, _, fields) => self.allocate_struct(result, self.values(fields))
+            # `declare_variables` has made the room
+            Instruction.ArrayRoom(_, _) => return
+            Instruction.ArrayAddress(result, name) => self.array_address(result, name)
+            Instruction.ArrayAt(result, element) => self.array_at(result, element)
+            Instruction.ArrayLoad(result, element) => self.array_load(result, element)
+            Instruction.ArrayStore(value, element) => self.array_store(value, element)
+            Instruction.ArrayCopy(to, source, size) => self.array_copy(to, source, size)
             Instruction.Concat(result, count, parts) => self.concat(result, count, parts)
             Instruction.Append(result, count, parts) => self.append(result, count, parts)
             _ => self.fail_with("unknown instruction in {self.function.name}: {instruction.text()}")
@@ -143,12 +151,6 @@ impl Lowering:
             self.block_label("O", header)
             self.statement("call void @pith.safepoint()")
             self.is_terminated = false
-
-    ## whether a label starts a small loop that polls once ahead.
-    fn polls_ahead(header: String) -> Bool:
-        if let loop = self.small.get(header):
-            return loop.polls_ahead
-        return false
 
     ## the outer loop around a counted loop: poll, then run a batch, in an unchecked
     ## copy when nothing in the batch can overflow.
@@ -215,17 +217,6 @@ impl Lowering:
                 self.is_terminated = true
                 return true
         return false
-
-    ## the block that a jump to a label goes to.
-    fn block(label: String) -> String:
-        if let copy = self.loop_copy:
-            if copy.labels.contains(label):
-                return "\"{copy.kind}.{label}\""
-        if let loop = self.counted.get(label):
-            return if loop.is_early and not loop.lines.contains(self.line): "\"L.{label}\"" else: "\"O.{label}\""
-        if self.polls_ahead(label) and not self.small[label].loop.lines.contains(self.line):
-            return "\"O.{label}\""
-        return "\"L.{label}\""
 
     ## poll ahead of a jump that goes back.
     fn safepoint(label: String, other: String):

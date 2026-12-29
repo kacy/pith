@@ -1,0 +1,148 @@
+# ir_test_emit.pith: assertions, and the main function of a program that is built for its
+# tests. what both do while the program runs is in std.runtime.assertions and
+# std.runtime.testing.
+
+from ast import Node, get_node
+from checker import c_get_expr_type, type_supports_stringify
+from types import type_text
+from ir_builder import ir_emit, ir_label, ir_reg, ir_str, ir_zero_reg, TEST_ERROR_VALUE
+from ir_common import ir_root_items
+from ir_display_emit import ir_emit_stringify_value
+from ir_dtors_tracers import ir_emit_startup_calls
+from ir_primitives import ir_call_arg_expr_index, ir_emit_call0, ir_emit_call1, ir_emit_call3, ir_emit_call4, ir_emit_label, ir_emit_value_eq_for_tid, ir_result_field_kind
+from ir_state import ir_emit_tests, ir_test_source_file
+from ir_storage_emit import ir_emit_func_header, ir_emit_zero_ret_endfunc
+from ir_synth_helpers import ir_prepare_func_emission
+from ir_type_infer import ir_infer_type
+from ir_types import ir_rc_kind
+
+fn ir_text(text: String) -> Int:
+    r := ir_reg()
+    ir_emit("strref {r} {ir_str(text)}")
+    return r
+
+fn ir_int(value: Int) -> Int:
+    r := ir_reg()
+    ir_emit("iconst {r} {value}")
+    return r
+
+# end the test that is running through `function`, which gets the reason and the place. a
+# place is known in the file of the tests, and it's where the callee of a call starts, as in
+# a diagnostic.
+fn ir_emit_test_end(function: String, node: Node, reason_r: Int):
+    if ir_emit_tests:
+        ir_emit_call4(ir_reg(), function, "void", reason_r, ir_text(ir_test_source_file), ir_int(node.line), ir_int(node.col))
+    else:
+        ir_emit_call4(ir_reg(), function, "void", reason_r, ir_text(""), ir_int(0), ir_int(0))
+
+# end the test that is running because of an error that it doesn't handle.
+fn ir_test_error_return(node: Node, reason_r: Int):
+    ir_emit_test_end("test_error", node, reason_r)
+    ir_emit("ret {ir_int(1)}")
+
+## end the test that is running, for a reason known here.
+pub fn ir_test_fail_return(node: Node, message: String):
+    ir_test_error_return(node, ir_text(message))
+
+## end the test that is running with the error a `!` met.
+pub fn ir_test_result_error_return(node: Node, err_r: Int, result_tid: Int):
+    if ir_rc_kind(ir_result_field_kind(result_tid, "err")) == "string":
+        ir_test_error_return(node, err_r)
+    else:
+        ir_test_fail_return(node, TEST_ERROR_VALUE)
+
+# end what the assertion at `node` is in: the test that is running, or the program when it
+# isn't built for its tests.
+fn ir_emit_assert_failure(node: Node, message_r: Int):
+    if ir_test_source_file == "":
+        ir_emit_call1(ir_reg(), "assert_failed", "void", message_r)
+    else:
+        ir_emit_test_end("test_failed", node, message_r)
+
+## lower `assert(condition)`.
+pub fn ir_emit_assert(node: Node, arg_regs: List[Int]) -> Int:
+    ok_l := ir_label()
+    fail_l := ir_label()
+    ir_emit("brif {arg_regs[0]} {ok_l} {fail_l}")
+    ir_emit_label(fail_l)
+    ir_emit_assert_failure(node, ir_text("assertion failed"))
+    ir_emit_label(ok_l)
+    return ir_zero_reg()
+
+# the text of a value in the message of an assertion, or -1 for one that has none.
+fn ir_emit_operand_text(idx: Int, value_r: Int) -> Int:
+    if get_node(idx).kind == "none_lit":
+        return ir_text("none")
+    kind := ir_infer_type(idx)
+    function := match kind:
+        "string" => "assert_text"
+        "bytes" => "assert_bytes"
+        "list_string" => "assert_texts"
+        _ => ""
+    if function != "":
+        text_r := ir_reg()
+        ir_emit_call1(text_r, function, "string", value_r)
+        return text_r
+    tid := c_get_expr_type(idx)
+    return if type_supports_stringify(tid): ir_emit_stringify_value(value_r, tid) else: -1
+
+## lower `assert_eq(left, right)`, or `assert_ne` when the two must not be equal.
+pub fn ir_emit_assert_eq(node: Node, arg_regs: List[Int], want_equal: Bool) -> Int:
+    left_idx := ir_call_arg_expr_index(node.children[1])
+    right_idx := ir_call_arg_expr_index(node.children[2])
+    # both have the same type, but the literal `none` doesn't say which one
+    typed_idx := if get_node(left_idx).kind == "none_lit": right_idx else: left_idx
+    equal_r := ir_emit_value_eq_for_tid(c_get_expr_type(typed_idx), arg_regs[0], arg_regs[1])
+    ok_l := ir_label()
+    fail_l := ir_label()
+    if want_equal:
+        ir_emit("brif {equal_r} {ok_l} {fail_l}")
+    else:
+        ir_emit("brif {equal_r} {fail_l} {ok_l}")
+    ir_emit_label(fail_l)
+    left_r := ir_emit_operand_text(left_idx, arg_regs[0])
+    right_r := if left_r < 0: -1 else: ir_emit_operand_text(right_idx, arg_regs[1])
+    mut message_r := ir_reg()
+    if right_r < 0:
+        # a type such as an enum, whose values have no text
+        type_name := type_text(c_get_expr_type(left_idx))
+        message_r = ir_text("assertion failed: the values of type {type_name} are {if want_equal: "not equal" else: "equal"}")
+    else:
+        ir_emit_call3(message_r, "assert_sides", "string", left_r, right_r, ir_int(if want_equal: 0 else: 1))
+    ir_emit_assert_failure(node, message_r)
+    ir_emit_label(ok_l)
+    return ir_zero_reg()
+
+# the tags of a test with commas between them, or "". the parser puts them on a child, so
+# the body stays the one that every other walk finds by its kind.
+fn ir_test_tags(idx: Int) -> String:
+    for child in get_node(idx).children:
+        if get_node(child).kind == "test_tags":
+            return get_node(child).value
+    return ""
+
+## emit the main function of a program that is built for its tests. it takes the place of
+## the program's own.
+pub fn ir_emit_test_main(root_idx: Int):
+    ir_prepare_func_emission("int")
+    ir_emit_func_header("main", 0, "int")
+    ir_emit_startup_calls()
+    file_r := ir_text(ir_test_source_file)
+    mut ordinal := 0
+    for item_idx in ir_root_items(root_idx):
+        item := get_node(item_idx)
+        if item.kind != "test_decl":
+            continue
+        # only the process that runs the test gets here with true
+        runs_r := ir_reg()
+        ir_emit_call3(runs_r, "start_test", "bool", file_r, ir_text(item.value), ir_text(ir_test_tags(item_idx)))
+        run_l := ir_label()
+        next_l := ir_label()
+        ir_emit("brif {runs_r} {run_l} {next_l}")
+        ir_emit_label(run_l)
+        ir_emit_call0(ir_reg(), "__test_{ordinal}", "int")
+        ir_emit_call0(ir_reg(), "end_test", "void")
+        ir_emit_label(next_l)
+        ordinal += 1
+    ir_emit_call1(ir_reg(), "finish_tests", "void", file_r)
+    ir_emit_zero_ret_endfunc()

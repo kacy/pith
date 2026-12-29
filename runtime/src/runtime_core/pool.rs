@@ -772,20 +772,6 @@ pub(super) unsafe fn struct_pool_return_for(base: *mut u8, total: usize, switche
     unsafe { (*slot).push_struct(bucket, base, total) }
 }
 
-/// Reuse a recycled block of exactly `total` bytes WITHOUT zeroing it.
-#[inline]
-#[allow(dead_code)]
-pub(super) fn struct_pool_take_raw(total: usize) -> *mut u8 {
-    struct_pool_take_raw_for(total, crate::switches::get())
-}
-
-/// Hand a dead block back to this thread's pool.
-#[allow(dead_code)]
-pub(super) unsafe fn struct_pool_return(base: *mut u8, total: usize) -> bool {
-    // SAFETY: Preconditions forwarded from caller.
-    unsafe { struct_pool_return_for(base, total, crate::switches::get()) }
-}
-
 /// Access this non-worker OS thread's cached green task ids and coroutine
 /// stacks via the already-adopted `PoolSlot` (zero extra TLS machinery).
 #[inline]

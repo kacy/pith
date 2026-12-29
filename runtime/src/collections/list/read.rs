@@ -1,6 +1,6 @@
 //! List read, pop, and string-join entrypoints.
 
-use super::{with_list_mut, with_list_ref, ListImpl, PithList};
+use super::{with_list_mut, with_list_ref, with_list_ref2_handle, ListImpl, PithList};
 use crate::ffi_util::ResultPair;
 use crate::runtime_core::{optional_from, optional_pair};
 
@@ -398,4 +398,34 @@ pub unsafe extern "C" fn pith_list_get_value_unchecked(list: PithList, index: i6
     // SAFETY: `with_list_ref` validates `list` before reading from it.
     unsafe { with_list_ref(list, |impl_ref| list_get_value_unchecked_impl(impl_ref, index)) }
         .unwrap_or(0)
+}
+
+/// Whether two lists have the same number of elements and `same` holds for each pair of
+/// them. Anything that isn't a list is only equal to itself.
+unsafe fn lists_equal(a: i64, b: i64, same: impl Fn(i64, i64) -> bool) -> i64 {
+    let compare = |x: &ListImpl, y: &ListImpl| {
+        let element = |list: &ListImpl, i| list.get_value(i).unwrap_or(0);
+        x.len() == y.len() && (0..x.len()).all(|i| same(element(x, i), element(y, i)))
+    };
+    // SAFETY: `with_list_ref2_handle` validates both, and they may be the same list.
+    unsafe { with_list_ref2_handle(a, b, compare) }
+        .unwrap_or(a == b)
+        .into()
+}
+
+/// Whether two lists of numbers have the same elements.
+#[no_mangle]
+pub unsafe extern "C" fn pith_list_eq_scalar(a: i64, b: i64) -> i64 {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { lists_equal(a, b, |x, y| x == y) }
+}
+
+/// Whether two lists of strings have the same elements.
+#[no_mangle]
+pub unsafe extern "C" fn pith_list_eq_string(a: i64, b: i64) -> i64 {
+    // SAFETY: Guaranteed by the caller: the elements are strings, or null.
+    let same =
+        |x, y| unsafe { crate::runtime_core::pith_cstring_eq(x as *const i8, y as *const i8) } != 0;
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { lists_equal(a, b, same) }
 }

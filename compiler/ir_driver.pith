@@ -269,7 +269,7 @@ fn parse_args() -> CliArgs:
 
     return CliArgs(path, emit_tests, emit_combined, validate_combined, is_finished, has_direct_closures, output)
 
-fn parse_and_check(path: String) -> ParsedModule!:
+fn parse_and_check(path: String, emit_tests: Bool) -> ParsedModule!:
     source := read_file(path) catch:
         print_err(unreadable_source_message(path))
         exit(1)
@@ -284,7 +284,7 @@ fn parse_and_check(path: String) -> ParsedModule!:
     init_driver(path)
     t_imp0 := time.mono_millis()
     import_roots := resolve_imports(root, path)!
-    import_roots.extend(resolve_builtin_modules(path, source)!)
+    import_roots.extend(resolve_builtin_modules(path, source, emit_tests)!)
     t_imp1 := time.mono_millis()
     if driver_has_parse_errors():
         print_err(render_diagnostics_for_path(get_driver_parse_diagnostics(), path, source)!)
@@ -428,9 +428,9 @@ fn emit_module_ir_lines(root: Int, import_roots: List[Int], module_path: String,
     return emit_ir_lines(root)
 
 fn emit_single_file(path: String, emit_tests: Bool) -> String!:
-    parsed := parse_and_check(path)!
+    parsed := parse_and_check(path, emit_tests)!
     reset_startup_init_funcs()
-    set_test_source_file(path)
+    set_test_source_file(if emit_tests: path else: "")
     configure_all_module_roots(parsed.import_roots)
     configure_emitter(parsed.import_roots, emit_tests)
     set_current_module_path("")
@@ -455,9 +455,9 @@ fn emit_combined_file(args: CliArgs) -> String!:
     emit_tests := args.emit_tests
     show_timings := env("PITH_TIMINGS") == "1"
     t0 := time.mono_millis()
-    parsed := parse_and_check(path)!
+    parsed := parse_and_check(path, emit_tests)!
     t1 := time.mono_millis()
-    set_test_source_file(path)
+    set_test_source_file(if emit_tests: path else: "")
     root := parsed.root
     import_roots := parsed.import_roots
 

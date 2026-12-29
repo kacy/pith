@@ -1,0 +1,243 @@
+# std.runtime.testing: how `pith test` runs the tests of a program. the compiler adds this
+# module to a program that is built for its tests, and to one that calls `skip_test`,
+# `test_name`, `report_test_case` or `set_test_failed`.
+#
+# each test runs in a process of its own, which the program's first process forks. a failed
+# assertion or a crash ends only that test, and no test sees what another one changed. a
+# test that fails or is skipped reports that itself, because it knows why and where. for the
+# others, the first process reports how theirs ended.
+#
+# results are lines for people, or one JSON object on each line when PITH_TEST_JSON is set.
+# there is no document around the objects: a crash would leave it without its end.
+
+import std.bytes as bytes
+import std.runtime.child as children
+
+extern "c":
+    fn fork() -> Int32
+
+# how the process of a test ends once it has reported that itself. any other code but 0 is
+# a failure that nobody has reported yet
+SKIPPED := 42
+FAILED := 43
+
+# between the name of a test and the label of one of its cases, in a filter
+CASE_SEPARATOR := " / "
+
+NO_PLACE := "null"
+
+QUOTE := 34
+NANOS_PER_MS := 1000000
+
+struct Test:
+    file: String
+    name: String
+    # with commas between them
+    tags: String
+    started: Int
+
+# the test that this process runs, or the one that the first process has come to
+struct Current:
+    guard mu:
+        running: Test
+        has_failed: Bool
+        # what the first check said that failed without ending the test
+        reason: String?
+
+CURRENT := Current(Test("", "", "", 0), false, none)
+
+# what the first process has counted
+struct Totals:
+    guard mu:
+        passed: Int
+        failed: Int
+        skipped: Int
+        filtered: Int
+        # the tags of all tests
+        tags: List[String]
+
+TOTALS := Totals(0, 0, 0, 0, [])
+
+# a test ends once. a task that takes this gets to say how, and keeps it
+LAST_WORD := Semaphore(1)
+
+fn current() -> Test:
+    locked CURRENT.mu:
+        return CURRENT.running
+
+fn wants_json() -> Bool:
+    setting := env("PITH_TEST_JSON")
+    return setting != "" and setting != "0"
+
+fn json(text: String) -> String:
+    quoted := bytes.buffer()
+    quoted.write_json_text(text, QUOTE, 1, QUOTE, 1)
+    return quoted.string()
+
+fn json_or_null(text: String?) -> String:
+    if let present = text:
+        return json(present)
+    return "null"
+
+fn json_list(texts: List[String]) -> String:
+    return "[{texts.map(json).join(",")}]"
+
+# the tags in a list with commas
+fn tag_list(tags: String) -> List[String]:
+    return tags.split(",").map(fn(tag: String) => tag.trim()).filter(fn(tag: String) => tag != "")
+
+fn has_one_of(tags: List[String], others: List[String]) -> Bool:
+    return not tags.filter(fn(tag: String) => others.contains(tag)).is_empty()
+
+impl Test:
+    # whether this run is about the test. it needs one of the tags that the run selects, and
+    # none of those that it excludes. the filter is a part of the test's name, or it's the
+    # name of one of the test's cases, which `std.testing.each` looks for.
+    fn is_wanted() -> Bool:
+        tags := tag_list(self.tags)
+        selected := tag_list(env("PITH_TEST_TAGS"))
+        if not selected.is_empty() and not has_one_of(tags, selected):
+            return false
+        if has_one_of(tags, tag_list(env("PITH_TEST_EXCLUDE_TAGS"))):
+            return false
+        filter := env("PITH_TEST_FILTER")
+        return self.name.contains(filter) or (self.name != "" and filter.starts_with(self.name + CASE_SEPARATOR))
+
+    # print what became of the test: `shown` for people, or a record. the place is JSON too
+    fn report(outcome: String, shown: String, message: String?, place: String):
+        if not wants_json():
+            print("  {self.name} ... {shown}")
+            return
+        took := (time_nanos() - self.started) / NANOS_PER_MS
+        print("{{\"type\":\"test\",\"name\":{json(self.name)},\"file\":{json(self.file)},\"tags\":{json_list(tag_list(self.tags))},\"outcome\":\"{outcome}\",\"duration_ms\":{took},\"message\":{json_or_null(message)},\"position\":{place}}}")
+
+    # wait for the test's process, and count the test
+    fn watch(child: Int):
+        status := if child < 0: children.LOST else: children.last_status(child)
+        if status == 0:
+            self.report("passed", "ok", none, NO_PLACE)
+        elif status != SKIPPED and status != FAILED:
+            mut reason := "exited with status {status}"
+            if child < 0:
+                reason = "fork failed"
+            elif status == children.LOST:
+                reason = "waitpid failed"
+            elif status >= children.ENDED_BY_SIGNAL:
+                reason = "killed by signal {status - children.ENDED_BY_SIGNAL}"
+            self.report("failed", "FAILED ({reason})", reason, NO_PLACE)
+        locked TOTALS.mu:
+            if status == 0:
+                TOTALS.passed += 1
+            elif status == SKIPPED:
+                TOTALS.skipped += 1
+            else:
+                TOTALS.failed += 1
+
+## come to a test. returns true in a new process, which has to run the test and then call
+## `end_test`. in the first process, this returns false once the test has ended, or at once
+## when the run isn't about it.
+pub fn start_test(file: String, name: String, tags: String) -> Bool:
+    this := Test(file, name, tags, time_nanos())
+    locked CURRENT.mu:
+        CURRENT.running = this
+    is_wanted := this.is_wanted()
+    locked TOTALS.mu:
+        TOTALS.tags.extend(tag_list(tags))
+        if not is_wanted:
+            TOTALS.filtered += 1
+    if not is_wanted:
+        if wants_json():
+            this.report("filtered", "", none, NO_PLACE)
+        return false
+    child := (unsafe fork()).to_int()
+    if child != 0:
+        this.watch(child)
+    return child == 0
+
+# end this process, whose test reports what became of it
+fn end_with(status: Int, outcome: String, shown: String, message: String, place: String):
+    LAST_WORD.acquire()
+    current().report(outcome, shown, message, place)
+    exit(status)
+
+## end the process of a test whose body has run. it fails if one of its checks did.
+pub fn end_test():
+    mut has_failed := false
+    mut reason: String? := none
+    locked CURRENT.mu:
+        has_failed = CURRENT.has_failed
+        reason = CURRENT.reason
+    if has_failed:
+        end_with(FAILED, "failed", "FAILED", reason.unwrap_or("a check failed"), NO_PLACE)
+    LAST_WORD.acquire()
+    exit(0)
+
+## end the test that is running, or the program when none is. the place is where the
+## assertion is, with an empty file when that isn't known.
+pub fn test_failed(message: String, file: String, line: Int, column: Int):
+    print_err(message)
+    if test_name() == "":
+        exit(1)
+    place := if file == "": NO_PLACE else: "{{\"file\":{json(file)},\"line\":{line},\"col\":{column}}}"
+    end_with(FAILED, "failed", "FAILED", message, place)
+
+## the same for an error that the test doesn't handle.
+pub fn test_error(reason: String, file: String, line: Int, column: Int):
+    test_failed("error: {reason}", file, line, column)
+
+## end the test that is running, which has a reason not to.
+pub fn skip_test(reason: String):
+    end_with(SKIPPED, "skipped", "skipped ({reason})", reason, NO_PLACE)
+
+## the name of the test that is running, or "".
+pub fn test_name() -> String:
+    return current().name
+
+## say whether the test that is running has failed, for checks that let it go on.
+pub fn set_test_failed(failed: Bool):
+    locked CURRENT.mu:
+        CURRENT.has_failed = failed
+        if not failed:
+            CURRENT.reason = none
+
+## report a check, or one case of a test, for `std.testing`.
+pub fn report_test_case(name: String, ok: Bool, detail: String):
+    if not ok:
+        locked CURRENT.mu:
+            CURRENT.reason = CURRENT.reason.unwrap_or("{name} -- {detail}")
+    if wants_json():
+        this := current()
+        message := if ok: "null" else: json(detail)
+        outcome := if ok: "passed" else: "failed"
+        print("{{\"type\":\"case\",\"name\":{json(name)},\"test\":{json(this.name)},\"file\":{json(this.file)},\"tags\":{json_list(tag_list(this.tags))},\"outcome\":\"{outcome}\",\"message\":{message}}}")
+    elif ok:
+        print("  ok   {name}")
+    else:
+        print("  FAIL {name} -- {detail}")
+
+# the tags that this run names and no test has. one that is misspelled would run nothing,
+# and look like a success.
+fn unmatched_tags(known: List[String]) -> List[String]:
+    named := tag_list(env("PITH_TEST_TAGS"))
+    named.extend(tag_list(env("PITH_TEST_EXCLUDE_TAGS")))
+    mut unmatched: List[String] := []
+    for tag in named:
+        if not known.contains(tag) and not unmatched.contains(tag):
+            unmatched.push(tag)
+    return unmatched
+
+## print the totals and end the program, which fails when a test did.
+pub fn finish_tests(file: String):
+    locked TOTALS.mu:
+        unmatched := unmatched_tags(TOTALS.tags)
+        if wants_json():
+            print("{{\"type\":\"summary\",\"passed\":{TOTALS.passed},\"failed\":{TOTALS.failed},\"skipped\":{TOTALS.skipped},\"filtered_out\":{TOTALS.filtered},\"unmatched_tags\":{json_list(unmatched)}}}")
+        elif TOTALS.passed + TOTALS.failed + TOTALS.skipped + TOTALS.filtered == 0 and unmatched.is_empty():
+            print("no tests in {file}")
+        else:
+            skipped := if TOTALS.skipped > 0: ", {TOTALS.skipped} skipped" else: ""
+            filtered := if TOTALS.filtered > 0: ", {TOTALS.filtered} filtered out" else: ""
+            print("\n{TOTALS.passed} passed, {TOTALS.failed} failed{skipped}{filtered}")
+            for tag in unmatched:
+                print("no test carries the tag \"{tag}\"")
+        exit(if TOTALS.failed > 0 or not unmatched.is_empty(): 1 else: 0)

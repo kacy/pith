@@ -1,4 +1,4 @@
-# type_names.pith: gives two types that share a name a name each
+# type_names.pith: gives two types that share a name, or a type and a function, a name each
 #
 # every module may declare its own `Item`, but the checker's tables and the
 # emitter's field layouts, destructors and tracers are filed under a type's
@@ -12,6 +12,10 @@
 # changes the name of an imported type. the language server relies on that: it
 # keeps the imports it has checked while the entry file is edited.
 #
+# `Item(1)` makes a value of a type or calls a function, so a type and a function can't
+# share a name either, though two functions can. the functions of std, of the other imports
+# and of the entry file come before the types there, and the later one is renamed.
+#
 # a type that is called `string`, `tuple` or another word that the emitter uses for a kind
 # of value is renamed too, or its values would be read as that kind. the name of a builtin
 # type is left alone, for the checker to refuse.
@@ -19,11 +23,11 @@
 # written_name and written_names turn a name back into what the source says,
 # for anything a person reads.
 
-from ast import Node, binding_name, from_import_alias_receiver, get_node, node_kind, node_value, parse_import_spec, set_node_value, unwrap_pub
+from ast import Node, binding_name, extern_library, from_import_alias_receiver, get_node, node_kind, node_value, parse_import_spec, set_node_value, unwrap_pub
 from std.collections import sort_by
 from std.strings import split_keep_empty
 
-# "module\tname" for every type a module declares, and what it is now called
+# "module\tname" for every type and function a module declares, and what it is now called
 mut current_names: Map[String, String] := {}
 
 # the first module to declare each name
@@ -40,11 +44,17 @@ mut modules_with_renames: Set[String] := {}
 # the new name of each generic type -> the names of its type parameters
 mut generic_parameters: Map[String, List[String]] := {}
 
-# the four tables as the imports left them
+# the names of the functions, and "module\tname" for each
+mut function_names: Set[String] := {}
+mut function_keys: Set[String] := {}
+
+# the tables as the imports left them
 mut imports_current: Map[String, String] := {}
 mut imports_first: Map[String, String] := {}
 mut imports_renamed: Map[String, String] := {}
 mut imports_generic: Map[String, List[String]] := {}
+mut imports_function_names: Set[String] := {}
+mut imports_function_keys: Set[String] := {}
 
 fn type_key(module_path: String, name: String) -> String:
     return module_path + "\t" + name
@@ -119,13 +129,13 @@ BUILTIN_TYPES := {"Int", "Int8", "Int16", "Int32", "Int64", "UInt", "UInt8", "UI
 pub fn is_builtin_type_name(name: String) -> Bool:
     return BUILTIN_TYPES.contains(name)
 
-# the words that the emitter and the backends use for kinds of values, and the one that
-# comes before the dot in the symbols of C functions.
+# the words that the emitter and the backends use for kinds of values, and those that come
+# before the dot in the symbols of C functions and of the entry file.
 EMITTER_WORDS := {
     "int", "uint", "byte", "char", "i32", "u8", "float", "bool", "string", "bytes", "void", "unknown", "list",
     "list_string", "map", "map_int", "map_uint", "map_bytes", "set", "set_int", "set_bytes", "tuple", "closure",
     "channel", "task", "sync", "optional", "result", "result_int", "result_bool", "result_reg", "result_reg_f",
-    "c"
+    "c", "main"
 }
 
 # whether a type of the program is called `name` already.
@@ -135,9 +145,20 @@ fn is_taken(name: String) -> Bool:
 fn name_type(module_path: String, name: String) -> String:
     if is_builtin_type_name(name):
         return name
-    if not is_taken(name) and not EMITTER_WORDS.contains(name):
+    if not is_taken(name) and not function_names.contains(name) and not EMITTER_WORDS.contains(name):
         first_declared_in.insert(name, module_path)
         return name
+    return new_name(module_path, name)
+
+# a C function keeps the name that its library gave it.
+fn name_function(module_path: String, node: Node) -> String:
+    function_keys.add(type_key(module_path, node.value))
+    if is_taken(node.value) and extern_library(node) == "":
+        return new_name(module_path, node.value)
+    function_names.add(node.value)
+    return node.value
+
+fn new_name(module_path: String, name: String) -> String:
     owner := if module_path.len() > 0: module_path.replace(".", "_") else: "main"
     mut unique := name + "__in_" + owner
     while is_taken(unique):
@@ -148,20 +169,22 @@ fn name_type(module_path: String, name: String) -> String:
     modules_with_renames.add(module_path)
     return unique
 
-# give each type `root` declares its name, and rename the declarations.
-fn name_declarations(root: Int, module_path: String):
+# give each function that `root` declares its name, or each type, and rename the
+# declarations.
+fn name_declarations(root: Int, module_path: String, functions: Bool):
     for child in get_node(root).children:
         idx := unwrap_pub(child)
         node := get_node(idx)
-        if not is_type_declaration(node.kind):
+        if if functions: node.kind != "fn_decl" else: not is_type_declaration(node.kind):
             continue
         key := type_key(module_path, node.value)
         if current_names.contains_key(key):
             # declared twice in one module, which the checker reports
             continue
-        unique := name_type(module_path, node.value)
+        unique := if functions: name_function(module_path, node) else: name_type(module_path, node.value)
         current_names.insert(key, unique)
-        generic_parameters.insert(unique, node.children.filter(fn(child: Int) => node_kind(child) == "generic_param").map(node_value))
+        if not functions:
+            generic_parameters.insert(unique, node.children.filter(fn(child: Int) => node_kind(child) == "generic_param").map(node_value))
         if unique != node.value:
             set_node_value(idx, unique)
 
@@ -176,7 +199,7 @@ fn bring_into_scope(scope: TypeScope, module_path: String, name: String):
     if current_names.contains_key(key) and not scope.bare.contains_key(name):
         scope.bare.insert(name, current_names[key])
 
-# a bare name means the module's own type first, then one imported by name,
+# a bare name means the module's own declaration first, then one imported by name,
 # then one from the first `import *` that declares it. the checker also takes
 # the name of a type that isn't imported in a few places, such as a signature;
 # there it means the first imported module that declares it.
@@ -197,7 +220,8 @@ fn scope_of(root: Int, module_path: String) -> TypeScope:
         for spec in specs:
             if spec.is_wildcard == wildcard:
                 for name in shared_names:
-                    bring_into_scope(scope, spec.module_path, name)
+                    if wildcard or not function_keys.contains(type_key(spec.module_path, name)):
+                        bring_into_scope(scope, spec.module_path, name)
     return TypeScope(only_renamed(scope.bare), scope.aliases)
 
 fn only_renamed(names: Map[String, String]) -> Map[String, String]:
@@ -254,12 +278,22 @@ fn impl_target(node: Node) -> Node:
 # the names that `node` gives a meaning of its own: type parameters, associated types and
 # variables.
 fn introduced_names(node: Node, scope: TypeScope) -> List[String]:
-    mut names := if node.kind == "impl_decl": impl_parameters(node, renamed_path(impl_target(node).value, scope)) else: []
+    mut names := match node.kind:
+        "impl_decl" => impl_parameters(node, renamed_path(impl_target(node).value, scope))
+        "select_recv_arm" => [node.value]
+        _ => []
     for child in node.children:
-        match node_kind(child):
-            "generic_param" | "assoc_type" | "assoc_type_bind" | "param" | "binding" | "loop_var" | "loop_index" => names.push(binding_name(node_value(child)))
-            _ => ()
+        add_bound_names(child, names)
     return names
+
+# add the names that `idx`, a parameter, a variable or a pattern, binds in the node around it.
+fn add_bound_names(idx: Int, names: List[String]):
+    match node_kind(idx):
+        "generic_param" | "assoc_type" | "assoc_type_bind" | "param" | "binding" | "loop_var" | "loop_index" | "pat_binding" => names.push(binding_name(node_value(idx)))
+        "pat_variant" | "pat_struct" | "pat_field" | "pat_tuple" | "pat_or" =>
+            for child in get_node(idx).children:
+                add_bound_names(child, names)
+        _ => ()
 
 # `scope` without the names that `node` gives another meaning.
 fn scope_inside(node: Node, scope: TypeScope) -> TypeScope:
@@ -333,12 +367,15 @@ pub fn separate_import_types(import_roots: List[Int], paths: List[String]):
     renamed_types = {}
     renamed_in = {}
     generic_parameters = {}
+    function_names = {}
+    function_keys = {}
     shared_names = {}
     modules_with_renames = {}
     for std_first in [true, false]:
-        for root, i in import_roots:
-            if paths[i].starts_with("std.") == std_first:
-                name_declarations(root, paths[i])
+        for functions in [true, false]:
+            for root, i in import_roots:
+                if paths[i].starts_with("std.") == std_first:
+                    name_declarations(root, paths[i], functions)
     if renamed_types.len() > 0:
         for root, i in import_roots:
             rename_module(root, paths[i])
@@ -346,6 +383,8 @@ pub fn separate_import_types(import_roots: List[Int], paths: List[String]):
     imports_first = first_declared_in.copy()
     imports_renamed = renamed_types.copy()
     imports_generic = generic_parameters.copy()
+    imports_function_names = function_names.copy()
+    imports_function_keys = function_keys.copy()
 
 ## name the types the entry file declares, after separate_import_types. it can
 ## be called again for another version of the entry file with the same imports.
@@ -354,6 +393,9 @@ pub fn separate_entry_types(root: Int):
     first_declared_in = imports_first.copy()
     renamed_types = imports_renamed.copy()
     generic_parameters = imports_generic.copy()
-    name_declarations(root, "")
+    function_names = imports_function_names.copy()
+    function_keys = imports_function_keys.copy()
+    name_declarations(root, "", true)
+    name_declarations(root, "", false)
     if renamed_types.len() > 0:
         rename_module(root, "")

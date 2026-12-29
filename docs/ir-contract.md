@@ -313,9 +313,10 @@ Each instance of a generic function or method is a function of its own. Its symb
 the type arguments in brackets, after the name that they belong to: `lib$find[Int]`,
 `lib$Box[Point].get`, `lib$Box[Int].with[String]`. No name has a bracket or a comma in it,
 and no two types of a program have the same name: `compiler/type_names.pith` renames a
-type that shares its name with another one, or with a word that the IR uses for a kind of
-value. So two instances never have the same symbol. A program has one function for each
-symbol, and the emitter stops when it is about to write a second one.
+type that shares its name with another type, with a function of another module, or with a
+word that the IR uses for a kind of value. So two instances never have the same symbol. A
+program has one function for each symbol, and the emitter stops when it is about to write a
+second one.
 
 The module part of a symbol is the path of the file in its package, or below the entry
 file, however an import spells it. Two files that import `config` can mean two modules.

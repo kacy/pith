@@ -223,10 +223,10 @@ pub(super) fn emit_sanitize_check(
 /// `define_with_inlining` so it is emitted after user functions rather than
 /// shifting `.text` layout at offset 0.
 ///
-/// Note: Cranelift's aarch64 `PreserveAll` prologue saves 64-bit FP registers
-/// (`d0..d31`), which covers all Pith scalar floating-point types (`f32`/`f64`).
-/// Revisit this if Pith codegen ever introduces live 128-bit SIMD values across
-/// loop safepoints.
+/// Note: Cranelift's aarch64 `PreserveAll` prologue saves only the lower 64 bits
+/// of each vector register (`d0..d31`). That covers `f32` and `f64`, but not the
+/// 16-byte values of the byte masks, so a function with vector values keeps the
+/// plain call there. See `inliner::promote_call_free_loop_safepoints`.
 pub(super) fn declare_preempt_yield_stub(codegen: &mut CodeGen) -> Result<FuncId, CompileError> {
     let stub_sig = Signature::new(cranelift::codegen::isa::CallConv::PreserveAll);
     codegen

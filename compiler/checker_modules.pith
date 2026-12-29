@@ -7,13 +7,7 @@
 # module_generic_target_name, which handles the empty case, rather than
 # concatenating this yourself.
 pub fn module_symbol_prefix(module_path: String) -> String:
-    mut prefix := ""
-    for ch in module_path:
-        if ch == ".":
-            prefix = prefix + "_"
-        else:
-            prefix = prefix + ch
-    return prefix + "_"
+    return module_path.replace(".", "_") + "_"
 
 # the module-qualified key a top-level name is filed under, so `info`
 # declared in std.log becomes "std_log_info". the checker keeps every
@@ -34,13 +28,7 @@ pub fn module_generic_target_name(module_path: String, name: String) -> String:
 # `c.foo` resolves back to the full path. note this cuts at the last
 # dot, unlike split_qualified_name, which cuts at the first.
 pub fn module_default_alias(module_path: String) -> String:
-    mut last_dot := -1
-    for i in 0..module_path.len():
-        if module_path[i] == ".":
-            last_dot = i
-    if last_dot < 0:
-        return module_path
-    return module_path.substring(last_dot + 1, module_path.len())
+    return module_path.substring(module_path.last_index_of(".") + 1, module_path.len())
 
 # the alternate spelling to try first when resolving `alias.member`
 # against one of six std modules that also spell members with their own
@@ -72,10 +60,7 @@ pub fn module_import_target_name(module_path: String, name: String) -> String:
 # split is at the first dot only, so "a.b.c" gives ("a", "b.c") — the
 # tail is handed on whole, not split further.
 pub fn split_qualified_name(value: String) -> (String, String):
-    for i in 0..value.len():
-        if ord(value[i]) == 46:
-            return (value.substring(0, i), value.substring(i + 1, value.len()))
-    return (value, "")
+    return split_at(value, value.index_of("."))
 
 # split a variant pattern's name into (enum, variant) at its last dot. the
 # enum half keeps any module alias it was written with, so
@@ -83,9 +68,9 @@ pub fn split_qualified_name(value: String) -> (String, String):
 # through the import the way a type annotation does. a name with no dot
 # comes back as (value, "").
 pub fn split_variant_pattern_name(value: String) -> (String, String):
-    mut i := value.len() - 1
-    while i >= 0:
-        if ord(value[i]) == 46:
-            return (value.substring(0, i), value.substring(i + 1, value.len()))
-        i -= 1
-    return (value, "")
+    return split_at(value, value.last_index_of("."))
+
+fn split_at(value: String, dot: Int) -> (String, String):
+    if dot < 0:
+        return (value, "")
+    return (value.substring(0, dot), value.substring(dot + 1, value.len()))

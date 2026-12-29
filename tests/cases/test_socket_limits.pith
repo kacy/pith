@@ -105,6 +105,23 @@ fn a_close_ends_a_read() -> Bool!:
     pair.close()
     return true
 
+# an accept that has not begun to wait yet, or that has just woken up, says the same as one
+# that waits
+fn a_shutdown_ends_an_accept_at_any_point() -> Bool!:
+    mut others := 0
+    for round in 0..200:
+        listener := tcp.listen("127.0.0.1", 0)!
+        accepts := [spawn accept_failure(listener), spawn accept_failure(listener)]
+        if round % 3 == 0:
+            sleep(1)
+        tcp_shutdown(listener)
+        for one in accepts:
+            if (await one) != "tcp_accept failed: it is closed":
+                others += 1
+        tcp.close(listener)
+    print("accepts that said something else: {others}")
+    return true
+
 fn a_shutdown_ends_what_waits() -> Bool!:
     listener := tcp.listen("127.0.0.1", PORT)!
     accepts := [spawn accept_failure(listener), spawn accept_failure(listener)]
@@ -140,6 +157,7 @@ fn run_all() -> Bool!:
     a_write_deadline_ends_a_write()!
     a_close_ends_a_read()!
     a_shutdown_ends_what_waits()!
+    a_shutdown_ends_an_accept_at_any_point()!
     waiting_for_readiness()!
     return true
 

@@ -30,7 +30,10 @@ impl Lowering:
 
     ## a new struct whose fields the caller stores next, all of them.
     pub fn new_struct(fields: Int) -> String:
-        pointer := self.instruction("call ptr @pith_struct_alloc_unset(i64 {fields})")
+        # a recycled block of its size is usually at hand
+        in_place := self.runtime.is_on("inline_alloc") and fields <= self.runtime.number("STRUCT_POOL_MAX_FIELDS")
+        maker := if in_place: "pith.struct_new" else: "pith_struct_alloc_unset"
+        pointer := self.instruction("call ptr @{maker}(i64 {fields})")
         value := self.instruction("ptrtoint ptr {pointer} to i64")
         self.vouched.add(value)
         return value

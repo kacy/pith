@@ -57,6 +57,7 @@ MOST_WAITING := 65535
 STILL_CONNECTING := [115, 36]
 
 EBADF := 9
+EINVAL := 22
 
 # the codes, on linux or on macos, for a connection that failed while it waited to be
 # accepted. the next one may be fine
@@ -256,8 +257,11 @@ fn accept(listener: Int) -> Int!:
             report_waiting(code)
             sleep(pause_ms)
             pause_ms = longer(pause_ms)
+        elif code == EBADF or code == EINVAL:
+            # the system says EINVAL once a listener has been shut down
+            fail handles.CLOSED
         elif not LOST_ONE.contains(code):
-            fail if code == EBADF: handles.CLOSED else: fd.error_text(code)
+            fail fd.error_text(code)
     return 0
 
 # say on stderr that connections are waiting, since the server looks fine and answers no one

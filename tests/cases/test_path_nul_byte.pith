@@ -1,0 +1,30 @@
+# C takes a path to end at its first NUL byte, where it can name another file. no call may
+# work on that one.
+import std.bytes as bytes
+import std.fs as fs
+import std.os as os
+
+fn main() -> Int!:
+    dir := fs.make_temp_dir("pith-nul-")!
+    tail := chr(0) + ".png"
+    file := dir + "/file"
+    sub := dir + "/sub"
+    fs.write(file, "text")!
+    fs.make_dir(sub)
+    fs.write(sub + "/kept", "text")!
+
+    print("found: {fs.exists(file + tail)} {fs.is_dir(sub + tail)} {fs.size(file + tail).is_ok} {fs.modified(file + tail).is_ok}")
+    print("read: {fs.read(file + tail).is_ok} {fs.read_bytes_range(file + tail, 0, 2).is_ok} {fs.open(file + tail).is_ok} {fs.open_read(file + tail).is_ok}")
+    print("batches: {fs.read_bytes_batch([file + tail])[0].len()} {fs.read_dir_files(dir, ["file" + tail])[0].len()}")
+    print("written: {fs.write(file + tail, "x").is_ok} {fs.append(file + tail, "x").is_ok} {fs.write_new(dir + "/new" + tail, bytes.empty()).is_ok}")
+    print("listed: {fs.list(sub + tail).len()} {fs.read_dir(sub + tail).is_ok} {fs.tree_usage(sub + tail, 1).is_ok}")
+    print("made: {fs.make_dir(dir + "/made" + tail)} {os.chdir(sub + tail)} {fs.real_path(file + tail).is_ok}")
+    print("moved: {fs.rename(file + tail, dir + "/moved")} {fs.rename(file, dir + "/moved" + tail)}")
+    print("removed: {fs.remove(file + tail)} {fs.remove_empty_dir(sub + tail)}")
+    # there is nothing at such a path, so nothing is left of it
+    print("tree: {fs.remove_tree(sub + tail)}")
+
+    left := fs.list(dir).sort()
+    print("left: {left} {fs.read(file)!} {fs.read(sub + "/kept")!}")
+    fs.remove_tree(dir)
+    return 0

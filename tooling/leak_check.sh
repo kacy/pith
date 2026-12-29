@@ -33,6 +33,7 @@ cases=(
   tests/leaks/leak_index_key
   tests/leaks/leak_direct_store
   tests/leaks/leak_operand_early_exit
+  tests/leaks/leak_variant_payload
   tests/leaks/leak_result_slot_miss
   tests/leaks/leak_method_on_string
   tests/leaks/leak_generic_results
@@ -111,6 +112,8 @@ cases=(
   "tests/leaks/leak_sync_primitive_drop SHAPE=2"
   "tests/leaks/leak_sync_primitive_drop SHAPE=3"
   "tests/leaks/leak_sync_primitive_drop SHAPE=4"
+  "tests/leaks/leak_sync_primitive_drop SHAPE=5"
+  "tests/leaks/leak_sync_primitive_drop SHAPE=5 PITH_GREEN=0"
   tests/leaks/leak_cross_module_struct_return
   "tests/leaks/leak_optional_tuple_return SHAPE=1"
   "tests/leaks/leak_optional_tuple_return SHAPE=2"

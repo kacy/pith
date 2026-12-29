@@ -41,6 +41,11 @@ pub fn handoff() -> Result<Handoff, CompileError> {
         ("thread", checks("__tsan")),
         ("native", is_native),
         ("x86_64", cfg!(target_arch = "x86_64")),
+        // a sanitizer and a quarantine have to see every allocation
+        (
+            "inline_alloc",
+            cfg!(all(target_os = "linux", target_arch = "x86_64")) && options.fast_paths(),
+        ),
     ] {
         let _ = writeln!(runtime, "option {name} {}", usize::from(on));
     }

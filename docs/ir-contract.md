@@ -719,8 +719,9 @@ documents RC ownership for every runtime function and is checked 1:1 by
 A builtin can also be a function in Pith, such as `parse_int` in
 `std/runtime/numbers.pith`. `compiler/pith_builtins.pith` lists these. The driver adds
 the module of each one that a source of the program names, and the function's symbol is
-the builtin's name, without the module's prefix. A method of `String` is one too:
-`text.trim()` is a call of `string_trim`, in `std/runtime/text.pith`. A call to the builtin has the same form in the IR either way: a
+the builtin's name, without the module's prefix. A method of a builtin type can be one
+too: `text.trim()` is a call of `string_trim`, in `std/runtime/text.pith`. A call to the
+builtin has the same form in the IR either way: a
 function in the combined file takes the place of a runtime function with its name. Such
 a builtin has no row in the two tables, because the IR has its body, and the passes read
 that instead.
@@ -735,8 +736,8 @@ extern "pith":
 
 The call is an ordinary C call (`c.pith_file_info`), so it takes and returns C types and
 the runtime knows nothing about the counts of its arguments. Unlike a C function, it can
-return a new `String`, whose count the caller gets. It can also
-take a Pith function, which it gets as the handle of the closure. The one that does is
+return a new `String`, whose count the caller gets. It can also take an `AtomicInt`, and a
+Pith function, which it gets as the handle of the closure. The one that takes a function is
 `pith_run_errand`, which calls the closure before it returns, and the passes know it by its
 name (`RUNS_CLOSURE` in `backend/shared/pith/facts.pith`). Only names that start with
 `pith_` can be in such a block, and they can't be in any other. A test in
@@ -753,7 +754,9 @@ shapes alongside backend-native inline fast paths:
 
 These are distinct from code-generation choices that belong in the back end
 regardless. The LLVM back end makes its own (see
-[its README](../backend/llvm/README.md)). The Cranelift one inlines `bytes_get`, `bytes_get_strict`, `bytes_len`,
+[its README](../backend/llvm/README.md)). On x86-64 Linux it also takes a struct's
+block from the thread's freelist in place (`pith.struct_new` in `prelude.ll`) and calls
+`pith_struct_alloc_unset` only when the list is empty. The Cranelift one inlines `bytes_get`, `bytes_get_strict`, `bytes_len`,
 `bytes_read_word`, Cranelift `v128` 16-byte SIMD masks (`bytes_mask_eq16`,
 `bytes_mask_any4_16`, `bytes_mask_lt16`), `byte_buffer_{len,write_byte,write_word}`,
 `pith_bytes_data_ptr`, raw load/store helpers (`pith_load_u*`, `pith_store_u*`),

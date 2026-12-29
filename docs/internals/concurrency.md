@@ -452,8 +452,23 @@ choice `std.web`'s accept loops make: they cap connections on a counter and
 refuse past it, because a loop parked on a permit is a server that has
 stopped answering, health check included.
 
-`Mutex`, `Semaphore` and `WaitGroup` park rather than spin, so a green task
-blocked on any of them frees its worker for other tasks instead of holding it.
+A semaphore is an atomic integer with the number of free permits. Its methods are
+Pith functions in `std/runtime/sync.pith`. A task that finds no permit waits in
+`runtime/src/concurrency/parking.rs` for the number to change, and each release wakes
+the task or thread that has waited longest. The waiter looks at the number again
+under the lock of its queue, and the waker takes that lock after its change, so no
+wake is lost. A loom model runs this queue itself (`make loom-check`).
+
+A wait group works in the same way. Its number is how many are left, and the `done`
+that changes it to 0 wakes everyone who waits.
+
+A mutex is also a number: free, locked, or locked while others may wait. Its code is
+in Rust (`runtime/src/concurrency/mutex.rs`), because an isolated call that fails
+unlocks the mutexes that it holds. A `lock` that finds the mutex taken spins for
+about 0.3 us, if the holder can run meanwhile, and then waits in the same queue.
+
+A green task that waits for a `Mutex`, `Semaphore` or `WaitGroup` frees its worker
+for other tasks.
 `AtomicInt` is the exception and has no blocking operation at all. It is a
 lock-free load, store and compare-and-set, which is why it is the tool for
 the path that must not wait.

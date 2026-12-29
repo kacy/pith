@@ -1,240 +1,68 @@
-//! Mutex synchronization primitive
+//! Mutex
 //!
-//! An atomic spin-then-park lock behind a cache-line-aligned, magic-tagged heap
-//! handle: the uncontended path is one compare-exchange each way, cheap enough
-//! to guard short critical sections (sharded caches, registry map operations)
-//! without a syscall. Contended waiters spin briefly when another worker can
-//! make progress, then suspend or yield.
+//! a mutex is a cell (see `atomic_int`) with one of three values: `FREE`,
+//! `LOCKED`, or `CONTENDED`, which is locked while others may wait. taking a
+//! free lock and giving it back are one compare-exchange each. a caller that
+//! finds the lock taken spins for a short time if the holder can run
+//! meanwhile, then sets the value to `CONTENDED` and waits in `parking`.
 //!
-//! ## green tasks
+//! an unlock from `CONTENDED` frees the lock and wakes the one that has waited
+//! longest. another caller can take the lock first. the woken one then waits
+//! again, before the others. it takes the lock as `CONTENDED`, since it doesn't
+//! know who else waits, so its unlock wakes the next one.
 //!
-//! Unlike the channel/waitgroup/semaphore primitives, this lock is not built on
-//! a `Condvar`: an os-thread waiter never blocks, it spins and then yields,
-//! whichever backend is active. A **green task** must not spin forever: if it
-//! holds the lock and yields elsewhere, another green task hard-spinning to
-//! acquire the same lock would peg its worker and could starve the holder
-//! that needs that worker to resume and unlock. So on multi-worker runs a
-//! contended green task executes a short bounded TTAS spin (skipping the spin
-//! entirely when only one worker exists) and, if the lock is still held,
-//! registers on the FIFO `green_waiters` queue and suspends its coroutine back
-//! to the scheduler; `unlock` pops and wakes a single waiter instead of
-//! stampeding the whole queue.
-//!
-//! ## the 2-bit state protocol (wake-one with zero lost wakes)
-//!
-//! `state` carries two bits:
-//! - `LOCKED` (`1`): the lock is currently held.
-//! - `HAS_WAITERS` (`2`): at least one green task is queued in `green_waiters`.
-//!
-//! Fast paths touch only `state`: uncontended lock is `CAS(0 -> LOCKED)` and
-//! uncontended unlock is `CAS(LOCKED -> 0)`. Any acquire from `HAS_WAITERS`
-//! (`2 -> 3`) preserves `HAS_WAITERS`, so a later unlock always visits
-//! `green_waiters` until the queue drains.
-//!
-//! A green waiter that falls past the spin takes `green_waiters`, then re-checks
-//! `state` under that lock: if `LOCKED` is clear it acquires directly (clearing
-//! `HAS_WAITERS` only if the queue is now empty); otherwise it sets `HAS_WAITERS`
-//! (`1 -> 3`) before pushing its task id and dropping `green_waiters`.
-//! An `unlock` whose `CAS(LOCKED -> 0)` fails takes `green_waiters` (which
-//! serializes with any registering waiter), pops one FIFO waiter, stores `0` or
-//! `HAS_WAITERS` with `Release` according to whether waiters remain, and wakes
-//! that one task in place.
-//!
-//! ## lock order
-//!
-//! Neither `lock_green` nor `unlock_slow` holds `green_waiters` across any
-//! scheduler operation: a parking task drops `green_waiters` before calling
-//! `green::park_current`, and `unlock_slow` publishes the new `state` and drops
-//! `green_waiters` before calling `green::wake_in_place`. So `green_waiters`
-//! and scheduler queue locks never nest.
+//! the code is in Rust because an isolated call that fails unlocks what it
+//! holds (`failure.rs`), so each lock and unlock is noted in the state of the
+//! running task.
 
-use crate::concurrency::green;
-use crate::concurrency::sync_handle::{self, BlockCount, SyncHeader, MUTEX_MAGIC};
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Mutex;
+use crate::concurrency::atomic_int::{self, Cell};
+use crate::concurrency::sync_handle::{self, BlockCount, SyncHeader};
+use crate::concurrency::{green, parking};
+use crate::quarantine::Op;
+use std::sync::atomic::{AtomicI64, Ordering};
 
-const LOCKED: u32 = 1;
-const HAS_WAITERS: u32 = 2;
-/// Bounded TTAS spin count for green tasks when multiple workers are active.
-/// Covers short ~50-250 ns critical sections (sharded map/LRU/metric updates)
-/// without parking while staying short enough (~0.3 us) not to stall a worker
-/// if the holder yielded.
-const GREEN_SPIN_LIMIT: u32 = 32;
+const FREE: i64 = 0;
+const LOCKED: i64 = 1;
+const CONTENDED: i64 = 2;
 
-/// Hot lock word and waiter queue isolated on their own 64-byte cache line so
-/// incoming callers' `SyncHeader.refs` retain/release bounces do not invalidate
-/// the lock holder's `state` cache line.
-#[repr(C, align(64))]
-struct MutexCore {
-    state: AtomicU32,
-    /// FIFO ids of green tasks parked in `lock` under contention. An os-thread
-    /// caller never registers here (it spins and then yields), so this queue
-    /// and its lock are touched only when green tasks contend past the spin.
-    green_waiters: Mutex<VecDeque<usize>>,
-}
+/// how often to look at a taken lock before waiting. this covers a critical
+/// section of 50 to 250 ns, and costs a worker about 0.3 us if the holder
+/// isn't running.
+const SPIN_LIMIT: u32 = 32;
 
-/// A mutex is one cache-line-aligned allocation owned by its count (see
-/// `sync_handle`), freed at the last release. `SyncHeader` stays pinned at
-/// offset 0 and adjacent sharded mutexes never share a 64-byte cache line.
-#[repr(C, align(64))]
-pub struct PithMutex {
-    header: SyncHeader,
-    core: MutexCore,
-}
+pub type PithMutexHandle = Cell;
 
-pub type PithMutexHandle = PithMutex;
-
-/// the last count is gone: nothing can be parked on the lock, since a parked
-/// task holds a count of its own.
-pub(crate) unsafe fn free_mutex(p: *mut PithMutex) {
-    // SAFETY: Caller guarantees `p` is an unowned `PithMutex` from `Box::into_raw`.
-    unsafe { sync_handle::free_box(p) };
-}
-
-fn lock_waiters(m: &PithMutex) -> std::sync::MutexGuard<'_, VecDeque<usize>> {
-    crate::sync::lock(&m.core.green_waiters)
-}
-
-/// Fast uncontended acquire: single CAS `0 -> LOCKED`.
 #[inline(always)]
-fn try_acquire_uncontended(m: &PithMutex) -> bool {
-    m.core
-        .state
-        .compare_exchange(0, LOCKED, Ordering::Acquire, Ordering::Relaxed)
+fn try_change(state: &AtomicI64, from: i64, to: i64) -> bool {
+    state
+        .compare_exchange(from, to, Ordering::AcqRel, Ordering::Relaxed)
         .is_ok()
 }
 
-/// Try to acquire from either `0` or `HAS_WAITERS`, preserving `HAS_WAITERS`.
-/// Uses a strong compare-exchange so a green waiter does not park spuriously
-/// while the lock is free.
-#[inline(always)]
-fn try_acquire_any(m: &PithMutex) -> bool {
-    let s = m.core.state.load(Ordering::Relaxed);
-    if s & LOCKED != 0 {
-        return false;
-    }
-    m.core
-        .state
-        .compare_exchange(s, s | LOCKED, Ordering::Acquire, Ordering::Relaxed)
-        .is_ok()
-}
-
-/// os-thread lock path: spin briefly, then yield. Preserves `HAS_WAITERS` when
-/// acquiring so parked green waiters are still woken on unlock. A waiter that
-/// has spun long enough to yield takes a count for the rest of its wait (see
-/// `sync_handle`); the spin itself takes none.
-fn lock_os(m: &PithMutex, block: &BlockCount) {
-    let mut spins = 0u32;
+/// the caller may only borrow the handle, so it takes a count before it sleeps
+/// (see `sync_handle`).
+#[cold]
+#[inline(never)]
+fn lock_contended(state: &AtomicI64, block: &BlockCount) {
+    // with one worker, a holder that is a task can't run while this task spins
+    let can_spin = green::num_workers() > 1 || green::current_task().is_none();
+    let mut taken = LOCKED;
     loop {
-        let s = m.core.state.load(Ordering::Relaxed);
-        if s & LOCKED == 0
-            && m.core
-                .state
-                .compare_exchange_weak(s, s | LOCKED, Ordering::Acquire, Ordering::Relaxed)
-                .is_ok()
-        {
-            return;
-        }
-        spins += 1;
-        if spins < 64 {
-            std::hint::spin_loop();
-        } else {
-            // this lock blocks by spinning, not on a condvar, so the yield arm
-            // doubles as the cycle collector's stop gate: a contended waiter
-            // touches no reference count while it waits, holds no lock, and
-            // its own frames are frozen for the length of the park. one
-            // relaxed load when the collector flag is off.
-            block.take();
-            crate::cycle::mutator_gate();
-            std::thread::yield_now();
-        }
-    }
-}
-
-/// green lock path: briefly TTAS-spin when multiple workers are active, then
-/// register on the FIFO waiter queue under `green_waiters` and park. Re-woken
-/// waiters rejoin at the front so barging newcomers cannot starve them.
-fn lock_green(m: &PithMutex, id: usize, block: &BlockCount) {
-    let can_spin = green::num_workers() > 1;
-    let mut woken = false;
-    loop {
-        if try_acquire_any(m) {
-            return;
-        }
         if can_spin {
-            for _ in 0..GREEN_SPIN_LIMIT {
+            for _ in 0..SPIN_LIMIT {
                 std::hint::spin_loop();
-                let s = m.core.state.load(Ordering::Relaxed);
-                if s & LOCKED == 0
-                    && m.core
-                        .state
-                        .compare_exchange(s, s | LOCKED, Ordering::Acquire, Ordering::Relaxed)
-                        .is_ok()
-                {
+                if state.load(Ordering::Relaxed) == FREE && try_change(state, FREE, taken) {
                     return;
                 }
             }
         }
-        // Contended past the spin: under the waiter lock, either acquire if the
-        // lock freed in between, or set HAS_WAITERS and enqueue before parking.
-        let mut waiters = lock_waiters(m);
-        loop {
-            let s = m.core.state.load(Ordering::Acquire);
-            if s & LOCKED == 0 {
-                // Drop any stale entry for `id` (possible after a stray wake)
-                // before deciding whether other waiters remain.
-                if let Some(pos) = waiters.iter().position(|&w| w == id) {
-                    waiters.remove(pos);
-                }
-                let next_state = if waiters.is_empty() {
-                    LOCKED
-                } else {
-                    LOCKED | HAS_WAITERS
-                };
-                if m.core
-                    .state
-                    .compare_exchange_weak(s, next_state, Ordering::Acquire, Ordering::Relaxed)
-                    .is_ok()
-                {
-                    return;
-                }
-                continue;
-            }
-            if s == LOCKED
-                && m.core
-                    .state
-                    .compare_exchange(
-                        LOCKED,
-                        LOCKED | HAS_WAITERS,
-                        Ordering::Acquire,
-                        Ordering::Relaxed,
-                    )
-                    .is_err()
-            {
-                continue;
-            }
-            break;
+        if state.swap(CONTENDED, Ordering::Acquire) == FREE {
+            return;
         }
-        // a wake from elsewhere can bring the task back here while its entry
-        // is still listed, since only an unlock removes entries. keep `id`
-        // deduplicated; a task already woken once rejoins at the front to
-        // prevent starvation under barging.
-        if !waiters.contains(&id) {
-            if woken {
-                waiters.push_front(id);
-            } else {
-                waiters.push_back(id);
-            }
-        }
-        // Take the waiter hold while still holding `waiters` (matching
-        // `semaphore.rs` and `waitgroup.rs`) so an unlock + final release
-        // cannot free `PithMutex` between `drop(waiters)` and `block.take()`.
         block.take();
-        drop(waiters);
-        green::park_current(id);
-        woken = true;
-        // resumed by an unlock, or by a stray wake; loop and retry the acquire.
+        let waited = taken == CONTENDED;
+        parking::wait(state, waited, |value| value == CONTENDED);
+        taken = CONTENDED;
     }
 }
 
@@ -243,93 +71,35 @@ fn lock_green(m: &PithMutex, id: usize, block: &BlockCount) {
 /// Returns an opaque handle to the mutex
 #[no_mangle]
 pub extern "C" fn pith_mutex_new() -> *mut PithMutexHandle {
-    Box::into_raw(Box::new(PithMutex {
-        header: SyncHeader::new(MUTEX_MAGIC),
-        core: MutexCore {
-            state: AtomicU32::new(0),
-            green_waiters: Mutex::new(VecDeque::new()),
-        },
-    }))
+    atomic_int::new_cell(FREE, 0) as *mut PithMutexHandle
 }
 
-#[cold]
-#[inline(never)]
-fn lock_contended(m: &PithMutex, block: &BlockCount) {
-    // inside a green task, spin briefly (when multi-worker) then park on
-    // contention. otherwise (main thread, os-thread backend) spin, then yield.
-    match green::current_task() {
-        Some(id) => lock_green(m, id, block),
-        None => lock_os(m, block),
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn unlock_slow(m: &PithMutex) {
-    let mut waiters = lock_waiters(m);
-    // Double-unlock guard: ignore an unlock when LOCKED is already clear.
-    if m.core.state.load(Ordering::Relaxed) & LOCKED == 0 {
-        return;
-    }
-    // Pop one FIFO waiter, skipping the unlocking task itself if a stray wake
-    // left its own id in the queue.
-    let cur = green::current_task();
-    let mut next = None;
-    while let Some(id) = waiters.pop_front() {
-        if Some(id) != cur {
-            next = Some(id);
-            break;
-        }
-    }
-    let next_state = if waiters.is_empty() { 0 } else { HAS_WAITERS };
-    // Publish the unlocked state while still holding `green_waiters` so no
-    // concurrent waiter can race HAS_WAITERS, then release `green_waiters`
-    // before waking the popped task so scheduler queue ops never contend under
-    // the waiter mutex.
-    m.core.state.store(next_state, Ordering::Release);
-    drop(waiters);
-    if let Some(id) = next {
-        green::wake_in_place(id);
-    }
-}
-
-/// Unlock a mutex whose pointer is already validated and kept alive by a
-/// retained owner count (used on `pith_isolate_call` unwind and by
-/// `unlock_mutex_ptr`).
+/// Unlock a mutex that the caller holds a count of. An unlock of a free one is
+/// ignored.
 ///
 /// # Safety
-/// `ptr` must point to a live `PithMutex` kept alive for the duration of this
-/// call (for example by the caller's handle count or a live `BlockCount`).
+/// `ptr` must point to a live mutex, kept alive for the duration of this call.
 #[inline(always)]
-pub(crate) unsafe fn unlock_raw(ptr: *const PithMutex) {
-    // SAFETY: Caller guarantees `ptr` is a live `PithMutex`.
-    let m = unsafe { &*ptr };
-    // Fast path: locked with no waiters -> one atomic CAS to 0.
-    if m.core
-        .state
-        .compare_exchange(LOCKED, 0, Ordering::Release, Ordering::Relaxed)
-        .is_ok()
-    {
-        return;
+pub(crate) unsafe fn unlock_raw(ptr: *const Cell) {
+    // SAFETY: Caller guarantees `ptr` is a live mutex.
+    let state = unsafe { (*ptr).value() };
+    if !try_change(state, LOCKED, FREE) && try_change(state, CONTENDED, FREE) {
+        // the waiter stays on its worker: the task that unlocks has no reason to work with it
+        parking::wake_one(state, green::wake_in_place);
     }
-    unlock_slow(m);
 }
 
 #[inline(always)]
-unsafe fn lock_mutex_ptr(ptr: *const PithMutex, handle_addr: usize) {
-    // Declared outside the `&PithMutex` scope and kept alive across
-    // `failure::note_lock` so:
-    // 1. no `&PithMutex` borrow is live if `BlockCount::drop` frees the mutex,
-    // 2. `failure::note_lock` (which takes a `BlockCount` on `header`) cannot
-    //    race against the final release freeing `PithMutex` when
-    //    `lock_contended` returns.
+unsafe fn lock_mutex_ptr(ptr: *const Cell, handle_addr: usize) {
+    // Kept alive across `failure::note_lock`, which reads the header, and until
+    // no borrow of the mutex is left: its drop can free the mutex.
     let block = BlockCount::new(ptr as *const SyncHeader);
     {
-        // SAFETY: `ptr` was validated by `with_sync_ptr` and is kept alive by the
+        // SAFETY: `ptr` was validated by `with_cell_ptr` and is kept alive by the
         // caller's count (uncontended) or `block` (contended) for this inner scope.
-        let m = unsafe { &*ptr };
-        if !try_acquire_uncontended(m) {
-            lock_contended(m, &block);
+        let state = unsafe { (*ptr).value() };
+        if !try_change(state, FREE, LOCKED) {
+            lock_contended(state, &block);
         }
     }
     // an isolated call that fails while holding the lock gives it back.
@@ -338,12 +108,12 @@ unsafe fn lock_mutex_ptr(ptr: *const PithMutex, handle_addr: usize) {
 }
 
 #[inline(always)]
-unsafe fn unlock_mutex_ptr(ptr: *const PithMutex, handle_addr: usize) {
+unsafe fn unlock_mutex_ptr(ptr: *const Cell, handle_addr: usize) {
     // Pop the catch-frame record before releasing the lock, keeping its
     // retained `BlockCount` alive across `unlock_raw` so `ptr` stays valid
     // even if another task dropped the last language-level owner concurrently.
     let _held = crate::failure::note_unlock(handle_addr);
-    // SAFETY: `ptr` was validated by `with_sync_ptr` and is kept alive across
+    // SAFETY: `ptr` was validated by `with_cell_ptr` and is kept alive across
     // this call by the caller's count or `_held`.
     unsafe { unlock_raw(ptr) };
 }
@@ -355,16 +125,8 @@ unsafe fn unlock_mutex_ptr(ptr: *const PithMutex, handle_addr: usize) {
 #[no_mangle]
 pub unsafe extern "C" fn pith_mutex_lock(handle: *mut PithMutexHandle) {
     let addr = handle as usize;
-    // SAFETY: `handle` is validated by `with_sync_ptr`; `lock_mutex_ptr` scopes
-    // `&PithMutex` strictly inside the lifetime of its `BlockCount`.
-    unsafe {
-        sync_handle::with_sync_ptr::<PithMutex, _>(
-            handle as *const (),
-            MUTEX_MAGIC,
-            crate::quarantine::Op::Use,
-            |ptr| lock_mutex_ptr(ptr, addr),
-        )
-    };
+    // SAFETY: `with_cell_ptr` validates `handle`.
+    unsafe { sync_handle::with_cell_ptr(handle as i64, Op::Use, |ptr| lock_mutex_ptr(ptr, addr)) };
 }
 
 /// Unlock the mutex
@@ -374,36 +136,8 @@ pub unsafe extern "C" fn pith_mutex_lock(handle: *mut PithMutexHandle) {
 #[no_mangle]
 pub unsafe extern "C" fn pith_mutex_unlock(handle: *mut PithMutexHandle) {
     let addr = handle as usize;
-    // SAFETY: `handle` is validated by `with_sync_ptr`; `unlock_mutex_ptr`
-    // keeps any retained `BlockCount` alive across `unlock_raw`.
-    unsafe {
-        sync_handle::with_sync_ptr::<PithMutex, _>(
-            handle as *const (),
-            MUTEX_MAGIC,
-            crate::quarantine::Op::Use,
-            |ptr| unlock_mutex_ptr(ptr, addr),
-        )
-    };
-}
-
-#[cfg(test)]
-fn mutex_green_waiters_len(m: &PithMutex) -> usize {
-    lock_waiters(m).len()
-}
-
-/// how many green waiter entries the mutex lists.
-#[cfg(test)]
-pub(crate) unsafe fn green_waiters_for_tests(handle: *mut PithMutexHandle) -> usize {
-    // SAFETY: `handle` is validated by `with_sync_ref` before borrowing `PithMutex`.
-    unsafe {
-        sync_handle::with_sync_ref(
-            handle as *const (),
-            MUTEX_MAGIC,
-            crate::quarantine::Op::Use,
-            mutex_green_waiters_len,
-        )
-    }
-    .unwrap_or(0)
+    // SAFETY: `with_cell_ptr` validates `handle`.
+    unsafe { sync_handle::with_cell_ptr(handle as i64, Op::Use, |ptr| unlock_mutex_ptr(ptr, addr)) };
 }
 
 #[cfg(test)]
@@ -460,18 +194,6 @@ mod tests {
             pith_mutex_lock(handle);
             pith_mutex_unlock(handle);
             pith_mutex_unlock(handle);
-        }
-    }
-
-    #[test]
-    fn mutex_layout_separates_header_and_core_cache_lines() {
-        assert_eq!(std::mem::offset_of!(PithMutex, header), 0);
-        assert!(std::mem::align_of::<PithMutex>() >= 64);
-        assert!(std::mem::offset_of!(PithMutex, core) >= 64);
-        let handle = pith_mutex_new();
-        assert_eq!((handle as usize) % 64, 0);
-        unsafe {
-            sync_handle::pith_sync_release(handle as i64);
         }
     }
 

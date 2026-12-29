@@ -1,0 +1,28 @@
+# json.decode reads most documents without nodes. it takes the way through nodes for one with
+# a field that repeats, or with an escape in a key. that way has to be as fast, and to give
+# the same values.
+
+import std.bytes as bytes
+import std.json as json
+
+struct Counts:
+    pub counts: Map[String, Int]
+
+fn text(body: String) -> String:
+    return body.replace("'", "\"").replace("<", "\{").replace(">", "\}")
+
+# looking for each member from the end took minutes for this many. the regression runner
+# stops a test after 60 seconds.
+fn many_members() -> Bool!:
+    members := bytes.buffer()
+    for i in 0..300000:
+        members.write_string_utf8("\"k{i}\":{i},")!
+    all := members.bytes().to_string_utf8()! + "\"k1\":7"
+    for start in ["<", "<'other\\u0041':1,", "<'counts':<>,"]:
+        read := json.decode_text[Counts](text(start) + "\"counts\":\{{all}\}\}")
+        counts := if read.is_ok: read.ok.counts else: {}
+        print("{counts.len()} {counts.get_default("k1", -1)} {counts.get_default("k299999", -1)}")
+    return true
+
+fn main():
+    print("{many_members() catch false}")

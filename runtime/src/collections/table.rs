@@ -211,12 +211,12 @@ pub unsafe extern "C" fn pith_map_has_no_text(key: *const i8) {
 /// The same for Bytes.
 ///
 /// # Safety
-/// `key` must be 0 or live Bytes.
+/// `count` bytes can be read from `start` on.
 #[no_mangle]
-pub unsafe extern "C" fn pith_map_has_no_bytes(key: i64) {
+pub unsafe extern "C" fn pith_map_has_no_bytes(start: *const u8, count: i64) {
     // SAFETY: forwarded from the caller.
-    let text = unsafe { crate::bytes::with_bytes(key, bytes_text) };
-    strict_miss(text.unwrap_or_else(|| bytes_text(&[])))
+    let key = unsafe { std::slice::from_raw_parts(start, count as usize) };
+    strict_miss(bytes_text(key))
 }
 
 /// Bytes as a text for messages and for the display of a map.

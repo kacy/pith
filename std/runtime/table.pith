@@ -521,12 +521,12 @@ pub fn remove_entry(mut table: Table, slot: Int):
     # slot was among. if there can't have been any, the slot is empty again.
     before := empty_ones(unsafe slots.load[Int](bit_and(slot.wrapping_sub(8), mask)))
     after := empty_ones(unsafe slots.load[Int](slot))
-    if before.leading_zeros().wrapping_add(after.trailing_zeros()) >= 64:
-        mark(slots, mask, slot, REMOVED)
-    else:
-        mark(slots, mask, slot, EMPTY)
-        room := room_at(slots, mask)
-        unsafe room.store[Int](room.load[Int]().wrapping_add(1))
+    byte := if before.leading_zeros().wrapping_add(after.trailing_zeros()) >= 64: REMOVED else: EMPTY
+    mark(slots, mask, slot, byte)
+    # only an empty slot is given back to the room. this is no branch, because a processor
+    # can't predict which one it is.
+    room := room_at(slots, mask)
+    unsafe room.store[Int](room.load[Int]().wrapping_add(bit_and(byte, 1)))
     table.len = table.len.wrapping_sub(1)
 
 fn release_text(entry: Pointer):

@@ -29,20 +29,22 @@ fn numbered(count: Int, again: Int) -> Int:
         json.object_set(out, "k{i}", json.make_string("again {i}"))
     return out
 
-fn nested(levels: Int, in_objects: Bool) -> Int:
-    mut root := if in_objects: json.make_object() else: json.make_array()
-    for _ in 1..levels:
-        outer := if in_objects: json.make_object() else: json.make_array()
-        if in_objects:
+# `shape` has a letter for each level from the inside out, and starts again at its end
+fn nested(levels: Int, shape: String) -> Int:
+    mut root := -1
+    for level in 0..levels:
+        is_object := shape[level % shape.len()] == "o"
+        outer := if is_object: json.make_object() else: json.make_array()
+        if level > 0 and is_object:
             json.object_set(outer, "k", root)
-        else:
+        elif level > 0:
             json.array_push(outer, root)
         root = outer
     return root
 
 # what fails adds nothing to a buffer
-fn show_limit(levels: Int, in_objects: Bool) -> Int!:
-    root := nested(levels, in_objects)
+fn show_limit(levels: Int, shape: String) -> Int!:
+    root := nested(levels, shape)
     strings := io.string_buffer()
     strings.write_all("<")!
     wrote := json.write_to(strings, root)
@@ -86,6 +88,11 @@ fn main() -> Int!:
     show(987654321)!
 
     for levels in [257, 258]:
-        show_limit(levels, false)!
-        show_limit(levels, true)!
+        for shape in ["a", "o", "ao", "oa"]:
+            show_limit(levels, shape)!
+        # the value of a key that comes twice is a level down as well
+        twice := json.make_object()
+        json.object_set(twice, "k", json.make_null())
+        json.object_set(twice, "k", nested(levels - 1, "a"))
+        print("{levels} {json.encode(twice).len()}")
     return 0

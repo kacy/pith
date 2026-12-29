@@ -1,0 +1,52 @@
+# a generic that asks for itself at a larger type each time is reported once, and the check
+# ends: with several branches, with a type that doubles, and between two functions.
+struct Boom[T]:
+    next: Boom[List[T]]?
+    other: Boom[(T, Int)]?
+
+struct Doubled[T]:
+    next: Doubled[(T, T)]?
+
+enum Tree[T]:
+    Leaf
+    Node(Tree[List[T]]?)
+
+struct Box[T]:
+    pub value: T
+
+impl Box[T]:
+    fn grow(depth: Int) -> Int:
+        if depth == 0:
+            return 0
+        return Box([self.value]).grow(depth - 1) + Box((self.value, self.value)).grow(depth - 1)
+
+struct Held[T]:
+    pub value: T
+
+impl Drop for Held[T]:
+    fn drop():
+        inner := Held([self.value])
+        print("drop")
+
+fn grow[T](x: T, depth: Int) -> Int:
+    if depth == 0:
+        return 0
+    return grow([x], depth - 1) + grow((x, 1), depth - 1)
+
+fn doubled[T](x: T, depth: Int) -> Int:
+    if depth == 0:
+        return 0
+    return doubled((x, x), depth - 1)
+
+fn odd[T](x: T, depth: Int) -> Int:
+    return if depth == 0: 0 else: even([x], depth - 1) + even((x, 1), depth - 1)
+
+fn even[T](x: T, depth: Int) -> Int:
+    return if depth == 0: 0 else: odd([x], depth - 1) + odd((1, x), depth - 1)
+
+fn main():
+    a: Boom[Int]? := none
+    b: Doubled[Int]? := none
+    c: Tree[Int]? := none
+    d := Held(1)
+    print((Box(1).grow(3) + grow(1, 3) + doubled(1, 3) + odd(1, 3)).to_string())

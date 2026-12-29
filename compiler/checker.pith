@@ -103,16 +103,13 @@ mut generic_body_checked: Map[String, Bool] := {}
 # instance has been walked (check_generic_drops).
 mut generic_drop_decls: Map[Int, Int] := {}
 mut generic_drop_walked: Map[String, Bool] := {}
-# how many distinct type sets each declaration has been queued at. past
-# generic_body_spec_limit the declaration is reported once (E267) and queued
-# no further: `f[T]` calling `f[List[T]]` would otherwise never stop.
-mut generic_body_spec_counts: Map[Int, Int] := {}
-generic_body_spec_limit := 64
-# nesting depth of active generic struct/enum instantiations so recursive
-# type expansion (`struct Boom[T]: next: Boom[List[T]]?`) reports E267
-# instead of overflowing the compiler/LSP stack.
-mut generic_type_inst_depth := 0
-generic_type_inst_max_depth := 32
+# the generics that ask for themselves at a larger type without end, as `f[T]` calling
+# `f[List[T]]` does and `struct Boom[T]: next: Boom[List[T]]?`. each is reported (E267) and
+# gets no further instances. a type that never stops growing nests ever deeper, so the depth
+# tells it from a program with many types. the length stops one that doubles, like `(T, T)`.
+mut runaway_generics: Set[Int] := {}
+TYPE_NESTING_LIMIT := 32
+TYPE_NAME_LIMIT := 4096
 mut signature_alias_tables: Map[String, Map[String, String]] := {}
 # per-module snapshots taken as each module is checked, so a generic body
 # one module declares can be walked during a later module's turn with the
@@ -370,8 +367,7 @@ pub fn initialize_checker(file_path: String):
     generic_body_worklist.clear()
     generic_body_queued.clear()
     generic_body_checked.clear()
-    generic_body_spec_counts.clear()
-    generic_type_inst_depth = 0
+    runaway_generics.clear()
     generic_drop_decls.clear()
     generic_drop_walked.clear()
     signature_alias_tables.clear()
@@ -5884,7 +5880,7 @@ fn check_generic_struct_call_explicit(name: String, index_node: Node, arg_indice
     if check_type_parameter_bounds(decl_idx, subst_map) == false:
         return TID_ERR
     struct_tid := instantiate_generic_struct_type(decl_idx, type_args)
-    if struct_tid < 0:
+    if is_error_type(struct_tid):
         return TID_ERR
     return check_struct_constructor(get_type_name(struct_tid), struct_tid, get_type_info(struct_tid), arg_indices, scope_id)
 
@@ -6471,7 +6467,7 @@ fn check_generic_struct_constructor(name: String, arg_indices: List[Int], scope_
             return TID_ERR
     # instantiate the struct and reuse the concrete constructor checks
     struct_tid := instantiate_generic_struct_type(decl_idx, type_args)
-    if struct_tid < 0:
+    if is_error_type(struct_tid):
         return TID_ERR
     return check_struct_constructor(get_type_name(struct_tid), struct_tid, get_type_info(struct_tid), arg_indices, scope_id)
 
@@ -10841,10 +10837,8 @@ fn instantiate_generic_struct_type(decl_idx: Int, type_args: List[Int]) -> Int:
     existing := lookup_type_id(inst_name)
     if existing != -1:
         return existing
-    if generic_type_inst_depth >= generic_type_inst_max_depth:
-        report_error_at(decl_idx, "E267", "generic type '{base_name}' exceeds maximum instantiation depth ({generic_type_inst_max_depth}); a generic type that expands recursively never stops")
+    if refuse_runaway_generic(decl_idx, inst_name):
         return TID_ERR
-    generic_type_inst_depth += 1
     generic_params := collect_generic_parameter_names(decl)
     # register the instance under an empty shell before resolving its fields,
     # so a self-referential field (next: Node[T]?) finds this tid by name
@@ -10887,7 +10881,6 @@ fn instantiate_generic_struct_type(decl_idx: Int, type_args: List[Int]) -> Int:
             else:
                 field_types.push(TID_ERR)
     set_type_info(tid, ti_struct(inst_name, field_names, field_types, field_pub, field_mut))
-    generic_type_inst_depth -= 1
     return tid
 
 fn instantiate_generic_enum_type(decl_idx: Int, type_args: List[Int]) -> Int:
@@ -10897,10 +10890,8 @@ fn instantiate_generic_enum_type(decl_idx: Int, type_args: List[Int]) -> Int:
     existing := lookup_type_id(inst_name)
     if existing != -1:
         return existing
-    if generic_type_inst_depth >= generic_type_inst_max_depth:
-        report_error_at(decl_idx, "E267", "generic type '{base_name}' exceeds maximum instantiation depth ({generic_type_inst_max_depth}); a generic type that expands recursively never stops")
+    if refuse_runaway_generic(decl_idx, inst_name):
         return TID_ERR
-    generic_type_inst_depth += 1
     generic_params := collect_generic_parameter_names(decl)
     # same shell-first registration as the struct path: a variant payload can
     # name its own enum (Cons(T, Chain[T]?)), and resolving it before the
@@ -10924,7 +10915,6 @@ fn instantiate_generic_enum_type(decl_idx: Int, type_args: List[Int]) -> Int:
                 vtypes.push(resolve_type_with_substitution_map(vc, generic_params, type_args))
             variant_types.push(vtypes)
     set_type_info(tid, ti_enum(inst_name, variant_names, variant_types))
-    generic_type_inst_depth -= 1
     return tid
 
 # ---------------------------------------------------------------
@@ -11069,6 +11059,33 @@ pub fn c_generic_call_subst(node_idx: Int) -> List[Int]:
     mut empty: List[Int] := []
     return empty
 
+# E267 when the instance of a generic with these type arguments is one of a series that
+# never ends, or when the generic has asked for such an instance before.
+fn refuse_runaway_generic(decl_idx: Int, type_arguments: String) -> Bool:
+    if not runaway_generics.contains(decl_idx) and not nests_too_deep(type_arguments):
+        return false
+    runaway_generics.add(decl_idx)
+    file := checker_current_file_path()
+    checker_set_file_path(checker_module_files.get_default(declaration_module(decl_idx), file))
+    suffix := checker_set_message_suffix("")
+    report_error_at_name(decl_idx, "E267", "'{node_value(decl_idx)}' asks for itself at a larger type each time, without end; type arguments can nest {TYPE_NESTING_LIMIT} deep")
+    checker_set_message_suffix(suffix)
+    checker_set_file_path(file)
+    return true
+
+fn nests_too_deep(type_name: String) -> Bool:
+    if type_name.len() > TYPE_NAME_LIMIT:
+        return true
+    mut depth := 0
+    for ch in type_name:
+        if ch == "[":
+            depth += 1
+            if depth > TYPE_NESTING_LIMIT:
+                return true
+        elif ch == "]":
+            depth -= 1
+    return false
+
 # queue a generic function's body, or a generic method's on a concrete
 # owner, for a walk against `tids`. `self_tid` is the owner for a method and
 # -1 for a free function. a type set with an unresolved member is not
@@ -11083,13 +11100,8 @@ fn queue_function_specialization(decl_idx: Int, self_tid: Int, tids: List[Int]):
     entry := "F\t{decl_idx}\t{self_tid}\t{encode_tid_list(tids)}"
     if generic_body_checked.contains_key(entry) or generic_body_queued.contains_key(entry):
         return
-    mut count := generic_body_spec_counts.get_default(decl_idx, 0)
-    if count >= generic_body_spec_limit:
-        if count == generic_body_spec_limit:
-            report_error_at(decl_idx, "E267", "'{get_node(decl_idx).value}' is instantiated at more than {generic_body_spec_limit} distinct type sets; a generic that calls itself at a larger type never stops")
-            generic_body_spec_counts.insert(decl_idx, count + 1)
+    if refuse_runaway_generic(decl_idx, build_instantiated_type_name("", tids)):
         return
-    generic_body_spec_counts.insert(decl_idx, count + 1)
     generic_body_queued.insert(entry, true)
     generic_body_worklist.push(entry)
 
@@ -11100,13 +11112,6 @@ fn queue_method_specialization(method_idx: Int, inst_tid: Int):
     entry := "M\t{method_idx}\t{inst_tid}"
     if generic_body_checked.contains_key(entry) or generic_body_queued.contains_key(entry):
         return
-    mut count := generic_body_spec_counts.get_default(method_idx, 0)
-    if count >= generic_body_spec_limit:
-        if count == generic_body_spec_limit:
-            report_error_at(method_idx, "E267", "'{get_node(method_idx).value}' is instantiated at more than {generic_body_spec_limit} distinct type sets; a generic that calls itself at a larger type never stops")
-            generic_body_spec_counts.insert(method_idx, count + 1)
-        return
-    generic_body_spec_counts.insert(method_idx, count + 1)
     generic_body_queued.insert(entry, true)
     generic_body_worklist.push(entry)
 
@@ -11304,14 +11309,12 @@ fn drain_generic_body_worklist():
         prev_severity = checker_set_severity_override("warning")
     checker_begin_dedup()
     recording_generic_types = true
-    mut i := 0
-    while i < generic_body_worklist.len():
-        entry := generic_body_worklist[i]
-        i += 1
+    # the last body first, so that a generic that never stops reaches the limit before the
+    # others that it asked for on the way
+    while let entry = generic_body_worklist.pop():
         if generic_body_checked.contains_key(entry) == false:
             generic_body_checked.insert(entry, true)
             check_worklist_entry(entry)
-    generic_body_worklist = []
     generic_body_queued = {}
     recording_generic_types = false
     checker_end_dedup()
@@ -11372,8 +11375,7 @@ pub struct CheckerSnapshot:
     pub generic_body_worklist: List[String]
     pub generic_body_queued: Map[String, Bool]
     pub generic_body_checked: Map[String, Bool]
-    pub generic_body_spec_counts: Map[Int, Int]
-    pub generic_type_inst_depth: Int
+    pub runaway_generics: Set[Int]
     pub generic_drop_decls: Map[Int, Int]
     pub generic_drop_walked: Map[String, Bool]
     pub signature_alias_tables: Map[String, Map[String, String]]
@@ -11455,8 +11457,7 @@ pub fn take_checker_snapshot() -> CheckerSnapshot:
         generic_body_worklist: generic_body_worklist.copy(),
         generic_body_queued: generic_body_queued.copy(),
         generic_body_checked: generic_body_checked.copy(),
-        generic_body_spec_counts: generic_body_spec_counts.copy(),
-        generic_type_inst_depth: generic_type_inst_depth,
+        runaway_generics: runaway_generics.copy(),
         generic_drop_decls: generic_drop_decls.copy(),
         generic_drop_walked: generic_drop_walked.copy(),
         signature_alias_tables: copy_nested_string_map(signature_alias_tables),
@@ -11539,8 +11540,7 @@ pub fn restore_checker_snapshot(s: CheckerSnapshot):
     generic_body_worklist = s.generic_body_worklist.copy()
     generic_body_queued = s.generic_body_queued.copy()
     generic_body_checked = s.generic_body_checked.copy()
-    generic_body_spec_counts = s.generic_body_spec_counts.copy()
-    generic_type_inst_depth = s.generic_type_inst_depth
+    runaway_generics = s.runaway_generics.copy()
     generic_drop_decls = s.generic_drop_decls.copy()
     generic_drop_walked = s.generic_drop_walked.copy()
     signature_alias_tables = copy_nested_string_map(s.signature_alias_tables)

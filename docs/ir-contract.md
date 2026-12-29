@@ -246,8 +246,8 @@ hand-written IR tests.)
 The callee is either a declared function whose retkind is `result_reg` or
 `result_reg_f`, or a runtime builtin whose row in `runtime_functions.txt`
 returns `I64,I64` (including both fallible Result builtins and consumed
-zero-allocation optional getters such as `pith_list_{get,first,last}_opt_pair`,
-`pith_map_get_*_opt_pair`, and `pith_channel_*_recv_pair`). A `float` payload
+zero-allocation optional getters such as `pith_list_{get,first,last}_opt_pair`
+and `pith_channel_*_recv_pair`). A `float` payload
 from a runtime builtin arrives as the f64's bits in the second integer word,
 where a `result_reg_f` function returns an actual f64; the consumer handles
 both. A plain `call` to a pair-returning callee is a consumer error, as is an
@@ -501,6 +501,8 @@ The borrow rule relies on some facts that it can't check in the IR:
 - A runtime function is done with its arguments before it runs a destructor. For
   example, `clear` empties the list before it releases the elements, and a map insert
   releases the old value as its last step. New runtime functions must do the same.
+- `MAP_FUNCTIONS` in `backend/shared/pith/facts.pith` says the same about the functions
+  of `std/runtime/maps.pith`. A test fails if a function of that module is missing there.
 - No other task changes the value. The IR doesn't say which values two tasks share.
 
 `tests/count_marks/borrows.txt` has a small case for each part of the rule, with its
@@ -674,9 +676,7 @@ something the caller named
 reads `<name> failed: <path or address>: <reason>`
 (`ffi_util::named_result`). The self-hosted emitter fuses
 `ByteBuffer.write_string_utf8(n.to_string())` directly into
-`pith_byte_buffer_write_int`, and temporary substring/buffer/slice map keys
-directly into `pith_map_*_{cstr_substr,cstr_buf,bkey_slice}*` without backend
-wrapper scanning. The payload is the ok value
+`pith_byte_buffer_write_int` without backend wrapper scanning. The payload is the ok value
 (a float as its bits) when `is_ok` is 1, and an owned error string when it is
 0; the caller releases that string on its error arm. `ir_builtin_result_retkind`
 names them `tuple` because that is the kind of the box a call site folds the
@@ -777,7 +777,14 @@ the modules with each program that needs them.
 
 `ir_driver --library std/runtime/library.pith` writes the IR of the library, which has an
 `export` line for each builtin. Its `main` has the name `library.start`. That function sets
-the library's globals, and registers its tracers, its symbol table and its overflow traps.
+the library's globals and registers its tracers.
+
+Each function of the library has a section of its own, so the linker leaves out the functions
+that a program doesn't use. A symbol table or a table of overflow traps would refer to every
+function and keep them all in the program, so the library has neither. A stack trace
+therefore has no frames of the library. Arithmetic that traps would stop a program without a
+message, so the modules use `wrapping_add` and similar functions, or check for an overflow
+and call `pith_runtime_error`.
 
 `ir_driver --with-library` leaves the three modules out of a program. Dead code removal then
 writes an `import` line for each function of the library that live code calls. `main` calls

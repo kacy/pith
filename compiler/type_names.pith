@@ -275,35 +275,37 @@ fn impl_target(node: Node) -> Node:
         return get_node(get_node(node.children[1]).children[0])
     return get_node(node.children[0])
 
-# the names that `node` gives a meaning of its own: type parameters, associated types and
-# variables.
-fn introduced_names(node: Node, scope: TypeScope) -> List[String]:
-    mut names := match node.kind:
-        "impl_decl" => impl_parameters(node, renamed_path(impl_target(node).value, scope))
-        "select_recv_arm" => [node.value]
-        _ => []
-    for child in node.children:
-        add_bound_names(child, names)
-    return names
-
-# add the names that `idx`, a parameter, a variable or a pattern, binds in the node around it.
-fn add_bound_names(idx: Int, names: List[String]):
-    match node_kind(idx):
-        "generic_param" | "assoc_type" | "assoc_type_bind" | "param" | "binding" | "loop_var" | "loop_index" | "pat_binding" => names.push(binding_name(node_value(idx)))
-        "pat_variant" | "pat_struct" | "pat_field" | "pat_tuple" | "pat_or" =>
-            for child in get_node(idx).children:
-                add_bound_names(child, names)
-        _ => ()
-
-# `scope` without the names that `node` gives another meaning.
+# `scope` for the children of `node`, without the names that `node` gives a meaning of its
+# own: type parameters, associated types and variables.
 fn scope_inside(node: Node, scope: TypeScope) -> TypeScope:
     mut inside := scope
-    for name in introduced_names(node, scope):
-        if inside.bare.contains_key(name):
-            mut bare := inside.bare.copy()
-            bare.remove(name)
-            inside = TypeScope(bare, scope.aliases)
+    if node.kind == "impl_decl":
+        for name in impl_parameters(node, renamed_path(impl_target(node).value, scope)):
+            inside = scope_without(name, inside)
+    elif node.kind == "select_recv_arm":
+        inside = scope_without(node.value, inside)
+    for child in node.children:
+        inside = scope_beside(child, inside)
     return inside
+
+# `scope` without the names that `idx`, a parameter, a variable or a pattern, binds in the
+# node around it.
+fn scope_beside(idx: Int, scope: TypeScope) -> TypeScope:
+    mut beside := scope
+    match node_kind(idx):
+        "generic_param" | "assoc_type" | "assoc_type_bind" | "param" | "binding" | "loop_var" | "loop_index" | "pat_binding" => beside = scope_without(binding_name(node_value(idx)), scope)
+        "pat_variant" | "pat_struct" | "pat_field" | "pat_tuple" | "pat_or" =>
+            for child in get_node(idx).children:
+                beside = scope_beside(child, beside)
+        _ => ()
+    return beside
+
+fn scope_without(name: String, scope: TypeScope) -> TypeScope:
+    if not scope.bare.contains_key(name):
+        return scope
+    mut bare := scope.bare.copy()
+    bare.remove(name)
+    return TypeScope(bare, scope.aliases)
 
 fn rename_uses(idx: Int, outer: TypeScope):
     node := get_node(idx)

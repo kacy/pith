@@ -32,6 +32,8 @@ struct Table:
     mut options: List[String?] = []
 
 mut names := {"a2": "global names"}
+# nothing assigns this one
+seen := {"a2": "seen text 1"}
 threadlocal mut texts: List[String] := []
 
 fn text(table: Table, of: String) -> String:
@@ -103,6 +105,12 @@ fn global_key() -> String:
     names = {"a2": "other names"}
     texts = ["other texts"]
     return "a{1 + 1}"
+
+fn seen_before(count: Int) -> String:
+    old := "seen text {count}"
+    seen.clear()
+    seen["a2"] = "seen text {count + 1}"
+    return old
 
 struct Box[T]:
     mut held: Map[String, T]
@@ -271,6 +279,7 @@ fn main():
     print("after a guard on the name: " + after_a_guard_on_the_name(table))
 
     print("a global: " + names.get(global_key()).unwrap_or("none"))
+    print("a global and a text: {seen.get("a2") == seen_before(1)}, {seen.get("a2") == seen_before(2)}")
     texts = ["thread-local texts"]
     print("a thread-local: " + texts.get(global_key().len() - 2).unwrap_or("none"))
     print("a generic map: " + Box({"a2": text(table, "held")}, []).from_map("none"))

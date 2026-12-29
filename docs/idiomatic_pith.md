@@ -25,8 +25,9 @@ ada: 9
 lin: none
 ```
 
-Lists of numbers, strings and structs print too. Each struct element uses its `show()` method
-if it defines one, or prints its type name and fields.
+Lists, tuples and structs print too, with the values inside them. A struct uses its `show()`
+method if it defines one, or prints its type name and fields. A field shows as `...` if it is an
+enum or in a `guard` block.
 
 When you build text in a loop, use a buffer. Adding to a string copies everything so far, every
 time around:

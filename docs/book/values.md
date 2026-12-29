@@ -67,9 +67,9 @@ millis := 84
 print("{name}: {millis * 2}")
 ```
 
-That works for more than strings and numbers. Lists, maps, sets, optionals and
-structs all print, and so do lists of them. Give a struct a `show()` method to
-choose how it looks:
+That works for more than strings and numbers. Lists, maps, sets, tuples,
+optionals and structs all print, and so do the values inside them. Give a struct
+a `show()` method to choose how it looks:
 
 ```pith
 struct Host:

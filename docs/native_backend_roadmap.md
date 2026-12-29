@@ -91,9 +91,10 @@ item:
   (`print("overall best: {best.name} ({best.score})")`), and `std.fmt` has
   `format` and the collection helpers.
 - **Generic display.** `"{xs}"` renders lists, maps (sorted keys), sets
-  (sorted), and structs (recursively across nested containers and struct
-  elements, through a `show()` impl when one exists or a synthesized
-  `Name(field: value)` form otherwise). Tuples do not interpolate yet.
+  (sorted), tuples, and structs (through a `show()` impl when one exists or a
+  synthesized `Name(field: value)` form otherwise), and the values inside them
+  the same way. A field with no text, such as an enum, a guarded field, a weak
+  field, and a struct inside itself show as `...`.
 - **Collection combinators.** List `.map`, `.filter`, and `.reduce`, built-in
   `.copy()`, `.pop()`, `.extend()`, `Map.get_or_insert()`, and the free
   functions in `std.collections`.

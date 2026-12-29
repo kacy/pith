@@ -220,15 +220,16 @@ pub fn resolve_call(idx: Int, module: Int, fns: ProgramFns, out: List[Int]):
             push_method(node.children[0], node.value, fns, out)
             if node.value == "to_string":
                 # `r.to_string()` on a result renders its payload through show()
+                mut seen: Map[Int, Bool] := {}
                 for t in node_typings(node.children[0]):
                     if get_type_info(t).kind == "result":
-                        push_show_for_type(t, fns, out)
+                        push_show_for_type(t, fns, seen, out)
 
 ## the calls the lowering makes at `idx` that the source does not spell: the
 ## `next()` a `for` loop over an iterator runs on each pass, and the `show()`
-## an interpolated string runs for a struct part, for the payload of an
-## optional or a result part, or for the elements of a container part. each is built once, as a `method_call` node over
-## the real receiver, so the passes resolve and judge it like a written call.
+## an interpolated string runs for a part and for the values inside it. each is
+## built once, as a `method_call` node over the real receiver, so the passes
+## resolve and judge it like a written call.
 ## the nodes sit after every module's node range, and nothing walks into them
 ## from a module root. a call that resolves to no function gets no node.
 pub fn implicit_calls(idx: Int, fns: ProgramFns) -> List[Int]:
@@ -272,31 +273,28 @@ fn resolve_implicit_call(node: Node, fns: ProgramFns, out: List[Int]):
     typings := node_typings(receiver_idx)
     if typings.len() == 0 and fns.methods_by_name.contains_key("show"):
         out.extend(fns.methods_by_name["show"])
+    mut seen: Map[Int, Bool] := {}
     for t in typings:
-        push_show_for_type(t, fns, out)
+        push_show_for_type(t, fns, seen, out)
 
-# the show() a value of type `tid` renders through, if any: a struct's own, the
-# payload's for an optional or a result, or the elements' for a container. an
-# untyped value may be any.
-fn push_show_for_type(tid: Int, fns: ProgramFns, out: List[Int]):
-    if tid < 0:
+# the show() functions that the text of a value of type `tid` can call: a struct's own,
+# or those of the values inside a struct, a container, an optional, a result or a tuple.
+# an untyped value may call any. `seen` has the types already looked at.
+fn push_show_for_type(tid: Int, fns: ProgramFns, seen: Map[Int, Bool], out: List[Int]):
+    if tid < 0 or seen.contains_key(tid):
         return
+    seen.insert(tid, true)
     if is_error_type(tid):
         if fns.methods_by_name.contains_key("show"):
             out.extend(fns.methods_by_name["show"])
         return
     info := get_type_info(tid)
-    if info.kind == "optional" or info.kind == "result":
-        push_show_for_type(info.inner, fns, out)
-        if info.kind == "result":
-            push_show_for_type(info.value_type, fns, out)
-        return
-    if info.kind == "list" or info.kind == "set":
-        push_show_for_type(info.inner, fns, out)
-        return
-    if info.kind == "map":
-        push_show_for_type(info.value_type, fns, out)
-        return
+    if info.kind == "optional" or info.kind == "result" or info.kind == "list" or info.kind == "set":
+        push_show_for_type(info.inner, fns, seen, out)
+    if info.kind == "result" or info.kind == "map":
+        push_show_for_type(info.value_type, fns, seen, out)
+    for element in info.elements:
+        push_show_for_type(element, fns, seen, out)
     if info.kind != "struct":
         return
     mut key := method_tid_key(tid, "show")
@@ -304,9 +302,12 @@ fn push_show_for_type(tid: Int, fns: ProgramFns, out: List[Int]):
         key = strip_generic_params(get_type_name(tid)) + ".show"
     if has_method_declaration(key):
         out.push(get_method_declaration_index(key))
-    elif get_type_name(tid).contains("[") and fns.methods_by_name.contains_key("show"):
+        return
+    if get_type_name(tid).contains("[") and fns.methods_by_name.contains_key("show"):
         # a generic instance whose show() the name does not find
         out.extend(fns.methods_by_name["show"])
+    for field in info.field_types:
+        push_show_for_type(field, fns, seen, out)
 
 # every type the checker gave a node: its own, or one per generic
 # specialization of the body it sits in
@@ -782,9 +783,10 @@ fn collect_reachable_edges(
                 else:
                     push_method(node.children[0], node.value, fns, out)
         if node.value == "to_string":
+            mut seen: Map[Int, Bool] := {}
             for t in node_typings(node.children[0]):
                 if get_type_info(t).kind == "result":
-                    push_show_for_type(t, fns, out)
+                    push_show_for_type(t, fns, seen, out)
     else:
         resolve_call(idx, module, fns, out)
     resolve_function_name(idx, module, fns, out)

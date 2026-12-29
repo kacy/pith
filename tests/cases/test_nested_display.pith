@@ -1,6 +1,7 @@
 # a container in a string shows its elements' own text, however deep they are. one
 # that held lists, structs or optionals used to show their addresses, and a UInt64
-# past Int's range showed as a negative number.
+# past Int's range showed as a negative number. a field of a struct that held any of
+# them, or another struct, showed as "...", and a tuple had no text.
 
 struct Point:
     x: Int
@@ -17,12 +18,50 @@ struct Counter:
     hits: UInt64
     names: List[String]
 
+enum Color:
+    Red
+    Mix(Int)
+
+struct Line:
+    from_: Point
+    tags: List[String]
+    note: String?
+    weights: Map[String, Int]
+    pair: (Int, User)
+    color: Color
+    byte: UInt8
+
+struct Wrap[T]:
+    item: T
+    more: T?
+
+# a tree has no fixed depth, so a struct inside itself stays "..."
+struct Tree:
+    name: String
+    kids: List[Tree]
+    next: Tree?
+    weak up: Tree?
+
+# the lock may not be held here
+struct Shared:
+    id: Int
+    guard mu:
+        hits: Int
+        last: String
+
 struct Noisy:
     name: String
 
 mut noisy := Noisy("nobody")
 mut crowd: List[Noisy] := []
 mut rooms: Map[String, Noisy] := {}
+mut house := House(Noisy("nobody"), "x", [])
+mut couple := (Noisy("nobody"), "x")
+
+struct House:
+    owner: Noisy
+    street: String
+    guests: List[Noisy]
 
 # drops everything that could be holding the value it is showing.
 impl Noisy:
@@ -30,11 +69,19 @@ impl Noisy:
         noisy = Noisy("replaced-" + "r".repeat(20))
         crowd = []
         rooms = {}
+        house = House(Noisy("new-" + "n".repeat(20)), "none", [])
+        couple = (Noisy("new-" + "n".repeat(20)), "none")
         filler := ["filler-" + "f".repeat(20), "filler-" + "g".repeat(20)]
         return "{self.name}/{filler.len()}"
 
 fn text[T](items: List[T]) -> String:
     return "{items}"
+
+fn text_of[T](value: T) -> String:
+    return "<{value}>"
+
+fn fresh_pair() -> (String, Point):
+    return ("fresh {1 + 1}", Point(1, 2))
 
 fn make() -> List[User]:
     return [User("ann"), User("bob")]
@@ -66,6 +113,19 @@ fn main():
     print("{values} {keys} {Counter(big, ["a"])}")
     print(text([big]) + text([Point(5, 6)]) + text([[true]]))
 
+    line := Line(Point(1, 2), ["a", "b"], "hi", {"k": 3}, (4, User("bob")), Color.Mix(2), 200)
+    print("{line}")
+    print("{Wrap(Point(1, 2), none)} {Wrap("s", "t")} {text_of(Wrap((1, 2.5), (3, 4.5)))}")
+    print("{Tree("a", [Tree("b", [], none, none), Tree("c", [], none, none)], none, none)}")
+    print("{Shared(1, 2, "me")}")
+
+    pair := (1, "two", true, [3], (4, 5))
+    print("{pair} {fresh_pair()} {[(1, "a"), (2, "b")]} {text_of(pair)}")
+    maybe_pair: (Int, String)? := (1, "a")
+    no_pair: (Int, String)? := none
+    parsed: (Int, Point)! := (1, Point(3, 4))
+    print("{maybe_pair} {no_pair} {parsed}")
+
     # a show() that lets go of what it was read from
     for i in 0..3:
         noisy = Noisy("alice-" + "a".repeat(20))
@@ -74,3 +134,7 @@ fn main():
         print("{crowd}")
         rooms = {"x": Noisy("dan-" + "d".repeat(20)), "y": Noisy("eve-" + "e".repeat(20))}
         print("{rooms}")
+        house = House(Noisy("fay-" + "f".repeat(20)), "high street {i}", [Noisy("gus-" + "g".repeat(20))])
+        print("{house}")
+        couple = (Noisy("hal-" + "h".repeat(20)), "end {i}")
+        print("{couple}")

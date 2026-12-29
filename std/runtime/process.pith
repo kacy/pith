@@ -34,6 +34,7 @@ extern "pith":
 SIGKILL := 9
 SIGPIPE := 13
 ENOENT := 2
+ECHILD := 10
 EACCES := 13
 CAN_RUN := 1
 SET_DEFAULT_SIGNALS := 4
@@ -286,7 +287,8 @@ pub fn rest_of(end: pipe.Pipe?) -> Bytes!:
         return open.read_rest()!
     return bytes.empty()
 
-## run a program that gets no input, until it has ended.
+## run a program that gets no input, until it has ended. fails when the system can't say how
+## it did.
 pub fn run(program: String, arguments: List[String], directory: String, variables: Map[String, String]) -> Output!:
     child := start(program, arguments, directory, variables, Streams.Collected)!
     # both at the same time, as the program waits when nothing reads one of them. the
@@ -295,7 +297,11 @@ pub fn run(program: String, arguments: List[String], directory: String, variable
     output := rest_of(child.output)
     printed_errors := await errors
     child.wait()
-    return Output(child.look(), output!, printed_errors!)
+    status := child.look()
+    # a program that ignores SIGCHLD never gets one
+    if status == children.LOST:
+        fail fd.error_text(ECHILD)
+    return Output(status, output!, printed_errors!)
 
 # the words of a command that no shell sees
 fn words(command: String) -> List[String]:

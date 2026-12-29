@@ -279,7 +279,7 @@ by spelling: non-colliding locals, parameters, and pattern bindings reach the
 IR under their written name, colliding nested/sibling/rebound local bindings
 are alpha-renamed to `__sh_<decl_idx>_<name>` by
 `compiler/ir_alpha_rename.pith`, and globals are declared and reached under
-`__g_<name>` (or `<mod>___g_<name>` for imported modules). Nothing written in
+`__g_<name>` (or `<mod>$__g_<name>` for imported modules). Nothing written in
 a source file produces those spellings, so globals and locals never collide,
 and `ir_current_global_symbol` / `ir_global_storage_symbol` are the single
 places the global mapping is applied.

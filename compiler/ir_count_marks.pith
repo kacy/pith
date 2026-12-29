@@ -1,8 +1,8 @@
 # ir_count_marks.pith: `PITH_CHECK_COUNTS` count-checker mark directives
 #
 # emits `mark kind`, `mark owns`, `mark mixed`, and `mark untracked` lines at
-# function exit and loop setup, and `mark holds` and `mark payload` lines next to the
-# instructions they describe, so that the checker in `backend/shared/` can verify
+# function exit and loop setup, and `mark holds`, `mark payload` and some `mark kind` lines
+# next to the instructions they describe, so that the checker in `backend/shared/` can verify
 # reference-count balance without affecting generated machine code.
 
 from ir_builder import ir_emit
@@ -58,6 +58,11 @@ pub fn ir_emit_payload_mark(reg: Int, tid: Int):
         ir_emit("mark payload {reg} {ir_payload_mark_kind(info.inner)}")
     elif info.kind == "result":
         ir_emit("mark payload {reg} {ir_payload_mark_kind(info.inner)} {ir_payload_mark_kind(info.value_type)}")
+
+# the mark for a register with a value of type `tid`, for an instruction that has no kind.
+pub fn ir_emit_value_mark(reg: Int, tid: Int):
+    if ir_count_marks:
+        ir_emit("mark kind {reg} {ir_payload_mark_kind(tid)}")
 
 fn ir_payload_mark_kind(tid: Int) -> String:
     return if tid < 0: "unknown" else: ir_count_mark_kind(ir_type_from_tid(tid))

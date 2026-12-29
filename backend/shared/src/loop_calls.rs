@@ -116,6 +116,7 @@ pub const LOOP_ALLOC_CSTRING_CALLS: &[&str] = &[
     "float_to_string",
     "list_join",
     "list_join_int",
+    "list_join_uint",
 ];
 
 /// Runtime retain calls that validate/dereference their `List` handle argument

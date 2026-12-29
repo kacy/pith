@@ -15,7 +15,7 @@ extern "c":
     fn getpeername(file: Int32, name: Pointer, length: Pointer) -> Int32
     fn inet_ntop(family: Int32, address: Pointer, into: Pointer, room: UInt32) -> Pointer
     fn listen(file: Int32, most_waiting: Int32) -> Int32
-    fn read(file: Int32, into: Pointer, count: Int) -> Int
+    fn recv(file: Int32, into: Pointer, count: Int, flags: Int32) -> Int
 
 extern "pith":
     fn pith_ignore_sigpipe()
@@ -58,6 +58,9 @@ STILL_CONNECTING := [115, 36]
 
 EBADF := 9
 EINVAL := 22
+
+# leaves what `recv` reads for the next read. it has this number on every system
+PEEK := 2
 
 # the codes, on linux or on macos, for a connection that failed while it waited to be
 # accepted. the next one may be fine
@@ -221,10 +224,11 @@ fn connect_result(socket: Int) -> Int!:
     peer := room_for(1)!
     number := handles.hold(socket)!
     is_connected := unsafe ask_peer(number, peer)
-    # there is nothing to read without a connection, so this fails, and says why there is none
-    got := if is_connected: 0 else: unsafe read(Int32(number), peer.start(0), 1)
+    # there is nothing to read without a connection, so this fails, and says why there is
+    # none. one that was made in the meantime can have a byte already
+    got := if is_connected: 0 else: unsafe recv(Int32(number), peer.start(0), 1, Int32(PEEK))
     code := handles.release(socket, got)
-    if code == 0 and not is_connected:
+    if code == 0 and got == 0 and not is_connected:
         fail "the connection ended at once"
     return code
 
@@ -415,3 +419,31 @@ pub fn tcp_shutdown(socket: Int) -> Int:
 ## it. a second time does nothing.
 pub fn tcp_close(socket: Int):
     handles.close(socket)
+
+# a listener at a free port, and that port
+fn listen_somewhere() -> (Int, Int)!:
+    for port in 46200..46300:
+        listener := tcp_listen("127.0.0.1", port) catch:
+            continue
+        return (listener, port)
+    fail "no free port"
+
+test "asking how a connection went takes nothing that was sent":
+    listening := listen_somewhere()!
+    client := tcp_connect("127.0.0.1", listening.1)!
+    server := tcp_accept(listening.0)!
+    # a close with something left to read resets the connection, so the client's socket has
+    # what was sent and no other end
+    tcp_write(client, "unread")!
+    assert_eq(tcp_wait_readable(server, 5000), 1)
+    tcp_write(server, "sent")!
+    tcp_close(server)
+    mut looks := 0
+    while tcp_peer_address(client) != "" and looks < 1000:
+        sleep(5)
+        looks += 1
+    assert_eq(tcp_peer_address(client), "")
+    assert_eq(connect_result(client)!, 0)
+    assert_eq(tcp_read(client, 10)!, "sent")
+    tcp_close(client)
+    tcp_close(listening.0)

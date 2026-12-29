@@ -7,6 +7,7 @@
 use cranelift::codegen::cursor::{Cursor, FuncCursor};
 use cranelift::codegen::ir::{
     types, AtomicRmwOp, ExternalName, Function, Inst, InstBuilder, InstructionData, MemFlags,
+    StackSlotData, StackSlotKind,
 };
 use std::collections::HashMap;
 
@@ -83,6 +84,16 @@ fn replace_call(func: &mut Function, call: Inst, atomic: Atomic) {
         (Atomic::Add, &[word, delta]) => {
             new.atomic_rmw(types::I64, flags, AtomicRmwOp::Add, word, delta);
         }
+        (Atomic::Fence, &[]) if cfg!(target_arch = "x86_64") => {
+            // Cranelift has `mfence` for a fence. any locked instruction is one too, and takes
+            // a third of the time
+            let slot = StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3);
+            let slot = func.create_sized_stack_slot(slot);
+            let mut cursor = FuncCursor::new(func).at_inst(call);
+            let word = cursor.ins().stack_addr(types::I64, slot, 0);
+            let zero = cursor.ins().iconst(types::I64, 0);
+            func.dfg.replace(call).atomic_rmw(types::I64, flags, AtomicRmwOp::Add, word, zero);
+        }
         (Atomic::Fence, &[]) => {
             new.fence();
         }
@@ -132,7 +143,9 @@ mod tests {
 
     #[test]
     fn each_operation_becomes_an_instruction() {
-        let release = if cfg!(target_arch = "x86_64") { " store " } else { " atomic_store " };
+        let is_x86 = cfg!(target_arch = "x86_64");
+        let release = if is_x86 { " store " } else { " atomic_store " };
+        let fence = if is_x86 { " = atomic_rmw.i64 " } else { " fence " };
         for (symbol, params, has_result, instruction) in [
             ("pith_atomic_load", 1, true, " = atomic_load.i64 "),
             ("pith_atomic_load_relaxed", 1, true, " = atomic_load.i64 "),
@@ -140,7 +153,7 @@ mod tests {
             ("pith_atomic_store_relaxed", 2, false, " store "),
             ("pith_atomic_compare_set", 3, true, " = atomic_cas "),
             ("pith_atomic_add", 2, true, " = atomic_rmw.i64 "),
-            ("pith_atomic_fence", 0, false, " fence "),
+            ("pith_atomic_fence", 0, false, fence),
         ] {
             let clif = inlined(symbol, params, has_result);
             assert!(clif.contains(instruction) && !clif.contains("call "), "{symbol}: {clif}");

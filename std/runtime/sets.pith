@@ -16,12 +16,8 @@ extern "pith":
 pub fn set_new_int() -> Table:
     return new_table(WORD)
 
-## a set of Strings without any yet.
+## a set of Strings or Bytes without any yet.
 pub fn set_new() -> Table:
-    return new_table(TEXT)
-
-## a set of Bytes without any yet.
-pub fn set_new_bytes() -> Table:
     return new_table(TEXT)
 
 ## `set.len()`: how many elements a set has.
@@ -66,8 +62,9 @@ pub fn set_contains(set: Table, text: Pointer) -> Bool:
 ## `set.contains(data)`.
 pub fn set_contains_bytes(set: Table, data: Bytes) -> Bool:
     count := data.len()
-    # with this branch on its own, Cranelift tests `data` with branches too, and the search
-    # doesn't wait for the results
+    # the address of empty data is null. without a branch for it here, Cranelift chooses between
+    # null and the address with an instruction that the search has to wait for. the processor
+    # predicts a branch and goes on.
     if count == 0:
         return has_empty(set)
     start := unsafe data.pointer()
@@ -83,9 +80,7 @@ pub fn set_remove_int(set: Table, number: Int):
 
 ## `set.remove(text)`: nothing happens if the set doesn't have it.
 pub fn set_remove(set: Table, text: Pointer):
-    count := unsafe pith_cstring_len(text)
-    slot := if count <= SHORT: unsafe seek_short(set, text, count, false) else: unsafe seek_long(set, text, count, false)
-    remove_entry(set, slot)
+    remove_entry(set, unsafe seek_text(set, text, pith_cstring_len(text), false))
 
 ## `set.remove(data)`: nothing happens if the set doesn't have it.
 pub fn set_remove_bytes(set: Table, data: Bytes):

@@ -7,7 +7,6 @@
 
 use super::with_bytes;
 use crate::collections::list::{with_list_mut_handle, ListTypeTag};
-use crate::strings::search::bits_of;
 
 /// How many bytes a mask is for.
 const BLOCK: usize = 64;
@@ -26,7 +25,21 @@ fn mask_of(block: &[u8; BLOCK], test: impl Fn(u8) -> bool) -> u64 {
     for (hit, &byte) in hits.iter_mut().zip(block) {
         *hit = if test(byte) { 0xff } else { 0 };
     }
-    bits_of(&hits)
+    let mut mask = 0;
+    #[cfg(target_arch = "x86_64")]
+    for (i, group) in hits.chunks_exact(16).enumerate() {
+        use std::arch::x86_64::{_mm_loadu_si128, _mm_movemask_epi8};
+        // SAFETY: a group has 16 bytes, and every x86-64 CPU has these instructions.
+        let bits = unsafe { _mm_movemask_epi8(_mm_loadu_si128(group.as_ptr().cast())) };
+        mask |= u64::from(bits as u16) << (i * 16);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    for (i, word) in hits.chunks_exact(8).enumerate() {
+        let ones = u64::from_le_bytes(word.try_into().unwrap_or_default()) & 0x0101_0101_0101_0101;
+        // the product has the lowest bit of every byte in its highest byte
+        mask |= (ones.wrapping_mul(0x0102_0408_1020_4080) >> 56) << (i * 8);
+    }
+    mask
 }
 
 /// What a block has to know about the ones before it.
@@ -74,15 +87,18 @@ fn punctuation(block: &[u8; BLOCK], used: u64, before: &mut Before) -> Result<u6
 /// Add `at` and the number of each bit that is set to `places`.
 #[inline(always)]
 fn push_places(places: &mut Vec<i64>, mut found: u64, at: usize) -> Result<(), Problem> {
-    let count = found.count_ones() as usize;
-    places.try_reserve(count).map_err(|_| Problem::Memory)?;
-    let len = places.len();
-    for place in &mut places.spare_capacity_mut()[..count] {
+    places.try_reserve(BLOCK).map_err(|_| Problem::Memory)?;
+    let mut len = places.len();
+    for place in places.spare_capacity_mut() {
+        if found == 0 {
+            break;
+        }
         place.write((at + found.trailing_zeros() as usize) as i64);
-        found &= found.wrapping_sub(1);
+        found &= found - 1;
+        len += 1;
     }
-    // SAFETY: the loop wrote the `count` numbers after the first `len`.
-    unsafe { places.set_len(len + count) };
+    // SAFETY: the loop wrote every number from the old length up to `len`.
+    unsafe { places.set_len(len) };
     Ok(())
 }
 

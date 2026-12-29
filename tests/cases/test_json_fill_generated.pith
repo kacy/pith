@@ -1,19 +1,13 @@
-# the flat decoder json.decode[T] generates for a struct of required
-# scalars (compiler/ir_json_fill_emit.pith), on the inputs its own code
-# paths turn on. the expected output was produced by the runtime fill it
-# replaced (pith_json_fill_struct), so this pins that the two agree.
+# json.decode of flat structs, on the inputs that its generated code branches on
+# (compiler/ir_json_read_emit.pith).
 #
-# the decoder guesses each key from the field after the last match and
-# compares it a word at a time, so names of every length up to and past
-# eight bytes, and a name that is a prefix of another, are here; it scans
-# a string value eight bytes at a time while none is a quote or a
-# backslash, so quotes and backslashes sit at each offset across two
-# words; keys that miss the guess (out of order, escaped, unknown) take
-# the general path, and the values under unknown keys are stepped over
-# with the node parser's grammar and depth bound. the integer edges (an
-# integer outside Int's range fails, where the runtime fill saturated), a
-# Float field's span, Bool prefixes, whitespace of every kind, bytes after
-# the closing brace and bytes that are not utf-8 complete it.
+# the reader guesses that the next key is the field after the last match and
+# compares it a word at a time, so there are names of every length past eight
+# bytes, and a name that is a prefix of another. it scans a string eight bytes at
+# a time, so quotes and backslashes sit at each offset across two words. keys out
+# of order, escaped keys and unknown keys miss the guess. the rest is the edges of
+# Int, Float and Bool values, whitespace, bytes after the closing brace and bytes
+# that are not utf-8.
 
 import std.json as json
 import std.bytes as bytes

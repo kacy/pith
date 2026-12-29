@@ -1,20 +1,11 @@
-# json.parse, then decode_object[T] on each element of an array, then
-# pool_restore: the way a list of structs is decoded today, since a
-# json.decode target cannot hold a List field (E219).
+# json.parse, json.decode_object on each element of an array, then the end of the
+# scope. a list at the top of a document is read this way, since json.decode makes
+# a struct.
 #
-# leak_json_fill_nested left this pattern out of its round because the
-# parse alone stranded bytes at the time (#1108), so until this case the
-# pattern had no leak coverage. each element decode is a compiler-lowered
-# decode_object specialization reading its fields out of the pool nodes,
-# minting a string per string field into a struct the caller owns; the
-# structs die at the end of the round and the restore reclaims the nodes.
-# a struct with a nested struct field goes through the same accessors one
-# level deeper. one element in three is malformed (a string where an int
-# is expected), so the error path, which releases what was minted before
-# the failing field, runs as well. a round decodes one list, flat items
-# on even rounds and nested rows on odd ones: a parse through the pool
-# costs about 50us and the gate runs a million rounds, and one stranded
-# string a round is already six times the growth limit.
+# the structs own their strings and die at the end of the round. the scope
+# releases the nodes. one element in three is malformed, so a failure after some
+# fields were read is part of the round. a round reads flat items or nested rows,
+# by turns.
 import leakprobe as probe
 import std.json as json
 
@@ -62,7 +53,7 @@ fn decode_items(i: Int) -> Int:
         else:
             acc = acc + r.ok.id + r.ok.name.len()
         k = k + 1
-    json.pool_restore(mark, 0)
+    json.pool_restore(mark)
     return acc
 
 fn decode_rows(i: Int) -> Int:
@@ -76,7 +67,7 @@ fn decode_rows(i: Int) -> Int:
         row := json.decode_object[Nested](json.array_get(rows, k)) catch Nested("", Inner("", 0), 0)
         acc = acc + row.addr.city.len() + row.score
         k = k + 1
-    json.pool_restore(mark, 0)
+    json.pool_restore(mark)
     return acc
 
 fn round(i: Int) -> Int:

@@ -1,24 +1,10 @@
-# typed json.decode of a struct with a nested struct field, the shape
-# leak_json_fill_struct leaves out.
+# json.decode of a struct with a nested struct field.
 #
-# a struct whose field is itself a struct decodes through the runtime's
-# nested filler, which mints the strings of every level into a tree of
-# structs the lowering allocated ahead of the call. every string has to
-# end up owned by exactly the struct that holds it, at every depth, a
-# repeated nested key has to release what its first occurrence minted,
-# and an error part way down has to release what was already built.
-# before that filler existed this shape parsed into the node pool and
-# copied its scalars out, and the pool stranded what it parsed: on the
-# unmodified runtime this case read 84,128 kb at 200k rounds and
-# 327,872 kb at 800k, about 100 bytes per decode.
-#
-# a round decodes a struct with one nested field from bytes and from
-# text, a doubly nested one with a repeated nested key, and a document
-# that fails inside the sub-object after strings were minted at both
-# levels. a list of structs is not in the round: json.decode[T] has no
-# list field, so a list is decoded element by element out of a parsed
-# array; that pattern is leak_json_parse_decode_list's, and the parse on
-# its own is leak_json_parse_restore's (#1108).
+# every string has one owner, the struct that holds it, at every depth. a repeated
+# nested key releases what its first occurrence made, and an error part way down
+# releases what was already built. a round decodes a struct with one nested field
+# from bytes and from text, a doubly nested one with a repeated nested key, and a
+# document that fails inside the nested object.
 import leakprobe as probe
 import std.json as json
 import std.bytes as bytes

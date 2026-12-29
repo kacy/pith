@@ -1,22 +1,10 @@
-# typed json.decode of structs with nested collection and map fields,
-# failing part way through: the cleanup after a partially built tree.
+# json.decode of structs with nested lists and maps, failing part way through.
 #
-# the nested filler stores a list or a map into its slot before the first
-# element is read, and inserts a map value or pushes a list element before
-# its first byte is read (a struct allocated with its destructor, a nested
-# list or map built empty), so at every moment the root struct owns
-# everything built so far and the one release the entry point does on
-# failure drops the whole tree through the destructors. this case is the
-# pin for that at depth: a wrong element in the inner list of the third
-# outer element of a `List[List[Int]]` and of a `List[List[Row]]`, a
-# struct missing a field in the second value of a `Map[String, Row]`, a
-# wrong-typed value in the second member of a `Map[String, Int]` and of a
-# `Map[String, List[String]]`, a non-object under a map key, a repeated
-# key whose first value was a struct with strings, a struct member of a
-# map that fails after two members were built, and a document nested past
-# the depth bound, each with strings minted before and around the failure.
-# a filler that inserted a map value only after it had read clean grew
-# here by about 200 bytes a round.
+# what was read before the failure has to be released. a round fails at a wrong
+# element of an inner list, at a struct in a map that misses a field, at a wrong
+# value of a map, at a value under a map key that is not an object, after a
+# repeated key whose first value was a struct with strings, and at a document
+# nested past the bound. strings are made before and around each failure.
 import leakprobe as probe
 import std.json as json
 

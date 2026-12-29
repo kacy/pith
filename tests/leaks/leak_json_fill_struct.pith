@@ -1,19 +1,9 @@
-# the single-pass flat decoder minting strings a struct must own.
+# json.decode of a flat struct with string fields.
 #
-# the decoder generated for a flat struct (compiler/ir_json_fill_emit.pith,
-# which replaced the runtime's `pith_json_fill_struct`) writes each string
-# field as a fresh counted cstring into a pre-allocated struct. a lookup that
-# lands a value in the wrong slot, a repeated key whose first string is
-# overwritten without a release, or an error result whose message nobody
-# drops moves the peak between the two round counts. a round decodes a
-# flat struct with string fields four ways: keys in declaration order,
-# reversed, with a repeated key next to an unknown one, and a document
-# that fails on a wrong type after a string was already minted.
-#
-# a struct with a nested struct field is not in the round: that shape
-# parses into the node pool, and on the unmodified trunk the pool strands
-# the strings it parsed (about 60 bytes a round), which this case is not
-# about.
+# a value in the wrong slot, a repeated key whose first string is not released, or
+# an error whose message nobody releases moves the peak. a round decodes the keys
+# in the order of the fields, in reverse, with a repeated key beside an unknown
+# one, and a document that fails at a wrong type after a string was made.
 import leakprobe as probe
 import std.json as json
 import std.bytes as bytes

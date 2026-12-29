@@ -10,6 +10,9 @@
 #
 # the listener half binds and drops listeners the same way, and checks that a
 # dropped listener's port no longer accepts.
+#
+# a dial whose handshake fails gives its caller no Conn, so it has to close the
+# socket itself.
 
 import std.bytes as bytes
 import std.fs as fs
@@ -22,6 +25,7 @@ CA_PATH := "tests/live/fixtures/localhost-ca.crt"
 
 ROUNDS := 10000
 LISTENER_ROUNDS := 500
+FAILED_ROUNDS := 200
 
 # find a free loopback port so repeated runs never collide with TIME_WAIT.
 fn choose_port(start: Int) -> Int!:
@@ -99,6 +103,28 @@ fn conn_churn(cfg: tls.Config) -> Int!:
     print("dropped {dialed} of {ROUNDS} tls conns; descriptors grew by {after - before}")
     return 0
 
+# answer the next connection with something that is no tls.
+fn answer_garbage(listener: Int):
+    fd := tcp_accept(listener) catch:
+        return
+    tcp_write(fd, "not tls") catch 0
+    tcp_close(fd)
+
+fn failed_dials(cfg: tls.Config) -> Int!:
+    port := choose_port(23770)!
+    listener := tcp_listen("127.0.0.1", port)!
+    before := steady()
+    mut failed := 0
+    for _ in 0..FAILED_ROUNDS:
+        answer := spawn answer_garbage(listener)
+        if tls.dial_with_config("127.0.0.1", port, "localhost", cfg).is_err:
+            failed += 1
+        await answer
+    after := settle(before)
+    print("{failed} of {FAILED_ROUNDS} dials failed; descriptors grew by {after - before}")
+    tcp_close(listener)
+    return 0
+
 # close() then drop is a no-op, and so is a second close().
 fn close_then_drop(cfg: tls.Config) -> Int!:
     port := choose_port(23330)!
@@ -146,6 +172,7 @@ fn listener_churn() -> Int!:
 fn main() -> Int!:
     cfg := tls.client_config_with_ca_file(CA_PATH)!
     conn_churn(cfg)!
+    failed_dials(cfg)!
     close_then_drop(cfg)!
     listener_churn()!
     return 0

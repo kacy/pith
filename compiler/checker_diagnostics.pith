@@ -5,6 +5,8 @@ from errors import Diagnostic
 from type_names import told_apart
 
 mut checker_diagnostics: List[Diagnostic] := []
+# what identifies each of them (diagnostic_key).
+mut checker_recorded: Set[String] := {}
 mut checker_file_path := ""
 # the node currently being checked: plain report_error calls carry its
 # position, so errors land on a line even when the reporting site
@@ -79,6 +81,7 @@ fn checker_node_position(node_idx: Int) -> (Int, Int):
 ## a multi-module run all pile into one list.
 pub fn checker_reset_diagnostics(file_path: String):
     checker_diagnostics.clear()
+    checker_recorded.clear()
     checker_file_path = file_path
     checker_reporting_enabled = true
     checker_message_suffix = ""
@@ -225,16 +228,15 @@ fn checker_record_at(node_idx: Int, pos: (Int, Int), severity: String, code: Str
     if severity == "error" and checker_severity_override.len() > 0:
         recorded_severity = checker_severity_override
     found := Diagnostic(recorded_severity, code, told_apart(message_without_alias_receivers(message)) + checker_message_suffix, checker_file_path, pos.0, pos.1, told_apart(fix))
-    if not was_recorded(found):
+    key := diagnostic_key(found)
+    if not checker_recorded.contains(key):
+        checker_recorded.add(key)
         checker_diagnostics.push(found)
 
-# whether the same diagnostic is there already. a signature is resolved when its function is
+# two diagnostics with the same key are one. a signature is resolved when its function is
 # registered and again when the body is checked, and either can find what is wrong with it.
-fn was_recorded(found: Diagnostic) -> Bool:
-    for d in checker_diagnostics:
-        if d.line == found.line and d.col == found.col and d.code == found.code and d.message == found.message and d.file == found.file:
-            return true
-    return false
+fn diagnostic_key(d: Diagnostic) -> String:
+    return "{d.line}:{d.col}:{d.code}:{d.message}:{d.file}"
 
 ## report an error against a specific AST node, for a site that holds
 ## the offending node but is not the node currently being checked — an
@@ -289,6 +291,7 @@ pub fn report_error_with_fix(code: String, message: String, fix: String):
 ## are reported again without checking them again.
 pub struct DiagnosticsSnapshot:
     pub diagnostics: List[Diagnostic]
+    pub recorded: Set[String]
     pub file_path: String
     pub current_node: Int
     pub reporting_enabled: Bool
@@ -301,12 +304,13 @@ pub struct DiagnosticsSnapshot:
 ## copy the state out. Diagnostic records are never mutated, so the
 ## list is shared one level down.
 pub fn take_diagnostics_snapshot() -> DiagnosticsSnapshot:
-    return DiagnosticsSnapshot(checker_diagnostics.copy(), checker_file_path, checker_current_node, checker_reporting_enabled, checker_message_suffix, checker_severity_override, checker_dedup_active, checker_dedup_seen.copy(), checker_alias_modules.copy())
+    return DiagnosticsSnapshot(checker_diagnostics.copy(), checker_recorded.copy(), checker_file_path, checker_current_node, checker_reporting_enabled, checker_message_suffix, checker_severity_override, checker_dedup_active, checker_dedup_seen.copy(), checker_alias_modules.copy())
 
 ## make the live state a copy of the snapshot, leaving the snapshot as
 ## it was.
 pub fn restore_diagnostics_snapshot(s: DiagnosticsSnapshot):
     checker_diagnostics = s.diagnostics.copy()
+    checker_recorded = s.recorded.copy()
     checker_file_path = s.file_path
     checker_current_node = s.current_node
     checker_reporting_enabled = s.reporting_enabled

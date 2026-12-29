@@ -102,7 +102,9 @@ fn push_places(places: &mut Vec<i64>, mut found: u64, at: usize) -> Result<(), P
     Ok(())
 }
 
-/// Add the places of the punctuation in `data[start..end]` to `places`.
+/// Add the places of the punctuation in `data[start..end]` to `places`. Inlined
+/// into its caller, it takes up to 10% longer.
+#[inline(never)]
 fn scan(data: &[u8], start: usize, end: usize, places: &mut Vec<i64>) -> Result<(), Problem> {
     let mut before = Before::default();
     let (blocks, rest) = data[start..end].as_chunks::<BLOCK>();

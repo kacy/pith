@@ -397,8 +397,9 @@ pub struct ScopeSnapshot:
     pub index: Map[String, List[Int]]
     pub module: String
 
-fn copy_binding_index(src: Map[String, List[Int]]) -> Map[String, List[Int]]:
-    mut out: Map[String, List[Int]] := {}
+## a copy of a map that shares none of its lists with it.
+pub fn copy_lists[T](src: Map[String, List[T]]) -> Map[String, List[T]]:
+    mut out: Map[String, List[T]] := {}
     for key, val in src:
         out.insert(key, val.copy())
     return out
@@ -406,7 +407,7 @@ fn copy_binding_index(src: Map[String, List[Int]]) -> Map[String, List[Int]]:
 # copy the arena out. the live arena keeps changing afterwards; the
 # snapshot does not.
 pub fn take_scope_snapshot() -> ScopeSnapshot:
-    return ScopeSnapshot(scope_entries.copy(), binding_scope_ids.copy(), binding_names.copy(), binding_types.copy(), binding_mutable_flags.copy(), binding_module_tags.copy(), binding_decl_nodes.copy(), binding_decl_modules.copy(), copy_binding_index(binding_index), defining_module)
+    return ScopeSnapshot(scope_entries.copy(), binding_scope_ids.copy(), binding_names.copy(), binding_types.copy(), binding_mutable_flags.copy(), binding_module_tags.copy(), binding_decl_nodes.copy(), binding_decl_modules.copy(), copy_lists(binding_index), defining_module)
 
 # make the live arena a copy of the snapshot, leaving the snapshot as it
 # was so it can be restored again after the next run.
@@ -419,5 +420,5 @@ pub fn restore_scope_snapshot(s: ScopeSnapshot):
     binding_module_tags = s.module_tags.copy()
     binding_decl_nodes = s.decl_nodes.copy()
     binding_decl_modules = s.decl_modules.copy()
-    binding_index = copy_binding_index(s.index)
+    binding_index = copy_lists(s.index)
     defining_module = s.module

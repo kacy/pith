@@ -19,7 +19,7 @@
 
 from types import TypeInfo, ti_struct, ti_enum, ti_function, ti_optional, ti_result, ti_tuple, ti_list, ti_map, ti_task, add_type_info, set_type_info, register_type_name, register_qualified_type_name, lookup_type_id, lookup_qualified_type_id, lookup_entry_type_id, get_type_info, get_type_name, is_numeric_type, is_integer_type, is_error_type, is_none_type, initialize_type_table, TypeTableSnapshot, take_type_table_snapshot, restore_type_table_snapshot, TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, TID_ERR, TID_NONE, TID_POINTER, type_text
 from type_names import module_of_type, type_name_in, written_name
-from scope import reset_scope_arena, create_scope, binding_is_captured_past, define_binding, define_binding_at, lookup_binding, lookup_binding_index, lookup_binding_decl_node, binding_module_of_decl, lookup_binding_decl_node_in_module, binding_is_module_level, binding_is_local, set_binding_type_at, lookup_module_member, lookup_binding_index_preferring, binding_type_at, binding_decl_node_at, module_declared_top_level, set_defining_module, binding_mutable_at, get_scope_return_type, is_in_loop_scope, create_function_scope, create_loop_scope, ScopeSnapshot, take_scope_snapshot, restore_scope_snapshot
+from scope import reset_scope_arena, create_scope, binding_is_captured_past, define_binding, define_binding_at, lookup_binding, lookup_binding_index, lookup_binding_decl_node, binding_module_of_decl, lookup_binding_decl_node_in_module, binding_is_module_level, binding_is_local, set_binding_type_at, lookup_module_member, lookup_binding_index_preferring, binding_type_at, binding_decl_node_at, module_declared_top_level, set_defining_module, binding_mutable_at, get_scope_return_type, is_in_loop_scope, create_function_scope, create_loop_scope, ScopeSnapshot, take_scope_snapshot, restore_scope_snapshot, copy_lists
 from ast import Node, add_node, get_node, set_node_value, node_kind, node_value, node_child_count, node_child, append_node_child, rewrite_node, replace_node, discard_arm_values, from_import_names, from_import_name_aliases, from_import_alias_of, from_import_alias_receiver, unwrap_tail_match, binding_name, extern_library, is_variadic, strip_generic_params, type_parameter_names, unwrap_pub
 from errors import Diagnostic, has_errors
 from lexer import int_literal_magnitude
@@ -132,6 +132,9 @@ mut method_declared_kinds: Map[String, Bool] := {}
 # module-qualified symbol. every module's names share one table, so an import and an
 # `alias.name` consult this to keep a module's private names private.
 mut name_visibility: Map[String, Bool] := {}
+# the modules that declare each top-level name. a file with many `*` imports asks here first,
+# as a key into name_visibility for each of its modules is slow to build.
+mut declaring_modules: Map[String, List[String]] := {}
 # the type ids predeclare_types gave this module's structs and enums, by
 # declaration node.
 mut predeclared_type_ids: Map[Int, Int] := {}
@@ -319,6 +322,7 @@ pub fn initialize_checker(file_path: String):
     method_type_map.clear()
     method_declared_kinds.clear()
     name_visibility.clear()
+    declaring_modules.clear()
     struct_field_default_nodes.clear()
     predeclared_type_ids.clear()
     generic_declaration_map.clear()
@@ -1034,6 +1038,7 @@ fn register_names(root: Node):
         else:
             lines.insert(words[0], node.name_line)
             name_visibility.insert(module_generic_target_name(current_checker_module_path, words[0]), node_kind(child) == "pub")
+            declaring_modules.get_or_insert(words[0], []).push(current_checker_module_path)
 
 # give every plain struct and enum of the module its type id, with no fields
 # or variants yet, before any of them is registered. a field or a payload can
@@ -1930,12 +1935,10 @@ fn resolve_generic_declaration_key(name: String) -> String:
             imported_key := module_generic_target_name(source, name)
             if generic_declaration_map.contains_key(imported_key):
                 return imported_key
-    if generic_wildcard_import_sources.contains_key(current_checker_module_path):
-        wildcard_sources := generic_wildcard_import_sources[current_checker_module_path]
-        for source in wildcard_sources:
-            imported_key := module_generic_target_name(source, name)
-            if generic_declaration_map.contains_key(imported_key):
-                return imported_key
+    for source in declaring_sources(generic_wildcard_import_sources, name):
+        imported_key := module_generic_target_name(source, name)
+        if generic_declaration_map.contains_key(imported_key):
+            return imported_key
     return ""
 
 # whether `name` names a generic function or struct visible from the
@@ -5169,12 +5172,15 @@ fn from_import_source_module(name: String) -> String:
 
 # the modules that the current one imports with `*` and that export `name`.
 fn wildcard_sources(name: String) -> List[String]:
-    mut sources: List[String] := []
-    if all_wildcard_import_sources.contains_key(current_checker_module_path):
-        for source in all_wildcard_import_sources[current_checker_module_path]:
-            if module_exports(source, name):
-                sources.push(source)
-    return sources
+    sources := declaring_sources(all_wildcard_import_sources, name)
+    return if sources.is_empty(): sources else: sources.filter(fn(source: String) => module_exports(source, name))
+
+# the modules that `imports` lists for the current one and that declare `name`.
+fn declaring_sources(imports: Map[String, List[String]], name: String) -> List[String]:
+    if not imports.contains_key(current_checker_module_path) or not declaring_modules.contains_key(name):
+        return []
+    declared_in := declaring_modules[name]
+    return imports[current_checker_module_path].filter(fn(source: String) => declared_in.contains(source))
 
 # the modules a bare `name` in the current module may come from by import:
 # the source of a from-import naming it, or else every module the current one
@@ -11399,6 +11405,7 @@ pub struct CheckerSnapshot:
     pub method_type_map: Map[String, Int]
     pub method_declared_kinds: Map[String, Bool]
     pub name_visibility: Map[String, Bool]
+    pub declaring_modules: Map[String, List[String]]
     pub predeclared_type_ids: Map[Int, Int]
     pub struct_field_default_nodes: Map[String, Int]
     pub generic_declaration_map: Map[String, Int]
@@ -11482,6 +11489,7 @@ pub fn take_checker_snapshot() -> CheckerSnapshot:
         method_type_map: method_type_map.copy(),
         method_declared_kinds: method_declared_kinds.copy(),
         name_visibility: name_visibility.copy(),
+        declaring_modules: copy_lists(declaring_modules),
         predeclared_type_ids: predeclared_type_ids.copy(),
         struct_field_default_nodes: struct_field_default_nodes.copy(),
         generic_declaration_map: generic_declaration_map.copy(),
@@ -11566,6 +11574,7 @@ pub fn restore_checker_snapshot(s: CheckerSnapshot):
     method_type_map = s.method_type_map.copy()
     method_declared_kinds = s.method_declared_kinds.copy()
     name_visibility = s.name_visibility.copy()
+    declaring_modules = copy_lists(s.declaring_modules)
     predeclared_type_ids = s.predeclared_type_ids.copy()
     struct_field_default_nodes = s.struct_field_default_nodes.copy()
     generic_declaration_map = s.generic_declaration_map.copy()

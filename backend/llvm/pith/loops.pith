@@ -23,6 +23,10 @@ pub MAX_SMALL_LINES := 8192
 ## that one can hold any number of them, one after another.
 MAX_LINES_LEFT := 512
 
+## the most passes of a small loop over a whole array that llvm is to write out, with the
+## loops inside. llvm decides well for a loop with none inside, but keeps the ones around.
+MAX_UNROLLED_PASSES := 16
+
 ## `moved` for a line that finds the counter an unknown way from its start, and
 ## for one that no jump reaches.
 pub UNKNOWN := -1
@@ -76,6 +80,8 @@ pub struct Small:
     ## whether it polls once ahead. a loop outside any other does, since a function that
     ## calls itself can run it any number of times.
     pub polls_ahead: Bool
+    ## whether llvm is to write out all its passes, one after another
+    pub is_unrolled: Bool
 
 ## how a pass moves the counter, from one line on.
 struct Walk:
@@ -461,6 +467,19 @@ fn lines_of_pass(lines: List[Instruction], inner: List[Span], small: Map[String,
         next = span.end + 1
     return total + program.lines_run(lines.slice(next, lines.len()))
 
+## whether a register holds a loop's counter. `for` copies it to a variable on each pass.
+fn holds_counter(loop: LoopCode, register: String, counter: String) -> Bool:
+    if let name = loop.loaded(register):
+        return name == counter or any(loop.stores(name), fn(store: Stored) => loop.loaded(store.value) == counter)
+    return false
+
+## whether a loop's counter is the index of an array with `count` elements.
+fn takes_elements(loop: LoopCode, counter: String, count: Int) -> Bool:
+    return any(loop.lines, fn(line: Instruction) => match line:
+        Instruction.ArrayAt(_, element) | Instruction.ArrayLoad(_, element) | Instruction.ArrayStore(_, element) => element.count == count and holds_counter(loop, element.index, counter)
+        _ => false
+    )
+
 ## the loops that are over before a poll is due, by header. the loops inside one of
 ## these are among them. `constant` gives what a variable that is set once, to a
 ## constant, holds.
@@ -485,13 +504,21 @@ pub fn small_loops(code: List[Instruction], jumps: Jumps, program: Program, vari
                 bound := known.unwrap_or(MAX_SMALL_PASSES + 1)
                 # one more pass when it runs with the counter at the bound
                 has_last := counted.has_last or counted.exit == none
-                cost := (clamp(bound, 0, MAX_SMALL_PASSES) + (if has_last: 1 else: 0)) * pass_lines
-                is_small := bound <= MAX_SMALL_PASSES and cost <= MAX_SMALL_LINES
-                if is_small and is_closed(lines, span, jumps) and not has_step(loop, inner, counted.counter):
+                passes := clamp(bound, 0, MAX_SMALL_PASSES) + (if has_last: 1 else: 0)
+                cost := passes * pass_lines
+                is_few := bound <= MAX_SMALL_PASSES and cost <= MAX_SMALL_LINES
+                is_small := is_few and is_closed(lines, span, jumps) and not has_step(loop, inner, counted.counter)
+                is_whole := takes_elements(loop, counted.counter, passes)
+                is_unrolled := is_small and is_whole and not inner.is_empty() and passes <= MAX_UNROLLED_PASSES
+                if is_whole:
+                    # a part of a nest that is too long to write out gains nothing
+                    for own in inner:
+                        found[label_in(lines[own.start])].is_unrolled = is_unrolled
+                if is_small:
                     for own in inner:
                         found[label_in(lines[own.start])].polls_ahead = false
                     is_inner := any(jumps.loops, fn(other: Span) => other.start < span.start and other.end >= span.end)
-                    found[counted.header] = Small(counted, cost, not is_inner or cost > MAX_LINES_LEFT)
+                    found[counted.header] = Small(counted, cost, not is_inner or cost > MAX_LINES_LEFT, is_unrolled)
     return found
 
 fn is_list_length(bound: Bound) -> Bool:

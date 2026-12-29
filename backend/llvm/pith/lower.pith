@@ -45,7 +45,7 @@ impl Lowering:
             for param, i in callback.params:
                 parameters[i] = "{param.name} %a{i}"
         head := "{returns} {symbol_of(name)}({parameters.join(", ")}) #0 align 64 !dbg !{self.program.sources.scope(self.number)}"
-        return "{head} \{\nentry:\n{self.slots.string()}{self.out.string()}}}\n\n"
+        return "{head} \{\nentry:\n{self.slots.string()}{self.out.string()}}}\n{self.notes.string()}\n"
 
     ## what `main` does before its own code.
     fn start_program():
@@ -241,13 +241,19 @@ impl Lowering:
             if self.loop_copy != none or self.seen.contains(label):
                 self.next_pass(loop)
                 return
+        mut mark := ""
         if self.small.contains_key(label) and self.seen.contains(label):
+            small := self.small[label]
             # only the passes from zero on are few
-            counter := self.load_variable(self.small[label].loop.counter)
+            counter := self.load_variable(small.loop.counter)
             self.statement("call void @pith.safepoint_if(i1 {self.instruction("icmp slt i64 {counter}, 0")})")
+            if small.is_unrolled:
+                number := self.program.sources.new_loop()
+                self.notes.write_string_utf8("!{number} = distinct !\{!{number}, !34}\n")
+                mark = ", !llvm.loop !{number}"
         else:
             self.safepoint(label, label)
-        self.statement("br label %{self.block(label)}")
+        self.statement("br label %{self.block(label)}{mark}")
         self.is_terminated = true
 
     ## go back for another pass of a counted loop, or to its outer loop when the

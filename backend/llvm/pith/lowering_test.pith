@@ -545,6 +545,30 @@ test "an index is tested once, and only when the ir asks for it":
     assert(not none_asked.contains("icmp ult"))
     assert(has_line(none_asked, ["getelementptr inbounds [8 x i8]"]))
 
+# how many jumps back ask llvm to write out their loop.
+fn written_out(body: String) -> Int!:
+    text := emitted(program("array row 800; {body}"), {})!
+    asked := times(text, ", !llvm.loop !")
+    # each loop has a node of its own
+    assert_eq(times(text, " = distinct !\{!1"), asked)
+    return asked
+
+test "loops over a whole array are written out with the loops inside":
+    take := "array_addr 60 row; load 61 i; array_load 62 i64 60 61 5 -; store t 62; "
+    single := short("0", 5, take)
+    assert_eq(written_out(short("0", 5, take + nested(single)))!, 2)
+    # `for` reads the index from a copy of its counter
+    copied := "load 63 i; store at 63; {take.replace(" i;", " at;")}"
+    assert_eq(written_out(short("0", 5, copied + nested(short("0", 3, SUM))))!, 2)
+    # llvm knows best about a loop with none inside, and about a part of an array
+    assert_eq(written_out(single)!, 0)
+    assert_eq(written_out(short("0", 4, take + nested(single)))!, 0)
+    # too many elements, or too many lines in all three loops
+    assert_eq(written_out(short("0", 17, take.replace(" 5 -", " 17 -") + nested(single)))!, 0)
+    for copies in [1, 80]:
+        pair := short("0", 5, take + nested(short("0", 5, take + "store t 62; ".repeat(copies))))
+        assert_eq(written_out(short("0", 5, take + nested(pair)))!, if copies == 1: 3 else: 0)
+
 test "an array in a struct is a field to llvm":
     f := lowered(with_array("load 55 ys; array_field 53 55 16 40; array_load 54 i64 53 51 5 -; array_copy 50 53 40; store t 54", ""))!
     assert(has_line(f, ["getelementptr inbounds i8, ptr %v", "i64 16"]))

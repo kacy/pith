@@ -24,6 +24,8 @@ max_depth := 256
 mut nesting_overflow := false
 # whether the declarations being read are those of an `extern` block
 mut in_extern_block := false
+# whether this process has parsed a set in braces, such as `{1, 2}`
+mut has_parsed_set := false
 # blocks are counted apart from expressions. this keeps the parser's own
 # recursion bounded even for a file indented ten thousand levels deep.
 mut block_depth := 0
@@ -226,6 +228,10 @@ pub fn parser_diagnostics() -> List[Diagnostic]:
 # is worth passing on to the checker.
 pub fn parser_has_errors() -> Bool:
     return parser_diag_list.len() > 0
+
+## whether any of the files so far had a set in braces.
+pub fn parsed_a_set() -> Bool:
+    return has_parsed_set
 
 # add a node at the position of the token just consumed
 fn add_node_with_position(kind: String, value: String, children: List[Int]) -> Int:
@@ -1121,6 +1127,7 @@ fn parse_map_or_set_literal() -> Int:
         elements.push(parse_expression())
     skip_newlines()
     expect("rbrace")
+    has_parsed_set = true
     return add_node_from_mark("set", "", elements, mark)
 
 # one branch of an `if` / `if let` expression: an ordinary expression, or an

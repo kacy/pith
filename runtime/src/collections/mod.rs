@@ -8,6 +8,7 @@ pub mod key;
 pub mod list;
 pub mod map;
 pub mod set;
+pub mod table;
 
 use crate::handle_registry::{self, MagicHandle};
 use list::{release_element, retain_element, ListTypeTag};

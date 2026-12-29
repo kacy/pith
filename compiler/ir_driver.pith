@@ -1,5 +1,6 @@
 from lexer import lex_all
 from parser import parse_with_file, parser_diagnostics, parser_has_errors
+from pith_builtins import SETS
 from ast import reset_arena, get_node
 from ir_metadata import ir_builtin_result_ok_kind, ir_builtin_result_retkind, ir_is_opt_pair_builtin_name, ir_is_pair_builtin_name
 from ir_emitter import begin_combined_strings, clear_reachable_nodes, emit_ir, emit_ir_lines, end_combined_strings, reset_startup_init_funcs, set_import_roots, set_all_module_roots, set_all_module_files, set_entry_root, set_current_module_path, set_current_source_file, set_reachable_nodes, set_test_mode, set_test_source_file, set_count_marks
@@ -283,8 +284,8 @@ fn parse_and_check(path: String, emit_tests: Bool) -> ParsedModule!:
 
     init_driver(path)
     t_imp0 := time.mono_millis()
-    import_roots := resolve_imports(root, path)!
-    import_roots.extend(resolve_builtin_modules(path, source, emit_tests)!)
+    program_roots := resolve_imports(root, path)!
+    import_roots := builtins_first(program_roots, resolve_builtin_modules(path, source, emit_tests)!)
     t_imp1 := time.mono_millis()
     if driver_has_parse_errors():
         print_err(render_diagnostics_for_path(get_driver_parse_diagnostics(), path, source)!)
@@ -339,6 +340,30 @@ fn direct_module_roots(root: Int, roots_by_path: Map[String, Int]) -> List[Int]:
         seen.insert(mod_path, true)
         deps.push(roots_by_path[mod_path])
     return deps
+
+# the order in which modules are checked and set up. what a module imports comes before it,
+# and the modules with builtins come before the program's own, which can call a builtin as
+# they set up their globals.
+fn builtins_first(program_roots: List[Int], builtin_roots: List[Int]) -> List[Int]:
+    mut every := builtin_roots.copy()
+    every.extend(program_roots)
+    roots_by_path := module_root_map(every)
+    mut ordered: List[Int] := []
+    mut seen: Set[Int] := {}
+    # the other modules can have a set as a global too
+    if roots_by_path.contains_key(SETS):
+        add_after_imports(roots_by_path[SETS], roots_by_path, seen, ordered)
+    for root in every:
+        add_after_imports(root, roots_by_path, seen, ordered)
+    return ordered
+
+fn add_after_imports(root: Int, roots_by_path: Map[String, Int], seen: Set[Int], ordered: List[Int]):
+    if seen.contains(root):
+        return
+    seen.add(root)
+    for needed in direct_module_roots(root, roots_by_path):
+        add_after_imports(needed, roots_by_path, seen, ordered)
+    ordered.push(root)
 
 fn has_generic_param(node_idx: Int) -> Bool:
     for child in get_node(node_idx).children:

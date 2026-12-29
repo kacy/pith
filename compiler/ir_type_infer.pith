@@ -712,7 +712,7 @@ pub fn ir_infer_type(idx: Int) -> String:
 ## it needs the destructor emitted for its own signature rather than one of
 ## these uniform walks. see ir_optional_tuple_payload_kind.
 pub fn ir_kind_is_owned_optional_payload(kind: String) -> Bool:
-    if kind == "struct" or kind == "list" or kind == "map" or kind == "set":
+    if kind == "struct" or kind == "list" or kind == "map":
         return true
     return kind == "bytes" or kind == "closure" or kind == "string" or kind == "channel" or kind == "sync"
 
@@ -1034,7 +1034,7 @@ pub fn ir_type_is_scalar_word(type_hint: String) -> Bool:
 # picked correctly there, and routing it through the kind store would rewrite
 # every string insert in the tree for no change in ownership.
 pub fn ir_store_learns_kind(store_kind: String) -> Bool:
-    if store_kind == "list" or store_kind == "map" or store_kind == "set":
+    if store_kind == "list" or store_kind == "map":
         return true
     if ir_kind_is_struct_header(store_kind):
         return true
@@ -1098,7 +1098,7 @@ pub fn ir_container_store_takes_count(store_kind: String) -> Bool:
         return true
     if store_kind == "channel" or store_kind == "sync":
         return true
-    return store_kind == "list" or store_kind == "map" or store_kind == "set" or store_kind == "closure"
+    return store_kind == "list" or store_kind == "map" or store_kind == "closure"
 
 # the variant of a container store that takes the caller's count instead of
 # adding one of its own, or "" for a store with no such variant.
@@ -1151,13 +1151,6 @@ pub fn ir_list_ctor_for_elem_kind(elem_kind: String) -> String:
     # fn value transfers its count at the call.
     if elem_kind == "closure":
         return "__list_new_closure"
-    # a set is a shared handle like a list or a map, and the only collection
-    # kind the runtime's element tag was missing. untagged, a List[Set] owned
-    # nothing: `xs.push({1, 2})` stranded its element for the life of the
-    # process, and the value position of `xs.insert(i, {1, 2})` had to keep its
-    # count for want of anywhere to transfer it to.
-    if elem_kind == "set":
-        return "__list_new_set"
     # a channel handle is counted, so a List[Channel[T]] owns its elements
     if elem_kind == "channel":
         return "__list_new_channel"
@@ -1186,8 +1179,6 @@ pub fn ir_tuple_elem_code(kind: String) -> String:
         return "l"
     if kind == "map":
         return "m"
-    if kind == "set":
-        return "t"
     if kind == "bytes":
         return "b"
     if kind == "struct":
@@ -1210,8 +1201,6 @@ pub fn ir_tuple_dtor_code_kind(code: String) -> String:
         return "list"
     if code == "m":
         return "map"
-    if code == "t":
-        return "set"
     if code == "b":
         return "bytes"
     if code == "u":

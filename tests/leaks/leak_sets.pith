@@ -1,0 +1,79 @@
+# sets with numbers, texts of both kinds and bytes, in each place that can hold one. a text of
+# more than 22 bytes is a String that the set has a count of, so each round makes such texts and
+# loses them in every way there is: `remove`, `clear`, a table that grows, a copy, and the set
+# itself going away.
+import leakprobe as probe
+
+struct Team:
+    names: Set[String]
+    ids: Set[Int]
+
+enum Found:
+    Names(Set[String])
+    Nothing
+
+fn text(i: Int, kind: String) -> String:
+    return "{kind} number {i} with more than 22 bytes"
+
+fn changed(i: Int) -> Int:
+    names: Set[String] := {}
+    for n in 0..12:
+        names.add(text(i + n, "name"))
+        names.add(text(i + n, "name"))
+    names.add("few")
+    names.remove(text(i, "name"))
+    names.remove(text(i, "none"))
+    also := names.copy()
+    names.clear()
+    names.add(text(i, "again"))
+    mut size := names.len() + also.len()
+    for name in also:
+        size += name.len()
+    data: Set[Bytes] := {bytes_from_string_utf8(text(i, "data")), bytes_from_string_utf8("few")}
+    data.add(bytes_from_string_utf8(text(i, "data")))
+    data.remove(bytes_from_string_utf8("few"))
+    for item in data:
+        size += item.len()
+    if [also].contains(names) or [data].contains(data):
+        size += 1
+    return size
+
+fn team(i: Int) -> Team?:
+    if i % 7 == 0:
+        return none
+    return Team({text(i, "member")}, {i, i + 1})
+
+fn search(i: Int) -> Found:
+    return if i % 5 == 0: Found.Nothing else: Found.Names({text(i, "found")})
+
+fn held(i: Int) -> Int:
+    mut size := 0
+    if let one = team(i):
+        size += one.names.len() + one.ids.len()
+    match search(i):
+        Found.Names(names) => size += names.len()
+        Found.Nothing => size += 0
+    in_list := [{text(i, "listed")}, {text(i + 1, "listed")}]
+    in_map: Map[String, Set[String]] := {"key": {text(i, "mapped")}}
+    in_map["key"].add(text(i, "added"))
+    in_map["key"] = {text(i, "other")}
+    pair := ({text(i, "paired")}, i)
+    kept: Set[String] := {text(i, "kept")}
+    has := fn(name: String) => kept.contains(name)
+    if has(text(i, "kept")):
+        size += 1
+    ch: Channel[Set[String]] := Channel[Set[String]](2)
+    ch.send({text(i, "sent")})
+    ch.send({text(i, "left behind")})
+    if let names = ch.recv():
+        size += names.len()
+    return size + in_list.len() + in_map["key"].len() + pair.0.len()
+
+fn main():
+    n := probe.rounds()
+    mut size := 0
+    for i in 0..n / 8:
+        size += changed(i) + held(i)
+    if size < 0:
+        print("unreachable")
+    print("{probe.peak_kb()}")

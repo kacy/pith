@@ -8,8 +8,10 @@ from ast import get_node, Node, strip_generic_params
 from checker import c_get_expr_type, c_is_interface_value_type
 from types import TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, TypeInfo, get_type_info, get_type_name, lookup_declared_type_id, lookup_type_id
 from ir_ast_helpers import ir_unwrap_pub_node
+from ir_common import ir_import_target_name
 from ir_metadata import ir_is_float_returning_func, ir_is_bool_returning_func, ir_is_int_returning_func, ir_is_string_returning_func, ir_is_bytes_returning_func, ir_is_list_returning_func, ir_is_list_string_returning_func, ir_is_string_returning_method
 from ir_state import ir_struct_names, ir_struct_field_lookup, ir_struct_field_index_lookup, ir_struct_decl_nodes, ir_struct_field_default_nodes, ir_struct_drop_symbols, ir_boxed_enums, ir_enum_payload_kinds, ir_enum_variant_lists, ir_generic_enum_eq_tids, ir_is_decl_tparam, ir_dtor_memo, ir_func_returns, ir_impl_method_specializations, ir_assoc_bindings, ir_var_types, ir_global_kinds, ir_local_sym, ir_used_enum_eqs
+from pith_builtins import TABLE, TABLE_DROP
 
 # ===========================================================================
 # Type alias, hint, retkind, and checked-tid translation
@@ -533,8 +535,9 @@ pub fn ir_rc_kind(type_hint: String) -> String:
         return "list"
     if type_hint == "map" or type_hint == "map_int":
         return "map"
+    # a set is a Table of std.runtime.table
     if type_hint == "set" or type_hint == "set_int":
-        return "set"
+        return "struct"
     if type_hint == "bytes":
         return "bytes"
     if type_hint == "closure":
@@ -641,6 +644,11 @@ pub fn ir_struct_drop_symbol(raw_name: String) -> String:
         return ""
     decl_idx := ir_struct_decl_nodes[sname]
     return ir_struct_drop_symbols.get_default(decl_idx, "")
+
+## whether a Drop method with this symbol can run code of the program. the one of a set's
+## table frees its memory and does nothing else, like the runtime's for a list.
+pub fn ir_drop_runs_code(symbol: String) -> Bool:
+    return symbol.len() > 0 and symbol != ir_import_target_name(TABLE, TABLE_DROP)
 
 ## RC kind of a struct field, including nested dtor-bearing structs.
 pub fn ir_rc_field_kind(ftype: String) -> String:

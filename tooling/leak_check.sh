@@ -378,6 +378,8 @@ cases=(
   "tests/leaks/leak_sockets PITH_GREEN=0"
   tests/leaks/leak_text_methods
   tests/leaks/leak_element_of_temporary
+  tests/leaks/leak_sets
+  "tests/leaks/leak_set_cycle PITH_CYCLE_GC=1"
 )
 
 # a case file that never made it into the list above measures nothing and says

@@ -2,6 +2,8 @@
 # std module that the compiler adds to a program that calls one of them. the function has
 # the builtin's name as its symbol, where it takes the place of the runtime's.
 
+from parser import parsed_a_set
+
 ## the module with what an assertion calls where it fails, ...
 pub ASSERTIONS := "std.runtime.assertions"
 ## ... and the one that runs the tests of a program that is built for them.
@@ -9,6 +11,11 @@ pub TESTING := "std.runtime.testing"
 ## the one with the methods of String. `text.trim()` is a call of its `string_trim`.
 TEXT := "std.runtime.text"
 METHOD := "string_"
+## the one with what a program does with a Set. `names.len()` is a call of its `set_len`.
+pub SETS := "std.runtime.sets"
+## the module with the struct that a set is, and the function that frees its memory.
+pub TABLE := "std.runtime.table"
+pub TABLE_DROP := "Table_drop"
 
 PITH_BUILTINS := {
     "parse_int": "std.runtime.numbers",
@@ -81,6 +88,27 @@ PITH_BUILTINS := {
     "string_strip_prefix": TEXT,
     "string_strip_suffix": TEXT,
     "string_split_once": TEXT,
+    "set_new": SETS,
+    "set_new_int": SETS,
+    "set_new_bytes": SETS,
+    "set_len": SETS,
+    "set_is_empty": SETS,
+    "set_add": SETS,
+    "set_add_int": SETS,
+    "set_add_bytes": SETS,
+    "set_contains": SETS,
+    "set_contains_int": SETS,
+    "set_contains_bytes": SETS,
+    "set_remove": SETS,
+    "set_remove_int": SETS,
+    "set_remove_bytes": SETS,
+    "set_clear": SETS,
+    "set_copy": SETS,
+    "set_to_list": SETS,
+    "set_to_list_int": SETS,
+    "set_to_list_bytes": SETS,
+    "set_equal": SETS,
+    "set_equal_int": SETS,
 }
 
 ## the builtins that are written in Pith, each with its module.
@@ -110,6 +138,9 @@ pub fn builtin_modules_for(source: String) -> Set[String]:
         modules.add(ASSERTIONS)
     if may_pad(source):
         modules.add(TEXT)
+    # an empty `{}` is a set because of a call of its `add`
+    if source.contains("Set[") or source.contains(".add") or parsed_a_set():
+        modules.add(SETS)
     for name, module in PITH_BUILTINS:
         called := if name.starts_with(METHOD): "." + name.substring(METHOD.len(), name.len()) else: name
         if not modules.contains(module) and source.contains(called):

@@ -1,0 +1,127 @@
+# std.runtime.sets: the builtin type Set. the compiler adds this module to a program that has
+# one: a call of `names.add(name)` is a call of `set_add(names, name)`. the elements are
+# numbers, Strings or Bytes, and each kind has its own functions.
+
+from std.runtime.table import SHORT, TEXT, WORD, Table, clear_table, copy_numbers, copy_table, entries_from, entry_at, first_of, last_slot, new_table, remove_entry, seek_number, seek_text, text_of, without_first
+
+extern "pith":
+    fn pith_number_list(count: Int) -> List[Int]
+    fn pith_list_words(list: List[Int]) -> Pointer
+    fn pith_string_copy(start: Pointer, length: Int) -> String
+
+## a set of numbers without any yet.
+pub fn set_new_int() -> Table:
+    return new_table(WORD)
+
+## a set of Strings without any yet.
+pub fn set_new() -> Table:
+    return new_table(TEXT)
+
+## a set of Bytes without any yet.
+pub fn set_new_bytes() -> Table:
+    return new_table(TEXT)
+
+## `set.len()`: how many elements a set has.
+pub fn set_len(set: Table) -> Int:
+    return set.len
+
+## `set.is_empty()`: whether a set has no elements.
+pub fn set_is_empty(set: Table) -> Bool:
+    return set.len == 0
+
+## `set.add(number)`.
+pub fn set_add_int(set: Table, number: Int):
+    seek_number(set, number, true)
+
+## `set.add(text)`.
+pub fn set_add(set: Table, text: String):
+    unsafe seek_text(set, text.pointer(), text.len(), true)
+
+## `set.add(data)`.
+pub fn set_add_bytes(set: Table, data: Bytes):
+    if data.len() <= SHORT:
+        unsafe seek_text(set, data.pointer(), data.len(), true)
+    elif not set_contains_bytes(set, data):
+        # the set keeps a String
+        set_add(set, unsafe pith_string_copy(data.pointer(), data.len()))
+
+## `set.contains(number)`.
+pub fn set_contains_int(set: Table, number: Int) -> Bool:
+    return seek_number(set, number, false) >= 0
+
+## `set.contains(text)`.
+pub fn set_contains(set: Table, text: String) -> Bool:
+    return (unsafe seek_text(set, text.pointer(), text.len(), false)) >= 0
+
+## `set.contains(data)`.
+pub fn set_contains_bytes(set: Table, data: Bytes) -> Bool:
+    return (unsafe seek_text(set, data.pointer(), data.len(), false)) >= 0
+
+fn remove_at(set: Table, slot: Int):
+    if slot >= 0:
+        remove_entry(set, slot)
+
+## `set.remove(number)`: nothing happens if the set doesn't have it.
+pub fn set_remove_int(set: Table, number: Int):
+    remove_at(set, seek_number(set, number, false))
+
+## `set.remove(text)`: nothing happens if the set doesn't have it.
+pub fn set_remove(set: Table, text: String):
+    remove_at(set, unsafe seek_text(set, text.pointer(), text.len(), false))
+
+## `set.remove(data)`: nothing happens if the set doesn't have it.
+pub fn set_remove_bytes(set: Table, data: Bytes):
+    remove_at(set, unsafe seek_text(set, data.pointer(), data.len(), false))
+
+## `set.clear()`: take all elements out.
+pub fn set_clear(set: Table):
+    clear_table(set)
+
+## `set.copy()`: a set with the same elements.
+pub fn set_copy(set: Table) -> Table:
+    return copy_table(set)
+
+## the elements of a set of numbers, for a loop.
+pub fn set_to_list_int(set: Table) -> List[Int]:
+    numbers := unsafe pith_number_list(set.len)
+    unsafe copy_numbers(set, pith_list_words(numbers))
+    return numbers
+
+## the elements of a set of Strings, for a loop.
+pub fn set_to_list(set: Table) -> List[String]:
+    mut texts: List[String] := []
+    mut at := 0
+    while at <= last_slot(set):
+        mut entries := entries_from(set, at)
+        while entries != 0:
+            texts.push(text_of(entry_at(set, at + first_of(entries))))
+            entries = without_first(entries)
+        at += 8
+    return texts
+
+## the elements of a set of Bytes, for a loop.
+pub fn set_to_list_bytes(set: Table) -> List[Bytes]:
+    return set_to_list(set).map(fn(text: String) => bytes_from_string_utf8(text))
+
+## whether two sets of numbers have the same elements.
+pub fn set_equal_int(one: Table, other: Table) -> Bool:
+    if one.len != other.len:
+        return false
+    for number in set_to_list_int(one):
+        if not set_contains_int(other, number):
+            return false
+    return true
+
+## whether two sets of Strings, or two of Bytes, have the same elements.
+pub fn set_equal(one: Table, other: Table) -> Bool:
+    if one.len != other.len:
+        return false
+    mut at := 0
+    while at <= last_slot(one):
+        mut entries := entries_from(one, at)
+        while entries != 0:
+            if not set_contains(other, text_of(entry_at(one, at + first_of(entries)))):
+                return false
+            entries = without_first(entries)
+        at += 8
+    return true

@@ -2021,10 +2021,10 @@ and the same change of order fixes it.
 
 The compiler doesn't follow a `drop` method that runs when an initializer is done with a value,
 or a function that a C library calls back. If one of these reads a struct, an enum, a tuple, a
-function or an interface value too early, the program stops with a runtime error:
+set, a function or an interface value too early, the program stops with a runtime error:
 
 ```
 pith runtime error: read of a value that does not exist: a global that has no value yet, or a null Pointer
 ```
 
-A number reads as 0 there, and a string, a collection or an optional as empty.
+A number reads as 0 there, and a string, a list, a map or an optional as empty.

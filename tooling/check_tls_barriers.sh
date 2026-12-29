@@ -24,6 +24,12 @@
 #    `GOTTPOFF` one folded into an `add`) anywhere else is a frame that
 #    holds a thread-local address, and fails the check.
 #
+# arm linux has no `%fs:`. every access there reads the thread's address into a
+# register first (`mrs x8, tpidr_el0`), and the compiler may keep that register
+# for the whole function. so on arm check 2 is the only one, and it looks at each
+# function that reads the address: the accessors, which are not inlined there,
+# and the ones listed below.
+#
 # usage: tooling/check_tls_barriers.sh [--dynamic-only] [path/to/libpith_runtime.a]
 set -u
 
@@ -81,13 +87,50 @@ std::thread
 std::rt
 std::panicking::panic_count'
 
+# on arm also the accessors, and functions that can't be on a task's stack while
+# it waits: the frames of a worker thread and of a thread that runs one errand or
+# C call, a thread's start and end, and some that wait for nothing.
+allowed_on_arm='pith_runtime::concurrency::green::cache_owner
+pith_runtime::concurrency::green::current_task
+pith_runtime::concurrency::green::current_worker
+pith_runtime::concurrency::green::task_of_code
+pith_runtime::concurrency::green::suspend
+pith_runtime::concurrency::green::resume
+pith_runtime::runtime_core::tls::active_tls_map
+pith_runtime::runtime_core::pool::pool_slot
+pith_runtime::runtime_core::pool::pool_slot_if_adopted
+pith_runtime::stack_guard::runs_pith
+pith_runtime::concurrency::green::run::run_task
+pith_runtime::concurrency::green::wake::wake_searcher
+pith_runtime::concurrency::green::worker
+pith_runtime::concurrency::green::spawn_worker_thread
+pith_runtime::concurrency::green::probe
+pith_runtime::concurrency::green::Errand::run
+pith_runtime::stack_guard::without_pith
+pith_runtime::stack_guard::on_fault
+pith_runtime::runtime_core::pool::PoolHandle
+pith_runtime::runtime_core::cstring::report_leaked_cstrings
+pith_runtime::alloc_sites::record_slow
+pith_runtime::share::note_owner_slow
+pith_runtime::cycle::stw::enter_native
+pith_runtime::cycle::stw::exit_native
+pith_runtime::cycle::stw::mutator_gate_slow
+pith_runtime::cycle::tracers::USER_DROPS
+pith_runtime_start
+pith_green_cross_thread_probe'
+
 # the regex for one allowed path: each segment as `<len><ident>`, in order,
 # anything between. the legacy mangling spells a trait-impl path inside one
 # `$LT$..$GT$` segment with `..` between its parts
 # (`$LT$parking_lot..remutex..RawThreadId$u20$as$u20$...`), so a segment is
 # also accepted in that `ident..` form.
+# a name without `::` is an exported function, whose symbol is the name.
 path_regex() {
     local out="" seg
+    if [[ $1 != *::* ]]; then
+        printf '^%s$\n' "$1"
+        return
+    fi
     IFS=':' read -ra segs <<<"$1"
     for seg in "${segs[@]}"; do
         [ -z "$seg" ] && continue
@@ -95,7 +138,9 @@ path_regex() {
     done
     printf '%s\n' "$out"
 }
-allowed_regex=$(while IFS= read -r path; do [ -n "$path" ] && path_regex "$path"; done <<<"$allowed")
+regexes() {
+    while IFS= read -r path; do path_regex "$path"; done <<<"$1"
+}
 
 # `12pith_runtime12runtime_core14pool_slot_slow` becomes
 # `pith_runtime::runtime_core::pool_slot_slow`, for the messages only. hash
@@ -118,7 +163,15 @@ pretty() {
     }' <<<"$1"
 }
 
-listing=$(objdump -dr --no-show-raw-insn "$archive" 2>/dev/null)
+listing=$(${OBJDUMP:-objdump} -dr --no-show-raw-insn "$archive" 2>/dev/null)
+
+arch=x86-64
+if grep -qi 'tpidr_el0' <<<"$listing"; then
+    arch=arm
+    allowed="$allowed
+$allowed_on_arm"
+fi
+allowed_regex=$(regexes "$allowed")
 
 # check 1: no dynamic-model relocation against a runtime cell.
 dynamic=$(awk '
@@ -139,12 +192,19 @@ if [ "$dynamic_only" -eq 1 ]; then
 fi
 
 # check 2: every address materialization sits in an allowed function.
-materialized=$(awk '
+if [ "$arch" = arm ]; then
+    materialized=$(awk '
+    /^[0-9a-f]+ <.*>:$/ { fn = $2; sub(/^</, "", fn); sub(/>:$/, "", fn) }
+    tolower($0) ~ /mrs.*tpidr_el0/ && fn ~ /pith_/ { print fn "\t-\t" $0 }
+' <<<"$listing" | sort -u -k1,1)
+else
+    materialized=$(awk '
     /^[0-9a-f]+ <.*>:$/ { fn = $2; sub(/^</, "", fn); sub(/>:$/, "", fn) }
     /R_X86_64_TPOFF32/ && prev !~ /%fs:/ { print fn "\t" $NF "\t" prev }
     /R_X86_64_GOTTPOFF/ && prev !~ /%fs:/ && prev !~ /\tmov / { print fn "\t" $NF "\t" prev }
     { prev = $0 }
 ' <<<"$listing" | sort -u)
+fi
 
 fail=0
 seen=0
@@ -153,7 +213,7 @@ while IFS=$'\t' read -r fn sym insn; do
     seen=$((seen + 1))
     if ! grep -Eq -f <(printf '%s\n' "$allowed_regex") <<<"$fn"; then
         cell=$(grep -oE '[0-9]+[A-Z][A-Z_]{2,}' <<<"$sym" | head -1 | sed -E 's/^[0-9]+//')
-        echo "FAIL $(pretty "$fn") holds the address of $cell:  $(sed -E 's/^ +//' <<<"$insn")"
+        echo "FAIL $(pretty "$fn") holds the address of ${cell:-the thread}:  $(sed -E 's/^ +//' <<<"$insn")"
         fail=1
     fi
 done <<<"$materialized"

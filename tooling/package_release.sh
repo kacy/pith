@@ -47,7 +47,9 @@ cargo build --release --locked
 rm -f target/release/pith_library.*.o
 make self-host-ir-driver self-host llvm-driver count-checker
 if [ "${LLVM_LIBRARY:-}" = 1 ]; then
-    PITH_BACKEND=llvm ./target/release/pith build tests/cases/test_sets.pith -o "$(mktemp)"
+    probe=$(mktemp)
+    PITH_BACKEND=llvm ./target/release/pith build tests/cases/test_sets.pith -o "$probe"
+    rm "$probe"
 fi
 
 cli_version=$(./target/release/pith version)

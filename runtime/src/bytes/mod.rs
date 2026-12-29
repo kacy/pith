@@ -101,6 +101,21 @@ pub(crate) unsafe fn with_bytes<R>(handle: i64, f: impl FnOnce(&[u8]) -> R) -> O
     }
 }
 
+/// The content of a live `PithBytes`, or `None` for any other handle. A freed handle
+/// is not reported here: the caller has to fall back to a path that does.
+///
+/// # Safety
+/// See [`with_bytes`]; the object must stay alive and unchanged while the slice is used.
+#[inline(always)]
+pub(crate) unsafe fn bytes_if_live<'a>(handle: i64) -> Option<&'a [u8]> {
+    // SAFETY: Preconditions forwarded from caller; see `with_bytes` for the slice.
+    unsafe {
+        with_bytes_obj_mode::<false, _>(handle, crate::quarantine::Op::Use, |b| {
+            std::slice::from_raw_parts(b.data_ptr, b.data_len)
+        })
+    }
+}
+
 /// Validate two `PithBytes` handles and borrow both slices for the duration of `f`.
 #[inline(always)]
 pub(crate) unsafe fn with_bytes2<R>(

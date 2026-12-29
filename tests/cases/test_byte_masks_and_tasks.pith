@@ -1,0 +1,37 @@
+# a task that is interrupted in a loop over byte masks goes on with the same 16 bytes. on arm, the
+# interruption used to keep only half of them, and the loop then missed matches.
+
+import std.bytes as bytes
+
+COPIES := 25000
+
+fn count(data: Bytes, byte: Int) -> Int:
+    mut found := 0
+    mut at := 0
+    end := data.len() - 15
+    while at < end:
+        mut mask := bytes.mask_eq16(data, at, byte)
+        while mask != 0:
+            found += 1
+            mask = bit_and(mask, mask - 1)
+        at += 16
+    return found
+
+fn wrong_counts() -> Int:
+    data := bytes.from_string_utf8("abcdefgh".repeat(COPIES))
+    mut wrong := 0
+    for _ in 0..300:
+        if count(data, 99) != COPIES:
+            wrong += 1
+    return wrong
+
+# more tasks than workers, so that they have to take turns
+fn main() -> Int:
+    mut tasks: List[Task[Int]] := []
+    for _ in 0..8:
+        tasks.push(spawn wrong_counts())
+    mut wrong := 0
+    for task in tasks:
+        wrong += await task
+    print("wrong counts: {wrong}")
+    return if wrong == 0: 0 else: 1

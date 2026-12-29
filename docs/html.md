@@ -304,6 +304,9 @@ json.object_set(body, "agent", json.make_string(user_agent))
 return http.json(200, json.encode(body))
 ```
 
+If the answer is a struct, `json.encode_value(answer)` writes all of it at once, quotes
+included.
+
 ## Related reading
 
 - [Web apps](web.md): the routes and handlers that send these pages.

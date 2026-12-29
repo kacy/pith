@@ -437,6 +437,10 @@ fn promote_call_free_loop_safepoints(
     if !func.dfg.ext_funcs.keys().any(|fref| is_yield_fref(func, fref)) {
         return Ok(false);
     }
+    // on aarch64 the trampoline keeps only the lower half of a vector register
+    if cfg!(target_arch = "aarch64") && func.dfg.values().any(|value| func.dfg.value_type(value).is_vector()) {
+        return Ok(false);
+    }
 
     let cfg = ControlFlowGraph::with_function(func);
     let domtree = DominatorTree::with_function(func, &cfg);

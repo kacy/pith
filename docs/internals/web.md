@@ -247,16 +247,18 @@ document through `json.parse` and the node accessors instead. A document
 whose arrays and objects nest 128 levels deep or more is refused, as
 `json.parse` refuses it; 127 levels is the deepest that decodes.
 
-Going the other way, build the response body with the `std.json` constructors and
-send it with `http.json`:
+Going the other way, `json.encode_value` writes a struct with the same kinds of
+fields, and `http.json` sends the text:
 
 ```pith
 fn user_json(user: NewUser) -> String:
-    obj := json.make_object()
-    json.object_set(obj, "name", json.make_string(user.name))
-    json.object_set(obj, "age", json.make_int(user.age))
-    return json.encode(obj)
+    return json.encode_value(user) catch "null"
 ```
+
+It fails only for values nested more than 256 deep. The compiler writes the function for
+each type (`compiler/ir_decode_emit.pith`): the keys are constants in it, and nothing
+goes through the node pool. For a shape that isn't known when the program is compiled,
+use the constructors `json.make_object`, `json.object_set` and so on with `json.encode`.
 
 `examples/web_json_api.pith` is a complete, self-checking version of this: a
 small book catalog with routes to list, read, create and delete. `POST /books`

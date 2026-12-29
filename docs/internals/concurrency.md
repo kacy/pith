@@ -541,7 +541,10 @@ frees the worker to run something else, so the whole net stack (raw TCP, TLS,
 HTTP/2, gRPC) yields the same way without any code of its own. A worker that
 runs out of work parks in its own `epoll_wait` or `kevent`, so a socket
 becoming ready wakes the worker that owns the task directly, with no reactor
-thread in between. Sleeping parks there too: a `time.delay` from inside a task
+thread in between. The descriptors of these reactors come out of the process's own
+limit, so the pool has at most one worker per eight descriptors allowed. A worker
+that finds none left waits without a reactor: its timers still work, and a task on
+it asks for its socket again after a short pause. Sleeping parks there too: a `time.delay` from inside a task
 registers a timer on its worker's deadline heap instead of blocking the worker,
 so a task sleeping out a backoff, or a `select` waiting for its timeout, costs
 nothing but its own time. See "Which backend to use" for platform defaults and

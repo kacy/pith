@@ -512,7 +512,7 @@ Set these in the environment when you run the program:
 | Variable | What it does |
 |---|---|
 | `PITH_GREEN` | `0`, `off` or `false` gives each task a system thread. `1`, `on` or `true` asks for green tasks |
-| `PITH_GREEN_WORKERS` | How many system threads run green tasks. The default is one per CPU |
+| `PITH_GREEN_WORKERS` | How many system threads run green tasks. The default is one per CPU. It never goes above an eighth of the process's file limit (`ulimit -n`) |
 | `PITH_GREEN_STACK_KB` | Stack size per task in KiB, from 64 to 1048576. The default is 1024 |
 | `PITH_GREEN_MIGRATE` | `0` keeps each task on the thread that first ran it |
 | `PITH_GREEN_STATS` | `1` prints scheduler counters when the program exits |

@@ -18,7 +18,7 @@
 # code does not follow it.
 
 from types import TypeInfo, ti_struct, ti_enum, ti_function, ti_optional, ti_result, ti_tuple, ti_list, ti_map, ti_task, add_type_info, set_type_info, register_type_name, register_qualified_type_name, lookup_type_id, lookup_qualified_type_id, lookup_entry_type_id, get_type_info, get_type_name, is_numeric_type, is_integer_type, is_error_type, is_none_type, initialize_type_table, TypeTableSnapshot, take_type_table_snapshot, restore_type_table_snapshot, TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, TID_ERR, TID_NONE, TID_POINTER, type_text
-from type_names import module_of_type, type_name_in, written_name
+from type_names import is_builtin_type_name, module_of_type, type_name_in, written_name
 from scope import reset_scope_arena, create_scope, binding_is_captured_past, define_binding, define_binding_at, lookup_binding, lookup_binding_index, lookup_binding_decl_node, binding_module_of_decl, lookup_binding_decl_node_in_module, binding_is_module_level, binding_is_local, set_binding_type_at, lookup_module_member, lookup_binding_index_preferring, binding_type_at, binding_decl_node_at, module_declared_top_level, set_defining_module, binding_mutable_at, get_scope_return_type, is_in_loop_scope, create_function_scope, create_loop_scope, ScopeSnapshot, take_scope_snapshot, restore_scope_snapshot, copy_lists
 from ast import Node, add_node, get_node, set_node_value, node_kind, node_value, node_child_count, node_child, append_node_child, rewrite_node, replace_node, discard_arm_values, from_import_names, from_import_name_aliases, from_import_alias_of, from_import_alias_receiver, unwrap_tail_match, binding_name, extern_library, is_variadic, strip_generic_params, type_parameter_names, unwrap_pub
 from errors import Diagnostic, has_errors
@@ -1055,7 +1055,7 @@ fn predeclare_types(root: Node):
             waiting_aliases.insert(node.value, idx)
         if node.kind != "struct_decl" and node.kind != "enum_decl":
             continue
-        if is_reserved_type_name(node.value):
+        if is_builtin_type_name(node.value):
             continue
         if declaration_has_generic_params(node):
             register_generic_declaration(node.value, idx)
@@ -1283,18 +1283,6 @@ fn check_weak_field(fname: String, ftid: Int):
         return
     report_error("E249", "weak field '" + fname + "' must be an optional struct type (T?)")
 
-# builtin type names the compiler special-cases. a user struct or enum that
-# reuses one of these silently shadows the builtin and miscompiles anything that
-# relies on it — e.g. a `struct Channel` corrupts every `Channel[T]` in scope, so
-# an imported module's internal channels stop working with no error. reject the
-# name instead of letting it shadow.
-fn is_reserved_type_name(name: String) -> Bool:
-    reserved := ["Int", "Float", "Bool", "String", "Bytes", "Void", "List", "Map", "Channel", "Task", "Mutex", "WaitGroup", "Semaphore", "AtomicInt", "Pointer", "Float32"]
-    for r in reserved:
-        if name == r:
-            return true
-    return false
-
 # register a user-declared type name both globally and under the module that
 # declared it. the qualified entry lets resolve_named_type prefer this module's
 # own struct over a same-named struct another module registered into the shared
@@ -1334,7 +1322,7 @@ fn register_struct_declaration(node_idx: Int, node: Node):
     name := node.value
     for child in node.children:
         give_default_a_function(child)
-    if is_reserved_type_name(name):
+    if is_builtin_type_name(name):
         report_error_at(node_idx, "E250", "'" + name + "' is a builtin type name and cannot be used as a struct name")
         return
     if declaration_has_generic_params(node):
@@ -1417,7 +1405,7 @@ fn register_struct_declaration(node_idx: Int, node: Node):
 
 fn register_enum_declaration(node_idx: Int, node: Node):
     name := node.value
-    if is_reserved_type_name(name):
+    if is_builtin_type_name(name):
         report_error_at(node_idx, "E250", "'" + name + "' is a builtin type name and cannot be used as an enum name")
         return
     if declaration_has_generic_params(node):
@@ -5215,7 +5203,7 @@ fn type_has_text(tid: Int, seen: Map[Int, Bool]) -> Bool:
     if info.kind == "map":
         return type_has_text(info.key_type, seen) and type_has_text(info.value_type, seen)
     if info.kind == "struct":
-        if is_interface_type(tid) or is_reserved_type_name(info.name):
+        if is_interface_type(tid) or is_builtin_type_name(info.name):
             return false
         return true
     if info.kind == "tuple":

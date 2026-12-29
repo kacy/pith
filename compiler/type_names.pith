@@ -12,6 +12,10 @@
 # changes the name of an imported type. the language server relies on that: it
 # keeps the imports it has checked while the entry file is edited.
 #
+# a type that is called `string`, `tuple` or another word that the emitter uses for a kind
+# of value is renamed too, or its values would be read as that kind. the name of a builtin
+# type is left alone, for the checker to refuse.
+#
 # written_name and written_names turn a name back into what the source says,
 # for anything a person reads.
 
@@ -66,7 +70,7 @@ pub fn told_apart(text: String) -> String:
         return text
     mut out := text
     for unique, name in renamed_types:
-        if out.contains(unique) and names_type(out, name):
+        if first_declared_in.contains_key(name) and out.contains(unique) and names_type(out, name):
             out = qualify(out, name, first_declared_in[name])
             out = qualify(out, unique, renamed_in[unique])
     return written_names(out)
@@ -105,15 +109,35 @@ pub fn module_of_type(name: String) -> String?:
         return renamed_in[name]
     return first_declared_in.get(name)
 
+BUILTIN_TYPES := {"Int", "Int8", "Int16", "Int32", "Int64", "UInt", "UInt8", "UInt16", "UInt32", "UInt64", "Float", "Float32", "Bool", "String", "Bytes", "Void", "Pointer", "List", "Map", "Set", "Task", "Channel", "Mutex", "WaitGroup", "Semaphore", "AtomicInt"}
+
+## whether `name` is a type of the language. a struct or an enum of that name would stand
+## for the type everywhere, in the modules that it is not imported in as well.
+pub fn is_builtin_type_name(name: String) -> Bool:
+    return BUILTIN_TYPES.contains(name)
+
+# the words that the emitter and the backends use for kinds of values, and the one that
+# comes before the dot in the symbols of C functions.
+EMITTER_WORDS := {
+    "int", "uint", "byte", "char", "i32", "u8", "float", "bool", "string", "bytes", "void", "unknown", "list",
+    "list_string", "map", "map_int", "map_uint", "map_bytes", "set", "set_int", "set_bytes", "tuple", "closure",
+    "channel", "task", "sync", "optional", "result", "result_int", "result_bool", "result_reg", "result_reg_f",
+    "c"
+}
+
+# whether a type of the program is called `name` already.
+fn is_taken(name: String) -> Bool:
+    return first_declared_in.contains_key(name) or renamed_types.contains_key(name)
+
 fn name_type(module_path: String, name: String) -> String:
-    if not first_declared_in.contains_key(name):
-        first_declared_in.insert(name, module_path)
+    if is_builtin_type_name(name):
         return name
-    if first_declared_in[name] == module_path:
+    if not is_taken(name) and not EMITTER_WORDS.contains(name):
+        first_declared_in.insert(name, module_path)
         return name
     owner := if module_path.len() > 0: module_path.replace(".", "_") else: "main"
     mut unique := name + "__in_" + owner
-    while renamed_types.contains_key(unique):
+    while is_taken(unique):
         unique = unique + "_"
     renamed_types.insert(unique, name)
     renamed_in.insert(unique, module_path)

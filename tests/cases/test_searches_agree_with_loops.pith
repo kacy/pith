@@ -8,8 +8,9 @@ from std.collections import any
 
 ROUNDS := 20000
 
-# letters in both cases and what is next to them in ASCII, and bytes with the top bit
-ALPHABETS := ["ab", "aAbB@`[\{zZ", "\0,\"é€"]
+# letters in both cases and what is next to them in ASCII, and bytes with the top bit. some of
+# those differ in the bit that a letter has for its case.
+ALPHABETS := ["ab", "aAbB@`[\{zZ", "\0,\"éÉ€"]
 
 mut state := 20261229
 
@@ -75,23 +76,60 @@ fn check_near_misses():
                 expect("index_of_multi_ascii_case_from", bytes.index_of_multi_ascii_case_from(data, needles, start), first_of(text, start, parts, true), text, start)
                 expect("index_of_ascii_case_from", bytes.index_of_ascii_case_from(data, needles[0], start), first_of(text, start, [parts[0]], true), text, start)
 
-# a search for more than two parts looks at 1024 places, then at 2048 and so on. a part can be
-# on both sides of such an edge, or start right at it.
-fn check_edges():
-    parts := ["xyz", "Q", "yx", "z@z"]
-    needles := parts.map(bytes.from_string_utf8)
-    for start in [0, 1, 700]:
-        for edge in [start + 1024, start + 3072]:
-            for at in edge - 3..edge + 3:
-                for part in parts:
-                    text := ".".repeat(at) + part + ".".repeat(9)
-                    data := bytes.from_string_utf8(text)
-                    expect("index_of_multi_from", bytes.index_of_multi_from(data, needles, start), at, text, start)
-                    expect("index_of_multi_ascii_case_from", bytes.index_of_multi_ascii_case_from(data, needles, start), at, text, start)
+# more parts than one loop looks for
+fn numbered(start: String) -> List[String]:
+    mut parts: List[String] := []
+    for i in 0..40:
+        parts.push("{start}{i}")
+    return parts
+
+# every search that takes `part` finds it at `at`, whatever the case.
+fn expect_at(text: String, part: String, others: List[String], at: Int):
+    data := bytes.from_string_utf8(text)
+    needle := bytes.from_string_utf8(part)
+    upper := bytes.from_string_utf8(part.to_upper())
+    absent := others.map(bytes.from_string_utf8)
+    expect("index_of", text.index_of(part), at, text, 0)
+    expect("index_of_ascii_case", bytes.index_of_ascii_case(data, upper), at, text, 0)
+    expect("index_of_alt_pair_from", bytes.index_of_alt_pair_from(data, absent[0], needle, 0), at, text, 0)
+    expect("index_of_alt_pair_ascii_case_from", bytes.index_of_alt_pair_ascii_case_from(data, absent[0], upper, 0), at, text, 0)
+    for count in [2, 5, absent.len()]:
+        mut parts := absent.slice(0, count)
+        parts.push(needle)
+        expect("index_of_multi_from", bytes.index_of_multi_from(data, parts, 0), at, text, 0)
+        parts[count] = upper
+        expect("index_of_multi_ascii_case_from", bytes.index_of_multi_ascii_case_from(data, parts, 0), at, text, 0)
+
+# a search that meets many places that only look like the part goes on with a window of the text
+# at a time, and one for many parts begins with small windows. the part is at each place in turn,
+# so that it is on both sides of the end of every window.
+fn check_windows():
+    part := "ababbbab"
+    row := "ab".repeat(2500)
+    others := numbered("abb")
+    for at in 0..row.len() - part.len():
+        text := row.substring(0, at) + part
+        expect_at(text, part, others, at)
+        if at % 16 == 0:
+            expect_at(text + row, part, others, at)
+
+# two bytes that differ in the bit that a letter has for its case are not the same when they are
+# no letters. each pair is in the middle of a part, which has its wrong byte first.
+fn check_lookalikes():
+    others := numbered("zz")
+    pairs := [["@", "`"], ["[", "\{"], ["É", "é"], ["é"[0], "㩁"[0]], ["0", chr(16)]]
+    for pair in pairs:
+        for size in 1..24:
+            side := "abcdefghijklmnopqrstuvwx".substring(0, size)
+            for wrong in 0..2:
+                start := "." + side + pair[wrong] + side.to_upper() + "."
+                part := side + pair[1 - wrong] + side
+                expect_at(start + part, part, others, start.len())
 
 fn main():
     check_near_misses()
-    check_edges()
+    check_windows()
+    check_lookalikes()
     mut hits := 0
     for round in 0..ROUNDS:
         alphabet := ALPHABETS[round % ALPHABETS.len()]

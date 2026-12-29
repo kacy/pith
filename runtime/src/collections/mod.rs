@@ -1,4 +1,4 @@
-//! Collection types: List, Map, Set, plus shared RC/cycle-GC lifecycle and
+//! Collection types: List and Map, plus shared RC/cycle-GC lifecycle and
 //! store-barrier helpers.
 
 /// A counting allocator for the key-path allocation tests; test builds only.
@@ -7,7 +7,6 @@ pub mod alloc_probe;
 pub mod key;
 pub mod list;
 pub mod map;
-pub mod set;
 pub mod table;
 
 use crate::handle_registry::{self, MagicHandle};
@@ -46,30 +45,6 @@ unsafe fn maybe_suspect_cycle<T: CycleTrackedHandle>(obj: &T, ptr: usize) {
     }
     // SAFETY: Caller still holds a strong count on `ptr` across `cycle_suspect`.
     unsafe { crate::cycle::cycle_suspect(ptr, T::CYCLE_KIND) };
-}
-
-/// Decrement a non-cycle-tracked collection's refcount on release. Returns
-/// `true` iff this release observed the final strong count (with acquire
-/// synchronization) and the caller must tear down and free `ptr`.
-#[inline(always)]
-pub(crate) unsafe fn dec_rc_for_release<T: RefCountedHandle>(ptr: *const ()) -> bool {
-    // SAFETY: `magic_ok_for` validates alignment and magic word.
-    if !unsafe { handle_registry::magic_ok_for::<T>(ptr, crate::quarantine::Op::Release) } {
-        return false;
-    }
-    // SAFETY: Magic validated; only the atomic refcount is accessed while shared.
-    let obj = unsafe { &*(ptr as *const T) };
-    let prev = crate::runtime_core::count_release(obj.rc());
-    if prev > 1 {
-        return false;
-    }
-    if prev == 0 {
-        crate::quarantine::over_release(T::QUARANTINE_KIND);
-        obj.rc().store(0, Ordering::Relaxed);
-        return false;
-    }
-    acquire_last_count!(obj.rc());
-    true
 }
 
 /// Decrement a cycle-tracked collection's refcount on release, running the

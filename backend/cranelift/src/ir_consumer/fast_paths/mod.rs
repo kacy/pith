@@ -50,7 +50,6 @@ pub(super) fn is_null_safe_release(name: &str) -> bool {
         "pith_struct_release"
             | "pith_list_release_handle"
             | "pith_map_release_handle"
-            | "pith_set_release_handle"
             | "pith_bytes_release"
     )
 }
@@ -82,7 +81,6 @@ pub(super) fn is_noop_count_call(
         fname,
         "pith_list_release_handle"
             | "pith_map_release_handle"
-            | "pith_set_release_handle"
             | "pith_struct_release"
             | "pith_closure_release"
             | "pith_bytes_release"

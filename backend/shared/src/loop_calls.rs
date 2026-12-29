@@ -52,7 +52,6 @@ pub const LOOP_KEEP_CALLS: &[&str] = &[
     "pith_cstring_index_of_multi_from",
     "pith_cstring_retain",
     "pith_map_retain_handle",
-    "pith_set_retain_handle",
     "pith_struct_retain",
     "pith_closure_retain",
     "pith_sync_retain",
@@ -151,7 +150,6 @@ pub const LOOP_RELEASE_CSTRING_CALLS: &[&str] = &["pith_cstring_release"];
 /// Other runtime release calls that are guaranteed no-ops when passed `0`.
 pub const LOOP_RELEASE_OTHER_CALLS: &[&str] = &[
     "pith_map_release_handle",
-    "pith_set_release_handle",
     "pith_struct_release",
     "pith_closure_release",
     "pith_sync_release",

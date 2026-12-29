@@ -6,7 +6,7 @@
 //! is not instrumented. A field load, an inlined list read or a closure call
 //! in generated code reads freed memory silently, and with the struct and
 //! closure pools on it usually reads a block that already belongs to another
-//! value. Under quarantine the last release of a struct, list, map, set,
+//! value. Under quarantine the last release of a struct, list, map,
 //! bytes, byte buffer, closure, string or channel does not hand the block
 //! back: it drops what the value owns, fills the block with `POISON`, writes
 //! `FREED_MAGIC` plus the kind into the magic word, and leaks the block. No
@@ -36,7 +36,6 @@ pub enum Kind {
     Struct = 1,
     List = 2,
     Map = 3,
-    Set = 4,
     Bytes = 5,
     ByteBuffer = 6,
     Closure = 7,
@@ -51,7 +50,6 @@ impl Kind {
             1 => Kind::Struct,
             2 => Kind::List,
             3 => Kind::Map,
-            4 => Kind::Set,
             5 => Kind::Bytes,
             6 => Kind::ByteBuffer,
             7 => Kind::Closure,
@@ -67,7 +65,6 @@ impl Kind {
             Kind::Struct => "struct",
             Kind::List => "list",
             Kind::Map => "map",
-            Kind::Set => "set",
             Kind::Bytes => "bytes",
             Kind::ByteBuffer => "byte buffer",
             Kind::Closure => "closure",

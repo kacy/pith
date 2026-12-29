@@ -3131,9 +3131,6 @@ fn check_body_holding(decl: Node, body_idx: Int, scope_id: Int):
                     t := c_check_expr(p, scope_id)
                     if is_error_type(t) == false and not is_mutex_or_mutex_list(t):
                         report_error_at(p, "E272", "holding needs a Mutex or a List[Mutex], got " + type_text(t))
-                    reassigned := locked_body_reassigns(body_idx, text, locked_path_names(p))
-                    if reassigned != "":
-                        report_error_with_fix_at(p, "E272", "the body of this holding function changes '" + reassigned + "', so guarded accesses through it could reach a different mutex", "bind the new value under a different name instead of shadowing '" + reassigned + "'")
                     held.push(locked_path_key(p))
     restore_locked_paths(held)
     expected := get_scope_return_type(scope_id)
@@ -3149,6 +3146,12 @@ fn check_body_holding(decl: Node, body_idx: Int, scope_id: Int):
     checking_tail_match_node = saved_tail_node
     checking_tail_match_return_type = saved_tail_ret
     restore_locked_paths(saved)
+    for child in decl.children:
+        if node_kind(child) == "holding":
+            for p in get_node(child).children:
+                reassigned := locked_body_reassigns(body_idx, p)
+                if reassigned != "":
+                    report_error_with_fix_at(p, "E272", "the body of this holding function changes '" + reassigned + "', so guarded accesses through it could reach a different mutex", "bind the new value to a name of its own")
     check_guard_rules(body_idx)
     if held.len() > 0:
         check_lock_escapes_in_block(body_idx, body_idx)
@@ -3471,22 +3474,20 @@ fn check_locked_statement(node: Node, scope_id: Int):
             if binding_is_module_level(scope_id, nm) and binding_mutable_at(own_binding_index(scope_id, nm)):
                 report_error_with_fix_at(mutex_idx, "E272", "locked path '" + path + "' indexes by mutable global '" + nm + "', which a call inside the block could reassign", "bind '" + nm + "' to a local first, then lock with that local")
                 return
-    names := locked_path_names(mutex_idx)
     note_locked_path_fields(mutex_idx, path)
     key := locked_path_key(mutex_idx)
     if locked_paths_contains(key):
         report_error_with_fix_at(mutex_idx, "E273", "'" + path + "' is already held by an enclosing locked block, and locking it again would deadlock", "remove the inner locked block; the outer one already holds the mutex")
         return
     body_idx := node.children[3]
-    reassigned := locked_body_reassigns(body_idx, path, names)
-    if reassigned != "":
-        report_error_with_fix_at(mutex_idx, "E272", "the body of this locked block changes '" + reassigned + "', so the unlock at its exit could reach a different mutex", "change '" + reassigned + "' outside the locked block")
-        return
     c_check_expr(node.children[1], scope_id)
     c_check_expr(node.children[2], scope_id)
     push_locked_path(key)
     check_block_statement(get_node(body_idx), create_scope(scope_id))
     pop_locked_path()
+    reassigned := locked_body_reassigns(body_idx, mutex_idx)
+    if reassigned != "":
+        report_error_with_fix_at(mutex_idx, "E272", "the body of this locked block changes '" + reassigned + "', so the unlock at its exit could reach a different mutex", "change '" + reassigned + "' outside the locked block")
 
 # ---------------------------------------------------------------
 # binding statement

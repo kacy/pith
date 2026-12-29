@@ -1,0 +1,74 @@
+# the default of a field sees the module that declares the struct, and nothing of the code
+# that builds one: no parameter, local, import, type parameter, function or enum with a name
+# that the default uses.
+import std.bytes as bytes
+import std.json as json
+import default_pkg.ring as base
+from default_pkg.lib import Box, Calls, Conf, Kid, Levels, is_high
+
+enum Level:
+    High
+    Low
+
+struct Read:
+    pub name: String
+    pub conf: Conf = Conf(1)
+
+fn helper(i: Int) -> Int:
+    return -i
+
+fn show(c: Conf) -> String:
+    return "{c.size} {c.all} {c.text} {c.twice} {c.high} {c.parsed} {c.ring.depth}"
+
+fn call(c: Calls) -> String:
+    return "{c.own(4)} {c.other(4)} {c.qualified(4)} {c.mapped} {c.written(1)} {c.branch}"
+
+fn numbers(names: Int, limit: Int, title: Int) -> Conf:
+    return Conf(names + limit + title)
+
+fn texts(limit: String, helper: Int, plus: String) -> (Conf, Calls):
+    title := 7
+    base := [title]
+    return (Conf(helper), Calls(id: base.len()))
+
+fn functions(helper: fn(Int) -> Int, first: String) -> Calls:
+    defer print("{first} {helper(3)}")
+    return Calls(helper(1))
+
+fn generic[limit](names: limit, title: Int) -> (Box[limit], Conf):
+    return (Box(names), Conf(title))
+
+fn in_result(limit: String) -> Conf!:
+    serial := limit.len()
+    for names in 0..serial:
+        errdefer print("not reached {names}")
+        defer print("left at {names}")
+        return Conf(names)
+    fail "empty"
+
+fn parent(root: Int) -> Int:
+    return if let found = Kid(root).parent: found.n else: root
+
+fn show_all() -> Int!:
+    print(show(numbers(1, 2, 3)))
+    (conf, calls) := texts("ten", 3, "x")
+    print(show(conf))
+    print(call(calls))
+    print(call(functions(fn(i: Int) => i - 1, "first")))
+    build := fn(helper: Int, limit: String) => Calls(helper + limit.len())
+    print(call(build(1, "ab")))
+    if let helper = [3].last():
+        print(call(Calls(helper)))
+    (box, other) := generic("b", 4)
+    print("{box.value} {box.size} {box.names} {show(other)}")
+    print(show(in_result("a")!))
+    print("{Calls(1).serial < Calls(1).serial} {base.Ring().depth} {helper(1)} {Level.High == Level.High}")
+    levels := Levels(1)
+    print("{is_high(levels.level)} {is_high(levels.maybe?)}")
+    read := json.decode[Read](bytes.from_string_utf8("{{\"name\": \"a\"}}")) catch Read("bad")
+    print("{read.name} {show(read.conf)}")
+    print("{parent(2)}")
+    return 1
+
+fn main():
+    print("{show_all() catch 0}")

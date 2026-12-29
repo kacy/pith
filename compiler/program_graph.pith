@@ -28,6 +28,9 @@ pub LIST_MUTATOR_BUILTINS := ",sha256_blocks,sha512_blocks,bytes_scan_json_struc
 # the declaration kinds a name can resolve to that hold no value of their own
 pub NAMED_DECLS := ",fn_decl,struct_decl,enum_decl,interface_decl,test_decl,"
 
+# the kinds of type types_fit compares
+FITTED_KINDS := ",function,list,set,task,channel,optional,map,result,tuple,struct,enum,primitive,"
+
 # the program's functions, for the spawn search and sharing passes. `nodes[k]`
 # is a function's declaration node and `modules[k]` the index of its module in
 # the roots list. a free function is found by module and name, a method by its
@@ -309,9 +312,9 @@ fn push_show_for_type(tid: Int, fns: ProgramFns, seen: Map[Int, Bool], out: List
     for field in info.field_types:
         push_show_for_type(field, fns, seen, out)
 
-# every type the checker gave a node: its own, or one per generic
-# specialization of the body it sits in
-fn node_typings(idx: Int) -> List[Int]:
+## every type the checker gave a node: its own, or one per generic
+## specialization of the body it sits in
+pub fn node_typings(idx: Int) -> List[Int]:
     tid := c_get_expr_type(idx)
     if not is_error_type(tid):
         return [tid]
@@ -498,6 +501,54 @@ pub fn calls_function_value(defs: Map[Int, Int], idx: Int) -> Bool:
         if not is_error_type(gt) and get_type_info(gt).kind == "function":
             return true
     return false
+
+## the function types a call through a function value calls: its callee's, or
+## for `h.run(x)` the type of the field `run`
+pub fn fn_value_callee_tids(idx: Int) -> List[Int]:
+    node := get_node(idx)
+    if node.kind == "call":
+        return node_typings(node.children[0])
+    mut out: List[Int] := []
+    for t in node_typings(node.children[0]):
+        info := get_type_info(t)
+        if info.kind == "struct":
+            for fname, fi in info.fields:
+                if fname == node.value and fi < info.field_types.len():
+                    out.push(info.field_types[fi])
+    return out
+
+## whether two types may be the same type. an unknown kind, such as a type
+## parameter, fits anything.
+pub fn types_fit(a: Int, b: Int) -> Bool:
+    if a == b or is_error_type(a) or is_error_type(b):
+        return true
+    ia := get_type_info(a)
+    ib := get_type_info(b)
+    if not FITTED_KINDS.contains("," + ia.kind + ",") or not FITTED_KINDS.contains("," + ib.kind + ","):
+        return true
+    if ia.kind != ib.kind:
+        return false
+    if ia.kind == "function":
+        if ia.param_types.len() != ib.param_types.len():
+            return false
+        for p, i in ia.param_types:
+            if not types_fit(p, ib.param_types[i]):
+                return false
+        return types_fit(ia.return_type, ib.return_type)
+    if ia.kind == "list" or ia.kind == "set" or ia.kind == "task" or ia.kind == "channel" or ia.kind == "optional":
+        return types_fit(ia.inner, ib.inner)
+    if ia.kind == "map":
+        return types_fit(ia.key_type, ib.key_type) and types_fit(ia.value_type, ib.value_type)
+    if ia.kind == "result":
+        return types_fit(ia.value_type, ib.value_type) and types_fit(ia.inner, ib.inner)
+    if ia.kind == "tuple":
+        if ia.elements.len() != ib.elements.len():
+            return false
+        for e, i in ia.elements:
+            if not types_fit(e, ib.elements[i]):
+                return false
+        return true
+    return get_type_name(a) == get_type_name(b)
 
 ## struct type ids constructed by `idx` (via `Foo(...)`, `mod.Foo(...)`, or
 ## `Foo{...}`), consulting generic specialization types when `idx` sits inside

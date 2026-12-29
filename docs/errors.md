@@ -1970,3 +1970,33 @@ error[E327]: List[Int] can't have an `impl`
                     ^
   fix: put the value in a struct, or write a function with a parameter of type List[Int]
 ```
+
+### E328: a target that can't be assigned
+
+The left side of `=`, `+=` and the other assignments is a variable, a field or an
+element: `count`, `point.x`, `rows[0]`. A call, a literal, an operator, a method and an
+enum variant have no storage to assign.
+
+```
+error[E328]: cannot assign to the result of a call: only a variable, a field or an element can be assigned
+  7 |     next_id() = 4
+          ^
+  fix: bind the value to a name, or assign to a variable
+```
+
+One assignment has one target. A tuple or a list on the left reports here as well:
+
+```
+error[E328]: cannot assign to several variables at once
+  4 |     (a, b) = (b, a)
+          ^
+  fix: bind each new value to a name first, then write one assignment for each variable
+```
+
+To swap two variables, keep one of the values under another name:
+
+```
+old := a
+a = b
+b = old
+```

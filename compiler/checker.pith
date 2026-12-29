@@ -4197,6 +4197,15 @@ fn check_weak_binding(node_idx: Int, scope_id: Int, name: String):
 # assignment statement
 # ---------------------------------------------------------------
 
+# report a target that is not a variable, a field or an element.
+fn refuse_target(target_idx: Int):
+    kind := node_kind(target_idx)
+    if kind == "tuple" or kind == "list":
+        report_error_with_fix_at(target_idx, "E328", "cannot assign to several variables at once", "bind each new value to a name first, then write one assignment for each variable")
+        return
+    what := if kind == "call" or kind == "method_call": "the result of a call" else: "this expression"
+    report_error_with_fix_at(target_idx, "E328", "cannot assign to {what}: only a variable, a field or an element can be assigned", "bind the value to a name, or assign to a variable")
+
 # a read of the variable that an assignment writes, `name` or `mod.name`.
 fn read_of_variable(target_idx: Int) -> Int:
     target := get_node(target_idx)
@@ -4243,6 +4252,9 @@ fn check_assignment(node_idx: Int, scope_id: Int):
     target_idx := node.children[0]
     mut value_idx := node.children[1]
     target_node := get_node(target_idx)
+    if target_node.kind != "ident" and target_node.kind != "field_access" and target_node.kind != "index":
+        refuse_target(target_idx)
+        return
     # check target mutability
     if target_node.kind == "ident":
         own_idx := own_binding_index(scope_id, target_node.value)
@@ -4288,6 +4300,10 @@ fn check_assignment(node_idx: Int, scope_id: Int):
             return
         if whole_kind == "result":
             report_error_with_fix("E313", "cannot assign to '" + target_node.value + "' of a result: the value is immutable", "assign a new result to the variable")
+            return
+        # a method or a variant is reached with a dot as well, and holds no value
+        if not is_error_type(target_type) and not (whole_kind == "struct" and get_type_info(whole_tid).fields.contains(target_node.value)):
+            report_error_with_fix_at(target_idx, "E328", "cannot assign to '{target_node.value}', which is not a field", "assign to a variable, a field or an element")
             return
     # a String and a Bytes value are immutable, and nothing in the runtime
     # stores into one. the store used to compile as a list store and stop at

@@ -116,8 +116,9 @@ edges](book/rough-edges.md).
   text, or a struct from `json.decode[T]`, to the other task.
 - **JSON decode targets**. `json.decode[T]` fills a struct whose public fields are
   `Int`, `String`, `Bool`, `Float`, optionals of those, other structs, lists, and maps
-  with `String` keys. A map with any other key is E219, and so is a list or map of
-  optionals, such as `List[Int?]`. Read those with `json.parse`. A document nested 128
+  with `String` keys. A struct can hold itself through an optional, a list or a map. A
+  map with any other key is E219, and so are a private or weak field and a list or map
+  of optionals, such as `List[Int?]`. Read those with `json.parse`. A document nested 128
   levels deep or more is refused, and 256 is the most you can write. `NaN` and the
   infinities are written as `null`.
 - **TOML, YAML and config decode targets are narrower**. `toml.decode`, `yaml.decode`

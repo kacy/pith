@@ -1834,8 +1834,9 @@ error[E320]: Res.drop() runs automatically when the last reference is released; 
 A field's default is evaluated where the struct is built. If the default calls
 a function, that name belongs to the module that declares the struct, and code
 in another module can't rely on it: the name may be missing there, or may be a
-different function. So a struct built outside its module, by its constructor or
-by a decoder such as `json.decode`, has to be given that field.
+different function. So a struct built outside its module has to be given that
+field. A decoder such as `json.decode` builds the default the way its own module
+does, and needs nothing.
 
 Defaults that call no function are not affected. Literals, `none`, enum
 variants, struct values and builtins mean the same thing in every module.

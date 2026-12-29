@@ -1,0 +1,91 @@
+# a result with a second name keeps its payload until the last of them is gone, wherever the
+# names end up: a caller, a field, a list, a closure, an optional or an inner block.
+struct Holder:
+    pub mut r: String!
+
+fn load(i: Int) -> String!:
+    if i % 3 == 0:
+        fail "bad{i}"
+    return "k{i}"
+
+fn show(r: String!) -> String:
+    return if r.is_ok: r catch "" else: "<{r.err}>"
+
+fn same[T](x: T) -> T:
+    y := x
+    return y
+
+fn returned(i: Int) -> String!:
+    m := load(i)
+    x := m
+    return x
+
+fn returned_argument(r: String!) -> String!:
+    x := r
+    y := x
+    return if show(y) == "k1": x else: y
+
+fn first_is_gone(i: Int) -> String:
+    mut x := load(i)
+    if i > 1:
+        inner := load(i + 1)
+        x = inner
+    y := x
+    x = load(i + 5)
+    return "{show(y)} {show(x)}"
+
+fn stored(i: Int) -> String:
+    m := load(i)
+    x := m
+    h := Holder(x)
+    all := [x, m]
+    later := fn() => show(x)
+    h.r = load(i + 1)
+    x2 := all[0]
+    return "{show(h.r)} {show(x2)} {show(all[1])} {later()} {show(m)}"
+
+fn in_loop(i: Int) -> String:
+    mut last := load(i)
+    mut out := ""
+    for k in 0..4:
+        x := last
+        y := x
+        last = if k == 2: y else: load(i + k)
+        out += show(x) + show(y) + " "
+    return out + show(last)
+
+fn taken_apart(i: Int) -> String:
+    m := load(i)
+    x := m
+    a := x catch "none"
+    b := m.unwrap_or("other")
+    c := match x:
+        r if r.is_ok => "ok"
+        r => r.err
+    return "{a} {b} {c} {show(x)} {show(m)}"
+
+fn in_optional(i: Int) -> String:
+    named := load(i)
+    a: (String!)? := load(i + 1)
+    b: (String!)? := named
+    out := match a:
+        none => ""
+        r => show(r)
+    if let r = b:
+        return "{out} {show(r)} {show(named)}"
+    return out
+
+# a bare `none` in a tuple has no type of its own
+fn with_none(i: Int) -> String:
+    t := (none, load(i))
+    (p, q) := (none, i)
+    text := match t:
+        (a, b) => "{a == none} {show(b)}"
+    return "{text} {t.0 == none} {p == none} {q}"
+
+fn main():
+    for i in 0..4:
+        print("{show(returned(i))} {show(returned_argument(load(i)))} {show(same(load(i)))}")
+        print("{first_is_gone(i)} | {stored(i)}")
+        print("{in_loop(i)} | {taken_apart(i)}")
+        print("{in_optional(i)} | {with_none(i)}")

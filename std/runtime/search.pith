@@ -69,10 +69,11 @@ unsafe fn place_of(base: Pointer, count: Int, part: Pointer, size: Int, start: I
 # a word that has two bytes again and again. with `any_case` each has its other case after it,
 # so that a set of one letter repeats after two bytes, and one of two letters after four.
 fn set_of(one: Int, two: Int, any_case: Bool) -> Int:
-    low := bit_or(one, bit_shl(if any_case: other_case(one) else: two, 8))
-    high := if any_case: bit_or(two, bit_shl(other_case(two), 8)) else: low
-    half := bit_or(low, bit_shl(high, 16))
-    return bit_or(half, bit_shl(half, 32))
+    if not any_case:
+        return bit_or(one, bit_shl(two, 8)).wrapping_mul(0x0001000100010001)
+    low := bit_or(one, bit_shl(other_case(one), 8))
+    high := bit_or(two, bit_shl(other_case(two), 8))
+    return bit_or(low, bit_shl(high, 16)).wrapping_mul(0x0000000100000001)
 
 ## the first place from `start` to `end` where `count` bytes have one of two parts, or -1. an
 ## empty part doesn't count. with `any_case`, a letter from A to Z is the same as its other case.

@@ -806,15 +806,15 @@ fn unroll4_pure_inner(func: &mut Function, batch: &SplitBatch) {
         }
     }
 
-    // The unrolled loop adds up from zero, and the sum so far is added after it.
-    // The register allocator then gives the inner sum one register, also when
-    // the function returns the total. A body with two loads holds eight loaded
-    // values at a time and has no register left for this.
+    // With one load, the unrolled loop adds up from zero, and the sum so far is
+    // added after it. The register allocator then gives the inner sum one
+    // register, also when the function returns the total. With more loads there
+    // is no register left for this, and without one it gains nothing.
     let loads = body_insts
         .iter()
         .filter(|&&inst| func.dfg.insts[inst].opcode() == Opcode::Load)
         .count();
-    let own_sums: Vec<usize> = if loads < 2 {
+    let own_sums: Vec<usize> = if loads == 1 {
         accum_by_param.keys().copied().collect()
     } else {
         Vec::new()
@@ -976,16 +976,24 @@ fn share_element_addresses(func: &mut Function, block: Block) {
         else {
             continue;
         };
-        let InstructionData::BinaryImm64 {
-            opcode: Opcode::IshlImm,
-            arg: index,
-            imm,
-        } = func.dfg.insts[shift]
-        else {
-            continue;
+        // a function that was copied into its caller still has the shift by a register
+        let (index, by) = match func.dfg.insts[shift] {
+            InstructionData::BinaryImm64 {
+                opcode: Opcode::IshlImm,
+                arg,
+                imm,
+            } => (arg, imm.bits()),
+            InstructionData::Binary {
+                opcode: Opcode::Ishl,
+                args: [arg, by],
+            } => match constant(func, by) {
+                Some(by @ 0..=3) => (arg, by),
+                _ => continue,
+            },
+            _ => continue,
         };
         let (index, steps) = split_constants(func, index);
-        let bytes = i64::from(i32::from(offset)).wrapping_add(steps << i64::from(imm));
+        let bytes = i64::from(i32::from(offset)).wrapping_add(steps << by);
         let Ok(bytes) = i32::try_from(bytes) else {
             continue;
         };
@@ -993,7 +1001,7 @@ fn share_element_addresses(func: &mut Function, block: Block) {
             continue;
         }
         let mut cur = FuncCursor::new(func).at_inst(inst);
-        let scaled = cur.ins().ishl_imm(index, imm);
+        let scaled = cur.ins().ishl_imm(index, by);
         let address = cur.ins().iadd(base, scaled);
         if let InstructionData::Load { arg, offset, .. } = &mut func.dfg.insts[inst] {
             *arg = address;
@@ -1282,7 +1290,7 @@ mod tests {
     }
 
     /// The offsets of the loads of `base[i + step]` after they share an address.
-    fn shared_offsets(steps: &[i64]) -> Vec<i32> {
+    fn shared_offsets(steps: &[i64], shift_by_register: bool) -> Vec<i32> {
         let mut func = Function::new();
         func.signature.params.extend([AbiParam::new(types::I64); 2]);
         let mut ctx = FunctionBuilderContext::new();
@@ -1296,7 +1304,12 @@ mod tests {
         for &step in steps {
             let step = b.ins().iconst(types::I64, step);
             let index = b.ins().iadd(i, step);
-            let scaled = b.ins().ishl_imm(index, 3);
+            let scaled = if shift_by_register {
+                let three = b.ins().iconst(types::I64, 3);
+                b.ins().ishl(index, three)
+            } else {
+                b.ins().ishl_imm(index, 3)
+            };
             let address = b.ins().iadd(base, scaled);
             b.ins().load(types::I64, MemFlags::trusted(), address, 0);
         }
@@ -1313,8 +1326,10 @@ mod tests {
 
     #[test]
     fn neighbours_in_an_array_share_an_address() {
-        assert_eq!(shared_offsets(&[0, 1, 2, 3]), [0, 8, 16, 24]);
+        for by_register in [false, true] {
+            assert_eq!(shared_offsets(&[0, 1, 2, 3], by_register), [0, 8, 16, 24]);
+        }
         // too far for the offset of a load
-        assert_eq!(shared_offsets(&[1 << 28]), [0]);
+        assert_eq!(shared_offsets(&[1 << 28], false), [0]);
     }
 }

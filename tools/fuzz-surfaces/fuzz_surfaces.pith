@@ -507,6 +507,31 @@ fn run_toml(input: Bytes) -> Outcome:
     toml.close_scope(scope)
     return outcome(sig)
 
+# one field of each kind that json.decode makes
+struct Decoded:
+    pub a: List[Float]?
+    pub b: Map[String, String] = {}
+    pub e: String?
+    pub id: Int = 0
+    pub ok: Bool = false
+    pub ratio: Float = 0.5
+    pub k: List[List[Decoded]] = []
+    pub inner: Decoded?
+
+# json.decode reads a document without nodes. what it makes has to be what the nodes give.
+fn check_json_decode(input: Bytes) -> String:
+    direct := json.decode[Decoded](input)
+    root := json.parse_bytes(input)
+    if root < 0:
+        return "/undecoded"
+    through_nodes := json.decode_object[Decoded](root)
+    assert_eq(direct.is_ok, through_nodes.is_ok)
+    if direct.is_err:
+        assert_eq(direct.err.message, through_nodes.err.message)
+        return "/" + err_sig(direct.err.message)
+    assert_eq("{direct.ok}", "{through_nodes.ok}")
+    return "/decoded"
+
 fn run_json(input: Bytes) -> Outcome:
     text := as_text(input)
     scope := json.open_scope()
@@ -521,6 +546,7 @@ fn run_json(input: Bytes) -> Outcome:
         sig = sig + "/" + err_sig(decoded.err.message)
     else:
         sig = sig + "/scalars"
+    sig = sig + check_json_decode(input)
     json.close_scope(scope)
     return outcome(sig)
 
@@ -804,6 +830,7 @@ fn seeds_for(target: String, scratch: String) -> List[Bytes]:
         out.push(b("{{\"a\": [1, 2.5e10, -3, true, false, null], \"b\": {{\"c\": \"d\\u00e9\\n\"}}, \"e\": \"\\ud83d\\ude00\"}}"))
         out.push(b("[[[[[[1]]]]], {{\"k\": [{{}}, []]}}]"))
         out.push(b("{{\"id\": 1, \"name\": \"x\", \"ok\": true, \"ratio\": 0.25}}"))
+        out.push(b("{{\"a\": [1.5, 2], \"k\": [[{{\"id\": 2}}], []], \"inner\": {{\"b\": {{\"x\": \"\\u00e9\", \"y\": \"é\"}}, \"inner\": null}}, \"more\": [{{}}]}}"))
     elif target == "protobuf":
         out.push(hex("08 96 01 12 07 74 65 73 74 69 6e 67 1a 03 08 96 01 22 04 03 8e 02 9e a7 05"))
         out.push(hex("0a 0c 0a 04 6e 61 6d 65 12 04 0a 02 08 01 25 00 00 80 3f 29 00 00 00 00 00 00 f0 3f"))
@@ -848,7 +875,7 @@ fn dict_for(target: String) -> List[Bytes]:
     elif target == "toml":
         words = [" = ", "\n", "[", "]", "[[", "]]", "{{", "}}", ",", ".", "\"", "'", "\"\"\"", "'''", "\\u", "\\U", "1e", "1e99999", "0x", "0o", "0b", "_", "inf", "nan", "1979-05-27T", "T00:00:00", "Z", "+"]
     elif target == "json":
-        words = ["{{", "}}", "[", "]", ",", ":", "\"", "\\u", "\\ud800", "true", "false", "null", "1e", "1e999999999", "-0", ".5", "[[[[[[[[", "{{\"a\":"]
+        words = ["{{", "}}", "[", "]", ",", ":", "\"", "\\u", "\\ud800", "true", "false", "null", "1e", "1e999999999", "-0", ".5", "[[[[[[[[", "{{\"a\":", "\"id\":", "\"k\":", "\"inner\":", "\"b\":", "99999999999999999999"]
     elif target == "regex":
         words = ["(", ")", "|", "*", "+", "?", "[", "]", "^", "$", ".", "\\d", "\\w", "\\s", "\\", "[^", "-", "(a*)*", "{{2,}}", chr(1)]
     elif target == "glob":

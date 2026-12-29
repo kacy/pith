@@ -7,7 +7,7 @@
 # underneath, for when you want to own it.
 #
 # anything the caller controls goes through std.html before it reaches a page
-# and through std.json's builder before it reaches a json body. pasting it
+# and through std.json's encoder before it reaches a json body. pasting it
 # into either format is how a server ends up serving the caller's script to
 # the next visitor.
 
@@ -22,9 +22,9 @@ from std.net.http import HttpRequestBytes, HttpResponse
 PORT := 18110
 
 struct Product:
-    sku: String
-    name: String
-    cents: Int
+    pub sku: String
+    pub name: String
+    pub cents: Int
 
 fn catalog() -> List[Product]:
     return [
@@ -55,11 +55,9 @@ fn link(req: HttpRequestBytes) -> HttpResponse:
 fn product_json(req: HttpRequestBytes) -> HttpResponse:
     sku := req.path_param_or("/products/:sku", "sku", "")
     if let product = find_product(sku):
-        obj := json.make_object()
-        json.object_set(obj, "sku", json.make_string(product.sku))
-        json.object_set(obj, "name", json.make_string(product.name))
-        json.object_set(obj, "cents", json.make_int(product.cents))
-        return http.json_value(200, obj)
+        body := json.encode_value(product) catch why:
+            return http.text(500, why)
+        return http.json(200, body)
     return http.response(404).json_body(json.of("error", "no product {sku}"))
 
 fn write_csv(out: io.BytesWriter) -> Int!:

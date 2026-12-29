@@ -176,10 +176,9 @@ fn create_user(req: web.Request) -> http.HttpResponse:
         return http.text(415, "send application/json")
     user := web.parse[NewUser](req) catch problem:
         return http.text(400, problem.message)
-    body := json.make_object()
-    json.object_set(body, "name", json.make_string(user.name))
-    json.object_set(body, "age", json.make_int(user.age))
-    return http.json(201, json.encode(body))
+    body := json.encode_value(user) catch problem:
+        return http.text(500, problem)
+    return http.json(201, body)
 ```
 
 ```sh
@@ -194,6 +193,9 @@ missing int field: age
 
 A handler returns a response and can't fail, so catch the error and turn it into
 a 400.
+
+`json.encode_value` turns a struct into JSON text. It fails when values are nested more
+than 256 deep, as in a struct that holds itself in a cycle.
 
 ### What a field can be
 
@@ -223,6 +225,13 @@ These don't decode:
 
 If you already have the text, call `json.decode_text[T](text)`; if you have
 UTF-8 `Bytes`, call `json.decode[T](data)`.
+
+`json.encode_value(value)` writes the types in the table, and the compiler refuses the
+rest. The fields come in the order of the struct, and the keys of a map are sorted. A
+`none` is written as `null`, and so are `NaN` and the infinities. A private field is a
+compile error, so no field is left out of the text by accident. For JSON whose shape
+isn't fixed, build a tree with `json.make_object` and `json.object_set`, and write it
+with `json.encode`.
 
 ### The JSON node pool
 

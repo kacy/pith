@@ -653,18 +653,19 @@ fn adopt_pool_slot() -> *mut PoolSlot {
 /// after this thread released its slot), and the caller then goes to the
 /// allocator, which is always correct.
 ///
-/// the fast path is a single `%fs:`-relative load of the cached pointer and
-/// may be inlined anywhere: the runtime is compiled for the executable it
-/// lives in, so the access carries no thread-local base a frame could keep
-/// across a park (see the accessor block in `concurrency/green/mod.rs`). the
-/// first-use path is different: the lazily initialized handle's address has
-/// to exist as a value, and a struct release runs the value's destructor
-/// (pith code, which under the green backend can park) right before it
-/// returns the block here. so that path stays behind a call the optimizer
-/// may not inline, where the address is computed and consumed on whichever
-/// thread is running, never hoisted above the destructor.
-#[cfg_attr(any(pith_asan, pith_tsan, not(target_os = "linux")), inline(never))]
-#[cfg_attr(not(any(pith_asan, pith_tsan, not(target_os = "linux"))), inline)]
+/// on x86-64 linux the fast path is a single `%fs:`-relative load of the cached
+/// pointer and may be inlined anywhere: the runtime is compiled for the
+/// executable it lives in, so the access carries no thread-local base a frame
+/// could keep across a park. on other targets it is a call (see the accessor
+/// block in `concurrency/green/mod.rs`).
+///
+/// the first-use path is a call everywhere: the lazily initialized handle's
+/// address has to exist as a value, and a struct release runs the value's
+/// destructor (pith code, which under the green backend can park) right before
+/// it returns the block here. behind a call the address is computed and consumed
+/// on whichever thread is running, never hoisted above the destructor.
+#[cfg_attr(not(pith_direct_tls), inline(never))]
+#[cfg_attr(pith_direct_tls, inline)]
 pub(super) fn pool_slot() -> *mut PoolSlot {
     let cached = pool_slot_cached();
     if cached == POOL_SLOT_RELEASED {
@@ -678,8 +679,8 @@ pub(super) fn pool_slot() -> *mut PoolSlot {
 
 /// `pool_slot` for a caller that has another way when this thread has not used
 /// the pool yet: null then too, so there is no first-use path to call.
-#[cfg_attr(any(pith_asan, pith_tsan, not(target_os = "linux")), inline(never))]
-#[cfg_attr(not(any(pith_asan, pith_tsan, not(target_os = "linux"))), inline)]
+#[cfg_attr(not(pith_direct_tls), inline(never))]
+#[cfg_attr(pith_direct_tls, inline)]
 fn pool_slot_if_adopted() -> *mut PoolSlot {
     let cached = pool_slot_cached();
     if cached == POOL_SLOT_RELEASED {

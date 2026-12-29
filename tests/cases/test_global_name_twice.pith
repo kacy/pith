@@ -1,0 +1,67 @@
+# a name can mean a global here, a global of another module and a local, each
+# with a type of its own. the other global's type used to stand in for that of
+# the local, and a Float was released as a String.
+import module_global_store
+import module_global_store as store
+from module_global_writer import record
+
+mut label := 0.5
+mut items := "mine"
+pub mut count := "text"
+mut trail := 7
+store_count := 77
+
+fn locals(note: Int):
+    mut maybe := 1.5
+    mut names := 2.5
+    maybe = 3.5
+    names += 1.0
+    store.maybe = "maybe {note}"
+    store.names = {"k": "v{note}"}
+    store.note = "note {note}"
+    print("{maybe} {names} {note} {store.maybe.unwrap_or("none")} {store.names} {store.note}")
+
+fn over_own():
+    mut items := 0.5
+    mut count := 1.5
+    items = 2.5
+    count = items
+    print("{items} {count}")
+
+fn loops() -> String:
+    mut out := ""
+    for shape in 0..2:
+        store.shape = store.Shape.Line("line {shape}")
+        out += "{shape} "
+    for host in ["a", "b"]:
+        store.config.host = host + host
+        out += "{host} {store.config.host} "
+    if let config = store.number:
+        out += "{config}"
+    return out
+
+fn captured() -> String:
+    raw := 5
+    add := fn(chars: Int):
+        store.chars = {"{raw}", "{chars}"}
+        store.pair = (raw, "pair {chars}")
+        return raw + chars
+    return "{add(6)} {store.chars.len()} {store.pair.1}"
+
+fn main():
+    label = 1.5
+    items += "!"
+    count = "changed"
+    trail += 1
+    store.label = "theirs"
+    store.items = [store.count, 2]
+    store.count += 1
+    store.trail = ["theirs"]
+    print("{label} {items} {count} {trail} {store_count}")
+    locals(4)
+    over_own()
+    store.number = 8
+    print(loops())
+    print(captured())
+    print("{record(1.5, "r")} {store.count} {module_global_store.items}")
+    print("{store.plain()} | {store.wrapped()} | {store.per_thread()}")

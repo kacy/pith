@@ -105,19 +105,47 @@ pub unsafe extern "C" fn pith_list_join(list: PithList, sep: *const i8) -> *mut 
     unsafe { with_list_ref(list, run) }.unwrap_or(std::ptr::null_mut())
 }
 
-fn list_join_int_impl(impl_ref: &ListImpl, sep_str: &str) -> *mut i8 {
+/// A text that `write!` can add to, and that takes bytes that aren't UTF-8 too.
+struct TextBytes(Vec<u8>);
+
+impl std::fmt::Write for TextBytes {
+    fn write_str(&mut self, part: &str) -> std::fmt::Result {
+        self.0.extend_from_slice(part.as_bytes());
+        Ok(())
+    }
+}
+
+/// Join the numbers of a list with a separator, each in decimal as `number` reads it.
+///
+/// # Safety
+/// `sep` must be null or a valid C string.
+unsafe fn list_join_numbers<N: std::fmt::Display>(
+    list: PithList,
+    sep: *const i8,
+    number: impl Fn(i64) -> N,
+) -> *mut i8 {
     use std::fmt::Write as _;
 
-    let mut out = String::new();
-    for i in 0..impl_ref.len() {
-        if let Some(raw) = impl_ref.get_value(i) {
-            if i > 0 {
-                out.push_str(sep_str);
+    let run = |impl_ref: &ListImpl, sep: &[u8]| {
+        let mut out = TextBytes(Vec::new());
+        for i in 0..impl_ref.len() {
+            if let Some(raw) = impl_ref.get_value(i) {
+                if i > 0 {
+                    out.0.extend_from_slice(sep);
+                }
+                let _ = write!(out, "{}", number(raw));
             }
-            let _ = write!(out, "{raw}");
         }
+        crate::pith_copy_bytes_to_cstring(&out.0)
+    };
+    // SAFETY: `with_list_ref` validates `list` before reading from it, and `sep` is null or
+    // a valid C string per caller contract.
+    unsafe {
+        with_list_ref(list, |impl_ref| {
+            crate::ffi_util::with_cstr_bytes_or_empty(sep, |sep| run(impl_ref, sep))
+        })
     }
-    crate::pith_copy_bytes_to_cstring(out.as_bytes())
+    .unwrap_or(std::ptr::null_mut())
 }
 
 /// Join a list of Int elements with a separator, formatting each as decimal.
@@ -125,16 +153,15 @@ fn list_join_int_impl(impl_ref: &ListImpl, sep_str: &str) -> *mut i8 {
 /// Returns a newly allocated C string.
 #[no_mangle]
 pub unsafe extern "C" fn pith_list_join_int(list: PithList, sep: *const i8) -> *mut i8 {
-    let run = |impl_ref: &ListImpl| {
-        // SAFETY: `sep` is null or a valid C string per caller contract.
-        unsafe {
-            crate::ffi_util::with_cstr_str_or_empty(sep, |sep_str| {
-                list_join_int_impl(impl_ref, sep_str)
-            })
-        }
-    };
-    // SAFETY: `with_list_ref` validates `list` before reading from it.
-    unsafe { with_list_ref(list, run) }.unwrap_or(std::ptr::null_mut())
+    // SAFETY: `sep` is null or a valid C string per caller contract.
+    unsafe { list_join_numbers(list, sep, |raw| raw) }
+}
+
+/// As `pith_list_join_int`, for a list of UInt or UInt64.
+#[no_mangle]
+pub unsafe extern "C" fn pith_list_join_uint(list: PithList, sep: *const i8) -> *mut i8 {
+    // SAFETY: `sep` is null or a valid C string per caller contract.
+    unsafe { list_join_numbers(list, sep, |raw| raw as u64) }
 }
 
 #[inline(always)]

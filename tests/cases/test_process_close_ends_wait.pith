@@ -1,0 +1,35 @@
+# closing a process ends the waits for it in other tasks, and leaves the child running
+
+import std.os.process as process
+import std.time as time
+from std.concurrent import background, with_timeout
+
+fn main() -> Int!:
+    child := process.command("sleep").arg("20").start()!
+    began := time.mono_millis()
+    first := spawn child.wait()
+    second := spawn child.wait()
+    limited := with_timeout(background(), 10000)
+    third := spawn child.wait_ctx(limited.0)
+    out := child.stdout()
+    reading := spawn out.read_all()
+    # a wait that ends by itself leaves the others waiting
+    short := with_timeout(background(), 100)
+    print("time is up: {child.wait_ctx(short.0).is_err}")
+
+    child.close()
+    print("waits: {await first} {await second}")
+    with_limit := await third
+    print("wait_ctx: {if with_limit.is_ok: with_limit.ok else: 0}")
+    print("read: {(await reading).is_err}")
+    print("soon: {time.mono_millis() - began < 5000}")
+    print("afterwards: {child.wait()} {child.try_wait() == none}")
+
+    # the status of a child that ends by itself reaches every wait
+    ending := process.command("sh").args(["-c", "sleep 0.2; exit 3"]).start()!
+    waits := [spawn ending.wait(), spawn ending.wait(), spawn ending.wait()]
+    for wait in waits:
+        print("ended: {await wait}")
+    ending.close()
+    print("closed: {ending.wait()}")
+    return 0

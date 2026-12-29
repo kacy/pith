@@ -453,7 +453,7 @@ fn main():
 3 5 0
 ```
 
-A task's copy is created when it first reads the global, and freed when the task
+A task's copy is created when it first uses the global, and freed when the task
 ends. It suits scratch space, like a buffer or a parser's position. `std.json`,
 `std.toml` and `std.io` use it, so tasks can parse and buffer at the same time.
 

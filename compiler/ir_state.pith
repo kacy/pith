@@ -99,9 +99,11 @@ pub mut ir_cas_return_fns_exported: Map[String, Bool] := {}
 pub mut ir_interface_type_ids: Map[String, Int] := {}
 ## "InstanceType.method" -> specialized method IR symbol (persistent across modules).
 pub mut ir_impl_method_specializations: Map[String, String] := {}
-## imported module global initializers (`__init_globals_*`) collected in
-## emission order so the entry module's `main` invokes them after all tracers.
-pub mut ir_startup_init_funcs: List[String] := []
+## the function that builds each imported module's globals (`__init_globals_*`), by module
+## path. the entry module's `main` calls them after all tracers, in ir_startup_order.
+pub mut ir_startup_init_funcs: Map[String, String] := {}
+## the paths of the imported modules in the order in which they build their globals.
+mut ir_startup_order: List[String] := []
 ## imported module tracer registration functions (`__cc_register_tracers_m*`)
 ## collected in emission order so every tracer is registered before any global init.
 pub mut ir_startup_tracer_funcs: List[String] := []
@@ -131,8 +133,16 @@ pub fn ir_is_node_reachable(idx: Int) -> Bool:
 
 ## clear the cross-module startup initializer and tracer lists before a new combined build.
 pub fn reset_startup_init_funcs():
-    ir_startup_init_funcs = []
+    ir_startup_init_funcs = {}
     ir_startup_tracer_funcs = []
+
+## set the order in which the imported modules build their globals.
+pub fn set_startup_order(paths: List[String]):
+    ir_startup_order = paths
+
+## the functions that build the imported modules' globals, in the order of the calls.
+pub fn startup_init_calls() -> List[String]:
+    return ir_startup_order.filter(fn(path: String) => ir_startup_init_funcs.contains_key(path)).map(fn(path: String) => ir_startup_init_funcs[path])
 
 ## declare the direct import roots and paths for the next emit_ir call.
 pub fn set_import_roots(roots: List[Int], paths: List[String]):
@@ -203,8 +213,8 @@ pub mut ir_own_import_renames: Map[String, String] := {}
 pub mut ir_own_module_aliases: Map[String, String] := {}
 ## "module.fn" -> true for every function declared by preloaded imports.
 pub mut ir_import_declared_functions: Map[String, Bool] := {}
-## "module.global" -> true for every global declared by preloaded imports.
-pub mut ir_import_declared_globals: Map[String, Bool] := {}
+## "module.global" -> its declaration, for every global declared by preloaded imports.
+pub mut ir_import_declared_globals: Map[String, Int] := {}
 ## qualified storage symbols of imported `mut` globals.
 pub mut ir_import_mutable_global_symbols: Map[String, Bool] := {}
 
@@ -458,7 +468,7 @@ pub mut ir_stack_box_built := false
 pub mut ir_func_local_names: Set[String] := {}
 ## captured weak binding names inside the current lambda body.
 pub mut ir_weak_capture_names: List[String] := []
-## getter call node whose owned receiver was already released by the getter.
+## getter call node whose consumer is done with the payload before other code runs.
 pub mut ir_getter_consumed_idx := -1
 ## optional call node whose consumer unpacks it in place via register-pair rcall.
 pub mut ir_opt_pair_consumed_idx := -1
@@ -917,6 +927,11 @@ pub fn ir_local_sym(name: String) -> String:
     if ir_current_module_path.len() == 0:
         return name
     return ir_import_target_name(ir_current_module_path, name)
+
+## the key a module's threadlocal has its slot and its kind under. two modules that declare
+## the same name get a slot each.
+pub fn ir_tls_key_in(module_path: String, name: String) -> String:
+    return module_path + "::" + name
 
 ## storage symbol for a global declared in the current module (`<mod>___g_<name>`
 ## for imported modules, `__g_<name>` for the entry module).

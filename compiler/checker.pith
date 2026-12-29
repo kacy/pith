@@ -19,8 +19,8 @@
 
 from types import TypeInfo, ti_struct, ti_enum, ti_function, ti_optional, ti_result, ti_tuple, ti_list, ti_map, ti_task, add_type_info, set_type_info, register_type_name, register_qualified_type_name, lookup_type_id, lookup_qualified_type_id, lookup_entry_type_id, get_type_info, get_type_name, is_numeric_type, is_integer_type, is_error_type, is_none_type, initialize_type_table, TypeTableSnapshot, take_type_table_snapshot, restore_type_table_snapshot, TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, TID_ERR, TID_NONE, TID_POINTER, type_text
 from type_names import type_name_in, written_name
-from scope import reset_scope_arena, create_scope, binding_is_captured_past, define_binding, define_binding_at, lookup_binding, lookup_binding_index, lookup_binding_decl_node, binding_module_of_decl, lookup_binding_decl_node_in_module, binding_is_module_level, binding_is_local, set_binding_type_at, lookup_binding_owned_by, lookup_binding_index_preferring, binding_type_at, binding_decl_node_at, module_declared_top_level, set_defining_module, is_binding_mutable, get_scope_return_type, is_in_loop_scope, create_function_scope, create_loop_scope, ScopeSnapshot, take_scope_snapshot, restore_scope_snapshot
-from ast import Node, add_node, get_node, set_node_value, node_kind, node_value, node_child_count, node_child, append_node_child, rewrite_node, replace_node, discard_arm_values, from_import_names, from_import_name_aliases, from_import_alias_receiver, unwrap_tail_match, binding_name, extern_library, is_variadic, strip_generic_params
+from scope import reset_scope_arena, create_scope, binding_is_captured_past, define_binding, define_binding_at, lookup_binding, lookup_binding_index, lookup_binding_decl_node, binding_module_of_decl, lookup_binding_decl_node_in_module, binding_is_module_level, binding_is_local, set_binding_type_at, lookup_module_member, lookup_binding_index_preferring, binding_type_at, binding_decl_node_at, module_declared_top_level, set_defining_module, binding_mutable_at, get_scope_return_type, is_in_loop_scope, create_function_scope, create_loop_scope, ScopeSnapshot, take_scope_snapshot, restore_scope_snapshot
+from ast import Node, add_node, get_node, set_node_value, node_kind, node_value, node_child_count, node_child, append_node_child, rewrite_node, replace_node, discard_arm_values, from_import_names, from_import_name_aliases, from_import_alias_of, from_import_alias_receiver, unwrap_tail_match, binding_name, extern_library, is_variadic, strip_generic_params
 from errors import Diagnostic, has_errors
 from lexer import int_literal_magnitude
 from checker_modules import module_generic_target_name, module_default_alias, module_import_target_name, split_qualified_name, split_variant_pattern_name
@@ -142,6 +142,8 @@ mut method_declared_kinds: Map[String, Bool] := {}
 # helpers stay private; without it every function in the shared name table was
 # reachable from anywhere.
 pub mut function_visibility_map: Map[String, Bool] := {}
+# the declarations of the globals without `pub`, which only their own module assigns.
+mut private_globals: Set[Int] := {}
 # the type ids predeclare_types gave this module's structs and enums, by
 # declaration node.
 mut predeclared_type_ids: Map[Int, Int] := {}
@@ -251,10 +253,6 @@ mut resolving_type_node := -1
 # whether the type is one that C sees, where `Float32` has a meaning
 mut resolving_c_types := false
 
-# module-level binding names and shadow-walk state (E266)
-mut c_module_global_names: List[String] := []
-mut c_shadow_seen_names: List[String] := []
-
 # drop-escape analysis memo and refusal reason
 mut drop_escape_reason: String := ""
 mut drop_escape_memo: Map[String, Int] := {}
@@ -330,6 +328,7 @@ pub fn initialize_checker(file_path: String):
     method_type_map.clear()
     method_declared_kinds.clear()
     function_visibility_map.clear()
+    private_globals.clear()
     struct_field_default_nodes.clear()
     predeclared_type_ids.clear()
     generic_declaration_map.clear()
@@ -387,8 +386,6 @@ pub fn initialize_checker(file_path: String):
     caught_error_type = TID_ERR
     type_resolve_depth = 0
     resolving_type_node = -1
-    c_module_global_names.clear()
-    c_shadow_seen_names.clear()
     drop_escape_reason = ""
     drop_escape_memo.clear()
     drop_escape_memo_reason.clear()
@@ -460,6 +457,16 @@ fn from_import_name_node(import_idx: Int, pi: Int) -> Int:
         return node.children[pi]
     return import_idx
 
+# a from-import's name is a use of the function or the global that it names
+fn note_imported_name(use_idx: Int, name: String, module_path: String):
+    mut decl_idx := lookup_binding_decl_node_in_module(0, name, module_path)
+    if decl_idx < 0:
+        decl_idx = generic_declaration_map.get_default(module_generic_target_name(module_path, name), -1)
+    if decl_idx >= 0 and node_kind(use_idx) == "import_name":
+        kind := node_kind(decl_idx)
+        if kind == "fn_decl" or kind == "binding":
+            record_definition(use_idx, decl_idx)
+
 # Process import declarations from AST and register aliases
 pub fn process_import_aliases(root_idx: Int):
     root := get_node(root_idx)
@@ -528,6 +535,7 @@ pub fn process_import_aliases(root_idx: Int):
                                         declared = lookup_type_id(imported_name) >= 0
                                     if declared == false:
                                         report_error_with_fix_at(from_import_name_node(child, pi), "E246", "'" + imported_name + "' is not declared by module '" + mod_path + "'", "import it from the module that defines it")
+                                    note_imported_name(from_import_name_node(child, pi), imported_name, mod_path)
                                 if pi < import_aliases.len() and import_aliases[pi].len() > 0:
                                     # reached through a module alias, see
                                     # from_import_alias_receiver
@@ -1146,8 +1154,9 @@ fn register_declaration(node_idx: Int, is_pub: Bool):
     elif node.kind == "type_alias":
         settle_waiting_alias(node.value)
     elif node.kind == "binding":
-        # handled in pass 2
-        return
+        # its type is worked out in pass 2
+        if not is_pub:
+            private_globals.add(node_idx)
     elif node.kind == "test_decl":
         # no names to register
         return
@@ -1169,17 +1178,23 @@ fn module_function_is_visible(module_path: String, name: String) -> Bool:
         return true
     return function_visibility_map[key]
 
-# the type of the unqualified binding `alias.name` reaches inside the aliased
-# module, or -1. a builtin of the same name does not count: builtins have no
-# declaration node, and std.os has no `args`, so `os.args()` used to check as
-# the builtin `args()` and then had no function to call at run time. the
-# modules whose functions are builtins under a prefix (`json.parse` is
-# `json_parse`) resolve through module_import_target_name before this.
-fn module_owned_binding_type(scope_id: Int, name: String, module_path: String) -> Int:
-    idx := lookup_binding_index_preferring(scope_id, name, module_path, [])
-    if idx < 0 or binding_decl_node_at(idx) < 0:
-        return -1
-    return binding_type_at(idx)
+# the binding `alias.name` reaches inside the aliased module, or -1. a function is
+# filed under its module-qualified name, and the functions of some modules are
+# builtins under a prefix (`json.parse` is `json_parse`). after those, a builtin of
+# the bare name does not count: builtins have no declaration node, and std.os has
+# no `args`, so `os.args()` used to check as the builtin `args()` and then had no
+# function to call at run time.
+fn module_member_binding(module_path: String, name: String) -> Int:
+    function_idx := lookup_module_member(module_generic_target_name(module_path, name), module_path)
+    if function_idx >= 0:
+        return function_idx
+    prefixed := module_import_target_name(module_path, name)
+    if prefixed != name:
+        prefixed_idx := lookup_module_member(prefixed, module_path)
+        if prefixed_idx >= 0:
+            return prefixed_idx
+    idx := lookup_module_member(name, module_path)
+    return if binding_decl_node_at(idx) >= 0: idx else: -1
 
 fn register_function_declaration(node_idx: Int, node: Node, is_pub: Bool):
     name := node.value
@@ -1254,8 +1269,37 @@ fn register_module_type_name(name: String, tid: Int):
     register_type_name(name, tid)
     register_qualified_type_name(current_checker_module_path, name, tid)
 
+# the emitter builds the default of a field inside each function that leaves the field out. a
+# default that binds a name becomes a call of a closure, which keeps the name apart from the
+# locals of those functions.
+fn give_default_a_function(field_idx: Int):
+    field := get_node(field_idx)
+    if field.kind != "field" or field.children.len() < 2 or not binds_a_name(field.children[1]):
+        return
+    type_idx := field.children[0]
+    value := field.children[1]
+    at := get_node(value)
+    returns := add_node("returns", "", [type_idx], at.line, at.col)
+    body := add_node("body", "", [value], at.line, at.col)
+    closure := add_node("lambda", "", [returns, body], at.line, at.col)
+    call := add_node("call", "", [closure], at.line, at.col)
+    rewrite_node(field_idx, field.value, [type_idx, call])
+
+fn binds_a_name(idx: Int) -> Bool:
+    node := get_node(idx)
+    if node.kind == "lambda":
+        return false
+    if node.kind == "binding" or node.kind == "pat_binding" or node.kind == "select_recv_arm":
+        return true
+    for child in node.children:
+        if binds_a_name(child):
+            return true
+    return false
+
 fn register_struct_declaration(node_idx: Int, node: Node):
     name := node.value
+    for child in node.children:
+        give_default_a_function(child)
     if is_reserved_type_name(name):
         report_error_at(node_idx, "E250", "'" + name + "' is a builtin type name and cannot be used as a struct name")
         return
@@ -1970,66 +2014,10 @@ fn binding_is_mutable(value: String) -> Bool:
 pub fn c_check_all(root_idx: Int):
     prev_root := current_checked_root_idx
     current_checked_root_idx = root_idx
-    collect_module_global_names(root_idx)
     root := get_node(root_idx)
     for child in root.children:
         check_top_level_declarations(child)
     current_checked_root_idx = prev_root
-
-# every module-level binding this file declares, by name. collected before
-# any body is checked, so a global written below the function that shadows it
-# still counts. E266 is the only reader (uses c_module_global_names / c_shadow_seen_names).
-fn collect_module_global_names(root_idx: Int):
-    c_module_global_names = []
-    root := get_node(root_idx)
-    for child in root.children:
-        mut inner := get_node(child)
-        if inner.kind == "pub" and inner.children.len() > 0:
-            inner = get_node(inner.children[0])
-        if inner.kind == "threadlocal" and inner.children.len() > 0:
-            inner = get_node(inner.children[0])
-        if inner.kind == "binding":
-            name := extract_binding_name(inner.value)
-            if name.len() > 0 and not c_module_global_names.contains(name):
-                c_module_global_names.push(name)
-
-# E266: a module global read in a function that later binds the same name.
-#
-# a function's storage is flat — one slot per name for the whole body — so a
-# local, a parameter or a pattern binding takes its name for the entire
-# function and the module global of that name is unreachable from it. that is
-# fine on its own, and legal. what has no answer is a body that wants BOTH:
-# reads the global somewhere above and binds a local of the same name below.
-# one of the two has to be wrong, and neither is a wrong the emitter can see,
-# so it is refused here instead.
-#
-# a `for` variable is exempt. it is the one binding with storage scoped to a
-# block rather than the function, so the global is still reachable on either
-# side of the loop and nothing is ambiguous.
-fn report_shadow_after_read(name: String, node_idx: Int):
-    if name.len() == 0:
-        return
-    if not c_module_global_names.contains(name):
-        return
-    if not c_shadow_seen_names.contains(name):
-        return
-    report_error_with_fix_at(node_idx, "E266", "'" + name + "' names a module global that is read earlier in this function, and this binding takes the name for the whole function", "rename the binding, or move the reads of the global into a function that does not bind the name")
-
-fn check_global_shadow_reads(idx: Int):
-    node := get_node(idx)
-    if node.kind == "ident":
-        if not c_shadow_seen_names.contains(node.value):
-            c_shadow_seen_names.push(node.value)
-        return
-    # children first: a binding's own initializer is a child of it, and
-    # `mut g := g + 1` reads the global on the right of a binding that would
-    # then claim the name.
-    for child in node.children:
-        check_global_shadow_reads(child)
-    if node.kind == "binding":
-        report_shadow_after_read(extract_binding_name(node.value), idx)
-    elif node.kind == "pat_binding":
-        report_shadow_after_read(node.value, idx)
 
 fn check_top_level_declarations(node_idx: Int):
     node := get_node(node_idx)
@@ -2307,9 +2295,6 @@ fn check_extern_declaration(node_idx: Int, node: Node):
     check_extern_function(node_idx, signature.param_types, signature.return_type)
 
 fn check_function_body(node_idx: Int, scope_id: Int):
-    if c_module_global_names.len() > 0:
-        c_shadow_seen_names = []
-        check_global_shadow_reads(node_idx)
     node := get_node(node_idx)
     if node.children.len() > 0:
         block := get_node(node.children[0])
@@ -3416,17 +3401,17 @@ fn check_locked_statement(node: Node, scope_id: Int):
         return
     if get_node(mutex_idx).kind == "field_access":
         mut root_idx := mutex_idx
-        while get_node(root_idx).kind == "field_access" and get_node(root_idx).children.len() >= 1:
+        while get_node(root_idx).kind == "field_access" and get_node(root_idx).children.len() >= 1 and not names_module_member(root_idx):
             root_idx = get_node(root_idx).children[0]
-        if get_node(root_idx).kind == "ident":
-            rname := get_node(root_idx).value
-            if binding_is_module_level(scope_id, rname) and is_binding_mutable(scope_id, rname):
+        if root_idx != mutex_idx:
+            rname := mutable_global_name(root_idx, scope_id)
+            if rname != "":
                 report_error_with_fix_at(mutex_idx, "E272", "locked path '" + path + "' starts at mutable global '" + rname + "', which a call inside the block could reassign", "bind it to a local first (e.g. `b := " + rname + "`), then lock `b.mu`")
                 return
     elif get_node(mutex_idx).kind == "index" and get_node(mutex_idx).children.len() >= 2:
         idx_names := locked_path_names(get_node(mutex_idx).children[1])
         for nm in idx_names:
-            if binding_is_module_level(scope_id, nm) and is_binding_mutable(scope_id, nm):
+            if binding_is_module_level(scope_id, nm) and binding_mutable_at(own_binding_index(scope_id, nm)):
                 report_error_with_fix_at(mutex_idx, "E272", "locked path '" + path + "' indexes by mutable global '" + nm + "', which a call inside the block could reassign", "bind '" + nm + "' to a local first, then lock with that local")
                 return
     names := locked_path_names(mutex_idx)
@@ -4187,6 +4172,51 @@ fn check_weak_binding(node_idx: Int, scope_id: Int, name: String):
 # assignment statement
 # ---------------------------------------------------------------
 
+# report a target that is not a variable, a field or an element.
+fn refuse_target(target_idx: Int):
+    kind := node_kind(target_idx)
+    if kind == "tuple" or kind == "list":
+        report_error_with_fix_at(target_idx, "E328", "cannot assign to several variables at once", "bind each new value to a name first, then write one assignment for each variable")
+        return
+    what := if kind == "call" or kind == "method_call": "the result of a call" else: "this expression"
+    report_error_with_fix_at(target_idx, "E328", "cannot assign to {what}: only a variable, a field or an element can be assigned", "bind the value to a name, or assign to a variable")
+
+# a read of the variable that an assignment writes, `name` or `mod.name`.
+fn read_of_variable(target_idx: Int) -> Int:
+    target := get_node(target_idx)
+    if target.kind == "ident":
+        return add_node("ident", target.value, [], target.line, target.col)
+    receiver := get_node(target.children[0])
+    return add_node("field_access", target.value, [add_node("ident", receiver.value, [], receiver.line, receiver.col)], target.line, target.col)
+
+# report an assignment to `name` or `mod.name`, which `decl_idx` declares without `mut`.
+fn report_immutable(target_idx: Int, decl_idx: Int):
+    name := node_value(target_idx)
+    home := binding_module_of_decl(decl_idx)
+    if home != "" and home != current_checker_module_path:
+        report_error_with_fix_at(target_idx, "E216", "cannot assign to immutable variable '{name}' of module '{home}'", "declare it with 'mut' in that module")
+        return
+    report_error_with_fix("E216", "cannot assign to immutable variable '{name}'", "declare with 'mut': mut {name}")
+
+# whether the global that a checked target names, as `name` or `mod.name`, can be assigned
+# from here.
+fn check_global_target(target_idx: Int) -> Bool:
+    if not ct.definition_of_contains(target_idx):
+        # checking the target reported a name that isn't there
+        return false
+    name := node_value(target_idx)
+    decl_idx := ct.definition_of_get(target_idx)
+    home := binding_module_of_decl(decl_idx)
+    if home == current_checker_module_path:
+        return true
+    if not declares_mutable(decl_idx):
+        report_immutable(target_idx, decl_idx)
+        return false
+    if private_globals.contains(decl_idx):
+        report_error_with_fix_at(target_idx, "E251", "'{name}' is not public in module '{home}', so only that module can assign it", "declare it with 'pub', or assign it in a function of that module")
+        return false
+    return true
+
 fn check_assignment(node_idx: Int, scope_id: Int):
     node := get_node(node_idx)
     # node.value is the operator: "=", "+=", "-=", "*=", "/="
@@ -4196,11 +4226,18 @@ fn check_assignment(node_idx: Int, scope_id: Int):
     mut op := node.value
     target_idx := node.children[0]
     mut value_idx := node.children[1]
+    note_local_alias_receiver(target_idx, scope_id)
     target_node := get_node(target_idx)
+    if target_node.kind != "ident" and target_node.kind != "field_access" and target_node.kind != "index":
+        refuse_target(target_idx)
+        return
     # check target mutability
     if target_node.kind == "ident":
-        if is_binding_mutable(scope_id, target_node.value) == false:
-            report_error_with_fix("E216", "cannot assign to immutable variable '" + target_node.value + "'", "declare with 'mut': mut " + target_node.value)
+        own_idx := own_binding_index(scope_id, target_node.value)
+        # a name that only other modules bind is reported where the target is checked
+        is_foreign := own_idx < 0 and lookup_binding_index(scope_id, target_node.value) >= 0
+        if not is_foreign and not binding_mutable_at(own_idx):
+            report_immutable(target_idx, binding_decl_node_at(own_idx))
             return
         # a closure captures by value, so the write would land on its copy
         # and never reach the variable outside. it used to be accepted and
@@ -4209,24 +4246,29 @@ fn check_assignment(node_idx: Int, scope_id: Int):
             report_error_with_fix("E269", "cannot assign to '" + target_node.value + "' inside a closure: a closure captures a copy, so the variable outside would not change", "return the new value from the closure, or keep the state in a struct field or a collection the closure can update")
             return
     mut target_type := c_check_expr(target_idx, scope_id)
+    is_member := names_module_member(target_idx)
+    if is_member and is_error_type(target_type):
+        return
+    if (is_member or (target_node.kind == "ident" and binding_is_module_level(scope_id, target_node.value))) and not check_global_target(target_idx):
+        return
     # `s += x` on a string variable becomes `s = s + x`, which the emitter
     # already appends in place. a field or an element keeps the `+=`, so what
     # it is reached through is evaluated once.
-    if op == "+=" and target_type == TID_STRING and target_node.kind == "ident":
-        read := add_node("ident", target_node.value, [], target_node.line, target_node.col)
+    if op == "+=" and target_type == TID_STRING and (target_node.kind == "ident" or is_member):
         op = "="
-        value_idx = add_node("binary", "add", [read, value_idx], node.line, node.col)
+        value_idx = add_node("binary", "add", [read_of_variable(target_idx), value_idx], node.line, node.col)
         rewrite_node(node_idx, op, [target_idx, value_idx])
     if op == "=" or is_integer_literal(get_node(value_idx)):
         note_literal_target(value_idx, target_type)
     val_type := c_check_expr(value_idx, scope_id)
     if op == "=" and is_error_type(target_type):
         target_type = type_open_target(target_idx, value_idx, val_type, scope_id)
-    if target_node.kind == "field_access" and target_node.children.len() >= 1:
+    is_field := target_node.kind == "field_access" and not is_member
+    if is_field:
         note_field_write(c_get_expr_type(target_node.children[0]), target_node.value, target_idx)
     # a tuple and a result are values, and nothing stores into a part of one. the
     # store used to be accepted and dropped, so the old value stayed with no word.
-    if target_node.kind == "field_access" and target_node.children.len() >= 1:
+    if is_field:
         whole_tid := c_get_expr_type(target_node.children[0])
         whole_kind := if whole_tid >= 0: get_type_info(whole_tid).kind else: ""
         if whole_kind == "tuple":
@@ -4234,6 +4276,10 @@ fn check_assignment(node_idx: Int, scope_id: Int):
             return
         if whole_kind == "result":
             report_error_with_fix("E313", "cannot assign to '" + target_node.value + "' of a result: the value is immutable", "assign a new result to the variable")
+            return
+        # a method or a variant is reached with a dot as well, and holds no value
+        if not is_error_type(target_type) and not (whole_kind == "struct" and get_type_info(whole_tid).fields.contains(target_node.value)):
+            report_error_with_fix_at(target_idx, "E328", "cannot assign to '{target_node.value}', which is not a field", "assign to a variable, a field or an element")
             return
     # a String and a Bytes value are immutable, and nothing in the runtime
     # stores into one. the store used to compile as a list store and stop at
@@ -4251,7 +4297,7 @@ fn check_assignment(node_idx: Int, scope_id: Int):
     # meant. the shell the bind already built is the one that then holds it.
     if target_node.kind == "ident" and is_none_type(target_type):
         if is_error_type(val_type) == false and is_none_type(val_type) == false:
-            slot := lookup_binding_index(scope_id, target_node.value)
+            slot := own_binding_index(scope_id, target_node.value)
             if slot >= 0:
                 val_info := get_type_info(val_type)
                 mut promoted := -1
@@ -4845,9 +4891,10 @@ fn check_for_statement(node: Node, scope_id: Int):
 # chain needs.
 pub fn c_check_expr(node_idx: Int, scope_id: Int) -> Int:
     prev := checker_set_current_node(node_idx)
-    node := get_node(node_idx)
+    mut node := get_node(node_idx)
     if node.kind == "method_call" or node.kind == "field_access" or node.kind == "call" or node.kind == "index":
         note_local_alias_receiver(node_idx, scope_id)
+        node = get_node(node_idx)
     mut result := TID_ERR
     if node.kind == "binary":
         result = check_binary_expression(node, scope_id)
@@ -4877,10 +4924,12 @@ pub fn c_ident_is_shadowed_alias(idx: Int) -> Bool:
 # not count: the alias keeps winning over those, as it did before.
 fn note_local_alias_receiver(node_idx: Int, scope_id: Int):
     mut base := node_idx
+    mut member := node_idx
     mut walking := true
     while walking:
         n := get_node(base)
         if (n.kind == "method_call" or n.kind == "field_access" or n.kind == "call" or n.kind == "index") and n.children.len() > 0:
+            member = base
             base = n.children[0]
         else:
             walking = false
@@ -4889,6 +4938,18 @@ fn note_local_alias_receiver(node_idx: Int, scope_id: Int):
         return
     if binding_is_local(scope_id, recv.value):
         local_alias_receivers.insert(base, true)
+    if let alias = from_import_alias_of(recv.value):
+        if binding_is_local(scope_id, alias):
+            restore_local_name(member, base, alias)
+
+# with `from m import f as g`, the parser reads each `g` as a member of m. put back what the
+# source says where `g` is a local.
+fn restore_local_name(member: Int, receiver: Int, name: String):
+    if node_kind(member) == "field_access":
+        replace_node(member, "ident", name, [])
+        return
+    replace_node(receiver, "ident", name, [])
+    replace_node(member, "call", "", get_node(member).children)
 
 # whether the identifier at `idx` names a module this file imports, rather
 # than a local that holds the same name there
@@ -5071,15 +5132,15 @@ fn from_import_source_module(name: String) -> String:
 
 # the modules a bare `name` in the current module may come from by import:
 # the source of a from-import naming it, or else every module the current
-# one imports with `*`. an aliased import contributes nothing, since its
-# names are reached only through the alias.
+# one imports with `*`, unless it declares the name itself. an aliased import
+# contributes nothing, since its names are reached only through the alias.
 fn bare_name_import_sources(name: String) -> List[String]:
     mut sources: List[String] := []
     named := from_import_source_module(name)
     if named.len() > 0:
         sources.push(named)
         return sources
-    if all_wildcard_import_sources.contains_key(current_checker_module_path):
+    if all_wildcard_import_sources.contains_key(current_checker_module_path) and lookup_binding_decl_node_in_module(0, name, current_checker_module_path) < 0:
         sources.extend(all_wildcard_import_sources[current_checker_module_path])
     return sources
 
@@ -5140,7 +5201,7 @@ fn check_identifier(node_idx: Int, name: String, scope_id: Int) -> Int:
         # binding this module owns or a builtin, or the one a from-import
         # took from its source module; a name reached only through an
         # alias never answers a bare reference.
-        owned_idx := lookup_binding_index_preferring(scope_id, name, current_checker_module_path, bare_name_import_sources(name))
+        owned_idx := own_binding_index(scope_id, name)
         if owned_idx >= 0:
             decl_idx := binding_decl_node_at(owned_idx)
             note_definition(node_idx, decl_idx)
@@ -5179,6 +5240,30 @@ fn check_identifier(node_idx: Int, name: String, scope_id: Int) -> Int:
         return TID_ERR
     report_error_at(node_idx, "E201", "undefined variable: " + name)
     return TID_ERR
+
+# the binding a bare name means in the module being checked, or -1. the scope of the
+# top-level names is shared by every module, so the last binding of the name can be
+# another module's.
+fn own_binding_index(scope_id: Int, name: String) -> Int:
+    return lookup_binding_index_preferring(scope_id, name, current_checker_module_path, bare_name_import_sources(name))
+
+# whether a checked expression names a global of an imported module, as `mod.name`.
+fn names_module_member(idx: Int) -> Bool:
+    node := get_node(idx)
+    return node.kind == "field_access" and node.children.len() > 0 and names_module_alias(node.children[0])
+
+# the text of a checked expression that names a `mut` global, `name` or `mod.name`, or "".
+fn mutable_global_name(idx: Int, scope_id: Int) -> String:
+    node := get_node(idx)
+    if node.kind == "ident":
+        is_global := binding_is_module_level(scope_id, node.value) and binding_mutable_at(own_binding_index(scope_id, node.value))
+        return if is_global: node.value else: ""
+    if names_module_member(idx) and ct.definition_of_contains(idx) and declares_mutable(ct.definition_of_get(idx)):
+        return "{node_value(node.children[0])}.{node.value}"
+    return ""
+
+fn declares_mutable(decl_idx: Int) -> Bool:
+    return decl_idx >= 0 and node_kind(decl_idx) == "binding" and node_value(decl_idx).contains(" mut")
 
 fn report_not_imported(node_idx: Int, name: String) -> Int:
     report_error_with_fix_at(node_idx, "E201", "'" + name + "' belongs to another module and is not imported here", "import it where it is defined")
@@ -7157,6 +7242,10 @@ fn user_method_declaration_key(dispatch_type: Int, method_name: String) -> Strin
         return key
     return ""
 
+## the declaration of the method `name` that the program gives a value of type `tid`, or -1.
+pub fn c_user_method(tid: Int, name: String) -> Int:
+    return get_method_declaration_index(user_method_declaration_key(tid, name))
+
 ## whether the program has an `impl` that adds this method to a String, a Bytes, a number or
 ## a Bool.
 pub fn c_impl_adds_method(tid: Int, method_name: String) -> Bool:
@@ -7769,18 +7858,8 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
             if not module_function_is_visible(module_path, method_name):
                 report_error("E251", "'" + method_name + "' is not public in module '" + recv_name + "'")
                 return TID_ERR
-            qualified_name := module_import_target_name(module_path, method_name)
-            module_name := module_generic_target_name(module_path, method_name)
-            mut callee_type := lookup_binding(scope_id, module_name)
-            # the remaining two lookups are unqualified for all but a handful
-            # of modules, and every module's top-level names share one table.
-            # they have to stay inside the aliased module, or an untagged
-            # lookup happily answers `a.helper()` with the `helper` that
-            # module b declared.
-            if callee_type < 0 and qualified_name != method_name:
-                callee_type = lookup_binding_owned_by(scope_id, qualified_name, module_path)
-            if callee_type < 0:
-                callee_type = module_owned_binding_type(scope_id, method_name, module_path)
+            callee_idx := module_member_binding(module_path, method_name)
+            callee_type := binding_type_at(callee_idx)
             if callee_type < 0:
                 generic_name := module_generic_target_name(module_path, method_name)
                 if has_generic_declaration(generic_name):
@@ -7790,7 +7869,7 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
             if callee_type < 0:
                 report_undefined_module_function(recv_name, method_name, arg_indices, scope_id)
                 return TID_ERR
-            note_definition(checker_current_node_index(), lookup_binding_decl_node(scope_id, module_name))
+            note_definition(checker_current_node_index(), binding_decl_node_at(callee_idx))
             return check_callable_type_with_args(callee_type, arg_indices, scope_id)
 
     # a generic enum's bare name has no type id — only instances like
@@ -8804,44 +8883,23 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
         obj_name := obj_node.value
         if names_module_alias(obj_node_idx):
             module_path := module_aliases[obj_name]
-            qualified_name := module_import_target_name(module_path, field_name)
             module_name := module_generic_target_name(module_path, field_name)
             # a function the target module declared without `pub` is its own
-            # business. the lookups below end in a bare-name fallback into the
+            # business. the lookup below ends in a bare-name fallback into the
             # shared table, which used to reach a private helper and hand back
             # a value the caller could not use.
             if not module_function_is_visible(module_path, field_name):
                 report_error("E251", "'" + field_name + "' is not public in module '" + obj_name + "'")
                 return TID_ERR
-            mod_bind_idx := lookup_binding_index(scope_id, module_name)
-            if mod_bind_idx >= 0:
-                mod_decl := binding_decl_node_at(mod_bind_idx)
-                if mod_decl >= 0:
-                    note_definition(node_idx, mod_decl)
-                    if refuse_as_value(node_idx, obj_name + "." + field_name, mod_decl):
+            member_idx := module_member_binding(module_path, field_name)
+            if member_idx >= 0:
+                member_decl := binding_decl_node_at(member_idx)
+                if member_decl >= 0:
+                    note_definition(node_idx, member_decl)
+                    if refuse_as_value(node_idx, obj_name + "." + field_name, member_decl):
                         return TID_ERR
-                    check_module_binding_access(node_idx, field_name, mod_decl, scope_id)
-                return binding_type_at(mod_bind_idx)
-            # the same unqualified lookups as the call path, under the same
-            # restriction: neither may answer with a name another module owns.
-            if qualified_name != field_name:
-                q_idx := lookup_binding_index_preferring(scope_id, qualified_name, module_path, [])
-                if q_idx >= 0:
-                    q_decl := binding_decl_node_at(q_idx)
-                    if q_decl >= 0:
-                        note_definition(node_idx, q_decl)
-                        if refuse_as_value(node_idx, obj_name + "." + field_name, q_decl):
-                            return TID_ERR
-                        check_module_binding_access(node_idx, field_name, q_decl, scope_id)
-                    return binding_type_at(q_idx)
-            f_idx := lookup_binding_index_preferring(scope_id, field_name, module_path, [])
-            if f_idx >= 0 and binding_decl_node_at(f_idx) >= 0:
-                f_decl := binding_decl_node_at(f_idx)
-                note_definition(node_idx, f_decl)
-                if refuse_as_value(node_idx, obj_name + "." + field_name, f_decl):
-                    return TID_ERR
-                check_module_binding_access(node_idx, field_name, f_decl, scope_id)
-                return binding_type_at(f_idx)
+                    check_module_binding_access(node_idx, field_name, member_decl, scope_id)
+                return binding_type_at(member_idx)
             if has_generic_declaration(module_name) and refuse_as_value(node_idx, "{obj_name}.{field_name}", get_generic_declaration_index(module_name)):
                 return TID_ERR
             report_error("E209", "module '" + obj_name + "' has no function '" + field_name + "'")
@@ -10859,8 +10917,6 @@ fn enter_module_context(module_path: String) -> String:
     module_aliases = aliases
     if checker_module_files.contains_key(module_path):
         checker_set_file_path(checker_module_files[module_path])
-    if checker_module_roots.contains_key(module_path):
-        collect_module_global_names(checker_module_roots[module_path])
     return prev
 
 # what enter_signature_scope replaced.
@@ -11247,6 +11303,7 @@ pub struct CheckerSnapshot:
     pub method_type_map: Map[String, Int]
     pub method_declared_kinds: Map[String, Bool]
     pub function_visibility_map: Map[String, Bool]
+    pub private_globals: Set[Int]
     pub predeclared_type_ids: Map[Int, Int]
     pub struct_field_default_nodes: Map[String, Int]
     pub generic_declaration_map: Map[String, Int]
@@ -11275,8 +11332,6 @@ pub struct CheckerSnapshot:
     pub caught_error_type: Int
     pub type_resolve_depth: Int
     pub resolving_type_node: Int
-    pub c_module_global_names: List[String]
-    pub c_shadow_seen_names: List[String]
     pub drop_escape_reason: String
     pub drop_escape_memo: Map[String, Int]
     pub drop_escape_memo_reason: Map[String, String]
@@ -11332,6 +11387,7 @@ pub fn take_checker_snapshot() -> CheckerSnapshot:
         method_type_map: method_type_map.copy(),
         method_declared_kinds: method_declared_kinds.copy(),
         function_visibility_map: function_visibility_map.copy(),
+        private_globals: private_globals.copy(),
         predeclared_type_ids: predeclared_type_ids.copy(),
         struct_field_default_nodes: struct_field_default_nodes.copy(),
         generic_declaration_map: generic_declaration_map.copy(),
@@ -11360,8 +11416,6 @@ pub fn take_checker_snapshot() -> CheckerSnapshot:
         caught_error_type: caught_error_type,
         type_resolve_depth: type_resolve_depth,
         resolving_type_node: resolving_type_node,
-        c_module_global_names: c_module_global_names.copy(),
-        c_shadow_seen_names: c_shadow_seen_names.copy(),
         drop_escape_reason: drop_escape_reason,
         drop_escape_memo: drop_escape_memo.copy(),
         drop_escape_memo_reason: drop_escape_memo_reason.copy(),
@@ -11418,6 +11472,7 @@ pub fn restore_checker_snapshot(s: CheckerSnapshot):
     method_type_map = s.method_type_map.copy()
     method_declared_kinds = s.method_declared_kinds.copy()
     function_visibility_map = s.function_visibility_map.copy()
+    private_globals = s.private_globals.copy()
     predeclared_type_ids = s.predeclared_type_ids.copy()
     struct_field_default_nodes = s.struct_field_default_nodes.copy()
     generic_declaration_map = s.generic_declaration_map.copy()
@@ -11447,8 +11502,6 @@ pub fn restore_checker_snapshot(s: CheckerSnapshot):
     caught_error_type = s.caught_error_type
     type_resolve_depth = s.type_resolve_depth
     resolving_type_node = s.resolving_type_node
-    c_module_global_names = s.c_module_global_names.copy()
-    c_shadow_seen_names = s.c_shadow_seen_names.copy()
     drop_escape_reason = s.drop_escape_reason
     drop_escape_memo = s.drop_escape_memo.copy()
     drop_escape_memo_reason = s.drop_escape_memo_reason.copy()

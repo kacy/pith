@@ -3,13 +3,11 @@
 from ast import get_node, unwrap_pub, unwrap_tail_match, collect_tail_match_exprs, binding_name
 from errors import Diagnostic
 from types import get_type_info, get_type_name, is_error_type, is_none_type
-from checker import c_generic_node_tids, c_struct_field_default_node
+from checker import c_struct_field_default_node
 from checker_guards import COLLECTION_MUTATORS, BYTE_BUFFER_MUTATORS, reassigned_field_of, guarded_segment, guarded_lock_key, guarded_type_key, global_guard_key_of, struct_field_guard_of, holds_shared_buffer_type, is_frozen_field, is_guarded_field, block_replaces
 from checker_tables import c_get_expr_type, field_write_key, is_runtime_buffer_type, parse_integer_string
-from program_graph import ProgramFns, is_live_fn, BUILTIN_RECEIVER_KINDS, STORING_METHODS, BYTE_BUFFER_MUTATOR_BUILTINS, LIST_MUTATOR_BUILTINS, NAMED_DECLS, resolve_call, implicit_calls, collect_function_values, collect_fn_function_values, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, param_for_arg, collect_subtree, slot_field_name
+from program_graph import ProgramFns, is_live_fn, BUILTIN_RECEIVER_KINDS, STORING_METHODS, BYTE_BUFFER_MUTATOR_BUILTINS, LIST_MUTATOR_BUILTINS, NAMED_DECLS, resolve_call, implicit_calls, collect_function_values, collect_fn_function_values, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, param_for_arg, collect_subtree, slot_field_name, node_typings, types_fit, fn_value_callee_tids
 
-# the kinds of type types_fit compares
-FITTED_KINDS := ",function,list,set,task,channel,optional,map,result,tuple,struct,enum,primitive,"
 HIGHER_ORDER_METHODS := ",map,filter,reduce,or_else,and_then,map_err,flat_map,find,sort_by,retain,for_each,"
 
 # ---------------------------------------------------------------
@@ -619,7 +617,7 @@ fn is_guarded_write(body: AliasBody, target: Int) -> Bool:
     return get_node(body.decl).kind != "program" and guarded_segment(target) != ""
 
 fn node_has_kind(idx: Int, kind: String) -> Bool:
-    for t in node_tids(idx):
+    for t in node_typings(idx):
         if get_type_info(t).kind == kind:
             return true
     return false
@@ -959,54 +957,6 @@ fn fn_value_targets(af: AliasFlow, idx: Int) -> List[Int]:
             out.push(d)
     return out
 
-# the function types a call through a function value calls: its callee's, or
-# for `h.run(x)` the type of the field `run`
-fn fn_value_callee_tids(idx: Int) -> List[Int]:
-    node := get_node(idx)
-    if node.kind == "call":
-        return node_tids(node.children[0])
-    mut out: List[Int] := []
-    for t in node_tids(node.children[0]):
-        info := get_type_info(t)
-        if info.kind == "struct":
-            for fname, fi in info.fields:
-                if fname == node.value and fi < info.field_types.len():
-                    out.push(info.field_types[fi])
-    return out
-
-# whether two types may be the same type. an unknown kind, such as a type
-# parameter, fits anything.
-fn types_fit(a: Int, b: Int) -> Bool:
-    if a == b or is_error_type(a) or is_error_type(b):
-        return true
-    ia := get_type_info(a)
-    ib := get_type_info(b)
-    if not FITTED_KINDS.contains("," + ia.kind + ",") or not FITTED_KINDS.contains("," + ib.kind + ","):
-        return true
-    if ia.kind != ib.kind:
-        return false
-    if ia.kind == "function":
-        if ia.param_types.len() != ib.param_types.len():
-            return false
-        for p, i in ia.param_types:
-            if not types_fit(p, ib.param_types[i]):
-                return false
-        return types_fit(ia.return_type, ib.return_type)
-    if ia.kind == "list" or ia.kind == "set" or ia.kind == "task" or ia.kind == "channel" or ia.kind == "optional":
-        return types_fit(ia.inner, ib.inner)
-    if ia.kind == "map":
-        return types_fit(ia.key_type, ib.key_type) and types_fit(ia.value_type, ib.value_type)
-    if ia.kind == "result":
-        return types_fit(ia.value_type, ib.value_type) and types_fit(ia.inner, ib.inner)
-    if ia.kind == "tuple":
-        if ia.elements.len() != ib.elements.len():
-            return false
-        for e, i in ia.elements:
-            if not types_fit(e, ib.elements[i]):
-                return false
-        return true
-    return get_type_name(a) == get_type_name(b)
-
 # the functions a "call" or an "fv_call" event may run
 fn event_targets(af: AliasFlow, ev: AliasEvent) -> List[Int]:
     if ev.kind == "fv_call":
@@ -1016,7 +966,7 @@ fn event_targets(af: AliasFlow, ev: AliasEvent) -> List[Int]:
 # the kind of type a node has in every typing the check gave it, or "" when
 # it has none or they differ
 fn receiver_kind(idx: Int) -> String:
-    tids := node_tids(idx)
+    tids := node_typings(idx)
     if tids.len() == 0:
         return ""
     kind := get_type_info(tids[0]).kind
@@ -1026,18 +976,10 @@ fn receiver_kind(idx: Int) -> String:
     return kind
 
 fn receiver_is_runtime_buffer(idx: Int) -> Bool:
-    for t in node_tids(idx):
+    for t in node_typings(idx):
         if is_runtime_buffer_type(t):
             return true
     return false
-
-# the types the check gave a node: the one it recorded, or for a node of a
-# generic body the one from each specialization it walked
-fn node_tids(idx: Int) -> List[Int]:
-    tid := c_get_expr_type(idx)
-    if not is_error_type(tid):
-        return [tid]
-    return c_generic_node_tids(idx)
 
 # whether a value of this type can hold a buffer another name reaches: a
 # collection, a value reaching one outside a guard block, or a value reaching
@@ -1053,7 +995,7 @@ fn type_shares(af: AliasFlow, tid: Int) -> Bool:
 
 # whether an expression may hold such a buffer: an untyped one may
 fn node_may_share(af: AliasFlow, idx: Int) -> Bool:
-    tids := node_tids(idx)
+    tids := node_typings(idx)
     if tids.len() == 0:
         return true
     for t in tids:
@@ -1064,7 +1006,7 @@ fn node_may_share(af: AliasFlow, idx: Int) -> Bool:
 # whether a container's elements hold no buffer at every type the node took,
 # so whatever it holds is a plain value
 fn content_safe(af: AliasFlow, idx: Int) -> Bool:
-    tids := node_tids(idx)
+    tids := node_typings(idx)
     if tids.len() == 0:
         return false
     for t in tids:
@@ -1151,7 +1093,7 @@ fn collect_roots(af: AliasFlow, idx: Int, r: Roots):
                 push_source(r.sources, af.opaque[d] + d.to_string())
                 return
         base := node.children[0]
-        for t in node_tids(base):
+        for t in node_typings(base):
             if get_type_info(t).kind == "struct":
                 if is_frozen_field(t, node.value):
                     push_source(r.sources, "z" + t.to_string() + "." + node.value)
@@ -1208,7 +1150,7 @@ fn is_callback_expr(idx: Int) -> Bool:
         return false
     if get_node(idx).kind == "lambda":
         return true
-    for t in node_tids(idx):
+    for t in node_typings(idx):
         if not is_error_type(t) and get_type_info(t).kind == "function":
             return true
     return false
@@ -1524,7 +1466,7 @@ fn fn_summary_is_readonly(s: AliasSummary) -> Bool:
     return true
 
 fn callback_returns_shared(af: AliasFlow, cb: Int) -> Bool:
-    tids := node_tids(cb)
+    tids := node_typings(cb)
     if tids.len() == 0:
         return true
     for t in tids:

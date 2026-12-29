@@ -11,7 +11,7 @@ from ir_metadata import ir_is_string_returning_method, ir_is_void_method, ir_met
 from ir_builder import ir_builder_clear_emitted_stores, ir_builder_has_emitted_store, ir_builder_mark_emitted_store, ir_emit, ir_label, ir_reg, ir_zero_reg
 from ir_state import IR_DEFER_RELEASE, ir_active_fn_bindings, ir_assigned_field_names, ir_borrowed_pat_binds, ir_boxed_enums, ir_break_stack, ir_current_func_returns_result, ir_defer_is_err, ir_defer_nodes, ir_emitting_main_body, ir_fn_arg_lambda_symbols, ir_func_result_ok_kinds, ir_func_returns, ir_generic_spec_fn_bindings, ir_generic_specialization_by_symbol, ir_generic_specialization_keys, ir_generic_specialization_names, ir_generic_specialization_subst_tids, ir_generic_specialization_type_lists, ir_getter_consumed_idx, ir_global_slot_names, ir_inflight_drop, ir_inflight_kinds, ir_inflight_loop_base_stack, ir_inflight_pop, ir_inflight_push, ir_inflight_regs, ir_kinded_rc_binds, ir_kinded_release_symbol, ir_lasting_field_receivers, ir_local_sym, ir_loop_head_depth, ir_loop_iter_kinds, ir_loop_iter_vars, ir_loop_var_slot, ir_locals_may_drop, ir_module_aliases, ir_module_count, ir_prepass_subject_tids, ir_rc_local_kinds, ir_rc_locals, ir_rc_prologue_captures, ir_result_arg_release_sigs, ir_result_unshare_sigs, ir_return_moved_names, ir_stack_closure_names, ir_stack_closure_regs, ir_stack_tuple_names, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_task_owner_locals, ir_threadlocal_kinds, ir_tuple_cascade_names, ir_tuple_cascade_sigs, ir_tuple_local_tid, ir_tuple_stack_cascade_sigs, ir_untracked_rc_binds, ir_var_regs, ir_weak_capture_names, ir_result_reg_funcs
 from ir_types import ir_checked_type, ir_is_declared_callable, ir_lookup_name_type, ir_rc_kind, ir_resolve_type_hint, ir_struct_field_default_node, ir_type_from_tid
-from ir_symbols import ResolvedCallee, ir_ident_callee, ir_is_generic_function_name, ir_plain_method_name, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node
+from ir_symbols import ResolvedCallee, ir_ident_callee, ir_imported_closure_slot_kind, ir_is_generic_function_name, ir_plain_method_name, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node
 from ir_primitives import ir_call_arg_expr_index, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_label, ir_emit_opt_shell_release, ir_emit_result_value_field, ir_kind_is_struct_header, ir_kinded_code, ir_kinded_release_slot, ir_kinded_tag_slot, ir_rc_release_enabled, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind, ir_string_release_reg
 from ir_match_emit import ir_match_pattern_allows_owned_pin, ir_match_pattern_keeps_subject_free, ir_match_tuple_element_kinds, ir_pattern_slot_kinds_for
 from ir_storage_emit import ir_begin_func_local_names, ir_begin_func_local_names_nodes, ir_emit_local_slot_load, ir_emit_name_load, ir_emit_name_store, ir_name_is_func_local, ir_name_is_threadlocal, ir_tls_key
@@ -306,7 +306,7 @@ pub fn ir_expr_is_borrowed(idx: Int) -> Bool:
                 return false
         # the optional extractions, `unwrap_or` and `.value()`, hand out an
         # owned count for every heap payload kind: either the freshly
-        # retained one ir_extraction_retains asks for, or (for a shell-only
+        # retained one ir_count_opt_payload takes, or (for a shell-only
         # subject) the count the shell's cleanup never releases. the
         # struct/list/... kinds already answered owned through the rc-kind
         # check above; this covers the string payload, which would otherwise
@@ -641,8 +641,9 @@ fn ir_runtime_getter_borrows_payload(emit_name: String) -> Bool:
 # `if let`, a `while let` or a match subject, `.value()`, `unwrap_or`, a test
 # against `none`) keeps borrowing, which is what keeps a loop of
 # `if let x = xs.get(i)` free of counts; that consumer marks the subject in
-# ir_getter_consumed_idx. a `T??` element is skipped: its inner shell goes
-# through the extraction rules in ir_shell_producer_transfers.
+# ir_getter_consumed_idx. a receiver that is pinned for the key's call is the
+# exception (`t.names.get(swap(t))`): the pin can hold the container's last
+# count, and it is released before the consumer runs.
 pub fn ir_owned_receiver_getter_payload_kind(idx: Int, emit_name: String) -> String:
     if not ir_runtime_getter_borrows_payload(emit_name):
         return ""
@@ -652,7 +653,7 @@ pub fn ir_owned_receiver_getter_payload_kind(idx: Int, emit_name: String) -> Str
     recv_idx := node.children[0]
     if ir_rc_kind(ir_infer_type(recv_idx)).len() == 0:
         return ""
-    if idx == ir_getter_consumed_idx and ir_expr_is_borrowed(recv_idx):
+    if idx == ir_getter_consumed_idx and ir_expr_is_borrowed(recv_idx) and not ir_read_pins_container(idx):
         return ""
     opt_tid := c_get_expr_type(idx)
     if opt_tid < 0 or get_type_info(opt_tid).kind != "optional":
@@ -764,7 +765,7 @@ fn ir_tuple_cascade_scan(body_idx: Int):
         # retained, because a retained count would have had no release. but
         # a returned Some owns its payload now, so the shell's release is
         # the balance and the extraction gate retains everywhere
-        # (ir_extraction_retains).
+        # (ir_count_opt_payload).
         if kind == "tuple" and not ir_var_regs.contains_key(name):
             if ir_tuple_local_tid.contains_key(name):
                 tid := ir_tuple_local_tid[name]
@@ -1105,7 +1106,7 @@ fn ir_collect_rc_binds_at(idx: Int, names: List[String], poisoned: List[String])
     # an `if let` / `while let` bare binding on an optional subject binds the
     # unwrapped payload the way a match arm does, and ir_emit_let_bindings
     # gives an rc payload its own count on the terms of the shared
-    # counted-extraction gate (ir_extraction_retains). track the name so the
+    # counted-extraction gate (ir_count_opt_payload). track the name so the
     # prologue zero-stores it and the exit cleanup releases it (or a return
     # transfers it), under the same name-conflict poisoning as every other
     # owned local.
@@ -1275,6 +1276,17 @@ pub fn ir_match_arm_part_may_drop(part_idx: Int, subj_idx: Int) -> Bool:
         if ir_name_is_func_local(subj.value) or ir_loop_var_slot(subj.value).len() > 0:
             return ir_subtree_assigns_name(part_idx, subj.value) or ir_subtree_binds_name(part_idx, subj.value)
     return not ir_subtree_keeps_storage(part_idx, -1, -1)
+
+## whether the getter that the match `node` reads has to build an optional that owns its
+## payload. the arms after a guard read the payload again, and the guard may drop the
+## container, or a key did.
+pub fn ir_match_guard_needs_shell(node: Node) -> Bool:
+    for i in 1..node.children.len():
+        for part in get_node(node.children[i]).children:
+            if node_kind(part) == "guard":
+                if ir_match_arm_part_may_drop(part, node.children[0]) or ir_read_pins_container(node.children[0]):
+                    return true
+    return false
 
 # params are borrows: the caller keeps its count alive for the whole call,
 # so an unmodified string param needs no rc traffic at all. a param the
@@ -2734,7 +2746,7 @@ pub fn ir_release_owned_field_receiver(recv_idx: Int, obj_r: Int, field_r: Int, 
 # true for a `.value()` whose extraction the emitter could not count. a
 # provable optional receiver routes through the value arm of
 # ir_emit_typed_receiver_method, which hands the payload out with a count of
-# its own (ir_extraction_retains), so those are ordinary owned temporaries and
+# its own (ir_count_opt_payload), so those are ordinary owned temporaries and
 # an owned-receiver release balances the count the extract took. where the
 # receiver's type is unprovable that arm never fires, no retain is emitted, and
 # the value is still the uncounted view it always was: releasing it would drop
@@ -2923,7 +2935,8 @@ fn ir_expr_is_named_function_value(idx: Int) -> Bool:
         expr_tid := c_get_expr_type(idx)
         if expr_tid < 0 or get_type_info(expr_tid).kind != "function":
             return false
-        return ir_resolve_static_callee(idx).name.len() > 0
+        name := ir_resolve_static_callee(idx).name
+        return name.len() > 0 and ir_imported_closure_slot_kind(name).len() == 0
     return false
 
 # whether any deferred statement in scope will execute at this exit edge.
@@ -2950,22 +2963,21 @@ pub fn ir_index_reads_owned_element(idx: Int) -> Bool:
     node := get_node(idx)
     if node.children.len() == 0 or ir_expr_is_fresh_string_index(idx):
         return false
-    if not ir_index_container_is_owned_temp(node.children[0]) and not ir_index_read_is_pinned(idx):
+    if not ir_index_container_is_owned_temp(node.children[0]) and not ir_read_pins_container(idx):
         return false
     return ir_rc_kind(ir_infer_type(idx)).len() > 0
 
-# true when an index read pins its container around a key that could drop it
-# (`o.items[shrink(o)]`, ir_emit_index_expr). the element then takes a count
-# of its own before the pin goes, so it arrives owned too; called borrowed, a
-# consumer that only read it left that count behind. the two checks are the
-# ones the emitter makes when it pins.
-fn ir_index_read_is_pinned(idx: Int) -> Bool:
+# true when an index read or a getter pins its container around a key that
+# could drop it (`o.items[shrink(o)]`, `o.items.get(shrink(o))`). what is read
+# then takes a count of its own before the pin goes, so it arrives owned too;
+# called borrowed, a consumer that only read it left that count behind. the
+# two checks are the ones the emitter makes when it pins.
+fn ir_read_pins_container(idx: Int) -> Bool:
     node := get_node(idx)
-    if node.children.len() < 2:
-        return false
-    if ir_subtree_keeps_storage(node.children[1], -1, -1):
-        return false
-    return ir_arg_pin_kind(node.children[0]).len() > 0
+    for i in 1..node.children.len():
+        if not ir_subtree_keeps_storage(node.children[i], -1, -1):
+            return ir_arg_pin_kind(node.children[0]).len() > 0
+    return false
 
 # an index key computed in place (`m[a.to_string() + ":" + b.to_string()]`)
 # arrives owned and nothing keeps it. a lookup reads the key and stores
@@ -3179,29 +3191,6 @@ pub fn ir_optional_subject_is_owned(idx: Int) -> Bool:
     # shell still holds: the over-release shape this predicate's siblings
     # already carve out.
     return not ir_value_extraction_is_uncounted(idx)
-
-# whether an extraction out of the optional `subject_idx` must take its own
-# count on the payload it hands out. every extraction spelling (`.value()`,
-# `unwrap_or`, and an `if let` / `while let` binding) answers through here,
-# so a consumer that treats a heap-kind extraction as owned never strips a
-# count the subject still claims. a fresh subject's shell is freed right after the extract, so the
-# payload must outlive it; a parameter, field or element subject keeps its
-# count with its owner (the caller, the shell's destructor, the container);
-# a widened or returned shell releases the payload through its
-# `__opt_dtor_<kind>`; and a cascade-eligible local's count is released by
-# its cascade.
-#
-# a cascade-rejected local used to be the one subject that transferred: its
-# cleanup released the shell alone, so a retained count had no release. that
-# ended when a returned Some took ownership of its payload. the shell's own
-# release now drops what it holds, so the retain balances there too, and the
-# transfer's two failure modes went with it (the double-extraction
-# unsoundness, and a rebind reading a Some-flagged shell whose payload the
-# transfer had walked off with). the residue is a shell a runtime call built
-# around a transferred count with no destructor bound to a rejected name:
-# its inner count now leaks: bounded, and in the safe direction.
-pub fn ir_extraction_retains(subject_idx: Int, inner_kind: String, owns_subject: Bool) -> Bool:
-    return inner_kind.len() > 0
 
 # whether an owned `if let` subject can be released as soon as the binding
 # takes its count. a tuple payload (an inner optional shell) is an uncounted

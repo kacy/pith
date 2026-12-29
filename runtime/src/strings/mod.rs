@@ -13,7 +13,7 @@ pub use multi_search::*;
 pub use search::*;
 
 use crate::collections::list::PithList;
-use crate::ffi_util::{with_cstr_bytes, with_cstr_bytes2, with_cstr_str2};
+use crate::ffi_util::{with_cstr_bytes, with_cstr_bytes2};
 
 /// The byte length of a cstring: read from the 16-byte header when it has one,
 /// counted to the NUL otherwise.
@@ -469,21 +469,24 @@ pub unsafe extern "C" fn pith_cstring_is_empty(s: *const i8) -> i64 {
 }
 
 #[inline(always)]
-fn last_index_of_impl(h: &str, n: &str) -> i64 {
-    match h.rfind(n) {
-        Some(idx) => idx as i64,
-        None => -1,
+fn last_index_of_impl(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    match (std::str::from_utf8(haystack), std::str::from_utf8(needle)) {
+        // the search of `str` is much faster, but takes nothing that isn't UTF-8
+        (Ok(text), Ok(part)) => text.rfind(part),
+        _ if needle.is_empty() => Some(haystack.len()),
+        _ => haystack.windows(needle.len()).rposition(|bytes| bytes == needle),
     }
 }
 
-/// Find last index of needle in haystack, returns -1 if not found
+/// Byte offset of the last occurrence of needle in haystack, or -1. An empty needle is found
+/// at the end.
 ///
 /// # Safety
 /// Both arguments must be valid null-terminated C strings
 #[no_mangle]
 pub unsafe extern "C" fn pith_cstring_last_index_of(haystack: *const i8, needle: *const i8) -> i64 {
     // SAFETY: Both arguments are null or valid null-terminated C strings.
-    unsafe { with_cstr_str2(haystack, needle, last_index_of_impl) }.unwrap_or(-1)
+    unsafe { with_cstr_bytes2(haystack, needle, last_index_of_impl) }.flatten().map_or(-1, |at| at as i64)
 }
 
 #[cfg(test)]
@@ -506,6 +509,17 @@ mod tests {
                 -1
             );
         }
+    }
+
+    #[test]
+    fn the_last_place_of_a_text_next_to_bytes_that_are_not_utf8() {
+        let last = |text: &[u8], part: &[u8]| last_index_of_impl(text, part);
+        assert_eq!(last(b"a.\xff.\xe9", b"."), Some(3));
+        assert_eq!(last(b"\xff\xfe\xff", b"\xff"), Some(2));
+        assert_eq!(last(b"\xff\xfe\xff", b"\xff\xfe"), Some(0));
+        assert_eq!(last(b"\xff", b""), Some(1));
+        assert_eq!(last(b"\xff", b"\xff\xff"), None);
+        assert_eq!(last("é.é".as_bytes(), "é".as_bytes()), Some(3));
     }
 
     fn replace(text: &str, from: &str, to: &str) -> String {

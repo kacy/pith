@@ -177,15 +177,16 @@ fn generate_ownership_table(
     fs::write(out_dir.join("runtime_ownership.txt"), text.join("\n")).map_err(|e| e.to_string())
 }
 
-// `-`, `own` or `borrow:N`
+// `-`, `own`, `borrow:N` or `shell:N`
 fn check_result_token(text: &str, nparams: usize) -> Result<(), String> {
     if text == "-" || text == "own" {
         return Ok(());
     }
-    match text.strip_prefix("borrow:").and_then(|n| n.parse::<usize>().ok()) {
+    let argument = text.strip_prefix("borrow:").or_else(|| text.strip_prefix("shell:"));
+    match argument.and_then(|n| n.parse::<usize>().ok()) {
         Some(n) if n < nparams => Ok(()),
         Some(n) => Err(format!("result borrows from argument {n}, but there are {nparams}")),
-        None => Err(format!("unknown result token '{text}'; use -, own or borrow:N, optionally after pair:")),
+        None => Err(format!("unknown result token '{text}'; use -, own, borrow:N or shell:N, optionally after pair:")),
     }
 }
 

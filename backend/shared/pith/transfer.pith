@@ -191,6 +191,8 @@ impl Transfer:
         is_one := self.constant(other) == "1"
         if not is_one and self.constant(other) != "0":
             return
+        if let known = state.null_tests.get(register):
+            state.null_tests[target] = NullTest(object: known.object, is_there: known.is_there == (is_equal == is_one))
         if let known = state.tag_tests.get(register):
             state.tag_tests[target] = TagTest(object: known.object, tag: if is_equal == is_one: known.tag else: inverted(known.tag))
         if is_equal and is_one:
@@ -456,7 +458,7 @@ impl Transfer:
 
     fn owned_result(call: Call) -> String:
         if call.kind == "unknown" and not self.check.counted_registers.contains(call.result):
-            return UNKNOWN
+            return if is_scalar(self.check.function.kinds.get(call.result).unwrap_or("")): PLAIN else: UNKNOWN
         is_counted := call.kind == "unknown" or has_count(call.kind)
         return if is_counted: self.new_object(call.result, 1) else: PLAIN
 
@@ -488,7 +490,7 @@ impl Transfer:
         if is_scalar(call.kind):
             return PLAIN
         match result:
-            ResultValue.Owned => return if call.kind == "unknown": self.owned_result(call) else: self.new_object(call.result, 1)
+            ResultValue.Owned | ResultValue.Shell(_) => return if call.kind == "unknown": self.owned_result(call) else: self.new_object(call.result, 1)
             ResultValue.Plain => return if has_count(call.kind): self.new_object(call.result, 0) else: PLAIN
             ResultValue.Borrowed(_) =>
                 # the container that it was borrowed from has a count of it too
@@ -522,7 +524,8 @@ impl Transfer:
             return 0
         object := self.new_object(call.result, if is_borrowed: 0 else: 1)
         self.set(call.result, object)
-        if is_receive or is_counted and has_plain_error:
+        # a getter gives a null when it finds nothing, as a receive does
+        if is_receive or is_borrowed or is_counted and has_plain_error:
             self.state.null_tests[flag] = NullTest(object: object, is_there: true)
         elif not is_counted:
             # a plain payload has a count only when it is the error, and that has one

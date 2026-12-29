@@ -1,0 +1,189 @@
+# a document nests as deep as its decoder allows, and fails with an error beyond that, also on
+# the stack of a task. the reader of a struct with many fields used to need so much stack for
+# each level that 40 levels were too many, and a toml path or a config key had no limit.
+
+import std.config as config
+import std.json as json
+import std.toml as toml
+
+struct Wide:
+    pub f0: Int = 3
+    pub f1: String = "x"
+    pub f2: Float = 2.5
+    pub f3: Bool = true
+    pub f4: Int?
+    pub f5: String?
+    pub f6: List[Int] = []
+    pub f7: Map[String, Int] = {}
+    pub f8: Wide?
+    pub f9: List[Wide] = []
+    pub f10: Float?
+    pub f11: Map[String, Wide] = {}
+    pub f12: Int = 3
+    pub f13: String = "x"
+    pub f14: Float = 2.5
+    pub f15: Bool = true
+    pub f16: Int?
+    pub f17: String?
+    pub f18: List[Int] = []
+    pub f19: Map[String, Int] = {}
+    pub f20: Wide?
+    pub f21: List[Wide] = []
+    pub f22: Float?
+    pub f23: Map[String, Wide] = {}
+    pub f24: Int = 3
+    pub f25: String = "x"
+    pub f26: Float = 2.5
+    pub f27: Bool = true
+    pub f28: Int?
+    pub f29: String?
+    pub f30: List[Int] = []
+    pub f31: Map[String, Int] = {}
+    pub f32: Wide?
+    pub f33: List[Wide] = []
+    pub f34: Float?
+    pub f35: Map[String, Wide] = {}
+    pub f36: Int = 3
+    pub f37: String = "x"
+    pub f38: Float = 2.5
+    pub f39: Bool = true
+    pub f40: Int?
+    pub f41: String?
+    pub f42: List[Int] = []
+    pub f43: Map[String, Int] = {}
+    pub f44: Wide?
+    pub f45: List[Wide] = []
+    pub f46: Float?
+    pub f47: Map[String, Wide] = {}
+    pub f48: Int = 3
+    pub f49: String = "x"
+    pub f50: Float = 2.5
+    pub f51: Bool = true
+    pub f52: Int?
+    pub f53: String?
+    pub f54: List[Int] = []
+    pub f55: Map[String, Int] = {}
+    pub f56: Wide?
+    pub f57: List[Wide] = []
+    pub f58: Float?
+    pub f59: Map[String, Wide] = {}
+    pub f60: Int = 3
+    pub f61: String = "x"
+    pub f62: Float = 2.5
+    pub f63: Bool = true
+    pub f64: Int?
+    pub f65: String?
+    pub f66: List[Int] = []
+    pub f67: Map[String, Int] = {}
+    pub f68: Wide?
+    pub f69: List[Wide] = []
+    pub f70: Float?
+    pub f71: Map[String, Wide] = {}
+    pub f72: Int = 3
+    pub f73: String = "x"
+    pub f74: Float = 2.5
+    pub f75: Bool = true
+    pub f76: Int?
+    pub f77: String?
+    pub f78: List[Int] = []
+    pub f79: Map[String, Int] = {}
+    pub f80: Wide?
+    pub f81: List[Wide] = []
+    pub f82: Float?
+    pub f83: Map[String, Wide] = {}
+    pub f84: Int = 3
+    pub f85: String = "x"
+    pub f86: Float = 2.5
+    pub f87: Bool = true
+    pub f88: Int?
+    pub f89: String?
+    pub f90: List[Int] = []
+    pub f91: Map[String, Int] = {}
+    pub f92: Wide?
+    pub f93: List[Wide] = []
+    pub f94: Float?
+    pub f95: Map[String, Wide] = {}
+    pub f96: Int = 3
+    pub f97: String = "x"
+    pub f98: Float = 2.5
+    pub f99: Bool = true
+    pub f100: Int?
+    pub f101: String?
+    pub f102: List[Int] = []
+    pub f103: Map[String, Int] = {}
+    pub f104: Wide?
+    pub f105: List[Wide] = []
+    pub f106: Float?
+    pub f107: Map[String, Wide] = {}
+    pub f108: Int = 3
+    pub f109: String = "x"
+    pub f110: Float = 2.5
+    pub f111: Bool = true
+    pub f112: Int?
+    pub f113: String?
+    pub f114: List[Int] = []
+    pub f115: Map[String, Int] = {}
+    pub f116: Wide?
+    pub f117: List[Wide] = []
+    pub f118: Float?
+    pub f119: Map[String, Wide] = {}
+
+struct Node:
+    pub v: Int = 0
+    pub n: Node?
+
+fn depth(root: Node) -> Int:
+    mut count := 0
+    mut at := root
+    while let next = at.n:
+        count += 1
+        at = next
+    return count
+
+# an escape in a key, as in `key`, sends the decoder through nodes instead of the reader.
+fn wide(levels: Int, key: String) -> String:
+    decoded := json.decode_text[Wide]("\{\"{key}\":".repeat(levels) + "\{\}" + "\}".repeat(levels))
+    return if decoded.is_ok: "ok" else: "refused"
+
+fn json_nodes(levels: Int) -> String:
+    decoded := json.decode_text[Node]("\{\"n\":".repeat(levels) + "\{\}" + "\}".repeat(levels))
+    return if decoded.is_ok: "{depth(decoded.ok)}" else: "refused"
+
+fn toml_node(input: String) -> String:
+    decoded := toml.decode_text[Node](input)
+    return if decoded.is_ok: "{depth(decoded.ok)}" else: "refused: " + decoded.err.message
+
+fn toml_header(levels: Int) -> String:
+    return toml_node("[" + "n.".repeat(levels - 1) + "n]\nv = 1\n")
+
+fn toml_key(levels: Int) -> String:
+    return toml_node("n.".repeat(levels) + "v = 1\n")
+
+# half of the levels are in the header, and half in the key under it.
+fn toml_both(levels: Int) -> String:
+    half := "n.".repeat(levels / 2)
+    return toml_node("[{half.substring(0, half.len() - 1)}]\nv = 1\n{half}v = 1\n")
+
+fn toml_inline(levels: Int) -> String:
+    half := levels / 2
+    return toml_node("n.n = \{".repeat(half) + "v = 1" + "\}".repeat(half) + "\n")
+
+fn config_key(levels: Int) -> String:
+    decoded := config.from_json_typed[Node]("\{\"" + "n.".repeat(levels) + "v\":1\}")
+    return if decoded.is_ok: "{depth(decoded.ok)}" else: "refused: " + decoded.err.message
+
+fn main():
+    for levels in [2, 126, 127, 128, 130, 40000]:
+        print("wide {levels}: {await spawn wide(levels, "f8")} {await spawn wide(levels, "\\u00668")}")
+        print("json {levels}: {await spawn json_nodes(levels)}")
+        print("toml header {levels}: {await spawn toml_header(levels)}")
+        print("toml key {levels}: {await spawn toml_key(levels)}")
+        print("toml both {levels}: {await spawn toml_both(levels)}")
+        print("toml inline {levels}: {await spawn toml_inline(levels)}")
+        print("config {levels}: {await spawn config_key(levels)}")
+
+    # what came before a value does not make it deeper
+    mut input := ""
+    for i in 0..200:
+        input += "[h{i}.a]\nk.l = [[1], \{m.n = 1\}]\no.p = 1\n"
+    print("many tables: {toml.parse(input) >= 0}")

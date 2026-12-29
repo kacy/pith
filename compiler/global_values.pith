@@ -1,0 +1,59 @@
+# global_values.pith: how a module's globals get their first values. a plain literal is in
+# the program's data from the start, and code that runs before `main` builds any other
+# value. the emitter and the check of the order (init_order.pith) both ask here.
+
+from ast import Node, get_node
+from checker import c_argument_widens_to_optional, c_argument_widens_to_result, c_interface_coercion
+from ir_common import ir_collect_bind_parts
+from lexer import int_literal_value
+
+# the types whose values a use can hold in place of the global
+WORD_TYPES := {"Int", "Int8", "Int16", "Int32", "Int64", "UInt", "UInt8", "UInt16", "UInt32", "UInt64", "Bool"}
+
+# the literals that go into the program's data
+DATA_LITERALS := {"int_lit", "bool_lit", "true", "false", "string_lit", "string", "str_lit"}
+
+## whether a value is converted where it is stored: wrapped in an optional or a
+## result, or made an interface value. its own node says nothing about that, so
+## a literal here is not the value the target holds.
+pub fn is_converted_value(val_idx: Int) -> Bool:
+    return c_argument_widens_to_optional(val_idx) or c_argument_widens_to_result(val_idx) or c_interface_coercion(val_idx) >= 0
+
+## the decimal text of a global that is a constant, which each use holds in place of a
+## load: one of a number or a Bool that isn't `mut`. "" for any other global.
+pub fn constant_global_text(binding: Node) -> String:
+    if binding.value.contains(" mut"):
+        return ""
+    parts := ir_collect_bind_parts(binding)
+    if parts.val_idx < 0:
+        return ""
+    if parts.type_idx >= 0:
+        tn := get_node(parts.type_idx)
+        if tn.kind != "type" or not WORD_TYPES.contains(tn.value):
+            return ""
+    if is_converted_value(parts.val_idx):
+        return ""
+    val := get_node(parts.val_idx)
+    if val.kind == "int_lit":
+        return int_literal_value(val.value).to_string()
+    if val.kind == "bool_lit":
+        return if val.value == "true": "1" else: "0"
+    if val.kind == "true":
+        return "1"
+    if val.kind == "false":
+        return "0"
+    if val.kind == "unary" and val.value == "negate" and val.children.len() == 1:
+        inner := get_node(val.children[0])
+        if inner.kind == "int_lit":
+            return int_literal_value("-" + inner.value).to_string()
+    return ""
+
+## whether code has to run at startup to build a global's value. a call, an operator, a
+## list and a string with parts in it are such values, and so are a float and a negative
+## number, which the declaration of a global can't hold. so is a literal that the target
+## converts: `limit: Int? := 5` holds a Some(5).
+pub fn is_built_at_startup(binding: Node) -> Bool:
+    val_idx := ir_collect_bind_parts(binding).val_idx
+    if val_idx < 0:
+        return false
+    return is_converted_value(val_idx) or not DATA_LITERALS.contains(get_node(val_idx).kind)

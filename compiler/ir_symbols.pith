@@ -9,7 +9,7 @@ from checker import c_ident_is_shadowed_alias, decode_tid_list
 from types import get_type_info, get_type_name
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind
 from ir_common import ir_base_decl_name, ir_import_target_name, ir_global_storage_symbol, ir_module_default_alias, ir_push_string, ir_root_items
-from ir_state import ir_current_module_path, ir_layout_only_structs, ir_import_renames, ir_local_func_names, ir_local_sym, ir_module_aliases, ir_import_declared_functions, ir_import_declared_globals, ir_import_mutable_global_symbols, ir_global_slot_names, ir_global_map_value_types, ir_record_global_type, ir_struct_names, ir_enum_variant_lists, ir_interface_decl_index, ir_func_returns, ir_active_generic_params, ir_active_generic_concrete_types, ir_active_generic_module_path, ir_current_impl_subst_params, ir_generic_decl_indices, ir_generic_decl_module_paths, ir_generic_specialization_keys, ir_generic_specialization_names, ir_generic_specialization_type_lists, ir_generic_method_owners, ir_generic_method_owner_param_counts, ir_generic_specialization_by_symbol, ir_generic_specialization_subst_tids
+from ir_state import ir_current_module_path, ir_layout_only_structs, ir_import_renames, ir_local_func_names, ir_local_sym, ir_module_aliases, ir_import_declared_functions, ir_import_declared_globals, ir_import_mutable_global_symbols, ir_threadlocal_slots, ir_tls_key_in, ir_global_slot_names, ir_global_map_value_types, ir_record_global_type, ir_struct_names, ir_enum_variant_lists, ir_interface_decl_index, ir_func_returns, ir_active_generic_params, ir_active_generic_concrete_types, ir_active_generic_module_path, ir_current_impl_subst_params, ir_generic_decl_indices, ir_generic_decl_module_paths, ir_generic_specialization_keys, ir_generic_specialization_names, ir_generic_specialization_type_lists, ir_generic_method_owners, ir_generic_method_owner_param_counts, ir_generic_specialization_by_symbol, ir_generic_specialization_subst_tids
 from ir_types import ir_is_int_primitive_name, ir_resolve_plain_type_node, ir_resolve_type_hint, ir_resolve_result_type_kind, ir_type_from_tid
 
 # ===========================================================================
@@ -32,16 +32,36 @@ pub fn ir_import_declares_function(module_path: String, name: String) -> Bool:
 pub fn ir_import_declares_global(module_path: String, name: String) -> Bool:
     return ir_import_declared_globals.contains_key(ir_import_key(module_path, name))
 
+## the name an imported module's global is read and written under: its storage symbol, or a
+## threadlocal's key (ir_tls_key). "" when the module declares no such global.
+pub fn ir_import_global_name(module_path: String, name: String) -> String:
+    key := ir_tls_key_in(module_path, name)
+    if ir_threadlocal_slots.contains_key(key):
+        return key
+    if ir_import_declares_global(module_path, name):
+        return ir_import_target_name(module_path, ir_global_storage_symbol(name))
+    return ""
+
+## how a call through the value of an imported global finds the closure: "tls" for a
+## threadlocal, "global" for any other, "" when `name` (ir_import_global_name) is no global.
+pub fn ir_imported_closure_slot_kind(name: String) -> String:
+    if ir_threadlocal_slots.contains_key(name):
+        return "tls"
+    return if name.contains("___g_"): "global" else: ""
+
+# the name for `member` of an imported module: a function's symbol, a global's name, or
+# `member` itself.
+fn ir_import_member_name(module_path: String, member: String) -> String:
+    if ir_import_declares_function(module_path, member):
+        return ir_import_target_name(module_path, member)
+    global_name := ir_import_global_name(module_path, member)
+    return if global_name.len() > 0: global_name else: member
+
 ## IR symbol for `alias.member`, or "" when `alias` is not a known module alias.
 pub fn ir_module_alias_member_name(alias: String, member: String) -> String:
     if not ir_module_aliases.contains_key(alias):
         return ""
-    module_path := ir_module_aliases[alias]
-    if ir_import_declares_function(module_path, member):
-        return ir_import_target_name(module_path, member)
-    if ir_import_declares_global(module_path, member):
-        return ir_import_target_name(module_path, ir_global_storage_symbol(member))
-    return member
+    return ir_import_member_name(ir_module_aliases[alias], member)
 
 ## method name with any leading "." stripped.
 pub fn ir_plain_method_name(name: String) -> String:
@@ -144,13 +164,20 @@ pub fn ir_collect_preloaded_root_metadata(root_idx: Int, module_path: String):
         if ir_is_fn_decl_kind(node.kind):
             ir_import_declared_functions.insert(module_path + "." + ir_base_decl_name(node.value), true)
         elif ir_is_binding_kind(node.kind):
-            ir_import_declared_globals.insert(module_path + "." + ir_binding_name(node), true)
-            if node.value.contains(" mut"):
-                ir_import_mutable_global_symbols.insert(ir_import_target_name(module_path, ir_global_storage_symbol(ir_binding_name(node))), true)
-            ir_record_imported_global_kind(node)
+            ir_collect_preloaded_global(item_idx, module_path)
+        elif node.kind == "threadlocal" and node.children.len() > 0:
+            ir_collect_preloaded_global(node.children[0], module_path)
 
-## record an imported global's type kind so empty literals keep the right container flavor.
-pub fn ir_record_imported_global_kind(node: Node):
+fn ir_collect_preloaded_global(decl_idx: Int, module_path: String):
+    decl := get_node(decl_idx)
+    name := ir_binding_name(decl)
+    ir_import_declared_globals.insert(ir_import_key(module_path, name), decl_idx)
+    if decl.value.contains(" mut"):
+        ir_import_mutable_global_symbols.insert(ir_import_global_name(module_path, name), true)
+
+# record the type kind of a global imported by name so empty literals keep the right
+# container flavor.
+fn ir_record_imported_global_kind(node: Node):
     gname := ir_binding_name(node)
     for gc in node.children:
         gcn := get_node(gc)
@@ -191,12 +218,11 @@ pub fn ir_collect_from_import_renames(value: String):
         if i < aliases.len() and aliases[i].len() > 0:
             ir_module_aliases.insert(from_import_alias_receiver(aliases[i]), mod_path)
         elif iname.len() > 0:
-            mut renamed := iname
-            if ir_import_declares_function(mod_path, iname):
-                renamed = ir_import_target_name(mod_path, iname)
-            elif ir_import_declares_global(mod_path, iname):
-                renamed = ir_import_target_name(mod_path, ir_global_storage_symbol(iname))
-            ir_import_renames.insert(iname, renamed)
+            ir_import_renames.insert(iname, ir_import_member_name(mod_path, iname))
+            # the tables of types hold what this module's own names mean, so the imports of a
+            # generic body from another module stay out of them
+            if ir_active_generic_module_path.len() == 0 and ir_import_declares_global(mod_path, iname):
+                ir_record_imported_global_kind(get_node(ir_import_declared_globals[ir_import_key(mod_path, iname)]))
 
 ## resolve a type annotation AST node to an emission kind, honoring active generic substitution.
 pub fn ir_resolve_type_node(type_idx: Int) -> String:

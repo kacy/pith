@@ -1,0 +1,458 @@
+# global_order.pith: E329, a global that is used before it has a value.
+#
+# a program builds its globals one at a time before `main` runs: module by module in the
+# driver's startup_order, and in a module from top to bottom. the checker refuses an
+# initializer that names a later global. but a function below that global may use it, and an
+# initializer above the global may call the function. so this pass follows what each
+# initializer runs, and refuses one that can get to a global without a value.
+#
+# it follows
+# - a call of a function or a method, a `next()` or a `show()` that the lowering calls, and
+#   the default of a field that a struct is built without
+# - a task that is spawned, which may run at once
+# - a `threadlocal`, which is built where a task first uses it, as part of that use. a store
+#   is one, since it releases the value that was there
+# - a call of a function value: a value that is a parameter is followed to the calls of the
+#   function, and any other may be each function value of its type that has been taken by then
+# - a call through an interface: the method of each type that has had a value by then
+# a function that is only stored, in a table of handlers for example, does not run.
+#
+# a literal is in the program from the start (global_values.pith), so its global is never early.
+
+from ast import Node, binding_name, extern_library, get_node, unwrap_pub
+from checker import c_struct_field_default_node, c_user_method
+from checker_tables import interface_value_implementers
+from driver import startup_order
+from errors import Diagnostic
+from global_values import constant_global_text, is_built_at_startup
+from ir_common import ir_collect_bind_parts
+from program_graph import BUILTIN_RECEIVER_KINDS, ProgramFns, STORING_METHODS, arg_value, calls_function_value, fn_value_callee_tids, interface_receiver, named_functions, node_typings, param_for_arg, struct_literal_tids, typed_targets, types_fit
+from types import get_type_info
+
+# a piece of code that runs as a whole, known by its node: a function, a closure, a global's
+# binding for its initializer, or the default of a field. `calls` has the bodies that it runs
+# and `globals` the globals that it uses, each with where. `open_calls` has the calls that
+# don't say which function they run, and `values` the closures and functions that it takes as
+# values.
+struct Body:
+    calls: List[(Int, Int)] = []
+    globals: List[(Int, Int)] = []
+    open_calls: List[Int] = []
+    values: List[(Int, Int)] = []
+
+struct GlobalOrder:
+    fns: ProgramFns
+    files: List[String]
+    # each global that is built at startup, with its place in the order, and the threadlocals
+    places: Map[Int, Int] = {}
+    lazy: Set[Int] = {}
+    # the module of each body, and of each global
+    module_of: Map[Int, Int] = {}
+    bodies: Map[Int, Body] = {}
+    # the function or closure that each parameter belongs to
+    owners: Map[Int, Int] = {}
+    # the bodies that the initializers so far run, and what they leave for later ones: the
+    # calls of each body, the function values in the order they are taken, with their types, and
+    # the types that have a value. a map or a set has another order in each run, and an error
+    # has to say the same each time
+    met: List[Int] = []
+    is_met: Set[Int] = {}
+    calls_of: Map[Int, List[Int]] = {}
+    values: List[Int] = []
+    value_types: Map[Int, List[Int]] = {}
+    built_types: Set[Int] = {}
+    typed: Int = 0
+    # bodies that run no global that is still without a value, and none ever will be
+    settled: Set[Int] = {}
+    errors: List[Diagnostic] = []
+
+## the E329 errors of a program. `roots` has its modules, the entry first, and `files` their
+## files.
+pub fn global_order_errors(roots: List[Int], files: List[String], fns: ProgramFns) -> List[Diagnostic]:
+    order := GlobalOrder(fns: fns, files: files)
+    mut modules: Map[Int, Int] := {}
+    for root, i in roots:
+        modules.insert(root, i)
+    mut sequence := startup_order(roots.slice(1, roots.len()))
+    sequence.push(roots[0])
+    mut built: List[Int] := []
+    mut threadlocals: List[Int] := []
+    for root in sequence:
+        i := modules[root]
+        for child in get_node(root).children:
+            idx := unwrap_pub(child)
+            node := get_node(idx)
+            if node.kind == "binding":
+                order.module_of.insert(idx, i)
+                if is_built_at_startup(node):
+                    built.push(idx)
+                    # every use of a constant holds its value
+                    if constant_global_text(node) == "":
+                        order.places.insert(idx, built.len())
+            elif node.kind == "threadlocal" and node.children.len() > 0:
+                order.module_of.insert(node.children[0], i)
+                order.lazy.add(node.children[0])
+                threadlocals.push(node.children[0])
+            elif node.kind == "struct_decl":
+                for part in node.children:
+                    field := get_node(part)
+                    if field.kind == "field" and field.children.len() > 1:
+                        order.module_of.insert(field.children[1], i)
+    for binding, place in built:
+        check_initializer(order, binding, place + 1)
+    # a threadlocal that needs itself can't be built at any time. what was settled is about the
+    # other globals
+    order.settled.clear()
+    for binding in threadlocals:
+        check_initializer(order, binding, built.len() + 1)
+    return order.errors
+
+fn initializer(binding: Int) -> Int:
+    return ir_collect_bind_parts(get_node(binding)).val_idx
+
+# whether a body uses a global that has no value yet while the one at `place`, `binding`, is
+# built.
+fn is_early(order: GlobalOrder, used: Int, binding: Int, place: Int) -> Bool:
+    return used == binding or order.places.get_default(used, 0) >= place
+
+# follow everything that an initializer runs, nearest first, up to a global without a value.
+fn check_initializer(order: GlobalOrder, binding: Int, place: Int):
+    # each body that runs, with the one that runs it and where
+    mut ran_by: Map[Int, (Int, Int)] := {binding: (-1, -1)}
+    mut queue: List[Int] := [binding]
+    mut open_calls: List[(Int, Int)] := []
+    mut next := 0
+    while next < queue.len():
+        idx := queue[next]
+        next += 1
+        body := meet(order, idx)
+        for used, at in body.globals:
+            if is_early(order, used.0, binding, place):
+                report(order, binding, used, idx, ran_by)
+                return
+        for call in body.calls:
+            visit(order, call.0, idx, call.1, ran_by, queue)
+        for call in body.open_calls:
+            open_calls.push((call, idx))
+        # each function that these run can pass on or take more function values
+        mut has_grown := true
+        while has_grown and next == queue.len():
+            has_grown = false
+            for call in open_calls:
+                arguments := if names_callee(order, call.0): call.0 else: -1
+                for target in open_call_targets(order, call.0):
+                    if note_call(order, target, arguments):
+                        has_grown = true
+                    visit(order, target, call.1, call.0, ran_by, queue)
+    if open_calls.is_empty() and not order.lazy.contains(binding):
+        for idx in queue:
+            order.settled.add(idx)
+
+fn visit(order: GlobalOrder, target: Int, caller: Int, at: Int, ran_by: Map[Int, (Int, Int)], queue: List[Int]):
+    if not ran_by.contains_key(target) and not order.settled.contains(target):
+        ran_by.insert(target, (caller, at))
+        queue.push(target)
+
+# the body at `idx`, which an initializer runs. what it leaves for later ones is noted once.
+fn meet(order: GlobalOrder, idx: Int) -> Body:
+    if order.is_met.contains(idx):
+        return order.bodies[idx]
+    order.is_met.add(idx)
+    order.met.push(idx)
+    body := read_body(order, idx)
+    order.bodies.insert(idx, body)
+    for call in body.calls:
+        note_call(order, call.0, call.1)
+    for value in body.values:
+        if not order.value_types.contains_key(value.0):
+            order.values.push(value.0)
+        types := order.value_types.get_or_insert(value.0, [])
+        for tid in node_typings(value.1):
+            if not types.contains(tid):
+                types.push(tid)
+    return body
+
+# note a call that passes a function value, or -1 for a builtin that runs the target with
+# arguments of its own. returns whether it is new.
+fn note_call(order: GlobalOrder, target: Int, call: Int) -> Bool:
+    if call >= 0 and not passes_function(get_node(call)):
+        return false
+    calls := order.calls_of.get_or_insert(target, [])
+    if calls.contains(call):
+        return false
+    calls.push(call)
+    return true
+
+fn passes_function(call: Node) -> Bool:
+    if call.kind != "call" and call.kind != "method_call":
+        return false
+    for child, i in call.children:
+        if i > 0 and is_function(arg_value(child)):
+            return true
+    return false
+
+fn read_body(order: GlobalOrder, idx: Int) -> Body:
+    body := Body()
+    module := body_module(order, idx)
+    node := get_node(idx)
+    if node.kind != "fn_decl" and node.kind != "lambda":
+        read_code(order, if node.kind == "binding": initializer(idx) else: idx, module, body)
+        return body
+    for child in node.children:
+        kind := get_node(child).kind
+        if kind == "param":
+            order.owners.insert(child, idx)
+        elif kind == "body" or kind == "block":
+            read_code(order, child, module, body)
+    return body
+
+# add what the code at `idx` runs and uses to `body`.
+fn read_code(order: GlobalOrder, idx: Int, module: Int, body: Body):
+    node := get_node(idx)
+    kind := node.kind
+    # the bounds of a range in a pattern are constants
+    if node.children.is_empty() and kind != "ident" and kind != "struct_init" or kind == "pat_range":
+        return
+    if kind == "lambda":
+        order.module_of.insert(idx, module)
+        body.values.push((idx, idx))
+        return
+    if kind == "ident" or kind == "field_access":
+        read_name(order, idx, module, body)
+    elif kind == "call" or kind == "method_call" or kind == "struct_init" or kind == "for_stmt" or kind == "string_interp":
+        read_call(order, idx, node, module, body)
+    elif kind == "binary" and node.value == "pipe":
+        body.open_calls.push(idx)
+    for child, i in node.children:
+        # a function that is called by its name is not a value
+        if i > 0 or kind != "call" or not names_function(order, child):
+            read_code(order, child, module, body)
+
+fn definition(order: GlobalOrder, idx: Int) -> Int:
+    return order.fns.defs.get_default(idx, -1)
+
+fn names_function(order: GlobalOrder, idx: Int) -> Bool:
+    decl := definition(order, idx)
+    return decl >= 0 and get_node(decl).kind == "fn_decl"
+
+# a name: a global, a function as a value, or neither.
+fn read_name(order: GlobalOrder, idx: Int, module: Int, body: Body):
+    decl := definition(order, idx)
+    if order.places.contains_key(decl):
+        body.globals.push((decl, idx))
+    elif order.lazy.contains(decl):
+        body.globals.push((decl, idx))
+        body.calls.push((decl, idx))
+    elif is_function(idx):
+        for target in named_functions(idx, module, order.fns):
+            body.values.push((target, idx))
+
+fn is_function(idx: Int) -> Bool:
+    for tid in node_typings(idx):
+        if get_type_info(tid).kind == "function":
+            return true
+    return false
+
+# whether a call is of a function value or a method of an interface value, with the
+# arguments in the source.
+fn names_callee(order: GlobalOrder, idx: Int) -> Bool:
+    node := get_node(idx)
+    return calls_function_value(order.fns.defs, idx) or node.kind == "method_call" and interface_receiver(node.children[0]) >= 0
+
+fn read_call(order: GlobalOrder, idx: Int, node: Node, module: Int, body: Body):
+    if names_callee(order, idx):
+        body.open_calls.push(idx)
+        return
+    targets := typed_targets(idx, module, order.fns)
+    for target in targets:
+        body.calls.push((target, idx))
+        # code outside the program runs a function that it is given
+        if extern_library(get_node(target)) != "" and passes_function(node):
+            body.open_calls.push(idx)
+    if not targets.is_empty():
+        return
+    if runs_arguments(node):
+        body.open_calls.push(idx)
+    for value in omitted_defaults(idx, node):
+        if get_node(value).kind == "lambda":
+            body.values.push((value, value))
+        else:
+            body.calls.push((value, idx))
+
+# whether a call is of a builtin that runs a function it is given, as `names.map(shorten)`
+# does. a method that stores it doesn't.
+fn runs_arguments(node: Node) -> Bool:
+    if node.kind == "call" and get_node(node.children[0]).value == "isolate_call":
+        return true
+    if node.kind != "method_call" or STORING_METHODS.contains(",{node.value},") or node.value.ends_with("send"):
+        return false
+    for tid in node_typings(node.children[0]):
+        if BUILTIN_RECEIVER_KINDS.contains(",{get_type_info(tid).kind},"):
+            return passes_function(node)
+    return false
+
+# the defaults of the fields that a struct is built without.
+fn omitted_defaults(idx: Int, node: Node) -> List[Int]:
+    mut defaults: List[Int] := []
+    first := if node.kind == "struct_init": 0 else: 1
+    for tid in struct_literal_tids(idx):
+        info := get_type_info(tid)
+        for name, i in info.fields:
+            value := c_struct_field_default_node(info.name, name)
+            if value >= 0 and not is_given(node, name, i + first):
+                defaults.push(value)
+    return defaults
+
+# whether a call has an argument for a field, with its name or as the child at `at`.
+fn is_given(node: Node, name: String, at: Int) -> Bool:
+    for child, i in node.children:
+        arg := get_node(child)
+        label := if arg.kind == "arg": arg.value else: ""
+        if label == name or label == "" and i == at:
+            return true
+    return false
+
+# the bodies that a call may run when it doesn't say which: a function value's, or those of an
+# interface's method.
+fn open_call_targets(order: GlobalOrder, idx: Int) -> List[Int]:
+    node := get_node(idx)
+    mut targets: List[Int] := []
+    if node.kind == "method_call":
+        receiver := interface_receiver(node.children[0])
+        if receiver >= 0:
+            note_types(order)
+            for tid in interface_value_implementers(receiver):
+                method := c_user_method(tid, node.value)
+                if order.built_types.contains(tid) and method >= 0:
+                    targets.push(method)
+            # the types come from a map
+            return targets.sort()
+        if calls_function_value(order.fns.defs, idx):
+            add_values_of(order, fn_value_callee_tids(idx), targets)
+            return targets
+    elif node.kind == "binary" or calls_function_value(order.fns.defs, idx):
+        add_function_value(order, node.children[if node.kind == "binary": 1 else: 0], targets)
+        return targets
+    for child, i in node.children:
+        if i > 0 and is_function(arg_value(child)):
+            add_function_value(order, arg_value(child), targets)
+    return targets
+
+# add the bodies that a function value may be.
+fn add_function_value(order: GlobalOrder, idx: Int, out: List[Int]):
+    mut seen: Set[Int] := {}
+    mut found: List[Int] := []
+    if trace_value(order, idx, seen, found):
+        out.extend(found)
+    else:
+        add_values_of(order, node_typings(idx), out)
+
+# add each function value that has been taken and fits one of the types. the last one comes
+# first, since an error names the first that needs a global too early.
+fn add_values_of(order: GlobalOrder, tids: List[Int], out: List[Int]):
+    mut fitting: List[Int] := []
+    for value in order.values:
+        if fits_any(tids, order.value_types[value]):
+            fitting.push(value)
+    fitting.reverse()
+    out.extend(fitting)
+
+fn fits_any(tids: List[Int], types: List[Int]) -> Bool:
+    for tid in tids:
+        for taken in types:
+            if types_fit(tid, taken):
+                return true
+    return false
+
+# follow a function value back to the functions and closures that it can be. false when it
+# can also be something else.
+fn trace_value(order: GlobalOrder, expr: Int, seen: Set[Int], out: List[Int]) -> Bool:
+    idx := arg_value(expr)
+    if seen.contains(idx):
+        return true
+    seen.add(idx)
+    kind := get_node(idx).kind
+    if kind == "lambda":
+        out.push(idx)
+        return true
+    decl := definition(order, idx)
+    if decl < 0 or kind != "ident" and kind != "field_access":
+        return false
+    node := get_node(decl)
+    if node.kind == "fn_decl":
+        out.push(decl)
+        return true
+    if node.kind == "binding" and not node.value.contains(" mut"):
+        return trace_value(order, initializer(decl), seen, out)
+    if node.kind != "param":
+        return false
+    # a parameter: what each call passes
+    calls := order.calls_of.get_default(order.owners.get_default(decl, -1), [])
+    for call in calls:
+        value := if call >= 0: passed_value(call, decl, get_node(order.owners[decl])) else: -1
+        if value < 0 or not trace_value(order, value, seen, out):
+            return false
+    return not calls.is_empty()
+
+# the argument that a call passes for a parameter of `callee`, or -1.
+fn passed_value(call: Int, param: Int, callee: Node) -> Int:
+    params := callee.children.filter(fn(child: Int) => get_node(child).kind == "param")
+    for child, i in get_node(call).children:
+        if i > 0 and param_for_arg(params, child, i - 1) == param:
+            return child
+    return -1
+
+# note the types of the values in the bodies met since the last time.
+fn note_types(order: GlobalOrder):
+    while order.typed < order.met.len():
+        note_types_in(order, order.met[order.typed], true)
+        order.typed += 1
+
+fn note_types_in(order: GlobalOrder, idx: Int, is_body: Bool):
+    node := get_node(idx)
+    # a closure is a body of its own
+    if node.kind == "lambda" and not is_body:
+        return
+    for tid in node_typings(idx):
+        order.built_types.add(tid)
+    for child in node.children:
+        note_types_in(order, child, false)
+
+# the error for a global `used` that the body `last` uses too early.
+fn report(order: GlobalOrder, binding: Int, used: (Int, Int), last: Int, ran_by: Map[Int, (Int, Int)]):
+    name := binding_name(get_node(binding).value)
+    needed := binding_name(get_node(used.0).value)
+    mut steps: List[String] := []
+    mut idx := last
+    while ran_by[idx].0 >= 0:
+        steps.push(step_to(get_node(idx)))
+        idx = ran_by[idx].0
+    steps.reverse()
+    if steps.len() > 5:
+        steps = [steps[0], "{steps[1]}, ...", steps[steps.len() - 2], steps[steps.len() - 1]]
+    module := order.module_of[binding]
+    in_module := body_module(order, last)
+    line := get_node(used.1).line
+    steps.push("uses '{needed}' " + if in_module == module: "on line {line}" else: "in {order.files[in_module]}:{line}")
+    path := steps.join(", which ")
+    at := get_node(binding)
+    is_self := used.0 == binding
+    message := if is_self: "the initializer of '{name}' needs its own value: it {path}" else: "the initializer of '{name}' needs '{needed}', which has no value yet: it {path}"
+    mut fix := "move '{needed}' above '{name}'"
+    if is_self:
+        fix = "build the value without using '{name}'"
+    elif order.module_of[used.0] != module:
+        fix = "build '{name}' after the program has started, in a function that `main` calls"
+    order.errors.push(Diagnostic("error", "E329", message, order.files[module], at.name_line, at.name_col, fix))
+
+fn body_module(order: GlobalOrder, idx: Int) -> Int:
+    return order.fns.module_of.get_default(idx, order.module_of.get_default(idx, 0))
+
+fn step_to(body: Node) -> String:
+    if body.kind == "fn_decl":
+        return "calls {body.value}"
+    if body.kind == "lambda":
+        return "calls the closure on line {body.line}"
+    if body.kind == "binding":
+        return "builds '{binding_name(body.value)}'"
+    return "uses the default on line {body.line}"

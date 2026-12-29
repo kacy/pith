@@ -18,6 +18,7 @@
 extern "c":
     fn malloc(size: Int) -> Pointer
     fn free(memory: Pointer)
+    fn madvise(memory: Pointer, size: Int, advice: Int32) -> Int32
     fn memcmp(one: Pointer, other: Pointer, count: Int) -> Int32
     fn memcpy(to: Pointer, source: Pointer, count: Int) -> Pointer
     fn memset(memory: Pointer, byte: Int32, count: Int) -> Pointer
@@ -440,11 +441,23 @@ fn limit(count: Int) -> Int:
 fn memory_for(count: Int, size: Int) -> Int:
     return count * (size + 1) + 16
 
+# memory of this size gets pages of 2 MB. each search in a large table is on another page, and
+# the processor remembers the addresses of a limited number of them.
+LARGE := 4194304
+# this advice is linux's. other systems have none with its number, and refuse it.
+MADV_HUGEPAGE := 14
+# a multiple of each page size that linux has
+PAGE := 65536
+
 # new memory, as the address of the slots
 fn new_slots(count: Int, size: Int) -> Pointer:
-    memory := unsafe malloc(memory_for(count, size))
+    wanted := memory_for(count, size)
+    memory := unsafe malloc(wanted)
     if memory.is_null():
         unsafe pith_runtime_error(ALLOCATION_FAILED)
+    if wanted >= LARGE:
+        start := bit_and(memory.address() + PAGE - 1, -PAGE)
+        unsafe madvise(Pointer(start), memory.address() + wanted - start, Int32(MADV_HUGEPAGE))
     return memory.offset(count * size)
 
 # put the entries of `count` old slots into new ones. a longer text brings its hash, but for

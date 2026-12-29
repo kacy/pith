@@ -18,9 +18,9 @@
 # code does not follow it.
 
 from types import TypeInfo, ti_struct, ti_enum, ti_function, ti_optional, ti_result, ti_tuple, ti_list, ti_map, ti_task, add_type_info, set_type_info, register_type_name, register_qualified_type_name, lookup_type_id, lookup_qualified_type_id, lookup_entry_type_id, get_type_info, get_type_name, is_numeric_type, is_integer_type, is_error_type, is_none_type, initialize_type_table, TypeTableSnapshot, take_type_table_snapshot, restore_type_table_snapshot, TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, TID_ERR, TID_NONE, TID_POINTER, type_text
-from type_names import type_name_in, written_name
+from type_names import module_of_type, type_name_in, written_name
 from scope import reset_scope_arena, create_scope, binding_is_captured_past, define_binding, define_binding_at, lookup_binding, lookup_binding_index, lookup_binding_decl_node, binding_module_of_decl, lookup_binding_decl_node_in_module, binding_is_module_level, binding_is_local, set_binding_type_at, lookup_module_member, lookup_binding_index_preferring, binding_type_at, binding_decl_node_at, module_declared_top_level, set_defining_module, binding_mutable_at, get_scope_return_type, is_in_loop_scope, create_function_scope, create_loop_scope, ScopeSnapshot, take_scope_snapshot, restore_scope_snapshot
-from ast import Node, add_node, get_node, set_node_value, node_kind, node_value, node_child_count, node_child, append_node_child, rewrite_node, replace_node, discard_arm_values, from_import_names, from_import_name_aliases, from_import_alias_of, from_import_alias_receiver, unwrap_tail_match, binding_name, extern_library, is_variadic, strip_generic_params
+from ast import Node, add_node, get_node, set_node_value, node_kind, node_value, node_child_count, node_child, append_node_child, rewrite_node, replace_node, discard_arm_values, from_import_names, from_import_name_aliases, from_import_alias_of, from_import_alias_receiver, unwrap_tail_match, binding_name, extern_library, is_variadic, strip_generic_params, type_parameter_names, unwrap_pub
 from errors import Diagnostic, has_errors
 from lexer import int_literal_magnitude
 from checker_modules import module_generic_target_name, module_default_alias, module_import_target_name, split_qualified_name, split_variant_pattern_name
@@ -137,13 +137,10 @@ pub mut method_type_map: Map[String, Int] := {}
 # duplicate; the inherent+interface pair is std/io's deliberate
 # conformance idiom, so the two kinds are tracked independently.
 mut method_declared_kinds: Map[String, Bool] := {}
-# whether each module function was declared `pub`, keyed by its module-qualified
-# symbol. a call through a module alias consults this so a module's private
-# helpers stay private; without it every function in the shared name table was
-# reachable from anywhere.
-pub mut function_visibility_map: Map[String, Bool] := {}
-# the declarations of the globals without `pub`, which only their own module assigns.
-mut private_globals: Set[Int] := {}
+# whether each name at the top of a module was declared `pub`, keyed by its
+# module-qualified symbol. every module's names share one table, so an import and an
+# `alias.name` consult this to keep a module's private names private.
+mut name_visibility: Map[String, Bool] := {}
 # the type ids predeclare_types gave this module's structs and enums, by
 # declaration node.
 mut predeclared_type_ids: Map[Int, Int] := {}
@@ -327,8 +324,7 @@ pub fn initialize_checker(file_path: String):
     reset_equality_state()
     method_type_map.clear()
     method_declared_kinds.clear()
-    function_visibility_map.clear()
-    private_globals.clear()
+    name_visibility.clear()
     struct_field_default_nodes.clear()
     predeclared_type_ids.clear()
     generic_declaration_map.clear()
@@ -533,7 +529,9 @@ pub fn process_import_aliases(root_idx: Int):
                                         declared = has_interface_declaration(imported_name)
                                     if declared == false:
                                         declared = lookup_type_id(imported_name) >= 0
-                                    if declared == false:
+                                    if not module_name_is_visible(mod_path, imported_name):
+                                        report_private_import(from_import_name_node(child, pi), imported_name, mod_path)
+                                    elif declared == false:
                                         report_error_with_fix_at(from_import_name_node(child, pi), "E246", "'" + imported_name + "' is not declared by module '" + mod_path + "'", "import it from the module that defines it")
                                     note_imported_name(from_import_name_node(child, pi), imported_name, mod_path)
                                 if pi < import_aliases.len() and import_aliases[pi].len() > 0:
@@ -738,6 +736,10 @@ fn resolve_type_by_module_basename(name: String) -> Int:
             if found >= 0:
                 return found
     return -1
+
+# whether `name` is a type parameter or an associated type of what is being checked.
+fn is_type_parameter(name: String) -> Bool:
+    return active_subst_params.contains(name) or active_assoc_bindings.contains_key(name) or suppress_unknown_type_for.contains_key(name)
 
 fn resolve_named_type(name: String) -> Int:
     # a generic body walked against concrete types: its type parameters
@@ -1048,7 +1050,11 @@ pub fn c_register_all(root_idx: Int):
     prev_reg := registering_pass_active
     registering_pass_active = true
     root := get_node(root_idx)
-    check_names_differ(root)
+    register_names(root)
+    for child in root.children:
+        # a global is checked with its value
+        if node_kind(unwrap_pub(child)) != "binding":
+            check_declared_type_names(child, [])
     predeclare_types(root)
     for child in root.children:
         register_top_level_declarations(child)
@@ -1061,8 +1067,9 @@ pub fn c_register_all(root_idx: Int):
 # the declarations at the top of a module that give something a name.
 NAMING_KINDS := {"fn_decl", "struct_decl", "enum_decl", "interface_decl", "type_alias", "binding"}
 
-# each name at the top of a module belongs to one declaration.
-fn check_names_differ(root: Node):
+# each name at the top of a module belongs to one declaration, and its `pub` decides who
+# else can use it.
+fn register_names(root: Node):
     mut lines: Map[String, Int] := {}
     for child in root.children:
         mut idx := child
@@ -1079,6 +1086,7 @@ fn check_names_differ(root: Node):
             report_error_at_name(idx, "E203", "duplicate definition of '{words[0]}', which line {line} defines too")
         else:
             lines.insert(words[0], node.name_line)
+            name_visibility.insert(module_generic_target_name(current_checker_module_path, words[0]), node_kind(child) == "pub")
 
 # give every plain struct and enum of the module its type id, with no fields
 # or variants yet, before any of them is registered. a field or a payload can
@@ -1125,24 +1133,24 @@ fn declared_type_id(node_idx: Int, info: TypeInfo) -> Int:
 fn register_top_level_declarations(node_idx: Int):
     node := get_node(node_idx)
     if node.kind == "pub":
-        register_declaration(node.children[0], true)
+        register_declaration(node.children[0])
     elif node.kind == "from_import":
         # imports not handled in single-file mode
         return
     elif node.kind == "import":
         return
     else:
-        register_declaration(node_idx, false)
+        register_declaration(node_idx)
 
-fn register_declaration(node_idx: Int, is_pub: Bool):
+fn register_declaration(node_idx: Int):
     node := get_node(node_idx)
     if node.kind == "threadlocal":
         # a threadlocal global is an ordinary module global to the checker; the
         # wrapper is only a storage marker the emitter reads.
-        register_declaration(node.children[0], is_pub)
+        register_declaration(node.children[0])
         return
     if node.kind == "fn_decl":
-        register_function_declaration(node_idx, node, is_pub)
+        register_function_declaration(node_idx, node)
     elif node.kind == "struct_decl":
         register_struct_declaration(node_idx, node)
     elif node.kind == "enum_decl":
@@ -1153,10 +1161,6 @@ fn register_declaration(node_idx: Int, is_pub: Bool):
         register_implementation_declaration(node_idx, node)
     elif node.kind == "type_alias":
         settle_waiting_alias(node.value)
-    elif node.kind == "binding":
-        # its type is worked out in pass 2
-        if not is_pub:
-            private_globals.add(node_idx)
     elif node.kind == "test_decl":
         # no names to register
         return
@@ -1165,18 +1169,77 @@ fn register_declaration(node_idx: Int, is_pub: Bool):
 # pass 1 — function declarations
 # ---------------------------------------------------------------
 
-# whether `name` may be called from outside `module_path`. a name the checker
-# never saw declared there is left alone: single-file mode registers nothing,
-# and the builtin std modules that get symbol-prefixed rather than
-# module-qualified are not in the table either. only a function it positively
-# knows is private is refused.
-fn module_function_is_visible(module_path: String, name: String) -> Bool:
-    if module_path == current_checker_module_path:
-        return true
-    key := module_generic_target_name(module_path, name)
-    if not function_visibility_map.contains_key(key):
-        return true
-    return function_visibility_map[key]
+# whether the module being checked may use the `name` of `module_path`. a name the
+# checker never saw declared there is left alone: single-file mode registers nothing,
+# and the functions of some std modules are builtins. only a name it positively knows
+# is private is refused.
+fn module_name_is_visible(module_path: String, name: String) -> Bool:
+    return module_path == current_checker_module_path or name_visibility.get_default(module_generic_target_name(module_path, name), true)
+
+# whether `module_path` declares `name` with `pub`.
+fn module_exports(module_path: String, name: String) -> Bool:
+    return name_visibility.get_default(module_generic_target_name(module_path, name), false)
+
+# E251 for `alias.name` when the module keeps `name` to itself. an import that gives such
+# a name another one has reported it already.
+fn refuse_private_member(at: Int, alias: String, name: String) -> Bool:
+    if module_name_is_visible(module_aliases[alias], name):
+        return false
+    if from_import_alias_of(alias) == none:
+        report_error_at(at, "E251", "'{name}' is not public in module '{alias}'")
+    return true
+
+# report each type in a declaration of the module that the module cannot name: one that its
+# own module keeps to itself, and one of another module that is not imported. `outer` holds
+# the type parameters and associated types around `idx`. a body is left to its own check.
+fn check_declared_type_names(idx: Int, outer: List[String]):
+    node := get_node(idx)
+    if (node.kind == "type" or node.kind == "generic_type") and not outer.contains(node.value):
+        refuse_type(idx, node.value)
+    if node.kind == "body" or node.children.is_empty():
+        return
+    declared := type_parameter_names(node)
+    mut parameters := outer
+    if not declared.is_empty():
+        parameters = outer.copy()
+        parameters.extend(declared)
+    for child in node.children:
+        check_declared_type_names(child, parameters)
+
+# the type written at `type_idx` in a body.
+fn resolve_written_type(type_idx: Int) -> Int:
+    check_declared_type_names(type_idx, [])
+    return resolve_type_implementation(type_idx)
+
+fn refuse_type(at: Int, name: String) -> Bool:
+    return refuse_private_type(at, name) or refuse_foreign_type(at, name)
+
+# E251 for `alias.Type`.
+fn refuse_private_type(at: Int, written: String) -> Bool:
+    parts := split_qualified_name(written)
+    return parts.1 != "" and module_aliases.contains_key(parts.0) and refuse_private_member(at, parts.0, parts.1)
+
+# E201 or E237 for the bare name of another module's type that no import brings here.
+fn refuse_foreign_type(at: Int, name: String) -> Bool:
+    home := module_of_type(name).unwrap_or(current_checker_module_path)
+    if home == current_checker_module_path or is_type_parameter(name) or current_module_imports_name(name):
+        return false
+    report_not_imported(at, name)
+    return true
+
+# a module that the current one imports with `*` and that keeps `name` to itself, or "".
+# a declaration of the current module and an import that brings the name win.
+fn private_wildcard_source(name: String) -> String:
+    sources := all_wildcard_import_sources.get_default(current_checker_module_path, [])
+    if sources.is_empty() or current_module_imports_name(name) or name_visibility.contains_key(module_generic_target_name(current_checker_module_path, name)):
+        return ""
+    for source in sources:
+        if not module_name_is_visible(source, name):
+            return source
+    return ""
+
+fn report_private_import(at: Int, name: String, module_path: String):
+    report_error_with_fix_at(at, "E237", "'{name}' is not public in module '{module_path}'", "declare it with 'pub' in that module")
 
 # the binding `alias.name` reaches inside the aliased module, or -1. a function is
 # filed under its module-qualified name, and the functions of some modules are
@@ -1196,10 +1259,8 @@ fn module_member_binding(module_path: String, name: String) -> Int:
     idx := lookup_module_member(name, module_path)
     return if binding_decl_node_at(idx) >= 0: idx else: -1
 
-fn register_function_declaration(node_idx: Int, node: Node, is_pub: Bool):
+fn register_function_declaration(node_idx: Int, node: Node):
     name := node.value
-    if current_checker_module_path.len() > 0:
-        function_visibility_map.insert(module_generic_target_name(current_checker_module_path, name), is_pub)
     if declaration_has_generic_params(node):
         register_generic_declaration(name, node_idx)
         return
@@ -4062,7 +4123,7 @@ fn check_binding_statement(node_idx: Int, scope_id: Int):
     # if 1 child -> no annotation, child is value
     if node.children.len() == 2:
         # has type annotation
-        annotated := resolve_type_implementation(node.children[0])
+        annotated := resolve_written_type(node.children[0])
         if is_error_type(annotated) == false:
             c_set_expr_type(node_idx, annotated)
         val_node := get_node(node.children[1])
@@ -4211,9 +4272,6 @@ fn check_global_target(target_idx: Int) -> Bool:
         return true
     if not declares_mutable(decl_idx):
         report_immutable(target_idx, decl_idx)
-        return false
-    if private_globals.contains(decl_idx):
-        report_error_with_fix_at(target_idx, "E251", "'{name}' is not public in module '{home}', so only that module can assign it", "declare it with 'pub', or assign it in a function of that module")
         return false
     return true
 
@@ -5115,13 +5173,10 @@ fn type_has_text(tid: Int, seen: Map[Int, Bool]) -> Bool:
 # identifier lookup
 # ---------------------------------------------------------------
 
-# true when the current module from-imported the name (from any
-# module) or wildcard-imports anything. name-level, deliberately loose:
-# it never rejects a genuine import, only names no import mentions.
+# true when the current module from-imported the name, or imports a module that exports it
+# with `*`.
 fn current_module_imports_name(name: String) -> Bool:
-    if all_wildcard_import_sources.contains_key(current_checker_module_path):
-        return true
-    return all_named_import_first_source.contains_key(current_checker_module_path + "\t" + name)
+    return from_import_source_module(name) != "" or wildcard_sources(name).len() > 0
 
 # the module a from-import in the current module names as the source of
 # `name`, or "". first matching entry wins; an aliased or wildcard import
@@ -5130,18 +5185,26 @@ fn from_import_source_module(name: String) -> String:
     key := current_checker_module_path + "\t" + name
     return all_named_import_first_source.get_default(key, "")
 
+# the modules that the current one imports with `*` and that export `name`.
+fn wildcard_sources(name: String) -> List[String]:
+    mut sources: List[String] := []
+    if all_wildcard_import_sources.contains_key(current_checker_module_path):
+        for source in all_wildcard_import_sources[current_checker_module_path]:
+            if module_exports(source, name):
+                sources.push(source)
+    return sources
+
 # the modules a bare `name` in the current module may come from by import:
-# the source of a from-import naming it, or else every module the current
-# one imports with `*`, unless it declares the name itself. an aliased import
+# the source of a from-import naming it, or else every module the current one
+# imports with `*` that exports it, unless it declares the name itself. an aliased import
 # contributes nothing, since its names are reached only through the alias.
 fn bare_name_import_sources(name: String) -> List[String]:
-    mut sources: List[String] := []
     named := from_import_source_module(name)
     if named.len() > 0:
-        sources.push(named)
-        return sources
-    if all_wildcard_import_sources.contains_key(current_checker_module_path) and lookup_binding_decl_node_in_module(0, name, current_checker_module_path) < 0:
-        sources.extend(all_wildcard_import_sources[current_checker_module_path])
+        return [named]
+    sources := wildcard_sources(name)
+    if sources.len() > 0 and lookup_binding_decl_node_in_module(0, name, current_checker_module_path) >= 0:
+        return []
     return sources
 
 # the builtins that take a raw pointer as an Int. the runtime checks the
@@ -5163,6 +5226,13 @@ fn is_program_generic(name: String) -> Bool:
     if not has_generic_declaration(name):
         return false
     return current_module_imports_name(name) or declaration_module(get_generic_declaration_index(name)) == current_checker_module_path
+
+# report a generic of another module that no import brings here.
+fn refuse_foreign_generic(at: Int, name: String) -> Bool:
+    if not has_generic_declaration(name) or is_program_generic(name):
+        return false
+    report_not_imported(at, name)
+    return true
 
 # E251 for a raw-handle builtin named outside std.bytes. a function the
 # program declares under the same name is its own and stays callable.
@@ -5266,6 +5336,10 @@ fn declares_mutable(decl_idx: Int) -> Bool:
     return decl_idx >= 0 and node_kind(decl_idx) == "binding" and node_value(decl_idx).contains(" mut")
 
 fn report_not_imported(node_idx: Int, name: String) -> Int:
+    hidden_in := private_wildcard_source(name)
+    if hidden_in != "":
+        report_private_import(node_idx, name, hidden_in)
+        return TID_ERR
     report_error_with_fix_at(node_idx, "E201", "'" + name + "' belongs to another module and is not imported here", "import it where it is defined")
     return TID_ERR
 
@@ -5686,10 +5760,12 @@ fn check_explicit_generic_callee_name(index_node: Node) -> String:
         return ""
     base_node := get_node(index_node.children[0])
     if base_node.kind == "ident":
+        refuse_foreign_generic(index_node.children[0], base_node.value)
         return base_node.value
     if base_node.kind == "field_access" and base_node.children.len() > 0:
         recv_node := get_node(base_node.children[0])
         if names_module_alias(base_node.children[0]):
+            refuse_private_member(index_node.children[0], recv_node.value, base_node.value)
             return module_generic_target_name(module_aliases[recv_node.value], base_node.value)
     return ""
 
@@ -5707,6 +5783,8 @@ fn check_explicit_generic_callee_name(index_node: Node) -> String:
 fn resolve_explicit_type_arg(type_arg_idx: Int) -> Int:
     type_arg := get_node(type_arg_idx)
     if type_arg.kind == "ident":
+        if refuse_foreign_type(type_arg_idx, type_arg.value):
+            return TID_ERR
         return resolve_named_type(type_arg.value)
     if type_arg.kind == "index":
         return resolve_explicit_generic_type_arg(type_arg)
@@ -5733,6 +5811,7 @@ fn resolve_explicit_type_arg(type_arg_idx: Int) -> Int:
     if type_arg.kind == "field_access" and type_arg.children.len() > 0:
         recv := get_node(type_arg.children[0])
         if recv.kind == "ident":
+            refuse_private_type(type_arg_idx, recv.value + "." + type_arg.value)
             return resolve_named_type(recv.value + "." + type_arg.value)
     if type_arg.kind == "tuple":
         if type_arg.children.len() == 0:
@@ -5746,7 +5825,7 @@ fn resolve_explicit_type_arg(type_arg_idx: Int) -> Int:
             elems.push(elem)
         return add_type_info(ti_tuple(elems))
     if is_type_node_kind(type_arg.kind):
-        return resolve_type_implementation(type_arg_idx)
+        return resolve_written_type(type_arg_idx)
     report_error_at(type_arg_idx, "E210", "type argument must be a type")
     return TID_ERR
 
@@ -5768,6 +5847,7 @@ fn resolve_explicit_generic_type_arg(type_arg: Node) -> Int:
     base_node := get_node(type_arg.children[0])
     mut base := ""
     if base_node.kind == "ident":
+        refuse_foreign_type(type_arg.children[0], base_node.value)
         base = resolve_imported_type_name(base_node.value)
     else:
         base = check_explicit_generic_callee_name(type_arg)
@@ -5940,6 +6020,8 @@ fn check_function_call(node: Node, scope_id: Int) -> Int:
         if struct_tid < 0:
             struct_tid = lookup_type_id(name)
         if struct_tid >= 0:
+            if refuse_foreign_type(callee_idx, name):
+                return TID_ERR
             info := get_type_info(struct_tid)
             if info.kind == "struct":
                 # opaque types (0 fields) with args use a constructor function
@@ -5974,8 +6056,8 @@ fn check_function_call(node: Node, scope_id: Int) -> Int:
             return check_function_call_expression(callee_idx, arg_indices, scope_id)
         # check if it's a generic declaration
         if has_generic_declaration(name):
-            if not is_program_generic(name):
-                return report_not_imported(callee_idx, name)
+            if refuse_foreign_generic(callee_idx, name):
+                return TID_ERR
             gdecl := get_node(get_generic_declaration_index(name))
             if gdecl.kind == "struct_decl":
                 return check_generic_struct_constructor(name, arg_indices, scope_id)
@@ -7276,7 +7358,7 @@ fn resolve_written_method_type_args(method_name: String, decl_idx: Int, method_p
     mut tids: List[Int] := []
     mut subst_map: Map[String, Int] := {}
     for type_idx, i in written:
-        tid := resolve_type_implementation(type_idx)
+        tid := resolve_written_type(type_idx)
         if is_error_type(tid):
             return empty
         tids.push(tid)
@@ -7475,9 +7557,11 @@ fn module_generic_enum_decl_index(recv_idx: Int) -> Int:
         return -1
     if not names_module_alias(recv.children[0]):
         return -1
-    key := module_generic_target_name(module_aliases[get_node(recv.children[0]).value], recv.value)
+    alias := node_value(recv.children[0])
+    key := module_generic_target_name(module_aliases[alias], recv.value)
     if not generic_declaration_map.contains_key(key):
         return -1
+    refuse_private_member(recv_idx, alias, recv.value)
     decl_idx := generic_declaration_map[key]
     if get_node(decl_idx).kind != "enum_decl":
         return -1
@@ -7498,6 +7582,8 @@ fn explicit_generic_enum_decl_index(recv_idx: Int) -> Int:
     else:
         decl_idx = module_generic_enum_decl_index(base_idx)
     if decl_idx >= 0 and get_node(decl_idx).kind == "enum_decl":
+        if base_node.kind == "ident":
+            refuse_foreign_generic(base_idx, base_node.value)
         return decl_idx
     return -1
 
@@ -7822,6 +7908,8 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
         recv_name := recv_node.value
         if names_module_alias(node.children[0]):
             module_path := module_aliases[recv_name]
+            if refuse_private_member(checker_current_node_index(), recv_name, method_name):
+                return TID_ERR
             # cross-module struct construction: `m.S(...)` where S is a struct
             # type the aliased module declares. resolve the type the same way the
             # same-module ident path does and build it, instead of falling through
@@ -7851,13 +7939,6 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
             if has_generic_declaration(method_name):
                 if get_node(get_generic_declaration_index(method_name)).kind == "struct_decl":
                     return check_generic_struct_constructor(method_name, arg_indices, scope_id)
-            # a function the aliased module declared without `pub` belongs to
-            # that module. the lookups below end in a bare-name fallback into
-            # the shared table, which used to reach a private helper and return
-            # a value the caller could not use.
-            if not module_function_is_visible(module_path, method_name):
-                report_error("E251", "'" + method_name + "' is not public in module '" + recv_name + "'")
-                return TID_ERR
             callee_idx := module_member_binding(module_path, method_name)
             callee_type := binding_type_at(callee_idx)
             if callee_type < 0:
@@ -7881,6 +7962,7 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
         gdecl_idx := get_generic_declaration_index(recv_node.value)
         gdecl := get_node(gdecl_idx)
         if gdecl.kind == "enum_decl":
+            refuse_foreign_generic(node.children[0], recv_node.value)
             if enum_decl_has_variant(gdecl, method_name):
                 return check_generic_enum_variant_construction(checker_current_node_index(), gdecl_idx, method_name, arg_indices, scope_id)
             if has_method_declaration(recv_node.value + "." + method_name) == false:
@@ -8430,7 +8512,7 @@ fn check_memory_access(node: Node, method: String, written_types: List[Int], arg
         return TID_ERR
     before := resolving_c_types
     resolving_c_types = true
-    tid := resolve_type_implementation(written_types[0])
+    tid := resolve_written_type(written_types[0])
     resolving_c_types = before
     if is_error_type(tid):
         return TID_ERR
@@ -8884,12 +8966,7 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
         if names_module_alias(obj_node_idx):
             module_path := module_aliases[obj_name]
             module_name := module_generic_target_name(module_path, field_name)
-            # a function the target module declared without `pub` is its own
-            # business. the lookup below ends in a bare-name fallback into the
-            # shared table, which used to reach a private helper and hand back
-            # a value the caller could not use.
-            if not module_function_is_visible(module_path, field_name):
-                report_error("E251", "'" + field_name + "' is not public in module '" + obj_name + "'")
+            if refuse_private_member(node_idx, obj_name, field_name):
                 return TID_ERR
             member_idx := module_member_binding(module_path, field_name)
             if member_idx >= 0:
@@ -8912,6 +8989,7 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
         gdecl_idx := get_generic_declaration_index(obj_node.value)
         gdecl := get_node(gdecl_idx)
         if gdecl.kind == "enum_decl":
+            refuse_foreign_generic(obj_node_idx, obj_node.value)
             if enum_decl_has_variant(gdecl, field_name) == false:
                 report_error_at_name(node_idx, "E212", obj_node.value + " has no variant '" + field_name + "'")
                 return TID_ERR
@@ -10008,6 +10086,8 @@ fn check_variant_pattern_match(pat_idx: Int, pat: Node, expected_type: Int, scop
     if parts.1.len() == 0:
         return
     variant_name := parts.1
+    # a pattern can name the type of its subject without an import
+    refuse_private_type(pat_idx, parts.0)
     target_type := pattern_subject_type(pat.kind, expected_type)
     type_name := pattern_type_name(parts.0, target_type)
     if type_name != parts.0:
@@ -10050,6 +10130,7 @@ fn check_variant_pattern_match(pat_idx: Int, pat: Node, expected_type: Int, scop
 # afterwards its children are one pattern for each field in order, with a wildcard
 # for a field that it leaves out.
 fn check_struct_pattern_match(pat_idx: Int, pat: Node, expected_type: Int, scope_id: Int):
+    refuse_private_type(pat_idx, pat.value)
     target_type := pattern_subject_type(pat.kind, expected_type)
     type_name := pattern_type_name(pat.value, target_type)
     struct_tid := pattern_named_type(type_name, target_type)
@@ -10162,7 +10243,7 @@ fn check_lambda_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
                 params.push(ptid)
                 define_binding_at(lambda_scope, cn.value, ptid, false, child)
             elif cn.children.len() > 0:
-                ptid := resolve_type_implementation(cn.children[0])
+                ptid := resolve_written_type(cn.children[0])
                 params.push(ptid)
                 pname := extract_binding_name(cn.value)
                 is_mut := cn.value.contains(" mut")
@@ -10172,7 +10253,7 @@ fn check_lambda_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
                 params.push(TID_ERR)
         elif cn.kind == "returns":
             if cn.children.len() > 0:
-                declared_return = resolve_type_implementation(cn.children[0])
+                declared_return = resolve_written_type(cn.children[0])
         else:
             body_idx = child
     # check body. the depth counter marks that names resolved in here cross a
@@ -10578,6 +10659,7 @@ fn check_tuple_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
 fn check_struct_initialization(node: Node, scope_id: Int) -> Int:
     # node.value contains the struct type name
     struct_name := node.value
+    refuse_type(checker_current_node_index(), struct_name)
     mut struct_tid := resolve_type_name_module_scoped(struct_name)
     if struct_tid < 0:
         struct_tid = lookup_type_id(struct_name)
@@ -11302,8 +11384,7 @@ pub struct CheckerSnapshot:
     pub current_scope: Int
     pub method_type_map: Map[String, Int]
     pub method_declared_kinds: Map[String, Bool]
-    pub function_visibility_map: Map[String, Bool]
-    pub private_globals: Set[Int]
+    pub name_visibility: Map[String, Bool]
     pub predeclared_type_ids: Map[Int, Int]
     pub struct_field_default_nodes: Map[String, Int]
     pub generic_declaration_map: Map[String, Int]
@@ -11386,8 +11467,7 @@ pub fn take_checker_snapshot() -> CheckerSnapshot:
         current_scope: current_scope,
         method_type_map: method_type_map.copy(),
         method_declared_kinds: method_declared_kinds.copy(),
-        function_visibility_map: function_visibility_map.copy(),
-        private_globals: private_globals.copy(),
+        name_visibility: name_visibility.copy(),
         predeclared_type_ids: predeclared_type_ids.copy(),
         struct_field_default_nodes: struct_field_default_nodes.copy(),
         generic_declaration_map: generic_declaration_map.copy(),
@@ -11471,8 +11551,7 @@ pub fn restore_checker_snapshot(s: CheckerSnapshot):
     current_scope = s.current_scope
     method_type_map = s.method_type_map.copy()
     method_declared_kinds = s.method_declared_kinds.copy()
-    function_visibility_map = s.function_visibility_map.copy()
-    private_globals = s.private_globals.copy()
+    name_visibility = s.name_visibility.copy()
     predeclared_type_ids = s.predeclared_type_ids.copy()
     struct_field_default_nodes = s.struct_field_default_nodes.copy()
     generic_declaration_map = s.generic_declaration_map.copy()

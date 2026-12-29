@@ -103,11 +103,11 @@ overwritten by later checks of the same node.
 
 A specialization is keyed by those recorded type arguments, and its symbol has
 their names in brackets: `first[Int]`, `nothing[CounterMsg]`, `walk[List[Int]]`,
-`first[optional[String]]`. Two type ids with the same spelling denote the same
-type, since optional and tuple types are not interned. The record exists for
-every generic call the checker resolves, including a bare call to a generic
-imported by name and the builtin spelling of `assert_eq`; the emitter has no type
-inference of its own. A call without a record stops the build with an internal
+`first[optional[String]]`. Optional and tuple types are not interned, so
+one type can have several ids, and all of them have the same spelling. The record
+exists for every generic call the checker resolves, including a bare call to a
+generic imported by name and the builtin spelling of `assert_eq`; the emitter has
+no type inference of its own. A call without a record stops the build with an internal
 error, because a body for guessed types would read memory as the wrong type.
 
 A specialization is emitted in the module whose code instantiates it, which

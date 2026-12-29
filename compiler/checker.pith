@@ -5034,6 +5034,7 @@ fn check_expression_implementation(node_idx: Int, scope_id: Int) -> Int:
         check_int_literal_range(node_idx, node.value, tid)
         return tid
     if node.kind == "float_lit":
+        check_float_literal_range(node_idx, node.value)
         return tid_float
     if node.kind == "string_lit":
         return tid_string
@@ -5644,6 +5645,12 @@ fn check_int_literal_range(at_idx: Int, text: String, tid: Int):
         report_error_with_fix_at(at_idx, "E319", message, "a whole number past 64 bits needs std.bigint")
     else:
         report_error_at(at_idx, "E319", message)
+
+# report a float literal that is too big for a Float, as parse_float refuses its text. one
+# too close to zero is zero.
+fn check_float_literal_range(at_idx: Int, text: String):
+    if parse_float(text).is_err:
+        report_error_at(at_idx, "E319", "the float literal {text} is outside the range of Float, -1.7976931348623157e308 to 1.7976931348623157e308")
 
 # the width and precision of a format spec (`{x:8.2}`) are numbers in the
 # source too, and one that does not fit in an Int is refused here. a spec
@@ -9906,6 +9913,7 @@ fn check_pattern_match(pat_idx: Int, expected_type: Int, scope_id: Int):
     if pat.kind == "pat_float":
         if expected_type != TID_FLOAT:
             report_error_at(pat_idx, "E228", "float pattern cannot match " + type_text(expected_type))
+        check_float_literal_range(pat_idx, pat.value)
         return
     if pat.kind == "pat_string":
         if expected_type != TID_STRING:

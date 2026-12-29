@@ -57,6 +57,15 @@ unsafe fn display_map_impl(impl_ref: &MapImpl, key_kind: i64, val_kind: i64, tex
             }
         }
     }
+    // SAFETY: Caller guarantees `val_kind` matches the values.
+    unsafe { display_entries(entries, key_kind, val_kind, out) };
+}
+
+/// Write `entries`, each with the number and the text of its key, sorted by key.
+///
+/// # Safety
+/// `val_kind` must match the values.
+unsafe fn display_entries(mut entries: Vec<(Option<i64>, String, i64)>, key_kind: i64, val_kind: i64, out: &mut String) {
     entries.sort_by(|a, b| match (a.0, b.0) {
         (Some(x), Some(y)) if key_kind == 4 => (x as u64).cmp(&(y as u64)),
         (Some(x), Some(y)) => x.cmp(&y),
@@ -92,6 +101,43 @@ unsafe fn display_map(handle: i64, key_kind: i64, val_kind: i64, texts: Option<&
 pub unsafe extern "C" fn pith_display_map(handle: i64, key_kind: i64, val_kind: i64) -> i64 {
     // SAFETY: Caller guarantees `val_kind` matches the map's stored values.
     unsafe { display_map(handle, key_kind, val_kind, None) }
+}
+
+/// `pith_display_map` for a map of `std/runtime/maps.pith`, as the lists of its keys and values.
+///
+/// # Safety
+/// `key_kind` and `val_kind` must match the lists. -1 is for keys that are Bytes.
+#[no_mangle]
+pub unsafe extern "C" fn pith_display_entries(keys: i64, values: i64, key_kind: i64, val_kind: i64) -> i64 {
+    let words = |list: i64| {
+        // SAFETY: `with_list_ref_handle` validates `list`, which keeps its elements alive.
+        unsafe {
+            crate::collections::list::with_list_ref_handle(list, |list| {
+                (0..list.len()).map(|i| list.get_value(i).unwrap_or(0)).collect::<Vec<i64>>()
+            })
+        }
+        .unwrap_or_default()
+    };
+    let key_text = |key: i64| match key_kind {
+        3 => {
+            // SAFETY: Caller guarantees that the key is a string.
+            let text = unsafe { crate::ffi_util::with_cstr_bytes(key as *const i8, |b| String::from_utf8_lossy(b).into_owned()) };
+            (None, text.unwrap_or_default())
+        }
+        4 => (Some(key), (key as u64).to_string()),
+        // SAFETY: Caller guarantees that the key is Bytes.
+        -1 => (None, unsafe { super::with_bytes_key(key, |key| key.display()) }.unwrap_or_default()),
+        _ => (Some(key), key.to_string()),
+    };
+    let entry = |(key, value)| {
+        let (number, text) = key_text(key);
+        (number, text, value)
+    };
+    let mut out = String::from("{");
+    // SAFETY: Caller guarantees `val_kind` matches the values.
+    unsafe { display_entries(words(keys).into_iter().zip(words(values)).map(entry).collect(), key_kind, val_kind, &mut out) };
+    out.push('}');
+    crate::pith_copy_bytes_to_cstring(out.as_bytes()) as i64
 }
 
 /// `pith_display_map` for values only the program can render: `texts` is the

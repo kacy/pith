@@ -380,7 +380,7 @@ pub(super) fn remove_keyed(
 ///
 /// The caller passes the key's text by value: `fail` skips the caller's frame,
 /// so a string the caller still owned would never be freed.
-pub(super) fn strict_miss(key_display: String) -> ! {
+pub(crate) fn strict_miss(key_display: String) -> ! {
     let message = format!(
         "map key not found: {} (use .contains_key first, .get(k) for Optional, or .get_default(k, d) for a fallback)",
         key_display

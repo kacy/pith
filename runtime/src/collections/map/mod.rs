@@ -426,7 +426,7 @@ pub(super) unsafe fn with_map_mut_and_ref<R>(
 /// Borrow a non-null C-string key as `KeyRef::Str` for the duration of `f`.
 /// Nothing is copied; the borrow cannot escape `f`.
 #[inline(always)]
-pub(super) unsafe fn with_cstr_key<R>(key: *const i8, f: impl FnOnce(&KeyRef<'_>) -> R) -> Option<R> {
+pub(crate) unsafe fn with_cstr_key<R>(key: *const i8, f: impl FnOnce(&KeyRef<'_>) -> R) -> Option<R> {
     // SAFETY: Preconditions forwarded from caller; borrow is scoped to `f`.
     unsafe { crate::ffi_util::with_cstr_bytes(key, |bytes| f(&KeyRef::Str(bytes))) }
 }
@@ -434,7 +434,7 @@ pub(super) unsafe fn with_cstr_key<R>(key: *const i8, f: impl FnOnce(&KeyRef<'_>
 /// Borrow a bytes handle's content as `KeyRef::Bytes` for the duration of `f`.
 /// A null handle is the empty value, matching `pith_bytes_eq`.
 #[inline(always)]
-pub(super) unsafe fn with_bytes_key<R>(key: i64, f: impl FnOnce(&KeyRef<'_>) -> R) -> Option<R> {
+pub(crate) unsafe fn with_bytes_key<R>(key: i64, f: impl FnOnce(&KeyRef<'_>) -> R) -> Option<R> {
     if key == 0 {
         return Some(f(&KeyRef::Bytes(&[])));
     }

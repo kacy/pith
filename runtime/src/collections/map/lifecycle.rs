@@ -72,9 +72,18 @@ unsafe fn release_words(tag: ListTypeTag, len: usize, words: impl Iterator<Item 
         if len < ORDERED_RELEASE_MIN {
             release_each(tag, words);
         } else {
-            release_each(tag, in_memory_order(words.collect()).into_iter());
+            release_in_memory_order(tag, words.collect());
         }
     }
+}
+
+/// Release the handles in `words`, in memory order.
+///
+/// # Safety
+/// Every handle in `words` must hold one count of kind `tag`.
+pub(crate) unsafe fn release_in_memory_order(tag: ListTypeTag, words: Vec<i64>) {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { release_each(tag, in_memory_order(words).into_iter()) }
 }
 
 /// Release every handle in `words`, choosing the kind once for all of them.

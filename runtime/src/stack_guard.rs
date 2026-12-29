@@ -442,9 +442,9 @@ extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, context: *m
     // si_addr is an address.
     let (code, addr) = unsafe { ((*info).si_code, (*info).si_addr() as usize) };
     let page = PAGE_SIZE.load(Ordering::Acquire);
-    // nothing is ever mapped in the first page, so an access there from pith code is of a value
+    // nothing in the first page can ever be read, so an access there from pith code is of a value
     // that was never made. an address the cpu can't form also arrives as 0, with another code.
-    if code == SEGV_MAPERR && addr < page && raised_by_pith(context, page) {
+    if is_failed_access(code) && addr < page && raised_by_pith(context, page) {
         report(
             &[b"read of a value that does not exist: a global that has no value yet, or a null Pointer"],
             capture_fault_trace(context, current_thread_stack_bounds(false)).as_ref(),
@@ -508,9 +508,15 @@ extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, context: *m
     }
 }
 
-/// the `si_code` of an access to an address with nothing mapped at it.
+/// whether a signal with this `si_code` comes from an access to an address that can't be used.
+/// linux has a code of its own for one with nothing mapped at it. macos maps the first pages
+/// without any access, and gives a read of them the code for that.
 #[cfg(not(any(pith_asan, pith_tsan)))]
-const SEGV_MAPERR: libc::c_int = 1;
+fn is_failed_access(code: libc::c_int) -> bool {
+    const SEGV_MAPERR: libc::c_int = 1;
+    const SEGV_ACCERR: libc::c_int = 2;
+    code == SEGV_MAPERR || (code == SEGV_ACCERR && cfg!(target_vendor = "apple"))
+}
 
 /// whether a fault comes from the program and not from a c library's code. a call of a null
 /// function has the address of the function as its pc.

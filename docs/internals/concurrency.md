@@ -176,9 +176,9 @@ The current concurrency support is enough for:
 A socket or a child's pipe is an `Int` in the language, but the number is a
 handle rather than the descriptor: the descriptor's number stamped with a
 generation that changes every time the number is opened, the same shape a
-task handle has. The runtime keeps one word per descriptor number holding
-that generation, whether the handle is open, and how many calls are inside
-on it. Every fd call (read, write, accept, wait, set_timeout, shutdown,
+task handle has. `std/runtime/handle_table.pith` keeps one word per descriptor
+number holding that generation, whether the handle is open, and how many calls
+are inside on it. Every fd call (read, write, accept, wait, set_timeout, shutdown,
 close) resolves the handle against that word first and fails with an
 ordinary error when it is stale. It also holds the word for the length of
 its syscall, parks included, so the number cannot be closed and handed to
@@ -648,8 +648,9 @@ wait. All of this is Pith code, in `std/runtime/process.pith` and
 
 Sockets and pipes share `std/runtime/handle.pith`: reading, writing, waiting and
 time limits. `std/runtime/socket.pith` has what only sockets need, which is
-connecting, listening and accepting. The runtime keeps the table of handles, the
-reactor, and the few calls that need the system's headers (`runtime/src/network.rs`).
+connecting, listening and accepting, and `std/runtime/handle_table.pith` has the table
+of handles. The runtime keeps the reactor, and the few calls that need the system's
+headers (`runtime/src/network.rs`).
 
 A task waits a few microseconds on-CPU before it actually parks. A read the page
 cache answers comes back faster than the two thread wakeups a park costs, so

@@ -19,9 +19,9 @@
 //! path. The methods of the others are Pith functions, whose caller holds a
 //! count of what it passes.
 
+use crate::concurrency::atomic_int::Cell;
 use crate::handle_registry;
 use crate::quarantine::{self, Op};
-use crate::concurrency::atomic_int::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// "PATM"

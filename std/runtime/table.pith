@@ -625,3 +625,33 @@ test "keys that are alike have different places":
         place := bit_and(bit_shr(hash, 28), 0xfffff)
         places[place] = places.get_default(place, 0) + 1
     assert(places.len() >= hashes.len() - 12)
+
+test "a short text is the same only if all of its words are":
+    text := "twenty bytes of text"
+    unsafe:
+        one := text.pointer().load[Int]()
+        two := text.pointer().load[Int](8)
+        three := bit_or(bit_shl(20, 48), bit_shr(text.pointer().load[Int](12), 16))
+        hash := hash_words(one, two, three)
+        for unlike_at in 0..4:
+            table := new_table(TEXT)
+            words := [one, two, three, 0]
+            words[unlike_at] = bit_xor(words[unlike_at], 1)
+            # as if a text with these words had this hash too
+            add_entry(table, hash, words[0], words[1], words[2])
+            assert_eq(seek_text(table, text.pointer(), text.len(), false) >= 0, unlike_at == 3)
+            assert_eq(seek_words(table, hash, one, two, three, false) >= 0, unlike_at == 3)
+
+test "long texts with the same hash are different texts":
+    one := "a text of more than 22 bytes, and this is one"
+    other := "a text of more than 22 bytes, this is another"
+    table := new_table(TEXT)
+    unsafe:
+        hash := pith_hash_text(one.pointer(), one.len())
+        # as if the other text had this hash too
+        add_entry(table, hash, other.pointer().address(), other.len(), long_word(hash))
+        assert_eq(seek_text(table, one.pointer(), one.len(), true), -1)
+        first := seek_hashed(table, hash, other.pointer(), other.len())
+        second := seek_text(table, one.pointer(), one.len(), false)
+        assert(first >= 0 and second >= 0 and first != second)
+    assert_eq(table.len, 2)

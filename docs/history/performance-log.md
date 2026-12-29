@@ -14,8 +14,8 @@ allocated, as those of a struct are, so the allocation can skip the zeroing and 
 checks. LLVM code on x86-64 Linux takes a small struct's block from the thread's
 freelist in place, and calls the runtime only when the list is empty.
 
-Median milliseconds of 7 rounds in turns, before and after. The rows were repeated
-from five start paths, and the change was within 2 points of this each time:
+Median milliseconds of 7 rounds in turns, before and after. The LLVM column was
+repeated from five start paths, and each change stayed within 3 points of this:
 
 | Row | Cranelift | LLVM |
 |---|---:|---:|

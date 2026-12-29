@@ -3775,8 +3775,9 @@ fn settle_open_binding(binding_index: Int, tid: Int):
     open_empty_literal_bindings.remove(binding_index)
 
 # type a value that was checked before its target was known: a branch or an
-# element beside a typed one, or an argument of a generic call. only empty
-# literals and open names are checked again, which does nothing but type them.
+# element beside a typed one, one side of a comparison, or an argument of a generic
+# call. only empty literals, open names and variants of a generic enum are checked
+# again, which does nothing but type them.
 fn settle_empty_value(value_idx: Int, target_tid: Int, scope_id: Int):
     if is_error_type(c_get_expr_type(value_idx)) == false:
         return
@@ -3784,7 +3785,8 @@ fn settle_empty_value(value_idx: Int, target_tid: Int, scope_id: Int):
     for source in value_sources(value_idx):
         if is_error_type(c_get_expr_type(source)):
             literal_idx := untyped_collection_literal(source, scope_id)
-            if literal_idx < 0 or node_child_count(literal_idx) > 0:
+            is_empty := literal_idx >= 0 and node_child_count(literal_idx) == 0
+            if not is_empty and generic_enum_construction_base(get_node(source)) == "":
                 return
             empties.push(source)
     for source in empties:
@@ -3811,10 +3813,16 @@ fn finish_empty_literals():
         if is_error_type(c_get_expr_type(idx)) and not receivers.contains_key(idx):
             report_untyped_empty(idx)
 
+fn report_uninferred_enum(idx: Int):
+    base := generic_enum_construction_base(get_node(idx))
+    report_error_at(idx, "E262", "cannot infer the type arguments of generic enum '{base}' from this constructor; annotate the binding")
+
 fn report_untyped_empty(idx: Int):
     node := get_node(idx)
     if node.kind == "ident":
         report_error_with_fix_at(idx, "E223", "the type of '" + node.value + "' is not known yet: it is bound to an empty literal, and nothing above gives it a type", "write the type where '" + node.value + "' is bound, as in `names: List[String] := []`")
+    elif generic_enum_construction_base(node) != "":
+        report_uninferred_enum(idx)
     elif node.kind == "list":
         report_error_with_fix_at(idx, "E223", "cannot tell what type this empty `[]` holds", "bind it to a name with a type, as in `names: List[String] := []`")
     else:
@@ -4177,9 +4185,8 @@ fn check_binding_statement(node_idx: Int, scope_id: Int):
             # stays silently error-typed and a later match on it runs no arm
             # at runtime. that silence is worse than the error, so demand
             # the annotation here, where the fix is one edit away.
-            gbase := generic_enum_construction_base(val_node)
-            if gbase != "":
-                report_error_at(node.children[0], "E262", "cannot infer the type arguments of generic enum '" + gbase + "' from this constructor; annotate the binding")
+            if generic_enum_construction_base(val_node) != "":
+                report_uninferred_enum(node.children[0])
 
 # the binding of the whole tuple in `(a, b) := expr`, whose value the parser
 # writes as the hidden name and the number of names on the left
@@ -5442,8 +5449,14 @@ fn check_binary_expression(node: Node, scope_id: Int) -> Int:
     if is_integer_literal(get_node(second)):
         note_integer_literal(second, first_type)
     second_type := c_check_expr(second, scope_id)
-    left := if first == 0: first_type else: second_type
-    right := if first == 0: second_type else: first_type
+    mut left := if first == 0: first_type else: second_type
+    mut right := if first == 0: second_type else: first_type
+    # `x == Opt.Nothing`: a variant of a generic enum takes its instance from the other side
+    if op == "eq" or op == "neq":
+        settle_empty_value(node.children[0], right, scope_id)
+        settle_empty_value(node.children[1], left, scope_id)
+        left = c_get_expr_type(node.children[0])
+        right = c_get_expr_type(node.children[1])
 
     # `x == none` is the emptiness test, so an optional on the other side is
     # the whole point. the node-kind arms carry the literal; the tid arms
@@ -7705,10 +7718,8 @@ fn generic_enum_target(call_idx: Int, decl_idx: Int) -> Int:
 # payloads; error-typed, `return Opt.Some(Opt.Nothing)` built a box with none
 # and retained it as if it were borrowed, two counts that were never dropped.
 #
-# with no target either, the result is the error type WITHOUT reporting: a
-# generic function returning its own enum (`return RecvResult.Closed`) has
-# carried this shape since before inference existed. only an unannotated
-# binding turns the silence into an error, in check_binding_statement.
+# with no target either, the result is the error type, and finish_empty_literals
+# reports it when nothing has settled it by then.
 fn check_generic_enum_variant_construction(call_idx: Int, decl_idx: Int, variant_name: String, arg_indices: List[Int], scope_id: Int) -> Int:
     decl := get_node(decl_idx)
     generic_params := collect_generic_parameter_names(decl)
@@ -7769,6 +7780,7 @@ fn check_generic_enum_variant_construction(call_idx: Int, decl_idx: Int, variant
     if inferred:
         tid = instantiate_checked_generic_type(decl_idx, type_args)
     if tid < 0 or is_error_type(tid):
+        untyped_empties.push(call_idx)
         return TID_ERR
     record_definition(call_idx, decl_idx)
     info := get_type_info(tid)
@@ -9025,6 +9037,8 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
                         return TID_ERR
                 note_definition(node_idx, gdecl_idx)
                 return target
+            untyped_empties.push(node_idx)
+            return TID_ERR
     qualified_enum_idx := module_generic_enum_decl_index(obj_node_idx)
     if qualified_enum_idx >= 0:
         if enum_decl_has_variant(get_node(qualified_enum_idx), field_name) == false:
@@ -9039,6 +9053,8 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
                     return TID_ERR
             record_definition(node_idx, qualified_enum_idx)
             return target
+        untyped_empties.push(node_idx)
+        return TID_ERR
     # explicit type-argument generic enum variant: `Opt[Int].Nothing`,
     # `m.Opt[Int].Nothing`, `Alias[Int].Nothing`.
     explicit_enum_idx := explicit_generic_enum_decl_index(obj_node_idx)

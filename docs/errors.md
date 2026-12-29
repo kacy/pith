@@ -1059,9 +1059,9 @@ See [ownership.md](ownership.md) for why each restriction exists.
 ### E262: generic enum instance cannot be inferred
 
 A payload-free variant of a generic enum carries nothing to infer the type
-argument from. Bound without an annotation or explicit type arguments, the
-value would have no concrete type, and a later match on it could not be
-checked. Annotate the binding (`b: Opt[Int] := Opt.Nothing`) or pass explicit
+argument from. It takes them from the place it is stored into, or from the other
+side of an `==`. Where neither says them, the value would have no concrete type,
+and a later match on it could not be checked. Annotate the binding (`b: Opt[Int] := Opt.Nothing`) or pass explicit
 type arguments (`Opt[Int].Nothing`); a constructor with a payload argument
 (`Opt.Some(5)`) infers its instance and needs no annotation.
 

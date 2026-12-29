@@ -1,0 +1,151 @@
+# a generic function that can fail returns its result in registers, like a plain one,
+# unless its body holds a lambda or a spawn. each way to call one has to agree with
+# the way it was emitted.
+from std.iter import Iterator
+
+struct Item:
+    pub name: String
+    pub tags: List[String]
+
+struct Box[T]:
+    pub values: List[T]
+
+impl Box[T]:
+    fn at(i: Int) -> T!:
+        if i < 0 or i >= self.values.len():
+            fail "no value at {i}"
+        return self.values[i]
+
+    fn at_or_first(i: Int) -> T!:
+        return self.at(i) catch self.at(0)!
+
+interface Source:
+    fn pull(n: Int) -> Item!
+
+struct Shelf:
+    pub items: Box[Item]
+
+impl Source for Shelf:
+    fn pull(n: Int) -> Item!:
+        return self.items.at(n)
+
+struct Countdown:
+    pub left: Int
+
+impl Iterator for Countdown:
+    type Item = Int
+
+    fn next() -> Item?:
+        if self.left == 0:
+            return none
+        self.left = self.left - 1
+        return self.left
+
+enum Reason:
+    Empty
+    TooLong(Int)
+
+fn first[T](xs: List[T]) -> T!:
+    if xs.is_empty():
+        fail "empty"
+    return xs[0]
+
+fn forwarded[T](xs: List[T]) -> T!:
+    return first(xs)
+
+fn opened[T](xs: List[T]) -> T!:
+    x := first(xs)!
+    return x
+
+fn maybe[T](xs: List[T]) -> T?!:
+    if xs.len() > 2:
+        fail "too many"
+    if xs.is_empty():
+        return none
+    return xs[0]
+
+fn pair[T, U](xs: List[T], ys: List[U]) -> (T, U)!:
+    return (first(xs)!, first(ys)!)
+
+fn typed[T](xs: List[T]) -> T!Reason:
+    if xs.is_empty():
+        fail Reason.Empty
+    if xs.len() > 2:
+        fail Reason.TooLong(xs.len())
+    return xs[0]
+
+fn reason[T](result: T!Reason) -> String:
+    if result.is_ok:
+        return "ok"
+    return match result.err:
+        Reason.Empty => "no values"
+        Reason.TooLong(n) => "{n} values"
+
+fn count[T](xs: List[T]) -> Int!:
+    if xs.is_empty():
+        fail "nothing to count"
+    return xs.len()
+
+fn cleaned[T](xs: List[T], log: List[String]) -> T!:
+    defer log.push("cleaned")
+    return first(xs)!
+
+# the lambda keeps this one on the boxed convention
+fn with_lambda[T](xs: List[T], keep: fn(T) -> Bool) -> T!:
+    kept := xs.filter(fn(x: T) => keep(x))
+    return first(kept)
+
+fn pick[I: Iterator](source: I) -> I.Item!:
+    if let x = source.next():
+        return x
+    fail "drained"
+
+fn apply[T](xs: List[T], f: fn(List[T]) -> T!) -> T!:
+    return f(xs)
+
+fn empty_items() -> List[Item]:
+    return []
+
+fn call_all(n: Int):
+    item := Item("item {n}", ["a", "b"])
+    items := [item]
+    none_left: List[Item] := []
+    print("{first(items)} | {first(none_left)}")
+    print("{forwarded(items)} | {forwarded(none_left)}")
+    print("{opened(items)} | {opened(none_left)}")
+    print("{maybe(items)} | {maybe(none_left)} | {maybe([1, 2, 3])}")
+    print("{first([1.5])} | {first([true])} | {first([n])} | {first([["in {n}"]])}")
+    both := pair(items, ["y {n}"])
+    print("{both.is_ok} {both.ok.0.name} {both.ok.1}")
+    print("{pair(items, none_left).err}")
+    print("{count(items)} | {count(none_left)}")
+    print("{reason(typed(none_left))} | {reason(typed([1, 2, 3]))} | {reason(typed([n]))}")
+
+    log: List[String] := []
+    print("{cleaned(items, log)} | {cleaned(none_left, log)} | {log}")
+    print("{with_lambda([1, 2, 3], fn(x: Int) => x > 1)} | {with_lambda([1], fn(x: Int) => x > 1)}")
+    print("{pick(Countdown(3))} | {pick(Countdown(0))}")
+
+    # through a function value, a lambda and another generic function
+    named := fn(xs: List[Item]) => first(xs)
+    print("{named(items)} | {named(none_left)}")
+    print("{apply(items, fn(xs: List[Item]) => first(xs))} | {apply(none_left, fn(xs: List[Item]) => first(xs))}")
+
+    # through a method of a generic type, and an interface that forwards to it
+    shelf := Shelf(Box(items))
+    print("{shelf.items.at(0)} | {shelf.items.at(4)} | {shelf.items.at_or_first(4)}")
+    source: Source := shelf
+    print("{source.pull(0)} | {source.pull(9)}")
+
+    # on another task
+    good := spawn first([Item("sent {n}", [])])
+    bad := spawn first(empty_items())
+    print("{await good} | {await bad}")
+
+    print("{first(none_left).unwrap_or(item).name} {(first(none_left) catch item).name}")
+    held := first(items)
+    print("{held.is_ok} {held.ok.name}")
+
+fn main():
+    for n in 0..2:
+        call_all(n)

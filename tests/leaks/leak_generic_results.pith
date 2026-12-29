@@ -1,0 +1,46 @@
+# a generic function that can fail hands its value or its error to the caller in
+# registers. neither may stay behind, on any way out of the call.
+import leakprobe as probe
+
+struct Item:
+    pub name: String
+    pub tags: List[String]
+
+fn first[T](xs: List[T]) -> T!:
+    if xs.is_empty():
+        fail "nothing in a list of {xs.len()}"
+    return xs[0]
+
+fn opened[T](xs: List[T]) -> T!:
+    x := first(xs)!
+    return x
+
+fn forwarded[T](xs: List[T]) -> T!:
+    return opened(xs)
+
+fn apply[T](xs: List[T], f: fn(List[T]) -> T!) -> T!:
+    return f(xs)
+
+fn size(n: Int) -> Int:
+    items := [Item("item {n}", ["tag {n}"])]
+    empty: List[Item] := []
+    mut total := first(items).unwrap_or(items[0]).name.len()
+    total = total + (forwarded(items) catch items[0]).tags.len()
+    total = total + (forwarded(empty) catch items[0]).tags.len()
+    total = total + first(empty).err.len()
+    held := opened(items)
+    if held.is_ok:
+        total = total + held.ok.name.len()
+    first(items)
+    first(empty)
+    lambda := apply(items, fn(xs: List[Item]) => first(xs)) catch items[0]
+    refused := apply(empty, fn(xs: List[Item]) => first(xs)) catch items[0]
+    return total + lambda.name.len() + refused.name.len()
+
+fn main():
+    mut total := 0
+    for i in 0..probe.rounds():
+        total = total + size(i)
+    if total == 0:
+        print("no values")
+    print("{probe.peak_kb()}")

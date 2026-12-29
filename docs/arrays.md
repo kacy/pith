@@ -100,7 +100,7 @@ A copy costs time, and a large array costs more. When you only need one element,
 ## Indexes
 
 An index outside of the array never reads or writes anything. If the index is a number in
-the source, the program doesn't compile (E331). Otherwise it's looked at when the program
+the source, the program doesn't compile (E332). Otherwise it's looked at when the program
 runs, and works as for a list: the program stops, or in a function that returns `T!` you
 get an error.
 
@@ -134,7 +134,7 @@ A loop turns a list into an array, as in `first_four`.
 ## Where an array can't go
 
 A variable, a parameter, a return value, a field, a global and another array can hold an
-array. Nothing else can, and you get E330 for the rest:
+array. Nothing else can, and you get E331 for the rest:
 
 - An element of a list, a map, a tuple or a channel, and the value of an optional, a
   result or an enum variant.
@@ -154,4 +154,4 @@ kilobytes belongs in a struct or in a global. Neither counts for the limit of th
 
 - [Numbers](numbers.md): the types that an element can have.
 - [Memory and ownership](ownership.md): what two names for a list or a struct share.
-- [E330 and E331](errors.md#e330-an-array-where-none-can-go): the errors for arrays.
+- [E331 and E332](errors.md#e331-an-array-where-none-can-go): the errors for arrays.

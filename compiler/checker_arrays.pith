@@ -22,24 +22,24 @@ pub fn make_array_type(at_idx: Int, parts: List[Int], elem: Int, params: List[St
     if is_error_type(elem):
         return TID_ERR
     if params.contains(node_value(parts[0])):
-        if not checker_reported_at(at_idx, "E330"):
-            report_error_with_fix_at(at_idx, "E330", "the elements of an array can't have the type of a type parameter", "use a list, or write the type")
+        if not checker_reported_at(at_idx, "E331"):
+            report_error_with_fix_at(at_idx, "E331", "the elements of an array can't have the type of a type parameter", "use a list, or write the type")
         return TID_ERR
     length_idx := parts[1]
     if not (is_numeric_type(elem) or elem == TID_BOOL or is_array_type(elem)):
-        report_error_with_fix_at(at_idx, "E330", "an array holds numbers, Bool or other arrays, and not {type_text(elem)}", "use a list")
+        report_error_with_fix_at(at_idx, "E331", "an array holds numbers, Bool or other arrays, and not {type_text(elem)}", "use a list")
         return TID_ERR
     kind := node_kind(length_idx)
     if kind != "int_lit" and kind != "array_length":
-        report_error_at(length_idx, "E330", "the length of an array is a number, written out")
+        report_error_at(length_idx, "E331", "the length of an array is a number, written out")
         return TID_ERR
     length := int_literal_magnitude(node_value(length_idx))
     if length.0 == 0 and not length.1:
-        report_error_at(length_idx, "E330", "an array has at least one element")
+        report_error_at(length_idx, "E331", "an array has at least one element")
         return TID_ERR
     most := MAX_ARRAY_BYTES / stored_bytes(elem)
     if length.1 or length.0 < 0 or length.0 > most:
-        report_error_with_fix_at(length_idx, "E330", "an array takes at most {MAX_ARRAY_BYTES} bytes, which is {most} elements of {type_text(elem)}", "use a list")
+        report_error_with_fix_at(length_idx, "E331", "an array takes at most {MAX_ARRAY_BYTES} bytes, which is {most} elements of {type_text(elem)}", "use a list")
         return TID_ERR
     return intern_array_type(elem, length.0)
 
@@ -48,16 +48,16 @@ pub fn refuse_misplaced_array(at_idx: Int, tid: Int) -> Bool:
     if not program_has_arrays() or not misplaces_array(tid):
         return false
     if get_type_info(tid).kind == "function":
-        report_error_with_fix_at(at_idx, "E330", "a function that takes or returns an array can't be a value, and this is {type_text(tid)}", "call the function by its name, or {WAY_OUT}")
+        report_error_with_fix_at(at_idx, "E331", "a function that takes or returns an array can't be a value, and this is {type_text(tid)}", "call the function by its name, or {WAY_OUT}")
     else:
-        report_error_with_fix_at(at_idx, "E330", "only a variable, a field or another array can hold an array, and this is {type_text(tid)}", WAY_OUT)
+        report_error_with_fix_at(at_idx, "E331", "only a variable, a field or another array can hold an array, and this is {type_text(tid)}", WAY_OUT)
     return true
 
 ## report an array where `place` can't have one, and return whether it did.
 pub fn refuse_array(at_idx: Int, tid: Int, place: String) -> Bool:
     if not is_array_type(tid):
         return false
-    report_error_with_fix_at(at_idx, "E330", "{place} can't be an array, and this is {type_text(tid)}", WAY_OUT)
+    report_error_with_fix_at(at_idx, "E331", "{place} can't be an array, and this is {type_text(tid)}", WAY_OUT)
     return true
 
 ## report the arrays in the signature of a method of an interface, whose callers don't know
@@ -66,7 +66,7 @@ pub fn refuse_array_signature(method_idx: Int):
     for child in get_node(method_idx).children:
         part := get_node(child)
         if (part.kind == "param" or part.kind == "returns") and part.children.len() > 0 and names_array(part.children[0]):
-            report_error_with_fix_at(part.children[0], "E330", "a method of an interface can't take or return an array", WAY_OUT)
+            report_error_with_fix_at(part.children[0], "E331", "a method of an interface can't take or return an array", WAY_OUT)
 
 fn names_array(type_idx: Int) -> Bool:
     return node_kind(type_idx) == "generic_type" and node_value(type_idx) == "Array"
@@ -103,5 +103,5 @@ pub fn check_array_index(index_idx: Int, array_tid: Int) -> Bool:
     if not at.1 and at.0 >= 0 and at.0 < length and (at.0 == 0 or not is_negative):
         return true
     sign := if is_negative: "-" else: ""
-    report_error_at(index_idx, "E331", "index {sign}{literal.value} is outside {type_text(array_tid)}, whose last index is {length - 1}")
+    report_error_at(index_idx, "E332", "index {sign}{literal.value} is outside {type_text(array_tid)}, whose last index is {length - 1}")
     return false

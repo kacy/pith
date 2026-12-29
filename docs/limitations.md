@@ -43,7 +43,7 @@ edges](book/rough-edges.md).
 - **An array holds numbers, and few things hold an array**. The elements of an
   `Array[T, N]` are numbers, `Bool` or other arrays, and `N` is a number that you write
   out. A list, an optional, a tuple, an enum variant, a closure and a type parameter can't
-  have one (E330). Put the array in a struct, or make a list with `to_list()`. [Arrays of a
+  have one (E331). Put the array in a struct, or make a list with `to_list()`. [Arrays of a
   fixed length](arrays.md#where-an-array-cant-go) has the full list.
 - **Set elements and map keys must be ints, strings or bytes**. Any other type is E254,
   including `Float`, `Bool`, structs, enums, tuples and optionals. Make a key out of the

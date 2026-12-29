@@ -1222,6 +1222,24 @@ mod tests {
     }
 
     #[test]
+    fn a_search_for_long_parts_does_not_look_far_after_the_first_one() {
+        // one part almost fits at every tenth place, and the other one is there 400 times. with a
+        // look at the rest of the text for each of them, this would be 16 million pieces of work
+        let row = b"aaaaaaaaac".repeat(1500);
+        let text = [&row[..], b"z"].concat().repeat(400);
+        let (mut wrong, right) = (row[..6000].to_vec(), [&row[..6000], b"z"].concat());
+        wrong[5000] = b'b';
+        let find_all = |find: fn(&[u8], &[&[u8]], usize) -> Option<usize>| {
+            WORK.set(0);
+            let places = std::iter::successors(find(&text, &[&wrong, &right], 0), |place| find(&text, &[&wrong, &right], place + 1));
+            assert_eq!(places.count(), 400);
+            assert!(WORK.get() < 2 * text.len(), "{} pieces of work", WORK.get());
+        };
+        find_all(|text, parts, start| find_first::<false>(text, parts.iter().copied(), start));
+        find_all(|text, parts, start| find_first::<true>(text, parts.iter().copied(), start));
+    }
+
+    #[test]
     fn no_place_in_a_row_of_one_byte_looks_like_a_part_with_another_one() {
         let text = vec![b'a'; 10_000];
         let long = [&text[..900], b"b", &text[..30]].concat();

@@ -54,7 +54,17 @@ fn refused() -> Bool!:
     shown("a name with =", process.command("echo").env("A=B", "x").output())
     return true
 
-fn what_it_gets(root: String) -> Bool!:
+# the files that this program got from the one that started it. a program that it starts gets
+# them too.
+fn inherited_files() -> List[String]:
+    return list_dir("/proc/self/fd").filter(fn(number: String) => file_exists("/proc/self/fd/{number}"))
+
+# the numbers in a listing, without the files that came from outside
+fn own_files(listing: String, inherited: List[String]) -> String:
+    standard := ["0", "1", "2"]
+    return listing.trim().split(" ").filter(fn(number: String) => standard.contains(number) or not inherited.contains(number)).join(" ")
+
+fn what_it_gets(inherited: List[String]) -> Bool!:
     print("-- what a program gets")
     shown("arguments", process.command("printf").args(["%s|", "a b", "", "c\"'"]).output())
     shown("no input", sh("cat; echo end").output())
@@ -63,8 +73,11 @@ fn what_it_gets(root: String) -> Bool!:
         print("files: 0 [0 1 2] []")
         print("signals: 0 [0000000000000000\n0000000000000000] []")
         return true
-    # `ls` has the directory that it reads open too
-    shown("files", sh("exec 2>&1; ls /proc/$$/fd | tr '\\n' ' '").output())
+    # the pipes of one program aren't for another
+    other := sh("cat").start()!
+    files := sh("ls /proc/$$/fd | tr '\\n' ' '").output()!
+    print("files: {files.status} [{own_files(files.stdout, inherited)}] [{files.stderr}]")
+    other.close()
     shown("signals", process.command("sed").args(["-n", "s/^Sig\\(Blk\\|Ign\\):.//p", "/proc/self/status"]).output())
     return true
 
@@ -120,11 +133,12 @@ fn odd_ends(root: String) -> Bool!:
     return true
 
 fn main() -> Int!:
+    inherited := inherited_files()
     root := fs.make_temp_dir("pith-process-start-")!
     defer fs.remove_tree(root)
     finding_programs(root)!
     refused()!
-    what_it_gets(root)!
+    what_it_gets(inherited)!
     after_the_end()!
     a_waiting_reader()!
     odd_ends(root)!

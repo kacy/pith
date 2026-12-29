@@ -1,5 +1,7 @@
 # std.diagnostic - reusable tool diagnostics
 
+import std.json as json
+
 # source position for a diagnostic.
 pub struct Span:
     pub file: String
@@ -66,33 +68,22 @@ pub fn render(diag: Diagnostic) -> String:
         out = out + "\n" + "fix: " + diag.fix.message
     return out
 
-fn json_escape(text: String) -> String:
-    mut out := ""
-    for i in 0..text.len():
-        c := text[i]
-        if c == "\"":
-            out = out + "\\" + "\""
-        elif c == "\\":
-            out = out + "\\" + "\\"
-        elif c == "\n":
-            out = out + "\\" + "n"
-        else:
-            out = out + c
-    return out
-
-fn json_field(name: String, value: String) -> String:
-    return "\"" + name + "\"" + ":" + "\"" + json_escape(value) + "\""
-
 # render one diagnostic as json.
 pub fn render_json(diag: Diagnostic) -> String:
-    mut fields: List[String] := []
-    fields.push(json_field("severity", diag.severity))
-    fields.push(json_field("message", diag.message))
-    fields.push(json_field("file", diag.span.file))
-    fields.push("\"line\":{diag.span.line}")
-    fields.push("\"col\":{diag.span.col}")
-    fields.push(json_field("fix", diag.fix.message))
-    return chr(123) + fields.join(",") + chr(125)
+    scope := json.open_scope()
+    defer json.close_scope(scope)
+    return json.encode(json_object(diag))
+
+# a json object for a diagnostic, in the scope that is open.
+fn json_object(diag: Diagnostic) -> Int:
+    object := json.make_object()
+    json.object_set(object, "severity", json.make_string(diag.severity))
+    json.object_set(object, "message", json.make_string(diag.message))
+    json.object_set(object, "file", json.make_string(diag.span.file))
+    json.object_set(object, "line", json.make_int(diag.span.line))
+    json.object_set(object, "col", json.make_int(diag.span.col))
+    json.object_set(object, "fix", json.make_string(diag.fix.message))
+    return object
 
 # render diagnostics separated by blank lines.
 pub fn render_all(diags: List[Diagnostic]) -> String:
@@ -103,10 +94,12 @@ pub fn render_all(diags: List[Diagnostic]) -> String:
 
 # render diagnostics as a json array.
 pub fn render_json_all(diags: List[Diagnostic]) -> String:
-    mut parts: List[String] := []
+    scope := json.open_scope()
+    defer json.close_scope(scope)
+    objects := json.make_array()
     for diag in diags:
-        parts.push(render_json(diag))
-    return "[" + parts.join(",") + "]"
+        json.array_push(objects, json_object(diag))
+    return json.encode(objects)
 
 test "diagnostics render human output":
     diag := with_fix(with_span(error("expected name"), "main.pith", 2, 5, "let = 1"), "add an identifier")
@@ -117,7 +110,15 @@ test "diagnostics render human output":
 
 test "diagnostics render json output":
     diag := with_span(warning("be careful"), "main.pith", 1, 1, "x")
-    json := render_json(diag)
+    assert_eq(render_json(diag), "{{\"severity\":\"warning\",\"message\":\"be careful\",\"file\":\"main.pith\",\"line\":1,\"col\":1,\"fix\":\"\"}}")
+    assert_eq(render_json_all([]), "[]")
 
-    assert(json.contains("\"" + "severity" + "\"" + ":" + "\"" + "warning" + "\""))
-    assert(json.contains("\"" + "file" + "\"" + ":" + "\"" + "main.pith" + "\""))
+test "any text can be in the json of a diagnostic":
+    hostile := "tab\t quote\" slash\\ line\n return\r bell" + chr(7) + " é"
+    # what the caller has parsed stays valid
+    outer := json.parse("[1,2,3]")
+    problems := json.parse(render_json_all([error(hostile), with_fix(note("second"), hostile)]))
+    assert_eq(json.array_len(problems), 2)
+    assert_eq(json.object_get_string(json.array_get(problems, 0), "message"), hostile)
+    assert_eq(json.object_get_string(json.array_get(problems, 1), "fix"), hostile)
+    assert_eq(json.array_len(outer), 3)

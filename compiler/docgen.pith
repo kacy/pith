@@ -9,8 +9,10 @@
 #   pith doc --check <file.pith>  verify all pub items are documented
 
 import std.io as io
+import std.json as json
 import std.text.scanner as scanner
 from driver import dr_find_stdlib_root_from_dir
+from std.strings import trim_left
 
 # a declaration that other modules can use.
 struct DocItem:
@@ -33,103 +35,13 @@ mut d_header_end: Int := 0
 
 # --- helpers ---
 
-# trim leading whitespace from a string.
-fn d_trim_left(s: String) -> String:
-    mut i := 0
-    while i < s.len():
-        if s[i] == " " or s[i] == "\t":
-            i += 1
-        else:
-            break
-    return s.substring(i, s.len())
-
-# trim trailing whitespace from a string.
-fn d_trim_right(s: String) -> String:
-    mut end := s.len()
-    while end > 0:
-        ch := s[end - 1]
-        if ch == " " or ch == "\t" or ch == "\r":
-            end -= 1
-        else:
-            break
-    return s.substring(0, end)
-
-# trim both ends.
-fn trim_whitespace(s: String) -> String:
-    return d_trim_left(d_trim_right(s))
-
-# check if a string starts with a prefix.
-fn string_starts_with(s: String, prefix: String) -> Bool:
-    return matches_at(s, 0, prefix)
-
-# convert a character to lowercase.
-fn char_to_lowercase(ch: String) -> String:
-    c := ord(ch)
-    if c >= 65 and c <= 90:
-        return chr(c + 32)
-    return ch
-
-# does `needle` appear at this byte offset in `s`?
-#
-# compares bytes rather than slicing out a window. a window taken at an
-# arbitrary offset can start or end inside a multi-byte character, and asking
-# for that slice is asking to cut a character in half -- which is exactly what
-# these scans were doing every time they stepped past a space before an em
-# dash. comparing bytes gives the same answer without the cut.
-fn matches_at(s: String, pos: Int, needle: String) -> Bool:
-    if pos < 0 or pos + needle.len() > s.len():
-        return false
-    for k in 0..needle.len():
-        if ord(s[pos + k]) != ord(needle[k]):
-            return false
-    return true
-
-# case-insensitive substring search.
-fn contains_case_insensitive(haystack: String, needle: String) -> Bool:
-    if needle.len() == 0:
-        return true
-    if haystack.len() < needle.len():
-        return false
-    # build lowercase versions
-    mut lower_h := ""
-    for ch in haystack:
-        lower_h = lower_h + char_to_lowercase(ch)
-    mut lower_n := ""
-    for ch in needle:
-        lower_n = lower_n + char_to_lowercase(ch)
-    # scan for match
-    mut j := 0
-    while j + lower_n.len() <= lower_h.len():
-        if matches_at(lower_h, j, lower_n):
-            return true
-        j += 1
-    return false
-
-# escape a string for JSON output.
-fn d_escape_json_string(s: String) -> String:
-    quote := "\""
-    backslash := "\\"
-    mut output := ""
-    for ch in s:
-        if ch == quote:
-            output = output + backslash + quote
-        elif ch == backslash:
-            output = output + backslash + backslash
-        elif ch == "\n":
-            output = output + backslash + "n"
-        elif ch == "\t":
-            output = output + backslash + "t"
-        else:
-            output = output + ch
-    return output
-
 # strip a comment line's leading markers.
 #
 # much of std marks doc comments with "##" the way rust uses "///", so the whole
 # run of hashes goes, not just the first — otherwise the leftover marker is
 # printed as part of the documentation.
 fn strip_comment_markers(line: String) -> String:
-    trimmed := d_trim_left(line)
+    trimmed := trim_left(line)
     mut i := 0
     while i < trimmed.len():
         if trimmed[i] != "#":
@@ -212,7 +124,7 @@ fn documented_method(line: String, owner: String, doc: String) -> DocItem?:
 fn comment_block_documents_pub(lines: List[String], start: Int) -> Bool:
     mut j := start
     while j < lines.len():
-        trimmed := d_trim_left(lines[j])
+        trimmed := trim_left(lines[j])
         if trimmed.len() == 0:
             return false
         if trimmed[0] == "#":
@@ -223,31 +135,22 @@ fn comment_block_documents_pub(lines: List[String], start: Int) -> Bool:
 
 # extract the signature from a pub declaration line (strip trailing colon).
 fn extract_documentation_signature(line: String) -> String:
-    trimmed := trim_whitespace(line)
+    trimmed := line.trim()
     if trimmed.len() > 0 and trimmed[trimmed.len() - 1] == ":":
         return trimmed.substring(0, trimmed.len() - 1)
     return trimmed
 
-# find the position of a dash separator in a header line.
-# looks for " - " (3 bytes) or " — " (5 bytes, em dash is 3 bytes in UTF-8).
-# returns -1 if not found.
-fn find_doc_separator(s: String) -> Int:
-    emdash := chr(226) + chr(128) + chr(148)
-    mut j := 0
-    while j < s.len():
-        if s[j] == " ":
-            if matches_at(s, j, " - "):
-                return j
-            if j + 5 <= s.len() and matches_at(s, j + 1, emdash) and s[j + 4] == " ":
-                return j
-        j += 1
-    return -1
-
-# return the byte length of the separator at position pos.
-fn get_separator_length(s: String, pos: Int) -> Int:
-    if matches_at(s, pos, " - "):
-        return 3
-    return 5
+# the name and the description in a header line, which has a hyphen or an em dash
+# between them.
+fn split_header(line: String) -> (String, String):
+    hyphen := line.index_of(" - ")
+    em_dash := line.index_of(" — ")
+    is_hyphen := hyphen >= 0 and (em_dash < 0 or hyphen < em_dash)
+    at := if is_hyphen: hyphen else: em_dash
+    if at <= 0:
+        return (line.trim(), "")
+    separator := if is_hyphen: " - " else: " — "
+    return (line.substring(0, at).trim(), line.substring(at + separator.len(), line.len()).trim())
 
 # --- core ---
 
@@ -268,17 +171,12 @@ pub fn doc_extract(source: String):
 
     # collect module header — leading comment block
     # first line should be "# module.name — description"
-    if lines.len() > 0 and string_starts_with(d_trim_left(lines[0]), "#"):
+    if lines.len() > 0 and lines[0].trim().starts_with("#"):
         first := strip_comment_markers(lines[0])
-        # parse "std.math — basic math functions" or "std.math - description"
-        # em dash is 3 bytes in UTF-8, so " — " is 5 bytes; " - " is 3 bytes
-        sep := find_doc_separator(first)
-        if sep > 0:
-            d_mod_name = trim_whitespace(first.substring(0, sep))
-            sep_len := get_separator_length(first, sep)
-            d_mod_desc = trim_whitespace(first.substring(sep + sep_len, first.len()))
-        else:
-            d_mod_name = trim_whitespace(first)
+        # "std.math - basic math functions", with a hyphen or an em dash
+        header := split_header(first)
+        d_mod_name = header.0
+        d_mod_desc = header.1
         i = 1
 
         # collect remaining header lines — stop at first blank line (no #).
@@ -286,7 +184,7 @@ pub fn doc_extract(source: String):
         # trigger the stop condition. a truly empty line separates the header
         # from per-item doc comments.
         while i < lines.len():
-            trimmed := d_trim_left(lines[i])
+            trimmed := trim_left(lines[i])
             if trimmed.len() == 0:
                 break
             if trimmed[0] == "#":
@@ -326,13 +224,12 @@ fn comment_above(lines: List[String], at: Int) -> String:
 
 # format extracted docs as human-readable text.
 pub fn doc_format() -> String:
-    sep := " " + chr(226) + chr(128) + chr(148) + " "
     buf := io.string_buffer()
 
     # module header
     if d_mod_name != "":
         if d_mod_desc != "":
-            buf.write("{d_mod_name}{sep}{d_mod_desc}\n")
+            buf.write("{d_mod_name} — {d_mod_desc}\n")
         else:
             buf.write("{d_mod_name}\n")
 
@@ -367,14 +264,21 @@ pub fn doc_format() -> String:
 
 # format extracted docs as JSON.
 pub fn doc_format_json() -> String:
-    buf := io.string_buffer()
-    buf.write("{{\"module\":\"{d_escape_json_string(d_mod_name)}\",\"description\":\"{d_escape_json_string(d_mod_desc)}\",\"items\":[")
-    for item, i in d_items:
-        if i > 0:
-            buf.write(",")
-        buf.write("{{\"name\":\"{d_escape_json_string(item.name)}\",\"kind\":\"{item.kind}\",\"signature\":\"{d_escape_json_string(item.signature)}\",\"doc\":\"{d_escape_json_string(item.doc)}\"}}")
-    buf.write("]}}")
-    return buf.string()
+    scope := json.open_scope()
+    defer json.close_scope(scope)
+    items := json.make_array()
+    for found in d_items:
+        item := json.make_object()
+        json.object_set(item, "name", json.make_string(found.name))
+        json.object_set(item, "kind", json.make_string(found.kind))
+        json.object_set(item, "signature", json.make_string(found.signature))
+        json.object_set(item, "doc", json.make_string(found.doc))
+        json.array_push(items, item)
+    page := json.make_object()
+    json.object_set(page, "module", json.make_string(d_mod_name))
+    json.object_set(page, "description", json.make_string(d_mod_desc))
+    json.object_set(page, "items", items)
+    return json.encode(page)
 
 # check that all pub items have doc comments.
 # prints warnings for undocumented items. returns count of missing docs.
@@ -429,7 +333,7 @@ pub fn doc_search(query: String, start_dir: String) -> String!:
 
     scan_stdlib_documentation(stdlib_root)
 
-    sep := " " + chr(226) + chr(128) + chr(148) + " "
+    wanted := query.to_lower()
     buf := io.string_buffer()
     buf.write("search: \"{query}\"\n")
     mut found := false
@@ -444,18 +348,18 @@ pub fn doc_search(query: String, start_dir: String) -> String!:
         display_mod := if d_mod_name != "": d_mod_name else: mod_name
 
         # check module-level match
-        mod_match := contains_case_insensitive(display_mod, query) or contains_case_insensitive(d_mod_desc, query)
+        mod_match := display_mod.to_lower().contains(wanted) or d_mod_desc.to_lower().contains(wanted)
 
         # check item-level matches
         mut matching_items: List[DocItem] := []
         for item in d_items:
-            if contains_case_insensitive(item.doc, query) or contains_case_insensitive(item.signature, query):
+            if item.doc.to_lower().contains(wanted) or item.signature.to_lower().contains(wanted):
                 matching_items.push(item)
 
         if mod_match or matching_items.len() > 0:
             found = true
             if d_mod_desc != "":
-                buf.write("\n  {display_mod}{sep}{d_mod_desc}\n")
+                buf.write("\n  {display_mod} — {d_mod_desc}\n")
             else:
                 buf.write("\n  {display_mod}\n")
 
@@ -468,15 +372,14 @@ pub fn doc_search(query: String, start_dir: String) -> String!:
 
     return buf.string()
 
-test "find_doc_separator requires trailing space after em-dash so multibyte UTF-8 is never split":
-    emdash := chr(226) + chr(128) + chr(148)
-    # Without trailing space before a 2-byte UTF-8 char ("é"), must NOT match
-    assert_eq(find_doc_separator("mod " + emdash + "é"), -1)
-    # With trailing space, matches at the leading space
-    assert_eq(find_doc_separator("mod " + emdash + " description"), 3)
-    # Extracting a header with no trailing space after em-dash does not abort
-    doc_extract("# mod " + emdash + "é\npub fn f() -> Int:\n    return 1\n")
-    assert_eq(d_mod_name, "mod " + emdash + "é")
+test "a header line has a name and a description":
+    assert_eq(split_header("std.math - basic math"), ("std.math", "basic math"))
+    assert_eq(split_header("std.math — basic - and more"), ("std.math", "basic - and more"))
+    assert_eq(split_header("std.math - basic — and more"), ("std.math", "basic — and more"))
+    assert_eq(split_header("std.math"), ("std.math", ""))
+    # an em dash with no space after it doesn't separate anything
+    doc_extract("# mod —é\npub fn f() -> Int:\n    return 1\n")
+    assert_eq((d_mod_name, d_mod_desc), ("mod —é", ""))
 
 test "an unsafe function is documented like any other":
     doc_extract("# mod - about\n\n# reads a byte.\npub unsafe fn peek(p: Pointer) -> UInt8:\n    return p.load[UInt8]()\n")

@@ -564,8 +564,8 @@ s:
   ret i64 %r
 }
 
-; a number of up to four digits, which the runtime writes otherwise. see `four_digits` in
-; the runtime.
+; append a number of up to four digits and give back a flag and its length. the runtime
+; writes any other number. see `four_digits` in the runtime.
 define internal {i64, i64} @pith.buffer_write_int(i64 %h, i64 %v) alwaysinline nounwind {
   %ok0 = call i1 @pith.is_buffer(i64 %h)
   %small = icmp ult i64 %v, 10000
@@ -633,10 +633,10 @@ define internal i64 @pith.json_escapes(i64 %w) alwaysinline nounwind {
   %r = and i64 %a2, -9187201950435737472
   ret i64 %r
 }
-; a text as json writes it. a key is mostly a literal of 1 to 16 bytes, once the functions
-; that pass it on are inlined. then llvm knows the text, that nothing in it is escaped, and
-; all else below but the stores. `llvm.objectsize` finds such a literal: it gives -1 for a
-; text that llvm doesn't know, which the runtime writes.
+; append a text the way json writes it. most keys are literals of 1 to 16 bytes, and once
+; the functions that pass one on are inlined, llvm works out all of this but the stores.
+; `llvm.objectsize` tells such a literal from a text that is only known when the program
+; runs: its size is -1 for that, and the runtime writes it.
 define internal i64 @pith.buffer_write_json_text(i64 %h, i64 %s, i64 %lead, i64 %lead_n, i64 %trail, i64 %trail_n) alwaysinline nounwind {
   %t = inttoptr i64 %s to ptr
   %size = call i64 @llvm.objectsize.i64.p0(ptr %t, i1 false, i1 true, i1 false)
@@ -656,7 +656,8 @@ k:
   %head_ok = and i1 %mok, %n_ok
   br i1 %head_ok, label %t0, label %s0
 t0:
-  ; the last 8 bytes of the text, or all of it, which follows the length in its header
+  ; the last 8 bytes of the text. a shorter one is read with the end of its header, which
+  ; is then shifted out.
   %past = sub i64 %n, 8
   %is_word = icmp uge i64 %n, 8
   %last = getelementptr i8, ptr %t, i64 %past

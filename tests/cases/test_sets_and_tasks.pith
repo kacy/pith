@@ -1,0 +1,37 @@
+# each task fills a set of its own and looks for the numbers in it. a search compares 16 bytes at
+# once, so a task that is interrupted there has to go on with the same 16 bytes. on arm, it used
+# to keep only half of them, and the set then seemed to have lost elements.
+
+# more tasks than workers, so that they have to take turns
+TASKS := 40
+SIZE := 5000
+ROUNDS := 160
+
+fn mistakes(id: Int) -> Int:
+    mut wrong := 0
+    for _ in 0..ROUNDS:
+        numbers: Set[Int] := {}
+        for i in 0..SIZE:
+            numbers.add(i * TASKS + id)
+        if numbers.len() != SIZE:
+            wrong += 1
+        for i in 0..SIZE:
+            if not numbers.contains(i * TASKS + id):
+                wrong += 1
+        mut passed := 0
+        for number in numbers:
+            if number % TASKS == id:
+                passed += 1
+        if passed != SIZE:
+            wrong += 1
+    return wrong
+
+fn main() -> Int:
+    mut tasks: List[Task[Int]] := []
+    for id in 0..TASKS:
+        tasks.push(spawn mistakes(id))
+    mut wrong := 0
+    for task in tasks:
+        wrong += await task
+    print("mistakes: {wrong}")
+    return if wrong == 0: 0 else: 1

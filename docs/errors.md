@@ -659,7 +659,8 @@ The checker also emits `E241` when a struct constructor sets the same named fiel
 
 The parser encountered a token sequence that does not form a valid expression,
 pattern, or declaration. A bare name alone as a statement, such as `x` on its
-own line, is reported here too, because it has no effect.
+own line, is reported here too, because it has no effect. So is `ref` ahead of a
+parameter's name: lists, maps, sets and structs are shared with the caller without it.
 
 It also reports input nested past the parser's limits: expressions, types or
 patterns more than 256 levels deep, an expression tree deeper than 25,000

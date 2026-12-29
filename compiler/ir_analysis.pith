@@ -396,7 +396,7 @@ fn ir_tuple_call_uses_safe(node: Node, name: String, is_result: Bool) -> Bool:
 # shell-only cleanup. everything unresolvable stays excluded the same way:
 # a named argument to an imported callee (the record is by position), a
 # struct or enum construction (stores every argument), a builtin
-# or closure-typed callee (no declaration to read), a `mut`/`ref` parameter,
+# or closure-typed callee (no declaration to read), a `mut` parameter,
 # and a recursive chain already being walked. erring that way keeps the leak
 # the cascade has always tolerated and can never free a live payload.
 #
@@ -634,8 +634,7 @@ fn ir_collect_decl_shadow_names(decl_idx: Int, body_idx: Int, out: Map[String, B
     for child in get_node(decl_idx).children:
         cn := get_node(child)
         if cn.kind == "param":
-            mut pname := cn.value.strip_suffix(" mut").unwrap_or(cn.value)
-            pname = pname.strip_suffix(" ref").unwrap_or(pname)
+            pname := cn.value.strip_suffix(" mut").unwrap_or(cn.value)
             if pname.len() > 0:
                 out.insert(pname, true)
     ir_collect_body_shadow_names(body_idx, out)
@@ -1152,8 +1151,8 @@ fn ir_tuple_walk_fn_decl(fname: String) -> Int:
     return -1
 
 # the declared parameter a call argument lands in: a named argument by its own
-# name, a positional one by index among the param nodes. a `mut` or `ref`
-# modifier is folded into the param node's value after a space; such a
+# name, a positional one by index among the param nodes. a `mut` modifier
+# is folded into the param node's value after a space; such a
 # parameter is not a plain borrow, so the space makes the lookup miss and the
 # argument stays excluded.
 fn ir_tuple_walk_param_name(decl_idx: Int, arg_pos: Int, arg_name: String) -> String:

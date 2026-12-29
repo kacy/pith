@@ -33,6 +33,7 @@ cases=(
   tests/leaks/leak_index_key
   tests/leaks/leak_direct_store
   tests/leaks/leak_operand_early_exit
+  tests/leaks/leak_variant_payload
   tests/leaks/leak_result_slot_miss
   tests/leaks/leak_method_on_string
   tests/leaks/leak_generic_results

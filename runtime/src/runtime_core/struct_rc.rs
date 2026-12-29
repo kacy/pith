@@ -39,6 +39,12 @@ fn struct_alloc_uninit(total: usize) -> *mut u8 {
 const STRUCT_ALLOC_HOOKS: u8 =
     crate::switches::PERF_STATS | crate::switches::ALLOC_SITES | crate::switches::RC_CHECK;
 
+/// Whether an allocation may take a recycled block and do nothing else.
+#[inline(always)]
+pub(super) fn allocates_from_pool(switches: u8) -> bool {
+    switches & (STRUCT_ALLOC_HOOKS | crate::switches::STRUCT_POOL) == crate::switches::STRUCT_POOL
+}
+
 /// Allocate a struct of `num_fields` words, zeroed, with one strong count and
 /// no destructor. Null when it has no fields.
 ///
@@ -66,7 +72,7 @@ pub unsafe extern "C" fn pith_struct_alloc_unset(num_fields: i64) -> i64 {
 #[inline(always)]
 unsafe fn struct_alloc<const ZERO: bool>(num_fields: i64) -> i64 {
     let switches = crate::switches::get();
-    if switches & (STRUCT_ALLOC_HOOKS | crate::switches::STRUCT_POOL) == crate::switches::STRUCT_POOL
+    if allocates_from_pool(switches)
         && (1..=STRUCT_POOL_MAX_FIELDS).contains(&num_fields)
     {
         let size = num_fields as usize * 8;
@@ -206,7 +212,7 @@ fn struct_alloc_diagnostics(num_fields: i64) {
 pub const STRUCT_MAGIC: u32 = 0x50535452; // "PSTR"
 pub const STRUCT_HEADER: usize = 32;
 /// The most fields a struct can have for its block to be recycled.
-const STRUCT_POOL_MAX_FIELDS: i64 = ((STRUCT_POOL_MAX_TOTAL - STRUCT_HEADER) / 8) as i64;
+pub const STRUCT_POOL_MAX_FIELDS: i64 = ((STRUCT_POOL_MAX_TOTAL - STRUCT_HEADER) / 8) as i64;
 /// The header codegen writes for a box it builds in a stack slot (the ir's
 /// `tuple_stack`), the same words `pith_struct_alloc` writes: magic, one strong
 /// count, the implicit weak unit, the payload size, and no destructor. The

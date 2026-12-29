@@ -2,25 +2,30 @@
 #
 # encodes a batch of 32 realistic OrderEvent structs (including strings with
 # quotes, backslashes and newlines that require escaping, booleans, ints and
-# int arrays) into a JSON array across two modes:
+# int arrays) into a JSON array across three modes:
 #
 #   writer  direct streaming ByteBuffer encoding via std.json.write_*_bytes
 #   dom     dynamic JSON arena tree construction (make_object/make_array) +
 #           json.encode_bytes inside a checkpoint/restore frame
+#   value   json.encode_value of a struct that holds the batch, which adds
+#           `{"events":}` around the array
 #
-# usage: json_encode <writer|dom> <rounds>
+# usage: json_encode <writer|dom|value> <rounds>
 
 import std.bytes as bytes
 import std.json as json
 
 struct OrderEvent:
-    active: Bool
-    buckets: List[Int]
-    id: Int
-    latency_us: Int
-    message: String
-    region: String
-    service: String
+    pub active: Bool
+    pub buckets: List[Int]
+    pub id: Int
+    pub latency_us: Int
+    pub message: String
+    pub region: String
+    pub service: String
+
+struct OrderBatch:
+    pub events: List[OrderEvent]
 
 fn arg_text(i: Int, fallback: String) -> String:
     argv := args()
@@ -123,26 +128,36 @@ fn encode_dom_round(batch: List[OrderEvent]) -> Bytes!:
     json.restore(mark)
     return raw
 
+# what a round adds to the checksum: a few bytes of its text.
+fn sample(data: Bytes) -> Int:
+    n := data.len()
+    return data[0] + data[n / 2] + data[n - 1]
+
+fn sample_text(text: String) -> Int:
+    n := text.len()
+    return ord(text[0]) + ord(text[n / 2]) + ord(text[n - 1])
+
 fn main() -> Int!:
     mode := arg_text(1, "writer")
     rounds := arg_int(2, 20000)
     batch := make_batch()
+    orders := OrderBatch(batch)
     mut total_bytes := 0
     mut first_hash := 0
     mut sample_sum := 0
-    mut r := 0
-    while r < rounds:
-        mut raw := bytes.empty()
-        if mode == "dom":
-            raw = encode_dom_round(batch)!
-        else:
-            raw = encode_writer_round(batch)!
-        n := raw.len()
-        total_bytes = total_bytes + n
+    for r in 0..rounds:
+        if mode == "value":
+            text := json.encode_value(orders)!
+            total_bytes += text.len()
+            sample_sum += sample_text(text)
+            if r == 0:
+                first_hash = hash_bytes(bytes.from_string_utf8(text))
+            continue
+        raw := if mode == "dom": encode_dom_round(batch)! else: encode_writer_round(batch)!
+        total_bytes += raw.len()
+        sample_sum += sample(raw)
         if r == 0:
             first_hash = hash_bytes(raw)
-        sample_sum = sample_sum + raw[0] + raw[n / 2] + raw[n - 1]
-        r = r + 1
     print("json_encode mode={mode} rounds={rounds} bytes={total_bytes}")
     print("checksum={first_hash}:{total_bytes}:{sample_sum}")
     return 0

@@ -4,20 +4,18 @@
 # takes IrEmitHooks from ir_lower to evaluate nested expressions and blocks
 # without introducing an import cycle.
 
-from ast import Node, get_node, node_kind
+from ast import Node, get_node, node_kind, node_value
 from checker import c_argument_widens_to_optional, c_argument_widens_to_result, c_get_expr_type, c_interface_coercion, c_result_widening_target
 from checker_tables import struct_declared_module
 from types import get_type_info
-from ir_common import ir_copy_var_regs, ir_copy_var_types
+from ir_common import ir_copy_var_regs, ir_copy_var_types, ir_default_symbol
 from ir_symbols import ir_plain_method_name
-from ir_alpha_rename import ir_alpha_rename_fn, ir_alpha_undo
 from ir_builder import ir_emit, ir_label, ir_new_temp_name, ir_reg, ir_str, ir_zero_reg
 from ir_state import IrEmitHooks, ir_enum_payload_kinds, ir_func_local_names, ir_getter_consumed_idx, ir_inflight_drop, ir_inflight_pop, ir_inflight_push, ir_interface_coercion_bypass, ir_kinded_rc_binds, ir_loop_var_slots, ir_opt_pair_consumed_idx, ir_optional_tuple_dtor_needed, ir_return_move_candidates, ir_return_moved_names, ir_select_takes_counts, ir_tuple_dtor_sigs, ir_var_regs, ir_var_types
 from ir_types import ir_bytes_keyed_type, ir_checked_type, ir_is_declared_callable, ir_literal_expr_type, ir_lookup_name_type, ir_lookup_specialized_method, ir_rc_kind, ir_struct_field_default_node, ir_type_from_tid
 from ir_primitives import ir_call_arg_expr_index, ir_emit_call0, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call4, ir_emit_call_text, ir_emit_label, ir_emit_optional_attach_dtor, ir_emit_optional_none_value, ir_join_arg_regs, ir_kinded_rebind, ir_optional_flag_field, ir_optional_value_as, ir_rc_release_reg, ir_rc_retain_reg, ir_string_release_reg, ir_string_retain_reg
 from ir_collections_ops import ir_empty_collection_init_call_name, ir_map_uses_int_keys, ir_normalize_collection_target, ir_set_add_name, ir_set_new_name
 from ir_match_emit import ir_resolved_variant_kinds_for_tid
-from ir_metadata_collect import ir_enter_body_module, ir_leave_body_module
 from ir_storage_emit import ir_element_tag_code, ir_emit_element_tag_const, ir_emit_name_load, ir_emit_name_store
 from ir_type_infer import ir_bytes_keyed_target, ir_container_store_takes_count, ir_ctor_field_count, ir_ctor_field_inner_type_name, ir_ctor_field_name_at, ir_ctor_field_tid, ir_ctor_field_type_name, ir_empty_literal_is_typed, ir_infer_type, ir_is_sync_primitive_name, ir_is_unsigned_word, ir_list_ctor_for_elem_kind, ir_lookup_impl_method_for, ir_map_kind_store_name, ir_method_call_arg_expr, ir_method_receiver_type, ir_optional_inner_type_of_tid, ir_owned_container_store_name, ir_store_learns_kind, ir_string_lit_single_byte, ir_struct_args_have_names, ir_struct_field_is_weak, ir_tuple_dtor_name, ir_tuple_elem_code, ir_tuple_sig_has_rc, ir_value_is_already_the_optional
 from ir_analysis import ir_callee_runs_user_code, ir_later_operands_drop, ir_select_arm_returns_binding, ir_subtree_assigns_name, ir_subtree_keeps_storage, ir_subtree_mentions_ident
@@ -57,6 +55,17 @@ pub fn ir_emit_weak_payload_with(val_idx: Int, hooks: IrEmitHooks) -> Int:
     # struct and the field read it back alive.
     elif value_kind == "struct" and not ir_expr_is_borrowed(val_idx):
         ir_emit_call1(ir_reg(), "pith_struct_release", "void", val_r)
+    return payload_r
+
+# the default of a weak field: the target of an optional that is let go again
+fn ir_emit_weak_default(sname: String, tid: Int, field_name: String, hooks: IrEmitHooks) -> Int:
+    default_idx := ir_struct_field_default_node(sname, field_name)
+    if default_idx < 0 or node_kind(default_idx) == "none_lit":
+        return ir_zero_reg()
+    shell_r := ir_emit_owned_field_default(sname, tid, field_name, default_idx, hooks)
+    payload_r := ir_optional_value_as(shell_r, "unknown")
+    ir_emit_call1(ir_reg(), "pith_struct_weak_retain", "void", payload_r)
+    ir_emit_call1(ir_reg(), "pith_struct_release", "void", shell_r)
     return payload_r
 
 # emit one call argument. a plain value the checker widened to an optional
@@ -494,13 +503,43 @@ pub fn ir_try_emit_string_self_append(name: String, val_idx: Int, update_var_reg
     ir_emit_string_parts_join(part_nodes, part_is_interp, 1, name, update_var_regs, hooks)
     return true
 
+## whether the default of a field is written where the struct is built: a literal without
+## names in it, or a variant that is a number. any other default is an expression of the
+## struct's own module, and gets a function there (ir_emit_default_functions).
+pub fn ir_default_is_inline(default_idx: Int) -> Bool:
+    node := get_node(default_idx)
+    return match node.kind:
+        "int_lit" | "float_lit" | "bool_lit" | "string_lit" | "none_lit" => true
+        "list" | "map" | "set" => node.children.is_empty()
+        "unary" => node.value == "negate" and ir_default_is_inline(node.children[0])
+        "field_access" => ir_default_variant(default_idx) >= 0
+        _ => false
+
+# the number of the variant that a default such as `Status.Open` names, or -1 when it is
+# something else or the variants of the enum are not numbers.
+fn ir_default_variant(default_idx: Int) -> Int:
+    node := get_node(default_idx)
+    info := get_type_info(c_get_expr_type(default_idx))
+    if info.kind != "enum" or info.name != node_value(node.children[0]):
+        return -1
+    for payload in info.variant_types:
+        if not payload.is_empty():
+            return -1
+    if c_argument_widens_to_optional(default_idx) or c_interface_coercion(default_idx) >= 0:
+        return -1
+    return info.variants.index_of(node.value).unwrap_or(-1)
+
 # a field's `= {}` or `= []` default. the declaration is shared by every
 # instance of a generic struct, so the literal's own checked type can name a
 # type parameter (`m: Map[String, T] = {}`); the instance's field type is the
 # concrete one, and it picks the container, so a Bag[String] owns its strings.
-fn ir_emit_field_default(sname: String, tid: Int, field_name: String, default_idx: Int, hooks: IrEmitHooks) -> Int:
+fn ir_emit_inline_default(sname: String, tid: Int, field_name: String, default_idx: Int, hooks: IrEmitHooks) -> Int:
     field_tid := ir_ctor_field_tid(sname, tid, field_name)
     vn := get_node(default_idx)
+    if vn.kind == "field_access":
+        r := ir_reg()
+        ir_emit("iconst {r} {ir_default_variant(default_idx)}")
+        return r
     if field_tid >= 0 and vn.children.len() == 0 and (vn.kind == "list" or vn.kind == "map"):
         info := get_type_info(field_tid)
         if vn.kind == "list" and info.kind == "list" and info.inner >= 0:
@@ -520,31 +559,19 @@ fn ir_emit_field_default(sname: String, tid: Int, field_name: String, default_id
                 r := ir_reg()
                 ir_emit_call0(r, ctor, ir_normalize_collection_target(target))
                 return r
-    # the default is written outside of the function that builds the struct here, so its names
-    # don't mean locals of that function. it binds no name itself (give_default_a_function).
-    undo := ir_alpha_rename_fn(default_idx)
-    local_names := ir_func_local_names
-    var_regs := ir_var_regs
-    loop_slots := ir_loop_var_slots
-    ir_func_local_names = {}
-    ir_var_regs = {}
-    ir_loop_var_slots = {}
-    value := ir_emit_holder_value_with(default_idx, ir_ctor_field_type_name(sname, tid, field_name), ir_ctor_field_inner_type_name(sname, tid, field_name), hooks)
-    ir_func_local_names = local_names
-    ir_var_regs = var_regs
-    ir_loop_var_slots = loop_slots
-    ir_alpha_undo(undo)
-    return value
+    return ir_emit_holder_value_with(default_idx, ir_ctor_field_type_name(sname, tid, field_name), ir_ctor_field_inner_type_name(sname, tid, field_name), hooks)
 
-## the default of a field of the struct `tid`, with a count for the struct that gets it. an
-## expression in the default uses the names of the struct's own module.
+## the default of a field of the struct `tid`, with a count for the struct that gets it.
 pub fn ir_emit_owned_field_default(sname: String, tid: Int, field_name: String, default_idx: Int, hooks: IrEmitHooks) -> Int:
-    saved := ir_enter_body_module(struct_declared_module(tid))
-    value := ir_emit_field_default(sname, tid, field_name, default_idx, hooks)
-    kind := ir_rc_kind(ir_ctor_field_type_name(sname, tid, field_name))
+    field_type := ir_ctor_field_type_name(sname, tid, field_name)
+    if not ir_default_is_inline(default_idx):
+        r := ir_reg()
+        ir_emit_call0(r, ir_default_symbol(struct_declared_module(tid), sname, field_name), field_type)
+        return r
+    value := ir_emit_inline_default(sname, tid, field_name, default_idx, hooks)
+    kind := ir_rc_kind(field_type)
     if kind != "" and kind != "tuple" and ir_expr_is_borrowed(default_idx):
         ir_rc_retain_reg(value, kind)
-    ir_leave_body_module(saved)
     return value
 
 # emit a struct built with named fields (`Point(x: 3, y: 4)`). fields can be
@@ -583,13 +610,10 @@ fn ir_emit_struct_named_init(sname: String, arg_nodes: List[Int], tid: Int, hook
         if ir_struct_field_is_weak(sname, field_name):
             # a weak field stores the bare target pointer (0 = none), not an
             # owning tuple, so it never keeps the target alive.
-            mut init_node := value_node
-            if init_node < 0:
-                init_node = ir_struct_field_default_node(sname, field_name)
-            if init_node >= 0:
-                field_regs.push(ir_emit_weak_payload_with(init_node, hooks))
+            if value_node >= 0:
+                field_regs.push(ir_emit_weak_payload_with(value_node, hooks))
             else:
-                field_regs.push(ir_zero_reg())
+                field_regs.push(ir_emit_weak_default(sname, tid, field_name, hooks))
         elif value_node >= 0:
             fr := ir_emit_holder_value_with(value_node, field_type, ir_ctor_field_inner_type_name(sname, tid, field_name), hooks)
             named_field_kind := ir_rc_kind(field_type)
@@ -649,10 +673,7 @@ pub fn ir_emit_struct_positional_init(sname: String, arg_nodes: List[Int], tid: 
         field_name := ir_ctor_field_name_at(sname, tid, field_idx)
         default_idx := ir_struct_field_default_node(sname, field_name)
         if ir_struct_field_is_weak(sname, field_name):
-            if default_idx >= 0:
-                field_regs.push(ir_emit_weak_payload_with(default_idx, hooks))
-            else:
-                field_regs.push(ir_zero_reg())
+            field_regs.push(ir_emit_weak_default(sname, tid, field_name, hooks))
         elif default_idx >= 0:
             ftype := ir_ctor_field_type_name(sname, tid, field_name)
             dr := ir_emit_owned_field_default(sname, tid, field_name, default_idx, hooks)

@@ -720,7 +720,11 @@ are centralized in `backend/shared/src/ir_symbols.rs` (`__g_`,
 
 **Struct construction.** Struct literals are lowered by the self-hosted emitter
 to `__struct_alloc(NFIELDS)` + `sstore` (and `pith_struct_set_dtor` when the
-type needs a destructor). The consumer, validator, and count checker also
+type needs a destructor). An omitted field gets its default. A literal without
+names is written at the construction. Any other default has a function without
+parameters in the module that declares the struct,
+`<mod>$__default_<Struct>.<field>`, and the construction calls it and takes over
+the count of the value. The consumer, validator, and count checker also
 support explicit `salloc REG StructName NFIELDS f0 ...` and the legacy
 `call REG StructName NFIELDS f0 ...` construction forms.
 

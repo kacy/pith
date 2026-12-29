@@ -1,0 +1,121 @@
+# a result read out of a tuple, a struct, a list, a map or a branch stays with whoever held
+# it first, and one that is wrapped on its way into a call belongs to the wrapper.
+type Pair = (String, Item)
+
+struct Item:
+    mut label: String
+
+struct Box[T]:
+    mut v: T
+
+struct Holder:
+    mut held: Pair!
+    mut maybe: (Pair!)? = none
+
+fn load(i: Int) -> Pair!:
+    if i % 3 == 0:
+        fail "bad {i}"
+    return ("a{i}", Item("b{i}"))
+
+fn size(x: Pair!) -> Int:
+    if x.is_ok:
+        found := x catch ("", Item(""))
+        return found.0.len() + found.1.label.len()
+    return x.err.len()
+
+fn size_of(x: (Pair!)?, more: (Pair!)? = none) -> Int:
+    extra := if let y = more: size(y) else: 0
+    return extra + (if let y = x: size(y) else: 1)
+
+fn nested(x: (Pair?)!) -> Int:
+    if not x.is_ok:
+        return x.err.len()
+    return if let y = x catch none: y.0.len() else: 1
+
+fn twice(x: (Pair?)?) -> Int:
+    if let y = x:
+        return if let z = y: z.0.len() else: 1
+    return 0
+
+fn in_tuple(x: ((Pair!)?, Int)) -> Int:
+    return size_of(x.0) + x.1
+
+impl Holder:
+    fn add(x: (Pair!)?) -> Int:
+        return size_of(x, self.maybe) + size(self.held)
+
+    fn give() -> Pair!:
+        return self.held
+
+fn pair(x: Pair!) -> (Pair!, Int):
+    return (x, 1)
+
+fn both(x: Pair!) -> List[Pair!]:
+    return [x, x]
+
+fn same[T](x: T) -> T:
+    return x
+
+fn some(x: Pair!, there: Bool) -> (Pair!)?:
+    return if there: x else: none
+
+# a result read out of a temporary that a caller holds as well: `p` keeps its value
+fn reads(p: Pair!, q: Pair!, i: Int) -> Int:
+    a := pair(p).0
+    b := Box(p).v
+    c := both(p)[0]
+    d := {"a": p}["a"]
+    e := (p, 0).0
+    f := [q, p][1]
+    g := if i % 2 == 0: pair(p).0 else: both(q)[1]
+    h := same(p)
+    again := fn(n: Int) => p
+    j := again(i)
+    k := some(p, i % 2 == 0).unwrap_or(q)
+    mut m := q
+    m = pair(p).0
+    m = both(q)[0]
+    n := Holder(p).give()
+    first := size(a) + size(b) + size(c) + size(d) + size(e) + size(f)
+    return first + size(g) + size(h) + size(j) + size(k) + size(m) + size(n)
+
+# `reduce` hands on its starting value when there is nothing to go through
+fn starts(p: Pair!, none_left: List[Int]) -> Int:
+    a := reduce(none_left, pair(p).0, fn(so_far: Pair!, n: Int) -> Pair! => so_far)
+    b := none_left.reduce(pair(p).0, fn(so_far: Pair!, n: Int) -> Pair! => so_far)
+    c := [1, 2].reduce(p, fn(so_far: Pair!, n: Int) -> Pair! => pair(so_far).0)
+    return size(a) + size(b) + size(c)
+
+# a branch and a fallback of an own box and a borrowed one
+fn branches(p: Pair!, i: Int) -> Int:
+    a := if i % 2 == 0: load(i) else: p
+    b := if i % 2 == 0: load(i) else: pair(p).0
+    c := some(p, i % 2 == 0).unwrap_or(load(i))
+    if a.is_err:
+        return a.err.to_upper().len() + size(c)
+    return a.ok.0.len() + size(b) + size(c)
+
+# a result that is wrapped on its way into a call
+fn wraps(i: Int) -> Int:
+    f := size_of
+    holder := Holder(load(i), load(i + 1))
+    task := spawn size_of(load(i), load(i + 1))
+    first := size_of(load(i)) + size_of(load(i), load(i + 1)) + size_of(pair(load(i)).0)
+    second := f(load(i), none) + holder.add(load(i)) + in_tuple((load(i), 2))
+    return first + second + nested(tried(i)) + twice(some_pair(i)) + (await task)
+
+fn tried(i: Int) -> (Pair?)!:
+    if i % 3 == 0:
+        fail "tried {i}"
+    return some_pair(i)
+
+fn some_pair(i: Int) -> Pair?:
+    return if i % 2 == 0: none else: ("a{i}", Item("b{i}"))
+
+fn main():
+    for i in 1..5:
+        p := load(i)
+        q := load(i + 1)
+        before := size(p) + size(q)
+        for round in 0..3:
+            print("{i} {reads(p, q, round)} {starts(p, [])} {branches(p, round)} {wraps(i + round)} {size(p) + size(q) == before}")

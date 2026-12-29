@@ -375,7 +375,7 @@ fn ir_emit_binary_expr(node: Node) -> Int:
     ir_plain_int_arith = false
     ir_exact_int_arith = false
     opt_cmp := (node.value == "eq" or node.value == "neq") and ir_binary_is_optional_compare(node)
-    right_drops := not ir_subtree_keeps_storage(node.children[1], -1, -1)
+    right_drops := not ir_subtree_keeps_storage(node.children[1], none)
     left_r := ir_emit_binary_operand(node.children[0], node.value, opt_cmp, right_drops)
     left_pin := ir_pin_operand(node.children[0], left_r, right_drops)
     # the left operand's count, its own or a pin's, is in flight while the
@@ -902,7 +902,7 @@ fn ir_emit_index_expr(idx: Int, node: Node) -> Int:
     # pins the container for the read. the element then takes a count of its
     # own before the pin goes, since the pin may have been the container's
     # last, and ir_read_pins_container tells the consumer it arrives owned.
-    obj_pin := ir_pin_inflight(node.children[0], obj_r, not ir_subtree_keeps_storage(node.children[1], -1, -1))
+    obj_pin := ir_pin_inflight(node.children[0], obj_r, not ir_subtree_keeps_storage(node.children[1], none))
     if obj_pin.len() > 0:
         read_r := ir_emit_index_read(idx, node, obj_r)
         if ir_index_reads_owned_element(idx):
@@ -2556,7 +2556,7 @@ fn ir_emit_field_assignment(target_idx: Int, value_idx: Int) -> Bool:
     obj_r := ir_expr(recv_idx)
     # the receiver read out of storage (`h.o.name = v`) has to outlive a
     # value that can drop it
-    recv_pin := ir_pin_operand(recv_idx, obj_r, not ir_subtree_keeps_storage(value_idx, -1, -1))
+    recv_pin := ir_pin_operand(recv_idx, obj_r, not ir_subtree_keeps_storage(value_idx, none))
     recv_in_flight := ir_inflight_operand(recv_idx, obj_r, recv_pin)
     field_type := ir_checked_struct_field_type(recv_idx, fname)
     value_type := if field_type.len() > 0: field_type else: ir_infer_type(value_idx)
@@ -2620,12 +2620,12 @@ fn ir_emit_field_compound_assignment(target_idx: Int, value_idx: Int, compound_o
     if field_index < 0:
         return false
     obj_r := ir_expr(recv_idx)
-    recv_pin := ir_pin_operand(recv_idx, obj_r, not ir_subtree_keeps_storage(value_idx, -1, -1))
+    recv_pin := ir_pin_operand(recv_idx, obj_r, not ir_subtree_keeps_storage(value_idx, none))
     recv_in_flight := ir_inflight_operand(recv_idx, obj_r, recv_pin)
     field_type := ir_checked_struct_field_type(recv_idx, fname)
     joins_text := ir_rc_kind(field_type) == "string"
     cur := ir_reg()
-    if joins_text and ir_subtree_keeps_storage(value_idx, -1, -1):
+    if joins_text and ir_subtree_keeps_storage(value_idx, none):
         # the value leaves the field alone, so it can run first. the append
         # then takes the field's own count, and grows the text in place when
         # that count is the only one.
@@ -3514,7 +3514,7 @@ fn ir_emit_for_indexed_stmt(node: Node, names: IrForBindingNames):
     # the length taken at the start still caps the walk and a body that
     # pushes does not loop forever. a converted iterable is a fresh list only
     # the loop can reach, so it needs neither.
-    may_drop := conversion_call.len() == 0 and item_kind != "char" and not ir_subtree_keeps_storage(node.children[1], -1, -1)
+    may_drop := conversion_call.len() == 0 and item_kind != "char" and not ir_subtree_keeps_storage(node.children[1], none)
     mut value_kind := ""
     if item_kind == "char":
         value_kind = "string"

@@ -589,7 +589,7 @@ fn ir_emit_list_reduce_call(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
 fn ir_emit_list_reduce_lowering(idx: Int, list_idx: Int, init_idx: Int, reducer_idx: Int, hooks: IrEmitHooks) -> Int:
     # the initial value runs after the list is read, so one that can drop the
     # list (`o.items.reduce(reset(o), f)`) needs the walked copy too
-    may_drop := ir_higher_order_fn_may_drop(reducer_idx) or not ir_subtree_keeps_storage(init_idx, -1, -1)
+    may_drop := ir_higher_order_fn_may_drop(reducer_idx) or not ir_subtree_keeps_storage(init_idx, none)
     list_r := ir_higher_order_walk_list(list_idx, hooks.emit_expr(list_idx), may_drop)
     list_inflight := ir_higher_order_walk_list_owned(list_idx, may_drop)
     if list_inflight:
@@ -681,7 +681,7 @@ fn ir_emit_list_index_search(node: Node, obj_type: String, hooks: IrEmitHooks) -
     list_r := hooks.emit_expr(list_idx)
     # a list read out of storage has to outlive a target that can drop it:
     # `o.items.contains(rename(o))` scanned a freed list
-    list_pin := ir_pin_inflight(list_idx, list_r, not ir_subtree_keeps_storage(target_idx, -1, -1))
+    list_pin := ir_pin_inflight(list_idx, list_r, not ir_subtree_keeps_storage(target_idx, none))
     target_r := ir_emit_call_arg_with(target_idx, hooks)
     mut elem_kind := ir_list_element_kind(list_idx)
     if obj_type == "list_string":

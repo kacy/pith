@@ -75,10 +75,16 @@ pub(crate) fn wait_native<'a, T>(
 }
 
 #[cfg(not(all(test, loom)))]
-pub(crate) use std::sync::{atomic::AtomicU8, Mutex, MutexGuard};
+pub(crate) use std::sync::{
+    atomic::{fence, AtomicBool, AtomicU8, AtomicUsize},
+    Mutex, MutexGuard,
+};
 
 #[cfg(all(test, loom))]
-pub(crate) use loom::sync::{atomic::AtomicU8, Mutex, MutexGuard};
+pub(crate) use loom::sync::{
+    atomic::{fence, AtomicBool, AtomicU8, AtomicUsize},
+    Mutex, MutexGuard,
+};
 
 /// Lock a loom-abstracted `sync::Mutex` through poisoning.
 #[inline]

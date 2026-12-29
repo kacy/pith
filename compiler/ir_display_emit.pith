@@ -4,14 +4,17 @@
 # display formatting, and owned `to_string` rendering for Result and Optional
 # values.
 
-from types import get_type_info
+from types import TID_STRING, get_type_info, lookup_type_id
 from type_names import written_names
 from ir_builder import ir_emit, ir_label, ir_new_temp_name, ir_reg, ir_str
 from ir_collections_ops import ir_for_iter_conversion_call
-from ir_state import ir_boxed_enums, ir_struct_names, ir_var_types
-from ir_types import ir_struct_base_name, ir_struct_field_count, ir_struct_field_name_at, ir_struct_field_type_name, ir_type_from_tid
-from ir_primitives import ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_label, ir_emit_optional_none_compare, ir_emit_result_flag_field, ir_emit_result_value_field, ir_optional_value_field, ir_rc_release_reg, ir_rc_retain_reg, ir_string_release_reg, ir_string_retain_reg
-from ir_type_infer import ir_is_unsigned_word, ir_lookup_impl_method_name
+from ir_state import ir_boxed_enums, ir_reset_func_frame, ir_struct_names, ir_var_types
+from ir_storage_emit import ir_emit_func_header
+from ir_count_marks import ir_emit_count_marks
+from ir_types import ir_sanitize_symbol, ir_struct_base_name, ir_struct_field_count, ir_struct_field_name_at, ir_type_from_tid
+from ir_primitives import ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_label, ir_emit_optional_none_compare, ir_emit_result_flag_field, ir_emit_result_value_field, ir_optional_value_field, ir_rc_release_reg, ir_rc_retain_reg, ir_string_release_reg, ir_string_retain_reg, ir_text
+from ir_type_infer import ir_is_unsigned_word, ir_lookup_impl_method_name, ir_struct_field_is_guarded, ir_struct_field_is_weak
+from checker import type_supports_stringify
 
 ALIGN_LEFT_BYTE := 60 # '<'
 ALIGN_CENTER_BYTE := 94 # '^'
@@ -179,67 +182,142 @@ fn ir_emit_display_set(set_r: Int, set_tid: Int, elem_tid: Int) -> Int:
     ir_rc_release_reg(list_r, "list")
     return r
 
-# a struct in interpolation renders through its show() impl when one
-# exists; otherwise as "Name(field: value, ...)" with scalar and string
-# fields formatted and anything deeper shown as "...".
-pub fn ir_emit_display_struct(obj_r: Int, full_name: String, struct_name: String, struct_tid: Int) -> Int:
+# a struct renders through its show() impl when one exists; otherwise through the text
+# function for its type.
+pub fn ir_emit_display_struct(obj_r: Int, full_name: String, struct_tid: Int) -> Int:
     show_name := ir_lookup_impl_method_name(full_name, "show")
-    if show_name.len() > 0:
-        # show() may drop what holds the value, such as the global it was read
-        # from
-        ir_rc_retain_reg(obj_r, "struct")
-        r := ir_reg()
-        ir_emit_call1(r, show_name, "string", obj_r)
-        ir_rc_release_reg(obj_r, "struct")
-        return r
-    mut acc_r := ir_reg()
-    ir_emit("strref " + acc_r.to_string() + " " + ir_str(written_names(struct_name) + "("))
-    total := ir_struct_field_count(struct_name)
-    for fi in 0..total:
-        field_name := ir_struct_field_name_at(struct_name, fi)
-        mut field_kind := ir_struct_field_type_name(struct_name, field_name)
-        mut field_tid := -1
-        if struct_tid >= 0:
-            sinfo := get_type_info(struct_tid)
-            if sinfo.kind == "struct" and fi < sinfo.field_types.len():
-                field_tid = sinfo.field_types[fi]
-                concrete_fk := ir_type_from_tid(field_tid)
-                if concrete_fk.len() > 0:
-                    field_kind = concrete_fk
-        mut label := field_name + ": "
-        if fi > 0:
-            label = ", " + field_name + ": "
-        label_r := ir_reg()
-        ir_emit("strref {label_r} {ir_str(label)}")
-        with_label := ir_reg()
-        ir_emit("concat {with_label} {acc_r} {label_r}")
-        ir_string_release_reg(acc_r)
-        field_r := ir_reg()
-        ir_emit("field {field_r} {obj_r} {fi * 8} {field_kind} {field_name}")
-        mut text_r := field_r
-        if field_kind == "int":
-            text_r = ir_reg()
-            ir_emit_call1(text_r, ir_int_text_fn(field_tid), "string", field_r)
-        elif field_kind == "float":
-            text_r = ir_reg()
-            ir_emit_call1(text_r, "float_to_string", "string", field_r)
-        elif field_kind == "bool":
-            text_r = ir_reg()
-            ir_emit_call1(text_r, "bool_to_string", "string", field_r)
-        elif field_kind != "string":
-            text_r = ir_reg()
-            ir_emit("strref " + text_r.to_string() + " " + ir_str("..."))
-        next_acc := ir_reg()
-        ir_emit("concat {next_acc} {with_label} {text_r}")
-        ir_string_release_reg(with_label)
-        if field_kind == "int" or field_kind == "float" or field_kind == "bool":
-            ir_string_release_reg(text_r)
-        acc_r = next_acc
-    close_r := ir_reg()
-    ir_emit("strref " + close_r.to_string() + " " + ir_str(")"))
+    if show_name.len() == 0:
+        tid := if ir_type_from_tid(struct_tid) == full_name: struct_tid else: lookup_type_id(full_name)
+        return ir_emit_call_text_fn(obj_r, tid)
+    return ir_emit_held_call(show_name, obj_r, "struct")
+
+# call a function that makes the text of a value. it can run a show(), which may drop what
+# holds the value, such as the global it was read from.
+fn ir_emit_held_call(name: String, value_r: Int, kind: String) -> Int:
+    ir_rc_retain_reg(value_r, kind)
+    r := ir_reg()
+    ir_emit_call1(r, name, "string", value_r)
+    ir_rc_release_reg(value_r, kind)
+    return r
+
+# the struct and tuple types that have a text function, over the whole program, and those
+# of them whose function is still to be written.
+mut ir_text_fns: Map[Int, Bool] := {}
+mut ir_text_fn_queue: List[Int] := []
+
+# the struct whose text function is being written, or -1.
+mut ir_text_holder := -1
+
+## forget the text functions of the program before.
+pub fn ir_reset_text_fns():
+    ir_text_fns = {}
+    ir_text_fn_queue = []
+
+# the text of a struct or a tuple, from the one function that the program has for its
+# type. a value whose type can hold the struct around it shows as "...", as the nodes in
+# a tree do: that text has no fixed depth.
+fn ir_emit_call_text_fn(value_r: Int, tid: Int) -> Int:
+    if tid < 0:
+        return ir_text("...")
+    if ir_text_holder >= 0:
+        mut seen: Map[Int, Bool] := {}
+        if ir_text_reaches(tid, ir_text_holder, seen):
+            return ir_text("...")
+    if not ir_text_fns.contains_key(tid):
+        ir_text_fns.insert(tid, true)
+        ir_text_fn_queue.push(tid)
+    return ir_emit_held_call(ir_text_fn_name(tid), value_r, if get_type_info(tid).kind == "tuple": "tuple" else: "struct")
+
+fn ir_text_fn_name(tid: Int) -> String:
+    return "__text_{ir_sanitize_symbol(ir_type_from_tid(tid))}_{tid}"
+
+# whether the text of a value of type `tid` can show a value of type `target`.
+fn ir_text_reaches(tid: Int, target: Int, seen: Map[Int, Bool]) -> Bool:
+    if tid == target:
+        return true
+    if tid < 0 or seen.contains_key(tid):
+        return false
+    seen.insert(tid, true)
+    info := get_type_info(tid)
+    if info.kind != "struct":
+        for inner in [info.inner, info.value_type]:
+            if ir_text_reaches(inner, target, seen):
+                return true
+        for element in info.elements:
+            if ir_text_reaches(element, target, seen):
+                return true
+        return false
+    if ir_lookup_impl_method_name(ir_type_from_tid(tid), "show").len() > 0:
+        return false
+    for at in 0..info.field_types.len():
+        if ir_text_reaches(ir_shown_field_tid(tid, at), target, seen):
+            return true
+    return false
+
+# the type of a struct's field, or -1 for one that shows as "...": a field with no text, a
+# weak one, and a guarded one, since nothing says that its lock is held.
+fn ir_shown_field_tid(struct_tid: Int, at: Int) -> Int:
+    struct_name := ir_displayable_struct_name(ir_type_from_tid(struct_tid))
+    name := ir_struct_field_name_at(struct_name, at)
+    if ir_struct_field_is_weak(struct_name, name) or ir_struct_field_is_guarded(struct_name, name):
+        return -1
+    field_types := get_type_info(struct_tid).field_types
+    if at >= field_types.len() or not type_supports_stringify(field_types[at]):
+        return -1
+    return field_types[at]
+
+## write the text functions that the code so far calls, and those that they call.
+pub fn ir_emit_text_fns():
+    while let tid = ir_text_fn_queue.pop():
+        kind := ir_type_from_tid(tid)
+        ir_reset_func_frame("string")
+        ir_emit_func_header(ir_text_fn_name(tid), 1, "string")
+        ir_emit("param value")
+        ir_var_types.insert("value", kind)
+        value_r := ir_display_load("value")
+        text_r := if kind == "tuple": ir_emit_tuple_text(value_r, tid) else: ir_emit_struct_text(value_r, tid)
+        ir_emit("ret {text_r}")
+        ir_emit_count_marks()
+        ir_emit("endfunc")
+
+# a struct without a show() of its own renders as "Name(field: value, ...)".
+fn ir_emit_struct_text(obj_r: Int, tid: Int) -> Int:
+    ir_text_holder = tid
+    struct_name := ir_displayable_struct_name(ir_type_from_tid(tid))
+    mut acc_r := ir_text(written_names(struct_name) + "(")
+    for at in 0..ir_struct_field_count(struct_name):
+        name := ir_struct_field_name_at(struct_name, at)
+        acc_r = ir_emit_joined(acc_r, ir_text("{if at > 0: ", " else: ""}{name}: "), TID_STRING)
+        field_tid := ir_shown_field_tid(tid, at)
+        if field_tid < 0:
+            acc_r = ir_emit_joined(acc_r, ir_text("..."), TID_STRING)
+        else:
+            acc_r = ir_emit_joined(acc_r, ir_emit_slot(obj_r, at, field_tid, name), field_tid)
+    ir_text_holder = -1
+    return ir_emit_joined(acc_r, ir_text(")"), TID_STRING)
+
+# a tuple renders as "(a, b)".
+fn ir_emit_tuple_text(tuple_r: Int, tid: Int) -> Int:
+    elements := get_type_info(tid).elements
+    mut acc_r := ir_text("(")
+    for element, at in elements:
+        acc_r = ir_emit_joined(acc_r, ir_emit_slot(tuple_r, at, element, "__tuple_{at}"), element)
+        acc_r = ir_emit_joined(acc_r, ir_text(if at + 1 < elements.len(): ", " else: ")"), TID_STRING)
+    return acc_r
+
+fn ir_emit_slot(obj_r: Int, at: Int, tid: Int, name: String) -> Int:
+    r := ir_reg()
+    ir_emit("field {r} {obj_r} {at * 8} {ir_type_from_tid(tid)} {name}")
+    return r
+
+# `acc_r`, which this releases, with the text of a borrowed value after it.
+fn ir_emit_joined(acc_r: Int, value_r: Int, value_tid: Int) -> Int:
+    text_r := ir_emit_stringify_value(value_r, value_tid)
     out_r := ir_reg()
-    ir_emit("concat {out_r} {acc_r} {close_r}")
+    ir_emit("concat {out_r} {acc_r} {text_r}")
     ir_string_release_reg(acc_r)
+    if text_r != value_r:
+        ir_string_release_reg(text_r)
     return out_r
 
 # a result payload rendered as text the caller owns. a string payload renders
@@ -366,7 +444,8 @@ pub fn ir_emit_stringify_value(value_r: Int, value_tid: Int) -> Int:
             return ir_emit_display_map(value_r, value_info.key_type, value_info.value_type)
         if value_info.kind == "set":
             return ir_emit_display_set(value_r, value_tid, value_info.inner)
-    display_name := ir_displayable_struct_name(value_type)
-    if display_name.len() > 0:
-        return ir_emit_display_struct(value_r, value_type, display_name, value_tid)
+        if value_info.kind == "tuple":
+            return ir_emit_call_text_fn(value_r, value_tid)
+    if ir_displayable_struct_name(value_type).len() > 0:
+        return ir_emit_display_struct(value_r, value_type, value_tid)
     return value_r

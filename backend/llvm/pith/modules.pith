@@ -192,7 +192,10 @@ impl ModuleWriter:
 
     ## the literals and globals, which the first module holds.
     fn write_data(out: ByteBuffer):
-        linkage := if self.modules.len() > 1 or self.program.runtime.shards > 1: "hidden" else: "internal"
+        runtime := self.program.runtime
+        # llvm drops a private global that nothing reads. the leak checker of the address
+        # sanitizer then reports what it held.
+        linkage := if self.modules.len() > 1 or runtime.shards > 1 or runtime.is_on("address"): "hidden" else: "internal"
         for literal in self.program.literals:
             self.write_literal(out, literal, linkage)
         for name in self.program.globals.keys().sort():

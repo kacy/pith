@@ -34,10 +34,12 @@ A syntax error shows up first, because it doesn't wait for the full check.
 
 ### Rename
 
-- It works for local names, parameters, functions, structs, enums and interfaces.
+- It works for local names, parameters, functions, structs, enums, interfaces and type
+  aliases. A type is renamed in annotations, patterns and imports too.
 - It refuses methods, struct fields, module names and functions called through a module,
   such as `sites.load`. Your editor says there's nothing to rename.
-- It doesn't change strings or comments.
+- It doesn't change strings, comments, or the `test` blocks of the files that yours
+  imports.
 
 Fix any errors first. Rename can miss a line that has one.
 

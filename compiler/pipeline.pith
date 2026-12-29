@@ -9,7 +9,7 @@ import std.os as os
 import std.os.path as paths
 import std.os.process as process
 from linking import link
-from toolchain import Native, abi_of, files_in, find_ir_driver, installed, is_older, program_from, read_native, record_abi
+from toolchain import Native, abi_of, files_in, find_ir_driver, installed, is_ir_driver, is_older, program_from, read_native, record_abi
 from workspace import run_step
 
 ## the hash seed that the compiler runs with, so that it builds the same source the same
@@ -166,9 +166,9 @@ fn make_object(job: Job, native: Native) -> String!:
 
 # where the library for this build is, or none when the build has to compile its functions
 # itself. the library has the usual settings, and a build that shows or checks the whole ir
-# needs them in there.
+# needs them in there. `ir_driver` makes the library, so it can't need one.
 fn find_library(job: Job, native: Native) -> String?!:
-    if not native.fits_library or checks_counts() or env("PITH_DUMP_IR") != "":
+    if not native.fits_library or checks_counts() or env("PITH_DUMP_IR") != "" or is_ir_driver(job.source):
         return none
     return native.library(if uses_llvm(job.release, env("PITH_BACKEND"))!: "llvm" else: "cranelift")
 

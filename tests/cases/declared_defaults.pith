@@ -1,0 +1,33 @@
+# the default of a field is built the way the struct's own module reads it, wherever the
+# struct is made. this file has another module under the alias `base`, no alias `hidden`,
+# and its own `Own` and `Kind`.
+import declared_pkg.other as base
+import std.bytes as bytes
+import std.json as json
+from declared_pkg.preset import GenericPreset, Preset
+from declared_pkg.config import Config
+
+struct Own:
+    pub name: String
+
+enum Kind:
+    B
+    A(Int)
+
+fn show(p: Preset) -> String:
+    return "{p.own} {p.point} {p.col == Preset(0).col} {p.kind == Preset(0).kind} {p.all} {p.gen} {p.make(5)} {p.later(6)}"
+
+fn in_generic[Own](x: Own) -> (Preset, GenericPreset[Own]):
+    return (Preset(9), GenericPreset(x))
+
+fn main():
+    print(show(Preset(1)))
+    print(show(Preset(t: 1, point: Preset(2).point)))
+    (one, two) := in_generic("x")
+    print(show(one))
+    print("{two.t} {two.own} {two.point} {two.col == one.col} {two.kind == one.kind} {two.all} {two.make(7)}")
+    print("{GenericPreset(1.5).all}")
+    read := json.decode[Config](bytes.from_string_utf8("{{\"name\": \"a\"}}"))
+    if read.is_ok:
+        print("{read.ok}")
+    print("{Own("mine").name} {Kind.A(1) == Kind.A(1)} {base.Pt("other").name}")

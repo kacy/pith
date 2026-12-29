@@ -3675,15 +3675,9 @@ pub fn c_struct_field_default_node(struct_name: String, field_name: String) -> I
 # module.
 fn default_calls_function(idx: Int) -> Bool:
     node := get_node(idx)
-    if (node.kind == "call" or node.kind == "method_call") and node.children.len() > 0:
-        callee := get_node(node.children[0])
-        made := c_get_expr_type(idx)
-        builds := made >= 0 and extract_base_type_name(get_type_info(made).name) == callee.value
-        # a builtin has no declaration, and is the same function everywhere
-        known := lookup_binding_index(builtin_scope_id(), callee.value)
-        builtin := node.kind == "call" and known >= 0 and binding_decl_node_at(known) < 0
-        if callee.kind == "ident" and not builds and not builtin:
-            return true
+    decl_idx := called_declaration(idx)
+    if decl_idx >= 0 and not declares_type(decl_idx) and (node.kind == "call" or names_module_alias(node.children[0])):
+        return true
     for child in node.children:
         if default_calls_function(child):
             return true
@@ -3696,8 +3690,10 @@ fn check_omitted_field_default(name: String, struct_tid: Int, field: String) -> 
     owner := struct_declared_module(struct_tid)
     if owner.len() == 0 or owner == current_checker_module_path:
         return true
-    default_idx := c_struct_field_default_node(name, field)
-    if default_idx < 0 or not default_calls_function(default_idx):
+    user := enter_module_scope(owner)
+    calls := default_calls_function(c_struct_field_default_node(name, field))
+    leave_signature_scope(user)
+    if not calls:
         return true
     report_error_with_fix("E321", "the default of '" + field + "' in " + name + " calls a function, which only module '" + owner + "' can do", "give '" + field + "' a value here, or add a function to '" + owner + "' that builds the struct")
     return false

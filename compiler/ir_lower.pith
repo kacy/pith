@@ -4,7 +4,6 @@
 
 from ast import Node, get_node, node_child, node_child_count, node_kind, node_value
 from checker import c_argument_widens_to_optional, c_argument_widens_to_result, c_get_expr_type, c_is_interface_value_type, c_pattern_type, c_result_widening_target
-from checker_tables import struct_declared_module
 from types import TID_NONE, TID_VOID, get_type_info
 from ir_count_marks import ir_count_mark_kind, ir_emit_holds_mark, ir_emit_value_mark
 from ir_ast_helpers import ir_list_contains
@@ -60,13 +59,9 @@ fn ir_emit_owned_branch_value(expr_idx: Int) -> Int:
 pub fn ir_emit_value_for_target(val_idx: Int, target_type: String) -> Int:
     return ir_emit_value_for_target_with(val_idx, target_type, ir_lower_hooks())
 
-## the default of a field of the struct `tid`, for a function of another module that builds
-## the struct. an expression in the default uses the names of the struct's own module.
-pub fn ir_emit_default_elsewhere(tid: Int, field_name: String, default_idx: Int) -> Int:
-    saved := ir_enter_body_module(struct_declared_module(tid))
-    value := ir_emit_owned_field_default(get_type_info(tid).name, tid, field_name, default_idx, ir_lower_hooks())
-    ir_leave_body_module(saved)
-    return value
+## the default of a field of the struct `tid`, for a function that builds one from a text.
+pub fn ir_emit_default(tid: Int, field_name: String, default_idx: Int) -> Int:
+    return ir_emit_owned_field_default(get_type_info(tid).name, tid, field_name, default_idx, ir_lower_hooks())
 
 fn ir_emit_value_for_target_inner(val_idx: Int, target_type: String, target_inner: String) -> Int:
     return ir_emit_value_for_target_inner_with(val_idx, target_type, target_inner, ir_lower_hooks())

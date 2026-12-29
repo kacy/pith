@@ -605,7 +605,7 @@ fn ir_tuple_record_tid(name: String, val_idx: Int):
     if tid < 0:
         return
     mut recorded := tid
-    if get_type_info(tid).kind == "optional":
+    if get_type_info(tid).kind == "optional" or c_argument_widens_to_optional(val_idx):
         recorded = -1
     elif not widened_res and (ir_expr_is_borrowed(val_idx) or not ir_shell_producer_transfers(val_idx)):
         recorded = -1
@@ -816,6 +816,14 @@ pub fn ir_result_local_releases_by_count(kind: String, name: String) -> Bool:
         return false
     tid := ir_tuple_local_tid[name]
     return tid >= 0 and get_type_info(tid).kind == "result" and ir_tuple_local_has_rc_payload(tid)
+
+## give a box that a local names a destructor for its payload, unless letting go of
+## the local takes the payload along. `x := m` is a second name for the box of `m`,
+## and the payload leaked when `x` was the last to go.
+pub fn ir_attach_local_box_dtor(name: String, box_r: Int, val_idx: Int):
+    if ir_tuple_cascade_names.contains(name) or ir_result_local_releases_by_count("tuple", name):
+        return
+    ir_attach_result_box_dtor(box_r, val_idx)
 
 # a result box handed back whole by a function that returns the box (the box
 # abi, which generic functions and most interface impl methods use) has to be
@@ -2221,7 +2229,7 @@ pub fn ir_owned_operand_kind(expr_idx: Int, expr_type: String) -> String:
 # with its payload. `f(m.get(k), xs[i])` leaked the shell when `xs[i]` missed, and
 # `f(a + b, xs[i])` with a `String?` parameter released the shell as a string.
 fn ir_fresh_operand_kind(expr_idx: Int) -> String:
-    if ir_expr_is_fresh_optional_shell(expr_idx) or ir_expr_is_fresh_tuple(expr_idx):
+    if ir_expr_is_fresh_optional_shell(expr_idx) or ir_expr_is_fresh_tuple(expr_idx) or node_kind(expr_idx) == "tuple":
         return "tuple"
     if ir_expr_is_fresh_result_box(expr_idx):
         return "result:{c_get_expr_type(expr_idx)}"
@@ -2244,11 +2252,11 @@ pub fn ir_inflight_operand(expr_idx: Int, r: Int, pin_kind: String) -> Bool:
 # a struct field's value holds a count once it is built (its own, or the
 # retain a borrowed one took), so it is in flight until the struct is
 # allocated: `Keys(derive(a)!, derive(b)!)` leaked the first key when the
-# second failed. an optional field's Some owns what it wraps, so letting the
-# shell go is enough; a tuple or a result field is left out, as in the operand
-# release. the answer is 1 when it went in.
-pub fn ir_inflight_field_value(r: Int, kind: String, optional: Bool) -> Int:
-    if kind.len() == 0 or (kind == "tuple" and not optional):
+# second failed. an optional, a tuple and a result box have a destructor for
+# what they hold (ir_emit_holder_value_with), so letting the shell go is enough.
+# the answer is 1 when it went in.
+pub fn ir_inflight_field_value(r: Int, kind: String) -> Int:
+    if kind == "":
         return 0
     ir_inflight_push(r, kind)
     return 1
@@ -3171,6 +3179,9 @@ pub fn ir_optional_subject_is_owned(idx: Int) -> Bool:
     # borrowed local/field keeps the box and payload with its owner.
     if (kind == "try" or kind == "try_expr") and node.children.len() > 0:
         return ir_extraction_operand_class(node.children[0]) != "borrowed"
+    # `?` hands out a counted payload when it frees the shell
+    if kind == "unwrap":
+        return not ir_expr_is_borrowed(idx)
     if kind != "call" and kind != "method_call":
         return false
     # an uncounted `.value()` spells like a method call and is a field read:

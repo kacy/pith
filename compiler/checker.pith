@@ -30,7 +30,7 @@ from checker_instances import InstancesSnapshot, add_request, enter_new_type, en
 import checker_guards as cg
 from checker_guards import GuardStateSnapshot, register_struct_field_guard, struct_field_guard_of, is_weak_field, register_struct_field_frozen, register_struct_field_weak, locked_paths_contains, push_locked_path, pop_locked_path, swap_locked_paths, restore_locked_paths, enter_guard_lambda, leave_guard_lambda, guard_of_value, path_is_held, all_shards_are_held, shard_index_key_pair, require_held_key, require_sharded_held_key, check_guarded_field, locked_path_text, locked_path_key, locked_path_names, locked_body_reassigns, locked_path_has_indexed_prefix, note_locked_path_fields, buffer_path, note_field_write, note_shared_field_site, check_guard_rules, check_lock_escapes_in_block, holds_shared_buffer_type
 from driver import dr_is_trusted_std_bytes_file
-from checker_equality import reset_equality_state, types_structurally_equal, types_compatible
+from checker_equality import is_same_type, reset_equality_state, types_structurally_equal, types_compatible
 from checker_extern import C_FLOAT, check_c_callback, check_extern_function, check_extern_struct, check_unsafe_use, extra_machine_type, is_memory_type
 from checker_exhaustiveness import collect_arm_pattern_bindings, check_match_exhaustiveness
 from checker_type_intern import intern_list_type, intern_set_type, intern_map_type, intern_task_type, intern_channel_type
@@ -863,8 +863,6 @@ fn resolve_generic_type(base: String, type_args: List[Int]) -> Int:
         mkey := module_generic_target_name(module_aliases[parts.0], parts.1)
         if generic_declaration_map.contains_key(mkey):
             return instantiate_checked_generic_type(generic_declaration_map[mkey], type_args)
-        if has_generic_declaration(parts.1):
-            return instantiate_checked_generic_type(get_generic_declaration_index(parts.1), type_args)
     if has_generic_declaration(base):
         decl_idx := get_generic_declaration_index(base)
         return instantiate_checked_generic_type(decl_idx, type_args)
@@ -3614,15 +3612,9 @@ pub fn c_struct_field_default_node(struct_name: String, field_name: String) -> I
 # module.
 fn default_calls_function(idx: Int) -> Bool:
     node := get_node(idx)
-    if (node.kind == "call" or node.kind == "method_call") and node.children.len() > 0:
-        callee := get_node(node.children[0])
-        made := c_get_expr_type(idx)
-        builds := made >= 0 and extract_base_type_name(get_type_info(made).name) == callee.value
-        # a builtin has no declaration, and is the same function everywhere
-        known := lookup_binding_index(builtin_scope_id(), callee.value)
-        builtin := node.kind == "call" and known >= 0 and binding_decl_node_at(known) < 0
-        if callee.kind == "ident" and not builds and not builtin:
-            return true
+    decl_idx := called_declaration(idx)
+    if decl_idx >= 0 and not declares_type(decl_idx) and (node.kind == "call" or names_module_alias(node.children[0])):
+        return true
     for child in node.children:
         if default_calls_function(child):
             return true
@@ -3635,8 +3627,10 @@ fn check_omitted_field_default(name: String, struct_tid: Int, field: String) -> 
     owner := struct_declared_module(struct_tid)
     if owner.len() == 0 or owner == current_checker_module_path:
         return true
-    default_idx := c_struct_field_default_node(name, field)
-    if default_idx < 0 or not default_calls_function(default_idx):
+    user := enter_module_scope(owner)
+    calls := default_calls_function(c_struct_field_default_node(name, field))
+    leave_signature_scope(user)
+    if not calls:
         return true
     report_error_with_fix("E321", "the default of '" + field + "' in " + name + " calls a function, which only module '" + owner + "' can do", "give '" + field + "' a value here, or add a function to '" + owner + "' that builds the struct")
     return false
@@ -3892,6 +3886,12 @@ fn propagate_empty_argument_collection_type(arg_idx: Int, expected: Int, actual:
     settle_empty_value(expr_idx, expected, scope_id)
     argument_widens_to_optional(expr_idx, c_get_expr_type(expr_idx), expected)
 
+# the type of an element of a literal. the check of the literal has found it before, and to
+# find it again at each level of a deep literal doubles the time per level.
+fn checked_element_type(value_idx: Int, scope_id: Int) -> Int:
+    known := c_get_expr_type(value_idx)
+    return if known < 0 or is_error_type(known): c_check_expr(value_idx, scope_id) else: known
+
 # true when a single value can build an element of the expected type:
 # a nested collection literal recurses, an optional target accepts none
 # or the bare inner value, everything else must be type-compatible, so
@@ -3906,7 +3906,7 @@ fn literal_element_coerces(value_idx: Int, expected_tid: Int, scope_id: Int) -> 
     if expected_info.kind == "optional":
         if node.kind == "none_lit":
             return true
-        inner_type := c_check_expr(value_idx, scope_id)
+        inner_type := checked_element_type(value_idx, scope_id)
         if is_error_type(inner_type):
             return false
         if inner_type == expected_info.inner or types_compatible(inner_type, expected_info.inner):
@@ -3914,7 +3914,7 @@ fn literal_element_coerces(value_idx: Int, expected_tid: Int, scope_id: Int) -> 
         # the container's type wraps the element; only the conversion is
         # recorded here
         return interface_value_accepts(value_idx, inner_type, expected_info.inner)
-    actual := c_check_expr(value_idx, scope_id)
+    actual := checked_element_type(value_idx, scope_id)
     if is_error_type(actual):
         return false
     return types_compatible(actual, expected_tid) or interface_value_accepts(value_idx, actual, expected_tid)
@@ -3973,7 +3973,7 @@ fn collection_literal_coerces(value_idx: Int, target_tid: Int, scope_id: Int) ->
 # type. lets assignments and struct fields accept the same optional-in-a-
 # collection literals an annotated binding does, without masking real
 # element-type errors. the scope must be the one the value was checked
-# in — its element expressions are re-checked to verify compatibility.
+# in: an element without a type is checked again.
 fn collection_literal_matches_target(value_idx: Int, target_tid: Int, scope_id: Int) -> Bool:
     return collection_literal_coerces(value_idx, target_tid, scope_id)
 
@@ -5908,7 +5908,7 @@ fn check_generic_struct_call_explicit(name: String, index_node: Node, arg_indice
     struct_tid := instantiate_generic_struct_type(decl_idx, type_args)
     if is_error_type(struct_tid):
         return TID_ERR
-    return check_struct_constructor(get_type_name(struct_tid), struct_tid, get_type_info(struct_tid), arg_indices, scope_id)
+    return check_struct_constructor(get_type_name(struct_tid), struct_tid, get_type_info(struct_tid), arg_indices, [], scope_id)
 
 fn check_generic_function_call_explicit(name: String, index_node: Node, arg_indices: List[Int], scope_id: Int) -> Int:
     decl_idx := get_generic_declaration_index(name)
@@ -6012,6 +6012,9 @@ fn check_function_call(node: Node, scope_id: Int) -> Int:
             if gdecl.kind == "struct_decl":
                 return check_generic_struct_call_explicit(explicit_name, callee_node, arg_indices, scope_id)
             return check_generic_function_call_explicit(explicit_name, callee_node, arg_indices, scope_id)
+        # `mod.name[Int](x)`, and the module has nothing of the name to index either
+        if names_module_member(callee_node.children[0]) and is_error_type(c_check_expr(callee_node.children[0], scope_id)):
+            return TID_ERR
         return check_function_call_expression(callee_idx, arg_indices, scope_id)
 
     if callee_node.kind == "ident":
@@ -6051,7 +6054,7 @@ fn check_function_call(node: Node, scope_id: Int) -> Int:
                 if info.fields.len() == 0:
                     if arg_indices.len() > 0:
                         return check_function_call_expression(callee_idx, arg_indices, scope_id)
-                return check_struct_constructor(name, struct_tid, info, arg_indices, scope_id)
+                return check_struct_constructor(name, struct_tid, info, arg_indices, [], scope_id)
             if info.kind == "enum":
                 # enum variant constructor (qualified as EnumName.Variant)
                 # — this case shouldn't happen for plain ident calls
@@ -6223,7 +6226,7 @@ fn check_field_visible(at: Int, tid: Int, info: TypeInfo, fidx: Int) -> Bool:
     report_error_at(at, "E251", "field '" + info.fields[fidx] + "' of " + type_text(tid) + " is not public outside module '" + owner + "'")
     return false
 
-fn check_named_struct_constructor(name: String, struct_tid: Int, info: TypeInfo, arg_indices: List[Int], scope_id: Int) -> Int:
+fn check_named_struct_constructor(name: String, struct_tid: Int, info: TypeInfo, arg_indices: List[Int], known: List[Int], scope_id: Int) -> Int:
     mut provided: Map[String, Int] := {}
     mut ok := true
     for ai in arg_indices:
@@ -6260,8 +6263,7 @@ fn check_named_struct_constructor(name: String, struct_tid: Int, info: TypeInfo,
     for fld in info.fields:
         if provided.contains_key(fld):
             expr := provided[fld]
-            note_literal_target(expr, info.field_types[idx])
-            arg_type := c_check_expr(expr, scope_id)
+            arg_type := check_constructor_argument(expr, info, idx, known, scope_id)
             if reject_untyped_collection(expr, arg_type, info.field_types[idx], scope_id, "E219", "field '" + fld + "' "):
                 idx += 1
                 continue
@@ -6274,9 +6276,29 @@ fn check_named_struct_constructor(name: String, struct_tid: Int, info: TypeInfo,
         idx += 1
     return struct_tid
 
-fn check_struct_constructor(name: String, struct_tid: Int, info: TypeInfo, arg_indices: List[Int], scope_id: Int) -> Int:
+# the type of the constructor argument `expr` for the field at `idx`. a generic
+# constructor has checked its arguments before, for its type parameters, and `known` has
+# the types it found, in the order of the fields. an argument that fits its field already
+# is not checked again: with twice the work at each level, `Next(Next(Next(...)))` took 10
+# seconds at 22 levels.
+fn check_constructor_argument(expr: Int, info: TypeInfo, idx: Int, known: List[Int], scope_id: Int) -> Int:
+    if idx < info.field_types.len():
+        expected := info.field_types[idx]
+        if idx < known.len() and fits_without_target(known[idx], expected):
+            return known[idx]
+        note_literal_target(expr, expected)
+    return c_check_expr(expr, scope_id)
+
+# whether a value of the type `actual` goes where `expected` does as it is, or inside a Some
+fn fits_without_target(actual: Int, expected: Int) -> Bool:
+    if actual < 0 or is_error_type(actual):
+        return false
+    info := get_type_info(expected)
+    return is_same_type(actual, expected) or (info.kind == "optional" and is_same_type(actual, info.inner))
+
+fn check_struct_constructor(name: String, struct_tid: Int, info: TypeInfo, arg_indices: List[Int], known: List[Int], scope_id: Int) -> Int:
     if struct_args_are_named(arg_indices):
-        return check_named_struct_constructor(name, struct_tid, info, arg_indices, scope_id)
+        return check_named_struct_constructor(name, struct_tid, info, arg_indices, known, scope_id)
     # constructor calls can omit trailing fields with defaults.
     if arg_indices.len() > info.fields.len():
         report_error("E207", name + " expects at most " + info.fields.len().to_string() + " fields, got " + arg_indices.len().to_string())
@@ -6297,9 +6319,7 @@ fn check_struct_constructor(name: String, struct_tid: Int, info: TypeInfo, arg_i
         if arg_node.kind == "arg":
             if arg_node.children.len() > 0:
                 arg_expr_idx = arg_node.children[0]
-        if idx < info.field_types.len():
-            note_literal_target(arg_expr_idx, info.field_types[idx])
-        arg_type := c_check_expr(arg_expr_idx, scope_id)
+        arg_type := check_constructor_argument(arg_expr_idx, info, idx, known, scope_id)
         if idx < info.field_types.len():
             if reject_untyped_collection(arg_expr_idx, arg_type, info.field_types[idx], scope_id, "E219", "field '" + info.fields[idx] + "' "):
                 idx += 1
@@ -6495,7 +6515,7 @@ fn check_generic_struct_constructor(name: String, arg_indices: List[Int], scope_
     struct_tid := instantiate_generic_struct_type(decl_idx, type_args)
     if is_error_type(struct_tid):
         return TID_ERR
-    return check_struct_constructor(get_type_name(struct_tid), struct_tid, get_type_info(struct_tid), arg_indices, scope_id)
+    return check_struct_constructor(get_type_name(struct_tid), struct_tid, get_type_info(struct_tid), arg_indices, arg_types, scope_id)
 
 fn check_assertion_equality(name: String, arg_indices: List[Int], scope_id: Int) -> Int:
     if arg_indices.len() != 2:
@@ -7403,11 +7423,22 @@ fn argument_expression_index(arg_idx: Int) -> Int:
         return arg_node.children[0]
     return arg_idx
 
+# E202 for `mod.Name` when the module has no such type and another module of the program
+# has. a module does not give access to the types that it imports.
+fn report_type_not_in_module(at: Int, alias: String, name: String) -> Bool:
+    is_generic := has_generic_declaration(name) and declares_type(get_generic_declaration_index(name))
+    if lookup_type_id(name) < 0 and not is_generic:
+        return false
+    report_error_at(at, "E202", "unknown type: {alias}.{name}")
+    return true
+
 # `mod.name(x)` when the module has no such function. pith has no free-function
 # spelling for methods, so when `name` is a method on the first argument's type
 # the mistake is almost always the receiver form written inside out — say so,
 # because the plain "undefined function" reads like a typo.
 fn report_undefined_module_function(alias: String, name: String, arg_indices: List[Int], scope_id: Int):
+    if report_type_not_in_module(checker_current_node_index(), alias, name):
+        return
     message := "undefined function: " + alias + "." + name
     if arg_indices.len() > 0:
         recv_type := c_check_expr(argument_expression_index(arg_indices[0]), scope_id)
@@ -7951,23 +7982,18 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
                     # function (e.g. sync primitives), so leave those to the
                     # function path; only intercept real field structs.
                     if ctor_info.fields.len() > 0 or arg_indices.len() == 0:
-                        return check_struct_constructor(ctor_type_name, ctor_tid, ctor_info, arg_indices, scope_id)
+                        return check_struct_constructor(ctor_type_name, ctor_tid, ctor_info, arg_indices, [], scope_id)
             # a cross-module generic struct: `m.Pair(...)`
             gen_ctor_name := module_generic_target_name(module_path, method_name)
             if has_generic_declaration(gen_ctor_name):
                 if get_node(get_generic_declaration_index(gen_ctor_name)).kind == "struct_decl":
                     return check_generic_struct_constructor(gen_ctor_name, arg_indices, scope_id)
-            if has_generic_declaration(method_name):
-                if get_node(get_generic_declaration_index(method_name)).kind == "struct_decl":
-                    return check_generic_struct_constructor(method_name, arg_indices, scope_id)
             callee_idx := module_member_binding(module_path, method_name)
             callee_type := binding_type_at(callee_idx)
             if callee_type < 0:
                 generic_name := module_generic_target_name(module_path, method_name)
                 if has_generic_declaration(generic_name):
                     return check_generic_function_call(generic_name, arg_indices, scope_id)
-                if has_generic_declaration(method_name):
-                    return check_generic_function_call(method_name, arg_indices, scope_id)
             if callee_type < 0:
                 report_undefined_module_function(recv_name, method_name, arg_indices, scope_id)
                 return TID_ERR
@@ -9000,7 +9026,8 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
                 return binding_type_at(member_idx)
             if has_generic_declaration(module_name) and refuse_as_value(node_idx, "{obj_name}.{field_name}", get_generic_declaration_index(module_name)):
                 return TID_ERR
-            report_error("E209", "module '" + obj_name + "' has no function '" + field_name + "'")
+            if not report_type_not_in_module(node_idx, obj_name, field_name):
+                report_error("E209", "module '" + obj_name + "' has no function '" + field_name + "'")
             return TID_ERR
 
     # a generic enum's bare name checks as the error type (only instances
@@ -10903,6 +10930,7 @@ fn instantiate_generic_struct_type(decl_idx: Int, type_args: List[Int]) -> Int:
     mut field_types: List[Int] := []
     mut field_pub: List[Bool] := []
     mut field_mut: List[Bool] := []
+    user := enter_signature_scope(decl_idx)
     for child in decl.children:
         cn := get_node(child)
         if cn.kind == "field":
@@ -10925,6 +10953,7 @@ fn instantiate_generic_struct_type(decl_idx: Int, type_args: List[Int]) -> Int:
                     struct_field_default_nodes.insert(inst_name + "." + fname, cn.children[1])
             else:
                 field_types.push(TID_ERR)
+    leave_signature_scope(user)
     set_type_info(tid, ti_struct(inst_name, field_names, field_types, field_pub, field_mut))
     enter_request(previous_request)
     return tid
@@ -10954,6 +10983,7 @@ fn instantiate_generic_enum_type(decl_idx: Int, type_args: List[Int]) -> Int:
     register_enum_instance_meta(tid, decl_idx, base_name)
     mut variant_names: List[String] := []
     mut variant_types: List[List[Int]] := []
+    user := enter_signature_scope(decl_idx)
     for child in decl.children:
         cn := get_node(child)
         if cn.kind == "variant":
@@ -10962,6 +10992,7 @@ fn instantiate_generic_enum_type(decl_idx: Int, type_args: List[Int]) -> Int:
             for vc in cn.children:
                 vtypes.push(resolve_type_with_substitution_map(vc, generic_params, type_args))
             variant_types.push(vtypes)
+    leave_signature_scope(user)
     set_type_info(tid, ti_enum(inst_name, variant_names, variant_types))
     enter_request(previous_request)
     return tid
@@ -11043,6 +11074,8 @@ fn enter_module_context(module_path: String) -> String:
 struct SignatureScope:
     module_path: String
     aliases: Map[String, String]
+    subst_params: List[String]
+    subst_args: List[Int]
 
 # the import aliases recorded for `module_path`, parsed once. a large program
 # resolves a method signature from another module many times over.
@@ -11061,13 +11094,18 @@ fn signature_module_aliases(module_path: String) -> Map[String, String]:
 # resolve type names as the module that declared `decl_idx` wrote them, until
 # leave_signature_scope. a signature's bare `Config` means its own module's
 # Config; read from the caller's module it means whichever module registered that
-# name last. this swaps only what a type lookup reads, so it is cheap enough to
-# run per call, unlike enter_module_context.
+# name last. the type parameters of the generic body being checked are out of scope
+# too: a declaration never means them, even where one shares a name with a type that
+# the declaration uses. this swaps only what a type lookup reads, so it is cheap enough
+# to run per call, unlike enter_module_context.
 fn enter_signature_scope(decl_idx: Int) -> SignatureScope:
     return enter_module_scope(if has_declaration_module(decl_idx): declaration_module(decl_idx) else: current_checker_module_path)
 
 fn enter_module_scope(declared_in: String) -> SignatureScope:
-    saved := SignatureScope(current_checker_module_path, module_aliases)
+    saved := SignatureScope(current_checker_module_path, module_aliases, active_subst_params, active_subst_args)
+    if active_subst_params.len() > 0:
+        active_subst_params = []
+        active_subst_args = []
     if declared_in != current_checker_module_path:
         current_checker_module_path = declared_in
         set_defining_module(declared_in)
@@ -11078,6 +11116,8 @@ fn leave_signature_scope(saved: SignatureScope):
     current_checker_module_path = saved.module_path
     set_defining_module(saved.module_path)
     module_aliases = saved.aliases
+    active_subst_params = saved.subst_params
+    active_subst_args = saved.subst_args
 
 # " in first[Int]": the specialization a report inside a generic body was
 # found at.

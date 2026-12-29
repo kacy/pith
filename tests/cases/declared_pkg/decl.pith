@@ -1,0 +1,84 @@
+import shapes as base
+import shapes as hidden
+from shapes import Gen
+
+pub struct Own:
+    pub n: Int
+
+type Row = List[Own]
+
+enum Kind:
+    A(Own)
+    B
+
+pub fn own(i: Int) -> Own:
+    return Own(i)
+
+pub struct Hold[T]:
+    pub t: T
+    pub p: base.Pt? = none
+    pub h: hidden.Gen[T]? = none
+    pub g: Gen[Own]? = none
+    pub r: Row = []
+    pub k: Kind? = none
+    pub m: Map[String, (Own, base.Pt)] = {}
+    pub f: (fn(Own) -> hidden.Col)? = none
+
+impl Hold[T]:
+    pub fn swap[U](u: U, o: Own? = none) -> (U, Own?, hidden.Pt?):
+        return (u, o, self.p)
+
+    pub fn row() -> Row:
+        return self.r
+
+pub fn hold[T](t: T) -> Hold[T]:
+    return Hold(t, base.Pt(1), base.Gen(t), Gen(Own(2)), [Own(3)], Kind.A(Own(4)), {"a": (Own(5), base.Pt(6))}, fn(o: Own) => base.Col.Blue(o.n))
+
+pub enum Pick[T]:
+    One(T, Own)
+    Two(base.Pt, Row, hidden.Gen[T]?)
+
+pub fn two[T](t: T) -> Pick[T]:
+    return Pick.Two(base.Pt(7), [Own(8)], Gen(t))
+
+pub fn area[T: hidden.Area](t: T) -> Int:
+    return t.area()
+
+pub fn point(i: Int) -> base.Pt:
+    return base.Pt(i)
+
+pub struct Maker:
+    pub n: Int
+
+impl Maker:
+    pub fn pair[T](t: T) -> (T, Own):
+        return (t, Own(self.n))
+
+pub interface Source:
+    type Item
+    fn next() -> Self.Item?
+    fn mine() -> Own:
+        return Own(9)
+
+pub struct Rows[T]:
+    pub mut n: Int
+    pub t: T
+
+impl Source for Rows[T]:
+    type Item = (T, Own, hidden.Pt)
+    fn next() -> (T, Own, hidden.Pt)?:
+        self.n -= 1
+        return if self.n < 0: none else: (self.t, Own(self.n), base.Pt(self.n))
+
+impl base.Turn[Own] for Rows[T]:
+    fn turn(a: Own) -> Int:
+        return a.n + self.n
+
+pub fn turns[S: hidden.Turn[Own]](s: S) -> Int:
+    return s.turn(Own(10))
+
+pub type Holds = Hold[Own]
+pub type Maps = fn(Own) -> Row
+
+pub fn maps() -> Maps:
+    return fn(o: Own) => [o, o]

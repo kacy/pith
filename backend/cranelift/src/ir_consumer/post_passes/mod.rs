@@ -7,6 +7,7 @@
 //!   place gets a branch from `handle_checks`
 //! - `loop_bce`: bounds checks in a loop, as one test ahead of it
 //! - `loop_overflow`: overflow checks in a loop, the same way
+//! - `small_loops`: preemption polls, left out of loops with a few passes
 //! - `loop_poll`: preemption polls, once per batch of passes
 //! - `float_regs`: floats kept in float registers between operations
 //!
@@ -21,4 +22,5 @@ pub(crate) mod loop_overflow;
 pub(crate) mod loop_poll;
 pub(crate) mod range_check;
 pub(crate) mod select_fold;
+mod small_loops;
 pub(crate) mod stack_slot_elim;

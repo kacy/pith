@@ -101,9 +101,11 @@ pub fn add_request(decl_idx: Int, type_arguments: String) -> Int:
     if level >= LEVEL_LIMIT:
         refuse_chain(decl_idx, level)
     elif requests.len() > INSTANCE_LIMIT or total_characters > CHARACTER_LIMIT:
-        growth := if level > 0: ", which asks for itself at ever larger types" else: ""
+        grower := growing_generic()
+        last := if grower >= 0: grower else: decl_idx
+        growth := if grower >= 0: ", which asks for itself at ever larger types" else: ""
         used := "the program uses its generics at {requests.len()} combinations of types, with {total_characters} characters of type names"
-        over_total = InstanceRefusal(decl_idx, "{used}; the compiler stops there, at '{node_value(decl_idx)}'{growth}")
+        over_total = InstanceRefusal(last, "{used}; the compiler stops there, at '{node_value(last)}'{growth}")
     return if instance_refusal(decl_idx) == none: requests.len() - 1 else: -1
 
 # the closest request for the generic at `decl_idx` in the chain of the current one, or -1
@@ -112,6 +114,17 @@ fn previous_request(decl_idx: Int) -> Int:
     while i >= 0 and requests[i].decl_idx != decl_idx:
         i = requests[i].parent
     return i
+
+# the generic that grew most often on the way to the last request, or -1. a function can
+# grow while the last request is for a struct that it makes: `grow(Pair(x, x))`.
+fn growing_generic() -> Int:
+    mut most := requests.len() - 1
+    mut i := most
+    while i >= 0:
+        if requests[i].level > requests[most].level:
+            most = i
+        i = requests[i].parent
+    return if requests[most].level > 0: requests[most].decl_idx else: -1
 
 # refuse the generic at `decl_idx`, and with it every generic that took part in its growth:
 # those asked for it, and it asked for them. the ones that branch would otherwise go on with

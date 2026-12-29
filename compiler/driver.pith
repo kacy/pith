@@ -12,6 +12,7 @@ from errors import Diagnostic, unreadable_source_diagnostic
 from package_manifest import pm_join_path, pm_normalize_path, pm_abs_path_with_cwd, pm_safe_rel_path, pm_canonical_module_prefix, pm_resolve_locked_package_dir, pm_read_manifest, pm_read_lockfile
 from pith_builtins import TESTING, builtin_modules_of
 import std.bytes as bytes
+import std.fs as fs
 import std.os as os
 import std.time as time
 
@@ -573,6 +574,11 @@ fn dr_abs_path(raw: String) -> String:
         driver_cwd = os.cwd()
     return pm_abs_path_with_cwd(raw, driver_cwd)
 
+# the same with every link resolved. an editor can ask about a file that isn't there yet, whose
+# path stays as it is.
+fn dr_real_path(raw: String) -> String:
+    return fs.real_path(raw) catch dr_abs_path(raw)
+
 ## locate the nearest directory at or above `source_path` containing `pith.toml`,
 ## walking past `.` via the current working directory if needed.
 pub fn dr_find_package_root(source_path: String) -> String:
@@ -1008,9 +1014,16 @@ pub fn dr_is_trusted_std_bytes_file(file_path: String) -> Bool:
     root := dr_trusted_stdlib_root()
     if root.len() == 0:
         return false
-    trusted := dr_abs_path(pm_join_path(root, "std/bytes.pith"))
-    actual := dr_abs_path(file_path)
-    return actual == trusted
+    return dr_real_path(file_path) == dr_real_path(pm_join_path(root, "std/bytes.pith"))
+
+## whether a file belongs to the standard library that the program being compiled imports.
+## its path says so, as it is or with its links resolved. the name of its module doesn't, since
+## a program can have a folder named `std` too.
+pub fn is_std_file(file_path: String) -> Bool:
+    if file_path == "" or stdlib_root_directory == "":
+        return false
+    std := pm_join_path(stdlib_root_directory, "std")
+    return dr_abs_path(file_path).starts_with(dr_abs_path(std) + "/") or dr_real_path(file_path).starts_with(dr_real_path(std) + "/")
 
 ## the toolchain root whose std/ is used: the trusted toolchain root first
 ## (`PITH_HOME` or compiler-binary-relative), falling back to walking upward
@@ -1218,7 +1231,7 @@ pub fn begin_driver(source_path: String, with_tests: Bool):
     stdlib_root_directory = cached_stdlib_root
     driver_cwd = os.cwd()
     keeps_tests = with_tests
-    keeps_std_tests = dr_abs_path(source_path).starts_with(dr_abs_path(stdlib_root_directory) + "/std/")
+    keeps_std_tests = is_std_file(source_path)
     visited_files.clear()
     files_being_checked.clear()
     driver_parse_diagnostics.clear()

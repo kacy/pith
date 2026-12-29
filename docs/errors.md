@@ -123,6 +123,10 @@ error[E202]: unknown type: Foob
                 ^
 ```
 
+A module gives access only to the types that it declares. `front.Point(1, 2)` is this error if
+the module `front` imports `Point` from another module. Import the type from the module that
+declares it.
+
 ### E203: duplicate definition
 
 Two functions, types or globals at the top of a module have the same name.
@@ -685,7 +689,8 @@ The checker also emits `E241` when a struct constructor sets the same named fiel
 
 The parser encountered a token sequence that does not form a valid expression,
 pattern, or declaration. A bare name alone as a statement, such as `x` on its
-own line, is reported here too, because it has no effect.
+own line, is reported here too, because it has no effect. So is `ref` ahead of a
+parameter's name: lists, maps, sets and structs are shared with the caller without it.
 
 It also reports input nested past the parser's limits: expressions, types or
 patterns more than 256 levels deep, an expression tree deeper than 25,000
@@ -1444,7 +1449,7 @@ error[E276]: 'messages' is guarded, and this returns its value out of the block,
 
 `E300` to `E308` and `E310` to `E312` are lint warnings reported by `pith lint`.
 `pith lint` exits non-zero when any warning is reported, though warnings do not
-block `pith build` or `pith run`. `E309` and `E313` to `E329` are hard checker
+block `pith build` or `pith run`. `E309` and `E313` to `E330` are hard checker
 errors emitted during `pith check` / `build` / `run` / `test` (`E309` is also
 reported by `pith lint`).
 
@@ -2088,3 +2093,19 @@ pith runtime error: read of a value that does not exist: a global that has no va
 ```
 
 A number reads as 0 there, and a string, a list, a map or an optional as empty.
+
+### E330: a function of Pith's runtime outside the standard library
+
+The library name `"pith"` stands for Pith's runtime. Only the files of the standard library
+can have an `extern "pith"` block. The functions in it trust their arguments, and any version
+of Pith can change or remove them.
+
+```
+error[E330]: only the standard library can use an `extern` block for "pith", which is Pith's runtime
+  3 |     fn pith_cell_wake(cell: AtomicInt, all: Int)
+             ^
+```
+
+Use the module of the standard library that has what you need. A program can have a folder
+named `std`, but its files are not part of the standard library.
+[Call a C library](c.md) explains the blocks for other libraries.

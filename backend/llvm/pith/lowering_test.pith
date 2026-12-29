@@ -195,6 +195,13 @@ test "a float is read from its list as one":
         f := lowered(program("load 1 xs; load 2 n; call 3 pith_list_get_value_strict {kind} 2 1 2; store t 3; "))!
         assert(f.contains(["call double @pith.list_get_strict_float(", "call i64 @pith.list_get_strict("][i]))
 
+test "a float and its bits are the same register":
+    ends := "call 3 float_to_bits int 1 2; store t 3; "
+    assert(not lowered(program("load 1 n; call 2 float_from_bits float 1 1; {ends}"))!.contains("float_"))
+    halves := lowered(program("load 1 n; call 2 pith_float_from_bits32 float 1 1; call 3 pith_float_to_bits32 int 1 2; store t 3; "))!
+    assert(halves.contains("fpext float") and halves.contains("fptrunc double"))
+    assert(not halves.contains("@pith_float"))
+
 test "a push is inline, and one that hands over the value is a call":
     for name, i in ["pith_list_push_value", "pith_list_push_value_owned"]:
         f := lowered(program("load 1 xs; load 2 n; call 3 {name} void 2 1 2; "))!
@@ -303,6 +310,45 @@ test "every loop polls unless the build asks for none":
         f := lowered(ir)!
         assert(f.contains("\"O.top\":") and polls(f))
         assert(not definition(emitted(ir, {"preempt": 0})!, "f")!.contains("@pith.safepoint("))
+
+# a loop like the one of `looping`, over `j`, from `start` up to a constant.
+fn short(start: String, bound: Int, body: String) -> String:
+    step := STEP.replace(" 9", " 7").replace("load 70 i", "load 70 j").replace("store i", "store j")
+    top := "iconst 40 {start}; store j 40; label in; load 41 j; iconst 42 {bound}; lt 43 41 42; brif 43 inner outer; "
+    return "{top}label inner; {body.replace(" i;", " j;")}{step}jmp in; label outer; "
+
+test "a loop with few passes polls once ahead":
+    for bound in [0, 4, 64]:
+        f := lowered(program(short("0", bound, SUM)))!
+        assert_eq(times(f, "@pith.safepoint("), 1)
+        assert_eq(times(part(f, "O"), "@pith.safepoint("), 1)
+        # and on each pass while the counter is below zero, which no start here is
+        assert_eq(times(f, "@pith.safepoint_if("), 1)
+        assert(has_line(f, ["icmp slt i64 ", ", 0\n"]))
+    # the loops in it are part of it
+    inner := short("0", 4, SUM)
+    outer := short("0", 4, inner.replace(" j;", " k;").replace("store j", "store k").replace("in;", "in2;").replace("inner", "inner2").replace("outer", "outer2"))
+    assert_eq(times(lowered(program(outer))!, "@pith.safepoint("), 1)
+
+test "a loop that may take long polls in its passes":
+    long := SUM.repeat(30)
+    for ir in [
+        program(short("0", 65, SUM)),
+        looping(SUM, STEP),
+        # few passes that are long, or that call something
+        program(short("0", 64, long)),
+        program(short("0", 4, "load 30 n; callc 31 30 int 0; "))
+    ]:
+        assert(polls(lowered(ir)!))
+
+test "a short loop leaves the poll to the loop around it":
+    f := lowered(looping(short("0", 4, SUM), STEP))!
+    assert_eq(times(f, "@pith.safepoint("), 1)
+    assert_eq(part(f, "O"), "")
+    # a pass of the outer loop could hold many of the longer ones
+    longer := lowered(looping(short("0", 64, SUM), STEP))!
+    assert_eq(times(longer, "@pith.safepoint("), 2)
+    assert_eq(times(part(longer, "O"), "@pith.safepoint("), 1)
 
 test "arithmetic goes unchecked only when the whole batch fits":
     f := lowered(looping("load 30 i; iconst 31 3; mulc 32 30 31; load 33 t; addc 34 32 33; store t 34; ", STEP))!

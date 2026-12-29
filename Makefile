@@ -1,4 +1,4 @@
-.PHONY: doc-examples-check sanitize-asan sanitize-asan-only sanitize-tsan sanitize-tsan-only pithgen-sanitize check-tls-barriers tls-live-interop tls-go-interop tls-rustls-interop tls-bogo tls-bogo-gate pithgen-check build self-host self-host-ir-driver bootstrap bootstrap-verify bootstrap-ir-checks bootstrap-ir-checks-only bootstrap-ir-fixed-point bootstrap-ir-fixed-point-only bootstrap-ir-invariants bootstrap-ir-invariants-only run-examples run-examples-self run-examples-self-only run-regressions run-regressions-only run-regressions-self run-regressions-self-only run-live-websocket-tests run-live-websocket-tests-self-only db-live-tests parity-examples parity-examples-only check-parse-invalid check-parse-invalid-only check-parse-invalid-self-host check-parse-invalid-self-host-only check-invalid check-invalid-only check-invalid-self-host check-invalid-self-host-only cli-regressions cli-regressions-only cli-regressions-self cli-regressions-self-only package-regressions package-regressions-only test-runner-goldens test-runner-goldens-only abort-goldens abort-goldens-only ir-contract-regressions ir-contract-regressions-only test-std-self test-std-self-only test-self-host-only test-fast-self status-audit check-no-panics check-test-ports safety-check fuzz-check fuzz green-smoke green-threadlocal green-pingpong green-producer-consumer green-waitgroup green-mutex green-semaphore green-barrier green-await-fanin green-echo green-starvation green-pool-wake green-pinned-fairness green-preempted-fairness green-fresh-fairness green-edge-waits green-tests verify-green-corpus verify-green-corpus-only build-corpus-bins-only verify-osthread-corpus verify-osthread-corpus-only docsite docsite-check lsp-check lsp-check-only diag-check diag-check-only input-limits-check input-limits-check-only zstd-pure-bench zstd-encode-check memcheck memcheck-only leak-check leak-check-only run-regressions-result-box-only memcheck-result-box memcheck-result-box-only leak-check-result-box-only check-bootstrap-seed smoke-bootstrap-seed test clean fuzz-surfaces-check fuzz-runtime-check fuzz-surfaces llvm-check llvm-driver backend-tests count-checker loom-check pithgen-leak count-marks-check-only purl-check cli-tools-check apic-check gzip-interop-check logscan-check parq-check protogen-check rc-check-only refresh-bootstrap-seed sitegen-check test-cycle-gc validate-ir-contract-only zstd-interop-check zstd-pure-check
+.PHONY: doc-examples-check sanitize-asan sanitize-asan-only sanitize-tsan sanitize-tsan-only pithgen-sanitize check-tls-barriers tls-live-interop tls-go-interop tls-rustls-interop tls-bogo tls-bogo-gate pithgen-check build self-host self-host-ir-driver bootstrap bootstrap-verify bootstrap-ir-checks bootstrap-ir-checks-only bootstrap-ir-fixed-point bootstrap-ir-fixed-point-only bootstrap-ir-invariants bootstrap-ir-invariants-only run-examples run-examples-self run-examples-self-only run-regressions run-regressions-only run-regressions-self run-regressions-self-only run-live-websocket-tests run-live-websocket-tests-self-only db-live-tests parity-examples parity-examples-only check-parse-invalid check-parse-invalid-only check-parse-invalid-self-host check-parse-invalid-self-host-only check-invalid check-invalid-only check-invalid-self-host check-invalid-self-host-only cli-regressions cli-regressions-only cli-regressions-self cli-regressions-self-only package-regressions package-regressions-only test-runner-goldens test-runner-goldens-only abort-goldens abort-goldens-only ir-contract-regressions ir-contract-regressions-only test-std-self test-std-self-only test-self-host-only test-fast-self status-audit check-no-panics check-test-ports safety-check fuzz-check fuzz green-smoke green-threadlocal green-pingpong green-producer-consumer green-waitgroup green-mutex green-semaphore green-barrier green-await-fanin green-echo green-starvation green-pool-wake green-pinned-fairness green-preempted-fairness green-fresh-fairness green-short-loops green-edge-waits green-tests verify-green-corpus verify-green-corpus-only build-corpus-bins-only verify-osthread-corpus verify-osthread-corpus-only docsite docsite-check lsp-check lsp-check-only diag-check diag-check-only input-limits-check input-limits-check-only zstd-pure-bench zstd-encode-check memcheck memcheck-only leak-check leak-check-only run-regressions-result-box-only memcheck-result-box memcheck-result-box-only leak-check-result-box-only check-bootstrap-seed smoke-bootstrap-seed test clean fuzz-surfaces-check fuzz-runtime-check fuzz-surfaces llvm-check llvm-driver backend-tests count-checker loom-check pithgen-leak count-marks-check-only purl-check cli-tools-check apic-check gzip-interop-check logscan-check parq-check protogen-check rc-check-only refresh-bootstrap-seed sitegen-check test-cycle-gc validate-ir-contract-only zstd-interop-check zstd-pure-check
 
 
 # prints a bounded account of a failed regression case: exit status, the
@@ -98,12 +98,16 @@ test-cycle-gc:
 
 # model-check the runtime's park/wake and count protocols (the blocking-pool
 # handshake, channel park/wake, task await, weak upgrade, mutex, semaphore and
-# wait group) with loom; see runtime/src/loom_models. the models
+# wait group) with loom; see runtime/src/loom_models. then do the same for the
+# protocols of std that are written in Pith; see runtime/loom_pith. the models
 # with three threads explore up to three preemptions by default, which takes
-# about a second; LOOM_MAX_PREEMPTIONS=100 lifts the bound (several minutes).
+# about a second. LOOM_MAX_PREEMPTIONS=5 takes ten, and 100, which lifts the
+# bound, more than ten minutes.
 # its own target dir, since the cfg flag rebuilds every crate.
-loom-check:
+loom-check: build
 	RUSTFLAGS="--cfg loom" cargo test --release -p pith-runtime --locked --target-dir target/loom --lib loom_
+	RUSTFLAGS="--cfg loom" cargo rustc --release -p pith-loom --locked --target-dir target/loom --lib --crate-type cdylib
+	RUSTFLAGS="--cfg loom" cargo test --release -p pith-loom --locked --target-dir target/loom
 
 safety-check: build check-no-panics
 	cargo test --workspace --locked
@@ -210,7 +214,7 @@ bootstrap-ir-invariants: self-host bootstrap-ir-invariants-only
 bootstrap-ir-invariants-only:
 	@echo "--- combined ir invariant checks ---"
 	@pass=0; fail=0; \
-	if timeout 15 ./compiler/ir_driver --combined tests/cases/test_imported_globals_init.pith | awk 'BEGIN { init=0; call=0 } /^func [A-Za-z0-9_]+___init_globals_[0-9]+(_[0-9]+)? / { init=1 } /^call [0-9]+ [A-Za-z0-9_]+___init_globals_[0-9]+(_[0-9]+)? int 0/ { call=1 } END { if (init && call) exit 0; exit 1 }'; then \
+	if timeout 15 ./compiler/ir_driver --combined tests/cases/test_imported_globals_init.pith | awk 'BEGIN { init=0; call=0 } /^func [A-Za-z0-9_$$]+[$$]__init_globals_[0-9]+ / { init=1 } /^call [0-9]+ [A-Za-z0-9_$$]+[$$]__init_globals_[0-9]+ int 0/ { call=1 } END { if (init && call) exit 0; exit 1 }'; then \
 		pass=$$((pass+1)); echo "ok   imported init globals wiring"; \
 	else \
 		echo "FAIL imported init globals wiring"; fail=$$((fail+1)); \
@@ -1325,6 +1329,27 @@ green-fresh-fairness: build
 		exit 1; \
 	fi
 
+# --- green-thread fairness of short loops ---
+# a loop with a few passes has no safe-point, so a task that runs only such loops
+# relies on the ones ahead of them. a build without any has to say `false`, which
+# shows that this case would notice a missing one.
+green-short-loops: build
+	@echo "--- green-thread fairness of short loops (byte-identical off vs on, 1 and default workers) ---"
+	@off=$$($(TIMEOUT) 60 env PITH_GREEN=0 ./target/release/pith run tests/green/short_loops.pith 2>/dev/null); \
+	on1=$$($(TIMEOUT) 60 env PITH_GREEN=1 PITH_GREEN_WORKERS=1 ./target/release/pith run tests/green/short_loops.pith 2>/dev/null); \
+	onN=$$($(TIMEOUT) 60 env PITH_GREEN=1 ./target/release/pith run tests/green/short_loops.pith 2>/dev/null); \
+	without=$$($(TIMEOUT) 60 env PITH_GREEN_PREEMPT=0 PITH_GREEN=1 PITH_GREEN_WORKERS=1 ./target/release/pith run tests/green/short_loops.pith 2>/dev/null); \
+	if [ "$$off" = "$$on1" ] && [ "$$off" = "$$onN" ] && [ -n "$$off" ] && [ "$$without" = "$$(echo "$$off" | sed 's/true/false/g')" ]; then \
+		echo "ok   identical output at 1 and default workers: $$on1"; \
+	else \
+		echo "FAIL output differs"; \
+		echo "  os-thread:        $$off"; \
+		echo "  green 1 worker:   $$on1"; \
+		echo "  green default:    $$onN"; \
+		echo "  no safe-points:   $$without"; \
+		exit 1; \
+	fi
+
 # --- green-thread socket waits under the edge-triggered reactor ---
 # a readiness wait on data that is already buffered, and a reader and a writer
 # blocking on one socket. a missed edge shows as a 0 where the os-thread run
@@ -1351,7 +1376,7 @@ green-edge-waits: build
 # byte-for-byte. green-echo is intentionally left out: it binds a
 # fixed loopback port and races a sleep to let the server start, which is too
 # flaky for a shared runner.
-green-tests: green-smoke green-threadlocal green-pingpong green-producer-consumer green-waitgroup green-mutex green-semaphore green-barrier green-await-fanin green-starvation green-pinned-fairness green-preempted-fairness green-fresh-fairness green-pool-wake green-edge-waits
+green-tests: green-smoke green-threadlocal green-pingpong green-producer-consumer green-waitgroup green-mutex green-semaphore green-barrier green-await-fanin green-starvation green-pinned-fairness green-preempted-fairness green-fresh-fairness green-short-loops green-pool-wake green-edge-waits
 	@echo "all green-thread tests passed"
 
 # --- full corpus under each backend ---
@@ -1997,6 +2022,10 @@ cli-regressions-only:
 	out=$$(./target/release/pith test "$$tmpdir/harness.pith" 2>&1); \
 	status=$$?; \
 	set -e; \
+	ln -s "$$PWD" "$$tmpdir/checkout"; \
+	for module in bytes runtime/handle_table; do \
+		if ./target/release/pith check "$$tmpdir/checkout/std/$$module.pith" >/dev/null 2>&1; then pass=$$((pass+1)); echo "ok   std/$$module.pith through a symlink"; else echo "FAIL std/$$module.pith through a symlink"; fail=$$((fail+1)); fi; \
+	done; \
 	if [ $$status -ne 0 ] && echo "$$out" | grep -q "c after failure ... ok" && echo "$$out" | grep -q "2 passed, 1 failed"; then pass=$$((pass+1)); echo "ok   test harness runs every test after a failure"; else echo "FAIL test harness record-and-continue"; echo "$$out"; fail=$$((fail+1)); fi; \
 	printf 'test "equal lists match":\n    assert_eq([1, 2, 3], [1, 2, 3])\ntest "unequal lists differ":\n    assert_eq([1, 2], [1, 3])\n' > "$$tmpdir/eq.pith"; \
 	set +e; \

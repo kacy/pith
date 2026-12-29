@@ -3,9 +3,9 @@
 //! inherits.
 //!
 //! Connecting, listening, reading and writing are in Pith. It waits for a socket through
-//! the socket's handle (see `fdio::handle`).
+//! `fdio::handle`.
 
-use crate::fdio::handle::register;
+use crate::fdio::number_or_code;
 use std::io;
 use std::os::fd::{FromRawFd, OwnedFd};
 
@@ -147,7 +147,7 @@ fn set_option(fd: &OwnedFd, level: libc::c_int, option: libc::c_int) {
     }
 }
 
-fn open(family: i64, to_listen: bool) -> io::Result<i64> {
+fn open(family: i64, to_listen: bool) -> io::Result<OwnedFd> {
     let family = family as libc::c_int;
     #[cfg(target_os = "linux")]
     let kind = libc::SOCK_STREAM | NEW_FLAGS;
@@ -164,11 +164,11 @@ fn open(family: i64, to_listen: bool) -> io::Result<i64> {
             set_option(&socket, libc::SOL_SOCKET, libc::SO_REUSEADDR);
         }
     }
-    register(socket)
+    Ok(socket)
 }
 
 /// The next connection that waits at a listener. It never blocks.
-fn accept(listener: libc::c_int) -> io::Result<i64> {
+fn accept(listener: libc::c_int) -> io::Result<OwnedFd> {
     let nobody = std::ptr::null_mut();
     #[cfg(target_os = "linux")]
     // SAFETY: the caller holds the listener open, and nobody wants the peer's address.
@@ -176,37 +176,28 @@ fn accept(listener: libc::c_int) -> io::Result<i64> {
     #[cfg(not(target_os = "linux"))]
     // SAFETY: As above.
     let fd = unsafe { libc::accept(listener, nobody, std::ptr::null_mut()) };
-    register(made(fd)?)
+    made(fd)
 }
 
-/// A handle, or the error code as a negative number.
-fn handle_or_code(made: io::Result<i64>) -> i64 {
-    made.unwrap_or_else(|error| -i64::from(error.raw_os_error().unwrap_or(libc::EIO)))
-}
-
-/// Make a socket for addresses of this family, to connect or to listen. Returns its handle,
+/// Make a socket for addresses of this family, to connect or to listen. Returns its number,
 /// or the error code as a negative number.
 #[no_mangle]
 pub extern "C" fn pith_net_open(family: i64, to_listen: i64) -> i64 {
-    handle_or_code(open(family, to_listen != 0))
+    number_or_code(open(family, to_listen != 0))
 }
 
-/// Accept a connection that waits at a listener. Returns its handle, or the error code as a
-/// negative number. A listener that is closed or shut down has no more connections.
+/// Accept a connection that waits at the listener with this number, which the caller holds
+/// open. Returns the number of the connection, or the error code as a negative number.
 #[no_mangle]
 pub extern "C" fn pith_net_accept(listener: i64) -> i64 {
-    match crate::fd_handle::acquire(listener) {
-        Some(guard) if guard.is_active() => handle_or_code(accept(guard.fd())),
-        _ => -i64::from(libc::EBADF),
-    }
+    number_or_code(accept(listener as libc::c_int))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fdio::handle::{pith_handle_close, pith_handle_hold, pith_handle_release, pith_handle_shut_down};
     use std::ffi::CString;
-    use std::net::{TcpListener, TcpStream};
+    use std::net::TcpStream;
     use std::os::fd::AsRawFd;
 
     fn no_addresses(count: usize) -> Vec<Address> {
@@ -214,33 +205,30 @@ mod tests {
         (0..count).map(|_| unsafe { std::mem::zeroed() }).collect()
     }
 
-    fn flags(handle: i64) -> (bool, bool) {
-        let fd = pith_handle_hold(handle) as i32;
-        // SAFETY: asks for the flags of a descriptor that is held open.
+    /// the socket with a number that a call returned.
+    fn socket(number: i64) -> OwnedFd {
+        assert!(number >= 0);
+        // SAFETY: the call returned a new descriptor.
+        unsafe { OwnedFd::from_raw_fd(number as i32) }
+    }
+
+    fn flags(socket: &OwnedFd) -> (bool, bool) {
+        let fd = socket.as_raw_fd();
+        // SAFETY: asks for the flags of an open descriptor.
         let (of_fd, of_file) =
             unsafe { (libc::fcntl(fd, libc::F_GETFD), libc::fcntl(fd, libc::F_GETFL)) };
-        pith_handle_release(handle);
         (of_fd & libc::FD_CLOEXEC != 0, of_file & libc::O_NONBLOCK != 0)
     }
 
-    fn sends_at_once(handle: i64) -> bool {
-        let fd = pith_handle_hold(handle) as i32;
+    fn sends_at_once(socket: &OwnedFd) -> bool {
+        let fd = socket.as_raw_fd();
         let (mut on, mut size) = (0 as libc::c_int, size_of::<libc::c_int>() as libc::socklen_t);
         // SAFETY: the value and its size are this frame's.
         let status = unsafe {
             let value = (&raw mut on).cast();
             libc::getsockopt(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, value, &mut size)
         };
-        pith_handle_release(handle);
         status == 0 && on != 0
-    }
-
-    /// a listener with a handle, and its port.
-    fn new_listener() -> (i64, u16) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("a listener");
-        let port = listener.local_addr().expect("its address").port();
-        crate::fdio::set_nonblocking(listener.as_raw_fd());
-        (register(listener.into()).expect("a handle"), port)
     }
 
     #[test]
@@ -252,20 +240,17 @@ mod tests {
     #[test]
     fn a_new_socket_never_blocks_and_stays_in_this_program() {
         for family in [libc::AF_INET, libc::AF_UNIX] {
-            let socket = pith_net_open(family.into(), 0);
-            assert!(socket > 0);
-            assert_eq!(flags(socket), (true, true));
-            pith_handle_close(socket);
+            assert_eq!(flags(&socket(pith_net_open(family.into(), 0))), (true, true));
         }
         assert!(pith_net_open(-1, 0) < 0);
     }
 
     #[test]
     fn an_accepted_socket_is_like_a_new_one() {
-        let listener = pith_net_open(libc::AF_INET.into(), 1);
-        assert!(sends_at_once(listener));
+        let listener = socket(pith_net_open(libc::AF_INET.into(), 1));
+        assert!(sends_at_once(&listener));
         let mut address = no_addresses(1);
-        let fd = pith_handle_hold(listener) as i32;
+        let fd = listener.as_raw_fd();
         // SAFETY: the texts end with a zero, and there is room for one address.
         let port = unsafe {
             assert_eq!(pith_net_numeric(c"127.0.0.1".as_ptr(), c"0".as_ptr(), address.as_mut_ptr()), 1);
@@ -275,27 +260,16 @@ mod tests {
             assert_eq!(libc::getsockname(fd, name, &mut address[0].length), 0);
             u16::from_be((*name.cast::<libc::sockaddr_in>()).sin_port)
         };
-        pith_handle_release(listener);
-        assert_eq!(pith_net_accept(listener), -i64::from(libc::EAGAIN));
+        assert_eq!(pith_net_accept(fd.into()), -i64::from(libc::EAGAIN));
         let _client = TcpStream::connect(("127.0.0.1", port)).expect("connected");
-        let accepted = pith_net_accept(listener);
-        assert!(accepted > 0);
-        assert_eq!(flags(accepted), (true, true));
-        assert!(sends_at_once(accepted));
-        pith_handle_close(accepted);
-        pith_handle_close(listener);
-    }
-
-    #[test]
-    fn nothing_is_accepted_after_a_shutdown_or_a_close() {
-        let refused = -i64::from(libc::EBADF);
-        let (listener, port) = new_listener();
-        let _waits = TcpStream::connect(("127.0.0.1", port)).expect("connected");
-        assert_eq!(pith_handle_shut_down(listener), 1);
-        assert_eq!(pith_net_accept(listener), refused);
-        assert_eq!(pith_handle_close(listener), 1);
-        assert_eq!(pith_net_accept(listener), refused);
-        assert_eq!(pith_net_accept(0), refused);
+        // on macOS the client can be connected before the listener has the connection
+        let mut arrived = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        // SAFETY: poll gets the one entry it is told of.
+        assert_eq!(unsafe { libc::poll(&raw mut arrived, 1, 10_000) }, 1);
+        let accepted = socket(pith_net_accept(fd.into()));
+        assert_eq!(flags(&accepted), (true, true));
+        assert!(sends_at_once(&accepted));
+        assert!(pith_net_accept(-1) < 0);
     }
 
     #[test]

@@ -11,6 +11,11 @@ from runtime_info import RuntimeInfo
 # the passes that do the most for a function too large for the usual ones
 CHEAP_PASSES := "always-inline,function(sroa,early-cse,simplifycfg,dce)"
 
+# the register allocator that -O0 has by default gives every value a place of its own on
+# the stack. a recursive function soon uses up a task's stack that way, so it gets the
+# usual allocator, which takes twice as long.
+SMALL_FRAME := "-optimize-regalloc"
+
 ## one command. it reads the file that the one before it wrote, and writes one with this
 ## extension.
 struct Step:
@@ -73,18 +78,19 @@ fn run_steps(ctx: Context, steps: List[Step], inputs: List[String], base: String
 
 impl Tools:
     # from a module's text to assembly. a module with one huge function gets few passes.
-    fn to_assembly(is_cheap: Bool) -> List[Step]:
+    fn to_assembly(is_cheap: Bool, is_recursive: Bool) -> List[Step]:
         if is_cheap and self.level != "-O0" and not self.has_checks:
+            frame := if is_recursive: SMALL_FRAME else: ""
             return [
                 Step("bc", self.llvm.tool("opt"), "-passes={CHEAP_PASSES}"),
-                Step("s", self.llvm.tool("llc"), "-O0 -relocation-model=pic -filetype=asm")
+                Step("s", self.llvm.tool("llc"), "-O0 {frame} -relocation-model=pic -filetype=asm")
             ]
         checks := if self.has_checks: "-fsanitize=address" else: ""
         options := "-S -fPIC -Wno-override-module {self.level} {self.target} {self.compile_only} {checks}"
         return [Step("s", self.llvm.tool("clang"), options)]
 
-    fn compile(ctx: Context, base: String, module: Int, is_cheap: Bool, done: Channel[Compiled]) -> Int!:
-        assembly := run_steps(ctx, self.to_assembly(is_cheap), ["{base}.ll"], base) catch err:
+    fn compile(ctx: Context, base: String, module: Int, is_cheap: Bool, is_recursive: Bool, done: Channel[Compiled]) -> Int!:
+        assembly := run_steps(ctx, self.to_assembly(is_cheap, is_recursive), ["{base}.ll"], base) catch err:
             done.send(Compiled(module, none))
             fail err
         done.send(Compiled(module, assembly))
@@ -105,7 +111,8 @@ impl Tools:
             base := "{directory}/{at}"
             fs.write("{base}.ll", writer.text(at))!
             is_cheap := module.is_cheap
-            group.go(fn() => self.compile(ctx, base, at, is_cheap, done))
+            is_recursive := module.is_recursive
+            group.go(fn() => self.compile(ctx, base, at, is_cheap, is_recursive, done))
         # the tables need the whole program, so this task writes them all, as the
         # assembly comes in
         for _ in 0..count:
@@ -123,12 +130,17 @@ impl Tools:
 
 test "every command of llvm is from the directory that was found":
     tools := Tools(llvm_in("/opt/my llvm/bin"), 1, "-O2", " -march=native", "", false)
-    full := tools.to_assembly(false)
+    full := tools.to_assembly(false, false)
     assert_eq(full.map(fn(step: Step) => step.program), ["/opt/my llvm/bin/clang"])
     assert_eq(full[0].options.split(" "), ["-S", "-fPIC", "-Wno-override-module", "-O2", "-march=native"])
-    assert_eq(tools.to_assembly(true).map(fn(step: Step) => step.program), ["/opt/my llvm/bin/opt", "/opt/my llvm/bin/llc"])
+    assert_eq(tools.to_assembly(true, false).map(fn(step: Step) => step.program), ["/opt/my llvm/bin/opt", "/opt/my llvm/bin/llc"])
     # the sanitizer is a pass of clang's own, so a huge function goes through clang too
     tools.has_checks = true
-    checked := tools.to_assembly(true)
+    checked := tools.to_assembly(true, true)
     assert_eq(checked.len(), 1)
     assert(checked[0].options.ends_with("-fsanitize=address"))
+
+test "a huge function that calls itself gets a small stack frame":
+    tools := Tools(llvm_in("/opt/llvm/bin"), 1, "-O2", "", "", false)
+    assert(tools.to_assembly(true, true)[1].options.contains("-O0 -optimize-regalloc"))
+    assert(not tools.to_assembly(true, false)[1].options.contains("-optimize-regalloc"))

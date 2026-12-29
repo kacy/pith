@@ -1,0 +1,117 @@
+# an awaited value goes straight into a literal, a struct, a call or a return
+
+struct Pair:
+    a: Int
+    b: String
+
+fn number(n: Int) -> Int:
+    return n * 2
+
+fn word(n: Int) -> String:
+    return "w{n}"
+
+fn flag(n: Int) -> Bool:
+    return n > 1
+
+fn try_number(n: Int) -> Int!:
+    if n > 5:
+        fail "big"
+    return n
+
+fn half(n: Int) -> Float:
+    return n.to_float() / 2.0
+
+fn add(a: Int, b: Int) -> Int:
+    return a + b
+
+fn in_tuple() -> (Int, String):
+    a := spawn number(1)
+    b := spawn word(1)
+    return (await a, await b)
+
+fn in_struct() -> Pair:
+    a := spawn number(1)
+    b := spawn word(1)
+    return Pair(await a, await b)
+
+fn in_struct_direct() -> Pair:
+    return Pair(await spawn number(1), await spawn word(1))
+
+fn in_map() -> Int:
+    a := spawn number(1)
+    found := {"a": await a}
+    return found["a"]
+
+fn in_word_map() -> Int:
+    a := spawn word(1)
+    found := {"a": await a}
+    return found["a"].len()
+
+fn in_set() -> Int:
+    a := spawn number(1)
+    found := {await a}
+    return found.len()
+
+fn in_call() -> Int:
+    a := spawn number(1)
+    return add(await a, 1)
+
+fn in_push() -> Int:
+    a := spawn number(1)
+    b := spawn word(1)
+    mut numbers: List[Int] := []
+    mut words: List[String] := []
+    numbers.push(await a)
+    words.push(await b)
+    return numbers.len() + words.len()
+
+fn in_optional(there: Bool) -> Int?:
+    a := spawn number(1)
+    return if there: await a else: none
+
+fn returned() -> Int:
+    a := spawn number(1)
+    return await a
+
+fn floats() -> Float:
+    a := spawn half(1)
+    all := [await a, 1.5]
+    return all[0]
+
+fn flags() -> Bool:
+    a := spawn flag(1)
+    all := [await a, true]
+    return all[0]
+
+fn unwrapped() -> Int!:
+    a := spawn try_number(1)
+    all := [(await a)!, 1]
+    return all[0]
+
+fn received() -> Int:
+    c := Channel[Int](2)
+    c.send(4)
+    all := [c.recv().unwrap_or(0), 1]
+    return all[0]
+
+fn in_index(xs: List[Int]) -> Int:
+    a := spawn number(1)
+    return xs[await a]
+
+fn many(ns: List[Int]) -> List[Int]:
+    tasks := ns.map(fn(n: Int) => spawn number(n))
+    mut out: List[Int] := []
+    for t in tasks:
+        out.push(await t)
+    return out
+
+fn grown() -> List[Int]:
+    a := spawn number(1)
+    return [await a, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+
+fn nested() -> List[List[Int]]:
+    a := spawn number(1)
+    return [[await a], [2]]
+
+fn main():
+    print("{in_tuple().0} {in_struct().a} {in_struct_direct().b} {in_map()} {in_word_map()} {in_set()} {in_call()} {in_push()} {in_optional(true)} {returned()} {floats()} {flags()} {unwrapped() catch 0} {received()} {in_index([1, 2, 3])} {many([1])} {grown()} {nested()}")

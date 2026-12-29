@@ -457,6 +457,16 @@ fn from_import_name_node(import_idx: Int, pi: Int) -> Int:
         return node.children[pi]
     return import_idx
 
+# a from-import's name is a use of the function or the global that it names
+fn note_imported_name(use_idx: Int, name: String, module_path: String):
+    mut decl_idx := lookup_binding_decl_node_in_module(0, name, module_path)
+    if decl_idx < 0:
+        decl_idx = generic_declaration_map.get_default(module_generic_target_name(module_path, name), -1)
+    if decl_idx >= 0 and node_kind(use_idx) == "import_name":
+        kind := node_kind(decl_idx)
+        if kind == "fn_decl" or kind == "binding":
+            record_definition(use_idx, decl_idx)
+
 # Process import declarations from AST and register aliases
 pub fn process_import_aliases(root_idx: Int):
     root := get_node(root_idx)
@@ -525,6 +535,7 @@ pub fn process_import_aliases(root_idx: Int):
                                         declared = lookup_type_id(imported_name) >= 0
                                     if declared == false:
                                         report_error_with_fix_at(from_import_name_node(child, pi), "E246", "'" + imported_name + "' is not declared by module '" + mod_path + "'", "import it from the module that defines it")
+                                    note_imported_name(from_import_name_node(child, pi), imported_name, mod_path)
                                 if pi < import_aliases.len() and import_aliases[pi].len() > 0:
                                     # reached through a module alias, see
                                     # from_import_alias_receiver

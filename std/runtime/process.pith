@@ -70,6 +70,9 @@ pub struct Child:
     pub errors: pipe.Pipe?
     guard mu:
         status: Int
+        # what a task that waits for the child's end waits for. all of them share one, so that
+        # a close ends their waits too
+        end: pipe.Pipe? = none
 
 # the children that were closed while they ran. one that has ended keeps its number until
 # this program asks for its status, so each start and each close asks for theirs.
@@ -100,6 +103,8 @@ impl Child:
     fn update() -> Int holding self.mu:
         if self.status == children.RUNNING:
             self.status = children.status(self.number)
+            if self.status != children.RUNNING:
+                self.end = none
         return self.status
 
     ## how the child is doing: a number below 0 while it runs and once it was closed while it
@@ -116,8 +121,10 @@ impl Child:
         locked self.mu:
             if self.update() != children.RUNNING:
                 return true
-            # the number still is the child's, as only `update` gives it up
-            end = pipe.end_of_child(self.number)
+            if self.end == none:
+                # the number still is the child's, as only `update` gives it up
+                self.end = pipe.end_of_child(self.number)
+            end = self.end
         if let has_end = end:
             has_end.ready(true, most_ms)
         elif most_ms > 0:
@@ -145,6 +152,8 @@ impl Child:
                 locked UNATTENDED.mu:
                     UNATTENDED.children.push(self.number)
                 self.status = children.LOST
+                if let end = self.end:
+                    end.close()
         for end in [self.input, self.output, self.errors]:
             if let open = end:
                 open.close()

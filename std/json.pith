@@ -17,6 +17,7 @@ import std.fs as fs
 import std.os.path as os_path
 import std.bits as bits
 from std.bytes import ByteBuffer
+from std.io import string_buffer_storage
 
 extern "pith":
     fn pith_string_new(length: Int) -> String
@@ -163,6 +164,8 @@ enum JsonKind:
     String
     Array
     Object
+    # a number past Float's range, which json.decode takes where no field wants it
+    Huge
 
 impl JsonKind:
     # the name type_of reports for this kind.
@@ -171,7 +174,7 @@ impl JsonKind:
             JsonKind.Null => "null"
             JsonKind.Bool => "bool"
             JsonKind.Int => "int"
-            JsonKind.Float => "float"
+            JsonKind.Float | JsonKind.Huge => "float"
             JsonKind.String => "string"
             JsonKind.Array => "array"
             JsonKind.Object => "object"
@@ -239,8 +242,9 @@ struct JsonPool:
     parse_start_nodes: Int
     key_cache_hashes: List[Int]
     key_cache_strs: List[String]
-    # whether an integer that Int doesn't hold parses, as a float
-    takes_wide_ints: Bool = false
+    # whether an integer that Int doesn't hold parses, as a float, and a number that
+    # Float doesn't hold, as a node that is of no field's type
+    takes_wide_numbers: Bool = false
 
 # a task's ids run upward from its number times this.
 JSON_TASK_ID_SPAN := 1099511627776
@@ -1732,6 +1736,8 @@ fn parse_value_bytes_in(pool: JsonPool, input: Bytes, n: Int, depth: Int) -> Int
                 return -1
             fval := json_float_of_text(num_text.ok)
             if not fval.ok:
+                if pool.takes_wide_numbers:
+                    return new_node_in(pool, JsonKind.Huge, 0)
                 pool.parser_error = true
                 return -1
             return new_node_in(pool, JsonKind.Float, float_to_bits(fval.value))
@@ -1742,9 +1748,11 @@ fn parse_value_bytes_in(pool: JsonPool, input: Bytes, n: Int, depth: Int) -> Int
             return new_node_in(pool, JsonKind.Int, acc)
         int_val := json_byte_read_int(input, start)
         if not int_val.ok or int_val.next_pos != pos:
-            wide := json_float_of_text(bytes.substring_utf8(input, start, pos) catch "")
-            if pool.takes_wide_ints and wide.ok:
-                return new_node_in(pool, JsonKind.Float, float_to_bits(wide.value))
+            if pool.takes_wide_numbers:
+                wide := json_float_of_text(bytes.substring_utf8(input, start, pos) catch "")
+                if wide.ok:
+                    return new_node_in(pool, JsonKind.Float, float_to_bits(wide.value))
+                return new_node_in(pool, JsonKind.Huge, 0)
             pool.parser_error = true
             return -1
         return new_node_in(pool, JsonKind.Int, int_val.value)
@@ -2092,9 +2100,9 @@ fn read_nodes[T](input: Bytes) -> T!JsonDecodeError:
     mark := pool_mark_node_id()
     defer pool_restore(mark)
     # as read_object does: one can go into a Float field, or belong to no field
-    json_pool.takes_wide_ints = true
+    json_pool.takes_wide_numbers = true
     root := parse_bytes_required(input)
-    json_pool.takes_wide_ints = false
+    json_pool.takes_wide_numbers = false
     return decode_object[T](root!)!
 
 # the compiler writes the body of this one for a T too (compiler/ir_decode_emit.pith). it
@@ -2966,9 +2974,6 @@ fn escaped_text(s: String) -> String:
 
 MAX_ENCODE_DEPTH := 256
 
-fn json_write(out: StringBuffer, handle: Int) -> Int!:
-    return out.write_all(json_encode_result(handle)!)
-
 fn json_encode_result(handle: Int) -> String!:
     out := bytes.buffer_with_capacity(256)
     defer out.free()
@@ -3000,70 +3005,71 @@ fn has_dup_keys_slice(keys: List[String], start: Int, count: Int) -> Bool:
         seen = bit_or(seen, bit)
     return false
 
-# writes a node, and `null` for a handle that is not one. false when it nests too
-# deep. words are packed least significant byte first.
-fn write_node(pool: JsonPool, out: ByteBuffer, handle: Int, depth: Int) -> Bool:
-    slot := node_slot_in(pool, handle)
-    if slot < 0:
-        out.write_word(1819047278, 4)
-        return true
-    payload := pool.node_payloads[slot]
-    match pool.node_kinds[slot]:
-        JsonKind.Null => out.write_word(1819047278, 4)
+# writes the node in a slot. false when it nests too deep.
+fn write_node(pool: JsonPool, out: ByteBuffer, slot: Int, depth: Int) -> Bool:
+    kind := if slot >= 0: pool.node_kinds[slot] else: JsonKind.Null
+    if kind == JsonKind.Array:
+        return write_array(pool, out, pool.node_payloads[slot], depth)
+    if kind == JsonKind.Object:
+        return write_object(pool, out, pool.node_payloads[slot], depth)
+    write_scalar(pool, out, slot, kind)
+    return true
+
+# writes a node that is neither an array nor an object. words are packed least
+# significant byte first.
+fn write_scalar(pool: JsonPool, out: ByteBuffer, slot: Int, kind: JsonKind):
+    match kind:
+        JsonKind.String => out.write_json_text(pool.node_strings[pool.node_payloads[slot]], 34, 1, 34, 1)
+        JsonKind.Int => write_int_bytes(out, pool.node_payloads[slot])
+        JsonKind.Float => out.write_string_utf8(pith_json_format_float(pool.node_payloads[slot])) catch 0
         JsonKind.Bool =>
-            if payload != 0:
+            if pool.node_payloads[slot] != 0:
                 out.write_word(1702195828, 4)
             else:
                 out.write_word(435728179558, 5)
-        JsonKind.Int => write_int_bytes(out, payload)
-        JsonKind.Float => out.write_string_utf8(pith_json_format_float(payload)) catch 0
-        JsonKind.String => out.write_json_text(pool.node_strings[payload], 34, 1, 34, 1)
-        JsonKind.Array =>
-            if depth > MAX_ENCODE_DEPTH:
-                return false
-            start := pool.array_starts[payload]
-            if start >= 0:
-                return write_items(pool, out, pool.flat_arr_items, start, pool.array_lens[payload], depth + 1)
-            items := pool.dyn_arrays[-1 - start]
-            return write_items(pool, out, items, 0, items.len(), depth + 1)
-        JsonKind.Object =>
-            if depth > MAX_ENCODE_DEPTH:
-                return false
-            start := pool.object_starts[payload]
-            if start >= 0:
-                return write_entries(pool, out, pool.flat_obj_keys, pool.flat_obj_vals, start, pool.object_lens[payload], depth + 1)
-            keys := pool.dyn_obj_keys[-1 - start]
-            return write_entries(pool, out, keys, pool.dyn_obj_vals[-1 - start], 0, keys.len(), depth + 1)
-    return true
+        _ => out.write_word(1819047278, 4)
 
-# writes an array of the `count` nodes in `items` from `start` on.
-fn write_items(pool: JsonPool, out: ByteBuffer, items: List[Int], start: Int, count: Int, depth: Int) -> Bool:
+# writes an array. this and write_object do for a value what write_node does, so that a
+# level of a document takes one return: a processor predicts about 50 of them ahead. the
+# list of the nodes has no name, because a name would count the list at each level.
+fn write_array(pool: JsonPool, out: ByteBuffer, index: Int, depth: Int) -> Bool:
+    if depth > MAX_ENCODE_DEPTH:
+        return false
+    start := pool.array_starts[index]
+    count := if start >= 0: pool.array_lens[index] else: pool.dyn_arrays[-1 - start].len()
     out.write_word(91, 1)
     for i in 0..count:
         if i > 0:
             out.write_word(44, 1)
-        if not write_node(pool, out, items[start + i], depth):
-            return false
+        slot := node_slot_in(pool, if start >= 0: pool.flat_arr_items[start + i] else: pool.dyn_arrays[-1 - start][i])
+        kind := if slot >= 0: pool.node_kinds[slot] else: JsonKind.Null
+        if kind == JsonKind.Array:
+            if not write_array(pool, out, pool.node_payloads[slot], depth + 1):
+                return false
+        elif kind == JsonKind.Object:
+            if not write_object(pool, out, pool.node_payloads[slot], depth + 1):
+                return false
+        else:
+            write_scalar(pool, out, slot, kind)
     out.write_word(93, 1)
     return true
 
-# writes an object of `count` keys and values from `start` on. a key that comes
-# more than once has the place of the first one and the value of the last.
-fn write_entries(
-    pool: JsonPool,
-    out: ByteBuffer,
-    keys: List[String],
-    values: List[Int],
-    start: Int,
-    count: Int,
-    depth: Int
-) -> Bool:
+# writes an object. a key that comes more than once has the place of the first one and
+# the value of the last.
+fn write_object(pool: JsonPool, out: ByteBuffer, index: Int, depth: Int) -> Bool:
+    if depth > MAX_ENCODE_DEPTH:
+        return false
+    at := pool.object_starts[index]
+    keys := if at >= 0: pool.flat_obj_keys else: pool.dyn_obj_keys[-1 - at]
+    values := if at >= 0: pool.flat_obj_vals else: pool.dyn_obj_vals[-1 - at]
+    count := if at >= 0: pool.object_lens[index] else: keys.len()
+    start := max(at, 0)
     out.write_word(123, 1)
     # what goes ahead of a key: a quote, and a comma after the first
     mut lead := 34
     mut lead_len := 1
     end := start + count
-    if count > 16 or has_dup_keys_slice(keys, start, count):
+    if count > 16 or (count > 1 and has_dup_keys_slice(keys, start, count)):
         mut last: Map[String, Int] := {}
         for i in start..end:
             last[keys[i]] = values[i]
@@ -3072,7 +3078,7 @@ fn write_entries(
                 if let value = last.get(keys[i]):
                     last.remove(keys[i])
                     out.write_json_text(keys[i], lead, lead_len, 14882, 2)
-                    if not write_node(pool, out, value, depth):
+                    if not write_node(pool, out, node_slot_in(pool, value), depth + 1):
                         return false
                     lead = 8748
                     lead_len = 2
@@ -3080,16 +3086,27 @@ fn write_entries(
             return true
     for i in start..end:
         out.write_json_text(keys[i], lead, lead_len, 14882, 2)
-        if not write_node(pool, out, values[i], depth):
-            return false
+        slot := node_slot_in(pool, values[i])
+        kind := if slot >= 0: pool.node_kinds[slot] else: JsonKind.Null
+        if kind == JsonKind.Array:
+            if not write_array(pool, out, pool.node_payloads[slot], depth + 1):
+                return false
+        elif kind == JsonKind.Object:
+            if not write_object(pool, out, pool.node_payloads[slot], depth + 1):
+                return false
+        else:
+            write_scalar(pool, out, slot, kind)
         lead = 8748
         lead_len = 2
     out.write_word(125, 1)
     return true
 
+# writes a document after what the buffer holds. one that nests too deep adds nothing.
 fn json_write_bytes(out: ByteBuffer, handle: Int) -> Int!:
     start := out.len()
-    if not write_node(json_pool, out, handle, 0):
+    pool := json_pool
+    if not write_node(pool, out, node_slot_in(pool, handle), 0):
+        out.write_range(out.take_bytes(), 0, start)
         fail "json: maximum encoding depth exceeded"
     if out.len() <= start:
         fail "invalid buffer handle"
@@ -3114,15 +3131,15 @@ pub fn encode(handle: Int) -> String:
 fn json_encode(handle: Int) -> String:
     return json_encode_result(handle) catch "null"
 
-# writes a json value into a string buffer.
+# writes a json value into a string buffer. a failure leaves the buffer as it was.
 pub fn write_to(out: StringBuffer, handle: Int) -> Int!:
-    return json_write(out, handle)
+    return json_write_bytes(string_buffer_storage(out)!, handle)
 
 # encodes a json value straight into bytes.
 pub fn encode_bytes(handle: Int) -> Bytes!:
     return json_encode_bytes_result(handle)
 
-# writes a json value into a byte buffer.
+# writes a json value into a byte buffer. a failure leaves the buffer as it was.
 pub fn write_bytes_to(out: ByteBuffer, handle: Int) -> Int!:
     return json_write_bytes(out, handle)
 

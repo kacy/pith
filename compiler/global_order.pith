@@ -10,7 +10,8 @@
 # - a call of a function or a method, a `next()` or a `show()` that the lowering calls, and
 #   the default of a field that a struct is built without
 # - a task that is spawned, which may run at once
-# - a `threadlocal`, which is built where a task first uses it, as part of that use
+# - a `threadlocal`, which is built where a task first uses it, as part of that use. a store
+#   is one, since it releases the value that was there
 # - a call of a function value: a value that is a parameter is followed to the calls of the
 #   function, and any other may be each function value of its type that has been taken by then
 # - a call through an interface: the method of each type that has had a value by then
@@ -182,7 +183,7 @@ fn passes_function(call: Node) -> Bool:
 
 fn read_body(order: GlobalOrder, idx: Int) -> Body:
     body := Body()
-    module := order.fns.module_of.get_default(idx, order.module_of.get_default(idx, 0))
+    module := body_module(order, idx)
     node := get_node(idx)
     if node.kind != "fn_decl" and node.kind != "lambda":
         read_code(order, if order.module_of.contains_key(idx) and node.kind == "binding": initializer(idx) else: idx, module, body)
@@ -213,10 +214,9 @@ fn read_code(order: GlobalOrder, idx: Int, module: Int, body: Body):
     elif kind == "binary" and node.value == "pipe":
         body.open_calls.push(idx)
     for child, i in node.children:
-        # neither a function that is called by its name nor a threadlocal that is assigned is read
-        if i == 0 and (kind == "call" and names_function(order, child) or kind == "assignment" and node.value == "=" and order.lazy.contains(definition(order, child))):
-            continue
-        read_code(order, child, module, body)
+        # a function that is called by its name is not a value
+        if i > 0 or kind != "call" or not names_function(order, child):
+            read_code(order, child, module, body)
 
 fn definition(order: GlobalOrder, idx: Int) -> Int:
     return order.fns.defs.get_default(idx, -1)
@@ -331,11 +331,15 @@ fn add_function_value(order: GlobalOrder, idx: Int, out: List[Int]):
     else:
         add_values_of(order, node_typings(idx), out)
 
-# add each function value that has been taken and fits one of the types.
+# add each function value that has been taken and fits one of the types. the last one comes
+# first, since an error names the first that needs a global too early.
 fn add_values_of(order: GlobalOrder, tids: List[Int], out: List[Int]):
+    mut fitting: List[Int] := []
     for value, types in order.value_types:
         if fits_any(tids, types):
-            out.push(value)
+            fitting.push(value)
+    fitting.reverse()
+    out.extend(fitting)
 
 fn fits_any(tids: List[Int], types: List[Int]) -> Bool:
     for tid in tids:
@@ -412,13 +416,15 @@ fn report(order: GlobalOrder, binding: Int, used: (Int, Int), last: Int, ran_by:
         idx = ran_by[idx].0
     steps.reverse()
     if steps.len() > 5:
-        steps = [steps[0], steps[1], "...", steps[steps.len() - 2], steps[steps.len() - 1]]
+        steps = [steps[0], "{steps[1]}, ...", steps[steps.len() - 2], steps[steps.len() - 1]]
     module := order.module_of[binding]
-    steps.push("uses '{needed}' ({order.files[body_module(order, last)]}:{get_node(used.1).line})")
+    in_module := body_module(order, last)
+    line := get_node(used.1).line
+    steps.push("uses '{needed}' " + if in_module == module: "on line {line}" else: "in {order.files[in_module]}:{line}")
     path := steps.join(", which ")
     at := get_node(binding)
     is_self := used.0 == binding
-    message := if is_self: "the initializer of '{name}' needs '{name}' itself: it {path}" else: "the initializer of '{name}' needs '{needed}', which has no value yet: it {path}"
+    message := if is_self: "the initializer of '{name}' needs its own value: it {path}" else: "the initializer of '{name}' needs '{needed}', which has no value yet: it {path}"
     mut fix := "move '{needed}' above '{name}'"
     if is_self:
         fix = "build the value without using '{name}'"

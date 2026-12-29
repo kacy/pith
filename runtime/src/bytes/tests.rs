@@ -390,7 +390,7 @@ fn byte_buffer_write_int_matches_the_standard_formatter() {
             let wrote = crate::ffi_util::unbox_result(pith_byte_buffer_write_int(buf, value));
             let text = value.to_string();
             assert_eq!(wrote, Ok(text.len() as i64), "{value}");
-            let read = with_byte_buffer_slice(buf, <[u8]>::to_vec);
+            let read = with_byte_buffer_vec(buf, |bytes| bytes.clone());
             assert_eq!(read, Some(text.into_bytes()), "{value}");
         }
         pith_byte_buffer_free(buf);
@@ -433,7 +433,7 @@ fn byte_buffer_write_json_text_matches_a_byte_loop() {
                 trail.len() as i64,
             );
             assert_eq!(wrote, expected.len() as i64 - 5, "{text:?}");
-            assert_eq!(with_byte_buffer_slice(buf, <[u8]>::to_vec), Some(expected), "{text:?}");
+            assert_eq!(with_byte_buffer_vec(buf, |bytes| bytes.clone()), Some(expected), "{text:?}");
             crate::pith_cstring_release(s);
         }
     };

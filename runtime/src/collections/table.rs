@@ -1,8 +1,40 @@
 //! What `std/runtime/table.pith` and the modules for sets and maps need of the runtime.
 
-use super::key::hash_keys;
 use super::list::{element_tag_from_code, list_from_words, release_element, retain_element, ListTypeTag, PithList};
 use std::hash::{BuildHasher, Hasher};
+use std::sync::OnceLock;
+
+static HASH_KEYS: OnceLock<ahash::RandomState> = OnceLock::new();
+
+/// The keys of the hash functions, picked at random once per process.
+///
+/// ahash has built-in keys too, but with those every pith program hashed alike.
+/// strings chosen once to share a hash then did so everywhere, and a 1.4 MB form
+/// of them held a server's core for twelve seconds. all of the keys have to be
+/// secret: ahash multiplies string data by two of them, so changing only the
+/// state a hash starts from leaves those strings equal.
+#[inline(always)]
+fn hash_keys() -> &'static ahash::RandomState {
+    HASH_KEYS.get().unwrap_or_else(|| pick_hash_keys())
+}
+
+/// pick the keys from the randomness std keys its own maps with, or from the
+/// value of `PITH_HASH_SEED`, which makes a run's map order repeatable. the
+/// `pith` command sets it for the compiler: that input is the user's own code,
+/// and the same code should build the same way every time.
+#[cold]
+#[inline(never)]
+fn pick_hash_keys() -> &'static ahash::RandomState {
+    HASH_KEYS.get_or_init(|| {
+        // a value that is not a number is a fixed seed all the same
+        let fixed = std::env::var("PITH_HASH_SEED").ok().map(|text| text.parse::<u64>().unwrap_or(0));
+        let key = |n: u64| match fixed {
+            Some(seed) => seed.wrapping_add(n),
+            None => std::collections::hash_map::RandomState::new().hash_one(n),
+        };
+        ahash::RandomState::with_seeds(key(0), key(1), key(2), key(3))
+    })
+}
 
 /// A number that only this process knows, or that `PITH_HASH_SEED` gives.
 #[no_mangle]
@@ -10,7 +42,7 @@ pub extern "C" fn pith_hash_key(which: i64) -> i64 {
     hash_keys().hash_one(which) as i64
 }
 
-/// The hash of a long text, which is that of a map's long key too.
+/// The hash of a long text.
 ///
 /// # Safety
 /// `count` bytes can be read from `start` on.
@@ -95,16 +127,74 @@ pub unsafe extern "C" fn pith_release_value(value: i64, kind: i64) {
 #[no_mangle]
 pub unsafe extern "C" fn pith_release_values(words: *mut i64, count: i64, kind: i64) {
     // SAFETY: forwarded from the caller.
+    let words = unsafe { Vec::from_raw_parts(words, count as usize, count as usize) };
+    let values = in_memory_order(words).into_iter().filter(|&value| value != 0);
+    // SAFETY: forwarded from the caller. The kind is chosen once for all of the values.
     unsafe {
-        let words = Vec::from_raw_parts(words, count as usize, count as usize);
-        super::map::release_in_memory_order(element_tag_from_code(kind as i32), words);
+        match element_tag_from_code(kind as i32) {
+            ListTypeTag::Struct => {
+                let switches = crate::switches::get();
+                values.for_each(|value| crate::runtime_core::release_struct_for(value, switches));
+            }
+            ListTypeTag::String => values.for_each(|value| crate::pith_cstring_release(value as *const i8)),
+            tag => values.for_each(|value| release_element(tag, value)),
+        }
     }
+}
+
+/// Put handles in memory order, highest first.
+///
+/// The values of a map can be anywhere in the heap. Releasing them in the map's
+/// order visits the heap at random, and it leaves the struct pool's free list in
+/// that order too, so whatever the program builds next is scattered as well. The
+/// free list hands out the last block it was given, so the highest block goes
+/// first and the next structs are laid out upwards.
+///
+/// This is one counting pass with a bucket for every few handles. Handles that
+/// share a bucket are close together and keep the order they came in.
+fn in_memory_order(handles: Vec<i64>) -> Vec<i64> {
+    let bounds = |(low, high): (i64, i64), &at: &i64| (low.min(at), high.max(at));
+    let (low, high) = handles.iter().fold((i64::MAX, i64::MIN), bounds);
+    // two at least, so that `shift` stays below the width of the span
+    let buckets = (handles.len() / 4).next_power_of_two().max(2);
+    let span_bits = u64::BITS - (high.wrapping_sub(low) as u64).leading_zeros();
+    let shift = span_bits.saturating_sub(buckets.trailing_zeros());
+    let bucket = |at: i64| (high.wrapping_sub(at) as u64 >> shift) as usize;
+
+    let mut next = vec![0usize; buckets];
+    for &at in &handles {
+        next[bucket(at)] += 1;
+    }
+    // turn each count into the place of the bucket's first handle
+    let mut start = 0;
+    for slot in &mut next {
+        start += std::mem::replace(slot, start);
+    }
+    let mut ordered = vec![0; handles.len()];
+    for &at in &handles {
+        let slot = &mut next[bucket(at)];
+        ordered[*slot] = at;
+        *slot += 1;
+    }
+    ordered
+}
+
+/// Stop the program because a map doesn't have the key with the text `key`.
+///
+/// The caller passes the text by value: `fail` skips the caller's frame, so a string
+/// that the caller still owned would never be freed.
+fn strict_miss(key: String) -> ! {
+    let message = format!(
+        "map key not found: {key} (use .contains_key first, .get(k) for Optional, or .get_default(k, d) for a fallback)"
+    );
+    drop(key);
+    crate::failure::fail(message)
 }
 
 /// Stop the program because a map has no such key.
 #[no_mangle]
 pub extern "C" fn pith_map_has_no_number(key: i64) {
-    super::map::strict_miss(key.to_string())
+    strict_miss(key.to_string())
 }
 
 /// The same for a text.
@@ -114,8 +204,8 @@ pub extern "C" fn pith_map_has_no_number(key: i64) {
 #[no_mangle]
 pub unsafe extern "C" fn pith_map_has_no_text(key: *const i8) {
     // SAFETY: forwarded from the caller.
-    let text = unsafe { super::map::with_cstr_key(key, |key| key.display()) };
-    super::map::strict_miss(text.unwrap_or_else(|| "<null>".to_string()))
+    let text = unsafe { crate::ffi_util::with_cstr_bytes(key, |key| format!("{:?}", String::from_utf8_lossy(key))) };
+    strict_miss(text.unwrap_or_else(|| "<null>".to_string()))
 }
 
 /// The same for Bytes.
@@ -125,6 +215,56 @@ pub unsafe extern "C" fn pith_map_has_no_text(key: *const i8) {
 #[no_mangle]
 pub unsafe extern "C" fn pith_map_has_no_bytes(key: i64) {
     // SAFETY: forwarded from the caller.
-    let text = unsafe { super::map::with_bytes_key(key, |key| key.display()) };
-    super::map::strict_miss(text.unwrap_or_default());
+    let text = unsafe { crate::bytes::with_bytes(key, bytes_text) };
+    strict_miss(text.unwrap_or_else(|| bytes_text(&[])))
+}
+
+/// Bytes as a text for messages and for the display of a map.
+pub(crate) fn bytes_text(bytes: &[u8]) -> String {
+    format!("bytes{bytes:?}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// these strings end in one of ahash's built-in keys, which cancels the rest
+    /// of the string out of the hash. with those keys all of them hash alike, on
+    /// every machine. an attacker sends them as form fields.
+    #[test]
+    fn strings_built_against_the_default_keys_do_not_collide() {
+        let flood: Vec<Vec<u8>> = (0..64u64)
+            .map(|n| [&n.to_le_bytes()[..], b"\x89lN\xec\x98\xfa.\x08"].concat())
+            .collect();
+        let distinct = |hash: &dyn Fn(&[u8]) -> i64| {
+            flood.iter().map(|text| hash(text)).collect::<std::collections::HashSet<_>>().len()
+        };
+        let with_built_in_keys = |text: &[u8]| {
+            let mut hasher = ahash::AHasher::default();
+            hasher.write(text);
+            hasher.finish() as i64
+        };
+        assert_eq!(distinct(&with_built_in_keys), 1);
+        // SAFETY: the text is as long as this says.
+        assert_eq!(distinct(&|text| unsafe { pith_hash_text(text.as_ptr(), text.len() as i64) }), flood.len());
+    }
+
+    #[test]
+    fn handles_are_put_in_memory_order() {
+        let scattered = |count: i64, step: i64| (0..count).map(move |i| 0x5555_0000_0000 + (i * 7919) % count * step);
+        for (count, step) in [(1, 64), (2, 64), (1024, 48), (5000, 80), (5000, 1 << 30)] {
+            let handles: Vec<i64> = scattered(count, step).collect();
+            let ordered = in_memory_order(handles.clone());
+            let near = step * 16;
+            assert!(ordered.windows(2).all(|pair| pair[1] < pair[0] + near), "{count} by {step}");
+            let sorted = |mut list: Vec<i64>| {
+                list.sort_unstable();
+                list
+            };
+            assert_eq!(sorted(ordered), sorted(handles));
+        }
+        assert_eq!(in_memory_order(vec![]), []);
+        assert_eq!(in_memory_order(vec![4096; 3]), [4096; 3]);
+        assert_eq!(in_memory_order(vec![i64::MIN, i64::MAX, 0]), [i64::MAX, 0, i64::MIN]);
+    }
 }

@@ -27,7 +27,7 @@
 //! `PITH_LOCAL_COUNTS=0` keeps every count atomic, for comparison.
 
 use crate::child_kind::{
-    CLOSURE as CHILD_CLOSURE, LIST as CHILD_LIST, MAP as CHILD_MAP, STRUCT as CHILD_STRUCT,
+    CLOSURE as CHILD_CLOSURE, LIST as CHILD_LIST, STRUCT as CHILD_STRUCT,
     WEAK as CHILD_WEAK,
 };
 use crate::collections::list::ListTypeTag;
@@ -72,7 +72,6 @@ fn tag_to_child_kind(tag: ListTypeTag) -> Option<u8> {
         ListTypeTag::Struct => Some(CHILD_STRUCT),
         ListTypeTag::Closure => Some(CHILD_CLOSURE),
         ListTypeTag::List => Some(CHILD_LIST),
-        ListTypeTag::Map => Some(CHILD_MAP),
         // strings, bytes and channels hold no struct, and their own
         // counts do not depend on a mark
         _ => None,
@@ -102,7 +101,7 @@ unsafe fn mark_one(v: i64, kind: u8, work: &mut Vec<(i64, u8)>) {
         return;
     }
     let mut push = |c: i64, k: u8| {
-        if c != 0 && matches!(k, CHILD_LIST | CHILD_MAP | CHILD_STRUCT | CHILD_CLOSURE | CHILD_WEAK) {
+        if c != 0 && matches!(k, CHILD_LIST | CHILD_STRUCT | CHILD_CLOSURE | CHILD_WEAK) {
             work.push((c, if k == CHILD_WEAK { CHILD_STRUCT } else { k }));
         }
     };
@@ -127,13 +126,6 @@ unsafe fn mark_one(v: i64, kind: u8, work: &mut Vec<(i64, u8)>) {
             if unsafe { crate::collections::list::list_mark_shared(v) } {
                 // SAFETY: `v` is a live list whose owned elements can be enumerated.
                 unsafe { crate::collections::list::cycle_list_children(v, &mut push) };
-            }
-        }
-        CHILD_MAP => {
-            // SAFETY: Caller guarantees `v` is a live map handle.
-            if unsafe { crate::collections::map::map_mark_shared(v) } {
-                // SAFETY: `v` is a live map whose owned values can be enumerated.
-                unsafe { crate::collections::map::cycle_map_children(v, &mut push) };
             }
         }
         _ => {}

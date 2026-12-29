@@ -31,11 +31,7 @@ pith_cstring_retain|b|-|runtime_core/cstring.rs:300|retain: adds one count to a 
 pith_display_list|b,-,-|own|runtime_core/primitives.rs:364|fresh string; list and its elements only read (floats formatted in-place via format_float)
 pith_list_retain_handle|b|-|collections/list/lifecycle.rs:197|retain: adds one count to arg 0 (no-op when the magic check fails)
 pith_list_release_handle|c|-|collections/list/lifecycle.rs:218|release: drops one count; at zero releases every owned element (collections/list/) and frees
-pith_map_retain_handle|b|-|collections/map/lifecycle.rs:215|retain: adds one count to arg 0 (no-op when the magic check fails)
-pith_map_release_handle|c|-|collections/map/lifecycle.rs:236|release: drops one count via pith_map_release (collections/map/); at zero releases owned values and frees
-pith_display_map|b,-,-|own|-|fresh cstring from pith_copy_bytes_to_cstring (collections/map/); map and its values only read
-pith_display_map_texts|b,-,b|own|collections/map/views.rs|fresh cstring; the map and the list of texts are only read
-pith_display_entries|b,b,-,-|own|collections/map/views.rs|fresh cstring; the lists of keys and values are only read
+pith_display_entries|b,b,-,-|own|runtime_core/primitives.rs|fresh cstring; the lists of keys and values are only read
 pith_cstring_release|c|-|runtime_core/cstring.rs:352|release: drops one count, frees on last; no-op for literals and null
 int_to_string|-|own|-|fresh
 uint_to_string|-|own|-|fresh
@@ -90,16 +86,11 @@ pith_list_new|-,-|own|-|fresh list rc=1 (collections/list/, collections/list/); 
 pith_list_new_default||own|-|fresh primitive list (collections/list/)
 pith_list_new_cstr||own|-|fresh String-tagged list
 pith_list_new_nested_list||own|-|fresh List-tagged list
-pith_list_new_nested_map||own|-|fresh Map-tagged list
 pith_list_new_struct||own|-|fresh Struct-tagged list
 pith_list_new_bytes||own|-|fresh Bytes-tagged list
 pith_list_new_closure||own|-|fresh Closure-tagged list
 pith_list_new_channel||own|-|fresh Channel-tagged list
 pith_list_new_sync||own|-|fresh Sync-tagged list
-pith_map_new_default||own|-|fresh string-key map, primitive values
-pith_map_new_int||own|-|fresh int-key map, primitive values
-pith_map_new_cstr_val||own|-|fresh string-key map owning String values
-pith_map_new_int_cstr_val||own|-|fresh int-key map owning String values
 pith_list_of|-,-,c,c,c,c,c,c,c,c|own|collections/list/ctor.rs:128|fresh list rc=1 holding the first `count` values; params are the tag code, the count and up to eight values. A counted element kind takes over the caller's count on each value, like pith_list_push_value_owned; a primitive list holds no counts
 pith_list_push_value|b,b|-|collections/list/write.rs:53|list retains the value with its element tag (collections/list/); primitive list retains nothing
 pith_list_push_value_owned|b,c|-|collections/list/write.rs:68|takes the caller's count only when the list is tagged; an untagged (Primitive) list takes nothing and the caller's count leaks (collections/list/); invalid handle returns without taking it (leak)
@@ -135,8 +126,6 @@ bytes_from_string_utf8|b|own|-|copies the string's bytes into a fresh Bytes; a n
 list_insert|b,-,b|-|collections/list/write.rs:208|list retains with its tag (collections/list/)
 pith_list_insert_value_owned|b,-,c|-|collections/list/write.rs:219|takes caller's count when tagged; untagged list takes nothing (leak, collections/list/); invalid handle leaks
 list_insert_kind|b,-,b,-|-|collections/list/write.rs:106|borrowed, same retain logic as list_push_kind (borrowed_store_retains collections/list/)
-map_take_ikey|b,-|own|collections/map/ops.rs:141|removes entry and transfers the map's count to the caller, no retain/release (collections/map/); primitive map returns the raw int; 0 on miss
-map_take|b,b|own|collections/map/ops.rs:152|transfers the map's count to caller (take_keyed collections/map/); key cstring only read; 0 on miss
 pith_struct_retain|b|-|runtime_core/struct_rc.rs:360|retain: adds one strong count; a dead struct gets no count
 pith_share|b,-|-|share.rs:46|marks value and everything reachable shared (flag bits only); no count change; tag is an element-tag code
 pith_share_into|b,b,-|-|share.rs:61|write barrier: marks value shared when holder struct is shared; no count change on either
@@ -297,86 +286,11 @@ pith_cstring_index_of_any_from|b,b,-|-|-|
 pith_cstring_index_of_multi_from|b,b,-|-|strings/multi_search.rs|reads haystack CString and List[String] needles only; returns leftmost byte offset or -1
 pith_struct_alloc|-|own|-|fresh struct, strong 1; returns 0 for num_fields <= 0
 pith_unit_variant|-|own|runtime_core/unit_variant.rs:61|a constant that counts leave alone, or a fresh struct for a tag past the table; a release is right for both
-map_insert|b,b,b|-|collections/map/ops_str.rs:21|map retains value when heap-valued, releases displaced; key copied, not retained
-map_insert_ikey|b,-,b|-|collections/map/ops_int.rs:17|retains value when heap-valued, releases displaced (collections/map/); int fast path stores raw
-pith_map_insert_cstr_owned|b,b,c|-|collections/map/ops_str.rs:36|takes caller's count when map is heap-valued; a primitive-valued map takes nothing (leak). Null key or invalid handle returns early without taking it (collections/map/, leak)
-pith_map_insert_ikey_owned|b,-,c|-|collections/map/ops_int.rs:29|takes caller's count on the heap-valued path (collections/map/); primitive int fast path takes nothing (leak)
-pith_map_insert_span|b,-,-,c,-|-|collections/map/ops.rs:28|takes caller's count after adopting arg 4's kind; arg 1 and 2 are the bytes of the key, copied (collections/map/)
-map_insert_kind|b,b,b,-|-|collections/map/ops_str.rs:52|borrowed: adopts tag when empty and Primitive, then retains; if it cannot own the kind adds a retain under arg 3's kind (leak, collections/map/). A map of a different heap kind also retains under its own tag
-map_insert_ikey_kind|b,-,b,-|-|collections/map/ops_int.rs:40|borrowed; same adopt/fallback as map_insert_kind
-map_insert_owned_kind|b,b,c,-|-|collections/map/ops_str.rs:78|takes caller's count after adopting; a map that cannot own the kind (non-empty Primitive) takes nothing (collections/map/, leak)
-map_insert_ikey_owned_kind|b,-,c,-|-|collections/map/ops_int.rs:64|takes caller's count after adopting; non-owning map takes nothing (leak)
-map_get_opt|b,b|shell:0|collections/map/ops_str.rs:174|fresh optional box or 0; payload is stored value not retained (borrowed from arg 0)
-map_get_ikey_opt|b,-|shell:0|collections/map/ops_int.rs:159|fresh optional box or 0; payload not retained (borrowed from arg 0)
-pith_map_get_cstr_opt_pair|b,b|pair:borrow:0|collections/map/ops_str.rs:181|(1, stored value) or (0,0), not retained
-pith_map_get_cstr_substr_opt|b,b,-,-|shell:0|collections/map/ops_str.rs:265|fresh optional box or 0; payload not retained (borrowed from arg 0)
-pith_map_get_cstr_substr_opt_pair|b,b,-,-|pair:borrow:0|collections/map/ops_str.rs:285|(1, stored value) or (0,0), not retained
-pith_map_contains_cstr_substr|b,b,-,-|-|collections/map/ops_str.rs:306|borrowed map and string slice; 0 or 1
-pith_map_get_cstr_buf_opt|b,-|shell:0|collections/map/ops_str.rs:328|fresh optional box or 0; payload not retained (borrowed from arg 0)
-pith_map_get_cstr_buf_opt_pair|b,-|pair:borrow:0|collections/map/ops_str.rs:344|(1, stored value) or (0,0), not retained
-pith_map_contains_cstr_buf|b,-|-|collections/map/ops_str.rs:362|borrowed map and byte buffer handle; 0 or 1
-pith_map_get_ikey_opt_pair|b,-|pair:borrow:0|collections/map/ops_int.rs:166|(1, stored value) or (0,0), not retained
-map_get_strict|b,b|borrow:0|collections/map/ops_str.rs:195|stored word, not retained; exits on miss
-map_get_ikey_strict|b,-|borrow:0|collections/map/ops_int.rs:177|stored word, not retained; exits on miss
-map_upsert_add|b,b,-|-|collections/map/fused.rs:215|int-valued maps only (exits on heap-valued); returns new int
-map_upsert_add_ikey|b,-,-|-|collections/map/fused.rs:254|int-valued maps only; returns new int
-map_upsert_add_bkey|b,b,-|-|collections/map/fused.rs:286|bytes key borrowed for the call; int result
-map_try_upsert_add|b,b,-|-|collections/map/fused.rs:333|int-valued maps only; returns 1 on hit, 0 on miss without modifying map
-map_try_upsert_add_ikey|b,-,-|-|collections/map/fused.rs:369|int-valued maps only; returns 1 on hit, 0 on miss without modifying map
-map_try_upsert_add_bkey|b,b,-|-|collections/map/fused.rs:400|bytes key borrowed for the call; returns 1 on hit, 0 on miss
-map_add_or_insert|b,b,-,-|-|collections/map/fused.rs:446|int-valued maps only (exits on heap-valued); returns new int
-map_add_or_insert_ikey|b,-,-,-|-|collections/map/fused.rs:494|int-valued maps only; returns new int
-map_add_or_insert_bkey|b,b,-,-|-|collections/map/fused.rs:534|bytes key borrowed for the call; int result
-map_get_default|b,b,b|borrow:0|collections/map/ops_str.rs:237|hit: stored value not retained; miss returns arg 2 unchanged (borrow:2)
-map_get_default_ikey|b,-,b|borrow:0|collections/map/ops_int.rs:131|hit: stored value not retained; miss returns arg 2 unchanged (borrow:2)
-contains_key|b,b|-|-|
-map_contains_key|b,b|-|-|
-map_contains_ikey|b,-|-|-|
-keys|b|own|-|fresh String-tagged list; each key a fresh cstring the list owns (push retains, then local count released, collections/map/)
-map_keys|b|own|-|fresh String-tagged list of fresh key strings
-map_keys_ikey|b|own|-|fresh primitive list of int keys
-map_remove|b,b|-|collections/map/ops_str.rs:263|releases the map's count on the removed value
-pith_map_remove_cstr_substr|b,b,-,-|-|collections/map/ops_str.rs:552|removes entry by string slice and releases map count on displaced value
-pith_map_remove_cstr_buf|b,-|-|collections/map/ops_str.rs:573|removes entry by ByteBuffer slice and releases map count on displaced value
-map_remove_ikey|b,-|-|collections/map/ops_int.rs:237|releases the map's count on the removed value
-map_len|b|-|-|
-map_clear|b|-|collections/map/mod.rs:532|releases every owned value then empties
-map_is_empty|b|-|-|
-map_values|b|own|collections/map/views.rs:174|fresh list tagged with the map's value tag; push_value retains each value, so the list owns its own counts
-pith_map_new_bytes||own|-|fresh bytes-key map, primitive values
-pith_map_new_bytes_cstr_val||own|-|fresh bytes-key map owning String values
-map_insert_bkey|b,b,b|-|collections/map/ops_bytes.rs:26|key handle only read and copied (collections/map/); value retained when heap-valued, displaced released
-pith_map_insert_bkey_owned|b,b,c|-|collections/map/ops_bytes.rs:38|takes caller's count when heap-valued; primitive map, invalid handle, or a key that is not a bytes object (collections/map/) take nothing (leak)
-map_insert_bkey_kind|b,b,b,-|-|collections/map/ops_bytes.rs:50|borrowed; adopt/fallback as map_insert_kind
-map_insert_bkey_owned_kind|b,b,c,-|-|collections/map/ops_bytes.rs:75|takes caller's count after adopting; non-owning map takes nothing (leak)
-map_get_bkey_opt|b,b|shell:0|collections/map/ops_bytes.rs:137|fresh optional box or 0; payload not retained (borrowed from arg 0)
-pith_map_get_bkey_opt_pair|b,b|pair:borrow:0|collections/map/ops_bytes.rs:144|(1, stored value) or (0,0), not retained
-pith_map_get_bkey_slice_opt|b,b,-,-|shell:0|collections/map/ops_bytes.rs:235|fresh optional box or 0; payload not retained (borrowed from arg 0)
-pith_map_get_bkey_slice_opt_pair|b,b,-,-|pair:borrow:0|collections/map/ops_bytes.rs:251|(1, stored value) or (0,0), not retained
-pith_map_contains_bkey_slice|b,b,-,-|-|collections/map/ops_bytes.rs:268|borrowed map and bytes slice; 0 or 1
-pith_map_remove_bkey_slice|b,b,-,-|-|collections/map/ops_bytes.rs:437|removes entry by bytes slice and releases map count on displaced value
-map_get_bkey_strict|b,b|borrow:0|collections/map/ops_bytes.rs:155|stored word, not retained; exits on miss
-map_get_default_bkey|b,b,b|borrow:0|collections/map/ops_bytes.rs:193|hit: stored value not retained; miss returns arg 2 unchanged (borrow:2)
-map_contains_bkey|b,b|-|-|
-map_keys_bkey|b|own|-|fresh Bytes-tagged list of fresh bytes objects pushed owned (collections/map/)
-map_remove_bkey|b,b|-|collections/map/ops_bytes.rs:210|releases the map's count on the removed value
-map_take_bkey|b,b|own|collections/map/ops.rs:167|transfers the map's count to caller (take_keyed collections/map/); 0 on miss
 pith_tls_get_or_init|-,-|-|runtime_core/tls.rs:144|UNSURE: format gap, not a source doubt. The result is the value stored in the thread-local slot, returned without a retain: a borrow owned by the TLS map, not by any argument, so the caller must not release it. On first access the init thunk's result is stored as is (its count, if any, moves into the slot). Untagged: the runtime never releases the slot
 pith_tls_set|-,c|-|runtime_core/tls.rs:237|stores value without retaining and does not release the old value; doc says the emitter releases the old value before the call, so the slot owns the new value's count. Untagged: the runtime never releases it (process-lifetime on the main thread)
 pith_tls_get_or_init_tagged|-,-,-|-|runtime_core/tls.rs:156|UNSURE: format gap, not a source doubt. As pith_tls_get_or_init: result borrowed from the TLS slot, no retain. The tag lets release_finished_tls drop the slot's count when the task or thread ends (runtime_core/)
 pith_tls_set_tagged|-,c,-|-|runtime_core/tls.rs:248|as pith_tls_set; with a counted tag the slot's count is released by release_finished_tls at task or thread end (runtime_core/). Old value not released
 pith_runtime_start||-|-|
-pith_map_entries|b|own|collections/map/views.rs:256|fresh 2-slot struct [keys_list, vals_list] with C dtor releasing both lists
-map_pop_opt|b,b|own|collections/map/ops.rs:197|removes entry and transfers map's value count into a fresh optional shell (no dtor on shell), or 0 for none
-map_pop_ikey_opt|b,-|own|collections/map/ops.rs:217|removes entry and transfers map's value count into a fresh optional shell (no dtor on shell), or 0 for none
-map_pop_bkey_opt|b,b|own|collections/map/ops.rs:236|removes entry and transfers map's value count into a fresh optional shell (no dtor on shell), or 0 for none
-map_get_or_insert|b,b,b|borrow:0|collections/map/ops_str.rs:297|hit: returns stored value not retained; miss: retains default for map and returns default (caller retains result)
-map_get_or_insert_ikey|b,-,b|borrow:0|collections/map/ops_int.rs:169|hit: returns stored value not retained; miss: retains default for map and returns default (caller retains result)
-map_get_or_insert_bkey|b,b,b|borrow:0|collections/map/ops_bytes.rs:236|hit: returns stored value not retained; miss: retains default for map and returns default (caller retains result)
-map_get_or_insert_kind|b,b,b,-|borrow:0|collections/map/ops_str.rs:313|kind-carrying get_or_insert: adopts val_tag when empty, retains default on miss, returns value unretained
-map_get_or_insert_ikey_kind|b,-,b,-|borrow:0|collections/map/ops_int.rs:186|kind-carrying get_or_insert: adopts val_tag when empty, retains default on miss, returns value unretained
-map_get_or_insert_bkey_kind|b,b,b,-|borrow:0|collections/map/ops_bytes.rs:253|kind-carrying get_or_insert: adopts val_tag when empty, retains default on miss, returns value unretained
-map_copy|b|own|collections/map/views.rs:295|fresh shallow copy of map; retains each heap value under val_tag
 pith_list_pop_opt|b|own|collections/list/read.rs:148|pops last element and transfers list's count into a fresh optional shell (no dtor on shell), or 0 for none
 list_extend|b,b|-|collections/list/write.rs:649|appends elements of src to dst, retaining under dst's tag (adopting src's tag when empty and untagged)
 list_copy|b|own|collections/list/sort_slice.rs:116|fresh shallow copy of list with source's tag; retains each heap element
@@ -385,5 +299,3 @@ pith_json_format_float|-|own|json.rs|fresh cstring holding shortest round-trip R
 pith_register_symtab|-|-|-|registers static .data.rel.ro symbol and line table descriptor at main entry
 backtrace_last_error||own|failure.rs|returns the empty literal or a fresh string holding the formatted stack trace of the last isolated runtime error
 backtrace_current||own|backtrace.rs|returns the empty literal or a fresh string holding the current formatted stack trace
-pith_map_values_borrowed|b|own|collections/map/views.rs|fresh list of the values as plain words, no counts taken; only for a loop that keeps every value in the map
-pith_map_entries_borrowed|b|own|collections/map/views.rs|pith_map_entries with the values as plain words, no counts taken

@@ -2,7 +2,7 @@
 
 use super::thread::wake_collector_if_needed;
 use super::{
-    CYCLE_KIND_CHANNEL, CYCLE_KIND_CLOSURE, CYCLE_KIND_LIST, CYCLE_KIND_MAP, CYCLE_KIND_STRUCT,
+    CYCLE_KIND_CHANNEL, CYCLE_KIND_CLOSURE, CYCLE_KIND_LIST, CYCLE_KIND_STRUCT,
     CYCLE_SUSPECT_CAP,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -54,10 +54,6 @@ pub(super) unsafe fn discard_suspect(ptr: usize, kind: u8) {
         CYCLE_KIND_LIST => {
             // SAFETY: Caller guarantees `ptr` came from a buffered list entry.
             unsafe { crate::collections::list::cycle_clear_list_buffered(ptr as i64) }
-        }
-        CYCLE_KIND_MAP => {
-            // SAFETY: Caller guarantees `ptr` came from a buffered map entry.
-            unsafe { crate::collections::map::cycle_clear_map_buffered(ptr as i64) }
         }
         CYCLE_KIND_CHANNEL => {
             // SAFETY: Caller guarantees `ptr` came from a buffered channel entry.

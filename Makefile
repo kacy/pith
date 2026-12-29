@@ -94,7 +94,7 @@ check-tls-barriers:
 # thread a forced collect spawns lives for the rest of the process, so these
 # tests cannot share a parallel test binary with unrelated suites.
 test-cycle-gc:
-	cargo test -p pith-runtime --locked -- --ignored --test-threads=1 cycle:: collections::map::tests::buffered_map
+	cargo test -p pith-runtime --locked -- --ignored --test-threads=1 cycle::
 
 # model-check the runtime's park/wake and count protocols (the blocking-pool
 # handshake, channel park/wake, task await, weak upgrade, mutex, semaphore and

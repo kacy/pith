@@ -37,6 +37,12 @@ fn handle_table() {
             found_by: "two calls and a close",
         },
         Wrong {
+            what: "a close that forgets one call that uses the file",
+            code: "is_used := bit_and(state, USERS) != 0",
+            instead: "is_used := bit_and(state, USERS) > 1",
+            found_by: "a program that loses its input and its output",
+        },
+        Wrong {
             what: "a close in two steps",
             code: "            seen := pith_atomic_compare_set(record, state, state - LIVE + (if is_used: 1 else: 0))\n",
             instead: "            pith_atomic_add(record, (if is_used: 1 else: 0) - LIVE)\n            seen := state\n",

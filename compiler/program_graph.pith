@@ -10,7 +10,7 @@ from checker import c_generic_node_tids
 from checker_tables import c_get_expr_type, called_declaration, get_definition_of
 from checker_methods import method_tid_key, has_method_declaration, get_method_declaration_index
 from driver import get_resolved_module_path
-from pith_builtins import pith_builtins
+from pith_builtins import ASSERTIONS, TESTING, builtins_of, pith_builtins
 from types import get_type_info, get_type_name, is_error_type
 
 # the kinds of type with no pith methods of their own
@@ -35,7 +35,8 @@ pub NAMED_DECLS := ",fn_decl,struct_decl,enum_decl,interface_decl,test_decl,"
 # name alone when the receiver's type does not say whose method it is.
 # `implicit` holds the calls the lowering makes at a node without the source
 # spelling them (see implicit_calls), and `implicit_nodes` marks the nodes
-# built for them. `in_runtime` marks the modules under std.runtime.
+# built for them. `in_runtime` marks the modules under std.runtime, and
+# `builtins` has the module of each builtin that is written in Pith.
 pub struct ProgramFns:
     pub nodes: List[Int]
     pub modules: List[Int]
@@ -51,10 +52,11 @@ pub struct ProgramFns:
     pub live: Map[Int, Bool]
     pub pruned: Bool
     pub in_runtime: List[Bool]
+    pub builtins: Map[String, Int]
 
 ## build the whole-program function, method, and import index once for `roots`.
 pub fn build_program_fns(roots: List[Int]) -> ProgramFns:
-    fns := ProgramFns(nodes: [], modules: [], free_fns: {}, methods_by_name: {}, aliases: {}, from_names: {}, module_of: {}, defs: get_definition_of(), implicit: {}, implicit_nodes: {}, iface_decl_methods: {}, live: {}, pruned: false, in_runtime: roots.map(is_runtime_module))
+    fns := ProgramFns(nodes: [], modules: [], free_fns: {}, methods_by_name: {}, aliases: {}, from_names: {}, module_of: {}, defs: get_definition_of(), implicit: {}, implicit_nodes: {}, iface_decl_methods: {}, live: {}, pruned: false, in_runtime: roots.map(is_runtime_module), builtins: {})
     for r, i in roots:
         collect_functions(r, i, false, fns)
     record_imports(roots, fns)
@@ -155,18 +157,18 @@ fn collect_functions(idx: Int, module: Int, in_impl: Bool, fns: ProgramFns):
             collect_functions(child, module, true, fns)
 
 # each module's import aliases and `from` names, keyed by "module\tname",
-# pointing at the index of the module they name. every module has the builtins that are
-# written in Pith.
+# pointing at the index of the module they name, and the modules of the
+# builtins that are written in Pith.
 fn record_imports(roots: List[Int], fns: ProgramFns):
     mut by_path: Map[String, Int] := {}
     for r, i in roots:
         path := get_resolved_module_path(r)
         if path != "":
             by_path.insert(path, i)
+    for name, path in pith_builtins():
+        if by_path.contains_key(path):
+            fns.builtins.insert(name, by_path[path])
     for r, i in roots:
-        for name, path in pith_builtins():
-            if by_path.contains_key(path):
-                fns.from_names.insert("{i}\t{name}", by_path[path])
         for child in get_node(r).children:
             spec := parse_import_spec(child)
             if spec.kind == "" or not by_path.contains_key(spec.module_path):
@@ -210,9 +212,7 @@ pub fn resolve_call(idx: Int, module: Int, fns: ProgramFns, out: List[Int]):
     elif node.kind == "call" and node.children.len() > 0:
         callee := get_node(node.children[0])
         if callee.kind == "ident":
-            push_free_fn(module, callee.value, fns, out)
-            if fns.from_names.contains_key(module.to_string() + "\t" + callee.value):
-                push_free_fn(fns.from_names[module.to_string() + "\t" + callee.value], callee.value, fns, out)
+            push_named_fn(module, callee.value, fns, out)
         elif callee.kind == "field_access" and callee.children.len() > 0:
             push_module_call(module, callee.children[0], callee.value, fns, out)
     elif node.kind == "method_call" and node.children.len() > 0:
@@ -325,10 +325,7 @@ fn resolve_function_name(idx: Int, module: Int, fns: ProgramFns, out: List[Int])
     if node.kind == "ident":
         if fns.defs.contains_key(idx) and fns.module_of.contains_key(fns.defs[idx]):
             out.push(fns.defs[idx])
-        push_free_fn(module, node.value, fns, out)
-        key := "{module}\t{node.value}"
-        if fns.from_names.contains_key(key):
-            push_free_fn(fns.from_names[key], node.value, fns, out)
+        push_named_fn(module, node.value, fns, out)
     elif node.kind == "field_access" and node.children.len() > 0:
         if not push_module_call(module, node.children[0], node.value, fns, out):
             # a method taken as a value (including inside generic bodies)
@@ -389,6 +386,21 @@ fn push_free_fn(module: Int, name: String, fns: ProgramFns, out: List[Int]):
     key := "{module}\t{name}"
     if fns.free_fns.contains_key(key):
         out.push(fns.free_fns[key])
+
+# push a builtin that is written in Pith, if this is the name of one.
+fn push_builtin(name: String, fns: ProgramFns, out: List[Int]):
+    if fns.builtins.contains_key(name):
+        push_free_fn(fns.builtins[name], name, fns, out)
+
+# push what a plain name in `module` can stand for: the module's own function,
+# and the one from its imports, or else a builtin.
+fn push_named_fn(module: Int, name: String, fns: ProgramFns, out: List[Int]):
+    push_free_fn(module, name, fns, out)
+    key := "{module}\t{name}"
+    if fns.from_names.contains_key(key):
+        push_free_fn(fns.from_names[key], name, fns, out)
+    else:
+        push_builtin(name, fns, out)
 
 # `alias.name(...)` with `alias` an import of `module`: push the function it
 # names and return true. false when the receiver is not an import alias.
@@ -778,6 +790,9 @@ fn collect_reachable_edges(
     else:
         resolve_call(idx, module, fns, out)
     resolve_function_name(idx, module, fns, out)
+    if node.kind == "ident" and (node.value == "assert" or node.value == "assert_eq" or node.value == "assert_ne"):
+        for name in builtins_of(ASSERTIONS):
+            push_builtin(name, fns, out)
     for call in implicit_calls(idx, fns):
         resolve_call(call, module, fns, out)
     for child in node.children:
@@ -892,6 +907,12 @@ fn reachable_from_seeds(roots: List[Int], fns: ProgramFns, emit_tests: Bool, see
                 if not reachable.contains_key(f_idx):
                     reachable.insert(f_idx, true)
                     worklist.push(f_idx)
+        if emit_tests:
+            # the generated main calls these
+            for name in builtins_of(TESTING):
+                push_builtin(name, fns, worklist)
+            for f_idx in worklist:
+                reachable.insert(f_idx, true)
 
     # 3. Iterative worklist DFS over call graph (`Drop.drop` methods are seeded
     # automatically through `iface_impls_by_type` whenever their struct/enum is reached).

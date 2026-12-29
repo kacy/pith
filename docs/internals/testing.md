@@ -33,6 +33,11 @@ test. The rest still run, and every result is reported. The process exits
 non-zero if any test failed, so `pith test` fits straight into a `make` target or
 CI step.
 
+The runner is Pith code, in `std/runtime/testing.pith`, and
+`compiler/ir_test_emit.pith` writes the `main` that calls it. A test that fails
+or is skipped reports that itself and ends its process with status 43 or 42. For
+any other end, such as a crash, the parent prints the status or the signal.
+
 There is no shared state between tests. One test cannot leave a global, an open
 handle, or a spawned thread behind for the next one, because the next test starts
 from a fresh copy of the process.
@@ -43,19 +48,22 @@ The built-in assertions are `assert`, `assert_eq` and `assert_ne`:
 
 - `assert(cond)` fails when `cond` is false.
 - `assert_eq(a, b)` fails when the two values differ, and `assert_ne(a, b)` when
-  they do not. Both compare by value: integers, floats, strings, bytes, integer
-  lists, and string lists all compare their contents, not their heap identity.
-  The failure message shows both sides decoded:
+  they do not. Both compare what the values contain, and the message shows both
+  sides as text:
 
   ```
   assertion failed: [1, 2] != [1, 3]
   assertion failed: "hello" != "world"
+  assertion failed: {a: 1} != {a: 2}
   ```
 
-Maps and sets compare by content too, and enums by variant and fields, but the
-message shows an address for them. Structs compare by identity, also inside a
-list or an enum: `assert_eq` checks whether they are the same value, not whether
-their fields match. Compare the fields when you need that.
+The text is the one that string interpolation gives, except that strings have
+quotes and bytes are hexadecimal. A type without a text, such as an enum, is
+named instead: `assertion failed: the values of type Color are not equal`.
+
+Structs compare by identity, also inside a list or an enum: `assert_eq` checks
+whether they are the same value, not whether their fields match. Compare the
+fields when you need that.
 
 A failed assertion ends the process on the spot. Under `pith test` that process
 is the forked child running one test, so the runner records one failure and
@@ -314,9 +322,10 @@ run ends with one `summary` record holding the tally and any tag the run named
 that nothing carries.
 
 The output is JSON Lines instead of one JSON document because a run is a
-stream written by more than one process: the child prints its own rows and its
-own skip, the parent prints the verdict once the child is gone, and a test that
-crashes still leaves every record written before it. A document has to be
+stream written by more than one process: the child prints its own rows, and that
+it failed or was skipped. The parent prints that a test passed, or how a child
+ended that said nothing. So a test that crashes still leaves every record written
+before it. A document has to be
 closed by whoever opened it, which a process that died cannot do, and buffering
 the whole run to close it would throw away the streaming the fork-per-test
 design is built on. Every reader already handles a line at a time: `jq` reads
@@ -439,7 +448,8 @@ other kinds of test, all wired through the `Makefile`:
   place. See below.
 - **The runner's own output.** `make test-runner-goldens` runs
   `tests/testrunner/fixture.pith` eleven ways and
-  `tests/testrunner/no_tests.pith` once, and compares every line with the
+  `tests/testrunner/no_tests.pith` once, and `tests/testrunner/messages.pith`,
+  where each test fails in another way, once. It compares every line with the
   golden files in `tests/testrunner/expected/`. The JSON records are a contract with whatever
   reads them, so they are pinned line for line instead of grepped: a record
   that silently drops a field still passes a grep and breaks every reader.

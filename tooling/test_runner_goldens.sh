@@ -90,6 +90,8 @@ run_case tag_one_of_several --tag slow
 run_case tag_unmatched --tag nope
 # the row identity `--filter` has always accepted still selects one row
 run_case row_filter --filter "rows report one by one / beta"
+# what the runner says about each kind of failure
+FIXTURE=tests/testrunner/messages.pith run_case messages --json
 # a file with no tests builds and says so, instead of failing to link
 FIXTURE=tests/testrunner/no_tests.pith run_case no_tests
 

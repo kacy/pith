@@ -11,7 +11,6 @@ fn pair() -> (UnixStream, UnixStream) {
 #[test]
 fn a_bad_fd_reports_an_error_rather_than_eof() {
     assert_eq!(wait_ready(-1, true, 0), -1);
-    assert_eq!(wait_ready_unguarded(-1, true, 0), -1);
 }
 
 /// a file with an error waiting is ready: the call that waited says which.

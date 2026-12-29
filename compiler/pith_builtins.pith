@@ -2,8 +2,14 @@
 # std module that the compiler adds to a program that calls one of them. the function has
 # the builtin's name as its symbol, where it takes the place of the runtime's.
 
+## the module with what an assertion calls where it fails, ...
+pub ASSERTIONS := "std.runtime.assertions"
+## ... and the one that runs the tests of a program that is built for them.
+pub TESTING := "std.runtime.testing"
+
 PITH_BUILTINS := {
     "parse_int": "std.runtime.numbers",
+    "input": "std.runtime.standard",
     "env": "std.runtime.environment",
     "env_opt": "std.runtime.environment",
     "exec": "std.runtime.process",
@@ -40,6 +46,21 @@ PITH_BUILTINS := {
     "tcp_set_write_deadline": "std.runtime.socket",
     "tcp_shutdown": "std.runtime.socket",
     "tcp_close": "std.runtime.socket",
+    "skip_test": TESTING,
+    "test_name": TESTING,
+    "report_test_case": TESTING,
+    "set_test_failed": TESTING,
+    # only the compiler calls the rest
+    "start_test": TESTING,
+    "end_test": TESTING,
+    "finish_tests": TESTING,
+    "test_failed": TESTING,
+    "test_error": TESTING,
+    "assert_text": ASSERTIONS,
+    "assert_texts": ASSERTIONS,
+    "assert_bytes": ASSERTIONS,
+    "assert_sides": ASSERTIONS,
+    "assert_failed": ASSERTIONS,
 }
 
 ## the builtins that are written in Pith, each with its module.
@@ -49,10 +70,16 @@ pub fn pith_builtins() -> Map[String, String]:
 ## the modules with the builtins that a source may call: it has their names somewhere.
 pub fn builtin_modules_for(source: String) -> Set[String]:
     mut modules: Set[String] := {}
+    if source.contains("assert"):
+        modules.add(ASSERTIONS)
     for name, module in PITH_BUILTINS:
         if not modules.contains(module) and source.contains(name):
             modules.add(module)
     return modules
+
+## the names of a module's builtins.
+pub fn builtins_of(module_path: String) -> List[String]:
+    return PITH_BUILTINS.keys().filter(fn(name: String) => PITH_BUILTINS[name] == module_path)
 
 ## whether a function of a module is a builtin.
 pub fn is_pith_builtin(module_path: String, name: String) -> Bool:

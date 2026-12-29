@@ -24,7 +24,8 @@ from ir_analysis import ir_call_needs_no_pins, ir_callee_runs_user_code, ir_late
 from ir_rc_lifecycle import ir_arg_pin_kind, ir_attach_result_box_dtor, ir_bind_fn_specialization, ir_call_operand_exprs, ir_emit_release_result_error, ir_emit_result_box_release, ir_emit_result_box_unshare, ir_expr_is_borrowed, ir_expr_is_fresh_optional_shell, ir_extraction_operand_class, ir_extraction_retains, ir_field_receiver_is_owned_temp, ir_fn_arg_bindings, ir_higher_order_fn_may_drop, ir_higher_order_walk_done, ir_higher_order_walk_list, ir_higher_order_walk_list_owned, ir_inflight_pop_n, ir_method_result_retains_over_args, ir_optional_subject_is_owned, ir_owned_receiver_getter_payload_kind, ir_pin_arg_inflight, ir_pin_inflight, ir_pin_operand, ir_release_fresh_result_arg, ir_release_owned_args, ir_release_owned_method_args, ir_release_owned_operand, ir_runtime_opt_producer_payload_kind, ir_unpin_args, ir_unpin_inflight
 from ir_display_emit import ir_emit_result_value_to_string
 from ir_dtors_tracers import ir_emit_share_expr, ir_emit_share_reg
-from ir_synth_helpers import ir_emit_devirtualized_call, ir_emit_index_search_to_optional, ir_emit_ok_result_tuple, ir_emit_result_reg_call, ir_emit_test_assert, ir_emit_test_assert_eq, ir_emit_wrapped_legacy_result, ir_interface_method_names, ir_push_channel_ctor_args, ir_wrap_legacy_call_result
+from ir_synth_helpers import ir_emit_devirtualized_call, ir_emit_index_search_to_optional, ir_emit_ok_result_tuple, ir_emit_result_reg_call, ir_emit_wrapped_legacy_result, ir_interface_method_names, ir_push_channel_ctor_args, ir_wrap_legacy_call_result
+from ir_test_emit import ir_emit_assert, ir_emit_assert_eq
 from ir_lower_data import ir_emit_byte_operand_with, ir_emit_call_arg_with, ir_emit_struct_positional_init, ir_emit_variant_construction, ir_static_struct_init_call, ir_string_part_inline_int_expr
 
 fn ir_emit_bits_mask(val_r: Int, mask: String) -> Int:
@@ -1188,11 +1189,11 @@ pub fn ir_emit_static_call(idx: Int, node: Node, hooks: IrEmitHooks, decode_hook
     mut assert_r := -1
     if closure_slot_kind.len() == 0:
         if callee.name == "assert" and arg_regs.len() >= 1 and not ir_is_declared_callable("assert"):
-            assert_r = ir_emit_test_assert(node, arg_regs)
+            assert_r = ir_emit_assert(node, arg_regs)
         elif callee.name == "assert_eq" and arg_regs.len() >= 2 and not ir_is_declared_callable("assert_eq"):
-            assert_r = ir_emit_test_assert_eq(node, arg_regs, true)
+            assert_r = ir_emit_assert_eq(node, arg_regs, true)
         elif callee.name == "assert_ne" and arg_regs.len() >= 2 and not ir_is_declared_callable("assert_ne"):
-            assert_r = ir_emit_test_assert_eq(node, arg_regs, false)
+            assert_r = ir_emit_assert_eq(node, arg_regs, false)
     if assert_r >= 0:
         ir_release_owned_args(node, 1, arg_regs)
         ir_unpin_args(arg_regs, arg_pins)

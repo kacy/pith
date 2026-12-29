@@ -23,7 +23,6 @@
 //!   [`terminal`], [`platform`].
 //! - **Stdlib Native Kernels**: [`json`], [`hash_blocks`], [`crypto`],
 //!   [`encoding`].
-//! - **Test Runner**: [`test_harness`] (`pith test` fork-per-test assertions).
 //!
 //! Every `#[no_mangle] extern "C"` entrypoint is checked 1:1 against
 //! `runtime/abi/runtime_functions.txt` by
@@ -143,9 +142,6 @@ pub mod json;
 // the runtime library.
 extern crate zstd_sys as _;
 
-// --- Built-in Test Runner ---
-pub mod test_harness;
-
 #[cfg(all(test, loom))]
 mod loom_models;
 
@@ -174,6 +170,5 @@ pub use perf::*;
 pub use platform::*;
 pub use runtime_core::*;
 pub use strings::*;
-pub use test_harness::*;
 
 pub(crate) use runtime_core::{pith_copy_bytes_to_cstring, pith_cstring_empty};

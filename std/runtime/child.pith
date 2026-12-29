@@ -1,0 +1,40 @@
+# std.runtime.child: how a process that this one started has ended.
+
+import std.c as c
+import std.runtime.fd as fd
+
+extern "c":
+    fn waitpid(child: Int32, status: Pointer, options: Int32) -> Int32
+
+## a child's status is its exit code, or this and the number of the signal that ended it, or
+## one of the numbers below 0.
+pub ENDED_BY_SIGNAL := 256
+## it hasn't ended.
+pub RUNNING := -1
+## this process has no such child, or has had its status.
+pub LOST := -2
+
+# this number is the same on every system
+WITHOUT_WAITING := 1
+
+fn ask(child: Int, options: Int) -> Int:
+    room := c.buffer(8) catch:
+        return RUNNING
+    found := (unsafe waitpid(Int32(child), room.pointer(), Int32(options))).to_int()
+    if found != child:
+        return if found == 0 or c.errno() == fd.EINTR: RUNNING else: LOST
+    status := (unsafe room.pointer().load[Int32]()).to_int()
+    signal := bit_and(status, 127)
+    return if signal == 0: bit_and(status / 256, 255) else: ENDED_BY_SIGNAL + signal
+
+## the status of a child. once it has ended, that can be asked only once, and its number may
+## belong to another program afterwards.
+pub fn status(child: Int) -> Int:
+    return ask(child, WITHOUT_WAITING)
+
+## the status of a child once it has ended. this keeps the thread waiting.
+pub fn last_status(child: Int) -> Int:
+    mut status := RUNNING
+    while status == RUNNING:
+        status = ask(child, 0)
+    return status

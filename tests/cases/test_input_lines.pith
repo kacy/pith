@@ -1,0 +1,97 @@
+# `input` returns standard input line by line, and leaves the rest of it for other reads
+
+import std.bytes as bytes
+import std.c as c
+import std.io as io
+
+extern "c":
+    fn pipe(ends: Pointer) -> Int32
+    fn dup2(file: Int32, number: Int32) -> Int32
+    fn close(file: Int32) -> Int32
+    blocking fn write(file: Int32, data: Pointer, count: Int) -> Int
+
+fn works(status: Int32):
+    assert(status.to_int() >= 0)
+
+# put a new pipe in the place of standard input. returns the end to write to
+fn new_input() -> Int32:
+    ends := c.buffer(8).ok
+    works(unsafe pipe(ends.pointer()))
+    reader := unsafe ends.pointer().load[Int32](0)
+    works(unsafe dup2(reader, Int32(0)))
+    works(unsafe close(reader))
+    return unsafe ends.pointer().load[Int32](4)
+
+# write these bytes, and then nothing more
+fn send_all(file: Int32, data: Bytes) -> Int:
+    mut sent := 0
+    while sent < data.len():
+        sent += unsafe write(file, data.pointer().offset(sent), data.len() - sent)
+    works(unsafe close(file))
+    return sent
+
+fn lines():
+    writer := new_input()
+    sender := spawn send_all(writer, bytes.from_string_utf8("one\ntwo\r\n\n\r\n a\rb \nlast\r"))
+    for i in 0..7:
+        print("{i}: '{input().replace("\r", "<return>")}'")
+    print("sent: {await sender}")
+
+# a line with more than one read returns, and one that isn't text
+fn unusual_lines():
+    data := bytes.buffer()
+    for i in 0..30000:
+        data.write_line_utf8("0123456789") catch 0
+    long := bytes.from_string_utf8(data.string().replace("\n", "-") + "\n")
+    line := bytes.buffer()
+    line.write(long) catch 0
+    line.write_byte(255) catch 0
+    line.write_string_utf8("x\n") catch 0
+    writer := new_input()
+    sender := spawn send_all(writer, line.take_bytes())
+    print("long: {input().len()}")
+    print("not text: {input().len()}")
+    print("sent: {await sender}")
+
+# what comes after the line is there for other ways to read
+fn the_rest():
+    writer := new_input()
+    sender := spawn send_all(writer, bytes.from_string_utf8("name\nvalue\nmore\nand more"))
+    print("first: {io.prompt()}")
+    print("some: {io.read_stdin_bytes().ok.len()}")
+    print("after the end: '{input()}'")
+    print("sent: {await sender}")
+
+# each line goes to one task, whole
+fn many_tasks():
+    data := bytes.buffer()
+    for i in 0..1000:
+        data.write_line_utf8("line {i}") catch 0
+    writer := new_input()
+    sender := spawn send_all(writer, data.take_bytes())
+    readers := [spawn count_lines(), spawn count_lines(), spawn count_lines(), spawn count_lines()]
+    mut lines := 0
+    mut sum := 0
+    for reader in readers:
+        (count, total) := await reader
+        lines += count
+        sum += total
+    print("tasks: {lines} {sum}")
+    await sender
+
+fn count_lines() -> (Int, Int):
+    mut lines := 0
+    mut sum := 0
+    while true:
+        line := input()
+        if line.is_empty():
+            return (lines, sum)
+        lines += 1
+        sum += parse_int(line.replace("line ", "")) catch -1000000
+    return (lines, sum)
+
+fn main():
+    lines()
+    unusual_lines()
+    the_rest()
+    many_tasks()

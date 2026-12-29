@@ -91,31 +91,6 @@ pub extern "C" fn pith_environment() -> *const *const libc::c_char {
     }
 }
 
-/// Read a line from stdin, returning a refcounted C string (released with
-/// `pith_cstring_release`), or null on EOF / error.
-#[no_mangle]
-pub unsafe extern "C" fn pith_input() -> *mut i8 {
-    use std::io::{self, BufRead};
-
-    let stdin = io::stdin();
-    let mut line = String::new();
-    let read_ok = {
-        let _native = crate::cycle::native_bracket();
-        stdin.lock().read_line(&mut line).is_ok()
-    };
-    if read_ok {
-        if line.ends_with('\n') {
-            line.pop();
-        }
-        if line.ends_with('\r') {
-            line.pop();
-        }
-
-        return crate::pith_copy_bytes_to_cstring(line.as_bytes());
-    }
-    std::ptr::null_mut()
-}
-
 /// the multiplier/increment of the LCG behind `pith_random_float` (knuth's
 /// MMIX constants).
 const LCG_MUL: u64 = 6364136223846793005;

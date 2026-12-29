@@ -58,8 +58,8 @@ normal teardown owns that close.
 
 ## A waiting task does not hold a worker
 
-`signal.wait(timeout_ms)` reads the pipe; when it is empty it hands the fd to
-the same readiness seam every socket read uses. Inside a green task that
+`signal.wait(timeout_ms)` waits for the pipe the way every socket read does, and
+then reads one number. Inside a green task that
 registers with the per-worker reactor (`epoll` on Linux, `kqueue` on macOS and
 BSDs) and suspends the coroutine, so the worker OS thread runs other tasks
 meanwhile. Outside one it blocks on `poll`. Neither spins.

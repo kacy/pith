@@ -2,7 +2,7 @@
 
 import std.collections as collections
 from domain import BORROWED, COUNTED_READ, EMPTIED, NONE_IS_NULL, NULL, NullTest, OWNED, PLAIN, RESULT_SHELL, ReadFrom, SHARED_SHELL, SHELL, STACK_CLOSURE, STACK_SHELL, State, Tag, TagTest, UNKNOWN, Undecided, is_object, object_of
-from facts import NEVER_RETURN, RETAINS, Ownership, ResultValue, has_count, is_emitted_release, is_emitted_unshare, is_scalar, is_stack_cascade
+from facts import RETAINS, Ownership, ResultValue, has_count, is_emitted_release, is_emitted_unshare, is_scalar, is_stack_cascade, never_returns
 from function_check import FunctionCheck, SlotClass
 from ir import Call, FieldRead, Instruction
 
@@ -72,7 +72,7 @@ impl Transfer:
             Instruction.ValueOf(result, optional, kind) => self.read_optional(result, optional, kind)
             Instruction.CallFunction(call) =>
                 self.set(call.result, self.call(call)!)
-                return NEVER_RETURN.contains(call.callee) and not self.check.ir.function_names.contains(call.callee)
+                return never_returns(call.callee, self.check.ir.function_names.contains(call.callee))
             Instruction.CallForPair(flag, call) =>
                 self.call_for_pair(flag, call)!
             # a call through a register follows the convention of the program's own functions

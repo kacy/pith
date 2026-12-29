@@ -43,12 +43,6 @@ pub extern "C" fn pith_errno() -> i64 {
     errno().into()
 }
 
-/// would this syscall have blocked? (EAGAIN and EWOULDBLOCK are the same value on
-/// linux, but check both for portability of intent.)
-pub(crate) fn is_would_block(err: i32) -> bool {
-    err == libc::EAGAIN || err == libc::EWOULDBLOCK
-}
-
 /// set `O_NONBLOCK` on a raw fd. a failure leaves the fd blocking, which is
 /// still safe: the caller then blocks in the syscall rather than yielding.
 pub(crate) fn set_nonblocking(fd: RawFd) {
@@ -86,7 +80,7 @@ mod wait;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use wait::{signal_wake_fd, wait_ready};
+pub(crate) use wait::signal_wake_fd;
 #[cfg(any(
     not(any(
         target_os = "linux",

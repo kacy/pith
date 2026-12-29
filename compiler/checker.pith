@@ -3060,17 +3060,16 @@ fn check_defer_body(node: Node, scope_id: Int):
     # the emitter.
     check_statement(inner_idx, scope_id)
 
+# the expressions and statements that leave the function they are in.
+EARLY_EXITS := {"try": "!", "try_expr": "!", "unwrap": "?", "return": "return", "fail": "fail", "break": "break", "continue": "continue"}
+
 # recursively scan a deferred statement for shapes that would make re-emitting
 # it at a scope exit unsafe. an early exit inside a defer would re-trigger the
 # very cleanup we are in the middle of, and a binding leaks no usable name.
 fn defer_body_has_forbidden_node(idx: Int) -> Bool:
     node := get_node(idx)
     k := node.kind
-    if k == "return" or k == "fail" or k == "break" or k == "continue":
-        return true
-    if k == "defer" or k == "errdefer" or k == "binding" or k == "locked_stmt":
-        return true
-    if k == "try" or k == "unwrap":
+    if EARLY_EXITS.contains_key(k) or k == "defer" or k == "errdefer" or k == "binding" or k == "locked_stmt":
         return true
     for child in node.children:
         if defer_body_has_forbidden_node(child):
@@ -10757,24 +10756,26 @@ fn check_spawn_expression(node: Node, scope_id: Int) -> Int:
     if callee >= 0 and extern_library(get_node(callee)) != "":
         report_error_with_fix("E232", "spawn can't call a C function directly", "call it from a function, and spawn that")
         return TID_ERR
+    for child in inner_node.children:
+        if report_spawn_early_exit(child):
+            return TID_ERR
     # the callee of a plain call is child 0, and a method call's receiver is
     # evaluated in the task like its arguments
     first_arg := if inner_node.kind == "method_call": 0 else: 1
-    for child, i in inner_node.children:
-        if i >= first_arg and report_spawn_arg_try(child):
-            return TID_ERR
     check_spawn_shared_collections(inner_node, first_arg, scope_id)
     return add_type_info(ti_task(inner))
 
-# a spawned call runs on the new task, arguments included, so a `!` among them
-# has no enclosing function to return from. true when it reported one.
-fn report_spawn_arg_try(idx: Int) -> Bool:
+# a spawned call runs on the new task, arguments included, so nothing in it can leave the
+# enclosing function. a lambda in it is a function of its own. true when it reported one.
+fn report_spawn_early_exit(idx: Int) -> Bool:
     node := get_node(idx)
-    if node.kind == "try" or node.kind == "try_expr":
-        report_error_with_fix_at(idx, "E232", "`!` cannot be used in a spawn's arguments, which run on the new task", "bind the value before the spawn")
+    if node.kind == "lambda":
+        return false
+    if let written = EARLY_EXITS.get(node.kind):
+        report_error_with_fix_at(idx, "E232", "`{written}` cannot be used in a spawn's arguments, which run on the new task", "bind the value before the spawn")
         return true
     for child in node.children:
-        if report_spawn_arg_try(child):
+        if report_spawn_early_exit(child):
             return true
     return false
 

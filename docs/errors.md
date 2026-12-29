@@ -568,7 +568,8 @@ A `spawn`, `await`, or `select` expression is malformed or has a type error:
   `timeout` arm, and requires valid `name := ch.recv()`, `ch.send(value)`, or
   `timeout ms` arm forms.
 - A spawn's arguments and a method call's receiver are evaluated on the new task, so
-  `!` among them has no function to return from. Bind the value before the spawn:
+  `!`, `?`, `return` and the like have no function to leave there. Bind the value before
+  the spawn:
 
 ```
 value := load()!

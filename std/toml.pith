@@ -28,8 +28,6 @@ pub struct TomlDecodeError:
 pub struct TomlScope:
     pub depth: Int
     pub node_mark: Int
-    pub table_mark: Int
-    pub array_mark: Int
 
 fn toml_decode_fail(message: String) -> TomlDecodeError:
     return TomlDecodeError(message)
@@ -249,17 +247,11 @@ fn push_array_element(handle: Int, val: Int):
 # Node-pool reclamation
 # ===============================================================
 #
-# the typed decoders (decode_text[T], decode_text_path[T]) own the parse that
-# fills the node pool, then copy scalars and strings out into a concrete struct.
-# once that struct is materialized the nodes are dead, so the compiler brackets
-# the lowered decode body with a mark taken here and a pool_restore() on every
-# exit. the marks are plain ints so the bracket costs no allocation of its own.
+# a scope gives back the nodes of the documents that were parsed in it. a value that
+# was read out of them is a copy and stays.
 
-# reclaims every node allocated since the given marks. table and array children
-# live in append-only flat lists, so truncating them to the marked lengths drops
-# exactly the entries added since. safe once the struct is built: its string
-# fields are independent heap copies, not references back into the pool.
-fn toml_restore_to(node_id_mark: Int, table_flat_mark: Int, array_flat_mark: Int):
+# reclaims every node allocated since the mark.
+fn toml_restore_to(node_id_mark: Int):
     # find the first slot whose id is at or past the mark, dropping the
     # segments that lie wholly past it
     mut cut := node_kinds.len()
@@ -304,26 +296,6 @@ fn toml_restore_to(node_id_mark: Int, table_flat_mark: Int, array_flat_mark: Int
     truncate_list(node_kinds, cut)
     truncate_list(node_payloads, cut)
 
-# node-pool position a compiler-lowered typed decode rolls back to.
-pub fn pool_mark_node_id() -> Int:
-    return next_node_id
-
-# table-children position a compiler-lowered typed decode rolls back to.
-# vestigial: kept for the compiler's handle-decode ABI, which still passes
-# this mark to pool_restore. tables now reclaim per node (clear_table_entries
-# in toml_restore_to), so the value is ignored.
-pub fn pool_mark_table_len() -> Int:
-    return 0
-
-# array-children position a compiler-lowered typed decode rolls back to.
-# vestigial, as pool_mark_table_len above: arrays reclaim per node.
-pub fn pool_mark_array_len() -> Int:
-    return 0
-
-# reclaims the pool nodes a compiler-lowered typed decode allocated.
-pub fn pool_restore(node_id_mark: Int, table_flat_mark: Int, array_flat_mark: Int):
-    toml_restore_to(node_id_mark, table_flat_mark, array_flat_mark)
-
 # opens a node-pool scope. every node parsed between here and the matching
 # close_scope() is reclaimed when the scope closes. pair it with defer:
 #
@@ -337,7 +309,7 @@ pub fn pool_restore(node_id_mark: Int, table_flat_mark: Int, array_flat_mark: In
 # before the scope closes.
 pub fn open_scope() -> TomlScope:
     open_scope_depth += 1
-    return TomlScope(open_scope_depth, next_node_id, 0, 0)
+    return TomlScope(open_scope_depth, next_node_id)
 
 # closes a scope opened by open_scope() and reclaims the nodes parsed inside it.
 #
@@ -349,7 +321,7 @@ pub fn open_scope() -> TomlScope:
 pub fn close_scope(scope: TomlScope):
     if scope.depth > open_scope_depth:
         return
-    toml_restore_to(scope.node_mark, scope.table_mark, scope.array_mark)
+    toml_restore_to(scope.node_mark)
     open_scope_depth = scope.depth - 1
 
 # how many nodes the pool currently holds. useful for asserting in a test that
@@ -902,7 +874,7 @@ pub fn parse(input: String) -> Int:
     # should not hold the last document after it
     parser_input = ""
     if root < 0:
-        toml_restore_to(mark, 0, 0)
+        toml_restore_to(mark)
     return root
 
 fn toml_parse(input: String) -> Int:
@@ -1421,13 +1393,35 @@ pub fn has(handle: Int, key: String) -> Bool:
 fn toml_has(handle: Int, key: String) -> Bool:
     return table_lookup(handle, key) >= 0
 
+# the compiler writes the body of this one for a T (compiler/ir_decode_emit.pith). it calls
+# field_int, field_struct[T] and so on, by the types of T's fields.
+fn decode_fields[T](handle: Int) -> T!TomlDecodeError:
+    fail toml_decode_fail("not a table")
+
+fn field_exists(handle: Int, key: String) -> Bool:
+    return toml_has(handle, key)
+
+fn field_string(handle: Int, key: String) -> String!TomlDecodeError:
+    return require_string(handle, key)
+
+fn field_int(handle: Int, key: String) -> Int!TomlDecodeError:
+    return require_int(handle, key)
+
+fn field_bool(handle: Int, key: String) -> Bool!TomlDecodeError:
+    return require_bool(handle, key)
+
+fn field_struct[T](handle: Int, key: String) -> T!TomlDecodeError:
+    return decode_fields[T](require_table(handle, key)!)
+
 ## decode a toml table handle into a concrete struct with public string/int/bool fields.
 pub fn decode[T](handle: Int) -> T!TomlDecodeError:
-    fail toml_decode_fail("toml.decode requires compiler support")
+    return decode_fields[T](handle)
 
 ## parse toml text and decode it into a concrete struct.
 pub fn decode_text[T](input: String) -> T!TomlDecodeError:
-    fail toml_decode_fail("toml.decode_text requires compiler support")
+    scope := open_scope()
+    defer close_scope(scope)
+    return decode[T](parse_required(input)!)!
 
 ## the sub-table a key names, or a typed error when the key is missing or does
 ## not hold a table. this is the step a dotted decode path walks with.
@@ -1450,15 +1444,20 @@ pub fn decode_path[T](handle: Int, dotted_path: String) -> T!TomlDecodeError:
 
 ## parse toml text and decode a nested table selected by a dotted path.
 pub fn decode_text_path[T](input: String, dotted_path: String) -> T!TomlDecodeError:
-    root := parse_required(input)!
-    return decode_path[T](root, dotted_path)!
+    scope := open_scope()
+    defer close_scope(scope)
+    return decode_path[T](parse_required(input)!, dotted_path)!
 
 ## loads a toml file and decodes it into a concrete struct.
 pub fn decode_file[T](file_path: String) -> T!TomlDecodeError:
+    scope := open_scope()
+    defer close_scope(scope)
     return decode[T](parse_file_required(file_path)!)!
 
 ## loads a toml file and decodes a nested table selected by a dotted path.
 pub fn decode_file_path[T](file_path: String, dotted_path: String) -> T!TomlDecodeError:
+    scope := open_scope()
+    defer close_scope(scope)
     return decode_path[T](parse_file_required(file_path)!, dotted_path)!
 
 struct TomlNestedFixture:

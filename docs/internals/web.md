@@ -158,7 +158,7 @@ A handler returns a response instead of propagating an error, so check
 away anything that is not `application/json` before you try to decode, and a
 malformed body still lands in the `is_err` branch, so both cases come back as a clean
 400. The error's message says which it was: `invalid json at byte 0` for a body
-that is not JSON, with the byte the parser stopped at, and `missing json field: age`
+that is not JSON, with the byte the parser stopped at, and `missing int field: age`
 for an object that leaves a field out.
 
 Under the hood, `web.parse[T]` is just `json.decode_text[T](req.body())`. Use

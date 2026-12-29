@@ -1,19 +1,10 @@
-# typed json.decode of a struct with a list field, failing part way through
-# the array: the cleanup after a partially decoded list.
+# json.decode of a struct with a list field, failing part way through the array.
 #
-# the nested filler builds a list's elements as it reads them, so when
-# element k fails every element built before it, the list itself and the
-# fields of the enclosing struct filled before the list already exist. the
-# filler owns none of them separately: the list sits in its slot before
-# the first element is read and an element struct is pushed before its
-# first field is read, so the one release the entry point does on failure
-# drops them all through the destructors. this case is the pin for that:
-# it fails at the first, the second and the last element, on a scalar list
-# and on a struct list, with a wrong-typed element, an element missing a
-# field, a malformed byte inside an element, and an array cut off inside
-# an element string, each with strings minted before and around the
-# failure. a version of the filler that stored the list into its slot only
-# after the array had read clean grew here by about 200 bytes a round.
+# the elements before the failure, the list and the fields before it have to be
+# released. a round fails at the first, the second and the last element of a list
+# of scalars and of a list of structs: with a wrong element, with an element that
+# misses a field, at a malformed byte in an element, and where the array is cut
+# off inside a string.
 import leakprobe as probe
 import std.json as json
 

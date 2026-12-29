@@ -1,18 +1,10 @@
-# the nested decoder (`pith_json_fill_struct_nested`) over every shape it
-# takes and every way it can fail, next to the shapes that stay on the
-# node-pool path. valgrind-gated in MEMCHECK_CASES.
+# struct fields in a json decode target, and every way that reading them can
+# fail. valgrind-gated in MEMCHECK_CASES.
 #
-# a struct with a struct field used to decode through the node pool, so
-# its values and its messages were the node parser's: escapes decoded,
-# a missing colon or comma or closing brace accepted, a float rejected
-# for an int, a repeated key read last-wins, and errors named by field
-# kind in declaration order, depth first, after any malformed byte. the
-# expected output was generated on the runtime before the nested filler
-# existed, so every line here is that behaviour pinned: a nested struct,
-# a doubly nested one, a repeated nested key, unknown keys holding
-# arrays and objects, the parser's strict grammar, and each error in
-# turn. the list shapes and the optional nested field decode through
-# the node pool still and are pinned the same way.
+# the cases are a nested struct, a doubly nested one, a repeated nested key,
+# unknown keys that hold arrays and objects, the grammar that json.parse has, and
+# each error in turn. a malformed byte is reported first, then the fields in the
+# order of their declaration, depth first.
 
 import std.json as json
 import std.bytes as bytes
@@ -117,8 +109,8 @@ fn main() -> Int:
     escaped := obj(q("name") + ":" + escaped_name + "," + dq + "ad" + bs + "u0064r" + dq + ":" + obj(q("city") + ":" + dq + "t" + bs + "tab" + dq + "," + q("zip") + ":1") + "," + q("score") + ":1")
     show_nested("escaped", json.decode_text[Nested](escaped))
 
-    # the parser's grammar refuses a missing colon, a missing comma, a
-    # trailing comma and a missing closing brace, and so does the filler
+    # a missing colon, a missing comma, a trailing comma and a missing
+    # closing brace are refused
     show_nested("no_colon", json.decode_text[Nested](obj(q("name") + " " + q("a") + "," + q("addr") + ":" + paris + "," + q("score") + ":1")))
     show_nested("no_comma", json.decode_text[Nested](obj(q("name") + ":" + q("a") + " " + q("addr") + ":" + obj(q("city") + ":" + q("p") + " " + q("zip") + ":1") + " " + q("score") + ":1")))
     show_nested("trailing_comma", json.decode_text[Nested](obj(q("name") + ":" + q("a") + "," + q("addr") + ":" + obj(q("city") + ":" + q("p") + "," + q("zip") + ":1,") + "," + q("score") + ":1,")))

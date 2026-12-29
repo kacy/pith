@@ -24,7 +24,7 @@ out="${3:-$root/target/fuzz-runtime}"
 shift $(( $# < 3 ? $# : 3 ))
 targets=("$@")
 if [ ${#targets[@]} -eq 0 ]; then
-    targets=(json encoding strings bytes)
+    targets=(encoding strings bytes)
 fi
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
@@ -56,19 +56,6 @@ seed() { # seed <target> <name> <printf-format> [args...]
     # shellcheck disable=SC2059
     printf "$@" > "$dir/seed-$name"
 }
-# json: shape count, per shape a field count, per field a kind and a name
-# byte, then the utf-8 check flag and the document. kinds are i=0 s=8 b=16
-# f=24 (mod 32 under the scalar arms), 4 a struct field, 6 a list, 7 a map.
-seed json flat-int '\x00\x00\x00\x00\x00{"a": 42}'
-seed json flat-mixed '\x00\x03\x00\x00\x08\x03\x10\x04\x18\x06\x00{"a":1,"name":"bob","x":true,"v":1.5}'
-seed json flat-escape '\x00\x01\x08\x03\x00\x02\x00{"name":"a\\"b\\u00e9","id":-7}'
-seed json nested '\x01\x01\x04\x00\x00\x01\x01\x00\x02\x08\x03\x01{"a":{"id":3,"name":"x"},"b":1}'
-seed json list-int '\x00\x00\x06\x00\x05\x01{"tags":[1,2,3]}'
-seed json list-str '\x00\x00\x06\x08\x05\x01{"tags":["p","q"]}'
-seed json list-obj '\x01\x00\x06\x03\x05\x00\x08\x03\x01{"tags":[{"name":"a"},{"name":"b"}]}'
-seed json map-int '\x00\x00\x07\x00\x07\x01{"key":{"p":1,"q":2}}'
-seed json map-list '\x00\x00\x07\x04\x00\x07\x01{"key":{"p":[1],"q":[]}}'
-seed json deep '\x00\x00\x06\x04\x04\x00\x05\x01{"tags":[[[1]],[[2,3]]]}'
 seed encoding int '\x00\x00 -9223372036854775808 '
 seed encoding float '\x01\x00 1.5e300'
 seed encoding sha '\x02\x00abc'
@@ -90,13 +77,6 @@ seed strings pstring '\x0b\x00\x05h\xc3\xa9yo\x00\x01\x00\x04yo'
 seed bytes ops '\x00\x00\x08abcdefgh\x01\x00\x00\x03\x02\x00\x00\x01\x00\x05\x05\x00\x00\x02\x04\x08\x08\x00\x0a\x00\x00\x00\x04\x0e\x00\x10\x00\x00\x00'
 seed bytes buffer '\x07\x00\x00\x41\x0c\x00\x07\x01\x02\x03\x04\x00\x00\x04\x0a\x00\x00\x00\x00\x06\x0e\x00\x0f\x00\x10\x00\x00\x08'
 
-max_len() {
-    case "$1" in
-        json) echo 4096 ;;
-        *) echo 1024 ;;
-    esac
-}
-
 run_one() {
     local t="$1"
     local dict=()
@@ -108,7 +88,7 @@ run_one() {
     # after a few million inputs with under 40MB live.
     ASAN_OPTIONS="halt_on_error=0:detect_leaks=1:allocator_may_return_null=1:detect_stack_use_after_return=0:quarantine_size_mb=64:allocator_release_to_os_interval_ms=1000" \
         "$out/bin/$t" "$out/corpus/$t" "${dict[@]}" \
-        -max_total_time="$secs" -max_len="$(max_len "$t")" -rss_limit_mb=2048 -timeout=10 \
+        -max_total_time="$secs" -max_len=1024 -rss_limit_mb=2048 -timeout=10 \
         -print_final_stats=1 -artifact_prefix="$out/artifacts/$t/" \
         > "$out/$t.log" 2>&1 || true
     echo "$t: $(grep -E '^#[0-9]+.*(DONE|cov:)' "$out/$t.log" | tail -1)"

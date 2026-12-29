@@ -194,7 +194,9 @@ fn open_session(host: String, port: Int) -> Session!:
     send_greeting(fd)!
     banner := read_reply(fd)!
     return Session(fd: fd, banner: banner)
+```
 
+```pith
 # bad: each new step needs its own copy of the cleanup
 fn open_session(host: String, port: Int) -> Session!:
     fd := tcp.connect(host, port)!

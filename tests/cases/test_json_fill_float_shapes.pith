@@ -1,25 +1,12 @@
-# Float fields in a json decode target, over every lowering that fills
-# one: the flat fill (`f` in the packed spec), the nested fill, the
-# scalar-object path an optional field takes, and the node-pool path a
-# nested struct with an optional field takes (object_require_float).
-# valgrind-gated in MEMCHECK_CASES.
+# Float fields in a json decode target: in a flat struct, in a nested one and
+# beside optional fields. valgrind-gated in MEMCHECK_CASES.
 #
-# a float slot takes any json number: a fraction, an exponent, a negative,
-# `-0.0` with its sign kept, the largest and smallest finite values, and
-# an integer, which widens (`3` reads 3.0). an int slot still takes only
-# an integer, so a fraction or an exponent under an Int field is the
-# wrong-type error it always was. `NaN` and `Infinity` are not json and
-# are refused, as is an exponent past the type's range. every value
-# decoded directly is printed beside the same document read through
-# json.parse and get_float, and the two lines must match byte for byte:
-# both go through the runtime's one float conversion.
-#
-# the error lines pin what each path already said for the other scalars:
-# the flat fill's one generic message for any malformed document, the
-# nested fill's and node pool's kind-named messages ("expected float
-# field: lat"), and the scalar-object path's reading of a present but
-# wrong-typed optional as absent, which is how it treats an Int? or a
-# String? too.
+# a Float field takes any json number: a fraction, an exponent, `-0.0` with its
+# sign kept, the largest and smallest finite values, and an integer (`3` reads
+# 3.0). `NaN` and `Infinity` are not json and are refused, and so is an exponent
+# past the range of the type. an Int field takes an integer only. each value is
+# printed beside the one that json.parse and get_float give, and the two lines
+# must match byte for byte.
 
 import std.json as json
 import std.bytes as bytes
@@ -87,7 +74,7 @@ fn print_reading(label: String, r: Reading!json.JsonDecodeError):
 
 # the parsed side of the comparison. the node parser types `3` as an int
 # node and get_float reads only float nodes, so an integer-written value
-# is widened here the way the fillers widen it; everything else is
+# is widened here the way json.decode widens it. everything else is
 # get_float on the float node.
 fn parsed_float(h: Int, key: String) -> Float:
     node := json.object_get(h, key)

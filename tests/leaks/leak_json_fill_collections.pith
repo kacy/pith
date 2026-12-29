@@ -1,18 +1,8 @@
-# typed json.decode of structs with nested collection fields and map
-# fields, decoded successfully round after round.
+# json.decode of structs with nested lists and maps.
 #
-# the nested filler builds a `List[List[T]]` by recursing into its own
-# list filler, and a `Map[String, T]` by building a string-keyed map that
-# owns its values and inserting each member as it is read: a scalar by
-# value or as a fresh string, a struct allocated with its destructor and
-# inserted before its first field is read, a list or a map built and
-# inserted before its first element. every container sits in its slot,
-# or in its parent, before anything under it exists, so the decoded
-# struct owns the whole tree and its destructor drops it. a repeated key
-# in a map has its last value win, the map releasing the first at the
-# insert. this case churns every shape at once, empty containers at every
-# level included, with strings minted into the values so a stranded one
-# would show.
+# a list or a map is stored in its struct before its first element is read, so the
+# struct owns the whole tree. a repeated key releases its first value. a round
+# decodes every shape, empty lists and maps at every level included.
 import leakprobe as probe
 import std.json as json
 

@@ -111,15 +111,16 @@ error[E202]: undefined type 'Foob'
 
 ### E203: duplicate definition
 
-A name was defined more than once in the same scope.
+Two functions, types or globals at the top of a module have the same name.
 
 ```
-error[E203]: duplicate definition of 'x'
-  3 | x := 10
-      ^
+error[E203]: duplicate definition of 'size', which line 1 defines too
+  4 | fn size() -> Int:
+         ^
 ```
 
-**Not currently emitted.** Rebinding a name in the same scope is accepted; there is no duplicate-definition check. Nested blocks shadow enclosing locals cleanly with independent lexical slots.
+Inside a function, a second binding with the same name is accepted. One in a nested
+block has a slot of its own and hides the outer one until the block ends.
 
 ### E204: non-exhaustive match
 
@@ -1834,8 +1835,9 @@ error[E320]: Res.drop() runs automatically when the last reference is released; 
 A field's default is evaluated where the struct is built. If the default calls
 a function, that name belongs to the module that declares the struct, and code
 in another module can't rely on it: the name may be missing there, or may be a
-different function. So a struct built outside its module, by its constructor or
-by a decoder such as `json.decode`, has to be given that field.
+different function. So a struct built outside its module has to be given that
+field. A decoder such as `json.decode` builds the default the way its own module
+does, and needs nothing.
 
 Defaults that call no function are not affected. Literals, `none`, enum
 variants, struct values and builtins mean the same thing in every module.

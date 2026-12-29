@@ -11,8 +11,8 @@ from types import get_type_info
 from ir_builder import ir_emit, ir_reg, ir_str, ir_label, ir_new_temp_name, ir_zero_reg
 from ir_common import ir_parse_field_index, ir_unpack_field_index
 from ir_metadata import ir_runtime_call_name
-from ir_state import ir_last_was_ret, ir_local_sym, ir_var_types, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_kinded_release_symbol, ir_kinded_release_used, ir_func_result_ok_kinds, ir_result_abi_pair_return, ir_decode_partial_regs, ir_decode_partial_kinds, ir_decode_partial_floor, ir_opt_pair_flag_regs, ir_opt_pair_val_regs, ir_opt_pair_kinds, ir_used_opt_dtors, ir_used_struct_dtors
-from ir_types import ir_enum_eq_symbol_for_tid, ir_is_declared_callable, ir_retkind, ir_resolve_type_hint, ir_type_from_tid, ir_struct_base_name, ir_struct_needs_dtor
+from ir_state import ir_last_was_ret, ir_local_sym, ir_var_types, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_kinded_release_symbol, ir_kinded_release_used, ir_func_result_ok_kinds, ir_opt_pair_flag_regs, ir_opt_pair_val_regs, ir_opt_pair_kinds, ir_used_opt_dtors, ir_used_struct_dtors
+from ir_types import ir_enum_eq_symbol_for_tid, ir_is_declared_callable, ir_rc_kind, ir_retkind, ir_type_from_tid, ir_struct_base_name, ir_struct_needs_dtor
 
 # ===========================================================================
 # Call & label emission
@@ -1030,6 +1030,13 @@ pub fn ir_emit_optional_owned_some(value_r: Int, payload_kind: String) -> Int:
     ir_emit_optional_attach_dtor(tuple_r, payload_kind)
     return tuple_r
 
+## wrap a value of the type `tid` in an optional, which takes over its count.
+pub fn ir_emit_optional_of(value_r: Int, tid: Int) -> Int:
+    kind := ir_rc_kind(ir_type_from_tid(tid))
+    if kind == "":
+        return ir_emit_optional_some_value(value_r)
+    return ir_emit_optional_owned_some(value_r, kind)
+
 ## attach `__opt_dtor_<payload_kind>` to an existing optional shell.
 pub fn ir_emit_optional_attach_dtor(tuple_r: Int, payload_kind: String):
     ir_used_opt_dtors.insert(payload_kind, true)
@@ -1041,18 +1048,6 @@ pub fn ir_emit_optional_attach_dtor(tuple_r: Int, payload_kind: String):
 # ===========================================================================
 # Struct result packing, Result ABI, and Result control-flow branches
 # ===========================================================================
-
-fn ir_emit_attach_result_dtor(struct_r: Int, struct_kind: String):
-    if not struct_kind.starts_with("struct:"):
-        return
-    raw_name := struct_kind.substring(7, struct_kind.len())
-    if raw_name == "tuple" or not ir_struct_needs_dtor(raw_name):
-        return
-    base := ir_struct_base_name(raw_name)
-    ir_used_struct_dtors.insert(base, true)
-    fr := ir_reg()
-    ir_emit("funcref " + fr.to_string() + " " + ir_local_sym("__dtor_" + base))
-    ir_emit("call {ir_reg()} pith_struct_set_dtor void 2 {struct_r} {fr}")
 
 fn ir_emit_result_tuple_raw(is_ok_r: Int, ok_r: Int, err_r: Int) -> Int:
     count_r := ir_reg()
@@ -1075,29 +1070,19 @@ pub fn ir_emit_err_result_tuple_raw(err_r: Int) -> Int:
     zero := ir_zero_reg()
     return ir_emit_result_tuple_raw(zero, zero, err_r)
 
-## allocate a struct from `field_regs`, attach its dtor, wrap in ok box, and store into `temp_name`.
-pub fn ir_emit_struct_result_store(field_regs: List[Int], struct_kind: String, temp_name: String):
+## allocate a struct of the type `name` with `count` empty slots, and attach its destructor.
+pub fn ir_emit_empty_struct(name: String, count: Int) -> Int:
+    count_r := ir_reg()
+    ir_emit("iconst {count_r} {count}")
     struct_r := ir_reg()
-    field_count_r := ir_reg()
-    ir_emit("iconst {field_count_r} {field_regs.len()}")
-    ir_emit_call1_raw(struct_r, "__struct_alloc", struct_kind, field_count_r)
-    for field_reg, fi in field_regs:
-        ir_emit("sstore {struct_r} {fi} {field_reg}")
-    ir_emit_attach_result_dtor(struct_r, struct_kind)
-    ir_emit("store {temp_name} {ir_emit_ok_result_tuple_raw(struct_r)}")
-
-## allocate a struct from `field_regs`, attach its dtor, return its ok box, and emit `endfunc`.
-pub fn ir_emit_struct_result_return(field_regs: List[Int], struct_kind: String):
-    struct_r := ir_reg()
-    field_count_r := ir_reg()
-    ir_emit("iconst {field_count_r} {field_regs.len()}")
-    ir_emit_call1_raw(struct_r, "__struct_alloc", struct_kind, field_count_r)
-    for field_reg, fi in field_regs:
-        ir_emit("sstore {struct_r} {fi} {field_reg}")
-    ir_emit_attach_result_dtor(struct_r, struct_kind)
-    result_r := ir_emit_ok_result_tuple_raw(struct_r)
-    ir_emit("ret {result_r}")
-    ir_emit("endfunc")
+    ir_emit_call1_raw(struct_r, "__struct_alloc", "struct:" + name, count_r)
+    if ir_struct_needs_dtor(name):
+        base := ir_struct_base_name(name)
+        ir_used_struct_dtors.insert(base, true)
+        dtor_r := ir_reg()
+        ir_emit("funcref {dtor_r} {ir_local_sym("__dtor_" + base)}")
+        ir_emit("call {ir_reg()} pith_struct_set_dtor void 2 {struct_r} {dtor_r}")
+    return struct_r
 
 ## true when a fallible call uses a single-register sentinel result kind.
 pub fn ir_uses_result_abi(result_kind: String) -> Bool:
@@ -1137,19 +1122,6 @@ pub fn ir_emit_registered_rcall_boxed_into(result_reg: Int, fname: String, arg_c
     ir_emit("store {temp_name} {ir_emit_err_result_tuple_raw(pair.val_r)}")
     ir_emit("label " + merge_l)
     ir_emit("load {result_reg} {temp_name}")
-
-## return a known error result box, unpacking to ret2 when the current function uses the pair ABI.
-pub fn ir_emit_ret_known_err_box(result_r: Int):
-    if not ir_result_abi_pair_return:
-        ir_emit("ret {result_r}")
-        return
-    err_r := ir_reg()
-    ir_emit("field {err_r} {result_r} 16 unknown err")
-    rel_r := ir_reg()
-    ir_emit("call {rel_r} pith_struct_release void 1 {result_r}")
-    zf_r := ir_reg()
-    ir_emit("iconst {zf_r} 0")
-    ir_emit("ret2 {zf_r} {err_r}")
 
 ## unbias a single-register `+1` sentinel ok value.
 pub fn ir_decode_result_value(value_reg: Int, result_kind: String) -> Int:
@@ -1201,90 +1173,3 @@ pub fn ir_emit_result_value_field(obj_r: Int, obj_tid: Int, fname: String) -> In
     r := ir_reg()
     ir_emit("field {r} {obj_r} {offset} {ir_result_field_kind(obj_tid, fname)} {fname}")
     return r
-
-## load the `ok` slot (offset 8) typed by the payload's own tid.
-pub fn ir_emit_json_field_ok(result_r: Int, field_tid: Int) -> Int:
-    ok_r := ir_reg()
-    ir_emit("field {ok_r} {result_r} 8 {ir_type_from_tid(field_tid)} ok")
-    return ok_r
-
-## load the `ok` slot (offset 8) typed by a written type name (alias-aware).
-pub fn ir_emit_result_ok_field_typed(result_r: Int, field_type_name: String) -> Int:
-    ok_r := ir_reg()
-    ir_emit("field {ok_r} {result_r} 8 {ir_resolve_type_hint(field_type_name)} ok")
-    return ok_r
-
-## branch on `result_r`: on err store into `temp_name` and jump to `done_l`; continue on ok.
-pub fn ir_emit_result_store_error_branch(result_r: Int, temp_name: String, done_l: String):
-    ok_flag_r := ir_emit_result_flag_field(result_r, "is_ok")
-    ok_l := ir_label()
-    err_l := ir_label()
-    ir_emit("brif {ok_flag_r} {ok_l} {err_l}")
-    ir_emit("label " + err_l)
-    ir_emit("store {temp_name} {result_r}")
-    ir_emit("jmp " + done_l)
-    ir_emit("label " + ok_l)
-
-## branch on a struct-decode field result: on err release earlier decoded fields, store into `temp_name`, jump to `done_l`.
-pub fn ir_emit_decode_field_error_branch(result_r: Int, temp_name: String, done_l: String):
-    ok_flag_r := ir_emit_result_flag_field(result_r, "is_ok")
-    ok_l := ir_label()
-    err_l := ir_label()
-    ir_emit("brif {ok_flag_r} {ok_l} {err_l}")
-    ir_emit("label " + err_l)
-    for held_r, hi in ir_decode_partial_regs:
-        if hi >= ir_decode_partial_floor:
-            ir_rc_release_reg(held_r, ir_decode_partial_kinds[hi])
-    ir_emit("store {temp_name} {result_r}")
-    ir_emit("jmp " + done_l)
-    ir_emit("label " + ok_l)
-
-## branch on `result_r`: on err return the error box immediately; continue on ok.
-pub fn ir_emit_result_return_error_branch(result_r: Int):
-    ok_flag_r := ir_emit_result_flag_field(result_r, "is_ok")
-    ok_l := ir_label()
-    err_l := ir_label()
-    ir_emit("brif {ok_flag_r} {ok_l} {err_l}")
-    ir_emit("label " + err_l)
-    ir_emit_ret_known_err_box(result_r)
-    ir_emit("label " + ok_l)
-
-## branch on an rcall pair: on err box `pair.val_r` into `temp_name` and jump to `done_l`; continue on ok.
-pub fn ir_emit_rcall_store_error_branch(pair: IrRcallPair, temp_name: String, done_l: String):
-    ok_l := ir_label()
-    err_l := ir_label()
-    ir_emit("brif {pair.flag_r} {ok_l} {err_l}")
-    ir_emit_cold_label(err_l)
-    ir_emit("store {temp_name} {ir_emit_err_result_tuple_raw(pair.val_r)}")
-    ir_emit("jmp " + done_l)
-    ir_emit("label " + ok_l)
-
-## branch on a struct-decode field rcall pair: on err release earlier decoded fields, box `pair.val_r` into `temp_name`, jump to `done_l`.
-pub fn ir_emit_rcall_decode_field_error_branch(pair: IrRcallPair, temp_name: String, done_l: String):
-    ok_l := ir_label()
-    err_l := ir_label()
-    ir_emit("brif {pair.flag_r} {ok_l} {err_l}")
-    ir_emit_cold_label(err_l)
-    for held_r, hi in ir_decode_partial_regs:
-        if hi >= ir_decode_partial_floor:
-            ir_rc_release_reg(held_r, ir_decode_partial_kinds[hi])
-    ir_emit("store {temp_name} {ir_emit_err_result_tuple_raw(pair.val_r)}")
-    ir_emit("jmp " + done_l)
-    ir_emit("label " + ok_l)
-
-## return a raw error payload register, using ret2 when the current function uses the pair ABI or boxing otherwise.
-pub fn ir_emit_ret_known_err_val(err_r: Int):
-    if ir_result_abi_pair_return:
-        zf_r := ir_zero_reg()
-        ir_emit("ret2 {zf_r} {err_r}")
-    else:
-        ir_emit("ret {ir_emit_err_result_tuple_raw(err_r)}")
-
-## branch on an rcall pair: on err return `pair.val_r` directly (ret2) or boxed; continue on ok.
-pub fn ir_emit_rcall_return_error_branch(pair: IrRcallPair):
-    ok_l := ir_label()
-    err_l := ir_label()
-    ir_emit("brif {pair.flag_r} {ok_l} {err_l}")
-    ir_emit_cold_label(err_l)
-    ir_emit_ret_known_err_val(pair.val_r)
-    ir_emit("label " + ok_l)

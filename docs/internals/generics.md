@@ -110,8 +110,8 @@ spelling denote the same type, which is what dedupes them, since optional and
 tuple types are not interned. The record exists for every generic call the
 checker resolves, including a bare call to a generic imported by name and the
 builtin spelling of `assert_eq`; the emitter has no type inference of its own.
-A request that arrives with no call node (a JSON or config decode target) is
-still keyed by emission kinds, and a body requested both ways is emitted once.
+A call that the checker left no record of is keyed by emission kinds, and a body
+requested both ways is emitted once.
 
 A specialization is emitted in the module whose code instantiates it, which
 is often not the module that declares it. Its body still resolves names as

@@ -507,6 +507,116 @@ fn run_toml(input: Bytes) -> Outcome:
     toml.close_scope(scope)
     return outcome(sig)
 
+struct Part:
+    pub b: Map[String, String] = {}
+    pub id: Int = 0
+
+# one field of each kind that json.decode makes
+struct Decoded:
+    pub a: List[Float]?
+    pub b: Map[String, String] = {}
+    pub e: String?
+    pub id: Int = 0
+    pub ok: Bool = false
+    pub ratio: Float = 0.5
+    pub k: List[List[Decoded]] = []
+    pub inner: Part?
+
+# everything in the value. an interpolated struct leaves out the structs in it.
+fn whole_text(d: Decoded) -> String:
+    mut text := "a={d.a} b={d.b} e={d.e} id={d.id} ok={d.ok} ratio={d.ratio} k="
+    for row in d.k:
+        text += "["
+        for each in row:
+            text += "({whole_text(each)})"
+        text += "]"
+    if let part = d.inner:
+        text += " inner={part.b} {part.id}"
+    return text
+
+# an input read as a list of choices. there is nothing left to choose at its end.
+struct Choices:
+    input: Bytes
+    mut at: Int = 0
+    mut depth: Int = 0
+
+impl Choices:
+    fn below(count: Int) -> Int:
+        if self.at >= self.input.len():
+            return 0
+        self.at += 1
+        return self.input[self.at - 1] % count
+
+    fn one_of(texts: List[String]) -> String:
+        return texts[self.below(texts.len())]
+
+    fn space() -> String:
+        return self.one_of(["", "", "", " ", "\n\t "])
+
+    fn text() -> String:
+        mut pieces := ""
+        for i in 0..self.below(4):
+            pieces += self.one_of(["a", "plain text of some length", "é", "\\n", "\\\"", "\\\\", "\\u00e9", "\\ud83d\\ude00", "id"])
+        return "\"{pieces}\""
+
+    fn number() -> String:
+        return self.one_of(["1", "0", "-7", "9223372036854775807", "-9223372036854775808"])
+
+    fn list(item: fn() -> String) -> String:
+        mut items: List[String] := []
+        for i in 0..self.below(4):
+            items.push(self.space() + item() + self.space())
+        return "[" + items.join(",") + "]"
+
+    fn members(item: fn() -> String) -> String:
+        mut items: List[String] := []
+        for i in 0..self.below(4):
+            items.push(self.space() + self.text() + self.space() + ":" + self.space() + item())
+        return "\{" + items.join(",") + self.space() + "\}"
+
+    # the value of a field of Decoded. now and then it has the wrong type.
+    fn value(key: String) -> String:
+        if self.below(40) == 39:
+            return self.one_of(["null", "[]", "\{\}", "\"\"", "1.5", "true"])
+        return match key:
+            "a" => if self.below(5) == 4: "null" else: self.list(fn() => self.one_of(["1", "-0.0", "2.5e3", "1e-7"]))
+            "b" => self.members(fn() => self.text())
+            "e" => if self.below(5) == 4: "null" else: self.text()
+            "id" => self.number()
+            "ok" => self.one_of(["true", "false"])
+            "ratio" => self.one_of(["0.25", "3", "-1.5E2"])
+            "k" => self.list(fn() => self.list(fn() => self.object()))
+            "inner" => self.one_of(["null", "\{\"id\": 3\}", "\{\"b\": \{\"x\": \"y\"\}\}"])
+            _ => self.one_of(["99999999999999999999", "[1, [\{\}]]", "\{\"id\": [null]\}", "\"\\u0000\"", "1e999"])
+
+    # an object with some of the fields of Decoded, in any order. the deepest ones go past
+    # the 128 levels that a document can have.
+    fn object() -> String:
+        if self.depth == 45:
+            return "\{\}"
+        self.depth += 1
+        mut items: List[String] := []
+        for i in 0..self.below(9):
+            key := self.one_of(["a", "b", "e", "id", "ok", "ratio", "k", "inner", "more", "i"])
+            name := if key == "id" and self.below(8) == 7: "\\u0069d" else: key
+            items.push(self.space() + "\"{name}\"" + self.space() + ":" + self.space() + self.value(key) + self.space())
+        self.depth -= 1
+        return "\{" + items.join(",") + "\}"
+
+# json.decode reads a document without nodes. what it makes has to be what the nodes give.
+fn check_json_decode(input: Bytes) -> String:
+    direct := json.decode[Decoded](input)
+    root := json.parse_bytes(input)
+    if root < 0:
+        return "/undecoded"
+    through_nodes := json.decode_object[Decoded](root)
+    assert_eq(direct.is_ok, through_nodes.is_ok)
+    if direct.is_err:
+        assert_eq(direct.err.message, through_nodes.err.message)
+        return "/" + err_sig(direct.err.message)
+    assert_eq(whole_text(direct.ok), whole_text(through_nodes.ok))
+    return "/decoded"
+
 fn run_json(input: Bytes) -> Outcome:
     text := as_text(input)
     scope := json.open_scope()
@@ -521,6 +631,9 @@ fn run_json(input: Bytes) -> Outcome:
         sig = sig + "/" + err_sig(decoded.err.message)
     else:
         sig = sig + "/scalars"
+    sig = sig + check_json_decode(input)
+    # changed bytes are seldom a document, so a document is made from them too
+    sig = sig + check_json_decode(b(Choices(input).object()))
     json.close_scope(scope)
     return outcome(sig)
 
@@ -804,6 +917,7 @@ fn seeds_for(target: String, scratch: String) -> List[Bytes]:
         out.push(b("{{\"a\": [1, 2.5e10, -3, true, false, null], \"b\": {{\"c\": \"d\\u00e9\\n\"}}, \"e\": \"\\ud83d\\ude00\"}}"))
         out.push(b("[[[[[[1]]]]], {{\"k\": [{{}}, []]}}]"))
         out.push(b("{{\"id\": 1, \"name\": \"x\", \"ok\": true, \"ratio\": 0.25}}"))
+        out.push(b("{{\"a\": [1.5, 2], \"k\": [[{{\"id\": 2}}], []], \"inner\": {{\"b\": {{\"x\": \"\\u00e9\", \"y\": \"é\"}}, \"inner\": null}}, \"more\": [{{}}]}}"))
     elif target == "protobuf":
         out.push(hex("08 96 01 12 07 74 65 73 74 69 6e 67 1a 03 08 96 01 22 04 03 8e 02 9e a7 05"))
         out.push(hex("0a 0c 0a 04 6e 61 6d 65 12 04 0a 02 08 01 25 00 00 80 3f 29 00 00 00 00 00 00 f0 3f"))
@@ -848,7 +962,7 @@ fn dict_for(target: String) -> List[Bytes]:
     elif target == "toml":
         words = [" = ", "\n", "[", "]", "[[", "]]", "{{", "}}", ",", ".", "\"", "'", "\"\"\"", "'''", "\\u", "\\U", "1e", "1e99999", "0x", "0o", "0b", "_", "inf", "nan", "1979-05-27T", "T00:00:00", "Z", "+"]
     elif target == "json":
-        words = ["{{", "}}", "[", "]", ",", ":", "\"", "\\u", "\\ud800", "true", "false", "null", "1e", "1e999999999", "-0", ".5", "[[[[[[[[", "{{\"a\":"]
+        words = ["{{", "}}", "[", "]", ",", ":", "\"", "\\u", "\\ud800", "true", "false", "null", "1e", "1e999999999", "-0", ".5", "[[[[[[[[", "{{\"a\":", "\"id\":", "\"k\":", "\"inner\":", "\"b\":", "99999999999999999999"]
     elif target == "regex":
         words = ["(", ")", "|", "*", "+", "?", "[", "]", "^", "$", ".", "\\d", "\\w", "\\s", "\\", "[^", "-", "(a*)*", "{{2,}}", chr(1)]
     elif target == "glob":

@@ -1,24 +1,10 @@
-# nested collection fields and map fields in a json decode target: the
-# shapes the nested filler builds in place, and the same documents read
-# through the node pool. valgrind-gated in MEMCHECK_CASES.
+# nested lists and maps in a json decode target. valgrind-gated in MEMCHECK_CASES.
 #
-# a `List[List[T]]` and a `Map[String, T]` field used to be refused at the
-# checker. now the filler builds them for any element the list filler
-# takes: a scalar, a struct, a list, a map, at any depth. a map is a
-# string-keyed map that owns its values, each member inserted before its
-# value's first byte is read, so the root owns the whole tree at every
-# moment and a failure anywhere releases it all; a repeated key has its
-# last value win and the first released at the insert. every good
-# document below is decoded through the direct decode (`fill`) and through
-# `json.parse` plus a hand walk over the node accessors (`walk`), and the
-# `same` line says the two agree byte for byte; maps print by sorted key,
-# since a map has no order. errors name the position by path: an element
-# by index (`cells[2][1]`), a map member by key (`scores.b`), a struct's
-# own error under its position (`rows.b: missing string field: label`). a
-# target with an optional field takes the node-pool path instead, where
-# the lowering walks the parsed nodes, and its messages are pinned beside
-# the filler's for the same documents. the depth bound is the parser's:
-# 128 levels, root at 1.
+# each good document is read twice: by json.decode (`fill`) and by json.parse
+# with a walk over the nodes (`walk`). the `same` line says that both agree byte
+# for byte. maps print by sorted key, since a map has no order. an error names
+# the position by its path: `cells[2][1]`, `scores.b`, `rows.b`. a repeated key
+# keeps its last value. a document may nest 128 levels deep, with the root at 1.
 
 import std.json as json
 import std.bytes as bytes
@@ -485,7 +471,7 @@ fn main() -> Int:
     # a map has no unknown keys: every member is a value of the map's type
     mixed_err("map_junk_member", mixed_doc("[]", obj(kv("s", "1") + "," + kv("junk", junk)), obj(""), obj(""), "[]"))
 
-    # errors through the filler: a wrong element in the inner list of the
+    # errors: a wrong element in the inner list of the
     # third outer element, an inner element of the wrong kind, an inner
     # list that is not a list, a struct missing a field in the third inner
     # list, a map's second value of the wrong type, a struct member missing

@@ -497,13 +497,6 @@ fn pith_map_new_tagged(key_type: i32, val_size: i64, val_tag: i32) -> PithMap {
     PithMap { ptr }
 }
 
-/// A string-keyed map that owns values of kind `val_tag`, as a handle: the
-/// map a typed json decode builds for a `Map[String, T]` field, whose value
-/// kind the spec names (`Primitive` for a map of ints, bools or floats).
-pub(crate) unsafe fn new_string_keyed_handle(val_tag: ListTypeTag) -> i64 {
-    pith_map_new_tagged(1, 8, val_tag as i32).ptr as i64
-}
-
 /// Clear all entries from map (test-only legacy pointer helper).
 #[cfg(test)]
 pub(super) unsafe fn pith_map_clear(map: *mut PithMap) {

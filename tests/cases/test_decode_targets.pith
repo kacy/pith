@@ -1,0 +1,142 @@
+# what a decoder can make: structs that hold themselves, instances of generic structs, and
+# defaults that call a function. each part of a struct has a function of its own.
+
+import decode_pkg.options as options
+import std.config as config
+import std.json as data
+import std.toml as toml
+import std.yaml as yaml
+
+mut made := 0
+
+fn new_id(prefix: String) -> String:
+    made += 1
+    return "{prefix}{made}"
+
+struct Comment:
+    pub author: String
+    pub replies: List[Comment] = []
+    pub parent: Comment?
+    pub labels: Map[String, Comment] = {}
+
+struct User:
+    pub name: String
+    pub id: String = new_id("u")
+    pub nick: String?
+
+struct Page[T]:
+    pub items: List[T]
+    pub first: T?
+    pub next: Int?
+
+struct Section:
+    pub title: String
+    pub inner: Section?
+
+# prints when it goes away, which no half-made value should
+struct Connection:
+    pub name: String
+    pub port: Int
+
+impl Drop for Connection:
+    fn drop():
+        print("drop {self.name.to_upper()} {self.port}")
+
+struct Server:
+    pub main: Connection
+    pub spare: List[Connection] = []
+    pub limit: Int
+
+# a program can have functions with the names of std's
+fn decode[T](input: T) -> T:
+    return input
+
+fn decode_fields[T](handle: T) -> T:
+    return handle
+
+fn read_object[T](target: T) -> T:
+    return target
+
+fn count(comment: Comment) -> Int:
+    mut n := 1
+    for reply in comment.replies:
+        n += count(reply)
+    for key, labelled in comment.labels:
+        n += count(labelled)
+    if let parent = comment.parent:
+        n += count(parent)
+    return n
+
+fn titles(section: Section) -> String:
+    if let inner = section.inner:
+        return section.title + "/" + titles(inner)
+    return section.title
+
+# the default of another module's struct calls that module's function
+fn next_id(prefix: String) -> String:
+    return "not {prefix}"
+
+fn load[T](text: String) -> T!data.JsonDecodeError:
+    return data.decode_text[T](text)
+
+fn json_text(text: String) -> String:
+    return text.replace("'", "\"").replace("<", "\{").replace(">", "\}")
+
+fn recursive():
+    print("-- a struct that holds itself")
+    text := json_text("<'author': 'a', 'replies': [<'author': 'b', 'parent': <'author': 'c'>>, <'author': 'd', 'labels': <'x': <'author': 'e'>>>]>")
+    comment := data.decode_text[Comment](text)
+    if comment.is_ok:
+        print("{comment.ok.author} {count(comment.ok)} {comment.ok.replies[0].parent}")
+    mut deep := json_text("<'author': 'x'>")
+    for depth in [30, 33]:
+        deep = json_text("<'author': 'x'>")
+        for i in 0..depth * 2 - 2:
+            deep = json_text("<'author': 'x', 'replies': [") + deep + "]}"
+        read := data.decode_text[Comment](deep)
+        print(if read.is_ok: "{count(read.ok)} deep" else: read.err.message)
+    wrong := data.decode_text[Comment](json_text("<'author': 'a', 'replies': [<'author': 'b', 'replies': [<'author': 1>]>]>"))
+    print(wrong.err.message)
+    for section in [toml.decode_text[Section]("title = 'a'\n[inner]\ntitle = 'b'\n[inner.inner]\ntitle = 'c'\n").ok, yaml.decode_text[Section]("title: a\ninner:\n  title: b\n").ok, config.decode[Section](config.from_map({"title": "a", "inner.title": "b"})).ok]:
+        print(titles(section))
+
+fn generic():
+    print("-- an instance of a generic struct")
+    page := data.decode_text[Page[User]](json_text("<'items': [<'name': 'x'>, <'name': 'y', 'id': 'own', 'nick': 'z'>], 'first': null, 'next': 2>"))
+    if page.is_ok:
+        for user in page.ok.items:
+            print("{user.name} {user.id} {user.nick}")
+        print("{page.ok.first == none} {page.ok.next}")
+    numbers := load[Page[Int]](json_text("<'items': [1, 2], 'first': 3>"))
+    if numbers.is_ok:
+        print("{numbers.ok.items} {numbers.ok.first} {numbers.ok.next}")
+
+fn defaults():
+    print("-- a default that calls a function")
+    for text in ["<'name': 'plain'>", "<'n\\u0061me': 'through nodes'>", "<'name': 'given', 'id': 'i'>"]:
+        user := data.decode_text[User](json_text(text))
+        if user.is_ok:
+            print("{user.ok.name} {user.ok.id}")
+    in_toml := toml.decode_text[User]("name = 'toml'")
+    in_yaml := yaml.decode_text[User]("name: yaml\nid: null")
+    in_config := config.decode[User](config.from_map({"name": "config"}))
+    if in_toml.is_ok and in_yaml.is_ok and in_config.is_ok:
+        print("{in_toml.ok.id} {in_yaml.ok.id} {in_config.ok.id}")
+    for text in ["<'name': 'x'>", "<'name': '\\u00e9', 'limits': <'most': 1>, 'id': 'own', 'tags': []>"]:
+        made := data.decode_text[options.Options](json_text(text))
+        if made.is_ok:
+            print("{made.ok.name} {made.ok.id} {made.ok.limits.most} {made.ok.tags} {next_id("x")}")
+
+fn dropped():
+    print("-- a Drop runs for a whole value only")
+    for text in ["<'port': 1>", "<'name': 'a', 'port': 'b'>", "<'name': 'a', 'port': 1>"]:
+        print("connection {data.decode_text[Connection](json_text(text)).is_ok}")
+    for text in ["<'main': <'port': 1>, 'limit': 2>", "<'main': <'name': 'b', 'port': 2>, 'spare': [<'name': 'c', 'port': 3>, <'name': 'd'>], 'limit': 3>", "<'main': <'name': 'e', 'port': 4>, 'limit': 5>"]:
+        print("server {data.decode_text[Server](json_text(text)).is_ok}")
+
+fn main():
+    print("{decode[Int](5)} {decode(User("a", "b", none)).name} {decode_fields("c")} {read_object(2.5)}")
+    recursive()
+    generic()
+    defaults()
+    dropped()

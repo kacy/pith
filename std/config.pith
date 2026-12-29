@@ -233,15 +233,34 @@ pub fn get_float_or(cfg: Config, key: String, fallback: Float) -> Float:
         return fallback
     return parsed.ok
 
+# the compiler writes the body of this one for a T (compiler/ir_decode_emit.pith). it calls
+# field_int, field_struct[T] and so on, by the types of T's fields.
+fn decode_fields[T](cfg: Config, prefix: String) -> T!ConfigError:
+    fail config_fail("not a section")
+
+fn field_exists(cfg: Config, prefix: String, name: String) -> Bool:
+    key := dotted_key(prefix, name)
+    return has(cfg, key) or has_prefix(cfg, key)
+
+fn field_string(cfg: Config, prefix: String, name: String) -> String!ConfigError:
+    return require(cfg, dotted_key(prefix, name))
+
+fn field_int(cfg: Config, prefix: String, name: String) -> Int!ConfigError:
+    return require_int(cfg, dotted_key(prefix, name))
+
+fn field_bool(cfg: Config, prefix: String, name: String) -> Bool!ConfigError:
+    return require_bool(cfg, dotted_key(prefix, name))
+
+fn field_struct[T](cfg: Config, prefix: String, name: String) -> T!ConfigError:
+    return decode_fields[T](cfg, dotted_key(prefix, name))
+
 ## decode a config into a concrete struct.
-## this is lowered by the compiler so structs do not need runtime reflection.
 pub fn decode[T](cfg: Config) -> T!ConfigError:
-    fail config_fail("config.decode requires compiler support")
+    return decode_fields[T](cfg, "")
 
 ## decode a config subtree into a concrete struct using dotted keys.
-## this is lowered by the compiler so structs do not need runtime reflection.
 pub fn decode_prefix[T](cfg: Config, prefix: String) -> T!ConfigError:
-    fail config_fail("config.decode_prefix requires compiler support")
+    return decode_fields[T](cfg, prefix)
 
 ## load a toml file and decode it into a concrete struct.
 pub fn from_toml_file_typed[T](file_path: String) -> T!ConfigError:

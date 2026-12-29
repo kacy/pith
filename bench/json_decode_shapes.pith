@@ -11,12 +11,10 @@
 # `Map[String, Small]` of `size` members (`map_struct`), and a pair of
 # four-field structs that differ only in two fields being Float (`float`)
 # or Int (`ints`), read against the same document layout so the float
-# path's per-decode cost sits beside the int path's. the flat shapes take
-# the decoder the compiler generates for the struct
-# (compiler/ir_json_fill_emit.pith), the nested shape the runtime's
-# nested fill (`pith_json_fill_struct_nested`), and the list and map
-# shapes the collection-aware form of it (`pith_json_fill_struct_lists`);
-# `list_walk` parses into the node pool first. `size` scales the string
+# path's per-decode cost sits beside the int path's. each shape is read by
+# the functions the compiler writes for its types
+# (compiler/ir_json_read_emit.pith); `list_walk` parses into the node pool
+# first. `size` scales the string
 # values of the flat shapes and the element count of the collections, so
 # a per-call cost can be read against the bytes it had to look at.
 #
@@ -263,7 +261,7 @@ fn list_walk_sum(doc: String) -> Int:
         item := json.decode_object[Small](json.array_get(arr, i)) catch Small(0 - 1, "", false)
         v = v + item.id + item.name.len()
         i = i + 1
-    json.pool_restore(mark, 0)
+    json.pool_restore(mark)
     return v
 
 fn list_scalar_sum(doc: Bytes) -> Int:

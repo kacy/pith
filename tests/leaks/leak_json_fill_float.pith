@@ -1,22 +1,9 @@
-# typed json decodes of structs with Float fields, over the lowerings
-# that fill one in place: the flat fill, the nested fill, and the
-# scalar-object path an optional Float? takes.
+# json.decode of structs with Float fields, flat, nested and optional.
 #
-# a float slot holds a bit pattern and owns nothing, so what this case
-# watches is everything around it: the strings minted into the same
-# struct, the scalar-object its path builds per decode, and the release
-# of a partly filled struct when a float is refused (a string in a float
-# field, a NaN literal, an exponent past the range) after strings were
-# minted. the scalar object used to be stranded whole, about a kilobyte
-# per decode of any struct with an optional or defaulted field, so the
-# Maybe rounds pin that release as well. a round also parses a float
-# document into the node pool inside a scope, since the parser's float
-# branch now goes through the runtime's conversion.
-#
-# the node-pool path (a nested struct beside an optional field) is left
-# out, as leak_json_fill_nested leaves it out: that path strands the
-# nested struct's string per decode on its own (#1142), about 32 bytes
-# a round, the same on the compiler before this change.
+# a Float owns nothing, so this case watches what is around it: the strings of the
+# same struct, and the release of a partly read struct when a float is refused (a
+# string in its place, a NaN literal, an exponent past the range). a round also
+# parses a document with floats into nodes inside a scope.
 import leakprobe as probe
 import std.json as json
 import std.bytes as bytes

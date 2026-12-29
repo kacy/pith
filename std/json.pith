@@ -18,6 +18,10 @@ import std.os.path as os_path
 import std.bits as bits
 from std.bytes import ByteBuffer
 
+extern "pith":
+    fn pith_string_new(length: Int) -> String
+    fn pith_string_copy(start: Pointer, length: Int) -> String
+
 JSON_FILE_CHUNK_SIZE := 4096
 JSON_MAX_FILE_BYTES := 268435456
 
@@ -26,13 +30,10 @@ JSON_MAX_FILE_BYTES := 268435456
 pub struct JsonScope:
     pub depth: Int
     pub node_mark: Int
-    pub array_mark: Int
 
 # saves enough parser state to roll back a speculative parse.
 pub struct JsonCheckpoint:
     pub next_node_id: Int
-    pub object_entry_len: Int
-    pub array_item_len: Int
 
 # shallow scalar fields from a json object. a number lands in `ints` when
 # it is written as an integer and in `floats` when it carries a fraction
@@ -637,18 +638,6 @@ fn json_float_of_text(text: String) -> JsonByteFloat:
         return JsonByteFloat(false, 0.0, 0)
     return JsonByteFloat(true, parsed.ok, 0)
 
-# read the number at `pos` as a float: the whole number, converted by
-# json_float_of_text. `next_pos` is the byte after it.
-fn json_byte_read_float(input: Bytes, pos: Int) -> JsonByteFloat:
-    end := json_byte_number_end(input, pos)
-    if end < 0:
-        return JsonByteFloat(false, 0.0, pos)
-    text := bytes.substring_utf8(input, pos, end)
-    if text.is_err:
-        return JsonByteFloat(false, 0.0, pos)
-    value := json_float_of_text(text.ok)
-    return JsonByteFloat(value.ok, value.value, end)
-
 fn json_byte_is_whitespace(value: Int) -> Bool:
     return value == 32 or value == 9 or value == 10 or value == 13
 
@@ -671,103 +660,102 @@ fn json_byte_skip_whitespace(input: Bytes, pos: Int) -> Int:
         i += 1
     return i
 
-# the byte at `position` in `text`, or -1 past the end.
-fn byte_at(text: String, position: Int) -> Int:
-    if position >= text.len():
+# the four hex digits at `at` as a number, or -1. all four are done at once, each in its byte
+# of a word: the word becomes digits, and is right if those are spelled the way it is.
+fn json_hex4(text: Pointer, at: Int, size: Int) -> Int:
+    if at + 4 > size:
         return -1
-    return ord(text[position])
+    word := unsafe text.load[UInt32](at).to_int()
+    # a letter has bit 6 set, and `a` to `f` end in the bits of 1 to 6
+    digits := bit_and(word, 0x0f0f0f0f) + bit_and(bit_shr(word, 6), 0x01010101) * 9
+    letters := bit_and(bit_shr(digits + 0x06060606, 4), 0x01010101)
+    spelled := digits + 0x30303030 + letters * 39
+    in_lower_case := bit_or(word, bit_and(bit_shr(word, 1), 0x20202020))
+    if spelled != in_lower_case or bit_and(digits, 0x10101010) != 0:
+        return -1
+    pairs := bit_and(digits * 16 + bit_shr(digits, 8), 0x00ff00ff)
+    return bit_and(pairs, 255) * 256 + bit_shr(pairs, 16)
 
-# the four hex digits at `at` in `text` as a code unit, or -1.
-fn json_text_hex4(text: String, at: Int) -> Int:
-    mut code := 0
-    mut d := 0
-    while d < 4:
-        digit := json_fill_hex_digit(byte_at(text, at + d))
-        if digit < 0:
-            return -1
-        code = code * 16 + digit
-        d += 1
-    return code
+# what the escape at `at`, which is a backslash, stands for: its code point times 16, plus
+# the length of the escape. -1 for one that rfc 8259 doesn't have. a surrogate pair is one
+# escape, and half a pair is none.
+fn json_escape(text: Pointer, at: Int, size: Int) -> Int:
+    if at + 1 >= size:
+        return -1
+    letter := unsafe text.load[UInt8](at + 1).to_int()
+    if letter != ord("u"):
+        code := match letter:
+            34 => 34
+            47 => 47
+            92 => 92
+            98 => 8
+            102 => 12
+            110 => 10
+            114 => 13
+            116 => 9
+            _ => return -1
+        return code * 16 + 2
+    code := json_hex4(text, at + 2, size)
+    if code < 0xD800 or code > 0xDFFF:
+        return if code < 0: -1 else: code * 16 + 6
+    low := json_hex4(text, at + 8, size)
+    follows := unsafe low >= 0 and text.load[UInt8](at + 6).to_int() == 92 and text.load[UInt8](at + 7).to_int() == ord("u")
+    if code > 0xDBFF or not follows or low < 0xDC00 or low > 0xDFFF:
+        return -1
+    return (0x10000 + (code - 0xD800) * 1024 + low - 0xDC00) * 16 + 12
 
-fn json_utf8_encode(code: Int) -> String:
+# the utf-8 of a code point in the low bytes of a word, and its length in the top byte
+fn json_utf8_word(code: Int) -> Int:
     if code < 0x80:
-        return chr(code)
+        return code + bit_shl(1, 56)
+    last := 0x80 + code % 64
     if code < 0x800:
-        return chr(0xC0 + code / 64) + chr(0x80 + code % 64)
+        return 0xC0 + code / 64 + last * 256 + bit_shl(2, 56)
+    third := 0x80 + code / 64 % 64
     if code < 0x10000:
-        return chr(0xE0 + code / 4096) + chr(0x80 + (code / 64) % 64) + chr(0x80 + code % 64)
-    return chr(0xF0 + code / 262144) + chr(0x80 + (code / 4096) % 64) + chr(0x80 + (code / 64) % 64) + chr(0x80 + code % 64)
+        return 0xE0 + code / 4096 + third * 256 + last * 65536 + bit_shl(3, 56)
+    return 0xF0 + code / 262144 + (0x80 + code / 4096 % 64) * 256 + third * 65536 + last * 16777216 + bit_shl(4, 56)
 
-# decode the escapes in a json string's raw content (the text between the
-# quotes). returns the decoded text and whether every escape was valid.
-# rfc 8259 escapes only; a \u surrogate pair combines into one code point.
-fn json_unescape_text(raw: String) -> (String, Bool):
-    first_bs := pith_cstring_index_of_from(raw, "\\", 0)
-    if first_bs < 0:
-        return (raw, true)
-    n := raw.len()
-    # collect unescaped runs and decoded escapes and join once at the end.
-    mut parts: List[String] := []
-    mut i := 0
-    mut bs := first_bs
-    while bs >= 0:
-        if bs > i:
-            parts.push(raw.substring(i, bs))
-        if bs + 1 >= n:
-            return ("", false)
-        eb := ord(raw[bs + 1])
-        if eb == 34:
-            parts.push("\"")
-            i = bs + 2
-        elif eb == 92:
-            parts.push("\\")
-            i = bs + 2
-        elif eb == 47:
-            parts.push("/")
-            i = bs + 2
-        elif eb == 98:
-            parts.push(chr(8))
-            i = bs + 2
-        elif eb == 102:
-            parts.push(chr(12))
-            i = bs + 2
-        elif eb == 110:
-            parts.push("\n")
-            i = bs + 2
-        elif eb == 114:
-            parts.push("\r")
-            i = bs + 2
-        elif eb == 116:
-            parts.push("\t")
-            i = bs + 2
-        elif eb == 117:
-            if bs + 5 >= n:
-                return ("", false)
-            mut code := json_text_hex4(raw, bs + 2)
-            if code < 0:
-                return ("", false)
-            i = bs + 6
-            # a high surrogate must be followed by \u and a low surrogate;
-            # the pair combines into one supplementary code point.
-            if code >= 0xD800 and code <= 0xDBFF:
-                if i + 5 >= n or ord(raw[i]) != 92 or ord(raw[i + 1]) != 117:
-                    return ("", false)
-                low := json_text_hex4(raw, i + 2)
-                if low < 0xDC00 or low > 0xDFFF:
-                    return ("", false)
-                code = 0x10000 + (code - 0xD800) * 1024 + (low - 0xDC00)
-                i = i + 6
-            elif code >= 0xDC00 and code <= 0xDFFF:
-                return ("", false)
-            parts.push(json_utf8_encode(code))
+# a word with a backslash in each byte, one with a 1 in each, and one with each top bit
+BACKSLASHES := 0x5C5C5C5C5C5C5C5C
+EACH_BYTE := 0x0101010101010101
+TOP_BITS := -9187201950435737472
+
+# decode the escapes in a json string's raw content (the text between the quotes). "" if one
+# isn't valid, which no text with an escape decodes to.
+fn json_unescape_text(raw: String) -> String:
+    if pith_cstring_index_of_from(raw, "\\", 0) < 0:
+        return raw
+    return json_unescape(raw.pointer(), raw.len())
+
+fn json_unescape(source: Pointer, size: Int) -> String:
+    # no escape is shorter than its text. a word more is room for writing whole words.
+    scratch := unsafe pith_string_new(size + 8)
+    target := scratch.pointer()
+    mut at := 0
+    mut length := 0
+    while at < size:
+        if unsafe source.load[UInt8](at).to_int() == 92:
+            escape := json_escape(source, at, size)
+            if escape < 0:
+                return ""
+            at += bit_and(escape, 15)
+            word := json_utf8_word(escape / 16)
+            unsafe target.store[Int](word, length)
+            length += bit_shr(word, 56)
+        elif at + 8 <= size:
+            word := unsafe source.load[Int](at)
+            unsafe target.store[Int](word, length)
+            others := bit_xor(word, BACKSLASHES)
+            found := bit_and(bit_and(others.wrapping_sub(EACH_BYTE), bit_not(others)), TOP_BITS)
+            run := if found == 0: 8 else: found.trailing_zeros() / 8
+            at += run
+            length += run
         else:
-            return ("", false)
-        if i >= n:
-            break
-        bs = pith_cstring_index_of_from(raw, "\\", i)
-    if i < n:
-        parts.push(raw.substring(i, n))
-    return (parts.join(""), true)
+            unsafe target.store[UInt8](source.load[UInt8](at), length)
+            at += 1
+            length += 1
+    return unsafe pith_string_copy(target, length)
 
 fn json_byte_read_string(input: Bytes, pos: Int) -> JsonByteString:
     n := input.len()
@@ -795,9 +783,7 @@ fn json_byte_read_string(input: Bytes, pos: Int) -> JsonByteString:
         if not had_escape:
             return JsonByteString(true, text.ok, i + 1)
         decoded := json_unescape_text(text.ok)
-        if not decoded.1:
-            return JsonByteString(false, "", i)
-        return JsonByteString(true, decoded.0, i + 1)
+        return JsonByteString(decoded != "", decoded, i + 1)
     return JsonByteString(false, "", i)
 
 fn json_byte_read_int(input: Bytes, pos: Int) -> JsonByteInt:
@@ -873,7 +859,7 @@ fn json_byte_find_field_value(input: Bytes, key: String) -> JsonByteFieldPos:
             found = true
             found_pos = pos
 
-        pos = fill_skip_value(input, pos)
+        pos = read_past(input, pos, 2)
         if pos < 0:
             return JsonByteFieldPos(false, false, pos)
         pos = json_byte_skip_whitespace(input, pos)
@@ -896,52 +882,6 @@ fn json_wrong_field_error(kind: String, key: String) -> JsonDecodeError:
 
 fn json_invalid_object_error() -> JsonDecodeError:
     return JsonDecodeError("invalid json object")
-
-fn json_scan_required_string_bytes(input: Bytes, key: String) -> String!JsonDecodeError:
-    found := json_byte_find_field_value(input, key)
-    if not found.ok:
-        fail json_invalid_object_error()
-    if not found.found:
-        fail json_missing_field_error("string", key)
-    value := json_byte_read_string(input, found.pos)
-    if not value.ok:
-        fail json_wrong_field_error("string", key)
-    return value.value
-
-fn json_scan_required_int_bytes(input: Bytes, key: String) -> Int!JsonDecodeError:
-    found := json_byte_find_field_value(input, key)
-    if not found.ok:
-        fail json_invalid_object_error()
-    if not found.found:
-        fail json_missing_field_error("int", key)
-    end := json_byte_number_end(input, found.pos)
-    value := json_byte_read_int(input, found.pos)
-    if not value.ok or value.next_pos != end:
-        fail json_wrong_field_error("int", key)
-    return value.value
-
-fn json_scan_required_float_bytes(input: Bytes, key: String) -> Float!JsonDecodeError:
-    found := json_byte_find_field_value(input, key)
-    if not found.ok:
-        fail json_invalid_object_error()
-    if not found.found:
-        fail json_missing_field_error("float", key)
-    value := json_byte_read_float(input, found.pos)
-    if not value.ok:
-        fail json_wrong_field_error("float", key)
-    return value.value
-
-fn json_scan_required_bool_bytes(input: Bytes, key: String) -> Bool!JsonDecodeError:
-    found := json_byte_find_field_value(input, key)
-    if not found.ok:
-        fail json_invalid_object_error()
-    if not found.found:
-        fail json_missing_field_error("bool", key)
-    if json_byte_match_literal(input, found.pos, "true"):
-        return true
-    if json_byte_match_literal(input, found.pos, "false"):
-        return false
-    fail json_wrong_field_error("bool", key)
 
 fn json_scalar_clear_key(result: JsonScalarObject, key: String):
     result.strings.remove(key)
@@ -1024,7 +964,7 @@ fn json_scan_object_scalars_bytes(input: Bytes) -> JsonScalarObject:
         if not handled and (b == 123 or b == 91):
             # a nested value under a key no scalar field reads: walked
             # past, and its key kept.
-            skipped := fill_skip_value(input, pos)
+            skipped := read_past(input, pos, 2)
             if skipped < 0:
                 return json_scalar_object(false)
             json_scalar_clear_key(result, key.value)
@@ -1106,10 +1046,9 @@ fn parse_key_in(pool: JsonPool, input: String, n: Int) -> String:
     if not had_escape:
         return raw
     decoded := json_unescape_text(raw)
-    if not decoded.1:
+    if decoded == "":
         pool.parser_error = true
-        return ""
-    return decoded.0
+    return decoded
 
 # Parses a JSON string value (double-quoted) starting at `pool.parser_position`
 fn parse_string_raw_in(pool: JsonPool, input: String, n: Int) -> String:
@@ -1144,10 +1083,9 @@ fn parse_string_raw_in(pool: JsonPool, input: String, n: Int) -> String:
     # once returned the escaped span as-is, so any string with a quote,
     # backslash or \u in it survived encode but came back wrong from parse.
     decoded := json_unescape_text(val)
-    if not decoded.1:
+    if decoded == "":
         pool.parser_error = true
-        return ""
-    return decoded.0
+    return decoded
 
 # json_byte_digits_end over text.
 fn json_text_digits_end(input: String, n: Int, start: Int) -> Int:
@@ -1551,10 +1489,9 @@ fn parse_key_bytes_in(pool: JsonPool, input: Bytes, n: Int) -> String:
     if not had_escape:
         return raw
     decoded := json_unescape_text(raw)
-    if not decoded.1:
+    if decoded == "":
         pool.parser_error = true
-        return ""
-    return decoded.0
+    return decoded
 
 # Parses a JSON string value directly from UTF-8 `Bytes` with inline 16-byte SIMD
 # scanning and strict per-string UTF-8 validation via `bytes.substring_utf8`.
@@ -1590,10 +1527,9 @@ fn parse_string_bytes_in(pool: JsonPool, input: Bytes, n: Int) -> String:
     if not had_escape:
         return val
     decoded := json_unescape_text(val)
-    if not decoded.1:
+    if decoded == "":
         pool.parser_error = true
-        return ""
-    return decoded.0
+    return decoded
 
 # Direct UTF-8 `Bytes` recursive value parser matching `parse_value_in` semantics
 # without copying the full input to a `String`.
@@ -1841,13 +1777,13 @@ fn json_parse(input: String) -> Int:
         truncate_strings(pool.scratch_obj_keys, scratch_obj_base)
         truncate_ints(pool.scratch_obj_vals, scratch_obj_base)
         # nothing can reach the nodes of a failed parse, so give them back
-        json_restore_to_in(pool, start_id, 0)
+        json_restore_to_in(pool, start_id)
         return -1
     # skip trailing whitespace and verify no garbage remains
     tail := skip_ws_from(input, n, pool.parser_position)
     pool.parser_position = tail
     if tail < n:
-        json_restore_to_in(pool, start_id, 0)
+        json_restore_to_in(pool, start_id)
         return -1
     return result
 
@@ -1865,12 +1801,12 @@ fn json_parse_bytes(input: Bytes) -> Int:
         truncate_ints(pool.scratch_arr_items, scratch_arr_base)
         truncate_strings(pool.scratch_obj_keys, scratch_obj_base)
         truncate_ints(pool.scratch_obj_vals, scratch_obj_base)
-        json_restore_to_in(pool, start_id, 0)
+        json_restore_to_in(pool, start_id)
         return -1
     tail := json_byte_skip_whitespace(input, pool.parser_position)
     pool.parser_position = tail
     if tail < n:
-        json_restore_to_in(pool, start_id, 0)
+        json_restore_to_in(pool, start_id)
         return -1
     return result
 
@@ -2026,105 +1962,10 @@ pub fn require_float(object: JsonScalarObject, key: String) -> Float!JsonDecodeE
         return object.ints[key].to_float()
     fail json_scalar_field_error(object, "float", key)
 
- # scans one required string field from object bytes without building a map.
-pub fn scan_required_string_bytes(input: Bytes, key: String) -> String!JsonDecodeError:
-    return json_scan_required_string_bytes(input, key)!
-
- # scans one required int field from object bytes without building a map.
-pub fn scan_required_int_bytes(input: Bytes, key: String) -> Int!JsonDecodeError:
-    return json_scan_required_int_bytes(input, key)!
-
- # scans one required bool field from object bytes without building a map.
-pub fn scan_required_bool_bytes(input: Bytes, key: String) -> Bool!JsonDecodeError:
-    return json_scan_required_bool_bytes(input, key)!
-
- # scans one required float field from object bytes without building a
- # map. any json number is taken, an integer widened (`3` reads 3.0);
- # `-0.0` keeps its sign, and an exponent past the type's range (`1e309`)
- # is a wrong-type error, as is anything that is not a number.
-pub fn scan_required_float_bytes(input: Bytes, key: String) -> Float!JsonDecodeError:
-    return json_scan_required_float_bytes(input, key)!
-
 # --- the generated flat decoder's helpers --------------------------------
 #
-# json.decode[T] of a flat struct of required scalars is a decoder the
-# compiler generates for T (compiler/ir_json_fill_emit.pith): it scans
-# the object, matches each key against T's field names and parses each
-# value straight into the struct. what it hands off are the cases that
-# are rare enough not to be worth generating: a value under a key T does
-# not name, and the error for a field that never arrived. the grammar
-# these step over is the node parser's, as the decoder's always was.
-
-# the depth past which a nested value under a stray key is refused; the
-# node parser's MAX_PARSE_DEPTH, with the root object at depth 1.
-FILL_MAX_DEPTH := 128
-
-fn json_fill_hex_digit(b: Int) -> Int:
-    if b >= 48 and b <= 57:
-        return b - 48
-    if b >= 97 and b <= 102:
-        return b - 87
-    if b >= 65 and b <= 70:
-        return b - 55
-    return -1
-
-# the four hex digits at `at` as a code unit, or -1.
-fn json_fill_hex4(input: Bytes, at: Int) -> Int:
-    mut code := 0
-    mut d := 0
-    while d < 4:
-        digit := json_fill_hex_digit(input[at + d])
-        if digit < 0:
-            return -1
-        code = code * 16 + digit
-        d += 1
-    return code
-
-# whether the raw string content `input[start..end]` decodes: every
-# escape is one json_unescape_text takes, a surrogate pair complete.
-fn json_fill_escapes_valid(input: Bytes, start: Int, end: Int) -> Bool:
-    mut i := start
-    while i < end:
-        while i + 16 <= end:
-            m := bytes.mask_eq16(input, i, 92)
-            if m != 0:
-                i += m.trailing_zeros()
-                break
-            i += 16
-        if i >= end:
-            break
-        if input[i] != 92:
-            i += 1
-            continue
-        if i + 1 >= end:
-            return false
-        c := input[i + 1]
-        if c == 34 or c == 92 or c == 47 or c == 98 or c == 102 or c == 110 or c == 114 or c == 116:
-            i = i + 2
-            continue
-        if c != 117:
-            return false
-        if i + 5 >= end:
-            return false
-        code := json_fill_hex4(input, i + 2)
-        if code < 0:
-            return false
-        i = i + 6
-        if code >= 55296 and code <= 56319:
-            if i + 5 >= end or input[i] != 92 or input[i + 1] != 117:
-                return false
-            low := json_fill_hex4(input, i + 2)
-            if low < 56320 or low > 57343:
-                return false
-            i = i + 6
-        elif code >= 56320 and code <= 57343:
-            return false
-    return true
-
-# the parser's string branch for a string nobody keeps, whose opening quote
-# is at `pos`: the index after its closing quote, or the stop where it is
-# malformed. a bad escape stops after the closing quote, as in the parser.
-fn json_fill_skip_string(input: Bytes, pos: Int) -> Int:
+# the index after the string at `pos`, or -1 if it isn't valid. nobody keeps its text.
+fn json_skip_string(input: Bytes, pos: Int) -> Int:
     n := input.len()
     start := pos + 1
     mut had_escape := false
@@ -2143,48 +1984,28 @@ fn json_fill_skip_string(input: Bytes, pos: Int) -> Int:
             i += 1
             continue
         if b == 34:
-            if has_non_ascii:
-                utf8_res := bytes.substring_utf8(input, start, i)
-                if utf8_res.is_err:
-                    return json_stop_at(i + 1)
-            if had_escape and not json_fill_escapes_valid(input, start, i):
-                return json_stop_at(i + 1)
+            if (had_escape or has_non_ascii) and read_marked_text(input, start, i) == "":
+                return -1
             return i + 1
         if b < 32:
-            return json_stop_at(i)
+            return -1
         had_escape = true
         i += 2
-    return json_stop_at(n)
+    return -1
 
-# the parser's number branch: the byte after the number at `pos`, or the stop
-# where it is malformed or, for an integer outside Int's range, after its
-# digits. a number with a fraction or an exponent is a float and has no bound.
-fn json_fill_skip_number(input: Bytes, pos: Int) -> Int:
-    end := json_byte_number_end(input, pos)
-    # 18 digits always fit
-    if end < 0 or end - pos <= 18:
-        return end
-    for i in pos..end:
-        if input[i] == 46 or input[i] == 101 or input[i] == 69:
-            return end
-    if not json_byte_read_int(input, pos).ok:
-        return json_stop_at(end)
-    return end
-
-# the parser's value grammar for a value nobody keeps, at nesting level
-# `depth`: every comma and colon is required, an array or object must be
-# closed, and a comma before the closer is refused. a value nested too deep
-# stops where it starts.
-fn json_fill_skip_nested(input: Bytes, pos: Int, depth: Int) -> Int:
+# the index after the value at `pos`, or a negative number if it isn't valid. nobody keeps
+# the value, so an integer that Int doesn't hold is fine. `depth` counts the value and what
+# it's in.
+fn read_past(input: Bytes, pos: Int, depth: Int) -> Int:
     n := input.len()
-    if depth > FILL_MAX_DEPTH:
-        return json_stop_at(pos)
+    if depth > MAX_PARSE_DEPTH:
+        return -1
     mut i := json_byte_skip_whitespace(input, pos)
     if i >= n:
-        return json_stop_at(n)
+        return -1
     b := input[i]
     if b == 34:
-        return json_fill_skip_string(input, i)
+        return json_skip_string(input, i)
     if json_byte_match_literal(input, i, "true") or json_byte_match_literal(input, i, "null"):
         return i + 4
     if json_byte_match_literal(input, i, "false"):
@@ -2197,139 +2018,223 @@ fn json_fill_skip_nested(input: Bytes, pos: Int, depth: Int) -> Int:
         while true:
             if b == 123:
                 if i >= n or input[i] != 34:
-                    return json_stop_at(i)
-                i = json_fill_skip_string(input, i)
+                    return -1
+                i = json_skip_string(input, i)
                 if i < 0:
-                    return i
+                    return -1
                 i = json_byte_skip_whitespace(input, i)
                 if i >= n or input[i] != 58:
-                    return json_stop_at(i)
+                    return -1
                 i += 1
-            i = json_fill_skip_nested(input, i, depth + 1)
+            i = read_past(input, i, depth + 1)
             if i < 0:
-                return i
+                return -1
             i = json_byte_skip_whitespace(input, i)
             if i < n and input[i] == close:
                 return i + 1
             if i >= n or input[i] != 44:
-                return json_stop_at(i)
+                return -1
             i = json_byte_skip_whitespace(input, i + 1)
-    if json_byte_is_digit(b) or b == 45:
-        return json_fill_skip_number(input, i)
-    return json_stop_at(i)
+    return json_byte_number_end(input, i)
 
-## The index after the value at `pos` under a key the reader does not want,
-## or a negative number when it is malformed. The grammar is the node
-## parser's, with one difference: an integer of any size is taken here, but
-## not inside an array or an object. The generated flat decoder calls this
-## for a key its target does not name.
-pub fn fill_skip_value(input: Bytes, pos: Int) -> Int:
-    if pos < 0 or pos >= input.len():
-        return -1
-    b := input[pos]
-    if b == 45 or (b >= 48 and b <= 57):
-        return json_byte_number_end(input, pos)
-    # depth 2: the value sits inside the root object, which is depth 1
-    return json_fill_skip_nested(input, pos, 2)
+# the text of a string that has an escape or a byte past ascii in it, or "" if it isn't valid.
+fn read_marked_text(input: Bytes, start: Int, end: Int) -> String:
+    size := end - start
+    source := unsafe input.pointer().offset(start)
+    if json_is_ascii(source, size):
+        return json_unescape(source, size)
+    text := bytes.substring_utf8(input, start, end)
+    return if text.is_err: "" else: json_unescape_text(text.ok)
 
-## The error the generated flat decoder returns when the field `name`
-## never arrived. Called only by compiler-generated code.
-pub fn fill_missing_error(name: String) -> JsonDecodeError:
-    return JsonDecodeError("missing json field: " + name)
+fn json_is_ascii(text: Pointer, size: Int) -> Bool:
+    mut at := 0
+    while at + 8 <= size:
+        if bit_and(unsafe text.load[Int](at), TOP_BITS) != 0:
+            return false
+        at += 8
+    while at < size:
+        if unsafe text.load[UInt8](at).to_int() > 127:
+            return false
+        at += 1
+    return true
 
-# the kind of the value whose text is `input[start..end]`, which the skippers
-# have checked.
-fn json_byte_kind(input: Bytes, start: Int, end: Int) -> JsonKind:
-    b := input[start]
-    if b == 123:
-        return JsonKind.Object
-    if b == 91:
-        return JsonKind.Array
-    if b == 34:
-        return JsonKind.String
-    if b == 116 or b == 102:
-        return JsonKind.Bool
-    if b == 110:
-        return JsonKind.Null
-    if json_byte_read_int(input, start).next_pos == end:
-        return JsonKind.Int
-    return JsonKind.Float
+# the compiler writes the bodies of these for a T (compiler/ir_json_read_emit.pith). they
+# read a value straight from the input, without nodes, and return the index after it, or -1
+# for what they refuse.
+fn read_object[T](input: Bytes, start: Int, size: Int, pos: Int, depth: Int, target: T) -> Int:
+    return -1
 
-## The error the generated flat decoder returns when it stops at byte
-## `pos` of `input`. The decoder does not know why it stopped, so the
-## document is read again here, off the path a well-formed one takes, and
-## without building nodes for it: input that is not json is invalid at the
-## byte the reader stopped at (for a document cut off at the end, its
-## length), and a root that is not an object says what it is. A document the
-## decoder refuses for another reason, such as a value of the wrong type for
-## its field, is an invalid object at the byte the decoder stopped at.
-## Called only by compiler-generated code.
-pub fn fill_malformed_error(input: Bytes, pos: Int) -> JsonDecodeError:
-    text := bytes.decode_utf8(input)
-    if text.is_err:
-        return JsonDecodeError("invalid json: " + text.err.message)
-    end := json_fill_skip_nested(input, 0, 1)
-    if end < 0:
-        return JsonDecodeError("invalid json at byte {json_stop_at(end)}")
-    tail := json_byte_skip_whitespace(input, end)
-    if tail < input.len():
-        return JsonDecodeError("invalid json at byte {tail}")
-    kind := json_byte_kind(input, json_byte_skip_whitespace(input, 0), end)
-    if kind != JsonKind.Object:
-        return JsonDecodeError("expected a json object, got {kind.name()}")
-    return JsonDecodeError("invalid json object at byte {pos}")
+fn read_array[T](input: Bytes, start: Int, size: Int, pos: Int, depth: Int, target: List[T]) -> Int:
+    return -1
 
- # decodes json object bytes into a concrete struct.
- # this is lowered by the compiler so structs do not need runtime reflection.
+fn read_members[T](input: Bytes, start: Int, size: Int, pos: Int, depth: Int, target: Map[String, T]) -> Int:
+    return -1
+
+fn read_nodes[T](input: Bytes) -> T!JsonDecodeError:
+    mark := pool_mark_node_id()
+    defer pool_restore(mark)
+    return decode_object[T](parse_bytes_required(input)!)!
+
+# the compiler writes the body of this one for a T too (compiler/ir_decode_emit.pith). it
+# calls field_int, field_list[T] and so on, by the types of T's fields.
+fn decode_fields[T](handle: Int) -> T!JsonDecodeError:
+    fail json_invalid_object_error()
+
+fn field_exists(handle: Int, key: String) -> Bool:
+    return object_has_value(handle, key)
+
+fn field_string(handle: Int, key: String) -> String!JsonDecodeError:
+    return object_require_string(handle, key)
+
+fn field_int(handle: Int, key: String) -> Int!JsonDecodeError:
+    return object_require_int(handle, key)
+
+fn field_bool(handle: Int, key: String) -> Bool!JsonDecodeError:
+    return object_require_bool(handle, key)
+
+fn field_float(handle: Int, key: String) -> Float!JsonDecodeError:
+    return object_require_float(handle, key)
+
+fn field_struct[T](handle: Int, key: String) -> T!JsonDecodeError:
+    return decode_fields[T](object_require_object(handle, key)!)
+
+fn field_list[T](handle: Int, key: String) -> List[T]!JsonDecodeError:
+    return node_elements[T](object_require_array(handle, key)!, key)
+
+fn field_map[T](handle: Int, key: String) -> Map[String, T]!JsonDecodeError:
+    return node_members[T](object_require_map(handle, key)!, key)
+
+fn node_elements[T](array: Int, path: String) -> List[T]!JsonDecodeError:
+    mut out: List[T] := []
+    for i in 0..array_len(array):
+        out.push(node_value[T](array_get(array, i), path, i)!)
+    return out
+
+fn node_members[T](object: Int, path: String) -> Map[String, T]!JsonDecodeError:
+    mut out: Map[String, T] := {}
+    for i in 0..object_member_count(object):
+        key := object_member_key(object, i)
+        out.insert(key, node_value[T](object_get(object, key), path + "." + key, -1)!)
+    return out
+
+# an element of a list or a map. the compiler writes the body, a call of node_int, node_list[T]
+# or another of the functions below. the element is at `path`, or for an index of 0 or more
+# that one in the list at `path`. only an error needs to spell that out.
+fn node_value[T](node: Int, path: String, index: Int) -> T!JsonDecodeError:
+    fail node_error("", path, index)
+
+fn node_path(path: String, index: Int) -> String:
+    if index < 0:
+        return path
+    return "{path}[{index}]"
+
+fn node_error(kind: String, path: String, index: Int) -> JsonDecodeError:
+    return JsonDecodeError("expected {kind} element: {node_path(path, index)}")
+
+fn node_string(node: Int, path: String, index: Int) -> String!JsonDecodeError:
+    pool := json_pool
+    slot := node_slot_in(pool, node)
+    if slot >= 0 and pool.node_kinds[slot] == JsonKind.String:
+        return pool.node_strings[pool.node_payloads[slot]]
+    fail node_error("string", path, index)
+
+fn node_int(node: Int, path: String, index: Int) -> Int!JsonDecodeError:
+    pool := json_pool
+    slot := node_slot_in(pool, node)
+    if slot >= 0 and pool.node_kinds[slot] == JsonKind.Int:
+        return pool.node_payloads[slot]
+    fail node_error("int", path, index)
+
+fn node_bool(node: Int, path: String, index: Int) -> Bool!JsonDecodeError:
+    pool := json_pool
+    slot := node_slot_in(pool, node)
+    if slot >= 0 and pool.node_kinds[slot] == JsonKind.Bool:
+        return pool.node_payloads[slot] != 0
+    fail node_error("bool", path, index)
+
+fn node_float(node: Int, path: String, index: Int) -> Float!JsonDecodeError:
+    pool := json_pool
+    slot := node_slot_in(pool, node)
+    if slot >= 0:
+        kind := pool.node_kinds[slot]
+        if kind == JsonKind.Float:
+            return float_from_bits(pool.node_payloads[slot])
+        if kind == JsonKind.Int:
+            return pool.node_payloads[slot].to_float()
+    fail node_error("float", path, index)
+
+fn node_struct[T](node: Int, path: String, index: Int) -> T!JsonDecodeError:
+    if not handle_has_type_in(json_pool, node, JsonKind.Object):
+        fail node_error("object", path, index)
+    made := decode_fields[T](node)
+    if made.is_err:
+        fail JsonDecodeError("{node_path(path, index)}: {made.err.message}")
+    return made.ok
+
+fn node_list[T](node: Int, path: String, index: Int) -> List[T]!JsonDecodeError:
+    if not handle_has_type_in(json_pool, node, JsonKind.Array):
+        fail node_error("list", path, index)
+    return node_elements[T](node, node_path(path, index))
+
+fn node_map[T](node: Int, path: String, index: Int) -> Map[String, T]!JsonDecodeError:
+    if not handle_has_type_in(json_pool, node, JsonKind.Object):
+        fail node_error("map", path, index)
+    return node_members[T](node, node_path(path, index))
+
+## decode json object bytes into a concrete struct. the compiler writes the body for a T
+## (compiler/ir_json_read_emit.pith): it calls read_object[T], and read_nodes[T] for a
+## document that read_object refuses.
 pub fn decode[T](input: Bytes) -> T!JsonDecodeError:
-    fail JsonDecodeError("json.decode requires compiler support")
+    return read_nodes[T](input)
 
- # decodes json object text into a concrete struct.
- # this is lowered by the compiler so structs do not need runtime reflection.
+## decodes json object text into a concrete struct.
 pub fn decode_text[T](input: String) -> T!JsonDecodeError:
-    fail JsonDecodeError("json.decode_text requires compiler support")
+    return decode[T](bytes.from_string_utf8(input))
 
 ## Parse JSON bytes and fail if the input is invalid.
 pub fn parse_bytes_required(input: Bytes) -> Int!JsonDecodeError:
     root := json_parse_bytes(input)
     if root < 0:
-        text := bytes.decode_utf8(input)
-        if text.is_err:
-            fail JsonDecodeError(text.err.message)
+        if bytes.decode_utf8(input).is_err:
+            fail JsonDecodeError("invalid json: the text is not utf-8")
         fail JsonDecodeError("invalid json at byte {json_pool.parser_position}")
     return root
 
- # decodes a parsed json object handle into a concrete struct.
- # this is lowered by the compiler so structs do not need runtime reflection.
+## decodes a parsed json object handle into a concrete struct.
 pub fn decode_object[T](handle: Int) -> T!JsonDecodeError:
-    fail JsonDecodeError("json.decode_object requires compiler support")
+    return decode_fields[T](require_object_handle(handle)!)
 
- # decodes a nested json object selected by a dotted path.
+## decodes a nested json object selected by a dotted path.
 pub fn decode_path[T](handle: Int, dotted_path: String) -> T!JsonDecodeError:
     mut current := require_object_handle(handle)!
     for part in dotted_path.split("."):
         if part == "":
             continue
         current = object_require_object(current, part)!
-    return decode_object[T](current)!
+    return decode_fields[T](current)
 
- # parses json text and decodes a nested object selected by a dotted path.
+## parses json text and decodes a nested object selected by a dotted path.
 pub fn decode_text_path[T](input: String, dotted_path: String) -> T!JsonDecodeError:
-    mark := pool_mark_node_id()
-    defer pool_restore(mark, 0)
-    return decode_path[T](parse(input), dotted_path)!
+    return decode_bytes_path[T](bytes.from_string_utf8(input), dotted_path)
 
-# loads a json file and decodes it into a concrete struct.
+fn decode_bytes_path[T](input: Bytes, dotted_path: String) -> T!JsonDecodeError:
+    mark := pool_mark_node_id()
+    defer pool_restore(mark)
+    return decode_path[T](parse_bytes_required(input)!, dotted_path)!
+
+## loads a json file and decodes it into a concrete struct.
 pub fn decode_file[T](file_path: String) -> T!JsonDecodeError:
-    mark := pool_mark_node_id()
-    defer pool_restore(mark, 0)
-    return decode_object[T](parse_file(file_path))!
+    return decode[T](json_file_bytes(file_path)!)
 
-# loads a json file and decodes a nested object selected by a dotted path.
+## loads a json file and decodes a nested object selected by a dotted path.
 pub fn decode_file_path[T](file_path: String, dotted_path: String) -> T!JsonDecodeError:
-    mark := pool_mark_node_id()
-    defer pool_restore(mark, 0)
-    return decode_path[T](parse_file(file_path), dotted_path)!
+    return decode_bytes_path[T](json_file_bytes(file_path)!, dotted_path)
+
+fn json_file_bytes(path: String) -> Bytes!JsonDecodeError:
+    data := json_read_file_bytes_chunked(path, 65536)
+    if data.is_err:
+        fail JsonDecodeError("could not read json file: " + path)
+    return data.ok
 
 # opens a node-pool scope. every node parsed between here and the matching
 # close_scope() is reclaimed when the scope closes, so a task that parses one
@@ -2347,7 +2252,7 @@ pub fn open_scope() -> JsonScope:
     pool := json_pool
     depth := pool.open_scope_depth + 1
     pool.open_scope_depth = depth
-    return JsonScope(depth, pool.next_node_id, 0)
+    return JsonScope(depth, pool.next_node_id)
 
 # closes a scope opened by open_scope() and reclaims the nodes parsed inside it.
 #
@@ -2361,7 +2266,7 @@ pub fn close_scope(scope: JsonScope):
     pool := json_pool
     if scope.depth > pool.open_scope_depth:
         return
-    json_restore_to_in(pool, scope.node_mark, scope.array_mark)
+    json_restore_to_in(pool, scope.node_mark)
     pool.open_scope_depth = scope.depth - 1
 
 # how many nodes the pool currently holds. useful for asserting in a test that
@@ -2374,23 +2279,23 @@ pub fn checkpoint() -> JsonCheckpoint:
     return json_checkpoint()
 
 fn json_checkpoint() -> JsonCheckpoint:
-    return JsonCheckpoint(json_pool.next_node_id, 0, 0)
+    return JsonCheckpoint(json_pool.next_node_id)
 
  # restores parser state captured by checkpoint().
 pub fn restore(mark: JsonCheckpoint):
     json_restore(mark)
 
 fn json_restore(mark: JsonCheckpoint):
-    json_restore_to_in(json_pool, mark.next_node_id, mark.array_item_len)
+    json_restore_to_in(json_pool, mark.next_node_id)
 
-# reclaims every node allocated since the (node_id, array_len) mark. this is
+# reclaims every node allocated since the mark. this is
 # the integer-based core so a caller can roll the pool back without first
 # building a checkpoint struct.
 #
 # the id counter is deliberately left where it is. an inner reclaim can already
 # have dropped part of the range, and a repeated restore to the same mark finds
 # nothing past it and does nothing.
-fn json_restore_to_in(pool: JsonPool, node_id_mark: Int, array_len_mark: Int):
+fn json_restore_to_in(pool: JsonPool, node_id_mark: Int):
     # find the first slot whose id is at or past the mark, dropping the
     # segments that lie wholly past it
     live := pool.node_kinds.len()
@@ -2507,28 +2412,14 @@ fn json_restore_to_in(pool: JsonPool, node_id_mark: Int, array_len_mark: Int):
     truncate_kinds(pool.node_kinds, cut)
     truncate_ints(pool.node_payloads, cut)
 
-# the typed decoders (decode[T], decode_text[T], ...) own the parse that fills
-# the node pool, then copy scalars and strings out into a concrete struct. once
-# that struct is materialized the nodes are dead, so the compiler brackets the
-# lowered decode body with a mark taken here and a pool_restore() on every exit.
-# the two calls below return the mark as plain ints so the bracket costs no
-# per-decode allocation of its own.
-
-# node-pool position a compiler-lowered typed decode rolls back to.
+## where the node pool is now, for pool_restore. it costs less than a scope.
 pub fn pool_mark_node_id() -> Int:
     return json_pool.next_node_id
 
-# retained for the compiler's decode-lowering ABI: it still passes this mark
-# to pool_restore, but arrays now reclaim per node (clear_array_entries in
-# json_restore_to), so the value is vestigial and reclaim ignores it.
-pub fn pool_mark_array_len() -> Int:
-    return 0
-
-# reclaims the pool nodes a compiler-lowered typed decode allocated. safe once
-# the concrete struct is built: its string fields are independent heap copies
-# taken out of node_strings, not references back into the pool.
-pub fn pool_restore(node_id_mark: Int, array_len_mark: Int):
-    json_restore_to_in(json_pool, node_id_mark, array_len_mark)
+## give back the nodes that are newer than the mark. a value that was read out of them
+## is a copy and stays.
+pub fn pool_restore(node_id_mark: Int):
+    json_restore_to_in(json_pool, node_id_mark)
 
 # ===============================================================
 # Public API — Type and Value Accessors
@@ -2678,7 +2569,10 @@ pub fn object_has_value(handle: Int, key: String) -> Bool:
 pub fn require_object_handle(handle: Int) -> Int!JsonDecodeError:
     if handle_has_type_in(json_pool, handle, JsonKind.Object):
         return handle
-    fail json_invalid_object_error()
+    kind := json_type_of(handle)
+    if kind == "invalid":
+        fail json_invalid_object_error()
+    fail JsonDecodeError("expected a json object, got " + kind)
 
 fn object_get_string_in(pool: JsonPool, handle: Int, key: String) -> String:
     value := json_object_get_in(pool, handle, key)
@@ -2864,122 +2758,11 @@ pub fn object_require_array(handle: Int, key: String) -> Int!JsonDecodeError:
         fail json_missing_field_error("list", key)
     fail json_wrong_field_error("list", key)
 
-# the error for an array element of the wrong kind, naming the element's
-# position under its field: "expected int element: xs[2]". the same text
-# the typed filler produces for the same document, so a struct decoded
-# through the node pool and one filled in place report alike.
-fn json_element_error(kind: String, key: String, index: Int) -> JsonDecodeError:
-    return JsonDecodeError("expected " + kind + " element: " + key + "[" + index.to_string() + "]")
-
-# the error a struct element's own decode reported, placed under the
-# element's position: "rows[1]: missing string field: name". the typed
-# decode lowering calls this for a `List[T]` field of structs on the
-# node-pool path, once decode_object has failed on element `index`.
-pub fn element_decode_error(key: String, index: Int, err: JsonDecodeError) -> JsonDecodeError:
-    return JsonDecodeError(key + "[" + index.to_string() + "]: " + err.message)
-
-# element `index` of the array `arr`, which must be an object: the
-# handle to decode, or "expected object element: rows[2]" for anything
-# else. the typed decode lowering calls this per element of a `List[T]`
-# field of structs on the node-pool path, before decode_object.
-pub fn require_object_element(arr: Int, key: String, index: Int) -> Int!JsonDecodeError:
-    pool := json_pool
-    elem := json_array_get_in(pool, arr, index)
-    if handle_has_type_in(pool, elem, JsonKind.Object):
-        return elem
-    fail json_element_error("object", key, index)
-
-# gets a required array of ints by key from an object, as a List[Int].
-# an element that is not an integer (a float, a string, null) is the
-# error json_element_error describes. the accessor a typed decode uses
-# for a `List[Int]` field when the target takes the node-pool path.
-pub fn object_require_int_list(handle: Int, key: String) -> List[Int]!JsonDecodeError:
-    pool := json_pool
-    arr := json_object_get_in(pool, handle, key)
-    if not handle_has_type_in(pool, arr, JsonKind.Array):
-        if arr < 0:
-            fail json_missing_field_error("list", key)
-        fail json_wrong_field_error("list", key)
-    mut out: List[Int] := []
-    n := json_array_len_in(pool, arr)
-    for i in 0..n:
-        elem := json_array_get_in(pool, arr, i)
-        eslot := node_slot_in(pool, elem)
-        if eslot < 0 or pool.node_kinds[eslot] != JsonKind.Int:
-            fail json_element_error("int", key, i)
-        out.push(pool.node_payloads[eslot])
-    return out
-
-# gets a required array of strings by key from an object, as a
-# List[String]; an element of any other kind is an error.
-pub fn object_require_string_list(handle: Int, key: String) -> List[String]!JsonDecodeError:
-    pool := json_pool
-    arr := json_object_get_in(pool, handle, key)
-    if not handle_has_type_in(pool, arr, JsonKind.Array):
-        if arr < 0:
-            fail json_missing_field_error("list", key)
-        fail json_wrong_field_error("list", key)
-    mut out: List[String] := []
-    n := json_array_len_in(pool, arr)
-    for i in 0..n:
-        elem := json_array_get_in(pool, arr, i)
-        eslot := node_slot_in(pool, elem)
-        if eslot < 0 or pool.node_kinds[eslot] != JsonKind.String:
-            fail json_element_error("string", key, i)
-        out.push(pool.node_strings[pool.node_payloads[eslot]])
-    return out
-
-# gets a required array of bools by key from an object, as a List[Bool];
-# an element of any other kind is an error.
-pub fn object_require_bool_list(handle: Int, key: String) -> List[Bool]!JsonDecodeError:
-    pool := json_pool
-    arr := json_object_get_in(pool, handle, key)
-    if not handle_has_type_in(pool, arr, JsonKind.Array):
-        if arr < 0:
-            fail json_missing_field_error("list", key)
-        fail json_wrong_field_error("list", key)
-    mut out: List[Bool] := []
-    n := json_array_len_in(pool, arr)
-    for i in 0..n:
-        elem := json_array_get_in(pool, arr, i)
-        eslot := node_slot_in(pool, elem)
-        if eslot < 0 or pool.node_kinds[eslot] != JsonKind.Bool:
-            fail json_element_error("bool", key, i)
-        out.push(pool.node_payloads[eslot] != 0)
-    return out
-
-# gets a required array of numbers by key from an object, as a
-# List[Float]. an element the parser typed as an int widens (`3` reads
-# 3.0), the way a `Float` field does; any other kind is an error.
-pub fn object_require_float_list(handle: Int, key: String) -> List[Float]!JsonDecodeError:
-    pool := json_pool
-    arr := json_object_get_in(pool, handle, key)
-    if not handle_has_type_in(pool, arr, JsonKind.Array):
-        if arr < 0:
-            fail json_missing_field_error("list", key)
-        fail json_wrong_field_error("list", key)
-    mut out: List[Float] := []
-    n := json_array_len_in(pool, arr)
-    for i in 0..n:
-        elem := json_array_get_in(pool, arr, i)
-        eslot := node_slot_in(pool, elem)
-        if eslot >= 0:
-            ekind := pool.node_kinds[eslot]
-            if ekind == JsonKind.Float:
-                out.push(float_from_bits(pool.node_payloads[eslot]))
-                continue
-            if ekind == JsonKind.Int:
-                out.push(pool.node_payloads[eslot].to_float())
-                continue
-        fail json_element_error("float", key, i)
-    return out
-
 # gets a required object handle by key from an object, for a
 # `Map[String, T]` field: "missing map field: scores" when the key is
 # absent, "expected map field: scores" when it holds anything but an
-# object. the typed decode lowering calls this for a map field on the
-# node-pool path, then reads the members through object_member_count,
-# object_member_key and object_get.
+# object. object_member_count, object_member_key and object_get read its
+# members.
 pub fn object_require_map(handle: Int, key: String) -> Int!JsonDecodeError:
     pool := json_pool
     value := json_object_get_in(pool, handle, key)
@@ -3024,88 +2807,6 @@ pub fn object_member_key(handle: Int, index: Int) -> String:
     if index >= keys.len():
         return ""
     return keys[index]
-
-# the error for a value that is not of its kind, at a path that already
-# names its position: "expected int element: grid[1][3]", "expected
-# string element: scores.bob". the same text the typed filler produces
-# for the same document.
-fn json_kind_error_at(kind: String, path: String) -> JsonDecodeError:
-    return JsonDecodeError("expected " + kind + " element: " + path)
-
-# the node at `path`, which must be an int: its value, or the kind error.
-# the general node builder of the typed decode lowering reads a list
-# element or a map value through these node_require accessors.
-pub fn node_require_int(node: Int, path: String) -> Int!JsonDecodeError:
-    pool := json_pool
-    slot := node_slot_in(pool, node)
-    if slot >= 0 and pool.node_kinds[slot] == JsonKind.Int:
-        return pool.node_payloads[slot]
-    fail json_kind_error_at("int", path)
-
-# the node at `path`, which must be a string: its value, or the kind error.
-pub fn node_require_string(node: Int, path: String) -> String!JsonDecodeError:
-    pool := json_pool
-    slot := node_slot_in(pool, node)
-    if slot >= 0 and pool.node_kinds[slot] == JsonKind.String:
-        return pool.node_strings[pool.node_payloads[slot]]
-    fail json_kind_error_at("string", path)
-
-# the node at `path`, which must be a bool: its value, or the kind error.
-pub fn node_require_bool(node: Int, path: String) -> Bool!JsonDecodeError:
-    pool := json_pool
-    slot := node_slot_in(pool, node)
-    if slot >= 0 and pool.node_kinds[slot] == JsonKind.Bool:
-        return pool.node_payloads[slot] != 0
-    fail json_kind_error_at("bool", path)
-
-# the node at `path`, which must be a number: its value as a Float, an
-# integer widened (`3` reads 3.0), or the kind error.
-pub fn node_require_float(node: Int, path: String) -> Float!JsonDecodeError:
-    pool := json_pool
-    slot := node_slot_in(pool, node)
-    if slot >= 0:
-        kind := pool.node_kinds[slot]
-        if kind == JsonKind.Float:
-            return float_from_bits(pool.node_payloads[slot])
-        if kind == JsonKind.Int:
-            return pool.node_payloads[slot].to_float()
-    fail json_kind_error_at("float", path)
-
-# the node at `path`, which must be an object to decode a struct from:
-# the handle, or "expected object element: <path>".
-pub fn node_require_object(node: Int, path: String) -> Int!JsonDecodeError:
-    if handle_has_type_in(json_pool, node, JsonKind.Object):
-        return node
-    fail json_kind_error_at("object", path)
-
-# the node at `path`, which must be an array to build a list from: the
-# handle, or "expected list element: <path>".
-pub fn node_require_array(node: Int, path: String) -> Int!JsonDecodeError:
-    if handle_has_type_in(json_pool, node, JsonKind.Array):
-        return node
-    fail json_kind_error_at("list", path)
-
-# the node at `path`, which must be an object to build a map from: the
-# handle, or "expected map element: <path>".
-pub fn node_require_map(node: Int, path: String) -> Int!JsonDecodeError:
-    if handle_has_type_in(json_pool, node, JsonKind.Object):
-        return node
-    fail json_kind_error_at("map", path)
-
-# the path of element `index` under `path`: "grid[1]" under "grid".
-pub fn element_path(path: String, index: Int) -> String:
-    return "{path}[{index}]"
-
-# the path of the member under `key` of the object at `path`:
-# "scores.bob" under "scores", the dotted form decode_path reads.
-pub fn member_path(path: String, key: String) -> String:
-    return path + "." + key
-
-# the error a struct's own decode reported, placed under the path it sat
-# at: "scores.bob: missing int field: x". element_decode_error's form
-# for a position the caller has already spelled out.
-pub fn path_decode_error(path: String, err: JsonDecodeError) -> JsonDecodeError:
-    return JsonDecodeError(path + ": " + err.message)
 
 # Returns all unique key/value pairs in an object in linear time (last value
 # wins on duplicate keys, matching object_get).
@@ -3432,13 +3133,6 @@ fn write_escaped_framed_bytes(
     trail_len: Int
 ) -> Int:
     return out.write_json_text(s, lead_word, lead_len, trail_word, trail_len)
-
-# the byte-buffer twin of write_escaped_string, kept in the same shape.
-fn write_escaped_bytes(out: ByteBuffer, s: String) -> Int!:
-    wrote := write_escaped_framed_bytes(out, s, 34, 1, 34, 1)
-    if wrote < 0:
-        fail "invalid buffer handle"
-    return wrote
 
 fn has_dup_keys_slice(keys: List[String], start: Int, cnt: Int) -> Bool:
     # 64-bit Bloom filter fast-path: O(cnt) with zero string comparisons when
@@ -3974,10 +3668,10 @@ test "json parse errors report the byte where the parse stopped":
     dq := "\""
     # an unterminated container stops at the end of the input
     cut := bytes.from_string_utf8(lb + dq + "a" + dq + ": [1, 2")
-    assert_eq(fill_malformed_error(cut, 0).message, "invalid json at byte 11")
+    assert_eq(parse_bytes_required(cut).err.message, "invalid json at byte 11")
     # a missing comma stops on the byte that should have been one
     gap := bytes.from_string_utf8("[1 2]")
-    assert_eq(fill_malformed_error(gap, 0).message, "invalid json at byte 3")
+    assert_eq(parse_bytes_required(gap).err.message, "invalid json at byte 3")
     required := parse_bytes_required(bytes.from_string_utf8("[1, 2"))
     assert(required.is_err)
     assert_eq(required.err.message, "invalid json at byte 5")
@@ -4471,8 +4165,8 @@ test "json fast scanners reject trailing garbage, respect last-wins, and skip st
 
 test "json refuses text that rfc 8259 does not allow":
     # each entry is a document and the byte the reader stops at. every reader
-    # in the module has to refuse it: the node parser, the skippers behind the
-    # generated decoder, and the scanners over a shallow object.
+    # in the module has to refuse it: the node parser, the one that reads past a
+    # value, and the scanners over a shallow object.
     bad := [
         ("010", 1),
         ("-01", 2),
@@ -4503,7 +4197,7 @@ test "json refuses text that rfc 8259 does not allow":
         parsed := parse_bytes_required(data)
         assert(parsed.is_err)
         assert_eq(parsed.err.message, "invalid json at byte {at}")
-        assert_eq(fill_malformed_error(data, 0).message, "invalid json at byte {at}")
+        assert(read_past(data, 0, 1) != data.len())
         doc := "\{\"n\": 1, \"x\": {text}}"
         assert_eq(parse(doc), -1)
         assert(not scan_object_scalars(doc).ok)
@@ -4524,22 +4218,20 @@ test "json refuses text that rfc 8259 does not allow":
         assert(scan_object_scalars(doc).ok)
         assert_eq(scan_object_int_or(doc, "n", 0), 1)
 
-test "json names the error of a refused document without building nodes":
-    # a well-formed document of the wrong shape, large enough that nodes for
-    # it would show in the pool
-    text := "[" + "1,".repeat(1000) + "1]"
-    scope := open_scope()
-    before := json_pool.next_node_id
-    message := fill_malformed_error(bytes.from_string_utf8(text), 0).message
-    assert_eq(message, "expected a json object, got array")
-    assert_eq(json_pool.next_node_id, before)
-    close_scope(scope)
-    kinds := [("null", "null"), ("true", "bool"), ("7", "int"), ("7.0", "float"), ("1e2", "float"), ("\"s\"", "string")]
+test "json says what a document holds when it is not an object":
+    kinds := [("[1]", "array"), ("null", "null"), ("true", "bool"), ("7", "int"), ("7.0", "float"), ("1e2", "float"), ("\"s\"", "string")]
     for entry in kinds:
-        said := fill_malformed_error(bytes.from_string_utf8(" " + entry.0 + " "), 0).message
-        assert_eq(said, "expected a json object, got {entry.1}")
-    object := bytes.from_string_utf8("\{\"a\": 1}")
-    assert_eq(fill_malformed_error(object, 6).message, "invalid json object at byte 6")
+        assert_eq(require_object_handle(parse(entry.0)).err.message, "expected a json object, got {entry.1}")
+    assert_eq(require_object_handle(-1).err.message, "invalid json object")
+    assert(require_object_handle(parse("\{}")).is_ok)
+
+test "json reads past any valid value":
+    for text in ["1", "-2.5e3", "99999999999999999999999", "\"a\\n\\u00e9é\"", "[]", "\{}", "[1, [\{\"a\": null}, true], false]"]:
+        assert_eq(read_past(bytes.from_string_utf8(" {text} "), 0, 1), bytes.from_string_utf8(text).len() + 1)
+    for text in ["", "nul", "[1 2]", "[1,]", "[1", "\{\"a\"}", "\{\"a\": 1,}", "\{a: 1}", "\"a", "\"\\q\"", "\"\\ud800\""]:
+        assert(read_past(bytes.from_string_utf8(text), 0, 1) < 0)
+    assert_eq(read_past(bytes.from_string_utf8("[".repeat(128) + "]".repeat(128)), 0, 1), 256)
+    assert(read_past(bytes.from_string_utf8("[".repeat(129) + "]".repeat(129)), 0, 1) < 0)
 
 test "json direct bytes parser, unescape, and escape validator cover SIMD edges and safety":
     scope := open_scope()
@@ -4551,23 +4243,38 @@ test "json direct bytes parser, unescape, and escape validator cover SIMD edges 
     # json_unescape_text fast path (no backslash) and bulk span unescaping
     plain := "0123456789abcdef0123456789abcdef"
     u_plain := json_unescape_text(plain)
-    assert(u_plain.1)
-    assert_eq(u_plain.0, plain)
+    assert_eq(u_plain, plain)
 
     esc_long := plain + "\\\"\\\\\\/\\b\\f\\n\\r\\t" + plain + "\\u00e9\\ud83d\\ude00" + plain
     u_esc := json_unescape_text(esc_long)
-    assert(u_esc.1)
-    assert_eq(u_esc.0, plain + "\"\\/" + chr(8) + chr(12) + "\n\r\t" + plain + "é😀" + plain)
-    assert(not json_unescape_text(plain + "\\").1)
-    assert(not json_unescape_text(plain + "\\q").1)
-    assert(not json_unescape_text(plain + "\\u12").1)
-    assert(not json_unescape_text(plain + "\\ud800").1)
-    assert(not json_unescape_text(plain + "\\udc00").1)
+    assert_eq(u_esc, plain + "\"\\/" + chr(8) + chr(12) + "\n\r\t" + plain + "é😀" + plain)
+    assert_eq(json_unescape_text(plain + "\\"), "")
+    assert_eq(json_unescape_text(plain + "\\q"), "")
+    assert_eq(json_unescape_text(plain + "\\u12"), "")
+    assert_eq(json_unescape_text(plain + "\\ud800"), "")
+    assert_eq(json_unescape_text(plain + "\\udc00"), "")
 
-    # json_fill_escapes_valid across 16B boundaries and bounded by `end`
-    valid_esc_b := bytes.from_string_utf8("0123456789abcde\\n0123456789abcdef\\u00e9\\ud83d\\ude00\\q")
-    assert(json_fill_escapes_valid(valid_esc_b, 0, valid_esc_b.len() - 2))
-    assert(not json_fill_escapes_valid(valid_esc_b, 0, valid_esc_b.len()))
+    # every byte as each of the four digits
+    for byte in 0..256:
+        value := "0123456789abcdef".index_of(chr(byte).to_lower())
+        for place in 0..4:
+            digits := bytes.buffer()
+            for i in 0..4:
+                digits.write_byte(if i == place: byte else: ord("1"))
+            wanted := if byte == 0 or value < 0: -1 else: 0x1111 + (value - 1) * bit_shl(1, 12 - place * 4)
+            text := digits.take_bytes()
+            assert_eq(json_hex4(text.pointer(), 0, 4), wanted)
+
+    # each kind of escape at each distance from the end of a word
+    for before in 0..9:
+        for after in 0..9:
+            x := "x".repeat(before)
+            y := "é".repeat(after)
+            for entry in [("\\n", "\n"), ("\\u0041", "A"), ("\\u00e9", "é"), ("\\u20AC", "€"), ("\\ud83d\\ude00", "😀")]:
+                assert_eq(json_unescape_text(x + entry.0 + y), x + entry.1 + y)
+                assert_eq(json_unescape_text(x + entry.0 + entry.0 + y), x + entry.1 + entry.1 + y)
+            for refused in ["\\", "\\q", "\\u12g4", "\\ud83d", "\\ud83d\\u0041", "\\ude00", "\\ud83d/ude00"]:
+                assert_eq(json_unescape_text(x + refused + "é".repeat(after)), "")
 
     # Direct Bytes DOM parse with long strings, escapes, UTF-8 keys/vals, numbers, nesting
     long_val := "0123456789abcdef0123456789abcdef_café"
@@ -4606,21 +4313,21 @@ test "json direct bytes parser, unescape, and escape validator cover SIMD edges 
     bad_val_buf.write_string_utf8(dq)!
     bad_val := bad_val_buf.take_bytes()
     assert_eq(parse_bytes(bad_val), -1)
-    assert(json_fill_skip_string(bad_val, 0) < 0)
+    assert(json_skip_string(bad_val, 0) < 0)
     bad_val_req := parse_bytes_required(bad_val)
     assert(bad_val_req.is_err)
-    assert_eq(bad_val_req.err.message, "bytes_to_string_utf8 failed")
+    assert_eq(bad_val_req.err.message, "invalid json: the text is not utf-8")
 
     # Skipped string UTF-8 validation: short invalid UTF-8 rejected, valid UTF-8 accepted
     bad_short_buf := bytes.buffer()
     bad_short_buf.write_string_utf8(dq + "a")!
     bad_short_buf.write_byte(0xFF)!
     bad_short_buf.write_string_utf8(dq)!
-    assert(json_fill_skip_string(bad_short_buf.take_bytes(), 0) < 0)
+    assert(json_skip_string(bad_short_buf.take_bytes(), 0) < 0)
     good_utf8_str := bytes.from_string_utf8(dq + "0123456789abcdef_café_日本語" + dq)
-    assert_eq(json_fill_skip_string(good_utf8_str, 0), good_utf8_str.len())
+    assert_eq(json_skip_string(good_utf8_str, 0), good_utf8_str.len())
     good_ascii_str := bytes.from_string_utf8(dq + "0123456789abcdef_plain" + dq)
-    assert_eq(json_fill_skip_string(good_ascii_str, 0), good_ascii_str.len())
+    assert_eq(json_skip_string(good_ascii_str, 0), good_ascii_str.len())
 
     bad_key_buf := bytes.buffer()
     bad_key_buf.write_string_utf8(lb + dq + "k")!
@@ -4630,7 +4337,7 @@ test "json direct bytes parser, unescape, and escape validator cover SIMD edges 
     assert_eq(parse_bytes(bad_key), -1)
     bad_key_req := parse_bytes_required(bad_key)
     assert(bad_key_req.is_err)
-    assert_eq(bad_key_req.err.message, "bytes_to_string_utf8 failed")
+    assert_eq(bad_key_req.err.message, "invalid json: the text is not utf-8")
 
     bad_out_buf := bytes.buffer()
     bad_out_buf.write_string_utf8("1 ")!
@@ -4639,7 +4346,7 @@ test "json direct bytes parser, unescape, and escape validator cover SIMD edges 
     assert_eq(parse_bytes(bad_out), -1)
     bad_out_req := parse_bytes_required(bad_out)
     assert(bad_out_req.is_err)
-    assert_eq(bad_out_req.err.message, "bytes_to_string_utf8 failed")
+    assert_eq(bad_out_req.err.message, "invalid json: the text is not utf-8")
 
     # Embedded NUL inside string, after backslash, and trailing after valid JSON
     nul_in_buf := bytes.buffer()

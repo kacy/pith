@@ -1,21 +1,10 @@
-# list fields in a json decode target: the shapes the nested filler builds
-# in place, and the same documents read through the node pool. valgrind-
-# gated in MEMCHECK_CASES.
+# list fields in a json decode target. valgrind-gated in MEMCHECK_CASES.
 #
-# a `List` field used to be refused at the checker, so a document with an
-# array in it had no direct decode target. now `List[Int]`, `List[String]`,
-# `List[Bool]`, `List[Float]` and a `List` of a decode-target struct fill in
-# place: the filler builds the list with the element kind's constructor,
-# allocates each element struct with its destructor, and pushes as it
-# reads, so the root owns everything at every moment. every value below is
-# printed twice, once from the direct decode (`fill`) and once from
-# `json.parse` plus a hand walk over the node accessors (`walk`), and the
-# `same` line says the two agree byte for byte. the errors name the element
-# and the field (`expected int element: xs[1]`, `rows[1]: missing string
-# field: label`) and come in the parser's order: a malformed byte first,
-# then the fields in declaration order, then the elements by position. a
-# target with an optional field takes the node-pool path instead, and its
-# messages are pinned beside the filler's for the same documents.
+# each good document is read twice: by json.decode (`fill`) and by json.parse
+# with a walk over the nodes (`walk`). the `same` line says that both agree byte
+# for byte. an error names the element and the field (`xs[1]`, `rows[1]`). a
+# malformed byte is reported first, then the fields in the order of their
+# declaration, then the elements by position.
 
 import std.json as json
 import std.bytes as bytes
@@ -324,8 +313,8 @@ fn main() -> Int:
         both("sites", fmt_sites(sites.ok), fmt_sites(walk_sites(sites_doc)))
 
     # the parser's grammar: whitespace everywhere and keys out of order are
-    # taken; a missing comma between elements, a trailing comma and an array
-    # cut off after a comma are refused by the filler as by the parser
+    # taken. a missing comma between elements, a trailing comma and an array
+    # cut off after a comma are refused
     ints_both("spaced", " " + chr(123) + " " + q("xs") + " : [ 1 , 2 ,3 ] , " + q("name") + " : " + q("s") + " " + chr(125))
     ints_both("no_comma", ints_doc("n", "[1 2 3]"))
     ints_both("trailing_comma", ints_doc("t", "[1,2,]"))
@@ -353,7 +342,7 @@ fn main() -> Int:
     # a repeated list key: the last array wins and the first is dropped
     rows_both("duplicate", obj(q("title") + ":" + q("d") + "," + q("rows") + ":[" + row(1, "one") + "]," + q("rows") + ":[" + row(2, "two") + "," + row(3, "three") + "]," + q("count") + ":3"))
 
-    # errors, through the filler and through the node pool: a wrong-typed
+    # errors, from json.decode and from the nodes: a wrong-typed
     # element at the first, second and last position, an element missing a
     # field, an element of the wrong kind, a list field that is not an
     # array, a missing list field, a malformed element, an array cut off

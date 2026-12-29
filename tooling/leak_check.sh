@@ -494,11 +494,12 @@ for entry in "${cases[@]}"; do
     continue
   fi
 
-  # a passing case is measured once. a failing one is measured again before it
-  # is called a failure, so a single spike on a busy machine cannot turn the
-  # gate red; the retry only costs anything when something is already wrong.
+  # a passing case is measured once. a failing one is measured up to four more
+  # times before it is called a failure. on a busy machine the peak of some cases
+  # is one of two values 3 mb apart, whatever the rounds, so one retry can fail
+  # as well. a leak is over the limit each time.
   growth=""
-  for _ in 1 2; do
+  for _ in 1 2 3 4 5; do
     # $extra_env is deliberately unquoted: zero or more KEY=VALUE words.
     if ! growth="$(measure "./$base" $extra_env)"; then
       growth=""

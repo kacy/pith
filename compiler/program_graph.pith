@@ -10,7 +10,7 @@ from checker import c_generic_node_tids
 from checker_tables import c_get_expr_type, called_declaration, get_definition_of
 from checker_methods import method_tid_key, has_method_declaration, get_method_declaration_index
 from driver import get_resolved_module_path
-from pith_builtins import ASSERTIONS, TESTING, builtins_of, pith_builtins, string_method
+from pith_builtins import ASSERTIONS, TESTING, TYPES_WITH_METHODS, builtin_method, builtins_of, pith_builtins
 from types import TID_STRING, get_type_info, get_type_name, is_error_type
 
 # the kinds of type with no pith methods of their own
@@ -416,12 +416,16 @@ fn push_module_call(module: Int, receiver_idx: Int, name: String, fns: ProgramFn
 
 # a method call: the declaration the receiver's type names, or every method
 # with this name when the type does not say. a builtin collection, channel or
-# task has no pith methods, so a call on one adds nothing. a String has some.
+# task has no pith methods, so a call on one adds nothing. some other builtin
+# types have some.
 fn push_method(receiver_idx: Int, name: String, fns: ProgramFns, out: List[Int]):
     tid := c_get_expr_type(receiver_idx)
-    if is_error_type(tid) or tid == TID_STRING:
-        push_builtin(string_method(name), fns, out)
-    if not is_error_type(tid):
+    if is_error_type(tid):
+        for type_name in TYPES_WITH_METHODS.keys():
+            push_builtin(builtin_method(type_name, name), fns, out)
+    else:
+        type_name := if tid == TID_STRING: "string" else: get_type_name(tid)
+        push_builtin(builtin_method(type_name, name), fns, out)
         key := method_tid_key(tid, name)
         if has_method_declaration(key):
             out.push(get_method_declaration_index(key))

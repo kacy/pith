@@ -1,0 +1,42 @@
+# std.runtime.sync: the methods of Semaphore. the compiler adds this module to a program that
+# has one.
+#
+# it is an AtomicInt whose number says who may go on. a task that may not waits in the runtime
+# (`runtime/src/concurrency/parking.rs`) for the number to change. nothing but the number
+# counts: another task can change it again before a task that was woken runs, so that one
+# looks at it once more.
+
+extern "pith":
+    fn pith_cell_wait(cell: AtomicInt, seen: Int) -> Int
+    fn pith_cell_wake(cell: AtomicInt, all: Int)
+    fn pith_semaphore_limit(cell: AtomicInt) -> Int
+
+# sleep until a wake, unless the number is no longer the one that the caller saw. false when
+# there is no such number, so that nobody can change it.
+fn wait(cell: AtomicInt, seen: Int) -> Bool:
+    return unsafe pith_cell_wait(cell, seen) != 0
+
+# wake the task that has waited longest
+fn wake_one(cell: AtomicInt):
+    unsafe pith_cell_wake(cell, 0)
+
+## `Semaphore.acquire`: take a permit, once one is free. the number is how many are.
+pub fn semaphore_acquire(free: AtomicInt):
+    while true:
+        seen := free.load()
+        if seen > 0:
+            if free.compare_set(seen, seen - 1):
+                return
+        elif not wait(free, seen):
+            return
+
+## `Semaphore.release`: give a permit back, unless all of them are free. each wakes one task.
+pub fn semaphore_release(free: AtomicInt):
+    limit := unsafe pith_semaphore_limit(free)
+    while true:
+        seen := free.load()
+        if seen >= limit:
+            return
+        if free.compare_set(seen, seen + 1):
+            wake_one(free)
+            return

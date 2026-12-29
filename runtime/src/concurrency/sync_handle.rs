@@ -28,9 +28,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub(crate) const MUTEX_MAGIC: u32 = 0x504d_5458;
 /// "PWGR"
 pub(crate) const WAITGROUP_MAGIC: u32 = 0x5057_4752;
-/// "PSEM"
-pub(crate) const SEMAPHORE_MAGIC: u32 = 0x5053_454d;
-/// "PATM"
+/// "PATM". a semaphore is a cell too
 pub(crate) const ATOMIC_INT_MAGIC: u32 = 0x5041_544d;
 
 /// the front of every sync primitive's allocation. `#[repr(C)]` on the
@@ -61,7 +59,7 @@ impl SyncHeader {
 fn is_sync_magic(word: u32) -> bool {
     matches!(
         word,
-        MUTEX_MAGIC | WAITGROUP_MAGIC | SEMAPHORE_MAGIC | ATOMIC_INT_MAGIC
+        MUTEX_MAGIC | WAITGROUP_MAGIC | ATOMIC_INT_MAGIC
     )
 }
 
@@ -171,9 +169,6 @@ unsafe fn free_sync_by_magic(ptr: *mut (), magic: u32) {
         MUTEX_MAGIC => unsafe { super::mutex::free_mutex(ptr as *mut super::mutex::PithMutex) },
         WAITGROUP_MAGIC => unsafe {
             super::waitgroup::free_waitgroup(ptr as *mut super::waitgroup::PithWaitGroup)
-        },
-        SEMAPHORE_MAGIC => unsafe {
-            super::semaphore::free_semaphore(ptr as *mut super::semaphore::PithSemaphore)
         },
         ATOMIC_INT_MAGIC => unsafe {
             super::atomic_int::free_cell(ptr as *mut super::atomic_int::Cell)
@@ -292,7 +287,7 @@ mod tests {
         let handles = [
             super::super::mutex::pith_mutex_new() as i64,
             super::super::waitgroup::pith_waitgroup_new() as i64,
-            super::super::semaphore::pith_semaphore_new(1) as i64,
+            super::super::atomic_int::pith_semaphore_new(1),
             super::super::atomic_int::pith_atomic_int_new(5),
         ];
         for h in handles {

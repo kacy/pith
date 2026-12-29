@@ -676,57 +676,52 @@ fn task_running(value: i64, body: impl FnOnce() + 'static) -> TaskCoroutine {
     )
 }
 
-// a wake from elsewhere reaches a task parked in a semaphore acquire. the
-// task re-checks, parks again, and must not stay listed twice: the stale
-// entry would take the next release's wake from a task that is really
-// waiting, which then sits parked with a permit free.
+// a wake from elsewhere reaches a task that waits for a word. the task goes back to sleep and
+// keeps its one place in the queue: a second one would later take a wake from a task that is
+// really waiting.
 #[test]
-fn a_stray_wake_leaves_no_stale_semaphore_waiter() {
-    use crate::concurrency::semaphore::*;
+fn a_stray_wake_leaves_a_waiter_in_its_place() {
+    use crate::concurrency::parking;
     let _guard = PREEMPT_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     set_current_worker(Some(0));
     while take_pinned_on_0().is_some() {}
 
-    let sem = pith_semaphore_new(1);
-    unsafe { pith_semaphore_acquire(sem) }; // no permits left
-    let sem_addr = sem as usize;
-    let a = push_ready_task(task_running(1, move || {
-        unsafe { pith_semaphore_acquire(sem_addr as *mut PithSemaphoreHandle) };
-        // then wait somewhere else, as a task does after its acquire.
-        park_current(current_task().expect("inside a task"));
-    }));
-    run_task(a);
-    assert_eq!(state_of(a), S_PARKED, "a waits for a permit");
-
-    // the stray wake: a resumes, finds no permit, parks on the semaphore again.
-    wake(a);
-    assert_eq!(take_pinned_on_0(), Some(a));
-    run_task(a);
-    assert_eq!(state_of(a), S_PARKED);
-
-    // a release for a: it takes the permit and parks elsewhere.
-    unsafe { pith_semaphore_release(sem) };
-    assert_eq!(take_pinned_on_0(), Some(a));
-    run_task(a);
-    assert_eq!(state_of(a), S_PARKED, "a parked past its acquire");
-
-    let b = push_ready_task(task_running(2, move || {
-        unsafe { pith_semaphore_acquire(sem_addr as *mut PithSemaphoreHandle) };
-    }));
-    run_task(b);
-    assert_eq!(state_of(b), S_PARKED, "b waits for a permit");
-
-    unsafe { pith_semaphore_release(sem) };
-    assert_eq!(state_of(b), S_READY, "the release must wake b, the real waiter");
-    assert_eq!(state_of(a), S_PARKED, "and leave a where it waits");
-    assert_eq!(take_pinned_on_0(), Some(b));
-    run_task(b);
-    assert_eq!(completion(b), Some(2));
+    let word = Arc::new(AtomicI64::new(0));
+    let [a, b, c] = [1, 2, 3].map(|value| {
+        let word = Arc::clone(&word);
+        push_ready_task(task_running(value, move || {
+            parking::wait(&word, 0, false);
+            // then wait somewhere else, as a task does later
+            park_current(current_task().expect("inside a task"));
+        }))
+    });
+    let states = || [a, b, c].map(state_of);
+    for id in [a, b, c] {
+        run_task(id);
+    }
+    assert_eq!(states(), [S_PARKED; 3], "all wait for the word");
 
     wake(a);
     assert_eq!(take_pinned_on_0(), Some(a));
     run_task(a);
-    assert_eq!(completion(a), Some(1));
+    assert_eq!(states(), [S_PARKED; 3], "a sleeps again");
+
+    word.store(1, AtomicOrdering::Release);
+    for id in [a, b, c] {
+        parking::wake_one(&word, wake);
+        assert_eq!(take_pinned_on_0(), Some(id), "in the order they came");
+        run_task(id);
+        assert_eq!(state_of(id), S_PARKED, "past its wait");
+    }
+    parking::wake_one(&word, wake);
+    parking::wake_all(&word);
+    assert_eq!(states(), [S_PARKED; 3], "nobody waits for the word");
+    for (id, value) in [(a, 1), (b, 2), (c, 3)] {
+        wake(id);
+        assert_eq!(take_pinned_on_0(), Some(id));
+        run_task(id);
+        assert_eq!(completion(id), Some(value));
+    }
     set_current_worker(None);
 }
 

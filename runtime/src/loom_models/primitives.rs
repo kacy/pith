@@ -10,8 +10,9 @@
 //! `green::wake` and the handle registry, which loom cannot run.
 
 use super::green_word::Task;
+use crate::concurrency::parking::{Queue, Sleeper};
 use loom::cell::UnsafeCell;
-use loom::sync::atomic::{AtomicU32, Ordering};
+use loom::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use loom::sync::{Arc, Mutex};
 use loom::thread;
 use std::collections::VecDeque;
@@ -220,36 +221,79 @@ fn loom_mutex_green_and_os_barging() {
     });
 }
 
-struct SemaphoreState {
-    count: usize,
-    max: usize,
-    green_waiters: VecDeque<usize>,
+/// a cell that tasks wait for, with the runtime's own queue (`parking::Queue`). the methods of a
+/// semaphore are those of `std/runtime/sync.pith`, step for step.
+struct Cell<const N: usize> {
+    value: AtomicI64,
+    queue: Queue,
+    tasks: [Task; N],
 }
 
-struct Semaphore {
-    state: Mutex<SemaphoreState>,
-    tasks: [Task; 2],
-}
+/// the only word in the queue of a cell.
+const WORD: usize = 0;
 
-impl Semaphore {
-    fn acquire(&self, id: usize) {
-        let mut state = self.state.lock().unwrap();
-        while state.count == 0 {
-            state.green_waiters.push_back(id);
-            drop(state);
-            self.tasks[id].park();
-            state = self.state.lock().unwrap();
-        }
-        state.count -= 1;
+impl<const N: usize> Cell<N> {
+    /// shared through a std `Arc`, whose count is no part of the model: loom's can't be dropped
+    /// after a deadlock.
+    fn new(value: i64) -> std::sync::Arc<Cell<N>> {
+        std::sync::Arc::new(Cell {
+            value: AtomicI64::new(value),
+            queue: Queue::default(),
+            tasks: std::array::from_fn(|_| Task::running()),
+        })
     }
 
-    fn release(&self) {
-        let mut state = self.state.lock().unwrap();
-        if state.count < state.max {
-            state.count += 1;
+    fn load(&self) -> i64 {
+        self.value.load(Ordering::Acquire)
+    }
+
+    fn compare_set(&self, expected: i64, new: i64) -> bool {
+        self.value
+            .compare_exchange(expected, new, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    fn wait(&self, id: usize, seen: i64) {
+        self.wait_if(id, || self.load() == seen);
+    }
+
+    fn wait_if(&self, id: usize, unchanged: impl FnOnce() -> bool) {
+        let park = || self.tasks[id].park();
+        self.queue.wait(WORD, Sleeper::Task(id), false, unchanged, park);
+    }
+
+    fn wake(&self, sleeper: Sleeper) {
+        let Sleeper::Task(id) = sleeper else {
+            unreachable!("only tasks wait in a model");
+        };
+        self.tasks[id].wake();
+    }
+
+    fn acquire(&self, id: usize) {
+        loop {
+            let seen = self.load();
+            if seen > 0 {
+                if self.compare_set(seen, seen - 1) {
+                    return;
+                }
+            } else {
+                self.wait(id, seen);
+            }
         }
-        if let Some(id) = state.green_waiters.pop_front() {
-            self.tasks[id].wake();
+    }
+
+    fn release(&self, limit: i64) {
+        loop {
+            let seen = self.load();
+            if seen >= limit {
+                return;
+            }
+            if self.compare_set(seen, seen + 1) {
+                if let Some(sleeper) = self.queue.take(WORD) {
+                    self.wake(sleeper);
+                }
+                return;
+            }
         }
     }
 }
@@ -257,22 +301,63 @@ impl Semaphore {
 #[test]
 fn loom_semaphore_release_wakes_each_waiter() {
     super::model_bounded(|| {
-        let sem = Arc::new(Semaphore {
-            state: Mutex::new(SemaphoreState {
-                count: 0,
-                max: 2,
-                green_waiters: VecDeque::new(),
-            }),
-            tasks: [Task::running(), Task::running()],
-        });
-        let (second, releaser) = (Arc::clone(&sem), Arc::clone(&sem));
+        let sem = Cell::<2>::new(0);
+        let (second, releaser) = (sem.clone(), sem.clone());
         let t = thread::spawn(move || second.acquire(1));
         let r = thread::spawn(move || {
-            releaser.release();
-            releaser.release();
+            releaser.release(2);
+            releaser.release(2);
         });
         sem.acquire(0);
         t.join().unwrap();
+        r.join().unwrap();
+        assert_eq!(sem.load(), 0);
+    });
+}
+
+/// the permit goes round: each task gives back the one that it took, and that is what the next
+/// one waits for. at most one of them has it.
+#[test]
+fn loom_semaphore_hands_one_permit_round() {
+    super::model_bounded(|| {
+        let sem = Cell::<3>::new(1);
+        let inside = Arc::new(UnsafeCell::new(0));
+        let others: Vec<_> = (1..3)
+            .map(|id| {
+                let (sem, inside) = (sem.clone(), inside.clone());
+                thread::spawn(move || {
+                    sem.acquire(id);
+                    // SAFETY: only the task with the permit is here.
+                    inside.with_mut(|n| unsafe { *n += 1 });
+                    sem.release(1);
+                })
+            })
+            .collect();
+        sem.acquire(0);
+        // SAFETY: as above.
+        inside.with_mut(|n| unsafe { *n += 1 });
+        sem.release(1);
+        for other in others {
+            other.join().unwrap();
+        }
+        assert_eq!(sem.load(), 1);
+        // SAFETY: the others are done.
+        assert_eq!(inside.with(|n| unsafe { *n }), 3);
+    });
+}
+
+/// a waiter that doesn't look at the word again once it holds the lock of the queue can miss a
+/// change, and the wake that came with it.
+#[test]
+#[should_panic(expected = "deadlock")]
+fn loom_wait_without_a_second_look_loses_a_wake() {
+    loom::model(|| {
+        let sem = Cell::<1>::new(0);
+        let releaser = sem.clone();
+        let r = thread::spawn(move || releaser.release(1));
+        if sem.load() == 0 {
+            sem.wait_if(0, || true);
+        }
         r.join().unwrap();
     });
 }

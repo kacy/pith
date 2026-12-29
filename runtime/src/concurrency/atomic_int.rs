@@ -4,7 +4,13 @@
 //! where a value must cross a task boundary without a lock or a channel
 //! (a cancellation code, a shared counter), so the value stays coherent
 //! across threads while a plain collection would race.
+//!
+//! A Semaphore is a cell too. Its methods are Pith functions in
+//! `std.runtime.sync`, which also wait for a cell to change
+//! (`pith_cell_wait`).
 
+use crate::concurrency::green;
+use crate::concurrency::parking;
 use crate::concurrency::sync_handle::{self, SyncHeader, ATOMIC_INT_MAGIC};
 use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -22,6 +28,8 @@ struct PaddedAtomicI64(AtomicI64);
 #[repr(C, align(64))]
 pub struct Cell {
     header: SyncHeader,
+    /// how many permits a semaphore has.
+    limit: i64,
     value: PaddedAtomicI64,
 }
 
@@ -33,16 +41,22 @@ const _: () = {
 };
 
 #[inline(always)]
-unsafe fn with_cell<R>(handle: i64, f: impl FnOnce(&AtomicI64) -> R) -> Option<R> {
+unsafe fn with_whole_cell<R>(handle: i64, f: impl FnOnce(&Cell) -> R) -> Option<R> {
     // SAFETY: `Cell` is `#[repr(C, align(64))]` starting with `SyncHeader` tagged `ATOMIC_INT_MAGIC`.
     unsafe {
         sync_handle::with_sync_ref(
             handle as *const (),
             ATOMIC_INT_MAGIC,
             crate::quarantine::Op::Use,
-            |c: &Cell| f(&c.value.0),
+            f,
         )
     }
+}
+
+#[inline(always)]
+unsafe fn with_cell<R>(handle: i64, f: impl FnOnce(&AtomicI64) -> R) -> Option<R> {
+    // SAFETY: the caller's handle, passed on.
+    unsafe { with_whole_cell(handle, |cell| f(&cell.value.0)) }
 }
 
 /// the last count is gone.
@@ -79,14 +93,65 @@ fn cell_fetch_sub(cell: &AtomicI64, delta: i64) -> i64 {
     cell.fetch_sub(delta, Ordering::AcqRel)
 }
 
-/// Create an atomic cell holding `initial`.
-#[no_mangle]
-pub extern "C" fn pith_atomic_int_new(initial: i64) -> i64 {
+fn new_cell(initial: i64, limit: i64) -> i64 {
     let ptr = Box::into_raw(Box::new(Cell {
         header: SyncHeader::new(ATOMIC_INT_MAGIC),
+        limit,
         value: PaddedAtomicI64(AtomicI64::new(initial)),
     }));
     ptr as i64
+}
+
+/// Create an atomic cell holding `initial`.
+#[no_mangle]
+pub extern "C" fn pith_atomic_int_new(initial: i64) -> i64 {
+    new_cell(initial, 0)
+}
+
+/// Create a semaphore: a cell with the number of free permits.
+#[no_mangle]
+pub extern "C" fn pith_semaphore_new(permits: i64) -> i64 {
+    new_cell(permits.max(0), permits.max(0))
+}
+
+/// How many permits a semaphore has.
+///
+/// # Safety
+/// handle must be a valid semaphore handle or garbage (magic-checked).
+#[no_mangle]
+pub unsafe extern "C" fn pith_semaphore_limit(handle: i64) -> i64 {
+    // SAFETY: `handle` is validated by `with_whole_cell`.
+    unsafe { with_whole_cell(handle, |cell| cell.limit) }.unwrap_or(0)
+}
+
+/// Sleep until a wake of the cell, unless it no longer holds `seen` (see
+/// `parking`). Returns 0 for a handle that is no cell, which nobody wakes.
+///
+/// # Safety
+/// handle must be a valid atomic-cell handle that the caller holds a count of
+/// for the whole call, or garbage (magic-checked).
+#[no_mangle]
+pub unsafe extern "C" fn pith_cell_wait(handle: i64, seen: i64) -> i64 {
+    // SAFETY: `handle` is validated by `with_cell`, and the caller's count
+    // keeps the cell alive during the sleep.
+    unsafe { with_cell(handle, |cell| parking::wait(cell, seen, false)) }.is_some() as i64
+}
+
+/// Wake the one that has waited longest for the cell to change, or all.
+///
+/// # Safety
+/// handle must be a valid atomic-cell handle or garbage (magic-checked).
+#[no_mangle]
+pub unsafe extern "C" fn pith_cell_wake(handle: i64, all: i64) {
+    let wake = |cell: &AtomicI64| {
+        if all != 0 {
+            parking::wake_all(cell);
+        } else {
+            parking::wake_one(cell, green::wake);
+        }
+    };
+    // SAFETY: `handle` is validated by `with_cell`.
+    unsafe { with_cell(handle, wake) };
 }
 
 /// Read the current value.

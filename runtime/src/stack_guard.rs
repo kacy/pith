@@ -444,7 +444,7 @@ extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, context: *m
     let page = PAGE_SIZE.load(Ordering::Acquire);
     // nothing in the first page can ever be read, so an access there from pith code is of a value
     // that was never made. an address the cpu can't form also arrives as 0, with another code.
-    if is_failed_access(code) && addr < page && raised_by_pith(context, page) {
+    if is_failed_access(code, context) && addr < page && raised_by_pith(context, page) {
         report(
             &[b"read of a value that does not exist: a global that has no value yet, or a null Pointer"],
             capture_fault_trace(context, current_thread_stack_bounds(false)).as_ref(),
@@ -508,14 +508,32 @@ extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, context: *m
     }
 }
 
-/// whether a signal with this `si_code` comes from an access to an address that can't be used.
-/// linux has a code of its own for one with nothing mapped at it. macos maps the first pages
-/// without any access, and gives a read of them the code for that.
+/// whether the signal comes from an access to an address with nothing mapped at it, and wasn't
+/// sent. most systems say so in `si_code`. macos on arm gives every SIGSEGV the same code, and
+/// address 0 to one that was sent, so there the answer is in the exception that the kernel saved.
 #[cfg(not(any(pith_asan, pith_tsan)))]
-fn is_failed_access(code: libc::c_int) -> bool {
-    const SEGV_MAPERR: libc::c_int = 1;
-    const SEGV_ACCERR: libc::c_int = 2;
-    code == SEGV_MAPERR || (code == SEGV_ACCERR && cfg!(target_vendor = "apple"))
+fn is_failed_access(code: libc::c_int, context: *const libc::c_void) -> bool {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let _ = code;
+        // the top 6 bits of the syndrome are the kind of exception
+        const JUMP_FAILED: u32 = 0x20;
+        const READ_OR_WRITE_FAILED: u32 = 0x24;
+        // SAFETY: `context` is the kernel `ucontext_t` passed to `on_fault`.
+        let machine = unsafe { (*context.cast::<libc::ucontext_t>()).uc_mcontext };
+        if machine.is_null() {
+            return false;
+        }
+        // SAFETY: the kernel's pointer to the saved state, which isn't null.
+        let syndrome = unsafe { (*machine).__es.__esr };
+        matches!(syndrome >> 26, JUMP_FAILED | READ_OR_WRITE_FAILED)
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    {
+        const SEGV_MAPERR: libc::c_int = 1;
+        let _ = context;
+        code == SEGV_MAPERR
+    }
 }
 
 /// whether a fault comes from the program and not from a c library's code. a call of a null

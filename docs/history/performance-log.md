@@ -7,6 +7,18 @@ machine and commit. Later work has changed many of them, so read
 
 ## Sweeps and tuning, newest first
 
+### 2026-12-29 Variant fields are built first
+
+A variant with fields was allocated, zeroed and given its destructor before its fields
+were computed. The fields now come first, as they do for a struct, so the allocation can
+skip the zeroing and the checks. In the suite only `ast_eval` and `binary_trees` build
+such variants.
+
+`ast_eval` went from `124.6` to `118.0 ms` with Cranelift and from `122.4` to `111.7 ms`
+with LLVM (median of 11 rounds). `binary_trees` is 8 to 14% faster with LLVM and 0 to 9%
+faster with Cranelift. The range is that wide because the same binary takes 137 or
+148 ms, depending on the path it starts from.
+
 ### 2026-12-27 LLVM backend, file calls and borrowed fields
 
 The base is `main` at `3ea2fd44`, and both builds ran in turns on the same day.

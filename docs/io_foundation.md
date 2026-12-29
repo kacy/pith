@@ -270,7 +270,7 @@ Read its output before you call `wait()`. A program that prints a lot stops unti
 reads it, and then neither of you moves.
 
 `child.kill()` ends it. `child.close()` lets go of the pipes, and doesn't stop it or wait
-for it. A task that is in `child.wait()` then gets -1.
+for it. A task that waits in `child.wait()` then gets -1.
 
 ## Open a connection
 

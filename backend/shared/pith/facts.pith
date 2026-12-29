@@ -149,6 +149,11 @@ impl Facts:
         self.helpers[callee] = is_one
         return is_one
 
+    ## whether this is a function of the maps that are written in Pith, which the ownership
+    ## table describes. a program's own functions have the name of their module in front.
+    pub fn is_map_function(name: String) -> Bool:
+        return name.starts_with("map_") and self.runtime.contains_key(name)
+
     ## whether a call gives up a count of its first argument.
     pub fn is_release(callee: String) -> Bool:
         return self.is_helper(callee) or RELEASES.contains(callee) or callee == "pith_struct_weak_release"
@@ -176,7 +181,13 @@ pub fn parse_facts(text: String) -> Facts!:
     for line in text.split("\n"):
         words := line.split(" ")
         match words[0]:
-            "runtime" => facts.runtime[words[1]] = ownership_of(words)!
+            "runtime" =>
+                ownership := ownership_of(words)!
+                facts.runtime[words[1]] = ownership
+                # maps in Pith have all their names without `pith_`, and entries for each kind of key
+                if let name = words[1].strip_prefix("pith_map_"):
+                    for entries in ["entries", "entries_ikey", "entries_bkey"]:
+                        facts.runtime.get_or_insert("map_" + name.replace("entries", entries), ownership)
             "weak_tag" => facts.weak_tag = words[1]
             _ => fail "facts.txt has a line this program does not know: {line}"
     return facts

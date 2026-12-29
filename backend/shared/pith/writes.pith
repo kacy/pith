@@ -24,6 +24,9 @@ OTHER_KINDS := {
     "set_int", "struct", "tuple", "closure", "optional", "result", "result_reg", "channel", "task"
 }
 
+## the destructor of a map or a set that is written in Pith.
+TABLE_DESTRUCTOR := "std_runtime_table___dtor_Table"
+
 ## the places, as bits: a field of a struct, a global or a threadlocal.
 pub FIELD := 1
 pub LIST := 2
@@ -225,9 +228,9 @@ impl Writes:
                 if not known.contains(destructor):
                     known.push(destructor)
 
-    ## whether the module has a function of this name.
+    ## whether the module has a function of this name that the ownership table doesn't describe.
     pub fn is_defined(name: String) -> Bool:
-        return self.ir.function_names.contains(name)
+        return self.ir.function_names.contains(name) and not self.facts.is_map_function(name)
 
     ## the helpers that take a dead value apart don't count: nothing reads the value
     ## after them.
@@ -264,8 +267,12 @@ impl Writes:
                 has_changed = true
 
     fn function_places(known: KnownFunction) -> Int:
-        if self.facts.is_helper(known.function.name):
-            return self.helper_places(known.function.name)
+        name := known.function.name
+        if self.facts.is_helper(name):
+            return self.helper_places(name)
+        # the release of a map counts as one of any value, and a set has only strings and numbers
+        if name == TABLE_DESTRUCTOR:
+            return 0
         mut all := 0
         for at in 0..known.function.body.len():
             all = bit_or(all, self.places_at(known, at))

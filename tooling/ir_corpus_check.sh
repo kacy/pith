@@ -66,6 +66,11 @@ while IFS= read -r f; do
 done < <(grep -rl --include='*.pith' '^fn main' \
   tests/cases tests/leaks tests/aborts tests/green tests/live examples bench compiler backend tools | LC_ALL=C sort)
 
+# the counts are checked twice, the second time with the maps that are written in Pith
+if [ "$mode" = "count-marks" ]; then
+  files+=("${files[@]/#/maps in Pith, }")
+fi
+
 n="${#files[@]}"
 status_dir="$tmpdir/status"
 mkdir -p "$status_dir"
@@ -73,18 +78,20 @@ mkdir -p "$status_dir"
 run_one() {
   local idx="$1"
   local f="$2"
+  local source="${f#maps in Pith, }"
+  [ "$source" = "$f" ] || export PITH_MAPS=pith
   local work="$tmpdir/work-$idx"
   mkdir -p "$work"
 
   if [ "$mode" = "validate" ]; then
-    if ./compiler/ir_driver --combined --validate "$f" > /dev/null 2> "$work/validate.err"; then
+    if ./compiler/ir_driver --combined --validate "$source" > /dev/null 2> "$work/validate.err"; then
       :
     else
       printf 'VALIDATE FAIL %s: %s\n' "$f" "$(head -1 "$work/validate.err" | cut -c1-160)" > "$status_dir/$idx.fail"
     fi
   else
-    ./compiler/ir_driver --combined "$f" > "$work/plain.ir" 2>&1 || true
-    PITH_CHECK_COUNTS=1 ./compiler/ir_driver --combined "$f" > "$work/withmarks.ir" 2>&1 || true
+    ./compiler/ir_driver --combined "$source" > "$work/plain.ir" 2>&1 || true
+    PITH_CHECK_COUNTS=1 ./compiler/ir_driver --combined "$source" > "$work/withmarks.ir" 2>&1 || true
     grep -v '^mark ' "$work/withmarks.ir" > "$work/marked.ir" || true
     if ! cmp -s "$work/plain.ir" "$work/marked.ir"; then
       printf 'MARKS CHANGE THE IR: %s\n' "$f" > "$status_dir/$idx.diff"

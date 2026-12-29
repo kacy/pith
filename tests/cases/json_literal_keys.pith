@@ -134,9 +134,32 @@ KEYS := [
     "clé latency 😀"
 ]
 
+NUMBERS := [0, 9, 10, 99, 100, 999, 1000, 9999, 10000, -1, -9999]
+
 fn main() -> Int!:
     mut wrong := 0
-    for n in [0, 9, 10, 99, 100, 999, 1000, 9999, 10000, -1, -9999]:
+    # a dropped buffer is used again with all its room. these are kept, so each new one
+    # has the room it asks for and no more.
+    mut kept: List[ByteBuffer] := []
+    for n in NUMBERS:
+        for used in 0..=8:
+            out := partly_used(8, used)!
+            out.write_string_utf8(n.to_string())!
+            kept.push(out)
+            if out.bytes().to_string_utf8()! != "-".repeat(used) + "{n}":
+                print("differs for the number {n} after {used} bytes")
+                wrong += 1
+    for used in 0..=40:
+        outs := [partly_used(40, used)!, partly_used(40, used)!, partly_used(40, used)!]
+        outs[0].write_json_text("a", 34, 1, 34, 1)
+        outs[1].write_json_text("trailing", 34, 1, 34, 1)
+        outs[2].write_json_text("sixteen letters_", 34, 1, 34, 1)
+        kept.extend(outs)
+        for key, i in ["a", "trailing", "sixteen letters_"]:
+            if outs[i].bytes().to_string_utf8()! != "-".repeat(used) + "\"{key}\"":
+                print("differs for the text {key} after {used} bytes")
+                wrong += 1
+    for n in NUMBERS:
         mut want := ""
         for key in KEYS:
             text := slow_text(key)
@@ -144,6 +167,7 @@ fn main() -> Int!:
         for used in 0..40:
             out := partly_used(40, used)!
             write_literals(out, n)!
+            kept.push(out)
             if out.bytes().to_string_utf8()! != "-".repeat(used) + want:
                 print("differs for {n} after {used} bytes")
                 wrong += 1

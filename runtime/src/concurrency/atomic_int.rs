@@ -5,13 +5,14 @@
 //! (a cancellation code, a shared counter), so the value stays coherent
 //! across threads while a plain collection would race.
 //!
-//! A Semaphore and a WaitGroup are cells too. Their methods are Pith
-//! functions in `std.runtime.sync`, which also wait for a cell to change
-//! (`pith_cell_wait`).
+//! A Mutex, a Semaphore and a WaitGroup are cells too. The methods of the last
+//! two are Pith functions in `std.runtime.sync`, which also wait for a cell to
+//! change (`pith_cell_wait`).
 
 use crate::concurrency::green;
 use crate::concurrency::parking;
-use crate::concurrency::sync_handle::{self, SyncHeader, ATOMIC_INT_MAGIC};
+use crate::concurrency::sync_handle::{self, SyncHeader};
+use crate::quarantine::Op;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 /// Cache-line-aligned atomic value so `value` sits on its own 64-byte line,
@@ -33,6 +34,16 @@ pub struct Cell {
     value: PaddedAtomicI64,
 }
 
+impl Cell {
+    pub(crate) fn header(&self) -> &SyncHeader {
+        &self.header
+    }
+
+    pub(crate) fn value(&self) -> &AtomicI64 {
+        &self.value.0
+    }
+}
+
 const _: () = {
     assert!(std::mem::offset_of!(Cell, header) == 0);
     assert!(std::mem::offset_of!(Cell, value) == 64);
@@ -41,28 +52,9 @@ const _: () = {
 };
 
 #[inline(always)]
-unsafe fn with_whole_cell<R>(handle: i64, f: impl FnOnce(&Cell) -> R) -> Option<R> {
-    // SAFETY: `Cell` is `#[repr(C, align(64))]` starting with `SyncHeader` tagged `ATOMIC_INT_MAGIC`.
-    unsafe {
-        sync_handle::with_sync_ref(
-            handle as *const (),
-            ATOMIC_INT_MAGIC,
-            crate::quarantine::Op::Use,
-            f,
-        )
-    }
-}
-
-#[inline(always)]
-unsafe fn with_cell<R>(handle: i64, f: impl FnOnce(&AtomicI64) -> R) -> Option<R> {
-    // SAFETY: the caller's handle, passed on.
-    unsafe { with_whole_cell(handle, |cell| f(&cell.value.0)) }
-}
-
-/// the last count is gone.
-pub(crate) unsafe fn free_cell(p: *mut Cell) {
-    // SAFETY: Caller guarantees `p` is an unowned `Cell` from `Box::into_raw`.
-    unsafe { sync_handle::free_box(p) };
+unsafe fn with_value<R>(handle: i64, f: impl FnOnce(&AtomicI64) -> R) -> Option<R> {
+    // SAFETY: the caller's handle, validated by `with_cell`.
+    unsafe { sync_handle::with_cell(handle, Op::Use, |cell| f(cell.value())) }
 }
 
 #[inline(always)]
@@ -93,9 +85,9 @@ fn cell_fetch_sub(cell: &AtomicI64, delta: i64) -> i64 {
     cell.fetch_sub(delta, Ordering::AcqRel)
 }
 
-fn new_cell(initial: i64, limit: i64) -> i64 {
+pub(crate) fn new_cell(initial: i64, limit: i64) -> i64 {
     let ptr = Box::into_raw(Box::new(Cell {
-        header: SyncHeader::new(ATOMIC_INT_MAGIC),
+        header: SyncHeader::new(),
         limit,
         value: PaddedAtomicI64(AtomicI64::new(initial)),
     }));
@@ -126,8 +118,8 @@ pub extern "C" fn pith_waitgroup_new() -> i64 {
 /// handle must be a valid atomic-cell handle or garbage (magic-checked).
 #[no_mangle]
 pub unsafe extern "C" fn pith_cell_limit(handle: i64) -> i64 {
-    // SAFETY: `handle` is validated by `with_whole_cell`.
-    unsafe { with_whole_cell(handle, |cell| cell.limit) }.unwrap_or(-1)
+    // SAFETY: `handle` is validated by `with_cell`.
+    unsafe { sync_handle::with_cell(handle, Op::Use, |cell| cell.limit) }.unwrap_or(-1)
 }
 
 /// Sleep until a wake of the cell (see `parking`): if it holds 0 for a
@@ -139,9 +131,9 @@ pub unsafe extern "C" fn pith_cell_limit(handle: i64) -> i64 {
 #[no_mangle]
 pub unsafe extern "C" fn pith_cell_wait(handle: i64, while_zero: i64) {
     let must_wait = |value: i64| (value == 0) == (while_zero != 0);
-    // SAFETY: `handle` is validated by `with_cell`, and the caller's count
+    // SAFETY: `handle` is validated by `with_value`, and the caller's count
     // keeps the cell alive during the sleep.
-    unsafe { with_cell(handle, |cell| parking::wait(cell, false, must_wait)) };
+    unsafe { with_value(handle, |cell| parking::wait(cell, false, must_wait)) };
 }
 
 /// Wake the one that has waited longest for the cell to change, or all.
@@ -158,7 +150,7 @@ pub unsafe extern "C" fn pith_cell_wake(handle: i64, all: i64) {
         }
     };
     // SAFETY: `handle` is validated by `with_cell`.
-    unsafe { with_cell(handle, wake) };
+    unsafe { with_value(handle, wake) };
 }
 
 /// Read the current value.
@@ -167,8 +159,8 @@ pub unsafe extern "C" fn pith_cell_wake(handle: i64, all: i64) {
 /// handle must be a valid atomic-cell handle or garbage (magic-checked).
 #[no_mangle]
 pub unsafe extern "C" fn pith_atomic_int_get(handle: i64) -> i64 {
-    // SAFETY: `handle` is validated by `with_cell` before borrowing its atomic value.
-    unsafe { with_cell(handle, cell_get) }.unwrap_or(0)
+    // SAFETY: `handle` is validated by `with_value` before borrowing its atomic value.
+    unsafe { with_value(handle, cell_get) }.unwrap_or(0)
 }
 
 /// Store a new value.
@@ -177,8 +169,8 @@ pub unsafe extern "C" fn pith_atomic_int_get(handle: i64) -> i64 {
 /// handle must be a valid atomic-cell handle or garbage (magic-checked).
 #[no_mangle]
 pub unsafe extern "C" fn pith_atomic_int_set(handle: i64, value: i64) {
-    // SAFETY: `handle` is validated by `with_cell` before borrowing its atomic value.
-    unsafe { with_cell(handle, |cell| cell_set(cell, value)) };
+    // SAFETY: `handle` is validated by `with_value` before borrowing its atomic value.
+    unsafe { with_value(handle, |cell| cell_set(cell, value)) };
 }
 
 /// Store `new` only if the cell currently holds `expected`; returns 1 on
@@ -189,8 +181,8 @@ pub unsafe extern "C" fn pith_atomic_int_set(handle: i64, value: i64) {
 /// handle must be a valid atomic-cell handle or garbage (magic-checked).
 #[no_mangle]
 pub unsafe extern "C" fn pith_atomic_int_compare_set(handle: i64, expected: i64, new: i64) -> i64 {
-    // SAFETY: `handle` is validated by `with_cell` before borrowing its atomic value.
-    unsafe { with_cell(handle, |cell| cell_compare_set(cell, expected, new)) }.unwrap_or(0)
+    // SAFETY: `handle` is validated by `with_value` before borrowing its atomic value.
+    unsafe { with_value(handle, |cell| cell_compare_set(cell, expected, new)) }.unwrap_or(0)
 }
 
 /// Atomically add `delta` to the cell and return its previous value.
@@ -199,8 +191,8 @@ pub unsafe extern "C" fn pith_atomic_int_compare_set(handle: i64, expected: i64,
 /// handle must be a valid atomic-cell handle or garbage (magic-checked).
 #[no_mangle]
 pub unsafe extern "C" fn pith_atomic_int_fetch_add(handle: i64, delta: i64) -> i64 {
-    // SAFETY: `handle` is validated by `with_cell` before borrowing its atomic value.
-    unsafe { with_cell(handle, |cell| cell_fetch_add(cell, delta)) }.unwrap_or(0)
+    // SAFETY: `handle` is validated by `with_value` before borrowing its atomic value.
+    unsafe { with_value(handle, |cell| cell_fetch_add(cell, delta)) }.unwrap_or(0)
 }
 
 /// Atomically subtract `delta` from the cell and return its previous value.
@@ -209,8 +201,8 @@ pub unsafe extern "C" fn pith_atomic_int_fetch_add(handle: i64, delta: i64) -> i
 /// handle must be a valid atomic-cell handle or garbage (magic-checked).
 #[no_mangle]
 pub unsafe extern "C" fn pith_atomic_int_fetch_sub(handle: i64, delta: i64) -> i64 {
-    // SAFETY: `handle` is validated by `with_cell` before borrowing its atomic value.
-    unsafe { with_cell(handle, |cell| cell_fetch_sub(cell, delta)) }.unwrap_or(0)
+    // SAFETY: `handle` is validated by `with_value` before borrowing its atomic value.
+    unsafe { with_value(handle, |cell| cell_fetch_sub(cell, delta)) }.unwrap_or(0)
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 //! tasks and threads that wait for a word to change. a mutex, a semaphore and a wait group are
-//! each a word that says who may go on, and their users wait here when they can't. the ones of
-//! a semaphore are in Pith, in `std.runtime.sync`.
+//! each a word that says who may go on, and whoever may not waits here. the methods of the
+//! semaphore and the wait group are in Pith, in `std.runtime.sync`.
 //!
 //! `wait(word, must_wait)` sleeps when the word has a value that says so. whoever changes it
 //! to one that doesn't calls `wake_one` or `wake_all` afterwards. the waiter looks at the word

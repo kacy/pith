@@ -725,35 +725,6 @@ fn a_stray_wake_leaves_a_waiter_in_its_place() {
     set_current_worker(None);
 }
 
-// the same stray wake on a mutex waiter. a duplicate entry is a second wake for one task,
-// which can land after it resumed and cut its next park short.
-#[test]
-fn a_stray_wake_leaves_no_duplicate_mutex_waiter() {
-    use crate::concurrency::mutex::*;
-    let _guard = PREEMPT_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    set_current_worker(Some(0));
-    while take_pinned_on_0().is_some() {}
-
-    let m = pith_mutex_new();
-    unsafe { pith_mutex_lock(m) }; // held by this thread
-    let m_addr = m as usize;
-    let b = push_ready_task(task_running(4, move || unsafe {
-        pith_mutex_lock(m_addr as *mut PithMutexHandle);
-        pith_mutex_unlock(m_addr as *mut PithMutexHandle);
-    }));
-    run_task(b);
-    wake(b);
-    assert_eq!(take_pinned_on_0(), Some(b));
-    run_task(b);
-    assert_eq!(state_of(b), S_PARKED);
-    assert_eq!(unsafe { crate::concurrency::mutex::green_waiters_for_tests(m) }, 1);
-    unsafe { pith_mutex_unlock(m) };
-    assert_eq!(take_pinned_on_0(), Some(b));
-    run_task(b);
-    assert_eq!(completion(b), Some(4));
-    set_current_worker(None);
-}
-
 // a mutex unlock from another worker leaves the waiter on its owner, where a
 // plain wake from that worker moves it. the difference is what keeps a contended
 // lock from gathering its users onto one worker.

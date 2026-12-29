@@ -18,11 +18,11 @@ from ast import get_node
 from types import TypeInfo, get_type_info
 from ir_common import ir_base_decl_name
 from ir_builder import ir_emit, ir_reg, ir_str, ir_label, ir_new_temp_name
-from ir_state import ir_active_generic_module_path, ir_current_source_file, ir_result_reg_funcs, ir_var_types
+from ir_state import ir_active_generic_module_path, ir_assigned_field_names, ir_current_source_file, ir_result_reg_funcs, ir_var_types
 from ir_types import ir_type_from_tid, ir_rc_kind, ir_struct_field_default_node
 from ir_symbols import ir_resolve_generic_module_call_name
 from ir_type_infer import ir_queue_specialization
-from ir_primitives import ir_emit_call1, ir_emit_call3, ir_emit_call_text, ir_emit_cold_label, ir_emit_empty_struct, ir_emit_label, ir_emit_optional_none_value, ir_emit_optional_of, ir_emit_registered_rcall_pair, ir_emit_result_flag_field, ir_emit_return_call, ir_emit_return_err, ir_emit_return_ok, ir_rc_release_reg
+from ir_primitives import ir_emit_call1, ir_emit_call3, ir_emit_call_text, ir_emit_cold_label, ir_emit_empty_struct, ir_emit_label, ir_emit_optional_none_value, ir_emit_optional_of, ir_emit_registered_rcall_pair, ir_emit_result_flag_field, ir_emit_return_call, ir_emit_return_err, ir_emit_return_ok, ir_rc_release_reg, ir_rc_retain_reg
 from ir_lower import ir_emit_default_elsewhere
 from ir_json_read_emit import ir_branch, ir_emit_decode_body, ir_emit_read_array_body, ir_emit_read_members_body, ir_emit_read_object_body, ir_load_var, ir_op_word, ir_word, text_word
 
@@ -236,14 +236,20 @@ fn ir_emit_put_struct_body(tid: Int):
     for name, i in info.fields:
         value_tid := info.field_types[i]
         kind := ir_type_from_tid(value_tid)
+        # a container keeps its value for the whole call if nothing assigns a field of this
+        # name (ir_field_lasts_the_call). any other needs a count while it is written.
+        lasts := not ir_assigned_field_names.contains(name)
         value := ir_reg()
-        ir_emit("field {value} {source} {i * 8} {kind} {name}")
+        ir_emit("field {value} {source} {i * 8} {kind} {name}{if lasts: " lasts" else: ""}")
         after := texts[i + 1]
         if kind == "string":
             text = ir_emit_put_text(handle, value, text, after)
             continue
         ir_emit_put_constant(handle, text)
+        counted := if lasts: "" else: ir_rc_kind(kind)
+        ir_rc_retain_reg(value, counted)
         put := ir_emit_put(value_tid, Arguments().with(out).with(value).with(inside))
+        ir_rc_release_reg(value, counted)
         if get_type_info(value_tid).kind != "primitive":
             next_l := ir_label()
             ir_branch(put, next_l, deep_l)

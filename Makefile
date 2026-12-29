@@ -97,12 +97,12 @@ test-cycle-gc:
 	cargo test -p pith-runtime --locked -- --ignored --test-threads=1 cycle:: collections::map::tests::buffered_map
 
 # model-check the runtime's park/wake and count protocols (the blocking-pool
-# handshake, channel park/wake, task await, weak upgrade, mutex, semaphore and
-# wait group) with loom; see runtime/src/loom_models. then do the same for the
-# protocols of std that are written in Pith; see runtime/loom_pith. the models
-# with three threads explore up to three preemptions by default, which takes
-# about a second. LOOM_MAX_PREEMPTIONS=5 takes ten, and 100, which lifts the
-# bound, more than ten minutes.
+# handshake, task await, weak upgrade, mutex, semaphore and wait group) with
+# loom; see runtime/src/loom_models. then do the same for the protocols of std
+# that are written in Pith; see runtime/loom_pith. the models with three
+# threads explore up to three preemptions by default. that takes about a
+# minute, nearly all of it for channels. LOOM_MAX_PREEMPTIONS changes the
+# bound, and without one (100) even the small models take more than ten minutes.
 # its own target dir, since the cfg flag rebuilds every crate.
 loom-check: build
 	RUSTFLAGS="--cfg loom" cargo test --release -p pith-runtime --locked --target-dir target/loom --lib loom_

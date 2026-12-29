@@ -1498,17 +1498,6 @@ fn append_sealed_flight(out: ByteBuffer, cipher: Int, key: Bytes, iv: Bytes, sta
         offset = chunk_end
     return seq
 
-# write a handshake flight as however many sealed records it needs: a
-# certificate chain larger than one record's plaintext ceiling (rfc 8446 §5.1)
-# fragments across records, each consuming a sequence number. returns the next
-# free sequence number.
-fn write_sealed_flight(stream: TcpStream, cipher: Int, key: Bytes, iv: Bytes, start_seq: Int, payload: Bytes) -> Int!:
-    out := bytes.buffer_with_capacity(payload.len() + 32)
-    errdefer out.free()
-    seq := append_sealed_flight(out, cipher, key, iv, start_seq, payload)!
-    native_write_all(stream, out.take_bytes())!
-    return seq
-
 # the plaintext counterpart, for the 1.2 server flight.
 fn write_plaintext_flight(stream: TcpStream, payload: Bytes) -> Int!:
     mut offset := 0

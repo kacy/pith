@@ -36,6 +36,8 @@ pub const ERR_INVALID_LAYOUT: i64 = 4;
 pub const ERR_UNRESOLVED_CALL: i64 = 5;
 pub const ERR_VALUE_ON_NONE: i64 = 6;
 pub const ERR_INT_OVERFLOW: i64 = 7;
+pub const ERR_OK_OF_FAILED: i64 = 8;
+pub const ERR_ERR_OF_OK: i64 = 9;
 
 #[no_mangle]
 pub unsafe extern "C" fn pith_runtime_error(code: i64) -> i64 {
@@ -49,6 +51,8 @@ pub unsafe extern "C" fn pith_runtime_error(code: i64) -> i64 {
         }
         ERR_VALUE_ON_NONE => "value() on none",
         ERR_INT_OVERFLOW => "integer overflow",
+        ERR_OK_OF_FAILED => "ok of a failed result",
+        ERR_ERR_OF_OK => "err of a result that did not fail",
         _ => "runtime error",
     };
     // a failed allocation and a compiler bug stop the program wherever they

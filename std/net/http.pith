@@ -1146,8 +1146,6 @@ fn headers_block_end(raw_head: Bytes) -> Int:
         end -= 1
     return end
 
-fn headers_block_bounds(raw_head: Bytes) -> List[Int]:
-    return [headers_block_start(raw_head), headers_block_end(raw_head)]
 fn request_line_field_bytes(raw_head: Bytes, field_index: Int) -> Bytes:
     line_end := request_line_end(raw_head)
     mut field_start := 0
@@ -5285,9 +5283,9 @@ pub fn send_response_bytes(fd: Int, response: Bytes) -> Int!:
 # sends a raw response string to a file descriptor.
 pub fn send_response(fd: Int, response: String) -> Int!:
     return send_response_bytes(fd, bytes.from_string_utf8(response))
+
 # the header fields of a response head as a map. a repeated name keeps its last
-# value; Set-Cookie values, which cannot be combined, are read with
-# response_set_cookie_headers.
+# value.
 fn response_headers_map(raw_head: Bytes) -> Map[String, String]:
     mut result: Map[String, String] := {}
     # the names so far, to find a repeat in any case. the last one wins, under
@@ -5317,30 +5315,6 @@ fn response_headers_map(raw_head: Bytes) -> Map[String, String]:
                     else:
                         names.push(name)
                     result.insert(name, line_text.substring(colon + 1, line_text.len()).trim())
-            line_start = pos + 1
-        pos += 1
-    return result
-
-# every Set-Cookie value in a response head, in the order they arrived.
-fn response_set_cookie_headers(raw_head: Bytes) -> List[String]:
-    mut result: List[String] := []
-    hdrs := headers_bytes(raw_head)
-    mut line_start := 0
-    mut pos := 0
-    while pos <= hdrs.len():
-        at_end := pos == hdrs.len()
-        mut at_nl := false
-        if not at_end:
-            at_nl = hdrs[pos] == 10
-        if at_end or at_nl:
-            line_end := trim_trailing_cr(hdrs, line_start, pos)
-            if line_end > line_start:
-                colon := find_byte(hdrs, line_start, 58)
-                if colon > line_start and colon < line_end:
-                    if header_name_matches(hdrs, line_start, colon, "Set-Cookie"):
-                        value_start := trim_ascii_start(hdrs, colon + 1, line_end)
-                        value_end := trim_ascii_end(hdrs, value_start, line_end)
-                        result.push(decode_utf8(hdrs.slice(value_start, value_end)) catch "")
             line_start = pos + 1
         pos += 1
     return result

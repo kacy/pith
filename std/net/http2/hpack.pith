@@ -161,12 +161,6 @@ fn read_bytes(reader: binary.Reader, count: Int) -> Bytes!:
         fail result.err.message
     return result.ok
 
-fn decode_utf8(data: Bytes) -> String!:
-    text := data.to_string_utf8()
-    if text.is_err:
-        fail text.err
-    return text.ok
-
 # a low bit mask of `n` ones.
 fn low_mask(n: Int) -> Int:
     return bits.shl(1, n) - 1
@@ -222,16 +216,6 @@ fn write_string(out: ByteBuffer, text: String, use_huffman: Bool):
     write_integer(out, tlen, 7, 0)
     if tlen > 0:
         _w := out.write_string_utf8(text) catch 0
-
-# read a string literal, undoing Huffman coding when the H bit is set.
-fn read_string(reader: binary.Reader) -> String!:
-    first := read_u8(reader)!
-    is_huffman := bits.band(first, 128) != 0
-    length := read_integer(reader, 7, first)!
-    raw := read_bytes(reader, length)!
-    if is_huffman:
-        return decode_utf8(huffman.decode(raw)!)!
-    return decode_utf8(raw)!
 
 # --- dynamic table (RFC 7541 §2.3.2, §4) ---
 
@@ -423,13 +407,6 @@ pub struct Decoder:
 # create a decoder with the given maximum dynamic table size.
 pub fn new_decoder(max_size: Int) -> Decoder:
     return Decoder(new_dynamic_table(max_size))
-
-# read a header-field name that is either an index or an inline literal.
-fn read_name(table: DynamicTable, reader: binary.Reader, first: Int, prefix_bits: Int) -> String!:
-    index := read_integer(reader, prefix_bits, first)!
-    if index == 0:
-        return read_string(reader)!
-    return table.get_field(index)!.name
 
 # direct-cursor integer decoder over `block` starting at `pos`, returning (value, next_pos).
 fn decode_int_at(block: Bytes, pos: Int, n: Int, prefix_bits: Int, first: Int) -> (Int, Int)!:

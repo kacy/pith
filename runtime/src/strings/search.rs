@@ -126,6 +126,27 @@ struct Parts<'a, const PARTS: usize, const ANY_CASE: bool> {
     distances: [usize; PARTS],
 }
 
+/// The place of the last byte that isn't `first`, or None if there is none near the end of the
+/// part. `cases` is the bit that makes `first` lower case, if it is a letter that can have either.
+#[inline(always)]
+fn last_unlike(part: &[u8], first: u8, cases: u8) -> Option<usize> {
+    let last = part.len() - 1;
+    if part[last] | cases != first {
+        return Some(last);
+    }
+    let near = &part[part.len().saturating_sub(NEAR_THE_END)..];
+    let before = part.len() - near.len();
+    // 8 bytes at a time, since a part can be a long row of one byte
+    let (rest, words) = near.as_rchunks::<8>();
+    for (i, word) in words.iter().enumerate().rev() {
+        let unlike = (u64::from_le_bytes(*word) | u64::from_le_bytes([cases; 8])) ^ u64::from_le_bytes([first; 8]);
+        if unlike != 0 {
+            return Some(before + rest.len() + i * 8 + 7 - unlike.leading_zeros() as usize / 8);
+        }
+    }
+    rest.iter().rposition(|byte| byte | cases != first).map(|at| before + at)
+}
+
 impl<'a, const PARTS: usize, const ANY_CASE: bool> Wanted for Parts<'a, PARTS, ANY_CASE> {
     type Source = &'a [&'a [u8]; PARTS];
 
@@ -136,15 +157,7 @@ impl<'a, const PARTS: usize, const ANY_CASE: bool> Wanted for Parts<'a, PARTS, A
         for (i, part) in parts.iter().enumerate() {
             let first = part[0] | case_of(part[0]);
             // equal bytes say little in a row of that byte
-            let is_like_first = |at: usize| part[at] | case_of(part[at]) == first;
-            let last = part.len() - 1;
-            let mut distance = last;
-            while distance > last.saturating_sub(NEAR_THE_END) && is_like_first(distance) {
-                distance -= 1;
-            }
-            if is_like_first(distance) {
-                distance = last;
-            }
+            let distance = last_unlike(part, first, case_of(part[0])).unwrap_or(part.len() - 1);
             all.first[i] = first;
             all.first_cases[i] = case_of(part[0]);
             all.second[i] = part[distance] | case_of(part[distance]);
@@ -635,7 +648,9 @@ pub(crate) fn mask_of<const N: usize, const AVX2: bool>(hits: [u8; N]) -> u64 {
 /// Looks at the places from `start` to `places` in a text for what is wanted. `start` is less than
 /// `places`.
 ///
-/// It counts the work that goes into wrong places, in pieces that take 1 to 2 ns.
+/// It counts the work that goes into wrong places. A comparison of a long part counts 1, and 1
+/// more for each 256 bytes that it read. `ManyParts` counts `WRONG_PART` for each wrong part, which
+/// is more than it takes, since `Words` is so much faster at those.
 struct Scan<'a, W> {
     wanted: &'a W,
     text: &'a [u8],
@@ -1237,6 +1252,26 @@ mod tests {
         };
         find_all(|text, parts, start| find_first::<false>(text, parts.iter().copied(), start));
         find_all(|text, parts, start| find_first::<true>(text, parts.iter().copied(), start));
+    }
+
+    #[test]
+    fn the_last_unlike_byte_agrees_with_a_simple_loop() {
+        for (first, cases, others) in [(b'-', 0, *b"a\x0d"), (b'm', 0x20, *b"n-"), (b'm', 0, *b"M\0")] {
+            for size in 1..=NEAR_THE_END + 9 {
+                for at in 1..=size {
+                    for other in others {
+                        let mut part = vec![first; size];
+                        if at < size {
+                            part[at] = other;
+                        }
+                        part[size / 2] &= !cases;
+                        let near = size.saturating_sub(NEAR_THE_END)..size;
+                        let simple = near.rev().find(|&at| part[at] | cases != first);
+                        assert_eq!(last_unlike(&part, first, cases), simple, "{part:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

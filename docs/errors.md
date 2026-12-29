@@ -731,9 +731,9 @@ compiles clean and dies much later as a silent unknown call in the backend.
 
 The caret points at the undeclared name, wherever it sits in the list. A type that the
 module only uses, and another module declares, counts as undeclared: import it from the
-module that declares it. In the same way, `alias.Name` finds only what the module behind
-the alias declares (E202 for a type or an interface), and the alias has to be one that an
-import of the file introduces.
+module that declares it. `alias.Name` finds only what the module behind the alias declares
+(E202 for a type or an interface), and an import in the same file has to introduce the
+alias.
 
 ```
 error[E246]: 'imaginary_helper' is not declared by module 'helper'
@@ -1135,13 +1135,13 @@ error[E267]: 'grow' asks for itself at ever larger types, 100 levels deep; the c
          ^
 ```
 
-The size of a type alone is never the reason. A program can use a list that nests 200 deep,
-or put 200 adapters around each other.
+A large type is allowed: a program can use a list that nests 200 deep, or put 200 adapters
+around each other.
 
-There is also a limit on the whole program: 50,000 instances, and 8,000,000 characters in
-the names of their types. It stops generics that branch, where each of 20 functions uses the
-next one at two new types and the last one gets a million types. It also stops a type that
-doubles each time, such as `Boom[(T, T)]`, long before it is 100 levels deep:
+A whole program can have 50,000 instances, and 8,000,000 characters in the names of their
+types. This limit applies to generics that branch: if each of 20 functions uses the next one
+at two new types, the last one gets a million types. It also applies to a type that doubles
+each time, such as `Boom[(T, T)]`, long before it is 100 levels deep:
 
 ```
 error[E267]: the program uses its generics at 50001 combinations of types, with 7386125 characters of type names; the compiler stops there, at 'f13'

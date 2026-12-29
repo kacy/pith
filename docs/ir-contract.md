@@ -754,7 +754,9 @@ shapes alongside backend-native inline fast paths:
 
 These are distinct from code-generation choices that belong in the back end
 regardless. The LLVM back end makes its own (see
-[its README](../backend/llvm/README.md)). The Cranelift one inlines `bytes_get`, `bytes_get_strict`, `bytes_len`,
+[its README](../backend/llvm/README.md)). On x86-64 Linux it also takes a struct's
+block from the thread's freelist in place (`pith.struct_new` in `prelude.ll`) and calls
+`pith_struct_alloc_unset` only when the list is empty. The Cranelift one inlines `bytes_get`, `bytes_get_strict`, `bytes_len`,
 `bytes_read_word`, Cranelift `v128` 16-byte SIMD masks (`bytes_mask_eq16`,
 `bytes_mask_any4_16`, `bytes_mask_lt16`), `byte_buffer_{len,write_byte,write_word}`,
 `pith_bytes_data_ptr`, raw load/store helpers (`pith_load_u*`, `pith_store_u*`),

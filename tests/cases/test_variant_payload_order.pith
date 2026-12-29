@@ -1,0 +1,51 @@
+# the fields of an enum variant are built in order, before the variant, and a field that
+# fails leaves the function without making one.
+
+enum Reply:
+    Nothing
+    Text(String, Int)
+    Pair((String, List[String]), Int)
+    Maybe(String?, List[String], Int)
+    Inside(Reply, Int)
+
+fn number(text: String) -> Int!:
+    return parse_int(text)
+
+fn made(kind: Int, text: String) -> Reply!:
+    name := "name {text}"
+    if kind == 0:
+        return Reply.Text(name, number(text)!)
+    if kind == 1:
+        return Reply.Pair((name, ["in {text}"]), number(text)!)
+    if kind == 2:
+        return Reply.Maybe("maybe {text}", ["in {text}"], number(text)!)
+    return Reply.Inside(Reply.Text("inner {text}", kind), number(text)!)
+
+fn step(log: List[String], name: String) -> Int:
+    log.push(name)
+    return log.len()
+
+enum Order:
+    Three(Int, Int, Int)
+
+fn shown(reply: Reply) -> String:
+    return match reply:
+        Reply.Nothing => "nothing"
+        Reply.Text(name, n) => "text {name} {n}"
+        Reply.Pair(pair, n) => "pair {pair.0} {pair.1} {n}"
+        Reply.Maybe(name, parts, n) => "maybe {name} {parts} {n}"
+        Reply.Inside(inner, n) => "inside {shown(inner)} {n}"
+
+fn main():
+    for kind in 0..4:
+        for text in ["7", "x"]:
+            print(shown(made(kind, text) catch Reply.Nothing))
+    log: List[String] := []
+    match Order.Three(step(log, "a"), step(log, "b"), step(log, "c")):
+        Order.Three(a, b, c) => print("{a} {b} {c} {log}")
+    # a field that is a name keeps its own count
+    parts := ["kept"]
+    first := Reply.Maybe(none, parts, 1)
+    second := Reply.Maybe("again", parts, 2)
+    parts.push("later")
+    print("{shown(first)} | {shown(second)} | {parts}")

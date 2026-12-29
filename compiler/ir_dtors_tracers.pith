@@ -504,25 +504,24 @@ fn ir_variant_needs_dtor(enum_name: String, variant_key: String, tid: Int) -> Bo
             return true
     return false
 
-# make a boxed enum value: slot 0 is the variant tag, slots 1..n hold this
-# variant's own payload fields (exact arity). a variant without fields owns
-# nothing, so it is a constant of the runtime and not an allocation.
-pub fn ir_emit_variant_alloc(enum_name: String, variant_key: String, payload_count: Int, tid: Int) -> Int:
-    tag := ir_struct_field_index_lookup[variant_key]
+## build a boxed enum value from the registers of its payload, which it takes over: slot 0
+## is the variant tag, and slots 1..n hold this variant's own fields. a variant without
+## fields owns nothing, so it is a constant of the runtime and not an allocation.
+pub fn ir_emit_variant_of(enum_name: String, variant_key: String, payload: List[Int], tid: Int) -> Int:
     needs_dtor := ir_variant_needs_dtor(enum_name, variant_key, tid)
-    if payload_count == 0 and not needs_dtor:
-        tag_r := ir_reg()
-        ir_emit("iconst {tag_r} {tag}")
-        r := ir_reg()
+    r := ir_reg()
+    tag_r := ir_reg()
+    ir_emit("iconst {tag_r} {ir_struct_field_index_lookup[variant_key]}")
+    if payload.is_empty() and not needs_dtor:
         ir_emit_call1(r, "pith_unit_variant", "struct:" + enum_name, tag_r)
         return r
     count_r := ir_reg()
-    ir_emit("iconst {count_r} {payload_count + 1}")
-    r := ir_reg()
+    ir_emit("iconst {count_r} {payload.len() + 1}")
     ir_emit_call1(r, "__struct_alloc", "struct:" + enum_name, count_r)
-    tag_r := ir_reg()
-    ir_emit("iconst {tag_r} {tag}")
+    # nothing may come between these stores: the backend skips the zeroing for them
     ir_emit("sstore {r} 0 {tag_r}")
+    for field_r, i in payload:
+        ir_emit("sstore {r} {i + 1} {field_r}")
     if needs_dtor:
         inst := ir_generic_enum_instance_dtor(enum_name, tid)
         if inst.len() > 0:

@@ -90,7 +90,6 @@ pub const LOOP_ALLOC_LIST_CALLS: &[&str] = &[
     "pith_list_new_struct",
     "pith_list_new_bytes",
     "pith_list_new_closure",
-    "pith_list_new_set",
     "pith_list_new_channel",
     "pith_list_new_sync",
     "pith_list_of",

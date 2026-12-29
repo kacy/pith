@@ -4,6 +4,8 @@
 //! LLVM makes most of the vector instructions out of plain loops, for whatever CPU the runtime
 //! is built for. On x86-64 each loop is there twice, and the second one is for AVX2.
 
+use std::borrow::Cow;
+
 use crate::bytes::{bytes_if_live, with_bytes3};
 use crate::collections::list::{with_list_ref_handle, ListTypeTag};
 use crate::ffi_util::{with_cstr_bytes, with_cstr_bytes2};
@@ -18,8 +20,12 @@ const MANY_PLACES: usize = 32;
 const NEAR: usize = 2048;
 
 /// How much work can go into places that only look like a part, before `find_slowly` does the
-/// rest. There can be one more for every 8 places.
-const WRONG_PLACES: usize = 64;
+/// rest. A piece of work is a place, or 32 bytes of a longer comparison. There can be one more for
+/// every 8 places, and for every 8 bytes of the parts, which `find_slowly` has to go over.
+const WRONG_PLACES: usize = 256;
+
+/// How far from the end of a part its second byte can be. Each search looks for that byte.
+const NEAR_THE_END: usize = 64;
 
 /// What a loop looks for.
 trait Wanted {
@@ -27,8 +33,8 @@ trait Wanted {
     /// `bytes_at` has the bytes that are at a distance after the places.
     fn hits<const N: usize>(&self, bytes_at: impl Fn(usize) -> [u8; N]) -> [u8; N];
 
-    /// Whether a place with a hit is the right one.
-    fn is_at(&self, text: &[u8], place: usize) -> bool;
+    /// 0 if a place with a hit is the right one, or else the work it took to find out.
+    fn work_at(&self, text: &[u8], place: usize) -> usize;
 }
 
 /// Bytes, any of which is wanted.
@@ -57,8 +63,8 @@ impl<const MEMBERS: usize> Wanted for Members<MEMBERS> {
     }
 
     #[inline(always)]
-    fn is_at(&self, _text: &[u8], _place: usize) -> bool {
-        true
+    fn work_at(&self, _text: &[u8], _place: usize) -> usize {
+        0
     }
 }
 
@@ -84,12 +90,14 @@ impl<'a, const PARTS: usize, const ANY_CASE: bool> Parts<'a, PARTS, ANY_CASE> {
             let part = parts[i.min(parts.len() - 1)];
             let first = part[0] | case_of(part[0]);
             // equal bytes say little in a row of that byte
-            let mut distance = part.len() - 1;
-            while distance > 0 && part[distance] | case_of(part[distance]) == first {
+            let is_like_first = |at: usize| part[at] | case_of(part[at]) == first;
+            let last = part.len() - 1;
+            let mut distance = last;
+            while distance > last.saturating_sub(NEAR_THE_END) && is_like_first(distance) {
                 distance -= 1;
             }
-            if distance == 0 {
-                distance = part.len() - 1;
+            if is_like_first(distance) {
+                distance = last;
             }
             all.first[i] = first;
             all.first_cases[i] = case_of(part[0]);
@@ -117,16 +125,20 @@ impl<const PARTS: usize, const ANY_CASE: bool> Wanted for Parts<'_, PARTS, ANY_C
     }
 
     #[inline(always)]
-    fn is_at(&self, text: &[u8], place: usize) -> bool {
+    fn work_at(&self, text: &[u8], place: usize) -> usize {
         let rest = &text[place..];
+        let mut work = 1;
         // a loop, since a closure here is a call for LLVM
         for (i, part) in self.parts.iter().enumerate() {
             let cases = if ANY_CASE { self.first_cases[i] } else { 0 };
-            if (PARTS == 1 || rest[0] | cases == self.first[i]) && part.len() <= rest.len() && is_same::<ANY_CASE>(&rest[..part.len()], part) {
-                return true;
+            if (PARTS == 1 || rest[0] | cases == self.first[i]) && part.len() <= rest.len() {
+                match difference::<ANY_CASE>(&rest[..part.len()], part) {
+                    0 => return 0,
+                    more => work += more,
+                }
             }
         }
-        false
+        work
     }
 }
 
@@ -192,8 +204,8 @@ impl Wanted for ManyMembers {
     }
 
     #[inline(always)]
-    fn is_at(&self, _text: &[u8], _place: usize) -> bool {
-        true
+    fn work_at(&self, _text: &[u8], _place: usize) -> usize {
+        0
     }
 }
 
@@ -217,8 +229,9 @@ impl<const ANY_CASE: bool> Wanted for ManyParts<'_, ANY_CASE> {
     }
 
     #[inline(always)]
-    fn is_at(&self, text: &[u8], place: usize) -> bool {
+    fn work_at(&self, text: &[u8], place: usize) -> usize {
         let rest = &text[place..];
+        let mut work = 1;
         let mut bits = self.first.bits_of(rest[0]) & self.second.bits_of(rest[self.distance]);
         while bits != 0 {
             let mut i = bits.trailing_zeros() as usize;
@@ -226,31 +239,54 @@ impl<const ANY_CASE: bool> Wanted for ManyParts<'_, ANY_CASE> {
                 let last = part.len() - 1;
                 // most of the wrong places differ in the last byte. for the others, `memcmp` does
                 // not have to guess the size, which differs between the parts
-                if last < rest.len() && is_same_byte::<ANY_CASE>(rest[last], part[last]) && if ANY_CASE { is_same::<true>(&rest[..=last], part) } else { &rest[..=last] == part } {
-                    return true;
+                if last < rest.len() && is_same_byte::<ANY_CASE>(rest[last], part[last]) {
+                    let there = &rest[..=last];
+                    match if ANY_CASE || last >= 128 { difference::<ANY_CASE>(there, part) } else { usize::from(there != part) } {
+                        0 => return 0,
+                        more => work += more,
+                    }
                 }
                 i += 8;
             }
             bits &= bits - 1;
         }
-        false
+        work
     }
 }
 
-/// Whether two slices of one size are the same. A few bytes don't need a call. The bytes at both
-/// ends are compared at once, since a place that is wrong can be so at either end.
+/// 0 if two slices of one size are the same, or else the work it took to find out. A few bytes
+/// don't need a call. The bytes at both ends are compared at once, since a place that is wrong can
+/// be so at either end.
 #[inline(always)]
-fn is_same<const ANY_CASE: bool>(one: &[u8], other: &[u8]) -> bool {
+fn difference<const ANY_CASE: bool>(one: &[u8], other: &[u8]) -> usize {
     let is_same_word = |one: u64, other: u64| if ANY_CASE { in_lower_case(one) == in_lower_case(other) } else { one == other };
     if let (Some(a), Some(b), Some(c), Some(d)) = (one.first_chunk(), other.first_chunk(), one.last_chunk(), other.last_chunk()) {
         let ends_are_same = is_same_word(u64::from_le_bytes(*a), u64::from_le_bytes(*b)) & is_same_word(u64::from_le_bytes(*c), u64::from_le_bytes(*d));
-        return ends_are_same && (one.len() <= 16 || if ANY_CASE { one.eq_ignore_ascii_case(other) } else { one == other });
+        return if ends_are_same && one.len() > 16 { difference_in_pieces::<ANY_CASE>(one, other) } else { usize::from(!ends_are_same) };
     }
     if let (Some(a), Some(b), Some(c), Some(d)) = (one.first_chunk(), other.first_chunk(), one.last_chunk(), other.last_chunk()) {
         let word = |bytes: [u8; 4]| u64::from(u32::from_le_bytes(bytes));
-        return is_same_word(word(*a), word(*b)) & is_same_word(word(*c), word(*d));
+        return usize::from(!(is_same_word(word(*a), word(*b)) & is_same_word(word(*c), word(*d))));
     }
-    one.iter().zip(other).all(|(&one, &other)| is_same_byte::<ANY_CASE>(one, other))
+    usize::from(!one.iter().zip(other).all(|(&one, &other)| is_same_byte::<ANY_CASE>(one, other)))
+}
+
+/// `difference` for more bytes. It compares pieces that get larger, so that the work is at most a
+/// few times what the bytes before the difference need. Most places don't get here, and the loops
+/// that search are only fast while they are small.
+#[cold]
+#[inline(never)]
+fn difference_in_pieces<const ANY_CASE: bool>(one: &[u8], other: &[u8]) -> usize {
+    let (mut at, mut end) = (0, 128);
+    while at < one.len() {
+        end = end.min(one.len());
+        let is_same = if ANY_CASE { one[at..end].eq_ignore_ascii_case(&other[at..end]) } else { one[at..end] == other[at..end] };
+        if !is_same {
+            return 1 + end / 32;
+        }
+        (at, end) = (end, end * 4);
+    }
+    0
 }
 
 /// Whether two bytes are the same.
@@ -335,8 +371,8 @@ pub(crate) fn mask_of<const N: usize, const AVX2: bool>(hits: [u8; N]) -> u64 {
 struct Scan<'a, W> {
     wanted: W,
     text: &'a [u8],
-    /// what a wrong place costs
-    work: usize,
+    /// how many bytes the parts have, about
+    size: usize,
     start: usize,
     places: usize,
 }
@@ -347,11 +383,12 @@ impl<W: Wanted> Scan<'_, W> {
     fn first_of(&self, mut mask: u64, base: usize, wrong: &mut usize) -> Option<Found> {
         while mask != 0 {
             let place = base + mask.trailing_zeros() as usize;
-            if self.wanted.is_at(self.text, place) {
+            let work = self.wanted.work_at(self.text, place);
+            if work == 0 {
                 return Some(Found::At(place));
             }
-            *wrong += self.work;
-            if *wrong > WRONG_PLACES + (place - self.start) / 8 {
+            *wrong += work;
+            if *wrong > WRONG_PLACES + (self.size + place - self.start) / 8 {
                 return Some(Found::TooMany(place));
             }
             mask &= mask - 1;
@@ -441,7 +478,7 @@ fn find_parts_here<const PARTS: usize, const ANY_CASE: bool, const AVX2: bool>(t
     let reach = wanted.distances.iter().fold(0, |reach, &distance| reach.max(distance));
     let places = end.min(text.len().saturating_sub(reach));
     if start < places {
-        let scan = Scan { wanted, text, work: 1 + reach / 32, start, places };
+        let scan = Scan { wanted, text, size: reach, start, places };
         // SAFETY: the text goes on for `reach` bytes after the last place, and each caller with
         // `AVX2` runs on such a CPU.
         match unsafe { scan.run::<AVX2>() } {
@@ -476,22 +513,22 @@ fn find_parts_with_tables<const ANY_CASE: bool>(text: &[u8], parts: &[&[u8]], st
         }
     };
     let (mut first, mut second) = (Tables::default(), Tables::default());
-    let (mut shortest, mut longest) = (usize::MAX, 0);
+    let (mut shortest, mut size) = (usize::MAX, 0);
     for (i, part) in parts.iter().enumerate() {
         add(&mut first, part[0], i);
         shortest = shortest.min(part.len());
-        longest = longest.max(part.len());
+        size += part.len();
     }
     // equal bytes say little in a row of that byte
     let differs_at = |&at: &usize| parts.iter().all(|part| !part[at].eq_ignore_ascii_case(&part[0]));
-    let distance = (1..shortest).rev().find(differs_at).unwrap_or(shortest - 1);
+    let distance = (1..shortest).rev().take(NEAR_THE_END).find(differs_at).unwrap_or(shortest - 1);
     for (i, part) in parts.iter().enumerate() {
         add(&mut second, part[distance], i);
     }
     let wanted = ManyParts::<ANY_CASE> { parts, first, second, distance };
     let places = end.min(text.len() - distance);
     // small blocks are faster where a part is near, and larger ones where none is
-    let mut scan = Scan { wanted, text, work: 1 + longest / 32, start, places: places.min(start + 128) };
+    let mut scan = Scan { wanted, text, size, start, places: places.min(start + 128) };
     // SAFETY: the distance is less than the size of any part, so that there are 32 places, and the
     // text goes on for that distance after the last one.
     let mut found = unsafe { scan.in_blocks::<32, true>() };
@@ -508,20 +545,25 @@ fn find_parts_with_tables<const ANY_CASE: bool>(text: &[u8], parts: &[&[u8]], st
 }
 
 /// `find_parts` for a text that looks like the parts almost everywhere. `memmem` takes linear
-/// time for each window of the text, and a window has a few times the size of a part, so that
-/// a part that is near is found without a look at the whole text.
+/// time for each window of the text. The first window has a few times the size of a part, so that
+/// a part that is near is found without a look at much of the text.
 #[cold]
 #[inline(never)]
 fn find_slowly<const ANY_CASE: bool>(text: &[u8], parts: &[&[u8]], start: usize, end: usize) -> Option<usize> {
-    let in_one_case = |bytes: &[u8]| if ANY_CASE { bytes.to_ascii_lowercase() } else { bytes.to_vec() };
-    let parts: Vec<Vec<u8>> = parts.iter().map(|part| in_one_case(part)).collect();
+    let in_one_case = |bytes| if ANY_CASE { Cow::Owned(<[u8]>::to_ascii_lowercase(bytes)) } else { Cow::Borrowed(bytes) };
+    let parts: Vec<Cow<[u8]>> = parts.iter().map(|&part| in_one_case(part)).collect();
     let longest = parts.iter().fold(0, |longest, part| longest.max(part.len()));
-    let size = 4096.max(longest * 4);
-    (start..end).step_by(size).find_map(|at| {
+    let (mut at, mut size) = (start, longest * 4);
+    while at < end {
         let window = in_one_case(&text[at..text.len().min(at + size + longest)]);
-        let place = parts.iter().filter_map(|part| find_with_memmem(&window, part)).min()?;
-        (place < size.min(end - at)).then_some(at + place)
-    })
+        let place = at + parts.iter().filter_map(|part| find_with_memmem(&window, part)).min().unwrap_or(size);
+        if place < end.min(at + size) {
+            return Some(place);
+        }
+        at += size;
+        size = size.max(4096);
+    }
+    None
 }
 
 fn find_with_memmem(text: &[u8], part: &[u8]) -> Option<usize> {
@@ -674,7 +716,7 @@ fn find_members_with_tables(members: &[u8], text: &[u8]) -> Option<usize> {
     for (i, &member) in members.iter().enumerate() {
         tables.add(member, i);
     }
-    let scan = Scan { wanted: ManyMembers(tables), text, work: 0, start: 0, places: text.len() };
+    let scan = Scan { wanted: ManyMembers(tables), text, size: 0, start: 0, places: text.len() };
     // SAFETY: every byte of the text is a place, and there are at least as many as a block has.
     match unsafe { if text.len() >= 64 { scan.in_blocks::<64, true>() } else { scan.in_blocks::<32, true>() } } {
         Found::At(place) => Some(place),
@@ -709,7 +751,7 @@ fn find_member_with_avx2<const MEMBERS: usize>(members: &[u8], text: &[u8]) -> O
 /// `find_member`, with instructions for AVX2 if `AVX2` is true.
 #[inline(always)]
 fn find_member_here<const MEMBERS: usize, const AVX2: bool>(members: &[u8], text: &[u8]) -> Option<usize> {
-    let scan = Scan { wanted: Members::<MEMBERS>::of(members), text, work: 0, start: 0, places: text.len() };
+    let scan = Scan { wanted: Members::<MEMBERS>::of(members), text, size: 0, start: 0, places: text.len() };
     // SAFETY: every byte of the text is a place, and each caller with `AVX2` runs on such a CPU.
     match unsafe { scan.run::<AVX2>() } {
         Found::At(place) => Some(place),

@@ -473,6 +473,24 @@ fn a_cleared_list_of_strings_fills_the_same_buffer_again() {
 }
 
 #[test]
+fn a_cleared_list_of_strings_keeps_only_a_short_buffer() {
+    use crate::runtime_core::pool::LIST_BUF_MAX_CAP;
+    unsafe {
+        for (held, kept) in [(LIST_BUF_MAX_CAP, LIST_BUF_MAX_CAP), (LIST_BUF_MAX_CAP + 1, 0)] {
+            let list = pith_list_new(8, 1);
+            for _ in 0..held {
+                let s = crate::pith_copy_bytes_to_cstring(b"one of many");
+                pith_list_push_value_owned(list, s as i64);
+            }
+            pith_list_clear_value(list);
+            assert_eq!((&*(list.ptr as *const ListImpl)).values8.cap, kept);
+            assert_eq!(pith_list_len(list), 0);
+            pith_list_release(list);
+        }
+    }
+}
+
+#[test]
 fn setting_an_index_over_itself_keeps_the_element_alive() {
     unsafe {
         let (list, s) = list_owning_one_element(b"self");

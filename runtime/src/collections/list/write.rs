@@ -9,6 +9,7 @@ use super::{
     with_list_ref, ListImpl, ListTypeTag, PithList,
 };
 use crate::collections::{store_with_barrier, StoreBarrier};
+use crate::runtime_core::pool::LIST_BUF_MAX_CAP;
 
 /// Push element to end of list (internal/test helper).
 ///
@@ -564,8 +565,12 @@ pub unsafe extern "C" fn pith_list_clear_value(list: PithList) {
     // SAFETY: `with_list_mut` validates `list` before detaching its storage.
     let taken = unsafe {
         with_list_mut(list, |impl_ref| {
-            if impl_ref.type_tag == ListTypeTag::String && impl_ref.uses_value_storage() {
-                // releasing a string runs no pith code, so the list keeps its buffer
+            if impl_ref.type_tag == ListTypeTag::String
+                && impl_ref.uses_value_storage()
+                && impl_ref.values8.cap <= LIST_BUF_MAX_CAP
+            {
+                // releasing a string runs no pith code, so the list keeps its buffer,
+                // unless that is longer than one the pool keeps
                 let held = impl_ref.values8.len();
                 impl_ref.values8.clear();
                 // SAFETY: the buffer still has the strings the list let go of.

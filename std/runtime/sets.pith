@@ -67,10 +67,17 @@ pub fn set_contains(set: Table, text: Pointer) -> Bool:
 
 ## `set.contains(data)`.
 pub fn set_contains_bytes(set: Table, data: Bytes) -> Bool:
-    start := unsafe data.pointer()
     count := data.len()
+    # with this branch on its own, Cranelift tests `data` with branches too, and the search
+    # doesn't wait for the results
+    if count == 0:
+        return has_empty(set)
+    start := unsafe data.pointer()
     slot := if count <= SHORT: unsafe seek_short(set, start, count, false) else: unsafe seek_long(set, start, count, false)
     return slot >= 0
+
+fn has_empty(set: Table) -> Bool:
+    return (unsafe seek_short(set, Pointer(0), 0, false)) >= 0
 
 ## `set.remove(number)`: nothing happens if the set doesn't have it.
 pub fn set_remove_int(set: Table, number: Int):

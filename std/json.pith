@@ -17,6 +17,7 @@ import std.fs as fs
 import std.os.path as os_path
 import std.bits as bits
 from std.bytes import ByteBuffer
+from std.io import string_buffer_storage
 
 extern "pith":
     fn pith_string_new(length: Int) -> String
@@ -2966,9 +2967,6 @@ fn escaped_text(s: String) -> String:
 
 MAX_ENCODE_DEPTH := 256
 
-fn json_write(out: StringBuffer, handle: Int) -> Int!:
-    return out.write_all(json_encode_result(handle)!)
-
 fn json_encode_result(handle: Int) -> String!:
     out := bytes.buffer_with_capacity(256)
     defer out.free()
@@ -3090,10 +3088,12 @@ fn write_entries(
     out.write_word(125, 1)
     return true
 
+# writes a document after what the buffer holds. one that nests too deep adds nothing.
 fn json_write_bytes(out: ByteBuffer, handle: Int) -> Int!:
     start := out.len()
     pool := json_pool
     if not write_node(pool, out, node_slot_in(pool, handle), 0):
+        out.write_range(out.take_bytes(), 0, start)
         fail "json: maximum encoding depth exceeded"
     if out.len() <= start:
         fail "invalid buffer handle"
@@ -3118,15 +3118,15 @@ pub fn encode(handle: Int) -> String:
 fn json_encode(handle: Int) -> String:
     return json_encode_result(handle) catch "null"
 
-# writes a json value into a string buffer.
+# writes a json value into a string buffer. a failure leaves the buffer as it was.
 pub fn write_to(out: StringBuffer, handle: Int) -> Int!:
-    return json_write(out, handle)
+    return json_write_bytes(string_buffer_storage(out)!, handle)
 
 # encodes a json value straight into bytes.
 pub fn encode_bytes(handle: Int) -> Bytes!:
     return json_encode_bytes_result(handle)
 
-# writes a json value into a byte buffer.
+# writes a json value into a byte buffer. a failure leaves the buffer as it was.
 pub fn write_bytes_to(out: ByteBuffer, handle: Int) -> Int!:
     return json_write_bytes(out, handle)
 

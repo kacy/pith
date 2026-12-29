@@ -1557,6 +1557,12 @@ fn ir_list_sort_emit_name(list_idx: Int) -> String:
         return "list_sort_uints_copy"
     return "list_sort_copy"
 
+# the runtime join for a list expression, which has strings or integers.
+fn ir_list_join_emit_name(list_idx: Int) -> String:
+    if ir_list_element_kind(list_idx) != "int":
+        return "list_join"
+    return if ir_is_unsigned_word(ir_list_element_tid(list_idx)): "list_join_uint" else: "list_join_int"
+
 # the general method dispatch: self-hosted list builtins, closure-typed struct
 # fields, and ordinary impl/builtin methods with ARC bookkeeping.
 fn ir_emit_general_method_call(idx: Int, hooks: IrEmitHooks) -> Int:
@@ -1569,8 +1575,8 @@ fn ir_emit_general_method_call(idx: Int, hooks: IrEmitHooks) -> Int:
     if ir_method_call_is_closure_field(node, mname, obj_type):
         return ir_emit_closure_field_call(idx, node, mname, obj_type, hooks)
     mut emit_name := ir_method_emit_name(mname, obj_type)
-    if emit_name == "list_join" and ir_list_element_kind(node.children[0]) == "int":
-        emit_name = "list_join_int"
+    if emit_name == "list_join":
+        emit_name = ir_list_join_emit_name(node.children[0])
     elif emit_name == "list_sort_copy":
         emit_name = ir_list_sort_emit_name(node.children[0])
     if ir_is_bool_returning_method(emit_name):

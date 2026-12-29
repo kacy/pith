@@ -72,7 +72,12 @@ what `pith check` reports.
   answers with the identifier's range, or null when the cursor is not
   on a renameable symbol. A rename to an empty string, or to anything
   that is not a plain identifier (first byte alpha or `_`, the rest
-  alphanumeric or `_`), is refused with null.
+  alphanumeric or `_`), is refused with null. The rename of a struct, an
+  enum or an interface is refused too, because the definition map does
+  not hold the uses in type annotations. The analysis includes the
+  `test` blocks of imported files, which `pith check` skips, so a rename
+  changes them and references lists them. The standard library's tests
+  are included only when the open file is part of it.
 - **Code actions**: one quickfix per diagnostic in the request whose
   compiler fix is mechanically applicable. The server selects fixes by
   their text, not by diagnostic code: a fix beginning

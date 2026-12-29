@@ -52,40 +52,6 @@ pub unsafe fn with_cstr_str<R>(ptr: *const i8, f: impl FnOnce(&str) -> R) -> Opt
     unsafe { with_cstr_bytes(ptr, |bytes| std::str::from_utf8(bytes).ok().map(f)) }.flatten()
 }
 
-/// Borrow UTF-8 text from two null-terminated C string pointers for the duration of `f`.
-///
-/// Returns `None` if either pointer is null or not valid UTF-8.
-///
-/// # Safety
-/// Same requirements as [`with_cstr_bytes2`].
-#[inline(always)]
-pub unsafe fn with_cstr_str2<R>(
-    a: *const i8,
-    b: *const i8,
-    f: impl FnOnce(&str, &str) -> R,
-) -> Option<R> {
-    // SAFETY: Preconditions forwarded from caller.
-    unsafe { with_cstr_str(a, |a_str| with_cstr_str(b, |b_str| f(a_str, b_str))) }.flatten()
-}
-
-/// Borrow UTF-8 text from a C string for the duration of `f`, passing `""` on null
-/// or invalid UTF-8.
-///
-/// # Safety
-/// Same requirements as [`with_cstr_bytes`].
-#[inline(always)]
-pub unsafe fn with_cstr_str_or_empty<R>(ptr: *const i8, f: impl FnOnce(&str) -> R) -> R {
-    if ptr.is_null() {
-        return f("");
-    }
-    // SAFETY: Caller guarantees `ptr` points to a null-terminated C string.
-    let len = unsafe { crate::strings::pith_cstring_len(ptr) } as usize;
-    // SAFETY: Caller guarantees `ptr` points to a readable, null-terminated C string
-    // of length `len` that stays immutable for the duration of `f`.
-    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
-    f(std::str::from_utf8(bytes).unwrap_or(""))
-}
-
 /// Borrow raw bytes from a C string for the duration of `f`, passing `b""` on null.
 ///
 /// # Safety
@@ -219,7 +185,6 @@ mod tests {
         let null = std::ptr::null();
         assert!(unsafe { with_cstr_bytes(null, |b| b.to_vec()) }.is_none());
         assert!(unsafe { with_cstr_str(null, str::to_owned) }.is_none());
-        assert_eq!(unsafe { with_cstr_str_or_empty(null, str::to_owned) }, "");
     }
 
     #[test]
@@ -230,7 +195,6 @@ mod tests {
 
         assert_eq!(unsafe { with_cstr_bytes(ptr, |b| b.to_vec()) }, Some(invalid[..1].to_vec()));
         assert!(unsafe { with_cstr_str(ptr, str::to_owned) }.is_none());
-        assert_eq!(unsafe { with_cstr_str_or_empty(ptr, str::to_owned) }, "");
     }
 
     #[test]
@@ -241,7 +205,6 @@ mod tests {
 
         assert_eq!(unsafe { with_cstr_bytes(ptr, |b| b.to_vec()) }, Some(valid[..4].to_vec()));
         assert_eq!(unsafe { with_cstr_str(ptr, str::to_owned) }, Some("pith".to_string()));
-        assert_eq!(unsafe { with_cstr_str_or_empty(ptr, str::to_owned) }, "pith");
     }
 
     #[test]
@@ -376,70 +339,6 @@ mod tests {
         assert_eq!(
             unsafe { with_cstr_str(valid_ptr, str::to_owned) },
             Some("pith".to_string())
-        );
-    }
-
-    #[test]
-    fn with_cstr_str2_handles_null_invalid_and_valid() {
-        let null = std::ptr::null();
-        let invalid = [0xffu8, 0x00];
-        let bare_invalid = Bare::new(&invalid[..]);
-        let a = b"foo\0";
-        let bare_a = Bare::new(&a[..]);
-        let b = b"bar\0";
-        let bare_b = Bare::new(&b[..]);
-        let inv_ptr = bare_invalid.ptr();
-        let a_ptr = bare_a.ptr();
-        let b_ptr = bare_b.ptr();
-
-        let mut called = false;
-        for (lhs, rhs) in [
-            (null, b_ptr),
-            (a_ptr, null),
-            (null, null),
-            (inv_ptr, b_ptr),
-            (a_ptr, inv_ptr),
-        ] {
-            assert_eq!(
-                unsafe {
-                    with_cstr_str2(lhs, rhs, |x, y| {
-                        called = true;
-                        format!("{x}:{y}")
-                    })
-                },
-                None
-            );
-        }
-        assert!(!called);
-
-        assert_eq!(
-            unsafe { with_cstr_str2(a_ptr, b_ptr, |x, y| format!("{x}:{y}")) },
-            Some("foo:bar".to_string())
-        );
-    }
-
-    #[test]
-    fn with_cstr_str_or_empty_handles_null_invalid_and_valid() {
-        let null = std::ptr::null();
-        let invalid = [0xffu8, 0x00];
-        let bare_invalid = Bare::new(&invalid[..]);
-        let empty = b"\0";
-        let bare_empty = Bare::new(&empty[..]);
-        let valid = b"pith\0";
-        let bare_valid = Bare::new(&valid[..]);
-
-        assert_eq!(unsafe { with_cstr_str_or_empty(null, str::to_owned) }, "");
-        assert_eq!(
-            unsafe { with_cstr_str_or_empty(bare_invalid.ptr(), str::to_owned) },
-            ""
-        );
-        assert_eq!(
-            unsafe { with_cstr_str_or_empty(bare_empty.ptr(), str::to_owned) },
-            ""
-        );
-        assert_eq!(
-            unsafe { with_cstr_str_or_empty(bare_valid.ptr(), str::to_owned) },
-            "pith"
         );
     }
 }

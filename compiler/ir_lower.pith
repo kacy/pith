@@ -6,7 +6,7 @@ from ast import Node, get_node, node_child, node_child_count, node_kind, node_va
 from checker import c_argument_widens_to_optional, c_argument_widens_to_result, c_get_expr_type, c_is_interface_value_type, c_pattern_type, c_result_widening_target
 from checker_tables import struct_declared_module
 from types import TID_NONE, TID_VOID, get_type_info
-from ir_count_marks import ir_count_mark_kind, ir_emit_holds_mark
+from ir_count_marks import ir_count_mark_kind, ir_emit_holds_mark, ir_emit_value_mark
 from ir_ast_helpers import ir_list_contains
 from ir_common import IrForBindingNames, IrIfBranch, ir_collect_bind_parts, ir_collect_if_branch, ir_for_binding_names, ir_push_string, ir_remove_string, ir_stmt_is_expr, ir_unpack_field_index
 from ir_metadata import ir_opt_getter_pair_name
@@ -1552,7 +1552,10 @@ fn ir_emit_await_expr(idx: Int, node: Node) -> Int:
         return ir_zero_reg()
     task_r := ir_expr(node.children[0])
     r := ir_reg()
-    ir_emit_call1(r, "await", ir_await_retkind(idx), task_r)
+    retkind := ir_await_retkind(idx)
+    ir_emit_call1(r, "await", retkind, task_r)
+    if retkind == "unknown":
+        ir_emit_value_mark(r, c_get_expr_type(idx))
     return r
 
 fn ir_emit_catch_expr(node: Node) -> Int:

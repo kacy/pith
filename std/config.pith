@@ -16,7 +16,7 @@ pub struct Config:
 pub struct ConfigError:
     pub message: String
 
-# maximum nesting depth for the recursive flatteners. deep enough for any real
+# maximum nesting depth for the recursive flatteners and decoders. deep enough for any real
 # config, shallow enough that a hostile deeply-nested document can't overflow
 # the native stack (which would crash the process, not raise a catchable error).
 CONFIG_MAX_DEPTH := 128
@@ -251,8 +251,12 @@ fn field_int(cfg: Config, prefix: String, name: String) -> Int!ConfigError:
 fn field_bool(cfg: Config, prefix: String, name: String) -> Bool!ConfigError:
     return require_bool(cfg, dotted_key(prefix, name))
 
+# a key can have any number of dots in it, whatever document it is from.
 fn field_struct[T](cfg: Config, prefix: String, name: String) -> T!ConfigError:
-    return decode_fields[T](cfg, dotted_key(prefix, name))
+    section := dotted_key(prefix, name)
+    if section.split(".").len() > CONFIG_MAX_DEPTH:
+        fail config_fail("config sections are nested more than {CONFIG_MAX_DEPTH} deep")
+    return decode_fields[T](cfg, section)
 
 ## decode a config into a concrete struct.
 pub fn decode[T](cfg: Config) -> T!ConfigError:

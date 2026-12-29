@@ -3,29 +3,29 @@
 
 from ast import Node, extern_library, get_node
 import std.time as time
-from checker import c_argument_widens_to_optional, c_argument_widens_to_result, c_check_method_body_for, c_check_method_specialization, c_check_specialization, c_result_widening_target, collect_generic_parameter_names, decode_tid_list, enum_instance_base_name, enum_instance_tids, enum_instance_type_args, get_generic_declaration_index, has_generic_declaration, struct_instance_base_name, struct_instance_tids, struct_instance_type_args
+from checker import c_argument_widens_to_optional, c_argument_widens_to_result, c_check_method_body_for, c_check_method_specialization, c_method_is_dispatched, c_check_specialization, c_result_widening_target, collect_generic_parameter_names, decode_tid_list, enum_instance_base_name, enum_instance_tids, enum_instance_type_args, get_generic_declaration_index, has_generic_declaration, struct_instance_base_name, struct_instance_tids, struct_instance_type_args
 from checker_tables import declaration_module
 from global_values import is_built_at_startup
-from types import get_type_name, lookup_type_id
+from types import get_type_name, lookup_type_id, type_text
 from type_names import written_names
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind, ir_unwrap_pub_child, ir_unwrap_pub_node
 from ir_common import ir_base_decl_name, ir_collect_bind_parts, ir_method_symbol, ir_root_items
 from ir_builder import ir_builder_lines, ir_emit, ir_emit_func_meta, ir_emit_tables, ir_reg, ir_str
-from ir_state import ir_active_fn_bindings, ir_active_generic_concrete_types, ir_active_generic_module_path, ir_active_generic_params, ir_body_source_file, ir_current_arc_func, ir_current_func_display_name, ir_current_func_miss_fails, ir_current_func_optional_inner_kind, ir_current_func_result_depth, ir_current_func_return_kind, ir_current_func_returns_result, ir_current_global_symbol, ir_current_impl_subst_args, ir_current_impl_subst_params, ir_current_impl_type, ir_current_module_has_global_inits, ir_current_module_path, ir_current_source_file, ir_emit_tests, ir_emitting_main_body, ir_emitting_test_func, ir_finish_module_emit, ir_func_returns, ir_generic_decl_indices, ir_generic_decl_module_paths, ir_generic_emitted_specializations, ir_generic_method_owners, ir_generic_specialization_keys, ir_generic_specialization_names, ir_generic_specialization_type_lists, ir_impl_method_specializations, ir_impl_methods, ir_import_renames, ir_is_node_reachable, ir_lambda_bodies, ir_lambda_count, ir_local_sym, ir_module_aliases, ir_module_count, ir_module_source_files, ir_own_import_renames, ir_own_module_aliases, ir_preloaded_import_roots, ir_reset_generic_dtor_maps, ir_reset_module_state, ir_result_reg_funcs, ir_shared_err_label, ir_shared_oob_label, ir_startup_init_funcs, ir_tail_match_node, ir_tuple_walk_root
-from ir_types import ir_impl_method_key, ir_lookup_func_return, ir_rc_kind, ir_resolve_assoc_type, ir_sanitize_symbol, ir_type_from_tid
-from ir_symbols import ir_decode_generic_spec_subst_tids, ir_decode_type_list, ir_extract_optional_inner_type_with_subst, ir_extract_param_types_with_subst, ir_extract_return_type_with_subst, ir_function_symbol, ir_generic_owner_param_count, ir_has_generic_params, ir_resolve_type_node, ir_tid_symbol_spelling
+from ir_state import ir_emitted_functions, ir_active_fn_bindings, ir_active_generic_concrete_types, ir_active_generic_module_path, ir_active_generic_params, ir_current_arc_func, ir_current_func_display_name, ir_current_func_miss_fails, ir_current_func_optional_inner_kind, ir_current_func_result_depth, ir_current_func_return_kind, ir_current_func_returns_result, ir_current_global_symbol, ir_current_impl_subst_args, ir_current_impl_subst_params, ir_current_impl_type, ir_current_module_has_global_inits, ir_current_module_path, ir_current_source_file, ir_emit_tests, ir_emitting_main_body, ir_emitting_test_func, ir_finish_module_emit, ir_func_returns, ir_generic_decl_indices, ir_generic_decl_module_paths, ir_generic_method_owners, ir_impl_method_specializations, ir_impl_methods, ir_import_renames, ir_is_node_reachable, ir_lambda_bodies, ir_lambda_count, ir_local_sym, ir_module_aliases, ir_module_count, ir_module_source_files, ir_own_import_renames, ir_own_module_aliases, ir_preloaded_import_roots, ir_reset_generic_dtor_maps, ir_reset_module_state, ir_result_reg_funcs, ir_shared_err_label, ir_shared_oob_label, ir_startup_init_funcs, ir_tail_match_node, ir_tuple_walk_root, ir_generic_instances, ir_generic_instance_queue, ir_internal_error, ir_body_source_file
+from ir_types import ir_impl_method_key, ir_lookup_func_return, ir_rc_kind, ir_resolve_assoc_type, ir_type_from_tid
+from ir_symbols import ir_extract_optional_inner_type_with_subst, ir_extract_param_types_with_subst, ir_extract_return_type_with_subst, ir_function_symbol, ir_generic_owner_param_count, ir_has_generic_params, ir_resolve_type_node
 from ir_primitives import ir_rc_retain_reg
 from ir_match_emit import ir_function_tail_match
 from ir_decode_emit import ir_emit_decoder_body
 from ir_storage_emit import ir_emit_func_header, ir_emit_zero_ret_endfunc, ir_array_address
-from ir_type_infer import ir_extract_optional_inner_type, ir_extract_return_type, ir_find_body, ir_fn_miss_fails, ir_fn_return_result_depth, ir_fn_returns_result, ir_generic_subst_params, ir_impl_defines_method, ir_impl_type_name, ir_infer_type, ir_inherited_default_indices, ir_map_init_target, ir_optional_inner_kind_of_param_return, ir_param_count, ir_resolve_assoc_in_generic, ir_specialized_optional_inner, ir_struct_instance_for_args
+from ir_type_infer import ir_extract_optional_inner_type, ir_extract_return_type, ir_find_body, ir_fn_miss_fails, ir_fn_return_result_depth, ir_fn_returns_result, ir_generic_subst_params, ir_impl_defines_method, ir_impl_type_name, ir_infer_type, ir_inherited_default_indices, ir_map_init_target, ir_optional_inner_kind_of_param_return, ir_param_count, ir_resolve_assoc_in_generic, ir_specialized_optional_inner, ir_struct_instance_for_args, ir_type_kinds
 from ir_analysis import ir_record_borrow_params, ir_record_closure_params, ir_record_storage_keepers
 from ir_rc_lifecycle import ir_attach_result_box_dtor, ir_emit_rc_cleanup, ir_emit_rc_prologue, ir_emit_rc_prologue_nodes, ir_expr_is_borrowed, ir_fn_bindings_by_param, ir_main_returns_exit_code
 from ir_count_marks import ir_emit_count_marks
 from ir_display_emit import ir_emit_text_fns
 from ir_dtors_tracers import ir_emit_all_enum_eq_fns, ir_emit_cc_register_tracers, ir_emit_enum_walks, ir_emit_generic_enum_instance_walks, ir_emit_generic_struct_instance_walks, ir_emit_kinded_release_helper, ir_emit_optional_tuple_walks, ir_emit_optional_walks, ir_emit_result_arg_release_helpers, ir_emit_result_unshare_helpers, ir_emit_share_expr, ir_emit_share_reg, ir_emit_startup_calls, ir_emit_struct_walks, ir_emit_tuple_cascade_helpers, ir_emit_tuple_walks
 from ir_synth_helpers import ir_append_lambda_bodies, ir_emit_fn_params, ir_emit_fn_params_with_types, ir_emit_interface_adapters, ir_emit_named_param, ir_prepare_func_emission
-from ir_metadata_collect import ir_collect_root_import_metadata, ir_collect_root_phase_one_metadata, ir_collect_root_phase_two_metadata, ir_emit_global_bindings, ir_emit_module_type_decls_only, ir_preregister_all_impl_specializations, ir_register_impl_method_entry, EmittedModule, ir_enter_body_module, ir_leave_body_module
+from ir_metadata_collect import ir_collect_root_import_metadata, ir_collect_root_phase_one_metadata, ir_collect_root_phase_two_metadata, ir_emit_global_bindings, ir_emit_module_type_decls_only, ir_register_method_instances, ir_register_impl_method_entry, EmittedModule, ir_enter_body_module, ir_leave_body_module
 from ir_test_emit import ir_emit_test_main
 from ir_arrays import ir_is_array
 from ir_lower import ir_block, ir_defer_emit_to_function_frame, ir_emit_value_for_target, ir_emit_array_into
@@ -66,28 +66,18 @@ fn ir_needed_default_indices(root_idx: Int, impl_idx: Int, impl_type: String) ->
 fn ir_emit_impl_methods(root_idx: Int, impl_idx: Int, impl_type: String):
     node := get_node(impl_idx)
     needed_defaults := ir_needed_default_indices(root_idx, impl_idx, impl_type)
-    # for a generic struct, also emit one specialized copy of each method per
-    # known instantiation so calls inside the body (`self.src.next()`) can
-    # dispatch on the concrete type rather than the unresolved generic
-    # parameter (`I.next` -> `next unknown`). emit these BEFORE the base
-    # bodies so we can read each method's still-prefixed base symbol name
-    # out of ir_impl_methods (ir_impl_func below overwrites it).
-    ir_emit_impl_method_specializations(node, impl_type, needed_defaults)
-    needs_method_alpha := has_generic_declaration(impl_type)
+    # the methods of a generic type have one copy for each instance, and no copy that
+    # would have to guess what its type parameters are.
+    if has_generic_declaration(impl_type):
+        ir_emit_impl_method_specializations(node, impl_type, needed_defaults)
+        return
     for child in node.children:
         # a pub method sits behind a pub wrapper node; without this
         # unwrap the method silently never emits and calls return zero
         method_idx := ir_unwrap_pub_child(child)
         child_node := get_node(method_idx)
-        if child_node.kind == "fn_decl" and not ir_has_generic_params(child_node):
-            if not ir_is_node_reachable(method_idx):
-                continue
-            if needs_method_alpha:
-                method_undo := ir_alpha_rename_fn(method_idx)
-                ir_impl_func(method_idx, impl_type)
-                ir_alpha_undo(method_undo)
-            else:
-                ir_impl_func(method_idx, impl_type)
+        if child_node.kind == "fn_decl" and not ir_has_generic_params(child_node) and ir_is_node_reachable(method_idx):
+            ir_impl_func(method_idx, impl_type)
     # emit a per-type copy of each interface default this impl didn't override.
     # the checker walked the default once per implementing type, but the
     # expression-type cache is keyed by node, so every copy read the types of
@@ -105,8 +95,6 @@ fn ir_emit_impl_methods(root_idx: Int, impl_idx: Int, impl_type: String):
         ir_alpha_undo(default_undo)
 
 fn ir_emit_impl_method_specializations(impl_node: Node, impl_type: String, needed_defaults: List[Int]):
-    if not has_generic_declaration(impl_type):
-        return
     sdecl := get_node(get_generic_declaration_index(impl_type))
     struct_params := collect_generic_parameter_names(sdecl)
     if struct_params.len() == 0:
@@ -120,12 +108,7 @@ fn ir_emit_impl_method_specializations(impl_node: Node, impl_type: String, neede
         raw_args := if is_enum: enum_instance_type_args.get_default(inst_tid, "") else: struct_instance_type_args.get_default(inst_tid, "")
         if raw_args.len() == 0:
             continue
-        arg_tids := decode_tid_list(raw_args)
-        mut arg_names: List[String] := []
-        mut arg_spellings: List[String] := []
-        for at in arg_tids:
-            arg_names.push(ir_type_from_tid(at))
-            arg_spellings.push(ir_tid_symbol_spelling(at))
+        arg_names := decode_tid_list(raw_args).map(ir_type_from_tid)
         instance_type_name := get_type_name(inst_tid)
         # the check of a generic body that nothing gives types to makes these
         if instance_type_name.contains("<error>"):
@@ -133,36 +116,28 @@ fn ir_emit_impl_method_specializations(impl_node: Node, impl_type: String, neede
         for child in impl_node.children:
             method_idx := ir_unwrap_pub_child(child)
             child_node := get_node(method_idx)
-            if child_node.kind == "fn_decl" and not ir_has_generic_params(child_node):
+            if child_node.kind == "fn_decl" and c_method_is_dispatched(method_idx, inst_tid):
                 if ir_is_node_reachable(method_idx):
-                    ir_impl_func_specialized(method_idx, impl_type, instance_type_name, inst_tid, struct_params, arg_names, arg_spellings)
-        for default_idx in needed_defaults:
+                    ir_impl_func_specialized(method_idx, impl_type, instance_type_name, inst_tid, struct_params, arg_names)
+        for default_idx in needed_defaults.filter(fn(i: Int) => c_method_is_dispatched(i, inst_tid)):
             saved_module := ir_enter_default_module(default_idx)
-            ir_impl_func_specialized(default_idx, impl_type, instance_type_name, inst_tid, struct_params, arg_names, arg_spellings)
+            ir_impl_func_specialized(default_idx, impl_type, instance_type_name, inst_tid, struct_params, arg_names)
             ir_leave_body_module(saved_module)
 
-# emit one method of a generic impl for a single instance (`MapIter[Range,
-# Int, Int].next` as `MapIter_Range_int_int.next`), once per emit pass. the
-# instance's symbol is also recorded in ir_impl_method_specializations, with
-# the module prefix the base method carries, so call sites in other modules
-# reach the same symbol. the body is re-checked against the instance first,
-# so its nodes carry concrete types while it emits.
-fn ir_impl_func_specialized(idx: Int, base_impl_type: String, instance_type: String, inst_tid: Int, params: List[String], arg_names: List[String], arg_spellings: List[String]):
+# emit one method of a generic impl for a single instance, `MapIter[Range,Int].next`, once
+# per emit pass. the body is re-checked against the instance first, so its nodes carry
+# concrete types while it emits.
+fn ir_impl_func_specialized(idx: Int, base_impl_type: String, instance_type: String, inst_tid: Int, params: List[String], arg_names: List[String]):
     node := get_node(idx)
     orig_name := node.value
-    # specialized symbol name e.g. MapIter_Range_int_int.next
-    mut suffix := ""
-    for sp in arg_spellings:
-        suffix = suffix + "_" + ir_sanitize_symbol(sp)
-    full_name := ir_local_sym(ir_method_symbol(base_impl_type + suffix, orig_name))
     method_key := ir_impl_method_key(instance_type, orig_name)
+    full_name := ir_impl_method_specializations[method_key]
     # if ir_impl_methods already has a specialized entry (e.g. a previous
     # ir_impl_func_specialized for the same instance ran in this emit pass)
     # then the body is already on its way out; skip emitting it again
     if ir_impl_methods.contains_key(method_key):
         return
     ir_impl_methods.insert(method_key, full_name)
-    ir_impl_method_specializations.insert(method_key, full_name)
 
     body_idx := ir_find_body(idx)
     param_count := ir_param_count(idx) + 1
@@ -178,7 +153,7 @@ fn ir_impl_func_specialized(idx: Int, base_impl_type: String, instance_type: Str
     ir_current_func_result_depth = ir_fn_return_result_depth(idx)
     ir_current_func_returns_result = ir_current_func_result_depth > 0
     # type-check the method against this instance before emitting it (see
-    # ir_emit_generic_specialization); the prologue's bind prepass then reads
+    # ir_emit_generic_instance); the prologue's bind prepass then reads
     # real tids for the body's nodes.
     c_check_method_specialization(idx, inst_tid, false)
     spec_undo := ir_alpha_rename_fn(idx)
@@ -208,16 +183,15 @@ fn ir_enter_default_module(default_idx: Int) -> EmittedModule:
     path := declaration_module(default_idx)
     return ir_enter_body_module(if path == ir_current_module_path: "" else: path)
 
-# emit the body of one queued generic specialization. `key` is the
-# tab-separated base name and type arguments ir_queue_generic_specialization
-# registered; the declaration is type-checked under those arguments and then
-# emitted under the specialized symbol with the substitution active.
-fn ir_emit_generic_specialization(key: String):
-    if not ir_generic_specialization_names.contains_key(key):
+# emit the body of an instance that ir_queue_generic_instance registered: the
+# declaration is type-checked under its type arguments and then emitted with
+# the substitution active. the first module that asks for an instance has it.
+fn ir_emit_generic_instance(symbol: String):
+    if ir_emitted_functions.contains(symbol):
         return
-    base_name := key.split("\t")[0]
-    if not ir_generic_decl_indices.contains_key(base_name):
-        return
+    instance := ir_generic_instances[symbol]
+    base_name := instance.declaration
+    tids := instance.type_arguments
     decl_idx := ir_generic_decl_indices[base_name]
     decl_node := get_node(decl_idx)
     # the names the type arguments substitute: for a method on a generic
@@ -225,8 +199,7 @@ fn ir_emit_generic_specialization(key: String):
     # both the kinds list and the checker's type ids, split at owner_count.
     generic_params := ir_generic_subst_params(base_name)
     owner_count := ir_generic_owner_param_count(base_name)
-    concrete_types := ir_decode_type_list(ir_generic_specialization_type_lists[key])
-    spec_name := ir_generic_specialization_names[key]
+    concrete_types := ir_type_kinds(tids)
     body_idx := ir_find_body(decl_idx)
     param_count := ir_param_count(decl_idx)
     ret_type := ir_resolve_assoc_in_generic(ir_extract_return_type_with_subst(decl_idx, generic_params, concrete_types), generic_params, concrete_types)
@@ -246,35 +219,20 @@ fn ir_emit_generic_specialization(key: String):
     mut owner_tid := -1
     mut owner_params: List[String] := []
     mut owner_kinds: List[String] := []
-    # type-check the body against this specialization's concrete types
-    # before emitting it, so c_get_expr_type answers real tids for its nodes
+    # type-check the body against this instance's concrete types before
+    # emitting it, so c_get_expr_type answers real tids for its nodes
     # instead of the error type the unchecked body carries. the walk records
-    # nothing: the checker's own pass reported already. the type arguments
-    # come from the checker's record at the call that first asked for this
-    # specialization; a key with none recorded (an explicit spelling the
-    # checker did not resolve) is emitted as before.
-    spec_tids := ir_decode_generic_spec_subst_tids(key)
-    if spec_tids.len() == generic_params.len():
-        mut method_tids := spec_tids
-        if owner_type.len() > 0:
-            owner_tid = lookup_type_id(owner_type)
-        if owner_count > 0:
-            mut owner_tids: List[Int] := []
-            method_tids = []
-            for t, i in spec_tids:
-                if i < owner_count:
-                    owner_tids.push(t)
-                    owner_params.push(generic_params[i])
-                    owner_kinds.push(concrete_types[i])
-                else:
-                    method_tids.push(t)
-            owner_tid = ir_struct_instance_for_args(owner_type, owner_tids)
-            if owner_tid < 0:
-                return
-            owner_type = get_type_name(owner_tid)
-        c_check_specialization(decl_idx, owner_tid, method_tids, false)
-    elif owner_count > 0:
-        return
+    # nothing: the checker's own pass reported already.
+    if owner_count > 0:
+        owner_params = generic_params.slice(0, owner_count)
+        owner_kinds = concrete_types.slice(0, owner_count)
+        owner_tid = ir_struct_instance_for_args(owner_type, tids.slice(0, owner_count))
+        if owner_tid < 0:
+            ir_internal_error("`{symbol}` is a method of no known instance of `{owner_type}`")
+        owner_type = get_type_name(owner_tid)
+    elif owner_type.len() > 0:
+        owner_tid = lookup_type_id(owner_type)
+    c_check_specialization(decl_idx, owner_tid, tids.slice(owner_count, tids.len()), false)
     saved_impl_type := ir_current_impl_type
     saved_impl_params := ir_current_impl_subst_params
     saved_impl_args := ir_current_impl_subst_args
@@ -283,7 +241,7 @@ fn ir_emit_generic_specialization(key: String):
     saved_fn_bindings := ir_active_fn_bindings
     ir_active_fn_bindings = {}
     if owner_type.len() == 0:
-        ir_active_fn_bindings = ir_fn_bindings_by_param(key, decl_idx)
+        ir_active_fn_bindings = ir_fn_bindings_by_param(instance, decl_idx)
     ir_active_generic_params = generic_params
     ir_active_generic_concrete_types = concrete_types
     if owner_count > 0:
@@ -291,21 +249,18 @@ fn ir_emit_generic_specialization(key: String):
         ir_current_impl_subst_args = owner_kinds
     saved_display_name := ir_current_func_display_name
     saved_module := ir_enter_body_module(ir_generic_decl_module_paths.get_default(base_name, ""))
-    emit_ret := if ir_result_reg_funcs.contains_key(spec_name): "result_reg" else: ret_type
+    emit_ret := if ir_result_reg_funcs.contains_key(symbol): "result_reg" else: ret_type
     ir_prepare_func_emission(emit_ret)
-    ir_current_arc_func = spec_name
+    ir_current_arc_func = symbol
     # a return type written as the bare parameter (`-> T`) is an optional
     # whenever the type argument is one, and the return path must then forward
     # the value instead of boxing it: the substituted kind is "tuple", which
     # the return path otherwise reads as a result and wraps as an ok box (a
     # second shell around the optional, #1042). the written-`T?` extractor
     # below answers nothing for it, so the type argument answers instead.
-    mut param_return_inner := ""
-    if spec_tids.len() == generic_params.len():
-        param_return_inner = ir_optional_inner_kind_of_param_return(decl_idx, generic_params, spec_tids)
     ir_current_func_optional_inner_kind = ir_resolve_assoc_in_generic(ir_extract_optional_inner_type_with_subst(decl_idx, generic_params, concrete_types), generic_params, concrete_types)
     if ir_current_func_optional_inner_kind.len() == 0:
-        ir_current_func_optional_inner_kind = param_return_inner
+        ir_current_func_optional_inner_kind = ir_optional_inner_kind_of_param_return(decl_idx, generic_params, tids)
     ir_current_func_returns_result = ir_fn_returns_result(decl_idx)
     ir_current_func_result_depth = ir_fn_return_result_depth(decl_idx)
     ir_current_func_miss_fails = ir_fn_miss_fails(decl_idx)
@@ -314,18 +269,18 @@ fn ir_emit_generic_specialization(key: String):
         spec_base = ir_active_generic_module_path + "." + spec_base
     elif ir_current_module_path.len() > 0:
         spec_base = ir_current_module_path + "." + spec_base
-    spec_disp := written_names(spec_base + "[" + concrete_types.join(", ") + "]")
+    spec_disp := written_names(spec_base + "[" + tids.slice(owner_count, tids.len()).map(type_text).join(", ") + "]")
     ir_current_func_display_name = spec_disp
-    ir_emit_func_meta(spec_name, ir_body_source_file, ir_decl_def_line(decl_node), spec_disp)
+    ir_emit_func_meta(symbol, ir_body_source_file, ir_decl_def_line(decl_node), spec_disp)
     if owner_type.len() > 0:
         ir_current_impl_type = owner_type
-        ir_emit_func_header(spec_name, param_count + 1, emit_ret)
+        ir_emit_func_header(symbol, param_count + 1, emit_ret)
         ir_emit_named_param("self", owner_type)
     else:
-        ir_emit_func_header(spec_name, param_count, emit_ret)
+        ir_emit_func_header(symbol, param_count, emit_ret)
     ir_emit_fn_params_with_types(decl_idx, param_types)
-    ir_func_returns.insert(spec_name, ret_type)
-    if spec_tids.is_empty() or not ir_emit_decoder_body(decl_idx, spec_tids[0]):
+    ir_func_returns.insert(symbol, ret_type)
+    if not ir_emit_decoder_body(decl_idx, tids[0]):
         # the body was type-checked against this specialization's concrete
         # types just above, so the ownership classification reads real
         # types here and the prologue every concrete body runs applies: the
@@ -350,13 +305,11 @@ fn ir_emit_generic_specialization(key: String):
     ir_current_impl_subst_args = saved_impl_args
     ir_current_func_display_name = saved_display_name
 
-fn ir_emit_generic_specializations():
+# emitting one can queue more.
+fn ir_emit_generic_instances():
     mut i := 0
-    while i < ir_generic_specialization_keys.len():
-        key := ir_generic_specialization_keys[i]
-        if not ir_generic_emitted_specializations.contains_key(key):
-            ir_emit_generic_specialization(key)
-            ir_generic_emitted_specializations.insert(key, 1)
+    while i < ir_generic_instance_queue.len():
+        ir_emit_generic_instance(ir_generic_instance_queue[i])
         i += 1
 
 fn ir_emit_default_return():
@@ -469,7 +422,10 @@ fn ir_impl_func(idx: Int, impl_type: String):
     full_name := ir_local_sym(ir_method_symbol(impl_type, orig_name))
     method_key := ir_impl_method_key(impl_type, orig_name)
     ir_register_impl_method_entry(impl_type, orig_name, full_name, ir_current_module_path)
-
+    # a type can declare a method by itself and again for an interface: the first is the
+    # one that both mean
+    if ir_emitted_functions.contains(full_name):
+        return
     body_idx := ir_find_body(idx)
     param_count := ir_param_count(idx) + 1
     # resolve an associated-type return (`-> Item`) to the impl's bound type so
@@ -617,16 +573,12 @@ fn ir_emit_root_module(root_idx: Int, root: Node):
     ir_emit_global_bindings(root)
     ir_emit_tls_thunks(root)
     ir_emit_init_globals(root)
-    # pre-register all impl method specializations across the module so that
-    # an earlier impl's specialized body can dispatch to a later impl's
-    # specialized version (e.g. MapIter[FilterIter[..], ..].next calling
-    # FilterIter[Range, Int].next)
-    ir_preregister_all_impl_specializations(root_idx, root)
+    ir_register_method_instances()
     ir_record_borrow_params(root_idx)
     ir_record_closure_params(root_idx)
     ir_record_storage_keepers(root_idx)
     ir_emit_top_level_items(root_idx, root)
-    ir_emit_generic_specializations()
+    ir_emit_generic_instances()
     # per-instance destructors for generic structs built via a backend
     # constructor call: emitted after the specializations, since those bodies
     # are where such constructions (and their attaches) are recorded.

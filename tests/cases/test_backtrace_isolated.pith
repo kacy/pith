@@ -89,3 +89,38 @@ fn main():
     live := capture_live(xs)
     print("live_has_helper: {live.contains(\"at capture_live (tests/cases/test_backtrace_isolated.pith:58)\")}")
     print("live_has_main: {live.contains(\"at main (tests/cases/test_backtrace_isolated.pith:89)\")}")
+
+    # 6. A generic function and a method of a generic struct have their type arguments.
+    err6 := isolate_call(fn() -> Int => picked(Row([1, 2, 3]), 9, "x"))
+    bt6 := debug.last_error_backtrace()
+    print("generic_err_ok: {err6.starts_with("list index out of bounds: 9")}")
+    print("generic_has_method: {bt6.contains("at Row[Int].item (tests/cases/test_backtrace_isolated.pith:")}")
+    print("generic_has_fn: {bt6.contains("at picked[Int, String] (tests/cases/test_backtrace_isolated.pith:")}")
+
+struct Row[T]:
+    items: List[T]
+
+impl Row[T]:
+    fn item(i: Int) -> T:
+        mut seen := 0
+        for _item in self.items:
+            seen += 1
+        if seen == 0:
+            print("empty1")
+            print("empty2")
+            print("empty3")
+            print("empty4")
+        return self.items[i]
+
+fn picked[T, U](row: Row[T], i: Int, label: U) -> T:
+    mut seen := 0
+    for _item in row.items:
+        seen += 1
+    if seen == 0:
+        print("{label}1")
+        print("{label}2")
+        print("{label}3")
+        print("{label}4")
+    found := row.item(i)
+    print("{label}")
+    return found

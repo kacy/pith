@@ -15,6 +15,7 @@
 from ast import Node
 from ir_builder import IrBuilderSnapshot, ir_builder_reset, ir_builder_reset_function, ir_builder_reset_registers, ir_builder_set_string_module_count, ir_builder_snapshot, ir_builder_restore, ir_builder_lines
 from ir_common import ir_global_storage_symbol, ir_import_target_name, ir_push_string
+from type_names import written_names
 
 # ===========================================================================
 # Shared lowering callback hooks
@@ -31,6 +32,21 @@ pub struct IrEmitHooks:
     pub emit_ret: fn(Int)
     # the way out of a function that can fail, for an error with this message
     pub emit_miss: fn(String)
+
+## a deferred line can't leave the function: a failure in it ends the line, at `end_label`.
+## the other two are how many values were in flight and how many loops were open before it.
+pub struct DeferredLine:
+    pub end_label: String
+    pub inflight: Int
+    pub open_loops: Int
+
+## a generic function or method that something calls with certain type arguments.
+pub struct GenericInstance:
+    ## the symbol of its declaration
+    pub declaration: String
+    pub type_arguments: List[Int]
+    ## the functions that its closure parameters are, as ir_fn_arg_bindings writes them
+    pub bindings: String
 
 # ===========================================================================
 # Tier 1 — Build-level config & cross-module persistent registries
@@ -102,8 +118,10 @@ pub mut ir_storage_keepers_exported: Map[String, Bool] := {}
 pub mut ir_cas_return_fns_exported: Map[String, Bool] := {}
 ## concrete type name -> interface runtime type id (persistent across modules).
 pub mut ir_interface_type_ids: Map[String, Int] := {}
-## "InstanceType.method" -> specialized method IR symbol (persistent across modules).
+## "InstanceType.method" -> specialized method IR symbol, for the whole program.
 pub mut ir_impl_method_specializations: Map[String, String] := {}
+## the symbols of the functions that the program has so far, over all its modules.
+pub mut ir_emitted_functions: Set[String] := {}
 ## the function that builds each imported module's globals (`__init_globals_*`), by module
 ## path. the entry module's `main` calls them after all tracers, in ir_startup_order.
 pub mut ir_startup_init_funcs: Map[String, String] := {}
@@ -138,6 +156,8 @@ pub fn ir_is_node_reachable(idx: Int) -> Bool:
 
 ## clear the cross-module startup initializer and tracer lists before a new combined build.
 pub fn reset_startup_init_funcs():
+    ir_emitted_functions = {}
+    ir_impl_method_specializations = {}
     ir_startup_init_funcs = {}
     ir_startup_tracer_funcs = []
 
@@ -247,6 +267,8 @@ pub mut ir_struct_names: Map[String, Int] := {}
 ## in the build that the module being emitted does not import. the module
 ## never builds such a value, so it emits no destructor or tracer for it.
 pub mut ir_layout_only_structs: Map[String, Bool] := {}
+## whether ir_struct_names has every struct and enum of the program.
+pub mut ir_has_all_layouts := false
 ## "Struct.field" -> emission kind string.
 pub mut ir_struct_field_lookup: Map[String, String] := {}
 ## "Struct.field" -> decimal field index string.
@@ -281,24 +303,14 @@ pub mut ir_type_assoc_names: Map[String, String] := {}
 pub mut ir_generic_decl_indices: Map[String, Int] := {}
 ## generic declaration symbol -> declaring module path.
 pub mut ir_generic_decl_module_paths: Map[String, String] := {}
-## queued specialization keys in first-request order.
-pub mut ir_generic_specialization_keys: List[String] := []
-## specialization key -> emitted IR function symbol.
-pub mut ir_generic_specialization_names: Map[String, String] := {}
-## specialization key -> tab-joined concrete kind list.
-pub mut ir_generic_specialization_type_lists: Map[String, String] := {}
-## specialization key -> 1 once emitted.
-pub mut ir_generic_emitted_specializations: Map[String, Int] := {}
+## the instances that the module being emitted needs, by symbol, and their symbols in the
+## order of the first request.
+pub mut ir_generic_instances: Map[String, GenericInstance] := {}
+pub mut ir_generic_instance_queue: List[String] := []
 ## generic method symbol -> owning impl type name.
 pub mut ir_generic_method_owners: Map[String, String] := {}
 ## generic method symbol -> number of owner type parameters.
 pub mut ir_generic_method_owner_param_counts: Map[String, Int] := {}
-## specialization symbol -> first requesting key (deduplication).
-pub mut ir_generic_specialization_by_symbol: Map[String, String] := {}
-## specialization key -> comma-joined checker type-argument tids.
-pub mut ir_generic_specialization_subst_tids: Map[String, String] := {}
-## specialization key -> bound closure-parameter specialization descriptor.
-pub mut ir_generic_spec_fn_bindings: Map[String, String] := {}
 
 ## active generic parameter names during specialization emission.
 pub mut ir_active_generic_params: List[String] := []
@@ -517,8 +529,8 @@ pub mut ir_defer_scope_starts: List[Int] := []
 pub mut ir_defer_loop_base_stack: List[Int] := []
 ## loop-entry base offsets into ir_inflight_regs so break/continue release loop-body shells.
 pub mut ir_inflight_loop_base_stack: List[Int] := []
-## upper bound on defer indices while emitting a defer body (-1 = uncapped).
-pub mut ir_defer_emit_limit := -1
+## the deferred line that is being emitted, or none.
+pub mut ir_deferred_line: DeferredLine? := none
 
 ## loop counter step nodes proven not to overflow.
 pub mut ir_counter_steps: Map[Int, Bool] := {}
@@ -635,7 +647,7 @@ pub struct IrFuncFrame:
     pub defer_scope_starts: List[Int]
     pub defer_loop_base_stack: List[Int]
     pub inflight_loop_base_stack: List[Int]
-    pub defer_emit_limit: Int
+    pub deferred_line: DeferredLine?
     pub counter_steps: Map[Int, Bool]
     pub plain_int_arith: Bool
     pub exact_int_arith: Bool
@@ -713,7 +725,7 @@ fn ir_reset_func_body_globals():
     ir_defer_scope_starts = []
     ir_defer_loop_base_stack = []
     ir_inflight_loop_base_stack = []
-    ir_defer_emit_limit = -1
+    ir_deferred_line = none
     ir_counter_steps = {}
     ir_plain_int_arith = false
     ir_exact_int_arith = false
@@ -794,7 +806,7 @@ pub fn ir_enter_nested_func() -> IrFuncFrame:
         ir_defer_scope_starts,
         ir_defer_loop_base_stack,
         ir_inflight_loop_base_stack,
-        ir_defer_emit_limit,
+        ir_deferred_line,
         ir_counter_steps,
         ir_plain_int_arith,
         ir_exact_int_arith,
@@ -884,7 +896,7 @@ pub fn ir_leave_nested_func(saved: IrFuncFrame):
     ir_defer_scope_starts = saved.defer_scope_starts
     ir_defer_loop_base_stack = saved.defer_loop_base_stack
     ir_inflight_loop_base_stack = saved.inflight_loop_base_stack
-    ir_defer_emit_limit = saved.defer_emit_limit
+    ir_deferred_line = saved.deferred_line
     ir_counter_steps = saved.counter_steps
     ir_plain_int_arith = saved.plain_int_arith
     ir_exact_int_arith = saved.exact_int_arith
@@ -939,6 +951,12 @@ pub fn ir_reset_dtor_memo():
 pub fn ir_set_pair_return(active: Bool):
     ir_result_abi_pair_return = active
 
+## stop the build: the emitter lacks something that every checked program gives it. code
+## emitted from a guess would read memory as the wrong type.
+pub fn ir_internal_error(message: String):
+    print_err("internal compiler error in {written_names(ir_current_func_display_name)}: {written_names(message)}")
+    exit(1)
+
 ## qualify a module-local function or synthesized symbol with the current
 ## module's prefix (identity when emitting the entry module).
 pub fn ir_local_sym(name: String) -> String:
@@ -977,6 +995,7 @@ pub fn ir_reset_module_state():
     ir_enum_variant_lists = {}
     ir_struct_names = {}
     ir_layout_only_structs = {}
+    ir_has_all_layouts = false
     ir_struct_field_lookup = {}
     ir_struct_field_index_lookup = {}
     ir_struct_decl_nodes = {}
@@ -993,15 +1012,10 @@ pub fn ir_reset_module_state():
     ir_type_assoc_names = {}
     ir_generic_decl_indices = {}
     ir_generic_decl_module_paths = {}
-    ir_generic_specialization_keys = []
-    ir_generic_specialization_names = {}
-    ir_generic_specialization_type_lists = {}
-    ir_generic_emitted_specializations = {}
+    ir_generic_instances = {}
+    ir_generic_instance_queue = []
     ir_generic_method_owners = {}
     ir_generic_method_owner_param_counts = {}
-    ir_generic_specialization_by_symbol = {}
-    ir_generic_specialization_subst_tids = {}
-    ir_generic_spec_fn_bindings = {}
     ir_active_generic_params = []
     ir_active_generic_concrete_types = []
     ir_active_generic_module_path = ""

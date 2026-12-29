@@ -2,15 +2,16 @@
 //! each a word that says who may go on, and their users wait here when they can't. the ones of
 //! a semaphore are in Pith, in `std.runtime.sync`.
 //!
-//! `wait(word, seen)` sleeps while nobody has changed the word and woken it. whoever changes
-//! it calls `wake_one` or `wake_all` afterwards. the waiter goes on the queue of the word and
-//! looks at the word again under the lock of that queue, and the waker takes the lock after
-//! its change. so either the waiter finds the new value, or the waker finds the waiter.
+//! `wait(word, must_wait)` sleeps when the word has a value that says so. whoever changes it
+//! to one that doesn't calls `wake_one` or `wake_all` afterwards. the waiter looks at the word
+//! under the lock of its queue, and goes on the queue before it lets go of that. the waker
+//! takes the lock after its change. so either the waiter finds the new value, or the waker
+//! finds the waiter.
 //!
-//! `wait` returns when the word had changed already, or after a wake of this word. another
-//! task can have changed the word again by then, so the caller looks at it once more, in a
-//! loop. a task that something else wakes, such as a channel it waited for earlier, goes back
-//! to sleep in here.
+//! `wait` returns when there was no need to sleep, or after a wake of this word. another task
+//! can have changed the word again by then, so the caller looks at it once more, in a loop. a
+//! task that something else wakes, such as a channel it waited for earlier, goes back to sleep
+//! in here.
 //!
 //! a **green task** gives its worker to other tasks while it waits. any other thread sleeps.
 //! the lock of a queue is never held while a task sleeps, and never while one is put on a run
@@ -49,24 +50,24 @@ pub(crate) struct Queue {
 }
 
 impl Queue {
-    /// list `sleeper` as the last waiter of `word`, or as the first, unless the word has
-    /// changed. then call `park` until a wake has taken it off the list.
+    /// list `sleeper` as the last waiter of `word`, or as the first, if it must wait. then
+    /// call `park` until a wake has taken it off the list.
     pub(crate) fn wait(
         &self,
         word: usize,
         sleeper: Sleeper,
         first: bool,
-        unchanged: impl FnOnce() -> bool,
+        must_wait: impl FnOnce() -> bool,
         mut park: impl FnMut(),
     ) {
         // pairs with the fence in `take`: a waker that still reads 0 changed the word before
-        // `unchanged` reads it
+        // `must_wait` reads it
         self.waiting.fetch_add(1, Ordering::Relaxed);
         fence(Ordering::SeqCst);
         let woken = AtomicBool::new(false);
         {
             let mut waiters = sync::lock_sync(&self.waiters);
-            if !unchanged() {
+            if !must_wait() {
                 self.waiting.fetch_sub(1, Ordering::Relaxed);
                 return;
             }
@@ -141,21 +142,22 @@ fn address(word: &AtomicI64) -> usize {
     word as *const AtomicI64 as usize
 }
 
-/// sleep until a wake of `word`, unless it no longer holds `seen`. `first` puts the caller
-/// before the others that wait. something has to keep the word alive for the whole call.
-pub(crate) fn wait(word: &AtomicI64, seen: i64, first: bool) {
+/// sleep until a wake of `word`, if `must_wait` says so for its value. `first` puts the
+/// caller before the others that wait. something has to keep the word alive for the whole
+/// call.
+pub(crate) fn wait(word: &AtomicI64, first: bool, must_wait: impl FnOnce(i64) -> bool) {
     let queue = queue_of(address(word));
-    let unchanged = || word.load(Ordering::Acquire) == seen;
+    let must_wait = || must_wait(word.load(Ordering::Acquire));
     // read once, before the sleep: a task can wake up on another thread
     match green::current_task() {
         Some(id) => {
             let park = || green::park_current(id);
-            queue.wait(address(word), Sleeper::Task(id), first, unchanged, park);
+            queue.wait(address(word), Sleeper::Task(id), first, must_wait, park);
         }
         None => {
             let _native = crate::cycle::native_bracket();
             let sleeper = Sleeper::Thread(thread::current());
-            queue.wait(address(word), sleeper, first, unchanged, thread::park);
+            queue.wait(address(word), sleeper, first, must_wait, thread::park);
         }
     }
 }

@@ -5,8 +5,8 @@
 //! (a cancellation code, a shared counter), so the value stays coherent
 //! across threads while a plain collection would race.
 //!
-//! A Semaphore is a cell too. Its methods are Pith functions in
-//! `std.runtime.sync`, which also wait for a cell to change
+//! A Semaphore and a WaitGroup are cells too. Their methods are Pith
+//! functions in `std.runtime.sync`, which also wait for a cell to change
 //! (`pith_cell_wait`).
 
 use crate::concurrency::green;
@@ -114,27 +114,34 @@ pub extern "C" fn pith_semaphore_new(permits: i64) -> i64 {
     new_cell(permits.max(0), permits.max(0))
 }
 
-/// How many permits a semaphore has.
-///
-/// # Safety
-/// handle must be a valid semaphore handle or garbage (magic-checked).
+/// Create a wait group: a cell with the number that it waits for.
 #[no_mangle]
-pub unsafe extern "C" fn pith_semaphore_limit(handle: i64) -> i64 {
-    // SAFETY: `handle` is validated by `with_whole_cell`.
-    unsafe { with_whole_cell(handle, |cell| cell.limit) }.unwrap_or(0)
+pub extern "C" fn pith_waitgroup_new() -> i64 {
+    new_cell(0, 0)
 }
 
-/// Sleep until a wake of the cell, unless it no longer holds `seen` (see
-/// `parking`). Returns 0 for a handle that is no cell, which nobody wakes.
+/// How many permits a semaphore has, 0 for another cell, and -1 for a handle that is no cell.
+///
+/// # Safety
+/// handle must be a valid atomic-cell handle or garbage (magic-checked).
+#[no_mangle]
+pub unsafe extern "C" fn pith_cell_limit(handle: i64) -> i64 {
+    // SAFETY: `handle` is validated by `with_whole_cell`.
+    unsafe { with_whole_cell(handle, |cell| cell.limit) }.unwrap_or(-1)
+}
+
+/// Sleep until a wake of the cell (see `parking`): if it holds 0 for a
+/// `while_zero` of 1, and if it holds something else for one of 0.
 ///
 /// # Safety
 /// handle must be a valid atomic-cell handle that the caller holds a count of
 /// for the whole call, or garbage (magic-checked).
 #[no_mangle]
-pub unsafe extern "C" fn pith_cell_wait(handle: i64, seen: i64) -> i64 {
+pub unsafe extern "C" fn pith_cell_wait(handle: i64, while_zero: i64) {
+    let must_wait = |value: i64| (value == 0) == (while_zero != 0);
     // SAFETY: `handle` is validated by `with_cell`, and the caller's count
     // keeps the cell alive during the sleep.
-    unsafe { with_cell(handle, |cell| parking::wait(cell, seen, false)) }.is_some() as i64
+    unsafe { with_cell(handle, |cell| parking::wait(cell, false, must_wait)) };
 }
 
 /// Wake the one that has waited longest for the cell to change, or all.

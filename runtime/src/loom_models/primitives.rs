@@ -3,11 +3,12 @@
 //! drains the list and wakes. a lost wake leaves a task parked forever, which
 //! loom reports as a deadlock.
 //!
-//! mirrors of `pith_mutex_lock`/`pith_mutex_unlock` (`lock_green`),
-//! `pith_semaphore_acquire`/`pith_semaphore_release` and
-//! `pith_waitgroup_wait`/`pith_waitgroup_done`, step for step, with the
-//! waiters as `green_word::Task`s. the real types reach the scheduler through
-//! `green::wake` and the handle registry, which loom cannot run.
+//! the semaphore and the wait group run on the real queue (`parking::Queue`).
+//! their methods are mirrors of the ones in Pith, and those of the mutex are
+//! mirrors of `pith_mutex_lock`/`pith_mutex_unlock` (`lock_green`), step for
+//! step, with the waiters as `green_word::Task`s. the real types reach the
+//! scheduler through `green::wake` and the handle registry, which loom cannot
+//! run.
 
 use super::green_word::Task;
 use crate::concurrency::parking::{Queue, Sleeper};
@@ -222,7 +223,7 @@ fn loom_mutex_green_and_os_barging() {
 }
 
 /// a cell that tasks wait for, with the runtime's own queue (`parking::Queue`). the methods of a
-/// semaphore are those of `std/runtime/sync.pith`, step for step.
+/// semaphore and a wait group are those of `std/runtime/sync.pith`, step for step.
 struct Cell<const N: usize> {
     value: AtomicI64,
     queue: Queue,
@@ -253,13 +254,9 @@ impl<const N: usize> Cell<N> {
             .is_ok()
     }
 
-    fn wait(&self, id: usize, seen: i64) {
-        self.wait_if(id, || self.load() == seen);
-    }
-
-    fn wait_if(&self, id: usize, unchanged: impl FnOnce() -> bool) {
+    fn wait(&self, id: usize, must_wait: impl FnOnce() -> bool) {
         let park = || self.tasks[id].park();
-        self.queue.wait(WORD, Sleeper::Task(id), false, unchanged, park);
+        self.queue.wait(WORD, Sleeper::Task(id), false, must_wait, park);
     }
 
     fn wake(&self, sleeper: Sleeper) {
@@ -277,7 +274,7 @@ impl<const N: usize> Cell<N> {
                     return;
                 }
             } else {
-                self.wait(id, seen);
+                self.wait(id, || self.load() == 0);
             }
         }
     }
@@ -294,6 +291,24 @@ impl<const N: usize> Cell<N> {
                 }
                 return;
             }
+        }
+    }
+
+    fn done(&self) {
+        loop {
+            let seen = self.load();
+            if self.compare_set(seen, seen - 1) {
+                if seen == 1 {
+                    self.queue.wake_all(WORD, |sleeper| self.wake(sleeper));
+                }
+                return;
+            }
+        }
+    }
+
+    fn wait_for_all(&self, id: usize) {
+        while self.load() > 0 {
+            self.wait(id, || self.load() != 0);
         }
     }
 }
@@ -356,62 +371,25 @@ fn loom_wait_without_a_second_look_loses_a_wake() {
         let releaser = sem.clone();
         let r = thread::spawn(move || releaser.release(1));
         if sem.load() == 0 {
-            sem.wait_if(0, || true);
+            sem.wait(0, || true);
         }
         r.join().unwrap();
     });
 }
 
-struct WaitGroupState {
-    count: usize,
-    green_waiters: Vec<usize>,
-}
-
-struct WaitGroup {
-    state: Mutex<WaitGroupState>,
-    waiter: Task,
-}
-
-impl WaitGroup {
-    fn done(&self) {
-        let mut state = self.state.lock().unwrap();
-        if state.count > 0 {
-            state.count -= 1;
-        }
-        if state.count == 0 {
-            for _ in std::mem::take(&mut state.green_waiters) {
-                self.waiter.wake();
-            }
-        }
-    }
-
-    fn wait(&self) {
-        let mut state = self.state.lock().unwrap();
-        while state.count > 0 {
-            state.green_waiters.push(0);
-            drop(state);
-            self.waiter.park();
-            state = self.state.lock().unwrap();
-        }
-    }
-}
-
 #[test]
-fn loom_waitgroup_last_done_wakes_the_waiter() {
-    loom::model(|| {
-        let wg = Arc::new(WaitGroup {
-            state: Mutex::new(WaitGroupState {
-                count: 2,
-                green_waiters: Vec::new(),
-            }),
-            waiter: Task::running(),
-        });
-        let (a, b) = (Arc::clone(&wg), Arc::clone(&wg));
-        let ta = thread::spawn(move || a.done());
-        let tb = thread::spawn(move || b.done());
-        wg.wait();
-        ta.join().unwrap();
-        tb.join().unwrap();
+fn loom_waitgroup_last_done_wakes_every_waiter() {
+    super::model_bounded(|| {
+        let group = Cell::<2>::new(2);
+        let (a, b, second) = (group.clone(), group.clone(), group.clone());
+        let others = [
+            thread::spawn(move || a.done()),
+            thread::spawn(move || b.done()),
+            thread::spawn(move || second.wait_for_all(1)),
+        ];
+        group.wait_for_all(0);
+        for other in others {
+            other.join().unwrap();
+        }
     });
 }
-

@@ -690,7 +690,7 @@ fn a_stray_wake_leaves_a_waiter_in_its_place() {
     let [a, b, c] = [1, 2, 3].map(|value| {
         let word = Arc::clone(&word);
         push_ready_task(task_running(value, move || {
-            parking::wait(&word, 0, false);
+            parking::wait(&word, false, |value| value == 0);
             // then wait somewhere else, as a task does later
             park_current(current_task().expect("inside a task"));
         }))
@@ -725,33 +725,14 @@ fn a_stray_wake_leaves_a_waiter_in_its_place() {
     set_current_worker(None);
 }
 
-// the same stray wake on a wait group or mutex waiter. both wake every listed
-// waiter, so a duplicate entry is a second wake for one task, which can land
-// after it resumed and cut its next park short.
+// the same stray wake on a mutex waiter. a duplicate entry is a second wake for one task,
+// which can land after it resumed and cut its next park short.
 #[test]
-fn a_stray_wake_leaves_no_duplicate_waitgroup_or_mutex_waiter() {
+fn a_stray_wake_leaves_no_duplicate_mutex_waiter() {
     use crate::concurrency::mutex::*;
-    use crate::concurrency::waitgroup::*;
     let _guard = PREEMPT_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     set_current_worker(Some(0));
     while take_pinned_on_0().is_some() {}
-
-    let wg = pith_waitgroup_new();
-    unsafe { pith_waitgroup_add(wg, 1) };
-    let wg_addr = wg as usize;
-    let a = push_ready_task(task_running(3, move || unsafe {
-        pith_waitgroup_wait(wg_addr as *mut PithWaitGroupHandle)
-    }));
-    run_task(a);
-    wake(a);
-    assert_eq!(take_pinned_on_0(), Some(a));
-    run_task(a);
-    assert_eq!(state_of(a), S_PARKED);
-    assert_eq!(unsafe { crate::concurrency::waitgroup::green_waiters_for_tests(wg) }, 1);
-    unsafe { pith_waitgroup_done(wg) };
-    assert_eq!(take_pinned_on_0(), Some(a));
-    run_task(a);
-    assert_eq!(completion(a), Some(3));
 
     let m = pith_mutex_new();
     unsafe { pith_mutex_lock(m) }; // held by this thread

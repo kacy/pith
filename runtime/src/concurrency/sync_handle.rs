@@ -26,9 +26,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// "PMTX"
 pub(crate) const MUTEX_MAGIC: u32 = 0x504d_5458;
-/// "PWGR"
-pub(crate) const WAITGROUP_MAGIC: u32 = 0x5057_4752;
-/// "PATM". a semaphore is a cell too
+/// "PATM". a semaphore and a wait group are cells too
 pub(crate) const ATOMIC_INT_MAGIC: u32 = 0x5041_544d;
 
 /// the front of every sync primitive's allocation. `#[repr(C)]` on the
@@ -59,7 +57,7 @@ impl SyncHeader {
 fn is_sync_magic(word: u32) -> bool {
     matches!(
         word,
-        MUTEX_MAGIC | WAITGROUP_MAGIC | ATOMIC_INT_MAGIC
+        MUTEX_MAGIC | ATOMIC_INT_MAGIC
     )
 }
 
@@ -167,9 +165,6 @@ unsafe fn free_sync_by_magic(ptr: *mut (), magic: u32) {
     // and `magic` identifies the boxed concrete sync primitive type.
     match magic {
         MUTEX_MAGIC => unsafe { super::mutex::free_mutex(ptr as *mut super::mutex::PithMutex) },
-        WAITGROUP_MAGIC => unsafe {
-            super::waitgroup::free_waitgroup(ptr as *mut super::waitgroup::PithWaitGroup)
-        },
         ATOMIC_INT_MAGIC => unsafe {
             super::atomic_int::free_cell(ptr as *mut super::atomic_int::Cell)
         },
@@ -286,7 +281,7 @@ mod tests {
     fn each_kind_counts_and_frees_at_zero() {
         let handles = [
             super::super::mutex::pith_mutex_new() as i64,
-            super::super::waitgroup::pith_waitgroup_new() as i64,
+            super::super::atomic_int::pith_waitgroup_new(),
             super::super::atomic_int::pith_semaphore_new(1),
             super::super::atomic_int::pith_atomic_int_new(5),
         ];

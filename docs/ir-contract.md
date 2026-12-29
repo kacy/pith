@@ -438,6 +438,9 @@ that made the count in question. It checks three rules:
   keeps the value drops it too. A retain protects the value until that count is given
   up. A call to a function of the program must also not drop its own arguments, or the
   closure that it runs, unless the caller holds a count of them.
+  Nothing drops the value of a global that no function sets after its initializer, or
+  of a threadlocal that no function sets. A threadlocal keeps its value until its task
+  ends.
 - Untagged stores: a counted value is not stored into an untagged container
   (which cannot release it on teardown), and no struct is instantiated over an
   `<error>` placeholder type.

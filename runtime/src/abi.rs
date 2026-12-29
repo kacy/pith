@@ -82,6 +82,9 @@
 //! - `PITH_UNIT_VARIANTS: [UnitVariant; 256]` (`runtime_core::unit_variant`): the
 //!   value of an enum variant without fields, for each tag. Generated code uses the
 //!   address of an entry's tag as the value.
+//! - `PITH_STRUCT_POOL` (`runtime_core::pool`, x86-64 Linux only): a thread-local
+//!   pointer to this thread's recycled struct blocks, or null. LLVM code takes a
+//!   block from it in place and calls `pith_struct_alloc_unset` when there is none.
 //! - `pith_runtime_start` (`stack_guard`): emitted at the start of `main` to
 //!   arm stack-overflow guards and signal handlers.
 //! - `ResultPair` (`ffi_util`): `#[repr(C)] { is_ok: i64, payload: i64 }`
@@ -134,7 +137,8 @@ pub use crate::runtime_core::{
     ERR_INVALID_LAYOUT, ERR_UNRESOLVED_CALL, ERR_VALUE_ON_NONE, JOIN_INT_SHIFT,
     PITH_CLOSURE_ENV_SLOTS, STRUCT_DEAD_MASK, STRUCT_DEAD_OFFSET, STRUCT_DTOR_FROM_DATA,
     STRUCT_DTOR_GUARD, STRUCT_DTOR_OFFSET, STRUCT_FLAGS_FROM_DATA, STRUCT_HEADER, STRUCT_MAGIC,
-    STRUCT_MAGIC_FROM_DATA, STRUCT_SHARED_MASK, STRUCT_SIZE_OFFSET, STRUCT_STRONG_FROM_DATA,
+    STRUCT_MAGIC_FROM_DATA, STRUCT_POOL_BYTES_OFFSET, STRUCT_POOL_HEADS_OFFSET,
+    STRUCT_POOL_MAX_FIELDS, STRUCT_POOL_NEXT_OFFSET, STRUCT_SHARED_MASK, STRUCT_SIZE_OFFSET, STRUCT_STRONG_FROM_DATA,
     STRUCT_STRONG_OFFSET, STRUCT_WEAK_OFFSET, UNIT_VARIANTS, UNIT_VARIANT_SIZE,
 };
 pub use crate::switches::{

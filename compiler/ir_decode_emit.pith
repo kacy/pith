@@ -9,18 +9,22 @@
 #
 # std.json also declares node_value[T], which reads an element of a list or a map from its
 # node, and the readers in ir_json_read_emit.pith. everything else is Pith in those modules.
+#
+# the other direction is put_struct[T] of std.json, which appends a T to a buffer. its body
+# writes the keys as constants, and calls put_int, put_list[T] and so on for the values.
+# put_value[T] writes an element of a list or a map, or what an optional holds.
 
 from ast import get_node
-from types import get_type_info
+from types import TypeInfo, get_type_info
 from ir_common import ir_base_decl_name
 from ir_builder import ir_emit, ir_reg, ir_str, ir_label, ir_new_temp_name
 from ir_state import ir_active_generic_module_path, ir_current_source_file, ir_result_reg_funcs, ir_var_types
 from ir_types import ir_type_from_tid, ir_rc_kind, ir_struct_field_default_node
 from ir_symbols import ir_resolve_generic_module_call_name
 from ir_type_infer import ir_queue_specialization
-from ir_primitives import ir_emit_call1, ir_emit_call_text, ir_emit_cold_label, ir_emit_empty_struct, ir_emit_label, ir_emit_optional_none_value, ir_emit_optional_of, ir_emit_registered_rcall_pair, ir_emit_result_flag_field, ir_emit_return_call, ir_emit_return_err, ir_emit_return_ok, ir_rc_release_reg
+from ir_primitives import ir_emit_call1, ir_emit_call3, ir_emit_call_text, ir_emit_cold_label, ir_emit_empty_struct, ir_emit_label, ir_emit_optional_none_value, ir_emit_optional_of, ir_emit_registered_rcall_pair, ir_emit_result_flag_field, ir_emit_return_call, ir_emit_return_err, ir_emit_return_ok, ir_rc_release_reg
 from ir_lower import ir_emit_default_elsewhere
-from ir_json_read_emit import ir_emit_decode_body, ir_emit_read_array_body, ir_emit_read_members_body, ir_emit_read_object_body
+from ir_json_read_emit import ir_branch, ir_emit_decode_body, ir_emit_read_array_body, ir_emit_read_members_body, ir_emit_read_object_body, ir_load_var, ir_op_word, ir_word, text_word
 
 DECODER_MODULES := ["json", "toml", "yaml", "config"]
 
@@ -42,6 +46,8 @@ pub fn ir_emit_decoder_body(decl_idx: Int, tid: Int) -> Bool:
     match ir_base_decl_name(get_node(decl_idx).value):
         "decode_fields" => ir_emit_decode_fields_body(decl_idx, tid)
         "node_value" => ir_emit_node_value_body(decl_idx, tid)
+        "put_struct" => ir_emit_put_struct_body(tid)
+        "put_value" => ir_emit_put_value_body(decl_idx, tid)
         "decode" if module == "json" => ir_emit_decode_body(tid)
         "read_object" => ir_emit_read_object_body(tid)
         "read_array" => ir_emit_read_array_body(tid)
@@ -68,22 +74,23 @@ fn own_arguments(decl_idx: Int) -> Arguments:
             arguments = arguments.with(r)
     return arguments
 
-# the function that reads a value of the type `tid`, such as field_int or node_list[T].
-fn value_function(group: String, tid: Int) -> String:
+# the function of a group for a value of the type `tid`, such as field_int or put_list[T].
+fn value_function(group: String, tid: Int, returns: String) -> String:
     info := get_type_info(tid)
     if info.kind == "primitive":
         return ir_resolve_generic_module_call_name(ir_active_generic_module_path, "{group}_{info.name.to_lower()}")
     inner := match info.kind:
         "list" => info.inner
         "map" => info.value_type
+        "optional" => info.inner
         _ => tid
     name := ir_resolve_generic_module_call_name(ir_active_generic_module_path, "{group}_{info.kind}")
-    return ir_queue_specialization(name, [inner], "tuple")
+    return ir_queue_specialization(name, [inner], returns)
 
 # the body of node_value[T]: a call of the function that reads a T.
 fn ir_emit_node_value_body(decl_idx: Int, tid: Int):
     arguments := own_arguments(decl_idx)
-    ir_emit_return_call(value_function("node", tid), arguments.count, arguments.text)
+    ir_emit_return_call(value_function("node", tid, "tuple"), arguments.count, arguments.text)
     ir_emit("endfunc")
 
 # a value that a later failure has to release, and the label where that starts.
@@ -134,7 +141,7 @@ fn ir_emit_field(struct_tid: Int, name: String, tid: Int, arguments: Arguments, 
     value_tid := if optional: info.inner else: tid
     default_node := ir_struct_field_default_node(get_type_info(struct_tid).name, name)
     if not optional and default_node < 0:
-        return ir_emit_call_or_fail(value_function("field", tid), arguments, ir_type_from_tid(tid), error_name, failed_l)
+        return ir_emit_call_or_fail(value_function("field", tid, "tuple"), arguments, ir_type_from_tid(tid), error_name, failed_l)
     field_name := ir_new_temp_name("decode_field")
     ir_var_types.insert(field_name, ir_type_from_tid(tid))
     present_l := ir_label()
@@ -148,7 +155,7 @@ fn ir_emit_field(struct_tid: Int, name: String, tid: Int, arguments: Arguments, 
     ir_emit("store {field_name} {absent}")
     ir_emit("jmp " + done_l)
     ir_emit_label(present_l)
-    value := ir_emit_call_or_fail(value_function("field", value_tid), arguments, ir_type_from_tid(value_tid), error_name, failed_l)
+    value := ir_emit_call_or_fail(value_function("field", value_tid, "tuple"), arguments, ir_type_from_tid(value_tid), error_name, failed_l)
     ir_emit("store {field_name} {if optional: ir_emit_optional_of(value, value_tid) else: value}")
     ir_emit("jmp " + done_l)
     ir_emit_label(done_l)
@@ -183,3 +190,87 @@ fn ir_emit_call_or_fail(function: String, arguments: Arguments, kind: String, er
     ir_emit("field {value} {result} 8 {kind} ok")
     ir_emit_call1(ir_reg(), "pith_struct_release", "void", result)
     return value
+
+# the body of put_value[T]: a call of the function that writes a T.
+fn ir_emit_put_value_body(decl_idx: Int, tid: Int):
+    arguments := own_arguments(decl_idx)
+    ir_emit("ret {ir_emit_put(tid, arguments)}")
+    ir_emit("endfunc")
+
+# write a value, and return whether that worked.
+fn ir_emit_put(tid: Int, arguments: Arguments) -> Int:
+    done := ir_reg()
+    ir_emit_call_text(done, value_function("put", tid, "bool"), "bool", arguments.count, arguments.text)
+    return done
+
+# the most objects and arrays that a value can be in (MAX_ENCODE_DEPTH in std.json).
+ENCODE_DEPTH_LIMIT := 256
+
+# the text ahead of each field's value, and after the last one. the quotes of a string
+# belong to it.
+fn texts_around(info: TypeInfo) -> List[String]:
+    mut texts: List[String] := []
+    mut quote := ""
+    for name, i in info.fields:
+        start := if i == 0: "\{" else: quote + ","
+        quote = if ir_type_from_tid(info.field_types[i]) == "string": "\"" else: ""
+        texts.push("{start}\"{name}\":{quote}")
+    texts.push(quote + "\}")
+    return texts
+
+# the body of put_struct[T].
+fn ir_emit_put_struct_body(tid: Int):
+    info := get_type_info(tid)
+    open_l := ir_label()
+    deep_l := ir_label()
+    depth := ir_load_var("depth")
+    ir_branch(ir_op_word("lte", depth, ENCODE_DEPTH_LIMIT), open_l, deep_l)
+    ir_emit_label(open_l)
+    out := ir_load_var("out")
+    source := ir_load_var("value")
+    inside := ir_op_word("add", depth, 1)
+    handle := ir_reg()
+    ir_emit("field {handle} {out} 0 int handle")
+    texts := texts_around(info)
+    mut text := texts[0]
+    for name, i in info.fields:
+        value_tid := info.field_types[i]
+        kind := ir_type_from_tid(value_tid)
+        value := ir_reg()
+        ir_emit("field {value} {source} {i * 8} {kind} {name}")
+        after := texts[i + 1]
+        if kind == "string":
+            text = ir_emit_put_text(handle, value, text, after)
+            continue
+        ir_emit_put_constant(handle, text)
+        put := ir_emit_put(value_tid, Arguments().with(out).with(value).with(inside))
+        if get_type_info(value_tid).kind != "primitive":
+            next_l := ir_label()
+            ir_branch(put, next_l, deep_l)
+            ir_emit_label(next_l)
+        text = after
+    ir_emit_put_constant(handle, text)
+    ir_emit("ret {ir_word(1)}")
+    ir_emit_cold_label(deep_l)
+    ir_emit("ret {ir_word(0)}")
+    ir_emit("endfunc")
+
+# write a string with up to eight bytes of the constants on both sides in the same call.
+# the rest of the one after it is what this returns.
+fn ir_emit_put_text(handle: Int, value: Int, before: String, after: String) -> String:
+    lead_at := max(before.len() - 8, 0)
+    ir_emit_put_constant(handle, before.substring(0, lead_at))
+    trail_len := min(after.len(), 8)
+    lead := ir_word(text_word(before, lead_at, before.len() - lead_at))
+    lead_len := ir_word(before.len() - lead_at)
+    trail := ir_word(text_word(after, 0, trail_len))
+    ir_emit_call_text(ir_reg(), "byte_buffer_write_json_text", "int", 6, " {handle} {value} {lead} {lead_len} {trail} {ir_word(trail_len)}")
+    return after.substring(trail_len, after.len())
+
+fn ir_emit_put_constant(handle: Int, text: String):
+    mut at := 0
+    while at < text.len():
+        size := min(text.len() - at, 8)
+        word := ir_word(text_word(text, at, size))
+        ir_emit_call3(ir_reg(), "byte_buffer_write_word", "bool", handle, word, ir_word(size))
+        at += size

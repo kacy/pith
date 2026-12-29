@@ -2974,6 +2974,11 @@ fn escaped_text(s: String) -> String:
 
 MAX_ENCODE_DEPTH := 256
 
+# as `write_word` takes them, least significant byte first
+NULL_WORD := 0x6C6C756E
+TRUE_WORD := 0x65757274
+FALSE_WORD := 0x65736C6166
+
 fn json_encode_result(handle: Int) -> String!:
     out := bytes.buffer_with_capacity(256)
     defer out.free()
@@ -3009,16 +3014,16 @@ fn has_dup_keys_slice(keys: List[String], start: Int, count: Int) -> Bool:
 # deep. words are packed least significant byte first.
 fn write_node(pool: JsonPool, out: ByteBuffer, slot: Int, depth: Int) -> Bool:
     if slot < 0:
-        out.write_word(1819047278, 4)
+        out.write_word(NULL_WORD, 4)
         return true
     payload := pool.node_payloads[slot]
     match pool.node_kinds[slot]:
-        JsonKind.Null | JsonKind.Huge => out.write_word(1819047278, 4)
+        JsonKind.Null | JsonKind.Huge => out.write_word(NULL_WORD, 4)
         JsonKind.Bool =>
             if payload != 0:
-                out.write_word(1702195828, 4)
+                out.write_word(TRUE_WORD, 4)
             else:
-                out.write_word(435728179558, 5)
+                out.write_word(FALSE_WORD, 5)
         JsonKind.Int => write_int_bytes(out, payload)
         JsonKind.Float => out.write_string_utf8(pith_json_format_float(payload)) catch 0
         JsonKind.String => out.write_json_text(pool.node_strings[payload], 34, 1, 34, 1)
@@ -3116,6 +3121,76 @@ fn json_encode_bytes_result(handle: Int) -> Bytes!:
     errdefer out.free()
     json_write_bytes(out, handle)!
     return out.take_bytes()
+
+## the json text of a struct: `json.encode_value(user)!`. it is what `decode_text[T]` reads,
+## and takes the same types: a struct whose public fields are Int, String, Bool, Float,
+## optionals of those, other structs, lists, and maps with String keys. any other type is an
+## error when the program is compiled, and so is a private or a weak field.
+##
+## the fields come in the order of their declaration, and the keys of a map are sorted. a
+## none is written as `null`, and so are NaN and the infinities. it fails when values are
+## nested more than 256 deep, as in a struct that holds itself in a cycle.
+pub fn encode_value[T](value: T) -> String!:
+    out := bytes.buffer_with_capacity(1024)
+    if not put_struct[T](out, value, 0):
+        fail "json: maximum encoding depth exceeded"
+    return out.string()
+
+# the put_ functions append a value to the buffer, and return false when it nests too deep.
+# the compiler writes the body of this one for a T (compiler/ir_decode_emit.pith): the keys
+# as constants, and between them a call of put_int, put_list[T] and so on for each value.
+fn put_struct[T](out: ByteBuffer, value: T, depth: Int) -> Bool:
+    return false
+
+# a value inside another. the compiler writes the body, a call of the function for a T.
+fn put_value[T](out: ByteBuffer, value: T, depth: Int) -> Bool:
+    return false
+
+fn put_string(out: ByteBuffer, value: String, depth: Int) -> Bool:
+    out.write_json_text(value, 34, 1, 34, 1)
+    return true
+
+fn put_int(out: ByteBuffer, value: Int, depth: Int) -> Bool:
+    write_int_bytes(out, value)
+    return true
+
+fn put_bool(out: ByteBuffer, value: Bool, depth: Int) -> Bool:
+    if value:
+        return out.write_word(TRUE_WORD, 4)
+    return out.write_word(FALSE_WORD, 5)
+
+fn put_float(out: ByteBuffer, value: Float, depth: Int) -> Bool:
+    out.write_string_utf8(pith_json_format_float(float_to_bits(value))) catch 0
+    return true
+
+fn put_optional[T](out: ByteBuffer, value: T?, depth: Int) -> Bool:
+    if let held = value:
+        return put_value[T](out, held, depth)
+    return out.write_word(NULL_WORD, 4)
+
+fn put_list[T](out: ByteBuffer, items: List[T], depth: Int) -> Bool:
+    if depth > MAX_ENCODE_DEPTH:
+        return false
+    out.write_word(91, 1)
+    for item, i in items:
+        if i > 0:
+            out.write_word(44, 1)
+        if not put_value[T](out, item, depth + 1):
+            return false
+    return out.write_word(93, 1)
+
+# the order of a map differs in each run, so the keys are sorted.
+fn put_map[T](out: ByteBuffer, items: Map[String, T], depth: Int) -> Bool:
+    if depth > MAX_ENCODE_DEPTH:
+        return false
+    out.write_word(123, 1)
+    for key, i in items.keys().sort():
+        if i > 0:
+            out.write_word(44, 1)
+        out.write_json_text(key, 34, 1, 14882, 2)
+        if not put_value[T](out, items[key], depth + 1):
+            return false
+    return out.write_word(125, 1)
 
 # Serializes a node tree to a JSON string.
 # Returns "null" for invalid handles.

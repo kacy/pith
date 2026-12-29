@@ -2,13 +2,18 @@
 #
 # an `extern` block declares functions and structs of a C library, which the compiler
 # takes at their word: E325 is for a declaration that C can't have. calling one is
-# unsafe, and so is calling an `unsafe fn`: E324 is for a call outside `unsafe`.
+# unsafe, and so is calling an `unsafe fn`: E324 is for a call outside `unsafe`. a block for
+# "pith" has functions of the runtime, and E330 is for one outside the standard library.
 
 from ast import Node, extern_library, get_node, is_variadic
 from c_layout import is_c_struct
-from checker_diagnostics import report_error_at, report_error_at_name, report_error_with_fix_at
+from checker_diagnostics import checker_current_file_path, report_error_at, report_error_at_name, report_error_with_fix_at
 from checker_tables import declaration_has_generic_params, extern_struct_declaration, program_extern_signature, record_extern_signature
+from driver import is_std_file
 from types import TID_BOOL, TID_BYTES, TID_FLOAT, TID_INT, TID_INT16, TID_INT32, TID_INT64, TID_INT8, TID_POINTER, TID_STRING, TID_UINT, TID_UINT16, TID_UINT32, TID_UINT64, TID_UINT8, TID_VOID, TypeInfo, get_type_info, get_type_name, is_error_type, type_text
+
+# the library name of a block with functions of Pith's runtime
+RUNTIME := "pith"
 
 # the machine type that a value has when C gets it. a String and a Bytes go as the
 # address of their text or bytes.
@@ -81,8 +86,18 @@ fn field_c_types(tid: Int, decl_idx: Int) -> List[String]:
             types.push(if is_text: "" else: c_type(field_type, field.children[0]))
     return types
 
+# whether a declaration may be in its block. a program has no use for the runtime's
+# functions, which trust their arguments and can change with any version.
+fn may_be_declared(decl_idx: Int) -> Bool:
+    if extern_library(get_node(decl_idx)) != RUNTIME or is_std_file(checker_current_file_path()):
+        return true
+    report_error_at_name(decl_idx, "E330", "only the standard library can use an `extern` block for \"pith\", which is Pith's runtime")
+    return false
+
 ## check a struct of an `extern` block.
 pub fn check_extern_struct(tid: Int, decl_idx: Int):
+    if not may_be_declared(decl_idx):
+        return
     decl := get_node(decl_idx)
     if declaration_has_generic_params(decl):
         report_error_at_name(decl_idx, "E325", "the C struct '{decl.value}' can't have type parameters")
@@ -123,10 +138,11 @@ fn is_number_or_pointer(tid: Int) -> Bool:
 ## types, and note its machine types for the emitter. a declaration in std isn't compared
 ## with those of the program, whose author can't change it.
 pub fn check_extern_function(decl_idx: Int, param_types: List[Int], return_type: Int, in_std: Bool):
+    if not may_be_declared(decl_idx):
+        return
     decl := get_node(decl_idx)
     name := decl.value
-    # std calls functions of the runtime that have no other use through a block for "pith"
-    in_runtime := extern_library(decl) == "pith"
+    in_runtime := extern_library(decl) == RUNTIME
     if name.starts_with("pith_") != in_runtime or name == "main":
         report_error_at_name(decl_idx, "E325", "'" + name + "' belongs to Pith's runtime, so it can't be a C function")
         return

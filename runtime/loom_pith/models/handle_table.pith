@@ -1,0 +1,205 @@
+# the protocol of std.runtime.handle_table, checked by `make loom-check`. `tests/models.rs`
+# has the wrong versions of the module that these checks find.
+
+import std.runtime.handle_table as table
+from std.runtime.handle_table import State
+
+extern "c":
+    fn calloc(count: Int, size: Int) -> Pointer
+
+extern "pith":
+    fn pith_loom_note(word: Pointer, count: Int)
+    fn pith_loom_noted(word: Pointer) -> Int
+    fn pith_loom_may_wait(state: Pointer) -> Int
+    fn pith_loom_check(first: fn(), second: fn(), third: fn(), is_right: fn() -> Bool) -> Int
+
+# the program gets the library with the function above through this one
+extern "pith_loom":
+    fn loom_link()
+
+# what the model itself counts
+NOTES := unsafe calloc(8, 8)
+CLOSED := 0
+WRONG := 8
+WAITS := 16
+SLEEPS := 24
+WAKES := 32
+FIRST := 40
+SECOND := 48
+INPUT_CLOSED := 56
+
+fn note(what: Int):
+    unsafe pith_loom_note(NOTES.offset(what), 1)
+
+fn noted(what: Int) -> Int:
+    return unsafe pith_loom_noted(NOTES.offset(what))
+
+# the caller of `release` or `close` closes the file when it has to. it must be the only one.
+fn finish(state: State):
+    if state == State.Unused:
+        note(CLOSED)
+
+# while a call holds a handle, its file must be open
+fn expect_open():
+    if noted(CLOSED) != 0:
+        note(WRONG)
+
+# a call that uses the file
+fn use_file(handle: Int):
+    if table.hold(handle) >= 0:
+        expect_open()
+        finish(table.release(handle))
+
+fn wake_waits():
+    if noted(WAITS) != 0:
+        note(WAKES)
+
+# what `close` in std.runtime.handle does
+fn close_file(handle: Int):
+    state := table.close(handle)
+    finish(state)
+    if state == State.Closing:
+        wake_waits()
+        expect_open()
+        finish(table.release(handle))
+
+fn shut_file_down(handle: Int):
+    if table.hold(handle) >= 0:
+        table.note_shut_down(handle)
+        wake_waits()
+        finish(table.release(handle))
+
+# a call that waits for the file. it says so first, and then looks if there is a reason to
+# wait. it sleeps with its hold on the handle, until `has_no_lost_wake`.
+fn wait_for_file(handle: Int):
+    if table.hold(handle) >= 0:
+        note(WAITS)
+        if (unsafe pith_loom_may_wait(table.state_of(handle))) != 0:
+            note(SLEEPS)
+        else:
+            finish(table.release(handle))
+
+# what `close_all` in std.runtime.pipe does with the input and the output of a program. a
+# file that is held stays open, so both handles are closed before the first file is.
+fn close_both(input: Int, output: Int):
+    holds_input := table.hold(input) >= 0
+    holds_output := table.hold(output) >= 0
+    if holds_input:
+        # nobody waits for the input
+        state := table.close(input)
+        finish_input(state, output)
+        if state == State.Closing:
+            finish_input(table.release(input), output)
+    if holds_output:
+        close_file(output)
+    if holds_input:
+        finish_input(table.release(input), output)
+    if holds_output:
+        finish(table.release(output))
+
+# close the input of a program. that ends its output, so nobody may read that any more.
+fn finish_input(state: State, output: Int):
+    if state == State.Unused:
+        note(INPUT_CLOSED)
+        if table.is_active(output):
+            note(WRONG)
+
+fn use_input(input: Int, output: Int):
+    if table.hold(input) >= 0:
+        finish_input(table.release(input), output)
+
+fn both_are_closed(output: Int) -> Bool:
+    return has_no_lost_wake(output) and noted(INPUT_CLOSED) == 1 and is_closed_once()
+
+fn is_closed_once() -> Bool:
+    return noted(CLOSED) == 1 and noted(WRONG) == 0
+
+# whether the call that sleeps was woken, which then goes on
+fn has_no_lost_wake(handle: Int) -> Bool:
+    if noted(SLEEPS) == 0:
+        return true
+    finish(table.release(handle))
+    return noted(WAKES) != 0
+
+fn nothing():
+    ()
+
+mut failures := 0
+
+fn report(what: String, orders: Int):
+    if orders > 0:
+        print("right in all {orders} orders: {what}")
+    else:
+        print("wrong in {-orders} orders: {what}")
+        failures += 1
+
+fn main():
+    unsafe loom_link()
+    handle := table.open(5)
+    table.set_limit(handle, 0, 250)
+    output := table.open(6)
+
+    report("two calls and a close", unsafe pith_loom_check(fn() => use_file(handle), fn() => use_file(handle), fn() => close_file(handle), is_closed_once))
+    report("a call and two closes", unsafe pith_loom_check(fn() => use_file(handle), fn() => close_file(handle), fn() => close_file(handle), is_closed_once))
+    report("a wait and a close", unsafe pith_loom_check(fn() => wait_for_file(handle), fn() => close_file(handle), nothing, fn() => has_no_lost_wake(handle) and is_closed_once()))
+    report("a wait, a call and a close", unsafe pith_loom_check(fn() => wait_for_file(handle), fn() => use_file(handle), fn() => close_file(handle), fn() => has_no_lost_wake(handle) and is_closed_once()))
+    report("a wait and a shutdown", unsafe pith_loom_check(fn() => wait_for_file(handle), fn() => shut_file_down(handle), nothing, fn() => has_no_lost_wake(handle)))
+    report("two shutdowns", unsafe pith_loom_check(fn() => shut_file_down(handle), fn() => shut_file_down(handle), nothing, fn() => is_only_shut_down(handle)))
+    report("a shutdown, a wait and a close", unsafe pith_loom_check(fn() => shut_file_down(handle), fn() => wait_for_file(handle), fn() => close_file(handle), fn() => has_no_lost_wake(handle) and is_closed_once()))
+    report("a program that loses its input and its output", unsafe pith_loom_check(fn() => use_input(handle, output), fn() => wait_for_file(output), fn() => close_both(handle, output), fn() => both_are_closed(output)))
+    report("two closes of a program's pipes", unsafe pith_loom_check(fn() => close_both(handle, output), fn() => close_both(handle, output), nothing, fn() => both_are_closed(output)))
+    report("a call and the next file", unsafe pith_loom_check(fn() => use_old(handle), fn() => open_next(handle), nothing, fn() => noted(WRONG) == 0))
+    report("a limit and the next file", unsafe pith_loom_check(fn() => read_old_limit(handle), fn() => open_next(handle), nothing, fn() => noted(WRONG) == 0))
+    report("a limit that is set late, and the next file", unsafe pith_loom_check(fn() => set_old_limit(handle), fn() => close_and_open(handle), nothing, fn() => next_has_no_limit()))
+    report("two files in a new block", unsafe pith_loom_check(fn() => open_for(FIRST, 9001), fn() => open_for(SECOND, 9002), nothing, fn() => is_usable(FIRST) and is_usable(SECOND)))
+    if failures > 0:
+        exit(1)
+
+# close the file, and open the next one with its number, which gets a limit too
+fn open_next(handle: Int):
+    if table.close(handle) == State.Unused:
+        next := table.open(5)
+        note(CLOSED)
+        table.set_limit(next, 0, 7)
+
+fn use_old(handle: Int):
+    if table.hold(handle) >= 0:
+        # `open_next` doesn't wait for this call, and then it must not go on
+        expect_open()
+        finish(table.release(handle))
+
+fn read_old_limit(handle: Int):
+    if table.limit(handle, 0) == 7:
+        note(WRONG)
+
+fn open_for(place: Int, number: Int):
+    unsafe pith_loom_note(NOTES.offset(place), table.open(number))
+
+fn is_usable(place: Int) -> Bool:
+    return table.hold(noted(place)) >= 0
+
+# after a shutdown the handle is still open, nobody holds it, and its number can have the next
+fn is_only_shut_down(handle: Int) -> Bool:
+    if table.is_active(handle) or table.close(handle) != State.Unused:
+        return false
+    next := table.open(5)
+    return next != handle and table.is_active(next)
+
+# whoever closes the file opens the next one, which gets its number
+fn close_and_open(handle: Int):
+    state := table.close(handle)
+    open_after(state)
+    if state == State.Closing:
+        open_after(table.release(handle))
+
+fn open_after(state: State):
+    if state == State.Unused:
+        open_for(FIRST, 5)
+
+fn set_old_limit(handle: Int):
+    if table.hold(handle) >= 0:
+        table.set_limit(handle, 0, 9)
+        open_after(table.release(handle))
+
+fn next_has_no_limit() -> Bool:
+    return is_usable(FIRST) and table.limit(noted(FIRST), 0) == 0

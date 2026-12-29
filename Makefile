@@ -98,12 +98,16 @@ test-cycle-gc:
 
 # model-check the runtime's park/wake and count protocols (the blocking-pool
 # handshake, channel park/wake, task await, weak upgrade, mutex, semaphore and
-# wait group) with loom; see runtime/src/loom_models. the models
+# wait group) with loom; see runtime/src/loom_models. then do the same for the
+# protocols of std that are written in Pith; see runtime/loom_pith. the models
 # with three threads explore up to three preemptions by default, which takes
-# about a second; LOOM_MAX_PREEMPTIONS=100 lifts the bound (several minutes).
+# about a second. LOOM_MAX_PREEMPTIONS=5 takes ten, and 100, which lifts the
+# bound, more than ten minutes.
 # its own target dir, since the cfg flag rebuilds every crate.
-loom-check:
+loom-check: build
 	RUSTFLAGS="--cfg loom" cargo test --release -p pith-runtime --locked --target-dir target/loom --lib loom_
+	RUSTFLAGS="--cfg loom" cargo rustc --release -p pith-loom --locked --target-dir target/loom --lib --crate-type cdylib
+	RUSTFLAGS="--cfg loom" cargo test --release -p pith-loom --locked --target-dir target/loom
 
 safety-check: build check-no-panics
 	cargo test --workspace --locked
@@ -1997,6 +2001,10 @@ cli-regressions-only:
 	out=$$(./target/release/pith test "$$tmpdir/harness.pith" 2>&1); \
 	status=$$?; \
 	set -e; \
+	ln -s "$$PWD" "$$tmpdir/checkout"; \
+	for module in bytes runtime/handle_table; do \
+		if ./target/release/pith check "$$tmpdir/checkout/std/$$module.pith" >/dev/null 2>&1; then pass=$$((pass+1)); echo "ok   std/$$module.pith through a symlink"; else echo "FAIL std/$$module.pith through a symlink"; fail=$$((fail+1)); fi; \
+	done; \
 	if [ $$status -ne 0 ] && echo "$$out" | grep -q "c after failure ... ok" && echo "$$out" | grep -q "2 passed, 1 failed"; then pass=$$((pass+1)); echo "ok   test harness runs every test after a failure"; else echo "FAIL test harness record-and-continue"; echo "$$out"; fail=$$((fail+1)); fi; \
 	printf 'test "equal lists match":\n    assert_eq([1, 2, 3], [1, 2, 3])\ntest "unequal lists differ":\n    assert_eq([1, 2], [1, 3])\n' > "$$tmpdir/eq.pith"; \
 	set +e; \

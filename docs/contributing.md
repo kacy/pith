@@ -155,11 +155,14 @@ A builtin can be a function in Pith instead. Put it in a module under `std/runti
 with its tests, and add its name to `compiler/pith_builtins.pith`. It needs no table rows.
 A method of `String` is a function named `string_` and the method's name, and
 `TYPES_WITH_METHODS` in the same file has the other types with such methods.
-It can call the system through `extern "c"`, and the runtime through `extern "pith"` (see
-[the IR contract](ir-contract.md)). The compiler loads the module only for a program that
-names the builtin, but that program compiles the module too, so keep it small. A system call
-that can take a while belongs in a `blocking fn`, and a function that makes many of them in
-a row belongs in an errand (`std/runtime/errand.pith`), so that other tasks keep running.
+It can call the system through `extern "c"`, and the runtime through `extern "pith"`, which
+only std can use (see [the IR contract](ir-contract.md)). The compiler loads the module only
+for a program that names the builtin, but that program compiles the module too, so keep it
+small. A system call that can take a while belongs in a `blocking fn`, and a function that
+makes many of them in a row belongs in an errand (`std/runtime/errand.pith`), so that other
+tasks keep running. Code that shares words of raw memory between tasks uses the
+`pith_atomic_` functions, and needs a model
+([testing](internals/testing.md#protocols-between-threads)).
 
 To move a builtin from the runtime to Pith, build the compiler once while the runtime
 still has the function: `./target/release/pith compile compiler/ir_driver.pith

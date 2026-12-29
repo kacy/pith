@@ -49,7 +49,7 @@
 //!
 //! a caller that waits without first seeing `EWOULDBLOCK` (`tcp_wait_readable`,
 //! a terminal read) asks the fd with a zero-timeout `poll` before it waits; see
-//! `fdio::wait_guarded_level`.
+//! `fdio::wait::wait_for_handle_level`.
 //!
 //! ## the waiter registry
 //!
@@ -66,7 +66,7 @@
 //!   edges left behind while nobody waited. an fd closed without `on_close`
 //!   would leave a stale entry here, and a new fd that reused its number would
 //!   never be added to the set, so every fd that a task may wait on is a handle,
-//!   and `fd_handle::finish_close` calls `on_close` before it closes one.
+//!   and `std.runtime.handle` calls `forget` before it closes one.
 //! - `deadlines`: a min-heap of timestamped entries for waits that carry a
 //!   finite timeout. a parking worker caps its `epoll_wait` timeout at the nearest
 //!   deadline and, on expiry, wakes the task with a timeout result. an entry
@@ -112,6 +112,7 @@ mod backend;
 ))]
 #[path = "kqueue.rs"]
 mod backend;
+mod pollers;
 mod registry;
 #[cfg(test)]
 mod tests;
@@ -534,14 +535,13 @@ pub(crate) fn idle_wait(index: usize, timeout: Duration) -> bool {
 pub(crate) fn on_close(fd: RawFd) {
     // only touch the pollers if they were ever built; a process that never ran
     // a green worker has no registry to clean.
-    let Some(pollers) = POLLERS.get() else {
+    let Some(all) = POLLERS.get() else {
         return;
     };
 
-    // Dekker pairing with `register_io` (`mark_poller(SeqCst)` before `live()`):
-    // lock and disarm ONLY pollers whose bit is set in `POLLER_MASK[fd]` (or
-    // scan all pollers if `POLLER_OVERFLOW_BIT` is set for `>= 63` workers).
-    let mask = crate::fd_handle::poller_mask(fd);
+    // `register_io` marks its poller before `live()` looks at the handle, whose state the
+    // closer has changed by now. so either that wait sees the close, or its poller is here.
+    let mask = pollers::mask(fd);
     if mask == 0 {
         return;
     }
@@ -550,8 +550,8 @@ pub(crate) fn on_close(fd: RawFd) {
     // `green::wake` takes a green run-queue lock, and this lock must never nest
     // with it (the module's lock discipline).
     let mut to_wake = WakeBuf::new();
-    if (mask & crate::fd_handle::POLLER_OVERFLOW_BIT) != 0 {
-        for (idx, p) in pollers.iter().enumerate() {
+    if (mask & pollers::OVERFLOW) != 0 {
+        for (idx, p) in all.iter().enumerate() {
             close_in(p, idx, fd, &mut to_wake);
         }
     } else {
@@ -559,13 +559,19 @@ pub(crate) fn on_close(fd: RawFd) {
         while bits != 0 {
             let idx = bits.trailing_zeros() as usize;
             bits &= bits - 1;
-            if let Some(p) = pollers.get(idx) {
+            if let Some(p) = all.get(idx) {
                 close_in(p, idx, fd, &mut to_wake);
             }
         }
     }
 
     to_wake.for_each(green::wake);
+}
+
+/// `on_close` for a file that is about to be closed, whose number may be another file's next.
+pub(crate) fn forget(fd: RawFd) {
+    on_close(fd);
+    pollers::forget(fd);
 }
 
 /// Register a task's wait on `(fd, interest)` under `inner`, or consume a
@@ -586,7 +592,7 @@ fn register_io(
         Some(reg) => {
             if reg.ready & bit != 0 {
                 reg.ready &= !bit;
-                crate::fd_handle::set_last_poller(fd, worker_index);
+                pollers::set_last(fd, worker_index);
                 return RegisterOutcome::Ready;
             }
             if reg.armed & bit == 0 {
@@ -601,12 +607,11 @@ fn register_io(
                 return RegisterOutcome::Failed;
             };
             inner.fds.insert(fd, FdReg { ready: 0, armed });
-            // Publish this poller's membership (`SeqCst`) BEFORE releasing
-            // `inner` and checking `live()` in `wait_io`.
-            crate::fd_handle::mark_poller(fd, worker_index);
+            // before `wait_io` releases `inner` and asks `live()`; see `on_close`.
+            pollers::mark(fd, worker_index);
         }
     }
-    crate::fd_handle::set_last_poller(fd, worker_index);
+    pollers::set_last(fd, worker_index);
     let outcome_seq = arm_outcome(outcome);
     let seq = inner.take_seq();
     inner.push_waiter(
@@ -680,7 +685,7 @@ fn poll(index: usize, timeout: Duration, clear_mode: bool) -> bool {
 
 /// `on_close` for one poller: resolve its waiters on `fd` as `CLOSED`, queue
 /// them to wake, remove `fd` from the OS reactor, and clear this worker's bit
-/// in `POLLER_MASK[fd]` under `poller.inner`.
+/// in the mask of `fd` under `poller.inner`.
 fn close_in(poller: &Poller, worker_index: usize, fd: RawFd, to_wake: &mut WakeBuf) {
     let mut inner = lock_inner(poller);
     for interest in [Interest::Read, Interest::Write] {
@@ -696,7 +701,7 @@ fn close_in(poller: &Poller, worker_index: usize, fd: RawFd, to_wake: &mut WakeB
             sys.disarm_fd(fd, reg.armed);
         }
     }
-    crate::fd_handle::clear_poller(fd, worker_index);
+    pollers::unmark(fd, worker_index);
     inner.publish(&poller.busy, &poller.nearest_deadline_ns);
 }
 
@@ -727,6 +732,7 @@ mod fallback_tests {
         assert!(!fallback::poll_ready(0));
         fallback::sleep_task(0, 0);
         fallback::on_close(-1);
+        fallback::forget(-1);
         assert_eq!(fallback::wait_io(-1, true, 0, 0, &|| true), -1);
         fallback::notify(0);
         assert!(!fallback::idle_wait(0, Duration::from_millis(5)));

@@ -22,6 +22,7 @@ extern "pith":
     fn pith_net_accept(listener: Int) -> Int
     blocking fn pith_net_look_up(host: String, port: String, into: Pointer, most: Int) -> Int
     fn pith_net_numeric(host: String, port: String, into: Pointer) -> Int
+    # returns the number of a file, or the error code as a negative number, as accept does
     fn pith_net_open(family: Int, to_listen: Int) -> Int
     fn pith_net_unix(path: Pointer, count: Int, into: Pointer) -> Int
 
@@ -158,7 +159,7 @@ fn unix_address(path: String) -> Addresses!:
 fn new_socket(family: Int, to_listen: Bool) -> Int!:
     # a write to a socket whose other end is gone must fail, and not end the program
     unsafe pith_ignore_sigpipe()
-    socket := unsafe pith_net_open(family, if to_listen: 1 else: 0)
+    socket := handles.of_new(unsafe pith_net_open(family, if to_listen: 1 else: 0))
     if socket < 0:
         fail fd.error_text(-socket)
     return socket
@@ -244,13 +245,23 @@ fn peer_of(socket: Int) -> String!:
     handles.release(socket, 0)
     return if is_connected: peer.host_and_port(0)! else: ""
 
+# the next connection that waits at a listener, or the error code as a negative number. a
+# listener that is closed or shut down has no more connections. this never waits.
+fn next_connection(listener: Int) -> Int:
+    number := handles.hold(listener) catch -1
+    if number < 0:
+        return -EBADF
+    socket := if handles.is_active(listener): unsafe pith_net_accept(number) else: -EBADF
+    handles.release(listener, 0)
+    return handles.of_new(socket)
+
 # accept a connection. having no memory or no free number for it isn't a failure: the client
 # waits in the system's queue meanwhile, and a server that gave up could be stopped by
 # anyone who holds enough connections open.
 fn accept(listener: Int) -> Int!:
     mut pause_ms := SHORTEST_PAUSE_MS
     while true:
-        socket := unsafe pith_net_accept(listener)
+        socket := next_connection(listener)
         if socket > 0:
             return socket
         code := -socket
@@ -427,6 +438,18 @@ fn listen_somewhere() -> (Int, Int)!:
             continue
         return (listener, port)
     fail "no free port"
+
+test "nothing is accepted after a shutdown or a close":
+    listening := listen_somewhere()!
+    client := tcp_connect("127.0.0.1", listening.1)!
+    assert_eq(tcp_wait_readable(listening.0, 5000), 1)
+    assert_eq(tcp_shutdown(listening.0), 1)
+    assert_eq(next_connection(listening.0), -EBADF)
+    tcp_close(listening.0)
+    assert_eq(next_connection(listening.0), -EBADF)
+    assert_eq(next_connection(0), -EBADF)
+    assert_eq(tcp_shutdown(listening.0), 0)
+    tcp_close(client)
 
 test "asking how a connection went takes nothing that was sent":
     listening := listen_somewhere()!

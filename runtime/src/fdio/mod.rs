@@ -11,6 +11,8 @@
 //! reports one ready no matter how slow its device is, which is why file i/o
 //! goes to a thread pool (`blocking`) instead.
 
+use std::io;
+use std::os::fd::{IntoRawFd, OwnedFd};
 use std::os::unix::io::RawFd;
 use std::time::{Duration, Instant};
 
@@ -41,6 +43,15 @@ pub(crate) fn errno_location() -> *mut libc::c_int {
 #[no_mangle]
 pub extern "C" fn pith_errno() -> i64 {
     errno().into()
+}
+
+/// the number of a file that was just opened, which is the caller's to close, or the error
+/// code as a negative number.
+pub(crate) fn number_or_code(opened: io::Result<OwnedFd>) -> i64 {
+    match opened {
+        Ok(file) => file.into_raw_fd().into(),
+        Err(error) => -i64::from(error.raw_os_error().unwrap_or(libc::EIO)),
+    }
 }
 
 /// set `O_NONBLOCK` on a raw fd. a failure leaves the fd blocking, which is
@@ -74,10 +85,11 @@ pub(crate) fn deadline_after_ms(ms: i64) -> Option<Instant> {
     Instant::now().checked_add(Duration::from_millis(clamped))
 }
 
-pub(crate) mod handle;
+mod handle;
 mod pipe;
+mod state;
 mod wait;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use wait::{poll_wait_any_fd, signal_wake_fd};
+pub(crate) use wait::poll_wait_any_fd;

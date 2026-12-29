@@ -14,13 +14,11 @@ pub const RC_LIST_RETAIN: usize = 5;
 pub const RC_LIST_RELEASE: usize = 6;
 pub const RC_MAP_RETAIN: usize = 7;
 pub const RC_MAP_RELEASE: usize = 8;
-pub const RC_SET_RETAIN: usize = 9;
-pub const RC_SET_RELEASE: usize = 10;
-pub const RC_CLOSURE_RETAIN: usize = 11;
-pub const RC_CLOSURE_RELEASE: usize = 12;
-pub const RC_BYTES_RETAIN: usize = 13;
-pub const RC_BYTES_RELEASE: usize = 14;
-const RC_OP_NAMES: [&str; 15] = [
+pub const RC_CLOSURE_RETAIN: usize = 9;
+pub const RC_CLOSURE_RELEASE: usize = 10;
+pub const RC_BYTES_RETAIN: usize = 11;
+pub const RC_BYTES_RELEASE: usize = 12;
+const RC_OP_NAMES: [&str; 13] = [
     "struct retain",
     "struct release",
     "struct sole-owner release",
@@ -30,14 +28,12 @@ const RC_OP_NAMES: [&str; 15] = [
     "list release",
     "map retain",
     "map release",
-    "set retain",
-    "set release",
     "closure retain",
     "closure release",
     "bytes retain",
     "bytes release",
 ];
-pub static PERF_RC_OPS: [AtomicUsize; 15] = [const { AtomicUsize::new(0) }; 15];
+pub static PERF_RC_OPS: [AtomicUsize; 13] = [const { AtomicUsize::new(0) }; 13];
 // struct allocations by field count, the last bucket holding 16 and up. an
 // optional shell has two fields and a result box three, so the small buckets
 // say how much of the struct traffic is wrappers rather than user types.

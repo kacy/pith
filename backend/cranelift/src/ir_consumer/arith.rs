@@ -5,7 +5,7 @@ use super::fast_paths::jump_with_i64_arg;
 use super::instrumentation::emit_runtime_error_value;
 use super::passes::nonneg::IntRange;
 use crate::{CodeGen, CompileError};
-use cranelift::codegen::ir::FuncRef;
+use cranelift::codegen::ir::{FuncRef, Function, InstructionData, Opcode, ValueDef};
 use cranelift::prelude::*;
 use cranelift_module::FuncId;
 use pith_runtime::abi::{ERR_DIV_OVERFLOW, ERR_DIV_ZERO, ERR_INT_OVERFLOW};
@@ -94,6 +94,35 @@ pub(super) fn plain_arith_op(op: &str) -> &str {
         "mulc" | "umulc" => "mul",
         _ => op,
     }
+}
+
+/// Emit a wrapping product. One with a comparison is a choice between the other
+/// operand and 0, which takes less time than a multiplication: the address of a
+/// string's text has such a product, for a string that is null.
+pub(super) fn emit_product(builder: &mut FunctionBuilder<'_>, a: Value, b: Value) -> Value {
+    for (flag, other) in [(a, b), (b, a)] {
+        if let Some(holds) = comparison(builder.func, flag) {
+            let zero = builder.ins().iconst(types::I64, 0);
+            return builder.ins().select(holds, other, zero);
+        }
+    }
+    builder.ins().imul(a, b)
+}
+
+/// The comparison whose result, 0 or 1, is this word.
+fn comparison(func: &Function, word: Value) -> Option<Value> {
+    let def = |value| match func.dfg.value_def(value) {
+        ValueDef::Result(inst, _) => Some(func.dfg.insts[inst]),
+        _ => None,
+    };
+    let InstructionData::Unary {
+        opcode: Opcode::Uextend,
+        arg,
+    } = def(word)?
+    else {
+        return None;
+    };
+    matches!(def(arg)?.opcode(), Opcode::Icmp | Opcode::IcmpImm).then_some(arg)
 }
 
 /// The value of an `iconst`, when `v` is one.
@@ -401,3 +430,34 @@ pub(super) fn emit_checked_int_div_or_mod(
     Ok(builder.block_params(done)[0])
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_product_with_a_comparison_is_a_select() {
+        let mut func = Function::new();
+        func.signature.params.push(AbiParam::new(types::I64));
+        func.signature.returns.push(AbiParam::new(types::I64));
+        let mut ctx = FunctionBuilderContext::new();
+        let mut b = FunctionBuilder::new(&mut func, &mut ctx);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let x = b.block_params(entry)[0];
+        let is_null = b.ins().icmp_imm(IntCC::Equal, x, 0);
+        let flag = b.ins().uextend(types::I64, is_null);
+        let choice = emit_product(&mut b, x, flag);
+        let product = emit_product(&mut b, choice, x);
+        b.ins().return_(&[product]);
+        b.seal_all_blocks();
+        b.finalize();
+
+        let opcode = |value| match func.dfg.value_def(value) {
+            ValueDef::Result(inst, _) => func.dfg.insts[inst].opcode(),
+            _ => Opcode::Nop,
+        };
+        assert_eq!(opcode(choice), Opcode::Select);
+        assert_eq!(opcode(product), Opcode::Imul);
+    }
+}

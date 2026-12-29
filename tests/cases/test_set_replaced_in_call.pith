@@ -1,0 +1,143 @@
+# a method of a set works on the set that it was called on, also when its argument replaces,
+# clears or drops that set, and a loop goes over the elements that were there when it began.
+# the long texts have a count each, which the set has to give back once.
+
+struct Team:
+    names: Set[String]
+    numbers: Set[Int]
+    parts: Set[Bytes]
+    by_day: Map[String, Set[String]]
+
+fn long(name: String) -> String:
+    return "a text that is long enough, " + name
+
+fn team() -> Team:
+    names: Set[String] := {long("one"), long("two"), "short"}
+    numbers: Set[Int] := {1, 2, 3}
+    parts: Set[Bytes] := {bytes_from_string_utf8(long("one")), bytes_from_string_utf8("short")}
+    monday: Set[String] := {long("one"), "short"}
+    return Team(names, numbers, parts, {"monday": monday})
+
+fn replaced(mut team: Team, name: String) -> String:
+    team.names = {}
+    # what the old set had is used again if it was freed too early
+    for i in 0..4:
+        team.names.add(long("new {i}"))
+    return long(name)
+
+fn replaced_number(mut team: Team, number: Int) -> Int:
+    team.numbers = {10, 20}
+    return number
+
+fn replaced_part(mut team: Team, name: String) -> Bytes:
+    team.parts = {}
+    return bytes_from_string_utf8(long(name))
+
+fn cleared(team: Team, name: String) -> String:
+    team.names.clear()
+    team.names.add(long("three"))
+    return long(name)
+
+fn without_monday(team: Team, name: String) -> String:
+    team.by_day.remove("monday")
+    return long(name)
+
+fn arguments():
+    mut a := team()
+    print("contains: {a.names.contains(replaced(a, "two"))} {a.names.len()}")
+    a = team()
+    a.names.add(replaced(a, "five"))
+    print("add: {a.names.contains(long("five"))} {a.names.len()}")
+    a = team()
+    a.names.remove(replaced(a, "new 1"))
+    print("remove: {a.names.contains(long("new 1"))} {a.names.len()}")
+    print("numbers: {a.numbers.contains(replaced_number(a, 2))} {a.numbers.len()}")
+    a = team()
+    a.numbers.add(replaced_number(a, 5))
+    a.numbers.remove(replaced_number(a, 10))
+    print("numbers: {a.numbers.contains(5)} {a.numbers.contains(10)}")
+    print("bytes: {a.parts.contains(replaced_part(a, "one"))} {a.parts.len()}")
+    a = team()
+    a.parts.add(replaced_part(a, "five"))
+    print("bytes: {a.parts.len()}")
+    a = team()
+    print("cleared: {a.names.contains(cleared(a, "one"))} {a.names.contains(cleared(a, "three"))}")
+    a.names.add(cleared(a, "four"))
+    print("cleared: {a.names.len()} {a.names.contains(long("four"))}")
+    a = team()
+    print("dropped: {a.by_day["monday"].contains(without_monday(a, "one"))} {a.by_day.len()}")
+    a = team()
+    a.by_day["monday"].add(without_monday(a, "two"))
+    print("dropped: {a.by_day.len()}")
+    a = team()
+    print("copy: {a.names.copy().contains(replaced(a, "two"))}")
+
+mut shared: Set[String] := {"one", "a long text that a global set has"}
+
+fn replace_shared() -> String:
+    shared = {}
+    shared.add("another long text for the global set")
+    return "a long text that a global set has"
+
+fn globals():
+    print("global: {shared.contains(replace_shared())} {shared.len()}")
+    shared.add(replace_shared())
+    print("global: {shared.len()}")
+
+fn loops():
+    a := team()
+    mut seen: List[String] := []
+    for name in a.names:
+        a.names = {}
+        a.names.add(long("new"))
+        seen.push(name)
+    print("replaced: {seen.sort()} {a.names.len()}")
+    b := team()
+    seen = []
+    for name in b.names:
+        b.names.clear()
+        b.names.add(name + "!")
+        seen.push(name)
+    print("cleared: {seen.sort()} {b.names.len()}")
+    c := team()
+    seen = []
+    for name in c.names:
+        c.names.remove(name)
+        c.names.add(name + " again")
+        seen.push(name)
+    print("changed: {seen.sort()} {c.names.len()}")
+    mut sum := 0
+    for number in c.numbers:
+        c.numbers = {}
+        c.numbers.add(100)
+        sum += number
+    for part in c.parts:
+        c.parts.clear()
+        sum += part.len()
+    print("others: {sum} {c.numbers.len()} {c.parts.len()}")
+    seen = []
+    for name in shared:
+        replace_shared()
+        seen.push(name)
+    print("global: {seen.sort()}")
+
+# the sets themselves, as elements and results
+fn elements():
+    a := team()
+    mut sets := [a.names, a.names.copy()]
+    if let first = sets.get(0):
+        sets.clear()
+        a.names = {}
+        print("element: {first.len()} {first.contains(long("two"))}")
+    b := team()
+    names := b.names
+    b.names = {}
+    names.add(long("six"))
+    print("kept: {names.len()} {b.names.len()}")
+
+fn main():
+    for _ in 0..3:
+        arguments()
+        loops()
+        elements()
+    globals()

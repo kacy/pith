@@ -1,6 +1,6 @@
 //! A counting allocator, for the collection tests only.
 //!
-//! The claim the map and set key paths have to hold is a count, not a time: a
+//! The claim the map key paths have to hold is a count, not a time: a
 //! lookup, a membership test, a removal, or an overwrite of a key the container
 //! already holds must allocate nothing at all, and only a miss that inserts may
 //! allocate. No other instrument here can see that. Instruction counts move for

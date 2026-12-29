@@ -322,8 +322,6 @@ pub fn ir_rc_retain_reg(r: Int, kind: String):
         ir_emit_call1(ir_reg(), "pith_list_retain_handle", "void", r)
     elif kind == "map":
         ir_emit_call1(ir_reg(), "pith_map_retain_handle", "void", r)
-    elif kind == "set":
-        ir_emit_call1(ir_reg(), "pith_set_retain_handle", "void", r)
     elif kind == "bytes":
         ir_emit_call1(ir_reg(), "pith_bytes_retain", "void", r)
     elif ir_kind_is_struct_header(kind):
@@ -345,8 +343,6 @@ pub fn ir_cc_visit_code(kind: String) -> Int:
         return 2
     if kind == "map":
         return 3
-    if kind == "set":
-        return 4
     if kind == "bytes":
         return 5
     if ir_kind_is_struct_header(kind):
@@ -374,8 +370,6 @@ pub fn ir_rc_release_reg(r: Int, kind: String):
         ir_emit_call1(ir_reg(), "pith_list_release_handle", "void", r)
     elif kind == "map":
         ir_emit_call1(ir_reg(), "pith_map_release_handle", "void", r)
-    elif kind == "set":
-        ir_emit_call1(ir_reg(), "pith_set_release_handle", "void", r)
     elif kind == "bytes":
         ir_emit_call1(ir_reg(), "pith_bytes_release", "void", r)
     elif ir_kind_is_struct_header(kind):
@@ -403,8 +397,6 @@ pub fn ir_kinded_code(kind: String) -> Int:
         return 2
     if kind == "map":
         return 3
-    if kind == "set":
-        return 4
     if kind == "bytes":
         return 5
     if ir_kind_is_struct_header(kind):
@@ -419,7 +411,7 @@ pub fn ir_kinded_code(kind: String) -> Int:
 
 ## map a kinded-local side-slot code back to its RC kind, or "".
 pub fn ir_kinded_code_kind(code: Int) -> String:
-    kinds := ["", "string", "list", "map", "set", "bytes", "struct", "closure", "", "channel", "sync"]
+    kinds := ["", "string", "list", "map", "", "bytes", "struct", "closure", "", "channel", "sync"]
     if code < 0 or code >= kinds.len():
         return ""
     return kinds[code]
@@ -764,95 +756,6 @@ fn ir_emit_list_value_eq(elem_tid: Int, a_r: Int, b_r: Int) -> Int:
     ir_emit("load {out_r} {res_slot}")
     return out_r
 
-fn ir_emit_set_value_eq(elem_tid: Int, a_r: Int, b_r: Int) -> Int:
-    elem_kind := if elem_tid >= 0: ir_type_from_tid(elem_tid) else: "string"
-    mut to_list_fn := "__set_to_list"
-    mut contains_fn := "set_contains"
-    mut key_ret := "string"
-    if elem_kind == "int":
-        to_list_fn = "__set_to_list_int"
-        contains_fn = "set_contains_int"
-        key_ret = "int"
-    elif elem_kind == "bytes":
-        to_list_fn = "__set_to_list_bytes"
-        contains_fn = "set_contains_bytes"
-        key_ret = "bytes"
-    res_slot := ir_new_temp_name("set_eq")
-    idx_slot := ir_new_temp_name("set_eq_i")
-    zero_r := ir_reg()
-    ir_emit("iconst {zero_r} 0")
-    one_r := ir_reg()
-    ir_emit("iconst {one_r} 1")
-    false_l := ir_label()
-    true_l := ir_label()
-    done_l := ir_label()
-    same_ptr := ir_reg()
-    ir_emit("eq {same_ptr} {a_r} {b_r}")
-    not_same_l := ir_label()
-    ir_emit("brif {same_ptr} {true_l} {not_same_l}")
-    ir_emit_label(not_same_l)
-    na_r := ir_reg()
-    ir_emit("eq {na_r} {a_r} {zero_r}")
-    a_ok_l := ir_label()
-    ir_emit("brif {na_r} {false_l} {a_ok_l}")
-    ir_emit_label(a_ok_l)
-    nb_r := ir_reg()
-    ir_emit("eq {nb_r} {b_r} {zero_r}")
-    both_ok_l := ir_label()
-    ir_emit("brif {nb_r} {false_l} {both_ok_l}")
-    ir_emit_label(both_ok_l)
-    la := ir_reg()
-    ir_emit_call1(la, "set_len", "int", a_r)
-    lb := ir_reg()
-    ir_emit_call1(lb, "set_len", "int", b_r)
-    len_eq := ir_reg()
-    ir_emit("eq {len_eq} {la} {lb}")
-    scan_l := ir_label()
-    ir_emit("brif {len_eq} {scan_l} {false_l}")
-    ir_emit_label(scan_l)
-    items_r := ir_reg()
-    ir_emit_call1(items_r, to_list_fn, "list", a_r)
-    ir_emit("store {idx_slot} {zero_r}")
-    ir_emit("store {res_slot} {one_r}")
-    loop_l := ir_label()
-    body_l := ir_label()
-    miss_l := ir_label()
-    cleanup_l := ir_label()
-    ir_emit_label(loop_l)
-    i_r := ir_reg()
-    ir_emit("load {i_r} {idx_slot}")
-    more_r := ir_reg()
-    ir_emit("lt {more_r} {i_r} {la}")
-    ir_emit("brif {more_r} {body_l} {cleanup_l}")
-    ir_emit_label(body_l)
-    k_r := ir_reg()
-    ir_emit_call2(k_r, "__list_get", key_ret, items_r, i_r)
-    has_r := ir_reg()
-    ir_emit_call2(has_r, contains_fn, "bool", b_r, k_r)
-    step_l := ir_label()
-    ir_emit("brif {has_r} {step_l} {miss_l}")
-    ir_emit_label(step_l)
-    next_i := ir_reg()
-    ir_emit("add {next_i} {i_r} {one_r}")
-    ir_emit("store {idx_slot} {next_i}")
-    ir_emit("jmp " + loop_l)
-    ir_emit_label(miss_l)
-    ir_emit("store {res_slot} {zero_r}")
-    ir_emit("jmp " + cleanup_l)
-    ir_emit_label(cleanup_l)
-    ir_rc_release_reg(items_r, "list")
-    ir_emit("jmp " + done_l)
-    ir_emit_label(false_l)
-    ir_emit("store {res_slot} {zero_r}")
-    ir_emit("jmp " + done_l)
-    ir_emit_label(true_l)
-    ir_emit("store {res_slot} {one_r}")
-    ir_emit("jmp " + done_l)
-    ir_emit_label(done_l)
-    out_r := ir_reg()
-    ir_emit("load {out_r} {res_slot}")
-    return out_r
-
 fn ir_emit_map_value_eq(key_tid: Int, val_tid: Int, a_r: Int, b_r: Int) -> Int:
     key_kind := if key_tid >= 0: ir_type_from_tid(key_tid) else: "string"
     val_kind := if val_tid >= 0: ir_type_from_tid(val_tid) else: "unknown"
@@ -971,7 +874,9 @@ pub fn ir_emit_value_eq_for_tid(tid: Int, a_r: Int, b_r: Int) -> Int:
     if info.kind == "list":
         return ir_emit_list_value_eq(info.inner, a_r, b_r)
     if info.kind == "set":
-        return ir_emit_set_value_eq(info.inner, a_r, b_r)
+        same_r := ir_reg()
+        ir_emit_call2(same_r, if ir_type_from_tid(tid) == "set_int": "set_equal_int" else: "set_equal", "bool", a_r, b_r)
+        return same_r
     if info.kind == "map":
         return ir_emit_map_value_eq(info.key_type, info.value_type, a_r, b_r)
     return ir_emit_inner_value_eq(tid, a_r, b_r)

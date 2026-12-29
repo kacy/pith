@@ -6,9 +6,8 @@ use super::struct_rc::release_struct;
 use super::struct_weak::pith_struct_weak_release;
 use crate::child_kind::{
     BYTES as CLOSURE_TAG_BYTES, CHANNEL as CLOSURE_TAG_CHANNEL, CLOSURE as CLOSURE_TAG_CLOSURE,
-    LIST as CLOSURE_TAG_LIST, MAP as CLOSURE_TAG_MAP, SET as CLOSURE_TAG_SET,
-    STRING as CLOSURE_TAG_STRING, STRUCT as CLOSURE_TAG_STRUCT, SYNC as CLOSURE_TAG_SYNC,
-    WEAK as CLOSURE_TAG_WEAK,
+    LIST as CLOSURE_TAG_LIST, MAP as CLOSURE_TAG_MAP, STRING as CLOSURE_TAG_STRING,
+    STRUCT as CLOSURE_TAG_STRUCT, SYNC as CLOSURE_TAG_SYNC, WEAK as CLOSURE_TAG_WEAK,
 };
 use std::sync::atomic::Ordering;
 
@@ -277,7 +276,6 @@ pub(super) unsafe fn release_captured_value(value: i64, tag: u8) {
         CLOSURE_TAG_STRING => unsafe { pith_cstring_release(value as *const i8) },
         CLOSURE_TAG_LIST => unsafe { crate::collections::list::release_list(value) },
         CLOSURE_TAG_MAP => unsafe { crate::collections::map::release_map(value) },
-        CLOSURE_TAG_SET => unsafe { crate::collections::set::pith_set_release_handle(value) },
         CLOSURE_TAG_BYTES => unsafe { crate::bytes::pith_bytes_release(value) },
         CLOSURE_TAG_STRUCT => unsafe { release_struct(value) },
         CLOSURE_TAG_CLOSURE => unsafe { release_closure(value) },

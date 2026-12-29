@@ -639,6 +639,13 @@ fn bytes_mask16_ops_and_trailing_zeros_cover_edges_and_unaligned_offsets() {
         assert_eq!(pith_bytes_mask_eq16(0, 0, b',' as i64), 0);
         assert_eq!(pith_bytes_mask_eq16(12345, 0, b',' as i64), 0);
 
+        // The same for an address, here one that isn't aligned
+        let raw = b"--a,b\n\"\\c\x00\x1f \x7f\x80\xff,a\n-";
+        let start = raw.as_ptr() as i64 + 2;
+        assert_eq!(pith_mask_eq16(start, b',' as i64), (1 << 1) | (1 << 13));
+        assert_eq!(pith_mask_eq16(start, 255), 1 << 12);
+        assert_eq!(pith_mask_eq16(start, b'-' as i64), 0);
+
         // Short 15-byte buffer: always 0 even for bound >= 256
         let short15 = pith_bytes_from_slice(b"0123456789abcde");
         assert_eq!(pith_bytes_mask_eq16(short15, 0, b'0' as i64), 0);

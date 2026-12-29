@@ -164,6 +164,8 @@ enum JsonKind:
     String
     Array
     Object
+    # a number past Float's range, which json.decode takes where no field wants it
+    Huge
 
 impl JsonKind:
     # the name type_of reports for this kind.
@@ -172,7 +174,7 @@ impl JsonKind:
             JsonKind.Null => "null"
             JsonKind.Bool => "bool"
             JsonKind.Int => "int"
-            JsonKind.Float => "float"
+            JsonKind.Float | JsonKind.Huge => "float"
             JsonKind.String => "string"
             JsonKind.Array => "array"
             JsonKind.Object => "object"
@@ -240,8 +242,9 @@ struct JsonPool:
     parse_start_nodes: Int
     key_cache_hashes: List[Int]
     key_cache_strs: List[String]
-    # whether an integer that Int doesn't hold parses, as a float
-    takes_wide_ints: Bool = false
+    # whether an integer that Int doesn't hold parses, as a float, and a number that
+    # Float doesn't hold, as a node that is of no field's type
+    takes_wide_numbers: Bool = false
 
 # a task's ids run upward from its number times this.
 JSON_TASK_ID_SPAN := 1099511627776
@@ -1733,6 +1736,8 @@ fn parse_value_bytes_in(pool: JsonPool, input: Bytes, n: Int, depth: Int) -> Int
                 return -1
             fval := json_float_of_text(num_text.ok)
             if not fval.ok:
+                if pool.takes_wide_numbers:
+                    return new_node_in(pool, JsonKind.Huge, 0)
                 pool.parser_error = true
                 return -1
             return new_node_in(pool, JsonKind.Float, float_to_bits(fval.value))
@@ -1743,9 +1748,11 @@ fn parse_value_bytes_in(pool: JsonPool, input: Bytes, n: Int, depth: Int) -> Int
             return new_node_in(pool, JsonKind.Int, acc)
         int_val := json_byte_read_int(input, start)
         if not int_val.ok or int_val.next_pos != pos:
-            wide := json_float_of_text(bytes.substring_utf8(input, start, pos) catch "")
-            if pool.takes_wide_ints and wide.ok:
-                return new_node_in(pool, JsonKind.Float, float_to_bits(wide.value))
+            if pool.takes_wide_numbers:
+                wide := json_float_of_text(bytes.substring_utf8(input, start, pos) catch "")
+                if wide.ok:
+                    return new_node_in(pool, JsonKind.Float, float_to_bits(wide.value))
+                return new_node_in(pool, JsonKind.Huge, 0)
             pool.parser_error = true
             return -1
         return new_node_in(pool, JsonKind.Int, int_val.value)
@@ -2093,9 +2100,9 @@ fn read_nodes[T](input: Bytes) -> T!JsonDecodeError:
     mark := pool_mark_node_id()
     defer pool_restore(mark)
     # as read_object does: one can go into a Float field, or belong to no field
-    json_pool.takes_wide_ints = true
+    json_pool.takes_wide_numbers = true
     root := parse_bytes_required(input)
-    json_pool.takes_wide_ints = false
+    json_pool.takes_wide_numbers = false
     return decode_object[T](root!)!
 
 # the compiler writes the body of this one for a T too (compiler/ir_decode_emit.pith). it
@@ -3006,7 +3013,7 @@ fn write_node(pool: JsonPool, out: ByteBuffer, slot: Int, depth: Int) -> Bool:
         return true
     payload := pool.node_payloads[slot]
     match pool.node_kinds[slot]:
-        JsonKind.Null => out.write_word(1819047278, 4)
+        JsonKind.Null | JsonKind.Huge => out.write_word(1819047278, 4)
         JsonKind.Bool =>
             if payload != 0:
                 out.write_word(1702195828, 4)

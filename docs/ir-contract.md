@@ -282,7 +282,7 @@ by spelling: non-colliding locals, parameters, and pattern bindings reach the
 IR under their written name, colliding nested/sibling/rebound local bindings
 are alpha-renamed to `__sh_<decl_idx>_<name>` by
 `compiler/ir_alpha_rename.pith`, and globals are declared and reached under
-`__g_<name>` (or `<mod>___g_<name>` for imported modules). Nothing written in
+`__g_<name>` (or `<mod>$__g_<name>` for imported modules). Nothing written in
 a source file produces those spellings, so globals and locals never collide,
 and `ir_current_global_symbol` / `ir_global_storage_symbol` are the single
 places the global mapping is applied.
@@ -290,7 +290,7 @@ places the global mapping is applied.
 Every imported module emits its own module-prefixed function, global,
 destructor, tracer, lambda, and initializer symbols directly during lowering
 (`ir_local_sym` in `compiler/ir_state.pith`). As modules emit, startup global
-initializers (`<mod>___init_globals_<N>`) are recorded into
+initializers (`<mod>$__init_globals_<N>`) are recorded into
 `ir_startup_init_funcs` and tracer registrars
 (`<mod>___cc_register_tracers_m<N>`) are split into
 `ir_startup_tracer_funcs`. At the head of the entry module's `main` (and

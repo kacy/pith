@@ -5,21 +5,25 @@
 # never sees the hang-up. std sets close-on-exec on the sockets it creates,
 # but the green backend accepts and connects with raw libc calls, and those
 # descriptors used to stay inheritable. the child here lists its own open
-# descriptors and counts the sockets among them.
+# descriptors and counts the sockets among them. a child that starts before this
+# program has a socket counts the ones that came from outside.
 
 import std.net.tcp as tcp
 import std.os.process as process
 
 PORT := 20965
 
+fn sockets_of_a_child() -> Int!:
+    listing := process.command("sh").args(["-c", "ls -l /proc/self/fd/"]).output()!
+    return listing.stdout.split("\n").filter(fn(line: String) => line.contains("socket:")).len()
+
 fn main() -> Int!:
+    from_outside := sockets_of_a_child()!
     listener := tcp.listen("127.0.0.1", PORT)!
     client := tcp.connect("127.0.0.1", PORT)!
     server := tcp.accept(listener)!
 
-    listing := process.command("sh").args(["-c", "ls -l /proc/self/fd/"]).output()!
-    count := listing.stdout.split("\n").filter(fn(line: String) => line.contains("socket:")).len()
-    print("sockets inherited by a child: {count}")
+    print("sockets inherited by a child: {sockets_of_a_child()! - from_outside}")
 
     tcp.close(server)
     tcp.close(client)

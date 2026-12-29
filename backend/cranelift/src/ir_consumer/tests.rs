@@ -1219,7 +1219,7 @@ param a word
 load 1 a
 ret 1
 endfunc
-func mod___cc_register_tracers 2 void
+func mod$__cc_register_tracers 2 void
 param a word
 param b word
 iconst 1 0
@@ -1229,7 +1229,7 @@ func main 0 int
 iconst 1 7
 call 2 __init_globals int 1 1
 call 3 __init_globals_mod int 1 2
-call 4 mod___cc_register_tracers void 2 1 2
+call 4 mod$__cc_register_tracers void 2 1 2
 ret 3
 endfunc
 ";

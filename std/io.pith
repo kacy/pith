@@ -50,13 +50,17 @@ threadlocal mut string_reader_offsets: Map[Int, Int] := {}
 threadlocal mut bytes_reader_data: Map[Int, Bytes] := {}
 threadlocal mut bytes_reader_offsets: Map[Int, Int] := {}
 
-interface Reader:
+## a source of text. `string_reader` makes one over a string, and `std_in` is one too.
+pub interface Reader:
     fn read(max_bytes: Int) -> String!
 
-interface Writer:
+## a target for text: a `StringBuffer`, or the streams from `std_out` and `std_err`.
+pub interface Writer:
     fn write(data: String) -> Int!
 
-interface BytesReader:
+## a source of bytes, such as a connection or a file. `read_all_bytes`, `copy_bytes` and
+## `buffered_reader` take any type that implements it.
+pub interface BytesReader:
     # some bytes: at most `max_bytes`, and none at the end.
     fn read_bytes(max_bytes: Int) -> Bytes!
 
@@ -66,7 +70,9 @@ interface BytesReader:
         check_blocking(ctx)!
         return as_blocking(self.read_bytes(max_bytes))!
 
-interface BytesWriter:
+## a target for bytes, such as a connection, a file or a `MemoryWriter`. `write_all_bytes`,
+## `copy_bytes` and `buffered_writer` take any type that implements it.
+pub interface BytesWriter:
     # write some of these bytes, and return how many.
     fn write_bytes(data: Bytes) -> Int!
 
@@ -75,10 +81,12 @@ interface BytesWriter:
         check_blocking(ctx)!
         return as_blocking(self.write_bytes(data))!
 
-interface Closer:
+## something that holds a resource, such as a connection or a file, until `close` gives it back.
+pub interface Closer:
     fn close()
 
-interface Flusher:
+## a writer that keeps bytes back. `flush` passes them on and returns how many.
+pub interface Flusher:
     fn flush() -> Int!
 
 # a buffered bytes reader's state: stored in a flat threadlocal slot table
@@ -140,7 +148,8 @@ threadlocal mut buffered_readers: Map[Int, BufferedReaderState] := {}
 
 threadlocal mut buffered_writers: Map[Int, BufferedWriterState] := {}
 
-struct StringReader:
+## reads a string from start to end, a part at a time. `string_reader` makes one.
+pub struct StringReader:
     pub handle: Int
 
 # an in-memory text builder backed directly by one growable ByteBuffer.
@@ -149,34 +158,41 @@ struct StringReader:
 # whole content out once per call. all aliases share this RC struct, so writes,
 # clear() and close() are immediately visible through every alias, and dropping
 # the last alias releases `buf` automatically on whichever task drops it.
-struct StringBuffer:
+pub struct StringBuffer:
     buf: ByteBuffer
     mut closed: Bool
 
-struct BytesCursor:
+## reads a `Bytes` value from start to end, a part at a time. `bytes_reader` makes one.
+pub struct BytesCursor:
     pub handle: Int
 
-struct BufferedBytesReader:
+## reads from a `BytesReader` in large chunks and hands the bytes out in small pieces, or up
+## to a delimiter. `buffered_bytes_reader` makes one, for use in the task that made it.
+pub struct BufferedBytesReader:
     pub handle: Int
 
-struct BufferedBytesWriter:
+## gathers small writes into chunks for a `BytesWriter`. `buffered_bytes_writer` makes one, for
+## use in the task that made it. call `flush` at the end.
+pub struct BufferedBytesWriter:
     pub handle: Int
 
 # a buffered text reader over any BytesReader.
-struct BufferedReader:
+pub struct BufferedReader:
     pub handle: Int
 
 # a buffered text writer over any BytesWriter.
-struct BufferedWriter:
+pub struct BufferedWriter:
     pub handle: Int
 
 # a view of a socket. it does not own the socket and has no destructor: std
 # builds one over a handle other code owns (std.net.tls, the database drivers,
 # from_fd), so whoever opened the socket closes it.
-struct TcpStream:
+pub struct TcpStream:
     pub fd: Int
 
-struct FileStream:
+## reads and writes an open file as a stream of bytes. the `open`, `create` and `open_append`
+## of std.fs make one.
+pub struct FileStream:
     file: fd.SharedFile
 
 impl StringReader:
@@ -535,9 +551,9 @@ pub fn string_reader(data: String) -> StringReader:
 pub fn string_buffer() -> StringBuffer:
     return StringBuffer(bytes.buffer(), false)
 
-# where a writer keeps its text, for std.json, which writes a document of any size in
-# place. it is not public: only the methods of a writer keep a closed one empty.
-fn string_buffer_storage(writer: StringBuffer) -> ByteBuffer!:
+# where a writer keeps its text. it is for std.json, which writes a document of any size
+# in place. use the methods of the writer instead: only they keep a closed one empty.
+pub fn string_buffer_storage(writer: StringBuffer) -> ByteBuffer!:
     if writer.closed:
         fail "write returned 0"
     return writer.buf

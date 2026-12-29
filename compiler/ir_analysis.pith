@@ -8,7 +8,7 @@ from checker_builtins import is_builtin_function
 from checker_tables import c_has_expr_type, called_declaration, is_runtime_buffer_type
 from types import get_type_info, get_type_name, is_error_type, lookup_type_id
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind, ir_list_contains, ir_unwrap_pub_child
-from ir_common import ir_collect_bind_parts, ir_collect_if_branch, ir_copy_var_regs, ir_for_binding_names, ir_import_impl_method_name, ir_root_items
+from ir_common import ir_collect_bind_parts, ir_collect_if_branch, ir_copy_var_regs, ir_for_binding_names, ir_import_impl_method_name, ir_method_symbol, ir_root_items
 from ir_metadata import ir_is_known_returning_func
 from ir_state import ir_assigned_field_names, ir_assigned_names, ir_borrow_param_exported, ir_borrow_param_local, ir_boxed_enums, ir_cas_return_fns_exported, ir_cas_return_fns_local, ir_counter_steps, ir_current_global_symbol, ir_current_impl_type, ir_current_module_path, ir_func_result_ok_kinds, ir_global_slot_names, ir_import_mutable_global_symbols, ir_import_renames, ir_index_offset_targets, ir_is_node_reachable, ir_keeper_pass_cas, ir_local_sym, ir_loop_var_slot, ir_loop_var_slots, ir_module_count, ir_mutable_global_names, ir_nodes_scanned, ir_optional_tuple_dtor_needed, ir_result_reg_blocked, ir_result_reg_funcs, ir_storage_keepers_exported, ir_storage_keepers_local, ir_struct_drop_symbols, ir_struct_names, ir_tuple_borrow_walk_active, ir_tuple_walk_pair_callee, ir_tuple_walk_pair_returns, ir_tuple_walk_root, ir_var_regs, ir_var_types
 from ir_types import ir_checked_index_type, ir_drop_runs_code, ir_is_declared_callable, ir_list_element_kind, ir_lookup_name_type, ir_lookup_specialized_method, ir_rc_kind, ir_resolve_assoc_type, ir_retkind, ir_struct_drop_symbol, ir_struct_field_default_node, ir_type_from_tid
@@ -553,7 +553,7 @@ fn ir_walk_module_fns(root_idx: Int, generic_fns: Bool, record: fn(Int, String) 
                     method_idx := ir_unwrap_pub_child(child)
                     method_node := get_node(method_idx)
                     if method_node.kind == "fn_decl" and not ir_has_generic_params(method_node) and ir_is_node_reachable(method_idx):
-                        if record(method_idx, ir_local_sym(impl_type + "_" + method_node.value)):
+                        if record(method_idx, ir_local_sym(ir_method_symbol(impl_type, method_node.value))):
                             changed = true
     ir_current_impl_type = saved_impl_type
     return changed
@@ -727,7 +727,7 @@ fn ir_record_storage_keeper(decl_idx: Int, sym: String) -> Bool:
     if ir_storage_keepers_local.contains_key(sym) or ir_cas_return_fns_local.contains_key(sym):
         return false
     body_idx := ir_tuple_walk_fn_body(decl_idx)
-    if body_idx < 0 or not ir_subtree_keeps_storage(body_idx, decl_idx, body_idx):
+    if body_idx < 0 or not ir_subtree_keeps_storage(body_idx, ir_bound_names(decl_idx, body_idx)):
         return false
     if ir_keeper_pass_cas:
         ir_cas_return_fns_local.insert(sym, true)
@@ -885,9 +885,9 @@ pub fn ir_index_stores_plain_word(target: Node) -> Bool:
 # reach the same value if the two share it without a lock, which
 # docs/ownership.md leaves to the program.
 #
-# decl_idx and body_idx name the function, to tell its locals from globals
-# when assigned; a decl_idx below 0 asks the emitter's live locals instead.
-pub fn ir_subtree_keeps_storage(idx: Int, decl_idx: Int, body_idx: Int) -> Bool:
+# `bound` has the names that the function binds (ir_bound_names), to tell its locals
+# from globals when assigned; `none` asks the emitter's live locals instead.
+pub fn ir_subtree_keeps_storage(idx: Int, bound: Set[String]?) -> Bool:
     node := get_node(idx)
     kind := node.kind
     if kind == "lambda":
@@ -907,7 +907,7 @@ pub fn ir_subtree_keeps_storage(idx: Int, decl_idx: Int, body_idx: Int) -> Bool:
         if ir_is_cas_return(node):
             cond := get_node(ir_collect_if_branch(node).cond_idx)
             for child in cond.children:
-                if not ir_subtree_keeps_storage(child, decl_idx, body_idx):
+                if not ir_subtree_keeps_storage(child, bound):
                     return false
             return true
     if kind == "struct_init" or kind == "list" or kind == "map" or kind == "tuple":
@@ -920,7 +920,7 @@ pub fn ir_subtree_keeps_storage(idx: Int, decl_idx: Int, body_idx: Int) -> Bool:
             sinfo := get_type_info(stid)
             for fname in sinfo.fields:
                 d_idx := ir_struct_field_default_node(sinfo.name, fname)
-                if d_idx >= 0 and not ir_subtree_keeps_storage(d_idx, -1, -1):
+                if d_idx >= 0 and not ir_subtree_keeps_storage(d_idx, none):
                     return false
     elif ir_is_binding_kind(kind):
         parts := ir_collect_bind_parts(node)
@@ -944,7 +944,7 @@ pub fn ir_subtree_keeps_storage(idx: Int, decl_idx: Int, body_idx: Int) -> Bool:
                 return false
     if kind == "assignment":
         target := get_node(node.children[0])
-        rebinds_local := target.kind == "ident" and ir_name_is_bound_in(target.value, decl_idx, body_idx)
+        rebinds_local := target.kind == "ident" and ir_name_is_bound(target.value, bound)
         if not rebinds_local and not ir_index_stores_plain_word(target):
             return false
         if ir_node_type_may_drop(node.children[0]):
@@ -952,7 +952,7 @@ pub fn ir_subtree_keeps_storage(idx: Int, decl_idx: Int, body_idx: Int) -> Bool:
         if node.children.len() > 1 and ir_node_type_may_drop(node.children[1]):
             return false
     elif kind == "assign":
-        if node.children.len() >= 2 or not ir_name_is_bound_in(node.value, decl_idx, body_idx):
+        if node.children.len() >= 2 or not ir_name_is_bound(node.value, bound):
             return false
         if node.children.len() > 0 and ir_node_type_may_drop(node.children[0]):
             return false
@@ -962,7 +962,7 @@ pub fn ir_subtree_keeps_storage(idx: Int, decl_idx: Int, body_idx: Int) -> Bool:
         callee := get_node(node.children[0])
         if callee.kind != "ident":
             return false
-        if ir_name_is_bound_in(callee.value, decl_idx, body_idx) or ir_global_slot_names.contains(callee.value):
+        if ir_name_is_bound(callee.value, bound) or ir_global_slot_names.contains(callee.value):
             return false
         resolved := ir_resolve_static_callee(node.children[0])
         declaration := called_declaration(idx)
@@ -986,7 +986,7 @@ pub fn ir_subtree_keeps_storage(idx: Int, decl_idx: Int, body_idx: Int) -> Bool:
         if ir_node_type_may_drop(idx):
             return false
     for child in node.children:
-        if not ir_subtree_keeps_storage(child, decl_idx, body_idx):
+        if not ir_subtree_keeps_storage(child, bound):
             return false
     return true
 
@@ -1040,16 +1040,32 @@ fn ir_method_keeps_storage(idx: Int) -> Bool:
         return ["len", "is_empty", "get", "slice"].contains(name)
     return false
 
-# true when `name` is a parameter of the function or bound inside its body,
-# so assigning it rebinds a local rather than a global
-fn ir_name_is_bound_in(name: String, decl_idx: Int, body_idx: Int) -> Bool:
-    if decl_idx < 0:
-        return ir_name_is_func_local(name) or ir_loop_var_slot(name).len() > 0
+# whether `name` is one of the names in `bound`, or without them a local of the function
+# that is being emitted.
+fn ir_name_is_bound(name: String, bound: Set[String]?) -> Bool:
+    if let names = bound:
+        return names.contains(name)
+    return ir_name_is_func_local(name) or ir_loop_var_slot(name).len() > 0
+
+## the parameters of a function and the names bound inside its body: assigning one of
+## them changes a local and no global.
+pub fn ir_bound_names(decl_idx: Int, body_idx: Int) -> Set[String]:
+    mut names: Set[String] := {}
     for child in get_node(decl_idx).children:
         cn := get_node(child)
-        if cn.kind == "param" and cn.value.split(" ")[0] == name:
-            return true
-    return ir_subtree_binds_name(body_idx, name)
+        if cn.kind == "param":
+            names.add(cn.value.split(" ")[0])
+    ir_add_bound_names(body_idx, names)
+    return names
+
+fn ir_add_bound_names(idx: Int, names: Set[String]):
+    node := get_node(idx)
+    if node.kind == "lambda" or node.kind == "spawn":
+        return
+    if ir_is_binding_kind(node.kind):
+        names.add(ir_binding_name(node))
+    for child in node.children:
+        ir_add_bound_names(child, names)
 
 ## subtree binds name.
 pub fn ir_subtree_binds_name(idx: Int, name: String) -> Bool:
@@ -1518,7 +1534,7 @@ pub fn ir_later_operands_drop(exprs: List[Int]) -> List[Bool]:
     mut i := exprs.len() - 1
     while i >= 0:
         out[i] = drops
-        if not drops and exprs[i] >= 0 and not ir_subtree_keeps_storage(exprs[i], -1, -1):
+        if not drops and exprs[i] >= 0 and not ir_subtree_keeps_storage(exprs[i], none):
             drops = true
         i -= 1
     return out
@@ -1567,7 +1583,7 @@ fn ir_method_result_ok_kind(impl_type: String, method_idx: Int) -> String:
 pub fn ir_maybe_register_result_reg_method(impl_node: Node, impl_type: String, method_idx: Int, method_node: Node, module_path: String):
     if not ir_result_reg_enabled():
         return
-    mut full_name := impl_type + "_" + method_node.value
+    mut full_name := ir_method_symbol(impl_type, method_node.value)
     if module_path.len() > 0:
         full_name = ir_import_impl_method_name(module_path, impl_type, method_node.value)
     ok_kind := ir_result_reg_method_ok_kind(impl_type, method_idx, method_node)

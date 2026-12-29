@@ -34,6 +34,22 @@ pub fn end_of_child(child: Int) -> Pipe?:
     handle := unsafe pith_pipe_to_child(child)
     return if handle == 0: none else: Pipe(handle)
 
+## close this program's ends of the pipes to another one. what waits for any of them fails, and
+## never sees how the other program reacts to the first close, such as an end of its output
+## once its input is closed.
+pub fn close_all(ends: List[Pipe?]):
+    # a held file stays open for the system until the release, so the other program notices
+    # nothing before all of the handles are closed
+    mut held: List[Pipe] := []
+    for end in ends:
+        if let open = end:
+            if handles.hold(open.handle).is_ok:
+                held.push(open)
+    for open in held:
+        open.close()
+    for open in held:
+        handles.release(open.handle, 0)
+
 impl Pipe:
     ## wait until a read or a write returns at once, but for at most `most_ms`, or for as long
     ## as it takes when that is below 0. returns false when the time is up.

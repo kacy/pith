@@ -1,0 +1,150 @@
+# checker_instances.pith - which instance of a generic asked for which
+#
+# a body or a type is checked once per set of type arguments, and each check can ask for more
+# instances. most programs come to an end. one that calls `f[List[T]]` from `f[T]` does not,
+# and no size tells the two apart: a type can be large in a program that ends. so every
+# request remembers the instance that asked for it, and the chain of requests that led to an
+# instance shows the growth: the same generic comes back there at a longer type, again and
+# again. a chain with LEVEL_LIMIT such steps is refused (E267).
+#
+# a program can also end after far too many instances, for example when each of 30 functions
+# calls the next one at two new types. the limits on the total stop those.
+
+from ast import node_value
+
+# the number of instances and the characters in their type names that a program can have.
+# no program in this repository, outside of the tests for these limits, has over 100 instances
+# and 1300 characters, and in none does a generic grow.
+LEVEL_LIMIT := 100
+INSTANCE_LIMIT := 50000
+CHARACTER_LIMIT := 8000000
+
+# a request for one instance of a generic function, method, struct or enum
+struct InstanceRequest:
+    decl_idx: Int
+    # the request whose check made this one, or -1 for code outside of generics
+    parent: Int
+    # the longest type name of this generic in the chain up to here
+    longest: Int
+    # how often the generic came back in the chain at a longer type name than before
+    level: Int
+
+mut requests: List[InstanceRequest] := []
+# the request being checked, or -1
+mut current_request := -1
+# the request that made each type, by type id
+mut type_requests: Map[Int, Int] := {}
+mut total_characters := 0
+# the generics that get no further instances, with the reason
+mut refused: Map[Int, InstanceRefusal] := {}
+# set once the program is over a limit on the total
+mut over_total: InstanceRefusal? := none
+
+## why a generic gets no further instances: the declaration to name in the error, and its text.
+pub struct InstanceRefusal:
+    pub decl_idx: Int
+    pub reason: String
+
+## the module's state, for the checker's snapshot.
+pub struct InstancesSnapshot:
+    requests: List[InstanceRequest]
+    current_request: Int
+    type_requests: Map[Int, Int]
+    total_characters: Int
+    refused: Map[Int, InstanceRefusal]
+    over_total: InstanceRefusal?
+
+## forget every request.
+pub fn reset_instances():
+    requests.clear()
+    current_request = -1
+    type_requests.clear()
+    total_characters = 0
+    refused.clear()
+    over_total = none
+
+## copy the module's state out.
+pub fn take_instances_snapshot() -> InstancesSnapshot:
+    return InstancesSnapshot(
+        requests: requests.copy(),
+        current_request: current_request,
+        type_requests: type_requests.copy(),
+        total_characters: total_characters,
+        refused: refused.copy(),
+        over_total: over_total)
+
+## put a copy taken by take_instances_snapshot back.
+pub fn restore_instances_snapshot(s: InstancesSnapshot):
+    requests = s.requests.copy()
+    current_request = s.current_request
+    type_requests = s.type_requests.copy()
+    total_characters = s.total_characters
+    refused = s.refused.copy()
+    over_total = s.over_total
+
+## file a request, made by the current one, for the instance of the generic at `decl_idx` whose
+## type arguments are written `type_arguments`. returns its number for enter_request, or -1
+## when the generic gets no further instances: instance_refusal has the reason.
+pub fn add_request(decl_idx: Int, type_arguments: String) -> Int:
+    if instance_refusal(decl_idx) != none:
+        return -1
+    length := type_arguments.len()
+    before := previous_request(decl_idx)
+    mut longest := length
+    mut level := 0
+    if before >= 0:
+        grew := length > requests[before].longest
+        longest = max(length, requests[before].longest)
+        level = requests[before].level + (if grew: 1 else: 0)
+    requests.push(InstanceRequest(decl_idx, current_request, longest, level))
+    total_characters += length
+    if level >= LEVEL_LIMIT:
+        refuse_chain(decl_idx, level)
+    elif requests.len() > INSTANCE_LIMIT or total_characters > CHARACTER_LIMIT:
+        growth := if level > 0: ", which asks for itself at ever larger types" else: ""
+        used := "the program uses its generics at {requests.len()} combinations of types, with {total_characters} characters of type names"
+        over_total = InstanceRefusal(decl_idx, "{used}; the compiler stops there, at '{node_value(decl_idx)}'{growth}")
+    return if instance_refusal(decl_idx) == none: requests.len() - 1 else: -1
+
+# the closest request for the generic at `decl_idx` in the chain of the current one, or -1
+fn previous_request(decl_idx: Int) -> Int:
+    mut i := current_request
+    while i >= 0 and requests[i].decl_idx != decl_idx:
+        i = requests[i].parent
+    return i
+
+# refuse the generic at `decl_idx`, and with it every generic that took part in its growth:
+# those asked for it, and it asked for them. the ones that branch would otherwise go on with
+# types that no longer lead anywhere.
+fn refuse_chain(decl_idx: Int, level: Int):
+    refusal := InstanceRefusal(decl_idx, "'{node_value(decl_idx)}' asks for itself at ever larger types, {level} levels deep; the compiler stops there")
+    mut last := current_request
+    mut i := current_request
+    while i >= 0:
+        if requests[i].decl_idx == decl_idx:
+            while last != i:
+                refused.insert(requests[last].decl_idx, refusal)
+                last = requests[last].parent
+        i = requests[i].parent
+    refused.insert(decl_idx, refusal)
+
+## why the generic at `decl_idx` gets no further instances, or none when it does.
+pub fn instance_refusal(decl_idx: Int) -> InstanceRefusal?:
+    if refused.contains_key(decl_idx):
+        return refused[decl_idx]
+    return over_total
+
+## make `request` the one that new requests come from. returns the one before it.
+pub fn enter_request(request: Int) -> Int:
+    previous := current_request
+    current_request = request
+    return previous
+
+## enter the request that made the type `tid`, for a body that runs because the type exists.
+pub fn enter_type_request(tid: Int) -> Int:
+    return enter_request(type_requests[tid])
+
+## record that `request` made the type `tid`, and enter it for the types of its members.
+pub fn enter_new_type(tid: Int, request: Int) -> Int:
+    type_requests.insert(tid, request)
+    return enter_request(request)

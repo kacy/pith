@@ -1,0 +1,52 @@
+# `!` and `catch` hand over a tuple or an optional with a count of its own. a call, a text
+# or a comparison that took it straight from there never released it.
+import leakprobe as probe
+
+struct Item:
+    label: String
+
+fn pair(i: Int) -> (String, Int)!:
+    if i % 7 == 0:
+        fail "no pair {i % 5}"
+    return ("k{i % 5}", 1)
+
+fn find(i: Int) -> Item?!:
+    if i % 7 == 0:
+        fail "no item {i % 5}"
+    return if i % 2 == 0: Item("k{i % 5}") else: none
+
+fn size(p: (String, Int)) -> Int:
+    return p.0.len() + p.1
+
+fn is_found(item: Item?) -> Bool:
+    return item != none
+
+fn keep(p: (String, Int), kept: List[(String, Int)]) -> Int:
+    kept.push(p)
+    return kept.len()
+
+fn back(p: (String, Int)) -> (String, Int):
+    return p
+
+fn use(i: Int, other: (String, Int)) -> Int!:
+    mut n := size(pair(i)!) + size(pair(i) catch other)
+    if pair(i)! == other or other != pair(i + 1)!:
+        n += 1
+    if is_found(find(i)!) or is_found(find(i + 1) catch none) or find(i)! == none:
+        n += 2
+    n += "{pair(i)!}".len()
+    kept := [other]
+    n += keep(pair(i)!, kept) + back(pair(i)!).1
+    kept.push(pair(i) catch other)
+    return n + kept[1].0.len()
+
+fn main():
+    rounds := probe.rounds()
+    other := ("k1", 1)
+    mut total := 0
+    for i in 0..rounds:
+        total += use(i, other) catch 0
+    if total == 0:
+        print("impossible")
+    kb := probe.peak_kb()
+    print("{kb}")

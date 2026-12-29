@@ -729,7 +729,11 @@ A `from` import must name something its source module actually declares
 at the top level. Without this check, a wrong module name in an import
 compiles clean and dies much later as a silent unknown call in the backend.
 
-The caret points at the undeclared name, wherever it sits in the list.
+The caret points at the undeclared name, wherever it sits in the list. A type that the
+module only uses, and another module declares, counts as undeclared: import it from the
+module that declares it. In the same way, `alias.Name` finds only what the module behind
+the alias declares (E202 for a type or an interface), and the alias has to be one that an
+import of the file introduces.
 
 ```
 error[E246]: 'imaginary_helper' is not declared by module 'helper'

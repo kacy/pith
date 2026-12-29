@@ -1249,8 +1249,8 @@ endfunc
         .declare_data("gs_test", Linkage::Local, true, false)
         .expect("declare str global");
     let mut globals = HashMap::new();
-    globals.insert("x".to_string(), gx);
-    globals.insert("s".to_string(), gs);
+    globals.insert("x".to_string(), Global { data: gx, flags: MemFlags::new() });
+    globals.insert("s".to_string(), Global { data: gs, flags: MemFlags::new() });
     let empty_funcs = HashMap::new();
     let empty_lits = HashMap::new();
     let empty_structs = HashSet::new();

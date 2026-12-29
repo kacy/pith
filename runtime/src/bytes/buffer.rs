@@ -565,6 +565,7 @@ unsafe fn copy_plain_json(text: &[u8], to: *mut u8) -> usize {
     while at < size {
         let start = at.min(size - 16);
         let block = &text[start..start + 16];
+        // panic-guard: a block has 16 bytes, and a word starts at 0 or 8.
         let word = |at: usize| u64::from_le_bytes(*block[at..].first_chunk().unwrap());
         if let Some(escape) = copy_words(word(0), word(8), start, 8) {
             return escape;

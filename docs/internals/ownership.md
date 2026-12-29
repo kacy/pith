@@ -240,10 +240,11 @@ Call arguments:
   constructor.
 - `m[k] = m[k] + d` and `m.insert(k, m[k] + d)` lower to one call that
   reads, adds and writes the slot in a single probe
-  (`map_upsert_add` and its `_ikey` and `_bkey` twins, chosen by
-  `ir_map_upsert_add_call_name`). It is not an exception to any of the
-  above: the emitter only reaches for it when the map's values are
-  integers, which is a map that owns no counts at all.
+  (`map_upsert_add` and its `_ikey`, `_ukey` and `_bkey` twins, chosen by
+  `ir_map_upsert_add_call_name`). The `_ukey` twin reports a missing key as
+  an unsigned number. The call is not an exception to any of the above: the
+  emitter only reaches for it when the map's values are integers, which is
+  a map that owns no counts at all.
 - A channel send is a store into a counted container, so a borrowed value
   sent takes a count there (`ir_channel_send_needs_retain`), and an owned
   value transfers. `pith_channel_send` and `pith_channel_try_send` consume

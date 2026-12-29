@@ -79,8 +79,8 @@ pub struct Table:
     slots: Pointer
     # the lowest 40 bits are the number of slots, which is a power of 2, minus 1, or 0 before
     # there are any. so `bit_and` with the shape turns a number of up to 40 bits into that of a
-    # slot. the next two bits are `KEEPS` and `HOLES`. then come 4 bits for the kind of the
-    # values, and the size of an entry comes last.
+    # slot. the next bit is `KEEPS`. then come 4 bits for the kind of the values, and the size of
+    # an entry comes last. each search waits for this word, so a removal doesn't write it.
     shape: Int
     ## how many entries it has.
     pub len: Int
@@ -88,13 +88,10 @@ pub struct Table:
 MASK := 0xffffffffff
 # set in a table that may have entries with a count of a String
 KEEPS := 0x10000000000
-# set in a table that may have slots with `REMOVED`
-HOLES := 0x20000000000
-HOLES_BIT := 41
 # not 0 in a map that has counts of its values
-KIND := 0x3c0000000000
-KIND_BIT := 42
-SIZE_BIT := 46
+KIND := 0x1e0000000000
+KIND_BIT := 41
+SIZE_BIT := 45
 
 fn mask_of(table: Table) -> Int:
     return bit_and(table.shape, MASK)
@@ -137,14 +134,19 @@ fn copies_of(mask: Int) -> Int:
 
 # where the last word of the memory is. it has the complement of the room, which is how many
 # empty slots can be filled. a group of a table with up to 8 slots ends in this word, and none
-# of its bytes is a tag then.
+# of its bytes is a tag then. in a larger table that may have slots with `REMOVED`, one of the
+# word's top bits is 0.
 fn room_at(slots: Pointer, mask: Int) -> Pointer:
     # after the slots and the copies
     return slots.offset(mask.wrapping_add(bit_and(mask, 8)).wrapping_add(9))
 
+# the bit is this one
+WHOLE := 0x4000000000000000
+WHOLE_BIT := 62
+
 # how many empty slots can be filled
 fn room_of(table: Table) -> Int:
-    return bit_not(unsafe room_at(table.slots, mask_of(table)).load[Int]())
+    return bit_not(bit_or(unsafe room_at(table.slots, mask_of(table)).load[Int](), WHOLE))
 
 # ---------------------------------------------------------------
 # groups of slots
@@ -456,7 +458,8 @@ fn value_at(map: Table, slot: Int) -> Pointer:
 
 # the slot of a value
 fn slot_of(map: Table, place: Pointer) -> Int:
-    return bit_shr(map.slots.address() - 8 - place.address(), if size_of(map) == WORD_PAIR: 4 else: 5)
+    # an entry has 16 or 32 bytes, which is 1 shifted by 4 or by 5
+    return bit_shr(map.slots.address().wrapping_sub(8).wrapping_sub(place.address()), bit_shr(size_of(map), 5).wrapping_add(4))
 
 # ---------------------------------------------------------------
 # the values of a map
@@ -627,9 +630,11 @@ fn far_slot(slots: Pointer, mask: Int, start: Int) -> Int:
 # map's entry is 0.
 fn add_entry(mut table: Table, hash: Int, place: Int, one: Int, two: Int, three: Int) -> Int:
     mut slot := bit_and(place, mask_of(table))
-    # a room of 0 is there as -1. a call of `room_of` would be one too many for Cranelift, which
-    # leaves the calls in it as they are.
-    if mask_of(table) == 0 or bit_and(table.shape, HOLES) != 0 or (unsafe room_at(table.slots, mask_of(table)).load[Int]()) == -1:
+    # a room of 0 is there as -1, and with removed slots the word is less than -`WHOLE`. a call of
+    # a function for this would be one too many for Cranelift, which leaves the calls in it as
+    # they are.
+    word := unsafe room_at(table.slots, mask_of(table)).load[Int]()
+    if mask_of(table) == 0 or word == -1 or word < -WHOLE:
         slot = make_place(table, hash)
     slots := table.slots
     mask := mask_of(table)
@@ -649,7 +654,7 @@ fn add_entry(mut table: Table, hash: Int, place: Int, one: Int, two: Int, three:
 # the slot for a new entry when the empty one that ended the search isn't the first that can be
 # filled, or none can be
 fn make_place(mut table: Table, hash: Int) -> Int:
-    if bit_and(table.shape, HOLES) != 0:
+    if mask_of(table) != 0:
         slot := spare_slot(table.slots, mask_of(table), hash)
         if room_of(table) != 0 or (unsafe table.slots.load[UInt8](slot)).to_int() == REMOVED:
             return slot
@@ -729,7 +734,7 @@ fn grow(mut table: Table):
     if before != 0:
         free_memory(table)
     table.slots = slots
-    table.shape = bit_or(bit_and(table.shape, bit_not(bit_or(MASK, HOLES))), mask)
+    table.shape = bit_or(bit_and(table.shape, bit_not(MASK)), mask)
 
 # the value goes to the last word. in a set, that is a word of the key, which is written after it.
 unsafe fn store_entry(entry: Pointer, size: Int, one: Int, two: Int, three: Int, value: Int):
@@ -755,12 +760,11 @@ pub fn remove_entry(mut table: Table, slot: Int):
     full := before.leading_zeros().wrapping_sub(48).wrapping_add(after.trailing_zeros())
     byte := if full >= 16 and mask > 8: REMOVED else: EMPTY
     mark(slots, mask, slot, byte)
-    # only an empty slot is given back to the room, and any other is a hole. this is no branch,
-    # because a processor can't predict which one it is.
+    # only an empty slot is given back to the room. this is no branch, because a processor can't
+    # predict which one it is.
     emptied := bit_and(byte, 1)
-    room_word := room_at(slots, mask)
-    unsafe room_word.store[Int](room_word.load[Int]().wrapping_sub(emptied))
-    table.shape = bit_or(table.shape, bit_shl(bit_xor(emptied, 1), HOLES_BIT))
+    room := room_at(slots, mask)
+    unsafe room.store[Int](bit_and(room.load[Int]().wrapping_sub(emptied), bit_not(bit_shl(bit_xor(emptied, 1), WHOLE_BIT))))
     table.len = table.len.wrapping_sub(1)
 
 fn release_text(entry: Pointer):
@@ -787,12 +791,12 @@ pub fn clear_table(mut table: Table):
         # to give up the values can run code of the program, so the entries leave the table first
         old := Table(table.slots, table.shape, table.len)
         table.slots = NO_SLOTS
-        table.shape = bit_and(table.shape, bit_not(bit_or(MASK, bit_or(KEEPS, HOLES))))
+        table.shape = bit_and(table.shape, bit_not(bit_or(MASK, KEEPS)))
         table.len = 0
         return
     if bit_and(table.shape, KEEPS) != 0:
         release_texts(table)
-    table.shape = bit_and(table.shape, bit_not(bit_or(KEEPS, HOLES)))
+    table.shape = bit_and(table.shape, bit_not(KEEPS))
     table.len = 0
     unsafe:
         memset(table.slots, Int32(EMPTY), count + copies_of(count - 1))

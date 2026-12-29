@@ -3,6 +3,7 @@
 # an install has them in `lib/`. a checkout has each beside its sources, and builds it
 # when it is needed.
 
+import std.bytes as bytes
 import std.fs as fs
 import std.os.path as paths
 import std.os.process as process
@@ -58,15 +59,15 @@ impl Native:
             fail "Runtime library not found at {library}"
         return library
 
-    ## where the library for a backend is, or none for an install that came without it. in a
-    ## checkout, it may have to be built first.
+    ## where the library for a backend is, or none for an install that does not have all of it.
+    ## in a checkout, it may have to be built first.
     pub fn library(backend: String) -> String?:
         name := "pith_library.{backend}.o"
         beside := paths.join(self.dir, name)
         installed := paths.join(self.dir, "../lib/{name}")
         if self.checkout() != none:
             return beside
-        return if fs.exists(beside): beside elif fs.exists(installed): installed else: none
+        return if is_whole_object(beside): beside elif is_whole_object(installed): installed else: none
 
     # in a checkout, build the runtime again when its sources are newer.
     fn rebuild_runtime(library: String) -> Bool!:
@@ -99,6 +100,25 @@ pub fn is_older(program: String, sources: List[String]) -> Bool:
         if modified(source) > built:
             return true
     return built < 0
+
+# where the last part of an object ends: the table of sections of one for Linux, and the
+# names of the symbols of one for macOS. 0 for another file. a read past the end gives 0.
+fn object_end(data: Bytes) -> Int:
+    magic := bytes.read_word(data, 0, 4)
+    if magic == 0x464C457F:
+        return bytes.read_word(data, 40, 8) + bytes.read_word(data, 58, 2) * bytes.read_word(data, 60, 2)
+    mut at := 32
+    for _ in 0..(if magic == 0xFEEDFACF: bytes.read_word(data, 16, 4) else: 0):
+        if bytes.read_word(data, at, 4) == 2:
+            return bytes.read_word(data, at + 16, 4) + bytes.read_word(data, at + 20, 4)
+        at += bytes.read_word(data, at + 4, 4)
+    return 0
+
+## whether a file is an object with all its bytes. a full disk or a crash can leave a part.
+pub fn is_whole_object(path: String) -> Bool:
+    data := fs.read_bytes(path) catch bytes.empty()
+    end := object_end(data)
+    return end > 0 and end <= data.len()
 
 ## the program that a setting names, or none when it is not set.
 pub fn program_from(setting: String) -> String?!:
@@ -224,3 +244,19 @@ test "a checkout is known by its seed":
     assert_eq(native.checkout(), none)
     fs.write(paths.join(root, SEED), "")!
     assert_eq(native.checkout().unwrap_or(""), root)
+
+test "an object is whole when its last part is there":
+    dir := fs.make_temp_dir("pith-toolchain-")!
+    defer fs.remove_tree(dir)
+    path := paths.join(dir, "part.o")
+    # the start of an ELF file with a table of two sections of 64 bytes, at 64
+    head := bytes.array_filled(192, 0)!
+    for place, value in {0: 0x7F, 1: 0x45, 2: 0x4C, 3: 0x46, 40: 64, 58: 64, 60: 2}:
+        head.set(place, value)
+    whole := head.bytes()
+    fs.write_bytes(path, whole)!
+    assert(is_whole_object(path))
+    for size in [0, 3, 63, 64, 191]:
+        fs.write_bytes(path, whole.slice(0, size))!
+        assert(not is_whole_object(path))
+    assert(not is_whole_object(paths.join(dir, "none.o")))

@@ -50,12 +50,16 @@ threadlocal mut string_reader_offsets: Map[Int, Int] := {}
 threadlocal mut bytes_reader_data: Map[Int, Bytes] := {}
 threadlocal mut bytes_reader_offsets: Map[Int, Int] := {}
 
+## a source of text. `string_reader` makes one over a string, and `std_in` is one too.
 pub interface Reader:
     fn read(max_bytes: Int) -> String!
 
+## a target for text: a `StringBuffer`, or the streams from `std_out` and `std_err`.
 pub interface Writer:
     fn write(data: String) -> Int!
 
+## a source of bytes, such as a connection or a file. `read_all_bytes`, `copy_bytes` and
+## `buffered_reader` take any type that implements it.
 pub interface BytesReader:
     # some bytes: at most `max_bytes`, and none at the end.
     fn read_bytes(max_bytes: Int) -> Bytes!
@@ -66,6 +70,8 @@ pub interface BytesReader:
         check_blocking(ctx)!
         return as_blocking(self.read_bytes(max_bytes))!
 
+## a target for bytes, such as a connection, a file or a `MemoryWriter`. `write_all_bytes`,
+## `copy_bytes` and `buffered_writer` take any type that implements it.
 pub interface BytesWriter:
     # write some of these bytes, and return how many.
     fn write_bytes(data: Bytes) -> Int!
@@ -75,9 +81,11 @@ pub interface BytesWriter:
         check_blocking(ctx)!
         return as_blocking(self.write_bytes(data))!
 
+## something that holds a resource, such as a connection or a file, until `close` gives it back.
 pub interface Closer:
     fn close()
 
+## a writer that keeps bytes back. `flush` passes them on and returns how many.
 pub interface Flusher:
     fn flush() -> Int!
 
@@ -140,6 +148,7 @@ threadlocal mut buffered_readers: Map[Int, BufferedReaderState] := {}
 
 threadlocal mut buffered_writers: Map[Int, BufferedWriterState] := {}
 
+## reads a string from start to end, a part at a time. `string_reader` makes one.
 pub struct StringReader:
     pub handle: Int
 
@@ -153,12 +162,17 @@ pub struct StringBuffer:
     buf: ByteBuffer
     mut closed: Bool
 
+## reads a `Bytes` value from start to end, a part at a time. `bytes_reader` makes one.
 pub struct BytesCursor:
     pub handle: Int
 
+## reads from a `BytesReader` in large chunks and hands the bytes out in small pieces, or up
+## to a delimiter. `buffered_bytes_reader` makes one, for use in the task that made it.
 pub struct BufferedBytesReader:
     pub handle: Int
 
+## gathers small writes into chunks for a `BytesWriter`. `buffered_bytes_writer` makes one, for
+## use in the task that made it. call `flush` at the end.
 pub struct BufferedBytesWriter:
     pub handle: Int
 
@@ -176,6 +190,8 @@ pub struct BufferedWriter:
 pub struct TcpStream:
     pub fd: Int
 
+## reads and writes an open file as a stream of bytes. the `open`, `create` and `open_append`
+## of std.fs make one.
 pub struct FileStream:
     file: fd.SharedFile
 

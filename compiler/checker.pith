@@ -7232,12 +7232,31 @@ fn reject_untyped_type_argument(params: List[String], subst_args: List[Int], arg
                     return true
     return false
 
+# give a literal the type of its parameter when that is an array, before the arguments fix
+# the type parameters in `names`. the type of an array depends on none of them.
+fn note_array_arguments(decl_idx: Int, names: List[String], arg_indices: List[Int]):
+    signature_scope := enter_signature_scope(decl_idx)
+    mut at := 0
+    for child in get_node(decl_idx).children:
+        param := get_node(child)
+        if param.kind == "param" and at < arg_indices.len():
+            if param.children.len() > 0:
+                written := get_node(param.children[0])
+                is_array := written.kind == "generic_type" and written.value == "Array"
+                if is_array or written.kind == "type" and not names.contains(written.value):
+                    tid := resolve_type_implementation(param.children[0])
+                    if is_array_type(tid):
+                        note_literal_target(argument_expression_index(arg_indices[at]), tid)
+            at += 1
+    leave_signature_scope(signature_scope)
+
 fn check_generic_function_call(name: String, arg_indices: List[Int], scope_id: Int) -> Int:
     decl_idx := get_generic_declaration_index(name)
     note_definition(checker_current_node_index(), decl_idx)
     fill_default_arguments(checker_current_node_index(), decl_idx, arg_indices)
     decl_node := get_node(decl_idx)
     generic_params := collect_generic_parameter_names(decl_node)
+    note_array_arguments(decl_idx, generic_params, arg_indices)
     # evaluate all argument types
     mut arg_types: List[Int] := []
     for ai in arg_indices:
@@ -8283,6 +8302,9 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
             if written_type_args.len() > 0:
                 method_type_args = resolve_written_method_type_args(method_name, get_method_declaration_index(key), method_params, written_type_args)
             else:
+                mut type_params := receiver_types.names.slice(0, struct_params.len())
+                type_params.extend(method_params)
+                note_array_arguments(get_method_declaration_index(key), type_params, arg_indices)
                 mut method_arg_types: List[Int] := []
                 for ai in arg_indices:
                     method_arg_types.push(c_check_expr(argument_expression_index(ai), scope_id))

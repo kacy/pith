@@ -1,0 +1,304 @@
+# arrays.pith - whether only the array instructions use an array's address
+#
+# an array is storage in a frame, in a struct or in a global, and a register that has its
+# address stands for it. such an address in a variable, in a field or in a result would
+# give the storage a second name, or outlive it, so a program that has one is not built.
+
+from std.collections import any, count_where
+from functions import FunctionText, functions_in
+from ir import Call, Element, Instruction, number
+
+## the bytes of an element, by its machine type.
+WIDTHS := {"i8": 1, "u8": 1, "bool": 1, "i16": 2, "u16": 2, "i32": 4, "u32": 4, "i64": 8, "f64": 8}
+
+## the most that one array can take, and all the arrays in one frame. a task's stack has
+## a mebibyte.
+pub MAX_BYTES := 65536
+pub MAX_FRAME_BYTES := 262144
+
+## storage that a function can reach.
+pub struct Storage:
+    pub size: Int
+    ## a parameter is the caller's storage, and only read
+    pub is_writable: Bool
+    ## the name of the array that it is, or is a part of
+    root: String = ""
+    ## whether a function that is called can write to it by its name
+    is_exposed: Bool = false
+
+## the arrays that a program's functions share.
+pub struct SharedArrays:
+    ## each global array
+    globals: Map[String, Storage] = {}
+    ## the array that each parameter of a function takes, by the number of the parameter
+    parameters: Map[String, Map[Int, Storage]] = {}
+
+## the storage that a declaration says: `array:40`, or `result:40` for a parameter that the
+## function writes its result to.
+fn storage_in(name: String, kind: String, writable: String) -> Storage?:
+    parts := kind.split(":")
+    if parts.len() == 2 and (parts[0] == "array" or parts[0] == "result"):
+        if let size = number(parts[1]):
+            return Storage(size, parts[0] == writable, name)
+    return none
+
+## the storage of the parameters of a function that take an array, by their number.
+pub fn array_parameters(function: FunctionText) -> Map[Int, Storage]:
+    mut found: Map[Int, Storage] := {}
+    for line, at in function.head.slice(1, function.head.len()):
+        words := line.split(" ")
+        if let storage = storage_in(words[1], words.get(2).unwrap_or(""), "result"):
+            found[at] = storage
+    return found
+
+## the arrays in the declarations and the parameters of a program.
+pub fn shared_arrays(functions: List[FunctionText], declarations: List[String]) -> SharedArrays:
+    shared := SharedArrays()
+    for line in declarations:
+        if line.starts_with("global "):
+            words := line.split(" ")
+            if let storage = storage_in(words[1], words[2], "array"):
+                # `lasts`: only the global's initializer writes to it
+                storage.is_exposed = words.get(3) != "lasts"
+                shared.globals[words[1]] = storage
+    for function in functions:
+        parameters := array_parameters(function)
+        if not parameters.is_empty():
+            shared.parameters[function.name] = parameters
+    return shared
+
+## one function while its lines are looked at.
+struct ArrayCheck:
+    shared: SharedArrays
+    function: FunctionText
+    code: List[Instruction]
+    ## the arrays that the function can name
+    named: Map[String, Storage] = {}
+    ## the storage that each register has the address of
+    addresses: Map[String, Storage] = {}
+
+impl ArrayCheck:
+    fn name_storage():
+        for parameter, at in self.function.params:
+            if let storage = self.shared.parameters.get(self.function.name).unwrap_or({}).get(at):
+                self.named[parameter] = storage
+        for instruction in self.code:
+            if let Instruction.ArrayRoom(name, size) = instruction:
+                self.named[name] = Storage(size, true, name)
+
+    fn storage_of(name: String) -> Storage?:
+        if let storage = self.named.get(name):
+            return storage
+        return self.shared.globals.get(name)
+
+    fn find_addresses():
+        for instruction in self.code:
+            match instruction:
+                Instruction.ArrayAddress(result, name) =>
+                    if let storage = self.storage_of(name):
+                        self.addresses[result] = storage
+                Instruction.ArrayAt(result, element) =>
+                    if let around = self.addresses.get(element.array):
+                        self.addresses[result] = Storage(number(element.kind).unwrap_or(0), around.is_writable, around.root, around.is_exposed)
+                _ => continue
+
+    ## the storage that a register has the address of.
+    fn array_in(register: String) -> Storage!:
+        if let storage = self.addresses.get(register):
+            return storage
+        fail "register {register} has no array"
+
+    fn has_address(registers: List[String]) -> Bool:
+        return any(registers, fn(register: String) => self.addresses.contains_key(register))
+
+    ## the array around an element. fails when it has no room for as many as the element
+    ## says.
+    fn array_around(element: Element, size: Int) -> Storage!:
+        around := self.array_in(element.array)!
+        if size < 1 or element.count < 1 or size * element.count > around.size:
+            fail "{element.count} elements of {size} bytes in an array of {around.size}"
+        if self.has_address([element.index]):
+            fail "an address as an index"
+        return around
+
+    fn check_copy(to: String, origin: String, size: Int) -> Bool!:
+        target := self.array_in(to)!
+        source := self.array_in(origin)!
+        if target.size != size or source.size != size:
+            fail "a copy of {size} bytes from an array of {source.size} to one of {target.size}"
+        if not target.is_writable:
+            fail "a copy to an array that is only read"
+        return true
+
+    ## fail unless a call passes arrays where the function takes some of that size, and
+    ## nowhere else. what the function reads must stay as it is until it returns, so the
+    ## result can't go to an array that is also an argument.
+    fn check_call(call: Call) -> Bool!:
+        takes := self.shared.parameters.get(call.callee).unwrap_or({})
+        for argument, at in call.arguments:
+            given := self.addresses.get(argument)
+            wanted := takes.get(at)
+            if given == none and wanted == none:
+                continue
+            if given == none or wanted == none or not has_place(given.value(), wanted.value()):
+                fail "argument {at + 1} of {call.callee} is the wrong array"
+            if given.value().is_exposed:
+                fail "a global for argument {at + 1} of {call.callee}, which can write to it"
+            if wanted.value().is_writable and count_where(call.arguments, fn(other: String) => self.root_of(other) == given.value().root) > 1:
+                fail "the result of {call.callee} in one of its arguments"
+        return true
+
+    ## the name of the array that a register has an address in, or none for a word.
+    fn root_of(register: String) -> String?:
+        if let storage = self.addresses.get(register):
+            return storage.root
+        return none
+
+    ## fail when an instruction does with an array what only the array instructions may.
+    fn check_line(instruction: Instruction) -> Bool!:
+        match instruction:
+            Instruction.ArrayRoom(_, _) => return true
+            Instruction.ArrayAddress(_, name) =>
+                if self.storage_of(name) == none:
+                    fail "{name} is not an array"
+            Instruction.ArrayAt(_, element) =>
+                self.array_around(element, number(element.kind).unwrap_or(0))!
+            Instruction.ArrayLoad(_, element) =>
+                self.array_around(element, width_of(element.kind))!
+            Instruction.ArrayStore(value, element) =>
+                around := self.array_around(element, width_of(element.kind))!
+                if self.has_address([value]):
+                    fail "a store of an address"
+                if not around.is_writable:
+                    fail "a store to an array that is only read"
+            Instruction.ArrayCopy(to, source, size) => return self.check_copy(to, source, size)!
+            Instruction.CallFunction(call) | Instruction.CallForPair(_, call) => return self.check_call(call)!
+            Instruction.Load(_, name) | Instruction.Store(name, _) =>
+                if self.storage_of(name) != none:
+                    fail "the array {name} as a variable"
+                if self.has_address(instruction.reads()):
+                    fail "an address in the variable {name}"
+            Instruction.FunctionAddress(_, name) | Instruction.ClosureOf(_, name) | Instruction.StackClosureOf(_, name) =>
+                if self.shared.parameters.contains_key(name):
+                    fail "a function value of {name}, which has an array for a parameter or result"
+            Instruction.Unknown(_) => fail "a line that can't be read"
+            _ =>
+                if self.has_address(instruction.reads()):
+                    fail "an address where the ir has a word"
+        return true
+
+    ## the bytes of all arrays in the frame.
+    fn frame_bytes() -> Int:
+        mut total := 0
+        for instruction in self.code:
+            if let Instruction.ArrayRoom(_, size) = instruction:
+                total += (size + 15) / 16 * 16
+        return total
+
+fn width_of(kind: String) -> Int:
+    return WIDTHS.get(kind).unwrap_or(0)
+
+## whether a function that takes one storage can be given the other.
+fn has_place(given: Storage, wanted: Storage) -> Bool:
+    return given.size == wanted.size and (given.is_writable or not wanted.is_writable)
+
+fn check_function(function: FunctionText, shared: SharedArrays) -> Bool!:
+    check := ArrayCheck(shared, function, function.code())
+    check.name_storage()
+    check.find_addresses()
+    for instruction in check.code:
+        check.check_line(instruction) catch problem:
+            fail "{function.name}: `{instruction.text()}` has {problem}"
+    if check.frame_bytes() > MAX_FRAME_BYTES:
+        fail "{function.name} has {check.frame_bytes()} bytes of arrays in its frame, and {MAX_FRAME_BYTES} is the most"
+    return true
+
+## fail unless a program keeps every array's address to the instructions for arrays.
+pub fn check_arrays(functions: List[FunctionText], declarations: List[String]) -> Bool!:
+    shared := shared_arrays(functions, declarations)
+    # a function without a line for arrays can still pass a word where a function takes one
+    has_parameters := not shared.parameters.is_empty()
+    for function in functions:
+        if has_parameters or function.has_arrays:
+            check_function(function, shared)!
+    return true
+
+## what is wrong with the functions in some text, or nothing.
+fn problem_in(texts: List[String]) -> String:
+    functions := functions_in(texts)
+    result := check_arrays(functions, ["global table array:80", "global lasting array:40 lasts", "global other 0"])
+    return if result.is_err: result.err else: ""
+
+ROOM := "func f 1 int; param n word; array xs 40; array ys 40; array m 80; array_addr 1 xs; array_addr 2 ys; array_addr 3 m"
+
+test "the array instructions may use an address":
+    for line in [
+        "array_load 9 f64 1 0 5 trap", "array_store 0 i64 1 0 5 L1", "array_at 4 40 3 0 2 -; array_copy 4 1 40", "array_copy 1 2 40",
+        "array_addr 4 table; array_store 0 u8 4 0 80 trap", "store n 0", "store other 0", "call 5 takes int 2 0 1", "call 5 gives void 1 2", "array_addr 4 lasting; call 5 takes int 2 0 4", "call 5 changes void 2 2 1",
+        "rcall 5 6 takes int 2 0 1", "array_load 9 u8 1 0 40 trap"
+    ]:
+        assert_eq(problem_in([
+            "{ROOM}; {line}; ret 0; endfunc", "func takes 2 int; param a word; param xs array:40; ret 0; endfunc",
+            "func gives 1 void; param xs result:40; ret 0; endfunc", "func changes 2 void; param xs array:40; param out result:40; ret 0; endfunc"
+        ]), "")
+
+test "an address goes nowhere else":
+    for line, problem in {
+        "store v 1": "an address in the variable v",
+        "store other 1": "an address in the variable other",
+        "store xs 0": "the array xs as a variable",
+        "load 9 table": "the array table as a variable",
+        "sstore 0 1 1": "an address where the ir has a word",
+        "sstore 1 1 0": "an address where the ir has a word",
+        "ret 1": "an address where the ir has a word",
+        "ret2 0 1": "an address where the ir has a word",
+        "add 9 1 0": "an address where the ir has a word",
+        "salloc 9 Point 1 1": "an address where the ir has a word",
+        "calli 9 0 int 1 1": "an address where the ir has a word",
+        "callc 9 0 int 1 1": "an address where the ir has a word",
+        "concatn 9 2 1 0": "an address where the ir has a word",
+        "brif 1 A B": "an address where the ir has a word",
+        "call 9 pith_list_push void 2 0 1": "argument 2 of pith_list_push is the wrong array",
+        "call 9 takes int 2 0 0": "argument 2 of takes is the wrong array",
+        "call 9 takes int 2 0 3": "argument 2 of takes is the wrong array",
+        "call 9 takes int 2 1 2": "argument 1 of takes is the wrong array",
+        "array_store 2 i64 1 0 5 trap": "a store of an address",
+        "array_load 9 i64 1 2 5 trap": "an address as an index",
+        "array_load 9 i64 0 0 5 trap": "register 0 has no array",
+        "array_load 9 i64 1 0 6 trap": "6 elements of 8 bytes in an array of 40",
+        "array_load 9 word 1 0 5 trap": "5 elements of 0 bytes in an array of 40",
+        "array_at 4 40 3 0 3 trap": "3 elements of 40 bytes in an array of 80",
+        "array_copy 1 3 40": "a copy of 40 bytes from an array of 80 to one of 40",
+        "array_copy 1 0 40": "register 0 has no array",
+        "array_addr 4 table; array_at 5 40 4 0 2 -; call 9 takes int 2 0 5": "a global for argument 2 of takes, which can write to it",
+        "call 9 changes void 2 1 1": "the result of changes in one of its arguments",
+        "array_at 4 40 3 0 2 -; array_at 5 40 3 0 2 -; call 9 changes void 2 4 5": "the result of changes in one of its arguments",
+        "array_addr 4 other": "other is not an array",
+        "funcref 9 takes": "a function value of takes, which has an array for a parameter or result",
+        "closure_ref 9 takes": "a function value of takes, which has an array for a parameter or result",
+        "frobnicate 1": "a line that can't be read",
+        "array big 262144": ""
+    }:
+        text := problem_in([
+            "{ROOM}; {line}; endfunc", "func takes 2 int; param a word; param xs array:40; ret 0; endfunc",
+            "func changes 2 void; param xs array:40; param out result:40; ret 0; endfunc"
+        ])
+        wrong := line.split("; ").last().unwrap_or("")
+        expected := if problem == "": "f has 262320 bytes of arrays in its frame, and 262144 is the most" else: "f: `{wrong}` has {problem}"
+        assert_eq(text, expected)
+
+test "a function only writes to an array of its own or to its result":
+    for line, problem in {
+        "array_store 0 i64 2 0 5 trap": "a store to an array that is only read",
+        "array_copy 2 3 40": "a copy to an array that is only read",
+        "array_copy 3 2 40": "",
+        "array_at 4 8 2 0 5 trap; array_store 0 i64 4 0 1 trap": "a store to an array that is only read",
+        "call 5 f void 2 2 2": "argument 2 of f is the wrong array"
+    }:
+        text := problem_in(["func f 2 void; param xs array:40; param out result:40; array_addr 2 xs; array_addr 3 out; {line}; ret 0; endfunc"])
+        assert(text.ends_with(problem) and (problem != "") == (text != ""))
+
+test "a function without arrays passes none":
+    assert_eq(
+        problem_in(["func f 0 int; iconst 1 0; call 2 takes int 1 1; ret 2; endfunc", "func takes 1 int; param xs array:40; ret 0; endfunc"]),
+        "f: `call 2 takes int 1 1` has argument 1 of takes is the wrong array")

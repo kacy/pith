@@ -56,12 +56,16 @@ param NAME [KIND]            names one parameter, in order (inside the func body
                              `word`) is documentary metadata; all float and
                              string operations use explicit typed opcodes or
                              runtime calls rather than backend kind inference.
+                             `array:BYTES` and `result:BYTES` do count: the
+                             parameter is the address of an array (see Arrays).
 endfunc                      closes the current function.
 struct NAME FIELD...         declares a struct's field layout.
 struct_alias ALIAS TARGET    makes ALIAS resolve to TARGET's layout.
 global NAME INIT_KIND [lasts]  a module-level global and how to initialize it.
                              `lasts` says that only its initializer stores to
-                             it, so its first value stays alive.
+                             it, so its first value stays alive. a global of
+                             kind `array:BYTES` is storage of that size, which
+                             starts as zeros (see Arrays).
 file ID "path"               registers a 1-based normalized source file path
                              for stack trace metadata.
 extern NAME RESULT TYPE...   declares a C function that the program calls, with
@@ -337,6 +341,49 @@ tuple_stack REG N           REG = a struct of N fields in a stack slot of the
                             whose cleanup drops the payload and leaves the
                             shell.
 ```
+
+**Arrays**
+
+An array of the language has its length in its type, and its elements are in the
+frame, in a global or in a parameter. A register with the address of such storage is
+not a word. Only these instructions, and a call of a function of the program that has
+an array as that parameter, may use it.
+
+```
+array NAME BYTES            storage for the array NAME in the frame. each NAME
+                            is declared once, and its bytes are not set. an
+                            array can have 65,536 bytes, and all arrays of a
+                            function together 262,144.
+array_addr REG NAME         REG = the address of the array NAME, which is one of
+                            the frame, a parameter or a global.
+array_at REG SIZE A I COUNT MISS
+                            REG = the address of the array that is element I of
+                            array A. the elements have SIZE bytes, and COUNT is
+                            how many A has.
+array_load REG KIND A I COUNT MISS
+                            REG = element I of array A as a word. KIND is `i8`,
+                            `u8`, `i16`, `u16`, `i32`, `u32`, `i64`, `f64` or
+                            `bool`.
+array_store VAL KIND A I COUNT MISS
+                            set element I of array A to the word VAL. a narrow
+                            KIND keeps the low bits.
+array_copy TO FROM BYTES    copy a whole array. the two are the same array or
+                            share no bytes.
+```
+
+MISS says what happens when I is not one of `0..COUNT`: `trap` stops the program with
+a runtime error, and a label is where the function goes on. `-` means that the front
+end knows that I is in range, so nothing is tested.
+
+A parameter of kind `array:BYTES` is only read: a function that changes its parameter
+copies it first. A function that returns an array takes the address to write it to as
+its last parameter, of kind `result:BYTES`, and returns 0. That address never belongs
+to one of the arguments. A global can be an argument only when it is marked `lasts`,
+because the callee could write to another one while it reads the parameter.
+
+`finished` (`backend/ir/finish.pith`) refuses a program that breaks any of this, in
+every build and for both backends. As a second check, each backend keeps these
+addresses apart from the registers, so an instruction that takes a word fails.
 
 **Control flow**
 

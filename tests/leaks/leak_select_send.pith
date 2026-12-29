@@ -1,0 +1,56 @@
+# a select arm that sends. the select takes a count of the channel and of the value, and one of
+# these has to give the value's back: the receiver, the select when it goes on with another arm,
+# or the channel when it is freed. SHAPE says which:
+#   1: the receiver, and the select didn't wait
+#   2: the select, because the channel is full
+#   3: the select, because the channel is closed
+#   4: the receiver, which took the value from a select that waited
+#   5: the select, after a wait for its other arm
+#   6: the channel
+import leakprobe as probe
+
+fn sent(ch: Channel[String], i: Int) -> Int:
+    return select:
+        ch.send(probe.fresh_string(i)) => 1
+        default => 0
+
+# send with a select that waits, and say when the wait can start
+fn send_later(ch: Channel[String], other: Channel[String], start: Channel[Int]):
+    while let i = start.recv():
+        select:
+            ch.send(probe.fresh_string(i)) => ()
+            _got := other.recv() => ()
+
+fn round(shape: String, ch: Channel[String], other: Channel[String], start: Channel[Int], i: Int) -> Int:
+    match shape:
+        "1" =>
+            count := sent(ch, i)
+            return count + ch.recv().unwrap_or("").len()
+        "2" | "3" => return sent(ch, i)
+        "4" =>
+            start.send(i)
+            return ch.recv().unwrap_or("").len()
+        "5" =>
+            start.send(i)
+            other.send(probe.fresh_string(i))
+            return 1
+        _ => return sent(Channel[String](1), i)
+
+fn main():
+    shape := env("SHAPE")
+    ch := Channel[String](if shape == "1" or shape == "2": 1 else: 0)
+    other := Channel[String](0)
+    start := Channel[Int](0)
+    if shape == "2":
+        ch.send("full")
+    if shape == "3":
+        ch.close()
+    sender := spawn send_later(ch, other, start)
+    mut total := 0
+    for i in 0..probe.rounds():
+        total += round(shape, ch, other, start, i)
+    start.close()
+    await sender
+    if total < 0:
+        print("impossible")
+    print("{probe.peak_kb()}")

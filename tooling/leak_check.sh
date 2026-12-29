@@ -246,6 +246,12 @@ cases=(
   "tests/leaks/leak_select_recv SHAPE=2"
   "tests/leaks/leak_select_recv SHAPE=3"
   "tests/leaks/leak_select_recv SHAPE=4"
+  "tests/leaks/leak_select_send SHAPE=1"
+  "tests/leaks/leak_select_send SHAPE=2"
+  "tests/leaks/leak_select_send SHAPE=3"
+  "tests/leaks/leak_select_send SHAPE=4"
+  "tests/leaks/leak_select_send SHAPE=5"
+  "tests/leaks/leak_select_send SHAPE=6"
   tests/leaks/leak_threadlocal_fn_value
   tests/leaks/leak_concat_early_exit
   tests/leaks/leak_rebound_result_local

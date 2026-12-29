@@ -2218,7 +2218,7 @@ pub fn ir_owned_operand_kind(expr_idx: Int, expr_type: String) -> String:
 # with its payload. `f(m.get(k), xs[i])` leaked the shell when `xs[i]` missed, and
 # `f(a + b, xs[i])` with a `String?` parameter released the shell as a string.
 fn ir_fresh_operand_kind(expr_idx: Int) -> String:
-    if ir_expr_is_fresh_optional_shell(expr_idx) or ir_expr_is_fresh_tuple(expr_idx):
+    if ir_expr_is_fresh_optional_shell(expr_idx) or ir_expr_is_fresh_tuple(expr_idx) or node_kind(expr_idx) == "tuple":
         return "tuple"
     if ir_expr_is_fresh_result_box(expr_idx):
         return "result:{c_get_expr_type(expr_idx)}"
@@ -2241,11 +2241,11 @@ pub fn ir_inflight_operand(expr_idx: Int, r: Int, pin_kind: String) -> Bool:
 # a struct field's value holds a count once it is built (its own, or the
 # retain a borrowed one took), so it is in flight until the struct is
 # allocated: `Keys(derive(a)!, derive(b)!)` leaked the first key when the
-# second failed. an optional field's Some owns what it wraps, so letting the
-# shell go is enough; a tuple or a result field is left out, as in the operand
-# release. the answer is 1 when it went in.
-pub fn ir_inflight_field_value(r: Int, kind: String, optional: Bool) -> Int:
-    if kind.len() == 0 or (kind == "tuple" and not optional):
+# second failed. an optional, a tuple and a result box have a destructor for
+# what they hold (ir_emit_holder_value_with), so letting the shell go is enough.
+# the answer is 1 when it went in.
+pub fn ir_inflight_field_value(r: Int, kind: String) -> Int:
+    if kind == "":
         return 0
     ir_inflight_push(r, kind)
     return 1

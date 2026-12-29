@@ -1,0 +1,47 @@
+# a private key is good for one agreement, whoever asks first, and a close frees it once.
+# copies of a pair name the same key.
+
+import std.bytes as bytes
+import std.crypto.ecdh as ecdh
+
+ROUNDS := 200
+
+fn agree(handle: Int, public_key: Bytes, peer: Bytes) -> Int:
+    copy := ecdh.X25519KeyPair(handle, public_key)
+    secret := copy.shared_secret(peer) catch bytes.empty()
+    return secret.len()
+
+fn close(handle: Int, public_key: Bytes) -> Int:
+    copy := ecdh.X25519KeyPair(handle, public_key)
+    copy.close()
+    return copy.handle
+
+fn main() -> Int!:
+    peer := ecdh.x25519_keypair()!
+    mut most := 0
+    mut wrong := 0
+    for round in 0..ROUNDS:
+        pair := ecdh.x25519_keypair()!
+        first := spawn agree(pair.handle, pair.public_key, peer.public_key)
+        second := spawn agree(pair.handle, pair.public_key, peer.public_key)
+        # in every second round, nobody else takes the key
+        if round % 2 == 0:
+            closed := close(pair.handle, pair.public_key)
+            wrong += if closed == -1: 0 else: 1
+        one := await first
+        other := await second
+        agreed := (if one == 32: 1 else: 0) + (if other == 32: 1 else: 0)
+        most = max(most, agreed)
+        if one + other != agreed * 32 or (round % 2 == 1 and agreed != 1):
+            wrong += 1
+    print("at most {most} secret for each pair, {wrong} rounds went wrong")
+
+    # the reasons
+    used := ecdh.p256_keypair()!
+    other := ecdh.p256_keypair()!
+    print("{used.shared_secret(other.public_key)!.len()}")
+    print((used.shared_secret(other.public_key)).err)
+    print((other.shared_secret(peer.public_key)).err)
+    print((other.shared_secret(bytes.empty())).err)
+    print((ecdh.X25519KeyPair(-1, bytes.empty()).shared_secret(peer.public_key)).err)
+    return 0

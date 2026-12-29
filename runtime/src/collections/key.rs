@@ -26,14 +26,16 @@ impl BuildHasher for SeededState {
 
     #[inline(always)]
     fn build_hasher(&self) -> Self::Hasher {
-        match HASH_KEYS.get() {
-            Some(keys) => keys.build_hasher(),
-            None => pick_hash_keys().build_hasher(),
-        }
+        hash_keys().build_hasher()
     }
 }
 
 static HASH_KEYS: OnceLock<ahash::RandomState> = OnceLock::new();
+
+#[inline(always)]
+fn hash_keys() -> &'static ahash::RandomState {
+    HASH_KEYS.get().unwrap_or_else(|| pick_hash_keys())
+}
 
 /// pick the keys from the randomness std keys its own maps with, or from the
 /// value of `PITH_HASH_SEED`, which makes a run's map order repeatable. the
@@ -222,6 +224,13 @@ impl OwnedKey {
         tag_of(&self.words)
     }
 
+    /// Whether this is the short key of these words. One comparison of all three:
+    /// `==` on the arrays goes through memory.
+    #[inline(always)]
+    fn is_short(&self, words: &[u64; 3]) -> bool {
+        (words[0] ^ self.words[0]) | (words[1] ^ self.words[1]) | (words[2] ^ self.words[2]) == 0
+    }
+
     /// The content of a string or bytes key.
     #[inline(always)]
     fn slice(&self) -> &[u8] {
@@ -341,6 +350,21 @@ impl<'a> KeyRef<'a> {
         }
     }
 
+    /// Whether the key is too long to be stored inline.
+    #[inline(always)]
+    pub(crate) fn is_long(&self) -> bool {
+        matches!(self, KeyRef::Str(bytes) | KeyRef::Bytes(bytes) if bytes.len() > INLINE_KEY_MAX)
+    }
+
+    #[inline(always)]
+    pub(crate) fn flavor(&self) -> KeyFlavor {
+        match self {
+            KeyRef::Int(_) => KeyFlavor::Int,
+            KeyRef::Str(_) => KeyFlavor::String,
+            KeyRef::Bytes(_) => KeyFlavor::Bytes,
+        }
+    }
+
     /// Format the key as text for traces and strict-miss diagnostics.
     pub(crate) fn display(&self) -> String {
         OwnedKey::from(&self.probe()).display()
@@ -377,9 +401,7 @@ impl Probe<'_> {
     #[inline(always)]
     pub(crate) fn matches(&self, key: &OwnedKey) -> bool {
         match self {
-            Probe::Short(words) => {
-                (words[0] ^ key.words[0]) | (words[1] ^ key.words[1]) | (words[2] ^ key.words[2]) == 0
-            }
+            Probe::Short(words) => key.is_short(words),
             Probe::Long(bytes, tag) => key.tag() == tag | HEAP && *bytes == key.slice(),
         }
     }
@@ -408,10 +430,7 @@ fn hash_of_key(key: &impl Hash) -> u64 {
 /// Process-seeded hash of a single `i64` key.
 #[inline(always)]
 fn hash_i64(key: i64) -> u64 {
-    match HASH_KEYS.get() {
-        Some(keys) => keys.hash_one(key),
-        None => pick_hash_keys().hash_one(key),
-    }
+    hash_keys().hash_one(key)
 }
 
 /// Direct `HashTable<(i64, i64)>` backing `Map[Int, V]` for 8-byte values.
@@ -450,6 +469,16 @@ impl IntTable {
         self.0
             .find_mut(hash_i64(key), |entry| entry.0 == key)
             .map(|entry| &mut entry.1)
+    }
+
+    /// `get_mut` without a call in it: see `KeyTable::held`.
+    #[inline(always)]
+    pub(crate) fn held(&mut self, key: i64) -> Option<&mut i64> {
+        let Some(keys) = HASH_KEYS.get() else {
+            std::hint::cold_path();
+            return None;
+        };
+        self.0.find_mut(keys.hash_one(key), |entry| entry.0 == key).map(|entry| &mut entry.1)
     }
 
     #[inline(always)]
@@ -546,16 +575,39 @@ impl<V> KeyTable<V> {
         self.0.clear();
     }
 
+    /// The value under `key`. The search for a short key is inlined and keeps the
+    /// key's words in registers. The search for a long key is a call.
     #[inline(always)]
     pub(crate) fn get(&self, key: &KeyRef<'_>) -> Option<&V> {
         let probe = key.probe();
-        self.0.find(hash_of_key(&probe), |entry| probe.matches(&entry.0)).map(|entry| &entry.1)
+        let Probe::Short(words) = probe else { return self.get_long(&probe) };
+        self.0.find(hash_of_key(&probe), |entry| entry.0.is_short(&words)).map(|entry| &entry.1)
+    }
+
+    #[inline(never)]
+    fn get_long(&self, probe: &Probe<'_>) -> Option<&V> {
+        self.0.find(hash_of_key(probe), |entry| probe.matches(&entry.0)).map(|entry| &entry.1)
     }
 
     #[inline(always)]
     pub(crate) fn get_mut(&mut self, key: &KeyRef<'_>) -> Option<&mut V> {
         let probe = key.probe();
         self.0.find_mut(hash_of_key(&probe), |entry| probe.matches(&entry.0)).map(|entry| &mut entry.1)
+    }
+
+    /// The value under a short key, found without a call. `None` is also the
+    /// answer for a long key and before the first hash has picked the hash keys,
+    /// so it does not say that the key is missing: `get_mut` does.
+    #[inline(always)]
+    pub(crate) fn held(&mut self, key: &KeyRef<'_>) -> Option<&mut V> {
+        let (Probe::Short(words), Some(keys)) = (key.probe(), HASH_KEYS.get()) else {
+            std::hint::cold_path();
+            return None;
+        };
+        // what `hash_of_key` does, without a second look at which kind of key it is
+        let mut state = keys.build_hasher();
+        hash_words(&words, &mut state);
+        self.0.find_mut(state.finish(), |entry| entry.0.is_short(&words)).map(|entry| &mut entry.1)
     }
 
     #[inline(always)]

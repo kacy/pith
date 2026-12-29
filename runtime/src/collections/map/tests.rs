@@ -1072,6 +1072,74 @@ fn a_try_fused_update_updates_hits_and_reports_misses_without_mutating() {
     }
 }
 
+/// The short path of an update and the slow one behind it have to agree on
+/// every key: strings with a header and without one, bytes, and ints, at each
+/// length around the one up to which a key is stored inline. Most keys share
+/// their first bytes, so a search that compares too little is likely to change
+/// the wrong count.
+#[test]
+fn an_update_finds_the_keys_of_every_length() {
+    let text = b"0123456789abcdefghijklmnopqrstuv";
+    let mut keys = vec![Vec::new()];
+    for len in 1..=text.len() {
+        keys.push(text[..len].to_vec());
+        keys.push([&text[..len - 1], b"!"].concat());
+    }
+    unsafe {
+        let smap = pith_map_new_default().ptr as i64;
+        let bmap = pith_map_new_bytes().ptr as i64;
+        let imap = pith_map_new_int().ptr as i64;
+        for (n, content) in keys.iter().enumerate() {
+            let n = n as i64;
+            let headed = crate::pith_copy_bytes_to_cstring(content) as *const i8;
+            // one byte past an aligned address, where a header is not looked for
+            let mut bare = vec![0u64; content.len() / 8 + 2];
+            let bare = (bare.as_mut_ptr() as *mut u8).add(1);
+            std::ptr::copy_nonoverlapping(content.as_ptr(), bare, content.len());
+            let bytes = crate::bytes::pith_bytes_from_vec(content.clone());
+
+            for key in [headed, bare as *const i8] {
+                assert_eq!(pith_map_try_upsert_add_cstr(smap, key, 1), i64::from(key != headed));
+                pith_map_add_or_insert_cstr(smap, key, 1, n);
+                assert_eq!(pith_map_upsert_add_cstr(smap, key, 10), pith_map_get_cstr_strict(smap, headed));
+                assert_eq!(pith_map_try_upsert_add_cstr(smap, key, 100), 1);
+            }
+            assert_eq!(pith_map_get_cstr_strict(smap, headed), n + 222);
+
+            assert_eq!(pith_map_try_upsert_add_bkey(bmap, bytes, 1), 0);
+            assert_eq!(pith_map_add_or_insert_bkey(bmap, bytes, 1, n), n);
+            assert_eq!(pith_map_add_or_insert_bkey(bmap, bytes, 1, 99), n + 1);
+            assert_eq!(pith_map_upsert_add_bkey(bmap, bytes, 10), n + 11);
+            assert_eq!(pith_map_try_upsert_add_bkey(bmap, bytes, 100), 1);
+            assert_eq!(pith_map_get_bkey_strict(bmap, bytes), n + 111);
+
+            assert_eq!(pith_map_try_upsert_add_ikey(imap, !n, 1), 0);
+            assert_eq!(pith_map_add_or_insert_ikey(imap, !n, 1, n), n);
+            assert_eq!(pith_map_add_or_insert_ikey(imap, !n, 1, 99), n + 1);
+            assert_eq!(pith_map_upsert_add_ikey(imap, !n, 10), n + 11);
+            assert_eq!(pith_map_try_upsert_add_ikey(imap, !n, 100), 1);
+            assert_eq!(pith_map_get_ikey_strict(imap, !n), n + 111);
+
+            crate::pith_cstring_release(headed);
+            crate::bytes::pith_bytes_release(bytes);
+        }
+        for map in [smap, bmap, imap] {
+            assert_eq!(pith_map_len_handle(map), keys.len() as i64);
+        }
+        // nothing that came later touched an earlier key's count
+        for (n, content) in keys.iter().enumerate() {
+            let n = n as i64;
+            let key = crate::pith_copy_bytes_to_cstring(content);
+            assert_eq!(pith_map_get_cstr_strict(smap, key), n + 222);
+            assert_eq!(pith_map_get_ikey_strict(imap, !n), n + 111);
+            crate::pith_cstring_release(key);
+        }
+        for map in [smap, bmap, imap] {
+            pith_map_release_handle(map);
+        }
+    }
+}
+
 // --- what the collector and the wide writer see -------------------------
 
 /// The collector reaches a map's values only through `cycle_map_children`,

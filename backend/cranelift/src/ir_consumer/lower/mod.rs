@@ -26,6 +26,15 @@ use pith_backend_shared::ir::{parse_i64_operand, parse_reg, result_abi_payload_t
 use pith_backend_shared::runtime_table::AbiType;
 use std::collections::{HashMap, HashSet};
 
+/// A module global.
+#[derive(Clone, Copy)]
+pub(super) struct Global {
+    pub(super) data: DataId,
+    /// The flags on every read and write of it. A global that only its initializer
+    /// stores to has `LASTING_FLAGS`.
+    pub(super) flags: MemFlags,
+}
+
 /// Module-wide read-only context shared across all functions lowered in a
 /// single `compile_from_ir` pass.
 pub(super) struct ModuleCtx<'a> {
@@ -34,7 +43,7 @@ pub(super) struct ModuleCtx<'a> {
     pub(super) c_functions: &'a CFunctions<'a>,
     pub(super) string_lits: &'a HashMap<String, DataId>,
     pub(super) struct_names: &'a HashSet<String>,
-    pub(super) global_data: &'a HashMap<String, DataId>,
+    pub(super) global_data: &'a HashMap<String, Global>,
     pub(super) str_globals: &'a [(String, String)],
     pub(super) preempt_flag: Option<DataId>,
     pub(super) runtime_switches: Option<DataId>,

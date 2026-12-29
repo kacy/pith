@@ -13,6 +13,7 @@
 
 import std.bytes as bytes
 import std.runtime.fd as fd
+import std.runtime.socket as socket
 import std.runtime.standard as standard
 import std.time as time
 from std.bytes import ByteBuffer
@@ -761,12 +762,12 @@ pub fn read_exact_bytes[R: BytesReader](reader: R, count: Int) -> Bytes!:
 
 ## write all of these bytes, in as many writes as that takes. returns how many there were.
 pub fn write_all_bytes[W: BytesWriter](writer: W, data: Bytes) -> Int!:
-    mut remaining := data
-    while not remaining.is_empty():
-        wrote := writer.write_bytes(remaining)!
+    mut sent := 0
+    while sent < data.len():
+        wrote := writer.write_bytes(unsent_piece(data, sent))!
         if wrote <= 0:
             fail "write returned 0"
-        remaining = bytes_after_write(remaining, wrote)
+        sent += wrote
     return data.len()
 
 ## copy the rest of a stream to another one. returns how many bytes there were.
@@ -812,13 +813,20 @@ pub fn read_exact_bytes_ctx[R: BytesReader](reader: R, ctx: Context, count: Int)
 
 ## `write_all_bytes` with a context.
 pub fn write_all_bytes_ctx[W: BytesWriter](writer: W, ctx: Context, data: Bytes) -> Int!BlockingError:
-    mut remaining := data
-    while not remaining.is_empty():
-        wrote := writer.write_bytes_ctx(ctx, remaining)!
+    mut sent := 0
+    while sent < data.len():
+        wrote := writer.write_bytes_ctx(ctx, unsent_piece(data, sent))!
         if wrote <= 0:
             fail blocking_failed("write returned 0")
-        remaining = bytes_after_write(remaining, wrote)
+        sent += wrote
     return data.len()
+
+# what to offer a writer that has taken `sent` bytes of `data`. a slice is a copy, so
+# after a write that took only a part, each one gets a piece of what is left.
+fn unsent_piece(data: Bytes, sent: Int) -> Bytes:
+    if sent == 0:
+        return data
+    return data.slice(sent, min(data.len(), sent + 262144))
 
 ## what a read with a context returned, as text.
 pub fn text_ctx(data: Bytes) -> String!BlockingError:
@@ -1163,11 +1171,6 @@ fn string_reader_read_internal(reader: StringReader, max_bytes: Int) -> String!:
     chunk := data.substring(offset, end)
     string_reader_offsets.insert(reader.handle, end)
     return chunk
-
-fn bytes_after_write(data: Bytes, wrote: Int) -> Bytes:
-    if wrote >= data.len():
-        return bytes.empty()
-    return data.slice(wrote, data.len())
 
 fn bytes_cursor_read_internal(reader: BytesCursor, max_bytes: Int) -> Bytes!:
     if max_bytes <= 0:
@@ -2062,13 +2065,13 @@ impl TcpStream:
         return tcp_stream_write_bytes(self, data)
 
     fn write_all(data: String) -> Int!:
-        return write_all_bytes(self, encode_utf8(data))
+        return self.write_all_bytes(encode_utf8(data))
 
     fn write_all_ctx(ctx: Context, data: String) -> Int!BlockingError:
         return write_all_bytes_ctx(self, ctx, encode_utf8(data))
 
     fn write_all_bytes(data: Bytes) -> Int!:
-        return write_all_bytes(self, data)
+        return socket.write_all_bytes(self.fd, data)
 
     fn write_all_bytes_ctx(ctx: Context, data: Bytes) -> Int!BlockingError:
         return write_all_bytes_ctx(self, ctx, data)

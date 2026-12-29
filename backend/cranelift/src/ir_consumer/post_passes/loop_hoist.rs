@@ -49,10 +49,11 @@ use super::counted_loop::copy_inst;
 pub(crate) const HEADER_FLAGS: MemFlags =
     MemFlags::new().with_alias_region(Some(AliasRegion::Table));
 
-/// The flags on the read of a struct field whose value stays alive until the
-/// function returns (`lasts` in docs/ir-contract.md), and the mark this pass
-/// looks for. The compiler only says so of a field that nothing stores to once
-/// the struct is made, so the read gets a region that no store uses.
+/// The flags on the read of a struct field or a global whose value stays alive
+/// until the function returns (`lasts` in docs/ir-contract.md), and the mark this
+/// pass looks for. The compiler only says so of a field that nothing stores to once
+/// the struct is made, and of a global that only its initializer stores to. The
+/// reads get a region that no store uses but that one.
 ///
 /// The value is a list, bytes or a string when the function reads it as one.
 /// Its header may then be read wherever the value is known, whatever has been

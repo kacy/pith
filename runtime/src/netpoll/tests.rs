@@ -250,7 +250,7 @@ fn wait(
 ) -> bool {
     let cell: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(0)));
     matches!(
-        register_io(poller, worker_index, inner, fd, interest, None, task, cell),
+        register_io(poller.sys().unwrap(), worker_index, inner, fd, interest, None, task, cell),
         RegisterOutcome::Parked { .. }
     )
 }
@@ -415,7 +415,7 @@ fn a_closed_fd_number_is_registered_again() {
     let cell: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(0)));
     let mut inner = lock_inner(&poller);
     let RegisterOutcome::Parked { outcome_seq, .. } =
-        register_io(&poller, 0, &mut inner, a, Interest::Read, None, 1, cell)
+        register_io(poller.sys().unwrap(), 0, &mut inner, a, Interest::Read, None, 1, cell)
     else {
         panic!("expected wait to park");
     };
@@ -452,7 +452,7 @@ fn failed_add_returns_failed_without_parking_waiter() {
     let poller = Poller::new();
     let cell: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(0)));
     let mut inner = lock_inner(&poller);
-    let reg = register_io(&poller, 0, &mut inner, -1, Interest::Read, None, 99, cell);
+    let reg = register_io(poller.sys().unwrap(), 0, &mut inner, -1, Interest::Read, None, 99, cell);
     assert!(matches!(reg, RegisterOutcome::Failed));
     assert_eq!(inner.waiting, 0);
     assert!(!inner.fds.contains_key(&-1));

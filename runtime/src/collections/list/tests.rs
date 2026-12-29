@@ -450,6 +450,29 @@ fn clearing_drops_the_lists_count_on_every_element() {
 }
 
 #[test]
+fn a_cleared_list_of_strings_fills_the_same_buffer_again() {
+    unsafe {
+        let list = pith_list_new(8, 1);
+        let buffer = || (&*(list.ptr as *const ListImpl)).values8.ptr;
+        let mut first = std::ptr::null_mut();
+        for round in 0..3 {
+            for i in 0..20 {
+                let s = crate::pith_copy_bytes_to_cstring(format!("{round} {i}").as_bytes());
+                pith_list_push_value_owned(list, s as i64);
+            }
+            if round == 0 {
+                first = buffer();
+            }
+            assert_eq!(buffer(), first);
+            assert_eq!(pith_list_len(list), 20);
+            pith_list_clear_value(list);
+            assert_eq!(pith_list_len(list), 0);
+        }
+        pith_list_release(list);
+    }
+}
+
+#[test]
 fn setting_an_index_over_itself_keeps_the_element_alive() {
     unsafe {
         let (list, s) = list_owning_one_element(b"self");

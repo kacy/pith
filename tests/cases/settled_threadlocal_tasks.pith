@@ -1,0 +1,34 @@
+# a threadlocal that nothing assigns is borrowed for as long as a call runs. each
+# task has its own value, which is dropped once, when the task ends.
+
+struct Token:
+    name: String
+
+impl Drop for Token:
+    fn drop():
+        print("drop {self.name}")
+
+fn token(name: String) -> Token:
+    return Token(name + "!")
+
+threadlocal mut mine: Token := token("mine")
+threadlocal mut names: List[String] := []
+
+fn add(to: List[String], name: String) -> Int:
+    to.push(name)
+    sleep(1)
+    return to.len()
+
+fn work(id: Int) -> String:
+    t := mine
+    all := names
+    for i in 0..3:
+        add(all, "{t.name} {id}")
+        add(names, "{mine.name} {i}")
+    return "{t.name} {all.len()} {all[4]}"
+
+fn main():
+    print(work(0))
+    for id in 1..4:
+        print(await spawn work(id))
+    print("{mine.name} {names.len()}")

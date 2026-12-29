@@ -165,10 +165,10 @@ impl Frame {
     /// its retained `BlockCount`.
     fn unlock_all_reverse(&mut self) {
         while let Some((handle, count)) = self.overflow_locks.pop() {
-            // SAFETY: `count` holds a retained refcount keeping `PithMutex` alive.
+            // SAFETY: `count` holds a retained refcount keeping the mutex alive.
             unsafe {
                 crate::concurrency::mutex::unlock_raw(
-                    handle as *const crate::concurrency::mutex::PithMutex,
+                    handle as *const crate::concurrency::mutex::PithMutexHandle,
                 );
             }
             drop(count);
@@ -179,10 +179,10 @@ impl Frame {
             let handle = self.inline_locks[idx];
             // SAFETY: `inline_counts[idx]` was initialized by `push_lock`.
             let count = unsafe { self.inline_counts[idx].assume_init_read() };
-            // SAFETY: `count` holds a retained refcount keeping `PithMutex` alive.
+            // SAFETY: `count` holds a retained refcount keeping the mutex alive.
             unsafe {
                 crate::concurrency::mutex::unlock_raw(
-                    handle as *const crate::concurrency::mutex::PithMutex,
+                    handle as *const crate::concurrency::mutex::PithMutexHandle,
                 );
             }
             drop(count);

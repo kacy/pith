@@ -58,6 +58,8 @@ pub struct MarkedIr:
     ## the globals and the structs that the ir declares. a kind that is not declared
     ## here is an interface, and its name does not say which destructor a release runs.
     pub declared_globals: Set[String] = {}
+    ## the globals that only their initializer may store to
+    pub lasting_globals: Set[String] = {}
     pub declared_structs: Set[String] = {}
     ## the functions that C calls
     pub callbacks: List[String] = []
@@ -85,7 +87,10 @@ impl MarkedIr:
                 return function
             "endfunc" => return none
             "loc" => return open
-            "global" if count > 1 => self.declared_globals.add(words[1])
+            "global" if count > 1 =>
+                self.declared_globals.add(words[1])
+                if words.get(3) == "lasts":
+                    self.lasting_globals.add(words[1])
             "struct" if count > 1 => self.declared_structs.add(words[1])
             "callback" if count > 1 => self.callbacks.push(words[1])
             "mark" if count > 3 and words[1] == "global" => self.globals[words[2]] = words[3]

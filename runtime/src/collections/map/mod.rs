@@ -82,6 +82,16 @@ impl MapVal {
             MapVal::Wide(_) => None,
         }
     }
+
+    /// The word itself, to change it in place.
+    #[inline(always)]
+    pub(super) fn word_mut(&mut self) -> &mut i64 {
+        match self {
+            MapVal::Word(word) => word,
+            #[cfg(test)]
+            MapVal::Wide(_) => runtime_fatal!("map update on a map whose values are not word-sized"),
+        }
+    }
 }
 
 /// Internal map implementation using idiomatic Rust

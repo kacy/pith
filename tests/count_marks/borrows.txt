@@ -62,6 +62,12 @@ include lists
 func f 0 void; mark owns kept list; load 1 __g_items; call 2 pith_list_retain_handle void 1 1; store kept 1; load 3 kept; iconst 4 0
 call 5 pith_list_get_value_strict string 2 3 4; call 6 rebinds void 0; call 7 pith_print_cstr void 1 5; load 8 kept; call 9 pith_list_release_handle void 1 8; iconst 99 0; ret 99; endfunc
 
+== only the initializer stores to a global that lasts
+global __g_words list lasts
+func m___init_globals_1 0 void; call 1 pith_list_new_default list 0; store __g_words 1; iconst 2 0; ret 2; endfunc
+func f 0 void; load 1 __g_words; store __g_words 1; iconst 2 0; ret 2; endfunc
+> f: `store __g_words 1` sets a global that is marked as keeping its first value
+
 # --- fields
 
 == a field goes when a call can write one, unless it writes a number
@@ -139,7 +145,8 @@ optflag 7 3; iconst 99 0; ret 99; endfunc
 > f: `optflag 7 3` uses 3, which `call 6 list_clear void 1 1` can have dropped
 
 == a semaphore's release gives up a permit, not a count
-func f 1 void; param pool; load 1 pool; field 2 1 0 Semaphore slots; call 3 pith_semaphore_release void 1 2; call 4 pith_semaphore_release void 1 2; iconst 99 0; ret 99; endfunc
+func semaphore_release 1 void; param free; load 1 free; iconst 2 0; call 3 c.pith_cell_wake unknown 2 1 2; iconst 4 0; ret 4; endfunc
+func f 1 void; param pool; load 1 pool; field 2 1 0 Semaphore slots; call 3 semaphore_release void 1 2; call 4 semaphore_release void 1 2; iconst 99 0; ret 99; endfunc
 
 == another name for a borrowed value borrows it too
 func f 1 void; param xs; load 1 xs; iconst 2 0; call 3 pith_list_get_value_strict string 2 1 2; store alias 3; call 4 list_clear void 1 1; load 5 alias; call 6 pith_print_cstr void 1 5; iconst 99 0; ret 99; endfunc
@@ -198,6 +205,19 @@ func starts 0 string; strref 1 m0s0; ret 1; endfunc
 func resets 0 void; iconst 1 0; strref 2 m0s0; funcref 3 starts; call 4 pith_tls_get_or_init string 2 1 3; call 5 pith_tls_set void 2 1 2; call 6 pith_cstring_release void 1 4; iconst 99 0; ret 99; endfunc
 func f 0 void; iconst 1 0; funcref 2 starts; call 3 pith_tls_get_or_init string 2 1 2; call 4 pith_print_cstr void 1 3; call 5 resets void 0; call 6 pith_print_cstr void 1 3; iconst 99 0; ret 99; endfunc
 > f: `call 6 pith_print_cstr void 1 3` uses 3, which `call 5 resets void 0` can have dropped
+
+== a thread-local that nothing sets keeps its value until the task ends
+func starts 0 string; strref 1 m0s0; ret 1; endfunc
+func resets 0 void; iconst 1 1; strref 2 m0s0; funcref 3 starts; call 4 pith_tls_get_or_init string 2 1 3; call 5 pith_tls_set void 2 1 2; call 6 pith_cstring_release void 1 4; iconst 99 0; ret 99; endfunc
+func f 0 void; iconst 1 0; funcref 2 starts; call 3 pith_tls_get_or_init string 2 1 2; store text 3; call 4 resets void 0; load 5 text; call 6 pith_print_cstr void 1 5; iconst 99 0; ret 99; endfunc
+func g 0 void; iconst 1 1; funcref 2 starts; call 3 pith_tls_get_or_init string 2 1 2; store text 3; call 4 resets void 0; load 5 text; call 6 pith_print_cstr void 1 5; iconst 99 0; ret 99; endfunc
+> g: `load 5 text` uses text, which `call 4 resets void 0` can have dropped
+
+== a store that does not say which thread-local it sets could be to any of them
+func starts 0 string; strref 1 m0s0; ret 1; endfunc
+func resets 1 void; param slot; load 1 slot; strref 2 m0s0; call 3 pith_tls_set void 2 1 2; iconst 99 0; ret 99; endfunc
+func f 0 void; iconst 1 0; funcref 2 starts; call 3 pith_tls_get_or_init string 2 1 2; call 4 resets void 1 1; call 5 pith_print_cstr void 1 3; iconst 99 0; ret 99; endfunc
+> f: `call 5 pith_print_cstr void 1 3` uses 3, which `call 4 resets void 1 1` can have dropped
 
 == the first read of a thread-local runs its initializer
 include lists

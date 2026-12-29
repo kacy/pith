@@ -59,13 +59,22 @@ pub(super) struct SysPoller {
     kq: RawFd,
 }
 
+impl Drop for SysPoller {
+    fn drop(&mut self) {
+        // SAFETY: `open` made this descriptor and nothing else holds it.
+        unsafe { libc::close(self.kq) };
+    }
+}
+
 impl SysPoller {
-    pub(super) fn new() -> Self {
+    /// `None` when the system has no descriptor to give.
+    pub(super) fn open() -> Option<Self> {
         // SAFETY: `kqueue()` takes no arguments and returns a new fd or -1.
         let kq = unsafe { libc::kqueue() };
         if kq < 0 {
-            runtime_fatal!("kqueue failed: {}", std::io::Error::last_os_error())
+            return None;
         }
+        let poller = SysPoller { kq };
         // Prevent child processes spawned via `exec` from inheriting the kqueue fd.
         // SAFETY: `kq` is a valid fd just returned by `kqueue()`.
         unsafe {
@@ -91,14 +100,7 @@ impl SysPoller {
                 std::ptr::null(),
             )
         };
-        if rc < 0 {
-            runtime_fatal!(
-                "kevent ADD EVFILT_USER failed: {}",
-                std::io::Error::last_os_error()
-            )
-        }
-
-        SysPoller { kq }
+        (rc >= 0).then_some(poller)
     }
 
     pub(super) fn wake(&self) {

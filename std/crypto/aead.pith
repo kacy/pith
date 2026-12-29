@@ -1,50 +1,77 @@
 # std.crypto.aead - authenticated encryption helpers
 #
-# these wrappers are small runtime-backed crypto kernels used by native tls.
+# the runtime has the ciphers. this module checks what they get, and makes room for what
+# they write.
 
 import std.bytes as bytes
 import std.encoding as encoding
 
-fn check_len(data: Bytes, expected: Int, name: String) -> Bool!:
-    if data.len() != expected:
-        fail "{name} must be {expected} bytes"
-    return true
+extern "pith":
+    fn pith_aead_seal(cipher: Int, key: Bytes, nonce: Bytes, aad: Bytes, aad_len: Int, plaintext: Bytes, plaintext_len: Int, sealed: Pointer) -> Int
+    fn pith_aead_open(cipher: Int, key: Bytes, nonce: Bytes, aad: Bytes, aad_len: Int, ciphertext: Bytes, plaintext_len: Int, plaintext: Pointer) -> Int
+    fn pith_bytes_new(length: Int) -> Bytes
+
+# a cipher, with its number in the runtime and the length of its keys
+struct Cipher:
+    name: String
+    id: Int
+    key_len: Int
+
+AES_128_GCM := Cipher("aes-128-gcm", 1, 16)
+AES_256_GCM := Cipher("aes-256-gcm", 2, 32)
+CHACHA20_POLY1305 := Cipher("chacha20-poly1305", 3, 32)
+
+NONCE_LEN := 12
+TAG_LEN := 16
+
+impl Cipher:
+    # the runtime reads as many bytes as a key and a nonce of this cipher have
+    fn check(key: Bytes, nonce: Bytes) -> Bool!:
+        if key.len() != self.key_len:
+            fail "{self.name} key must be {self.key_len} bytes"
+        if nonce.len() != NONCE_LEN:
+            fail "{self.name} nonce must be {NONCE_LEN} bytes"
+        return true
+
+    fn seal(key: Bytes, nonce: Bytes, aad: Bytes, plaintext: Bytes) -> Bytes!:
+        self.check(key, nonce)!
+        sealed := unsafe pith_bytes_new(plaintext.len() + TAG_LEN)
+        if unsafe pith_aead_seal(self.id, key, nonce, aad, aad.len(), plaintext, plaintext.len(), sealed.pointer()) == 0:
+            fail "{self.name} seal failed"
+        return sealed
+
+    fn open(key: Bytes, nonce: Bytes, aad: Bytes, ciphertext: Bytes) -> Bytes!:
+        self.check(key, nonce)!
+        size := ciphertext.len() - TAG_LEN
+        if size >= 0:
+            plaintext := unsafe pith_bytes_new(size)
+            if unsafe pith_aead_open(self.id, key, nonce, aad, aad.len(), ciphertext, size, plaintext.pointer()) != 0:
+                return plaintext
+        fail "{self.name} open failed"
 
 # seal with aes-128-gcm. the result is ciphertext followed by the 16 byte tag.
 pub fn aes_128_gcm_seal(key: Bytes, nonce: Bytes, aad: Bytes, plaintext: Bytes) -> Bytes!:
-    check_len(key, 16, "aes-128-gcm key")!
-    check_len(nonce, 12, "aes-gcm nonce")!
-    return crypto_aes_128_gcm_seal(key, nonce, aad, plaintext)!
+    return AES_128_GCM.seal(key, nonce, aad, plaintext)!
 
 # open aes-128-gcm ciphertext with its tag appended.
 pub fn aes_128_gcm_open(key: Bytes, nonce: Bytes, aad: Bytes, ciphertext: Bytes) -> Bytes!:
-    check_len(key, 16, "aes-128-gcm key")!
-    check_len(nonce, 12, "aes-gcm nonce")!
-    return crypto_aes_128_gcm_open(key, nonce, aad, ciphertext)!
+    return AES_128_GCM.open(key, nonce, aad, ciphertext)!
 
 # seal with aes-256-gcm. the result is ciphertext followed by the 16 byte tag.
 pub fn aes_256_gcm_seal(key: Bytes, nonce: Bytes, aad: Bytes, plaintext: Bytes) -> Bytes!:
-    check_len(key, 32, "aes-256-gcm key")!
-    check_len(nonce, 12, "aes-gcm nonce")!
-    return crypto_aes_256_gcm_seal(key, nonce, aad, plaintext)!
+    return AES_256_GCM.seal(key, nonce, aad, plaintext)!
 
 # open aes-256-gcm ciphertext with its tag appended.
 pub fn aes_256_gcm_open(key: Bytes, nonce: Bytes, aad: Bytes, ciphertext: Bytes) -> Bytes!:
-    check_len(key, 32, "aes-256-gcm key")!
-    check_len(nonce, 12, "aes-gcm nonce")!
-    return crypto_aes_256_gcm_open(key, nonce, aad, ciphertext)!
+    return AES_256_GCM.open(key, nonce, aad, ciphertext)!
 
 # seal with chacha20-poly1305. the result is ciphertext followed by the 16 byte tag.
 pub fn chacha20_poly1305_seal(key: Bytes, nonce: Bytes, aad: Bytes, plaintext: Bytes) -> Bytes!:
-    check_len(key, 32, "chacha20-poly1305 key")!
-    check_len(nonce, 12, "chacha20-poly1305 nonce")!
-    return crypto_chacha20_poly1305_seal(key, nonce, aad, plaintext)!
+    return CHACHA20_POLY1305.seal(key, nonce, aad, plaintext)!
 
 # open chacha20-poly1305 ciphertext with its tag appended.
 pub fn chacha20_poly1305_open(key: Bytes, nonce: Bytes, aad: Bytes, ciphertext: Bytes) -> Bytes!:
-    check_len(key, 32, "chacha20-poly1305 key")!
-    check_len(nonce, 12, "chacha20-poly1305 nonce")!
-    return crypto_chacha20_poly1305_open(key, nonce, aad, ciphertext)!
+    return CHACHA20_POLY1305.open(key, nonce, aad, ciphertext)!
 
 test "aes-128-gcm matches the empty nist vector":
     key := encoding.from_hex("00000000000000000000000000000000")!
@@ -75,3 +102,11 @@ test "chacha20-poly1305 round trips and rejects bad tags":
 test "aead wrappers reject invalid lengths":
     assert(aes_128_gcm_seal(bytes.empty(), bytes.empty(), bytes.empty(), bytes.empty()).is_err)
     assert(chacha20_poly1305_seal(bytes.empty(), bytes.empty(), bytes.empty(), bytes.empty()).is_err)
+
+test "a ciphertext that is shorter than a tag does not open":
+    key := encoding.from_hex("00000000000000000000000000000000")!
+    nonce := encoding.from_hex("000000000000000000000000")!
+    for size in 0..16:
+        short := bytes.from_string_utf8("0123456789abcdef").slice(0, size)
+        opened := aes_128_gcm_open(key, nonce, bytes.empty(), short)
+        assert(opened.is_err and opened.err == "aes-128-gcm open failed")

@@ -494,17 +494,27 @@ pub(crate) fn num_workers() -> usize {
 /// how many worker threads to run: `available_parallelism`, at least 1.
 /// `PITH_GREEN_WORKERS` overrides it with a positive count. the tests and
 /// benchmarks use it to put many tasks on one worker.
+///
+/// a worker's poller holds two descriptors, so a process that may open only a few
+/// gets fewer workers, and at least three quarters of them stay the program's own.
 fn worker_count() -> usize {
-    if let Ok(raw) = std::env::var("PITH_GREEN_WORKERS") {
-        if let Ok(n) = raw.trim().parse::<usize>() {
-            if n >= 1 {
-                return n;
-            }
-        }
+    let wanted = std::env::var("PITH_GREEN_WORKERS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .or_else(|| std::thread::available_parallelism().ok().map(|n| n.get()))
+        .unwrap_or(1);
+    wanted.min(descriptor_limit() / 8).max(1)
+}
+
+/// how many descriptors this process may have open.
+fn descriptor_limit() -> usize {
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: `getrlimit` fills a local.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return usize::MAX;
     }
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
+    usize::try_from(limit.rlim_cur).unwrap_or(usize::MAX)
 }
 
 /// start worker thread `index` on demand. the cycle-collector slot is created

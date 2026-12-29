@@ -401,6 +401,7 @@ as a zero. `float4` and `float8` columns arrive as a `Float`.
 ## Related reading
 
 - [Values and functions](book/values.md): numbers and strings from the start.
+- [Arrays of a fixed length](arrays.md): a row of numbers without a list.
 - [Databases](db.md): reading rows, and transactions.
 - `examples/money.pith`: the same bill, in `Float` and in `Decimal`.
 - `examples/overflow_wrapping.pith`: a hash, a random number generator, and checking a sum

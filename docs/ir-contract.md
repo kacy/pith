@@ -360,6 +360,8 @@ array_field REG OBJ OFFSET BYTES
                             REG = the address of an array of BYTES bytes that is
                             OFFSET bytes into the struct OBJ. it is good for as
                             long as something has a count of the struct.
+                            the front end keeps a word for each field, which is
+                            0 for an array, and puts the arrays after those.
 array_at REG SIZE A I COUNT MISS
                             REG = the address of the array that is element I of
                             array A. the elements have SIZE bytes, and COUNT is

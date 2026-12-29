@@ -1404,7 +1404,7 @@ error[E276]: 'messages' is guarded, and this returns its value out of the block,
 
 `E300` to `E308` and `E310` to `E312` are lint warnings reported by `pith lint`.
 `pith lint` exits non-zero when any warning is reported, though warnings do not
-block `pith build` or `pith run`. `E309` and `E313` to `E329` are hard checker
+block `pith build` or `pith run`. `E309` and `E313` to `E331` are hard checker
 errors emitted during `pith check` / `build` / `run` / `test` (`E309` is also
 reported by `pith lint`).
 
@@ -2038,3 +2038,61 @@ pith runtime error: read of a value that does not exist: a global that has no va
 ```
 
 A number reads as 0 there, and a string, a collection or an optional as empty.
+
+### E330: an array where none can go
+
+An `Array[T, N]` holds numbers, `Bool` or other arrays, and `N` is a number that you write
+out, from 1 up:
+
+```
+error[E330]: an array holds numbers, Bool or other arrays, and not String
+  2 |     names: Array[String, 2] := ["ada", "grace"]
+                 ^
+  fix: use a list
+```
+
+A variable, a parameter, a return value, a field, a global and another array can hold an
+array. Everything else reports here: a list, a map, a tuple, an optional, a result, a
+channel, an enum variant, a `threadlocal`, a type parameter, a method of an interface, a
+function that you use as a value, the subject of a `match`, the result of `main` and a
+variable that a closure captures.
+
+```
+error[E330]: only a variable, a field or another array can hold an array, and this is List[Array[Int, 2]]
+  3 |     rows := [a]
+                  ^
+  fix: use a list, which `to_list()` makes from an array, or a struct that holds the array
+```
+
+A struct can go anywhere, so one with the array as its field is the usual way out:
+
+```pith
+struct Row:
+    cells: Array[Int, 2]
+
+fn main():
+    rows := [Row([1, 2]), Row([3, 4])]
+    print("{rows[1].cells[0]}")
+```
+
+An array has at most 64 KiB, and the arrays that a function has in its variables at most
+256 KiB together. `pith build` finds a function with more, and `pith check` doesn't:
+
+```
+app.pith:8: error[E330]: the arrays in `resample` take more than 262144 bytes of its frame
+  fix: use lists, or put the arrays in a struct
+```
+
+[Arrays of a fixed length](arrays.md) has more about the type.
+
+### E331: an index outside of an array
+
+The index is a number in the source, and the array is too short for it:
+
+```
+error[E331]: index 3 is outside Array[Int, 3], whose last index is 2
+  3 |     print("{a[3]}")
+                    ^
+```
+
+An index that is only known when the program runs is looked at then, as for a list.

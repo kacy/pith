@@ -1258,8 +1258,37 @@ fn register_module_type_name(name: String, tid: Int):
     register_type_name(name, tid)
     register_qualified_type_name(current_checker_module_path, name, tid)
 
+# the emitter builds the default of a field inside each function that leaves the field out. a
+# default that binds a name becomes a call of a closure, which keeps the name apart from the
+# locals of those functions.
+fn give_default_a_function(field_idx: Int):
+    field := get_node(field_idx)
+    if field.kind != "field" or field.children.len() < 2 or not binds_a_name(field.children[1]):
+        return
+    type_idx := field.children[0]
+    value := field.children[1]
+    at := get_node(value)
+    returns := add_node("returns", "", [type_idx], at.line, at.col)
+    body := add_node("body", "", [value], at.line, at.col)
+    closure := add_node("lambda", "", [returns, body], at.line, at.col)
+    call := add_node("call", "", [closure], at.line, at.col)
+    rewrite_node(field_idx, field.value, [type_idx, call])
+
+fn binds_a_name(idx: Int) -> Bool:
+    node := get_node(idx)
+    if node.kind == "lambda":
+        return false
+    if node.kind == "binding" or node.kind == "pat_binding" or node.kind == "select_recv_arm":
+        return true
+    for child in node.children:
+        if binds_a_name(child):
+            return true
+    return false
+
 fn register_struct_declaration(node_idx: Int, node: Node):
     name := node.value
+    for child in node.children:
+        give_default_a_function(child)
     if is_reserved_type_name(name):
         report_error_at(node_idx, "E250", "'" + name + "' is a builtin type name and cannot be used as a struct name")
         return

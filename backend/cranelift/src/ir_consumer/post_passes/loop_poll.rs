@@ -25,6 +25,9 @@
 //! `MAX_LOOP_INSTS` instructions run between two polls, well under a tenth of
 //! a millisecond against a time slice of ten. A loop that calls anything keeps
 //! its poll on every pass, because one pass can then take any amount of time.
+//!
+//! A loop that `small_loops` took the polls from gets its test moved in the same way.
+//! It runs as one batch, and leaves from `batch_done` without a poll.
 
 use cranelift::codegen::cursor::{Cursor, FuncCursor};
 use cranelift::codegen::dominator_tree::DominatorTree;
@@ -38,9 +41,9 @@ use cranelift::codegen::ir::{
 use cranelift::codegen::loop_analysis::{Loop, LoopAnalysis};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use super::counted_loop::{copy_inst, decode_bool_cmp, match_affine_iv, value_def_block};
+use super::counted_loop::{Flow, copy_inst, decode_bool_cmp, match_affine_iv, value_def_block};
 use super::loop_hoist::{function_trivial_copies, is_pure};
-use super::stack_slot_elim;
+use super::{small_loops, stack_slot_elim};
 
 /// Passes between two polls.
 const BATCH: i64 = 512;
@@ -53,7 +56,7 @@ const MAX_LOOP_INSTS: usize = 256;
 const MAX_UNROLL4_BODY_INSTS: usize = 16;
 
 /// One safepoint: `brif flag, call_block, cont`.
-struct Poll {
+pub(super) struct Poll {
     branch: Inst,
     /// The doorbell's address, the `global_value` the flag was loaded from.
     addr: Inst,
@@ -67,7 +70,7 @@ struct Poll {
 
 /// The safepoint `block` ends in, in the shape `emit_preempt_safepoint` gives
 /// it.
-fn poll_at_end(func: &Function, yield_idx: u32, block: Block) -> Option<Poll> {
+pub(super) fn poll_at_end(func: &Function, yield_idx: u32, block: Block) -> Option<Poll> {
     let branch = func.layout.last_inst(block)?;
     let InstructionData::Brif { blocks, .. } = func.dfg.insts[branch] else {
         return None;
@@ -128,6 +131,41 @@ fn poll_at_end(func: &Function, yield_idx: u32, block: Block) -> Option<Poll> {
     })
 }
 
+/// End `block` with a copy of a safepoint, which goes on to `next`.
+pub(super) fn append_poll(func: &mut Function, of: &Poll, block: Block, next: Block) {
+    let call_block = func.dfg.make_block();
+    func.layout.insert_block_after(call_block, next);
+    func.layout.set_cold(call_block);
+    let none = HashMap::new();
+    let addr = append_copy(func, of.addr, block, &none);
+    let addr = func.dfg.first_result(addr);
+    let mut cur = FuncCursor::new(func).at_bottom(block);
+    let flag = cur.ins().load(types::I32, MemFlags::new(), addr, 0);
+    let requested = cur.ins().icmp_imm(IntCC::NotEqual, flag, 0);
+    cur.ins().brif(requested, call_block, &[], next, &[]);
+    append_copy(func, of.call, call_block, &none);
+    FuncCursor::new(func)
+        .at_bottom(call_block)
+        .ins()
+        .jump(next, &[]);
+}
+
+/// Let the block that ends in a safepoint go straight on.
+pub(super) fn remove_poll(func: &mut Function, poll: &Poll) {
+    FuncCursor::new(func)
+        .at_inst(poll.branch)
+        .ins()
+        .jump(poll.cont, &[]);
+    // a load may trap, so an unused one would still run
+    for inst in [poll.branch, poll.test, poll.load] {
+        func.layout.remove_inst(inst);
+    }
+    while let Some(inst) = func.layout.last_inst(poll.call_block) {
+        func.layout.remove_inst(inst);
+    }
+    func.layout.remove_block(poll.call_block);
+}
+
 fn is_yield_call(func: &Function, yield_idx: u32, inst: Inst) -> bool {
     let InstructionData::Call { func_ref, .. } = func.dfg.insts[inst] else {
         return false;
@@ -151,6 +189,7 @@ struct Counted {
     /// Which arm of the header's branch leaves the loop.
     leave_arm: usize,
     blocks: Vec<Block>,
+    /// None for a small loop.
     polls: Vec<Poll>,
 }
 
@@ -225,6 +264,7 @@ fn counted(
     blocks: &[Block],
     copies: &HashMap<Value, Value>,
     yield_idx: u32,
+    small: &HashSet<Block>,
 ) -> Option<Counted> {
     let header = loops.loop_header(lp);
     let entry = entry_edge(func, cfg, loops, lp)?;
@@ -298,7 +338,7 @@ fn counted(
         .iter()
         .flat_map(|&b| func.layout.block_insts(b))
         .filter(|&inst| func.dfg.insts[inst].opcode().is_call());
-    if polls.is_empty()
+    if (polls.is_empty() && !small.contains(&header))
         || insts > MAX_LOOP_INSTS
         || !calls
             .into_iter()
@@ -353,9 +393,6 @@ fn split(func: &mut Function, lp: &Counted) -> SplitBatch {
     let (outer, outer_params) = block_like(func, &params);
     let (latch, latch_params) = block_like(func, &params);
     let (batch_done, done_params) = block_like(func, &params);
-    let poll = func.dfg.make_block();
-    let call_block = func.dfg.make_block();
-    let next_batch = func.dfg.make_block();
 
     // every way into the header now goes through `outer` or `latch`
     let retarget = |func: &mut Function, branch: Inst, arm: usize, to: Block| {
@@ -385,13 +422,17 @@ fn split(func: &mut Function, lp: &Counted) -> SplitBatch {
     func.layout.insert_block(outer, lp.header);
     let mut cur = FuncCursor::new(func).at_bottom(outer);
     let from = outer_params[lp.iv_idx];
-    // `from + BATCH` can wrap, and `from` can already be past the bound: both
-    // leave `bound` itself, which the test then handles as it always did
-    let ahead = cur.ins().iadd_imm(from, BATCH);
-    let no_wrap = cur.ins().icmp(IntCC::SignedGreaterThan, ahead, from);
-    let short = cur.ins().icmp(IntCC::SignedLessThan, ahead, lp.bound);
-    let both = cur.ins().band(no_wrap, short);
-    let stop = cur.ins().select(both, ahead, lp.bound);
+    let stop = if lp.polls.is_empty() {
+        lp.bound
+    } else {
+        // `from + BATCH` can wrap, and `from` can already be past the bound: both
+        // leave `bound` itself, which the test then handles as it always did
+        let ahead = cur.ins().iadd_imm(from, BATCH);
+        let no_wrap = cur.ins().icmp(IntCC::SignedGreaterThan, ahead, from);
+        let short = cur.ins().icmp(IntCC::SignedLessThan, ahead, lp.bound);
+        let both = cur.ins().band(no_wrap, short);
+        cur.ins().select(both, ahead, lp.bound)
+    };
     let header_test = |func: &mut Function, block: Block, now: &[Value]| {
         let mut cur = FuncCursor::new(func).at_bottom(block);
         let done = cur
@@ -419,12 +460,8 @@ fn split(func: &mut Function, lp: &Counted) -> SplitBatch {
         .jump(body, &body_args);
     func.layout.remove_inst(lp.branch);
 
-    let mut last = lp.header;
-    for block in [latch, batch_done, poll, next_batch, call_block] {
-        func.layout.insert_block_after(block, last);
-        last = block;
-    }
-    func.layout.set_cold(call_block);
+    func.layout.insert_block_after(latch, lp.header);
+    func.layout.insert_block_after(batch_done, latch);
     header_test(func, latch, &latch_params);
 
     // `batch_done` stands in for the header on the way out
@@ -444,12 +481,27 @@ fn split(func: &mut Function, lp: &Counted) -> SplitBatch {
         .map(|a| a.map_value(new))
         .collect();
     let mut cur = FuncCursor::new(func).at_bottom(batch_done);
-    let more = cur.ins().icmp(
-        IntCC::SignedLessThan,
-        done_params[lp.iv_idx],
-        lp.bound,
-    );
-    cur.ins().brif(more, poll, &[], exit, &exit_args);
+    if let Some(old) = lp.polls.first() {
+        // the safepoint, moved out here
+        let more = cur.ins().icmp(
+            IntCC::SignedLessThan,
+            done_params[lp.iv_idx],
+            lp.bound,
+        );
+        let poll = cur.func.dfg.make_block();
+        let next_batch = cur.func.dfg.make_block();
+        cur.ins().brif(more, poll, &[], exit, &exit_args);
+        func.layout.insert_block_after(poll, batch_done);
+        func.layout.insert_block_after(next_batch, poll);
+        append_poll(func, old, poll, next_batch);
+        FuncCursor::new(func)
+            .at_bottom(next_batch)
+            .ins()
+            .jump(outer, &as_args(&done_params));
+    } else {
+        cur.ins().jump(exit, &exit_args);
+    }
+    // the rest is ours, or holds no value of the header
     let ours = [outer, latch, batch_done];
     let outside: Vec<Block> = func
         .layout
@@ -463,39 +515,8 @@ fn split(func: &mut Function, lp: &Counted) -> SplitBatch {
         }
     }
 
-    // the safepoint itself, moved out here
-    let old = &lp.polls[0];
-    let none = HashMap::new();
-    let addr = append_copy(func, old.addr, poll, &none);
-    let addr = func.dfg.first_result(addr);
-    let mut cur = FuncCursor::new(func).at_bottom(poll);
-    let flag = cur.ins().load(types::I32, MemFlags::new(), addr, 0);
-    let requested = cur.ins().icmp_imm(IntCC::NotEqual, flag, 0);
-    cur.ins()
-        .brif(requested, call_block, &[], next_batch, &[]);
-    append_copy(func, old.call, call_block, &none);
-    FuncCursor::new(func)
-        .at_bottom(call_block)
-        .ins()
-        .jump(next_batch, &[]);
-    FuncCursor::new(func)
-        .at_bottom(next_batch)
-        .ins()
-        .jump(outer, &as_args(&done_params));
-
     for old in &lp.polls {
-        FuncCursor::new(func)
-            .at_inst(old.branch)
-            .ins()
-            .jump(old.cont, &[]);
-        // a load may trap, so an unused one would still run
-        for inst in [old.branch, old.test, old.load] {
-            func.layout.remove_inst(inst);
-        }
-        while let Some(inst) = func.layout.last_inst(old.call_block) {
-            func.layout.remove_inst(inst);
-        }
-        func.layout.remove_block(old.call_block);
+        remove_poll(func, old);
     }
     SplitBatch {
         outer,
@@ -887,20 +908,33 @@ fn unroll4_pure_inner(func: &mut Function, batch: &SplitBatch) {
     }
 }
 
-/// Batch the safepoints of every innermost counted loop in `func` that calls
-/// nothing. `yield_idx` is the module index of `pith_green_maybe_yield`.
-/// Returns whether anything changed.
+/// Drop the safepoints of small loops, and batch those of every innermost counted loop
+/// in `func` that calls nothing. `yield_idx` is the module index of
+/// `pith_green_maybe_yield`. Returns whether anything changed.
 pub(crate) fn batch_loop_polls(func: &mut Function, yield_idx: u32) -> bool {
     func.dfg.resolve_all_aliases();
-    let cfg = ControlFlowGraph::with_function(func);
-    let domtree = DominatorTree::with_function(func, &cfg);
+    let mut cfg = ControlFlowGraph::with_function(func);
+    let mut domtree = DominatorTree::with_function(func, &cfg);
     let mut loops = LoopAnalysis::new();
     loops.compute(func, &cfg, &domtree);
     if loops.loops().next().is_none() {
         return false;
     }
-    let rpo: Vec<Block> = domtree.cfg_rpo().copied().collect();
-    let copies = function_trivial_copies(func, &cfg, &domtree, &rpo);
+    let mut rpo: Vec<Block> = domtree.cfg_rpo().copied().collect();
+    let mut copies = function_trivial_copies(func, &cfg, &domtree, &rpo);
+    let flow = Flow {
+        cfg: &cfg,
+        domtree: &domtree,
+        loops: &loops,
+    };
+    let small = small_loops::drop_polls(func, flow, &copies, yield_idx);
+    if !small.is_empty() {
+        cfg.compute(func);
+        domtree.compute(func, &cfg);
+        loops.compute(func, &cfg, &domtree);
+        rpo = domtree.cfg_rpo().copied().collect();
+        copies = function_trivial_copies(func, &cfg, &domtree, &rpo);
+    }
     // loops that hold no other loop share no block, so each split leaves what
     // the analysis says about the rest right. The last loop goes first: a split
     // renames what the code after it reads, the bound of a later loop included,
@@ -922,20 +956,21 @@ pub(crate) fn batch_loop_polls(func: &mut Function, yield_idx: u32) -> bool {
                 .copied()
                 .filter(|&b| loops.is_in_loop(b, lp))
                 .collect();
-            counted(func, &cfg, &domtree, &loops, lp, &blocks, &copies, yield_idx)
+            counted(func, &cfg, &domtree, &loops, lp, &blocks, &copies, yield_idx, &small)
         })
         .collect();
     let mut batches: Vec<SplitBatch> = Vec::with_capacity(found.len());
     for lp in found.iter().rev() {
         batches.push(split(func, lp));
     }
-    if !batches.is_empty() {
+    let is_changed = !batches.is_empty() || !small.is_empty();
+    if is_changed {
         stack_slot_elim::merge_single_pred_jumps(func);
         for batch in &batches {
             unroll4_pure_inner(func, batch);
         }
     }
-    !batches.is_empty()
+    is_changed
 }
 
 #[cfg(test)]

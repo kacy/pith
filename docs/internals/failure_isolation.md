@@ -37,7 +37,7 @@ never stops the process on its own.
 | `substring` cutting a character in half | `report_split` in `strings/mod.rs` |
 | A `String` too long to allocate (`repeat`, `pad_left`, `pad_right`, `random_string`, the padding of `{x:>10}`) | `pith_string_new` in `strings/mod.rs`, through `fail_static`. A length that isn't an `Int` is an integer overflow in `std/runtime/text.pith` |
 | `ByteBuffer` capacity allocation failure | Recoverable failure via `fail_static`, caught by `isolate_call` |
-| `WaitGroup` counter overflow | Recoverable failure via `fail_static`, caught by `isolate_call` |
+| `WaitGroup` counter overflow | An integer overflow in `std/runtime/sync.pith` |
 
 The other `exit(1)` sites in the runtime stay as they are: general allocator
 OOM outside those fallible paths, an invalid layout, a call the compiler could

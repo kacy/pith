@@ -1,0 +1,96 @@
+# a global that nothing in the program assigns keeps its first value, so a
+# binding and an argument borrow it. one that is assigned anywhere, here or in
+# another module, still gets a count of its own for as long as it is in use:
+# every `drop` below has to come after the last read.
+
+from settled_globals_store import Token, kept, read_swapped, swapped, token
+
+struct Pool:
+    names: List[String]
+    mut last: Token?
+
+threadlocal mut pool: Pool := Pool([], none)
+threadlocal mut mine: Token := token("mine")
+threadlocal mut mine_swapped: Token := token("mine swapped")
+mut table: Map[String, List[Int]] := {}
+mut settled: Token := token("settled")
+mut replaced: Token := token("replaced")
+
+struct Holder:
+    token: Token
+
+fn add(p: Pool, name: String) -> Int:
+    p.names.push(name)
+    return p.names.len()
+
+# borrowed across calls and a loop
+fn fill(count: Int) -> Int:
+    p := pool
+    for i in 0..count:
+        add(p, "name {i}")
+        add(pool, "again {i}")
+    return p.names.len()
+
+# what keeps the value takes a count
+fn returned() -> Token:
+    t := settled
+    return t
+
+fn held() -> Holder:
+    t := mine
+    return Holder(t)
+
+fn captured() -> fn() -> String:
+    t := settled
+    return fn() -> String => t.name
+
+fn rebound() -> String:
+    t := settled
+    mut other := t
+    other = token("rebound")
+    return "{t.name} {other.name}"
+
+# takes over the memory of anything that was freed too early
+struct Filler:
+    name: String
+
+fn fill_memory() -> Int:
+    made := [Filler("filler" + "!"), Filler("another filler" + "!"), Filler("the last filler" + "!")]
+    return made.len()
+
+# the callee or the block replaces these while they are in use
+fn replace_and_read(t: Token) -> String:
+    replaced = token("replaced again")
+    return "{fill_memory()} {t.name}"
+
+fn swap_and_read(t: Token) -> String:
+    swapped = token("store swapped again")
+    return "{fill_memory()} {t.name} {read_swapped()}"
+
+fn bound_and_replaced() -> String:
+    t := mine_swapped
+    mine_swapped = token("mine swapped again")
+    return "{fill_memory()} {t.name} {mine_swapped.name}"
+
+fn main() -> Int!:
+    print("{fill(3)} {fill(1)}")
+    for _ in 0..3:
+        returned()
+        held()
+    f := captured()
+    print("{f()} {rebound()}")
+    print("{returned().name} {held().token.name} {kept.name}")
+
+    print(replace_and_read(replaced))
+    print(swap_and_read(swapped))
+    print(bound_and_replaced())
+
+    rows := table
+    rows["a"] = [1, 2]
+    for key, values in table:
+        rows["a"].push(values.len())
+        print("{key} {table["a"].len()}")
+        break
+
+    print("{mine.name} {settled.name} {fill(0)}")
+    return 0

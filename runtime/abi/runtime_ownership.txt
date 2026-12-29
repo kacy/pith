@@ -177,38 +177,6 @@ bytes_concat|b,b|own|bytes/ops.rs:252|with an empty side, returns the other argu
 bytes_eq|b,b|-|-|
 crypto_constant_time_eq|b,b|-|-|
 secure_random_bytes|-|own|-|fresh Bytes, or 0 when the random source fails
-crypto_x25519_keygen||-|crypto.rs:262|returns a registry-tracked key handle (Box, not refcounted); freed by crypto_x25519_close
-crypto_p256_keygen||-|crypto.rs:269|uncounted key handle, as x25519_keygen
-crypto_p384_keygen||-|crypto.rs:275|uncounted key handle, as x25519_keygen
-crypto_x25519_public_key|-|own|-|arg is an uncounted key handle; result is a fresh Bytes copy of the public key
-crypto_x25519_shared_secret|-,b|own|crypto.rs:287|key handle is uncounted (its private key is taken, single use); peer key Bytes borrowed; fresh Bytes result or 0
-crypto_x25519_close|-|-|crypto.rs:300|frees the uncounted key handle (unregister + Box drop)
-crypto_aes_128_gcm_seal|b,b,b,b|own|-|all Bytes borrowed (copied before sealing); fresh Bytes or 0
-crypto_aes_128_gcm_open|b,b,b,b|own|-|all Bytes borrowed; fresh Bytes or 0
-crypto_aes_256_gcm_seal|b,b,b,b|own|-|all Bytes borrowed; fresh Bytes or 0
-crypto_aes_256_gcm_open|b,b,b,b|own|-|all Bytes borrowed; fresh Bytes or 0
-crypto_chacha20_poly1305_seal|b,b,b,b|own|-|all Bytes borrowed; fresh Bytes or 0
-crypto_chacha20_poly1305_open|b,b,b,b|own|-|all Bytes borrowed; fresh Bytes or 0
-crypto_verify_ed25519|b,b,b|-|-|
-crypto_verify_ecdsa_p256_sha256_asn1|b,b,b|-|-|
-crypto_verify_ecdsa_p256_sha384_asn1|b,b,b|-|-|
-crypto_verify_ecdsa_p384_sha384_asn1|b,b,b|-|-|
-crypto_verify_rsa_pkcs1_sha256|b,b,b|-|-|
-crypto_verify_rsa_pkcs1_sha384|b,b,b|-|-|
-crypto_verify_rsa_pss_sha256|b,b,b|-|-|
-crypto_sign_rsa_pss_sha256_pkcs8|b,b|own|-|fresh Bytes or 0
-crypto_sign_rsa_pkcs1_sha256_pkcs8|b,b|own|-|fresh Bytes or 0
-crypto_sign_ed25519_pkcs8|b,b|own|-|fresh Bytes or 0
-crypto_sign_ecdsa_p256_sha256_pkcs8|b,b|own|-|fresh Bytes or 0
-crypto_sign_ecdsa_p256_sha256_asn1_pkcs8|b,b|own|-|fresh Bytes or 0
-crypto_sign_rsa_pss_sha384_pkcs8|b,b|own|-|fresh Bytes or 0
-crypto_sign_rsa_pss_sha512_pkcs8|b,b|own|-|fresh Bytes or 0
-crypto_sign_rsa_pkcs1_sha384_pkcs8|b,b|own|-|fresh Bytes or 0
-crypto_sign_rsa_pkcs1_sha512_pkcs8|b,b|own|-|fresh Bytes or 0
-crypto_sign_ecdsa_p384_sha384_asn1_pkcs8|b,b|own|-|fresh Bytes or 0
-crypto_verify_rsa_pss_sha384|b,b,b|-|-|
-crypto_verify_rsa_pss_sha512|b,b,b|-|-|
-crypto_verify_rsa_pkcs1_sha512|b,b,b|-|-|
 pith_json_float_bits|-,-,-|-|-|raw pointer plus span; returns f64 bits
 byte_buffer_new||-|bytes/buffer.rs:70|ByteBuffer is a single-owner, uncounted handle (no refcount field)
 byte_buffer_with_capacity|-|-|bytes/buffer.rs:80|uncounted ByteBuffer handle
@@ -263,17 +231,12 @@ pith_cstring_byte_at_strict|b,-|-|-|an index out of range is a runtime error
 pith_cstring_len|b|-|-|
 pith_bytes_read_word|b,-,-|-|-|
 Mutex||own|-|fresh mutex with header refs=1 (sync handle; released by pith_sync_release)
-WaitGroup||own|-|fresh waitgroup, refs=1
-Semaphore|-|own|-|fresh semaphore, refs=1
-pith_mutex_lock|b|-|concurrency/mutex.rs:202|same symbol as key lock
+WaitGroup||own|-|fresh waitgroup, an atomic cell, refs=1
+Semaphore|-|own|-|fresh semaphore, an atomic cell, refs=1
+pith_mutex_lock|b|-|concurrency/mutex.rs:126|same symbol as key lock
 pith_mutex_unlock|b|-|-|same symbol as key unlock
-pith_waitgroup_add|b,-|-|-|same symbol as key add
-pith_waitgroup_done|b|-|-|same symbol as key done
-pith_waitgroup_wait|b|-|concurrency/waitgroup.rs:212|same symbol as key wait
-pith_semaphore_acquire|b|-|concurrency/semaphore.rs:174|same symbol as key acquire
-pith_semaphore_release|b|-|-|permit release, not a refcount release
-pith_sync_retain|b|-|concurrency/sync_handle.rs:174|RETAIN: adds one count to arg 0 (mutex, waitgroup, semaphore or atomic int); garbage handles ignored
-pith_sync_release|c|-|concurrency/sync_handle.rs:184|RELEASE: drops one count; the last frees (concurrency/sync_handle.rs); garbage handles ignored
+pith_sync_retain|b|-|concurrency/sync_handle.rs:120|RETAIN: adds one count to arg 0 (mutex, waitgroup, semaphore or atomic int); garbage handles ignored
+pith_sync_release|c|-|concurrency/sync_handle.rs:130|RELEASE: drops one count; the last frees (concurrency/sync_handle.rs); garbage handles ignored
 AtomicInt|-|own|-|fresh atomic cell, refs=1 (concurrency/atomic_int.rs)
 pith_atomic_int_get|b|-|-|
 pith_atomic_int_set|b,-|-|-|
@@ -354,15 +317,15 @@ pith_map_contains_cstr_buf|b,-|-|collections/map/ops_str.rs:362|borrowed map and
 pith_map_get_ikey_opt_pair|b,-|pair:borrow:0|collections/map/ops_int.rs:166|(1, stored value) or (0,0), not retained
 map_get_strict|b,b|borrow:0|collections/map/ops_str.rs:195|stored word, not retained; exits on miss
 map_get_ikey_strict|b,-|borrow:0|collections/map/ops_int.rs:177|stored word, not retained; exits on miss
-map_upsert_add|b,b,-|-|collections/map/fused.rs:120|int-valued maps only (exits on heap-valued); returns new int
-map_upsert_add_ikey|b,-,-|-|collections/map/fused.rs:148|int-valued maps only; returns new int
-map_upsert_add_bkey|b,b,-|-|collections/map/fused.rs:168|bytes key borrowed for the call; int result
-map_try_upsert_add|b,b,-|-|collections/map/fused.rs:206|int-valued maps only; returns 1 on hit, 0 on miss without modifying map
-map_try_upsert_add_ikey|b,-,-|-|collections/map/fused.rs:231|int-valued maps only; returns 1 on hit, 0 on miss without modifying map
-map_try_upsert_add_bkey|b,b,-|-|collections/map/fused.rs:250|bytes key borrowed for the call; returns 1 on hit, 0 on miss
-map_add_or_insert|b,b,-,-|-|collections/map/fused.rs:287|int-valued maps only (exits on heap-valued); returns new int
-map_add_or_insert_ikey|b,-,-,-|-|collections/map/fused.rs:319|int-valued maps only; returns new int
-map_add_or_insert_bkey|b,b,-,-|-|collections/map/fused.rs:342|bytes key borrowed for the call; int result
+map_upsert_add|b,b,-|-|collections/map/fused.rs:215|int-valued maps only (exits on heap-valued); returns new int
+map_upsert_add_ikey|b,-,-|-|collections/map/fused.rs:254|int-valued maps only; returns new int
+map_upsert_add_bkey|b,b,-|-|collections/map/fused.rs:286|bytes key borrowed for the call; int result
+map_try_upsert_add|b,b,-|-|collections/map/fused.rs:333|int-valued maps only; returns 1 on hit, 0 on miss without modifying map
+map_try_upsert_add_ikey|b,-,-|-|collections/map/fused.rs:369|int-valued maps only; returns 1 on hit, 0 on miss without modifying map
+map_try_upsert_add_bkey|b,b,-|-|collections/map/fused.rs:400|bytes key borrowed for the call; returns 1 on hit, 0 on miss
+map_add_or_insert|b,b,-,-|-|collections/map/fused.rs:446|int-valued maps only (exits on heap-valued); returns new int
+map_add_or_insert_ikey|b,-,-,-|-|collections/map/fused.rs:494|int-valued maps only; returns new int
+map_add_or_insert_bkey|b,b,-,-|-|collections/map/fused.rs:534|bytes key borrowed for the call; int result
 map_get_default|b,b,b|borrow:0|collections/map/ops_str.rs:237|hit: stored value not retained; miss returns arg 2 unchanged (borrow:2)
 map_get_default_ikey|b,-,b|borrow:0|collections/map/ops_int.rs:131|hit: stored value not retained; miss returns arg 2 unchanged (borrow:2)
 contains_key|b,b|-|-|

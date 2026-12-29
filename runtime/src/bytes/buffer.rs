@@ -52,6 +52,25 @@ unsafe fn with_byte_buffer_mut<R>(
     unsafe { crate::handle_registry::with_handle_mut::<PithByteBuffer, R>(handle as *const (), f) }
 }
 
+/// The buffer behind `handle` when it has `room` bytes past its end, for a writer
+/// that leaves every other case to a function out of line. It reports nothing,
+/// so a caller that finds the buffer makes no call and needs no stack frame.
+///
+/// # Safety
+/// `handle` must be a valid `PithByteBuffer` handle or garbage, and not
+/// concurrently accessed while the result is in use.
+#[inline(always)]
+unsafe fn buffer_with_room<'a>(handle: i64, room: usize) -> Option<&'a mut PithByteBuffer> {
+    let borrow = |buffer: *const PithByteBuffer| {
+        // SAFETY: Validated, and the caller guarantees exclusive access.
+        unsafe { &mut *(buffer as *mut PithByteBuffer) }
+    };
+    let (ptr, op) = (handle as *const (), crate::quarantine::Op::Use);
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { crate::handle_registry::with_handle_ptr_mode::<_, false, _>(ptr, op, borrow) }
+        .filter(|buffer| buffer.data.cap - buffer.data.len >= room)
+}
+
 /// Validate `handle` as a `PithByteBuffer` and borrow it read-only for the duration of `f`.
 #[inline(always)]
 unsafe fn with_byte_buffer_ref<R>(
@@ -348,6 +367,16 @@ fn eight_digits(n: u64) -> u64 {
     ZEROS + (tens | ((pairs - 10 * tens) << 8))
 }
 
+/// The four decimal digits of `n`, most significant first in memory, for
+/// `n < 10_000`: the last two steps of `eight_digits`.
+#[inline(always)]
+fn four_digits(n: u32) -> u32 {
+    let hundreds = (n * 5_243) >> 19;
+    let pairs = hundreds | (n - 100 * hundreds) << 16;
+    let tens = ((pairs * 103) >> 10) & 0x000f_000f;
+    0x3030_3030 + (tens | (pairs - 10 * tens) << 8)
+}
+
 /// Append `value` in base 10 and return how many bytes that took.
 #[inline(always)]
 fn append_int_to_buf(buffer: &mut PithByteBuffer, value: i64) -> usize {
@@ -409,6 +438,29 @@ fn reserve_spare(buffer: &mut PithByteBuffer, more: usize) {
 /// handle must be a valid PithByteBuffer or garbage.
 #[no_mangle]
 pub unsafe extern "C" fn pith_byte_buffer_write_int(handle: i64, value: i64) -> ResultPair {
+    if value as u64 >= 10_000 {
+        // SAFETY: Preconditions forwarded from caller.
+        return unsafe { write_int_slow(handle, value) };
+    }
+    // SAFETY: Preconditions forwarded from caller.
+    let Some(buffer) = (unsafe { buffer_with_room(handle, 4) }) else {
+        // SAFETY: as above.
+        return unsafe { write_int_slow(handle, value) };
+    };
+    let digits = four_digits(value as u32);
+    // how many leading zeros there are, not counting the last digit
+    let zeros = (((digits - 0x3030_3030) | 1 << 31).trailing_zeros() / 8) as usize;
+    // SAFETY: there is room for 4 bytes, and `buffer` is exclusively borrowed.
+    unsafe {
+        let to = buffer.data.ptr.add(buffer.data.len);
+        to.cast::<[u8; 4]>().write_unaligned((digits >> (zeros * 8)).to_le_bytes());
+    }
+    crate::ffi_util::result_ok(grow_by(buffer, 4 - zeros) as i64)
+}
+
+/// `pith_byte_buffer_write_int` for every value and buffer.
+#[inline(never)]
+unsafe fn write_int_slow(handle: i64, value: i64) -> ResultPair {
     // SAFETY: `handle` is validated by `with_byte_buffer_mut` before mutating.
     match unsafe { with_byte_buffer_mut(handle, |buffer| append_int_to_buf(buffer, value)) } {
         Some(written) => crate::ffi_util::result_ok(written as i64),
@@ -448,97 +500,186 @@ fn json_escape(byte: u8) -> (u64, usize) {
     }
 }
 
-/// The last word of `text`, padded with zeros, when `at..` holds less than one.
+/// Write the 8 bytes of `word` to `to`. A caller that wants fewer of them goes on
+/// where those end.
+///
+/// # Safety
+/// `to` must be valid for writes of 8 bytes.
 #[inline(always)]
-fn last_word(text: &[u8], at: usize) -> u64 {
-    let left = text.len() - at;
-    if let Some(last) = text.last_chunk::<8>() {
-        // the eight bytes that end the text, with those before `at` shifted out
-        return match left {
-            0 => 0,
-            _ => u64::from_le_bytes(*last) >> ((8 - left) * 8),
-        };
+unsafe fn put_word(to: *mut u8, word: u64) {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { to.cast::<[u8; 8]>().write_unaligned(word.to_le_bytes()) };
+}
+
+/// Two words that cover a text of less than 16 bytes, and where the second one
+/// starts. They overlap when the text has 8 bytes or more. A shorter text is one
+/// word, with bytes at its end that JSON does not escape.
+#[inline(always)]
+fn short_text_words(text: &[u8]) -> (u64, u64, usize) {
+    if let (Some(head), Some(tail)) = (text.first_chunk::<8>(), text.last_chunk::<8>()) {
+        return (u64::from_le_bytes(*head), u64::from_le_bytes(*tail), text.len() - 8);
     }
-    let rest = &text[at..];
-    match (rest.first_chunk::<4>(), rest.last_chunk::<4>()) {
+    let word = match (text.first_chunk::<4>(), text.last_chunk::<4>()) {
         // two halves that overlap in the middle, where they agree
         (Some(head), Some(tail)) => {
             u32::from_le_bytes(*head) as u64
-                | (u32::from_le_bytes(*tail) as u64) << ((left - 4) * 8)
+                | (u32::from_le_bytes(*tail) as u64) << ((text.len() - 4) * 8)
         }
-        _ => rest.iter().rev().fold(0, |word, &b| word << 8 | b as u64),
-    }
+        _ => text.iter().rev().fold(0, |word, &b| word << 8 | b as u64),
+    };
+    let word = word | u64::MAX << (text.len() * 8);
+    (word, word, 0)
 }
+
+/// Copy `text` to `to` up to the first byte that JSON escapes, and return how
+/// many bytes that is. What is written after them has no meaning.
+///
+/// Each 16 bytes are copied first and tested after. The last ones end with the
+/// text, and overlap those before them.
+///
+/// # Safety
+/// `to` must be valid for writes of `text.len() + 8` bytes that `text` does not
+/// overlap.
+#[inline(always)]
+unsafe fn copy_plain_json(text: &[u8], to: *mut u8) -> usize {
+    // the words are at `at` and `at + step`
+    let copy_words = |head: u64, tail: u64, at: usize, step: usize| {
+        // SAFETY: the second word ends with the text or starts with it.
+        unsafe {
+            put_word(to.add(at), head);
+            put_word(to.add(at + step), tail);
+        }
+        let (in_head, in_tail) = (json_escapes(head), json_escapes(tail));
+        if in_head | in_tail == 0 {
+            return None;
+        }
+        let place = |hits: u64| (hits.trailing_zeros() / 8) as usize;
+        Some(at + if in_head != 0 { place(in_head) } else { step + place(in_tail) })
+    };
+    let size = text.len();
+    if size < 16 {
+        let (head, tail, step) = short_text_words(text);
+        return copy_words(head, tail, 0, step).unwrap_or(size);
+    }
+    let mut at = 0;
+    while at < size {
+        let start = at.min(size - 16);
+        let block = &text[start..start + 16];
+        // panic-guard: a block has 16 bytes, and a word starts at 0 or 8.
+        let word = |at: usize| u64::from_le_bytes(*block[at..].first_chunk().unwrap());
+        if let Some(escape) = copy_words(word(0), word(8), start, 8) {
+            return escape;
+        }
+        at += 16;
+    }
+    size
+}
+
+/// What may be written past a text itself: the words around it, one escape and
+/// the unused end of a word.
+const JSON_TEXT_EXTRA: usize = 32;
 
 /// Append `text` with what JSON escapes escaped, between the low `lead_len`
 /// bytes of `lead` and the low `trail_len` bytes of `trail`, and return how
 /// many bytes that took. `ByteBuffer.write_json_text` is this function.
 ///
-/// One pass finds the escapes and copies the text: each word is written as it
-/// is and tested after, and a hit moves back to the byte that has to change.
+/// # Safety
+/// There must be room for `text.len() + JSON_TEXT_EXTRA` bytes, and `text` must
+/// not be a part of the buffer.
 #[inline(always)]
-fn append_json_text(
+unsafe fn append_json_text(
     buffer: &mut PithByteBuffer,
     text: &[u8],
     (lead, lead_len): (u64, usize),
     (trail, trail_len): (u64, usize),
 ) -> usize {
-    /// What may be written past the text itself: `lead`, `trail`, one escape
-    /// and the unused end of a word.
-    const EXTRA: usize = 32;
-    let from = buffer.data.len;
-    if buffer.data.cap - from < text.len() + EXTRA {
-        reserve_spare(buffer, text.len() + EXTRA);
+    // SAFETY: Preconditions forwarded from caller, and `buffer` is exclusively
+    // borrowed.
+    unsafe {
+        let start = buffer.data.ptr.add(buffer.data.len);
+        put_word(start, lead);
+        let to = start.add(lead_len);
+        let plain = copy_plain_json(text, to);
+        if plain < text.len() {
+            buffer.data.len += lead_len + plain;
+            return append_escaped_json(buffer, &text[plain..], lead_len + plain, trail, trail_len);
+        }
+        put_word(to.add(plain), trail);
+        grow_by(buffer, lead_len + plain + trail_len)
     }
-    // `len` is where the next byte goes, and past it there is always room for
-    // the rest of the text and `EXTRA - 8` bytes more
-    let put = |buffer: &mut PithByteBuffer, len: usize, word: u64| {
-        // SAFETY: eight bytes are spare past `len`, as above, and `buffer` is
-        // exclusively borrowed.
-        unsafe {
-            let slot = buffer.data.ptr.add(len).cast::<[u8; 8]>();
-            slot.write_unaligned(word.to_le_bytes());
-        }
-    };
-    put(buffer, from, lead);
-    let mut len = from + lead_len;
-    let mut at = 0;
-    loop {
-        let word = match text[at..].first_chunk::<8>() {
-            Some(word) => u64::from_le_bytes(*word),
-            None => last_word(text, at),
-        };
-        let left = text.len() - at;
-        put(buffer, len, word);
-        let hits = json_escapes(word);
-        let plain = (hits.trailing_zeros() / 8) as usize;
-        // padding past the end reads as control bytes, which are not there
-        if plain >= left {
-            len += left;
-            break;
-        }
-        len += plain;
-        at += plain;
-        if plain < 8 {
-            let (escape, escape_len) = json_escape(text[at]);
-            put(buffer, len, escape);
-            len += escape_len;
-            at += 1;
-            buffer.data.len = len;
-            if buffer.data.cap - len < text.len() - at + EXTRA {
-                reserve_spare(buffer, text.len() - at + EXTRA);
-            }
-        }
+}
+
+/// Make the next `written` bytes a part of the buffer, and return that number.
+///
+/// `written` must not come from the old length: a processor works on many small
+/// writes at once when only one addition per write has to wait for the one before.
+#[inline(always)]
+fn grow_by(buffer: &mut PithByteBuffer, written: usize) -> usize {
+    if crate::perf_stats_enabled() {
+        return grow_to_counted(buffer, buffer.data.len + written);
     }
-    put(buffer, len, trail);
-    len += trail_len;
-    buffer.data.len = len;
-    let written = len - from;
-    crate::perf_stats!(
-        PERF_BYTE_BUFFER_WRITES += 1,
-        PERF_BYTE_BUFFER_WRITE_BYTES += written,
-    );
+    buffer.data.len += written;
     written
+}
+
+/// `grow_by` for a new length, counted as one write. A writer ends with this
+/// call and gets the number of bytes back, so it keeps nothing on the stack.
+#[cold]
+#[inline(never)]
+fn grow_to_counted(buffer: &mut PithByteBuffer, len: usize) -> usize {
+    let written = len - buffer.data.len;
+    buffer.data.len = len;
+    crate::perf_stats!(PERF_BYTE_BUFFER_WRITES += 1, PERF_BYTE_BUFFER_WRITE_BYTES += written);
+    written
+}
+
+/// The rest of a text for `append_json_text`, from the first byte that JSON
+/// escapes on, and `trail`. `written` bytes of it are in the buffer.
+///
+/// # Safety
+/// As for `append_json_text`.
+#[inline(never)]
+unsafe fn append_escaped_json(
+    buffer: &mut PithByteBuffer,
+    mut text: &[u8],
+    written: usize,
+    trail: u64,
+    trail_len: usize,
+) -> usize {
+    let from = buffer.data.len - written;
+    let mut len = buffer.data.len;
+    // SAFETY: past `len` there is always room for the rest of the text and
+    // `JSON_TEXT_EXTRA - 8` bytes more, and `buffer` is exclusively borrowed.
+    unsafe {
+        while let Some((&byte, rest)) = text.split_first() {
+            let (escape, escape_len) = json_escape(byte);
+            put_word(buffer.data.ptr.add(len), escape);
+            len += escape_len;
+            if buffer.data.cap - len < rest.len() + JSON_TEXT_EXTRA {
+                buffer.data.len = len;
+                reserve_spare(buffer, rest.len() + JSON_TEXT_EXTRA);
+            }
+            text = rest;
+            // escapes tend to come close together, and one word finds the next
+            // sooner than a block
+            if let Some(word) = text.first_chunk::<8>() {
+                let word = u64::from_le_bytes(*word);
+                put_word(buffer.data.ptr.add(len), word);
+                let plain = (json_escapes(word).trailing_zeros() / 8) as usize;
+                len += plain;
+                text = &text[plain..];
+                if plain < 8 {
+                    continue;
+                }
+            }
+            let plain = copy_plain_json(text, buffer.data.ptr.add(len));
+            len += plain;
+            text = &text[plain..];
+        }
+        put_word(buffer.data.ptr.add(len), trail);
+    }
+    buffer.data.len = from;
+    grow_by(buffer, len + trail_len - from)
 }
 
 /// Append a string as JSON writes it: `append_json_text`, or -1 for a bad
@@ -556,21 +697,51 @@ pub unsafe extern "C" fn pith_byte_buffer_write_json_text(
     trail: i64,
     trail_len: i64,
 ) -> i64 {
+    if lead_len as u64 <= 8 && trail_len as u64 <= 8 {
+        // SAFETY: both are validated, and the string is no part of the buffer.
+        unsafe {
+            if let Some(size) = crate::cstring_header_len(s) {
+                let size = size as usize;
+                if let Some(buffer) = buffer_with_room(handle, size + JSON_TEXT_EXTRA) {
+                    let text = std::slice::from_raw_parts(s as *const u8, size);
+                    let (lead, trail) = ((lead as u64, lead_len as usize), (trail as u64, trail_len as usize));
+                    return append_json_text(buffer, text, lead, trail) as i64;
+                }
+            }
+        }
+    }
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { write_json_text_slow(handle, s, lead, lead_len, trail, trail_len) }
+}
+
+/// `pith_byte_buffer_write_json_text` for a buffer that has to grow, a string
+/// without a header, and arguments that are wrong.
+#[cold]
+#[inline(never)]
+unsafe fn write_json_text_slow(
+    handle: i64,
+    s: *const i8,
+    lead: i64,
+    lead_len: i64,
+    trail: i64,
+    trail_len: i64,
+) -> i64 {
     if !(0..=8).contains(&lead_len) || !(0..=8).contains(&trail_len) {
         return -1;
     }
     let lead = (lead as u64, lead_len as usize);
     let trail = (trail as u64, trail_len as usize);
     let s = if s.is_null() { crate::pith_cstring_empty() as *const i8 } else { s };
+    let append = |buffer: &mut PithByteBuffer, text: &[u8]| {
+        reserve_spare(buffer, text.len() + JSON_TEXT_EXTRA);
+        // SAFETY: there is room now, and the string is distinct from the buffer.
+        unsafe { append_json_text(buffer, text, lead, trail) as i64 }
+    };
     // SAFETY: `handle` is validated before mutating, and `s` is a valid C
-    // string per the caller, distinct from the buffer.
-    unsafe {
-        with_byte_buffer_mut(handle, |buffer| {
-            with_cstr_bytes(s, |text| append_json_text(buffer, text, lead, trail) as i64)
-        })
-    }
-    .flatten()
-    .unwrap_or(-1)
+    // string per the caller.
+    unsafe { with_byte_buffer_mut(handle, |buffer| with_cstr_bytes(s, |text| append(buffer, text))) }
+        .flatten()
+        .unwrap_or(-1)
 }
 
 #[inline(always)]

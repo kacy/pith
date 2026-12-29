@@ -15,6 +15,7 @@ import std.io as io
 import std.net.http as http
 import std.net.tcp as tcp
 import std.os.path as path_mod
+from std.concurrent import Context, BlockingError, as_blocking
 from std.io import TcpStream
 
 # A listening AF_UNIX stream socket bound to a filesystem path.
@@ -153,6 +154,10 @@ impl io.BytesReader for UnixStream:
     fn read_bytes(max_bytes: Int) -> Bytes!:
         return tcp_read_bytes(self.fd, max_bytes)
 
+    fn read_bytes_ctx(ctx: Context, max_bytes: Int) -> Bytes!BlockingError:
+        io.wait_blocking(ctx, fn(most_ms: Int) => tcp_wait_readable(self.fd, most_ms) != 0)!
+        return as_blocking(tcp_read_bytes(self.fd, max_bytes))!
+
 impl io.Writer for UnixStream:
     fn write(data: String) -> Int!:
         return tcp_write(self.fd, data)
@@ -160,6 +165,10 @@ impl io.Writer for UnixStream:
 impl io.BytesWriter for UnixStream:
     fn write_bytes(data: Bytes) -> Int!:
         return tcp_write_bytes(self.fd, data)
+
+    fn write_bytes_ctx(ctx: Context, data: Bytes) -> Int!BlockingError:
+        io.wait_blocking(ctx, fn(most_ms: Int) => tcp_wait_writable(self.fd, most_ms) != 0)!
+        return as_blocking(tcp_write_bytes(self.fd, data))!
 
 impl io.Closer for UnixStream:
     fn close():

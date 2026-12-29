@@ -80,16 +80,4 @@ mod wait;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use wait::signal_wake_fd;
-#[cfg(any(
-    not(any(
-        target_os = "linux",
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "dragonfly",
-        target_os = "openbsd",
-        target_os = "netbsd",
-    )),
-    test
-))]
-pub(crate) use wait::poll_wait_any_fd;
+pub(crate) use wait::{poll_wait_any_fd, signal_wake_fd};

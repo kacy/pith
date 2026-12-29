@@ -127,7 +127,8 @@ use registry::{
 /// `kqueue`+`EVFILT_USER` on macOS/BSD), park condvar, and waiter registry.
 struct Poller {
     /// initialized lazily on first I/O registration or reactor wait so
-    /// compute-only programs never open epoll/eventfd descriptors.
+    /// compute-only programs never open epoll/eventfd descriptors. it stays empty
+    /// while the process has no descriptor left; see `wait_by_asking`.
     sys: OnceLock<SysPoller>,
     /// a `notify` the worker has not consumed yet. it outlives a notify that
     /// lands before the worker starts waiting, so none is lost, and a burst of
@@ -170,9 +171,19 @@ impl Poller {
         }
     }
 
+    /// this poller's OS reactor, opened if it is not open yet, or `None` when the
+    /// system has no descriptor for it.
     #[inline]
-    fn sys(&self) -> &SysPoller {
-        self.sys.get_or_init(SysPoller::new)
+    fn sys(&self) -> Option<&SysPoller> {
+        if self.sys.get().is_none() {
+            // one thread at a time, so that none opens descriptors it won't keep
+            static OPENING: Mutex<()> = Mutex::new(());
+            let _opening = crate::sync::lock(&OPENING);
+            if self.sys.get().is_none() {
+                let _ = self.sys.set(SysPoller::open()?);
+            }
+        }
+        self.sys.get()
     }
 }
 
@@ -188,14 +199,16 @@ static POLLERS: OnceLock<Vec<Poller>> = OnceLock::new();
 /// initialized. Compute-only and file-I/O programs never trip this, while
 /// programs that use timers or sockets open all runtime-owned reactor FDs
 /// together on first use so FD counts do not grow later as more workers wake.
+/// `green::worker_count` keeps them to a small part of the process's limit.
 static REACTORS_READY: OnceLock<()> = OnceLock::new();
 
 fn ensure_all_reactors() {
-    REACTORS_READY.get_or_init(|| {
-        for p in &pollers()[..green::pool_size()] {
-            let _ = p.sys();
+    if REACTORS_READY.get().is_none() {
+        let pool = &pollers()[..green::pool_size()];
+        if pool.iter().all(|p| p.sys().is_some()) {
+            let _ = REACTORS_READY.set(());
         }
-    });
+    }
     green::ensure_all_workers(false);
 }
 
@@ -296,13 +309,16 @@ pub(crate) fn wait_io(
     } else {
         crate::fdio::deadline_after_ms(timeout_ms)
     };
+    let Some(sys) = poller.sys() else {
+        return wait_by_asking(fd, read, deadline, task, live);
+    };
 
     // register under the lock. no notify is needed for the deadline: this
     // worker is the one that polls this registry, and it reads the nearest
     // deadline when it next parks.
     let reg = {
         let mut inner = lock_inner(poller);
-        let reg = register_io(poller, index, &mut inner, fd, interest, deadline, task, outcome);
+        let reg = register_io(sys, index, &mut inner, fd, interest, deadline, task, outcome);
         inner.publish(&poller.busy, &poller.nearest_deadline_ns);
         reg
     };
@@ -366,6 +382,33 @@ pub(crate) fn wait_io(
         READY
     };
     map_outcome(state)
+}
+
+/// `wait_io` on a worker that has no reactor, because the process had no descriptor
+/// left for one: ask the fd again and again, and let other tasks run in between.
+fn wait_by_asking(
+    fd: RawFd,
+    read: bool,
+    deadline: Option<Instant>,
+    task: usize,
+    live: &dyn Fn() -> bool,
+) -> i64 {
+    const LONGEST_PAUSE: Duration = Duration::from_millis(32);
+    let events = if read { libc::POLLIN } else { libc::POLLOUT };
+    let mut pause = Duration::from_millis(1);
+    loop {
+        let ready = crate::fdio::poll_wait_any_fd(fd as i64, events, 0);
+        if !live() {
+            return -1;
+        }
+        let now = Instant::now();
+        if ready != 0 || deadline.is_some_and(|at| at <= now) {
+            return ready;
+        }
+        let again = now + pause;
+        park_until(deadline.map_or(again, |at| at.min(again)), task);
+        pause = LONGEST_PAUSE.min(pause * 2);
+    }
 }
 
 /// park the current green task for `ms` milliseconds without holding its worker.
@@ -452,22 +495,24 @@ pub(crate) fn has_waiters(index: usize) -> bool {
 /// a worker with waiters, deadlines or timers registered waits in
 /// `epoll_wait`. one with nothing registered waits on its condvar instead,
 /// which is the cheaper wake; nothing can register while it waits, because
-/// only the worker itself registers on its poller.
+/// only the worker itself registers on its poller. so does a worker that could not
+/// open a reactor: it has timers at most, and waits until the first is due.
 pub(crate) fn idle_wait(index: usize, timeout: Duration) -> bool {
     let poller = poller(index);
-    let woke = if poller.busy.load(AtomicOrdering::SeqCst) {
-        // Initialize the OS reactor BEFORE publishing `WAIT_REACTOR`, so a
-        // racing `notify()` always finds `poller.sys.get()` populated.
-        let _ = poller.sys();
+    // Initialize the OS reactor BEFORE publishing `WAIT_REACTOR`, so a
+    // racing `notify()` always finds `poller.sys.get()` populated.
+    let woke = if poller.busy.load(AtomicOrdering::SeqCst) && poller.sys().is_some() {
         poller.mode.store(WAIT_REACTOR, AtomicOrdering::SeqCst);
         !poller.notified.load(AtomicOrdering::SeqCst) && poll(index, timeout, true)
     } else {
+        let wait = next_wait_duration(poller, timeout);
         let guard = crate::sync::lock(&poller.park);
         poller.mode.store(WAIT_FUTEX, AtomicOrdering::SeqCst);
-        let _ = crate::sync::wait_timeout_while(&poller.park_cv, guard, timeout, |_| {
+        let guard = crate::sync::wait_timeout_while(&poller.park_cv, guard, wait, |_| {
             !poller.notified.load(AtomicOrdering::SeqCst)
         });
-        false
+        drop(guard);
+        poll_ready(index)
     };
     poller.mode.store(WAIT_NONE, AtomicOrdering::SeqCst);
     let notified = poller.notified.swap(false, AtomicOrdering::SeqCst);
@@ -527,7 +572,7 @@ pub(crate) fn on_close(fd: RawFd) {
 /// buffered edge bit if readiness already arrived while nobody waited.
 #[allow(clippy::too_many_arguments)]
 fn register_io(
-    poller: &Poller,
+    sys: &SysPoller,
     worker_index: usize,
     inner: &mut Inner,
     fd: RawFd,
@@ -545,14 +590,14 @@ fn register_io(
                 return RegisterOutcome::Ready;
             }
             if reg.armed & bit == 0 {
-                let Ok(armed) = poller.sys().arm_fd(fd, interest, reg.armed) else {
+                let Ok(armed) = sys.arm_fd(fd, interest, reg.armed) else {
                     return RegisterOutcome::Failed;
                 };
                 reg.armed = armed;
             }
         }
         None => {
-            let Ok(armed) = poller.sys().arm_fd(fd, interest, 0) else {
+            let Ok(armed) = sys.arm_fd(fd, interest, 0) else {
                 return RegisterOutcome::Failed;
             };
             inner.fds.insert(fd, FdReg { ready: 0, armed });
@@ -595,8 +640,8 @@ fn poll(index: usize, timeout: Duration, clear_mode: bool) -> bool {
     } else {
         next_wait_duration(poller, timeout)
     };
-    let sys = poller.sys();
-    let n = sys.wait(wait, &mut events);
+    let sys = poller.sys.get();
+    let n = sys.map_or(0, |sys| sys.wait(wait, &mut events));
     if clear_mode {
         // the worker is awake from here on and looks at its queues once this
         // returns, so a `notify` now only needs to set the flag. skipped on
@@ -619,7 +664,9 @@ fn poll(index: usize, timeout: Duration, clear_mode: bool) -> bool {
     let notified;
     {
         let mut inner = lock_inner(poller);
-        notified = sys.drain_events(index, &events, n, &mut inner, &mut to_wake);
+        notified = sys.is_some_and(|sys| {
+            sys.drain_events(index, &events, n, &mut inner, &mut to_wake)
+        });
         if !inner.deadlines.is_empty() {
             collect_expired(&mut inner, Instant::now(), &mut to_wake);
         }
@@ -657,7 +704,7 @@ fn close_in(poller: &Poller, worker_index: usize, fd: RawFd, to_wake: &mut WakeB
 #[cfg(test)]
 fn harvest_for_test(poller: &Poller, worker_index: usize, inner: &mut Inner) -> Vec<usize> {
     let mut events = EventBuf::new();
-    let sys = poller.sys();
+    let sys = poller.sys().expect("a reactor");
     let n = sys.wait(Duration::ZERO, &mut events);
     let mut to_wake = WakeBuf::new();
     let _ = sys.drain_events(worker_index, &events, n, inner, &mut to_wake);

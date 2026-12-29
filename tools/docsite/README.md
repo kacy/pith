@@ -29,7 +29,7 @@ above a declaration document it. It reads more than the CLI prints, because a
 page has room where a terminal listing does not:
 
 - Module constants (`pub NAME := ...`)
-- Struct fields and enum variants
+- Public struct fields, enum variants and interface methods
 - Methods from `impl` blocks, with the trait recorded for trait impls so an
   inherent `read` and the `read` satisfying `Reader` stay separate items
 

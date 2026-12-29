@@ -397,7 +397,7 @@ fn byte_buffer_write_int_matches_the_standard_formatter() {
     }
 }
 
-/// Every byte at every place in texts of every length around a word, alone and
+/// Every byte at every place in texts of every length up to a few blocks, alone and
 /// next to another escape, against the rule written out a byte at a time.
 #[test]
 fn byte_buffer_write_json_text_matches_a_byte_loop() {
@@ -440,7 +440,7 @@ fn byte_buffer_write_json_text_matches_a_byte_loop() {
     let plain = [b'a', 0x7f, 0x80, 0xff, 0x20, b'!', b'#', b'[', b']'];
     unsafe {
         let buf = pith_byte_buffer_with_capacity(0);
-        for len in 0..26usize {
+        for len in 0..52usize {
             let text: Vec<u8> = (0..len).map(|i| plain[i % plain.len()]).collect();
             check(buf, &text, b"\"", b"\":");
             for at in 0..len {

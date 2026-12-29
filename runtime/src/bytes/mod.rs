@@ -21,6 +21,7 @@ pub(crate) struct PithBytes {
     // reads the magic word, through BYTES_MAGIC_OFFSET below.
     pub(crate) data_ptr: *const u8,
     pub(crate) data_len: usize,
+    // owns the memory at data_ptr. its own length can be less than data_len.
     pub(crate) data: Vec<u8>,
     pub(crate) rc: std::sync::atomic::AtomicU32,
     pub(crate) magic: u32,
@@ -92,11 +93,26 @@ pub(crate) unsafe fn with_bytes_obj<R>(handle: i64, f: impl FnOnce(&PithBytes) -
 /// Validate `handle` as a `PithBytes` and borrow its byte slice for the duration of `f`.
 #[inline(always)]
 pub(crate) unsafe fn with_bytes<R>(handle: i64, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
-    // SAFETY: Preconditions forwarded from caller; for every live `PithBytes`,
-    // `(data_ptr, data_len)` caches `b.data.as_slice()` with a non-null `data_ptr`.
+    // SAFETY: Preconditions forwarded from caller; every live `PithBytes` has `data_len`
+    // written bytes at a non-null `data_ptr`, in the memory of `b.data`.
     unsafe {
         with_bytes_obj(handle, |b| {
             f(std::slice::from_raw_parts(b.data_ptr, b.data_len))
+        })
+    }
+}
+
+/// The content of a live `PithBytes`, or `None` for any other handle. A freed handle
+/// is not reported here: the caller has to fall back to a path that does.
+///
+/// # Safety
+/// See [`with_bytes`]; the object must stay alive and unchanged while the slice is used.
+#[inline(always)]
+pub(crate) unsafe fn bytes_if_live<'a>(handle: i64) -> Option<&'a [u8]> {
+    // SAFETY: Preconditions forwarded from caller; see `with_bytes` for the slice.
+    unsafe {
+        with_bytes_obj_mode::<false, _>(handle, crate::quarantine::Op::Use, |b| {
+            std::slice::from_raw_parts(b.data_ptr, b.data_len)
         })
     }
 }
@@ -129,26 +145,6 @@ pub(crate) unsafe fn with_bytes3<R>(
     .flatten()
 }
 
-/// Validate four `PithBytes` handles and borrow all four slices for the duration of `f`.
-#[inline(always)]
-pub(crate) unsafe fn with_bytes4<R>(
-    a: i64,
-    b: i64,
-    c: i64,
-    d: i64,
-    f: impl FnOnce(&[u8], &[u8], &[u8], &[u8]) -> R,
-) -> Option<R> {
-    // SAFETY: All borrows are shared (`&[u8]`), so any handle aliasing is sound.
-    unsafe {
-        with_bytes(a, |a_s| {
-            with_bytes(b, |b_s| {
-                with_bytes(c, |c_s| with_bytes(d, |d_s| f(a_s, b_s, c_s, d_s))).flatten()
-            })
-            .flatten()
-        })
-    }
-    .flatten()
-}
 /// Maximum `Vec<u8>` capacity retained inside a pooled `PithBytes` shell.
 const BYTES_POOL_MAX_CAP: usize = 4096;
 
@@ -180,37 +176,54 @@ pub(crate) fn pith_bytes_from_vec(data: Vec<u8>) -> i64 {
     ptr as i64
 }
 
-/// Build an immutable `PithBytes` copying from `slice`, reusing both a pooled
-/// shell and its backing `Vec<u8>` allocation when available.
-pub(crate) fn pith_bytes_from_slice(slice: &[u8]) -> i64 {
-    crate::perf_stats!(PERF_BYTES_ALLOCS += 1, PERF_BYTES_ALLOC_BYTES += slice.len());
+/// Build an immutable `PithBytes` with room for `len` bytes, which the caller writes before
+/// anything reads them. Reuses both a pooled shell and its backing `Vec<u8>` allocation when
+/// available. Returns `None` when there is no memory.
+#[inline(always)]
+fn bytes_with_room(len: usize) -> Option<i64> {
+    crate::perf_stats!(PERF_BYTES_ALLOCS += 1, PERF_BYTES_ALLOC_BYTES += len);
     crate::alloc_sites::record("bytes");
     let pooled = crate::runtime_core::pool::bytes_shell_pool_take();
-    if !pooled.is_null() {
-        let ptr = pooled as *mut PithBytes;
-        // SAFETY: `pooled` is an unowned recycled `PithBytes` box.
-        unsafe {
-            let b = &mut *ptr;
-            b.data.clear();
-            b.data.extend_from_slice(slice);
-            b.data_ptr = b.data.as_ptr();
-            b.data_len = b.data.len();
-            b.rc = std::sync::atomic::AtomicU32::new(1);
-            b.magic = BYTES_MAGIC;
-        }
-        return ptr as i64;
+    let mut shell = if pooled.is_null() {
+        Box::new(PithBytes {
+            data_ptr: std::ptr::null(),
+            data_len: 0,
+            data: Vec::new(),
+            rc: std::sync::atomic::AtomicU32::new(1),
+            magic: BYTES_MAGIC,
+        })
+    } else {
+        // SAFETY: `pooled` is an unowned recycled `PithBytes` box with empty `data`.
+        unsafe { Box::from_raw(pooled as *mut PithBytes) }
+    };
+    shell.data.try_reserve_exact(len).ok()?;
+    shell.data_ptr = shell.data.as_ptr();
+    shell.data_len = len;
+    shell.rc = std::sync::atomic::AtomicU32::new(1);
+    shell.magic = BYTES_MAGIC;
+    Some(Box::into_raw(shell) as i64)
+}
+
+/// Build an immutable `PithBytes` copying from `slice`.
+pub(crate) fn pith_bytes_from_slice(slice: &[u8]) -> i64 {
+    let Some(handle) = bytes_with_room(slice.len()) else {
+        std::alloc::handle_alloc_error(std::alloc::Layout::for_value(slice));
+    };
+    // SAFETY: `handle` is a new object with room for the slice, and nothing else has it.
+    unsafe {
+        let room = (*(handle as *mut PithBytes)).data.as_mut_ptr();
+        std::ptr::copy_nonoverlapping(slice.as_ptr(), room, slice.len());
     }
-    let data = slice.to_vec();
-    let data_ptr = data.as_ptr();
-    let data_len = data.len();
-    let ptr = Box::into_raw(Box::new(PithBytes {
-        data_ptr,
-        data_len,
-        data,
-        rc: std::sync::atomic::AtomicU32::new(1),
-        magic: BYTES_MAGIC,
-    }));
-    ptr as i64
+    handle
+}
+
+/// New bytes for Pith code to write, before anything reads them.
+#[no_mangle]
+pub extern "C" fn pith_bytes_new(length: i64) -> i64 {
+    usize::try_from(length)
+        .ok()
+        .and_then(bytes_with_room)
+        .unwrap_or_else(|| crate::failure::fail_static("out of memory for bytes"))
 }
 
 #[inline(always)]

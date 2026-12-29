@@ -1332,6 +1332,9 @@ pub fn ir_untrack_rc_locals(names: List[String]):
 #     (a back edge can yield to another task), no closure, and no write
 #     that could reach a list
 #
+# a binding of a global, `pool := json_pool`, qualifies when nothing in the
+# program assigns the global (ir_global_lasts), whatever the later statements do.
+#
 # a binding of a threadlocal string global, `input := parser_input`, also
 # qualifies under the same rules, except that loops are allowed: the value
 # lives in this task's own slot, which nothing outside the range can reach.
@@ -1377,7 +1380,10 @@ fn ir_bind_can_borrow_element(block: Node, pos: Int, stats: IrBodyNameStats) -> 
     mut src := ""
     mut loops_ok := false
     mut lasts := false
-    if val.kind == "ident" and (local_kind == "string" or local_kind == "bytes") and ir_name_is_threadlocal(val.value) and ir_threadlocal_kinds[ir_tls_key(val.value)] == local_kind:
+    if val.kind == "ident" and ir_global_lasts(val.value):
+        src = val.value
+        lasts = true
+    elif val.kind == "ident" and (local_kind == "string" or local_kind == "bytes") and ir_name_is_threadlocal(val.value) and ir_threadlocal_kinds[ir_tls_key(val.value)] == local_kind:
         # a threadlocal string: no other thread or task can reach this task's
         # slot, so only code in the range below could replace the value, and
         # a loop's back edge is safe as well
@@ -1432,6 +1438,13 @@ fn ir_bind_can_borrow_element(block: Node, pos: Int, stats: IrBodyNameStats) -> 
         in_range = in_range + ir_count_name_nodes(later, name)
         j += 1
     return stats.name_counts.get_default(name, 0) == ir_count_name_nodes(block.children[pos], name) + in_range
+
+# true when `name` is a global that keeps its first value: a threadlocal one has
+# a value for each task, which lives until the task ends.
+fn ir_global_lasts(name: String) -> Bool:
+    if ir_name_is_func_local(name) or ir_loop_var_slot(name).len() > 0:
+        return false
+    return (ir_global_slot_names.contains(name) or ir_name_is_threadlocal(name)) and not ir_reads_mutable_global(name)
 
 # true when the value in `src.field` stays alive for the whole call: `src` is a
 # parameter this body never assigns, so the caller's count keeps the struct,
@@ -2329,7 +2342,7 @@ fn ir_owned_arg_kind_releases(arg_kind: String) -> Bool:
 # getter (`show(xs.get(0))`) had the container's own element count dropped
 # out from under it. the plain release has neither problem, because it never
 # touches the payload directly.
-fn ir_release_fresh_optional_arg(expr_idx: Int, reg: Int):
+pub fn ir_release_fresh_optional_arg(expr_idx: Int, reg: Int):
     if not ir_expr_is_fresh_optional_shell(expr_idx) and not ir_expr_is_fresh_tuple(expr_idx):
         return
     ir_emit_call1(ir_reg(), "pith_struct_release", "void", reg)

@@ -3,6 +3,8 @@
 
 use super::cstring::{pith_copy_bytes_to_cstring, preview_lossy};
 use super::cstring_ops::format_float;
+use crate::ffi_util::{with_cstr_bytes, with_cstr_bytes_or_empty};
+use std::borrow::Cow;
 use std::io::Write;
 
 fn write_stdout_line(s: &str) {
@@ -17,36 +19,22 @@ fn write_stderr_line(s: &str) {
     let _ = writeln!(handle, "{}", s);
 }
 
-fn print_utf8_bytes(bytes: &[u8]) {
-    if let Ok(str_ref) = std::str::from_utf8(bytes) {
-        write_stdout_line(str_ref);
-    } else {
-        write_stdout_line("");
-    }
+/// The text in `bytes`, with U+FFFD for what isn't UTF-8.
+fn text_of(bytes: &[u8]) -> Cow<'_, str> {
+    // checking a valid text is faster than converting it
+    std::str::from_utf8(bytes).map_or_else(|_| String::from_utf8_lossy(bytes), Cow::Borrowed)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn pith_print_cstr(ptr: *const i8) {
     // SAFETY: Caller guarantees `ptr` is null or a valid NUL-terminated C string.
-    if unsafe { crate::ffi_util::with_cstr_bytes(ptr, print_utf8_bytes) }.is_none() {
-        write_stdout_line("");
-    }
-}
-
-fn eprint_utf8_bytes(bytes: &[u8]) {
-    if let Ok(str_ref) = std::str::from_utf8(bytes) {
-        write_stderr_line(str_ref);
-    } else {
-        write_stderr_line("");
-    }
+    unsafe { with_cstr_bytes_or_empty(ptr, |bytes| write_stdout_line(&text_of(bytes))) };
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn pith_print_err(ptr: *const i8) {
     // SAFETY: Caller guarantees `ptr` is null or a valid NUL-terminated C string.
-    if unsafe { crate::ffi_util::with_cstr_bytes(ptr, eprint_utf8_bytes) }.is_none() {
-        write_stderr_line("");
-    }
+    unsafe { with_cstr_bytes_or_empty(ptr, |bytes| write_stderr_line(&text_of(bytes))) };
 }
 
 fn report_main_error_msg(msg: &str) {
@@ -64,7 +52,7 @@ fn report_main_error_msg(msg: &str) {
 pub unsafe extern "C" fn pith_main_error_exit(err: i64, is_string: i64) -> i64 {
     let printed = if is_string != 0 && err != 0 {
         // SAFETY: When `is_string != 0` and `err != 0`, emitter passes a valid C string handle.
-        unsafe { crate::ffi_util::with_cstr_str(err as *const i8, report_main_error_msg) }.is_some()
+        unsafe { with_cstr_bytes(err as *const i8, |bytes| report_main_error_msg(&text_of(bytes))) }.is_some()
     } else {
         false
     };

@@ -567,9 +567,9 @@ fn ir_string_method_returns_fresh(mname: String) -> Bool:
 # the function before that label, so release here (innermost loop first) to
 # free what the end label would have. break/continue reach the end label and are
 # not function exits, so they never call this.
-pub fn ir_loop_iter_emit_releases():
+pub fn ir_loop_iter_emit_releases(base: Int = 0):
     mut i := ir_loop_iter_vars.len() - 1
-    while i >= 0:
+    while i >= base:
         r := ir_reg()
         ir_emit("load {r} {ir_loop_iter_vars[i]}")
         ir_rc_release_reg(r, ir_loop_iter_kinds[i])
@@ -853,7 +853,10 @@ pub fn ir_emit_clear_result_box_dtor(box_r: Int):
 pub fn ir_emit_inflight_for_loop_jump():
     if ir_inflight_loop_base_stack.len() == 0:
         return
-    base := ir_inflight_loop_base_stack[ir_inflight_loop_base_stack.len() - 1]
+    ir_emit_inflight_releases(ir_inflight_loop_base_stack[ir_inflight_loop_base_stack.len() - 1])
+
+## release the values that are in flight, without the first `base` of them.
+pub fn ir_emit_inflight_releases(base: Int):
     mut i := ir_inflight_regs.len() - 1
     while i >= base:
         ir_release_inflight_kind(ir_inflight_regs[i], ir_inflight_kinds[i])

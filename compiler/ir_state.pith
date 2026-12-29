@@ -15,6 +15,7 @@
 from ast import Node
 from ir_builder import IrBuilderSnapshot, ir_builder_reset, ir_builder_reset_function, ir_builder_reset_registers, ir_builder_set_string_module_count, ir_builder_snapshot, ir_builder_restore, ir_builder_lines
 from ir_common import ir_global_storage_symbol, ir_import_target_name, ir_push_string
+from type_names import written_names
 
 # ===========================================================================
 # Shared lowering callback hooks
@@ -29,6 +30,13 @@ pub struct IrEmitHooks:
     # a block, and the pattern that has just bound names for it or -1
     pub emit_block: fn(Int, Int) -> Int
     pub emit_ret: fn(Int)
+
+## a deferred line can't leave the function: a failure in it ends the line, at `end_label`.
+## the other two are how many values were in flight and how many loops were open before it.
+pub struct DeferredLine:
+    pub end_label: String
+    pub inflight: Int
+    pub open_loops: Int
 
 # ===========================================================================
 # Tier 1 — Build-level config & cross-module persistent registries
@@ -510,8 +518,8 @@ pub mut ir_defer_scope_starts: List[Int] := []
 pub mut ir_defer_loop_base_stack: List[Int] := []
 ## loop-entry base offsets into ir_inflight_regs so break/continue release loop-body shells.
 pub mut ir_inflight_loop_base_stack: List[Int] := []
-## upper bound on defer indices while emitting a defer body (-1 = uncapped).
-pub mut ir_defer_emit_limit := -1
+## the deferred line that is being emitted, or none.
+pub mut ir_deferred_line: DeferredLine? := none
 
 ## loop counter step nodes proven not to overflow.
 pub mut ir_counter_steps: Map[Int, Bool] := {}
@@ -620,7 +628,7 @@ pub struct IrFuncFrame:
     pub defer_scope_starts: List[Int]
     pub defer_loop_base_stack: List[Int]
     pub inflight_loop_base_stack: List[Int]
-    pub defer_emit_limit: Int
+    pub deferred_line: DeferredLine?
     pub counter_steps: Map[Int, Bool]
     pub plain_int_arith: Bool
     pub exact_int_arith: Bool
@@ -697,7 +705,7 @@ fn ir_reset_func_body_globals():
     ir_defer_scope_starts = []
     ir_defer_loop_base_stack = []
     ir_inflight_loop_base_stack = []
-    ir_defer_emit_limit = -1
+    ir_deferred_line = none
     ir_counter_steps = {}
     ir_plain_int_arith = false
     ir_exact_int_arith = false
@@ -777,7 +785,7 @@ pub fn ir_enter_nested_func() -> IrFuncFrame:
         ir_defer_scope_starts,
         ir_defer_loop_base_stack,
         ir_inflight_loop_base_stack,
-        ir_defer_emit_limit,
+        ir_deferred_line,
         ir_counter_steps,
         ir_plain_int_arith,
         ir_exact_int_arith,
@@ -866,7 +874,7 @@ pub fn ir_leave_nested_func(saved: IrFuncFrame):
     ir_defer_scope_starts = saved.defer_scope_starts
     ir_defer_loop_base_stack = saved.defer_loop_base_stack
     ir_inflight_loop_base_stack = saved.inflight_loop_base_stack
-    ir_defer_emit_limit = saved.defer_emit_limit
+    ir_deferred_line = saved.deferred_line
     ir_counter_steps = saved.counter_steps
     ir_plain_int_arith = saved.plain_int_arith
     ir_exact_int_arith = saved.exact_int_arith
@@ -920,6 +928,12 @@ pub fn ir_reset_dtor_memo():
 ## declare whether the current function returns the two-register result pair.
 pub fn ir_set_pair_return(active: Bool):
     ir_result_abi_pair_return = active
+
+## stop the build: the emitter lacks something that every checked program gives it. code
+## emitted from a guess would read memory as the wrong type.
+pub fn ir_internal_error(message: String):
+    print_err("internal compiler error in {written_names(ir_current_func_display_name)}: {written_names(message)}")
+    exit(1)
 
 ## qualify a module-local function or synthesized symbol with the current
 ## module's prefix (identity when emitting the entry module).

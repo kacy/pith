@@ -292,7 +292,7 @@ destructor, tracer, lambda, and initializer symbols directly during lowering
 (`ir_local_sym` in `compiler/ir_state.pith`). As modules emit, startup global
 initializers (`<mod>$__init_globals_<N>`) are recorded into
 `ir_startup_init_funcs` and tracer registrars
-(`<mod>___cc_register_tracers_m<N>`) are split into
+(`<mod>$__cc_register_tracers_m<N>`) are split into
 `ir_startup_tracer_funcs`. At the head of the entry module's `main` (and
 `pith test` main), `ir_emit_startup_calls` invokes every module's
 `__cc_register_tracers_m*` strictly before any `__init_globals*` so

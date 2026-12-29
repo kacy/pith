@@ -333,10 +333,11 @@ pub fn pool_live_nodes() -> Int:
 # Parser (Internal)
 # ===============================================================
 
-# Maximum nested-array depth. Deep enough for any real document, shallow
-# enough that the recursive value parser can't overflow the native stack.
-# A stack overflow is a SIGSEGV, which no error handler can catch, so we have
-# to stop before it happens rather than recover from it.
+# Maximum nesting depth of a value. Each table on the path of a header or a dotted
+# key counts as a level, like an array or an inline table around the value. Deep
+# enough for any real document, shallow enough that neither the parser nor
+# the code that reads the tables afterwards can overflow the stack of a task, as no
+# error handler can catch that.
 MAX_PARSE_DEPTH := 128
 
 # Returns character at position i or empty string if out of bounds
@@ -687,14 +688,16 @@ fn parse_inline_table() -> Int:
 fn is_close_brace(at: Int) -> Bool:
     return at < parser_input.len() and ord(parser_input[at]) == 125
 
-# Main recursive value parser.
-# Guards nesting depth so a pathological "k = [[[[..." value fails cleanly
-# instead of crashing the process with a stack overflow.
-fn parse_value() -> Int:
+# Goes one level deeper into the document, and fails the parse past the limit.
+fn enter_level():
     parser_depth += 1
     if parser_depth > MAX_PARSE_DEPTH:
         parser_error = true
-        parser_depth -= 1
+
+# Main recursive value parser.
+fn parse_value() -> Int:
+    enter_level()
+    if parser_error:
         return -1
     result := parse_value_node()
     parser_depth -= 1
@@ -821,9 +824,11 @@ fn append_table(parent: Int, key: String) -> Int:
     push_array_element(array, table)
     return table
 
-# Reads a header, with the parser on its `[`, and returns the table it opens.
+# Reads a header, with the parser on its `[`, and returns the table it opens. the values
+# under the header are as deep as the header's path is long.
 fn parse_header(root: Int) -> Int:
     parser_position += 1
+    parser_depth = 1
     is_array := get_char_at(parser_position) == "["
     if is_array:
         parser_position += 1
@@ -832,6 +837,7 @@ fn parse_header(root: Int) -> Int:
     skip_whitespace()
     while not parser_error and get_char_at(parser_position) == ".":
         parent = header_step(parent, key)
+        enter_level()
         parser_position += 1
         key = parse_key()
         skip_whitespace()
@@ -845,11 +851,13 @@ fn parse_header(root: Int) -> Int:
 
 # Reads one `key = value` into `table`. the key can be dotted.
 fn parse_assignment(table: Int):
+    outer_depth := parser_depth
     mut parent := table
     mut key := parse_key()
     skip_whitespace()
     while not parser_error and get_char_at(parser_position) == ".":
         parent = dotted_step(parent, key)
+        enter_level()
         parser_position += 1
         key = parse_key()
         skip_whitespace()
@@ -860,6 +868,7 @@ fn parse_assignment(table: Int):
     value := parse_value()
     if not parser_error:
         set_table_property(parent, key, value)
+    parser_depth = outer_depth
 
 # ===============================================================
 # Public API — Parsing

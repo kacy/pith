@@ -69,7 +69,8 @@ abc123
 name -> pith
 ```
 
-`to_upper` and `to_lower` change ASCII letters only.
+`to_upper` and `to_lower` change ASCII letters only. A `width` counts bytes, and padding adds
+as many whole copies of `fill` as fit in it.
 
 ### Split without losing empty parts
 

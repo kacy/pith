@@ -1,0 +1,349 @@
+# a function that returns a failed result of another call leaves through an error, so its
+# `errdefer` lines run then, in one order with its `defer` lines.
+
+from std.concurrent import Mutex
+
+struct Late:
+    code: Int
+
+# long enough to need memory of its own, as the text of an error often does
+fn low(n: Int) -> String!:
+    if n > 0:
+        fail "low failed with the number {n}"
+    return "low is fine with the number {n}"
+
+fn show(label: String, result: String!):
+    if result.is_ok:
+        print("{label}: ok [{result.ok}]")
+    else:
+        print("{label}: error [{result.err}]")
+
+fn note(text: String):
+    print("  {text}")
+
+fn direct(n: Int) -> String!:
+    defer note("first defer")
+    errdefer note("cleanup")
+    defer note("last defer")
+    return low(n)
+
+fn plain_ways(n: Int) -> String!:
+    errdefer note("cleanup")
+    if n == 1:
+        return low(n)!
+    if n == 2:
+        fail "failed by itself"
+    return "a value"
+
+fn variable(n: Int) -> String!:
+    errdefer note("cleanup")
+    result := low(n)
+    return result
+
+fn parameter(result: String!) -> String!:
+    errdefer note("cleanup")
+    return result
+
+# the cleanup reads the result that is returned
+fn reads_it(n: Int) -> String!:
+    result := low(n)
+    errdefer show("  cleanup sees", result)
+    return result
+
+# ... or drops the last other use of it
+fn replaces_it(n: Int) -> String!:
+    mut result := low(n)
+    errdefer result = low(0)
+    return result
+
+struct Holder:
+    mut last: String!
+    mut texts: Map[String, String!]
+
+impl Holder:
+    fn forget():
+        note("forget")
+        self.last = low(0)
+        self.texts = {}
+
+    fn field(n: Int) -> String!:
+        errdefer self.forget()
+        self.last = low(n)
+        return self.last
+
+    fn element(n: Int) -> String!:
+        errdefer self.forget()
+        self.texts = {"key": low(n)}
+        return self.texts["key"]
+
+fn either(n: Int) -> String!:
+    errdefer note("cleanup")
+    return if n > 0: low(n) else: low(0)
+
+fn matched(n: Int) -> String!:
+    errdefer note("cleanup")
+    return match n:
+        0 => low(0)
+        _ => low(n)
+
+# the match is the value of the function
+fn last_match(n: Int) -> String!:
+    errdefer note("cleanup")
+    match n:
+        0 => low(0)
+        1 => low(1)
+        2 => "a value"
+        _ => fail "failed in an arm"
+
+fn waited(task: Task[String!]) -> String!:
+    errdefer note("cleanup")
+    return await task
+
+fn selected(numbers: Channel[Int]) -> String!:
+    errdefer note("cleanup")
+    return select:
+        n := numbers.recv() => low(n.unwrap_or(0))
+        timeout 1000 => low(9)
+
+fn nested(n: Int) -> String!:
+    errdefer note("outer cleanup")
+    if n < 5:
+        errdefer note("inner cleanup")
+        defer note("inner defer")
+        if n > 0:
+            return low(n)
+    errdefer note("later cleanup")
+    return low(n)
+
+fn in_loops(n: Int) -> String!:
+    errdefer note("cleanup")
+    for name in ["a", "b", "c"].map(fn(text: String) => "{text}{n}"):
+        errdefer note("cleanup in the loop at {name}")
+        defer note("end of {name}")
+        if name.starts_with("b"):
+            return low(n)
+    return "not reached"
+
+LOCK := Mutex()
+
+fn take_lock(text: String):
+    locked LOCK:
+        note(text)
+
+fn in_lock(n: Int) -> String!:
+    errdefer take_lock("the lock is free again")
+    locked LOCK:
+        errdefer note("cleanup in the lock")
+        return low(n)
+
+fn generic[T](value: T, get: fn(T) -> String!) -> String!:
+    errdefer note("cleanup")
+    return get(value)
+
+fn passes_on[T](result: T!) -> T!:
+    errdefer note("cleanup")
+    return result
+
+interface Source:
+    fn get(n: Int) -> String!
+
+struct Failing:
+    name: String
+
+impl Source for Failing:
+    fn get(n: Int) -> String!:
+        errdefer note("cleanup of {self.name}")
+        return low(n)
+
+fn from_source(source: Source, n: Int) -> String!:
+    errdefer note("cleanup around it")
+    return source.get(n)
+
+fn number(n: Int) -> Int!Late:
+    if n > 0:
+        fail Late(n)
+    return n
+
+fn numbers(n: Int) -> Int!Late:
+    errdefer note("cleanup")
+    return number(n)
+
+fn maybe(n: Int) -> String?!:
+    if n == 1:
+        fail "maybe not"
+    return if n == 0: "text {n}" else: none
+
+fn optional(n: Int) -> String?!:
+    errdefer note("cleanup")
+    return maybe(n)
+
+fn pair(n: Int) -> (Int, String)!:
+    if n > 0:
+        fail "no pair"
+    return (n, "text")
+
+fn pairs(n: Int) -> (Int, String)!:
+    errdefer note("cleanup")
+    if n == 2:
+        return (n, "a pair is no result")
+    return pair(n)
+
+fn inside(n: Int) -> (String!)!:
+    return low(n)
+
+# a result is this function's value, so a failed one is no error of this function
+fn wrapped(n: Int) -> (String!)!:
+    errdefer note("not an error")
+    return low(n)
+
+fn unwrapped(n: Int) -> String!:
+    errdefer note("cleanup")
+    return inside(n)!
+
+fn fails() -> Int!:
+    fail "the cleanup failed"
+
+# what a cleanup returns is dropped
+fn keeps_its_own(n: Int) -> String!:
+    defer fails()
+    errdefer low(7)
+    return low(n)
+
+fn no_text() -> String?:
+    return none
+
+# an empty optional and a tuple that starts with 0 are values
+fn empty(n: Int) -> String?!:
+    errdefer note("wrong")
+    if n == 0:
+        return no_text()
+    if n == 1:
+        return none
+    value := no_text()
+    return value
+
+fn zero() -> (Int, String):
+    return (0, "zero")
+
+fn zeros(n: Int) -> (Int, String)!:
+    errdefer note("wrong")
+    if n == 0:
+        return zero()
+    value := zero()
+    return value
+
+fn off(n: Int) -> Bool!:
+    errdefer note("wrong")
+    return n > 100
+
+fn same[T](value: T) -> T!:
+    errdefer note("wrong")
+    return value
+
+fn same_failing[T](value: T, n: Int) -> T!:
+    errdefer note("cleanup")
+    if n > 0:
+        fail "same failed"
+    return value
+
+threadlocal mut LAST: String! := low(0)
+
+fn global(n: Int) -> String!:
+    LAST = low(n)
+    errdefer LAST = low(0)
+    return LAST
+
+fn loop_variable(results: List[String!]) -> String!:
+    for result in results:
+        errdefer note("cleanup in the loop")
+        if result.is_err:
+            return result
+    return "none failed"
+
+fn captured(n: Int) -> String!:
+    result := low(n)
+    get := fn() -> String!:
+        errdefer note("cleanup")
+        return result
+    return get()
+
+fn builtin(text: String) -> Int!:
+    errdefer note("cleanup for {text}")
+    return parse_int(text)
+
+fn aliased(n: Int) -> String!:
+    result := low(n)
+    other := result
+    errdefer show("  cleanup sees", result)
+    return other
+
+fn conditional(n: Int) -> String!:
+    first := low(n)
+    second := low(0)
+    errdefer show("  cleanup sees", first)
+    return if n > 0: first else: second
+
+# the `errdefer` of one arm has no part in another
+fn arms(n: Int) -> String!:
+    match n:
+        0 =>
+            errdefer note("wrong")
+            print("  first arm")
+            return "a value"
+        1 =>
+            errdefer note("cleanup of the second arm")
+            return low(n)
+        _ =>
+            return low(n)
+
+fn main():
+    for n in [0, 1]:
+        print("-- {n}")
+        show("direct", direct(n))
+        show("variable", variable(n))
+        show("parameter", parameter(low(n)))
+        show("reads it", reads_it(n))
+        show("replaces it", replaces_it(n))
+        holder := Holder(low(0), {})
+        show("field", holder.field(n))
+        show("element", holder.element(n))
+        show("either", either(n))
+        show("matched", matched(n))
+        show("waited", waited(spawn low(n)))
+        numbers_to_read := Channel[Int](1)
+        numbers_to_read.send(n)
+        show("selected", selected(numbers_to_read))
+        show("nested", nested(n))
+        show("nested later", nested(n * 5))
+        show("in loops", in_loops(n))
+        show("in lock", in_lock(n))
+        show("generic", generic(n, low))
+        show("passes on", passes_on(low(n)))
+        show("interface", from_source(Failing("it"), n))
+        closure := fn(k: Int) -> String!:
+            errdefer note("cleanup of a closure at {n}")
+            return low(k)
+        show("closure", closure(n))
+        print("typed error: {numbers(n).is_err}")
+        show("unwrapped", unwrapped(n))
+        show("keeps its own", keeps_its_own(n))
+        print("wrapped: {wrapped(n).is_err}")
+        show("global", global(n))
+        show("loop variable", loop_variable([low(0), low(n), low(2 * n)]))
+        show("captured", captured(n))
+        show("aliased", aliased(n))
+        show("conditional", conditional(n))
+    print("-- others")
+    for n in 0..3:
+        show("plain ways {n}", plain_ways(n))
+        print("optional {n}: {optional(n).is_err}")
+        print("pairs {n}: {pairs(n).is_err}")
+        print("empty {n}: {empty(n).is_err}")
+        print("zeros {n}: {zeros(n).is_err}")
+        print("off {n}: {off(n).is_err}")
+        show("arms {n}", arms(n))
+    for n in 0..4:
+        show("last match {n}", last_match(n))
+    print("same: {same(0).is_err} {same("").is_err} {same(zero()).is_err} {same(no_text()).is_err} {same(false).is_err}")
+    print("same failing: {same_failing("a", 0).is_err} {same_failing("a", 1).is_err}")
+    print("builtin: {builtin("12").is_err} {builtin("twelve").is_err}")

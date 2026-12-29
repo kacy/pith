@@ -2,11 +2,12 @@
 //!
 //! The scan makes masks of 64 bytes at a time, with a bit for each byte. The masks say which
 //! bytes are inside of a string, without a branch for every byte. LLVM makes the vector
-//! instructions out of plain loops. The scan is in Rust because `pjq` takes 18 to 48% longer
-//! with the same scan in Pith.
+//! instructions out of plain loops. The scan is in Rust because `pjq` took 18 to 48% longer
+//! with one in Pith.
 
 use super::with_bytes;
 use crate::collections::list::{with_list_mut_handle, ListTypeTag};
+use crate::strings::search;
 
 /// How many bytes a mask is for.
 const BLOCK: usize = 64;
@@ -20,26 +21,12 @@ enum Problem {
 
 /// The bytes of a block that pass a test, as bits.
 #[inline(always)]
-fn mask_of(block: &[u8; BLOCK], test: impl Fn(u8) -> bool) -> u64 {
-    let mut hits = [0u8; BLOCK];
+fn mask_of<const AVX2: bool>(block: &[u8; BLOCK], test: impl Fn(u8) -> bool) -> u64 {
+    let mut hits = [0; BLOCK];
     for (hit, &byte) in hits.iter_mut().zip(block) {
         *hit = if test(byte) { 0xff } else { 0 };
     }
-    let mut mask = 0;
-    #[cfg(target_arch = "x86_64")]
-    for (i, group) in hits.chunks_exact(16).enumerate() {
-        use std::arch::x86_64::{_mm_loadu_si128, _mm_movemask_epi8};
-        // SAFETY: a group has 16 bytes, and every x86-64 CPU has these instructions.
-        let bits = unsafe { _mm_movemask_epi8(_mm_loadu_si128(group.as_ptr().cast())) };
-        mask |= u64::from(bits as u16) << (i * 16);
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    for (i, word) in hits.chunks_exact(8).enumerate() {
-        let ones = u64::from_le_bytes(word.try_into().unwrap_or_default()) & 0x0101_0101_0101_0101;
-        // the product has the lowest bit of every byte in its highest byte
-        mask |= (ones.wrapping_mul(0x0102_0408_1020_4080) >> 56) << (i * 8);
-    }
-    mask
+    search::mask_of::<BLOCK, AVX2>(hits)
 }
 
 /// What a block has to know about the ones before it.
@@ -51,21 +38,25 @@ struct Before {
     inside: u64,
 }
 
+/// The bytes after a backslash that is not escaped itself, as bits.
+#[inline(always)]
+fn escaped_by(backslashes: u64, before: &mut Before) -> u64 {
+    const ODD: u64 = 0xaaaa_aaaa_aaaa_aaaa;
+    let rows = backslashes & !before.escaped;
+    // what the subtraction leaves is every other backslash of a row, from its first one, and the
+    // byte after a row of an odd size
+    let codes = (rows << 1 | ODD).wrapping_sub(rows) ^ ODD;
+    let escaped = codes ^ (backslashes | before.escaped);
+    before.escaped = (codes & backslashes) >> 63;
+    escaped
+}
+
 /// The punctuation in a block, as bits. Only the bytes in `used` count.
 #[inline(always)]
-fn punctuation(block: &[u8; BLOCK], used: u64, before: &mut Before) -> Result<u64, Problem> {
-    let backslashes = mask_of(block, |byte| byte == b'\\') & used;
-    let mut escaped = before.escaped;
-    before.escaped = 0;
-    // a backslash is for the byte after it, which can be a backslash too
-    let mut left = backslashes & !escaped;
-    while left != 0 {
-        let backslash = left & left.wrapping_neg();
-        escaped |= backslash << 1;
-        before.escaped = backslash >> 63;
-        left &= !(backslash | backslash << 1);
-    }
-    let quotes = mask_of(block, |byte| byte == b'"') & used & !escaped;
+fn punctuation<const AVX2: bool>(block: &[u8; BLOCK], used: u64, before: &mut Before) -> Result<u64, Problem> {
+    let backslashes = mask_of::<AVX2>(block, |byte| byte == b'\\') & used;
+    let escaped = escaped_by(backslashes, before);
+    let quotes = mask_of::<AVX2>(block, |byte| byte == b'"') & used & !escaped;
     // every bit from the first quote up to the second, from the third up to the fourth, ...
     let mut inside = quotes;
     for step in [1, 2, 4, 8, 16, 32] {
@@ -73,12 +64,12 @@ fn punctuation(block: &[u8; BLOCK], used: u64, before: &mut Before) -> Result<u6
     }
     inside ^= before.inside;
     before.inside = if inside >> 63 == 1 { u64::MAX } else { 0 };
-    let controls = mask_of(block, |byte| byte < b' ') & used;
+    let controls = mask_of::<AVX2>(block, |byte| byte < b' ') & used;
     if (controls & inside) | (backslashes & !inside) != 0 {
         return Err(Problem::Syntax);
     }
     // `[` and `]` are `{` and `}` without the bit 0x20
-    let marks = mask_of(block, |byte| {
+    let marks = mask_of::<AVX2>(block, |byte| {
         (byte | 0x20 == b'{') | (byte | 0x20 == b'}') | (byte == b':') | (byte == b',')
     });
     Ok(marks & used & !inside | quotes)
@@ -87,35 +78,49 @@ fn punctuation(block: &[u8; BLOCK], used: u64, before: &mut Before) -> Result<u6
 /// Add `at` and the number of each bit that is set to `places`.
 #[inline(always)]
 fn push_places(places: &mut Vec<i64>, mut found: u64, at: usize) -> Result<(), Problem> {
+    let len = places.len();
     places.try_reserve(BLOCK).map_err(|_| Problem::Memory)?;
-    let mut len = places.len();
-    for place in places.spare_capacity_mut() {
-        if found == 0 {
-            break;
-        }
-        place.write((at + found.trailing_zeros() as usize) as i64);
+    let room = &mut places.spare_capacity_mut()[..BLOCK];
+    let mut count = 0;
+    while found != 0 {
+        room[count].write((at + found.trailing_zeros() as usize) as i64);
         found &= found - 1;
-        len += 1;
+        count += 1;
     }
-    // SAFETY: the loop wrote every number from the old length up to `len`.
-    unsafe { places.set_len(len) };
+    // SAFETY: the loop wrote `count` numbers after the old ones.
+    unsafe { places.set_len(len + count) };
     Ok(())
 }
 
-/// Add the places of the punctuation in `data[start..end]` to `places`. Inlined
-/// into its caller, it takes up to 10% longer.
-#[inline(never)]
+/// Add the places of the punctuation in `data[start..end]` to `places`.
 fn scan(data: &[u8], start: usize, end: usize, places: &mut Vec<i64>) -> Result<(), Problem> {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the CPU has AVX2.
+        return unsafe { scan_with_avx2(data, start, end, places) };
+    }
+    scan_blocks::<false>(data, start, end, places)
+}
+
+/// `scan` for a CPU with AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn scan_with_avx2(data: &[u8], start: usize, end: usize, places: &mut Vec<i64>) -> Result<(), Problem> {
+    scan_blocks::<true>(data, start, end, places)
+}
+
+#[inline(always)]
+fn scan_blocks<const AVX2: bool>(data: &[u8], start: usize, end: usize, places: &mut Vec<i64>) -> Result<(), Problem> {
     let mut before = Before::default();
     let (blocks, rest) = data[start..end].as_chunks::<BLOCK>();
     let mut at = start;
     for block in blocks {
-        push_places(places, punctuation(block, u64::MAX, &mut before)?, at)?;
+        push_places(places, punctuation::<AVX2>(block, u64::MAX, &mut before)?, at)?;
         at += BLOCK;
     }
     let mut last = [0; BLOCK];
     last[..rest.len()].copy_from_slice(rest);
-    push_places(places, punctuation(&last, (1 << rest.len()) - 1, &mut before)?, at)?;
+    push_places(places, punctuation::<AVX2>(&last, (1 << rest.len()) - 1, &mut before)?, at)?;
     if before.inside == 0 { Ok(()) } else { Err(Problem::Syntax) }
 }
 

@@ -1361,7 +1361,6 @@ fn register_struct_declaration(node_idx: Int, node: Node):
                 resolving_c_types = extern_library(node) != ""
                 ftid := resolve_type_implementation(cn.children[0])
                 resolving_c_types = before
-                refuse_array(cn.children[0], ftid, "a field")
                 field_types.push(ftid)
                 if cn.value.contains(" weak"):
                     check_weak_field(fname, ftid)
@@ -2304,6 +2303,8 @@ fn check_function_declaration(node: Node):
                 define_binding_at(fn_scope, pname, fn_info.param_types[param_idx], cn.value.contains(" mut"), child)
             note_fn_binding_name(pname, child)
             param_idx += 1
+        elif cn.kind == "returns" and name == "main":
+            refuse_array(cn.children[0], fn_info.return_type, "the result of `main`")
         elif cn.kind == "body":
             check_body_holding(node, child, fn_scope)
 
@@ -4264,6 +4265,9 @@ fn check_array_target(array_idx: Int, scope_id: Int) -> Bool:
         return check_variable_target(array_idx, scope_id) and (not binding_is_module_level(scope_id, node.value) or check_global_target(array_idx))
     if names_module_member(array_idx):
         return check_global_target(array_idx)
+    if node.kind == "field_access":
+        note_field_write(c_get_expr_type(node.children[0]), node.value, array_idx)
+        return true
     refuse_target(array_idx)
     return false
 
@@ -5138,7 +5142,7 @@ fn type_has_text(tid: Int, seen: Map[Int, Bool]) -> Bool:
         return type_has_text(info.inner, seen) and type_has_text(info.value_type, seen)
     # containers render as "[a, b]" / "{k: v}"; structs render through a
     # show() impl or a synthesized "Name(field: value)" form
-    if info.kind == "list" or info.kind == "set":
+    if info.kind == "list" or info.kind == "set" or info.kind == "array":
         return type_has_text(info.inner, seen)
     if info.kind == "map":
         return type_has_text(info.key_type, seen) and type_has_text(info.value_type, seen)
@@ -10558,6 +10562,7 @@ fn read_as_list(idx: Int, tid: Int, scope_id: Int) -> Int:
     if not is_array_type(tid):
         return tid
     wrap_node(idx, "method_call", "to_list")
+    note_literal_target(node_child(idx, 0), tid)
     return c_check_expr(idx, scope_id)
 
 fn check_list_expression(node: Node, scope_id: Int) -> Int:
@@ -10914,7 +10919,6 @@ fn instantiate_generic_struct_type(decl_idx: Int, type_args: List[Int]) -> Int:
             field_mut.push(is_mut)
             if cn.children.len() > 0:
                 ftid := resolve_type_with_substitution_map(cn.children[0], generic_params, type_args)
-                refuse_array(cn.children[0], ftid, "a field")
                 field_types.push(ftid)
                 if cn.value.contains(" weak"):
                     check_weak_field(fname, ftid)

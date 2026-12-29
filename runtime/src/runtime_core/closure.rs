@@ -6,8 +6,8 @@ use super::struct_rc::release_struct;
 use super::struct_weak::pith_struct_weak_release;
 use crate::child_kind::{
     BYTES as CLOSURE_TAG_BYTES, CHANNEL as CLOSURE_TAG_CHANNEL, CLOSURE as CLOSURE_TAG_CLOSURE,
-    LIST as CLOSURE_TAG_LIST, MAP as CLOSURE_TAG_MAP, STRING as CLOSURE_TAG_STRING, STRUCT as CLOSURE_TAG_STRUCT, SYNC as CLOSURE_TAG_SYNC,
-    WEAK as CLOSURE_TAG_WEAK,
+    LIST as CLOSURE_TAG_LIST, MAP as CLOSURE_TAG_MAP, STRING as CLOSURE_TAG_STRING,
+    STRUCT as CLOSURE_TAG_STRUCT, SYNC as CLOSURE_TAG_SYNC, WEAK as CLOSURE_TAG_WEAK,
 };
 use std::sync::atomic::Ordering;
 

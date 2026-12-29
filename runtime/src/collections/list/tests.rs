@@ -800,3 +800,21 @@ fn cyclic_shared_list_writes_and_extend_maintain_counts() {
         pith_list_release(xs);
     }
 }
+
+#[test]
+fn a_copy_and_a_slice_keep_the_kind_of_the_elements() {
+    // every code that `element_tag_from_code` knows
+    for code in [0, 1, 2, 3, 4, 5, 6, 8, 9] {
+        // SAFETY: the lists are empty, and each is released once.
+        unsafe {
+            let list = pith_list_new(8, code);
+            let copy = pith_list_copy(list.ptr as i64);
+            let slice = pith_list_slice_copy(list.ptr as i64, 0, 1);
+            for handle in [list.ptr as i64, copy, slice] {
+                let tag = (*(handle as *const ListImpl)).type_tag;
+                assert_eq!(tag as i32, code);
+                pith_list_release_handle(handle);
+            }
+        }
+    }
+}

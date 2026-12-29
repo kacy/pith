@@ -30,6 +30,7 @@
 from ast import get_node, binding_name
 from errors import Diagnostic
 from checker import c_get_expr_type, called_declaration
+from checker_tables import definition_of_contains, definition_of_get
 from types import get_type_info, get_type_name, is_error_type
 from driver import get_resolved_module_file, get_resolved_module_path
 
@@ -39,8 +40,8 @@ struct LockGraph:
     fn_index: Map[Int, Int] = {}
     fn_nodes: List[Int] = []
     fn_modules: List[Int] = []
-    # each module's globals, keyed "module\tname"
-    globals: Map[String, Bool] = {}
+    # the binding of each module global, with the global's module and name
+    globals: Map[Int, String] = {}
     # each module's name for the mutexes it declares
     module_labels: List[String]
     # the mutexes a function takes itself, then through its callees
@@ -142,7 +143,7 @@ fn collect_lock_functions(idx: Int, module: Int, g: LockGraph):
         g.callees.push([])
         return
     if node.kind == "binding" and node.value != "":
-        g.globals.insert(module.to_string() + "\t" + binding_name(node.value), true)
+        g.globals.insert(idx, g.module_labels[module] + "." + binding_name(node.value))
         return
     if node.kind == "module" or node.kind == "pub" or node.kind == "impl_decl":
         for child in node.children:
@@ -153,11 +154,11 @@ fn collect_lock_functions(idx: Int, module: Int, g: LockGraph):
 fn mutex_name(idx: Int, module: Int, g: LockGraph) -> String:
     node := get_node(idx)
     if node.kind == "ident":
-        if g.globals.contains_key(module.to_string() + "\t" + node.value):
-            name := g.module_labels[module] + "." + node.value
+        decl := if definition_of_contains(idx): definition_of_get(idx) else: -1
+        name := g.globals.get_default(decl, "")
+        if name != "":
             g.global_names.insert(name, true)
-            return name
-        return ""
+        return name
     if node.kind == "index" and node.children.len() >= 1:
         name := mutex_name(node.children[0], module, g)
         if name != "":

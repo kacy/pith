@@ -11,7 +11,8 @@
 //! that runs pith code installs once (`enter_thread`). it checks the fault
 //! address against the guard of the green task running on the thread, then
 //! against the thread's own guard. a hit writes one line to stderr and exits
-//! with `STACK_OVERFLOW_EXIT`. anything else is a real crash: the handler puts
+//! with `STACK_OVERFLOW_EXIT`. an access of the first page is a runtime error
+//! too, with status 1. anything else is a real crash: the handler puts
 //! back the disposition it replaced and returns, the faulting instruction runs
 //! again, and the process dies by the original signal (with its core dump) or
 //! reaches the handler that was there before.
@@ -441,8 +442,15 @@ extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, context: *m
     // si_addr is an address.
     let (code, addr) = unsafe { ((*info).si_code, (*info).si_addr() as usize) };
     let page = PAGE_SIZE.load(Ordering::Acquire);
-    // Reject NULL-page dereferences (`addr < page`) so they are never
-    // misreported as a stack overflow.
+    // nothing in the first page can ever be read, so an access there from pith code is of a value
+    // that was never made. an address the cpu can't form also arrives as 0, with another code.
+    if is_failed_access(code) && addr < page && raised_by_pith(context, page) {
+        report(
+            &[b"read of a value that does not exist: a global that has no value yet, or a null Pointer"],
+            capture_fault_trace(context, current_thread_stack_bounds(false)).as_ref(),
+            1,
+        );
+    }
     if code > 0 && addr >= page {
         if let Some((id, bottom, top)) = crate::concurrency::green::running_task_stack_bounds() {
             if bottom >= page
@@ -460,6 +468,7 @@ extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, context: *m
                         b" KiB; PITH_GREEN_STACK_KB sets the size)",
                     ],
                     trace.as_ref(),
+                    STACK_OVERFLOW_EXIT,
                 );
             }
         }
@@ -472,9 +481,9 @@ extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, context: *m
             let bounds = current_thread_stack_bounds(false).map(|(lo, hi)| (lo.max(min_mapped), hi));
             let trace = capture_fault_trace(context, bounds);
             if IS_MAIN.with(|m| m.get()) {
-                report(&[b"stack overflow in the main thread"], trace.as_ref());
+                report(&[b"stack overflow in the main thread"], trace.as_ref(), STACK_OVERFLOW_EXIT);
             }
-            report(&[b"stack overflow in a task thread"], trace.as_ref());
+            report(&[b"stack overflow in a task thread"], trace.as_ref(), STACK_OVERFLOW_EXIT);
         }
     }
     // not an overflow: put back what was there and let the fault happen again.
@@ -499,6 +508,27 @@ extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, context: *m
     }
 }
 
+/// whether a signal with this `si_code` comes from an access to an address that can't be used.
+/// linux has a code of its own for one with nothing mapped at it. macos maps the first pages
+/// without any access, and gives a read of them the code for that.
+#[cfg(not(any(pith_asan, pith_tsan)))]
+fn is_failed_access(code: libc::c_int) -> bool {
+    const SEGV_MAPERR: libc::c_int = 1;
+    const SEGV_ACCERR: libc::c_int = 2;
+    code == SEGV_MAPERR || (code == SEGV_ACCERR && cfg!(target_vendor = "apple"))
+}
+
+/// whether a fault comes from the program and not from a c library's code. a call of a null
+/// function has the address of the function as its pc.
+#[cfg(not(any(pith_asan, pith_tsan)))]
+fn raised_by_pith(context: *const libc::c_void, page: usize) -> bool {
+    // SAFETY: `context` is the kernel `ucontext_t` passed to `on_fault`.
+    match unsafe { crate::backtrace::extract_ucontext_pc_fp(context) } {
+        Some((pc, _)) => pc < page || crate::overflow_trap::pc_in_main_executable(pc),
+        None => false,
+    }
+}
+
 #[cfg(not(any(pith_asan, pith_tsan)))]
 fn capture_fault_trace(
     context: *mut libc::c_void,
@@ -513,11 +543,11 @@ fn capture_fault_trace(
 }
 
 /// write `pith runtime error: <parts>` and a newline to stderr (plus an
-/// optional async-signal-safe stack trace), then exit with `STACK_OVERFLOW_EXIT`
+/// optional async-signal-safe stack trace), then exit with `status`
 /// without running atexit handlers or destructors, none of which is safe from
 /// a signal.
 #[cfg(not(any(pith_asan, pith_tsan)))]
-fn report(parts: &[&[u8]], trace: Option<&crate::backtrace::CapturedTrace>) -> ! {
+fn report(parts: &[&[u8]], trace: Option<&crate::backtrace::CapturedTrace>, status: i32) -> ! {
     let write = |bytes: &[u8]| {
         // SAFETY: `write` is async-signal-safe and the slice is valid. a short
         // or failed write loses part of the message, which nothing can fix
@@ -533,7 +563,7 @@ fn report(parts: &[&[u8]], trace: Option<&crate::backtrace::CapturedTrace>) -> !
         crate::backtrace::write_backtrace_raw(trace);
     }
     // SAFETY: `_exit` is async-signal-safe and ends the process.
-    unsafe { libc::_exit(STACK_OVERFLOW_EXIT) }
+    unsafe { libc::_exit(status) }
 }
 
 /// a number's decimal digits in a fixed buffer, formatted without allocating.

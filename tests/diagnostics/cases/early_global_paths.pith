@@ -1,0 +1,163 @@
+# E329: the ways in which an initializer gets to a global that has no value yet.
+import modules.early_global_words as words
+
+fn first_name() -> String:
+    return stored_name(0)
+
+struct Label:
+    size: Int
+    text: String = first_name()
+    color: String = "red"
+
+struct Handler:
+    run: fn(Int) -> Int
+
+struct Countdown:
+    pub mut left: Int
+
+interface Sized:
+    fn size() -> Int
+
+struct Box:
+    side: Int
+
+PER_FOUR := per_call(4)
+THROUGH_MANY := one()
+IN_CLOSURE := call_closure()
+PASSED := apply(per_name, 4)
+MAPPED := map_names()
+PIPED := pipe_name()
+IN_FIELD := run_field()
+IN_TABLE := run_table()
+IN_LIST := run_each()
+ISOLATED := run_isolated()
+IN_INTERFACE := size_of(Box(2))
+IN_LOOP := count_down()
+SHOWN := show_any(Box(3))
+SPAWNED := spawn_reader()
+DEFERRED := defer_reader()
+DEFAULTED := default_label()
+PER_TASK := read_per_task()
+mut ITSELF := read_itself()
+
+NAMES := ["ann", "bob"]
+threadlocal mut names_here := copy_names()
+threadlocal mut ping := read_pong()
+threadlocal mut pong := read_ping()
+
+fn stored_name(index: Int) -> String:
+    return NAMES[index]
+
+fn per_name(total: Int) -> Int:
+    return total / NAMES.len()
+
+fn per_call(total: Int) -> Int:
+    return per_name(total)
+
+fn one() -> Int:
+    return two()
+
+fn two() -> Int:
+    return three()
+
+fn three() -> Int:
+    return four()
+
+fn four() -> Int:
+    return five()
+
+fn five() -> Int:
+    return per_name(6)
+
+fn call_closure() -> Int:
+    double := fn(n: Int) => n * NAMES.len()
+    return double(2)
+
+fn apply(action: fn(Int) -> Int, value: Int) -> Int:
+    return apply_again(action, value)
+
+fn apply_again(action: fn(Int) -> Int, value: Int) -> Int:
+    return action(value)
+
+fn map_names() -> List[Int]:
+    return [2, 4].map(per_name)
+
+fn pipe_name() -> Int:
+    return 4 | per_name
+
+fn run_field() -> Int:
+    handler := Handler(per_name)
+    return handler.run(2)
+
+fn run_table() -> Int:
+    table := {"name": per_name}
+    action := table["name"]
+    return action(2)
+
+fn run_each() -> List[Int]:
+    return [per_name].map(fn(action: fn(Int) -> Int) => action(3))
+
+fn run_isolated() -> String:
+    return isolate_call(fn():
+        print("{NAMES.len()}")
+    )
+
+impl Sized for Box:
+    fn size() -> Int:
+        return self.side * NAMES.len()
+
+fn size_of(value: Sized) -> Int:
+    return value.size()
+
+impl Countdown:
+    fn next() -> Int?:
+        self.left -= 1
+        if self.left < NAMES.len():
+            return none
+        return self.left
+
+fn count_down() -> Int:
+    mut total := 0
+    for left in Countdown(9):
+        total += left
+    return total
+
+impl Box:
+    fn show() -> String:
+        return "box of {NAMES.len()}"
+
+fn show_any[T](value: T) -> String:
+    return "<{value}>"
+
+fn spawn_reader() -> Int:
+    task := spawn per_name(2)
+    return await task
+
+fn defer_reader() -> Int:
+    defer per_name(2)
+    return 1
+
+fn default_label() -> Int:
+    return Label(size: 4, color: "blue").text.len()
+
+fn copy_names() -> List[String]:
+    return NAMES
+
+fn read_per_task() -> Int:
+    return names_here.len()
+
+fn read_itself() -> Int:
+    return ITSELF + 1
+
+fn read_ping() -> Int:
+    return ping + 1
+
+fn read_pong() -> Int:
+    return pong + 1
+
+impl words.Word:
+    fn show() -> String:
+        return NAMES[0] + self.text
+
+fn main():
+    print("{words.SHOWN}")

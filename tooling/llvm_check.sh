@@ -42,8 +42,8 @@ else
   echo "skip the leak check: it reads /proc"
 fi
 
-# whether the default backend gets this case wrong as well, which makes it a
-# problem with the machine
+# whether the default backend gets this case wrong as well. then the fault isn't in
+# the llvm backend, but on arm no other job would report it
 fails_anyway() {
   if [ ! -f "tests/cases/$1.pith" ]; then
     [ -f "$work/aborts-default" ] ||
@@ -61,15 +61,16 @@ clang_version=$(clang --version | sed -n 's/.*clang version \([0-9]*\).*/\1/p')
 bad=0
 failed=$(cat "$work"/*.log | sed -n 's/^FAIL \([^ ]*\).*/\1/p' | sort -u)
 for name in $failed; do
+  also=
   if fails_anyway "$name"; then
-    echo "skip $name: the default backend fails it here too"
+    also=", and the default backend fails it too"
   elif [ "${clang_version:-99}" -lt 21 ] && [[ $name == *backtrace* ]]; then
     echo "skip $name: llvm $clang_version leaves inlined callers out of traces"
-  else
-    echo "FAIL $name"
-    grep -h -A 25 "^FAIL $name\b" "$work"/*.log | head -n 30
-    bad=1
+    continue
   fi
+  echo "FAIL $name$also"
+  grep -h -A 25 "^FAIL $name\b" "$work"/*.log | head -n 30
+  bad=1
 done
 
 echo "--- calls to and from a C library, both backends ---"

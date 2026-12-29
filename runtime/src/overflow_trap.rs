@@ -147,7 +147,7 @@ fn collect_main_exec_ranges() {}
 
 /// Async-signal-safe check that `[pc, pc + TRAP_INSN_LEN)` falls inside an
 /// executable segment of the main binary (when ranges were collected).
-fn pc_in_main_executable(pc: usize) -> bool {
+pub(crate) fn pc_in_main_executable(pc: usize) -> bool {
     #[cfg(target_os = "linux")]
     {
         // `OnceLock::get()` is a single wait-free Acquire load + read (async-signal-safe).

@@ -86,6 +86,26 @@ docs: http://127.0.0.1:8083/
 module, and you'd write `sites.load_sites(...)`. The standard library works the
 same way: `import std.fs as fs`.
 
+## Values outside functions
+
+A file can also hold values that every function below them can use:
+
+```pith
+import std.fs as fs
+
+DEFAULT_FILE := "sites.txt"
+HAS_SITES := fs.exists(DEFAULT_FILE)
+
+fn main():
+    print("{DEFAULT_FILE}: {HAS_SITES}")
+```
+
+Pith works them out before `main` starts, from the top of the file to the bottom. The
+modules a file imports go first, so their values are ready for this file's. If a value
+calls a function that needs another value from further down, the program doesn't
+compile, and [E329](../errors.md#e329-a-global-that-is-used-before-it-has-a-value) says
+which one to move up.
+
 ## Tests live next to the code
 
 Add these to the bottom of `sites.pith`:

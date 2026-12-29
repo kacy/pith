@@ -725,6 +725,47 @@ fn a_stray_wake_leaves_a_waiter_in_its_place() {
     set_current_worker(None);
 }
 
+// a task that a wake moved to another thread finds the lock taken again. it has to know there
+// too that it is a task, and which one: a thread that takes itself for no task sleeps, and its
+// worker with it.
+#[test]
+fn a_task_waits_again_for_a_mutex_on_another_thread() {
+    use crate::concurrency::mutex::*;
+    let _guard = PREEMPT_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    set_current_worker(Some(0));
+    while take_pinned_on_0().is_some() {}
+
+    let m = pith_mutex_new();
+    unsafe { pith_mutex_lock(m) }; // held by this thread
+    let m_addr = m as usize;
+    let id = push_ready_task(task_running(7, move || unsafe {
+        pith_mutex_lock(m_addr as *mut PithMutexHandle);
+        pith_mutex_unlock(m_addr as *mut PithMutexHandle);
+    }));
+    run_task(id);
+    for _ in 0..3 {
+        assert_eq!(state_of(id), S_PARKED);
+        unsafe {
+            pith_mutex_unlock(m);
+            pith_mutex_lock(m);
+        }
+        assert_eq!(take_pinned_on_0(), Some(id));
+        let (done, returned) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            set_current_worker(Some(0));
+            run_task(id);
+            let _ = done.send(());
+        });
+        let returned = returned.recv_timeout(Duration::from_secs(20));
+        assert!(returned.is_ok(), "the thread sleeps in place of the task");
+    }
+    unsafe { pith_mutex_unlock(m) };
+    assert_eq!(take_pinned_on_0(), Some(id));
+    run_task(id);
+    assert_eq!(completion(id), Some(7));
+    set_current_worker(None);
+}
+
 // a mutex unlock from another worker leaves the waiter on its owner, where a
 // plain wake from that worker moves it. the difference is what keeps a contended
 // lock from gathering its users onto one worker.

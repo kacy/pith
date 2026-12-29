@@ -217,6 +217,12 @@ thread_local! {
 //    compile to that shape, which is why the accessors below are ordinary
 //    inlinable functions and cost nothing on the hot path.
 //
+//    only x86-64 linux has such an instruction. arm reads the base into a
+//    register (`mrs x8, tpidr_el0`) in this model too, and a loop that parks
+//    then keeps the base of the thread it began on. `build.rs` sets
+//    `pith_direct_tls` where the one instruction exists. everywhere else the
+//    accessors are not inlined, as in rule 2.
+//
 // 2. a cell whose *address* has to exist as a value (the lazily initialized
 //    handle behind the pool slot, the `RefCell` maps `TLS_GLOBALS` and
 //    `MY_MUTATOR`) is touched only inside a `#[inline(never)]` function that
@@ -237,8 +243,8 @@ thread_local! {
 ///
 /// a task id is task-owned: reading it once at the top of a block site and
 /// carrying it across a park is right, and every block site does exactly that.
-#[cfg_attr(any(pith_asan, pith_tsan, not(target_os = "linux")), inline(never))]
-#[cfg_attr(not(any(pith_asan, pith_tsan, not(target_os = "linux"))), inline)]
+#[cfg_attr(not(pith_direct_tls), inline(never))]
+#[cfg_attr(pith_direct_tls, inline)]
 pub(crate) fn current_task() -> Option<TaskId> {
     CURRENT_TASK.with(|c| c.get())
 }
@@ -352,18 +358,16 @@ pub(crate) fn task_stack_size() -> usize {
 /// netpoller keys its per-worker pollers by it. a worker index is
 /// thread-owned: it must not be carried across a park, and a caller that
 /// needs it after one calls this again.
-#[cfg_attr(any(pith_asan, pith_tsan, not(target_os = "linux")), inline(never))]
-#[cfg_attr(not(any(pith_asan, pith_tsan, not(target_os = "linux"))), inline)]
+#[cfg_attr(not(pith_direct_tls), inline(never))]
+#[cfg_attr(pith_direct_tls, inline)]
 pub(crate) fn current_worker() -> Option<usize> {
     CURRENT_WORKER.with(|c| c.get())
 }
 
 /// the worker whose `WorkerCache` this os thread owns, or `None` off the real
-/// worker pool. thread-owned like `current_worker`: kept behind an
-/// `inline(never)` barrier on non-Linux/sanitizer targets so LLVM cannot cache
-/// its dynamic TLS address across a green-task park and migration.
-#[cfg_attr(any(pith_asan, pith_tsan, not(target_os = "linux")), inline(never))]
-#[cfg_attr(not(any(pith_asan, pith_tsan, not(target_os = "linux"))), inline)]
+/// worker pool. thread-owned like `current_worker`.
+#[cfg_attr(not(pith_direct_tls), inline(never))]
+#[cfg_attr(pith_direct_tls, inline)]
 pub(super) fn cache_owner() -> Option<usize> {
     CACHE_OWNER.with(|c| c.get())
 }
@@ -411,8 +415,8 @@ pub(super) fn swap_task_identity(
 /// so it stays right across a park, even when the task resumes on another
 /// thread, and the `threadlocal` initializer thunk (pith code, which can
 /// park) may run between a read of this and the map insert that follows.
-#[cfg_attr(any(pith_asan, pith_tsan, not(target_os = "linux")), inline(never))]
-#[cfg_attr(not(any(pith_asan, pith_tsan, not(target_os = "linux"))), inline)]
+#[cfg_attr(not(pith_direct_tls), inline(never))]
+#[cfg_attr(pith_direct_tls, inline)]
 pub(crate) fn current_task_tls() -> Option<*mut TlsMap> {
     task_of_code()?;
     let ptr = crate::runtime_core::tls::active_tls_map();

@@ -6,8 +6,8 @@
 # of re-walking every module AST four times.
 
 from ast import Node, add_node, get_node, unwrap_pub, binding_name, strip_generic_params, parse_import_spec, from_import_alias_receiver
-from checker import c_generic_node_tids
-from checker_tables import c_get_expr_type, called_declaration, get_definition_of
+from checker import c_generic_node_tids, c_user_method
+from checker_tables import c_get_expr_type, called_declaration, get_definition_of, is_interface_value_type
 from checker_methods import method_tid_key, has_method_declaration, get_method_declaration_index
 from driver import get_resolved_module_path
 from pith_builtins import ASSERTIONS, TESTING, TYPES_WITH_METHODS, builtin_method, builtins_of, pith_builtins
@@ -27,6 +27,9 @@ pub LIST_MUTATOR_BUILTINS := ",sha256_blocks,sha512_blocks,bytes_scan_json_struc
 
 # the declaration kinds a name can resolve to that hold no value of their own
 pub NAMED_DECLS := ",fn_decl,struct_decl,enum_decl,interface_decl,test_decl,"
+
+# the kinds of type types_fit compares
+FITTED_KINDS := ",function,list,set,task,channel,optional,map,result,tuple,struct,enum,primitive,"
 
 # the program's functions, for the spawn search and sharing passes. `nodes[k]`
 # is a function's declaration node and `modules[k]` the index of its module in
@@ -223,7 +226,7 @@ pub fn resolve_call(idx: Int, module: Int, fns: ProgramFns, out: List[Int]):
                 mut seen: Map[Int, Bool] := {}
                 for t in node_typings(node.children[0]):
                     if get_type_info(t).kind == "result":
-                        push_show_for_type(t, fns, seen, out)
+                        push_show_for_type(t, true, fns, seen, out)
 
 ## the calls the lowering makes at `idx` that the source does not spell: the
 ## `next()` a `for` loop over an iterator runs on each pass, and the `show()`
@@ -235,19 +238,83 @@ pub fn resolve_call(idx: Int, module: Int, fns: ProgramFns, out: List[Int]):
 pub fn implicit_calls(idx: Int, fns: ProgramFns) -> List[Int]:
     if fns.implicit.contains_key(idx):
         return fns.implicit[idx]
-    node := get_node(idx)
     mut calls: List[Int] := []
+    implicit := implicit_receivers(get_node(idx))
+    for receiver_idx in implicit.1:
+        push_implicit_call(receiver_idx, implicit.0, fns, calls)
+    fns.implicit.insert(idx, calls)
+    return calls
+
+# the method that the lowering calls at a node, and the values that it calls it on.
+fn implicit_receivers(node: Node) -> (String, List[Int]):
     if node.kind == "for_stmt" and node.children.len() >= 2 and get_node(node.children[0]).kind != "range":
-        push_implicit_call(node.children[0], "next", fns, calls)
-    elif node.kind == "string_interp":
+        return ("next", [node.children[0]])
+    mut shown: List[Int] := []
+    if node.kind == "string_interp":
         for child in node.children:
             mut part := child
             if get_node(part).kind == "interp_spec" and get_node(part).children.len() > 0:
                 part = get_node(part).children[0]
             if get_node(part).kind != "lit":
-                push_implicit_call(part, "show", fns, calls)
-    fns.implicit.insert(idx, calls)
-    return calls
+                shown.push(part)
+    return ("show", shown)
+
+## the functions that run at a node, as far as the types say: the one that a call or a
+## method call names, and those that the lowering calls there without the source spelling it.
+## where the types don't say whose method it is, resolve_call adds every one of that name,
+## and this adds none. nor does it for a call through a function value or an interface.
+pub fn typed_targets(idx: Int, module: Int, fns: ProgramFns) -> List[Int]:
+    node := get_node(idx)
+    mut out: List[Int] := []
+    mut shown: Map[Int, Bool] := {}
+    implicit := implicit_receivers(node)
+    for receiver_idx in implicit.1:
+        for tid in node_typings(receiver_idx):
+            if implicit.0 == "next":
+                push_typed_method(tid, "next", fns, out)
+            else:
+                push_show_for_type(tid, false, fns, shown, out)
+    if node.children.len() == 0 or (node.kind != "call" and node.kind != "method_call"):
+        return out
+    decl := called_declaration(idx)
+    if node.kind == "call":
+        if fns.module_of.contains_key(decl):
+            out.push(decl)
+        elif decl < 0 and get_node(node.children[0]).kind == "ident":
+            push_named_fn(module, get_node(node.children[0]).value, fns, out)
+        return out
+    receiver_idx := node.children[0]
+    if interface_receiver(receiver_idx) >= 0:
+        return out
+    in_generic := is_error_type(c_get_expr_type(receiver_idx)) and c_generic_node_tids(receiver_idx).len() > 0
+    if fns.module_of.contains_key(decl) and not in_generic:
+        out.push(decl)
+        return out
+    for tid in node_typings(receiver_idx):
+        push_typed_method(tid, node.value, fns, out)
+        if node.value == "to_string" and get_type_info(tid).kind == "result":
+            push_show_for_type(tid, false, fns, shown, out)
+    return out
+
+## the interface type of a receiver that is an interface value, or -1.
+pub fn interface_receiver(receiver_idx: Int) -> Int:
+    for tid in node_typings(receiver_idx):
+        if is_interface_value_type(tid):
+            return tid
+    return -1
+
+# push the method `name` that a value of type `tid` has, from the program or a builtin
+# written in Pith.
+fn push_typed_method(tid: Int, name: String, fns: ProgramFns, out: List[Int]):
+    decl := c_user_method(tid, name)
+    if decl >= 0:
+        out.push(decl)
+    else:
+        push_builtin_method(tid, name, fns, out)
+
+fn push_builtin_method(tid: Int, name: String, fns: ProgramFns, out: List[Int]):
+    type_name := if tid == TID_STRING: "string" else: get_type_name(tid)
+    push_builtin(builtin_method(type_name, name), fns, out)
 
 fn push_implicit_call(receiver_idx: Int, name: String, fns: ProgramFns, calls: List[Int]):
     receiver := get_node(receiver_idx)
@@ -275,26 +342,26 @@ fn resolve_implicit_call(node: Node, fns: ProgramFns, out: List[Int]):
         out.extend(fns.methods_by_name["show"])
     mut seen: Map[Int, Bool] := {}
     for t in typings:
-        push_show_for_type(t, fns, seen, out)
+        push_show_for_type(t, true, fns, seen, out)
 
 # the show() functions that the text of a value of type `tid` can call: a struct's own,
 # or those of the values inside a struct, a container, an optional, a result or a tuple.
-# an untyped value may call any. `seen` has the types already looked at.
-fn push_show_for_type(tid: Int, fns: ProgramFns, seen: Map[Int, Bool], out: List[Int]):
+# an untyped value may call any, which `by_name` adds. `seen` has the types already looked at.
+fn push_show_for_type(tid: Int, by_name: Bool, fns: ProgramFns, seen: Map[Int, Bool], out: List[Int]):
     if tid < 0 or seen.contains_key(tid):
         return
     seen.insert(tid, true)
     if is_error_type(tid):
-        if fns.methods_by_name.contains_key("show"):
+        if by_name and fns.methods_by_name.contains_key("show"):
             out.extend(fns.methods_by_name["show"])
         return
     info := get_type_info(tid)
     if info.kind == "optional" or info.kind == "result" or info.kind == "list" or info.kind == "set":
-        push_show_for_type(info.inner, fns, seen, out)
+        push_show_for_type(info.inner, by_name, fns, seen, out)
     if info.kind == "result" or info.kind == "map":
-        push_show_for_type(info.value_type, fns, seen, out)
+        push_show_for_type(info.value_type, by_name, fns, seen, out)
     for element in info.elements:
-        push_show_for_type(element, fns, seen, out)
+        push_show_for_type(element, by_name, fns, seen, out)
     if info.kind != "struct":
         return
     mut key := method_tid_key(tid, "show")
@@ -303,15 +370,15 @@ fn push_show_for_type(tid: Int, fns: ProgramFns, seen: Map[Int, Bool], out: List
     if has_method_declaration(key):
         out.push(get_method_declaration_index(key))
         return
-    if get_type_name(tid).contains("[") and fns.methods_by_name.contains_key("show"):
+    if by_name and get_type_name(tid).contains("[") and fns.methods_by_name.contains_key("show"):
         # a generic instance whose show() the name does not find
         out.extend(fns.methods_by_name["show"])
     for field in info.field_types:
-        push_show_for_type(field, fns, seen, out)
+        push_show_for_type(field, by_name, fns, seen, out)
 
-# every type the checker gave a node: its own, or one per generic
-# specialization of the body it sits in
-fn node_typings(idx: Int) -> List[Int]:
+## every type the checker gave a node: its own, or one per generic
+## specialization of the body it sits in
+pub fn node_typings(idx: Int) -> List[Int]:
     tid := c_get_expr_type(idx)
     if not is_error_type(tid):
         return [tid]
@@ -352,6 +419,26 @@ fn collect_function_values_walk(idx: Int, module: Int, fns: ProgramFns, out: Map
     node := get_node(idx)
     if skip_pruned and node.kind == "fn_decl" and fns.pruned and fns.module_of.contains_key(idx) and not fns.live.contains_key(idx):
         return
+    tids := node_typings(idx)
+    for d in named_functions(idx, module, fns):
+        sites := out.get_or_insert(d, [])
+        for t in tids:
+            if not is_error_type(t) and not sites.contains(t):
+                sites.push(t)
+    for child, i in node.children:
+        ck := get_node(child).kind
+        if i == 0 and node.kind == "call" and (ck == "ident" or ck == "field_access"):
+            # the callee of a direct call is not taken as a value, but the
+            # receiver of `x.f(...)` may hold one
+            for inner in get_node(child).children:
+                collect_function_values_walk(inner, module, fns, out, skip_pruned)
+            continue
+        collect_function_values_walk(child, module, fns, out, skip_pruned)
+
+## the functions that a plain name, an imported module's member or a method of a typed
+## receiver stands for as a value.
+pub fn named_functions(idx: Int, module: Int, fns: ProgramFns) -> List[Int]:
+    node := get_node(idx)
     mut decls: List[Int] := []
     if node.kind == "ident":
         if fns.defs.contains_key(idx) and fns.module_of.contains_key(fns.defs[idx]) and get_node(fns.defs[idx]).kind == "fn_decl":
@@ -367,21 +454,7 @@ fn collect_function_values_walk(idx: Int, module: Int, fns: ProgramFns, out: Map
                         mdecl := get_method_declaration_index(mkey)
                         if not decls.contains(mdecl):
                             decls.push(mdecl)
-    tids := node_typings(idx)
-    for d in decls:
-        sites := out.get_or_insert(d, [])
-        for t in tids:
-            if not is_error_type(t) and not sites.contains(t):
-                sites.push(t)
-    for child, i in node.children:
-        ck := get_node(child).kind
-        if i == 0 and node.kind == "call" and (ck == "ident" or ck == "field_access"):
-            # the callee of a direct call is not taken as a value, but the
-            # receiver of `x.f(...)` may hold one
-            for inner in get_node(child).children:
-                collect_function_values_walk(inner, module, fns, out, skip_pruned)
-            continue
-        collect_function_values_walk(child, module, fns, out, skip_pruned)
+    return decls
 
 fn push_free_fn(module: Int, name: String, fns: ProgramFns, out: List[Int]):
     key := "{module}\t{name}"
@@ -429,8 +502,7 @@ fn push_method(receiver_idx: Int, name: String, fns: ProgramFns, out: List[Int])
         for type_name in TYPES_WITH_METHODS.keys():
             push_builtin(builtin_method(type_name, name), fns, out)
     else:
-        type_name := if tid == TID_STRING: "string" else: get_type_name(tid)
-        push_builtin(builtin_method(type_name, name), fns, out)
+        push_builtin_method(tid, name, fns, out)
         key := method_tid_key(tid, name)
         if has_method_declaration(key):
             out.push(get_method_declaration_index(key))
@@ -502,6 +574,54 @@ pub fn calls_function_value(defs: Map[Int, Int], idx: Int) -> Bool:
         if not is_error_type(gt) and get_type_info(gt).kind == "function":
             return true
     return false
+
+## the function types a call through a function value calls: its callee's, or
+## for `h.run(x)` the type of the field `run`
+pub fn fn_value_callee_tids(idx: Int) -> List[Int]:
+    node := get_node(idx)
+    if node.kind == "call":
+        return node_typings(node.children[0])
+    mut out: List[Int] := []
+    for t in node_typings(node.children[0]):
+        info := get_type_info(t)
+        if info.kind == "struct":
+            for fname, fi in info.fields:
+                if fname == node.value and fi < info.field_types.len():
+                    out.push(info.field_types[fi])
+    return out
+
+## whether two types may be the same type. an unknown kind, such as a type
+## parameter, fits anything.
+pub fn types_fit(a: Int, b: Int) -> Bool:
+    if a == b or is_error_type(a) or is_error_type(b):
+        return true
+    ia := get_type_info(a)
+    ib := get_type_info(b)
+    if not FITTED_KINDS.contains("," + ia.kind + ",") or not FITTED_KINDS.contains("," + ib.kind + ","):
+        return true
+    if ia.kind != ib.kind:
+        return false
+    if ia.kind == "function":
+        if ia.param_types.len() != ib.param_types.len():
+            return false
+        for p, i in ia.param_types:
+            if not types_fit(p, ib.param_types[i]):
+                return false
+        return types_fit(ia.return_type, ib.return_type)
+    if ia.kind == "list" or ia.kind == "set" or ia.kind == "task" or ia.kind == "channel" or ia.kind == "optional":
+        return types_fit(ia.inner, ib.inner)
+    if ia.kind == "map":
+        return types_fit(ia.key_type, ib.key_type) and types_fit(ia.value_type, ib.value_type)
+    if ia.kind == "result":
+        return types_fit(ia.value_type, ib.value_type) and types_fit(ia.inner, ib.inner)
+    if ia.kind == "tuple":
+        if ia.elements.len() != ib.elements.len():
+            return false
+        for e, i in ia.elements:
+            if not types_fit(e, ib.elements[i]):
+                return false
+        return true
+    return get_type_name(a) == get_type_name(b)
 
 ## struct type ids constructed by `idx` (via `Foo(...)`, `mod.Foo(...)`, or
 ## `Foo{...}`), consulting generic specialization types when `idx` sits inside
@@ -794,7 +914,7 @@ fn collect_reachable_edges(
             mut seen: Map[Int, Bool] := {}
             for t in node_typings(node.children[0]):
                 if get_type_info(t).kind == "result":
-                    push_show_for_type(t, fns, seen, out)
+                    push_show_for_type(t, true, fns, seen, out)
     else:
         resolve_call(idx, module, fns, out)
     resolve_function_name(idx, module, fns, out)

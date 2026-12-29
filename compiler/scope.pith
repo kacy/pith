@@ -128,6 +128,12 @@ pub fn all_binding_decl_nodes() -> List[Int]:
 pub fn all_binding_types() -> List[Int]:
     return binding_types.copy()
 
+# whether a module means this binding by its name: its own one, or a builtin. the root file
+# has the empty path that builtins have as a tag, but its bindings have a declaration.
+fn belongs_to_module(binding: Int, module_path: String) -> Bool:
+    tag := binding_module_tags[binding]
+    return tag == module_path or (tag == "" and binding_decl_nodes[binding] < 0)
+
 ## true when any binding of the name reachable from the scope was
 ## defined by the given module or by the builtins ("") — a name can
 ## be registered by several modules (a builtin re-exported by std),
@@ -138,8 +144,7 @@ pub fn binding_visible_from(scope_id: Int, name: String, module_path: String) ->
         entries := binding_index[key]
         mut i := entries.len() - 1
         while i >= 0:
-            tag := binding_module_tags[entries[i]]
-            if tag == "" or tag == module_path:
+            if belongs_to_module(entries[i], module_path):
                 return true
             i -= 1
     entry := scope_entries[scope_id]
@@ -173,8 +178,7 @@ pub fn lookup_binding_owned_by(scope_id: Int, name: String, module_path: String)
         entries := binding_index[key]
         mut i := entries.len() - 1
         while i >= 0:
-            tag := binding_module_tags[entries[i]]
-            if tag == "" or tag == module_path:
+            if belongs_to_module(entries[i], module_path):
                 return binding_types[entries[i]]
             i -= 1
     entry := scope_entries[scope_id]
@@ -205,8 +209,7 @@ pub fn lookup_binding_index_preferring(scope_id: Int, name: String, module_path:
                 i -= 1
         mut j := entries.len() - 1
         while j >= 0:
-            tag := binding_module_tags[entries[j]]
-            if tag == "" or tag == module_path:
+            if belongs_to_module(entries[j], module_path):
                 return entries[j]
             j -= 1
     entry := scope_entries[scope_id]

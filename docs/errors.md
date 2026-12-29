@@ -1082,28 +1082,12 @@ is supported now (docs/generics.md), and only the name clash is reported.
 error[E265]: generic method 'describe' on generic type 'Box' reuses its owner's type parameter name 'T'; a method's own type parameters need names of their own
 ```
 
-### E266: module global read before a local of the same name
+### E266: retired
 
-A non-`for` local, parameter, or `match` / `if let` payload takes its name for
-the whole function with respect to module globals, so a module global of that
-name is unreachable from inside that function. That is legal on its own (the
-linter mentions it as [E308](#e308-binding-shadows-a-module-global-warning)),
-and nested blocks may shadow enclosing locals cleanly with independent lexical
-slots. What is refused is reading a module global earlier in a function and
-then binding a local of the same name below.
-
-Rename the binding, or move the reads of the global into a function that does
-not bind the name.
-
-```
-error[E266]: 'items' names a module global that is read earlier in this function, and this binding takes the name for the whole function
- 10 |     mut items: List[Int] := [7]
-          ^
-  fix: rename the binding, or move the reads of the global into a function that does not bind the name
-```
-
-A `for` variable is exempt: the global remains reachable on either side of the
-loop.
+E266 refused a function that read a module global and then bound a local of the
+same name. A local now has its name in its own block only, so both can be used.
+The linter mentions such a local as
+[E308](#e308-binding-shadows-a-module-global-warning).
 
 ### E267: generic instantiation limit exceeded
 
@@ -1513,27 +1497,17 @@ warning[E307]: 'scope' is built by json.open_scope() and never closed; the resou
 ### E308: binding shadows a module global (warning)
 
 A local, a parameter or a `match` / `if let` payload is spelled like one of the
-module's globals. The binding reads its own storage, so the global is
-unreachable for the rest of that function: every mention of the name inside is
-the binding, whichever was declared first. A `for` variable is exempt: its
-storage lasts the loop and the global is still reachable on either side of it.
+module's globals. From the binding to the end of its block, the name means the
+binding. The rest of the function still reaches the global. A `for` variable
+is exempt.
 
 That is legal and sometimes deliberate, which is why it is a warning. It is
 worth a look anyway: a reader cannot tell a function that means to read the
 global from one that means to hold its own value, and the two are one rename
 apart.
 
-It used to be a miscompile rather than a readability problem. The IR namespace
-is flat and the consumer resolved a bare `load`/`store` operand to a global's
-data slot whenever one existed, so the binding wrote the global's storage: the
-global's own next read came back as whatever the binding had left there, and a
-container global reached `list indexing on invalid list handle` once the
-binding's cleanup freed what the slot still named. Globals now carry a storage
-symbol of their own (`__g_<name>`) and a binding keeps its written name, so the
-two can no longer meet.
-
 ```
-warning[E308]: binding 'items' shadows the module global declared on line 1; the global is unreachable for the rest of this function
+warning[E308]: binding 'items' shadows the module global declared on line 1; code that sees the binding cannot reach the global
   4 |     mut items: List[Int] := [7, 8, 9]
           ^
   fix: rename the binding, or drop the global if the binding is what you meant

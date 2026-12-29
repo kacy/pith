@@ -58,11 +58,6 @@ edges](book/rough-edges.md).
   isn't freed, though a lock it held is released. A crash in `main` or in any other task
   stops the program, and so do a stack overflow and running out of memory. [Failure
   isolation](failure_isolation.md) has the details.
-- **A local that shadows a module global takes the name for the whole function**. You
-  can't reach the global from that function at all, except before or after a `for` loop
-  whose variable has its name. Reading the global and then making a local with the same
-  name is E266, and `pith lint` warns about the local (E308). A local can shadow another
-  local without trouble.
 - **A local spelled like an import alias hides the module in its scope**. After
   `import std.text as text`, a parameter called `text` is the parameter, so `text.len()`
   is its length. A module global with that name doesn't hide it. There's one odd case: a

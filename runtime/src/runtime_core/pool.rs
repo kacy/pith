@@ -187,7 +187,7 @@ static CENTRAL_CSTRINGS: [CentralBatches; CSTRING_POOL_CLASSES] =
 // (at most 8 elements) and a fresh list's first push pop in O(1) without malloc.
 const LIST_BUF_POOL_CAP: usize = 64;
 const LIST_BUF_MIN_CAP: usize = 8;
-pub(crate) const LIST_BUF_MAX_CAP: usize = 64;
+const LIST_BUF_MAX_CAP: usize = 64;
 
 // Recycled `PithByteBuffer` allocations (retaining backing `Vec<u8>` up to
 // 4 KiB) and `PithBytes` shells (empty `Vec<u8>`), avoiding per-message

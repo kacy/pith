@@ -9,7 +9,6 @@ use super::{
     with_list_ref, ListImpl, ListTypeTag, PithList,
 };
 use crate::collections::{store_with_barrier, StoreBarrier};
-use crate::runtime_core::pool::LIST_BUF_MAX_CAP;
 
 /// Push element to end of list (internal/test helper).
 ///
@@ -556,6 +555,11 @@ pub unsafe extern "C" fn pith_list_remove_value(list: PithList, index: i64) -> i
     ok
 }
 
+/// The longest buffer that a list of strings keeps when it is cleared, in elements. It is
+/// 4 KiB, as much as a recycled byte buffer keeps. A list that was long once and lives on
+/// would hold the memory of its longest time otherwise.
+pub(super) const CLEARED_BUF_MAX_CAP: usize = 512;
+
 /// Clear all elements from list (by-value variant)
 #[no_mangle]
 pub unsafe extern "C" fn pith_list_clear_value(list: PithList) {
@@ -567,10 +571,9 @@ pub unsafe extern "C" fn pith_list_clear_value(list: PithList) {
         with_list_mut(list, |impl_ref| {
             if impl_ref.type_tag == ListTypeTag::String
                 && impl_ref.uses_value_storage()
-                && impl_ref.values8.cap <= LIST_BUF_MAX_CAP
+                && impl_ref.values8.cap <= CLEARED_BUF_MAX_CAP
             {
-                // releasing a string runs no pith code, so the list keeps its buffer,
-                // unless that is longer than one the pool keeps
+                // releasing a string runs no pith code, so the list keeps its buffer
                 let held = impl_ref.values8.len();
                 impl_ref.values8.clear();
                 // SAFETY: the buffer still has the strings the list let go of.

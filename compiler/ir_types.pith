@@ -11,8 +11,9 @@ from ir_common import ir_method_symbol
 from ir_ast_helpers import ir_unwrap_pub_node
 from ir_common import ir_import_target_name
 from ir_metadata import ir_is_float_returning_func, ir_is_bool_returning_func, ir_is_int_returning_func, ir_is_string_returning_func, ir_is_bytes_returning_func, ir_is_list_returning_func, ir_is_list_string_returning_func, ir_is_string_returning_method
-from ir_state import ir_struct_names, ir_struct_field_lookup, ir_struct_field_index_lookup, ir_struct_decl_nodes, ir_struct_field_default_nodes, ir_struct_drop_symbols, ir_boxed_enums, ir_enum_payload_kinds, ir_enum_variant_lists, ir_generic_enum_eq_tids, ir_is_decl_tparam, ir_dtor_memo, ir_func_returns, ir_impl_method_specializations, ir_assoc_bindings, ir_var_types, ir_global_kinds, ir_local_sym, ir_used_enum_eqs, ir_var_regs, ir_func_local_names
+from ir_state import ir_has_all_layouts, ir_internal_error, ir_struct_names, ir_struct_field_lookup, ir_struct_field_index_lookup, ir_struct_decl_nodes, ir_struct_field_default_nodes, ir_struct_drop_symbols, ir_boxed_enums, ir_enum_payload_kinds, ir_enum_variant_lists, ir_generic_enum_eq_tids, ir_is_decl_tparam, ir_dtor_memo, ir_func_returns, ir_impl_method_specializations, ir_assoc_bindings, ir_var_types, ir_global_kinds, ir_local_sym, ir_used_enum_eqs, ir_var_regs, ir_func_local_names
 from pith_builtins import TABLE, TABLE_DROP
+from type_names import module_of_type
 
 # ===========================================================================
 # Type alias, hint, retkind, and checked-tid translation
@@ -144,12 +145,12 @@ pub fn ir_type_from_tid(tid: Int) -> String:
     if info.kind == "enum":
         for vi in 0..info.variant_types.len():
             if info.variant_types[vi].len() > 0:
-                return info.name
+                return ir_known_type_name(info.name)
         return "int"
     if info.kind == "struct":
         if c_is_interface_value_type(tid):
             return "struct:" + info.name
-        return info.name
+        return ir_known_type_name(info.name)
     if info.kind == "channel":
         return "channel"
     if info.kind == "task":
@@ -157,6 +158,16 @@ pub fn ir_type_from_tid(tid: Int) -> String:
     if info.kind == "function":
         return "closure"
     return ""
+
+# the name of a struct or an enum. the emitter reads a type without a layout as a plain
+# word, so one that the program declares must have it.
+fn ir_known_type_name(name: String) -> String:
+    if ir_has_all_layouts:
+        base := strip_generic_params(name)
+        if not ir_struct_names.contains_key(base):
+            if let module_path = module_of_type(base):
+                ir_internal_error("no layout for `{name}`, which {if module_path == "": "the entry file" else: module_path} declares")
+    return name
 
 ## return the bytes-keyed call-selection flavor ("set_bytes"/"map_bytes") when applicable.
 pub fn ir_bytes_keyed_type(expr_idx: Int, obj_type: String) -> String:

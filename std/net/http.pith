@@ -30,7 +30,7 @@ import std.text.scanner as scanner
 import std.time as time_mod
 import std.trace as trace
 import std.uuid as uuid
-from std.concurrent import Context, BlockingError, blocking_failed
+from std.concurrent import Context, BlockingError, as_blocking, blocking_failed
 from std.io import BufferedBytesReader, BufferedBytesWriter, BufferedReader, TcpStream, FileStream
 import std.io as io
 # ===============================================================
@@ -3710,6 +3710,14 @@ struct ConnectionReader:
 impl io.BytesReader for ConnectionReader:
     fn read_bytes(max_bytes: Int) -> Bytes!:
         return source_read_available(self.src, max_bytes)!
+
+    # gives up while there is nothing to read. a tls record that has started to arrive is
+    # read to its end.
+    fn read_bytes_ctx(ctx: Context, max_bytes: Int) -> Bytes!BlockingError:
+        src := self.src
+        held := if src.use_tls: src.conn.pending_len() else: src.reader.cached_len()
+        io.wait_blocking(ctx, fn(most_ms: Int) => held > 0 or tcp_wait_readable(src.socket, most_ms) != 0)!
+        return as_blocking(source_read_available(src, max_bytes))!
 
 # the write half of a taken connection, usable from any task.
 struct ConnectionWriter:

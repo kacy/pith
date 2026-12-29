@@ -113,6 +113,9 @@ TCP stream waits can use contexts the same way through `std.io`:
 - `BufferedWriter.write_ctx(ctx, data)`, from `stream.buffered_writer()`
 - `BufferedWriter.flush_ctx(ctx)`
 
+`UnixStream` has `read_bytes_ctx` and `write_bytes_ctx`, and the reader that
+`http.take_connection` hands over has `read_bytes_ctx`.
+
 Process stdio can use the same pattern:
 
 - `OutputPipe.read_ctx(ctx, max_bytes)`, on a child's `stdout()` or `stderr()`

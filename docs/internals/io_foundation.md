@@ -204,8 +204,9 @@ because they return a different error type and the context has to reach the
 source read itself. Every buffered text reader and writer offers them.
 `read_bytes_ctx` and `write_bytes_ctx` are default methods, which look at the
 context once and then do the plain call. That is enough for a string, a string
-buffer and a file, which never block. `TcpStream` and the pipes of
-`std.os.process` have their own versions, which give up while they wait.
+buffer and a file, which never block. `TcpStream`, `UnixStream`, the pipes of
+`std.os.process` and the reader of `http.take_connection` have their own versions,
+which give up while they wait.
 
 Three properties are worth knowing when reading that code, because all are easy
 to lose:

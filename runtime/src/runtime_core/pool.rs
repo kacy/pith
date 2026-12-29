@@ -352,6 +352,12 @@ static STRUCT_POOL_BORROWED: AtomicUsize = AtomicUsize::new(0);
 /// Leaves offset 0..4 (`magic == 0`) untouched.
 const INTRUSIVE_NEXT_OFFSET: usize = 8;
 
+/// Where generated code that takes a block in place finds things: the freelist
+/// heads and the byte count in a slot, and the next block in a dead block.
+pub const STRUCT_POOL_HEADS_OFFSET: usize = std::mem::offset_of!(PoolSlot, struct_heads);
+pub const STRUCT_POOL_BYTES_OFFSET: usize = std::mem::offset_of!(PoolSlot, struct_bytes);
+pub const STRUCT_POOL_NEXT_OFFSET: usize = INTRUSIVE_NEXT_OFFSET;
+
 #[inline(always)]
 pub(super) fn struct_pool_enabled() -> bool {
     crate::switches::any(crate::switches::STRUCT_POOL)
@@ -588,6 +594,7 @@ impl Drop for PoolHandle {
         // it released turns every later pool access on this thread into an
         // allocator call.
         let _ = POOL_SLOT_FAST.try_with(|c| c.set(POOL_SLOT_RELEASED));
+        inline_slot::set(std::ptr::null_mut());
         // SAFETY: `self.0` is a leaked `'static` `PoolSlot` owned exclusively by
         // this thread until `owned.store(false, Release)` below.
         unsafe {
@@ -697,8 +704,51 @@ fn pool_slot_slow() -> *mut PoolSlot {
     let slot = POOL_SLOT.try_with(|h| h.0).unwrap_or(std::ptr::null_mut());
     if !slot.is_null() {
         let _ = POOL_SLOT_FAST.try_with(|c| c.set(slot));
+        if super::struct_rc::allocates_from_pool(crate::switches::get()) {
+            inline_slot::set(slot);
+        }
     }
     slot
+}
+
+/// `PITH_STRUCT_POOL`, the thread-local word through which generated code finds
+/// this thread's slot. It is null until the thread has a slot, after the thread
+/// has released it, and for as long as a switch wants to see every allocation, so
+/// generated code has one thing to test.
+///
+/// A Rust thread-local has no name that generated code could use, so this one is
+/// written in assembly. Only x86-64 Linux has it: one `%fs:` instruction reads it
+/// there, with no thread address that a task could carry to another thread.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod inline_slot {
+    core::arch::global_asm!(
+        ".pushsection .tbss.PITH_STRUCT_POOL, \"awT\", @nobits",
+        ".globl PITH_STRUCT_POOL",
+        ".hidden PITH_STRUCT_POOL",
+        ".type PITH_STRUCT_POOL, @object",
+        ".size PITH_STRUCT_POOL, 8",
+        ".p2align 3",
+        "PITH_STRUCT_POOL:",
+        ".zero 8",
+        ".popsection",
+    );
+
+    #[inline(always)]
+    pub(super) fn set(slot: *mut super::PoolSlot) {
+        // SAFETY: writes this thread's own copy of the word defined above.
+        unsafe {
+            core::arch::asm!(
+                "mov qword ptr fs:[PITH_STRUCT_POOL@tpoff], {}",
+                in(reg) slot,
+                options(nostack, preserves_flags)
+            );
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+mod inline_slot {
+    pub(super) fn set(_slot: *mut super::PoolSlot) {}
 }
 
 #[inline]
@@ -810,6 +860,48 @@ mod tests {
     fn free_into(slot: &mut PoolSlot, blocks: &[*mut u8]) -> usize {
         // SAFETY: every block is a dead, unowned allocation of `TOTAL` bytes.
         blocks.iter().filter(|&&b| unsafe { slot.push_struct(TOTAL / 8, b, TOTAL) }).count()
+    }
+
+    /// Generated code pops a block by itself, so the word it reads and the offsets
+    /// it adds have to lead to what `pop_struct` would take.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn generated_code_finds_the_blocks_of_its_thread() {
+        fn word() -> *mut u8 {
+            let slot;
+            // SAFETY: reads this thread's own copy of the word.
+            unsafe {
+                core::arch::asm!(
+                    "mov {}, qword ptr fs:[PITH_STRUCT_POOL@tpoff]",
+                    out(reg) slot,
+                    options(nostack, preserves_flags, readonly)
+                );
+            }
+            slot
+        }
+        let read = || {
+            assert!(word().is_null(), "a thread starts without a slot");
+            let slot = pool_slot();
+            assert_eq!(word(), slot as *mut u8);
+            let blocks = new_blocks(2);
+            // SAFETY: the slot belongs to this thread, and both blocks are dead
+            // allocations of `TOTAL` bytes, freed once they are out of the slot.
+            unsafe {
+                for &block in &blocks {
+                    assert!((*slot).push_struct(TOTAL / 8, block, TOTAL));
+                }
+                let head = *(word().add(STRUCT_POOL_HEADS_OFFSET + TOTAL) as *const *mut u8);
+                assert_eq!(head, blocks[1]);
+                assert_eq!(*(head.add(STRUCT_POOL_NEXT_OFFSET) as *const *mut u8), blocks[0]);
+                let bytes = word().add(STRUCT_POOL_BYTES_OFFSET) as *const usize;
+                assert_eq!(*bytes, (*slot).struct_bytes);
+                for &block in blocks.iter().rev() {
+                    assert_eq!((*slot).pop_struct(TOTAL / 8, TOTAL), block);
+                    std::alloc::dealloc(block, super::super::pith_layout(TOTAL, 8));
+                }
+            }
+        };
+        std::thread::spawn(read).join().expect("the reading thread failed");
     }
 
     /// Held by a test that fills the central pool's bucket or spends the budget.

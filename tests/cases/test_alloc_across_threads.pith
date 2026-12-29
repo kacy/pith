@@ -1,0 +1,44 @@
+# tasks that allocate, wait for each other and allocate again. a task that waits
+# on a channel goes on running on the thread of the task that sends to it, and
+# each thread has its own freelist of struct blocks. a task that went on with the
+# list of the thread it left would take blocks from it while that thread does the
+# same, and one block would get two owners. so every task makes its structs in one
+# function, in bursts with a wait in between, and reads all of them back.
+
+struct Entry:
+    owner: Int
+    number: Int
+    double: Int
+
+fn worker(owner: Int, rounds: Int, burst: Int, inbox: Channel[Int], outbox: Channel[Int]) -> Int!:
+    first := Entry(owner, 0, 0)
+    mut bad := first.number
+    for round in 0..rounds:
+        outbox.send(round)
+        if inbox.recv()? != round:
+            bad = bad + 1
+        mut entries: List[Entry] := []
+        for i in 0..burst:
+            number := round * burst + i
+            entries.push(Entry(owner, number, number * 2))
+        for entry, i in entries:
+            number := round * burst + i
+            if entry.owner != owner or entry.number != number or entry.double != number * 2:
+                bad = bad + 1
+    return bad
+
+fn main() -> Int!:
+    tasks := 32
+    mut ring: List[Channel[Int]] := []
+    for _ in 0..tasks:
+        ring.push(Channel[Int](1))
+    mut running: List[Task[Int!]] := []
+    for owner in 0..tasks:
+        inbox := ring[owner]
+        outbox := ring[(owner + 1) % tasks]
+        running.push(spawn worker(owner, 60, 300, inbox, outbox))
+    mut bad := 0
+    for task in running:
+        bad = bad + (await task)!
+    print("structs with a wrong number: {bad}")
+    return 0

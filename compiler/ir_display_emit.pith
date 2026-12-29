@@ -189,11 +189,15 @@ pub fn ir_emit_display_struct(obj_r: Int, full_name: String, struct_tid: Int) ->
     if show_name.len() == 0:
         tid := if ir_type_from_tid(struct_tid) == full_name: struct_tid else: lookup_type_id(full_name)
         return ir_emit_call_text_fn(obj_r, tid)
-    # show() may drop what holds the value, such as the global it was read from
-    ir_rc_retain_reg(obj_r, "struct")
+    return ir_emit_held_call(show_name, obj_r, "struct")
+
+# call a function that makes the text of a value. it can run a show(), which may drop what
+# holds the value, such as the global it was read from.
+fn ir_emit_held_call(name: String, value_r: Int, kind: String) -> Int:
+    ir_rc_retain_reg(value_r, kind)
     r := ir_reg()
-    ir_emit_call1(r, show_name, "string", obj_r)
-    ir_rc_release_reg(obj_r, "struct")
+    ir_emit_call1(r, name, "string", value_r)
+    ir_rc_release_reg(value_r, kind)
     return r
 
 # the struct and tuple types that have a text function, over the whole program, and those
@@ -222,9 +226,7 @@ fn ir_emit_call_text_fn(value_r: Int, tid: Int) -> Int:
     if not ir_text_fns.contains_key(tid):
         ir_text_fns.insert(tid, true)
         ir_text_fn_queue.push(tid)
-    r := ir_reg()
-    ir_emit_call1(r, ir_text_fn_name(tid), "string", value_r)
-    return r
+    return ir_emit_held_call(ir_text_fn_name(tid), value_r, if get_type_info(tid).kind == "tuple": "tuple" else: "struct")
 
 fn ir_text_fn_name(tid: Int) -> String:
     return "__text_{ir_sanitize_symbol(ir_type_from_tid(tid))}_{tid}"
@@ -273,11 +275,7 @@ pub fn ir_emit_text_fns():
         ir_emit("param value")
         ir_var_types.insert("value", kind)
         value_r := ir_display_load("value")
-        # a show() of a value inside may drop what holds this one
-        rc_kind := if kind == "tuple": "tuple" else: "struct"
-        ir_rc_retain_reg(value_r, rc_kind)
         text_r := if kind == "tuple": ir_emit_tuple_text(value_r, tid) else: ir_emit_struct_text(value_r, tid)
-        ir_rc_release_reg(value_r, rc_kind)
         ir_emit("ret {text_r}")
         ir_emit_count_marks()
         ir_emit("endfunc")

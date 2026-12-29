@@ -89,17 +89,6 @@ pub unsafe extern "C" fn pith_list_new_closure() -> PithList {
     list_new_impl(8, 6)
 }
 
-/// List that owns set elements (List[Set[T]]): push/insert retain, and the
-/// free-time cascade releases each element. a set is a shared handle like any
-/// other collection, so an untagged list of them held handles it did not own --
-/// which left `xs.push({1, 2})` stranding its element and made the value
-/// position of `xs.insert(i, {1, 2})` the one store the caller could not
-/// safely release into.
-#[no_mangle]
-pub unsafe extern "C" fn pith_list_new_set() -> PithList {
-    list_new_impl(8, 7)
-}
-
 /// a list of channel handles owns one count per element, like a list of any
 /// other counted handle; without the tag it held handles it did not own.
 #[no_mangle]
@@ -168,7 +157,7 @@ pub unsafe extern "C" fn pith_list_of(
 }
 
 /// Build an 8-byte `PithList` directly from a pre-populated `Vec<i64>`,
-/// avoiding per-element handle checks and reallocations (used by map/set views).
+/// avoiding per-element handle checks and reallocations (used by map views).
 /// When `retain` is true and `type_tag != Primitive`, retains every element so
 /// the new list owns its own count on each stored heap handle.
 ///

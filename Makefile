@@ -2281,6 +2281,25 @@ cli-regressions-self-only:
 	status=$$?; \
 	set -e; \
 	if [ $$status -eq 0 ] && [ "$$("$$tmpdir/wrapped_out")" = "wrapped" ]; then pass=$$((pass+1)); echo "ok   build forwards -o"; else echo "FAIL build forwards -o"; echo "$$out"; fail=$$((fail+1)); fi; \
+	printf 'fn main():\n    ids: Set[Int] := {}\n    names: Set[String] := {}\n    for i in 0..50:\n        ids.add(i)\n        names.add("name {i}")\n    for id in ids:\n        print("{id}")\n    for name in names:\n        print(name)\n    for i in 0..50:\n        few: Set[Int] := {i, i + 100, i + 200, i + 300}\n        for id in few:\n            print("{id}")\n    for i in 0..50:\n        few: Set[String] := {"a{i}", "b{i}", "c{i}", "d{i}"}\n        for name in few:\n            print(name)\n' > "$$tmpdir/order.pith"; \
+	set +e; \
+	./compiler/pith_main build "$$tmpdir/order.pith" -o "$$tmpdir/order" >/dev/null 2>&1; \
+	for i in 1 2; do \
+		env -u PITH_HASH_SEED "$$tmpdir/order" > "$$tmpdir/order.$$i"; \
+		PITH_HASH_SEED=7 "$$tmpdir/order" > "$$tmpdir/order.seed$$i"; \
+	done; \
+	others=0; \
+	for lines in 1,50 51,100 101,300 301,500; do \
+		sed -n "$${lines}p" "$$tmpdir/order.1" > "$$tmpdir/order.part1"; \
+		sed -n "$${lines}p" "$$tmpdir/order.2" > "$$tmpdir/order.part2"; \
+		if [ -s "$$tmpdir/order.part1" ] && ! cmp -s "$$tmpdir/order.part1" "$$tmpdir/order.part2"; then others=$$((others+1)); fi; \
+	done; \
+	if [ $$others -eq 4 ] && cmp -s "$$tmpdir/order.seed1" "$$tmpdir/order.seed2"; then \
+		pass=$$((pass+1)); echo "ok   a set has another order in each run"; \
+	else \
+		echo "FAIL a set has another order in each run"; fail=$$((fail+1)); \
+	fi; \
+	set -e; \
 	mkdir -p "$$tmpdir/elsewhere/lone"; \
 	printf 'import std.json as json\n\nfn main():\n    print("away " + json.encode(json.make_int(1)))\n' > "$$tmpdir/elsewhere/away.pith"; \
 	set +e; \

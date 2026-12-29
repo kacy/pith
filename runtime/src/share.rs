@@ -73,7 +73,7 @@ fn tag_to_child_kind(tag: ListTypeTag) -> Option<u8> {
         ListTypeTag::Closure => Some(CHILD_CLOSURE),
         ListTypeTag::List => Some(CHILD_LIST),
         ListTypeTag::Map => Some(CHILD_MAP),
-        // strings, bytes, sets and channels hold no struct, and their own
+        // strings, bytes and channels hold no struct, and their own
         // counts do not depend on a mark
         _ => None,
     }

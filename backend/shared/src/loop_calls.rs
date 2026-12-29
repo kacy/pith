@@ -23,6 +23,7 @@ pub const LOOP_KEEP_CALLS: &[&str] = &[
     "bytes_index_of_alt_pair_from",
     "bytes_index_of_multi_from",
     "bytes_mask_eq16",
+    "pith_mask_eq16",
     "bytes_mask_any4_16",
     "bytes_mask_lt16",
     "pith_bytes_data_ptr",
@@ -52,7 +53,6 @@ pub const LOOP_KEEP_CALLS: &[&str] = &[
     "pith_cstring_index_of_multi_from",
     "pith_cstring_retain",
     "pith_map_retain_handle",
-    "pith_set_retain_handle",
     "pith_struct_retain",
     "pith_closure_retain",
     "pith_sync_retain",
@@ -91,7 +91,6 @@ pub const LOOP_ALLOC_LIST_CALLS: &[&str] = &[
     "pith_list_new_struct",
     "pith_list_new_bytes",
     "pith_list_new_closure",
-    "pith_list_new_set",
     "pith_list_new_channel",
     "pith_list_new_sync",
     "pith_list_of",
@@ -152,7 +151,6 @@ pub const LOOP_RELEASE_CSTRING_CALLS: &[&str] = &["pith_cstring_release"];
 /// Other runtime release calls that are guaranteed no-ops when passed `0`.
 pub const LOOP_RELEASE_OTHER_CALLS: &[&str] = &[
     "pith_map_release_handle",
-    "pith_set_release_handle",
     "pith_struct_release",
     "pith_closure_release",
     "pith_sync_release",

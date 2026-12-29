@@ -33,8 +33,6 @@ pith_list_retain_handle|b|-|collections/list/lifecycle.rs:197|retain: adds one c
 pith_list_release_handle|c|-|collections/list/lifecycle.rs:218|release: drops one count; at zero releases every owned element (collections/list/) and frees
 pith_map_retain_handle|b|-|collections/map/lifecycle.rs:215|retain: adds one count to arg 0 (no-op when the magic check fails)
 pith_map_release_handle|c|-|collections/map/lifecycle.rs:236|release: drops one count via pith_map_release (collections/map/); at zero releases owned values and frees
-pith_set_retain_handle|b|-|collections/set/lifecycle.rs:37|retain: adds one count to arg 0 (no-op when the magic check fails)
-pith_set_release_handle|c|-|collections/set/lifecycle.rs:49|release: drops one count via pith_set_release (collections/set/); sets hold no counted elements
 pith_display_map|b,-,-|own|-|fresh cstring from pith_copy_bytes_to_cstring (collections/map/); map and its values only read
 pith_display_map_texts|b,-,b|own|collections/map/views.rs|fresh cstring; the map and the list of texts are only read
 pith_cstring_release|c|-|runtime_core/cstring.rs:352|release: drops one count, frees on last; no-op for literals and null
@@ -95,14 +93,12 @@ pith_list_new_nested_map||own|-|fresh Map-tagged list
 pith_list_new_struct||own|-|fresh Struct-tagged list
 pith_list_new_bytes||own|-|fresh Bytes-tagged list
 pith_list_new_closure||own|-|fresh Closure-tagged list
-pith_list_new_set||own|-|fresh Set-tagged list
 pith_list_new_channel||own|-|fresh Channel-tagged list
 pith_list_new_sync||own|-|fresh Sync-tagged list
 pith_map_new_default||own|-|fresh string-key map, primitive values
 pith_map_new_int||own|-|fresh int-key map, primitive values
 pith_map_new_cstr_val||own|-|fresh string-key map owning String values
 pith_map_new_int_cstr_val||own|-|fresh int-key map owning String values
-pith_set_new_default||own|-|fresh string set rc=1 (collections/set/)
 pith_list_of|-,-,c,c,c,c,c,c,c,c|own|collections/list/ctor.rs:128|fresh list rc=1 holding the first `count` values; params are the tag code, the count and up to eight values. A counted element kind takes over the caller's count on each value, like pith_list_push_value_owned; a primitive list holds no counts
 pith_list_push_value|b,b|-|collections/list/write.rs:53|list retains the value with its element tag (collections/list/); primitive list retains nothing
 pith_list_push_value_owned|b,c|-|collections/list/write.rs:68|takes the caller's count only when the list is tagged; an untagged (Primitive) list takes nothing and the caller's count leaks (collections/list/); invalid handle returns without taking it (leak)
@@ -201,6 +197,7 @@ bytes_index_of_alt_pair_from|b,b,b,-,-|-|strings/multi_search.rs|reads haystack 
 bytes_index_of_multi_from|b,b,-,-|-|strings/multi_search.rs|reads haystack Bytes and List[Bytes] needles only; returns leftmost byte offset or -1
 bytes_scan_json_structural|b,-,-,b|-|bytes/json_simd.rs|reads Bytes range and overwrites primitive List[Int] with structural offsets without changing any refcounts
 bytes_mask_eq16|b,-,-|-|bytes/ops.rs|reads 16 bytes at off from borrowed Bytes; returns 16-bit bitmask
+pith_mask_eq16|-,-|-|bytes/ops.rs|raw pointer read of 16 bytes; no counts
 bytes_mask_any4_16|b,-,-,-,-,-|-|bytes/ops.rs|reads 16 bytes at off from borrowed Bytes; returns 16-bit bitmask
 bytes_mask_lt16|b,-,-|-|bytes/ops.rs|reads 16 bytes at off from borrowed Bytes; returns 16-bit bitmask
 crc32_fold|-,b,-|-|-|
@@ -345,23 +342,6 @@ map_len|b|-|-|
 map_clear|b|-|collections/map/mod.rs:532|releases every owned value then empties
 map_is_empty|b|-|-|
 map_values|b|own|collections/map/views.rs:174|fresh list tagged with the map's value tag; push_value retains each value, so the list owns its own counts
-pith_set_new_int||own|-|fresh int set
-set_len|b|-|-|
-set_add|b,b|-|collections/set/ops.rs:168|element content copied, cstring not retained; returns 1/0
-set_add_int|b,-|-|-|returns 1/0
-set_contains|b,b|-|-|
-set_contains_int|b,-|-|-|
-set_remove|b,b|-|-|
-set_remove_int|b,-|-|-|
-set_clear|b|-|-|elements are copies, nothing released
-set_is_empty|b|-|-|
-pith_set_to_list_cstr|b|own|-|fresh String-tagged list of fresh strings (collections/set/); invalid handle gives an empty list; an int-flavored set returns null (0) via pith_set_to_list_string (collections/set/)
-pith_set_to_list_int_handle|b|own|-|fresh primitive list; returns null (0) when the set is not int-flavored (collections/set/)
-pith_set_new_bytes||own|-|fresh bytes set
-set_add_bytes|b,b|-|collections/set/ops.rs:254|bytes handle only read, content copied, never retained; returns 1/0
-set_contains_bytes|b,b|-|-|
-set_remove_bytes|b,b|-|-|
-pith_set_to_list_bytes|b|own|-|fresh Bytes-tagged list; each element a fresh bytes object pushed with push_value_owned (collections/set/)
 pith_map_new_bytes||own|-|fresh bytes-key map, primitive values
 pith_map_new_bytes_cstr_val||own|-|fresh bytes-key map owning String values
 map_insert_bkey|b,b,b|-|collections/map/ops_bytes.rs:26|key handle only read and copied (collections/map/); value retained when heap-valued, displaced released
@@ -399,7 +379,6 @@ map_copy|b|own|collections/map/views.rs:295|fresh shallow copy of map; retains e
 pith_list_pop_opt|b|own|collections/list/read.rs:148|pops last element and transfers list's count into a fresh optional shell (no dtor on shell), or 0 for none
 list_extend|b,b|-|collections/list/write.rs:649|appends elements of src to dst, retaining under dst's tag (adopting src's tag when empty and untagged)
 list_copy|b|own|collections/list/sort_slice.rs:116|fresh shallow copy of list with source's tag; retains each heap element
-set_copy|b|own|collections/set/ops.rs:355|fresh copy of set
 pith_register_overflow_traps|-,-|-|-|registers static .rodata overflow-trap PC table at main entry
 pith_json_format_float|-|own|json.rs|fresh cstring holding shortest round-trip RFC 8259 JSON float (or "null" for non-finite)
 pith_register_symtab|-|-|-|registers static .data.rel.ro symbol and line table descriptor at main entry

@@ -11,7 +11,7 @@ use super::{
 };
 use crate::child_kind::{
     CHANNEL as CHILD_KIND_CHANNEL, CLOSURE as CHILD_KIND_CLOSURE, LIST as CHILD_KIND_LIST,
-    MAP as CHILD_KIND_MAP, SET as CHILD_KIND_SET, STRUCT as CHILD_KIND_STRUCT,
+    MAP as CHILD_KIND_MAP, STRUCT as CHILD_KIND_STRUCT,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -26,12 +26,10 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 // left (the white set): the members of cycles no live reference reaches.
 //
 // child kinds use the closure env tag codes, the one numbering the runtime,
-// the tracers, and `pith_cc_visit` already share: 2=list 3=map 4=set 6=struct
+// the tracers, and `pith_cc_visit` already share: 2=list 3=map 6=struct
 // (and tuple boxes) 7=closure. strings and bytes never appear in the graph:
 // they hold no edges, so they cannot sit in a cycle, and the destruction of
-// their owner releases them the ordinary way. sets appear as nodes (they have
-// a count of their own, so a set owned only by garbage is garbage) but are
-// never enumerated into: ints and copied byte strings are all they hold.
+// their owner releases them the ordinary way.
 
 
 /// Collections that ran to completion (world stopped, whites freed).
@@ -89,10 +87,6 @@ unsafe fn real_strong_count(ptr: usize, kind: u8) -> Option<i64> {
             // SAFETY: Caller holds STW and `ptr` came from a root or traced map edge.
             unsafe { crate::collections::map::cycle_map_strong_count(ptr as i64) }.map(i64::from)
         }
-        CHILD_KIND_SET => {
-            // SAFETY: Caller holds STW and `ptr` came from a traced set edge.
-            unsafe { crate::collections::set::cycle_set_strong_count(ptr as i64) }.map(i64::from)
-        }
         CHILD_KIND_CHANNEL => {
             // SAFETY: Caller holds STW and `ptr` came from a root or traced channel edge.
             unsafe { crate::concurrency::channel::cycle_channel_strong_count(ptr as i64) }
@@ -107,7 +101,6 @@ fn is_cycle_child_kind(kind: u8) -> bool {
         kind,
         CHILD_KIND_LIST
             | CHILD_KIND_MAP
-            | CHILD_KIND_SET
             | CHILD_KIND_STRUCT
             | CHILD_KIND_CLOSURE
             | CHILD_KIND_CHANNEL
@@ -123,7 +116,6 @@ fn is_cycle_child_kind(kind: u8) -> bool {
 /// - a closure walks its tagged env slots; weak captures (tag 8) hold no
 ///   strong count and are skipped with the string/bytes leaves.
 /// - lists and maps enumerate the values they own counts on.
-/// - sets are nodes with no out-edges.
 pub(super) unsafe fn children_of(ptr: usize, kind: u8) -> Vec<(usize, u8)> {
     let mut children: Vec<(usize, u8)> = Vec::new();
     let mut push = |child: i64, child_kind: u8| {
@@ -411,12 +403,6 @@ pub(super) unsafe fn guard_white(ptr: usize, kind: u8) {
                 crate::collections::map::cycle_map_guard_strong(ptr as i64, WHITE_GUARD as u32);
             }
         }
-        CHILD_KIND_SET => {
-            // SAFETY: `ptr` is a validated white set under STW.
-            unsafe {
-                crate::collections::set::cycle_set_guard_strong(ptr as i64, WHITE_GUARD as u32);
-            }
-        }
         CHILD_KIND_CHANNEL => {
             // SAFETY: `ptr` is a validated white channel under STW.
             unsafe {
@@ -452,10 +438,6 @@ unsafe fn destroy_white(ptr: usize, kind: u8) {
             // SAFETY: All whites are guarded under STW; safe to release map values.
             unsafe { crate::collections::map::cycle_map_release_values(ptr as i64) }
         }
-        CHILD_KIND_SET => {
-            // SAFETY: All whites are guarded under STW; safe to release set elements.
-            unsafe { crate::collections::set::cycle_set_release_elements(ptr as i64) }
-        }
         CHILD_KIND_CHANNEL => {
             // SAFETY: All whites are guarded under STW; safe to release channel payloads.
             unsafe { crate::concurrency::channel::cycle_channel_release_elements(ptr as i64) }
@@ -483,10 +465,6 @@ unsafe fn free_white_shell(ptr: usize, kind: u8) {
         CHILD_KIND_MAP => {
             // SAFETY: All white destruction bodies completed under STW; safe to free dead map.
             unsafe { crate::collections::map::cycle_map_free_dead(ptr as i64) }
-        }
-        CHILD_KIND_SET => {
-            // SAFETY: All white destruction bodies completed under STW; safe to free dead set.
-            unsafe { crate::collections::set::cycle_set_free_dead(ptr as i64) }
         }
         CHILD_KIND_CHANNEL => {
             // SAFETY: All white destruction bodies completed under STW; safe to free dead channel.

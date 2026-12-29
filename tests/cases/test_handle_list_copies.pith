@@ -1,0 +1,44 @@
+# lists of handles that are counted in their own way: a slice or a copy of one has a count of
+# each element, so the elements outlive the list that they come from.
+fn channels() -> List[Channel[Int]]:
+    mut all: List[Channel[Int]] := []
+    for i in 0..4:
+        one := Channel[Int](2)
+        one.send(i)
+        all.push(one)
+    return all.slice(1, 3)
+
+fn counters() -> List[AtomicInt]:
+    all := [AtomicInt(1), AtomicInt(2), AtomicInt(3)]
+    return all.slice(1, 3)
+
+fn locks() -> List[Mutex]:
+    all := [Mutex(), Mutex(), Mutex()]
+    return all.copy()
+
+fn main():
+    for _ in 0..3:
+        some := channels()
+        more := channels()
+        mut sum := 0
+        for one in some:
+            sum += one.recv().unwrap_or(-1)
+        for one in more:
+            sum += one.recv().unwrap_or(-1) * 10
+        print("channels: {some.len()} {sum}")
+    for _ in 0..3:
+        some := counters()
+        more := counters()
+        some[0].store(some[0].load() + 5)
+        print("counters: {some[0].load()} {some[1].load()} {more[0].load()}")
+    for _ in 0..3:
+        some := locks()
+        more := locks()
+        for one in some:
+            one.lock()
+        for one in more:
+            one.lock()
+            one.unlock()
+        for one in some:
+            one.unlock()
+        print("locks: {some.len()}")

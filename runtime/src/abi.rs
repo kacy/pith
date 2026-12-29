@@ -38,8 +38,8 @@
 //!   [ ..] values8: VecParts<i64> (ptr, len, cap: for inlined `xs[i]` and `push`)
 //!   [ ..] elem_size, type_tag (`ListTypeTag`), cycle_flags
 //!
-//! MapImpl / SetImpl (ptr points to MapImpl / SetImpl):
-//!   [  0] magic: u32 ("PMAP"/"PSET"), rc: AtomicU32, hashbrown table, tags, cycle_flags
+//! MapImpl (ptr points to MapImpl):
+//!   [  0] magic: u32 ("PMAP"), rc: AtomicU32, hashbrown table, tags, cycle_flags
 //!
 //! PithBytes (ptr points to PithBytes; data_ptr/len pinned at 0/8 for inlined `b[i]`):
 //!   [  0] data_ptr: *const u8   [  8] data_len: usize
@@ -60,10 +60,10 @@
 //! | 1 | String | STRING |
 //! | 2 | List | LIST |
 //! | 3 | Map | MAP |
-//! | 4 | Struct | SET |
+//! | 4 | Struct | — |
 //! | 5 | Bytes | BYTES |
 //! | 6 | Closure | STRUCT |
-//! | 7 | Set | CLOSURE |
+//! | 7 | — | CLOSURE |
 //! | 8 | Channel | WEAK |
 //! | 9 | Sync | CHANNEL |
 //! | 10 | — | SYNC |

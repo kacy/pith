@@ -484,6 +484,16 @@ s:
   %r = call preserve_allcc i64 @cold.pith_bytes_mask_eq16(i64 %h, i64 %o, i64 %b) cold, !tbaa !21
   ret i64 %r
 }
+; the same for the 16 bytes at %p
+define internal i64 @pith.mask_eq16(i64 %p, i64 %b) alwaysinline nounwind {
+  %a = inttoptr i64 %p to ptr
+  %v = load <16 x i8>, ptr %a, align 1
+  %sp = call <16 x i8> @pith.splat(i64 %b)
+  %q = icmp eq <16 x i8> %v, %sp
+  %m = bitcast <16 x i1> %q to i16
+  %z = zext i16 %m to i64
+  ret i64 %z
+}
 define internal i64 @pith.bytes_mask_lt16({ptr, i64} %w, i64 %h, i64 %o, i64 %b) alwaysinline nounwind {
   %b1 = sub i64 %b, 1
   %bok = icmp ult i64 %b1, 255

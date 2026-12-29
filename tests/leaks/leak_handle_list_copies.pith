@@ -1,0 +1,34 @@
+# copies and slices of lists whose elements are channels, counters and locks. such a list has a
+# count of each element, so every element goes away with the last list that has it.
+import leakprobe as probe
+
+fn channels(i: Int) -> List[Channel[Int]]:
+    mut all: List[Channel[Int]] := []
+    for n in 0..3:
+        one := Channel[Int](2)
+        one.send(i + n)
+        all.push(one)
+    return all.slice(1, 3)
+
+fn counters(i: Int) -> List[AtomicInt]:
+    all := [AtomicInt(i), AtomicInt(i + 1), AtomicInt(i + 2)]
+    return all.slice(1, 3)
+
+fn locks() -> List[Mutex]:
+    all := [Mutex(), Mutex(), Mutex()]
+    return all.copy()
+
+fn main():
+    n := probe.rounds()
+    mut size := 0
+    for i in 0..n / 8:
+        for one in channels(i):
+            size += one.recv().unwrap_or(-1) - i
+        for one in counters(i):
+            size += one.load() - i
+        for one in locks():
+            one.lock()
+            one.unlock()
+    if size != n / 8 * 6:
+        print("unreachable")
+    print("{probe.peak_kb()}")

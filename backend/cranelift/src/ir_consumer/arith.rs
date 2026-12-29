@@ -5,7 +5,7 @@ use super::fast_paths::jump_with_i64_arg;
 use super::instrumentation::emit_runtime_error_value;
 use super::passes::nonneg::IntRange;
 use crate::{CodeGen, CompileError};
-use cranelift::codegen::ir::FuncRef;
+use cranelift::codegen::ir::{FuncRef, Function, InstructionData, Opcode, ValueDef};
 use cranelift::prelude::*;
 use cranelift_module::FuncId;
 use pith_runtime::abi::{ERR_DIV_OVERFLOW, ERR_DIV_ZERO, ERR_INT_OVERFLOW};
@@ -94,6 +94,35 @@ pub(super) fn plain_arith_op(op: &str) -> &str {
         "mulc" | "umulc" => "mul",
         _ => op,
     }
+}
+
+/// Emit a wrapping product. One with a comparison is a choice between the other
+/// operand and 0, which takes less time than a multiplication: the address of a
+/// string's text has such a product, for a string that is null.
+pub(super) fn emit_product(builder: &mut FunctionBuilder<'_>, a: Value, b: Value) -> Value {
+    for (flag, other) in [(a, b), (b, a)] {
+        if let Some(holds) = comparison(builder.func, flag) {
+            let zero = builder.ins().iconst(types::I64, 0);
+            return builder.ins().select(holds, other, zero);
+        }
+    }
+    builder.ins().imul(a, b)
+}
+
+/// The comparison whose result, 0 or 1, is this word.
+fn comparison(func: &Function, word: Value) -> Option<Value> {
+    let def = |value| match func.dfg.value_def(value) {
+        ValueDef::Result(inst, _) => Some(func.dfg.insts[inst]),
+        _ => None,
+    };
+    let InstructionData::Unary {
+        opcode: Opcode::Uextend,
+        arg,
+    } = def(word)?
+    else {
+        return None;
+    };
+    matches!(def(arg)?.opcode(), Opcode::Icmp | Opcode::IcmpImm).then_some(arg)
 }
 
 /// The value of an `iconst`, when `v` is one.

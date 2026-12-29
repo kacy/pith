@@ -4,7 +4,9 @@
 # the program calls has an `extern` line with its machine types, and each library
 # they come from has a `link` line. both go at the end of the program. a function
 # that takes `...` has a line for each list of types that calls give it, and the
-# name in the line goes on with the types that `...` stands for.
+# name in the line goes on with the types that `...` stands for. two modules can declare a
+# function with different types. then it has a line for each, and the name in the second one
+# goes on with all of its types.
 #
 # a struct that a call passes or returns is copied to stack memory with C's layout, and
 # the call gets the parts that `plan_call` splits it in.
@@ -42,12 +44,13 @@ mut callbacks: Map[String, String] := {}
 
 # the ir's name for a C function, which from now on is one the program calls.
 # `arguments` are the types of what the call gives it.
-fn ir_extern_callee(decl: Node, arguments: List[Int]) -> String:
+fn ir_extern_callee(decl_idx: Int, arguments: List[Int]) -> String:
+    decl := get_node(decl_idx)
     mut name := decl.value
     # both backends write out the code of this one when the call has its plain name
     if name == "pith_cstring_len" and extern_library(decl) == "pith":
         return name
-    mut types := extern_signature(name)
+    mut types := extern_signature(decl_idx)
     if is_variadic(decl):
         # the first word is the result
         fixed := types.split(" ").len() - 1
@@ -57,6 +60,8 @@ fn ir_extern_callee(decl: Node, arguments: List[Int]) -> String:
     kinds := types.split(" ")
     if not kinds.filter(is_c_struct).is_empty():
         types = plan_call(kinds.slice(1, kinds.len()), kinds[0], host_rules()).signature()
+    if called_functions.get_default(name, types) != types:
+        name = "{name}.{types.replace(" ", ".")}"
     called_functions[name] = types
     called_libraries.add(extern_library(decl))
     return "c." + name
@@ -106,10 +111,10 @@ pub fn ir_emit_function_pointer(node: Node) -> Int:
     signature := get_type_info(c_get_expr_type(name_idx))
     if signature.kind != "function":
         return -1
-    decl := get_node(definition_of_get(name_idx))
+    decl_idx := definition_of_get(name_idx)
     mut name := ""
-    if extern_library(decl) != "":
-        name = ir_extern_callee(decl, [])
+    if extern_library(get_node(decl_idx)) != "":
+        name = ir_extern_callee(decl_idx, [])
     else:
         target := ir_resolve_static_callee(name_idx).name
         name = "__callback_" + target
@@ -258,8 +263,9 @@ fn ir_emit_blocking_caller(name: String, callee: String, shown: String, kind: St
     ir_leave_nested_func(saved)
 
 # call a C function with the words that its machine types ask for
-fn ir_emit_extern(decl: Node, argument_tids: List[Int], kind: String, given: List[Int]) -> Int:
-    callee := ir_extern_callee(decl, argument_tids)
+fn ir_emit_extern(decl_idx: Int, argument_tids: List[Int], kind: String, given: List[Int]) -> Int:
+    callee := ir_extern_callee(decl_idx, argument_tids)
+    decl := get_node(decl_idx)
     if not is_blocking(decl):
         r := ir_reg()
         ir_emit_call_text(r, callee, kind, given.len(), ir_join_arg_regs(given))
@@ -279,7 +285,7 @@ fn ir_emit_extern(decl: Node, argument_tids: List[Int], kind: String, given: Lis
 
 # a call that passes or returns a struct. `kinds` are the C types of the result and then
 # the arguments, and `given_words` are the arguments, with a struct as it is here.
-fn ir_emit_struct_call(decl: Node, kinds: List[String], argument_tids: List[Int], given_words: List[Int], result_tid: Int) -> Int:
+fn ir_emit_struct_call(decl_idx: Int, kinds: List[String], argument_tids: List[Int], given_words: List[Int], result_tid: Int) -> Int:
     returns := kinds[0]
     arguments := kinds.slice(1, kinds.len())
     plan := plan_call(arguments, returns, host_rules())
@@ -307,7 +313,7 @@ fn ir_emit_struct_call(decl: Node, kinds: List[String], argument_tids: List[Int]
             ir_emit_write_c(argument_tids[spill.argument], spill.kind, stack_r, ir_emit_const(spill.offset), words[spill.argument])
         for at in 0..plan.stack_words():
             given.push(ir_emit_load_as("i64", stack_r, ir_emit_const(at * 8)))
-    r := ir_emit_extern(decl, argument_tids, if is_c_struct(returns): "int" else: ir_type_from_tid(result_tid), given)
+    r := ir_emit_extern(decl_idx, argument_tids, if is_c_struct(returns): "int" else: ir_type_from_tid(result_tid), given)
     if not is_c_struct(returns):
         return r
     if plan.results.len() == 1:
@@ -322,14 +328,14 @@ fn ir_emit_struct_call(decl: Node, kinds: List[String], argument_tids: List[Int]
     return ir_emit_read_c(result_tid, returns, result_address_r, ir_emit_zero())
 
 ## call a C function with these arguments.
-pub fn ir_emit_c_call(decl: Node, argument_tids: List[Int], argument_regs: List[Int], result_tid: Int) -> Int:
+pub fn ir_emit_c_call(decl_idx: Int, argument_tids: List[Int], argument_regs: List[Int], result_tid: Int) -> Int:
     mut words: List[Int] := []
     for argument_r, i in argument_regs:
         words.push(ir_emit_address_of(argument_tids[i], argument_r))
-    kinds := extern_signature(decl.value).split(" ")
+    kinds := extern_signature(decl_idx).split(" ")
     if not kinds.filter(is_c_struct).is_empty():
-        return ir_emit_struct_call(decl, kinds, argument_tids, words, result_tid)
-    return ir_emit_extern(decl, argument_tids, ir_type_from_tid(result_tid), words)
+        return ir_emit_struct_call(decl_idx, kinds, argument_tids, words, result_tid)
+    return ir_emit_extern(decl_idx, argument_tids, ir_type_from_tid(result_tid), words)
 
 # the C type in the brackets of `load[T]` or `store[T]`
 fn ir_memory_kind(node: Node, tid: Int) -> String:

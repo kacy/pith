@@ -4167,17 +4167,13 @@ impl Conn:
         return self.write_bytes(bytes.from_string_utf8(data))!
 
     fn write_all_bytes(data: Bytes) -> Int!:
-        mut total := 0
-        mut remaining := data
-        while not remaining.is_empty():
-            wrote := self.write_bytes(remaining)!
+        mut sent := 0
+        while sent < data.len():
+            wrote := self.write_bytes(data.slice(sent, min(data.len(), sent + TLS_MAX_PLAINTEXT_RECORD)))!
             if wrote <= 0:
                 fail "tls write returned 0"
-            total = total + wrote
-            if wrote >= remaining.len():
-                break
-            remaining = remaining.slice(wrote, remaining.len())
-        return total
+            sent += wrote
+        return sent
 
     fn write_all(data: String) -> Int!:
         return self.write_all_bytes(bytes.from_string_utf8(data))

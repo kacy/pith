@@ -22,8 +22,9 @@ import std.fs as fs
 import std.json as json_mod
 import std.log as log
 import std.metrics as metrics
-import std.net.url as url_mod
+import std.net.tcp as tcp
 import std.net.tls as tls
+import std.net.url as url_mod
 import std.os.path as path_mod
 import std.text.scanner as scanner
 import std.time as time_mod
@@ -3754,13 +3755,7 @@ fn run_connection_taker(src: ByteSource, resp: HttpResponse) -> Bool:
 fn write_connection(src: ByteSource, data: Bytes) -> Int!:
     if src.use_tls:
         return src.conn.write_all_bytes(data)
-    mut total := 0
-    while total < data.len():
-        wrote := tcp_write_bytes(src.socket, data.slice(total, data.len()))!
-        if wrote <= 0:
-            fail "http: connection write returned 0"
-        total = total + wrote
-    return total
+    return tcp.write_all_bytes(src.socket, data)
 
 # one chunk of a chunked body, framed. an empty piece would end the body, so it
 # writes nothing.

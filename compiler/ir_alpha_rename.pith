@@ -2,8 +2,9 @@
 #
 # the checker enforces full lexical scoping, but the IR emitter keys local
 # slots, RC tracking, and borrow/escape tables by bare variable name per
-# function. renaming every colliding local binding (nested shadow or sibling
-# reuse) to a unique slot `__sh_<decl_idx>_<name>` right before IR analysis
+# function. renaming every colliding local binding (nested shadow, sibling
+# reuse, or the name of a global or a function that the same code uses) to a
+# unique slot `__sh_<decl_idx>_<name>` right before IR analysis
 # and lowering gives every lexical binding its own monomorphic IR slot while
 # leaving all checker tables (keyed by AST node index) intact. an undo log
 # restores every modified AST node value when emission finishes so generic
@@ -27,9 +28,11 @@ pub struct IrAlphaUndo:
 struct Names:
     # what each block that is open calls a name, the innermost last
     scopes: List[Map[String, String]]
-    # the names that a slot of the frame has already
+    # the names that the next local can't keep, true for those that a local has kept
     used: Map[String, Bool]
     undo: IrAlphaUndo
+    # the names that a local has kept and that also mean something outside of the function
+    clashes: Map[String, Bool] = {}
 
 fn alpha_new_undo() -> IrAlphaUndo:
     return IrAlphaUndo([], [])
@@ -44,10 +47,12 @@ fn alpha_rename_node(names: Names, idx: Int, new_value: String):
 
 ## restore every AST node value modified by an alpha-renaming pass.
 pub fn ir_alpha_undo(undo: IrAlphaUndo):
-    mut i := undo.indices.len() - 1
-    while i >= 0:
-        set_node_value(undo.indices[i], undo.values[i])
-        i -= 1
+    alpha_undo_to(undo, 0)
+
+# undo all but the first `kept` changes.
+fn alpha_undo_to(undo: IrAlphaUndo, kept: Int):
+    while undo.indices.len() > kept:
+        set_node_value(undo.indices.pop().value(), undo.values.pop().value())
 
 fn alpha_name_and_suffix(raw: String) -> (String, String):
     space := raw.index_of(" ")
@@ -76,8 +81,14 @@ fn alpha_bind(names: Names, name: String, slot: String):
 # a parameter or a loop variable keeps its name.
 fn alpha_bind_own(names: Names, name: String):
     if name.len() > 0 and name != "_":
-        names.used.insert(name, true)
+        names.used.get_or_insert(name, false)
         alpha_bind(names, name, name)
+
+# note a name that means a global, a function or a module here. the emitter resolves a name
+# once for a whole function, so no local of the function can keep this one for its slot.
+fn alpha_note_outer(names: Names, name: String):
+    if names.used.get_or_insert(name, false):
+        names.clashes.insert(name, false)
 
 fn alpha_is_type_node(kind: String) -> Bool:
     if kind == "type" or kind == "generic_type" or kind == "optional_type":
@@ -145,7 +156,9 @@ fn alpha_walk(names: Names, idx: Int):
         return
     if kind == "ident":
         mapped := alpha_lookup(names, node.value)
-        if mapped.len() > 0 and mapped != node.value:
+        if mapped.len() == 0:
+            alpha_note_outer(names, node.value)
+        elif mapped != node.value:
             alpha_rename_node(names, idx, mapped)
         return
     if ir_is_binding_kind(kind):
@@ -313,6 +326,7 @@ fn alpha_walk(names: Names, idx: Int):
                 i += 1
             return
         if callee.kind == "ident" and not c_has_expr_type(callee_idx):
+            alpha_note_outer(names, callee.value)
             mut i := 1
             while i < node.children.len():
                 alpha_walk(names, node.children[i])
@@ -321,12 +335,26 @@ fn alpha_walk(names: Names, idx: Int):
     for child in node.children:
         alpha_walk(names, child)
 
-# walk a function, a test, or the initializer of a global.
-fn alpha_walk_root(idx: Int, undo: IrAlphaUndo):
-    names := Names([{}], {}, undo)
+# rename the locals of a function that the emitter makes: from one declaration, or from the
+# values of a module's globals. a local may have kept its name before the walk gets to a use
+# of a global with that name. the walk then starts again, and that local gets a new name.
+fn alpha_rename_frame(roots: List[Int], undo: IrAlphaUndo):
+    kept := undo.indices.len()
+    clashes := alpha_walk_roots(roots, {}, undo)
+    if clashes.len() > 0:
+        alpha_undo_to(undo, kept)
+        alpha_walk_roots(roots, clashes, undo)
+
+fn alpha_walk_roots(roots: List[Int], used: Map[String, Bool], undo: IrAlphaUndo) -> Map[String, Bool]:
+    names := Names([{}], used, undo)
+    for idx in roots:
+        alpha_walk_root(names, idx)
+    return names.clashes
+
+fn alpha_walk_root(names: Names, idx: Int):
     node := get_node(idx)
-    if node.kind == "binding":
-        alpha_walk(names, node.children[node.children.len() - 1])
+    if node.kind != "fn" and node.kind != "fn_decl" and node.kind != "test_decl":
+        alpha_walk(names, idx)
         return
     for child in node.children:
         cn := get_node(child)
@@ -337,10 +365,10 @@ fn alpha_walk_root(idx: Int, undo: IrAlphaUndo):
         if cn.kind == "block" or cn.kind == "body":
             alpha_walk_stmt_list(names, cn.children)
 
-## alpha-rename colliding local bindings in one function/method AST.
-pub fn ir_alpha_rename_fn(fn_idx: Int) -> IrAlphaUndo:
+## alpha-rename colliding local bindings in one function/method AST, or in an expression.
+pub fn ir_alpha_rename_fn(idx: Int) -> IrAlphaUndo:
     undo := alpha_new_undo()
-    alpha_walk_root(fn_idx, undo)
+    alpha_rename_frame([idx], undo)
     return undo
 
 ## alpha-rename colliding local bindings across all concrete bodies in a module
@@ -349,14 +377,15 @@ pub fn ir_alpha_rename_fn(fn_idx: Int) -> IrAlphaUndo:
 ## untouched so per-specialization checking always sees original names.
 pub fn ir_alpha_rename_module(root_idx: Int) -> IrAlphaUndo:
     undo := alpha_new_undo()
+    mut values: List[Int] := []
     for item_idx in ir_root_items(root_idx):
         actual_node := get_node(item_idx)
         if actual_node.kind == "fn" or actual_node.kind == "fn_decl":
             if not ir_has_generic_params(actual_node) and ir_is_node_reachable(item_idx):
-                alpha_walk_root(item_idx, undo)
+                alpha_rename_frame([item_idx], undo)
         elif actual_node.kind == "test_decl":
             if ir_emit_tests and ir_is_node_reachable(item_idx):
-                alpha_walk_root(item_idx, undo)
+                alpha_rename_frame([item_idx], undo)
         elif actual_node.kind == "impl_decl":
             impl_type := ir_impl_type_name(actual_node)
             if not has_generic_declaration(impl_type):
@@ -364,13 +393,14 @@ pub fn ir_alpha_rename_module(root_idx: Int) -> IrAlphaUndo:
                     method_idx := ir_unwrap_pub_child(child)
                     mn := get_node(method_idx)
                     if mn.kind == "fn_decl" and not ir_has_generic_params(mn) and ir_is_node_reachable(method_idx):
-                        alpha_walk_root(method_idx, undo)
+                        alpha_rename_frame([method_idx], undo)
         elif ir_is_binding_kind(actual_node.kind):
             if actual_node.children.len() > 0:
-                alpha_walk_root(item_idx, undo)
+                values.push(actual_node.children[actual_node.children.len() - 1])
         elif actual_node.kind == "threadlocal":
             for child in actual_node.children:
                 cn := get_node(child)
                 if ir_is_binding_kind(cn.kind) and cn.children.len() > 0:
-                    alpha_walk_root(child, undo)
+                    alpha_rename_frame([cn.children[cn.children.len() - 1]], undo)
+    alpha_rename_frame(values, undo)
     return undo

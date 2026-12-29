@@ -166,7 +166,7 @@ pub fn create_new(path: String, data: Bytes, permissions: Int) -> Int:
 
 ## the builtin `file_exists`: whether a path leads to anything.
 pub fn file_exists(path: String) -> Bool:
-    return unsafe access(path, 0) == 0
+    return not c.has_nul(path) and (unsafe access(path, 0)) == 0
 
 ## the builtin `dir_exists`: whether a path leads to a directory.
 pub fn dir_exists(path: String) -> Bool:
@@ -183,11 +183,11 @@ pub fn file_modified(path: String) -> Int:
 
 ## the builtin `remove_file`.
 pub fn remove_file(path: String) -> Bool:
-    return unsafe unlink(path) == 0
+    return not c.has_nul(path) and (unsafe unlink(path)) == 0
 
 ## the builtin `rename_file`, which replaces a file at the new path.
 pub fn rename_file(path: String, new_path: String) -> Bool:
-    return unsafe rename(path, new_path) == 0
+    return not c.has_nul(path) and not c.has_nul(new_path) and (unsafe rename(path, new_path)) == 0
 
 ## the builtin `mkdir`: create a directory, with the ones around it that aren't there.
 pub fn mkdir(path: String) -> Bool:
@@ -201,10 +201,12 @@ pub fn mkdir(path: String) -> Bool:
 
 ## remove a directory with nothing in it.
 pub fn remove_directory(path: String) -> Bool:
-    return unsafe rmdir(path) == 0
+    return not c.has_nul(path) and (unsafe rmdir(path)) == 0
 
 ## the path without links, `.` and `..` that a path leads to.
 pub fn real_path(path: String) -> String!:
+    if c.has_nul(path):
+        fail failure("fs_real_path", path, fd.error_text(fd.EINVAL))
     into := c.buffer(LONGEST_PATH + 1)!
     if (unsafe realpath(path, into.pointer())).is_null():
         fail failure("fs_real_path", path, fd.error_text(c.errno()))

@@ -24,6 +24,9 @@ extern "pith":
 # error codes, which are the same on every system
 pub EINTR := 4
 ENOMEM := 12
+## ... what a path is that has a NUL byte: C takes it to end there, so it would name another
+## file.
+pub EINVAL := 22
 ENOSPC := 28
 
 # the codes for a file that isn't ready. each system has one of them, and gives the other
@@ -94,7 +97,7 @@ pub fn chunk_size(max_bytes: Int) -> Int:
 
 ## something about the file that a path leads to, or -1 when it can't be looked up.
 pub fn path_info(path: String, what: Int) -> Int:
-    return unsafe pith_file_info(-1, path.pointer(), what)
+    return if c.has_nul(path): -1 else: unsafe pith_file_info(-1, path.pointer(), what)
 
 fn is_kind(mode: Int, kind: Int) -> Bool:
     return mode >= 0 and bit_and(mode, KIND_BITS) == kind
@@ -121,6 +124,8 @@ pub fn change_directory(path: String) -> Bool:
 
 ## create a directory in one that is there. returns 0, or the error code.
 pub fn create_directory(path: String, permissions: Int) -> Int:
+    if c.has_nul(path):
+        return EINVAL
     return if unsafe mkdir(path, UInt32(permissions)) == 0: 0 else: c.errno()
 
 ## an open file, which closes with the last use of the value.
@@ -134,6 +139,8 @@ impl Drop for OpenFile:
 
 # open a file, and return its number, or the error code as a negative number.
 fn open_number(parent: Int, path: String, purpose: Int, permissions: Int) -> Int:
+    if c.has_nul(path):
+        return -EINVAL
     while true:
         number := unsafe pith_file_open(parent, path, purpose, permissions)
         # a task can move to another thread between two rounds, and errno stays behind

@@ -205,9 +205,6 @@ edges](book/rough-edges.md).
   another branch of the same `if` or `match` and before any `return` that follows. It
   counts as changed if you change it anywhere in the function. Reorder the code, or read
   what you need before you hand it over.
-- **A blocked pipe read under `PITH_GREEN=0` ignores a close**. If you close a child's
-  pipe from another task, a read that's already waiting returns only when the child
-  writes or exits. With the default backend, it returns at once.
 
 ## Related reading
 

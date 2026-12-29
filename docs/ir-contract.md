@@ -551,7 +551,8 @@ a call's `RETKIND`, a `field` kind, and a global's init kind:
 | `string` | A heap or literal C-string pointer |
 | `bytes` | A byte buffer pointer |
 | `closure` | A heap- or stack-allocated closure handle (`[code_ptr, env...]`) |
-| `list`, `list_string`, `map`, `map_int`, `set`, `set_int` | A collection handle (with specialized element/key flavors) |
+| `list`, `list_string`, `map`, `map_int` | A collection handle (with specialized element/key flavors) |
+| `set`, `set_int`, `set_bytes` | A set, which is a struct of the type `Table` in `std/runtime/table.pith` |
 | `channel`, `task` | A concurrency channel or task handle |
 | `opaque:NAME` | A runtime opaque handle (such as `opaque:Mutex`, `opaque:WaitGroup`, `opaque:Semaphore`) |
 | `struct` | A struct pointer of unspecified type |
@@ -735,8 +736,8 @@ extern "pith":
 
 The call is an ordinary C call (`c.pith_file_info`), so it takes and returns C types and
 the runtime knows nothing about the counts of its arguments. Unlike a C function, it can
-return a new `String`, whose count the caller gets. It can also
-take a Pith function, which it gets as the handle of the closure. The one that does is
+return a new `String`, `Bytes` or `List`, whose count the caller gets, and take a `List`.
+It can also take a Pith function, which it gets as the handle of the closure. The one that does is
 `pith_run_errand`, which calls the closure before it returns, and the passes know it by its
 name (`RUNS_CLOSURE` in `backend/shared/pith/facts.pith`). Only names that start with
 `pith_` can be in such a block, and they can't be in any other. A test in

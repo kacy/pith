@@ -1,0 +1,52 @@
+# methods that an `impl` gives to String: one returns `self`, one builds a new string, and
+# one keeps `self` in a list. each is called on a name, on a temporary, through a type
+# parameter and through an interface value.
+
+import leakprobe as probe
+
+interface Word:
+    fn same() -> String
+    fn longer() -> String
+    fn keep(into: List[String])
+
+    fn both() -> String:
+        return self.same() + self.longer()
+
+impl Word for String:
+    fn same() -> String:
+        return self
+
+    fn longer() -> String:
+        return self + "!"
+
+    fn keep(into: List[String]):
+        into.push(self)
+
+fn through[T: Word](item: T, kept: List[String]) -> Int:
+    item.keep(kept)
+    return item.same().len() + item.longer().len() + item.both().len()
+
+fn round(n: Int) -> Int:
+    mut kept: List[String] := []
+    name := "name {n}"
+    same := name.same()
+    name.keep(kept)
+    "made {n}".keep(kept)
+    mut total := same.len() + "made {n}".same().len() + name.longer().len() + name.both().len()
+    total += through(name, kept) + through("other {n}", kept)
+    word: Word := name
+    word.keep(kept)
+    total += word.same().len() + word.both().len()
+    for item in kept:
+        total += item.len()
+    return total
+
+fn main():
+    mut total := 0
+    mut i := 0
+    while i < probe.rounds():
+        total += round(i % 10)
+        i += 1
+    if total < 0:
+        print("impossible")
+    print("{probe.peak_kb()}")

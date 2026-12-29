@@ -33,6 +33,8 @@ cases=(
   tests/leaks/leak_index_key
   tests/leaks/leak_direct_store
   tests/leaks/leak_operand_early_exit
+  tests/leaks/leak_result_slot_miss
+  tests/leaks/leak_method_on_string
   tests/leaks/leak_void_branch_call
   tests/leaks/leak_string_append_assign
   tests/leaks/leak_struct_store

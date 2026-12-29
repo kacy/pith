@@ -101,12 +101,13 @@ error[E201]: undefined function: process.wait
 
 ### E202: undefined type
 
-A type name was used in an annotation but doesn't exist.
+Nothing declares the type that an annotation or an `impl` names, or the interface that an
+`impl` names.
 
 ```
-error[E202]: undefined type 'Foob'
+error[E202]: unknown type: Foob
   1 | fn bar(x: Foob) -> Int:
-                ^^^^
+                ^
 ```
 
 ### E203: duplicate definition
@@ -1938,4 +1939,19 @@ error[E326]: the String is freed before anything can use a pointer to it
   3 |     p := (name + ".txt").pointer()
                     ^
   fix: keep it in a variable first
+```
+
+### E327: an `impl` that nothing could use
+
+You can write an `impl` for a struct or an enum. For a `String`, a `Bytes`, a `Bool` or a
+number, it has to be for an interface: `impl Label for String:` is fine, and
+`impl String:` isn't. Nothing else can have one, so a list, a map, a set, a tuple, an
+optional, a function type and a `Pointer` report here. So does an interface, since its
+default methods go in the interface itself.
+
+```
+error[E327]: List[Int] can't have an `impl`
+  5 | impl Size for List[Int]:
+                    ^
+  fix: put the value in a struct, or write a function with a parameter of type List[Int]
 ```

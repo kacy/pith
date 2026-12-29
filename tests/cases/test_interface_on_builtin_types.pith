@@ -1,0 +1,101 @@
+# interfaces that a String, a Bytes, a number and a Bool implement: called directly,
+# through a type parameter, and through an interface value
+
+import std.bytes as bytes
+
+interface Named:
+    fn name() -> String
+
+    fn greeting() -> String:
+        return "hello " + self.name()
+
+impl Named for String:
+    fn name() -> String:
+        return self.trim().to_upper()
+
+impl Named for Bytes:
+    fn name() -> String:
+        return "{self.len()} bytes, the first is {self[0]}"
+
+impl Named for Int:
+    fn name() -> String:
+        return "int " + self.to_string()
+
+impl Named for UInt8:
+    fn name() -> String:
+        return "byte {self}"
+
+impl Named for Float:
+    fn name() -> String:
+        return "float {self * 2.0}"
+
+impl Named for Bool:
+    fn name() -> String:
+        return if self: "yes" else: "no"
+
+struct Person:
+    first: String
+
+impl Named for Person:
+    fn name() -> String:
+        return self.first
+
+fn greet[T: Named](item: T) -> String:
+    return item.greeting()
+
+fn names[T: Named](items: List[T]) -> String:
+    mut found: List[String] := []
+    for item in items:
+        found.push(item.name())
+    return found.join(", ")
+
+# the methods of String itself, called on `self`
+interface Described:
+    fn describe() -> List[String]
+
+    # String has a method with this name, and a call on a String gets that one
+    fn trim() -> String
+
+impl Described for String:
+    fn describe() -> List[String]:
+        pieces := self.split(",")
+        return [self.pad_left(8, "."), self.pad_right(8, "."), self.to_lower(), self.repeat(2), self.replace("o", "0"), "{self.chars().len()} {pieces.len()}", "{self.get(1)} {self.get(99)}", "{self.strip_prefix("H")} {self.strip_suffix("H")}", "{self.contains("o")} {self.starts_with("o")} {self.index_of("o")}", self.substring(0, 1) + self[1], self.to_string(), "{self.split_once(",") != none} {self.is_empty()}"]
+
+    fn trim() -> String:
+        return "from the interface"
+
+fn main():
+    text := " bo" + "b "
+    print(text.name())
+    print(text.greeting())
+    data := bytes.from_string_utf8("AB")
+    print(data.name())
+    print(data.greeting())
+    count := 7
+    print(count.greeting())
+    small := UInt8(9)
+    print(small.greeting())
+    half := 1.5
+    print(half.greeting())
+    flag := true
+    print(flag.greeting())
+
+    print(greet(text))
+    print(greet(data))
+    print(greet(count))
+    print(greet(small))
+    print(greet(half))
+    print(greet(flag))
+    print(names(["a", text]))
+    print(names([1, 2]))
+    print(names([true, false]))
+
+    everyone: List[Named] := [text, data, count, small, half, flag, Person("Ann")]
+    for one in everyone:
+        print(one.greeting())
+
+    for line in "Ho,ho".describe():
+        print(line)
+    print("[{text.trim()}]")
+    described: Described := text
+    print(described.trim())

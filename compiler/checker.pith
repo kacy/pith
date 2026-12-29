@@ -2337,22 +2337,57 @@ fn check_missing_returns(decl_idx: Int):
 # pass 2 — impl checking
 # ---------------------------------------------------------------
 
+# the methods that these types have themselves. an `impl` of an interface can add others,
+# but it doesn't replace one of these for a call on the type.
+OWN_METHODS := {
+    "String": "len to_string trim to_upper to_lower is_empty contains starts_with ends_with index_of last_index_of index_of_any split split_exact substring replace repeat pad_left pad_right chars get strip_prefix strip_suffix split_once pointer",
+    "Bytes": "len is_empty slice concat pointer",
+    "Int": "to_string to_float to_int trailing_zeros leading_zeros wrapping_add wrapping_sub wrapping_mul",
+    "Float": "to_string to_int",
+    "Bool": "to_string",
+}
+
+# the name in OWN_METHODS for a type
+fn own_methods_type(tid: Int) -> String:
+    return if is_integer_type(tid): "Int" else: get_type_name(tid)
+
+# whether the header of an `impl` names an interface that exists and a type that can have
+# methods. an `impl` with any other header is an error, since nothing could call its methods.
+fn check_impl_header(target_idx: Int, interface_idx: Int) -> Bool:
+    if interface_idx >= 0:
+        interface_node := get_node(interface_idx)
+        # `Drop` has no declaration: the compiler knows what it means
+        base := iface_type_base_name(interface_node)
+        if base != "Drop" and interface_declaration_node(base) < 0:
+            report_error_at(interface_idx, "E202", "unknown interface: " + get_type_node_name(interface_node))
+            return false
+    if has_generic_declaration(resolve_impl_target_base(get_node(target_idx), false)):
+        return true
+    tid := resolve_type_implementation(target_idx)
+    if is_error_type(tid):
+        return false
+    name := type_text(tid)
+    if is_interface_type(tid):
+        report_error_with_fix_at(target_idx, "E327", "{name} is an interface, so it can't have an `impl`", "write the `impl` for a type, or give the interface's method a body")
+        return false
+    if OWN_METHODS.contains_key(own_methods_type(tid)):
+        if interface_idx < 0:
+            report_error_with_fix_at(target_idx, "E327", "an `impl` for {name} needs an interface", "write `impl SomeInterface for {name}:`, or a function with a parameter of type {name}")
+        return interface_idx >= 0
+    kind := get_type_info(tid).kind
+    if kind != "struct" and kind != "enum":
+        report_error_with_fix_at(target_idx, "E327", "{name} can't have an `impl`", "put the value in a struct, or write a function with a parameter of type {name}")
+        return false
+    return true
+
 fn check_implementation_declaration(node: Node):
     first_type_node := get_node(node.children[0])
-    mut concrete_name := ""
-    mut method_start := 1
-
-    if node.children.len() > 1:
-        second_node := get_node(node.children[1])
-        if second_node.kind == "for_type":
-            for_inner := get_node(second_node.children[0])
-            concrete_name = resolve_impl_target_base(for_inner, false)
-            method_start = 2
-        else:
-            concrete_name = resolve_impl_target_base(first_type_node, false)
-    else:
-        concrete_name = resolve_impl_target_base(first_type_node, false)
-
+    has_interface := node.children.len() > 1 and node_kind(node.children[1]) == "for_type"
+    target_idx := if has_interface: node_child(node.children[1], 0) else: node.children[0]
+    if not check_impl_header(target_idx, if has_interface: node.children[0] else: -1):
+        return
+    method_start := if has_interface: 2 else: 1
+    concrete_name := resolve_impl_target_base(get_node(target_idx), false)
     if concrete_name == "":
         return
 
@@ -7109,6 +7144,14 @@ fn user_method_declaration_key(dispatch_type: Int, method_name: String) -> Strin
         return key
     return ""
 
+## whether the program has an `impl` that adds this method to a String, a Bytes, a number or
+## a Bool.
+pub fn c_impl_adds_method(tid: Int, method_name: String) -> Bool:
+    owner := own_methods_type(tid)
+    if not OWN_METHODS.contains_key(owner) or OWN_METHODS[owner].split(" ").contains(method_name):
+        return false
+    return wrapping_conversion_target(method_name) == "" and user_method_declaration_key(tid, method_name) != ""
+
 # the type-expression nodes written between the brackets of a method call
 # (`x.describe[Int, String](v)`), in order; empty when the call wrote none.
 fn method_call_type_arguments(node: Node) -> List[Int]:
@@ -7859,18 +7902,19 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
     tid_float := lookup_type_id("Float")
     tid_bool := lookup_type_id("Bool")
 
-    # string methods
-    if dispatch_type == tid_string:
-        return check_string_method_call(method_name, arg_indices, scope_id)
-    if dispatch_type == tid_bytes:
-        return check_bytes_method_call(method_name, arg_indices, scope_id)
-    # primitive methods
-    if is_integer_type(dispatch_type):
-        return check_int_method_call(method_name, dispatch_type, arg_indices, scope_id)
-    if dispatch_type == tid_float:
-        return check_float_method_call(method_name, arg_indices, scope_id)
-    if dispatch_type == tid_bool:
-        return check_bool_method_call(method_name, arg_indices, scope_id)
+    if not c_impl_adds_method(dispatch_type, method_name):
+        # string methods
+        if dispatch_type == tid_string:
+            return check_string_method_call(method_name, arg_indices, scope_id)
+        if dispatch_type == tid_bytes:
+            return check_bytes_method_call(method_name, arg_indices, scope_id)
+        # primitive methods
+        if is_integer_type(dispatch_type):
+            return check_int_method_call(method_name, dispatch_type, arg_indices, scope_id)
+        if dispatch_type == tid_float:
+            return check_float_method_call(method_name, arg_indices, scope_id)
+        if dispatch_type == tid_bool:
+            return check_bool_method_call(method_name, arg_indices, scope_id)
 
     # collection methods. each table answers -1 for "not my method";
     # any real type id — TID_ERR included — means it handled the call.

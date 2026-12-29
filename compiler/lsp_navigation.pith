@@ -369,11 +369,15 @@ fn valid_new_name(name: String) -> Bool:
 # rather than at the method name — cannot be edited, and a rename that
 # would touch the other sites anyway breaks the program silently, so the
 # empty list comes back and the whole rename is refused. the same happens
-# when the declaration's identifier cannot be pinned to a line.
+# when the declaration's identifier cannot be pinned to a line, and for
+# a type, whose uses in annotations are not in the definition map.
 fn rename_sites(decl_idx: Int, name: String) -> List[Site]:
     defs := get_definition_of()
     mut sites: List[Site] := []
     mut none_found: List[Site] := []
+    decl := get_node(decl_idx)
+    if is_named_decl(decl.kind) and decl.kind != "fn_decl":
+        return none_found
     for use_idx, val in defs:
         if val != decl_idx:
             continue
@@ -383,10 +387,9 @@ fn rename_sites(decl_idx: Int, name: String) -> List[Site]:
         if not word_starts_at(line_text, node.col, name):
             return none_found
         sites.push(Site(use_path, node.line, node.col, name.len()))
-    decl := get_node(decl_idx)
     decl_path := file_for_node(decl_idx)
     decl_text := file_text(decl_path)
-    if is_named_decl(decl.kind):
+    if decl.kind == "fn_decl":
         at := find_decl_position(decl_text, decl.kind, name)
         if at.line == 0:
             return none_found

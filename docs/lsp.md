@@ -34,9 +34,10 @@ A syntax error shows up first, because it doesn't wait for the full check.
 
 ### Rename
 
-- It works for local names, parameters, functions, structs, enums and interfaces.
-- It refuses methods, struct fields, module names and functions called through a module,
-  such as `sites.load`. Your editor says there's nothing to rename.
+- It works for local names, parameters, functions and globals.
+- It refuses structs, enums, interfaces, methods, struct fields, module names and functions
+  called through a module, such as `sites.load`. Your editor says there's nothing to
+  rename.
 - It doesn't change strings or comments.
 
 Fix any errors first. Rename can miss a line that has one.

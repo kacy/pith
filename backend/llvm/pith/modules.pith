@@ -135,10 +135,12 @@ pub fn new_module_writer(program: Program) -> ModuleWriter!:
         start = start.replace("alwaysinline nounwind \{", "alwaysinline nounwind sanitize_address \{")
         attributes = attributes.replace("attributes #0 = \{", "attributes #0 = \{ sanitize_address")
     start = start + program.runtime.declarations
-    # calls with other types share the declaration of a function that takes `...`
+    # calls with other types share the declaration of a function that takes `...`. the ones of
+    # the runtime's table are declared already.
     mut externs: Set[String] := {}
     for _, function in program.externs:
-        externs.add(function.declaration())
+        if not start.contains(" @{function.symbol}("):
+            externs.add(function.declaration())
     start = start + sorted_names(externs).join("")
     writer := ModuleWriter(program, plan_modules(program), bodies, start, attributes)
     writer.share_functions()

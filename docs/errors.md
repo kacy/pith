@@ -1409,7 +1409,7 @@ error[E276]: 'messages' is guarded, and this returns its value out of the block,
 
 `E300` to `E308` and `E310` to `E312` are lint warnings reported by `pith lint`.
 `pith lint` exits non-zero when any warning is reported, though warnings do not
-block `pith build` or `pith run`. `E309` and `E313` to `E321` are hard checker
+block `pith build` or `pith run`. `E309` and `E313` to `E329` are hard checker
 errors emitted during `pith check` / `build` / `run` / `test` (`E309` is also
 reported by `pith lint`).
 
@@ -2000,3 +2000,56 @@ old := a
 a = b
 b = old
 ```
+
+### E329: a global that is used before it has a value
+
+The globals of a program get their values before `main` starts. The modules that a file
+imports go first, and in a file the order is from top to bottom. An initializer can call a
+function that is further down, and that function can use a global that has no value yet:
+
+```pith no-check
+struct Config:
+    name: String
+
+GREETING := greet()
+CONFIG := Config("server")
+
+fn greet() -> String:
+    return "hello from {CONFIG.name}"
+```
+
+```
+error[E329]: the initializer of 'GREETING' needs 'CONFIG', which has no value yet: it calls greet, which uses 'CONFIG' on line 8
+  4 | GREETING := greet()
+      ^
+  fix: move 'CONFIG' above 'GREETING'
+```
+
+Change the order, or work the value out in a function that `main` calls. If two globals need
+each other, no order works, and one of them has to get its value later. A store into a global
+that has no value yet is an error too, because the initializer would overwrite it.
+
+An `Int`, a `Bool` or a string that is written as a literal is in the program from the start,
+so an initializer can use `LIMIT := 500` from further down.
+
+The compiler follows the calls of functions and methods into every module, the code after
+`defer`, the tasks that an initializer spawns and the defaults of fields. It assumes that every
+branch can run. A `threadlocal` is built where a task first uses it, so it counts as part of
+that use, and one that needs itself is an error. A function that is only stored, for example in
+a table of handlers, doesn't run and isn't followed.
+
+A call of a function value doesn't name the function. The compiler follows a parameter back to
+the function that was passed. Anywhere else, the call counts as a call of each function value of
+that type that an initializer has used so far. A call through an interface counts as a call on
+each type that an initializer has used so far. This can refuse a program that would have worked,
+and the same change of order fixes it.
+
+The compiler doesn't follow a `drop` method that runs when an initializer is done with a value,
+or a function that a C library calls back. If one of these reads a struct, an enum, a tuple, a
+function or an interface value too early, the program stops with a runtime error:
+
+```
+pith runtime error: read of a value that does not exist: a global that has no value yet, or a null Pointer
+```
+
+A number reads as 0 there, and a string, a collection or an optional as empty.

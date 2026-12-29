@@ -1092,6 +1092,32 @@ pub fn resolve_builtin_modules(source_path: String, source: String, emit_tests: 
 fn keeps_tests_of(module_path: String) -> Bool:
     return keeps_tests and (keeps_std_tests or not module_path.starts_with("std."))
 
+## the modules a program loads, in the order in which they build their globals: an import
+## before the modules that import it, and first of all the modules of std.runtime with
+## their imports, since a global of any module may call a builtin that is written there.
+pub fn startup_order(import_roots: List[Int]) -> List[Int]:
+    mut by_path: Map[String, Int] := {}
+    mut first: List[Int] := []
+    for root in import_roots:
+        path := get_resolved_module_path(root)
+        by_path.insert(path, root)
+        if path.starts_with("std.runtime."):
+            first.push(root)
+    mut is_first: Set[Int] := {}
+    mut next := 0
+    while next < first.len():
+        root := first[next]
+        next += 1
+        if is_first.contains(root):
+            continue
+        is_first.add(root)
+        for path in find_imports(root):
+            if let imported = by_path.get(path):
+                first.push(imported)
+    mut order := import_roots.filter(fn(root: Int) => is_first.contains(root))
+    order.extend(import_roots.filter(fn(root: Int) => not is_first.contains(root)))
+    return order
+
 # the import walk from a list of module paths rather than a root node,
 # with the line and column of each import declaration alongside for the
 # E247 report. this is what lets a caller parse the entry file, take its

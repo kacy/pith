@@ -1,0 +1,99 @@
+# globals that are used before their line in the file, or by a function that only looks like
+# one that runs too early. all of it is fine.
+from global_order_lib import *
+import global_order_lib as lib
+
+struct Settings:
+    name: String
+
+struct Early:
+    side: Int
+
+struct Late:
+    side: Int
+
+struct Job:
+    run: fn(Int) -> String
+    after: fn() -> String = fn() => "nothing"
+
+# the globals of an import have their values before any of this module's
+IMPORTED := lib.names() + ":{count()}:{TOTAL}"
+
+# a literal is there from the start, and a constant is its value at every use
+CHECKED := literals()
+LIMIT := 5
+LOWEST := -5
+STRICT := true
+GREETING := "hello"
+mut calls := 7
+
+# a function that is only stored does not run
+JOBS := {"late": Job(late_name)}
+NAME_OF := fn(n: Int) -> String => late_name(n)
+SIZE_EARLY := size_of(Early(3))
+CALLED := call_local()
+BRANCH := branch_on(12)
+HIGHEST := LIMIT * 3
+
+# a task that an initializer starts uses what is there
+STARTED := start_task()
+
+# the first use of a threadlocal comes after all of the globals
+threadlocal mut per_task := [settings_name()]
+
+SETTINGS := Settings("settings")
+
+fn literals() -> String:
+    calls += 1
+    if STRICT and LOWEST == -5:
+        return "{GREETING} {LIMIT + LOWEST} {calls}"
+    return "wrong"
+
+fn settings_name() -> String:
+    return SETTINGS.name
+
+fn late_name(n: Int) -> String:
+    return "{SETTINGS.name}-{n}"
+
+impl Sized for Early:
+    fn size() -> Int:
+        return self.side
+
+# no value of this type exists when SIZE_EARLY is built
+impl Sized for Late:
+    fn size() -> Int:
+        return self.side + SETTINGS.name.len()
+
+# the local has the name of a function
+fn call_local() -> String:
+    late_name := fn(n: Int) => "local {n}"
+    return late_name(1)
+
+fn branch_on(n: Int) -> String:
+    return match n:
+        LOWEST..LIMIT => "low"
+        LIMIT..=HIGHEST => "high"
+        _ => "other"
+
+fn start_task() -> String:
+    task := spawn lib.names()
+    return await task
+
+fn from_task() -> String:
+    return per_task.join(",")
+
+fn done():
+    print("done with {SETTINGS.name}")
+
+fn main():
+    defer done()
+    print(IMPORTED)
+    print("{CHECKED} {calls}")
+    print(JOBS["late"].run(1) + " " + JOBS["late"].after())
+    print(NAME_OF(2))
+    print("{SIZE_EARLY} {size_of(Late(3))}")
+    print("{CALLED} {BRANCH} {STARTED}")
+    per_task.push("main")
+    print(per_task.join(","))
+    task := spawn from_task()
+    print(await task)

@@ -22,6 +22,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 
 COPY --from=builder /src/target/release/pith /usr/local/bin/pith
 COPY --from=builder /src/target/release/libpith_runtime.a /usr/local/lib/pith/libpith_runtime.a
+COPY --from=builder /src/target/release/pith_library.cranelift.o /usr/local/lib/pith_library.cranelift.o
 COPY --from=builder /src/compiler/pith_main /opt/pith/compiler/pith_main
 COPY --from=builder /src/compiler/ir_driver /opt/pith/compiler/ir_driver
 COPY --from=builder /src/backend/llvm/pith/llvm_driver /src/backend/shared/pith/count_checker /opt/pith/lib/

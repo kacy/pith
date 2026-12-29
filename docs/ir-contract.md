@@ -92,6 +92,10 @@ callback NAME RESULT TYPE... declares a function of the program that C or the
                              a `blocking` C function gets one that takes the
                              address of its arguments, for `pith_call_blocking`.
 link LIBRARY                 a library to link, as the linker's `-l` takes it.
+export NAME                  makes function NAME of the Pith library visible to the
+                             programs that link it, with the symbol `p.NAME`.
+import NAME NPARAM RETTYPE   declares a function of the Pith library that this
+                             program calls (see [The Pith library](#the-pith-library)).
 func_meta SYM FILE LINE "display"
                              attaches a 1-based file ID, definition line, and
                              human-readable display name to function SYM.
@@ -760,6 +764,30 @@ Pith function, which it gets as the handle of the closure. The one that takes a 
 name (`RUNS_CLOSURE` in `backend/shared/pith/facts.pith`). Only names that start with
 `pith_` can be in such a block, and they can't be in any other. A test in
 `runtime/src/abi.rs` compares the declarations in `std/` with the functions.
+
+### The Pith library
+
+The builtins for sets and maps are in `std/runtime/table.pith`, `sets.pith` and
+`maps.pith`. A build would spend more time on these modules than on a small program, so
+they are compiled once, into the object `pith_library.cranelift.o` or
+`pith_library.llvm.o`. It is beside `libpith_runtime.a` in a release. In a checkout it is
+in `target/release/`, and `pith` makes it when a program first needs it, and again when the
+compiler or one of the modules changes. A release without the object for a backend compiles
+the modules with each program that needs them.
+
+`ir_driver --library std/runtime/library.pith` writes the IR of the library, which has an
+`export` line for each builtin. Its `main` has the name `library.start`. That function sets
+the library's globals, and registers its tracers, its symbol table and its overflow traps.
+
+`ir_driver --with-library` leaves the three modules out of a program. Dead code removal then
+writes an `import` line for each function of the library that live code calls. `main` calls
+`library.start` ahead of the program's own globals. If the program needs nothing else from
+the library, the call is removed and the object is not linked.
+
+The library is compiled with the usual settings. These builds compile the modules from
+source, because they need other code or the whole IR: `PITH_QUARANTINE`, `PITH_SANITIZE`,
+`PITH_CPU`, `PITH_INLINE=0`, `PITH_GREEN_PREEMPT=0`, `PITH_CHECK_COUNTS` and
+`PITH_DUMP_IR`.
 
 ## Consumer-side legacy compatibility & fast paths
 

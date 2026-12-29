@@ -22,6 +22,7 @@ import std.json as json
 
 fn main() -> Int!:
     doc := json.parse("{{\"name\": \"pith\"}}")
+    assert({1, 2, 2}.len() == 2)
     print("hello, " + json.object_get_string(doc, "name").to_upper())
     return 0
 

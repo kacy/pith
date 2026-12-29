@@ -157,7 +157,9 @@ A method of `String` is a function named `string_` and the method's name, and
 `TYPES_WITH_METHODS` in the same file has the other types with such methods.
 It can call the system through `extern "c"`, and the runtime through `extern "pith"` (see
 [the IR contract](ir-contract.md)). The compiler loads the module only for a program that
-names the builtin, but that program compiles the module too, so keep it small. A system call
+names the builtin, but that program compiles the module too, so keep it small. The modules
+for sets and maps are the exception: they are
+[compiled once](ir-contract.md#the-pith-library). A system call
 that can take a while belongs in a `blocking fn`, and a function that makes many of them in
 a row belongs in an errand (`std/runtime/errand.pith`), so that other tasks keep running.
 

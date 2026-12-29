@@ -14,7 +14,7 @@ from ir_builder import ir_emit, ir_label, ir_reg
 from ir_state import ir_active_fn_bindings, ir_active_generic_concrete_types, ir_active_generic_params, ir_all_module_paths, ir_all_module_roots, ir_assoc_bindings, ir_closure_return_kinds, ir_current_arc_func, ir_current_impl_subst_args, ir_current_impl_subst_params, ir_current_impl_type, ir_enum_variant_lists, ir_exact_int_arith, ir_func_result_ok_kinds, ir_func_returns, ir_generic_decl_indices, ir_generic_method_owners, ir_global_map_value_types, ir_impl_method_owner, ir_impl_methods, ir_interface_coercion_bypass, ir_interface_decl_index, ir_lasting_field_receivers, ir_local_lambda_targets, ir_local_sym, ir_map_value_types, ir_module_aliases, ir_module_count, ir_plain_int_arith, ir_preloaded_import_paths, ir_preloaded_import_roots, ir_result_reg_flag, ir_result_reg_funcs, ir_struct_decl_nodes, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_struct_names, ir_generic_specialization_keys
 from ir_types import ir_bytes_keyed_type, ir_checked_index_type, ir_checked_result_kind, ir_checked_type, ir_declared_callable_ir_retkind, ir_declared_callable_return_type, ir_impl_method_key, ir_impl_tid_key, ir_is_declared_callable, ir_known_collection_method_return_type, ir_known_collection_return_type, ir_known_scalar_return_type, ir_known_string_method_return_type, ir_literal_expr_type, ir_lookup_name_type, ir_rc_kind, ir_resolve_assoc_type, ir_resolve_type_hint, ir_retkind, ir_strip_type_args, ir_struct_field_count, ir_struct_field_name_at, ir_struct_field_type_name, ir_struct_layout_name, ir_type_from_tid, ir_unary_expr_type
 from ir_symbols import ResolvedCallee, ir_collect_generic_param_names, ir_generic_owner_param_count, ir_has_generic_params, ir_is_fn_decl_kind, ir_is_generic_function_name, ir_is_generic_method_name, ir_plain_method_name, ir_queue_generic_specialization, ir_queue_generic_specialization_for_tids, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node, ir_resolve_type_node_with_subst, ir_specialize_type_name
-from pith_builtins import builtin_method, is_pith_builtin
+from pith_builtins import MAPS_IN_PITH, builtin_method, is_pith_builtin
 from ir_primitives import ir_emit_call1, ir_kind_is_struct_header, ir_result_field_kind
 from ir_storage_emit import ir_name_is_func_local
 from ir_collections_ops import ir_lookup_map_value_type_for_expr
@@ -1052,12 +1052,19 @@ pub fn ir_type_is_scalar_word(type_hint: String) -> Bool:
 # string values stay on the constructor path. that flavor has always been
 # picked correctly there, and routing it through the kind store would rewrite
 # every string insert in the tree for no change in ownership.
-pub fn ir_store_learns_kind(store_kind: String) -> Bool:
+fn ir_store_learns_kind(store_kind: String) -> Bool:
     if store_kind == "list" or store_kind == "map":
         return true
     if ir_kind_is_struct_header(store_kind):
         return true
     return store_kind == "bytes" or store_kind == "closure" or store_kind == "channel" or store_kind == "sync"
+
+## whether a store of a value uses `store`, which carries the value's kind, or is "" where a
+## container has no such store. a map of std.runtime.maps learns that its values are Strings too.
+pub fn ir_store_carries_kind(store: String, store_kind: String) -> Bool:
+    if store == "":
+        return false
+    return ir_store_learns_kind(store_kind) or (MAPS_IN_PITH and store_kind == "string" and store.starts_with("map_"))
 
 # the map store that carries the value's kind with it, or "" when this is not
 # a map store.
@@ -1158,10 +1165,10 @@ pub fn ir_list_ctor_for_elem_kind(elem_kind: String) -> String:
         return "__list_new_str"
     if elem_kind == "list":
         return "__list_new_list"
-    if elem_kind == "map":
-        return "__list_new_map"
     if ir_kind_is_struct_header(elem_kind):
         return "__list_new_struct"
+    if elem_kind == "map":
+        return "__list_new_map"
     if elem_kind == "bytes":
         return "__list_new_bytes"
     # a route table or a middleware chain is a List of closures. untagged it

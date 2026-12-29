@@ -12,9 +12,17 @@ TEXT := "std.runtime.text"
 SYNC := "std.runtime.sync"
 ## the one with what a program does with a Set. `names.len()` is a call of its `set_len`.
 pub SETS := "std.runtime.sets"
-## the module with the struct that a set is, and the function that frees its memory.
+## the same for a Map, when `MAPS_IN_PITH` says so.
+pub MAPS := "std.runtime.maps"
+## the module with the struct that a set is, the function that frees its memory, and the one that
+## shows its values to the runtime.
 pub TABLE := "std.runtime.table"
 pub TABLE_DROP := "Table_drop"
+pub TABLE_TRACE := "trace_table"
+
+## whether a Map is such a struct too. this is a trial: without `PITH_MAPS=pith` in the
+## environment of the compiler, maps are those of the runtime.
+pub MAPS_IN_PITH := env_opt("PITH_MAPS").unwrap_or("") == "pith"
 
 # how the functions start that are methods of a builtin type: `text.trim()` is a call of
 # `string_trim`
@@ -22,7 +30,7 @@ STRING_METHOD := "string_"
 ## the emitter's names of the types that have such methods.
 pub TYPES_WITH_METHODS := {"string": STRING_METHOD, "Semaphore": "semaphore_", "WaitGroup": "waitgroup_"}
 
-PITH_BUILTINS := {
+ALWAYS_IN_PITH := {
     "parse_int": "std.runtime.numbers",
     "format_time": "std.runtime.calendar",
     "random_float": "std.runtime.random",
@@ -120,6 +128,31 @@ PITH_BUILTINS := {
     "set_equal_int": SETS,
 }
 
+# what a program does with a Map. `_ikey` is for a number as the key, and `_bkey` for Bytes.
+MAP_BUILTINS := ["map_find_substring", "map_find_buffer", "map_find_slice", "map_value_opt", "map_drop", "map_insert_span", "map_new", "map_new_int", "map_len", "map_is_empty", "map_clear", "map_copy", "map_values", "map_values_borrowed"]
+MAP_KEY_BUILTINS := ["map_contains_key", "map_find", "map_get_strict", "map_get_opt", "map_get_default", "map_insert", "map_insert_kind", "map_insert_owned_kind", "map_get_or_insert", "map_get_or_insert_kind", "map_upsert_add", "map_try_upsert_add", "map_add_or_insert", "map_remove", "map_take", "map_pop_opt", "map_keys", "map_entries", "map_entries_borrowed"]
+
+# the builtin for a kind of key: `map_insert_kind` for a number is `map_insert_ikey_kind`
+fn for_key(name: String, key: String) -> String:
+    if name == "map_contains_key" and key != "":
+        return "map_contains" + key
+    for end in ["_strict", "_opt", "_owned_kind", "_kind", "_borrowed"]:
+        if name.ends_with(end):
+            return name.substring(0, name.len() - end.len()) + key + end
+    return name + key
+
+fn with_maps(others: Map[String, String]) -> Map[String, String]:
+    mut all := others.copy()
+    for name in MAP_BUILTINS:
+        all[name] = MAPS
+    for name in MAP_KEY_BUILTINS:
+        for key in ["", "_ikey", "_bkey"]:
+            all[for_key(name, key)] = MAPS
+    all[TABLE_TRACE] = TABLE
+    return all
+
+PITH_BUILTINS := if MAPS_IN_PITH: with_maps(ALWAYS_IN_PITH) else: ALWAYS_IN_PITH
+
 ## the builtins that are written in Pith, each with its module.
 pub fn pith_builtins() -> Map[String, String]:
     return PITH_BUILTINS
@@ -136,8 +169,10 @@ fn modules_by_name() -> Map[String, String]:
     for name, module in PITH_BUILTINS:
         if name.starts_with(STRING_METHOD):
             modules[name.substring(STRING_METHOD.len(), name.len())] = module
-        elif module != SETS and module != SYNC:
+        elif not [SETS, MAPS, TABLE, SYNC].contains(module):
             modules[name] = module
+    if MAPS_IN_PITH:
+        modules["Map"] = MAPS
     return modules
 
 MODULES_BY_NAME := modules_by_name()
@@ -158,6 +193,8 @@ pub fn builtin_modules_of(start: Int, end: Int) -> Set[String]:
     mut used_as_sets: Set[String] := {}
     for idx in start..end:
         node := get_node(idx)
+        if node.kind == "map" and MAPS_IN_PITH:
+            modules.add(MAPS)
         if node.kind == "set":
             modules.add(SETS)
         elif node.kind == "interp_spec":
@@ -184,6 +221,12 @@ pub fn builtins_of_set(has_numbers: Bool) -> List[String]:
     if not has_numbers:
         return names.filter(fn(name: String) => not name.ends_with("_int"))
     return names.filter(fn(name: String) => name.ends_with("_int") or not (names.contains(name + "_int") or name.ends_with("_bytes")))
+
+## the builtins for a map whose keys are numbers, or are not.
+pub fn builtins_of_map(has_numbers: Bool) -> List[String]:
+    mut names := builtins_of(MAPS).filter(fn(name: String) => name.contains("_ikey") == has_numbers or MAP_BUILTINS.contains(name))
+    names.push(TABLE_TRACE)
+    return names
 
 ## whether a function of a module is a builtin.
 pub fn is_pith_builtin(module_path: String, name: String) -> Bool:

@@ -10,7 +10,7 @@ from ast import get_node, node_count, set_node_value, unwrap_pub, parse_import_s
 from checker_modules import module_default_alias
 from errors import Diagnostic, unreadable_source_diagnostic
 from package_manifest import pm_join_path, pm_normalize_path, pm_abs_path_with_cwd, pm_safe_rel_path, pm_canonical_module_prefix, pm_resolve_locked_package_dir, pm_read_manifest, pm_read_lockfile
-from pith_builtins import TESTING, builtin_modules_of
+from pith_builtins import TABLE, TESTING, builtin_modules_of
 import std.bytes as bytes
 import std.os as os
 import std.time as time
@@ -1088,7 +1088,8 @@ fn keeps_tests_of(module_path: String) -> Bool:
 
 ## the modules a program loads, in the order in which they build their globals: an import
 ## before the modules that import it, and first of all the modules of std.runtime with
-## their imports, since a global of any module may call a builtin that is written there.
+## their imports, since a global of any module may call a builtin that is written there. the
+## one with the tables that sets and maps are comes before all others and imports none.
 pub fn startup_order(import_roots: List[Int]) -> List[Int]:
     mut by_path: Map[String, Int] := {}
     mut first: List[Int] := []
@@ -1108,7 +1109,8 @@ pub fn startup_order(import_roots: List[Int]) -> List[Int]:
         for path in find_imports(root):
             if let imported = by_path.get(path):
                 first.push(imported)
-    mut order := import_roots.filter(fn(root: Int) => is_first.contains(root))
+    mut order := import_roots.filter(fn(root: Int) => get_resolved_module_path(root) == TABLE)
+    order.extend(import_roots.filter(fn(root: Int) => is_first.contains(root) and not order.contains(root)))
     order.extend(import_roots.filter(fn(root: Int) => not is_first.contains(root)))
     return order
 

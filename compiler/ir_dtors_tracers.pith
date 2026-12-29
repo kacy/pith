@@ -9,10 +9,11 @@
 
 from checker import c_get_expr_type, c_result_widening_target, has_generic_declaration, struct_instance_base_name
 from types import get_type_info, get_type_name, lookup_type_id
+from pith_builtins import MAPS_IN_PITH, TABLE_TRACE
 from ir_count_marks import ir_emit_drop_mark
 from ir_builder import ir_emit, ir_label, ir_reg
 from ir_state import ir_boxed_enums, ir_current_module_has_global_inits, ir_current_module_path, ir_enum_payload_kinds, ir_enum_variant_lists, ir_generic_enum_dtor_base, ir_generic_enum_dtor_kinds, ir_generic_enum_eq_tids, ir_generic_struct_dtor_base, ir_generic_struct_dtor_drop, ir_generic_struct_dtor_kinds, ir_is_decl_tparam, ir_kinded_release_used, ir_local_sym, ir_module_count, ir_optional_tuple_dtor_needed, ir_result_arg_release_sigs, ir_result_unshare_sigs, startup_init_calls, ir_startup_tracer_funcs, ir_struct_field_index_lookup, ir_struct_names, ir_tracer_memo, ir_tuple_cascade_sigs, ir_tuple_dtor_sigs, ir_tuple_stack_cascade_sigs, ir_used_enum_eqs, ir_used_opt_dtors, ir_used_struct_dtors
-from ir_types import ir_declared_rc_field_kind, ir_drop_runs_code, ir_enum_needs_dtor, ir_lookup_specialized_method, ir_rc_field_kind, ir_rc_kind, ir_sanitize_symbol, ir_struct_base_name, ir_struct_drop_symbol, ir_struct_field_count, ir_struct_field_name_at, ir_struct_field_tid, ir_struct_field_type_name, ir_struct_needs_dtor, ir_type_from_tid
+from ir_types import ir_declared_rc_field_kind, ir_drop_runs_code, ir_enum_needs_dtor, ir_lookup_specialized_method, ir_rc_field_kind, ir_rc_kind, ir_sanitize_symbol, ir_struct_base_name, ir_struct_drop_symbol, ir_struct_field_count, ir_struct_field_name_at, ir_struct_field_tid, ir_struct_field_type_name, ir_struct_is_map, ir_struct_needs_dtor, ir_type_from_tid
 from ir_primitives import ir_emit_call0, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_label, ir_emit_value_eq_for_tid, ir_kind_is_struct_header, ir_kinded_code_count, ir_kinded_code_kind, ir_rc_release_reg, ir_rc_retain_reg, ir_rc_visit_reg, ir_result_field_kind
 from ir_match_emit import ir_payload_kind_is_unresolved, ir_resolved_variant_kinds_for_tid
 from ir_type_infer import ir_ctor_field_count, ir_ctor_field_name_at, ir_ctor_field_type_name, ir_infer_type, ir_struct_field_is_weak, ir_tuple_dtor_code_kind, ir_tuple_dtor_name, ir_tuple_dtor_signature, ir_tuple_sig_has_rc, ir_tuple_tracer_name
@@ -138,6 +139,11 @@ pub fn ir_emit_share_into(obj_r: Int, value_r: Int, kind: String):
     ir_emit("iconst {tag_r} {ir_element_tag_code(kind)}")
     ir_emit_call3(ir_reg(), "pith_share_into", "void", obj_r, value_r, tag_r)
 
+## the same for a store into a map of std.runtime.maps. the runtime's maps do this themselves.
+pub fn ir_emit_share_into_map(store: String, map_r: Int, value_r: Int, kind: String):
+    if MAPS_IN_PITH and store.starts_with("map_"):
+        ir_emit_share_into(map_r, value_r, kind)
+
 fn ir_kind_reaches_structs(kind: String) -> Bool:
     return ir_kind_is_struct_header(kind) or kind == "list" or kind == "map" or kind == "closure"
 
@@ -221,7 +227,7 @@ fn ir_struct_needs_tracer(raw_name: String) -> Bool:
         return enum_needs
     count := ir_struct_field_count(sname)
     mut i := 0
-    mut needs := false
+    mut needs := ir_struct_is_map(sname)
     while i < count:
         fname := ir_struct_field_name_at(sname, i)
         ftype := ir_struct_field_type_name(sname, fname)
@@ -720,6 +726,8 @@ pub fn ir_emit_struct_walks(trace: Bool):
             drop_sym := ir_struct_drop_symbol(sname)
             if drop_sym.len() > 0:
                 ir_emit("call {ir_reg()} {drop_sym} unknown 1 {pr}")
+        elif ir_struct_is_map(sname):
+            ir_emit("call {ir_reg()} {TABLE_TRACE} void 1 {pr}")
         count := ir_struct_field_count(sname)
         for i in 0..count:
             fname := ir_struct_field_name_at(sname, i)

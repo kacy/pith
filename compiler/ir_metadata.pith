@@ -1,5 +1,7 @@
 # ir_metadata.pith: static IR lowering metadata
 
+from pith_builtins import MAPS_IN_PITH
+
 FLOAT_RETURNING_FUNCS := "pow,sqrt,floor,ceil,round,to_float,get_float,float_from_bits"
 BOOL_RETURNING_FUNCS := "file_exists,dir_exists,get_bool,object_has,object_has_value,has,has_value,crypto_constant_time_eq,byte_buffer_set"
 INT_RETURNING_FUNCS := "abs,min,max,clamp,len,ord,exec,byte_buffer_len,byte_buffer_get,bytes_index_of_any_from,bytes_count_byte_range,bytes_index_of_alt_pair_from,bytes_index_of_multi_from,pith_cstring_index_of_from,pith_cstring_index_of_any_from,pith_cstring_index_of_multi_from,bytes_scan_json_structural,bytes_mask_eq16,bytes_mask_any4_16,bytes_mask_lt16,pith_int_trailing_zeros,pith_int_leading_zeros,os_errno,tcp_shutdown,UInt,Int8,Int16,Int32,Int64,UInt8,UInt16,UInt32,UInt64,Pointer,float_to_bits"
@@ -228,6 +230,19 @@ pub fn ir_is_string_returning_method(meth: String) -> Bool:
     ir_build_metadata_sets()
     return string_returning_methods.contains(meth)
 
+# the functions of std.runtime.maps that take the place of the runtime's under another name. a
+# table learns the kind of its values from the first store, so its constructors don't need it.
+MAPS_OF_TABLES := {
+    "__map_new": "map_new",
+    "__map_new_str_val": "map_new",
+    "__map_new_bytes": "map_new",
+    "__map_new_bytes_str_val": "map_new",
+    "__map_new_int": "map_new_int",
+    "__map_new_int_str_val": "map_new_int",
+    "pith_map_insert_span": "map_insert_span",
+    "pith_map_values_borrowed": "map_values_borrowed",
+}
+
 # the runtime symbol a builtin is emitted under, or `name` unchanged when
 # nothing here claims it, which is how a user function passes through. the
 # general call path applies this only after the declared-function table
@@ -237,6 +252,9 @@ pub fn ir_is_string_returning_method(meth: String) -> Bool:
 # calls (collection construction, retain/release, string equality) and
 # cannot be written in source.
 pub fn ir_runtime_call_name(name: String) -> String:
+    if MAPS_IN_PITH:
+        if let table_name = MAPS_OF_TABLES.get(name):
+            return table_name
     return match name:
         "print" => "pith_print_cstr"
         "Pointer" => "Int64"
@@ -365,7 +383,7 @@ fn ir_method_map_emit_name(mname: String, obj_type: String) -> String:
         "clear" => "map_clear"
         "keys" => "map_keys{suffix}"
         "values" => "map_values"
-        "contains_key" => if suffix.len() > 0: "map_contains{suffix}" else: mname
+        "contains_key" => if suffix.len() > 0: "map_contains{suffix}" else: (if MAPS_IN_PITH: "map_contains_key" else: mname)
         "insert" => "map_insert{suffix}"
         "remove" => "map_remove{suffix}"
         "take" => "map_take{suffix}"

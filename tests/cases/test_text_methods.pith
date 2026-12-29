@@ -1,0 +1,122 @@
+# the methods of String that change, pad and take apart a text, at every length around a
+# word, with characters outside of ascii, and with empty arguments.
+
+struct Tag:
+    name: String
+
+# every byte that is ascii, some of them several times
+fn ascii() -> String:
+    mut all := ""
+    for code in 1..128:
+        all += chr(code)
+    return all + "[@`{{AZaz" + all
+
+fn show(parts: List[String]) -> String:
+    return "{parts.len()}:" + parts.map(fn(part: String) => "<{part}>").join("")
+
+# a letter at a time, for comparison
+fn slow_case(text: String, first: Int, change: Int) -> String:
+    mut changed := ""
+    for at in 0..text.len():
+        code := ord(text[at])
+        changed += if code >= first and code < first + 26: chr(code + change) else: text[at]
+    return changed
+
+fn check_case():
+    long := ascii()
+    mut wrong := 0
+    for start in 0..12:
+        for end in start..long.len():
+            part := long.substring(start, end)
+            if part.to_upper() != slow_case(part, 97, -32) or part.to_lower() != slow_case(part, 65, 32):
+                wrong += 1
+    print("case: {wrong} wrong")
+    print("Grüße, ÀÉ 日本語 xyz".to_upper() + "|" + "GRÜßE, ÀÉ 日本語 XYZ".to_lower())
+    print("[" + "".to_upper() + "".to_lower() + "]")
+    # a text that has the case already, and the one it came from
+    mut name := "already lower"
+    lower := name.to_lower()
+    name = name + "!"
+    print("{lower} {name}")
+
+fn check_trim():
+    print("[" + "  a b \t\r\n".trim() + "][" + " \n ".trim() + "][" + "".trim() + "][" + "x".trim() + "][" + "ab ".trim() + "]")
+    # a form feed and a no-break space stay
+    print("{(chr(12) + "a" + chr(12)).trim().len()} {" é ".trim()}")
+
+fn check_padding():
+    print("[" + "ab".pad_left(5, ".") + "][" + "ab".pad_right(5, ".") + "][" + "ab".pad_left(5, "") + "][" + "ab".pad_right(5, "") + "]")
+    print("[" + "ab".pad_left(2, ".") + "][" + "ab".pad_right(1, ".") + "][" + "ab".pad_left(-3, ".") + "][" + "".pad_left(3, "-") + "]")
+    print("[" + "é".pad_left(4, ".") + "]")
+    # only whole characters of padding, as many as fit
+    print("[" + "ab".pad_left(7, "é") + "][" + "ab".pad_right(7, "日") + "][" + "ab".pad_left(3, "é") + "][" + "a".pad_right(8, "xyz") + "]")
+    word := "é"
+    print("[{word:>4}][{word:<4}][{word:^4}][{word:^5}][{word:>1}][{"":>2}][{"abc":<2}]")
+    n := -42
+    m := 7
+    x := 3.14159
+    print("[{n:06}][{m:03}][{n:>6}][{n:<6}][{x:8.2}][{x:08.2}][{x:<8.3}][{n:02}][{n:2}]")
+    print("[{Tag("é").name:>3}][{true:>6}]")
+
+fn check_pieces():
+    for text in ["", ",", "a", ",a,b,", "a,,b,,,c", "ab", "日本,語"]:
+        print("{show(text.split(","))} {show(text.split_exact(","))}")
+    print("{show("aaaaa".split("aa"))} {show("aaaaa".split_exact("aa"))} {show("aaaab".split("ab"))}")
+    print("{show("abc".split(""))} {show("abc".split_exact(""))} {show("".split(""))} {show("".split_exact(""))}")
+    print("{show("abc".split("abcd"))} {show("日本語のテキスト".split("の"))}")
+    print(show("héy".chars().map(fn(part: String) => "{ord(part)}")))
+    print("{"abc".get(0).unwrap_or("-")}{"abc".get(2).unwrap_or("-")}{"abc".get(3).unwrap_or("-")}{"abc".get(-1).unwrap_or("-")}{"".get(0).unwrap_or("-")}")
+
+fn check_repeat():
+    print("[" + "ab".repeat(0) + "][" + "ab".repeat(-1) + "][" + "".repeat(5) + "][" + "x".repeat(1) + "][" + "日本".repeat(3) + "]")
+    mut wrong := 0
+    for length in 1..12:
+        unit := "abcdefghijkl".substring(0, length)
+        mut expected := ""
+        for times in 0..40:
+            if unit.repeat(times) != expected:
+                wrong += 1
+            expected += unit
+    print("repeat: {wrong} wrong")
+
+fn show_pair(pair: (String, String)?) -> String:
+    if let both = pair:
+        return "<{both.0}><{both.1}>"
+    return "none"
+
+fn check_ends():
+    print("{"path/to".strip_prefix("path/").unwrap_or("-")} {"path".strip_prefix("path/").unwrap_or("-")} [{"path".strip_prefix("path").unwrap_or("-")}] {"path".strip_prefix("").unwrap_or("-")}")
+    print("{"a.pith".strip_suffix(".pith").unwrap_or("-")} {"a.pith".strip_suffix(".py").unwrap_or("-")} [{"é".strip_suffix("é").unwrap_or("-")}] {"é".strip_suffix("").unwrap_or("-")}")
+    print("{show_pair("a: b: c".split_once(": "))} {show_pair("=b".split_once("="))} {show_pair("a=".split_once("="))} {show_pair("ab".split_once("="))} {show_pair("ab".split_once(""))} {show_pair("".split_once("="))} {show_pair("日本語".split_once("本"))}")
+
+# the parts have to outlive the text that they come from
+fn first_two(line: String) -> List[String]:
+    return line.trim().split(";").slice(0, 2)
+
+fn after(line: String, prefix: String) -> String:
+    if let rest = line.to_lower().strip_prefix(prefix):
+        return rest
+    return "nothing"
+
+fn check_lifetimes():
+    mut total := 0
+    for i in 0..300:
+        parts := first_two("  Key{i};value {i};more  ")
+        total += parts[0].len() + parts[1].len()
+        rest := after("Bearer TOKEN{i}", "bearer ")
+        total += rest.len()
+        if let pair = "{i}=x{i}".split_once("="):
+            total += pair.0.len() + pair.1.len()
+        "unused {i}".trim()
+        "Unused {i}".to_lower()
+        "unused,{i}".split(",")
+    print("{total}")
+
+fn main():
+    check_case()
+    check_trim()
+    check_padding()
+    check_pieces()
+    check_repeat()
+    check_ends()
+    check_lifetimes()

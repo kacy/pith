@@ -1,0 +1,31 @@
+# the methods of String, padding, random text and times, with results that are kept,
+# dropped, or the text itself
+
+import leakprobe as probe
+
+fn keep(text: String?) -> Int:
+    if let kept = text:
+        return kept.len()
+    return 0
+
+fn use_all(i: Int) -> Int:
+    text := "  Key{i}; Value  "
+    trimmed := text.trim()
+    # these change nothing, so they return the text that they got
+    mut sum := trimmed.trim().len() + "lower{i}".to_lower().to_lower().len() + trimmed.pad_left(1, " ").len()
+    sum += trimmed.to_upper().len() + trimmed.to_lower().len() + trimmed.repeat(3).len()
+    sum += trimmed.pad_left(40, "é").len() + trimmed.pad_right(40, " ").len() + "{trimmed:>40}{i:08}{trimmed:^3}".len()
+    sum += keep(trimmed.strip_prefix("Key")) + keep(trimmed.strip_suffix("nothing")) + keep(trimmed.get(i % 20))
+    sum += trimmed.chars().len()
+    if let pair = trimmed.split_once("; "):
+        sum += pair.0.len() + pair.1.len()
+    trimmed.split_once("; ")
+    trimmed.strip_suffix("Value")
+    trimmed.to_upper()
+    return sum + random_string(20).len() + format_time(i * 1000, "%F %T.%3f").len()
+
+fn main():
+    mut sum := 0
+    for i in 0..probe.rounds():
+        sum += use_all(i)
+    print(if sum > 0: "{probe.peak_kb()}" else: "nothing done")

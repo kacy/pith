@@ -201,13 +201,19 @@ impl ListImpl {
 
     #[inline(always)]
     pub(super) fn push_value(&mut self, value: i64) {
+        // only a list of 8-byte elements ever has a buffer here
+        if !self.values8.push_in_place(value) {
+            self.push_and_grow(value);
+        }
+    }
+
+    #[inline(never)]
+    fn push_and_grow(&mut self, value: i64) {
         if self.uses_value_storage() {
             if self.values8.cap == 0 {
                 self.values8 = crate::runtime_core::pool::list_buf_pool_take(8).into();
             }
-            if !self.values8.push_in_place(value) {
-                self.values8.with_vec(|v| v.push(value));
-            }
+            self.values8.with_vec(|v| v.push(value));
         } else {
             let bytes = value.to_ne_bytes();
             let elem_len = self.elem_size.min(bytes.len());

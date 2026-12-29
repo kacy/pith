@@ -3,7 +3,7 @@
 //!
 //! LLVM makes most of the vector instructions out of plain loops, for whatever CPU the runtime
 //! is built for. On x86-64 each loop is there twice, and the second one is for AVX2: without it, a
-//! search takes 1.9 to 2.5 times as long.
+//! search takes 2 to 4 times as long.
 
 use std::borrow::Cow;
 
@@ -24,7 +24,7 @@ const MANY_PLACES: usize = 32;
 const SOME_WORK: usize = 256;
 
 /// The work of `ManyParts` for a part that isn't at a place that looks like it. After a few of
-/// them it is time to make `Lists`, which takes as long as about 5 wrong parts.
+/// them it is time to make `Words` or `Lists`, which takes as long as about 5 wrong parts.
 const WRONG_PART: usize = 64;
 
 /// What a search looks for.
@@ -88,7 +88,7 @@ impl<const MEMBERS: usize> Wanted for Members<MEMBERS> {
     }
 }
 
-/// Up to 8 bytes, any of which is wanted.
+/// 5 to 8 bytes, any of which is wanted.
 struct ManyMembers(Tables);
 
 impl Wanted for &ManyMembers {
@@ -117,7 +117,7 @@ impl Wanted for &ManyMembers {
 /// letter that can have either case is in lower case, and its `cases` is the bit that makes a
 /// letter lower case.
 struct Parts<'a, const PARTS: usize, const ANY_CASE: bool> {
-    parts: [&'a [u8]; PARTS],
+    parts: &'a [&'a [u8]; PARTS],
     first: [u8; PARTS],
     second: [u8; PARTS],
     first_cases: [u8; PARTS],
@@ -126,13 +126,13 @@ struct Parts<'a, const PARTS: usize, const ANY_CASE: bool> {
 }
 
 impl<'a, const PARTS: usize, const ANY_CASE: bool> Wanted for Parts<'a, PARTS, ANY_CASE> {
-    type Source = [&'a [u8]; PARTS];
+    type Source = &'a [&'a [u8]; PARTS];
 
     #[inline(always)]
-    fn of(parts: [&'a [u8]; PARTS]) -> Self {
+    fn of(parts: &'a [&'a [u8]; PARTS]) -> Self {
         let case_of = |byte: u8| if ANY_CASE && byte.is_ascii_alphabetic() { 0x20 } else { 0 };
         let mut all = Parts { parts, first: [0; PARTS], second: [0; PARTS], first_cases: [0; PARTS], second_cases: [0; PARTS], distances: [0; PARTS] };
-        for (i, part) in parts.into_iter().enumerate() {
+        for (i, part) in parts.iter().enumerate() {
             let first = part[0] | case_of(part[0]);
             // equal bytes say little in a row of that byte
             let is_like_first = |at: usize| part[at] | case_of(part[at]) == first;
@@ -181,7 +181,7 @@ impl<'a, const PARTS: usize, const ANY_CASE: bool> Wanted for Parts<'a, PARTS, A
     fn is_at(&self, text: &[u8], place: usize, work: &mut usize) -> bool {
         let rest = &text[place..];
         // a loop, since a closure here is a call for LLVM
-        for (i, part) in self.parts.into_iter().enumerate() {
+        for (i, part) in self.parts.iter().enumerate() {
             let cases = if ANY_CASE { self.first_cases[i] } else { 0 };
             if (PARTS == 1 || rest[0] | cases == self.first[i]) && part.len() <= rest.len() && is_same::<ANY_CASE>(&rest[..part.len()], part, work) {
                 return true;
@@ -384,37 +384,107 @@ impl<const ANY_CASE: bool> Wanted for &ManyParts<'_, ANY_CASE> {
     }
 }
 
-/// 3 or more parts in lists of those that start alike, for a text with many places that look like
-/// a part. A place takes little time, and the lists take more to make than the tables.
+/// Up to 8 parts and the first 8 bytes of each, for a text with many places that look like a part.
+/// All of them are compared at once.
+struct Words<'a, const ANY_CASE: bool> {
+    tables: &'a ManyParts<'a, ANY_CASE>,
+    /// The size of all long parts together.
+    long: usize,
+    /// A shorter part has zeros after its end.
+    words: [u64; 8],
+    /// Every bit of a word that is a part of it.
+    masks: [u64; 8],
+}
+
+impl<const ANY_CASE: bool> Words<'_, ANY_CASE> {
+    /// Fills the words, which are where they stay.
+    #[inline(always)]
+    fn fill(&mut self) {
+        for (i, part) in self.tables.parts.iter().enumerate().take(8) {
+            self.words[i] = word_at::<ANY_CASE>(part, 0);
+            self.masks[i] = first_bytes(part.len());
+            self.long += if part.len() >= LONG { part.len() } else { 0 };
+        }
+    }
+}
+
+impl<const ANY_CASE: bool> Wanted for &Words<'_, ANY_CASE> {
+    const NEEDS_AVX2: bool = true;
+
+    type Source = Self;
+
+    #[inline(always)]
+    fn of(source: Self) -> Self {
+        source
+    }
+
+    #[inline(always)]
+    fn reach(&self) -> usize {
+        self.tables.distance
+    }
+
+    #[inline(always)]
+    fn work(&self) -> usize {
+        SOME_WORK + self.long
+    }
+
+    #[inline(always)]
+    unsafe fn hits<const N: usize, const AVX2: bool>(&self, bytes_at: impl Fn(usize) -> [u8; N]) -> [u8; N] {
+        // SAFETY: the caller's promise.
+        unsafe { self.tables.hits::<N, AVX2>(bytes_at) }
+    }
+
+    #[inline(always)]
+    fn is_at(&self, text: &[u8], place: usize, work: &mut usize) -> bool {
+        let word = word_at::<ANY_CASE>(text, place);
+        let mut differ = [0; 8];
+        for i in 0..8 {
+            differ[i] = (word ^ self.words[i]) & self.masks[i];
+        }
+        if differ.iter().fold(true, |all, &differ| all & (differ != 0)) {
+            return false;
+        }
+        differ.iter().zip(self.tables.parts).any(|(&differ, part)| differ == 0 && starts_with::<ANY_CASE>(&text[place..], part, work))
+    }
+}
+
+/// Every bit of the first `count` bytes of a word.
+#[inline(always)]
+fn first_bytes(count: usize) -> u64 {
+    u64::MAX >> (64 - 8 * count.min(8))
+}
+
+/// `Words` for more than 8 parts, which are in lists of those that start alike.
 struct Lists<'a, const ANY_CASE: bool> {
     tables: &'a ManyParts<'a, ANY_CASE>,
     /// The size of all long parts together.
     long: usize,
     /// Every bit of the first bytes that all parts have, up to 8 of them. They choose the list.
     start: u64,
-    /// The first part of each list, or 0. Part 0 is number 1.
+    /// The link of the first part in each list, or 0. Part 0 has link 1.
     heads: &'a [u32; 256],
     links: &'a [Link],
 }
 
 #[derive(Clone, Copy, Default)]
 struct Link {
-    /// The first 8 bytes of a part. A shorter one has zeros after its end.
+    /// The first 8 bytes of a part. A shorter one has zeros after its end. Link 0 is for no part.
     word: u64,
-    /// The next part of the list, or 0.
+    /// The link of the next part in the list, or 0.
     next: u32,
     /// How many bits of `word` are after the end of the part.
     unused: u32,
 }
 
-/// Fills the lists, and gives the size of all long parts together. `start` is as in `Lists`.
+/// Fills the lists, and gives the size of all long parts together. `start` is as in `Lists`, and
+/// there is one more link than there are parts.
 #[inline(always)]
 fn fill_lists<const ANY_CASE: bool>(parts: &[&[u8]], start: u64, heads: &mut [u32; 256], links: &mut [Link]) -> usize {
     let mut long = 0;
-    for (i, (part, link)) in parts.iter().zip(links).enumerate() {
+    for (i, part) in parts.iter().enumerate() {
         let word = word_at::<ANY_CASE>(part, 0);
         let head = &mut heads[list_of(word & start)];
-        *link = Link { word, next: *head, unused: 64 - 8 * part.len().min(8) as u32 };
+        links[i + 1] = Link { word, next: *head, unused: 64 - 8 * part.len().min(8) as u32 };
         *head = i as u32 + 1;
         long += if part.len() >= LONG { part.len() } else { 0 };
     }
@@ -452,7 +522,7 @@ impl<const ANY_CASE: bool> Wanted for &Lists<'_, ANY_CASE> {
         let word = word_at::<ANY_CASE>(text, place);
         let mut number = self.heads[list_of(word & self.start)] as usize;
         while number != 0 {
-            let link = self.links[number - 1];
+            let link = self.links[number];
             if (word ^ link.word) << link.unused == 0 && starts_with::<ANY_CASE>(&text[place..], self.tables.parts[number - 1], work) {
                 return true;
             }
@@ -462,7 +532,7 @@ impl<const ANY_CASE: bool> Wanted for &Lists<'_, ANY_CASE> {
     }
 }
 
-/// The number of a list, for the bytes that all of its parts start with.
+/// The number of a list, for the bytes that choose it.
 #[inline(always)]
 fn list_of(start: u64) -> usize {
     (start.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize
@@ -693,7 +763,7 @@ impl<W: Wanted> Scan<'_, W> {
             // at a distance after those places.
             let hits = unsafe { self.wanted.hits::<N, AVX2>(|distance| *self.text.as_ptr().add(base + distance).cast::<[u8; N]>()) };
             if hits.iter().fold(0, |any, hit| any | hit) != 0 {
-                if let Some(found) = self.first_of(mask_of::<N, AVX2>(hits) & u64::MAX << (at - base), base, &mut work) {
+                if let Some(found) = self.first_of(mask_of::<N, AVX2>(hits), base, &mut work) {
                     return found;
                 }
             }
@@ -809,23 +879,23 @@ fn note_work(_work: usize) {
 /// The first place from `start` to `end` where a text has one of `PARTS` parts, none of which is
 /// empty. `start` is before `end`, which is inside of the text or at its end.
 #[inline(always)]
-fn find_parts<const PARTS: usize, const ANY_CASE: bool>(text: &[u8], parts: [&[u8]; PARTS], start: usize, end: usize) -> Option<usize> {
+fn find_parts<const PARTS: usize, const ANY_CASE: bool>(text: &[u8], parts: &[&[u8]; PARTS], start: usize, end: usize) -> Option<usize> {
     let rest = match search::<Parts<PARTS, ANY_CASE>>(parts, text, start, end) {
         Found::At(place) => return Some(place),
-        Found::TooMuch(place) => return find_slowly::<ANY_CASE>(text, &parts, place + 1, end),
+        Found::TooMuch(place) => return find_slowly::<ANY_CASE>(text, parts, place + 1, end),
         Found::Nowhere(rest) => rest,
     };
     if PARTS == 1 || rest >= end {
         return None;
     }
     // a part that is shorter than the reach of another one can be at the end of the text
-    parts.into_iter().filter(|part| part.len() + rest <= text.len()).filter_map(|part| find_alone::<ANY_CASE>(text, part, rest, end)).min()
+    parts.iter().filter(|part| part.len() + rest <= text.len()).filter_map(|part| find_alone::<ANY_CASE>(text, part, rest, end)).min()
 }
 
 /// `find_parts` for one part.
 #[inline(never)]
 fn find_alone<const ANY_CASE: bool>(text: &[u8], part: &[u8], start: usize, end: usize) -> Option<usize> {
-    find_parts::<1, ANY_CASE>(text, [part], start, end)
+    find_parts::<1, ANY_CASE>(text, &[part], start, end)
 }
 
 /// `find_parts` for 3 or more parts.
@@ -839,26 +909,27 @@ fn find_many<const ANY_CASE: bool>(text: &[u8], parts: &[&[u8]], start: usize, e
     tables.fill(shortest);
     match search::<&ManyParts<ANY_CASE>>(&tables, text, start, end) {
         Found::At(place) => Some(place),
-        Found::TooMuch(place) => find_with_lists(text, &tables, place + 1, end, shortest),
+        Found::TooMuch(place) => find_with_words(text, &tables, place + 1, end, shortest),
         Found::Nowhere(_) => None,
     }
 }
 
-/// `find_many` for a text that looks like the parts at many places.
+/// `find_many` for a text that looks like the parts at many places. It compares the first 8 bytes of
+/// a part as one word.
 #[inline(never)]
-fn find_with_lists<const ANY_CASE: bool>(text: &[u8], tables: &ManyParts<ANY_CASE>, start: usize, end: usize, shortest: usize) -> Option<usize> {
-    let count = tables.parts.len();
-    let (mut few, mut many) = ([Link::default(); 8], Vec::new());
-    let links = if count <= few.len() {
-        &mut few[..count]
+fn find_with_words<const ANY_CASE: bool>(text: &[u8], tables: &ManyParts<ANY_CASE>, start: usize, end: usize, shortest: usize) -> Option<usize> {
+    let found = if tables.parts.len() <= 8 {
+        // the words of no part have bytes that hardly any text has, so that few places look like one
+        let mut words = Words { tables, long: 0, words: [u64::MAX; 8], masks: [u64::MAX; 8] };
+        words.fill();
+        search::<&Words<ANY_CASE>>(&words, text, start, end)
     } else {
-        many.resize(count, Link::default());
-        &mut many[..]
+        let (mut heads, mut links) = ([0; 256], vec![Link::default(); tables.parts.len() + 1]);
+        let start_of_all = first_bytes(shortest);
+        let long = fill_lists::<ANY_CASE>(tables.parts, start_of_all, &mut heads, &mut links);
+        search::<&Lists<ANY_CASE>>(&Lists { tables, long, start: start_of_all, heads: &heads, links: &links }, text, start, end)
     };
-    let (mut heads, start_of_all) = ([0; 256], u64::MAX >> (64 - 8 * shortest.min(8)));
-    let long = fill_lists::<ANY_CASE>(tables.parts, start_of_all, &mut heads, links);
-    let lists = Lists { tables, long, start: start_of_all, heads: &heads, links };
-    match search::<&Lists<ANY_CASE>>(&lists, text, start, end) {
+    match found {
         Found::At(place) => Some(place),
         Found::TooMuch(place) => find_slowly::<ANY_CASE>(text, tables.parts, place + 1, end),
         Found::Nowhere(_) => None,
@@ -924,7 +995,7 @@ pub(crate) fn find_from(text: &[u8], part: &[u8], start: usize) -> Option<usize>
         [] => Some(start),
         [byte] => find_byte(&text[start..], *byte).map(|at| start + at),
         _ if part.len() > text.len() - start => None,
-        _ => find_parts::<1, false>(text, [part], start, text.len()),
+        _ => find_parts::<1, false>(text, &[part], start, text.len()),
     }
 }
 
@@ -932,11 +1003,14 @@ pub(crate) fn find_from(text: &[u8], part: &[u8], start: usize) -> Option<usize>
 /// empty. `start` is before `end`, which is inside of the text or at its end.
 #[inline(always)]
 fn find_some<const ANY_CASE: bool>(text: &[u8], parts: &[&[u8]], start: usize, end: usize) -> Option<usize> {
-    match *parts {
-        [] => None,
-        [part] => find_parts::<1, ANY_CASE>(text, [part], start, end),
-        [one, other] => find_parts::<2, ANY_CASE>(text, [one, other], start, end),
-        _ => find_many::<ANY_CASE>(text, parts, start, end),
+    if let Ok(part) = parts.try_into() {
+        find_parts::<1, ANY_CASE>(text, part, start, end)
+    } else if let Ok(both) = parts.try_into() {
+        find_parts::<2, ANY_CASE>(text, both, start, end)
+    } else if parts.is_empty() {
+        None
+    } else {
+        find_many::<ANY_CASE>(text, parts, start, end)
     }
 }
 
@@ -948,9 +1022,9 @@ fn find_either<const ANY_CASE: bool>(text: &[u8], one: &[u8], two: &[u8], start:
     if part.is_empty() || start >= end {
         None
     } else if one.is_empty() || two.is_empty() {
-        find_parts::<1, ANY_CASE>(text, [part], start, end)
+        find_parts::<1, ANY_CASE>(text, &[part], start, end)
     } else {
-        find_parts::<2, ANY_CASE>(text, [one, two], start, end)
+        find_parts::<2, ANY_CASE>(text, &[one, two], start, end)
     }
 }
 

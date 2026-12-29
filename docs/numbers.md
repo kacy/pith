@@ -23,7 +23,8 @@ past that is a compile error (E319).
 
 A whole number you write takes the type of the place it goes, so `port: UInt16 := 8080`
 works, and so does `port + 1`. `port: UInt16 := 70000` is a compile error, because it
-doesn't fit. Where nothing asks for another type, it's an `Int`.
+doesn't fit. Where nothing asks for another type, it's an `Int`. A float literal has a limit
+too: `1e400` is a compile error, because no `Float` can hold it.
 
 Types don't mix on their own. `3 + 4.5` is an error, and so is adding an `Int` variable
 to an `Int32`. Convert first:

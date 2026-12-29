@@ -129,6 +129,25 @@ pub fn types_structurally_equal(a: Int, b: Int) -> Bool:
         _ =>
             return false
 
+## whether two types are one and the same, where the table can have a container of a type more
+## than once. unlike types_structurally_equal it takes no unknown part for a match.
+pub fn is_same_type(a: Int, b: Int) -> Bool:
+    if a == b:
+        return true
+    ai := get_type_info(a)
+    bi := get_type_info(b)
+    if ai.kind != bi.kind or ai.elements.len() != bi.elements.len():
+        return false
+    for element, i in ai.elements:
+        if not is_same_type(element, bi.elements[i]):
+            return false
+    return match ai.kind:
+        "tuple" => true
+        "optional" | "list" | "set" => is_same_type(ai.inner, bi.inner)
+        "map" => is_same_type(ai.key_type, bi.key_type) and is_same_type(ai.value_type, bi.value_type)
+        "result" => is_same_type(ai.inner, bi.inner) and is_same_type(ai.value_type, bi.value_type)
+        _ => false
+
 ## return true when `actual` satisfies `expected` (identically or structurally).
 pub fn types_compatible(actual: Int, expected: Int) -> Bool:
     if actual == expected:

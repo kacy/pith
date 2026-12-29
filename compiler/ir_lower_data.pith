@@ -6,6 +6,7 @@
 
 from ast import Node, get_node, node_kind
 from checker import c_argument_widens_to_optional, c_argument_widens_to_result, c_get_expr_type, c_interface_coercion, c_result_widening_target
+from checker_tables import struct_declared_module
 from types import get_type_info
 from ir_common import ir_copy_var_regs, ir_copy_var_types
 from ir_symbols import ir_plain_method_name
@@ -16,10 +17,11 @@ from ir_types import ir_bytes_keyed_type, ir_checked_type, ir_is_declared_callab
 from ir_primitives import ir_call_arg_expr_index, ir_emit_call0, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call4, ir_emit_call_text, ir_emit_label, ir_emit_optional_attach_dtor, ir_emit_optional_none_value, ir_join_arg_regs, ir_kinded_rebind, ir_optional_flag_field, ir_optional_value_as, ir_rc_release_reg, ir_rc_retain_reg, ir_string_release_reg, ir_string_retain_reg
 from ir_collections_ops import ir_empty_collection_init_call_name, ir_map_uses_int_keys, ir_normalize_collection_target, ir_set_add_name, ir_set_new_name
 from ir_match_emit import ir_resolved_variant_kinds_for_tid
+from ir_metadata_collect import ir_enter_body_module, ir_leave_body_module
 from ir_storage_emit import ir_element_tag_code, ir_emit_element_tag_const, ir_emit_name_load, ir_emit_name_store
 from ir_type_infer import ir_bytes_keyed_target, ir_container_store_takes_count, ir_ctor_field_count, ir_ctor_field_inner_type_name, ir_ctor_field_name_at, ir_ctor_field_tid, ir_ctor_field_type_name, ir_empty_literal_is_typed, ir_infer_type, ir_is_sync_primitive_name, ir_is_unsigned_word, ir_list_ctor_for_elem_kind, ir_lookup_impl_method_for, ir_map_kind_store_name, ir_method_call_arg_expr, ir_method_receiver_type, ir_optional_inner_type_of_tid, ir_owned_container_store_name, ir_store_learns_kind, ir_string_lit_single_byte, ir_struct_args_have_names, ir_struct_field_is_weak, ir_tuple_dtor_name, ir_tuple_elem_code, ir_tuple_sig_has_rc, ir_value_is_already_the_optional
 from ir_analysis import ir_callee_runs_user_code, ir_later_operands_drop, ir_select_arm_returns_binding, ir_subtree_assigns_name, ir_subtree_keeps_storage, ir_subtree_mentions_ident
-from ir_rc_lifecycle import ir_attach_result_box_dtor, ir_branches_take_counts, ir_expr_is_borrowed, ir_expr_is_fresh_string_index, ir_inflight_field_value, ir_inflight_operand, ir_inflight_pop_n, ir_optional_subject_is_owned, ir_owned_operand_kind, ir_pin_arg_inflight, ir_pin_operand, ir_rc_local_kind, ir_release_fresh_optional_arg, ir_release_fresh_result_arg, ir_release_owned_index_key, ir_release_owned_operand, ir_release_owned_optional_operand, ir_runtime_opt_producer_payload_kind, ir_string_interp_part_owned, ir_unpin_args, ir_unpin_operand
+from ir_rc_lifecycle import ir_attach_result_box_dtor, ir_branches_take_counts, ir_emit_result_box_unshare, ir_expr_is_borrowed, ir_expr_is_fresh_string_index, ir_inflight_field_value, ir_inflight_operand, ir_inflight_pop_n, ir_optional_subject_is_owned, ir_owned_operand_kind, ir_pin_arg_inflight, ir_pin_operand, ir_rc_local_kind, ir_release_fresh_operand, ir_release_fresh_result_arg, ir_release_owned_index_key, ir_release_owned_operand, ir_release_owned_optional_operand, ir_runtime_opt_producer_payload_kind, ir_string_interp_part_owned, ir_unpin_args, ir_unpin_operand
 from ir_display_emit import ir_displayable_struct_name, ir_emit_display_struct, ir_emit_stringify_value, ir_emit_optional_value_to_string, ir_emit_result_value_to_string, ir_interp_spec_align, ir_interp_spec_fill, ir_interp_spec_precision, ir_interp_spec_width
 from ir_dtors_tracers import ir_emit_struct_of, ir_emit_attach_tuple_dtor, ir_emit_share_expr, ir_emit_share_reg, ir_emit_variant_of
 from ir_synth_helpers import ir_collect_select_parts, ir_emit_ok_result_tuple, ir_emit_some_over, ir_emit_tuple_literal_stores, ir_interface_methods, ir_interface_slot_target, ir_interface_type_id, IrSelectParts
@@ -74,6 +76,10 @@ pub fn ir_emit_owned_branch_value_with(expr_idx: Int, hooks: IrEmitHooks) -> Int
     r := ir_emit_call_arg_with(expr_idx, hooks)
     if not c_argument_widens_to_optional(expr_idx) and not c_argument_widens_to_result(expr_idx) and ir_expr_is_borrowed(expr_idx):
         ir_rc_retain_reg(r, ir_rc_kind(ir_infer_type(expr_idx)))
+        # whoever takes a call's result apart owns its box alone
+        tid := c_get_expr_type(expr_idx)
+        if tid >= 0 and get_type_info(tid).kind == "result":
+            return ir_emit_result_box_unshare(r, tid)
     return r
 
 # emit a value into a position whose target is an optional. `target_inner` is
@@ -251,9 +257,7 @@ fn ir_string_interp_expr_part(expr_idx: Int, hooks: IrEmitHooks) -> Int:
         # part leaked. a borrowed one is left alone.
         if part_info.kind == "list" or part_info.kind == "map" or part_info.kind == "set" or part_info.kind == "tuple":
             text_r := ir_emit_stringify_value(part_r, part_tid)
-            ir_release_owned_operand(expr_idx, part_r, part_type)
-            if part_info.kind == "tuple":
-                ir_release_fresh_optional_arg(expr_idx, part_r)
+            ir_release_fresh_operand(expr_idx, part_r)
             return text_r
     if ir_displayable_struct_name(part_type).len() > 0:
         text_r := ir_emit_display_struct(part_r, part_type, part_tid)
@@ -532,12 +536,15 @@ fn ir_emit_field_default(sname: String, tid: Int, field_name: String, default_id
     ir_alpha_undo(undo)
     return value
 
-## the default of a field, with a count for the struct that gets it.
+## the default of a field of the struct `tid`, with a count for the struct that gets it. an
+## expression in the default uses the names of the struct's own module.
 pub fn ir_emit_owned_field_default(sname: String, tid: Int, field_name: String, default_idx: Int, hooks: IrEmitHooks) -> Int:
+    saved := ir_enter_body_module(struct_declared_module(tid))
     value := ir_emit_field_default(sname, tid, field_name, default_idx, hooks)
     kind := ir_rc_kind(ir_ctor_field_type_name(sname, tid, field_name))
     if kind != "" and kind != "tuple" and ir_expr_is_borrowed(default_idx):
         ir_rc_retain_reg(value, kind)
+    ir_leave_body_module(saved)
     return value
 
 # emit a struct built with named fields (`Point(x: 3, y: 4)`). fields can be
@@ -591,14 +598,14 @@ fn ir_emit_struct_named_init(sname: String, arg_nodes: List[Int], tid: Int, hook
             if named_field_kind.len() > 0 and named_field_kind != "tuple" and ir_expr_is_borrowed(value_node):
                 if not ir_try_claim_return_move(value_node, named_field_kind):
                     ir_rc_retain_reg(fr, named_field_kind)
-            inflight = inflight + ir_inflight_field_value(fr, named_field_kind, ir_ctor_field_inner_type_name(sname, tid, field_name) != "")
+            inflight = inflight + ir_inflight_field_value(fr, named_field_kind)
             field_regs.push(fr)
         else:
             default_idx := ir_struct_field_default_node(sname, field_name)
             if default_idx >= 0:
                 dr := ir_emit_owned_field_default(sname, tid, field_name, default_idx, hooks)
                 def_field_kind := ir_rc_kind(field_type)
-                inflight = inflight + ir_inflight_field_value(dr, def_field_kind, ir_ctor_field_inner_type_name(sname, tid, field_name) != "")
+                inflight = inflight + ir_inflight_field_value(dr, def_field_kind)
                 field_regs.push(dr)
             else:
                 field_regs.push(ir_zero_reg())
@@ -634,7 +641,7 @@ pub fn ir_emit_struct_positional_init(sname: String, arg_nodes: List[Int], tid: 
         if pos_field_kind.len() > 0 and pos_field_kind != "tuple" and ir_expr_is_borrowed(value_idx):
             if not ir_try_claim_return_move(value_idx, pos_field_kind):
                 ir_rc_retain_reg(fr, pos_field_kind)
-        inflight = inflight + ir_inflight_field_value(fr, pos_field_kind, ir_ctor_field_inner_type_name(sname, tid, field_name) != "")
+        inflight = inflight + ir_inflight_field_value(fr, pos_field_kind)
         field_regs.push(fr)
         field_idx += 1
     total_fields := ir_ctor_field_count(sname, tid)
@@ -650,7 +657,7 @@ pub fn ir_emit_struct_positional_init(sname: String, arg_nodes: List[Int], tid: 
             ftype := ir_ctor_field_type_name(sname, tid, field_name)
             dr := ir_emit_owned_field_default(sname, tid, field_name, default_idx, hooks)
             def_field_kind := ir_rc_kind(ftype)
-            inflight = inflight + ir_inflight_field_value(dr, def_field_kind, ir_ctor_field_inner_type_name(sname, tid, field_name) != "")
+            inflight = inflight + ir_inflight_field_value(dr, def_field_kind)
             field_regs.push(dr)
         else:
             field_regs.push(ir_zero_reg())
@@ -756,7 +763,7 @@ fn ir_emit_map_entry_insert(map_r: Int, store_name: String, entry: Node, val_tar
     if entry.kind != "entry" or entry.children.len() < 2:
         return
     k_r := hooks.emit_expr(entry.children[0])
-    k_pin := ir_pin_operand(entry.children[0], k_r, not ir_subtree_keeps_storage(entry.children[1], -1, -1))
+    k_pin := ir_pin_operand(entry.children[0], k_r, not ir_subtree_keeps_storage(entry.children[1], none))
     key_inflight := ir_inflight_operand(entry.children[0], k_r, k_pin)
     # wrap the value to its declared kind so an optional value type
     # stores Some(v), not the raw v, the same fix collection element

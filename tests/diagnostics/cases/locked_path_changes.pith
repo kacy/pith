@@ -1,0 +1,86 @@
+# a body can't change the mutex path that it is under. a local that shares a name with the
+# path is another variable: it can change, and it holds no lock.
+guard mu:
+    mut items: List[Int] := []
+    mut lists: List[List[Int]] := [[1], [2]]
+
+struct Box:
+    mu: Mutex
+    guard mu:
+        mut val: Int
+
+fn assigns_after_shadow(first: Mutex, second: Mutex):
+    mut held := first
+    locked held:
+        if true:
+            held := second
+            print("inner")
+        held = second
+
+fn assigns_in_else(first: Mutex, second: Mutex?):
+    mut held := first
+    locked held:
+        if let held = second:
+            print("other")
+        else:
+            held = Mutex()
+
+fn assigns_index(locks: List[Mutex]):
+    mut i := 0
+    locked locks[i]:
+        for i in 0..2:
+            print("{i}")
+        i += 1
+
+fn unlocks(first: Mutex):
+    locked first:
+        for first in [Mutex()]:
+            first.unlock()
+        first.unlock()
+
+fn changes_list(mut locks: List[Mutex]):
+    locked locks[0]:
+        locks.push(Mutex())
+
+fn holds(mut box: Box, other: Box) holding box.mu:
+    if true:
+        box := other
+        box.val = 1
+    box = other
+
+fn shadowed_box(a: Box, b: Box):
+    locked a.mu:
+        a := b
+        a.val = 1
+
+fn loop_box(a: Box, boxes: List[Box]):
+    locked a.mu:
+        for a in boxes:
+            a.val = 1
+
+fn shadowed_mutex():
+    mu := Mutex()
+    locked mu:
+        items.push(1)
+
+# a value that stays in the guard is not free to leave the block, whatever happens to a
+# local with the name of the guarded value or of its index.
+fn shadowed_value() -> List[Int]:
+    mut out: List[Int] := []
+    locked mu:
+        out = items
+        mut items: List[Int] := []
+        items = [1]
+    return out
+
+fn shadowed_index() -> List[Int]:
+    mut out: List[Int] := []
+    k := 0
+    locked mu:
+        out = lists[k]
+        k := 1
+        lists.remove(k)
+    return out
+
+fn main():
+    print("never")

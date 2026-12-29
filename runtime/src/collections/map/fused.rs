@@ -300,6 +300,33 @@ pub unsafe extern "C" fn pith_map_upsert_add_ikey(map_handle: i64, key: i64, del
     }
 }
 
+/// `pith_map_upsert_add_ikey` for a map with unsigned keys: the diagnostic for a missing
+/// key shows it as the program does.
+///
+/// # Safety
+/// See `pith_map_upsert_add_ikey`.
+#[no_mangle]
+pub unsafe extern "C" fn pith_map_upsert_add_ukey(map_handle: i64, key: i64, delta: i64) -> i64 {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe {
+        if let Some(sum) = add_to_held(map_handle, KeyRef::Int(key), delta) {
+            return sum;
+        }
+        upsert_add_ukey_slow(map_handle, key, delta)
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn upsert_add_ukey_slow(map_handle: i64, key: i64, delta: i64) -> i64 {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe {
+        // a missing key ends the program here, with its unsigned text
+        super::ops_int::pith_map_get_ukey_strict(map_handle, key);
+        upsert_add_ikey_slow(map_handle, key, delta)
+    }
+}
+
 #[cold]
 #[inline(never)]
 unsafe extern "C" fn upsert_add_ikey_slow(map_handle: i64, key: i64, delta: i64) -> i64 {

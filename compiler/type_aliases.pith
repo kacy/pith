@@ -9,7 +9,7 @@
 # known by its name alone, in every module. an alias of an enum also stands before the
 # name of a variant, in `Shade.Red` and in a pattern, and the enum takes its place there.
 
-from ast import Node, from_import_alias_receiver, get_node, node_kind, parse_import_spec, replace_node, set_node_value, unwrap_pub
+from ast import Node, from_import_alias_receiver, get_node, node_kind, parse_import_spec, replace_node, set_node_value, type_parameter_names, unwrap_pub
 from checker_tables import definition_of_contains, definition_of_get
 
 struct Alias:
@@ -113,24 +113,8 @@ impl Scope:
 
     # this scope with the type parameters and associated types of `node`.
     fn inside(node: Node) -> Scope:
-        mut parameters := impl_parameters(node)
-        for child in node.children:
-            kind := get_node(child).kind
-            if kind == "generic_param" or kind == "assoc_type" or kind == "assoc_type_bind":
-                parameters.push(get_node(child).value)
+        mut parameters := type_parameter_names(node)
         if parameters.len() == 0:
             return self
         parameters.extend(self.parameters)
         return Scope(self.receivers, parameters, self.is_shared)
-
-# the type parameters of an impl, which only its target names: the `T` of
-# `impl Box[T]` and of `impl Shape for Box[T]`.
-fn impl_parameters(node: Node) -> List[String]:
-    if node.kind != "impl_decl":
-        return []
-    mut target := get_node(node.children[0])
-    if node.children.len() > 1 and get_node(node.children[1]).kind == "for_type":
-        target = get_node(get_node(node.children[1]).children[0])
-    if target.kind != "generic_type":
-        return []
-    return target.children.map(fn(argument: Int) => get_node(argument).value)

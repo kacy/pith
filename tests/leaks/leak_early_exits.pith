@@ -1,0 +1,110 @@
+# churn values that a function has built and not yet handed over when `?` or `!` ends it, a
+# match or an `if let` on what `?` gives, and a result with more than one name.
+import leakprobe as probe
+
+struct Item:
+    pub mut label: String
+
+enum Shape:
+    Plain
+    Two(String, Item)
+
+struct Both:
+    pub mut first: String!
+    pub mut pair: (String, Item)
+    pub mut last: String
+
+fn shape(i: Int) -> Shape?:
+    return if i % 4 == 0: none else: Shape.Two("a{i}", Item("b{i}"))
+
+fn pair(i: Int) -> (String, Item)?:
+    return if i % 4 == 0: none else: ("a{i}", Item("b{i}"))
+
+fn item(i: Int) -> Item?:
+    return if i % 4 == 0: none else: Item("b{i}")
+
+fn text(i: Int) -> String?:
+    return if i % 4 == 0: none else: "o{i}"
+
+fn load(i: Int) -> String!:
+    if i % 3 == 0:
+        fail "bad{i}"
+    return "k{i}"
+
+fn length(r: String!) -> Int:
+    return r.unwrap_or("").len()
+
+fn matched_text(i: Int) -> Int!:
+    return match text(i)?:
+        "o1" => 1
+        q => q.len()
+
+fn matched_shape(i: Int) -> Int!:
+    return match shape(i)?:
+        Shape.Two(p, s) => p.len() + s.label.len()
+        _ => 0
+
+fn matched_pair(i: Int) -> Int!:
+    match pair(i)?:
+        (a, b) => return a.len() + b.label.len()
+
+fn if_let(i: Int) -> Int!:
+    if let Shape.Two(p, s) = shape(i)?:
+        return p.len() + s.label.len()
+    return 0
+
+fn constructor(i: Int) -> Int!:
+    both := Both(load(i + 1), ("x{i}", Item("y{i}")), text(i)?)
+    return length(both.first)
+
+fn named_constructor(i: Int) -> Int!:
+    both := Both(last: load(i)!, pair: pair(i + 1)?, first: load(i))
+    return length(both.first)
+
+fn compared(i: Int) -> Int!:
+    return if (item(i + 1)?, 2) == (item(i)?, 2) or item(i + 1)? == item(i)?: 1 else: 2
+
+fn nested(i: Int) -> Int!:
+    t := ((pair(i + 1)?, "z{i}"), load(i)!)
+    return t.1.len()
+
+fn no_type(i: Int) -> Int:
+    return match (none, "x{i}"):
+        (_, b) => b.len()
+
+fn second_name(i: Int) -> Int:
+    m := load(i)
+    x := m
+    return length(x) + length(x) + length(m)
+
+fn picked(i: Int) -> Int:
+    named := load(i)
+    m := if i % 2 == 0: named else: load(i + 1)
+    x := m
+    return length(x) + length(named)
+
+fn assigned(i: Int) -> Int:
+    named := load(i)
+    mut x := named
+    x = load(i + 1)
+    n := length(x)
+    x = named
+    return n + length(x) + length(named)
+
+fn in_optional(i: Int) -> Int:
+    o: (String!)? := load(i)
+    if let r = o:
+        return length(r)
+    return 0
+
+fn main():
+    n := probe.rounds()
+    mut total := 0
+    for i in 0..n:
+        total += (matched_text(i) catch 0) + (matched_shape(i) catch 0) + (matched_pair(i) catch 0)
+        total += (if_let(i) catch 0) + (constructor(i) catch 0) + (named_constructor(i) catch 0)
+        total += (compared(i) catch 0) + (nested(i) catch 0) + no_type(i)
+        total += second_name(i) + picked(i) + assigned(i) + in_optional(i)
+    if total == -999:
+        print("impossible")
+    print("{probe.peak_kb()}")

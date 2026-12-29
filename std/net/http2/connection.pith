@@ -3133,14 +3133,14 @@ fn next_data_frame(ch: Channel[Bytes]) -> frames.DataFrame!:
 
 # one POST pseudo-header, enough to make a header block a byte or two long so a
 # small frame cap in a test still fits it in one HEADERS frame.
-fn post_fields() -> List[hpack.HeaderField]:
+fn method_field() -> List[hpack.HeaderField]:
     return [hpack.header_field(":method", "POST")]
 
 # open a stream with a body on a task, yielding the stream id (-1 on failure).
 # the fallback path blocks waiting for credit, so a test that wants to observe it
 # has to drive the open from somewhere other than the task granting the credit.
 fn open_with_body_task(client: Client, body: Bytes) -> Int:
-    opened := client.open_stream_with_body(post_fields(), false, true, body)
+    opened := client.open_stream_with_body(method_field(), false, true, body)
     if opened.is_err:
         return -1
     return opened.ok.id
@@ -3191,7 +3191,7 @@ test "reserve_send_all_locked refuses more than one frame's worth":
 test "a single-frame body rides the HEADERS write as one message":
     client := offline_client(connection_from_frames(bytes.empty()))
     body := bytes.from_string_utf8("hello-body")
-    opened := client.open_stream_with_body(post_fields(), false, true, body)
+    opened := client.open_stream_with_body(method_field(), false, true, body)
     assert(not opened.is_err)
     stream := opened.ok
     msg := client.outbound.recv()
@@ -3214,7 +3214,7 @@ test "a body exactly at the peer's frame cap still rides the HEADERS write":
     client := offline_client(connection_from_frames(bytes.empty()))
     client.peer_max_frame_size.store(8)
     body := bytes.from_string_utf8("12345678")
-    opened := client.open_stream_with_body(post_fields(), false, true, body)
+    opened := client.open_stream_with_body(method_field(), false, true, body)
     assert(not opened.is_err)
     reader := binary.reader(client.outbound.recv()?)
     head := frames.parse_headers(frames.read_frame(reader, frames.MAX_ALLOWED_FRAME_SIZE)!)!
@@ -3226,7 +3226,7 @@ test "a body exactly at the peer's frame cap still rides the HEADERS write":
 
 test "an empty body still half-closes on the HEADERS frame":
     client := offline_client(connection_from_frames(bytes.empty()))
-    opened := client.open_stream_with_body(post_fields(), true, true, bytes.empty())
+    opened := client.open_stream_with_body(method_field(), true, true, bytes.empty())
     assert(not opened.is_err)
     reader := binary.reader(client.outbound.recv()?)
     head := frames.parse_headers(frames.read_frame(reader, frames.MAX_ALLOWED_FRAME_SIZE)!)!

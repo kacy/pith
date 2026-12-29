@@ -189,7 +189,7 @@ curl -H 'Content-Type: application/json' -d '{"name": "ada"}' http://127.0.0.1:8
 
 ```
 {"name":"ada","age":36}
-missing json field: age
+missing int field: age
 ```
 
 A handler returns a response and can't fail, so catch the error and turn it into

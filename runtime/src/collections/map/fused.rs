@@ -1,15 +1,15 @@
 //! Fused integer arithmetic map updates (`upsert_add`, `try_upsert_add`, `add_or_insert`).
 //!
 //! An update that finds a short key in a map of plain words is done by
-//! `add_to_held`, which is inlined into each entry point and contains no call. For
-//! everything else the entry point ends in a call of its `_slow` twin, which makes
-//! all the checks and reports what is wrong.
+//! `add_to_held`, which is inlined into each entry point, or into its `_short` twin for
+//! a C string, and contains no call. Everything else ends in a call of the `_slow` twin,
+//! which makes all the checks and reports what is wrong.
 
 use super::ops::{invalid_map_handle_exit, null_map_key_exit, strict_miss};
 use super::{
-    require_key_flavor, with_bytes_key, with_cstr_key, with_map_mut_handle, KeyRef, KeyType,
-    MapImpl, MapVal,
+    require_key_flavor, with_bytes_key, with_map_mut_handle, KeyRef, KeyType, MapImpl, MapVal,
 };
+use crate::collections::key::INLINE_KEY_MAX;
 use crate::handle_registry::magic_ok_mode;
 use crate::quarantine::Op;
 use std::hint::cold_path;
@@ -89,38 +89,32 @@ impl MapImpl {
 }
 
 /// Add `delta` to the word that a map of plain words holds under `key`, and
-/// return what `done` makes of the sum.
+/// return the sum.
 ///
-/// `slow` runs instead, before anything has changed, when the key is missing, long
+/// The answer is `None`, before anything has changed, when the key is missing, long
 /// or the first one that is hashed, the sum does not fit, the handle or the map is
-/// of another kind, or statistics are on. The result of `slow` is returned as it
-/// is, so that an entry point keeps nothing across the call and needs no stack
-/// frame. Without the `cold_path` hints the compiler takes the search, which
-/// follows all of the checks, for code that rarely runs and does not inline it.
+/// of another kind, or statistics are on. The entry point then ends in a call of its
+/// `_slow` twin, so it keeps nothing across a call and needs no stack frame. Without
+/// the `cold_path` hints the compiler takes the search, which follows all of the
+/// checks, for code that rarely runs and does not inline it.
 ///
 /// # Safety
 /// `map_handle` must be a live map or fail the magic check.
 #[inline(always)]
-unsafe fn add_to_held(
-    map_handle: i64,
-    key: KeyRef<'_>,
-    delta: i64,
-    done: impl Fn(i64) -> i64,
-    slow: impl Fn() -> i64,
-) -> i64 {
+unsafe fn add_to_held(map_handle: i64, key: KeyRef<'_>, delta: i64) -> Option<i64> {
     let map = map_handle as *mut MapImpl;
     // SAFETY: Preconditions forwarded from caller.
     let live = || unsafe { magic_ok_mode::<MapImpl, false>(map as *const (), Op::Use) };
     // `held` rejects a long key too, but only after the other checks
     if key.is_long() || crate::perf_stats_enabled() || !live() {
         cold_path();
-        return slow();
+        return None;
     }
     // SAFETY: Magic validated above; nothing else borrows the map during the update.
     let map = unsafe { &mut *map };
     if map.key_type != key.flavor() || map.val_is_heap() {
         cold_path();
-        return slow();
+        return None;
     }
     let word = match (key, &mut map.int_values8) {
         (KeyRef::Int(n), Some(data)) => data.held(n),
@@ -128,61 +122,84 @@ unsafe fn add_to_held(
     };
     let Some(word) = word else {
         cold_path();
-        return slow();
+        return None;
     };
     let Some(sum) = word.checked_add(delta) else {
         cold_path();
-        return slow();
+        return None;
     };
     *word = sum;
-    done(sum)
+    Some(sum)
 }
 
-/// `add_to_held` for a C-string key. A string without a header goes to `slow`.
+/// What `cstr_key_len` says of a key without a header.
+const NO_HEADER: i64 = -1;
+
+/// The length that the header of a C-string key gives, or `NO_HEADER`.
+///
+/// An entry point for C strings reads this and jumps to its `_short` twin, which ends in
+/// a jump to the `_slow` one, or straight to that. If it had the search in it, it would
+/// save registers for a long key too, and the `_slow` twin would save them again. The
+/// twins are `extern "C"` because a call of a function that can unwind is no jump.
 ///
 /// # Safety
-/// `key` must be null or a valid null-terminated C string; see `add_to_held`.
+/// `key` must be null or a valid null-terminated C string.
 #[inline(always)]
-unsafe fn add_to_held_cstr(
-    map_handle: i64,
-    key: *const i8,
-    delta: i64,
-    done: impl Fn(i64) -> i64,
-    slow: impl Fn() -> i64,
-) -> i64 {
-    // SAFETY: The header lookup rejects null, and gives the number of bytes behind `key`,
-    // which stay as they are for the length of the call.
+unsafe fn cstr_key_len(key: *const i8) -> i64 {
+    // SAFETY: The header lookup rejects null.
+    unsafe { crate::cstring_header_len(key) }.unwrap_or(NO_HEADER)
+}
+
+/// Whether a key of `len` bytes, or `NO_HEADER`, is one that `add_to_held` can take.
+#[inline(always)]
+fn is_short(len: i64) -> bool {
+    len as u64 <= INLINE_KEY_MAX as u64
+}
+
+/// `add_to_held` for a C-string key of `len` bytes.
+///
+/// # Safety
+/// `key` must point to `len` bytes that stay as they are for the length of the call;
+/// see `add_to_held`.
+#[inline(always)]
+unsafe fn add_to_held_cstr(map_handle: i64, key: *const i8, len: i64, delta: i64) -> Option<i64> {
+    // SAFETY: Preconditions forwarded from caller.
     unsafe {
-        let Some(len) = crate::cstring_header_len(key) else {
-            cold_path();
-            return slow();
-        };
         let bytes = std::slice::from_raw_parts(key as *const u8, len as usize);
-        add_to_held(map_handle, KeyRef::Str(bytes), delta, done, slow)
+        add_to_held(map_handle, KeyRef::Str(bytes), delta)
+    }
+}
+
+/// A non-null C-string key, for a `_slow` twin. `len` spares it a second look at the
+/// header of a long key.
+///
+/// # Safety
+/// `len` must be what `cstr_key_len` returned for `key`, and `key` a valid
+/// null-terminated C string that stays as it is while the slice is in use.
+#[inline(always)]
+unsafe fn cstr_key<'a>(key: *const i8, len: i64) -> KeyRef<'a> {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe {
+        let len = if len == NO_HEADER { crate::strings::cstr_len_fast(key) } else { len as usize };
+        KeyRef::Str(std::slice::from_raw_parts(key as *const u8, len))
     }
 }
 
 /// `add_to_held` for a bytes key. The empty value of a null handle, and a handle
-/// of another kind, go to `slow`.
+/// of another kind, are left to the `_slow` twin.
 ///
 /// # Safety
 /// See `add_to_held`; `key` must be a live bytes handle or fail the magic check.
 #[inline(always)]
-unsafe fn add_to_held_bkey(
-    map_handle: i64,
-    key: i64,
-    delta: i64,
-    done: impl Fn(i64) -> i64,
-    slow: impl Fn() -> i64,
-) -> i64 {
+unsafe fn add_to_held_bkey(map_handle: i64, key: i64, delta: i64) -> Option<i64> {
     // SAFETY: Preconditions forwarded from caller; the key stays as it is for the length
     // of the call.
     unsafe {
         let Some(bytes) = crate::bytes::bytes_if_live(key) else {
             cold_path();
-            return slow();
+            return None;
         };
-        add_to_held(map_handle, KeyRef::Bytes(bytes), delta, done, slow)
+        add_to_held(map_handle, KeyRef::Bytes(bytes), delta)
     }
 }
 
@@ -219,15 +236,38 @@ pub unsafe extern "C" fn pith_map_upsert_add_cstr(
 ) -> i64 {
     // SAFETY: Preconditions forwarded from caller.
     unsafe {
-        add_to_held_cstr(map_handle, key, delta, |sum| sum, || {
-            upsert_add_cstr_slow(map_handle, key, delta)
-        })
+        let len = cstr_key_len(key);
+        if is_short(len) {
+            return upsert_add_cstr_short(map_handle, key, len, delta);
+        }
+        upsert_add_cstr_slow(map_handle, key, len, delta)
+    }
+}
+
+#[inline(never)]
+unsafe extern "C" fn upsert_add_cstr_short(
+    map_handle: i64,
+    key: *const i8,
+    len: i64,
+    delta: i64,
+) -> i64 {
+    // SAFETY: Preconditions forwarded from caller, which has read `len` from the header.
+    unsafe {
+        if let Some(sum) = add_to_held_cstr(map_handle, key, len, delta) {
+            return sum;
+        }
+        upsert_add_cstr_slow(map_handle, key, len, delta)
     }
 }
 
 #[cold]
 #[inline(never)]
-unsafe extern "C" fn upsert_add_cstr_slow(map_handle: i64, key: *const i8, delta: i64) -> i64 {
+unsafe extern "C" fn upsert_add_cstr_slow(
+    map_handle: i64,
+    key: *const i8,
+    len: i64,
+    delta: i64,
+) -> i64 {
     if key.is_null() {
         null_map_key_exit();
     }
@@ -235,8 +275,7 @@ unsafe extern "C" fn upsert_add_cstr_slow(map_handle: i64, key: *const i8, delta
         require_key_flavor(impl_ref.key_type, KeyType::String, "map_upsert_add");
         crate::perf_stats!(PERF_MAP_STRING_INSERTS += 1);
         // SAFETY: `key` is non-null and a valid C string per caller contract.
-        unsafe { with_cstr_key(key, |map_key| upsert_add_keyed(impl_ref, map_key, delta)) }
-            .unwrap_or(0)
+        upsert_add_keyed(impl_ref, &unsafe { cstr_key(key, len) }, delta)
     };
     // SAFETY: `with_map_mut_handle` validates `map_handle` before mutating it.
     match unsafe { with_map_mut_handle(map_handle, run) } {
@@ -254,9 +293,10 @@ unsafe extern "C" fn upsert_add_cstr_slow(map_handle: i64, key: *const i8, delta
 pub unsafe extern "C" fn pith_map_upsert_add_ikey(map_handle: i64, key: i64, delta: i64) -> i64 {
     // SAFETY: Preconditions forwarded from caller.
     unsafe {
-        add_to_held(map_handle, KeyRef::Int(key), delta, |sum| sum, || {
-            upsert_add_ikey_slow(map_handle, key, delta)
-        })
+        if let Some(sum) = add_to_held(map_handle, KeyRef::Int(key), delta) {
+            return sum;
+        }
+        upsert_add_ikey_slow(map_handle, key, delta)
     }
 }
 
@@ -286,9 +326,10 @@ unsafe extern "C" fn upsert_add_ikey_slow(map_handle: i64, key: i64, delta: i64)
 pub unsafe extern "C" fn pith_map_upsert_add_bkey(map_handle: i64, key: i64, delta: i64) -> i64 {
     // SAFETY: Preconditions forwarded from caller.
     unsafe {
-        add_to_held_bkey(map_handle, key, delta, |sum| sum, || {
-            upsert_add_bkey_slow(map_handle, key, delta)
-        })
+        if let Some(sum) = add_to_held_bkey(map_handle, key, delta) {
+            return sum;
+        }
+        upsert_add_bkey_slow(map_handle, key, delta)
     }
 }
 
@@ -337,15 +378,38 @@ pub unsafe extern "C" fn pith_map_try_upsert_add_cstr(
 ) -> i64 {
     // SAFETY: Preconditions forwarded from caller.
     unsafe {
-        add_to_held_cstr(map_handle, key, delta, |_| 1, || {
-            try_upsert_add_cstr_slow(map_handle, key, delta)
-        })
+        let len = cstr_key_len(key);
+        if is_short(len) {
+            return try_upsert_add_cstr_short(map_handle, key, len, delta);
+        }
+        try_upsert_add_cstr_slow(map_handle, key, len, delta)
+    }
+}
+
+#[inline(never)]
+unsafe extern "C" fn try_upsert_add_cstr_short(
+    map_handle: i64,
+    key: *const i8,
+    len: i64,
+    delta: i64,
+) -> i64 {
+    // SAFETY: Preconditions forwarded from caller, which has read `len` from the header.
+    unsafe {
+        if add_to_held_cstr(map_handle, key, len, delta).is_some() {
+            return 1;
+        }
+        try_upsert_add_cstr_slow(map_handle, key, len, delta)
     }
 }
 
 #[cold]
 #[inline(never)]
-unsafe extern "C" fn try_upsert_add_cstr_slow(map_handle: i64, key: *const i8, delta: i64) -> i64 {
+unsafe extern "C" fn try_upsert_add_cstr_slow(
+    map_handle: i64,
+    key: *const i8,
+    len: i64,
+    delta: i64,
+) -> i64 {
     if key.is_null() {
         return 0;
     }
@@ -353,8 +417,7 @@ unsafe extern "C" fn try_upsert_add_cstr_slow(map_handle: i64, key: *const i8, d
         require_key_flavor(impl_ref.key_type, KeyType::String, "map_try_upsert_add");
         crate::perf_stats!(PERF_MAP_STRING_INSERTS += 1);
         // SAFETY: `key` is non-null and a valid C string per caller contract.
-        unsafe { with_cstr_key(key, |map_key| try_upsert_add_keyed(impl_ref, map_key, delta)) }
-            .unwrap_or(0)
+        try_upsert_add_keyed(impl_ref, &unsafe { cstr_key(key, len) }, delta)
     };
     // SAFETY: `with_map_mut_handle` validates `map_handle` before mutating it.
     unsafe { with_map_mut_handle(map_handle, run) }.unwrap_or(0)
@@ -373,9 +436,10 @@ pub unsafe extern "C" fn pith_map_try_upsert_add_ikey(
 ) -> i64 {
     // SAFETY: Preconditions forwarded from caller.
     unsafe {
-        add_to_held(map_handle, KeyRef::Int(key), delta, |_| 1, || {
-            try_upsert_add_ikey_slow(map_handle, key, delta)
-        })
+        if add_to_held(map_handle, KeyRef::Int(key), delta).is_some() {
+            return 1;
+        }
+        try_upsert_add_ikey_slow(map_handle, key, delta)
     }
 }
 
@@ -404,9 +468,10 @@ pub unsafe extern "C" fn pith_map_try_upsert_add_bkey(
 ) -> i64 {
     // SAFETY: Preconditions forwarded from caller.
     unsafe {
-        add_to_held_bkey(map_handle, key, delta, |_| 1, || {
-            try_upsert_add_bkey_slow(map_handle, key, delta)
-        })
+        if add_to_held_bkey(map_handle, key, delta).is_some() {
+            return 1;
+        }
+        try_upsert_add_bkey_slow(map_handle, key, delta)
     }
 }
 
@@ -451,9 +516,28 @@ pub unsafe extern "C" fn pith_map_add_or_insert_cstr(
 ) -> i64 {
     // SAFETY: Preconditions forwarded from caller.
     unsafe {
-        add_to_held_cstr(map_handle, key, delta, |sum| sum, || {
-            add_or_insert_cstr_slow(map_handle, key, delta, init)
-        })
+        let len = cstr_key_len(key);
+        if is_short(len) {
+            return add_or_insert_cstr_short(map_handle, key, len, delta, init);
+        }
+        add_or_insert_cstr_slow(map_handle, key, len, delta, init)
+    }
+}
+
+#[inline(never)]
+unsafe extern "C" fn add_or_insert_cstr_short(
+    map_handle: i64,
+    key: *const i8,
+    len: i64,
+    delta: i64,
+    init: i64,
+) -> i64 {
+    // SAFETY: Preconditions forwarded from caller, which has read `len` from the header.
+    unsafe {
+        if let Some(sum) = add_to_held_cstr(map_handle, key, len, delta) {
+            return sum;
+        }
+        add_or_insert_cstr_slow(map_handle, key, len, delta, init)
     }
 }
 
@@ -462,6 +546,7 @@ pub unsafe extern "C" fn pith_map_add_or_insert_cstr(
 unsafe extern "C" fn add_or_insert_cstr_slow(
     map_handle: i64,
     key: *const i8,
+    len: i64,
     delta: i64,
     init: i64,
 ) -> i64 {
@@ -472,12 +557,7 @@ unsafe extern "C" fn add_or_insert_cstr_slow(
         require_key_flavor(impl_ref.key_type, KeyType::String, "map_add_or_insert");
         crate::perf_stats!(PERF_MAP_STRING_INSERTS += 1);
         // SAFETY: `key` is non-null and a valid C string per caller contract.
-        unsafe {
-            with_cstr_key(key, |map_key| {
-                add_or_insert_keyed(impl_ref, map_key, delta, init)
-            })
-        }
-        .unwrap_or(0)
+        add_or_insert_keyed(impl_ref, &unsafe { cstr_key(key, len) }, delta, init)
     };
     // SAFETY: `with_map_mut_handle` validates `map_handle` before mutating it.
     match unsafe { with_map_mut_handle(map_handle, run) } {
@@ -499,9 +579,10 @@ pub unsafe extern "C" fn pith_map_add_or_insert_ikey(
 ) -> i64 {
     // SAFETY: Preconditions forwarded from caller.
     unsafe {
-        add_to_held(map_handle, KeyRef::Int(key), delta, |sum| sum, || {
-            add_or_insert_ikey_slow(map_handle, key, delta, init)
-        })
+        if let Some(sum) = add_to_held(map_handle, KeyRef::Int(key), delta) {
+            return sum;
+        }
+        add_or_insert_ikey_slow(map_handle, key, delta, init)
     }
 }
 
@@ -539,9 +620,10 @@ pub unsafe extern "C" fn pith_map_add_or_insert_bkey(
 ) -> i64 {
     // SAFETY: Preconditions forwarded from caller.
     unsafe {
-        add_to_held_bkey(map_handle, key, delta, |sum| sum, || {
-            add_or_insert_bkey_slow(map_handle, key, delta, init)
-        })
+        if let Some(sum) = add_to_held_bkey(map_handle, key, delta) {
+            return sum;
+        }
+        add_or_insert_bkey_slow(map_handle, key, delta, init)
     }
 }
 

@@ -99,9 +99,22 @@ test "chacha20-poly1305 round trips and rejects bad tags":
     assert_eq(chacha20_poly1305_open(key, nonce, aad, sealed)!.to_string_utf8()!, "pith tls")
     assert(chacha20_poly1305_open(key, nonce, aad, tampered).is_err)
 
-test "aead wrappers reject invalid lengths":
-    assert(aes_128_gcm_seal(bytes.empty(), bytes.empty(), bytes.empty(), bytes.empty()).is_err)
-    assert(chacha20_poly1305_seal(bytes.empty(), bytes.empty(), bytes.empty(), bytes.empty()).is_err)
+# the runtime would read past the end of a short key or nonce
+test "a key and a nonce of a wrong length are refused":
+    text := bytes.from_string_utf8("0123456789abcdef0123456789abcdef0123456789")
+    for cipher in [AES_128_GCM, AES_256_GCM, CHACHA20_POLY1305]:
+        key := text.slice(0, cipher.key_len)
+        nonce := text.slice(0, NONCE_LEN)
+        assert(cipher.seal(key, nonce, text, text).is_ok)
+        for size in 0..text.len():
+            if size != cipher.key_len:
+                refused := "{cipher.name} key must be {cipher.key_len} bytes"
+                assert_eq(cipher.seal(text.slice(0, size), nonce, text, text).err, refused)
+                assert_eq(cipher.open(text.slice(0, size), nonce, text, text).err, refused)
+            if size != NONCE_LEN:
+                refused := "{cipher.name} nonce must be 12 bytes"
+                assert_eq(cipher.seal(key, text.slice(0, size), text, text).err, refused)
+                assert_eq(cipher.open(key, text.slice(0, size), text, text).err, refused)
 
 test "a ciphertext that is shorter than a tag does not open":
     key := encoding.from_hex("00000000000000000000000000000000")!

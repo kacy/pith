@@ -3013,15 +3013,14 @@ fn write_node(pool: JsonPool, out: ByteBuffer, slot: Int, depth: Int) -> Bool:
         return true
     payload := pool.node_payloads[slot]
     match pool.node_kinds[slot]:
-        JsonKind.Null | JsonKind.Huge => out.write_word(1819047278, 4)
+        JsonKind.String => out.write_json_text(pool.node_strings[payload], 34, 1, 34, 1)
+        JsonKind.Int => write_int_bytes(out, payload)
+        JsonKind.Float => out.write_string_utf8(pith_json_format_float(payload)) catch 0
         JsonKind.Bool =>
             if payload != 0:
                 out.write_word(1702195828, 4)
             else:
                 out.write_word(435728179558, 5)
-        JsonKind.Int => write_int_bytes(out, payload)
-        JsonKind.Float => out.write_string_utf8(pith_json_format_float(payload)) catch 0
-        JsonKind.String => out.write_json_text(pool.node_strings[payload], 34, 1, 34, 1)
         JsonKind.Array =>
             return write_array(pool, out, payload, depth)
         JsonKind.Object =>
@@ -3032,6 +3031,7 @@ fn write_node(pool: JsonPool, out: ByteBuffer, slot: Int, depth: Int) -> Bool:
                 return write_entries(pool, out, pool.flat_obj_keys, pool.flat_obj_vals, start, pool.object_lens[payload], depth + 1)
             keys := pool.dyn_obj_keys[-1 - start]
             return write_entries(pool, out, keys, pool.dyn_obj_vals[-1 - start], 0, keys.len(), depth + 1)
+        JsonKind.Null | JsonKind.Huge => out.write_word(1819047278, 4)
     return true
 
 # writes an array. one inside another is a call of this function by itself, so that a

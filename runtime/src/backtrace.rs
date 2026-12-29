@@ -224,7 +224,8 @@ fn active_symtab() -> Option<&'static SymtabDesc> {
     Some(unsafe { &*ptr })
 }
 
-/// Register the compiled program's static symbol/line table descriptor.
+/// Register the static symbol/line table descriptor of the compiled program, or add that of
+/// the library it is linked with. `main` does both before the program has a second thread.
 ///
 /// # Safety
 /// `desc` must be null or point to a static/process-lifetime [`SymtabDesc`]
@@ -232,7 +233,11 @@ fn active_symtab() -> Option<&'static SymtabDesc> {
 #[no_mangle]
 pub unsafe extern "C" fn pith_register_symtab(desc: i64) {
     let ptr = desc as *mut SymtabDesc;
-    SYMTAB_DESC.store(ptr, Ordering::Release);
+    // SAFETY: an index stays for the lifetime of the process once it is published.
+    let before = unsafe { SYMTAB_INDEX.load(Ordering::Acquire).as_ref() };
+    if ptr.is_null() || before.is_none() {
+        SYMTAB_DESC.store(ptr, Ordering::Release);
+    }
     if ptr.is_null() {
         SYMTAB_INDEX.store(std::ptr::null_mut(), Ordering::Release);
         return;
@@ -241,12 +246,12 @@ pub unsafe extern "C" fn pith_register_symtab(desc: i64) {
     let root = unsafe { &*ptr };
     let count: usize = root.chain().map(|desc| desc.syms().len()).sum();
     if count == 0 {
-        SYMTAB_INDEX.store(std::ptr::null_mut(), Ordering::Release);
         return;
     }
-    let mut entries = Vec::with_capacity(count);
-    let mut min_pc = usize::MAX;
-    let mut max_pc = 0usize;
+    let mut entries = before.map_or(Vec::new(), |index| index.entries.to_vec());
+    entries.reserve_exact(count);
+    let mut min_pc = before.map_or(usize::MAX, |index| index.min_pc);
+    let mut max_pc = before.map_or(0, |index| index.max_pc);
     for desc in root.chain() {
         for (sym_idx, entry) in desc.syms().iter().enumerate() {
             let Some(end_addr) = entry.end_addr() else {
@@ -264,7 +269,7 @@ pub unsafe extern "C" fn pith_register_symtab(desc: i64) {
     }
     entries.sort_unstable_by_key(|e| e.func_addr);
     let idx = Box::new(SymIndex {
-        desc_ptr: ptr as *const SymtabDesc,
+        desc_ptr: before.map_or(ptr as *const SymtabDesc, |index| index.desc_ptr),
         min_pc,
         max_pc,
         entries: entries.into_boxed_slice(),
@@ -656,6 +661,17 @@ impl<'a> Iterator for Frames<'a> {
     }
 }
 
+impl Frames<'_> {
+    /// These frames from the first one that is outside the builtins written in Pith.
+    fn outside_builtins(mut self) -> Self {
+        let mut rest = self;
+        while rest.next().is_some_and(|frame| frame.name.starts_with(b"std.runtime.")) {
+            self = rest;
+        }
+        self
+    }
+}
+
 /// Resolve `pc` to its frames: function name, optional file path, and optional
 /// 1-based line of each.
 pub(crate) fn resolve_pc_in(
@@ -798,6 +814,10 @@ impl<'a, S: Sink> TraceEmitter<'a, S> {
         }
     }
 
+    fn is_empty(&self) -> bool {
+        !self.header_written && self.pending.is_none()
+    }
+
     fn ensure_header(&mut self) {
         if !self.header_written {
             self.sink.write_bytes(b"stack trace:\n");
@@ -864,7 +884,11 @@ fn emit_trace<S: Sink>(desc: &SymtabDesc, trace: &CapturedTrace, sink: &mut S) {
     let mut emitter = TraceEmitter::new(sink);
     for i in 0..trace.head_len {
         let is_ret = !(i == 0 && trace.first_is_exact);
-        if let Some(frames) = resolve_pc_in(desc, trace.head_pcs[i], is_ret) {
+        if let Some(mut frames) = resolve_pc_in(desc, trace.head_pcs[i], is_ret) {
+            // a trace starts where the program calls a builtin, whatever that is written in
+            if emitter.is_empty() {
+                frames = frames.outside_builtins();
+            }
             emitter.push_pc(frames, trace.head_counts[i] as usize);
         }
     }
@@ -1262,11 +1286,33 @@ mod tests {
         assert!(resolve_pc_in(&desc, 0x3000, false).is_none());
         assert!(resolve_pc_in(&desc, 0x5030, false).is_none());
 
+        // the table of the library joins the first one, and a trace leaves its frames out
+        // at the top only
+        let name = b"std.runtime.maps.map_find";
+        let find = SymEntry { func_addr: 0x8000, name_off: 0, name_len: name.len() as u32, def_loc: 0, ..SYMS[0] };
+        let library = SymtabDesc { syms: &find, syms_len: 1, strs: name.as_ptr(), strs_len: name.len(), files_len: 0, ..desc };
+        unsafe {
+            pith_register_symtab(&library as *const SymtabDesc as i64);
+        }
+        let both_idx = SYMTAB_INDEX.load(Ordering::Acquire);
+        assert!(std::ptr::eq(SYMTAB_DESC.load(Ordering::Acquire), &desc));
+        let mut trace = CapturedTrace::empty();
+        for pc in [0x8010, 0x8010, 0x2010, 0x8010, 0x4010] {
+            trace.record_return_pc(pc);
+        }
+        let mut sink = StringSink { out: String::new() };
+        emit_trace(&desc, &trace, &mut sink);
+        assert_eq!(
+            sink.out,
+            "stack trace:\n  at alpha (test.pith:10)\n  at std.runtime.maps.map_find\n  at gamma (test.pith:30)\n"
+        );
+
         // Restore previous globals so other tests in the process are unaffected.
         SYMTAB_DESC.store(prev_symtab, Ordering::Release);
         SYMTAB_INDEX.store(prev_index, Ordering::Release);
         unsafe {
             drop(Box::from_raw(installed_idx));
+            drop(Box::from_raw(both_idx));
         }
     }
 }

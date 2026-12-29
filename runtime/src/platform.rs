@@ -142,7 +142,7 @@ pub extern "C" fn pith_random_int(min: i64, max: i64) -> i64 {
     min.wrapping_add(offset as i64)
 }
 
-/// Maximum decimal precision accepted by `pith_fmt_float` / `pith_float_fixed`.
+/// Maximum decimal precision accepted by `pith_fmt_float`.
 const MAX_FLOAT_PRECISION: i64 = 1024;
 
 /// Format float with given precision
@@ -266,13 +266,6 @@ pub unsafe extern "C" fn pith_args() -> crate::collections::list::PithList {
     }
 
     list
-}
-
-/// Legacy alias for `pith_fmt_float`.
-#[no_mangle]
-pub unsafe extern "C" fn pith_float_fixed(value: f64, decimals: i64) -> *mut i8 {
-    // SAFETY: Delegates directly to `pith_fmt_float`.
-    unsafe { pith_fmt_float(value, decimals) }
 }
 
 #[cfg(test)]

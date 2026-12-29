@@ -17,11 +17,6 @@ fn write_stderr_line(s: &str) {
     let _ = writeln!(handle, "{}", s);
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn pith_print(s: *const i8) {
-    // SAFETY: Caller guarantees `s` is null or a valid NUL-terminated C string.
-    unsafe { pith_print_cstr(s) };
-}
 fn print_utf8_bytes(bytes: &[u8]) {
     if let Ok(str_ref) = std::str::from_utf8(bytes) {
         write_stdout_line(str_ref);
@@ -79,73 +74,11 @@ pub unsafe extern "C" fn pith_main_error_exit(err: i64, is_string: i64) -> i64 {
     // panic-guard: main returned an error; this is the process exit status for it.
     std::process::exit(1);
 }
-#[no_mangle]
-pub extern "C" fn pith_bit_and(a: i64, b: i64) -> i64 {
-    a & b
-}
-
-#[no_mangle]
-pub extern "C" fn pith_bit_or(a: i64, b: i64) -> i64 {
-    a | b
-}
-
-#[no_mangle]
-pub extern "C" fn pith_bit_xor(a: i64, b: i64) -> i64 {
-    a ^ b
-}
-
-#[no_mangle]
-pub extern "C" fn pith_bit_not(a: i64) -> i64 {
-    !a
-}
 
 // the error an integer that does not fit raises, the same one the code
 // generator's overflow trap reports (overflow_trap.rs).
 fn integer_overflow() -> ! {
     crate::failure::fail("integer overflow".to_string())
-}
-
-// a shift count outside 0..63 stops the program rather than being taken mod
-// 64. codegen lowers calls to these to the same check and one shift
-// instruction; these are the fallback with the same result.
-#[no_mangle]
-pub extern "C" fn pith_bit_shl(a: i64, b: i64) -> i64 {
-    if !(0..64).contains(&b) {
-        integer_overflow();
-    }
-    a << b
-}
-
-#[no_mangle]
-pub extern "C" fn pith_bit_shr(a: i64, b: i64) -> i64 {
-    if !(0..64).contains(&b) {
-        integer_overflow();
-    }
-    ((a as u64) >> b) as i64
-}
-
-// the rotates work on the low 32 or all 64 bits of `a`, with the amount taken
-// mod the width; a 32-bit result is zero-extended. codegen lowers calls to
-// these to one rotate instruction, and these are the fallback with the same
-// result.
-#[no_mangle]
-pub extern "C" fn pith_bit_rotl32(a: i64, b: i64) -> i64 {
-    (a as u32).rotate_left(b as u32 & 31) as i64
-}
-
-#[no_mangle]
-pub extern "C" fn pith_bit_rotr32(a: i64, b: i64) -> i64 {
-    (a as u32).rotate_right(b as u32 & 31) as i64
-}
-
-#[no_mangle]
-pub extern "C" fn pith_bit_rotl64(a: i64, b: i64) -> i64 {
-    (a as u64).rotate_left(b as u32 & 63) as i64
-}
-
-#[no_mangle]
-pub extern "C" fn pith_bit_rotr64(a: i64, b: i64) -> i64 {
-    (a as u64).rotate_right(b as u32 & 63) as i64
 }
 
 #[no_mangle]
@@ -308,40 +241,6 @@ pub extern "C" fn pith_round(n: f64) -> f64 {
     n.round()
 }
 
-#[no_mangle]
-pub extern "C" fn pith_sin(n: f64) -> f64 {
-    n.sin()
-}
-
-#[no_mangle]
-pub extern "C" fn pith_cos(n: f64) -> f64 {
-    n.cos()
-}
-
-#[no_mangle]
-pub extern "C" fn pith_tan(n: f64) -> f64 {
-    n.tan()
-}
-
-#[no_mangle]
-pub extern "C" fn pith_asin(n: f64) -> f64 {
-    n.asin()
-}
-
-#[no_mangle]
-pub extern "C" fn pith_acos(n: f64) -> f64 {
-    n.acos()
-}
-
-#[no_mangle]
-pub extern "C" fn pith_atan(n: f64) -> f64 {
-    n.atan()
-}
-
-#[no_mangle]
-pub extern "C" fn pith_atan2(y: f64, x: f64) -> f64 {
-    y.atan2(x)
-}
 // --- container display -------------------------------------------------
 //
 // interpolating a list or map renders it through these. the emitter passes
@@ -467,42 +366,6 @@ pub extern "C" fn pith_float_from_bits32(bits: i64) -> f64 {
 #[no_mangle]
 pub extern "C" fn pith_float_to_bits32(value: f64) -> i64 {
     (value as f32).to_bits().into()
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn pith_log_info(msg: *const i8) {
-    // SAFETY: `msg` is null or a valid null-terminated C string.
-    unsafe {
-        crate::ffi_util::with_cstr_str_or_empty(msg, |s| {
-            let stderr = std::io::stderr();
-            let mut handle = stderr.lock();
-            let _ = writeln!(handle, "[INFO] {s}");
-        })
-    };
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn pith_log_warn(msg: *const i8) {
-    // SAFETY: `msg` is null or a valid null-terminated C string.
-    unsafe {
-        crate::ffi_util::with_cstr_str_or_empty(msg, |s| {
-            let stderr = std::io::stderr();
-            let mut handle = stderr.lock();
-            let _ = writeln!(handle, "[WARN] {s}");
-        })
-    };
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn pith_log_error(msg: *const i8) {
-    // SAFETY: `msg` is null or a valid null-terminated C string.
-    unsafe {
-        crate::ffi_util::with_cstr_str_or_empty(msg, |s| {
-            let stderr = std::io::stderr();
-            let mut handle = stderr.lock();
-            let _ = writeln!(handle, "[ERROR] {s}");
-        })
-    };
 }
 
 #[cfg(test)]

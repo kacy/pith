@@ -27,7 +27,7 @@ pub(super) fn emit_bits_op(
             builder.ins().ishl(a, b)
         }
         // a 32-bit rotate turns the low half of the value and zero-extends
-        // the result, as pith_bit_rotr32 does
+        // the result
         "rotl32" | "rotr32" => {
             let low = builder.ins().ireduce(types::I32, a);
             let rotated = if op == "rotl32" {

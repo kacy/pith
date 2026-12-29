@@ -17,7 +17,7 @@ fn bogus_map() -> PithMap {
 fn invalid_map_handles_return_safe_defaults() {
     unsafe {
         let mut map = bogus_map();
-        assert_eq!(pith_map_len(bogus_map()), 0);
+        assert_eq!(pith_map_len_handle(bogus_map().ptr as i64), 0);
         assert_eq!(pith_map_len_handle(12345), 0);
         assert_eq!(pith_map_is_empty_handle(12345), 1);
         pith_map_clear(&mut map);
@@ -175,7 +175,7 @@ fn a_map_learns_its_value_kind_from_a_borrowed_store() {
         // the last release
         pith_list_release_handle(list);
         assert!(list_is_alive(list));
-        assert_eq!(pith_map_get_cstr(handle, key), list);
+        assert_eq!(pith_map_get_default_cstr(handle, key, 0), list);
 
         pith_map_release_handle(handle);
         assert!(!list_is_alive(list));
@@ -307,9 +307,9 @@ fn released_map_handles_are_rejected() {
     unsafe {
         let map = pith_map_new(0, 8, 0);
         let handle = map.ptr as i64;
-        assert_eq!(pith_map_len(map), 0);
+        assert_eq!(pith_map_len_handle(map.ptr as i64), 0);
         pith_map_release(map);
-        assert_eq!(pith_map_len(map), 0);
+        assert_eq!(pith_map_len_handle(map.ptr as i64), 0);
         assert_eq!(pith_map_len_handle(handle), 0);
         assert_eq!(pith_map_is_empty_handle(handle), 1);
         pith_map_release(map);
@@ -350,7 +350,7 @@ fn buffered_map_dies_into_the_graveyard() {
             "value was released"
         );
         assert_eq!(
-            pith_map_len(map),
+            pith_map_len_handle(map.ptr as i64),
             0,
             "magic scrubbed: handle no longer validates"
         );
@@ -591,7 +591,7 @@ fn a_borrowed_cstr_key_carries_its_length() {
         assert_eq!(pith_map_contains_cstr(map, abc), 0);
         assert_eq!(pith_map_contains_cstr(map, empty), 0);
         pith_map_insert_cstr(map, empty, 7);
-        assert_eq!(pith_map_get_cstr(map, empty), 7);
+        assert_eq!(pith_map_get_default_cstr(map, empty, 0), 7);
         assert_eq!(pith_map_len_handle(map), 2);
         pith_map_release_handle(map);
     }
@@ -620,7 +620,7 @@ fn string_key_hits_allocate_nothing_for_the_key() {
         let absent = b"user-1001-region\0".as_ptr() as *const i8;
         pith_map_insert_cstr(map, key, 1);
 
-        assert_eq!(allocations_during(|| { pith_map_get_cstr(map, key); }), 0);
+        assert_eq!(allocations_during(|| { pith_map_get_default_cstr(map, key, 0); }), 0);
         assert_eq!(
             allocations_during(|| {
                 pith_map_get_cstr_strict(map, key);
@@ -664,7 +664,7 @@ fn string_key_hits_allocate_nothing_for_the_key() {
         );
         assert_eq!(
             allocations_during(|| {
-                pith_map_get_cstr(map, absent);
+                pith_map_get_default_cstr(map, absent, 0);
             }),
             0
         );
@@ -677,7 +677,7 @@ fn string_key_hits_allocate_nothing_for_the_key() {
             }),
             0
         );
-        assert_eq!(pith_map_get_cstr(map, key), 2);
+        assert_eq!(pith_map_get_default_cstr(map, key, 0), 2);
         // a remove of a key the map holds frees, and allocates nothing
         assert_eq!(
             allocations_during(|| {
@@ -706,7 +706,7 @@ fn a_new_string_key_allocates_the_key_once() {
             }),
             1
         );
-        assert_eq!(pith_map_get_cstr(map, fresh), 5);
+        assert_eq!(pith_map_get_default_cstr(map, fresh, 0), 5);
         pith_map_release_handle(map);
     }
 }
@@ -1130,14 +1130,14 @@ fn a_map_of_wide_values_reads_its_first_word_back() {
             0x01, 0x02,
         ];
         pith_map_insert_int(&mut map, 42, wide.as_ptr(), 16);
-        assert_eq!(pith_map_len(map), 1);
+        assert_eq!(pith_map_len_handle(map.ptr as i64), 1);
         assert_eq!(
             pith_map_get_ikey(handle, 42),
             i64::from_le_bytes(wide[..8].try_into().unwrap())
         );
         // a value of the wrong size is still refused rather than stored
         pith_map_insert_int(&mut map, 43, wide.as_ptr(), 8);
-        assert_eq!(pith_map_len(map), 1);
+        assert_eq!(pith_map_len_handle(map.ptr as i64), 1);
         pith_map_release(map);
     }
 }
@@ -1151,7 +1151,7 @@ fn a_value_shorter_than_a_word_carries_none() {
         let handle = map.ptr as i64;
         let narrow: [u8; 4] = [0xde, 0xad, 0xbe, 0xef];
         pith_map_insert_int(&mut map, 7, narrow.as_ptr(), 4);
-        assert_eq!(pith_map_len(map), 1);
+        assert_eq!(pith_map_len_handle(map.ptr as i64), 1);
         assert_eq!(pith_map_get_ikey(handle, 7), 0);
         // the Optional says absent (the null pointer) rather than
         // "present, zero"
@@ -1209,7 +1209,7 @@ fn with_map_mut_and_ref_handles_self_aliasing_and_distinct_maps() {
             |_| "same",
         );
         assert_eq!(distinct, Some("distinct"));
-        assert_eq!(pith_map_len(a), 2);
+        assert_eq!(pith_map_len_handle(a.ptr as i64), 2);
         assert_eq!(pith_map_get_ikey(a.ptr as i64, 2), 20);
 
         // self-aliasing takes `on_same` with a single `&mut MapImpl`

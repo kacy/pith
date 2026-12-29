@@ -2,7 +2,7 @@
 
 use super::ops::{
     get_keyed, get_keyed_strict, get_or_insert_keyed_handle, insert_keyed_raw,
-    invalid_map_handle_exit, map_trace_enabled, null_map_key_exit, release_displaced, remove_keyed,
+    invalid_map_handle_exit, null_map_key_exit, release_displaced, remove_keyed,
 };
 use super::{
     map_magic_ok, require_key_flavor, with_cstr_key, with_map_mut_handle, with_map_ref_handle,
@@ -216,46 +216,6 @@ unsafe fn insert_cstr_inner(
             },
         );
     }
-}
-
-#[cold]
-#[inline(never)]
-fn trace_map_get(map_key: &KeyRef<'_>, v: i64) {
-    if map_trace_enabled() {
-        eprintln!("map_get {} -> {:p}", map_key.display(), v as *const i8);
-    }
-}
-
-#[inline(always)]
-fn map_get_cstr_traced(impl_ref: &MapImpl, map_key: &KeyRef<'_>) -> i64 {
-    let Some(v) = get_keyed(impl_ref, map_key) else {
-        return 0;
-    };
-    if crate::switches::any(crate::switches::MAP_TRACE) && impl_ref.val_is_heap() {
-        trace_map_get(map_key, v);
-    }
-    v
-}
-
-/// Get an i64 value by C-string key. Returns 0 if the key is not found.
-///
-/// # Safety
-/// * `map_handle` must be a valid `MapImpl` pointer cast to i64.
-/// * `key` must be a valid null-terminated C string.
-#[no_mangle]
-pub unsafe extern "C" fn pith_map_get_cstr(map_handle: i64, key: *const i8) -> i64 {
-    if key.is_null() {
-        return 0;
-    }
-
-    let run = |impl_ref: &MapImpl| {
-        require_key_flavor(impl_ref.key_type, KeyType::String, "map_get");
-        crate::perf_stats!(PERF_MAP_STRING_GETS += 1);
-        // SAFETY: `key` is non-null and a valid C string per caller contract.
-        unsafe { with_cstr_key(key, |map_key| map_get_cstr_traced(impl_ref, map_key)) }.unwrap_or(0)
-    };
-    // SAFETY: `with_map_ref_handle` validates `map_handle` before reading from it.
-    unsafe { with_map_ref_handle(map_handle, run) }.unwrap_or(0)
 }
 
 /// Get an i64 value by C-string key, wrapped in an Optional tuple. Returns

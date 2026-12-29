@@ -153,8 +153,7 @@ fuzz_target!(|data| {
                 let mut sorted = want.clone();
                 sorted.sort();
                 assert_eq!(take_list(pith_runtime::pith_list_sort_strings_copy(handle)), sorted);
-                pith_runtime::pith_list_sort_strings(handle);
-                assert_eq!(take_list(handle), sorted);
+                assert_eq!(take_list(handle), want);
             }
             3 => {
                 let s = PStr::new(input.chunk(), kind);

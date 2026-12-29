@@ -59,7 +59,7 @@ mod tests {
 
     #[test]
     fn float_abi_queries_match_runtime_functions_txt() {
-        assert_eq!(runtime_decl("to_float").map(|d| d.returns), Some(&[AbiType::F64][..]));
+        assert_eq!(runtime_decl("pith_int_to_float").map(|d| d.returns), Some(&[AbiType::F64][..]));
         assert_eq!(runtime_decl("pith_int_to_float").map(|d| d.returns), Some(&[AbiType::F64][..]));
         assert_eq!(runtime_decl("pow").map(|d| d.params), Some(&[AbiType::F64, AbiType::F64][..]));
         assert_eq!(runtime_decl("fmt_float").map(|d| d.params.get(0).copied()), Some(Some(AbiType::F64)));

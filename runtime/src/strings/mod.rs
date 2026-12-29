@@ -579,22 +579,6 @@ pub unsafe extern "C" fn pith_cstring_byte_at_strict(s: *const i8, index: i64) -
     read.unwrap_or_else(|| invalid_string_handle_exit())
 }
 
-fn trim_left_impl(slice: &[u8]) -> *mut i8 {
-    let mut start = 0usize;
-    while start < slice.len() && matches!(slice[start], b' ' | b'\t' | b'\n' | b'\r') {
-        start += 1;
-    }
-
-    crate::pith_copy_bytes_to_cstring(&slice[start..])
-}
-
-/// Trim ASCII whitespace from the left side of a C string.
-#[no_mangle]
-pub unsafe extern "C" fn pith_cstring_trim_left(s: *const i8) -> *mut i8 {
-    // SAFETY: `s` is null or a valid null-terminated C string for this call.
-    unsafe { with_cstr_bytes(s, trim_left_impl) }.unwrap_or(std::ptr::null_mut())
-}
-
 fn to_upper_impl(slice: &[u8]) -> *mut i8 {
     crate::alloc_cstring_with(slice.len(), |out| {
         for &b in slice {
@@ -631,25 +615,6 @@ fn to_lower_impl(slice: &[u8]) -> *mut i8 {
 pub unsafe extern "C" fn pith_cstring_to_lower(s: *const i8) -> *mut i8 {
     // SAFETY: `s` is null or a valid null-terminated C string for this call.
     unsafe { with_cstr_bytes(s, to_lower_impl) }.unwrap_or(std::ptr::null_mut())
-}
-
-fn reverse_impl(slice: &[u8]) -> *mut i8 {
-    crate::alloc_cstring_with(slice.len(), |out| {
-        for &b in slice.iter().rev() {
-            out.push(b);
-        }
-    })
-}
-
-/// Reverse a C string
-/// Returns newly allocated C string
-///
-/// # Safety
-/// s must be a valid null-terminated C string
-#[no_mangle]
-pub unsafe extern "C" fn pith_cstring_reverse(s: *const i8) -> *mut i8 {
-    // SAFETY: `s` is null or a valid null-terminated C string for this call.
-    unsafe { with_cstr_bytes(s, reverse_impl) }.unwrap_or(std::ptr::null_mut())
 }
 
 fn chars_impl(list: PithList, bytes: &[u8]) {

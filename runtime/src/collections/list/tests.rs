@@ -401,7 +401,7 @@ fn a_kind_insert_and_overwrite_own_one_count_each() {
         crate::pith_cstring_release(first);
 
         let second = crate::pith_copy_bytes_to_cstring(b"second");
-        pith_list_set_value_kind(list, 0, second as i64, 1);
+        pith_list_set_value_kind_strict(list, 0, second as i64, 1);
         // the displaced element loses the list's count, which was its last
         assert_eq!(crate::cstring_refcount_for_tests(first), None);
         assert_eq!(crate::cstring_refcount_for_tests(second), Some(2));

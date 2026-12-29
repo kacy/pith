@@ -433,8 +433,7 @@ fn compare_bytes(sa: &[u8], sb: &[u8]) -> i64 {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn pith_cstring_compare(a: *const i8, b: *const i8) -> i64 {
+unsafe fn compare(a: *const i8, b: *const i8) -> i64 {
     if a.is_null() && b.is_null() {
         return 0;
     }
@@ -453,41 +452,13 @@ pub unsafe extern "C" fn pith_cstring_compare(a: *const i8, b: *const i8) -> i64
 #[no_mangle]
 pub unsafe extern "C" fn pith_cstring_lt(a: *const i8, b: *const i8) -> i64 {
     // SAFETY: Preconditions forwarded from caller.
-    if unsafe { pith_cstring_compare(a, b) } < 0 {
-        1
-    } else {
-        0
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn pith_cstring_gt(a: *const i8, b: *const i8) -> i64 {
-    // SAFETY: Preconditions forwarded from caller.
-    if unsafe { pith_cstring_compare(a, b) } > 0 {
-        1
-    } else {
-        0
-    }
+    i64::from(unsafe { compare(a, b) } < 0)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn pith_cstring_lte(a: *const i8, b: *const i8) -> i64 {
     // SAFETY: Preconditions forwarded from caller.
-    if unsafe { pith_cstring_compare(a, b) } <= 0 {
-        1
-    } else {
-        0
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn pith_cstring_gte(a: *const i8, b: *const i8) -> i64 {
-    // SAFETY: Preconditions forwarded from caller.
-    if unsafe { pith_cstring_compare(a, b) } >= 0 {
-        1
-    } else {
-        0
-    }
+    i64::from(unsafe { compare(a, b) } <= 0)
 }
 
 #[no_mangle]

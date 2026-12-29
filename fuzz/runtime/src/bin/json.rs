@@ -16,7 +16,7 @@
 use std::cell::RefCell;
 
 use pith_runtime::collections::list::{pith_list_get_value, pith_list_len, pith_list_release_handle, PithList};
-use pith_runtime::collections::map::{pith_map_get_cstr, pith_map_keys_cstr, pith_map_release_handle};
+use pith_runtime::collections::map::{pith_map_get_default_cstr, pith_map_keys_cstr, pith_map_release_handle};
 use pith_runtime::json::{pith_json_fill_struct_lists, pith_json_fill_struct_nested};
 use pith_runtime::{pith_cstring_release, pith_struct_alloc, pith_struct_release, pith_struct_set_dtor};
 use pith_runtime_fuzz::{cstr_vec, fuzz_target, Input, PBytes, PStr};
@@ -207,7 +207,7 @@ unsafe fn walk_map(shapes: &[Shape], e: &Elem, handle: i64) {
     let list = PithList { ptr: keys as *mut () };
     for i in 0..pith_list_len(list) {
         let key = pith_list_get_value(list, i) as *const i8;
-        walk_elem(shapes, e, pith_map_get_cstr(handle, key));
+        walk_elem(shapes, e, pith_map_get_default_cstr(handle, key, 0));
     }
     pith_list_release_handle(keys);
 }

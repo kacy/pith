@@ -756,6 +756,10 @@ name (`RUNS_CLOSURE` in `backend/shared/pith/facts.pith`). Only names that start
 `pith_` can be in such a block, and they can't be in any other. A test in
 `runtime/src/abi.rs` compares the declarations in `std/` with the functions.
 
+Both backends write a call of one of the atomic operations (`runtime/src/atomics.rs`) as an
+instruction. A build with a sanitizer or a quarantine on Cranelift keeps the calls, because
+the thread sanitizer only knows the operations of code that it has instrumented.
+
 ## Consumer-side legacy compatibility & fast paths
 
 The consumer keeps only minimal backward-compatibility handling for legacy IR

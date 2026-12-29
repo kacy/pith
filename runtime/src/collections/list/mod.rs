@@ -401,6 +401,18 @@ pub(super) fn take_elements_for_release(impl_ref: &mut ListImpl) -> (ListTypeTag
     }
 }
 
+/// Release the strings a list held.
+///
+/// # Safety
+/// Every handle in `elems` must hold one string count.
+unsafe fn release_strings(elems: &[i64]) {
+    crate::perf_count(&crate::PERF_LIST_CASCADE_RELEASES, elems.len());
+    for &raw in elems {
+        // SAFETY: Precondition forwarded; the release skips a null handle.
+        unsafe { crate::pith_cstring_release(raw as *const i8) };
+    }
+}
+
 /// Release elements previously detached by `take_elements_for_release`.
 ///
 /// # Safety
@@ -411,13 +423,8 @@ pub(super) unsafe fn release_taken_elements(tag: ListTypeTag, elems: Vec<i64>) {
         return;
     }
     if matches!(tag, ListTypeTag::String) {
-        crate::perf_count(&crate::PERF_LIST_CASCADE_RELEASES, elems.len());
-        for &raw in &elems {
-            if raw != 0 {
-                // SAFETY: List owned one cstring count per element.
-                unsafe { crate::pith_cstring_release(raw as *const i8) };
-            }
-        }
+        // SAFETY: List owned one cstring count per element.
+        unsafe { release_strings(&elems) };
         crate::runtime_core::pool::list_buf_pool_return(elems);
         return;
     }

@@ -445,11 +445,12 @@ test "what the backend does not know is an error":
     assert(is_refused(ir.replace("lt 4 2 3", "call 9 pair int 0; lt 4 2 3") + pair))
 
 test "a split program defines each function and literal once":
-    mut ir := "string 1 \"text\"; global shared 0; "
+    long := "a text of more than 16 bytes"
+    mut ir := "string 1 \"text\"; string 2 \"{long}\"; global shared 0; "
     for i in 0..6:
-        last := "strref 2 1; call 3 pith_cstring_release void 1 2; "
-        next := if i == 5: last else: "call 2 f{i + 1} int 1 1; "
-        ir = ir + "func f{i} 1 int; param a word; load 1 a; store shared 1; {next}ret 1; endfunc; "
+        texts := "strref 2 1; store shared 2; strref 3 2; store shared 3; "
+        next := if i == 5: "" else: "call 4 f{i + 1} int 1 1; "
+        ir = ir + "func f{i} 1 int; param a word; load 1 a; store shared 1; {texts}{next}ret 1; endfunc; "
     writer := modules_of("{ir}func main 0 int; iconst 1 0; call 2 f0 int 1 1; ret 2; endfunc; ", {"shards": 3})!
     assert(writer.modules.len() > 1)
     mut text := ""
@@ -460,8 +461,11 @@ test "a split program defines each function and literal once":
         # a copy made for inlining is marked, and leaves no code behind
         own := lines.filter(fn(line: String) => line.starts_with("define ") and line.contains(name))
         assert_eq(count_where(own, fn(line: String) => not line.contains("available_externally")), 1)
-    for name in ["@\"s.1\" = ", "@\"g.shared\" = "]:
+    for name in ["@\"s.1\" = ", "@\"s.2\" = ", "@\"g.shared\" = "]:
         assert_eq(count_where(lines, fn(line: String) => line.starts_with(name) and not line.contains("external")), 1)
+    # other modules see what a short literal holds
+    assert(has_line(text, ["@\"s.1\" = available_externally hidden constant", "c\"text\\00\""]))
+    assert(has_line(text, ["@\"s.2\" = external hidden constant"]))
 
 # the metadata of the source line that the first line of `f` with `code` is on.
 fn place_of(text: String, f: String, code: String) -> (String, String)!:

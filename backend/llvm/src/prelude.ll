@@ -618,6 +618,105 @@ s:
 }
 declare i32 @llvm.cttz.i32(i32, i1 immarg)
 
+; the top bit of the first byte in a word that json escapes, and maybe of bytes after it.
+; see `json_escapes` in the runtime.
+define internal i64 @pith.json_escapes(i64 %w) alwaysinline nounwind {
+  %control = sub i64 %w, 2314885530818453536
+  %q0 = xor i64 %w, 2459565876494606882
+  %quote = sub i64 %q0, 72340172838076673
+  %b0 = xor i64 %w, 6655295901103053916
+  %backslash = sub i64 %b0, 72340172838076673
+  %a0 = or i64 %control, %quote
+  %a1 = or i64 %a0, %backslash
+  %ascii = xor i64 %w, -1
+  %a2 = and i64 %a1, %ascii
+  %r = and i64 %a2, -9187201950435737472
+  ret i64 %r
+}
+; a text as json writes it. a key is mostly a literal of 1 to 16 bytes, once the functions
+; that pass it on are inlined. then llvm knows the text, that nothing in it is escaped, and
+; all else below but the stores. `llvm.objectsize` finds such a literal: it gives -1 for a
+; text that llvm doesn't know, which the runtime writes.
+define internal i64 @pith.buffer_write_json_text(i64 %h, i64 %s, i64 %lead, i64 %lead_n, i64 %trail, i64 %trail_n) alwaysinline nounwind {
+  %t = inttoptr i64 %s to ptr
+  %size = call i64 @llvm.objectsize.i64.p0(ptr %t, i1 false, i1 true, i1 false)
+  %known = icmp ule i64 %size, 24
+  br i1 %known, label %k, label %s0
+k:
+  %mp = getelementptr i8, ptr %t, i64 -16
+  %m = load i32, ptr %mp, align 4, !tbaa !26
+  %mok = icmp eq i32 %m, {CSTRING_STATIC_MAGIC}
+  %np = getelementptr i8, ptr %t, i64 -8
+  %n = load i64, ptr %np, align 8, !tbaa !26
+  %short = icmp ule i64 %n, 16
+  %some = icmp ne i64 %n, 0
+  %within = icmp ult i64 %n, %size
+  %n_ok0 = and i1 %short, %some
+  %n_ok = and i1 %n_ok0, %within
+  %head_ok = and i1 %mok, %n_ok
+  br i1 %head_ok, label %t0, label %s0
+t0:
+  ; the last 8 bytes of the text, or all of it, which follows the length in its header
+  %past = sub i64 %n, 8
+  %is_word = icmp uge i64 %n, 8
+  %last = getelementptr i8, ptr %t, i64 %past
+  %w1 = load i64, ptr %last, align 1, !tbaa !26
+  %bits = shl i64 %n, 3
+  %pad0 = sub i64 64, %bits
+  %pad = select i1 %is_word, i64 0, i64 %pad0
+  %tail = lshr i64 %w1, %pad
+  %first = select i1 %is_word, ptr %t, ptr %last
+  %w0 = load i64, ptr %first, align 1, !tbaa !26
+  %head = lshr i64 %w0, %pad
+  ; what fills up a short word is not escaped
+  %fill0 = shl i64 -1, %bits
+  %fill = select i1 %is_word, i64 0, i64 %fill0
+  %head1 = or i64 %head, %fill
+  %tail1 = or i64 %tail, %fill
+  %x0 = call i64 @pith.json_escapes(i64 %head1)
+  %x1 = call i64 @pith.json_escapes(i64 %tail1)
+  %x = or i64 %x0, %x1
+  %plain = icmp eq i64 %x, 0
+  %lead_ok = icmp ule i64 %lead_n, 8
+  %trail_ok = icmp ule i64 %trail_n, 8
+  %k1 = and i1 %plain, %lead_ok
+  %k2 = and i1 %k1, %trail_ok
+  br i1 %k2, label %a, label %s0
+a:
+  %ok = call i1 @pith.is_buffer(i64 %h)
+  br i1 %ok, label %f, label %s0, !prof !9
+f:
+  %p = inttoptr i64 %h to ptr
+  %lp = getelementptr i8, ptr %p, i64 {BUF_LEN}
+  %from = load i64, ptr %lp, align 8, !tbaa !18
+  %cp = getelementptr i8, ptr %p, i64 {BUF_CAP}
+  %c = load i64, ptr %cp, align 8, !tbaa !18
+  %spare = sub i64 %c, %from
+  %room = icmp uge i64 %spare, 32
+  br i1 %room, label %w, label %s0, !prof !9
+w:
+  %dp = getelementptr i8, ptr %p, i64 {BUF_PTR}
+  %d = load ptr, ptr %dp, align 8, !tbaa !18
+  %e = getelementptr inbounds i8, ptr %d, i64 %from
+  store i64 %lead, ptr %e, align 1, !tbaa !2
+  %to = getelementptr inbounds i8, ptr %e, i64 %lead_n
+  store i64 %head, ptr %to, align 1, !tbaa !2
+  %tail_at = select i1 %is_word, i64 %past, i64 0
+  %to2 = getelementptr inbounds i8, ptr %to, i64 %tail_at
+  store i64 %tail, ptr %to2, align 1, !tbaa !2
+  %to3 = getelementptr inbounds i8, ptr %to, i64 %n
+  store i64 %trail, ptr %to3, align 1, !tbaa !2
+  %end = add i64 %n, %trail_n
+  %written = add i64 %lead_n, %end
+  %len = add i64 %from, %written
+  store i64 %len, ptr %lp, align 8, !tbaa !18
+  ret i64 %written
+s0:
+  %r = call i64 @pith_byte_buffer_write_json_text(i64 %h, i64 %s, i64 %lead, i64 %lead_n, i64 %trail, i64 %trail_n), !tbaa !21
+  ret i64 %r
+}
+declare i64 @llvm.objectsize.i64.p0(ptr, i1 immarg, i1 immarg, i1 immarg)
+
 ; the same for a string, which grows in place only while its variable is being
 ; set. one without a header is measured by the zero byte at its end.
 define internal {ptr, i64} @pith.str_view(i64 %s) alwaysinline nounwind {

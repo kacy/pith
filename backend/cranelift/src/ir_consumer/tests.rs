@@ -1318,6 +1318,15 @@ endfunc
 }
 
 fn compile_test_fn(params: &[&str], body: &[&str]) -> cranelift::codegen::ir::Function {
+    compile_test_fn_with(params, body, false).0
+}
+
+/// Also gives the number of the function that a poll calls.
+fn compile_test_fn_with(
+    params: &[&str],
+    body: &[&str],
+    has_polls: bool,
+) -> (cranelift::codegen::ir::Function, u32) {
     let mut codegen = crate::create_codegen().expect("codegen");
     let runtime_funcs = crate::declare_runtime_functions(&mut codegen.module).expect("runtime");
     let empty_funcs = HashMap::new();
@@ -1335,6 +1344,12 @@ fn compile_test_fn(params: &[&str], body: &[&str]) -> cranelift::codegen::ir::Fu
             )
             .expect("declare PITH_INVALID_HANDLE_SENTINEL"),
     );
+    let preempt_flag = has_polls.then(|| {
+        codegen
+            .module
+            .declare_data("PITH_PREEMPT_REQUESTED", Linkage::Import, false, false)
+            .expect("declare PITH_PREEMPT_REQUESTED")
+    });
     let mctx = ModuleCtx {
         runtime_funcs: &runtime_funcs,
         declared_funcs: &empty_funcs,
@@ -1343,7 +1358,7 @@ fn compile_test_fn(params: &[&str], body: &[&str]) -> cranelift::codegen::ir::Fu
         struct_names: &empty_structs,
         global_data: &empty_globals,
         str_globals: &[],
-        preempt_flag: None,
+        preempt_flag,
         runtime_switches: None,
         invalid_sentinel,
         overflow_traps_data: None,
@@ -1353,7 +1368,7 @@ fn compile_test_fn(params: &[&str], body: &[&str]) -> cranelift::codegen::ir::Fu
         fast_paths: true,
     };
     let param_names: Vec<String> = params.iter().map(|s| s.to_string()).collect();
-    compile_ir_function(
+    let func = compile_ir_function(
         &mut codegen,
         &mctx,
         "test_fn",
@@ -1361,7 +1376,106 @@ fn compile_test_fn(params: &[&str], body: &[&str]) -> cranelift::codegen::ir::Fu
         &param_names,
         body,
     )
-    .expect("compile_test_fn")
+    .expect("compile_test_fn");
+    (func, runtime_funcs["pith_green_maybe_yield"].as_u32())
+}
+
+/// How many loops are around each poll in loops nested in each other. Each loop has the
+/// lines that put its start in register 1, and the line that puts its bound in register
+/// 2. `pass` is what the innermost does.
+fn poll_depths(loops: &[(&str, &str)], pass: &[&str]) -> Vec<usize> {
+    use cranelift::codegen::ir::Opcode;
+    use cranelift::codegen::{
+        dominator_tree::DominatorTree, flowgraph::ControlFlowGraph, loop_analysis::LoopAnalysis,
+    };
+    let mut body = Vec::new();
+    for (n, (start, bound)) in loops.iter().enumerate() {
+        body.extend(start.split("; ").map(str::to_string));
+        body.extend([
+            format!("store i{n} 1"),
+            format!("label L{n}"),
+            format!("load 1 i{n}"),
+            bound.to_string(),
+            "lt 3 1 2".to_string(),
+            format!("brif 3 B{n} E{n}"),
+            format!("label B{n}"),
+        ]);
+    }
+    body.extend(pass.iter().map(|line| line.to_string()));
+    for n in (0..loops.len()).rev() {
+        body.extend([
+            format!("load 4 i{n}"),
+            "iconst 5 1".to_string(),
+            "addnsw 6 4 5".to_string(),
+            format!("store i{n} 6"),
+            format!("jmp L{n}"),
+            format!("label E{n}"),
+        ]);
+    }
+    body.push("ret 0".to_string());
+    let body: Vec<&str> = body.iter().map(String::as_str).collect();
+    let (mut func, yield_idx) = compile_test_fn_with(&["n"], &body, true);
+    super::post_passes::loop_poll::batch_loop_polls(&mut func, yield_idx);
+    let flags = cranelift::codegen::settings::Flags::new(cranelift::codegen::settings::builder());
+    cranelift::codegen::verify_function(&func, &flags).expect("the function is valid");
+
+    let cfg = ControlFlowGraph::with_function(&func);
+    let domtree = DominatorTree::with_function(&func, &cfg);
+    let mut analysis = LoopAnalysis::new();
+    analysis.compute(&func, &cfg, &domtree);
+    // the only memory they read is the doorbell
+    let has_poll = |&block: &cranelift::prelude::Block| {
+        let mut insts = func.layout.block_insts(block);
+        insts.any(|inst| func.dfg.insts[inst].opcode() == Opcode::Load)
+    };
+    let around = |block| {
+        let inner = analysis.innermost_loop(block);
+        std::iter::successors(inner, |&lp| analysis.loop_parent(lp)).count()
+    };
+    let mut depths: Vec<usize> = func.layout.blocks().filter(has_poll).map(around).collect();
+    depths.sort_unstable();
+    depths
+}
+
+const ZERO: &str = "iconst 1 0";
+const TO_N: (&str, &str) = (ZERO, "load 2 n");
+const TO_4: (&str, &str) = (ZERO, "iconst 2 4");
+const TO_64: (&str, &str) = (ZERO, "iconst 2 64");
+
+#[test]
+fn a_loop_with_few_passes_polls_once_ahead() {
+    for bound in ["iconst 2 0", "iconst 2 4", "iconst 2 64"] {
+        assert_eq!(poll_depths(&[(ZERO, bound)], &[]), [0], "{bound}");
+    }
+    assert_eq!(poll_depths(&[TO_4, TO_4, TO_4], &[]), [0]);
+    // a triangle starts from the counter of the loop around it
+    let after = "load 7 i0; iconst 8 1; add 1 7 8";
+    assert_eq!(poll_depths(&[TO_4, (after, "iconst 2 4")], &[]), [0]);
+}
+
+#[test]
+fn a_loop_that_may_take_long_polls_in_its_passes() {
+    // one pass too many, or from a start that may be far below zero
+    for lp in [
+        (ZERO, "iconst 2 65"),
+        TO_N,
+        ("iconst 1 -9000000000000000000", "iconst 2 4"),
+        ("load 1 n", "iconst 2 4"),
+    ] {
+        assert_eq!(poll_depths(&[lp], &[]), [1], "{lp:?}");
+    }
+    // few passes that call something
+    assert_eq!(poll_depths(&[TO_4], &["call 9 time int 0"]), [1]);
+    // few passes at each level, and too much in all
+    let polls = poll_depths(&[TO_64, TO_64, TO_64], &[]);
+    assert!(polls.contains(&1) && polls.contains(&2), "{polls:?}");
+}
+
+#[test]
+fn a_short_loop_leaves_the_poll_to_the_loop_around_it() {
+    assert_eq!(poll_depths(&[TO_N, TO_4], &[]), [1]);
+    // a pass of the outer loop could hold many of the longer ones
+    assert_eq!(poll_depths(&[TO_N, TO_64], &["load 9 i1", "store t 9"]), [1, 1]);
 }
 
 #[test]
@@ -1451,6 +1565,21 @@ fn runtime_calls_are_marked_colocated() {
         runtime_decls.iter().all(|l| l.contains("colocated")),
         "runtime FuncRefs from cached_func_ref must be colocated:\n{clif}"
     );
+}
+
+#[test]
+fn conversions_between_a_float_and_its_bits_call_nothing() {
+    for name in ["float_from_bits", "pith_float_from_bits32"] {
+        let back = name.replace("from", "to");
+        let body = [
+            "load 1 x",
+            &format!("call 2 {name} float 1 1"),
+            &format!("call 3 {back} int 1 2"),
+            "ret 3",
+        ];
+        let clif = compile_test_fn(&["x"], &body).display().to_string();
+        assert!(!clif.contains("call "), "{name} and {back} are moves:\n{clif}");
+    }
 }
 
 #[test]

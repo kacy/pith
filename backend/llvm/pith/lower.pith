@@ -137,6 +137,18 @@ impl Lowering:
         self.line = line
         if let loop = self.counted.get(header):
             self.outer_loop(loop)
+        elif self.polls_ahead(header):
+            if not self.is_terminated:
+                self.statement("br label %\"O.{header}\"")
+            self.block_label("O", header)
+            self.statement("call void @pith.safepoint()")
+            self.is_terminated = false
+
+    ## whether a label starts a small loop that polls once ahead.
+    fn polls_ahead(header: String) -> Bool:
+        if let loop = self.small.get(header):
+            return loop.polls_ahead
+        return false
 
     ## the outer loop around a counted loop: poll, then run a batch, in an unchecked
     ## copy when nothing in the batch can overflow.
@@ -211,6 +223,8 @@ impl Lowering:
                 return "\"{copy.kind}.{label}\""
         if let loop = self.counted.get(label):
             return if loop.is_early and not loop.lines.contains(self.line): "\"L.{label}\"" else: "\"O.{label}\""
+        if self.polls_ahead(label) and not self.small[label].loop.lines.contains(self.line):
+            return "\"O.{label}\""
         return "\"L.{label}\""
 
     ## poll ahead of a jump that goes back.
@@ -235,7 +249,12 @@ impl Lowering:
             if self.loop_copy != none or self.seen.contains(label):
                 self.next_pass(loop)
                 return
-        self.safepoint(label, label)
+        if self.small.contains_key(label) and self.seen.contains(label):
+            # only the passes from zero on are few
+            counter := self.load_variable(self.small[label].loop.counter)
+            self.statement("call void @pith.safepoint_if(i1 {self.instruction("icmp slt i64 {counter}, 0")})")
+        else:
+            self.safepoint(label, label)
         self.statement("br label %{self.block(label)}")
         self.is_terminated = true
 

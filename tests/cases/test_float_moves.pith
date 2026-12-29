@@ -1,0 +1,49 @@
+# the conversions between a float and its bits are moves, so no bit changes: not the
+# payload of a nan, a nan that signals, or the sign of zero. each pattern goes through
+# a register, a function, a list and raw memory.
+
+extern "c":
+    fn malloc(size: Int) -> Pointer
+    fn free(memory: Pointer)
+
+# zero, -0.0, the least and greatest numbers, both infinities, and nans that are quiet
+# or signal, with payloads and with either sign
+WORDS := [
+    0, -9223372036854775808, 1, 9218868437227405311, 9218868437227405312, -4503599627370496,
+    9221120237041090560, 9221120237041090561, 9218868437227405313, -2251799813685247, -4503599627370494, -1
+]
+
+# the same as the bits of a C float, but for a nan that signals: the conversion to a
+# Float can make that one quiet, as the processor does
+HALVES := [0, 2147483648, 1, 2139095039, 2139095040, 4286578688, 2143289344, 2143289345, 4290772993, 4294967295]
+
+fn passed(value: Float) -> Float:
+    return value
+
+fn main():
+    # constants, which the compiler can work out itself
+    print("{float_to_bits(float_from_bits(9221120237041090561))} {float_to_bits(float_from_bits(9218868437227405313))}")
+    floats := WORDS.map(fn(word: Int) => float_from_bits(word))
+    memory := unsafe malloc(16)
+    mut changed := 0
+    for word, i in WORDS:
+        value := float_from_bits(word)
+        unsafe memory.store[Float](value)
+        stored := unsafe memory.load[Int]()
+        unsafe memory.store[Int](word, 8)
+        loaded := unsafe memory.load[Float](8)
+        for seen in [float_to_bits(value), float_to_bits(passed(value)), float_to_bits(floats[i]), stored, float_to_bits(loaded)]:
+            if seen != word:
+                changed += 1
+                print("{word} became {seen}")
+    print("{WORDS.len()} floats, {changed} changed")
+    for half in HALVES:
+        unsafe memory.store[UInt32](UInt32(half))
+        value := unsafe memory.load[Float32]()
+        unsafe memory.store[Float32](value, 8)
+        print("{half} {float_to_bits(value)} {unsafe memory.load[UInt32](8)}")
+    unsafe memory.store[Float32](0.1)
+    print("{unsafe memory.load[UInt32]()} {unsafe memory.load[Float32]()}")
+    unsafe memory.store[Float32](1e300)
+    print("{unsafe memory.load[UInt32]()}")
+    unsafe free(memory)

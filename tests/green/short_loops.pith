@@ -1,0 +1,48 @@
+# a loop with a few passes has no safe-point of its own, and a task that runs nothing
+# but such loops must still let others in.
+#
+# each task spins until the task spawned last has run, and gives up after some
+# seconds. with one worker that task gets its turn only when every spinner can be
+# interrupted, and then each of them says true. `spin` calls itself instead of
+# looping, so that only the loops in `work` can have a safe-point:
+#
+# - "square" has loops with a constant number of passes and nothing else
+# - "cube" has loops that are short one by one and long together
+# - "rise" has a loop up to a small constant from far below zero
+
+fn work(kind: String) -> Int:
+    mut sum := 1
+    if kind == "square":
+        for i in 0..8:
+            for j in 0..8:
+                sum = bit_xor(sum + i, sum * 3 % 1000 + j)
+    elif kind == "cube":
+        for i in 0..64:
+            for j in 0..64:
+                for k in 0..64:
+                    for l in 0..64:
+                        sum = bit_xor(sum + i + j, k + l)
+    else:
+        mut i := -20000000
+        while i < 4:
+            sum = bit_xor(sum + i, sum % 1000)
+            i = i + 1
+    return sum
+
+fn spin(kind: String, others: AtomicInt, depth: Int) -> Bool:
+    if others.load() == 1:
+        return true
+    if depth == 0 or work(kind) == 0:
+        return false
+    return spin(kind, others, depth - 1) or spin(kind, others, depth - 1)
+
+fn arrive(others: AtomicInt):
+    others.store(1)
+
+fn main():
+    others := AtomicInt(0)
+    square := spawn spin("square", others, 24)
+    cube := spawn spin("cube", others, 6)
+    rise := spawn spin("rise", others, 6)
+    spawn arrive(others)
+    print("square {await square}, cube {await cube}, rise {await rise}")

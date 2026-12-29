@@ -516,6 +516,14 @@ fn ir_emit_field_default(sname: String, tid: Int, field_name: String, default_id
                 return r
     return ir_emit_holder_value_with(default_idx, ir_ctor_field_type_name(sname, tid, field_name), ir_ctor_field_inner_type_name(sname, tid, field_name), hooks)
 
+## the default of a field, with a count for the struct that gets it.
+pub fn ir_emit_owned_field_default(sname: String, tid: Int, field_name: String, default_idx: Int, hooks: IrEmitHooks) -> Int:
+    value := ir_emit_field_default(sname, tid, field_name, default_idx, hooks)
+    kind := ir_rc_kind(ir_ctor_field_type_name(sname, tid, field_name))
+    if kind != "" and kind != "tuple" and ir_expr_is_borrowed(default_idx):
+        ir_rc_retain_reg(value, kind)
+    return value
+
 # emit a struct built with named fields (`Point(x: 3, y: 4)`). fields can be
 # given in any order and any defaulted field may be omitted, so we walk the
 # struct's declaration order and pull each field's value by name, falling back
@@ -572,10 +580,8 @@ fn ir_emit_struct_named_init(sname: String, arg_nodes: List[Int], tid: Int, hook
         else:
             default_idx := ir_struct_field_default_node(sname, field_name)
             if default_idx >= 0:
-                dr := ir_emit_field_default(sname, tid, field_name, default_idx, hooks)
+                dr := ir_emit_owned_field_default(sname, tid, field_name, default_idx, hooks)
                 def_field_kind := ir_rc_kind(field_type)
-                if def_field_kind.len() > 0 and def_field_kind != "tuple" and ir_expr_is_borrowed(default_idx):
-                    ir_rc_retain_reg(dr, def_field_kind)
                 inflight = inflight + ir_inflight_field_value(dr, def_field_kind, ir_ctor_field_inner_type_name(sname, tid, field_name) != "")
                 field_regs.push(dr)
             else:
@@ -626,10 +632,8 @@ pub fn ir_emit_struct_positional_init(sname: String, arg_nodes: List[Int], tid: 
                 field_regs.push(ir_zero_reg())
         elif default_idx >= 0:
             ftype := ir_ctor_field_type_name(sname, tid, field_name)
-            dr := ir_emit_field_default(sname, tid, field_name, default_idx, hooks)
+            dr := ir_emit_owned_field_default(sname, tid, field_name, default_idx, hooks)
             def_field_kind := ir_rc_kind(ftype)
-            if def_field_kind.len() > 0 and def_field_kind != "tuple" and ir_expr_is_borrowed(default_idx):
-                ir_rc_retain_reg(dr, def_field_kind)
             inflight = inflight + ir_inflight_field_value(dr, def_field_kind, ir_ctor_field_inner_type_name(sname, tid, field_name) != "")
             field_regs.push(dr)
         else:

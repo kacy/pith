@@ -166,21 +166,6 @@ fn ir_is_decode_call_node(node: Node) -> Bool:
     base := get_node(callee.children[0])
     return base.kind == "field_access" and (base.value == "decode" or base.value == "decode_text")
 
-# every typed decode call under root_idx, cached across module emissions.
-# treat the returned list as read-only.
-pub fn ir_cached_decode_call_nodes(root_idx: Int) -> List[Int]:
-    if ir_decode_call_cache.contains_key(root_idx):
-        return ir_decode_call_cache[root_idx]
-    mut decode_calls: List[Int] := []
-    mut stack: List[Int] := [root_idx]
-    while let current = stack.pop():
-        node := get_node(current)
-        if ir_is_decode_call_node(node):
-            decode_calls.push(current)
-        stack.extend(node.children)
-    ir_decode_call_cache.insert(root_idx, decode_calls)
-    return decode_calls
-
 # the top-level declarations of a module, with any `pub` wrapper stripped.
 # cached per root; treat the returned list as read-only.
 pub fn ir_root_items(root_idx: Int) -> List[Int]:

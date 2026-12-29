@@ -16,22 +16,25 @@ use crate::collections::list::{
 use crate::collections::{store_with_barrier, StoreBarrier};
 use crate::runtime_core::optional_from;
 
-/// Store `value` under a key given as bytes, with `pith_map_insert_cstr`'s
-/// contract when `takes_caller_count` is false and `pith_map_insert_cstr_owned`'s
-/// when it is true: a heap value is retained or its caller's count taken,
-/// and whatever the key displaced is released. For a caller holding key
-/// bytes that are not a C string, such as the json filler, which reads a
-/// key straight out of the document.
+/// Insert a value under the string key that the `key_len` bytes at `key` spell.
+/// The readers of `json.decode` use it, whose keys are pieces of the document.
+/// The map takes the caller's count of a value on the heap, whose kind
+/// `val_tag` names, and learns that kind if it is empty.
 ///
 /// # Safety
-/// `map_handle` must be a live string-keyed map; `value` must be of the
-/// map's value kind.
-pub(crate) unsafe fn insert_bytes_key(
+/// `map_handle` must be a live string-keyed map without values of another kind,
+/// the bytes must be readable, and `value` must be of the kind `val_tag`.
+#[no_mangle]
+pub unsafe extern "C" fn pith_map_insert_span(
     map_handle: i64,
-    key: &[u8],
+    key: *const u8,
+    key_len: i64,
     value: i64,
-    takes_caller_count: bool,
+    val_tag: i64,
 ) {
+    // SAFETY: The caller guarantees that the key's bytes are readable.
+    let key = unsafe { std::slice::from_raw_parts(key, key_len as usize) };
+    let tag = element_tag_from_code(val_tag as i32);
     // SAFETY: `store_with_barrier` validates magic, runs the barrier outside `&mut`, and releases displaced.
     unsafe {
         store_with_barrier::<MapImpl, ()>(
@@ -39,11 +42,12 @@ pub(crate) unsafe fn insert_bytes_key(
             value,
             |impl_mut| {
                 require_key_flavor(impl_mut.key_type, KeyType::String, "map_insert");
+                impl_mut.adopt_value_tag(tag);
                 Some(StoreBarrier::new(
                     impl_mut.val_tag,
                     ListTypeTag::Primitive,
                     impl_mut.is_shared(),
-                    takes_caller_count,
+                    tag != ListTypeTag::Primitive,
                 ))
             },
             |impl_mut| ((), insert_keyed_raw(impl_mut, &KeyRef::Str(key), value)),

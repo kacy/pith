@@ -30,13 +30,6 @@ pub struct IrEmitHooks:
     pub emit_block: fn(Int, Int) -> Int
     pub emit_ret: fn(Int)
 
-## callbacks handed to decode lowering for expressions, target-typed values,
-## and function default returns.
-pub struct IrDecodeHooks:
-    pub emit_expr: fn(Int) -> Int
-    pub emit_value_for_target: fn(Int, String) -> Int
-    pub emit_default_ret: fn() -> Int
-
 # ===========================================================================
 # Tier 1 — Build-level config & cross-module persistent registries
 # ===========================================================================
@@ -202,6 +195,10 @@ pub mut ir_local_func_names: Map[String, String] := {}
 pub mut ir_import_renames: Map[String, String] := {}
 ## module alias name -> resolved dotted module path.
 pub mut ir_module_aliases: Map[String, String] := {}
+## the two tables of the module that is being emitted. a body of another module replaces
+## the two above.
+pub mut ir_own_import_renames: Map[String, String] := {}
+pub mut ir_own_module_aliases: Map[String, String] := {}
 ## "module.fn" -> true for every function declared by preloaded imports.
 pub mut ir_import_declared_functions: Map[String, Bool] := {}
 ## "module.global" -> true for every global declared by preloaded imports.
@@ -546,14 +543,6 @@ pub mut ir_tail_match_node := -1
 
 ## global kinds seeded at function entry, used to filter `mark kind` lines.
 pub mut ir_count_marks_seeded: Map[String, String] := {}
-## registers collected for the most recent decode call's arguments.
-pub mut ir_decode_last_args: List[Int] := []
-## held decoded field registers released on a subsequent field failure.
-pub mut ir_decode_partial_regs: List[Int] := []
-## RC kinds parallel to ir_decode_partial_regs.
-pub mut ir_decode_partial_kinds: List[String] := []
-## floor index in ir_decode_partial_regs for the active struct decode.
-pub mut ir_decode_partial_floor := 0
 
 # ===========================================================================
 # Atomic nested-function frame snapshot (lambdas, spawn wrappers, fn-values)
@@ -637,9 +626,6 @@ pub struct IrFuncFrame:
     pub match_hoisted_tag_reg: Int
     pub tail_match_node: Int
     pub count_marks_seeded: Map[String, String]
-    pub decode_partial_regs: List[Int]
-    pub decode_partial_kinds: List[String]
-    pub decode_partial_floor: Int
     pub current_func_display_name: String
 
 ## reset the per-function body globals shared by ir_enter_nested_func and
@@ -717,9 +703,6 @@ fn ir_reset_func_body_globals():
     ir_match_hoisted_tag_subj = -1
     ir_match_hoisted_tag_reg = -1
     ir_tail_match_node = -1
-    ir_decode_partial_regs = []
-    ir_decode_partial_kinds = []
-    ir_decode_partial_floor = 0
 
 ## save the entire active function frame and initialize a clean nested frame
 ## (for a lambda body, spawn wrapper, or named function-value wrapper).
@@ -800,9 +783,6 @@ pub fn ir_enter_nested_func() -> IrFuncFrame:
         ir_match_hoisted_tag_reg,
         ir_tail_match_node,
         ir_count_marks_seeded,
-        ir_decode_partial_regs,
-        ir_decode_partial_kinds,
-        ir_decode_partial_floor,
         ir_current_func_display_name
     )
     ir_builder_reset_function()
@@ -892,9 +872,6 @@ pub fn ir_leave_nested_func(saved: IrFuncFrame):
     ir_match_hoisted_tag_reg = saved.match_hoisted_tag_reg
     ir_tail_match_node = saved.tail_match_node
     ir_count_marks_seeded = saved.count_marks_seeded
-    ir_decode_partial_regs = saved.decode_partial_regs
-    ir_decode_partial_kinds = saved.decode_partial_kinds
-    ir_decode_partial_floor = saved.decode_partial_floor
     ir_current_func_display_name = saved.current_func_display_name
 
 # ===========================================================================
@@ -1037,7 +1014,6 @@ pub fn ir_reset_func_frame(ret_type: String):
     ir_last_lambda_symbol = ""
     ir_lambda_on_stack = false
     ir_lambda_borrows_captures = false
-    ir_decode_last_args = []
     ir_seed_global_types()
     if ir_count_marks:
         ir_count_marks_seeded = ir_var_types.copy()
@@ -1206,26 +1182,6 @@ pub fn ir_defer_loop_enter():
 pub fn ir_defer_loop_exit():
     ir_defer_loop_base_stack.pop()
     ir_inflight_loop_base_stack.pop()
-
-## hold a decoded field register until its owning struct is allocated.
-pub fn ir_decode_partial_push(r: Int, kind: String):
-    if kind.len() == 0:
-        return
-    ir_decode_partial_regs.push(r)
-    ir_decode_partial_kinds.push(kind)
-
-## begin holding decoded field values for one struct decode; return previous floor.
-pub fn ir_decode_partial_begin() -> Int:
-    saved := ir_decode_partial_floor
-    ir_decode_partial_floor = ir_decode_partial_regs.len()
-    return saved
-
-## commit held decoded values into their struct and restore the outer floor.
-pub fn ir_decode_partial_end(saved: Int):
-    while ir_decode_partial_regs.len() > ir_decode_partial_floor:
-        ir_decode_partial_regs.pop()
-        ir_decode_partial_kinds.pop()
-    ir_decode_partial_floor = saved
 
 ## ask the next match expression to pin its subject in `slot` under RC `kind`.
 pub fn ir_set_match_pin(slot: String, kind: String):

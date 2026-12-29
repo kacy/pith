@@ -1,0 +1,848 @@
+# ir_json_read_emit.pith: the readers that json.decode[T] gets for T.
+#
+# std.json declares decode[T], read_object[T], read_array[T] and read_members[T], and this
+# module writes their bodies. the last three read one object or array at an index of the
+# input into an empty struct, list or map, and return the index after it. a struct
+# with a struct in it calls the reader of the inner one, and so do lists and maps, so a type
+# is read by as many functions as it has parts.
+#
+# a reader takes the documents that decode, and answers -1 for every other one, whatever is
+# wrong with it. decode then reads the document again through nodes, which gives the
+# error. so a reader may also refuse what it could read with more code: a key that repeats,
+# a field name written with an escape, and the deepest nesting that json.parse takes.
+#
+# whatever a reader builds goes into its target before it's filled, so the release of the
+# root frees everything when a reader stops. a type with a `Drop` in it isn't read here, as
+# that would run on a value that isn't complete.
+#
+# the input is read through its data pointer with unchecked loads, and every index is
+# compared with the length first. a string is scanned eight bytes at a time. one with an
+# escape or a byte past ascii in it goes to std.json.
+#
+# a reader guesses that the next key is the field after the last one, because an encoder
+# writes keys in the order of the declaration. it compares the bytes with `"<name>"`, a word
+# at a time, and scans the key only if they differ.
+#
+# the code for a value exists once for each kind of field, with the field's slot in a
+# variable. a copy per field made structs with twenty fields 38% slower.
+
+from types import TypeInfo, get_type_info
+from ir_builder import ir_emit, ir_reg, ir_label
+from ir_state import ir_active_generic_module_path, ir_var_types
+from ir_types import ir_struct_drop_symbol, ir_struct_field_default_node, ir_type_from_tid
+from ir_symbols import ir_queue_generic_specialization_for_tids, ir_resolve_generic_module_call_name
+from ir_primitives import ir_emit_call0, ir_emit_call1, ir_emit_call_text, ir_emit_cold_label, ir_emit_empty_struct, ir_emit_label, ir_emit_ok_result_tuple_raw, ir_emit_optional_of
+from ir_lower import ir_emit_default_elsewhere
+
+# the fields that one word of flags covers. bit 63 is left out, so every mask is
+# a positive number.
+FLAGS_PER_WORD := 63
+
+# the high bit of each of eight bytes
+HIGH_BITS := 0 - 9187201950435737472
+
+# how many objects and arrays a value can be in, at most, as in json.parse
+# (MAX_PARSE_DEPTH in std.json).
+DEPTH_LIMIT := 128
+
+# what the runtime answers for bytes that aren't a json number
+FLOAT_REFUSED := 9221120237041090561
+
+# where a value goes: into a slot of a struct, to the end of a list, or into a map.
+enum Place:
+    Slot
+    Element
+    Member
+
+# a field as its reader sees it. `optional` is for a `T?`, whose value is wrapped, and
+# `may_be_null` also for a field with a default.
+struct ReadField:
+    name: String
+    tid: Int
+    optional: Bool
+    may_be_null: Bool
+    default_node: Int
+    word: Int
+    bit: Int
+
+impl ReadField:
+    # what the code that reads the value depends on. a null takes the field's flag back, so
+    # that code also depends on the word of the flag.
+    fn form() -> String:
+        if self.may_be_null:
+            return "{self.tid} {self.optional} {self.word}"
+        return self.tid.to_string()
+
+# the variables of the reader that is being written.
+struct Reader:
+    # the index of the next byte
+    pos: String = "json_pos"
+    # the index that a scan has reached
+    scan: String = "json_scan"
+    # not 0 when a scanned string needs more than a copy. bit 0 stands for a backslash
+    marks: String = "json_marks"
+    value: String = "json_value"
+    negative: String = "json_negative"
+    # the slot of the field whose value is next, and the field to guess after it
+    slot: String = "json_slot"
+    guess: String = "json_guess"
+    # a map's key: the index of its first byte, the index after it, and its marks
+    key: String = "json_key"
+    key_end: String = "json_key_end"
+    key_marks: String = "json_key_marks"
+    # which fields have arrived
+    flags: List[String] = []
+    # where a reader goes to refuse the document
+    refuse: String = ""
+
+fn ir_load_var(name: String) -> Int:
+    r := ir_reg()
+    ir_emit("load {r} {name}")
+    return r
+
+fn ir_store_var(name: String, value: Int):
+    ir_emit("store {name} {value}")
+
+fn ir_word(value: Int) -> Int:
+    r := ir_reg()
+    ir_emit("iconst {r} {value}")
+    return r
+
+fn ir_op(op: String, a: Int, b: Int) -> Int:
+    r := ir_reg()
+    ir_emit("{op} {r} {a} {b}")
+    return r
+
+fn ir_op_word(op: String, a: Int, value: Int) -> Int:
+    return ir_op(op, a, ir_word(value))
+
+fn ir_branch(condition: Int, then_l: String, else_l: String):
+    ir_emit("brif {condition} {then_l} {else_l}")
+
+fn ir_jump(label: String):
+    ir_emit("jmp " + label)
+
+fn ir_std_json(member: String) -> String:
+    return ir_resolve_generic_module_call_name(ir_active_generic_module_path, member)
+
+# the little-endian word of `width` bytes of `text` from `at`.
+fn text_word(text: String, at: Int, width: Int) -> Int:
+    mut word := 0
+    mut i := width - 1
+    while i >= 0:
+        word = word * 256 + ord(text[at + i])
+        i -= 1
+    return word
+
+# whether the word `x` has a byte that a string scan stops at: a quote, a backslash
+# or a control byte. taking `n` from every byte sets the high bit of a byte below `n`
+# that had it clear, and a borrow reaches the next byte only from one that is below, so
+# the answer is exact. a byte equal to a quote is one below 1 once the quote is xored
+# out. neither xor touches a high bit, so one mask serves all three.
+fn ir_has_stop_byte(x: Int) -> Int:
+    quote := ir_op_word("sub", ir_op_word("bxor", x, 2459565876494606882), 72340172838076673)
+    slash := ir_op_word("sub", ir_op_word("bxor", x, 6655295901103053916), 72340172838076673)
+    control := ir_op_word("sub", x, 2314885530818453536)
+    high := ir_op_word("band", ir_op("bxor", x, ir_word(-1)), HIGH_BITS)
+    return ir_op("band", ir_op("bor", ir_op("bor", quote, slash), control), high)
+
+# whether the byte `b` is one that a json number is written with.
+fn ir_is_number_byte(b: Int) -> Int:
+    sign := ir_op("or", ir_op_word("eq", b, 43), ir_op_word("eq", b, 45))
+    exponent := ir_op("or", ir_op_word("eq", b, 101), ir_op_word("eq", b, 69))
+    return ir_op("or", ir_is_digit(b), ir_op("or", sign, ir_op("or", ir_op_word("eq", b, 46), exponent)))
+
+fn ir_is_digit(b: Int) -> Int:
+    digit := ir_op_word("sub", b, 48)
+    return ir_op("and", ir_op_word("gte", digit, 0), ir_op_word("lte", digit, 9))
+
+impl Reader:
+    # the unsigned word of `width` bytes of the input at the index in `at`.
+    fn word_at(at: Int, width: Int) -> Int:
+        r := ir_reg()
+        ir_emit_call_text(r, "pith_load_u{width * 8}", "int", 2, " {ir_load_var("start")} {at}")
+        return r
+
+    fn byte_at(at: Int) -> Int:
+        return self.word_at(at, 1)
+
+    # the byte at pos, which has to be in the input.
+    fn byte() -> Int:
+        return self.byte_at(ir_load_var(self.pos))
+
+    # add `by` to an index.
+    fn step(var: String, by: Int):
+        ir_store_var(var, ir_op_word("add", ir_load_var(var), by))
+
+    # go on if `condition` holds, or else to `fail_l`.
+    fn check(condition: Int, fail_l: String):
+        ok_l := ir_label()
+        ir_branch(condition, ok_l, fail_l)
+        ir_emit_label(ok_l)
+
+    # go on if the input has `count` more bytes at the index in `var`.
+    fn need(var: String, count: Int, fail_l: String):
+        self.check(ir_op("lte", ir_op_word("add", ir_load_var(var), count), ir_load_var("size")), fail_l)
+
+    # step over whitespace. a byte above 32 is never whitespace, so the first test is
+    # the usual way out.
+    fn skip_space():
+        top_l := ir_label()
+        test_l := ir_label()
+        space_l := ir_label()
+        step_l := ir_label()
+        done_l := ir_label()
+        ir_jump(top_l)
+        ir_emit_label(top_l)
+        ir_branch(ir_op("lt", ir_load_var(self.pos), ir_load_var("size")), test_l, done_l)
+        ir_emit_label(test_l)
+        ir_branch(ir_op_word("lte", self.byte(), 32), space_l, done_l)
+        ir_emit_label(space_l)
+        b := self.byte()
+        blank := ir_op("or", ir_op_word("eq", b, 32), ir_op_word("eq", b, 9))
+        line := ir_op("or", ir_op_word("eq", b, 10), ir_op_word("eq", b, 13))
+        ir_branch(ir_op("or", blank, line), step_l, done_l)
+        ir_emit_label(step_l)
+        self.step(self.pos, 1)
+        ir_jump(top_l)
+        ir_emit_label(done_l)
+
+    # go to `then_l` if the byte at pos is `byte`, and to `else_l` if it isn't or if the
+    # input ends there.
+    fn branch_on(byte: Int, then_l: String, else_l: String):
+        test_l := ir_label()
+        ir_branch(ir_op("lt", ir_load_var(self.pos), ir_load_var("size")), test_l, else_l)
+        ir_emit_label(test_l)
+        ir_branch(ir_op_word("eq", self.byte(), byte), then_l, else_l)
+
+    # step over `byte`, or refuse.
+    fn expect(byte: Int):
+        ok_l := ir_label()
+        self.branch_on(byte, ok_l, self.refuse)
+        ir_emit_label(ok_l)
+        self.step(self.pos, 1)
+
+    # go on if the bytes from the index in `var` are `text`. they have to be in the input.
+    fn match_text(var: String, text: String, fail_l: String):
+        mut at := 0
+        while at < text.len():
+            rest := text.len() - at
+            width := if rest >= 8: 8 else: if rest >= 4: 4 else: if rest >= 2: 2 else: 1
+            word := self.word_at(ir_op_word("add", ir_load_var(var), at), width)
+            self.check(ir_op_word("eq", word, text_word(text, at, width)), fail_l)
+            at += width
+
+    fn add_marks(bits: Int):
+        ir_store_var(self.marks, ir_op("bor", ir_load_var(self.marks), bits))
+
+    # scan the string whose opening quote is at pos. `scan` ends up at the closing quote, and
+    # `marks` says whether the text needs more than a copy. a backslash takes the byte after it
+    # along, which std.json looks at later. in the loop over single bytes, one above the
+    # backslash takes one test, and every lowercase letter is.
+    fn scan_string():
+        words_l := ir_label()
+        word_l := ir_label()
+        plain_word_l := ir_label()
+        bytes_l := ir_label()
+        byte_l := ir_label()
+        high_l := ir_label()
+        low_l := ir_label()
+        no_quote_l := ir_label()
+        no_slash_l := ir_label()
+        slash_l := ir_label()
+        next_l := ir_label()
+        done_l := ir_label()
+        ir_store_var(self.scan, ir_op_word("add", ir_load_var(self.pos), 1))
+        ir_store_var(self.marks, ir_word(0))
+        ir_jump(words_l)
+        ir_emit_label(words_l)
+        ir_branch(ir_op("lte", ir_op_word("add", ir_load_var(self.scan), 8), ir_load_var("size")), word_l, bytes_l)
+        ir_emit_label(word_l)
+        word := self.word_at(ir_load_var(self.scan), 8)
+        ir_branch(ir_op_word("eq", ir_has_stop_byte(word), 0), plain_word_l, bytes_l)
+        ir_emit_label(plain_word_l)
+        self.add_marks(ir_op_word("band", word, HIGH_BITS))
+        self.step(self.scan, 8)
+        ir_jump(words_l)
+        ir_emit_label(bytes_l)
+        ir_branch(ir_op("lt", ir_load_var(self.scan), ir_load_var("size")), byte_l, self.refuse)
+        ir_emit_label(byte_l)
+        b := self.byte_at(ir_load_var(self.scan))
+        ir_branch(ir_op_word("gt", b, 92), high_l, low_l)
+        ir_emit_label(high_l)
+        self.add_marks(ir_op_word("band", b, 128))
+        ir_jump(next_l)
+        ir_emit_label(low_l)
+        ir_branch(ir_op_word("eq", b, 34), done_l, no_quote_l)
+        ir_emit_label(no_quote_l)
+        ir_branch(ir_op_word("eq", b, 92), slash_l, no_slash_l)
+        ir_emit_label(no_slash_l)
+        ir_branch(ir_op_word("lt", b, 32), self.refuse, next_l)
+        ir_emit_label(slash_l)
+        self.add_marks(ir_word(1))
+        self.step(self.scan, 2)
+        ir_jump(words_l)
+        ir_emit_label(next_l)
+        self.step(self.scan, 1)
+        ir_jump(bytes_l)
+        ir_emit_label(done_l)
+
+    # the text between two indices, for a string that needs more than a copy. std.json answers
+    # "" if it isn't valid, which no other text with an escape or a wide character decodes to.
+    fn marked_text(first: Int, end: Int) -> Int:
+        text := ir_reg()
+        ir_emit_call_text(text, ir_std_json("read_marked_text"), "string", 3, " {ir_load_var("input")} {first} {end}")
+        return text
+
+    # each of these reads a value at pos into `value`, and steps over it.
+    fn read_string():
+        plain_l := ir_label()
+        marked_l := ir_label()
+        done_l := ir_label()
+        self.check(ir_op_word("eq", self.byte(), 34), self.refuse)
+        self.scan_string()
+        first := ir_op_word("add", ir_load_var(self.pos), 1)
+        end := ir_load_var(self.scan)
+        ir_branch(ir_op_word("eq", ir_load_var(self.marks), 0), plain_l, marked_l)
+        ir_emit_label(plain_l)
+        copy := ir_reg()
+        ir_emit_call_text(copy, "pith_cstring_from_raw", "string", 2, " {ir_op("add", ir_load_var("start"), first)} {ir_op("sub", end, first)}")
+        ir_store_var(self.value, copy)
+        ir_jump(done_l)
+        ir_emit_cold_label(marked_l)
+        text := self.marked_text(first, end)
+        ir_store_var(self.value, text)
+        length := ir_reg()
+        ir_emit_call1(length, "pith_cstring_len", "int", text)
+        ir_branch(ir_op_word("eq", length, 0), self.refuse, done_l)
+        ir_emit_label(done_l)
+        ir_store_var(self.pos, ir_op_word("add", ir_load_var(self.scan), 1))
+
+    # an Int: an optional `-` and digits, without a zero in front of others. the digits add up
+    # to a negative number, since the least Int has no positive counterpart. a number that Int
+    # doesn't hold is refused, and one with a fraction stops at the `.`, where the reader
+    # refuses it.
+    fn read_int():
+        minus_l := ir_label()
+        digits_l := ir_label()
+        top_l := ir_label()
+        test_l := ir_label()
+        digit_l := ir_label()
+        end_l := ir_label()
+        zero_l := ir_label()
+        whole_l := ir_label()
+        negate_l := ir_label()
+        done_l := ir_label()
+        ir_store_var(self.negative, ir_op_word("eq", self.byte(), 45))
+        ir_branch(ir_load_var(self.negative), minus_l, digits_l)
+        ir_emit_label(minus_l)
+        self.step(self.pos, 1)
+        ir_jump(digits_l)
+        ir_emit_label(digits_l)
+        ir_store_var(self.value, ir_word(0))
+        ir_store_var(self.scan, ir_load_var(self.pos))
+        ir_jump(top_l)
+        ir_emit_label(top_l)
+        ir_branch(ir_op("lt", ir_load_var(self.scan), ir_load_var("size")), test_l, end_l)
+        ir_emit_label(test_l)
+        b := self.byte_at(ir_load_var(self.scan))
+        ir_branch(ir_is_digit(b), digit_l, end_l)
+        # value * 10 - digit has to stay at or above the least Int
+        ir_emit_label(digit_l)
+        digit := ir_op_word("sub", self.byte_at(ir_load_var(self.scan)), 48)
+        self.check(ir_op_word("gte", ir_load_var(self.value), 0 - 922337203685477580), self.refuse)
+        tens := ir_op_word("mul", ir_load_var(self.value), 10)
+        least := ir_op_word("sub", ir_op_word("sub", digit, 9223372036854775807), 1)
+        self.check(ir_op("gte", tens, least), self.refuse)
+        ir_store_var(self.value, ir_op("sub", tens, digit))
+        self.step(self.scan, 1)
+        ir_jump(top_l)
+        ir_emit_label(end_l)
+        self.check(ir_op("gt", ir_load_var(self.scan), ir_load_var(self.pos)), self.refuse)
+        ir_branch(ir_op_word("eq", self.byte(), 48), zero_l, whole_l)
+        ir_emit_label(zero_l)
+        self.step(self.pos, 1)
+        ir_branch(ir_op("eq", ir_load_var(self.scan), ir_load_var(self.pos)), whole_l, self.refuse)
+        ir_emit_label(whole_l)
+        ir_store_var(self.pos, ir_load_var(self.scan))
+        ir_branch(ir_load_var(self.negative), done_l, negate_l)
+        ir_emit_label(negate_l)
+        self.check(ir_op_word("gte", ir_load_var(self.value), 0 - 9223372036854775807), self.refuse)
+        ir_store_var(self.value, ir_op("sub", ir_word(0), ir_load_var(self.value)))
+        ir_jump(done_l)
+        ir_emit_label(done_l)
+
+    # a Bool: `true` or `false`.
+    fn read_bool():
+        true_l := ir_label()
+        false_l := ir_label()
+        done_l := ir_label()
+        self.need(self.pos, 4, self.refuse)
+        word := self.word_at(ir_load_var(self.pos), 4)
+        ir_branch(ir_op_word("eq", word, text_word("true", 0, 4)), true_l, false_l)
+        ir_emit_label(true_l)
+        ir_store_var(self.value, ir_word(1))
+        self.step(self.pos, 4)
+        ir_jump(done_l)
+        ir_emit_label(false_l)
+        self.need(self.pos, 5, self.refuse)
+        self.match_text(self.pos, "false", self.refuse)
+        ir_store_var(self.value, ir_word(0))
+        self.step(self.pos, 5)
+        ir_jump(done_l)
+        ir_emit_label(done_l)
+
+    # a Float: the bytes that a number can have, which the runtime checks and converts as
+    # parse_float does.
+    fn read_float():
+        top_l := ir_label()
+        test_l := ir_label()
+        step_l := ir_label()
+        end_l := ir_label()
+        ir_store_var(self.scan, ir_load_var(self.pos))
+        ir_jump(top_l)
+        ir_emit_label(top_l)
+        ir_branch(ir_op("lt", ir_load_var(self.scan), ir_load_var("size")), test_l, end_l)
+        ir_emit_label(test_l)
+        ir_branch(ir_is_number_byte(self.byte_at(ir_load_var(self.scan))), step_l, end_l)
+        ir_emit_label(step_l)
+        self.step(self.scan, 1)
+        ir_jump(top_l)
+        ir_emit_label(end_l)
+        bits := ir_reg()
+        ir_emit_call_text(bits, "pith_json_float_bits", "int", 3, " {ir_load_var("start")} {ir_load_var(self.pos)} {ir_load_var(self.scan)}")
+        ir_store_var(self.value, bits)
+        self.check(ir_op_word("neq", bits, FLOAT_REFUSED), self.refuse)
+        ir_store_var(self.pos, ir_load_var(self.scan))
+
+    # put a value into the target. it takes over the count of one on the heap.
+    fn store(place: Place, value: Int, kind: String):
+        target := ir_load_var("target")
+        match place:
+            Place.Slot =>
+                offset := ir_op_word("mul", ir_load_var(self.slot), 8)
+                ir_emit_call_text(ir_reg(), "pith_store_u64", "void", 3, " {target} {offset} {value}")
+            Place.Element =>
+                push := if kind == "": "pith_list_push_value" else: "pith_list_push_value_owned"
+                ir_emit_call_text(ir_reg(), push, "void", 2, " {target} {value}")
+            Place.Member => self.insert(target, value, kind)
+
+    # the key goes to the map as a piece of the input, unless it has an escape in it.
+    fn insert(target: Int, value: Int, kind: String):
+        plain_l := ir_label()
+        marked_l := ir_label()
+        done_l := ir_label()
+        tag := ir_word(value_tag(kind))
+        first := ir_load_var(self.key)
+        end := ir_load_var(self.key_end)
+        ir_branch(ir_op_word("eq", ir_load_var(self.key_marks), 0), plain_l, marked_l)
+        ir_emit_label(plain_l)
+        ir_emit_call_text(ir_reg(), "pith_map_insert_span", "void", 5, " {target} {ir_op("add", ir_load_var("start"), first)} {ir_op("sub", end, first)} {value} {tag}")
+        ir_jump(done_l)
+        ir_emit_cold_label(marked_l)
+        text := self.marked_text(first, end)
+        length := ir_reg()
+        ir_emit_call1(length, "pith_cstring_len", "int", text)
+        ir_emit_call_text(ir_reg(), "pith_map_insert_span", "void", 5, " {target} {text} {length} {value} {tag}")
+        ir_emit_call1(ir_reg(), "pith_cstring_release", "void", text)
+        ir_jump(done_l)
+        ir_emit_label(done_l)
+
+    # read a value of the type `tid` at pos, which is in the input, into its place.
+    fn read_value(tid: Int, optional: Bool, place: Place):
+        info := get_type_info(tid)
+        kind := value_kind(info)
+        if info.kind == "primitive":
+            match info.name:
+                "String" => self.read_string()
+                "Bool" => self.read_bool()
+                "Float" => self.read_float()
+                _ => self.read_int()
+            value := ir_load_var(self.value)
+            self.store(place, if optional: ir_emit_optional_of(value, tid) else: value, kind)
+            return
+        made := ir_emit_empty(tid)
+        self.store(place, if optional: ir_emit_optional_of(made, tid) else: made, kind)
+        ir_store_var(self.pos, ir_emit_read_call(tid, made, ir_load_var(self.pos), ir_op_word("add", ir_load_var("depth"), 1)))
+        self.check(ir_op_word("gte", ir_load_var(self.pos), 0), self.refuse)
+
+    # the colon after a key, and the start of the value.
+    fn read_colon():
+        self.skip_space()
+        self.expect(58)
+        self.skip_space()
+        self.need(self.pos, 1, self.refuse)
+
+    # what follows a value: a comma and another one, which is at `next_l`, or the end of the
+    # object or array, whose last byte is `close`.
+    fn read_separator(close: Int, next_l: String):
+        comma_l := ir_label()
+        end_l := ir_label()
+        self.skip_space()
+        self.branch_on(44, comma_l, end_l)
+        ir_emit_label(comma_l)
+        self.step(self.pos, 1)
+        self.skip_space()
+        self.need(self.pos, 1, self.refuse)
+        ir_jump(next_l)
+        ir_emit_label(end_l)
+        self.expect(close)
+
+    # the start of an object or array. an empty one ends at `empty_l`, and the first thing in
+    # any other is at pos.
+    fn read_open(open: Int, close: Int, empty_l: String):
+        first_l := ir_label()
+        self.check(ir_op_word("lt", ir_load_var("depth"), DEPTH_LIMIT), self.refuse)
+        self.expect(open)
+        self.skip_space()
+        self.branch_on(close, empty_l, first_l)
+        ir_emit_label(first_l)
+        self.need(self.pos, 1, self.refuse)
+
+    # go to the label that the guess selects from `labels[low..high]`.
+    fn jump_to_guess(low: Int, high: Int, labels: List[String]):
+        if low == high:
+            ir_jump(labels[low])
+            return
+        middle := (low + high) / 2
+        lower_l := ir_label()
+        upper_l := ir_label()
+        ir_branch(ir_op_word("lte", ir_load_var(self.guess), middle), lower_l, upper_l)
+        ir_emit_label(lower_l)
+        self.jump_to_guess(low, middle, labels)
+        ir_emit_label(upper_l)
+        self.jump_to_guess(middle + 1, high, labels)
+
+    # read a key and go to its field's label, or to `other_l` for a key that isn't a field's.
+    fn read_field_key(fields: List[ReadField], found: List[String], other_l: String):
+        scan_l := ir_label()
+        guess_l := ir_label()
+        mut tries: List[String] := []
+        for f in fields:
+            tries.push(ir_label())
+        ir_branch(ir_op_word("lt", ir_load_var(self.guess), fields.len()), guess_l, scan_l)
+        ir_emit_label(guess_l)
+        if fields.is_empty():
+            ir_jump(scan_l)
+        else:
+            self.jump_to_guess(0, fields.len() - 1, tries)
+        for f, i in fields:
+            quoted := "\"" + f.name + "\""
+            ir_emit_label(tries[i])
+            self.need(self.pos, quoted.len(), scan_l)
+            self.match_text(self.pos, quoted, scan_l)
+            self.step(self.pos, quoted.len())
+            ir_jump(found[i])
+        plain_l := ir_label()
+        marked_l := ir_label()
+        ir_emit_label(scan_l)
+        self.scan_key()
+        ir_branch(ir_op_word("eq", ir_load_var(self.key_marks), 0), plain_l, marked_l)
+        # a key with an escape in it may be a field's, and one with only wide characters isn't
+        ir_emit_cold_label(marked_l)
+        ir_branch(ir_op_word("band", ir_load_var(self.key_marks), 1), self.refuse, other_l)
+        ir_emit_label(plain_l)
+        for f, i in fields:
+            miss_l := ir_label()
+            length := ir_op("sub", ir_load_var(self.key_end), ir_load_var(self.key))
+            self.check(ir_op_word("eq", length, f.name.len()), miss_l)
+            self.match_text(self.key, f.name, miss_l)
+            ir_jump(found[i])
+            ir_emit_label(miss_l)
+        ir_jump(other_l)
+
+    # scan the key at pos and step over it. a key that needs more than a copy is checked here.
+    fn scan_key():
+        marked_l := ir_label()
+        done_l := ir_label()
+        self.check(ir_op_word("eq", self.byte(), 34), self.refuse)
+        self.scan_string()
+        ir_store_var(self.key, ir_op_word("add", ir_load_var(self.pos), 1))
+        ir_store_var(self.key_end, ir_load_var(self.scan))
+        ir_store_var(self.key_marks, ir_load_var(self.marks))
+        ir_branch(ir_op_word("eq", ir_load_var(self.marks), 0), done_l, marked_l)
+        ir_emit_cold_label(marked_l)
+        self.check(ir_op_word("gte", self.skipped(), 0), self.refuse)
+        ir_jump(done_l)
+        ir_emit_label(done_l)
+        ir_store_var(self.pos, ir_op_word("add", ir_load_var(self.key_end), 1))
+
+    # the index after the value at pos, whatever it is, or a negative number.
+    fn skipped() -> Int:
+        end := ir_reg()
+        depth := ir_op_word("add", ir_load_var("depth"), 1)
+        ir_emit_call_text(end, ir_std_json("read_past"), "int", 3, " {ir_load_var("input")} {ir_load_var(self.pos)} {depth}")
+        return end
+
+    # change a field's flag.
+    fn set_flag(word: Int, op: String, bits: Int):
+        ir_store_var(self.flags[word], ir_op(op, ir_load_var(self.flags[word]), bits))
+
+    # read a field's value. a null leaves the field as it is without its value: `none`, or the
+    # default that the end of the object fills in. it takes the flag back for that.
+    fn read_field(f: ReadField):
+        if f.may_be_null:
+            null_l := ir_label()
+            value_l := ir_label()
+            done_l := ir_label()
+            self.need(self.pos, 4, value_l)
+            word := self.word_at(ir_load_var(self.pos), 4)
+            ir_branch(ir_op_word("eq", word, text_word("null", 0, 4)), null_l, value_l)
+            ir_emit_label(null_l)
+            self.step(self.pos, 4)
+            place := ir_op_word("sub", ir_load_var(self.slot), f.word * FLAGS_PER_WORD)
+            self.set_flag(f.word, "bxor", ir_op("shl", ir_word(1), place))
+            ir_jump(done_l)
+            ir_emit_label(value_l)
+            self.read_value(f.tid, f.optional, Place.Slot)
+            ir_jump(done_l)
+            ir_emit_label(done_l)
+        else:
+            self.read_value(f.tid, f.optional, Place.Slot)
+
+    # the end of a reader: `pos` is the answer, or -1 at the label for a refusal.
+    fn finish():
+        ir_emit("ret {ir_load_var(self.pos)}")
+        ir_emit_cold_label(self.refuse)
+        ir_emit("ret {ir_word(-1)}")
+        ir_emit("endfunc")
+
+# the kind of a value that a list, map or optional owns, or "" for one that is a word.
+fn value_kind(info: TypeInfo) -> String:
+    if info.kind == "primitive":
+        return if info.name == "String": "string" else: ""
+    return info.kind
+
+# the runtime's number for a kind of value that a map owns.
+fn value_tag(kind: String) -> Int:
+    return match kind:
+        "string" => 1
+        "list" => 2
+        "map" => 3
+        "struct" => 4
+        _ => 0
+
+# an empty list, map or struct of the type `tid`.
+fn ir_emit_empty(tid: Int) -> Int:
+    info := get_type_info(tid)
+    if info.kind == "struct":
+        return ir_emit_empty_struct(info.name, info.fields.len())
+    made := ir_reg()
+    if info.kind == "map":
+        ir_emit_call0(made, "__map_new", "map")
+        return made
+    maker := match value_kind(get_type_info(info.inner)):
+        "string" => "__list_new_str"
+        "list" => "__list_new_list"
+        "map" => "__list_new_map"
+        "struct" => "__list_new_struct"
+        _ => "__list_new"
+    ir_emit_call0(made, maker, ir_type_from_tid(tid))
+    return made
+
+# call the reader of the type `tid`: the index after what it read, or -1.
+fn ir_emit_read_call(tid: Int, target: Int, pos: Int, depth: Int) -> Int:
+    info := get_type_info(tid)
+    mut name := "read_object"
+    mut read_tid := tid
+    if info.kind == "list":
+        name = "read_array"
+        read_tid = info.inner
+    elif info.kind == "map":
+        name = "read_members"
+        read_tid = info.value_type
+    end := ir_reg()
+    reader := ir_queue_generic_specialization_for_tids(ir_std_json(name), [read_tid], "int")
+    ir_emit_call_text(end, reader, "int", 6, " {ir_load_var("input")} {ir_load_var("start")} {ir_load_var("size")} {pos} {depth} {target}")
+    return end
+
+fn read_fields(info: TypeInfo) -> List[ReadField]:
+    mut fields: List[ReadField] := []
+    for name, i in info.fields:
+        default_node := ir_struct_field_default_node(info.name, name)
+        declared := get_type_info(info.field_types[i])
+        optional := declared.kind == "optional"
+        tid := if optional: declared.inner else: info.field_types[i]
+        fields.push(ReadField(name, tid, optional, optional or default_node >= 0, default_node, i / FLAGS_PER_WORD, bit_shl(1, i % FLAGS_PER_WORD)))
+    return fields
+
+fn new_reader() -> Reader:
+    mut r := Reader()
+    r.refuse = ir_label()
+    zero := ir_word(0)
+    for name in [r.pos, r.scan, r.marks, r.value, r.negative, r.slot, r.guess, r.key, r.key_end, r.key_marks]:
+        ir_var_types.insert(name, "int")
+        ir_store_var(name, zero)
+    ir_store_var(r.pos, ir_load_var("pos"))
+    return r
+
+## the body of read_object[T] for the struct `tid`.
+pub fn ir_emit_read_object_body(tid: Int):
+    fields := read_fields(get_type_info(tid))
+    mut r := new_reader()
+    mut found: List[String] := []
+    mut needed: List[Int] := []
+    for f, i in fields:
+        found.push(ir_label())
+        if f.word == r.flags.len():
+            r.flags.push("json_flags_{f.word}")
+            needed.push(0)
+            ir_var_types.insert(r.flags[f.word], "int")
+            ir_store_var(r.flags[f.word], ir_word(0))
+        if not f.may_be_null:
+            needed[f.word] += f.bit
+    key_l := ir_label()
+    other_l := ir_label()
+    after_l := ir_label()
+    close_l := ir_label()
+    empty_l := ir_label()
+    r.read_open(123, 125, empty_l)
+    ir_jump(key_l)
+    ir_emit_label(key_l)
+    r.read_field_key(fields, found, other_l)
+
+    # a field's key: note that it's here, and go to the code for its value. a second value
+    # for a field is refused
+    mut values: Map[String, String] := {}
+    for f, i in fields:
+        ir_emit_label(found[i])
+        r.check(ir_op_word("eq", ir_op_word("band", ir_load_var(r.flags[f.word]), f.bit), 0), r.refuse)
+        r.set_flag(f.word, "bor", ir_word(f.bit))
+        ir_store_var(r.slot, ir_word(i))
+        ir_store_var(r.guess, ir_word(i + 1))
+        if not values.contains_key(f.form()):
+            values.insert(f.form(), ir_label())
+        ir_jump(values[f.form()])
+    for f in fields:
+        if values.contains_key(f.form()):
+            ir_emit_label(values[f.form()])
+            values.remove(f.form())
+            r.read_colon()
+            r.read_field(f)
+            ir_jump(after_l)
+
+    ir_emit_label(other_l)
+    r.read_colon()
+    ir_store_var(r.value, r.skipped())
+    r.check(ir_op_word("gte", ir_load_var(r.value), 0), r.refuse)
+    ir_store_var(r.pos, ir_load_var(r.value))
+    ir_jump(after_l)
+
+    ir_emit_label(after_l)
+    r.read_separator(125, key_l)
+    ir_jump(close_l)
+    ir_emit_label(empty_l)
+    r.step(r.pos, 1)
+    ir_jump(close_l)
+
+    # the end: every field that has to be there is, and the others get their defaults
+    ir_emit_label(close_l)
+    for mask, word in needed:
+        r.check(ir_op_word("eq", ir_op_word("band", ir_load_var(r.flags[word]), mask), mask), r.refuse)
+    for f, i in fields:
+        if f.default_node >= 0:
+            absent_l := ir_label()
+            done_l := ir_label()
+            ir_branch(ir_op_word("eq", ir_op_word("band", ir_load_var(r.flags[f.word]), f.bit), 0), absent_l, done_l)
+            ir_emit_label(absent_l)
+            made := ir_emit_default_elsewhere(tid, f.name, f.default_node)
+            ir_store_var(r.slot, ir_word(i))
+            r.store(Place.Slot, made, "")
+            ir_jump(done_l)
+            ir_emit_label(done_l)
+    r.finish()
+
+## the body of read_array[T] for elements of the type `tid`.
+pub fn ir_emit_read_array_body(tid: Int):
+    r := new_reader()
+    value_l := ir_label()
+    empty_l := ir_label()
+    close_l := ir_label()
+    r.read_open(91, 93, empty_l)
+    ir_jump(value_l)
+    ir_emit_label(value_l)
+    r.read_value(tid, false, Place.Element)
+    r.read_separator(93, value_l)
+    ir_jump(close_l)
+    ir_emit_label(empty_l)
+    r.step(r.pos, 1)
+    ir_jump(close_l)
+    ir_emit_label(close_l)
+    r.finish()
+
+## the body of read_members[T], which reads an object into a map, for values of the type
+## `tid`. the last value of a key that repeats stays.
+pub fn ir_emit_read_members_body(tid: Int):
+    r := new_reader()
+    key_l := ir_label()
+    empty_l := ir_label()
+    close_l := ir_label()
+    r.read_open(123, 125, empty_l)
+    ir_jump(key_l)
+    ir_emit_label(key_l)
+    r.scan_key()
+    r.read_colon()
+    r.read_value(tid, false, Place.Member)
+    r.read_separator(125, key_l)
+    ir_jump(close_l)
+    ir_emit_label(empty_l)
+    r.step(r.pos, 1)
+    ir_jump(close_l)
+    ir_emit_label(close_l)
+    r.finish()
+
+# whether the readers can build the type `tid`: there is no `Drop` in it. `visited` are the
+# structs that were looked at.
+fn is_readable(tid: Int, visited: Map[Int, Bool]) -> Bool:
+    info := get_type_info(tid)
+    match info.kind:
+        "primitive" => return true
+        "map" => return is_readable(info.value_type, visited)
+        "optional" => return is_readable(info.inner, visited)
+        "list" => return is_readable(info.inner, visited)
+        _ =>
+            if visited.contains_key(tid):
+                return true
+            visited.insert(tid, true)
+            if ir_struct_drop_symbol(info.name) != "":
+                return false
+            for field in info.field_types:
+                if not is_readable(field, visited):
+                    return false
+            return true
+
+## the body of decode[T] for the struct `tid`: what its reader makes of the input, or what the
+## document's nodes say when the reader refuses.
+pub fn ir_emit_decode_body(tid: Int):
+    input := ir_load_var("input")
+    visited: Map[Int, Bool] := {}
+    if is_readable(tid, visited):
+        for name in ["start", "size", "depth", "pos"]:
+            ir_var_types.insert(name, "int")
+        start := ir_reg()
+        ir_emit_call1(start, "pith_bytes_data_ptr", "int", input)
+        ir_store_var("start", start)
+        size := ir_reg()
+        ir_emit_call1(size, "bytes_len", "int", input)
+        ir_store_var("size", size)
+        ir_store_var("pos", ir_word(0))
+        r := new_reader()
+        r.skip_space()
+        made := ir_emit_empty(tid)
+        ir_store_var(r.pos, ir_emit_read_call(tid, made, ir_load_var(r.pos), ir_word(1)))
+        read_l := ir_label()
+        whole_l := ir_label()
+        refused_l := ir_label()
+        ir_branch(ir_op_word("gte", ir_load_var(r.pos), 0), read_l, refused_l)
+        ir_emit_label(read_l)
+        r.skip_space()
+        ir_branch(ir_op("eq", ir_load_var(r.pos), ir_load_var("size")), whole_l, refused_l)
+        ir_emit_label(whole_l)
+        ir_emit("ret {ir_emit_ok_result_tuple_raw(made)}")
+        ir_emit_cold_label(refused_l)
+        ir_emit_call1(ir_reg(), "pith_struct_release", "void", made)
+    result := ir_reg()
+    nodes := ir_queue_generic_specialization_for_tids(ir_std_json("read_nodes"), [tid], "tuple")
+    ir_emit_call1(result, nodes, "tuple", input)
+    ir_emit("ret {result}")
+    ir_emit("endfunc")

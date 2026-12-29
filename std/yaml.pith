@@ -189,11 +189,8 @@ fn node_count(handle: Int) -> Int:
 # Node-pool reclamation
 # ===============================================================
 #
-# the typed decoders (decode_text[T], decode_text_path[T]) own the parse that
-# fills the node pool, then copy scalars and strings out into a concrete
-# struct. once that struct is materialized the nodes are dead, so the compiler
-# brackets the lowered decode body with a mark taken here and a pool_restore()
-# on every exit. the marks are plain ints, so the bracket allocates nothing.
+# a scope gives back the nodes of the documents that were parsed in it. a value that
+# was read out of them is a copy and stays.
 
 # reclaims every node allocated since the given marks. mapping and sequence
 # children live in append-only flat lists, so truncating them to the marked
@@ -230,22 +227,6 @@ fn yaml_restore_to(node_id_mark: Int, map_flat_mark: Int, seq_flat_mark: Int):
     truncate_list(map_keys_flat, map_flat_mark)
     truncate_list(map_values_flat, map_flat_mark)
     truncate_list(seq_items_flat, seq_flat_mark)
-
-## node-pool position a compiler-lowered typed decode rolls back to.
-pub fn pool_mark_node_id() -> Int:
-    return next_node_id
-
-## mapping-children position a compiler-lowered typed decode rolls back to.
-pub fn pool_mark_table_len() -> Int:
-    return map_keys_flat.len()
-
-## sequence-children position a compiler-lowered typed decode rolls back to.
-pub fn pool_mark_array_len() -> Int:
-    return seq_items_flat.len()
-
-## reclaims the pool nodes a compiler-lowered typed decode allocated.
-pub fn pool_restore(node_id_mark: Int, map_flat_mark: Int, seq_flat_mark: Int):
-    yaml_restore_to(node_id_mark, map_flat_mark, seq_flat_mark)
 
 ## opens a node-pool scope. every node parsed between here and the matching
 ## close_scope() is reclaimed when the scope closes. pair it with defer:
@@ -1431,9 +1412,9 @@ fn begin_parse(input: String) -> Bool:
 ## last_error() carries the reason. when the input holds several documents this
 ## returns the first one; use parse_all for the rest.
 pub fn parse(input: String) -> Int:
-    node_mark := pool_mark_node_id()
-    map_mark := pool_mark_table_len()
-    seq_mark := pool_mark_array_len()
+    node_mark := next_node_id
+    map_mark := map_keys_flat.len()
+    seq_mark := seq_items_flat.len()
     if not begin_parse(input):
         release_line_table()
         yaml_restore_to(node_mark, map_mark, seq_mark)
@@ -1448,9 +1429,9 @@ pub fn parse(input: String) -> Int:
 ## parses every document in the input and returns a sequence handle holding one
 ## root per document. returns -1 on failure.
 pub fn parse_all(input: String) -> Int:
-    node_mark := pool_mark_node_id()
-    map_mark := pool_mark_table_len()
-    seq_mark := pool_mark_array_len()
+    node_mark := next_node_id
+    map_mark := map_keys_flat.len()
+    seq_mark := seq_items_flat.len()
     if not begin_parse(input):
         release_line_table()
         yaml_restore_to(node_mark, map_mark, seq_mark)
@@ -2024,14 +2005,36 @@ pub fn array_get(handle: Int, index: Int) -> Int:
 # Public API — Typed decoding
 # ===============================================================
 
+# the compiler writes the body of this one for a T (compiler/ir_decode_emit.pith). it calls
+# field_int, field_struct[T] and so on, by the types of T's fields.
+fn decode_fields[T](handle: Int) -> T!YamlDecodeError:
+    fail yaml_decode_fail("not a mapping")
+
+fn field_exists(handle: Int, key: String) -> Bool:
+    return has_value(handle, key)
+
+fn field_string(handle: Int, key: String) -> String!YamlDecodeError:
+    return require_string(handle, key)
+
+fn field_int(handle: Int, key: String) -> Int!YamlDecodeError:
+    return require_int(handle, key)
+
+fn field_bool(handle: Int, key: String) -> Bool!YamlDecodeError:
+    return require_bool(handle, key)
+
+fn field_struct[T](handle: Int, key: String) -> T!YamlDecodeError:
+    return decode_fields[T](require_table(handle, key)!)
+
 ## decodes a YAML mapping handle into a concrete struct with public
 ## string/int/bool fields.
 pub fn decode[T](handle: Int) -> T!YamlDecodeError:
-    fail yaml_decode_fail("yaml.decode requires compiler support")
+    return decode_fields[T](handle)
 
 ## parses YAML text and decodes it into a concrete struct.
 pub fn decode_text[T](input: String) -> T!YamlDecodeError:
-    fail yaml_decode_fail("yaml.decode_text requires compiler support")
+    scope := open_scope()
+    defer close_scope(scope)
+    return decode[T](parse_required(input)!)!
 
 ## the nested mapping a key names, or a typed error when the key is missing or
 ## does not hold a mapping. this is the step a dotted decode path walks with.
@@ -2054,15 +2057,20 @@ pub fn decode_path[T](handle: Int, dotted_path: String) -> T!YamlDecodeError:
 
 ## parses YAML text and decodes a nested mapping selected by a dotted path.
 pub fn decode_text_path[T](input: String, dotted_path: String) -> T!YamlDecodeError:
-    root := parse_required(input)!
-    return decode_path[T](root, dotted_path)!
+    scope := open_scope()
+    defer close_scope(scope)
+    return decode_path[T](parse_required(input)!, dotted_path)!
 
 ## loads a YAML file and decodes it into a concrete struct.
 pub fn decode_file[T](file_path: String) -> T!YamlDecodeError:
+    scope := open_scope()
+    defer close_scope(scope)
     return decode[T](parse_file_required(file_path)!)!
 
 ## loads a YAML file and decodes a nested mapping selected by a dotted path.
 pub fn decode_file_path[T](file_path: String, dotted_path: String) -> T!YamlDecodeError:
+    scope := open_scope()
+    defer close_scope(scope)
     return decode_path[T](parse_file_required(file_path)!, dotted_path)!
 
 # ===============================================================

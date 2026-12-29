@@ -498,34 +498,10 @@ pub fn ir_field_kind_tid(kind: String) -> Int:
         return lookup_type_id(kind)
     return -1
 
-## checked tid for a struct field by index, reconciling against declaration layout.
-pub fn ir_struct_field_tid_at(struct_name: String, field_index: Int, fallback_tid: Int) -> Int:
-    mut field_kind := ir_struct_field_kind_from_decl(struct_name, field_index)
-    if field_kind.len() == 0:
-        field_name := ir_struct_field_name_at(struct_name, field_index)
-        field_kind = ir_struct_field_type_name(struct_name, field_name)
-    if field_kind.len() == 0:
-        return fallback_tid
-    field_tid := ir_field_kind_tid(field_kind)
-    if field_tid < 0:
-        return fallback_tid
-    if fallback_tid < 0:
-        return field_tid
-    if ir_type_from_tid(fallback_tid) != field_kind:
-        return field_tid
-    return fallback_tid
-
 ## AST node index of a struct field's default expression, or -1.
 pub fn ir_struct_field_default_node(struct_name: String, field_name: String) -> Int:
     key := ir_struct_layout_name(struct_name) + "." + field_name
     return ir_struct_field_default_nodes.get_default(key, -1)
-
-## true when any field of `target_info` declares a default value expression.
-pub fn ir_struct_has_default_fields(target_info: TypeInfo) -> Bool:
-    for field_name in target_info.fields:
-        if ir_struct_field_default_nodes.contains_key(target_info.name + "." + field_name):
-            return true
-    return false
 
 ## true when `type_hint` names a tag-only enum (lowered as a plain integer).
 pub fn ir_unboxed_enum_hint(type_hint: String) -> Bool:

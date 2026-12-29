@@ -10,12 +10,12 @@ from type_names import written_names
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind, ir_unwrap_pub_child, ir_unwrap_pub_node
 from ir_common import ir_base_decl_name, ir_collect_bind_parts, ir_root_items
 from ir_builder import ir_builder_lines, ir_emit, ir_emit_func_meta, ir_emit_string_table, ir_intern_file, ir_reg, ir_str
-from ir_state import IrDecodeHooks, ir_active_fn_bindings, ir_active_generic_concrete_types, ir_active_generic_module_path, ir_active_generic_params, ir_current_arc_func, ir_current_func_display_name, ir_current_func_miss_fails, ir_current_func_optional_inner_kind, ir_current_func_result_depth, ir_current_func_return_kind, ir_current_func_returns_result, ir_current_global_symbol, ir_current_impl_subst_args, ir_current_impl_subst_params, ir_current_impl_type, ir_current_module_has_global_inits, ir_current_module_path, ir_current_source_file, ir_current_source_file_id, ir_emit_tests, ir_emitting_main_body, ir_emitting_test_func, ir_finish_module_emit, ir_func_local_names, ir_func_returns, ir_generic_decl_indices, ir_generic_decl_module_paths, ir_generic_emitted_specializations, ir_generic_method_owners, ir_generic_specialization_keys, ir_generic_specialization_names, ir_generic_specialization_type_lists, ir_impl_method_specializations, ir_impl_methods, ir_import_renames, ir_is_node_reachable, ir_lambda_bodies, ir_lambda_count, ir_local_sym, ir_module_aliases, ir_module_count, ir_module_source_files, ir_preloaded_import_roots, ir_reset_generic_dtor_maps, ir_reset_module_state, ir_result_reg_funcs, ir_shared_err_label, ir_shared_oob_label, ir_startup_init_funcs, ir_tail_match_node, ir_tuple_walk_root
+from ir_state import ir_active_fn_bindings, ir_active_generic_concrete_types, ir_active_generic_module_path, ir_active_generic_params, ir_current_arc_func, ir_current_func_display_name, ir_current_func_miss_fails, ir_current_func_optional_inner_kind, ir_current_func_result_depth, ir_current_func_return_kind, ir_current_func_returns_result, ir_current_global_symbol, ir_current_impl_subst_args, ir_current_impl_subst_params, ir_current_impl_type, ir_current_module_has_global_inits, ir_current_module_path, ir_current_source_file, ir_current_source_file_id, ir_emit_tests, ir_emitting_main_body, ir_emitting_test_func, ir_finish_module_emit, ir_func_local_names, ir_func_returns, ir_generic_decl_indices, ir_generic_decl_module_paths, ir_generic_emitted_specializations, ir_generic_method_owners, ir_generic_specialization_keys, ir_generic_specialization_names, ir_generic_specialization_type_lists, ir_impl_method_specializations, ir_impl_methods, ir_import_renames, ir_is_node_reachable, ir_lambda_bodies, ir_lambda_count, ir_local_sym, ir_module_aliases, ir_module_count, ir_module_source_files, ir_own_import_renames, ir_own_module_aliases, ir_preloaded_import_roots, ir_reset_generic_dtor_maps, ir_reset_module_state, ir_result_reg_funcs, ir_shared_err_label, ir_shared_oob_label, ir_startup_init_funcs, ir_tail_match_node, ir_tuple_walk_root
 from ir_types import ir_impl_method_key, ir_lookup_func_return, ir_rc_kind, ir_resolve_assoc_type, ir_sanitize_symbol, ir_type_from_tid
 from ir_symbols import ir_decode_generic_spec_subst_tids, ir_decode_type_list, ir_extract_optional_inner_type_with_subst, ir_extract_param_types_with_subst, ir_extract_return_type_with_subst, ir_function_symbol, ir_generic_owner_param_count, ir_has_generic_params, ir_resolve_type_node, ir_tid_symbol_spelling
 from ir_primitives import ir_rc_retain_reg
 from ir_match_emit import ir_function_tail_match
-from ir_decode_emit import ir_emit_config_decode_specialization_body, ir_emit_handle_decode_path_specialization_body, ir_emit_handle_decode_specialization_body, ir_emit_handle_decode_text_path_specialization_body, ir_emit_handle_decode_text_specialization_body, ir_emit_json_decode_object_specialization_body, ir_emit_json_decode_path_specialization_body, ir_emit_json_decode_specialization_body, ir_is_config_decode_specialization, ir_is_handle_decode_path_specialization, ir_is_handle_decode_specialization, ir_is_handle_decode_text_path_specialization, ir_is_handle_decode_text_specialization, ir_is_json_decode_object_specialization, ir_is_json_decode_path_specialization, ir_is_json_decode_specialization, ir_json_index_declarations
+from ir_decode_emit import ir_emit_decoder_body
 from ir_storage_emit import ir_begin_func_local_names, ir_emit_func_header, ir_emit_zero_ret_endfunc
 from ir_type_infer import ir_extract_optional_inner_type, ir_extract_return_type, ir_find_body, ir_fn_miss_fails, ir_fn_return_result_depth, ir_fn_returns_result, ir_generic_subst_params, ir_impl_defines_method, ir_impl_type_name, ir_infer_type, ir_inherited_default_indices, ir_map_init_target, ir_optional_inner_kind_of_param_return, ir_param_count, ir_resolve_assoc_in_generic, ir_specialized_optional_inner, ir_struct_instance_for_args
 from ir_analysis import ir_record_borrow_params, ir_record_closure_params, ir_record_storage_keepers
@@ -23,9 +23,9 @@ from ir_rc_lifecycle import ir_attach_result_box_dtor, ir_emit_rc_cleanup, ir_em
 from ir_count_marks import ir_emit_count_marks
 from ir_dtors_tracers import ir_emit_all_enum_eq_fns, ir_emit_cc_register_tracers, ir_emit_enum_walks, ir_emit_generic_enum_instance_walks, ir_emit_generic_struct_instance_walks, ir_emit_kinded_release_helper, ir_emit_optional_tuple_walks, ir_emit_optional_walks, ir_emit_result_arg_release_helpers, ir_emit_result_unshare_helpers, ir_emit_share_expr, ir_emit_share_reg, ir_emit_startup_calls, ir_emit_struct_walks, ir_emit_tuple_cascade_helpers, ir_emit_tuple_walks
 from ir_synth_helpers import ir_append_lambda_bodies, ir_emit_fn_params, ir_emit_fn_params_with_types, ir_emit_interface_adapters, ir_emit_named_param, ir_prepare_func_emission
-from ir_metadata_collect import ir_collect_root_import_metadata, ir_collect_root_phase_one_metadata, ir_collect_root_phase_two_metadata, ir_emit_global_bindings, ir_emit_module_type_decls_only, ir_global_needs_runtime_init, ir_preregister_all_impl_specializations, ir_register_impl_method_entry, ir_use_module_names
+from ir_metadata_collect import ir_collect_root_import_metadata, ir_collect_root_phase_one_metadata, ir_collect_root_phase_two_metadata, ir_emit_global_bindings, ir_emit_module_type_decls_only, ir_global_needs_runtime_init, ir_preregister_all_impl_specializations, ir_register_impl_method_entry, EmittedModule, ir_enter_body_module, ir_leave_body_module
 from ir_test_emit import ir_emit_test_main
-from ir_lower import ir_block, ir_defer_emit_to_function_frame, ir_emit_value_for_target, ir_expr
+from ir_lower import ir_block, ir_defer_emit_to_function_frame, ir_emit_value_for_target
 from ir_alpha_rename import ir_alpha_rename_fn, ir_alpha_rename_module, ir_alpha_undo
 
 fn ir_display_name(name: String) -> String:
@@ -199,32 +199,8 @@ fn ir_impl_func_specialized(idx: Int, base_impl_type: String, instance_type: Str
     ir_current_impl_subst_params = []
     ir_current_impl_subst_args = []
 
-# what ir_enter_body_module replaced
-struct EmittedModule:
-    path: String
-    import_renames: Map[String, String]
-    module_aliases: Map[String, String]
-    source_file_id: Int
-
-# write bodies as the module at `path` does, until ir_leave_body_module: a generic function
-# and a default method that an impl inherits use the names of the module that declares them,
-# not of the one that they are emitted in.
-fn ir_enter_body_module(path: String) -> EmittedModule:
-    saved := EmittedModule(ir_active_generic_module_path, ir_import_renames, ir_module_aliases, ir_current_source_file_id)
-    ir_active_generic_module_path = path
-    ir_use_module_names(path)
-    if path.len() > 0 and ir_module_source_files.contains_key(path):
-        ir_current_source_file_id = ir_intern_file(ir_module_source_files[path])
-    return saved
-
-fn ir_leave_body_module(saved: EmittedModule):
-    ir_active_generic_module_path = saved.path
-    ir_import_renames = saved.import_renames
-    ir_module_aliases = saved.module_aliases
-    ir_current_source_file_id = saved.source_file_id
-
-# the same for a default method. it has nothing to replace when the impl is in the
-# interface's own module.
+# ir_enter_body_module for a default method. it has nothing to replace when the impl is in
+# the interface's own module.
 fn ir_enter_default_module(default_idx: Int) -> EmittedModule:
     path := declaration_module(default_idx)
     return ir_enter_body_module(if path == ir_current_module_path: "" else: path)
@@ -344,28 +320,7 @@ fn ir_emit_generic_specialization(key: String):
         ir_emit_func_header(spec_name, param_count, ret_type)
     ir_emit_fn_params_with_types(decl_idx, param_types)
     ir_func_returns.insert(spec_name, ret_type)
-    decode_hooks := IrDecodeHooks(ir_expr, ir_emit_value_for_target, ir_emit_default_return)
-    if concrete_types.len() == 1 and ir_is_config_decode_specialization(base_name, false, ir_active_generic_module_path, decl_idx):
-        ir_emit_config_decode_specialization_body(concrete_types[0], false, decode_hooks)
-    elif concrete_types.len() == 1 and ir_is_config_decode_specialization(base_name, true, ir_active_generic_module_path, decl_idx):
-        ir_emit_config_decode_specialization_body(concrete_types[0], true, decode_hooks)
-    elif concrete_types.len() == 1 and ir_is_handle_decode_specialization(base_name, ir_active_generic_module_path, decl_idx):
-        ir_emit_handle_decode_specialization_body(concrete_types[0], ir_active_generic_module_path, decode_hooks)
-    elif concrete_types.len() == 1 and ir_is_handle_decode_text_specialization(base_name, ir_active_generic_module_path, decl_idx):
-        ir_emit_handle_decode_text_specialization_body(concrete_types[0], ir_active_generic_module_path, concrete_types, ret_type)
-    elif concrete_types.len() == 1 and ir_is_handle_decode_path_specialization(base_name, ir_active_generic_module_path, decl_idx):
-        ir_emit_handle_decode_path_specialization_body(concrete_types[0], ir_active_generic_module_path, decode_hooks)
-    elif concrete_types.len() == 1 and ir_is_handle_decode_text_path_specialization(base_name, ir_active_generic_module_path, decl_idx):
-        ir_emit_handle_decode_text_path_specialization_body(concrete_types[0], ir_active_generic_module_path, concrete_types, ret_type)
-    elif concrete_types.len() == 1 and ir_is_json_decode_specialization(base_name, ir_active_generic_module_path, decl_idx, false):
-        ir_emit_json_decode_specialization_body(concrete_types[0], ir_active_generic_module_path, false, decode_hooks)
-    elif concrete_types.len() == 1 and ir_is_json_decode_specialization(base_name, ir_active_generic_module_path, decl_idx, true):
-        ir_emit_json_decode_specialization_body(concrete_types[0], ir_active_generic_module_path, true, decode_hooks)
-    elif concrete_types.len() == 1 and ir_is_json_decode_object_specialization(base_name, ir_active_generic_module_path, decl_idx):
-        ir_emit_json_decode_object_specialization_body(concrete_types[0], ir_active_generic_module_path, decode_hooks)
-    elif concrete_types.len() == 1 and ir_is_json_decode_path_specialization(base_name, ir_active_generic_module_path, decl_idx):
-        ir_emit_json_decode_path_specialization_body(concrete_types[0], ir_active_generic_module_path, decode_hooks)
-    else:
+    if spec_tids.is_empty() or not ir_emit_decoder_body(decl_idx, spec_tids[0]):
         # the body was type-checked against this specialization's concrete
         # types just above, so the ownership classification reads real
         # types here and the prologue every concrete body runs applies: the
@@ -399,9 +354,7 @@ fn ir_emit_generic_specializations():
             ir_generic_emitted_specializations.insert(key, 1)
         i += 1
 
-# returns a throwaway 0 so it can travel as a fn value: void
-# functions are not yet recognized by the function-value path.
-fn ir_emit_default_return() -> Int:
+fn ir_emit_default_return():
     ir_defer_emit_to_function_frame(false)
     ir_emit_rc_cleanup("")
     dr := ir_reg()
@@ -435,7 +388,6 @@ fn ir_emit_default_return() -> Int:
         ir_shared_oob_label = ""
     ir_emit_count_marks()
     ir_emit("endfunc")
-    return 0
 
 # a value-returning function whose body ends in a bare match has no explicit
 # return, so the match is the implicit return value. (Such functions return 0
@@ -757,7 +709,6 @@ pub fn emit_ir_lines(root_idx: Int) -> List[String]:
     root := get_node(root_idx)
     mut roots := ir_preloaded_import_roots.copy()
     roots.push(root_idx)
-    ir_json_index_declarations(roots)
     ir_current_source_file_id = ir_intern_file(ir_current_source_file)
     t1 := time.mono_nanos()
 
@@ -767,6 +718,8 @@ pub fn emit_ir_lines(root_idx: Int) -> List[String]:
     ir_collect_root_phase_one_metadata(root_idx)
     t2 := time.mono_nanos()
     ir_collect_root_phase_two_metadata(root_idx)
+    ir_own_import_renames = ir_import_renames
+    ir_own_module_aliases = ir_module_aliases
     t3 := time.mono_nanos()
 
     ir_lambda_count = 0

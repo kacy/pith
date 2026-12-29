@@ -210,9 +210,6 @@ crypto_verify_rsa_pss_sha384|b,b,b|-|-|
 crypto_verify_rsa_pss_sha512|b,b,b|-|-|
 crypto_verify_rsa_pkcs1_sha512|b,b,b|-|-|
 pith_json_float_bits|-,-,-|-|-|raw pointer plus span; returns f64 bits
-pith_json_unescape_span|-,-|own|json/mod.rs|raw pointer plus length; fresh string, or 0 for a bad escape
-pith_json_fill_struct_nested|b,b,c,-|own|json/mod.rs:96|struct_ptr is consumed: on success it goes into the ok box without a retain (json/), on failure it is released (json/); doc json/. Result is a fresh 3-slot result box (json/) with no dtor set, holding struct_ptr's count (ok) or a fresh error struct with its own dtor (err, json/)
-pith_json_fill_struct_lists|b,b,c,-,b,-|own|json/mod.rs:118|as fill_struct_nested; dtors_ptr table is borrowed ("belongs to the caller, which releases it after the call", json/)
 byte_buffer_new||-|bytes/buffer.rs:70|ByteBuffer is a single-owner, uncounted handle (no refcount field)
 byte_buffer_with_capacity|-|-|bytes/buffer.rs:80|uncounted ByteBuffer handle
 byte_buffer_write|-,b|pair:-|bytes/buffer.rs:154|ByteBuffer uncounted; Bytes borrowed (copied in). ok payload is a count; err payload is an owned fresh string (ffi_util.rs)
@@ -340,6 +337,7 @@ map_insert|b,b,b|-|collections/map/ops_str.rs:21|map retains value when heap-val
 map_insert_ikey|b,-,b|-|collections/map/ops_int.rs:17|retains value when heap-valued, releases displaced (collections/map/); int fast path stores raw
 pith_map_insert_cstr_owned|b,b,c|-|collections/map/ops_str.rs:36|takes caller's count when map is heap-valued; a primitive-valued map takes nothing (leak). Null key or invalid handle returns early without taking it (collections/map/, leak)
 pith_map_insert_ikey_owned|b,-,c|-|collections/map/ops_int.rs:29|takes caller's count on the heap-valued path (collections/map/); primitive int fast path takes nothing (leak)
+pith_map_insert_span|b,-,-,c,-|-|collections/map/ops.rs:28|takes caller's count after adopting arg 4's kind; arg 1 and 2 are the bytes of the key, copied (collections/map/)
 map_insert_kind|b,b,b,-|-|collections/map/ops_str.rs:52|borrowed: adopts tag when empty and Primitive, then retains; if it cannot own the kind adds a retain under arg 3's kind (leak, collections/map/). A map of a different heap kind also retains under its own tag
 map_insert_ikey_kind|b,-,b,-|-|collections/map/ops_int.rs:40|borrowed; same adopt/fallback as map_insert_kind
 map_insert_owned_kind|b,b,c,-|-|collections/map/ops_str.rs:78|takes caller's count after adopting; a map that cannot own the kind (non-empty Primitive) takes nothing (collections/map/, leak)
@@ -437,7 +435,7 @@ list_extend|b,b|-|collections/list/write.rs:649|appends elements of src to dst, 
 list_copy|b|own|collections/list/sort_slice.rs:116|fresh shallow copy of list with source's tag; retains each heap element
 set_copy|b|own|collections/set/ops.rs:355|fresh copy of set
 pith_register_overflow_traps|-,-|-|-|registers static .rodata overflow-trap PC table at main entry
-pith_json_format_float|-|own|json/mod.rs|fresh cstring holding shortest round-trip RFC 8259 JSON float (or "null" for non-finite)
+pith_json_format_float|-|own|json.rs|fresh cstring holding shortest round-trip RFC 8259 JSON float (or "null" for non-finite)
 pith_register_symtab|-|-|-|registers static .data.rel.ro symbol and line table descriptor at main entry
 backtrace_last_error||own|failure.rs|returns the empty literal or a fresh string holding the formatted stack trace of the last isolated runtime error
 backtrace_current||own|backtrace.rs|returns the empty literal or a fresh string holding the current formatted stack trace

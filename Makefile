@@ -2000,6 +2000,10 @@ cli-regressions-only:
 	out=$$(./target/release/pith test "$$tmpdir/harness.pith" 2>&1); \
 	status=$$?; \
 	set -e; \
+	ln -s "$$PWD" "$$tmpdir/checkout"; \
+	for module in bytes runtime/handle_table; do \
+		if ./target/release/pith check "$$tmpdir/checkout/std/$$module.pith" >/dev/null 2>&1; then pass=$$((pass+1)); echo "ok   std/$$module.pith through a symlink"; else echo "FAIL std/$$module.pith through a symlink"; fail=$$((fail+1)); fi; \
+	done; \
 	if [ $$status -ne 0 ] && echo "$$out" | grep -q "c after failure ... ok" && echo "$$out" | grep -q "2 passed, 1 failed"; then pass=$$((pass+1)); echo "ok   test harness runs every test after a failure"; else echo "FAIL test harness record-and-continue"; echo "$$out"; fail=$$((fail+1)); fi; \
 	printf 'test "equal lists match":\n    assert_eq([1, 2, 3], [1, 2, 3])\ntest "unequal lists differ":\n    assert_eq([1, 2], [1, 3])\n' > "$$tmpdir/eq.pith"; \
 	set +e; \

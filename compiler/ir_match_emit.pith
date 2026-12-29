@@ -7,8 +7,9 @@
 # module graph stays a strict DAG.
 
 from ast import Node, get_node, node_kind, unwrap_arm_expr, unwrap_tail_match
-from checker import c_get_expr_type, c_pattern_range_const, c_pattern_type
-from types import get_type_info, get_type_name
+from checker import c_get_expr_type, c_pattern_range_const, c_pattern_type, optional_inner_or_self
+from types import get_type_info, get_type_name, is_array_type, stored_bytes
+from ir_storage_emit import ir_array_address, ir_copy_array, ir_declare_array, ir_struct_array
 from ir_builder import ir_emit, ir_label, ir_new_temp_name, ir_reg
 from ir_state import IrEmitHooks, ir_var_regs, ir_var_types, ir_current_func_return_kind, ir_untracked_rc_binds, ir_borrowed_pat_binds, ir_kinded_rc_binds, ir_last_was_ret, ir_boxed_enums, ir_enum_payload_kinds, ir_is_decl_tparam, ir_struct_field_index_lookup, ir_struct_names, ir_match_subject_tid, ir_match_pin_slot, ir_match_pin_slot_kind, ir_match_enter, ir_match_leave, ir_match_hoisted_tag_subj, ir_match_hoisted_tag_reg
 from ir_count_marks import ir_emit_holds_mark
@@ -760,7 +761,14 @@ fn ir_emit_pattern_bindings(pat_idx: Int, subj_r: Int, subj_type: String, counte
         kinds := ir_pattern_slot_kinds(pat_idx)
         for sub_idx, i in pat.children:
             sub := get_node(sub_idx)
-            if sub.kind == "pat_binding":
+            if sub.kind == "pat_binding" and is_array_type(c_pattern_type(sub_idx)):
+                # only a field of a struct can be an array, and the name gets a copy of it
+                struct_tid := optional_inner_or_self(ir_pattern_tid(pat_idx, ir_match_subject_tid))
+                size := stored_bytes(c_pattern_type(sub_idx))
+                ir_declare_array(sub.value, size)
+                ir_copy_array(ir_array_address(sub.value), ir_struct_array(value_r, struct_tid, i), size)
+                ir_var_types.insert(sub.value, kinds[i])
+            elif sub.kind == "pat_binding":
                 mut kind := "unknown"
                 if i < kinds.len():
                     kind = kinds[i]

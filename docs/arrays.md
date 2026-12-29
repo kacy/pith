@@ -89,7 +89,8 @@ A function that changes a parameter needs `mut`, and changes a copy. To change a
 the caller, return the new one, or pass a struct that has the array. The struct is still
 shared, as `row` and `same_row` are above.
 
-A `for` loop walks over the elements as they were when the loop began.
+A `for` loop walks over the elements as they were when the loop began. A pattern such as
+`Row(cells: c)` gives `c` a copy.
 
 Two arrays of the same type can be compared with `==` and `!=`, which look at the elements.
 

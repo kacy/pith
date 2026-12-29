@@ -95,6 +95,77 @@ fn branches(p: Pair!, i: Int) -> Int:
         return a.err.to_upper().len() + size(c)
     return a.ok.0.len() + size(b) + size(c)
 
+# functions whose return type doesn't say that they return a result. each hands on a box that
+# its caller holds, and the caller takes what it gets for its own.
+struct Two[T]:
+    mut a: T
+    mut b: T
+
+impl Two[T]:
+    fn first() -> T:
+        return Box(self.a).v
+
+    fn either(x: T, c: Bool) -> T:
+        return if c: (x, 1).0 else: self.b
+
+interface Hands:
+    type Row
+    fn hand(x: Pair!) -> Row
+
+impl Hands for Item:
+    type Row = Pair!
+    fn hand(x: Pair!) -> Row:
+        return [x][0]
+
+fn of_field[T](x: T) -> T:
+    return Box(x).v
+
+fn of_tuple[T](x: T) -> T:
+    z := (x, 1).0
+    return z
+
+fn of_map[T](x: T) -> T:
+    return {"a": x}["a"]
+
+fn of_last[T](x: T, y: T) -> T:
+    mut xs := [y, x]
+    return xs.pop().unwrap_or(y)
+
+fn of_let[T](x: T, y: T) -> T:
+    return if let z = [x].first(): z else: y
+
+fn of_match[T](x: T, y: T, i: Int) -> T:
+    return match i % 3:
+        0 => (x, 1).0
+        1 => Box(y).v
+        _ => same(x)
+
+fn of_call[U](x: Pair!, f: fn(Pair!) -> U) -> U:
+    return f(x)
+
+fn of_row[H: Hands](h: H, x: Pair!) -> H.Row:
+    return h.hand(x)
+
+fn hands(p: Pair!, q: Pair!, i: Int) -> Int:
+    a := of_field(p)
+    b := of_tuple(p)
+    c := if i % 2 == 0: of_map(p) else: q
+    d := of_last(p, q)
+    e := if i % 2 == 0: q else: of_let(p, q)
+    f := of_match(p, q, i)
+    first := size(a) + size(b) + size(c) + size(d) + size(e) + size(f)
+    g := of_call(p, fn(x: Pair!) => pair(x).0)
+    short := fn(x: Pair!) => Box(x).v
+    h := short(p)
+    block := fn(x: Pair!):
+        return both(x)[1]
+    j := if i % 2 == 0: block(p) else: block(q)
+    k := Two(p, q).first()
+    m := Two(q, p).either(p, i % 2 == 0)
+    n := await spawn of_field(p)
+    o := of_row(Item("h"), p)
+    return first + size(g) + size(h) + size(j) + size(k) + size(m) + size(n) + size(o)
+
 # a result that is wrapped on its way into a call
 fn wraps(i: Int) -> Int:
     f := size_of
@@ -118,4 +189,4 @@ fn main():
         q := load(i + 1)
         before := size(p) + size(q)
         for round in 0..3:
-            print("{i} {reads(p, q, round)} {starts(p, [])} {branches(p, round)} {wraps(i + round)} {size(p) + size(q) == before}")
+            print("{i} {reads(p, q, round)} {starts(p, [])} {branches(p, round)} {hands(p, q, round)} {wraps(i + round)} {size(p) + size(q) == before}")

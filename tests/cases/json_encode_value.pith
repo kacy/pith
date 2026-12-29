@@ -81,6 +81,17 @@ fn deep(levels: Int) -> Deep:
         root = Deep(root)
     return root
 
+# a chain that ends in a list or a map
+struct End[T]:
+    pub next: End[T]?
+    pub items: T
+
+fn end[T](levels: Int, items: T) -> End[T]:
+    mut root := End[T](none, items)
+    for _ in 1..levels:
+        root = End[T](root, items)
+    return root
+
 fn length_or_error(made: String!) -> String:
     if made.is_ok:
         return "{made.ok.len()} bytes"
@@ -143,6 +154,11 @@ fn show_limits() -> Int!:
     # 257 objects and lists in each other are the most
     for levels in [256, 257, 258]:
         print("{levels} structs: {length_or_error(json.encode_value(deep(levels)))}")
+    for levels in [256, 257]:
+        numbers: List[Int] := []
+        counts: Map[String, Int] := {}
+        print("{levels} structs and a list: {length_or_error(json.encode_value(end(levels, numbers)))}")
+        print("{levels} structs and a map: {length_or_error(json.encode_value(end(levels, counts)))}")
     for levels in [128, 154, 155, 400]:
         print("a chain of {levels}: {length_or_error(json.encode_value(chain(levels)))}")
     loop := leaf("loop")

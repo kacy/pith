@@ -26,6 +26,7 @@ from lexer import int_literal_magnitude
 from checker_modules import module_generic_target_name, module_default_alias, module_import_target_name, split_qualified_name, split_variant_pattern_name
 import checker_tables as ct
 from checker_tables import CheckerTablesSnapshot, c_set_expr_type, c_has_expr_type, record_definition, register_struct_instance_meta, struct_instance_decl_of, register_enum_instance_meta, enum_instance_decl_of, register_struct_decl_module, register_generic_decl_module, generic_decl_module_of, has_generic_decl_module, register_impl_method_module, declaration_module, struct_declared_module, is_runtime_buffer_type, register_interface_decl_node, interface_declaration_node, register_implementation, has_implementation_key, declaration_has_generic_params, is_interface_type, interface_value_blocker, is_interface_value_type, encode_tid_list, register_extern_struct
+from checker_instances import InstancesSnapshot, add_request, enter_new_type, enter_request, enter_type_request, instance_refusal, reset_instances, restore_instances_snapshot, take_instances_snapshot
 import checker_guards as cg
 from checker_guards import GuardStateSnapshot, register_struct_field_guard, struct_field_guard_of, is_weak_field, register_struct_field_frozen, register_struct_field_weak, locked_paths_contains, push_locked_path, pop_locked_path, swap_locked_paths, restore_locked_paths, enter_guard_lambda, leave_guard_lambda, guard_of_value, path_is_held, all_shards_are_held, shard_index_key_pair, require_held_key, require_sharded_held_key, check_guarded_field, locked_path_text, locked_path_key, locked_path_names, locked_body_reassigns, locked_path_has_indexed_prefix, note_locked_path_fields, buffer_path, note_field_write, note_shared_field_site, check_guard_rules, check_lock_escapes_in_block, holds_shared_buffer_type
 from driver import dr_is_trusted_std_bytes_file
@@ -92,10 +93,10 @@ pub mut generic_call_subst: Map[Int, String] := {}
 # "M\t<method idx>\t<instance tid>" for a plain method of a generic struct
 # against one instance it is called on. a walk can queue more, so the drain
 # loops until the queue stops growing. `queued` keeps a pending entry from being pushed
-# twice; `checked` keeps a walked one from being walked again in a later
+# twice, and has the number of its request (checker_instances.pith); `checked` keeps a walked one from being walked again in a later
 # module's drain.
 mut generic_body_worklist: List[String] := []
-mut generic_body_queued: Map[String, Bool] := {}
+mut generic_body_queued: Map[String, Int] := {}
 mut generic_body_checked: Map[String, Bool] := {}
 # the drop method of each generic struct that implements Drop, mapped to the
 # struct's declaration, and whether its escape walk has run. a generic body
@@ -103,13 +104,6 @@ mut generic_body_checked: Map[String, Bool] := {}
 # instance has been walked (check_generic_drops).
 mut generic_drop_decls: Map[Int, Int] := {}
 mut generic_drop_walked: Map[String, Bool] := {}
-# the generics that ask for themselves at a larger type without end, as `f[T]` calling
-# `f[List[T]]` does and `struct Boom[T]: next: Boom[List[T]]?`. each is reported (E267) and
-# gets no further instances. a type that never stops growing nests ever deeper, so the depth
-# tells it from a program with many types. the length stops one that doubles, like `(T, T)`.
-mut runaway_generics: Set[Int] := {}
-TYPE_NESTING_LIMIT := 32
-TYPE_NAME_LIMIT := 4096
 mut signature_alias_tables: Map[String, Map[String, String]] := {}
 # per-module snapshots taken as each module is checked, so a generic body
 # one module declares can be walked during a later module's turn with the
@@ -367,7 +361,7 @@ pub fn initialize_checker(file_path: String):
     generic_body_worklist.clear()
     generic_body_queued.clear()
     generic_body_checked.clear()
-    runaway_generics.clear()
+    reset_instances()
     generic_drop_decls.clear()
     generic_drop_walked.clear()
     signature_alias_tables.clear()
@@ -2701,7 +2695,9 @@ fn check_generic_drops():
                 already_checked := generic_body_checked.contains_key(entry)
                 if not already_checked:
                     generic_body_checked.insert(entry, true)
+                previous_request := enter_type_request(tid)
                 c_check_method_specialization(m, tid, not already_checked)
+                enter_request(previous_request)
                 drain_generic_body_worklist()
                 # Re-bind call targets to this exact specialization before the
                 # escape walk in case worklist draining walked another instance.
@@ -10844,7 +10840,8 @@ fn instantiate_generic_struct_type(decl_idx: Int, type_args: List[Int]) -> Int:
     existing := lookup_type_id(inst_name)
     if existing != -1:
         return existing
-    if refuse_runaway_generic(decl_idx, inst_name):
+    request := request_instance(decl_idx, inst_name)
+    if request < 0:
         return TID_ERR
     generic_params := collect_generic_parameter_names(decl)
     # register the instance under an empty shell before resolving its fields,
@@ -10854,6 +10851,7 @@ fn instantiate_generic_struct_type(decl_idx: Int, type_args: List[Int]) -> Int:
     mut shell_types: List[Int] := []
     mut shell_bools: List[Bool] := []
     tid := add_type_info(ti_struct(inst_name, shell_names, shell_types, shell_bools, shell_bools))
+    previous_request := enter_new_type(tid, request)
     register_type_name(inst_name, tid)
     # remember the type-args + base name on the instance tid so dispatch can
     # substitute the struct's type parameters in method signatures
@@ -10888,6 +10886,7 @@ fn instantiate_generic_struct_type(decl_idx: Int, type_args: List[Int]) -> Int:
             else:
                 field_types.push(TID_ERR)
     set_type_info(tid, ti_struct(inst_name, field_names, field_types, field_pub, field_mut))
+    enter_request(previous_request)
     return tid
 
 fn instantiate_generic_enum_type(decl_idx: Int, type_args: List[Int]) -> Int:
@@ -10897,7 +10896,8 @@ fn instantiate_generic_enum_type(decl_idx: Int, type_args: List[Int]) -> Int:
     existing := lookup_type_id(inst_name)
     if existing != -1:
         return existing
-    if refuse_runaway_generic(decl_idx, inst_name):
+    request := request_instance(decl_idx, inst_name)
+    if request < 0:
         return TID_ERR
     generic_params := collect_generic_parameter_names(decl)
     # same shell-first registration as the struct path: a variant payload can
@@ -10906,6 +10906,7 @@ fn instantiate_generic_enum_type(decl_idx: Int, type_args: List[Int]) -> Int:
     mut shell_variants: List[String] := []
     mut shell_variant_types: List[List[Int]] := []
     tid := add_type_info(ti_enum(inst_name, shell_variants, shell_variant_types))
+    previous_request := enter_new_type(tid, request)
     register_type_name(inst_name, tid)
     enum_instance_type_args.insert(tid, encode_tid_list(type_args))
     enum_instance_base_name.insert(tid, base_name)
@@ -10922,6 +10923,7 @@ fn instantiate_generic_enum_type(decl_idx: Int, type_args: List[Int]) -> Int:
                 vtypes.push(resolve_type_with_substitution_map(vc, generic_params, type_args))
             variant_types.push(vtypes)
     set_type_info(tid, ti_enum(inst_name, variant_names, variant_types))
+    enter_request(previous_request)
     return tid
 
 # ---------------------------------------------------------------
@@ -11066,32 +11068,21 @@ pub fn c_generic_call_subst(node_idx: Int) -> List[Int]:
     mut empty: List[Int] := []
     return empty
 
-# E267 when the instance of a generic with these type arguments is one of a series that
-# never ends, or when the generic has asked for such an instance before.
-fn refuse_runaway_generic(decl_idx: Int, type_arguments: String) -> Bool:
-    if not runaway_generics.contains(decl_idx) and not nests_too_deep(type_arguments):
-        return false
-    runaway_generics.add(decl_idx)
-    file := checker_current_file_path()
-    checker_set_file_path(checker_module_files.get_default(declaration_module(decl_idx), file))
-    suffix := checker_set_message_suffix("")
-    report_error_at_name(decl_idx, "E267", "'{node_value(decl_idx)}' asks for itself at a larger type each time, without end; type arguments can nest {TYPE_NESTING_LIMIT} deep")
-    checker_set_message_suffix(suffix)
-    checker_set_file_path(file)
-    return true
-
-fn nests_too_deep(type_name: String) -> Bool:
-    if type_name.len() > TYPE_NAME_LIMIT:
-        return true
-    mut depth := 0
-    for ch in type_name:
-        if ch == "[":
-            depth += 1
-            if depth > TYPE_NESTING_LIMIT:
-                return true
-        elif ch == "]":
-            depth -= 1
-    return false
+# ask for the instance of the generic at `decl_idx` whose type arguments are written
+# `type_arguments`. returns the request, or -1 after E267 when it is one of a series that
+# goes on for too long.
+fn request_instance(decl_idx: Int, type_arguments: String) -> Int:
+    request := add_request(decl_idx, type_arguments)
+    if request >= 0:
+        return request
+    if let refusal = instance_refusal(decl_idx):
+        file := checker_current_file_path()
+        checker_set_file_path(checker_module_files.get_default(declaration_module(refusal.decl_idx), file))
+        suffix := checker_set_message_suffix("")
+        report_error_at_name(refusal.decl_idx, "E267", refusal.reason)
+        checker_set_message_suffix(suffix)
+        checker_set_file_path(file)
+    return request
 
 # queue a generic function's body, or a generic method's on a concrete
 # owner, for a walk against `tids`. `self_tid` is the owner for a method and
@@ -11107,10 +11098,8 @@ fn queue_function_specialization(decl_idx: Int, self_tid: Int, tids: List[Int]):
     entry := "F\t{decl_idx}\t{self_tid}\t{encode_tid_list(tids)}"
     if generic_body_checked.contains_key(entry) or generic_body_queued.contains_key(entry):
         return
-    if refuse_runaway_generic(decl_idx, build_instantiated_type_name("", tids)):
-        return
-    generic_body_queued.insert(entry, true)
-    generic_body_worklist.push(entry)
+    owner := if self_tid < 0: "" else: get_type_name(self_tid)
+    queue_body(entry, decl_idx, build_instantiated_type_name(owner, tids))
 
 # queue a plain method of a generic struct for a walk against one instance.
 fn queue_method_specialization(method_idx: Int, inst_tid: Int):
@@ -11119,8 +11108,13 @@ fn queue_method_specialization(method_idx: Int, inst_tid: Int):
     entry := "M\t{method_idx}\t{inst_tid}"
     if generic_body_checked.contains_key(entry) or generic_body_queued.contains_key(entry):
         return
-    generic_body_queued.insert(entry, true)
-    generic_body_worklist.push(entry)
+    queue_body(entry, method_idx, get_type_name(inst_tid))
+
+fn queue_body(entry: String, decl_idx: Int, type_arguments: String):
+    request := request_instance(decl_idx, type_arguments)
+    if request >= 0:
+        generic_body_queued.insert(entry, request)
+        generic_body_worklist.push(entry)
 
 # a method call whose receiver is a generic struct instance: queue the
 # method's body against that instance. the pairs walked are the ones the
@@ -11316,12 +11310,14 @@ fn drain_generic_body_worklist():
         prev_severity = checker_set_severity_override("warning")
     checker_begin_dedup()
     recording_generic_types = true
-    # the last body first, so that a generic that never stops reaches the limit before the
+    # the last body first, so that a generic that never stops reaches its limit before the
     # others that it asked for on the way
     while let entry = generic_body_worklist.pop():
         if generic_body_checked.contains_key(entry) == false:
             generic_body_checked.insert(entry, true)
+            previous_request := enter_request(generic_body_queued[entry])
             check_worklist_entry(entry)
+            enter_request(previous_request)
     generic_body_queued = {}
     recording_generic_types = false
     checker_end_dedup()
@@ -11380,9 +11376,9 @@ pub struct CheckerSnapshot:
     pub active_subst_args: List[Int]
     pub generic_call_subst: Map[Int, String]
     pub generic_body_worklist: List[String]
-    pub generic_body_queued: Map[String, Bool]
+    pub generic_body_queued: Map[String, Int]
     pub generic_body_checked: Map[String, Bool]
-    pub runaway_generics: Set[Int]
+    pub instances: InstancesSnapshot
     pub generic_drop_decls: Map[Int, Int]
     pub generic_drop_walked: Map[String, Bool]
     pub signature_alias_tables: Map[String, Map[String, String]]
@@ -11464,7 +11460,7 @@ pub fn take_checker_snapshot() -> CheckerSnapshot:
         generic_body_worklist: generic_body_worklist.copy(),
         generic_body_queued: generic_body_queued.copy(),
         generic_body_checked: generic_body_checked.copy(),
-        runaway_generics: runaway_generics.copy(),
+        instances: take_instances_snapshot(),
         generic_drop_decls: generic_drop_decls.copy(),
         generic_drop_walked: generic_drop_walked.copy(),
         signature_alias_tables: copy_nested_string_map(signature_alias_tables),
@@ -11547,7 +11543,7 @@ pub fn restore_checker_snapshot(s: CheckerSnapshot):
     generic_body_worklist = s.generic_body_worklist.copy()
     generic_body_queued = s.generic_body_queued.copy()
     generic_body_checked = s.generic_body_checked.copy()
-    runaway_generics = s.runaway_generics.copy()
+    restore_instances_snapshot(s.instances)
     generic_drop_decls = s.generic_drop_decls.copy()
     generic_drop_walked = s.generic_drop_walked.copy()
     signature_alias_tables = copy_nested_string_map(s.signature_alias_tables)

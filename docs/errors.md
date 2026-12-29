@@ -1121,13 +1121,26 @@ type each time would need an endless number of them: if `fn grow[T](x: T)` calls
 `grow([x])`, it asks for `T`, then `List[T]`, then `List[List[T]]`. A struct or an enum does
 the same with a field such as `next: Boom[List[T]]?`.
 
-The compiler stops at type arguments that nest more than 32 deep, or whose name is longer
-than 4096 bytes, and reports the generic once:
+The compiler records which instance asked for which. When one generic has asked for itself
+in this way 100 times, each time at a larger type than before, the compiler stops and
+reports it once:
 
 ```
-error[E267]: 'grow' asks for itself at a larger type each time, without end; type arguments can nest 32 deep
+error[E267]: 'grow' asks for itself at ever larger types, 100 levels deep; the compiler stops there
   1 | fn grow[T](x: T, n: Int) -> Int:
          ^
+```
+
+The size of a type alone is never the reason. A program can use a list that nests 200 deep,
+or put 200 adapters around each other.
+
+There is also a limit on the whole program: 50,000 instances, and 8,000,000 characters in
+the names of their types. It stops generics that branch, where each of 20 functions uses the
+next one at two new types and the last one gets a million types. It also stops a type that
+doubles each time, such as `Boom[(T, T)]`, long before it is 100 levels deep:
+
+```
+error[E267]: the program uses its generics at 50001 combinations of types, with 7386125 characters of type names; the compiler stops there, at 'f13'
 ```
 
 `PITH_CHECK_GENERIC_BODIES=off` and `silent` leave out the report for functions and methods.

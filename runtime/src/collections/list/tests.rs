@@ -475,15 +475,17 @@ fn a_cleared_list_of_strings_fills_the_same_buffer_again() {
 #[test]
 fn a_cleared_list_of_strings_keeps_only_a_short_buffer() {
     unsafe {
-        for (held, kept) in [(CLEARED_BUF_MAX_CAP, CLEARED_BUF_MAX_CAP), (CLEARED_BUF_MAX_CAP + 1, 0)]
-        {
+        for (held, is_kept) in [(20, true), (CLEARED_BUF_MAX_CAP + 1, false)] {
             let list = pith_list_new(8, 1);
             for _ in 0..held {
                 let s = crate::pith_copy_bytes_to_cstring(b"one of many");
                 pith_list_push_value_owned(list, s as i64);
             }
+            // the first buffer can be a recycled one of any size, and then so is a larger one
+            let capacity = || (&*(list.ptr as *const ListImpl)).values8.cap;
+            let before = capacity();
             pith_list_clear_value(list);
-            assert_eq!((&*(list.ptr as *const ListImpl)).values8.cap, kept);
+            assert_eq!(capacity(), if is_kept { before } else { 0 });
             assert_eq!(pith_list_len(list), 0);
             pith_list_release(list);
         }

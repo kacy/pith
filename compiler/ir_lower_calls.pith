@@ -1198,7 +1198,7 @@ fn ir_emit_typed_receiver_method(idx: Int, hooks: IrEmitHooks, emit_opt_check: f
                 return ir_emit_pointer_method(idx, node, mname, hooks)
             if mname == "pointer" and (recv_tid == TID_STRING or recv_tid == TID_BYTES):
                 return ir_emit_address_of(recv_tid, hooks.emit_expr(node.children[0]))
-            if recv_info.kind == "primitive" and (mname == "wrapping_add" or mname == "wrapping_sub" or mname == "wrapping_mul"):
+            if is_integer_type(recv_tid) and (mname == "wrapping_add" or mname == "wrapping_sub" or mname == "wrapping_mul"):
                 # the plain op wraps at 64 bits, and a narrow type then
                 # wraps into its own range
                 obj_r := hooks.emit_expr(node.children[0])
@@ -1217,7 +1217,7 @@ fn ir_emit_typed_receiver_method(idx: Int, hooks: IrEmitHooks, emit_opt_check: f
             if mname == "to_float" and ir_is_unsigned_word(recv_tid):
                 return ir_emit_unsigned_to_float(hooks.emit_expr(node.children[0]))
             wrap_target := wrapping_conversion_target(mname)
-            if recv_info.kind == "primitive" and wrap_target.len() > 0:
+            if is_integer_type(recv_tid) and wrap_target.len() > 0:
                 obj_r := hooks.emit_expr(node.children[0])
                 return ir_wrap_to_tid(lookup_type_id(wrap_target), obj_r)
             if c_has_expr_type(node.children[0]) and is_integer_type(recv_tid) and mname == "trailing_zeros" and node.children.len() == 1:

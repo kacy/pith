@@ -288,7 +288,9 @@ fn ir_emit_generic_specialization(key: String):
         ir_current_impl_subst_args = owner_kinds
     saved_display_name := ir_current_func_display_name
     saved_module := ir_enter_body_module(ir_generic_decl_module_paths.get_default(base_name, ""))
-    ir_prepare_func_emission(ret_type)
+    emit_ret := if ir_result_reg_funcs.contains_key(spec_name): "result_reg" else: ret_type
+    ir_prepare_func_emission(emit_ret)
+    ir_current_arc_func = spec_name
     # a return type written as the bare parameter (`-> T`) is an optional
     # whenever the type argument is one, and the return path must then forward
     # the value instead of boxing it: the substituted kind is "tuple", which
@@ -314,10 +316,10 @@ fn ir_emit_generic_specialization(key: String):
     ir_emit_func_meta(spec_name, ir_current_source_file_id, ir_decl_def_line(decl_node), spec_disp)
     if owner_type.len() > 0:
         ir_current_impl_type = owner_type
-        ir_emit_func_header(spec_name, param_count + 1, ret_type)
+        ir_emit_func_header(spec_name, param_count + 1, emit_ret)
         ir_emit_named_param("self", owner_type)
     else:
-        ir_emit_func_header(spec_name, param_count, ret_type)
+        ir_emit_func_header(spec_name, param_count, emit_ret)
     ir_emit_fn_params_with_types(decl_idx, param_types)
     ir_func_returns.insert(spec_name, ret_type)
     if spec_tids.is_empty() or not ir_emit_decoder_body(decl_idx, spec_tids[0]):

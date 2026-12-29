@@ -422,6 +422,17 @@ pub fn stored_bytes(tid: Int) -> Int:
         return 2
     return if tid == TID_INT32 or tid == TID_UINT32: 4 else: 8
 
+## the word of a struct where the array of its field number `at` starts. each field has a
+## word of its own first, which stays 0 for an array, and the arrays follow. the words of the
+## whole struct for the number after the last field.
+pub fn array_field_word(struct_tid: Int, at: Int) -> Int:
+    field_types := get_type_info(struct_tid).field_types
+    mut word := field_types.len()
+    for tid in field_types.slice(0, at):
+        if is_array_type(tid):
+            word += (stored_bytes(tid) + 7) / 8
+    return word
+
 # true only for the sentinel the checker returns from an expression it
 # could not type. that sentinel is TID_ERR == 15, an ordinary positive
 # id, so `tid >= 0` is not a valid "did this type check" test — this

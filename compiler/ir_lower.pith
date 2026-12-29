@@ -25,7 +25,7 @@ from ir_dtors_tracers import ir_emit_share_expr, ir_emit_share_into, ir_emit_sha
 from ir_synth_helpers import ir_binary_is_optional_compare, ir_emit_err_result_tuple, ir_emit_for_loop_marks, ir_emit_for_loop_value_binding, ir_emit_for_map_kv_marks, ir_emit_for_map_values_marks, ir_emit_ident_load, ir_emit_lambda_capture_loads, ir_emit_lambda_capture_setup, ir_emit_lambda_default_return, ir_emit_lambda_hidden_param, ir_emit_lambda_params, ir_emit_let_bindings, ir_emit_let_cond, ir_emit_main_box_error_exit, ir_emit_main_error_exit, ir_emit_main_error_report, ir_emit_main_zero_ret, ir_emit_ok_result_tuple, ir_emit_optional_binary_compare, ir_emit_result_field_access, ir_emit_ret_err_value, ir_emit_some_over, ir_emit_value_binary, ir_named_function_value_wrapper, ir_try_emit_none_to_none_compare
 from ir_test_emit import ir_test_fail_return, ir_test_result_error_return
 from ir_lower_data import ir_emit_byte_operand_with, ir_emit_call_arg_with, ir_emit_holder_value_with, ir_emit_interface_value, ir_emit_list_literal, ir_emit_map_literal, ir_emit_owned_branch_value_with, ir_emit_owned_field_default, ir_emit_select_expr, ir_emit_set_literal, ir_emit_string_add_expr, ir_emit_string_interp, ir_emit_struct_init, ir_emit_tuple_literal, ir_emit_value_for_target_inner_with, ir_emit_value_for_target_with, ir_emit_weak_payload_with, ir_try_emit_string_self_append
-from ir_arrays import IrElement, ir_array_can_change, ir_array_local, ir_array_storage, ir_compare_arrays, ir_copied_array, ir_element_number, ir_element_of, ir_fill_array, ir_inner_array, ir_is_array, ir_note_loop_count, ir_note_loop_range, ir_read_element, ir_write_element
+from ir_arrays import IrElement, ir_array_local, ir_array_storage, ir_array_until_use, ir_compare_arrays, ir_element_number, ir_element_of, ir_end_struct_use, ir_field_array, ir_field_array_in_use, ir_fill_array, ir_inner_array, ir_is_array, ir_is_field_array, ir_note_loop_count, ir_note_loop_range, ir_read_element, ir_use_struct_of, ir_write_element
 from ir_lower_calls import ir_emit_method_call, ir_emit_static_call, ir_opt_pair_payload_kind, ir_try_emit_fused_map_index_propagate
 from ir_metadata_collect import EmittedModule, ir_enter_body_module, ir_leave_body_module, ir_lookup_const_global
 
@@ -362,7 +362,7 @@ fn ir_emit_short_circuit_logic(node: Node) -> Int:
 fn ir_emit_binary_expr(node: Node) -> Int:
     if node.value == "eq" or node.value == "neq":
         if ir_is_array(node.children[0]):
-            left_r := ir_expr(node.children[0])
+            left_r := ir_array_until_use(node.children[0], ir_expr(node.children[0]), [node.children[1]])
             return ir_compare_arrays(left_r, ir_expr(node.children[1]), c_get_expr_type(node.children[0]), node.value == "eq")
         # `none == none` is decided without building either operand. both
         # sides now lower to a fresh optional tuple, so comparing the emitted
@@ -633,10 +633,10 @@ fn ir_emit_spawn_wrapper(call_idx: Int) -> Int:
     ir_emit_func_meta(wrapper_name, ir_current_source_file_id, spawn_line, spawn_disp)
     ir_emit_func_header(wrapper_name, 1, "unknown")
     ir_emit_lambda_hidden_param()
-    ir_emit_lambda_capture_loads(captures)
     for cap in captures:
         if spawn_cap_types.contains_key(cap):
             ir_var_types.insert(cap, spawn_cap_types[cap])
+    ir_emit_lambda_capture_loads(captures)
     ir_rc_prologue_captures = captures
     ir_emit_rc_prologue(call_idx)
     ir_rc_prologue_captures = []
@@ -895,7 +895,11 @@ fn ir_emit_fail_expr(node: Node) -> Int:
 
 fn ir_emit_index_expr(idx: Int, node: Node) -> Int:
     if ir_is_array(node.children[0]):
-        return ir_read_element(ir_element_of(node, ir_lower_hooks()), ir_lower_hooks())
+        hooks := ir_lower_hooks()
+        in_use := ir_use_struct_of(idx, [], hooks)
+        element_r := ir_read_element(ir_element_of(node, hooks), hooks)
+        ir_end_struct_use(idx, in_use)
+        return element_r
     obj_r := ir_expr(node.children[0])
     # `s.split(",")[0]`, `make().items[i]`: the container dies with the read.
     # a counted element takes a count of its own first, since the container
@@ -1292,15 +1296,19 @@ fn ir_try_emit_map_count_if(node: Node) -> Bool:
 # --- arrays ---
 
 # the address of the array that an expression gives: the storage of a variable or of a
-# part of one, or new storage with the array in it.
+# part of one, or new storage with the array in it. an array in a struct is used in place
+# only while the struct is in use, since nothing else keeps the struct.
 fn ir_emit_array(idx: Int, node: Node) -> Int:
     name := ir_array_storage(idx)
     if name.len() > 0:
         return ir_array_address(name)
-    if node.kind == "index":
-        return ir_inner_array(ir_element_of(node, ir_lower_hooks()), ir_lower_hooks())
     if idx == ir_tail_match_node:
         return ir_expr_complex(idx, node)
+    if not ir_is_field_array(idx) or ir_field_array_in_use(idx):
+        if node.kind == "index":
+            return ir_inner_array(ir_element_of(node, ir_lower_hooks()), ir_lower_hooks())
+        if node.kind == "field_access":
+            return ir_field_array(idx)
     to_r := ir_new_array(stored_bytes(c_get_expr_type(idx)))
     ir_emit_array_into(idx, to_r)
     return to_r
@@ -1321,8 +1329,10 @@ pub fn ir_emit_array_into(idx: Int, to_r: Int):
     if node.kind == "call" and ir_is_array_constructor(node):
         ir_fill_array(to_r, tid, ir_expr(ir_call_arg_expr_index(node.children[1])), ir_lower_hooks())
         return
-    if node.kind == "index" or ir_array_storage(idx).len() > 0:
+    if ir_names_array(idx):
+        in_use := ir_use_struct_of(idx, [], ir_lower_hooks())
         ir_copy_array(to_r, ir_expr(idx), stored_bytes(tid))
+        ir_end_struct_use(idx, in_use)
         return
     # a call, an `if` or a `match`. those write to the target that is set here
     saved_target := ir_array_target
@@ -1335,6 +1345,10 @@ pub fn ir_emit_array_into(idx: Int, to_r: Int):
         ir_expr_complex(idx, node)
     ir_array_target = saved_target
     ir_array_call_idx = saved_call
+
+# whether an expression names an array, or a part of one, that is stored already
+fn ir_names_array(idx: Int) -> Bool:
+    return node_kind(idx) == "index" or ir_array_storage(idx).len() > 0 or ir_is_field_array(idx)
 
 # whether a call is `Array[T, N](value)`
 fn ir_is_array_constructor(call: Node) -> Bool:
@@ -1349,27 +1363,27 @@ fn ir_emit_array_assign(target_idx: Int, value_idx: Int):
     if local.len() > 0 and not ir_subtree_mentions_ident(value_idx, local) and not ir_has_active_defers(true):
         ir_emit_array_into(value_idx, ir_expr(target_idx))
         return
-    if get_node(value_idx).kind == "index" or ir_array_storage(value_idx).len() > 0:
-        to_r := ir_expr(target_idx)
+    in_use := ir_use_struct_of(target_idx, [value_idx], ir_lower_hooks())
+    to_r := ir_expr(target_idx)
+    if ir_names_array(value_idx):
+        ir_emit_array_into(value_idx, to_r)
+    else:
         ir_copy_array(to_r, ir_expr(value_idx), size)
-        return
-    made_r := ir_expr(value_idx)
-    ir_copy_array(ir_expr(target_idx), made_r, size)
+    ir_end_struct_use(target_idx, in_use)
 
-# `a[i] = value` and `a[i] += value`, where `a` is an array
+# `a[i] = value` and `a[i] += value`, where `a` is an array of numbers
 fn ir_emit_element_store(target_idx: Int, value_idx: Int, compound_op: String):
-    if ir_is_array(target_idx):
-        ir_emit_array_assign(target_idx, value_idx)
-        return
     hooks := ir_lower_hooks()
+    in_use := ir_use_struct_of(target_idx, [value_idx], hooks)
     element := ir_element_of(get_node(target_idx), hooks)
     if compound_op.len() == 0:
         ir_write_element(element, ir_expr(value_idx), hooks)
-        return
-    # the read tests the index for both
-    current_r := ir_read_element(element, hooks)
-    value_r := ir_emit_compound_value(target_idx, current_r, value_idx, compound_op, false)
-    ir_write_element(IrElement(element.array_r, element.index_r, element.tid), value_r, hooks)
+    else:
+        # the read tests the index for both
+        current_r := ir_read_element(element, hooks)
+        value_r := ir_emit_compound_value(target_idx, current_r, value_idx, compound_op, false)
+        ir_write_element(IrElement(element.array_r, element.index_r, element.tid), value_r, hooks)
+    ir_end_struct_use(target_idx, in_use)
 
 # `name := value` for an array
 fn ir_emit_array_bind(parts: IrBindParts):
@@ -2808,10 +2822,10 @@ fn ir_emit_compound_assignment(node: Node):
     value_idx := node.children[1]
     target := get_node(target_idx)
     is_member := ir_is_module_member(target)
-    if not is_member and ir_emit_place_store(target_idx, value_idx, compound_op):
-        return
     if ir_is_array(value_idx):
         ir_emit_array_assign(target_idx, value_idx)
+        return
+    if not is_member and ir_emit_place_store(target_idx, value_idx, compound_op):
         return
     # a variable: this module's, or for `mod.name` a global of the other module, which has
     # the name ir_import_global_name gives it
@@ -3752,9 +3766,7 @@ fn ir_emit_for_array_stmt(node: Node, names: IrForBindingNames):
     array_idx := node.children[0]
     tid := c_get_expr_type(array_idx)
     count := get_type_info(tid).length
-    mut array_r := ir_expr(array_idx)
-    if ir_array_can_change(array_idx, [node.children[1]]):
-        array_r = ir_copied_array(array_r, stored_bytes(tid))
+    array_r := ir_array_until_use(array_idx, ir_expr(array_idx), [node.children[1]])
     if names.index_name.len() > 0:
         ir_note_loop_count(ir_loop_var_slot_name(ir_for_count, names.index_name), count)
     ir_emit_counted_loop(node, names, ir_zero_reg(), ir_emit_int_literal_text(count.to_string()), false, false, fn(at_r: Int) => ir_bind_loop_element(names, IrElement(array_r, at_r, tid)))

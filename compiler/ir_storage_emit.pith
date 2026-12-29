@@ -11,8 +11,9 @@ from ir_common import ir_import_target_name
 from ir_builder import ir_emit, ir_reg, ir_reset_loc, ir_new_temp_name
 from ir_state import ir_active_generic_module_path, ir_current_global_symbol, ir_current_module_path, ir_func_local_names, ir_global_kinds, ir_global_slot_names, ir_import_renames, ir_loop_var_slot, ir_map_value_types, ir_threadlocal_kinds, ir_threadlocal_slots, ir_tls_key_in, ir_var_regs, ir_var_types, ir_copied_params, ir_current_func_return_kind, ir_frame_arrays
 from ir_types import ir_rc_kind, ir_retkind
+from types import array_field_word, get_type_info, stored_bytes
 from ir_symbols import ir_import_global_name
-from ir_primitives import ir_kind_is_struct_header
+from ir_primitives import ir_emit_call1, ir_kind_is_struct_header
 
 # --- function headers & zero-return epilogues ------------------------------
 
@@ -34,6 +35,11 @@ pub fn ir_declare_array(name: String, size: Int):
         ir_frame_arrays.add(name)
         ir_emit("array {name} {size}")
 
+## the storage of the array in a variable.
+pub fn ir_variable_storage(name: String) -> String:
+    loop_slot := ir_loop_var_slot(name)
+    return if loop_slot.len() > 0: loop_slot else: ir_resolve_storage_name(name)
+
 ## the address of the array with this name.
 pub fn ir_array_address(name: String) -> Int:
     r := ir_reg()
@@ -46,9 +52,37 @@ pub fn ir_new_array(size: Int) -> Int:
     ir_declare_array(name, size)
     return ir_array_address(name)
 
+## the address of the array in field number `at` of a struct.
+pub fn ir_struct_array(object_r: Int, struct_tid: Int, at: Int) -> Int:
+    r := ir_reg()
+    ir_emit("array_field {r} {object_r} {array_field_word(struct_tid, at) * 8} {stored_bytes(get_type_info(struct_tid).field_types[at])}")
+    return r
+
 ## copy the elements of an array. both are the same array, or have no byte in common.
 pub fn ir_copy_array(to_r: Int, from_r: Int, size: Int):
     ir_emit("array_copy {to_r} {from_r} {size}")
+
+## a counted copy of the array in a variable, for the closure of a `spawn`, which keeps one
+## word for a value. `kind` is the type name of the array.
+pub fn ir_boxed_array(name: String, kind: String) -> Int:
+    size := kind_bytes(kind)
+    words_r := ir_reg()
+    ir_emit("iconst {words_r} {(size + 7) / 8}")
+    box_r := ir_reg()
+    ir_emit_call1(box_r, "__struct_alloc", "struct:array", words_r)
+    ir_copy_array(boxed_address(box_r, size), ir_array_address(ir_variable_storage(name)), size)
+    return box_r
+
+## give a variable the array in a box from ir_boxed_array.
+pub fn ir_unbox_array(name: String, box_r: Int, kind: String):
+    size := kind_bytes(kind)
+    ir_declare_array(name, size)
+    ir_copy_array(ir_array_address(name), boxed_address(box_r, size), size)
+
+fn boxed_address(box_r: Int, size: Int) -> Int:
+    r := ir_reg()
+    ir_emit("array_field {r} {box_r} 0 {size}")
+    return r
 
 ## what follows the parameters of a function: the one for the array that it returns, and
 ## a copy of each array that a `mut` parameter takes, since the caller keeps its own.

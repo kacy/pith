@@ -7,15 +7,16 @@
 
 from ast import Node, get_node, node_child, node_kind, node_value
 from checker import c_get_expr_type
-from ir_analysis import ir_global_array_lasts, ir_subtree_assigns_name
+from ir_analysis import ir_global_array_lasts, ir_subtree_assigns_name, ir_subtree_keeps_storage
 from ir_builder import ir_emit, ir_label, ir_new_temp_name, ir_reg
 from ir_metadata_collect import ir_lookup_const_global
 from ir_primitives import ir_emit_call0, ir_emit_call2, ir_emit_label
-from ir_rc_lifecycle import ir_ident_names_module
-from ir_state import IrEmitHooks, ir_current_func_miss_fails, ir_loop_var_slot, ir_module_aliases
-from ir_storage_emit import ir_copy_array, ir_name_is_func_local, ir_new_array, ir_resolve_storage_name
+from ir_rc_lifecycle import ir_field_receiver_is_owned_temp, ir_ident_names_module, ir_pin_inflight, ir_unpin_inflight
+from ir_state import IrEmitHooks, ir_current_func_miss_fails, ir_inflight_push, ir_loop_var_slot, ir_module_aliases
+from ir_storage_emit import ir_copy_array, ir_name_is_func_local, ir_new_array, ir_resolve_storage_name, ir_struct_array, ir_variable_storage
 from ir_symbols import ir_import_global_name
-from ir_type_infer import ir_list_ctor_for_elem_kind
+from ir_type_infer import ir_checked_struct_field_index, ir_infer_type, ir_list_ctor_for_elem_kind
+from ir_types import ir_rc_kind
 from lexer import int_literal_value
 from types import TID_BOOL, TID_FLOAT, TID_INT, TID_UINT16, TID_UINT32, TID_UINT8, get_type_info, is_array_type, program_has_arrays, stored_bytes
 
@@ -35,20 +36,19 @@ pub fn ir_is_array(idx: Int) -> Bool:
 pub fn ir_array_storage(idx: Int) -> String:
     node := get_node(idx)
     if node.kind == "ident":
-        slot := ir_loop_var_slot(node.value)
-        return if slot.len() > 0: slot else: ir_resolve_storage_name(node.value)
+        return ir_variable_storage(node.value)
     if node.kind == "field_access" and ir_ident_names_module(node.children[0]):
         return ir_import_global_name(ir_module_aliases[node_value(node.children[0])], node.value)
     return ""
 
-# the variable that has the array, for an expression that names an array or a part of one
-fn holder(idx: Int) -> Node:
-    node := get_node(idx)
-    return if node.kind == "index": holder(node.children[0]) else: node
+# the variable or the field that has the array, for an expression that names an array or a
+# part of one
+fn holder(idx: Int) -> Int:
+    return if node_kind(idx) == "index": holder(node_child(idx, 0)) else: idx
 
 ## the local variable whose array, or a part of it, an expression names, or "".
 pub fn ir_array_local(idx: Int) -> String:
-    variable := holder(idx)
+    variable := get_node(holder(idx))
     if variable.kind == "ident" and (ir_name_is_func_local(variable.value) or ir_loop_var_slot(variable.value).len() > 0):
         return variable.value
     return ""
@@ -62,13 +62,16 @@ pub fn ir_array_can_change(idx: Int, later: List[Int]) -> Bool:
             if ir_subtree_assigns_name(part, local):
                 return true
         return false
-    variable := holder(idx)
+    # an array in a struct arrives as a copy
+    if ir_is_field_array(idx):
+        return false
+    variable := get_node(holder(idx))
     return (variable.kind == "ident" or variable.kind == "field_access") and not ir_global_array_lasts(variable.value)
 
-## an array argument of a call: the array itself, or a copy when it can change before the
-## call returns.
-pub fn ir_array_argument(call: Node, at: Int, idx: Int, array_r: Int) -> Int:
-    if not ir_array_can_change(idx, call.children.slice(at + 1, call.children.len())):
+## the array that an expression gave, or a copy when it can change while `later` runs, which
+## is what comes before its use. a call is a part of that, since it can change a global.
+pub fn ir_array_until_use(idx: Int, array_r: Int, later: List[Int]) -> Int:
+    if not ir_array_can_change(idx, later):
         return array_r
     return ir_copied_array(array_r, stored_bytes(c_get_expr_type(idx)))
 
@@ -77,6 +80,62 @@ pub fn ir_copied_array(array_r: Int, size: Int) -> Int:
     copy_r := ir_new_array(size)
     ir_copy_array(copy_r, array_r, size)
     return copy_r
+
+# --- arrays in structs -------------------------------------------------------
+
+## a struct whose array is read or written in place, and the count that it has for that.
+pub struct IrStructInUse:
+    object_r: Int = -1
+    kind: String = ""
+
+# the structs in use, by the node of the field that has the array
+mut structs_in_use: Map[Int, Int] := {}
+
+## true when an array, or the array that it is a part of, is in a struct.
+pub fn ir_is_field_array(idx: Int) -> Bool:
+    node := get_node(holder(idx))
+    return node.kind == "field_access" and not ir_ident_names_module(node.children[0])
+
+## true while the struct that has the array is in use.
+pub fn ir_field_array_in_use(idx: Int) -> Bool:
+    return structs_in_use.contains_key(holder(idx))
+
+## evaluate the struct around an array, and keep it until ir_end_struct_use. the array can be
+## used in place until then. `later` is what runs in that time, besides the indexes in
+## `idx`. it does nothing for an array that isn't in a struct.
+pub fn ir_use_struct_of(idx: Int, later: List[Int], hooks: IrEmitHooks) -> IrStructInUse:
+    if not ir_is_field_array(idx):
+        return IrStructInUse()
+    field_idx := holder(idx)
+    receiver_idx := node_child(field_idx, 0)
+    object_r := hooks.emit_expr(receiver_idx)
+    structs_in_use[field_idx] = object_r
+    if ir_field_receiver_is_owned_temp(receiver_idx):
+        kind := ir_rc_kind(ir_infer_type(receiver_idx))
+        ir_inflight_push(object_r, kind)
+        return IrStructInUse(object_r, kind)
+    return IrStructInUse(object_r, ir_pin_inflight(receiver_idx, object_r, can_release(idx, later)))
+
+## end what ir_use_struct_of began.
+pub fn ir_end_struct_use(idx: Int, in_use: IrStructInUse):
+    if in_use.object_r >= 0:
+        structs_in_use.remove(holder(idx))
+        ir_unpin_inflight(in_use.object_r, in_use.kind)
+
+# whether the indexes in `idx`, or an expression in `later`, can release a struct
+fn can_release(idx: Int, later: List[Int]) -> Bool:
+    for part in later:
+        if not ir_subtree_keeps_storage(part, -1, -1):
+            return true
+    if node_kind(idx) != "index":
+        return false
+    return can_release(node_child(idx, 0), [node_child(idx, 1)])
+
+## the address of the array in the field of a struct that is in use.
+pub fn ir_field_array(field_idx: Int) -> Int:
+    receiver_idx := node_child(field_idx, 0)
+    at := ir_checked_struct_field_index(receiver_idx, node_value(field_idx))
+    return ir_struct_array(structs_in_use[field_idx], c_get_expr_type(receiver_idx), at)
 
 # --- elements ----------------------------------------------------------------
 
@@ -133,16 +192,24 @@ fn finish_miss(element: IrElement, hooks: IrEmitHooks):
 
 ## the address of an element that is an array itself.
 pub fn ir_inner_array(element: IrElement, hooks: IrEmitHooks) -> Int:
+    r := inner_address(element)
+    finish_miss(element, hooks)
+    return r
+
+fn inner_address(element: IrElement) -> Int:
     r := ir_reg()
     ir_emit("array_at {r} {stored_bytes(get_type_info(element.tid).inner)} {operands(element)}")
-    finish_miss(element, hooks)
     return r
 
 ## read an element that is a number.
 pub fn ir_read_element(element: IrElement, hooks: IrEmitHooks) -> Int:
+    r := loaded(element)
+    finish_miss(element, hooks)
+    return r
+
+fn loaded(element: IrElement) -> Int:
     r := ir_reg()
     ir_emit("array_load {r} {machine_type(get_type_info(element.tid).inner)} {operands(element)}")
-    finish_miss(element, hooks)
     return r
 
 ## write an element. `value_r` is its address when it is an array itself.
@@ -254,21 +321,21 @@ pub fn ir_fill_array(to_r: Int, tid: Int, value_r: Int, hooks: IrEmitHooks):
     emit_for_each(get_type_info(tid).length, fn(at_r: Int) => ir_write_element(IrElement(to_r, at_r, tid), value_r, hooks))
 
 ## a list with the elements of an array. an element that is an array becomes a list too.
-pub fn ir_emit_array_list(array_r: Int, tid: Int, hooks: IrEmitHooks) -> Int:
+pub fn ir_emit_array_list(array_r: Int, tid: Int) -> Int:
     info := get_type_info(tid)
     is_nested := is_array_type(info.inner)
     list_r := ir_reg()
     ir_emit_call0(list_r, ir_list_ctor_for_elem_kind(if is_nested: "list" else: ""), "list")
-    emit_times(info.length, fn(at_r: Int) => push_element(list_r, IrElement(array_r, at_r, tid), hooks))
+    emit_times(info.length, fn(at_r: Int) => push_element(list_r, IrElement(array_r, at_r, tid)))
     return list_r
 
-fn push_element(list_r: Int, element: IrElement, hooks: IrEmitHooks):
+fn push_element(list_r: Int, element: IrElement):
     inner := get_type_info(element.tid).inner
     if is_array_type(inner):
-        inner_r := ir_emit_array_list(ir_inner_array(element, hooks), inner, hooks)
+        inner_r := ir_emit_array_list(inner_address(element), inner)
         ir_emit_call2(ir_reg(), "pith_list_push_value_owned", "void", list_r, inner_r)
     else:
-        ir_emit_call2(ir_reg(), "pith_list_push_value", "void", list_r, ir_read_element(element, hooks))
+        ir_emit_call2(ir_reg(), "pith_list_push_value", "void", list_r, loaded(element))
 
 # two arrays of the same type, read as one row of numbers
 struct ArrayPair:

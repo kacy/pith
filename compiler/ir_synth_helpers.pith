@@ -17,7 +17,7 @@ from ir_state import ir_active_generic_concrete_types, ir_active_generic_params,
 from ir_types import ir_binary_enum_eq_symbol, ir_declared_callable_return_type, ir_iterable_element_kind, ir_lookup_name_type, ir_lookup_specialized_method, ir_rc_kind, ir_resolve_assoc_type, ir_resolve_type_hint, ir_strip_type_args, ir_type_from_tid
 from ir_symbols import ir_ident_callee, ir_resolve_type_node, ir_specialize_type_name
 from ir_primitives import ir_binary_simple_ir_op, ir_call_arg_expr_index, ir_count_opt_payload, ir_decode_result_value, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call_text, ir_emit_float_binary, ir_emit_label, ir_emit_optional_none_compare, ir_emit_optional_none_value, ir_emit_optional_optional_compare, ir_emit_optional_owned_some, ir_emit_optional_plain_compare, ir_emit_optional_some_value, ir_emit_result_error_message, ir_emit_result_flag_field, ir_emit_result_value_field, ir_emit_simple_binary, ir_emit_value_eq_for_tid, ir_emit_weak_read, ir_is_float_arithmetic, ir_is_float_comparison, ir_join_arg_regs, ir_kinded_code, ir_kinded_rebind, ir_optional_value_field, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind
-from ir_storage_emit import ir_element_tag_code, ir_emit_func_header, ir_emit_name_load, ir_emit_name_store, ir_emit_zero_ret_endfunc
+from ir_storage_emit import ir_boxed_array, ir_element_tag_code, ir_emit_func_header, ir_emit_name_load, ir_emit_name_store, ir_emit_zero_ret_endfunc, ir_unbox_array
 from ir_collections_ops import ir_for_loop_item_call_name, ir_for_loop_item_return_kind
 from ir_match_emit import ir_emit_match_bindings, ir_emit_match_cond
 from ir_type_infer import ir_binary_op_is_comparison, ir_call_returns_pair, ir_extract_param_type, ir_infer_type, ir_int_op, ir_is_pair_builtin, ir_kind_is_owned_optional_payload, ir_legacy_call_result_wraps, ir_lookup_impl_method_name, ir_param_count, ir_plain_compare_operand_ok, ir_substitute_type_name, ir_temp_name, ir_tuple_elem_kind
@@ -101,6 +101,13 @@ fn ir_closure_capture_tag(kind: String) -> Int:
 # captures: `borrowed` stores every capture untagged.
 pub fn ir_emit_lambda_capture_setup(closure_r: Int, captures: List[String], borrowed: Bool, result_cap_tids: Map[String, Int]):
     for capture_name, i in captures:
+        cap_type := ir_lookup_name_type(capture_name)
+        if cap_type.starts_with("array:"):
+            slot := ir_reg()
+            ir_emit("iconst {slot} {i}")
+            box_r := ir_boxed_array(capture_name, cap_type)
+            ir_emit_env_store(closure_r, slot, box_r, "struct")
+            continue
         cap_val := ir_reg()
         # this reads the enclosing scope, so a captured loop variable has to
         # come from the loop's own slot, not the function local it shadows.
@@ -116,7 +123,7 @@ pub fn ir_emit_lambda_capture_setup(closure_r: Int, captures: List[String], borr
         # local overrides the type-derived kind: its type reads optional,
         # but the slot holds a raw pointer counted on the WEAK count, so the
         # closure takes (and later drops) a weak reference instead.
-        mut cap_kind := ir_rc_kind(ir_lookup_name_type(capture_name))
+        mut cap_kind := ir_rc_kind(cap_type)
         if ir_name_is_weak_read(capture_name):
             cap_kind = "weak"
         if cap_kind.len() > 0 and not borrowed:
@@ -127,11 +134,15 @@ pub fn ir_emit_lambda_capture_setup(closure_r: Int, captures: List[String], borr
                 if res_tid >= 0:
                     ir_attach_result_box_dtor_for_tid(cap_val, res_tid)
             ir_rc_retain_reg(cap_val, cap_kind)
-            tag_r := ir_reg()
-            ir_emit("iconst {tag_r} {ir_closure_capture_tag(cap_kind)}")
-            ir_emit_call_text(ir_reg(), "pith_closure_set_env_rc", "void", 4, " {closure_r} {slot} {cap_val} {tag_r}")
+            ir_emit_env_store(closure_r, slot, cap_val, cap_kind)
         else:
             ir_emit_call3(ir_reg(), "__closure_set_env", "void", closure_r, slot, cap_val)
+
+# give a closure a captured value, whose count it takes over
+fn ir_emit_env_store(closure_r: Int, slot_r: Int, value_r: Int, kind: String):
+    tag_r := ir_reg()
+    ir_emit("iconst {tag_r} {ir_closure_capture_tag(kind)}")
+    ir_emit_call_text(ir_reg(), "pith_closure_set_env_rc", "void", 4, " {closure_r} {slot_r} {value_r} {tag_r}")
 
 ## emit lambda hidden param.
 pub fn ir_emit_lambda_hidden_param():
@@ -148,7 +159,11 @@ pub fn ir_emit_lambda_capture_loads(captures: List[String]):
         ir_emit("iconst {slot_r} {i}")
         ir_emit_call2(cap_r, "__closure_get_env", "unknown", closure_r, slot_r)
         ir_var_regs.insert(capture_name, cap_r)
-        ir_emit("store {capture_name} {cap_r}")
+        cap_type := ir_var_types.get_default(capture_name, "")
+        if cap_type.starts_with("array:"):
+            ir_unbox_array(capture_name, cap_r, cap_type)
+        else:
+            ir_emit("store {capture_name} {cap_r}")
 
 fn ir_emit_binary_neq(result_reg: Int, left_r: Int, right_r: Int, is_str_op: Bool, is_bytes_op: Bool):
     if is_str_op:

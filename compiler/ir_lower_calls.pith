@@ -14,7 +14,7 @@ from ir_builder import ir_emit, ir_label, ir_new_temp_name, ir_reg
 from ir_state import IrEmitHooks, ir_boxed_enums, ir_current_global_symbol, ir_current_module_path, ir_fn_arg_lambda_symbols, ir_getter_consumed_idx, ir_global_slot_names, ir_inflight_drop, ir_inflight_pop, ir_inflight_push, ir_lambda_borrows_captures, ir_lambda_on_stack, ir_last_lambda_symbol, ir_loop_var_slot, ir_opt_pair_consumed_idx, ir_opt_pair_flag_regs, ir_opt_pair_kinds, ir_opt_pair_val_regs, ir_optional_tuple_dtor_needed, ir_rcall_current_idx, ir_rcall_defer_idx, ir_rcall_flag_reg, ir_rcall_pair_ready, ir_rcall_val_reg, ir_result_arg_release_sigs, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_tuple_stack_cascade_sigs, ir_var_types, ir_array_call_idx, ir_array_target
 from ir_types import ir_checked_type, ir_function_return_kind, ir_is_declared_callable, ir_list_element_kind, ir_list_element_tid, ir_lookup_specialized_method, ir_rc_kind, ir_retkind, ir_strip_type_args, ir_struct_base_name, ir_type_from_tid
 from ir_symbols import ResolvedCallee, ir_imported_closure_slot_kind, ir_is_generic_function_name, ir_is_generic_method_name, ir_plain_method_name, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee
-from ir_arrays import ir_array_argument, ir_emit_array_list, ir_is_array
+from ir_arrays import ir_array_until_use, ir_emit_array_list, ir_end_struct_use, ir_is_array, ir_use_struct_of
 from ir_primitives import ir_call_arg_expr_index, ir_count_opt_payload, ir_emit_call1, ir_emit_call_text, ir_emit_callc_text, ir_emit_float_binary, ir_emit_label, ir_emit_opt_shell_release, ir_emit_optional_attach_dtor, ir_emit_result_flag_field, ir_emit_result_value_field, ir_emit_simple_binary, ir_join_arg_regs, ir_method_call_arg_regs, ir_optional_flag_field, ir_optional_value_as, ir_optional_value_field, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind, ir_emit_int_literal_text
 from ir_collections_ops import ir_emit_list_contains_from_index, ir_emit_list_filter_loop, ir_emit_list_index_search_loop, ir_emit_list_is_empty, ir_emit_list_map_loop, ir_emit_list_missing_index_result, ir_emit_list_reduce_loop, ir_is_list_runtime_type
 from ir_extern import ir_emit_address_of, ir_emit_c_call, ir_emit_function_pointer, ir_emit_pointer_method
@@ -461,7 +461,7 @@ fn ir_collect_call_arg_regs(node: Node, start_idx: Int, local_fn_positions: List
         else:
             mut arg_r := ir_emit_call_arg_with(expr_idx, hooks)
             if ir_is_array(expr_idx):
-                arg_r = ir_array_argument(node, i, expr_idx, arg_r)
+                arg_r = ir_array_until_use(expr_idx, arg_r, node.children.slice(i + 1, node.children.len()))
             inflight = inflight + ir_pin_arg_inflight(expr_idx, arg_r, pins, pin or later_drops[arg_regs.len()])
             arg_regs.push(arg_r)
     ir_inflight_pop_n(inflight)
@@ -487,7 +487,7 @@ fn ir_collect_method_call_regs(node: Node, pin: Bool, pins: List[String], hooks:
         else:
             r = ir_emit_call_arg_with(expr_idx, hooks)
             if ir_is_array(expr_idx):
-                r = ir_array_argument(node, i, expr_idx, r)
+                r = ir_array_until_use(expr_idx, r, node.children.slice(i + 1, node.children.len()))
         inflight = inflight + ir_pin_arg_inflight(expr_idx, r, pins, pin or later_drops[regs.len()])
         regs.push(r)
     ir_inflight_pop_n(inflight)
@@ -1254,10 +1254,11 @@ fn ir_emit_typed_receiver_method(idx: Int, hooks: IrEmitHooks, emit_opt_check: f
             recv_info := get_type_info(recv_tid)
             if recv_info.kind == "array":
                 # the checker lets through `len()` and `to_list()`
+                in_use := ir_use_struct_of(node.children[0], [], hooks)
                 array_r := hooks.emit_expr(node.children[0])
-                if mname == "len":
-                    return ir_emit_int_literal_text(recv_info.length.to_string())
-                return ir_emit_array_list(array_r, recv_tid, hooks)
+                r := if mname == "len": ir_emit_int_literal_text(recv_info.length.to_string()) else: ir_emit_array_list(array_r, recv_tid)
+                ir_end_struct_use(node.children[0], in_use)
+                return r
             if recv_tid == TID_POINTER:
                 return ir_emit_pointer_method(idx, node, mname, hooks)
             if mname == "pointer" and (recv_tid == TID_STRING or recv_tid == TID_BYTES):

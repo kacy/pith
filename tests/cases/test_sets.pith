@@ -125,6 +125,57 @@ fn same():
     longer: Set[String] := {"one", "a second text with many more bytez"}
     print("as many others: {[words].contains(turned)} {[words].contains(longer)}")
 
+enum Kept:
+    Numbers(Set[Int])
+    Texts(Set[String])
+
+# a set isn't the same as a part of it, whichever of the two comes first
+fn parts():
+    pairs := [
+        (Kept.Numbers({1, 2}), Kept.Numbers({1, 2, 3})),
+        (Kept.Numbers({}), Kept.Numbers({1})),
+        (Kept.Texts({"one"}), Kept.Texts({"one", "two"})),
+        (Kept.Texts({}), Kept.Texts({"a second text with many more bytes"}))
+    ]
+    mut same := 0
+    for pair in pairs:
+        if pair.0 == pair.1 or pair.1 == pair.0:
+            same += 1
+    print("parts: {same} the same {pairs[0].0 == Kept.Numbers({2, 1})}")
+
+fn small_text(i: Int) -> String:
+    return if i % 2 == 0: "{i}" else: "a text with more than 22 bytes {i}"
+
+# sets of 0 to 20 elements, from which each one is taken out and put back
+fn small():
+    mut wrong := 0
+    for count in 0..21:
+        numbers: Set[Int] := {}
+        texts: Set[String] := {}
+        for i in 0..count:
+            numbers.add(i * 8)
+            texts.add(small_text(i))
+        for i in 0..count:
+            text := small_text(i)
+            numbers.remove(i * 8)
+            texts.remove(text)
+            if numbers.contains(i * 8) or texts.contains(text) or numbers.len() != count - 1 or texts.len() != count - 1:
+                wrong += 1
+            numbers.add(i * 8)
+            texts.add(text)
+            if not numbers.contains(i * 8) or not texts.contains(text) or numbers.contains(i * 8 + 1) or texts.contains(text + " "):
+                wrong += 1
+        mut sum := 0
+        mut found := 0
+        for n in numbers.copy():
+            sum += n
+        for text in texts.copy():
+            if texts.contains(text):
+                found += 1
+        if sum != count * (count - 1) * 4 or found != count:
+            wrong += 1
+    print("small: {wrong} wrong")
+
 fn many():
     found: Set[Int] := {}
     for i in 0..300000:
@@ -183,6 +234,8 @@ fn main():
     texts()
     copies()
     same()
+    parts()
+    small()
     many()
     crowded()
     in_tasks()

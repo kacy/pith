@@ -63,7 +63,8 @@ global NAME INIT_KIND [lasts]  a module-level global and how to initialize it.
                              `lasts` says that only its initializer stores to
                              it, so its first value stays alive.
 file ID "path"               registers a 1-based normalized source file path
-                             for stack trace metadata.
+                             for stack trace metadata. a module's files come
+                             after its functions, as its strings do.
 extern NAME RESULT TYPE...   declares a C function that the program calls, with
                              the machine types of its result and parameters:
                              `i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64`,

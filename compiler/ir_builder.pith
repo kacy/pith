@@ -21,6 +21,8 @@ mut ir_combined_strings_active := false
 mut ir_combined_string_symbols: Map[String, String] := {}
 mut ir_file_ids: Map[String, Int] := {}
 mut ir_next_file_id := 1
+# the files that no table has yet
+mut ir_new_files: List[String] := []
 mut ir_emitted_stores: Map[String, Bool] := {}
 
 ## saved buffer and counter state for nested emission.
@@ -60,6 +62,7 @@ pub fn ir_builder_reset():
     ir_last_emitted_line = -1
     ir_strings = []
     ir_string_indices = {}
+    ir_new_files = []
     if not ir_combined_strings_active:
         ir_file_ids = {}
         ir_next_file_id = 1
@@ -144,9 +147,8 @@ pub fn ir_end_combined_strings():
 fn ir_escape_meta_string(s: String) -> String:
     return s.replace("\\", "\\\\").replace("\"", "\\\"")
 
-## intern a normalized source file path at top-level, emitting `file ID "..."`
-## once per unique path and returning its 1-based file ID (0 for empty path).
-pub fn ir_intern_file(path: String) -> Int:
+# the 1-based id of a normalized source file path, or 0 for an empty one.
+fn ir_intern_file(path: String) -> Int:
     if path.len() == 0:
         return 0
     if ir_file_ids.contains_key(path):
@@ -154,11 +156,12 @@ pub fn ir_intern_file(path: String) -> Int:
     id := ir_next_file_id
     ir_next_file_id += 1
     ir_file_ids.insert(path, id)
-    ir_emit("file " + id.to_string() + " \"" + ir_escape_meta_string(path) + "\"")
+    ir_new_files.push(path)
     return id
 
 ## emit top-level function source metadata right before `func SYM ...`.
-pub fn ir_emit_func_meta(sym: String, file_id: Int, def_line: Int, display_name: String):
+pub fn ir_emit_func_meta(sym: String, source_file: String, def_line: Int, display_name: String):
+    file_id := ir_intern_file(source_file)
     if file_id == 0 and def_line <= 0 and display_name == sym:
         return
     ln := if def_line > 0: def_line else: 0
@@ -186,9 +189,12 @@ pub fn ir_str(s: String) -> String:
     ir_string_indices.insert(cleaned, idx)
     return ir_string_symbol_name(idx)
 
-## write the module's string table. it comes after the bodies, which add their strings
-## as they refer to them.
-pub fn ir_emit_string_table():
+## write the tables of the files and the strings that the module is the first to name. they
+## come after the bodies, which add to them as they refer to something.
+pub fn ir_emit_tables():
+    for path in ir_new_files:
+        ir_emit("file {ir_file_ids[path]} \"{ir_escape_meta_string(path)}\"")
+    ir_new_files = []
     for value, i in ir_strings:
         sym := ir_string_symbol_name(i)
         if ir_combined_strings_active:

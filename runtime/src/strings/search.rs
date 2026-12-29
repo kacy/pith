@@ -304,24 +304,38 @@ fn in_lower_case(word: u64) -> u64 {
     word | ((from_a & !after_z & !word) & (EACH * 0x80)) >> 2
 }
 
-/// Fewer than 8 bytes, and zeros after them. It reads some of them twice, which takes fewer
-/// branches than one at a time.
+/// The first 8 and the last 8 of fewer than 16 bytes. If there are fewer than 8, each half has all
+/// of them, and zeros after them. It reads some of the bytes twice, which takes fewer branches than
+/// one at a time.
 ///
 /// # Safety
 /// There are `count` bytes to read at `start`.
 #[inline(always)]
-unsafe fn few_bytes(start: *const u8, count: usize) -> [u8; 8] {
+unsafe fn few_bytes(start: *const u8, count: usize) -> [u8; 16] {
     // SAFETY: each read is inside of the `count` bytes.
-    let word = unsafe {
+    let (low, high) = unsafe {
         let byte = |at: usize| u64::from(*start.add(at)) << (at * 8);
         let half = |at: usize| u64::from(start.add(at).cast::<u32>().read_unaligned().to_le()) << (at * 8);
+        let word = |at: usize| start.add(at).cast::<u64>().read_unaligned().to_le();
+        let twice = |bytes: u64| (bytes, bytes);
         match count {
-            4.. => half(0) | half(count - 4),
-            1.. => byte(0) | byte(count / 2) | byte(count - 1),
-            0 => 0,
+            8.. => (word(0), word(count - 8)),
+            4.. => twice(half(0) | half(count - 4)),
+            1.. => twice(byte(0) | byte(count / 2) | byte(count - 1)),
+            0 => (0, 0),
         }
     };
-    word.to_le_bytes()
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        let mut block = [0; 16];
+        // SAFETY: every x86-64 has the instructions, and the block has room for 16 bytes. with one
+        // store for each half, the load of a vector would have to wait for both of them.
+        unsafe { _mm_storeu_si128(block.as_mut_ptr().cast(), _mm_set_epi64x(high as i64, low as i64)) };
+        block
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    (u128::from(high) << 64 | u128::from(low)).to_le_bytes()
 }
 
 /// What a search found.
@@ -332,13 +346,13 @@ enum Found {
     TooMany(usize),
 }
 
-/// A bit for each of 8, 16, 32 or 64 bytes that isn't 0. For 8 bytes, and on a CPU other than
-/// x86-64, such a byte has to be odd. `AVX2` is only for code that a CPU with AVX2 runs.
+/// A bit for each of 16, 32 or 64 bytes that isn't 0. On a CPU other than x86-64, such a byte has
+/// to be odd. `AVX2` is only for code that a CPU with AVX2 runs.
 #[inline(always)]
 pub(crate) fn mask_of<const N: usize, const AVX2: bool>(hits: [u8; N]) -> u64 {
     let mut mask = 0;
     #[cfg(target_arch = "x86_64")]
-    if N >= 16 {
+    {
         use std::arch::x86_64::*;
         // SAFETY: each load has 16 or 32 bytes to read. every x86-64 has the first instructions,
         // and the others are for AVX2.
@@ -355,8 +369,8 @@ pub(crate) fn mask_of<const N: usize, const AVX2: bool>(hits: [u8; N]) -> u64 {
                 }
             }
         }
-        return mask;
     }
+    #[cfg(not(target_arch = "x86_64"))]
     for (i, word) in hits.chunks_exact(8).enumerate() {
         let word = u64::from_le_bytes(word.try_into().unwrap_or_default()) & 0x0101_0101_0101_0101;
         mask |= (word.wrapping_mul(0x0102_0408_1020_4080) >> 56) << (i * 8);
@@ -419,6 +433,23 @@ impl<W: Wanted> Scan<'_, W> {
         }
     }
 
+    /// The first right place of fewer than 64, in one block of `N` at each end of them. A loop would
+    /// take a branch that depends on their number, which a CPU can't guess if the texts differ.
+    ///
+    /// # Safety
+    /// `places` is what the struct says, and it is at least `N`. No more than twice `N` of them are
+    /// at `start` or after it. The CPU has AVX2 if `AVX2` is true.
+    #[inline(always)]
+    unsafe fn in_two_blocks<const N: usize, const AVX2: bool>(&self) -> Found {
+        let last = self.places - N;
+        let base = self.start.min(last);
+        // SAFETY: both blocks end at `places` or before it, and the text has the bytes that are at a
+        // distance after those places.
+        let mask_at = |at: usize| mask_of::<N, AVX2>(self.wanted.hits(|distance| unsafe { *self.text.as_ptr().add(at + distance).cast::<[u8; N]>() }));
+        let mask = (mask_at(base) | mask_at(last) << (last - base)) & u64::MAX << (self.start - base);
+        self.first_of(mask, base, &mut 0).unwrap_or(Found::Nowhere)
+    }
+
     /// The first right place, in blocks of a size that fits the number of places.
     ///
     /// # Safety
@@ -430,15 +461,14 @@ impl<W: Wanted> Scan<'_, W> {
             if self.places - self.start >= 64 {
                 self.in_blocks::<64, AVX2>()
             } else if self.places >= 32 {
-                self.in_blocks::<32, AVX2>()
+                self.in_two_blocks::<32, AVX2>()
             } else if self.places >= 16 {
-                self.in_blocks::<16, AVX2>()
-            } else if self.places >= 8 {
-                self.in_blocks::<8, AVX2>()
+                self.in_two_blocks::<16, AVX2>()
             } else {
                 let hits = self.wanted.hits(|distance| few_bytes(self.text.as_ptr().add(distance), self.places));
-                let mask = mask_of::<8, AVX2>(hits) & ((1 << self.places) - 1) & (u64::MAX << self.start);
-                self.first_of(mask, 0, &mut 0).unwrap_or(Found::Nowhere)
+                let mask = mask_of::<16, AVX2>(hits);
+                let mask = (mask & 0xff | mask >> 8 << self.places.saturating_sub(8)) & ((1 << self.places) - 1);
+                self.first_of(mask & u64::MAX << self.start, 0, &mut 0).unwrap_or(Found::Nowhere)
             }
         }
     }

@@ -195,6 +195,13 @@ test "a float is read from its list as one":
         f := lowered(program("load 1 xs; load 2 n; call 3 pith_list_get_value_strict {kind} 2 1 2; store t 3; "))!
         assert(f.contains(["call double @pith.list_get_strict_float(", "call i64 @pith.list_get_strict("][i]))
 
+test "a float and its bits are the same register":
+    ends := "call 3 float_to_bits int 1 2; store t 3; "
+    assert(not lowered(program("load 1 n; call 2 float_from_bits float 1 1; {ends}"))!.contains("float_"))
+    halves := lowered(program("load 1 n; call 2 pith_float_from_bits32 float 1 1; call 3 pith_float_to_bits32 int 1 2; store t 3; "))!
+    assert(halves.contains("fpext float") and halves.contains("fptrunc double"))
+    assert(not halves.contains("@pith_float"))
+
 test "a push is inline, and one that hands over the value is a call":
     for name, i in ["pith_list_push_value", "pith_list_push_value_owned"]:
         f := lowered(program("load 1 xs; load 2 n; call 3 {name} void 2 1 2; "))!

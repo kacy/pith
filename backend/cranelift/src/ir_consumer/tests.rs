@@ -1454,6 +1454,21 @@ fn runtime_calls_are_marked_colocated() {
 }
 
 #[test]
+fn conversions_between_a_float_and_its_bits_call_nothing() {
+    for name in ["float_from_bits", "pith_float_from_bits32"] {
+        let back = name.replace("from", "to");
+        let body = [
+            "load 1 x",
+            &format!("call 2 {name} float 1 1"),
+            &format!("call 3 {back} int 1 2"),
+            "ret 3",
+        ];
+        let clif = compile_test_fn(&["x"], &body).display().to_string();
+        assert!(!clif.contains("call "), "{name} and {back} are moves:\n{clif}");
+    }
+}
+
+#[test]
 fn int_to_float_and_float_to_int_emit_inline_fast_paths() {
     let body = [
         "load 1 x",

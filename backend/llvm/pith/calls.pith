@@ -273,7 +273,14 @@ impl Lowering:
         if let limits = conversion_limits(name):
             return self.instruction("call i64 @pith.fit(i64 {value}, {limits})")
         match name:
-            "Int64" | "pith_wrapping_uint64" => return value
+            # a register holds a float as its bits already
+            "Int64" | "pith_wrapping_uint64" | "float_from_bits" | "float_to_bits" => return value
+            "pith_float_from_bits32" =>
+                single := self.instruction("bitcast i32 {self.instruction("trunc i64 {value} to i32")} to float")
+                return self.as_word(self.instruction("fpext float {single} to double"))
+            "pith_float_to_bits32" =>
+                single := self.instruction("fptrunc double {self.as_double(value)} to float")
+                return self.instruction("zext i32 {self.instruction("bitcast float {single} to i32")} to i64")
             "pith_int_to_float" => return self.as_word(self.instruction("sitofp i64 {value} to double"))
             "pith_float_to_int" => return self.instruction("call i64 @pith.float_to_int(double {self.as_double(value)})")
             "pith_sqrt" | "sqrt" => return self.as_word(self.instruction("call double @llvm.sqrt.f64(double {self.as_double(value)})"))

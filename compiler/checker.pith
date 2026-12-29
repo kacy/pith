@@ -20,7 +20,7 @@
 from types import TypeInfo, ti_struct, ti_enum, ti_function, ti_optional, ti_result, ti_tuple, ti_list, ti_map, ti_task, add_type_info, set_type_info, register_type_name, register_qualified_type_name, lookup_type_id, lookup_qualified_type_id, lookup_entry_type_id, get_type_info, get_type_name, is_array_type, is_numeric_type, is_integer_type, is_error_type, is_none_type, initialize_type_table, TypeTableSnapshot, take_type_table_snapshot, restore_type_table_snapshot, TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, TID_ERR, TID_NONE, TID_POINTER, type_text
 from type_names import type_name_in, written_name
 from scope import reset_scope_arena, create_scope, binding_is_captured_past, define_binding, define_binding_at, lookup_binding, lookup_binding_index, lookup_binding_decl_node, binding_module_of_decl, lookup_binding_decl_node_in_module, binding_is_module_level, binding_is_local, set_binding_type_at, lookup_module_member, lookup_binding_index_preferring, binding_type_at, binding_decl_node_at, module_declared_top_level, set_defining_module, binding_mutable_at, get_scope_return_type, is_in_loop_scope, create_function_scope, create_loop_scope, ScopeSnapshot, take_scope_snapshot, restore_scope_snapshot
-from ast import Node, add_node, get_node, set_node_value, node_kind, node_value, node_child_count, node_child, append_node_child, rewrite_node, replace_node, wrap_node, discard_arm_values, from_import_names, from_import_name_aliases, from_import_alias_of, from_import_alias_receiver, unwrap_tail_match, binding_name, extern_library, is_variadic, strip_generic_params
+from ast import Node, add_node, get_node, set_node_value, node_kind, node_value, node_child_count, node_child, append_node_child, rewrite_node, replace_node, wrap_child, discard_arm_values, from_import_names, from_import_name_aliases, from_import_alias_of, from_import_alias_receiver, unwrap_tail_match, binding_name, extern_library, is_variadic, strip_generic_params
 from errors import Diagnostic, has_errors
 from lexer import int_literal_magnitude
 from checker_modules import module_generic_target_name, module_default_alias, module_import_target_name, split_qualified_name, split_variant_pattern_name
@@ -5051,12 +5051,12 @@ fn check_expression_implementation(node_idx: Int, scope_id: Int) -> Int:
             cn := get_node(child)
             if cn.kind == "interp_spec":
                 check_format_spec_numbers(child, cn.value)
-                spec_tid := read_as_list(cn.children[0], c_check_expr(cn.children[0], scope_id), scope_id)
+                spec_tid := read_as_list(cn.children[0], child, c_check_expr(cn.children[0], scope_id), scope_id)
                 if is_error_type(spec_tid) == false:
                     if type_supports_stringify(spec_tid) == false:
                         report_error("E219", "string interpolation requires a stringifiable value, got " + type_text(spec_tid))
             elif cn.kind != "lit":
-                expr_tid := read_as_list(child, c_check_expr(child, scope_id), scope_id)
+                expr_tid := read_as_list(child, node_idx, c_check_expr(child, scope_id), scope_id)
                 if is_error_type(expr_tid) == false:
                     if type_supports_stringify(expr_tid) == false:
                         report_error("E219", "string interpolation requires a stringifiable value, got " + type_text(expr_tid))
@@ -5991,7 +5991,7 @@ fn check_function_call(node: Node, scope_id: Int) -> Int:
         # or imports its own assert_eq still wins: the builtin only fills a name
         # nothing else has claimed.
         if (name == "assert_eq" or name == "assert_ne") and not is_program_name(name, scope_id) and not is_program_generic(name):
-            return check_assertion_equality(name, arg_indices, scope_id)
+            return check_assertion_equality(checker_current_node_index(), name, arg_indices, scope_id)
         if (name == "map" or name == "filter" or name == "reduce") and not is_program_name(name, scope_id):
             return check_higher_order_builtin(name, arg_indices, scope_id)
         if name == "isolate_call" and not is_program_name(name, scope_id):
@@ -6457,7 +6457,7 @@ fn check_generic_struct_constructor(name: String, arg_indices: List[Int], scope_
         return TID_ERR
     return check_struct_constructor(get_type_name(struct_tid), struct_tid, get_type_info(struct_tid), arg_indices, scope_id)
 
-fn check_assertion_equality(name: String, arg_indices: List[Int], scope_id: Int) -> Int:
+fn check_assertion_equality(call_idx: Int, name: String, arg_indices: List[Int], scope_id: Int) -> Int:
     if arg_indices.len() != 2:
         report_error("E207", name + " expects 2 arguments, got " + arg_indices.len().to_string())
         return TID_VOID
@@ -6474,8 +6474,8 @@ fn check_assertion_equality(name: String, arg_indices: List[Int], scope_id: Int)
         if second_node.children.len() > 0:
             second_expr = second_node.children[0]
     note_array_beside(second_expr, c_check_expr(first_expr, scope_id))
-    t1 := read_as_list(first_expr, c_get_expr_type(first_expr), scope_id)
-    t2 := read_as_list(second_expr, c_check_expr(second_expr, scope_id), scope_id)
+    t1 := read_as_list(first_expr, if first_expr == first_idx: call_idx else: first_idx, c_get_expr_type(first_expr), scope_id)
+    t2 := read_as_list(second_expr, if second_expr == second_idx: call_idx else: second_idx, c_check_expr(second_expr, scope_id), scope_id)
     if is_error_type(t1) == false:
         if is_error_type(t2) == false:
             if t1 != t2 and types_structurally_equal(t1, t2) == false:
@@ -10556,14 +10556,14 @@ fn check_array_constructor(callee_idx: Int, arg_indices: List[Int], scope_id: In
     expect_one_typed_argument(type_text(tid), arg_indices, get_type_info(tid).inner, scope_id)
     return tid
 
-# replace a checked array with a list of its elements, where the rest of the compiler
-# handles lists. `tid` is the type of the expression, and the result is the new one.
-fn read_as_list(idx: Int, tid: Int, scope_id: Int) -> Int:
+# make a list of a checked array, where the rest of the compiler handles lists. the
+# expression is a child of the node at `parent_idx`, and `tid` is its type. the result is
+# the type that the parent sees.
+fn read_as_list(idx: Int, parent_idx: Int, tid: Int, scope_id: Int) -> Int:
     if not is_array_type(tid):
         return tid
-    wrap_node(idx, "method_call", "to_list")
-    note_literal_target(node_child(idx, 0), tid)
-    return c_check_expr(idx, scope_id)
+    note_literal_target(idx, tid)
+    return c_check_expr(wrap_child(parent_idx, idx, "method_call", "to_list"), scope_id)
 
 fn check_list_expression(node: Node, scope_id: Int) -> Int:
     tid_err := lookup_type_id("<error>")

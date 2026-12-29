@@ -39,6 +39,8 @@ pub struct Module:
     pub members: List[Int]
     ## whether it holds one huge function, which is worth only the cheap passes
     pub is_cheap: Bool = false
+    ## whether that function can end up in itself again, so that its frame counts many times
+    pub is_recursive: Bool = false
     ## the functions it has copies of, in order
     copied: List[Int] = []
 
@@ -75,7 +77,8 @@ fn read_body(program: Program, numbers: Map[String, Int], number: Int) -> Body!:
     mark := bytes.from_string_utf8("@\"")
     mut found: Set[Int] := {}
     body := Body(program.order[number], text)
-    mut at := bytes.index_of_from(data, mark, 0)
+    # the first line has the function's own name in it, which is no call
+    mut at := bytes.index_of_from(data, mark, bytes.index_of_byte_from(data, 10, 0))
     while at >= 0:
         start := at + 4
         end := bytes.index_of_byte_from(data, 34, start)
@@ -156,13 +159,28 @@ impl ModuleWriter:
             for number in module.members:
                 self.bodies[number].home = at
         for module, at in self.modules:
-            if not module.is_cheap:
+            if module.is_cheap:
+                module.is_recursive = self.is_recursive(module.members[0])
+            else:
                 module.copied = self.copies_for(module, at)
             for list in [module.members, module.copied]:
                 for number in list:
                     for callee in self.bodies[number].functions:
                         if self.bodies[callee].home != at:
                             self.bodies[callee].is_shared = true
+
+    ## whether a function names itself, or any function on the way back to it.
+    fn is_recursive(number: Int) -> Bool:
+        mut seen: Set[Int] := {}
+        mut edge := [number]
+        while let at = edge.pop():
+            for callee in self.bodies[at].functions:
+                if callee == number:
+                    return true
+                if not seen.contains(callee):
+                    seen.add(callee)
+                    edge.push(callee)
+        return false
 
     ## the short functions of other modules that a module calls.
     fn copies_for(module: Module, at: Int) -> List[Int]:

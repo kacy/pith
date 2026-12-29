@@ -1040,6 +1040,7 @@ pub fn c_register_all(root_idx: Int):
     prev_reg := registering_pass_active
     registering_pass_active = true
     root := get_node(root_idx)
+    check_names_differ(root)
     predeclare_types(root)
     for child in root.children:
         register_top_level_declarations(child)
@@ -1048,6 +1049,28 @@ pub fn c_register_all(root_idx: Int):
     for child in root.children:
         fill_interface_defaults_for(child)
     registering_pass_active = prev_reg
+
+# the declarations at the top of a module that give something a name.
+NAMING_KINDS := {"fn_decl", "struct_decl", "enum_decl", "interface_decl", "type_alias", "binding"}
+
+# each name at the top of a module belongs to one declaration.
+fn check_names_differ(root: Node):
+    mut lines: Map[String, Int] := {}
+    for child in root.children:
+        mut idx := child
+        while node_kind(idx) == "pub" or node_kind(idx) == "threadlocal":
+            idx = node_child(idx, 0)
+        node := get_node(idx)
+        if not NAMING_KINDS.contains(node.kind):
+            continue
+        # a binding's value has its modifiers after the name
+        words := node.value.split(" ")
+        if words.is_empty():
+            continue
+        if let line = lines.get(words[0]):
+            report_error_at_name(idx, "E203", "duplicate definition of '{words[0]}', which line {line} defines too")
+        else:
+            lines.insert(words[0], node.name_line)
 
 # give every plain struct and enum of the module its type id, with no fields
 # or variants yet, before any of them is registered. a field or a payload can

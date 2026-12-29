@@ -111,15 +111,16 @@ error[E202]: undefined type 'Foob'
 
 ### E203: duplicate definition
 
-A name was defined more than once in the same scope.
+Two functions, types or globals at the top of a module have the same name.
 
 ```
-error[E203]: duplicate definition of 'x'
-  3 | x := 10
-      ^
+error[E203]: duplicate definition of 'size', which line 1 defines too
+  4 | fn size() -> Int:
+         ^
 ```
 
-**Not currently emitted.** Rebinding a name in the same scope is accepted; there is no duplicate-definition check. Nested blocks shadow enclosing locals cleanly with independent lexical slots.
+Inside a function, a second binding with the same name is accepted. One in a nested
+block has a slot of its own and hides the outer one until the block ends.
 
 ### E204: non-exhaustive match
 

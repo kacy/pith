@@ -1,0 +1,41 @@
+# the fields of an enum variant are built before the variant. when a later field fails,
+# the earlier ones have to be let go one by one.
+import leakprobe as probe
+
+enum Reply:
+    Nothing
+    Text(String, Int)
+    Pair((String, List[String]), Int)
+    Maybe(String?, List[String], Int)
+    Inside(Reply, Int)
+
+fn number(text: String) -> Int!:
+    return parse_int(text)
+
+fn made(kind: Int, text: String) -> Reply!:
+    name := "name {text}"
+    if kind == 0:
+        return Reply.Text(name, number(text)!)
+    if kind == 1:
+        return Reply.Pair((name, ["in {text}"]), number(text)!)
+    if kind == 2:
+        return Reply.Maybe("maybe {text}", ["in {text}"], number(text)!)
+    return Reply.Inside(Reply.Text("inner {text}", kind), number(text)!)
+
+fn size(reply: Reply) -> Int:
+    return match reply:
+        Reply.Nothing => 1
+        Reply.Text(name, n) => name.len() + n
+        Reply.Pair(pair, n) => pair.0.len() + pair.1.len() + n
+        Reply.Maybe(name, parts, n) => name.unwrap_or("").len() + parts.len() + n
+        Reply.Inside(inner, n) => size(inner) + n
+
+fn main():
+    mut total := 0
+    for i in 0..probe.rounds():
+        kind := i % 4
+        total = total + size(made(kind, "{i}") catch Reply.Nothing)
+        total = total + size(made(kind, "x{i}") catch Reply.Nothing)
+    if total == 0:
+        print("nothing was made")
+    print("{probe.peak_kb()}")

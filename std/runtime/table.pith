@@ -132,13 +132,15 @@ pub fn hash_number(key: Int) -> Int:
     mixed := bit_xor(key, KEY_0).wrapping_mul(KEY_1)
     return bit_xor(mixed, bit_shr(mixed, 32)).wrapping_mul(KEY_2)
 
-# the product of the halves of each word, after a secret number is added to the word. two texts
-# have the same sum of these for one in 2^31 of the secret numbers.
+# this adds up the product of the halves of each of the first two words, after a secret number
+# is added to the word, and the product of the third word and a secret odd number. two texts
+# have the same sum for at most one in 2^31 of the secret numbers.
 fn hash_words(one: Int, two: Int, three: Int) -> Int:
     a := one.wrapping_add(KEY_0)
     b := two.wrapping_add(KEY_1)
-    c := three.wrapping_add(KEY_2)
-    sum := bit_and(a, LOW_HALF).wrapping_mul(bit_shr(a, 32)).wrapping_add(bit_and(b, LOW_HALF).wrapping_mul(bit_shr(b, 32))).wrapping_add(bit_and(c, LOW_HALF).wrapping_mul(bit_shr(c, 32)))
+    first := a.wrapping_uint32().to_int().wrapping_mul(bit_shr(a, 32))
+    second := b.wrapping_uint32().to_int().wrapping_mul(bit_shr(b, 32))
+    sum := first.wrapping_add(second).wrapping_add(three.wrapping_mul(KEY_2))
     return bit_xor(sum, bit_shr(sum, 32)).wrapping_mul(KEY_3)
 
 # ---------------------------------------------------------------
@@ -231,51 +233,91 @@ pub fn seek_number(table: Table, key: Int, adds: Bool) -> Int:
 pub unsafe fn seek_text(table: Table, start: Pointer, count: Int, adds: Bool) -> Int:
     return if count > SHORT: seek_long(table, start, count, adds) else: seek_short(table, start, count, adds)
 
-## the same for a text of up to 22 bytes.
+## the same for a text of up to 22 bytes. most searches end with the first group of slots. this
+## looks at that group without a loop, so that all it needs stays in registers.
 pub unsafe fn seek_short(table: Table, start: Pointer, count: Int, adds: Bool) -> Int:
-    one := if count >= 8: start.load[Int]() else: few_bytes(start, count)
-    two := second_word(start, count)
-    three := third_word(start, count)
+    mut one := 0
+    mut two := 0
+    mut three := bit_shl(count, 48)
+    if count < 8:
+        one = few_bytes(start, count)
+    else:
+        one = start.load[Int]()
+        last := start.load[Int](count.wrapping_sub(8))
+        if count > 16:
+            two = start.load[Int](8)
+            three = bit_or(three, bit_shr(last, 16))
+        else:
+            two = last
     hash := hash_words(one, two, three)
+    if table.len == 0:
+        return missing(table, hash, one, two, three, adds)
+    slots := table.slots
+    at := bit_and(bit_shr(hash, 28), table.mask)
+    bytes := slots.load[Int](at)
+    same := same_bytes(bytes, tag_of(hash).wrapping_mul(EACH_BYTE))
+    if same != 0:
+        slot := bit_and(at.wrapping_add(first_of(same)), table.mask)
+        if unlike(slots, slot, one, two, three) == 0:
+            return slot
+    elif empty_ones(bytes) != 0:
+        return missing(table, hash, one, two, three, adds)
+    return seek_words(table, hash, one, two, three, adds)
+
+# what differs between the words of a slot's entry and these: 0 if they are the same
+unsafe fn unlike(slots: Pointer, slot: Int, one: Int, two: Int, three: Int) -> Int:
+    entry := slots.offset(slot.wrapping_mul(-TEXT))
+    return bit_or(bit_or(bit_xor(entry.load[Int](-24), one), bit_xor(entry.load[Int](-16), two)), bit_xor(entry.load[Int](-8), three))
+
+# the end of a search for a text that the table doesn't have
+fn missing(table: Table, hash: Int, one: Int, two: Int, three: Int, adds: Bool) -> Int:
+    if adds:
+        add_entry(table, hash, one, two, three)
+    return -1
+
+# the slot of a short text by its words, with all the groups that the search comes to
+unsafe fn seek_words(table: Table, hash: Int, one: Int, two: Int, three: Int, adds: Bool) -> Int:
     slots := table.slots
     mask := table.mask
     tags := tag_of(hash).wrapping_mul(EACH_BYTE)
     mut at := bit_and(bit_shr(hash, 28), mask)
     mut step := 0
-    mut empty := if table.len == 0: 1 else: 0
+    mut empty := 0
     while empty == 0:
         bytes := slots.load[Int](at)
         mut same := same_bytes(bytes, tags)
         while same != 0:
             slot := bit_and(at.wrapping_add(first_of(same)), mask)
-            entry := slots.offset(slot.wrapping_mul(-TEXT))
-            if entry.load[Int](-24) == one and entry.load[Int](-16) == two and entry.load[Int](-8) == three:
+            if unlike(slots, slot, one, two, three) == 0:
                 return slot
             same = without_first(same)
         empty = empty_ones(bytes)
         step = step.wrapping_add(8)
         at = bit_and(at.wrapping_add(step), mask)
-    if adds:
-        add_entry(table, hash, one, two, three)
-    return -1
+    return missing(table, hash, one, two, three, adds)
 
-## the same for a longer text.
-pub unsafe fn seek_long(table: Table, start: Pointer, count: Int, adds: Bool) -> Int:
+# the same for a longer text. the first one with its hash and length is nearly always the same
+# text, so this has no loop either.
+unsafe fn seek_long(table: Table, start: Pointer, count: Int, adds: Bool) -> Int:
     hash := pith_hash_text(start, count)
-    slot := seek_hashed(table, hash, start, count)
+    mut slot := seek_alike(table, hash, count, 0)
+    if slot >= 0 and not has_bytes(table, slot, start, count):
+        slot = seek_hashed(table, hash, start, count)
     if slot < 0 and adds:
         add_entry(table, hash, start.address(), count, long_word(hash))
     return slot
+
+# whether the long text of a slot has the same bytes
+unsafe fn has_bytes(table: Table, slot: Int, start: Pointer, count: Int) -> Bool:
+    text := table.slots.offset(bit_not(slot).wrapping_mul(TEXT)).load[Pointer]()
+    return text == start or memcmp(text, start, count) == Int32(0)
 
 # the slot of a longer text whose hash is known, or -1
 unsafe fn seek_hashed(table: Table, hash: Int, start: Pointer, count: Int) -> Int:
     mut passed := 0
     while true:
         slot := seek_alike(table, hash, count, passed)
-        if slot < 0:
-            return slot
-        text := entry_at(table, slot).load[Pointer]()
-        if text == start or memcmp(text, start, count) == Int32(0):
+        if slot < 0 or has_bytes(table, slot, start, count):
             return slot
         passed += 1
     return -1

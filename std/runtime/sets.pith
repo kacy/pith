@@ -1,8 +1,11 @@
 # std.runtime.sets: the builtin type Set. the compiler adds this module to a program that has
 # one: a call of `names.add(name)` is a call of `set_add(names, name)`. the elements are
 # numbers, Strings or Bytes, and each kind has its own functions.
+#
+# `add` and `contains` are called most. they call the search for a short text themselves, so
+# that they don't have to save registers for the one for a longer text.
 
-from std.runtime.table import SHORT, TEXT, WORD, Table, clear_table, copy_numbers, copy_table, has_texts, new_table, remove_entry, seek_long, seek_number, seek_short, seek_text, texts_of
+from std.runtime.table import SHORT, TEXT, WORD, Table, clear_table, copy_numbers, copy_table, has_texts, new_table, remove_entry, seek_number, seek_short, seek_text, texts_of
 
 extern "pith":
     fn pith_number_list(count: Int) -> List[Int]
@@ -37,10 +40,10 @@ pub fn set_add_int(set: Table, number: Int):
 pub fn set_add(set: Table, text: String):
     start := unsafe text.pointer()
     count := text.len()
-    if count > SHORT:
-        unsafe seek_long(set, start, count, true)
-    else:
+    if count <= SHORT:
         unsafe seek_short(set, start, count, true)
+    else:
+        unsafe seek_text(set, start, count, true)
 
 ## `set.add(data)`.
 pub fn set_add_bytes(set: Table, data: Bytes):
@@ -58,9 +61,9 @@ pub fn set_contains_int(set: Table, number: Int) -> Bool:
 pub fn set_contains(set: Table, text: String) -> Bool:
     start := unsafe text.pointer()
     count := text.len()
-    if count > SHORT:
-        return (unsafe seek_long(set, start, count, false)) >= 0
-    return (unsafe seek_short(set, start, count, false)) >= 0
+    if count <= SHORT:
+        return (unsafe seek_short(set, start, count, false)) >= 0
+    return (unsafe seek_text(set, start, count, false)) >= 0
 
 ## `set.contains(data)`.
 pub fn set_contains_bytes(set: Table, data: Bytes) -> Bool:
@@ -72,10 +75,7 @@ pub fn set_remove_int(set: Table, number: Int):
 
 ## `set.remove(text)`: nothing happens if the set doesn't have it.
 pub fn set_remove(set: Table, text: String):
-    start := unsafe text.pointer()
-    count := text.len()
-    slot := if count > SHORT: unsafe seek_long(set, start, count, false) else: unsafe seek_short(set, start, count, false)
-    remove_entry(set, slot)
+    remove_entry(set, unsafe seek_text(set, text.pointer(), text.len(), false))
 
 ## `set.remove(data)`: nothing happens if the set doesn't have it.
 pub fn set_remove_bytes(set: Table, data: Bytes):

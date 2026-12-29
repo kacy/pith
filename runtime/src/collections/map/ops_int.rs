@@ -353,6 +353,25 @@ pub unsafe extern "C" fn pith_map_get_ikey_opt_pair(map_handle: i64, key: i64) -
 /// * `map_handle` must be a valid `MapImpl` pointer cast to i64.
 #[no_mangle]
 pub unsafe extern "C" fn pith_map_get_ikey_strict(map_handle: i64, key: i64) -> i64 {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { get_ikey_strict(map_handle, key, || key.to_string()) }
+}
+
+/// `pith_map_get_ikey_strict` for a map with unsigned keys: the diagnostic shows the key
+/// as the program does.
+///
+/// # Safety
+/// See `pith_map_get_ikey_strict`.
+#[no_mangle]
+pub unsafe extern "C" fn pith_map_get_ukey_strict(map_handle: i64, key: i64) -> i64 {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { get_ikey_strict(map_handle, key, || (key as u64).to_string()) }
+}
+
+/// # Safety
+/// See `pith_map_get_ikey_strict`.
+#[inline(always)]
+unsafe fn get_ikey_strict(map_handle: i64, key: i64, key_text: impl FnOnce() -> String) -> i64 {
     // SAFETY: `with_map_ref_handle` validates `map_handle` before reading from it.
     let Some(found) = (unsafe {
         with_map_ref_handle(map_handle, |impl_ref| map_get_ikey_impl(impl_ref, key))
@@ -361,7 +380,7 @@ pub unsafe extern "C" fn pith_map_get_ikey_strict(map_handle: i64, key: i64) -> 
     };
     match found {
         Some(v) => v,
-        None => strict_miss(key.to_string()),
+        None => strict_miss(key_text()),
     }
 }
 

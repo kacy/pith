@@ -24,8 +24,8 @@ const MANY_PLACES: usize = 32;
 const SOME_WORK: usize = 256;
 
 /// The work of `ManyParts` for a part that isn't at a place that looks like it. After a few of
-/// them it is time to make `Words` or `Lists`, which takes as long as about 5 wrong parts.
-const WRONG_PART: usize = 64;
+/// them it is time to make `Words` or `Lists`, where a wrong place takes much less.
+const WRONG_PART: usize = 128;
 
 /// What a search looks for.
 trait Wanted: Sized {
@@ -88,7 +88,8 @@ impl<const MEMBERS: usize> Wanted for Members<MEMBERS> {
     }
 }
 
-/// 5 to 8 bytes, any of which is wanted.
+/// 5 to 8 bytes, any of which is wanted. In a long text, a comparison with each of them takes 1.6
+/// times as long.
 struct ManyMembers(Tables);
 
 impl Wanted for &ManyMembers {
@@ -355,7 +356,7 @@ impl<const ANY_CASE: bool> Wanted for &ManyParts<'_, ANY_CASE> {
 
     #[inline(always)]
     fn work(&self) -> usize {
-        SOME_WORK + self.parts.len() * WRONG_PART
+        WRONG_PART * (4 + self.parts.len())
     }
 
     #[inline(always)]

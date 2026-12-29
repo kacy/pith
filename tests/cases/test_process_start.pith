@@ -62,7 +62,7 @@ fn inherited_files() -> List[String]:
 # the numbers in a listing, without the files that came from outside
 fn own_files(listing: String, inherited: List[String]) -> String:
     standard := ["0", "1", "2"]
-    return listing.trim().split(" ").filter(fn(number: String) => standard.contains(number) or not inherited.contains(number)).join(" ")
+    return listing.trim().split("\n").filter(fn(number: String) => standard.contains(number) or not inherited.contains(number)).join(" ")
 
 fn what_it_gets(inherited: List[String]) -> Bool!:
     print("-- what a program gets")
@@ -73,9 +73,10 @@ fn what_it_gets(inherited: List[String]) -> Bool!:
         print("files: 0 [0 1 2] []")
         print("signals: 0 [0000000000000000\n0000000000000000] []")
         return true
-    # the pipes of one program aren't for another
+    # the pipes of one program aren't for another. the shell has no pipe of its own here: it
+    # would hold that open for a moment while `ls` runs
     other := sh("cat").start()!
-    files := sh("ls /proc/$$/fd | tr '\\n' ' '").output()!
+    files := sh("ls /proc/$$/fd; exit").output()!
     print("files: {files.status} [{own_files(files.stdout, inherited)}] [{files.stderr}]")
     other.close()
     shown("signals", process.command("sed").args(["-n", "s/^Sig\\(Blk\\|Ign\\):.//p", "/proc/self/status"]).output())

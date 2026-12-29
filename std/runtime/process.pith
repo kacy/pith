@@ -154,9 +154,7 @@ impl Child:
                 self.status = children.LOST
                 if let end = self.end:
                     end.close()
-        for end in [self.input, self.output, self.errors]:
-            if let open = end:
-                open.close()
+        pipe.close_all([self.input, self.output, self.errors])
         ask_unattended()
 
     ## write some of these bytes to the child's input. returns how many.
@@ -337,3 +335,18 @@ pub fn exec_output(command: String) -> String!:
     if ran.status >= children.ENDED_BY_SIGNAL:
         fail failure("exec_output failed:", parts[0], "ended by signal {ran.status - children.ENDED_BY_SIGNAL}")
     return bytes.to_string_lossy(ran.output)
+
+test "no wait sees how a program reacts to a close":
+    child := start("cat", [], "", {}, Streams.Piped)!
+    if let errors = child.errors:
+        errors.close()
+    # `cat` ends with its input. it takes milliseconds to skip all that is closed already,
+    # so `cat` has the time for that if its input closes first
+    mut ends := [child.input]
+    for _ in 0..200000:
+        ends.push(child.errors)
+    ends.push(child.output)
+    reader := spawn read(child.output, 1)
+    sleep(20)
+    pipe.close_all(ends)
+    assert_eq((await reader).err, "read failed: it is closed")

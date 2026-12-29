@@ -13,8 +13,8 @@ WIDTHS := {"i8": 1, "u8": 1, "bool": 1, "i16": 2, "u16": 2, "i32": 4, "u32": 4, 
 
 ## the most that one array can take, and all the arrays in one frame. a task's stack has
 ## a mebibyte.
-pub MAX_BYTES := 65536
-pub MAX_FRAME_BYTES := 262144
+MAX_BYTES := 65536
+MAX_FRAME_BYTES := 262144
 
 ## storage that a function can reach.
 pub struct Storage:
@@ -158,7 +158,9 @@ impl ArrayCheck:
     ## fail when an instruction does with an array what only the array instructions may.
     fn check_line(instruction: Instruction) -> Bool!:
         match instruction:
-            Instruction.ArrayRoom(_, _) => return true
+            Instruction.ArrayRoom(_, size) =>
+                if size < 1 or size > MAX_BYTES:
+                    fail "a wrong size"
             Instruction.ArrayAddress(_, name) =>
                 if self.storage_of(name) == none:
                     fail "{name} is not an array"
@@ -287,15 +289,20 @@ test "an address goes nowhere else":
         "funcref 9 takes": "a function value of takes, which has an array for a parameter or result",
         "closure_ref 9 takes": "a function value of takes, which has an array for a parameter or result",
         "frobnicate 1": "a line that can't be read",
-        "array big 262144": ""
+        "array big 65537": "a wrong size",
+        "array big 0": "a wrong size"
     }:
         text := problem_in([
             "{ROOM}; {line}; endfunc", "func takes 2 int; param a word; param xs array:40; ret 0; endfunc",
             "func changes 2 void; param xs array:40; param out result:40; ret 0; endfunc"
         ])
         wrong := line.split("; ").last().unwrap_or("")
-        expected := if problem == "": "f has 262320 bytes of arrays in its frame, and 262144 is the most" else: "f: `{wrong}` has {problem}"
-        assert_eq(text, expected)
+        assert_eq(text, "f: `{wrong}` has {problem}")
+
+test "the arrays of a frame have a limit together":
+    four := "func f 0 int; array a 65536; array b 65536; array c 65536; array d 65536"
+    assert_eq(problem_in(["{four}; ret 0; endfunc"]), "")
+    assert_eq(problem_in(["{four}; array e 8; ret 0; endfunc"]), "f has 262160 bytes of arrays in its frame, and 262144 is the most")
 
 test "a function only writes to an array of its own or to its result":
     for line, problem in {

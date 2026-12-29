@@ -19,7 +19,9 @@
 # itself, as in go, so `a{`, `a{,2}` and `{x}` are literal text.
 
 import std.bytes
-from std.runtime.search import text_index_of_first
+
+extern "pith":
+    fn pith_string_find_first(text: String, parts: List[String], start: Int) -> Int
 
 # instruction opcodes
 OP_CHAR := 0
@@ -2040,7 +2042,7 @@ fn dfa_find_span(re: Regex, input: String, start_at: Int) -> Int:
         lits := re.alt_lits
         nlits := lits.len()
         if re.alt_exact:
-            cand := text_index_of_first(input, lits, start_at)
+            cand := unsafe pith_string_find_first(input, lits, start_at)
             if cand < 0:
                 return -1
             mut li := 0
@@ -2057,7 +2059,7 @@ fn dfa_find_span(re: Regex, input: String, start_at: Int) -> Int:
             mut total_probe_steps := 0
             mut fallback := false
             while pos < n:
-                cand := text_index_of_first(input, lits, pos)
+                cand := unsafe pith_string_find_first(input, lits, pos)
                 if cand < 0:
                     return -1
                 stop := dfa_anch_run_budgeted(re, input, cand, 1, 512)
@@ -2219,7 +2221,7 @@ fn dfa_is_match(re: Regex, input: String) -> Bool:
     if re.prefix_exact and not re.bol_anchored and not re.has_eol:
         return input.contains(re.prefix_lit)
     if re.alt_exact and re.alt_lits.len() >= 2:
-        return text_index_of_first(input, re.alt_lits, 0) >= 0
+        return unsafe pith_string_find_first(input, re.alt_lits, 0) >= 0
     if re.alt_lits.len() > 0 or re.has_inner_split or re.prefix_bytes.len() > 0:
         sp := dfa_find_span(re, input, 0)
         if sp < 0:

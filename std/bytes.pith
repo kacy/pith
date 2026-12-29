@@ -4,8 +4,6 @@
 # this module is the small public surface for crossing that boundary
 # and for building bytes incrementally.
 
-from std.runtime.search import find_either, find_first
-
 fn byte_buffer_handle(capacity: Int) -> Int:
     if capacity <= 0:
         return byte_buffer_new()
@@ -34,6 +32,7 @@ pub struct ByteArray:
 extern "pith":
     fn pith_byte_buffer_room(buffer: Int, count: Int) -> Pointer
     fn pith_byte_buffer_grew(buffer: Int, count: Int)
+    fn pith_bytes_find_first(data: Bytes, count: Int, parts: List[Bytes], start: Int, any_case: Int) -> Int
 
 EMPTY_BYTES := bytes_from_string_utf8("")
 
@@ -103,12 +102,12 @@ pub fn index_of_byte_from(data: Bytes, byte: Int, start: Int) -> Int:
 # the byte offset of the first ASCII case-insensitive occurrence of `needle` in
 # `data`, or -1 when absent or when `needle` is empty.
 pub fn index_of_ascii_case(data: Bytes, needle: Bytes) -> Int:
-    return index_of_ascii_case_from(data, needle, 0)
+    return bytes_index_of_alt_pair_from(data, needle, needle, 0, 1)
 
 # the byte offset at or after `start` of the first ASCII case-insensitive
 # occurrence of `needle` in `data`, or -1 when absent or when `needle` is empty.
 pub fn index_of_ascii_case_from(data: Bytes, needle: Bytes, start: Int) -> Int:
-    return index_of_alt_pair_ascii_case_from(data, needle, needle, start)
+    return bytes_index_of_alt_pair_from(data, needle, needle, start, 1)
 
 # the byte offset of the first byte in `data` that matches any byte of
 # `needles`, or -1 when absent or when `needles` is empty.
@@ -132,27 +131,27 @@ pub fn count_byte_range(data: Bytes, byte: Int, start: Int, end: Int) -> Int:
 # the earliest byte offset at or after `start` where either `a` or `b` occurs
 # in `data`, or -1 when absent.
 pub fn index_of_alt_pair_from(data: Bytes, a: Bytes, b: Bytes, start: Int) -> Int:
-    return unsafe find_either(data.pointer(), data.len(), a.pointer(), a.len(), b.pointer(), b.len(), max(start, 0), data.len(), false)
+    return bytes_index_of_alt_pair_from(data, a, b, start, 0)
 
 # the earliest byte offset at or after `start` where either `a` or `b` occurs
 # in `data` under ASCII case-insensitive comparison, or -1 when absent.
 pub fn index_of_alt_pair_ascii_case_from(data: Bytes, a: Bytes, b: Bytes, start: Int) -> Int:
-    return unsafe find_either(data.pointer(), data.len(), a.pointer(), a.len(), b.pointer(), b.len(), max(start, 0), data.len(), true)
+    return bytes_index_of_alt_pair_from(data, a, b, start, 1)
 
 # the earliest byte offset where any non-empty needle in `needles` occurs in
 # `data`, or -1 when absent.
 pub fn index_of_multi(data: Bytes, needles: List[Bytes]) -> Int:
-    return index_of_multi_from(data, needles, 0)
+    return unsafe pith_bytes_find_first(data, data.len(), needles, 0, 0)
 
 # the earliest byte offset at or after `start` where any non-empty needle in
 # `needles` occurs in `data`, or -1 when absent.
 pub fn index_of_multi_from(data: Bytes, needles: List[Bytes], start: Int) -> Int:
-    return unsafe find_first(data.pointer(), data.len(), needles, start, false)
+    return unsafe pith_bytes_find_first(data, data.len(), needles, start, 0)
 
 # the earliest byte offset at or after `start` where any non-empty needle in
 # `needles` occurs in `data` under ASCII case-insensitive comparison, or -1.
 pub fn index_of_multi_ascii_case_from(data: Bytes, needles: List[Bytes], start: Int) -> Int:
-    return unsafe find_first(data.pointer(), data.len(), needles, start, true)
+    return unsafe pith_bytes_find_first(data, data.len(), needles, start, 1)
 
 # scan `data[start..end)` for JSON structural bytes (`{`, `}`, `[`, `]`, `:`,
 # `,` outside strings and unescaped `"`), overwriting `out` with their absolute

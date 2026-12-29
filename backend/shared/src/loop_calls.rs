@@ -18,6 +18,7 @@ pub const LOOP_KEEP_CALLS: &[&str] = &[
     "bytes_index_of_from",
     "bytes_index_of_byte_from",
     "bytes_index_of_any_from",
+    "bytes_index_of_alt_pair_from",
     "bytes_count_byte_range",
     "bytes_mask_eq16",
     "bytes_mask_any4_16",

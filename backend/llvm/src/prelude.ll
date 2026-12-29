@@ -31,6 +31,52 @@ declare {i64, i1} @llvm.umul.with.overflow.i64(i64, i64)
 ; not set, so only code that stores all of them next may call it.
 declare nonnull align 8 noalias ptr @pith_struct_alloc_unset(i64) nounwind memory(inaccessiblemem: readwrite)
 declare void @pith_cstring_release_last(i64) nounwind
+declare void @llvm.prefetch.p0(ptr, i32 immarg, i32 immarg, i32 immarg)
+
+; the same, taking a recycled block in place when this thread has one. `fields`
+; is a constant that the pool has a freelist for. a task can wake up on another
+; thread, so the pool is read with one instruction that names the thread register
+; itself: there is no address to keep across a call, and `sideeffect` keeps the
+; read next to its use.
+define internal ptr @pith.struct_new(i64 %fields) alwaysinline nounwind {
+  %pool = call ptr asm sideeffect "movq %fs:PITH_STRUCT_POOL@tpoff, $0", "=r"() nounwind memory(inaccessiblemem: readwrite)
+  %none = icmp eq ptr %pool, null
+  br i1 %none, label %s, label %l, !prof !0
+l:
+  %words = shl nuw nsw i64 %fields, 3
+  %total = add nuw nsw i64 %words, {STRUCT_HEADER}
+  %heads = getelementptr inbounds i8, ptr %pool, i64 {STRUCT_POOL_HEADS}
+  %hp = getelementptr inbounds i8, ptr %heads, i64 %total
+  %b = load ptr, ptr %hp, align 8, !tbaa !31
+  %some = icmp ne ptr %b, null
+  br i1 %some, label %t, label %s, !prof !24
+t:
+  ; no tag: the link lies where the header's counts go
+  %np = getelementptr inbounds i8, ptr %b, i64 {STRUCT_POOL_NEXT}
+  %n = load ptr, ptr %np, align 8
+  call void @llvm.prefetch.p0(ptr %n, i32 0, i32 3, i32 1)
+  store ptr %n, ptr %hp, align 8, !tbaa !31
+  %kp = getelementptr inbounds i8, ptr %pool, i64 {STRUCT_POOL_BYTES}
+  %k = load i64, ptr %kp, align 8, !tbaa !31
+  %k1 = sub i64 %k, %total
+  store i64 %k1, ptr %kp, align 8, !tbaa !31
+  store i32 {STRUCT_MAGIC}, ptr %b, align 8, !tbaa !4
+  %cp = getelementptr inbounds i8, ptr %b, i64 {STRUCT_STRONG_OFFSET}
+  store i32 1, ptr %cp, align 4, !tbaa !5
+  %wp = getelementptr inbounds i8, ptr %b, i64 {STRUCT_WEAK_OFFSET}
+  store i32 1, ptr %wp, align 8, !tbaa !4
+  %fp = getelementptr inbounds i8, ptr %b, i64 {STRUCT_DEAD_OFFSET}
+  store i32 0, ptr %fp, align 4, !tbaa !4
+  %sp = getelementptr inbounds i8, ptr %b, i64 {STRUCT_SIZE_OFFSET}
+  store i64 %words, ptr %sp, align 8, !tbaa !4
+  %dp = getelementptr inbounds i8, ptr %b, i64 {STRUCT_DTOR_OFFSET}
+  store i64 0, ptr %dp, align 8, !tbaa !4
+  %v = getelementptr inbounds i8, ptr %b, i64 {STRUCT_HEADER}
+  ret ptr %v
+s:
+  %r = call ptr @pith_struct_alloc_unset(i64 %fields)
+  ret ptr %r
+}
 
 ; the call sits behind a convention that saves every register, so a loop keeps
 ; its values in registers across a safepoint it almost never takes.
@@ -1257,5 +1303,7 @@ define internal preserve_allcc void @cold.pith_struct_retain(i64 %a0) noinline c
 !7 = !{!17, !17, i64 0}
 !18 = !{!22, !22, i64 0}
 !21 = !{!19, !19, i64 0}
+!30 = !{!"struct pool", !19, i64 0}
+!31 = !{!30, !30, i64 0}
 !26 = !{!29, !29, i64 0}
 !27 = !{!28, !28, i64 0}

@@ -387,6 +387,7 @@ cases=(
   tests/leaks/leak_text_methods
   tests/leaks/leak_element_of_temporary
   tests/leaks/leak_sets
+  tests/leaks/leak_maps
   "tests/leaks/leak_set_cycle PITH_CYCLE_GC=1"
 )
 

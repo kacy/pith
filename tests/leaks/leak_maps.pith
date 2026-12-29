@@ -1,0 +1,88 @@
+# maps with values of each kind that a map counts, and with long texts as keys, which lose their
+# entries in every way there is: another value for a key, `remove`, `clear`, a table that grows,
+# a copy, a loop that is left early, and the map itself going away. the values are read while
+# their entries go.
+import leakprobe as probe
+
+struct Row:
+    name: String
+
+struct Desk:
+    rows: Map[String, Row]
+    names: Map[Int, String]
+
+fn text(i: Int, kind: String) -> String:
+    return "{kind} number {i} with more than 22 bytes"
+
+fn structs(i: Int) -> Int:
+    mut rows: Map[String, Row] := {}
+    for n in 0..12:
+        rows[text(i + n, "key")] = Row(text(n, "first"))
+        rows[text(i + n, "key")] = Row(text(n, "second"))
+    held := rows[text(i, "key")]
+    rows.remove(text(i, "key"))
+    rows.remove(text(i, "none"))
+    also := rows.copy()
+    taken := rows.take(text(i + 1, "key"))
+    popped := rows.pop(text(i + 2, "key"))
+    rows.clear()
+    rows["few"] = Row("few")
+    added := rows.get_or_insert("more", Row(text(i, "added")))
+    mut size := held.name.len() + taken.name.len() + added.name.len()
+    if let row = popped:
+        size += row.name.len()
+    for key, row in also:
+        size += key.len() + row.name.len()
+        if size % 5 == 0:
+            break
+    for row in also.values():
+        size += row.name.len()
+    return size
+
+fn other_kinds(i: Int) -> Int:
+    lists: Map[Int, List[String]] := {i: [text(i, "one")]}
+    lists[i].push(text(i, "two"))
+    lists[i] = [text(i, "three")]
+    lists[i + 1] = [text(i, "four")]
+    inner: Map[String, Map[Int, String]] := {"a": {i: text(i, "inner")}}
+    inner["a"][i + 1] = text(i, "more")
+    inner["b"] = {i: text(i, "other")}
+    inner.remove("a")
+    data: Map[Bytes, Bytes] := {bytes_from_string_utf8(text(i, "key")): bytes_from_string_utf8(text(i, "value"))}
+    data[bytes_from_string_utf8(text(i, "key"))] = bytes_from_string_utf8(text(i, "again"))
+    mut calls: Map[String, fn(Int) -> Int] := {}
+    word := text(i, "closure")
+    calls["add"] = fn(n: Int) => n + word.len()
+    calls["add"] = fn(n: Int) => n - word.len()
+    apply := calls["add"]
+    mut maybe: Map[Int, String?] := {}
+    maybe[i] = text(i, "maybe")
+    maybe[i] = none
+    maybe[i + 1] = text(i, "still")
+    counts: Map[String, Int] := {}
+    for n in 0..5:
+        counts.get_or_insert(text(n % 3, "count"), n)
+        counts[text(n % 3, "count")] += 1
+    pairs: Map[Int, (String, Int)] := {i: (text(i, "pair"), i)}
+    desk := Desk({"a": Row(text(i, "desk"))}, {i: text(i, "name")})
+    return lists.len() + inner.len() + data.len() + apply(i) + maybe.len() + counts.len() + pairs[i].0.len() + desk.rows["a"].name.len() + desk.names.len()
+
+fn made(i: Int) -> Map[String, Row]:
+    return {"a": Row(text(i, "made"))}
+
+fn temporaries(i: Int) -> Int:
+    mut size := made(i)["a"].name.len() + {i: text(i, "literal")}[i].len()
+    if let row = made(i).get("a"):
+        size += row.name.len()
+    for key, row in made(i):
+        size += key.len() + row.name.len()
+    return size + made(i).values().len()
+
+fn main():
+    n := probe.rounds()
+    mut acc := 0
+    for i in 0..n / 20:
+        acc += structs(i) + other_kinds(i) + temporaries(i)
+    if acc < -9000000000000000:
+        print("unreachable")
+    print("{probe.peak_kb()}")

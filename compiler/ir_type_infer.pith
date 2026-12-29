@@ -1006,10 +1006,10 @@ pub fn ir_type_is_scalar_word(type_hint: String) -> Bool:
 # type, but a map literal reads its value kind off the first entry, and an
 # empty `{}` has none, so `f({})` and every other empty map literal built a
 # map that owned nothing it held. carrying the kind on the store settles it
-# where the kind is known for certain: the container adopts it at the first
-# store (`MapImpl::adopt_value_tag`, `ListImpl::adopt_element_tag`), so the
-# count no longer depends on the constructor having guessed right, and a
-# container that cannot adopt takes the compensating count in the runtime
+# where the kind is known for certain: a map learns it at each store
+# (`learn_kind`), and a list adopts it at the first (`adopt_element_tag`),
+# so the count no longer depends on the constructor having guessed right. a
+# list that cannot adopt takes the compensating count in the runtime
 # instead, the same leak the emitter used to add here.
 #
 # it is also what stops a *tagged* container being counted twice, which is
@@ -1019,7 +1019,7 @@ pub fn ir_type_is_scalar_word(type_hint: String) -> Bool:
 # `store_kind` decides both whether to carry it and whether to skip the
 # compensating retain, the two cannot disagree.
 #
-# string values stay on the constructor path. that flavor has always been
+# strings in a list stay on the constructor path. that flavor has always been
 # picked correctly there, and routing it through the kind store would rewrite
 # every string insert in the tree for no change in ownership.
 fn ir_store_learns_kind(store_kind: String) -> Bool:

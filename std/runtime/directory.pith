@@ -113,6 +113,8 @@ fn open(parent: Int, path: Pointer, follow: Bool, entry: Entry) -> Directory:
     return Directory(stream, entry, error)
 
 fn open_path(path: String) -> Directory!:
+    if c.has_nul(path):
+        fail fd.error_text(fd.EINVAL)
     directory := open(fd.HERE, path.pointer(), true, new_entry())
     if directory.error != 0:
         fail fd.error_text(directory.error)
@@ -381,6 +383,8 @@ fn remove_all(directory: Directory) -> Bool:
     return true
 
 fn remove_from(path: String) -> Bool:
+    if c.has_nul(path):
+        return false
     root := open(fd.HERE, path.pointer(), false, new_entry())
     return root.error == 0 and remove_all(root) and (unsafe pith_directory_remove(fd.HERE, path.pointer(), 1)) == 0
 

@@ -29,6 +29,10 @@ FUNCTION_COST := 20
 ## how many calls deep short functions are copied.
 COPY_DEPTH := 2
 
+## a literal of up to this many bytes is copied into the modules that use it, so that
+## llvm knows what is in it. `buffer_write_json_text` in `prelude.ll` needs that.
+COPIED_BYTES := 16
+
 ## no tail calls: runaway recursion has to run out of stack, not loop, and a stack
 ## trace names every caller.
 ATTRIBUTES := "attributes #0 = \{ nounwind nomerge null_pointer_is_valid \"frame-pointer\"=\"all\" \"probe-stack\"=\"inline-asm\" \"disable-tail-calls\"=\"true\" }\n"
@@ -194,7 +198,10 @@ impl ModuleWriter:
 
     ## the literals and globals, which the first module holds.
     fn write_data(out: ByteBuffer):
-        linkage := if self.modules.len() > 1 or self.program.runtime.shards > 1: "hidden" else: "internal"
+        runtime := self.program.runtime
+        # llvm drops a private global that nothing reads. the leak checker of the address
+        # sanitizer then reports what it held.
+        linkage := if self.modules.len() > 1 or runtime.shards > 1 or runtime.is_on("address"): "hidden" else: "internal"
         for literal in self.program.literals:
             self.write_literal(out, literal, linkage)
         for name in self.program.globals.keys().sort():
@@ -211,8 +218,11 @@ impl ModuleWriter:
                 globals.add(name)
         align := self.program.runtime.number("CSTRING_ALIGN")
         for name in sorted_names(literals):
-            size := self.program.literal_ids[name].length + 1
-            out.write_string_utf8("@\"s.{name}\" = external hidden constant \{ i32, i32, i64, [{size} x i8] }, align {align}\n")
+            literal := self.program.literal_ids[name]
+            if literal.length <= COPIED_BYTES:
+                self.write_literal(out, literal, "available_externally hidden")
+                continue
+            out.write_string_utf8("{literal.symbol} = external hidden constant \{ i32, i32, i64, [{literal.length + 1} x i8] }, align {align}\n")
         for name in sorted_names(globals):
             out.write_string_utf8("@\"g.{name}\" = external hidden global i64, align 8\n")
 

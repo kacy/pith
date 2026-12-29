@@ -1,0 +1,68 @@
+# the encoder reads a document from the parser's flat lists or from the lists of
+# a node that was built or changed, and writes it to a string, to bytes or to a
+# buffer. every way has to give the same text, also when a key comes twice.
+
+import std.bytes as bytes
+import std.io as io
+import std.json as json
+
+fn show(handle: Int) -> Int!:
+    text := json.encode(handle)
+    assert_eq(json.encode_bytes(handle)!.to_string_utf8()!, text)
+    strings := io.string_buffer()
+    strings.write_all("<")!
+    assert_eq(json.write_to(strings, handle)!, text.len())
+    assert_eq(strings.string(), "<" + text)
+    out := bytes.buffer_with_capacity(1)
+    out.write_byte(60)
+    assert_eq(json.write_bytes_to(out, handle)!, text.len())
+    assert_eq(out.string(), "<" + text)
+    print(text)
+    return text.len()
+
+# an object with a key of each number, and the first few of them again
+fn numbered(count: Int, again: Int) -> Int:
+    out := json.make_object()
+    for i in 0..count:
+        json.object_set(out, "k{i}", json.make_int(i))
+    for i in 0..again:
+        json.object_set(out, "k{i}", json.make_string("again {i}"))
+    return out
+
+fn nested(levels: Int) -> Int:
+    mut root := json.make_array()
+    for _ in 1..levels:
+        outer := json.make_array()
+        json.array_push(outer, root)
+        root = outer
+    return root
+
+fn main() -> Int!:
+    # built, then parsed
+    for pair in [(0, 0), (3, 0), (3, 2), (16, 1), (17, 0), (20, 3)]:
+        built := numbered(pair.0, pair.1)
+        show(built)!
+        assert_eq(json.encode(json.parse(json.encode(built))), json.encode(built))
+
+    # a key that comes twice in the text has its first place and its last value
+    flat := json.parse("[null,true,false,-0.5,\"\\u0007\",\{},[],\{\"a\":1,\"b\":[2],\"a\":\{\"c\":\"d\"\}\}]")
+    show(flat)!
+    json.array_push(flat, json.make_float(1e300))
+    json.object_set(json.array_get(flat, 7), "b", json.make_null())
+    show(flat)!
+
+    # keys that only look alike to the test for equal ones
+    alike := json.make_object()
+    for key in ["ab", "a-b", "bab", "", "aab", "ba"]:
+        json.object_set(alike, key, json.make_bool(key.len() > 2))
+    show(alike)!
+
+    # a handle that is not a node is null, alone and inside
+    list := json.make_array()
+    json.array_push(list, 987654321)
+    show(list)!
+    show(987654321)!
+
+    for levels in [257, 258]:
+        print("{levels} {json.encode(nested(levels)).len()} {json.encode_bytes(nested(levels)).is_err}")
+    return 0

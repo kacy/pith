@@ -113,6 +113,9 @@ TCP stream waits can use contexts the same way through `std.io`:
 - `BufferedWriter.write_ctx(ctx, data)`, from `stream.buffered_writer()`
 - `BufferedWriter.flush_ctx(ctx)`
 
+`UnixStream` has `read_bytes_ctx` and `write_bytes_ctx`, and the reader that
+`http.take_connection` hands over has `read_bytes_ctx`.
+
 Process stdio can use the same pattern:
 
 - `OutputPipe.read_ctx(ctx, max_bytes)`, on a child's `stdout()` or `stderr()`
@@ -449,8 +452,23 @@ choice `std.web`'s accept loops make: they cap connections on a counter and
 refuse past it, because a loop parked on a permit is a server that has
 stopped answering, health check included.
 
-`Mutex`, `Semaphore` and `WaitGroup` park rather than spin, so a green task
-blocked on any of them frees its worker for other tasks instead of holding it.
+A semaphore is an atomic integer with the number of free permits. Its methods are
+Pith functions in `std/runtime/sync.pith`. A task that finds no permit waits in
+`runtime/src/concurrency/parking.rs` for the number to change, and each release wakes
+the task or thread that has waited longest. The waiter looks at the number again
+under the lock of its queue, and the waker takes that lock after its change, so no
+wake is lost. A loom model runs this queue itself (`make loom-check`).
+
+A wait group works in the same way. Its number is how many are left, and the `done`
+that changes it to 0 wakes everyone who waits.
+
+A mutex is also a number: free, locked, or locked while others may wait. Its code is
+in Rust (`runtime/src/concurrency/mutex.rs`), because an isolated call that fails
+unlocks the mutexes that it holds. A `lock` that finds the mutex taken spins for
+about 0.3 us, if the holder can run meanwhile, and then waits in the same queue.
+
+A green task that waits for a `Mutex`, `Semaphore` or `WaitGroup` frees its worker
+for other tasks.
 `AtomicInt` is the exception and has no blocking operation at all. It is a
 lock-free load, store and compare-and-set, which is why it is the tool for
 the path that must not wait.
@@ -541,11 +559,14 @@ frees the worker to run something else, so the whole net stack (raw TCP, TLS,
 HTTP/2, gRPC) yields the same way without any code of its own. A worker that
 runs out of work parks in its own `epoll_wait` or `kevent`, so a socket
 becoming ready wakes the worker that owns the task directly, with no reactor
-thread in between. Sleeping parks there too: a `time.delay` from inside a task
-registers a timer on its worker's deadline heap instead of blocking the worker,
-so a task sleeping out a backoff, or a `select` waiting for its timeout, costs
-nothing but its own time. See "Which backend to use" for platform defaults and
-tradeoffs.
+thread in between. The descriptors of these reactors come out of the process's
+own limit, so the pool has at most one worker per eight descriptors allowed. A
+worker that finds none left waits without a reactor: its timers still work, and
+a task on it asks for its socket again after a short pause. Sleeping parks
+there too: a `time.delay` from inside a task registers a timer on its worker's
+deadline heap instead of blocking the worker, so a task sleeping out a backoff,
+or a `select` waiting for its timeout, costs nothing but its own time. See
+"Which backend to use" for platform defaults and tradeoffs.
 
 Where a task runs matters because the two cases cost very differently. When
 two tasks that talk to each other share a worker, each handoff is the

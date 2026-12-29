@@ -1,0 +1,105 @@
+# a `pub mut` global of another module is assigned through the module, through an
+# alias of it, by its imported name and by an alias of that name. an assignment
+# through the module or an alias used to be lost, and so was one to an imported
+# threadlocal.
+import std.bytes as bytes
+import module_global_store
+import module_global_store as store
+from module_global_store import label, items, maybe, names as kept, trail, note as remark, step
+from module_global_writer import Marker, Box, record
+
+# the initializers of an imported module run before this one, so what it assigns stays
+early := claim()
+
+fn claim() -> Int:
+    store.label = "early"
+    store.trail = ["early"]
+    return store.items.len()
+
+struct Dog:
+    name: String
+
+impl Marker for Dog:
+    fn tag() -> String:
+        return "dog " + self.name
+
+fn show(title: String):
+    print("{title}: {store.plain()} | {store.wrapped()} | {store.per_thread()}")
+
+fn through_module(n: Int):
+    module_global_store.count = n
+    module_global_store.ratio = 2.5
+    module_global_store.flag = true
+    module_global_store.label = "label {n}"
+    module_global_store.raw = bytes.from_string_utf8("raw {n}")
+    module_global_store.items = [n, n]
+    module_global_store.names = {"k{n}": "v{n}"}
+    module_global_store.chars = {"x{n}", "y{n}"}
+    module_global_store.config = module_global_store.Config(n, "host {n}")
+    module_global_store.pair = (n, "pair {n}")
+    module_global_store.maybe = "maybe {n}"
+    module_global_store.number = n
+    module_global_store.shape = module_global_store.Shape.Line("line {n}")
+    module_global_store.change = fn(x: Int) => x + n
+    module_global_store.depth = n
+    module_global_store.trail = ["t{n}"]
+    module_global_store.note = "note {n}"
+    module_global_store.step = fn(x: Int) => x * n
+
+fn through_alias(n: Int):
+    store.count += n
+    store.count -= 1
+    store.ratio *= 2.0
+    store.label += "+{n}"
+    store.items[0] = n
+    store.names = {}
+    store.names["fresh"] = "f{n}"
+    store.config.port += n
+    store.config.host = "h{n}"
+    store.maybe = none
+    store.number = none
+    store.shape = store.Shape.Dot
+    store.depth += n
+    store.trail[0] = "u{n}"
+    store.note += "!{n}"
+
+fn by_name(n: Int):
+    label = "named {n}"
+    label += "."
+    items = [n]
+    items.push(n + 1)
+    maybe = "m{n}"
+    kept = {}
+    kept["kept"] = "k{n}"
+    trail = ["named {n}", label]
+    remark = "remark {n}"
+    remark += "."
+    step = fn(x: Int) => x - n
+
+fn call(work: fn(Int) -> Void, n: Int):
+    work(n)
+
+fn in_closures():
+    call(fn(n: Int):
+        store.count = n
+        store.label = "closure {n}"
+        items = [n, n]
+        store.trail = ["closure"]
+        remark += " {n}"
+    , 40)
+
+fn main():
+    show("start {early}")
+    through_module(3)
+    show("module")
+    through_alias(4)
+    show("alias")
+    by_name(5)
+    show("name")
+    print("{label} {items} {maybe.unwrap_or("none")} {kept} {trail} {remark} {step(9)} {store.step(9)} {store.change(9)}")
+    change := store.change
+    print("{change(1)}")
+    in_closures()
+    show("closures")
+    print("{Dog("r").mark()} {Box(1).mark("box")} {record("x", "one")} {record(2, "two")}")
+    show("elsewhere")

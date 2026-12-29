@@ -392,7 +392,9 @@ fn expect(kind: String) -> Token:
     # parsing began, so recovery skips it without a second diagnostic.
     if cur_kind != "err":
         parser_report_error_at(pos.0, pos.1, "E240", "expected " + kind + " but found " + cur_kind, "")
-    advance_token()
+    # a header without its `:` still ends its line, so the block under it parses
+    if kind != "colon" or cur_kind != "newline":
+        advance_token()
     return Token(kind, "", pos.0, pos.1, 0, 0)
 
 fn skip_newlines():
@@ -2429,7 +2431,9 @@ fn parse_extern_block(decls: List[Int]):
             advance_token()
             if next_kind == "kw_struct":
                 parser_report_error_at_next("E242", "only a function can be `blocking`", "")
-        if check("kw_fn") or check("kw_struct"):
+        if check("kw_struct") and skip_empty_declaration():
+            ()
+        elif check("kw_fn") or check("kw_struct"):
             decl := if check("kw_fn"): parse_extern_fn(library, is_blocking) else: parse_extern_struct(library)
             decls.push(if is_pub: add_node_with_position("pub", "", [decl]) else: decl)
         else:
@@ -2475,8 +2479,22 @@ fn skip_to_line_end():
     while not check("newline") and not check("eof") and not check("dedent"):
         advance_token()
 
-# a line at the top level that starts no declaration: report it once and skip it,
-# with the block indented under it.
+# a struct, enum, interface or impl with no block under it, as in `interface X`:
+# report it once and skip it.
+fn skip_empty_declaration() -> Bool:
+    mut i := current_token_position
+    while tok_kind(i) != "newline" and tok_kind(i) != "eof":
+        i += 1
+    while tok_kind(i) == "newline" or tok_kind(i) == "comment":
+        i += 1
+    if tok_kind(i) == "indent":
+        return false
+    parser_report_error_at_next("E242", "this " + _cur_tok_value() + " has no body", "end the line with `:` and write its members under it, indented")
+    skip_to_line_end()
+    return true
+
+# a line at the top level, or in an interface or an impl, that starts no declaration:
+# report it once and skip it, with the block indented under it.
 fn skip_stray_declaration() -> Int:
     # an err token was already reported by report_lexer_error_tokens
     if not check("err"):
@@ -2499,8 +2517,11 @@ fn parse_top_level_decl() -> Int:
     # token via _cur_tok_kind/_cur_tok_value
     cur_kind := _cur_tok_kind()
 
+    has_block := cur_kind == "kw_struct" or cur_kind == "kw_enum" or cur_kind == "kw_interface" or cur_kind == "kw_impl"
     mut decl := 0
-    if cur_kind == "kw_fn" or cur_kind == "kw_unsafe":
+    if has_block and skip_empty_declaration():
+        decl = add_leaf_with_position("error", "declaration without a body")
+    elif cur_kind == "kw_fn" or cur_kind == "kw_unsafe":
         decl = parse_fn_decl()
     elif cur_kind == "kw_struct":
         decl = parse_struct_decl()
@@ -2886,7 +2907,8 @@ fn parse_interface_decl() -> Int:
         if check("kw_type"):
             children.push(parse_assoc_type_decl())
         else:
-            children.push(parse_fn_sig())
+            skip_member_marks()
+            children.push(if check("kw_fn"): parse_fn_sig() else: skip_stray_declaration())
         if current_token_position == before:
             children.push(add_leaf_with_position("error", "parser stalled in interface"))
             advance_token()
@@ -2896,6 +2918,15 @@ fn parse_interface_decl() -> Int:
     idx := add_node_with_position("interface_decl", name_tok.value, children)
     set_node_name_position(idx, name_tok.line, name_tok.column)
     return idx
+
+# `pub` and `unsafe` in front of an interface method: report each and read on.
+fn skip_member_marks():
+    if check("kw_pub"):
+        parser_report_error_at_next("E242", "an interface method can't be marked `pub`", "take `pub` out: the methods are as public as the interface")
+        advance_token()
+    if check("kw_unsafe"):
+        parser_report_error_at_next("E324", "an interface method can't be unsafe, because a call through the interface wouldn't say so", "make the method safe to call, and put `unsafe` inside its body")
+        advance_token()
 
 fn parse_fn_sig() -> Int:
     expect("kw_fn")
@@ -2964,7 +2995,7 @@ fn parse_impl_decl() -> Int:
             continue
         method_pub := match_tok("kw_pub")
         before := current_token_position
-        method := parse_fn_decl()
+        method := if check("kw_fn") or check("kw_unsafe"): parse_fn_decl() else: skip_stray_declaration()
         if current_token_position == before:
             children.push(add_leaf_with_position("error", "parser stalled in impl"))
             advance_token()

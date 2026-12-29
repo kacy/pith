@@ -359,7 +359,22 @@ pub fn tcp_write(socket: Int, data: String) -> Int!:
 
 ## the builtin `tcp_write_bytes`: write some bytes. returns how many.
 pub fn tcp_write_bytes(socket: Int, data: Bytes) -> Int!:
-    wrote := unsafe handles.write_some(socket, handles.Kind.Socket, data.pointer(), data.len()) catch reason:
+    return write_after(socket, data, 0)
+
+## write all of some bytes, in as many writes as that takes. returns how many there were.
+pub fn write_all_bytes(socket: Int, data: Bytes) -> Int!:
+    total := data.len()
+    mut sent := 0
+    while sent < total:
+        wrote := write_after(socket, data, sent)!
+        if wrote <= 0:
+            fail "tcp: connection closed after writing {sent} of {total} bytes"
+        sent += wrote
+    return total
+
+# write some of the bytes that follow the first `sent`. returns how many.
+fn write_after(socket: Int, data: Bytes, sent: Int) -> Int!:
+    wrote := unsafe handles.write_some(socket, handles.Kind.Socket, data.pointer().offset(sent), data.len() - sent) catch reason:
         fail "tcp_write_bytes failed: {reason}"
     return wrote
 

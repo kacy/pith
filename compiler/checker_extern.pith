@@ -8,7 +8,7 @@ from ast import Node, extern_library, get_node, is_variadic
 from c_layout import is_c_struct
 from checker_diagnostics import report_error_at, report_error_at_name, report_error_with_fix_at
 from checker_tables import declaration_has_generic_params, extern_signature, extern_struct_declaration, record_extern_signature
-from types import TID_BOOL, TID_BYTES, TID_FLOAT, TID_INT, TID_INT16, TID_INT32, TID_INT64, TID_INT8, TID_POINTER, TID_STRING, TID_UINT, TID_UINT16, TID_UINT32, TID_UINT64, TID_UINT8, TID_VOID, TypeInfo, get_type_info, is_error_type, type_text
+from types import TID_BOOL, TID_BYTES, TID_FLOAT, TID_INT, TID_INT16, TID_INT32, TID_INT64, TID_INT8, TID_POINTER, TID_STRING, TID_UINT, TID_UINT16, TID_UINT32, TID_UINT64, TID_UINT8, TID_VOID, TypeInfo, get_type_info, get_type_name, is_error_type, type_text
 
 # the machine type that a value has when C gets it. a String and a Bytes go as the
 # address of their text or bytes.
@@ -141,8 +141,9 @@ pub fn check_extern_function(decl_idx: Int, param_types: List[Int], return_type:
         if part.kind != "param" or words.len() >= param_types.len():
             continue
         tid := param_types[words.len()]
-        # the runtime can call a closure and read a list, which C can't
-        word := if in_runtime and ["function", "list"].contains(get_type_info(tid).kind): "i64" else: c_type(tid, part.children[0])
+        # the runtime can call a closure and read a list, and it knows what an AtomicInt is
+        is_handle := ["function", "list"].contains(get_type_info(tid).kind) or get_type_name(tid) == "AtomicInt"
+        word := if in_runtime and is_handle: "i64" else: c_type(tid, part.children[0])
         words.push(word)
         if is_error_type(tid):
             return

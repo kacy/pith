@@ -6,11 +6,11 @@
 
 from ast import get_node
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind
-from ir_common import ir_global_storage_symbol, ir_import_target_name
+from ir_common import ir_import_target_name
 from ir_builder import ir_emit, ir_reg, ir_reset_loc
-from ir_state import ir_active_generic_module_path, ir_current_global_symbol, ir_current_module_path, ir_func_local_names, ir_global_slot_names, ir_import_renames, ir_local_sym, ir_loop_var_slot, ir_threadlocal_kinds, ir_threadlocal_slots, ir_var_regs
+from ir_state import ir_active_generic_module_path, ir_current_global_symbol, ir_current_module_path, ir_func_local_names, ir_global_kinds, ir_global_slot_names, ir_import_renames, ir_loop_var_slot, ir_map_value_types, ir_threadlocal_kinds, ir_threadlocal_slots, ir_tls_key_in, ir_var_regs, ir_var_types
 from ir_types import ir_rc_kind, ir_retkind
-from ir_symbols import ir_import_declares_global
+from ir_symbols import ir_import_global_name
 from ir_primitives import ir_kind_is_struct_header
 
 # --- function headers & zero-return epilogues ------------------------------
@@ -61,8 +61,15 @@ pub fn ir_emit_element_tag_const(kind: String) -> Int:
 # --- function-local vs global vs threadlocal name resolution ---------------
 
 fn ir_record_func_local_name(name: String):
-    if name.len() > 0:
-        ir_func_local_names.add(name)
+    if name.len() == 0:
+        return
+    ir_func_local_names.add(name)
+    # the types of the globals seed the tables of every function (ir_seed_global_types),
+    # and say nothing about a local that shares a name with one. a parameter and a
+    # capture have a type of their own there by now.
+    if not ir_var_regs.contains_key(name) and ir_global_kinds.contains_key(name):
+        ir_var_types.remove(name)
+        ir_map_value_types.remove(name)
 
 # true when a bare name in the function being emitted is that function's own
 # storage rather than a module global. parameters and lambda captures live in
@@ -78,19 +85,30 @@ pub fn ir_resolve_storage_name(name: String) -> String:
         return name
     if ir_import_renames.contains_key(name):
         return ir_import_renames[name]
-    if ir_active_generic_module_path.len() > 0 and ir_import_declares_global(ir_active_generic_module_path, name):
-        return ir_import_target_name(ir_active_generic_module_path, ir_global_storage_symbol(name))
+    if ir_active_generic_module_path.len() > 0:
+        generic_global := ir_import_global_name(ir_active_generic_module_path, name)
+        if generic_global.len() > 0:
+            return generic_global
     if ir_global_slot_names.contains(name):
         return ir_current_global_symbol(name)
     return name
 
-# the key a threadlocal's slot and kind are recorded under: the name within the
-# module that declares it, so two modules declaring the same threadlocal name
-# receive distinct runtime slots. when specializing a cross-module generic,
-# resolve against the generic's declaring module rather than the caller's.
+# the key (ir_tls_key_in) of the threadlocal a name means. an imported name was
+# resolved to its key with the imports, and `mod.name` is passed as its key. any
+# other name belongs to the module being emitted, or when specializing a
+# cross-module generic, to the generic's declaring module.
 pub fn ir_tls_key(name: String) -> String:
-    mod_path := if ir_active_generic_module_path.len() > 0: ir_active_generic_module_path else: ir_current_module_path
-    return mod_path + "::" + name
+    if ir_threadlocal_slots.contains_key(name):
+        return name
+    if ir_import_renames.contains_key(name):
+        return ir_import_renames[name]
+    return ir_tls_key_in(if ir_active_generic_module_path.len() > 0: ir_active_generic_module_path else: ir_current_module_path, name)
+
+# the initializer of the threadlocal under `key`, in the module that declares it.
+fn ir_tls_thunk_symbol(key: String) -> String:
+    at := key.index_of("::")
+    thunk := "__tlsinit_" + key.substring(at + 2, key.len())
+    return if at > 0: ir_import_target_name(key.substring(0, at), thunk) else: thunk
 
 # a name refers to a threadlocal global only when it is a recorded threadlocal
 # and not shadowed by a local of the same name in the current function.
@@ -99,26 +117,25 @@ pub fn ir_name_is_threadlocal(name: String) -> Bool:
 
 # --- storage & threadlocal load/store emission -----------------------------
 
-fn ir_emit_tls_tag(name: String) -> Int:
-    tag_r := ir_reg()
-    ir_emit("iconst " + tag_r.to_string() + " " + ir_element_tag_code(ir_rc_kind(ir_threadlocal_kinds[ir_tls_key(name)])).to_string())
-    return tag_r
+fn ir_emit_tls_tag(key: String) -> Int:
+    return ir_emit_element_tag_const(ir_rc_kind(ir_threadlocal_kinds[key]))
 
 # read a threadlocal global into dest_r: call the runtime, which returns this
 # thread's value (initializing it via the thunk on first access).
 pub fn ir_emit_tls_load(dest_r: Int, name: String):
+    key := ir_tls_key(name)
     slot_r := ir_reg()
-    ir_emit("iconst {slot_r} {ir_threadlocal_slots[ir_tls_key(name)]}")
+    ir_emit("iconst {slot_r} {ir_threadlocal_slots[key]}")
     fr := ir_reg()
-    thunk_sym := if ir_active_generic_module_path.len() > 0: ir_import_target_name(ir_active_generic_module_path, "__tlsinit_" + name) else: ir_local_sym("__tlsinit_" + name)
-    ir_emit("funcref " + fr.to_string() + " " + thunk_sym)
-    tag_r := ir_emit_tls_tag(name)
-    ir_emit("call {dest_r} pith_tls_get_or_init_tagged {ir_retkind(ir_threadlocal_kinds[ir_tls_key(name)])} 3 {slot_r} {fr} {tag_r}")
+    ir_emit("funcref {fr} {ir_tls_thunk_symbol(key)}")
+    tag_r := ir_emit_tls_tag(key)
+    ir_emit("call {dest_r} pith_tls_get_or_init_tagged {ir_retkind(ir_threadlocal_kinds[key])} 3 {slot_r} {fr} {tag_r}")
 
 fn ir_emit_tls_store(name: String, val_r: Int):
+    key := ir_tls_key(name)
     slot_r := ir_reg()
-    ir_emit("iconst {slot_r} {ir_threadlocal_slots[ir_tls_key(name)]}")
-    tag_r := ir_emit_tls_tag(name)
+    ir_emit("iconst {slot_r} {ir_threadlocal_slots[key]}")
+    tag_r := ir_emit_tls_tag(key)
     ir_emit("call {ir_reg()} pith_tls_set_tagged void 3 {slot_r} {val_r} {tag_r}")
 
 # emit a load of `name`, routing loop vars, threadlocals, and normal slots.

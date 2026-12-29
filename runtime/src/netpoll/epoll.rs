@@ -35,17 +35,30 @@ pub(super) struct SysPoller {
     eventfd: RawFd,
 }
 
-impl SysPoller {
-    pub(super) fn new() -> Self {
-        // SAFETY: plain libc calls with valid flags; we check every return value.
-        let epfd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
-        if epfd < 0 {
-            runtime_fatal!("epoll_create1 failed: {}", std::io::Error::last_os_error())
+impl Drop for SysPoller {
+    fn drop(&mut self) {
+        for fd in [self.epfd, self.eventfd] {
+            if fd >= 0 {
+                // SAFETY: `open` made this descriptor and nothing else holds it.
+                unsafe { libc::close(fd) };
+            }
         }
-        // SAFETY: Plain `eventfd(2)` call with valid flags; return value checked below.
-        let eventfd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-        if eventfd < 0 {
-            runtime_fatal!("eventfd failed: {}", std::io::Error::last_os_error())
+    }
+}
+
+impl SysPoller {
+    /// `None` when the system has no descriptor to give.
+    pub(super) fn open() -> Option<Self> {
+        // SAFETY: plain libc calls with valid flags; we check every return value.
+        let poller = unsafe {
+            SysPoller {
+                epfd: libc::epoll_create1(libc::EPOLL_CLOEXEC),
+                eventfd: libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK),
+            }
+        };
+        let SysPoller { epfd, eventfd } = poller;
+        if epfd < 0 || eventfd < 0 {
+            return None;
         }
 
         // register the eventfd level-triggered with no oneshot, so a notify
@@ -57,14 +70,7 @@ impl SysPoller {
         // SAFETY: epfd and eventfd are both valid fds we just created; `ev` is a
         // properly initialized epoll_event living on this stack for the call.
         let rc = unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, eventfd, &mut ev) };
-        if rc != 0 {
-            runtime_fatal!(
-                "epoll_ctl ADD eventfd failed: {}",
-                std::io::Error::last_os_error()
-            )
-        }
-
-        SysPoller { epfd, eventfd }
+        (rc == 0).then_some(poller)
     }
 
     pub(super) fn wake(&self) {

@@ -162,25 +162,29 @@ pub fn module_declared_top_level(name: String, module_path: String) -> Bool:
             i -= 1
     return false
 
-## the type of a binding the module owns, or -1. bindings tagged with a
-## different module are skipped: the global scope holds every module's
-## top-level names at once, so a bare-name lookup behind `alias.name`
-## would otherwise reach a function some unrelated module declared.
-## builtins carry an empty tag and belong to every module.
-pub fn lookup_binding_owned_by(scope_id: Int, name: String, module_path: String) -> Int:
-    key := binding_key(scope_id, name)
-    if binding_index.contains_key(key):
-        entries := binding_index[key]
-        mut i := entries.len() - 1
-        while i >= 0:
-            tag := binding_module_tags[entries[i]]
-            if tag == "" or tag == module_path:
-                return binding_types[entries[i]]
-            i -= 1
-    entry := scope_entries[scope_id]
-    if entry.parent >= 0:
-        return lookup_binding_owned_by(entry.parent, name, module_path)
-    return -1
+# whether a binding is a builtin. the entry module has the empty tag of the builtins
+# too, but its bindings have declaration nodes.
+fn is_builtin_binding(index: Int) -> Bool:
+    return binding_module_tags[index] == "" and binding_decl_nodes[index] < 0
+
+## the arena index of a top-level name of `module_path`, or of a builtin with that
+## name, or -1. the root scope holds every module's top-level names at once, so the
+## lookup behind `alias.name` has to pass over those of any other module, and starts
+## there because a local of the function that writes `alias.name` is no member.
+pub fn lookup_module_member(name: String, module_path: String) -> Int:
+    return own_entry(binding_index.get_default(binding_key(0, name), []), module_path)
+
+# the latest of `entries` that `module_path` declared, or else the builtin among them, or -1.
+fn own_entry(entries: List[Int], module_path: String) -> Int:
+    mut builtin := -1
+    mut i := entries.len() - 1
+    while i >= 0:
+        if is_builtin_binding(entries[i]):
+            builtin = entries[i]
+        elif binding_module_tags[entries[i]] == module_path:
+            return entries[i]
+        i -= 1
+    return builtin
 
 ## the arena index of the binding a name resolves to from this scope
 ## once other modules' names are set aside, or -1 when every binding of
@@ -203,12 +207,9 @@ pub fn lookup_binding_index_preferring(scope_id: Int, name: String, module_path:
                 if binding_module_tags[entries[i]] == source:
                     return entries[i]
                 i -= 1
-        mut j := entries.len() - 1
-        while j >= 0:
-            tag := binding_module_tags[entries[j]]
-            if tag == "" or tag == module_path:
-                return entries[j]
-            j -= 1
+        own := own_entry(entries, module_path)
+        if own >= 0:
+            return own
     entry := scope_entries[scope_id]
     if entry.parent >= 0:
         return lookup_binding_index_preferring(entry.parent, name, module_path, source_modules)
@@ -220,6 +221,10 @@ pub fn binding_type_at(index: Int) -> Int:
     if index >= 0 and index < binding_types.len():
         return binding_types[index]
     return -1
+
+## whether the binding at an arena index can be assigned. false for an index no binding has.
+pub fn binding_mutable_at(index: Int) -> Bool:
+    return index >= 0 and index < binding_mutable_flags.len() and binding_mutable_flags[index]
 
 ## the declaration node recorded for a binding by arena index, or -1.
 pub fn binding_decl_node_at(index: Int) -> Int:
@@ -347,17 +352,6 @@ pub fn lookup_binding(scope_id: Int, name: String) -> Int:
     if entry.parent >= 0:
         return lookup_binding(entry.parent, name)
     return -1
-
-# check if a binding is mutable, walking the parent chain
-pub fn is_binding_mutable(scope_id: Int, name: String) -> Bool:
-    key := binding_key(scope_id, name)
-    if binding_index.contains_key(key):
-        entries := binding_index[key]
-        return binding_mutable_flags[entries[entries.len() - 1]]
-    entry := scope_entries[scope_id]
-    if entry.parent >= 0:
-        return is_binding_mutable(entry.parent, name)
-    return false
 
 # get the return type for the enclosing function (-1 if none)
 pub fn get_scope_return_type(scope_id: Int) -> Int:

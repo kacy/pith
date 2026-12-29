@@ -1,0 +1,67 @@
+# a write that goes out in parts continues after each part, from the right byte. each
+# part used to copy all that was left, so a large write took time with its size squared.
+
+import std.bytes as bytes
+import std.io as io
+import std.net.tcp as tcp
+import std.net.tls as tls
+
+PORT := 20991
+SIZE := 30000000
+
+fn pattern() -> Bytes:
+    # a length that shares no factor with a buffer or a record
+    piece := bytes.from_string_utf8("0123456789abcdefghijklmnopqrstuvwxyz!")
+    out := bytes.buffer_with_capacity(SIZE)
+    while out.len() < SIZE:
+        out.write(piece) catch 0
+    return out.take_bytes().slice(0, SIZE)
+
+fn collect(listener: Int) -> Bytes!:
+    conn := tcp.accept(listener)!
+    got := bytes.buffer_with_capacity(SIZE)
+    while true:
+        chunk := tcp_read_bytes(conn, 65536)!
+        if chunk.is_empty():
+            break
+        got.write(chunk)!
+    tcp.close(conn)
+    return got.take_bytes()
+
+fn over_tcp(data: Bytes, send: fn(Int, Bytes) -> Int!) -> Bool!:
+    listener := tcp.listen("127.0.0.1", PORT)!
+    arrives := spawn collect(listener)
+    fd := tcp.connect("127.0.0.1", PORT)!
+    sent := send(fd, data)!
+    tcp.close(fd)
+    got := (await arrives)!
+    tcp.close(listener)
+    return sent == SIZE and got == data
+
+fn collect_tls(listener: tls.Listener) -> Bytes!:
+    conn := listener.accept()!
+    got := conn.read_all_bytes()!
+    conn.close()
+    return got
+
+fn over_tls(data: Bytes) -> Bool!:
+    fixtures := "tests/live/fixtures/"
+    listener := tls.listen("127.0.0.1", PORT, tls.server_config(fixtures + "localhost.crt", fixtures + "localhost.key")!)!
+    arrives := spawn collect_tls(listener)
+    conn := tls.dial_with_config("127.0.0.1", PORT, "localhost", tls.client_config_with_ca_file(fixtures + "localhost-ca.crt")!)!
+    sent := conn.write_all_bytes(data)!
+    conn.close()
+    got := (await arrives)!
+    return sent == SIZE and got == data
+
+fn run() -> Bool!:
+    data := pattern()
+    print("tcp: {over_tcp(data, fn(fd: Int, part: Bytes) => tcp.write_all_bytes(fd, part))!}")
+    print("stream: {over_tcp(data, fn(fd: Int, part: Bytes) => io.from_fd(fd).write_all_bytes(part))!}")
+    print("writer: {over_tcp(data, fn(fd: Int, part: Bytes) => io.write_all_bytes(io.from_fd(fd), part))!}")
+    print("tls: {over_tls(data)!}")
+    return true
+
+fn main():
+    ran := run()
+    print(if ran.is_ok: "done" else: "failed: {ran.err}")

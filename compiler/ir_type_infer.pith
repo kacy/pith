@@ -14,7 +14,7 @@ from ir_builder import ir_emit, ir_label, ir_reg
 from ir_state import ir_active_fn_bindings, ir_active_generic_concrete_types, ir_active_generic_params, ir_all_module_paths, ir_all_module_roots, ir_assoc_bindings, ir_closure_return_kinds, ir_current_arc_func, ir_current_impl_subst_args, ir_current_impl_subst_params, ir_current_impl_type, ir_enum_variant_lists, ir_exact_int_arith, ir_func_result_ok_kinds, ir_func_returns, ir_generic_decl_indices, ir_generic_method_owners, ir_global_map_value_types, ir_impl_method_owner, ir_impl_methods, ir_interface_coercion_bypass, ir_interface_decl_index, ir_lasting_field_receivers, ir_local_lambda_targets, ir_local_sym, ir_map_value_types, ir_module_aliases, ir_module_count, ir_plain_int_arith, ir_preloaded_import_paths, ir_preloaded_import_roots, ir_result_reg_flag, ir_result_reg_funcs, ir_struct_decl_nodes, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_struct_names, ir_generic_specialization_keys
 from ir_types import ir_bytes_keyed_type, ir_checked_index_type, ir_checked_result_kind, ir_checked_type, ir_declared_callable_ir_retkind, ir_declared_callable_return_type, ir_impl_method_key, ir_impl_tid_key, ir_is_declared_callable, ir_known_collection_method_return_type, ir_known_collection_return_type, ir_known_scalar_return_type, ir_known_string_method_return_type, ir_literal_expr_type, ir_lookup_name_type, ir_rc_kind, ir_resolve_assoc_type, ir_resolve_type_hint, ir_retkind, ir_strip_type_args, ir_struct_field_count, ir_struct_field_name_at, ir_struct_field_type_name, ir_struct_layout_name, ir_type_from_tid, ir_unary_expr_type
 from ir_symbols import ResolvedCallee, ir_collect_generic_param_names, ir_generic_owner_param_count, ir_has_generic_params, ir_is_fn_decl_kind, ir_is_generic_function_name, ir_is_generic_method_name, ir_plain_method_name, ir_queue_generic_specialization, ir_queue_generic_specialization_for_tids, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node, ir_resolve_type_node_with_subst, ir_specialize_type_name
-from pith_builtins import is_pith_builtin, string_method
+from pith_builtins import builtin_method, is_pith_builtin
 from ir_primitives import ir_emit_call1, ir_kind_is_struct_header, ir_result_field_kind
 from ir_storage_emit import ir_name_is_func_local
 from ir_collections_ops import ir_lookup_map_value_type_for_expr
@@ -223,6 +223,14 @@ pub fn ir_struct_field_name(field_node: Node) -> String:
 # modifier in the field node's value ("parent weak"), which is where the
 # checker's E249 validation reads it from too.
 pub fn ir_struct_field_is_weak(struct_name: String, field_name: String) -> Bool:
+    return ir_struct_field_has_mark(struct_name, field_name, " weak")
+
+## whether the field is declared in a `guard` block.
+pub fn ir_struct_field_is_guarded(struct_name: String, field_name: String) -> Bool:
+    return ir_struct_field_has_mark(struct_name, field_name, " guard:")
+
+# whether the parser left `mark` in the value of the field's node.
+fn ir_struct_field_has_mark(struct_name: String, field_name: String, mark: String) -> Bool:
     layout_name := ir_struct_layout_name(struct_name)
     if not ir_struct_decl_nodes.contains_key(layout_name):
         return false
@@ -232,7 +240,7 @@ pub fn ir_struct_field_is_weak(struct_name: String, field_name: String) -> Bool:
         if field_node.kind != "field":
             continue
         if ir_struct_field_name(field_node) == field_name:
-            return field_node.value.contains(" weak")
+            return field_node.value.contains(mark)
     return false
 
 ## is sync primitive name.
@@ -245,6 +253,17 @@ pub fn ir_map_init_target(name: String, target_type: String) -> String:
     mut val_type := ir_lookup_map_value_type(name)
     if val_type.len() == 0 and ir_global_map_value_types.contains_key(name):
         val_type = ir_global_map_value_types[name]
+    return ir_map_target_of_values(target_type, val_type)
+
+# the same for a map stored into the variable at `target_idx`. its checked type says what
+# the values are, where a name can be a global of two modules.
+pub fn ir_map_store_target(target_idx: Int, name: String, target_type: String) -> String:
+    tid := c_get_expr_type(target_idx)
+    if tid < 0 or get_type_info(tid).kind != "map":
+        return ir_map_init_target(name, target_type)
+    return ir_map_target_of_values(target_type, ir_type_from_tid(get_type_info(tid).value_type))
+
+fn ir_map_target_of_values(target_type: String, val_type: String) -> String:
     if val_type == "string":
         if target_type == "map":
             return "map_str_val"
@@ -1805,8 +1824,9 @@ pub fn ir_fn_returns_result(fn_idx: Int) -> Bool:
 pub fn ir_lookup_impl_method_name(type_name: String, method_name: String) -> String:
     if type_name.len() == 0:
         return ""
-    if type_name == "string":
-        return string_method(method_name)
+    builtin := builtin_method(type_name.strip_prefix("opaque:").unwrap_or(type_name), method_name)
+    if builtin.len() > 0 or type_name == "string":
+        return builtin
     key := ir_impl_method_key(type_name, method_name)
     if ir_impl_methods.contains_key(key):
         return ir_impl_methods[key]
@@ -2059,6 +2079,8 @@ pub fn ir_is_type_node_kind(kind: String) -> Bool:
 pub fn ir_top_level_decl_name(node: Node) -> String:
     if ir_is_fn_decl_kind(node.kind) or node.kind == "struct_decl" or node.kind == "struct" or node.kind == "enum_decl" or node.kind == "enum":
         return ir_base_decl_name(node.value)
+    if node.kind == "threadlocal" and node.children.len() > 0:
+        return ir_top_level_decl_name(get_node(node.children[0]))
     if ir_is_binding_kind(node.kind):
         return ir_binding_name(node)
     return ""

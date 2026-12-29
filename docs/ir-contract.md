@@ -59,7 +59,9 @@ param NAME [KIND]            names one parameter, in order (inside the func body
 endfunc                      closes the current function.
 struct NAME FIELD...         declares a struct's field layout.
 struct_alias ALIAS TARGET    makes ALIAS resolve to TARGET's layout.
-global NAME INIT_KIND ...    a module-level global and how to initialize it.
+global NAME INIT_KIND [lasts]  a module-level global and how to initialize it.
+                             `lasts` says that only its initializer stores to
+                             it, so its first value stays alive.
 file ID "path"               registers a 1-based normalized source file path
                              for stack trace metadata.
 extern NAME RESULT TYPE...   declares a C function that the program calls, with
@@ -435,9 +437,13 @@ that made the count in question. It checks three rules:
   a field that doesn't hold a number, and a call to a function that does one of these.
   A release counts as what the destructors that it can run do, and a call the checker
   knows nothing about can take a value out of any place. The release of a count that
-  keeps the value drops it too. A retain protects the value until that count is given
-  up. A call to a function of the program must also not drop its own arguments, or the
+  keeps the value drops it too. For example, the count that a function takes of a map
+  while it runs the key's call can be the last one when that call replaces the map. A
+  retain protects the value until that count is given up. A call to a function of the program must also not drop its own arguments, or the
   closure that it runs, unless the caller holds a count of them.
+  Nothing drops the value of a global that no function sets after its initializer, or
+  of a threadlocal that no function sets. A threadlocal keeps its value until its task
+  ends.
 - Untagged stores: a counted value is not stored into an untagged container
   (which cannot release it on teardown), and no struct is instantiated over an
   `<error>` placeholder type.
@@ -477,7 +483,8 @@ The borrow rule relies on some facts that it can't check in the IR:
 - The marks are correct. The checker doesn't follow a slot marked `int`, and a `holds`
   mark decides which destructors a release can run.
 - `runtime_ownership.txt` says which runtime results are borrowed, and from which
-  argument.
+  argument. A getter such as `map_get_opt` gives an optional that the caller owns with a
+  borrowed value in it. Its row says `shell:0`.
 - A runtime function is done with its arguments before it runs a destructor. For
   example, `clear` empties the list before it releases the elements, and a map insert
   releases the old value as its last step. New runtime functions must do the same.
@@ -486,15 +493,15 @@ The borrow rule relies on some facts that it can't check in the IR:
 `tests/count_marks/borrows.txt` has a small case for each part of the rule, with its
 findings. `balance.txt` next to it does the same for the balance rule. Programs in
 `tests/cases/` test the emitter's side when they run, such as
-`test_operand_pinned_across_sibling.pith`, `test_match_view_pinned.pith` and
-`test_higher_order_walk_copy.pith`.
+`test_operand_pinned_across_sibling.pith`, `test_getter_outlives_container.pith`,
+`test_match_view_pinned.pith` and `test_higher_order_walk_copy.pith`.
 
 The checker models the register-pair ABI (`rcall`, `ret2`): the payload holds
 one count, the ok value's or the error's, and a plain ok payload holds it
 only when the flag is clear. It reads a result box's `ok` or `err` slot as a
 payload the box hands over when it is freed, an optional's `optval` as a
-field read, and a channel receive's flag as a null test that follows the
-value into locals. A box passed to the emitted unshare keeps its payload,
+field read, and the flag of a channel receive or a getter as a null test that
+follows the value into locals. A box passed to the emitted unshare keeps its payload,
 and so does one released through an emitted release helper; a destructor
 set to null leaves the box a shell. An `await` of a task returning `T!` is
 typed `tuple`, so the box it hands back is counted like a call's.
@@ -720,8 +727,9 @@ documents RC ownership for every runtime function and is checked 1:1 by
 A builtin can also be a function in Pith, such as `parse_int` in
 `std/runtime/numbers.pith`. `compiler/pith_builtins.pith` lists these. The driver adds
 the module of each one that a source of the program names, and the function's symbol is
-the builtin's name, without the module's prefix. A method of `String` is one too:
-`text.trim()` is a call of `string_trim`, in `std/runtime/text.pith`. A call to the builtin has the same form in the IR either way: a
+the builtin's name, without the module's prefix. A method of a builtin type can be one
+too: `text.trim()` is a call of `string_trim`, in `std/runtime/text.pith`. A call to the
+builtin has the same form in the IR either way: a
 function in the combined file takes the place of a runtime function with its name. Such
 a builtin has no row in the two tables, because the IR has its body, and the passes read
 that instead.
@@ -736,8 +744,9 @@ extern "pith":
 
 The call is an ordinary C call (`c.pith_file_info`), so it takes and returns C types and
 the runtime knows nothing about the counts of its arguments. Unlike a C function, it can
-return a new `String`, `Bytes` or `List`, whose count the caller gets, and take a `List`.
-It can also take a Pith function, which it gets as the handle of the closure. The one that does is
+return a new `String`, `Bytes` or `List`, whose count the caller gets, and take a `List`
+or an `AtomicInt`. It can also take a
+Pith function, which it gets as the handle of the closure. The one that takes a function is
 `pith_run_errand`, which calls the closure before it returns, and the passes know it by its
 name (`RUNS_CLOSURE` in `backend/shared/pith/facts.pith`). Only names that start with
 `pith_` can be in such a block, and they can't be in any other. A test in

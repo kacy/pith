@@ -1,0 +1,109 @@
+# a process that may open few descriptors. the workers wait for sockets and timers with
+# descriptors of their own, and the runtime used to abort when it couldn't open them.
+
+import std.c as c
+import std.net.tcp as tcp
+import std.os as os
+import std.time as time
+
+extern "c":
+    fn setrlimit(resource: Int32, limit: Pointer) -> Int32
+
+PORT := 20979
+LIMIT := 40
+
+fn lower_the_limit() -> Bool!:
+    # the current limit and the highest one, which are two 64-bit numbers
+    limits := c.buffer(16)!
+    unsafe:
+        limits.pointer().store[Int](LIMIT, 0)
+        limits.pointer().store[Int](LIMIT, 8)
+    descriptors: Int32 := if os.platform() == "linux": 7 else: 8
+    return unsafe setrlimit(descriptors, limits.pointer()) == 0
+
+# open sockets until the system has no descriptor left
+fn take_every_descriptor() -> List[Int]:
+    mut taken: List[Int] := []
+    mut opened := tcp.listen("127.0.0.1", 0)
+    while opened.is_ok:
+        taken.push(opened.ok)
+        opened = tcp.listen("127.0.0.1", 0)
+    print("no more: {opened.err.contains("Too many open files")}")
+    return taken
+
+fn nap(ms: Int) -> Int:
+    sleep(ms)
+    return ms
+
+fn echo(fd: Int) -> Bool:
+    while true:
+        got := tcp.read(fd, 64) catch:
+            break
+        if got.is_empty() or tcp.write_all(fd, got).is_err:
+            break
+    tcp.close(fd)
+    return true
+
+fn serve(listener: Int):
+    while true:
+        fd := tcp.accept(listener) catch:
+            return
+        spawn echo(fd)
+
+fn ask(fd: Int, question: String) -> String!:
+    # the other end waits before it gets the question
+    sleep(20)
+    tcp.write_all(fd, question)!
+    answer := tcp.read(fd, 64)!
+    tcp.close(fd)
+    return answer
+
+fn ask_server(question: String) -> String!:
+    return ask(tcp.connect("127.0.0.1", PORT)!, question)!
+
+# tasks sleep and wait for a socket when their workers have nothing to wait with
+fn with_no_descriptor_left(listener: Int) -> Bool!:
+    ours := tcp.connect("127.0.0.1", PORT)!
+    theirs := tcp.accept(listener)!
+    taken := take_every_descriptor()
+    start := time.mono_millis()
+    long := spawn nap(60)
+    short := spawn nap(20)
+    print("{await long} {await short}")
+    spent := time.mono_millis() - start
+    print("slept as long as the longest: {spent >= 60 and spent < 5000}")
+    peer := spawn echo(theirs)
+    answer := spawn ask(ours, "is anyone there")
+    print((await answer)!)
+    print("{await peer}")
+
+    # a read that gets nothing gives up in time
+    tcp.close(taken[0])
+    tcp.close(taken[1])
+    quiet := tcp.connect("127.0.0.1", PORT)!
+    tcp.set_timeout(quiet, 50)
+    waiting := spawn tcp.read(quiet, 64)
+    print("timed out: {(await waiting).is_err}")
+    tcp.close(quiet)
+    tcp.close(tcp.accept(listener)!)
+    for fd in taken:
+        tcp.close(fd)
+    return true
+
+fn run() -> Bool!:
+    print("limited: {lower_the_limit()!}")
+    listener := tcp.listen("127.0.0.1", PORT)!
+    with_no_descriptor_left(listener)!
+    server := spawn serve(listener)
+    for n in 0..20:
+        answer := spawn ask_server("question {n}")
+        got := (await answer)!
+        if got != "question {n}":
+            print("wrong answer: {got}")
+    tcp.close(listener)
+    await server
+    return true
+
+fn main():
+    ran := run()
+    print(if ran.is_ok: "done" else: "failed: {ran.err}")

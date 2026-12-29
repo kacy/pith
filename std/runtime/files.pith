@@ -58,9 +58,9 @@ fn is_utf8(text: String) -> Bool:
 # reading
 # ---------------------------------------------------------------
 
-# add `count` bytes to a buffer, or what comes before the end of the file. a file that says
-# how large it is gives all that it has left at once, while a pipe gives what is there.
-# returns how many there were.
+# add `count` bytes to a buffer, or what comes before the end of the file. one call can give
+# less than there is: a pipe gives what is there, and linux at most 4096 bytes of a file
+# in /sys. returns how many there were.
 fn read_up_to(data: bytes.ByteBuffer, file: fd.OpenFile, offset: Int, count: Int, size: Int) -> Int!:
     # one byte more than there should be: when it doesn't come, that's the end
     step := if size > 0: min(size, LARGEST_INT - 1) + 1 else: READ_STEP
@@ -69,9 +69,10 @@ fn read_up_to(data: bytes.ByteBuffer, file: fd.OpenFile, offset: Int, count: Int
         fail "out of memory"
     while data.len() < count:
         so_far := data.len()
-        wanted := min(min(count - so_far, max(step, so_far)), fd.LARGEST_CALL)
+        more := if so_far < step: step - so_far else: so_far
+        wanted := min(min(count - so_far, more), fd.LARGEST_CALL)
         got := file.read_into(data, wanted, if offset == fd.NEXT: offset else: offset + so_far)!
-        if got == 0 or got < wanted and size > 0:
+        if got == 0 or data.len() == size:
             break
     return data.len()
 

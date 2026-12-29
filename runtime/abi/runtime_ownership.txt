@@ -40,7 +40,6 @@ int_to_string|-|own|-|fresh
 uint_to_string|-|own|-|fresh
 float_to_string|-|own|-|fresh
 float_format|-,-|own|-|fresh
-format_pad|b,-,-,-|own|-|fresh copy even when no padding is needed
 bool_to_string|-|own|-|fresh heap copy of "true"/"false"
 ord|b|-|-|
 chr|-|own|runtime_core/cstring_ops.rs:280|returns a static one-byte string from STATIC_CHARS with the literal magic; retain/release are no-ops on it, so releasing it is safe but not required
@@ -252,21 +251,15 @@ exit|-|-|-|
 sleep|-|-|-|
 time||-|-|
 time_nanos||-|-|
-random_float||-|-|F64
-random_seed|-|-|-|
-random_int|-,-|-|-|
 pith_cstring_lt|b,b|-|-|
 pith_cstring_lte|b,b|-|-|
 fmt_float|-,-|own|-|fresh C string (platform.rs)
-random_string|-|own|-|fresh C string from pith_alloc_cstring (platform.rs)
-args||own|platform.rs:293|fresh string-tagged list (tag 1); each element pushed with a retain and the local count released, so the list owns one count per element
-pith_cstring_substring|b,-,-|own|strings/mod.rs:154|fresh copy, the static empty string for an empty range, null for a null s; exits on a split utf-8 character
+args||own|platform.rs:102|fresh string-tagged list (tag 1); each element pushed with a retain and the local count released, so the list owns one count per element
+pith_cstring_substring|b,-,-|own|strings/mod.rs:210|fresh copy, the static empty string for an empty range, null for a null s; exits on a split utf-8 character
 pith_cstring_contains|b,b|-|-|
-pith_string_split_to_list|b,b|own|strings/mod.rs:213|fresh string-tagged list; each part is fresh and its count moves into the list via pith_list_push_value_owned
-pith_string_split_exact_to_list|b,b|own|strings/mod.rs:224|fresh string-tagged list; preserves empty segments, each part moves into the list via pith_list_push_value_owned
-pith_cstring_trim|b|own|-|fresh, or null for a null s
-pith_cstring_char_at|b,-|own|strings/mod.rs:261|fresh 1-byte string, or the static empty string when out of range
-pith_cstring_char_at_opt|b,-|own|strings/mod.rs:307|fresh optional struct (strong 1) whose field 1 holds a fresh 1-byte string; the struct owns that string's count, and no dtor is set on the shell. 0 (none) when out of range
+pith_string_split_to_list|b,b|own|strings/mod.rs:296|fresh string-tagged list; each part is fresh and its count moves into the list via pith_list_push_value_owned
+pith_string_split_exact_to_list|b,b|own|strings/mod.rs:307|fresh string-tagged list; preserves empty segments, each part moves into the list via pith_list_push_value_owned
+pith_cstring_char_at|b,-|own|strings/mod.rs:339|fresh 1-byte string, or the static empty string when out of range
 pith_cstring_char_at_strict|b,-|own|-|fresh 1-byte string; exits when out of range
 pith_cstring_byte_at|b,-|-|-|
 pith_cstring_byte_at_strict|b,-|-|-|an index out of range is a runtime error
@@ -290,8 +283,6 @@ pith_atomic_int_set|b,-|-|-|
 pith_atomic_int_compare_set|b,-,-|-|-|returns 1/0
 pith_atomic_int_fetch_add|b,-|-|-|returns previous value
 pith_atomic_int_fetch_sub|b,-|-|-|returns previous value
-pith_cstring_to_upper|b|own|-|fresh, or null for a null s
-pith_cstring_to_lower|b|own|-|fresh, or null for a null s
 pith_cstring_replace|b,b,b|own|-|fresh, or null for a null s
 list_clear|b|-|collections/list/write.rs:564|releases every owned element then empties
 remove|b,-|-|collections/list/write.rs:549|releases the list's count on the removed element; returns 1/0 (int)
@@ -305,17 +296,12 @@ float_to_bits|-|-|-|
 pith_float_from_bits32|-|-|-|
 pith_float_to_bits32|-|-|-|
 parse_float|b|pair:-|encoding.rs:40|ok payload is f64 bits; err payload is an owned fresh string
-format_time|-,b|own|platform.rs:229|fmt is read during the call; fresh result
 pith_spawn|c|-|concurrency/task.rs:233|the task owns the closure's count and releases it when the body returns (os thread concurrency/task.rs; green green/run.rs); result is a task handle (slab id, not counted); closure 0 returns 0 with nothing taken
 pith_await|-|own|concurrency/task.rs:359|task handle not counted; the result carries the task body's count on whatever it returned and is handed to the first awaiter only (green: green/mod.rs); a second or stale await returns 0. Counted only if the task's T is a counted kind; a detached task's result is never released
 pith_cstring_index_of|b,b|-|-|
 pith_cstring_index_of_from|b,b,-|-|-|
 pith_cstring_starts_with|b,b|-|-|
 pith_cstring_ends_with|b,b|-|-|
-pith_cstring_pad_left|b,-,b|own|-|fresh (pith_strdup or pith_alloc_cstring); null for a null s
-pith_cstring_pad_right|b,-,b|own|-|fresh (pith_strdup or pith_alloc_cstring); null for a null s
-pith_cstring_repeat|b,-|own|strings/search.rs:298|fresh, or the static empty string (release is a no-op on it)
-pith_cstring_chars|b|own|strings/mod.rs:496|fresh string-tagged list of static one-byte strings from chr (retain/release are no-ops on them)
 list_sort_copy|b|own|collections/list/sort_slice.rs:107|fresh list with the source's tag; each element pushed with pith_list_push_value, which retains when the tag is counted. An untagged source gives an untagged copy holding uncounted aliases
 list_sort_strings_copy|b|own|collections/list/sort_slice.rs:118|as list_sort_copy, then sorted as strings
 list_sort_floats_copy|b|own|-|as list_sort_copy, then sorted as f64 bits
@@ -450,9 +436,6 @@ pith_list_pop_opt|b|own|collections/list/read.rs:148|pops last element and trans
 list_extend|b,b|-|collections/list/write.rs:649|appends elements of src to dst, retaining under dst's tag (adopting src's tag when empty and untagged)
 list_copy|b|own|collections/list/sort_slice.rs:116|fresh shallow copy of list with source's tag; retains each heap element
 set_copy|b|own|collections/set/ops.rs:355|fresh copy of set
-pith_cstring_strip_prefix|b,b|own|strings/search.rs:205|fresh optional shell holding fresh cstring (no dtor on shell), or 0 for none
-pith_cstring_strip_suffix|b,b|own|strings/search.rs:224|fresh optional shell holding fresh cstring (no dtor on shell), or 0 for none
-pith_cstring_split_once|b,b|own|strings/search.rs:277|fresh optional shell holding fresh 2-string tuple with C dtor (no dtor on outer shell), or 0 for none
 pith_register_overflow_traps|-,-|-|-|registers static .rodata overflow-trap PC table at main entry
 pith_json_format_float|-|own|json/mod.rs|fresh cstring holding shortest round-trip RFC 8259 JSON float (or "null" for non-finite)
 pith_register_symtab|-|-|-|registers static .data.rel.ro symbol and line table descriptor at main entry

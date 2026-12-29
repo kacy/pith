@@ -1,0 +1,57 @@
+# std.runtime.random: the builtins that make random numbers. the compiler adds this
+# module to a program that calls one of them.
+#
+# the numbers are a linear congruential sequence that all tasks share. they are quick to
+# make, and easy to guess: std.crypto.random has the bytes for keys and tokens.
+
+extern "pith":
+    fn pith_string_new(length: Int) -> String
+
+mut state := AtomicInt(123456789)
+
+LETTERS := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+# how many numbers `draw` can give, which are the ones that a Float has exactly
+DRAWS := 9007199254740992
+
+# the next number of the sequence, without its low bits, which repeat soon
+fn draw() -> Int:
+    mut before := state.load()
+    mut after := before.wrapping_mul(6364136223846793005).wrapping_add(1)
+    # another task can take the same step first
+    while not state.compare_set(before, after):
+        before = state.load()
+        after = before.wrapping_mul(6364136223846793005).wrapping_add(1)
+    return bit_shr(after, 11)
+
+## the builtin `random_seed`: start the sequence again from a number.
+pub fn random_seed(seed: Int):
+    state.store(seed)
+
+## the builtin `random_float`: a number from 0 up to, but not including, 1.
+pub fn random_float() -> Float:
+    return draw().to_float() / DRAWS.to_float()
+
+## the builtin `random_int`: a number from `min` to `max`, which can be either.
+pub fn random_int(min: Int, max: Int) -> Int:
+    if min >= max:
+        return min
+    # the distance is negative when it doesn't fit
+    distance := max.wrapping_sub(min)
+    if distance >= 0 and distance < DRAWS:
+        offset := (random_float() * (distance + 1).to_float()).to_int()
+        return min + if offset > distance: distance else: offset
+    # one draw can't reach every number of a wider range
+    mut number := bit_xor(bit_shl(draw(), 32), draw())
+    while number < min or number > max:
+        number = bit_xor(bit_shl(draw(), 32), draw())
+    return number
+
+## the builtin `random_string`: a text of `length` letters and digits.
+pub fn random_string(length: Int) -> String:
+    if length <= 0:
+        return ""
+    text := unsafe pith_string_new(length)
+    for at in 0..length:
+        letter := ord(LETTERS[random_int(0, LETTERS.len() - 1)])
+        unsafe text.pointer().store[UInt8](UInt8(letter), at)
+    return text

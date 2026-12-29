@@ -1,0 +1,213 @@
+# std.runtime.text: the methods of String that are written in Pith, and the padding of
+# `{name:>10}`. the compiler adds this module to a program that uses one of them: a call
+# of `text.trim()` is a call of `string_trim(text)`.
+
+extern "pith":
+    fn pith_string_new(length: Int) -> String
+    fn pith_string_copy(start: Pointer, length: Int) -> String
+
+extern "c":
+    fn memcpy(to: Pointer, source: Pointer, count: Int) -> Pointer
+    fn memset(memory: Pointer, byte: Int32, count: Int) -> Pointer
+
+# the same byte in every byte of a word: 1, the 7 low bits, and the top bit
+EACH_BYTE := 0x0101010101010101
+LOW_BITS := 0x7f7f7f7f7f7f7f7f
+TOP_BITS := -9187201950435737472
+
+# what an upper and a lower case letter differ in, in every byte
+CASE_BITS := 0x2020202020202020
+
+LETTERS := 26
+
+# ---------------------------------------------------------------
+# changing
+# ---------------------------------------------------------------
+
+# the bits to flip in 8 characters, to give the 26 letters from `first` on their other case
+fn case_bits(word: Int, first: Int) -> Int:
+    low := bit_and(word, LOW_BITS)
+    # each sum has the top bit of a byte set where the character is large enough
+    from_first := low.wrapping_add(EACH_BYTE * (128 - first))
+    after_last := low.wrapping_add(EACH_BYTE * (128 - first - LETTERS))
+    are_letters := bit_and(bit_and(from_first, bit_not(after_last)), bit_not(word))
+    return bit_and(bit_shr(are_letters, 2), CASE_BITS)
+
+# a text with the 26 letters from `first` on in their other case
+fn with_other_case(text: String, first: Int) -> String:
+    source := text.pointer()
+    count := text.len()
+    mut changed := text
+    mut target := source
+    # 8 characters at once. the last 8 can have some that were done before, which gives
+    # those the same result again.
+    is_word := count >= 8
+    mut at := 0
+    while at < count:
+        if is_word:
+            at = min(at, count - 8)
+        characters := if is_word: unsafe source.load[Int](at) else: ord(text[at])
+        bits := case_bits(characters, first)
+        if bits != 0:
+            # a text that has no such letter needs no copy
+            if target.address() == source.address():
+                changed = unsafe pith_string_copy(source, count)
+                target = changed.pointer()
+            unsafe:
+                if is_word:
+                    target.store[Int](bit_xor(characters, bits), at)
+                else:
+                    target.store[UInt8](UInt8(bit_xor(characters, bits)), at)
+        at += if is_word: 8 else: 1
+    return changed
+
+## `text.to_upper()`: the text with its letters from a to z in upper case.
+pub fn string_to_upper(text: String) -> String:
+    return with_other_case(text, ord("a"))
+
+## `text.to_lower()`: the text with its letters from A to Z in lower case.
+pub fn string_to_lower(text: String) -> String:
+    return with_other_case(text, ord("A"))
+
+# tab, newline, carriage return and space, each with its bit
+SPACES := 4294977024
+
+# whether a byte is one of them
+fn is_space(byte: Int) -> Bool:
+    return byte <= 32 and bit_and(bit_shr(SPACES, byte), 1) == 1
+
+## `text.trim()`: the text without the whitespace around it.
+pub fn string_trim(text: String) -> String:
+    mut start := 0
+    mut end := text.len()
+    while start < end and is_space(ord(text[start])):
+        start += 1
+    while end > start and is_space(ord(text[end - 1])):
+        end -= 1
+    return if end - start == text.len(): text else: piece(text, start, end)
+
+# ---------------------------------------------------------------
+# padding
+# ---------------------------------------------------------------
+
+# put a text at `target` a number of times, one at least
+unsafe fn write_copies(target: Pointer, text: String, times: Int):
+    if text.len() == 1:
+        memset(target, Int32(ord(text[0])), times)
+        return
+    count := text.len() * times
+    memcpy(target, text.pointer(), text.len())
+    # what is there already is copied to the rest, twice as much each time
+    mut done := text.len()
+    while done < count:
+        step := min(done, count - done)
+        memcpy(target.offset(done), target, step)
+        done += step
+
+## `text.repeat(times)`: the text a number of times, or "" for none or a negative number.
+pub fn string_repeat(text: String, times: Int) -> String:
+    if times <= 0 or text == "":
+        return ""
+    room := unsafe pith_string_new(text.len() * times)
+    unsafe write_copies(room.pointer(), text, times)
+    return room
+
+# a text with copies of `fill` before it and after it
+fn padded(text: String, fill: String, before: Int, after: Int) -> String:
+    start := fill.len() * before
+    end := start + text.len()
+    room := unsafe pith_string_new(end + fill.len() * after)
+    target := room.pointer()
+    unsafe:
+        if before > 0:
+            write_copies(target, fill, before)
+        memcpy(target.offset(start), text.pointer(), text.len())
+        if after > 0:
+            write_copies(target.offset(end), fill, after)
+    return room
+
+# how many copies of `fill` fit between a text and its width
+fn copies_for(text: String, width: Int, fill: String) -> Int:
+    return if width <= text.len(): 0 else: (width - text.len()) / fill.len()
+
+## `text.pad_left(width, fill)`: the text after as many copies of `fill` as fit in `width`
+## bytes. a space takes the place of an empty `fill`.
+pub fn string_pad_left(text: String, width: Int, fill: String) -> String:
+    unit := if fill == "": " " else: fill
+    copies := copies_for(text, width, unit)
+    return if copies == 0: text else: padded(text, unit, copies, 0)
+
+## `text.pad_right(width, fill)`: the text before as many copies of `fill` as fit.
+pub fn string_pad_right(text: String, width: Int, fill: String) -> String:
+    unit := if fill == "": " " else: fill
+    copies := copies_for(text, width, unit)
+    return if copies == 0: text else: padded(text, unit, 0, copies)
+
+# how many characters a text has, or `most` when it has more
+fn count_characters(text: String, most: Int) -> Int:
+    mut count := 0
+    for at in 0..text.len():
+        # every byte of a character after its first has the bits 10 at the top
+        if bit_and(ord(text[at]), 0xC0) != 0x80:
+            count += 1
+            if count >= most:
+                return most
+    return count
+
+## the text of `{text:>10}`, which is `width` characters wide when `text` has fewer. `align`
+## is the character `<`, `>` or `^`, and `fill` is a space or a zero.
+pub fn format_pad(text: String, width: Int, align: Int, fill: Int) -> String:
+    missing := width - count_characters(text, width)
+    if missing == 0:
+        return text
+    unit := chr(fill)
+    if align == ord("<"):
+        return padded(text, unit, 0, missing)
+    if align == ord("^"):
+        return padded(text, unit, missing / 2, missing - missing / 2)
+    room := padded(text, unit, missing, 0)
+    # zeros go after the sign of a number
+    if fill == ord("0") and (text.starts_with("-") or text.starts_with("+")):
+        unsafe:
+            room.pointer().store[UInt8](UInt8(ord(text[0])))
+            room.pointer().store[UInt8](UInt8(fill), missing)
+    return room
+
+# ---------------------------------------------------------------
+# taking apart
+# ---------------------------------------------------------------
+
+# the bytes of a text from `start` to `end`, which must be inside of it
+fn piece(text: String, start: Int, end: Int) -> String:
+    if end - start < 2:
+        return if start == end: "" else: text[start]
+    return unsafe pith_string_copy(text.pointer().offset(start), end - start)
+
+## `text.get(at)`: one byte of the text, or none outside of it.
+pub fn string_get(text: String, at: Int) -> String?:
+    return if at >= 0 and at < text.len(): text[at] else: none
+
+## `text.chars()`: the bytes of the text, each as a text.
+pub fn string_chars(text: String) -> List[String]:
+    characters: List[String] := []
+    for at in 0..text.len():
+        characters.push(text[at])
+    return characters
+
+## `text.strip_prefix(prefix)`: what follows the prefix, or none when the text starts with
+## something else.
+pub fn string_strip_prefix(text: String, prefix: String) -> String?:
+    return if text.starts_with(prefix): piece(text, prefix.len(), text.len()) else: none
+
+## `text.strip_suffix(suffix)`: what is before the suffix, or none when the text ends with
+## something else.
+pub fn string_strip_suffix(text: String, suffix: String) -> String?:
+    return if text.ends_with(suffix): piece(text, 0, text.len() - suffix.len()) else: none
+
+## `text.split_once(separator)`: what is before and after the first separator, or none when
+## the text doesn't have it.
+pub fn string_split_once(text: String, separator: String) -> (String, String)?:
+    at := text.index_of(separator)
+    if at < 0:
+        return none
+    return (piece(text, 0, at), piece(text, at + separator.len(), text.len()))

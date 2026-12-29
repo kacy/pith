@@ -6,9 +6,17 @@
 pub ASSERTIONS := "std.runtime.assertions"
 ## ... and the one that runs the tests of a program that is built for them.
 pub TESTING := "std.runtime.testing"
+## the one with the methods of String. `text.trim()` is a call of its `string_trim`.
+TEXT := "std.runtime.text"
+METHOD := "string_"
 
 PITH_BUILTINS := {
     "parse_int": "std.runtime.numbers",
+    "format_time": "std.runtime.calendar",
+    "random_float": "std.runtime.random",
+    "random_int": "std.runtime.random",
+    "random_seed": "std.runtime.random",
+    "random_string": "std.runtime.random",
     "input": "std.runtime.standard",
     "env": "std.runtime.environment",
     "env_opt": "std.runtime.environment",
@@ -61,19 +69,50 @@ PITH_BUILTINS := {
     "assert_bytes": ASSERTIONS,
     "assert_sides": ASSERTIONS,
     "assert_failed": ASSERTIONS,
+    "format_pad": TEXT,
+    "string_to_upper": TEXT,
+    "string_to_lower": TEXT,
+    "string_trim": TEXT,
+    "string_repeat": TEXT,
+    "string_pad_left": TEXT,
+    "string_pad_right": TEXT,
+    "string_get": TEXT,
+    "string_chars": TEXT,
+    "string_strip_prefix": TEXT,
+    "string_strip_suffix": TEXT,
+    "string_split_once": TEXT,
 }
 
 ## the builtins that are written in Pith, each with its module.
 pub fn pith_builtins() -> Map[String, String]:
     return PITH_BUILTINS
 
+## the function for a method of String that is written in Pith, or "" for any other.
+pub fn string_method(name: String) -> String:
+    builtin := METHOD + name
+    return if PITH_BUILTINS.contains_key(builtin): builtin else: ""
+
+# whether a source may have a text like `{name:>10}`, which `format_pad` makes
+fn may_pad(source: String) -> Bool:
+    mut at := source.index_of(":")
+    while at >= 0 and at + 2 < source.len():
+        code := ord(source[at + 1])
+        # a digit, or `<`, `>` or `^`
+        if code >= ord("0") and code <= ord("9") or code == ord("<") or code == ord(">") or code == ord("^"):
+            return true
+        at = pith_cstring_index_of_from(source, ":", at + 1)
+    return false
+
 ## the modules with the builtins that a source may call: it has their names somewhere.
 pub fn builtin_modules_for(source: String) -> Set[String]:
     mut modules: Set[String] := {}
     if source.contains("assert"):
         modules.add(ASSERTIONS)
+    if may_pad(source):
+        modules.add(TEXT)
     for name, module in PITH_BUILTINS:
-        if not modules.contains(module) and source.contains(name):
+        called := if name.starts_with(METHOD): "." + name.substring(METHOD.len(), name.len()) else: name
+        if not modules.contains(module) and source.contains(called):
             modules.add(module)
     return modules
 

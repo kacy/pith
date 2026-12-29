@@ -1,0 +1,49 @@
+# locals that have the name of a counted global in some blocks, while the others assign the
+# global, and a default that binds a counted value, which each function that builds the struct
+# releases.
+import leakprobe as probe
+
+fn word(n: Int) -> String?:
+    return if n > 0: "word {n}" else: none
+
+struct Label:
+    text: String = if let name = word(4): name + "!" else: "none"
+
+mut name := "global".to_upper()
+mut names := ["first".to_upper()]
+
+fn assign(i: Int) -> Int:
+    if i % 3 == 0:
+        name := ["own {i}", name]
+        names := "text {i}"
+        return name[0].len() + names.len()
+    elif i % 3 == 1:
+        for names in [1.5, i.to_float()]:
+            name = "{names} {i}"
+        names = ["{name} {i}", name]
+    else:
+        name = "global {i}"
+        names.push(name)
+        names := name + "."
+        name := {names: name}
+        return names.len() + name.len()
+    match word(i):
+        name => return name.len() + names.len()
+        none => return 0
+
+fn round(i: Int) -> Int:
+    name := "round {i}"
+    label := Label()
+    return assign(i) + name.len() + label.text.len()
+
+fn main():
+    n := probe.rounds()
+    mut i := 0
+    mut checksum := 0
+    while i < n:
+        checksum = checksum + round(i)
+        i = i + 1
+    if checksum == 0 - 999:
+        print("impossible")
+    kb := probe.peak_kb()
+    print("{kb}")

@@ -231,6 +231,7 @@ cases=(
   tests/leaks/leak_pad_result
   tests/leaks/leak_imported_global_store
   tests/leaks/leak_module_global_store
+  tests/leaks/leak_shadowed_names
   tests/leaks/leak_temporary_container_reads
   tests/leaks/leak_interpolated_collection
   tests/leaks/leak_interp_early_exit

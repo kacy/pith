@@ -458,12 +458,30 @@ other kinds of test, all wired through the `Makefile`:
   only its value is dropped.
 - **Abort, concurrency, and macOS gates.** `make abort-goldens` pins runtime
   error and stack-overflow messages along with native `file:line` stack traces
-  and `PITH_BACKTRACE=0`, `make loom-check` model-checks the runtime's
-  concurrency protocols, `make check-tls-barriers` audits thread-local access
+  and `PITH_BACKTRACE=0`, `make check-tls-barriers` audits thread-local access
   in the runtime archive, `make backend-tests` runs the unit tests of the LLVM
   backend and the count checker, `make count-marks-check-only` verifies static RC
   balance across the corpus, and CI runs `macos-green` on macOS 15 to verify
   the kqueue reactor and green-thread default on Apple Silicon.
+
+## Protocols between threads
+
+`make loom-check` runs code that shares memory between threads in every order that the
+memory model allows, with the loom library. An error then shows up even when it needs an
+order that a test almost never hits, or that only ARM processors have.
+
+- The models of Rust code are in `runtime/src/loom_models/` and next to the code.
+- The models of Pith code are in `runtime/loom_pith/models/`. The test builds the module of
+  the standard library itself, with loom's words behind the `pith_atomic_` functions. Then it
+  builds wrong versions of the module, each with one edit, such as a fence that is gone, and
+  fails unless the model finds the error. `std/runtime/handle_table.pith` is the first one.
+
+If you change such a module, change its model and its wrong versions with it. An edit that no
+longer applies fails the test. `runtime/loom_pith/src/lib.rs` explains how to add a model,
+and what a model can't see. The main limits: loom sees only the words that go through the
+atomic functions, it takes a `SeqCst` operation for a weaker one, so use a fence, and it can
+miss an error that needs load buffering, which ARM has. So run the code on ARM Linux and
+under the thread sanitizer too.
 
 ## The crash guard
 

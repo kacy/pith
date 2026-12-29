@@ -1,0 +1,142 @@
+# the protocol of std.runtime.handle_table, checked by `make loom-check`. `tests/models.rs`
+# has the wrong versions of the module that these checks find.
+
+import std.runtime.handle_table as table
+from std.runtime.handle_table import State
+
+extern "c":
+    fn calloc(count: Int, size: Int) -> Pointer
+
+extern "pith":
+    fn pith_atomic_load(word: Pointer) -> Int
+    fn pith_atomic_store(word: Pointer, value: Int)
+    fn pith_atomic_add(word: Pointer, delta: Int) -> Int
+    fn pith_atomic_fence()
+    fn pith_loom_check(first: fn(), second: fn(), third: fn(), is_right: fn() -> Bool) -> Int
+
+# the program gets the library with the function above through this one
+extern "pith_loom":
+    fn loom_link()
+
+# what the model itself counts
+NOTES := unsafe calloc(8, 8)
+CLOSED := 0
+WRONG := 8
+WAITS := 16
+SLEEPS := 24
+WAKES := 32
+FIRST := 40
+SECOND := 48
+
+fn note(what: Int):
+    unsafe pith_atomic_add(NOTES.offset(what), 1)
+
+fn noted(what: Int) -> Int:
+    return unsafe pith_atomic_load(NOTES.offset(what))
+
+# the caller of `release` or `close` closes the file when it has to. it must be the only one.
+fn finish(state: State):
+    if state == State.Unused:
+        note(CLOSED)
+
+# while a call holds a handle, its file must be open
+fn expect_open():
+    if noted(CLOSED) != 0:
+        note(WRONG)
+
+# a call that uses the file
+fn use_file(handle: Int):
+    if table.hold(handle) >= 0:
+        expect_open()
+        finish(table.release(handle))
+
+fn wake_waits():
+    if noted(WAITS) != 0:
+        note(WAKES)
+
+# what `close` in std.runtime.handle does
+fn close_file(handle: Int):
+    state := table.close(handle)
+    finish(state)
+    if state == State.Closing:
+        wake_waits()
+        expect_open()
+        finish(table.release(handle))
+
+fn shut_file_down(handle: Int):
+    if table.hold(handle) >= 0:
+        table.note_shut_down(handle)
+        wake_waits()
+        finish(table.release(handle))
+
+# a call that waits for the file. it says so first, and then looks if there is a reason to
+# wait. it sleeps with its hold on the handle, until `has_no_lost_wake`.
+fn wait_for_file(handle: Int):
+    if table.hold(handle) >= 0:
+        note(WAITS)
+        unsafe pith_atomic_fence()
+        if table.is_active(handle):
+            note(SLEEPS)
+        else:
+            finish(table.release(handle))
+
+fn is_closed_once() -> Bool:
+    return noted(CLOSED) == 1 and noted(WRONG) == 0
+
+# whether the call that sleeps was woken, which then goes on
+fn has_no_lost_wake(handle: Int) -> Bool:
+    if noted(SLEEPS) == 0:
+        return true
+    finish(table.release(handle))
+    return noted(WAKES) != 0
+
+fn nothing():
+    ()
+
+mut failures := 0
+
+fn report(what: String, orders: Int):
+    if orders > 0:
+        print("right in all {orders} orders: {what}")
+    else:
+        print("wrong in {-orders} orders: {what}")
+        failures += 1
+
+fn main():
+    unsafe loom_link()
+    handle := table.open(5)
+    table.set_limit(handle, 0, 250)
+
+    report("two calls and a close", unsafe pith_loom_check(fn() => use_file(handle), fn() => use_file(handle), fn() => close_file(handle), is_closed_once))
+    report("a call and two closes", unsafe pith_loom_check(fn() => use_file(handle), fn() => close_file(handle), fn() => close_file(handle), is_closed_once))
+    report("a wait and a close", unsafe pith_loom_check(fn() => wait_for_file(handle), fn() => close_file(handle), nothing, fn() => has_no_lost_wake(handle) and is_closed_once()))
+    report("a wait, a call and a close", unsafe pith_loom_check(fn() => wait_for_file(handle), fn() => use_file(handle), fn() => close_file(handle), fn() => has_no_lost_wake(handle) and is_closed_once()))
+    report("a wait and a shutdown", unsafe pith_loom_check(fn() => wait_for_file(handle), fn() => shut_file_down(handle), nothing, fn() => has_no_lost_wake(handle)))
+    report("a call and the next file", unsafe pith_loom_check(fn() => use_old(handle), fn() => open_next(handle), nothing, fn() => noted(WRONG) == 0))
+    report("a limit and the next file", unsafe pith_loom_check(fn() => read_old_limit(handle), fn() => open_next(handle), nothing, fn() => noted(WRONG) == 0))
+    report("two files in a new block", unsafe pith_loom_check(fn() => open_for(FIRST, 9001), fn() => open_for(SECOND, 9002), nothing, fn() => is_usable(FIRST) and is_usable(SECOND)))
+    if failures > 0:
+        exit(1)
+
+# close the file, and open the next one with its number, which gets a limit too
+fn open_next(handle: Int):
+    if table.close(handle) == State.Unused:
+        next := table.open(5)
+        note(CLOSED)
+        table.set_limit(next, 0, 7)
+
+fn use_old(handle: Int):
+    if table.hold(handle) >= 0:
+        # `open_next` doesn't wait for this call, and then it must not go on
+        expect_open()
+        finish(table.release(handle))
+
+fn read_old_limit(handle: Int):
+    if table.limit(handle, 0) == 7:
+        note(WRONG)
+
+fn open_for(place: Int, number: Int):
+    unsafe pith_atomic_store(NOTES.offset(place), table.open(number))
+
+fn is_usable(place: Int) -> Bool:
+    return table.hold(noted(place)) >= 0

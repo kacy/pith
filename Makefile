@@ -98,12 +98,15 @@ test-cycle-gc:
 
 # model-check the runtime's park/wake and count protocols (the blocking-pool
 # handshake, channel park/wake, task await, weak upgrade, mutex, semaphore and
-# wait group) with loom; see runtime/src/loom_models. the models
+# wait group) with loom; see runtime/src/loom_models. then do the same for the
+# protocols of std that are written in Pith; see runtime/loom_pith. the models
 # with three threads explore up to three preemptions by default, which takes
 # about a second; LOOM_MAX_PREEMPTIONS=100 lifts the bound (several minutes).
 # its own target dir, since the cfg flag rebuilds every crate.
-loom-check:
+loom-check: build
 	RUSTFLAGS="--cfg loom" cargo test --release -p pith-runtime --locked --target-dir target/loom --lib loom_
+	RUSTFLAGS="--cfg loom" cargo rustc --release -p pith-loom --locked --target-dir target/loom --lib --crate-type cdylib
+	RUSTFLAGS="--cfg loom" cargo test --release -p pith-loom --locked --target-dir target/loom
 
 safety-check: build check-no-panics
 	cargo test --workspace --locked

@@ -192,6 +192,9 @@ mut suppress_unknown_type_for: Map[String, Int] := {}
 # instead of looking for a `len` in std.text. keyed by the receiver's node; the
 # emitter asks through c_ident_is_shadowed_alias.
 mut local_alias_receivers: Map[Int, Bool] := {}
+# the module of each parameter default like `Mode.Fast` that a call leaves out: the one that
+# says which `Mode` it is.
+mut variant_defaults: Map[Int, String] := {}
 
 # the types each node of a generic body took in the specializations the check
 # walked. a generic body keeps no expression types of its own, so the sharing
@@ -334,6 +337,7 @@ pub fn initialize_checker(file_path: String):
     registering_pass_active = false
     suppress_unknown_type_for.clear()
     local_alias_receivers.clear()
+    variant_defaults.clear()
     generic_node_tids.clear()
     recording_generic_types = false
     optional_widened_arguments.clear()
@@ -3060,19 +3064,20 @@ fn fn_decl_has_holding(decl_idx: Int) -> Bool:
             return true
     return false
 
+# the module that declares the function or method at `decl_idx`, or "" for the entry file.
+fn owner_of_declaration(decl_idx: Int) -> String:
+    owner := binding_module_of_decl(decl_idx)
+    return if owner == "": declaration_module(decl_idx) else: owner
+
 fn module_guard_key_for(decl_idx: Int, name: String) -> String:
-    mut owner := binding_module_of_decl(decl_idx)
-    if owner == "":
-        owner = declaration_module(decl_idx)
+    owner := owner_of_declaration(decl_idx)
     d := lookup_binding_decl_node_in_module(0, name, owner)
     if d >= 0:
         return "#" + d.to_string()
     return owner + ":" + name
 
 fn guard_shard_count_for(decl_idx: Int, guard_name: String) -> Int:
-    mut owner := binding_module_of_decl(decl_idx)
-    if owner == "":
-        owner = declaration_module(decl_idx)
+    owner := owner_of_declaration(decl_idx)
     d := lookup_binding_decl_node_in_module(0, guard_name, owner)
     if d < 0:
         return 0
@@ -3197,6 +3202,9 @@ fn fill_default_arguments(call_idx: Int, decl_idx: Int, arg_indices: List[Int]):
         defaults.push(default_arg)
         i += 1
     for default_arg in defaults:
+        expr := node_child(default_arg, 0)
+        if node_kind(expr) == "field_access":
+            variant_defaults.insert(expr, owner_of_declaration(decl_idx))
         append_node_child(call_idx, default_arg)
         arg_indices.push(default_arg)
 
@@ -5041,6 +5049,11 @@ fn check_expression_implementation(node_idx: Int, scope_id: Int) -> Int:
         check_argument_labels(node_idx, node)
         return call_tid
     if node.kind == "field_access":
+        if let declared_in = variant_defaults.get(node_idx):
+            caller := enter_module_scope(declared_in)
+            variant_type := check_field_access_expression(node_idx, node, 0)
+            leave_signature_scope(caller)
+            return variant_type
         return check_field_access_expression(node_idx, node, scope_id)
     if node.kind == "index":
         return check_index_expression(node, scope_id)
@@ -10997,9 +11010,11 @@ fn signature_module_aliases(module_path: String) -> Map[String, String]:
 # name last. this swaps only what a type lookup reads, so it is cheap enough to
 # run per call, unlike enter_module_context.
 fn enter_signature_scope(decl_idx: Int) -> SignatureScope:
+    return enter_module_scope(if has_declaration_module(decl_idx): declaration_module(decl_idx) else: current_checker_module_path)
+
+fn enter_module_scope(declared_in: String) -> SignatureScope:
     saved := SignatureScope(current_checker_module_path, module_aliases)
-    declared_in := declaration_module(decl_idx)
-    if has_declaration_module(decl_idx) and declared_in != current_checker_module_path:
+    if declared_in != current_checker_module_path:
         current_checker_module_path = declared_in
         set_defining_module(declared_in)
         module_aliases = signature_module_aliases(declared_in)
@@ -11380,6 +11395,7 @@ pub struct CheckerSnapshot:
     pub enum_instance_tids: List[Int]
     pub suppress_unknown_type_for: Map[String, Int]
     pub local_alias_receivers: Map[Int, Bool]
+    pub variant_defaults: Map[Int, String]
     pub generic_node_tids: Map[Int, List[Int]]
     pub recording_generic_types: Bool
     pub optional_widened_arguments: Map[Int, Bool]
@@ -11462,6 +11478,7 @@ pub fn take_checker_snapshot() -> CheckerSnapshot:
         enum_instance_tids: enum_instance_tids.copy(),
         suppress_unknown_type_for: suppress_unknown_type_for.copy(),
         local_alias_receivers: local_alias_receivers.copy(),
+        variant_defaults: variant_defaults.copy(),
         generic_node_tids: copy_int_list_map(generic_node_tids),
         recording_generic_types: recording_generic_types,
         optional_widened_arguments: optional_widened_arguments.copy(),
@@ -11546,6 +11563,7 @@ pub fn restore_checker_snapshot(s: CheckerSnapshot):
     registering_pass_active = false
     suppress_unknown_type_for = s.suppress_unknown_type_for.copy()
     local_alias_receivers = s.local_alias_receivers.copy()
+    variant_defaults = s.variant_defaults.copy()
     generic_node_tids = copy_int_list_map(s.generic_node_tids)
     recording_generic_types = s.recording_generic_types
     optional_widened_arguments = s.optional_widened_arguments.copy()

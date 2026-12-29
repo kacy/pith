@@ -4721,6 +4721,11 @@ fn check_while_statement(node: Node, scope_id: Int):
 # and destructures like a match arm; a bare binding unwraps an optional
 # subject. bindings are visible only in the matched branch (loop body).
 fn check_let_pattern(pat_idx: Int, subj_idx: Int, branch_scope: Int, outer_scope: Int, form: String):
+    bindings := pattern_bindings(pat_idx)
+    match_let_pattern(pat_idx, subj_idx, branch_scope, outer_scope, form)
+    bind_refused_names(bindings, branch_scope)
+
+fn match_let_pattern(pat_idx: Int, subj_idx: Int, branch_scope: Int, outer_scope: Int, form: String):
     subj_type := c_check_expr(subj_idx, outer_scope)
     if is_error_type(subj_type):
         return
@@ -9699,7 +9704,9 @@ fn check_match_arm(arm: Node, subject_type: Int, scope_id: Int, tail_expected: I
         return TID_ERR
     arm_scope := create_scope(scope_id)
     # check pattern
+    bindings := pattern_bindings(arm.children[0])
     check_pattern_match(arm.children[0], subject_type, arm_scope)
+    bind_refused_names(bindings, arm_scope)
     # find body (may have guard between pattern and body)
     mut body_idx := 1
     if arm.children.len() > 2:
@@ -9959,8 +9966,7 @@ fn check_or_pattern_match(pat: Node, expected_type: Int, scope_id: Int):
             check_pattern_match(alt, expected_type, scope_id)
     if pat.children.len() < 2:
         return
-    mut first: List[Int] := []
-    collect_pattern_bindings(pat.children[0], first)
+    first := pattern_bindings(pat.children[0])
     dup_first := first_duplicate_pattern_binding(first)
     if dup_first != "":
         report_error_at(pat.children[0], "E228", "duplicate binding '" + dup_first + "' in or-pattern alternative")
@@ -9968,8 +9974,7 @@ fn check_or_pattern_match(pat: Node, expected_type: Int, scope_id: Int):
     for alt, ai in pat.children:
         if ai == 0:
             continue
-        mut these: List[Int] := []
-        collect_pattern_bindings(alt, these)
+        these := pattern_bindings(alt)
         dup_alt := first_duplicate_pattern_binding(these)
         if dup_alt != "":
             report_error_at(alt, "E228", "duplicate binding '" + dup_alt + "' in or-pattern alternative")
@@ -10011,6 +10016,19 @@ fn collect_pattern_bindings(pat_idx: Int, out: List[Int]):
         return
     for child in pat.children:
         collect_pattern_bindings(child, out)
+
+fn pattern_bindings(pat_idx: Int) -> List[Int]:
+    mut bindings: List[Int] := []
+    collect_pattern_bindings(pat_idx, bindings)
+    return bindings
+
+# define the names of a pattern that its check left out because it refused the pattern. they
+# have no type, so a use of one isn't an error of its own.
+fn bind_refused_names(bindings: List[Int], scope_id: Int):
+    for binding in bindings:
+        name := node_value(binding)
+        if not bindings.contains(lookup_binding_decl_node(scope_id, name)):
+            define_binding_at(scope_id, name, TID_ERR, false, binding)
 
 # whether a pattern's written type name means the generic type `base`. a name
 # written through a module alias (`lib.Opt`) means that module's declaration and

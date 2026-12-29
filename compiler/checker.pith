@@ -18,9 +18,9 @@
 # code does not follow it.
 
 from types import TypeInfo, ti_struct, ti_enum, ti_function, ti_optional, ti_result, ti_tuple, ti_list, ti_map, ti_task, add_type_info, set_type_info, register_type_name, register_qualified_type_name, lookup_type_id, lookup_qualified_type_id, lookup_entry_type_id, get_type_info, get_type_name, is_numeric_type, is_integer_type, is_error_type, is_none_type, initialize_type_table, TypeTableSnapshot, take_type_table_snapshot, restore_type_table_snapshot, TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, TID_ERR, TID_NONE, TID_POINTER, type_text
-from type_names import is_builtin_type_name, module_of_type, type_name_in, written_name
+from type_names import is_builtin_type_name, module_of_type, type_name_in, type_parameter_names, written_name
 from scope import reset_scope_arena, create_scope, binding_is_captured_past, define_binding, define_binding_at, lookup_binding, lookup_binding_index, lookup_binding_decl_node, binding_module_of_decl, lookup_binding_decl_node_in_module, binding_is_module_level, binding_is_local, set_binding_type_at, lookup_module_member, lookup_binding_index_preferring, binding_type_at, binding_decl_node_at, module_declared_top_level, set_defining_module, binding_mutable_at, get_scope_return_type, is_in_loop_scope, create_function_scope, create_loop_scope, ScopeSnapshot, take_scope_snapshot, restore_scope_snapshot, copy_lists
-from ast import Node, add_node, get_node, set_node_value, node_kind, node_value, node_child_count, node_child, append_node_child, rewrite_node, replace_node, discard_arm_values, from_import_names, from_import_name_aliases, from_import_alias_of, from_import_alias_receiver, unwrap_tail_match, binding_name, extern_library, is_variadic, strip_generic_params, type_parameter_names, unwrap_pub
+from ast import Node, add_node, get_node, set_node_value, node_kind, node_value, node_child_count, node_child, append_node_child, rewrite_node, replace_node, discard_arm_values, from_import_names, from_import_name_aliases, from_import_alias_of, from_import_alias_receiver, unwrap_tail_match, binding_name, extern_library, is_variadic, strip_generic_params, unwrap_pub
 from errors import Diagnostic, has_errors
 from lexer import int_literal_magnitude
 from checker_modules import module_generic_target_name, module_default_alias, module_import_target_name, split_qualified_name, split_variant_pattern_name
@@ -1141,7 +1141,11 @@ fn refuse_private_member(at: Int, alias: String, name: String) -> Bool:
 # the type parameters and associated types around `idx`. a body is left to its own check.
 fn check_declared_type_names(idx: Int, outer: List[String]):
     node := get_node(idx)
-    if (node.kind == "type" or node.kind == "generic_type") and not outer.contains(node.value):
+    is_parameter := outer.contains(node.value) or is_type_parameter(node.value)
+    if node.kind == "generic_type" and is_parameter:
+        report_error_at(idx, "E221", "'{node.value}' is a type parameter here, which takes no type arguments")
+        return
+    if (node.kind == "type" or node.kind == "generic_type") and not is_parameter:
         refuse_type(idx, node.value)
     if node.kind == "body" or node.children.is_empty():
         return

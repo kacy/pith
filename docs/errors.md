@@ -414,6 +414,14 @@ no type parameters expects zero.
 error[E221]: describe expects 1 type arguments, got 2
 ```
 
+A type parameter hides a type of the same name, and takes no type arguments. In
+`fn pair[T](x: T, other: T[Int])`, `T[Int]` is refused, even where the module has a
+generic type `T`.
+
+```
+error[E221]: 'T' is a type parameter here, which takes no type arguments
+```
+
 ### E222: generic type inference failure
 
 The compiler couldn't infer the type arguments for a generic function or

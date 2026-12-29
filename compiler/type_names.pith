@@ -19,7 +19,7 @@
 # written_name and written_names turn a name back into what the source says,
 # for anything a person reads.
 
-from ast import binding_name, from_import_alias_receiver, get_node, parse_import_spec, set_node_value, unwrap_pub
+from ast import Node, binding_name, from_import_alias_receiver, get_node, node_kind, node_value, parse_import_spec, set_node_value, unwrap_pub
 from std.strings import split_keep_empty
 
 # "module\tname" for every type a module declares, and what it is now called
@@ -36,10 +36,14 @@ mut renamed_in: Map[String, String] := {}
 mut shared_names: Set[String] := {}
 mut modules_with_renames: Set[String] := {}
 
-# the three tables as the imports left them
+# the new name of each generic type -> the names of its type parameters
+mut generic_parameters: Map[String, List[String]] := {}
+
+# the four tables as the imports left them
 mut imports_current: Map[String, String] := {}
 mut imports_first: Map[String, String] := {}
 mut imports_renamed: Map[String, String] := {}
+mut imports_generic: Map[String, List[String]] := {}
 
 fn type_key(module_path: String, name: String) -> String:
     return module_path + "\t" + name
@@ -158,6 +162,7 @@ fn name_declarations(root: Int, module_path: String):
             continue
         unique := name_type(module_path, node.value)
         current_names.insert(key, unique)
+        generic_parameters.insert(unique, node.children.filter(fn(child: Int) => node_kind(child) == "generic_param").map(node_value))
         if unique != node.value:
             set_node_value(idx, unique)
 
@@ -226,26 +231,50 @@ fn rename_node(idx: Int, value: String):
     if get_node(idx).value != value:
         set_node_value(idx, value)
 
-fn introduces_name(kind: String) -> Bool:
-    if kind == "generic_param" or kind == "assoc_type" or kind == "assoc_type_bind":
-        return true
-    return kind == "param" or kind == "binding" or kind == "loop_var" or kind == "loop_index"
+## the type parameters and associated types that `node` declares.
+pub fn type_parameter_names(node: Node) -> List[String]:
+    mut names := if node.kind == "impl_decl": impl_parameters(node, impl_target(node).value) else: []
+    for child in node.children:
+        declared := get_node(child)
+        if declared.kind == "generic_param" or declared.kind == "assoc_type" or declared.kind == "assoc_type_bind":
+            names.push(declared.value)
+    return names
 
-# `scope` without the names that a type parameter, an associated type or a
-# variable among `children` takes over.
-fn scope_inside(children: List[Int], scope: TypeScope) -> TypeScope:
+# the type parameters of an impl for the type `target`, which only its target names: the `T`
+# of `impl Box[T]` and of `impl Shape for Box[T]`. `impl Box` has those of the declaration.
+fn impl_parameters(node: Node, target: String) -> List[String]:
+    if impl_target(node).kind == "generic_type":
+        return impl_target(node).children.map(node_value)
+    return generic_parameters.get_default(target.substring(target.last_index_of(".") + 1, target.len()), [])
+
+fn impl_target(node: Node) -> Node:
+    if node.children.len() > 1 and node_kind(node.children[1]) == "for_type":
+        return get_node(get_node(node.children[1]).children[0])
+    return get_node(node.children[0])
+
+# the names that `node` gives a meaning of its own: type parameters, associated types and
+# variables.
+fn introduced_names(node: Node, scope: TypeScope) -> List[String]:
+    mut names := if node.kind == "impl_decl": impl_parameters(node, renamed_path(impl_target(node).value, scope)) else: []
+    for child in node.children:
+        match node_kind(child):
+            "generic_param" | "assoc_type" | "assoc_type_bind" | "param" | "binding" | "loop_var" | "loop_index" => names.push(binding_name(node_value(child)))
+            _ => ()
+    return names
+
+# `scope` without the names that `node` gives another meaning.
+fn scope_inside(node: Node, scope: TypeScope) -> TypeScope:
     mut inside := scope
-    for child in children:
-        node := get_node(child)
-        if introduces_name(node.kind) and inside.bare.contains_key(binding_name(node.value)):
+    for name in introduced_names(node, scope):
+        if inside.bare.contains_key(name):
             mut bare := inside.bare.copy()
-            bare.remove(binding_name(node.value))
+            bare.remove(name)
             inside = TypeScope(bare, scope.aliases)
     return inside
 
 fn rename_uses(idx: Int, outer: TypeScope):
     node := get_node(idx)
-    scope := scope_inside(node.children, outer)
+    scope := scope_inside(node, outer)
     match node.kind:
         "type" | "generic_type" | "ident" | "struct_init" | "pat_struct" => rename_node(idx, renamed_path(node.value, scope))
         "field_access" | "method_call" => rename_member(idx, scope)
@@ -304,6 +333,7 @@ pub fn separate_import_types(import_roots: List[Int], paths: List[String]):
     first_declared_in = {}
     renamed_types = {}
     renamed_in = {}
+    generic_parameters = {}
     shared_names = {}
     modules_with_renames = {}
     for std_first in [true, false]:
@@ -316,6 +346,7 @@ pub fn separate_import_types(import_roots: List[Int], paths: List[String]):
     imports_current = current_names.copy()
     imports_first = first_declared_in.copy()
     imports_renamed = renamed_types.copy()
+    imports_generic = generic_parameters.copy()
 
 ## name the types the entry file declares, after separate_import_types. it can
 ## be called again for another version of the entry file with the same imports.
@@ -323,6 +354,7 @@ pub fn separate_entry_types(root: Int):
     current_names = imports_current.copy()
     first_declared_in = imports_first.copy()
     renamed_types = imports_renamed.copy()
+    generic_parameters = imports_generic.copy()
     name_declarations(root, "")
     if renamed_types.len() > 0:
         rename_module(root, "")

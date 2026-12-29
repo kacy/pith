@@ -27,12 +27,13 @@ from errors import Diagnostic
 from global_values import constant_global_text, is_built_at_startup
 from ir_common import ir_collect_bind_parts
 from program_graph import BUILTIN_RECEIVER_KINDS, ProgramFns, STORING_METHODS, arg_value, calls_function_value, fn_value_callee_tids, interface_receiver, named_functions, node_typings, param_for_arg, struct_literal_tids, typed_targets, types_fit
-from types import get_type_info, is_error_type
+from types import get_type_info
 
 # a piece of code that runs as a whole, known by its node: a function, a closure, a global's
-# binding for its initializer, or the default of a field. `calls` has the bodies that it runs and `globals` the
-# globals that it uses, each with where. `open_calls` has the calls that don't say which
-# function they run, and `values` the closures and functions that it takes as values.
+# binding for its initializer, or the default of a field. `calls` has the bodies that it runs
+# and `globals` the globals that it uses, each with where. `open_calls` has the calls that
+# don't say which function they run, and `values` the closures and functions that it takes as
+# values.
 struct Body:
     calls: List[(Int, Int)] = []
     globals: List[(Int, Int)] = []
@@ -133,8 +134,9 @@ fn check_initializer(order: GlobalOrder, binding: Int, place: Int):
         while has_grown and next == queue.len():
             has_grown = false
             for call in open_calls:
+                arguments := if names_callee(order, call.0): call.0 else: -1
                 for target in open_call_targets(order, call.0):
-                    if note_call(order, target, call.0):
+                    if note_call(order, target, arguments):
                         has_grown = true
                     visit(order, target, call.1, call.0, ran_by, queue)
     if open_calls.is_empty() and not order.lazy.contains(binding):
@@ -163,9 +165,10 @@ fn meet(order: GlobalOrder, idx: Int) -> Body:
                 types.push(tid)
     return body
 
-# note a call that passes a function value, and return whether it is new.
+# note a call that passes a function value, or -1 for a builtin that runs the target with
+# arguments of its own. returns whether it is new.
 fn note_call(order: GlobalOrder, target: Int, call: Int) -> Bool:
-    if not passes_function(get_node(call)):
+    if call >= 0 and not passes_function(get_node(call)):
         return false
     calls := order.calls_of.get_or_insert(target, [])
     if calls.contains(call):
@@ -186,7 +189,7 @@ fn read_body(order: GlobalOrder, idx: Int) -> Body:
     module := body_module(order, idx)
     node := get_node(idx)
     if node.kind != "fn_decl" and node.kind != "lambda":
-        read_code(order, if order.module_of.contains_key(idx) and node.kind == "binding": initializer(idx) else: idx, module, body)
+        read_code(order, if node.kind == "binding": initializer(idx) else: idx, module, body)
         return body
     for child in node.children:
         kind := get_node(child).kind
@@ -243,8 +246,14 @@ fn is_function(idx: Int) -> Bool:
             return true
     return false
 
+# whether a call is of a function value or a method of an interface value, with the
+# arguments in the source.
+fn names_callee(order: GlobalOrder, idx: Int) -> Bool:
+    node := get_node(idx)
+    return calls_function_value(order.fns.defs, idx) or node.kind == "method_call" and interface_receiver(node.children[0]) >= 0
+
 fn read_call(order: GlobalOrder, idx: Int, node: Node, module: Int, body: Body):
-    if calls_function_value(order.fns.defs, idx) or node.kind == "method_call" and node.children.len() > 0 and interface_receiver(node.children[0]) >= 0:
+    if names_callee(order, idx):
         body.open_calls.push(idx)
         return
     targets := typed_targets(idx, module, order.fns)
@@ -283,17 +292,16 @@ fn omitted_defaults(idx: Int, node: Node) -> List[Int]:
         info := get_type_info(tid)
         for name, i in info.fields:
             value := c_struct_field_default_node(info.name, name)
-            if value >= 0 and i + first >= node.children.len() or value >= 0 and is_labelled(node, first) and not has_label(node, name):
+            if value >= 0 and not is_given(node, name, i + first):
                 defaults.push(value)
     return defaults
 
-fn is_labelled(node: Node, first: Int) -> Bool:
-    return first < node.children.len() and get_node(node.children[first]).kind == "arg" and get_node(node.children[first]).value != ""
-
-fn has_label(node: Node, name: String) -> Bool:
-    for child in node.children:
+# whether a call has an argument for a field, with its name or as the child at `at`.
+fn is_given(node: Node, name: String, at: Int) -> Bool:
+    for child, i in node.children:
         arg := get_node(child)
-        if arg.kind == "arg" and arg.value == name:
+        label := if arg.kind == "arg": arg.value else: ""
+        if label == name or label == "" and i == at:
             return true
     return false
 
@@ -373,7 +381,7 @@ fn trace_value(order: GlobalOrder, expr: Int, seen: Set[Int], out: List[Int]) ->
     # a parameter: what each call passes
     calls := order.calls_of.get_default(order.owners.get_default(decl, -1), [])
     for call in calls:
-        value := passed_value(call, decl, get_node(order.owners[decl]))
+        value := if call >= 0: passed_value(call, decl, get_node(order.owners[decl])) else: -1
         if value < 0 or not trace_value(order, value, seen, out):
             return false
     return not calls.is_empty()
@@ -381,10 +389,7 @@ fn trace_value(order: GlobalOrder, expr: Int, seen: Set[Int], out: List[Int]) ->
 # the argument that a call passes for a parameter of `callee`, or -1.
 fn passed_value(call: Int, param: Int, callee: Node) -> Int:
     params := callee.children.filter(fn(child: Int) => get_node(child).kind == "param")
-    node := get_node(call)
-    if node.kind != "call" and node.kind != "method_call":
-        return -1
-    for child, i in node.children:
+    for child, i in get_node(call).children:
         if i > 0 and param_for_arg(params, child, i - 1) == param:
             return child
     return -1

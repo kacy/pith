@@ -16,7 +16,7 @@ import std.runtime.fd as fd
 import std.runtime.standard as standard
 import std.time as time
 from std.bytes import ByteBuffer
-from std.concurrent import Context, BlockingError, blocking_cancelled, blocking_deadline_exceeded, blocking_failed, background
+from std.concurrent import Context, BlockingError, as_blocking, blocking_failed, background
 
 DEFAULT_CHUNK_SIZE := 4096
 
@@ -56,35 +56,29 @@ interface Writer:
     fn write(data: String) -> Int!
 
 interface BytesReader:
+    # some bytes: at most `max_bytes`, and none at the end.
     fn read_bytes(max_bytes: Int) -> Bytes!
 
+    # the same, unless the context is over. a stream whose reads can wait needs its own
+    # version, which gives up while it waits: see `wait_blocking`.
+    fn read_bytes_ctx(ctx: Context, max_bytes: Int) -> Bytes!BlockingError:
+        check_blocking(ctx)!
+        return as_blocking(self.read_bytes(max_bytes))!
+
 interface BytesWriter:
+    # write some of these bytes, and return how many.
     fn write_bytes(data: Bytes) -> Int!
+
+    # the same, unless the context is over, as for `read_bytes_ctx`.
+    fn write_bytes_ctx(ctx: Context, data: Bytes) -> Int!BlockingError:
+        check_blocking(ctx)!
+        return as_blocking(self.write_bytes(data))!
 
 interface Closer:
     fn close()
 
 interface Flusher:
     fn flush() -> Int!
-
-# what a buffered text reader fills from: one read of raw bytes, and the same
-# read given a context to give up on. a source that never blocks checks the
-# context and then reads.
-#
-# the chunk comes back as bytes and not as text. a byte stream read of `size`
-# bytes ends wherever the count lands, which can be halfway through a
-# character, so the decode belongs to the reader, which knows where it wants
-# its boundaries. the names differ from BytesReader's so a type can implement
-# both: one type cannot declare a method twice across interface impls.
-interface TextSource:
-    fn read_chunk(max_bytes: Int) -> Bytes!
-    fn read_chunk_ctx(ctx: Context, max_bytes: Int) -> Bytes!BlockingError
-
-# what a buffered text writer flushes into: a write of the whole string, and
-# the same write given a context to give up on.
-interface TextTarget:
-    fn write_all(data: String) -> Int!
-    fn write_all_ctx(ctx: Context, data: String) -> Int!BlockingError
 
 # a buffered bytes reader's state: stored in a flat threadlocal slot table
 # indexed by `BufferedBytesReader.handle - 1` so reads avoid map hashing while
@@ -127,7 +121,7 @@ threadlocal mut buffered_bytes_writers: Map[Int, BufferedBytesWriterState] := {}
 # and ends wherever the count lands, so this holds at most three bytes and is
 # empty most of the time.
 struct BufferedReaderState:
-    source: TextSource
+    source: BytesReader
     chunk_size: Int
     cache: String
     cursor: Int
@@ -136,7 +130,7 @@ struct BufferedReaderState:
 # a buffered text writer's state: its target, how much it holds before it
 # flushes, and what it holds.
 struct BufferedWriterState:
-    target: TextTarget
+    target: BytesWriter
     chunk_size: Int
     mut cache: List[String]
     mut cache_len: Int
@@ -167,11 +161,11 @@ struct BufferedBytesReader:
 struct BufferedBytesWriter:
     pub handle: Int
 
-# a buffered text reader over any TextSource.
+# a buffered text reader over any BytesReader.
 struct BufferedReader:
     pub handle: Int
 
-# a buffered text writer over any TextTarget.
+# a buffered text writer over any BytesWriter.
 struct BufferedWriter:
     pub handle: Int
 
@@ -183,27 +177,6 @@ struct TcpStream:
 
 struct FileStream:
     file: fd.SharedFile
-
-# the child process a Process and its pipe views stand for. the process and
-# every view share one of these, so the child is closed when the last of them
-# dies: a pipe view outlives a Process that went out of scope. closing gives
-# back the runtime's entry and the pipe fds. it neither waits for the child nor
-# kills it: a child still running is reaped without blocking once it exits.
-pub struct ProcessHandle:
-    pub id: Int
-
-# a child process started by spawn_process.
-struct Process:
-    pub handle: ProcessHandle
-
-struct ProcessStdin:
-    pub handle: ProcessHandle
-
-struct ProcessStdout:
-    pub handle: ProcessHandle
-
-struct ProcessStderr:
-    pub handle: ProcessHandle
 
 impl StringReader:
     fn read(max_bytes: Int) -> String!:
@@ -284,12 +257,6 @@ impl StringBuffer:
             return
         self.buf.clear()
 
-    fn buffered() -> BufferedWriter:
-        return buffered_writer(self, DEFAULT_CHUNK_SIZE)
-
-    fn buffered_chunked(chunk_size: Int) -> BufferedWriter:
-        return buffered_writer(self, chunk_size)
-
 impl Writer for StringBuffer:
     fn write(data: String) -> Int!:
         if self.closed:
@@ -319,13 +286,13 @@ impl BytesCursor:
         return bytes_cursor_read(self, max_bytes)
 
     fn read_exact_bytes(count: Int) -> Bytes!:
-        return read_exact_bytes_from(self, count)
+        return read_exact_bytes(self, count)
 
     fn read_all_bytes() -> Bytes!:
-        return read_all_bytes_from(self, DEFAULT_CHUNK_SIZE)
+        return read_all_bytes(self)
 
     fn read_all_bytes_chunked(chunk_size: Int) -> Bytes!:
-        return read_all_bytes_from(self, chunk_size)
+        return read_all_bytes_chunked(self, chunk_size)
 
     fn buffered() -> BufferedBytesReader:
         return buffered_bytes_reader(self, DEFAULT_CHUNK_SIZE)
@@ -354,7 +321,7 @@ impl BytesWriter for ByteBuffer:
 
 impl ByteBuffer:
     fn write_all_bytes(data: Bytes) -> Int!:
-        return write_all_bytes_to(self, data)
+        return write_all_bytes(self, data)
 
     fn write_n_bytes(data: Bytes, count: Int) -> Int!:
         return write_n_bytes(self, data, count)
@@ -407,7 +374,7 @@ impl BufferedBytesReader:
         return buffered_bytes_reader_read(self, max_bytes)
 
     fn read_exact_bytes(count: Int) -> Bytes!:
-        return read_exact_bytes_from(self, count)
+        return read_exact_bytes(self, count)
 
     fn read_until_bytes(sep: Bytes) -> Bytes!:
         return buffered_bytes_reader_read_until_internal(self, sep)
@@ -444,10 +411,10 @@ impl BufferedBytesReader:
         return 0
 
     fn read_all_bytes() -> Bytes!:
-        return read_all_bytes_from(self, DEFAULT_CHUNK_SIZE)
+        return read_all_bytes(self)
 
     fn read_all_bytes_chunked(chunk_size: Int) -> Bytes!:
-        return read_all_bytes_from(self, chunk_size)
+        return read_all_bytes_chunked(self, chunk_size)
 
     # how many bytes this reader holds that nothing has read yet.
     fn cached_len() -> Int:
@@ -529,7 +496,7 @@ impl BufferedBytesWriter:
         return buffered_bytes_writer_write(self, data)
 
     fn write_all_bytes(data: Bytes) -> Int!:
-        return write_all_bytes_to(self, data)
+        return write_all_bytes(self, data)
 
     # write all of `data` and flush, returning the count written. the same
     # bytes reach the target as write_all_bytes then flush send, but data
@@ -667,14 +634,14 @@ pub fn buffered_bytes_writer(target: BytesWriter, chunk_size: Int) -> BufferedBy
 
 # a buffered text reader over any text source, filling `chunk_size` bytes at a
 # time.
-pub fn buffered_reader(source: TextSource, chunk_size: Int) -> BufferedReader:
+pub fn buffered_reader(source: BytesReader, chunk_size: Int) -> BufferedReader:
     handle := next_io_handle()
     buffered_readers.insert(handle, BufferedReaderState(source, normalized_chunk_size(chunk_size), "", 0, bytes.empty()))
     return BufferedReader(handle)
 
 # a buffered text writer over any text target, flushing once it holds
 # `chunk_size` bytes.
-pub fn buffered_writer(target: TextTarget, chunk_size: Int) -> BufferedWriter:
+pub fn buffered_writer(target: BytesWriter, chunk_size: Int) -> BufferedWriter:
     handle := next_io_handle()
     buffered_writers.insert(handle, BufferedWriterState(target, normalized_chunk_size(chunk_size), [], 0))
     return BufferedWriter(handle)
@@ -691,23 +658,11 @@ fn tcp_stream_connect(host: String, port: Int) -> TcpStream!:
 fn tcp_stream_from_fd(fd: Int) -> TcpStream:
     return TcpStream(fd)
 
-fn tcp_stream_read(stream: TcpStream, max_bytes: Int) -> String!:
-    return decode_utf8(tcp_stream_read_bytes(stream, max_bytes)!)
-
 fn tcp_stream_read_bytes(stream: TcpStream, max_bytes: Int) -> Bytes!:
     return tcp_read_bytes(stream.fd, max_bytes)
 
-fn tcp_stream_wait_readable(stream: TcpStream, timeout_ms: Int) -> Int:
-    return tcp_wait_readable(stream.fd, timeout_ms)
-
-fn tcp_stream_write(stream: TcpStream, data: String) -> Int!:
-    return tcp_stream_write_bytes(stream, encode_utf8(data))
-
 fn tcp_stream_write_bytes(stream: TcpStream, data: Bytes) -> Int!:
     return tcp_write_bytes(stream.fd, data)
-
-fn tcp_stream_wait_writable(stream: TcpStream, timeout_ms: Int) -> Int:
-    return tcp_wait_writable(stream.fd, timeout_ms)
 
 fn tcp_stream_set_timeout(stream: TcpStream, ms: Int):
     tcp_set_timeout(stream.fd, ms)
@@ -739,58 +694,6 @@ fn file_stream_write_bytes(stream: FileStream, data: Bytes) -> Int!:
 
 fn file_stream_close(stream: FileStream):
     stream.file.close()
-
-# spawn a shell command and return a process handle.
-pub fn spawn_process(command: String) -> Process!:
-    return Process(ProcessHandle(process_spawn(command)!))
-
-fn process_stdin(process: Process) -> ProcessStdin:
-    return ProcessStdin(process.handle)
-
-fn process_stdout(process: Process) -> ProcessStdout:
-    return ProcessStdout(process.handle)
-
-fn process_stderr(process: Process) -> ProcessStderr:
-    return ProcessStderr(process.handle)
-
-fn process_stdin_write_bytes(writer: ProcessStdin, data: Bytes) -> Int!:
-    return process_write_bytes(writer.handle.id, data)
-
-fn process_stdout_read_bytes(reader: ProcessStdout, max_bytes: Int) -> Bytes!:
-    return process_read_bytes(reader.handle.id, max_bytes)
-
-fn process_stderr_read_bytes(reader: ProcessStderr, max_bytes: Int) -> Bytes!:
-    return process_read_err_bytes(reader.handle.id, max_bytes)
-
-fn process_stdin_write_worker(writer: ProcessStdin, data: String) -> Int!:
-    return process_stdin_write(writer, data)
-
-fn process_stdin_write_bytes_worker(writer: ProcessStdin, data: Bytes) -> Int!:
-    return process_stdin_write_bytes(writer, data)
-
-fn process_stdout_read_worker(reader: ProcessStdout, max_bytes: Int) -> String!:
-    return process_stdout_read(reader, max_bytes)
-
-fn process_stdout_read_bytes_worker(reader: ProcessStdout, max_bytes: Int) -> Bytes!:
-    return process_stdout_read_bytes(reader, max_bytes)
-
-fn process_stderr_read_worker(reader: ProcessStderr, max_bytes: Int) -> String!:
-    return process_stderr_read(reader, max_bytes)
-
-fn process_stderr_read_bytes_worker(reader: ProcessStderr, max_bytes: Int) -> Bytes!:
-    return process_stderr_read_bytes(reader, max_bytes)
-
-fn wait_process(process: Process) -> Int:
-    return process_wait(process.handle.id)
-
-fn kill_process(process: Process) -> Bool:
-    return process_kill(process.handle.id)
-
-fn close_process(process: Process):
-    process.handle.close()
-
-fn empty_string_parts() -> List[String]:
-    return []
 
 fn string_reader_read(reader: StringReader, max_bytes: Int) -> String!:
     return string_reader_read_internal(reader, max_bytes)
@@ -827,33 +730,100 @@ pub fn copy(reader: StringReader, writer: StringBuffer) -> Int!:
 pub fn copy_chunked(reader: StringReader, writer: StringBuffer, chunk_size: Int) -> Int!:
     return copy_string_chunked(reader, writer, chunk_size)
 
-# read the rest of a bytes reader with the default chunk size.
-pub fn read_all_bytes(reader: BytesCursor) -> Bytes!:
-    return read_all_bytes_from(reader, DEFAULT_CHUNK_SIZE)
+## read the rest of a stream.
+pub fn read_all_bytes[R: BytesReader](reader: R) -> Bytes!:
+    return read_all_bytes_chunked(reader, DEFAULT_CHUNK_SIZE)
 
-# read exactly count bytes or fail with unexpected eof.
-pub fn read_exact_bytes(reader: BytesCursor, count: Int) -> Bytes!:
-    return read_exact_bytes_from(reader, count)
+## read the rest of a stream, up to `chunk_size` bytes at a time.
+pub fn read_all_bytes_chunked[R: BytesReader](reader: R, chunk_size: Int) -> Bytes!:
+    size := normalized_chunk_size(chunk_size)
+    # the buffer has no destructor, so it is taken on success and freed on a failed read
+    buf := bytes.buffer_with_capacity(size)
+    errdefer buf.free()
+    mut chunk := reader.read_bytes(size)!
+    while not chunk.is_empty():
+        buf.write(chunk)!
+        chunk = reader.read_bytes(size)!
+    return buf.take_bytes()
 
-# read exactly count bytes from a buffered bytes reader.
-pub fn read_exact_buffered_bytes(reader: BufferedBytesReader, count: Int) -> Bytes!:
-    return read_exact_bytes_from(reader, count)
+## read exactly `count` bytes. fails when the stream ends first.
+pub fn read_exact_bytes[R: BytesReader](reader: R, count: Int) -> Bytes!:
+    if count <= 0:
+        return bytes.empty()
+    buf := bytes.buffer_with_capacity(capped_read_size(count))
+    errdefer buf.free()
+    while buf.len() < count:
+        chunk := reader.read_bytes(capped_read_size(count - buf.len()))!
+        if chunk.is_empty():
+            fail "unexpected eof"
+        buf.write(chunk)!
+    return buf.take_bytes()
 
-# read the rest of a bytes reader with an explicit chunk size.
-pub fn read_all_bytes_chunked(reader: BytesCursor, chunk_size: Int) -> Bytes!:
-    return read_all_bytes_from(reader, chunk_size)
+## write all of these bytes, in as many writes as that takes. returns how many there were.
+pub fn write_all_bytes[W: BytesWriter](writer: W, data: Bytes) -> Int!:
+    mut remaining := data
+    while not remaining.is_empty():
+        wrote := writer.write_bytes(remaining)!
+        if wrote <= 0:
+            fail "write returned 0"
+        remaining = bytes_after_write(remaining, wrote)
+    return data.len()
 
-# keep writing until the full byte slice is written.
-pub fn write_all_bytes(writer: ByteBuffer, data: Bytes) -> Int!:
-    return write_all_bytes_to(writer, data)
+## copy the rest of a stream to another one. returns how many bytes there were.
+pub fn copy_bytes[R: BytesReader, W: BytesWriter](reader: R, writer: W) -> Int!:
+    return copy_bytes_chunked(reader, writer, DEFAULT_CHUNK_SIZE)
 
-# copy all bytes from a reader into a byte buffer.
-pub fn copy_bytes(reader: BytesCursor, writer: ByteBuffer) -> Int!:
-    return copy_bytes_cursor(reader, writer)
+## copy the rest of a stream to another one, up to `chunk_size` bytes at a time.
+pub fn copy_bytes_chunked[R: BytesReader, W: BytesWriter](reader: R, writer: W, chunk_size: Int) -> Int!:
+    size := normalized_chunk_size(chunk_size)
+    mut total := 0
+    mut chunk := reader.read_bytes(size)!
+    while not chunk.is_empty():
+        total += write_all_bytes(writer, chunk)!
+        chunk = reader.read_bytes(size)!
+    return total
 
-# copy all bytes from a reader into a byte buffer with an explicit chunk size.
-pub fn copy_bytes_chunked(reader: BytesCursor, writer: ByteBuffer, chunk_size: Int) -> Int!:
-    return copy_bytes_cursor_chunked(reader, writer, chunk_size)
+# the versions with a context, which fail once it is cancelled or its deadline has passed. a
+# stream waits before it reads or writes, so nothing that arrives afterwards is lost.
+
+## `read_all_bytes_chunked` with a context.
+pub fn read_all_bytes_ctx[R: BytesReader](reader: R, ctx: Context, chunk_size: Int) -> Bytes!BlockingError:
+    size := normalized_chunk_size(chunk_size)
+    buf := bytes.buffer_with_capacity(size)
+    errdefer buf.free()
+    mut chunk := reader.read_bytes_ctx(ctx, size)!
+    while not chunk.is_empty():
+        as_blocking(buf.write(chunk))!
+        chunk = reader.read_bytes_ctx(ctx, size)!
+    return buf.take_bytes()
+
+## `read_exact_bytes` with a context.
+pub fn read_exact_bytes_ctx[R: BytesReader](reader: R, ctx: Context, count: Int) -> Bytes!BlockingError:
+    if count <= 0:
+        return bytes.empty()
+    buf := bytes.buffer_with_capacity(capped_read_size(count))
+    errdefer buf.free()
+    while buf.len() < count:
+        chunk := reader.read_bytes_ctx(ctx, capped_read_size(count - buf.len()))!
+        if chunk.is_empty():
+            fail blocking_failed("unexpected eof")
+        as_blocking(buf.write(chunk))!
+    return buf.take_bytes()
+
+## `write_all_bytes` with a context.
+pub fn write_all_bytes_ctx[W: BytesWriter](writer: W, ctx: Context, data: Bytes) -> Int!BlockingError:
+    mut remaining := data
+    while not remaining.is_empty():
+        wrote := writer.write_bytes_ctx(ctx, remaining)!
+        if wrote <= 0:
+            fail blocking_failed("write returned 0")
+        remaining = bytes_after_write(remaining, wrote)
+    return data.len()
+
+## what a read with a context returned, as text.
+pub fn text_ctx(data: Bytes) -> String!BlockingError:
+    return data.to_string_utf8() catch reason:
+        fail blocking_failed(reason)
 
 # copy exactly count characters from a string reader into a string buffer.
 pub fn copy_n(reader: StringReader, writer: StringBuffer, count: Int) -> Int!:
@@ -876,8 +846,8 @@ pub fn copy_n(reader: StringReader, writer: StringBuffer, count: Int) -> Int!:
 pub fn copy_n_bytes(reader: BytesCursor, writer: ByteBuffer, count: Int) -> Int!:
     if count <= 0:
         return 0
-    data := read_exact_bytes_from(reader, count)!
-    return write_all_bytes_to(writer, data)
+    data := read_exact_bytes(reader, count)!
+    return write_all_bytes(writer, data)
 
 # write at most count bytes from the input string.
 #
@@ -901,7 +871,7 @@ pub fn write_n_bytes[W: BytesWriter](writer: W, data: Bytes, count: Int) -> Int!
     mut end := count
     if end > data.len():
         end = data.len()
-    return write_all_bytes_to(writer, data.slice(0, end))
+    return write_all_bytes(writer, data.slice(0, end))
 
 # open a tcp client connection.
 pub fn connect(host: String, port: Int) -> TcpStream!:
@@ -922,66 +892,6 @@ pub fn from_fd(fd: Int) -> TcpStream:
 pub fn set_timeout(stream: TcpStream, ms: Int):
     tcp_stream_set_timeout(stream, ms)
 
-# get the writable stdin handle for a spawned process.
-pub fn stdin(process: Process) -> ProcessStdin:
-    return process_stdin(process)
-
-# get the readable stdout handle for a spawned process.
-pub fn stdout(process: Process) -> ProcessStdout:
-    return process_stdout(process)
-
-# get the readable stderr handle for a spawned process.
-pub fn stderr(process: Process) -> ProcessStderr:
-    return process_stderr(process)
-
-# wait for a process to exit and return its exit code.
-pub fn wait(process: Process) -> Int:
-    return wait_process(process)
-
-# request that a process be terminated.
-pub fn kill(process: Process) -> Bool:
-    return kill_process(process)
-
-# write a full string to process stdin.
-pub fn write_stdin(process: Process, data: String) -> Int!:
-    return write_all_process_stdin(stdin(process), data)
-
-# write raw bytes to process stdin.
-pub fn write_stdin_bytes(process: Process, data: Bytes) -> Int!:
-    return write_all_bytes_to(stdin(process), data)
-
-# read all text from process stdout.
-pub fn read_stdout(process: Process) -> String!:
-    return read_all_process_stdout(stdout(process))
-
-# read all text from process stdout with an explicit chunk size.
-pub fn read_stdout_chunked(process: Process, chunk_size: Int) -> String!:
-    return read_all_process_stdout_chunked(stdout(process), chunk_size)
-
-# read all bytes from process stdout.
-pub fn read_stdout_bytes(process: Process) -> Bytes!:
-    return read_all_bytes_from(stdout(process), DEFAULT_CHUNK_SIZE)
-
-# read all bytes from process stdout with an explicit chunk size.
-pub fn read_stdout_bytes_chunked(process: Process, chunk_size: Int) -> Bytes!:
-    return read_all_bytes_from(stdout(process), chunk_size)
-
-# read all text from process stderr.
-pub fn read_stderr(process: Process) -> String!:
-    return read_all_process_stderr(stderr(process))
-
-# read all bytes from process stderr.
-pub fn read_stderr_bytes(process: Process) -> Bytes!:
-    return read_all_bytes_from(stderr(process), DEFAULT_CHUNK_SIZE)
-
-# read all bytes from process stderr with an explicit chunk size.
-pub fn read_stderr_bytes_chunked(process: Process, chunk_size: Int) -> Bytes!:
-    return read_all_bytes_from(stderr(process), chunk_size)
-
-# read all text from process stderr with an explicit chunk size.
-pub fn read_stderr_chunked(process: Process, chunk_size: Int) -> String!:
-    return read_all_process_stderr_chunked(stderr(process), chunk_size)
-
 # read the rest of a file stream as text.
 pub fn read_text(stream: FileStream) -> String!:
     return read_all_file_stream(stream)
@@ -998,85 +908,21 @@ pub fn write_text(stream: FileStream, data: String) -> Int!:
 pub fn close_file(stream: FileStream):
     file_stream_close(stream)
 
-fn process_stdin_write(writer: ProcessStdin, data: String) -> Int!:
-    return process_stdin_write_bytes(writer, encode_utf8(data))
-
-fn process_stdout_read(reader: ProcessStdout, max_bytes: Int) -> String!:
-    return decode_utf8(process_stdout_read_bytes(reader, max_bytes)!)
-
-fn process_stderr_read(reader: ProcessStderr, max_bytes: Int) -> String!:
-    return decode_utf8(process_stderr_read_bytes(reader, max_bytes)!)
-
 fn normalized_chunk_size(chunk_size: Int) -> Int:
     if chunk_size <= 0:
         return DEFAULT_CHUNK_SIZE
     return chunk_size
 
-fn context_blocking_error(ctx: Context) -> BlockingError:
-    if ctx.error_code() == 2:
-        return blocking_deadline_exceeded()
-    return blocking_cancelled()
+# a context's `check` and `wait_until`, for calls that fail with a `BlockingError`
+fn check_blocking(ctx: Context) -> Bool!BlockingError:
+    return ctx.check() catch over:
+        fail over.to_blocking()
 
-fn context_wait_slice_ms(ctx: Context) -> Int:
-    deadline := ctx.deadline_ms
-    if deadline < 0:
-        return 10
-    remaining := deadline - time.now()
-    if remaining <= 0:
-        return 0
-    if remaining < 10:
-        return remaining
-    return 10
-
-# a plain read's or write's result in the error type the deadline-aware calls
-# use, for a source or target that never blocks.
-fn blocking_bytes(read: Bytes!) -> Bytes!BlockingError:
-    if read.is_err:
-        fail blocking_failed(read.err)
-    return read.ok
-
-fn blocking_count(wrote: Int!) -> Int!BlockingError:
-    if wrote.is_err:
-        fail blocking_failed(wrote.err)
-    return wrote.ok
-
-fn tcp_stream_read_bytes_ctx(stream: TcpStream, ctx: Context, max_bytes: Int) -> Bytes!BlockingError:
-    while true:
-        if ctx.is_cancelled():
-            fail context_blocking_error(ctx)
-        waited := tcp_stream_wait_readable(stream, context_wait_slice_ms(ctx))
-        if waited > 0:
-            chunk := tcp_stream_read_bytes(stream, max_bytes)
-            if chunk.is_err:
-                fail blocking_failed(chunk.err)
-            return chunk.ok
-        if waited < 0:
-            fail blocking_failed("tcp read wait failed")
-
-fn tcp_stream_read_ctx(stream: TcpStream, ctx: Context, max_bytes: Int) -> String!BlockingError:
-    bytes_result := tcp_stream_read_bytes_ctx(stream, ctx, max_bytes)
-    if bytes_result.is_err:
-        fail bytes_result.err
-    text := decode_utf8(bytes_result.ok)
-    if text.is_err:
-        fail blocking_failed(text.err)
-    return text.ok
-
-fn tcp_stream_write_bytes_ctx(stream: TcpStream, ctx: Context, data: Bytes) -> Int!BlockingError:
-    while true:
-        if ctx.is_cancelled():
-            fail context_blocking_error(ctx)
-        waited := tcp_stream_wait_writable(stream, context_wait_slice_ms(ctx))
-        if waited > 0:
-            wrote := tcp_stream_write_bytes(stream, data)
-            if wrote.is_err:
-                fail blocking_failed(wrote.err)
-            return wrote.ok
-        if waited < 0:
-            fail blocking_failed("tcp write wait failed")
-
-fn tcp_stream_write_ctx(stream: TcpStream, ctx: Context, data: String) -> Int!BlockingError:
-    return tcp_stream_write_bytes_ctx(stream, ctx, encode_utf8(data))
+## wait until `is_ready` returns true, or fail once the context is over: see
+## `Context.wait_until`.
+pub fn wait_blocking(ctx: Context, is_ready: fn(Int) -> Bool) -> Bool!BlockingError:
+    return ctx.wait_until(is_ready) catch over:
+        fail over.to_blocking()
 
 fn allocate_string_reader_handle(data: String) -> Int:
     handle := next_io_handle()
@@ -1194,53 +1040,17 @@ fn find_sep_from(data: String, sep: String, start: Int) -> Int:
         return -1
     return pith_cstring_index_of_from(data, sep, start)
 
-# drain a source to end-of-stream.
-#
-# the bytes are gathered and decoded once at the end. decoding each chunk as it
-# arrived would reject the whole read whenever a chunk boundary fell inside a
-# character, which is an ordinary thing for a 4 KiB read of ordinary text to do:
-# a utf-8 file with one accent in it was unreadable through this path whenever
-# the accent straddled the boundary. a character split across two chunks is not
-# a decode error, it is two chunks.
-fn read_all_text_source[S: TextSource](source: S, chunk_size: Int) -> String!:
-    return drain_text_source(source, normalized_chunk_size(chunk_size))!.to_string_utf8()!
-
-# the bytes of a source up to end-of-stream. the buffer has no destructor, so
-# it is taken on success and freed on a failed read.
-fn drain_text_source[S: TextSource](source: S, size: Int) -> Bytes!:
-    buf := bytes.buffer_with_capacity(size)
-    errdefer buf.free()
-    mut chunk := source.read_chunk(size)!
-    while not chunk.is_empty():
-        buf.write(chunk)!
-        chunk = source.read_chunk(size)!
-    return buf.take_bytes()
-
-# the deadline-aware twin of `read_all_text_source`.
-fn read_all_text_source_ctx[S: TextSource](source: S, ctx: Context, chunk_size: Int) -> String!BlockingError:
-    drained := drain_text_source_ctx(source, ctx, normalized_chunk_size(chunk_size))!
-    decoded := drained.to_string_utf8()
-    if decoded.is_err:
-        fail blocking_failed(decoded.err)
-    return decoded.ok
-
-# the deadline-aware twin of `drain_text_source`.
-fn drain_text_source_ctx[S: TextSource](source: S, ctx: Context, size: Int) -> Bytes!BlockingError:
-    buf := bytes.buffer_with_capacity(size)
-    errdefer buf.free()
-    mut chunk := source.read_chunk_ctx(ctx, size)!
-    while not chunk.is_empty():
-        written := buf.write(chunk)
-        if written.is_err:
-            fail blocking_failed(written.err)
-        chunk = source.read_chunk_ctx(ctx, size)!
-    return buf.take_bytes()
-
 fn read_all_string(reader: StringReader) -> String!:
     return read_all_string_chunked(reader, DEFAULT_CHUNK_SIZE)
 
 fn read_all_string_chunked(reader: StringReader, chunk_size: Int) -> String!:
-    return read_all_text_source(reader, chunk_size)
+    mut parts: List[String] := []
+    size := normalized_chunk_size(chunk_size)
+    mut chunk := reader.read(size)!
+    while not chunk.is_empty():
+        parts.push(chunk)
+        chunk = reader.read(size)!
+    return parts.join("")
 
 fn write_all_string[W: Writer](writer: W, data: String) -> Int!:
     mut total := 0
@@ -1255,19 +1065,8 @@ fn write_all_string[W: Writer](writer: W, data: String) -> Int!:
         remaining = remaining_after_write(remaining, wrote)
     return total
 
-# the text write_all loops all resume through their bytes counterpart rather
-# than re-slicing the String. a write stops at whatever byte offset the send
-# buffer or the pipe ran out at, and that offset can be in the middle of a
-# multi-byte character — which a String cannot be cut at, so resuming as text
-# would stop the process on the first non-ascii payload big enough to be split.
-fn write_all_tcp_stream(writer: TcpStream, data: String) -> Int!:
-    return write_all_bytes_to(writer, encode_utf8(data))
-
-fn write_all_tcp_stream_ctx(writer: TcpStream, ctx: Context, data: String) -> Int!BlockingError:
-    return write_all_tcp_stream_bytes_ctx(writer, ctx, encode_utf8(data))
-
 fn write_all_file_stream(writer: FileStream, data: String) -> Int!:
-    return write_all_bytes_to(writer, encode_utf8(data))
+    return write_all_bytes(writer, encode_utf8(data))
 
 fn copy_string(reader: StringReader, writer: StringBuffer) -> Int!:
     return copy_string_chunked(reader, writer, DEFAULT_CHUNK_SIZE)
@@ -1281,23 +1080,11 @@ fn copy_string_chunked(reader: StringReader, writer: StringBuffer, chunk_size: I
         chunk = reader.read(size)!
     return total
 
-fn read_all_tcp_stream(stream: TcpStream) -> String!:
-    return read_all_tcp_stream_chunked(stream, DEFAULT_CHUNK_SIZE)
-
-fn read_all_tcp_stream_chunked(stream: TcpStream, chunk_size: Int) -> String!:
-    return read_all_text_source(stream, chunk_size)
-
-fn read_all_tcp_stream_ctx(stream: TcpStream, ctx: Context) -> String!BlockingError:
-    return read_all_tcp_stream_chunked_ctx(stream, ctx, DEFAULT_CHUNK_SIZE)
-
-fn read_all_tcp_stream_chunked_ctx(stream: TcpStream, ctx: Context, chunk_size: Int) -> String!BlockingError:
-    return read_all_text_source_ctx(stream, ctx, chunk_size)
-
 fn read_all_file_stream(stream: FileStream) -> String!:
     return read_all_file_stream_chunked(stream, DEFAULT_CHUNK_SIZE)
 
 fn read_all_file_stream_chunked(stream: FileStream, chunk_size: Int) -> String!:
-    return read_all_text_source(stream, chunk_size)
+    return decode_utf8(read_all_bytes_chunked(stream, chunk_size)!)
 
 # read a whole file as text.
 #
@@ -1354,86 +1141,6 @@ pub fn append_file_text_chunked(path: String, data: String, chunk_size: Int) -> 
     writer.flush()!
     return total
 
-fn write_all_process_stdin(writer: ProcessStdin, data: String) -> Int!:
-    return write_all_bytes_to(writer, encode_utf8(data))
-
-fn read_all_process_stdout(reader: ProcessStdout) -> String!:
-    return read_all_process_stdout_chunked(reader, DEFAULT_CHUNK_SIZE)
-
-fn read_all_process_stdout_chunked(reader: ProcessStdout, chunk_size: Int) -> String!:
-    return read_all_text_source(reader, chunk_size)
-
-fn read_all_process_stderr(reader: ProcessStderr) -> String!:
-    return read_all_process_stderr_chunked(reader, DEFAULT_CHUNK_SIZE)
-
-fn read_all_process_stderr_chunked(reader: ProcessStderr, chunk_size: Int) -> String!:
-    return read_all_text_source(reader, chunk_size)
-
-fn process_stdin_write_ctx(writer: ProcessStdin, ctx: Context, data: String) -> Int!BlockingError:
-    task := spawn process_stdin_write_worker(writer, data)
-    while not task.is_done():
-        if ctx.is_cancelled():
-            task.detach()
-            fail context_blocking_error(ctx)
-        time.delay(1)
-    wrote := await task
-    if wrote.is_err:
-        fail blocking_failed(wrote.err)
-    return wrote.ok
-
-fn write_all_process_stdin_ctx(writer: ProcessStdin, ctx: Context, data: String) -> Int!BlockingError:
-    return write_all_process_stdin_bytes_ctx(writer, ctx, encode_utf8(data))
-
-fn process_stdout_read_ctx(reader: ProcessStdout, ctx: Context, max_bytes: Int) -> String!BlockingError:
-    task := spawn process_stdout_read_worker(reader, max_bytes)
-    while not task.is_done():
-        if ctx.is_cancelled():
-            task.detach()
-            fail context_blocking_error(ctx)
-        time.delay(1)
-    read := await task
-    # the worker can finish the same instant the deadline fires: `is_done()`
-    # then wins the poll before the cancel is seen, so a read that came back
-    # empty only because it would have blocked is about to be mistaken for a
-    # clean end-of-stream. when the context is cancelled and nothing was read,
-    # it is the deadline, not eof.
-    if ctx.is_cancelled() and (read.is_err or read.ok.len() == 0):
-        fail context_blocking_error(ctx)
-    if read.is_err:
-        fail blocking_failed(read.err)
-    return read.ok
-
-fn read_all_process_stdout_ctx(reader: ProcessStdout, ctx: Context) -> String!BlockingError:
-    return read_all_process_stdout_chunked_ctx(reader, ctx, DEFAULT_CHUNK_SIZE)
-
-fn read_all_process_stdout_chunked_ctx(reader: ProcessStdout, ctx: Context, chunk_size: Int) -> String!BlockingError:
-    return read_all_text_source_ctx(reader, ctx, chunk_size)
-
-fn process_stderr_read_ctx(reader: ProcessStderr, ctx: Context, max_bytes: Int) -> String!BlockingError:
-    task := spawn process_stderr_read_worker(reader, max_bytes)
-    while not task.is_done():
-        if ctx.is_cancelled():
-            task.detach()
-            fail context_blocking_error(ctx)
-        time.delay(1)
-    read := await task
-    # the worker can finish the same instant the deadline fires: `is_done()`
-    # then wins the poll before the cancel is seen, so a read that came back
-    # empty only because it would have blocked is about to be mistaken for a
-    # clean end-of-stream. when the context is cancelled and nothing was read,
-    # it is the deadline, not eof.
-    if ctx.is_cancelled() and (read.is_err or read.ok.len() == 0):
-        fail context_blocking_error(ctx)
-    if read.is_err:
-        fail blocking_failed(read.err)
-    return read.ok
-
-fn read_all_process_stderr_ctx(reader: ProcessStderr, ctx: Context) -> String!BlockingError:
-    return read_all_process_stderr_chunked_ctx(reader, ctx, DEFAULT_CHUNK_SIZE)
-
-fn read_all_process_stderr_chunked_ctx(reader: ProcessStderr, ctx: Context, chunk_size: Int) -> String!BlockingError:
-    return read_all_text_source_ctx(reader, ctx, chunk_size)
-
 fn string_reader_read_internal(reader: StringReader, max_bytes: Int) -> String!:
     if max_bytes <= 0:
         return ""
@@ -1480,30 +1187,6 @@ fn bytes_cursor_read_internal(reader: BytesCursor, max_bytes: Int) -> Bytes!:
     bytes_reader_offsets.insert(reader.handle, end)
     return chunk
 
-# write all of `data`, calling `write_bytes` until it has taken every byte.
-fn write_all_bytes_to[W: BytesWriter](writer: W, data: Bytes) -> Int!:
-    mut total := 0
-    mut remaining := data
-    while not remaining.is_empty():
-        wrote := writer.write_bytes(remaining)!
-        if wrote <= 0:
-            fail "write returned 0"
-        total = total + wrote
-        remaining = bytes_after_write(remaining, wrote)
-    return total
-
-# the rest of a bytes source, read `chunk_size` bytes at a time. the buffer
-# has no destructor, so it is taken on success and freed on a failed read.
-fn read_all_bytes_from[R: BytesReader](reader: R, chunk_size: Int) -> Bytes!:
-    size := normalized_chunk_size(chunk_size)
-    buf := bytes.buffer_with_capacity(size)
-    errdefer buf.free()
-    mut chunk := reader.read_bytes(size)!
-    while not chunk.is_empty():
-        buf.write(chunk)!
-        chunk = reader.read_bytes(size)!
-    return buf.take_bytes()
-
 # cap initial buffer reservation and single-read sizes for read_exact_* so an
 # untrusted caller-declared length (such as an HTTP Content-Length header)
 # cannot force a multi-megabyte allocation before bytes actually arrive.
@@ -1513,191 +1196,6 @@ fn capped_read_size(want: Int) -> Int:
     if want > MAX_READ_EXACT_CHUNK:
         return MAX_READ_EXACT_CHUNK
     return want
-
-# exactly `count` bytes from a source, failing with unexpected eof when it
-# ends first.
-fn read_exact_bytes_from[R: BytesReader](reader: R, count: Int) -> Bytes!:
-    if count <= 0:
-        return bytes.empty()
-    buf := bytes.buffer_with_capacity(capped_read_size(count))
-    errdefer buf.free()
-    while buf.len() < count:
-        chunk := reader.read_bytes(capped_read_size(count - buf.len()))!
-        if chunk.is_empty():
-            fail "unexpected eof"
-        buf.write(chunk)!
-    return buf.take_bytes()
-
-fn copy_bytes_cursor(reader: BytesCursor, writer: ByteBuffer) -> Int!:
-    return copy_bytes_cursor_chunked(reader, writer, DEFAULT_CHUNK_SIZE)
-
-fn copy_bytes_cursor_chunked(reader: BytesCursor, writer: ByteBuffer, chunk_size: Int) -> Int!:
-    size := normalized_chunk_size(chunk_size)
-    mut total := 0
-    mut chunk := reader.read_bytes(size)!
-    while not chunk.is_empty():
-        total = total + writer.write_bytes(chunk)!
-        chunk = reader.read_bytes(size)!
-    return total
-
-fn read_all_tcp_stream_bytes_ctx(stream: TcpStream, ctx: Context) -> Bytes!BlockingError:
-    return read_all_tcp_stream_bytes_chunked_ctx(stream, ctx, DEFAULT_CHUNK_SIZE)
-
-fn read_all_tcp_stream_bytes_chunked_ctx(stream: TcpStream, ctx: Context, chunk_size: Int) -> Bytes!BlockingError:
-    size := normalized_chunk_size(chunk_size)
-    buf := bytes.buffer_with_capacity(size)
-    errdefer buf.free()
-    mut chunk := tcp_stream_read_bytes_ctx(stream, ctx, size)!
-    while not chunk.is_empty():
-        wrote := buf.write(chunk)
-        if wrote.is_err:
-            fail blocking_failed(wrote.err)
-        chunk = tcp_stream_read_bytes_ctx(stream, ctx, size)!
-    return buf.take_bytes()
-
-fn write_all_tcp_stream_bytes_ctx(stream: TcpStream, ctx: Context, data: Bytes) -> Int!BlockingError:
-    mut total := 0
-    mut remaining := data
-    while not remaining.is_empty():
-        wrote := tcp_stream_write_bytes_ctx(stream, ctx, remaining)!
-        if wrote <= 0:
-            fail blocking_failed("write returned 0")
-        total = total + wrote
-        remaining = bytes_after_write(remaining, wrote)
-    return total
-
-fn process_stdin_write_bytes_ctx(writer: ProcessStdin, ctx: Context, data: Bytes) -> Int!BlockingError:
-    task := spawn process_stdin_write_bytes_worker(writer, data)
-    while not task.is_done():
-        if ctx.is_cancelled():
-            task.detach()
-            fail context_blocking_error(ctx)
-        time.delay(1)
-    wrote := await task
-    if wrote.is_err:
-        fail blocking_failed(wrote.err)
-    return wrote.ok
-
-fn write_all_process_stdin_bytes_ctx(writer: ProcessStdin, ctx: Context, data: Bytes) -> Int!BlockingError:
-    mut total := 0
-    mut remaining := data
-    while not remaining.is_empty():
-        wrote := process_stdin_write_bytes_ctx(writer, ctx, remaining)!
-        if wrote <= 0:
-            fail blocking_failed("write returned 0")
-        total = total + wrote
-        remaining = bytes_after_write(remaining, wrote)
-    return total
-
-fn process_stdout_read_bytes_ctx(reader: ProcessStdout, ctx: Context, max_bytes: Int) -> Bytes!BlockingError:
-    task := spawn process_stdout_read_bytes_worker(reader, max_bytes)
-    while not task.is_done():
-        if ctx.is_cancelled():
-            task.detach()
-            fail context_blocking_error(ctx)
-        time.delay(1)
-    read := await task
-    # the worker can finish the same instant the deadline fires: `is_done()`
-    # then wins the poll before the cancel is seen, so a read that came back
-    # empty only because it would have blocked is about to be mistaken for a
-    # clean end-of-stream. when the context is cancelled and nothing was read,
-    # it is the deadline, not eof.
-    if ctx.is_cancelled() and (read.is_err or read.ok.len() == 0):
-        fail context_blocking_error(ctx)
-    if read.is_err:
-        fail blocking_failed(read.err)
-    return read.ok
-
-fn read_all_process_stdout_bytes_ctx(reader: ProcessStdout, ctx: Context) -> Bytes!BlockingError:
-    return read_all_process_stdout_bytes_chunked_ctx(reader, ctx, DEFAULT_CHUNK_SIZE)
-
-fn read_all_process_stdout_bytes_chunked_ctx(reader: ProcessStdout, ctx: Context, chunk_size: Int) -> Bytes!BlockingError:
-    size := normalized_chunk_size(chunk_size)
-    buf := bytes.buffer_with_capacity(size)
-    errdefer buf.free()
-    mut chunk := process_stdout_read_bytes_ctx(reader, ctx, size)!
-    while not chunk.is_empty():
-        wrote := buf.write(chunk)
-        if wrote.is_err:
-            fail blocking_failed(wrote.err)
-        chunk = process_stdout_read_bytes_ctx(reader, ctx, size)!
-    return buf.take_bytes()
-
-fn process_stderr_read_bytes_ctx(reader: ProcessStderr, ctx: Context, max_bytes: Int) -> Bytes!BlockingError:
-    task := spawn process_stderr_read_bytes_worker(reader, max_bytes)
-    while not task.is_done():
-        if ctx.is_cancelled():
-            task.detach()
-            fail context_blocking_error(ctx)
-        time.delay(1)
-    read := await task
-    # the worker can finish the same instant the deadline fires: `is_done()`
-    # then wins the poll before the cancel is seen, so a read that came back
-    # empty only because it would have blocked is about to be mistaken for a
-    # clean end-of-stream. when the context is cancelled and nothing was read,
-    # it is the deadline, not eof.
-    if ctx.is_cancelled() and (read.is_err or read.ok.len() == 0):
-        fail context_blocking_error(ctx)
-    if read.is_err:
-        fail blocking_failed(read.err)
-    return read.ok
-
-fn read_all_process_stderr_bytes_ctx(reader: ProcessStderr, ctx: Context) -> Bytes!BlockingError:
-    return read_all_process_stderr_bytes_chunked_ctx(reader, ctx, DEFAULT_CHUNK_SIZE)
-
-fn read_all_process_stderr_bytes_chunked_ctx(reader: ProcessStderr, ctx: Context, chunk_size: Int) -> Bytes!BlockingError:
-    size := normalized_chunk_size(chunk_size)
-    buf := bytes.buffer_with_capacity(size)
-    errdefer buf.free()
-    mut chunk := process_stderr_read_bytes_ctx(reader, ctx, size)!
-    while not chunk.is_empty():
-        wrote := buf.write(chunk)
-        if wrote.is_err:
-            fail blocking_failed(wrote.err)
-        chunk = process_stderr_read_bytes_ctx(reader, ctx, size)!
-    return buf.take_bytes()
-
-fn read_exact_tcp_stream_bytes_ctx(stream: TcpStream, ctx: Context, count: Int) -> Bytes!BlockingError:
-    if count <= 0:
-        return bytes.empty()
-    buf := bytes.buffer_with_capacity(capped_read_size(count))
-    errdefer buf.free()
-    while buf.len() < count:
-        chunk := tcp_stream_read_bytes_ctx(stream, ctx, capped_read_size(count - buf.len()))!
-        if chunk.is_empty():
-            fail blocking_failed("unexpected eof")
-        wrote := buf.write(chunk)
-        if wrote.is_err:
-            fail blocking_failed(wrote.err)
-    return buf.take_bytes()
-
-fn read_exact_process_stdout_bytes_ctx(reader: ProcessStdout, ctx: Context, count: Int) -> Bytes!BlockingError:
-    if count <= 0:
-        return bytes.empty()
-    buf := bytes.buffer_with_capacity(capped_read_size(count))
-    errdefer buf.free()
-    while buf.len() < count:
-        chunk := process_stdout_read_bytes_ctx(reader, ctx, capped_read_size(count - buf.len()))!
-        if chunk.is_empty():
-            fail blocking_failed("unexpected eof")
-        wrote := buf.write(chunk)
-        if wrote.is_err:
-            fail blocking_failed(wrote.err)
-    return buf.take_bytes()
-
-fn read_exact_process_stderr_bytes_ctx(reader: ProcessStderr, ctx: Context, count: Int) -> Bytes!BlockingError:
-    if count <= 0:
-        return bytes.empty()
-    buf := bytes.buffer_with_capacity(capped_read_size(count))
-    errdefer buf.free()
-    while buf.len() < count:
-        chunk := process_stderr_read_bytes_ctx(reader, ctx, capped_read_size(count - buf.len()))!
-        if chunk.is_empty():
-            fail blocking_failed("unexpected eof")
-        wrote := buf.write(chunk)
-        if wrote.is_err:
-            fail blocking_failed(wrote.err)
-    return buf.take_bytes()
 
 fn find_bytes_sep_from(data: Bytes, start: Int, sep: Bytes) -> Int:
     sep_len := sep.len()
@@ -2005,7 +1503,7 @@ fn buffered_bytes_writer_flush_state(state: BufferedBytesWriterState) -> Int!:
     cached := join_bytes_parts(state.cache, state.cache_len)
     state.cache = []
     state.cache_len = 0
-    return write_all_bytes_to(state.target, cached)!
+    return write_all_bytes(state.target, cached)!
 
 # write_all_bytes followed by flush. with nothing buffered, the data goes
 # straight to the target instead of being copied into the buffer first.
@@ -2013,8 +1511,8 @@ fn buffered_bytes_writer_write_all_flush(writer: BufferedBytesWriter, data: Byte
     if buffered_bytes_writers.contains_key(writer.handle) and not data.is_empty():
         state := buffered_bytes_writers[writer.handle]
         if state.cache_len == 0:
-            return write_all_bytes_to(state.target, data)!
-    written := write_all_bytes_to(writer, data)!
+            return write_all_bytes(state.target, data)!
+    written := write_all_bytes(writer, data)!
     buffered_bytes_writer_flush_internal(writer)!
     return written
 
@@ -2122,7 +1620,7 @@ fn buffered_text_fill(state: BufferedReaderState) -> Int!:
     # an empty fill is how every caller here recognises end of stream, so keep
     # reading until there is a whole character to hand over, or the stream ends.
     while true:
-        arrived := state.source.read_chunk(state.chunk_size)!
+        arrived := state.source.read_bytes(state.chunk_size)!
         if arrived.is_empty():
             if not state.partial.is_empty():
                 fail "stream ended in the middle of a character"
@@ -2139,7 +1637,7 @@ fn buffered_text_fill(state: BufferedReaderState) -> Int!:
 # read rather than around the buffering.
 fn buffered_text_fill_ctx(state: BufferedReaderState, ctx: Context) -> Int!BlockingError:
     while true:
-        arrived := state.source.read_chunk_ctx(ctx, state.chunk_size)!
+        arrived := state.source.read_bytes_ctx(ctx, state.chunk_size)!
         if arrived.is_empty():
             if not state.partial.is_empty():
                 fail blocking_failed("stream ended in the middle of a character")
@@ -2167,7 +1665,7 @@ fn buffered_text_read(reader: BufferedReader, max_bytes: Int) -> String!:
         state.cursor = stop
         return data.substring(cursor, stop)
 
-    parts := empty_string_parts()
+    parts: List[String] := []
     mut got := 0
     while got < max_bytes:
         if state.cursor >= state.cache.len():
@@ -2207,7 +1705,7 @@ fn buffered_text_read_ctx(reader: BufferedReader, ctx: Context, max_bytes: Int) 
         state.cursor = stop
         return data.substring(cursor, stop)
 
-    parts := empty_string_parts()
+    parts: List[String] := []
     mut got := 0
     while got < max_bytes:
         if state.cursor >= state.cache.len():
@@ -2237,7 +1735,7 @@ fn buffered_text_read_line(reader: BufferedReader) -> String?!:
         return none
     state := buffered_readers[reader.handle]
 
-    parts := empty_string_parts()
+    parts: List[String] := []
     while true:
         if state.cursor >= state.cache.len():
             if buffered_text_fill(state)! <= 0:
@@ -2257,7 +1755,7 @@ fn buffered_text_read_line_ctx(reader: BufferedReader, ctx: Context) -> String?!
         return none
     state := buffered_readers[reader.handle]
 
-    parts := empty_string_parts()
+    parts: List[String] := []
     while true:
         if state.cursor >= state.cache.len():
             if buffered_text_fill_ctx(state, ctx)! <= 0:
@@ -2279,7 +1777,7 @@ fn buffered_text_read_until(reader: BufferedReader, sep: String, include_sep: Bo
         return ""
     state := buffered_readers[reader.handle]
 
-    parts := empty_string_parts()
+    parts: List[String] := []
     while true:
         cursor := state.cursor
         data := state.cache
@@ -2319,7 +1817,7 @@ fn buffered_text_read_until_ctx(reader: BufferedReader, ctx: Context, sep: Strin
         return ""
     state := buffered_readers[reader.handle]
 
-    parts := empty_string_parts()
+    parts: List[String] := []
     while true:
         cursor := state.cursor
         data := state.cache
@@ -2399,7 +1897,7 @@ fn buffered_text_flush_state(state: BufferedWriterState) -> Int!:
     if state.cache_len == 0:
         return 0
     cached := join_parts(state.cache)
-    wrote := state.target.write_all(cached)!
+    wrote := write_all_bytes(state.target, encode_utf8(cached))!
     state.cache = []
     state.cache_len = 0
     return wrote
@@ -2408,7 +1906,7 @@ fn buffered_text_flush_state_ctx(state: BufferedWriterState, ctx: Context) -> In
     if state.cache_len == 0:
         return 0
     cached := join_parts(state.cache)
-    wrote := state.target.write_all_ctx(ctx, cached)!
+    wrote := write_all_bytes_ctx(state.target, ctx, encode_utf8(cached))!
     state.cache = []
     state.cache_len = 0
     return wrote
@@ -2508,356 +2006,72 @@ impl Drop for BufferedWriter:
     fn drop():
         self.close()
 
-# the text sources and targets. a string reader's data is already text, so it
-# slices on a character boundary itself and what it hands over is always
-# whole. a string reader, a string buffer and a file never block, so their
-# deadline-aware calls check the context and then do the plain call.
-
-impl TextSource for StringReader:
-    fn read_chunk(max_bytes: Int) -> Bytes!:
+# a string reader's data is text already. it stops at the end of a character, so what it
+# returns is always whole.
+impl BytesReader for StringReader:
+    fn read_bytes(max_bytes: Int) -> Bytes!:
         return encode_utf8(string_reader_read(self, max_bytes)!)
-
-    fn read_chunk_ctx(ctx: Context, max_bytes: Int) -> Bytes!BlockingError:
-        if ctx.is_cancelled():
-            fail context_blocking_error(ctx)
-        return blocking_bytes(self.read_chunk(max_bytes))
-
-impl TextTarget for StringBuffer:
-    fn write_all(data: String) -> Int!:
-        return write_all(self, data)
-
-    fn write_all_ctx(ctx: Context, data: String) -> Int!BlockingError:
-        if ctx.is_cancelled():
-            fail context_blocking_error(ctx)
-        return blocking_count(self.write_all(data))
-
-impl TextSource for TcpStream:
-    fn read_chunk(max_bytes: Int) -> Bytes!:
-        return tcp_stream_read_bytes(self, max_bytes)
-
-    fn read_chunk_ctx(ctx: Context, max_bytes: Int) -> Bytes!BlockingError:
-        return tcp_stream_read_bytes_ctx(self, ctx, max_bytes)
-
-impl TextTarget for TcpStream:
-    fn write_all(data: String) -> Int!:
-        return write_all_tcp_stream(self, data)
-
-    fn write_all_ctx(ctx: Context, data: String) -> Int!BlockingError:
-        return write_all_tcp_stream_ctx(self, ctx, data)
-
-impl TextSource for FileStream:
-    fn read_chunk(max_bytes: Int) -> Bytes!:
-        return file_stream_read_bytes(self, max_bytes)
-
-    fn read_chunk_ctx(ctx: Context, max_bytes: Int) -> Bytes!BlockingError:
-        if ctx.is_cancelled():
-            fail context_blocking_error(ctx)
-        return blocking_bytes(self.read_chunk(max_bytes))
-
-impl TextTarget for FileStream:
-    fn write_all(data: String) -> Int!:
-        return write_all_file_stream(self, data)
-
-    fn write_all_ctx(ctx: Context, data: String) -> Int!BlockingError:
-        if ctx.is_cancelled():
-            fail context_blocking_error(ctx)
-        return blocking_count(self.write_all(data))
-
-impl TextSource for ProcessStdout:
-    fn read_chunk(max_bytes: Int) -> Bytes!:
-        return process_stdout_read_bytes(self, max_bytes)
-
-    fn read_chunk_ctx(ctx: Context, max_bytes: Int) -> Bytes!BlockingError:
-        return process_stdout_read_bytes_ctx(self, ctx, max_bytes)
-
-impl TextSource for ProcessStderr:
-    fn read_chunk(max_bytes: Int) -> Bytes!:
-        return process_stderr_read_bytes(self, max_bytes)
-
-    fn read_chunk_ctx(ctx: Context, max_bytes: Int) -> Bytes!BlockingError:
-        return process_stderr_read_bytes_ctx(self, ctx, max_bytes)
-
-impl TextTarget for ProcessStdin:
-    fn write_all(data: String) -> Int!:
-        return write_all_process_stdin(self, data)
-
-    fn write_all_ctx(ctx: Context, data: String) -> Int!BlockingError:
-        return write_all_process_stdin_ctx(self, ctx, data)
-
-impl ProcessStdin:
-    fn write(data: String) -> Int!:
-        return process_stdin_write(self, data)
-
-    fn write_ctx(ctx: Context, data: String) -> Int!BlockingError:
-        return process_stdin_write_ctx(self, ctx, data)
-
-    fn write_all(data: String) -> Int!:
-        return write_all_process_stdin(self, data)
-
-    fn write_all_ctx(ctx: Context, data: String) -> Int!BlockingError:
-        return write_all_process_stdin_ctx(self, ctx, data)
-
-    fn write_bytes(data: Bytes) -> Int!:
-        return process_stdin_write_bytes(self, data)
-
-    fn write_bytes_ctx(ctx: Context, data: Bytes) -> Int!BlockingError:
-        return process_stdin_write_bytes_ctx(self, ctx, data)
-
-    fn write_all_bytes(data: Bytes) -> Int!:
-        return write_all_bytes_to(self, data)
-
-    fn write_all_bytes_ctx(ctx: Context, data: Bytes) -> Int!BlockingError:
-        return write_all_process_stdin_bytes_ctx(self, ctx, data)
-
-    fn buffered_bytes() -> BufferedBytesWriter:
-        return buffered_bytes_writer(self, DEFAULT_CHUNK_SIZE)
-
-    fn buffered_bytes_chunked(chunk_size: Int) -> BufferedBytesWriter:
-        return buffered_bytes_writer(self, chunk_size)
-
-impl Writer for ProcessStdin:
-    fn write(data: String) -> Int!:
-        return process_stdin_write(self, data)
-
-impl Closer for ProcessStdin:
-    # close the write end of the child's stdin, so a child that reads to the
-    # end of its input (sort, wc) sees end of file. flush a buffered writer
-    # over it first. a later write fails, and a second close is a no-op.
-    fn close():
-        process_close_stdin(self.handle.id)
-
-impl BytesWriter for ProcessStdin:
-    fn write_bytes(data: Bytes) -> Int!:
-        return process_stdin_write_bytes(self, data)
-
-impl ProcessStdout:
-    fn read(max_bytes: Int) -> String!:
-        return process_stdout_read(self, max_bytes)
-
-    fn read_ctx(ctx: Context, max_bytes: Int) -> String!BlockingError:
-        return process_stdout_read_ctx(self, ctx, max_bytes)
-
-    fn read_all() -> String!:
-        return read_all_process_stdout(self)
-
-    fn read_all_ctx(ctx: Context) -> String!BlockingError:
-        return read_all_process_stdout_ctx(self, ctx)
-
-    fn read_all_chunked(chunk_size: Int) -> String!:
-        return read_all_process_stdout_chunked(self, chunk_size)
-
-    fn read_all_chunked_ctx(ctx: Context, chunk_size: Int) -> String!BlockingError:
-        return read_all_process_stdout_chunked_ctx(self, ctx, chunk_size)
-
-    fn read_bytes(max_bytes: Int) -> Bytes!:
-        return process_stdout_read_bytes(self, max_bytes)
-
-    fn read_bytes_ctx(ctx: Context, max_bytes: Int) -> Bytes!BlockingError:
-        return process_stdout_read_bytes_ctx(self, ctx, max_bytes)
-
-    fn read_exact_bytes(count: Int) -> Bytes!:
-        return read_exact_bytes_from(self, count)
-
-    fn read_exact_bytes_ctx(ctx: Context, count: Int) -> Bytes!BlockingError:
-        return read_exact_process_stdout_bytes_ctx(self, ctx, count)
-
-    fn read_all_bytes() -> Bytes!:
-        return read_all_bytes_from(self, DEFAULT_CHUNK_SIZE)
-
-    fn read_all_bytes_ctx(ctx: Context) -> Bytes!BlockingError:
-        return read_all_process_stdout_bytes_ctx(self, ctx)
-
-    fn read_all_bytes_chunked(chunk_size: Int) -> Bytes!:
-        return read_all_bytes_from(self, chunk_size)
-
-    fn read_all_bytes_chunked_ctx(ctx: Context, chunk_size: Int) -> Bytes!BlockingError:
-        return read_all_process_stdout_bytes_chunked_ctx(self, ctx, chunk_size)
-
-    fn buffered_bytes() -> BufferedBytesReader:
-        return buffered_bytes_reader(self, DEFAULT_CHUNK_SIZE)
-
-    fn buffered_bytes_chunked(chunk_size: Int) -> BufferedBytesReader:
-        return buffered_bytes_reader(self, chunk_size)
-
-    fn buffered() -> BufferedReader:
-        return buffered_reader(self, DEFAULT_CHUNK_SIZE)
-
-    fn buffered_chunked(chunk_size: Int) -> BufferedReader:
-        return buffered_reader(self, chunk_size)
-
-impl Reader for ProcessStdout:
-    fn read(max_bytes: Int) -> String!:
-        return process_stdout_read(self, max_bytes)
-
-impl BytesReader for ProcessStdout:
-    fn read_bytes(max_bytes: Int) -> Bytes!:
-        return process_stdout_read_bytes(self, max_bytes)
-
-impl ProcessStderr:
-    fn read(max_bytes: Int) -> String!:
-        return process_stderr_read(self, max_bytes)
-
-    fn read_ctx(ctx: Context, max_bytes: Int) -> String!BlockingError:
-        return process_stderr_read_ctx(self, ctx, max_bytes)
-
-    fn read_all() -> String!:
-        return read_all_process_stderr(self)
-
-    fn read_all_ctx(ctx: Context) -> String!BlockingError:
-        return read_all_process_stderr_ctx(self, ctx)
-
-    fn read_all_chunked(chunk_size: Int) -> String!:
-        return read_all_process_stderr_chunked(self, chunk_size)
-
-    fn read_all_chunked_ctx(ctx: Context, chunk_size: Int) -> String!BlockingError:
-        return read_all_process_stderr_chunked_ctx(self, ctx, chunk_size)
-
-    fn read_bytes(max_bytes: Int) -> Bytes!:
-        return process_stderr_read_bytes(self, max_bytes)
-
-    fn read_bytes_ctx(ctx: Context, max_bytes: Int) -> Bytes!BlockingError:
-        return process_stderr_read_bytes_ctx(self, ctx, max_bytes)
-
-    fn read_exact_bytes(count: Int) -> Bytes!:
-        return read_exact_bytes_from(self, count)
-
-    fn read_exact_bytes_ctx(ctx: Context, count: Int) -> Bytes!BlockingError:
-        return read_exact_process_stderr_bytes_ctx(self, ctx, count)
-
-    fn read_all_bytes() -> Bytes!:
-        return read_all_bytes_from(self, DEFAULT_CHUNK_SIZE)
-
-    fn read_all_bytes_ctx(ctx: Context) -> Bytes!BlockingError:
-        return read_all_process_stderr_bytes_ctx(self, ctx)
-
-    fn read_all_bytes_chunked(chunk_size: Int) -> Bytes!:
-        return read_all_bytes_from(self, chunk_size)
-
-    fn read_all_bytes_chunked_ctx(ctx: Context, chunk_size: Int) -> Bytes!BlockingError:
-        return read_all_process_stderr_bytes_chunked_ctx(self, ctx, chunk_size)
-
-    fn buffered_bytes() -> BufferedBytesReader:
-        return buffered_bytes_reader(self, DEFAULT_CHUNK_SIZE)
-
-    fn buffered_bytes_chunked(chunk_size: Int) -> BufferedBytesReader:
-        return buffered_bytes_reader(self, chunk_size)
-
-    fn buffered() -> BufferedReader:
-        return buffered_reader(self, DEFAULT_CHUNK_SIZE)
-
-    fn buffered_chunked(chunk_size: Int) -> BufferedReader:
-        return buffered_reader(self, chunk_size)
-
-impl Reader for ProcessStderr:
-    fn read(max_bytes: Int) -> String!:
-        return process_stderr_read(self, max_bytes)
-
-impl BytesReader for ProcessStderr:
-    fn read_bytes(max_bytes: Int) -> Bytes!:
-        return process_stderr_read_bytes(self, max_bytes)
-
-impl Process:
-    fn stdin() -> ProcessStdin:
-        return process_stdin(self)
-
-    fn stdout() -> ProcessStdout:
-        return process_stdout(self)
-
-    fn stderr() -> ProcessStderr:
-        return process_stderr(self)
-
-    fn wait() -> Int:
-        return wait_process(self)
-
-    fn kill() -> Bool:
-        return kill_process(self)
-
-    fn close():
-        close_process(self)
-
-impl Closer for Process:
-    fn close():
-        close_process(self)
-
-impl ProcessHandle:
-    # give back the runtime's entry for the child and close its pipes, which
-    # ends a read another task is parked in. a second close is a no-op: process
-    # ids are never reissued.
-    fn close():
-        process_close(self.id)
-
-# the child is closed when the last Process or pipe view naming it dies. this
-# is close(), so it does not wait for the child or kill it.
-impl Drop for ProcessHandle:
-    fn drop():
-        self.close()
 
 impl TcpStream:
     fn read(max_bytes: Int) -> String!:
-        return tcp_stream_read(self, max_bytes)
+        return decode_utf8(self.read_bytes(max_bytes)!)
 
     fn read_ctx(ctx: Context, max_bytes: Int) -> String!BlockingError:
-        return tcp_stream_read_ctx(self, ctx, max_bytes)
+        return text_ctx(self.read_bytes_ctx(ctx, max_bytes)!)
 
     fn read_all() -> String!:
-        return read_all_tcp_stream(self)
+        return decode_utf8(read_all_bytes(self)!)
 
     fn read_all_ctx(ctx: Context) -> String!BlockingError:
-        return read_all_tcp_stream_ctx(self, ctx)
+        return self.read_all_chunked_ctx(ctx, DEFAULT_CHUNK_SIZE)
 
     fn read_all_chunked(chunk_size: Int) -> String!:
-        return read_all_tcp_stream_chunked(self, chunk_size)
+        return decode_utf8(read_all_bytes_chunked(self, chunk_size)!)
 
     fn read_all_chunked_ctx(ctx: Context, chunk_size: Int) -> String!BlockingError:
-        return read_all_tcp_stream_chunked_ctx(self, ctx, chunk_size)
+        return text_ctx(read_all_bytes_ctx(self, ctx, chunk_size)!)
 
     fn read_bytes(max_bytes: Int) -> Bytes!:
         return tcp_stream_read_bytes(self, max_bytes)
 
-    fn read_bytes_ctx(ctx: Context, max_bytes: Int) -> Bytes!BlockingError:
-        return tcp_stream_read_bytes_ctx(self, ctx, max_bytes)
-
     fn read_exact_bytes(count: Int) -> Bytes!:
-        return read_exact_bytes_from(self, count)
+        return read_exact_bytes(self, count)
 
     fn read_exact_bytes_ctx(ctx: Context, count: Int) -> Bytes!BlockingError:
-        return read_exact_tcp_stream_bytes_ctx(self, ctx, count)
+        return read_exact_bytes_ctx(self, ctx, count)
 
     fn read_all_bytes() -> Bytes!:
-        return read_all_bytes_from(self, DEFAULT_CHUNK_SIZE)
+        return read_all_bytes(self)
 
     fn read_all_bytes_ctx(ctx: Context) -> Bytes!BlockingError:
-        return read_all_tcp_stream_bytes_ctx(self, ctx)
+        return read_all_bytes_ctx(self, ctx, DEFAULT_CHUNK_SIZE)
 
     fn read_all_bytes_chunked(chunk_size: Int) -> Bytes!:
-        return read_all_bytes_from(self, chunk_size)
+        return read_all_bytes_chunked(self, chunk_size)
 
     fn read_all_bytes_chunked_ctx(ctx: Context, chunk_size: Int) -> Bytes!BlockingError:
-        return read_all_tcp_stream_bytes_chunked_ctx(self, ctx, chunk_size)
+        return read_all_bytes_ctx(self, ctx, chunk_size)
 
     fn write(data: String) -> Int!:
-        return tcp_stream_write(self, data)
+        return tcp_stream_write_bytes(self, encode_utf8(data))
 
     fn write_ctx(ctx: Context, data: String) -> Int!BlockingError:
-        return tcp_stream_write_ctx(self, ctx, data)
-
-    fn write_all(data: String) -> Int!:
-        return write_all_tcp_stream(self, data)
-
-    fn write_all_ctx(ctx: Context, data: String) -> Int!BlockingError:
-        return write_all_tcp_stream_ctx(self, ctx, data)
+        return self.write_bytes_ctx(ctx, encode_utf8(data))!
 
     fn write_bytes(data: Bytes) -> Int!:
         return tcp_stream_write_bytes(self, data)
 
-    fn write_bytes_ctx(ctx: Context, data: Bytes) -> Int!BlockingError:
-        return tcp_stream_write_bytes_ctx(self, ctx, data)
+    fn write_all(data: String) -> Int!:
+        return write_all_bytes(self, encode_utf8(data))
+
+    fn write_all_ctx(ctx: Context, data: String) -> Int!BlockingError:
+        return write_all_bytes_ctx(self, ctx, encode_utf8(data))
 
     fn write_all_bytes(data: Bytes) -> Int!:
-        return write_all_bytes_to(self, data)
+        return write_all_bytes(self, data)
 
     fn write_all_bytes_ctx(ctx: Context, data: Bytes) -> Int!BlockingError:
-        return write_all_tcp_stream_bytes_ctx(self, ctx, data)
+        return write_all_bytes_ctx(self, ctx, data)
 
     fn buffered_bytes_reader() -> BufferedBytesReader:
         return buffered_bytes_reader(self, DEFAULT_CHUNK_SIZE)
@@ -2886,24 +2100,29 @@ impl TcpStream:
     fn set_timeout(ms: Int):
         tcp_stream_set_timeout(self, ms)
 
-    fn close():
-        tcp_stream_close(self)
-
 impl Reader for TcpStream:
     fn read(max_bytes: Int) -> String!:
-        return tcp_stream_read(self, max_bytes)
+        return decode_utf8(tcp_stream_read_bytes(self, max_bytes)!)
 
 impl BytesReader for TcpStream:
     fn read_bytes(max_bytes: Int) -> Bytes!:
         return tcp_stream_read_bytes(self, max_bytes)
 
+    fn read_bytes_ctx(ctx: Context, max_bytes: Int) -> Bytes!BlockingError:
+        wait_blocking(ctx, fn(most_ms: Int) => tcp_wait_readable(self.fd, most_ms) != 0)!
+        return as_blocking(tcp_stream_read_bytes(self, max_bytes))!
+
 impl Writer for TcpStream:
     fn write(data: String) -> Int!:
-        return tcp_stream_write(self, data)
+        return tcp_stream_write_bytes(self, encode_utf8(data))
 
 impl BytesWriter for TcpStream:
     fn write_bytes(data: Bytes) -> Int!:
         return tcp_stream_write_bytes(self, data)
+
+    fn write_bytes_ctx(ctx: Context, data: Bytes) -> Int!BlockingError:
+        wait_blocking(ctx, fn(most_ms: Int) => tcp_wait_writable(self.fd, most_ms) != 0)!
+        return as_blocking(tcp_stream_write_bytes(self, data))!
 
 impl Closer for TcpStream:
     fn close():
@@ -2923,13 +2142,13 @@ impl FileStream:
         return file_stream_read_bytes(self, max_bytes)
 
     fn read_exact_bytes(count: Int) -> Bytes!:
-        return read_exact_bytes_from(self, count)
+        return read_exact_bytes(self, count)
 
     fn read_all_bytes() -> Bytes!:
-        return read_all_bytes_from(self, DEFAULT_CHUNK_SIZE)
+        return read_all_bytes(self)
 
     fn read_all_bytes_chunked(chunk_size: Int) -> Bytes!:
-        return read_all_bytes_from(self, chunk_size)
+        return read_all_bytes_chunked(self, chunk_size)
 
     fn write(data: String) -> Int!:
         return file_stream_write(self, data)
@@ -2941,7 +2160,7 @@ impl FileStream:
         return file_stream_write_bytes(self, data)
 
     fn write_all_bytes(data: Bytes) -> Int!:
-        return write_all_bytes_to(self, data)
+        return write_all_bytes(self, data)
 
     fn write_n_bytes(data: Bytes, count: Int) -> Int!:
         return write_n_bytes(self, data, count)
@@ -3047,7 +2266,7 @@ pub fn std_err() -> StdErr:
 
 # Read all remaining raw bytes from standard input until EOF.
 pub fn read_stdin_bytes() -> Bytes!:
-    return read_all_bytes_from(std_in(), 65536)
+    return read_all_bytes_chunked(std_in(), 65536)
 
 # Read all remaining UTF-8 text from standard input until EOF.
 pub fn read_stdin_all() -> String!:
@@ -3074,7 +2293,7 @@ impl StdIn:
         return stdio_read_bytes(self.fd, max_bytes)
 
     fn read_all_bytes() -> Bytes!:
-        return read_all_bytes_from(self, 65536)
+        return read_all_bytes_chunked(self, 65536)
 
     fn read(max_bytes: Int) -> String!:
         return stdio_read_bytes(self.fd, max_bytes)!.to_string_utf8()
@@ -3202,8 +2421,8 @@ test "io buffered read_line_opt tells an empty line from the end":
     assert(blank.read_line_opt()! == none)
 
 test "io buffered string writers flush by chunk size":
-    out := string_buffer()
-    writer := out.buffered_chunked(5)
+    out := memory_writer()
+    writer := buffered_writer(out, 5)
 
     assert_eq(writer.write("hi")!, 2)
     assert_eq(out.string(), "")
@@ -3259,15 +2478,14 @@ test "io buffered text readers and writers deregister on close":
     buffered.close()
     source.close()
 
-    target := string_buffer()
-    writer := target.buffered_chunked(4)
+    target := memory_writer()
+    writer := buffered_writer(target, 4)
     writer.write("abcdef")!
     writer.flush()!
     writer.close()
     assert_eq(writer.write("zz")!, 0)
     writer.close()
     assert_eq(target.string(), "abcdef")
-    target.close()
 
 test "io string buffer counts and keeps every write":
     buf := string_buffer()
@@ -3413,7 +2631,7 @@ fn abandon_one_of_each(i: Int) -> Int!:
     buf.write("x")!
     cursor := bytes_reader(bytes.from_string_utf8("abc"))
     text := string_reader("one two").buffered()
-    out := string_buffer().buffered()
+    out := buffered_writer(memory_writer(), 0)
     out.write("unflushed")!
     raw := bytes_reader(bytes.from_string_utf8("raw")).buffered()
     target := memory_writer()
@@ -3449,12 +2667,12 @@ test "io close then drop, and a second close, are no-ops":
 
 # a buffered writer's destructor does not flush: what it held is lost, as it
 # is when close() runs first.
-fn abandon_writer(target: StringBuffer):
-    writer := target.buffered()
+fn abandon_writer(target: MemoryWriter):
+    writer := buffered_writer(target, 0)
     writer.write("never flushed") catch 0
 
 test "io a dropped buffered writer does not flush":
-    target := string_buffer()
+    target := memory_writer()
     abandon_writer(target)
     assert_eq(target.string(), "")
 
@@ -3473,8 +2691,8 @@ test "process stdio stream wrappers satisfy io interfaces":
     assert_eq(se.write("")!, 0)
     assert_eq(si.read_bytes(0)!.len(), 0)
     # verify interface dispatch works through generic BytesWriter helper
-    assert_eq(write_all_bytes_to(so, bytes.empty())!, 0)
-    assert_eq(write_all_bytes_to(se, bytes.empty())!, 0)
+    assert_eq(write_all_bytes(so, bytes.empty())!, 0)
+    assert_eq(write_all_bytes(se, bytes.empty())!, 0)
     # invalid fd reports a clean error instead of crashing
     bad := StdOut(-1)
     assert(bad.write_bytes(bytes.from_string_utf8("x")).is_err)
@@ -3505,8 +2723,7 @@ test "bounded read_until and read_head enforce cap on cached fast path and EOF":
     assert(is_read_until_limit_error(res3.err))
 
 test "buffered writers accumulate many small writes in linear time":
-    target_str := string_buffer()
-    defer target_str.close()
+    target_str := memory_writer()
     tw := buffered_writer(target_str, 65536)
     defer tw.close()
     for i in 0..4000:

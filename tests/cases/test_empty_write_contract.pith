@@ -13,6 +13,7 @@
 import std.bytes as bytes
 import std.fs as fs
 import std.io as io
+import std.os.process as process
 import std.net.tcp as tcp
 
 PATH := "/tmp/pith-test-empty-write-contract.txt"
@@ -100,23 +101,24 @@ fn sockets() -> Int!:
     return 0
 
 fn processes() -> Int!:
-    child := process_spawn("cat")!
-    show("process_write empty", process_write(child, ""))
-    show("process_write hi", process_write(child, "hi"))
-    show("process_write_bytes empty", process_write_bytes(child, bytes.empty()))
-    process_close(child)
-    show("process_write empty after close", process_write(child, ""))
-    show("process_write_bytes after close", process_write_bytes(child, bytes.from_string_utf8("x")))
+    child := process.start_shell("cat")!
+    input := child.stdin()
+    show("process_write empty", input.write(""))
+    show("process_write hi", input.write("hi"))
+    show("process_write_bytes empty", input.write_bytes(bytes.empty()))
+    child.close()
+    show("process_write empty after close", input.write(""))
+    show("process_write_bytes after close", input.write_bytes(bytes.from_string_utf8("x")))
 
     # a child that has exited has no reader on its stdin, so a write is EPIPE,
     # which used to kill this process with SIGPIPE when no socket had been
     # opened first. this runs before any socket is.
-    gone := process_spawn("true")!
-    process_wait(gone)
-    show("process_write empty to an exited child", process_write(gone, ""))
-    show("process_write to an exited child", process_write(gone, "x"))
-    show("process_write_bytes to an exited child", process_write_bytes(gone, bytes.from_string_utf8("x")))
-    process_close(gone)
+    gone := process.start_shell("true")!
+    gone.wait()
+    show("process_write empty to an exited child", gone.stdin().write(""))
+    show("process_write to an exited child", gone.stdin().write("x"))
+    show("process_write_bytes to an exited child", gone.stdin().write_bytes(bytes.from_string_utf8("x")))
+    gone.close()
     return 0
 
 # the std writers, each through its public api.
@@ -136,10 +138,10 @@ fn wrappers() -> Int!:
     show("FileStream.write_all empty", stream.write_all(""))
     stream.close()
 
-    child := io.spawn_process("cat")!
+    child := process.start_shell("cat")!
     stdin := child.stdin()
-    show("ProcessStdin.write empty", stdin.write(""))
-    show("ProcessStdin.write_bytes empty", stdin.write_bytes(bytes.empty()))
+    show("InputPipe.write empty", stdin.write(""))
+    show("InputPipe.write_bytes empty", stdin.write_bytes(bytes.empty()))
     child.close()
 
     listener := tcp_listen("127.0.0.1", PORT + 1)!

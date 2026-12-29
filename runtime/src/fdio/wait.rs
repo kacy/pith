@@ -471,9 +471,6 @@ pub(super) fn socket_timeout_ms(fd: i64, option: libc::c_int) -> i64 {
 /// per handle and cached after that. `pith_tcp_set_timeout` forgets the cached
 /// value, so the next wait reads the new one back.
 pub(super) fn cached_timeout_ms(guard: &Guard, read: bool, channel: Channel) -> i64 {
-    if !channel.is_socket() {
-        return channel.timeout_ms(guard.fd() as i64, read);
-    }
     let write = !read;
     if let Some(ms) = crate::fd_handle::cached_timeout(guard, write) {
         return ms;

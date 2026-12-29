@@ -1,0 +1,145 @@
+# how std.os.process finds a program, what the program gets, and what the pipes do once one
+# side has ended.
+
+import std.bytes as bytes
+import std.fs as fs
+import std.os.path as path
+import std.os.process as process
+
+fn shown(label: String, ran: process.Output!):
+    if ran.is_ok:
+        print("{label}: {ran.ok.status} [{ran.ok.stdout.trim()}] [{ran.ok.stderr.trim()}]")
+    else:
+        print("{label}: error [{ran.err}]")
+
+fn sh(text: String) -> process.Command:
+    return process.command("/bin/sh").args(["-c", text])
+
+fn text_with_nul() -> String!:
+    text := bytes.buffer()
+    for byte in [97, 0, 98]:
+        text.write_byte(byte)
+    return bytes.to_string_utf8(text.take_bytes())!
+
+fn add_tool(root: String, name: String, text: String, mode: String) -> Bool!:
+    file := path.join(root, name)
+    fs.write(file, text)!
+    exec("chmod {mode} {file}")
+    return true
+
+fn finding_programs(root: String) -> Bool!:
+    print("-- finding a program")
+    bin := path.join(root, "bin")
+    mkdir(bin)
+    add_tool(bin, "tool", "#!/bin/sh\ntest -f tool && echo here with $1 || echo elsewhere with $1\n", "755")!
+    add_tool(bin, "locked", "#!/bin/sh\necho hi\n", "644")!
+    shown("relative to its directory", process.command("./tool").arg("x").cwd(bin).output())
+    shown("PATH of the command", process.command("tool").env("PATH", "{bin}:/usr/bin:/bin").cwd(root).output())
+    shown("relative PATH", process.command("tool").env("PATH", "bin:/usr/bin:/bin").cwd(root).output())
+    shown("not in PATH", process.command("ls").env("PATH", bin).output())
+    shown("an empty PATH", process.command("tool").env("PATH", "").cwd(bin).output())
+    shown("not to be run", process.command("locked").env("PATH", bin).output())
+    shown("a directory", process.command("bin").env("PATH", root).output())
+    shown("nowhere", process.command("no-such-program").output())
+    shown("no name", process.command("").output())
+    shown("nowhere to run", process.command("echo").cwd("/no/such/directory").output())
+    return true
+
+fn refused() -> Bool!:
+    print("-- what no program can get")
+    nul := text_with_nul()!
+    shown("a NUL in an argument", process.command("echo").arg(nul).output())
+    shown("a NUL in a value", process.command("echo").env("PITH_X", nul).output())
+    shown("a NUL in the directory", process.command("echo").cwd(nul).output())
+    shown("a name with =", process.command("echo").env("A=B", "x").output())
+    return true
+
+# the files that this program got from the one that started it. a program that it starts gets
+# them too.
+fn inherited_files() -> List[String]:
+    return list_dir("/proc/self/fd").filter(fn(number: String) => file_exists("/proc/self/fd/{number}"))
+
+# the numbers in a listing, without the files that came from outside
+fn own_files(listing: String, inherited: List[String]) -> String:
+    standard := ["0", "1", "2"]
+    return listing.trim().split(" ").filter(fn(number: String) => standard.contains(number) or not inherited.contains(number)).join(" ")
+
+fn what_it_gets(inherited: List[String]) -> Bool!:
+    print("-- what a program gets")
+    shown("arguments", process.command("printf").args(["%s|", "a b", "", "c\"'"]).output())
+    shown("no input", sh("cat; echo end").output())
+    if not dir_exists("/proc/self/fd"):
+        # say what linux does
+        print("files: 0 [0 1 2] []")
+        print("signals: 0 [0000000000000000\n0000000000000000] []")
+        return true
+    # the pipes of one program aren't for another
+    other := sh("cat").start()!
+    files := sh("ls /proc/$$/fd | tr '\\n' ' '").output()!
+    print("files: {files.status} [{own_files(files.stdout, inherited)}] [{files.stderr}]")
+    other.close()
+    shown("signals", process.command("sed").args(["-n", "s/^Sig\\(Blk\\|Ign\\):.//p", "/proc/self/status"]).output())
+    return true
+
+fn after_the_end() -> Bool!:
+    print("-- after one side has ended")
+    child := sh("cat; echo done >&2; exit 4").start()!
+    print("write {child.stdin().write("hello")!}, running {child.try_wait() == none}")
+    child.stdin().close()
+    child.stdin().close()
+    print("write to closed input: {child.stdin().write("x").err}")
+    print("read [{child.stdout().read_all()!}] [{child.stderr().read_all()!.trim()}]")
+    print("wait {child.wait()} {child.wait()}, kill {child.kill()}")
+    child.close()
+    child.close()
+    print("closed: wait {child.wait()}, kill {child.kill()}, {child.stdout().read_bytes(4).err}")
+
+    killed := sh("exec sleep 100").start()!
+    print("kill {killed.kill()}, wait {killed.wait()}, signal {killed.signal().unwrap_or(-1)}")
+    return true
+
+fn read_all_of(child: process.Process, ready: Channel[Bool]) -> String:
+    ready.send(true)
+    data := child.stdout().read_bytes(100) catch reason:
+        return reason
+    return "{data.len()} bytes"
+
+fn a_waiting_reader() -> Bool!:
+    print("-- a task that waits for output")
+    ready := Channel[Bool](1)
+    killed := process.command("sleep").arg("100").start()!
+    first := spawn read_all_of(killed, ready)
+    ready.recv()
+    sleep(20)
+    killed.kill()
+    print("the program is ended: {await first}")
+    closed := process.command("sleep").arg("1").start()!
+    second := spawn read_all_of(closed, ready)
+    ready.recv()
+    sleep(20)
+    closed.close()
+    print("the pipe is closed: {await second}")
+    return true
+
+fn odd_ends(root: String) -> Bool!:
+    print("-- output that is not UTF-8, and a signal")
+    script := path.join(root, "raw")
+    fs.write(script, "printf 'a\\377b'\n")!
+    print("exec_output {exec_output("sh {script}")!.len()} bytes")
+    shown("output", process.command("sh").arg(script).output())
+    fs.write(script, "echo before; kill -15 $$\n")!
+    print("exec {exec("sh {script}")}, {exec_output("sh {script}").err}")
+    print("exec {exec("true")} {exec("false")} {exec(" sh  -c exit ")} {exec("no-such-program x")} {exec("")}")
+    return true
+
+fn main() -> Int!:
+    inherited := inherited_files()
+    root := fs.make_temp_dir("pith-process-start-")!
+    defer fs.remove_tree(root)
+    finding_programs(root)!
+    refused()!
+    what_it_gets(inherited)!
+    after_the_end()!
+    a_waiting_reader()!
+    odd_ends(root)!
+    return 0

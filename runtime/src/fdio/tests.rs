@@ -12,12 +12,6 @@ fn sock(fd: RawFd) -> Guard {
     fd_handle::acquire(handle, FdKind::Socket).expect("a fresh socket handle is live")
 }
 
-/// a hold on `fd` as a pipe handle.
-fn pipe_hold(fd: RawFd) -> Guard {
-    let handle = fd_handle::open(fd, FdKind::Pipe);
-    fd_handle::acquire(handle, FdKind::Pipe).expect("a fresh pipe handle is live")
-}
-
 /// a pipe pair, non-blocking on both ends so the would-block arms run.
 fn pipe() -> (RawFd, RawFd) {
     let mut fds = [0 as libc::c_int; 2];
@@ -73,24 +67,6 @@ fn socket_write_errno(fd: RawFd) -> i32 {
 }
 
 #[test]
-fn a_write_round_trips_to_the_read_end() {
-    let (read_end, write_end) = pipe();
-    assert_eq!(write_yielding(&pipe_hold(write_end), b"pith"), Ok(4));
-    assert_eq!(read_yielding(&pipe_hold(read_end), 16).unwrap(), b"pith");
-    close(read_end);
-    close(write_end);
-}
-
-#[test]
-fn a_closed_writer_reads_as_eof_not_an_error() {
-    let (read_end, write_end) = pipe();
-    close(write_end);
-    // Some(empty) is EOF; None would be an error, which this is not.
-    assert!(read_yielding(&pipe_hold(read_end), 16).unwrap().is_empty());
-    close(read_end);
-}
-
-#[test]
 fn a_bad_fd_reports_an_error_rather_than_eof() {
     assert_eq!(wait_ready(-1, true, 0), -1);
     assert_eq!(wait_ready_unguarded(-1, true, 0), -1);
@@ -133,13 +109,13 @@ fn a_wait_on_a_handle_closed_underneath_it_reports_an_error() {
 
 #[test]
 fn an_idle_fd_times_out_instead_of_reporting_ready() {
-    let (read_end, write_end) = pipe();
-    assert_eq!(wait_ready(read_end as i64, true, 0), 0);
+    let (a, b) = socket_pair();
+    assert_eq!(wait_ready(a as i64, true, 0), 0);
     // once there is something to read it reports ready.
-    assert_eq!(write_yielding(&pipe_hold(write_end), b"x"), Ok(1));
-    assert_eq!(wait_ready(read_end as i64, true, 0), 1);
-    close(read_end);
-    close(write_end);
+    assert_eq!(socket_write_yielding(&sock(b), b"x"), Ok(1));
+    assert_eq!(wait_ready(a as i64, true, 0), 1);
+    close(a);
+    close(b);
 }
 
 #[test]
@@ -171,14 +147,6 @@ fn a_socket_whose_peer_closed_reads_as_eof_not_an_error() {
 fn an_empty_write_succeeds_and_a_gone_reader_is_an_error() {
     let broken = Err("Broken pipe (os error 32)".to_string());
 
-    let (read_end, write_end) = pipe();
-    assert_eq!(write_yielding(&pipe_hold(write_end), b""), Ok(0));
-    close(read_end);
-    assert_eq!(write_yielding(&pipe_hold(write_end), b"x"), broken);
-    // with nothing asked for, the gone reader goes unnoticed.
-    assert_eq!(write_yielding(&pipe_hold(write_end), b""), Ok(0));
-    close(write_end);
-
     let (a, b) = socket_pair();
     assert_eq!(socket_write_yielding(&sock(a), b""), Ok(0));
     assert_eq!(socket_write_blocking(&sock(a), b""), Ok(0));
@@ -201,10 +169,6 @@ fn the_socket_syscalls_reject_a_file_and_a_pipe_with_enotsock() {
     let (read_end, write_end) = pipe();
     assert_eq!(socket_read_errno(read_end), libc::ENOTSOCK);
     assert_eq!(socket_write_errno(write_end), libc::ENOTSOCK);
-    // which is exactly why a child process's pipe keeps `Channel::Pipe`:
-    // the same two fds work fine through it.
-    assert_eq!(write_yielding(&pipe_hold(write_end), b"x"), Ok(1));
-    assert_eq!(read_yielding(&pipe_hold(read_end), 16).unwrap(), b"x");
     close(read_end);
     close(write_end);
 }
@@ -301,31 +265,13 @@ fn a_sub_millisecond_deadline_rounds_up_rather_than_to_no_wait_at_all() {
     close(b);
 }
 
-/// a pipe has no deadline to read (`SO_RCVTIMEO` is a socket option), so a
-/// child process's stdout waits for its writer.
-#[test]
-fn a_pipe_has_no_deadline_and_keeps_waiting_forever() {
-    let (read_end, write_end) = pipe();
-    assert_eq!(Channel::Pipe.timeout_ms(read_end as i64, true), -1);
-    assert_eq!(Channel::Pipe.timeout_ms(write_end as i64, false), -1);
-    // even on a descriptor that *is* a socket with a deadline set, the pipe
-    // channel does not go looking for one.
-    let (a, b) = socket_pair();
-    crate::network::pith_tcp_set_timeout(fd_handle::open(a, FdKind::Socket), 250);
-    assert_eq!(Channel::Pipe.timeout_ms(a as i64, true), -1);
-    close(a);
-    close(b);
-    close(read_end);
-    close(write_end);
-}
-
 fn send_byte_nosigpipe(fd: RawFd) -> isize {
     #[cfg(target_os = "linux")]
     let flags = libc::MSG_NOSIGNAL;
     #[cfg(not(target_os = "linux"))]
     let flags = 0;
     #[cfg(not(target_os = "linux"))]
-    crate::signals::ignore_sigpipe();
+    crate::signals::pith_ignore_sigpipe();
     // SAFETY: one byte from a static buffer to a socket this test owns.
     unsafe { libc::send(fd, b"x".as_ptr() as *const libc::c_void, 1, flags) }
 }

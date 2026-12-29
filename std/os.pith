@@ -5,17 +5,19 @@
 import std.c as c
 import std.env as env
 import std.os.path as path
+import std.runtime.environment as environment
+import std.runtime.fd as fd
 
 extern "c":
     fn uname(into: Pointer) -> Int32
 
 # return the current working directory.
 pub fn cwd() -> String:
-    return os_getcwd()
+    return fd.current_directory()
 
 # change the current working directory.
 pub fn chdir(next_dir: String) -> Bool:
-    return os_chdir(next_dir)
+    return fd.change_directory(next_dir)
 
 # return the name of the operating system as `uname` prints it, in lowercase:
 # "linux", "darwin" for macos, or the name of a bsd.
@@ -40,13 +42,13 @@ pub fn arch() -> String:
         "amd64" => "x86_64"
         _ => name
 
-# return the system temp directory.
+# return the directory for temporary files: TMPDIR, or /tmp when that isn't set.
 pub fn temp_dir() -> String:
-    return os_temp_dir()
+    return env.str_or("TMPDIR", "/tmp")
 
-# return the current user's home directory when available.
+# return the current user's home directory, or "" when HOME isn't set.
 pub fn home_dir() -> String:
-    return os_home_dir()
+    return env.str_or("HOME", "")
 
 # read an environment variable. returns none when the variable is not set.
 # answers from what this program set, and from the environment it was started
@@ -56,19 +58,18 @@ pub fn get_env(name: String) -> String?:
 
 # set an environment variable for this program and the processes it spawns.
 #
-# this records the value in the runtime rather than calling libc's `setenv`,
-# which is not safe to call once a process has more than one thread. `get_env`
-# and a child process see it; a c library reading the real environment inside
-# this process does not. see docs/limitations.md.
+# this doesn't call C's `setenv`, which is not safe once a process has more than
+# one thread. `get_env` and a child process see the value; a C library reading the
+# environment inside this process does not. see docs/limitations.md.
 pub fn set_env(name: String, value: String) -> Bool:
-    return os_set_env(name, value)
+    return environment.change(name, value)
 
 # remove an environment variable for this program and the processes it spawns.
 #
 # the counterpart to `set_env`, with the same reach: the name reads back as
 # none here and is absent from a child's environment.
 pub fn unset_env(name: String) -> Bool:
-    return os_unset_env(name)
+    return environment.change(name, none)
 
 # search PATH for an executable.
 pub fn which(program: String) -> String:

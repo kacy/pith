@@ -1,0 +1,148 @@
+# std.runtime.environment: the environment variables as the program sees them. the compiler
+# adds this module to a program that calls `env` or `env_opt`.
+#
+# C's `setenv` moves the variables in memory while other threads may be reading them, so
+# nothing here calls it. what the program changes is kept in a table, and a program that it
+# starts gets the variables with those changes. a C library in this process doesn't see them.
+
+import std.c as c
+
+extern "c":
+    fn getenv(name: String) -> Pointer
+    fn strncmp(one: Pointer, other: String, count: Int) -> Int32
+
+extern "pith":
+    fn pith_environment() -> Pointer
+
+# the variables that the program changed, with `none` for one that it removed
+struct Changes:
+    guard mu:
+        values: Map[String, String?]
+
+CHANGES := Changes({})
+
+# the size of an address
+WORD := 8
+
+EQUALS := 61
+
+## whether a variable can have this name.
+pub fn is_name(name: String) -> Bool:
+    return name != "" and not name.contains("=") and not c.has_nul(name)
+
+## a variable's value, or none when it isn't set or isn't UTF-8.
+pub fn env_opt(name: String) -> String?:
+    if not is_name(name):
+        return none
+    locked CHANGES.mu:
+        if CHANGES.values.contains_key(name):
+            return CHANGES.values[name]
+    value := unsafe getenv(name)
+    if value.is_null():
+        return none
+    text := unsafe c.text(value)
+    return if text.is_ok: text.ok else: none
+
+## a variable's value, or "" when it isn't set.
+pub fn env(name: String) -> String:
+    return env_opt(name).unwrap_or("")
+
+## give a variable a value, or remove it with `none`. returns whether it can have that name
+## and value.
+pub fn change(name: String, value: String?) -> Bool:
+    if not is_name(name) or c.has_nul(value.unwrap_or("")):
+        return false
+    locked CHANGES.mu:
+        CHANGES.values[name] = value
+    return true
+
+## the variables of a program that this one starts, as C takes them: the address of each
+## `NAME=value`, and null after the last.
+pub struct Variables:
+    changed: List[String]
+    addresses: c.Buffer
+
+impl Variables:
+    ## where the addresses start. it is valid while the value is.
+    fn pointer() -> Pointer:
+        return self.addresses.pointer()
+
+# whether an entry `NAME=value` is for this variable
+unsafe fn is_for(entry: Pointer, name: String) -> Bool:
+    return strncmp(entry, name, name.len()) == 0 and entry.load[UInt8](name.len()).to_int() == EQUALS
+
+unsafe fn is_for_one_of(entry: Pointer, names: List[String]) -> Bool:
+    for name in names:
+        if is_for(entry, name):
+            return true
+    return false
+
+# the addresses of the entries that this program got, but for those that were changed
+fn unchanged(changes: Map[String, String?]) -> List[Pointer]:
+    names := changes.keys()
+    mut kept: List[Pointer] := []
+    inherited := unsafe pith_environment()
+    mut at := 0
+    while not inherited.is_null():
+        entry := unsafe inherited.load[Pointer](at * WORD)
+        if entry.is_null():
+            return kept
+        at += 1
+        if not (unsafe is_for_one_of(entry, names)):
+            kept.push(entry)
+    return kept
+
+## this program's variables, with these changed as well.
+pub fn variables(more: Map[String, String]) -> Variables!:
+    mut changes: Map[String, String?] := {}
+    locked CHANGES.mu:
+        changes = CHANGES.values.copy()
+    for name, value in more:
+        changes[name] = value
+    mut changed: List[String] := []
+    for name, value in changes:
+        if let text = value:
+            changed.push("{name}={text}")
+    kept := unchanged(changes)
+    addresses := c.buffer((kept.len() + changed.len() + 1) * WORD)!
+    for entry, at in kept:
+        unsafe addresses.pointer().store[Pointer](entry, at * WORD)
+    for text, at in changed:
+        unsafe addresses.pointer().store[Pointer](text.pointer(), (kept.len() + at) * WORD)
+    return Variables(changed, addresses)
+
+# the entries with this name that a program would get
+fn given(name: String, more: Map[String, String]) -> List[String]!:
+    all := variables(more)!
+    mut found: List[String] := []
+    mut at := 0
+    while true:
+        entry := unsafe all.pointer().load[Pointer](at * WORD)
+        if entry.is_null():
+            return found
+        if unsafe is_for(entry, name):
+            found.push((unsafe c.text(entry))!)
+        at += 1
+    return found
+
+test "a change is seen, and nothing else is":
+    name := "PITH_ENVIRONMENT_TEST"
+    assert(env_opt(name) == none)
+    assert(change(name, "one"))
+    assert_eq(env(name), "one")
+    assert_eq(given(name, {})!, ["{name}=one"])
+    assert_eq(given(name, {name: "two"})!, ["{name}=two"])
+    assert(change(name, none))
+    assert(env_opt(name) == none)
+    assert(given(name, {})!.is_empty())
+    assert_eq(given(name, {name: ""})!, ["{name}="])
+
+test "a program gets the other variables as they are":
+    path := env("PATH")
+    assert_eq(given("PATH", {"PAT": "x", "PATH_": "y"})!, ["PATH={path}"])
+    assert_eq(given("PATH", {"PATH": "x"})!, ["PATH=x"])
+
+test "a name can't be empty, and has no equals sign":
+    assert(not change("", "x"))
+    assert(not change("A=B", "x"))
+    assert(env_opt("A=B") == none)

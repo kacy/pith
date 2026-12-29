@@ -11,6 +11,7 @@ from checker import c_get_expr_type, c_pattern_range_const, c_pattern_type
 from types import get_type_info, get_type_name
 from ir_builder import ir_emit, ir_label, ir_new_temp_name, ir_reg
 from ir_state import IrEmitHooks, ir_var_regs, ir_var_types, ir_current_func_return_kind, ir_untracked_rc_binds, ir_borrowed_pat_binds, ir_kinded_rc_binds, ir_last_was_ret, ir_boxed_enums, ir_enum_payload_kinds, ir_is_decl_tparam, ir_struct_field_index_lookup, ir_struct_names, ir_match_subject_tid, ir_match_pin_slot, ir_match_pin_slot_kind, ir_match_enter, ir_match_leave, ir_match_hoisted_tag_subj, ir_match_hoisted_tag_reg
+from ir_count_marks import ir_emit_holds_mark
 from ir_types import ir_rc_kind, ir_struct_base_name, ir_sync_type_hint, ir_checked_type, ir_type_from_tid
 from ir_primitives import ir_emit_call2, ir_emit_label, ir_emit_bool_literal, ir_emit_float_literal, ir_emit_int_literal, ir_emit_int_literal_text, ir_emit_string_literal, ir_optional_flag_field, ir_optional_value_field, ir_rc_retain_reg, ir_rc_release_reg, ir_kinded_code, ir_kinded_rebind
 
@@ -764,6 +765,7 @@ fn ir_emit_pattern_bindings(pat_idx: Int, subj_r: Int, subj_type: String, counte
                 if i < kinds.len():
                     kind = kinds[i]
                 slot_r := ir_emit_pattern_slot(pat.kind, value_r, i, kinds, sub.value)
+                ir_emit_holds_mark(slot_r, c_pattern_type(sub_idx))
                 ir_bind_owned_rc_payload(sub.value, slot_r, kind)
                 ir_var_regs.insert(sub.value, slot_r)
                 if kind != "unknown":

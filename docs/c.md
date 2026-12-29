@@ -157,6 +157,31 @@ seconds are at the start of it. To read more than the first field, declare the s
 `T` is an integer type, `Float`, `Float32`, `Bool`, `Pointer`, or a struct from an
 `extern` block. You can leave out an offset of 0.
 
+## Give C a list of texts
+
+Some C functions take a list of strings that ends with a null pointer. `c.text_list(texts)`
+makes one, and frees it when nothing uses it any more. It fails if a text has a NUL byte,
+because C would take the text to end there:
+
+```pith
+import std.c as c
+
+extern "c":
+    fn execvp(program: String, arguments: Pointer) -> Int32
+
+# run another program in place of this one. it only returns if that fails.
+fn become(program: String, arguments: List[String]) -> Bool!:
+    mut words := [program]
+    words.extend(arguments)
+    list := c.text_list(words)!
+    unsafe execvp(program, list.pointer())
+    fail c.error_text(c.errno())
+
+fn main() -> Int!:
+    become("echo", ["hello"])!
+    return 0
+```
+
 ## Use a C struct
 
 Put the struct in an `extern` block, with its fields in the order that the C header has

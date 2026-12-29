@@ -1,0 +1,343 @@
+# std.runtime.process: programs that this one starts, for std.io and std.os.process. the
+# compiler adds this module to a program that calls `exec` or `exec_output`.
+
+import std.bytes as bytes
+import std.c as c
+import std.os.path as paths
+import std.runtime.environment as environment
+import std.runtime.fd as fd
+import std.runtime.pipe as pipe
+
+extern "c":
+    # it returns once the new program runs, or can't
+    blocking fn posix_spawn(child: Pointer, path: String, actions: Pointer, settings: Pointer, arguments: Pointer, variables: Pointer) -> Int32
+    fn posix_spawn_file_actions_init(actions: Pointer) -> Int32
+    fn posix_spawn_file_actions_adddup2(actions: Pointer, file: Int32, place: Int32) -> Int32
+    fn posix_spawn_file_actions_addopen(actions: Pointer, place: Int32, path: String, flags: Int32, permissions: UInt32) -> Int32
+    fn posix_spawn_file_actions_addchdir_np(actions: Pointer, path: String) -> Int32
+    fn posix_spawn_file_actions_destroy(actions: Pointer) -> Int32
+    fn posix_spawnattr_init(settings: Pointer) -> Int32
+    fn posix_spawnattr_setflags(settings: Pointer, flags: Int32) -> Int32
+    fn posix_spawnattr_setsigdefault(settings: Pointer, signals: Pointer) -> Int32
+    fn posix_spawnattr_setsigmask(settings: Pointer, signals: Pointer) -> Int32
+    fn posix_spawnattr_destroy(settings: Pointer) -> Int32
+    fn sigemptyset(signals: Pointer) -> Int32
+    fn sigaddset(signals: Pointer, signal: Int32) -> Int32
+    fn access(path: String, mode: Int32) -> Int32
+    fn waitpid(child: Int32, status: Pointer, options: Int32) -> Int32
+    fn kill(child: Int32, signal: Int32) -> Int32
+
+extern "pith":
+    fn pith_ignore_sigpipe()
+
+# these numbers are the same on every system
+SIGKILL := 9
+SIGPIPE := 13
+ENOENT := 2
+EACCES := 13
+CAN_RUN := 1
+WITHOUT_WAITING := 1
+SET_DEFAULT_SIGNALS := 4
+SET_BLOCKED_SIGNALS := 8
+
+# more room than any system needs for what `posix_spawn` takes, and for a set of signals
+SPAWN_ROOM := 1024
+SIGNALS_ROOM := 256
+
+# where to look for a program when there is no PATH
+DEFAULT_PATH := "/bin:/usr/bin"
+
+SHELL := "/bin/sh"
+
+## a child's status is its exit code, or this and the number of the signal that ended it, or
+## one of the numbers below 0.
+pub ENDED_BY_SIGNAL := 256
+RUNNING := -1
+LOST := -2
+
+# how long to wait between two looks at a child, where the system can't tell when it ends
+LOOK_EVERY_MS := 2
+
+## what a child's input, output and errors are.
+pub enum Streams:
+    ## pipes to this program
+    Piped
+    ## this program's own
+    Shared
+    ## no input, and pipes for what it prints
+    Collected
+
+## a program that this one started. tasks can share it.
+pub struct Child:
+    number: Int
+    ## this program's ends of the pipes, if there are any
+    pub input: pipe.Pipe?
+    pub output: pipe.Pipe?
+    pub errors: pipe.Pipe?
+    guard mu:
+        status: Int
+
+# the children that were closed while they ran. one that has ended keeps its number until
+# this program asks for its status, so each start and each close asks for theirs.
+struct Unattended:
+    guard mu:
+        children: List[Int]
+
+UNATTENDED := Unattended([])
+
+# the status of a child. once it has ended, that can be asked only once, and its number may
+# belong to another program afterwards.
+fn ask(child: Int) -> Int:
+    room := c.buffer(8) catch:
+        return RUNNING
+    found := (unsafe waitpid(Int32(child), room.pointer(), Int32(WITHOUT_WAITING))).to_int()
+    if found != child:
+        return if found == 0: RUNNING else: LOST
+    status := (unsafe room.pointer().load[Int32]()).to_int()
+    signal := bit_and(status, 127)
+    return if signal == 0: bit_and(status / 256, 255) else: ENDED_BY_SIGNAL + signal
+
+fn ask_unattended():
+    locked UNATTENDED.mu:
+        mut running: List[Int] := []
+        for child in UNATTENDED.children:
+            if ask(child) == RUNNING:
+                running.push(child)
+        UNATTENDED.children = running
+
+## a status as a shell has it: the exit code, or 128 and the number of the signal that ended
+## the program. it's -1 for a child that is running or that was closed while it was.
+pub fn shell_status(status: Int) -> Int:
+    return if status >= ENDED_BY_SIGNAL: status - ENDED_BY_SIGNAL + 128 else: max(status, -1)
+
+impl Drop for Child:
+    fn drop():
+        self.close()
+
+impl Child:
+    fn update() -> Int holding self.mu:
+        if self.status == RUNNING:
+            self.status = ask(self.number)
+        return self.status
+
+    ## how the child is doing: a number below 0 while it runs and once it was closed while it
+    ## did, its exit code, or `ENDED_BY_SIGNAL` and the number of the signal that ended it.
+    fn look() -> Int:
+        locked self.mu:
+            return self.update()
+
+    ## wait until the child has ended or was closed, but for at most `most_ms`, or without a
+    ## limit when that is below 0. returns whether it has. where the system can't tell when a
+    ## child ends, that can be false before the time is up.
+    fn ended(most_ms: Int) -> Bool:
+        mut end: pipe.Pipe? := none
+        locked self.mu:
+            if self.update() != RUNNING:
+                return true
+            # the number still is the child's, as only `update` gives it up
+            end = pipe.end_of_child(self.number)
+        if let has_end = end:
+            has_end.ready(true, most_ms)
+        elif most_ms > 0:
+            sleep(min(most_ms, LOOK_EVERY_MS))
+        return self.look() != RUNNING
+
+    ## wait until the child has ended. returns its `shell_status`.
+    fn wait() -> Int:
+        while not self.ended(-1):
+            sleep(LOOK_EVERY_MS)
+        return shell_status(self.look())
+
+    ## end the child. returns false when that can't be done, as for one that was closed.
+    fn kill() -> Bool:
+        locked self.mu:
+            if self.status == RUNNING:
+                return unsafe kill(Int32(self.number), Int32(SIGKILL)) == 0
+            return self.status != LOST
+
+    ## close the pipes, which ends the calls that wait for them, and forget the child if it
+    ## still runs. it can go on running.
+    fn close():
+        locked self.mu:
+            if self.update() == RUNNING:
+                locked UNATTENDED.mu:
+                    UNATTENDED.children.push(self.number)
+                self.status = LOST
+        for end in [self.input, self.output, self.errors]:
+            if let open = end:
+                open.close()
+        ask_unattended()
+
+    ## write some of these bytes to the child's input. returns how many.
+    fn write(data: Bytes) -> Int!:
+        if let input = self.input:
+            return input.write(data) catch reason:
+                fail "write failed: {reason}"
+        fail "write failed: the child has no pipe for its input"
+
+    ## close the child's input, which then ends for it.
+    fn close_input():
+        if let input = self.input:
+            input.close()
+
+## read some of what a child printed, or none once nothing more can come. one that has no
+## pipe for this printed nothing.
+pub fn read(end: pipe.Pipe?, max_bytes: Int) -> Bytes!:
+    if let open = end:
+        return open.read(max_bytes) catch reason:
+            fail "read failed: {reason}"
+    return bytes.empty()
+
+# what `posix_spawn` does to a new program before that runs
+struct Setup:
+    actions: c.Buffer
+    settings: c.Buffer
+
+impl Drop for Setup:
+    fn drop():
+        unsafe:
+            posix_spawn_file_actions_destroy(self.actions.pointer())
+            posix_spawnattr_destroy(self.settings.pointer())
+
+fn check(code: Int32) -> Bool!:
+    if code != 0:
+        fail fd.error_text(code.to_int())
+    return true
+
+# a new program blocks no signals, and ends when it writes to a pipe that nothing reads. this
+# one may do neither.
+fn new_setup() -> Setup!:
+    setup := Setup(c.buffer(SPAWN_ROOM)!, c.buffer(SPAWN_ROOM)!)
+    signals := c.buffer(SIGNALS_ROOM)!
+    settings := setup.settings.pointer()
+    unsafe:
+        check(posix_spawn_file_actions_init(setup.actions.pointer()))!
+        check(posix_spawnattr_init(settings))!
+        sigemptyset(signals.pointer())
+        check(posix_spawnattr_setsigmask(settings, signals.pointer()))!
+        sigaddset(signals.pointer(), Int32(SIGPIPE))
+        check(posix_spawnattr_setsigdefault(settings, signals.pointer()))!
+        check(posix_spawnattr_setflags(settings, Int32(SET_DEFAULT_SIGNALS + SET_BLOCKED_SIGNALS)))!
+    return setup
+
+# a path as this program sees it, when a new one sees it from the directory it starts in
+fn seen_from(directory: String, path: String) -> String:
+    return if directory == "" or paths.is_abs(path): path else: paths.join(directory, path)
+
+# where a program is. a name without a slash is looked for in the directories of `search`,
+# and an empty one among those is skipped.
+fn find(program: String, directory: String, search: String) -> String!:
+    if program.contains("/"):
+        return seen_from(directory, program)
+    mut code := ENOENT
+    for place in search.split(":"):
+        path := seen_from(directory, paths.join(place, program))
+        if fd.is_regular(path) and (unsafe access(path, Int32(CAN_RUN))) == 0:
+            return path
+        if fd.path_info(path, fd.SIZE) >= 0:
+            code = EACCES
+    fail fd.error_text(code)
+
+## start a program in a directory, or in this one's for "", with these variables set as well.
+pub fn start(program: String, arguments: List[String], directory: String, variables: Map[String, String], streams: Streams) -> Child!:
+    if program == "":
+        fail "no program named"
+    for name, value in variables:
+        if not environment.is_name(name) or c.has_nul(value):
+            fail "invalid environment variable \"{name}\""
+    mut texts := [program]
+    texts.extend(arguments)
+    argument_list := c.text_list(texts)!
+    environment_list := environment.variables(variables)!
+    setup := new_setup()!
+    actions := setup.actions.pointer()
+
+    # an absolute path, since a relative one that is reached after a change of directory
+    # confuses macos
+    mut place := ""
+    if directory != "":
+        if c.has_nul(directory):
+            fail "the directory has a NUL byte"
+        place = seen_from(fd.current_directory(), directory)
+        if not fd.is_directory(place):
+            fail "{directory} isn't a directory"
+        check(unsafe posix_spawn_file_actions_addchdir_np(actions, place))!
+    search := variables.get("PATH").unwrap_or(environment.env_opt("PATH").unwrap_or(DEFAULT_PATH))
+    path := find(program, place, search)!
+
+    # the program's ends, which this one closes once the program has them
+    mut theirs: List[fd.OpenFile] := []
+    mut ours: List[pipe.Pipe?] := [none, none, none]
+    for number in 0..3:
+        if streams == Streams.Collected and number == 0:
+            check(unsafe posix_spawn_file_actions_addopen(actions, 0, "/dev/null", 0, 0))!
+        elif streams != Streams.Shared:
+            ends := pipe.open(number != 0)!
+            ours[number] = ends.0
+            theirs.push(ends.1)
+            check(unsafe posix_spawn_file_actions_adddup2(actions, Int32(ends.1.number), Int32(number)))!
+
+    unsafe pith_ignore_sigpipe()
+    ask_unattended()
+    child := c.buffer(8)!
+    check(unsafe posix_spawn(child.pointer(), path, actions, setup.settings.pointer(), argument_list.pointer(), environment_list.pointer()))!
+    return Child((unsafe child.pointer().load[Int32]()).to_int(), ours[0], ours[1], ours[2], RUNNING)
+
+## start a shell that runs a command, with pipes to this program.
+pub fn start_shell(command: String) -> Child!:
+    return start(SHELL, ["-lc", command], "", {}, Streams.Piped) catch reason:
+        fail failure("could not start", SHELL, reason)
+
+## the error of an action on a program. it leaves the arguments out, as they can hold a
+## password.
+pub fn failure(action: String, program: String, reason: String) -> String:
+    return "{action} {if program == "": "\"\"" else: program}: {reason}"
+
+## what a program printed, and its status as `Child.look` has it.
+pub struct Output:
+    pub status: Int
+    pub output: Bytes
+    pub errors: Bytes
+
+## read all that a child goes on to print.
+pub fn rest_of(end: pipe.Pipe?) -> Bytes!:
+    if let open = end:
+        return open.read_rest()!
+    return bytes.empty()
+
+## run a program that gets no input, until it has ended.
+pub fn run(program: String, arguments: List[String], directory: String, variables: Map[String, String]) -> Output!:
+    child := start(program, arguments, directory, variables, Streams.Collected)!
+    # both at the same time, as the program waits when nothing reads one of them. the
+    # sharing checks don't look at tasks of std.runtime, so this one may only touch the pipe.
+    errors := spawn rest_of(child.errors)
+    output := rest_of(child.output)
+    printed_errors := await errors
+    child.wait()
+    return Output(child.look(), output!, printed_errors!)
+
+# the words of a command that no shell sees
+fn words(command: String) -> List[String]:
+    return command.replace("\t", " ").replace("\n", " ").split(" ")
+
+## run a command on this program's own input and output. returns its `shell_status`, or -1
+## when it can't be started.
+pub fn exec(command: String) -> Int:
+    parts := words(command)
+    if parts.is_empty():
+        return -1
+    child := start(parts[0], parts.slice(1, parts.len()), "", {}, Streams.Shared) catch:
+        return -1
+    return child.wait()
+
+## run a command and return what it printed. fails when the command can't be started or a
+## signal ended it.
+pub fn exec_output(command: String) -> String!:
+    parts := words(command)
+    if parts.is_empty():
+        fail failure("exec_output failed:", "", "no program named")
+    ran := run(parts[0], parts.slice(1, parts.len()), "", {}) catch reason:
+        fail failure("exec_output failed:", parts[0], reason)
+    if ran.status >= ENDED_BY_SIGNAL:
+        fail failure("exec_output failed:", parts[0], "ended by signal {ran.status - ENDED_BY_SIGNAL}")
+    return bytes.to_string_lossy(ran.output)

@@ -277,26 +277,16 @@ byte_buffer_len|-|-|-|
 byte_buffer_get|-,-|-|-|
 byte_buffer_set|-,-,-|-|-|
 byte_buffer_clear|-|-|-|
-os_getcwd||own|-|fresh string or null
 os_pid||-|-|
 os_errno||-|-|
 signal_notify|-|-|-|
 signal_wait|-|-|-|
 signal_raise|-|-|-|
-os_chdir|b|-|-|
-os_temp_dir||own|-|fresh string or null
-os_home_dir||own|-|fresh string or null
-os_set_env|b,b|-|-|the overlay copies name and value into Rust Strings
-os_unset_env|b|-|-|
-os_cert_roots_pem||own|crypto.rs:582|fresh string, or the static empty string (release is a no-op)
 exit|-|-|-|
 sleep|-|-|-|
 time||-|-|
 time_nanos||-|-|
-env|b|own|-|fresh string (empty string is also freshly allocated)
-env_opt|b|own|host_fs/env.rs:31|fresh 2-slot Some box (optional_tuple, runtime_core/) holding a fresh string in field 1, or 0 for none. The box has no dtor set, so releasing the box alone does not release the inner string
 input||own|-|fresh C string via pith_copy_bytes_to_cstring; null on read failure
-exec|b|-|-|command string borrowed via cstr_str; returns exit code
 random_float||-|-|F64
 random_seed|-|-|-|
 random_int|-,-|-|-|
@@ -381,10 +371,6 @@ info|b|-|-|
 warn|b|-|-|
 pith_spawn|c|-|concurrency/task.rs:233|the task owns the closure's count and releases it when the body returns (os thread concurrency/task.rs; green green/run.rs); result is a task handle (slab id, not counted); closure 0 returns 0 with nothing taken
 pith_await|-|own|concurrency/task.rs:359|task handle not counted; the result carries the task body's count on whatever it returned and is handed to the first awaiter only (green: green/mod.rs); a second or stale await returns 0. Counted only if the task's T is a counted kind; a detached task's result is never released
-process_spawn|b|pair:-|-|ok payload is a process registry id (not counted); err payload is an owned fresh string
-process_spawn_argv|b,b,b,b,b,-|pair:-|-|strings and lists only read; ok payload is a process registry id; err payload is an owned fresh string
-process_output_argv|b,b,b,b,b|pair:-|-|strings and lists only read; ok payload is a ProcessOutput registry id; err payload is an owned fresh string
-exec_output|b|pair:own|-|ok payload is a fresh string; err payload is an owned fresh string
 fnv1a|b|-|-|
 pith_cstring_index_of|b,b|-|-|
 pith_cstring_index_of_from|b,b,-|-|-|
@@ -403,12 +389,6 @@ list_sort_floats_copy|b|own|-|as list_sort_copy, then sorted as f64 bits
 list_sort_uints_copy|b|own|-|as list_sort_copy, then sorted as u64
 list_slice_copy|b,-,-|own|collections/list/sort_slice.rs:129|forwards to pith_list_slice: fresh list with the source's tag, elements pushed with retain when the tag is counted
 second|b,b|borrow:1|runtime_core/mod.rs:100|returns b unchanged with no retain; a is ignored. Counted only if the caller passes counted values
-process_read|-,-|own|process/io.rs:100|fresh C string; empty-string literal on EOF (release is a no-op); null on failure
-process_read_err|-,-|own|process/io.rs:110|fresh C string; empty literal on EOF; null on failure
-process_write|-,b|pair:-|process/io.rs:123|data string borrowed via cstr_bytes. ok payload is a byte count (not counted); error payload is an owned fresh string (ffi_util.rs)
-process_read_bytes|-,-|own|process/io.rs:105|fresh Bytes; empty Bytes on EOF; 0 on failure
-process_read_err_bytes|-,-|own|process/io.rs:115|fresh Bytes; empty Bytes on EOF; 0 on failure
-process_write_bytes|-,b|pair:-|process/io.rs:130|data Bytes borrowed via pith_bytes_ref. ok payload is a byte count (not counted); error payload is an owned fresh string (ffi_util.rs)
 tcp_listen|b,-|pair:-|-|ok payload is an uncounted socket handle; err payload is an owned fresh string
 tcp_connect|b,-|pair:-|-|ok payload is an uncounted socket handle; err payload is an owned fresh string
 tcp_accept|-|-|-|uncounted socket handles
@@ -458,15 +438,6 @@ pith_cstring_last_index_of|b,b|-|-|
 pith_cstring_index_of_any|b,b|-|-|
 pith_cstring_index_of_any_from|b,b,-|-|-|
 pith_cstring_index_of_multi_from|b,b,-|-|strings/multi_search.rs|reads haystack CString and List[String] needles only; returns leftmost byte offset or -1
-process_status|-|-|-|
-process_wait|-|-|-|
-process_kill|-|-|-|
-process_close|-|-|-|
-process_close_stdin|-|-|-|
-process_output_status|-|-|-|
-process_output_stdout|-|own|process/spawn.rs:193|fresh copy via pith_strdup_string; null for an unknown handle
-process_output_stderr|-|own|process/spawn.rs:205|fresh copy via pith_strdup_string; null for an unknown handle
-process_output_close|-|-|-|
 tcp_read2|-,-|own|-|fresh string or null
 pith_struct_alloc|-|own|-|fresh struct, strong 1; returns 0 for num_fields <= 0
 pith_unit_variant|-|own|runtime_core/unit_variant.rs:61|a constant that counts leave alone, or a fresh struct for a tag past the table; a release is right for both

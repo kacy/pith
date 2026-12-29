@@ -131,7 +131,6 @@ pub mod netpoll;
 pub mod netpoll;
 pub mod network;
 pub mod platform;
-pub mod process;
 pub mod signals;
 pub mod terminal;
 
@@ -152,9 +151,7 @@ mod loom_models;
 
 // Companion module aliases kept for clean intra-crate paths.
 pub use concurrency::blocking;
-pub use host_fs::env_overlay;
 pub use network::dns;
-pub use process::io as process_io;
 pub use strings::substring;
 
 // Crate-root FFI re-exports used by codegen, tests, and fuzz targets.
@@ -176,7 +173,6 @@ pub use host_fs::*;
 pub use network::*;
 pub use perf::*;
 pub use platform::*;
-pub use process::*;
 pub use runtime_core::*;
 pub use strings::*;
 pub use test_harness::*;

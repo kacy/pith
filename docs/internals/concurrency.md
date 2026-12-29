@@ -115,14 +115,17 @@ TCP stream waits can use contexts the same way through `std.io`:
 
 Process stdio can use the same pattern:
 
-- `ProcessStdout.read_ctx(ctx, max_bytes)`
-- `ProcessStdout.read_all_ctx(ctx)`
-- `ProcessStderr.read_ctx(ctx, max_bytes)`
-- `ProcessStderr.read_all_ctx(ctx)`
-- `ProcessStdin.write_ctx(ctx, data)`
-- `ProcessStdin.write_all_ctx(ctx, data)`
+- `OutputPipe.read_ctx(ctx, max_bytes)`, on a child's `stdout()` or `stderr()`
+- `OutputPipe.read_all_ctx(ctx)`
+- `InputPipe.write_ctx(ctx, data)`, on a child's `stdin()`
+- `InputPipe.write_all_ctx(ctx, data)`
 - `BufferedReader.read_ctx(ctx, max_bytes)` and `read_line_ctx(ctx)`, from
-  `stdout.buffered()` or `stderr.buffered()`
+  `stdout().buffered_reader()`
+- `Process.wait_ctx(ctx)`
+
+All of these wait through `Context.wait_until`, which waits on the handle for at
+most 10 ms at a time and looks at the context in between. They wait before they
+read or write, so a call that gives up has taken nothing from the stream.
 
 Context cancellation is cooperative. Cancelling a context stops the wait but
 does not stop the task itself.
@@ -590,45 +593,40 @@ and `std.prometheus`'s scrape timeout. A socket with no deadline set, which is
 most of them, waits indefinitely as it always has, and a child process's pipe
 has no such deadline to set at all.
 
-Name resolution, file I/O, and loading certificates get there by a different
-route. `getaddrinfo` is synchronous and there is nothing to poll, a
-regular file is always reported ready by `epoll` and `kqueue` however slow the
-disk behind it is, and that goes for the OS CA bundle too, so none of them can
-yield to the reactor directly. Instead the call goes to a small pool of ordinary blocking threads
-(started on demand: a 32-thread pool for DNS lookups, a pool for files with 16
-queues, so concurrent walks and reads scale without queue contention, and a
-single `"pith-crypto"` thread for the CA bundle) and the task parks until a pool
-thread answers. A file queue starts with one thread and adds
-another, up to 16, whenever every thread it has is busy or already has a job
-waiting, so a read of a named pipe or of a hung mount doesn't hold up the reads
-queued behind it. The worker stays free for the whole call, so a
-dial no longer has a blocking step sitting in front of its non-blocking one, a
-task that writes a log line no longer stops every other task on its worker, and
-loading certificates no longer stalls sibling tasks. Password hashing needs none
-of this: `std.crypto.argon2` is Pith code, so its loops are preempted like any
-others. `std.crypto.password` lets four hashes run at once, which bounds the
-memory they hold.
+Name resolution and file I/O get there by a different route. `getaddrinfo` is
+synchronous and there is nothing to poll, and a regular file is always reported
+ready by `epoll` and `kqueue` however slow the disk behind it is, so neither can
+yield to the reactor directly. Instead the call goes to a small pool of ordinary
+blocking threads (started on demand: a 32-thread pool for DNS lookups, and a
+pool for files with 16 queues, so concurrent walks and reads scale without queue
+contention) and the task parks until a pool thread answers. A file queue starts
+with one thread and adds another, up to 16, whenever every thread it has is busy
+or already has a job waiting, so a read of a named pipe or of a hung mount
+doesn't hold up the reads queued behind it. The worker stays free for the whole
+call, so a dial no longer has a blocking step sitting in front of its
+non-blocking one, and a task that writes a log line no longer stops every other
+task on its worker. Password hashing needs none of this: `std.crypto.argon2` is
+Pith code, so its loops are preempted like any others. `std.crypto.password`
+lets four hashes run at once, which bounds the memory they hold.
 
 Child processes take neither route. A pipe is pollable where a regular file is
-not, so `ProcessStdout.read` and its siblings park on the reactor the way a
+not, so `OutputPipe.read` and its siblings park on the reactor the way a
 socket does. For `Process.wait`, Linux 5.3+ hands out a `pidfd` that becomes
 readable when a child exits and parks directly on the `epoll` reactor; on macOS
-and BSDs, `Process.wait` uses non-blocking `try_wait()` with a 2 ms reactor
-timer sleep so it never blocks the worker or holds a pool thread. No thread is
-held per child either, which matters more here than anywhere else: a wait has
-no bound at all, and four `sleep 3600`s would have emptied a four-thread pool.
-A child that has already finished by the time you wait for it is collected on
-the spot, with no park.
+and BSDs, `Process.wait` asks without blocking every 2 ms and sleeps in between,
+so it never blocks the worker or holds a pool thread. No thread is held per
+child either, which matters more here than anywhere else: a wait has no bound at
+all, and four `sleep 3600`s would have emptied a four-thread pool. A child that
+has already finished by the time you wait for it is collected on the spot, with
+no park.
 
-`process.output`, along with everything routed through it (`run`, `text`,
-`output_checked`) and the two shell helpers `run_shell` and `output_shell`,
-runs a child to completion inside one call while draining both of its pipes,
-which the reactor cannot cover (it waits on one fd at a time). Those calls go
-to a small process pool of their own instead, the DNS/file shape: the command
-crosses to a blocking thread, the task parks, and the worker stays free for
-however long the child runs. `exec` and `exec_output` take the same route.
-`start` plus your own reads and `wait` still parks on the reactor directly,
-with no pool thread involved.
+Starting a program is one `blocking` C call, `posix_spawn`. `process.output`,
+with everything that uses it (`run`, `text`, `output_checked`, `run_shell`,
+`output_shell`) and `exec_output`, then reads both pipes of the child until they
+end. A program that fills one pipe while nothing reads it stops, so a second task
+reads the errors while the caller reads the output. No thread is held while they
+wait. All of this is Pith code, in `std/runtime/process.pith` and
+`std/runtime/pipe.pith`.
 
 A task waits a few microseconds on-CPU before it actually parks. A read the page
 cache answers comes back faster than the two thread wakeups a park costs, so
@@ -649,9 +647,7 @@ doesn't, the task makes a file call directly and holds its worker for that time
   waiting behind that call to other workers, and every file call goes to the
   pool for the next second.
 
-Walking or removing a whole directory tree always goes to a pool thread, because
-its length depends on the tree. So do host lookups, child processes and password
-hashing.
+A host lookup always goes to a pool thread, because it can take seconds.
 
 Nothing in your program changes. The same `spawn`, `Channel`, `Mutex`, and
 `await` run on either backend, and a correct program prints the same thing

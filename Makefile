@@ -2352,7 +2352,7 @@ ir-contract-regressions-only:
 	else \
 		echo "FAIL no legacy short fields"; fail=$$((fail+1)); \
 	fi; \
-	if timeout 60 ./compiler/ir_driver --combined examples/http_api.pith > "$$http_ir" && awk '/^call / && ($$3=="tcp_connect" || $$3=="file_open_read" || $$3=="process_spawn") && $$4 != "result_int" { bad=1 } /^call / && $$3=="parse_int" && $$4 != "tuple" { bad=1 } END { exit bad }' "$$http_ir"; then \
+	if timeout 60 ./compiler/ir_driver --combined examples/http_api.pith > "$$http_ir" && awk '/^call / && ($$3=="tcp_connect" || $$3=="tcp_listen") && $$4 != "result_int" { bad=1 } /^call / && $$3=="parse_int" && $$4 != "tuple" { bad=1 } END { exit bad }' "$$http_ir"; then \
 		pass=$$((pass+1)); echo "ok   builtin result retkinds"; \
 	else \
 		echo "FAIL builtin result retkinds"; fail=$$((fail+1)); \

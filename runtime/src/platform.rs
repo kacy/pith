@@ -1,7 +1,7 @@
-//! process-level builtins: exit, sleep, clocks, reading a stdin line, `exec`,
-//! the shared random number generator, and float formatting.
+//! process-level builtins: exit, sleep, clocks, reading a stdin line, the
+//! environment, the shared random number generator, and float formatting.
 
-use crate::ffi_util::{with_cstr_bytes, with_cstr_str};
+use crate::ffi_util::with_cstr_bytes;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -71,6 +71,26 @@ pub extern "C" fn pith_time_nanos() -> i64 {
     start.elapsed().as_nanos() as i64
 }
 
+/// The variables that this process was started with, as C has them: the address of each
+/// entry `NAME=value`, and null after the last. Nothing in the runtime changes them, see
+/// `std.runtime.environment`.
+#[no_mangle]
+pub extern "C" fn pith_environment() -> *const *const libc::c_char {
+    #[cfg(target_vendor = "apple")]
+    // SAFETY: `_NSGetEnviron` returns the address of the process's `environ`.
+    unsafe {
+        *libc::_NSGetEnviron() as *const *const libc::c_char
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        extern "C" {
+            static environ: *const *const libc::c_char;
+        }
+        // SAFETY: C sets `environ` before `main`, and nothing here writes to it.
+        unsafe { environ }
+    }
+}
+
 /// Read a line from stdin, returning a refcounted C string (released with
 /// `pith_cstring_release`), or null on EOF / error.
 #[no_mangle]
@@ -94,39 +114,6 @@ pub unsafe extern "C" fn pith_input() -> *mut i8 {
         return crate::pith_copy_bytes_to_cstring(line.as_bytes());
     }
     std::ptr::null_mut()
-}
-
-fn exec_command_str(cmd_str: &str) -> i64 {
-    use std::process::Command;
-
-    let parts: Vec<&str> = cmd_str.split_whitespace().collect();
-    if parts.is_empty() {
-        return -1;
-    }
-
-    let mut cmd = Command::new(parts[0]);
-    crate::env_overlay::apply(&mut cmd);
-    if parts.len() > 1 {
-        cmd.args(&parts[1..]);
-    }
-
-    match crate::process::command_status(cmd) {
-        Some(status) => crate::process::exit_code(status),
-        None => -1,
-    }
-}
-
-/// Execute a command and return exit code
-///
-/// the child runs to completion via the process pool (see `process`), so a
-/// green worker is not held for however long the command takes.
-///
-/// # Safety
-/// command must be a valid null-terminated C string
-#[no_mangle]
-pub unsafe extern "C" fn pith_exec(command: *const i8) -> i64 {
-    // SAFETY: Caller guarantees `command` is null or a valid null-terminated C string.
-    unsafe { with_cstr_str(command, exec_command_str) }.unwrap_or(-1)
 }
 
 /// the multiplier/increment of the LCG behind `pith_random_float` (knuth's
@@ -383,15 +370,5 @@ mod tests {
         all.sort_unstable();
         all.dedup();
         assert_eq!(all.len(), total, "two concurrent draws returned the same value");
-    }
-
-    #[test]
-    fn exec_rejects_null_and_invalid_utf8() {
-        let invalid = [0xffu8, 0x00];
-
-        unsafe {
-            assert_eq!(pith_exec(std::ptr::null()), -1);
-            assert_eq!(pith_exec(invalid.as_ptr() as *const i8), -1);
-        }
     }
 }

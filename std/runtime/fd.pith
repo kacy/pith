@@ -11,6 +11,9 @@ extern "c":
     blocking fn pread(file: Int32, into: Pointer, count: Int, offset: Int) -> Int
     blocking fn write(file: Int32, source: Pointer, count: Int) -> Int
     fn close(file: Int32) -> Int32
+    fn chdir(path: String) -> Int32
+    fn free(memory: Pointer)
+    fn getcwd(into: Pointer, room: Int) -> Pointer
     fn mkdir(path: String, permissions: UInt32) -> Int32
     fn unlink(path: String) -> Int32
 
@@ -19,8 +22,16 @@ extern "pith":
     fn pith_file_info(file: Int, path: Pointer, what: Int) -> Int
 
 # error codes, which are the same on every system
-EINTR := 4
+pub EINTR := 4
 ENOSPC := 28
+
+# the codes for a file that isn't ready. each system has one of them, and gives the other
+# to something that reading and writing don't do.
+AGAIN_LINUX := 11
+AGAIN_MACOS := 35
+
+## what the runtime returns for a file that it waited for, once that is ready.
+pub READY := 1
 
 # what a stream reads at once when it isn't told how much, and the most that it reads.
 DEFAULT_CHUNK := 4096
@@ -71,6 +82,14 @@ pub ANYONE_WRITES := 438
 pub fn error_text(code: Int) -> String:
     return "{c.error_text(code)} (os error {code})"
 
+## whether an error code says that a file isn't ready to be read or written.
+pub fn is_not_ready(code: Int) -> Bool:
+    return code == AGAIN_LINUX or code == AGAIN_MACOS
+
+## how much a read asks for when it should return at most `max_bytes`, or any number for 0.
+pub fn chunk_size(max_bytes: Int) -> Int:
+    return if max_bytes > 0: min(max_bytes, LARGEST_CHUNK) else: DEFAULT_CHUNK
+
 ## something about the file that a path leads to, or -1 when it can't be looked up.
 pub fn path_info(path: String, what: Int) -> Int:
     return unsafe pith_file_info(-1, path.pointer(), what)
@@ -81,6 +100,22 @@ fn is_kind(mode: Int, kind: Int) -> Bool:
 ## whether a path leads to a directory.
 pub fn is_directory(path: String) -> Bool:
     return is_kind(path_info(path, MODE), KIND_DIRECTORY)
+
+## whether a path leads to a file on a disk, and not to a pipe, a device or a directory.
+pub fn is_regular(path: String) -> Bool:
+    return is_kind(path_info(path, MODE), KIND_REGULAR)
+
+## the directory that the process is in, or "" when that is gone or isn't UTF-8.
+pub fn current_directory() -> String:
+    # the system makes room for the path when it's given none
+    path := unsafe getcwd(Pointer(0), 0)
+    text := (unsafe c.text(path)) catch ""
+    unsafe free(path)
+    return text
+
+## move the process to another directory. returns false when that can't be done.
+pub fn change_directory(path: String) -> Bool:
+    return not c.has_nul(path) and (unsafe chdir(path)) == 0
 
 ## create a directory in one that is there. returns 0, or the error code.
 pub fn create_directory(path: String, permissions: Int) -> Int:
@@ -228,8 +263,7 @@ impl SharedFile:
     ## none.
     fn read(max_bytes: Int) -> Bytes!:
         data := bytes.buffer()
-        count := if max_bytes > 0: min(max_bytes, LARGEST_CHUNK) else: DEFAULT_CHUNK
-        self.get()!.read_into(data, count, NEXT)!
+        self.get()!.read_into(data, chunk_size(max_bytes), NEXT)!
         return data.take_bytes()
 
     ## write some of the `count` bytes at an address, which must be readable. returns how

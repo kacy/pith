@@ -83,7 +83,7 @@ fn context_wait_error(ctx: Context) -> WaitError:
 # the timeout of a context without a deadline, longer than any program runs
 NO_DEADLINE_MS := 9223372036854775807
 
-# how long a waiting send_ctx takes to notice that the channel was closed
+# how long send_ctx and wait_until wait before they look at the channel or context again
 CLOSE_CHECK_MS := 10
 
 # a context that ends with `parent` or at its deadline. a close of `stop` ends the
@@ -262,6 +262,11 @@ pub fn blocking_deadline_exceeded() -> BlockingError:
 pub fn blocking_failed(message: String) -> BlockingError:
     return BlockingError(3, message)
 
+## what a call returned, with a message for an error as a `BlockingError`.
+pub fn as_blocking[T](returned: T!) -> T!BlockingError:
+    return returned catch message:
+        fail blocking_failed(message)
+
 impl WaitError:
     # convert a wait error into the blocking error shape used by io helpers.
     fn to_blocking() -> BlockingError:
@@ -298,6 +303,21 @@ impl Context:
         if self.deadline_ms < 0:
             return none
         return self.deadline_ms
+
+    ## fail once the context is over, with the reason.
+    fn check() -> Bool!WaitError:
+        if self.is_cancelled():
+            fail context_wait_error(self)
+        return true
+
+    ## wait until `is_ready` returns true, or fail once the context is over. `is_ready` gets a
+    ## number of milliseconds, and can take at most that long.
+    fn wait_until(is_ready: fn(Int) -> Bool) -> Bool!WaitError:
+        while true:
+            self.check()!
+            if is_ready(min(self.wait_ms(), CLOSE_CHECK_MS)):
+                return true
+        return true
 
     # how long a wait can take before the deadline has to be looked at again
     fn wait_ms() -> Int:

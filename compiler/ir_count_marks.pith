@@ -7,7 +7,7 @@
 
 from ir_builder import ir_emit
 from ir_state import ir_count_marks, ir_count_marks_seeded, ir_kinded_rc_binds, ir_rc_local_kinds, ir_rc_locals, ir_untracked_rc_binds, ir_var_types
-from ir_types import ir_held_kinds, ir_type_from_tid, ir_unboxed_enum_hint
+from ir_types import ir_dropped_kinds, ir_held_kinds, ir_type_from_tid, ir_unboxed_enum_hint
 from types import get_type_info
 
 # a name as the one token loads and stores use. a `mut` parameter is
@@ -33,14 +33,26 @@ pub fn ir_count_mark_kind(kind: String) -> String:
 pub fn ir_emit_holds_mark(reg: Int, tid: Int):
     if not ir_count_marks:
         return
-    kinds := ir_held_kinds(tid)
-    if kinds.len() > 0:
+    ir_emit_kinds_mark(reg, ir_held_kinds(tid))
+    # those are the kinds at any depth. the instruction that reads the value can leave out
+    # the kind of the value itself
+    ir_emit_payload_mark(reg, tid)
+
+# the mark for a register with a value that a destructor is about to release.
+pub fn ir_emit_drop_mark(reg: Int, tid: Int):
+    if ir_count_marks:
+        ir_emit_kinds_mark(reg, ir_dropped_kinds(tid))
+
+fn ir_emit_kinds_mark(reg: Int, kinds: List[String]):
+    if not kinds.is_empty():
         names := kinds.map(fn(kind: String) => ir_count_mark_kind(kind))
         ir_emit("mark holds {reg} {names.join(" ")}")
-    if tid < 0:
+
+# the mark for a register with an optional or a result of type `tid`, or for the one that
+# has the value or the error of a result: the kinds of the value and the error.
+pub fn ir_emit_payload_mark(reg: Int, tid: Int):
+    if not ir_count_marks or tid < 0:
         return
-    # those are the kinds at any depth. this is the kind of the value itself, since the
-    # instruction that reads it can leave it out
     info := get_type_info(tid)
     if info.kind == "optional":
         ir_emit("mark payload {reg} {ir_payload_mark_kind(info.inner)}")

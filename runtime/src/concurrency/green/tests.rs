@@ -831,69 +831,6 @@ fn a_mutex_unlock_leaves_the_waiter_on_its_owner() {
     set_current_worker(None);
 }
 
-// a green task waits on a child with no pidfd to watch it by (macOS, linux
-// before 5.3). the wait must not hold the process registry across the
-// child's life: a reader draining the child's pipes, or a deadline's kill,
-// takes that lock, and a child stuck on a full pipe never exits.
-#[test]
-fn a_green_wait_without_a_pidfd_keeps_the_process_lock_free() {
-    use crate::process::*;
-    let _guard = PREEMPT_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    // the last worker, so the timers this sweeps are not worker 0's, which
-    // the netpoll tests drive by hand.
-    let worker = scheduler().size - 1;
-    if worker == 0 {
-        return;
-    }
-    let take_pinned = || {
-        scheduler().workers[worker]
-            .pinned
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .pop()
-    };
-    set_current_worker(Some(worker));
-    while take_pinned().is_some() {}
-    NO_PIDFD_FOR_TESTS.store(true, AtomicOrdering::Relaxed);
-
-    let cmd = std::ffi::CString::new("sleep 3").unwrap();
-    let handle = unsafe { crate::ffi_util::unbox_result(pith_process_spawn(cmd.as_ptr())) }
-        .expect("sh should spawn");
-    let killer = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(100));
-        let start = Instant::now();
-        let killed = pith_process_kill(handle);
-        (killed, start.elapsed())
-    });
-    let code = Arc::new(std::sync::atomic::AtomicI64::new(0));
-    let task_code = Arc::clone(&code);
-    let a = push_ready_task(task_running(0, move || {
-        task_code.store(pith_process_wait(handle), AtomicOrdering::Relaxed);
-    }));
-    run_task(a);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while completion(a).is_none() {
-        match take_pinned() {
-            Some(id) => run_task(id),
-            None => {
-                assert!(Instant::now() < deadline, "the wait never finished");
-                // as that worker between tasks: sweep its timers.
-                crate::netpoll::idle_wait(worker, Duration::from_millis(5));
-            }
-        }
-    }
-    let (killed, kill_took) = killer.join().expect("killer panicked");
-    NO_PIDFD_FOR_TESTS.store(false, AtomicOrdering::Relaxed);
-    pith_process_close(handle);
-    set_current_worker(None);
-    assert!(
-        kill_took < Duration::from_secs(1),
-        "the kill waited {kill_took:?} on the registry lock"
-    );
-    assert_eq!(killed, 1, "the kill reached the running child");
-    assert_ne!(code.load(AtomicOrdering::Relaxed), 0, "a killed child is no clean exit");
-}
-
 #[test]
 fn worker_stack_cache_keeps_local_floor_before_donating_to_shared_pool() {
     let mut cache = WorkerCache::default();

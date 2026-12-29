@@ -406,15 +406,18 @@ HELLO
 | --- | --- |
 | `io.Reader` | `read(max_bytes) -> String!` |
 | `io.Writer` | `write(data) -> Int!` |
-| `io.BytesReader` | `read_bytes(max_bytes) -> Bytes!` |
-| `io.BytesWriter` | `write_bytes(data) -> Int!` |
+| `io.BytesReader` | `read_bytes(max_bytes) -> Bytes!`, and `read_bytes_ctx(ctx, max_bytes)`, which has a default |
+| `io.BytesWriter` | `write_bytes(data) -> Int!`, and `write_bytes_ctx(ctx, data)`, which has a default |
 | `io.Closer` | `close()` |
 | `io.Flusher` | `flush() -> Int!` |
-| `io.TextSource` | `read_chunk(max_bytes)` and `read_chunk_ctx(ctx, max_bytes)`, for `io.buffered_reader` |
-| `io.TextTarget` | `write_all(data)` and `write_all_ctx(ctx, data)`, for `io.buffered_writer` |
 
-`io.buffered_bytes_reader` takes a `BytesReader`, and `io.buffered_bytes_writer` takes a
-`BytesWriter`. All four take a buffer size, and 0 means 4096 bytes.
+`io.buffered_reader` and `io.buffered_bytes_reader` take a `BytesReader`, and
+`io.buffered_writer` and `io.buffered_bytes_writer` take a `BytesWriter`. All four take a
+buffer size, and 0 means 4096 bytes. `io.read_all_bytes`, `io.read_exact_bytes`,
+`io.write_all_bytes` and `io.copy_bytes` work with your own types too.
+
+The default `read_bytes_ctx` looks at the context once and then reads. If a read of your
+type can wait, give it its own version that waits with `io.wait_blocking(ctx, is_ready)`.
 
 When you read from someone you don't trust, put a limit on it. On a buffered bytes reader,
 `read_until_bytes_including_bounded(sep, cap)` fails once `cap` bytes go by without `sep`.

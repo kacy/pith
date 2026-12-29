@@ -99,7 +99,6 @@
 //! 2. **Leaf locks** (never acquire another lock while held):
 //!    - `handle_registry::HANDLES` shards (page-crossing lists)
 //!    - `host_fs::handles::FILE_HANDLES`
-//!    - `process::{PROCESS_HANDLES, PROCESS_OUTPUT_HANDLES, UNREAPED}`
 //!    - `runtime_core::pool::POOL_REGISTRY`
 //!    - `runtime_core::struct_weak` striped weak-field locks
 //! 3. **Task & channel locks**:

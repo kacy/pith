@@ -27,9 +27,6 @@ const STACK_READ_BUF: usize = 4096;
 /// the bookkeeping had lost a descriptor.
 #[derive(Clone, Copy)]
 pub(super) enum Channel {
-    /// a child process's pipe. `recv`/`send` reject a pipe outright, so pipes
-    /// keep the general syscalls.
-    Pipe,
     /// a connected socket, read and written with `recv`/`send`.
     Socket,
     /// a socket left in blocking mode (the os-thread backend) that has a
@@ -43,15 +40,11 @@ pub(super) enum Channel {
 impl Channel {
     /// the flags argument for `recv`/`send`. always none: `MSG_NOSIGNAL` would
     /// suppress the SIGPIPE a `write` to a dead peer raises, and
-    /// `signals::ignore_sigpipe` documents that disposition as replaceable: a
+    /// `signals::pith_ignore_sigpipe` documents that disposition as replaceable: a
     /// program that arms SIGPIPE through `pith_signal_notify` is entitled to
     /// keep seeing it. with no flags, the only difference from `read`/`write`
     /// is the non-socket check.
     const NO_FLAGS: libc::c_int = 0;
-
-    pub(super) fn is_socket(self) -> bool {
-        !matches!(self, Channel::Pipe)
-    }
 
     /// one read into `buf`, returning the raw syscall result.
     ///
@@ -62,8 +55,6 @@ impl Channel {
         let ptr = buf.as_mut_ptr() as *mut libc::c_void;
         let size = buf.len();
         match self {
-            // SAFETY: `buf` is writable for `size` bytes; caller guarantees `fd` is owned.
-            Channel::Pipe => unsafe { libc::read(fd, ptr, size) },
             // SAFETY: `buf` is writable for `size` bytes; caller guarantees `fd` is owned.
             Channel::Socket => unsafe { libc::recv(fd, ptr, size, Self::NO_FLAGS) },
             // SAFETY: `buf` is writable for `size` bytes; caller guarantees `fd` is owned.
@@ -81,8 +72,6 @@ impl Channel {
         let size = buf.len();
         match self {
             // SAFETY: `buf` is writable for `size` bytes; caller guarantees `fd` is owned.
-            Channel::Pipe => unsafe { libc::read(fd, ptr, size) },
-            // SAFETY: `buf` is writable for `size` bytes; caller guarantees `fd` is owned.
             Channel::Socket => unsafe { libc::recv(fd, ptr, size, Self::NO_FLAGS) },
             // SAFETY: `buf` is writable for `size` bytes; caller guarantees `fd` is owned.
             Channel::PolledSocket => unsafe { libc::recv(fd, ptr, size, libc::MSG_DONTWAIT) },
@@ -97,8 +86,6 @@ impl Channel {
         let ptr = data.as_ptr() as *const libc::c_void;
         let size = data.len();
         match self {
-            // SAFETY: `data` is readable for `size` bytes; caller guarantees `fd` is owned.
-            Channel::Pipe => unsafe { libc::write(fd, ptr, size) },
             // SAFETY: `data` is readable for `size` bytes; caller guarantees `fd` is owned.
             Channel::Socket => unsafe { libc::send(fd, ptr, size, Self::NO_FLAGS) },
             // SAFETY: `data` is readable for `size` bytes; caller guarantees `fd` is owned.
@@ -122,11 +109,6 @@ impl Channel {
     /// silently, and only under load.
     pub(super) fn timeout_ms(self, fd: i64, read: bool) -> i64 {
         match self {
-            // `SO_RCVTIMEO` is a socket option and a pipe is not a socket:
-            // there is nothing to read, and nothing sets a deadline on a child
-            // process's stdout in the first place. a pipe read waits for its
-            // writer.
-            Channel::Pipe => -1,
             Channel::Socket | Channel::PolledSocket => socket_timeout_ms(
                 fd,
                 if read {
@@ -138,10 +120,9 @@ impl Channel {
         }
     }
 
-    /// stop the process if `err` says this fd is not a socket. a no-op for a
-    /// pipe, which never asks the question.
+    /// stop the process if `err` says this fd is not a socket.
     pub(super) fn check(self, fd: i64, err: i32, operation: &str) {
-        if self.is_socket() && err == libc::ENOTSOCK {
+        if err == libc::ENOTSOCK {
             report_not_a_socket(fd, operation);
         }
     }
@@ -171,13 +152,7 @@ fn report_not_a_socket(fd: i64, operation: &str) -> ! {
     std::process::exit(1);
 }
 
-/// read up to `size` bytes from a child's pipe. see `read_channel` for the
-/// contract.
-pub(crate) fn read_yielding(guard: &Guard, size: usize) -> Option<Vec<u8>> {
-    read_channel(guard, size, Channel::Pipe)
-}
-
-/// read up to `size` bytes from a socket. the socket half of `read_yielding`.
+/// read up to `size` bytes from a socket. see `read_channel` for the contract.
 pub(crate) fn socket_read_yielding(guard: &Guard, size: usize) -> Option<Vec<u8>> {
     read_channel(guard, size, Channel::Socket)
 }
@@ -234,9 +209,7 @@ fn read_channel_stack(guard: &Guard, size: usize, channel: Channel) -> Option<Ve
                 return None;
             }
             let n = (n as usize).min(size);
-            if channel.is_socket() {
-                crate::perf_stats!(PERF_SOCK_READS += 1, PERF_SOCK_READ_BYTES += n);
-            }
+            crate::perf_stats!(PERF_SOCK_READS += 1, PERF_SOCK_READ_BYTES += n);
             // SAFETY: the kernel wrote `n` initialized bytes into `stack_buf[..n]`.
             return Some(unsafe { copy_initialized(&stack_buf, n) });
         }
@@ -273,15 +246,11 @@ fn read_channel_heap(guard: &Guard, size: usize, channel: Channel) -> Option<Vec
                 if !guard.is_live() {
                     return None;
                 }
-                if channel.is_socket() {
-                    crate::perf_stats!(PERF_SOCK_READS += 1, PERF_SOCK_READ_BYTES += 0);
-                }
+                crate::perf_stats!(PERF_SOCK_READS += 1, PERF_SOCK_READ_BYTES += 0);
                 return Some(Vec::new());
             }
             let n = (n as usize).min(size);
-            if channel.is_socket() {
-                crate::perf_stats!(PERF_SOCK_READS += 1, PERF_SOCK_READ_BYTES += n);
-            }
+            crate::perf_stats!(PERF_SOCK_READS += 1, PERF_SOCK_READ_BYTES += n);
             // SAFETY: the kernel wrote `n <= size <= buf.capacity()` bytes into `buf`.
             unsafe { buf.set_len(n) };
             return Some(buf);
@@ -324,12 +293,7 @@ fn write_error(guard: &Guard, err: i32) -> WriteError {
     std::io::Error::from_raw_os_error(err).to_string()
 }
 
-/// write one buffer to a child's pipe. see `write_channel` for the contract.
-pub(crate) fn write_yielding(guard: &Guard, data: &[u8]) -> Result<usize, WriteError> {
-    write_channel(guard, data, Channel::Pipe)
-}
-
-/// write one buffer to a socket. the socket half of `write_yielding`.
+/// write one buffer to a socket. see `write_channel` for the contract.
 pub(crate) fn socket_write_yielding(guard: &Guard, data: &[u8]) -> Result<usize, WriteError> {
     write_channel(guard, data, Channel::Socket)
 }
@@ -358,9 +322,7 @@ fn write_channel(guard: &Guard, data: &[u8], channel: Channel) -> Result<usize, 
         // held open by `guard` for the duration of this call.
         let n = unsafe { channel.write(fd as i32, data) };
         if n > 0 {
-            if channel.is_socket() {
-                crate::perf_stats!(PERF_SOCK_WRITES += 1, PERF_SOCK_WRITE_BYTES += n as usize);
-            }
+            crate::perf_stats!(PERF_SOCK_WRITES += 1, PERF_SOCK_WRITE_BYTES += n as usize);
             return Ok(n as usize);
         }
         if n == 0 {

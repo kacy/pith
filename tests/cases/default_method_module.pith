@@ -1,0 +1,39 @@
+# an interface whose default methods use what only this module sees. see
+# test_default_method_module.pith.
+
+import std.strings as text_tools
+
+SEPARATOR := " / "
+
+mut calls := 0
+
+pub interface Titled:
+    fn title() -> String
+
+    fn heading() -> String:
+        note_call()
+        return framed(self.title())
+
+    # a default that calls another one, a closure and an imported module
+    fn outline(parts: List[String]) -> String:
+        kept := parts.filter(fn(part: String) => is_word(part))
+        return text_tools.repeat("=", 3) + " " + self.heading() + SEPARATOR + kept.join(SEPARATOR)
+
+    # `self` as an argument of a generic function
+    fn twice() -> String:
+        return doubled(self)
+
+fn note_call():
+    calls += 1
+
+pub fn call_count() -> Int:
+    return calls
+
+fn framed(text: String) -> String:
+    return "[" + text + "]"
+
+fn is_word(text: String) -> Bool:
+    return text.len() > 1
+
+fn doubled[T: Titled](item: T) -> String:
+    return framed(item.title()) + framed(item.title())

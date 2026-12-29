@@ -4,17 +4,11 @@
 //!
 //! Higher-level TLS 1.3/1.2 and X.509 certificate validation live in Pith `std/`.
 
-use crate::blocking;
 use crate::bytes::{pith_bytes_from_vec, with_bytes, with_bytes2, with_bytes3, with_bytes4};
 use crate::int_hash::IntMap;
 use ring::{aead, agreement, rand, signature};
-use std::fs;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-
-/// Offload pool for reading the OS CA bundle, so green workers stay responsive
-/// and cycle-GC STW never times out waiting for them.
-static CRYPTO_POOL: blocking::Pool = blocking::Pool::new("pith-crypto", 1);
 
 struct EcdhKeyEntry {
     public_key: Vec<u8>,
@@ -523,40 +517,6 @@ pub unsafe extern "C" fn pith_crypto_sign_ecdsa_p256_sha256_pkcs8(pkcs8: i64, me
 pub unsafe extern "C" fn pith_crypto_sign_ecdsa_p256_sha256_asn1_pkcs8(pkcs8: i64, message: i64) -> i64 {
     // SAFETY: Handles validated inside `sign_ecdsa`.
     unsafe { sign_ecdsa(&signature::ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8, message) }
-}
-
-#[no_mangle]
-pub extern "C" fn pith_os_cert_roots_pem() -> *mut i8 {
-    let mut candidates = Vec::new();
-    // through the overlay, so a program that sets SSL_CERT_FILE from pith is
-    // still heard: `set_env` no longer writes to libc (see `env_overlay`).
-    if let Some(path) = crate::env_overlay::get("SSL_CERT_FILE") {
-        candidates.push(path);
-    }
-    candidates.extend([
-        "/etc/ssl/certs/ca-certificates.crt".to_string(),
-        "/etc/pki/tls/certs/ca-bundle.crt".to_string(),
-        "/etc/ssl/ca-bundle.pem".to_string(),
-        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem".to_string(),
-    ]);
-
-    let found = blocking::run(&CRYPTO_POOL, move || {
-        for path in candidates {
-            if let Ok(data) = fs::read(&path) {
-                if data
-                    .windows(27)
-                    .any(|window| window == b"-----BEGIN CERTIFICATE-----")
-                {
-                    return Some(data);
-                }
-            }
-        }
-        None
-    });
-    match found {
-        Some(data) => crate::pith_copy_bytes_to_cstring(&data),
-        None => crate::pith_cstring_empty(),
-    }
 }
 
 #[cfg(test)]

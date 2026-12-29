@@ -44,15 +44,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-/// is the caller a green task whose worker we should keep free?
-///
-/// callers that would have to copy something to hand it over (the content of a
-/// write, say) check this first and take the direct path untouched when it is
-/// false, so the os-thread backend pays nothing for a facility it does not use.
-pub(crate) fn offloads() -> bool {
-    offload_target().is_some()
-}
-
 /// run `work` on a pool thread and park until it finishes, or run it right here
 /// when there is no worker to protect or this one may be held for it.
 ///
@@ -814,7 +805,7 @@ mod tests {
     fn work_outside_a_green_task_runs_inline() {
         // nothing in a unit test runs on a green worker, so `run` must take the
         // direct path: same thread, same answer.
-        assert!(!offloads());
+        assert!(offload_target().is_none());
         let here = std::thread::current().id();
         assert!(run(&TEST_POOL, move || std::thread::current().id() == here));
     }

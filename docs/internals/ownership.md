@@ -246,15 +246,17 @@ Call arguments:
   integers, which is a map that owns no counts at all.
 - A channel send is a store into a counted container, so a borrowed value
   sent takes a count there (`ir_channel_send_needs_retain`), and an owned
-  value transfers. `pith_channel_send` and `pith_channel_try_send` consume
-  that transferred or retained count only on success (`1`): whoever receives
+  value transfers. `channel_send` and `channel_try_send` consume that
+  transferred or retained count only on success (`1`): whoever receives
   the value consumes the count (the receive hands its optional shell a
   destructor for the payload), or the channel's own free drains whatever was
   never received and releases each value by the payload tag the constructor
   recorded. When send returns `0` (a full or closed channel), the call site
   releases that count instead. A `select` arm hands its counts of the channel
-  and the value to the runtime, which releases the value if the arm did not
-  send it.
+  and the value to `std.runtime.channel`, which releases the value if the arm did
+  not send it. To these builtins a value is a plain number, so the count checker
+  has a list of the arguments that they take over (`BUILTINS_CONSUME` in
+  `backend/shared/pith/facts.pith`).
 - A callee that may hand an argument straight back out takes no count on
   either branch, so the caller takes one on the *result* instead.
   `m.get_default(k, d)` returns `d` unchanged when the key is missing and

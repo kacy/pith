@@ -3,6 +3,7 @@
 
 import std.runtime.handle_table as table
 from std.runtime.handle_table import State
+from loom_check import check
 
 extern "c":
     fn calloc(count: Int, size: Int) -> Pointer
@@ -11,11 +12,6 @@ extern "pith":
     fn pith_loom_note(word: Pointer, count: Int)
     fn pith_loom_noted(word: Pointer) -> Int
     fn pith_loom_may_wait(state: Pointer) -> Int
-    fn pith_loom_check(first: fn(), second: fn(), third: fn(), is_right: fn() -> Bool) -> Int
-
-# the program gets the library with the function above through this one
-extern "pith_loom":
-    fn loom_link()
 
 # what the model itself counts
 NOTES := unsafe calloc(8, 8)
@@ -124,36 +120,24 @@ fn has_no_lost_wake(handle: Int) -> Bool:
 fn nothing():
     ()
 
-mut failures := 0
-
-fn report(what: String, orders: Int):
-    if orders > 0:
-        print("right in all {orders} orders: {what}")
-    else:
-        print("wrong in {-orders} orders: {what}")
-        failures += 1
-
 fn main():
-    unsafe loom_link()
     handle := table.open(5)
     table.set_limit(handle, 0, 250)
     output := table.open(6)
 
-    report("two calls and a close", unsafe pith_loom_check(fn() => use_file(handle), fn() => use_file(handle), fn() => close_file(handle), is_closed_once))
-    report("a call and two closes", unsafe pith_loom_check(fn() => use_file(handle), fn() => close_file(handle), fn() => close_file(handle), is_closed_once))
-    report("a wait and a close", unsafe pith_loom_check(fn() => wait_for_file(handle), fn() => close_file(handle), nothing, fn() => has_no_lost_wake(handle) and is_closed_once()))
-    report("a wait, a call and a close", unsafe pith_loom_check(fn() => wait_for_file(handle), fn() => use_file(handle), fn() => close_file(handle), fn() => has_no_lost_wake(handle) and is_closed_once()))
-    report("a wait and a shutdown", unsafe pith_loom_check(fn() => wait_for_file(handle), fn() => shut_file_down(handle), nothing, fn() => has_no_lost_wake(handle)))
-    report("two shutdowns", unsafe pith_loom_check(fn() => shut_file_down(handle), fn() => shut_file_down(handle), nothing, fn() => is_only_shut_down(handle)))
-    report("a shutdown, a wait and a close", unsafe pith_loom_check(fn() => shut_file_down(handle), fn() => wait_for_file(handle), fn() => close_file(handle), fn() => has_no_lost_wake(handle) and is_closed_once()))
-    report("a program that loses its input and its output", unsafe pith_loom_check(fn() => use_input(handle, output), fn() => wait_for_file(output), fn() => close_both(handle, output), fn() => both_are_closed(output)))
-    report("two closes of a program's pipes", unsafe pith_loom_check(fn() => close_both(handle, output), fn() => close_both(handle, output), nothing, fn() => both_are_closed(output)))
-    report("a call and the next file", unsafe pith_loom_check(fn() => use_old(handle), fn() => open_next(handle), nothing, fn() => noted(WRONG) == 0))
-    report("a limit and the next file", unsafe pith_loom_check(fn() => read_old_limit(handle), fn() => open_next(handle), nothing, fn() => noted(WRONG) == 0))
-    report("a limit that is set late, and the next file", unsafe pith_loom_check(fn() => set_old_limit(handle), fn() => close_and_open(handle), nothing, fn() => next_has_no_limit()))
-    report("two files in a new block", unsafe pith_loom_check(fn() => open_for(FIRST, 9001), fn() => open_for(SECOND, 9002), nothing, fn() => is_usable(FIRST) and is_usable(SECOND)))
-    if failures > 0:
-        exit(1)
+    check("two calls and a close", fn() => use_file(handle), fn() => use_file(handle), fn() => close_file(handle), is_closed_once)
+    check("a call and two closes", fn() => use_file(handle), fn() => close_file(handle), fn() => close_file(handle), is_closed_once)
+    check("a wait and a close", fn() => wait_for_file(handle), fn() => close_file(handle), nothing, fn() => has_no_lost_wake(handle) and is_closed_once())
+    check("a wait, a call and a close", fn() => wait_for_file(handle), fn() => use_file(handle), fn() => close_file(handle), fn() => has_no_lost_wake(handle) and is_closed_once())
+    check("a wait and a shutdown", fn() => wait_for_file(handle), fn() => shut_file_down(handle), nothing, fn() => has_no_lost_wake(handle))
+    check("two shutdowns", fn() => shut_file_down(handle), fn() => shut_file_down(handle), nothing, fn() => is_only_shut_down(handle))
+    check("a shutdown, a wait and a close", fn() => shut_file_down(handle), fn() => wait_for_file(handle), fn() => close_file(handle), fn() => has_no_lost_wake(handle) and is_closed_once())
+    check("a program that loses its input and its output", fn() => use_input(handle, output), fn() => wait_for_file(output), fn() => close_both(handle, output), fn() => both_are_closed(output))
+    check("two closes of a program's pipes", fn() => close_both(handle, output), fn() => close_both(handle, output), nothing, fn() => both_are_closed(output))
+    check("a call and the next file", fn() => use_old(handle), fn() => open_next(handle), nothing, fn() => noted(WRONG) == 0)
+    check("a limit and the next file", fn() => read_old_limit(handle), fn() => open_next(handle), nothing, fn() => noted(WRONG) == 0)
+    check("a limit that is set late, and the next file", fn() => set_old_limit(handle), fn() => close_and_open(handle), nothing, fn() => next_has_no_limit())
+    check("two files in a new block", fn() => open_for(FIRST, 9001), fn() => open_for(SECOND, 9002), nothing, fn() => is_usable(FIRST) and is_usable(SECOND))
 
 # close the file, and open the next one with its number, which gets a limit too
 fn open_next(handle: Int):

@@ -7,12 +7,14 @@
 //! the memory model allows. `make loom-check` does all of this.
 //!
 //! The operations here are those of the runtime. This library compiles the same file, and the
-//! one that reads the state of a handle before a wait, with the types in `sync.rs`.
+//! one that reads the state of a handle before a wait, with the types in `sync.rs`. What lets
+//! a task sleep, wakes it or locks a word has a stand-in in `scheduler.rs`.
 //!
 //! # To add a model
 //!
-//! 1. Write `models/NAME.pith`. It calls the functions of the module itself, never a copy of
-//!    them, and says after each order whether the result is right.
+//! 1. Write `models/NAME.pith`. It calls `check` in `models/loom_check.pith` with functions
+//!    that use the module itself, never a copy of it, and with one that says after each order
+//!    whether the result is right.
 //! 2. Add it to `tests/models.rs`, with wrong versions of the module. Each is an edit of its
 //!    source that one of the checks has to find. A check that finds nothing is no use, and
 //!    this is how one knows. Take away each order and each step that the module depends on.
@@ -26,8 +28,8 @@
 //! - A word has the value that its memory had before the check. Fresh memory from `calloc` is
 //!   zero for everyone, so a model can't tell that its address was given away too early.
 //!   Memory that is freed and allocated again during one order keeps the words it had.
-//! - The two files of the runtime are all of it that a model runs. A model stands in for the
-//!   reactor with words of its own. And no check needs the `Acquire` in `fdio/state.rs`,
+//! - The two files of the runtime are all of it that a model runs. A model of files stands in
+//!   for the reactor with words of its own. And no check needs the `Acquire` in `fdio/state.rs`,
 //!   because a wait that ends reads nothing that the close wrote.
 //! - Loom takes `SeqCst` on a load, a store or an exchange for `AcqRel`, and reports errors
 //!   that can't happen. It does know a `SeqCst` fence, which is why there is no `SeqCst`
@@ -44,12 +46,13 @@
 //!   is fine, because each round needs a change by somebody else.
 //! - A function captures numbers only. The compiler's passes don't know that
 //!   `pith_loom_check` calls it.
-//! - An error inside loom, such as a deadlock, ends the program with loom's message, because
-//!   a panic can't pass through Pith code.
+//! - A task that sleeps for ever is a deadlock for loom, and a loop without an end is too long
+//!   for it. Both are errors of the check, like a wrong result.
 #![cfg(loom)]
 
 #[path = "../../src/atomics.rs"]
 mod atomics;
+mod scheduler;
 #[path = "../../src/fdio/state.rs"]
 #[allow(dead_code)]
 mod state;
@@ -125,11 +128,19 @@ fn call(closure: i64) -> i64 {
 }
 
 /// Run three functions side by side in every order, and `is_right` after each. Returns how
-/// many orders there are, or, as a negative number, how many went wrong.
+/// many orders there are. An error ends the program, because a panic can't pass through Pith
+/// code.
 #[no_mangle]
 pub extern "C" fn pith_loom_check(first: i64, second: i64, third: i64, is_right: i64) -> i64 {
-    let counts = Arc::new((std::sync::atomic::AtomicI64::new(0), std::sync::atomic::AtomicI64::new(0)));
-    let result = Arc::clone(&counts);
+    std::panic::set_hook(Box::new(|error| {
+        // loom's own use of a panic, to end a thread that is left over, has no text
+        if error.payload_as_str().is_some() {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+    }));
+    let orders = Arc::new(std::sync::atomic::AtomicI64::new(0));
+    let count = Arc::clone(&orders);
     let mut builder = loom::model::Builder::new();
     builder.preemption_bound = builder.preemption_bound.or(Some(3));
     builder.check(move || {
@@ -139,15 +150,12 @@ pub extern "C" fn pith_loom_check(first: i64, second: i64, third: i64, is_right:
         for other in others {
             other.join().expect("a panic can't get here");
         }
-        let (orders, wrong) = &*counts;
-        orders.fetch_add(1, Relaxed);
-        wrong.fetch_add(i64::from(call(is_right) == 0), Relaxed);
+        assert!(call(is_right) != 0, "the result is wrong");
+        count.fetch_add(1, Relaxed);
         sync::end_order();
+        scheduler::end_order();
     });
-    match result.1.load(Relaxed) {
-        0 => result.0.load(Relaxed),
-        wrong => -wrong,
-    }
+    orders.load(Relaxed)
 }
 
 /// Does nothing. A model calls it in a block for this library, so that the linker adds it.

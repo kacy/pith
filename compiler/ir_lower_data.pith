@@ -1003,7 +1003,7 @@ fn ir_emit_select_value(call: Node, hooks: IrEmitHooks) -> Int:
     ir_inflight_push(r, kind)
     return r
 
-# a select in the runtime with the channel arms in order. every channel and value
+# a select with the channel arms in order. every channel and value
 # is evaluated before it, once, and is in flight until then: a later operand can
 # leave the function.
 fn ir_emit_select_arms(arms: List[Int], hooks: IrEmitHooks) -> Int:
@@ -1015,13 +1015,17 @@ fn ir_emit_select_arms(arms: List[Int], hooks: IrEmitHooks) -> Int:
         if node_kind(arm_idx) == "select_send_arm":
             values[at] = ir_emit_select_value(call, hooks)
     ir_inflight_pop_n(channels.len() + values.len())
+    count_r := ir_reg()
+    ir_emit("iconst {count_r} {channels.len()}")
     select_r := ir_reg()
-    ir_emit_call0(select_r, "pith_select_new", "int")
+    ir_emit_call1(select_r, "select_new", "int", count_r)
     for channel_r, at in channels:
+        at_r := ir_reg()
+        ir_emit("iconst {at_r} {at}")
         if let value_r = values.get(at):
-            ir_emit_call3(ir_reg(), "pith_select_send", "void", select_r, channel_r, value_r)
+            ir_emit_call4(ir_reg(), "select_send", "void", select_r, at_r, channel_r, value_r)
         else:
-            ir_emit_call2(ir_reg(), "pith_select_recv", "void", select_r, channel_r)
+            ir_emit_call3(ir_reg(), "select_recv", "void", select_r, at_r, channel_r)
     return select_r
 
 fn ir_emit_select_arm_body(body_idx: Int, bind_name: String, bind_r: Int, bind_type: String, hooks: IrEmitHooks) -> Int:
@@ -1057,10 +1061,10 @@ fn ir_emit_select_arm_value(expr_idx: Int, hooks: IrEmitHooks) -> Int:
 fn ir_emit_select_received(arm: Node, select_r: Int, hooks: IrEmitHooks) -> Int:
     recv_idx := arm.children[0]
     maybe_r := ir_reg()
-    ir_emit_call1(maybe_r, "pith_select_received", "tuple", select_r)
-    # the runtime builds the shell without a destructor, as it does for a
-    # plain receive (ir_runtime_opt_producer_payload_kind)
-    payload_kind := ir_runtime_opt_producer_payload_kind(recv_idx, "pith_channel_recv", ir_method_receiver_type(get_node(recv_idx)))
+    ir_emit_call1(maybe_r, "select_received", "tuple", select_r)
+    # the shell comes without a destructor, as it does for a plain receive
+    # (ir_runtime_opt_producer_payload_kind)
+    payload_kind := ir_runtime_opt_producer_payload_kind(recv_idx, "channel_recv", ir_method_receiver_type(get_node(recv_idx)))
     if payload_kind.len() > 0:
         if payload_kind == "tuple":
             ir_optional_tuple_dtor_needed = true
@@ -1084,7 +1088,7 @@ fn ir_emit_select_arm(arm_idx: Int, select_r: Int, hooks: IrEmitHooks) -> Int:
     arm := get_node(arm_idx)
     if arm.kind == "select_recv_arm":
         return ir_emit_select_received(arm, select_r, hooks)
-    ir_emit_call1(ir_reg(), "pith_select_end", "void", select_r)
+    ir_emit_call1(ir_reg(), "select_end", "void", select_r)
     # a `default` arm has only a body, and the others something before it
     return ir_emit_select_arm_body(arm.children[arm.children.len() - 1], "", 0, "", hooks)
 
@@ -1100,7 +1104,7 @@ fn ir_emit_select_limit(parts: IrSelectParts, hooks: IrEmitHooks) -> Int:
     ir_emit("iconst {limit_r} {if parts.default_idx >= 0: 0 else: SELECT_FOREVER}")
     return limit_r
 
-## lower select expr. the runtime picks the arm (runtime/src/concurrency/channel/select.rs).
+## lower select expr. `std.runtime.channel` picks the arm.
 pub fn ir_emit_select_expr(idx: Int, hooks: IrEmitHooks) -> Int:
     saved_takes := ir_select_takes_counts
     ir_select_takes_counts = ir_branches_take_counts(idx)
@@ -1109,7 +1113,7 @@ pub fn ir_emit_select_expr(idx: Int, hooks: IrEmitHooks) -> Int:
     limit_r := ir_emit_select_limit(parts, hooks)
     select_r := ir_emit_select_arms(parts.channel_arms, hooks)
     picked_r := ir_reg()
-    ir_emit_call2(picked_r, "pith_select_wait", "int", select_r, limit_r)
+    ir_emit_call2(picked_r, "select_wait", "int", select_r, limit_r)
 
     mut arms := parts.channel_arms.copy()
     if parts.default_idx >= 0:

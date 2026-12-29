@@ -1,8 +1,8 @@
 # facts.pith - what the count checker has to know about the runtime and the emitter
 #
 # what each runtime function does with counts comes from the runtime's own table, in
-# `facts.txt`, which `pith runtime-facts` writes. what the maps in Pith do is in a table
-# here. a list names functions of both, and a test looks for each of them in the tables.
+# `facts.txt`, which `pith runtime-facts` writes. what the maps and channels in Pith do is in
+# a table here. a list names functions of both, and a test looks for each of them in the tables.
 
 import std.collections as collections
 import std.fs as fs
@@ -19,9 +19,10 @@ pub RELEASES := {
     "pith_bytes_release", "pith_sync_release", "pith_channel_release"
 }
 
-## what the functions of std.runtime.maps do with counts, in the words of `facts.txt`. a name
-## has no kind of key: `map_get_opt` is for `map_get_ikey_opt` and `map_get_bkey_opt` too.
-pub MAP_FUNCTIONS := {
+## what the functions of std.runtime.maps and std.runtime.channel do with counts, in the words
+## of `facts.txt`. to these functions the values of a program are plain numbers. a name has no
+## kind of key: `map_get_opt` is for `map_get_ikey_opt` and `map_get_bkey_opt` too.
+pub BUILTIN_FUNCTIONS := {
     "map_new": "own", "map_new_int": "own", "map_copy": "own", "map_len": "-", "map_is_empty": "-",
     "map_find": "borrow:0", "map_find_substring": "borrow:0", "map_find_buffer": "borrow:0", "map_find_slice": "borrow:0",
     "map_value_opt": "shell:0", "map_drop": "-", "map_contains_key": "-", "map_contains": "-",
@@ -30,8 +31,15 @@ pub MAP_FUNCTIONS := {
     "map_get_or_insert": "borrow:0", "map_get_or_insert_kind": "borrow:0",
     "map_upsert_add": "-", "map_try_upsert_add": "-", "map_add_or_insert": "-",
     "map_remove": "-", "map_take": "own", "map_pop_opt": "own", "map_clear": "-",
-    "map_keys": "own", "map_values": "own", "map_values_borrowed": "own", "map_entries": "own", "map_entries_borrowed": "own"
+    "map_keys": "own", "map_values": "own", "map_values_borrowed": "own", "map_entries": "own", "map_entries_borrowed": "own",
+    "channel_send": "- - c", "channel_try_send": "- - c", "channel_recv": "own", "channel_try_recv": "own",
+    "channel_recv_pair": "own", "channel_try_recv_pair": "own",
+    "channel_close": "-", "channel_is_closed": "-", "channel_len": "-", "channel_cap": "-",
+    "select_new": "-", "select_recv": "- - - c", "select_send": "- - - c c", "select_wait": "-",
+    "select_received": "own", "select_end": "-"
 }
+# how their names start. a program's own functions have the name of their module in front.
+BUILTIN_STARTS := ["map_", "channel_", "select_"]
 
 ## constructors of containers that take no count of what a plain store puts in them.
 pub UNTAGGED_CONSTRUCTORS := {"map_new", "map_new_int", "pith_list_new_default"}
@@ -122,8 +130,8 @@ impl Ownership:
 pub struct Facts:
     ## the runtime functions, by the name the ir calls them
     runtime: Map[String, Ownership] = {}
-    ## those of std.runtime.maps, by the names in `MAP_FUNCTIONS`
-    maps: Map[String, Ownership] = {}
+    ## the ones in `BUILTIN_FUNCTIONS`
+    builtins: Map[String, Ownership] = {}
     ## the tag of a closure's weak capture
     pub weak_tag: String = ""
     ## what `is_helper` said of each name
@@ -167,29 +175,31 @@ impl Facts:
         self.helpers[callee] = is_one
         return is_one
 
-    ## what a function of the runtime, or one of std.runtime.maps, does with counts. none for
+    ## what a function of the runtime, or one in `BUILTIN_FUNCTIONS`, does with counts. none for
     ## any other.
     pub fn ownership(name: String) -> Ownership?:
-        if name.starts_with("map_"):
-            return self.maps.get(name.replace("_ikey", "").replace("_bkey", ""))
+        if has_builtin_start(name):
+            return self.builtins.get(name.replace("_ikey", "").replace("_bkey", ""))
         return self.runtime.get(name)
 
     ## the names of the runtime's functions.
     pub fn runtime_functions() -> List[String]:
         return self.runtime.keys()
 
-    ## whether this is a function of std.runtime.maps. a program's own functions have the name
-    ## of their module in front.
-    pub fn is_map_function(name: String) -> Bool:
-        return name.starts_with("map_") and self.ownership(name) != none
+    ## whether this is one of the functions in `BUILTIN_FUNCTIONS`.
+    pub fn is_builtin(name: String) -> Bool:
+        return has_builtin_start(name) and self.ownership(name) != none
 
     ## whether this is a search, whose result is an address in the map.
     pub fn is_map_search(name: String) -> Bool:
-        return name.starts_with(MAP_SEARCH) and self.is_map_function(name)
+        return name.starts_with(MAP_SEARCH) and self.is_builtin(name)
 
     ## whether a call gives up a count of its first argument.
     pub fn is_release(callee: String) -> Bool:
         return self.is_helper(callee) or RELEASES.contains(callee) or callee == "pith_struct_weak_release"
+
+fn has_builtin_start(name: String) -> Bool:
+    return collections.any(BUILTIN_STARTS, fn(start: String) => name.starts_with(start))
 
 # what the words of a table say: the result, and then `c` for each argument whose count the
 # function takes over, and anything else for the others.
@@ -213,8 +223,8 @@ pub fn read_facts(directory: String) -> Facts!:
 ## the same, from its text.
 pub fn parse_facts(text: String) -> Facts!:
     facts := Facts()
-    for name, ownership in MAP_FUNCTIONS:
-        facts.maps[name] = ownership_of(ownership.split(" "))!
+    for name, ownership in BUILTIN_FUNCTIONS:
+        facts.builtins[name] = ownership_of(ownership.split(" "))!
     for line in text.split("\n"):
         words := line.split(" ")
         match words[0]:

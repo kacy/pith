@@ -253,25 +253,9 @@ list_sort_floats_copy|b|own|-|as list_sort_copy, then sorted as f64 bits
 list_sort_uints_copy|b|own|-|as list_sort_copy, then sorted as u64
 list_slice_copy|b,-,-|own|collections/list/sort_slice.rs:129|forwards to pith_list_slice: fresh list with the source's tag, elements pushed with retain when the tag is counted
 second|b,b|borrow:1|runtime_core/mod.rs:100|returns b unchanged with no retain; a is ignored. Counted only if the caller passes counted values
-Channel|-,-|own|-|fresh channel, refs=1 (concurrency/channel/); payload_tag is an element-tag code
-pith_channel_retain|b|-|concurrency/channel/handle.rs:327|RETAIN: adds one count to arg 0; garbage handles ignored
-pith_channel_release|c|-|concurrency/channel/handle.rs:335|RELEASE: drops one count; the last frees the channel and releases still-queued values by payload tag (concurrency/channel/)
-pith_channel_send|b,c|-|concurrency/channel/mod.rs:129|value is stored raw (ring try_enqueue concurrency/channel/, or pending_value concurrency/channel/) and later handed to a receiver or released by free_channel, so the channel takes the caller's count. CONDITIONAL: consumed only when the call returns 1; on 0 (closed, garbage handle, undelivered rendezvous) nothing is stored and the caller keeps its count. With payload_tag 0 the value is not counted. A blocking send takes and returns its own ParkCount on the channel (net zero)
-pith_channel_try_send|b,c|-|concurrency/channel/mod.rs:163|as pith_channel_send: consumed only on return 1; on 0 (full, closed, no waiting receiver) the caller keeps its count. Detached unbuffered try_send deposits are drained by a receiver or released on channel drop
-pith_channel_recv|b|own|concurrency/channel/mod.rs:237|returns a fresh optional shell (optional_tuple, pith_struct_alloc with no dtor) or 0 for none; the payload is the count the channel held (moved, not retained), now owned by the caller separately from the shell
-pith_channel_recv_pair|b|pair:own|concurrency/channel/mod.rs:244|second register is the dequeued value carrying the channel's count (moved to caller); 0 when is_ok=0
-pith_channel_try_recv|b|own|concurrency/channel/mod.rs:250|as pith_channel_recv: fresh shell, payload count moved from the channel to the caller
-pith_channel_try_recv_pair|b|pair:own|concurrency/channel/mod.rs:257|payload count moved from the channel to the caller; 0 when is_ok=0
-pith_channel_close|b|-|concurrency/channel/mod.rs:297|returns 1/0; discards only a blocking sender's pending deposit (that sender wakes with 0 and retains ownership), leaving detached try_send deposits to be drained or released on drop
-pith_channel_is_closed|b|-|-|
-pith_select_new||-|concurrency/channel/select.rs|a box that pith_select_received or pith_select_end frees, not a counted value
-pith_select_recv|-,c|-|concurrency/channel/select.rs|the select owns the count of the channel until pith_select_wait gives it back
-pith_select_send|-,c,c|-|concurrency/channel/select.rs|as pith_select_recv, and the value's count goes to the channel when this arm is picked, or is released by the channel's payload tag
-pith_select_wait|-,-|-|concurrency/channel/select.rs|position of the picked arm; releases the channels and the values that were not sent
-pith_select_received|-|own|concurrency/channel/select.rs|as pith_channel_recv: fresh shell, payload count moved from the channel to the caller, 0 for none
-pith_select_end|-|-|concurrency/channel/select.rs|
-pith_channel_len|b|-|-|
-pith_channel_cap|b|-|-|
+Channel|-,-|own|-|fresh channel, refs=1 (concurrency/channel.rs); payload_tag is an element-tag code
+pith_channel_retain|b|-|concurrency/channel.rs|RETAIN: adds one count to arg 0; garbage handles ignored
+pith_channel_release|c|-|concurrency/channel.rs|RELEASE: drops one count; the last frees the channel and releases still-queued values by payload tag
 pith_task_is_done|-|-|-|task handle is a slab id, not counted
 pith_task_detach|-|-|-|task handle not counted; a finished task's unawaited result is not released
 pith_green_maybe_yield||-|-|

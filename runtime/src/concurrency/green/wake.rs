@@ -111,7 +111,7 @@ fn wake_placed(id: TaskId, may_move: bool) {
     }
 }
 
-/// the Parked -> Ready claim both wake paths make, deciding in the same CAS
+/// the Parked -> Ready claim that a wake makes, deciding in the same CAS
 /// which worker will resume the task. returns the worker to enqueue it on
 /// (`Some(None)` only in the defensive never-pinned case), or `None` when the
 /// task was not parked: still `Running` (the pending flag is set so the yield
@@ -197,51 +197,6 @@ pub(crate) fn wake_step(word: u64, home_for: impl FnOnce(Option<usize>) -> Optio
         S_RUNNING => WakeStep::Pend(word | S_WAKE_PENDING),
         _ => WakeStep::Skip,
     }
-}
-
-/// wake a parked green task and, if it is truly parked, run `fetch` and hand it
-/// the result: a channel send that wakes a parked receiver dequeues on the
-/// receiver's behalf, so the receiver resumes with the value in hand instead of
-/// re-locking the channel and re-trying the ring. this is go-style direct
-/// handoff, but the ring stays the ordering source so fifo holds. `fetch` runs only
-/// after the task is claimed (the Parked -> Ready CAS), which is what makes
-/// handing over safe: a task that is still `Running` might complete its own
-/// attempt, so it gets a plain pending-flag wake and the value stays in the
-/// ring. a `fetch` that comes back empty (a racing consumer drained the ring)
-/// still wakes the task valueless; it re-checks and re-parks, the usual
-/// tolerance.
-pub(crate) fn wake_with<F: FnOnce() -> Option<i64>>(id: TaskId, fetch: F) {
-    let Some(block) = sync_block(id) else {
-        return;
-    };
-    let Some(owner) = claim_parked(block, true) else {
-        return;
-    };
-    // the claim above made this thread the only one touching the handoff cell
-    // until the task is enqueued (below) and resumed: a Parked task is in no
-    // queue, and every other waker now reads Ready and no-ops. see the field
-    // doc on `SyncBlock::handoff` for the publication argument.
-    let value = fetch();
-    // SAFETY: exclusive by the claim, as documented on the field.
-    unsafe { *block.handoff.get() = value };
-    match owner {
-        Some(w) => enqueue_woken(w, id),
-        None => enqueue_fresh(id),
-    }
-}
-
-/// take (and clear) the value a waker handed to task `id`, if any. the first
-/// thing a resumed channel block site checks.
-///
-/// the id is a parameter for the same reason `park_current` takes one: the one
-/// caller reads it *before* parking and passes it back in afterwards, so the
-/// resumed path never re-derives its identity from a thread-local.
-pub(crate) fn take_handoff(id: TaskId) -> Option<i64> {
-    let block = sync_block(id)?;
-    // SAFETY: only the running task itself reads its handoff cell, and a
-    // claiming waker only writes it while the task is Parked. the state
-    // machine keeps the two disjoint (see `SyncBlock::handoff`).
-    unsafe { (*block.handoff.get()).take() }
 }
 
 /// push a *fresh* (never-resumed) task onto a stealable queue and wake one idle

@@ -1,11 +1,11 @@
 # facts_test.pith - what the checker knows about the runtime's functions
 
-from facts import COPYING, EVICTING, MAP_FUNCTIONS, NEVER_RETURN, RELEASES, RETAINS, TAGGED_STORES, UNTAGGED_CONSTRUCTORS, Facts, Ownership, ResultValue
+from facts import BUILTIN_FUNCTIONS, COPYING, EVICTING, NEVER_RETURN, RELEASES, RETAINS, TAGGED_STORES, UNTAGGED_CONSTRUCTORS, Facts, Ownership, ResultValue
 import std.fs as fs
 from std.collections import any
 from test_ir import test_facts
 
-test "every function in a list is one that the runtime or the maps have":
+test "every function in a list is one that the runtime, the maps or the channels have":
     facts := test_facts()!
     mut unknown: List[String] := []
     for list in [RETAINS, RELEASES, UNTAGGED_CONSTRUCTORS, NEVER_RETURN]:
@@ -17,18 +17,19 @@ test "every function in a list is one that the runtime or the maps have":
             unknown.push(name)
     assert_eq(unknown.join(" "), "")
 
-test "every function of std.runtime.maps is in the table":
+test "every function of std.runtime.maps and std.runtime.channel is in the table":
     facts := test_facts()!
     mut unknown: List[String] := []
-    for line in fs.read("std/runtime/maps.pith")!.split("\n"):
-        if let function = line.strip_prefix("pub fn "):
-            name := function.split_once("(").unwrap_or((function, "")).0
-            if not facts.is_map_function(name):
-                unknown.push(name)
+    for module in ["maps", "channel"]:
+        for line in fs.read("std/runtime/{module}.pith")!.split("\n"):
+            if let function = line.strip_prefix("pub fn "):
+                name := function.split_once("(").unwrap_or((function, "")).0
+                if not facts.is_builtin(name):
+                    unknown.push(name)
     assert_eq(unknown.join(" "), "")
 
 test "every part of a name is in the name of a function":
-    mut names := MAP_FUNCTIONS.keys()
+    mut names := BUILTIN_FUNCTIONS.keys()
     names.extend(test_facts()!.runtime_functions())
     mut parts := EVICTING.copy()
     parts.extend(COPYING)

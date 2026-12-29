@@ -8,6 +8,7 @@ pub(super) use super::inliner::is_inline_candidate;
 use super::inliner::{define_with_inlining, BuiltFunc};
 use super::instrumentation::{cached_data_gv, declare_sanitize_hooks};
 use super::lower::{compile_ir_function_with_loc, Global, ModuleCtx};
+use super::post_passes::atomics::Atomic;
 use super::post_passes::loop_hoist::{HoistCallSets, LASTING_FLAGS};
 use super::symtab::{build_dense_file_table, emit_overflow_trap_table, emit_symtab_data};
 use crate::{CodeGen, CompileError};
@@ -395,11 +396,18 @@ pub fn compile_from_ir_with_options(
         release_other: &release_other,
         preserve_live: &preserve_live,
     };
+    let mut atomic_calls = HashMap::new();
+    if fast_paths {
+        for (id, function) in c_functions.externs.values() {
+            atomic_calls.extend(Atomic::of(function.symbol()).map(|atomic| (id.as_u32(), atomic)));
+        }
+    }
     let compiled_meta = define_with_inlining(
         codegen,
         built,
         &hoist_calls,
         preempt_yield_id,
+        &atomic_calls,
         options.inline_small_fns,
     )?;
     if let Some((table_id, len_id)) = overflow_traps_data {

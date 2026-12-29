@@ -11,11 +11,11 @@ pub NOT_DEFINED := "a call of a function that nothing defines"
 
 ## calls that keep the count of an argument only when they succeed, which their
 ## result says.
-CONDITIONAL_TAKES := {"pith_channel_send", "pith_channel_try_send", "pith_list_set_value_owned_checked"}
+CONDITIONAL_TAKES := {"channel_send", "channel_try_send", "pith_list_set_value_owned_checked"}
 
 ## calls that hand back an optional without a shell when nothing came.
 OPTIONAL_RESULTS := {
-    "pith_channel_recv", "pith_channel_try_recv", "pith_select_received", "pith_list_pop_opt", "map_pop_opt", "map_pop_ikey_opt", "map_pop_bkey_opt"
+    "channel_recv", "channel_try_recv", "select_received", "pith_list_pop_opt", "map_pop_opt", "map_pop_ikey_opt", "map_pop_bkey_opt"
 }
 
 ## the instructions of one block, as they change its state.
@@ -323,10 +323,10 @@ impl Transfer:
             return true
         return self.check.facts.ownership(callee) == none and self.check.stored_slots.contains(callee)
 
-    ## what a runtime function does with counts, also when it is one of the maps in Pith. none
+    ## what a runtime function does with counts, also when it is one of the builtins in Pith. none
     ## for a closure or any other function of the program, whatever its name is.
     fn runtime_ownership(callee: String) -> Ownership?!Undecided:
-        if self.is_closure_call(callee) or self.check.ir.function_names.contains(callee) and not self.check.facts.is_map_function(callee):
+        if self.is_closure_call(callee) or self.check.ir.function_names.contains(callee) and not self.check.facts.is_builtin(callee):
             return none
         if let ownership = self.check.facts.ownership(callee):
             return ownership
@@ -520,7 +520,7 @@ impl Transfer:
         if call.kind == "unknown":
             fail Undecided.Because(MEETS_UNKNOWN)
         is_counted := has_count(call.kind)
-        is_receive := call.callee == "pith_channel_recv_pair" or call.callee == "pith_channel_try_recv_pair"
+        is_receive := call.callee == "channel_recv_pair" or call.callee == "channel_try_recv_pair"
         mut is_borrowed := false
         if let ownership = self.runtime_ownership(call.callee)!:
             self.consume(call, ownership)!

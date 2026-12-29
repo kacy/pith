@@ -246,8 +246,9 @@ hand-written IR tests.)
 The callee is either a declared function whose retkind is `result_reg` or
 `result_reg_f`, or a runtime builtin whose row in `runtime_functions.txt`
 returns `I64,I64` (including both fallible Result builtins and consumed
-zero-allocation optional getters such as `pith_list_{get,first,last}_opt_pair`
-and `pith_channel_*_recv_pair`). A `float` payload
+zero-allocation optional getters such as `pith_list_{get,first,last}_opt_pair`).
+`channel_recv_pair` and `channel_try_recv_pair` are functions
+of the first kind, in `std.runtime.channel`. A `float` payload
 from a runtime builtin arrives as the f64's bits in the second integer word,
 where a `result_reg_f` function returns an actual f64; the consumer handles
 both. A plain `call` to a pair-returning callee is a consumer error, as is an
@@ -764,6 +765,10 @@ Pith function, which it gets as the handle of the closure. The one that takes a 
 name (`RUNS_CLOSURE` in `backend/shared/pith/facts.pith`). Only names that start with
 `pith_` can be in such a block, and they can't be in any other. A test in
 `runtime/src/abi.rs` compares the declarations in `std/` with the functions.
+
+Both backends write a call of one of the atomic operations (`runtime/src/atomics.rs`) as an
+instruction. A build with a sanitizer or a quarantine on Cranelift keeps the calls, because
+the thread sanitizer only knows the operations of code that it has instrumented.
 
 ### The Pith library
 

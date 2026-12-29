@@ -9,15 +9,15 @@ is about what one costs and what `close` does.
 
 ## What a channel costs
 
-448 bytes, plus 16 for each slot. The slots are allocated up front, and rounded up to
-a power of two (at least 2):
+192 bytes, plus 16 for each slot. The slots are allocated up front, and rounded up to
+a power of two (at least 2). A channel without a buffer has one slot that it doesn't use:
 
 | Channel | Bytes |
 |---|---|
-| `Channel[Int]()` | 448 |
-| `Channel[Int](1)` | 480 |
-| `Channel[Int](64)` | 1,472 |
-| `Channel[Int](256)` | 4,544 |
+| `Channel[Int]()` | 208 |
+| `Channel[Int](1)` | 224 |
+| `Channel[Int](64)` | 1,216 |
+| `Channel[Int](256)` | 4,288 |
 
 You pay for the slots even if you never send anything, so don't ask for a huge
 capacity just in case. The most you can have is 16,777,216. Ask for more and that's
@@ -27,13 +27,13 @@ To see what your own program uses, run it with `PITH_PERF_STATS=1`. It prints a 
 like this when it exits:
 
 ```
-  channels: new=1 closed=0 freed=1 retained_bytes=4544 freed_bytes=4544
+  channels: new=1 closed=0 freed=1 retained_bytes=4288 freed_bytes=4288
 ```
 
 `retained_bytes` is everything the program ever allocated for channels, and
 `freed_bytes` is what it gave back.
 
-**Note:** a gRPC or HTTP/2 stream holds about 5 KB of channels on the client while
+**Note:** a gRPC or HTTP/2 stream holds about 4.5 KB of channels on the client while
 it's open.
 
 ## What close does

@@ -163,7 +163,8 @@ fn ir_try_emit_opt_pair_call(idx: Int, recv_idx: Int, call_name: String, pair_na
     if idx != ir_opt_pair_consumed_idx:
         return -1
     ir_opt_pair_consumed_idx = -1
-    if pair_name.len() == 0 or ir_is_declared_callable(pair_name):
+    is_receive := call_name == "channel_recv" or call_name == "channel_try_recv"
+    if pair_name.len() == 0 or (ir_is_declared_callable(pair_name) and not is_receive):
         return -1
     opt_tid := c_get_expr_type(idx)
     if opt_tid < 0:
@@ -174,7 +175,7 @@ fn ir_try_emit_opt_pair_call(idx: Int, recv_idx: Int, call_name: String, pair_na
     pay_kind := ir_opt_pair_payload_kind(ir_type_from_tid(opt_info.inner))
     if pay_kind.len() == 0:
         return -1
-    if call_name == "pith_channel_recv" or call_name == "pith_channel_try_recv":
+    if is_receive:
         if ir_runtime_opt_producer_payload_kind(idx, call_name, obj_type).len() > 0:
             return -1
     elif not ir_expr_is_borrowed(recv_idx):
@@ -1610,7 +1611,7 @@ fn ir_emit_general_method_call(idx: Int, hooks: IrEmitHooks) -> Int:
             opt_pair_emitted = true
         else:
             ir_emit_call_text(r, call_name, ret_type, call_arg_count, call_arg_text)
-    # pith_channel_send / pith_channel_try_send consume the value's count only
+    # channel_send / channel_try_send consume the value's count only
     # when they return 1; on 0 (full or closed channel) the caller still holds
     # that count and must release it before continuing.
     if store_spec.fail_release_kind.len() > 0 and store_spec.store_value_pos >= 0 and store_spec.store_value_pos < arg_regs.len():

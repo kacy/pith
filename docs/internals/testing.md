@@ -477,7 +477,8 @@ order that a test almost never hits, or that only ARM processors have.
   before a wait (`runtime/src/fdio/state.rs`).
 - Then the test builds wrong versions of the module, each with one edit, such as a fence that
   is gone. It also runs the model with each order in these two files made too weak. It fails
-  unless the model finds the error. `std/runtime/handle_table.pith` is the first module.
+  unless the model finds the error. `std/runtime/handle_table.pith` and
+  `std/runtime/channel.pith` have a model.
 
 If you change such a module, change its model and its wrong versions with it. An edit that no
 longer applies fails the test. `runtime/loom_pith/src/lib.rs` explains how to add a model,

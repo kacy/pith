@@ -10,7 +10,7 @@ from checker import c_generic_node_tids, c_user_method
 from checker_tables import c_get_expr_type, called_declaration, get_definition_of, is_interface_value_type
 from checker_methods import method_tid_key, has_method_declaration, get_method_declaration_index
 from driver import get_resolved_module_path
-from pith_builtins import ASSERTIONS, TABLE_TRACE, TESTING, TYPES_WITH_METHODS, builtin_method, builtins_of, builtins_of_map, builtins_of_set, pith_builtins
+from pith_builtins import ASSERTIONS, SELECT, TABLE_TRACE, TESTING, TYPES_WITH_METHODS, builtin_method, builtins_of, builtins_of_map, builtins_of_set, pith_builtins
 from types import TID_STRING, get_type_info, get_type_name, is_error_type, is_integer_type
 
 # the kinds of type with no pith methods of their own
@@ -313,7 +313,7 @@ fn push_typed_method(tid: Int, name: String, fns: ProgramFns, out: List[Int]):
         push_builtin_method(tid, name, fns, out)
 
 fn push_builtin_method(tid: Int, name: String, fns: ProgramFns, out: List[Int]):
-    type_name := if tid == TID_STRING: "string" else: get_type_name(tid)
+    type_name := if tid == TID_STRING: "string" else: strip_generic_params(get_type_name(tid))
     push_builtin(builtin_method(type_name, name), fns, out)
 
 fn push_implicit_call(receiver_idx: Int, name: String, fns: ProgramFns, calls: List[Int]):
@@ -493,9 +493,8 @@ fn push_module_call(module: Int, receiver_idx: Int, name: String, fns: ProgramFn
     return true
 
 # a method call: the declaration the receiver's type names, or every method
-# with this name when the type does not say. a builtin collection, channel or
-# task has no pith methods, so a call on one adds nothing. some other builtin
-# types have some.
+# with this name when the type does not say. a builtin collection or task has no
+# pith methods, so a call on one adds nothing. the other builtin types have some.
 fn push_method(receiver_idx: Int, name: String, fns: ProgramFns, out: List[Int]):
     tid := c_get_expr_type(receiver_idx)
     if is_error_type(tid):
@@ -930,6 +929,9 @@ fn collect_reachable_edges(
             push_builtin(name, fns, out)
     if node.kind == "interp_spec":
         push_builtin("format_pad", fns, out)
+    if node.kind == "select_expr":
+        for name in SELECT:
+            push_builtin(name, fns, out)
     for call in implicit_calls(idx, fns):
         resolve_call(call, module, fns, out)
     for child in node.children:

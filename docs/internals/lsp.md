@@ -72,9 +72,10 @@ what `pith check` reports.
   answers with the identifier's range, or null when the cursor is not
   on a renameable symbol. A rename to an empty string, or to anything
   that is not a plain identifier (first byte alpha or `_`, the rest
-  alphanumeric or `_`), is refused with null. The rename of a struct, an
-  enum or an interface is refused too, because the definition map does
-  not hold the uses in type annotations. The analysis includes the
+  alphanumeric or `_`), is refused with null. The definition map does not
+  hold the uses of a type in annotations, patterns and imports, so for a
+  struct, an enum, an interface or a type alias the server looks for the
+  name in the files that can see the type. The analysis includes the
   `test` blocks of imported files, which `pith check` skips, so a rename
   changes them and references lists them. The standard library's tests
   are included only when the open file is part of it.

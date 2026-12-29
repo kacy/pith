@@ -5,11 +5,8 @@
 //! Core refcounted cstring allocation, retain/release, concatenation, and
 //! comparison live in `runtime_core::cstring`.
 
-pub mod multi_search;
 pub mod search;
-pub mod substring;
 
-pub use multi_search::*;
 pub use search::*;
 
 use crate::collections::list::PithList;

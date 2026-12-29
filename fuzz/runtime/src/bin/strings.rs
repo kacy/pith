@@ -160,17 +160,14 @@ fuzz_target!(|data| {
                 let n = PStr::new(input.rest(), kind >> 2);
                 let (hc, nc) = (h.content(), n.content());
                 let first = find_from(&hc, &nc, 0);
-                assert_eq!(pith_runtime::pith_cstring_index_of(h.ptr(), n.ptr()), first.map_or(-1, |i| i as i64));
-                assert_eq!(pith_runtime::pith_cstring_contains(h.ptr(), n.ptr()), first.is_some() as i64);
-                assert_eq!(pith_runtime::pith_cstring_starts_with(h.ptr(), n.ptr()), hc.starts_with(&nc) as i64);
-                assert_eq!(pith_runtime::pith_cstring_ends_with(h.ptr(), n.ptr()), hc.ends_with(&nc) as i64);
+                assert_eq!(pith_runtime::pith_cstring_index_of_from(h.ptr(), n.ptr(), 0), first.map_or(-1, |i| i as i64));
                 let last = match (std::str::from_utf8(&hc), std::str::from_utf8(&nc)) {
                     (Ok(hs), Ok(ns)) => hs.rfind(ns).map_or(-1, |i| i as i64),
                     _ => -1,
                 };
                 assert_eq!(pith_runtime::pith_cstring_last_index_of(h.ptr(), n.ptr()), last);
                 let any = hc.iter().position(|b| nc.contains(b)).map_or(-1, |i| i as i64);
-                assert_eq!(pith_runtime::pith_cstring_index_of_any(h.ptr(), n.ptr()), any);
+                assert_eq!(pith_runtime::pith_cstring_index_of_any_from(h.ptr(), n.ptr(), 0), any);
             }
             5 => {
                 let a = PStr::new(input.chunk(), kind);

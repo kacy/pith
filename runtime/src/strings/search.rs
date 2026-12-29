@@ -35,29 +35,6 @@ fn contains<const MEMBERS: usize>(set: u64, byte: u8) -> bool {
     found
 }
 
-/// The place of every byte that is 0xff, as bits. The others are 0. There are 8, 16, 32 or 64
-/// bytes.
-#[inline(always)]
-pub(crate) fn bits_of(hits: &[u8]) -> u64 {
-    let mut bits = 0;
-    #[cfg(target_arch = "x86_64")]
-    if hits.len() >= 16 {
-        for (i, group) in hits.chunks_exact(16).enumerate() {
-            use std::arch::x86_64::{_mm_loadu_si128, _mm_movemask_epi8};
-            // SAFETY: a group has 16 bytes, and every x86-64 CPU has these instructions.
-            let group = unsafe { _mm_movemask_epi8(_mm_loadu_si128(group.as_ptr().cast())) };
-            bits |= u64::from(group as u16) << (i * 16);
-        }
-        return bits;
-    }
-    for (i, word) in hits.chunks_exact(8).enumerate() {
-        let ones = u64::from_le_bytes(word.try_into().unwrap_or_default()) & 0x0101_0101_0101_0101;
-        // the product has the lowest bit of every byte in its highest byte
-        bits |= (ones.wrapping_mul(0x0102_0408_1020_4080) >> 56) << (i * 8);
-    }
-    bits
-}
-
 /// Fewer than 8 bytes, and zeros after them. It reads some of them twice, which takes fewer
 /// branches than one at a time.
 ///
@@ -93,10 +70,13 @@ impl<const MEMBERS: usize, const BOTH: bool> Pair<MEMBERS, BOTH> {
         if any == 0 {
             return None;
         }
-        hits.chunks(32).enumerate().find_map(|(i, half)| {
-            let bits = bits_of(half);
-            (bits != 0).then(|| i * 32 + bits.trailing_zeros() as usize)
-        })
+        for (i, word) in hits.chunks_exact(8).enumerate() {
+            let word = u64::from_le_bytes(word.try_into().unwrap_or_default());
+            if word != 0 {
+                return Some(i * 8 + word.trailing_zeros() as usize / 8);
+            }
+        }
+        None
     }
 
     /// The first of `count` places, in blocks of `N`. There are at least that many: the last
@@ -209,11 +189,7 @@ pub(crate) fn find_from(text: &[u8], part: &[u8], start: usize) -> Option<usize>
 fn find(text: &[u8], part: &[u8]) -> Option<usize> {
     let last = match part {
         [] => return Some(0),
-        [byte] => {
-            // SAFETY: `memchr` reads the text, and no more.
-            let found = unsafe { libc::memchr(text.as_ptr().cast(), i32::from(*byte), text.len()) };
-            return place_of(found, text);
-        }
+        [byte] => return find_byte(text, *byte),
         _ => part.len() - 1,
     };
     if last >= text.len() {
@@ -240,6 +216,14 @@ fn find(text: &[u8], part: &[u8]) -> Option<usize> {
     place_of(found, text)
 }
 
+/// The first place where a text has a byte.
+#[inline(always)]
+fn find_byte(text: &[u8], byte: u8) -> Option<usize> {
+    // SAFETY: `memchr` reads the text, and no more.
+    let found = unsafe { libc::memchr(text.as_ptr().cast(), i32::from(byte), text.len()) };
+    place_of(found, text)
+}
+
 /// The place of what a C function found in a text, or none for null.
 fn place_of(found: *mut libc::c_void, text: &[u8]) -> Option<usize> {
     (!found.is_null()).then(|| found as usize - text.as_ptr() as usize)
@@ -252,7 +236,7 @@ pub(crate) fn find_any_from(text: &[u8], members: &[u8], start: usize) -> Option
     let is_long = rest.len() >= FEW_PLACES;
     let place = match members.len() {
         0 => None,
-        1 => find(rest, members),
+        1 => find_byte(rest, members[0]),
         2 if is_long => find_member::<2>(members, rest),
         2..=4 => find_member::<4>(members, rest),
         5..=8 => find_member::<8>(members, rest),
@@ -337,37 +321,6 @@ pub unsafe extern "C" fn pith_find_pair(start: *const u8, count: i64, distance: 
         }
     };
     place_or_minus_one(place)
-}
-
-// A compiler from before `std/runtime/text.pith` had these methods calls the functions below.
-
-#[no_mangle]
-pub unsafe extern "C" fn pith_cstring_index_of(a: *const i8, b: *const i8) -> i64 {
-    unsafe { pith_cstring_index_of_from(a, b, 0) }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn pith_cstring_contains(a: *const i8, b: *const i8) -> i64 {
-    unsafe { i64::from(pith_cstring_index_of_from(a, b, 0) >= 0) }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn pith_cstring_index_of_any(a: *const i8, b: *const i8) -> i64 {
-    unsafe { pith_cstring_index_of_any_from(a, b, 0) }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn pith_cstring_starts_with(s: *const i8, prefix: *const i8) -> i64 {
-    // SAFETY: Both arguments are null or valid null-terminated C strings.
-    let res = unsafe { with_cstr_bytes2(s, prefix, |bytes, p| bytes.starts_with(p)) }.unwrap_or(false);
-    i64::from(res)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn pith_cstring_ends_with(s: *const i8, suffix: *const i8) -> i64 {
-    // SAFETY: Both arguments are null or valid null-terminated C strings.
-    let res = unsafe { with_cstr_bytes2(s, suffix, |bytes, suf| bytes.ends_with(suf)) }.unwrap_or(false);
-    i64::from(res)
 }
 
 #[cfg(test)]

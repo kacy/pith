@@ -147,7 +147,6 @@ mod loom_models;
 
 // Companion module aliases kept for clean intra-crate paths.
 pub use concurrency::blocking;
-pub use strings::substring;
 
 // Crate-root FFI re-exports used by codegen, tests, and fuzz targets.
 pub use collections::list::{

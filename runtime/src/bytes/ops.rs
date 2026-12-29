@@ -499,38 +499,6 @@ pub unsafe extern "C" fn pith_bytes_index_of_byte_from(handle: i64, byte: i64, s
         .unwrap_or(-1)
 }
 
-#[inline(always)]
-fn bytes_index_of_ascii_case_from_impl(data: &[u8], needle: &[u8], start: i64) -> i64 {
-    if needle.is_empty() {
-        return -1;
-    }
-    let start_idx = start.max(0) as usize;
-    crate::strings::multi_search::find_ascii_case_from(data, needle, start_idx)
-        .map_or(-1, |idx| idx as i64)
-}
-
-/// First byte offset at or after `start` where `needle` occurs in `handle`
-/// under ASCII case-insensitive comparison, or -1 when absent, when `needle`
-/// is empty, or when either handle is invalid. Uses the case-folded packed-pair
-/// AVX2/SSE2/NEON kernel.
-///
-/// # Safety
-/// handles must be valid PithBytes or garbage.
-#[no_mangle]
-pub unsafe extern "C" fn pith_bytes_index_of_ascii_case_from(
-    handle: i64,
-    needle: i64,
-    start: i64,
-) -> i64 {
-    // SAFETY: Both handles are validated by `with_bytes2` before borrowing their slices.
-    unsafe {
-        with_bytes2(handle, needle, |data, pat| {
-            bytes_index_of_ascii_case_from_impl(data, pat, start)
-        })
-    }
-    .unwrap_or(-1)
-}
-
 /// First byte offset at or after `start` where any byte of `needles` occurs in
 /// `handle`, or -1 when absent, when `needles` is empty, or when either handle
 /// is invalid.

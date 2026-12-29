@@ -131,8 +131,8 @@ newer one, and stops with an illegal instruction elsewhere.
 
 Most programs gain little from it. On 2026-12-27, the benchmark suite ran at most
 1% faster on average when the programs and the runtime were built for CPUs with
-AVX2. The runtime already looks for newer instructions when it parses JSON,
-searches text or hashes.
+AVX2. The runtime already looks for newer instructions when it searches text or
+hashes.
 
 ## A note on how these are measured
 

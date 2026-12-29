@@ -1,0 +1,115 @@
+# json.decode_text gives back what json.encode_value wrote, for generated values.
+
+import std.json as json
+
+struct Item:
+    pub id: Int
+    pub name: String
+    pub price: Float
+    pub open: Bool
+    pub note: String?
+    pub score: Int?
+    pub ratio: Float?
+    pub done: Bool?
+    pub tags: List[String]
+    pub counts: Map[String, Int]
+    pub grid: List[List[Int]]
+    pub ratios: Map[String, List[Float]]
+    pub next: Item?
+    pub parts: List[Item]
+    pub named: Map[String, Item]
+
+PIECES := ["a", "bc", "\"", "\\", "\n", "\t", "\r", chr(1), chr(31), "é", "中", "😀", " ", "{{", "a longer piece", "/"]
+
+struct Generator:
+    mut state: Int
+
+impl Generator:
+    fn below(limit: Int) -> Int:
+        self.state = (self.state * 1103515245 + 12345) % 2147483648
+        return self.state / 65536 % limit
+
+    fn number() -> Int:
+        limits := [-9223372036854775807 - 1, 9223372036854775807, 9999, 10000, -1]
+        pick := self.below(10)
+        if pick < limits.len():
+            return limits[pick]
+        return (self.below(30000) - 15000) * (1 + self.below(30000)) * (1 + self.below(3000))
+
+    fn fraction() -> Float:
+        scale := [1.0, 1e-12, 1e10, 1e280, 1e-300][self.below(5)]
+        return self.number().to_float() / 7.0 * scale
+
+    fn text() -> String:
+        mut out := ""
+        for _ in 0..self.below(9):
+            out = out + PIECES[self.below(PIECES.len())]
+        return out
+
+    fn item(depth: Int) -> Item:
+        out := Item(self.number(), self.text(), self.fraction(), self.below(2) == 0, none, none, none, none, [], {}, [], {}, none, [], {})
+        if self.below(2) == 0:
+            out.note = self.text()
+            out.score = self.number()
+        if self.below(2) == 0:
+            out.ratio = self.fraction()
+            out.done = self.below(2) == 0
+        for _ in 0..self.below(5):
+            out.tags.push(self.text())
+            out.counts[self.text()] = self.number()
+            out.grid.push(if self.below(3) == 0: [] else: [self.number(), self.number()])
+            out.ratios[self.text()] = [self.fraction(), self.fraction()]
+        if depth > 0:
+            if self.below(2) == 0:
+                out.next = self.item(depth - 1)
+            for _ in 0..self.below(3):
+                out.parts.push(self.item(depth - 1))
+                out.named[self.text()] = self.item(depth - 1)
+        return out
+
+# structs are compared by identity, so this looks at the fields. the text of a map has its
+# keys in order.
+fn same(a: Item, b: Item) -> Bool:
+    if a.id != b.id or a.name != b.name or a.price != b.price or a.open != b.open:
+        return false
+    if a.note != b.note or a.score != b.score or a.ratio != b.ratio or a.done != b.done:
+        return false
+    if "{a.tags} {a.counts} {a.grid} {a.ratios}" != "{b.tags} {b.counts} {b.grid} {b.ratios}":
+        return false
+    if a.parts.len() != b.parts.len() or a.named.len() != b.named.len():
+        return false
+    if (a.next == none) != (b.next == none):
+        return false
+    if let next = a.next:
+        if let other = b.next:
+            if not same(next, other):
+                return false
+    for part, i in a.parts:
+        if not same(part, b.parts[i]):
+            return false
+    for key, item in a.named:
+        if not b.named.contains_key(key) or not same(item, b.named[key]):
+            return false
+    return true
+
+fn main() -> Int!:
+    source := Generator(20261229)
+    mut wrong := 0
+    mut size := 0
+    for round in 0..600:
+        item := source.item(round % 4)
+        text := json.encode_value(item)!
+        size += text.len()
+        read := json.decode_text[Item](text)
+        if read.is_err:
+            print("round {round}: {read.err.message}")
+            wrong += 1
+        elif not same(item, read.ok):
+            print("round {round} differs")
+            wrong += 1
+        # the maps of the copy were filled in another order
+        elif json.encode_value(read.ok)! != text:
+            print("round {round} has another text the second time")
+            wrong += 1
+    print("wrong {wrong}, bytes {size}")
+    return 0

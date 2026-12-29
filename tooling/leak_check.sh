@@ -224,6 +224,7 @@ cases=(
   tests/leaks/leak_json_decode_struct
   tests/leaks/leak_json_fill_struct
   tests/leaks/leak_json_fill_nested
+  tests/leaks/leak_json_encode_value
   tests/leaks/leak_json_parse_restore
   tests/leaks/leak_json_parse_decode_list
   tests/leaks/leak_toml_parse_restore

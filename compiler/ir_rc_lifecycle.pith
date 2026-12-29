@@ -419,8 +419,8 @@ fn ir_select_value_is_binding(idx: Int, v: Int) -> Bool:
 # retained under as it lands in the temp, or "" where branches land as is. the
 # kinds are the ones every consumer retains a borrow of and releases an owned
 # value of the same way, so a branch retained here reads like a call result.
-# the shell of an optional or a tuple is retained as a whole. a result is left
-# out: its box has rules of its own.
+# the shell of an optional or a tuple is retained as a whole. so is the box of a
+# result, and ir_emit_owned_branch_value then gives the branch a box of its own.
 fn ir_branch_retain_kind(idx: Int) -> String:
     kind := ir_rc_kind(ir_infer_type(idx))
     if kind == "string" or kind == "list" or kind == "map" or kind == "set" or kind == "bytes":
@@ -431,7 +431,7 @@ fn ir_branch_retain_kind(idx: Int) -> String:
         tid := c_get_expr_type(idx)
         if tid >= 0:
             whole := get_type_info(tid).kind
-            if whole == "tuple" or whole == "optional":
+            if whole == "tuple" or whole == "optional" or whole == "result":
                 return "tuple"
     return ""
 
@@ -2064,9 +2064,9 @@ pub fn ir_method_result_retains_over_args(emit_name: String) -> Bool:
 fn ir_method_result_transfers_count(emit_name: String) -> Bool:
     return emit_name == "map_take" or emit_name == "map_take_ikey" or emit_name == "map_take_bkey"
 
-## release what the call argument at `expr_idx` leaves behind once the call returns. a widened
-# argument's register is a wrapper that the operand release must not touch, but the wrapper
-# is a fresh shell this caller built, and the shell releases know how to drop it.
+## release what the call argument at `expr_idx` leaves behind once the call returns. the
+## register of a widened argument has a fresh shell that this caller built around the operand,
+## so the shell goes and the operand's own release is left out.
 pub fn ir_release_fresh_arg(expr_idx: Int, reg: Int):
     if ir_arg_release_is_skipped(expr_idx):
         ir_release_fresh_shell(expr_idx, reg)
@@ -2456,20 +2456,7 @@ pub fn ir_emit_result_box_release(reg: Int, tid: Int):
 # emitter could not count hands back an inner box it took no count on and
 # stays out, exactly as it does for the optional predicate.
 fn ir_expr_is_fresh_result_box(expr_idx: Int) -> Bool:
-    if expr_idx < 0:
-        return false
-    en := get_node(expr_idx)
-    if en.kind != "call" and en.kind != "method_call" and en.kind != "await":
-        if en.kind != "field_access" and en.kind != "index" and en.kind != "try" and en.kind != "try_expr" and en.kind != "unwrap" and en.kind != "catch_expr" and en.kind != "catch_block" and not ir_is_branching_expr_kind(en.kind):
-            return false
-        if ir_expr_is_borrowed(expr_idx):
-            return false
-    if ir_value_extraction_is_uncounted(expr_idx):
-        return false
-    tid := c_get_expr_type(expr_idx)
-    if tid < 0:
-        return false
-    return get_type_info(tid).kind == "result"
+    return expr_idx >= 0 and ir_read_hands_over_a(expr_idx, "result")
 
 # --- the four "is this a fresh temporary?" predicates -----------------------
 #
@@ -2731,7 +2718,7 @@ fn ir_read_hands_over_a(expr_idx: Int, kind: String) -> Bool:
         return not ir_value_extraction_is_uncounted(expr_idx)
     if ir_is_branching_expr_kind(en.kind) or en.kind == "field_access" or en.kind == "index":
         return not ir_expr_is_borrowed(expr_idx)
-    if en.kind == "try" or en.kind == "try_expr" or en.kind == "catch_expr" or en.kind == "catch_block":
+    if en.kind == "try" or en.kind == "try_expr" or en.kind == "unwrap" or en.kind == "catch_expr" or en.kind == "catch_block":
         return not ir_expr_is_borrowed(expr_idx)
     return false
 

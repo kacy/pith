@@ -274,6 +274,7 @@ cases=(
   tests/leaks/leak_compare_fresh_struct
   tests/leaks/leak_compare_fresh_tuple
   tests/leaks/leak_unwrapped_tuple_operand
+  tests/leaks/leak_unwrapped_and_branch_values
   "tests/leaks/leak_crosskind_binding SHAPE=1"
   "tests/leaks/leak_crosskind_binding SHAPE=2"
   "tests/leaks/leak_crosskind_binding SHAPE=3"

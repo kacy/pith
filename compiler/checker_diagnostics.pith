@@ -136,7 +136,7 @@ pub fn checker_end_dedup():
     checker_dedup_seen = {}
 
 ## everything reported since the last checker_reset_diagnostics, in the
-## order it was reported. nothing is filtered or deduplicated, and
+## order it was reported, each once. nothing is filtered, and
 ## warnings share the list with errors — the `severity` field is the
 ## only thing telling them apart. nothing resets between modules, so
 ## each c_run_module result also carries the earlier modules' entries.
@@ -224,7 +224,17 @@ fn checker_record_at(node_idx: Int, pos: (Int, Int), severity: String, code: Str
     mut recorded_severity := severity
     if severity == "error" and checker_severity_override.len() > 0:
         recorded_severity = checker_severity_override
-    checker_diagnostics.push(Diagnostic(recorded_severity, code, told_apart(message_without_alias_receivers(message)) + checker_message_suffix, checker_file_path, pos.0, pos.1, told_apart(fix)))
+    found := Diagnostic(recorded_severity, code, told_apart(message_without_alias_receivers(message)) + checker_message_suffix, checker_file_path, pos.0, pos.1, told_apart(fix))
+    if not was_recorded(found):
+        checker_diagnostics.push(found)
+
+# whether the same diagnostic is there already. a signature is resolved when its function is
+# registered and again when the body is checked, and either can find what is wrong with it.
+fn was_recorded(found: Diagnostic) -> Bool:
+    for d in checker_diagnostics:
+        if d.line == found.line and d.col == found.col and d.code == found.code and d.message == found.message and d.file == found.file:
+            return true
+    return false
 
 ## report an error against a specific AST node, for a site that holds
 ## the offending node but is not the node currently being checked — an

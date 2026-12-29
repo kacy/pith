@@ -99,9 +99,11 @@ pub mut ir_cas_return_fns_exported: Map[String, Bool] := {}
 pub mut ir_interface_type_ids: Map[String, Int] := {}
 ## "InstanceType.method" -> specialized method IR symbol (persistent across modules).
 pub mut ir_impl_method_specializations: Map[String, String] := {}
-## imported module global initializers (`__init_globals_*`) collected in
-## emission order so the entry module's `main` invokes them after all tracers.
-pub mut ir_startup_init_funcs: List[String] := []
+## the function that builds each imported module's globals (`__init_globals_*`), by module
+## path. the entry module's `main` calls them after all tracers, in ir_startup_order.
+pub mut ir_startup_init_funcs: Map[String, String] := {}
+## the paths of the imported modules in the order in which they build their globals.
+mut ir_startup_order: List[String] := []
 ## imported module tracer registration functions (`__cc_register_tracers_m*`)
 ## collected in emission order so every tracer is registered before any global init.
 pub mut ir_startup_tracer_funcs: List[String] := []
@@ -131,8 +133,16 @@ pub fn ir_is_node_reachable(idx: Int) -> Bool:
 
 ## clear the cross-module startup initializer and tracer lists before a new combined build.
 pub fn reset_startup_init_funcs():
-    ir_startup_init_funcs = []
+    ir_startup_init_funcs = {}
     ir_startup_tracer_funcs = []
+
+## set the order in which the imported modules build their globals.
+pub fn set_startup_order(paths: List[String]):
+    ir_startup_order = paths
+
+## the functions that build the imported modules' globals, in the order of the calls.
+pub fn startup_init_calls() -> List[String]:
+    return ir_startup_order.filter(fn(path: String) => ir_startup_init_funcs.contains_key(path)).map(fn(path: String) => ir_startup_init_funcs[path])
 
 ## declare the direct import roots and paths for the next emit_ir call.
 pub fn set_import_roots(roots: List[Int], paths: List[String]):

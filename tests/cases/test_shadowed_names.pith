@@ -1,0 +1,158 @@
+# a local with the name of a function, a builtin, a type or a module has it in its own block
+# only, and so has a name in the initializer of a global, in the default of a field, and in a
+# task or a closure.
+from std.text import is_valid
+import std.strings as strings
+
+struct Size:
+    n: Int
+
+enum Color:
+    Red
+    Tone(Int)
+
+fn ratio(n: Int) -> Float?:
+    return if n > 0: n.to_float() + 0.5 else: none
+
+fn text(n: Int) -> String:
+    return "text {n}".to_upper()
+
+fn pick[T](a: T, _b: T) -> T:
+    return a
+
+# the defaults are built in the functions below, some of which have a local `text` or `value`
+struct Label:
+    first: String = text(4)
+    second: String = if let value = ratio(1): "{value}".to_upper() else: "none"
+    third: fn() -> String = fn() -> String => text(5)
+
+# each `value` and `word` below is its own, and the last arms read the globals
+half := match ratio(1):
+    value => value + 1.0
+    none => 0.0
+value := "global".to_upper()
+word := "word".to_upper()
+both := match ratio(0):
+    word => word.to_string()
+    none => value + word
+chosen := if let value = ratio(0): value.to_string() else: value + "!"
+make := fn(local: Bool) -> String:
+    if local:
+        value := [1.5]
+        return "{value}"
+    return value
+threadlocal kept := match ratio(0):
+    value => value.to_string()
+    none => value + "?"
+
+fn functions(local: Bool) -> String:
+    if local:
+        text := 1.5
+        ratio := "own".to_upper()
+        pick := [text]
+        max := ratio + "!"
+        return "{text} {ratio} {pick} {max}"
+    return "{text(1)} {ratio(2).unwrap_or(0.0)} {pick(3, 4)} {pick("a", "b")} {max(5, 6)} {[1].map(text)}"
+
+fn modules(local: Bool) -> String:
+    if local:
+        strings := ["s".to_upper()]
+        is_valid := strings[0]
+        return "{strings} {is_valid}"
+    return "{strings.is_digit("7")} {is_valid("x")}"
+
+fn types(local: Bool) -> String:
+    if local:
+        Size := "s".to_upper()
+        Color := [Size]
+        return "{Size} {Color}"
+    size := Size(3)
+    tone := match Color.Tone(size.n):
+        Color.Red => 0
+        Color.Tone(n) => n
+    return "{size.n} {tone}"
+
+# the function first, and then the local that has its value
+fn function_first() -> String:
+    before := text(1)
+    text := text(2)
+    mut ratio := ratio(3).unwrap_or(0.0)
+    ratio += 1.0
+    return "{before} {text} {ratio}"
+
+# a name in two blocks, for values that are counted in different ways and for one that is not
+fn siblings(which: Int) -> String:
+    mut found := "none"
+    if which == 0:
+        same := 1.5
+        found = "{same}"
+    elif which == 1:
+        same := "s".to_upper()
+        found = same
+    elif which == 2:
+        same := [Size(1), Size(2)]
+        found = "{same[1].n}"
+    else:
+        same := {"k".to_upper(): 2.5}
+        found = "{same}"
+    match Color.Tone(which):
+        Color.Tone(same) if same == 2 => return found + "!"
+        _ =>
+            same := [found]
+            return same[0]
+
+fn defaults(text: Int) -> String:
+    value := [text]
+    label := Label()
+    return "{label.first} {label.second} {label.third()} {text} {value}"
+
+fn looped_defaults() -> String:
+    mut found: List[String] := []
+    for text in [1.5]:
+        label := Label(second: "own")
+        found.push("{label.first} {label.second} {label.third()} {text}")
+    return found.join(",")
+
+fn joined(text: String, n: Int) -> String:
+    return "{text} {n}"
+
+fn called(make: fn() -> String) -> String:
+    return make()
+
+fn tasks(local: Bool):
+    if local:
+        word := "task".to_upper()
+        print(await (spawn joined(word, word.len())))
+        value := 2
+        print(await (spawn called(fn() -> String => "{word} {value}")))
+    print(await (spawn joined(word, word.len())))
+    print(await (spawn called(fn() -> String => "{word} {value}")))
+
+# a parameter, a loop variable and a capture each have the name where they are
+fn closures(value: Int) -> List[fn(Int) -> String]:
+    mut made: List[fn(Int) -> String] := []
+    for word in [1.5]:
+        made.push(fn(half: Int) -> String => "{word} {value} {half}")
+    made.push(fn(value: Int) -> String => "{word} {value} {half}")
+    made.push(fn(n: Int) -> String:
+        if n > 1:
+            word := n
+            half := "h".to_upper()
+            return "{word} {value} {half}"
+        return "{word} {value} {half}"
+    )
+    return made
+
+fn main():
+    print("{half} {value} {word} {both} {chosen} {make(true)} {make(false)} {kept}")
+    for local in [true, false]:
+        print(functions(local))
+        print(modules(local))
+        print(types(local))
+        tasks(local)
+    print(function_first())
+    for which in 0..4:
+        print(siblings(which))
+    print("{defaults(1)} | {looped_defaults()}")
+    for each in closures(9):
+        print("{each(1)} {each(2)}")

@@ -294,7 +294,10 @@ initializers (`<mod>___init_globals_<N>`) are recorded into
 `pith test` main), `ir_emit_startup_calls` invokes every module's
 `__cc_register_tracers_m*` strictly before any `__init_globals*` so
 `pith_share` calls during global initialization always see registered
-tracers. `ir_driver` simply concatenates module line streams, deduplicates
+tracers. The initializers run in the order that `startup_order` in
+`compiler/driver.pith` gives: the modules of `std.runtime` and their imports,
+the other imported modules with each after its own imports, and the entry
+module last. `ir_driver` simply concatenates module line streams, deduplicates
 repeated function bodies, and validates the combined IR without post-hoc
 textual rewriting.
 

@@ -148,11 +148,10 @@ pub mut generic_declaration_map: Map[String, Int] := {}
 mut checking_test_decl := false
 # associated types: interface base name -> csv of declared type-member names.
 mut interface_assoc_types: Map[String, String] := {}
-# an impl's bindings, keyed "ConcreteType.Item" -> bound type TID.
-mut assoc_type_binding: Map[String, Int] := {}
-# the bound type's *node* (not the resolved tid), so a binding written in terms
-# of the type's own generic params (`type Item = U`, `type Item = I.Item`) can
-# be resolved per instance with the instance's type args substituted in.
+# an impl's bindings, keyed "ConcreteType.Item" -> the bound type's *node*, not a
+# resolved tid, so a binding written in terms of the type's own generic params
+# (`type Item = U`, `type Item = I.Item`) can be resolved per instance with the
+# instance's type args substituted in.
 mut assoc_type_binding_node: Map[String, Int] := {}
 # ConcreteType -> csv of the associated-type names it binds, so a call site can
 # substitute them (Item -> Int) when resolving a method's return/param types.
@@ -327,7 +326,6 @@ pub fn initialize_checker(file_path: String):
     predeclared_type_ids.clear()
     generic_declaration_map.clear()
     interface_assoc_types.clear()
-    assoc_type_binding.clear()
     assoc_type_binding_node.clear()
     type_assoc_names.clear()
     active_assoc_bindings.clear()
@@ -1525,6 +1523,33 @@ fn resolve_impl_target_base(type_node: Node, validate: Bool) -> String:
 # pass 1 — impl declarations
 # ---------------------------------------------------------------
 
+# an associated type is another name for the type that its impl binds it to, so each use of
+# the name in the impl becomes that type: `x: Out` under `type Out = List[T]` is `x: List[T]`.
+fn expand_associated_types(impl_node: Node):
+    mut bound: Map[String, Int] := {}
+    for child in impl_node.children:
+        if node_kind(child) == "assoc_type_bind":
+            expand_type_names(node_child(child, 0), bound)
+            bound.insert(node_value(child), node_child(child, 0))
+    for child in impl_node.children:
+        if node_kind(child) == "fn_decl" or node_kind(child) == "pub":
+            expand_type_names(child, bound)
+
+fn expand_type_names(idx: Int, bound: Map[String, Int]):
+    node := get_node(idx)
+    if node.kind == "type":
+        if let type_idx = bound.get(node.value):
+            named := get_node(type_idx)
+            replace_node(idx, named.kind, named.value, named.children)
+        return
+    mut visible := bound
+    for name in type_parameter_names(node):
+        if visible.contains_key(name):
+            visible = visible.copy()
+            visible.remove(name)
+    for child in node.children:
+        expand_type_names(child, visible)
+
 fn register_implementation_declaration(node_idx: Int, node: Node):
     # children[0] is the target type (or interface type if "impl X for Y:")
     # optional for_type node follows
@@ -1592,12 +1617,12 @@ fn register_implementation_declaration(node_idx: Int, node: Node):
         if cn.kind == "assoc_type_bind":
             bound_tid := resolve_type_implementation(cn.children[0])
             active_assoc_bindings.insert(cn.value, bound_tid)
-            assoc_type_binding.insert(concrete_name + "." + cn.value, bound_tid)
             assoc_type_binding_node.insert(concrete_name + "." + cn.value, cn.children[0])
             register_impl_member_module(cn.children[0], current_checker_module_path)
             assoc_names_for_type.push(cn.value)
     if assoc_names_for_type.len() > 0:
         type_assoc_names.insert(concrete_name, assoc_names_for_type.join(","))
+        expand_associated_types(node)
 
     # register each method (skip first method_start children)
     mut skip := method_start
@@ -7797,10 +7822,8 @@ fn receiver_type_arguments(receiver_tid: Int) -> TypeArguments:
     owner := extract_base_type_name(get_type_name(receiver_tid))
     if type_assoc_names.contains_key(owner):
         for assoc in type_assoc_names[owner].split(","):
-            binding := owner + "." + assoc
-            if assoc_type_binding.contains_key(binding):
-                names.push(assoc)
-                tids.push(assoc_type_binding[binding])
+            names.push(assoc)
+            tids.push(resolve_assoc_type_of_instance(receiver_tid, assoc))
     return TypeArguments(names, tids)
 
 # ---------------------------------------------------------------
@@ -11411,7 +11434,6 @@ pub struct CheckerSnapshot:
     pub generic_declaration_map: Map[String, Int]
     pub checking_test_decl: Bool
     pub interface_assoc_types: Map[String, String]
-    pub assoc_type_binding: Map[String, Int]
     pub assoc_type_binding_node: Map[String, Int]
     pub type_assoc_names: Map[String, String]
     pub active_assoc_bindings: Map[String, Int]
@@ -11495,7 +11517,6 @@ pub fn take_checker_snapshot() -> CheckerSnapshot:
         generic_declaration_map: generic_declaration_map.copy(),
         checking_test_decl: checking_test_decl,
         interface_assoc_types: interface_assoc_types.copy(),
-        assoc_type_binding: assoc_type_binding.copy(),
         assoc_type_binding_node: assoc_type_binding_node.copy(),
         type_assoc_names: type_assoc_names.copy(),
         active_assoc_bindings: active_assoc_bindings.copy(),
@@ -11580,7 +11601,6 @@ pub fn restore_checker_snapshot(s: CheckerSnapshot):
     generic_declaration_map = s.generic_declaration_map.copy()
     checking_test_decl = s.checking_test_decl
     interface_assoc_types = s.interface_assoc_types.copy()
-    assoc_type_binding = s.assoc_type_binding.copy()
     assoc_type_binding_node = s.assoc_type_binding_node.copy()
     type_assoc_names = s.type_assoc_names.copy()
     active_assoc_bindings = s.active_assoc_bindings.copy()

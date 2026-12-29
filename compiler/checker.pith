@@ -10900,6 +10900,7 @@ fn instantiate_generic_struct_type(decl_idx: Int, type_args: List[Int]) -> Int:
     mut field_types: List[Int] := []
     mut field_pub: List[Bool] := []
     mut field_mut: List[Bool] := []
+    user := enter_signature_scope(decl_idx)
     for child in decl.children:
         cn := get_node(child)
         if cn.kind == "field":
@@ -10922,6 +10923,7 @@ fn instantiate_generic_struct_type(decl_idx: Int, type_args: List[Int]) -> Int:
                     struct_field_default_nodes.insert(inst_name + "." + fname, cn.children[1])
             else:
                 field_types.push(TID_ERR)
+    leave_signature_scope(user)
     set_type_info(tid, ti_struct(inst_name, field_names, field_types, field_pub, field_mut))
     enter_request(previous_request)
     return tid
@@ -10951,6 +10953,7 @@ fn instantiate_generic_enum_type(decl_idx: Int, type_args: List[Int]) -> Int:
     register_enum_instance_meta(tid, decl_idx, base_name)
     mut variant_names: List[String] := []
     mut variant_types: List[List[Int]] := []
+    user := enter_signature_scope(decl_idx)
     for child in decl.children:
         cn := get_node(child)
         if cn.kind == "variant":
@@ -10959,6 +10962,7 @@ fn instantiate_generic_enum_type(decl_idx: Int, type_args: List[Int]) -> Int:
             for vc in cn.children:
                 vtypes.push(resolve_type_with_substitution_map(vc, generic_params, type_args))
             variant_types.push(vtypes)
+    leave_signature_scope(user)
     set_type_info(tid, ti_enum(inst_name, variant_names, variant_types))
     enter_request(previous_request)
     return tid
@@ -11040,6 +11044,8 @@ fn enter_module_context(module_path: String) -> String:
 struct SignatureScope:
     module_path: String
     aliases: Map[String, String]
+    subst_params: List[String]
+    subst_args: List[Int]
 
 # the import aliases recorded for `module_path`, parsed once. a large program
 # resolves a method signature from another module many times over.
@@ -11058,13 +11064,18 @@ fn signature_module_aliases(module_path: String) -> Map[String, String]:
 # resolve type names as the module that declared `decl_idx` wrote them, until
 # leave_signature_scope. a signature's bare `Config` means its own module's
 # Config; read from the caller's module it means whichever module registered that
-# name last. this swaps only what a type lookup reads, so it is cheap enough to
-# run per call, unlike enter_module_context.
+# name last. the type parameters of the generic body being checked are out of scope
+# too: a declaration never means them, even where one shares a name with a type that
+# the declaration uses. this swaps only what a type lookup reads, so it is cheap enough
+# to run per call, unlike enter_module_context.
 fn enter_signature_scope(decl_idx: Int) -> SignatureScope:
     return enter_module_scope(if has_declaration_module(decl_idx): declaration_module(decl_idx) else: current_checker_module_path)
 
 fn enter_module_scope(declared_in: String) -> SignatureScope:
-    saved := SignatureScope(current_checker_module_path, module_aliases)
+    saved := SignatureScope(current_checker_module_path, module_aliases, active_subst_params, active_subst_args)
+    if active_subst_params.len() > 0:
+        active_subst_params = []
+        active_subst_args = []
     if declared_in != current_checker_module_path:
         current_checker_module_path = declared_in
         set_defining_module(declared_in)
@@ -11075,6 +11086,8 @@ fn leave_signature_scope(saved: SignatureScope):
     current_checker_module_path = saved.module_path
     set_defining_module(saved.module_path)
     module_aliases = saved.aliases
+    active_subst_params = saved.subst_params
+    active_subst_args = saved.subst_args
 
 # " in first[Int]": the specialization a report inside a generic body was
 # found at.

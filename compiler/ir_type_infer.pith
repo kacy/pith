@@ -253,6 +253,17 @@ pub fn ir_map_init_target(name: String, target_type: String) -> String:
     mut val_type := ir_lookup_map_value_type(name)
     if val_type.len() == 0 and ir_global_map_value_types.contains_key(name):
         val_type = ir_global_map_value_types[name]
+    return ir_map_target_of_values(target_type, val_type)
+
+# the same for a map stored into the variable at `target_idx`. its checked type says what
+# the values are, where a name can be a global of two modules.
+pub fn ir_map_store_target(target_idx: Int, name: String, target_type: String) -> String:
+    tid := c_get_expr_type(target_idx)
+    if tid < 0 or get_type_info(tid).kind != "map":
+        return ir_map_init_target(name, target_type)
+    return ir_map_target_of_values(target_type, ir_type_from_tid(get_type_info(tid).value_type))
+
+fn ir_map_target_of_values(target_type: String, val_type: String) -> String:
     if val_type == "string":
         if target_type == "map":
             return "map_str_val"
@@ -2079,6 +2090,8 @@ pub fn ir_is_type_node_kind(kind: String) -> Bool:
 pub fn ir_top_level_decl_name(node: Node) -> String:
     if ir_is_fn_decl_kind(node.kind) or node.kind == "struct_decl" or node.kind == "struct" or node.kind == "enum_decl" or node.kind == "enum":
         return ir_base_decl_name(node.value)
+    if node.kind == "threadlocal" and node.children.len() > 0:
+        return ir_top_level_decl_name(get_node(node.children[0]))
     if ir_is_binding_kind(node.kind):
         return ir_binding_name(node)
     return ""

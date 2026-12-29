@@ -1,0 +1,98 @@
+# a local that holds the value of a global keeps it when the global gets another one from
+# another module. a global that the program never assigns is read without a count, so
+# every form of assignment has to be seen when that is decided.
+import held_globals
+import held_globals as held
+from held_globals import by_name, own_name, by_renamed as other, own_renamed as own_other, own_text_name, own_text_appended
+from held_globals_star import change_by_star, change_own_star
+
+fn put[T](value: T, items: List[String]) -> T:
+    held.by_generic = items
+    held.own_generic = items
+    return value
+
+fn twice(title: String, hold: fn(fn() -> Void) -> String, change: fn() -> Void):
+    print("{title}: {hold(change)}, {hold(change)}")
+
+fn change_module():
+    held_globals.by_module = ["module", "{held_globals.by_module.len()}"]
+
+fn change_own_module():
+    held_globals.own_module = ["module", "{held_globals.own_module.len()}"]
+
+fn change_alias():
+    held.by_alias = ["alias", "{held.by_alias.len()}"]
+
+fn change_own_alias():
+    held.own_alias = ["alias", "{held.own_alias.len()}"]
+
+fn change_name():
+    by_name = ["name", "{by_name.len()}"]
+
+fn change_own_name():
+    own_name = ["name", "{own_name.len()}"]
+
+fn change_renamed():
+    other = ["renamed", "{other.len()}"]
+
+fn change_own_renamed():
+    own_other = ["renamed", "{own_other.len()}"]
+
+fn change_generic():
+    print("{put(1, ["generic", "{held.by_generic.len()}"])}")
+
+fn change_text_module():
+    held.text_module = "module {held.text_module.len()}"
+
+fn change_text_appended():
+    held.text_appended += " and {held.text_appended.len()}"
+
+fn change_own_text_name():
+    own_text_name = "name {own_text_name.len()}"
+
+fn change_own_text_appended():
+    own_text_appended += " and {own_text_appended.len()}"
+
+# the same reads outside the module that declares the globals
+fn hold_here():
+    a := held.by_module
+    b := by_name
+    c := other
+    d := held.own_module
+    e := own_name
+    f := own_other
+    g := own_text_name
+    change_module()
+    change_name()
+    change_renamed()
+    change_own_module()
+    change_own_name()
+    change_own_renamed()
+    change_own_text_name()
+    print("here: {a} {b} {c} {d} {e} {f} {g}")
+
+fn main():
+    twice("module", held.hold_by_module, change_module)
+    twice("alias", held.hold_by_alias, change_alias)
+    twice("name", held.hold_by_name, change_name)
+    twice("renamed", held.hold_by_renamed, change_renamed)
+    twice("star", held.hold_by_star, change_by_star)
+    twice("closure", held.hold_by_closure, fn():
+        held.by_closure = ["closure", "{held.by_closure.len()}"]
+    )
+    twice("generic", held.hold_by_generic, change_generic)
+    twice("own module", held.hold_own_module, change_own_module)
+    twice("own alias", held.hold_own_alias, change_own_alias)
+    twice("own name", held.hold_own_name, change_own_name)
+    twice("own renamed", held.hold_own_renamed, change_own_renamed)
+    twice("own star", held.hold_own_star, change_own_star)
+    twice("own closure", held.hold_own_closure, fn():
+        held.own_closure = ["closure", "{held.own_closure.len()}"]
+    )
+    twice("own generic", held.hold_own_generic, change_generic)
+    twice("text", held.hold_text_module, change_text_module)
+    twice("appended", held.hold_text_appended, change_text_appended)
+    twice("own text", held.hold_own_text_name, change_own_text_name)
+    twice("own appended", held.hold_own_text_appended, change_own_text_appended)
+    print("inner: {held.hold_inner()}, {held.hold_inner()}")
+    hold_here()

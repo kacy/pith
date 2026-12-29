@@ -1,0 +1,26 @@
+# a task assigns the globals of another module. it has threadlocals of its own,
+# and shares the plain number.
+import module_global_store as store
+from module_global_store import trail, note as remark
+
+fn work(name: String) -> String:
+    store.count += 1
+    store.depth = 9
+    store.note = name
+    remark += "!"
+    trail = [name, store.note]
+    return store.per_thread()
+
+fn main():
+    store.count = 4
+    store.note = "main"
+    trail = ["main"]
+    task := spawn work("task")
+    print(await task)
+    inline := spawn (fn() -> String:
+        store.note = "closure"
+        store.trail.push(remark)
+        return store.per_thread()
+    )()
+    print(await inline)
+    print("{store.per_thread()} {store.count}")

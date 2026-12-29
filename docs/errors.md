@@ -1886,24 +1886,11 @@ error[E320]: Res.drop() runs automatically when the last reference is released; 
   fix: let the value go out of scope, or give the type a close method that releases the resource and leaves the value safe to drop
 ```
 
-### E321: a default that calls another module's function
+### E321: retired
 
-A field's default is evaluated where the struct is built. If the default calls
-a function, that name belongs to the module that declares the struct, and code
-in another module can't rely on it: the name may be missing there, or may be a
-different function. So a struct built outside its module has to be given that
-field. A decoder such as `json.decode` builds the default the way its own module
-does, and needs nothing.
-
-Defaults that call no function are not affected. Literals, `none`, enum
-variants, struct values and builtins mean the same thing in every module.
-
-```
-error[E321]: the default of 'size' in Options calls a function, which only module 'lib' can do
-  4 |     options := lib.Options(name: "a")
-                               ^
-  fix: give 'size' a value here, or add a function to 'lib' that builds the struct
-```
+E321 refused to build a struct in another module when the default of an omitted field calls a
+function. A default is now evaluated in the module that declares the struct, so it can call
+that module's functions, private ones too.
 
 ### E322: a sorted copy that nothing uses
 

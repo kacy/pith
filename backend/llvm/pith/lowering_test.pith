@@ -522,6 +522,12 @@ test "an index is tested once, and only when the ir asks for it":
     assert(not none_asked.contains("icmp ult"))
     assert(has_line(none_asked, ["getelementptr inbounds [8 x i8]"]))
 
+test "an array in a struct is a field to llvm":
+    f := lowered(with_array("load 55 ys; array_field 53 55 16 40; array_load 54 i64 53 51 5 -; array_copy 50 53 40; store t 54", ""))!
+    assert(has_line(f, ["getelementptr inbounds i8, ptr %v", "i64 16"]))
+    assert(has_line(f, ["load i64, ptr %v", "!tbaa !3"]))
+    assert(not f.contains("!tbaa !33"))
+
 test "a function reads the arrays that it takes and writes the one it returns":
     ir := with_array("array ys 40; array_addr 55 ys; call 56 g void 2 50 55; array_addr 57 table; array_copy 57 55 40", "func g 2 void; param from array:40; param to result:40; array_addr 2 from; array_addr 3 to; array_copy 3 2 40; iconst 4 0; ret 4; endfunc")
     text := emitted(ir, {})!

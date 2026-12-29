@@ -21,6 +21,7 @@ mod tests;
 pub use closure::*;
 pub use cstring::*;
 pub use cstring_ops::*;
+pub use pool::{STRUCT_POOL_BYTES_OFFSET, STRUCT_POOL_HEADS_OFFSET, STRUCT_POOL_NEXT_OFFSET};
 pub use primitives::*;
 pub use struct_rc::*;
 pub use struct_weak::*;

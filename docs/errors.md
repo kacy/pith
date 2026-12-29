@@ -123,6 +123,10 @@ error[E202]: unknown type: Foob
                 ^
 ```
 
+A module gives access only to the types that it declares. `front.Point(1, 2)` is this error if
+the module `front` imports `Point` from another module. Import the type from the module that
+declares it.
+
 ### E203: duplicate definition
 
 Two functions, types or globals at the top of a module have the same name.

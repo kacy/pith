@@ -877,8 +877,6 @@ fn resolve_generic_type(base: String, type_args: List[Int]) -> Int:
         mkey := module_generic_target_name(module_aliases[parts.0], parts.1)
         if generic_declaration_map.contains_key(mkey):
             return instantiate_checked_generic_type(generic_declaration_map[mkey], type_args)
-        if has_generic_declaration(parts.1):
-            return instantiate_checked_generic_type(get_generic_declaration_index(parts.1), type_args)
     if has_generic_declaration(base):
         decl_idx := get_generic_declaration_index(base)
         return instantiate_checked_generic_type(decl_idx, type_args)
@@ -6012,6 +6010,9 @@ fn check_function_call(node: Node, scope_id: Int) -> Int:
             if gdecl.kind == "struct_decl":
                 return check_generic_struct_call_explicit(explicit_name, callee_node, arg_indices, scope_id)
             return check_generic_function_call_explicit(explicit_name, callee_node, arg_indices, scope_id)
+        # `mod.name[Int](x)`, and the module has nothing of the name to index either
+        if names_module_member(callee_node.children[0]) and is_error_type(c_check_expr(callee_node.children[0], scope_id)):
+            return TID_ERR
         return check_function_call_expression(callee_idx, arg_indices, scope_id)
 
     if callee_node.kind == "ident":
@@ -7401,11 +7402,22 @@ fn argument_expression_index(arg_idx: Int) -> Int:
         return arg_node.children[0]
     return arg_idx
 
+# E202 for `mod.Name` when the module has no such type and another module of the program
+# has. a module does not give access to the types that it imports.
+fn report_type_not_in_module(at: Int, alias: String, name: String) -> Bool:
+    is_generic := has_generic_declaration(name) and declares_type(get_generic_declaration_index(name))
+    if lookup_type_id(name) < 0 and not is_generic:
+        return false
+    report_error_at(at, "E202", "unknown type: {alias}.{name}")
+    return true
+
 # `mod.name(x)` when the module has no such function. pith has no free-function
 # spelling for methods, so when `name` is a method on the first argument's type
 # the mistake is almost always the receiver form written inside out — say so,
 # because the plain "undefined function" reads like a typo.
 fn report_undefined_module_function(alias: String, name: String, arg_indices: List[Int], scope_id: Int):
+    if report_type_not_in_module(checker_current_node_index(), alias, name):
+        return
     message := "undefined function: " + alias + "." + name
     if arg_indices.len() > 0:
         recv_type := c_check_expr(argument_expression_index(arg_indices[0]), scope_id)
@@ -7956,17 +7968,12 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
             if has_generic_declaration(gen_ctor_name):
                 if get_node(get_generic_declaration_index(gen_ctor_name)).kind == "struct_decl":
                     return check_generic_struct_constructor(gen_ctor_name, arg_indices, scope_id)
-            if has_generic_declaration(method_name):
-                if get_node(get_generic_declaration_index(method_name)).kind == "struct_decl":
-                    return check_generic_struct_constructor(method_name, arg_indices, scope_id)
             callee_idx := module_member_binding(module_path, method_name)
             callee_type := binding_type_at(callee_idx)
             if callee_type < 0:
                 generic_name := module_generic_target_name(module_path, method_name)
                 if has_generic_declaration(generic_name):
                     return check_generic_function_call(generic_name, arg_indices, scope_id)
-                if has_generic_declaration(method_name):
-                    return check_generic_function_call(method_name, arg_indices, scope_id)
             if callee_type < 0:
                 report_undefined_module_function(recv_name, method_name, arg_indices, scope_id)
                 return TID_ERR
@@ -8999,7 +9006,8 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
                 return binding_type_at(member_idx)
             if has_generic_declaration(module_name) and refuse_as_value(node_idx, "{obj_name}.{field_name}", get_generic_declaration_index(module_name)):
                 return TID_ERR
-            report_error("E209", "module '" + obj_name + "' has no function '" + field_name + "'")
+            if not report_type_not_in_module(node_idx, obj_name, field_name):
+                report_error("E209", "module '" + obj_name + "' has no function '" + field_name + "'")
             return TID_ERR
 
     # a generic enum's bare name checks as the error type (only instances

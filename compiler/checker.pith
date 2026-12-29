@@ -5552,7 +5552,7 @@ fn check_decode_target(decl_idx: Int, target: Int) -> Bool:
     if module == current_checker_module_path or not DECODER_MODULES.contains(module) or is_error_type(target):
         return true
     called := module.split(".")[1] + "." + strip_generic_params(get_node(decl_idx).value)
-    if get_type_info(target).kind != "struct":
+    if get_type_info(target).kind != "struct" or has_no_known_fields(target):
         report_error("E219", "{called} makes a struct, not {type_text(target)}")
         return false
     visited: Map[Int, Bool] := {}
@@ -5560,6 +5560,10 @@ fn check_decode_target(decl_idx: Int, target: Int) -> Bool:
     if problem != "":
         report_error("E219", "{called} cannot make {type_text(target)}: {problem}")
     return problem == ""
+
+# whether a type only looks like a struct without fields: an interface or a builtin type.
+fn has_no_known_fields(tid: Int) -> Bool:
+    return is_interface_type(tid) or ["Mutex", "WaitGroup", "Semaphore", "AtomicInt"].contains(get_type_name(tid))
 
 # what keeps a decoder from making the value at `path`, whose type is `tid`, or "". every
 # decoder makes String, Int, Bool, structs with public fields, and optionals of those. json
@@ -5575,7 +5579,7 @@ fn undecodable(tid: Int, in_json: Bool, path: String, holders: List[Int], visite
         "optional" if get_type_info(info.inner).kind != "optional" => return undecodable(info.inner, in_json, path, [], visited)
         "list" if in_json and get_type_info(info.inner).kind != "optional" => return undecodable(info.inner, in_json, path, [], visited)
         "map" if in_json and info.key_type == lookup_type_id("String") and get_type_info(info.value_type).kind != "optional" => return undecodable(info.value_type, in_json, path, [], visited)
-        "struct" =>
+        "struct" if not has_no_known_fields(tid) =>
             if holders.contains(tid):
                 return "'{path}' is in another {type_text(tid)}, and so on without an end"
             if visited.contains_key(tid):

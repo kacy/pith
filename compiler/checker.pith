@@ -20,7 +20,7 @@
 from types import TypeInfo, ti_struct, ti_enum, ti_function, ti_optional, ti_result, ti_tuple, ti_list, ti_map, ti_task, add_type_info, set_type_info, register_type_name, register_qualified_type_name, lookup_type_id, lookup_qualified_type_id, lookup_entry_type_id, get_type_info, get_type_name, is_numeric_type, is_integer_type, is_error_type, is_none_type, initialize_type_table, TypeTableSnapshot, take_type_table_snapshot, restore_type_table_snapshot, TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, TID_ERR, TID_NONE, TID_POINTER, type_text
 from type_names import type_name_in, written_name
 from scope import reset_scope_arena, create_scope, binding_is_captured_past, define_binding, define_binding_at, lookup_binding, lookup_binding_index, lookup_binding_decl_node, binding_module_of_decl, lookup_binding_decl_node_in_module, binding_is_module_level, binding_is_local, set_binding_type_at, lookup_module_member, lookup_binding_index_preferring, binding_type_at, binding_decl_node_at, module_declared_top_level, set_defining_module, binding_mutable_at, get_scope_return_type, is_in_loop_scope, create_function_scope, create_loop_scope, ScopeSnapshot, take_scope_snapshot, restore_scope_snapshot
-from ast import Node, add_node, get_node, set_node_value, node_kind, node_value, node_child_count, node_child, append_node_child, rewrite_node, replace_node, discard_arm_values, from_import_names, from_import_name_aliases, from_import_alias_receiver, unwrap_tail_match, binding_name, extern_library, is_variadic, strip_generic_params
+from ast import Node, add_node, get_node, set_node_value, node_kind, node_value, node_child_count, node_child, append_node_child, rewrite_node, replace_node, discard_arm_values, from_import_names, from_import_name_aliases, from_import_alias_of, from_import_alias_receiver, unwrap_tail_match, binding_name, extern_library, is_variadic, strip_generic_params
 from errors import Diagnostic, has_errors
 from lexer import int_literal_magnitude
 from checker_modules import module_generic_target_name, module_default_alias, module_import_target_name, split_qualified_name, split_variant_pattern_name
@@ -4186,6 +4186,7 @@ fn check_assignment(node_idx: Int, scope_id: Int):
     mut op := node.value
     target_idx := node.children[0]
     mut value_idx := node.children[1]
+    note_local_alias_receiver(target_idx, scope_id)
     target_node := get_node(target_idx)
     if target_node.kind != "ident" and target_node.kind != "field_access" and target_node.kind != "index":
         refuse_target(target_idx)
@@ -4850,9 +4851,10 @@ fn check_for_statement(node: Node, scope_id: Int):
 # chain needs.
 pub fn c_check_expr(node_idx: Int, scope_id: Int) -> Int:
     prev := checker_set_current_node(node_idx)
-    node := get_node(node_idx)
+    mut node := get_node(node_idx)
     if node.kind == "method_call" or node.kind == "field_access" or node.kind == "call" or node.kind == "index":
         note_local_alias_receiver(node_idx, scope_id)
+        node = get_node(node_idx)
     mut result := TID_ERR
     if node.kind == "binary":
         result = check_binary_expression(node, scope_id)
@@ -4882,10 +4884,12 @@ pub fn c_ident_is_shadowed_alias(idx: Int) -> Bool:
 # not count: the alias keeps winning over those, as it did before.
 fn note_local_alias_receiver(node_idx: Int, scope_id: Int):
     mut base := node_idx
+    mut member := node_idx
     mut walking := true
     while walking:
         n := get_node(base)
         if (n.kind == "method_call" or n.kind == "field_access" or n.kind == "call" or n.kind == "index") and n.children.len() > 0:
+            member = base
             base = n.children[0]
         else:
             walking = false
@@ -4894,6 +4898,18 @@ fn note_local_alias_receiver(node_idx: Int, scope_id: Int):
         return
     if binding_is_local(scope_id, recv.value):
         local_alias_receivers.insert(base, true)
+    if let alias = from_import_alias_of(recv.value):
+        if binding_is_local(scope_id, alias):
+            restore_local_name(member, base, alias)
+
+# with `from m import f as g`, the parser reads each `g` as a member of m. put back what the
+# source says where `g` is a local.
+fn restore_local_name(member: Int, receiver: Int, name: String):
+    if node_kind(member) == "field_access":
+        replace_node(member, "ident", name, [])
+        return
+    replace_node(receiver, "ident", name, [])
+    replace_node(member, "call", "", get_node(member).children)
 
 # whether the identifier at `idx` names a module this file imports, rather
 # than a local that holds the same name there

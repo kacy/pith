@@ -1,0 +1,18 @@
+# a program that ignores SIGCHLD can't ask how its children ended, and it does so from the
+# start when its parent did. running a command then fails.
+
+import std.os as os
+import std.os.process as process
+
+extern "c":
+    fn signal(number: Int32, action: Int) -> Int
+
+IGNORE := 1
+
+fn main():
+    sigchld := if os.platform() == "linux": 17 else: 20
+    unsafe signal(Int32(sigchld), IGNORE)
+    command := process.command("sh").args(["-c", "echo text; exit 3"])
+    print("run: {command.run().err}")
+    print("output: {command.output().err}")
+    print("exec_output: {exec_output("echo text").err}")

@@ -57,6 +57,7 @@ MOST_WAITING := 65535
 STILL_CONNECTING := [115, 36]
 
 EBADF := 9
+EINVAL := 22
 
 # the codes, on linux or on macos, for a connection that failed while it waited to be
 # accepted. the next one may be fine
@@ -256,8 +257,11 @@ fn accept(listener: Int) -> Int!:
             report_waiting(code)
             sleep(pause_ms)
             pause_ms = longer(pause_ms)
+        elif code == EBADF or code == EINVAL:
+            # the system says EINVAL once a listener has been shut down
+            fail handles.CLOSED
         elif not LOST_ONE.contains(code):
-            fail if code == EBADF: handles.CLOSED else: fd.error_text(code)
+            fail fd.error_text(code)
     return 0
 
 # say on stderr that connections are waiting, since the server looks fine and answers no one
@@ -355,7 +359,22 @@ pub fn tcp_write(socket: Int, data: String) -> Int!:
 
 ## the builtin `tcp_write_bytes`: write some bytes. returns how many.
 pub fn tcp_write_bytes(socket: Int, data: Bytes) -> Int!:
-    wrote := unsafe handles.write_some(socket, handles.Kind.Socket, data.pointer(), data.len()) catch reason:
+    return write_after(socket, data, 0)
+
+## write all of some bytes, in as many writes as that takes. returns how many there were.
+pub fn write_all_bytes(socket: Int, data: Bytes) -> Int!:
+    total := data.len()
+    mut sent := 0
+    while sent < total:
+        wrote := write_after(socket, data, sent)!
+        if wrote <= 0:
+            fail "tcp: connection closed after writing {sent} of {total} bytes"
+        sent += wrote
+    return total
+
+# write some of the bytes that follow the first `sent`. returns how many.
+fn write_after(socket: Int, data: Bytes, sent: Int) -> Int!:
+    wrote := unsafe handles.write_some(socket, handles.Kind.Socket, data.pointer().offset(sent), data.len() - sent) catch reason:
         fail "tcp_write_bytes failed: {reason}"
     return wrote
 

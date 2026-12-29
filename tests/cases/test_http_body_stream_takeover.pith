@@ -8,6 +8,7 @@
 # http.take_connection hands the connection to a function as a reader and a
 # writer, here a toy upgrade that answers 101 and echoes upper-cased.
 
+import std.concurrent as concurrent
 import std.net.http as http
 import std.io as io
 import std.net.tls as tls
@@ -40,6 +41,13 @@ fn route(req: http.HttpRequestBytes) -> http.HttpResponse:
 # task), then send back upper-cased whatever arrives until the client closes.
 fn shout(r: io.BytesReader, w: io.BytesWriter) -> Int!:
     w.write_bytes(bytes.from_string_utf8("HTTP/1.1 101 Switching Protocols\r\nUpgrade: shout\r\nConnection: Upgrade\r\n\r\n"))!
+    # a client that waits for the greeting has sent nothing yet, so this gives up
+    limited := concurrent.with_timeout(concurrent.background(), 50)
+    first := r.read_bytes_ctx(limited.0, 1024)
+    if first.is_ok:
+        w.write_bytes(bytes.from_string_utf8("sent early: " + first.ok.to_string_utf8()! + ";"))!
+    elif first.err.is_deadline_exceeded():
+        w.write_bytes(bytes.from_string_utf8("quiet;"))!
     greeter := spawn greet(w)
     await greeter
     while true:
@@ -113,7 +121,7 @@ fn tls_case(config: http.ServerConfig) -> Int!:
     print("tls sized: " + last_body(tls_read_until(conn, "parts")))
     conn.write_all_bytes(bytes.from_string_utf8("GET /upgrade HTTP/1.1\r\nHost: x\r\nUpgrade: shout\r\nConnection: Upgrade\r\n\r\n"))!
     head := tls_read_until(conn, "ready;")
-    print("tls upgrade: " + head.contains("101 Switching Protocols").to_string() + ", greeting: " + head.contains("ready;").to_string())
+    print("tls upgrade: " + head.contains("101 Switching Protocols").to_string() + ", greeting: " + head.contains("quiet;ready;").to_string())
     conn.write_all_bytes(bytes.from_string_utf8("secret"))!
     print("tls echo: " + tls_read_until(conn, "SECRET"))
     conn.close()
@@ -176,12 +184,18 @@ fn main():
     tcp_write(up, "GET /upgrade HTTP/1.1\r\nHost: x\r\nUpgrade: shout\r\nConnection: Upgrade\r\n\r\n") catch 0
     head := read_until(up, "ready;")
     print("upgrade: " + head.substring(0, head.index_of("\r\n")))
-    print("greeting from another task: " + head.contains("\r\n\r\nready;").to_string())
+    print("greeting from another task: " + head.contains("\r\n\r\nquiet;ready;").to_string())
     tcp_write(up, "ping") catch 0
     print("echo: " + read_until(up, "PING"))
     tcp_write(up, " and pong") catch 0
     print("echo: " + read_until(up, "PONG"))
     tcp_close(up)
+
+    # bytes that came with the request are there at once
+    eager := tcp_connect("127.0.0.1", port) catch 0
+    tcp_write(eager, "GET /upgrade HTTP/1.1\r\nHost: x\r\nUpgrade: shout\r\nConnection: Upgrade\r\n\r\nhello") catch 0
+    print("eager: " + last_body(read_until(eager, "ready;")))
+    tcp_close(eager)
 
     if tls_case(config).is_err:
         print("tls case failed")

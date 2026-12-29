@@ -278,6 +278,19 @@ error[E216]: cannot assign to immutable variable 'x'
   fix: declare with 'mut': mut x := ...
 ```
 
+A global of another module follows the same rule. `config.port = 80`, `from config import
+port` with `port = 80`, and the same through an alias all assign the global itself, and
+each of them needs `pub mut port` in the module that declares it:
+
+```
+error[E216]: cannot assign to immutable variable 'port' of module 'config'
+  4 |     config.port = 80
+          ^
+  fix: declare it with 'mut' in that module
+```
+
+A global declared with `mut` and without `pub` reports [E251](#e251-private-item-or-internal-builtin).
+
 ### E217: invalid operand types
 
 An operator was used with types that don't support it.
@@ -921,8 +934,10 @@ it; only a `pub fn` can be reached through an import (`mod.name` or
 the lookup for `mod.helper` would fall through to a bare-name match and return
 something the caller had no business holding.
 
-The same code refuses two other encapsulation violations:
+The same code refuses three other encapsulation violations:
 
+- Assigning a global declared without `pub` outside its module, as `mod.count = 1` or by
+  its imported name.
 - Reading, assigning, or constructing a struct field declared without `pub`
   outside the module that declared the struct (`ByteArray(handle: 7)` or
   `a.handle`), so code cannot copy or forge a private resource handle.
@@ -1567,8 +1582,8 @@ by calling it or by naming it without a call:
 it. A named function may be called wherever the value goes, so it counts as
 reached where it is named. Calls the compiler inserts count as well: a `for`
 loop over an iterator calls `next()`, and an interpolated string calls `show()`
-on a struct part, on the payload of an optional or result part, or on each
-element of a container part, as `r.to_string()` does on a result. The other sharing checks treat these calls
+on a struct part, or on each struct inside a part, as `r.to_string()` does on a
+result. The other sharing checks treat these calls
 like written ones, so a `next()` that hands its receiver to a task is refused
 (E248). A call is resolved to its module's function, its
 import or, for a method, its receiver's type; a method on a receiver whose
@@ -1954,4 +1969,34 @@ error[E327]: List[Int] can't have an `impl`
   5 | impl Size for List[Int]:
                     ^
   fix: put the value in a struct, or write a function with a parameter of type List[Int]
+```
+
+### E328: a target that can't be assigned
+
+The left side of `=`, `+=` and the other assignments is a variable, a field or an
+element: `count`, `point.x`, `rows[0]`. A call, a literal, an operator, a method and an
+enum variant have no storage to assign.
+
+```
+error[E328]: cannot assign to the result of a call: only a variable, a field or an element can be assigned
+  7 |     next_id() = 4
+          ^
+  fix: bind the value to a name, or assign to a variable
+```
+
+One assignment has one target. A tuple or a list on the left reports here as well:
+
+```
+error[E328]: cannot assign to several variables at once
+  4 |     (a, b) = (b, a)
+          ^
+  fix: bind each new value to a name first, then write one assignment for each variable
+```
+
+To swap two variables, keep one of the values under another name:
+
+```
+old := a
+a = b
+b = old
 ```

@@ -7,8 +7,8 @@ use super::fast_paths::string_lit_addr;
 pub(super) use super::inliner::is_inline_candidate;
 use super::inliner::{define_with_inlining, BuiltFunc};
 use super::instrumentation::{cached_data_gv, declare_sanitize_hooks};
-use super::lower::{compile_ir_function_with_loc, ModuleCtx};
-use super::post_passes::loop_hoist::HoistCallSets;
+use super::lower::{compile_ir_function_with_loc, Global, ModuleCtx};
+use super::post_passes::loop_hoist::{HoistCallSets, LASTING_FLAGS};
 use super::symtab::{build_dense_file_table, emit_overflow_trap_table, emit_symtab_data};
 use crate::{CodeGen, CompileError};
 use cranelift::prelude::*;
@@ -53,7 +53,7 @@ pub fn compile_from_ir_with_options(
     // the struct names (and aliases) the IR declares: a legacy call to one is
     // its constructor, and a load of one is a zero
     let mut struct_names: HashSet<String> = HashSet::new();
-    let mut global_data: HashMap<String, DataId> = HashMap::new();
+    let mut global_data: HashMap<String, Global> = HashMap::new();
     let mut str_globals: Vec<(String, String)> = Vec::new(); // (global_name, string_id)
 
     let declare_data_if = |codegen: &mut CodeGen,
@@ -193,7 +193,11 @@ pub fn compile_from_ir_with_options(
                         .module
                         .define_data(data_id, &desc)
                         .map_err(|e| CompileError::ModuleError(e.to_string()))?;
-                    global_data.insert(gname.clone(), data_id);
+                    let flags = match parts.get(3) {
+                        Some(&"lasts") => LASTING_FLAGS,
+                        _ => MemFlags::new(),
+                    };
+                    global_data.insert(gname.clone(), Global { data: data_id, flags });
                     if init_kind.starts_with("str:") {
                         let str_id = &init_kind[4..]; // e.g., "m0s0"
                         str_globals.push((gname, str_id.to_string()));
@@ -442,13 +446,13 @@ pub(super) fn emit_main_prologue(
     // them sees a valid pointer and any `mut` string global keeps writes made
     // during `__init_globals`.
     for (gname, str_id) in ctx.str_globals {
-        if let (Some(&g_data_id), Some(&s_data_id)) =
+        if let (Some(&global), Some(&s_data_id)) =
             (ctx.global_data.get(gname), ctx.string_lits.get(str_id))
         {
             let s_addr = string_lit_addr(codegen, builder, data_gv_cache, s_data_id);
-            let g_gv = cached_data_gv(codegen, builder, data_gv_cache, g_data_id);
+            let g_gv = cached_data_gv(codegen, builder, data_gv_cache, global.data);
             let g_addr = builder.ins().global_value(types::I64, g_gv);
-            builder.ins().store(MemFlags::new(), s_addr, g_addr, 0);
+            builder.ins().store(global.flags, s_addr, g_addr, 0);
         }
     }
     let body_callees: HashSet<&str> = tokenized

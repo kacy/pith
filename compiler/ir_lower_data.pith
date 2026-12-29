@@ -18,9 +18,9 @@ from ir_match_emit import ir_resolved_variant_kinds_for_tid
 from ir_storage_emit import ir_element_tag_code, ir_emit_element_tag_const, ir_emit_name_load, ir_emit_name_store
 from ir_type_infer import ir_bytes_keyed_target, ir_container_store_takes_count, ir_ctor_field_count, ir_ctor_field_inner_type_name, ir_ctor_field_name_at, ir_ctor_field_tid, ir_ctor_field_type_name, ir_empty_literal_is_typed, ir_infer_type, ir_is_sync_primitive_name, ir_is_unsigned_word, ir_list_ctor_for_elem_kind, ir_lookup_impl_method_for, ir_map_kind_store_name, ir_method_call_arg_expr, ir_method_receiver_type, ir_optional_inner_type_of_tid, ir_owned_container_store_name, ir_store_learns_kind, ir_string_lit_single_byte, ir_struct_args_have_names, ir_struct_field_is_weak, ir_tuple_dtor_name, ir_tuple_elem_code, ir_tuple_sig_has_rc, ir_value_is_already_the_optional
 from ir_analysis import ir_callee_runs_user_code, ir_later_operands_drop, ir_select_arm_returns_binding, ir_subtree_assigns_name, ir_subtree_keeps_storage, ir_subtree_mentions_ident
-from ir_rc_lifecycle import ir_attach_result_box_dtor, ir_branches_take_counts, ir_expr_is_borrowed, ir_expr_is_fresh_string_index, ir_inflight_field_value, ir_inflight_operand, ir_inflight_pop_n, ir_optional_subject_is_owned, ir_owned_operand_kind, ir_pin_arg_inflight, ir_pin_operand, ir_rc_local_kind, ir_release_fresh_result_arg, ir_release_owned_index_key, ir_release_owned_operand, ir_release_owned_optional_operand, ir_runtime_opt_producer_payload_kind, ir_string_interp_part_owned, ir_unpin_args, ir_unpin_operand
+from ir_rc_lifecycle import ir_attach_result_box_dtor, ir_branches_take_counts, ir_expr_is_borrowed, ir_expr_is_fresh_string_index, ir_inflight_field_value, ir_inflight_operand, ir_inflight_pop_n, ir_optional_subject_is_owned, ir_owned_operand_kind, ir_pin_arg_inflight, ir_pin_operand, ir_rc_local_kind, ir_release_fresh_optional_arg, ir_release_fresh_result_arg, ir_release_owned_index_key, ir_release_owned_operand, ir_release_owned_optional_operand, ir_runtime_opt_producer_payload_kind, ir_string_interp_part_owned, ir_unpin_args, ir_unpin_operand
 from ir_display_emit import ir_displayable_struct_name, ir_emit_display_struct, ir_emit_stringify_value, ir_emit_optional_value_to_string, ir_emit_result_value_to_string, ir_interp_spec_align, ir_interp_spec_fill, ir_interp_spec_precision, ir_interp_spec_width
-from ir_dtors_tracers import ir_emit_struct_of, ir_emit_attach_tuple_dtor, ir_emit_share_expr, ir_emit_share_reg, ir_emit_variant_alloc
+from ir_dtors_tracers import ir_emit_struct_of, ir_emit_attach_tuple_dtor, ir_emit_share_expr, ir_emit_share_reg, ir_emit_variant_of
 from ir_synth_helpers import ir_collect_select_parts, ir_emit_ok_result_tuple, ir_emit_some_over, ir_emit_tuple_literal_stores, ir_interface_methods, ir_interface_slot_target, ir_interface_type_id, IrSelectParts
 
 # lower a weak field's incoming value to the bare target pointer it should
@@ -248,13 +248,14 @@ fn ir_string_interp_expr_part(expr_idx: Int, hooks: IrEmitHooks) -> Int:
         # a collection or struct part dies once rendered when nothing else
         # holds it, like a call result (`"{names()}"`): before this every such
         # part leaked. a borrowed one is left alone.
-        if part_info.kind == "list" or part_info.kind == "map" or part_info.kind == "set":
+        if part_info.kind == "list" or part_info.kind == "map" or part_info.kind == "set" or part_info.kind == "tuple":
             text_r := ir_emit_stringify_value(part_r, part_tid)
             ir_release_owned_operand(expr_idx, part_r, part_type)
+            if part_info.kind == "tuple":
+                ir_release_fresh_optional_arg(expr_idx, part_r)
             return text_r
-    display_name := ir_displayable_struct_name(part_type)
-    if display_name.len() > 0:
-        text_r := ir_emit_display_struct(part_r, part_type, display_name, part_tid)
+    if ir_displayable_struct_name(part_type).len() > 0:
+        text_r := ir_emit_display_struct(part_r, part_type, part_tid)
         ir_release_owned_operand(expr_idx, part_r, part_type)
         return text_r
     return part_r
@@ -683,7 +684,7 @@ pub fn ir_static_struct_init_call(idx: Int, node: Node, callee_name: String, hoo
         arg_nodes.push(child)
     return ir_emit_struct_positional_init(init_name, arg_nodes, init_tid, hooks)
 
-# Shape.Circle(2.5): build the boxed value and store each payload argument.
+# Shape.Circle(2.5): build each payload argument, then the boxed value.
 ## lower variant construction.
 pub fn ir_emit_variant_construction(idx: Int, node: Node, enum_name: String, variant_key: String, hooks: IrEmitHooks) -> Int:
     mut kinds: List[String] := []
@@ -692,33 +693,36 @@ pub fn ir_emit_variant_construction(idx: Int, node: Node, enum_name: String, var
         # kinds; the construction expression's checked type names the
         # instance whose concrete types decide whether a payload is retained.
         kinds = ir_resolved_variant_kinds_for_tid(c_get_expr_type(idx), variant_key, ir_enum_payload_kinds[variant_key].split(","))
-    r := ir_emit_variant_alloc(enum_name, variant_key, kinds.len(), c_get_expr_type(idx))
-    # the box is built before its payloads, so it is in flight while they
-    # are: `Reply.Integer(parse_int(body)!)` leaked the box when the parse
-    # failed. its destructor releases the payloads stored so far, and the
-    # slots not stored yet are still zero.
-    ir_inflight_push(r, "struct")
+    mut payload: List[Int] := []
+    mut inflight := 0
     for i in 0..kinds.len():
         arg_idx := ir_method_call_arg_expr(node, i)
-        if arg_idx >= 0:
-            # a plain value the checker widened into an optional payload goes
-            # through the same target-shaped emitter every other widening
-            # position uses, so `Probe.Alpha(3)` stores the Some(3) a match
-            # binding on that payload reads back.
-            arg_r := ir_emit_call_arg_with(arg_idx, hooks)
-            ir_attach_result_box_dtor(arg_r, arg_idx)
-            # the enum value owns a count on rc payloads, same as any
-            # other struct-shaped store. a widened payload's register is the
-            # shell this construction just built rather than the value the
-            # expression names, so it is already owned however the value
-            # arrived; retaining it there would strand the shell.
-            payload_kind := ir_rc_kind(kinds[i])
-            if payload_kind.len() > 0 and ir_expr_is_borrowed(arg_idx) and not c_argument_widens_to_optional(arg_idx) and not c_argument_widens_to_result(arg_idx):
+        if arg_idx < 0:
+            payload.push(ir_zero_reg())
+            continue
+        # a plain value the checker widened into an optional payload goes
+        # through the same target-shaped emitter every other widening
+        # position uses, so `Probe.Alpha(3)` stores the Some(3) a match
+        # binding on that payload reads back.
+        arg_r := ir_emit_call_arg_with(arg_idx, hooks)
+        ir_attach_result_box_dtor(arg_r, arg_idx)
+        # the enum value owns a count on rc payloads, same as any
+        # other struct-shaped store. a widened payload's register is the
+        # shell this construction just built rather than the value the
+        # expression names, so it is already owned however the value
+        # arrived; retaining it there would strand the shell.
+        payload_kind := ir_rc_kind(kinds[i])
+        if payload_kind.len() > 0:
+            if ir_expr_is_borrowed(arg_idx) and not c_argument_widens_to_optional(arg_idx) and not c_argument_widens_to_result(arg_idx):
                 if not ir_try_claim_return_move(arg_idx, payload_kind):
                     ir_rc_retain_reg(arg_r, payload_kind)
-            ir_emit("sstore {r} {i + 1} {arg_r}")
-    ir_inflight_drop(r)
-    return r
+            # it is in flight while the rest of the payload is built:
+            # `Pair.Of(name(), parse_int(body)!)` leaked the name when the parse failed
+            ir_inflight_push(arg_r, payload_kind)
+            inflight = inflight + 1
+        payload.push(arg_r)
+    ir_inflight_pop_n(inflight)
+    return ir_emit_variant_of(enum_name, variant_key, payload, c_get_expr_type(idx))
 
 # a literal of one to eight elements is a single `pith_list_of` call: the
 # runtime allocates the storage once at its final size instead of growing it

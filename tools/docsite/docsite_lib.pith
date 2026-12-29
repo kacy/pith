@@ -185,21 +185,25 @@ fn doc_above(lines: List[String], index: Int, floor: Int) -> String:
         i -= 1
     return text.trim()
 
-# the indented body of a struct or enum: its fields or variants.
-fn indented_block(lines: List[String], start: Int) -> List[String]:
+# what a type's body shows to other modules: the `pub` fields of a struct, the variants
+# of an enum or the methods of an interface.
+fn public_members(lines: List[String], start: Int, kind: String) -> List[String]:
     mut collected: List[String] := []
-    mut i := start
-    while i < lines.len():
-        line := lines[i]
-        if line.trim() == "" or indent_width(line) == 0:
+    mut member_indent := 0
+    for i in start..lines.len():
+        entry := lines[i].trim()
+        if entry == "" or entry.starts_with("#"):
+            continue
+        indent := indent_width(lines[i])
+        if indent == 0:
             break
-        entry := line.trim()
-        if not entry.starts_with("#"):
-            if entry.starts_with("pub "):
-                collected.push(entry.substring(4, entry.len()))
-            else:
-                collected.push(entry)
-        i += 1
+        if member_indent == 0:
+            member_indent = indent
+        if kind == "struct":
+            if let field = entry.strip_prefix("pub "):
+                collected.push(field)
+        elif indent == member_indent:
+            collected.push(entry)
     return collected
 
 # read one module's documentation out of its source text.
@@ -246,7 +250,7 @@ pub fn extract_module(source: String, module_name: String, rel_path: String) -> 
         if indent == 0 and kind != "":
             mut detail: List[String] := []
             if kind != "fn":
-                detail = indented_block(lines, i + 1)
+                detail = public_members(lines, i + 1, kind)
             items.push(Item(kind, declaration_name(trimmed, kind), strip_trailing_colon(trimmed), doc_above(lines, i, header_end), "", "", detail))
         elif indent == 0 and is_constant_declaration(trimmed):
             items.push(Item("const", constant_name(trimmed), trimmed, doc_above(lines, i, header_end), "", "", []))

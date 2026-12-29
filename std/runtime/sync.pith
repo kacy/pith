@@ -1,0 +1,92 @@
+# std.runtime.sync: the methods of Semaphore and WaitGroup. the compiler adds this module to a
+# program that has one of them.
+#
+# each is an AtomicInt whose number says who may go on. a task that may not waits in the
+# runtime (`runtime/src/concurrency/parking.rs`) for the number to change. a wake is only a
+# hint: another task can change the number again before the woken one runs, so that one looks
+# at it once more.
+
+extern "pith":
+    fn pith_cell_wait(cell: AtomicInt, while_zero: Int)
+    fn pith_cell_wake(cell: AtomicInt, all: Int)
+    fn pith_cell_limit(cell: AtomicInt) -> Int
+
+# whether the memory of a cell was freed. its number reads as 0 then and can't be changed, so
+# a loop that waits for either has to end.
+fn is_gone(cell: AtomicInt) -> Bool:
+    return unsafe pith_cell_limit(cell) < 0
+
+## `Semaphore.acquire`: take a permit, once one is free. the number is how many are.
+pub fn semaphore_acquire(free: AtomicInt):
+    while true:
+        seen := free.load()
+        if seen > 0:
+            if free.compare_set(seen, seen - 1):
+                return
+        elif is_gone(free):
+            return
+        else:
+            unsafe pith_cell_wait(free, 1)
+
+## `Semaphore.release`: give a permit back, unless all of them are free. each wakes the task
+## that has waited longest.
+pub fn semaphore_release(free: AtomicInt):
+    limit := unsafe pith_cell_limit(free)
+    while true:
+        seen := free.load()
+        if seen >= limit:
+            return
+        if free.compare_set(seen, seen + 1):
+            unsafe pith_cell_wake(free, 0)
+            return
+
+## `WaitGroup.add`: change how many the group waits for, which is never less than none. the
+## number is how many.
+pub fn waitgroup_add(left: AtomicInt, delta: Int):
+    while true:
+        seen := left.load()
+        after := max(seen + delta, 0)
+        if left.compare_set(seen, after):
+            if after == 0:
+                unsafe pith_cell_wake(left, 1)
+            return
+        if is_gone(left):
+            return
+
+## `WaitGroup.done`: one that the group waited for is done.
+pub fn waitgroup_done(left: AtomicInt):
+    waitgroup_add(left, -1)
+
+## `WaitGroup.wait`: wait until there is none left.
+pub fn waitgroup_wait(left: AtomicInt):
+    while left.load() > 0:
+        unsafe pith_cell_wait(left, 0)
+
+fn pass_on(own: Semaphore, next: Semaphore, rounds: Int):
+    for _round in 0..rounds:
+        own.acquire()
+        next.release()
+
+test "a permit goes to a task and back":
+    (ping, pong) := (Semaphore(1), Semaphore(1))
+    ping.acquire()
+    pong.acquire()
+    task := spawn pass_on(ping, pong, 100)
+    for _round in 0..100:
+        ping.release()
+        pong.acquire()
+    await task
+
+test "a release gives back no more than was taken":
+    free := AtomicInt(0)
+    semaphore_release(free)
+    assert_eq(free.load(), 0)
+
+test "a group waits for no fewer than none":
+    left := AtomicInt(0)
+    waitgroup_add(left, 2)
+    waitgroup_done(left)
+    assert_eq(left.load(), 1)
+    waitgroup_add(left, -3)
+    assert_eq(left.load(), 0)
+    waitgroup_wait(left)

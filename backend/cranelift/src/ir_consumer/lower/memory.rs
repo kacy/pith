@@ -4,7 +4,7 @@
 //! `sstore` (with quarantine + sanitizer checks), `optflag`/`optval`,
 //! `funcref`/`closure_ref`, and stack-framed `closure_stack`/`tuple_stack`.
 
-use super::FuncLowerer;
+use super::{FuncLowerer, Global};
 use crate::ir_consumer::fast_paths::jump_with_i64_arg;
 use crate::ir_consumer::instrumentation::{
     cached_data_gv, cached_func_ref, emit_sanitize_check, emit_struct_access_checks,
@@ -13,7 +13,6 @@ use crate::ir_consumer::ir_values::get_reg;
 use crate::ir_consumer::post_passes::loop_hoist::LASTING_FLAGS;
 use crate::CompileError;
 use cranelift::prelude::*;
-use cranelift_module::DataId;
 use pith_backend_shared::ir::parse_reg;
 use pith_runtime::abi::{
     CLOSURE_CYCLE_FLAGS_OFFSET, CLOSURE_ENV_TAGS_OFFSET, CLOSURE_FUNC_PTR_OFFSET, CLOSURE_MAGIC,
@@ -24,12 +23,12 @@ use pith_runtime::abi::{
 
 impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
     /// Load a module global slot with sanitizer read instrumentation.
-    pub(super) fn load_global_value(&mut self, data_id: DataId) -> Value {
+    pub(super) fn load_global_value(&mut self, global: Global) -> Value {
         let gv = cached_data_gv(
             self.codegen,
             &mut self.builder,
             &mut self.data_gv_cache,
-            data_id,
+            global.data,
         );
         let addr = self.builder.ins().global_value(types::I64, gv);
         emit_sanitize_check(
@@ -41,7 +40,7 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
             addr,
             0,
         );
-        self.builder.ins().load(types::I64, MemFlags::new(), addr, 0)
+        self.builder.ins().load(types::I64, global.flags, addr, 0)
     }
 
     pub(super) fn lower_store(&mut self, parts: &[&str]) -> Result<(), CompileError> {
@@ -49,12 +48,12 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
         let val = get_reg(&self.regs, parts[2])?;
         if let Some(&var) = self.named_vars.get(&name) {
             self.builder.def_var(var, val);
-        } else if let Some(&data_id) = self.mctx.global_data.get(&name) {
+        } else if let Some(&global) = self.mctx.global_data.get(&name) {
             let gv = cached_data_gv(
                 self.codegen,
                 &mut self.builder,
                 &mut self.data_gv_cache,
-                data_id,
+                global.data,
             );
             let addr = self.builder.ins().global_value(types::I64, gv);
             emit_sanitize_check(
@@ -66,7 +65,7 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
                 addr,
                 0,
             );
-            self.builder.ins().store(MemFlags::new(), val, addr, 0);
+            self.builder.ins().store(global.flags, val, addr, 0);
         } else {
             let v = self.builder.declare_var(types::I64);
             self.named_vars.insert(name, v);
@@ -81,8 +80,8 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
         if let Some(&var) = self.named_vars.get(name) {
             let val = self.builder.use_var(var);
             self.regs.insert(reg, val);
-        } else if let Some(&data_id) = self.mctx.global_data.get(name) {
-            let val = self.load_global_value(data_id);
+        } else if let Some(&global) = self.mctx.global_data.get(name) {
+            let val = self.load_global_value(global);
             self.regs.insert(reg, val);
         } else if self.mctx.struct_names.contains(name) {
             let zero = self.builder.ins().iconst(types::I64, 0);

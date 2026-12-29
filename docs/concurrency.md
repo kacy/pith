@@ -198,6 +198,7 @@ can the news that a parent was cancelled.
 |---|---|
 | `std.concurrent` | `await_ctx(task, ctx)`, `send_ctx(ch, ctx, value)`, `recv_ctx(ch, ctx)` |
 | `TcpStream` | `read_ctx`, `read_all_ctx`, `read_bytes_ctx`, `read_exact_bytes_ctx`, `read_all_bytes_ctx`, `write_ctx`, `write_all_ctx`, `write_bytes_ctx`, `write_all_bytes_ctx` |
+| `UnixStream` | `read_bytes_ctx`, `write_bytes_ctx` |
 | `process.OutputPipe`, a child's `stdout()` and `stderr()` | The same reads as `TcpStream` |
 | `process.InputPipe`, a child's `stdin()` | The same writes as `TcpStream` |
 | `BufferedReader` | `read_ctx`, `read_line_ctx`, `read_line_opt_ctx`, `read_until_ctx`, `read_until_including_ctx` |
@@ -512,7 +513,7 @@ Set these in the environment when you run the program:
 | Variable | What it does |
 |---|---|
 | `PITH_GREEN` | `0`, `off` or `false` gives each task a system thread. `1`, `on` or `true` asks for green tasks |
-| `PITH_GREEN_WORKERS` | How many system threads run green tasks. The default is one per CPU |
+| `PITH_GREEN_WORKERS` | How many system threads run green tasks. The default is one per CPU. It never goes above an eighth of the process's file limit (`ulimit -n`) |
 | `PITH_GREEN_STACK_KB` | Stack size per task in KiB, from 64 to 1048576. The default is 1024 |
 | `PITH_GREEN_MIGRATE` | `0` keeps each task on the thread that first ran it |
 | `PITH_GREEN_STATS` | `1` prints scheduler counters when the program exits |

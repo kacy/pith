@@ -351,9 +351,13 @@ test "arithmetic and division keep their checks":
         assert_eq(times(f, check), 1)
     assert_eq(times(f, runtime_with({})!.trap), 3)
 
+# a program that makes a struct of `fields` fields and then runs `stores`.
+fn making_of(fields: Int, stores: String) -> String:
+    return program("load 30 n; iconst 31 {fields}; call 32 pith_struct_alloc int 1 31; {stores}")
+
 # `f`, making a struct of two fields and then running `stores`.
 fn making(stores: String) -> String!:
-    return lowered(program("load 30 n; iconst 31 2; call 32 pith_struct_alloc int 1 31; {stores}"))!
+    return definition(emitted(making_of(2, stores), {"inline_alloc": 0})!, "f")!
 
 test "only a struct that is filled at once skips the zeroing":
     full := making("sstore 32 0 30; sstore 32 1 30; ")!
@@ -368,6 +372,17 @@ test "only a struct that is filled at once skips the zeroing":
         f := making(stores)!
         assert(not f.contains("alloc_unset") and f.contains("@pith_struct_alloc("))
 
+test "a small struct comes from the thread's own blocks where that is allowed":
+    largest := runtime_with({})!.number("STRUCT_POOL_MAX_FIELDS")
+    for fields in [1, largest, largest + 1]:
+        mut stores := ""
+        for i in 0..fields:
+            stores = stores + "sstore 32 {i} 30; "
+        for in_place in [0, 1]:
+            f := definition(emitted(making_of(fields, stores), {"inline_alloc": in_place})!, "f")!
+            maker := if in_place == 1 and fields <= largest: "pith.struct_new" else: "pith_struct_alloc_unset"
+            assert(f.contains("call ptr @{maker}(i64 {fields})"))
+
 test "a function that C calls extends its narrow parameters itself":
     f := lowered("callback f i8 u8 i32; func f 2 int; param a word; param b word; load 1 a; load 2 b; add 3 1 2; ret 3; endfunc; func main 0 int; funcref 1 f; ret 1; endfunc; ")!
     assert(f.starts_with("internal signext i8 @\"p.f\"(i8 %a0, i32 %a1)"))
@@ -376,6 +391,11 @@ test "a function that C calls extends its narrow parameters itself":
 test "a variant without fields is looked up inline":
     f := lowered(program("iconst 30 1; call 31 pith_unit_variant struct:E 1 30; store t 31; "))!
     assert(f.contains("call i64 @pith.unit_variant(i64 1)"))
+
+test "a small number is written to a buffer inline":
+    ir := "func f 2 int; param out word; param n word; load 1 out; load 2 n; rcall 3 4 pith_byte_buffer_write_int int 2 1 2; ret 4; endfunc; "
+    assert(emitted(ir, {})!.contains("call \{i64, i64} @pith.buffer_write_int(i64 "))
+    assert(emitted(ir, {"quarantine": 1})!.contains("call \{i64, i64} @pith_byte_buffer_write_int(i64 "))
 
 test "only a function that leaves headers alone is marked":
     # a name, what it does, and the mark on a call to it
@@ -426,8 +446,12 @@ test "a quarantine build asks the runtime about every object":
     assert_eq(part(f, "F") + part(f, "O"), "")
     assert(not f.contains("@pith.list_"))
 
-test "an address sanitizer build marks its functions":
-    assert(emitted(looping("", STEP), {"address": 1})!.contains("attributes #0 = \{ sanitize_address"))
+test "an address sanitizer build marks its functions and keeps its globals":
+    ir := looping("store shared 1; ", STEP)
+    checked := emitted(ir, {"address": 1})!
+    assert(checked.contains("attributes #0 = \{ sanitize_address"))
+    assert(checked.contains("@\"g.shared\" = hidden "))
+    assert(emitted(ir, {})!.contains("@\"g.shared\" = internal "))
 
 test "what the backend does not know is an error":
     ir := looping("", STEP)
@@ -440,11 +464,12 @@ test "what the backend does not know is an error":
     assert(is_refused(ir.replace("lt 4 2 3", "call 9 pair int 0; lt 4 2 3") + pair))
 
 test "a split program defines each function and literal once":
-    mut ir := "string 1 \"text\"; global shared 0; "
+    long := "a text of more than 16 bytes"
+    mut ir := "string 1 \"text\"; string 2 \"{long}\"; global shared 0; "
     for i in 0..6:
-        last := "strref 2 1; call 3 pith_cstring_release void 1 2; "
-        next := if i == 5: last else: "call 2 f{i + 1} int 1 1; "
-        ir = ir + "func f{i} 1 int; param a word; load 1 a; store shared 1; {next}ret 1; endfunc; "
+        texts := "strref 2 1; store shared 2; strref 3 2; store shared 3; "
+        next := if i == 5: "" else: "call 4 f{i + 1} int 1 1; "
+        ir = ir + "func f{i} 1 int; param a word; load 1 a; store shared 1; {texts}{next}ret 1; endfunc; "
     writer := modules_of("{ir}func main 0 int; iconst 1 0; call 2 f0 int 1 1; ret 2; endfunc; ", {"shards": 3})!
     assert(writer.modules.len() > 1)
     mut text := ""
@@ -455,8 +480,11 @@ test "a split program defines each function and literal once":
         # a copy made for inlining is marked, and leaves no code behind
         own := lines.filter(fn(line: String) => line.starts_with("define ") and line.contains(name))
         assert_eq(count_where(own, fn(line: String) => not line.contains("available_externally")), 1)
-    for name in ["@\"s.1\" = ", "@\"g.shared\" = "]:
+    for name in ["@\"s.1\" = ", "@\"s.2\" = ", "@\"g.shared\" = "]:
         assert_eq(count_where(lines, fn(line: String) => line.starts_with(name) and not line.contains("external")), 1)
+    # other modules see what a short literal holds
+    assert(has_line(text, ["@\"s.1\" = available_externally hidden constant", "c\"text\\00\""]))
+    assert(has_line(text, ["@\"s.2\" = external hidden constant"]))
 
 # the metadata of the source line that the first line of `f` with `code` is on.
 fn place_of(text: String, f: String, code: String) -> (String, String)!:

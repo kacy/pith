@@ -6,9 +6,14 @@
 pub ASSERTIONS := "std.runtime.assertions"
 ## ... and the one that runs the tests of a program that is built for them.
 pub TESTING := "std.runtime.testing"
-## the one with the methods of String. `text.trim()` is a call of its `string_trim`.
 TEXT := "std.runtime.text"
-METHOD := "string_"
+SYNC := "std.runtime.sync"
+
+# how the functions start that are methods of a builtin type: `text.trim()` is a call of
+# `string_trim`
+STRING_METHOD := "string_"
+## the emitter's names of the types that have such methods.
+pub TYPES_WITH_METHODS := {"string": STRING_METHOD, "Semaphore": "semaphore_", "WaitGroup": "waitgroup_"}
 
 PITH_BUILTINS := {
     "parse_int": "std.runtime.numbers",
@@ -86,16 +91,21 @@ PITH_BUILTINS := {
     "string_strip_prefix": TEXT,
     "string_strip_suffix": TEXT,
     "string_split_once": TEXT,
+    "semaphore_acquire": SYNC,
+    "semaphore_release": SYNC,
+    "waitgroup_add": SYNC,
+    "waitgroup_done": SYNC,
+    "waitgroup_wait": SYNC,
 }
 
 ## the builtins that are written in Pith, each with its module.
 pub fn pith_builtins() -> Map[String, String]:
     return PITH_BUILTINS
 
-## the function for a method of String that is written in Pith, or "" for any other.
-pub fn string_method(name: String) -> String:
-    builtin := METHOD + name
-    return if PITH_BUILTINS.contains_key(builtin): builtin else: ""
+## the function for a method of a type that is written in Pith, or "" for any other.
+pub fn builtin_method(type_name: String, name: String) -> String:
+    prefix := TYPES_WITH_METHODS.get(type_name).unwrap_or("")
+    return if prefix != "" and PITH_BUILTINS.contains_key(prefix + name): prefix + name else: ""
 
 # whether a source may have a text like `{name:>10}`, which `format_pad` makes
 fn may_pad(source: String) -> Bool:
@@ -115,8 +125,11 @@ pub fn builtin_modules_for(source: String) -> Set[String]:
         modules.add(ASSERTIONS)
     if may_pad(source):
         modules.add(TEXT)
+    # what makes a value of a type names it, so there is no need to look for the methods
+    if source.contains("Semaphore") or source.contains("WaitGroup"):
+        modules.add(SYNC)
     for name, module in PITH_BUILTINS:
-        called := if name.starts_with(METHOD): "." + name.substring(METHOD.len(), name.len()) else: name
+        called := if name.starts_with(STRING_METHOD): "." + name.substring(STRING_METHOD.len(), name.len()) else: name
         if not modules.contains(module) and source.contains(called):
             modules.add(module)
     return modules

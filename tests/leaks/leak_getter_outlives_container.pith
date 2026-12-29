@@ -1,0 +1,80 @@
+# a getter whose container can go before the value is used takes a count of the value.
+# each form here has to give that count up again, on a hit, on a miss, and when the
+# other operand fails.
+import leakprobe as probe
+
+enum Shape:
+    Named(String)
+    Empty
+
+struct Table:
+    mut names: Map[String, String] = {}
+    mut shapes: Map[String, Shape] = {}
+    mut pairs: Map[String, (String, Int)] = {}
+    mut texts: List[String] = []
+
+fn swap(table: Table, round: Int) -> Bool:
+    table.names = {"a": "name {round}"}
+    table.shapes = {"a": Shape.Named("shape {round}")}
+    table.pairs = {"a": ("pair {round}", round)}
+    table.texts = ["text {round}"]
+    return round >= 0
+
+# a miss in every other round
+fn key(table: Table, round: Int) -> String:
+    swap(table, round)
+    return if round % 2 == 0: "a" else: "b"
+
+fn failed(table: Table, round: Int) -> String!:
+    swap(table, round)
+    fail "round {round}"
+
+fn compared(table: Table, round: Int) -> Bool!:
+    return table.names.get("a") == failed(table, round)!
+
+fn defaulted(table: Table, round: Int) -> String!:
+    return table.names.get(key(table, round)).unwrap_or(failed(table, round)!)
+
+fn unwrapped(table: Table, round: Int) -> String!:
+    return table.names.get(key(table, round))?
+
+fn bound(table: Table, round: Int) -> Int:
+    if let name = table.names.get(key(table, round)):
+        return name.len()
+    if let pair = table.pairs.get("a"):
+        swap(table, round)
+        return pair.0.len()
+    return 0
+
+fn matched(table: Table, round: Int) -> Int:
+    return match table.shapes.get("a"):
+        Shape.Named(name) if not swap(table, round) => name.len() + 1
+        Shape.Named(name) => name.len()
+        _ => 0
+
+fn looped(table: Table, round: Int) -> Int:
+    mut total := 0
+    while let text = table.texts.get(key(table, round).len() - 1):
+        total += text.len()
+        if total > 20:
+            break
+    while let pair = table.pairs.get("a"):
+        swap(table, round)
+        total += pair.0.len()
+        if total > 40:
+            return total
+    return total
+
+fn main():
+    table := Table()
+    swap(table, 0)
+    mut total := 0
+    for i in 0..probe.rounds():
+        total += "{table.names.get(key(table, i))}".len()
+        total += (defaulted(table, i) catch "").len() + (unwrapped(table, i) catch "").len()
+        total += bound(table, i) + matched(table, i) + looped(table, i)
+        if table.texts.first() == table.names.get(key(table, i)) or (compared(table, i) catch false):
+            total += 1
+    if total == 0:
+        print("nothing was read")
+    print("{probe.peak_kb()}")

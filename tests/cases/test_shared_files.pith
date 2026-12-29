@@ -76,6 +76,12 @@ fn letters(path: String, letter: String) -> fs.ReadFile!:
     fs.write(path, letter.repeat(PART * PARTS))!
     return fs.open_read(path)!
 
+# with one worker, the tasks that close the files wait for all the readers in front of them,
+# and a reader that never waits holds the worker for as long as it may
+fn let_others_run(reads: Int):
+    if reads % 8 == 0:
+        sleep(1)
+
 # read until the file is closed. returns how many reads there were, or -1 for wrong bytes.
 fn read_on(file: fs.ReadFile, letter: String) -> Int:
     data := bytes.buffer()
@@ -87,11 +93,15 @@ fn read_on(file: fs.ReadFile, letter: String) -> Int:
         if got.ok != PART or data.string() != letter.repeat(PART):
             return -1
         reads += 1
+        let_others_run(reads)
     return reads
 
 fn read_stream(file: io.FileStream, letter: String) -> Int:
     mut sum := 0
+    mut reads := 0
     while true:
+        reads += 1
+        let_others_run(reads)
         text := file.read(PART) catch reason:
             return if reason.ends_with(CLOSED): sum else: -1
         if text != letter.repeat(text.len()):

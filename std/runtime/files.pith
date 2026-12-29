@@ -58,9 +58,9 @@ fn is_utf8(text: String) -> Bool:
 # reading
 # ---------------------------------------------------------------
 
-# add `count` bytes to a buffer, or what comes before the end of the file. a file that says
-# how large it is gives all that it has left at once, while a pipe gives what is there.
-# returns how many there were.
+# add `count` bytes to a buffer, or what comes before the end of the file. one call can give
+# less than there is: a pipe gives what is there, and linux at most 4096 bytes of a file
+# in /sys. returns how many there were.
 fn read_up_to(data: bytes.ByteBuffer, file: fd.OpenFile, offset: Int, count: Int, size: Int) -> Int!:
     # one byte more than there should be: when it doesn't come, that's the end
     step := if size > 0: min(size, LARGEST_INT - 1) + 1 else: READ_STEP
@@ -69,9 +69,10 @@ fn read_up_to(data: bytes.ByteBuffer, file: fd.OpenFile, offset: Int, count: Int
         fail "out of memory"
     while data.len() < count:
         so_far := data.len()
-        wanted := min(min(count - so_far, max(step, so_far)), fd.LARGEST_CALL)
+        more := if so_far < step: step - so_far else: so_far
+        wanted := min(min(count - so_far, more), fd.LARGEST_CALL)
         got := file.read_into(data, wanted, if offset == fd.NEXT: offset else: offset + so_far)!
-        if got == 0 or got < wanted and size > 0:
+        if got == 0 or data.len() == size:
             break
     return data.len()
 
@@ -166,7 +167,7 @@ pub fn create_new(path: String, data: Bytes, permissions: Int) -> Int:
 
 ## the builtin `file_exists`: whether a path leads to anything.
 pub fn file_exists(path: String) -> Bool:
-    return unsafe access(path, 0) == 0
+    return not c.has_nul(path) and (unsafe access(path, 0)) == 0
 
 ## the builtin `dir_exists`: whether a path leads to a directory.
 pub fn dir_exists(path: String) -> Bool:
@@ -183,11 +184,11 @@ pub fn file_modified(path: String) -> Int:
 
 ## the builtin `remove_file`.
 pub fn remove_file(path: String) -> Bool:
-    return unsafe unlink(path) == 0
+    return not c.has_nul(path) and (unsafe unlink(path)) == 0
 
 ## the builtin `rename_file`, which replaces a file at the new path.
 pub fn rename_file(path: String, new_path: String) -> Bool:
-    return unsafe rename(path, new_path) == 0
+    return not c.has_nul(path) and not c.has_nul(new_path) and (unsafe rename(path, new_path)) == 0
 
 ## the builtin `mkdir`: create a directory, with the ones around it that aren't there.
 pub fn mkdir(path: String) -> Bool:
@@ -201,10 +202,12 @@ pub fn mkdir(path: String) -> Bool:
 
 ## remove a directory with nothing in it.
 pub fn remove_directory(path: String) -> Bool:
-    return unsafe rmdir(path) == 0
+    return not c.has_nul(path) and (unsafe rmdir(path)) == 0
 
 ## the path without links, `.` and `..` that a path leads to.
 pub fn real_path(path: String) -> String!:
+    if c.has_nul(path):
+        fail failure("fs_real_path", path, fd.error_text(fd.EINVAL))
     into := c.buffer(LONGEST_PATH + 1)!
     if (unsafe realpath(path, into.pointer())).is_null():
         fail failure("fs_real_path", path, fd.error_text(c.errno()))

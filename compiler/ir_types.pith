@@ -4,9 +4,10 @@
 # consolidates ir_type_helpers, ir_struct_layouts, ir_struct_registry, and
 # ir_method_tables onto ir_state without any *_with_state trampolines.
 
-from ast import get_node, Node, strip_generic_params
+from ast import get_node, Node, strip_generic_params, node_value
 from checker import c_get_expr_type, c_is_interface_value_type
-from types import TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, TypeInfo, get_type_info, get_type_name, lookup_declared_type_id, lookup_type_id
+from lexer import int_literal_value
+from types import TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, TypeInfo, get_type_info, get_type_name, lookup_declared_type_id, lookup_type_id, stored_bytes
 from ir_ast_helpers import ir_unwrap_pub_node
 from ir_metadata import ir_is_float_returning_func, ir_is_bool_returning_func, ir_is_int_returning_func, ir_is_string_returning_func, ir_is_bytes_returning_func, ir_is_list_returning_func, ir_is_list_string_returning_func, ir_is_string_returning_method
 from ir_state import ir_struct_names, ir_struct_field_lookup, ir_struct_field_index_lookup, ir_struct_decl_nodes, ir_struct_field_default_nodes, ir_struct_drop_symbols, ir_boxed_enums, ir_enum_payload_kinds, ir_enum_variant_lists, ir_generic_enum_eq_tids, ir_is_decl_tparam, ir_dtor_memo, ir_func_returns, ir_impl_method_specializations, ir_assoc_bindings, ir_var_types, ir_var_regs, ir_func_local_names, ir_global_kinds, ir_local_sym, ir_used_enum_eqs
@@ -59,6 +60,9 @@ pub fn ir_resolve_type_hint(type_name: String) -> String:
 pub fn ir_retkind(type_name: String) -> String:
     if type_name.len() == 0:
         return "unknown"
+    # a function writes an array to storage of its caller, and returns a zero
+    if type_name.starts_with("array:"):
+        return "int"
     resolved := ir_resolve_type_hint(type_name)
     if resolved == "int" or resolved == "float" or resolved == "bool" or resolved == "string":
         return resolved
@@ -138,6 +142,8 @@ pub fn ir_type_from_tid(tid: Int) -> String:
         if elem_info.kind == "primitive" and ir_is_int_primitive_name(elem_info.name):
             return "set_int"
         return "set"
+    if info.kind == "array":
+        return "array:{stored_bytes(tid)}"
     if info.kind == "enum":
         for vi in 0..info.variant_types.len():
             if info.variant_types[vi].len() > 0:
@@ -396,12 +402,20 @@ pub fn ir_struct_field_type_name(struct_name: String, field_name: String) -> Str
     key := ir_struct_layout_name(struct_name) + "." + field_name
     return ir_struct_field_lookup.get_default(key, "")
 
+# the bytes of the array that a type written `Array[T, N]` names.
+fn ir_array_node_bytes(node: Node) -> Int:
+    elem := get_node(node.children[0])
+    elem_bytes := if elem.kind == "generic_type": ir_array_node_bytes(elem) else: stored_bytes(lookup_type_id(elem.value))
+    return elem_bytes * int_literal_value(node_value(node.children[1]))
+
 ## resolve a type annotation AST node without generic substitution.
 pub fn ir_resolve_plain_type_node(type_idx: Int) -> String:
     type_node := get_node(type_idx)
     if type_node.kind == "type":
         return ir_resolve_type_hint(type_node.value)
     if type_node.kind == "generic_type":
+        if type_node.value == "Array":
+            return "array:{ir_array_node_bytes(type_node)}"
         resolved := ir_resolve_generic_type_node(type_node)
         if resolved.len() > 0:
             return resolved

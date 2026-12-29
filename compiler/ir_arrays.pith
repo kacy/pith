@@ -1,0 +1,332 @@
+# ir_arrays.pith: lowering of the elements of `Array[T, N]`.
+#
+# an array is storage with a name in the frame of a function or in the data of the program,
+# and a register with the address of that storage stands for its value. only the array
+# instructions and a call take such a register, so an array is copied where another type
+# stores a word. docs/ir-contract.md has the instructions.
+
+from ast import Node, get_node, node_child, node_kind, node_value
+from checker import c_get_expr_type
+from ir_analysis import ir_global_array_lasts, ir_subtree_assigns_name
+from ir_builder import ir_emit, ir_label, ir_new_temp_name, ir_reg
+from ir_metadata_collect import ir_lookup_const_global
+from ir_primitives import ir_emit_call0, ir_emit_call2, ir_emit_label
+from ir_rc_lifecycle import ir_ident_names_module
+from ir_state import IrEmitHooks, ir_current_func_miss_fails, ir_loop_var_slot, ir_module_aliases
+from ir_storage_emit import ir_copy_array, ir_name_is_func_local, ir_new_array, ir_resolve_storage_name
+from ir_symbols import ir_import_global_name
+from ir_type_infer import ir_list_ctor_for_elem_kind
+from lexer import int_literal_value
+from types import TID_BOOL, TID_FLOAT, TID_INT, TID_UINT16, TID_UINT32, TID_UINT8, get_type_info, is_array_type, program_has_arrays, stored_bytes
+
+# the most elements that code without a loop writes or compares
+UNROLLED := 8
+
+# what stands where an index goes that is outside of the array, when the front end knows
+# that it is not. it is the default in IrElement
+NO_MISS := "-"
+
+## true for an expression whose value is an array.
+pub fn ir_is_array(idx: Int) -> Bool:
+    return program_has_arrays() and is_array_type(c_get_expr_type(idx))
+
+## the name of the storage that a variable has for its array, or "" for an expression that
+## isn't a variable.
+pub fn ir_array_storage(idx: Int) -> String:
+    node := get_node(idx)
+    if node.kind == "ident":
+        slot := ir_loop_var_slot(node.value)
+        return if slot.len() > 0: slot else: ir_resolve_storage_name(node.value)
+    if node.kind == "field_access" and ir_ident_names_module(node.children[0]):
+        return ir_import_global_name(ir_module_aliases[node_value(node.children[0])], node.value)
+    return ""
+
+# the variable that has the array, for an expression that names an array or a part of one
+fn holder(idx: Int) -> Node:
+    node := get_node(idx)
+    return if node.kind == "index": holder(node.children[0]) else: node
+
+## the local variable whose array, or a part of it, an expression names, or "".
+pub fn ir_array_local(idx: Int) -> String:
+    variable := holder(idx)
+    if variable.kind == "ident" and (ir_name_is_func_local(variable.value) or ir_loop_var_slot(variable.value).len() > 0):
+        return variable.value
+    return ""
+
+## true when the array that an expression names can change while the expressions or blocks
+## in `later` run.
+pub fn ir_array_can_change(idx: Int, later: List[Int]) -> Bool:
+    local := ir_array_local(idx)
+    if local.len() > 0:
+        for part in later:
+            if ir_subtree_assigns_name(part, local):
+                return true
+        return false
+    variable := holder(idx)
+    return (variable.kind == "ident" or variable.kind == "field_access") and not ir_global_array_lasts(variable.value)
+
+## an array argument of a call: the array itself, or a copy when it can change before the
+## call returns.
+pub fn ir_array_argument(call: Node, at: Int, idx: Int, array_r: Int) -> Int:
+    if not ir_array_can_change(idx, call.children.slice(at + 1, call.children.len())):
+        return array_r
+    return ir_copied_array(array_r, stored_bytes(c_get_expr_type(idx)))
+
+## a new array with the same elements.
+pub fn ir_copied_array(array_r: Int, size: Int) -> Int:
+    copy_r := ir_new_array(size)
+    ir_copy_array(copy_r, array_r, size)
+    return copy_r
+
+# --- elements ----------------------------------------------------------------
+
+## one element of an array, and where an index outside of the array goes.
+pub struct IrElement:
+    pub array_r: Int
+    pub index_r: Int
+    ## the type of the array
+    pub tid: Int
+    pub miss: String = "-"
+
+fn const_reg(value: Int) -> Int:
+    r := ir_reg()
+    ir_emit("iconst {r} {value}")
+    return r
+
+## the element with a number that the front end knows.
+pub fn ir_element_number(array_r: Int, at: Int, tid: Int) -> IrElement:
+    return IrElement(array_r, const_reg(at), tid)
+
+# the element type of an array of numbers, as the instructions name it
+fn machine_type(tid: Int) -> String:
+    if tid == TID_FLOAT:
+        return "f64"
+    if tid == TID_BOOL:
+        return "bool"
+    is_unsigned := tid == TID_UINT8 or tid == TID_UINT16 or tid == TID_UINT32
+    return "{if is_unsigned: "u" else: "i"}{stored_bytes(tid) * 8}"
+
+fn operands(element: IrElement) -> String:
+    return "{element.array_r} {element.index_r} {get_type_info(element.tid).length} {element.miss}"
+
+## the element that `array[index]` names, once the array and the index are evaluated.
+pub fn ir_element_of(index: Node, hooks: IrEmitHooks) -> IrElement:
+    tid := c_get_expr_type(index.children[0])
+    array_r := hooks.emit_expr(index.children[0])
+    index_r := hooks.emit_expr(index.children[1])
+    mut miss := "trap"
+    if index_is_known(index.children[1], get_type_info(tid).length):
+        miss = NO_MISS
+    elif ir_current_func_miss_fails:
+        miss = ir_label()
+    return IrElement(array_r, index_r, tid, miss)
+
+# the code that an index outside of the array reaches in a function that can fail
+fn finish_miss(element: IrElement, hooks: IrEmitHooks):
+    if element.miss == NO_MISS or element.miss == "trap":
+        return
+    go_on := ir_label()
+    ir_emit("jmp " + go_on)
+    ir_emit("label {element.miss} cold")
+    hooks.emit_miss("index out of bounds")
+    ir_emit_label(go_on)
+
+## the address of an element that is an array itself.
+pub fn ir_inner_array(element: IrElement, hooks: IrEmitHooks) -> Int:
+    r := ir_reg()
+    ir_emit("array_at {r} {stored_bytes(get_type_info(element.tid).inner)} {operands(element)}")
+    finish_miss(element, hooks)
+    return r
+
+## read an element that is a number.
+pub fn ir_read_element(element: IrElement, hooks: IrEmitHooks) -> Int:
+    r := ir_reg()
+    ir_emit("array_load {r} {machine_type(get_type_info(element.tid).inner)} {operands(element)}")
+    finish_miss(element, hooks)
+    return r
+
+## write an element. `value_r` is its address when it is an array itself.
+pub fn ir_write_element(element: IrElement, value_r: Int, hooks: IrEmitHooks):
+    inner := get_type_info(element.tid).inner
+    if is_array_type(inner):
+        ir_copy_array(ir_inner_array(element, hooks), value_r, stored_bytes(inner))
+        return
+    ir_emit("array_store {value_r} {machine_type(inner)} {operands(element)}")
+    finish_miss(element, hooks)
+
+# --- known indexes -----------------------------------------------------------
+
+# the values that an Int can have, both ends included
+struct ValueRange:
+    least: Int
+    most: Int
+
+# far more than an array has elements, and small enough for a product of two
+FAR := 1073741824
+
+# the values of each variable of a `for` loop over a range, by the name of its slot
+mut loop_ranges: Map[String, ValueRange] := {}
+
+fn range_of(least: Int, most: Int) -> ValueRange?:
+    return if least < -FAR or most > FAR: none else: ValueRange(least, most)
+
+## record the values that the variable of a loop from `least` to `most` has.
+pub fn ir_note_loop_range(slot: String, first_idx: Int, last_idx: Int, is_inclusive: Bool):
+    if let first = value_range(first_idx):
+        if let last = value_range(last_idx):
+            loop_ranges[slot] = ValueRange(first.least, if is_inclusive: last.most else: last.most - 1)
+
+## record that a variable of a loop counts the elements of an array.
+pub fn ir_note_loop_count(slot: String, count: Int):
+    loop_ranges[slot] = ValueRange(0, count - 1)
+
+fn index_is_known(idx: Int, count: Int) -> Bool:
+    if let values = value_range(idx):
+        return values.least >= 0 and values.most < count
+    return false
+
+# the values that an expression can have, as far as its text says
+fn value_range(idx: Int) -> ValueRange?:
+    node := get_node(idx)
+    if node.kind == "int_lit":
+        value := int_literal_value(node.value)
+        return range_of(value, value)
+    if node.kind == "ident":
+        slot := ir_loop_var_slot(node.value)
+        if slot.len() > 0:
+            return loop_ranges.get(slot)
+        if ir_name_is_func_local(node.value):
+            return none
+        text := ir_lookup_const_global(ir_resolve_storage_name(node.value))
+        if text.is_empty():
+            return none
+        value := int_literal_value(text)
+        return range_of(value, value)
+    if node.kind == "method_call" and node.value == "len" and ir_is_array(node.children[0]):
+        length := get_type_info(c_get_expr_type(node.children[0])).length
+        return range_of(length, length)
+    if node.kind != "binary" or c_get_expr_type(idx) != TID_INT:
+        return none
+    if let left = value_range(node.children[0]):
+        if let right = value_range(node.children[1]):
+            return combined_range(node.value, left, right)
+    return none
+
+fn combined_range(op: String, left: ValueRange, right: ValueRange) -> ValueRange?:
+    if op == "add":
+        return range_of(left.least + right.least, left.most + right.most)
+    if op == "sub":
+        return range_of(left.least - right.most, left.most - right.least)
+    if op == "mul" and left.least >= 0 and right.least >= 0:
+        return range_of(left.least * right.least, left.most * right.most)
+    return none
+
+# --- whole arrays ------------------------------------------------------------
+
+# run `body` for each number below `count`
+fn emit_times(count: Int, body: fn(Int)):
+    slot := ir_new_temp_name("array_i")
+    ir_emit("store {slot} {const_reg(0)}")
+    head := ir_label()
+    done := ir_label()
+    ir_emit_label(head)
+    at_r := ir_reg()
+    ir_emit("load {at_r} {slot}")
+    body(at_r)
+    next_r := ir_reg()
+    ir_emit("addnsw {next_r} {at_r} {const_reg(1)}")
+    ir_emit("store {slot} {next_r}")
+    more_r := ir_reg()
+    ir_emit("lt {more_r} {next_r} {const_reg(count)}")
+    ir_emit("brif {more_r} {head} {done}")
+    ir_emit_label(done)
+
+# run `body` for each number below `count`, in a loop when there are many
+fn emit_for_each(count: Int, body: fn(Int)):
+    if count > UNROLLED:
+        emit_times(count, body)
+        return
+    for at in 0..count:
+        body(const_reg(at))
+
+## `Array[T, N](value)`: write the value to every element.
+pub fn ir_fill_array(to_r: Int, tid: Int, value_r: Int, hooks: IrEmitHooks):
+    emit_for_each(get_type_info(tid).length, fn(at_r: Int) => ir_write_element(IrElement(to_r, at_r, tid), value_r, hooks))
+
+## a list with the elements of an array. an element that is an array becomes a list too.
+pub fn ir_emit_array_list(array_r: Int, tid: Int, hooks: IrEmitHooks) -> Int:
+    info := get_type_info(tid)
+    is_nested := is_array_type(info.inner)
+    list_r := ir_reg()
+    ir_emit_call0(list_r, ir_list_ctor_for_elem_kind(if is_nested: "list" else: ""), "list")
+    emit_times(info.length, fn(at_r: Int) => push_element(list_r, IrElement(array_r, at_r, tid), hooks))
+    return list_r
+
+fn push_element(list_r: Int, element: IrElement, hooks: IrEmitHooks):
+    inner := get_type_info(element.tid).inner
+    if is_array_type(inner):
+        inner_r := ir_emit_array_list(ir_inner_array(element, hooks), inner, hooks)
+        ir_emit_call2(ir_reg(), "pith_list_push_value_owned", "void", list_r, inner_r)
+    else:
+        ir_emit_call2(ir_reg(), "pith_list_push_value", "void", list_r, ir_read_element(element, hooks))
+
+# two arrays of the same type, read as one row of numbers
+struct ArrayPair:
+    left_r: Int
+    right_r: Int
+    number_tid: Int
+    count: Int
+
+impl ArrayPair:
+    # whether the elements with one number are equal
+    fn is_equal_at(at_r: Int) -> Int:
+        kind := machine_type(self.number_tid)
+        left_r := ir_reg()
+        ir_emit("array_load {left_r} {kind} {self.left_r} {at_r} {self.count} {NO_MISS}")
+        right_r := ir_reg()
+        ir_emit("array_load {right_r} {kind} {self.right_r} {at_r} {self.count} {NO_MISS}")
+        r := ir_reg()
+        ir_emit("{if self.number_tid == TID_FLOAT: "feq" else: "eq"} {r} {left_r} {right_r}")
+        return r
+
+    fn all_equal() -> Int:
+        mut all_r := self.is_equal_at(const_reg(0))
+        for at in 1..self.count:
+            both_r := ir_reg()
+            ir_emit("band {both_r} {all_r} {self.is_equal_at(const_reg(at))}")
+            all_r = both_r
+        return all_r
+
+    # compare until two elements differ
+    fn all_equal_in_loop() -> Int:
+        out := ir_new_temp_name("array_eq")
+        differ := ir_label()
+        done := ir_label()
+        ir_emit("store {out} {const_reg(0)}")
+        emit_times(self.count, fn(at_r: Int) => leave_unless(self.is_equal_at(at_r), differ))
+        ir_emit("store {out} {const_reg(1)}")
+        ir_emit("jmp {done}")
+        ir_emit_label(differ)
+        ir_emit("jmp {done}")
+        ir_emit_label(done)
+        r := ir_reg()
+        ir_emit("load {r} {out}")
+        return r
+
+fn leave_unless(condition_r: Int, label: String):
+    go_on := ir_label()
+    ir_emit("brif {condition_r} {go_on} {label}")
+    ir_emit_label(go_on)
+
+## `left == right`, or `!=`: whether every element of one array equals the one in the other.
+pub fn ir_compare_arrays(left_r: Int, right_r: Int, tid: Int, is_equal: Bool) -> Int:
+    mut number_tid := tid
+    while is_array_type(number_tid):
+        number_tid = get_type_info(number_tid).inner
+    pair := ArrayPair(left_r, right_r, number_tid, stored_bytes(tid) / stored_bytes(number_tid))
+    equal_r := if pair.count > UNROLLED: pair.all_equal_in_loop() else: pair.all_equal()
+    if is_equal:
+        return equal_r
+    r := ir_reg()
+    ir_emit("eq {r} {equal_r} {const_reg(0)}")
+    return r

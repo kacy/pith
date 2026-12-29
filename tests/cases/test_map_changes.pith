@@ -1,0 +1,216 @@
+# what a map has after many changes, checked against lists. the values are of each kind that a
+# map counts, and are read while the map changes or goes away.
+import std.bytes as bytes
+
+struct Item:
+    name: String
+    log: List[String]
+
+impl Drop for Item:
+    fn drop():
+        self.log.push(self.name)
+
+struct Refill:
+    name: String
+    target: Map[String, Refill]
+
+impl Drop for Refill:
+    fn drop():
+        # the map that gives this value up has room for others already
+        if self.name.len() < 6:
+            self.target[self.name + "+"] = Refill(self.name + "+", self.target)
+
+fn next(state: Int) -> Int:
+    return bit_and(state * 1103515245 + 12345, 0x7fffffff)
+
+# keys of 0 to 39 bytes, which a map keeps in two ways
+fn key_of(n: Int) -> String:
+    line := "0123456789abcdefghijklmnopqrstuvwxyzABCD"
+    return line.substring(0, n)
+
+fn random_changes():
+    names: Map[String, String] := {}
+    numbers: Map[Int, List[Int]] := {}
+    data: Map[Bytes, Int] := {}
+    mut model: List[Int] := []
+    for _ in 0..40:
+        model.push(-1)
+    mut state := 7
+    mut wrong := 0
+    for round in 0..40000:
+        state = next(state)
+        n := state / 65536 % 40
+        key := key_of(n)
+        state = next(state)
+        match state / 65536 % 4:
+            0 =>
+                names.remove(key)
+                numbers.remove(n * 4294967296)
+                data.remove(bytes_from_string_utf8(key))
+                model[n] = -1
+            1 =>
+                if model[n] >= 0:
+                    data[bytes_from_string_utf8(key)] += 1
+                    names[key] = "value {model[n] + 1}"
+                    numbers[n * 4294967296].push(model[n] + 1)
+                    model[n] += 1
+            _ =>
+                names[key] = "value {round}"
+                numbers[n * 4294967296] = [round]
+                data[bytes_from_string_utf8(key)] = round
+                model[n] = round
+        state = next(state)
+        other := state / 65536 % 40
+        text := key_of(other)
+        expected := if model[other] >= 0: "value {model[other]}" else: ""
+        if names.get_default(text, "") != expected or names.contains_key(text) != (model[other] >= 0):
+            wrong += 1
+        if names.get(key_of(39).substring(0, other)).unwrap_or("") != expected:
+            wrong += 1
+        if data.get(bytes_from_string_utf8(text)).unwrap_or(-1) != model[other]:
+            wrong += 1
+        if let list = numbers.get(other * 4294967296):
+            if list.last().unwrap_or(-1) != model[other]:
+                wrong += 1
+        elif model[other] >= 0:
+            wrong += 1
+        if round % 9973 == 9972:
+            names.clear()
+            numbers.clear()
+            data.clear()
+            for i in 0..40:
+                model[i] = -1
+        elif round % 100 == 0:
+            held := model.filter(fn(value: Int) => value >= 0).len()
+            if names.len() != held or numbers.len() != held or data.len() != held:
+                wrong += 1
+            for k, v in names:
+                if v != "value {model[k.len()]}":
+                    wrong += 1
+            for k, v in data:
+                if v != model[k.len()]:
+                    wrong += 1
+    print("random changes: {wrong} wrong")
+
+# a value that is read stays as it is while its entry goes away
+fn read_and_remove(mut m: Map[String, Item], log: List[String]):
+    item := m["a"]
+    m["a"] = Item("a2", log)
+    print("replaced: {item.name}, {log.len()} dropped")
+    second := m["a"]
+    m.remove("a")
+    print("removed: {second.name}, {log.len()} dropped")
+    third := m.get("b")
+    m.clear()
+    if let found = third:
+        print("cleared: {found.name}, {log.join(" ")}")
+
+fn values():
+    log: List[String] := []
+    mut m := {"a": Item("a1", log), "b": Item("b1", log), "c": Item("c1", log)}
+    read_and_remove(m, log)
+    print("dropped: {log.sort().join(" ")}")
+    # a copy has counts of its own
+    m["d"] = Item("d1", log)
+    copied := m.copy()
+    m.clear()
+    print("copy: {copied["d"].name} {log.len()}")
+    for name, item in {"x": Item("x1", log), "y": Item("y1", log)}:
+        if name == "x":
+            print("temporary: {item.name} {log.len()}")
+    print("after the loop: {log.len()}")
+
+fn changes_in_a_loop():
+    mut m: Map[Int, String] := {}
+    for i in 0..10:
+        m[i] = "value {i}"
+    mut seen := 0
+    for key, value in m:
+        m.remove(9 - key)
+        m[key + 100] = value + "!"
+        if value == "value {key}":
+            seen += 1
+    print("in a loop: {seen} seen, {m.len()} left")
+
+fn refills():
+    target: Map[String, Refill] := {}
+    target["a"] = Refill("a", target)
+    target.remove("a")
+    print("refilled: {target.keys().sort().join(" ")}")
+    target.clear()
+    print("again: {target.keys().sort().join(" ")}")
+    while target.len() > 0:
+        target.clear()
+    print("empty: {target.len()}")
+
+fn many_kinds():
+    mut optionals: Map[String, String?] := {}
+    optionals["one"] = "text {1}"
+    optionals["none"] = none
+    mut functions: Map[Int, fn(Int) -> Int] := {}
+    for i in 0..5:
+        functions[i] = fn(n: Int) => n + i
+    mut pairs: Map[String, (Int, String)] := {"p": (1, "one {1}")}
+    pairs["q"] = (2, "two {2}")
+    mut nested: Map[String, Map[String, Set[Int]]] := {}
+    nested["a"] = {"b": {1, 2}}
+    nested["a"]["c"] = {3}
+    inner := nested["a"]
+    nested.clear()
+    floats := {"half": 0.5, "third": 1.5}
+    mut sum := 0
+    for i in 0..5:
+        apply := functions[i]
+        sum += apply(10)
+    second := optionals["one"].unwrap_or("?")
+    print("{second} {optionals["none"].unwrap_or("?")} {sum} {pairs["q"].1} {inner.len()} {inner["c"].contains(3)} {floats["half"] + floats["third"]}")
+    print("{pairs.get_or_insert("r", (3, "three {3}")).1} {pairs.len()} {inner}")
+
+fn parts():
+    line := "key-1234567890-1234567890-1234567890"
+    mut m: Map[String, Int] := {"key": 1, "1234567890-1234567890-1234567890": 2, "é": 3}
+    buffer := bytes.buffer()
+    buffer.write_string_utf8("key") catch 0
+    has_long := m.contains_key(line.substring(4, 1000))
+    m.remove(line.substring(4, line.len()))
+    print("parts: {m.get(line.substring(0, 3)).unwrap_or(0)} {m.get(buffer.string()).unwrap_or(0)} {has_long} {m.len()} {m.get("aéb".substring(1, 3)).unwrap_or(0)} {m.contains_key(line.substring(5, 5))}")
+
+struct Shared:
+    guard mu:
+        items: Map[String, Item]
+
+fn work(shared: Shared, id: Int) -> Int:
+    mut read := 0
+    for i in 0..3000:
+        key := "key {(i * 7 + id) % 50}"
+        locked shared.mu:
+            if let item = shared.items.get(key):
+                if i % 7 == 0:
+                    shared.items.remove(key)
+                elif i % 5 == 0:
+                    shared.items[key] = Item(key, [])
+                if item.name == key:
+                    read += 1
+            else:
+                shared.items[key] = Item(key, [])
+    return read
+
+fn tasks():
+    shared := Shared({})
+    mut running: List[Task[Int]] := []
+    for id in 0..8:
+        running.push(spawn work(shared, id))
+    mut read := 0
+    for task in running:
+        read += await task
+    locked shared.mu:
+        print("tasks: {read > 10000} {shared.items.len() <= 50}")
+
+fn main():
+    random_changes()
+    values()
+    changes_in_a_loop()
+    refills()
+    many_kinds()
+    parts()
+    tasks()

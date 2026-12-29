@@ -47,16 +47,11 @@ mut module_aliases: Map[String, String] := {}
 # one is "module<TAB>name<TAB>source", a wildcard one "module<TAB>source".
 mut generic_named_import_entries: List[String] := []
 mut generic_wildcard_import_entries: List[String] := []
-# the two entry lists above, indexed for resolve_generic_declaration_key:
-# a named entry "module<TAB>name<TAB>source" is filed under "module<TAB>name"
-# and a wildcard entry "module<TAB>source" under "module", each key holding
-# its sources in entry order. the lists stay the record (the snapshot carries
-# them, and two starts_with scans read them); the index is rebuilt from them
-# whenever they are replaced wholesale. before this index every miss on a
-# name walked both lists and split each entry, and that walk was a fifth of
-# a self-compile.
-mut generic_named_import_sources: Map[String, List[String]] := {}
-mut generic_wildcard_import_sources: Map[String, List[String]] := {}
+# the two entry lists above, indexed for bare_name_import_sources: the first named entry
+# "module<TAB>name<TAB>source" is filed under "module<TAB>name", and the wildcard entries
+# "module<TAB>source" under "module", in entry order. the lists stay the record (the
+# snapshot carries them); the index is rebuilt from them whenever they are replaced
+# wholesale.
 mut all_named_import_first_source: Map[String, String] := {}
 mut all_wildcard_import_sources: Map[String, List[String]] := {}
 mut current_checker_module_path: String := ""
@@ -352,8 +347,6 @@ pub fn initialize_checker(file_path: String):
     module_aliases.clear()
     generic_named_import_entries.clear()
     generic_wildcard_import_entries.clear()
-    generic_named_import_sources.clear()
-    generic_wildcard_import_sources.clear()
     all_named_import_first_source.clear()
     all_wildcard_import_sources.clear()
     current_checker_module_path = ""
@@ -500,8 +493,6 @@ pub fn process_import_aliases(root_idx: Int):
                     if parts[1] == "*":
                         generic_wildcard_import_entries.push(current_checker_module_path + "\t" + mod_path)
                         index_all_wildcard_import_source(current_checker_module_path, mod_path)
-                        if current_checker_module_path.len() > 0:
-                            index_wildcard_import_source(current_checker_module_path, mod_path)
                     else:
                         import_aliases := from_import_name_aliases(value)
                         for listed_name, pi in from_import_names(value):
@@ -527,8 +518,6 @@ pub fn process_import_aliases(root_idx: Int):
                                     continue
                                 generic_named_import_entries.push(current_checker_module_path + "\t" + imported_name + "\t" + mod_path)
                                 index_all_named_import_source(current_checker_module_path + "\t" + imported_name, mod_path)
-                                if current_checker_module_path.len() > 0:
-                                    index_named_import_source(current_checker_module_path + "\t" + imported_name, mod_path)
 
 # one type argument, spelled so the spelling names the type. get_type_name
 # answers with the bare kind for every unnamed composite — "List" for every
@@ -1868,34 +1857,18 @@ fn register_generic_declaration(name: String, node_idx: Int):
     if current_checker_module_path.len() > 0 and generic_declaration_map.contains_key(name) == false:
         generic_declaration_map.insert(name, node_idx)
 
-# file one named-import source under "module<TAB>name", after the sources
-# already there. the index maps mirror generic_named_import_entries and
-# generic_wildcard_import_entries; see the note at their declaration.
-fn index_named_import_source(key: String, source: String):
-    generic_named_import_sources.get_or_insert(key, []).push(source)
-
-# file one wildcard-import source under the importing module's path.
-fn index_wildcard_import_source(key: String, source: String):
-    generic_wildcard_import_sources.get_or_insert(key, []).push(source)
-
-# file one named-import source under "module<TAB>name" for all modules
-# (including the main file, whose module path is ""). first entry wins.
+# file one named-import source under "module<TAB>name". the first entry wins.
 fn index_all_named_import_source(key: String, source: String):
     if not all_named_import_first_source.contains_key(key):
         all_named_import_first_source.insert(key, source)
 
-# file one wildcard-import source under the importing module's path for all
-# modules (including the main file, whose module path is "").
+# file one wildcard-import source under the importing module's path.
 fn index_all_wildcard_import_source(key: String, source: String):
     all_wildcard_import_sources.get_or_insert(key, []).push(source)
 
 # rebuild all import index maps from the entry lists, for the path that
-# replaces the lists wholesale (a snapshot restore). generic_*_import_sources
-# skips empty-module entries to match resolve_generic_declaration_key's
-# main-file rule; all_*_import_sources indexes every module including "".
+# replaces the lists wholesale (a snapshot restore).
 fn rebuild_generic_import_index():
-    generic_named_import_sources = {}
-    generic_wildcard_import_sources = {}
     all_named_import_first_source = {}
     all_wildcard_import_sources = {}
     tab := "\t"
@@ -1909,53 +1882,31 @@ fn rebuild_generic_import_index():
                 imp_name := rest.substring(0, t2)
                 src := rest.substring(t2 + 1, rest.len())
                 index_all_named_import_source(mod_key + tab + imp_name, src)
-                if mod_key.len() > 0 and imp_name.len() > 0 and src.len() > 0:
-                    index_named_import_source(mod_key + tab + imp_name, src)
     for entry in generic_wildcard_import_entries:
         t1 := entry.index_of(tab)
         if t1 >= 0:
             mod_key := entry.substring(0, t1)
             src := entry.substring(t1 + 1, entry.len())
             index_all_wildcard_import_source(mod_key, src)
-            if mod_key.len() > 0 and src.len() > 0:
-                index_wildcard_import_source(mod_key, src)
 
-# the key generic_declaration_map holds `name` under as seen from the module
-# being checked, or "" when no declaration is visible. the current module's
-# own declaration wins, then a bare one, then in order what the module's
-# named imports of that name and its wildcard imports bring in. the import
-# lookups are by index key, so a miss costs two map probes rather than a
-# walk of every import entry in the program. they are skipped for the main
-# file (module path ""): an entry whose module field is empty never
-# matched, because the split that used to read the entries drops empty
-# parts, and a main-file import resolves through the bare name instead.
+# the key generic_declaration_map holds `name` under as seen from the module being
+# checked, or "" when the program has no such declaration. the module's own declaration
+# wins, then what its imports of the name bring in. the last answer is the first module that
+# declares the name, which is the right one for a type, whose name is unique, and for a name
+# that is a key already.
 fn resolve_generic_declaration_key(name: String) -> String:
-    if current_checker_module_path.len() > 0:
-        current_key := module_generic_target_name(current_checker_module_path, name)
-        if generic_declaration_map.contains_key(current_key):
-            return current_key
-    if generic_declaration_map.contains_key(name):
-        return name
-    if current_checker_module_path.len() == 0:
-        return ""
-    named_key := current_checker_module_path + "\t" + name
-    if generic_named_import_sources.contains_key(named_key):
-        named_sources := generic_named_import_sources[named_key]
-        for source in named_sources:
-            imported_key := module_generic_target_name(source, name)
-            if generic_declaration_map.contains_key(imported_key):
-                return imported_key
-    for source in declaring_sources(generic_wildcard_import_sources, name):
+    own_key := module_generic_target_name(current_checker_module_path, name)
+    if generic_declaration_map.contains_key(own_key) and declaration_module(generic_declaration_map[own_key]) == current_checker_module_path:
+        return own_key
+    for source in bare_name_import_sources(name):
         imported_key := module_generic_target_name(source, name)
         if generic_declaration_map.contains_key(imported_key):
             return imported_key
-    return ""
+    return if generic_declaration_map.contains_key(name): name else: ""
 
 # whether `name` names a generic function or struct visible from the
-# module being checked. pass a base name with no type arguments — run it
-# through extract_base_type_name first. the search prefers a declaration
-# in the current module over a bare one of the same name, then falls
-# back to what this module's named and wildcard imports bring in.
+# module being checked. pass a base name with no type arguments: run it
+# through extract_base_type_name first.
 pub fn has_generic_declaration(name: String) -> Bool:
     return resolve_generic_declaration_key(name).len() > 0
 

@@ -1330,18 +1330,18 @@ fn parse_lambda_params() -> List[Int]:
         params.push(parse_lambda_param())
     return params
 
+# `mut` ahead of a parameter's name, and what is left of a `ref`: an error that says
+# how a parameter works, instead of one about the next token.
+fn parse_param_modifier() -> String:
+    modifier := if match_tok("kw_mut"): " mut" else: ""
+    if check("kw_ref") and tok_kind(current_token_position + 1) == "identifier":
+        parser_report_error_at_next("E242", "a parameter can't be marked `ref`", "take `ref` out: a list, map, set or struct is shared with the caller anyway")
+        advance_token()
+    return modifier
+
 fn parse_lambda_param() -> Int:
     mark := current_token_position
-    mut modifiers := ""
-    if check("kw_mut"):
-        advance_token()
-        modifiers = "mut"
-    if check("kw_ref"):
-        advance_token()
-        if modifiers.len() > 0:
-            modifiers = modifiers + " ref"
-        else:
-            modifiers = "ref"
+    modifier := parse_param_modifier()
     mut name := ""
     if check("underscore"):
         # a parameter that the body does not use. each gets a name that no source can
@@ -1355,9 +1355,7 @@ fn parse_lambda_param() -> Int:
     if match_tok("colon"):
         children.push(parse_type_expr())
 
-    if modifiers.len() > 0:
-        name = name + " " + modifiers
-    return add_node_from_mark("param", name, children, mark)
+    return add_node_from_mark("param", name + modifier, children, mark)
 
 fn parse_string_interpolation() -> Int:
     mark := current_token_position
@@ -2712,13 +2710,7 @@ fn parse_ellipsis() -> Int:
     return add_leaf_with_position("variadic", "")
 
 fn parse_param() -> Int:
-    mut modifiers := ""
-    if check("kw_mut"):
-        advance_token()
-        modifiers = " mut"
-    if check("kw_ref"):
-        advance_token()
-        modifiers = modifiers + " ref"
+    modifier := parse_param_modifier()
     name_tok := expect("identifier")
 
     expect("colon")
@@ -2733,7 +2725,7 @@ fn parse_param() -> Int:
         mut default_children: List[Int] := [parse_expression()]
         children.push(add_node_from_mark("arg", "", default_children, default_mark))
 
-    idx := add_node_with_position("param", name_tok.value + modifiers, children)
+    idx := add_node_with_position("param", name_tok.value + modifier, children)
     set_node_name_position(idx, name_tok.line, name_tok.column)
     return idx
 

@@ -1,7 +1,8 @@
 # loops.pith - the loops whose counter goes up by one until a bound
 #
 # such a loop runs in batches: the program polls once per batch, and one test
-# ahead of a batch can stand for the bounds checks of its passes.
+# ahead of a batch can stand for the bounds checks of its passes. a small one with a
+# constant bound is over before a poll is due, and has none.
 
 from std.collections import all, any, count_where
 from ir import Instruction, number
@@ -12,6 +13,15 @@ from runtime_info import LIST, is_releasing_store, length_kind
 
 ## longest loop worth another copy, in ir lines.
 pub MAX_BATCHED_LINES := 256
+
+## the most passes of a loop without a poll, and the most ir lines that it runs in all
+## with the loops in it. a batch can run 16 times as many.
+MAX_SMALL_PASSES := 64
+pub MAX_SMALL_LINES := 8192
+
+## the most lines that such a loop leaves to the poll of a loop around it. a pass of
+## that one can hold any number of them, one after another.
+MAX_LINES_LEFT := 512
 
 ## `moved` for a line that finds the counter an unknown way from its start, and
 ## for one that no jump reaches.
@@ -57,6 +67,15 @@ pub struct Counted:
     ## where the loop is in the function
     pub lines: Span
     pub code: LoopCode
+
+## a counted loop that needs no poll while its counter is not negative.
+pub struct Small:
+    pub loop: Counted
+    ## the ir lines that it and the loops in it run at most
+    cost: Int
+    ## whether it polls once ahead. a loop outside any other does, since a function that
+    ## calls itself can run it any number of times.
+    pub polls_ahead: Bool
 
 ## how a pass moves the counter, from one line on.
 struct Walk:
@@ -424,6 +443,61 @@ pub fn counted_loops(code: List[Instruction], jumps: Jumps, program: Program, va
         if let counted = reader.counted():
             if not (has_calls and is_list_length(counted.bound)) and not has_step(loop, inner, counted.counter):
                 found.push(counted)
+    return found
+
+## the most ir lines that one pass runs, with the loops in it, or none when one of
+## those is not small. `inner` has their places in `lines`, the outer ones first.
+fn lines_of_pass(lines: List[Instruction], inner: List[Span], small: Map[String, Small]) -> Int?:
+    mut total := lines.len()
+    mut past := 0
+    for span in inner:
+        if span.start < past:
+            # it is in the one before, which has it in its cost
+            continue
+        if let loop = small.get(label_in(lines[span.start])):
+            total += loop.cost - (span.end - span.start + 1)
+        else:
+            return none
+        past = span.end
+    return total
+
+## whether a line calls one of the program's own functions, however short.
+fn calls_own(instruction: Instruction, program: Program) -> Bool:
+    if let call = instruction.named_call():
+        return program.functions.contains_key(call.callee)
+    return false
+
+## the loops that are over before a poll is due, by header. the loops inside one of
+## these are among them. `constant` gives what a variable that is set once, to a
+## constant, holds.
+pub fn small_loops(code: List[Instruction], jumps: Jumps, program: Program, variables: Set[String], constant: fn(String) -> Int?) -> Map[String, Small]:
+    mut found: Map[String, Small] := {}
+    # the loops inside one come after it, and its cost has theirs
+    mut i := jumps.loops.len()
+    while i > 0:
+        i -= 1
+        span := jumps.loops[i]
+        lines := span.of(code)
+        if any(lines, fn(line: Instruction) => calls_out(line, program, variables) or calls_own(line, program)):
+            continue
+        inner := inner_loops(jumps.loops, i)
+        if let pass_lines = lines_of_pass(lines, inner, found):
+            loop := read_loop(lines)
+            if let counted = LoopReader(program, variables, span, loop, false).counted():
+                known := match counted.bound:
+                    Bound.Constant(value) => number(value)
+                    Bound.Variable(name) => constant(name)
+                    Bound.Length(_, _, _) => none
+                bound := known.unwrap_or(MAX_SMALL_PASSES + 1)
+                # one more pass when it runs with the counter at the bound
+                has_last := counted.has_last or counted.exit == none
+                cost := (clamp(bound, 0, MAX_SMALL_PASSES) + (if has_last: 1 else: 0)) * pass_lines
+                is_small := bound <= MAX_SMALL_PASSES and cost <= MAX_SMALL_LINES
+                if is_small and is_closed(lines, span, jumps) and not has_step(loop, inner, counted.counter):
+                    for own in inner:
+                        found[label_in(lines[own.start])].polls_ahead = false
+                    is_inner := any(jumps.loops, fn(other: Span) => other.start < span.start and other.end >= span.end)
+                    found[counted.header] = Small(counted, cost, not is_inner or cost > MAX_LINES_LEFT)
     return found
 
 fn is_list_length(bound: Bound) -> Bool:

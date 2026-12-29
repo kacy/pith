@@ -513,15 +513,25 @@ pub(super) fn inline_runtime_call(
             let f = builder.ins().fcvt_from_sint(types::F64, args[0]);
             builder.ins().bitcast(types::I64, MemFlags::new(), f)
         }
+        // a register holds a float as its bits already
+        ("float_from_bits" | "float_to_bits", 1) => float_word(builder, args[0]),
+        ("pith_float_from_bits32", 1) => {
+            let bits = builder.ins().ireduce(types::I32, args[0]);
+            let single = builder.ins().bitcast(types::F32, MemFlags::new(), bits);
+            let f = builder.ins().fpromote(types::F64, single);
+            builder.ins().bitcast(types::I64, MemFlags::new(), f)
+        }
+        ("pith_float_to_bits32", 1) => {
+            let f = word_float(builder, args[0]);
+            let single = builder.ins().fdemote(types::F32, f);
+            let bits = builder.ins().bitcast(types::I32, MemFlags::new(), single);
+            builder.ins().uextend(types::I64, bits)
+        }
         ("pith_int_trailing_zeros", 1) => builder.ins().ctz(args[0]),
         ("pith_int_leading_zeros", 1) => builder.ins().clz(args[0]),
         ("pith_sqrt" | "sqrt", 1) => {
             // one correctly rounded instruction, the same answer as the call
-            let f = if builder.func.dfg.value_type(args[0]) == types::F64 {
-                args[0]
-            } else {
-                builder.ins().bitcast(types::F64, MemFlags::new(), args[0])
-            };
+            let f = word_float(builder, args[0]);
             let root = builder.ins().sqrt(f);
             builder.ins().bitcast(types::I64, MemFlags::new(), root)
         }
@@ -610,15 +620,29 @@ pub(super) fn inline_runtime_call(
     Ok(Some(value))
 }
 
+/// A float argument as an F64, whichever of its two forms it comes in.
+fn word_float(builder: &mut FunctionBuilder<'_>, arg: Value) -> Value {
+    if builder.func.dfg.value_type(arg) == types::F64 {
+        arg
+    } else {
+        builder.ins().bitcast(types::F64, MemFlags::new(), arg)
+    }
+}
+
+/// A float argument as the word with its bits.
+fn float_word(builder: &mut FunctionBuilder<'_>, arg: Value) -> Value {
+    if builder.func.dfg.value_type(arg) == types::F64 {
+        builder.ins().bitcast(types::I64, MemFlags::new(), arg)
+    } else {
+        arg
+    }
+}
+
 /// Inline `Float.to_int()` (`pith_float_to_int`): truncates finite floats in
 /// `[-2^63, 2^63)` directly with `fcvt_to_sint`, falling back to the runtime on
 /// `NaN`, `±inf`, or out-of-range values so error messages and traps stay exact.
 fn inline_float_to_int(builder: &mut FunctionBuilder<'_>, raw: Value, fallback: FuncRef) -> Value {
-    let f = if builder.func.dfg.value_type(raw) == types::F64 {
-        raw
-    } else {
-        builder.ins().bitcast(types::F64, MemFlags::new(), raw)
-    };
+    let f = word_float(builder, raw);
     let lo = builder.ins().f64const(-9_223_372_036_854_775_808.0_f64);
     let hi = builder.ins().f64const(9_223_372_036_854_775_808.0_f64);
     let ge_lo = builder.ins().fcmp(FloatCC::GreaterThanOrEqual, f, lo);

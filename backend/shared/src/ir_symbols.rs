@@ -19,6 +19,6 @@ pub const INIT_GLOBALS_PREFIX: &str = "__init_globals_";
 /// can come first.
 pub fn is_thunk(name: &str) -> bool {
     ["__fnval_", "__iface_", "__callback_"].iter().any(|kind| {
-        name.match_indices(kind).any(|(at, _)| at == 0 || name[..at].ends_with('_'))
+        name.match_indices(kind).any(|(at, _)| at == 0 || name[..at].ends_with('$'))
     })
 }

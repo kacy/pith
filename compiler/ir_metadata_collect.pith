@@ -6,7 +6,7 @@ from checker import collect_generic_parameter_names, decode_tid_list, enum_insta
 from global_values import constant_global_text, is_converted_value
 from types import get_type_name, lookup_entry_type_id, lookup_qualified_type_id, lookup_type_id
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind, ir_unwrap_pub_child, ir_unwrap_pub_node
-from ir_common import ir_base_decl_name, ir_collect_bind_parts, ir_global_storage_symbol, ir_import_impl_method_name, ir_import_target_name, ir_root_items
+from ir_common import ir_base_decl_name, ir_collect_bind_parts, ir_global_storage_symbol, ir_import_impl_method_name, ir_import_target_name, ir_method_symbol, ir_root_items
 from ir_builder import ir_emit, ir_intern_file, ir_label, ir_reg, ir_str
 from ir_state import ir_active_generic_module_path, ir_all_module_paths, ir_all_module_roots, ir_assoc_bindings, ir_boxed_enums, ir_collecting_entry_impls, ir_count_marks, ir_current_global_symbol, ir_current_module_path, ir_current_source_file_id, ir_entry_root, ir_enum_payload_kinds, ir_enum_variant_lists, ir_func_result_ok_kinds, ir_func_returns, ir_generic_decl_tparams, ir_global_map_value_types, ir_impl_method_owner, ir_impl_methods, ir_import_renames, ir_interface_decl_index, ir_layout_only_structs, ir_local_func_names, ir_local_struct_names, ir_module_aliases, ir_module_source_files, ir_mutable_global_names, ir_next_tls_slot, ir_own_import_renames, ir_own_module_aliases, ir_preloaded_import_paths, ir_preloaded_import_roots, ir_record_global_slot, ir_record_global_type, ir_reset_import_metadata, ir_reset_phase_one_metadata, ir_reset_phase_two_metadata, ir_result_reg_blocked, ir_result_reg_funcs, ir_struct_decl_nodes, ir_struct_drop_symbols, ir_struct_field_default_nodes, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_struct_names, ir_test_source_file, ir_threadlocal_kinds, ir_threadlocal_slots, ir_type_assoc_names
 from ir_types import ir_checked_type, ir_impl_method_key, ir_impl_tid_key, ir_register_one_specialized_method_name, ir_resolve_assoc_type, ir_resolve_plain_type_node, ir_retkind
@@ -278,7 +278,7 @@ fn ir_collect_drop_impls(root_idx: Int, module_path: String):
         decl_idx := ir_root_struct_decl_index(root_idx, target)
         if decl_idx < 0:
             continue
-        mut sym := target + "_drop"
+        mut sym := ir_method_symbol(target, "drop")
         if module_path.len() > 0:
             sym = ir_import_impl_method_name(module_path, target, "drop")
         ir_struct_drop_symbols.insert(decl_idx, sym)
@@ -501,7 +501,7 @@ pub fn ir_register_impl_method_entry(impl_type: String, method_name: String, ful
 
 fn ir_record_impl_method_signature(impl_type: String, method_idx: Int, method_node: Node, module_path: String):
     method_name := method_node.value
-    mut full_name := impl_type + "_" + method_name
+    mut full_name := ir_method_symbol(impl_type, method_name)
     if module_path.len() > 0:
         full_name = ir_import_impl_method_name(module_path, impl_type, method_name)
     key := ir_impl_method_key(impl_type, method_name)

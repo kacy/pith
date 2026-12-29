@@ -25,7 +25,7 @@ from ir_count_marks import ir_emit_count_marks
 from ir_display_emit import ir_emit_text_fns
 from ir_dtors_tracers import ir_emit_all_enum_eq_fns, ir_emit_cc_register_tracers, ir_emit_enum_walks, ir_emit_generic_enum_instance_walks, ir_emit_generic_struct_instance_walks, ir_emit_kinded_release_helper, ir_emit_optional_tuple_walks, ir_emit_optional_walks, ir_emit_result_arg_release_helpers, ir_emit_result_unshare_helpers, ir_emit_share_expr, ir_emit_share_reg, ir_emit_startup_calls, ir_emit_struct_walks, ir_emit_tuple_cascade_helpers, ir_emit_tuple_walks
 from ir_synth_helpers import ir_append_lambda_bodies, ir_emit_fn_params, ir_emit_fn_params_with_types, ir_emit_interface_adapters, ir_emit_named_param, ir_prepare_func_emission
-from ir_metadata_collect import ir_collect_root_import_metadata, ir_collect_root_phase_one_metadata, ir_collect_root_phase_two_metadata, ir_emit_global_bindings, ir_emit_module_type_decls_only, ir_preregister_all_impl_specializations, ir_register_impl_method_entry, EmittedModule, ir_enter_body_module, ir_leave_body_module
+from ir_metadata_collect import ir_collect_root_import_metadata, ir_collect_root_phase_one_metadata, ir_collect_root_phase_two_metadata, ir_emit_global_bindings, ir_emit_module_type_decls_only, ir_register_method_instances, ir_register_impl_method_entry, EmittedModule, ir_enter_body_module, ir_leave_body_module
 from ir_test_emit import ir_emit_test_main
 from ir_lower import ir_block, ir_defer_emit_to_function_frame, ir_emit_value_for_target
 from ir_alpha_rename import ir_alpha_rename_fn, ir_alpha_rename_module, ir_alpha_undo
@@ -124,22 +124,19 @@ fn ir_emit_impl_method_specializations(impl_node: Node, impl_type: String, neede
             ir_leave_body_module(saved_module)
 
 # emit one method of a generic impl for a single instance, `MapIter[Range,Int].next`, once
-# per emit pass. the instance's symbol is also recorded in ir_impl_method_specializations,
-# with the module prefix the base method carries, so call sites in other modules
-# reach the same symbol. the body is re-checked against the instance first,
-# so its nodes carry concrete types while it emits.
+# per emit pass. the body is re-checked against the instance first, so its nodes carry
+# concrete types while it emits.
 fn ir_impl_func_specialized(idx: Int, base_impl_type: String, instance_type: String, inst_tid: Int, params: List[String], arg_names: List[String]):
     node := get_node(idx)
     orig_name := node.value
-    full_name := ir_local_sym(ir_method_symbol(instance_type, orig_name))
     method_key := ir_impl_method_key(instance_type, orig_name)
+    full_name := ir_impl_method_specializations[method_key]
     # if ir_impl_methods already has a specialized entry (e.g. a previous
     # ir_impl_func_specialized for the same instance ran in this emit pass)
     # then the body is already on its way out; skip emitting it again
     if ir_impl_methods.contains_key(method_key):
         return
     ir_impl_methods.insert(method_key, full_name)
-    ir_impl_method_specializations.insert(method_key, full_name)
 
     body_idx := ir_find_body(idx)
     param_count := ir_param_count(idx) + 1
@@ -572,11 +569,7 @@ fn ir_emit_root_module(root_idx: Int, root: Node):
     ir_emit_global_bindings(root)
     ir_emit_tls_thunks(root)
     ir_emit_init_globals(root)
-    # pre-register all impl method specializations across the module so that
-    # an earlier impl's specialized body can dispatch to a later impl's
-    # specialized version (e.g. MapIter[FilterIter[..], ..].next calling
-    # FilterIter[Range, Int].next)
-    ir_preregister_all_impl_specializations(root_idx, root)
+    ir_register_method_instances()
     ir_record_borrow_params(root_idx)
     ir_record_closure_params(root_idx)
     ir_record_storage_keepers(root_idx)

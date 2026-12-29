@@ -101,17 +101,14 @@ checker recorded at the call that first asked for the specialization
 specialization record when it queues the body, since the call's own entry is
 overwritten by later checks of the same node.
 
-A specialization is keyed by those recorded type arguments, and its symbol is
-spelled from them: a primitive, struct or enum spells as its emission kind
-(`first__int`, `nothing__CounterMsg`), a composite spells its structure
-(`first__opt_int`, `first__opt_string`, `walk__list_int`), so two type-argument
-lists that share an emission kind get two bodies. Two type ids with the same
-spelling denote the same type, which is what dedupes them, since optional and
-tuple types are not interned. The record exists for every generic call the
-checker resolves, including a bare call to a generic imported by name and the
-builtin spelling of `assert_eq`; the emitter has no type inference of its own.
-A call that the checker left no record of is keyed by emission kinds, and a body
-requested both ways is emitted once.
+A specialization is keyed by those recorded type arguments, and its symbol has
+their names in brackets: `first[Int]`, `nothing[CounterMsg]`, `walk[List[Int]]`,
+`first[optional[String]]`. Two type ids with the same spelling denote the same
+type, since optional and tuple types are not interned. The record exists for
+every generic call the checker resolves, including a bare call to a generic
+imported by name and the builtin spelling of `assert_eq`; the emitter has no type
+inference of its own. A call without a record stops the build with an internal
+error, because a body for guessed types would read memory as the wrong type.
 
 A specialization is emitted in the module whose code instantiates it, which
 is often not the module that declares it. Its body still resolves names as
@@ -125,14 +122,14 @@ own `MapIter`.
 
 For a generic method of a generic struct the record is the whole key: the
 receiver instance's type arguments first, then the method's own. The symbol
-keeps the two lists apart by putting them where each already lives. The
-instance arguments go between the owner and the method name, as the
-per-instance copies of the struct's plain methods spell them (`Box_int_show`),
-and the method's own go after the method name, as every specialization does.
-So `Box_int_map__string` is `Box[Int].map[String]`, and
-`Box_string_map__string` is a different body. The emitter splits the record at the owner's parameter
-count, finds the instance the leading arguments name, and emits the body in
-that instance's context with both lists substituting.
+has each list after the name that it belongs to, `Box[Int].map[String]`. The emitter
+splits the record at the owner's parameter count, finds the instance the leading
+arguments name, and emits the body in that instance's context with both lists
+substituting.
+
+The symbols of all method instances are settled before the first body of the program is
+emitted (`ir_register_method_instances`), since a body can call a method that a later
+module declares. Only a method that the program calls on an instance gets a body there.
 
 ## Writing the type arguments
 

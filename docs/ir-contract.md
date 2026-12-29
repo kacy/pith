@@ -300,15 +300,25 @@ initializers (`<mod>$__init_globals_<N>`) are recorded into
 tracers. The initializers run in the order that `startup_order` in
 `compiler/driver.pith` gives: the modules of `std.runtime` and their imports,
 the other imported modules with each after its own imports, and the entry
-module last. `ir_driver` simply concatenates module line streams, deduplicates
-repeated function bodies, and validates the combined IR without post-hoc
-textual rewriting.
+module last. `ir_driver` concatenates the module line streams and validates the
+combined IR. It doesn't rewrite any text.
 
 A function of the entry module has the prefix `main.`, as in `main.parse`. A program
 can then declare a function with the name of a builtin or a runtime function, and the
 runtime and `std` still call theirs. `main` keeps its name, and so does a generic
-function, whose specializations have their types in the symbol. A module's prefix has
+function, whose instances have their types in the symbol. A module's prefix has
 no dot in it, so the two can't meet.
+
+Each instance of a generic function or method is a function of its own. Its symbol has
+the type arguments in brackets, after the name that they belong to: `lib$find[Int]`,
+`lib$Box[Point].get`, `lib$Box[Int].with[String]`. No name has a bracket or a comma in it,
+and no two types of a program have the same name: `compiler/type_names.pith` renames a
+type that shares its name with another one, or with a word that the IR uses for a kind of
+value. So two instances never have the same symbol. A program has one function for each
+symbol, and the emitter stops when it is about to write a second one.
+
+The module part of a symbol is the path of the file in its package, or below the entry
+file, however an import spells it. Two files that import `config` can mean two modules.
 
 **Function values**
 

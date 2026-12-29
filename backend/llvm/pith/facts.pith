@@ -3,9 +3,9 @@
 
 from std.collections import all, any
 from forks import find_forks
-from ir import Call, Instruction
+from ir import Call, Instruction, number
 from jumps import Jumps, Span, find_jumps, label_in, read_loop
-from loops import Counted, calls_out, counted_loops
+from loops import Counted, calls_out, counted_loops, small_loops
 from lowering import Lowering
 from program import is_opaque
 from runtime_info import LIST, read_kind
@@ -92,10 +92,29 @@ impl Lowering:
         if self.runtime.is_on("quarantine"):
             return
         if self.runtime.is_on("preempt"):
+            self.small = small_loops(self.code, jumps, self.program, self.variables, fn(name: String) => self.constant_in(name))
             for loop in counted_loops(self.code, jumps, self.program, self.variables):
-                self.add_counted(loop)
+                if not self.small.contains_key(loop.header):
+                    self.add_counted(loop)
             self.find_touches(jumps)
         self.find_views(jumps)
+
+    ## the constant in a variable that one line sets, next to the line that makes it.
+    fn constant_in(name: String) -> Int?:
+        lines := self.stores.get(name).unwrap_or([])
+        if lines.len() != 1 or lines[0] < 0:
+            return none
+        if let Instruction.Store(_, value) = self.code[lines[0]]:
+            mut line := lines[0]
+            while line > 0:
+                line -= 1
+                if self.code[line].writes().contains(value):
+                    return match self.code[line]:
+                        Instruction.Integer(_, text) => number(text)
+                        _ => none
+                if label_in(self.code[line]) != "":
+                    return none
+        return none
 
     fn add_counted(loop: Counted):
         self.counted[loop.header] = loop
@@ -104,7 +123,8 @@ impl Lowering:
         if loop.has_calls:
             self.reserve("%\"c.{loop.header}\"", "i1", 1)
             for line in loop.lines.start..=loop.lines.end:
-                if calls_out(self.code[line], self.program, self.variables):
+                # a small loop polls no more than a call may
+                if calls_out(self.code[line], self.program, self.variables) or self.small.contains_key(label_in(self.code[line])):
                     self.noted.get_or_insert(line, []).push(loop.header)
 
     ## find the variables whose text or bytes a loop reads and never sets. a view of

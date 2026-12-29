@@ -125,3 +125,6 @@ pub(crate) fn park_until(at: std::time::Instant, task: usize) {
 /// linux build cleans up parked waiters here; a `poll` wait owns its fd for the
 /// length of one call and leaves nothing behind.
 pub(crate) fn on_close(_fd: RawFd) {}
+
+/// no-op, for the same reason.
+pub(crate) fn forget(_fd: RawFd) {}

@@ -14,7 +14,7 @@ from ir_builder import ir_emit, ir_emit_func_meta, ir_emit_loc, ir_label, ir_new
 from ir_state import IR_DEFER_RELEASE, IrEmitHooks, ir_active_generic_concrete_types, ir_active_generic_params, ir_boxed_enums, ir_break_stack, ir_caught_error_reg, ir_closure_return_kinds, ir_continue_stack, ir_count_marks, ir_counter_steps, ir_current_func_display_name, ir_current_func_miss_fails, ir_current_func_optional_inner_kind, ir_current_func_result_depth, ir_current_func_return_kind, ir_current_func_returns_result, ir_current_impl_type, ir_current_source_file_id, ir_defer_emit_limit, ir_defer_is_err, ir_defer_loop_base_stack, ir_defer_loop_enter, ir_defer_loop_exit, ir_defer_loop_slots, ir_defer_nodes, ir_defer_holds_lock, ir_defer_push_scope, ir_defer_register, ir_defer_register_release, ir_defer_register_unlock, ir_defer_register_unlock_borrowed, ir_defer_scope_starts, ir_defer_unlock_slots, ir_emit_tests, ir_emitting_main_body, ir_emitting_test_func, ir_enter_nested_func, ir_exact_int_arith, ir_for_count, ir_getter_consumed_idx, ir_inflight_drop, ir_inflight_pop, ir_inflight_push, ir_inflight_regs, ir_lambda_borrows_captures, ir_lambda_count, ir_lambda_on_stack, ir_last_lambda_symbol, ir_last_was_ret, ir_leave_nested_func, ir_local_sym, ir_loop_iter_kinds, ir_loop_iter_vars, ir_loop_var_pop, ir_loop_var_push, ir_loop_var_slot, ir_loop_var_slot_name, ir_loop_var_slots, ir_locals_may_drop, ir_map_value_types, ir_module_aliases, ir_opt_pair_consumed_idx, ir_optional_tuple_dtor_needed, ir_plain_int_arith, ir_rc_locals, ir_rc_prologue_captures, ir_rcall_defer_idx, ir_rcall_flag_reg, ir_rcall_pair_ready, ir_rcall_val_reg, ir_return_move_candidates, ir_return_moved_names, ir_returned_local_name, ir_set_match_pin, ir_shared_err_label, ir_shared_oob_label, ir_stack_box_built, ir_stack_box_call_idx, ir_stack_closure_names, ir_stack_closure_regs, ir_stack_tuple_names, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_tail_match_node, ir_task_owner_locals, ir_tuple_cascade_names, ir_tuple_local_tid, ir_var_regs, ir_var_types, ir_weak_capture_names, ir_loop_head_depth
 from ir_types import ir_bytes_keyed_type, ir_checked_index_type, ir_checked_type, ir_is_declared_callable, ir_list_element_kind, ir_lookup_name_type, ir_lookup_specialized_method, ir_rc_kind, ir_retkind, ir_strip_type_args, ir_type_from_tid
 from ir_symbols import ir_import_global_name, ir_plain_method_name, ir_resolve_map_value_type_node, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node
-from ir_primitives import ir_compound_assignment_ir_op, ir_decode_result_value, ir_emit_bool_literal, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call4, ir_emit_float_literal, ir_emit_int_literal, ir_emit_int_literal_text, ir_emit_label, ir_emit_named_field_access, ir_emit_opt_shell_release, ir_emit_optional_none_value, ir_emit_optional_owned_some, ir_emit_optional_some_value, ir_emit_result_flag_field, ir_emit_result_value_field, ir_emit_simple_binary, ir_emit_string_literal, ir_emit_tuple_field_access, ir_emit_unary_op, ir_emit_weak_field_read, ir_kinded_rebind, ir_optional_flag_field, ir_optional_value_as, ir_optional_value_field, ir_rc_release_enabled, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind, ir_string_release_reg, ir_string_retain_reg, ir_uses_result_abi, ir_emit_getter_pair
+from ir_primitives import ir_compound_assignment_ir_op, ir_decode_result_value, ir_emit_bool_literal, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call4, ir_emit_float_literal, ir_emit_int_literal, ir_emit_int_literal_text, ir_emit_label, ir_emit_named_field_access, ir_emit_opt_shell_release, ir_emit_optional_none_value, ir_emit_optional_owned_some, ir_emit_optional_some_value, ir_emit_result_flag_field, ir_emit_result_value_field, ir_emit_simple_binary, ir_emit_string_literal, ir_emit_tuple_field_access, ir_emit_unary_op, ir_emit_weak_field_read, ir_kinded_rebind, ir_optional_flag_field, ir_optional_value_as, ir_optional_value_field, ir_rc_release_enabled, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind, ir_string_release_reg, ir_string_retain_reg, ir_uses_result_abi, ir_emit_getter_pair, ir_emit_cold_label
 from ir_collections_ops import ir_for_iter_conversion_call, ir_for_iter_conversion_return_kind, ir_for_iter_item_kind, ir_for_len_call_name, ir_index_get_call_name, ir_index_set_call_name, ir_lookup_map_value_type_for_expr, ir_map_add_or_insert_call_name, ir_map_try_upsert_add_call_name, ir_map_upsert_add_call_name
 from ir_match_emit import ir_emit_match_expr, ir_emit_match_return, ir_function_tail_match
 from ir_storage_emit import ir_emit_element_tag_const, ir_emit_func_header, ir_emit_local_slot_load, ir_emit_name_load, ir_emit_name_store, ir_name_is_func_local, ir_name_is_threadlocal, ir_resolve_storage_name
@@ -102,19 +102,30 @@ fn ir_defer_emit_entry(i: Int):
 # of `stop`), in LIFO order, WITHOUT truncating the stack. used at early exits
 # where control leaves several scopes at once. at a success exit
 # (is_error_exit false) the errdefer entries are filtered out; at an error exit
-# every entry runs. leaving the function releases no names, which the ARC cleanup
-# after it does.
-fn ir_defer_emit_through(stop: Int, is_error_exit: Bool, leaves_function: Bool):
+# every entry runs. where only the program knows which of them it is, `ok_flag`
+# is the register that tells, and the errdefer entries test it; it is -1
+# elsewhere. leaving the function releases no names, which the ARC cleanup after
+# it does.
+fn ir_defer_emit_through(stop: Int, is_error_exit: Bool, ok_flag: Int, leaves_function: Bool):
     mut limit := ir_defer_nodes.len()
     if ir_defer_emit_limit >= 0 and ir_defer_emit_limit < limit:
         limit = ir_defer_emit_limit
     mut i := limit - 1
     while i >= stop:
         is_left := leaves_function and ir_defer_nodes[i] == IR_DEFER_RELEASE
-        if not is_left and (is_error_exit or ir_defer_is_err[i] == 0):
+        always := is_error_exit or ir_defer_is_err[i] == 0
+        if not is_left and (always or ok_flag >= 0):
             saved_limit := ir_defer_emit_limit
             ir_defer_emit_limit = i
-            ir_defer_emit_entry(i)
+            if always:
+                ir_defer_emit_entry(i)
+            else:
+                past_l := ir_label()
+                error_l := ir_label()
+                ir_emit("brif {ok_flag} {past_l} {error_l}")
+                ir_emit_cold_label(error_l)
+                ir_defer_emit_entry(i)
+                ir_emit_label(past_l)
             ir_defer_emit_limit = saved_limit
         i -= 1
 
@@ -124,8 +135,19 @@ fn ir_defer_emit_through(stop: Int, is_error_exit: Bool, leaves_function: Bool):
 # errdefers run, false at the success edges (return, default return) so they
 # are skipped.
 pub fn ir_defer_emit_to_function_frame(is_error_exit: Bool):
-    ir_defer_emit_through(0, is_error_exit, true)
+    ir_defer_emit_through(0, is_error_exit, -1, true)
     ir_loop_iter_emit_releases()
+
+# the same at a return of a whole result, which is an error exit when the flag
+# in `ok_flag` is 0.
+fn ir_defer_emit_for_result(ok_flag: Int):
+    ir_defer_emit_through(0, false, ok_flag, true)
+    ir_loop_iter_emit_releases()
+
+# the same for a result in the box at `box_r`, whose flag is read only when an
+# `errdefer` needs it.
+fn ir_defer_emit_for_box(box_r: Int):
+    ir_defer_emit_for_result(if ir_defer_is_err.contains(1): ir_emit_result_flag_field(box_r, "is_ok") else: -1)
 
 # close the innermost block scope. falling off the end of a block is a success
 # exit, so its plain defers run in LIFO order and its errdefers are skipped; if
@@ -158,7 +180,7 @@ fn ir_defer_pop_scope_emit():
 # continue are success exits, so errdefers are skipped here.
 fn ir_defer_emit_for_loop_jump():
     if ir_defer_loop_base_stack.len() > 0:
-        ir_defer_emit_through(ir_defer_loop_base_stack[ir_defer_loop_base_stack.len() - 1], false, false)
+        ir_defer_emit_through(ir_defer_loop_base_stack[ir_defer_loop_base_stack.len() - 1], false, -1, false)
 
 # a name bound in a nested block lets go of its value where the block ends, when
 # letting go can run a `drop`. any other value is only memory, and waits for the
@@ -1996,10 +2018,13 @@ fn ir_emit_return_value(expr_child: Int):
         ir_rcall_defer_idx = saved_defer
         if ir_rcall_pair_ready:
             ir_rcall_pair_ready = false
-            ir_defer_emit_to_function_frame(false)
+            # a deferred call can return a pair too, in registers of its own
+            flag_r := ir_rcall_flag_reg
+            val_r := ir_rcall_val_reg
+            ir_defer_emit_for_result(flag_r)
             ir_emit_rc_cleanup("")
             ir_return_moved_names = {}
-            ir_emit("ret2 {ir_rcall_flag_reg} {ir_rcall_val_reg}")
+            ir_emit("ret2 {flag_r} {val_r}")
             ir_last_was_ret = true
             return
     else:
@@ -2017,6 +2042,10 @@ fn ir_emit_return_value(expr_child: Int):
     # not as the box, so a borrowed box takes its count on the payload
     # instead of on the shell (see ir_emit_return_box_as_pair).
     pair_forward := ir_current_func_return_kind == "result_reg" and result_kind == "tuple" and not widened_payload and not wraps_nested_result
+    mut expr_kind := if expr_tid >= 0: get_type_info(expr_tid).kind else: ""
+    # the same under the box abi. a result returned whole can be an error, which
+    # leaves the function as `fail` does.
+    box_forward := ir_current_func_return_kind == "tuple" and ir_current_func_returns_result and not widened_payload and not wraps_nested_result and expr_node.kind != "none_lit" and ir_return_forwards_result(expr_kind, result_kind)
     mut pair_source := "fresh"
     # a box returned whole that someone else may also hold (see
     # ir_emit_result_box_unshare)
@@ -2031,7 +2060,7 @@ fn ir_emit_return_value(expr_child: Int):
     returns_local := ir_interface_coercion(expr_child) < 0
     local_rc_kind := if returns_local: ir_rc_local_kind(ir_returned_local_name(expr_node)) else: ""
     if local_rc_kind.len() > 0:
-        if ir_has_active_defers(false) and (local_rc_kind != "tuple" or not ir_tuple_cascade_names.contains(expr_node.value)):
+        if ir_has_active_defers(pair_forward or box_forward) and (local_rc_kind != "tuple" or not ir_tuple_cascade_names.contains(expr_node.value)):
             # defers run before exit cleanup and may reassign the returned
             # local, dropping the count it held when `r` was loaded and leaving
             # a fresh value in the slot. retain `r` now and let exit cleanup
@@ -2056,9 +2085,6 @@ fn ir_emit_return_value(expr_child: Int):
             else:
                 ir_rc_retain_reg(r, ret_kind)
                 box_may_share = true
-    mut expr_kind := ""
-    if expr_tid >= 0:
-        expr_kind = get_type_info(expr_tid).kind
     if widened_payload:
         # a plain value returned from a `T?!` function: the checker recorded
         # it widening into the ok type, so the Some goes inside the ok box.
@@ -2118,7 +2144,7 @@ fn ir_emit_return_value(expr_child: Int):
             else:
                 r = ir_emit_optional_some_value(r)
     elif ir_current_func_return_kind == "tuple" and ir_emitting_main_body and ir_current_func_returns_result:
-        ir_emit_main_result_return(r, expr_node.kind == "none_lit", not wraps_nested_result and ir_return_forwards_result(expr_kind, result_kind), expr_tid, exclude)
+        ir_emit_main_result_return(r, expr_node.kind == "none_lit", box_forward, expr_tid, exclude)
         ir_return_moved_names = {}
         return
     elif ir_current_func_return_kind == "tuple" and ir_current_func_returns_result:
@@ -2129,7 +2155,7 @@ fn ir_emit_return_value(expr_child: Int):
         # null ok slot as a shell (#1076).
         if expr_node.kind == "none_lit":
             r = ir_emit_ok_result_tuple(ir_emit_optional_none_value())
-        elif wraps_nested_result or not ir_return_forwards_result(expr_kind, result_kind):
+        elif not box_forward:
             if expr_kind == "result":
                 if box_may_share:
                     r = ir_emit_result_box_unshare(r, expr_tid)
@@ -2157,7 +2183,10 @@ fn ir_emit_return_value(expr_child: Int):
         ir_emit("ret2 {one_r} {r}")
         ir_last_was_ret = true
         return
-    ir_defer_emit_to_function_frame(false)
+    if box_forward:
+        ir_defer_emit_for_box(r)
+    else:
+        ir_defer_emit_to_function_frame(false)
     ir_emit_rc_cleanup(exclude)
     ir_return_moved_names = {}
     ir_emit("ret {r}")
@@ -2169,7 +2198,10 @@ fn ir_emit_return_value(expr_child: Int):
 # an ok Int is returned as the process exit status, and any other ok value is
 # released before exiting 0.
 fn ir_emit_main_result_return(r: Int, is_none: Bool, forwards: Bool, expr_tid: Int, exclude: String):
-    ir_defer_emit_to_function_frame(false)
+    if forwards:
+        ir_defer_emit_for_box(r)
+    else:
+        ir_defer_emit_to_function_frame(false)
     ir_emit_rc_cleanup(exclude)
     returns_exit := ir_main_returns_exit_code()
     if forwards:
@@ -2292,7 +2324,7 @@ fn ir_emit_return_box_as_pair(box_r: Int, exclude: String, source: String, box_t
     ir_emit_label(merge_l)
     if source != "borrowed":
         ir_emit_call1(ir_reg(), "pith_struct_release", "void", read_r)
-    ir_defer_emit_to_function_frame(false)
+    ir_defer_emit_for_result(flag_r)
     ir_emit_rc_cleanup(exclude)
     out_flag_r := ir_reg()
     ir_emit("load {out_flag_r} {flag_temp}")

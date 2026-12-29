@@ -46,18 +46,26 @@ fn fails() -> Int!:
         fail "no luck"
     )!
 
-fn sleeps() -> Int:
+# keep a thread busy until the ticking task has gone on. if errands held up other tasks,
+# the ticks would stop: then the first one to wait a minute gives up for all.
+fn sees_ticks(ticks: AtomicInt, stuck: AtomicInt) -> Int:
     return errand.run(fn() -> Int:
-        unsafe usleep(20000)
+        enough := ticks.load() + 3
+        mut waits := 0
+        while ticks.load() < enough:
+            if waits == 60000:
+                stuck.store(1)
+            if stuck.load() == 1:
+                return 0
+            unsafe usleep(1000)
+            waits += 1
         return 1
     )
 
-fn ticks(done: AtomicInt) -> Int:
-    mut count := 0
+fn tick(ticks: AtomicInt, done: AtomicInt):
     while done.load() == 0:
         sleep(1)
-        count += 1
-    return count
+        ticks.fetch_add(1)
 
 fn main():
     print("{errand.run(fn() => 1 + 1)} {fails() catch -1}")
@@ -72,13 +80,16 @@ fn main():
     print("{(await spawn reads(path)) == files.file_size(path)}")
 
     # many of them at once hold up no other task
+    ticks := AtomicInt(0)
     done := AtomicInt(0)
-    ticking := spawn ticks(done)
-    mut sleeping: List[Task[Int]] := []
+    stuck := AtomicInt(0)
+    ticking := spawn tick(ticks, done)
+    mut waiting: List[Task[Int]] := []
     for _ in 0..200:
-        sleeping.push(spawn sleeps())
-    mut slept := 0
-    for task in sleeping:
-        slept += await task
+        waiting.push(spawn sees_ticks(ticks, stuck))
+    mut saw := 0
+    for task in waiting:
+        saw += await task
     done.store(1)
-    print("{slept} {await ticking >= 3}")
+    await ticking
+    print("{saw} saw the ticks go on")

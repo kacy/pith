@@ -19,6 +19,11 @@ SESSIONS := 200
 fn open_fds() -> Int:
     return fs.list("/proc/self/fd").len()
 
+# the runtime opens its own descriptors, two for each worker, when a task first waits. the
+# rounds of a warm-up may never have to wait, so this does.
+fn nap():
+    sleep(1)
+
 fn files(path: String) -> Int:
     mut read := 0
     for i in 0..10000:
@@ -94,9 +99,10 @@ fn main() -> Int!:
     print("children fds flat: {open_fds() <= before}")
     print("view read: {view_outlives_process()!}")
 
-    # the first sessions start the runtime's network reactor, whose own fds
-    # stay open, so the count is taken after a warm-up round.
+    # what the runtime opens for its first tasks and sessions stays open, so the
+    # count is taken after those.
     print("warm-up sessions: {sessions(10)!}")
+    await spawn nap()
     warm := open_fds()
     print("sessions: {sessions(SESSIONS)!}")
     print("sessions fds flat: {open_fds() <= warm}")

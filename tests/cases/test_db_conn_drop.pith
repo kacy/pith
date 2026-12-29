@@ -35,6 +35,11 @@ WARMUP := 50
 fn open_fds() -> Int:
     return fs.list("/proc/self/fd").len()
 
+# the runtime opens its own descriptors, two for each worker, when a task first waits. the
+# rounds of a warm-up may never have to wait, so this does.
+fn nap():
+    sleep(1)
+
 # how a count of descriptors moved, coarse enough that a stub's own socket
 # still open at the moment of counting does not show.
 fn growth(before: Int, after: Int) -> String:
@@ -261,9 +266,10 @@ fn my_commit_tx(handle: mydb.Db) -> Int:
 fn main() -> Int!:
     pg_listener := tcp_listen("127.0.0.1", PG_PORT)!
     pg_task := spawn pg_serve(pg_listener, false)
-    # the first dial opens the runtime's own descriptors (the reactor, the
-    # resolver), so a few rounds run before the count is taken.
+    # what the first dials open for the runtime stays open, so a few rounds run
+    # before the count is taken.
     warm := pg_churn(WARMUP)
+    await spawn nap()
     before := open_fds()
     pg_opened := warm + pg_churn(CHURN - WARMUP)
     print("postgres: {pg_opened} connections dropped, fds {growth(before, open_fds())}")

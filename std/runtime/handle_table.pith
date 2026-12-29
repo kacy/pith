@@ -1,0 +1,334 @@
+# std.runtime.handle_table: which handle a file has, and which calls use the file.
+#
+# the system gives the number of a closed file to the next one that opens, so a task that
+# still had the old number would use the wrong file. a handle is the number together with its
+# generation, which counts how often the number was opened, and a call holds the handle for as
+# long as it uses the file. when another task closes the handle meanwhile, the file stays open
+# until the last of these calls lets go of it, and nobody else gets the number before that.
+#
+# this module only keeps count: `release` and `close` say what the caller has to do with the
+# file. each number has a record of four words. the first is its state, and every change of
+# it is one atomic operation:
+#
+#   bits 0 to 27    users, the calls that hold the handle
+#   bit 28          shut down
+#   bit 29          opened: the number has had a handle
+#   bit 31          live: the handle isn't closed
+#   bits 32 to 62   generation of the last handle
+#
+# the others are the limits that `std.runtime.handle` keeps with a handle.
+#
+# the runtime reads bits 28 and 31 too, while a call waits (`runtime/src/fdio/wait.rs`).
+#
+# `make loom-check` runs these functions side by side in every order that the memory model
+# allows (`runtime/loom_pith/models/handle_table.pith`). change the model with the code.
+
+extern "c":
+    fn calloc(count: Int, size: Int) -> Pointer
+    fn free(memory: Pointer)
+
+extern "pith":
+    fn pith_atomic_load(word: Pointer) -> Int
+    fn pith_atomic_load_relaxed(word: Pointer) -> Int
+    fn pith_atomic_store(word: Pointer, value: Int)
+    fn pith_atomic_store_relaxed(word: Pointer, value: Int)
+    fn pith_atomic_compare_set(word: Pointer, old: Int, new: Int) -> Int
+    fn pith_atomic_add(word: Pointer, delta: Int) -> Int
+    fn pith_atomic_fence()
+
+USERS := 0xfffffff
+SHUT_DOWN := 0x10000000
+OPENED := 0x20000000
+LIVE := 0x80000000
+GENERATION_AT := 32
+LAST_GENERATION := 0x7fffffff
+
+# the most users that a handle can have, which leaves room for the one that `close` adds
+MOST_USERS := 0xffffffe
+
+# the low half of a handle
+NUMBER := 0xffffffff
+# numbers from here on have no handle. no system opens 16 million files for one program
+NUMBERS := 0x1000000
+
+WORD := 8
+RECORD := 32
+LIMITS := 3
+
+# records come in blocks, each made when one of its numbers is first opened. the table has
+# the address of each, and both stay until the program ends.
+BLOCK_BITS := 12
+BLOCK := 4096
+TABLE := unsafe calloc(4096, 8)
+
+## where a handle is after `release` or `close`.
+pub enum State:
+    ## it's open
+    Open
+    ## it's closed, and calls still use the file. after a `close`, the caller is one of them:
+    ## it has to end the waits of the others, and `release` then
+    Closing
+    ## it's closed, and nobody uses the file any more: the caller has to close the file
+    Unused
+    ## it wasn't open
+    Stale
+
+## the number of the file that a handle is for.
+pub fn number_of(handle: Int) -> Int:
+    return bit_and(handle, NUMBER)
+
+# the record of a handle's number, or null when that never had a handle. a value that isn't a
+# handle can have a record too, but `is_open_in` is false for it.
+fn record_of(handle: Int) -> Pointer:
+    number := number_of(handle)
+    if number >= NUMBERS:
+        return Pointer(0)
+    unsafe:
+        block := Pointer(pith_atomic_load(TABLE.offset(bit_shr(number, BLOCK_BITS) * WORD)))
+        return if block.is_null(): block else: block.offset(bit_and(number, BLOCK - 1) * RECORD)
+
+# the same for a number that is about to get its first handle. null when it can't have one
+fn record_for(number: Int) -> Pointer:
+    if number < 0 or number >= NUMBERS or TABLE.is_null():
+        return Pointer(0)
+    unsafe:
+        place := TABLE.offset(bit_shr(number, BLOCK_BITS) * WORD)
+        mut block := pith_atomic_load(place)
+        if block == 0:
+            fresh := calloc(BLOCK, RECORD)
+            block = pith_atomic_compare_set(place, 0, fresh.address())
+            if block == 0:
+                block = fresh.address()
+            else:
+                # another task was faster
+                free(fresh)
+        return if block == 0: Pointer(0) else: Pointer(block).offset(bit_and(number, BLOCK - 1) * RECORD)
+
+# whether the handle is the one that a state is about, and open
+fn is_open_in(state: Int, handle: Int) -> Bool:
+    return bit_and(state, LIVE) != 0 and bit_shr(state, GENERATION_AT) == bit_shr(handle, GENERATION_AT)
+
+## the handle of a file that was just opened, or 0 when its number is too large. the first
+## handle of a number is the number itself, and none is ever 0.
+pub fn open(number: Int) -> Int:
+    record := record_for(number)
+    if record.is_null():
+        return 0
+    unsafe:
+        mut state := pith_atomic_load(record)
+        # the last handle of the number is closed, so nobody else can change a limit
+        for which in 1..=LIMITS:
+            pith_atomic_store_relaxed(record.offset(which * WORD), 0)
+        while true:
+            mut generation := 0
+            if bit_and(state, OPENED) != 0:
+                generation = bit_and(bit_shr(state, GENERATION_AT) + 1, LAST_GENERATION)
+            if number == 0:
+                generation = max(generation, 1)
+            named := bit_shl(generation, GENERATION_AT)
+            seen := pith_atomic_compare_set(record, state, named + LIVE + OPENED)
+            if seen == state:
+                return named + number
+            state = seen
+    return 0
+
+## start to use the file of a handle. returns its number, which stays the file's until
+## `release`, or -1 when the handle is closed.
+pub fn hold(handle: Int) -> Int:
+    record := record_of(handle)
+    if record.is_null():
+        return -1
+    unsafe:
+        mut state := pith_atomic_load_relaxed(record)
+        while is_open_in(state, handle) and bit_and(state, USERS) < MOST_USERS:
+            seen := pith_atomic_compare_set(record, state, state.wrapping_add(1))
+            if seen == state:
+                return number_of(handle)
+            state = seen
+    return -1
+
+## end a `hold`, or what `close` left to its caller.
+pub fn release(handle: Int) -> State:
+    record := record_of(handle)
+    if record.is_null():
+        return State.Stale
+    before := unsafe pith_atomic_add(record, -1)
+    if bit_and(before, LIVE) != 0:
+        return State.Open
+    return if bit_and(before, USERS) == 1: State.Unused else: State.Closing
+
+## close a handle, so that no call can hold it from now on.
+pub fn close(handle: Int) -> State:
+    record := record_of(handle)
+    if record.is_null():
+        return State.Stale
+    unsafe:
+        mut state := pith_atomic_load_relaxed(record)
+        while is_open_in(state, handle):
+            # with users inside, the caller is one more, so that the file and its number
+            # stay until it has ended their waits
+            is_used := bit_and(state, USERS) != 0
+            seen := pith_atomic_compare_set(record, state, state - LIVE + (if is_used: 1 else: 0))
+            if seen == state:
+                if not is_used:
+                    return State.Unused
+                # a call that starts to wait says so, and then looks if the handle is open.
+                # the caller looks for such calls next
+                pith_atomic_fence()
+                return State.Closing
+            state = seen
+    return State.Stale
+
+## note that the socket of a handle was shut down. the caller holds the handle, and ends the
+## waits of the others next.
+pub fn note_shut_down(handle: Int):
+    record := record_of(handle)
+    if record.is_null():
+        return
+    unsafe:
+        mut state := pith_atomic_load_relaxed(record)
+        while is_open_in(state, handle) and bit_and(state, SHUT_DOWN) == 0:
+            seen := pith_atomic_compare_set(record, state, state + SHUT_DOWN)
+            state = if seen == state: state + SHUT_DOWN else: seen
+        # as in `close`
+        pith_atomic_fence()
+
+## where the state of a handle is, for a wait in the runtime. the caller holds the handle.
+pub fn state_of(handle: Int) -> Pointer:
+    return record_of(handle)
+
+## whether a handle is open, and its socket not shut down.
+pub fn is_active(handle: Int) -> Bool:
+    record := record_of(handle)
+    if record.is_null():
+        return false
+    state := unsafe pith_atomic_load(record)
+    return is_open_in(state, handle) and bit_and(state, SHUT_DOWN) == 0
+
+## one of the limits of a handle, which are 0 at first. 0 when the handle is closed.
+pub fn limit(handle: Int, which: Int) -> Int:
+    record := record_of(handle)
+    if record.is_null() or which < 0 or which >= LIMITS:
+        return 0
+    unsafe:
+        value := pith_atomic_load(record.offset((which + 1) * WORD))
+        # this may be the limit of the number's next handle, and then the state says so
+        return if is_open_in(pith_atomic_load_relaxed(record), handle): value else: 0
+
+## change one of the limits of a handle, which the caller holds.
+pub fn set_limit(handle: Int, which: Int, value: Int):
+    record := record_of(handle)
+    if not record.is_null() and which >= 0 and which < LIMITS:
+        unsafe pith_atomic_store(record.offset((which + 1) * WORD), value)
+
+test "the first handle of a number is the number":
+    handle := open(1201)
+    assert_eq(handle, 1201)
+    assert_eq(hold(handle), 1201)
+    assert_eq(release(handle), State.Open)
+    assert(is_active(handle))
+    assert_eq(close(handle), State.Unused)
+    assert(not is_active(handle))
+
+test "a closed handle is refused, whatever has its number now":
+    old := open(1202)
+    assert_eq(close(old), State.Unused)
+    assert_eq(hold(old), -1)
+    assert_eq(close(old), State.Stale)
+    new := open(1202)
+    assert(new != old)
+    assert_eq(hold(old), -1)
+    assert_eq(close(old), State.Stale)
+    assert(not is_active(old))
+    assert_eq(hold(new), 1202)
+    assert_eq(release(new), State.Open)
+    assert_eq(close(new), State.Unused)
+
+test "the last call that uses a closed handle finishes it":
+    handle := open(1203)
+    assert_eq(hold(handle), 1203)
+    assert_eq(hold(handle), 1203)
+    assert_eq(close(handle), State.Closing)
+    assert_eq(hold(handle), -1)
+    assert_eq(close(handle), State.Stale)
+    assert_eq(release(handle), State.Closing)
+    assert_eq(release(handle), State.Closing)
+    assert_eq(release(handle), State.Unused)
+
+test "number 0 has a handle that isn't 0":
+    first := open(0)
+    assert(first != 0)
+    assert_eq(hold(first), 0)
+    assert_eq(release(first), State.Open)
+    assert_eq(close(first), State.Unused)
+    second := open(0)
+    assert(second != 0 and second != first)
+    assert_eq(close(second), State.Unused)
+
+test "what isn't a handle is refused":
+    for other in [0, -1, 9223372036854775807, NUMBERS, NUMBERS - 1, 1204, LIVE + 1201]:
+        assert_eq(hold(other), -1)
+        assert_eq(close(other), State.Stale)
+        assert_eq(limit(other, 0), 0)
+        assert(not is_active(other))
+    assert_eq(open(-1), 0)
+    assert_eq(open(NUMBERS), 0)
+    assert_eq(open(NUMBERS - 1), NUMBERS - 1)
+    assert_eq(close(NUMBERS - 1), State.Unused)
+
+test "limits go with the handle":
+    old := open(1205)
+    set_limit(old, 0, 250)
+    set_limit(old, 2, -1)
+    set_limit(old, LIMITS, 5)
+    set_limit(old, -1, 5)
+    assert_eq([-1, 0, 1, 2, LIMITS].map(fn(which: Int) => limit(old, which)), [0, 250, 0, -1, 0])
+    assert_eq(close(old), State.Unused)
+    assert_eq(limit(old, 0), 0)
+    new := open(1205)
+    assert_eq([0, 1, 2].map(fn(which: Int) => limit(new, which)), [0, 0, 0])
+    set_limit(new, 0, 7)
+    assert_eq(limit(old, 0), 0)
+    assert_eq(close(new), State.Unused)
+
+test "a shutdown leaves the handle open":
+    old := open(1206)
+    note_shut_down(old)
+    note_shut_down(old)
+    assert(not is_active(old))
+    assert_eq(hold(old), 1206)
+    assert_eq(release(old), State.Open)
+    assert_eq(close(old), State.Unused)
+    new := open(1206)
+    note_shut_down(old)
+    assert(is_active(new))
+    assert_eq(close(new), State.Unused)
+
+test "neither count of a state runs into its neighbour":
+    handle := open(1207)
+    record := record_of(handle)
+    unsafe pith_atomic_store(record, LIVE + OPENED + MOST_USERS)
+    assert_eq(hold(handle), -1)
+    assert_eq(close(handle), State.Closing)
+    assert_eq(unsafe pith_atomic_load(record), OPENED + USERS)
+    unsafe pith_atomic_store(record, bit_shl(LAST_GENERATION, GENERATION_AT) + OPENED)
+    assert_eq(open(1207), 1207)
+    assert_eq(close(1207), State.Unused)
+
+# use a handle until it's closed, and return how often the caller had to close the file
+fn use_until_closed(handle: Int) -> Int:
+    while hold(handle) >= 0:
+        if release(handle) == State.Unused:
+            return 1
+    return 0
+
+test "a file is closed once":
+    for _round in 0..200:
+        handle := open(1208)
+        users := [spawn use_until_closed(handle), spawn use_until_closed(handle)]
+        mut finished := 0
+        if close(handle) == State.Unused or release(handle) == State.Unused:
+            finished += 1
+        for user in users:
+            finished += await user
+        assert_eq(finished, 1)

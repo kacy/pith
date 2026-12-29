@@ -1,7 +1,8 @@
 # small counted loops poll the preemption doorbell once per 512 passes and test
-# their bound at the bottom. neither may show: these pin the pass counts around a
-# batch boundary, the bounds near the end of Int, what a loop leaves behind in its
-# variables, and the order things happen in when a pass traps or leaves early.
+# their bound at the bottom. a loop up to a small constant has no poll in it. neither
+# may show: these pin the pass counts around a batch boundary, the bounds near the end
+# of Int, what a loop leaves behind in its variables, and the order things happen in
+# when a pass traps or leaves early.
 import std.math as math
 
 fn count_to(n: Int) -> Int:
@@ -125,7 +126,58 @@ fn never_reads(xs: List[Int], n: Int) -> Int:
         i = i + 1
     return total
 
+# loops with a constant bound: how many passes each took, and where its counter ended
+fn few(start: Int) -> String:
+    mut at := start
+    mut passes := 0
+    while at < 5:
+        passes = passes + 1
+        at = at + 1
+    mut last := start % 7
+    for i in start..=3:
+        last = (last * 2 + i) % 1009
+    mut none_ran := true
+    for i in 0..0:
+        none_ran = false
+    return "{at} {passes} {last} {none_ran}"
+
+fn edges() -> String:
+    mut sums := [0, 0, 0]
+    for i in 0..63:
+        sums[0] = sums[0] + i
+    for i in 0..64:
+        sums[1] = sums[1] + i
+    for i in 0..65:
+        sums[2] = sums[2] + i
+    return "{sums}"
+
+# short loops in each other, one from the counter of another, with a way out of both
+fn triangle(xs: List[Int], stop: Int) -> Int:
+    mut sum := 0
+    for i in 0..4:
+        for j in i + 1..5:
+            if i * 10 + j == stop:
+                return -sum
+            if j == 3:
+                continue
+            sum = sum * 3 + xs[i] * xs[j]
+    return sum
+
+fn product(a: List[Float], b: List[Float]) -> List[Float]:
+    mut out: List[Float] := []
+    for row in 0..3:
+        for column in 0..3:
+            mut sum := 0.0
+            for k in 0..3:
+                sum = sum + a[row * 3 + k] * b[k * 3 + column]
+            out.push(sum)
+    return out
+
 fn main():
+    print("{few(0)}, {few(4)}, {few(5)}, {few(100)}, {few(-600)}")
+    print("{edges()} {triangle([2, 3, 5, 7, 11], -1)} {triangle([2, 3, 5, 7, 11], 24)}")
+    turn := [0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0]
+    print("{product([1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0], turn)}")
     for n in [-3, 0, 1, 2, 511, 512, 513, 1023, 1024, 1025, 5000]:
         print("{n}: {count_to(n)} {skip_odd(n)} {chained(n)}")
 

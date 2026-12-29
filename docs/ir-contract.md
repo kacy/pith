@@ -748,9 +748,9 @@ a builtin has no row in the two tables, because the IR has its body, and the pas
 that instead.
 
 A std module can call a function of the runtime that has no row either. It declares the
-function in a block for the library `"pith"`:
+function in a block for the library `"pith"`, which other modules can't have (E330):
 
-```pith
+```pith no-check
 extern "pith":
     fn pith_file_info(file: Int, path: Pointer, what: Int) -> Int
 ```
@@ -820,8 +820,9 @@ block from the thread's freelist in place (`pith.struct_new` in `prelude.ll`) an
 (`pith_struct_{retain,release,set_dtor}`, weak field ops, `pith_share_into`,
 `pith_closure_{get,set}_env`), and numeric/bit-scan helpers (`pith_float_to_int`,
 `pith_int_to_float`, `pith_int_leading_zeros` via `clz`,
-`pith_int_trailing_zeros` via `ctz`, `sqrt`, `pith_abs`, `min`, `max`, `clamp`)
-as fast paths, falling back to the runtime helper when needed. Inlining,
+`pith_int_trailing_zeros` via `ctz`, `float_from_bits` and `float_to_bits` as plain
+moves, `pith_float_from_bits32`, `pith_float_to_bits32`, `sqrt`, `pith_abs`, `min`,
+`max`, `clamp`) as fast paths, falling back to the runtime helper when needed. Inlining,
 parallel Cranelift function compilation, and post-lowering CLIF passes (including
 `loop_bce`, `loop_overflow`, and `loop_poll`) are the back end's job; language-level
 type dispatch, stdlib fusion, and optional-pair selection live in the self-hosted

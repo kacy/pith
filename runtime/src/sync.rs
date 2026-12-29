@@ -76,13 +76,13 @@ pub(crate) fn wait_native<'a, T>(
 
 #[cfg(not(all(test, loom)))]
 pub(crate) use std::sync::{
-    atomic::{fence, AtomicBool, AtomicU8, AtomicUsize},
+    atomic::{fence, AtomicBool, AtomicI64, AtomicU8, AtomicUsize},
     Mutex, MutexGuard,
 };
 
 #[cfg(all(test, loom))]
 pub(crate) use loom::sync::{
-    atomic::{fence, AtomicBool, AtomicU8, AtomicUsize},
+    atomic::{fence, AtomicBool, AtomicI64, AtomicU8, AtomicUsize},
     Mutex, MutexGuard,
 };
 

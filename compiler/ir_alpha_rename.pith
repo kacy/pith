@@ -23,17 +23,23 @@ pub struct IrAlphaUndo:
     pub indices: List[Int]
     pub values: List[String]
 
-fn alpha_new_undo() -> IrAlphaUndo:
-    mut idxs: List[Int] := []
-    mut vals: List[String] := []
-    return IrAlphaUndo(idxs, vals)
+# the names of one function while the pass walks it.
+struct Names:
+    # what each block that is open calls a name, the innermost last
+    scopes: List[Map[String, String]]
+    # the names that a slot of the frame has already
+    used: Map[String, Bool]
+    undo: IrAlphaUndo
 
-fn alpha_rename_node(idx: Int, new_value: String, undo: IrAlphaUndo):
+fn alpha_new_undo() -> IrAlphaUndo:
+    return IrAlphaUndo([], [])
+
+fn alpha_rename_node(names: Names, idx: Int, new_value: String):
     old_value := get_node(idx).value
     if old_value == new_value:
         return
-    undo.indices.push(idx)
-    undo.values.push(old_value)
+    names.undo.indices.push(idx)
+    names.undo.values.push(old_value)
     set_node_value(idx, new_value)
 
 ## restore every AST node value modified by an alpha-renaming pass.
@@ -49,21 +55,29 @@ fn alpha_name_and_suffix(raw: String) -> (String, String):
         return (raw.substring(0, space), raw.substring(space, raw.len()))
     return (raw, "")
 
-fn alpha_lookup(scopes: List[Map[String, String]], name: String) -> String:
-    mut i := scopes.len() - 1
+fn alpha_lookup(names: Names, name: String) -> String:
+    mut i := names.scopes.len() - 1
     while i >= 0:
-        if scopes[i].contains_key(name):
-            return scopes[i][name]
+        if names.scopes[i].contains_key(name):
+            return names.scopes[i][name]
         i -= 1
     return ""
 
-fn alpha_push_scope(scopes: List[Map[String, String]]):
-    mut fresh: Map[String, String] := {}
-    scopes.push(fresh)
+fn alpha_push_scope(names: Names):
+    names.scopes.push({})
 
-fn alpha_pop_scope(scopes: List[Map[String, String]]):
-    if scopes.len() > 0:
-        scopes.pop()
+fn alpha_pop_scope(names: Names):
+    names.scopes.pop()
+
+# let the innermost block call the slot by the name.
+fn alpha_bind(names: Names, name: String, slot: String):
+    names.scopes[names.scopes.len() - 1].insert(name, slot)
+
+# a parameter or a loop variable keeps its name.
+fn alpha_bind_own(names: Names, name: String):
+    if name.len() > 0 and name != "_":
+        names.used.insert(name, true)
+        alpha_bind(names, name, name)
 
 fn alpha_is_type_node(kind: String) -> Bool:
     if kind == "type" or kind == "generic_type" or kind == "optional_type":
@@ -72,38 +86,32 @@ fn alpha_is_type_node(kind: String) -> Bool:
         return true
     return kind == "returns" or kind == "generic_param" or kind == "where_clause"
 
-fn alpha_walk_scoped(idx: Int, scopes: List[Map[String, String]], used: Map[String, Bool], undo: IrAlphaUndo):
-    alpha_push_scope(scopes)
-    alpha_walk(idx, scopes, used, undo)
-    alpha_pop_scope(scopes)
+fn alpha_walk_scoped(names: Names, idx: Int):
+    alpha_push_scope(names)
+    alpha_walk(names, idx)
+    alpha_pop_scope(names)
 
-fn alpha_walk_pattern_branch(pat_idx: Int, subj_idx: Int, body_idx: Int, scopes: List[Map[String, String]], used: Map[String, Bool], undo: IrAlphaUndo):
-    alpha_walk(subj_idx, scopes, used, undo)
-    alpha_push_scope(scopes)
+fn alpha_walk_pattern_branch(names: Names, pat_idx: Int, subj_idx: Int, body_idx: Int):
+    alpha_walk(names, subj_idx)
+    alpha_push_scope(names)
     mut pat_map: Map[String, String] := {}
-    alpha_bind_pattern(pat_idx, pat_map, scopes, used, undo)
-    alpha_walk(body_idx, scopes, used, undo)
-    alpha_pop_scope(scopes)
+    alpha_bind_pattern(names, pat_idx, pat_map)
+    alpha_walk(names, body_idx)
+    alpha_pop_scope(names)
 
-fn alpha_walk_expr_root(expr_idx: Int, undo: IrAlphaUndo):
-    mut scopes: List[Map[String, String]] := []
-    mut used: Map[String, Bool] := {}
-    alpha_walk(expr_idx, scopes, used, undo)
-
-fn alpha_claim_binding(idx: Int, name: String, suffix: String, scopes: List[Map[String, String]], used: Map[String, Bool], undo: IrAlphaUndo) -> String:
+fn alpha_claim_binding(names: Names, idx: Int, name: String, suffix: String) -> String:
     if name.len() == 0 or name == "_":
         return name
     mut slot := name
-    if used.contains_key(name):
+    if names.used.contains_key(name):
         slot = "__sh_" + idx.to_string() + "_" + name
-        alpha_rename_node(idx, slot + suffix, undo)
+        alpha_rename_node(names, idx, slot + suffix)
     else:
-        used.insert(name, true)
-    if scopes.len() > 0:
-        scopes[scopes.len() - 1].insert(name, slot)
+        names.used.insert(name, true)
+    alpha_bind(names, name, slot)
     return slot
 
-fn alpha_bind_pattern(pat_idx: Int, pat_map: Map[String, String], scopes: List[Map[String, String]], used: Map[String, Bool], undo: IrAlphaUndo):
+fn alpha_bind_pattern(names: Names, pat_idx: Int, pat_map: Map[String, String]):
     node := get_node(pat_idx)
     if node.kind == "pat_binding":
         name := node.value
@@ -112,9 +120,9 @@ fn alpha_bind_pattern(pat_idx: Int, pat_map: Map[String, String], scopes: List[M
         if pat_map.contains_key(name):
             mapped := pat_map[name]
             if mapped != name:
-                alpha_rename_node(pat_idx, mapped, undo)
+                alpha_rename_node(names, pat_idx, mapped)
             return
-        slot := alpha_claim_binding(pat_idx, name, "", scopes, used, undo)
+        slot := alpha_claim_binding(names, pat_idx, name, "")
         pat_map.insert(name, slot)
         return
     if node.kind == "pat_range":
@@ -122,13 +130,13 @@ fn alpha_bind_pattern(pat_idx: Int, pat_map: Map[String, String], scopes: List[M
         # definition table, not pattern bindings.
         return
     for child in node.children:
-        alpha_bind_pattern(child, pat_map, scopes, used, undo)
+        alpha_bind_pattern(names, child, pat_map)
 
-fn alpha_walk_stmt_list(children: List[Int], scopes: List[Map[String, String]], used: Map[String, Bool], undo: IrAlphaUndo):
+fn alpha_walk_stmt_list(names: Names, children: List[Int]):
     for child in children:
-        alpha_walk(child, scopes, used, undo)
+        alpha_walk(names, child)
 
-fn alpha_walk(idx: Int, scopes: List[Map[String, String]], used: Map[String, Bool], undo: IrAlphaUndo):
+fn alpha_walk(names: Names, idx: Int):
     if idx < 0:
         return
     node := get_node(idx)
@@ -136,92 +144,92 @@ fn alpha_walk(idx: Int, scopes: List[Map[String, String]], used: Map[String, Boo
     if alpha_is_type_node(kind):
         return
     if kind == "ident":
-        mapped := alpha_lookup(scopes, node.value)
+        mapped := alpha_lookup(names, node.value)
         if mapped.len() > 0 and mapped != node.value:
-            alpha_rename_node(idx, mapped, undo)
+            alpha_rename_node(names, idx, mapped)
         return
     if ir_is_binding_kind(kind):
         # evaluate the initializer in the enclosing scope BEFORE binding the
         # new name so `x := x + 1` reads the outer `x`.
         if node.children.len() > 0:
-            alpha_walk(node.children[node.children.len() - 1], scopes, used, undo)
+            alpha_walk(names, node.children[node.children.len() - 1])
         parts := alpha_name_and_suffix(node.value)
-        alpha_claim_binding(idx, parts.0, parts.1, scopes, used, undo)
+        alpha_claim_binding(names, idx, parts.0, parts.1)
         return
     if kind == "block" or kind == "then" or kind == "else":
-        alpha_push_scope(scopes)
-        alpha_walk_stmt_list(node.children, scopes, used, undo)
-        alpha_pop_scope(scopes)
+        alpha_push_scope(names)
+        alpha_walk_stmt_list(names, node.children)
+        alpha_pop_scope(names)
         return
     if kind == "elif" or kind == "while_stmt" or kind == "elif_branch" or kind == "catch_block":
         if node.children.len() > 0:
-            alpha_walk(node.children[0], scopes, used, undo)
+            alpha_walk(names, node.children[0])
         mut i := 1
         while i < node.children.len():
-            alpha_walk_scoped(node.children[i], scopes, used, undo)
+            alpha_walk_scoped(names, node.children[i])
             i += 1
         return
     if kind == "if_let" or kind == "while_let":
         # children: [pattern, subject, then_block, else_block?]
         if node.children.len() >= 3:
-            alpha_walk_pattern_branch(node.children[0], node.children[1], node.children[2], scopes, used, undo)
+            alpha_walk_pattern_branch(names, node.children[0], node.children[1], node.children[2])
         elif node.children.len() >= 2:
-            alpha_walk(node.children[1], scopes, used, undo)
+            alpha_walk(names, node.children[1])
         if node.children.len() >= 4:
-            alpha_walk_scoped(node.children[3], scopes, used, undo)
+            alpha_walk_scoped(names, node.children[3])
         return
     if kind == "if_let_expr":
         # children: [pattern, subject, then_expr, (elif_branch | elif_let_branch)..., else_expr]
         if node.children.len() >= 3:
-            alpha_walk_pattern_branch(node.children[0], node.children[1], node.children[2], scopes, used, undo)
+            alpha_walk_pattern_branch(names, node.children[0], node.children[1], node.children[2])
         elif node.children.len() >= 2:
-            alpha_walk(node.children[1], scopes, used, undo)
+            alpha_walk(names, node.children[1])
         mut i := 3
         while i < node.children.len():
             if i == node.children.len() - 1:
-                alpha_walk_scoped(node.children[i], scopes, used, undo)
+                alpha_walk_scoped(names, node.children[i])
             else:
-                alpha_walk(node.children[i], scopes, used, undo)
+                alpha_walk(names, node.children[i])
             i += 1
         return
     if kind == "elif_let_branch":
         # children: [pattern, subject, body_expr]
         if node.children.len() >= 3:
-            alpha_walk_pattern_branch(node.children[0], node.children[1], node.children[2], scopes, used, undo)
+            alpha_walk_pattern_branch(names, node.children[0], node.children[1], node.children[2])
         elif node.children.len() >= 2:
-            alpha_walk(node.children[1], scopes, used, undo)
+            alpha_walk(names, node.children[1])
         return
     if kind == "match_expr":
         if node.children.len() > 0:
-            alpha_walk(node.children[0], scopes, used, undo)
+            alpha_walk(names, node.children[0])
         mut i := 1
         while i < node.children.len():
             arm_idx := node.children[i]
             arm := get_node(arm_idx)
             if arm.kind == "arm" and arm.children.len() >= 2:
-                alpha_push_scope(scopes)
+                alpha_push_scope(names)
                 mut pat_map: Map[String, String] := {}
-                alpha_bind_pattern(arm.children[0], pat_map, scopes, used, undo)
+                alpha_bind_pattern(names, arm.children[0], pat_map)
                 mut k := 1
                 while k < arm.children.len():
-                    alpha_walk(arm.children[k], scopes, used, undo)
+                    alpha_walk(names, arm.children[k])
                     k += 1
-                alpha_pop_scope(scopes)
+                alpha_pop_scope(names)
             else:
-                alpha_walk(arm_idx, scopes, used, undo)
+                alpha_walk(names, arm_idx)
             i += 1
         return
     if kind == "select_recv_arm":
         # children: [recv_expr, body]; arm.value is the bound local name.
         if node.children.len() > 0:
-            alpha_walk(node.children[0], scopes, used, undo)
-        alpha_push_scope(scopes)
-        alpha_claim_binding(idx, node.value, "", scopes, used, undo)
+            alpha_walk(names, node.children[0])
+        alpha_push_scope(names)
+        alpha_claim_binding(names, idx, node.value, "")
         mut k := 1
         while k < node.children.len():
-            alpha_walk(node.children[k], scopes, used, undo)
+            alpha_walk(names, node.children[k])
             k += 1
-        alpha_pop_scope(scopes)
+        alpha_pop_scope(names)
         return
     if kind == "for_stmt":
         # children: [iterable, body, loop_var, loop_index?]
@@ -232,18 +240,17 @@ fn alpha_walk(idx: Int, scopes: List[Map[String, String]], used: Map[String, Boo
         # the loop scope lets a `for` inside an already-shadowed block refer
         # cleanly to its own loop variable.
         if node.children.len() > 0:
-            alpha_walk(node.children[0], scopes, used, undo)
-        alpha_push_scope(scopes)
+            alpha_walk(names, node.children[0])
+        alpha_push_scope(names)
         mut i := 2
         while i < node.children.len():
             ln := get_node(node.children[i])
-            if (ln.kind == "loop_var" or ln.kind == "loop_index") and ln.value.len() > 0 and ln.value != "_":
-                used.insert(ln.value, true)
-                scopes[scopes.len() - 1].insert(ln.value, ln.value)
+            if ln.kind == "loop_var" or ln.kind == "loop_index":
+                alpha_bind_own(names, ln.value)
             i += 1
         if node.children.len() > 1:
-            alpha_walk(node.children[1], scopes, used, undo)
-        alpha_pop_scope(scopes)
+            alpha_walk(names, node.children[1])
+        alpha_pop_scope(names)
         return
     if kind == "locked_stmt":
         # children: [mutex_expr, lock_call, unlock_call, body].
@@ -251,28 +258,27 @@ fn alpha_walk(idx: Int, scopes: List[Map[String, String]], used: Map[String, Boo
         # walk `children[0]` once in the outer scope (avoiding double-renaming)
         # and walk only `children[3]` in a child scope.
         if node.children.len() > 0:
-            alpha_walk(node.children[0], scopes, used, undo)
+            alpha_walk(names, node.children[0])
         if node.children.len() >= 4:
-            alpha_walk_scoped(node.children[3], scopes, used, undo)
+            alpha_walk_scoped(names, node.children[3])
         return
     if kind == "lambda":
         # a lambda has its own function frame, so copying `used` keeps sibling
         # lambdas independent while still preventing nested bindings inside
         # this lambda from colliding with captured outer variables.
-        alpha_push_scope(scopes)
-        lambda_used := used.copy()
+        frame_used := names.used
+        names.used = frame_used.copy()
+        alpha_push_scope(names)
         for child in node.children:
             cn := get_node(child)
             if cn.kind == "param":
-                parts := alpha_name_and_suffix(cn.value)
-                if parts.0.len() > 0 and parts.0 != "_":
-                    lambda_used.insert(parts.0, true)
-                    scopes[scopes.len() - 1].insert(parts.0, parts.0)
+                alpha_bind_own(names, alpha_name_and_suffix(cn.value).0)
         for child in node.children:
             cn := get_node(child)
             if cn.kind == "body" or cn.kind == "block":
-                alpha_walk(child, scopes, lambda_used, undo)
-        alpha_pop_scope(scopes)
+                alpha_walk(names, child)
+        alpha_pop_scope(names)
+        names.used = frame_used
         return
     if kind == "field_access" or kind == "method_call":
         # enum variant constructors (`Opt.Nothing`, `Opt[Int].Nothing`,
@@ -285,7 +291,7 @@ fn alpha_walk(idx: Int, scopes: List[Map[String, String]], used: Map[String, Boo
             if def_idx >= 0 and get_node(def_idx).kind == "enum_decl":
                 mut i := 1
                 while i < node.children.len():
-                    alpha_walk(node.children[i], scopes, used, undo)
+                    alpha_walk(names, node.children[i])
                     i += 1
                 return
     if kind == "call" and node.children.len() > 0:
@@ -300,43 +306,41 @@ fn alpha_walk(idx: Int, scopes: List[Map[String, String]], used: Map[String, Boo
                 base_idx := callee.children[0]
                 base := get_node(base_idx)
                 if base.kind == "field_access" and base.children.len() > 0 and c_has_expr_type(base.children[0]):
-                    alpha_walk(base.children[0], scopes, used, undo)
+                    alpha_walk(names, base.children[0])
             mut i := 1
             while i < node.children.len():
-                alpha_walk(node.children[i], scopes, used, undo)
+                alpha_walk(names, node.children[i])
                 i += 1
             return
         if callee.kind == "ident" and not c_has_expr_type(callee_idx):
             mut i := 1
             while i < node.children.len():
-                alpha_walk(node.children[i], scopes, used, undo)
+                alpha_walk(names, node.children[i])
                 i += 1
             return
     for child in node.children:
-        alpha_walk(child, scopes, used, undo)
+        alpha_walk(names, child)
 
-fn alpha_walk_fn(fn_idx: Int, undo: IrAlphaUndo):
-    node := get_node(fn_idx)
-    mut scopes: List[Map[String, String]] := []
-    mut used: Map[String, Bool] := {}
-    alpha_push_scope(scopes)
+# walk a function, a test, or the initializer of a global.
+fn alpha_walk_root(idx: Int, undo: IrAlphaUndo):
+    names := Names([{}], {}, undo)
+    node := get_node(idx)
+    if node.kind == "binding":
+        alpha_walk(names, node.children[node.children.len() - 1])
+        return
     for child in node.children:
         cn := get_node(child)
         if cn.kind == "param":
-            parts := alpha_name_and_suffix(cn.value)
-            if parts.0.len() > 0 and parts.0 != "_":
-                used.insert(parts.0, true)
-                scopes[0].insert(parts.0, parts.0)
+            alpha_bind_own(names, alpha_name_and_suffix(cn.value).0)
     for child in node.children:
         cn := get_node(child)
         if cn.kind == "block" or cn.kind == "body":
-            alpha_walk_stmt_list(cn.children, scopes, used, undo)
-    alpha_pop_scope(scopes)
+            alpha_walk_stmt_list(names, cn.children)
 
 ## alpha-rename colliding local bindings in one function/method AST.
 pub fn ir_alpha_rename_fn(fn_idx: Int) -> IrAlphaUndo:
     undo := alpha_new_undo()
-    alpha_walk_fn(fn_idx, undo)
+    alpha_walk_root(fn_idx, undo)
     return undo
 
 ## alpha-rename colliding local bindings across all concrete bodies in a module
@@ -349,10 +353,10 @@ pub fn ir_alpha_rename_module(root_idx: Int) -> IrAlphaUndo:
         actual_node := get_node(item_idx)
         if actual_node.kind == "fn" or actual_node.kind == "fn_decl":
             if not ir_has_generic_params(actual_node) and ir_is_node_reachable(item_idx):
-                alpha_walk_fn(item_idx, undo)
+                alpha_walk_root(item_idx, undo)
         elif actual_node.kind == "test_decl":
             if ir_emit_tests and ir_is_node_reachable(item_idx):
-                alpha_walk_fn(item_idx, undo)
+                alpha_walk_root(item_idx, undo)
         elif actual_node.kind == "impl_decl":
             impl_type := ir_impl_type_name(actual_node)
             if not has_generic_declaration(impl_type):
@@ -360,13 +364,13 @@ pub fn ir_alpha_rename_module(root_idx: Int) -> IrAlphaUndo:
                     method_idx := ir_unwrap_pub_child(child)
                     mn := get_node(method_idx)
                     if mn.kind == "fn_decl" and not ir_has_generic_params(mn) and ir_is_node_reachable(method_idx):
-                        alpha_walk_fn(method_idx, undo)
+                        alpha_walk_root(method_idx, undo)
         elif ir_is_binding_kind(actual_node.kind):
             if actual_node.children.len() > 0:
-                alpha_walk_expr_root(actual_node.children[actual_node.children.len() - 1], undo)
+                alpha_walk_root(item_idx, undo)
         elif actual_node.kind == "threadlocal":
             for child in actual_node.children:
                 cn := get_node(child)
                 if ir_is_binding_kind(cn.kind) and cn.children.len() > 0:
-                    alpha_walk_expr_root(cn.children[cn.children.len() - 1], undo)
+                    alpha_walk_root(child, undo)
     return undo

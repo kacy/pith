@@ -4,7 +4,7 @@ use super::read::strict_index_bad_handle;
 #[cfg(test)]
 use super::retain_element;
 use super::{
-    displaced_element, element_tag_from_code, list_magic_ok, release_element,
+    displaced_element, element_tag_from_code, list_magic_ok, release_element, release_strings,
     release_taken_elements, run_store_barrier, take_elements_for_release, with_list_mut,
     with_list_ref, ListImpl, ListTypeTag, PithList,
 };
@@ -555,6 +555,11 @@ pub unsafe extern "C" fn pith_list_remove_value(list: PithList, index: i64) -> i
     ok
 }
 
+/// The longest buffer that a list of strings keeps when it is cleared, in elements. It is
+/// 4 KiB, as much as a recycled byte buffer keeps. A list that was long once and lives on
+/// would hold the memory of its longest time otherwise.
+pub(super) const CLEARED_BUF_MAX_CAP: usize = 512;
+
 /// Clear all elements from list (by-value variant)
 #[no_mangle]
 pub unsafe extern "C" fn pith_list_clear_value(list: PithList) {
@@ -562,8 +567,23 @@ pub unsafe extern "C" fn pith_list_clear_value(list: PithList) {
     // borrow ends so re-entrant `Drop` methods or `isolate_call` aborts can
     // never observe freed handles or alias `&mut ListImpl`.
     // SAFETY: `with_list_mut` validates `list` before detaching its storage.
-    let taken = unsafe { with_list_mut(list, take_elements_for_release) };
-    if let Some((tag, elems)) = taken {
+    let taken = unsafe {
+        with_list_mut(list, |impl_ref| {
+            if impl_ref.type_tag == ListTypeTag::String
+                && impl_ref.uses_value_storage()
+                && impl_ref.values8.cap <= CLEARED_BUF_MAX_CAP
+            {
+                // releasing a string runs no pith code, so the list keeps its buffer
+                let held = impl_ref.values8.len();
+                impl_ref.values8.clear();
+                // SAFETY: the buffer still has the strings the list let go of.
+                release_strings(std::slice::from_raw_parts(impl_ref.values8.ptr, held));
+                return None;
+            }
+            Some(take_elements_for_release(impl_ref))
+        })
+    };
+    if let Some((tag, elems)) = taken.flatten() {
         // SAFETY: Detached handles were owned by `list` under `tag`.
         unsafe { release_taken_elements(tag, elems) };
     }

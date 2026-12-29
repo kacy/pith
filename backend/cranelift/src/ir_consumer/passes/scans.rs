@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 pub(in crate::ir_consumer) fn scan_known_closures<'ir>(
     tokenized: &[Vec<&'ir str>],
     param_names: &[String],
-    global_data: &HashMap<String, cranelift_module::DataId>,
+    global_data: &HashMap<String, crate::ir_consumer::lower::Global>,
 ) -> (HashMap<usize, &'ir str>, HashMap<&'ir str, &'ir str>) {
     let mut reg_defs: HashMap<usize, u32> = HashMap::new();
     // Implicit parameter registers `0..nparams` are defined at entry, so a body

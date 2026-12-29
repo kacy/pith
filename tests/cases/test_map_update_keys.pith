@@ -1,0 +1,119 @@
+# an update of a map finds its key on a short path when the key is short and
+# the map holds plain integers, and on a longer one otherwise. every shape of
+# update here runs over keys of each length around the limit between the two,
+# and most of the keys share their first bytes. a wrong count means that the
+# two paths disagree about a key.
+
+TEXT := "0123456789abcdefghijklmnopqrstuv"
+
+fn all_keys() -> List[String]:
+    mut keys := [""]
+    for length in 1..=TEXT.len():
+        keys.push(TEXT.substring(0, length))
+        keys.push(TEXT.substring(0, length - 1) + "!")
+    return keys
+
+# counts a key, whether the map has it or not
+fn count(mut m: Map[String, Int], key: String):
+    if m.contains_key(key):
+        m[key] += 1
+    else:
+        m[key] = 1
+
+fn count_int(mut m: Map[Int, Int], key: Int):
+    if m.contains_key(key):
+        m[key] += 1
+    else:
+        m[key] = 1
+
+fn count_bytes(mut m: Map[Bytes, Int], key: Bytes):
+    if m.contains_key(key):
+        m[key] += 1
+    else:
+        m[key] = 1
+
+# changes a key that has to be there: a missing one is the caller's error
+fn add(mut m: Map[String, Int], key: String, delta: Int) -> Int!:
+    m[key] += delta
+    return m[key]
+
+fn add_int(mut m: Map[Int, Int], key: Int, delta: Int) -> Int!:
+    m[key] += delta
+    return m[key]
+
+fn add_bytes(mut m: Map[Bytes, Int], key: Bytes, delta: Int) -> Int!:
+    m[key] += delta
+    return m[key]
+
+fn string_keys(keys: List[String]):
+    mut m: Map[String, Int] := {}
+    mut missing := 0
+    for key in keys:
+        if add(m, key, 1).is_err:
+            missing += 1
+    for round in 0..3:
+        for key in keys:
+            count(m, key)
+    for key, at in keys:
+        m[key] = m[key] + at * 10
+    mut wrong := 0
+    for key, at in keys:
+        found := add(m, key, 0 - 3) catch 0 - 1
+        if found != at * 10:
+            wrong += 1
+    print("string: {m.len()} keys, {missing} missing at first, {wrong} wrong")
+
+fn bytes_keys(keys: List[String]):
+    mut m: Map[Bytes, Int] := {}
+    mut missing := 0
+    for key in keys:
+        if add_bytes(m, bytes_from_string_utf8(key), 1).is_err:
+            missing += 1
+    for round in 0..3:
+        for key in keys:
+            count_bytes(m, bytes_from_string_utf8(key))
+    mut wrong := 0
+    for key, at in keys:
+        content := bytes_from_string_utf8(key)
+        m[content] = m[content] + at * 10
+        found := add_bytes(m, content, 0 - 3) catch 0 - 1
+        if found != at * 10:
+            wrong += 1
+    print("bytes: {m.len()} keys, {missing} missing at first, {wrong} wrong")
+
+fn int_keys():
+    keys := [0, 1, -1, 4096, -4096, 9223372036854775807, -9223372036854775807]
+    mut m: Map[Int, Int] := {}
+    mut missing := 0
+    for key in keys:
+        if add_int(m, key, 1).is_err:
+            missing += 1
+    for round in 0..3:
+        for key in keys:
+            count_int(m, key)
+    mut wrong := 0
+    for key, at in keys:
+        m[key] = m[key] + at * 10
+        found := add_int(m, key, 0 - 3) catch 0 - 1
+        if found != at * 10:
+            wrong += 1
+    print("int: {m.len()} keys, {missing} missing at first, {wrong} wrong")
+
+# a map that has lost its keys, or that a copy was made of, counts on its own
+fn emptied_and_copied(keys: List[String]):
+    mut m: Map[String, Int] := {}
+    for key in keys:
+        count(m, key)
+    mut other := m.copy()
+    m.clear()
+    for key in keys:
+        count(other, key)
+        count(m, key)
+    print("copy: {m["0123"]} and {other["0123"]}")
+
+fn main():
+    keys := all_keys()
+    string_keys(keys)
+    bytes_keys(keys)
+    int_keys()
+    emptied_and_copied(keys)

@@ -59,7 +59,9 @@ param NAME [KIND]            names one parameter, in order (inside the func body
 endfunc                      closes the current function.
 struct NAME FIELD...         declares a struct's field layout.
 struct_alias ALIAS TARGET    makes ALIAS resolve to TARGET's layout.
-global NAME INIT_KIND ...    a module-level global and how to initialize it.
+global NAME INIT_KIND [lasts]  a module-level global and how to initialize it.
+                             `lasts` says that only its initializer stores to
+                             it, so its first value stays alive.
 file ID "path"               registers a 1-based normalized source file path
                              for stack trace metadata.
 extern NAME RESULT TYPE...   declares a C function that the program calls, with
@@ -438,6 +440,9 @@ that made the count in question. It checks three rules:
   keeps the value drops it too. A retain protects the value until that count is given
   up. A call to a function of the program must also not drop its own arguments, or the
   closure that it runs, unless the caller holds a count of them.
+  Nothing drops the value of a global that no function sets after its initializer, or
+  of a threadlocal that no function sets. A threadlocal keeps its value until its task
+  ends.
 - Untagged stores: a counted value is not stored into an untagged container
   (which cannot release it on teardown), and no struct is instantiated over an
   `<error>` placeholder type.

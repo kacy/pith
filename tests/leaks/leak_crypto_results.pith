@@ -1,0 +1,34 @@
+# leak: what std.crypto makes with the runtime's memory. a sealed and an opened text, a
+# text that doesn't open, a pair that is used, and a pair that nothing uses or closes.
+
+import leakprobe as probe
+import std.bytes as bytes
+import std.crypto.aead as aead
+import std.crypto.ecdh as ecdh
+
+fn aead_churn(key: Bytes, nonce: Bytes, text: Bytes) -> Int!:
+    sealed := aead.chacha20_poly1305_seal(key, nonce, nonce, text)!
+    opened := aead.chacha20_poly1305_open(key, nonce, nonce, sealed)!
+    refused := aead.chacha20_poly1305_open(key, nonce, text, sealed)
+    return opened.len() + (if refused.is_err: 1 else: 0)
+
+fn ecdh_churn(peer: Bytes) -> Int!:
+    unused := ecdh.x25519_keypair()!
+    used := ecdh.x25519_keypair()!
+    return used.shared_secret(peer)!.len() + unused.public_key.len()
+
+fn main() -> Int!:
+    peer := ecdh.x25519_keypair()!
+    key := bytes.from_string_utf8("0123456789abcdef0123456789abcdef")
+    nonce := bytes.from_string_utf8("0123456789ab")
+    text := bytes.from_string_utf8("a text that is too long for the smallest objects of the allocator")
+    mut total := 0
+    for i in 0..probe.rounds():
+        total += aead_churn(key, nonce, text)!
+        # a pair takes 30 us to make. one that leaks is 77 bytes, so this many of them are
+        # nearly three times the limit of the leak check.
+        if i % 8 == 0:
+            total += ecdh_churn(peer.public_key)!
+    assert(total > 0)
+    print("{probe.peak_kb()}")
+    return 0

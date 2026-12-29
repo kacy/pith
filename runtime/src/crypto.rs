@@ -1,610 +1,275 @@
-//! Cryptographic native kernels backed by `ring`: AEAD (AES-GCM, ChaCha20-Poly1305),
-//! X25519 / P-256 / P-384 ECDH key agreement, RSA / ECDSA / Ed25519 signing and
-//! verification, HKDF/HMAC, and CSPRNG bytes.
+//! What `std.crypto` needs from `ring`: ciphers that authenticate, key agreement, and
+//! signatures. The Pith side checks the arguments, makes room for what these functions
+//! write, and keeps the private keys that wait for an agreement.
 //!
-//! Higher-level TLS 1.3/1.2 and X.509 certificate validation live in Pith `std/`.
+//! The numbers that name a cipher, a curve or a scheme are the ones in the Pith modules. A
+//! function that doesn't know one fails like it does for a key that it can't use.
 
-use crate::bytes::{pith_bytes_from_vec, with_bytes, with_bytes2, with_bytes3, with_bytes4};
-use crate::int_hash::IntMap;
 use ring::{aead, agreement, rand, signature};
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
 
-struct EcdhKeyEntry {
-    public_key: Vec<u8>,
-    private_key: Mutex<Option<agreement::EphemeralPrivateKey>>,
+/// The `len` bytes at an address.
+///
+/// # Safety
+/// They must be readable, and nothing may change them while the result is in use.
+unsafe fn bytes<'a>(start: *const u8, len: i64) -> &'a [u8] {
+    // SAFETY: Caller guarantees the bytes.
+    unsafe { std::slice::from_raw_parts(start, len as usize) }
 }
 
-static NEXT_ECDH_KEY_ID: AtomicI64 = AtomicI64::new(1);
-static ECDH_KEYS: LazyLock<Mutex<IntMap<i64, Arc<EcdhKeyEntry>>>> =
-    LazyLock::new(|| Mutex::new(IntMap::default()));
-
-fn lookup_ecdh_key(handle: i64) -> Option<Arc<EcdhKeyEntry>> {
-    if handle <= 0 {
-        return None;
-    }
-    let table = crate::sync::lock(&ECDH_KEYS);
-    table.get(&handle).map(Arc::clone)
+/// Write bytes to an address, and return how many there were.
+///
+/// # Safety
+/// `room` must be valid for that many writes, outside of `found`.
+unsafe fn write(found: &[u8], room: *mut u8) -> i64 {
+    // SAFETY: Caller guarantees the room.
+    unsafe { std::ptr::copy_nonoverlapping(found.as_ptr(), room, found.len()) };
+    found.len() as i64
 }
 
-/// an AEAD key and nonce from raw bytes, or `None` for a key of the wrong
-/// length or a nonce that is not 12 bytes.
-fn aead_key_nonce(
-    alg: &'static aead::Algorithm,
-    key: &[u8],
-    nonce: &[u8],
-) -> Option<(aead::LessSafeKey, aead::Nonce)> {
-    if nonce.len() != 12 {
-        return None;
-    }
-    let unbound = aead::UnboundKey::new(alg, key).ok()?;
+/// A cipher of `std.crypto.aead` with its key, and the nonce for one message.
+///
+/// # Safety
+/// `key` must have as many bytes as the cipher takes, and `nonce` 12.
+unsafe fn cipher(id: i64, key: *const u8, nonce: *const u8) -> Option<(aead::LessSafeKey, aead::Nonce)> {
+    let algorithm = match id {
+        1 => &aead::AES_128_GCM,
+        2 => &aead::AES_256_GCM,
+        3 => &aead::CHACHA20_POLY1305,
+        _ => return None,
+    };
+    // SAFETY: Caller guarantees the lengths.
+    let (key, nonce) = unsafe {
+        (bytes(key, algorithm.key_len() as i64), bytes(nonce, aead::NONCE_LEN as i64))
+    };
+    let key = aead::UnboundKey::new(algorithm, key).ok()?;
     let nonce = aead::Nonce::try_assume_unique_for_key(nonce).ok()?;
-    Some((aead::LessSafeKey::new(unbound), nonce))
+    Some((aead::LessSafeKey::new(key), nonce))
 }
 
-fn seal_impl(
-    alg: &'static aead::Algorithm,
+/// Encrypt `text` into `sealed`, with the tag of 16 bytes after it. Returns whether it did.
+///
+/// # Safety
+/// `cipher` says what `key` and `nonce` must be. `sealed` needs room for `text_len` bytes
+/// and the tag.
+#[no_mangle]
+pub unsafe extern "C" fn pith_aead_seal(
+    id: i64,
+    key: *const u8,
+    nonce: *const u8,
+    about: *const u8,
+    about_len: i64,
+    text: *const u8,
+    text_len: i64,
+    sealed: *mut u8,
+) -> i64 {
+    // SAFETY: Caller guarantees the key and the nonce.
+    let Some((key, nonce)) = (unsafe { cipher(id, key, nonce) }) else {
+        return 0;
+    };
+    // SAFETY: Caller guarantees the bytes and the room, which nothing else uses.
+    let (about, in_place, tag_room) = unsafe {
+        let text_len = write(bytes(text, text_len), sealed) as usize;
+        let in_place = std::slice::from_raw_parts_mut(sealed, text_len);
+        (bytes(about, about_len), in_place, sealed.add(text_len))
+    };
+    let Ok(tag) = key.seal_in_place_separate_tag(nonce, aead::Aad::from(about), in_place) else {
+        return 0;
+    };
+    // SAFETY: Caller guarantees room for the tag.
+    unsafe { write(tag.as_ref(), tag_room) };
+    1
+}
+
+/// Decrypt `text_len` bytes at `sealed` into `text`, if the tag after them is right. Returns
+/// whether it is.
+///
+/// # Safety
+/// `cipher` says what `key` and `nonce` must be. `sealed` must have `text_len` bytes and the
+/// tag, and `text` needs room for `text_len`.
+#[no_mangle]
+pub unsafe extern "C" fn pith_aead_open(
+    id: i64,
+    key: *const u8,
+    nonce: *const u8,
+    about: *const u8,
+    about_len: i64,
+    sealed: *const u8,
+    text_len: i64,
+    text: *mut u8,
+) -> i64 {
+    // SAFETY: Caller guarantees the key and the nonce.
+    let Some((key, nonce)) = (unsafe { cipher(id, key, nonce) }) else {
+        return 0;
+    };
+    // SAFETY: Caller guarantees the bytes and the room, which nothing else uses.
+    let (about, tag, in_place) = unsafe {
+        let len = write(bytes(sealed, text_len), text) as usize;
+        let tag = bytes(sealed.add(len), aead::MAX_TAG_LEN as i64);
+        (bytes(about, about_len), tag, std::slice::from_raw_parts_mut(text, len))
+    };
+    let Ok(tag) = aead::Tag::try_from(tag) else {
+        return 0;
+    };
+    i64::from(key.open_in_place_separate_tag(nonce, aead::Aad::from(about), tag, in_place, 0..).is_ok())
+}
+
+/// Make a private key for one agreement, and write its public key. The caller owns the
+/// private key. Returns null when the system has no random bytes.
+///
+/// # Safety
+/// `public_key` needs room for the curve's public key: 32 bytes, 65 or 97.
+#[no_mangle]
+pub unsafe extern "C" fn pith_ecdh_make(
+    curve: i64,
+    public_key: *mut u8,
+) -> *mut agreement::EphemeralPrivateKey {
+    let algorithm = match curve {
+        1 => &agreement::X25519,
+        2 => &agreement::ECDH_P256,
+        3 => &agreement::ECDH_P384,
+        _ => return std::ptr::null_mut(),
+    };
+    let made = agreement::EphemeralPrivateKey::generate(algorithm, &rand::SystemRandom::new())
+        .and_then(|key| Ok((key.compute_public_key()?, key)));
+    let Ok((public, key)) = made else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: Caller guarantees the room.
+    unsafe { write(public.as_ref(), public_key) };
+    Box::into_raw(Box::new(key))
+}
+
+/// Write the secret that a private key and someone else's public key agree on, and free the
+/// private key. Returns the length of the secret, or 0 for a public key that isn't on the
+/// same curve.
+///
+/// # Safety
+/// `key` must come from `pith_ecdh_make`, and nothing may use it again. `secret` needs room
+/// for 48 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn pith_ecdh_agree(
+    key: *mut agreement::EphemeralPrivateKey,
+    public_key: *const u8,
+    public_key_len: i64,
+    secret: *mut u8,
+) -> i64 {
+    // SAFETY: Caller guarantees the key and the bytes.
+    let (key, public_key) = unsafe { (*Box::from_raw(key), bytes(public_key, public_key_len)) };
+    let public_key = agreement::UnparsedPublicKey::new(key.algorithm(), public_key);
+    // SAFETY: Caller guarantees the room.
+    agreement::agree_ephemeral(key, &public_key, |found| unsafe { write(found, secret) }).unwrap_or(0)
+}
+
+/// Free a private key that nothing agreed with.
+///
+/// # Safety
+/// `key` must come from `pith_ecdh_make`, and nothing may use it again.
+#[no_mangle]
+pub unsafe extern "C" fn pith_ecdh_free(key: *mut agreement::EphemeralPrivateKey) {
+    // SAFETY: Caller guarantees the key.
+    drop(unsafe { Box::from_raw(key) });
+}
+
+/// Whether a signature of a message is right for a public key.
+///
+/// # Safety
+/// The three addresses must have as many bytes as their lengths say.
+#[no_mangle]
+pub unsafe extern "C" fn pith_signature_verify(
+    scheme: i64,
+    key: *const u8,
+    key_len: i64,
+    message: *const u8,
+    message_len: i64,
+    signature: *const u8,
+    signature_len: i64,
+) -> i64 {
+    let algorithm: &'static dyn signature::VerificationAlgorithm = match scheme {
+        1 => &signature::ED25519,
+        2 => &signature::ECDSA_P256_SHA256_ASN1,
+        3 => &signature::ECDSA_P256_SHA384_ASN1,
+        4 => &signature::ECDSA_P384_SHA384_ASN1,
+        5 => &signature::RSA_PKCS1_2048_8192_SHA256,
+        6 => &signature::RSA_PKCS1_2048_8192_SHA384,
+        7 => &signature::RSA_PKCS1_2048_8192_SHA512,
+        8 => &signature::RSA_PSS_2048_8192_SHA256,
+        9 => &signature::RSA_PSS_2048_8192_SHA384,
+        10 => &signature::RSA_PSS_2048_8192_SHA512,
+        _ => return 0,
+    };
+    // SAFETY: Caller guarantees the bytes.
+    let (key, message, signature) = unsafe {
+        (bytes(key, key_len), bytes(message, message_len), bytes(signature, signature_len))
+    };
+    i64::from(signature::UnparsedPublicKey::new(algorithm, key).verify(message, signature).is_ok())
+}
+
+/// Write a signature of a message by a private key in pkcs#8 form. Returns its length, or 0
+/// for a key that isn't one of the scheme's and when it doesn't fit.
+///
+/// # Safety
+/// `key` and `message` must have as many bytes as their lengths say, and `signature` needs
+/// room for `room` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn pith_signature_sign(
+    scheme: i64,
+    key: *const u8,
+    key_len: i64,
+    message: *const u8,
+    message_len: i64,
+    signature: *mut u8,
+    room: i64,
+) -> i64 {
+    // SAFETY: Caller guarantees the bytes.
+    let (key, message) = unsafe { (bytes(key, key_len), bytes(message, message_len)) };
+    let made = match scheme {
+        1 => sign_ed25519(key, message),
+        2 => sign_ecdsa(&signature::ECDSA_P256_SHA256_ASN1_SIGNING, key, message),
+        4 => sign_ecdsa(&signature::ECDSA_P384_SHA384_ASN1_SIGNING, key, message),
+        5 => sign_rsa(&signature::RSA_PKCS1_SHA256, key, message),
+        6 => sign_rsa(&signature::RSA_PKCS1_SHA384, key, message),
+        7 => sign_rsa(&signature::RSA_PKCS1_SHA512, key, message),
+        8 => sign_rsa(&signature::RSA_PSS_SHA256, key, message),
+        9 => sign_rsa(&signature::RSA_PSS_SHA384, key, message),
+        10 => sign_rsa(&signature::RSA_PSS_SHA512, key, message),
+        11 => sign_ecdsa(&signature::ECDSA_P256_SHA256_FIXED_SIGNING, key, message),
+        _ => None,
+    };
+    match made {
+        // SAFETY: Caller guarantees the room.
+        Some(made) if made.len() as i64 <= room => unsafe { write(&made, signature) },
+        _ => 0,
+    }
+}
+
+// Making a signature can take a millisecond, which the cycle collector doesn't wait for.
+
+/// The unchecked parser is the one that takes what openssl writes: pkcs#8 v1, which has the
+/// seed only. What it leaves out is comparing the seed to the public key, which v1 doesn't
+/// have.
+fn sign_ed25519(key: &[u8], message: &[u8]) -> Option<Vec<u8>> {
+    let _native = crate::cycle::native_bracket();
+    let key = signature::Ed25519KeyPair::from_pkcs8_maybe_unchecked(key).ok()?;
+    Some(key.sign(message).as_ref().to_vec())
+}
+
+/// `ring` draws the number that each signature needs from the system, so nothing here can
+/// repeat one, which would give the key away.
+fn sign_ecdsa(
+    algorithm: &'static signature::EcdsaSigningAlgorithm,
     key: &[u8],
-    nonce: &[u8],
-    aad: &[u8],
-    plaintext: &[u8],
-) -> i64 {
-    let Some((key, nonce)) = aead_key_nonce(alg, key, nonce) else {
-        return 0;
-    };
-    let mut out = Vec::with_capacity(plaintext.len() + alg.tag_len());
-    out.extend_from_slice(plaintext);
-    if key
-        .seal_in_place_append_tag(nonce, aead::Aad::from(aad), &mut out)
-        .is_err()
-    {
-        return 0;
-    }
-    pith_bytes_from_vec(out)
-}
-
-fn open_impl(
-    alg: &'static aead::Algorithm,
-    key: &[u8],
-    nonce: &[u8],
-    aad: &[u8],
-    ciphertext: &[u8],
-) -> i64 {
-    let Some((key, nonce)) = aead_key_nonce(alg, key, nonce) else {
-        return 0;
-    };
-    let mut in_out = ciphertext.to_vec();
-    let Ok(plain) = key.open_in_place(nonce, aead::Aad::from(aad), &mut in_out) else {
-        return 0;
-    };
-    let plain_len = plain.len();
-    in_out.truncate(plain_len);
-    pith_bytes_from_vec(in_out)
-}
-
-fn verify_impl(
-    alg: &'static dyn signature::VerificationAlgorithm,
-    public_key: &[u8],
     message: &[u8],
-    sig: &[u8],
-) -> i64 {
-    let key = signature::UnparsedPublicKey::new(alg, public_key);
-    i64::from(key.verify(message, sig).is_ok())
+) -> Option<Vec<u8>> {
+    let _native = crate::cycle::native_bracket();
+    let random = rand::SystemRandom::new();
+    let key = signature::EcdsaKeyPair::from_pkcs8(algorithm, key, &random).ok()?;
+    Some(key.sign(&random, message).ok()?.as_ref().to_vec())
 }
 
-fn sign_rsa_impl(encoding: &'static dyn signature::RsaEncoding, pkcs8: &[u8], message: &[u8]) -> i64 {
-    let sig_out = {
-        let _native = crate::cycle::native_bracket();
-        let Ok(key_pair) = signature::RsaKeyPair::from_pkcs8(pkcs8) else {
-            return 0;
-        };
-        let rng = rand::SystemRandom::new();
-        let mut sig = vec![0_u8; key_pair.public().modulus_len()];
-        if key_pair.sign(encoding, &rng, message, &mut sig).is_err() {
-            return 0;
-        }
-        sig
-    };
-    pith_bytes_from_vec(sig_out)
-}
-
-fn sign_ecdsa_impl(
-    alg: &'static signature::EcdsaSigningAlgorithm,
-    pkcs8: &[u8],
-    message: &[u8],
-) -> i64 {
-    let sig_out = {
-        let _native = crate::cycle::native_bracket();
-        let rng = rand::SystemRandom::new();
-        let Ok(key_pair) = signature::EcdsaKeyPair::from_pkcs8(alg, pkcs8, &rng) else {
-            return 0;
-        };
-        let Ok(sig) = key_pair.sign(&rng, message) else {
-            return 0;
-        };
-        sig.as_ref().to_vec()
-    };
-    pith_bytes_from_vec(sig_out)
-}
-
-fn sign_ed25519_impl(pkcs8: &[u8], message: &[u8]) -> i64 {
-    let sig_out = {
-        let _native = crate::cycle::native_bracket();
-        let Ok(key_pair) = signature::Ed25519KeyPair::from_pkcs8_maybe_unchecked(pkcs8) else {
-            return 0;
-        };
-        key_pair.sign(message).as_ref().to_vec()
-    };
-    pith_bytes_from_vec(sig_out)
-}
-
-fn x25519_public_key_impl(entry: &EcdhKeyEntry) -> i64 {
-    pith_bytes_from_vec(entry.public_key.clone())
-}
-
-fn x25519_shared_secret_impl(entry: &EcdhKeyEntry, peer: &[u8]) -> i64 {
-    let private_key = {
-        let mut guard = crate::sync::lock(&entry.private_key);
-        guard.take()
-    };
-    let Some(private_key) = private_key else {
-        return 0;
-    };
-    let peer_key = agreement::UnparsedPublicKey::new(private_key.algorithm(), peer);
-    agreement::agree_ephemeral(private_key, &peer_key, |secret| {
-        pith_bytes_from_vec(secret.to_vec())
-    })
-    .unwrap_or(0)
-}
-
-/// encrypt `plaintext` and append the tag. every argument is a bytes handle;
-/// the result is a bytes handle, or 0 when any input is invalid.
-unsafe fn seal(alg: &'static aead::Algorithm, key: i64, nonce: i64, aad: i64, plaintext: i64) -> i64 {
-    // SAFETY: All four handles are validated by `with_bytes4` before borrowing their slices.
-    unsafe { with_bytes4(key, nonce, aad, plaintext, |k, n, a, p| seal_impl(alg, k, n, a, p)) }
-        .unwrap_or(0)
-}
-
-/// check the tag and decrypt `ciphertext`. every argument is a bytes handle;
-/// the result is a bytes handle, or 0 when any input is invalid or the tag
-/// does not match.
-unsafe fn open(alg: &'static aead::Algorithm, key: i64, nonce: i64, aad: i64, ciphertext: i64) -> i64 {
-    // SAFETY: All four handles are validated by `with_bytes4` before borrowing their slices.
-    unsafe {
-        with_bytes4(key, nonce, aad, ciphertext, |k, n, a, c| {
-            open_impl(alg, k, n, a, c)
-        })
-    }
-    .unwrap_or(0)
-}
-
-/// 1 when `sig` is a valid signature of `message` under `public_key`, else 0.
-/// every argument is a bytes handle; an invalid one verifies nothing.
-unsafe fn verify(
-    alg: &'static dyn signature::VerificationAlgorithm,
-    public_key: i64,
-    message: i64,
-    sig: i64,
-) -> i64 {
-    // SAFETY: All three handles are validated by `with_bytes3` before borrowing their slices.
-    unsafe { with_bytes3(public_key, message, sig, |pk, m, s| verify_impl(alg, pk, m, s)) }
-        .unwrap_or(0)
-}
-
-/// sign `message` with an RSA key in pkcs#8 form. both arguments are bytes
-/// handles; the result is a bytes handle, or 0 on an invalid input.
-unsafe fn sign_rsa(encoding: &'static dyn signature::RsaEncoding, pkcs8: i64, message: i64) -> i64 {
-    // SAFETY: Both handles are validated by `with_bytes2` before borrowing their slices.
-    unsafe { with_bytes2(pkcs8, message, |k, m| sign_rsa_impl(encoding, k, m)) }.unwrap_or(0)
-}
-
-/// sign `message` with an ECDSA key in pkcs#8 form. both arguments are bytes
-/// handles; the result is a bytes handle, or 0 on an invalid input. the
-/// per-signature nonce comes from the system rng inside ring and is never
-/// chosen here, which is what keeps ecdsa keys from leaking through a
-/// repeated nonce.
-unsafe fn sign_ecdsa(alg: &'static signature::EcdsaSigningAlgorithm, pkcs8: i64, message: i64) -> i64 {
-    // SAFETY: Both handles are validated by `with_bytes2` before borrowing their slices.
-    unsafe { with_bytes2(pkcs8, message, |k, m| sign_ecdsa_impl(alg, k, m)) }.unwrap_or(0)
-}
-
-fn ecdh_keygen(alg: &'static agreement::Algorithm) -> i64 {
-    let rng = rand::SystemRandom::new();
-    let Ok(key) = agreement::EphemeralPrivateKey::generate(alg, &rng) else {
-        return 0;
-    };
-    let Ok(public_key) = key.compute_public_key() else {
-        return 0;
-    };
-    let entry = Arc::new(EcdhKeyEntry {
-        public_key: public_key.as_ref().to_vec(),
-        private_key: Mutex::new(Some(key)),
-    });
-    let id = NEXT_ECDH_KEY_ID.fetch_add(1, Ordering::Relaxed);
-    if id <= 0 {
-        return 0;
-    }
-    let mut table = crate::sync::lock(&ECDH_KEYS);
-    table.insert(id, entry);
-    id
-}
-
-#[no_mangle]
-pub extern "C" fn pith_crypto_x25519_keygen() -> i64 {
-    ecdh_keygen(&agreement::X25519)
-}
-
-// a p-256 key rides the same handle plumbing as x25519: the private key
-// remembers its own algorithm, so public_key/shared_secret/close serve both.
-#[no_mangle]
-pub extern "C" fn pith_crypto_p256_keygen() -> i64 {
-    ecdh_keygen(&agreement::ECDH_P256)
-}
-
-/// Generate a P-384 (secp384r1) ephemeral key pair for ECDH.
-#[no_mangle]
-pub extern "C" fn pith_crypto_p384_keygen() -> i64 {
-    ecdh_keygen(&agreement::ECDH_P384)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn pith_crypto_x25519_public_key(handle: i64) -> i64 {
-    lookup_ecdh_key(handle)
-        .map(|entry| x25519_public_key_impl(&entry))
-        .unwrap_or(0)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn pith_crypto_x25519_shared_secret(
-    handle: i64,
-    peer_public_key: i64,
-) -> i64 {
-    let Some(entry) = lookup_ecdh_key(handle) else {
-        return 0;
-    };
-    // SAFETY: `peer_public_key` is validated by `with_bytes` before borrowing its slice.
-    unsafe { with_bytes(peer_public_key, |peer| x25519_shared_secret_impl(&entry, peer)) }
-        .unwrap_or(0)
-}
-
-#[no_mangle]
-pub extern "C" fn pith_crypto_x25519_close(handle: i64) {
-    if handle <= 0 {
-        return;
-    }
-    let removed = {
-        let mut table = crate::sync::lock(&ECDH_KEYS);
-        table.remove(&handle)
-    };
-    drop(removed);
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn pith_crypto_aes_256_gcm_seal(
-    key: i64,
-    nonce: i64,
-    aad: i64,
-    plaintext: i64,
-) -> i64 {
-    // SAFETY: Handles validated inside `seal`.
-    unsafe { seal(&aead::AES_256_GCM, key, nonce, aad, plaintext) }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn pith_crypto_aes_256_gcm_open(
-    key: i64,
-    nonce: i64,
-    aad: i64,
-    ciphertext: i64,
-) -> i64 {
-    // SAFETY: Handles validated inside `open`.
-    unsafe { open(&aead::AES_256_GCM, key, nonce, aad, ciphertext) }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn pith_crypto_aes_128_gcm_seal(
-    key: i64,
-    nonce: i64,
-    aad: i64,
-    plaintext: i64,
-) -> i64 {
-    // SAFETY: Handles validated inside `seal`.
-    unsafe { seal(&aead::AES_128_GCM, key, nonce, aad, plaintext) }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn pith_crypto_aes_128_gcm_open(
-    key: i64,
-    nonce: i64,
-    aad: i64,
-    ciphertext: i64,
-) -> i64 {
-    // SAFETY: Handles validated inside `open`.
-    unsafe { open(&aead::AES_128_GCM, key, nonce, aad, ciphertext) }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn pith_crypto_chacha20_poly1305_seal(
-    key: i64,
-    nonce: i64,
-    aad: i64,
-    plaintext: i64,
-) -> i64 {
-    // SAFETY: Handles validated inside `seal`.
-    unsafe { seal(&aead::CHACHA20_POLY1305, key, nonce, aad, plaintext) }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn pith_crypto_chacha20_poly1305_open(
-    key: i64,
-    nonce: i64,
-    aad: i64,
-    ciphertext: i64,
-) -> i64 {
-    // SAFETY: Handles validated inside `open`.
-    unsafe { open(&aead::CHACHA20_POLY1305, key, nonce, aad, ciphertext) }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn pith_crypto_verify_ed25519(
-    public_key: i64,
-    message: i64,
-    sig: i64,
-) -> i64 {
-    // SAFETY: Handles validated inside `verify`.
-    unsafe { verify(&signature::ED25519, public_key, message, sig) }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn pith_crypto_verify_ecdsa_p256_sha256_asn1(
-    public_key: i64,
-    message: i64,
-    sig: i64,
-) -> i64 {
-    // SAFETY: Handles validated inside `verify`.
-    unsafe { verify(&signature::ECDSA_P256_SHA256_ASN1, public_key, message, sig) }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn pith_crypto_verify_ecdsa_p256_sha384_asn1(
-    public_key: i64,
-    message: i64,
-    sig: i64,
-) -> i64 {
-    // SAFETY: Handles validated inside `verify`.
-    unsafe { verify(&signature::ECDSA_P256_SHA384_ASN1, public_key, message, sig) }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn pith_crypto_verify_ecdsa_p384_sha384_asn1(
-    public_key: i64,
-    message: i64,
-    sig: i64,
-) -> i64 {
-    // SAFETY: Handles validated inside `verify`.
-    unsafe { verify(&signature::ECDSA_P384_SHA384_ASN1, public_key, message, sig) }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn pith_crypto_verify_rsa_pkcs1_sha256(
-    public_key: i64,
-    message: i64,
-    sig: i64,
-) -> i64 {
-    // SAFETY: Handles validated inside `verify`.
-    unsafe { verify(&signature::RSA_PKCS1_2048_8192_SHA256, public_key, message, sig) }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn pith_crypto_verify_rsa_pkcs1_sha384(
-    public_key: i64,
-    message: i64,
-    sig: i64,
-) -> i64 {
-    // SAFETY: Handles validated inside `verify`.
-    unsafe { verify(&signature::RSA_PKCS1_2048_8192_SHA384, public_key, message, sig) }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn pith_crypto_verify_rsa_pss_sha256(
-    public_key: i64,
-    message: i64,
-    sig: i64,
-) -> i64 {
-    // SAFETY: Handles validated inside `verify`.
-    unsafe { verify(&signature::RSA_PSS_2048_8192_SHA256, public_key, message, sig) }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn pith_crypto_verify_rsa_pss_sha384(
-    public_key: i64,
-    message: i64,
-    sig: i64,
-) -> i64 {
-    // SAFETY: Handles validated inside `verify`.
-    unsafe { verify(&signature::RSA_PSS_2048_8192_SHA384, public_key, message, sig) }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn pith_crypto_verify_rsa_pss_sha512(
-    public_key: i64,
-    message: i64,
-    sig: i64,
-) -> i64 {
-    // SAFETY: Handles validated inside `verify`.
-    unsafe { verify(&signature::RSA_PSS_2048_8192_SHA512, public_key, message, sig) }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn pith_crypto_verify_rsa_pkcs1_sha512(
-    public_key: i64,
-    message: i64,
-    sig: i64,
-) -> i64 {
-    // SAFETY: Handles validated inside `verify`.
-    unsafe { verify(&signature::RSA_PKCS1_2048_8192_SHA512, public_key, message, sig) }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn pith_crypto_sign_rsa_pss_sha256_pkcs8(pkcs8: i64, message: i64) -> i64 {
-    // SAFETY: Handles validated inside `sign_rsa`.
-    unsafe { sign_rsa(&signature::RSA_PSS_SHA256, pkcs8, message) }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn pith_crypto_sign_rsa_pss_sha384_pkcs8(pkcs8: i64, message: i64) -> i64 {
-    // SAFETY: Handles validated inside `sign_rsa`.
-    unsafe { sign_rsa(&signature::RSA_PSS_SHA384, pkcs8, message) }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn pith_crypto_sign_rsa_pss_sha512_pkcs8(pkcs8: i64, message: i64) -> i64 {
-    // SAFETY: Handles validated inside `sign_rsa`.
-    unsafe { sign_rsa(&signature::RSA_PSS_SHA512, pkcs8, message) }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn pith_crypto_sign_rsa_pkcs1_sha384_pkcs8(pkcs8: i64, message: i64) -> i64 {
-    // SAFETY: Handles validated inside `sign_rsa`.
-    unsafe { sign_rsa(&signature::RSA_PKCS1_SHA384, pkcs8, message) }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn pith_crypto_sign_rsa_pkcs1_sha512_pkcs8(pkcs8: i64, message: i64) -> i64 {
-    // SAFETY: Handles validated inside `sign_rsa`.
-    unsafe { sign_rsa(&signature::RSA_PKCS1_SHA512, pkcs8, message) }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn pith_crypto_sign_ecdsa_p384_sha384_asn1_pkcs8(pkcs8: i64, message: i64) -> i64 {
-    // SAFETY: Handles validated inside `sign_ecdsa`.
-    unsafe { sign_ecdsa(&signature::ECDSA_P384_SHA384_ASN1_SIGNING, pkcs8, message) }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn pith_crypto_sign_rsa_pkcs1_sha256_pkcs8(pkcs8: i64, message: i64) -> i64 {
-    // SAFETY: Handles validated inside `sign_rsa`.
-    unsafe { sign_rsa(&signature::RSA_PKCS1_SHA256, pkcs8, message) }
-}
-
-/// Sign `message` with an ed25519 private key in pkcs#8 form. The
-/// maybe_unchecked parser is what accepts openssl's output: openssl writes
-/// pkcs#8 v1 (seed only), and ring's strict parser demands v2 with the
-/// public key embedded. "unchecked" only skips the seed/public-key
-/// consistency check that v1 makes impossible. The signature itself is
-/// deterministic, so there is no rng to mishandle. Returns a 64-byte
-/// signature handle, or 0 on a malformed key.
-#[no_mangle]
-pub unsafe extern "C" fn pith_crypto_sign_ed25519_pkcs8(pkcs8: i64, message: i64) -> i64 {
-    // SAFETY: Both handles are validated by `with_bytes2` before borrowing their slices.
-    unsafe { with_bytes2(pkcs8, message, sign_ed25519_impl) }.unwrap_or(0)
-}
-
-/// Sign `message` with a p-256 private key in pkcs#8 form. Uses the FIXED
-/// encoding, so the signature comes out as raw r‖s (64 bytes), the form jws
-/// carries, rather than asn.1 der. Returns 0 on a malformed key.
-#[no_mangle]
-pub unsafe extern "C" fn pith_crypto_sign_ecdsa_p256_sha256_pkcs8(pkcs8: i64, message: i64) -> i64 {
-    // SAFETY: Handles validated inside `sign_ecdsa`.
-    unsafe { sign_ecdsa(&signature::ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8, message) }
-}
-
-/// Sign `message` with an ECDSA P-256 key (SHA-256), producing an ASN.1 DER
-/// signature, the form TLS carries in ServerKeyExchange and CertificateVerify,
-/// unlike the raw r||s of the FIXED variant above. Returns 0 on a malformed
-/// key.
-#[no_mangle]
-pub unsafe extern "C" fn pith_crypto_sign_ecdsa_p256_sha256_asn1_pkcs8(pkcs8: i64, message: i64) -> i64 {
-    // SAFETY: Handles validated inside `sign_ecdsa`.
-    unsafe { sign_ecdsa(&signature::ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8, message) }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn invalid_x25519_handles_return_safe_defaults() {
-        unsafe {
-            assert_eq!(pith_crypto_x25519_public_key(12345), 0);
-            assert_eq!(pith_crypto_x25519_shared_secret(12345, 0), 0);
-        }
-        pith_crypto_x25519_close(12345);
-    }
-
-    #[test]
-    fn closed_x25519_handle_is_rejected() {
-        let handle = pith_crypto_x25519_keygen();
-        assert!(handle > 0);
-        pith_crypto_x25519_close(handle);
-        unsafe {
-            assert_eq!(pith_crypto_x25519_public_key(handle), 0);
-            assert_eq!(pith_crypto_x25519_shared_secret(handle, 0), 0);
-        }
-        pith_crypto_x25519_close(handle);
-    }
-
-    #[test]
-    fn concurrent_x25519_close_frees_once() {
-        use std::sync::{Arc, Barrier};
-        for _ in 0..64 {
-            let handle = pith_crypto_x25519_keygen();
-            assert!(handle > 0);
-            let barrier = Arc::new(Barrier::new(4));
-            let mut threads = Vec::new();
-            for _ in 0..4 {
-                let b = Arc::clone(&barrier);
-                threads.push(std::thread::spawn(move || {
-                    b.wait();
-                    pith_crypto_x25519_close(handle);
-                }));
-            }
-            for t in threads {
-                t.join().unwrap();
-            }
-        }
-    }
-
-    #[test]
-    fn concurrent_x25519_shared_secret_succeeds_at_most_once() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::{Arc, Barrier};
-        for _ in 0..64 {
-            let handle = pith_crypto_x25519_keygen();
-            let peer_handle = pith_crypto_x25519_keygen();
-            let peer_pub = unsafe { pith_crypto_x25519_public_key(peer_handle) };
-            assert!(handle > 0 && peer_pub > 0);
-            let barrier = Arc::new(Barrier::new(4));
-            let successes = Arc::new(AtomicUsize::new(0));
-            let mut threads = Vec::new();
-            for i in 0..4 {
-                let b = Arc::clone(&barrier);
-                let s = Arc::clone(&successes);
-                threads.push(std::thread::spawn(move || {
-                    b.wait();
-                    if i == 3 {
-                        pith_crypto_x25519_close(handle);
-                    } else if i == 2 {
-                        let pk = unsafe { pith_crypto_x25519_public_key(handle) };
-                        if pk != 0 {
-                            unsafe { crate::bytes::pith_bytes_release(pk) };
-                        }
-                    } else {
-                        let sec = unsafe { pith_crypto_x25519_shared_secret(handle, peer_pub) };
-                        if sec != 0 {
-                            s.fetch_add(1, Ordering::Relaxed);
-                            unsafe { crate::bytes::pith_bytes_release(sec) };
-                        }
-                    }
-                }));
-            }
-            for t in threads {
-                t.join().unwrap();
-            }
-            assert!(successes.load(Ordering::Relaxed) <= 1);
-            pith_crypto_x25519_close(handle);
-            pith_crypto_x25519_close(peer_handle);
-            unsafe { crate::bytes::pith_bytes_release(peer_pub) };
-        }
-    }
+fn sign_rsa(encoding: &'static dyn signature::RsaEncoding, key: &[u8], message: &[u8]) -> Option<Vec<u8>> {
+    let _native = crate::cycle::native_bracket();
+    let key = signature::RsaKeyPair::from_pkcs8(key).ok()?;
+    let mut made = vec![0; key.public().modulus_len()];
+    key.sign(encoding, &rand::SystemRandom::new(), message, &mut made).ok()?;
+    Some(made)
 }

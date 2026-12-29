@@ -573,9 +573,9 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
             Ok(())
         } else if let Some(&fid) = self.mctx.declared_funcs.get(fname) {
             self.lower_direct_call(reg, fname, retkind, fid, false, args)
-        } else if let Some(&data_id) = self.mctx.global_data.get(fname) {
+        } else if let Some(&global) = self.mctx.global_data.get(fname) {
             // Legacy global-slot closure call (superseded by explicit `callc`).
-            let closure_handle = self.load_global_value(data_id);
+            let closure_handle = self.load_global_value(global);
             let result = emit_closure_call(
                 self.codegen,
                 &mut self.builder,

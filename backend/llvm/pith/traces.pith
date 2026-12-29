@@ -28,7 +28,7 @@ MAX_FILE := 4094
 
 ## what the traces say about one function.
 pub struct SourceFunction:
-    ## empty for a thunk, which gets no frame
+    ## empty for a function that has no frame
     pub name: String
     pub file: Int
     pub line: Int
@@ -51,6 +51,8 @@ pub struct Sources:
     pub functions: List[SourceFunction] = []
     ## in the order of their metadata numbers
     places: Places = Places()
+    ## whether these are the sources of the library
+    pub is_library: Bool = false
 
 ## sources with nothing in them yet.
 pub fn new_sources() -> Sources:
@@ -145,7 +147,9 @@ impl Sources:
                 text.write_string_utf8("!{first + number} = !DILocation(line: {place.line}, scope: !{self.scope(place.function)}{inlined})\n")
         return text.string()
 
-    ## the assembly of a module, with trace tables in place of debug info.
+    ## the assembly of a module, with trace tables in place of debug info. the tables name every
+    ## function of the module, and the linker keeps what they name: so the library has none, and
+    ## a program gets only the functions it calls.
     pub fn tables(assembly: String, module: Int, modules: Int) -> String:
         out := bytes.buffer_with_capacity(assembly.len())
         format := format_of(assembly)
@@ -177,7 +181,8 @@ impl Sources:
                     out.write_line_utf8("{label}:")
                 pending = none
             out.write_line_utf8(line)
-        tables.write(out, module, modules)
+        if not self.is_library:
+            tables.write(out, module, modules)
         return out.string()
 
 ## the comment at the end of a line.
@@ -326,10 +331,7 @@ impl Tables:
         files := self.sources.files.map(fn(file: String) => "\t.long\t{self.strings.slice(file)}\n")
         next := if module + 1 < modules: format.descriptor(module + 1) else: "0"
         own := format.descriptor(module)
-        # alone, it is a name of this module only: a program and its library both have the first
-        if modules > 1:
-            out.write_string_utf8("\t.globl\t{own}\n\t{format.hidden}\t{own}\n")
-        out.write_string_utf8("{own}:\n")
+        out.write_string_utf8("\t.globl\t{own}\n\t{format.hidden}\t{own}\n{own}:\n")
         out.write_string_utf8("\t.quad\t{l}pith_symbols,{known},{l}pith_lines,{self.lines.len()},{l}pith_files,{files.len()}\n")
         out.write_string_utf8("\t.quad\t{l}pith_strings,{self.strings.text.len()},{l}pith_places,{self.places.all.len()},{next}\n")
 
@@ -426,7 +428,7 @@ test "trace tables for a mac use its object format":
         "{code}Lpith_at0:\n\tbl\t_one\nLfunc_end0:",
         "\t.section\t__DATA,__const\n\t.p2align\t3\nLpith_symbols:",
         "\t.quad\tLfunc_begin0\n\t.long\tLfunc_end0-Lfunc_begin0,0,4,{pack_location(1, 1)},0,1",
-        "\"_pith.traces.0\":",
+        "\t.globl\t\"_pith.traces.0\"\n\t.private_extern\t\"_pith.traces.0\"\n\"_pith.traces.0\":",
         "\t.quad\tLpith_symbols,1,Lpith_lines,1,Lpith_files,1",
         "\t.quad\tLpith_strings,12,Lpith_places,1,0",
         "\t.section\t__TEXT,__const\n\t.p2align\t2\nLpith_lines:\n\t.long\tLpith_at0-Lfunc_begin0,1",
@@ -434,5 +436,11 @@ test "trace tables for a mac use its object format":
         "\t.byte\t109,97,105,110,97,112,112,46,112,105,116,104\n"
     ].join("\n")
     assert_eq(text, expected)
-    # one of several modules lets the others see its tables
-    assert(sources.tables(code, 0, 2).contains("\t.globl\t\"_pith.traces.0\"\n\t.private_extern\t\"_pith.traces.0\"\n\"_pith.traces.0\":"))
+
+test "the library has no trace tables":
+    sources := new_sources()
+    sources.functions.push(SourceFunction(name: "map_len", file: 0, line: 0))
+    sources.is_library = true
+    start := "\t.text\n\"p.map_len\":\n.Lfunc_begin0:\n"
+    text := sources.tables("{start}\t.loc\t1 7 0                          # 0:7\n\tcallq\tone\n.Lfunc_end0:\n", 0, 1)
+    assert_eq(text, "{start}.Lpith_at0:\n\tcallq\tone\n.Lfunc_end0:\n")

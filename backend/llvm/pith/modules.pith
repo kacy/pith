@@ -7,7 +7,6 @@
 import std.bytes as bytes
 from std.collections import any
 from declarations import Literal
-from ir.reach import LIBRARY_START
 from lower import lower_function
 from lowering import return_type
 from program import COPIED_LINES, IrFunction, Program, symbol_of
@@ -73,9 +72,6 @@ pub struct ModuleWriter:
 
 fn is_main(body: Body) -> Bool:
     return body.function.name == "main"
-
-fn starts_program(body: Body) -> Bool:
-    return is_main(body) or body.function.name == LIBRARY_START
 
 ## lower a function and find the names in its text, which are spelled
 ## `@"p.<function>"`, `@"s.<literal>"` and `@"g.<global>"`.
@@ -291,7 +287,7 @@ impl ModuleWriter:
             self.declare_data(out, functions)
         self.declare_functions(out, functions, at)
         defined := module.members.map(fn(number: Int) => self.bodies[number])
-        if any(defined, starts_program):
+        if any(defined, is_main):
             out.write_string_utf8("@{descriptor(0)} = external hidden constant i8\n")
         for body in defined:
             linkage := if is_main(body): "" elif body.is_shared: "hidden" else: "internal"

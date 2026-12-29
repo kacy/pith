@@ -15,7 +15,7 @@
 //! faulting instruction and passes anything that is not a trap instruction
 //! to the default action.
 
-use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::Once;
 
 /// Static `.rodata` table of `[func_addr, trap_offset]` pairs emitted by
@@ -23,55 +23,41 @@ use std::sync::Once;
 /// start of `main`. When registered, `on_sigill` only classifies a `SIGILL` as
 /// `"integer overflow"` if its exact faulting `pc` matches a table entry — so
 /// Rust runtime `ud2`/`abort()` traps are never swallowed as integer overflow.
-///
-/// A program has one table, and the library it is linked with has another.
-static TRAP_TABLES: [TrapTable; 2] = [const { TrapTable::new() }; 2];
-/// How many of them are registered.
-static TRAP_TABLE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static TRAP_TABLE_PTR: AtomicPtr<[usize; 2]> = AtomicPtr::new(std::ptr::null_mut());
+static TRAP_TABLE_LEN: AtomicUsize = AtomicUsize::new(0);
+static TRAP_TABLE_REGISTERED: AtomicBool = AtomicBool::new(false);
 
-struct TrapTable {
-    traps: AtomicPtr<[usize; 2]>,
-    len: AtomicUsize,
-}
-
-impl TrapTable {
-    const fn new() -> Self {
-        Self { traps: AtomicPtr::new(std::ptr::null_mut()), len: AtomicUsize::new(0) }
-    }
-
-    /// Async-signal-safe search for `pc`.
-    fn has(&self, pc: usize) -> bool {
-        let traps = self.traps.load(Ordering::Relaxed);
-        (0..self.len.load(Ordering::Relaxed)).any(|i| {
-            // SAFETY: `pith_register_overflow_traps` was given a static `.rodata` table of `len` pairs.
-            let [func_addr, offset] = unsafe { *traps.add(i) };
-            func_addr.wrapping_add(offset) == pc
-        })
-    }
-}
-
-/// Register an exact table of integer-overflow trap PCs, that of the program or of the library.
-/// `main` does both before the program has a second thread.
+/// Register the compiled program's exact table of integer-overflow trap PCs.
 ///
 /// # Safety
 /// `table` must point to a static/process-lifetime array of `count` `[func_addr, offset]`
 /// pairs (or be null when `count == 0`).
 #[no_mangle]
 pub unsafe extern "C" fn pith_register_overflow_traps(table: i64, count: i64) {
-    let registered = TRAP_TABLE_COUNT.load(Ordering::Relaxed);
-    if let Some(slot) = TRAP_TABLES.get(registered) {
-        let len = if table == 0 { 0 } else { usize::try_from(count).unwrap_or(0) };
-        slot.traps.store(table as *mut [usize; 2], Ordering::Relaxed);
-        slot.len.store(len, Ordering::Relaxed);
-        TRAP_TABLE_COUNT.store(registered + 1, Ordering::Release);
-    }
+    let len = usize::try_from(count).unwrap_or(0);
+    TRAP_TABLE_PTR.store(table as *mut [usize; 2], Ordering::Relaxed);
+    TRAP_TABLE_LEN.store(len, Ordering::Relaxed);
+    TRAP_TABLE_REGISTERED.store(true, Ordering::Release);
 }
 
-/// Async-signal-safe lookup of `pc` in the registered overflow-trap tables, or `None` when
-/// there are none.
+/// Async-signal-safe lookup of `pc` in the registered overflow-trap table.
 fn pc_in_registered_trap_table(pc: usize) -> Option<bool> {
-    let tables = &TRAP_TABLES[..TRAP_TABLE_COUNT.load(Ordering::Acquire)];
-    (!tables.is_empty()).then(|| tables.iter().any(|table| table.has(pc)))
+    if !TRAP_TABLE_REGISTERED.load(Ordering::Acquire) {
+        return None;
+    }
+    let len = TRAP_TABLE_LEN.load(Ordering::Relaxed);
+    let ptr = TRAP_TABLE_PTR.load(Ordering::Relaxed);
+    if len == 0 || ptr.is_null() {
+        return Some(false);
+    }
+    for i in 0..len {
+        // SAFETY: `pith_register_overflow_traps` was given a static `.rodata` table of `len` pairs.
+        let [func_addr, offset] = unsafe { *ptr.add(i) };
+        if func_addr.wrapping_add(offset) == pc {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 /// Kernel `si_code` values raised by trap instructions (`ud2` / `udf`):

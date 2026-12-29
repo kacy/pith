@@ -17,11 +17,13 @@ pub const INIT_GLOBALS_PREFIX: &str = "__init_globals_";
 /// The function of the library that a program's `main` calls ahead of its own globals.
 pub const LIBRARY_START: &str = "library.start";
 
-/// Whether a function is a thunk the compiler made for a function value or an
-/// interface method. A stack trace leaves these out. The module's own prefix
-/// can come first.
-pub fn is_thunk(name: &str) -> bool {
-    ["__fnval_", "__iface_", "__callback_"].iter().any(|kind| {
-        name.match_indices(kind).any(|(at, _)| at == 0 || name[..at].ends_with('_'))
-    })
+/// Whether a stack trace has a frame for a function: `name` is what the trace calls it. There is
+/// none for a thunk the compiler made for a function value or an interface method, where the
+/// module's own prefix can come first in the symbol. There is none for `std.runtime` either, so
+/// that a trace starts where the program calls a builtin.
+pub fn has_frame(symbol: &str, name: &str) -> bool {
+    let is_thunk = ["__fnval_", "__iface_", "__callback_"].iter().any(|kind| {
+        symbol.match_indices(kind).any(|(at, _)| at == 0 || symbol[..at].ends_with('_'))
+    });
+    !is_thunk && !name.starts_with("std.runtime.")
 }

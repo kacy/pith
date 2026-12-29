@@ -15,7 +15,7 @@ use cranelift::prelude::*;
 use cranelift_module::{DataId, FuncId, Linkage, Module};
 use pith_backend_shared::ir::{decode_string_literal, ir_functions, parse_i64_operand};
 use pith_backend_shared::ir_symbols::{
-    CC_REGISTER_TRACERS, GLOBAL_SHADOW_PREFIX, INIT_GLOBALS, INIT_GLOBALS_PREFIX,
+    CC_REGISTER_TRACERS, GLOBAL_SHADOW_PREFIX, INIT_GLOBALS, INIT_GLOBALS_PREFIX, LIBRARY_START,
 };
 use pith_backend_shared::loop_calls::*;
 use pith_backend_shared::options::CompileOptions;
@@ -99,7 +99,11 @@ pub fn compile_from_ir_with_options(
         "PITH_INVALID_HANDLE_SENTINEL",
         Linkage::Import,
     )?;
-    let has_overflow_traps = runtime_funcs.contains_key("pith_register_overflow_traps");
+    // these tables name functions, and the linker keeps every function that has a name there.
+    // the library has none, so that a program gets only the functions it calls
+    let has_tables = !func_names.contains(LIBRARY_START);
+    let has_overflow_traps =
+        has_tables && runtime_funcs.contains_key("pith_register_overflow_traps");
     let overflow_traps_data = match (
         declare_data_if(codegen, has_overflow_traps, "__pith_overflow_traps", Linkage::Local)?,
         declare_data_if(
@@ -114,7 +118,7 @@ pub fn compile_from_ir_with_options(
     };
     let symtab_desc_data = declare_data_if(
         codegen,
-        runtime_funcs.contains_key("pith_register_symtab"),
+        has_tables && runtime_funcs.contains_key("pith_register_symtab"),
         "__pith_symtab_desc",
         Linkage::Local,
     )?;

@@ -14,10 +14,14 @@ extern "pith":
     fn pith_map_has_no_number(key: Int)
     fn pith_map_has_no_text(key: Pointer)
     fn pith_map_has_no_bytes(key: Bytes)
+    fn pith_runtime_error(code: Int) -> Int
     fn pith_cstring_len(text: Pointer) -> Int
     fn pith_cstring_substring(text: Pointer, start: Int, end: Int) -> Pointer
     fn pith_string_copy(start: Pointer, length: Int) -> Pointer
     fn pith_cstring_release(text: Pointer)
+
+# the code of `pith_runtime_error` for a sum that is no Int
+INT_OVERFLOW := 7
 
 ## a map with Strings as its keys.
 pub fn map_new() -> Table:
@@ -229,8 +233,13 @@ pub fn map_get_or_insert_ikey_kind(map: Table, key: Int, value: Int, kind: Int) 
 # adding to a number
 # ---------------------------------------------------------------
 
+# an overflow is the program's error here. the check that `+` has is an instruction that traps,
+# and the library has no table of those, so this check calls the runtime.
 fn add_at(place: Pointer, more: Int) -> Int:
-    sum := (unsafe place.load[Int]()) + more
+    before := unsafe place.load[Int]()
+    sum := before.wrapping_add(more)
+    if (sum < before) != (more < 0):
+        unsafe pith_runtime_error(INT_OVERFLOW)
     unsafe place.store[Int](sum)
     return sum
 

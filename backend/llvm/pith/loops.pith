@@ -447,25 +447,19 @@ pub fn counted_loops(code: List[Instruction], jumps: Jumps, program: Program, va
 
 ## the most ir lines that one pass runs, with the loops in it, or none when one of
 ## those is not small. `inner` has their places in `lines`, the outer ones first.
-fn lines_of_pass(lines: List[Instruction], inner: List[Span], small: Map[String, Small]) -> Int?:
-    mut total := lines.len()
-    mut past := 0
+fn lines_of_pass(lines: List[Instruction], inner: List[Span], small: Map[String, Small], program: Program) -> Int?:
+    mut total := 0
+    mut next := 0
     for span in inner:
-        if span.start < past:
+        if span.start < next:
             # it is in the one before, which has it in its cost
             continue
         if let loop = small.get(label_in(lines[span.start])):
-            total += loop.cost - (span.end - span.start + 1)
+            total += program.lines_run(lines.slice(next, span.start)) + loop.cost
         else:
             return none
-        past = span.end
-    return total
-
-## whether a line calls one of the program's own functions, however short.
-fn calls_own(instruction: Instruction, program: Program) -> Bool:
-    if let call = instruction.named_call():
-        return program.functions.contains_key(call.callee)
-    return false
+        next = span.end + 1
+    return total + program.lines_run(lines.slice(next, lines.len()))
 
 ## the loops that are over before a poll is due, by header. the loops inside one of
 ## these are among them. `constant` gives what a variable that is set once, to a
@@ -478,10 +472,10 @@ pub fn small_loops(code: List[Instruction], jumps: Jumps, program: Program, vari
         i -= 1
         span := jumps.loops[i]
         lines := span.of(code)
-        if any(lines, fn(line: Instruction) => calls_out(line, program, variables) or calls_own(line, program)):
+        if any(lines, fn(line: Instruction) => calls_out(line, program, variables)):
             continue
         inner := inner_loops(jumps.loops, i)
-        if let pass_lines = lines_of_pass(lines, inner, found):
+        if let pass_lines = lines_of_pass(lines, inner, found, program):
             loop := read_loop(lines)
             if let counted = LoopReader(program, variables, span, loop, false).counted():
                 known := match counted.bound:

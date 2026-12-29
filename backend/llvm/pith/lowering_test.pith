@@ -317,6 +317,16 @@ fn short(start: String, bound: Int, body: String) -> String:
     top := "iconst 40 {start}; store j 40; label in; load 41 j; iconst 42 {bound}; lt 43 41 42; brif 43 inner outer; "
     return "{top}label inner; {body.replace(" i;", " j;")}{step}jmp in; label outer; "
 
+# a loop of `short` with names and registers of its own, to go into another one.
+fn nested(loop: String) -> String:
+    words := loop.split(" ").map(fn(word: String) -> String:
+        bare := word.replace(";", "")
+        if ["j", "in", "inner", "outer"].contains(bare.replace("_", "")):
+            return word.replace(bare, "{bare}_")
+        return if bare.len() > 1 and parse_int(bare).is_ok: "1{word}" else: word
+    )
+    return words.join(" ") + " "
+
 test "a loop with few passes polls once ahead":
     for bound in [0, 4, 64]:
         f := lowered(program(short("0", bound, SUM)))!
@@ -326,9 +336,22 @@ test "a loop with few passes polls once ahead":
         assert_eq(times(f, "@pith.safepoint_if("), 1)
         assert(has_line(f, ["icmp slt i64 ", ", 0\n"]))
     # the loops in it are part of it
-    inner := short("0", 4, SUM)
-    outer := short("0", 4, inner.replace(" j;", " k;").replace("store j", "store k").replace("in;", "in2;").replace("inner", "inner2").replace("outer", "outer2"))
-    assert_eq(times(lowered(program(outer))!, "@pith.safepoint("), 1)
+    pair := lowered(program(short("0", 4, nested(short("0", 4, SUM)))))!
+    assert_eq(times(pair, "@pith.safepoint("), 1)
+    assert_eq(times(pair, "@pith.safepoint_if("), 2)
+
+test "a short function that a loop calls counts with the lines that it runs":
+    loop := program(short("0", 64, "load 30 n; call 31 g int 1 30; store t 31; "))
+    head := "param x word; load 1 x; "
+    leaf := "func g 1 int; {head}ret 1; endfunc; "
+    f := lowered(loop + leaf)!
+    assert_eq(times(f, "@pith.safepoint("), 1)
+    assert_eq(times(f, "@pith.safepoint_if("), 1)
+    # each of these is short, but not all of them together
+    more := "func g 1 int; {head}{"call 2 h int 1 1; ".repeat(10)}ret 2; endfunc; func h 1 int; {head}{"add 1 1 1; ".repeat(30)}ret 1; endfunc; "
+    long := lowered(loop + more)!
+    assert_eq(times(long, "@pith.safepoint_if("), 0)
+    assert(polls(long))
 
 test "a loop that may take long polls in its passes":
     long := SUM.repeat(30)

@@ -79,6 +79,22 @@ fn reads(p: Pair!, q: Pair!, i: Int) -> Int:
     first := size(a) + size(b) + size(c) + size(d) + size(e) + size(f)
     return first + size(g) + size(h) + size(j) + size(k) + size(m) + size(n)
 
+# `reduce` hands on its starting value when there is nothing to go through
+fn starts(p: Pair!, none_left: List[Int]) -> Int:
+    a := reduce(none_left, pair(p).0, fn(so_far: Pair!, n: Int) -> Pair! => so_far)
+    b := none_left.reduce(pair(p).0, fn(so_far: Pair!, n: Int) -> Pair! => so_far)
+    c := [1, 2].reduce(p, fn(so_far: Pair!, n: Int) -> Pair! => pair(so_far).0)
+    return size(a) + size(b) + size(c)
+
+# a branch and a fallback of an own box and a borrowed one
+fn branches(p: Pair!, i: Int) -> Int:
+    a := if i % 2 == 0: load(i) else: p
+    b := if i % 2 == 0: load(i) else: pair(p).0
+    c := some(p, i % 2 == 0).unwrap_or(load(i))
+    if a.is_err:
+        return a.err.to_upper().len() + size(c)
+    return a.ok.0.len() + size(b) + size(c)
+
 # a result that is wrapped on its way into a call
 fn wraps(i: Int) -> Int:
     f := size_of
@@ -102,4 +118,4 @@ fn main():
         q := load(i + 1)
         before := size(p) + size(q)
         for round in 0..3:
-            print("{i} {reads(p, q, round)} {wraps(i + round)} {size(p) + size(q) == before}")
+            print("{i} {reads(p, q, round)} {starts(p, [])} {branches(p, round)} {wraps(i + round)} {size(p) + size(q) == before}")

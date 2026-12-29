@@ -2,7 +2,7 @@
 # task-owner/stack-closure/cascade analysis, operand pinning, and exit cleanup.
 
 from ast import Node, get_node, node_child, node_child_count, node_kind, node_value
-from checker import c_argument_widens_to_optional, c_argument_widens_to_result, c_get_expr_type, c_ident_is_shadowed_alias, c_is_interface_value_type, c_result_widening_target
+from checker import c_argument_widens_to_optional, c_argument_widens_to_result, c_get_expr_type, c_ident_is_shadowed_alias, c_is_interface_value_type, c_result_widening_target, called_declaration
 from types import get_type_info
 from return_paths import statement_always_diverges
 from ir_ast_helpers import ir_is_binding_kind
@@ -686,26 +686,39 @@ pub fn ir_runtime_opt_producer_payload_kind(idx: Int, emit_name: String, obj_typ
         return ""
     return ""
 
-# whether the result box that `idx` leaves is one that this frame alone holds. only a
-# function or a task builds a box for its caller (ir_emit_result_box_unshare). any other
-# read, of a field, an element, a tuple's part or a branch, can end in a box that a holder
-# has as well, also when the holder was a temporary: `pair(p).0` is `p`. so can what a
-# built-in method takes out of its receiver, `boxes.take(key)`, though not what one makes
-# of a String or Bytes, `body.to_string_utf8()`.
+# whether the result box that `idx` leaves is one that this frame alone holds: a function or
+# a task builds one for its caller, and `catch`, `reduce` and a branch make one of a box that
+# they were lent (ir_emit_result_box_unshare). any other read, of a field, an element or a tuple's
+# part, can end in a box that a holder has as well, also when the holder was a temporary:
+# `pair(p).0` is `p`.
 fn ir_builds_its_own_box(idx: Int) -> Bool:
     node := get_node(idx)
     if ir_expr_is_borrowed(idx):
         return false
-    if node.kind == "call" or node.kind == "await":
-        return true
-    if node.kind != "method_call" or node.children.len() == 0:
-        return false
+    if ir_is_branching_expr_kind(node.kind):
+        return ir_branch_value_nodes(idx).filter(ir_shares_its_box).is_empty()
+    return match node.kind:
+        "call" if node.children.len() == 4 and node_value(node.children[0]) == "reduce" and called_declaration(idx) < 0 => not ir_shares_its_box(ir_call_arg_expr_index(node.children[2]))
+        "call" | "await" | "catch_block" => true
+        "catch_expr" => not ir_shares_its_box(node.children[1])
+        "method_call" => ir_method_builds_its_own_box(idx, node)
+        _ => false
+
+# whether a branch, a fallback or a starting value hands on a box as it is that others can
+# hold. a borrowed one is unshared.
+fn ir_shares_its_box(idx: Int) -> Bool:
+    return not ir_expr_is_borrowed(idx) and not ir_builds_its_own_box(idx)
+
+# a built-in method can hand out what its receiver holds, `boxes.take(key)`
+fn ir_method_builds_its_own_box(idx: Int, node: Node) -> Bool:
     recv_tid := c_get_expr_type(node.children[0])
-    if recv_tid >= 0 and get_type_info(recv_tid).kind == "primitive":
-        return true
-    if ir_resolve_module_alias_method_call_name(idx).len() > 0:
-        return true
-    return ir_lookup_impl_method_for(node.children[0], ir_method_receiver_type(node), ir_plain_method_name(node.value)).len() > 0
+    recv_kind := if recv_tid >= 0: get_type_info(recv_tid).kind else: ""
+    return match recv_kind:
+        "list" if ir_plain_method_name(node.value) == "reduce" => not ir_shares_its_box(ir_method_call_arg_expr(node, 0))
+        "list" | "map" | "set" | "optional" | "channel" | "task" | "tuple" => false
+        "result" => ir_plain_method_name(node.value) != "unwrap_or" or not ir_shares_its_box(ir_method_call_arg_expr(node, 0))
+        "" => ir_resolve_module_alias_method_call_name(idx).len() > 0
+        _ => true
 
 # after prologue tracking is finalized, decide which tuple locals may cascade:
 # a known result/optional type with an rc payload to release, and every use in

@@ -190,12 +190,11 @@ byte_buffer_copy_within|-,-,-|-|-|
 bytes_read_word|b,-,-|-|-|
 bytes_index_of_from|b,b,-|-|-|
 bytes_index_of_byte_from|b,-,-|-|-|
-bytes_index_of_ascii_case_from|b,b,-|-|-|
 bytes_index_of_any_from|b,b,-|-|bytes/ops.rs|reads haystack and needle-set Bytes only; returns byte offset or -1
 bytes_count_byte_range|b,-,-,-|-|bytes/ops.rs|reads clamped Bytes range only; returns byte count
-bytes_index_of_alt_pair_from|b,b,b,-,-|-|strings/multi_search.rs|reads haystack and both needle Bytes only; returns leftmost byte offset or -1
-bytes_index_of_multi_from|b,b,-,-|-|strings/multi_search.rs|reads haystack Bytes and List[Bytes] needles only; returns leftmost byte offset or -1
-bytes_scan_json_structural|b,-,-,b|-|bytes/json_simd.rs|reads Bytes range and overwrites primitive List[Int] with structural offsets without changing any refcounts
+bytes_index_of_alt_pair_from|b,b,b,-,-|-|strings/search.rs|reads haystack and both needle Bytes only; returns leftmost byte offset or -1
+bytes_index_of_multi_from|b,b,-,-|-|strings/search.rs|reads haystack Bytes and List[Bytes] needles only; returns leftmost byte offset or -1
+bytes_scan_json_structural|b,-,-,b|-|bytes/json_scan.rs|reads Bytes range and overwrites primitive List[Int] with structural offsets without changing any refcounts
 bytes_mask_eq16|b,-,-|-|bytes/ops.rs|reads 16 bytes at off from borrowed Bytes; returns 16-bit bitmask
 pith_mask_eq16|-,-|-|bytes/ops.rs|raw pointer read of 16 bytes; no counts
 bytes_mask_any4_16|b,-,-,-,-,-|-|bytes/ops.rs|reads 16 bytes at off from borrowed Bytes; returns 16-bit bitmask
@@ -221,7 +220,6 @@ pith_cstring_lte|b,b|-|-|
 fmt_float|-,-|own|-|fresh C string (platform.rs)
 args||own|platform.rs:102|fresh string-tagged list (tag 1); each element pushed with a retain and the local count released, so the list owns one count per element
 pith_cstring_substring|b,-,-|own|strings/mod.rs:210|fresh copy, the static empty string for an empty range, null for a null s; exits on a split utf-8 character
-pith_cstring_contains|b,b|-|-|
 pith_string_split_to_list|b,b|own|strings/mod.rs:296|fresh string-tagged list; each part is fresh and its count moves into the list via pith_list_push_value_owned
 pith_string_split_exact_to_list|b,b|own|strings/mod.rs:307|fresh string-tagged list; preserves empty segments, each part moves into the list via pith_list_push_value_owned
 pith_cstring_char_at|b,-|own|strings/mod.rs:339|fresh 1-byte string, or the static empty string when out of range
@@ -258,10 +256,7 @@ pith_float_to_bits32|-|-|-|
 parse_float|b|pair:-|encoding.rs:40|ok payload is f64 bits; err payload is an owned fresh string
 pith_spawn|c|-|concurrency/task.rs:233|the task owns the closure's count and releases it when the body returns (os thread concurrency/task.rs; green green/run.rs); result is a task handle (slab id, not counted); closure 0 returns 0 with nothing taken
 pith_await|-|own|concurrency/task.rs:359|task handle not counted; the result carries the task body's count on whatever it returned and is handed to the first awaiter only (green: green/mod.rs); a second or stale await returns 0. Counted only if the task's T is a counted kind; a detached task's result is never released
-pith_cstring_index_of|b,b|-|-|
 pith_cstring_index_of_from|b,b,-|-|-|
-pith_cstring_starts_with|b,b|-|-|
-pith_cstring_ends_with|b,b|-|-|
 list_sort_copy|b|own|collections/list/sort_slice.rs:107|fresh list with the source's tag; each element pushed with pith_list_push_value, which retains when the tag is counted. An untagged source gives an untagged copy holding uncounted aliases
 list_sort_strings_copy|b|own|collections/list/sort_slice.rs:118|as list_sort_copy, then sorted as strings
 list_sort_floats_copy|b|own|-|as list_sort_copy, then sorted as f64 bits
@@ -291,9 +286,8 @@ pith_task_is_done|-|-|-|task handle is a slab id, not counted
 pith_task_detach|-|-|-|task handle not counted; a finished task's unawaited result is not released
 pith_green_maybe_yield||-|-|
 pith_cstring_last_index_of|b,b|-|-|
-pith_cstring_index_of_any|b,b|-|-|
 pith_cstring_index_of_any_from|b,b,-|-|-|
-pith_cstring_index_of_multi_from|b,b,-|-|strings/multi_search.rs|reads haystack CString and List[String] needles only; returns leftmost byte offset or -1
+pith_cstring_index_of_multi_from|b,b,-|-|strings/search.rs|reads haystack CString and List[String] needles only; returns leftmost byte offset or -1
 pith_struct_alloc|-|own|-|fresh struct, strong 1; returns 0 for num_fields <= 0
 pith_unit_variant|-|own|runtime_core/unit_variant.rs:61|a constant that counts leave alone, or a fresh struct for a tag past the table; a release is right for both
 map_insert|b,b,b|-|collections/map/ops_str.rs:21|map retains value when heap-valued, releases displaced; key copied, not retained

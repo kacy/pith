@@ -1,0 +1,182 @@
+# every search of String and of std.bytes against a loop that looks at one place after the
+# other. the texts are random, of a few different bytes, with NUL and pieces of UTF-8
+# characters. the parts have every size from 0, and searches start outside of the text too.
+
+import std.bytes as bytes
+import std.strings as strings
+from std.collections import any
+
+ROUNDS := 20000
+
+# letters in both cases and what is next to them in ASCII, and bytes with the top bit. some of
+# those differ in the bit that a letter has for its case.
+ALPHABETS := ["ab", "aAbB@`[\{zZ", "\0,\"éÉ€"]
+
+mut state := 20261229
+
+fn below(limit: Int) -> Int:
+    state = (state * 1103515245 + 12345) % 2147483648
+    return state / 65536 % limit
+
+fn random_text(size: Int, alphabet: String) -> String:
+    mut characters: List[String] := []
+    for _ in 0..size:
+        characters.push(alphabet[below(alphabet.len())])
+    return characters.join("")
+
+# the bytes from `start` up to `end`, each one as a string. a byte can be a part of a character.
+fn single_bytes(text: String, start: Int, end: Int) -> List[String]:
+    mut found: List[String] := []
+    for at in start..min(end, text.len()):
+        found.push(text[at])
+    return found
+
+fn folded(byte: Int) -> Int:
+    return if byte >= ord("A") and byte <= ord("Z"): byte + 32 else: byte
+
+fn is_at(text: String, at: Int, part: String, any_case: Bool) -> Bool:
+    if at + part.len() > text.len():
+        return false
+    for i in 0..part.len():
+        here := ord(text[at + i])
+        wanted := ord(part[i])
+        if here != wanted and not (any_case and folded(here) == folded(wanted)):
+            return false
+    return true
+
+# the first place at `start` or after it that has one of the parts. empty ones don't count.
+fn first_of(text: String, start: Int, parts: List[String], any_case: Bool) -> Int:
+    for at in max(start, 0)..text.len():
+        if any(parts, fn(part: String) => part != "" and is_at(text, at, part, any_case)):
+            return at
+    return -1
+
+fn expect(name: String, found: Int, wanted: Int, text: String, start: Int):
+    if found != wanted:
+        codes := single_bytes(text, 0, text.len()).map(fn(c: String) => "{ord(c)}").join(" ")
+        print("{name} from {start} is {found}, not {wanted}, in {codes}")
+        exit(1)
+
+fn expect_yes(name: String, found: Bool, wanted: Bool, text: String):
+    expect(name, if found: 1 else: 0, if wanted: 1 else: 0, text, 0)
+
+# texts with a part almost everywhere, which take other paths than random ones
+fn check_near_misses():
+    row := "aabaaaabaaaaaaaab"
+    almost := "aAbaaaab@aaaaaaab"
+    for ending in ["", row, almost, "aabaaaabbaaaaaaab", "AABAAAABAAAAAAACB"]:
+        text := row.repeat(40) + ending + row
+        data := bytes.from_string_utf8(text)
+        for parts in [["aabaaaabbaaaaaaab", almost], ["aabaaaabaaaaaaacb", "aab@"], ["a[b", "aabaaaabbaaaaaaab", "aAbaaaab@"], ["aabaaaab`aaaaaaab", "ab" + row + "b"]]:
+            needles := parts.map(bytes.from_string_utf8)
+            for start in [0, 5, 679, 681]:
+                pair := first_of(text, start, [parts[0], parts[1]], false)
+                expect("index_of_alt_pair_from", bytes.index_of_alt_pair_from(data, needles[0], needles[1], start), pair, text, start)
+                expect("index_of_multi_from", bytes.index_of_multi_from(data, needles, start), first_of(text, start, parts, false), text, start)
+                expect("index_of_multi_ascii_case_from", bytes.index_of_multi_ascii_case_from(data, needles, start), first_of(text, start, parts, true), text, start)
+                expect("index_of_ascii_case_from", bytes.index_of_ascii_case_from(data, needles[0], start), first_of(text, start, [parts[0]], true), text, start)
+
+# more parts than one loop looks for
+fn numbered(start: String) -> List[String]:
+    mut parts: List[String] := []
+    for i in 0..40:
+        parts.push("{start}{i}")
+    return parts
+
+# every search that takes `part` finds it at `at`, whatever the case.
+fn expect_at(text: String, part: String, others: List[String], at: Int):
+    data := bytes.from_string_utf8(text)
+    needle := bytes.from_string_utf8(part)
+    upper := bytes.from_string_utf8(part.to_upper())
+    absent := others.map(bytes.from_string_utf8)
+    expect("index_of", text.index_of(part), at, text, 0)
+    expect("index_of_ascii_case", bytes.index_of_ascii_case(data, upper), at, text, 0)
+    expect("index_of_alt_pair_from", bytes.index_of_alt_pair_from(data, absent[0], needle, 0), at, text, 0)
+    expect("index_of_alt_pair_ascii_case_from", bytes.index_of_alt_pair_ascii_case_from(data, absent[0], upper, 0), at, text, 0)
+    for count in [2, 5, absent.len()]:
+        mut parts := absent.slice(0, count)
+        parts.push(needle)
+        expect("index_of_multi_from", bytes.index_of_multi_from(data, parts, 0), at, text, 0)
+        parts[count] = upper
+        expect("index_of_multi_ascii_case_from", bytes.index_of_multi_ascii_case_from(data, parts, 0), at, text, 0)
+
+# a search that meets many places that only look like the part goes on with a window of the text
+# at a time, and one for many parts begins with small windows. the part is at each place in turn,
+# so that it is on both sides of the end of every window. when that place is odd, the one before it
+# looks like the part too.
+fn check_windows():
+    part := "abbbaabb"
+    row := "ab".repeat(2500)
+    others := numbered("abb")
+    for at in 0..row.len() - part.len():
+        text := row.substring(0, at) + part
+        expect_at(text, part, others, at)
+        if at % 16 == 0:
+            expect_at(text + row, part, others, at)
+
+# two bytes that differ in the bit that a letter has for its case are not the same when they are
+# no letters. each pair is in the middle of a part, which has its wrong byte first.
+fn check_lookalikes():
+    others := numbered("zz")
+    pairs := [["@", "`"], ["[", "\{"], ["É", "é"], ["é"[0], "㩁"[0]], ["0", chr(16)]]
+    for pair in pairs:
+        for size in 1..24:
+            side := "abcdefghijklmnopqrstuvwx".substring(0, size)
+            for wrong in 0..2:
+                start := "." + side + pair[wrong] + side.to_upper() + "."
+                part := side + pair[1 - wrong] + side
+                expect_at(start + part, part, others, start.len())
+
+# long parts are compared in pieces. what comes first differs from the part in one byte.
+fn check_long_parts():
+    others := numbered("zz")
+    for size in [17, 128, 129, 640, 641, 700]:
+        part := "x" + "ab".repeat(size).substring(0, size - 2) + "y"
+        for at in 0..size:
+            wrong := part.substring(0, at) + "c" + part.substring(at + 1, size)
+            expect_at(wrong + part, part, others, size)
+
+fn main():
+    check_near_misses()
+    check_windows()
+    check_lookalikes()
+    check_long_parts()
+    mut hits := 0
+    for round in 0..ROUNDS:
+        alphabet := ALPHABETS[round % ALPHABETS.len()]
+        text := random_text(below(if round % 4 == 0: 400 else: 50), alphabet)
+        start := below(text.len() + 6) - 3
+        mut parts: List[String] := []
+        for _ in 0..below(11):
+            # most parts are pieces of the text, so that they are often there
+            size := below(9)
+            at := below(text.len() + 1)
+            parts.push(if below(3) == 0: random_text(size, alphabet) else: single_bytes(text, at, at + size).join(""))
+        one := if parts.is_empty(): "" else: parts[0]
+        two := if parts.len() < 2: "" else: parts[1]
+        members := random_text(below(12), ALPHABETS[2])
+        each_member := single_bytes(members, 0, members.len())
+
+        place := if one == "": 0 else: first_of(text, 0, [one], false)
+        expect("index_of", text.index_of(one), place, text, 0)
+        expect_yes("contains", text.contains(one), place >= 0, text)
+        expect_yes("starts_with", text.starts_with(one), place == 0, text)
+        expect_yes("ends_with", text.ends_with(one), one.len() <= text.len() and is_at(text, text.len() - one.len(), one, false), text)
+        expect("index_of_any", text.index_of_any(members), first_of(text, 0, each_member, false), text, 0)
+        expect_yes("contains_any", strings.contains_any(text, parts), parts.contains("") or first_of(text, 0, parts, false) >= 0, text)
+
+        data := bytes.from_string_utf8(text)
+        needles := parts.map(bytes.from_string_utf8)
+        a := bytes.from_string_utf8(one)
+        b := bytes.from_string_utf8(two)
+        wanted := first_of(text, start, parts, false)
+        expect("index_of_from", bytes.index_of_from(data, a, start), first_of(text, start, [one], false), text, start)
+        expect("index_of_any_from", bytes.index_of_any_from(data, bytes.from_string_utf8(members), start), first_of(text, start, each_member, false), text, start)
+        expect("index_of_ascii_case_from", bytes.index_of_ascii_case_from(data, a, start), first_of(text, start, [one], true), text, start)
+        expect("index_of_alt_pair_from", bytes.index_of_alt_pair_from(data, a, b, start), first_of(text, start, [one, two], false), text, start)
+        expect("index_of_alt_pair_ascii_case_from", bytes.index_of_alt_pair_ascii_case_from(data, a, b, start), first_of(text, start, [one, two], true), text, start)
+        expect("index_of_multi_from", bytes.index_of_multi_from(data, needles, start), wanted, text, start)
+        expect("index_of_multi_ascii_case_from", bytes.index_of_multi_ascii_case_from(data, needles, start), first_of(text, start, parts, true), text, start)
+        if wanted >= 0:
+            hits += 1
+    print("{ROUNDS} texts, {hits} with one of the parts")

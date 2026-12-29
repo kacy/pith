@@ -375,7 +375,9 @@ test "only a struct that is filled at once skips the zeroing":
 test "a small struct comes from the thread's own blocks where that is allowed":
     largest := runtime_with({})!.number("STRUCT_POOL_MAX_FIELDS")
     for fields in [1, largest, largest + 1]:
-        stores := (0..fields).to_list().map(fn(i: Int) => "sstore 32 {i} 30; ").join("")
+        mut stores := ""
+        for i in 0..fields:
+            stores = stores + "sstore 32 {i} 30; "
         for in_place in [0, 1]:
             f := definition(emitted(making_of(fields, stores), {"inline_alloc": in_place})!, "f")!
             maker := if in_place == 1 and fields <= largest: "pith.struct_new" else: "pith_struct_alloc_unset"

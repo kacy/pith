@@ -100,18 +100,25 @@ templates](../html.md) shows how.
 
 ## Answer in JSON
 
-To add an endpoint for scripts, build a value and encode it:
+To add an endpoint for scripts, describe the answer as a struct and encode it:
 
 ```pith
 import std.json as json
 import std.net.http as http
 import std.web as web
 
+struct Status:
+    pub service: String
+    pub sites: Int
+
 fn status_json(req: web.Request) -> http.HttpResponse:
-    body := json.make_object()
-    json.object_set(body, "service", json.make_string("lookout"))
-    return http.json(200, json.encode(body))
+    body := json.encode_value(Status("lookout", 3)) catch problem:
+        return http.text(500, problem)
+    return http.json(200, body)
 ```
+
+The answer is `{"service":"lookout","sites":3}`. The fields have to be `pub`, or the
+program doesn't compile.
 
 Going the other way, `web.parse[NewSite](req)` reads a request body into a struct
 and fails if the body doesn't fit.

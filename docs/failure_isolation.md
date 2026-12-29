@@ -69,7 +69,7 @@ The error and the trace never go to the client. To turn the trace off, set
 ## Which errors are contained
 
 - An index out of range, or a missing map key
-- `.value()` on `none`
+- `.value()` on `none`, `.ok` of a failed result, and `.err` of one that didn't fail
 - Division by zero, and integer overflow
 - `substring` cutting a character in half
 - A `repeat` or a padding width too big to allocate

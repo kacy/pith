@@ -123,8 +123,9 @@ An index out of range, a missing map key or a `fail` from `main` puts the termin
 before it exits.
 
 **Important:** these don't: a division by zero, an integer overflow, `.value()` on
-`none`, a stack overflow, or a kill with `SIGKILL`. If your prompt looks broken
-afterwards and doesn't show what you type, type `reset` and press Enter.
+`none`, `.ok` of a failed result, a stack overflow, or a kill with `SIGKILL`. If your
+prompt looks broken afterwards and doesn't show what you type, type `reset` and press
+Enter.
 
 ## Build your own escape sequences
 

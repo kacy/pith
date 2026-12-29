@@ -1,0 +1,41 @@
+# `.ok` of a failed result and `.err` of one that did not fail, in functions that
+# return a result.
+#
+# the read fails the function, which has to release a result that only the read
+# had, and the locals of the function.
+import leakprobe as probe
+
+struct Box:
+    name: String
+    items: List[Int]
+
+fn box(n: Int, wanted: Bool) -> Box!:
+    if not wanted:
+        fail "no box {n}"
+    return Box("box {n}", [n, n + 1])
+
+fn name_of(n: Int, wanted: Bool) -> String!:
+    label := "label {n}"
+    return label + box(n, wanted).ok.name
+
+fn name_of_kept(n: Int, wanted: Bool) -> String!:
+    made := box(n, wanted)
+    return made.ok.name + "!"
+
+fn reason_of(n: Int, wanted: Bool) -> String!:
+    return "because " + box(n, wanted).err
+
+fn length(r: String!) -> Int:
+    return if r.is_ok: r.ok.len() else: r.err.len()
+
+fn main():
+    n := probe.rounds()
+    mut total := 0
+    mut i := 0
+    while i < n:
+        wanted := i % 2 == 0
+        total = total + length(name_of(i, wanted)) + length(name_of_kept(i, wanted)) + length(reason_of(i, wanted))
+        i = i + 1
+    if total < 0:
+        print("impossible")
+    print("{probe.peak_kb()}")

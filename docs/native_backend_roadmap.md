@@ -94,7 +94,7 @@ item:
   (sorted), tuples, and structs (through a `show()` impl when one exists or a
   synthesized `Name(field: value)` form otherwise), and the values inside them
   the same way. A field with no text, such as an enum, a guarded field, a weak
-  field, and a struct inside itself show as `...`.
+  field, and a struct that can hold the one around it show as `...`.
 - **Collection combinators.** List `.map`, `.filter`, and `.reduce`, built-in
   `.copy()`, `.pop()`, `.extend()`, `Map.get_or_insert()`, and the free
   functions in `std.collections`.

@@ -2,7 +2,7 @@
 #
 # GET /books lists the catalog, GET /books/:id reads one book, POST /books
 # decodes a typed struct from the body with web.parse, and DELETE /books/:id
-# removes one. every failure has its own status: 400 for a body that is not
+# removes one. json.encode_value writes the answers. every failure has its own status: 400 for a body that is not
 # json, 422 for a book that fails validation, 404 for an unknown id.
 #
 # handlers run on many tasks at once, so the catalog sits in a guard block
@@ -16,23 +16,18 @@ import std.web as web
 
 PORT := 18082
 
+# json.encode_value and web.parse go through the fields by name, so they have to
+# be pub.
 struct Book:
-    id: Int
-    title: String
-    author: String
-    year: Int
+    pub id: Int
+    pub title: String
+    pub author: String
+    pub year: Int
 
-impl Book:
-    fn to_json() -> Int:
-        obj := json.make_object()
-        json.object_set(obj, "id", json.make_int(self.id))
-        json.object_set(obj, "title", json.make_string(self.title))
-        json.object_set(obj, "author", json.make_string(self.author))
-        json.object_set(obj, "year", json.make_int(self.year))
-        return obj
+struct Catalog:
+    pub books: List[Book]
 
-# the shape of a POST /books body. web.parse fills the fields by name, so they
-# have to be pub.
+# the shape of a POST /books body
 struct NewBook:
     pub title: String
     pub author: String
@@ -44,6 +39,11 @@ guard catalog_mu:
 
 fn error_json(status: Int, message: String) -> http.HttpResponse:
     return http.response(status).json_body(json.of("error", message))
+
+fn answer[T](status: Int, value: T) -> http.HttpResponse:
+    body := json.encode_value(value) catch why:
+        return error_json(500, why)
+    return http.json(status, body)
 
 fn validate(book: NewBook) -> String?:
     if book.title.trim().len() == 0:
@@ -75,17 +75,14 @@ fn remove_book(id: Int) -> Bool:
     return false
 
 fn list_books(req: web.Request) -> http.HttpResponse:
-    out := json.make_array()
     locked catalog_mu:
-        for book in books:
-            json.array_push(out, book.to_json())
-    return http.json_value(200, out)
+        return answer(200, Catalog(books))
 
 fn show_book(req: web.Request) -> http.HttpResponse:
     id := parse_int(req.param("id")) catch:
         return error_json(400, "id must be a number")
     if let book = find_book(id):
-        return http.json_value(200, book.to_json())
+        return answer(200, book)
     return error_json(404, "no book {id}")
 
 fn create_book(req: web.Request) -> http.HttpResponse:
@@ -97,7 +94,7 @@ fn create_book(req: web.Request) -> http.HttpResponse:
     if let problem = validate(book):
         return error_json(422, problem)
     added := add_book(book)
-    return http.json_value(201, added.to_json()).header("Location", "/books/{added.id}")
+    return answer(201, added).header("Location", "/books/{added.id}")
 
 fn delete_book(req: web.Request) -> http.HttpResponse:
     id := parse_int(req.param("id")) catch:

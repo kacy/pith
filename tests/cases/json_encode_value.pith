@@ -176,6 +176,33 @@ fn show_limits() -> Int!:
     print(json.encode_value(listed)!)
     return 0
 
+mut closed := 0
+
+# the destructor writes a global, so it could take a value away from the encoder. none runs
+# while a value is written: the caller has a count of all of them.
+struct Session:
+    pub id: Int
+    pub tags: List[String]
+    pub children: List[Session]
+    pub by_name: Map[String, Session]
+    pub previous: Session?
+
+impl Drop for Session:
+    fn drop():
+        closed += 1
+
+fn session(id: Int) -> Session:
+    return Session(id, ["t{id}"], [], {}, none)
+
+fn show_destructors() -> Int!:
+    root := session(1)
+    root.children.push(session(2))
+    root.by_name["b"] = session(3)
+    root.previous = session(4)
+    print(json.encode_value(root)!)
+    print("closed while it is in use: {closed}")
+    return 0
+
 fn show_in_a_task() -> String:
     show_limits() catch err:
         return err
@@ -186,6 +213,8 @@ fn main() -> Int!:
     show_order()!
     show_texts()!
     show_numbers()!
+    show_destructors()!
+    print("closed after that: {closed}")
     show_limits()!
     task := spawn show_in_a_task()
     print(await task)

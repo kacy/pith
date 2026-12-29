@@ -122,6 +122,8 @@ pub fn check_borrows(facts: Facts, ir: MarkedIr) -> List[String]:
             match instruction:
                 Instruction.ReadField(field) if field.is_lasting and not writes.field_lasts(function, field) =>
                     problems.push("{function.name}: `{instruction.text()}` claims a value that may not last the call")
+                Instruction.Store(name, _) if ir.lasting_globals.contains(name) and not function.name.contains(INIT_GLOBALS) =>
+                    problems.push("{function.name}: `{instruction.text()}` sets a global that is marked as keeping its first value")
                 _ => continue
         # these take their own argument apart, which the balance rule checks
         if facts.is_helper(function.name):

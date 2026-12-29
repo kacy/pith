@@ -1,7 +1,7 @@
 use super::fast_paths::*;
 use super::instrumentation::*;
 use super::ir_values::*;
-use super::lower::{compile_ir_function, create_label_blocks, join_int_bits, ModuleCtx};
+use super::lower::{compile_ir_function, create_label_blocks, join_int_bits, Global, ModuleCtx};
 use super::module::*;
 use cranelift::prelude::*;
 use cranelift_module::{FuncId, Linkage, Module};
@@ -654,7 +654,7 @@ fn closure_call_respects_fast_paths_and_sanitizes_global_closure() {
         .declare_data("__g_cb", Linkage::Local, true, false)
         .expect("declare global");
     let mut globals = HashMap::new();
-    globals.insert("__g_cb".to_string(), g_id);
+    globals.insert("__g_cb".to_string(), Global { data: g_id, flags: MemFlags::new() });
     let lines = vec!["call 2 __g_cb int 0", "ret 2"];
     let empty_funcs = HashMap::new();
     let empty_lits = HashMap::new();

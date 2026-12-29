@@ -1471,15 +1471,19 @@ pub fn ir_value_mentions_name(value: String, name: String) -> Bool:
             return true
     return false
 
+## whether an assignment in the program sets this name, by itself or as a member of
+## something, which can be the global's module.
+pub fn ir_is_ever_assigned(name: String) -> Bool:
+    return ir_assigned_names.contains(name) or ir_assigned_field_names.contains(name)
+
 # whether a bare name reads a `mut` global, this module's or an imported one,
 # rather than a local, a parameter or a loop variable of the same spelling.
 # the name resolves the way its load does (ir_resolve_storage_name). a global
-# that no assignment in the program sets, by its own name or as a member of its
-# module, keeps its first value like one that is not `mut`.
+# that is never assigned keeps its first value like one that is not `mut`.
 pub fn ir_reads_mutable_global(name: String) -> Bool:
     if ir_loop_var_slot(name).len() > 0 or ir_name_is_func_local(name):
         return false
-    if not ir_assigned_names.contains(name) and not ir_assigned_field_names.contains(name):
+    if not ir_is_ever_assigned(name):
         return false
     sym := ir_resolve_storage_name(name)
     if ir_import_mutable_global_symbols.contains_key(sym):

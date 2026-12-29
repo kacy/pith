@@ -1,0 +1,591 @@
+# std.runtime.channel: the methods of Channel, and `select`. the compiler adds this module to a
+# program that names the type.
+#
+# the runtime makes and frees channels (`runtime/src/concurrency/channel.rs`), and lets tasks
+# and threads sleep (`runtime/src/concurrency/parking.rs`). everything else about a channel is
+# here.
+#
+# a channel with a buffer is a ring of slots, which tasks use without a lock. a send takes the
+# next position in `SENT` and a receive the next one in `RECEIVED`, each with one compare and
+# set. a slot has the position that may use it next, its turn: `n` when the value at position
+# `n` can go in, and `n + 1` when it can come out.
+#
+# whoever can't go on waits. a list for each side has the ones who wait, and the channel's lock
+# guards both lists. a waiter is told to try again once there is something for it, and goes to
+# the end of its list if another task was faster. so a wake too many does no harm, but one too
+# few does:
+#
+#   who waits             goes on the list, then looks at the ring once more
+#   who sends or receives changes the ring, then looks if anyone waits for what is there now
+#
+# each has a fence between its two steps, so that one of them sees what the other did. it isn't
+# enough to look for the other side only. when two tasks send at a time, the second can be done
+# first. it tells a receiver, which finds that the first value isn't there yet, and waits again.
+# so the one who takes the first value has to tell the next receiver of the second.
+#
+# while the buffer is empty, a value goes past it: whoever comes second finds the first on the
+# list, and hands the value over under the lock. on a channel without a buffer that is the only
+# way. it has one slot, whose turn never comes.
+#
+# `make loom-check` runs these functions side by side in every order that the memory model
+# allows (`runtime/loom_pith/models/channel.pith`). change the model with the code.
+
+extern "c":
+    fn calloc(count: Int, size: Int) -> Pointer
+    fn free(memory: Pointer)
+    fn memcpy(target: Pointer, source: Pointer, size: Int) -> Pointer
+
+extern "pith":
+    fn pith_atomic_load(word: Pointer) -> Int
+    fn pith_atomic_load_relaxed(word: Pointer) -> Int
+    fn pith_atomic_store(word: Pointer, value: Int)
+    fn pith_atomic_store_relaxed(word: Pointer, value: Int)
+    fn pith_atomic_compare_set(word: Pointer, old: Int, new: Int) -> Int
+    fn pith_atomic_add(word: Pointer, delta: Int) -> Int
+    fn pith_atomic_fence()
+    fn pith_word_lock(word: Pointer)
+    fn pith_word_unlock(word: Pointer)
+    fn pith_sleeper() -> Pointer
+    fn pith_sleep_while_zero(word: Pointer, until: Int)
+    fn pith_wake(id: Int)
+    fn pith_pause()
+    fn pith_time_nanos() -> Int
+    fn pith_channel_hold(channel: Pointer)
+    fn pith_channel_let_go(channel: Pointer)
+    fn pith_channel_drop_value(channel: Pointer, value: Int)
+    fn pith_channel_not_found(handle: Int)
+    fn pith_channel_count_close()
+
+# a channel. runtime/src/concurrency/channel.rs has the same offsets
+MAGIC := 0
+CAPACITY := 16
+MASK := 24
+LOCK := 32
+RECEIVERS := 40
+SENDERS := 48
+SENT := 64
+RECEIVED := 128
+SLOTS := 192
+CHANNEL := 0x50434841
+
+# a slot
+TURN := 0
+IN_SLOT := 8
+SLOT := 16
+
+# this bit of `SENT` says that the channel is closed
+CLOSED := -9223372036854775807 - 1
+MOST := 9223372036854775807
+
+# somebody who waits: a call of `send` or `recv`, or a select. `STATE` is WAITING, or the
+# address of the waiter that ended the wait, with TOLD added if it should try again.
+STATE := 0
+ID := 8
+# only a select has these: how many arms, and the address of the arm that received a value
+COUNT := 16
+GOT := 24
+WAITERS := 32
+
+WAITING := 0
+TOLD := 1
+
+# how often a thread looks before it goes on a list
+LOOKS := 100
+
+# a waiter is the place of a wait on one list. a select has one for each arm, and the rest one.
+# `NEXT` and `PREVIOUS` join the waiters of a list to a ring, and `NEXT` is 0 off the list.
+NEXT := 0
+PREVIOUS := 8
+OWNER := 16
+VALUE := 24
+# the rest is only there for an arm
+ON := 32
+SIDE := 40
+NUMBER := 48
+WAITER := 56
+
+fn is_channel(handle: Int) -> Bool:
+    if handle >= 4096 and bit_and(handle, 63) == 0 and (unsafe Pointer(handle).load[Int32](MAGIC)).to_int() == CHANNEL:
+        return true
+    unsafe pith_channel_not_found(handle)
+    return false
+
+# the buffer
+
+unsafe fn slot_at(channel: Pointer, position: Int) -> Pointer:
+    return channel.offset(SLOTS.wrapping_add(bit_and(position, channel.load[Int](MASK)).wrapping_mul(SLOT)))
+
+# whether a position is within what the channel holds. the ring can have more slots
+unsafe fn has_room(channel: Pointer, position: Int) -> Bool:
+    capacity := channel.load[Int](CAPACITY)
+    return capacity > channel.load[Int](MASK) or position.wrapping_sub(pith_atomic_load(channel.offset(RECEIVED))) < capacity
+
+# put a value in the buffer. false when it is full or closed
+unsafe fn enqueue(channel: Pointer, value: Int) -> Bool:
+    mut position := pith_atomic_load(channel.offset(SENT))
+    while position >= 0:
+        slot := slot_at(channel, position)
+        turn := pith_atomic_load(slot)
+        if turn < position or not has_room(channel, position):
+            return false
+        if turn == position:
+            seen := pith_atomic_compare_set(channel.offset(SENT), position, position.wrapping_add(1))
+            if seen == position:
+                pith_atomic_store_relaxed(slot.offset(IN_SLOT), value)
+                pith_atomic_store(slot, position.wrapping_add(1))
+                return true
+            position = seen
+        else:
+            position = pith_atomic_load(channel.offset(SENT))
+    return false
+
+# take the next value out of the buffer
+unsafe fn dequeue(channel: Pointer) -> Int!:
+    mut position := pith_atomic_load_relaxed(channel.offset(RECEIVED))
+    while true:
+        slot := slot_at(channel, position)
+        after := position.wrapping_add(1)
+        turn := pith_atomic_load(slot)
+        if turn == after:
+            seen := pith_atomic_compare_set(channel.offset(RECEIVED), position, after)
+            if seen == position:
+                value := pith_atomic_load_relaxed(slot.offset(IN_SLOT))
+                pith_atomic_store(slot, after.wrapping_add(channel.load[Int](MASK)))
+                return value
+            position = seen
+        else:
+            if turn < after:
+                sent := pith_atomic_load(channel.offset(SENT))
+                if sent >= 0 or bit_and(sent, MOST) == position:
+                    fail ""
+                # a send that came before the close has the slot, and is about to fill it
+                pith_pause()
+            position = pith_atomic_load_relaxed(channel.offset(RECEIVED))
+    fail ""
+
+# the lists. whoever calls one of these has the lock
+
+unsafe fn join_waiters(waiter: Pointer, next: Pointer):
+    waiter.store[Int](next.address(), NEXT)
+    next.store[Int](waiter.address(), PREVIOUS)
+
+unsafe fn push(list: Pointer, waiter: Pointer):
+    first := Pointer(pith_atomic_load_relaxed(list))
+    if first.is_null():
+        join_waiters(waiter, waiter)
+        pith_atomic_store_relaxed(list, waiter.address())
+    else:
+        join_waiters(Pointer(first.load[Int](PREVIOUS)), waiter)
+        join_waiters(waiter, first)
+
+unsafe fn remove(list: Pointer, waiter: Pointer):
+    next := waiter.load[Int](NEXT)
+    if next == waiter.address():
+        pith_atomic_store_relaxed(list, 0)
+    else:
+        join_waiters(Pointer(waiter.load[Int](PREVIOUS)), Pointer(next))
+        if pith_atomic_load_relaxed(list) == waiter.address():
+            pith_atomic_store_relaxed(list, next)
+    waiter.store[Int](0, NEXT)
+
+# end the wait of a waiter that was just taken off its list. false when that is a select whose
+# wait has ended on another channel. a call of `send` or `recv` can return as soon as its
+# state changes, so nothing here looks at the waiter after that.
+unsafe fn end(waiter: Pointer, how: Int) -> Bool:
+    owner := Pointer(waiter.load[Int](OWNER))
+    id := owner.load[Int](ID)
+    if pith_atomic_compare_set(owner, WAITING, waiter.address().wrapping_add(how)) != WAITING:
+        return false
+    pith_wake(id)
+    return true
+
+unsafe fn tell_first(list: Pointer):
+    mut is_told := false
+    while not is_told and pith_atomic_load_relaxed(list) != 0:
+        waiter := Pointer(pith_atomic_load_relaxed(list))
+        remove(list, waiter)
+        is_told = end(waiter, TOLD)
+
+unsafe fn tell_all(list: Pointer):
+    while pith_atomic_load_relaxed(list) != 0:
+        tell_first(list)
+
+# whether the buffer has a value for RECEIVERS, or a free slot for SENDERS
+unsafe fn has_some_for(channel: Pointer, side: Int) -> Bool:
+    if side == RECEIVERS:
+        received := pith_atomic_load_relaxed(channel.offset(RECEIVED))
+        return pith_atomic_load(slot_at(channel, received)) > received
+    sent := pith_atomic_load(channel.offset(SENT))
+    return sent >= 0 and pith_atomic_load(slot_at(channel, sent)) >= sent and has_room(channel, sent)
+
+# after a change of the buffer: whether anyone waits, and `tell_next` has to be called. this
+# is apart from it because it's part of every send and receive.
+unsafe fn has_waiters(channel: Pointer) -> Bool:
+    # as in `wait_on`
+    pith_atomic_fence()
+    return pith_atomic_load_relaxed(channel.offset(RECEIVERS)) != 0 or pith_atomic_load_relaxed(channel.offset(SENDERS)) != 0
+
+# tell the one on each side who has waited longest for what is there now
+unsafe fn tell_next(channel: Pointer):
+    pith_word_lock(channel.offset(LOCK))
+    if has_some_for(channel, RECEIVERS):
+        tell_first(channel.offset(RECEIVERS))
+    if has_some_for(channel, SENDERS):
+        tell_first(channel.offset(SENDERS))
+    pith_word_unlock(channel.offset(LOCK))
+
+# while the buffer is empty, hand a value to the first who waits to receive, or take the one of
+# the first who waits to send. fails when there is nobody, or a value in the buffer
+unsafe fn trade(channel: Pointer, side: Int, value: Int) -> Int!:
+    list := channel.offset(side)
+    pith_word_lock(channel.offset(LOCK))
+    mut offered := 0
+    mut is_done := false
+    while not is_done and pith_atomic_load_relaxed(list) != 0 and is_empty(channel):
+        waiter := Pointer(pith_atomic_load_relaxed(list))
+        remove(list, waiter)
+        offered = waiter.load[Int](VALUE)
+        if side == RECEIVERS:
+            waiter.store[Int](value, VALUE)
+        is_done = end(waiter, 0)
+    pith_word_unlock(channel.offset(LOCK))
+    if not is_done:
+        fail ""
+    return offered
+
+# hand a value to somebody who waits to receive, past the buffer
+unsafe fn hand_over(channel: Pointer, value: Int) -> Bool:
+    _nothing := trade(channel, RECEIVERS, value) catch:
+        return false
+    return true
+
+# send a value if that needs no wait
+unsafe fn put(channel: Pointer, value: Int) -> Bool:
+    if pith_atomic_load_relaxed(channel.offset(RECEIVERS)) != 0 and hand_over(channel, value):
+        return true
+    if not enqueue(channel, value):
+        return false
+    if has_waiters(channel):
+        tell_next(channel)
+    return true
+
+# receive a value if that needs no wait
+unsafe fn take(channel: Pointer) -> Int!:
+    value := dequeue(channel) catch:
+        if pith_atomic_load_relaxed(channel.offset(SENDERS)) == 0:
+            fail ""
+        return trade(channel, SENDERS, 0)!
+    if has_waiters(channel):
+        tell_next(channel)
+    return value
+
+unsafe fn is_shut(channel: Pointer) -> Bool:
+    return pith_atomic_load(channel.offset(SENT)) < 0
+
+unsafe fn is_empty(channel: Pointer) -> Bool:
+    return pith_atomic_load(channel.offset(SENT)) == pith_atomic_load(channel.offset(RECEIVED))
+
+# waiting
+
+unsafe fn is_thread(owner: Pointer) -> Bool:
+    return bit_and(owner.load[Int](ID), 1) == 0
+
+# whether somebody waits on the other side whom this owner could trade with
+unsafe fn can_trade(channel: Pointer, side: Int, owner: Int) -> Bool:
+    first := pith_atomic_load_relaxed(channel.offset(RECEIVERS + SENDERS - side))
+    if first == 0 or not is_empty(channel):
+        return false
+    mut waiter := Pointer(first)
+    while true:
+        other := waiter.load[Int](OWNER)
+        if other != owner and pith_atomic_load_relaxed(Pointer(other)) == WAITING:
+            return true
+        waiter = Pointer(waiter.load[Int](NEXT))
+        if waiter.address() == first:
+            return false
+    return false
+
+# put a waiter on a list. false when it should try again instead
+unsafe fn wait_on(channel: Pointer, side: Int, waiter: Pointer) -> Bool:
+    pith_word_lock(channel.offset(LOCK))
+    push(channel.offset(side), waiter)
+    # as in `has_waiters`: either this sees the change, or who made it sees the waiter
+    pith_atomic_fence()
+    must_wait := not is_shut(channel) and not has_some_for(channel, side) and not can_trade(channel, side, waiter.load[Int](OWNER))
+    if not must_wait:
+        remove(channel.offset(side), waiter)
+    pith_word_unlock(channel.offset(LOCK))
+    return must_wait
+
+# wait for the channel as one that is not a select. true when somebody has traded with it, and
+# false when it should try again
+unsafe fn wait(channel: Pointer, side: Int, value: Int, owner: Pointer) -> Bool:
+    waiter := owner.offset(WAITERS)
+    waiter.store[Int](owner.address(), OWNER)
+    waiter.store[Int](value, VALUE)
+    pith_atomic_store_relaxed(owner, WAITING)
+    if not wait_on(channel, side, waiter):
+        return false
+    pith_sleep_while_zero(owner, MOST)
+    if is_thread(owner):
+        # a thread's id is no longer good once the thread has ended, so wait until the wake,
+        # which is under the lock, is over
+        pith_word_lock(channel.offset(LOCK))
+        pith_word_unlock(channel.offset(LOCK))
+    return pith_atomic_load_relaxed(owner) == waiter.address()
+
+# whether there is something for this side before long. a thread looks for a while, because a
+# sleep takes it much longer. a task lets another one run instead.
+unsafe fn is_soon(channel: Pointer, side: Int, owner: Pointer) -> Bool:
+    if not is_thread(owner) or channel.load[Int](CAPACITY) == 0:
+        return false
+    for _look in 0..LOOKS:
+        if has_some_for(channel, side):
+            return true
+    return false
+
+unsafe fn wait_to_send(channel: Pointer, value: Int) -> Bool:
+    pith_channel_hold(channel)
+    owner := pith_sleeper()
+    mut is_sent := false
+    while not is_sent and not is_shut(channel):
+        must_wait := not is_soon(channel, SENDERS, owner)
+        is_sent = must_wait and wait(channel, SENDERS, value, owner) or put(channel, value)
+    pith_channel_let_go(channel)
+    return is_sent
+
+unsafe fn wait_to_receive(channel: Pointer) -> Int!:
+    pith_channel_hold(channel)
+    owner := pith_sleeper()
+    mut has_ended := false
+    while not has_ended:
+        # nothing is sent after a close, so what is left then is there now
+        has_ended = is_shut(channel)
+        must_wait := not has_ended and not is_soon(channel, RECEIVERS, owner)
+        if must_wait and wait(channel, RECEIVERS, 0, owner):
+            value := owner.load[Int](WAITERS + VALUE)
+            pith_channel_let_go(channel)
+            return value
+        value := take(channel) catch:
+            continue
+        pith_channel_let_go(channel)
+        return value
+    pith_channel_let_go(channel)
+    fail ""
+
+## `Channel.send`: send a value, once there is room for it, or once somebody receives it when the
+## channel has no buffer. false when the channel is closed, and the value is still the caller's
+## then.
+pub fn channel_send(handle: Int, value: Int) -> Bool:
+    if not is_channel(handle):
+        return false
+    unsafe:
+        channel := Pointer(handle)
+        return put(channel, value) or wait_to_send(channel, value)
+
+## `Channel.try_send`: the same if that needs no wait, and false otherwise.
+pub fn channel_try_send(handle: Int, value: Int) -> Bool:
+    return unsafe is_channel(handle) and put(Pointer(handle), value)
+
+## `Channel.recv` for a caller that takes the optional apart: fails when the channel is closed
+## and empty.
+pub fn channel_recv_pair(handle: Int) -> Int!:
+    if not is_channel(handle):
+        fail ""
+    unsafe:
+        channel := Pointer(handle)
+        return take(channel) catch wait_to_receive(channel)!
+
+## `Channel.recv`: the next value, once there is one.
+pub fn channel_recv(handle: Int) -> Int?:
+    value := channel_recv_pair(handle) catch:
+        return none
+    return value
+
+## `Channel.try_recv` for a caller that takes the optional apart: fails when there is no value.
+pub fn channel_try_recv_pair(handle: Int) -> Int!:
+    if not is_channel(handle):
+        fail ""
+    return unsafe take(Pointer(handle))!
+
+## `Channel.try_recv`: the next value, if there is one.
+pub fn channel_try_recv(handle: Int) -> Int?:
+    value := channel_try_recv_pair(handle) catch:
+        return none
+    return value
+
+## `Channel.close`: let nothing more in, and end every wait. false when it was closed before.
+pub fn channel_close(handle: Int) -> Bool:
+    if not is_channel(handle):
+        return false
+    unsafe:
+        channel := Pointer(handle)
+        pith_word_lock(channel.offset(LOCK))
+        is_open := not is_shut(channel)
+        if is_open:
+            # who sends changes this word without the lock, so add to it
+            pith_atomic_add(channel.offset(SENT), CLOSED)
+            tell_all(channel.offset(RECEIVERS))
+            tell_all(channel.offset(SENDERS))
+            pith_channel_count_close()
+        pith_word_unlock(channel.offset(LOCK))
+        return is_open
+
+## `Channel.is_closed`: whether `close` was called.
+pub fn channel_is_closed(handle: Int) -> Bool:
+    return unsafe not is_channel(handle) or is_shut(Pointer(handle))
+
+## `Channel.len`: how many values are in the channel. without a buffer, a value whose sender
+## waits is as good as there.
+pub fn channel_len(handle: Int) -> Int:
+    if not is_channel(handle):
+        return 0
+    unsafe:
+        channel := Pointer(handle)
+        if channel.load[Int](CAPACITY) == 0:
+            return if pith_atomic_load(channel.offset(SENDERS)) == 0: 0 else: 1
+        sent := bit_and(pith_atomic_load(channel.offset(SENT)), MOST)
+        return max(sent - pith_atomic_load(channel.offset(RECEIVED)), 0)
+
+## `Channel.cap`: how many values the channel can hold.
+pub fn channel_cap(handle: Int) -> Int:
+    return if is_channel(handle): unsafe Pointer(handle).load[Int](CAPACITY) else: 0
+
+# select
+
+# where the next select starts to look, so that arms that are ready take turns
+START := unsafe calloc(1, 8)
+
+unsafe fn arm_at(owner: Pointer, index: Int) -> Pointer:
+    return owner.offset(WAITERS + index * WAITER)
+
+## a select for up to this many arms. add the arms, call `select_wait`, and then
+## `select_received` or `select_end`.
+pub fn select_new(arms: Int) -> Int:
+    return (unsafe calloc(1, WAITERS + arms * WAITER)).address()
+
+# add an arm. a handle that is no channel never goes on, so it needs none
+fn add_arm(waiting: Int, number: Int, side: Int, handle: Int, value: Int):
+    if is_channel(handle):
+        unsafe:
+            owner := Pointer(waiting)
+            count := owner.load[Int](COUNT)
+            owner.store[Int](count + 1, COUNT)
+            # in the order of the channels' addresses, see `wait_for_arm`
+            mut index := count
+            while index > 0 and arm_at(owner, index - 1).load[Int](ON) > handle:
+                memcpy(arm_at(owner, index), arm_at(owner, index - 1), WAITER)
+                index -= 1
+            arm := arm_at(owner, index)
+            arm.store[Int](waiting, OWNER)
+            arm.store[Int](value, VALUE)
+            arm.store[Int](handle, ON)
+            arm.store[Int](side, SIDE)
+            arm.store[Int](number, NUMBER)
+
+## add an arm that receives. the select takes over the caller's count of the channel.
+pub fn select_recv(waiting: Int, number: Int, channel: Int):
+    add_arm(waiting, number, RECEIVERS, channel, 0)
+
+## add an arm that sends. the select takes over the counts of the channel and the value.
+pub fn select_send(waiting: Int, number: Int, channel: Int, value: Int):
+    add_arm(waiting, number, SENDERS, channel, value)
+
+# go on with an arm if that needs no wait
+unsafe fn try_arm(owner: Pointer, arm: Pointer) -> Bool:
+    channel := Pointer(arm.load[Int](ON))
+    # nothing is sent after a close, so look at this first
+    is_closed := is_shut(channel)
+    if arm.load[Int](SIDE) == SENDERS:
+        return not is_closed and put(channel, arm.load[Int](VALUE))
+    value := take(channel) catch:
+        return is_closed
+    arm.store[Int](value, VALUE)
+    owner.store[Int](arm.address(), GOT)
+    return true
+
+# the address of the arm that went on, or 0
+unsafe fn try_arms(owner: Pointer) -> Int:
+    count := owner.load[Int](COUNT)
+    start := if count > 1: pith_atomic_add(START, 1) else: 0
+    for step in 0..count:
+        arm := arm_at(owner, start.wrapping_add(step) % count)
+        if try_arm(owner, arm):
+            return arm.address()
+    return 0
+
+# wait until another task has traded with an arm, or until one can go on. the answer is as for
+# `try_arms`, with 0 when the time is up.
+#
+# two selects that meet on a channel without a buffer can't both wait for the other to try. so
+# the one that comes second leaves its lists and tries again, which ends the wait of the first.
+# all of them take their channels in the order of the addresses, or two could keep leaving
+# because of each other.
+unsafe fn wait_for_arm(owner: Pointer, until: Int) -> Int:
+    owner.store[Int](pith_sleeper().load[Int](ID), ID)
+    count := owner.load[Int](COUNT)
+    while true:
+        pith_atomic_store_relaxed(owner, WAITING)
+        mut must_wait := true
+        for index in 0..count:
+            arm := arm_at(owner, index)
+            (channel, side) := (Pointer(arm.load[Int](ON)), arm.load[Int](SIDE))
+            # an arm that sends to a closed channel never goes on
+            if must_wait and (side == RECEIVERS or not is_shut(channel)):
+                must_wait = wait_on(channel, side, arm)
+        if must_wait:
+            pith_sleep_while_zero(owner, until)
+        for index in 0..count:
+            leave(arm_at(owner, index))
+        # nobody has an arm of it any more, so this is how the wait has ended
+        state := pith_atomic_load_relaxed(owner)
+        if state != WAITING and bit_and(state, TOLD) == 0:
+            owner.store[Int](state, GOT)
+            return state
+        picked := try_arms(owner)
+        if state != WAITING and state - TOLD != picked:
+            # it was told of something, and went on with another arm. so tell the next
+            tell_next(Pointer(Pointer(state - TOLD).load[Int](ON)))
+        if picked != 0 or pith_time_nanos() >= until:
+            return picked
+    return 0
+
+unsafe fn leave(arm: Pointer):
+    channel := Pointer(arm.load[Int](ON))
+    pith_word_lock(channel.offset(LOCK))
+    if arm.load[Int](NEXT) != 0:
+        remove(channel.offset(arm.load[Int](SIDE)), arm)
+    pith_word_unlock(channel.offset(LOCK))
+
+## go on with one arm, and return its number, or -1 when none could within `most_ms`. the
+## select only looks for 0 or less, and has no limit for the largest number. it gives back the
+## counts that it took over, except the one of a value that it sent.
+pub fn select_wait(waiting: Int, most_ms: Int) -> Int:
+    unsafe:
+        owner := Pointer(waiting)
+        mut picked := try_arms(owner)
+        if picked == 0 and most_ms > 0:
+            limit := pith_time_nanos() + min(most_ms, MOST / 2000000) * 1000000
+            picked = wait_for_arm(owner, if most_ms == MOST: MOST else: limit)
+        mut number := -1
+        for index in 0..owner.load[Int](COUNT):
+            arm := arm_at(owner, index)
+            channel := Pointer(arm.load[Int](ON))
+            if arm.address() == picked:
+                number = arm.load[Int](NUMBER)
+            elif arm.load[Int](SIDE) == SENDERS:
+                pith_channel_drop_value(channel, arm.load[Int](VALUE))
+            pith_channel_let_go(channel)
+        return number
+
+## end a select whose arm received, and return what it received.
+pub fn select_received(waiting: Int) -> Int?:
+    unsafe:
+        arm := Pointer(Pointer(waiting).load[Int](GOT))
+        value := if arm.is_null(): 0 else: arm.load[Int](VALUE)
+        free(Pointer(waiting))
+        return if arm.is_null(): none else: value
+
+## end a select that went on with any other arm.
+pub fn select_end(waiting: Int):
+    unsafe free(Pointer(waiting))

@@ -158,6 +158,6 @@ mod tests {
             let clif = inlined(symbol, params, has_result);
             assert!(clif.contains(instruction) && !clif.contains("call "), "{symbol}: {clif}");
         }
-        assert!(inlined("pith_channel_len", 1, true).contains("call "));
+        assert!(inlined("pith_sleeper", 0, true).contains("call "));
     }
 }

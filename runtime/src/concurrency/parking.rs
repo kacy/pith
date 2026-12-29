@@ -22,6 +22,7 @@ use crate::sync::{self, fence, AtomicBool, AtomicUsize, Mutex};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::thread::{self, Thread};
+use std::time::{Duration, Instant};
 
 /// who sleeps, and how to wake them.
 pub(crate) enum Sleeper {
@@ -183,4 +184,111 @@ pub(crate) fn wake_one(word: &AtomicI64, wake_task: fn(usize)) {
 /// wake all that wait.
 pub(crate) fn wake_all(word: &AtomicI64) {
     queue_of(address(word)).wake_all(address(word), |sleeper| sleeper.wake(green::wake));
+}
+
+// --- a wait without a queue here ---
+//
+// `std.runtime.channel` has lists of its own, with the ids of those who wait. whoever ends a
+// wait writes the word that the one who waits sleeps on, and wakes it.
+
+/// the words that a task or a thread leaves for whoever ends its wait. the second is its id for
+/// `pith_wake`, and the caller has the others.
+#[repr(align(64))]
+#[derive(Default)]
+pub struct SleeperWords([AtomicI64; 8]);
+
+/// how often a thread looks at its word before it sleeps.
+const THREAD_SPINS: u32 = 64;
+
+thread_local! {
+    static THREAD: (Thread, SleeperWords) = (thread::current(), SleeperWords::default());
+}
+
+/// the words of the running thread, and its id. no task calls this, so the addresses stay right,
+/// and it isn't inlined (see the accessors in `green`).
+#[inline(never)]
+fn thread_words() -> (*const SleeperWords, i64) {
+    THREAD.with(|(thread, words)| (words as *const SleeperWords, thread as *const Thread as i64))
+}
+
+/// the `SleeperWords` of the running task or thread, for one wait at a time. they stay there as
+/// long as the task or the thread does. an id is odd for a task, and always good: at worst, the
+/// wake of a task that has ended wakes the next one with its id, which looks and sleeps again.
+/// the id of a thread is only good while the thread is there.
+#[no_mangle]
+pub extern "C" fn pith_sleeper() -> *const SleeperWords {
+    let (words, id) = match green::current_task().and_then(|task| Some((task, green::sleeper_words(task)?))) {
+        Some((task, words)) => (words as *const SleeperWords, task as i64 * 2 + 1),
+        None => thread_words(),
+    };
+    // SAFETY: as above, the words are there while the caller runs.
+    unsafe { &*words }.0[1].store(id, Ordering::Relaxed);
+    words
+}
+
+/// how long it is until `pith_time_nanos` gets to a time, or none when it is past that. the
+/// largest number never comes.
+fn time_until(end: i64) -> Option<Duration> {
+    if end == i64::MAX {
+        return Some(Duration::MAX);
+    }
+    u64::try_from(end - crate::platform::pith_time_nanos()).ok().map(Duration::from_nanos)
+}
+
+/// sleep while a word is 0, or until `pith_time_nanos` gets to this time. whoever changes the
+/// word calls `pith_wake` afterwards.
+///
+/// # Safety
+/// `word` must be the address of 8 bytes that stay allocated, at a multiple of 8.
+#[no_mangle]
+pub unsafe extern "C" fn pith_sleep_while_zero(word: *const AtomicI64, end: i64) {
+    // SAFETY: the caller's, as above.
+    let must_sleep = || unsafe { &*word }.load(Ordering::Acquire) == 0;
+    // read once, before the sleep: a task can wake up on another thread
+    if let Some(task) = green::current_task() {
+        while must_sleep() {
+            match time_until(end) {
+                None => return,
+                Some(Duration::MAX) => green::park_current(task),
+                Some(left) => crate::netpoll::park_until(Instant::now() + left, task),
+            }
+        }
+        return;
+    }
+    // the other side is often about to answer, and a sleep takes a thread longer
+    for _ in 0..THREAD_SPINS {
+        if !must_sleep() {
+            return;
+        }
+        std::hint::spin_loop();
+    }
+    let _native = crate::cycle::native_bracket();
+    while must_sleep() {
+        match time_until(end) {
+            None => return,
+            Some(left) => thread::park_timeout(left),
+        }
+    }
+}
+
+/// end the `pith_sleep_while_zero` of the one with this id, which looks at its word again.
+///
+/// # Safety
+/// `id` must be from `pith_sleeper`. if it is a thread's, the thread must not end before the
+/// call does.
+#[no_mangle]
+pub unsafe extern "C" fn pith_wake(id: i64) {
+    green::note_channel_wake();
+    if id & 1 != 0 {
+        green::wake((id >> 1) as usize);
+    } else {
+        // SAFETY: the caller's, as above.
+        unsafe { &*(id as *const Thread) }.unpark();
+    }
+}
+
+/// give way to another thread, which is about to write what the caller waits for.
+#[no_mangle]
+pub extern "C" fn pith_pause() {
+    thread::yield_now();
 }

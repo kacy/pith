@@ -2,7 +2,7 @@
 
 import std.collections as collections
 from domain import BORROWED, COUNTED_READ, EMPTIED, NONE_IS_NULL, NULL, NullTest, OWNED, PLAIN, RESULT_SHELL, ReadFrom, SHARED_SHELL, SHELL, STACK_CLOSURE, STACK_SHELL, State, Tag, TagTest, UNKNOWN, Undecided, is_object, object_of
-from facts import RETAINS, Ownership, ResultValue, has_count, is_emitted_release, is_emitted_unshare, is_scalar, is_stack_cascade, never_returns
+from facts import BUILTINS_CONSUME, RETAINS, Ownership, ResultValue, has_count, is_emitted_release, is_emitted_unshare, is_scalar, is_stack_cascade, never_returns
 from function_check import FunctionCheck, SlotClass
 from ir import Call, FieldRead, Instruction
 
@@ -11,11 +11,11 @@ pub NOT_DEFINED := "a call of a function that nothing defines"
 
 ## calls that keep the count of an argument only when they succeed, which their
 ## result says.
-CONDITIONAL_TAKES := {"pith_channel_send", "pith_channel_try_send", "pith_list_set_value_owned_checked"}
+CONDITIONAL_TAKES := {"channel_send", "channel_try_send", "pith_list_set_value_owned_checked"}
 
 ## calls that hand back an optional without a shell when nothing came.
 OPTIONAL_RESULTS := {
-    "pith_channel_recv", "pith_channel_try_recv", "pith_select_received", "pith_list_pop_opt", "map_pop_opt", "map_pop_ikey_opt", "map_pop_bkey_opt"
+    "channel_recv", "channel_try_recv", "select_received", "pith_list_pop_opt", "map_pop_opt", "map_pop_ikey_opt", "map_pop_bkey_opt"
 }
 
 ## the instructions of one block, as they change its state.
@@ -450,10 +450,12 @@ impl Transfer:
         if let ownership = self.runtime_ownership(call.callee)!:
             self.note_weak_counts(call)
             if call.callee != "pith_closure_set_env_rc" or self.capture(call.arguments):
-                self.consume(call, ownership)!
+                self.consume(call, ownership.consumed)!
             return self.runtime_result(call, ownership.result)
         if call.kind == "unknown" and self.check.ir.constant_functions.contains(call.callee):
             return PLAIN
+        if let consumed = BUILTINS_CONSUME.get(call.callee):
+            self.consume(call, consumed)!
         return self.owned_result(call)
 
     fn owned_result(call: Call) -> String:
@@ -476,9 +478,9 @@ impl Transfer:
                 "pith_struct_weak_store_field" if call.arguments.len() > 2 => self.spend_weak(call.arguments[2], "pith_struct_weak_store_field stores")
                 _ => return
 
-    ## give up the counts of the arguments that a runtime call takes over.
-    fn consume(call: Call, ownership: Ownership) -> Int!Undecided:
-        for index in ownership.consumed:
+    ## give up the counts of the arguments that a call takes over.
+    fn consume(call: Call, consumed: List[Int]) -> Int!Undecided:
+        for index in consumed:
             if let argument = call.arguments.get(index):
                 self.take(argument, call.callee)!
                 if CONDITIONAL_TAKES.contains(call.callee):
@@ -512,10 +514,10 @@ impl Transfer:
         if call.kind == "unknown":
             fail Undecided.Because(MEETS_UNKNOWN)
         is_counted := has_count(call.kind)
-        is_receive := call.callee == "pith_channel_recv_pair" or call.callee == "pith_channel_try_recv_pair"
+        is_receive := call.callee == "channel_recv_pair" or call.callee == "channel_try_recv_pair"
         mut is_borrowed := false
         if let ownership = self.runtime_ownership(call.callee)!:
-            self.consume(call, ownership)!
+            self.consume(call, ownership.consumed)!
             is_borrowed = ownership.is_borrowed()
         self.set(flag, PLAIN)
         has_plain_error := is_scalar(self.payload_kind(call.result, "unknown", "err"))

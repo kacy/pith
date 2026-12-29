@@ -152,6 +152,50 @@ include a list with an awaited value
 without mark kind 2 int
 > undecided one: a value of unknown kind meets a count, at `call 5 pith_list_of list 10 3 4 4 2 4 4 4 4 4 4`
 
+# --- the builtins that take over a count
+
+define a send that can fail
+func channel_send 2 bool; param channel; param value; iconst 1 1; ret 1; endfunc
+func f 2 void; param ch; param text; load 1 ch; load 2 text; call 3 pith_cstring_retain void 1 2; call 4 channel_send bool 2 1 2; brif 4 L2 L1
+label L1; call 5 pith_cstring_release void 1 2; jmp L2
+label L2; iconst 99 0; ret 99; mark kind ch channel; mark kind text string; endfunc
+
+== a send takes over the count of its value, unless it fails
+include a send that can fail
+
+== a value that is sent without a count
+include a send that can fail
+without call 3 pith_cstring_retain void 1 2
+> f: channel_send gives up a count it doesn't hold (register 2)
+> f: gives up 1 count(s) more than it took, on `@text`
+> f: pith_cstring_release gives up a count it doesn't hold (register 2)
+
+== a send that fails gives nothing up
+include a send that can fail
+without call 5 pith_cstring_release void 1 2
+> f: paths reach L2 holding 0 and 1 count(s) of `@text`
+
+define a select that sends
+func select_send 4 void; param waiting; param number; param channel; param value; iconst 1 0; ret 1; endfunc
+func f 3 void; param waiting; param ch; param text; load 1 waiting; iconst 2 0; load 3 ch; load 4 text
+call 5 pith_channel_retain void 1 3; call 6 pith_cstring_retain void 1 4; call 7 select_send void 4 1 2 3 4
+iconst 99 0; ret 99; mark kind waiting int; mark kind ch channel; mark kind text string; endfunc
+
+== a select takes over the counts of its channel and its value
+include a select that sends
+
+== a select that gets a channel without a count
+include a select that sends
+without call 5 pith_channel_retain void 1 3
+> f: gives up 1 count(s) more than it took, on `@ch`
+> f: select_send gives up a count it doesn't hold (register 3)
+
+== a select that gets a value without a count
+include a select that sends
+without call 6 pith_cstring_retain void 1 4
+> f: gives up 1 count(s) more than it took, on `@text`
+> f: select_send gives up a count it doesn't hold (register 4)
+
 # --- a function that can't be part of a program
 
 == nothing is said of a function that calls one which nothing defines

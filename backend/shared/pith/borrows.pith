@@ -14,7 +14,7 @@
 # whole takes it away. the same goes for a copy that a loop made for itself.
 
 from blocks import Block, blocks_of
-from facts import INIT_GLOBALS, RETAINS, Facts, Ownership, ResultValue, is_copying, is_scalar
+from facts import BUILTINS_CONSUME, INIT_GLOBALS, RETAINS, Facts, Ownership, ResultValue, is_copying, is_scalar
 from ir import Call, Instruction
 from marked_ir import Function, MarkedIr, makes_plain, operands
 from writes import FIELD, KnownFunction, LIST, MAP, Writes, find_writes
@@ -413,6 +413,12 @@ impl Walk:
         else:
             self.state[register] = self.inside(into, place)
 
+    ## give up a count of each argument that a call takes over. the first argument has it then.
+    fn give_all(arguments: List[String], consumed: List[Int]):
+        for index in consumed:
+            if index < arguments.len():
+                self.give(arguments[index], arguments[0], LIST + MAP)
+
     ## a call of a function in the module, or of one that isn't known.
     fn call_program(read: List[String]):
         places := self.module.writes.places_at(self.known, self.at)
@@ -429,6 +435,7 @@ impl Walk:
         is_release := facts.is_release(callee)
         if self.module.writes.is_defined(callee) and not is_release:
             self.call_program(arguments)
+            self.give_all(arguments, BUILTINS_CONSUME.get(callee).unwrap_or([]))
             return
         # these leave the old value to whoever read it
         if arguments.len() > 1 and callee.starts_with("pith_tls_set"):
@@ -451,9 +458,7 @@ impl Walk:
         if is_release:
             return
         if let ownership = facts.runtime.get(callee):
-            for index in ownership.consumed:
-                if index < arguments.len():
-                    self.give(arguments[index], arguments[0], LIST + MAP)
+            self.give_all(arguments, ownership.consumed)
             if not self.plain.contains(call.result):
                 if let view = self.result_of(call, ownership):
                     self.state[call.result] = view

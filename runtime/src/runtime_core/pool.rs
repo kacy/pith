@@ -375,8 +375,8 @@ pub(super) fn struct_pool_enabled() -> bool {
 /// a task-per-thread benchmark, a quarter of the run, with glibc consolidating
 /// on every one of the burst frees), and the next task then rebuilt the same
 /// pool from empty. An adopted slot arrives pre-grown and pre-filled, so a
-/// task's first allocation is a reuse. `concurrency/channel/` and `cycle/` keep their
-/// per-thread slots the same way for the same reasons.
+/// task's first allocation is a reuse. `cycle/` keeps its per-thread slots the same way for
+/// the same reasons.
 pub(super) struct PoolSlot {
     /// Intrusive singly-linked freelist heads indexed by `total_size / 8`.
     struct_heads: [*mut u8; STRUCT_POOL_BUCKETS],

@@ -39,11 +39,10 @@ fn try_change(state: &AtomicI64, from: i64, to: i64) -> bool {
         .is_ok()
 }
 
-/// the caller may only borrow the handle, so it takes a count before it sleeps
-/// (see `sync_handle`).
+/// calls `before_sleep` each time before it waits.
 #[cold]
 #[inline(never)]
-fn lock_contended(state: &AtomicI64, block: &BlockCount) {
+fn lock_contended(state: &AtomicI64, before_sleep: impl Fn()) {
     // with one worker, a holder that is a task can't run while this task spins
     let can_spin = green::num_workers() > 1 || green::current_task().is_none();
     let mut taken = LOCKED;
@@ -59,7 +58,7 @@ fn lock_contended(state: &AtomicI64, block: &BlockCount) {
         if state.swap(CONTENDED, Ordering::Acquire) == FREE {
             return;
         }
-        block.take();
+        before_sleep();
         let waited = taken == CONTENDED;
         parking::wait(state, waited, |value| value == CONTENDED);
         taken = CONTENDED;
@@ -82,11 +81,40 @@ pub extern "C" fn pith_mutex_new() -> *mut PithMutexHandle {
 #[inline(always)]
 pub(crate) unsafe fn unlock_raw(ptr: *const Cell) {
     // SAFETY: Caller guarantees `ptr` is a live mutex.
-    let state = unsafe { (*ptr).value() };
+    unlock_word(unsafe { (*ptr).value() });
+}
+
+#[inline(always)]
+fn unlock_word(state: &AtomicI64) {
     if !try_change(state, LOCKED, FREE) && try_change(state, CONTENDED, FREE) {
         // the waiter stays on its worker: the task that unlocks has no reason to work with it
         parking::wake_one(state, green::wake_in_place);
     }
+}
+
+/// Lock a word of memory that is 0 at first, for code of the standard library that keeps it
+/// for a short time and can't fail meanwhile.
+///
+/// # Safety
+/// `word` must be the address of 8 bytes that stay allocated until the unlock, at a multiple
+/// of 8.
+#[no_mangle]
+pub unsafe extern "C" fn pith_word_lock(word: *const AtomicI64) {
+    // SAFETY: the caller's, as above.
+    let state = unsafe { &*word };
+    if !try_change(state, FREE, LOCKED) {
+        lock_contended(state, || ());
+    }
+}
+
+/// End a `pith_word_lock`.
+///
+/// # Safety
+/// As for `pith_word_lock`, and the caller has the lock.
+#[no_mangle]
+pub unsafe extern "C" fn pith_word_unlock(word: *const AtomicI64) {
+    // SAFETY: the caller's, as above.
+    unlock_word(unsafe { &*word });
 }
 
 #[inline(always)]
@@ -99,7 +127,8 @@ unsafe fn lock_mutex_ptr(ptr: *const Cell, handle_addr: usize) {
         // caller's count (uncontended) or `block` (contended) for this inner scope.
         let state = unsafe { (*ptr).value() };
         if !try_change(state, FREE, LOCKED) {
-            lock_contended(state, &block);
+            // the caller may only borrow the handle (see `sync_handle`)
+            lock_contended(state, || block.take());
         }
     }
     // an isolated call that fails while holding the lock gives it back.

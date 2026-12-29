@@ -1,4 +1,5 @@
 use super::*;
+use crate::concurrency::parking::{pith_sleep_while_zero, pith_sleeper, pith_wake};
 
 fn push_next_local(cache: &mut WorkerCache, fifo: &mut PinnedQueue, id: TaskId) {
     if let Some(prev) = cache.push_runnext(id) {
@@ -862,18 +863,44 @@ fn worker_stack_cache_keeps_local_floor_before_donating_to_shared_pool() {
 
 // --- RT-C2: in-coroutine task teardown tests -------------------------------
 
-unsafe extern "C" fn recv_channel_dtor(ptr: i64) {
+/// A place for one number that is not 0. Its reader sleeps and its writer wakes as those in
+/// `std.runtime.channel` do.
+#[derive(Default)]
+struct Mailbox {
+    number: AtomicI64,
+    reader: AtomicI64,
+}
+
+impl Mailbox {
+    fn leak() -> &'static Mailbox {
+        Box::leak(Box::default())
+    }
+
+    fn put(&self, number: i64) {
+        assert_eq!(self.number.swap(number, AtomicOrdering::SeqCst), 0, "nobody took the last one");
+        let reader = self.reader.load(AtomicOrdering::SeqCst);
+        if reader != 0 {
+            // SAFETY: every reader here is a task, whose id is always good.
+            unsafe { pith_wake(reader) };
+        }
+    }
+
+    fn take(&self) -> i64 {
+        // SAFETY: the words are there while this task runs, and the box is never freed.
+        unsafe {
+            let id = (*(pith_sleeper() as *const [AtomicI64; 8]))[1].load(AtomicOrdering::Relaxed);
+            self.reader.store(id, AtomicOrdering::SeqCst);
+            pith_sleep_while_zero(&self.number, i64::MAX);
+        }
+        self.number.swap(0, AtomicOrdering::SeqCst)
+    }
+}
+
+unsafe extern "C" fn read_mailbox_dtor(ptr: i64) {
     let fields = ptr as *const i64;
-    let ch = unsafe { *fields };
+    let mailbox = unsafe { &*(*fields as *const Mailbox) };
     let out_slot = unsafe { *fields.add(1) } as *const AtomicI64;
-    let opt = unsafe { crate::concurrency::channel::pith_channel_recv(ch) };
-    let val = if opt != 0 {
-        let v = unsafe { *((opt as *const i64).add(1)) };
-        unsafe { crate::runtime_core::pith_struct_release(opt) };
-        v
-    } else {
-        -1
-    };
+    let val = mailbox.take();
     if !out_slot.is_null() {
         unsafe { &*out_slot }.store(val, AtomicOrdering::SeqCst);
     }
@@ -906,7 +933,6 @@ fn spawn_unqueued_with_closure(closure: i64, body: impl FnOnce() -> i64 + 'stati
 #[test]
 fn teardown_blocking_closure_and_tls_drop_parks_green_task_on_single_worker() {
     use crate::collections::list::ListTypeTag;
-    use crate::concurrency::channel::{pith_channel_new, pith_channel_release, pith_channel_send};
     use crate::concurrency::mutex::{pith_mutex_lock, pith_mutex_new, pith_mutex_unlock};
     use crate::runtime_core::{
         pith_closure_new, pith_closure_set_env_rc, pith_struct_alloc, pith_struct_set_dtor,
@@ -914,11 +940,10 @@ fn teardown_blocking_closure_and_tls_drop_parks_green_task_on_single_worker() {
     };
 
     let _guard = PREEMPT_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let _chan_serial = crate::concurrency::channel::test_serial_lock();
     set_current_worker(Some(0));
     while take_pinned_on_0().is_some() {}
 
-    let ch = pith_channel_new(1, 0);
+    let mailbox = Mailbox::leak();
     let m = pith_mutex_new();
     unsafe { pith_mutex_lock(m) }; // held until task C unlocks it
 
@@ -927,11 +952,11 @@ fn teardown_blocking_closure_and_tls_drop_parks_green_task_on_single_worker() {
     let mutex_done = Box::new(AtomicBool::new(false));
     let mutex_done_ptr = (&*mutex_done as *const AtomicBool) as i64;
 
-    // Closure captures a struct whose Drop blocks on `pith_channel_recv(ch)`.
+    // Closure captures a struct whose Drop waits for a number in the mailbox.
     let closure_drop = unsafe { pith_struct_alloc(2) };
     unsafe {
-        pith_struct_set_dtor(closure_drop, recv_channel_dtor as *const () as usize as i64);
-        *(closure_drop as *mut i64) = ch;
+        pith_struct_set_dtor(closure_drop, read_mailbox_dtor as *const () as usize as i64);
+        *(closure_drop as *mut i64) = mailbox as *const Mailbox as i64;
         *((closure_drop as *mut i64).add(1)) = recv_out_ptr;
     }
     let closure = pith_closure_new(0x1000);
@@ -950,18 +975,18 @@ fn teardown_blocking_closure_and_tls_drop_parks_green_task_on_single_worker() {
         123
     });
 
-    // Resume 1: body returns -> closure Drop parks on empty channel `ch`.
+    // Resume 1: body returns -> closure Drop parks on the empty mailbox.
     run_task(a);
-    assert_eq!(state_of(a), S_PARKED, "closure Drop must park green task on empty channel");
+    assert_eq!(state_of(a), S_PARKED, "closure Drop must park green task on an empty mailbox");
     assert_eq!(green_is_done(a_handle), 0, "J_DONE must wait until teardown finishes");
 
-    // On the SAME worker 0, another task feeds `ch`.
+    // On the SAME worker 0, another task fills it.
     let b = push_ready_task(task_running(1, move || {
-        assert_eq!(unsafe { pith_channel_send(ch, 555) }, 1);
+        mailbox.put(555);
     }));
     run_task(b);
     assert_eq!(completion(b), Some(1));
-    assert_eq!(take_pinned_on_0(), Some(a), "channel send must wake task a");
+    assert_eq!(take_pinned_on_0(), Some(a), "the mailbox must wake task a");
 
     // Resume 2: closure Drop receives 555 and finishes -> TLS Drop parks on locked mutex `m`.
     run_task(a);
@@ -977,7 +1002,6 @@ fn teardown_blocking_closure_and_tls_drop_parks_green_task_on_single_worker() {
     assert_eq!(green_await(a_handle), Some(123));
 
     unsafe {
-        pith_channel_release(ch);
         crate::concurrency::sync_handle::pith_sync_release(m as i64);
     }
     set_current_worker(None);
@@ -986,10 +1010,9 @@ fn teardown_blocking_closure_and_tls_drop_parks_green_task_on_single_worker() {
 const SINGLE_WORKER_TEARDOWN_CHILD: &str = "PITH_GREEN_SINGLE_WORKER_TEARDOWN";
 
 #[test]
-fn single_worker_pool_does_not_deadlock_when_drop_blocks_on_channel_and_mutex() {
+fn single_worker_pool_does_not_deadlock_when_drop_blocks_on_mailbox_and_mutex() {
     if std::env::var(SINGLE_WORKER_TEARDOWN_CHILD).is_ok() {
         use crate::collections::list::ListTypeTag;
-        use crate::concurrency::channel::{pith_channel_new, pith_channel_release, pith_channel_send};
         use crate::concurrency::mutex::{pith_mutex_lock, pith_mutex_new, pith_mutex_unlock};
         use crate::runtime_core::{
             pith_closure_new, pith_closure_set_env_rc, pith_struct_alloc, pith_struct_set_dtor,
@@ -997,7 +1020,7 @@ fn single_worker_pool_does_not_deadlock_when_drop_blocks_on_channel_and_mutex() 
         };
 
         assert_eq!(pool_size(), 1, "child must run with PITH_GREEN_WORKERS=1");
-        let ch = pith_channel_new(1, 0);
+        let mailbox = Mailbox::leak();
         let m = pith_mutex_new();
         unsafe { pith_mutex_lock(m) };
 
@@ -1008,8 +1031,8 @@ fn single_worker_pool_does_not_deadlock_when_drop_blocks_on_channel_and_mutex() 
 
         let closure_drop = unsafe { pith_struct_alloc(2) };
         unsafe {
-            pith_struct_set_dtor(closure_drop, recv_channel_dtor as *const () as usize as i64);
-            *(closure_drop as *mut i64) = ch;
+            pith_struct_set_dtor(closure_drop, read_mailbox_dtor as *const () as usize as i64);
+            *(closure_drop as *mut i64) = mailbox as *const Mailbox as i64;
             *((closure_drop as *mut i64).add(1)) = recv_out_ptr;
         }
         let closure = pith_closure_new(0x1000);
@@ -1029,7 +1052,7 @@ fn single_worker_pool_does_not_deadlock_when_drop_blocks_on_channel_and_mutex() 
             777
         });
         let t2 = green_spawn_with(0, move || {
-            assert_eq!(unsafe { pith_channel_send(ch, 888) }, 1);
+            mailbox.put(888);
             unsafe { pith_mutex_unlock(m_addr as *mut crate::concurrency::mutex::PithMutexHandle) };
             1
         });
@@ -1038,7 +1061,6 @@ fn single_worker_pool_does_not_deadlock_when_drop_blocks_on_channel_and_mutex() 
         assert_eq!(recv_out.load(AtomicOrdering::SeqCst), 888);
         assert!(mutex_done.load(AtomicOrdering::SeqCst));
         unsafe {
-            pith_channel_release(ch);
             crate::concurrency::sync_handle::pith_sync_release(m as i64);
         }
         return;
@@ -1047,7 +1069,7 @@ fn single_worker_pool_does_not_deadlock_when_drop_blocks_on_channel_and_mutex() 
     let exe = std::env::current_exe().expect("test binary path");
     let mut child = std::process::Command::new(exe)
         .args([
-            "concurrency::green::tests::single_worker_pool_does_not_deadlock_when_drop_blocks_on_channel_and_mutex",
+            "concurrency::green::tests::single_worker_pool_does_not_deadlock_when_drop_blocks_on_mailbox_and_mutex",
             "--exact",
             "--nocapture",
         ])
@@ -1296,69 +1318,51 @@ const SINGLE_WORKER_RUNNEXT_CHILD: &str = "PITH_GREEN_SINGLE_WORKER_RUNNEXT";
 #[test]
 fn single_worker_pool_runnext_pingpong_stays_fair_and_loses_no_wakes() {
     if std::env::var(SINGLE_WORKER_RUNNEXT_CHILD).is_ok() {
-        use crate::concurrency::channel::{
-            pith_channel_new, pith_channel_recv, pith_channel_release, pith_channel_send,
-        };
         assert_eq!(pool_size(), 1, "child must run with PITH_GREEN_WORKERS=1");
 
-        let req = pith_channel_new(1, 0);
-        let rsp = pith_channel_new(1, 0);
-        let bystander_ch = pith_channel_new(1, 0);
+        let (req, rsp, bystander_box) = (Mailbox::leak(), Mailbox::leak(), Mailbox::leak());
         let bystander_ran = Arc::new(AtomicBool::new(false));
         let bystander_flag = Arc::clone(&bystander_ran);
         let rounds: i64 = (MAX_AFFINITY_STREAK as i64) * 16;
 
-        let recv_val = |ch: i64| -> i64 {
-            let opt = unsafe { pith_channel_recv(ch) };
-            assert_ne!(opt, 0, "channel unexpectedly closed");
-            let v = unsafe { *((opt as *const i64).add(1)) };
-            unsafe { crate::runtime_core::pith_struct_release(opt) };
-            v
-        };
-
-        // Bystander task parks on `bystander_ch`; main wakes it mid-pingpong
+        // Bystander task parks on `bystander_box`; main wakes it mid-pingpong
         // (off-worker wake -> shared `pinned` FIFO) while ping & pong keep
         // filling `WorkerCache::runnext` on every exchange.
         let bystander = green_spawn_with(0, move || {
-            let v = recv_val(bystander_ch);
+            let v = bystander_box.take();
             bystander_flag.store(true, AtomicOrdering::SeqCst);
             v
         });
         let pong = green_spawn_with(0, move || {
             let mut seen = 0i64;
             loop {
-                let v = recv_val(req);
+                let v = req.take();
                 if v < 0 {
                     break;
                 }
-                assert_eq!(unsafe { pith_channel_send(rsp, v + 1) }, 1);
+                rsp.put(v + 1);
                 seen += 1;
             }
             seen
         });
         let ping = green_spawn_with(0, move || {
             let mut sum = 0i64;
-            for i in 0..rounds {
-                assert_eq!(unsafe { pith_channel_send(req, i) }, 1);
-                sum += recv_val(rsp);
+            for i in 1..=rounds {
+                req.put(i);
+                sum += rsp.take();
             }
-            assert_eq!(unsafe { pith_channel_send(req, -1) }, 1);
+            req.put(-1);
             sum
         });
 
-        // Wake the bystander via cross-thread send onto worker 0's shared FIFO.
-        assert_eq!(unsafe { pith_channel_send(bystander_ch, 42) }, 1);
+        // Wake the bystander from another thread, onto worker 0's shared FIFO.
+        bystander_box.put(42);
         assert_eq!(green_await(bystander), Some(42));
         assert!(bystander_ran.load(AtomicOrdering::SeqCst));
-        let expected = rounds * (rounds + 1) / 2;
+        let expected = rounds * (rounds + 3) / 2;
         assert_eq!(green_await(ping), Some(expected));
         assert_eq!(green_await(pong), Some(rounds));
 
-        unsafe {
-            pith_channel_release(req);
-            pith_channel_release(rsp);
-            pith_channel_release(bystander_ch);
-        }
         return;
     }
 

@@ -8,12 +8,13 @@ pub ASSERTIONS := "std.runtime.assertions"
 pub TESTING := "std.runtime.testing"
 TEXT := "std.runtime.text"
 SYNC := "std.runtime.sync"
+CHANNEL := "std.runtime.channel"
 
 # how the functions start that are methods of a builtin type: `text.trim()` is a call of
 # `string_trim`
 STRING_METHOD := "string_"
 ## the emitter's names of the types that have such methods.
-pub TYPES_WITH_METHODS := {"string": STRING_METHOD, "Semaphore": "semaphore_", "WaitGroup": "waitgroup_"}
+pub TYPES_WITH_METHODS := {"string": STRING_METHOD, "Semaphore": "semaphore_", "WaitGroup": "waitgroup_", "Channel": "channel_"}
 
 PITH_BUILTINS := {
     "parse_int": "std.runtime.numbers",
@@ -91,7 +92,27 @@ PITH_BUILTINS := {
     "waitgroup_add": SYNC,
     "waitgroup_done": SYNC,
     "waitgroup_wait": SYNC,
+    "channel_send": CHANNEL,
+    "channel_try_send": CHANNEL,
+    "channel_recv": CHANNEL,
+    "channel_try_recv": CHANNEL,
+    "channel_close": CHANNEL,
+    "channel_is_closed": CHANNEL,
+    "channel_len": CHANNEL,
+    "channel_cap": CHANNEL,
+    # only the compiler calls the rest
+    "channel_recv_pair": CHANNEL,
+    "channel_try_recv_pair": CHANNEL,
+    "select_new": CHANNEL,
+    "select_recv": CHANNEL,
+    "select_send": CHANNEL,
+    "select_wait": CHANNEL,
+    "select_received": CHANNEL,
+    "select_end": CHANNEL,
 }
+
+## the builtins that a `select` calls.
+pub SELECT := ["select_new", "select_recv", "select_send", "select_wait", "select_received", "select_end"]
 
 ## the builtins that are written in Pith, each with its module.
 pub fn pith_builtins() -> Map[String, String]:
@@ -123,6 +144,8 @@ pub fn builtin_modules_for(source: String) -> Set[String]:
     # what makes a value of a type names it, so there is no need to look for the methods
     if source.contains("Semaphore") or source.contains("WaitGroup"):
         modules.add(SYNC)
+    if source.contains("Channel"):
+        modules.add(CHANNEL)
     for name, module in PITH_BUILTINS:
         called := if name.starts_with(STRING_METHOD): "." + name.substring(STRING_METHOD.len(), name.len()) else: name
         if not modules.contains(module) and source.contains(called):

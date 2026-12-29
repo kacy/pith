@@ -2416,6 +2416,11 @@ ir-contract-regressions-only:
 	else \
 		echo "FAIL a variant without fields allocates nothing"; fail=$$((fail+1)); \
 	fi; \
+	if timeout 15 ./compiler/ir_driver --combined tests/cases/test_array_indexes.pith | awk '/^func / { f=$$2 } /^array_(at|load|store) / { all[f]++; if ($$NF != "-") tests[f]++ } END { exit !(all["main.known"] > 10 && tests["main.known"] == 0 && all["main.tested"] == 4 && tests["main.tested"] == 4) }'; then \
+		pass=$$((pass+1)); echo "ok   only an unknown array index is tested"; \
+	else \
+		echo "FAIL only an unknown array index is tested"; fail=$$((fail+1)); \
+	fi; \
 	if PITH_CHECK_COUNTS=only timeout 30 ./target/release/pith build tests/cases/test_await_ownership.pith 2>&1 | grep -q ' 0 unbalanced, 0 undecided'; then \
 		pass=$$((pass+1)); echo "ok   an awaited value has a kind the count checker knows"; \
 	else \

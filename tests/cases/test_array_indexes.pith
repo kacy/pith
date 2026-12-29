@@ -1,0 +1,51 @@
+# indexes that the compiler knows to be inside of an array, and some that it has to test.
+# `make ir-contract-regressions` checks that `known` has no test and that every index in
+# `tested` has one.
+
+LAST := 2
+
+fn known(mut a: Array[Int, 3], grid: Array[Array[Int, 3], 2], flat: Array[Int, 12]) -> Int:
+    mut sum := a[0] + a[LAST]
+    for i in 0..3:
+        sum += a[i]
+        # the inner `i` has a range of its own
+        for i in 0..2:
+            sum += a[i + 1]
+        a[LAST - i] = a[i] + 1
+    for i in 0..a.len():
+        sum += a[i]
+    for i in 0..=LAST:
+        sum += a[2 - i]
+    for x, i in a:
+        sum += x * a[i]
+    for row in 0..2:
+        for column in 0..3:
+            sum += grid[row][column]
+    for row in 0..3:
+        for column in 0..4:
+            sum += flat[row * 4 + column]
+    return sum
+
+fn tested(a: Array[Int, 3], n: Int) -> Int!:
+    mut sum := a[n] + a[n - 1]
+    for i in 0..n:
+        sum += a[i]
+    for i in 1..n:
+        # a closure has its own `i`
+        pick := fn(i: Int) -> Int:
+            own: Array[Int, 3] := [4, 5, 6]
+            return own[i]
+        sum += pick(i - 1) + a[i]
+    return sum
+
+fn part(a: Array[Int, 3], n: Int) -> Int!:
+    mut sum := 0
+    for i in 0..n:
+        sum += a[i + 1]
+    return sum
+
+fn main():
+    flat: Array[Int, 12] := [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    print("{known([1, 2, 3], [[1, 2, 3], [4, 5, 6]], flat)}")
+    print("{tested([1, 2, 3], 2)} {tested([1, 2, 3], 3)} {tested([1, 2, 3], 0)}")
+    print("{part([1, 2, 3], 2)} {part([1, 2, 3], 3)} {part([1, 2, 3], -1)}")

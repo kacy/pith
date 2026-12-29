@@ -351,9 +351,13 @@ test "arithmetic and division keep their checks":
         assert_eq(times(f, check), 1)
     assert_eq(times(f, runtime_with({})!.trap), 3)
 
+# a program that makes a struct of `fields` fields and then runs `stores`.
+fn making_of(fields: Int, stores: String) -> String:
+    return program("load 30 n; iconst 31 {fields}; call 32 pith_struct_alloc int 1 31; {stores}")
+
 # `f`, making a struct of two fields and then running `stores`.
 fn making(stores: String) -> String!:
-    return lowered(program("load 30 n; iconst 31 2; call 32 pith_struct_alloc int 1 31; {stores}"))!
+    return definition(emitted(making_of(2, stores), {"inline_alloc": 0})!, "f")!
 
 test "only a struct that is filled at once skips the zeroing":
     full := making("sstore 32 0 30; sstore 32 1 30; ")!
@@ -367,6 +371,15 @@ test "only a struct that is filled at once skips the zeroing":
     ]:
         f := making(stores)!
         assert(not f.contains("alloc_unset") and f.contains("@pith_struct_alloc("))
+
+test "a small struct comes from the thread's own blocks where that is allowed":
+    largest := runtime_with({})!.number("STRUCT_POOL_MAX_FIELDS")
+    for fields in [1, largest, largest + 1]:
+        stores := (0..fields).to_list().map(fn(i: Int) => "sstore 32 {i} 30; ").join("")
+        for in_place in [0, 1]:
+            f := definition(emitted(making_of(fields, stores), {"inline_alloc": in_place})!, "f")!
+            maker := if in_place == 1 and fields <= largest: "pith.struct_new" else: "pith_struct_alloc_unset"
+            assert(f.contains("call ptr @{maker}(i64 {fields})"))
 
 test "a function that C calls extends its narrow parameters itself":
     f := lowered("callback f i8 u8 i32; func f 2 int; param a word; param b word; load 1 a; load 2 b; add 3 1 2; ret 3; endfunc; func main 0 int; funcref 1 f; ret 1; endfunc; ")!

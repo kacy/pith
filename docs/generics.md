@@ -232,8 +232,8 @@ different types.
 ## Limits
 
 - A generic that calls itself with a bigger type each time (`grow(x)` calling
-  `grow([x])`) would never end. The compiler stops after 64 types (E267). Generic types
-  can nest 32 deep.
+  `grow([x])`) would never end. The compiler stops when type arguments nest more than 32
+  deep (E267). There's no limit on how many types you use a generic with.
 - `t.items[MAX](4)` reads as a method call with a type argument, because `MAX` looks like
   a type name. If you're calling a function stored in a list, write `(t.items[MAX])(4)`.
   Lowercase names and numbers don't have this problem.

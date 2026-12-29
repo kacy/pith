@@ -164,7 +164,13 @@ group the index, `(t.items[MAX])(y)`, or bind the element first.
 ## A generic that never stops
 
 A generic that calls itself at a larger type (`grow(x)` calling `grow([x])`)
-asks for `T`, then `List[T]`, then `List[List[T]]`. The queue refuses a
-declaration after 64 distinct type sets and reports E267 once. Recursive
-generic struct or enum type instantiation also stops at nesting depth 32 with
-E267.
+asks for `T`, then `List[T]`, then `List[List[T]]`. A struct or an enum can do
+the same through a field. A large program can use one generic with hundreds of
+types, so the limit is on the size of one type set: type arguments can nest 32
+deep, and the name of an instance can be 4096 bytes long. The second limit stops
+types that double, such as `Boom[(T, T)]`, whose names would use up the memory
+before they nest 32 deep.
+
+A declaration that passes a limit is reported once with E267 and gets no more
+instances (`refuse_runaway_generic`). The queue hands out the newest body first,
+so an endless generic reaches the limit before the queue grows large.

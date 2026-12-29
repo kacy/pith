@@ -308,8 +308,6 @@ pub(super) fn inline_runtime_call(
             let Some(sentinel) = invalid_sentinel else {
                 return Ok(None);
             };
-            let fallback =
-                runtime_func_ref(codegen, builder, func_ref_cache, runtime_funcs, fname)?;
             inline_bytes_field(
                 codegen,
                 builder,
@@ -317,7 +315,6 @@ pub(super) fn inline_runtime_call(
                 sentinel,
                 args[0],
                 false,
-                fallback,
             )
         }
         ("pith_store_u8" | "pith_store_u16" | "pith_store_u32" | "pith_store_u64", 3) => {
@@ -494,8 +491,6 @@ pub(super) fn inline_runtime_call(
             let Some(sentinel) = invalid_sentinel else {
                 return Ok(None);
             };
-            let fallback =
-                runtime_func_ref(codegen, builder, func_ref_cache, runtime_funcs, fname)?;
             inline_bytes_field(
                 codegen,
                 builder,
@@ -503,7 +498,6 @@ pub(super) fn inline_runtime_call(
                 sentinel,
                 args[0],
                 true,
-                fallback,
             )
         }
         ("pith_list_len", 1) => {

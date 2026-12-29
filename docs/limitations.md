@@ -170,7 +170,7 @@ edges](book/rough-edges.md).
   closure, as [Memory and ownership](ownership.md) shows. `pith lint` finds loops
   between the structs in a module (E306). An experimental cycle collector runs with
   `PITH_CYCLE_GC=1`, and `std.concurrent.gc_collect()` starts it by hand.
-- **Channels allocate their buffer eagerly**. A channel takes about 448 bytes plus 16
+- **Channels allocate their buffer eagerly**. A channel takes 192 bytes plus 16
   for each slot, rounded up to a power of two, for as long as it lives.
 
 ## Concurrency

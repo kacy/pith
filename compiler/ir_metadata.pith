@@ -2,14 +2,14 @@
 
 FLOAT_RETURNING_FUNCS := "pow,sqrt,floor,ceil,round,to_float,get_float,float_from_bits"
 BOOL_RETURNING_FUNCS := "file_exists,dir_exists,get_bool,object_has,object_has_value,has,has_value,crypto_constant_time_eq,crypto_verify_ed25519,crypto_verify_ecdsa_p256_sha256_asn1,crypto_verify_ecdsa_p256_sha384_asn1,crypto_verify_ecdsa_p384_sha384_asn1,crypto_verify_rsa_pkcs1_sha256,crypto_verify_rsa_pkcs1_sha384,crypto_verify_rsa_pss_sha384,crypto_verify_rsa_pss_sha512,crypto_verify_rsa_pkcs1_sha512,crypto_verify_rsa_pss_sha256,byte_buffer_set"
-INT_RETURNING_FUNCS := "abs,min,max,clamp,len,fnv1a,ord,exec,byte_buffer_len,byte_buffer_get,bytes_index_of_any_from,bytes_count_byte_range,bytes_index_of_alt_pair_from,bytes_index_of_multi_from,pith_cstring_index_of_from,pith_cstring_index_of_any_from,pith_cstring_index_of_multi_from,bytes_scan_json_structural,bytes_mask_eq16,bytes_mask_any4_16,bytes_mask_lt16,pith_int_trailing_zeros,pith_int_leading_zeros,crypto_x25519_keygen,crypto_p256_keygen,crypto_p384_keygen,os_errno,tcp_shutdown,UInt,Int8,Int16,Int32,Int64,UInt8,UInt16,UInt32,UInt64,Pointer,float_to_bits"
+INT_RETURNING_FUNCS := "abs,min,max,clamp,len,ord,exec,byte_buffer_len,byte_buffer_get,bytes_index_of_any_from,bytes_count_byte_range,bytes_index_of_alt_pair_from,bytes_index_of_multi_from,pith_cstring_index_of_from,pith_cstring_index_of_any_from,pith_cstring_index_of_multi_from,bytes_scan_json_structural,bytes_mask_eq16,bytes_mask_any4_16,bytes_mask_lt16,pith_int_trailing_zeros,pith_int_leading_zeros,crypto_x25519_keygen,crypto_p256_keygen,crypto_p384_keygen,os_errno,tcp_shutdown,UInt,Int8,Int16,Int32,Int64,UInt8,UInt16,UInt32,UInt64,Pointer,float_to_bits"
 STRING_RETURNING_FUNCS := "sha256,byte_buffer_string,pith_json_format_float,chr,read_file,env,scheme,host,query,fragment,decode,exec_output,type_of,get_string,backtrace_last_error,backtrace_current"
 BYTES_RETURNING_FUNCS := "bytes_from_string_utf8,read_file_bytes,read_file_bytes_range,tcp_read_bytes,byte_buffer_bytes,bytes_slice,bytes_concat,secure_random_bytes,crypto_x25519_public_key,crypto_x25519_shared_secret,crypto_aes_128_gcm_seal,crypto_aes_128_gcm_open,crypto_aes_256_gcm_seal,crypto_aes_256_gcm_open,crypto_chacha20_poly1305_seal,crypto_chacha20_poly1305_open,crypto_sign_rsa_pss_sha256_pkcs8,crypto_sign_rsa_pkcs1_sha256_pkcs8,crypto_sign_ed25519_pkcs8,crypto_sign_ecdsa_p256_sha256_pkcs8,crypto_sign_ecdsa_p256_sha256_asn1_pkcs8,crypto_sign_rsa_pss_sha384_pkcs8,crypto_sign_rsa_pss_sha512_pkcs8,crypto_sign_rsa_pkcs1_sha384_pkcs8,crypto_sign_rsa_pkcs1_sha512_pkcs8,crypto_sign_ecdsa_p384_sha384_asn1_pkcs8"
 LIST_RETURNING_FUNCS := "args,range,repeat_val,zeros,sort,sort_desc,reversed,take,drop,slice,unique,without,intersection,difference,flatten,chunks"
 LIST_STRING_RETURNING_FUNCS := "sort_strings,zip,enumerate,toml_keys"
 BOOL_RETURNING_METHODS := "contains,starts_with,ends_with,is_empty,string_contains,string_is_empty,contains_key,map_contains_key,map_contains_ikey,map_contains_bkey,map_is_empty,set_contains,set_contains_int,set_contains_bytes,set_is_empty,send,try_send,close,is_closed,is_done"
 VOID_METHODS := "reverse,clear,push,remove,insert,add,list_remove,list_clear,list_reverse,list_extend,map_insert,map_insert_ikey,map_insert_bkey,map_remove,map_remove_ikey,map_remove_bkey,map_clear,set_add,set_add_int,set_add_bytes,set_remove,set_remove_int,set_remove_bytes,set_clear,detach,lock,unlock,done,wait,acquire,release,store"
-STRING_RETURNING_METHODS := "trim,substring,to_upper,to_lower,reverse,replace,repeat,pad_left,pad_right,char_at,join,list_join,list_join_int,read_file,env,chr"
+STRING_RETURNING_METHODS := "trim,substring,to_upper,to_lower,replace,repeat,pad_left,pad_right,char_at,join,list_join,list_join_int,read_file,env,chr"
 
 # fallible builtins, grouped by how the ir carries their result (see the result
 # encoding in docs/ir-contract.md). these four hold the ones that report a
@@ -228,8 +228,7 @@ pub fn ir_is_void_method(meth: String) -> Bool:
 # whether a method returns a string. only type inference asks, and only
 # once the checker has failed to type the call. the table is keyed by
 # method name with no receiver, so an entry means the string version of
-# that name: `reverse` here is String.reverse, not List.reverse, which is
-# a void method.
+# that name.
 pub fn ir_is_string_returning_method(meth: String) -> Bool:
     ir_build_metadata_sets()
     return string_returning_methods.contains(meth)
@@ -256,27 +255,20 @@ pub fn ir_runtime_call_name(name: String) -> String:
         "substring" => "pith_cstring_substring"
         "starts_with" => "pith_cstring_starts_with"
         "ends_with" => "pith_cstring_ends_with"
-        "trim" => "pith_cstring_trim"
         "split" => "pith_string_split_to_list"
         "split_exact" => "pith_string_split_exact_to_list"
-        "to_upper" => "pith_cstring_to_upper"
-        "to_lower" => "pith_cstring_to_lower"
         "replace" => "pith_cstring_replace"
-        "repeat" => "pith_cstring_repeat"
         "index_of" | "string_index_of" => "pith_cstring_index_of"
         "last_index_of" | "string_last_index_of" => "pith_cstring_last_index_of"
         "index_of_any" => "pith_cstring_index_of_any"
         "char_at" => "pith_cstring_char_at"
         "char_at_strict" => "pith_cstring_char_at_strict"
-        "chars" => "pith_cstring_chars"
-        "reverse" => "pith_cstring_reverse"
         "is_empty" | "string_is_empty" => "pith_cstring_is_empty"
         "join" => "list_join"
         "slice" => "list_slice_copy"
         "push" => "pith_list_push_value"
         "pop" => "pith_list_pop"
         "set" => "pith_list_set_value"
-        "sort_strings" => "pith_list_sort_strings"
         "__list_get" | "__index" => "pith_list_get_value"
         "__list_get_strict" => "pith_list_get_value_strict"
         "__list_get_unchecked" => "pith_list_get_value_unchecked"
@@ -332,18 +324,12 @@ pub fn ir_primitive_method_call_name(emit_name: String) -> String:
     return match emit_name:
         "to_int" => "pith_float_to_int"
         "to_float" => "pith_int_to_float"
-        "pad_left" => "pith_cstring_pad_left"
-        "pad_right" => "pith_cstring_pad_right"
         _ => ir_runtime_call_name(emit_name)
 
 fn ir_method_string_emit_name(mname: String) -> String:
     return match mname:
         "len" => "pith_cstring_len"
         "is_empty" => "string_is_empty"
-        "get" => "pith_cstring_char_at_opt"
-        "strip_prefix" => "pith_cstring_strip_prefix"
-        "strip_suffix" => "pith_cstring_strip_suffix"
-        "split_once" => "pith_cstring_split_once"
         _ => mname
 
 fn ir_method_bytes_emit_name(mname: String) -> String:

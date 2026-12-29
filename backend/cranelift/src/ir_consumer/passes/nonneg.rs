@@ -298,9 +298,7 @@ impl IntRange {
             "pith_int_trailing_zeros" | "pith_int_leading_zeros" => Some(Self { lo: 0, hi: 64 }),
             "pith_load_u32"
             | "UInt32"
-            | "pith_wrapping_uint32"
-            | "bit_rotl32"
-            | "bit_rotr32" => Some(Self {
+            | "pith_wrapping_uint32" => Some(Self {
                 lo: 0,
                 hi: u32::MAX as i64,
             }),
@@ -318,7 +316,7 @@ impl IntRange {
             }),
             "UInt" | "UInt64" => Some(Self::NONNEG),
             // `pith_cstring_byte_at` returns -1 on out-of-bounds, 0..=255 in bounds.
-            "byte_at" | "pith_cstring_byte_at" => Some(Self { lo: -1, hi: 255 }),
+            "pith_cstring_byte_at" => Some(Self { lo: -1, hi: 255 }),
             "pith_cstring_byte_at_strict" => Some(Self { lo: 0, hi: 255 }),
             _ => None,
         }
@@ -329,7 +327,6 @@ impl IntRange {
 /// Every entry must be a real key in `runtime/abi/runtime_functions.txt`.
 pub(crate) const LENGTH_CALLS: &[&str] = &[
     "pith_cstring_len",
-    "string_len",
     "pith_list_len",
     "pith_auto_len",
     "bytes_len",
@@ -829,11 +826,11 @@ mod tests {
     }
 
     #[test]
-    fn short_bytes_and_string_len_keys_are_nonneg() {
+    fn lengths_are_nonneg() {
         let body = "
             call 1 bytes_len int 1 0
             store blen 1
-            call 2 string_len int 1 0
+            call 2 pith_cstring_len int 1 0
             store slen 2
         ";
         assert_eq!(vars(body, &[]), ["blen", "slen"]);

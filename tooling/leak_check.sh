@@ -373,6 +373,7 @@ cases=(
   tests/leaks/leak_processes
   tests/leaks/leak_sockets
   "tests/leaks/leak_sockets PITH_GREEN=0"
+  tests/leaks/leak_text_methods
   tests/leaks/leak_element_of_temporary
 )
 

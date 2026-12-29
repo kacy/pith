@@ -1,0 +1,61 @@
+# the builtins that make random numbers, whose sequence follows from its seed, and
+# `format_time`, on both sides of 1970.
+
+fn check_sequence():
+    random_seed(42)
+    print("{random_float()} {random_float()} {random_int(1, 6)} {random_int(-5, 5)} {random_string(12)}")
+    random_seed(-1)
+    print("{random_float()} {random_int(0, 1000000000000)} {random_int(-1, 0)}")
+    print("{random_int(7, 7)} {random_int(9, 3)} [{random_string(0)}][{random_string(-2)}] {random_string(1).len()}")
+
+fn check_ranges():
+    largest := 9223372036854775807
+    smallest := -largest - 1
+    mut wrong := 0
+    mut odd := 0
+    for _ in 0..200:
+        die := random_int(1, 6)
+        positive := random_int(1, largest)
+        any := random_int(smallest, largest)
+        unit := random_float()
+        if die < 1 or die > 6 or positive < 1 or unit < 0.0 or unit >= 1.0:
+            wrong += 1
+        # the low bits of a wide range are random too
+        odd += bit_and(any, 1)
+    print("ranges: {wrong} wrong, {odd > 50 and odd < 150}")
+
+fn draw(count: Int) -> List[Float]:
+    mut drawn: List[Float] := []
+    for _ in 0..count:
+        drawn.push(random_float())
+    return drawn
+
+# tasks that draw at once never get the same number
+fn check_tasks():
+    random_seed(7)
+    mut tasks: List[Task[List[Float]]] := []
+    for _ in 0..4:
+        tasks.push(spawn draw(2000))
+    mut all: List[Float] := []
+    for task in tasks:
+        for number in await task:
+            all.push(number)
+    sorted := all.sort()
+    mut repeated := 0
+    for i in 1..sorted.len():
+        if sorted[i] == sorted[i - 1]:
+            repeated += 1
+    print("{all.len()} numbers, {repeated} repeated")
+
+fn check_times():
+    # a leap day, 2000 and 2100 around the end of February, the first year, one before it,
+    # and one with five digits
+    for ms in [0, -1, 1709214307089, 951782400000, 4107542400000, -62135596800000, -99999999999999, 253402300800000]:
+        print(format_time(ms, "%Y-%m-%d %H:%M:%S|%FT%T.%3fZ|100%% %q é%Y %3x %"))
+    print("[{format_time(0, "")}{format_time(0, "%")}{format_time(0, "%%%")}{format_time(0, "%3")}]")
+
+fn main():
+    check_sequence()
+    check_ranges()
+    check_tasks()
+    check_times()

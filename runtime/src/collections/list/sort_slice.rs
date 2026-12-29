@@ -38,18 +38,6 @@ unsafe fn sort_strings_impl(impl_ref: &mut ListImpl) {
     });
 }
 
-/// Sort a list of C-string pointers in-place (lexicographic order).
-///
-/// # Safety
-/// `list_ptr` is `i64` carrying the `PithList`'s internal ptr value;
-/// each 8-byte element is a `*const i8` pointer to a null-terminated C string.
-#[no_mangle]
-pub unsafe extern "C" fn pith_list_sort_strings(list_ptr: i64) {
-    // SAFETY: `list_ptr` is validated by `with_list_mut_handle` and caller guarantees
-    // every element is null or a valid C string.
-    unsafe { with_list_mut_handle(list_ptr, |list| sort_strings_impl(list)) };
-}
-
 fn sort_i64_impl(impl_ref: &mut ListImpl) {
     if impl_ref.elem_size != 8 {
         return;
@@ -82,13 +70,6 @@ fn sort_u64_impl(impl_ref: &mut ListImpl) {
         return;
     }
     impl_ref.values8.sort_by_key(|&value| value as u64);
-}
-
-/// Sort a list of `i64` values in-place.
-#[no_mangle]
-pub unsafe extern "C" fn pith_list_sort(list_ptr: i64) {
-    // SAFETY: `list_ptr` is validated by `with_list_mut_handle` before mutating.
-    unsafe { with_list_mut_handle(list_ptr, sort_i64_impl) };
 }
 
 fn list_slice_impl(impl_ref: &ListImpl, start: i64, end: i64) -> PithList {
@@ -159,7 +140,7 @@ pub unsafe extern "C" fn pith_list_sort_copy(list_ptr: i64) -> i64 {
         // SAFETY: Allocates an empty primitive list when `list_ptr` is invalid.
         .unwrap_or_else(|| unsafe { pith_list_new(8, 0) });
     // SAFETY: `new_list` is a freshly allocated valid list.
-    unsafe { pith_list_sort(new_list.ptr as i64) };
+    unsafe { with_list_mut_handle(new_list.ptr as i64, sort_i64_impl) };
     new_list.ptr as i64
 }
 
@@ -189,8 +170,8 @@ pub unsafe extern "C" fn pith_list_sort_strings_copy(list_ptr: i64) -> i64 {
     let new_list = unsafe { with_list_ref_handle(list_ptr, clone_list_elements) }
         // SAFETY: Allocates an empty primitive list when `list_ptr` is invalid.
         .unwrap_or_else(|| unsafe { pith_list_new(8, 0) });
-    // SAFETY: `new_list` is a freshly allocated valid string list.
-    unsafe { pith_list_sort_strings(new_list.ptr as i64) };
+    // SAFETY: `new_list` is a fresh list with the strings of the first one, or empty.
+    unsafe { with_list_mut_handle(new_list.ptr as i64, |list| sort_strings_impl(list)) };
     new_list.ptr as i64
 }
 

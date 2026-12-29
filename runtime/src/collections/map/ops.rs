@@ -290,28 +290,6 @@ pub(super) unsafe fn get_or_insert_keyed_handle(
     default
 }
 
-#[cold]
-#[inline(never)]
-fn map_trace_env_enabled() -> bool {
-    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FLAG.get_or_init(|| std::env::var("PITH_MAP_TRACE").is_ok())
-}
-
-/// Whether `PITH_MAP_TRACE` is set, gated on the pre-main switch byte so
-/// normal runs pay one relaxed byte load and never touch the `OnceLock`.
-#[inline(always)]
-pub(super) fn map_trace_enabled() -> bool {
-    crate::switches::any(crate::switches::MAP_TRACE) && map_trace_env_enabled()
-}
-
-#[cold]
-#[inline(never)]
-fn trace_map_insert(map_key: &KeyRef<'_>, value: i64) {
-    if map_trace_env_enabled() {
-        eprintln!("map_ins {} -> {:p}", map_key.display(), value as *const i8);
-    }
-}
-
 /// Release a single displaced map value outside `&mut MapImpl`, fast-pathing
 /// the common `Struct` and `String` value kinds without an extra 10-way call.
 #[inline(always)]
@@ -361,9 +339,6 @@ pub(super) fn insert_keyed_raw(
     map_key: &KeyRef<'_>,
     value: i64,
 ) -> Option<(ListTypeTag, i64)> {
-    if crate::switches::any(crate::switches::MAP_TRACE) && impl_ref.val_is_heap() {
-        trace_map_insert(map_key, value);
-    }
     impl_ref
         .insert(map_key, MapVal::Word(value))
         .and_then(|old| impl_ref.displaced_value_handle(old))

@@ -361,14 +361,6 @@ pub(super) unsafe fn map_magic_ok(ptr: *const ()) -> bool {
     unsafe { handle_registry::magic_ok::<MapImpl>(ptr) }
 }
 
-/// Validate `map` and borrow its `MapImpl` immutably for the duration of `f`.
-#[inline(always)]
-pub(super) unsafe fn with_map_ref<R>(map: PithMap, f: impl FnOnce(&MapImpl) -> R) -> Option<R> {
-    // SAFETY: Preconditions forwarded from caller.
-    unsafe { handle_registry::with_handle_ref::<MapImpl, R>(map.ptr as *const (), f) }
-}
-
-/// Validate `map` and borrow its `MapImpl` mutably for the duration of `f`.
 /// Validate `handle` and borrow its `MapImpl` immutably for the duration of `f`.
 #[inline(always)]
 pub(crate) unsafe fn with_map_ref_handle<R>(
@@ -512,12 +504,6 @@ pub(crate) unsafe fn new_string_keyed_handle(val_tag: ListTypeTag) -> i64 {
     pith_map_new_tagged(1, 8, val_tag as i32).ptr as i64
 }
 
-/// Get map length
-#[no_mangle]
-pub extern "C" fn pith_map_len(map: PithMap) -> i64 {
-    // SAFETY: `with_map_ref` validates `map` before reading its length.
-    unsafe { with_map_ref(map, |impl_ref| impl_ref.len() as i64) }.unwrap_or(0)
-}
 /// Clear all entries from map (test-only legacy pointer helper).
 #[cfg(test)]
 pub(super) unsafe fn pith_map_clear(map: *mut PithMap) {

@@ -162,8 +162,7 @@ pub unsafe extern "C" fn pith_list_insert_value_kind(
 ///
 /// # Safety
 /// * `list` must be a valid list handle.
-#[no_mangle]
-pub unsafe extern "C" fn pith_list_set_value_kind(
+unsafe fn set_value_kind(
     list: PithList,
     index: i64,
     value: i64,
@@ -464,7 +463,7 @@ pub unsafe extern "C" fn pith_list_set_value_kind_strict(
     // SAFETY: Preconditions forwarded from caller.
     unsafe {
         check_store_index(list, index);
-        pith_list_set_value_kind(list, index, value, elem_tag);
+        set_value_kind(list, index, value, elem_tag);
     }
 }
 /// Set element at index (copies from elem buffer; test-only legacy helper).

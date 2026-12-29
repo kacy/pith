@@ -36,12 +36,10 @@ pith_set_release_handle|c|-|collections/set/lifecycle.rs:49|release: drops one c
 pith_display_map|b,-,-|own|-|fresh cstring from pith_copy_bytes_to_cstring (collections/map/); map and its values only read
 pith_display_map_texts|b,-,b|own|collections/map/views.rs|fresh cstring; the map and the list of texts are only read
 pith_cstring_release|c|-|runtime_core/cstring.rs:352|release: drops one count, frees on last; no-op for literals and null
-pith_print|b|-|runtime_core/primitives.rs:8|reads only; delegates to pith_print_cstr
 int_to_string|-|own|-|fresh
 uint_to_string|-|own|-|fresh
 float_to_string|-|own|-|fresh
 float_format|-,-|own|-|fresh
-format_pad|b,-,-,-|own|-|fresh copy even when no padding is needed
 bool_to_string|-|own|-|fresh heap copy of "true"/"false"
 ord|b|-|-|
 chr|-|own|runtime_core/cstring_ops.rs:280|returns a static one-byte string from STATIC_CHARS with the literal magic; retain/release are no-ops on it, so releasing it is safe but not required
@@ -59,16 +57,6 @@ pith_call_blocking|-,-|-|concurrency/c_call.rs|makes a C call with words of the 
 pith_callback_enter|-|-|concurrency/callback.rs|puts the running task aside, in words of the caller's stack frame
 pith_callback_leave|-|-|concurrency/callback.rs|takes the task up again
 pith_main_error_exit|b,-|-|runtime_core/primitives.rs:54|never returns: prints err (read only when is_string != 0) and exits(1)
-bit_and|-,-|-|-|
-bit_or|-,-|-|-|
-bit_xor|-,-|-|-|
-bit_shl|-,-|-|-|
-bit_shr|-,-|-|-|
-bit_rotl32|-,-|-|-|
-bit_rotr32|-,-|-|-|
-bit_rotl64|-,-|-|-|
-bit_rotr64|-,-|-|-|
-bit_not|-|-|-|
 UInt|-|-|-|
 Int8|-|-|-|
 Int16|-|-|-|
@@ -120,7 +108,6 @@ list_push_kind|b,b,-|-|collections/list/write.rs:88|borrowed: list retains with 
 pith_list_set_value|b,-,b|-|collections/list/write.rs:250|retains incoming value, releases displaced element (collections/list/); out-of-range index stores nothing and takes nothing
 pith_list_set_value_owned|b,-,c|-|collections/list/write.rs:259|consumes: in range takes the caller's count (tagged list); out of range releases it (collections/list/). Untagged list: release_element(Primitive) is a no-op so nothing is consumed. Invalid handle returns without releasing (leak)
 pith_list_set_scalar|b,-,-|-|collections/list/write.rs:290|scalar store, no counts; a non-Primitive list falls back to set_value_inner borrowed (collections/list/)
-list_set_kind|b,-,b,-|-|collections/list/write.rs:149|borrowed: retains (same fallback as list_push_kind, never adopts in practice), then releases displaced (collections/list/); out-of-range takes nothing
 pith_list_set_value_strict|b,-,b|-|collections/list/write.rs:373|as pith_list_set_value; exits process on bad index (collections/list/)
 pith_list_set_value_owned_strict|b,-,c|-|collections/list/write.rs:382|as pith_list_set_value_owned after a bounds check that exits on miss; consumes when list tagged
 pith_list_set_scalar_strict|b,-,-|-|collections/list/write.rs:391|bounds check then pith_list_set_scalar
@@ -142,9 +129,7 @@ pith_list_last_opt_pair|b|pair:borrow:0|collections/list/read.rs:218|(1, stored 
 pith_list_len|b|-|-|
 pith_list_pop|b|own|collections/list/read.rs:128|pops and returns the last element with the list's count transferred to the caller; 0 when empty or invalid
 pith_auto_len|b|-|-|reads list length or cstring length
-pith_map_len|b|-|-|
 pith_cstring_eq|b,b|-|-|
-string_len|b|-|-|
 pith_cstring_is_empty|b|-|-|
 bytes_from_string_utf8|b|own|-|copies the string's bytes into a fresh Bytes; a null string gives a fresh empty Bytes
 list_insert|b,-,b|-|collections/list/write.rs:208|list retains with its tag (collections/list/)
@@ -266,49 +251,23 @@ exit|-|-|-|
 sleep|-|-|-|
 time||-|-|
 time_nanos||-|-|
-random_float||-|-|F64
-random_seed|-|-|-|
-random_int|-,-|-|-|
-sin|-|-|-|
-cos|-|-|-|
-tan|-|-|-|
-asin|-|-|-|
-acos|-|-|-|
-atan|-|-|-|
-atan2|-,-|-|-|
-pith_cstring_compare|b,b|-|-|
 pith_cstring_lt|b,b|-|-|
-pith_cstring_gt|b,b|-|-|
 pith_cstring_lte|b,b|-|-|
-pith_cstring_gte|b,b|-|-|
 fmt_float|-,-|own|-|fresh C string (platform.rs)
-random_string|-|own|-|fresh C string from pith_alloc_cstring (platform.rs)
-args||own|platform.rs:293|fresh string-tagged list (tag 1); each element pushed with a retain and the local count released, so the list owns one count per element
-pith_cstring_substring|b,-,-|own|strings/mod.rs:154|fresh copy, the static empty string for an empty range, null for a null s; exits on a split utf-8 character
+args||own|platform.rs:102|fresh string-tagged list (tag 1); each element pushed with a retain and the local count released, so the list owns one count per element
+pith_cstring_substring|b,-,-|own|strings/mod.rs:210|fresh copy, the static empty string for an empty range, null for a null s; exits on a split utf-8 character
 pith_cstring_contains|b,b|-|-|
-pith_string_split_to_list|b,b|own|strings/mod.rs:213|fresh string-tagged list; each part is fresh and its count moves into the list via pith_list_push_value_owned
-pith_string_split_exact_to_list|b,b|own|strings/mod.rs:224|fresh string-tagged list; preserves empty segments, each part moves into the list via pith_list_push_value_owned
-pith_cstring_trim|b|own|-|fresh, or null for a null s
-trim_left|b|own|-|fresh, or null for a null s
-pith_cstring_char_at|b,-|own|strings/mod.rs:261|fresh 1-byte string, or the static empty string when out of range
-pith_cstring_char_at_opt|b,-|own|strings/mod.rs:307|fresh optional struct (strong 1) whose field 1 holds a fresh 1-byte string; the struct owns that string's count, and no dtor is set on the shell. 0 (none) when out of range
+pith_string_split_to_list|b,b|own|strings/mod.rs:296|fresh string-tagged list; each part is fresh and its count moves into the list via pith_list_push_value_owned
+pith_string_split_exact_to_list|b,b|own|strings/mod.rs:307|fresh string-tagged list; preserves empty segments, each part moves into the list via pith_list_push_value_owned
+pith_cstring_char_at|b,-|own|strings/mod.rs:339|fresh 1-byte string, or the static empty string when out of range
 pith_cstring_char_at_strict|b,-|own|-|fresh 1-byte string; exits when out of range
-byte_at|b,-|-|-|
 pith_cstring_byte_at|b,-|-|-|
 pith_cstring_byte_at_strict|b,-|-|-|an index out of range is a runtime error
 pith_cstring_len|b|-|-|
-pith_bytes_get|b,-|-|-|
 pith_bytes_read_word|b,-,-|-|-|
 Mutex||own|-|fresh mutex with header refs=1 (sync handle; released by pith_sync_release)
-lock|b|-|concurrency/mutex.rs:202|a contended wait takes its own BlockCount and returns it before the call ends; net zero for the caller
-unlock|b|-|-|
 WaitGroup||own|-|fresh waitgroup, refs=1
-add|b,-|-|-|
-done|b|-|-|
-wait|b|-|concurrency/waitgroup.rs:212|blocking wait takes and returns its own BlockCount; net zero
 Semaphore|-|own|-|fresh semaphore, refs=1
-acquire|b|-|concurrency/semaphore.rs:174|blocking wait takes and returns its own BlockCount; net zero
-release|b|-|-|semaphore permit release (pith_semaphore_release), NOT a refcount release
 pith_mutex_lock|b|-|concurrency/mutex.rs:202|same symbol as key lock
 pith_mutex_unlock|b|-|-|same symbol as key unlock
 pith_waitgroup_add|b,-|-|-|same symbol as key add
@@ -324,18 +283,10 @@ pith_atomic_int_set|b,-|-|-|
 pith_atomic_int_compare_set|b,-,-|-|-|returns 1/0
 pith_atomic_int_fetch_add|b,-|-|-|returns previous value
 pith_atomic_int_fetch_sub|b,-|-|-|returns previous value
-pith_cstring_to_upper|b|own|-|fresh, or null for a null s
-pith_cstring_to_lower|b|own|-|fresh, or null for a null s
-pith_cstring_reverse|b|own|-|fresh, or null for a null s
 pith_cstring_replace|b,b,b|own|-|fresh, or null for a null s
-clear|b|-|collections/list/write.rs:564|releases every owned element then empties
 list_clear|b|-|collections/list/write.rs:564|releases every owned element then empties
 remove|b,-|-|collections/list/write.rs:549|releases the list's count on the removed element; returns 1/0 (int)
-list_remove|b,-|-|collections/list/write.rs:549|releases the list's count on the removed element; returns 1/0 (int)
 list_reverse|b|-|-|swap only
-pith_list_sort_strings|b|-|-|sorts in place; no counts move
-to_float|-|-|-|
-to_int|-|-|-|
 pith_int_to_float|-|-|-|
 pith_float_to_int|-|-|-|
 pith_int_trailing_zeros|-|-|runtime_core/primitives.rs|counts trailing zero bits of an i64
@@ -345,23 +296,12 @@ float_to_bits|-|-|-|
 pith_float_from_bits32|-|-|-|
 pith_float_to_bits32|-|-|-|
 parse_float|b|pair:-|encoding.rs:40|ok payload is f64 bits; err payload is an owned fresh string
-format_time|-,b|own|platform.rs:229|fmt is read during the call; fresh result
-info|b|-|-|
-warn|b|-|-|
 pith_spawn|c|-|concurrency/task.rs:233|the task owns the closure's count and releases it when the body returns (os thread concurrency/task.rs; green green/run.rs); result is a task handle (slab id, not counted); closure 0 returns 0 with nothing taken
 pith_await|-|own|concurrency/task.rs:359|task handle not counted; the result carries the task body's count on whatever it returned and is handed to the first awaiter only (green: green/mod.rs); a second or stale await returns 0. Counted only if the task's T is a counted kind; a detached task's result is never released
-fnv1a|b|-|-|
 pith_cstring_index_of|b,b|-|-|
 pith_cstring_index_of_from|b,b,-|-|-|
 pith_cstring_starts_with|b,b|-|-|
 pith_cstring_ends_with|b,b|-|-|
-pad_left|b,-,b|own|-|fresh (pith_strdup or pith_alloc_cstring); null for a null s
-pad_right|b,-,b|own|-|fresh (pith_strdup or pith_alloc_cstring); null for a null s
-pith_cstring_pad_left|b,-,b|own|-|fresh (pith_strdup or pith_alloc_cstring); null for a null s
-pith_cstring_pad_right|b,-,b|own|-|fresh (pith_strdup or pith_alloc_cstring); null for a null s
-pith_cstring_repeat|b,-|own|strings/search.rs:298|fresh, or the static empty string (release is a no-op on it)
-pith_cstring_chars|b|own|strings/mod.rs:496|fresh string-tagged list of static one-byte strings from chr (retain/release are no-ops on them)
-sort|b|-|-|sorts values8 in place; no counts move
 list_sort_copy|b|own|collections/list/sort_slice.rs:107|fresh list with the source's tag; each element pushed with pith_list_push_value, which retains when the tag is counted. An untagged source gives an untagged copy holding uncounted aliases
 list_sort_strings_copy|b|own|collections/list/sort_slice.rs:118|as list_sort_copy, then sorted as strings
 list_sort_floats_copy|b|own|-|as list_sort_copy, then sorted as f64 bits
@@ -390,16 +330,12 @@ pith_channel_cap|b|-|-|
 pith_task_is_done|-|-|-|task handle is a slab id, not counted
 pith_task_detach|-|-|-|task handle not counted; a finished task's unawaited result is not released
 pith_green_maybe_yield||-|-|
-error|b|-|-|
-debug|b|-|-|symbol is pith_log_error
-float_fixed|-,-|own|-|fresh
 pith_cstring_last_index_of|b,b|-|-|
 pith_cstring_index_of_any|b,b|-|-|
 pith_cstring_index_of_any_from|b,b,-|-|-|
 pith_cstring_index_of_multi_from|b,b,-|-|strings/multi_search.rs|reads haystack CString and List[String] needles only; returns leftmost byte offset or -1
 pith_struct_alloc|-|own|-|fresh struct, strong 1; returns 0 for num_fields <= 0
 pith_unit_variant|-|own|runtime_core/unit_variant.rs:61|a constant that counts leave alone, or a fresh struct for a tag past the table; a release is right for both
-insert|b,b,b|-|collections/map/ops_str.rs:21|map retains value when heap-valued (insert_keyed collections/map/), releases displaced value (collections/map/); key bytes copied, string not retained (collections/map/)
 map_insert|b,b,b|-|collections/map/ops_str.rs:21|map retains value when heap-valued, releases displaced; key copied, not retained
 map_insert_ikey|b,-,b|-|collections/map/ops_int.rs:17|retains value when heap-valued, releases displaced (collections/map/); int fast path stores raw
 pith_map_insert_cstr_owned|b,b,c|-|collections/map/ops_str.rs:36|takes caller's count when map is heap-valued; a primitive-valued map takes nothing (leak). Null key or invalid handle returns early without taking it (collections/map/, leak)
@@ -408,7 +344,6 @@ map_insert_kind|b,b,b,-|-|collections/map/ops_str.rs:52|borrowed: adopts tag whe
 map_insert_ikey_kind|b,-,b,-|-|collections/map/ops_int.rs:40|borrowed; same adopt/fallback as map_insert_kind
 map_insert_owned_kind|b,b,c,-|-|collections/map/ops_str.rs:78|takes caller's count after adopting; a map that cannot own the kind (non-empty Primitive) takes nothing (collections/map/, leak)
 map_insert_ikey_owned_kind|b,-,c,-|-|collections/map/ops_int.rs:64|takes caller's count after adopting; non-owning map takes nothing (leak)
-map_get|b,b|borrow:0|collections/map/ops_str.rs:137|stored word, not retained; 0 on miss or null key
 map_get_opt|b,b|own|collections/map/ops_str.rs:174|fresh optional box or 0; payload is stored value not retained (borrowed from arg 0)
 map_get_ikey_opt|b,-|own|collections/map/ops_int.rs:159|fresh optional box or 0; payload not retained (borrowed from arg 0)
 pith_map_get_cstr_opt_pair|b,b|pair:borrow:0|collections/map/ops_str.rs:181|(1, stored value) or (0,0), not retained
@@ -430,7 +365,6 @@ map_try_upsert_add_bkey|b,b,-|-|collections/map/fused.rs:250|bytes key borrowed 
 map_add_or_insert|b,b,-,-|-|collections/map/fused.rs:287|int-valued maps only (exits on heap-valued); returns new int
 map_add_or_insert_ikey|b,-,-,-|-|collections/map/fused.rs:319|int-valued maps only; returns new int
 map_add_or_insert_bkey|b,b,-,-|-|collections/map/fused.rs:342|bytes key borrowed for the call; int result
-get_default|b,b,b|borrow:0|collections/map/ops_str.rs:237|hit: stored value not retained (borrow:0); miss/null key/bad handle: returns arg 2 unchanged (borrow:2)
 map_get_default|b,b,b|borrow:0|collections/map/ops_str.rs:237|hit: stored value not retained; miss returns arg 2 unchanged (borrow:2)
 map_get_default_ikey|b,-,b|borrow:0|collections/map/ops_int.rs:131|hit: stored value not retained; miss returns arg 2 unchanged (borrow:2)
 contains_key|b,b|-|-|
@@ -444,7 +378,7 @@ pith_map_remove_cstr_substr|b,b,-,-|-|collections/map/ops_str.rs:552|removes ent
 pith_map_remove_cstr_buf|b,-|-|collections/map/ops_str.rs:573|removes entry by ByteBuffer slice and releases map count on displaced value
 map_remove_ikey|b,-|-|collections/map/ops_int.rs:237|releases the map's count on the removed value
 map_len|b|-|-|
-map_clear|b|-|collections/map/mod.rs:555|releases every owned value then empties
+map_clear|b|-|collections/map/mod.rs:532|releases every owned value then empties
 map_is_empty|b|-|-|
 map_values|b|own|collections/map/views.rs:174|fresh list tagged with the map's value tag; push_value retains each value, so the list owns its own counts
 pith_set_new_int||own|-|fresh int set
@@ -502,9 +436,6 @@ pith_list_pop_opt|b|own|collections/list/read.rs:148|pops last element and trans
 list_extend|b,b|-|collections/list/write.rs:649|appends elements of src to dst, retaining under dst's tag (adopting src's tag when empty and untagged)
 list_copy|b|own|collections/list/sort_slice.rs:116|fresh shallow copy of list with source's tag; retains each heap element
 set_copy|b|own|collections/set/ops.rs:355|fresh copy of set
-pith_cstring_strip_prefix|b,b|own|strings/search.rs:205|fresh optional shell holding fresh cstring (no dtor on shell), or 0 for none
-pith_cstring_strip_suffix|b,b|own|strings/search.rs:224|fresh optional shell holding fresh cstring (no dtor on shell), or 0 for none
-pith_cstring_split_once|b,b|own|strings/search.rs:277|fresh optional shell holding fresh 2-string tuple with C dtor (no dtor on outer shell), or 0 for none
 pith_register_overflow_traps|-,-|-|-|registers static .rodata overflow-trap PC table at main entry
 pith_json_format_float|-|own|json/mod.rs|fresh cstring holding shortest round-trip RFC 8259 JSON float (or "null" for non-finite)
 pith_register_symtab|-|-|-|registers static .data.rel.ro symbol and line table descriptor at main entry

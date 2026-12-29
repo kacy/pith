@@ -552,7 +552,7 @@ fn ir_is_string_to_string(idx: Int) -> Bool:
 fn ir_string_method_returns_fresh(mname: String) -> Bool:
     if ir_is_string_returning_method(mname):
         return true
-    return mname == "to_string" or mname == "trim_left" or mname == "trim_right" or mname == "pop"
+    return mname == "to_string" or mname == "pop"
 
 # --- defer scope machinery ---
 #
@@ -619,9 +619,8 @@ fn ir_tuple_record_tid(name: String, val_idx: Int):
 # NOT own a count on: the map's stored value, the list's element. the shell is
 # fresh and the caller frees it, but the payload's count stays with the
 # container, so a local bound to one is never the payload's last owner. the
-# other optional-returning builtins are the opposite (`char_at` mints a fresh
-# string, a channel receive hands the sent value's count over), and those shells
-# do transfer.
+# other optional-returning builtins are the opposite (a channel receive hands
+# the sent value's count over), and those shells do transfer.
 fn ir_runtime_getter_borrows_payload(emit_name: String) -> Bool:
     if emit_name == "map_get_opt" or emit_name == "map_get_ikey_opt" or emit_name == "map_get_bkey_opt":
         return true
@@ -664,8 +663,8 @@ pub fn ir_owned_receiver_getter_payload_kind(idx: Int, emit_name: String) -> Str
     return ir_rc_kind(ir_type_from_tid(inner_tid))
 
 # the rc payload kind of the optional shell a TRANSFERRING runtime getter
-# hands back, or "" for every other callee. the string `get` mints a fresh
-# one-off string, and a channel receive hands the sent value's count over, but the runtime builds each shell without a destructor,
+# hands back, or "" for every other callee. a channel receive hands the sent
+# value's count over, but the runtime builds the shell without a destructor,
 # because it cannot name this module's `__opt_dtor_<kind>` functions. so the
 # call site attaches the matching one the moment the shell lands, and the
 # shell owns its payload on the same terms a user function's returned Some
@@ -681,10 +680,6 @@ pub fn ir_owned_receiver_getter_payload_kind(idx: Int, emit_name: String) -> Str
 # leave such an element out, and every received pair, `Int?` or result
 # leaked with everything it carried.
 pub fn ir_runtime_opt_producer_payload_kind(idx: Int, emit_name: String, obj_type: String) -> String:
-    if emit_name == "pith_cstring_char_at_opt" or emit_name == "pith_cstring_strip_prefix" or emit_name == "pith_cstring_strip_suffix":
-        return "string"
-    if emit_name == "pith_cstring_split_once":
-        return "tuple"
     if emit_name == "pith_list_pop_opt" or emit_name == "map_pop_opt" or emit_name == "map_pop_ikey_opt" or emit_name == "map_pop_bkey_opt":
         if idx >= 0:
             opt_tid := c_get_expr_type(idx)

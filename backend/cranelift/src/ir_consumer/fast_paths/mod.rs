@@ -474,7 +474,7 @@ pub(super) fn inline_runtime_call(
             )?;
             inline_byte_buffer_write_byte(builder, args[0], args[1], fallback)
         }
-        ("byte_at" | "pith_cstring_byte_at" | "pith_cstring_byte_at_strict", 2) => {
+        ("pith_cstring_byte_at" | "pith_cstring_byte_at_strict", 2) => {
             let Some(sentinel) = invalid_sentinel else {
                 return Ok(None);
             };
@@ -516,7 +516,7 @@ pub(super) fn inline_runtime_call(
                 runtime_func_ref(codegen, builder, func_ref_cache, runtime_funcs, fname)?;
             inline_list_len(codegen, builder, data_gv_cache, sentinel, args[0], fallback)
         }
-        ("pith_int_to_float" | "to_float", 1) => {
+        ("pith_int_to_float", 1) => {
             let f = builder.ins().fcvt_from_sint(types::F64, args[0]);
             builder.ins().bitcast(types::I64, MemFlags::new(), f)
         }
@@ -532,7 +532,7 @@ pub(super) fn inline_runtime_call(
             let root = builder.ins().sqrt(f);
             builder.ins().bitcast(types::I64, MemFlags::new(), root)
         }
-        ("pith_float_to_int" | "to_int", 1) => {
+        ("pith_float_to_int", 1) => {
             let fallback = runtime_func_ref(
                 codegen,
                 builder,
@@ -590,12 +590,12 @@ pub(super) fn inline_runtime_call(
                 builder.ins().uextend(types::I64, low)
             }
         }
-        ("string_len" | "pith_cstring_len", 1) => {
+        ("pith_cstring_len", 1) => {
             let Some(sentinel) = invalid_sentinel else {
                 return Ok(None);
             };
             let fallback =
-                runtime_func_ref(codegen, builder, func_ref_cache, runtime_funcs, "string_len")?;
+                runtime_func_ref(codegen, builder, func_ref_cache, runtime_funcs, "pith_cstring_len")?;
             inline_cstring_len(codegen, builder, data_gv_cache, sentinel, args[0], fallback)
         }
         ("pith_list_get_value" | "pith_list_get_value_unchecked", 2) => {

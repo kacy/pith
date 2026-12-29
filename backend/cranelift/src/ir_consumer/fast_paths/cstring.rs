@@ -1,4 +1,4 @@
-//! Inline fast paths for C-string header reads (`string_len`, `byte_at`).
+//! Inline fast paths for C-string header reads (`pith_cstring_len`, `pith_cstring_byte_at`).
 
 use super::cfg::{block_args, join_with_fallback_call, jump_with_i64_arg, sentinel_addr};
 use crate::ir_consumer::post_passes::loop_hoist;

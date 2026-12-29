@@ -719,7 +719,8 @@ documents RC ownership for every runtime function and is checked 1:1 by
 A builtin can also be a function in Pith, such as `parse_int` in
 `std/runtime/numbers.pith`. `compiler/pith_builtins.pith` lists these. The driver adds
 the module of each one that a source of the program names, and the function's symbol is
-the builtin's name, without the module's prefix. A call to the builtin has the same form in the IR either way: a
+the builtin's name, without the module's prefix. A method of `String` is one too:
+`text.trim()` is a call of `string_trim`, in `std/runtime/text.pith`. A call to the builtin has the same form in the IR either way: a
 function in the combined file takes the place of a runtime function with its name. Such
 a builtin has no row in the two tables, because the IR has its body, and the passes read
 that instead.
@@ -734,6 +735,7 @@ extern "pith":
 
 The call is an ordinary C call (`c.pith_file_info`), so it takes and returns C types and
 the runtime knows nothing about the counts of its arguments. Unlike a C function, it can
+return a new `String`, whose count the caller gets. It can also
 take a Pith function, which it gets as the handle of the closure. The one that does is
 `pith_run_errand`, which calls the closure before it returns, and the passes know it by its
 name (`RUNS_CLOSURE` in `backend/shared/pith/facts.pith`). Only names that start with
@@ -755,7 +757,7 @@ regardless. The LLVM back end makes its own (see
 `bytes_read_word`, Cranelift `v128` 16-byte SIMD masks (`bytes_mask_eq16`,
 `bytes_mask_any4_16`, `bytes_mask_lt16`), `byte_buffer_{len,write_byte,write_word}`,
 `pith_bytes_data_ptr`, raw load/store helpers (`pith_load_u*`, `pith_store_u*`),
-`byte_at`, `string_len`, `pith_list_len`, `pith_list_get_value(_unchecked)`,
+`pith_cstring_byte_at`, `pith_cstring_len`, `pith_list_len`, `pith_list_get_value(_unchecked)`,
 `pith_list_get_value_strict`, `pith_list_set_value*`,
 `rcall ... pith_list_get_opt_pair`, struct/weak/closure handle helpers
 (`pith_struct_{retain,release,set_dtor}`, weak field ops, `pith_share_into`,

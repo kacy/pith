@@ -9,6 +9,8 @@
 #   tomorrow := add_days(d, 1)
 #   print(format_date(tomorrow))  # "2026-03-30"
 
+from std.runtime.calendar import civil_from_days, days_from_civil, floor_div
+
 # ===============================================================
 # Date Representation
 # ===============================================================
@@ -229,48 +231,15 @@ pub fn is_valid(d: Int) -> Bool:
 # Date Arithmetic
 # ===============================================================
 
-# division that rounds toward negative infinity, for the day and month
-# arithmetic below, which runs on either side of the epoch.
-fn floor_div(a: Int, b: Int) -> Int:
-    q := a / b
-    if (a % b != 0) and ((a < 0) != (b < 0)):
-        return q - 1
-    return q
-
-# days from 1970-01-01 to a calendar date, proleptic gregorian. a day past the
-# end of its month runs on into the next, as add_days always allowed.
-fn days_from_civil(y: Int, m: Int, d: Int) -> Int:
-    mut yy := y
-    if m <= 2:
-        yy = y - 1
-    era := floor_div(yy, 400)
-    yoe := yy - era * 400
-    mp := (m + 9) % 12
-    doy := (153 * mp + 2) / 5 + d - 1
-    doe := yoe * 365 + yoe / 4 - yoe / 100 + doy
-    return era * 146097 + doe - 719468
-
-# the calendar date `z` days after 1970-01-01, packed.
-fn civil_from_days(z: Int) -> Int:
-    shifted := z + 719468
-    era := floor_div(shifted, 146097)
-    doe := shifted - era * 146097
-    yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
-    doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
-    mp := (5 * doy + 2) / 153
-    d := doy - (153 * mp + 2) / 5 + 1
-    mut m := mp + 3
-    if mp >= 10:
-        m = mp - 9
-    mut y := yoe + era * 400
-    if m <= 2:
-        y += 1
-    return date(y, m, d)
+# the calendar date `days` after 1970-01-01, packed.
+fn date_from_days(days: Int) -> Int:
+    civil := civil_from_days(days)
+    return date(civil.0, civil.1, civil.2)
 
 # Adds n days to a date (n can be negative). the work does not grow with n:
 # it used to step a month at a time, so a large n spun for as long as it named.
 pub fn add_days(d: Int, n: Int) -> Int:
-    return civil_from_days(days_from_civil(year(d), month(d), day(d)) + n)
+    return date_from_days(days_from_civil(year(d), month(d), day(d)) + n)
 
 # Adds n months to a date, clamping the day if needed
 pub fn add_months(d: Int, n: Int) -> Int:
@@ -320,7 +289,7 @@ pub fn in_range(d: Int, start: Int, end: Int) -> Bool:
 
 # Converts a Unix timestamp (milliseconds) to a date, on either side of 1970
 pub fn from_timestamp(ms: Int) -> Int:
-    return civil_from_days(floor_div(ms, 86400000))
+    return date_from_days(floor_div(ms, 86400000))
 
 # Returns today's date (from system clock)
 pub fn today() -> Int:

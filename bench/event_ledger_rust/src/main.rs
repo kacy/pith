@@ -1,7 +1,7 @@
 // event_ledger — Rust counterpart of bench/event_ledger.pith.
 //
 // Rust's std has neither JSON nor crypto, so this pulls the serde_json,
-// sha2, and hmac crates — the honest cost of a minimal standard library.
+// sha2, and hmac crates, which the timings include.
 // The deterministic event stream, aggregation, and HMAC-signed summary
 // match the Pith, Go, and Zig versions byte for byte.
 //

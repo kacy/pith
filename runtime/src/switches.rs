@@ -22,14 +22,11 @@ pub const LOCAL_COUNTS: u8 = 8;
 /// `PITH_RC_CHECK`: abort when a plain count is updated from a task that did
 /// not build the struct. Set only together with `LOCAL_COUNTS`.
 pub const RC_CHECK: u8 = 16;
-/// Any of the string/map trace debugging switches: `PITH_CSTRING_WATCH`,
-/// `PITH_CSTRING_TRACE`, `PITH_CSTRING_NOFREE`, `PITH_SCRUB_LOG`,
-/// `PITH_LEAK_SCAN` and `PITH_MAP_TRACE`. Each keeps its own setting; this bit
-/// only tells hot paths that one of them needs looking at.
+/// Any of the switches for debugging strings: `PITH_CSTRING_WATCH`,
+/// `PITH_CSTRING_TRACE`, `PITH_CSTRING_NOFREE`, `PITH_SCRUB_LOG` and
+/// `PITH_LEAK_SCAN`. Each keeps its own setting; this bit only tells hot paths
+/// that one of them needs looking at.
 pub const CSTRING_DEBUG: u8 = 32;
-/// Alias of `CSTRING_DEBUG` shared by `PITH_MAP_TRACE` so `PITH_RUNTIME_SWITCHES`
-/// stays a single byte (`AtomicU8` ABI for generated inline fast paths).
-pub const MAP_TRACE: u8 = CSTRING_DEBUG;
 /// `PITH_QUARANTINE`: keep freed blocks poisoned and report a use after free
 /// (see `quarantine.rs`).
 pub const QUARANTINE: u8 = 64;
@@ -110,7 +107,6 @@ fn from_env(var: impl Fn(&str) -> Option<String>) -> u8 {
         "PITH_CSTRING_NOFREE",
         "PITH_SCRUB_LOG",
         "PITH_LEAK_SCAN",
-        "PITH_MAP_TRACE",
     ];
     if cstring_debug.iter().any(|name| var(name).is_some()) {
         bits |= CSTRING_DEBUG;
@@ -183,10 +179,6 @@ mod tests {
         assert_eq!(
             bits(&[("PITH_LEAK_SCAN", "")]),
             LOCAL_COUNTS | CSTRING_DEBUG | STRUCT_POOL
-        );
-        assert_eq!(
-            bits(&[("PITH_MAP_TRACE", "1")]),
-            LOCAL_COUNTS | MAP_TRACE | STRUCT_POOL
         );
         assert_eq!(
             bits(&[("PITH_PERF_STATS", "yes")]),

@@ -7,6 +7,7 @@
 import std.bytes as bytes
 from std.collections import any
 from declarations import Literal
+from ir.reach import LIBRARY_START
 from lower import lower_function
 from lowering import return_type
 from program import COPIED_LINES, IrFunction, Program, symbol_of
@@ -73,6 +74,9 @@ pub struct ModuleWriter:
 fn is_main(body: Body) -> Bool:
     return body.function.name == "main"
 
+fn starts_program(body: Body) -> Bool:
+    return is_main(body) or body.function.name == LIBRARY_START
+
 ## lower a function and find the names in its text, which are spelled
 ## `@"p.<function>"`, `@"s.<literal>"` and `@"g.<global>"`.
 fn read_body(program: Program, numbers: Map[String, Int], number: Int) -> Body!:
@@ -90,10 +94,11 @@ fn read_body(program: Program, numbers: Map[String, Int], number: Int) -> Body!:
         name := text.substring(start, end)
         match text.substring(start - 2, start):
             "p." =>
-                callee := numbers[name]
-                if not found.contains(callee):
-                    found.add(callee)
-                    body.functions.push(callee)
+                # none for a function of the library
+                if let callee = numbers.get(name):
+                    if not found.contains(callee):
+                        found.add(callee)
+                        body.functions.push(callee)
             "s." => body.literals.add(name)
             "g." => body.globals.add(name)
             _ => continue
@@ -105,7 +110,8 @@ fn plan_modules(program: Program) -> List[Module]:
     mut total := 0
     for function in program.order:
         total += function.code.len() + FUNCTION_COST
-    asked := program.runtime.shards
+    # the names that a module shares with others could be those of the program that has the library
+    asked := if program.exports.is_empty(): program.runtime.shards else: 1
     count := if asked == 0: (total + MODULE_LINES - 1) / MODULE_LINES else: asked
     is_split := count > 1
     target := (total + count - 1) / max(count, 1)
@@ -150,9 +156,16 @@ pub fn new_module_writer(program: Program) -> ModuleWriter!:
         if not declared.contains(function.symbol) and not start.contains(" @{function.symbol}("):
             declared.add(function.symbol)
             start = start + function.declaration()
+    for function in program.imports:
+        start = start + declaration_of(function)
     writer := ModuleWriter(program, plan_modules(program), bodies, start, attributes)
     writer.share_functions()
     return writer
+
+## the line that declares a function of another module.
+fn declaration_of(function: IrFunction) -> String:
+    parameters := function.params.map(fn(name: String) => "i64")
+    return "declare hidden {return_type(function.retkind)} {symbol_of(function.name)}({parameters.join(", ")}) nounwind nomerge\n"
 
 impl ModuleWriter:
     ## how many functions the program has.
@@ -162,6 +175,8 @@ impl ModuleWriter:
     ## choose what each module gets a copy of, and find the functions that another
     ## module names. only the rest can be private.
     fn share_functions():
+        for body in self.bodies:
+            body.is_shared = self.program.exports.contains(body.function.name)
         for module, at in self.modules:
             for number in module.members:
                 self.bodies[number].home = at
@@ -257,9 +272,7 @@ impl ModuleWriter:
                     known.add(callee)
                     callees.push(callee)
         for callee in callees.sort():
-            function := self.bodies[callee].function
-            parameters := function.params.map(fn(name: String) => "i64")
-            out.write_string_utf8("declare hidden {return_type(function.retkind)} {symbol_of(function.name)}({parameters.join(", ")}) nounwind nomerge\n")
+            out.write_string_utf8(declaration_of(self.bodies[callee].function))
 
     ## the assembly of a module, with trace tables in place of debug info.
     pub fn trace_tables(assembly: String, at: Int) -> String:
@@ -278,7 +291,7 @@ impl ModuleWriter:
             self.declare_data(out, functions)
         self.declare_functions(out, functions, at)
         defined := module.members.map(fn(number: Int) => self.bodies[number])
-        if any(defined, is_main):
+        if any(defined, starts_program):
             out.write_string_utf8("@{descriptor(0)} = external hidden constant i8\n")
         for body in defined:
             linkage := if is_main(body): "" elif body.is_shared: "hidden" else: "internal"

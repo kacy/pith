@@ -36,9 +36,12 @@ pub struct Forward:
 
 pub struct Program:
     pub runtime: RuntimeInfo
-    ## the functions to compile, by name and in order
+    ## the functions by name, and those to compile in order
     pub functions: Map[String, IrFunction]
     pub order: List[IrFunction]
+    ## the functions that other programs call, and those that this one calls and the library has
+    pub exports: Set[String]
+    pub imports: List[IrFunction] = []
     pub globals: Map[String, Int]
     ## the C functions that it calls, by the name that the ir calls them
     pub externs: Map[String, ExternFunction]
@@ -242,6 +245,7 @@ pub fn read_program(text: String, runtime: RuntimeInfo) -> Program!:
         runtime: runtime,
         functions: functions,
         order: order,
+        exports: declared.exports,
         globals: declared.globals,
         structs: declared.structs,
         literal_globals: declared.literal_globals,
@@ -250,6 +254,14 @@ pub fn read_program(text: String, runtime: RuntimeInfo) -> Program!:
         startup: startup_functions(functions),
         sources: declared.sources_of(read.functions.map(fn(function: FunctionText) => function.name))
     )
+    for imported in declared.imports:
+        (name, count, kind) := imported
+        mut params: List[String] := []
+        for at in 0..count:
+            params.push("a{at}")
+        function := IrFunction(name: name, retkind: kind, params: params, code: [], locals: {})
+        functions[name] = function
+        program.imports.push(function)
     program.keep_literals(declared.literals)
     for function, number in order:
         if let forward = program.forward_of(function, number):

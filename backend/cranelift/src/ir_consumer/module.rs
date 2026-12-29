@@ -47,6 +47,7 @@ pub fn compile_from_ir_with_options(
     let c_functions = declare_c_functions(codegen, &lines)?;
     let extern_symbols: HashSet<&str> = c_functions.externs.values().map(|(_, function)| function.symbol()).collect();
     let mut declared_funcs: HashMap<String, FuncId> = HashMap::new();
+    let mut exports: HashSet<&str> = HashSet::new();
     let mut string_data: Vec<(String, String)> = Vec::new();
     let mut ir_files: HashMap<u32, String> = HashMap::new();
     let mut func_meta: HashMap<String, (u32, u32, String)> = HashMap::new();
@@ -134,6 +135,18 @@ pub fn compile_from_ir_with_options(
         match parts[0] {
             "runtime_abi" | "extern" | "callback" | "link" => {}
             tok if tok.starts_with(';') || tok.starts_with('#') || tok.starts_with("//") => {}
+            "export" if parts.len() == 2 => {
+                exports.insert(parts[1]);
+            }
+            "import" if parts.len() == 4 => {
+                let nparam = parameter_count(parts[2], parts[1])?;
+                let sig = c_functions.signature(codegen, parts[1], nparam, parts[3])?;
+                let func_id = codegen
+                    .module
+                    .declare_function(&library_symbol(parts[1]), Linkage::Import, &sig)
+                    .map_err(|e| CompileError::ModuleError(e.to_string()))?;
+                declared_funcs.insert(parts[1].to_string(), func_id);
+            }
             "file" if parts.len() >= 3 => {
                 if let Ok(file_id) = parts[1].parse::<u32>() {
                     if file_id > 0 {
@@ -210,29 +223,19 @@ pub fn compile_from_ir_with_options(
                 }
             }
             "func" if parts.len() >= 4 => {
-                const MAX_IR_PARAMS: usize = 256;
                 in_func = true;
                 let name = parts[1];
                 if !declared_funcs.contains_key(name) {
-                    let nparam: usize = parts[2].parse().map_err(|_| {
-                        CompileError::ModuleError(format!(
-                            "IR consumer: invalid parameter count '{}' in function '{}'",
-                            parts[2], name
-                        ))
-                    })?;
-                    if nparam > MAX_IR_PARAMS {
-                        return Err(CompileError::ModuleError(format!(
-                            "IR consumer: parameter count {} exceeds limit {} in function '{}'",
-                            nparam, MAX_IR_PARAMS, name
-                        )));
-                    }
+                    let nparam = parameter_count(parts[2], name)?;
                     let sig = c_functions.signature(codegen, name, nparam, parts[3])?;
-                    let linkage = if name == "main" {
+                    let linkage = if name == "main" || exports.contains(name) {
                         Linkage::Export
                     } else {
                         Linkage::Local
                     };
-                    let symbol = if extern_symbols.contains(name) {
+                    let symbol = if exports.contains(name) {
+                        library_symbol(name)
+                    } else if extern_symbols.contains(name) {
                         format!("{GLOBAL_SHADOW_PREFIX}{name}")
                     } else {
                         name.to_string()
@@ -404,18 +407,41 @@ pub fn compile_from_ir_with_options(
     Ok(declared_funcs)
 }
 
+fn parameter_count(text: &str, name: &str) -> Result<usize, CompileError> {
+    const MAX_IR_PARAMS: usize = 256;
+    let count: usize = text.parse().map_err(|_| {
+        CompileError::ModuleError(format!(
+            "IR consumer: invalid parameter count '{text}' in function '{name}'"
+        ))
+    })?;
+    if count > MAX_IR_PARAMS {
+        return Err(CompileError::ModuleError(format!(
+            "IR consumer: parameter count {count} exceeds limit {MAX_IR_PARAMS} in function '{name}'"
+        )));
+    }
+    Ok(count)
+}
+
+/// What the linker calls a function that the library exports to programs. The LLVM backend
+/// gives every function this name.
+fn library_symbol(name: &str) -> String {
+    format!("p.{name}")
+}
+
 /// The start of `main`: `pith_runtime_start`, which arms the stack overflow
-/// report, then the static string globals (so any global initializer sees a
-/// valid pointer and any `mut` write survives), then any module tracer
+/// report and which the library leaves to the program, then the static string
+/// globals (so any global initializer sees a valid pointer and any `mut` write
+/// survives), then any module tracer
 /// registration or `__init_globals*` not already invoked explicitly by `main`.
 pub(super) fn emit_main_prologue(
+    name: &str,
     codegen: &mut CodeGen,
     builder: &mut FunctionBuilder<'_>,
     data_gv_cache: &mut HashMap<DataId, cranelift::codegen::ir::GlobalValue>,
     ctx: &ModuleCtx<'_>,
     tokenized: &[Vec<&str>],
 ) {
-    if let Some(&start_id) = ctx.runtime_funcs.get("pith_runtime_start") {
+    if let Some(&start_id) = ctx.runtime_funcs.get("pith_runtime_start").filter(|_| name == "main") {
         let start_ref = codegen
             .module
             .declare_func_in_func(start_id, builder.func);

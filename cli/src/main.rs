@@ -76,13 +76,15 @@ fn compile_object(ir: &Path, output: &Path) -> Result<usize, String> {
 }
 
 /// The runtime's function table by its hash, and the option that has `ir_driver` finish
-/// the IR. Closures stay whole in a build that watches every access to one. A setting
-/// that no build accepts is an error here, ahead of any work.
+/// the IR, and whether the library fits this build. Closures stay whole in a build that watches
+/// every access to one. A setting that no build accepts is an error here, ahead of any work.
 fn print_build_info() -> Result<(), String> {
-    TargetCpu::from_env().map_err(|e| e.to_string())?;
+    let cpu = TargetCpu::from_env().map_err(|e| e.to_string())?;
     let options = CompileOptions::from_env().map_err(|e| e.to_string())?;
     let is_direct = options.inline_small_fns && options.fast_paths();
+    let has_library = options.fit_library() && cpu == TargetCpu::Baseline;
     println!("abi {RUNTIME_ABI}\nfinish {}", if is_direct { "--optimize" } else { "--live" });
+    println!("library {}", if has_library { "yes" } else { "no" });
     Ok(())
 }
 

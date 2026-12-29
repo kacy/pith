@@ -42,6 +42,11 @@ pub struct Declarations:
     pub externs: Map[String, ExternFunction] = {}
     ## the program's functions that C calls, by name
     pub callbacks: Map[String, ExternFunction] = {}
+    ## the functions that other programs call, which makes this one the library
+    pub exports: Set[String] = {}
+    ## the functions of the library that this program calls: the name, how many parameters it
+    ## has, and the kind of its result
+    pub imports: List[(String, Int, String)] = []
 
 fn is_plain(byte: Int) -> Bool:
     return match byte:
@@ -86,6 +91,8 @@ pub fn read_declarations(lines: List[String]) -> Declarations!:
             "struct" => found.structs.add(words[1])
             "extern" => found.externs["c.{words[1]}"] = read_extern(words)!
             "callback" => found.callbacks[words[1]] = read_extern(words)!
+            "export" => found.exports.add(words[1])
+            "import" => found.imports.push((words[1], number(words[2]).unwrap_or(0), words[3]))
             "struct_alias" if found.structs.contains(words[2]) => found.structs.add(words[1])
             "global" =>
                 if let value = initial_value(words[2]):

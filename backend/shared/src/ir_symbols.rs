@@ -14,6 +14,9 @@ pub const INIT_GLOBALS: &str = "__init_globals";
 /// Prefix of imported modules' global-initializer functions (`__init_globals_0`, ...).
 pub const INIT_GLOBALS_PREFIX: &str = "__init_globals_";
 
+/// The function of the library that a program's `main` calls ahead of its own globals.
+pub const LIBRARY_START: &str = "library.start";
+
 /// Whether a function is a thunk the compiler made for a function value or an
 /// interface method. A stack trace leaves these out. The module's own prefix
 /// can come first.

@@ -25,6 +25,7 @@ use cranelift::codegen::ir::{FuncRef, Function, GlobalValue};
 use cranelift::prelude::*;
 use cranelift_module::{DataId, FuncId, Module};
 use pith_backend_shared::ir::{parse_i64_operand, parse_reg, result_abi_payload_type};
+use pith_backend_shared::ir_symbols::LIBRARY_START;
 use pith_backend_shared::runtime_table::AbiType;
 use std::collections::{HashMap, HashSet};
 
@@ -189,8 +190,8 @@ pub(super) fn compile_ir_function_with_loc(
     let mut named_vars: HashMap<String, Variable> = HashMap::new();
     let mut data_gv_cache: HashMap<DataId, GlobalValue> = HashMap::new();
 
-    if func_name == "main" {
-        emit_main_prologue(codegen, &mut builder, &mut data_gv_cache, mctx, &tokenized);
+    if func_name == "main" || func_name == LIBRARY_START {
+        emit_main_prologue(func_name, codegen, &mut builder, &mut data_gv_cache, mctx, &tokenized);
     }
 
     let initial_loc = pith_runtime::backtrace::pack_loc(func_file_id, func_def_line);

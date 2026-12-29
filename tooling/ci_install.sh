@@ -52,7 +52,8 @@ for attempt in 1 2 3; do
   # and apt-get then refuses to run at all until dpkg finishes them.
   timeout 120 sudo dpkg --configure -a
   if [ "$attempt" = 1 ]; then
-    sed -i -E 's#https?://[a-z0-9.-]*archive\.ubuntu\.com/ubuntu#http://archive.ubuntu.com/ubuntu#g' "$parts"/* 2> /dev/null
+    # newer images name a file with a list of mirrors in place of an address
+    sed -i -E 's#(https?://[a-z0-9.-]*archive\.ubuntu\.com/ubuntu|mirror\+file:[^ ]*)#http://archive.ubuntu.com/ubuntu#g' "$parts"/* 2> /dev/null
   fi
   sleep 10
 done

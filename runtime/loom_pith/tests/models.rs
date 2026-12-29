@@ -4,12 +4,25 @@
 
 use std::fs;
 use std::os::unix::fs::symlink;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// An edit of a module that breaks its protocol, and the check of the model that finds it.
 struct Wrong {
     what: &'static str,
+    code: &'static str,
+    instead: &'static str,
+    found_by: &'static str,
+}
+
+const ATOMICS: &str = "runtime/src/atomics.rs";
+const STATE: &str = "runtime/src/fdio/state.rs";
+
+/// An order in a file of the runtime, changed to one that is too weak. This takes no build
+/// (see `src/sync.rs`).
+struct WrongOrder {
+    what: &'static str,
+    file: &'static str,
     code: &'static str,
     instead: &'static str,
     found_by: &'static str,
@@ -90,8 +103,95 @@ fn handle_table() {
             instead: "            pith_atomic_store(place, fresh.address())\n",
             found_by: "two files in a new block",
         },
+        Wrong {
+            what: "a shutdown that is counted twice",
+            code: "            seen := pith_atomic_compare_set(record, state, state + SHUT_DOWN)\n",
+            instead: "            pith_atomic_add(record, SHUT_DOWN)\n            seen := state\n",
+            found_by: "two shutdowns",
+        },
+        Wrong {
+            what: "a shutdown that forgets what others did",
+            code: "            seen := pith_atomic_compare_set(record, state, state + SHUT_DOWN)\n",
+            instead: "            pith_atomic_store(record, state + SHUT_DOWN)\n            seen := state\n",
+            found_by: "a shutdown, a wait and a close",
+        },
+    ];
+    let wrong_orders = [
+        WrongOrder {
+            what: "a load with no order",
+            file: ATOMICS,
+            code: "(*word).load(Ordering::Acquire)",
+            instead: "(*word).load(Ordering::Relaxed)",
+            found_by: "a limit and the next file",
+        },
+        WrongOrder {
+            what: "a store with no order",
+            file: ATOMICS,
+            code: "store(value, Ordering::Release)",
+            instead: "store(value, Ordering::Relaxed)",
+            found_by: "a limit and the next file",
+        },
+        WrongOrder {
+            what: "an add that shows nothing",
+            file: ATOMICS,
+            code: "fetch_add(delta, Ordering::AcqRel)",
+            instead: "fetch_add(delta, Ordering::Acquire)",
+            found_by: "a limit that is set late, and the next file",
+        },
+        WrongOrder {
+            what: "an add that sees nothing",
+            file: ATOMICS,
+            code: "fetch_add(delta, Ordering::AcqRel)",
+            instead: "fetch_add(delta, Ordering::Release)",
+            found_by: "a program that loses its input and its output",
+        },
+        WrongOrder {
+            what: "a fence that is too weak",
+            file: ATOMICS,
+            code: "fence(Ordering::SeqCst)",
+            instead: "fence(Ordering::AcqRel)",
+            found_by: "a wait and a close",
+        },
+        WrongOrder {
+            what: "a fence before a wait that is too weak",
+            file: STATE,
+            code: "fence(Ordering::SeqCst)",
+            instead: "fence(Ordering::AcqRel)",
+            found_by: "a wait and a close",
+        },
     ];
     check("handle_table", "runtime/handle_table.pith", &wrong_versions);
+    check_orders("handle_table", "runtime/handle_table.pith", &wrong_orders);
+}
+
+/// The model is about `pith_atomic_compare_set` alone, so any module will do.
+#[test]
+fn atomics() {
+    let wrong_orders = [
+        WrongOrder {
+            what: "a compare_set that shows nothing",
+            file: ATOMICS,
+            code: "Ordering::AcqRel, Ordering::Acquire",
+            instead: "Ordering::Acquire, Ordering::Acquire",
+            found_by: "a value that goes with a compare_set",
+        },
+        WrongOrder {
+            what: "a compare_set that sees nothing",
+            file: ATOMICS,
+            code: "Ordering::AcqRel, Ordering::Acquire",
+            instead: "Ordering::Release, Ordering::Acquire",
+            found_by: "a value that goes with a compare_set",
+        },
+        WrongOrder {
+            what: "a compare_set that writes nothing and sees nothing",
+            file: ATOMICS,
+            code: "Ordering::AcqRel, Ordering::Acquire",
+            instead: "Ordering::AcqRel, Ordering::Relaxed",
+            found_by: "a compare_set that writes nothing",
+        },
+    ];
+    check("atomics", "runtime/handle_table.pith", &[]);
+    check_orders("atomics", "runtime/handle_table.pith", &wrong_orders);
 }
 
 /// Run a model with a module of the standard library, and with each wrong version of it.
@@ -104,17 +204,42 @@ fn check(model: &str, module: &str, wrong_versions: &[Wrong]) {
 
     for Wrong { what, code, instead, found_by } in wrong_versions {
         assert_eq!(source.matches(code).count(), 1, "{module} no longer has this once: {code}");
-        let mut wrong = build(model, module, &source.replace(code, instead));
-        // to find an error doesn't take the time that a full search does
-        let output = wrong.env_remove("LOOM_MAX_PREEMPTIONS").output().expect("the model");
-        let report = String::from_utf8_lossy(&output.stdout);
-        let finds = |line: &str| line.starts_with("wrong in") && line.ends_with(found_by);
-        let Some(found) = report.lines().find(|line| finds(line)) else {
-            let errors = String::from_utf8_lossy(&output.stderr);
-            panic!("{model}: \"{found_by}\" does not find {what}:\n{report}{errors}");
-        };
-        println!("{what}: {found}");
+        let wrong = build(model, module, &source.replace(code, instead));
+        expect_error(model, wrong, what, found_by);
     }
+}
+
+/// Run a model with each wrong order in the files of the runtime.
+fn check_orders(model: &str, module: &str, wrong_orders: &[WrongOrder]) {
+    let source = fs::read_to_string(repository().join("std").join(module)).expect("the module");
+    build(model, module, &source);
+    for WrongOrder { what, file, code, instead, found_by } in wrong_orders {
+        let runtime = fs::read_to_string(repository().join(file)).expect("a file of the runtime");
+        assert_eq!(runtime.matches(code).count(), 1, "{file} no longer has this once: {code}");
+        let line = runtime.split(code).next().expect("what is before it").lines().count();
+        let orders = |code: &'static str| {
+            code.split("Ordering::").skip(1).map(|rest| rest.trim_end_matches([',', ' ', ')']))
+        };
+        let mut pairs = orders(code).zip(orders(instead));
+        let (order, wrong) = pairs.find(|(order, wrong)| order != wrong).expect("a wrong order");
+        let name = Path::new(file).file_name().expect("a file").to_string_lossy();
+        let mut run = built(model);
+        run.env("PITH_LOOM_WRONG_ORDER", format!("{name}:{line} {order} {wrong}"));
+        expect_error(model, run, what, found_by);
+    }
+}
+
+/// Run a wrong version, which this check has to find.
+fn expect_error(model: &str, mut wrong: Command, what: &str, found_by: &str) {
+    // to find an error doesn't take the time that a full search does
+    let output = wrong.env_remove("LOOM_MAX_PREEMPTIONS").output().expect("the model");
+    let report = String::from_utf8_lossy(&output.stdout);
+    let finds = |line: &str| line.starts_with("wrong in") && line.ends_with(found_by);
+    let Some(found) = report.lines().find(|line| finds(line)) else {
+        let errors = String::from_utf8_lossy(&output.stderr);
+        panic!("{model}: \"{found_by}\" does not find {what}:\n{report}{errors}");
+    };
+    println!("{what}: {found}");
 }
 
 fn repository() -> &'static Path {
@@ -124,8 +249,7 @@ fn repository() -> &'static Path {
 /// Build a model with this source of the module, for the caller to run.
 fn build(model: &str, module: &str, source: &str) -> Command {
     let repository = repository().canonicalize().expect("the repository");
-    let scratch = Path::new(env!("CARGO_TARGET_TMPDIR"));
-    let work = scratch.join(model);
+    let work = work_of(model);
     // a toolchain of its own, whose std has the module and the model
     let std = work.join("std");
     let _ = fs::remove_dir_all(&work);
@@ -137,20 +261,31 @@ fn build(model: &str, module: &str, source: &str) -> Command {
     let main = std.join("loom_model.pith");
     fs::write(&main, with_loom(&model_source)).expect("written");
 
-    // cargo puts the library next to this folder
-    let library = scratch.with_file_name("release");
-    let program = work.join("model");
-    let built = Command::new(repository.join("target/release/pith"))
-        .args(["build".as_ref(), main.as_os_str(), "-o".as_ref(), program.as_os_str()])
+    let output = Command::new(repository.join("target/release/pith"))
+        .args(["build".as_ref(), main.as_os_str(), "-o".as_ref(), work.join("model").as_os_str()])
         .env("PITH_HOME", &work)
         .env("PITH_RUNTIME_LIB", repository.join("target/release/libpith_runtime.a"))
-        .env("LIBRARY_PATH", &library)
+        .env("LIBRARY_PATH", library())
         .output()
         .expect("pith");
-    assert!(built.status.success(), "{model}:\n{}", String::from_utf8_lossy(&built.stderr));
-    let mut run = Command::new(program);
-    run.env("LD_LIBRARY_PATH", &library);
+    assert!(output.status.success(), "{model}:\n{}", String::from_utf8_lossy(&output.stderr));
+    built(model)
+}
+
+/// The program that `build` made last for a model.
+fn built(model: &str) -> Command {
+    let mut run = Command::new(work_of(model).join("model"));
+    run.env("LD_LIBRARY_PATH", library());
     run
+}
+
+fn work_of(model: &str) -> PathBuf {
+    Path::new(env!("CARGO_TARGET_TMPDIR")).join(model)
+}
+
+/// Where cargo puts this library.
+fn library() -> PathBuf {
+    Path::new(env!("CARGO_TARGET_TMPDIR")).with_file_name("release")
 }
 
 /// Fill the directory `to` with links to what is in `from`, except for the file at this path

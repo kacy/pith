@@ -6,6 +6,9 @@
 //! gives `pith_loom_check` up to three functions, which run side by side in every order that
 //! the memory model allows. `make loom-check` does all of this.
 //!
+//! The operations here are those of the runtime. This library compiles the same file, and the
+//! one that reads the state of a handle before a wait, with the types in `sync.rs`.
+//!
 //! # To add a model
 //!
 //! 1. Write `models/NAME.pith`. It calls the functions of the module itself, never a copy of
@@ -13,15 +16,19 @@
 //! 2. Add it to `tests/models.rs`, with wrong versions of the module. Each is an edit of its
 //!    source that one of the checks has to find. A check that finds nothing is no use, and
 //!    this is how one knows. Take away each order and each step that the module depends on.
+//!    The wrong orders in the files of the runtime need no build: see `sync.rs`.
 //!
 //! # What a model can't see
 //!
 //! - Only words that go through the atomic operations are in the model. A value in plain
 //!   memory looks right in every order. A module that hands such a value to another task has to
-//!   use the relaxed operations for it, which cost no more once they are inline.
+//!   use the relaxed operations for it.
 //! - A word has the value that its memory had before the check. Fresh memory from `calloc` is
 //!   zero for everyone, so a model can't tell that its address was given away too early.
 //!   Memory that is freed and allocated again during one order keeps the words it had.
+//! - The two files of the runtime are all of it that a model runs. A model stands in for the
+//!   reactor with words of its own. And no check needs the `Acquire` in `fdio/state.rs`,
+//!   because a wait that ends reads nothing that the close wrote.
 //! - Loom takes `SeqCst` on a load, a store or an exchange for `AcqRel`, and reports errors
 //!   that can't happen. It does know a `SeqCst` fence, which is why there is no `SeqCst`
 //!   operation to call.
@@ -41,115 +48,71 @@
 //!   a panic can't pass through Pith code.
 #![cfg(loom)]
 
-use loom::sync::atomic::{fence, AtomicI64, Ordering::*};
-use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
-use std::rc::Rc;
+#[path = "../../src/atomics.rs"]
+mod atomics;
+#[path = "../../src/fdio/state.rs"]
+#[allow(dead_code)]
+mod state;
+mod sync;
+
+use state::HandleState;
+use std::sync::atomic::Ordering::*;
 use std::sync::Arc;
+use sync::AtomicI64;
 
-/// How many words a model can use.
-const WORDS: usize = 32;
-
-/// A word of the program, as loom has it. Loom wants its words made before the threads start,
-/// and which addresses the program uses is known only later. So each starts at 0, and counts
-/// from what the memory held.
-struct Word {
-    change: AtomicI64,
-    start: Cell<i64>,
-}
-
-/// The words of the order that is running. All of loom's threads run on one thread of the
-/// system, so they share it.
-#[derive(Default)]
-struct Words {
-    unused: Vec<Rc<Word>>,
-    by_address: HashMap<i64, Rc<Word>>,
-}
-
-std::thread_local! {
-    static WORDS_IN_USE: RefCell<Option<Words>> = const { RefCell::new(None) };
-}
-
-/// The word at an address, or none outside of a check, where the memory itself is used.
-fn word_at(address: i64) -> Option<Rc<Word>> {
-    WORDS_IN_USE.with_borrow_mut(|words| {
-        let Words { unused, by_address } = words.as_mut()?;
-        let word = by_address.entry(address).or_insert_with(|| {
-            let word = unused.pop().expect("a model with more words than WORDS");
-            // SAFETY: as in the runtime, this is the address of a word. No check writes to it.
-            word.start.set(unsafe { *(address as *const i64) });
-            word
-        });
-        Some(word.clone())
-    })
-}
-
-fn load(address: i64, order: std::sync::atomic::Ordering) -> i64 {
-    match word_at(address) {
-        Some(word) => word.change.load(order).wrapping_add(word.start.get()),
-        // SAFETY: as in the runtime, this is the address of a word.
-        None => unsafe { *(address as *const i64) },
-    }
-}
-
-fn store(address: i64, value: i64, order: std::sync::atomic::Ordering) {
-    match word_at(address) {
-        Some(word) => word.change.store(value.wrapping_sub(word.start.get()), order),
-        // SAFETY: as in the runtime, this is the address of a word.
-        None => unsafe { *(address as *mut i64) = value },
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn pith_loom_load(word: i64) -> i64 {
-    load(word, Acquire)
-}
-
-#[no_mangle]
-pub extern "C" fn pith_loom_load_relaxed(word: i64) -> i64 {
-    load(word, Relaxed)
-}
-
-#[no_mangle]
-pub extern "C" fn pith_loom_store(word: i64, value: i64) {
-    store(word, value, Release);
-}
-
-#[no_mangle]
-pub extern "C" fn pith_loom_store_relaxed(word: i64, value: i64) {
-    store(word, value, Relaxed);
-}
-
-#[no_mangle]
-pub extern "C" fn pith_loom_compare_set(address: i64, old: i64, new: i64) -> i64 {
-    let Some(word) = word_at(address) else {
-        let seen = load(address, Relaxed);
-        if seen == old {
-            store(address, new, Relaxed);
+/// Gives a function another name for the linker, the one that `tests/models.rs` puts in the
+/// calls of Pith code. The program has the runtime's functions under their own names.
+macro_rules! name_for_pith {
+    ($($name:ident = $function:path, ($($argument:ident: $type:ty),*) $(-> $result:ty)?;)*) => {$(
+        /// # Safety
+        /// As for the function of the runtime.
+        #[no_mangle]
+        pub unsafe extern "C" fn $name($($argument: $type),*) $(-> $result)? {
+            $function($($argument),*)
         }
-        return seen;
-    };
-    let start = word.start.get();
-    let (old, new) = (old.wrapping_sub(start), new.wrapping_sub(start));
-    let seen = word.change.compare_exchange(old, new, AcqRel, Acquire);
-    seen.unwrap_or_else(|seen| seen).wrapping_add(start)
+    )*};
 }
 
-#[no_mangle]
-pub extern "C" fn pith_loom_add(address: i64, delta: i64) -> i64 {
-    let Some(word) = word_at(address) else {
-        let seen = load(address, Relaxed);
-        store(address, seen.wrapping_add(delta), Relaxed);
-        return seen;
-    };
-    word.change.fetch_add(delta, AcqRel).wrapping_add(word.start.get())
+name_for_pith! {
+    pith_loom_load = atomics::pith_atomic_load, (word: *const AtomicI64) -> i64;
+    pith_loom_load_relaxed = atomics::pith_atomic_load_relaxed, (word: *const AtomicI64) -> i64;
+    pith_loom_store = atomics::pith_atomic_store, (word: *const AtomicI64, value: i64);
+    pith_loom_store_relaxed = atomics::pith_atomic_store_relaxed, (word: *const AtomicI64, value: i64);
+    pith_loom_compare_set = atomics::pith_atomic_compare_set, (word: *const AtomicI64, old: i64, new: i64) -> i64;
+    pith_loom_add = atomics::pith_atomic_add, (word: *const AtomicI64, delta: i64) -> i64;
+    pith_loom_fence = atomics::pith_atomic_fence, ();
 }
 
+/// Whether a wait may go on, which the runtime asks once it has noted where it waits. `state`
+/// is the state of a handle.
+///
+/// # Safety
+/// It must be the address of a word.
 #[no_mangle]
-pub extern "C" fn pith_loom_fence() {
-    if WORDS_IN_USE.with_borrow(Option::is_some) {
-        fence(SeqCst);
-    }
+pub unsafe extern "C" fn pith_loom_may_wait(state: *const AtomicI64) -> i64 {
+    // SAFETY: the caller's, as above.
+    HandleState(unsafe { &*state }).is_active().into()
+}
+
+/// Add to a word that the model itself counts with, which no wrong order of the runtime
+/// changes.
+///
+/// # Safety
+/// `word` must be the address of a word.
+#[no_mangle]
+pub unsafe extern "C" fn pith_loom_note(word: *const AtomicI64, count: i64) {
+    // SAFETY: the caller's, as above.
+    unsafe { (*word).fetch_add(count, AcqRel) };
+}
+
+/// Read such a word.
+///
+/// # Safety
+/// `word` must be the address of a word.
+#[no_mangle]
+pub unsafe extern "C" fn pith_loom_noted(word: *const AtomicI64) -> i64 {
+    // SAFETY: the caller's, as above.
+    unsafe { (*word).load(Acquire) }
 }
 
 /// Call a Pith function by its closure, whose second word is the address of the code.
@@ -170,9 +133,7 @@ pub extern "C" fn pith_loom_check(first: i64, second: i64, third: i64, is_right:
     let mut builder = loom::model::Builder::new();
     builder.preemption_bound = builder.preemption_bound.or(Some(3));
     builder.check(move || {
-        let unused = || Rc::new(Word { change: AtomicI64::new(0), start: Cell::new(0) });
-        let words = Words { unused: (0..WORDS).map(|_| unused()).collect(), ..Words::default() };
-        WORDS_IN_USE.set(Some(words));
+        sync::begin_order();
         let others = [first, second].map(|body| loom::thread::spawn(move || call(body)));
         call(third);
         for other in others {
@@ -181,7 +142,7 @@ pub extern "C" fn pith_loom_check(first: i64, second: i64, third: i64, is_right:
         let (orders, wrong) = &*counts;
         orders.fetch_add(1, Relaxed);
         wrong.fetch_add(i64::from(call(is_right) == 0), Relaxed);
-        WORDS_IN_USE.set(None);
+        sync::end_order();
     });
     match result.1.load(Relaxed) {
         0 => result.0.load(Relaxed),

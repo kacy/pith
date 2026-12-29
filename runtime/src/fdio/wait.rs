@@ -1,40 +1,12 @@
 //! Waiting until a file is ready.
 
-use super::MAX_WAIT_MS;
+use super::{state::HandleState, MAX_WAIT_MS};
 use crate::concurrency::green;
 use crate::netpoll;
 use std::os::unix::io::RawFd;
-use std::sync::atomic::{fence, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-
-/// The state that `std.runtime.handle_table` keeps of a handle. Whoever waits holds the
-/// handle, so the state stays that of this handle.
-#[derive(Clone, Copy)]
-pub(super) struct HandleState<'a>(pub(super) &'a AtomicU64);
-
-impl HandleState<'_> {
-    /// these two are the same in `handle_table.pith`.
-    pub(super) const LIVE: u64 = 1 << 31;
-    pub(super) const SHUT_DOWN: u64 = 1 << 28;
-
-    /// A wait notes first where it is going to wait, and then looks here. A close or a
-    /// shutdown changes the state first, and then looks for waits. Both have a fence between
-    /// the two steps, so one of them sees the other.
-    fn load(self) -> u64 {
-        fence(Ordering::SeqCst);
-        self.0.load(Ordering::Acquire)
-    }
-
-    fn is_live(self) -> bool {
-        self.load() & Self::LIVE != 0
-    }
-
-    /// whether the handle is open, and not shut down.
-    fn is_active(self) -> bool {
-        self.load() & (Self::LIVE | Self::SHUT_DOWN) == Self::LIVE
-    }
-}
 
 /// The threads that wait in `poll` for a file with a handle: the file, and what wakes the
 /// thread. `main` waits like this, and every task does with `PITH_GREEN=0`.

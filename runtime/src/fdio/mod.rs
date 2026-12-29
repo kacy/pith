@@ -87,6 +87,7 @@ pub(crate) fn deadline_after_ms(ms: i64) -> Option<Instant> {
 
 mod handle;
 mod pipe;
+mod state;
 mod wait;
 #[cfg(test)]
 mod tests;

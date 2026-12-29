@@ -472,9 +472,12 @@ order that a test almost never hits, or that only ARM processors have.
 
 - The models of Rust code are in `runtime/src/loom_models/` and next to the code.
 - The models of Pith code are in `runtime/loom_pith/models/`. The test builds the module of
-  the standard library itself, with loom's words behind the `pith_atomic_` functions. Then it
-  builds wrong versions of the module, each with one edit, such as a fence that is gone, and
-  fails unless the model finds the error. `std/runtime/handle_table.pith` is the first one.
+  the standard library itself. The `pith_atomic_` functions it calls are those of the runtime,
+  from the same `runtime/src/atomics.rs`, with loom's words. So is the look at a handle's state
+  before a wait (`runtime/src/fdio/state.rs`).
+- Then the test builds wrong versions of the module, each with one edit, such as a fence that
+  is gone. It also runs the model with each order in these two files made too weak. It fails
+  unless the model finds the error. `std/runtime/handle_table.pith` is the first module.
 
 If you change such a module, change its model and its wrong versions with it. An edit that no
 longer applies fails the test. `runtime/loom_pith/src/lib.rs` explains how to add a model,
@@ -482,6 +485,10 @@ and what a model can't see. The main limits: loom sees only the words that go th
 atomic functions, it takes a `SeqCst` operation for a weaker one, so use a fence, and it can
 miss an error that needs load buffering, which ARM has. So run the code on ARM Linux and
 under the thread sanitizer too.
+
+No model needs the `Acquire` of the load in `runtime/src/fdio/state.rs`: a wait that finds its
+handle closed reads nothing that the close wrote. The models of Pith code also leave out what
+the runtime does with a wait afterwards, in the reactor or in `poll`.
 
 ## The crash guard
 

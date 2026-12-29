@@ -4,10 +4,11 @@
 //! The handles are in Pith, and so are reading, writing, closing and time limits. What is
 //! here depends on the reactor. It takes the number of a file, which its caller holds.
 
-use super::wait::{wait_for_handle, wait_for_handle_level, wake_threads, HandleState};
+use super::state::HandleState;
+use super::wait::{wait_for_handle, wait_for_handle_level, wake_threads};
 use crate::netpoll;
+use crate::sync::AtomicI64;
 use std::os::unix::io::RawFd;
-use std::sync::atomic::AtomicU64;
 
 /// Wait until a file that a call just found not to be ready can be read or written, but for
 /// at most `timeout_ms`, or for as long as it takes when that is negative. Returns 1 when
@@ -22,7 +23,7 @@ pub unsafe extern "C" fn pith_file_wait(
     number: i64,
     to_read: i64,
     timeout_ms: i64,
-    state: *const AtomicU64,
+    state: *const AtomicI64,
 ) -> i64 {
     // SAFETY: Guaranteed by the caller.
     let state = HandleState(unsafe { &*state });
@@ -38,7 +39,7 @@ pub unsafe extern "C" fn pith_file_ready(
     number: i64,
     to_read: i64,
     timeout_ms: i64,
-    state: *const AtomicU64,
+    state: *const AtomicI64,
 ) -> i64 {
     // SAFETY: Guaranteed by the caller.
     let state = HandleState(unsafe { &*state });
@@ -75,13 +76,13 @@ mod tests {
     /// a file with the state of a handle, and the other end of the file.
     struct Held {
         file: UnixStream,
-        state: AtomicU64,
+        state: AtomicI64,
     }
 
     impl Held {
         fn pair() -> (Arc<Held>, UnixStream) {
             let (file, theirs) = UnixStream::pair().expect("a pair of sockets");
-            (Arc::new(Held { file, state: AtomicU64::new(HandleState::LIVE) }), theirs)
+            (Arc::new(Held { file, state: AtomicI64::new(HandleState::LIVE) }), theirs)
         }
 
         fn number(&self) -> i64 {
@@ -99,7 +100,7 @@ mod tests {
         }
 
         /// change the state while a thread waits, and return what the wait does.
-        fn wait_until(self: Arc<Held>, state: u64) -> i64 {
+        fn wait_until(self: Arc<Held>, state: i64) -> i64 {
             let waiting = Arc::clone(&self);
             let waiter = thread::spawn(move || waiting.wait(true, -1));
             thread::sleep(Duration::from_millis(30));

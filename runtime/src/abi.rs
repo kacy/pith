@@ -206,7 +206,7 @@ mod tests {
             let lines: Vec<&str> = text.lines().collect();
             let mut i = 0;
             while i < lines.len() {
-                if lines[i].trim() == "#[no_mangle]" {
+                if ["#[no_mangle]", "#[cfg_attr(not(loom), no_mangle)]"].contains(&lines[i].trim()) {
                     // Skip `#[no_mangle] pub static ...` exports (non-function data symbols).
                     let next_item = lines[i + 1..]
                         .iter()

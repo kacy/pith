@@ -9,7 +9,7 @@
 //!   closures, headered cstrings, per-thread object pools, TLS globals, scalar
 //!   builtins), [`cycle`] (stop-the-world cycle collector), [`share`],
 //!   [`child_kind`], [`quarantine`], [`switches`], [`handle_registry`],
-//!   [`failure`], [`stack_guard`], [`overflow_trap`], [`ffi_util`], [`sync`],
+//!   [`failure`], [`atomics`], [`stack_guard`], [`overflow_trap`], [`ffi_util`], [`sync`],
 //!   [`perf`], [`sampler`], [`alloc_sites`], [`int_hash`].
 //! - **Strings, Bytes & Collections**: [`strings`] (length, UTF-8 slicing,
 //!   split/replace/trim/case, formatting, SIMD/SWAR search), [`bytes`]
@@ -75,6 +75,7 @@ macro_rules! acquire_last_count {
 // --- Core ABI, Memory, ARC, Diagnostics & Traps ---
 pub mod abi;
 pub mod alloc_sites;
+pub mod atomics;
 pub mod backtrace;
 pub mod child_kind;
 pub mod cycle;

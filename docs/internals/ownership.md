@@ -679,6 +679,14 @@ gaps are all bounded leaks rather than dangling pointers:
   payload. The caller takes over the payload's count and frees the shell,
   so a destructor left in place would release the payload while the
   caller still uses it.
+  A local's cleanup releases the payload with the box only when a function,
+  a task or a method of a `String` or `Bytes` built the box for this frame
+  (`ir_builds_its_own_box`). A result that is read out of a tuple, a struct,
+  a container or a branch can still have its first holder, even when the
+  value it was read from is a temporary: `pair(p).0` is the box of `p`. Such
+  a local gives the box the destructor and drops its count on the box alone.
+  A result that a parameter of type `(T!)?` wraps on the way into a call
+  belongs to the wrapper, and the caller releases only the wrapper.
   Tuple-typed registers the emitter cannot tie back to a literal still
   strand their box.
 - **A collection literal the checker cannot type builds an untagged

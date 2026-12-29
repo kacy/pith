@@ -690,7 +690,8 @@ pub fn ir_runtime_opt_producer_payload_kind(idx: Int, emit_name: String, obj_typ
 # function or a task builds a box for its caller (ir_emit_result_box_unshare). any other
 # read, of a field, an element, a tuple's part or a branch, can end in a box that a holder
 # has as well, also when the holder was a temporary: `pair(p).0` is `p`. so can what a
-# built-in method takes out of its receiver, `boxes.take(key)`.
+# built-in method takes out of its receiver, `boxes.take(key)`, though not what one makes
+# of a String or Bytes, `body.to_string_utf8()`.
 fn ir_builds_its_own_box(idx: Int) -> Bool:
     node := get_node(idx)
     if ir_expr_is_borrowed(idx):
@@ -699,6 +700,9 @@ fn ir_builds_its_own_box(idx: Int) -> Bool:
         return true
     if node.kind != "method_call" or node.children.len() == 0:
         return false
+    recv_tid := c_get_expr_type(node.children[0])
+    if recv_tid >= 0 and get_type_info(recv_tid).kind == "primitive":
+        return true
     if ir_resolve_module_alias_method_call_name(idx).len() > 0:
         return true
     return ir_lookup_impl_method_for(node.children[0], ir_method_receiver_type(node), ir_plain_method_name(node.value)).len() > 0

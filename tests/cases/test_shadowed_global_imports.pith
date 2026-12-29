@@ -1,0 +1,73 @@
+# a local with the name of something that another module declares has it in its own block only.
+import shadowed_globals as shared
+from shadowed_globals import count, describe, double, first_of, label, state, total, trail, words
+from shadowed_globals import double as twice, ratio as share, total as sum
+from shadowed_globals_star import starred
+
+fn read(local: Bool) -> String:
+    if local:
+        count := "own".to_upper()
+        label := 1.5
+        share := [label]
+        shared := "alias".to_upper()
+        return "{count} {label} {share} {shared} {shared.len()}"
+    return "{count} {label} {share} {shared.count} {shared.label} {shared.state()}"
+
+fn write(local: Bool):
+    for _i in 0..1:
+        if local:
+            mut total := 0.5
+            total += 1.0
+            mut words := {"w".to_upper(): 1}
+            words["x"] = 2
+            mut trail := "own".to_upper()
+            trail += "!"
+            print("{total} {words} {trail}")
+        else:
+            total += 1
+            total = total * 2
+            words.push("w2".to_upper())
+            words[0] = "w0".to_upper()
+            words = [words[1], words[0]]
+            trail = [label]
+            trail.push("t2".to_upper())
+    print("{total} {words} {trail}")
+
+fn calls(local: Bool) -> String:
+    mut made := [double]
+    if local:
+        double := "text".to_upper()
+        first_of := fn(items: List[Int]) -> Int => items[1]
+        describe := double + "!"
+        return "{double} {first_of([1, 2])} {describe} {made[0](4)}"
+    made.push(double)
+    return "{double(3)} {first_of([1, 2])} {first_of(["a"])} {describe(2, true)} {[1, 2].map(double)} {made[1](5)}"
+
+# a name that an import gives with `as`
+fn aliased(twice: fn(Int) -> Int, local: Bool) -> String:
+    if local:
+        mut sum := "own".to_upper()
+        sum += "!"
+        sum = sum + "?"
+        share := [twice(4), 5]
+        return "{sum} {sum.len()} {share} {share[0]} {[1].map(twice)}"
+    sum += 1
+    return "{sum} {share}"
+
+fn alias_loop() -> String:
+    mut found: List[String] := []
+    for twice in [1.5]:
+        found.push("{twice}")
+    made := twice
+    return "{found} {twice(3)} {made(4)}"
+
+fn main():
+    for local in [true, false, true]:
+        print(read(local))
+        write(local)
+        print(calls(local))
+        print(starred(local))
+        print(aliased(fn(n: Int) => n + 100, local))
+    print(alias_loop())
+    print("{describe("d", true)} {describe("d", false)} {describe(1.5, false)}")
+    print(state())

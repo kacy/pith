@@ -210,6 +210,7 @@ cases=(
   tests/leaks/leak_weak_read_consumers
   tests/leaks/leak_match_view_pin
   tests/leaks/leak_getter_shell_consumers
+  tests/leaks/leak_getter_outlives_container
   tests/leaks/leak_weak_capture_cycle
   tests/leaks/leak_closure_captured_optional
   tests/leaks/leak_optional_plain_compare
@@ -230,6 +231,8 @@ cases=(
   tests/leaks/leak_higher_order_chain
   tests/leaks/leak_pad_result
   tests/leaks/leak_imported_global_store
+  tests/leaks/leak_module_global_store
+  tests/leaks/leak_shadowed_names
   tests/leaks/leak_temporary_container_reads
   tests/leaks/leak_interpolated_collection
   tests/leaks/leak_interp_early_exit

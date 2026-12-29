@@ -6,21 +6,21 @@ from ast import Node, get_node, node_child, node_child_count, node_kind, node_va
 from checker import c_argument_widens_to_optional, c_argument_widens_to_result, c_get_expr_type, c_is_interface_value_type, c_pattern_type, c_result_widening_target
 from checker_tables import struct_declared_module
 from types import TID_NONE, TID_VOID, get_type_info
-from ir_count_marks import ir_count_mark_kind, ir_emit_holds_mark
+from ir_count_marks import ir_count_mark_kind, ir_emit_holds_mark, ir_emit_value_mark
 from ir_ast_helpers import ir_list_contains
-from ir_common import IrForBindingNames, IrIfBranch, ir_collect_bind_parts, ir_collect_if_branch, ir_for_binding_names, ir_global_storage_symbol, ir_import_target_name, ir_push_string, ir_remove_string, ir_stmt_is_expr, ir_unpack_field_index
+from ir_common import IrForBindingNames, IrIfBranch, ir_collect_bind_parts, ir_collect_if_branch, ir_for_binding_names, ir_push_string, ir_remove_string, ir_stmt_is_expr, ir_unpack_field_index
 from ir_metadata import ir_opt_getter_pair_name
 from ir_builder import ir_emit, ir_emit_func_meta, ir_emit_loc, ir_label, ir_new_temp_name, ir_reg, ir_str, ir_zero_reg, TEST_ERROR_VALUE
-from ir_state import IR_DEFER_RELEASE, IrEmitHooks, ir_active_generic_concrete_types, ir_active_generic_params, ir_boxed_enums, ir_break_stack, ir_caught_error_reg, ir_closure_return_kinds, ir_continue_stack, ir_count_marks, ir_counter_steps, ir_current_func_display_name, ir_current_func_miss_fails, ir_current_func_optional_inner_kind, ir_current_func_result_depth, ir_current_func_return_kind, ir_current_func_returns_result, ir_current_impl_type, ir_current_source_file_id, ir_defer_emit_limit, ir_defer_is_err, ir_defer_loop_base_stack, ir_defer_loop_enter, ir_defer_loop_exit, ir_defer_loop_slots, ir_defer_nodes, ir_defer_holds_lock, ir_defer_push_scope, ir_defer_register, ir_defer_register_release, ir_defer_register_unlock, ir_defer_register_unlock_borrowed, ir_defer_scope_starts, ir_defer_unlock_slots, ir_emit_tests, ir_emitting_main_body, ir_emitting_test_func, ir_enter_nested_func, ir_exact_int_arith, ir_for_count, ir_getter_consumed_idx, ir_global_kinds, ir_inflight_drop, ir_inflight_pop, ir_inflight_push, ir_inflight_regs, ir_lambda_borrows_captures, ir_lambda_count, ir_lambda_on_stack, ir_last_lambda_symbol, ir_last_was_ret, ir_leave_nested_func, ir_local_sym, ir_loop_iter_kinds, ir_loop_iter_vars, ir_loop_var_pop, ir_loop_var_push, ir_loop_var_slot, ir_loop_var_slot_name, ir_loop_var_slots, ir_locals_may_drop, ir_map_value_types, ir_module_aliases, ir_opt_pair_consumed_idx, ir_opt_pair_flag_regs, ir_optional_tuple_dtor_needed, ir_plain_int_arith, ir_rc_locals, ir_rc_prologue_captures, ir_rcall_defer_idx, ir_rcall_flag_reg, ir_rcall_pair_ready, ir_rcall_val_reg, ir_return_move_candidates, ir_return_moved_names, ir_returned_local_name, ir_set_match_pin, ir_shared_err_label, ir_shared_oob_label, ir_stack_box_built, ir_stack_box_call_idx, ir_stack_closure_names, ir_stack_closure_regs, ir_stack_tuple_names, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_tail_match_node, ir_task_owner_locals, ir_tuple_cascade_names, ir_tuple_local_tid, ir_var_regs, ir_var_types, ir_weak_capture_names, ir_loop_head_depth
+from ir_state import IR_DEFER_RELEASE, IrEmitHooks, ir_active_generic_concrete_types, ir_active_generic_params, ir_boxed_enums, ir_break_stack, ir_caught_error_reg, ir_closure_return_kinds, ir_continue_stack, ir_count_marks, ir_counter_steps, ir_current_func_display_name, ir_current_func_miss_fails, ir_current_func_optional_inner_kind, ir_current_func_result_depth, ir_current_func_return_kind, ir_current_func_returns_result, ir_current_impl_type, ir_current_source_file_id, ir_defer_emit_limit, ir_defer_is_err, ir_defer_loop_base_stack, ir_defer_loop_enter, ir_defer_loop_exit, ir_defer_loop_slots, ir_defer_nodes, ir_defer_holds_lock, ir_defer_push_scope, ir_defer_register, ir_defer_register_release, ir_defer_register_unlock, ir_defer_register_unlock_borrowed, ir_defer_scope_starts, ir_defer_unlock_slots, ir_emit_tests, ir_emitting_main_body, ir_emitting_test_func, ir_enter_nested_func, ir_exact_int_arith, ir_for_count, ir_getter_consumed_idx, ir_inflight_drop, ir_inflight_pop, ir_inflight_push, ir_inflight_regs, ir_lambda_borrows_captures, ir_lambda_count, ir_lambda_on_stack, ir_last_lambda_symbol, ir_last_was_ret, ir_leave_nested_func, ir_local_sym, ir_loop_iter_kinds, ir_loop_iter_vars, ir_loop_var_pop, ir_loop_var_push, ir_loop_var_slot, ir_loop_var_slot_name, ir_loop_var_slots, ir_locals_may_drop, ir_map_value_types, ir_module_aliases, ir_opt_pair_consumed_idx, ir_optional_tuple_dtor_needed, ir_plain_int_arith, ir_rc_locals, ir_rc_prologue_captures, ir_rcall_defer_idx, ir_rcall_flag_reg, ir_rcall_pair_ready, ir_rcall_val_reg, ir_return_move_candidates, ir_return_moved_names, ir_returned_local_name, ir_set_match_pin, ir_shared_err_label, ir_shared_oob_label, ir_stack_box_built, ir_stack_box_call_idx, ir_stack_closure_names, ir_stack_closure_regs, ir_stack_tuple_names, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_tail_match_node, ir_task_owner_locals, ir_tuple_cascade_names, ir_tuple_local_tid, ir_var_regs, ir_var_types, ir_weak_capture_names, ir_loop_head_depth
 from ir_types import ir_bytes_keyed_type, ir_checked_index_type, ir_checked_type, ir_is_declared_callable, ir_list_element_kind, ir_lookup_name_type, ir_lookup_specialized_method, ir_rc_kind, ir_retkind, ir_strip_type_args, ir_type_from_tid
-from ir_symbols import ir_import_declares_global, ir_plain_method_name, ir_resolve_map_value_type_node, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node
+from ir_symbols import ir_import_global_name, ir_plain_method_name, ir_resolve_map_value_type_node, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node
 from ir_primitives import ir_compound_assignment_ir_op, ir_decode_result_value, ir_emit_bool_literal, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call4, ir_emit_float_literal, ir_emit_int_literal, ir_emit_int_literal_text, ir_emit_label, ir_emit_named_field_access, ir_emit_opt_shell_release, ir_emit_optional_none_value, ir_emit_optional_owned_some, ir_emit_optional_some_value, ir_emit_result_flag_field, ir_emit_result_value_field, ir_emit_simple_binary, ir_emit_string_literal, ir_emit_tuple_field_access, ir_emit_unary_op, ir_emit_weak_field_read, ir_kinded_rebind, ir_optional_flag_field, ir_optional_value_as, ir_optional_value_field, ir_rc_release_enabled, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind, ir_string_release_reg, ir_string_retain_reg, ir_uses_result_abi
 from ir_collections_ops import ir_for_iter_conversion_call, ir_for_iter_conversion_return_kind, ir_for_iter_item_kind, ir_for_len_call_name, ir_index_get_call_name, ir_index_set_call_name, ir_lookup_map_value_type_for_expr, ir_map_add_or_insert_call_name, ir_map_try_upsert_add_call_name, ir_map_upsert_add_call_name
 from ir_match_emit import ir_emit_match_expr, ir_emit_match_return, ir_function_tail_match
 from ir_storage_emit import ir_emit_element_tag_const, ir_emit_func_header, ir_emit_local_slot_load, ir_emit_name_load, ir_emit_name_store, ir_name_is_func_local, ir_name_is_threadlocal, ir_resolve_storage_name
-from ir_type_infer import ir_await_retkind, ir_checked_struct_field_index, ir_checked_struct_field_type, ir_checked_target_type, ir_compound_op, ir_container_store_takes_count, ir_emit_result_ok_field_for_expr, ir_expr_result_kind, ir_field_lookup_key, ir_fn_miss_fails, ir_fn_return_result_depth, ir_fn_returns_result, ir_fused_add_declines, ir_index_get_opt_call_name, ir_index_supports_propagate, ir_infer_type, ir_int_checks_overflow, ir_interface_coercion, ir_is_unsigned_word, ir_list_kind_store_name, ir_lookup_impl_method_for, ir_map_init_target, ir_map_kind_store_name, ir_method_call_arg_expr, ir_method_receiver_type, ir_narrow_sized_result, ir_narrow_to_tid, ir_optional_inner_type_of_node, ir_optional_inner_type_of_tid, ir_optional_payload_rc_kind, ir_owned_container_store_name, ir_record_lambda_binding, ir_resolve_field_lookup_key, ir_result_payload_rc_kind, ir_store_learns_kind, ir_struct_field_is_weak, ir_struct_fn_field_return_kind, ir_substitute_type_name, ir_tid_result_depth, ir_try_checked_field_read, ir_type_is_scalar_word, ir_variant_receiver_enum_name
+from ir_type_infer import ir_await_retkind, ir_checked_struct_field_index, ir_checked_struct_field_type, ir_checked_target_type, ir_compound_op, ir_container_store_takes_count, ir_emit_result_ok_field_for_expr, ir_expr_result_kind, ir_field_lookup_key, ir_fn_miss_fails, ir_fn_return_result_depth, ir_fn_returns_result, ir_fused_add_declines, ir_index_get_opt_call_name, ir_index_supports_propagate, ir_infer_type, ir_int_checks_overflow, ir_interface_coercion, ir_is_unsigned_word, ir_list_kind_store_name, ir_lookup_impl_method_for, ir_map_init_target, ir_map_store_target, ir_map_kind_store_name, ir_method_call_arg_expr, ir_method_receiver_type, ir_narrow_sized_result, ir_narrow_to_tid, ir_optional_inner_type_of_node, ir_optional_inner_type_of_tid, ir_optional_payload_rc_kind, ir_owned_container_store_name, ir_record_lambda_binding, ir_resolve_field_lookup_key, ir_result_payload_rc_kind, ir_store_learns_kind, ir_struct_field_is_weak, ir_struct_fn_field_return_kind, ir_substitute_type_name, ir_tid_result_depth, ir_try_checked_field_read, ir_type_is_scalar_word, ir_variant_receiver_enum_name
 from ir_analysis import ir_assign_targets_global_slot, ir_collect_lambda_parts, ir_count_insert_value, ir_count_update_delta, ir_find_free_vars, ir_index_offset_unchecked, ir_later_operands_drop, ir_node_type_may_drop, ir_mark_counter_steps, ir_mark_guarded_steps, ir_pure_read_expr, ir_single_stmt, ir_subtree_keeps_storage, ir_upsert_delta_idx
-from ir_rc_lifecycle import ir_attach_result_box_dtor, ir_attach_result_box_dtor_for_tid, ir_branches_take_counts, ir_captures_are_frame_locals, ir_captures_uncounted, ir_discard_chain_root, ir_discarded_branch_value_is_owned, ir_emit_for_value_release, ir_emit_inflight_for_loop_jump, ir_emit_pair_payload_release, ir_emit_rc_cleanup, ir_emit_rc_prologue, ir_emit_release_result_error, ir_emit_result_box_release, ir_emit_result_box_unshare, ir_emit_task_owner_detach, ir_expr_is_borrowed, ir_expr_is_fresh_optional_shell, ir_extraction_operand_class, ir_for_iterable_needs_count, ir_for_map_borrows_values, ir_has_active_defers, ir_ident_names_module, ir_index_container_is_owned_temp, ir_index_reads_owned_element, ir_inflight_operand, ir_is_byte_operand, ir_kind_discards_at_statement, ir_kinded_site_kind, ir_let_subject_releases_early, ir_loop_iter_emit_releases, ir_main_returns_exit_code, ir_match_alias_release, ir_match_alias_track, ir_match_arm_part_may_drop, ir_match_pin_name, ir_match_subject_is_owned, ir_match_value_may_view, ir_name_is_kinded, ir_name_is_weak_read, ir_optional_subject_is_owned, ir_owned_operand_kind, ir_pin_inflight, ir_pin_operand, ir_prepass_bind_type, ir_rc_local_kind, ir_rc_release_local, ir_release_fresh_result_receiver, ir_release_inflight_kind, ir_release_owned_field_receiver, ir_release_owned_index_key, ir_release_owned_operand, ir_release_owned_store_receiver, ir_result_local_releases_by_count, ir_return_forwards_result, ir_stmt_discards_owned_value, ir_unpin_inflight, ir_unpin_operand, ir_untrack_rc_locals, ir_unwrap_frees_shell
+from ir_rc_lifecycle import ir_attach_result_box_dtor, ir_attach_result_box_dtor_for_tid, ir_branches_take_counts, ir_captures_are_frame_locals, ir_captures_uncounted, ir_discard_chain_root, ir_discarded_branch_value_is_owned, ir_emit_for_value_release, ir_emit_inflight_for_loop_jump, ir_emit_pair_payload_release, ir_emit_rc_cleanup, ir_emit_rc_prologue, ir_emit_release_result_error, ir_emit_result_box_release, ir_emit_result_box_unshare, ir_emit_task_owner_detach, ir_expr_is_borrowed, ir_expr_is_fresh_optional_shell, ir_extraction_operand_class, ir_for_iterable_needs_count, ir_for_map_borrows_values, ir_has_active_defers, ir_ident_names_module, ir_index_container_is_owned_temp, ir_index_reads_owned_element, ir_inflight_operand, ir_is_byte_operand, ir_kind_discards_at_statement, ir_kinded_site_kind, ir_let_subject_releases_early, ir_loop_iter_emit_releases, ir_main_returns_exit_code, ir_match_alias_release, ir_match_alias_track, ir_match_arm_part_may_drop, ir_match_guard_needs_shell, ir_match_pin_name, ir_match_subject_is_owned, ir_match_value_may_view, ir_name_is_kinded, ir_name_is_weak_read, ir_optional_subject_is_owned, ir_pin_inflight, ir_pin_operand, ir_prepass_bind_type, ir_rc_local_kind, ir_rc_release_local, ir_release_fresh_result_receiver, ir_release_inflight_kind, ir_release_owned_field_receiver, ir_release_owned_index_key, ir_release_owned_operand, ir_release_owned_store_receiver, ir_result_local_releases_by_count, ir_return_forwards_result, ir_stmt_discards_owned_value, ir_unpin_inflight, ir_unpin_operand, ir_untrack_rc_locals, ir_unwrap_frees_shell
 from ir_dtors_tracers import ir_emit_share_expr, ir_emit_share_into, ir_emit_share_reg, ir_emit_variant_of
 from ir_synth_helpers import ir_binary_is_optional_compare, ir_emit_err_result_tuple, ir_emit_for_loop_marks, ir_emit_for_loop_value_binding, ir_emit_for_map_kv_marks, ir_emit_for_map_values_marks, ir_emit_ident_load, ir_emit_lambda_capture_loads, ir_emit_lambda_capture_setup, ir_emit_lambda_default_return, ir_emit_lambda_hidden_param, ir_emit_lambda_params, ir_emit_let_bindings, ir_emit_let_cond, ir_emit_main_box_error_exit, ir_emit_main_error_exit, ir_emit_main_error_report, ir_emit_main_zero_ret, ir_emit_ok_result_tuple, ir_emit_optional_binary_compare, ir_emit_result_field_access, ir_emit_ret_err_value, ir_emit_some_over, ir_emit_value_binary, ir_named_function_value_wrapper, ir_try_emit_none_to_none_compare
 from ir_test_emit import ir_test_fail_return, ir_test_result_error_return
@@ -205,6 +205,7 @@ fn ir_release_pattern_names(pat_idx: Int):
         ir_release_pattern_names(child)
 
 fn ir_emit_optional_unwrap(node: Node) -> Int:
+    ir_getter_consumed_idx = node.children[0]
     saved_opt := ir_opt_pair_consumed_idx
     ir_opt_pair_consumed_idx = node.children[0]
     recv_r := ir_expr(node.children[0])
@@ -374,20 +375,16 @@ fn ir_emit_binary_expr(node: Node) -> Int:
     ir_plain_int_arith = false
     ir_exact_int_arith = false
     opt_cmp := (node.value == "eq" or node.value == "neq") and ir_binary_is_optional_compare(node)
-    left_opt_pair := opt_cmp and (node_kind(node.children[1]) == "none_lit" or ir_subtree_keeps_storage(node.children[1], -1, -1))
-    left_r := ir_emit_binary_operand(node.children[0], node.value, left_opt_pair)
-    left_pin := ir_pin_operand(node.children[0], left_r, not ir_subtree_keeps_storage(node.children[1], -1, -1))
+    right_drops := not ir_subtree_keeps_storage(node.children[1], -1, -1)
+    left_r := ir_emit_binary_operand(node.children[0], node.value, opt_cmp, right_drops)
+    left_pin := ir_pin_operand(node.children[0], left_r, right_drops)
     # the left operand's count, its own or a pin's, is in flight while the
     # right operand is built: a `!` or an index miss in there leaves the
     # function, and the early exit releases it with the locals.
     # `n.to_string() + " " + xs[0]` leaked the left string when xs was empty.
-    mut left_kind := left_pin
-    if left_kind.len() == 0:
-        left_kind = ir_owned_operand_kind(node.children[0], ir_infer_type(node.children[0]))
-    if left_kind.len() > 0:
-        ir_inflight_push(left_r, left_kind)
-    right_r := ir_emit_binary_operand(node.children[1], node.value, opt_cmp)
-    if left_kind.len() > 0:
+    left_in_flight := ir_inflight_operand(node.children[0], left_r, left_pin)
+    right_r := ir_emit_binary_operand(node.children[1], node.value, opt_cmp, false)
+    if left_in_flight:
         ir_inflight_pop()
     r := ir_reg()
     # Optional-typed `==` / `!=` compares by (is_some, value), not by pointer
@@ -407,12 +404,15 @@ fn ir_emit_binary_expr(node: Node) -> Int:
 # needs the none operand to occupy a register, so building the optional tuple
 # for it would allocate one per comparison and drop it unread. `x != none` in
 # a loop leaked an optional a round.
-fn ir_emit_binary_operand(idx: Int, op: String, allow_opt_pair: Bool) -> Int:
+#
+# an optional read out of a container is compared and released at once, unless
+# the other operand can drop the container first (`later_drops`). it then has
+# to own its payload: `xs.first() == cleared(xs)` compared a freed string.
+fn ir_emit_binary_operand(idx: Int, op: String, allow_opt_pair: Bool, later_drops: Bool) -> Int:
     if op == "eq" or op == "neq":
         if node_kind(idx) == "none_lit":
             return ir_zero_reg()
-        # a shell tested against none is read once and released
-        ir_getter_consumed_idx = idx
+        ir_getter_consumed_idx = if later_drops: -1 else: idx
         if allow_opt_pair:
             tid := c_get_expr_type(idx)
             if tid >= 0 and get_type_info(tid).kind == "optional":
@@ -901,7 +901,7 @@ fn ir_emit_index_expr(idx: Int, node: Node) -> Int:
     # `o.items[shrink(o)]`: a key that can drop the container read before it
     # pins the container for the read. the element then takes a count of its
     # own before the pin goes, since the pin may have been the container's
-    # last, and ir_index_read_is_pinned tells the consumer it arrives owned.
+    # last, and ir_read_pins_container tells the consumer it arrives owned.
     obj_pin := ir_pin_inflight(node.children[0], obj_r, not ir_subtree_keeps_storage(node.children[1], -1, -1))
     if obj_pin.len() > 0:
         read_r := ir_emit_index_read(idx, node, obj_r)
@@ -1493,13 +1493,24 @@ pub fn ir_expr(idx: Int) -> Int:
 fn ir_emit_field_access_expr(idx: Int, node: Node) -> Int:
     fname := node_value(idx)
     if node.children.len() > 0:
-        # a module function used as a value: `hash.sha256_bytes` where `hash`
-        # is a module alias and the member is a function. resolve it the way a
-        # call would and wrap it into a closure value, the same as a bare
-        # function name. this must run before the receiver is evaluated: a
-        # module alias is not a loadable value.
+        # neither a global nor a function of a module may reach the evaluation of
+        # the receiver below: a module alias is not a loadable value.
         recv_node := get_node(node.children[0])
         if ir_ident_names_module(node.children[0]):
+            # `frames.FRAME_DATA`: load the global of the aliased module, the same as
+            # a same-module global reference does.
+            global_name := ir_import_global_name(ir_module_aliases[recv_node.value], fname)
+            if global_name.len() > 0:
+                r := ir_reg()
+                cval := ir_lookup_const_global(global_name)
+                if cval.len() > 0:
+                    ir_emit("iconst {r} {cval}")
+                else:
+                    ir_emit_name_load(r, global_name)
+                return r
+            # a module function used as a value (`hash.sha256_bytes`): resolve it the
+            # way a call would and wrap it into a closure value, the same as a bare
+            # function name.
             expr_tid := c_get_expr_type(idx)
             if expr_tid >= 0 and get_type_info(expr_tid).kind == "function":
                 callee := ir_resolve_static_callee(idx)
@@ -1508,21 +1519,6 @@ fn ir_emit_field_access_expr(idx: Int, node: Node) -> Int:
                     wrapper := ir_named_function_value_wrapper(idx, callee.name)
                     ir_emit("closure_ref {r} {wrapper}")
                     return r
-            # `frames.FRAME_DATA` where the member is a module-level constant,
-            # not a function. a module alias is not a loadable value, so this
-            # can't fall through to a struct field access. resolve it to the
-            # aliased module's qualified global and load it, the same as a
-            # same-module global reference does.
-            module_path := ir_module_aliases[recv_node.value]
-            if ir_import_declares_global(module_path, fname):
-                gsym := ir_import_target_name(module_path, ir_global_storage_symbol(fname))
-                r := ir_reg()
-                cval := ir_lookup_const_global(gsym)
-                if cval.len() > 0:
-                    ir_emit("iconst {r} {cval}")
-                else:
-                    ir_emit("load " + r.to_string() + " " + gsym)
-                return r
         # a payload-free variant (`Holder.Empty`, `sh.Phase.Alpha`,
         # `Opt[Int].Nothing`, `sh.Opt[Int].Nothing`): the receiver names a
         # type, not a value, so it must not be evaluated. emit the variant
@@ -1556,7 +1552,10 @@ fn ir_emit_await_expr(idx: Int, node: Node) -> Int:
         return ir_zero_reg()
     task_r := ir_expr(node.children[0])
     r := ir_reg()
-    ir_emit_call1(r, "await", ir_await_retkind(idx), task_r)
+    retkind := ir_await_retkind(idx)
+    ir_emit_call1(r, "await", retkind, task_r)
+    if retkind == "unknown":
+        ir_emit_value_mark(r, c_get_expr_type(idx))
     return r
 
 fn ir_emit_catch_expr(node: Node) -> Int:
@@ -1787,8 +1786,9 @@ fn ir_expr_complex(idx: Int, node: Node) -> Int:
         # an owned subject arrives with a count nothing else claims, and the
         # match emitters are where it can be released
         subj_owned := node.children.len() > 0 and ir_match_subject_is_owned(node.children[0])
+        needs_shell := ir_match_guard_needs_shell(node)
         if node.children.len() > 0:
-            ir_getter_consumed_idx = node.children[0]
+            ir_getter_consumed_idx = if needs_shell: -1 else: node.children[0]
         pin_name := ir_match_pin_name(idx)
         pin_kind := ir_rc_local_kind(pin_name)
         mut alias_release := ""
@@ -1797,7 +1797,7 @@ fn ir_expr_complex(idx: Int, node: Node) -> Int:
         else:
             alias_release = ir_match_alias_release(node, subj_owned)
         saved_opt := ir_opt_pair_consumed_idx
-        if ir_match_can_use_opt_pair(node, subj_owned, pin_kind):
+        if not needs_shell and ir_match_can_use_opt_pair(node, subj_owned, pin_kind):
             ir_opt_pair_consumed_idx = node.children[0]
         if idx == ir_tail_match_node:
             ret_hooks := IrEmitHooks(ir_expr, ir_expr, ir_pattern_block, ir_emit_return_value)
@@ -2314,23 +2314,22 @@ fn ir_release_old_slot_value(old_r: Int, kind: String, name: String, tracked: Bo
 # unified local/global slot assignment shared by `assign` and `compound_assignment` ("="):
 # evaluates rhs, retains borrowed values, reads & releases the previous value
 # after rhs (safe when rhs mutates a global), marks global stores shared, and stores.
-fn ir_emit_slot_assign(name: String, val_idx: Int, target_type: String, target_inner: String, update_var_regs: Bool):
-    mut assign_kind := ir_rc_kind(target_type)
-    if assign_kind.len() == 0:
-        assign_kind = ir_rc_kind(ir_lookup_name_type(name))
+# `target_idx` is the node of the target, or -1.
+fn ir_emit_slot_assign(name: String, target_idx: Int, val_idx: Int, target_type: String, update_var_regs: Bool):
+    assign_kind := ir_rc_kind(target_type)
     tracked := ir_rc_local_kind(name).len() > 0
     if assign_kind == "string" and ir_rc_local_kind(name) == "string" and ir_rc_release_enabled("string"):
         if not ir_assign_targets_global_slot(name) and not ir_name_is_threadlocal(name) and not ir_name_is_kinded(name) and ir_loop_var_slot(name).len() == 0:
             if not c_argument_widens_to_optional(val_idx) and not c_argument_widens_to_result(val_idx):
                 if ir_try_emit_string_self_append(name, val_idx, update_var_regs, ir_lower_hooks()):
                     return
-    assign_target := ir_map_init_target(name, target_type)
-    r := ir_emit_value_for_target_inner(val_idx, assign_target, target_inner)
+    assign_target := ir_map_store_target(target_idx, name, target_type)
+    r := ir_emit_value_for_target_inner(val_idx, assign_target, ir_optional_inner_type_of_tid(c_get_expr_type(target_idx)))
     if assign_kind.len() > 0 and assign_target != "tuple" and ir_expr_is_borrowed(val_idx):
         ir_rc_retain_reg(r, assign_kind)
     mut old_r := -1
     if assign_kind.len() > 0 and ir_rc_release_enabled(assign_kind):
-        if tracked or (assign_kind == "string" and ir_global_kinds.get_default(name, "") == "string") or ir_assign_targets_global_slot(name):
+        if tracked or ir_assign_targets_global_slot(name):
             old_r = ir_reg()
             ir_emit_name_load(old_r, name)
     if ir_assign_targets_global_slot(name) or ir_name_is_threadlocal(name):
@@ -2485,7 +2484,7 @@ fn ir_emit_assign_stmt(node: Node):
         ir_emit_task_owner_rebind(name, node.children[0])
         return
     if node.children.len() > 0:
-        ir_emit_slot_assign(name, node.children[0], ir_lookup_name_type(name), "", true)
+        ir_emit_slot_assign(name, -1, node.children[0], ir_lookup_name_type(name), true)
 
 # a task-owning local takes a new `spawn`: the task it held until now has no
 # other name, so it is detached once the new handle is stored.
@@ -2670,40 +2669,50 @@ fn ir_require_field_layout(target_idx: Int):
     print_err("internal compiler error: no layout for field `{target.value}` of struct `{recv_info.name}`")
     exit(1)
 
+# whether `target` is `mod.name`: a member of an imported module, and no field
+fn ir_is_module_member(target: Node) -> Bool:
+    return target.kind == "field_access" and target.children.len() > 0 and ir_ident_names_module(target.children[0])
+
+# store into an element or a field, with `compound_op` set for `+=` and the like.
+# false when the target is a variable.
+fn ir_emit_place_store(target_idx: Int, value_idx: Int, compound_op: String) -> Bool:
+    if compound_op.len() == 0:
+        if ir_emit_index_assignment(target_idx, value_idx) or ir_emit_field_assignment(target_idx, value_idx):
+            return true
+    elif ir_emit_field_compound_assignment(target_idx, value_idx, compound_op) or ir_emit_index_store(target_idx, value_idx, compound_op):
+        return true
+    ir_require_field_layout(target_idx)
+    return false
+
 fn ir_emit_compound_assignment(node: Node):
-    op := node.value
-    if op == "=" and node.children.len() >= 2:
-        if ir_emit_index_assignment(node.children[0], node.children[1]):
-            return
-        if ir_emit_field_assignment(node.children[0], node.children[1]):
-            return
-        ir_require_field_layout(node.children[0])
-        tn := get_node(node.children[0])
-        name := tn.value
-        if tn.kind == "ident" and ir_task_owner_locals.contains(name):
-            ir_emit_task_owner_rebind(name, node.children[1])
-            return
-        target_type := ir_checked_target_type(node.children[0], name)
-        if tn.kind == "ident" and ir_name_is_kinded(name):
-            ir_emit_kinded_assign(name, node.children[1], target_type, ir_optional_inner_type_of_tid(c_get_expr_type(node.children[0])))
-            return
-        ir_emit_slot_assign(name, node.children[1], target_type, ir_optional_inner_type_of_tid(c_get_expr_type(node.children[0])), false)
+    if node.children.len() < 2:
         return
-    compound_op := ir_compound_assignment_ir_op(op)
-    if compound_op.len() > 0 and node.children.len() >= 2:
-        if ir_emit_field_compound_assignment(node.children[0], node.children[1], compound_op):
-            return
-        ir_require_field_layout(node.children[0])
-        if ir_emit_index_store(node.children[0], node.children[1], compound_op):
-            return
-        tn := get_node(node.children[0])
-        name := tn.value
+    compound_op := ir_compound_assignment_ir_op(node.value)
+    target_idx := node.children[0]
+    value_idx := node.children[1]
+    target := get_node(target_idx)
+    is_member := ir_is_module_member(target)
+    if not is_member and ir_emit_place_store(target_idx, value_idx, compound_op):
+        return
+    # a variable: this module's, or for `mod.name` a global of the other module, which has
+    # the name ir_import_global_name gives it
+    name := if is_member: ir_import_global_name(ir_module_aliases[node_value(target.children[0])], target.value) else: target.value
+    if compound_op.len() > 0:
         cur := ir_reg()
         ir_emit_name_load(cur, name)
-        rhs := ir_expr(node.children[1])
+        rhs := ir_expr(value_idx)
         sum_r := ir_reg()
-        ir_emit_simple_binary(sum_r, ir_compound_op(node.children[0], compound_op), cur, rhs)
-        ir_emit_name_store(name, ir_narrow_to_tid(c_get_expr_type(node.children[0]), sum_r))
+        ir_emit_simple_binary(sum_r, ir_compound_op(target_idx, compound_op), cur, rhs)
+        ir_emit_name_store(name, ir_narrow_to_tid(c_get_expr_type(target_idx), sum_r))
+        return
+    if target.kind == "ident" and ir_task_owner_locals.contains(name):
+        ir_emit_task_owner_rebind(name, value_idx)
+        return
+    target_type := ir_checked_target_type(target_idx, name)
+    if target.kind == "ident" and ir_name_is_kinded(name):
+        ir_emit_kinded_assign(name, value_idx, target_type, ir_optional_inner_type_of_tid(c_get_expr_type(target_idx)))
+        return
+    ir_emit_slot_assign(name, target_idx, value_idx, target_type, false)
 
 # emit a direct short-circuit CFG branch for boolean conditions in `if`, `elif`,
 # `while`, and `if`-expr without materializing intermediate 0/1 temp slots.
@@ -2972,20 +2981,25 @@ struct IrLetSubject:
     cond_r: Int
 
 fn ir_emit_let_subject_check(pat_idx: Int, subj_idx: Int, body_idx: Int) -> IrLetSubject:
-    ir_getter_consumed_idx = subj_idx
     saved_opt := ir_opt_pair_consumed_idx
     subj_tid := c_get_expr_type(subj_idx)
     pat_kind := node_kind(pat_idx)
+    # a tuple or an optional inside the subject binds as a view of it, so a
+    # body that can drop the subject's owner needs the subject to hold a count
+    mut needs_count := false
+    if subj_tid >= 0 and get_type_info(subj_tid).kind == "optional":
+        inner_tid := get_type_info(subj_tid).inner
+        binds_view := inner_tid >= 0 and (ir_rc_kind(ir_type_from_tid(inner_tid)) == "tuple" or pat_kind == "pat_tuple")
+        needs_count = binds_view and ir_match_arm_part_may_drop(body_idx, subj_idx)
+    ir_getter_consumed_idx = if needs_count: -1 else: subj_idx
     if subj_tid >= 0 and get_type_info(subj_tid).kind == "optional" and (pat_kind == "pat_binding" or pat_kind == "pat_wildcard" or pat_kind == "pat_variant" or pat_kind == "pat_struct"):
         ir_opt_pair_consumed_idx = subj_idx
     subj_r := ir_expr(subj_idx)
     ir_opt_pair_consumed_idx = saved_opt
     mut owns_subject := ir_optional_subject_is_owned(subj_idx)
-    if not owns_subject and subj_tid >= 0 and get_type_info(subj_tid).kind == "optional" and not ir_opt_pair_flag_regs.contains_key(subj_r):
-        inner_tid := get_type_info(subj_tid).inner
-        if inner_tid >= 0 and (ir_rc_kind(ir_type_from_tid(inner_tid)) == "tuple" or pat_kind == "pat_tuple") and ir_match_arm_part_may_drop(body_idx, subj_idx):
-            ir_rc_retain_reg(subj_r, "tuple")
-            owns_subject = true
+    if needs_count and not owns_subject:
+        ir_rc_retain_reg(subj_r, "tuple")
+        owns_subject = true
     cond_r := ir_emit_let_cond(pat_idx, subj_r, subj_idx)
     return IrLetSubject(subj_r, owns_subject, cond_r)
 

@@ -294,7 +294,10 @@ initializers (`<mod>___init_globals_<N>`) are recorded into
 `pith test` main), `ir_emit_startup_calls` invokes every module's
 `__cc_register_tracers_m*` strictly before any `__init_globals*` so
 `pith_share` calls during global initialization always see registered
-tracers. `ir_driver` simply concatenates module line streams, deduplicates
+tracers. The initializers run in the order that `startup_order` in
+`compiler/driver.pith` gives: the modules of `std.runtime` and their imports,
+the other imported modules with each after its own imports, and the entry
+module last. `ir_driver` simply concatenates module line streams, deduplicates
 repeated function bodies, and validates the combined IR without post-hoc
 textual rewriting.
 
@@ -380,7 +383,9 @@ cleanup doesn't say which locals the emitter believes own a count.
 ```
 mark global NAME KIND       a global's kind, after its `global` line.
 mark kind NAME KIND         a local's or parameter's kind. seeded globals are
-                            left out unless the function rebinds the name.
+                            left out unless the function rebinds the name. NAME
+                            can also be a register with the value of an `await`
+                            whose `call` line gives the kind as `unknown`.
 mark owns NAME KIND         the exit cleanup releases NAME, so the emitter
                             counts it as holding one count of KIND.
 mark sets FIELD KIND        the `sstore` that follows writes FIELD of a struct
@@ -403,9 +408,10 @@ mark untracked NAME         NAME is never released by the cleanup.
 ```
 
 A function's `kind`, `owns`, `mixed` and `untracked` marks come just before its
-`endfunc`. A loop's marks come where the loop sets up its slots, and a `sets`,
-`holds` or `payload` mark comes next to the instruction it describes. A slot with no mark is
-one the emitter made for a scalar, such as the flag a short-circuit `and` keeps.
+`endfunc`. A loop's marks come where the loop sets up its slots. A `sets`, `holds` or
+`payload` mark, or the `kind` of a register, comes next to the instruction it describes.
+A slot with no mark is one the emitter made for a scalar, such as the flag a
+short-circuit `and` keeps.
 An enum with no payload variant is marked `int`, since it lowers to an integer
 tag.
 
@@ -437,8 +443,9 @@ that made the count in question. It checks three rules:
   a field that doesn't hold a number, and a call to a function that does one of these.
   A release counts as what the destructors that it can run do, and a call the checker
   knows nothing about can take a value out of any place. The release of a count that
-  keeps the value drops it too. A retain protects the value until that count is given
-  up. A call to a function of the program must also not drop its own arguments, or the
+  keeps the value drops it too. For example, the count that a function takes of a map
+  while it runs the key's call can be the last one when that call replaces the map. A
+  retain protects the value until that count is given up. A call to a function of the program must also not drop its own arguments, or the
   closure that it runs, unless the caller holds a count of them.
   Nothing drops the value of a global that no function sets after its initializer, or
   of a threadlocal that no function sets. A threadlocal keeps its value until its task
@@ -482,7 +489,8 @@ The borrow rule relies on some facts that it can't check in the IR:
 - The marks are correct. The checker doesn't follow a slot marked `int`, and a `holds`
   mark decides which destructors a release can run.
 - `runtime_ownership.txt` says which runtime results are borrowed, and from which
-  argument.
+  argument. A getter such as `map_get_opt` gives an optional that the caller owns with a
+  borrowed value in it. Its row says `shell:0`.
 - A runtime function is done with its arguments before it runs a destructor. For
   example, `clear` empties the list before it releases the elements, and a map insert
   releases the old value as its last step. New runtime functions must do the same.
@@ -491,15 +499,15 @@ The borrow rule relies on some facts that it can't check in the IR:
 `tests/count_marks/borrows.txt` has a small case for each part of the rule, with its
 findings. `balance.txt` next to it does the same for the balance rule. Programs in
 `tests/cases/` test the emitter's side when they run, such as
-`test_operand_pinned_across_sibling.pith`, `test_match_view_pinned.pith` and
-`test_higher_order_walk_copy.pith`.
+`test_operand_pinned_across_sibling.pith`, `test_getter_outlives_container.pith`,
+`test_match_view_pinned.pith` and `test_higher_order_walk_copy.pith`.
 
 The checker models the register-pair ABI (`rcall`, `ret2`): the payload holds
 one count, the ok value's or the error's, and a plain ok payload holds it
 only when the flag is clear. It reads a result box's `ok` or `err` slot as a
 payload the box hands over when it is freed, an optional's `optval` as a
-field read, and a channel receive's flag as a null test that follows the
-value into locals. A box passed to the emitted unshare keeps its payload,
+field read, and the flag of a channel receive or a getter as a null test that
+follows the value into locals. A box passed to the emitted unshare keeps its payload,
 and so does one released through an emitted release helper; a destructor
 set to null leaves the box a shell. An `await` of a task returning `T!` is
 typed `tuple`, so the box it hands back is counted like a call's.

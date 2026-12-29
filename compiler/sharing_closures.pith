@@ -6,7 +6,7 @@ from types import get_type_info, get_type_name, is_error_type, is_none_type
 from checker import METHOD_RECEIVER, c_generic_node_tids, c_struct_field_default_node
 from checker_guards import capture_refusal
 from checker_tables import c_get_expr_type, field_write_key, interface_value_implementers, parse_integer_string
-from program_graph import ProgramFns, STORING_METHODS, NAMED_DECLS, resolve_call, implicit_calls, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, param_for_arg, collect_subtree, slot_field_name, is_live_fn
+from program_graph import ProgramFns, STORING_METHODS, NAMED_DECLS, resolve_call, implicit_calls, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, param_for_arg, collect_subtree, slot_field_name, is_live_fn, node_typings
 
 HIGHER_ORDER_METHODS := ",map,filter,reduce,or_else,and_then,map_err,flat_map,find,sort_by,retain,for_each,"
 
@@ -179,12 +179,6 @@ fn may_reach_function(flow: TaskFlow, expr: Int) -> Bool:
     tid := c_get_expr_type(expr)
     return is_error_type(tid) or reaches_function_type(flow, tid) or get_node(expr).kind == "lambda"
 
-fn expr_tids(idx: Int) -> List[Int]:
-    tid := c_get_expr_type(idx)
-    if not is_error_type(tid):
-        return [tid]
-    return c_generic_node_tids(idx)
-
 # the slots an assignment target or a storing method's receiver writes: a local
 # or parameter, struct field(s) (including specialized generic structs), or the
 # container at the root of an index
@@ -196,7 +190,7 @@ fn path_slots(flow: TaskFlow, idx: Int) -> List[String]:
             out.push("n{flow.defs[idx]}")
         return out
     if node.kind == "field_access" and node.children.len() >= 1:
-        for tid in expr_tids(node.children[0]):
+        for tid in node_typings(node.children[0]):
             if not is_error_type(tid) and get_type_info(tid).kind == "struct":
                 slot := "f" + field_write_key(tid, node.value)
                 if not out.contains(slot):
@@ -506,7 +500,7 @@ fn mark_lambda_returns(flow: TaskFlow, lam_idx: Int, why: String):
                 mark_expr(flow, e, why)
 
 fn expr_is_function_type(idx: Int) -> Bool:
-    for t in expr_tids(idx):
+    for t in node_typings(idx):
         if not is_error_type(t) and get_type_info(t).kind == "function":
             return true
     return false

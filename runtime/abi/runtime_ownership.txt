@@ -15,6 +15,8 @@
 #   -          void, or not a counted value
 #   own        the caller gets a count it must give up
 #   borrow:N   valid only while argument N lives and is unchanged
+#   shell:N    an optional with a count that the caller must give up. the value
+#              in it is as in borrow:N
 #   pair:...   the function returns the (flag, payload) register pair, and
 #              the rest of the token describes the payload
 #
@@ -117,13 +119,14 @@ pith_list_set_value_owned_checked|b,-,c|-|collections/list/write.rs:426|CONDITIO
 pith_list_set_scalar_checked|b,-,-|-|collections/list/write.rs:441|returns 1/0 (int); no counts
 list_join|b,b|own|collections/list/read.rs:59|fresh cstring (collections/list/); empty list returns the static empty literal (collections/list/, release is a no-op); invalid handle returns null
 list_join_int|b,b|own|-|fresh cstring via pith_copy_bytes_to_cstring (collections/list/); invalid handle returns null
+list_join_uint|b,b|own|-|as list_join_int, for elements that are u64
 pith_list_get_value|b,-|borrow:0|collections/list/read.rs:310|returns the stored word without retaining; 0 on miss
 pith_list_get_value_strict|b,-|borrow:0|collections/list/read.rs:277|stored word, no retain; exits on miss
 pith_list_get_value_unchecked|b,-|borrow:0|collections/list/read.rs:339|stored word, no retain; 0 on miss
-pith_list_get_opt|b,-|own|collections/list/read.rs:150|fresh 2-slot optional struct (pith_struct_alloc) or 0 for None; payload field is the stored element NOT retained (borrowed from arg 0, collections/list/)
+pith_list_get_opt|b,-|shell:0|collections/list/read.rs:150|fresh 2-slot optional struct (pith_struct_alloc) or 0 for None; payload field is the stored element NOT retained (borrowed from arg 0, collections/list/)
 pith_list_get_opt_pair|b,-|pair:borrow:0|collections/list/read.rs:204|(1, stored element) or (0,0); element not retained
-pith_list_first_opt|b|own|collections/list/read.rs:178|fresh optional box or 0; payload not retained (borrowed from arg 0, collections/list/)
-pith_list_last_opt|b|own|collections/list/read.rs:211|fresh optional box or 0; payload not retained (borrowed from arg 0, collections/list/)
+pith_list_first_opt|b|shell:0|collections/list/read.rs:178|fresh optional box or 0; payload not retained (borrowed from arg 0, collections/list/)
+pith_list_last_opt|b|shell:0|collections/list/read.rs:211|fresh optional box or 0; payload not retained (borrowed from arg 0, collections/list/)
 pith_list_first_opt_pair|b|pair:borrow:0|collections/list/read.rs:185|(1, stored element) or (0,0); element not retained
 pith_list_last_opt_pair|b|pair:borrow:0|collections/list/read.rs:218|(1, stored element) or (0,0); element not retained
 pith_list_len|b|-|-|
@@ -305,13 +308,13 @@ map_insert_kind|b,b,b,-|-|collections/map/ops_str.rs:52|borrowed: adopts tag whe
 map_insert_ikey_kind|b,-,b,-|-|collections/map/ops_int.rs:40|borrowed; same adopt/fallback as map_insert_kind
 map_insert_owned_kind|b,b,c,-|-|collections/map/ops_str.rs:78|takes caller's count after adopting; a map that cannot own the kind (non-empty Primitive) takes nothing (collections/map/, leak)
 map_insert_ikey_owned_kind|b,-,c,-|-|collections/map/ops_int.rs:64|takes caller's count after adopting; non-owning map takes nothing (leak)
-map_get_opt|b,b|own|collections/map/ops_str.rs:174|fresh optional box or 0; payload is stored value not retained (borrowed from arg 0)
-map_get_ikey_opt|b,-|own|collections/map/ops_int.rs:159|fresh optional box or 0; payload not retained (borrowed from arg 0)
+map_get_opt|b,b|shell:0|collections/map/ops_str.rs:174|fresh optional box or 0; payload is stored value not retained (borrowed from arg 0)
+map_get_ikey_opt|b,-|shell:0|collections/map/ops_int.rs:159|fresh optional box or 0; payload not retained (borrowed from arg 0)
 pith_map_get_cstr_opt_pair|b,b|pair:borrow:0|collections/map/ops_str.rs:181|(1, stored value) or (0,0), not retained
-pith_map_get_cstr_substr_opt|b,b,-,-|own|collections/map/ops_str.rs:265|fresh optional box or 0; payload not retained (borrowed from arg 0)
+pith_map_get_cstr_substr_opt|b,b,-,-|shell:0|collections/map/ops_str.rs:265|fresh optional box or 0; payload not retained (borrowed from arg 0)
 pith_map_get_cstr_substr_opt_pair|b,b,-,-|pair:borrow:0|collections/map/ops_str.rs:285|(1, stored value) or (0,0), not retained
 pith_map_contains_cstr_substr|b,b,-,-|-|collections/map/ops_str.rs:306|borrowed map and string slice; 0 or 1
-pith_map_get_cstr_buf_opt|b,-|own|collections/map/ops_str.rs:328|fresh optional box or 0; payload not retained (borrowed from arg 0)
+pith_map_get_cstr_buf_opt|b,-|shell:0|collections/map/ops_str.rs:328|fresh optional box or 0; payload not retained (borrowed from arg 0)
 pith_map_get_cstr_buf_opt_pair|b,-|pair:borrow:0|collections/map/ops_str.rs:344|(1, stored value) or (0,0), not retained
 pith_map_contains_cstr_buf|b,-|-|collections/map/ops_str.rs:362|borrowed map and byte buffer handle; 0 or 1
 pith_map_get_ikey_opt_pair|b,-|pair:borrow:0|collections/map/ops_int.rs:166|(1, stored value) or (0,0), not retained
@@ -365,9 +368,9 @@ map_insert_bkey|b,b,b|-|collections/map/ops_bytes.rs:26|key handle only read and
 pith_map_insert_bkey_owned|b,b,c|-|collections/map/ops_bytes.rs:38|takes caller's count when heap-valued; primitive map, invalid handle, or a key that is not a bytes object (collections/map/) take nothing (leak)
 map_insert_bkey_kind|b,b,b,-|-|collections/map/ops_bytes.rs:50|borrowed; adopt/fallback as map_insert_kind
 map_insert_bkey_owned_kind|b,b,c,-|-|collections/map/ops_bytes.rs:75|takes caller's count after adopting; non-owning map takes nothing (leak)
-map_get_bkey_opt|b,b|own|collections/map/ops_bytes.rs:137|fresh optional box or 0; payload not retained (borrowed from arg 0)
+map_get_bkey_opt|b,b|shell:0|collections/map/ops_bytes.rs:137|fresh optional box or 0; payload not retained (borrowed from arg 0)
 pith_map_get_bkey_opt_pair|b,b|pair:borrow:0|collections/map/ops_bytes.rs:144|(1, stored value) or (0,0), not retained
-pith_map_get_bkey_slice_opt|b,b,-,-|own|collections/map/ops_bytes.rs:235|fresh optional box or 0; payload not retained (borrowed from arg 0)
+pith_map_get_bkey_slice_opt|b,b,-,-|shell:0|collections/map/ops_bytes.rs:235|fresh optional box or 0; payload not retained (borrowed from arg 0)
 pith_map_get_bkey_slice_opt_pair|b,b,-,-|pair:borrow:0|collections/map/ops_bytes.rs:251|(1, stored value) or (0,0), not retained
 pith_map_contains_bkey_slice|b,b,-,-|-|collections/map/ops_bytes.rs:268|borrowed map and bytes slice; 0 or 1
 pith_map_remove_bkey_slice|b,b,-,-|-|collections/map/ops_bytes.rs:437|removes entry by bytes slice and releases map count on displaced value

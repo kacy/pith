@@ -9,8 +9,9 @@ from checker import c_argument_widens_to_optional, c_argument_widens_to_result, 
 from types import get_type_info
 from ir_common import ir_copy_var_regs, ir_copy_var_types
 from ir_symbols import ir_plain_method_name
+from ir_alpha_rename import ir_alpha_rename_fn, ir_alpha_undo
 from ir_builder import ir_emit, ir_label, ir_new_temp_name, ir_reg, ir_str, ir_zero_reg
-from ir_state import IrEmitHooks, ir_enum_payload_kinds, ir_getter_consumed_idx, ir_inflight_drop, ir_inflight_pop, ir_inflight_push, ir_interface_coercion_bypass, ir_kinded_rc_binds, ir_opt_pair_consumed_idx, ir_optional_tuple_dtor_needed, ir_return_move_candidates, ir_return_moved_names, ir_select_takes_counts, ir_tuple_dtor_sigs, ir_var_regs, ir_var_types
+from ir_state import IrEmitHooks, ir_enum_payload_kinds, ir_func_local_names, ir_getter_consumed_idx, ir_inflight_drop, ir_inflight_pop, ir_inflight_push, ir_interface_coercion_bypass, ir_kinded_rc_binds, ir_loop_var_slots, ir_opt_pair_consumed_idx, ir_optional_tuple_dtor_needed, ir_return_move_candidates, ir_return_moved_names, ir_select_takes_counts, ir_tuple_dtor_sigs, ir_var_regs, ir_var_types
 from ir_types import ir_bytes_keyed_type, ir_checked_type, ir_is_declared_callable, ir_literal_expr_type, ir_lookup_name_type, ir_lookup_specialized_method, ir_rc_kind, ir_struct_field_default_node, ir_type_from_tid
 from ir_primitives import ir_call_arg_expr_index, ir_emit_call0, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call4, ir_emit_call_text, ir_emit_label, ir_emit_optional_attach_dtor, ir_emit_optional_none_value, ir_join_arg_regs, ir_kinded_rebind, ir_optional_flag_field, ir_optional_value_as, ir_rc_release_reg, ir_rc_retain_reg, ir_string_release_reg, ir_string_retain_reg
 from ir_collections_ops import ir_empty_collection_init_call_name, ir_map_uses_int_keys, ir_normalize_collection_target, ir_set_add_name, ir_set_new_name
@@ -515,7 +516,21 @@ fn ir_emit_field_default(sname: String, tid: Int, field_name: String, default_id
                 r := ir_reg()
                 ir_emit_call0(r, ctor, ir_normalize_collection_target(target))
                 return r
-    return ir_emit_holder_value_with(default_idx, ir_ctor_field_type_name(sname, tid, field_name), ir_ctor_field_inner_type_name(sname, tid, field_name), hooks)
+    # the default is written outside of the function that builds the struct here, so its names
+    # don't mean locals of that function. it binds no name itself (give_default_a_function).
+    undo := ir_alpha_rename_fn(default_idx)
+    local_names := ir_func_local_names
+    var_regs := ir_var_regs
+    loop_slots := ir_loop_var_slots
+    ir_func_local_names = {}
+    ir_var_regs = {}
+    ir_loop_var_slots = {}
+    value := ir_emit_holder_value_with(default_idx, ir_ctor_field_type_name(sname, tid, field_name), ir_ctor_field_inner_type_name(sname, tid, field_name), hooks)
+    ir_func_local_names = local_names
+    ir_var_regs = var_regs
+    ir_loop_var_slots = loop_slots
+    ir_alpha_undo(undo)
+    return value
 
 ## the default of a field, with a count for the struct that gets it.
 pub fn ir_emit_owned_field_default(sname: String, tid: Int, field_name: String, default_idx: Int, hooks: IrEmitHooks) -> Int:

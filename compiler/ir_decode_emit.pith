@@ -22,7 +22,7 @@ from ir_state import ir_active_generic_module_path, ir_assigned_field_names, ir_
 from ir_types import ir_type_from_tid, ir_rc_kind, ir_struct_field_default_node
 from ir_symbols import ir_resolve_generic_module_call_name
 from ir_type_infer import ir_queue_specialization
-from ir_primitives import ir_emit_call1, ir_emit_call3, ir_emit_call_text, ir_emit_cold_label, ir_emit_empty_struct, ir_emit_label, ir_emit_optional_none_value, ir_emit_optional_of, ir_emit_registered_rcall_pair, ir_emit_result_flag_field, ir_emit_return_call, ir_emit_return_err, ir_emit_return_ok, ir_rc_release_reg, ir_rc_retain_reg
+from ir_primitives import ir_emit_call1, ir_emit_call3, ir_emit_call_text, ir_emit_cold_label, ir_emit_label, ir_emit_optional_none_value, ir_emit_optional_of, ir_emit_registered_rcall_pair, ir_emit_result_flag_field, ir_emit_return_call, ir_emit_return_err, ir_emit_return_ok, ir_emit_struct_attach_dtor, ir_emit_struct_shell, ir_rc_release_reg, ir_rc_retain_reg
 from ir_lower import ir_emit_default_elsewhere
 from ir_json_read_emit import ir_branch, ir_emit_decode_body, ir_emit_read_array_body, ir_emit_read_members_body, ir_emit_read_object_body, ir_load_var, ir_op_word, ir_word, text_word
 
@@ -93,41 +93,34 @@ fn ir_emit_node_value_body(decl_idx: Int, tid: Int):
     ir_emit_return_call(value_function("node", tid, "tuple"), arguments.count, arguments.text)
     ir_emit("endfunc")
 
-# a value that a later failure has to release, and the label where that starts.
-struct Held:
-    value: Int
-    kind: String
-    label: String
-
-# the body of decode_fields[T]. the first field that fails ends it, and the values before
-# that field are released one after the other.
+# the body of decode_fields[T]. a field's value goes into the struct as soon as it is read,
+# because one register for each field made the stack frame of a wide struct so large
+# that a deep document used up the stack. the struct gets its destructor when it is whole, so
+# that a `Drop` never sees a part of one. a field that fails ends the function, which
+# releases the fields before it one by one.
 fn ir_emit_decode_fields_body(decl_idx: Int, tid: Int):
     info := get_type_info(tid)
     source := own_arguments(decl_idx)
     error_name := ir_new_temp_name("decode_error")
     ir_var_types.insert(error_name, "int")
-    first_l := ir_label()
-    mut failed_l := first_l
-    mut held: List[Held] := []
-    mut values: List[Int] := []
+    failed_l := ir_label()
+    made := ir_emit_struct_shell(info.name, info.fields.len())
     for name, i in info.fields:
         key := ir_reg()
         ir_emit("strref {key} {ir_str(name)}")
         value := ir_emit_field(tid, name, info.field_types[i], source.with(key), error_name, failed_l)
-        values.push(value)
-        kind := ir_rc_kind(ir_type_from_tid(info.field_types[i]))
-        if kind != "":
-            failed_l = ir_label()
-            held.push(Held(value, kind, failed_l))
-    made := ir_emit_empty_struct(info.name, values.len())
-    for value, i in values:
         ir_emit("sstore {made} {i} {value}")
+    ir_emit_struct_attach_dtor(made, info.name)
     ir_emit_return_ok(made)
-    if not values.is_empty():
-        while let last = held.pop():
-            ir_emit_cold_label(last.label)
-            ir_rc_release_reg(last.value, last.kind)
-        ir_emit_cold_label(first_l)
+    if not info.fields.is_empty():
+        ir_emit_cold_label(failed_l)
+        for name, i in info.fields:
+            kind := ir_rc_kind(ir_type_from_tid(info.field_types[i]))
+            if kind != "":
+                value := ir_reg()
+                ir_emit("field {value} {made} {i * 8} {kind} {name}")
+                ir_rc_release_reg(value, kind)
+        ir_emit_call1(ir_reg(), "pith_struct_release", "void", made)
         error := ir_reg()
         ir_emit("load {error} {error_name}")
         ir_emit_return_err(error)

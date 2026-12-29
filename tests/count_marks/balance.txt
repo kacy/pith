@@ -99,6 +99,20 @@ include a name or a literal
 without call 6 pith_cstring_retain void 1 5
 > label_of: gives up 1 count(s) more than it took, on `@__match_1_3`
 
+define a getter in registers
+func name_of 2 string; param m word; param key word; load 1 m; load 2 key; rcall 3 4 pith_map_get_cstr_opt_pair string 2 1 2; call 5 pith_cstring_retain void 1 4; iconst 6 0; neq 7 3 6; brif 7 L1 L2
+label L1; store __unwrap_or_1 4; jmp L3
+label L2; strref 8 m0s0; store __unwrap_or_1 8
+label L3; load 9 __unwrap_or_1; ret 9; mark kind m map; mark kind key string; endfunc
+
+== a getter that finds nothing gives a null, which needs no release
+include a getter in registers
+
+== a getter gives a value without a count
+include a getter in registers
+without call 5 pith_cstring_retain void 1 4
+> name_of: gives up 1 count(s) more than it took, on `@__unwrap_or_1`
+
 define one list or two
 func either 1 int; param i word; call 1 pith_list_new_default list 0; store held 1; load 2 i; brif 2 L1 L2
 label L1; load 3 held; call 4 pith_list_retain_handle void 1 3; store __match_1_3 3; jmp L3
@@ -123,6 +137,20 @@ label L2; jmp L3
 label L3; call 8 pith_list_new_default list 0; iconst 9 0; ret 9; mark kind b bool; mark owns x string; endfunc
 func make 0 string; strref 1 m0s1; ret 1; endfunc
 > f: pith_cstring_release gives up a count it doesn't hold (register 3)
+
+# --- what a task gives back
+
+define a list with an awaited value
+func one 1 list; param t word; load 1 t; call 2 pith_await unknown 1 1; mark kind 2 int
+iconst 3 1; iconst 4 0; call 5 pith_list_of list 10 3 4 4 2 4 4 4 4 4 4; ret 5; mark kind t task; endfunc
+
+== an awaited number in a list has no count
+include a list with an awaited value
+
+== an awaited value without a kind can't be counted
+include a list with an awaited value
+without mark kind 2 int
+> undecided one: a value of unknown kind meets a count, at `call 5 pith_list_of list 10 3 4 4 2 4 4 4 4 4 4`
 
 # --- a function that can't be part of a program
 

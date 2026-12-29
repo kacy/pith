@@ -1,0 +1,240 @@
+# a local has its name in its own block only. the rest of the function still gets
+# the global with that name, whichever comes first.
+struct Box:
+    pub mut items: List[String]
+
+struct Guarded:
+    guard mu:
+        items: List[String]
+
+struct Shelf:
+    pub label: String
+
+enum Shape:
+    Dot
+    Line(String)
+
+count := 7
+name := "global".to_upper()
+ratio := 2.5
+box := Box(["b1".to_upper(), "b2"])
+mut total := 100
+mut names := ["n1".to_upper()]
+mut pair := (1, "one".to_upper())
+mut maybe: String? := "some".to_upper()
+threadlocal mut trail := ["t1".to_upper()]
+
+fn globals() -> String:
+    return "{count} {name} {ratio} {box.items} {total} {names} {pair.1} {maybe.unwrap_or("none")} {trail}"
+
+fn branches(which: Int):
+    if which == 0:
+        count := "zero".to_upper()
+        ratio := [1.5]
+        print("if {count} {ratio} {name}")
+    elif which == 1:
+        name := 3.5
+        box := "box".to_upper()
+        print("elif {name} {box} {count}")
+    else:
+        print("else {count} {name} {ratio} {box.items}")
+    print("after {count} {name} {ratio} {box.items}")
+
+fn loops(list: List[Int]):
+    for i in 0..2:
+        name := "local {i}".to_upper()
+        count := i.to_float() + 0.5
+        print("for {name} {count}")
+    for count in 0..count - 5:
+        print("loop variable {count}")
+    for ratio, name in list:
+        print("two loop variables {ratio} {name}")
+    mut n := 0
+    while n < 2:
+        box := ["x".to_upper(), "y"]
+        n += 1
+        print("while {box} {name} {count} {ratio}")
+    print("after {name} {count} {ratio} {box.items}")
+
+fn next_word(left: Int) -> String?:
+    return if left > 0: "word {left}".to_upper() else: none
+
+fn patterns(value: String?, shape: Shape):
+    match value:
+        count => print("arm {count}")
+        none => print("none {count}")
+    text := match shape:
+        Shape.Line(name) if name.len() > 100 => "long"
+        Shape.Line(name) => "line {name}"
+        Shape.Dot => name
+    if let name = value:
+        print("if let {name} {text}")
+    else:
+        print("else {name} {text}")
+    short := if let ratio = value: ratio else: ratio.to_string()
+    mut left := 2
+    while let box = next_word(left):
+        left -= 1
+        print("while let {box}")
+    print("after {count} {name} {short} {ratio} {box.items}")
+
+fn checked(n: Int) -> Int!:
+    if n < 0:
+        fail "negative".to_upper()
+    return n
+
+fn caught(n: Int):
+    for _i in 0..1:
+        got := checked(n) catch name:
+            print("caught {name} {count}")
+            break
+        print("got {got} {name}")
+    print("after {name}")
+
+fn held(guarded: Guarded):
+    locked guarded.mu:
+        name := guarded.items[0]
+        count := [name]
+        print("locked {name} {count}")
+    print("after {name} {count}")
+
+fn selected(ready: Bool):
+    ch := Channel[String](1)
+    if ready:
+        ch.send("sent".to_upper())
+    text := select:
+        name := ch.recv() => name.unwrap_or("closed")
+        default => name
+    print("select {text} {name}")
+
+fn isolated():
+    got := isolate_call(fn() -> Int:
+        count := [1, 2]
+        print("isolate {count} {name}")
+        return count.len()
+    )
+    print("after {got} {count}")
+
+# the global comes first, in the same block or in the value of the local
+fn global_first():
+    print("before {count} {name} {ratio}")
+    count := count + 1
+    name := name + "!"
+    mut ratio := "{ratio}".to_upper()
+    ratio += "x"
+    print("then {count} {name} {ratio}")
+
+fn assigned(local: Bool):
+    if local:
+        mut total := 1.5
+        total += 1.0
+        mut names := "s".to_upper()
+        names += "!"
+        mut pair := 3
+        pair += 1
+        mut maybe := ["m".to_upper()]
+        maybe.push("o")
+        mut trail := 5
+        trail -= 1
+        print("local {total} {names} {pair} {maybe} {trail}")
+    else:
+        total += 5
+        names.push("n2".to_upper())
+        names = [names[0], names[1], "n3".to_upper()]
+        pair = (2, "two".to_upper())
+        maybe = "other".to_upper()
+        trail.push("t2".to_upper())
+        trail = [trail[1], trail[0]]
+    print(globals())
+
+fn weakly(local: Bool):
+    if local:
+        kept := Box(["weak".to_upper()])
+        weak box := kept
+        print(if let held = box: "{held.items}" else: "gone")
+    else:
+        print("{box.items}")
+
+fn parameter(count: String, name: Float) -> String:
+    if count == "":
+        return "{name}"
+    return "{count} {name} {ratio}"
+
+fn closures(local: Bool) -> List[fn() -> String]:
+    mut made: List[fn() -> String] := []
+    if local:
+        count := "own".to_upper()
+        name := ["l".to_upper()]
+        made.push(fn() -> String => "{count} {name} {ratio}")
+    made.push(fn() -> String => "{count} {name} {ratio}")
+    made.push(fn() -> String:
+        if local:
+            ratio := "inner".to_upper()
+            return "{ratio} {count}"
+        return "{ratio} {count}"
+    )
+    for name in ["v".to_upper()]:
+        made.push(fn() -> String => "{name} {count}")
+    return made
+
+fn deferred(local: Bool):
+    defer print("defer {name}")
+    if local:
+        name := "own".to_upper()
+        defer print("defer {name}")
+        print("body {name}")
+
+fn generic[T](value: T, local: Bool) -> String:
+    if local:
+        name := value
+        count := [value]
+        return "{name} {count.len()}"
+    return "{name} {count} {value}"
+
+impl Shelf:
+    fn text(local: Bool) -> String:
+        if local:
+            name := self.label.len()
+            return "{name}"
+        return "{name} {self.label}"
+
+interface Texted:
+    fn label_text() -> String
+
+    fn both(local: Bool) -> String:
+        if local:
+            name := self.label_text().len()
+            return "{name}"
+        return "{name} {self.label_text()}"
+
+impl Texted for Shelf:
+    fn label_text() -> String:
+        return self.label
+
+fn main():
+    for which in 0..3:
+        branches(which)
+    loops([4])
+    patterns("given".to_upper(), Shape.Dot)
+    patterns(none, Shape.Line("drawn".to_upper()))
+    caught(1)
+    caught(-1)
+    held(Guarded(items: ["held".to_upper()]))
+    selected(true)
+    selected(false)
+    isolated()
+    global_first()
+    for local in [true, false, true]:
+        assigned(local)
+    weakly(true)
+    weakly(false)
+    print(parameter("p".to_upper(), 1.5) + parameter("", 0.5))
+    for local in [true, false]:
+        for each in closures(local):
+            print(each())
+    deferred(true)
+    deferred(false)
+    print("{generic("g".to_upper(), true)} {generic(1.5, true)} {generic(2, false)}")
+    shelf := Shelf("shelf".to_upper())
+    print("{shelf.text(true)} {shelf.text(false)} {shelf.both(true)} {shelf.both(false)}")
+    print(globals())

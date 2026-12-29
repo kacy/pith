@@ -91,8 +91,9 @@ fn dr_update_bracket_depth(src: String, start: Int, end: Int, depth_in: Int) -> 
 
 # Strip top-level `test "..."` blocks from imported modules before lexing.
 # Imported modules' colocated tests are never run or emitted when building or
-# checking the importing file; replacing their lines with blank newlines keeps
-# every remaining declaration's line number unchanged.
+# checking the importing file (`keeps_tests_of` says who else needs them);
+# replacing their lines with blank newlines keeps every remaining declaration's
+# line number unchanged.
 fn dr_strip_imported_tests(src: String) -> String:
     if not src.starts_with("test \"") and src.index_of("\ntest \"") < 0:
         return src
@@ -229,6 +230,10 @@ mut visited_files: Map[String, Bool] := {}
 # global checking map for cycle detection.
 # tracks files currently being processed to detect circular imports.
 mut files_being_checked: Map[String, Bool] := {}
+
+# whether the walk keeps the tests of imported files, and of the standard library's
+mut keeps_tests := false
+mut keeps_std_tests := false
 
 # stdlib root - set before resolving imports
 mut stdlib_root_directory: String := ""
@@ -1084,6 +1089,35 @@ pub fn resolve_builtin_modules(source_path: String, source: String, emit_tests: 
         wanted.clear()
     return roots
 
+fn keeps_tests_of(module_path: String) -> Bool:
+    return keeps_tests and (keeps_std_tests or not module_path.starts_with("std."))
+
+## the modules a program loads, in the order in which they build their globals: an import
+## before the modules that import it, and first of all the modules of std.runtime with
+## their imports, since a global of any module may call a builtin that is written there.
+pub fn startup_order(import_roots: List[Int]) -> List[Int]:
+    mut by_path: Map[String, Int] := {}
+    mut first: List[Int] := []
+    for root in import_roots:
+        path := get_resolved_module_path(root)
+        by_path.insert(path, root)
+        if path.starts_with("std.runtime."):
+            first.push(root)
+    mut is_first: Set[Int] := {}
+    mut next := 0
+    while next < first.len():
+        root := first[next]
+        next += 1
+        if is_first.contains(root):
+            continue
+        is_first.add(root)
+        for path in find_imports(root):
+            if let imported = by_path.get(path):
+                first.push(imported)
+    mut order := import_roots.filter(fn(root: Int) => is_first.contains(root))
+    order.extend(import_roots.filter(fn(root: Int) => not is_first.contains(root)))
+    return order
+
 # the import walk from a list of module paths rather than a root node,
 # with the line and column of each import declaration alongside for the
 # E247 report. this is what lets a caller parse the entry file, take its
@@ -1140,7 +1174,7 @@ pub fn resolve_import_list(imports: List[String], lines: List[Int], cols: List[I
         walk_read_files.push(file_path)
         walk_contents.push(content)
         lex_started := time.mono_nanos()
-        tokens := lex_all(dr_strip_imported_tests(content))
+        tokens := lex_all(if keeps_tests_of(canon_path): content else: dr_strip_imported_tests(content))
         range_start := node_count()
         parse_started := time.mono_nanos()
         mod_root := parse_with_file(tokens, file_path)
@@ -1167,7 +1201,7 @@ pub fn resolve_import_list(imports: List[String], lines: List[Int], cols: List[I
 # initialize driver state for import resolution.
 # sets up stdlib root and resets the visited and checking maps.
 pub fn init_driver(source_path: String):
-    begin_driver(source_path)
+    begin_driver(source_path, false)
     # every caller parses the entry file before calling init_driver, so
     # the arena's current contents are exactly the root module's nodes
     record_module_node_range(0, node_count(), source_path)
@@ -1175,12 +1209,18 @@ pub fn init_driver(source_path: String):
 # init_driver without the entry file's node range: for a caller that
 # parses the entry file after the walk rather than before it, and records
 # the range itself with record_entry_node_range once the nodes exist.
-pub fn begin_driver(source_path: String):
+#
+# `with_tests` keeps the tests of the imported files, which the language server needs: they
+# use names too, so a rename changes them. the standard library's tests take time to check
+# and matter only to who edits that library.
+pub fn begin_driver(source_path: String, with_tests: Bool):
     if not stdlib_root_known:
         cached_stdlib_root = dr_find_stdlib_root(source_path)
         stdlib_root_known = true
     stdlib_root_directory = cached_stdlib_root
     driver_cwd = os.cwd()
+    keeps_tests = with_tests
+    keeps_std_tests = dr_abs_path(source_path).starts_with(dr_abs_path(stdlib_root_directory) + "/std/")
     visited_files.clear()
     files_being_checked.clear()
     driver_parse_diagnostics.clear()

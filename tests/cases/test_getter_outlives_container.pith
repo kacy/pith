@@ -1,0 +1,293 @@
+# a getter reads a value out of a map or a list that a field, a global or a thread-local
+# holds. then the key's call, the other side of a comparison, a guard or the body of an
+# `if let` puts another container in that place. the value has to stay until the
+# expression is done with it. `swap` gives every field a value of the next round and
+# allocates more of the same size, so a value that was freed too early shows a later
+# round or a filler.
+import std.bytes as bytes
+
+struct Item:
+    name: String
+
+enum Shape:
+    Named(String)
+    Empty
+
+struct Table:
+    mut round: Int = -1
+    mut names: Map[String, String] = {}
+    mut by_id: Map[Int, String] = {}
+    mut by_bytes: Map[Bytes, String] = {}
+    mut items: Map[String, Item] = {}
+    mut shapes: Map[String, Shape] = {}
+    mut pairs: Map[String, (String, Int)] = {}
+    mut lists: Map[String, List[String]] = {}
+    mut maps: Map[String, Map[String, String]] = {}
+    mut raw: Map[String, Bytes] = {}
+    mut calls: Map[String, fn() -> String] = {}
+    mut maybes: Map[String, String?] = {}
+    mut texts: List[String] = []
+    mut things: List[Item] = []
+    mut tuples: List[(String, Int)] = []
+    mut options: List[String?] = []
+
+mut names := {"a2": "global names"}
+# nothing assigns this one
+seen := {"a2": "seen text 1"}
+threadlocal mut texts: List[String] := []
+
+fn text(table: Table, of: String) -> String:
+    return "{of} of round {table.round}"
+
+fn caller(held: String) -> fn() -> String:
+    return fn() -> String => held
+
+fn swap(table: Table) -> Bool:
+    table.round += 1
+    table.names = {"a2": text(table, "names")}
+    table.by_id = {2: text(table, "by_id")}
+    table.by_bytes = {bytes.from_string_utf8("a2"): text(table, "by_bytes")}
+    table.items = {"a2": Item(text(table, "items"))}
+    table.shapes = {"a2": Shape.Named(text(table, "shapes"))}
+    table.pairs = {"a2": (text(table, "pairs"), 1)}
+    table.lists = {"a2": [text(table, "lists")]}
+    table.maps = {"a2": {"a2": text(table, "maps")}}
+    table.raw = {"a2": bytes.from_string_utf8(text(table, "raw"))}
+    table.calls = {"a2": caller(text(table, "calls"))}
+    table.maybes = {"a2": text(table, "maybes")}
+    table.texts = [text(table, "texts")]
+    table.things = [Item(text(table, "things"))]
+    table.tuples = [(text(table, "tuples"), 1)]
+    table.options = [text(table, "options")]
+    mut fillers: List[Item] := []
+    for i in 0..40:
+        fillers.push(Item("filler number {i}"))
+    return fillers.len() == 40
+
+fn key(table: Table) -> String:
+    swap(table)
+    return "a{1 + 1}"
+
+fn first(table: Table) -> Int:
+    swap(table)
+    return 0
+
+fn checked_key(table: Table) -> String!:
+    return key(table)
+
+fn failed_key(table: Table) -> String!:
+    swap(table)
+    fail "no key"
+
+## the text that a field has now, once the field has another one.
+fn before(table: Table, of: String) -> String:
+    old := text(table, of)
+    swap(table)
+    return old
+
+fn maybe_before(table: Table, of: String) -> String?:
+    return before(table, of)
+
+interface Keyed:
+    fn key_of() -> String
+
+impl Keyed for Table:
+    fn key_of() -> String:
+        return key(self)
+
+fn by_interface(table: Table, keyed: Keyed) -> String:
+    return table.names.get(keyed.key_of()).unwrap_or("none")
+
+fn by_closure(table: Table, make: fn() -> String) -> String:
+    return table.names.get(make()).unwrap_or("none")
+
+fn global_key() -> String:
+    names = {"a2": "other names"}
+    texts = ["other texts"]
+    return "a{1 + 1}"
+
+fn seen_before(count: Int) -> String:
+    old := "seen text {count}"
+    seen.clear()
+    seen["a2"] = "seen text {count + 1}"
+    return old
+
+struct Box[T]:
+    mut held: Map[String, T]
+    mut row: List[T]
+
+impl Box[T]:
+    fn emptied() -> Int:
+        self.held = {}
+        self.row = []
+        return 0
+
+    fn from_map(other: T) -> T:
+        return self.held.get("a{self.emptied() + 2}").unwrap_or(other)
+
+    fn from_list(other: T) -> T:
+        return self.row.get(self.emptied()).unwrap_or(other)
+
+# --- what reads the value
+
+fn unwrapped(table: Table) -> String!:
+    return table.names.get(key(table))? + "!"
+
+fn with_checked_key(table: Table) -> String!:
+    return table.names.get(checked_key(table)!).unwrap_or("none")
+
+fn with_failed_key(table: Table) -> String!:
+    return table.names.get(failed_key(table)!).unwrap_or("none")
+
+fn with_failed_default(table: Table) -> String!:
+    return table.names.get(key(table) + "x").unwrap_or(failed_key(table)!)
+
+fn bound(table: Table) -> String:
+    if let item = table.items.get(key(table)):
+        return item.name
+    return "none"
+
+fn bound_twice(table: Table) -> String:
+    if let name = table.names.get(key(table)):
+        if let line = table.texts.get(first(table)):
+            swap(table)
+            return "{name}, {line}"
+    return "none"
+
+fn matched(table: Table) -> String:
+    match table.items.get(key(table)):
+        none => return "none"
+        item => return item.name
+
+fn matched_variant(table: Table) -> String:
+    return match table.shapes.get(key(table)):
+        Shape.Named(name) => name
+        _ => "none"
+
+fn looped(table: Table) -> String:
+    mut lines: List[String] := []
+    while let line = table.texts.get(first(table)):
+        lines.push(line)
+        if lines.len() == 2:
+            break
+    for line in table.lists.get(key(table)).unwrap_or([]):
+        lines.push(line)
+    return lines.join(", ")
+
+# --- a body or a guard that swaps
+
+fn tuple_in_body(table: Table) -> String:
+    if let pair = table.pairs.get("a2"):
+        swap(table)
+        return pair.0
+    return "none"
+
+fn tuple_returned(table: Table) -> (String, Int):
+    if let pair = table.tuples.first():
+        swap(table)
+        return pair
+    return ("none", 0)
+
+fn optional_in_body(table: Table) -> String:
+    if let name = table.maybes.get("a2"):
+        swap(table)
+        return "{name}"
+    return "none"
+
+fn tuples_in_loop(table: Table) -> String:
+    mut lines: List[String] := []
+    while let pair = table.pairs.get("a2"):
+        swap(table)
+        lines.push(pair.0)
+        if lines.len() == 2:
+            break
+    return lines.join(", ")
+
+fn optionals_in_loop(table: Table) -> String:
+    mut lines: List[String] := []
+    while let name = table.options.last():
+        swap(table)
+        lines.push("{name}")
+        if lines.len() == 2:
+            break
+    return lines.join(", ")
+
+fn after_a_guard(table: Table) -> String:
+    return match table.shapes.get("a2"):
+        Shape.Named(name) if not swap(table) => "guard: {name}"
+        Shape.Named(name) => name
+        _ => "none"
+
+fn after_a_guard_on_the_name(table: Table) -> String:
+    return match table.names.get(key(table)):
+        none => "none"
+        name if name == "x" => "guard: {name}"
+        name => name
+
+fn failed_comparison(table: Table) -> Bool!:
+    return table.names.get("a2") == failed_key(table)!
+
+fn main():
+    table := Table()
+    swap(table)
+    print("unwrap_or: " + table.names.get(key(table)).unwrap_or("none"))
+    print("value: " + table.names.get(key(table)).value())
+    print("in text: {table.names.get(key(table))}")
+    print("a miss: {table.names.get(key(table) + "x")}")
+    print("unwrapped: " + (unwrapped(table) catch "failed"))
+    print("a checked key: " + (with_checked_key(table) catch "failed"))
+    print("a failed key: " + (with_failed_key(table) catch "failed"))
+    print("a failed default: " + (with_failed_default(table) catch "failed"))
+    print("bound: " + bound(table))
+    print("bound twice: " + bound_twice(table))
+    print("matched: " + matched(table))
+    print("a variant: " + matched_variant(table))
+    print("in loops: " + looped(table))
+    print("an if expression: " + if let name = table.names.get(key(table)): name else: "none")
+
+    print("an int key: " + table.by_id.get(first(table) + 2).unwrap_or("none"))
+    print("a bytes key: " + table.by_bytes.get(bytes.from_string_utf8(key(table))).unwrap_or("none"))
+    print("a cut key: " + table.names.get("xa2x".substring(first(table) + 1, 3)).unwrap_or("none"))
+    print("a key from an interface: " + by_interface(table, table))
+    print("a key from a closure: " + by_closure(table, fn() -> String => key(table)))
+
+    print("a struct: " + table.items.get(key(table)).unwrap_or(Item("none")).name)
+    print("a tuple: " + table.pairs.get(key(table)).unwrap_or(("none", 0)).0)
+    print("a list: " + table.lists.get(key(table)).unwrap_or([]).join(" "))
+    print("a map: " + table.maps.get(key(table)).unwrap_or({}).get(key(table)).unwrap_or("none"))
+    print("bytes: " + (table.raw.get(key(table)).value().to_string_utf8() catch "failed"))
+    print("a closure: " + table.calls.get(key(table)).value()())
+    print("an optional: {table.maybes.get(key(table)).unwrap_or(none)}")
+    print("a list's text: " + table.texts.get(first(table)).unwrap_or("none"))
+    print("a list's struct: " + table.things.get(first(table)).value().name)
+    print("a list's tuple: " + table.tuples.get(first(table)).value().0)
+    print("a list's optional: {table.options.get(first(table)).value()}")
+
+    print("first and an optional: {table.texts.first() == maybe_before(table, "texts")}")
+    print("last and an optional: {table.texts.last() == maybe_before(table, "texts")}")
+    print("get and an optional: {table.texts.get(0) != maybe_before(table, "texts")}")
+    print("get and a text: {table.names.get("a2") == before(table, "names")}")
+    print("two gets: {table.names.get(key(table)) == table.names.get(key(table))}")
+    print("a failed comparison: {failed_comparison(table) catch false}")
+
+    print("a tuple in a body: " + tuple_in_body(table))
+    print("a tuple returned: " + tuple_returned(table).0)
+    print("an optional in a body: " + optional_in_body(table))
+    print("tuples in a loop: " + tuples_in_loop(table))
+    print("optionals in a loop: " + optionals_in_loop(table))
+    print("after a guard: " + after_a_guard(table))
+    print("after a guard on the name: " + after_a_guard_on_the_name(table))
+
+    print("a global: " + names.get(global_key()).unwrap_or("none"))
+    print("a global and a text: {seen.get("a2") == seen_before(1)}, {seen.get("a2") == seen_before(2)}")
+    texts = ["thread-local texts"]
+    print("a thread-local: " + texts.get(global_key().len() - 2).unwrap_or("none"))
+    print("a generic map: " + Box({"a2": text(table, "held")}, []).from_map("none"))
+    print("a generic list: " + Box({}, [Item(text(table, "row"))]).from_list(Item("none")).name)
+
+    # these took a count of the value before the container could go
+    print("an index: " + table.names[key(table)] + ", " + table.texts[first(table)])
+    print("a default: " + table.names.get_default(key(table), "none"))
+    kept := table.names.get(key(table))
+    swap(table)
+    print("kept: {kept}")

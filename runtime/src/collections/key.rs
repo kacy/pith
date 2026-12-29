@@ -10,7 +10,9 @@ use hashbrown::HashTable;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::OnceLock;
 
-/// How a `Map` hashes its keys: ahash, which is also hashbrown's
+static HASH_KEYS: OnceLock<ahash::RandomState> = OnceLock::new();
+
+/// How a `Map` and a `Set` hash their keys: ahash, which is also hashbrown's
 /// default, under keys picked at random once per process.
 ///
 /// hashbrown's default leaves ahash on its built-in keys, so every pith program
@@ -18,22 +20,8 @@ use std::sync::OnceLock;
 /// a 1.4 MB form of them held a server's core for twelve seconds. all of the keys
 /// have to be secret: ahash multiplies string data by two of them, so changing
 /// only the state a hash starts from leaves those strings equal.
-#[derive(Clone, Copy, Default)]
-pub(super) struct SeededState;
-
-impl BuildHasher for SeededState {
-    type Hasher = ahash::AHasher;
-
-    #[inline(always)]
-    fn build_hasher(&self) -> Self::Hasher {
-        hash_keys().build_hasher()
-    }
-}
-
-static HASH_KEYS: OnceLock<ahash::RandomState> = OnceLock::new();
-
 #[inline(always)]
-fn hash_keys() -> &'static ahash::RandomState {
+pub(super) fn hash_keys() -> &'static ahash::RandomState {
     HASH_KEYS.get().unwrap_or_else(|| pick_hash_keys())
 }
 
@@ -422,7 +410,7 @@ impl From<&Probe<'_>> for OwnedKey {
 /// The hash of a key, owned or borrowed.
 #[inline(always)]
 fn hash_of_key(key: &impl Hash) -> u64 {
-    let mut state = SeededState.build_hasher();
+    let mut state = hash_keys().build_hasher();
     key.hash(&mut state);
     state.finish()
 }
@@ -730,7 +718,7 @@ mod tests {
         };
         let default = hashbrown::hash_map::DefaultHashBuilder::default();
         assert_eq!(distinct(&|key| default.hash_one(key)), 1);
-        assert_eq!(distinct(&|key| SeededState.hash_one(key)), flood.len());
+        assert_eq!(distinct(&|key| hash_keys().hash_one(key)), flood.len());
     }
 
     #[test]

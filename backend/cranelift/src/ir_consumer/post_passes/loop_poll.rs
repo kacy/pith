@@ -43,6 +43,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::counted_loop::{Flow, copy_inst, decode_bool_cmp, match_affine_iv, value_def_block};
 use super::loop_hoist::{function_trivial_copies, is_pure};
+use super::range_check::constant;
 use super::{small_loops, stack_slot_elim};
 
 /// Passes between two polls.
@@ -805,6 +806,20 @@ fn unroll4_pure_inner(func: &mut Function, batch: &SplitBatch) {
         }
     }
 
+    // The unrolled loop adds up from zero, and the sum so far is added after it.
+    // The register allocator then gives the inner sum one register, also when
+    // the function returns the total. A body with two loads holds eight loaded
+    // values at a time and has no register left for this.
+    let loads = body_insts
+        .iter()
+        .filter(|&&inst| func.dfg.insts[inst].opcode() == Opcode::Load)
+        .count();
+    let own_sums: Vec<usize> = if loads < 2 {
+        accum_by_param.keys().copied().collect()
+    } else {
+        Vec::new()
+    };
+
     // Commit: create `check4`, `inner4`, `after4` right before `inner`.
     let check4 = func.dfg.make_block();
     let (inner4, p4) = block_like(func, &inner_params);
@@ -838,8 +853,13 @@ fn unroll4_pure_inner(func: &mut Function, batch: &SplitBatch) {
         let skip4 = cur
             .ins()
             .icmp(IntCC::SignedGreaterThanOrEqual, from, stop4);
+        let mut first = outer_args.clone();
+        for &j in &own_sums {
+            first[j] = cur.ins().iconst(types::I64, 0);
+        }
+        let first_ba = as_args(&first);
         cur.ins()
-            .brif(skip4, inner, &outer_args_ba, inner4, &outer_args_ba);
+            .brif(skip4, inner, &outer_args_ba, inner4, &first_ba);
     }
 
     // `inner4`: clone `body_insts` 4 times, tree-reducing pure `iadd` accums.
@@ -877,6 +897,8 @@ fn unroll4_pure_inner(func: &mut Function, batch: &SplitBatch) {
             .collect();
     }
 
+    share_element_addresses(func, inner4);
+
     // Emit tree-reduced `p + ((d0 + d1) + (d2 + d3))` for each pure `iadd` accum.
     {
         let mut cur = FuncCursor::new(func).at_bottom(inner4);
@@ -902,9 +924,81 @@ fn unroll4_pure_inner(func: &mut Function, batch: &SplitBatch) {
         let done_all = cur
             .ins()
             .icmp(IntCC::SignedGreaterThanOrEqual, pa[iv_idx], stop);
-        let pa_ba = as_args(&pa);
+        let mut after = pa.clone();
+        for &j in &own_sums {
+            after[j] = cur.ins().iadd(outer_args[j], pa[j]);
+        }
+        let pa_ba = as_args(&after);
         cur.ins()
             .brif(done_all, batch_done, &pa_ba, inner, &pa_ba);
+    }
+}
+
+/// `value` as a sum: the part that is no constant, and the constants added to it.
+fn split_constants(func: &Function, value: Value) -> (Value, i64) {
+    let value = func.dfg.resolve_aliases(value);
+    let ValueDef::Result(add, 0) = func.dfg.value_def(value) else {
+        return (value, 0);
+    };
+    let InstructionData::Binary {
+        opcode: Opcode::Iadd,
+        args: [left, right],
+    } = func.dfg.insts[add]
+    else {
+        return (value, 0);
+    };
+    let Some(added) = constant(func, right) else {
+        return (value, 0);
+    };
+    let (rest, sum) = split_constants(func, left);
+    (rest, sum.wrapping_add(added))
+}
+
+/// Load the elements `a[i]`, `a[i + 1]`, ... in `block` from one address with an
+/// offset each. Four separate addresses need four index registers.
+fn share_element_addresses(func: &mut Function, block: Block) {
+    let insts: Vec<Inst> = func.layout.block_insts(block).collect();
+    for inst in insts {
+        let InstructionData::Load { arg, offset, .. } = func.dfg.insts[inst] else {
+            continue;
+        };
+        let ValueDef::Result(add, 0) = func.dfg.value_def(func.dfg.resolve_aliases(arg)) else {
+            continue;
+        };
+        let InstructionData::Binary {
+            opcode: Opcode::Iadd,
+            args: [base, scaled],
+        } = func.dfg.insts[add]
+        else {
+            continue;
+        };
+        let ValueDef::Result(shift, 0) = func.dfg.value_def(func.dfg.resolve_aliases(scaled))
+        else {
+            continue;
+        };
+        let InstructionData::BinaryImm64 {
+            opcode: Opcode::IshlImm,
+            arg: index,
+            imm,
+        } = func.dfg.insts[shift]
+        else {
+            continue;
+        };
+        let (index, steps) = split_constants(func, index);
+        let bytes = i64::from(i32::from(offset)).wrapping_add(steps << i64::from(imm));
+        let Ok(bytes) = i32::try_from(bytes) else {
+            continue;
+        };
+        if steps == 0 {
+            continue;
+        }
+        let mut cur = FuncCursor::new(func).at_inst(inst);
+        let scaled = cur.ins().ishl_imm(index, imm);
+        let address = cur.ins().iadd(base, scaled);
+        if let InstructionData::Load { arg, offset, .. } = &mut func.dfg.insts[inst] {
+            *arg = address;
+            *offset = bytes.into();
+        }
     }
 }
 
@@ -1185,5 +1279,42 @@ mod tests {
             "expected 4x unrolled inner loop:\n{}",
             func.display()
         );
+    }
+
+    /// The offsets of the loads of `base[i + step]` after they share an address.
+    fn shared_offsets(steps: &[i64]) -> Vec<i32> {
+        let mut func = Function::new();
+        func.signature.params.extend([AbiParam::new(types::I64); 2]);
+        let mut ctx = FunctionBuilderContext::new();
+        let mut b = FunctionBuilder::new(&mut func, &mut ctx);
+        let block = b.create_block();
+        b.append_block_params_for_function_params(block);
+        b.switch_to_block(block);
+        let [base, i] = b.block_params(block)[..] else {
+            unreachable!()
+        };
+        for &step in steps {
+            let step = b.ins().iconst(types::I64, step);
+            let index = b.ins().iadd(i, step);
+            let scaled = b.ins().ishl_imm(index, 3);
+            let address = b.ins().iadd(base, scaled);
+            b.ins().load(types::I64, MemFlags::trusted(), address, 0);
+        }
+        b.ins().return_(&[]);
+        b.seal_all_blocks();
+        b.finalize();
+        share_element_addresses(&mut func, block);
+        verify(&func);
+        func.layout
+            .block_insts(block)
+            .filter_map(|inst| func.dfg.insts[inst].load_store_offset())
+            .collect()
+    }
+
+    #[test]
+    fn neighbours_in_an_array_share_an_address() {
+        assert_eq!(shared_offsets(&[0, 1, 2, 3]), [0, 8, 16, 24]);
+        // too far for the offset of a load
+        assert_eq!(shared_offsets(&[1 << 28]), [0]);
     }
 }

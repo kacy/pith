@@ -6,7 +6,7 @@
 # that they don't have to save registers for the one for a longer text. a String comes to
 # them as its address, or as null, which has the length 0.
 
-from std.runtime.table import SHORT, TEXT, WORD, Table, clear_table, copy_numbers, copy_table, has_texts, new_table, remove_entry, seek_long, seek_number, seek_short, seek_text, texts_of
+from std.runtime.table import SHORT, TEXT, WORD, Table, clear_table, copy_numbers, copy_table, new_table, remove_entry, same_texts, seek_long, seek_number, seek_short, seek_text, texts_of
 
 extern "pith":
     fn pith_cstring_len(text: Pointer) -> Int
@@ -67,15 +67,20 @@ pub fn set_contains(set: Table, text: Pointer) -> Bool:
 
 ## `set.contains(data)`.
 pub fn set_contains_bytes(set: Table, data: Bytes) -> Bool:
-    return (unsafe seek_text(set, data.pointer(), data.len(), false)) >= 0
+    start := unsafe data.pointer()
+    count := data.len()
+    slot := if count <= SHORT: unsafe seek_short(set, start, count, false) else: unsafe seek_long(set, start, count, false)
+    return slot >= 0
 
 ## `set.remove(number)`: nothing happens if the set doesn't have it.
 pub fn set_remove_int(set: Table, number: Int):
     remove_entry(set, seek_number(set, number, false))
 
 ## `set.remove(text)`: nothing happens if the set doesn't have it.
-pub fn set_remove(set: Table, text: String):
-    remove_entry(set, unsafe seek_text(set, text.pointer(), text.len(), false))
+pub fn set_remove(set: Table, text: Pointer):
+    count := unsafe pith_cstring_len(text)
+    slot := if count <= SHORT: unsafe seek_short(set, text, count, false) else: unsafe seek_long(set, text, count, false)
+    remove_entry(set, slot)
 
 ## `set.remove(data)`: nothing happens if the set doesn't have it.
 pub fn set_remove_bytes(set: Table, data: Bytes):
@@ -114,4 +119,4 @@ pub fn set_equal_int(one: Table, other: Table) -> Bool:
 
 ## whether two sets of Strings, or two of Bytes, have the same elements.
 pub fn set_equal(one: Table, other: Table) -> Bool:
-    return one.len == other.len and has_texts(other, one)
+    return same_texts(one, other)

@@ -4,6 +4,11 @@
 # for an entry the top 7 bits of its key's hash. slot 0 is the entry right before these
 # bytes, slot 1 the entry before that. a search looks at the bytes of 8 slots at once, so the
 # first 8 bytes are there again after the last. a search ends where it finds an empty slot.
+# the last word of the memory says how many empty slots can be filled before the table grows.
+#
+# the first memory has 8 slots for numbers, and 4 for texts. of the 8 bytes after 4 slots, the
+# first 4 are always `EMPTY` and the others are a copy. so a search sees all 4 slots at once
+# and ends there.
 #
 # an entry starts with its key. a number is one word. a text is three: one of up to 22 bytes
 # is in the words itself, with its length in the last word. for a longer one they are the
@@ -38,7 +43,6 @@ LONG := -72057594037927936
 
 EMPTY := 255
 REMOVED := 128
-FEWEST_SLOTS := 8
 
 # the code of a runtime error
 ALLOCATION_FAILED := 3
@@ -56,37 +60,56 @@ KEY_1 := bit_or(unsafe pith_hash_key(1), 1)
 KEY_2 := bit_or(unsafe pith_hash_key(2), 1)
 KEY_3 := bit_or(unsafe pith_hash_key(3), 1)
 
+# programs can have a lot of small sets, so this has only what each search needs
 pub struct Table:
-    # where the bytes of the slots start, or null before there are any
+    # where the bytes of the slots start
     slots: Pointer
-    # the number of slots, which is a power of 2, minus 1. it is -1 before there are any
-    mask: Int
+    # three numbers. the lowest 40 bits are the number of slots, which is a power of 2, minus
+    # 1, or 0 before there are any. so `bit_and` with the shape turns a number of up to 40
+    # bits into that of a slot. the next bit is `KEEPS`, and the size of an entry comes last.
+    shape: Int
     ## how many entries it has.
     pub len: Int
-    # how many empty slots can be filled before the table has to grow
-    room: Int
-    # the size of an entry
-    size: Int
-    # how many entries have a count of a String
-    kept: Int
+
+MASK := 0xffffffffff
+# set in a table that may have entries with a count of a String
+KEEPS := 0x10000000000
+SIZE_BIT := 41
+
+fn mask_of(table: Table) -> Int:
+    return bit_and(table.shape, MASK)
+
+fn size_of(table: Table) -> Int:
+    return bit_shr(table.shape, SIZE_BIT)
+
+fn count_of(table: Table) -> Int:
+    mask := mask_of(table)
+    return if mask == 0: 0 else: mask + 1
+
+# the slots of a table without memory: 8 bytes that no entry has, half of which read as empty
+NO_SLOTS := unsafe "üüüü".pointer()
 
 ## an empty table with entries of `size` bytes.
 pub fn new_table(size: Int) -> Table:
-    return Table(Pointer(0), -1, 0, 0, size, 0)
+    return Table(NO_SLOTS, bit_shl(size, SIZE_BIT), 0)
 
 impl Drop for Table:
     fn drop():
-        if self.mask >= 0:
+        if bit_and(self.shape, KEEPS) != 0:
             release_texts(self)
+        if bit_and(self.shape, MASK) != 0:
             free_memory(self)
 
 fn free_memory(table: Table):
-    if table.mask >= 0:
-        unsafe free(entry_at(table, table.mask))
+    unsafe free(entry_at(table, mask_of(table)))
 
 # where the entry of a slot is
 fn entry_at(table: Table, slot: Int) -> Pointer:
-    return table.slots.offset(bit_not(slot).wrapping_mul(table.size))
+    return table.slots.offset(bit_not(slot).wrapping_mul(bit_shr(table.shape, SIZE_BIT)))
+
+# where the word is that says how many empty slots can be filled
+fn room_at(slots: Pointer, mask: Int) -> Pointer:
+    return slots.offset(mask.wrapping_add(9))
 
 # ---------------------------------------------------------------
 # groups of slots
@@ -207,26 +230,38 @@ unsafe fn new_text(entry: Pointer) -> Pointer:
 pub fn seek_number(table: Table, key: Int, adds: Bool) -> Int:
     hash := hash_number(key)
     slots := table.slots
-    mask := table.mask
-    size := table.size
+    at := bit_and(bit_shr(hash, 28), table.shape)
+    bytes := unsafe slots.load[Int](at)
+    same := same_bytes(bytes, tag_of(hash).wrapping_mul(EACH_BYTE))
+    if same != 0:
+        slot := bit_and(at.wrapping_add(first_of(same)), table.shape)
+        if unsafe slots.load[Int](bit_not(slot).wrapping_mul(bit_shr(table.shape, SIZE_BIT))) == key:
+            return slot
+    elif empty_ones(bytes) != 0:
+        return missing(table, hash, key, 0, 0, adds)
+    return seek_groups(table, hash, key, adds)
+
+# the slot of a number, with all the groups that the search comes to
+fn seek_groups(table: Table, hash: Int, key: Int, adds: Bool) -> Int:
+    slots := table.slots
+    shape := table.shape
+    size := bit_shr(shape, SIZE_BIT)
     tags := tag_of(hash).wrapping_mul(EACH_BYTE)
-    mut at := bit_and(bit_shr(hash, 28), mask)
+    mut at := bit_and(bit_shr(hash, 28), shape)
     mut step := 0
-    mut empty := if table.len == 0: 1 else: 0
+    mut empty := 0
     while empty == 0:
         bytes := unsafe slots.load[Int](at)
         mut same := same_bytes(bytes, tags)
         while same != 0:
-            slot := bit_and(at.wrapping_add(first_of(same)), mask)
+            slot := bit_and(at.wrapping_add(first_of(same)), shape)
             if unsafe slots.load[Int](bit_not(slot).wrapping_mul(size)) == key:
                 return slot
             same = without_first(same)
         empty = empty_ones(bytes)
         step = step.wrapping_add(8)
-        at = bit_and(at.wrapping_add(step), mask)
-    if adds:
-        add_entry(table, hash, key, 0, 0)
-    return -1
+        at = bit_and(at.wrapping_add(step), shape)
+    return missing(table, hash, key, 0, 0, adds)
 
 ## the slot of a text with these bytes. with `adds`, `start` has to be that of a String, which
 ## the entry of a long text keeps.
@@ -250,14 +285,12 @@ pub unsafe fn seek_short(table: Table, start: Pointer, count: Int, adds: Bool) -
         else:
             two = last
     hash := hash_words(one, two, three)
-    if table.len == 0:
-        return missing(table, hash, one, two, three, adds)
     slots := table.slots
-    at := bit_and(bit_shr(hash, 28), table.mask)
+    at := bit_and(bit_shr(hash, 28), table.shape)
     bytes := slots.load[Int](at)
     same := same_bytes(bytes, tag_of(hash).wrapping_mul(EACH_BYTE))
     if same != 0:
-        slot := bit_and(at.wrapping_add(first_of(same)), table.mask)
+        slot := bit_and(at.wrapping_add(first_of(same)), table.shape)
         entry := slots.offset(slot.wrapping_mul(-TEXT))
         if entry.load[Int](-24) == one and entry.load[Int](-16) == two and entry.load[Int](-8) == three:
             return slot
@@ -274,23 +307,23 @@ fn missing(table: Table, hash: Int, one: Int, two: Int, three: Int, adds: Bool) 
 # the slot of a short text by its words, with all the groups that the search comes to
 unsafe fn seek_words(table: Table, hash: Int, one: Int, two: Int, three: Int, adds: Bool) -> Int:
     slots := table.slots
-    mask := table.mask
+    shape := table.shape
     tags := tag_of(hash).wrapping_mul(EACH_BYTE)
-    mut at := bit_and(bit_shr(hash, 28), mask)
+    mut at := bit_and(bit_shr(hash, 28), shape)
     mut step := 0
     mut empty := 0
     while empty == 0:
         bytes := slots.load[Int](at)
         mut same := same_bytes(bytes, tags)
         while same != 0:
-            slot := bit_and(at.wrapping_add(first_of(same)), mask)
+            slot := bit_and(at.wrapping_add(first_of(same)), shape)
             entry := slots.offset(slot.wrapping_mul(-TEXT))
             if entry.load[Int](-24) == one and entry.load[Int](-16) == two and entry.load[Int](-8) == three:
                 return slot
             same = without_first(same)
         empty = empty_ones(bytes)
         step = step.wrapping_add(8)
-        at = bit_and(at.wrapping_add(step), mask)
+        at = bit_and(at.wrapping_add(step), shape)
     return missing(table, hash, one, two, three, adds)
 
 # the same for a longer text. the first one with its hash and length is nearly always the same
@@ -323,18 +356,16 @@ unsafe fn seek_hashed(table: Table, hash: Int, start: Pointer, count: Int) -> In
 # in its loop, so all it needs stays in registers.
 unsafe fn seek_alike(table: Table, hash: Int, count: Int, passed: Int) -> Int:
     slots := table.slots
-    mask := table.mask
+    shape := table.shape
     tags := tag_of(hash).wrapping_mul(EACH_BYTE)
     mut left := passed
-    mut at := bit_and(bit_shr(hash, 28), mask)
+    mut at := bit_and(bit_shr(hash, 28), shape)
     mut step := 0
-    if table.len == 0:
-        return -1
     while true:
         bytes := slots.load[Int](at)
         mut same := same_bytes(bytes, tags)
         while same != 0:
-            slot := bit_and(at.wrapping_add(first_of(same)), mask)
+            slot := bit_and(at.wrapping_add(first_of(same)), shape)
             entry := slots.offset(slot.wrapping_mul(-TEXT))
             if entry.load[Int](-8) == long_word(hash) and entry.load[Int](-16) == count:
                 if left == 0:
@@ -344,7 +375,7 @@ unsafe fn seek_alike(table: Table, hash: Int, count: Int, passed: Int) -> Int:
         if empty_ones(bytes) != 0:
             return -1
         step = step.wrapping_add(8)
-        at = bit_and(at.wrapping_add(step), mask)
+        at = bit_and(at.wrapping_add(step), shape)
     return -1
 
 # ---------------------------------------------------------------
@@ -358,9 +389,9 @@ fn mark(slots: Pointer, mask: Int, slot: Int, byte: Int):
         # for any other slot, this is the same place again
         slots.store[UInt8](byte.wrapping_uint8(), bit_and(slot.wrapping_sub(8), mask).wrapping_add(8))
 
-# the first slot without an entry that a search for a hash comes to
-fn spare_slot(slots: Pointer, mask: Int, hash: Int) -> Int:
-    mut at := bit_and(bit_shr(hash, 28), mask)
+# the first slot without an entry that a search from `start` on comes to
+fn spare_slot(slots: Pointer, mask: Int, start: Int) -> Int:
+    mut at := start
     mut step := 0
     mut spare := bit_and(unsafe slots.load[Int](at), TOP_BITS)
     while spare == 0:
@@ -372,23 +403,28 @@ fn spare_slot(slots: Pointer, mask: Int, hash: Int) -> Int:
 # give the table an entry for a key that it doesn't have. a number is only the first word.
 fn add_entry(mut table: Table, hash: Int, one: Int, two: Int, three: Int):
     slots := table.slots
-    mask := table.mask
-    if mask < 0:
+    shape := table.shape
+    mask := bit_and(shape, MASK)
+    if mask == 0:
         grow_and_add(table, hash, one, two, three)
         return
-    slot := spare_slot(slots, mask, hash)
+    # a table with up to 8 slots has all of them in its first 8 bytes. with 4 slots, a search
+    # that starts later would come to the bytes that belong to no slot before some that do.
+    slot := spare_slot(slots, mask, if mask < 8: 0 else: bit_and(bit_shr(hash, 28), mask))
     byte := (unsafe slots.load[UInt8](slot)).to_int()
-    if table.room == 0 and byte == EMPTY:
+    room := unsafe room_at(slots, mask).load[Int]()
+    if room == 0 and byte != REMOVED:
         grow_and_add(table, hash, one, two, three)
         return
-    # a slot whose entry was removed was never given back to the room
-    table.room = table.room.wrapping_sub(bit_and(byte, 1))
-    table.len = table.len.wrapping_add(1)
     mark(slots, mask, slot, tag_of(hash))
+    table.len = table.len.wrapping_add(1)
     unsafe:
-        store_entry(slots.offset(bit_not(slot).wrapping_mul(table.size)), table.size, one, two, three)
+        # a slot whose entry was removed was never given back to the room
+        room_at(slots, mask).store[Int](room.wrapping_sub(bit_and(byte, 1)))
+        size := bit_shr(shape, SIZE_BIT)
+        store_entry(slots.offset(bit_not(slot).wrapping_mul(size)), size, one, two, three)
         if three < 0:
-            table.kept = table.kept.wrapping_add(1)
+            table.shape = bit_or(shape, KEEPS)
             pith_cstring_retain(Pointer(one))
 
 # a new call reads the table again, so that `add_entry` keeps nothing for after a growth
@@ -398,11 +434,15 @@ fn grow_and_add(table: Table, hash: Int, one: Int, two: Int, three: Int):
 
 # how many of `count` slots can be in use. a search has to come to an empty one soon.
 fn limit(count: Int) -> Int:
-    return count / 8 * 7
+    return count - count / 8
 
-# memory for `count` entries and their slots, as the address of the slots
+# the size of the memory for `count` entries of `size` bytes
+fn memory_for(count: Int, size: Int) -> Int:
+    return count * (size + 1) + 16
+
+# new memory, as the address of the slots
 fn new_slots(count: Int, size: Int) -> Pointer:
-    memory := unsafe malloc(count * size + count + 8)
+    memory := unsafe malloc(memory_for(count, size))
     if memory.is_null():
         unsafe pith_runtime_error(ALLOCATION_FAILED)
     return memory.offset(count * size)
@@ -429,24 +469,26 @@ unsafe fn move_entries(old: Pointer, count: Int, slots: Pointer, mask: Int, size
                 two = entry.load[Int](8)
                 three = entry.load[Int](16)
                 hash = if three < 0: bit_shl(three, 8) else: hash_words(one, two, three)
-            slot := spare_slot(slots, mask, hash)
+            slot := spare_slot(slots, mask, bit_and(bit_shr(hash, 28), mask))
             mark(slots, mask, slot, tag_of(hash))
             store_entry(slots.offset(bit_not(slot).wrapping_mul(size)), size, one, two, three)
 
 # move the entries to new memory. it has twice as many slots, unless half of those in use
 # are only marked as removed.
 fn grow(mut table: Table):
-    before := table.mask + 1
-    count := max(if table.len > limit(before) / 2: before * 2 else: before, FEWEST_SLOTS)
+    before := count_of(table)
+    size := size_of(table)
+    count := if before == 0: (if size == WORD: 8 else: 4) elif table.len > limit(before) / 2: before * 2 else: before
     mask := count - 1
-    size := table.size
     slots := new_slots(count, size)
-    unsafe memset(slots, Int32(EMPTY), count + 8)
-    unsafe move_entries(table.slots, before, slots, mask, size)
-    free_memory(table)
+    unsafe:
+        memset(slots, Int32(EMPTY), count + 8)
+        room_at(slots, mask).store[Int](limit(count) - table.len)
+        move_entries(table.slots, before, slots, mask, size)
+    if before != 0:
+        free_memory(table)
     table.slots = slots
-    table.mask = mask
-    table.room = limit(count) - table.len
+    table.shape = table.shape - mask_of(table) + mask
 
 unsafe fn store_entry(entry: Pointer, size: Int, one: Int, two: Int, three: Int):
     entry.store[Int](one)
@@ -458,10 +500,10 @@ unsafe fn store_entry(entry: Pointer, size: Int, one: Int, two: Int, three: Int)
 pub fn remove_entry(mut table: Table, slot: Int):
     if slot < 0:
         return
-    if table.kept > 0:
-        release_text(table, slot)
+    if bit_and(table.shape, KEEPS) != 0:
+        release_text(entry_at(table, slot))
     slots := table.slots
-    mask := table.mask
+    mask := mask_of(table)
     # a search goes past this slot only if it read 8 bytes without an empty one that this
     # slot was among. if there can't have been any, the slot is empty again.
     before := empty_ones(unsafe slots.load[Int](bit_and(slot.wrapping_sub(8), mask)))
@@ -470,42 +512,54 @@ pub fn remove_entry(mut table: Table, slot: Int):
         mark(slots, mask, slot, REMOVED)
     else:
         mark(slots, mask, slot, EMPTY)
-        table.room = table.room.wrapping_add(1)
+        room := room_at(slots, mask)
+        unsafe room.store[Int](room.load[Int]().wrapping_add(1))
     table.len = table.len.wrapping_sub(1)
 
-fn release_text(mut table: Table, slot: Int):
-    entry := entry_at(table, slot)
+fn release_text(entry: Pointer):
     unsafe:
         if entry.load[Int](16) < 0:
             pith_cstring_release(entry.load[Pointer]())
-            table.kept -= 1
 
 fn release_texts(table: Table):
-    mut at := 0
-    while table.kept > 0:
-        mut entries := entries_from(table.slots, at)
-        while entries != 0:
-            release_text(table, at + first_of(entries))
-            entries = without_first(entries)
-        at += 8
+    mut slot := next_entry(table, 0)
+    while slot >= 0:
+        release_text(entry_at(table, slot))
+        slot = next_entry(table, slot + 1)
 
 ## take all entries out of the table, which keeps its memory for others.
 pub fn clear_table(mut table: Table):
-    if table.mask < 0:
+    count := count_of(table)
+    if count == 0:
         return
-    release_texts(table)
-    unsafe memset(table.slots, Int32(EMPTY), table.mask + 9)
+    if bit_and(table.shape, KEEPS) != 0:
+        release_texts(table)
+        table.shape = bit_and(table.shape, bit_not(KEEPS))
     table.len = 0
-    table.room = limit(table.mask + 1)
+    unsafe:
+        memset(table.slots, Int32(EMPTY), count + 8)
+        room_at(table.slots, count - 1).store[Int](limit(count))
+
+# the first slot from `start` on that has an entry, or -1
+fn next_entry(table: Table, start: Int) -> Int:
+    count := count_of(table)
+    mut at := start
+    while at < count:
+        entries := entries_from(table.slots, at)
+        if entries != 0:
+            slot := at + first_of(entries)
+            return if slot < count: slot else: -1
+        at += 8
+    return -1
 
 ## copy the numbers that are the keys of a table to a place with room for them.
 pub unsafe fn copy_numbers(table: Table, target: Pointer):
     slots := table.slots
-    size := table.size
-    last := table.mask
+    size := size_of(table)
+    count := count_of(table)
     mut next := target
     mut at := 0
-    while at <= last:
+    while at < count:
         mut entries := entries_from(slots, at)
         while entries != 0:
             slot := at.wrapping_add(first_of(entries))
@@ -518,62 +572,60 @@ pub unsafe fn copy_numbers(table: Table, target: Pointer):
 pub fn texts_of(table: Table) -> List[String]:
     texts := unsafe pith_text_list(table.len)
     mut next := unsafe pith_list_words(texts)
+    slots := table.slots
+    count := count_of(table)
     mut at := 0
-    while at <= table.mask:
-        mut entries := entries_from(table.slots, at)
+    while at < count:
+        mut entries := entries_from(slots, at)
         while entries != 0:
+            slot := at.wrapping_add(first_of(entries))
             # the list has the count of the new String
-            unsafe next.store[Pointer](new_text(entry_at(table, at.wrapping_add(first_of(entries)))))
+            unsafe next.store[Pointer](new_text(slots.offset(bit_not(slot).wrapping_mul(TEXT))))
             next = next.offset(8)
             entries = without_first(entries)
         at = at.wrapping_add(8)
     return texts
 
-## whether a table has all texts that are the keys of another.
-pub fn has_texts(table: Table, other: Table) -> Bool:
-    mut at := 0
-    while at <= other.mask:
-        mut entries := entries_from(other.slots, at)
-        while entries != 0:
-            if not has_text(table, entry_at(other, at.wrapping_add(first_of(entries)))):
-                return false
-            entries = without_first(entries)
-        at = at.wrapping_add(8)
+## whether two tables have the same texts as their keys.
+pub fn same_texts(one: Table, other: Table) -> Bool:
+    if one.len != other.len:
+        return false
+    mut slot := next_entry(one, 0)
+    while slot >= 0:
+        if unsafe not has_text(other, entry_at(one, slot)):
+            return false
+        slot = next_entry(one, slot + 1)
     return true
 
-# whether a table has the text of another one's entry. all tables have the same hashes, so
-# that of a long text is there already.
-fn has_text(table: Table, entry: Pointer) -> Bool:
-    unsafe:
-        three := entry.load[Int](16)
-        if three < 0:
-            return seek_hashed(table, bit_shl(three, 8), entry.load[Pointer](), entry.load[Int](8)) >= 0
-        text := new_text(entry)
-        slot := seek_text(table, text, bit_shr(three, 48), false)
-        pith_cstring_release(text)
-        return slot >= 0
+# whether a table that isn't empty has the text of another one's entry. all tables have the
+# same hashes, so that of a long text is there already.
+unsafe fn has_text(table: Table, entry: Pointer) -> Bool:
+    one := entry.load[Int]()
+    two := entry.load[Int](8)
+    three := entry.load[Int](16)
+    if three < 0:
+        return seek_hashed(table, bit_shl(three, 8), Pointer(one), two) >= 0
+    return seek_words(table, hash_words(one, two, three), one, two, three, false) >= 0
 
 ## a table with the same entries.
 pub fn copy_table(table: Table) -> Table:
+    size := size_of(table)
+    count := count_of(table)
     if table.len == 0:
-        return new_table(table.size)
-    count := table.mask + 1
-    slots := new_slots(count, table.size)
-    copy := Table(slots, table.mask, table.len, table.room, table.size, table.kept)
-    unsafe memcpy(entry_at(copy, table.mask), entry_at(table, table.mask), count * table.size + count + 8)
-    mut left := table.kept
-    mut at := 0
-    while left > 0:
-        mut entries := entries_from(copy.slots, at)
-        while entries != 0:
-            entry := entry_at(copy, at + first_of(entries))
-            unsafe:
-                if entry.load[Int](16) < 0:
-                    pith_cstring_retain(entry.load[Pointer]())
-                    left -= 1
-            entries = without_first(entries)
-        at += 8
+        return new_table(size)
+    copy := Table(new_slots(count, size), table.shape, table.len)
+    unsafe memcpy(entry_at(copy, count - 1), entry_at(table, count - 1), memory_for(count, size))
+    if bit_and(table.shape, KEEPS) != 0:
+        mut slot := next_entry(copy, 0)
+        while slot >= 0:
+            retain_text(entry_at(copy, slot))
+            slot = next_entry(copy, slot + 1)
     return copy
+
+fn retain_text(entry: Pointer):
+    unsafe:
+        if entry.load[Int](16) < 0:
+            pith_cstring_retain(entry.load[Pointer]())
 
 # keys that a weak hash gives the same place: each one differs from the others in a few bits, or
 # is made so that what is added for one word is taken away again for the next
@@ -630,14 +682,57 @@ test "a short text is the same only if all of its words are":
 
 test "long texts with the same hash are different texts":
     one := "a text of more than 22 bytes, and this is one"
-    other := "a text of more than 22 bytes, this is another"
-    table := new_table(TEXT)
-    unsafe:
-        hash := pith_hash_text(one.pointer(), one.len())
-        # as if the other text had this hash too
-        add_entry(table, hash, other.pointer().address(), other.len(), long_word(hash))
-        assert_eq(seek_text(table, one.pointer(), one.len(), true), -1)
-        first := seek_hashed(table, hash, other.pointer(), other.len())
-        second := seek_text(table, one.pointer(), one.len(), false)
-        assert(first >= 0 and second >= 0 and first != second)
-    assert_eq(table.len, 2)
+    # another start, another last byte, and one byte more
+    for other in ["A text of more than 22 bytes, and this is one", "a text of more than 22 bytes, and this is onE", one + "s"]:
+        table := new_table(TEXT)
+        unsafe:
+            hash := pith_hash_text(one.pointer(), one.len())
+            # as if the other text had this hash too
+            add_entry(table, hash, other.pointer().address(), other.len(), long_word(hash))
+            assert_eq(seek_text(table, one.pointer(), one.len(), true), -1)
+            first := seek_hashed(table, hash, other.pointer(), other.len())
+            second := seek_text(table, one.pointer(), one.len(), false)
+            assert(first >= 0 and second >= 0 and first != second)
+        assert_eq(table.len, 2)
+
+test "the runtime picks the keys of hashes":
+    for key, which in [KEY_0, KEY_1, KEY_2, KEY_3]:
+        assert_eq(bit_or(key, 1), bit_or(unsafe pith_hash_key(which), 1))
+
+# fail unless the bytes of the slots agree with each other and with the rest of the table
+fn assert_sound(table: Table):
+    count := count_of(table)
+    mut bytes: List[Int] := []
+    for slot in 0..count + 8:
+        bytes.push((unsafe table.slots.load[UInt8](slot)).to_int())
+    slots := bytes.slice(0, count)
+    removed := slots.filter(fn(byte: Int) => byte == REMOVED).len()
+    entries := slots.filter(fn(byte: Int) => byte < REMOVED).len()
+    assert_eq(entries, table.len)
+    assert_eq(unsafe room_at(table.slots, count - 1).load[Int](), limit(count) - entries - removed)
+    copies := bytes.slice(count + max(8 - count, 0), count + 8)
+    assert_eq(copies, slots.slice(0, copies.len()))
+    assert_eq(bytes.slice(count, count + 8 - copies.len()), [EMPTY, EMPTY, EMPTY, EMPTY].slice(0, 8 - copies.len()))
+
+fn seek(table: Table, key: Int, adds: Bool) -> Int:
+    if size_of(table) == WORD:
+        return seek_number(table, key, adds)
+    text := "{key}"
+    return unsafe seek_text(table, text.pointer(), text.len(), adds)
+
+test "a table is sound after each change":
+    # so many entries at a time, and the most slots that the table may have for them
+    for held, most in {1: 4, 4: 4, 5: 8, 7: 8, 12: 32, 56: 128}:
+        for size in [WORD, TEXT]:
+            table := new_table(size)
+            for i in 0..held * 1000:
+                seek(table, i, true)
+                if i < 200 or i % 97 == 0:
+                    assert_sound(table)
+                remove_entry(table, seek(table, i - held + 1, false))
+                if i < 200 or i % 97 == 0:
+                    assert_sound(table)
+            assert_eq(table.len, held - 1)
+            assert(count_of(table) <= max(most, if size == WORD: 8 else: 4))
+            clear_table(table)
+            assert_sound(table)

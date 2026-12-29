@@ -2,7 +2,7 @@
 #
 # compare the ir two built trees emit for every corpus program, after
 # normalizing what moves without meaning (tooling/ir_normalize.py: register
-# numbers, function order, specialization suffix spelling).
+# numbers, function order).
 #
 # this is the proof step for a compiler change that is supposed to be
 # ir-neutral, and the inventory step for one that is not: every program that

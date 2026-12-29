@@ -279,8 +279,8 @@ Call arguments:
   any other and follows both rules: `{k(): "v-" + tag}` releases the key
   and transfers the value. It did not do so until the two lines that say
   so were written into `ir_emit_map_entry_insert`. A set element is a key
-  and not a value: a set copies the element bytes too, so a set literal
-  releases a freshly built element and takes nothing on it. The object
+  too: a set copies a short text and takes its own count of a long one,
+  so a set literal releases a freshly built element. The object
   being indexed is deliberately left alone. Container indexing borrows the
   element out of the container, so releasing a temporary container there
   would free the value just returned.
@@ -358,9 +358,7 @@ uses the closure constructor, so its push retains and its free-time
 cascade releases. A route table and a middleware chain are exactly
 that shape, and untagged they held handles they did not own. That
 was survivable only while every closure that reached one was leaking a
-count somewhere else. A set of closures needs no count at all, since a
-set copies element bytes into its own storage instead of holding the
-caller's handle.
+count somewhere else.
 
 A map's values carry the same tag a list's elements do (the runtime
 shares one `ListTypeTag` and one retain/release pair between them), so a
@@ -406,9 +404,9 @@ disagree. That last case falls to the leak instead.
 Only the borrowed stores carry a kind. An owned value transfers its
 count through the `_owned_` variants instead of taking one.
 
-Sets are a list element type too: a `List[Set]` is built by
-`pith_list_new_set`, so `xs.push({1, 2})` and `xs.insert(i, v)` transfer
-their counts like the other stores.
+Sets are a list element type too: a `List[Set[T]]` is a list of structs, so
+`xs.push({1, 2})` and `xs.insert(i, v)` transfer their counts like the other
+stores.
 
 The constructor a literal picks comes from the checked type of the
 literal node, so for a list it is only as good as what the checker
@@ -1068,7 +1066,10 @@ shared, and everything it reaches is marked with it.
 aborts a run in which a task updates the plain counts of a struct it did not
 build.
 
-Strings, bytes, lists, maps, sets and closures carry no such mark, and their
+A set is a struct as well (`Table` in `std/runtime/table.pith`), with a `Drop`
+that releases the texts it has counts of.
+
+Strings, bytes, lists, maps and closures carry no such mark, and their
 counts are atomic once the process has a second thread. Until then the counts
 of all but closures are plain as well. One flag in `runtime/src/threads.rs`
 decides for the whole process, and `threads::start` clears it before it starts
@@ -1147,7 +1148,7 @@ both steps:
     PITH_QUARANTINE=1 pith run prog.pith
 
 At run time, the last release of a struct (optional and result shells
-included), list, map, set, bytes, byte buffer, closure, string or channel
+and sets included), list, map, bytes, byte buffer, closure, string or channel
 releases what the value owns and keeps the block. The block is filled with
 0xde bytes, its magic word becomes a freed magic that names the kind, and it
 is never reused, so the pools stay empty. A later retain, release or runtime

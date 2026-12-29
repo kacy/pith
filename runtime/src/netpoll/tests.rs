@@ -70,7 +70,7 @@ fn on_close_wakes_parked_waiter_with_closed_outcome() {
                 armed: READY_READ,
             },
         );
-        crate::fd_handle::mark_poller(fd, 0);
+        pollers::mark(fd, 0);
     }
 
     on_close(fd);
@@ -78,7 +78,7 @@ fn on_close_wakes_parked_waiter_with_closed_outcome() {
     // the waiter's outcome was flipped to CLOSED (wait_io maps that to -1), and
     // the registry no longer holds the waiter or the fd.
     assert_eq!(outcome_state(outcome, outcome_seq), CLOSED);
-    assert_eq!(crate::fd_handle::poller_mask(fd), 0);
+    assert_eq!(pollers::mask(fd), 0);
     let inner = lock_inner(poller);
     assert!(inner.waiters.get(&(fd, Interest::Read)).is_none());
     assert!(inner.fds.get(&fd).is_none());
@@ -149,7 +149,7 @@ fn on_close_leaves_already_resolved_waiter() {
                 outcome,
             },
         );
-        crate::fd_handle::mark_poller(fd, 0);
+        pollers::mark(fd, 0);
     }
 
     on_close(fd);
@@ -472,8 +472,8 @@ fn orphan_self_disarm_removes_migrated_fd_from_old_poller() {
         assert_eq!(harvest(&poller0, 0, &mut inner0), vec![100]);
         assert!(inner0.fds.contains_key(&a));
     }
-    assert_ne!(crate::fd_handle::poller_mask(a) & (1u64 << 0), 0);
-    assert_eq!(crate::fd_handle::last_poller(a), Some(0));
+    assert_ne!(pollers::mask(a) & (1u64 << 0), 0);
+    assert_eq!(pollers::last(a), Some(0));
 
     // Drain the byte so subsequent writes trigger fresh edges.
     let mut byte = 0u8;
@@ -490,14 +490,14 @@ fn orphan_self_disarm_removes_migrated_fd_from_old_poller() {
         // Consume initial writable edge if epoll emitted one.
         let _ = harvest(&poller1, 1, &mut inner1);
     }
-    assert_eq!(crate::fd_handle::last_poller(a), Some(1));
+    assert_eq!(pollers::last(a), Some(1));
     assert_eq!(
-        crate::fd_handle::poller_mask(a) & ((1u64 << 0) | (1u64 << 1)),
+        pollers::mask(a) & ((1u64 << 0) | (1u64 << 1)),
         (1u64 << 0) | (1u64 << 1)
     );
 
     // Next readiness event arrives: poller 0 has no waiters and sees
-    // last_poller(a) == Some(1) != 0, so it self-disarms `a` and clears bit 0.
+    // pollers::last(a) == Some(1) != 0, so it self-disarms `a` and clears bit 0.
     send_byte(b);
     {
         let mut inner0 = lock_inner(&poller0);
@@ -506,8 +506,8 @@ fn orphan_self_disarm_removes_migrated_fd_from_old_poller() {
         assert!(inner0.waiters.get(&(a, Interest::Read)).is_none());
         assert!(inner0.waiters.get(&(a, Interest::Write)).is_none());
     }
-    assert_eq!(crate::fd_handle::poller_mask(a) & (1u64 << 0), 0);
-    assert_ne!(crate::fd_handle::poller_mask(a) & (1u64 << 1), 0);
+    assert_eq!(pollers::mask(a) & (1u64 << 0), 0);
+    assert_ne!(pollers::mask(a) & (1u64 << 1), 0);
 
     // Meanwhile poller 1 still wakes its waiter cleanly!
     {
@@ -517,7 +517,7 @@ fn orphan_self_disarm_removes_migrated_fd_from_old_poller() {
 
     let mut to_wake = WakeBuf::new();
     close_in(&poller1, 1, a, &mut to_wake);
-    assert_eq!(crate::fd_handle::poller_mask(a), 0);
+    assert_eq!(pollers::mask(a), 0);
     close_fds(&[a, b]);
 }
 

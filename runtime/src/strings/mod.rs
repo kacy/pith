@@ -5,11 +5,8 @@
 //! Core refcounted cstring allocation, retain/release, concatenation, and
 //! comparison live in `runtime_core::cstring`.
 
-pub mod multi_search;
 pub mod search;
-pub mod substring;
 
-pub use multi_search::*;
 pub use search::*;
 
 use crate::collections::list::PithList;
@@ -270,7 +267,7 @@ fn split_impl(s_slice: &[u8], delim_slice: &[u8], keep_empty: bool) -> PithList 
     // the search resumes after it.
     let mut start = 0;
     if delim_len > 0 {
-        while let Some(at) = crate::substring::find_from(s_slice, delim_slice, start) {
+        while let Some(at) = search::find_from(s_slice, delim_slice, start) {
             push_part(&s_slice[start..at]);
             start = at + delim_len;
         }
@@ -425,7 +422,7 @@ fn replace_impl(s_bytes: &[u8], from_bytes: &[u8], to_bytes: &[u8]) -> *mut i8 {
     let mut copied = 0;
     // each match is found from the end of the previous one, so matches never
     // overlap and the bytes between them are copied in one piece.
-    while let Some(at) = crate::substring::find_from(s_bytes, from_bytes, copied) {
+    while let Some(at) = search::find_from(s_bytes, from_bytes, copied) {
         result.extend_from_slice(&s_bytes[copied..at]);
         result.extend_from_slice(to_bytes);
         copied = at + from_len;

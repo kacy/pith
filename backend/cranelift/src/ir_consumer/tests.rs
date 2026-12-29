@@ -1219,7 +1219,7 @@ param a word
 load 1 a
 ret 1
 endfunc
-func mod___cc_register_tracers 2 void
+func mod$__cc_register_tracers 2 void
 param a word
 param b word
 iconst 1 0
@@ -1229,7 +1229,7 @@ func main 0 int
 iconst 1 7
 call 2 __init_globals int 1 1
 call 3 __init_globals_mod int 1 2
-call 4 mod___cc_register_tracers void 2 1 2
+call 4 mod$__cc_register_tracers void 2 1 2
 ret 3
 endfunc
 ";
@@ -2085,6 +2085,16 @@ fn bytes_mask16_wrappers_remain_inline_candidates_with_hoistable_headers() {
             "{name} must emit vhigh_bits:\n{clif}"
         );
     }
+}
+
+#[test]
+fn mask_eq16_inlines_to_one_compare_of_16_bytes() {
+    let body = ["load 1 start", "load 2 byte", "call 3 pith_mask_eq16 int 2 1 2", "ret 3"];
+    let clif = compile_test_fn(&["start", "byte"], &body).display().to_string();
+    // the address can be any, so the load must not claim to be aligned
+    assert!(clif.contains("load.i8x16 notrap little"), "one load of 16 bytes:\n{clif}");
+    assert!(clif.contains("vhigh_bits"), "a bit for each byte:\n{clif}");
+    assert!(!clif.contains(" = call "), "no runtime call:\n{clif}");
 }
 
 #[test]

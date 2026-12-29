@@ -12,7 +12,9 @@ mod memory;
 pub(super) use calls::join_int_bits;
 
 use self::arrays::ArrayPlace;
-use super::arith::{emit_bits_op, emit_checked_int_arith, emit_checked_int_div_or_mod, iconst_of};
+use super::arith::{
+    emit_bits_op, emit_checked_int_arith, emit_checked_int_div_or_mod, emit_product, iconst_of,
+};
 use super::externs::{word_of, CFunctions};
 use super::fast_paths::string_lit_addr;
 use super::instrumentation::{coerce_word, emit_preempt_safepoint, SanitizeHooks};
@@ -735,7 +737,7 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
             )?,
             "add" | "addnsw" => self.builder.ins().iadd(a, b),
             "sub" => self.builder.ins().isub(a, b),
-            "mul" => self.builder.ins().imul(a, b),
+            "mul" => emit_product(&mut self.builder, a, b),
             "div" | "mod" => emit_checked_int_div_or_mod(
                 self.codegen,
                 &mut self.builder,

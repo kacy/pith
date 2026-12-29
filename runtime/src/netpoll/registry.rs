@@ -425,10 +425,10 @@ pub(super) fn take_ready(
 /// in `FdReg::ready` when nobody is currently waiting.
 ///
 /// Orphan self-disarm: if neither direction had a waiter to wake AND both read
-/// and write waiter lists on this poller are empty, and `fd_handle::last_poller`
+/// and write waiter lists on this poller are empty, and `pollers::last`
 /// reports that another worker now owns `fd`, remove `fd` from this poller's
-/// `fds`, disarm it from the OS reactor, and clear this worker's bit in
-/// `POLLER_MASK[fd]` — zero cross-worker locking!
+/// `fds`, disarm it from the OS reactor, and clear this worker's bit in the
+/// mask of `fd`, with no lock of another worker.
 pub(super) fn dispatch_ready(
     sys: &SysPoller,
     worker_index: usize,
@@ -461,13 +461,13 @@ pub(super) fn dispatch_ready(
             .get(&(fd, Interest::Write))
             .is_some_and(|v| !v.is_empty());
         if !has_read && !has_write {
-            if let Some(other) = crate::fd_handle::last_poller(fd) {
+            if let Some(other) = super::pollers::last(fd) {
                 if other != worker_index {
                     inner.waiters.remove(&(fd, Interest::Read));
                     inner.waiters.remove(&(fd, Interest::Write));
                     if let Some(reg) = inner.fds.remove(&fd) {
                         sys.disarm_fd(fd, reg.armed);
-                        crate::fd_handle::clear_poller(fd, worker_index);
+                        super::pollers::unmark(fd, worker_index);
                     }
                 }
             }

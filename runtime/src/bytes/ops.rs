@@ -2,6 +2,7 @@
 
 use super::{pith_bytes_from_slice, pith_bytes_from_vec, pith_bytes_retain, with_bytes, with_bytes2};
 use crate::ffi_util::with_cstr_bytes;
+use crate::strings::search::{find_any_from, find_from};
 
 #[inline(always)]
 fn bytes_from_slice(bytes: &[u8]) -> i64 {
@@ -445,27 +446,20 @@ pub unsafe extern "C" fn pith_bytes_read_word(handle: i64, off: i64, count: i64)
     unsafe { with_bytes(handle, |data| bytes_read_word_impl(data, off, count)) }.unwrap_or(0)
 }
 
-#[inline(always)]
-fn bytes_index_of_from_impl(data: &[u8], needle: &[u8], start: i64) -> i64 {
-    if needle.is_empty() {
-        return -1;
-    }
-    let start_idx = start.max(0) as usize;
-    crate::strings::substring::find_from(data, needle, start_idx)
-        .map_or(-1, |idx| idx as i64)
-}
-
 /// First byte offset at or after `start` where `needle` occurs in `handle`,
 /// or -1 when absent, when `needle` is empty, or when either handle is invalid.
-/// Uses the SIMD-prefiltered substring finder (`packed_pair` / `memmem` / `memchr`).
 ///
 /// # Safety
 /// handles must be valid PithBytes or garbage.
 #[no_mangle]
 pub unsafe extern "C" fn pith_bytes_index_of_from(handle: i64, needle: i64, start: i64) -> i64 {
     // SAFETY: Both handles are validated by `with_bytes2` before borrowing their slices.
-    unsafe { with_bytes2(handle, needle, |data, pat| bytes_index_of_from_impl(data, pat, start)) }
-        .unwrap_or(-1)
+    let place = unsafe {
+        with_bytes2(handle, needle, |data, needle| {
+            if needle.is_empty() { None } else { find_from(data, needle, start.max(0) as usize) }
+        })
+    };
+    place.flatten().map_or(-1, |at| at as i64)
 }
 
 #[inline(always)]
@@ -505,51 +499,9 @@ pub unsafe extern "C" fn pith_bytes_index_of_byte_from(handle: i64, byte: i64, s
         .unwrap_or(-1)
 }
 
-#[inline(always)]
-fn bytes_index_of_ascii_case_from_impl(data: &[u8], needle: &[u8], start: i64) -> i64 {
-    if needle.is_empty() {
-        return -1;
-    }
-    let start_idx = start.max(0) as usize;
-    crate::strings::multi_search::find_ascii_case_from(data, needle, start_idx)
-        .map_or(-1, |idx| idx as i64)
-}
-
-/// First byte offset at or after `start` where `needle` occurs in `handle`
-/// under ASCII case-insensitive comparison, or -1 when absent, when `needle`
-/// is empty, or when either handle is invalid. Uses the case-folded packed-pair
-/// AVX2/SSE2/NEON kernel.
-///
-/// # Safety
-/// handles must be valid PithBytes or garbage.
-#[no_mangle]
-pub unsafe extern "C" fn pith_bytes_index_of_ascii_case_from(
-    handle: i64,
-    needle: i64,
-    start: i64,
-) -> i64 {
-    // SAFETY: Both handles are validated by `with_bytes2` before borrowing their slices.
-    unsafe {
-        with_bytes2(handle, needle, |data, pat| {
-            bytes_index_of_ascii_case_from_impl(data, pat, start)
-        })
-    }
-    .unwrap_or(-1)
-}
-
-#[inline(always)]
-fn bytes_index_of_any_from_impl(data: &[u8], needles: &[u8], start: i64) -> i64 {
-    let start_idx = start.max(0) as usize;
-    if start_idx >= data.len() || needles.is_empty() {
-        return -1;
-    }
-    crate::strings::search::find_any_byte(&data[start_idx..], needles)
-        .map_or(-1, |rel| (start_idx + rel) as i64)
-}
-
 /// First byte offset at or after `start` where any byte of `needles` occurs in
 /// `handle`, or -1 when absent, when `needles` is empty, or when either handle
-/// is invalid. Uses SIMD `find_any_byte` (AVX2/SSE2/SSSE3/NEON).
+/// is invalid.
 ///
 /// # Safety
 /// handles must be valid PithBytes or garbage.
@@ -560,12 +512,8 @@ pub unsafe extern "C" fn pith_bytes_index_of_any_from(
     start: i64,
 ) -> i64 {
     // SAFETY: Both handles are validated by `with_bytes2` before borrowing their slices.
-    unsafe {
-        with_bytes2(handle, needles, |data, set| {
-            bytes_index_of_any_from_impl(data, set, start)
-        })
-    }
-    .unwrap_or(-1)
+    let place = unsafe { with_bytes2(handle, needles, |data, set| find_any_from(data, set, start.max(0) as usize)) };
+    place.flatten().map_or(-1, |at| at as i64)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -775,17 +723,25 @@ fn bytes_mask_eq16_impl(data: &[u8], off: i64, byte: i64) -> i64 {
     if !(0..=255).contains(&byte) {
         return 0;
     }
-    let Some(window) = bytes_window16(data, off) else {
-        return 0;
-    };
-    let target = byte as u8;
-    let mut mask = 0i64;
-    for (j, &b) in window.iter().enumerate() {
-        if b == target {
-            mask |= 1i64 << j;
-        }
-    }
-    mask
+    bytes_window16(data, off).map_or(0, |window| equal_bytes(window, byte as u8))
+}
+
+#[inline(always)]
+fn equal_bytes(window: &[u8], byte: u8) -> i64 {
+    let bits = window.iter().enumerate();
+    bits.fold(0, |mask, (j, &b)| mask | i64::from(b == byte) << j)
+}
+
+/// Which of the 16 bytes at `start` are `byte`: bit `j` is set if the one at
+/// `start + j` is. The codegen inlines this, as it does `pith_load_u8`.
+///
+/// # Safety
+/// The 16 bytes from `start` on must be readable.
+#[no_mangle]
+pub unsafe extern "C" fn pith_mask_eq16(start: i64, byte: i64) -> i64 {
+    // SAFETY: Caller guarantees that the 16 bytes are readable.
+    let window = unsafe { (start as *const [u8; 16]).read() };
+    equal_bytes(&window, byte as u8)
 }
 
 /// 16-bit mask over `handle[off..off + 16)` where bit `j` is set iff

@@ -1,0 +1,52 @@
+# what `runtime/src/atomics.rs` promises of `pith_atomic_compare_set`. a module may count on
+# it, though the table of handles needs it only for fresh memory, which loom can't see.
+
+extern "c":
+    fn calloc(count: Int, size: Int) -> Pointer
+
+extern "pith":
+    fn pith_atomic_load_relaxed(word: Pointer) -> Int
+    fn pith_atomic_store_relaxed(word: Pointer, value: Int)
+    fn pith_atomic_compare_set(word: Pointer, old: Int, new: Int) -> Int
+    fn pith_loom_note(word: Pointer, count: Int)
+    fn pith_loom_noted(word: Pointer) -> Int
+    fn pith_loom_check(first: fn(), second: fn(), third: fn(), is_right: fn() -> Bool) -> Int
+
+extern "pith_loom":
+    fn loom_link()
+
+WORDS := unsafe calloc(3, 8)
+VALUE := WORDS
+IS_WRITTEN := unsafe WORDS.offset(8)
+WRONG := unsafe WORDS.offset(16)
+
+fn write_value():
+    unsafe:
+        pith_atomic_store_relaxed(VALUE, 5)
+        pith_atomic_compare_set(IS_WRITTEN, 0, 1)
+
+# whoever sees that the value is written has to see the value
+fn expect_value(is_written: Int):
+    if is_written == 1 and (unsafe pith_atomic_load_relaxed(VALUE)) != 5:
+        unsafe pith_loom_note(WRONG, 1)
+
+fn take_value():
+    expect_value(unsafe pith_atomic_compare_set(IS_WRITTEN, 1, 2))
+
+fn fail_to_write():
+    expect_value(unsafe pith_atomic_compare_set(IS_WRITTEN, 3, 4))
+
+fn nothing():
+    ()
+
+fn check(what: String, reads: fn()) -> Bool:
+    orders := unsafe pith_loom_check(write_value, reads, nothing, fn() => (unsafe pith_loom_noted(WRONG)) == 0)
+    print(if orders > 0: "right in all {orders} orders: {what}" else: "wrong in {-orders} orders: {what}")
+    return orders > 0
+
+fn main():
+    unsafe loom_link()
+    first := check("a value that goes with a compare_set", take_value)
+    second := check("a compare_set that writes nothing", fail_to_write)
+    if not (first and second):
+        exit(1)

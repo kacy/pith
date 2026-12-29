@@ -6,6 +6,9 @@ from functions import FunctionText, ProgramText, functions_in
 pub CC_REGISTER_TRACERS := "__cc_register_tracers"
 pub INIT_GLOBALS := "__init_globals"
 
+# what gives the hash table of sets the keys of its hashes, when a program starts
+HASH_KEY := "c.pith_hash_key"
+
 ## a part of a function that registers what traces each type.
 struct Part:
     lines: List[String]
@@ -42,6 +45,20 @@ fn parts_of(lines: List[String]) -> List[Part]:
         at += part.lines.len()
     return parts
 
+## the globals that a startup function sets, if all it does is pick hash keys and work with
+## numbers. it only has to run if something uses them.
+fn hash_key_globals(text: FunctionText) -> List[String]:
+    mut globals: List[String] := []
+    mut picks := false
+    for line in text.lines:
+        words := line.split(" ")
+        match words[0]:
+            "store" => globals.push(words[1])
+            "call" if words[2] == HASH_KEY => picks = true
+            "loc" | "iconst" | "bor" | "ret" => continue
+            _ => return []
+    return if picks: globals else: []
+
 ## what a program can run, and what that uses.
 pub struct Reach:
     ## the first function of each name
@@ -57,6 +74,9 @@ pub struct Reach:
     ## the functions that each live function calls, and those that work with closures
     calls: Map[String, List[String]] = {}
     pub closure_users: Set[String] = {}
+    ## the startup functions that pick hash keys, and the one that sets each such key
+    key_pickers: Set[String] = {}
+    picker_of: Map[String, String] = {}
 
 impl Reach:
     fn add(name: String):
@@ -67,7 +87,7 @@ impl Reach:
     fn mention(name: String):
         if not self.names.contains(name):
             self.names.add(name)
-            self.add(name)
+            self.add(self.picker_of.get(name).unwrap_or(name))
 
     ## note what a line of the function `user` names.
     fn follow(user: String, line: String):
@@ -77,6 +97,7 @@ impl Reach:
             "store" => self.mention(words[1])
             "strref" => self.literals.add(words[2])
             "rcall" => self.mention(words[3])
+            "call" if self.key_pickers.contains(words[2]) => return
             "call" =>
                 self.mention(words[2])
                 if self.texts.contains_key(words[2]):
@@ -95,6 +116,11 @@ impl Reach:
     ## find the live functions from `main` and what runs ahead of it.
     fn find_live():
         mut parts: List[Part] := []
+        for name, text in self.texts:
+            if name.contains(INIT_GLOBALS):
+                for variable in hash_key_globals(text):
+                    self.key_pickers.add(name)
+                    self.picker_of[variable] = name
         for name, text in self.texts:
             if name.contains(CC_REGISTER_TRACERS):
                 self.live.add(name)
@@ -137,12 +163,19 @@ impl Reach:
         kept := parts_of(lines).filter(fn(part: Part) => part.destructor == none or self.live.contains(part.destructor.unwrap_or("")))
         return flat_map(kept, fn(part: Part) => part.lines)
 
+    ## whether a line is anything but a call of a startup function that isn't live.
+    fn can_run(line: String) -> Bool:
+        words := line.split(" ")
+        return words[0] != "call" or self.live.contains(words[2]) or not self.key_pickers.contains(words[2])
+
     ## the live functions, in order.
     pub fn functions(program: ProgramText) -> List[FunctionText]:
         live := program.functions.filter(fn(text: FunctionText) => self.live.contains(text.name) and self.texts[text.name] == text)
         for text in live:
             if text.name.contains(CC_REGISTER_TRACERS):
                 text.lines = self.live_registrations(text.lines)
+            elif text.name == "main":
+                text.lines = text.lines.filter(self.can_run)
         return live
 
 ## what a program can run: what `main` reaches. everything is live in one without a
@@ -188,11 +221,24 @@ test "a tracer is live when its destructor is":
         "func trace_used 1 void; param p; ret 0; endfunc",
         "func dtor_unused 1 void; param p; ret 0; endfunc",
         "func trace_unused 1 void; param p; ret 0; endfunc",
-        "func m___cc_register_tracers_m0 0 int",
+        "func m$__cc_register_tracers_m0 0 int",
         "funcref 1 dtor_used; funcref 2 trace_used; call 3 pith_cc_register_tracer void 2 1 2",
         "funcref 4 dtor_unused; funcref 5 trace_unused; call 6 pith_cc_register_tracer void 2 4 5",
         "funcref 7 dtor_unused; call 8 pith_cc_register_user_drop void 1 7",
         "iconst 9 0; ret 9; endfunc"
     ]
-    assert_eq(names_to_run(lines), "dtor_used m___cc_register_tracers_m0 main trace_used")
+    assert_eq(names_to_run(lines), "dtor_used m$__cc_register_tracers_m0 main trace_used")
     assert_eq(live_in(lines)[3].lines.len(), 5)
+
+test "the keys of hashes are picked only for a program that uses them":
+    lines := [
+        "func t$__init_globals_0 0 int; iconst 1 0; call 2 c.pith_hash_key int 1 1; store key 2; ret 1; endfunc",
+        "func u$__init_globals_1 0 int; call 1 seen int 0; store other 1; ret 1; endfunc",
+        "func main 0 int; call 1 t$__init_globals_0 int 0; call 2 u$__init_globals_1 int 0; ret 2; endfunc",
+        "func hash 0 int; load 1 key; ret 1; endfunc"
+    ]
+    assert_eq(names_to_run(lines), "main u$__init_globals_1")
+    assert_eq(live_in(lines)[1].lines.len(), 2)
+    called := [lines[0], lines[1], lines[3], "func main 0 int; call 1 t$__init_globals_0 int 0; call 2 hash int 0; ret 2; endfunc"]
+    assert_eq(names_to_run(called), "hash main t$__init_globals_0")
+    assert_eq(live_in(called)[2].lines.len(), 3)

@@ -1,0 +1,69 @@
+# an associated type written in terms of the type's own parameters is that type inside the
+# impl: for a local, a result and an optional, and for the caller.
+interface Conv:
+    type Out
+    fn conv() -> Out
+
+struct Src[T]:
+    n: T
+
+impl Conv for Src[T]:
+    type Out = List[T]
+    fn conv() -> Out:
+        x: Out := [self.n]
+        return x
+
+    fn many(k: Int) -> Out:
+        mut x: Out := []
+        for i in 0..k:
+            x.push(self.n)
+        return x
+
+struct Two[T]:
+    n: T
+
+impl Conv for Two[T]:
+    type Out = Map[String, List[T]]
+    fn conv() -> Out:
+        mut x: Out := {}
+        x["a"] = [self.n]
+        y: Map[String, List[T]] := x
+        return y
+
+struct Plain:
+    n: Int
+
+impl Conv for Plain:
+    type Out = List[Int]
+    fn conv() -> Out:
+        x: Out := [self.n]
+        return x
+
+struct Opt[T]:
+    n: T
+
+impl Conv for Opt[T]:
+    type Out = T?
+    fn conv() -> Out:
+        x: Out := self.n
+        y: Out := none
+        return if x == none: y else: x
+
+    fn empty() -> Out:
+        return none
+
+struct Res[T]:
+    n: T
+
+impl Conv for Res[T]:
+    type Out = (T, String)
+    fn conv() -> Out:
+        x: Out := (self.n, "r")
+        return x
+
+fn main():
+    print("{Plain(4).conv()}")
+    print("{Opt("a").conv()} {Opt(3).conv()} {Opt(3).empty()}")
+    print("{Two("a").conv()} {Two(3).conv()}")
+    print("{Src("a").conv()} {Src(3).conv()} {Src("b").many(3)}")
+    print("{Res("a").conv()} {Res(3).conv()}")

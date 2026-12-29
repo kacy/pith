@@ -1,14 +1,16 @@
-//! Shared owned and borrowed key types for `Map` and `Set`.
+//! Owned and borrowed key types of `Map`.
 //!
-//! Both store `OwnedKey` entries in a [`KeyTable`] and probe it with a borrowed
+//! A map stores `OwnedKey` entries in a [`KeyTable`] and probes it with a borrowed
 //! key's `Probe`, so lookups, membership tests, removals, and overwrites never
-//! allocate an owned key copy. Only a missing insert/add of a long key allocates,
+//! allocate an owned key copy. Only an insert of a new long key allocates,
 //! via `From<&Probe> for OwnedKey`.
 
 use hashbrown::hash_table::Entry;
 use hashbrown::HashTable;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::OnceLock;
+
+static HASH_KEYS: OnceLock<ahash::RandomState> = OnceLock::new();
 
 /// How a `Map` and a `Set` hash their keys: ahash, which is also hashbrown's
 /// default, under keys picked at random once per process.
@@ -18,22 +20,8 @@ use std::sync::OnceLock;
 /// a 1.4 MB form of them held a server's core for twelve seconds. all of the keys
 /// have to be secret: ahash multiplies string data by two of them, so changing
 /// only the state a hash starts from leaves those strings equal.
-#[derive(Clone, Copy, Default)]
-pub(super) struct SeededState;
-
-impl BuildHasher for SeededState {
-    type Hasher = ahash::AHasher;
-
-    #[inline(always)]
-    fn build_hasher(&self) -> Self::Hasher {
-        hash_keys().build_hasher()
-    }
-}
-
-static HASH_KEYS: OnceLock<ahash::RandomState> = OnceLock::new();
-
 #[inline(always)]
-fn hash_keys() -> &'static ahash::RandomState {
+pub(super) fn hash_keys() -> &'static ahash::RandomState {
     HASH_KEYS.get().unwrap_or_else(|| pick_hash_keys())
 }
 
@@ -65,7 +53,7 @@ const BYTES: u8 = 2;
 /// Added to `STR` or `BYTES` when the content is in a heap block.
 const HEAP: u8 = 4;
 
-/// Owned hash-table key / set element.
+/// Owned hash-table key.
 ///
 /// Three words. In memory order a short string or bytes key is its content
 /// padded with zeros to 22 bytes, its length, and its tag; an int is the int
@@ -76,7 +64,7 @@ const HEAP: u8 = 4;
 ///
 /// The tag keeps ints, strings and bytes apart, so a collection never mixes
 /// flavors; the constructor's flavor tag keeps each entry point in its own
-/// flavor (see [`require_flavor`]).
+/// flavor.
 #[repr(transparent)]
 pub struct OwnedKey {
     words: [u64; 3],
@@ -407,8 +395,8 @@ impl Probe<'_> {
     }
 }
 
-/// The table's own copy of a borrowed key. Reached only when an insert or set
-/// add misses; keys up to [`INLINE_KEY_MAX`] bytes stay inline.
+/// The table's own copy of a borrowed key. Reached only when an insert
+/// misses; keys up to [`INLINE_KEY_MAX`] bytes stay inline.
 impl From<&Probe<'_>> for OwnedKey {
     #[inline(always)]
     fn from(key: &Probe<'_>) -> OwnedKey {
@@ -422,7 +410,7 @@ impl From<&Probe<'_>> for OwnedKey {
 /// The hash of a key, owned or borrowed.
 #[inline(always)]
 fn hash_of_key(key: &impl Hash) -> u64 {
-    let mut state = SeededState.build_hasher();
+    let mut state = hash_keys().build_hasher();
     key.hash(&mut state);
     state.finish()
 }
@@ -540,7 +528,7 @@ impl IntTable {
     }
 }
 
-/// The table behind a string- or bytes-keyed map and behind every set.
+/// The table behind a string- or bytes-keyed map.
 ///
 /// `hashbrown`'s `HashMap` shares its hash and its probe between all of its
 /// methods, so each stays a call of its own and a lookup went through five
@@ -669,7 +657,7 @@ impl<V> KeyTable<V> {
     }
 }
 
-/// Key / element flavor tag stored on a `MapImpl` or `SetImpl`.
+/// Key flavor tag stored on a `MapImpl`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyFlavor {
     Int,
@@ -706,23 +694,6 @@ pub(crate) fn flavor_mismatch_exit(
     );
 }
 
-/// Guard against reaching a bytes-flavored container through a non-bytes entry
-/// point (or the reverse): mixing those flavors would reinterpret a bytes
-/// handle as a c-string or vice versa (E254, issues #920 and #955).
-#[inline(always)]
-pub(crate) fn require_flavor(
-    container_noun: &str,
-    field_noun: &str,
-    actual: KeyFlavor,
-    wanted: KeyFlavor,
-    entry: &str,
-) {
-    if actual == wanted || (actual != KeyFlavor::Bytes && wanted != KeyFlavor::Bytes) {
-        return;
-    }
-    flavor_mismatch_exit(container_noun, field_noun, actual, wanted, entry);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -747,7 +718,7 @@ mod tests {
         };
         let default = hashbrown::hash_map::DefaultHashBuilder::default();
         assert_eq!(distinct(&|key| default.hash_one(key)), 1);
-        assert_eq!(distinct(&|key| SeededState.hash_one(key)), flood.len());
+        assert_eq!(distinct(&|key| hash_keys().hash_one(key)), flood.len());
     }
 
     #[test]

@@ -1,0 +1,241 @@
+# what a set has after many changes, checked against a list of the same elements. the changes
+# leave removed slots behind, and the elements are chosen so that many of them are alike.
+
+fn next(state: Int) -> Int:
+    return bit_and(state * 1103515245 + 12345, 0x7fffffff)
+
+fn none_of(count: Int) -> List[Bool]:
+    mut model: List[Bool] := []
+    for _ in 0..count:
+        model.push(false)
+    return model
+
+fn numbers():
+    names := ["small", "multiples of 2^32", "multiples of 2^56", "negative"]
+    factors := [1, 4294967296, 72057594037927936, -1]
+    for factor, kind in factors:
+        found: Set[Int] := {}
+        mut model := none_of(100)
+        mut state := 7
+        mut wrong := 0
+        for round in 0..20000:
+            state = next(state)
+            n := state / 65536 % 100
+            state = next(state)
+            if state / 65536 % 3 == 0:
+                found.remove(n * factor)
+                model[n] = false
+            else:
+                found.add(n * factor)
+                model[n] = true
+            state = next(state)
+            other := state / 65536 % 100
+            if found.contains(other * factor) != model[other]:
+                wrong += 1
+            if round % 5000 == 4999:
+                found.clear()
+                model = none_of(100)
+                if found.len() != 0 or found.contains(n * factor):
+                    wrong += 1
+            elif round % 100 == 0:
+                if found.len() != model.filter(fn(has: Bool) => has).len():
+                    wrong += 1
+                for x in found:
+                    if not model[x / factor]:
+                        wrong += 1
+        print("{names[kind]}: {wrong} wrong")
+
+# texts of 0 to 40 bytes, which are kept in two ways, and the texts next to them: with one byte
+# changed at each place, one byte less, and a zero byte at the end
+fn texts():
+    line := "0123456789abcdefghijklmnopqrstuvwxyzABCD"
+    found: Set[String] := {}
+    data: Set[Bytes] := {}
+    mut wrong := 0
+    for count in 0..41:
+        text := line.substring(0, count)
+        if found.contains(text) or data.contains(bytes_from_string_utf8(text)):
+            wrong += 1
+        found.add(text)
+        found.add(line.substring(0, count))
+        data.add(bytes_from_string_utf8(text))
+        data.add(bytes_from_string_utf8(text))
+        mut others := [text + "\0"]
+        for at in 0..count:
+            others.push(text.substring(0, at) + "!" + text.substring(at + 1, count))
+        for other in others:
+            if other.len() < count or found.contains(other) or data.contains(bytes_from_string_utf8(other)):
+                wrong += 1
+    print("texts: {wrong} wrong, {found.len()} and {data.len()}")
+    mut total := 0
+    mut lines: List[String] := []
+    for text in found:
+        lines.push(text)
+        if line.substring(0, text.len()) != text:
+            wrong += 1
+    for item in data:
+        total += item.len()
+    for text, i in lines.sort():
+        if text.len() != i:
+            wrong += 1
+    print("in a loop: {wrong} wrong, {lines.len()} texts, {total} bytes")
+    for count in 0..41:
+        if count % 2 == 0:
+            found.remove(line.substring(0, count))
+            data.remove(bytes_from_string_utf8(line.substring(0, count)))
+    for count in 0..41:
+        text := line.substring(0, count)
+        if found.contains(text) != (count % 2 == 1) or data.contains(bytes_from_string_utf8(text)) != (count % 2 == 1):
+            wrong += 1
+    print("after removal: {wrong} wrong, {found.len()} and {data.len()}")
+
+fn copies():
+    first: Set[String] := {"short", "a text that is longer than 22 bytes", "and another text that is longer"}
+    second := first.copy()
+    first.remove("a text that is longer than 22 bytes")
+    second.add("only in the second")
+    print("copies: {first.len()} {second.len()} {second.contains("a text that is longer than 22 bytes")} {first.contains("only in the second")}")
+    third := second.copy()
+    second.clear()
+    print("cleared: {second.len()} {second.contains("short")} {third.len()} {third.contains("and another text that is longer")}")
+    second.add("and another text that is longer")
+    print("used again: {second.len()} {second.contains("and another text that is longer")}")
+    nothing: Set[Int] := {}
+    also := nothing.copy()
+    also.add(5)
+    nothing.remove(5)
+    nothing.clear()
+    print("empty: {nothing.len()} {nothing.contains(5)} {also.contains(5)}")
+
+# two sets are the same when they have the same elements, in whatever order those were added
+fn same():
+    up: Set[Int] := {}
+    down: Set[Int] := {}
+    for i in 0..200:
+        up.add(i)
+        down.add(199 - i)
+    words: Set[String] := {"one", "a second text with many more bytes"}
+    turned: Set[String] := {"a second text with many more bytes", "one"}
+    print("same: {[up].contains(down)} {[words].contains(turned)}")
+    down.remove(3)
+    down.add(300)
+    turned.remove("one")
+    print("not the same: {[up].contains(down)} {[words].contains(turned)}")
+    turned.add("two")
+    longer: Set[String] := {"one", "a second text with many more bytez"}
+    print("as many others: {[words].contains(turned)} {[words].contains(longer)}")
+
+enum Kept:
+    Numbers(Set[Int])
+    Texts(Set[String])
+
+# a set isn't the same as a part of it, whichever of the two comes first
+fn parts():
+    pairs := [
+        (Kept.Numbers({1, 2}), Kept.Numbers({1, 2, 3})),
+        (Kept.Numbers({}), Kept.Numbers({1})),
+        (Kept.Texts({"one"}), Kept.Texts({"one", "two"})),
+        (Kept.Texts({}), Kept.Texts({"a second text with many more bytes"}))
+    ]
+    mut same := 0
+    for pair in pairs:
+        if pair.0 == pair.1 or pair.1 == pair.0:
+            same += 1
+    print("parts: {same} the same {pairs[0].0 == Kept.Numbers({2, 1})}")
+
+fn small_text(i: Int) -> String:
+    return if i % 2 == 0: "{i}" else: "a text with more than 22 bytes {i}"
+
+# sets of 0 to 20 elements, from which each one is taken out and put back
+fn small():
+    mut wrong := 0
+    for count in 0..21:
+        numbers: Set[Int] := {}
+        texts: Set[String] := {}
+        for i in 0..count:
+            numbers.add(i * 8)
+            texts.add(small_text(i))
+        for i in 0..count:
+            text := small_text(i)
+            numbers.remove(i * 8)
+            texts.remove(text)
+            if numbers.contains(i * 8) or texts.contains(text) or numbers.len() != count - 1 or texts.len() != count - 1:
+                wrong += 1
+            numbers.add(i * 8)
+            texts.add(text)
+            if not numbers.contains(i * 8) or not texts.contains(text) or numbers.contains(i * 8 + 1) or texts.contains(text + " "):
+                wrong += 1
+        mut sum := 0
+        mut found := 0
+        for n in numbers.copy():
+            sum += n
+        for text in texts.copy():
+            if texts.contains(text):
+                found += 1
+        if sum != count * (count - 1) * 4 or found != count:
+            wrong += 1
+    print("small: {wrong} wrong")
+
+fn many():
+    found: Set[Int] := {}
+    for i in 0..300000:
+        found.add(i * i)
+    mut sum := 0
+    for n in found:
+        sum += n
+    for i in 0..300000:
+        if i % 3 != 0:
+            found.remove(i * i)
+    print("many: {found.len()} {sum} {found.contains(9)} {found.contains(16)}")
+
+# as many short texts as a table with 4096 slots takes. many of them aren't among the first
+# slots that a search looks at.
+fn crowded():
+    names: Set[String] := {}
+    for i in 0..3584:
+        names.add("{i}")
+    mut found := 0
+    mut others := 0
+    for i in 0..3584:
+        if names.contains("{i}"):
+            found += 1
+        if names.contains("{i + 3584}"):
+            others += 1
+    print("crowded: {names.len()} {found} {others}")
+
+fn count_known(names: Set[String], numbers: Set[Int]) -> Int:
+    mut count := 0
+    for i in 0..1000:
+        if names.contains("name number {i} with a long text"):
+            count += 1
+        if numbers.contains(i):
+            count += 1
+    return count + names.copy().len()
+
+# each task has copies of its own, whose long texts are the same Strings
+fn in_tasks():
+    names: Set[String] := {}
+    numbers: Set[Int] := {}
+    for i in 0..500:
+        names.add("name number {i} with a long text")
+        numbers.add(i * 2)
+    mut tasks := []
+    for _ in 0..8:
+        some_names := names.copy()
+        some_numbers := numbers.copy()
+        tasks.push(spawn count_known(some_names, some_numbers))
+    mut total := 0
+    for task in tasks:
+        total += await task
+    print("in tasks: {total}")
+
+fn main():
+    numbers()
+    texts()
+    copies()
+    same()
+    parts()
+    small()
+    many()
+    crowded()
+    in_tasks()

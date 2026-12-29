@@ -98,12 +98,16 @@ test-cycle-gc:
 
 # model-check the runtime's park/wake and count protocols (the blocking-pool
 # handshake, channel park/wake, task await, weak upgrade, mutex, semaphore and
-# wait group) with loom; see runtime/src/loom_models. the models
+# wait group) with loom; see runtime/src/loom_models. then do the same for the
+# protocols of std that are written in Pith; see runtime/loom_pith. the models
 # with three threads explore up to three preemptions by default, which takes
-# about a second; LOOM_MAX_PREEMPTIONS=100 lifts the bound (several minutes).
+# about a second. LOOM_MAX_PREEMPTIONS=5 takes ten, and 100, which lifts the
+# bound, more than ten minutes.
 # its own target dir, since the cfg flag rebuilds every crate.
-loom-check:
+loom-check: build
 	RUSTFLAGS="--cfg loom" cargo test --release -p pith-runtime --locked --target-dir target/loom --lib loom_
+	RUSTFLAGS="--cfg loom" cargo rustc --release -p pith-loom --locked --target-dir target/loom --lib --crate-type cdylib
+	RUSTFLAGS="--cfg loom" cargo test --release -p pith-loom --locked --target-dir target/loom
 
 safety-check: build check-no-panics
 	cargo test --workspace --locked
@@ -210,7 +214,7 @@ bootstrap-ir-invariants: self-host bootstrap-ir-invariants-only
 bootstrap-ir-invariants-only:
 	@echo "--- combined ir invariant checks ---"
 	@pass=0; fail=0; \
-	if timeout 15 ./compiler/ir_driver --combined tests/cases/test_imported_globals_init.pith | awk 'BEGIN { init=0; call=0 } /^func [A-Za-z0-9_]+___init_globals_[0-9]+(_[0-9]+)? / { init=1 } /^call [0-9]+ [A-Za-z0-9_]+___init_globals_[0-9]+(_[0-9]+)? int 0/ { call=1 } END { if (init && call) exit 0; exit 1 }'; then \
+	if timeout 15 ./compiler/ir_driver --combined tests/cases/test_imported_globals_init.pith | awk 'BEGIN { init=0; call=0 } /^func [A-Za-z0-9_$$]+[$$]__init_globals_[0-9]+ / { init=1 } /^call [0-9]+ [A-Za-z0-9_$$]+[$$]__init_globals_[0-9]+ int 0/ { call=1 } END { if (init && call) exit 0; exit 1 }'; then \
 		pass=$$((pass+1)); echo "ok   imported init globals wiring"; \
 	else \
 		echo "FAIL imported init globals wiring"; fail=$$((fail+1)); \
@@ -2018,6 +2022,10 @@ cli-regressions-only:
 	out=$$(./target/release/pith test "$$tmpdir/harness.pith" 2>&1); \
 	status=$$?; \
 	set -e; \
+	ln -s "$$PWD" "$$tmpdir/checkout"; \
+	for module in bytes runtime/handle_table; do \
+		if ./target/release/pith check "$$tmpdir/checkout/std/$$module.pith" >/dev/null 2>&1; then pass=$$((pass+1)); echo "ok   std/$$module.pith through a symlink"; else echo "FAIL std/$$module.pith through a symlink"; fail=$$((fail+1)); fi; \
+	done; \
 	if [ $$status -ne 0 ] && echo "$$out" | grep -q "c after failure ... ok" && echo "$$out" | grep -q "2 passed, 1 failed"; then pass=$$((pass+1)); echo "ok   test harness runs every test after a failure"; else echo "FAIL test harness record-and-continue"; echo "$$out"; fail=$$((fail+1)); fi; \
 	printf 'test "equal lists match":\n    assert_eq([1, 2, 3], [1, 2, 3])\ntest "unequal lists differ":\n    assert_eq([1, 2], [1, 3])\n' > "$$tmpdir/eq.pith"; \
 	set +e; \
@@ -2312,6 +2320,25 @@ cli-regressions-self-only:
 	status=$$?; \
 	set -e; \
 	if [ $$status -eq 0 ] && [ "$$("$$tmpdir/wrapped_out")" = "wrapped" ]; then pass=$$((pass+1)); echo "ok   build forwards -o"; else echo "FAIL build forwards -o"; echo "$$out"; fail=$$((fail+1)); fi; \
+	printf 'fn main():\n    ids: Set[Int] := {}\n    names: Set[String] := {}\n    for i in 0..50:\n        ids.add(i)\n        names.add("name {i}")\n    for id in ids:\n        print("{id}")\n    for name in names:\n        print(name)\n    for i in 0..50:\n        few: Set[Int] := {i, i + 100, i + 200, i + 300}\n        for id in few:\n            print("{id}")\n    for i in 0..50:\n        few: Set[String] := {"a{i}", "b{i}", "c{i}", "d{i}"}\n        for name in few:\n            print(name)\n' > "$$tmpdir/order.pith"; \
+	set +e; \
+	./compiler/pith_main build "$$tmpdir/order.pith" -o "$$tmpdir/order" >/dev/null 2>&1; \
+	for i in 1 2; do \
+		env -u PITH_HASH_SEED "$$tmpdir/order" > "$$tmpdir/order.$$i"; \
+		PITH_HASH_SEED=7 "$$tmpdir/order" > "$$tmpdir/order.seed$$i"; \
+	done; \
+	others=0; \
+	for lines in 1,50 51,100 101,300 301,500; do \
+		sed -n "$${lines}p" "$$tmpdir/order.1" > "$$tmpdir/order.part1"; \
+		sed -n "$${lines}p" "$$tmpdir/order.2" > "$$tmpdir/order.part2"; \
+		if [ -s "$$tmpdir/order.part1" ] && ! cmp -s "$$tmpdir/order.part1" "$$tmpdir/order.part2"; then others=$$((others+1)); fi; \
+	done; \
+	if [ $$others -eq 4 ] && cmp -s "$$tmpdir/order.seed1" "$$tmpdir/order.seed2"; then \
+		pass=$$((pass+1)); echo "ok   a set has another order in each run"; \
+	else \
+		echo "FAIL a set has another order in each run"; fail=$$((fail+1)); \
+	fi; \
+	set -e; \
 	mkdir -p "$$tmpdir/elsewhere/lone"; \
 	printf 'import std.json as json\n\nfn main():\n    print("away " + json.encode(json.make_int(1)))\n' > "$$tmpdir/elsewhere/away.pith"; \
 	set +e; \

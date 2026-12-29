@@ -15,7 +15,7 @@ mod structs;
 use self::bytes::{
     inline_byte_buffer_len, inline_byte_buffer_write_byte, inline_byte_buffer_write_word,
     inline_bytes_field, inline_bytes_get, inline_bytes_get_strict, inline_bytes_mask_any4_16,
-    inline_bytes_mask_eq16, inline_bytes_mask_lt16, inline_bytes_read_word,
+    inline_bytes_mask_eq16, inline_bytes_mask_lt16, inline_bytes_read_word, inline_mask_eq16,
 };
 use self::closure::{inline_closure_get_env, inline_closure_set_env};
 use self::cstring::{inline_cstring_byte_at, inline_cstring_len};
@@ -50,7 +50,6 @@ pub(super) fn is_null_safe_release(name: &str) -> bool {
         "pith_struct_release"
             | "pith_list_release_handle"
             | "pith_map_release_handle"
-            | "pith_set_release_handle"
             | "pith_bytes_release"
     )
 }
@@ -82,7 +81,6 @@ pub(super) fn is_noop_count_call(
         fname,
         "pith_list_release_handle"
             | "pith_map_release_handle"
-            | "pith_set_release_handle"
             | "pith_struct_release"
             | "pith_closure_release"
             | "pith_bytes_release"
@@ -310,8 +308,6 @@ pub(super) fn inline_runtime_call(
             let Some(sentinel) = invalid_sentinel else {
                 return Ok(None);
             };
-            let fallback =
-                runtime_func_ref(codegen, builder, func_ref_cache, runtime_funcs, fname)?;
             inline_bytes_field(
                 codegen,
                 builder,
@@ -319,7 +315,6 @@ pub(super) fn inline_runtime_call(
                 sentinel,
                 args[0],
                 false,
-                fallback,
             )
         }
         ("pith_store_u8" | "pith_store_u16" | "pith_store_u32" | "pith_store_u64", 3) => {
@@ -353,6 +348,7 @@ pub(super) fn inline_runtime_call(
                 builder.ins().uextend(types::I64, word)
             }
         }
+        ("pith_mask_eq16", 2) => inline_mask_eq16(builder, args[0], args[1]),
         ("bytes_read_word", 3) => {
             let Some(sentinel) = invalid_sentinel else {
                 return Ok(None);
@@ -496,8 +492,6 @@ pub(super) fn inline_runtime_call(
             let Some(sentinel) = invalid_sentinel else {
                 return Ok(None);
             };
-            let fallback =
-                runtime_func_ref(codegen, builder, func_ref_cache, runtime_funcs, fname)?;
             inline_bytes_field(
                 codegen,
                 builder,
@@ -505,7 +499,6 @@ pub(super) fn inline_runtime_call(
                 sentinel,
                 args[0],
                 true,
-                fallback,
             )
         }
         ("pith_list_len", 1) => {

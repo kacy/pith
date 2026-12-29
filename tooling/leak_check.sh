@@ -95,6 +95,13 @@ cases=(
   "tests/leaks/leak_result_forward_callee SHAPE=3"
   "tests/leaks/leak_result_forward_callee SHAPE=4"
   "tests/leaks/leak_result_forward_callee SHAPE=5"
+  "tests/leaks/leak_errdefer_returned_result SHAPE=1"
+  "tests/leaks/leak_errdefer_returned_result SHAPE=2"
+  "tests/leaks/leak_errdefer_returned_result SHAPE=3"
+  "tests/leaks/leak_errdefer_returned_result SHAPE=4"
+  "tests/leaks/leak_errdefer_returned_result SHAPE=5"
+  "tests/leaks/leak_errdefer_returned_result SHAPE=6"
+  "tests/leaks/leak_errdefer_returned_result SHAPE=7"
   tests/leaks/leak_sort_engine
   tests/leaks/leak_interface_values
   tests/leaks/leak_interface_pair_adapter
@@ -106,6 +113,7 @@ cases=(
   tests/leaks/leak_channel_lifecycle
   tests/leaks/leak_channel_create_drop
   tests/leaks/leak_channel_in_struct
+  tests/leaks/leak_handle_list_copies
   "tests/leaks/leak_channel_shared_tasks PITH_GREEN=0"
   tests/leaks/leak_channel_tuple_payload
   tests/leaks/leak_channel_recv_nested_if_let
@@ -272,6 +280,10 @@ cases=(
   "tests/leaks/leak_decode_path_walk SHAPE=missing"
   tests/leaks/leak_iflet_return
   tests/leaks/leak_enum_compare_temp
+  tests/leaks/leak_compare_fresh_struct
+  tests/leaks/leak_compare_fresh_tuple
+  tests/leaks/leak_unwrapped_tuple_operand
+  tests/leaks/leak_unwrapped_and_branch_values
   "tests/leaks/leak_crosskind_binding SHAPE=1"
   "tests/leaks/leak_crosskind_binding SHAPE=2"
   "tests/leaks/leak_crosskind_binding SHAPE=3"
@@ -387,6 +399,9 @@ cases=(
   "tests/leaks/leak_sockets PITH_GREEN=0"
   tests/leaks/leak_text_methods
   tests/leaks/leak_element_of_temporary
+  tests/leaks/leak_early_exits
+  tests/leaks/leak_sets
+  "tests/leaks/leak_set_cycle PITH_CYCLE_GC=1"
 )
 
 # a case file that never made it into the list above measures nothing and says

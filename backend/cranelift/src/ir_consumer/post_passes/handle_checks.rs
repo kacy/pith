@@ -264,36 +264,38 @@ fn is_const(func: &Function, value: Value) -> bool {
     )
 }
 
-/// Extract the underlying `GlobalValue` of the zeroed stand-in header
-/// (either a direct `global_value`/`symbol_value` or an `iadd_imm` offset
-/// inside it, as emitted by the cstring fast path).
-fn stand_in_global(func: &Function, value: Value) -> Option<GlobalValue> {
-    let value = func.dfg.resolve_aliases(value);
-    let ValueDef::Result(inst, _) = func.dfg.value_def(value) else {
-        return None;
-    };
+/// The value that `inst` adds a constant to. The optimizer writes `iadd_imm` as
+/// an `iadd` with an `iconst`.
+fn constant_added_to(func: &Function, inst: Inst) -> Option<Value> {
     match func.dfg.insts[inst] {
-        InstructionData::UnaryGlobalValue {
-            opcode: Opcode::GlobalValue | Opcode::SymbolValue,
-            global_value,
-        } => Some(global_value),
         InstructionData::BinaryImm64 {
             opcode: Opcode::IaddImm,
             arg,
             ..
-        } => {
-            let arg = func.dfg.resolve_aliases(arg);
-            let ValueDef::Result(base, _) = func.dfg.value_def(arg) else {
-                return None;
-            };
-            match func.dfg.insts[base] {
-                InstructionData::UnaryGlobalValue {
-                    opcode: Opcode::GlobalValue | Opcode::SymbolValue,
-                    global_value,
-                } => Some(global_value),
-                _ => None,
-            }
-        }
+        } => Some(arg),
+        InstructionData::Binary {
+            opcode: Opcode::Iadd,
+            args: [a, b],
+        } if is_const(func, a) != is_const(func, b) => Some(if is_const(func, a) { b } else { a }),
+        _ => None,
+    }
+}
+
+/// Extract the underlying `GlobalValue` of the zeroed stand-in header
+/// (either a direct `global_value`/`symbol_value` or a constant offset
+/// inside it, as emitted by the cstring fast path).
+fn stand_in_global(func: &Function, value: Value) -> Option<GlobalValue> {
+    let def = |value: Value| match func.dfg.value_def(func.dfg.resolve_aliases(value)) {
+        ValueDef::Result(inst, _) => Some(inst),
+        _ => None,
+    };
+    let inst = def(value)?;
+    let base = constant_added_to(func, inst).map_or(Some(inst), def)?;
+    match func.dfg.insts[base] {
+        InstructionData::UnaryGlobalValue {
+            opcode: Opcode::GlobalValue | Opcode::SymbolValue,
+            global_value,
+        } => Some(global_value),
         _ => None,
     }
 }
@@ -373,11 +375,11 @@ impl BadHandle<'_> {
                 Known::StandIn
             }
             // the only address the fast paths make this way is inside the stand-in
-            InstructionData::BinaryImm64 {
-                opcode: Opcode::IaddImm,
-                arg,
-                ..
-            } if eval(arg) == Known::StandIn => Known::StandIn,
+            _ if constant_added_to(self.func, inst)
+                .is_some_and(|base| eval(base) == Known::StandIn) =>
+            {
+                Known::StandIn
+            }
             _ if self.func.layout.inst_block(inst) != Some(self.block) => Known::No,
             InstructionData::Load { arg, .. }
                 if is_header_read(self.func, inst) && eval(arg) == Known::StandIn =>
@@ -583,6 +585,42 @@ mod tests {
         let shape = shape_after(|b, list, index| {
             let value = read(b, list, index, false);
             b.ins().return_(&[value]);
+        });
+        assert_eq!(shape, (0, 3));
+    }
+
+    #[test]
+    fn a_string_length_on_its_own_checks_with_branches() {
+        // the header of a string is before its text, so the stand-in is an
+        // offset into a global, which the optimizer writes as an `iadd`
+        let shape = shape_after(|b, text, _| {
+            let name = b
+                .func
+                .declare_imported_user_function(UserExternalName::new(1, 0));
+            let symbol = b.func.create_global_value(GlobalValueData::Symbol {
+                name: ExternalName::User(name),
+                offset: 0.into(),
+                colocated: false,
+                tls: false,
+            });
+            let addressable = b
+                .ins()
+                .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, text, 4096);
+            let start = b.ins().global_value(types::I64, symbol);
+            let header_size = b.ins().iconst(types::I64, 16);
+            let stand_in = b.ins().iadd(start, header_size);
+            let at = b.ins().select(addressable, text, stand_in);
+            let magic = b.ins().load(types::I32, HEADER_FLAGS, at, -16);
+            let magic_ok = b.ins().icmp_imm(IntCC::Equal, magic, MAGIC);
+            let live = b.ins().band(addressable, magic_ok);
+            let base = b.ins().select(live, text, stand_in);
+            let len = b.ins().load(types::I64, HEADER_FLAGS, base, -8);
+            let (fast, slow) = (b.create_block(), b.create_block());
+            b.ins().brif(live, fast, &[], slow, &[]);
+            b.switch_to_block(fast);
+            b.ins().return_(&[len]);
+            b.switch_to_block(slow);
+            b.ins().return_(&[text]);
         });
         assert_eq!(shape, (0, 3));
     }

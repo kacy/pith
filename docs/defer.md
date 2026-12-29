@@ -138,8 +138,9 @@ With a real database, that's `errdefer tx.rollback()` right after `begin`, and a
 at the end. [Databases](db.md) has the full version.
 
 `defer` and `errdefer` share one order, last in first out. `errdefer` stays quiet for
-`return`, `break`, `continue` and falling off the end. You can only use it in a function
-that returns `T!`, because nothing else can fail.
+`break`, `continue`, falling off the end and a `return` of a value. When you return the
+result of another call, as in `return transfer(cents)`, it runs if that call failed. You
+can only use it in a function that returns `T!`, because nothing else can fail.
 
 ## What you can defer
 

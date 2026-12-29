@@ -33,14 +33,17 @@ mut table_enum_instance_base_name: Map[Int, String] := {}
 # owning module paths for declarations (used for visibility, runtime buffers, generic drains)
 mut struct_decl_modules: Map[Int, String] := {}
 mut generic_declaration_modules: Map[Int, String] := {}
-mut impl_method_modules: Map[Int, String] := {}
+mut impl_member_modules: Map[Int, String] := {}
 
 # impl set ("Type\tInterface" -> 1) and interface base name -> interface_decl node
 mut implementation_set: Map[String, Int] := {}
 mut interface_decl_index: Map[String, Int] := {}
 
-# C function name -> the machine types of its result and parameters
-mut extern_signatures: Map[String, String] := {}
+# declaration of a C function -> the machine types of its result and parameters
+mut extern_signatures: Map[Int, String] := {}
+
+# the same for the functions that the program declares itself, by their names
+mut program_externs: Map[String, String] := {}
 
 # type id of a struct in an `extern` block -> its declaration
 mut extern_structs: Map[Int, Int] := {}
@@ -61,10 +64,11 @@ pub struct CheckerTablesSnapshot:
     pub enum_instance_base_name: Map[Int, String]
     pub struct_decl_modules: Map[Int, String]
     pub generic_declaration_modules: Map[Int, String]
-    pub impl_method_modules: Map[Int, String]
+    pub impl_member_modules: Map[Int, String]
     pub implementation_set: Map[String, Int]
     pub interface_decl_index: Map[String, Int]
-    pub extern_signatures: Map[String, String]
+    pub extern_signatures: Map[Int, String]
+    pub program_externs: Map[String, String]
     pub extern_structs: Map[Int, Int]
 
 ## clear every shared table in place for a fresh check run.
@@ -79,10 +83,11 @@ pub fn reset_checker_tables():
     table_enum_instance_base_name.clear()
     struct_decl_modules.clear()
     generic_declaration_modules.clear()
-    impl_method_modules.clear()
+    impl_member_modules.clear()
     implementation_set.clear()
     interface_decl_index.clear()
     extern_signatures.clear()
+    program_externs.clear()
     extern_structs.clear()
 
 ## capture a snapshot of all shared checker lookup tables.
@@ -98,10 +103,11 @@ pub fn take_checker_tables_snapshot() -> CheckerTablesSnapshot:
         enum_instance_base_name: table_enum_instance_base_name.copy(),
         struct_decl_modules: struct_decl_modules.copy(),
         generic_declaration_modules: generic_declaration_modules.copy(),
-        impl_method_modules: impl_method_modules.copy(),
+        impl_member_modules: impl_member_modules.copy(),
         implementation_set: implementation_set.copy(),
         interface_decl_index: interface_decl_index.copy(),
         extern_signatures: extern_signatures.copy(),
+        program_externs: program_externs.copy(),
         extern_structs: extern_structs.copy())
 
 ## restore all shared checker lookup tables from a prior snapshot.
@@ -116,10 +122,11 @@ pub fn restore_checker_tables_snapshot(s: CheckerTablesSnapshot):
     table_enum_instance_base_name = s.enum_instance_base_name.copy()
     struct_decl_modules = s.struct_decl_modules.copy()
     generic_declaration_modules = s.generic_declaration_modules.copy()
-    impl_method_modules = s.impl_method_modules.copy()
+    impl_member_modules = s.impl_member_modules.copy()
     implementation_set = s.implementation_set.copy()
     interface_decl_index = s.interface_decl_index.copy()
     extern_signatures = s.extern_signatures.copy()
+    program_externs = s.program_externs.copy()
     extern_structs = s.extern_structs.copy()
 
 # ---------------------------------------------------------------
@@ -179,14 +186,19 @@ pub fn called_declaration(idx: Int) -> Int:
         return definition_of[idx]
     return -1
 
-## note the machine types of a C function: its result, and then its parameters.
-## returns them as an earlier declaration of the same function gave them.
-pub fn record_extern_signature(name: String, signature: String) -> String:
-    return extern_signatures.get_or_insert(name, signature)
+## note the machine types of a declaration of a C function: its result, and then its
+## parameters.
+pub fn record_extern_signature(decl_idx: Int, signature: String):
+    extern_signatures[decl_idx] = signature
 
 ## the machine types that record_extern_signature noted.
-pub fn extern_signature(name: String) -> String:
-    return extern_signatures.get_default(name, "")
+pub fn extern_signature(decl_idx: Int) -> String:
+    return extern_signatures.get_default(decl_idx, "")
+
+## the machine types of the program's first declaration of this C function. if there is none
+## yet, this is the first.
+pub fn program_extern_signature(name: String, signature: String) -> String:
+    return program_externs.get_or_insert(name, signature)
 
 ## note a struct that has C's layout.
 pub fn register_extern_struct(tid: Int, decl_idx: Int):
@@ -236,15 +248,20 @@ pub fn generic_decl_module_of(decl_idx: Int) -> String:
 pub fn has_generic_decl_module(decl_idx: Int) -> Bool:
     return generic_declaration_modules.contains_key(decl_idx)
 
-## record the owning module path for impl method `method_idx`.
-pub fn register_impl_method_module(method_idx: Int, module_path: String):
-    impl_method_modules.insert(method_idx, module_path)
+## record the owning module path for `member_idx`, a method or an associated type of an impl.
+pub fn register_impl_member_module(member_idx: Int, module_path: String):
+    impl_member_modules.insert(member_idx, module_path)
 
-## return the owning module path for generic or impl declaration `decl_idx`, or "".
+## return the owning module path for generic or impl declaration `decl_idx`, or "": the entry
+## file, or a declaration that was not recorded (has_declaration_module).
 pub fn declaration_module(decl_idx: Int) -> String:
     if generic_declaration_modules.contains_key(decl_idx):
         return generic_declaration_modules[decl_idx]
-    return impl_method_modules.get_default(decl_idx, "")
+    return impl_member_modules.get_default(decl_idx, "")
+
+## whether the module of `decl_idx` was recorded.
+pub fn has_declaration_module(decl_idx: Int) -> Bool:
+    return generic_declaration_modules.contains_key(decl_idx) or impl_member_modules.contains_key(decl_idx)
 
 ## the module that declared a struct, or "" for the root file or when unknown.
 pub fn struct_declared_module(tid: Int) -> String:

@@ -9,15 +9,15 @@
 //!   closures, headered cstrings, per-thread object pools, TLS globals, scalar
 //!   builtins), [`cycle`] (stop-the-world cycle collector), [`share`],
 //!   [`child_kind`], [`quarantine`], [`switches`], [`handle_registry`],
-//!   [`failure`], [`stack_guard`], [`overflow_trap`], [`ffi_util`], [`sync`],
+//!   [`failure`], [`atomics`], [`stack_guard`], [`overflow_trap`], [`ffi_util`], [`sync`],
 //!   [`perf`], [`sampler`], [`alloc_sites`], [`int_hash`].
 //! - **Strings, Bytes & Collections**: [`strings`] (length, UTF-8 slicing,
 //!   split/replace/trim/case, formatting, SIMD/SWAR search), [`bytes`]
-//!   (`Bytes` & `ByteBuffer`), [`collections`] (`List`, `Map`, `Set`).
+//!   (`Bytes` & `ByteBuffer`), [`collections`] (`List`, `Map`).
 //! - **Concurrency**: [`concurrency`] (green-thread work-stealing scheduler,
 //!   OS-thread tasks, channels, `Mutex`/`WaitGroup`/`Semaphore`/`AtomicInt`,
 //!   and `blocking` syscall thread pools).
-//! - **OS, I/O & Networking**: [`fd_handle`], [`fdio`], [`netpoll`] (Linux
+//! - **OS, I/O & Networking**: [`fdio`], [`netpoll`] (Linux
 //!   epoll reactor + non-Linux fallback), [`network`] (TCP, Unix sockets, DNS),
 //!   [`host_fs`] (files + `env_overlay`), [`process`], [`signals`],
 //!   [`terminal`], [`platform`].
@@ -75,6 +75,7 @@ macro_rules! acquire_last_count {
 // --- Core ABI, Memory, ARC, Diagnostics & Traps ---
 pub mod abi;
 pub mod alloc_sites;
+pub mod atomics;
 pub mod backtrace;
 pub mod child_kind;
 pub mod cycle;
@@ -102,7 +103,6 @@ pub mod strings;
 pub mod concurrency;
 
 // --- OS, I/O, Networking & Process ---
-pub mod fd_handle;
 pub mod fdio;
 pub mod host_fs;
 // the netpoller builds on Linux (epoll) and macOS/BSDs (kqueue). everywhere
@@ -147,7 +147,6 @@ mod loom_models;
 
 // Companion module aliases kept for clean intra-crate paths.
 pub use concurrency::blocking;
-pub use strings::substring;
 
 // Crate-root FFI re-exports used by codegen, tests, and fuzz targets.
 pub use collections::list::{

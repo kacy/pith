@@ -8,7 +8,7 @@ from ast import Node, extern_library, get_node, node_kind, node_value
 from checker import c_argument_widens_to_optional, c_argument_widens_to_result, c_get_expr_type, c_is_interface_value_type, wrapping_conversion_target
 from checker_tables import c_has_expr_type, called_declaration
 from types import TID_BYTES, TID_INT8, TID_INT16, TID_INT32, TID_UINT, TID_UINT8, TID_UINT16, TID_UINT32, TID_UINT64, TID_POINTER, TID_STRING, get_type_info, is_integer_type, lookup_type_id
-from ir_common import ir_unpack_field_index
+from ir_common import ir_import_target_name, ir_method_symbol, ir_unpack_field_index
 from ir_metadata import ir_builtin_result_retkind, ir_is_bool_returning_method, ir_is_void_method, ir_method_emit_name, ir_obj_type_is_primitive, ir_opt_getter_pair_name, ir_primitive_method_call_name
 from ir_builder import ir_emit, ir_label, ir_new_temp_name, ir_reg
 from ir_state import IrEmitHooks, ir_boxed_enums, ir_current_global_symbol, ir_current_module_path, ir_fn_arg_lambda_symbols, ir_getter_consumed_idx, ir_global_slot_names, ir_inflight_drop, ir_inflight_pop, ir_inflight_push, ir_lambda_borrows_captures, ir_lambda_on_stack, ir_last_lambda_symbol, ir_loop_var_slot, ir_opt_pair_consumed_idx, ir_opt_pair_flag_regs, ir_opt_pair_kinds, ir_opt_pair_val_regs, ir_optional_tuple_dtor_needed, ir_rcall_current_idx, ir_rcall_defer_idx, ir_rcall_flag_reg, ir_rcall_pair_ready, ir_rcall_val_reg, ir_result_arg_release_sigs, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_tuple_stack_cascade_sigs, ir_var_types, ir_array_call_idx, ir_array_target
@@ -21,7 +21,7 @@ from ir_extern import ir_emit_address_of, ir_emit_c_call, ir_emit_function_point
 from ir_storage_emit import ir_emit_element_tag_const, ir_emit_tls_load, ir_name_is_func_local, ir_name_is_threadlocal
 from ir_type_infer import ir_checked_struct_field_index, ir_bound_fn_target, ir_call_retkind_for_name, ir_call_returns_pair, ir_callee_is_function_expr, ir_callee_uses_result_abi, ir_channel_send_needs_retain, ir_container_store_takes_count, ir_devirtualized_lambda_target, ir_explicit_generic_concrete_types, ir_infer_type, ir_is_unsigned_word, ir_is_channel_send_name, ir_legacy_call_result_wraps, ir_list_ctor_for_elem_kind, ir_list_kind_store_name, ir_lookup_impl_method_for, ir_map_get_or_insert_kind_name, ir_map_kind_store_name, ir_method_call_arg_expr, ir_method_call_is_closure_field, ir_method_receiver_type, ir_owned_container_store_name, ir_queue_generic_call, ir_queue_generic_method_call, ir_specialize_static_callee, ir_store_learns_kind, ir_temp_name, ir_variant_receiver_enum_name, ir_wrap_to_tid
 from ir_analysis import ir_call_needs_no_pins, ir_callee_runs_user_code, ir_later_operands_drop, ir_local_closure_arg_positions, ir_result_arg_release_helper_name, ir_subtree_keeps_storage, ir_tuple_cascade_signature, ir_tuple_stack_cascade_helper_name
-from ir_rc_lifecycle import ir_arg_pin_kind, ir_attach_result_box_dtor, ir_bind_fn_specialization, ir_call_operand_exprs, ir_emit_release_result_error, ir_emit_result_box_release, ir_emit_result_box_unshare, ir_expr_is_borrowed, ir_expr_is_fresh_optional_shell, ir_extraction_operand_class, ir_field_receiver_is_owned_temp, ir_fn_arg_bindings, ir_higher_order_fn_may_drop, ir_higher_order_walk_done, ir_higher_order_walk_list, ir_higher_order_walk_list_owned, ir_inflight_pop_n, ir_method_result_retains_over_args, ir_optional_subject_is_owned, ir_owned_receiver_getter_payload_kind, ir_pin_arg_inflight, ir_pin_inflight, ir_pin_operand, ir_release_fresh_result_arg, ir_release_owned_args, ir_release_owned_method_args, ir_release_owned_operand, ir_runtime_opt_producer_payload_kind, ir_unpin_args, ir_unpin_inflight
+from ir_rc_lifecycle import ir_arg_pin_kind, ir_attach_result_box_dtor, ir_bind_fn_specialization, ir_call_operand_exprs, ir_emit_release_result_error, ir_emit_result_box_release, ir_emit_result_box_unshare, ir_expr_is_borrowed, ir_expr_is_fresh_optional_shell, ir_extraction_operand_class, ir_field_receiver_is_owned_temp, ir_fn_arg_bindings, ir_higher_order_fn_may_drop, ir_higher_order_walk_done, ir_higher_order_walk_list, ir_higher_order_walk_list_owned, ir_inflight_pop_n, ir_method_result_retains_over_args, ir_optional_subject_is_owned, ir_owned_receiver_getter_payload_kind, ir_pin_arg_inflight, ir_pin_inflight, ir_pin_operand, ir_release_fresh_arg, ir_release_fresh_result_arg, ir_release_owned_args, ir_release_owned_method_args, ir_release_owned_operand, ir_runtime_opt_producer_payload_kind, ir_unpin_args, ir_unpin_inflight
 from ir_display_emit import ir_emit_result_value_to_string
 from ir_dtors_tracers import ir_emit_share_expr, ir_emit_share_reg
 from ir_synth_helpers import ir_emit_devirtualized_call, ir_emit_index_search_to_optional, ir_emit_ok_result_tuple, ir_emit_result_reg_call, ir_emit_wrapped_legacy_result, ir_interface_method_names, ir_push_channel_ctor_args, ir_wrap_legacy_call_result
@@ -37,23 +37,23 @@ fn ir_emit_bits_mask(val_r: Int, mask: String) -> Int:
 
 fn ir_bits_binary_op_name(name: String, is_std_bits: Bool, is_raw_builtin: Bool) -> String:
     if is_std_bits:
-        if name == "std_bits_band":
+        if name == "std$bits$band":
             return "band"
-        if name == "std_bits_bor":
+        if name == "std$bits$bor":
             return "bor"
-        if name == "std_bits_xor":
+        if name == "std$bits$xor":
             return "bxor"
-        if name == "std_bits_shl":
+        if name == "std$bits$shl":
             return "shl"
-        if name == "std_bits_shr":
+        if name == "std$bits$shr":
             return "shr"
-        if name == "std_bits_rotl32":
+        if name == "std$bits$rotl32":
             return "rotl32"
-        if name == "std_bits_rotr32":
+        if name == "std$bits$rotr32":
             return "rotr32"
-        if name == "std_bits_rotl64":
+        if name == "std$bits$rotl64":
             return "rotl64"
-        if name == "std_bits_rotr64":
+        if name == "std$bits$rotr64":
             return "rotr64"
     if is_raw_builtin:
         if name == "bit_and":
@@ -90,34 +90,35 @@ fn ir_try_emit_bits_intrinsic(callee: ResolvedCallee, arg_regs: List[Int]) -> In
             ir_emit("{op} {out_r} {arg_regs[0]} {arg_regs[1]}")
             return out_r
         if is_std_bits:
-            if name == "std_bits_add32":
+            if name == "std$bits$add32":
                 sum_r := ir_reg()
                 ir_emit("add {sum_r} {arg_regs[0]} {arg_regs[1]}")
                 return ir_emit_bits_mask(sum_r, "4294967295")
-            if name == "std_bits_add64":
+            if name == "std$bits$add64":
                 out_r := ir_reg()
                 ir_emit("add {out_r} {arg_regs[0]} {arg_regs[1]}")
                 return out_r
     elif arg_regs.len() == 1:
-        if (is_std_bits and name == "std_bits_invert") or (is_raw_builtin and name == "bit_not"):
+        if (is_std_bits and name == "std$bits$invert") or (is_raw_builtin and name == "bit_not"):
             out_r := ir_reg()
             ir_emit("bnot {out_r} {arg_regs[0]}")
             return out_r
         if is_std_bits:
-            if name == "std_bits_mask8":
+            if name == "std$bits$mask8":
                 return ir_emit_bits_mask(arg_regs[0], "255")
-            if name == "std_bits_mask16":
+            if name == "std$bits$mask16":
                 return ir_emit_bits_mask(arg_regs[0], "65535")
-            if name == "std_bits_mask32":
+            if name == "std$bits$mask32":
                 return ir_emit_bits_mask(arg_regs[0], "4294967295")
-            if name == "std_bits_mask64":
+            if name == "std$bits$mask64":
                 return arg_regs[0]
     return -1
 
 fn ir_is_std_byte_buffer_impl_name(impl_name: String, mname: String) -> Bool:
-    if impl_name == "std_bytes_ByteBuffer_" + mname:
+    own_name := ir_method_symbol("ByteBuffer", mname)
+    if impl_name == ir_import_target_name("std.bytes", own_name):
         return true
-    return (ir_current_module_path == "std.bytes" or ir_current_module_path == "std/bytes.pith") and impl_name == "ByteBuffer_" + mname
+    return (ir_current_module_path == "std.bytes" or ir_current_module_path == "std/bytes.pith") and impl_name == own_name
 
 fn ir_byte_buffer_handle_offset(recv_type: String) -> Int:
     key := ir_strip_type_args(recv_type) + ".handle"
@@ -205,7 +206,7 @@ fn ir_match_fused_map_key(key_idx: Int, is_bytes_map: Bool) -> IrFusedMapKey:
     kn := get_node(cur)
     if is_bytes_map:
         if kn.kind == "method_call":
-            if kn.children.len() == 4 and ir_resolve_module_alias_method_call_name(cur) == "std_bytes_slice":
+            if kn.children.len() == 4 and ir_resolve_module_alias_method_call_name(cur) == "std$bytes$slice":
                 return IrFusedMapKey("bkey_slice", ir_method_call_arg_expr(kn, 0), ir_method_call_arg_expr(kn, 1), ir_method_call_arg_expr(kn, 2), 0)
             if kn.children.len() == 3 and ir_plain_method_name(kn.value) == "slice":
                 recv_type := ir_method_receiver_type(kn)
@@ -213,7 +214,7 @@ fn ir_match_fused_map_key(key_idx: Int, is_bytes_map: Bool) -> IrFusedMapKey:
                     return IrFusedMapKey("bkey_slice", kn.children[0], ir_method_call_arg_expr(kn, 0), ir_method_call_arg_expr(kn, 1), 0)
         elif kn.kind == "call" and kn.children.len() == 4:
             callee := ir_resolve_static_callee(kn.children[0])
-            is_std := callee.imported and callee.name == "std_bytes_slice"
+            is_std := callee.imported and callee.name == "std$bytes$slice"
             is_raw := not callee.imported and (callee.name == "bytes_slice" or callee.name == "pith_bytes_slice") and not ir_callee_runs_user_code(kn.children[0])
             if is_std or is_raw:
                 return IrFusedMapKey("bkey_slice", ir_call_arg_expr_index(kn.children[1]), ir_call_arg_expr_index(kn.children[2]), ir_call_arg_expr_index(kn.children[3]), 0)
@@ -602,7 +603,7 @@ fn ir_emit_list_reduce_call(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
 fn ir_emit_list_reduce_lowering(idx: Int, list_idx: Int, init_idx: Int, reducer_idx: Int, hooks: IrEmitHooks) -> Int:
     # the initial value runs after the list is read, so one that can drop the
     # list (`o.items.reduce(reset(o), f)`) needs the walked copy too
-    may_drop := ir_higher_order_fn_may_drop(reducer_idx) or not ir_subtree_keeps_storage(init_idx, -1, -1)
+    may_drop := ir_higher_order_fn_may_drop(reducer_idx) or not ir_subtree_keeps_storage(init_idx, none)
     list_r := ir_higher_order_walk_list(list_idx, hooks.emit_expr(list_idx), may_drop)
     list_inflight := ir_higher_order_walk_list_owned(list_idx, may_drop)
     if list_inflight:
@@ -694,28 +695,16 @@ fn ir_emit_list_index_search(node: Node, obj_type: String, hooks: IrEmitHooks) -
     list_r := hooks.emit_expr(list_idx)
     # a list read out of storage has to outlive a target that can drop it:
     # `o.items.contains(rename(o))` scanned a freed list
-    list_pin := ir_pin_inflight(list_idx, list_r, not ir_subtree_keeps_storage(target_idx, -1, -1))
+    list_pin := ir_pin_inflight(list_idx, list_r, not ir_subtree_keeps_storage(target_idx, none))
     target_r := ir_emit_call_arg_with(target_idx, hooks)
     mut elem_kind := ir_list_element_kind(list_idx)
     if obj_type == "list_string":
         elem_kind = "string"
 
     out_r := ir_emit_list_index_search_loop(list_r, target_r, ir_retkind(elem_kind), ir_list_element_tid(list_idx), ir_temp_name("__list_index_result"), ir_temp_name("__list_index_i"))
-    # a fresh shell dies with the scan: a widened one owns its payload through
-    # the destructor ir_emit_value_for_target attached, a `none` holds
-    # nothing, and a call-produced one (`xs.contains(maybe(i))`) owns or
-    # borrows its payload exactly as it would in any other argument position,
-    # so releasing the shell is the whole of it in every case.
-    if ir_expr_is_fresh_optional_shell(target_idx):
-        ir_rc_release_reg(target_r, "tuple")
-    else:
-        # a plain fresh target dies with the scan, exactly as it would with the
-        # call it would otherwise have fed: the loop only reads it. this used to
-        # be unreachable, because a search compared pointers and a fresh operand
-        # could never match; comparing structurally made `xs.contains(a + b)`
-        # and `bs.contains(bytes.from_string_utf8(s))` worth writing, and every
-        # one of them stranded its operand.
-        ir_release_owned_operand(target_idx, target_r, ir_infer_type(target_idx))
+    # a fresh target dies with the scan, exactly as it would with the call it
+    # would otherwise have fed: the loop only reads it.
+    ir_release_fresh_arg(target_idx, target_r)
     # the list dies with the scan too when nothing else holds it: a literal
     # (`["a", "b"].contains(x)`) or a call result. a borrowed list is left
     # alone. the scan returns an index, never an element, so nothing it hands
@@ -1010,15 +999,14 @@ fn ir_emit_extern_call(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
     decl_idx := called_declaration(idx)
     if decl_idx < 0:
         return -1
-    decl := get_node(decl_idx)
-    if extern_library(decl) == "":
+    if extern_library(get_node(decl_idx)) == "":
         return -1
     mut arg_pins: List[String] := []
     arg_regs := ir_collect_call_arg_regs(node, 1, [], true, arg_pins, hooks)
     mut types: List[Int] := []
     for _, i in arg_regs:
         types.push(c_get_expr_type(ir_call_arg_expr_index(node.children[i + 1])))
-    r := ir_emit_c_call(decl, types, arg_regs, c_get_expr_type(idx))
+    r := ir_emit_c_call(decl_idx, types, arg_regs, c_get_expr_type(idx))
     ir_release_owned_args(node, 1, arg_regs)
     ir_unpin_args(arg_regs, arg_pins)
     return r

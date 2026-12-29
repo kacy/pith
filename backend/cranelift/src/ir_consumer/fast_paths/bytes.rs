@@ -1,9 +1,8 @@
 //! Inline fast paths for `Bytes` indexing, header fields, and word reads.
 
 use super::cfg::{
-    brif_with_i64_arg, brif_with_two_i64_args, exit_unless, finish_strict_fast_path,
-    handle_is_addressable, join_with_fallback_call, jump_with_i64_arg, sentinel_addr,
-    strict_path_blocks, strict_path_blocks_1,
+    brif_with_two_i64_args, exit_unless, finish_strict_fast_path, handle_is_addressable,
+    join_with_fallback_call, jump_with_i64_arg, sentinel_addr, strict_path_blocks,
 };
 use crate::ir_consumer::arith::iconst_of;
 use crate::ir_consumer::post_passes::loop_hoist;
@@ -29,6 +28,8 @@ const ELEM_LE_FLAGS: MemFlags = ELEM_FLAGS.with_endianness(Endianness::Little);
 /// guaranteed-readable stand-in for invalid handles so the loads carry
 /// `loop_hoist::HEADER_FLAGS` (`notrap + can_move + AliasRegion::Table`) without
 /// ever touching `.text` or reading past `magic` on non-`PithBytes` pointers.
+/// `loop_hoist` and `handle_checks` match this form. `loop_hoist` takes any read through
+/// `magic_base` for one of the magic word, so the fields have to go through `safe_base`.
 fn bytes_header(
     codegen: &mut CodeGen,
     builder: &mut FunctionBuilder<'_>,
@@ -116,6 +117,7 @@ pub(super) fn inline_bytes_get_strict(
 }
 
 /// Inline `bytes.len()` or `pith_bytes_data_ptr()` via the hoistable `Bytes` header read.
+/// Both are 0 for an invalid handle, which is what the sentinel has.
 pub(super) fn inline_bytes_field(
     codegen: &mut CodeGen,
     builder: &mut FunctionBuilder<'_>,
@@ -123,20 +125,13 @@ pub(super) fn inline_bytes_field(
     sentinel_data: DataId,
     bytes: Value,
     want_len: bool,
-    fallback: FuncRef,
 ) -> Value {
-    let (done, slow) = strict_path_blocks_1(builder);
-    let (valid, len, data_ptr) =
-        bytes_header(codegen, builder, data_gv_cache, sentinel_data, bytes);
-    let invalid = builder.ins().icmp_imm(IntCC::Equal, valid, 0);
-    let fast = builder.create_block();
-    brif_with_i64_arg(builder, invalid, slow, bytes, fast);
-
-    builder.switch_to_block(fast);
-    jump_with_i64_arg(builder, done, if want_len { len } else { data_ptr });
-
-    let handle = builder.block_params(slow)[0];
-    join_with_fallback_call(builder, slow, done, fallback, &[handle])
+    let (_, len, data_ptr) = bytes_header(codegen, builder, data_gv_cache, sentinel_data, bytes);
+    if want_len {
+        len
+    } else {
+        data_ptr
+    }
 }
 
 /// Inline `bytes.read_word` for the common case (`count` in `1..=8` with
@@ -290,6 +285,20 @@ pub(super) fn inline_bytes_mask_eq16(
         &[bytes, off, byte],
         |b, chunk| cmp_chunk_byte(b, chunk, IntCC::Equal, byte),
     )
+}
+
+/// Inline `pith_mask_eq16(start, byte)`: the same for 16 bytes at an address.
+pub(super) fn inline_mask_eq16(
+    builder: &mut FunctionBuilder<'_>,
+    start: Value,
+    byte: Value,
+) -> Value {
+    let flags = MemFlags::new()
+        .with_notrap()
+        .with_endianness(Endianness::Little);
+    let chunk = builder.ins().load(types::I8X16, flags, start, 0);
+    let equal = cmp_chunk_byte(builder, chunk, IntCC::Equal, byte);
+    builder.ins().vhigh_bits(types::I64, equal)
 }
 
 /// Inline `bytes_mask_any4_16(bytes, off, b0, b1, b2, b3)`: 16-byte unaligned

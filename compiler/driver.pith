@@ -1300,8 +1300,12 @@ fn modules_for(source: String) -> String:
     return modules.sort().join(" ")
 
 test "a program gets the modules of the builtins that it calls, however it writes the calls":
-    for lines in ["s: Set [Int] := \{\}", "s := \{1, 2\}", "s := \{\}\n    s.add(1)", "s := \{\}\n    print(\"\{s. contains(1)\}\")"]:
-        assert_eq(modules_for("fn main():\n    {lines}\n"), "sets")
+    # an empty `{}` is a map until the checker knows better
+    for lines in ["s: Set [Int] := \{\}", "s := \{\}\n    s.add(1)", "s := \{\}\n    print(\"\{s. contains(1)\}\")"]:
+        assert_eq(modules_for("fn main():\n    {lines}\n"), "maps sets")
+    for lines in ["m := \{\}", "m := \{1: 2\}", "f := fn(m: Map [Int, Int]) => 1"]:
+        assert_eq(modules_for("fn main():\n    {lines}\n"), "maps")
+    assert_eq(modules_for("fn main():\n    s := \{1, 2\}\n"), "sets")
     assert_eq(modules_for("type Names = Set[String]\n"), "sets")
     assert_eq(modules_for("fn f(s: Set # of\n  [Int]):\n    print(\"\")\n"), "sets")
     for lines in ["print(\"a\". trim())", "print((\"a\"\n    .trim()))", "f := \"a\".trim", "print(\"\{4:>10\}\")"]:
@@ -1310,4 +1314,4 @@ test "a program gets the modules of the builtins that it calls, however it write
 
 test "a name in a comment or a text is no call":
     assert_eq(modules_for("# a Set[Int], or read_file\nfn main():\n    print(\"Set[Int] assert\")\n"), "")
-    assert_eq(modules_for("fn main():\n    m := \{\}\n    m[1] = 2\n    Sum(1).add(2)\n"), "")
+    assert_eq(modules_for("fn main():\n    xs := [1]\n    xs[0] = 2\n    Sum(1).add(2)\n"), "")

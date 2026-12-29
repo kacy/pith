@@ -1,0 +1,79 @@
+# a value read from another module's global stays alive while the global gets a new
+# one, whichever of its names the read and the assignment use.
+import module_global_store
+import module_global_store as store
+from module_global_store import label, maybe, shape, config, trail, note as remark
+
+fn renamed(n: Int) -> String:
+    store.label = "label {n}"
+    remark = "note {n}"
+    return "renamed {n}"
+
+fn join(a: String, b: String) -> String:
+    return "{a}, {b}"
+
+fn strings():
+    label = "first {1}"
+    a := label
+    store.label = "second {2}"
+    b := store.label
+    label = "third {3}"
+    print("{a} {b} {label}")
+    print(join(label, renamed(4)))
+    print(join(store.label, renamed(5)))
+    print(label + renamed(6) + store.label)
+    store.note = "note {7}"
+    print(join(remark, renamed(8)))
+    print(join(store.note, renamed(9)))
+    store.label = label
+    label = module_global_store.label
+    print("{label} {store.note}")
+
+fn walk():
+    store.trail = ["a{1}", "b{2}", "c{3}"]
+    for step in trail:
+        store.trail = [step + "!"]
+        print(step)
+    first := trail[0]
+    module_global_store.trail = []
+    print("{first} {store.trail.len()}")
+    store.names = {"k{1}": "v{1}"}
+    for key, value in store.names:
+        module_global_store.names = {}
+        print("{key}={value}")
+
+fn payloads():
+    store.shape = store.Shape.Line("line {1}")
+    match shape:
+        store.Shape.Line(text) =>
+            store.shape = store.Shape.Dot
+            print(text)
+        store.Shape.Dot => print("dot")
+    store.maybe = "maybe {1}"
+    if let text = maybe:
+        store.maybe = none
+        print("{text} {maybe.unwrap_or("none")}")
+    store.config = store.Config(1, "host {1}")
+    old := config
+    host := store.config.host
+    store.config = store.Config(2, "host {2}")
+    print("{old.host} {host} {config.host}")
+    store.pair = (1, "pair {1}")
+    (number, text) := store.pair
+    module_global_store.pair = (2, "pair {2}")
+    print("{number} {text} {store.pair.1}")
+
+fn functions():
+    word := "w{1}"
+    store.change = fn(n: Int) => n + word.len()
+    old := store.change
+    store.change = fn(n: Int):
+        store.change = fn(m: Int) => m * 100
+        return n + word.len() * 10
+    print("{old(1)} {store.change(1)} {store.change(1)}")
+
+fn main():
+    strings()
+    walk()
+    payloads()
+    functions()

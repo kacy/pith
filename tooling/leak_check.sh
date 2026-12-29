@@ -371,6 +371,8 @@ cases=(
   tests/leaks/leak_whole_files
   tests/leaks/leak_directories
   tests/leaks/leak_processes
+  tests/leaks/leak_sockets
+  "tests/leaks/leak_sockets PITH_GREEN=0"
   tests/leaks/leak_element_of_temporary
 )
 

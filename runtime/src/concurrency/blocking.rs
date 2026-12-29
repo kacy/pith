@@ -30,9 +30,9 @@
 //!
 //! ## one implementation, one pool per kind of work
 //!
-//! `Pool` is a type, not a singleton. dns and file i/o each hold their own
-//! static, so a multi-megabyte file write cannot queue behind four slow
-//! hostname lookups (or the reverse) while both still share this one park/wake
+//! `Pool` is a type, not a singleton. blocking c calls (`c_call`) and errands
+//! (`errand`) each hold their own static, so that errands which wait for a slow
+//! disk can't keep a c call in the queue, while both share this one park/wake
 //! implementation.
 
 use crate::concurrency::green;
@@ -475,10 +475,6 @@ pub(crate) struct Pool {
 }
 
 impl Pool {
-    pub(crate) const fn new(name: &'static str, max_threads: usize) -> Self {
-        Self::sharded(name, 1, max_threads)
-    }
-
     /// create a pool split into `num_shards` independent queues (clamped to
     /// `1..=MAX_SHARDS`), each lazily growing up to `max_threads_per_shard`.
     pub(crate) const fn sharded(
@@ -599,7 +595,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
-    static TEST_POOL: Pool = Pool::new("pith-blocking-test", 4);
+    static TEST_POOL: Pool = Pool::sharded("pith-blocking-test", 1, 4);
 
     /// submit one job from a plain test thread and wait for its result.
     ///
@@ -692,7 +688,7 @@ mod tests {
 
     #[test]
     fn a_job_that_never_ends_holds_up_no_other() {
-        static POOL: Pool = Pool::new("pith-stuck-test", 2);
+        static POOL: Pool = Pool::sharded("pith-stuck-test", 1, 2);
         let submit = |job: Job| assert!(POOL.submit(0, job).is_ok());
         // leave one thread asleep, so both jobs below find it idle.
         submit(Box::new(|| {}));

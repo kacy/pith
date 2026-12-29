@@ -1,0 +1,200 @@
+# std.runtime.handle: files that tasks share and wait for, which are sockets and pipes.
+#
+# a program has a number for one that is never given to another file, so a task that still
+# uses it after a close gets an error. a call on the file never waits in the system. a task
+# that has to wait lets others run on its thread, until the file is ready, a limit is
+# reached, or another task closes it.
+
+import std.bytes as bytes
+import std.c as c
+import std.runtime.fd as fd
+
+extern "c":
+    fn read(file: Int32, into: Pointer, count: Int) -> Int
+    fn recv(file: Int32, into: Pointer, count: Int, flags: Int32) -> Int
+    fn send(file: Int32, source: Pointer, count: Int, flags: Int32) -> Int
+    fn write(file: Int32, source: Pointer, count: Int) -> Int
+
+extern "pith":
+    fn pith_handle_hold(handle: Int) -> Int
+    fn pith_handle_release(handle: Int) -> Int
+    fn pith_handle_wait(handle: Int, to_read: Int, timeout_ms: Int) -> Int
+    fn pith_handle_ready(handle: Int, to_read: Int, timeout_ms: Int) -> Int
+    fn pith_handle_close(handle: Int) -> Int
+    fn pith_handle_shut_down(handle: Int) -> Int
+    fn pith_handle_limit(handle: Int, which: Int) -> Int
+    fn pith_handle_set_limit(handle: Int, which: Int, value: Int)
+
+## what a handle is for. sockets have system calls of their own, which are a little faster and
+## refuse everything else.
+pub enum Kind:
+    Socket
+    Pipe
+
+## why a call fails on a handle that is closed, or that another task closes meanwhile.
+pub CLOSED := "it is closed"
+
+## why a call fails that reaches one of its limits.
+pub TIMED_OUT := "it timed out"
+
+# what a wait returns when the time was up first
+TIME_UP := 0
+
+## the limits of a handle, in nanoseconds, where 0 is none: how long one read may wait, ...
+pub READ_TIMEOUT := 0
+## ... until when reads may wait, by the clock of `time_nanos`, ...
+pub READ_DEADLINE := 1
+## ... and until when writes may.
+pub WRITE_DEADLINE := 2
+
+NANOS_PER_MS := 1000000
+
+# the longest limit, in milliseconds. it's 24 days, and leaves room to count with
+LONGEST_MS := 2147483647
+
+# instead of the time when a call must end: it hasn't waited yet, so nobody has asked
+NOT_KNOWN := -1
+# ... or it can wait for as long as it takes
+NEVER := 0
+
+# instead of an error code: the handle was closed during the call
+WAS_CLOSED := -1
+
+## the number behind a handle, which stays the file's until `release`.
+pub fn hold(handle: Int) -> Int!:
+    number := unsafe pith_handle_hold(handle)
+    if number < 0:
+        fail CLOSED
+    return number
+
+## end a hold after a system call that returned `result`. returns 0, or the code of what
+## went wrong, for `failure` and `wait_after`.
+pub fn release(handle: Int, result: Int) -> Int:
+    code := if result < 0: c.errno() else: 0
+    is_open := unsafe pith_handle_release(handle) != 0
+    # a close ends the stream, which looks as if the other end had done it
+    return if is_open or result > 0: code else: WAS_CLOSED
+
+## what a code from `release` means.
+pub fn failure(code: Int) -> String:
+    return if code == WAS_CLOSED: CLOSED else: fd.error_text(code)
+
+fn side(to_read: Bool) -> Int:
+    return if to_read: 1 else: 0
+
+## wait until a read or a write returns at once, but for at most `most_ms`, or for as long
+## as it takes when that is negative. returns 1 then, 0 when the time is up, and -1 when the
+## handle is closed.
+pub fn ready(handle: Int, to_read: Bool, most_ms: Int) -> Int:
+    return unsafe pith_handle_ready(handle, side(to_read), most_ms)
+
+## wait until a call that just found the file not to be ready can go on, or for at most
+## `most_ms`. returns what `ready` does.
+pub fn wait(handle: Int, to_read: Bool, most_ms: Int) -> Int:
+    return unsafe pith_handle_wait(handle, side(to_read), most_ms)
+
+# when a call that waits now must end by the limits of the handle, or `NEVER`
+fn end_by_limits(handle: Int, to_read: Bool) -> Int:
+    deadline := unsafe pith_handle_limit(handle, if to_read: READ_DEADLINE else: WRITE_DEADLINE)
+    most := if to_read: unsafe pith_handle_limit(handle, READ_TIMEOUT) else: 0
+    if most == 0:
+        return deadline
+    end := time_nanos() + most
+    return if deadline == NEVER: end else: min(end, deadline)
+
+# wait until a call that ended with this code can go on. it has to end at `end`, and this
+# returns when the next wait has to: a call that waits again gets what is left of its time.
+# fails when the call can't go on.
+fn wait_after(handle: Int, code: Int, to_read: Bool, end: Int) -> Int!:
+    if code == fd.EINTR:
+        return end
+    if not fd.is_not_ready(code):
+        fail failure(code)
+    limit := if end == NOT_KNOWN: end_by_limits(handle, to_read) else: end
+    # rounded up, since a wait of 0 ms would be none
+    left_ms := if limit == NEVER: -1 else: max(limit - time_nanos() + NANOS_PER_MS - 1, 0) / NANOS_PER_MS
+    waited := if left_ms == 0: TIME_UP else: wait(handle, to_read, left_ms)
+    if waited < 0:
+        fail CLOSED
+    if waited == TIME_UP:
+        fail TIMED_OUT
+    return limit
+
+## read some of what there is, but at most `count` bytes, or none once the other end is
+## closed and everything has been read.
+pub fn read_some(handle: Int, kind: Kind, count: Int) -> Bytes!:
+    mut code := 0
+    mut end := NOT_KNOWN
+    while true:
+        if code != 0:
+            # the buffer of the last round is gone by now, so an idle connection has none
+            end = wait_after(handle, code, true, end)!
+        data := bytes.buffer()
+        code = read_once(handle, kind, data, count)!
+        if code == 0:
+            # a small buffer goes back to where it came from, and leaves a copy that is no
+            # larger than it must be
+            return if count > fd.DEFAULT_CHUNK: data.take_bytes() else: data.bytes()
+    return bytes.empty()
+
+# add to a buffer what one system call reads. returns what `release` does
+fn read_once(handle: Int, kind: Kind, buffer: bytes.ByteBuffer, count: Int) -> Int!:
+    room := unsafe buffer.room(count)
+    if room.is_null():
+        fail "out of memory"
+    number := Int32(hold(handle)!)
+    got := unsafe if kind == Kind.Socket: recv(number, room, count, 0) else: read(number, room, count)
+    code := release(handle, got)
+    if code == 0:
+        unsafe buffer.grew(got)
+    return code
+
+## read until the other end is closed, and at most `step` bytes at once.
+pub fn read_rest(handle: Int, kind: Kind, step: Int) -> Bytes!:
+    data := bytes.buffer()
+    mut end := NOT_KNOWN
+    while true:
+        before := data.len()
+        code := read_once(handle, kind, data, step)!
+        if code != 0:
+            end = wait_after(handle, code, true, end)!
+        elif data.len() == before:
+            return data.take_bytes()
+        else:
+            end = NOT_KNOWN
+    return bytes.empty()
+
+## write some of the `count` bytes at an address, which must be readable. returns how many.
+pub unsafe fn write_some(handle: Int, kind: Kind, start: Pointer, count: Int) -> Int!:
+    mut end := NOT_KNOWN
+    while true:
+        number := Int32(hold(handle)!)
+        mut wrote := 0
+        if count > 0:
+            wrote = if kind == Kind.Socket: send(number, start, count, 0) else: write(number, start, count)
+        code := release(handle, wrote)
+        if code == 0:
+            return wrote
+        end = wait_after(handle, code, false, end)!
+    return 0
+
+## close a handle, which ends the calls that wait for it. returns false when it was closed
+## already.
+pub fn close(handle: Int) -> Bool:
+    return unsafe pith_handle_close(handle) != 0
+
+## shut a socket down in both directions, without closing it: the calls that wait for it
+## end, and so does the stream for the other end. returns false when it is closed or the
+## system refuses.
+pub fn shut_down(handle: Int) -> Bool:
+    return unsafe pith_handle_shut_down(handle) != 0
+
+## change one of the limits of a handle: `ms` milliseconds, or none when that isn't
+## positive. a deadline counts from now.
+pub fn set_limit(handle: Int, which: Int, ms: Int):
+    mut limit := 0
+    if ms > 0:
+        limit = min(ms, LONGEST_MS) * NANOS_PER_MS
+        if which != READ_TIMEOUT:
+            limit += time_nanos()
+    unsafe pith_handle_set_limit(handle, which, limit)

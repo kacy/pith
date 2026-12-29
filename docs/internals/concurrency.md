@@ -183,20 +183,19 @@ another connection while the call is in flight.
 
 That makes closing from another task safe. `tcp.close` on a handle nobody is
 inside on closes the descriptor at once. On one with a call still inside, it
-marks the handle dead, shuts the socket down in both directions so a call
-blocked in the kernel returns, wakes every task parked on it in the reactor,
-and leaves the `close(2)` itself to the last call out. The interrupted call
+marks the handle dead, shuts the socket down in both directions, wakes every
+task and thread that waits for it, and leaves the `close(2)` itself to the last
+call out. The interrupted call
 reports an error on both backends, whether it was a read, a write, an accept
 on a listener, or a `wait_readable`, and every call after it fails the same
 way. A second `close` of the same handle is a no-op. A number the kernel
 reissues arrives as a different handle, so a closed `Int` kept around by
 mistake can never name the connection that took its number.
 
-The one thing a close cannot hurry is a read on a child's pipe blocked in
-the kernel under `PITH_GREEN=0`. A pipe has no `shutdown`, so that read
-returns when the child writes or exits, and the descriptor is closed then;
-the green backend wakes it through the reactor immediately. Either way, the
-handle is dead to every other call from the moment of the close.
+Under `PITH_GREEN=0` a waiting thread sleeps in `poll`. For a socket on Linux,
+the shutdown ends that. A pipe has no shutdown, and macOS refuses one on a
+listener, so there the thread also waits for a descriptor of its own, which the
+close writes to.
 
 The `tcp_shutdown` builtin is still the way to stop a loop without taking
 its socket away: the accept loop or reader keeps its handle, sees its call
@@ -582,29 +581,27 @@ task is safe because the runtime is built so that a suspended task carries
 nothing tied to the thread it parked on (`make check-tls-barriers` checks this
 on every build).
 
-A read deadline survives that translation. `tcp.set_timeout` stores the deadline
-on the socket itself, and the reactor wait is bounded by it: a read that reaches
-the deadline with nothing to show for it fails, which is exactly what happens on
-OS threads, where the kernel enforces the same stored value on the blocking read.
-That is what stops a client that connects and never speaks from holding a task
-forever, and every server-side bound in the stdlib rests on it:
-`std.web`'s connection timeout, the HTTP/2 server's, the TLS handshake deadline,
-and `std.prometheus`'s scrape timeout. A socket with no deadline set, which is
-most of them, waits indefinitely as it always has, and a child process's pipe
-has no such deadline to set at all.
+A wait can have a limit. `tcp.set_timeout` keeps one with the handle, and
+`std.runtime.handle` passes what is left of it to each wait, so a read that has
+nothing by then fails, on both backends. That stops a client that connects and
+never speaks from holding a task forever, and every server-side bound in the
+stdlib rests on it: `std.web`'s connection timeout, the HTTP/2 server's, the TLS
+handshake deadline, and `std.prometheus`'s scrape timeout. A socket without a
+limit, which is most of them, waits for as long as it takes. So does a child
+process's pipe, where a context can end a read.
 
-Name resolution and file I/O get there by a different route. `getaddrinfo` is
+Looking up a host and file I/O get there by a different route. `getaddrinfo` is
 synchronous and there is nothing to poll, and a regular file is always reported
 ready by `epoll` and `kqueue` however slow the disk behind it is, so neither can
-yield to the reactor directly. Instead the call goes to a small pool of ordinary
-blocking threads (started on demand: a 32-thread pool for DNS lookups, and a
-pool for files with 16 queues, so concurrent walks and reads scale without queue
-contention) and the task parks until a pool thread answers. A file queue starts
-with one thread and adds another, up to 16, whenever every thread it has is busy
-or already has a job waiting, so a read of a named pipe or of a hung mount
-doesn't hold up the reads queued behind it. The worker stays free for the whole
-call, so a dial no longer has a blocking step sitting in front of its
-non-blocking one, and a task that writes a log line no longer stops every other
+yield to the reactor directly. Instead the call goes to a pool of ordinary
+threads, started on demand (one pool for `blocking` C calls, which looking up a
+host is, and one for file work that makes many calls, each with 16 queues so
+that concurrent work scales without contention), and the task parks until a pool
+thread answers. A queue starts with one thread and adds another whenever every
+thread it has is busy or already has a job waiting, up to 64 for C calls and 16
+for file work. So a slow name server or a read of a hung mount doesn't hold up
+the calls queued behind it. The worker stays free for the whole call, so a dial
+has no blocking step, and a task that writes a log line doesn't stop every other
 task on its worker. Password hashing needs none of this: `std.crypto.argon2` is
 Pith code, so its loops are preempted like any others. `std.crypto.password`
 lets four hashes run at once, which bounds the memory they hold.
@@ -627,6 +624,11 @@ end. A program that fills one pipe while nothing reads it stops, so a second tas
 reads the errors while the caller reads the output. No thread is held while they
 wait. All of this is Pith code, in `std/runtime/process.pith` and
 `std/runtime/pipe.pith`.
+
+Sockets and pipes share `std/runtime/handle.pith`: reading, writing, waiting and
+time limits. `std/runtime/socket.pith` has what only sockets need, which is
+connecting, listening and accepting. The runtime keeps the table of handles, the
+reactor, and the few calls that need the system's headers (`runtime/src/network.rs`).
 
 A task waits a few microseconds on-CPU before it actually parks. A read the page
 cache answers comes back faster than the two thread wakeups a park costs, so

@@ -1,0 +1,68 @@
+# sockets opened, used and closed in a loop, in a task and in the main thread, with the calls
+# that fail. most connections go over a path, since a closed tcp connection keeps its port for
+# a minute.
+
+import leakprobe as probe
+import std.bytes as bytes
+import std.fs as fs
+import std.net.tcp as tcp
+
+PORT := 21411
+
+fn failed[T](result: T!) -> Int:
+    return if result.is_ok: 0 else: result.err.len()
+
+# send something through a new connection, and use both ends after their close
+fn talk(ours: Int, theirs: Int, i: Int) -> Int!:
+    tcp_set_read_deadline(ours, 1000)
+    tcp_set_timeout(ours, 1000)
+    mut sum := tcp_write(ours, "text {i}")! + tcp_read(theirs, 64)!.len()
+    sum += tcp_write_bytes(theirs, bytes.from_string_utf8("answer {i}"))! + tcp_read_bytes(ours, 64)!.len()
+    sum += tcp_peer_address(ours).len() + tcp_wait_writable(ours, 0)
+    tcp_close(theirs)
+    sum += tcp_read(ours, 64)!.len() + tcp_shutdown(ours)
+    tcp_close(ours)
+    return sum + failed(tcp_read(ours, 64)) + failed(tcp_write(theirs, "late"))
+
+fn over_a_path(listener: Int, path: String, i: Int) -> Int!:
+    ours := unix_connect(path)!
+    return talk(ours, unix_accept(listener)!, i)
+
+fn over_tcp(i: Int) -> Int!:
+    listener := tcp.listen("127.0.0.1", PORT)!
+    ours := tcp.connect("127.0.0.1", PORT)!
+    theirs := tcp.accept(listener)!
+    tcp_set_read_deadline(ours, 1)
+    late := failed(tcp_read(ours, 64))
+    tcp_close(listener)
+    return late + talk(ours, theirs, i)! + failed(tcp.accept(listener))
+
+fn refused(i: Int) -> Int:
+    mut sum := failed(unix_connect("/no/such/path/{i}")) + failed(unix_listen("/no/such/path/{i}"))
+    sum += failed(tcp.connect("127.0.0.1", 65536 + i)) + failed(tcp.connect("127.0.0.1", 1))
+    return sum + dns_resolve("127.0.0.1").unwrap_or("").len()
+
+fn nothing() -> Int:
+    return 0
+
+fn run_all() -> Int!:
+    dir := fs.make_temp_dir("pith-leak-sockets")!
+    path := "{dir}/s"
+    listener := unix_listen(path)!
+    # the table of tasks grows for the first forty thousand or so, and then no more
+    mut sum := 0
+    for _ in 0..60000:
+        sum += await spawn nothing()
+    for i in 0..probe.rounds() / 10:
+        sum += over_a_path(listener, path, i)! + refused(i)
+        if i % 10 == 0:
+            sum += (await spawn over_a_path(listener, path, i))!
+        if i % 100 == 0:
+            sum += over_tcp(i)! + (await spawn over_tcp(i))!
+    tcp_close(listener)
+    fs.remove_all(dir)
+    return sum
+
+fn main():
+    done := run_all()
+    print(if done.is_ok: "{probe.peak_kb()}" else: done.err)

@@ -528,9 +528,6 @@ other tasks on its thread.
 You're unlikely to need `PITH_GREEN=0`. Reach for it if a slow network mount is
 stalling your tasks.
 
-**Note:** with `PITH_GREEN=0`, closing a child process's pipe doesn't wake a task that's
-already blocked reading it. That read returns when the child writes or exits.
-
 ## Related reading
 
 - [Tasks and channels](book/tasks.md) and [Sharing without races](book/sharing.md):

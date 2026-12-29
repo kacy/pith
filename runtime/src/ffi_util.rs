@@ -163,68 +163,6 @@ pub fn write_result(builtin: &str, outcome: Result<usize, String>) -> ResultPair
     }
 }
 
-/// The result of a builtin that works on something the caller named: a path, an
-/// address, a program. A failure reads `"<builtin> failed: <name>: <reason>"`,
-/// so it says which one it was.
-pub fn named_result(builtin: &str, name: &str, outcome: Result<i64, String>) -> ResultPair {
-    match outcome {
-        Ok(value) => result_ok(value),
-        Err(reason) => {
-            let name = if name.is_empty() { "\"\"" } else { name };
-            result_err(format!("{builtin} failed: {name}: {reason}").as_bytes())
-        }
-    }
-}
-
-/// Borrow the path or host name a builtin was given, run `f` on it, and pack the outcome as
-/// [`named_result`] does.
-///
-/// # Safety
-/// `path` must be null or a valid null-terminated C string for the duration of `f`.
-pub unsafe fn path_result(
-    builtin: &str,
-    path: *const i8,
-    f: impl FnOnce(&str) -> Result<i64, String>,
-) -> ResultPair {
-    // SAFETY: Preconditions forwarded from caller.
-    unsafe { with_cstr_str(path, |text| named_result(builtin, text, f(text))) }
-        .unwrap_or_else(|| result_err(format!("{builtin} failed: the name is not valid UTF-8").as_bytes()))
-}
-
-/// Borrow a C string's raw bytes, run a write operation `f`, and pack the
-/// outcome as a [`ResultPair`].
-///
-/// # Safety
-/// `data` must be null or a valid null-terminated C string for the duration of `f`.
-#[inline]
-pub unsafe fn write_cstr_result(
-    builtin: &str,
-    data: *const i8,
-    f: impl FnOnce(&[u8]) -> Result<usize, String>,
-) -> ResultPair {
-    // SAFETY: Preconditions forwarded from caller.
-    let outcome = unsafe { with_cstr_bytes(data, f) }
-        .unwrap_or_else(|| Err("invalid string".to_string()));
-    write_result(builtin, outcome)
-}
-
-/// Borrow a `Bytes` handle's slice, run a write operation `f`, and pack the
-/// outcome as a [`ResultPair`].
-///
-/// # Safety
-/// `data` is validated by [`crate::bytes::with_bytes`] before borrowing its slice.
-#[inline]
-pub unsafe fn write_bytes_result(
-    builtin: &str,
-    data: i64,
-    f: impl FnOnce(&[u8]) -> Result<usize, String>,
-) -> ResultPair {
-    // SAFETY: `with_bytes` validates `data` before borrowing its slice.
-    let outcome = unsafe { crate::bytes::with_bytes(data, f) }
-        .unwrap_or_else(|| Err("invalid bytes value".to_string()));
-    write_result(builtin, outcome)
-}
-
 /// Read a result back for a test: the ok payload, or the error text. The
 /// error string is released here, as the compiled caller releases it.
 ///

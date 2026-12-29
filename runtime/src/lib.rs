@@ -151,7 +151,6 @@ mod loom_models;
 
 // Companion module aliases kept for clean intra-crate paths.
 pub use concurrency::blocking;
-pub use network::dns;
 pub use strings::substring;
 
 // Crate-root FFI re-exports used by codegen, tests, and fuzz targets.
@@ -177,6 +176,4 @@ pub use runtime_core::*;
 pub use strings::*;
 pub use test_harness::*;
 
-pub(crate) use runtime_core::{
-    pith_copy_bytes_to_cstring, pith_cstring_empty, pith_strdup_string,
-};
+pub(crate) use runtime_core::{pith_copy_bytes_to_cstring, pith_cstring_empty};

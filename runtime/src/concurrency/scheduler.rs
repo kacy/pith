@@ -32,7 +32,7 @@ pub(crate) enum Backend {
 /// The backend used when `PITH_GREEN` says nothing.
 ///
 /// Linux (epoll) and macOS/BSDs (kqueue) get green: the reactor in `netpoll`
-/// yields socket/pipe/timer waits, and DNS resolution runs on a blocking pool,
+/// yields socket/pipe/timer waits, and looking up a host runs on a blocking pool,
 /// so the operations that used to hold a worker for an unbounded time no longer
 /// do. Other platforms compile `netpoll_fallback`, which has no reactor at all,
 /// so green there would turn every socket wait into a stalled worker.

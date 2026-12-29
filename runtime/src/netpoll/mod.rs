@@ -65,9 +65,8 @@
 //! - `fds`: each fd in this poller's epoll set, with the readiness bits that
 //!   edges left behind while nobody waited. an fd closed without `on_close`
 //!   would leave a stale entry here, and a new fd that reused its number would
-//!   never be added to the set, so every path that closes an fd a task may have
-//!   waited on calls `on_close` first (`fd_handle::finish_close`,
-//!   `network::close_raw`, the pidfd wait in `process`).
+//!   never be added to the set, so every fd that a task may wait on is a handle,
+//!   and `fd_handle::finish_close` calls `on_close` before it closes one.
 //! - `deadlines`: a min-heap of timestamped entries for waits that carry a
 //!   finite timeout. a parking worker caps its `epoll_wait` timeout at the nearest
 //!   deadline and, on expiry, wakes the task with a timeout result. an entry

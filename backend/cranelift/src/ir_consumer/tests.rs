@@ -365,14 +365,14 @@ fn count_calls_on_null_and_literals_are_noops() {
 
 #[test]
 fn rcall_reaches_a_runtime_pair_builtin() {
-    // tcp_connect and parse_float return their (is_ok, payload) pair in two
-    // registers; rcall resolves them from the runtime table, the float
-    // payload arriving as bits in an integer word.
+    // both functions return their (is_ok, payload) pair in two registers;
+    // rcall resolves them from the runtime table, the float payload arriving
+    // as bits in an integer word.
     let ir = "string 0 \"12\"\n\
               func main 0 int\n\
               strref 1 0\n\
-              iconst 6 80\n\
-              rcall 2 3 tcp_connect int 2 1 6\n\
+              iconst 6 0\n\
+              rcall 2 3 byte_buffer_write_string_utf8 int 2 6 1\n\
               rcall 4 5 parse_float float 1 1\n\
               ret 3\n\
               endfunc\n";

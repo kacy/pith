@@ -1,21 +1,13 @@
-# a read deadline has to mean the same thing on both backends.
+# a read timeout has to mean the same thing on both backends: a green task waits in the
+# reactor, and a thread in `poll`. it was once missing from the first, so a client that
+# connected and said nothing kept a task forever.
 #
-# `tcp.set_timeout` writes `SO_RCVTIMEO`, which bounds a *blocking* read. the
-# os-thread backend makes one of those, so its deadlines have always worked. the
-# green backend — the default on linux — puts the socket in non-blocking mode,
-# gets EAGAIN, and hands the fd to the epoll reactor; that wait used to carry no
-# deadline at all, so every read timeout in the stdlib was inert in the default
-# configuration and a client that connected and said nothing pinned a task
-# forever.
+# this drives the three cases over real sockets. it runs in the regression corpus, which
+# is checked under both backends against one expected file, so a timeout that fires on one
+# and not the other shows up as differing output rather than as a hang.
 #
-# this drives the three cases over real sockets. it runs in the regression
-# corpus, which is checked under both backends against one expected file, so a
-# deadline that fires on one and not the other shows up as differing output
-# rather than as a green-only hang.
-#
-# the pipe case is here because the two share the retry loop: `SO_RCVTIMEO` is a
-# socket option and a child process's stdout has none, so a quiet child must
-# still be waited for rather than given up on.
+# the pipe case is here because the two share their code: a child process's stdout has no
+# timeout, so a quiet child must still be waited for rather than given up on.
 
 import std.net.tcp as tcp
 import std.os.process as process

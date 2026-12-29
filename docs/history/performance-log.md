@@ -7,17 +7,27 @@ machine and commit. Later work has changed many of them, so read
 
 ## Sweeps and tuning, newest first
 
-### 2026-12-29 Variant fields are built first
+### 2026-12-29 Cheaper structs and variants
 
-A variant with fields was allocated, zeroed and given its destructor before its fields
-were computed. The fields now come first, as they do for a struct, so the allocation can
-skip the zeroing and the checks. In the suite only `ast_eval` and `binary_trees` build
-such variants.
+Two changes. The fields of an enum variant are computed before the variant is
+allocated, as those of a struct are, so the allocation can skip the zeroing and the
+checks. LLVM code on x86-64 Linux takes a small struct's block from the thread's
+freelist in place, and calls the runtime only when the list is empty.
 
-`ast_eval` went from `124.6` to `118.0 ms` with Cranelift and from `122.4` to `111.7 ms`
-with LLVM (median of 11 rounds). `binary_trees` is 8 to 14% faster with LLVM and 0 to 9%
-faster with Cranelift. The range is that wide because the same binary takes 137 or
-148 ms, depending on the path it starts from.
+Median milliseconds of 7 rounds in turns, before and after. The rows were repeated
+from five start paths, and the change was within 2 points of this each time:
+
+| Row | Cranelift | LLVM |
+|---|---:|---:|
+| `binary_trees` | 151.9 to 154.4 | 137.6 to 121.0 |
+| `ast_eval` | 125.8 to 118.9 | 122.4 to 109.4 |
+| `cyclic_graph` | 206.0 to 206.7 | 175.1 to 158.1 |
+| `map_churn/int_struct` | 154.6 to 154.8 | 140.3 to 135.1 |
+| `regex_match/logs` | 50.0 to 49.0 | 35.5 to 34.5 |
+
+Of the other rows, those that compute stay within 4%. The short rows with many threads
+(`lock_sweep`, `metrics_contention`) vary by more than that between runs of one binary.
+An LLVM program grows by at most 2.5%, and an LLVM build takes about 1% longer.
 
 ### 2026-12-28 Generic functions return a result in registers
 

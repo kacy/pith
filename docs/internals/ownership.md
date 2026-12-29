@@ -404,9 +404,9 @@ disagree. That last case falls to the leak instead.
 Only the borrowed stores carry a kind. An owned value transfers its
 count through the `_owned_` variants instead of taking one.
 
-Sets are a list element type too: a `List[Set]` is built by
-`pith_list_new_set`, so `xs.push({1, 2})` and `xs.insert(i, v)` transfer
-their counts like the other stores.
+Sets are a list element type too: a `List[Set[T]]` is a list of structs, so
+`xs.push({1, 2})` and `xs.insert(i, v)` transfer their counts like the other
+stores.
 
 The constructor a literal picks comes from the checked type of the
 literal node, so for a list it is only as good as what the checker

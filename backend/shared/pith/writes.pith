@@ -27,7 +27,6 @@ OTHER_KINDS := {
 ## the places, as bits: a field of a struct, a global or a threadlocal.
 pub FIELD := 1
 pub LIST := 2
-## a map or a set.
 pub MAP := 4
 ## all of them, and whatever else may hold a value.
 pub ANYWHERE := FIELD + LIST + MAP
@@ -309,7 +308,7 @@ impl Writes:
         if is_evicting(callee) and not callee.starts_with("byte_buffer_"):
             places = match callee.strip_prefix("pith_").unwrap_or(callee):
                 name if name.starts_with("list_") => LIST
-                name if name.starts_with("map_") or name.starts_with("set_") => MAP
+                name if name.starts_with("map_") => MAP
                 name if name.starts_with("tls_set") => FIELD
                 _ => ANYWHERE
         self.evictions[callee] = places
@@ -349,7 +348,7 @@ impl Writes:
     ## what the destructors that a release of a value of this kind can run may do.
     fn release_places(callee: String, kind: String?) -> Int:
         # the keys of a `map_int` are numbers too, but its values may be anything
-        if kind == "list_string" or collections.any(["set_release", "cstring", "bytes", "sync"], fn(part: String) => callee.contains(part)):
+        if kind == "list_string" or collections.any(["cstring", "bytes", "sync"], fn(part: String) => callee.contains(part)):
             return 0
         if callee == "pith_struct_release":
             if let struct_kind = kind:

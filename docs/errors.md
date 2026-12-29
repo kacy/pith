@@ -366,6 +366,16 @@ error[E219]: sort requires a list of String, number or Bool elements, got List[P
                        ^
 ```
 
+`json.decode` and the other decoders report here when they can't make the struct you
+ask for, and `json.encode_value` when it can't write one. The message names the field.
+`docs/web.md` lists the types a field can have, and `docs/limitations.md` has the rest.
+
+```
+error[E219]: json.encode_value cannot write User: 'password' is private
+  9 |     print(json.encode_value(user)!)
+                ^
+```
+
 ### E220: pipe operator error
 
 The right side of a pipe operator (`|`) is not a valid function.
@@ -2021,10 +2031,10 @@ and the same change of order fixes it.
 
 The compiler doesn't follow a `drop` method that runs when an initializer is done with a value,
 or a function that a C library calls back. If one of these reads a struct, an enum, a tuple, a
-function or an interface value too early, the program stops with a runtime error:
+set, a function or an interface value too early, the program stops with a runtime error:
 
 ```
 pith runtime error: read of a value that does not exist: a global that has no value yet, or a null Pointer
 ```
 
-A number reads as 0 there, and a string, a collection or an optional as empty.
+A number reads as 0 there, and a string, a list, a map or an optional as empty.

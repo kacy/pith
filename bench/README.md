@@ -369,7 +369,9 @@ a mapped file that another program cuts short ends the process.
   `json.RawMessage`, so it scans every element twice. `json_encode/writer`
   compares Pith's streaming `ByteBuffer` field writers against `json.Marshal`
   and `serde_json::to_vec` on the same byte-identical JSON output; `dom` builds
-  a fresh dynamic JSON tree per round in each language.
+  a fresh dynamic JSON tree per round in each language. `value` is
+  `json.encode_value` on a struct that holds the batch, against the same calls as
+  `writer` in Go and Rust.
 - Protobuf: Pith uses `std.protobuf` wire reader/writer, Go uses
   `google.golang.org/protobuf/encoding/protowire`, and Rust uses `prost`
   derive; all three emit bit-for-bit identical proto3 wire bytes.

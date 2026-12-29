@@ -73,7 +73,7 @@ pub(crate) fn install_visit_hook(hook: usize) {
 }
 
 /// The callback a tracer invokes once per rc child. `kind` uses the closure
-/// env tag codes (1=string 2=list 3=map 4=set 5=bytes 6=struct 7=closure);
+/// env tag codes (1=string 2=list 3=map 5=bytes 6=struct 7=closure);
 /// tracers only ever pass rc kinds. A null child (an optional holding none,
 /// an unset field slot) is not a child and returns immediately.
 #[no_mangle]

@@ -1,6 +1,7 @@
 from lexer import lex_all
 from parser import parse_with_file, parser_diagnostics, parser_has_errors
-from ast import reset_arena, get_node
+from pith_builtins import SETS, TABLE
+from ast import reset_arena, get_node, unwrap_pub
 from ir_metadata import ir_builtin_result_ok_kind, ir_builtin_result_retkind, ir_is_opt_pair_builtin_name, ir_is_pair_builtin_name
 from ir_emitter import begin_combined_strings, clear_reachable_nodes, emit_ir, emit_ir_lines, end_combined_strings, reset_startup_init_funcs, set_import_roots, set_all_module_roots, set_all_module_files, set_entry_root, set_startup_order, set_current_module_path, set_current_source_file, set_reachable_nodes, set_test_mode, set_test_source_file, set_count_marks
 from driver import init_driver, resolve_builtin_modules, resolve_imports, get_driver_parse_diagnostics, driver_has_parse_errors, get_resolved_module_path, get_resolved_module_file, find_imports, import_timing_line, startup_order
@@ -340,6 +341,22 @@ fn direct_module_roots(root: Int, roots_by_path: Map[String, Int]) -> List[Int]:
         deps.push(roots_by_path[mod_path])
     return deps
 
+# the modules without those of Set, if nothing in the program has one. a source that may have
+# a set brings them in, and whether it does isn't known before the types are.
+fn without_unused_sets(root: Int, import_roots: List[Int], reached: Map[Int, Bool]) -> List[Int]:
+    mut kept := import_roots
+    for module in [SETS, TABLE]:
+        users := kept.filter(fn(user: Int) => find_imports(user).contains(module))
+        if users.is_empty() and not find_imports(root).contains(module):
+            kept = kept.filter(fn(each: Int) => get_resolved_module_path(each) != module or has_reached_fn(each, reached))
+    return kept
+
+fn has_reached_fn(root: Int, reached: Map[Int, Bool]) -> Bool:
+    for child in get_node(root).children:
+        if reached.contains_key(unwrap_pub(child)):
+            return true
+    return false
+
 fn has_generic_param(node_idx: Int) -> Bool:
     for child in get_node(node_idx).children:
         if get_node(child).kind == "generic_param":
@@ -460,7 +477,6 @@ fn emit_combined_file(args: CliArgs) -> String!:
     t1 := time.mono_millis()
     set_test_source_file(if emit_tests: path else: "")
     root := parsed.root
-    import_roots := parsed.import_roots
 
     # an executable needs an entry point. without this the build sails through
     # to the system linker, which answers with an undefined-reference-to-main
@@ -476,9 +492,10 @@ fn emit_combined_file(args: CliArgs) -> String!:
     reset_startup_init_funcs()
     begin_combined_strings()
     mut all_roots: List[Int] := [root]
-    for import_root in import_roots:
-        all_roots.push(import_root)
-    set_reachable_nodes(reachable_fn_nodes(all_roots, emit_tests))
+    all_roots.extend(parsed.import_roots)
+    reached := reachable_fn_nodes(all_roots, emit_tests)
+    set_reachable_nodes(reached)
+    import_roots := without_unused_sets(root, parsed.import_roots, reached)
     t2 := time.mono_millis()
     mut all_lines: List[String] := []
     roots_by_path := module_root_map(import_roots)

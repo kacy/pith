@@ -10,8 +10,8 @@ from checker import c_generic_node_tids, c_user_method
 from checker_tables import c_get_expr_type, called_declaration, get_definition_of, is_interface_value_type
 from checker_methods import method_tid_key, has_method_declaration, get_method_declaration_index
 from driver import get_resolved_module_path
-from pith_builtins import ASSERTIONS, TESTING, TYPES_WITH_METHODS, builtin_method, builtins_of, pith_builtins
-from types import TID_STRING, get_type_info, get_type_name, is_error_type
+from pith_builtins import ASSERTIONS, TESTING, TYPES_WITH_METHODS, builtin_method, builtins_of, builtins_of_set, pith_builtins
+from types import TID_STRING, get_type_info, get_type_name, is_error_type, is_integer_type
 
 # the kinds of type with no pith methods of their own
 pub BUILTIN_RECEIVER_KINDS := ",channel,list,map,optional,primitive,result,set,task,tuple,function,"
@@ -837,6 +837,9 @@ fn mark_tid_reached(
         return
     visited_tids.insert(tid, true)
     info := get_type_info(tid)
+    if info.kind == "set":
+        for name in builtins_of_set(is_integer_type(info.inner)):
+            push_builtin(name, fns, out)
     if info.kind == "optional" or info.kind == "list" or info.kind == "set" or info.kind == "channel" or info.kind == "task":
         mark_tid_reached(info.inner, fns, iface_decl_methods, iface_impls_by_type, type_decls_by_name, type_decl_modules, reached_types, visited_tids, out)
         return
@@ -930,7 +933,7 @@ fn collect_reachable_edges(
 
 # the functions of std.json, std.toml, std.yaml and std.config whose bodies the compiler
 # writes, and how the names of the functions that they call start.
-WRITTEN_BODY_CALLS := {"decode_fields": "field_", "node_value": "node_", "decode": "read_"}
+WRITTEN_BODY_CALLS := {"decode_fields": "field_", "node_value": "node_", "decode": "read_", "put_struct": "put_"}
 
 ## compute the set of AST declaration node indices (fn_decl / test_decl)
 ## reachable from the entry module (`roots[0]`), module global initializers,

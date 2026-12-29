@@ -1959,6 +1959,16 @@ fn bytes_mask16_wrappers_remain_inline_candidates_with_hoistable_headers() {
 }
 
 #[test]
+fn mask_eq16_inlines_to_one_compare_of_16_bytes() {
+    let body = ["load 1 start", "load 2 byte", "call 3 pith_mask_eq16 int 2 1 2", "ret 3"];
+    let clif = compile_test_fn(&["start", "byte"], &body).display().to_string();
+    // the address can be any, so the load must not claim to be aligned
+    assert!(clif.contains("load.i8x16 notrap little"), "one load of 16 bytes:\n{clif}");
+    assert!(clif.contains("vhigh_bits"), "a bit for each byte:\n{clif}");
+    assert!(!clif.contains(" = call "), "no runtime call:\n{clif}");
+}
+
+#[test]
 fn int_trailing_zeros_inlines_to_ctz() {
     let body = [
         "load 1 x",

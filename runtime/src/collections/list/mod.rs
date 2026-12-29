@@ -67,7 +67,9 @@ pub const LIST_MAGIC: u32 = 0x464F5247;
 
 /// Type tag for a heap-owning collection's elements. Lists carry one per
 /// list; maps carry one for their values (`MapImpl.val_tag`), which is why
-/// this lives here rather than being list-specific.
+/// this lives here rather than being list-specific. Each value is its code in
+/// the IR (`element_tag_from_code`): a copy of a list gives `pith_list_new` the
+/// tag of the original `as i32`.
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ListTypeTag {
@@ -78,9 +80,8 @@ pub enum ListTypeTag {
     Struct,    // struct handle - needs retain/release (rc-counted, magic-checked)
     Bytes,     // Bytes handle - needs retain/release
     Closure,   // closure handle - needs retain/release
-    Set,       // Set handle - needs retain/release
-    Channel,   // channel handle - needs retain/release
-    Sync,      // Mutex, WaitGroup, Semaphore or AtomicInt handle - needs retain/release
+    Channel = 8, // channel handle - needs retain/release
+    Sync = 9,  // Mutex, WaitGroup, Semaphore or AtomicInt handle - needs retain/release
 }
 
 pub const LIST_IMPL_ELEM_SIZE_OFFSET: i32 = std::mem::offset_of!(ListImpl, elem_size) as i32;
@@ -317,7 +318,6 @@ pub(crate) fn element_tag_from_code(code: i32) -> ListTypeTag {
         4 => ListTypeTag::Struct,
         5 => ListTypeTag::Bytes,
         6 => ListTypeTag::Closure,
-        7 => ListTypeTag::Set,
         8 => ListTypeTag::Channel,
         9 => ListTypeTag::Sync,
         _ => ListTypeTag::Primitive,
@@ -359,7 +359,6 @@ pub(crate) unsafe fn retain_element(tag: ListTypeTag, raw: i64) {
         ListTypeTag::Struct => unsafe { crate::runtime_core::pith_struct_retain(raw) },
         ListTypeTag::Bytes => unsafe { crate::bytes::pith_bytes_retain(raw) },
         ListTypeTag::Closure => unsafe { crate::runtime_core::pith_closure_retain(raw) },
-        ListTypeTag::Set => unsafe { crate::collections::set::pith_set_retain_handle(raw) },
         ListTypeTag::Channel => unsafe { crate::concurrency::channel::pith_channel_retain(raw) },
         ListTypeTag::Sync => unsafe { crate::concurrency::sync_handle::pith_sync_retain(raw) },
         ListTypeTag::Primitive => {}
@@ -458,7 +457,6 @@ pub(crate) unsafe fn release_element(tag: ListTypeTag, raw: i64) {
         ListTypeTag::Struct => unsafe { crate::runtime_core::release_struct(raw) },
         ListTypeTag::Bytes => unsafe { crate::bytes::pith_bytes_release(raw) },
         ListTypeTag::Closure => unsafe { crate::runtime_core::release_closure(raw) },
-        ListTypeTag::Set => unsafe { crate::collections::set::pith_set_release_handle(raw) },
         ListTypeTag::Channel => unsafe { crate::concurrency::channel::release_channel(raw) },
         ListTypeTag::Sync => unsafe { crate::concurrency::sync_handle::pith_sync_release(raw) },
         ListTypeTag::Primitive => {}

@@ -142,8 +142,8 @@ pub fn check_extern_function(decl_idx: Int, param_types: List[Int], return_type:
         if part.kind != "param" or words.len() >= param_types.len():
             continue
         tid := param_types[words.len()]
-        # the runtime can call a closure, and it knows what an AtomicInt is
-        is_handle := get_type_info(tid).kind == "function" or get_type_name(tid) == "AtomicInt"
+        # the runtime can call a closure and read a list, and it knows what an AtomicInt is
+        is_handle := ["function", "list"].contains(get_type_info(tid).kind) or get_type_name(tid) == "AtomicInt"
         word := if in_runtime and is_handle: "i64" else: c_type(tid, part.children[0])
         words.push(word)
         if is_error_type(tid):
@@ -156,9 +156,9 @@ pub fn check_extern_function(decl_idx: Int, param_types: List[Int], return_type:
             return
     if is_error_type(return_type):
         return
-    returns := c_type(return_type, returns_idx)
-    # one that the runtime returns is a new one, with a count for the caller
+    # what the runtime returns is a new String, Bytes or List, with a count for the caller
     is_text := return_type == TID_STRING or return_type == TID_BYTES
+    returns := if in_runtime and get_type_info(return_type).kind == "list": "i64" else: c_type(return_type, returns_idx)
     if is_text and not in_runtime or returns == "":
         report_c_type(returns_idx, return_type, "C can't return a value")
         return

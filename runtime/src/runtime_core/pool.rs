@@ -555,7 +555,7 @@ impl PoolSlot {
 /// Ask for the cache line at `ptr`. A hint only: it reads nothing the program
 /// can see, and any address is allowed, null included.
 #[inline(always)]
-fn prefetch(ptr: *const u8) {
+pub(crate) fn prefetch(ptr: *const u8) {
     #[cfg(target_arch = "x86_64")]
     // SAFETY: a prefetch never faults, whatever the address.
     unsafe {

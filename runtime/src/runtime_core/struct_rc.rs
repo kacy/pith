@@ -188,12 +188,21 @@ unsafe fn struct_init<const ZERO: bool>(base: *mut u8, size: usize) -> i64 {
     }
 }
 
-/// Zero a larger struct's fields. A call of its own so that the allocation fast
-/// path ends in a jump to it.
+/// Zero the fields of a struct with more than four. A call of its own so that
+/// the allocation fast path ends in a jump to it.
 #[inline(never)]
 unsafe fn struct_zero_fields(fields: *mut u8, size: usize) -> i64 {
-    // SAFETY: Caller owns the `size` bytes at `fields`.
-    unsafe { std::ptr::write_bytes(fields, 0, size) };
+    const FOUR: usize = 32;
+    // SAFETY: Caller owns the `size` bytes at `fields`, which are more than `FOUR`.
+    unsafe {
+        if size <= 2 * FOUR {
+            // the first four and the last four, without a call to memset
+            (fields as *mut [u64; 4]).write([0; 4]);
+            (fields.add(size - FOUR) as *mut [u64; 4]).write([0; 4]);
+        } else {
+            std::ptr::write_bytes(fields, 0, size);
+        }
+    }
     fields as i64
 }
 

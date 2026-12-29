@@ -13,7 +13,7 @@
 //!   [`perf`], [`sampler`], [`alloc_sites`], [`int_hash`].
 //! - **Strings, Bytes & Collections**: [`strings`] (length, UTF-8 slicing,
 //!   split/replace/trim/case, formatting, SIMD/SWAR search), [`bytes`]
-//!   (`Bytes` & `ByteBuffer`), [`collections`] (`List`, `Map`, `Set`).
+//!   (`Bytes` & `ByteBuffer`), [`collections`] (`List`, `Map`).
 //! - **Concurrency**: [`concurrency`] (green-thread work-stealing scheduler,
 //!   OS-thread tasks, channels, `Mutex`/`WaitGroup`/`Semaphore`/`AtomicInt`,
 //!   and `blocking` syscall thread pools).

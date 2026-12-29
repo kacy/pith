@@ -1,0 +1,25 @@
+# a cycle of two structs, each with a set. a set has no counts of structs, so the collector
+# has nothing to look for in it, and frees it with its owner.
+import leakprobe as probe
+import std.concurrent as concurrent
+
+struct Person:
+    names: Set[String]
+    mut friend: Person?
+
+fn meet(i: Int) -> Int:
+    one := Person({"a name with more than 22 bytes: {i}"}, none)
+    two := Person({"another name with that many: {i}", "short"}, one)
+    one.friend = two
+    return one.names.len() + two.names.len()
+
+fn main():
+    n := probe.rounds()
+    mut size := 0
+    for i in 0..n:
+        size += meet(i)
+        if i % 4096 == 4095:
+            concurrent.gc_collect()
+    if size < 0:
+        print("unreachable")
+    print("{probe.peak_kb()}")

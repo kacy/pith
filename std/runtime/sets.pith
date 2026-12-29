@@ -1,0 +1,120 @@
+# std.runtime.sets: the builtin type Set. the compiler adds this module to a program that has
+# one: a call of `names.add(name)` is a call of `set_add(names, name)`. the elements are
+# numbers, Strings or Bytes, and each kind has its own functions.
+#
+# `add` and `contains` are called most. they call the search for a short text themselves, so
+# that they don't have to save registers for the one for a longer text. a String comes to
+# them as its address, or as null, which has the length 0.
+
+from std.runtime.table import SHORT, TEXT, WORD, Table, clear_table, copy_table, new_table, numbers_of, remove_entry, same_texts, seek_long, seek_number, seek_short, seek_text, texts_of
+
+extern "pith":
+    fn pith_cstring_len(text: Pointer) -> Int
+    fn pith_string_copy(start: Pointer, length: Int) -> String
+
+## a set of numbers without any yet.
+pub fn set_new_int() -> Table:
+    return new_table(WORD)
+
+## a set of Strings or Bytes without any yet.
+pub fn set_new() -> Table:
+    return new_table(TEXT)
+
+## `set.len()`: how many elements a set has.
+pub fn set_len(set: Table) -> Int:
+    return set.len
+
+## `set.is_empty()`: whether a set has no elements.
+pub fn set_is_empty(set: Table) -> Bool:
+    return set.len == 0
+
+## `set.add(number)`.
+pub fn set_add_int(set: Table, number: Int):
+    seek_number(set, number, true)
+
+## `set.add(text)`.
+pub fn set_add(set: Table, text: Pointer):
+    count := unsafe pith_cstring_len(text)
+    if count <= SHORT:
+        unsafe seek_short(set, text, count, true)
+    else:
+        unsafe seek_long(set, text, count, true)
+
+## `set.add(data)`.
+pub fn set_add_bytes(set: Table, data: Bytes):
+    if data.len() <= SHORT:
+        unsafe seek_text(set, data.pointer(), data.len(), true)
+    elif not set_contains_bytes(set, data):
+        # the set keeps a String
+        text := unsafe pith_string_copy(data.pointer(), data.len())
+        set_add(set, unsafe text.pointer())
+
+## `set.contains(number)`.
+pub fn set_contains_int(set: Table, number: Int) -> Bool:
+    return seek_number(set, number, false) >= 0
+
+## `set.contains(text)`.
+pub fn set_contains(set: Table, text: Pointer) -> Bool:
+    count := unsafe pith_cstring_len(text)
+    slot := if count <= SHORT: unsafe seek_short(set, text, count, false) else: unsafe seek_long(set, text, count, false)
+    return slot >= 0
+
+## `set.contains(data)`.
+pub fn set_contains_bytes(set: Table, data: Bytes) -> Bool:
+    count := data.len()
+    # the address of empty data is null. without a branch for it here, Cranelift chooses between
+    # null and the address with an instruction that the search has to wait for. the processor
+    # predicts a branch and goes on.
+    if count == 0:
+        return has_empty(set)
+    start := unsafe data.pointer()
+    slot := if count <= SHORT: unsafe seek_short(set, start, count, false) else: unsafe seek_long(set, start, count, false)
+    return slot >= 0
+
+fn has_empty(set: Table) -> Bool:
+    return (unsafe seek_short(set, Pointer(0), 0, false)) >= 0
+
+## `set.remove(number)`: nothing happens if the set doesn't have it.
+pub fn set_remove_int(set: Table, number: Int):
+    remove_entry(set, seek_number(set, number, false))
+
+## `set.remove(text)`: nothing happens if the set doesn't have it.
+pub fn set_remove(set: Table, text: Pointer):
+    remove_entry(set, unsafe seek_text(set, text, pith_cstring_len(text), false))
+
+## `set.remove(data)`: nothing happens if the set doesn't have it.
+pub fn set_remove_bytes(set: Table, data: Bytes):
+    remove_entry(set, unsafe seek_text(set, data.pointer(), data.len(), false))
+
+## `set.clear()`: take all elements out.
+pub fn set_clear(set: Table):
+    clear_table(set)
+
+## `set.copy()`: a set with the same elements.
+pub fn set_copy(set: Table) -> Table:
+    return copy_table(set)
+
+## the elements of a set of numbers, for a loop.
+pub fn set_to_list_int(set: Table) -> List[Int]:
+    return numbers_of(set)
+
+## the elements of a set of Strings, for a loop.
+pub fn set_to_list(set: Table) -> List[String]:
+    return texts_of(set)
+
+## the elements of a set of Bytes, for a loop.
+pub fn set_to_list_bytes(set: Table) -> List[Bytes]:
+    return set_to_list(set).map(fn(text: String) => bytes_from_string_utf8(text))
+
+## whether two sets of numbers have the same elements.
+pub fn set_equal_int(one: Table, other: Table) -> Bool:
+    if one.len != other.len:
+        return false
+    for number in set_to_list_int(one):
+        if not set_contains_int(other, number):
+            return false
+    return true
+
+## whether two sets of Strings, or two of Bytes, have the same elements.
+pub fn set_equal(one: Table, other: Table) -> Bool:
+    return same_texts(one, other)

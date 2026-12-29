@@ -105,6 +105,7 @@ cases=(
   tests/leaks/leak_channel_lifecycle
   tests/leaks/leak_channel_create_drop
   tests/leaks/leak_channel_in_struct
+  tests/leaks/leak_handle_list_copies
   "tests/leaks/leak_channel_shared_tasks PITH_GREEN=0"
   tests/leaks/leak_channel_tuple_payload
   tests/leaks/leak_channel_recv_nested_if_let
@@ -224,6 +225,7 @@ cases=(
   tests/leaks/leak_json_decode_struct
   tests/leaks/leak_json_fill_struct
   tests/leaks/leak_json_fill_nested
+  tests/leaks/leak_json_encode_value
   tests/leaks/leak_json_parse_restore
   tests/leaks/leak_json_parse_decode_list
   tests/leaks/leak_toml_parse_restore
@@ -385,6 +387,8 @@ cases=(
   "tests/leaks/leak_sockets PITH_GREEN=0"
   tests/leaks/leak_text_methods
   tests/leaks/leak_element_of_temporary
+  tests/leaks/leak_sets
+  "tests/leaks/leak_set_cycle PITH_CYCLE_GC=1"
 )
 
 # a case file that never made it into the list above measures nothing and says

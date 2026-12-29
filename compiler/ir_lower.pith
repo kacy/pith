@@ -59,6 +59,16 @@ fn ir_emit_owned_branch_value(expr_idx: Int) -> Int:
 pub fn ir_emit_value_for_target(val_idx: Int, target_type: String) -> Int:
     return ir_emit_value_for_target_with(val_idx, target_type, ir_lower_hooks())
 
+## the value of a default that has a function (ir_emit_default_functions), with a count for the
+## caller. `type_idx` is the written type of the field.
+pub fn ir_emit_default_value(value_idx: Int, type_idx: Int) -> Int:
+    field_type := ir_resolve_type_node(type_idx)
+    value := ir_emit_holder_value_with(value_idx, field_type, ir_optional_inner_type_of_node(type_idx), ir_lower_hooks())
+    kind := ir_rc_kind(field_type)
+    if kind != "" and kind != "tuple" and ir_expr_is_borrowed(value_idx):
+        ir_rc_retain_reg(value, kind)
+    return value
+
 ## the default of a field of the struct `tid`, for a function that builds one from a text.
 pub fn ir_emit_default(tid: Int, field_name: String, default_idx: Int) -> Int:
     return ir_emit_owned_field_default(get_type_info(tid).name, tid, field_name, default_idx, ir_lower_hooks())

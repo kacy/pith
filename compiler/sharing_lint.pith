@@ -2,13 +2,14 @@
 #
 # despite its historical name, `add_sharing_errors` is a mandatory soundness
 # pass invoked by `check_pipeline.pith` and `ir_driver.pith` after type
-# checking succeeds. it coordinates four focused modules while building the
+# checking succeeds. it coordinates five focused modules while building the
 # whole-program function graph (`ProgramFns`) and spawn reachability ONCE:
 #
 #   program_graph.pith    — ProgramFns index, call resolution, spawn DFS
 #   sharing_closures.pith — E248 closures that capture shared buffers & cross tasks
 #   sharing_alias.pith    — E248/E275/E276/E309 interprocedural buffer-alias solver
 #   sharing_globals.pith  — E309 unguarded shared module globals
+#   global_order.pith     — E329 globals that are used before they have a value
 
 from checker_guards import shared_field_errors
 from driver import get_resolved_module_file
@@ -19,8 +20,7 @@ from sharing_alias import alias_sharing_errors_with_graph
 from sharing_closures import closure_sharing_errors_with_graph
 from sharing_globals import scan_shared_globals, lint_shared_globals_with_spawn, lint_shared_globals_standalone
 
-## the program's diagnostics with the whole-program sharing soundness errors
-## added. reads the types the checker recorded, so it runs only on a program
+## the program's diagnostics with the errors that need the whole program added. reads the types the checker recorded, so it runs only on a program
 ## that checked cleanly. builds ProgramFns and checks spawn reachability once.
 pub fn add_sharing_errors(diags: List[Diagnostic], entry_root: Int, entry_path: String, import_roots: List[Int]) -> List[Diagnostic]:
     if has_errors(diags):

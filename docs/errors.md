@@ -278,6 +278,19 @@ error[E216]: cannot assign to immutable variable 'x'
   fix: declare with 'mut': mut x := ...
 ```
 
+A global of another module follows the same rule. `config.port = 80`, `from config import
+port` with `port = 80`, and the same through an alias all assign the global itself, and
+each of them needs `pub mut port` in the module that declares it:
+
+```
+error[E216]: cannot assign to immutable variable 'port' of module 'config'
+  4 |     config.port = 80
+          ^
+  fix: declare it with 'mut' in that module
+```
+
+A global declared with `mut` and without `pub` reports [E251](#e251-private-item-or-internal-builtin).
+
 ### E217: invalid operand types
 
 An operator was used with types that don't support it.
@@ -921,8 +934,10 @@ it; only a `pub fn` can be reached through an import (`mod.name` or
 the lookup for `mod.helper` would fall through to a bare-name match and return
 something the caller had no business holding.
 
-The same code refuses two other encapsulation violations:
+The same code refuses three other encapsulation violations:
 
+- Assigning a global declared without `pub` outside its module, as `mod.count = 1` or by
+  its imported name.
 - Reading, assigning, or constructing a struct field declared without `pub`
   outside the module that declared the struct (`ByteArray(handle: 7)` or
   `a.handle`), so code cannot copy or forge a private resource handle.

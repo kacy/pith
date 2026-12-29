@@ -13,7 +13,7 @@ from ir_metadata import ir_builtin_result_retkind, ir_is_bool_returning_method, 
 from ir_builder import ir_emit, ir_label, ir_new_temp_name, ir_reg
 from ir_state import IrEmitHooks, ir_boxed_enums, ir_current_global_symbol, ir_current_module_path, ir_fn_arg_lambda_symbols, ir_getter_consumed_idx, ir_global_slot_names, ir_inflight_drop, ir_inflight_pop, ir_inflight_push, ir_lambda_borrows_captures, ir_lambda_on_stack, ir_last_lambda_symbol, ir_loop_var_slot, ir_opt_pair_consumed_idx, ir_opt_pair_flag_regs, ir_opt_pair_kinds, ir_opt_pair_val_regs, ir_optional_tuple_dtor_needed, ir_rcall_current_idx, ir_rcall_defer_idx, ir_rcall_flag_reg, ir_rcall_pair_ready, ir_rcall_val_reg, ir_result_arg_release_sigs, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_tuple_stack_cascade_sigs, ir_var_types
 from ir_types import ir_checked_type, ir_function_return_kind, ir_is_declared_callable, ir_list_element_kind, ir_list_element_tid, ir_lookup_specialized_method, ir_rc_kind, ir_retkind, ir_strip_type_args, ir_struct_base_name, ir_type_from_tid
-from ir_symbols import ResolvedCallee, ir_is_generic_function_name, ir_is_generic_method_name, ir_plain_method_name, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee
+from ir_symbols import ResolvedCallee, ir_imported_closure_slot_kind, ir_is_generic_function_name, ir_is_generic_method_name, ir_plain_method_name, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee
 from ir_primitives import ir_call_arg_expr_index, ir_emit_call1, ir_emit_call_text, ir_emit_callc_text, ir_emit_float_binary, ir_emit_label, ir_emit_opt_shell_release, ir_emit_optional_attach_dtor, ir_emit_result_flag_field, ir_emit_result_value_field, ir_emit_simple_binary, ir_join_arg_regs, ir_method_call_arg_regs, ir_optional_flag_field, ir_optional_value_as, ir_optional_value_field, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind
 from ir_collections_ops import ir_emit_list_contains_from_index, ir_emit_list_filter_loop, ir_emit_list_index_search_loop, ir_emit_list_is_empty, ir_emit_list_map_loop, ir_emit_list_missing_index_result, ir_emit_list_reduce_loop, ir_is_list_runtime_type
 from ir_extern import ir_emit_address_of, ir_emit_c_call, ir_emit_function_pointer, ir_emit_pointer_method
@@ -860,7 +860,7 @@ fn ir_ident_is_closure_storage(node: Node, callee: ResolvedCallee) -> Bool:
         if not callee.imported and not ir_is_declared_callable(callee.name):
             if ir_name_is_threadlocal(node.value) or ir_global_slot_names.contains(node.value):
                 return true
-    return callee.name.contains("___g_")
+    return ir_imported_closure_slot_kind(callee.name).len() > 0
 
 fn ir_emit_named_handler_call(handler_idx: Int, arg_r: Int, ret_type: String, hooks: IrEmitHooks) -> Int:
     handler_node := get_node(handler_idx)
@@ -1064,8 +1064,8 @@ pub fn ir_emit_static_call(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
                 elif ir_global_slot_names.contains(callee_n.value):
                     closure_slot_kind = "global"
                     closure_slot_name = ir_current_global_symbol(callee_n.value)
-            elif callee.imported and callee.name.contains("___g_"):
-                closure_slot_kind = "global"
+            elif callee.imported:
+                closure_slot_kind = ir_imported_closure_slot_kind(callee.name)
                 closure_slot_name = callee.name
     if closure_slot_kind.len() == 0:
         # ord of any byte operand is just that byte: ord(s[i]) reads it with byte_at
@@ -1425,12 +1425,7 @@ fn ir_emit_module_alias_method(idx: Int, hooks: IrEmitHooks) -> Int:
             call_name = ir_queue_generic_call(call_name, idx, no_explicit_types, generic_ret_type)
         mut arg_pins: List[String] := []
         arg_regs := ir_collect_call_arg_regs(node, 1, [], not ir_call_needs_no_pins(call_name), arg_pins, hooks)
-        mut closure_kind := ""
-        mut closure_slot := ""
-        if call_name.contains("___g_"):
-            closure_kind = "global"
-            closure_slot = call_name
-        return ir_finish_static_or_alias_call(idx, node, ResolvedCallee(call_name, true), "", closure_kind, closure_slot, arg_regs, arg_pins, false)
+        return ir_finish_static_or_alias_call(idx, node, ResolvedCallee(call_name, true), "", ir_imported_closure_slot_kind(call_name), call_name, arg_regs, arg_pins, false)
     return -1
 
 struct IrStoreCallSpec:

@@ -35,6 +35,9 @@ struct View:
     old_roots: List[String] = []
     ## whether it is the value of its root, not one inside that
     is_root: Bool = true
+    ## whether the name has an optional around the value. the function has a count of
+    ## that, and none of the value.
+    is_shell: Bool = false
     ## the counts that were taken through this name
     counts: Int = 0
     ## the first instruction that can have dropped the value
@@ -64,6 +67,7 @@ impl View:
             roots: self.roots,
             old_roots: self.old_roots,
             is_root: self.is_root,
+            is_shell: self.is_shell,
             counts: self.counts,
             dropped: self.dropped
         )
@@ -95,12 +99,13 @@ impl View:
         mut view := if let at = other.dropped: self.dropped_at(at).copy() else: self.copy()
         view.places = bit_or(self.places, other.places)
         view.is_root = self.is_root and other.is_root
+        view.is_shell = self.is_shell or other.is_shell
         view.counts = min(self.counts, other.counts)
         view.fields = with_all(self.fields, other.fields)
         view.roots = with_all(self.roots, other.roots)
         view.old_roots = with_all(self.old_roots, other.old_roots)
         has_more := view.fields.len() + view.roots.len() + view.old_roots.len() > self.fields.len() + self.roots.len() + self.old_roots.len()
-        is_same := view.places == self.places and view.is_root == self.is_root and view.counts == self.counts and view.dropped == self.dropped
+        is_same := view.places == self.places and view.is_root == self.is_root and view.is_shell == self.is_shell and view.counts == self.counts and view.dropped == self.dropped
         return if is_same and not has_more: self else: view
 
 ## a use of a value that can be gone.
@@ -181,6 +186,14 @@ fn reads(instruction: Instruction) -> List[String]:
         read.push(call.callee)
         return read
     return operands(instruction)
+
+## whether an instruction does nothing with the value in an optional. a read of that
+## value gives it a name of its own, which the rule follows from there.
+fn is_done_with_shell(facts: Facts, instruction: Instruction) -> Bool:
+    return match instruction:
+        Instruction.HasValue(_, _) | Instruction.ValueOf(_, _, _) | Instruction.Store(_, _) => true
+        Instruction.CallFunction(call) => facts.is_release(call.callee) or call.callee == "pith_struct_set_dtor"
+        _ => false
 
 ## the registers that the instructions of a block give a value.
 fn made_by(block: Block) -> Set[String]:
@@ -288,13 +301,15 @@ impl Walk:
         mut view := if known.is_borrowed(): known.copy() else: View(roots: [base])
         view.roots = with_all(view.roots, [base])
         view.is_root = false
+        view.is_shell = false
         view.places = bit_or(view.places, place)
         return view
 
     fn step(instruction: Instruction):
         read := reads(instruction)
         for register in read:
-            self.use_name(register)
+            if not self.view_of(register).is_shell or not is_done_with_shell(self.module.facts, instruction):
+                self.use_name(register)
         for register in instruction.writes():
             self.state.remove(register)
         self.follow(instruction, read)
@@ -335,7 +350,8 @@ impl Walk:
                 self.state[name] = reported
 
     fn load(register: String, slot: String):
-        self.use_name(slot)
+        if not self.view_of(slot).is_shell:
+            self.use_name(slot)
         if self.plain.contains(register):
             return
         mut view := self.view_of(slot)
@@ -409,6 +425,9 @@ impl Walk:
             elif RETAINS.contains(callee) or callee == "pith_struct_weak_retain":
                 view := self.view_of(first)
                 self.state[first] = view.with_counts(view.counts + 1)
+            elif callee == "pith_struct_set_dtor" and self.view_of(first).is_shell:
+                # the optional has a count of the value now
+                self.state.remove(first)
         # the runtime is done with its arguments before it runs a destructor
         self.drop_from(self.module.writes.places_at(self.known, self.at))
         if is_release:
@@ -426,10 +445,13 @@ impl Walk:
         if call.callee.starts_with("pith_tls_get"):
             slot := self.known.function.constants.get(call.arguments.first().unwrap_or(""))
             return View(places: FIELD, fields: if let name = slot: [name] else: [], roots: [THREADLOCALS], is_root: false)
-        if let ResultValue.Borrowed(at) = ownership.result:
-            if let owner = call.arguments.get(at):
-                return self.borrowed_from(owner, call.callee)
-        return none
+        match ownership.result:
+            ResultValue.Borrowed(at) => return self.borrowed_from(call.arguments[at], call.callee)
+            ResultValue.Shell(at) =>
+                mut view := self.borrowed_from(call.arguments[at], call.callee)
+                view.is_shell = true
+                return view
+            _ => return none
 
     ## a value that a runtime call reads out of the one in a register.
     fn borrowed_from(register: String, callee: String) -> View:
@@ -442,7 +464,8 @@ impl Walk:
 
     ## give up a count of the value in a register.
     fn release(register: String, callee: String):
-        view := self.view_of(register)
+        known := self.view_of(register)
+        view := if known.is_shell: View(roots: [register]) else: known
         if not view.is_borrowed():
             if view.counts == 1:
                 self.drop_where(fn(other: View) => other.roots.contains(register))

@@ -1,0 +1,19 @@
+# a read of a child's output that gives up takes nothing: the next read gets it all.
+
+import std.concurrent as concurrent
+import std.os.process as process
+
+fn read_after_giving_up() -> Bool!:
+    script := "sleep 0.1; echo first; sleep 0.1; echo second"
+    child := process.command("sh").args(["-c", script]).start()!
+    limit := concurrent.with_timeout(concurrent.background(), 20)
+    print("gave up: {child.stdout().read_ctx(limit.0, 100).is_err}")
+    print("then: {child.stdout().read_all()!.split("\n")}")
+    print("exit code: {child.wait()}")
+    return true
+
+fn main() -> Int!:
+    # in a task and then in the main thread, which waits in another way
+    (await spawn read_after_giving_up())!
+    read_after_giving_up()!
+    return 0

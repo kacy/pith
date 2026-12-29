@@ -7,6 +7,28 @@ machine and commit. Later work has changed many of them, so read
 
 ## Sweeps and tuning, newest first
 
+### 2026-12-28 Generic functions return a result in registers
+
+A generic function that returns `T!` built a result box on the heap for each call. It
+now returns the pair in two registers when the ok type of the specialization fits in
+one, by the same rule as a plain function. Functions that contain a lambda or a spawn
+still build the box, and so do specializations whose ok type is an optional, a tuple
+or an associated type.
+
+`json.decode_text[T]` and `json.decode[T]` are generic, so a small document gains the
+most. Median milliseconds of 7 rounds in turns, before and after:
+
+| Row | Cranelift | LLVM |
+|---|---:|---:|
+| `json_decode_shapes/small` | 567.3 to 448.2 | 488.0 to 360.7 |
+| `json_decode_shapes/wide` | 486.8 to 461.3 | 388.8 to 353.9 |
+| `json_decode_shapes/nested` | 400.1 to 357.4 | 335.3 to 298.7 |
+| `json_decode_shapes/float` | 746.2 to 688.6 | 581.9 to 525.9 |
+| `event_ledger` | 61.5 to 58.9 | 53.8 to 52.5 |
+
+The other rows of the suite that compile to different code stay within 4%, apart from
+`lock_sweep`, whose rows vary by more than that between runs of one binary.
+
 ### 2026-12-27 LLVM backend, file calls and borrowed fields
 
 The base is `main` at `3ea2fd44`, and both builds ran in turns on the same day.

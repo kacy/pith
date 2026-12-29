@@ -564,6 +564,60 @@ s:
   ret i64 %r
 }
 
+; a number of up to four digits, which the runtime writes otherwise. see `four_digits` in
+; the runtime.
+define internal {i64, i64} @pith.buffer_write_int(i64 %h, i64 %v) alwaysinline nounwind {
+  %ok0 = call i1 @pith.is_buffer(i64 %h)
+  %small = icmp ult i64 %v, 10000
+  %ok = and i1 %ok0, %small
+  br i1 %ok, label %f, label %s
+f:
+  %p = inttoptr i64 %h to ptr
+  %lp = getelementptr i8, ptr %p, i64 {BUF_LEN}
+  %n = load i64, ptr %lp, align 8, !tbaa !18
+  %cp = getelementptr i8, ptr %p, i64 {BUF_CAP}
+  %c = load i64, ptr %cp, align 8, !tbaa !18
+  %spare = sub i64 %c, %n
+  %room = icmp uge i64 %spare, 4
+  br i1 %room, label %w, label %s, !prof !9
+w:
+  %v0 = trunc i64 %v to i32
+  %h0 = mul i32 %v0, 5243
+  %hundreds = lshr i32 %h0, 19
+  %h1 = mul i32 %hundreds, 100
+  %ones = sub i32 %v0, %h1
+  %ones1 = shl i32 %ones, 16
+  %pairs = or i32 %hundreds, %ones1
+  %t0 = mul i32 %pairs, 103
+  %t1 = lshr i32 %t0, 10
+  %tens = and i32 %t1, 983055
+  %t2 = mul i32 %tens, 10
+  %units = sub i32 %pairs, %t2
+  %units1 = shl i32 %units, 8
+  %digits = or i32 %tens, %units1
+  ; the bytes of the leading zeros go, but for the last digit
+  %last = or i32 %digits, -2147483648
+  %z = call i32 @llvm.cttz.i32(i32 %last, i1 true)
+  %zb = and i32 %z, 24
+  %ascii = add i32 %digits, 808464432
+  %text = lshr i32 %ascii, %zb
+  %dp = getelementptr i8, ptr %p, i64 {BUF_PTR}
+  %d = load ptr, ptr %dp, align 8, !tbaa !18
+  %e = getelementptr inbounds i8, ptr %d, i64 %n
+  store i32 %text, ptr %e, align 1, !tbaa !2
+  %gone = lshr i32 %z, 3
+  %count = sub i32 4, %gone
+  %written = zext i32 %count to i64
+  %n1 = add i64 %n, %written
+  store i64 %n1, ptr %lp, align 8, !tbaa !18
+  %r1 = insertvalue {i64, i64} {i64 1, i64 undef}, i64 %written, 1
+  ret {i64, i64} %r1
+s:
+  %r = call {i64, i64} @pith_byte_buffer_write_int(i64 %h, i64 %v), !tbaa !21
+  ret {i64, i64} %r
+}
+declare i32 @llvm.cttz.i32(i32, i1 immarg)
+
 ; the same for a string, which grows in place only while its variable is being
 ; set. one without a header is measured by the zero byte at its end.
 define internal {ptr, i64} @pith.str_view(i64 %s) alwaysinline nounwind {

@@ -7,7 +7,7 @@
 from ast import Node, extern_library, get_node, is_variadic
 from c_layout import is_c_struct
 from checker_diagnostics import report_error_at, report_error_at_name, report_error_with_fix_at
-from checker_tables import declaration_has_generic_params, extern_signature, extern_struct_declaration, record_extern_signature
+from checker_tables import declaration_has_generic_params, extern_struct_declaration, program_extern_signature, record_extern_signature
 from types import TID_BOOL, TID_BYTES, TID_FLOAT, TID_INT, TID_INT16, TID_INT32, TID_INT64, TID_INT8, TID_POINTER, TID_STRING, TID_UINT, TID_UINT16, TID_UINT32, TID_UINT64, TID_UINT8, TID_VOID, TypeInfo, get_type_info, get_type_name, is_error_type, type_text
 
 # the machine type that a value has when C gets it. a String and a Bytes go as the
@@ -120,8 +120,9 @@ fn is_number_or_pointer(tid: Int) -> Bool:
     return tid != TID_STRING and tid != TID_BYTES and tid != TID_VOID and machine_type(tid) != ""
 
 ## check a function of an `extern` block, whose parameters and result have these
-## types, and note its machine types for the emitter.
-pub fn check_extern_function(decl_idx: Int, param_types: List[Int], return_type: Int):
+## types, and note its machine types for the emitter. a declaration in std isn't compared
+## with those of the program, whose author can't change it.
+pub fn check_extern_function(decl_idx: Int, param_types: List[Int], return_type: Int, in_std: Bool):
     decl := get_node(decl_idx)
     name := decl.value
     # std calls functions of the runtime that have no other use through a block for "pith"
@@ -166,7 +167,8 @@ pub fn check_extern_function(decl_idx: Int, param_types: List[Int], return_type:
         report_error_at_name(decl_idx, "E325", "the C function '{name}' takes `...`, so it can't take or return a struct by value")
         return
     signature := words.join(" ")
-    if record_extern_signature(name, signature) != signature:
+    record_extern_signature(decl_idx, signature)
+    if not in_std and program_extern_signature(name, signature) != signature:
         report_error_at_name(decl_idx, "E325", "the C function '" + name + "' is declared with other types elsewhere in the program")
 
 # how many arguments a function that C calls can have. they all go in registers.

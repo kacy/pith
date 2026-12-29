@@ -1903,7 +1903,8 @@ and `Pointer`, and structs that are declared in an `extern` block. It can also t
   one with type parameters
 - a struct by value in a function that takes `...`
 - a name that Pith's runtime uses: `main`, or one that starts with `pith_`
-- two declarations of one function with different types, in any two modules
+- two declarations of one function with different types, in any two modules of the
+  program. The declarations in the standard library don't count.
 - a library name with characters that can't be in one
 - `Pointer(name)` of a function that C can't call: a closure, one with a parameter or a
   result of any other type, one that takes `...`, or one with more than 6 integers and

@@ -5,7 +5,7 @@ use crate::{CodeGen, CompileError};
 use cranelift::codegen::binemit::Reloc;
 use cranelift::codegen::ir::ArgumentPurpose;
 use cranelift::prelude::*;
-use cranelift_module::{FuncId, Linkage, Module, ModuleReloc, ModuleRelocTarget, ModuleResult};
+use cranelift_module::{FuncId, FuncOrDataId, Linkage, Module, ModuleReloc, ModuleRelocTarget, ModuleResult};
 use pith_backend_shared::externs::{c_functions, ExternFunction, MachineType};
 use std::collections::HashMap;
 
@@ -61,12 +61,11 @@ pub(super) fn declare_c_functions<'a>(codegen: &mut CodeGen, lines: &[&'a str]) 
     let read = |kind| c_functions(lines.iter().copied(), kind).map_err(CompileError::ModuleError);
     let mut externs = HashMap::new();
     for function in read("extern")? {
-        let id = match function.fixed {
-            Some(fixed) => define_variadic_stub(codegen, &function, fixed),
-            None => {
-                let sig = signature(codegen, &function.params, &function.results);
-                codegen.module.declare_function(function.name, Linkage::Import, &sig)
-            }
+        let id = if function.name == function.symbol() {
+            let sig = signature(codegen, &function.params, &function.results);
+            codegen.module.declare_function(function.name, Linkage::Import, &sig)
+        } else {
+            define_stub(codegen, &function)
         }
         .map_err(|e| CompileError::ModuleError(e.to_string()))?;
         externs.insert(function.callee(), (id, function));
@@ -126,18 +125,23 @@ const JUMP: (&[u8], u32, Reloc, i64) = if cfg!(target_arch = "aarch64") {
     (&[0xb8, 8, 0, 0, 0, 0xe9, 0, 0, 0, 0], 6, Reloc::X86CallPLTRel4, -4)
 };
 
-/// Define a function that goes on to one that takes `...`, for one list of argument
-/// types.
-fn define_variadic_stub(codegen: &mut CodeGen, function: &ExternFunction<'_>, fixed: usize) -> ModuleResult<FuncId> {
+/// Define a function that jumps to a C function which has more than one list of types: one
+/// that takes `...`, or one that two modules declare with different types.
+fn define_stub(codegen: &mut CodeGen, function: &ExternFunction<'_>) -> ModuleResult<FuncId> {
     let mut params = function.params.clone();
-    if VARIADIC_ON_STACK {
+    if let (true, Some(fixed)) = (VARIADIC_ON_STACK, function.fixed) {
         params[fixed..].fill(WORD);
         params.splice(fixed..fixed, vec![WORD; variadic_padding(function)]);
     }
     let sig = signature(codegen, &params, &function.results);
     let stub = codegen.module.declare_function(function.name, Linkage::Local, &sig)?;
-    let empty = codegen.module.make_signature();
-    let target = codegen.module.declare_function(function.symbol(), Linkage::Import, &empty)?;
+    let target = match codegen.module.get_name(function.symbol()) {
+        Some(FuncOrDataId::Func(declared)) => declared,
+        _ => {
+            let empty = codegen.module.make_signature();
+            codegen.module.declare_function(function.symbol(), Linkage::Import, &empty)?
+        }
+    };
     let (code, offset, kind, addend) = JUMP;
     let name = ModuleRelocTarget::user(0, target.as_u32());
     codegen.module.define_function_bytes(stub, 16, code, &[ModuleReloc { offset, kind, name, addend }])?;

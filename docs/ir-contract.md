@@ -72,7 +72,10 @@ extern NAME RESULT TYPE...   declares a C function that the program calls, with
                              `...` has a line for each list of types that calls
                              give it: `...` stands ahead of those types, and
                              NAME goes on with them after a dot, as in
-                             `extern printf.i32.f64 i32 i64 ... i32 f64`.
+                             `extern printf.i32.f64 i32 i64 ... i32 f64`. if two
+                             modules declare a function with different types, it
+                             has a line for each, and NAME in the second one goes
+                             on with all of its types: `extern labs.i32.i32 i32 i32`.
                              a struct is split into parts by the front end
                              (`compiler/c_layout.pith`). a RESULT such as
                              `i64+f64` is a struct that comes back in parts: the

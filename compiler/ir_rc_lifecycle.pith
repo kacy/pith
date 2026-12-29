@@ -2029,13 +2029,7 @@ pub fn ir_release_owned_method_args(node: Node, arg_regs: List[Int], skip_pos: I
         expr_idx := ir_method_call_arg_expr(node, i)
         if expr_idx < 0:
             continue
-        if not ir_arg_release_is_skipped(expr_idx):
-            ir_release_owned_operand(expr_idx, reg, ir_infer_type(expr_idx))
-        # a fresh optional shell handed to a method dies with the call the
-        # same way it does for a plain function. `obj.take(maybe(i))` leaked
-        # its shell per call. a fresh result box is released on the same terms.
-        ir_release_fresh_optional_arg(expr_idx, reg)
-        ir_release_fresh_result_arg(expr_idx, reg)
+        ir_release_fresh_arg(expr_idx, reg)
 
 # true for a builtin whose result may BE one of its arguments rather than a
 # value the receiver keeps a count for. `get_default` is the only one: it
@@ -2070,6 +2064,26 @@ pub fn ir_method_result_retains_over_args(emit_name: String) -> Bool:
 fn ir_method_result_transfers_count(emit_name: String) -> Bool:
     return emit_name == "map_take" or emit_name == "map_take_ikey" or emit_name == "map_take_bkey"
 
+## release what the call argument at `expr_idx` leaves behind once the call returns. a widened
+# argument's register is a wrapper that the operand release must not touch, but the wrapper
+# is a fresh shell this caller built, and the shell releases know how to drop it.
+pub fn ir_release_fresh_arg(expr_idx: Int, reg: Int):
+    if ir_arg_release_is_skipped(expr_idx):
+        ir_release_fresh_shell(expr_idx, reg)
+    else:
+        ir_release_fresh_operand(expr_idx, reg)
+
+## release the value of the operand at `expr_idx` when nothing but the operation it fed ever
+## held it: a string, a struct or a container built in place, or a tuple, an optional or a
+## result that a call returned.
+pub fn ir_release_fresh_operand(expr_idx: Int, reg: Int):
+    ir_release_owned_operand(expr_idx, reg, ir_infer_type(expr_idx))
+    ir_release_fresh_shell(expr_idx, reg)
+
+fn ir_release_fresh_shell(expr_idx: Int, reg: Int):
+    ir_release_fresh_optional_arg(expr_idx, reg)
+    ir_release_fresh_result_arg(expr_idx, reg)
+
 ## release owned args.
 pub fn ir_release_owned_args(node: Node, start_idx: Int, arg_regs: List[Int]):
     mut reg_i := 0
@@ -2087,13 +2101,7 @@ pub fn ir_release_owned_args(node: Node, start_idx: Int, arg_regs: List[Int]):
         if ir_stack_closure_regs.contains(arg_regs[reg_i]):
             reg_i += 1
             continue
-        if ir_arg_release_is_skipped(expr_idx) == false:
-            ir_release_owned_operand(expr_idx, arg_regs[reg_i], ir_infer_type(expr_idx))
-        # a widened argument's register is a wrapper the operand release must
-        # not touch (above), but the wrapper itself is a fresh shell this
-        # caller built, and the fresh-optional release knows how to drop it.
-        ir_release_fresh_optional_arg(expr_idx, arg_regs[reg_i])
-        ir_release_fresh_result_arg(expr_idx, arg_regs[reg_i])
+        ir_release_fresh_arg(expr_idx, arg_regs[reg_i])
         reg_i += 1
 
 # a result box owns its payload but has no destructor, which is fine while a
@@ -2354,7 +2362,7 @@ fn ir_owned_arg_kind_releases(arg_kind: String) -> Bool:
 # getter (`show(xs.get(0))`) had the container's own element count dropped
 # out from under it. the plain release has neither problem, because it never
 # touches the payload directly.
-pub fn ir_release_fresh_optional_arg(expr_idx: Int, reg: Int):
+fn ir_release_fresh_optional_arg(expr_idx: Int, reg: Int):
     if not ir_expr_is_fresh_optional_shell(expr_idx) and not ir_expr_is_fresh_tuple(expr_idx):
         return
     ir_emit_call1(ir_reg(), "pith_struct_release", "void", reg)
@@ -2722,6 +2730,8 @@ fn ir_read_hands_over_a(expr_idx: Int, kind: String) -> Bool:
     if en.kind == "call" or en.kind == "method_call" or en.kind == "await":
         return not ir_value_extraction_is_uncounted(expr_idx)
     if ir_is_branching_expr_kind(en.kind) or en.kind == "field_access" or en.kind == "index":
+        return not ir_expr_is_borrowed(expr_idx)
+    if en.kind == "try" or en.kind == "try_expr" or en.kind == "catch_expr" or en.kind == "catch_block":
         return not ir_expr_is_borrowed(expr_idx)
     return false
 

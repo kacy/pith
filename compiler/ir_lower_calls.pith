@@ -20,7 +20,7 @@ from ir_extern import ir_emit_address_of, ir_emit_c_call, ir_emit_function_point
 from ir_storage_emit import ir_emit_element_tag_const, ir_emit_tls_load, ir_name_is_func_local, ir_name_is_threadlocal
 from ir_type_infer import ir_checked_struct_field_index, ir_bound_fn_target, ir_call_retkind_for_name, ir_call_returns_pair, ir_callee_is_function_expr, ir_callee_uses_result_abi, ir_channel_send_needs_retain, ir_container_store_takes_count, ir_devirtualized_lambda_target, ir_explicit_generic_concrete_types, ir_infer_type, ir_is_unsigned_word, ir_is_channel_send_name, ir_legacy_call_result_wraps, ir_list_ctor_for_elem_kind, ir_list_kind_store_name, ir_lookup_impl_method_for, ir_map_get_or_insert_kind_name, ir_map_kind_store_name, ir_method_call_arg_expr, ir_method_call_is_closure_field, ir_method_receiver_type, ir_owned_container_store_name, ir_queue_generic_call, ir_queue_generic_method_call, ir_specialize_static_callee, ir_store_learns_kind, ir_temp_name, ir_variant_receiver_enum_name, ir_wrap_to_tid
 from ir_analysis import ir_call_needs_no_pins, ir_callee_runs_user_code, ir_later_operands_drop, ir_local_closure_arg_positions, ir_result_arg_release_helper_name, ir_subtree_keeps_storage, ir_tuple_cascade_signature, ir_tuple_stack_cascade_helper_name
-from ir_rc_lifecycle import ir_arg_pin_kind, ir_attach_result_box_dtor, ir_bind_fn_specialization, ir_call_operand_exprs, ir_emit_release_result_error, ir_emit_result_box_release, ir_emit_result_box_unshare, ir_expr_is_borrowed, ir_expr_is_fresh_optional_shell, ir_extraction_operand_class, ir_field_receiver_is_owned_temp, ir_fn_arg_bindings, ir_higher_order_fn_may_drop, ir_higher_order_walk_done, ir_higher_order_walk_list, ir_higher_order_walk_list_owned, ir_inflight_pop_n, ir_method_result_retains_over_args, ir_optional_subject_is_owned, ir_owned_receiver_getter_payload_kind, ir_pin_arg_inflight, ir_pin_inflight, ir_pin_operand, ir_release_fresh_result_arg, ir_release_owned_args, ir_release_owned_method_args, ir_release_owned_operand, ir_runtime_opt_producer_payload_kind, ir_unpin_args, ir_unpin_inflight
+from ir_rc_lifecycle import ir_arg_pin_kind, ir_attach_result_box_dtor, ir_bind_fn_specialization, ir_call_operand_exprs, ir_emit_release_result_error, ir_emit_result_box_release, ir_emit_result_box_unshare, ir_expr_is_borrowed, ir_expr_is_fresh_optional_shell, ir_extraction_operand_class, ir_field_receiver_is_owned_temp, ir_fn_arg_bindings, ir_higher_order_fn_may_drop, ir_higher_order_walk_done, ir_higher_order_walk_list, ir_higher_order_walk_list_owned, ir_inflight_pop_n, ir_method_result_retains_over_args, ir_optional_subject_is_owned, ir_owned_receiver_getter_payload_kind, ir_pin_arg_inflight, ir_pin_inflight, ir_pin_operand, ir_release_fresh_arg, ir_release_fresh_result_arg, ir_release_owned_args, ir_release_owned_method_args, ir_release_owned_operand, ir_runtime_opt_producer_payload_kind, ir_unpin_args, ir_unpin_inflight
 from ir_display_emit import ir_emit_result_value_to_string
 from ir_dtors_tracers import ir_emit_share_expr, ir_emit_share_reg
 from ir_synth_helpers import ir_emit_devirtualized_call, ir_emit_index_search_to_optional, ir_emit_ok_result_tuple, ir_emit_result_reg_call, ir_emit_wrapped_legacy_result, ir_interface_method_names, ir_push_channel_ctor_args, ir_wrap_legacy_call_result
@@ -687,21 +687,9 @@ fn ir_emit_list_index_search(node: Node, obj_type: String, hooks: IrEmitHooks) -
         elem_kind = "string"
 
     out_r := ir_emit_list_index_search_loop(list_r, target_r, ir_retkind(elem_kind), ir_list_element_tid(list_idx), ir_temp_name("__list_index_result"), ir_temp_name("__list_index_i"))
-    # a fresh shell dies with the scan: a widened one owns its payload through
-    # the destructor ir_emit_value_for_target attached, a `none` holds
-    # nothing, and a call-produced one (`xs.contains(maybe(i))`) owns or
-    # borrows its payload exactly as it would in any other argument position,
-    # so releasing the shell is the whole of it in every case.
-    if ir_expr_is_fresh_optional_shell(target_idx):
-        ir_rc_release_reg(target_r, "tuple")
-    else:
-        # a plain fresh target dies with the scan, exactly as it would with the
-        # call it would otherwise have fed: the loop only reads it. this used to
-        # be unreachable, because a search compared pointers and a fresh operand
-        # could never match; comparing structurally made `xs.contains(a + b)`
-        # and `bs.contains(bytes.from_string_utf8(s))` worth writing, and every
-        # one of them stranded its operand.
-        ir_release_owned_operand(target_idx, target_r, ir_infer_type(target_idx))
+    # a fresh target dies with the scan, exactly as it would with the call it
+    # would otherwise have fed: the loop only reads it.
+    ir_release_fresh_arg(target_idx, target_r)
     # the list dies with the scan too when nothing else holds it: a literal
     # (`["a", "b"].contains(x)`) or a call result. a borrowed list is left
     # alone. the scan returns an index, never an element, so nothing it hands

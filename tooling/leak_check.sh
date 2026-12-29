@@ -270,6 +270,9 @@ cases=(
   "tests/leaks/leak_decode_path_walk SHAPE=missing"
   tests/leaks/leak_iflet_return
   tests/leaks/leak_enum_compare_temp
+  tests/leaks/leak_compare_fresh_struct
+  tests/leaks/leak_compare_fresh_tuple
+  tests/leaks/leak_unwrapped_tuple_operand
   "tests/leaks/leak_crosskind_binding SHAPE=1"
   "tests/leaks/leak_crosskind_binding SHAPE=2"
   "tests/leaks/leak_crosskind_binding SHAPE=3"

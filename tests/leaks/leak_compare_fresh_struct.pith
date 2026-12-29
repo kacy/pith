@@ -1,0 +1,59 @@
+# `==` and `!=` on two structs compare their identity, and the comparison is the only
+# reader of a struct built for it. `xs[0] == Item(..)` never released that struct.
+import leakprobe as probe
+
+interface Named:
+    fn name() -> String
+
+struct Item:
+    label: String
+
+impl Named for Item:
+    fn name() -> String:
+        return self.label
+
+struct Pair[T]:
+    left: T
+    right: T
+
+fn make(i: Int) -> Item:
+    return Item("k{i % 5}")
+
+fn named(i: Int) -> Named:
+    return Item("k{i % 5}")
+
+fn wrapped[T](a: T, b: T) -> Bool:
+    return Pair(a, b) == Pair(a, b)
+
+fn compare(items: List[Item], names: List[Named], i: Int) -> Int:
+    mut n := 0
+    if items[0] == Item("k{i % 7}"):
+        n += 1
+    if make(i) != items[0]:
+        n += 2
+    if make(i) == make(i + 1):
+        n += 4
+    if names[0] == named(i) or wrapped(items[0], items[0]):
+        n += 8
+    mut k := 0
+    while make(k) != items[0] and k < 2:
+        k += 1
+    match i:
+        j if make(j) == items[0] => n += 16
+        _ => n += k
+    same := (if i % 2 == 0: make(i) else: items[0]) == items[0]
+    if same:
+        n += 32
+    return n
+
+fn main():
+    rounds := probe.rounds()
+    items := [make(0)]
+    names := [named(0)]
+    mut total := 0
+    for i in 0..rounds:
+        total += compare(items, names, i)
+    if total == 0:
+        print("impossible")
+    kb := probe.peak_kb()
+    print("{kb}")

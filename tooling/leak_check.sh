@@ -64,6 +64,7 @@ cases=(
   tests/leaks/leak_template_markdown
   tests/leaks/leak_io_registry_drop
   tests/leaks/leak_byte_array_drop
+  tests/leaks/leak_array_in_struct
   tests/leaks/leak_returned_shell_dtor
   tests/leaks/leak_weak_if_let_shell
   tests/leaks/leak_match_call_subject

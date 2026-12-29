@@ -1,0 +1,59 @@
+# structs that hold an array: made, used once, replaced while in use, listed as text and
+# given to a task
+
+import leakprobe as probe
+
+struct Row:
+    name: String
+    cells: Array[Int, 40]
+    grid: Array[Array[UInt8, 3], 2] = [[1, 2, 3], [4, 5, 6]]
+
+struct Holder:
+    row: Row
+
+fn made(n: Int) -> Row:
+    return Row("row {n}", Array[Int, 40](n))
+
+fn replace(holder: Holder, n: Int) -> Int:
+    holder.row = made(n)
+    return n % 40
+
+fn first(cells: Array[Int, 40]) -> Int:
+    return cells[0]
+
+fn may_fail(n: Int) -> Int!:
+    if n % 2 == 0:
+        fail "even {n}"
+    return n % 40
+
+fn store(holder: Holder, n: Int) -> Int!:
+    holder.row.cells[replace(holder, n) + may_fail(n)! - may_fail(n)!] = may_fail(n / 2)!
+    made(n).cells[may_fail(n / 4)!] = n
+    return made(n).cells[n]
+
+fn work(holder: Holder, n: Int) -> Int:
+    mut total := made(n).cells[3] + first(made(n).cells) + holder.row.cells[replace(holder, n)]
+    holder.row.cells[replace(holder, n)] += replace(holder, n + 1)
+    holder.row.cells = made(n).cells
+    holder.row.grid[n % 2] = [holder.row.grid[0][n % 3], made(n).grid[1][2], 0]
+    total += store(holder, n).unwrap_or(1) + store(holder, n % 40).unwrap_or(1)
+    for cell in made(n).cells:
+        total += cell
+    total += made(n).cells.to_list().len() + "{made(n)}".len()
+    row := made(n)
+    alone := row.cells
+    total += await (spawn first(alone))
+    if row.cells == alone and alone != holder.row.cells:
+        total += 1
+    return total
+
+fn main():
+    holder := Holder(made(0))
+    mut total := 0
+    for round in 0..probe.rounds():
+        # each struct has more than 350 bytes, so one round in 17 shows a leak
+        if round % 17 == 0:
+            total += work(holder, round)
+    if total < 0:
+        print("unreachable")
+    print("{probe.peak_kb()}")

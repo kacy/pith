@@ -2,7 +2,7 @@
 # std module that the compiler adds to a program that calls one of them. the function has
 # the builtin's name as its symbol, where it takes the place of the runtime's.
 
-from parser import parsed_a_set
+from ast import Node, binding_name, get_node
 
 ## the module with what an assertion calls where it fails, ...
 pub ASSERTIONS := "std.runtime.assertions"
@@ -130,38 +130,61 @@ pub fn builtin_method(type_name: String, name: String) -> String:
     prefix := TYPES_WITH_METHODS.get(type_name).unwrap_or("")
     return if prefix != "" and PITH_BUILTINS.contains_key(prefix + name): prefix + name else: ""
 
-# whether a source may have a text like `{name:>10}`, which `format_pad` makes
-fn may_pad(source: String) -> Bool:
-    mut at := source.index_of(":")
-    while at >= 0 and at + 2 < source.len():
-        code := ord(source[at + 1])
-        # a digit, or `<`, `>` or `^`
-        if code >= ord("0") and code <= ord("9") or code == ord("<") or code == ord(">") or code == ord("^"):
-            return true
-        at = pith_cstring_index_of_from(source, ":", at + 1)
-    return false
-
-## the modules with the builtins that a source may call: it has their names somewhere.
-pub fn builtin_modules_for(source: String) -> Set[String]:
-    mut modules: Set[String] := {}
-    if source.contains("assert"):
-        modules.add(ASSERTIONS)
-    if may_pad(source):
-        modules.add(TEXT)
-    # what makes a value of a type names it, so there is no need to look for the methods
-    if source.contains("Semaphore") or source.contains("WaitGroup"):
-        modules.add(SYNC)
-    if source.contains("Set[") or parsed_a_set():
-        modules.add(SETS)
+# the modules of the names that a program calls builtins by, and of the types whose methods
+# are builtins. a method of a String has its own name, without the start of the builtin's.
+fn modules_by_name() -> Map[String, String]:
+    mut modules := {"Set": SETS, "Semaphore": SYNC, "WaitGroup": SYNC, "assert": ASSERTIONS, "assert_eq": ASSERTIONS, "assert_ne": ASSERTIONS}
     for name, module in PITH_BUILTINS:
-        called := if name.starts_with(STRING_METHOD): "." + name.substring(STRING_METHOD.len(), name.len()) else: name
-        if not modules.contains(module) and source.contains(called):
-            modules.add(module)
+        if name.starts_with(STRING_METHOD):
+            modules[name.substring(STRING_METHOD.len(), name.len())] = module
+        elif module != SETS and module != SYNC:
+            modules[name] = module
+    return modules
+
+MODULES_BY_NAME := modules_by_name()
+
+# whether a node is the declaration of a variable as an empty `{}` without a type. it is a
+# set if the first thing that needs its type adds an element, or looks for one.
+fn is_untyped_braces(node: Node) -> Bool:
+    if node.kind != "binding" or node.children.len() != 1:
+        return false
+    value := get_node(node.children[0])
+    return value.kind == "map" and value.children.is_empty()
+
+## the modules with the builtins that the nodes from `start` to before `end` may call. the
+## types aren't known yet, so a method counts by its name.
+pub fn builtin_modules_of(start: Int, end: Int) -> Set[String]:
+    mut modules: Set[String] := {}
+    mut untyped: Set[String] := {}
+    mut used_as_sets: Set[String] := {}
+    for idx in start..end:
+        node := get_node(idx)
+        if node.kind == "set":
+            modules.add(SETS)
+        elif node.kind == "interp_spec":
+            modules.add(TEXT)
+        elif is_untyped_braces(node):
+            untyped.add(binding_name(node.value))
+        elif node.kind == "method_call" and (node.value == "add" or node.value == "contains"):
+            used_as_sets.add(get_node(node.children[0]).value)
+        elif ["ident", "type", "generic_type", "method_call", "field_access"].contains(node.kind):
+            if let module = MODULES_BY_NAME.get(node.value):
+                modules.add(module)
+    for name in untyped:
+        if used_as_sets.contains(name):
+            modules.add(SETS)
     return modules
 
 ## the names of a module's builtins.
 pub fn builtins_of(module_path: String) -> List[String]:
     return PITH_BUILTINS.keys().filter(fn(name: String) => PITH_BUILTINS[name] == module_path)
+
+## the builtins for a set of numbers, or for one of Strings or Bytes.
+pub fn builtins_of_set(has_numbers: Bool) -> List[String]:
+    names := builtins_of(SETS)
+    if not has_numbers:
+        return names.filter(fn(name: String) => not name.ends_with("_int"))
+    return names.filter(fn(name: String) => name.ends_with("_int") or not (names.contains(name + "_int") or name.ends_with("_bytes")))
 
 ## whether a function of a module is a builtin.
 pub fn is_pith_builtin(module_path: String, name: String) -> Bool:

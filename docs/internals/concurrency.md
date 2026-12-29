@@ -804,6 +804,18 @@ The rest of the rough edges:
   already yields on its own and never needs this. One gap: a task sitting
   inside a long native runtime call (a large file read, say) is not preempted
   until it returns to Pith code and hits the next back-edge.
+
+  Some loops have fewer checks. A short loop that counts up by one and calls
+  nothing checks once per 512 passes. If it also counts to a constant of at most
+  64, as `for i in 0..4` does, it has no check of its own. Its start must not be
+  negative, and it may run at most 8,192 IR instructions, counting those of the
+  loops inside it. Such a loop has one check ahead of it when no other loop contains it, so a
+  function that calls itself still reaches a check. It also has one when it runs
+  more than 512 instructions, because one pass of the loop around it can hold many
+  of these loops. The longest stretch without a check is a batch of 512 passes. If
+  every read misses the cache, that takes 2.4 ms on LLVM and 5 ms on Cranelift,
+  and the longest loop without a check takes 0.1 ms. `make green-short-loops`
+  tests that such loops can be interrupted.
 - Fewer workers means more locality. At `PITH_GREEN_WORKERS=1` a whole
   pipeline shares one worker with no cross-thread wakes at all, which is often
   the fastest setting for a single connection even though it uses one core;

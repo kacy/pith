@@ -6,7 +6,7 @@
 
 use std::borrow::Cow;
 
-use crate::bytes::{bytes_if_live, with_bytes3};
+use crate::bytes::{bytes_if_live, with_bytes, with_bytes3};
 use crate::collections::list::{with_list_ref_handle, ListTypeTag};
 use crate::ffi_util::{with_cstr_bytes, with_cstr_bytes2};
 
@@ -835,21 +835,11 @@ pub unsafe extern "C" fn pith_bytes_index_of_alt_pair_from(text: i64, one: i64, 
 /// `pith_bytes_index_of_alt_pair_from` for the parts of a `List[Bytes]`.
 ///
 /// # Safety
-/// There are `count` bytes at `text`, and `parts` is a list handle or garbage.
+/// `text` is a `Bytes` handle and `parts` a list handle, or they are garbage.
 #[no_mangle]
-pub unsafe extern "C" fn pith_bytes_find_first(text: *const u8, count: i64, parts: i64, start: i64, any_case: i64) -> i64 {
-    // SAFETY: the caller's promise.
-    place_or_minus_one(unsafe { find_first_of_list(bytes_at(text, count), parts, start, any_case) })
-}
-
-/// The bytes that a caller in Pith has at an address, which can be null for none.
-///
-/// # Safety
-/// There are `count` bytes at `start`, and they do not change while the slice is used.
-#[inline(always)]
-unsafe fn bytes_at<'a>(start: *const u8, count: i64) -> &'a [u8] {
-    // SAFETY: the caller's promise.
-    if start.is_null() { &[] } else { unsafe { std::slice::from_raw_parts(start, count as usize) } }
+pub unsafe extern "C" fn pith_bytes_index_of_multi_from(text: i64, parts: i64, start: i64, any_case: i64) -> i64 {
+    // SAFETY: the helpers check each handle.
+    place_or_minus_one(unsafe { with_bytes(text, |text| find_first_of_list(text, parts, start, any_case)) }.flatten())
 }
 
 /// The first place at `start` or after it where a text has a part of a list, or -1. An empty
@@ -858,7 +848,7 @@ unsafe fn bytes_at<'a>(start: *const u8, count: i64) -> &'a [u8] {
 /// # Safety
 /// `text` is null or a string, and `parts` is a list handle or garbage.
 #[no_mangle]
-pub unsafe extern "C" fn pith_string_find_first(text: *const i8, parts: i64, start: i64) -> i64 {
+pub unsafe extern "C" fn pith_cstring_index_of_multi_from(text: *const i8, parts: i64, start: i64) -> i64 {
     // SAFETY: the caller's promise.
     place_or_minus_one(unsafe { with_cstr_bytes(text, |text| find_first_of_list(text, parts, start, 0)) }.flatten())
 }

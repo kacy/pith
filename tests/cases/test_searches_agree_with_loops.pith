@@ -1,0 +1,133 @@
+# every search of String and of std.bytes against a loop that looks at one place after the
+# other. the texts are random, of a few different bytes, with NUL and pieces of UTF-8
+# characters. the parts have every size from 0, and searches start outside of the text too.
+
+import std.bytes as bytes
+import std.strings as strings
+from std.collections import any
+
+ROUNDS := 20000
+
+# letters in both cases and what is next to them in ASCII, and bytes with the top bit
+ALPHABETS := ["ab", "aAbB@`[\{zZ", "\0,\"é€"]
+
+mut state := 20261229
+
+fn below(limit: Int) -> Int:
+    state = (state * 1103515245 + 12345) % 2147483648
+    return state / 65536 % limit
+
+fn random_text(size: Int, alphabet: String) -> String:
+    mut characters: List[String] := []
+    for _ in 0..size:
+        characters.push(alphabet[below(alphabet.len())])
+    return characters.join("")
+
+# the bytes from `start` up to `end`, each one as a string. a byte can be a part of a character.
+fn single_bytes(text: String, start: Int, end: Int) -> List[String]:
+    mut found: List[String] := []
+    for at in start..min(end, text.len()):
+        found.push(text[at])
+    return found
+
+fn folded(byte: Int) -> Int:
+    return if byte >= ord("A") and byte <= ord("Z"): byte + 32 else: byte
+
+fn is_at(text: String, at: Int, part: String, any_case: Bool) -> Bool:
+    if at + part.len() > text.len():
+        return false
+    for i in 0..part.len():
+        here := ord(text[at + i])
+        wanted := ord(part[i])
+        if here != wanted and not (any_case and folded(here) == folded(wanted)):
+            return false
+    return true
+
+# the first place at `start` or after it that has one of the parts. empty ones don't count.
+fn first_of(text: String, start: Int, parts: List[String], any_case: Bool) -> Int:
+    for at in max(start, 0)..text.len():
+        if any(parts, fn(part: String) => part != "" and is_at(text, at, part, any_case)):
+            return at
+    return -1
+
+fn expect(name: String, found: Int, wanted: Int, text: String, start: Int):
+    if found != wanted:
+        codes := single_bytes(text, 0, text.len()).map(fn(c: String) => "{ord(c)}").join(" ")
+        print("{name} from {start} is {found}, not {wanted}, in {codes}")
+        exit(1)
+
+fn expect_yes(name: String, found: Bool, wanted: Bool, text: String):
+    expect(name, if found: 1 else: 0, if wanted: 1 else: 0, text, 0)
+
+# texts with a part almost everywhere, which take other paths than random ones
+fn check_near_misses():
+    row := "aabaaaabaaaaaaaab"
+    almost := "aAbaaaab@aaaaaaab"
+    for ending in ["", row, almost, "aabaaaabbaaaaaaab", "AABAAAABAAAAAAACB"]:
+        text := row.repeat(40) + ending + row
+        data := bytes.from_string_utf8(text)
+        for parts in [["aabaaaabbaaaaaaab", almost], ["aabaaaabaaaaaaacb", "aab@"], ["a[b", "aabaaaabbaaaaaaab", "aAbaaaab@"], ["aabaaaab`aaaaaaab", "ab" + row + "b"]]:
+            needles := parts.map(bytes.from_string_utf8)
+            for start in [0, 5, 679, 681]:
+                pair := first_of(text, start, [parts[0], parts[1]], false)
+                expect("index_of_alt_pair_from", bytes.index_of_alt_pair_from(data, needles[0], needles[1], start), pair, text, start)
+                expect("index_of_multi_from", bytes.index_of_multi_from(data, needles, start), first_of(text, start, parts, false), text, start)
+                expect("index_of_multi_ascii_case_from", bytes.index_of_multi_ascii_case_from(data, needles, start), first_of(text, start, parts, true), text, start)
+                expect("index_of_ascii_case_from", bytes.index_of_ascii_case_from(data, needles[0], start), first_of(text, start, [parts[0]], true), text, start)
+
+# a search for more than two parts looks at 1024 places, then at 2048 and so on. a part can be
+# on both sides of such an edge, or start right at it.
+fn check_edges():
+    parts := ["xyz", "Q", "yx", "z@z"]
+    needles := parts.map(bytes.from_string_utf8)
+    for start in [0, 1, 700]:
+        for edge in [start + 1024, start + 3072]:
+            for at in edge - 3..edge + 3:
+                for part in parts:
+                    text := ".".repeat(at) + part + ".".repeat(9)
+                    data := bytes.from_string_utf8(text)
+                    expect("index_of_multi_from", bytes.index_of_multi_from(data, needles, start), at, text, start)
+                    expect("index_of_multi_ascii_case_from", bytes.index_of_multi_ascii_case_from(data, needles, start), at, text, start)
+
+fn main():
+    check_near_misses()
+    check_edges()
+    mut hits := 0
+    for round in 0..ROUNDS:
+        alphabet := ALPHABETS[round % ALPHABETS.len()]
+        text := random_text(below(if round % 4 == 0: 400 else: 50), alphabet)
+        start := below(text.len() + 6) - 3
+        mut parts: List[String] := []
+        for _ in 0..below(11):
+            # most parts are pieces of the text, so that they are often there
+            size := below(9)
+            at := below(text.len() + 1)
+            parts.push(if below(3) == 0: random_text(size, alphabet) else: single_bytes(text, at, at + size).join(""))
+        one := if parts.is_empty(): "" else: parts[0]
+        two := if parts.len() < 2: "" else: parts[1]
+        members := random_text(below(12), ALPHABETS[2])
+        each_member := single_bytes(members, 0, members.len())
+
+        place := if one == "": 0 else: first_of(text, 0, [one], false)
+        expect("index_of", text.index_of(one), place, text, 0)
+        expect_yes("contains", text.contains(one), place >= 0, text)
+        expect_yes("starts_with", text.starts_with(one), place == 0, text)
+        expect_yes("ends_with", text.ends_with(one), one.len() <= text.len() and is_at(text, text.len() - one.len(), one, false), text)
+        expect("index_of_any", text.index_of_any(members), first_of(text, 0, each_member, false), text, 0)
+        expect_yes("contains_any", strings.contains_any(text, parts), parts.contains("") or first_of(text, 0, parts, false) >= 0, text)
+
+        data := bytes.from_string_utf8(text)
+        needles := parts.map(bytes.from_string_utf8)
+        a := bytes.from_string_utf8(one)
+        b := bytes.from_string_utf8(two)
+        wanted := first_of(text, start, parts, false)
+        expect("index_of_from", bytes.index_of_from(data, a, start), first_of(text, start, [one], false), text, start)
+        expect("index_of_any_from", bytes.index_of_any_from(data, bytes.from_string_utf8(members), start), first_of(text, start, each_member, false), text, start)
+        expect("index_of_ascii_case_from", bytes.index_of_ascii_case_from(data, a, start), first_of(text, start, [one], true), text, start)
+        expect("index_of_alt_pair_from", bytes.index_of_alt_pair_from(data, a, b, start), first_of(text, start, [one, two], false), text, start)
+        expect("index_of_alt_pair_ascii_case_from", bytes.index_of_alt_pair_ascii_case_from(data, a, b, start), first_of(text, start, [one, two], true), text, start)
+        expect("index_of_multi_from", bytes.index_of_multi_from(data, needles, start), wanted, text, start)
+        expect("index_of_multi_ascii_case_from", bytes.index_of_multi_ascii_case_from(data, needles, start), first_of(text, start, parts, true), text, start)
+        if wanted >= 0:
+            hits += 1
+    print("{ROUNDS} texts, {hits} with one of the parts")

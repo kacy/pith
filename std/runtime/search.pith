@@ -1,0 +1,133 @@
+# std.runtime.search: the first place where a text or some bytes have one of several others,
+# and the search for letters in either case.
+#
+# `pith_find_pair` looks at up to 64 places at once. it finds the next one that has a byte
+# of one set, and a byte of another set at a distance after it. a set is the 8 bytes of a
+# word. the sets here have the first byte of two parts, and the byte of each at the end of
+# the shorter one. what the pair finds is then compared with both parts.
+
+extern "pith":
+    fn pith_find_pair(base: Pointer, count: Int, distance: Int, first: Int, second: Int) -> Int
+
+extern "c":
+    fn memcmp(one: Pointer, other: Pointer, count: Int) -> Int32
+    fn memmem(base: Pointer, count: Int, part: Pointer, size: Int) -> Pointer
+
+# how many places the search for more than two parts looks at for each two of them, at first
+WINDOW := 1024
+
+# how many places can have the pair without a part, before `memmem` does the rest. there can be
+# one more for every 8 places.
+WRONG_PLACES := 64
+
+unsafe fn byte_at(base: Pointer, at: Int) -> Int:
+    return base.load[UInt8](at).to_int()
+
+# a letter from A to Z in its other case, and any other byte as it is
+fn other_case(byte: Int) -> Int:
+    lower := bit_or(byte, 32)
+    return if lower >= ord("a") and lower <= ord("z"): bit_xor(byte, 32) else: byte
+
+# whether two words have the same bytes, when a letter from A to Z is the same as its other case
+fn is_same_in_any_case(one: Int, other: Int) -> Bool:
+    difference := bit_xor(one, other)
+    if difference == 0:
+        return true
+    if bit_and(difference, bit_not(0x2020202020202020)) != 0:
+        return false
+    # the top bit of a byte in `from_a` is set for "a" and what comes after it in ASCII, and in
+    # `after_z` for what comes after "z". no sum goes over into the next byte.
+    lower := bit_or(one, 0x2020202020202020)
+    ascii := bit_and(lower, 0x7f7f7f7f7f7f7f7f)
+    from_a := ascii.wrapping_add(0x1f1f1f1f1f1f1f1f)
+    after_z := ascii.wrapping_add(0x0505050505050505)
+    letters := bit_and(from_a, bit_not(bit_or(after_z, lower)))
+    return bit_and(bit_shl(difference, 2), bit_not(letters)) == 0
+
+# whether a part is at a place. it has at least one byte.
+unsafe fn is_at(base: Pointer, count: Int, at: Int, part: Pointer, size: Int, any_case: Bool) -> Bool:
+    if size > count - at:
+        return false
+    if not any_case:
+        return byte_at(base, at) == byte_at(part, 0) and memcmp(base.offset(at), part, size) == 0
+    mut i := 0
+    while i + 8 <= size:
+        if not is_same_in_any_case(base.load[Int](at + i), part.load[Int](i)):
+            return false
+        i += 8
+    while i < size:
+        if not is_same_in_any_case(byte_at(base, at + i), byte_at(part, i)):
+            return false
+        i += 1
+    return true
+
+# the first place from `start` to `end` that `memmem` finds a part at, or `end`
+unsafe fn place_of(base: Pointer, count: Int, part: Pointer, size: Int, start: Int, end: Int) -> Int:
+    found := memmem(base.offset(start), min(count, end + size - 1) - start, part, size)
+    return if found.is_null(): end else: found.address() - base.address()
+
+# a word that has two bytes again and again. with `any_case` each has its other case after it,
+# so that a set of one letter repeats after two bytes, and one of two letters after four.
+fn set_of(one: Int, two: Int, any_case: Bool) -> Int:
+    low := bit_or(one, bit_shl(if any_case: other_case(one) else: two, 8))
+    high := if any_case: bit_or(two, bit_shl(other_case(two), 8)) else: low
+    half := bit_or(low, bit_shl(high, 16))
+    return bit_or(half, bit_shl(half, 32))
+
+## the first place from `start` to `end` where `count` bytes have one of two parts, or -1. an
+## empty part doesn't count. with `any_case`, a letter from A to Z is the same as its other case.
+pub unsafe fn find_either(base: Pointer, count: Int, one: Pointer, one_size: Int, two: Pointer, two_size: Int, start: Int, end: Int, any_case: Bool) -> Int:
+    if one_size == 0:
+        return if two_size == 0: -1 else: find_either(base, count, two, two_size, two, two_size, start, end, any_case)
+    if two_size == 0:
+        return find_either(base, count, one, one_size, one, one_size, start, end, any_case)
+    distance := min(one_size, two_size) - 1
+    first := set_of(byte_at(one, 0), byte_at(two, 0), any_case)
+    second := set_of(byte_at(one, distance), byte_at(two, distance), any_case)
+    places := min(end, count - distance)
+    mut at := start
+    mut wrong := 0
+    while at < places:
+        found := pith_find_pair(base.offset(at), places - at, distance, first, second)
+        if found < 0:
+            return -1
+        at += found
+        if is_at(base, count, at, one, one_size, any_case) or is_at(base, count, at, two, two_size, any_case):
+            return at
+        at += 1
+        wrong += 1
+        if not any_case and wrong > WRONG_PLACES + (at - start) / 8:
+            sooner := place_of(base, count, one, one_size, at, end)
+            place := place_of(base, count, two, two_size, at, sooner)
+            return if place < end: place else: -1
+    return -1
+
+## the first place at `start` or after it where `count` bytes have one of the parts, or -1.
+## empty parts and `any_case` are as for `find_either`.
+pub unsafe fn find_first[T](base: Pointer, count: Int, parts: List[T], start: Int, any_case: Bool) -> Int:
+    last := parts.len() - 1
+    if last < 0:
+        return -1
+    mut at := max(start, 0)
+    # each two parts look at a few places before the next two do, so that a part that is near
+    # is found without a look at the whole text
+    mut window := if last < 2: count else: WINDOW
+    while at < count:
+        end := min(count, at + window)
+        mut found := end
+        mut i := 0
+        while i <= last:
+            j := min(i + 1, last)
+            place := find_either(base, count, parts[i].pointer(), parts[i].len(), parts[j].pointer(), parts[j].len(), at, found, any_case)
+            if place >= 0:
+                found = place
+            i += 2
+        if found < end:
+            return found
+        at = end
+        window *= 2
+    return -1
+
+## the first place at `start` or after it where a text has one of the parts, or -1.
+pub fn text_index_of_first(text: String, parts: List[String], start: Int) -> Int:
+    return unsafe find_first(text.pointer(), text.len(), parts, start, false)

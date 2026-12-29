@@ -775,17 +775,25 @@ fn bytes_mask_eq16_impl(data: &[u8], off: i64, byte: i64) -> i64 {
     if !(0..=255).contains(&byte) {
         return 0;
     }
-    let Some(window) = bytes_window16(data, off) else {
-        return 0;
-    };
-    let target = byte as u8;
-    let mut mask = 0i64;
-    for (j, &b) in window.iter().enumerate() {
-        if b == target {
-            mask |= 1i64 << j;
-        }
-    }
-    mask
+    bytes_window16(data, off).map_or(0, |window| equal_bytes(window, byte as u8))
+}
+
+#[inline(always)]
+fn equal_bytes(window: &[u8], byte: u8) -> i64 {
+    let bits = window.iter().enumerate();
+    bits.fold(0, |mask, (j, &b)| mask | i64::from(b == byte) << j)
+}
+
+/// Which of the 16 bytes at `start` are `byte`: bit `j` is set if the one at
+/// `start + j` is. The codegen inlines this, as it does `pith_load_u8`.
+///
+/// # Safety
+/// The 16 bytes from `start` on must be readable.
+#[no_mangle]
+pub unsafe extern "C" fn pith_mask_eq16(start: i64, byte: i64) -> i64 {
+    // SAFETY: Caller guarantees that the 16 bytes are readable.
+    let window = unsafe { (start as *const [u8; 16]).read() };
+    equal_bytes(&window, byte as u8)
 }
 
 /// 16-bit mask over `handle[off..off + 16)` where bit `j` is set iff

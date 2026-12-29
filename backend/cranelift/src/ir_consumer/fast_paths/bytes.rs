@@ -287,6 +287,20 @@ pub(super) fn inline_bytes_mask_eq16(
     )
 }
 
+/// Inline `pith_mask_eq16(start, byte)`: the same for 16 bytes at an address.
+pub(super) fn inline_mask_eq16(
+    builder: &mut FunctionBuilder<'_>,
+    start: Value,
+    byte: Value,
+) -> Value {
+    let flags = MemFlags::new()
+        .with_notrap()
+        .with_endianness(Endianness::Little);
+    let chunk = builder.ins().load(types::I8X16, flags, start, 0);
+    let equal = cmp_chunk_byte(builder, chunk, IntCC::Equal, byte);
+    builder.ins().vhigh_bits(types::I64, equal)
+}
+
 /// Inline `bytes_mask_any4_16(bytes, off, b0, b1, b2, b3)`: 16-byte unaligned
 /// vector load (`ELEM_FLAGS`), 4-way byte equality `bor` tree, and `vhigh_bits`
 /// into a 16-bit `i64` mask.

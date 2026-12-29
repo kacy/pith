@@ -778,6 +778,7 @@ block from the thread's freelist in place (`pith.struct_new` in `prelude.ll`) an
 `bytes_read_word`, Cranelift `v128` 16-byte SIMD masks (`bytes_mask_eq16`,
 `bytes_mask_any4_16`, `bytes_mask_lt16`), `byte_buffer_{len,write_byte,write_word}`,
 `pith_bytes_data_ptr`, raw load/store helpers (`pith_load_u*`, `pith_store_u*`),
+`pith_mask_eq16` (which of 16 bytes at an address have a given value),
 `pith_cstring_byte_at`, `pith_cstring_len`, `pith_list_len`, `pith_list_get_value(_unchecked)`,
 `pith_list_get_value_strict`, `pith_list_set_value*`,
 `rcall ... pith_list_get_opt_pair`, struct/weak/closure handle helpers

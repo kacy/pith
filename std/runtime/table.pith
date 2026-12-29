@@ -532,12 +532,12 @@ pub fn remove_entry(mut table: Table, slot: Int):
     slots := table.slots
     mask := mask_of(table)
     # a search goes past this slot only if there was a group without an empty slot that this one
-    # was in. if there can't have been any, the slot is empty again. a group of a table with up
-    # to 8 slots has all of them, and at least one is empty.
+    # was in. if there can't have been any, the slot is empty again. in a table with 4 or 8
+    # slots, `full` is always less than 16.
     before := unsafe pith_mask_eq16(slots.offset(bit_and(slot.wrapping_sub(16), mask)), EMPTY)
     after := unsafe pith_mask_eq16(slots.offset(slot), EMPTY)
     full := before.leading_zeros().wrapping_sub(48).wrapping_add(after.trailing_zeros())
-    byte := if full >= 16 and mask > 8: REMOVED else: EMPTY
+    byte := if full >= 16: REMOVED else: EMPTY
     mark(slots, mask, slot, byte)
     # only an empty slot is given back to the room, and any other is a hole. this is no branch,
     # because a processor can't predict which one it is.

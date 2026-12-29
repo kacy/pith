@@ -52,10 +52,13 @@ struct GlobalOrder:
     # the function or closure that each parameter belongs to
     owners: Map[Int, Int] = {}
     # the bodies that the initializers so far run, and what they leave for later ones: the
-    # calls of each body, the types of each function value, and the types that have a value
+    # calls of each body, the function values in the order they are taken, with their types, and
+    # the types that have a value. a map or a set has another order in each run, and an error
+    # has to say the same each time
     met: List[Int] = []
     is_met: Set[Int] = {}
     calls_of: Map[Int, List[Int]] = {}
+    values: List[Int] = []
     value_types: Map[Int, List[Int]] = {}
     built_types: Set[Int] = {}
     typed: Int = 0
@@ -73,6 +76,7 @@ pub fn global_order_errors(roots: List[Int], files: List[String], fns: ProgramFn
     mut sequence := startup_order(roots.slice(1, roots.len()))
     sequence.push(roots[0])
     mut built: List[Int] := []
+    mut threadlocals: List[Int] := []
     for root in sequence:
         i := modules[root]
         for child in get_node(root).children:
@@ -88,6 +92,7 @@ pub fn global_order_errors(roots: List[Int], files: List[String], fns: ProgramFn
             elif node.kind == "threadlocal" and node.children.len() > 0:
                 order.module_of.insert(node.children[0], i)
                 order.lazy.add(node.children[0])
+                threadlocals.push(node.children[0])
             elif node.kind == "struct_decl":
                 for part in node.children:
                     field := get_node(part)
@@ -98,7 +103,7 @@ pub fn global_order_errors(roots: List[Int], files: List[String], fns: ProgramFn
     # a threadlocal that needs itself can't be built at any time. what was settled is about the
     # other globals
     order.settled.clear()
-    for binding in order.lazy:
+    for binding in threadlocals:
         check_initializer(order, binding, built.len() + 1)
     return order.errors
 
@@ -159,6 +164,8 @@ fn meet(order: GlobalOrder, idx: Int) -> Body:
     for call in body.calls:
         note_call(order, call.0, call.1)
     for value in body.values:
+        if not order.value_types.contains_key(value.0):
+            order.values.push(value.0)
         types := order.value_types.get_or_insert(value.0, [])
         for tid in node_typings(value.1):
             if not types.contains(tid):
@@ -318,7 +325,8 @@ fn open_call_targets(order: GlobalOrder, idx: Int) -> List[Int]:
                 method := c_user_method(tid, node.value)
                 if order.built_types.contains(tid) and method >= 0:
                     targets.push(method)
-            return targets
+            # the types come from a map
+            return targets.sort()
         if calls_function_value(order.fns.defs, idx):
             add_values_of(order, fn_value_callee_tids(idx), targets)
             return targets
@@ -343,8 +351,8 @@ fn add_function_value(order: GlobalOrder, idx: Int, out: List[Int]):
 # first, since an error names the first that needs a global too early.
 fn add_values_of(order: GlobalOrder, tids: List[Int], out: List[Int]):
     mut fitting: List[Int] := []
-    for value, types in order.value_types:
-        if fits_any(tids, types):
+    for value in order.values:
+        if fits_any(tids, order.value_types[value]):
             fitting.push(value)
     fitting.reverse()
     out.extend(fitting)

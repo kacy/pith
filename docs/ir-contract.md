@@ -740,9 +740,9 @@ a builtin has no row in the two tables, because the IR has its body, and the pas
 that instead.
 
 A std module can call a function of the runtime that has no row either. It declares the
-function in a block for the library `"pith"`:
+function in a block for the library `"pith"`, which other modules can't have (E330):
 
-```pith
+```pith no-check
 extern "pith":
     fn pith_file_info(file: Int, path: Pointer, what: Int) -> Int
 ```

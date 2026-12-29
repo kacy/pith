@@ -1003,6 +1003,14 @@ pub fn dr_is_trusted_std_bytes_file(file_path: String) -> Bool:
     actual := dr_abs_path(file_path)
     return actual == trusted
 
+## whether a file belongs to the standard library that the program being compiled imports.
+## its path says so. the name of its module doesn't, since a program can have a folder named
+## `std` too.
+pub fn is_std_file(file_path: String) -> Bool:
+    if file_path == "" or stdlib_root_directory == "":
+        return false
+    return dr_abs_path(file_path).starts_with(dr_abs_path(stdlib_root_directory) + "/std/")
+
 ## the toolchain root whose std/ is used: the trusted toolchain root first
 ## (`PITH_HOME` or compiler-binary-relative), falling back to walking upward
 ## from `start_dir` only when no trusted toolchain root is available.
@@ -1220,7 +1228,7 @@ pub fn begin_driver(source_path: String, with_tests: Bool):
     stdlib_root_directory = cached_stdlib_root
     driver_cwd = os.cwd()
     keeps_tests = with_tests
-    keeps_std_tests = dr_abs_path(source_path).starts_with(dr_abs_path(stdlib_root_directory) + "/std/")
+    keeps_std_tests = is_std_file(source_path)
     visited_files.clear()
     files_being_checked.clear()
     driver_parse_diagnostics.clear()

@@ -772,9 +772,11 @@ The builtins for sets and maps are in `std/runtime/table.pith`, `sets.pith` and
 `maps.pith`. A build would spend more time on these modules than on a small program, so
 they are compiled once, into the object `pith_library.cranelift.o` or
 `pith_library.llvm.o`. It is beside `libpith_runtime.a` in a release. In a checkout it is
-in `target/release/`, and `pith` makes it when a program first needs it, and again when the
-compiler or one of the modules changes. A release without the object for a backend compiles
-the modules with each program that needs them.
+in `target/release/`. `pith` makes it there when a program first needs it, and again when the
+compiler or one of the modules changes or part of the file is missing. If `pith` can't write
+to that directory, each build that needs a new object makes one in its own work directory. A
+release without a whole object for a backend compiles the modules with each program that needs
+them.
 
 `ir_driver --library std/runtime/library.pith` writes the IR of the library, which has an
 `export` line for each builtin. Its `main` has the name `library.start`. That function sets

@@ -262,6 +262,10 @@ mod tests {
         };
         assert_eq!(pith_net_accept(fd.into()), -i64::from(libc::EAGAIN));
         let _client = TcpStream::connect(("127.0.0.1", port)).expect("connected");
+        // on macOS the client can be connected before the listener has the connection
+        let mut arrived = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        // SAFETY: poll gets the one entry it is told of.
+        assert_eq!(unsafe { libc::poll(&raw mut arrived, 1, 10_000) }, 1);
         let accepted = socket(pith_net_accept(fd.into()));
         assert_eq!(flags(&accepted), (true, true));
         assert!(sends_at_once(&accepted));

@@ -1,8 +1,45 @@
 # std.crypto.ecdh - key agreement helpers
 #
-# x25519 private keys are runtime handles and are single-use after derive.
+# the runtime has the curves. a private key is good for one agreement.
 
 import std.bytes as bytes
+
+extern "pith":
+    fn pith_ecdh_make(curve: Int, public_key: Pointer) -> Pointer
+    fn pith_ecdh_agree(key: Pointer, peer: Bytes, peer_len: Int, secret: Pointer) -> Int
+    fn pith_ecdh_free(key: Pointer)
+    fn pith_bytes_new(length: Int) -> Bytes
+
+# the numbers of the curves in the runtime
+X25519 := 1
+P256 := 2
+P384 := 3
+
+# the longest secret, which is the one of p-384
+SECRET_ROOM := 48
+
+# the private keys that nothing used or closed yet, by the handles of their pairs. whoever
+# takes one out has it alone, so an agreement and a close can come from different tasks, and
+# from copies of a pair.
+struct PrivateKeys:
+    guard mu:
+        mut made: Int
+        mut kept: Map[Int, Pointer]
+
+PRIVATE_KEYS := PrivateKeys(0, {})
+
+fn keep(key: Pointer) -> Int:
+    locked PRIVATE_KEYS.mu:
+        PRIVATE_KEYS.made += 1
+        PRIVATE_KEYS.kept[PRIVATE_KEYS.made] = key
+        return PRIVATE_KEYS.made
+
+# the private key of a pair, or null when it isn't there any more
+fn take(handle: Int) -> Pointer:
+    locked PRIVATE_KEYS.mu:
+        key := PRIVATE_KEYS.kept.get_default(handle, Pointer(0))
+        PRIVATE_KEYS.kept.remove(handle)
+        return key
 
 # an ephemeral x25519 keypair for one key agreement. the private key is freed
 # by close() or when the last value naming the pair dies. close() leaves
@@ -11,52 +48,55 @@ pub struct X25519KeyPair:
     pub mut handle: Int
     pub public_key: Bytes
 
+fn keypair(curve: Int, public_len: Int) -> X25519KeyPair!:
+    public_key := unsafe pith_bytes_new(public_len)
+    key := unsafe pith_ecdh_make(curve, public_key.pointer())
+    if key.is_null():
+        fail "can't make a private key"
+    return X25519KeyPair(keep(key), public_key)
+
 # generate a fresh x25519 ephemeral key pair.
 pub fn x25519_keypair() -> X25519KeyPair!:
-    handle := crypto_x25519_keygen()!
-    errdefer crypto_x25519_close(handle)
-    public_key := crypto_x25519_public_key(handle)!
-    return X25519KeyPair(handle, public_key)
+    return keypair(X25519, 32)!
 
 # generate a fresh p-256 (secp256r1) ephemeral key pair. its public key is the
 # 65-byte uncompressed point. the private key remembers its curve, so the same
 # shared_secret and close calls serve both curves.
 pub fn p256_keypair() -> X25519KeyPair!:
-    handle := crypto_p256_keygen()!
-    errdefer crypto_x25519_close(handle)
-    public_key := crypto_x25519_public_key(handle)!
-    return X25519KeyPair(handle, public_key)
+    return keypair(P256, 65)!
 
 # generate a fresh p-384 (secp384r1) ephemeral key pair. its public key is the
 # 97-byte uncompressed point; the shared secret it derives is 48 bytes.
 pub fn p384_keypair() -> X25519KeyPair!:
-    handle := crypto_p384_keygen()!
-    errdefer crypto_x25519_close(handle)
-    public_key := crypto_x25519_public_key(handle)!
-    return X25519KeyPair(handle, public_key)
+    return keypair(P384, 97)!
 
 # derive a shared secret with a peer public key. this consumes the private key.
 # an x25519 peer key is 32 bytes; a p-256 peer key a 65-byte and a p-384 peer
-# key a 97-byte uncompressed point. the runtime rejects a peer key that does
-# not match the private key's curve.
+# key a 97-byte uncompressed point. a peer key that does not match the private
+# key's curve fails.
 pub fn x25519_shared_secret(key: X25519KeyPair, peer_public_key: Bytes) -> Bytes!:
     if peer_public_key.len() != 32 and peer_public_key.len() != 65 and peer_public_key.len() != 97:
         fail "ecdh peer public key must be 32, 65, or 97 bytes"
-    return crypto_x25519_shared_secret(key.handle, peer_public_key)!
+    private_key := take(key.handle)
+    if private_key.is_null():
+        fail "the private key of this pair was used or closed"
+    secret := bytes.buffer_with_capacity(SECRET_ROOM)
+    size := unsafe pith_ecdh_agree(private_key, peer_public_key, peer_public_key.len(), secret.room(SECRET_ROOM))
+    if size == 0:
+        fail "the peer public key is not on the curve of this pair"
+    unsafe secret.grew(size)
+    return secret.take_bytes()
 
 impl X25519KeyPair:
     fn shared_secret(peer_public_key: Bytes) -> Bytes!:
         return x25519_shared_secret(self, peer_public_key)
 
-    # free the private key. a second close is a no-op. the key's handle is its
-    # address, which a later key can be given once this one is freed, so the
-    # pair forgets it here rather than relying on the runtime to know it.
+    # free the private key. a second close is a no-op.
     fn close():
-        handle := self.handle
-        if handle < 0:
-            return
+        private_key := take(self.handle)
         self.handle = -1
-        crypto_x25519_close(handle)
+        if not private_key.is_null():
+            unsafe pith_ecdh_free(private_key)
 
 # a pair nobody closes frees its private key when its last value dies.
 impl Drop for X25519KeyPair:
@@ -117,8 +157,7 @@ test "a closed key pair is closed once, and its destructor does nothing more":
     first.close()
     assert_eq(first.handle, -1)
     assert(first.shared_secret(first.public_key).is_err)
-    # a key made after the close can be given the freed key's address; the
-    # first pair's destructor must not free it
+    # the first pair's destructor must not free a key made after the close
     second := x25519_keypair()!
     peer := x25519_keypair()!
     assert_eq(second.shared_secret(peer.public_key)!.len(), 32)

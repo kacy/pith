@@ -26,8 +26,9 @@ trap 'rm -rf "$tmpdir"' EXIT
 
 if [ "$mode" = "count-marks" ]; then
   echo "--- count marks (${jobs} workers) ---"
+  # without the functions of std.runtime, which the program has for its map
   PITH_CHECK_COUNTS=1 ./compiler/ir_driver --combined tests/count_marks/marks.pith \
-    | awk '$1=="func"{f=$0; next} $1=="mark"{if(f!=""){print f; f=""} print}' > "$tmpdir/marks.out"
+    | awk '$1=="func"{own=$2 ~ /^(main|__)/; f=own ? $0 : ""; next} $1=="mark" && (own || $3 ~ /^__g_/){if(f!=""){print f; f=""} print}' > "$tmpdir/marks.out"
   diff -u tests/count_marks/marks.expected "$tmpdir/marks.out" || {
     echo "marks differ from tests/count_marks/marks.expected"
     exit 1

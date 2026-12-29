@@ -1,34 +1,45 @@
 # facts.pith - what the count checker has to know about the runtime and the emitter
 #
 # what each runtime function does with counts comes from the runtime's own table, in
-# `facts.txt`, which `pith runtime-facts` writes. a list here names runtime functions
-# as well, and a test looks for each of them in that table.
+# `facts.txt`, which `pith runtime-facts` writes. what the maps in Pith do is in a table
+# here. a list names functions of both, and a test looks for each of them in the tables.
 
 import std.collections as collections
 import std.fs as fs
 
 ## each of these gives its argument one more count.
 pub RETAINS := {
-    "pith_cstring_retain", "pith_list_retain_handle", "pith_map_retain_handle",
-    "pith_closure_retain", "pith_struct_retain", "pith_bytes_retain", "pith_sync_retain",
-    "pith_channel_retain"
+    "pith_cstring_retain", "pith_list_retain_handle", "pith_closure_retain", "pith_struct_retain",
+    "pith_bytes_retain", "pith_sync_retain", "pith_channel_retain"
 }
 
 ## each of these gives up one count of its argument.
 pub RELEASES := {
-    "pith_cstring_release", "pith_list_release_handle", "pith_map_release_handle",
-    "pith_closure_release", "pith_struct_release", "pith_bytes_release", "pith_sync_release",
-    "pith_channel_release"
+    "pith_cstring_release", "pith_list_release_handle", "pith_closure_release", "pith_struct_release",
+    "pith_bytes_release", "pith_sync_release", "pith_channel_release"
 }
 
-## constructors of containers that take no count of what is stored in them.
-pub UNTAGGED_CONSTRUCTORS := {"pith_map_new_default", "pith_map_new_int", "pith_map_new_bytes", "pith_list_new_default"}
+## what the functions of std.runtime.maps do with counts, in the words of `facts.txt`. a name
+## has no kind of key: `map_get_opt` is for `map_get_ikey_opt` and `map_get_bkey_opt` too.
+pub MAP_FUNCTIONS := {
+    "map_new": "own", "map_new_int": "own", "map_copy": "own", "map_len": "-", "map_is_empty": "-",
+    "map_find": "borrow:0", "map_find_substring": "borrow:0", "map_find_buffer": "borrow:0", "map_find_slice": "borrow:0",
+    "map_value_opt": "shell:0", "map_drop": "-", "map_contains_key": "-", "map_contains": "-",
+    "map_get_strict": "borrow:0", "map_get_opt": "shell:0", "map_get_default": "borrow:0",
+    "map_insert": "-", "map_insert_kind": "-", "map_insert_owned_kind": "- - - c", "map_insert_span": "- - - - c",
+    "map_get_or_insert": "borrow:0", "map_get_or_insert_kind": "borrow:0",
+    "map_upsert_add": "-", "map_try_upsert_add": "-", "map_add_or_insert": "-",
+    "map_remove": "-", "map_take": "own", "map_pop_opt": "own", "map_clear": "-",
+    "map_keys": "own", "map_values": "own", "map_values_borrowed": "own", "map_entries": "own", "map_entries_borrowed": "own"
+}
+
+## constructors of containers that take no count of what a plain store puts in them.
+pub UNTAGGED_CONSTRUCTORS := {"map_new", "map_new_int", "pith_list_new_default"}
 
 ## stores that count the value only when the container, their first argument, was
 ## built with a tag. the number says which argument the value is.
 pub TAGGED_STORES := {
     "map_insert": 2, "map_insert_ikey": 2, "map_insert_bkey": 2,
-    "pith_map_insert_cstr_owned": 2, "pith_map_insert_ikey_owned": 2, "pith_map_insert_bkey_owned": 2,
     "map_get_or_insert": 2, "map_get_or_insert_ikey": 2, "map_get_or_insert_bkey": 2,
     "pith_list_push_value": 1, "pith_list_push_value_owned": 1,
     "pith_list_set_value": 2, "pith_list_set_value_owned": 2,
@@ -58,9 +69,14 @@ SCALAR_KINDS := {
     "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64", "Pointer"
 }
 
+## how the names of the searches of a map start. each returns the address of the value, ...
+MAP_SEARCH := "map_find"
+## ... and this reads it.
+pub VALUE_READ := "pith_load_u64"
+
 ## parts of the names of the runtime calls that can drop a stored value.
 pub EVICTING := [
-    "clear", "remove", "pop", "set_value", "set_kind", "map_insert", "take", "tls_set"
+    "clear", "remove", "pop", "set_value", "set_kind", "map_insert", "map_drop", "take", "tls_set"
 ]
 
 ## and of those that copy what a container holds into a new one, for a loop.
@@ -105,7 +121,9 @@ impl Ownership:
 
 pub struct Facts:
     ## the runtime functions, by the name the ir calls them
-    pub runtime: Map[String, Ownership] = {}
+    runtime: Map[String, Ownership] = {}
+    ## those of std.runtime.maps, by the names in `MAP_FUNCTIONS`
+    maps: Map[String, Ownership] = {}
     ## the tag of a closure's weak capture
     pub weak_tag: String = ""
     ## what `is_helper` said of each name
@@ -149,24 +167,41 @@ impl Facts:
         self.helpers[callee] = is_one
         return is_one
 
-    ## whether this is a function of the maps that are written in Pith, which the ownership
-    ## table describes. a program's own functions have the name of their module in front.
+    ## what a function of the runtime, or one of std.runtime.maps, does with counts. none for
+    ## any other.
+    pub fn ownership(name: String) -> Ownership?:
+        if name.starts_with("map_"):
+            return self.maps.get(name.replace("_ikey", "").replace("_bkey", ""))
+        return self.runtime.get(name)
+
+    ## the names of the runtime's functions.
+    pub fn runtime_functions() -> List[String]:
+        return self.runtime.keys()
+
+    ## whether this is a function of std.runtime.maps. a program's own functions have the name
+    ## of their module in front.
     pub fn is_map_function(name: String) -> Bool:
-        return name.starts_with("map_") and self.runtime.contains_key(name)
+        return name.starts_with("map_") and self.ownership(name) != none
+
+    ## whether this is a search, whose result is an address in the map.
+    pub fn is_map_search(name: String) -> Bool:
+        return name.starts_with(MAP_SEARCH) and self.is_map_function(name)
 
     ## whether a call gives up a count of its first argument.
     pub fn is_release(callee: String) -> Bool:
         return self.is_helper(callee) or RELEASES.contains(callee) or callee == "pith_struct_weak_release"
 
+# what the words of a table say: the result, and then `c` for each argument whose count the
+# function takes over, and anything else for the others.
 fn ownership_of(words: List[String]) -> Ownership!:
-    result := match words[2]:
+    result := match words[0]:
         "-" => ResultValue.Plain
         "own" => ResultValue.Owned
         text if text.starts_with("borrow:") => ResultValue.Borrowed(parse_int(text.substring(7, text.len()))!)
         text if text.starts_with("shell:") => ResultValue.Shell(parse_int(text.substring(6, text.len()))!)
         text => fail "facts.txt has a result this program does not know: {text}"
     mut consumed: List[Int] := []
-    for word, at in words.slice(3, words.len()):
+    for word, at in words.slice(1, words.len()):
         if word == "c":
             consumed.push(at)
     return Ownership(consumed: consumed, result: result)
@@ -178,16 +213,12 @@ pub fn read_facts(directory: String) -> Facts!:
 ## the same, from its text.
 pub fn parse_facts(text: String) -> Facts!:
     facts := Facts()
+    for name, ownership in MAP_FUNCTIONS:
+        facts.maps[name] = ownership_of(ownership.split(" "))!
     for line in text.split("\n"):
         words := line.split(" ")
         match words[0]:
-            "runtime" =>
-                ownership := ownership_of(words)!
-                facts.runtime[words[1]] = ownership
-                # maps in Pith have all their names without `pith_`, and entries for each kind of key
-                if let name = words[1].strip_prefix("pith_map_"):
-                    for entries in ["entries", "entries_ikey", "entries_bkey"]:
-                        facts.runtime.get_or_insert("map_" + name.replace("entries", entries), ownership)
+            "runtime" => facts.runtime[words[1]] = ownership_of(words.slice(2, words.len()))!
             "weak_tag" => facts.weak_tag = words[1]
             _ => fail "facts.txt has a line this program does not know: {line}"
     return facts

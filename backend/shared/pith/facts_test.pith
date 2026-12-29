@@ -1,37 +1,57 @@
 # facts_test.pith - what the checker knows about the runtime's functions
 
-from facts import COPYING, EVICTING, NEVER_RETURN, RELEASES, RETAINS, TAGGED_STORES, UNTAGGED_CONSTRUCTORS, ResultValue
+from facts import COPYING, EVICTING, MAP_FUNCTIONS, NEVER_RETURN, RELEASES, RETAINS, TAGGED_STORES, UNTAGGED_CONSTRUCTORS, Facts, Ownership, ResultValue
+import std.fs as fs
 from std.collections import any
 from test_ir import test_facts
 
-test "every runtime function in a list is one that the runtime has":
+test "every function in a list is one that the runtime or the maps have":
     facts := test_facts()!
     mut unknown: List[String] := []
     for list in [RETAINS, RELEASES, UNTAGGED_CONSTRUCTORS, NEVER_RETURN]:
         for name in list:
-            if not facts.runtime.contains_key(name):
+            if facts.ownership(name) == none:
                 unknown.push(name)
     for name, _ in TAGGED_STORES:
-        if not facts.runtime.contains_key(name):
+        if facts.ownership(name) == none:
             unknown.push(name)
     assert_eq(unknown.join(" "), "")
 
-test "every part of a name is in the name of a runtime function":
-    names := test_facts()!.runtime.keys()
+test "every function of std.runtime.maps is in the table":
+    facts := test_facts()!
+    mut unknown: List[String] := []
+    for line in fs.read("std/runtime/maps.pith")!.split("\n"):
+        if let function = line.strip_prefix("pub fn "):
+            name := function.split_once("(").unwrap_or((function, "")).0
+            if not facts.is_map_function(name):
+                unknown.push(name)
+    assert_eq(unknown.join(" "), "")
+
+test "every part of a name is in the name of a function":
+    mut names := MAP_FUNCTIONS.keys()
+    names.extend(test_facts()!.runtime_functions())
     mut parts := EVICTING.copy()
     parts.extend(COPYING)
     unknown := parts.filter(fn(part: String) => not any(names, fn(name: String) => name.contains(part)))
     assert_eq(unknown.join(" "), "")
 
-test "a push takes over its value, a read borrows from its list, and so does the value in an optional":
+# what a function does with counts.
+fn ownership_of(facts: Facts, name: String) -> Ownership!:
+    if let ownership = facts.ownership(name):
+        return ownership
+    fail "nothing says what {name} does with counts"
+
+test "a push takes over its value, a read borrows from its list or map, and so does the value in an optional":
     facts := test_facts()!
-    push := facts.runtime["pith_list_push_value_owned"]
-    assert_eq(push.consumed, [1])
-    get := facts.runtime["pith_list_get_value"]
-    assert_eq(get.consumed.len(), 0)
-    match get.result:
-        ResultValue.Borrowed(argument) => assert_eq(argument, 0)
-        _ => assert(false)
-    match facts.runtime["pith_list_first_opt"].result:
-        ResultValue.Shell(argument) => assert_eq(argument, 0)
-        _ => assert(false)
+    assert_eq(ownership_of(facts, "pith_list_push_value_owned")!.consumed, [1])
+    assert_eq(ownership_of(facts, "map_insert_bkey_owned_kind")!.consumed, [2])
+    for name in ["pith_list_get_value", "map_get_strict", "map_find_ikey"]:
+        get := ownership_of(facts, name)!
+        assert_eq(get.consumed.len(), 0)
+        match get.result:
+            ResultValue.Borrowed(argument) => assert_eq(argument, 0)
+            _ => assert(false)
+    for name in ["pith_list_first_opt", "map_get_opt"]:
+        match ownership_of(facts, name)!.result:
+            ResultValue.Shell(argument) => assert_eq(argument, 0)
+            _ => assert(false)

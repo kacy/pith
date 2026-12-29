@@ -100,10 +100,10 @@ without call 6 pith_cstring_retain void 1 5
 > label_of: gives up 1 count(s) more than it took, on `@__match_1_3`
 
 define a getter in registers
-func name_of 2 string; param m word; param key word; load 1 m; load 2 key; rcall 3 4 pith_map_get_cstr_opt_pair string 2 1 2; call 5 pith_cstring_retain void 1 4; iconst 6 0; neq 7 3 6; brif 7 L1 L2
+func name_of 2 string; param xs word; param at word; load 1 xs; load 2 at; rcall 3 4 pith_list_get_opt_pair string 2 1 2; call 5 pith_cstring_retain void 1 4; iconst 6 0; neq 7 3 6; brif 7 L1 L2
 label L1; store __unwrap_or_1 4; jmp L3
 label L2; strref 8 m0s0; store __unwrap_or_1 8
-label L3; load 9 __unwrap_or_1; ret 9; mark kind m map; mark kind key string; endfunc
+label L3; load 9 __unwrap_or_1; ret 9; mark kind xs list_string; mark kind at int; endfunc
 
 == a getter that finds nothing gives a null, which needs no release
 include a getter in registers
@@ -111,6 +111,23 @@ include a getter in registers
 == a getter gives a value without a count
 include a getter in registers
 without call 5 pith_cstring_retain void 1 4
+> name_of: gives up 1 count(s) more than it took, on `@__unwrap_or_1`
+
+# the search of a map gives the address of the value, or null
+define a search of a map
+func name_of 2 string; param m word; param key word; iconst 1 0; store __map_value_1 1; load 2 m; load 3 key; call 4 map_find int 2 2 3; neq 5 4 1; brif 5 L1 L2
+label L1; call 6 pith_load_u64 string 2 4 1; store __map_value_1 6; jmp L2
+label L2; load 7 __map_value_1; call 8 pith_cstring_retain void 1 7; brif 5 L3 L4
+label L3; store __unwrap_or_1 7; jmp L5
+label L4; strref 9 m0s0; store __unwrap_or_1 9
+label L5; load 10 __unwrap_or_1; ret 10; mark kind m map; mark kind key string; endfunc
+
+== a value that a search of a map finds, or a null
+include a search of a map
+
+== the value that it finds has no count
+include a search of a map
+without call 8 pith_cstring_retain void 1 7
 > name_of: gives up 1 count(s) more than it took, on `@__unwrap_or_1`
 
 define one list or two

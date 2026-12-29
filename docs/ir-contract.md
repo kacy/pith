@@ -743,8 +743,8 @@ extern "pith":
 
 The call is an ordinary C call (`c.pith_file_info`), so it takes and returns C types and
 the runtime knows nothing about the counts of its arguments. Unlike a C function, it can
-return a new `String`, whose count the caller gets. It can also take an `AtomicInt`, and a
-Pith function, which it gets as the handle of the closure. The one that takes a function is
+return a new `String`, whose count the caller gets. It can also take a list, an `AtomicInt`
+and a Pith function, each as a handle. The one that takes a function is
 `pith_run_errand`, which calls the closure before it returns, and the passes know it by its
 name (`RUNS_CLOSURE` in `backend/shared/pith/facts.pith`). Only names that start with
 `pith_` can be in such a block, and they can't be in any other. A test in

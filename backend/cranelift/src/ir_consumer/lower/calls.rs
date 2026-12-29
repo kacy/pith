@@ -202,9 +202,15 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
                 self.func_name, line
             )));
         }
+        // the callee's name in a `call` or an `rcall`. only the program's own functions
+        // take arrays
+        let is_own = self.mctx.declared_funcs.contains_key(parts[arg_start - 3]);
         let mut args = Vec::with_capacity(nargs);
-        for j in 0..nargs {
-            args.push(get_reg(&self.regs, parts[arg_start + j])?);
+        for token in &parts[arg_start..end] {
+            args.push(match self.array_address(token) {
+                Some(address) if is_own => address,
+                _ => get_reg(&self.regs, token)?,
+            });
         }
         Ok(args)
     }

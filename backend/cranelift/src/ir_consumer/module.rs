@@ -177,7 +177,9 @@ pub fn compile_from_ir_with_options(
                         .map_err(|e| CompileError::ModuleError(e.to_string()))?;
                     let mut desc = DataDescription::new();
                     desc.set_align(8);
-                    let init_val: i64 = if init_kind == "list"
+                    let array_size = init_kind.strip_prefix("array:").and_then(|size| size.parse().ok());
+                    let init_val: i64 = if array_size.is_some()
+                        || init_kind == "list"
                         || init_kind == "map"
                         || init_kind == "set"
                         || init_kind == "set_int"
@@ -188,7 +190,13 @@ pub fn compile_from_ir_with_options(
                     } else {
                         parse_i64_operand(init_kind, "global initializer", line, &gname)?
                     };
-                    desc.define(init_val.to_le_bytes().to_vec().into_boxed_slice());
+                    match array_size {
+                        Some(size) => {
+                            desc.set_align(16);
+                            desc.define_zeroinit(size);
+                        }
+                        None => desc.define(init_val.to_le_bytes().to_vec().into_boxed_slice()),
+                    }
                     codegen
                         .module
                         .define_data(data_id, &desc)
@@ -340,6 +348,7 @@ pub fn compile_from_ir_with_options(
             function.name,
             function.retkind,
             param_names,
+            &function.arrays,
             &function.body,
             dense_file_id,
             def_line,

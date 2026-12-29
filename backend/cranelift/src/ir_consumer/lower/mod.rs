@@ -4,12 +4,14 @@
 //! `create_label_blocks`, `scan_known_closures`, and `var_ranges`, and then
 //! lowered linearly into Cranelift SSA blocks.
 
+mod arrays;
 mod calls;
 mod memory;
 
 #[cfg(test)]
 pub(super) use calls::join_int_bits;
 
+use self::arrays::ArrayPlace;
 use super::arith::{emit_bits_op, emit_checked_int_arith, emit_checked_int_div_or_mod, iconst_of};
 use super::externs::{word_of, CFunctions};
 use super::fast_paths::string_lit_addr;
@@ -83,6 +85,10 @@ pub(super) struct FuncLowerer<'a, 'b, 'm, 't, 'ir> {
     /// function name is statically known (`closure_stack` / `closure_ref`).
     pub(super) known_closure_regs: HashMap<usize, &'ir str>,
     pub(super) known_closure_vars: HashMap<&'ir str, &'ir str>,
+    /// The arrays in the frame and in the parameters, by name.
+    pub(super) arrays: HashMap<String, ArrayPlace>,
+    /// The registers with the address of an array, none of which is in `regs`.
+    pub(super) array_addresses: HashMap<usize, Value>,
     /// Provable signed integer `[lo, hi]` bounds for Cranelift SSA values.
     pub(super) value_ranges: HashMap<Value, IntRange>,
     pub(super) terminated: bool,
@@ -139,6 +145,7 @@ pub(super) fn compile_ir_function(
         func_name,
         func_retkind,
         param_names,
+        &[],
         body_lines,
         0,
         0,
@@ -152,6 +159,7 @@ pub(super) fn compile_ir_function_with_loc(
     func_name: &str,
     func_retkind: &str,
     param_names: &[String],
+    array_params: &[usize],
     body_lines: &[&str],
     func_file_id: u32,
     func_def_line: u32,
@@ -196,8 +204,11 @@ pub(super) fn compile_ir_function_with_loc(
         builder.set_srcloc(cranelift::codegen::ir::SourceLoc::new(initial_loc));
     }
 
+    let mut arrays = HashMap::new();
     for (i, name) in param_names.iter().enumerate() {
-        if i < block_params.len() {
+        if array_params.contains(&i) {
+            arrays.insert(name.clone(), ArrayPlace::Parameter(block_params[i]));
+        } else if i < block_params.len() {
             let word = match callback {
                 Some(callback) => word_of(&mut builder, block_params[i], callback.params[i]),
                 None => block_params[i],
@@ -263,6 +274,8 @@ pub(super) fn compile_ir_function_with_loc(
         tested_closures: HashMap::new(),
         known_closure_regs,
         known_closure_vars,
+        arrays,
+        array_addresses: HashMap::new(),
         value_ranges: HashMap::new(),
         terminated: false,
     };
@@ -359,6 +372,7 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
                         IntRange::ANY
                     }
                 }
+                "array_load" if parts.len() >= 3 => IntRange::of_element(parts[2]),
                 _ => IntRange::ANY,
             };
 
@@ -580,6 +594,7 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
             "closure_stack" if parts.len() >= 3 => self.lower_closure_stack(line, parts)?,
             "tuple_stack" if parts.len() >= 3 => self.lower_tuple_stack(line, parts)?,
             "sstore" if parts.len() >= 4 => self.lower_sstore(line, parts)?,
+            op if op.starts_with("array") => self.lower_array(line, parts)?,
 
             "ret" if parts.len() >= 2 => {
                 if self.builder.func.signature.returns.len() != 1 {

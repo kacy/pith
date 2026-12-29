@@ -2059,6 +2059,16 @@ cli-regressions-only:
 	status=$$?; \
 	set -e; \
 	if [ $$status -eq 0 ] && [ -x "$$tmpdir/dead_call" ]; then pass=$$((pass+1)); echo "ok   unreachable unknown call builds"; else echo "FAIL unreachable unknown call"; echo "$$out"; fail=$$((fail+1)); fi; \
+	for bad in "store at 1" "sstore 2 0 1" "call 3 pith_print_cstr void 1 1" "array_copy 1 2 8" "array_load 3 i64 1 2 2 trap" "ret 1"; do \
+		printf 'func main 0 int\narray xs 8\narray_addr 1 xs\niconst 2 0\n%s\nret 2\nendfunc\n' "$$bad" > "$$tmpdir/array.ir"; \
+		for inline in 0 1; do \
+			set +e; \
+			out=$$(PITH_INLINE=$$inline ./target/release/pith build-ir "$$tmpdir/array.ir" "$$tmpdir/array" 2>&1); \
+			status=$$?; \
+			set -e; \
+			if [ $$status -ne 0 ] && echo "$$out" | grep -qF "main: \`$$bad\` has " && [ ! -e "$$tmpdir/array" ]; then pass=$$((pass+1)); echo "ok   an address is refused in \`$$bad\` (PITH_INLINE=$$inline)"; else echo "FAIL an address in \`$$bad\`"; echo "$$out"; fail=$$((fail+1)); fi; \
+		done; \
+	done; \
 	mkdir -p "$$tmpdir/abi/compiler/bootstrap" "$$tmpdir/abi/target/release"; \
 	cp target/release/pith "$$tmpdir/abi/target/release/pith"; \
 	printf 'runtime_abi 0000000000000000\nfunc main 0 int\niconst 1 0\nret 1\nendfunc\n' > "$$tmpdir/abi/compiler/bootstrap/ir_driver.ir"; \

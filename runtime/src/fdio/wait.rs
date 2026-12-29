@@ -273,9 +273,7 @@ fn poll_wait_guarded_fd(fd: i64, events: i16, timeout_ms: i64, live: &dyn Fn() -
 
 /// poll a single fd until it is ready, times out, or errors: the blocking wait
 /// every non-green caller uses, and the whole story on platforms without the
-/// epoll reactor (see `netpoll_fallback`). accepts any non-negative fd,
-/// including 0; see `wait_ready_unguarded` for why the guarded and unguarded
-/// waits are split.
+/// epoll reactor (see `netpoll_fallback`). accepts any non-negative fd, including 0.
 pub(crate) fn poll_wait_any_fd(fd: i64, events: i16, timeout_ms: i64) -> i64 {
     if fd < 0 {
         return -1;
@@ -311,25 +309,6 @@ pub(crate) fn poll_wait_any_fd(fd: i64, events: i16, timeout_ms: i64) -> i64 {
     }
 }
 
-/// wait for `fd` to become readable (`read`) or writable, yielding to the epoll
-/// reactor when we are running inside a green task, or blocking on `poll` when we
-/// are not (the main thread, or the os-thread backend). returns
-/// the tri-state readiness contract: `1` ready, `0` timed out, `-1` error.
-///
-/// this is the seam: the green branch never parks the worker OS thread; the
-/// os-thread branch is an ordinary blocking `poll` and must not spin.
-///
-/// this is the raw-fd wait, for the descriptor that tells a program about signals. a
-/// call on a handle waits through `wait_guarded`, which also notices the handle being
-/// closed under it.
-pub(crate) fn wait_ready(fd: i64, read: bool, timeout_ms: i64) -> i64 {
-    if fd <= 0 {
-        return -1;
-    }
-    crate::perf_stats!(PERF_REACTOR_WAITS += 1);
-    wait_ready_unguarded(fd, read, timeout_ms)
-}
-
 /// `wait_ready` on a handle's fd. a close that lands while the caller is parked
 /// ends the wait with an error rather than a readiness: the reactor resolves a
 /// parked waiter that way itself, and the `poll` branch asks the handle on the
@@ -359,14 +338,14 @@ pub(crate) fn wait_guarded_level(guard: &Guard, read: bool, timeout_ms: i64) -> 
     }
 }
 
-/// `wait_ready_unguarded` for `std.runtime.standard`, which can't make its files
+/// `wait_ready` for `std.runtime.standard`, which can't make its files
 /// non-blocking and so asks before each read; see `wait_guarded_level`. returns `1` when
 /// `file` is ready, `0` once the time is up, and `-1` when it can't be waited for. a
 /// negative `timeout_ms` waits for as long as it takes.
 #[no_mangle]
 pub extern "C" fn pith_wait_ready(file: i64, to_read: i64, timeout_ms: i64) -> i64 {
     let read = to_read != 0;
-    probe(file, read, timeout_ms).unwrap_or_else(|| wait_ready_unguarded(file, read, timeout_ms))
+    probe(file, read, timeout_ms).unwrap_or_else(|| wait_ready(file, read, timeout_ms))
 }
 
 /// a green task's answer without parking, when `poll` with no timeout gives
@@ -382,11 +361,18 @@ pub(super) fn probe(fd: i64, read: bool, timeout_ms: i64) -> Option<i64> {
     }
 }
 
-/// `wait_ready` without the `fd <= 0` guard, for the one caller that
-/// legitimately waits on fd 0: a read of standard input. `0` is a
-/// "no handle" sentinel throughout the socket code, so the guard stays on
-/// `wait_ready` itself; this seam exists precisely so it never weakens.
-pub(super) fn wait_ready_unguarded(fd: i64, read: bool, timeout_ms: i64) -> i64 {
+/// wait for `fd` to become readable (`read`) or writable, yielding to the epoll
+/// reactor when we are running inside a green task, or blocking on `poll` when we
+/// are not (the main thread, or the os-thread backend). returns
+/// the tri-state readiness contract: `1` ready, `0` timed out, `-1` error.
+///
+/// this is the seam: the green branch never parks the worker OS thread; the
+/// os-thread branch is an ordinary blocking `poll` and must not spin.
+///
+/// this is the raw-fd wait, for a standard stream and for the pipe that tells a program
+/// about signals. a call on a handle waits through `wait_guarded`, which also notices the
+/// handle being closed under it.
+pub(super) fn wait_ready(fd: i64, read: bool, timeout_ms: i64) -> i64 {
     wait_with(fd, None, read, timeout_ms)
 }
 

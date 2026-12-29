@@ -1,4 +1,5 @@
-# std.runtime.standard: standard input, output and error as the system has them.
+# std.runtime.standard: standard input, output and error as the system has them. the
+# compiler adds this module to a program that calls `input`.
 #
 # their settings are shared with the program that started this one, so they stay as they
 # are: a read waits for input first, and doesn't make the file one that never waits.
@@ -15,8 +16,59 @@ TIMED_OUT := 0
 # the most that one read asks for
 LARGEST_READ := 65536
 
+STDIN := 0
+
+LINE_FEED := 10
+CARRIAGE_RETURN := 13
+
+# what `input` has read, and where the part starts that it hasn't returned
+struct Unread:
+    guard mu:
+        data: Bytes
+        start: Int
+
+UNREAD := Unread(bytes.empty(), 0)
+
+# held to read more of a line, so that the parts of one go to the same task
+READING_LINE := Semaphore(1)
+
 fn waits(number: Int, to_read: Bool, timeout_ms: Int) -> Int:
     return unsafe pith_wait_ready(number, if to_read: 1 else: 0, timeout_ms)
+
+# up to `count` bytes that `input` has left
+fn take_unread(count: Int) -> Bytes:
+    locked UNREAD.mu:
+        taken := UNREAD.data.slice(UNREAD.start, min(UNREAD.start + count, UNREAD.data.len()))
+        UNREAD.start += taken.len()
+        return taken
+
+# the text of a line that ends before `end`, or before the carriage return in front of that
+fn text_of(data: Bytes, start: Int, end: Int) -> String:
+    stop := if end > start and data[end - 1] == CARRIAGE_RETURN: end - 1 else: end
+    return bytes.substring_utf8(data, start, stop) catch bytes.to_string_lossy(data.slice(start, stop))
+
+# the next line, if all of it has been read
+fn next_line() -> String?:
+    locked UNREAD.mu:
+        end := bytes.index_of_byte_from(UNREAD.data, LINE_FEED, UNREAD.start)
+        if end < 0:
+            return none
+        start := UNREAD.start
+        UNREAD.start = end + 1
+        return text_of(UNREAD.data, start, end)
+
+# move what is left up to the end of a line to a buffer, and then the same from `more`.
+# returns whether the line has ended
+fn take_line(line: bytes.ByteBuffer, more: Bytes) -> Bool:
+    locked UNREAD.mu:
+        if UNREAD.start == UNREAD.data.len():
+            UNREAD.data = more
+            UNREAD.start = 0
+        end := bytes.index_of_byte_from(UNREAD.data, LINE_FEED, UNREAD.start)
+        stop := if end < 0: UNREAD.data.len() else: end + 1
+        line.write_range(UNREAD.data, UNREAD.start, stop - UNREAD.start)
+        UNREAD.start = stop
+        return end >= 0
 
 ## read up to `count` bytes of what there is. with nothing there, this waits for at most
 ## `timeout_ms`, or for as long as it takes when that is negative, and returns no bytes
@@ -24,15 +76,45 @@ fn waits(number: Int, to_read: Bool, timeout_ms: Int) -> Int:
 pub fn read(number: Int, count: Int, timeout_ms: Int) -> Bytes!:
     if count <= 0:
         fail "there is nothing to read"
-    ready := waits(number, true, timeout_ms)
-    if ready == TIMED_OUT:
-        return bytes.empty()
-    if ready != fd.READY:
-        fail "it can't be read"
+    if number == STDIN:
+        unread := take_unread(count)
+        if not unread.is_empty():
+            return unread
     data := bytes.buffer()
-    if fd.read_from(number, data, min(count, LARGEST_READ), fd.NEXT)! == 0:
-        fail "the input has ended"
-    return data.take_bytes()
+    while true:
+        ready := waits(number, true, timeout_ms)
+        if ready == TIMED_OUT:
+            return bytes.empty()
+        if ready != fd.READY:
+            fail "it can't be read"
+        got := fd.try_read(number, data, min(count, LARGEST_READ), fd.NEXT)
+        if got > 0:
+            return data.take_bytes()
+        if got == 0:
+            fail "the input has ended"
+        # another task or program can have read it first
+        if not fd.is_not_ready(-got):
+            fail fd.error_text(-got)
+    return bytes.empty()
+
+fn read_line() -> String:
+    line := bytes.buffer()
+    mut more := bytes.empty()
+    while not take_line(line, more):
+        more = read(STDIN, LARGEST_READ, -1) catch:
+            rest := line.take_bytes()
+            return text_of(rest, 0, rest.len())
+    text := line.take_bytes()
+    return text_of(text, 0, text.len() - 1)
+
+## the next line of the input without its end, or "" at the end of the input.
+pub fn input() -> String:
+    if let line = next_line():
+        return line
+    READING_LINE.acquire()
+    line := read_line()
+    READING_LINE.release()
+    return line
 
 ## write all of these bytes. returns how many there were.
 pub fn write(number: Int, data: Bytes) -> Int!:

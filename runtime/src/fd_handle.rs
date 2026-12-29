@@ -718,9 +718,8 @@ mod tests {
         assert_eq!(handle & FD_MASK as i64, 0);
         assert_eq!(acquire(handle).map(|g| g.fd()), Some(0));
         assert!(is_live(handle));
-        // the socket stays on fd 0 for the rest of the process rather than
-        // being closed: a freed 0 would be handed to another test's socket
-        // pair, and `fdio::wait_ready` treats 0 as "no fd".
+        // the socket stays on fd 0 for the rest of the process, so that no
+        // other test gets the number.
     }
 
     #[test]

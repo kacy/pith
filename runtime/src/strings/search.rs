@@ -490,10 +490,17 @@ fn find_parts_with_tables<const ANY_CASE: bool>(text: &[u8], parts: &[&[u8]], st
     }
     let wanted = ManyParts::<ANY_CASE> { parts, first, second, distance };
     let places = end.min(text.len() - distance);
-    let scan = Scan { wanted, text, work: 1 + longest / 32, start, places };
+    // small blocks are faster where a part is near, and larger ones where none is
+    let mut scan = Scan { wanted, text, work: 1 + longest / 32, start, places: places.min(start + 128) };
     // SAFETY: the distance is less than the size of any part, so that there are 32 places, and the
     // text goes on for that distance after the last one.
-    match unsafe { if places - start >= 64 { scan.in_blocks::<64, true>() } else { scan.in_blocks::<32, true>() } } {
+    let mut found = unsafe { scan.in_blocks::<32, true>() };
+    if scan.places < places && matches!(found, Found::Nowhere) {
+        (scan.start, scan.places) = (scan.places, places);
+        // SAFETY: as before, and there are more than 128 places.
+        found = unsafe { scan.in_blocks::<64, true>() };
+    }
+    match found {
         Found::At(place) => Some(place),
         Found::TooMany(place) => find_slowly::<ANY_CASE>(text, parts, place + 1, end),
         Found::Nowhere => None,

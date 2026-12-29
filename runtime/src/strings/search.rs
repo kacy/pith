@@ -33,8 +33,8 @@ trait Wanted {
     /// `bytes_at` has the bytes that are at a distance after the places.
     fn hits<const N: usize>(&self, bytes_at: impl Fn(usize) -> [u8; N]) -> [u8; N];
 
-    /// 0 if a place with a hit is the right one, or else the work it took to find out.
-    fn work_at(&self, text: &[u8], place: usize) -> usize;
+    /// Whether a place with a hit is the right one. `work` gets what a long comparison takes.
+    fn is_at(&self, text: &[u8], place: usize, work: &mut usize) -> bool;
 }
 
 /// Bytes, any of which is wanted.
@@ -63,8 +63,8 @@ impl<const MEMBERS: usize> Wanted for Members<MEMBERS> {
     }
 
     #[inline(always)]
-    fn work_at(&self, _text: &[u8], _place: usize) -> usize {
-        0
+    fn is_at(&self, _text: &[u8], _place: usize, _work: &mut usize) -> bool {
+        true
     }
 }
 
@@ -125,20 +125,16 @@ impl<const PARTS: usize, const ANY_CASE: bool> Wanted for Parts<'_, PARTS, ANY_C
     }
 
     #[inline(always)]
-    fn work_at(&self, text: &[u8], place: usize) -> usize {
+    fn is_at(&self, text: &[u8], place: usize, work: &mut usize) -> bool {
         let rest = &text[place..];
-        let mut work = 1;
         // a loop, since a closure here is a call for LLVM
         for (i, part) in self.parts.iter().enumerate() {
             let cases = if ANY_CASE { self.first_cases[i] } else { 0 };
-            if (PARTS == 1 || rest[0] | cases == self.first[i]) && part.len() <= rest.len() {
-                match difference::<ANY_CASE>(&rest[..part.len()], part) {
-                    0 => return 0,
-                    more => work += more,
-                }
+            if (PARTS == 1 || rest[0] | cases == self.first[i]) && part.len() <= rest.len() && is_same::<ANY_CASE>(&rest[..part.len()], part, work) {
+                return true;
             }
         }
-        work
+        false
     }
 }
 
@@ -204,8 +200,8 @@ impl Wanted for ManyMembers {
     }
 
     #[inline(always)]
-    fn work_at(&self, _text: &[u8], _place: usize) -> usize {
-        0
+    fn is_at(&self, _text: &[u8], _place: usize, _work: &mut usize) -> bool {
+        true
     }
 }
 
@@ -229,9 +225,8 @@ impl<const ANY_CASE: bool> Wanted for ManyParts<'_, ANY_CASE> {
     }
 
     #[inline(always)]
-    fn work_at(&self, text: &[u8], place: usize) -> usize {
+    fn is_at(&self, text: &[u8], place: usize, work: &mut usize) -> bool {
         let rest = &text[place..];
-        let mut work = 1;
         let mut bits = self.first.bits_of(rest[0]) & self.second.bits_of(rest[self.distance]);
         while bits != 0 {
             let mut i = bits.trailing_zeros() as usize;
@@ -241,42 +236,46 @@ impl<const ANY_CASE: bool> Wanted for ManyParts<'_, ANY_CASE> {
                 // not have to guess the size, which differs between the parts
                 if last < rest.len() && is_same_byte::<ANY_CASE>(rest[last], part[last]) {
                     let there = &rest[..=last];
-                    match if ANY_CASE || last >= 128 { difference::<ANY_CASE>(there, part) } else { usize::from(there != part) } {
-                        0 => return 0,
-                        more => work += more,
+                    let is_right = if ANY_CASE || last >= 128 { is_same::<ANY_CASE>(there, part, work) } else { there == part };
+                    if is_right {
+                        return true;
                     }
                 }
                 i += 8;
             }
             bits &= bits - 1;
         }
-        work
+        false
     }
 }
 
-/// 0 if two slices of one size are the same, or else the work it took to find out. A few bytes
-/// don't need a call. The bytes at both ends are compared at once, since a place that is wrong can
-/// be so at either end.
+/// Whether two slices of one size are the same. A few bytes don't need a call. The bytes at both
+/// ends are compared at once, since a place that is wrong can be so at either end.
 #[inline(always)]
-fn difference<const ANY_CASE: bool>(one: &[u8], other: &[u8]) -> usize {
+fn is_same<const ANY_CASE: bool>(one: &[u8], other: &[u8], work: &mut usize) -> bool {
     let is_same_word = |one: u64, other: u64| if ANY_CASE { in_lower_case(one) == in_lower_case(other) } else { one == other };
     if let (Some(a), Some(b), Some(c), Some(d)) = (one.first_chunk(), other.first_chunk(), one.last_chunk(), other.last_chunk()) {
         let ends_are_same = is_same_word(u64::from_le_bytes(*a), u64::from_le_bytes(*b)) & is_same_word(u64::from_le_bytes(*c), u64::from_le_bytes(*d));
-        return if ends_are_same && one.len() > 16 { difference_in_pieces::<ANY_CASE>(one, other) } else { usize::from(!ends_are_same) };
+        if !ends_are_same || one.len() <= 16 {
+            return ends_are_same;
+        }
+        let difference = work_to_differ::<ANY_CASE>(one, other);
+        *work += difference;
+        return difference == 0;
     }
     if let (Some(a), Some(b), Some(c), Some(d)) = (one.first_chunk(), other.first_chunk(), one.last_chunk(), other.last_chunk()) {
         let word = |bytes: [u8; 4]| u64::from(u32::from_le_bytes(bytes));
-        return usize::from(!(is_same_word(word(*a), word(*b)) & is_same_word(word(*c), word(*d))));
+        return is_same_word(word(*a), word(*b)) & is_same_word(word(*c), word(*d));
     }
-    usize::from(!one.iter().zip(other).all(|(&one, &other)| is_same_byte::<ANY_CASE>(one, other)))
+    one.iter().zip(other).all(|(&one, &other)| is_same_byte::<ANY_CASE>(one, other))
 }
 
-/// `difference` for more bytes. It compares pieces that get larger, so that the work is at most a
-/// few times what the bytes before the difference need. Most places don't get here, and the loops
-/// that search are only fast while they are small.
+/// 0 if two slices of one size are the same, or else the work it took to find out. The pieces get
+/// larger, so that this is at most a few times the work for the bytes before the difference. Most
+/// places don't get here, and the loops that search are only fast while they are small.
 #[cold]
 #[inline(never)]
-fn difference_in_pieces<const ANY_CASE: bool>(one: &[u8], other: &[u8]) -> usize {
+fn work_to_differ<const ANY_CASE: bool>(one: &[u8], other: &[u8]) -> usize {
     let (mut at, mut end) = (0, 128);
     while at < one.len() {
         end = end.min(one.len());
@@ -383,11 +382,10 @@ impl<W: Wanted> Scan<'_, W> {
     fn first_of(&self, mut mask: u64, base: usize, wrong: &mut usize) -> Option<Found> {
         while mask != 0 {
             let place = base + mask.trailing_zeros() as usize;
-            let work = self.wanted.work_at(self.text, place);
-            if work == 0 {
+            if self.wanted.is_at(self.text, place, wrong) {
                 return Some(Found::At(place));
             }
-            *wrong += work;
+            *wrong += 1;
             if *wrong > WRONG_PLACES + (self.size + place - self.start) / 8 {
                 return Some(Found::TooMany(place));
             }

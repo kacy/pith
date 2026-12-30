@@ -1,0 +1,128 @@
+# a function can fill one list after another under the same name. each store then has a list of its
+# own, so a loop can give every one of them to a task.
+
+struct Page:
+    pub mut lines: List[String]
+
+struct Part:
+    pub mut rows: List[Int]
+    pub at: Int
+
+fn chunks(xs: List[Int], size: Int) -> List[List[Int]]:
+    mut out: List[List[Int]] := []
+    mut part: List[Int] := []
+    for x in xs:
+        part.push(x)
+        if part.len() == size:
+            out.push(part)
+            part = []
+    if part.len() > 0:
+        out.push(part)
+    return out
+
+fn pages(text: String) -> List[Page]:
+    mut out: List[Page] := []
+    mut page := Page([])
+    for line in text.split("\n"):
+        if line == "-":
+            out.push(page)
+            page = Page([])
+            continue
+        page.lines.push(line)
+    out.push(page)
+    return out
+
+fn parts(xs: List[Int]) -> List[Part]:
+    mut out: List[Part] := []
+    mut rows: List[Int] := []
+    for x, i in xs:
+        rows.push(x)
+        if rows.len() == 2:
+            out.push(Part(rows, i))
+            rows = []
+    if not rows.is_empty():
+        out.push(Part(rows, xs.len()))
+    return out
+
+fn two(n: Int) -> List[List[Int]]:
+    mut out: List[List[Int]] := []
+    mut part := [n]
+    out.push(part)
+    part = [n, n]
+    out.push(part)
+    return out
+
+fn put(out: List[List[Int]], part: List[Int]):
+    out.push(part)
+
+# every branch gives the name a new list, or leaves the loop
+fn by_branches(xs: List[Int]) -> List[List[Int]]:
+    mut out: List[List[Int]] := []
+    mut part: List[Int] := []
+    for x in xs:
+        part.push(x)
+        if x > 5:
+            break
+        put(out, part)
+        if x % 2 == 0:
+            part = []
+        else:
+            match x:
+                1 => part = [100]
+                _ => part = part.copy()
+    out.push(part)
+    return out
+
+fn total(xs: List[Int]) -> Int:
+    xs.push(1000)
+    mut n := 0
+    for x in xs:
+        n += x
+    return n
+
+fn rows_total(part: Part) -> Int:
+    return total(part.rows) + part.at
+
+fn size(page: Page) -> Int:
+    page.lines.push("end")
+    return page.lines.len()
+
+fn drain(todo: Channel[List[Int]]) -> Int:
+    mut n := 0
+    while let part = todo.recv():
+        n += total(part)
+    return n
+
+fn finish(tasks: List[Task[Int]]) -> List[Int]:
+    mut results: List[Int] := []
+    for task in tasks:
+        results.push(await task)
+    return results
+
+fn main():
+    mut tasks: List[Task[Int]] := []
+    for part in chunks([1, 2, 3, 4, 5], 2):
+        tasks.push(spawn total(part))
+    print("chunks {finish(tasks)}")
+    mut sizes: List[Task[Int]] := []
+    for page in pages("a\nb\n-\nc"):
+        sizes.push(spawn size(page))
+    print("pages {finish(sizes)}")
+    mut sums: List[Task[Int]] := []
+    for part in parts([1, 2, 3]):
+        sums.push(spawn rows_total(part))
+    print("parts {finish(sums)}")
+    mut pair: List[Task[Int]] := []
+    for part in two(4):
+        pair.push(spawn total(part))
+    print("two {finish(pair)}")
+    mut branches: List[Task[Int]] := []
+    for part in by_branches([1, 2, 3, 6, 7]):
+        branches.push(spawn total(part))
+    print("branches {finish(branches)}")
+    todo := Channel[List[Int]](4)
+    drained := spawn drain(todo)
+    for part in chunks([1, 2, 3], 2):
+        todo.send(part)
+    todo.close()
+    print("sent {await drained}")

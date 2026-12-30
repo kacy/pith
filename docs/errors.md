@@ -867,7 +867,13 @@ A value may cross only when nothing else holds what it holds:
   list of jobs that share one `parts` list can too. The checker reads this from
   the function that builds the value. It assumes that a function which copies
   elements of its argument into a new list can add one twice, and that a
-  `next()` which returns a value its iterator still holds can return it again.
+  `next()` which returns something out of its iterator can return it again.
+  This includes a field that it then replaces and an element that it takes out
+  with `pop()`.
+- A name that is stored more than once adds another value each time if it gets
+  a new one in between, as in `out.push(part)` and then `part = []`. This has to
+  happen on every path from one store to the next, in a loop as well. A value
+  that something else has, as in `part = out[0]`, isn't new.
 
 A spawn evaluates its arguments on the new task, so an argument that reads a
 local, such as `spawn total(copy_list(xs))`, reads `xs` there while this

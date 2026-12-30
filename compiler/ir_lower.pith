@@ -2479,14 +2479,18 @@ fn ir_emit_bind_stmt(node: Node):
         bind_target := ir_map_init_target(name, target_type)
         ir_lambda_on_stack = ir_stack_closure_names.contains(name) and get_node(val_idx).kind == "lambda"
         stack_box := ir_stack_tuple_names.contains(name)
+        # an argument of the call can hold a block that binds a result too
+        saved_box_call := ir_stack_box_call_idx
+        saved_box_built := ir_stack_box_built
         if stack_box:
             ir_stack_box_call_idx = val_idx
             ir_stack_box_built = false
         r := ir_emit_value_for_target_inner(val_idx, bind_target, ir_optional_inner_type_of_node(type_idx))
         ir_lambda_on_stack = false
-        ir_stack_box_call_idx = -1
         if stack_box and not ir_stack_box_built:
             ir_stack_tuple_names = ir_remove_string(ir_stack_tuple_names, name)
+        ir_stack_box_call_idx = saved_box_call
+        ir_stack_box_built = saved_box_built
         if tracked and bind_target != "tuple" and ir_expr_is_borrowed(val_idx):
             ir_rc_retain_reg(r, bind_kind)
         ir_attach_local_box_dtor(name, r, val_idx)

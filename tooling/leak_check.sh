@@ -241,6 +241,8 @@ cases=(
   tests/leaks/leak_arena_truncate
   tests/leaks/leak_task_threadlocal
   tests/leaks/leak_stack_result_box
+  tests/leaks/leak_wrapped_result_local
+  tests/leaks/leak_none_only_branches
   tests/leaks/leak_json_decode_struct
   tests/leaks/leak_json_fill_struct
   tests/leaks/leak_json_fill_nested

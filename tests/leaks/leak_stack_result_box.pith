@@ -43,12 +43,31 @@ fn via_decode(i: Int) -> Int:
         return 0 - 1
     return decoded.ok.name.len() + decoded.ok.n
 
+fn number(i: Int) -> Int!:
+    if i % 2 == 0:
+        fail "bad-{i}"
+    return i
+
+# the argument of one bind holds a block with another: each box has its own
+# place, so the outer one is not taken for the inner one.
+fn in_an_argument(i: Int) -> Int:
+    r := number(match i % 3:
+        0 => i
+        _ =>
+            q := number(i)
+            if q.is_err:
+                return q.err.len()
+            return q.ok)
+    if r.is_err:
+        return r.err.len()
+    return r.ok
+
 fn main():
     rounds := probe.rounds()
     mut i := 0
     mut acc := 0
     while i < rounds:
-        acc = acc + via_register(i) + via_builtin(i) + via_decode(i)
+        acc = acc + via_register(i) + via_builtin(i) + via_decode(i) + in_an_argument(i)
         i = i + 1
     if acc < 0:
         print("unreachable")

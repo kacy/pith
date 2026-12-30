@@ -2739,6 +2739,8 @@ pub fn ir_field_receiver_is_owned_temp(recv_idx: Int) -> Bool:
 #   - is bound once, from a call, and never assigned, so its slot is never
 #     rebuilt over a value still waiting for release
 #   - is not bound inside a loop, where one slot would be rebuilt every pass
+#   - has the call's own box. in `r: (Int!)! := parse(s)` the box of the call is the value
+#     that the box of `r` holds, and the release of `r` frees it as a heap block
 fn ir_stack_tuple_binds(body_idx: Int) -> List[String]:
     mut names: List[String] := []
     if body_idx < 0:
@@ -2760,7 +2762,8 @@ fn ir_count_call_binds(idx: Int, name: String, inside_loop: Bool) -> Int:
     if ir_is_binding_kind(node.kind):
         parts := ir_collect_bind_parts(node)
         if parts.name == name:
-            if not in_loop and parts.val_idx >= 0 and (node_kind(parts.val_idx) == "call" or node_kind(parts.val_idx) == "method_call"):
+            is_call := parts.val_idx >= 0 and (node_kind(parts.val_idx) == "call" or node_kind(parts.val_idx) == "method_call")
+            if is_call and not in_loop and not c_argument_widens(parts.val_idx):
                 n = 1
             else:
                 n = 2

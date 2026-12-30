@@ -20,6 +20,9 @@ fn sh(command: String) -> String!:
 fn mode(path: String) -> String!:
     return sh("ls -ld '{path}' | cut -c1-10")
 
+fn group_of(path: String) -> String!:
+    return sh("ls -ln '{path}' | tr -s ' ' | cut -d' ' -f4")
+
 fn make(path: String, text: String, permissions: String) -> String!:
     fs.remove(path)
     fs.write(path, text)!
@@ -42,11 +45,12 @@ fn replaced(dir: String) -> Bool!:
     sh("ln -s '{private}' '{link}'")!
     fs.write_atomic(link, "new")!
     print("  a link to a private file: {mode(link)!}, which has {fs.read(private)!}")
-    group := sh("id -G")!.split(" ").last().unwrap_or("")
+    # the last group of this user, where the user can really have it
     grouped := make(dir + "/grouped", "old", "660")!
-    sh("chgrp {group} '{grouped}'")!
+    sh("chgrp $(id -G | tr ' ' '\n' | tail -n 1) '{grouped}'")!
+    group := group_of(grouped)!
     fs.write_atomic(grouped, "new")!
-    print("  a file of another group: {mode(grouped)!}, same group {sh("ls -ln '{grouped}' | tr -s ' ' | cut -d' ' -f4")! == group}")
+    print("  a file of another group: {mode(grouped)!}, same group {group_of(grouped)! == group}")
     print("  left over: {fs.list(dir).filter(fn(name: String) => name.contains(".tmp")).len()}")
     return true
 

@@ -1,0 +1,88 @@
+# empty lists, sets and maps in each method that std.runtime has for them. a block of memory for
+# no elements is small, so every method runs in every round.
+import leakprobe as probe
+from std.collections import lists_equal, sets_equal
+
+struct Empty:
+    numbers: List[Int] = []
+    large: List[UInt] = []
+    shares: List[Float] = []
+    names: List[String] = []
+    rows: List[List[Int]] = []
+    seen: Set[Int] = {}
+    words: Set[String] = {}
+    by_name: Map[String, Int] = {}
+    by_number: Map[Int, Int] = {}
+    texts: Map[Int, String] = {}
+    lists: Map[String, List[Int]] = {}
+    blobs: Map[Bytes, Int] = {}
+
+fn shown(e: Empty) -> Int:
+    lists := "{e.numbers}{e.large}{e.shares}{e.names}{e.rows}".len()
+    return lists + "{e.seen}{e.words}{e.by_name}{e.by_number}{e.texts}{e.lists}".len()
+
+fn joined(e: Empty) -> Int:
+    return e.numbers.join(", ").len() + e.large.join("").len() + e.names.join(", ").len()
+
+fn copied(e: Empty) -> Int:
+    lists := e.numbers.copy().len() + e.names.copy().len() + e.rows.copy().len()
+    sets := e.seen.copy().len() + e.words.copy().len()
+    return lists + sets + e.by_name.copy().len() + e.by_number.copy().len() + e.lists.copy().len()
+
+fn sliced(e: Empty, filled: List[String]) -> Int:
+    return e.numbers.slice(0, 3).len() + e.names.slice(-1, 0).len() + e.rows.slice(0, 0).len() + filled.slice(1, 1).len()
+
+fn sorted(e: Empty) -> Int:
+    return e.numbers.sort().len() + e.large.sort().len() + e.shares.sort().len() + e.names.sort().len()
+
+fn same(e: Empty, other: Empty) -> Bool:
+    # the text of a value inside another one, and an assertion about both
+    assert_eq(e.rows, other.rows)
+    assert_eq(e.by_name, other.by_name)
+    assert_eq(e.lists, other.lists)
+    return lists_equal(e.numbers, other.numbers) and lists_equal(e.names, other.names) and sets_equal(e.words, other.words)
+
+fn ends(e: Empty) -> Int:
+    mut found := 0
+    if let first = e.names.first():
+        found += first.len()
+    if let last = e.rows.last():
+        found += last.len()
+    return found + e.numbers.first().unwrap_or(0) + e.numbers.last().unwrap_or(0)
+
+fn listed(e: Empty) -> Int:
+    mut size := e.by_name.keys().len() + e.by_number.keys().len() + e.blobs.keys().len()
+    size += e.by_name.values().len() + e.texts.values().len() + e.lists.values().len()
+    for word in e.words:
+        size += word.len()
+    for number in e.seen:
+        size += number
+    for name, list in e.lists:
+        size += name.len() + list.len()
+    for number, text in e.texts:
+        size += number + text.len()
+    return size
+
+fn changed(mut e: Empty) -> Int:
+    e.names.remove(0)
+    e.rows.remove(-1)
+    e.names.extend([])
+    e.numbers.clear()
+    e.words.clear()
+    e.lists.clear()
+    e.lists.remove("none")
+    return e.names.len()
+
+fn main():
+    empty := Empty()
+    other := Empty()
+    filled := ["one", "two"]
+    mut size := 0
+    for i in 0..probe.rounds():
+        size += shown(empty) + joined(empty) + copied(empty) + sliced(empty, filled) + sorted(empty)
+        size += ends(empty) + listed(empty) + changed(empty)
+        if not same(empty, other):
+            size += 1
+    if size < 0:
+        print("unreachable")
+    print("{probe.peak_kb()}")

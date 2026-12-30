@@ -98,11 +98,11 @@ pub(crate) unsafe fn cycle_suspect(ptr: usize, kind: u8) {
     wake_collector_if_needed(len);
 }
 
-/// Park a dead closure/list/map shell for the collector to free. Called from
-/// the final-death arm after children are released, the magic is scrubbed,
-/// and the registry entry is gone. The shell no longer validates anywhere;
-/// only its own allocation remains. Structs never come here: their header is
-/// kept alive by the buffer's weak count instead.
+/// Park a dead closure or list shell for the collector to free. Called from
+/// the final-death arm after children are released and the magic is scrubbed.
+/// The shell no longer validates anywhere; only its own allocation remains.
+/// Structs never come here: their header is kept alive by the buffer's weak
+/// count instead.
 #[cold]
 #[inline(never)]
 pub(crate) fn graveyard_defer(ptr: usize, kind: u8) {

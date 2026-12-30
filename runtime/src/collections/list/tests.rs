@@ -9,44 +9,28 @@ fn bogus_list() -> PithList {
     }
 }
 
-#[test]
-fn a_live_list_is_a_list_and_a_freed_one_is_not() {
-    unsafe {
-        let list = pith_list_new(8, 0);
-        assert!(is_list_ptr(list.ptr));
-        pith_list_push_value(list, 7);
-        assert_eq!(pith_auto_len(list.ptr as i64), 1);
-        pith_list_release(list);
-        assert!(!is_list_ptr(list.ptr));
-    }
-}
-
 /// Compiled code reads elements through the list's own pointer and length. A
 /// push has to bring both up to date whichever way the list got empty.
 #[test]
 fn a_push_onto_an_emptied_list_updates_what_compiled_code_reads() {
     unsafe {
-        let emptied: [(&str, unsafe fn(PithList)); 3] = [
+        let emptied: [(&str, unsafe fn(PithList)); 2] = [
             ("clear", |l| pith_list_clear_value(l)),
             ("pop", |l| {
                 pith_list_pop(l);
                 pith_list_pop(l);
             }),
-            ("remove", |l| {
-                pith_list_remove_value(l, 0);
-                pith_list_remove_value(l, 0);
-            }),
         ];
         for (how, empty) in emptied {
-            let list = pith_list_new(8, 0);
+            let list = new_list(ListTypeTag::Primitive);
             pith_list_push_value(list, 1);
             pith_list_push_value(list, 2);
             empty(list);
             for (len, value) in [(1, 41), (2, 42)] {
                 pith_list_push_value(list, value);
                 let view = &*(list.ptr as *const ListImpl);
-                assert_eq!(view.values8.len, len, "{how}");
-                assert_eq!(*view.values8.ptr.add(len - 1), value, "{how}");
+                assert_eq!(view.values.len, len, "{how}");
+                assert_eq!(*view.values.ptr.add(len - 1), value, "{how}");
             }
             pith_list_release(list);
         }
@@ -63,7 +47,7 @@ fn a_list_literal_call_takes_over_the_counts_on_its_values() {
         crate::pith_cstring_retain(s);
         // the value past the count is not an element
         let strings = pith_list_of(1, 2, s as i64, s as i64, 99, 0, 0, 0, 0, 0);
-        assert_eq!(pith_auto_len(strings.ptr as i64), 2);
+        assert_eq!(pith_list_len(strings), 2);
         assert_eq!(pith_list_get_value(strings, 1), s as i64);
         assert_eq!(count_of(s), Some(3));
         pith_list_release(strings);
@@ -72,13 +56,13 @@ fn a_list_literal_call_takes_over_the_counts_on_its_values() {
 
         let ints = pith_list_of(0, 8, 1, 2, 3, 4, 5, 6, 7, 8);
         pith_list_push_value(ints, 9);
-        assert_eq!(pith_auto_len(ints.ptr as i64), 9);
+        assert_eq!(pith_list_len(ints), 9);
         assert_eq!(pith_list_get_value(ints, 7), 8);
         assert_eq!(pith_list_get_value(ints, 8), 9);
         pith_list_release(ints);
 
         let empty = pith_list_of(0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-        assert_eq!(pith_auto_len(empty.ptr as i64), 0);
+        assert_eq!(pith_list_len(empty), 0);
         pith_list_push_value(empty, 5);
         assert_eq!(pith_list_get_value(empty, 0), 5);
         pith_list_release(empty);
@@ -86,80 +70,9 @@ fn a_list_literal_call_takes_over_the_counts_on_its_values() {
 }
 
 #[test]
-fn a_string_that_starts_with_the_list_magic_is_measured_as_a_string() {
-    let mut text = LIST_MAGIC.to_le_bytes().to_vec();
-    text.resize(300, b'x');
-    unsafe {
-        let s = crate::pith_copy_bytes_to_cstring(&text);
-        assert_eq!(pith_auto_len(s as i64), 300);
-        crate::pith_cstring_release(s);
-    }
-}
-
-/// a page-aligned buffer to lay fake list structs out in, so a test can
-/// choose whether one crosses a page boundary.
-fn two_pages() -> Vec<u64> {
-    vec![0u64; 3 * 4096 / 8]
-}
-
-fn page_start(buf: &mut [u64]) -> *mut u8 {
-    let addr = buf.as_mut_ptr() as usize;
-    ((addr + 4095) & !4095) as *mut u8
-}
-
-#[test]
-fn a_magic_match_without_the_identity_word_is_not_a_list() {
-    let mut buf = two_pages();
-    let base = page_start(&mut buf);
-    unsafe {
-        (base as *mut u32).write(LIST_MAGIC);
-        assert!(!crosses_page(base as *const ()));
-        assert!(!is_list_ptr(base as *const ()));
-        // the address alone is not the identity word either
-        let fake = base as *mut ListImpl;
-        std::ptr::addr_of_mut!((*fake).identity).write(base as u64);
-        assert!(!is_list_ptr(base as *const ()));
-        std::ptr::addr_of_mut!((*fake).identity).write(identity_tag(base as *const ()));
-        assert!(is_list_ptr(base as *const ()));
-    }
-}
-
-#[test]
-fn an_identity_word_across_a_page_is_answered_by_the_registry() {
-    let mut buf = two_pages();
-    let at = unsafe { page_start(&mut buf).add(4096 - 8) };
-    assert!(crosses_page(at as *const ()));
-    unsafe {
-        (at as *mut u32).write(LIST_MAGIC);
-        let fake = at as *mut ListImpl;
-        std::ptr::addr_of_mut!((*fake).identity).write(identity_tag(at as *const ()));
-    }
-    // not registered, so not a list, whatever its words say
-    assert!(!is_list_ptr(at as *const ()));
-    handle_registry::register(at as *const ());
-    assert!(is_list_ptr(at as *const ()));
-    handle_registry::unregister(at as *const ());
-    assert!(!is_list_ptr(at as *const ()));
-}
-
-#[test]
-fn a_sixteen_aligned_list_never_crosses_a_page() {
-    for offset in (0..4096usize).step_by(16) {
-        assert!(!crosses_page((0x10_0000 + offset) as *const ()));
-    }
-}
-
-#[test]
-fn identity_tags_are_never_zero() {
-    for addr in [8usize, 4096, 0x7fff_ffff_f000] {
-        assert_ne!(identity_tag(addr as *const ()), 0);
-    }
-}
-
-#[test]
 fn list_handles_refcount_and_cascade() {
     unsafe {
-        let list = pith_list_new(8, 1); // string elements
+        let list = new_list(ListTypeTag::String);
         let s = crate::pith_copy_bytes_to_cstring(b"kept");
         pith_list_push_value(list, s as i64);
         crate::pith_cstring_release(s); // list holds the only count
@@ -183,12 +96,12 @@ fn list_handles_refcount_and_cascade() {
 #[test]
 fn nested_lists_release_recursively() {
     unsafe {
-        let inner = pith_list_new(8, 1);
+        let inner = new_list(ListTypeTag::String);
         let s = crate::pith_copy_bytes_to_cstring(b"deep");
         pith_list_push_value(inner, s as i64);
         crate::pith_cstring_release(s);
 
-        let outer = pith_list_new(8, 2); // list elements
+        let outer = new_list(ListTypeTag::List);
         pith_list_push_value(outer, inner.ptr as i64);
 
         // outer holds inner's only remaining count after we drop ours
@@ -204,7 +117,7 @@ fn nested_lists_release_recursively() {
 #[test]
 fn string_lists_own_one_count_per_element() {
     unsafe {
-        let list = pith_list_new(8, 1); // ListTypeTag::String
+        let list = new_list(ListTypeTag::String);
         let s = crate::pith_copy_bytes_to_cstring(b"owned");
         pith_list_push_value(list, s as i64);
         assert_eq!(crate::cstring_refcount_for_tests(s), Some(2));
@@ -217,7 +130,7 @@ fn string_lists_own_one_count_per_element() {
         // overwriting retains the new element and drops the list's count
         // on the old one, which was its last owner
         let t = crate::pith_copy_bytes_to_cstring(b"next");
-        pith_list_set_value(list, 0, t as i64);
+        pith_list_set_value_strict(list, 0, t as i64);
         assert_eq!(crate::cstring_refcount_for_tests(s), None);
         assert_eq!(crate::cstring_refcount_for_tests(t), Some(2));
 
@@ -229,23 +142,11 @@ fn string_lists_own_one_count_per_element() {
 }
 
 #[test]
-fn owned_set_outside_the_list_releases_the_value() {
+fn a_checked_store_that_misses_leaves_the_value_to_its_caller() {
     unsafe {
-        let list = pith_list_new(8, 1); // ListTypeTag::String
+        let list = new_list(ListTypeTag::String);
         let kept = crate::pith_copy_bytes_to_cstring(b"kept");
         pith_list_push_value_owned(list, kept as i64);
-
-        // past the end and negative: nothing is stored, and the count
-        // the caller handed over is dropped instead of stranded
-        for index in [1, 7, -1] {
-            let s = crate::pith_copy_bytes_to_cstring(b"dropped");
-            crate::pith_cstring_retain(s);
-            pith_list_set_value_owned(list, index, s as i64);
-            assert_eq!(crate::cstring_refcount_for_tests(s), Some(1));
-            crate::pith_cstring_release(s);
-        }
-        assert_eq!(pith_list_len(list), 1);
-        assert_eq!(pith_list_get_value(list, 0), kept as i64);
 
         // the checked store reports a miss and leaves the value alone,
         // since the caller's miss arm releases it
@@ -263,7 +164,7 @@ fn owned_set_outside_the_list_releases_the_value() {
 #[test]
 fn checked_scalar_store_reports_the_bounds() {
     unsafe {
-        let list = pith_list_new(8, 0);
+        let list = new_list(ListTypeTag::Primitive);
         pith_list_push_value(list, 1);
         pith_list_push_value(list, 2);
         assert_eq!(pith_list_set_scalar_checked(list, 1, 9), 1);
@@ -281,7 +182,7 @@ fn checked_scalar_store_reports_the_bounds() {
 #[test]
 fn string_list_pop_transfers_ownership() {
     unsafe {
-        let list = pith_list_new(8, 1);
+        let list = new_list(ListTypeTag::String);
         let s = crate::pith_copy_bytes_to_cstring(b"moved");
         pith_list_push_value(list, s as i64);
         crate::pith_cstring_release(s); // caller keeps nothing
@@ -301,12 +202,11 @@ fn string_list_pop_transfers_ownership() {
 #[test]
 fn shared_list_push_and_set_propagate_shared_flag() {
     unsafe {
-        let mut parent = pith_list_new(8, 2); // ListTypeTag::List
+        let parent = new_list(ListTypeTag::List);
         crate::share::share_value(parent.ptr as i64, ListTypeTag::List);
 
-        let child_pushed = pith_list_new(8, 0);
-        let pushed_word = (child_pushed.ptr as i64).to_ne_bytes();
-        pith_list_push(&mut parent, pushed_word.as_ptr(), 8);
+        let child_pushed = new_list(ListTypeTag::Primitive);
+        pith_list_push_value(parent, child_pushed.ptr as i64);
         let pushed_shared = with_list_ref(child_pushed, |r| {
             r.cycle_flags.load(std::sync::atomic::Ordering::Relaxed)
                 & crate::share::CONTAINER_SHARED_FLAG
@@ -318,9 +218,8 @@ fn shared_list_push_and_set_propagate_shared_flag() {
             "ListImpl::push must trigger share_stored on shared lists"
         );
 
-        let child_set = pith_list_new(8, 0);
-        let set_word = (child_set.ptr as i64).to_ne_bytes();
-        assert!(pith_list_set(parent, 0, set_word.as_ptr(), 8));
+        let child_set = new_list(ListTypeTag::Primitive);
+        pith_list_set_value_strict(parent, 0, child_set.ptr as i64);
         let set_shared = with_list_ref(child_set, |r| {
             r.cycle_flags.load(std::sync::atomic::Ordering::Relaxed)
                 & crate::share::CONTAINER_SHARED_FLAG
@@ -341,7 +240,7 @@ fn shared_list_push_and_set_propagate_shared_flag() {
 #[test]
 fn a_kind_store_takes_exactly_one_count_on_a_tagged_list() {
     unsafe {
-        let list = pith_list_new(8, 1); // ListTypeTag::String
+        let list = new_list(ListTypeTag::String);
         let s = crate::pith_copy_bytes_to_cstring(b"borrowed");
         pith_list_push_value_kind(list, s as i64, 1);
         // one count for the caller's local, one for the list, and no
@@ -392,11 +291,11 @@ fn a_kind_store_that_cannot_adopt_leaks_rather_than_frees() {
 }
 
 #[test]
-fn a_kind_insert_and_overwrite_own_one_count_each() {
+fn a_kind_push_and_overwrite_own_one_count_each() {
     unsafe {
-        let list = pith_list_new(8, 1);
+        let list = new_list(ListTypeTag::String);
         let first = crate::pith_copy_bytes_to_cstring(b"first");
-        pith_list_insert_value_kind(list, 0, first as i64, 1);
+        pith_list_push_value_kind(list, first as i64, 1);
         assert_eq!(crate::cstring_refcount_for_tests(first), Some(2));
         crate::pith_cstring_release(first);
 
@@ -417,7 +316,7 @@ fn a_kind_insert_and_overwrite_own_one_count_each() {
 unsafe fn list_owning_one_element(text: &[u8]) -> (PithList, *mut i8) {
     let s = crate::pith_copy_bytes_to_cstring(text);
     let (list, rc) = unsafe {
-        let list = pith_list_new(8, 1);
+        let list = new_list(ListTypeTag::String);
         pith_list_push_value(list, s as i64);
         crate::pith_cstring_release(s);
         let rc = crate::cstring_refcount_for_tests(s);
@@ -425,17 +324,6 @@ unsafe fn list_owning_one_element(text: &[u8]) -> (PithList, *mut i8) {
     };
     assert_eq!(rc, Some(1));
     (list, s)
-}
-
-#[test]
-fn removing_an_element_drops_the_lists_count_on_it() {
-    unsafe {
-        let (list, s) = list_owning_one_element(b"evicted");
-        pith_list_remove_value(list, 0);
-        assert_eq!(crate::cstring_refcount_for_tests(s), None);
-        assert_eq!(pith_list_len(list), 0);
-        pith_list_release(list);
-    }
 }
 
 #[test]
@@ -452,8 +340,8 @@ fn clearing_drops_the_lists_count_on_every_element() {
 #[test]
 fn a_cleared_list_of_strings_fills_the_same_buffer_again() {
     unsafe {
-        let list = pith_list_new(8, 1);
-        let buffer = || (&*(list.ptr as *const ListImpl)).values8.ptr;
+        let list = new_list(ListTypeTag::String);
+        let buffer = || (&*(list.ptr as *const ListImpl)).values.ptr;
         let mut first = std::ptr::null_mut();
         for round in 0..3 {
             for i in 0..20 {
@@ -476,13 +364,13 @@ fn a_cleared_list_of_strings_fills_the_same_buffer_again() {
 fn a_cleared_list_of_strings_keeps_only_a_short_buffer() {
     unsafe {
         for (held, is_kept) in [(20, true), (CLEARED_BUF_MAX_CAP + 1, false)] {
-            let list = pith_list_new(8, 1);
+            let list = new_list(ListTypeTag::String);
             for _ in 0..held {
                 let s = crate::pith_copy_bytes_to_cstring(b"one of many");
                 pith_list_push_value_owned(list, s as i64);
             }
             // the first buffer can be a recycled one of any size, and then so is a larger one
-            let capacity = || (&*(list.ptr as *const ListImpl)).values8.cap;
+            let capacity = || (&*(list.ptr as *const ListImpl)).values.cap;
             let before = capacity();
             pith_list_clear_value(list);
             assert_eq!(capacity(), if is_kept { before } else { 0 });
@@ -496,7 +384,7 @@ fn a_cleared_list_of_strings_keeps_only_a_short_buffer() {
 fn setting_an_index_over_itself_keeps_the_element_alive() {
     unsafe {
         let (list, s) = list_owning_one_element(b"self");
-        pith_list_set_value(list, 0, s as i64);
+        pith_list_set_value_strict(list, 0, s as i64);
         assert_eq!(crate::cstring_refcount_for_tests(s), Some(1));
         assert_eq!(pith_list_get_value(list, 0), s as i64);
         pith_list_release(list);
@@ -507,13 +395,13 @@ fn setting_an_index_over_itself_keeps_the_element_alive() {
 #[test]
 fn a_second_owner_survives_the_lists_eviction() {
     unsafe {
-        let list = pith_list_new(8, 1);
+        let list = new_list(ListTypeTag::String);
         let s = crate::pith_copy_bytes_to_cstring(b"held elsewhere");
         pith_list_push_value(list, s as i64);
         // the caller keeps its own count, as a binding of `l[0]` would
         assert_eq!(crate::cstring_refcount_for_tests(s), Some(2));
 
-        pith_list_remove_value(list, 0);
+        pith_list_clear_value(list);
         assert_eq!(crate::cstring_refcount_for_tests(s), Some(1));
 
         pith_list_release(list);
@@ -526,11 +414,10 @@ fn a_second_owner_survives_the_lists_eviction() {
 fn primitive_lists_never_touch_their_elements() {
     unsafe {
         // 7 is not a pointer; an element-releasing list would follow it
-        let list = pith_list_new(8, 0);
+        let list = new_list(ListTypeTag::Primitive);
         pith_list_push_value(list, 7);
-        pith_list_set_value(list, 0, 8);
+        pith_list_set_value_strict(list, 0, 8);
         assert_eq!(pith_list_get_value(list, 0), 8);
-        pith_list_remove_value(list, 0);
         pith_list_clear_value(list);
         pith_list_release(list);
     }
@@ -542,8 +429,8 @@ fn invalid_list_handles_return_safe_defaults() {
         assert_eq!(pith_list_len(bogus_list()), 0);
         assert_eq!(pith_list_get_value(bogus_list(), 0), 0);
         assert_eq!(pith_list_get_value_unchecked(bogus_list(), 0), 0);
-        pith_list_set_value(bogus_list(), 0, 7);
-        pith_list_reverse(bogus_list());
+        assert_eq!(pith_list_set_value_checked(bogus_list(), 0, 7), 0);
+        pith_list_reverse_value(bogus_list());
         pith_list_release(bogus_list());
     }
 }
@@ -551,112 +438,13 @@ fn invalid_list_handles_return_safe_defaults() {
 #[test]
 fn released_list_handles_are_rejected() {
     unsafe {
-        let list = pith_list_new(8, 0);
+        let list = new_list(ListTypeTag::Primitive);
         pith_list_push_value(list, 7);
         assert_eq!(pith_list_len(list), 1);
         pith_list_release(list);
         assert_eq!(pith_list_len(list), 0);
         assert_eq!(pith_list_get_value(list, 0), 0);
         pith_list_release(list);
-    }
-}
-
-#[test]
-fn narrow_elements_read_without_overread() {
-    unsafe {
-        let mut b_list = pith_list_new(1, 0);
-        let byte: u8 = 0x5a;
-        pith_list_push(&mut b_list, &byte as *const u8, 1);
-        with_list_ref(b_list, |b_ref| {
-            assert_eq!(b_ref.get_value(0), Some(0x5a));
-            assert_eq!(b_ref.get_value_unchecked(0), 0x5a);
-        })
-        .unwrap();
-        let updated: u8 = 0xa5;
-        assert!(pith_list_set(b_list, 0, &updated as *const u8, 1));
-        assert_eq!(
-            with_list_ref(b_list, |b_ref| b_ref.get_value(0)).unwrap(),
-            Some(0xa5)
-        );
-        pith_list_release(b_list);
-
-        let mut w_list = pith_list_new(4, 0);
-        let word: u32 = 0x1234_5678;
-        let bytes = word.to_ne_bytes();
-        pith_list_push(&mut w_list, bytes.as_ptr(), 4);
-        let expected = i64::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3], 0, 0, 0, 0]);
-        with_list_ref(w_list, |w_ref| {
-            assert_eq!(w_ref.get_value(0), Some(expected));
-            assert_eq!(w_ref.get_value_unchecked(0), expected);
-        })
-        .unwrap();
-        pith_list_release(w_list);
-    }
-}
-
-#[test]
-fn with_list_mut_and_ref_handles_self_aliasing_and_distinct_lists() {
-    unsafe {
-        let a = pith_list_new(8, 0);
-        let b = pith_list_new(8, 0);
-        pith_list_push_value(a, 1);
-        pith_list_push_value(a, 2);
-        pith_list_push_value(b, 3);
-
-        // distinct lists extend without aliasing
-        let distinct = with_list_mut_and_ref(
-            a,
-            b,
-            |dst, src| {
-                for i in 0..src.len() {
-                    if let Some(v) = src.get_value(i) {
-                        dst.push_value(v);
-                    }
-                }
-                "distinct"
-            },
-            |_| "same",
-        );
-        assert_eq!(distinct, Some("distinct"));
-        assert_eq!(pith_list_len(a), 3);
-        assert_eq!(pith_list_get_value(a, 2), 3);
-
-        // self-aliasing extends a list with itself via `on_same` (single `&mut`)
-        let same = with_list_mut_and_ref(
-            a,
-            a,
-            |_, _| "distinct",
-            |list| {
-                let snapshot: Vec<i64> = list.values8.to_vec();
-                for v in snapshot {
-                    list.push_value(v);
-                }
-                "same"
-            },
-        );
-        assert_eq!(same, Some("same"));
-        assert_eq!(pith_list_len(a), 6);
-        assert_eq!(pith_list_get_value(a, 3), 1);
-        assert_eq!(pith_list_get_value(a, 4), 2);
-        assert_eq!(pith_list_get_value(a, 5), 3);
-
-        // invalid handles return None
-        assert!(with_list_mut_and_ref(bogus_list(), a, |_, _| (), |_| ()).is_none());
-        assert!(with_list_mut_and_ref(a, bogus_list(), |_, _| (), |_| ()).is_none());
-
-        // shared ref2 handles both distinct and aliased lists
-        assert_eq!(
-            with_list_ref2_handle(a.ptr as i64, b.ptr as i64, |x, y| (x.len(), y.len())),
-            Some((6, 1))
-        );
-        assert_eq!(
-            with_list_ref2_handle(a.ptr as i64, a.ptr as i64, |x, y| x.len() + y.len()),
-            Some(12)
-        );
-        assert!(with_list_ref2_handle(a.ptr as i64, 12345, |_, _| ()).is_none());
-
-        pith_list_release(a);
-        pith_list_release(b);
     }
 }
 
@@ -673,7 +461,7 @@ fn list_clear_empties_storage_before_releasing_elements() {
     }
 
     unsafe {
-        let list = pith_list_new(8, 4); // ListTypeTag::Struct
+        let list = new_list(ListTypeTag::Struct);
         OBSERVED_LIST.store(list.ptr as i64, Ordering::Relaxed);
         OBSERVED_LEN.store(-1, Ordering::Relaxed);
 
@@ -697,10 +485,10 @@ fn list_clear_empties_storage_before_releasing_elements() {
 }
 
 #[test]
-fn list_pop_extend_and_copy_handle_ownership_and_aliasing() {
+fn list_pop_and_extend_handle_ownership_and_aliasing() {
     unsafe {
         // pop_opt on int list distinguishes Some(0) from empty None
-        let nums = pith_list_new(8, 0);
+        let nums = new_list(ListTypeTag::Primitive);
         assert_eq!(pith_list_pop_opt(nums), 0);
         assert_eq!(pith_list_pop_opt(bogus_list()), 0);
         pith_list_push_value(nums, 42);
@@ -718,8 +506,8 @@ fn list_pop_extend_and_copy_handle_ownership_and_aliasing() {
         assert_eq!(pith_list_pop_opt(nums), 0);
 
         // extend adopts src's tag onto empty untagged dst, and supports self-extend
-        let dst = pith_list_new(8, 0);
-        let src = pith_list_new(8, 1); // CString
+        let dst = new_list(ListTypeTag::Primitive);
+        let src = new_list(ListTypeTag::String);
         let s1 = crate::pith_copy_bytes_to_cstring(b"alpha");
         let s2 = crate::pith_copy_bytes_to_cstring(b"beta");
         pith_list_push_value_owned(src, s1 as i64);
@@ -732,24 +520,6 @@ fn list_pop_extend_and_copy_handle_ownership_and_aliasing() {
         pith_list_extend(bogus_list(), src);
         pith_list_extend(dst, bogus_list());
 
-        // copy clones independently and retains heap elements
-        let copied = PithList {
-            ptr: pith_list_copy(dst.ptr as i64) as *mut (),
-        };
-        assert_eq!(pith_list_len(copied), 4);
-        pith_list_clear_value(dst);
-        assert_eq!(pith_list_len(dst), 0);
-        assert_eq!(pith_list_len(copied), 4);
-        assert_eq!(pith_list_get_value(copied, 0), s1 as i64);
-
-        // invalid copy returns an empty valid list
-        let bad_copy = PithList {
-            ptr: pith_list_copy(12345) as *mut (),
-        };
-        assert_eq!(pith_list_len(bad_copy), 0);
-
-        pith_list_release(bad_copy);
-        pith_list_release(copied);
         pith_list_release(dst);
         pith_list_release(src);
         pith_list_release(nums);
@@ -759,11 +529,11 @@ fn list_pop_extend_and_copy_handle_ownership_and_aliasing() {
 #[test]
 fn list_extend_into_non_empty_untagged_list_retains_src_heap_elements() {
     unsafe {
-        let dst = pith_list_new(8, 0);
+        let dst = new_list(ListTypeTag::Primitive);
         pith_list_push_value(dst, 7); // non-empty untagged list cannot adopt
         crate::share::pith_share(dst.ptr as i64, ListTypeTag::List as i64);
 
-        let src = pith_list_new(8, 1); // String
+        let src = new_list(ListTypeTag::String);
         let s = crate::pith_copy_bytes_to_cstring(b"extended_into_untagged");
         pith_list_push_value(src, s as i64);
         let rc_before = crate::runtime_core::cstring_refcount_for_tests(s).unwrap();
@@ -788,14 +558,14 @@ fn list_extend_into_non_empty_untagged_list_retains_src_heap_elements() {
 #[test]
 fn cyclic_shared_list_writes_and_extend_maintain_counts() {
     unsafe {
-        let xs = pith_list_new(8, ListTypeTag::List as i32);
+        let xs = new_list(ListTypeTag::List);
         crate::share::share_value(xs.ptr as i64, ListTypeTag::List);
 
-        // Self-push, self-insert, self-set, and self-extend on a shared list
+        // Self-push, self-set, and self-extend on a shared list
         // must all run retain/share barriers strictly outside `&mut ListImpl`.
         pith_list_push_value(xs, xs.ptr as i64);
-        pith_list_insert_value(xs, 0, xs.ptr as i64);
-        pith_list_set_value(xs, 0, xs.ptr as i64);
+        pith_list_push_value(xs, xs.ptr as i64);
+        pith_list_set_value_strict(xs, 0, xs.ptr as i64);
         pith_list_extend(xs, xs);
         assert_eq!(pith_list_len(xs), 4);
         assert_eq!(
@@ -804,7 +574,7 @@ fn cyclic_shared_list_writes_and_extend_maintain_counts() {
         );
 
         // Indirect cycle: `other` holds `xs`, then `xs.extend(other)`.
-        let other = pith_list_new(8, ListTypeTag::List as i32);
+        let other = new_list(ListTypeTag::List);
         pith_list_push_value(other, xs.ptr as i64);
         pith_list_extend(xs, other);
         assert_eq!(pith_list_len(xs), 5);
@@ -818,23 +588,5 @@ fn cyclic_shared_list_writes_and_extend_maintain_counts() {
         pith_list_clear_value(xs);
         pith_list_release(other);
         pith_list_release(xs);
-    }
-}
-
-#[test]
-fn a_copy_and_a_slice_keep_the_kind_of_the_elements() {
-    // every code that `element_tag_from_code` knows
-    for code in [0, 1, 2, 4, 5, 6, 8, 9] {
-        // SAFETY: the lists are empty, and each is released once.
-        unsafe {
-            let list = pith_list_new(8, code);
-            let copy = pith_list_copy(list.ptr as i64);
-            let slice = pith_list_slice_copy(list.ptr as i64, 0, 1);
-            for handle in [list.ptr as i64, copy, slice] {
-                let tag = (*(handle as *const ListImpl)).type_tag;
-                assert_eq!(tag as i32, code);
-                pith_list_release_handle(handle);
-            }
-        }
     }
 }

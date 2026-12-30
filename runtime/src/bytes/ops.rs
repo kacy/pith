@@ -34,7 +34,7 @@ pub unsafe extern "C" fn pith_bytes_to_string_utf8(handle: i64) -> *mut i8 {
 fn bytes_substring_utf8_impl(data: &[u8], start: i64, end: i64) -> *mut i8 {
     let len = data.len() as i64;
     // an inverted range is empty, not reversed: clamping `end` up to `start`
-    // matches pith_cstring_substring and pith_list_slice. swapping the two
+    // matches pith_cstring_substring and `slice` of a list. swapping the two
     // instead would hand back bytes the caller never asked for, which for a
     // parser walking a buffer is wrong data rather than no data.
     let start_idx = start.max(0).min(len);

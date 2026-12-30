@@ -1097,7 +1097,7 @@ unsafe fn find_first_of_list(text: &[u8], parts: i64, start: i64, any_case: i64)
                 ListTypeTag::Bytes => bytes_if_live(element),
                 _ => None,
             };
-            let (parts, start) = (list.values8.iter().filter_map(bytes_of), start.max(0) as usize);
+            let (parts, start) = (list.values.iter().filter_map(bytes_of), start.max(0) as usize);
             if any_case == 0 { find_first::<false>(text, parts, start) } else { find_first::<true>(text, parts, start) }
         })
     }

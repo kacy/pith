@@ -148,10 +148,7 @@ pub(super) fn inline_runtime_call(
     }
     let value = match (fname, args.len()) {
         (
-            "pith_list_set_value"
-            | "pith_list_set_value_owned"
-            | "pith_list_set_scalar"
-            | "pith_list_set_value_strict"
+            "pith_list_set_value_strict"
             | "pith_list_set_value_owned_strict"
             | "pith_list_set_scalar_strict",
             3,

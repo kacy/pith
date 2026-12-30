@@ -198,7 +198,7 @@ fn parse_type_list(text: &str) -> Result<Vec<&str>, String> {
     for part in text.split(',') {
         let name = part.trim();
         match name {
-            "I64" | "I32" | "F64" => out.push(name),
+            "I64" | "F64" => out.push(name),
             _ => return Err(format!("unknown type token '{name}'")),
         }
     }

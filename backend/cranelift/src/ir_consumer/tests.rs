@@ -371,7 +371,7 @@ fn rcall_reaches_a_runtime_pair_function() {
     let ir = "string 0 \"12\"\n\
               func main 0 int\n\
               strref 1 0\n\
-              rcall 2 3 pith_list_first_opt_pair int 1 1\n\
+              rcall 2 3 pith_list_get_opt_pair int 2 1 1\n\
               rcall 4 5 parse_float float 1 1\n\
               ret 3\n\
               endfunc\n";
@@ -402,7 +402,7 @@ fn a_function_named_after_a_runtime_symbol_is_an_error() {
     // one signature matches the runtime's and one does not. without the
     // check the first replaces the runtime function and the second is
     // dropped in favour of it.
-    for decl in ["func pith_list_get_value 2 int", "func pith_list_set_value 3 int"] {
+    for decl in ["func pith_list_get_value 2 int", "func pith_list_set_value_strict 3 int"] {
         let err = compile_with_runtime_for_ir(&format!("{decl}\niconst 1 0\nret 1\nendfunc\n"))
             .expect_err("a function named after a runtime symbol must not compile");
         assert!(err.contains("has the name of a runtime symbol"), "{err}");
@@ -442,13 +442,6 @@ fn mismatched_nparam_and_param_directives_returns_compile_error() {
         err.contains("declares 2 parameters, but has 1 param directives"),
         "unexpected error: {err}"
     );
-}
-
-#[test]
-fn pith_list_new_i32_arg_compiles_with_ireduce() {
-    let ir = "func main 0 int\niconst 0 8\niconst 1 0\ncall 2 pith_list_new list 2 0 1\ncall 3 pith_list_release_handle void 1 2\niconst 4 0\nret 4\nendfunc\n";
-    let res = compile_with_runtime_for_ir(ir);
-    assert!(res.is_ok(), "expected pith_list_new IR to compile, got {res:?}");
 }
 
 #[test]
@@ -1122,7 +1115,7 @@ endfunc
 fn rcall_opt_pair_validates_arity_and_shadowing() {
     let bad_arity_opt = "\
 func main 0 int
-rcall 1 2 pith_list_first_opt_pair int 0
+rcall 1 2 pith_list_get_opt_pair int 0
 ret 1
 endfunc
 ";
@@ -1130,7 +1123,7 @@ endfunc
         .expect_err("wrong arity on opt-pair rcall must return CompileError")
         .to_string();
     assert!(
-        err.contains("passes 0 args, expected 1"),
+        err.contains("passes 0 args, expected 2"),
         "expected arity error on opt-pair rcall, got: {err}"
     );
 }
@@ -1676,7 +1669,7 @@ fn min_max_clamp_and_abs_emit_inline_fast_paths() {
 }
 
 #[test]
-fn inline_list_get_opt_uses_header_flags_and_omits_elem_size_load() {
+fn inline_list_get_opt_uses_header_flags() {
     let body = [
         "load 1 xs",
         "load 2 idx",
@@ -1700,11 +1693,6 @@ fn inline_list_get_opt_uses_header_flags_and_omits_elem_size_load() {
     assert!(
         clif.contains("heap"),
         "inline_list_get_opt element read must carry ELEM_FLAGS (heap):\n{clif}"
-    );
-    let elem_size_off = format!("+{}", pith_runtime::abi::LIST_IMPL_ELEM_SIZE_OFFSET);
-    assert!(
-        !clif.contains(&elem_size_off),
-        "inline_list_get_opt must not emit redundant elem_size load ({elem_size_off}):\n{clif}"
     );
     assert!(
         clif.lines().any(|l| l.trim_end().ends_with(" cold:")),

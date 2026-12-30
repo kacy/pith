@@ -272,7 +272,7 @@ define internal ptr @pith.list_base(i64 %l) alwaysinline nounwind {
   %b = call ptr @pith.header(i64 %l, i64 {LIST_HANDLE_ALIGN}, i64 0, i32 {LIST_MAGIC})
   ret ptr %b
 }
-define internal i64 @pith.list_len8(ptr %b) alwaysinline nounwind {
+define internal i64 @pith.list_count(ptr %b) alwaysinline nounwind {
   %lp = getelementptr i8, ptr %b, i64 {LIST_LEN}
   %n = load i64, ptr %lp, align 8, !tbaa !1, !range !8
   ret i64 %n
@@ -287,7 +287,7 @@ define internal ptr @pith.list_data(ptr %b) alwaysinline nounwind {
 
 define internal i64 @pith.list_get_strict(i64 %l, i64 %i) alwaysinline nounwind {
   %b = call ptr @pith.list_base(i64 %l)
-  %n = call i64 @pith.list_len8(ptr %b)
+  %n = call i64 @pith.list_count(ptr %b)
   %d = call ptr @pith.list_data(ptr %b)
   %in = icmp ult i64 %i, %n
   br i1 %in, label %f, label %s, !prof !9
@@ -303,7 +303,7 @@ s:
 ; the same for a list of floats, whose elements stay out of the integer registers
 define internal double @pith.list_get_strict_float(i64 %l, i64 %i) alwaysinline nounwind {
   %b = call ptr @pith.list_base(i64 %l)
-  %n = call i64 @pith.list_len8(ptr %b)
+  %n = call i64 @pith.list_count(ptr %b)
   %d = call ptr @pith.list_data(ptr %b)
   %in = icmp ult i64 %i, %n
   br i1 %in, label %f, label %s, !prof !9
@@ -319,7 +319,7 @@ s:
 
 define internal i64 @pith.list_get(i64 %l, i64 %i) alwaysinline nounwind {
   %b = call ptr @pith.list_base(i64 %l)
-  %n = call i64 @pith.list_len8(ptr %b)
+  %n = call i64 @pith.list_count(ptr %b)
   %d = call ptr @pith.list_data(ptr %b)
   %in = icmp ult i64 %i, %n
   br i1 %in, label %f, label %s
@@ -333,7 +333,7 @@ s:
 
 define internal {i64, i64} @pith.list_get_opt(i64 %l, i64 %i) alwaysinline nounwind {
   %b = call ptr @pith.list_base(i64 %l)
-  %n = call i64 @pith.list_len8(ptr %b)
+  %n = call i64 @pith.list_count(ptr %b)
   %d = call ptr @pith.list_data(ptr %b)
   %in = icmp ult i64 %i, %n
   br i1 %in, label %f, label %s, !prof !9
@@ -348,11 +348,9 @@ s:
 
 define internal i64 @pith.list_len(i64 %l) alwaysinline nounwind {
   %b = call ptr @pith.list_base(i64 %l)
-  %ep = getelementptr i8, ptr %b, i64 {LIST_ELEM_SIZE}
-  %es = load i64, ptr %ep, align 8, !tbaa !1
-  %is8 = icmp eq i64 %es, 8
-  %n = call i64 @pith.list_len8(ptr %b)
-  br i1 %is8, label %f, label %s, !prof !9
+  %live = icmp ne ptr %b, getelementptr inbounds (i8, ptr @PITH_INVALID_HANDLE_SENTINEL, i64 32)
+  %n = call i64 @pith.list_count(ptr %b)
+  br i1 %live, label %f, label %s, !prof !9
 f:
   ret i64 %n
 s:
@@ -394,21 +392,20 @@ done:
 ; whether `xs[i] = v` can store in place: plain words, in bounds.
 define internal i1 @pith.list_settable(ptr %b, i64 %i) alwaysinline nounwind {
   %prim = call i1 @pith.list_plain(ptr %b)
-  %n = call i64 @pith.list_len8(ptr %b)
+  %n = call i64 @pith.list_count(ptr %b)
   %in = icmp ult i64 %i, %n
   %ok = and i1 %prim, %in
   ret i1 %ok
 }
 
-; append in place when the list holds plain words and has a spare slot, which
-; only a list of 8-byte elements ever has. anything else is the runtime's: a list
-; that owns counts, one that has to grow, and a handle that is no list. every new
-; list grows on its first push, so this call is a plain one and no cold copy that
-; saves all registers.
+; append in place when the list holds plain words and has a spare slot. anything
+; else is the runtime's: a list that owns counts, one that has to grow, and a handle
+; that is no list. every new list grows on its first push, so this call is a plain
+; one and no cold copy that saves all registers.
 define internal void @pith.list_push(i64 %l, i64 %v) alwaysinline nounwind {
   %b = call ptr @pith.list_base(i64 %l)
   %prim = call i1 @pith.list_plain(ptr %b)
-  %n = call i64 @pith.list_len8(ptr %b)
+  %n = call i64 @pith.list_count(ptr %b)
   %cp = getelementptr i8, ptr %b, i64 {LIST_CAP}
   %c = load i64, ptr %cp, align 8, !tbaa !1
   %room = icmp ult i64 %n, %c
@@ -914,7 +911,7 @@ d:
 ; can't tell that reading early is safe. the empty asm keeps the reads alive.
 define internal void @pith.touch_list(i64 %l) alwaysinline nounwind {
   %b = call ptr @pith.list_base(i64 %l)
-  %n = call i64 @pith.list_len8(ptr %b)
+  %n = call i64 @pith.list_count(ptr %b)
   %d = call ptr @pith.list_data(ptr %b)
   call void asm sideeffect "", "r,r"(i64 %n, ptr %d) nounwind memory(none)
   ret void

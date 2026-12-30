@@ -4,12 +4,12 @@
 //! offsets the codegen reads directly for its inlined fast paths.
 
 use crate::runtime_core::VecParts;
-use crate::handle_registry;
+use crate::handle;
 
 mod ctor;
 mod lifecycle;
 mod read;
-mod sort_slice;
+mod sort;
 mod write;
 #[cfg(test)]
 mod tests;
@@ -17,7 +17,7 @@ mod tests;
 pub use ctor::*;
 pub use lifecycle::*;
 pub use read::*;
-pub use sort_slice::*;
+pub use sort::*;
 pub use write::*;
 
 /// FFI-compatible list handle
@@ -31,7 +31,7 @@ pub struct PithList {
 /// The list behind a handle.
 ///
 /// Eight-byte elements (ints, floats, bools and every heap handle) live
-/// packed in `values8`; any other element size keeps one byte vector per
+/// packed in `values`; any other element size keeps one byte vector per
 /// element in `elements`. Heap elements are stored as handles, and
 /// `type_tag` says which retain/release pair they take.
 #[repr(C)]
@@ -42,23 +42,13 @@ pub struct ListImpl {
     /// zero. Collections are shared handles by default in the language, so
     /// unlike strings they need real counting.
     pub rc: std::sync::atomic::AtomicU32,
-    /// `identity_tag(self)` while the list is live, 0 once it is freed. It
-    /// sits right after the magic so is_list_ptr reads only the first 16
-    /// bytes of a pointer that may be a string.
-    pub(super) identity: u64,
-    /// Size of each element in bytes
-    pub elem_size: usize,
     /// Type tag for determining how to handle elements
     pub type_tag: ListTypeTag,
-    /// Element data as byte vectors
-    pub elements: Vec<Vec<u8>>,
-    /// Packed storage for 8-byte values and handles, which generated code
-    /// reads and appends to. It stays empty for any other element size.
-    pub(crate) values8: VecParts<i64>,
+    /// The elements, each a word: a value, or the handle of one. Generated code
+    /// reads and appends to them.
+    pub(crate) values: VecParts<i64>,
     /// Bit 0: this list sits in the cycle collector's suspect buffer.
     /// Bit 7: shared (`share::CONTAINER_SHARED_FLAG`).
-    /// Appended at the end so the `offset_of!` constants the codegen imports
-    /// keep describing the same layout.
     pub(crate) cycle_flags: std::sync::atomic::AtomicU8,
 }
 
@@ -67,9 +57,8 @@ pub const LIST_MAGIC: u32 = 0x464F5247;
 
 /// Type tag for a list's elements, and for the values of a map in
 /// `std/runtime/maps.pith`, which is a struct itself. Each value is its code in
-/// the IR (`element_tag_from_code`): a copy of a list gives `pith_list_new` the
-/// tag of the original `as i32`.
-#[repr(C)]
+/// the IR (`element_tag_from_code`).
+#[repr(i64)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ListTypeTag {
     Primitive, // Int, Float, Bool - stored by value
@@ -82,11 +71,17 @@ pub enum ListTypeTag {
     Sync = 9,  // Mutex, WaitGroup, Semaphore or AtomicInt handle - needs retain/release
 }
 
-pub const LIST_IMPL_ELEM_SIZE_OFFSET: i32 = std::mem::offset_of!(ListImpl, elem_size) as i32;
-pub const LIST_IMPL_VALUES8_PTR_OFFSET: i32 = std::mem::offset_of!(ListImpl, values8.ptr) as i32;
-pub const LIST_IMPL_VALUES8_LEN_OFFSET: i32 = std::mem::offset_of!(ListImpl, values8.len) as i32;
-pub const LIST_IMPL_VALUES8_CAP_OFFSET: i32 = std::mem::offset_of!(ListImpl, values8.cap) as i32;
+pub const LIST_IMPL_VALUES_PTR_OFFSET: i32 = std::mem::offset_of!(ListImpl, values.ptr) as i32;
+pub const LIST_IMPL_VALUES_LEN_OFFSET: i32 = std::mem::offset_of!(ListImpl, values.len) as i32;
+pub const LIST_IMPL_VALUES_CAP_OFFSET: i32 = std::mem::offset_of!(ListImpl, values.cap) as i32;
 pub const LIST_IMPL_TYPE_TAG_OFFSET: i32 = std::mem::offset_of!(ListImpl, type_tag) as i32;
+// `Values` in std/runtime/lists.pith has these words too, one after another.
+const _: () = assert!(
+    std::mem::offset_of!(ListImpl, type_tag) == 8
+        && LIST_IMPL_VALUES_PTR_OFFSET == 16
+        && LIST_IMPL_VALUES_LEN_OFFSET == 24
+);
+
 /// The Primitive tag's discriminant, for the codegen fast path: primitive
 /// elements carry no counts, so an in-bounds store needs no retain/release.
 pub const LIST_TYPE_TAG_PRIMITIVE: i32 = ListTypeTag::Primitive as i32;
@@ -96,83 +91,40 @@ pub const LIST_HANDLE_ALIGN: i64 = std::mem::align_of::<ListImpl>() as i64;
 
 impl ListImpl {
     #[inline(always)]
-    pub(super) fn new(elem_size: usize, type_tag: ListTypeTag) -> Self {
+    pub(super) fn new(type_tag: ListTypeTag) -> Self {
         crate::perf_count(&crate::PERF_LIST_NEWS, 1);
         crate::alloc_sites::record("list");
         ListImpl {
             magic: LIST_MAGIC,
             rc: std::sync::atomic::AtomicU32::new(1),
-            elements: Vec::new(),
-            values8: Vec::new().into(),
-            elem_size,
+            values: Vec::new().into(),
             type_tag,
             cycle_flags: std::sync::atomic::AtomicU8::new(0),
-            identity: 0,
         }
     }
 
-    pub(crate) fn uses_value_storage(&self) -> bool {
-        self.elem_size == 8
-    }
-
-    /// Learn the element kind a store is carrying, and answer whether the
-    /// list owns counts on that kind afterwards.
+    /// Learn the element kind a store is carrying.
     ///
-    /// A list normally picks its flavor at construction from the checked
+    /// A list normally picks its kind at construction from the checked
     /// element type, and that is right nearly everywhere. It is not right
     /// when the checker had no type to give (an empty literal in a position
     /// that supplies none), and the store is the one place the kind is known
-    /// for certain. Adoption is gated on the list being empty, which is what
-    /// makes it count-neutral: there are no already-stored elements whose
-    /// counts a new tag would start releasing. It is gated on 8-byte storage
-    /// too, because a narrower element is not a handle at all.
+    /// for certain. Only an empty list adopts one, since it would release
+    /// counts it never took for elements it already has.
     ///
-    /// A list that already owns some *other* heap kind does not adopt, even
+    /// A list that already owns some other heap kind does not adopt, even
     /// when empty. That would be the constructor and the store disagreeing
     /// about the element type, and there is no way to tell which of them is
     /// right: retagging would make every later store of the original kind
-    /// retain and release as the wrong one. Refusing leaves the caller on the
-    /// fallback, which is a leak.
-    pub(super) fn adopt_element_tag(&mut self, tag: ListTypeTag) -> bool {
-        if tag == ListTypeTag::Primitive {
-            return false;
-        }
-        if self.type_tag == tag {
-            return true;
-        }
-        if self.type_tag == ListTypeTag::Primitive && self.len() == 0 && self.uses_value_storage() {
+    /// retain and release as the wrong one.
+    pub(super) fn adopt_element_tag(&mut self, tag: ListTypeTag) {
+        if self.type_tag == ListTypeTag::Primitive && self.len() == 0 {
             self.type_tag = tag;
-            return true;
         }
-        false
     }
 
     pub(crate) fn len(&self) -> usize {
-        if self.uses_value_storage() {
-            self.values8.len()
-        } else {
-            self.elements.len()
-        }
-    }
-
-    #[inline]
-    pub(super) fn read_i64_padded(elem: &[u8]) -> i64 {
-        if elem.len() >= 8 {
-            unsafe { std::ptr::read_unaligned(elem.as_ptr() as *const i64) }
-        } else {
-            let mut buf = [0u8; 8];
-            buf[..elem.len()].copy_from_slice(elem);
-            i64::from_ne_bytes(buf)
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn push(&mut self, elem: &[u8]) {
-        if self.uses_value_storage() {
-            self.push_value(Self::read_i64_padded(elem));
-        } else {
-            self.elements.push(elem.to_vec());
-        }
+        self.values.len()
     }
 
     /// Whether another task can reach this list (write-barrier check; callers
@@ -186,38 +138,24 @@ impl ListImpl {
             != 0
     }
 
-    pub(super) fn insert_value_at(&mut self, index: usize, value: i64) {
-        if self.uses_value_storage() {
-            let idx = index.min(self.values8.len());
-            self.values8.with_vec(|v| v.insert(idx, value));
-        } else {
-            let bytes = value.to_ne_bytes();
-            let elem_len = self.elem_size.min(bytes.len());
-            let idx = index.min(self.elements.len());
-            self.elements.insert(idx, bytes[..elem_len].to_vec());
-        }
+    /// Whether this list sits in the cycle collector's suspect buffer.
+    fn is_buffered(&self) -> bool {
+        self.cycle_flags.load(std::sync::atomic::Ordering::Relaxed) & 1 != 0
     }
 
     #[inline(always)]
     pub(super) fn push_value(&mut self, value: i64) {
-        // only a list of 8-byte elements ever has a buffer here
-        if !self.values8.push_in_place(value) {
+        if !self.values.push_in_place(value) {
             self.push_and_grow(value);
         }
     }
 
     #[inline(never)]
     fn push_and_grow(&mut self, value: i64) {
-        if self.uses_value_storage() {
-            if self.values8.cap == 0 {
-                self.values8 = crate::runtime_core::pool::list_buf_pool_take(8).into();
-            }
-            self.values8.with_vec(|v| v.push(value));
-        } else {
-            let bytes = value.to_ne_bytes();
-            let elem_len = self.elem_size.min(bytes.len());
-            self.elements.push(bytes[..elem_len].to_vec());
+        if self.values.cap == 0 {
+            self.values = crate::runtime_core::pool::list_buf_pool_take(8).into();
         }
+        self.values.with_vec(|v| v.push(value));
     }
 
     /// Append a plain word when the buffer has room for it, which is nearly
@@ -226,87 +164,32 @@ impl ListImpl {
     /// full one has to grow.
     #[inline(always)]
     pub(super) fn push_word_in_place(&mut self, value: i64) -> bool {
-        // only a list of 8-byte elements ever has a buffer here
-        self.type_tag == ListTypeTag::Primitive && self.values8.push_in_place(value)
+        self.type_tag == ListTypeTag::Primitive && self.values.push_in_place(value)
     }
 
     fn pop_value(&mut self) -> Option<i64> {
-        if self.uses_value_storage() {
-            self.values8.with_vec(Vec::pop)
-        } else {
-            self.elements.pop().map(|elem| Self::read_i64_padded(&elem))
-        }
+        self.values.with_vec(Vec::pop)
     }
 
     unsafe fn get_value_unchecked(&self, index: usize) -> i64 {
-        if self.uses_value_storage() {
-            // SAFETY: Caller guarantees `index < self.len()`.
-            unsafe { *self.values8.get_unchecked(index) }
-        } else {
-            // SAFETY: Caller guarantees `index < self.len()`.
-            let elem = unsafe { self.elements.get_unchecked(index) };
-            Self::read_i64_padded(elem)
-        }
+        // SAFETY: Caller guarantees `index < self.len()`.
+        unsafe { *self.values.get_unchecked(index) }
     }
 
     pub(crate) fn get_value(&self, index: usize) -> Option<i64> {
-        if self.uses_value_storage() {
-            self.values8.get(index).copied()
-        } else {
-            self.elements.get(index).map(|elem| Self::read_i64_padded(elem))
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn set(&mut self, index: usize, elem: &[u8]) {
-        if self.uses_value_storage() {
-            if index < self.values8.len() {
-                let value = Self::read_i64_padded(elem);
-                self.values8[index] = value;
-            }
-        } else if index < self.elements.len() {
-            self.elements[index] = elem.to_vec();
-        }
+        self.values.get(index).copied()
     }
 
     pub(super) fn set_value(&mut self, index: usize, value: i64) {
-        if self.uses_value_storage() {
-            if index < self.values8.len() {
-                self.values8[index] = value;
-            }
-        } else if index < self.elements.len() {
-            let bytes = value.to_ne_bytes();
-            let elem_len = self.elem_size.min(bytes.len());
-            self.elements[index] = bytes[..elem_len].to_vec();
+        if let Some(slot) = self.values.get_mut(index) {
+            *slot = value;
         }
     }
 
-    pub(super) fn remove(&mut self, index: usize) -> Option<Vec<u8>> {
-        if self.uses_value_storage() {
-            if index < self.values8.len() {
-                let removed = self.values8.with_vec(|v| v.remove(index));
-                Some(removed.to_ne_bytes().to_vec())
-            } else {
-                None
-            }
-        } else if index < self.elements.len() {
-            Some(self.elements.remove(index))
-        } else {
-            None
-        }
-    }
-
-    pub(super) fn clear(&mut self) {
-        if self.uses_value_storage() {
-            self.values8.clear();
-        } else {
-            self.elements.clear();
-        }
-    }
 }
 
 /// Decode the wire form of an element tag. The codes are part of the ir
-/// contract: the emitter writes them into `pith_list_new` and into the
+/// contract: the emitter writes them into `pith_list_of` and into the
 /// kind-carrying map stores, so they must not be renumbered.
 pub(crate) fn element_tag_from_code(code: i32) -> ListTypeTag {
     match code {
@@ -319,27 +202,6 @@ pub(crate) fn element_tag_from_code(code: i32) -> ListTypeTag {
         9 => ListTypeTag::Sync,
         _ => ListTypeTag::Primitive,
     }
-}
-
-/// Retain and share a value about to be stored into a container, strictly
-/// outside any `&mut` borrow of that container so direct or transitive cycles
-/// (e.g. `xs.push(xs)`, `m.insert(k, m)`, or a shared container receiving an
-/// indirect back-edge) never create overlapping `&mut` and `&` references.
-///
-/// # Safety
-/// `value` must be a valid handle for `tag` (when non-primitive) and `extra_tag`
-/// (when non-primitive), and callers must not hold any `&mut` reference to a
-/// container reachable from `value`.
-#[inline(always)]
-pub(crate) unsafe fn run_store_barrier(
-    tag: ListTypeTag,
-    extra_tag: ListTypeTag,
-    is_shared: bool,
-    takes_caller_count: bool,
-    value: i64,
-) {
-    // SAFETY: Preconditions forwarded from caller.
-    unsafe { super::StoreBarrier::new(tag, extra_tag, is_shared, takes_caller_count).run(value) };
 }
 
 /// The list owns one count per heap element. These pick the right retain
@@ -362,8 +224,7 @@ pub(crate) unsafe fn retain_element(tag: ListTypeTag, raw: i64) {
 }
 
 /// The count the list is about to give up at `index`, or `None` when it owns
-/// nothing there. Primitive lists own no counts and may store elements
-/// narrower than 8 bytes, so this must not read their storage at all.
+/// nothing there. Primitive lists own no counts.
 pub(super) fn displaced_element(impl_ref: &ListImpl, index: usize) -> Option<i64> {
     if matches!(impl_ref.type_tag, ListTypeTag::Primitive) {
         return None;
@@ -379,21 +240,10 @@ pub(super) fn displaced_element(impl_ref: &ListImpl, index: usize) -> Option<i64
 pub(super) fn take_elements_for_release(impl_ref: &mut ListImpl) -> (ListTypeTag, Vec<i64>) {
     let tag = impl_ref.type_tag;
     if matches!(tag, ListTypeTag::Primitive) {
-        impl_ref.clear();
+        impl_ref.values.clear();
         return (tag, Vec::new());
     }
-    if impl_ref.uses_value_storage() {
-        (tag, impl_ref.values8.take())
-    } else {
-        let mut vals = Vec::with_capacity(impl_ref.len());
-        for i in 0..impl_ref.len() {
-            if let Some(raw) = impl_ref.get_value(i) {
-                vals.push(raw);
-            }
-        }
-        impl_ref.clear();
-        (tag, vals)
-    }
+    (tag, impl_ref.values.take())
 }
 
 /// Release the strings a list held.
@@ -459,7 +309,7 @@ pub(crate) unsafe fn release_element(tag: ListTypeTag, raw: i64) {
 }
 
 // SAFETY: `magic` is a `u32` field inside `ListImpl` scrubbed to 0 before free.
-unsafe impl handle_registry::MagicHandle for ListImpl {
+unsafe impl handle::MagicHandle for ListImpl {
     const MAGIC: u32 = LIST_MAGIC;
     #[inline(always)]
     fn magic_ptr(ptr: *const Self) -> *const u32 {
@@ -468,45 +318,27 @@ unsafe impl handle_registry::MagicHandle for ListImpl {
     }
 }
 
-impl super::RefCountedHandle for ListImpl {
-    const QUARANTINE_KIND: crate::quarantine::Kind = crate::quarantine::Kind::List;
-    #[inline(always)]
-    fn rc(&self) -> &std::sync::atomic::AtomicU32 {
-        &self.rc
-    }
-}
-
-impl super::CycleTrackedHandle for ListImpl {
-    const CYCLE_KIND: u8 = crate::cycle::CYCLE_KIND_LIST;
-    #[inline(always)]
-    fn cycle_flags(&self) -> &std::sync::atomic::AtomicU8 {
-        &self.cycle_flags
-    }
-}
-
 /// Fast validity check for the hot accessors: one memory read against the
-/// magic word instead of a global registry lock per access. Freed lists get
-/// their magic scrubbed in pith_list_free, so stale handles fail the compare.
-/// is_list_ptr adds a second check where a magic collision would be
-/// unacceptable (pith_auto_len).
+/// magic word. A freed list has its magic scrubbed, so a stale handle fails the
+/// compare.
 #[inline(always)]
 pub(super) unsafe fn list_magic_ok(ptr: *const ()) -> bool {
     // SAFETY: Preconditions forwarded from caller.
-    unsafe { handle_registry::magic_ok::<ListImpl>(ptr) }
+    unsafe { handle::magic_ok::<ListImpl>(ptr) }
 }
 
 /// Validate `list` and borrow its `ListImpl` immutably for the duration of `f`.
 #[inline(always)]
 pub(super) unsafe fn with_list_ref<R>(list: PithList, f: impl FnOnce(&ListImpl) -> R) -> Option<R> {
     // SAFETY: Preconditions forwarded from caller.
-    unsafe { handle_registry::with_handle_ref::<ListImpl, R>(list.ptr as *const (), f) }
+    unsafe { handle::with_handle_ref::<ListImpl, R>(list.ptr as *const (), f) }
 }
 
 /// Validate `list` and borrow its `ListImpl` mutably for the duration of `f`.
 #[inline(always)]
 pub(super) unsafe fn with_list_mut<R>(list: PithList, f: impl FnOnce(&mut ListImpl) -> R) -> Option<R> {
     // SAFETY: Preconditions forwarded from caller.
-    unsafe { handle_registry::with_handle_mut::<ListImpl, R>(list.ptr as *const (), f) }
+    unsafe { handle::with_handle_mut::<ListImpl, R>(list.ptr as *const (), f) }
 }
 
 /// Validate `handle` and borrow its `ListImpl` immutably for the duration of `f`.
@@ -516,7 +348,7 @@ pub(crate) unsafe fn with_list_ref_handle<R>(
     f: impl FnOnce(&ListImpl) -> R,
 ) -> Option<R> {
     // SAFETY: Preconditions forwarded from caller.
-    unsafe { handle_registry::with_handle_ref::<ListImpl, R>(handle as *const (), f) }
+    unsafe { handle::with_handle_ref::<ListImpl, R>(handle as *const (), f) }
 }
 
 /// Validate `handle` and borrow its `ListImpl` mutably for the duration of `f`.
@@ -526,93 +358,24 @@ pub(crate) unsafe fn with_list_mut_handle<R>(
     f: impl FnOnce(&mut ListImpl) -> R,
 ) -> Option<R> {
     // SAFETY: Preconditions forwarded from caller.
-    unsafe { handle_registry::with_handle_mut::<ListImpl, R>(handle as *const (), f) }
+    unsafe { handle::with_handle_mut::<ListImpl, R>(handle as *const (), f) }
 }
 
-/// Validate two list handles and borrow both immutably for the duration of `f`.
-#[inline(always)]
-pub(crate) unsafe fn with_list_ref2_handle<R>(
-    a: i64,
-    b: i64,
-    f: impl FnOnce(&ListImpl, &ListImpl) -> R,
-) -> Option<R> {
-    // SAFETY: Preconditions forwarded from caller.
-    unsafe { handle_registry::with_handle_ref2::<ListImpl, R>(a as *const (), b as *const (), f) }
-}
-
-#[cfg(test)]
-#[inline(always)]
-pub(super) unsafe fn with_list_mut_and_ref<R>(
-    dst: PithList,
-    src: PithList,
-    distinct: impl FnOnce(&mut ListImpl, &ListImpl) -> R,
-    same: impl FnOnce(&mut ListImpl) -> R,
-) -> Option<R> {
-    // SAFETY: Preconditions forwarded from caller.
-    unsafe {
-        handle_registry::with_handle_mut_and_ref::<ListImpl, R>(
-            dst.ptr as *const (),
-            src.ptr as *const (),
-            distinct,
-            same,
-        )
-    }
-}
-
-/// Borrow the elements of a primitive 8-byte list mutably for the duration of `f`.
+/// Borrow the elements of a primitive list mutably for the duration of `f`.
 #[inline(always)]
 pub(crate) unsafe fn with_primitive_words_mut<R>(
     handle: i64,
     f: impl FnOnce(&mut [i64]) -> R,
 ) -> Option<R> {
     let body = |list: &mut ListImpl| {
-        if list.type_tag != ListTypeTag::Primitive || !list.uses_value_storage() {
+        if list.type_tag != ListTypeTag::Primitive {
             return None;
         }
-        Some(f(&mut list.values8[..]))
+        Some(f(&mut list.values[..]))
     };
     // SAFETY: Preconditions forwarded from caller.
     unsafe { with_list_mut_handle(handle, body) }.flatten()
 }
-/// A per-process random key, so that no string can be written to pass for a
-/// list: the identity word is the list's own address mixed with it.
-pub(super) fn identity_key() -> u64 {
-    static KEY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *KEY.get_or_init(|| {
-        use std::hash::BuildHasher;
-        std::collections::hash_map::RandomState::new().hash_one(0x4c49_5354u64) | 1
-    })
-}
-
-/// The identity word a live list at `ptr` carries. Never 0, because the key
-/// is odd and the address is aligned, so a freed list's 0 never matches.
-pub(super) fn identity_tag(ptr: *const ()) -> u64 {
-    (ptr as u64) ^ identity_key()
-}
-
-/// Whether the magic and identity words at `ptr` would reach into the next
-/// page. A pointer that is really a C string is only known to be readable up
-/// to its NUL, but the page it starts on is mapped, so is_list_ptr reads the
-/// identity word only when it lies on that page. A list that would cross is
-/// recorded in the handle registry instead, which answers for it without
-/// reading anything. The allocator hands out 16-aligned blocks, so in
-/// practice no list does.
-pub(super) fn crosses_page(ptr: *const ()) -> bool {
-    const PAGE: usize = 4096;
-    const CHECKED: usize = std::mem::offset_of!(ListImpl, identity) + std::mem::size_of::<u64>();
-    (ptr as usize) % PAGE > PAGE - CHECKED
-}
-
-/// Forget a list that is being freed: clear the identity word and drop the
-/// registry entry a page-crossing list has.
-pub(super) unsafe fn retire_identity(ptr: *mut ()) {
-    // SAFETY: Caller has validated `ptr` as a live `ListImpl` being torn down.
-    unsafe { (*(ptr as *mut ListImpl)).identity = 0 };
-    if crosses_page(ptr) {
-        handle_registry::unregister(ptr as *const ());
-    }
-}
-
 /// Get list length
 #[no_mangle]
 pub extern "C" fn pith_list_len(list: PithList) -> i64 {
@@ -620,42 +383,10 @@ pub extern "C" fn pith_list_len(list: PithList) -> i64 {
     unsafe { with_list_ref(list, |impl_ref| impl_ref.len() as i64) }.unwrap_or(0)
 }
 
-/// Check if a raw pointer really is a ListImpl. The magic word rejects
-/// almost everything cheaply. A C string could start with the same four
-/// bytes, and this function is what keeps pith_auto_len from misreading one
-/// as a list, so a match is confirmed by the identity word: the address mixed
-/// with a random per-process key, which a string cannot be written to hold.
-/// A pointer whose identity word would cross into the next page is answered
-/// by the registry, so that nothing past the page a string starts on is read.
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub fn is_list_ptr(ptr: *const ()) -> bool {
-    if !(unsafe { list_magic_ok(ptr) }) {
-        return false;
-    }
-    if crosses_page(ptr) {
-        return handle_registry::is_valid(ptr);
-    }
-    // SAFETY: the magic read showed `ptr` is aligned and readable, and the
-    // identity word lies on the page it starts on.
-    unsafe { (*(ptr as *const ListImpl)).identity == identity_tag(ptr) }
-}
-
-/// Auto-detect len: works on both lists and C strings
-/// If the pointer has the list magic number, returns list length.
-/// Otherwise, returns C string length (strlen).
+/// The kind of a list's elements, or that of numbers for a handle that is no list.
 #[no_mangle]
-pub extern "C" fn pith_auto_len(ptr: i64) -> i64 {
-    if ptr == 0 {
-        return 0;
-    }
-    let raw = ptr as *const ();
-    if is_list_ptr(raw) {
-        let list = PithList {
-            ptr: raw as *mut (),
-        };
-        pith_list_len(list)
-    } else {
-        // SAFETY: a value with a length is a list or a string, and it is not null.
-        unsafe { crate::strings::pith_cstring_len(ptr as *const i8) }
-    }
+pub extern "C" fn pith_list_kind(list: PithList) -> i64 {
+    // SAFETY: `with_list_ref` validates `list` before reading its kind.
+    unsafe { with_list_ref(list, |impl_ref| impl_ref.type_tag as i64) }
+        .unwrap_or(ListTypeTag::Primitive as i64)
 }

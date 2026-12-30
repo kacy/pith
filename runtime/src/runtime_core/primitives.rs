@@ -1,8 +1,5 @@
-//! Print/exit, bitwise, checked/wrapping integer casts, math, float bitcasts,
-//! and container display helpers.
+//! Print/exit, bitwise, checked/wrapping integer casts, math and float bitcasts.
 
-use super::cstring::{pith_copy_bytes_to_cstring, preview_lossy};
-use super::cstring_ops::format_float;
 use crate::ffi_util::{with_cstr_bytes, with_cstr_bytes_or_empty};
 use std::borrow::Cow;
 use std::io::Write;
@@ -227,118 +224,6 @@ pub extern "C" fn pith_ceil(n: f64) -> f64 {
 #[no_mangle]
 pub extern "C" fn pith_round(n: f64) -> f64 {
     n.round()
-}
-
-// --- container display -------------------------------------------------
-//
-// interpolating a list or map renders it through these. the emitter passes
-// an element-kind code because the runtime cannot tell an int list from a
-// float list (both store 8-byte values): 0=int, 1=float, 2=bool, 3=string,
-// 4=an unsigned 64-bit int. it renders every other element type itself and
-// passes the texts.
-
-unsafe fn display_value(out: &mut String, raw: i64, kind: i64) {
-    use std::fmt::Write as _;
-
-    match kind {
-        1 => out.push_str(&format_float(f64::from_bits(raw as u64))),
-        2 => out.push_str(if raw != 0 { "true" } else { "false" }),
-        // SAFETY: Caller guarantees `raw` is a valid C string handle when `kind == 3`.
-        3 => out.push_str(&unsafe { cstr_to_display(raw as *const i8) }),
-        4 => {
-            let _ = write!(out, "{}", raw as u64);
-        }
-        _ => {
-            let _ = write!(out, "{raw}");
-        }
-    }
-}
-
-pub(crate) unsafe fn cstr_to_display(ptr: *const i8) -> String {
-    // SAFETY: Preconditions forwarded from caller.
-    unsafe { crate::ffi_util::with_cstr_bytes(ptr, preview_lossy) }.unwrap_or_default()
-}
-
-fn collect_list_values(list: &crate::collections::list::ListImpl) -> Vec<i64> {
-    let mut values = Vec::with_capacity(list.len());
-    for i in 0..list.len() {
-        if let Some(raw) = list.get_value(i) {
-            values.push(raw);
-        }
-    }
-    values
-}
-
-/// The elements of the list `handle`.
-unsafe fn list_values(handle: i64) -> Vec<i64> {
-    // SAFETY: `handle` is validated by `with_list_ref_handle` before reading elements.
-    unsafe { crate::collections::list::with_list_ref_handle(handle, collect_list_values) }.unwrap_or_default()
-}
-
-/// Render a list as "[a, b, c]" for interpolation. `sorted` is set when the
-/// source is a set: hash iteration order is not part of the language, so a
-/// displayed set sorts its elements.
-#[no_mangle]
-pub unsafe extern "C" fn pith_display_list(handle: i64, elem_kind: i64, sorted: i64) -> *mut i8 {
-    // SAFETY: Preconditions forwarded from caller.
-    let mut values = unsafe { list_values(handle) };
-    if sorted != 0 {
-        match elem_kind {
-            1 => values.sort_by(|a, b| {
-                f64::from_bits(*a as u64).total_cmp(&f64::from_bits(*b as u64))
-            }),
-            3 => values.sort_by_key(|v| {
-                // SAFETY: Caller guarantees elements are valid C strings when `elem_kind == 3`.
-                unsafe { cstr_to_display(*v as *const i8) }
-            }),
-            4 => values.sort_by_key(|v| *v as u64),
-            _ => values.sort(),
-        }
-    }
-    let mut out = String::from("[");
-    for (i, raw) in values.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        // SAFETY: Caller guarantees elements match `elem_kind`.
-        unsafe { display_value(&mut out, *raw, elem_kind) };
-    }
-    out.push(']');
-    pith_copy_bytes_to_cstring(out.as_bytes())
-}
-
-/// Render a map as "{k: v, ...}" for interpolation, from the lists of its keys and values.
-/// The order of a map is not part of the language, so the entries are sorted by key.
-///
-/// # Safety
-/// `key_kind` and `val_kind` must match the lists. A key kind of -1 is for Bytes.
-#[no_mangle]
-pub unsafe extern "C" fn pith_display_entries(keys: i64, values: i64, key_kind: i64, val_kind: i64) -> *mut i8 {
-    // the number of a key, or its text if it is not a number, says where it goes
-    let key_order = |key: i64| match key_kind {
-        // SAFETY: Caller guarantees that the key is a string.
-        3 => (0, unsafe { cstr_to_display(key as *const i8) }),
-        // SAFETY: Caller guarantees that the key is Bytes.
-        -1 => (0, unsafe { crate::bytes::with_bytes(key, crate::collections::table::bytes_text) }.unwrap_or_default()),
-        4 => (key as u64 as i128, (key as u64).to_string()),
-        _ => (key as i128, key.to_string()),
-    };
-    // SAFETY: Preconditions forwarded from caller.
-    let (keys, values) = unsafe { (list_values(keys), list_values(values)) };
-    let mut entries: Vec<_> = keys.into_iter().map(key_order).zip(values).collect();
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut out = String::from("{");
-    for (i, ((_, key), value)) in entries.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        out.push_str(key);
-        out.push_str(": ");
-        // SAFETY: Caller guarantees that the values match `val_kind`.
-        unsafe { display_value(&mut out, *value, val_kind) };
-    }
-    out.push('}');
-    pith_copy_bytes_to_cstring(out.as_bytes())
 }
 
 pub use pith_ceil as pith_math_ceil;

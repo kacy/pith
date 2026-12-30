@@ -7,9 +7,10 @@ import objects
 from externs import ExternFunction
 from inline_calls import InlineForm, conversion_limits, inline_form
 from ir import Call, Instruction
-from lowering import Lowering, MOSTLY, return_type, signed, words_text
+from lowering import Lowering, return_type, signed, words_text
+from metadata import ELEMENT_MARK, KEEPS_LISTS, MOSTLY
 from program import APPENDS, IrFunction
-from runtime_info import KEEPS_LISTS, LIST, RuntimeFunction, element_kind, is_list_store, read_kind
+from runtime_info import LIST, RuntimeFunction, element_kind, is_list_store, read_kind
 
 # how many fields of an object the lines from `start` on store, from the first one
 # on and with nothing between them.
@@ -103,7 +104,7 @@ impl Lowering:
         if let elements = self.covered_elements():
             element := self.instruction("getelementptr inbounds i64, ptr {elements}, i64 {values[1]}")
             self.set(flag, "1")
-            self.set(call.result, self.instruction("load i64, ptr {element}, align 8, !tbaa !2"))
+            self.set(call.result, self.instruction("load i64, ptr {element}, align 8{ELEMENT_MARK}"))
             return
         returns := "\{i64, i64}"
         self.set_pair(flag, call.result, returns, self.instruction("call {returns} {self.pair_callee(name, values)}"))
@@ -200,15 +201,15 @@ impl Lowering:
     fn covered_access(elements: String, call: Call, values: List[String]) -> String:
         if element_kind(call.callee) != LIST:
             element := self.instruction("getelementptr inbounds i8, ptr {elements}, i64 {values[1]}")
-            byte := self.instruction("load i8, ptr {element}, align 1, !tbaa !2")
+            byte := self.instruction("load i8, ptr {element}, align 1{ELEMENT_MARK}")
             return self.instruction("zext i8 {byte} to i64")
         element := self.instruction("getelementptr inbounds i64, ptr {elements}, i64 {values[1]}")
         if values.len() > 2:
-            self.statement("store i64 {values[2]}, ptr {element}, align 8, !tbaa !2")
+            self.statement("store i64 {values[2]}, ptr {element}, align 8{ELEMENT_MARK}")
             return if call.callee.ends_with("_checked"): "1" else: "0"
         if call.kind == "float":
-            return self.as_word(self.instruction("load double, ptr {element}, align 8, !tbaa !2"))
-        return self.instruction("load i64, ptr {element}, align 8, !tbaa !2")
+            return self.as_word(self.instruction("load double, ptr {element}, align 8{ELEMENT_MARK}"))
+        return self.instruction("load i64, ptr {element}, align 8{ELEMENT_MARK}")
 
     # read the length, the address or some of the bytes that a view gives.
     fn read_view(view: String, name: String, values: List[String]) -> String?:
@@ -286,13 +287,13 @@ impl Lowering:
         if values.len() == 2 and name.starts_with("pith_load_u"):
             bits := name.substring(11, name.len())
             at := self.raw_address(values)
-            loaded := self.instruction("load i{bits}, ptr {at}, align 1, !tbaa !2")
+            loaded := self.instruction("load i{bits}, ptr {at}, align 1{ELEMENT_MARK}")
             return if bits == "64": loaded else: self.instruction("zext i{bits} {loaded} to i64")
         if values.len() == 3 and name.starts_with("pith_store_u"):
             bits := name.substring(12, name.len())
             value := if bits == "64": values[2] else: self.instruction("trunc i64 {values[2]} to i{bits}")
             at := self.raw_address(values)
-            self.statement("store i{bits} {value}, ptr {at}, align 1, !tbaa !2")
+            self.statement("store i{bits} {value}, ptr {at}, align 1{ELEMENT_MARK}")
             return "0"
         return none
 
@@ -314,7 +315,7 @@ impl Lowering:
         is_plain := self.instruction("call i1 @pith.list_settable(ptr {base}, i64 {values[1]})")
         self.out.write_string_utf8("  br i1 {is_plain}, label %sf{n}, label %ss{n}{MOSTLY}\nsf{n}:\n")
         element := self.instruction("getelementptr inbounds i64, ptr {data}, i64 {values[1]}")
-        self.out.write_string_utf8("  store i64 {values[2]}, ptr {element}, align 8, !tbaa !2\n  br label %sd{n}\nss{n}:\n")
+        self.out.write_string_utf8("  store i64 {values[2]}, ptr {element}, align 8{ELEMENT_MARK}\n  br label %sd{n}\nss{n}:\n")
         rest := "@cold.{name}({words_text(values)}) cold{self.program.keeps(name)}"
         next := "  br label %sd{n}\nsd{n}:\n"
         if name.ends_with("_checked"):

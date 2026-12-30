@@ -14,7 +14,8 @@ from ir import Instruction
 from ir.reach import LIBRARY_START
 from jumps import Span
 from loops import Counted
-from lowering import Lowering, LoopCopy, MOSTLY, RARELY, new_lowering, parameter_types, return_type
+from lowering import Lowering, LoopCopy, new_lowering, parameter_types, return_type
+from metadata import MOSTLY, RARELY, UNROLLED, UNTIL_BATCH_ENDS
 from program import APPENDS, NUMBER_APPEND, Program
 from sizes import Access, new_sizes
 
@@ -253,7 +254,7 @@ impl Lowering:
             self.statement("call void @pith.safepoint_if(i1 {self.instruction("icmp slt i64 {counter}, 0")})")
             if small.is_unrolled:
                 number := self.program.sources.new_loop()
-                self.notes.write_string_utf8("!{number} = distinct !\{!{number}, !34}\n")
+                self.notes.write_string_utf8("!{number} = distinct !\{!{number}, {UNROLLED}}\n")
                 mark = ", !llvm.loop !{number}"
         else:
             self.safepoint(label, label)
@@ -274,7 +275,7 @@ impl Lowering:
         else:
             stop := self.load_slot("n.{loop.header}")
             goes_on = self.instruction("icmp slt i64 {counter}, {stop}")
-        self.statement("br i1 {goes_on}, label %\"{self.copy_kind()}.{loop.header}\", label %\"O.{loop.header}\", !prof !24")
+        self.statement("br i1 {goes_on}, label %\"{self.copy_kind()}.{loop.header}\", label %\"O.{loop.header}\"{UNTIL_BATCH_ENDS}")
         self.is_terminated = true
 
     fn branch(condition: String, taken: String, other: String):

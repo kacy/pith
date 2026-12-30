@@ -1550,6 +1550,21 @@ fn collect_callback_return_roots(af: AliasFlow, cb: Int, r: Roots, held: Bool):
     else:
         push_source(r.sources, "x")
 
+# whether the function `callback`, which the builtin `call` calls, returns something that nothing else
+# has a part of. a type that can hide a closure doesn't tell, and neither does a function without a
+# summary.
+fn returns_new_value(af: AliasFlow, call: Int, callback: Int) -> Bool:
+    if hides_parts(af, call):
+        return false
+    if node_kind(callback) == "lambda":
+        r := empty_roots()
+        for result in lambda_results(callback):
+            collect_roots(af, result, r)
+        return r.locals.is_empty() and r.held_locals.is_empty() and r.sources.is_empty() and r.held_sources.is_empty()
+    if let s = summary_of(af, named_function(af, callback)):
+        return s.direct.is_empty() and s.content.is_empty() and s.kept.is_empty()
+    return false
+
 # add a cut in what a callback returns. with `is_given`, the callback got the struct from the
 # builtin that calls it, which takes it from the values that are in `r` by now.
 fn add_callback_cut(r: Roots, tid: Int, locals: List[Int], sources: List[String], is_given: Bool):
@@ -1609,6 +1624,9 @@ fn call_roots(af: AliasFlow, idx: Int, r: Roots):
     is_slit := is_struct_literal(idx)
     first_arg := if node.kind == "struct_init": 0 else: 1
     is_ho_builtin := node.kind == "method_call" and not is_slit and HIGHER_ORDER_METHODS.contains("," + node.value + ",")
+    # a list of new values has nothing of the list that they are made from
+    if is_ho_builtin and node.value == "map" and returns_new_value(af, idx, arg_value(node.children[1])):
+        return
     for child, i in node.children:
         if i == 0 and (node.kind == "call" or (node.kind == "method_call" and is_slit)):
             continue

@@ -233,6 +233,26 @@ pub fn ir_zero_reg() -> Int:
     ir_emit("iconst {r} 0")
     return r
 
+# load the slot `name` into a fresh register and return it.
+pub fn ir_load_slot(name: String) -> Int:
+    r := ir_reg()
+    ir_emit("load {r} {name}")
+    return r
+
+# store 0 in the slot `name`.
+pub fn ir_zero_slot(name: String):
+    ir_emit("store {name} {ir_zero_reg()}")
+
+# add 1 to the number in the slot `name`. `op` is `add`, or `addnsw` for a sum that can't
+# overflow.
+pub fn ir_step_slot(name: String, op: String):
+    number_r := ir_load_slot(name)
+    one_r := ir_reg()
+    ir_emit("iconst {one_r} 1")
+    sum_r := ir_reg()
+    ir_emit("{op} {sum_r} {number_r} {one_r}")
+    ir_emit("store {name} {sum_r}")
+
 # allocate the next unique basic-block label name.
 pub fn ir_label() -> String:
     n := ir_next_label

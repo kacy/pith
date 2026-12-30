@@ -14,7 +14,7 @@
 
 from ast import Node
 from ir_builder import IrBuilderSnapshot, ir_builder_reset, ir_builder_reset_function, ir_builder_reset_registers, ir_builder_set_string_module_count, ir_builder_snapshot, ir_builder_restore, ir_builder_lines
-from ir_common import ir_global_storage_symbol, ir_import_target_name, ir_push_string
+from ir_common import ir_global_storage_symbol, ir_import_target_name
 from type_names import written_names
 
 # ===========================================================================
@@ -505,16 +505,19 @@ pub mut ir_inflight_regs: List[Int] := []
 # RC kinds (or "result:TID") parallel to ir_inflight_regs.
 pub mut ir_inflight_kinds: List[String] := []
 
+# a slot with a value that a loop has a count of, and the value's kind (ir_rc_kind).
+pub struct IrHeldSlot:
+    pub name: String
+    pub kind: String
+
 # enclosing loop break target labels, innermost last.
 pub mut ir_break_stack: List[String] := []
 # enclosing loop continue target labels, innermost last.
 pub mut ir_continue_stack: List[String] := []
 # active `for` loop variable name -> private loop slot name (or "").
 pub mut ir_loop_var_slots: Map[String, String] := {}
-# active `for` loop owned iterable variable names.
-pub mut ir_loop_iter_vars: List[String] := []
-# RC kinds parallel to ir_loop_iter_vars.
-pub mut ir_loop_iter_kinds: List[String] := []
+# the slots that the active `for` loops hold a count in, innermost last.
+pub mut ir_loop_held: List[IrHeldSlot] := []
 
 # flat stack of deferred statement AST node indices in scope.
 pub mut ir_defer_nodes: List[Int] := []
@@ -639,8 +642,7 @@ pub struct IrFuncFrame:
     pub break_stack: List[String]
     pub continue_stack: List[String]
     pub loop_var_slots: Map[String, String]
-    pub loop_iter_vars: List[String]
-    pub loop_iter_kinds: List[String]
+    pub loop_held: List[IrHeldSlot]
     pub defer_nodes: List[Int]
     pub defer_is_err: List[Int]
     pub defer_loop_slots: List[Map[String, String]]
@@ -716,8 +718,7 @@ fn ir_reset_func_body_globals():
     ir_break_stack = []
     ir_continue_stack = []
     ir_loop_var_slots = {}
-    ir_loop_iter_vars = []
-    ir_loop_iter_kinds = []
+    ir_loop_held = []
     ir_defer_nodes = []
     ir_defer_is_err = []
     ir_defer_loop_slots = []
@@ -796,8 +797,7 @@ pub fn ir_enter_nested_func() -> IrFuncFrame:
         ir_break_stack,
         ir_continue_stack,
         ir_loop_var_slots,
-        ir_loop_iter_vars,
-        ir_loop_iter_kinds,
+        ir_loop_held,
         ir_defer_nodes,
         ir_defer_is_err,
         ir_defer_loop_slots,
@@ -885,8 +885,7 @@ pub fn ir_leave_nested_func(saved: IrFuncFrame):
     ir_break_stack = saved.break_stack
     ir_continue_stack = saved.continue_stack
     ir_loop_var_slots = saved.loop_var_slots
-    ir_loop_iter_vars = saved.loop_iter_vars
-    ir_loop_iter_kinds = saved.loop_iter_kinds
+    ir_loop_held = saved.loop_held
     ir_defer_nodes = saved.defer_nodes
     ir_defer_is_err = saved.defer_is_err
     ir_defer_loop_slots = saved.defer_loop_slots
@@ -927,7 +926,7 @@ pub fn ir_append_deferred_lambda_body():
 
 # file a global under its name regardless of type so assignments recognize it.
 pub fn ir_record_global_slot(name: String):
-    ir_global_slot_names = ir_push_string(ir_global_slot_names, name)
+    ir_global_slot_names.push(name)
 
 # file a global under its emission kind for per-function type seeding and O(1) lookup.
 pub fn ir_record_global_type(name: String, global_type: String):

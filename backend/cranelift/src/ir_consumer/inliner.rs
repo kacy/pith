@@ -48,14 +48,14 @@ pub(super) struct CompiledMetadata {
 }
 
 /// A small function whose calls may be replaced by copies of its code.
-pub(super) struct InlineBody {
+struct InlineBody {
     func: Function,
     global_names: Vec<Option<UserExternalName>>,
     /// The line of each instruction, in the order Cranelift's inliner copies them.
     lines: Vec<u32>,
 }
 
-pub(super) type InlineBodies = HashMap<FuncId, InlineBody>;
+type InlineBodies = HashMap<FuncId, InlineBody>;
 
 /// Compiled output of one function ready for sequential emission into `ObjectModule`.
 struct CompiledFuncOutput {
@@ -715,7 +715,7 @@ pub(super) fn collect_header_preserving_user_funcs(
     candidates
 }
 
-pub(super) fn collect_inline_bodies(codegen: &mut CodeGen, built: &[BuiltFunc]) -> InlineBodies {
+fn collect_inline_bodies(codegen: &mut CodeGen, built: &[BuiltFunc]) -> InlineBodies {
     let mut bodies: InlineBodies = HashMap::new();
     for item in built {
         if !is_inline_candidate(&item.func_name, &item.func) {
@@ -755,7 +755,7 @@ fn line_of(func: &Function, inst: Inst) -> u32 {
 
 /// Replace calls of small functions by copies of their code. Returns the lines the
 /// copies stand for, or none when there is no such call.
-pub(super) fn inline_small_callees(
+fn inline_small_callees(
     ctx: &mut cranelift::codegen::Context,
     func_id: FuncId,
     func_name: &str,

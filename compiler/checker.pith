@@ -1915,6 +1915,21 @@ fn collect_function_return_type(node: Node) -> Int:
             return resolve_type_implementation(cn.children[0])
     return TID_VOID
 
+# record the type that the body of a function or a closure returns, for the emitter
+fn note_return_type(decl_node: Node, ret_type: Int):
+    for child in decl_node.children:
+        if node_kind(child) == "returns":
+            c_set_expr_type(child, ret_type)
+
+## the type that the function or the closure at `decl_idx` declares for what it returns, or
+## TID_ERR when it declares none. in a generic function this is the type in the instance
+## whose body was checked last.
+pub fn c_declared_return_type(decl_idx: Int) -> Int:
+    for child in get_node(decl_idx).children:
+        if node_kind(child) == "returns":
+            return c_get_expr_type(child)
+    return TID_ERR
+
 fn get_type_node_name(node: Node) -> String:
     # extract the type name from a type expression node
     if node.kind == "type":
@@ -2247,6 +2262,7 @@ fn check_function_declaration(node: Node):
         return
     # create function scope with return type
     fn_scope := create_function_scope(current_scope, fn_info.return_type)
+    note_return_type(node, fn_info.return_type)
     reset_fn_weak_tracking()
     check_parameter_defaults(node, fn_info.param_types, fn_scope)
     # define parameters
@@ -2845,6 +2861,7 @@ fn check_method_body(type_name: String, type_tid: Int, node_idx: Int, node: Node
     param_types := collect_function_param_types(node)
     ret_type := collect_function_return_type(node)
     method_scope := create_function_scope(current_scope, ret_type)
+    note_return_type(node, ret_type)
     reset_fn_weak_tracking()
     check_parameter_defaults(node, param_types, method_scope)
     # bind self
@@ -10259,6 +10276,7 @@ fn check_lambda_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
         elif cn.kind == "returns":
             if cn.children.len() > 0:
                 declared_return = resolve_written_type(cn.children[0])
+                c_set_expr_type(child, declared_return)
         else:
             body_idx = child
     # check body. the depth counter marks that names resolved in here cross a
@@ -11175,6 +11193,7 @@ fn forget_conversions(node: Node):
 fn walk_specialized_body(decl_idx: Int, decl_node: Node, self_tid: Int, param_types: List[Int], ret_type: Int):
     forget_conversions(decl_node)
     fn_scope := create_function_scope(current_scope, ret_type)
+    note_return_type(decl_node, ret_type)
     reset_fn_weak_tracking()
     check_parameter_defaults(decl_node, param_types, fn_scope)
     if self_tid >= 0:

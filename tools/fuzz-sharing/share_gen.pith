@@ -66,6 +66,13 @@ struct Writer:
     cell: Shape
     pub mut declarations: List[String] = []
     pub mut numbers: Int = 0
+    # what the compiler has to answer, or "" when it may do either
+    pub mut expected: String = ""
+
+# a program, and what the compiler has to answer: "accepted", "refused" or "" for either.
+pub struct Generated:
+    pub source: String
+    pub expected: String
 
 ## read the shapes from the text of shapes.txt.
 pub fn read_shapes(text: String) -> List[Shape]!:
@@ -137,20 +144,40 @@ impl Writer:
         read := filled(self.cell.text("gives", ""))
         return ["mut n{number} := 0", "for i{number} in 0..{ROUNDS}:", "{INDENT}n{number} += {read}"]
 
+    # the lines of what a `drop` does with the part that `place` names. few of them hand it over.
+    fn ending(place: String, layers: List[Layer]) -> List[String]:
+        refused := rand.chance(15)
+        fits := self.shapes.filter(fn(shape: Shape) => shape.kind == "end" and shape.has("refused") == refused and (layers.is_empty() or not shape.has("bare")) and (self.cell.has("copies") or not shape.has("copies")))
+        shape := fits[rand.int(0, fits.len() - 1)]
+        self.expect_refusal(shape, layers)
+        names := {"$N": self.number(), "$T": self.type_of(layers), "$f": self.fresh(layers), "$x": place}
+        self.declare(self.fill(shape.declare, names, layers, false))
+        return self.fill(shape.lines, names, layers, shape.has("changes"))
+
+    # a program with a `refused` shape has to be refused if two tasks can't have the value. they can
+    # have one with a lock or a frozen field around it, and a text that nothing assigns to.
+    fn expect_refusal(shape: Shape, layers: List[Layer]):
+        if shape.has("refused"):
+            can_go := layers.filter(fn(layer: Layer) => layer.shape.has("safe")).len() > 0
+            self.expected = if self.cell.has("copies") and not can_go: "refused" else: ""
+
     ## the lines of a shape with everything filled in. a line that asks for the
-    ## change gets the lines that make it.
-    fn fill(lines: List[String], names: Map[String, String], changes: Bool) -> List[String]:
+    ## change, or for what a `drop` does, gets the lines that make it.
+    fn fill(lines: List[String], names: Map[String, String], layers: List[Layer], changes: Bool) -> List[String]:
         mut out: List[String] := []
         for line in lines:
             mut text := line
             for name, value in names:
                 text = text.replace(name, value)
-            before := text.index_of("$change ")
+            before := text.index_of("$")
             if before < 0:
                 out.push(text)
                 continue
-            place := text.substring(before + "$change ".len(), text.len())
-            out.extend(indented(self.change(place, changes), before / INDENT.len()))
+            depth := before / INDENT.len()
+            if let place = text.trim().strip_prefix("$change "):
+                out.extend(indented(self.change(place, changes), depth))
+            elif let place = text.trim().strip_prefix("$drop "):
+                out.extend(indented(self.ending(place, layers), depth))
         return out
 
     ## add declarations, each by itself so that they can change places. an
@@ -160,7 +187,7 @@ impl Writer:
             if line.starts_with(" ") or line.starts_with("impl "):
                 last := self.declarations.len() - 1
                 self.declarations[last] = "{self.declarations[last]}\n{line}"
-            else:
+            elif not (line.starts_with("import ") and self.declarations.contains(line)):
                 self.declarations.push(line)
 
     ## put a shape into a function, and return what it gives.
@@ -174,15 +201,16 @@ impl Writer:
         all["$e"] = value.text
         if shape.has("named"):
             all["$e"] = self.name(body, value).text
-        self.declare(self.fill(shape.declare, all, changes))
-        lines := self.fill(shape.lines, all, changes)
+        self.expect_refusal(shape, value.layers)
+        self.declare(self.fill(shape.declare, all, value.layers, changes))
+        lines := self.fill(shape.lines, all, value.layers, changes)
         body.lines.extend(indented(lines, body.depth))
         if lines.len() > 0 and lines[lines.len() - 1].ends_with(":"):
             last := lines[lines.len() - 1]
             body.depth += (last.len() - last.trim().len()) / INDENT.len() + 1
         if shape.has("holds"):
             body.holds = true
-        return self.fill([shape.text("gives", "")], all, changes)[0]
+        return self.fill([shape.text("gives", "")], all, value.layers, changes)[0]
 
     ## give a value a name of its own.
     fn name(body: Body, value: Value) -> Value:
@@ -321,7 +349,10 @@ fn gen_left_alone(writer: Writer, body: Body, options: Options) -> String:
     made := Value(writer.cell.text("new", ""), [])
     base := writer.name(body, if rand.chance(50): writer.wrap(body, made, writer.pick("wrap", "", body)) else: made)
     owner := writer.name(body, writer.wrap(body, base, writer.pick("wrap", "owner", body)))
-    part := if rand.chance(80): writer.open(body, owner) else: owner
+    # the task gets a part of the owner, the owner, or the value that went into it. nothing names the
+    # owner again after the last one.
+    form := rand.int(0, 99)
+    part := if form < 60: writer.open(body, owner) elif form < 75: owner else: base
     start := Start(value: part, is_global: false)
     body.lines.insert(0, "{INDENT}mut tasks: List[Task[Int]] := []")
     (wait, _) := gen_task(writer, body, start, rand.chance(50))
@@ -355,13 +386,38 @@ fn gen_given_away(writer: Writer, body: Body, options: Options) -> String:
     body.lines.push(INDENT.repeat(depth) + "print(\"done {{{wait}}}\")")
     return "{ordered(writer.declarations, options.reordered)}\n\nfn main():\n{body.lines.join("\n")}\n"
 
-## the source of one program. it takes its choices from std.rand, so the seed
-## says which one. another way to write it (`options`) takes the same choices.
-pub fn gen_program(shapes: List[Shape], options: Options) -> String:
+# write a program in which a value has a `drop` that only cleans up, and the two sides have nothing
+# in common: the task gets the value as a whole, or a copy of what is in it. the compiler has to
+# accept it, unless the `drop` is one that hands its part over.
+fn gen_cleanup(writer: Writer, body: Body, options: Options) -> String:
+    writer.expected = "accepted"
+    made := writer.name(body, Value(writer.cell.text("new", ""), []))
+    cleans_up := writer.shapes.filter(fn(shape: Shape) => shape.has("ends"))
+    owner := writer.name(body, writer.wrap(body, made, cleans_up[0]))
+    copied := writer.cell.has("copies") and rand.chance(50)
+    given := if copied: writer.name(body, Value(writer.put(body, writer.pick("copy", "", body), made, {}, false), [])) else: owner
+    user := Body()
+    user.lines.extend(indented(writer.change(if copied: "p" else: "p.v", rand.chance(70)), 1))
+    name := writer.function("p: {writer.type_of(given.layers)}", user)
+    wait := writer.put(body, writer.pick("start", "spawn", body), given, {"$k": name}, false)
+    if copied and rand.chance(50):
+        writer.act(body, made, true)
+    body.lines.push("{INDENT}print(\"done {{{wait}}}\")")
+    return "{ordered(writer.declarations, options.reordered)}\n\nfn main():\n{body.lines.join("\n")}\n"
+
+## one program. it takes its choices from std.rand, so the seed says which one. another way to write
+## it (`options`) takes the same choices.
+pub fn gen_program(shapes: List[Shape], options: Options) -> Generated:
     cells := shapes.filter(fn(shape: Shape) => shape.kind == "cell")
     writer := Writer(shapes, options, cells[rand.int(0, cells.len() - 1)])
+    source := gen_source(writer, options)
+    return Generated(source, writer.expected)
+
+fn gen_source(writer: Writer, options: Options) -> String:
     writer.declare(writer.cell.declare)
     body := Body(may_hold: false)
+    if rand.chance(10):
+        return gen_cleanup(writer, body, options)
     if rand.chance(20):
         return gen_left_alone(writer, body, options)
     if rand.chance(55):
@@ -394,13 +450,14 @@ pub fn gen_program(shapes: List[Shape], options: Options) -> String:
         lines = [INDENT + "body({writer.fresh(start.value.layers)})"]
     return "{ordered(writer.declarations, options.reordered)}\n\nfn main():\n{lines.join("\n")}\n"
 
-## the declarations as one text. an interface and a global have to be ahead of
+## the declarations as one text. an import, an interface and a global have to be ahead of
 ## what names them, so only the functions and the other types can change places.
 fn ordered(declarations: List[String], reordered: Bool) -> String:
     can_move := fn(part: String) => part.starts_with("fn ") or part.starts_with("struct ") or part.starts_with("enum ")
     moved := declarations.filter(can_move)
     if reordered:
         moved.reverse()
-    parts := declarations.filter(fn(part: String) => part != "" and not can_move(part))
+    parts := declarations.filter(fn(part: String) => part.starts_with("import "))
+    parts.extend(declarations.filter(fn(part: String) => part != "" and not part.starts_with("import ") and not can_move(part)))
     parts.extend(moved)
     return parts.join("\n\n")

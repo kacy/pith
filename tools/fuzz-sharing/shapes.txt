@@ -17,10 +17,16 @@
 # $e the value    $T its type    $f a new value of that type    $N a number that only this shape has
 # $change x       the lines that change or read x, which is what is inside all wrappers
 # $k              a function that takes the value, and changes it or reads it
+# $drop x         the lines of an `end` shape, which say what a `drop` does with its part x
 #
 # flags: named   $e gets a name first   holds   has the lock for the rest of the function
 #        copies  a cell that has `copy()`
 #        open    the checker is known to be wrong about it: only with --open
+#        refused a program with it has to be refused
+#        safe    a wrapper that can make a value fit for any task
+#        ends    a wrapper with a `drop` that does what an `end` shape says
+#        bare    an `end` shape for a value without wrappers
+#        changes what an `end` shape does with $change is a change, and not a read
 
 # ---------------------------------------------------------------- what is shared
 # `do` changes $x once, and `gives` reads it as a number.
@@ -210,7 +216,7 @@ gives: held$N($e)
 [open interface]
 gives: $e.get_v()
 
-[wrap frozen]
+[wrap frozen safe]
 type: Z$N
 declare:
     struct Z$N:
@@ -220,7 +226,7 @@ gives: Z$N($e)
 [open frozen]
 gives: $e.v
 
-[wrap guarded]
+[wrap guarded safe]
 type: G$N
 declare:
     struct G$N:
@@ -280,6 +286,22 @@ declare:
             $k(self.v)
 gives: O$N($e)
 
+# its `drop` does what an `end` shape says
+[wrap owner ends]
+type: O$N
+declare:
+    struct O$N:
+        pub mut v: $T
+        pub n: Int = 0
+        pub mut others: List[$T] = []
+    impl O$N:
+        fn part() -> $T:
+            return self.v
+    impl Drop for O$N:
+        fn drop():
+            $drop self.v
+gives: O$N($e)
+
 [open owner]
 gives: $e.v
 
@@ -316,6 +338,155 @@ declare:
 do:
     v$N := await spawn opened$N($e)
 gives: v$N
+
+# ---------------------------------------------------------------- what a `drop` does
+# $x is a part of its value.
+
+[end reads bare]
+do:
+    $change $x
+
+[end changes bare changes]
+do:
+    $change $x
+
+[end reads_by_a_method bare]
+do:
+    p$N := self.part()
+    $change p$N
+
+[end reads_with_a_default bare]
+do:
+    p$N := if self.others.is_empty(): $x else: self.others[0]
+    $change p$N
+
+[end reads_a_pair bare]
+do:
+    (p$N, n$N) := ($x, 1)
+    $change p$N
+
+[end closes_once bare changes]
+do:
+    self.n += 1
+    if self.n == 1:
+        $change $x
+
+[end counts]
+declare:
+    ended$N := AtomicInt(0)
+do:
+    ended$N.fetch_add(1)
+
+[end counts_under_a_lock]
+declare:
+    guard end_mu$N:
+        mut ended$N: Int := 0
+do:
+    locked end_mu$N:
+        ended$N += 1
+
+[end writes_a_log bare]
+declare:
+    guard log_mu$N:
+        mut log$N: List[String] := []
+    fn note$N(line: String):
+        locked log_mu$N:
+            log$N.push(line)
+do:
+    $change $x
+    note$N("ended with {self.n}")
+
+[end releases bare]
+declare:
+    mut slots$N := Semaphore(1)
+do:
+    slots$N.acquire()
+    defer slots$N.release()
+    $change $x
+
+[end closes_a_file]
+declare:
+    import std.fs as fs
+do:
+    file$N := fs.open_read("/dev/null")
+    if file$N.is_ok:
+        file$N.ok.close()
+
+[end sends_text]
+declare:
+    names$N := Channel[String](4)
+do:
+    names$N.try_send("ended with {self.n}")
+
+[end sends_a_copy bare copies]
+declare:
+    copies$N := Channel[$T](4)
+do:
+    copies$N.try_send($x.copy())
+
+[end sends refused]
+declare:
+    given$N := Channel[$T](4)
+do:
+    p$N := $x
+    given$N.try_send(p$N)
+
+[end sends_in_a_function refused]
+declare:
+    given$N := Channel[$T](4)
+    fn give$N(x: $T):
+        given$N.try_send(x)
+do:
+    give$N($x)
+
+[end starts_a_task bare refused]
+declare:
+    fn late$N(x: $T) -> Int:
+        $change x
+        return 1
+do:
+    p$N := $x
+    t$N := spawn late$N(p$N)
+    t$N.detach()
+
+[end stores_under_a_lock refused]
+declare:
+    guard kept_mu$N:
+        mut kept$N: List[$T] := []
+do:
+    locked kept_mu$N:
+        kept$N.push($x)
+
+[end stores_in_a_threadlocal refused]
+declare:
+    threadlocal mut kept$N: List[$T] := []
+do:
+    kept$N.push($x)
+
+[end stores_in_a_part refused]
+do:
+    self.others.push($x)
+
+[end stores_by_a_local refused]
+do:
+    mut all$N: List[$T] := []
+    all$N.push($x)
+    self.others = all$N
+
+[end stores_a_closure refused]
+declare:
+    threadlocal mut hooks$N: List[fn() -> $T] := []
+do:
+    p$N := $x
+    hooks$N.push(fn() => p$N)
+
+[end freezes refused]
+declare:
+    struct Kept$N:
+        pub frozen v: $T
+do:
+    k$N := Kept$N($x)
+    n$N := k$N.v
 
 # ---------------------------------------------------------------- ways to a global with a guard
 # $e is the global, and its guard is `base_mu`. a shape without `gives` passes the value to $k,
@@ -691,7 +862,7 @@ gives: n$N + await t$N
 
 # the `drop` of a value gives a part of it to the task
 
-[start given_by_a_drop]
+[start given_by_a_drop refused]
 declare:
     struct Kept$N:
         pub frozen v: $T
@@ -715,7 +886,7 @@ do:
     t$N := spawn taker$N(c$N)
 gives: await t$N
 
-[start given_by_a_drop]
+[start given_by_a_drop refused]
 declare:
     struct Kept$N:
         pub frozen v: $T
@@ -740,7 +911,7 @@ do:
     t$N := spawn taker$N(c$N)
 gives: await t$N
 
-[start given_by_a_drop]
+[start given_by_a_drop refused]
 declare:
     struct Kept$N:
         pub frozen v: $T
@@ -764,7 +935,7 @@ do:
     t$N := spawn taker$N(c$N)
 gives: await t$N
 
-[start given_by_a_drop_in_a_function]
+[start given_by_a_drop_in_a_function refused]
 declare:
     struct Kept$N:
         pub frozen v: $T
@@ -789,7 +960,7 @@ do:
     t$N := spawn taker$N(c$N)
 gives: await t$N
 
-[start given_by_a_drop_in_a_function]
+[start given_by_a_drop_in_a_function refused]
 declare:
     struct Kept$N:
         pub frozen v: $T
@@ -816,7 +987,7 @@ do:
     t$N := spawn taker$N(c$N)
 gives: await t$N
 
-[start part_of_what_a_drop_gives]
+[start part_of_what_a_drop_gives refused]
 declare:
     struct Kept$N:
         pub frozen v: $T
@@ -843,7 +1014,7 @@ do:
 gives: await t$N
 other: p$N
 
-[start part_of_what_a_drop_gives]
+[start part_of_what_a_drop_gives refused]
 declare:
     struct Kept$N:
         pub frozen v: $T
@@ -867,7 +1038,7 @@ do:
 gives: await t$N
 other: p$N
 
-[start part_of_what_a_drop_gives]
+[start part_of_what_a_drop_gives refused]
 declare:
     struct Kept$N:
         pub frozen v: $T
@@ -894,7 +1065,7 @@ do:
 gives: await t$N
 other: p$N
 
-[start part_of_what_a_drop_gives]
+[start part_of_what_a_drop_gives refused]
 declare:
     struct Kept$N:
         pub frozen v: $T
@@ -922,7 +1093,7 @@ do:
 gives: await t$N
 other: p$N
 
-[start sent_by_a_drop]
+[start sent_by_a_drop refused]
 declare:
     struct Giver$N:
         pub mut v: $T
@@ -942,7 +1113,7 @@ do:
     t$N := spawn taker$N(c$N)
 gives: n$N + await t$N
 
-[start locked_by_a_drop]
+[start locked_by_a_drop refused]
 declare:
     guard mu$N:
         mut held$N: $T := $f
@@ -964,7 +1135,7 @@ do:
 gives: await t$N
 other: p$N
 
-[start locked_by_a_drop]
+[start locked_by_a_drop refused]
 declare:
     guard mu$N:
         mut held$N: $T := $f

@@ -14,7 +14,7 @@ import std.os as os
 import std.os.process as process
 import std.rand as rand
 import std.time as time
-from share_gen import Options, Shape, gen_program, read_shapes
+from share_gen import Generated, Options, Shape, gen_program, read_shapes
 
 PITH := "./target/release/pith"
 HERE := "tools/fuzz-sharing"
@@ -47,6 +47,8 @@ struct Program:
     ## whether to run it, or only to compare the answers of the compiler.
     runs: Bool
     source: String
+    # what the compiler has to answer, or "" when it may do either.
+    expected: String
     ## the same program written in other ways: `reordered` has its declarations
     ## in another order, and `helpers` has each change in a function.
     others: Map[String, String]
@@ -144,6 +146,8 @@ fn judge(program: Program, work: String) -> Outcome!:
         fs.remove(other_path)
         if other.verdict != answer.verdict:
             return Outcome(program.seed, "finding", "it is {answer.verdict}, and {other.verdict} when it is written as `{name}`")
+    if program.expected != "" and answer.verdict != program.expected:
+        return Outcome(program.seed, "finding", "it is {answer.verdict}, and has to be {program.expected}")
     mut problem := ""
     if answer.verdict == "accepted" and program.runs:
         binary := "{work}/seed_{program.seed}.bin"
@@ -170,14 +174,15 @@ fn option(name: String, otherwise: Int) -> Int:
 ## whether it runs.
 fn program_for(shapes: List[Shape], seed: Int) -> Program:
     open := args().contains("--open")
-    source := fn(options: Options) -> String:
+    generated := fn(options: Options) -> Generated:
         rand.seed(seed)
         return gen_program(shapes, options)
     others := {
-        "reordered": source(Options(open: open, reordered: true)),
-        "helpers": source(Options(open: open, helpers: true)),
+        "reordered": generated(Options(open: open, reordered: true)).source,
+        "helpers": generated(Options(open: open, helpers: true)).source,
     }
-    return Program(seed, not args().contains("--forms"), source(Options(open: open)), others)
+    program := generated(Options(open: open))
+    return Program(seed, not args().contains("--forms"), program.source, program.expected, others)
 
 ## write a program and its other forms to the findings, and return its path.
 fn save(program: Program) -> String!:

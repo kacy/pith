@@ -3340,7 +3340,7 @@ fn judge_sinks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, r
             what := shared_refusal(af, body, st, g, ev.b, moved, "*")
             if what == "":
                 note_consumed(consumed, moved, "E248")
-            elif report and (not read_only_local(st, g, alias_roots(af, st, ev.b), body) or cut_refusal(af, body, st, g, ev.b, true) != ""):
+            elif report and (not read_only_local(st, g, alias_roots(af, st, ev.b), body) or cut_refusal(af, body, st, g, ev.b, true) != "" or is_given_away(af, body, st, ev)):
                 refused.insert(ev.a, true)
                 node := get_node(ev.b)
                 af.out.push(Diagnostic("error", "E248", "a spawned task evaluates the call itself, so this part of it reads a buffer it shares with " + what + ", while this scope may still change it", file, node.line, node.col, fix_for(what, "compute the value before the spawn and hand over the result, or move a local the scope does not use again")))
@@ -4081,6 +4081,34 @@ fn read_only_local(st: AliasSolve, g: AliasGroups, r: Roots, body: AliasBody) ->
             if uf_find(st, st.held[i]) == root and not groups.contains(uf_find(st, h)):
                 return false
     return true
+
+# whether the function gives what a task reads to somebody who can change it while the task still
+# reads: it returns the value, or lets another task or a lock have it.
+fn is_given_away(af: AliasFlow, body: AliasBody, st: AliasSolve, read: AliasEvent) -> Bool:
+    mut spawned := read.a
+    while node_kind(spawned) != "spawn":
+        spawned = parent_of(body, spawned)
+    groups := reachable_groups(st, alias_roots(af, st, read.b))
+    for value in values_given_away(af, body, st):
+        if inside_block(af, spawned, value) or not node_may_share(af, value):
+            continue
+        for root in reachable_groups(st, alias_roots(af, st, value)):
+            if groups.contains(root):
+                return true
+    return false
+
+fn values_given_away(af: AliasFlow, body: AliasBody, st: AliasSolve) -> List[Int]:
+    mut values := st.guarded_stores.map(fn(ev: AliasEvent) => ev.b)
+    for ev in body.events:
+        if ",return,handoff,guarded_init,guarded_global_init,".contains(",{ev.kind},"):
+            values.push(ev.b)
+        elif ev.kind == "call" or ev.kind == "fv_call":
+            for t in event_targets(af, ev):
+                for key, code in summary_of(af, t).unwrap_or(af.nothing).consumed:
+                    arg := call_arg(af, ev.a, t, key)
+                    if code != "E248f" and arg >= 0:
+                        values.push(arg)
+    return values
 
 fn note_consumed(consumed: Map[String, String], moved: List[String], code: String):
     for src in moved:

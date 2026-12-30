@@ -12,7 +12,7 @@
 # and the linter as a warning under the same code.
 
 from ast import Node, binding_name, branch_ends, get_node, unwrap_pub
-from checker_tables import definition_of_contains, definition_of_get
+from checker_tables import called_declaration
 from scope import has_user_module_binding
 
 ## one path that falls off: the node to report at and what to say
@@ -199,16 +199,9 @@ fn statement_always_exits(idx: Int, count_loop_jumps: Bool, exit_shadowed: Bool)
     if kind == "call":
         if node.children.len() == 0:
             return false
-        callee_idx := node.children[0]
-        callee := get_node(callee_idx)
-        if callee.kind != "ident" or callee.value != "exit":
-            return false
-        # A user function, parameter, or local shadowing `exit` CAN return.
-        if exit_shadowed:
-            return false
-        if definition_of_contains(callee_idx) and definition_of_get(callee_idx) >= 0:
-            return false
-        return true
+        callee := get_node(node.children[0])
+        # a function, a parameter or a local of the program with the name `exit` can return
+        return callee.kind == "ident" and callee.value == "exit" and not exit_shadowed and called_declaration(idx) < 0
     return false
 
 fn if_always_exits(node: Node, count_loop_jumps: Bool, exit_shadowed: Bool) -> Bool:

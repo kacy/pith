@@ -4072,11 +4072,13 @@ pub fn ir_block(idx: Int) -> Int:
     kind := node_kind(idx)
     if kind == "block" or kind == "then" or kind == "else" or kind == "body":
         ir_defer_push_scope()
-        mut i := 0
-        child_count := node_child_count(idx)
-        while i < child_count:
+        for i in 0..node_child_count(idx):
             ir_block(node_child(idx, i))
-            i += 1
+            # nothing reaches the statements after a jump or a return. a backend skips
+            # their lines only up to the next label, and the lines after that label can
+            # need registers and arrays from the skipped ones.
+            if ir_last_was_ret:
+                break
         # fall-through off the end of the block runs its defers, then the
         # enclosing exit edge (or default return) runs the ARC cleanup.
         ir_defer_pop_scope_emit()

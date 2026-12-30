@@ -1,0 +1,129 @@
+# an argument of a built-in method is held to the type that the method takes, as an argument
+# of any function is: a plain value is wrapped where that is an optional, and becomes an
+# interface value where it is an interface. the branches of an `if`, a `match` or a `catch`
+# are held to it one by one.
+
+interface Shape:
+    fn name() -> String
+
+struct Dog:
+    called: String
+
+impl Shape for Dog:
+    fn name() -> String:
+        return "dog " + self.called
+
+struct Cat:
+    called: String
+
+impl Shape for Cat:
+    fn name() -> String:
+        return "cat " + self.called
+
+fn load(i: Int) -> Shape!:
+    if i == 0:
+        fail "no shape"
+    return Dog("l{i}")
+
+fn text(i: Int) -> (String?)!:
+    if i == 0:
+        fail "no text"
+    return if i == 1: none else: "t{i}"
+
+fn shown(x: String?) -> String:
+    return if let s = x: s else: "none"
+
+fn counted(x: Int?) -> String:
+    return if let n = x: "{n}" else: "none"
+
+fn unwrap_or_of_an_optional():
+    words: Map[String, String?] := {"a": "x", "b": none}
+    shapes: List[Shape] := [Cat("Tom")]
+    for i in 0..4:
+        name := "d{i}"
+        assert_eq(shown(words.get("q").unwrap_or(name)), name)
+        assert_eq(shown(words.get("b").unwrap_or(name)), "none")
+        assert_eq(shown(words.get("a").unwrap_or(name)), "x")
+        assert_eq(shown(words.get("q").unwrap_or(if i == 0: name else: none)), if i == 0: "d0" else: "none")
+        by_match := words.get("q").unwrap_or(match i:
+            0 => none
+            1 => name
+            _ => "m{i}")
+        assert_eq(shown(by_match), ["none", "d1", "m2", "m3"][i])
+        assert_eq(shapes.get(i).unwrap_or(Dog(name)).name(), if i == 0: "cat Tom" else: "dog " + name)
+        assert_eq(shapes.get(9).unwrap_or(load(i) catch Cat(name)).name(), if i == 0: "cat d0" else: "dog l{i}")
+        assert_eq(shapes.get(9).unwrap_or(if i == 0: Dog(name) else: Cat(name)).name(), if i == 0: "dog d0" else: "cat " + name)
+        # the outer default is a default itself
+        assert_eq(shown(words.get("q").unwrap_or(words.get("r").unwrap_or(name))), name)
+
+fn unwrap_or_of_a_result():
+    for i in 0..3:
+        name := "d{i}"
+        assert_eq(shown(text(i).unwrap_or(name)), ["d0", "none", "t2"][i])
+        assert_eq(shown(text(i).unwrap_or(if i == 0: name else: none)), ["d0", "none", "t2"][i])
+        kept := text(i)
+        assert_eq(shown(kept.unwrap_or(name)), ["d0", "none", "t2"][i])
+        assert_eq(load(i).unwrap_or(Cat(name)).name(), if i == 0: "cat d0" else: "dog l{i}")
+        got := load(i)
+        assert_eq(got.unwrap_or(if i == 0: Cat(name) else: Dog(name)).name(), if i == 0: "cat d0" else: "dog l{i}")
+
+fn defaults_of_a_map():
+    mut words: Map[String, String?] := {"a": "x", "b": none}
+    shapes: Map[Int, Shape] := {1: Cat("Tom")}
+    for i in 0..3:
+        name := "d{i}"
+        assert_eq(shown(words.get_default("q", name)), name)
+        assert_eq(shown(words.get_default("b", name)), "none")
+        assert_eq(shown(words.get_default("a", name)), "x")
+        assert_eq(shown(words.get_default("q", if i == 0: name else: none)), if i == 0: "d0" else: "none")
+        assert_eq(shapes.get_default(i, Dog(name)).name(), if i == 1: "cat Tom" else: "dog " + name)
+        assert_eq(shapes.get_default(9, load(i) catch Cat(name)).name(), if i == 0: "cat d0" else: "dog l{i}")
+        assert_eq(shown(words.get_or_insert("new{i}", name)), name)
+        assert_eq(shown(words.get_or_insert("other{i}", if i == 0: name else: none)), if i == 0: "d0" else: "none")
+    assert_eq(["new0", "other0", "other1"].map(fn(key: String) => shown(words.get_default(key, "gone"))), ["d0", "d0", "none"])
+
+fn elements_of_a_list():
+    mut numbers: List[Int?] := [1, none]
+    for c in [true, false]:
+        numbers.push(if c: 5 else: none)
+        numbers.insert(0, if c: 7 else: none)
+        numbers.extend([8, 9])
+        numbers.extend(if c: [6] else: [none])
+        assert(numbers.contains(if c: 5 else: none))
+        assert_eq(counted(numbers.index_of(if c: 7 else: none)), "0")
+    assert_eq(numbers.map(counted), ["none", "7", "1", "none", "5", "8", "9", "6", "none", "8", "9", "none"])
+
+fn a_start_value():
+    numbers := [3, 4]
+    for i in 0..3:
+        # the first parameter of the closure says what the start value is
+        largest := numbers.reduce(if i == 0: 9 else: none, fn(best: Int?, n: Int) => if best.unwrap_or(0) > n: best else: n)
+        assert_eq(counted(largest), if i == 0: "9" else: "4")
+        assert_eq(counted(numbers.reduce(i, fn(best: Int?, n: Int) => best)), "{i}")
+        last := [Dog("a"), Dog("b")].reduce(Cat("c{i}"), fn(seen: Shape, d: Dog) => if d.called == "b": seen else: seen)
+        assert_eq(last.name(), "cat c{i}")
+    empty: List[Int] := []
+    assert_eq(counted(empty.reduce(1, fn(best: Int?, n: Int) => none)), "1")
+
+fn sent_values():
+    sent := Channel[String?](4)
+    for i in 0..3:
+        sent.send(if i == 1: none else: "s{i}")
+    assert_eq([0, 1, 2].map(fn(i: Int) => shown(sent.recv().unwrap_or("closed"))), ["s0", "none", "s2"])
+    sent.close()
+    assert_eq(shown(sent.recv().unwrap_or("closed")), "closed")
+    assert_eq(shown(sent.recv().unwrap_or(if sent.len() == 0: "empty" else: none)), "empty")
+
+fn main():
+    unwrap_or_of_an_optional()
+    print("unwrap_or of an optional: ok")
+    unwrap_or_of_a_result()
+    print("unwrap_or of a result: ok")
+    defaults_of_a_map()
+    print("defaults of a map: ok")
+    elements_of_a_list()
+    print("elements of a list: ok")
+    a_start_value()
+    print("a start value: ok")
+    sent_values()
+    print("sent values: ok")

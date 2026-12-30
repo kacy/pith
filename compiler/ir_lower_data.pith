@@ -733,16 +733,6 @@ pub fn ir_emit_variant_construction(idx: Int, node: Node, enum_name: String, var
     ir_inflight_pop_n(inflight)
     return ir_emit_variant_of(enum_name, variant_key, payload, c_get_expr_type(idx))
 
-# a literal of one to eight elements is a single `pith_list_of` call: the
-# runtime allocates the storage once at its final size instead of growing it
-# under a push per element. the call takes over the count on each element of
-# a counted kind, so a borrowed element is retained first and a fresh one is
-# left alone. the elements are built before the list exists, so each one is
-# in flight until the call: `[a()!, b()!]` must not strand a's value when b
-# fails. the retain is taken when the element is read and not at the call,
-# because a later element may be a call that drops the owner's count.
-IR_LIST_OF_MAX := 8
-
 # store_name is the plain store for the literal's key flavor (map_insert,
 # map_insert_ikey, map_insert_bkey); the value's kind and ownership may
 # rewrite it into the kind-carrying or transferring variant below.
@@ -831,6 +821,17 @@ pub fn ir_emit_set_literal(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
     ir_inflight_drop(set_r)
     return set_r
 
+# the most elements that one `pith_list_of` call takes
+IR_LIST_OF_MAX := 8
+
+# a literal of up to IR_LIST_OF_MAX elements is a single `pith_list_of` call: the
+# runtime allocates the storage once at its final size instead of growing it
+# under a push per element. the call takes over the count on each element of
+# a counted kind, so a borrowed element is retained first and a fresh one is
+# left alone. the elements are built before the list exists, so each one is
+# in flight until the call: `[a()!, b()!]` must not strand a's value when b
+# fails. the retain is taken when the element is read and not at the call,
+# because a later element may be a call that drops the owner's count.
 fn ir_emit_small_list_literal(node: Node, elem_kind: String, elem_target: String, elem_inner: String, hooks: IrEmitHooks) -> Int:
     tag := ir_element_tag_code(elem_kind)
     mut arg_regs: List[Int] := []

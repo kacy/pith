@@ -15,7 +15,7 @@ from ir_state import ir_active_fn_bindings, ir_active_generic_params, ir_all_mod
 from ir_types import ir_bytes_keyed_type, ir_checked_index_type, ir_checked_result_kind, ir_checked_type, ir_declared_callable_ir_retkind, ir_declared_callable_return_type, ir_impl_method_key, ir_impl_tid_key, ir_is_declared_callable, ir_known_collection_method_return_type, ir_known_collection_return_type, ir_known_scalar_return_type, ir_known_string_method_return_type, ir_literal_expr_type, ir_lookup_name_type, ir_rc_kind, ir_resolve_type_hint, ir_retkind, ir_strip_type_args, ir_struct_field_count, ir_struct_field_name_at, ir_struct_field_type_name, ir_struct_layout_name, ir_type_from_tid, ir_unary_expr_type
 from ir_symbols import ResolvedCallee, ir_collect_generic_param_names, ir_generic_owner_param_count, ir_has_generic_params, ir_is_fn_decl_kind, ir_is_generic_function_name, ir_is_generic_method_name, ir_plain_method_name, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node, ir_resolve_type_node_with_subst, ir_queue_generic_instance
 from pith_builtins import builtin_method, is_pith_builtin
-from ir_primitives import ir_emit_call1, ir_kind_is_struct_header, ir_result_field_kind
+from ir_primitives import ir_emit_call1, ir_result_field_kind
 from ir_storage_emit import ir_name_is_func_local
 from parser import is_deferred_body
 from ir_collections_ops import ir_lookup_map_value_type_for_expr
@@ -632,21 +632,8 @@ pub fn ir_infer_type(idx: Int) -> String:
         return ir_index_expr_type(idx, node)
     return ""
 
-# `target_inner` is the optional's inner type when the caller knows it, and ""
-# when it does not. it exists for one case: an optional lowers to the same
-# tuple-shaped allocation a tuple literal produces, so a genuine tuple payload
-# and an already-built shell are the same shape here. without the target's own
-# word for which it wants, a `(Int, String)?` target takes the pass-through
-# path and stores the payload raw, and the extraction then reads the shell's
-# slots. the return site has always consulted the inner type for this reason.
 # the payload kinds an optional takes ownership of: it retains a borrowed one
 # and attaches the destructor that releases it when the shell dies.
-#
-# a string is in the set, and was left out for a long time on the grounds that
-# an optional over a string only ever borrowed one. a wrap builds a Some over
-# a fresh string too (`["a-{i}", none]`, `v: String? := "a-{i}"`), and the
-# borrowing convention left that string with a count nobody would drop once
-# the shell reached a container or a field.
 #
 # a tuple payload is deliberately absent: its elements are heterogeneous, so
 # it needs the destructor emitted for its own signature rather than one of
@@ -988,9 +975,6 @@ pub fn ir_list_ctor_for_elem_kind(elem_kind: String) -> String:
         "channel" => "pith_list_new_channel"
         "sync" => "pith_list_new_sync"
         _ => "pith_list_new_default"
-
-# the most elements one `pith_list_of` call takes
-IR_LIST_OF_MAX := 8
 
 # the rc kind a tuple literal's element slot holds. an element the checker
 # widened into an optional slot holds the Some shell built around it, which

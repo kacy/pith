@@ -7,7 +7,7 @@
 from ast import get_node, Node, strip_generic_params, node_value
 from checker import c_get_expr_type, c_is_interface_value_type
 from lexer import int_literal_value
-from types import TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, get_type_info, get_type_name, lookup_declared_type_id, lookup_type_id, stored_bytes, TID_NONE
+from types import get_type_info, get_type_name, lookup_declared_type_id, lookup_type_id, stored_bytes, TID_NONE
 from ir_common import ir_import_impl_method_name
 from ir_ast_helpers import ir_unwrap_pub_node
 from ir_metadata import ir_is_list_type, ir_is_map_type, ir_is_set_type, ir_is_float_returning_func, ir_is_bool_returning_func, ir_is_int_returning_func, ir_is_string_returning_func, ir_is_bytes_returning_func, ir_is_list_returning_func, ir_is_list_string_returning_func, ir_is_string_returning_method
@@ -451,11 +451,6 @@ fn ir_struct_field_type_node(struct_name: String, field_index: Int) -> Int:
         current_index += 1
     return -1
 
-# emission kind of field `field_index` read from the struct declaration AST.
-pub fn ir_struct_field_kind_from_decl(struct_name: String, field_index: Int) -> String:
-    type_idx := ir_struct_field_type_node(struct_name, field_index)
-    return if type_idx < 0: "" else: ir_resolve_plain_type_node(type_idx)
-
 # the emission kinds of the values inside a list, a map, a tuple, an optional or
 # a result of type `tid`, at any depth. empty for any other type, and when the
 # kind of one of them isn't known.
@@ -500,24 +495,6 @@ pub fn ir_struct_field_tid(struct_name: String, field_index: Int) -> Int:
         return -1
     field_types := get_type_info(tid).field_types
     return if field_index < field_types.len(): field_types[field_index] else: -1
-
-# map an emission kind back to its primitive or struct type id, or -1.
-pub fn ir_field_kind_tid(kind: String) -> Int:
-    if kind == "int":
-        return TID_INT
-    if kind == "float":
-        return TID_FLOAT
-    if kind == "bool":
-        return TID_BOOL
-    if kind == "string":
-        return TID_STRING
-    if kind == "bytes":
-        return TID_BYTES
-    if kind == "void":
-        return TID_VOID
-    if ir_struct_names.contains_key(kind):
-        return lookup_type_id(kind)
-    return -1
 
 # AST node index of a struct field's default expression, or -1.
 pub fn ir_struct_field_default_node(struct_name: String, field_name: String) -> Int:

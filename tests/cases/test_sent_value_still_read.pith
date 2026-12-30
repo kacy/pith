@@ -1,0 +1,26 @@
+# the sender goes on taking and giving up counts of a struct that it has sent, while the
+# receiver does the same, so the send has to mark the struct as shared between threads.
+struct Item:
+    pub name: String
+
+fn read_often(item: Item) -> Int:
+    mut total := 0
+    for _ in 0..2000:
+        other := item
+        total += other.name.len()
+    return total
+
+fn receive(items: Channel[Item]) -> Int:
+    if let item = items.recv():
+        return read_often(item)
+    return 0
+
+fn main():
+    mut total := 0
+    for round in 0..10:
+        item := Item("item {round}")
+        items := Channel[Item](1)
+        other_end := spawn receive(items)
+        items.send(item)
+        total += read_often(item) + await other_end
+    print("{total}")

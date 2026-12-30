@@ -312,6 +312,9 @@ Request handlers are where you'll meet this. `std.web`, `std.net.http`,
 so a handler can't capture a list your program keeps changing. Put the list in a
 `guard` block, or a `frozen` field if it never changes.
 
+The arguments of a `spawn` are worked out on the new task, so `spawn show(f())` calls `f`
+there. If `f` captures a list, call it on the line before and hand over the result.
+
 A closure that stays put, like one you pass to `map`, can capture anything.
 
 ### Globals
@@ -325,7 +328,12 @@ refused. If anything changes the global after startup, it needs a `guard` block
 - A function that hands its parameter to a task passes the rule on to its callers.
   So does one you call through a function value.
 - The result of a function counts as yours to give only if the function built it. One
-  that returns its own argument hands back the caller's list.
+  that returns its own argument hands back the caller's list. One that stores a new list
+  in its argument and returns it, as a cache does, gives you a list that the argument
+  still has.
+- `lists.map(start)` gives every list in `lists` to a task if `start` spawns one. To keep
+  `lists`, copy each list first:
+  `lists.map(fn(rows: List[Int]) => rows.copy()).map(start)`.
 - An interface value you still hold is refused if *any* type implementing the interface
   has an unguarded list, map or set, whatever this one is.
 - A list in a struct can't go to a task by itself if the struct's `drop` uses the list.

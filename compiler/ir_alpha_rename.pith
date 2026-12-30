@@ -4,7 +4,7 @@
 # slots, RC tracking, and borrow/escape tables by bare variable name per
 # function. renaming every colliding local binding (nested shadow, sibling
 # reuse, or the name of a global or a function that the same code uses) to a
-# unique slot `__sh_<decl_idx>_<name>` right before IR analysis
+# unique slot `<name>$<number>` right before IR analysis
 # and lowering gives every lexical binding its own monomorphic IR slot while
 # leaving all checker tables (keyed by AST node index) intact. an undo log
 # restores every modified AST node value when emission finishes so generic
@@ -115,7 +115,9 @@ fn alpha_claim_binding(names: Names, idx: Int, name: String, suffix: String) -> 
         return name
     mut slot := name
     if names.used.contains_key(name):
-        slot = "__sh_" + idx.to_string() + "_" + name
+        # no name in a source has a `$`, and what follows it here is a number, which no name of a
+        # module's function starts with
+        slot = "{name}${idx}"
         alpha_rename_node(names, idx, slot + suffix)
     else:
         names.used.insert(name, true)
@@ -248,7 +250,7 @@ fn alpha_walk(names: Names, idx: Int):
         # children: [iterable, body, loop_var, loop_index?]
         # `for` loop variables keep their own private `__loopvar_` slots in
         # the emitter. marking them in `used` ensures any nested binding inside
-        # the loop that shadows the loop variable gets a `__sh_` name instead
+        # the loop that shadows the loop variable gets a slot of its own instead
         # of being hijacked by `ir_loop_var_slot`, while mapping `v -> v` in
         # the loop scope lets a `for` inside an already-shadowed block refer
         # cleanly to its own loop variable.

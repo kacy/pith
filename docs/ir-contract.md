@@ -41,6 +41,11 @@ runs on every path there: the inlined `contains` search, for one, keeps its
 list and length in registers across its loop. A register defined on just one
 branch is gone after the branches meet.
 
+Nothing runs the lines between a jump or a return and the next `label`, and the
+backends skip them. A register that such a line defines is missing after that label.
+So the compiler emits none of the statements that follow a jump or a return in the
+same block (`ir_block` in `compiler/ir_lower.pith`).
+
 ## Declarations
 
 These appear at module scope. The consumer reads them in the first pass.
@@ -289,7 +294,7 @@ spelling, while `store`-only locals enter `named_vars` only when the name is
 not already in `global_data`. The emitter also keeps globals and locals apart
 by spelling: non-colliding locals, parameters, and pattern bindings reach the
 IR under their written name, colliding nested/sibling/rebound local bindings
-are alpha-renamed to `__sh_<decl_idx>_<name>` by
+are alpha-renamed to `<name>$<number>` by
 `compiler/ir_alpha_rename.pith`, and globals are declared and reached under
 `__g_<name>` (or `<mod>$__g_<name>` for imported modules). Nothing written in
 a source file produces those spellings, so globals and locals never collide,
@@ -483,14 +488,15 @@ mark payload REG KIND...    the kind of the value in the optional in register
                             `unknown`.
 mark element REG KIND       the kind of an element of the list or the channel in
                             register REG, when that has a count or is `unknown`.
-mark mixed NAME             NAME holds different kinds on different paths; a
-                            side slot records which, and the cleanup reads it.
+mark result REG             the new block in register REG is a result box. it has
+                            no destructor: whoever gets it releases the value or
+                            the error in it.
 mark untracked NAME         NAME is never released by the cleanup.
 ```
 
-A function's `kind`, `owns`, `mixed` and `untracked` marks come just before its
+A function's `kind`, `owns` and `untracked` marks come just before its
 `endfunc`. A loop's marks come where the loop sets up its slots. A `sets`, `holds`,
-`payload` or `element` mark, or the `kind` of a register, comes next to the instruction it
+`payload`, `element` or `result` mark, or the `kind` of a register, comes next to the instruction it
 describes.
 A slot with no mark is one the emitter made for a scalar, such as the flag a
 short-circuit `and` keeps.
@@ -499,14 +505,17 @@ tag.
 
 The checker skips a function without marks, so each function that comes from the source
 has one, and so do closures, spawned calls and the adapters for functions used as values.
-One with no local of its own gets `mark kind _ int`, which names no slot. Functions that
-the emitter makes itself, such as destructors and tracers, carry no marks.
+One with no local of its own gets `mark kind _ int`, which names no slot. The functions
+that decode a text into a value have marks too, and so do those that give globals and
+threadlocals their first values. The helpers that release, trace or compare the parts of a
+value carry no marks. `tooling/ir_corpus_check.sh` reports any other function without marks.
 
 A user function borrows every parameter: the caller keeps its count. A
 parameter with an `owns` mark is one the function's prologue retains, and
 its exit cleanup gives that count back. Runtime functions differ case by
 case, and `runtime/abi/runtime_ownership.txt` says how; `build.rs`
-refuses a runtime function without a row there.
+refuses a runtime function without a row there. A C function takes over no count,
+and a counted value that it returns is the caller's.
 
 `PITH_CHECK_COUNTS=1 pith build file.pith` also runs the count checker
 (`backend/shared/pith/`) on the marked IR, before `ir_driver` finishes it and a
@@ -518,7 +527,8 @@ that made the count in question. It checks three rules:
   once, by a release, a store into a holder, or the return. A tuple or an optional that
   goes to a holder or to the caller has a count of each value in it, and a destructor
   that releases them. A result needs no destructor, since its receiver releases the
-  values.
+  values. The rule for a tuple also covers a struct until it gets its destructor. A global
+  is empty at the start of the function that stores its first value.
 - Borrow: a function doesn't use a value that it holds no count of after something
   could have dropped the value. A value read from a field, an element or a global has
   only its owner's count. For each register and slot, the checker tracks the places
@@ -557,11 +567,13 @@ runtime's ownership table from a file that `pith` writes, and has the names of t
 emitter's helpers in `facts.pith`.
 
 The build itself never fails on a finding. It does fail when the checker can't be
-started, stops with an error, or prints no report. `make count-marks-check-only`,
-which CI runs, checks the test programs, the examples, the benchmarks, the compiler, the
+started, stops with an error, or prints no report. `make count-marks-check-only`
+checks the test programs, the examples, the benchmarks, the compiler, the
 Pith programs in `backend/` and the tools. It fails on any unbalanced function or borrow
-finding, and on any function that the checker can't settle. On 2026-12-27 it covered
-1,347 programs, and all 194,613 functions with marks balance. `make pithgen-check` does
+finding, and on any function that the checker can't settle.
+`make count-marks-check-result-box-only` does the same with `PITH_RESULT_REG=0`, where
+every function that can fail returns a result box. CI runs both. On 2026-12-30 it covered
+1,614 programs, and all 460,459 functions with marks balance. `make pithgen-check` does
 the same for random programs ([tools/pithgen](../tools/pithgen/README.md)).
 
 Where two paths join, the counts of each slot have to agree. If one path holds one
@@ -601,7 +613,7 @@ only when the flag is clear. It reads a result box's `ok` or `err` slot as a
 payload the box hands over when it is freed, an optional's `optval` as a
 field read, and the flag of a channel receive or a getter as a null test that
 follows the value into locals. A box passed to the emitted unshare keeps its payload,
-and so does one released through an emitted release helper; a destructor
+which must have a count by then, and so does one released through an emitted release helper; a destructor
 set to null leaves the box a shell. An `await` of a task returning `T!` is
 typed `tuple`, so the box it hands back is counted like a call's.
 
@@ -778,26 +790,26 @@ any calling convention other than System V or Apple aarch64.
 **Runtime tag spaces (do not confuse them).** Two integer tag spaces cross the
 IR/runtime boundary for different purposes:
 
-| Code | `ListTypeTag` (`collections/list/mod.rs`, documented in `abi.rs` / `ir_element_tag_code`): container, TLS & `pith_share` tags | `child_kind` (`child_kind.rs` / `ir_kinded_code`): `pith_cc_visit` & kinded-local release |
+| Code | `ListTypeTag` (`collections/list/mod.rs`, documented in `abi.rs` / `ir_element_tag_code`): container, TLS & `pith_share` tags | `child_kind` (`child_kind.rs`): `pith_cc_visit` & closure environments |
 |------|-------------------------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------|
 | `0` | `Primitive` (scalar / uncounted) | unused / plain |
-| `1` | `String` | `STRING` (kinded-local release only; leaf to CC) |
+| `1` | `String` | `STRING` (closure environments; leaf to CC) |
 | `2` | `List` | `LIST` |
 | `3` | `Map` | `MAP` |
 | `4` | `Struct` | `SET` |
-| `5` | `Bytes` | `BYTES` (kinded-local release only; leaf to CC) |
+| `5` | `Bytes` | `BYTES` (closure environments; leaf to CC) |
 | `6` | `Closure` | `STRUCT` (struct, boxed enum, tuple) |
 | `7` | `Set` | `CLOSURE` |
 | `8` | `Channel` | `WEAK` (reported by tracers for `pith_share`; skipped by CC) |
-| `9` | `Sync` | `CHANNEL` (cycle collector `CYCLE_KIND_CHANNEL`, closure environments, and kinded-local release) |
-| `10` | - | `SYNC` (closure environments and kinded-local release) |
+| `9` | `Sync` | `CHANNEL` (cycle collector `CYCLE_KIND_CHANNEL` and closure environments) |
+| `10` | - | `SYNC` (closure environments) |
 
 **Synthesized `__*` symbol conventions.** Shared magic prefix/name agreements
 between the self-hosted emitter, the back ends, and the count checker
 are centralized in `backend/shared/src/ir_symbols.rs` (`__g_`,
 `__cc_register_tracers`, `__init_globals`, `__init_globals_`,
 `__tuple_cascade_`, `__tuple_stack_cascade_`, `__result_arg_release_`,
-`__kinded_release_m`, `__result_unshare_`, `__jf_`, `__loopvar_`,
+`__result_unshare_`, `__jf_`, `__loopvar_`,
 `__for_idx_`).
 
 A function that a program declares never has such a symbol. If its name starts
@@ -916,7 +928,7 @@ helpers (`pith_load_u*`, `pith_store_u*`),
 `pith_json_mask16` (which of the 16 bytes in two words JSON escapes),
 `pith_known_length` (always -1),
 `pith_cstring_byte_at`, `pith_cstring_len`, `pith_list_len`, `pith_list_get_value(_unchecked)`,
-`pith_list_get_value_strict`, `pith_list_set_value*`,
+`pith_list_get_value_strict`, `pith_list_set_{value,scalar}_{strict,checked}`,
 `rcall ... pith_list_get_opt_pair`, struct/weak/closure handle helpers
 (`pith_struct_{retain,release,set_dtor}`, weak field ops, `pith_share_into`,
 `pith_closure_{get,set}_env`), and numeric/bit-scan helpers (`pith_float_to_int`,

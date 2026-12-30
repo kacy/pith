@@ -352,10 +352,6 @@ pub mut ir_used_opt_dtors: Map[String, Bool] := {}
 pub mut ir_used_struct_dtors: Map[String, Bool] := {}
 ## non-generic boxed enum names whose `__enum_eq_<name>` was referenced in this module.
 pub mut ir_used_enum_eqs: Map[String, Bool] := {}
-## module-unique symbol name for the kind-dispatching release helper.
-pub mut ir_kinded_release_symbol := ""
-## true when any function in this module called the kinded release helper.
-pub mut ir_kinded_release_used := false
 ## named function symbol -> generated `__fnval_N` closure wrapper symbol.
 pub mut ir_named_fn_value_wrappers: Map[String, String] := {}
 ## deferred lambda/spawn/fn-value wrapper IR lines appended after module bodies.
@@ -450,7 +446,7 @@ pub mut ir_rc_locals: List[String] := []
 pub mut ir_rc_local_kinds: List[String] := []
 ## for each name bound so far, whether the release of its value can run a `drop`.
 pub mut ir_locals_may_drop: Map[String, Bool] := {}
-## names the RC prologue could not track under a single kind.
+## names that hold views, which the cleanup does not release.
 pub mut ir_untracked_rc_binds: List[String] := []
 ## pat_variant bindings proven borrowed from an unmodified boxed-enum parameter.
 pub mut ir_borrowed_pat_binds: List[String] := []
@@ -462,8 +458,6 @@ pub mut ir_shared_err_label := ""
 pub mut ir_shared_oob_label := ""
 ## the arrays that have their storage in the frame, with their sizes.
 pub mut ir_frame_arrays: Map[String, Int] := {}
-## subset of ir_untracked_rc_binds tracked dynamically via a tag side slot.
-pub mut ir_kinded_rc_binds: List[String] := []
 ## locals that own a spawned task handle detached on rebind/exit.
 pub mut ir_task_owner_locals: List[String] := []
 ## lambda capture names while the lambda's RC prologue runs.
@@ -622,7 +616,6 @@ pub struct IrFuncFrame:
     pub shared_err_label: String
     pub shared_oob_label: String
     pub frame_arrays: Map[String, Int]
-    pub kinded_rc_binds: List[String]
     pub task_owner_locals: List[String]
     pub rc_prologue_captures: List[String]
     pub stack_closure_names: List[String]
@@ -701,7 +694,6 @@ fn ir_reset_func_body_globals():
     ir_shared_err_label = ""
     ir_shared_oob_label = ""
     ir_frame_arrays = {}
-    ir_kinded_rc_binds = []
     ir_task_owner_locals = []
     ir_rc_prologue_captures = []
     ir_stack_closure_names = []
@@ -781,7 +773,6 @@ pub fn ir_enter_nested_func() -> IrFuncFrame:
         ir_shared_err_label,
         ir_shared_oob_label,
         ir_frame_arrays,
-        ir_kinded_rc_binds,
         ir_task_owner_locals,
         ir_rc_prologue_captures,
         ir_stack_closure_names,
@@ -871,7 +862,6 @@ pub fn ir_leave_nested_func(saved: IrFuncFrame):
     ir_shared_err_label = saved.shared_err_label
     ir_shared_oob_label = saved.shared_oob_label
     ir_frame_arrays = saved.frame_arrays
-    ir_kinded_rc_binds = saved.kinded_rc_binds
     ir_task_owner_locals = saved.task_owner_locals
     ir_rc_prologue_captures = saved.rc_prologue_captures
     ir_stack_closure_names = saved.stack_closure_names
@@ -1040,8 +1030,6 @@ pub fn ir_reset_module_state():
     ir_result_arg_release_sigs = []
     ir_result_unshare_sigs = []
     ir_optional_tuple_dtor_needed = false
-    ir_kinded_release_symbol = ""
-    ir_kinded_release_used = false
     ir_named_fn_value_wrappers = {}
     ir_lambda_bodies = []
     ir_reset_generic_dtor_maps()
@@ -1152,6 +1140,12 @@ pub fn ir_inflight_drop(r: Int):
 pub fn ir_inflight_pop():
     ir_inflight_regs.pop()
     ir_inflight_kinds.pop()
+
+## the kind that the cleanup releases the local `name` under, or "" when it doesn't.
+pub fn ir_rc_local_kind(name: String) -> String:
+    if let at = ir_rc_locals.index_of(name):
+        return ir_rc_local_kinds[at]
+    return ""
 
 ## return the private `for`-loop slot for `name`, or "" if not shadowed by a loop.
 pub fn ir_loop_var_slot(name: String) -> String:

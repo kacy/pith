@@ -1,0 +1,138 @@
+# a closure that a function returns holds a list of the caller. a task can have the list if the
+# closure isn't used from then on, or if it holds something else.
+
+struct Hook:
+    pub run: fn() -> Int
+    pub n: Int
+
+struct Quiet:
+    pub mut rows: List[String]
+
+impl Drop for Quiet:
+    fn drop():
+        print("quiet")
+
+struct Batch:
+    pub mut rows: List[String]
+
+impl Drop for Batch:
+    fn drop():
+        self.rows.push("gone")
+
+struct Fixed:
+    pub frozen rows: List[String]
+
+fn touch(rows: List[String]) -> Int:
+    for i in 0..50:
+        rows.push("x{i}")
+    return rows.len()
+
+fn count(fixed: Fixed) -> Int:
+    return fixed.rows.len()
+
+fn toucher(rows: List[String]) -> fn() -> Int:
+    return fn() => touch(rows)
+
+fn copy_toucher(rows: List[String]) -> fn() -> Int:
+    mine := rows.copy()
+    return fn() => touch(mine)
+
+fn size_of(rows: List[String]) -> fn() -> Int:
+    n := rows.len()
+    return fn() => n
+
+fn quiet_owner(rows: List[String]) -> fn() -> Int:
+    quiet := Quiet(rows)
+    return fn() => quiet.rows.len()
+
+fn owner_of(rows: List[String]) -> fn() -> Int:
+    batch := Batch(rows)
+    return fn() => batch.rows.len()
+
+fn both(rows: List[String]) -> (List[String], fn() -> Int):
+    return (rows, copy_toucher(rows))
+
+fn made_into(all: List[fn() -> Int]) -> List[String]:
+    rows := ["a"]
+    all.push(toucher(rows))
+    return rows
+
+fn copy_of_the_result() -> Int:
+    mut all: List[fn() -> Int] := []
+    rows := made_into(all).copy()
+    task := spawn touch(rows)
+    return all[0]() + await task
+
+fn used_before() -> Int:
+    rows := ["a"]
+    run := toucher(rows)
+    n := run()
+    task := spawn touch(rows)
+    return n + await task
+
+fn holds_a_copy() -> Int:
+    rows := ["a"]
+    run := copy_toucher(rows)
+    task := spawn touch(rows)
+    return run() + await task
+
+fn holds_a_number() -> Int:
+    rows := ["a"]
+    run := size_of(rows)
+    task := spawn touch(rows)
+    return run() + await task
+
+fn holds_another_list() -> Int:
+    rows := ["a"]
+    run := toucher(["b"])
+    task := spawn touch(rows)
+    return run() + await task
+
+fn list_and_copy_from_one_call() -> Int:
+    (rows, run) := both(["a"])
+    task := spawn touch(rows)
+    return run() + await task
+
+fn reads_the_number_beside_it() -> Int:
+    rows := ["a"]
+    hook := Hook(toucher(rows), 7)
+    all := [toucher(rows)]
+    task := spawn touch(rows)
+    return hook.n + all.len() + await task
+
+fn new_list_on_each_pass() -> Int:
+    mut n := 0
+    for i in 0..3:
+        rows := ["a"]
+        run := toucher(rows)
+        n += run()
+        task := spawn touch(rows)
+        n += await task
+    return n
+
+fn drop_does_not_use_it() -> Task[Int]:
+    rows := ["a"]
+    run := quiet_owner(rows)
+    print("{run()}")
+    return spawn touch(rows)
+
+fn owner_is_gone_before() -> Task[Int]:
+    rows := ["a"]
+    if rows.len() == 1:
+        run := owner_of(rows)
+        print("{run()}")
+    return spawn touch(rows)
+
+fn everyone_reads() -> Int:
+    rows := ["a", "b"]
+    run := size_of(rows)
+    fixed := Fixed(rows)
+    task := spawn count(fixed)
+    return run() + await task
+
+fn main():
+    print("{used_before()} {holds_a_copy()} {holds_a_number()} {holds_another_list()}")
+    print("{list_and_copy_from_one_call()} {reads_the_number_beside_it()} {new_list_on_each_pass()}")
+    print("{await drop_does_not_use_it()}")
+    print("{await owner_is_gone_before()}")
+    print("{everyone_reads()} {copy_of_the_result()}")

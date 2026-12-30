@@ -1,0 +1,102 @@
+# each argument runs a closure on the new task, while this scope can still change the list that the
+# closure has (E248).
+struct Job:
+    run: fn() -> Int
+
+struct Lazy:
+    make: fn() -> Int
+
+impl Lazy:
+    fn show() -> String:
+        return "lazy {(self.make)()}"
+
+interface Counts:
+    fn count() -> Int
+
+impl Counts for Lazy:
+    fn count() -> Int:
+        return (self.make)()
+
+enum Step:
+    Run(fn() -> Int)
+    Stop
+
+fn show(n: Int) -> Int:
+    return n
+
+fn show_text(text: String) -> Int:
+    return text.len()
+
+fn apply(f: fn() -> Int) -> Int:
+    return f()
+
+fn run(job: Job) -> Int:
+    return (job.run)()
+
+fn step(s: Step) -> Int:
+    return match s:
+        Step.Run(f) => f()
+        Step.Stop => 0
+
+fn called(rows: List[Int]) -> Task[Int]:
+    f := fn() => rows.len()
+    return spawn show(f())
+
+fn passed_on(rows: List[Int]) -> Task[Int]:
+    f := fn() => rows.len()
+    return spawn show(apply(f))
+
+fn written_there(rows: List[Int]) -> Task[Int]:
+    return spawn show(apply(fn() => rows.len()))
+
+fn in_a_struct(rows: List[Int]) -> Task[Int]:
+    job := Job(fn() => rows.len())
+    return spawn show(run(job))
+
+fn from_a_field(rows: List[Int]) -> Task[Int]:
+    job := Job(fn() => rows.len())
+    return spawn show((job.run)())
+
+fn from_a_list(rows: List[Int]) -> Task[Int]:
+    all := [fn() => rows.len()]
+    return spawn show((all[0])())
+
+fn in_an_enum(rows: List[Int]) -> Task[Int]:
+    s := Step.Run(fn() => rows.len())
+    return spawn show(step(s))
+
+fn by_a_builtin(rows: List[Int]) -> Task[Int]:
+    f := fn(n: Int) => n + rows.len()
+    return spawn show([1, 2].map(f).len())
+
+fn inside_of_a_map(rows: List[Int]) -> Task[Int]:
+    f := fn() => rows.len()
+    return spawn show([1, 2].map(fn(n: Int) => n + f()).len())
+
+fn in_an_if(rows: List[Int]) -> Task[Int]:
+    f := fn() => rows.len()
+    n := 3
+    return spawn show(if n > 2: f() else: 0)
+
+fn by_show(rows: List[Int]) -> Task[Int]:
+    lazy := Lazy(fn() => rows.len())
+    return spawn show_text("{lazy}")
+
+fn by_an_interface(rows: List[Int]) -> Task[Int]:
+    counts: Counts := Lazy(fn() => rows.len())
+    return spawn show(counts.count())
+
+fn launch(f: fn() -> Int) -> Task[Int]:
+    return spawn show(f())
+
+fn by_a_parameter(rows: List[Int]) -> Task[Int]:
+    return launch(fn() => rows.len())
+
+fn main():
+    rows := [1, 2, 3]
+    mut tasks := [called(rows), passed_on(rows), written_there(rows), in_a_struct(rows), from_a_field(rows)]
+    tasks.extend([from_a_list(rows), in_an_enum(rows), by_a_builtin(rows), inside_of_a_map(rows), in_an_if(rows)])
+    tasks.extend([by_show(rows), by_an_interface(rows), by_a_parameter(rows)])
+    rows.push(4)
+    for task in tasks:
+        print("{await task}")

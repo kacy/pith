@@ -18,10 +18,9 @@
 # $change x       the lines that change or read x, which is what is inside all wrappers
 # $k              a function that takes the value, and changes it or reads it
 #
-# flags: guards   has a guard            holds    has the lock for the rest of the function
-#        freezes  has a frozen field     late     can use the value after the lock is gone
-#        named    $e gets a name first   copies   a cell that has `copy()`
-#        open     the checker is known to be wrong about it: only with --open
+# flags: named   $e gets a name first   holds   has the lock for the rest of the function
+#        copies  a cell that has `copy()`
+#        open    the checker is known to be wrong about it: only with --open
 
 # ---------------------------------------------------------------- what is shared
 # `do` changes $x once, and `gives` reads it as a number.
@@ -185,7 +184,7 @@ do:
     if let Either$M.Full(v$N) = $e:
 gives: v$N
 
-[wrap closure named late]
+[wrap closure named]
 type: fn() -> $T
 gives: (fn() => $e)
 
@@ -211,7 +210,7 @@ gives: held$N($e)
 [open interface]
 gives: $e.get_v()
 
-[wrap frozen freezes]
+[wrap frozen]
 type: Z$N
 declare:
     struct Z$N:
@@ -221,7 +220,7 @@ gives: Z$N($e)
 [open frozen]
 gives: $e.v
 
-[wrap guarded guards]
+[wrap guarded]
 type: G$N
 declare:
     struct G$N:
@@ -267,7 +266,7 @@ gives: D$N($e)
 gives: $e.v
 
 # its `drop` changes or reads the value
-[wrap owner late]
+[wrap owner]
 type: O$N
 declare:
     struct O$N:
@@ -310,7 +309,7 @@ do:
     k$N.take($e.v)
 gives: k$N.v
 
-[open owner open]
+[open owner]
 declare:
     fn opened$N(x: O$M) -> $T:
         return x.v
@@ -336,7 +335,59 @@ do:
         for v$N in [same$N($e)]:
 gives: v$N
 
-[take closure open]
+[take closure_from_a_function]
+declare:
+    fn make$N(x: $T) -> fn() -> Int:
+        return fn() => $k(x)
+    fn take$N() -> fn() -> Int:
+        locked base_mu:
+            return make$N($e)
+do:
+    f$N := take$N()
+    f$N()
+
+[take closure_from_two_functions]
+declare:
+    fn make$N(x: $T) -> fn() -> Int:
+        kept := x
+        f := fn() => $k(kept)
+        return f
+    fn wrap$N(f: fn() -> Int) -> fn() -> Int:
+        return fn() => f()
+do:
+    mut f$N := fn() => 0
+    locked base_mu:
+        f$N = wrap$N(make$N($e))
+    f$N()
+
+[take closure_in_a_field]
+declare:
+    struct Hook$N:
+        pub mut run: fn() -> Int
+    struct Bag$N:
+        pub hook: Hook$N
+    fn first$N(bag: Bag$N) -> Hook$N:
+        return bag.hook
+    fn put$N(bag: Bag$N, x: $T):
+        hook := first$N(bag)
+        hook.run = fn() => $k(x)
+do:
+    bag$N := Bag$N(Hook$N(fn() => 0))
+    locked base_mu:
+        put$N(bag$N, $e)
+    (bag$N.hook.run)()
+
+[take closure_in_a_list]
+declare:
+    fn make$N(x: $T) -> fn() -> Int:
+        return fn() => $k(x)
+do:
+    mut all$N: List[fn() -> Int] := []
+    locked base_mu:
+        all$N.push(make$N($e))
+    (all$N[0])()
+
+[take closure]
 declare:
     fn same$N(x: $T) -> $T:
         return x
@@ -358,6 +409,17 @@ gives: $e.copy()
 do:
     v$N := $e.copy()
 gives: v$N
+
+[copy mapped]
+do:
+    m$N := [$e].map(fn(x: $T) => x.copy())
+gives: m$N[0]
+
+[copy mapped]
+declare:
+    fn new$N(x: $T) -> $T:
+        return x.copy()
+gives: [$e].map(new$N)[0]
 
 [step copied_outside]
 gives: [$e].copy()[0]
@@ -455,7 +517,7 @@ do:
     f$N := fn(x: $T) => x
 gives: f$N($e)
 
-[step captured named late]
+[step captured named]
 do:
     f$N := fn() => $e
 gives: f$N()
@@ -483,7 +545,7 @@ do:
     v$N := await spawn same$N($e)
 gives: v$N
 
-[step captured_in_a_loop late open]
+[step captured_in_a_loop]
 do:
     mut f$N := fn() => $f
     for v$N in [$e]:
@@ -509,6 +571,35 @@ gives: await t$N
 do:
     f$N := fn() => $k($e)
     t$N := spawn f$N()
+gives: await t$N
+
+# the argument is worked out on the new task
+
+[start argument]
+declare:
+    fn own$N(n: Int) -> Int:
+        return n
+do:
+    t$N := spawn own$N($k($e))
+gives: await t$N
+
+[start closure_in_an_argument]
+declare:
+    fn own$N(n: Int) -> Int:
+        return n
+do:
+    f$N := fn() => $k($e)
+    t$N := spawn own$N(f$N())
+gives: await t$N
+
+[start closure_passed_in_an_argument]
+declare:
+    fn own$N(n: Int) -> Int:
+        return n
+    fn call$N(f: fn() -> Int) -> Int:
+        return f()
+do:
+    t$N := spawn own$N(call$N(fn() => $k($e)))
 gives: await t$N
 
 [start method]
@@ -589,7 +680,129 @@ do:
     c$N.close()
 gives: n$N + await t$N
 
-[start guard guards]
+# a function puts the value into an argument, and also returns it or puts it into another one
+
+[start kept_and_returned]
+declare:
+    struct Shelf$N:
+        pub all: List[$T]
+    fn keep$N(s: Shelf$N, x: $T) -> $T:
+        s.all.push(x)
+        return x
+do:
+    s$N := Shelf$N([])
+    r$N := keep$N(s$N, $e)
+    t$N := spawn $k(r$N)
+gives: await t$N
+other: s$N.all[0]
+
+[start kept_and_returned]
+declare:
+    struct Shelf$N:
+        pub all: List[$T]
+    impl Shelf$N:
+        fn make() -> $T:
+            x := $f
+            self.all.push(x)
+            return x
+do:
+    s$N := Shelf$N([$e])
+    r$N := s$N.make()
+    t$N := spawn $k(r$N)
+gives: await t$N
+other: s$N.all[1]
+
+[start kept_and_returned]
+declare:
+    struct Shelf$N:
+        pub mut run: fn() -> Int = fn() => 0
+    fn keep$N(s: Shelf$N, x: $T) -> $T:
+        s.run = fn() => $k(x)
+        return x
+do:
+    s$N := Shelf$N()
+    r$N := keep$N(s$N, $e)
+    t$N := spawn $k(r$N)
+gives: (s$N.run)() + await t$N
+
+[start kept_twice]
+declare:
+    struct Shelf$N:
+        pub all: List[$T]
+    fn both$N(a: Shelf$N, b: Shelf$N, x: $T):
+        a.all.push(x)
+        b.all.push(x)
+    fn first$N(s: Shelf$N) -> Int:
+        return $k(s.all[0])
+do:
+    a$N := Shelf$N([])
+    b$N := Shelf$N([])
+    both$N(a$N, b$N, $e)
+    t$N := spawn first$N(b$N)
+gives: await t$N
+other: a$N.all[0]
+
+# a builtin calls the function that starts the task, or the elements come out of a channel
+
+[start mapped]
+declare:
+    fn go$N(v: $T) -> Task[Int]:
+        return spawn $k(v)
+do:
+    t$N := [$e].map(go$N)
+gives: await t$N[0]
+
+[start mapped]
+declare:
+    fn go$N(v: $T) -> Task[Int]:
+        return spawn $k(v)
+    fn all$N(all: List[$T]) -> List[Task[Int]]:
+        return all.map(go$N)
+do:
+    t$N := all$N([$e, $e])
+gives: await t$N[1]
+
+[start filtered]
+declare:
+    fn yes$N(v: $T) -> Bool:
+        t := spawn $k(v)
+        t.detach()
+        return true
+do:
+    r$N := [$e].filter(yes$N)
+gives: $k(r$N[0])
+
+[start reduced]
+declare:
+    fn go$N(v: $T, n: Int) -> $T:
+        spawn $k(v)
+        return $f
+do:
+    r$N := [1].reduce($e, go$N)
+gives: $k(r$N)
+
+[start reduced]
+declare:
+    fn go$N(v: $T, w: $T) -> $T:
+        t := spawn $k(v)
+        t.detach()
+        return w
+do:
+    a$N := $e
+    r$N := [a$N, $f].reduce($f, go$N)
+gives: $k(r$N)
+other: a$N
+
+[start received_in_a_loop]
+do:
+    c$N := Channel[List[$T]](1)
+    c$N.send([$e, $e])
+    mut t$N: List[Task[Int]] := []
+    for v$N in c$N.recv().unwrap_or([]):
+        t$N.push(spawn $k(v$N))
+gives: await t$N[1]
+
+[start guard]
 declare:
     guard mu$N:
         mut held$N: $T := $f
@@ -602,14 +815,14 @@ do:
     t$N := spawn under$N()
 gives: await t$N
 
-[start in_a_loop open]
+[start in_a_loop]
 do:
     mut t$N: List[Task[Int]] := []
     for v$N in [$e]:
         t$N.push(spawn $k(v$N))
 gives: await t$N[0]
 
-[start two_in_a_list open]
+[start two_in_a_list]
 declare:
     fn twice$N(x: $T) -> List[$T]:
         return [x, x]
@@ -619,13 +832,13 @@ do:
         t$N.push(spawn $k(v$N))
 gives: await t$N[0]
 
-[start list_of_closures open]
+[start list_of_closures]
 do:
     f$N := [fn() => $k($e)]
     t$N := spawn f$N[0]()
 gives: await t$N
 
-[start two_shards guards holds open]
+[start two_shards holds]
 declare:
     guard shard$N[2]:
         mut rows$N: List[$T] := [$f, $f]
@@ -692,7 +905,7 @@ declare:
 do:
     call$N($e, act$N)
 
-[act closure late]
+[act closure]
 declare:
     fn act$N(x: $T) -> Int:
         $change x
@@ -723,7 +936,7 @@ do:
     a$N := Act$N($e)
     a$N.run()
 
-[act drop late]
+[act drop]
 declare:
     struct Act$N:
         pub mut v: $T

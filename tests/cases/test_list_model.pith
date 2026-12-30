@@ -1,0 +1,150 @@
+# random changes to a list and to a map that stands for one, which has an element for each
+# index. after every step both have the same elements. the elements are texts, which the list has
+# counts of, and numbers, which it hasn't.
+
+from std.collections import lists_equal
+
+struct Model:
+    pub items: Map[Int, String]
+    pub len: Int
+
+fn at(model: Model, index: Int) -> String:
+    return model.items.get_default(index, "?")
+
+fn insert(model: Model, index: Int, item: String):
+    mut last := model.len
+    while last > index:
+        model.items[last] = at(model, last - 1)
+        last -= 1
+    model.items[index] = item
+    model.len += 1
+
+fn remove(model: Model, index: Int):
+    for i in index..model.len - 1:
+        model.items[i] = at(model, i + 1)
+    model.len -= 1
+    model.items.remove(model.len)
+
+fn texts_of(model: Model, first: Int, end: Int) -> List[String]:
+    mut texts: List[String] := []
+    for i in first..end:
+        texts.push(at(model, i))
+    return texts
+
+# the texts in order, one by one, as a simple sort finds them
+fn sorted_texts(model: Model) -> List[String]:
+    mut sorted: List[String] := []
+    for i in 0..model.len:
+        mut place := 0
+        while place < sorted.len() and sorted[place] <= at(model, i):
+            place += 1
+        sorted.insert(place, at(model, i))
+    return sorted
+
+fn joined(texts: List[String], separator: String) -> String:
+    mut text := ""
+    for each, i in texts:
+        if i > 0:
+            text = text + separator
+        text = text + each
+    return text
+
+mut state := 1
+
+fn random(limit: Int) -> Int:
+    state = (state * 48271) % 2147483647
+    return state % limit
+
+fn fail_at(step: Int, what: String):
+    print("step {step}: {what} differs")
+    exit(1)
+
+fn main():
+    separators := ["", ",", ", ", " and then "]
+    mut list: List[String] := []
+    mut numbers: List[Int] := []
+    model := Model({}, 0)
+    mut sizes := 0
+    for step in 0..30000:
+        # short lists have more of the ends
+        most := if step % 1000 < 900: 6 else: 60
+        text := (random(2000) - 1000).to_string() + "x".repeat(random(3) * 9)
+        number := random(1000000) - 500000
+        kind := random(16)
+        if kind < 5 and model.len < most:
+            list.push(text)
+            insert(model, model.len, text)
+            numbers.push(number)
+        elif kind < 7 and model.len < most:
+            index := random(model.len + 1)
+            list.insert(index, text)
+            insert(model, index, text)
+            numbers.insert(index, number)
+        elif kind == 7 and model.len > 0:
+            index := random(model.len)
+            list.remove(index)
+            remove(model, index)
+            numbers.remove(index)
+        elif kind == 8:
+            last := list.pop()
+            if last.unwrap_or("?") != at(model, model.len - 1):
+                fail_at(step, "pop")
+            if model.len > 0:
+                remove(model, model.len - 1)
+            numbers.pop()
+        elif kind == 9 and model.len > 0:
+            index := random(model.len)
+            list[index] = text
+            model.items[index] = text
+            numbers[index] = number
+        elif kind == 10:
+            list.reverse()
+            turned := texts_of(model, 0, model.len)
+            for i in 0..model.len:
+                model.items[i] = turned[model.len - 1 - i]
+            numbers.reverse()
+        elif kind == 11 and model.len < most:
+            first := random(model.len + 1)
+            part := list.slice(first, first + random(4))
+            list.extend(part)
+            for each in part:
+                insert(model, model.len, each)
+            numbers.extend(numbers.slice(first, first + part.len()))
+        elif kind == 12:
+            if random(9) == 0:
+                list.clear()
+                model.items.clear()
+                model.len = 0
+                numbers.clear()
+        elif kind == 13:
+            # what the list had before stays the same
+            before := list
+            list = list.copy()
+            before.push("extra")
+            numbers = numbers.copy()
+        elif kind == 14:
+            sorted := sorted_texts(model)
+            if not lists_equal(list.sort(), sorted):
+                fail_at(step, "sort")
+            ascending := numbers.sort()
+            for i in 1..ascending.len():
+                if ascending[i - 1] > ascending[i]:
+                    fail_at(step, "sort of the numbers")
+        else:
+            separator := separators[random(4)]
+            if list.join(separator) != joined(texts_of(model, 0, model.len), separator):
+                fail_at(step, "join")
+            if numbers.join(separator) != joined(numbers.map(fn(n: Int) => n.to_string()), separator):
+                fail_at(step, "join of the numbers")
+        first := random(model.len + 3) - 1
+        end := random(model.len + 3) - 1
+        part := list.slice(first, end)
+        from_model := texts_of(model, max(first, 0), min(end, model.len))
+        if not lists_equal(part, from_model) or list.len() != model.len or numbers.len() != model.len:
+            fail_at(step, "slice")
+        if not lists_equal(list, texts_of(model, 0, model.len)):
+            fail_at(step, "list")
+        if model.len > 0 and lists_equal(list, texts_of(model, 0, model.len - 1)):
+            fail_at(step, "a shorter list is equal, so equality")
+        sizes += model.len
+    print("30000 steps, {sizes} elements")

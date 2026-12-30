@@ -844,12 +844,32 @@ A value may cross only when nothing else holds what it holds:
   or `ch.send` while the local stays reachable is refused as well. A copy is
   fresh as far as it copies: `.copy()` (or `copy_list`) of a `List[Int]` is
   fresh, while a copy of a `List[List[Int]]` shares the inner lists.
+- A function that stores a value in an argument and also returns it returns a
+  part of that argument. If `shelf.get(name)` makes a list, stores it in `shelf`
+  and returns it, then `rows := shelf.get(name)` followed by `spawn count(rows)`
+  is refused as long as the scope uses `shelf`. The same applies to a value that
+  the function stores in two arguments, and to a value that a closure in the
+  argument uses. Hand over a copy.
+- `map`, `filter` and `reduce` pass each element to the function they get. If
+  `start` spawns a task with its parameter, `lists.map(start)` hands over every
+  list in `lists`. The scope can't use `lists` after that, and no list can be in
+  it twice. The function for `filter` can't hand over an element, because the
+  result still has it. What `map` returns is fresh if its function returns a
+  fresh value. So `lists.map(fn(rows: List[Int]) => rows.copy()).map(start)` is
+  accepted while the scope still uses `lists`.
 - A local is moved when the scope does not use it again and nothing else
   holds it: no other local, field or closure, and no loop or closure around
   the handoff that the local was declared outside of, since that hands the
   same buffer over once per pass. A use in another branch of the same `if` or
   `match`, or after a `return` that follows the handoff, does not count; a
   use in a closure, a `defer` or an `errdefer` does, wherever it is written.
+- A closure that a function returns holds what the function captured in it. After
+  `size := sizer(rows)`, where `sizer` returns `fn() => rows.len()`, each later use
+  of `size` counts as a use of `rows`. So does the end of the scope if a value that
+  only the closure still has uses `rows` in its `drop`. A closure that isn't used
+  after the handoff doesn't count, and neither does one that captured a copy or
+  `n := rows.len()`. If a function stores the closure in a `threadlocal`, `rows`
+  can't cross at all.
 - A parameter can be moved the same way. The function then keeps what it is
   handed, and each call to it is judged as a handoff of its argument.
 - A part of a value can't cross by itself if the value's `drop` uses it. That
@@ -876,12 +896,18 @@ A value may cross only when nothing else holds what it holds:
   that something else has, as in `part = out[0]`, isn't new.
 
 A spawn evaluates its arguments on the new task, so an argument that reads a
-local, such as `spawn total(copy_list(xs))`, reads `xs` there while this
-scope may change it. It is refused unless the local is moved or nothing
-changes it (in-place builtins such as `sha256_blocks` and `sha512_blocks` count
-as mutations of their first `List[Int]` argument); make the copy before the
-spawn and hand over the copy. A field path or an element (`acct.inbox`,
-`xs[0]`) is judged by its type, since the value that holds it still does.
+local, such as `spawn total(copy_list(xs))`, reads `xs` there. That is refused
+if this scope changes `xs` as well, or gives it to somebody who can: it returns
+`xs`, sends it or stores it under a lock. In-place builtins such as
+`sha256_blocks` and `sha512_blocks` change their first `List[Int]` argument.
+Make the copy before the spawn and hand over the copy, or move `xs`.
+
+A closure that an argument calls or passes on, as in `spawn show(f())`, runs on
+the new task as well, so it can only capture what a spawned closure can. Call it
+before the spawn and hand over the result.
+
+A field path or an element (`acct.inbox`, `xs[0]`) is judged by its type, since
+the value that holds it still does.
 
 An interface value can hold any type that implements its interface, so a held
 one is refused when any implementing type reaches a collection outside a
@@ -910,7 +936,7 @@ error[E248]: a spawned task cannot take this value: it shares a buffer with 'dat
 error[E248]: a spawned task evaluates the call itself, so this part of it reads a buffer it shares with 'xs', which this scope uses again, while this scope may still change it
   10 |     t := spawn total(copy_list(xs))
                                      ^
-  fix: compute the value before the spawn and hand over the result, or move a local the scope does not use again
+  fix: compute the argument before the spawn, such as `n := rows.len()` and then `spawn show(n)`, or move a local the scope does not use again
 ```
 
 A module global is refused too, and the message names it. The whole program
@@ -1439,11 +1465,12 @@ Each of these keeps a handle to the buffer after the lock is released. A
 closure with a name may capture one if the block does nothing with the closure
 but call it, and it returns a number, a `Bool`, a `String` or nothing.
 
-A closure that a function makes is judged the same way when it leaves the block. With
-`fn sizer(rows: List[String]) -> fn() -> Int`, `return sizer(self.items)` is refused if the
-closure uses `rows`. It is accepted if the closure uses only `n := rows.len()`, and so is
-`return sizer(self.items.copy())`. A closure that is stored in a guarded value may leave the
-block, alone or in a copy of the struct around it. What it captures is judged where it is stored.
+A closure that a function makes is judged the same way when it leaves the block, or when a
+`threadlocal` gets it. With `fn sizer(rows: List[String]) -> fn() -> Int`,
+`return sizer(self.items)` is refused if the closure uses `rows`. It is accepted if the closure
+uses only `n := rows.len()`, and so is `return sizer(self.items.copy())`. A closure that is stored
+in a guarded value may leave the block, alone or in a copy of the struct around it. What it
+captures is judged where it is stored.
 
 It also may not be stored into a container that outlives the block. That is
 a list, map, set or struct reached through a local declared outside the

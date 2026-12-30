@@ -100,11 +100,11 @@ pub unsafe extern "C" fn pith_fmt_float(n: f64, precision: i64) -> *mut i8 {
 /// Get command-line arguments as a Pith list of C string pointers.
 #[no_mangle]
 pub unsafe extern "C" fn pith_args() -> crate::collections::list::PithList {
-    use crate::collections::list::{pith_list_new, pith_list_push_value};
+    use crate::collections::list::{pith_list_new_cstr, pith_list_push_value};
     use std::env;
 
     // SAFETY: Allocates a fresh string-tagged list.
-    let list = unsafe { pith_list_new(8, 1) };
+    let list = unsafe { pith_list_new_cstr() };
 
     for arg in env::args_os() {
         let lossy = arg.to_string_lossy();

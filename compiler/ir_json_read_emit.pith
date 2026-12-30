@@ -303,6 +303,7 @@ impl Reader:
     fn read_string():
         plain_l := ir_label()
         marked_l := ir_label()
+        invalid_l := ir_label()
         done_l := ir_label()
         self.check(ir_op_word("eq", self.byte(), 34), self.refuse)
         self.scan_string()
@@ -316,10 +317,13 @@ impl Reader:
         ir_jump(done_l)
         ir_emit_cold_label(marked_l)
         text := self.marked_text(first, end)
-        ir_store_var(self.value, text)
         length := ir_reg()
         ir_emit_call1(length, "pith_cstring_len", "int", text)
-        ir_branch(ir_op_word("eq", length, 0), self.refuse, done_l)
+        ir_store_var(self.value, text)
+        ir_branch(ir_op_word("eq", length, 0), invalid_l, done_l)
+        ir_emit_cold_label(invalid_l)
+        ir_rc_release_reg(text, "string")
+        ir_jump(self.refuse)
         ir_emit_label(done_l)
         ir_store_var(self.pos, ir_op_word("add", ir_load_var(self.scan), 1))
 
@@ -617,7 +621,6 @@ impl Reader:
         ir_emit("ret {ir_load_var(self.pos)}")
         ir_emit_cold_label(self.refuse)
         ir_emit("ret {ir_word(-1)}")
-        ir_emit("endfunc")
 
 # the kind of a value that a list, map or optional owns, or "" for one that is a word.
 fn value_kind(info: TypeInfo) -> String:
@@ -681,7 +684,8 @@ fn new_reader() -> Reader:
     r.refuse = ir_label()
     zero := ir_word(0)
     for name in [r.pos, r.scan, r.marks, r.value, r.negative, r.slot, r.guess, r.key, r.key_end, r.key_marks]:
-        ir_var_types.insert(name, "int")
+        # the value can be a number or a string
+        ir_var_types.insert(name, if name == r.value: "unknown" else: "int")
         ir_store_var(name, zero)
     ir_store_var(r.pos, ir_load_var("pos"))
     return r
@@ -852,4 +856,3 @@ pub fn ir_emit_decode_body(tid: Int):
         ir_emit_cold_label(refused_l)
         ir_emit_call1(ir_reg(), "pith_struct_release", "void", made)
     ir_emit_return_call(ir_queue_specialization(ir_std_json("read_nodes"), [tid], "tuple"), 1, " {input}")
-    ir_emit("endfunc")

@@ -796,26 +796,6 @@ fn cstring_and_list_buf_pools_recycle_and_scrub_magic() {
 }
 
 #[test]
-fn pith_display_list_does_not_panic_on_nan_floats() {
-    use crate::collections::list::{
-        pith_list_new_default, pith_list_push_value, pith_list_release_handle,
-    };
-    use crate::runtime_core::primitives::pith_display_list;
-    unsafe {
-        let l = pith_list_new_default();
-        pith_list_push_value(l, f64::NAN.to_bits() as i64);
-        pith_list_push_value(l, 1.5f64.to_bits() as i64);
-        pith_list_push_value(l, (-f64::NAN).to_bits() as i64);
-        pith_list_push_value(l, (-2.5f64).to_bits() as i64);
-        // elem_kind 1 = Float, sorted = 1
-        let displayed = pith_display_list(l.ptr as i64, 1, 1);
-        assert!(!displayed.is_null());
-        pith_cstring_release(displayed);
-        pith_list_release_handle(l.ptr as i64);
-    }
-}
-
-#[test]
 fn struct_header_validation_rejects_null_page_aligned_integers() {
     unsafe {
         for ptr in [0i64, 8, 16, 32, 64, 512, 4088] {

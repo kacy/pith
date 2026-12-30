@@ -137,17 +137,17 @@ pub unsafe extern "C" fn pith_bytes_scan_json_structural(handle: i64, start: i64
     let result = unsafe {
         with_bytes(handle, |data| {
             with_list_mut_handle(out_list, |list| {
-                if list.type_tag != ListTypeTag::Primitive || !list.uses_value_storage() {
+                if list.type_tag != ListTypeTag::Primitive {
                     return None;
                 }
                 let start = start.clamp(0, data.len() as i64) as usize;
                 let end = end.clamp(start as i64, data.len() as i64) as usize;
-                list.values8.clear();
-                let done = list.values8.with_vec(|places| scan(data, start, end, places));
+                list.values.clear();
+                let done = list.values.with_vec(|places| scan(data, start, end, places));
                 if done.is_err() {
-                    list.values8.clear();
+                    list.values.clear();
                 }
-                Some(done.map(|()| list.values8.len() as i64))
+                Some(done.map(|()| list.values.len() as i64))
             })
         })
     };

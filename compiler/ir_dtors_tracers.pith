@@ -1,10 +1,10 @@
 # ir_dtors_tracers.pith: destructors, cycle-collector tracers, share barriers,
-# cascade/unshare/kinded-release helpers, and boxed-enum equality emitters.
+# cascade/unshare helpers, and boxed-enum equality emitters.
 #
 # owns every synthesized runtime memory-management function emitted per module:
 # struct/enum/optional/tuple destructors and tracer twins, generic per-instance
 # destructors and tracers, share barriers (`pith_share` / `pith_share_into`),
-# result cascade/unshare helpers, kinded-local release dispatch, and the module's
+# result cascade/unshare helpers, and the module's
 # `__cc_register_tracers_mN` startup registration table.
 
 from checker import c_get_expr_type, c_result_widening_target, has_generic_declaration, struct_instance_base_name
@@ -12,9 +12,9 @@ from types import array_field_word, get_type_info, get_type_name, is_array_type,
 from pith_builtins import TABLE_TRACE
 from ir_count_marks import ir_emit_drop_mark
 from ir_builder import ir_emit, ir_label, ir_reg
-from ir_state import ir_boxed_enums, ir_current_module_has_global_inits, ir_current_module_path, ir_enum_payload_kinds, ir_enum_variant_lists, ir_generic_enum_dtor_base, ir_generic_enum_dtor_kinds, ir_generic_enum_eq_tids, ir_generic_struct_dtor_base, ir_generic_struct_dtor_drop, ir_generic_struct_dtor_kinds, ir_is_decl_tparam, ir_kinded_release_used, ir_local_sym, ir_module_count, ir_optional_tuple_dtor_needed, ir_result_arg_release_sigs, ir_result_unshare_sigs, startup_init_calls, ir_startup_tracer_funcs, ir_struct_field_index_lookup, ir_struct_names, ir_tracer_memo, ir_tuple_cascade_sigs, ir_tuple_dtor_sigs, ir_tuple_stack_cascade_sigs, ir_used_enum_eqs, ir_used_opt_dtors, ir_used_struct_dtors
+from ir_state import ir_boxed_enums, ir_current_module_has_global_inits, ir_current_module_path, ir_enum_payload_kinds, ir_enum_variant_lists, ir_generic_enum_dtor_base, ir_generic_enum_dtor_kinds, ir_generic_enum_eq_tids, ir_generic_struct_dtor_base, ir_generic_struct_dtor_drop, ir_generic_struct_dtor_kinds, ir_is_decl_tparam, ir_local_sym, ir_module_count, ir_optional_tuple_dtor_needed, ir_result_arg_release_sigs, ir_result_unshare_sigs, startup_init_calls, ir_startup_tracer_funcs, ir_struct_field_index_lookup, ir_struct_names, ir_tracer_memo, ir_tuple_cascade_sigs, ir_tuple_dtor_sigs, ir_tuple_stack_cascade_sigs, ir_used_enum_eqs, ir_used_opt_dtors, ir_used_struct_dtors
 from ir_types import ir_declared_rc_field_kind, ir_drop_runs_code, ir_enum_needs_dtor, ir_lookup_specialized_method, ir_rc_field_kind, ir_rc_kind, ir_struct_base_name, ir_struct_drop_symbol, ir_struct_field_count, ir_struct_field_name_at, ir_struct_field_tid, ir_struct_field_type_name, ir_struct_is_map, ir_struct_needs_dtor, ir_type_from_tid
-from ir_primitives import ir_emit_call0, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_label, ir_emit_value_eq_for_tid, ir_kind_is_struct_header, ir_kinded_code_count, ir_kinded_code_kind, ir_rc_release_reg, ir_rc_retain_reg, ir_rc_visit_reg, ir_result_field_kind
+from ir_primitives import ir_emit_call0, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_label, ir_emit_value_eq_for_tid, ir_kind_is_struct_header, ir_rc_release_reg, ir_rc_retain_reg, ir_rc_visit_reg, ir_result_field_kind
 from ir_match_emit import ir_payload_kind_is_unresolved, ir_resolved_variant_kinds_for_tid
 from ir_type_infer import ir_ctor_field_count, ir_ctor_field_name_at, ir_ctor_field_type_name, ir_infer_type, ir_struct_field_is_weak, ir_tuple_dtor_code_kind, ir_tuple_dtor_name, ir_tuple_dtor_signature, ir_tuple_sig_has_rc, ir_tuple_tracer_name
 from ir_storage_emit import ir_copy_array, ir_element_tag_code, ir_emit_func_header, ir_emit_zero_ret_endfunc, ir_struct_array
@@ -112,14 +112,9 @@ pub fn ir_emit_share_expr(r: Int, expr_idx: Int):
     if tid >= 0 and get_type_info(tid).kind == "function":
         ir_emit_share_reg(r, "closure")
         return
-    # the checked type first: the syntactic guess reads an empty `{}` as a
-    # map whatever it was assigned to, and marking a set as a map reads past it
-    if tid >= 0:
-        checked := ir_rc_kind(ir_type_from_tid(tid))
-        if checked.len() > 0:
-            ir_emit_share_reg(r, checked)
-            return
-    ir_emit_share_reg(r, ir_rc_kind(ir_infer_type(expr_idx)))
+    # the checked type: the syntactic guess reads an empty `{}` as a map
+    # whatever it was assigned to, and marking a set as a map reads past it
+    ir_emit_share_reg(r, ir_rc_kind(ir_type_from_tid(tid)))
 
 # mark a value of rc kind `kind` shared; strings, bytes and plain values hold
 # no struct, so they need nothing
@@ -241,7 +236,7 @@ fn ir_struct_needs_tracer(raw_name: String) -> Bool:
         ir_tracer_memo.insert(sname, 1)
     return needs
 
-# --- tuple/result cascade, unshare, and kinded-release helpers -------------
+# --- tuple/result cascade and unshare helpers ------------------------------
 
 # emit the branch releasing the live payload slot (8 on ok, 16 on err) of a
 # result box `pr`, zeroing that slot, and jumping to `rel_l`.
@@ -339,49 +334,6 @@ fn ir_emit_tuple_cascade_helper(sig: String, on_stack: Bool):
     ir_emit_label(rel_l)
     if not on_stack:
         ir_emit_call1(ir_reg(), "pith_struct_release", "void", pr)
-    ir_emit("jmp " + done_l)
-    ir_emit_label(done_l)
-    ir_emit_zero_ret_endfunc()
-
-# the module's release dispatch for kinded locals (ir_kinded_rc_binds): drop
-# one count on the value in `p` under the rc kind code in `k`
-# (ir_kinded_code), or nothing for code 0 or a zero value.
-pub fn ir_emit_kinded_release_helper():
-    if not ir_kinded_release_used:
-        return
-    ir_emit_func_header(ir_local_sym("__kinded_release_m" + ir_module_count.to_string()), 2, "void")
-    ir_emit("param p")
-    ir_emit("param k")
-    pr := ir_reg()
-    ir_emit("load {pr} p")
-    kr := ir_reg()
-    ir_emit("load {kr} k")
-    zero_r := ir_reg()
-    ir_emit("iconst {zero_r} 0")
-    live_r := ir_reg()
-    ir_emit("neq {live_r} {pr} {zero_r}")
-    live_l := ir_label()
-    done_l := ir_label()
-    ir_emit("brif {live_r} {live_l} {done_l}")
-    ir_emit_label(live_l)
-    mut code := 1
-    while code < ir_kinded_code_count():
-        kind := ir_kinded_code_kind(code)
-        if kind.len() == 0:
-            code += 1
-            continue
-        code_r := ir_reg()
-        ir_emit("iconst {code_r} {code}")
-        hit_r := ir_reg()
-        ir_emit("eq {hit_r} {kr} {code_r}")
-        hit_l := ir_label()
-        next_l := ir_label()
-        ir_emit("brif {hit_r} {hit_l} {next_l}")
-        ir_emit_label(hit_l)
-        ir_rc_release_reg(pr, kind)
-        ir_emit("jmp " + done_l)
-        ir_emit_label(next_l)
-        code += 1
     ir_emit("jmp " + done_l)
     ir_emit_label(done_l)
     ir_emit_zero_ret_endfunc()

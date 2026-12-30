@@ -40,7 +40,7 @@ pub const BYTES_HANDLE_ALIGN: i64 = std::mem::align_of::<PithBytes>() as i64;
 const BYTES_RC_HOOKS: u8 = crate::switches::PERF_STATS | crate::switches::QUARANTINE;
 
 // SAFETY: `magic` is a `u32` field inside `PithBytes` scrubbed to 0 before free.
-unsafe impl crate::handle_registry::MagicHandle for PithBytes {
+unsafe impl crate::handle::MagicHandle for PithBytes {
     const MAGIC: u32 = BYTES_MAGIC;
     #[inline(always)]
     fn magic_ptr(ptr: *const Self) -> *const u32 {
@@ -60,7 +60,7 @@ unsafe fn with_bytes_obj_mode<const REPORT: bool, R>(
 ) -> Option<R> {
     // SAFETY: Preconditions forwarded from caller.
     unsafe {
-        crate::handle_registry::with_handle_ref_mode::<PithBytes, REPORT, R>(
+        crate::handle::with_handle_ref_mode::<PithBytes, REPORT, R>(
             handle as *const (),
             op,
             f,

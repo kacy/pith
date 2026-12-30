@@ -345,7 +345,6 @@ impl IntRange {
 pub(crate) const LENGTH_CALLS: &[&str] = &[
     "pith_cstring_len",
     "pith_list_len",
-    "pith_auto_len",
     "bytes_len",
 ];
 
@@ -786,7 +785,7 @@ mod tests {
             store d 6
             call 7 pith_list_len int 1 0
             store e 7
-            call 8 pith_auto_len int 1 0
+            call 8 count_things int 1 0
             store f 8
             iconst 9 2
             store __g_total 9
@@ -880,7 +879,7 @@ mod tests {
             &tokenized,
             &params,
             |name| name.starts_with("__g_"),
-            |name| name == "pith_auto_len",
+            |name| name == "count_things",
         )
     }
 

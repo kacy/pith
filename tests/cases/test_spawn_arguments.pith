@@ -1,0 +1,37 @@
+# the arguments of a `spawn` are worked out on the new task. a closure in one can run there if it has
+# nothing that another task changes. what a closure gives can be worked out before that.
+struct Server:
+    handler: fn() -> Int
+    port: Int
+
+fn show(n: Int) -> Int:
+    return n
+
+fn apply(f: fn() -> Int) -> Int:
+    return f()
+
+fn three() -> Int:
+    return 3
+
+fn main():
+    rows := [1, 2, 3]
+    size := fn() => rows.len()
+    n := size()
+    before := spawn show(n)
+    rows.push(4)
+    print("before {await before}")
+
+    k := 5
+    more := fn() => k + 1
+    print("a number {await spawn show(more())}")
+    print("passed on {await spawn show(apply(more))}")
+    print("a function {await spawn show(apply(three))}")
+    print("written there {await spawn show(apply(fn() => k * 2))}")
+    print("new list {await spawn show([1, 2].map(fn(x: Int) => x * k).len())}")
+
+    # the closure isn't used on the new task, only what is beside it
+    server := Server(size, 80)
+    print("field {await spawn show(server.port + 1)}")
+    hooks := [size, size]
+    print("number of closures {await spawn show(hooks.len())}")
+    print("handler {(server.handler)()} {(hooks[1])()}")

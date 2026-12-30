@@ -20,6 +20,7 @@ from ir_common import ir_base_decl_name
 from ir_builder import ir_emit, ir_reg, ir_str, ir_label, ir_new_temp_name
 from ir_state import ir_active_generic_module_path, ir_assigned_field_names, ir_current_source_file, ir_result_reg_funcs, ir_var_types
 from ir_types import ir_type_from_tid, ir_rc_kind, ir_struct_field_default_node
+from ir_count_marks import ir_emit_count_marks
 from ir_symbols import ir_resolve_generic_module_call_name
 from ir_type_infer import ir_queue_specialization
 from ir_primitives import ir_emit_call1, ir_emit_call3, ir_emit_call_text, ir_emit_cold_label, ir_emit_label, ir_emit_optional_none_value, ir_emit_optional_of, ir_emit_registered_rcall_pair, ir_emit_result_flag_field, ir_emit_return_call, ir_emit_return_err, ir_emit_return_ok, ir_emit_struct_attach_dtor, ir_emit_struct_shell, ir_rc_release_reg, ir_rc_retain_reg
@@ -57,6 +58,8 @@ pub fn ir_emit_decoder_body(decl_idx: Int, tid: Int) -> Bool:
         "read_array" => ir_emit_read_array_body(tid)
         "read_members" => ir_emit_read_members_body(tid)
         _ => return false
+    ir_emit_count_marks()
+    ir_emit("endfunc")
     return true
 
 # the parameters of a function, as the arguments of a call.
@@ -95,7 +98,6 @@ fn value_function(group: String, tid: Int, returns: String) -> String:
 fn ir_emit_node_value_body(decl_idx: Int, tid: Int):
     arguments := own_arguments(decl_idx)
     ir_emit_return_call(value_function("node", tid, "tuple"), arguments.count, arguments.text)
-    ir_emit("endfunc")
 
 # the body of decode_fields[T]. a field's value goes into the struct as soon as it is read,
 # because one register for each field made the stack frame of a wide struct so large
@@ -106,7 +108,7 @@ fn ir_emit_decode_fields_body(decl_idx: Int, tid: Int):
     info := get_type_info(tid)
     source := own_arguments(decl_idx)
     error_name := ir_new_temp_name("decode_error")
-    ir_var_types.insert(error_name, "int")
+    ir_var_types.insert(error_name, "unknown")
     failed_l := ir_label()
     made := ir_emit_struct_shell(info.name, info.fields.len())
     for name, i in info.fields:
@@ -118,17 +120,17 @@ fn ir_emit_decode_fields_body(decl_idx: Int, tid: Int):
     ir_emit_return_ok(made)
     if not info.fields.is_empty():
         ir_emit_cold_label(failed_l)
-        for name, i in info.fields:
+        # nothing can fail after the last field
+        for i in 0..info.fields.len() - 1:
             kind := ir_rc_kind(ir_type_from_tid(info.field_types[i]))
             if kind != "":
                 value := ir_reg()
-                ir_emit("field {value} {made} {i * 8} {kind} {name}")
+                ir_emit("field {value} {made} {i * 8} {kind} {info.fields[i]}")
                 ir_rc_release_reg(value, kind)
         ir_emit_call1(ir_reg(), "pith_struct_release", "void", made)
         error := ir_reg()
         ir_emit("load {error} {error_name}")
         ir_emit_return_err(error)
-    ir_emit("endfunc")
 
 # read one field. without a value, a field with a default gets that, and one of an optional
 # type gets `none`.
@@ -192,7 +194,6 @@ fn ir_emit_call_or_fail(function: String, arguments: Arguments, kind: String, er
 fn ir_emit_put_value_body(decl_idx: Int, tid: Int):
     arguments := own_arguments(decl_idx)
     ir_emit("ret {ir_emit_put(tid, arguments)}")
-    ir_emit("endfunc")
 
 # write a value, and return whether that worked.
 fn ir_emit_put(tid: Int, arguments: Arguments) -> Int:
@@ -254,7 +255,6 @@ fn ir_emit_put_struct_body(tid: Int):
     ir_emit("ret {ir_word(1)}")
     ir_emit_cold_label(deep_l)
     ir_emit("ret {ir_word(0)}")
-    ir_emit("endfunc")
 
 # write a string with up to eight bytes of the constants on both sides in the same call.
 # the rest of the one after it is what this returns.

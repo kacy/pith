@@ -158,7 +158,7 @@ pub(super) fn closure_pool_return(ptr: *mut u8) -> bool {
     .unwrap_or(false)
 }
 
-// Recycled `ListImpl` shells (96 bytes each). Short-lived lists (e.g., JSON
+// Recycled `ListImpl` shells (40 bytes each). Short-lived lists (e.g., JSON
 // object/array walks) allocate and drop shells constantly; keeping a dedicated
 // fixed-size pool mirrors closures and honours `PITH_STRUCT_FREELIST=0`.
 pub(super) const LIST_POOL_CAP: usize = 512;
@@ -182,7 +182,7 @@ const CENTRAL_CSTRING_MAX_BATCHES: usize = 16;
 static CENTRAL_CSTRINGS: [CentralBatches; CSTRING_POOL_CLASSES] =
     [const { CentralBatches::new() }; CSTRING_POOL_CLASSES];
 
-// Recycled small backing `Vec<i64>` buffers for 8-byte lists (`cap` in 8..=64).
+// Recycled small backing `Vec<i64>` buffers for lists (`cap` in 8..=64).
 // Every buffer stored here has `len == 0` and `capacity >= 8`, so `pith_list_of`
 // (at most 8 elements) and a fresh list's first push pop in O(1) without malloc.
 const LIST_BUF_POOL_CAP: usize = 64;

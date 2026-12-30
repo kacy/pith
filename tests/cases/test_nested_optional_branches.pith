@@ -1,0 +1,148 @@
+# where a `(T?)?` is wanted, a `none` in a branch is the empty one of that type, as `return none`
+# is. a `none` where only a `T?` is known, as in `z := if c: x else: none`, is the empty `T?`.
+
+struct Holder:
+    kept: (Int?)?
+
+struct Slot[T]:
+    kept: T?
+
+fn load(x: Int?, ok: Bool) -> (Int?)!:
+    if ok:
+        return x
+    fail "nothing to load"
+
+fn same(x: (Int?)?) -> (Int?)?:
+    return x
+
+# the forms that hold `x` where `c` is true, and nothing otherwise
+fn returned(x: Int?, c: Bool, form: Int) -> (Int?)?:
+    if form == 0:
+        return if c: x else: none
+    if form == 1:
+        return if not c: none else: x
+    if form == 2:
+        return if c: (if c: x else: none) else: (if c: x else: none)
+    if form == 3:
+        return if let y = (if c: [x] else: []).first(): y else: none
+    if form == 4:
+        return match c:
+            true => x
+            false => none
+    if form == 5:
+        return load(x, c) catch none
+    if form == 6:
+        return load(x, c) catch (if c: x else: none)
+    if form == 7:
+        return if c: load(x, c) catch none else: none
+    f := fn(y: Int?) -> (Int?)? => if c: y else: none
+    return f(x)
+
+fn matched(x: Int?, c: Bool) -> (Int?)?:
+    match c:
+        true => x
+        false => none
+
+fn bound(x: Int?, c: Bool, form: Int) -> (Int?)?:
+    if form == 0:
+        y: (Int?)? := if c: x else: none
+        return y
+    if form == 1:
+        y: (Int?)? := match c:
+            true => x
+            _ => none
+        return y
+    if form == 2:
+        y: (Int?)? := load(x, c) catch none
+        return y
+    if form == 3:
+        mut y: (Int?)? := x
+        y = if c: x else: none
+        return y
+    y: ((Int?)?, Int) := (if c: x else: none, 1)
+    return y.0
+
+fn passed(x: Int?, c: Bool, form: Int) -> (Int?)?:
+    if form == 0:
+        return same(if c: x else: none)
+    if form == 1:
+        return same(load(x, c) catch none)
+    if form == 2:
+        return same(match c:
+            true => x
+            _ => none)
+    if form == 3:
+        return Holder(if c: x else: none).kept
+    if form == 4:
+        return Slot[Int?](load(x, c) catch none).kept
+    if form == 5:
+        xs: List[(Int?)?] := [if c: x else: none]
+        return xs[0]
+    xs: Map[String, (Int?)?] := {"a": if c: x else: none}
+    return xs["a"]
+
+fn received(x: Int?, c: Bool) -> (Int?)?:
+    ch := Channel[Int?](1)
+    if c:
+        ch.send(x)
+    return select:
+        y := ch.recv() => if let z = y: z else: none
+        default => none
+
+# a branch of the type `T` beside one of the type `T?`
+fn beside(x: Int?, y: (Int?)?) -> (Int?)?:
+    return if y == none: x else: y
+
+# the same with a type parameter
+fn when[T](x: T, c: Bool) -> T?:
+    return if c: x else: none
+
+fn matched_when[T](x: T, c: Bool) -> T?:
+    return match c:
+        true => x
+        false => none
+
+fn show(x: (Int?)?) -> String:
+    if let y = x:
+        if let z = y:
+            return "{z}"
+        return "holds none"
+    return "none"
+
+fn show_result(x: (Int!)?) -> String:
+    if let y = x:
+        return if y.is_ok: "{y.ok}" else: y.err
+    return "none"
+
+test "a none in a branch is the outer one":
+    for x in [none, 4]:
+        held := if let y = x: "{y}" else: "holds none"
+        for c in [true, false]:
+            wanted := if c: held else: "none"
+            for form in 0..9:
+                assert_eq("{form} {show(returned(x, c, form))}", "{form} {wanted}")
+            for form in 0..5:
+                assert_eq("{form} {show(bound(x, c, form))}", "{form} {wanted}")
+            for form in 0..7:
+                assert_eq("{form} {show(passed(x, c, form))}", "{form} {wanted}")
+            assert_eq(show(matched(x, c)), wanted)
+            assert_eq(show(received(x, c)), wanted)
+            assert_eq(show(when(x, c)), wanted)
+            assert_eq(show(matched_when(x, c)), wanted)
+        assert_eq(show(beside(x, none)), held)
+        assert_eq(show(beside(none, returned(x, true, 0))), held)
+
+test "literals with an optional or a result beside none":
+    x: Int? := 4
+    empty: Int? := none
+    xs: List[(Int?)?] := [x, none, empty]
+    assert_eq(xs.map(show).join(" "), "4 none holds none")
+    m: Map[String, (Int?)?] := {"a": x, "b": none, "c": empty}
+    assert_eq("{show(m["a"])} {show(m["b"])} {show(m["c"])}", "4 none holds none")
+    one: Map[String, (Int?)?] := {"a": empty}
+    assert_eq(show(one["a"]), "holds none")
+    r: Int! := 5
+    ys := [none, r]
+    assert_eq("{show_result(ys[0])} {show_result(ys[1])}", "none 5")
+    n := {"a": r, "b": none}
+    assert_eq("{show_result(n["a"])} {show_result(n["b"])}", "5 none")

@@ -3873,7 +3873,8 @@ fn literal_element_coerces(value_idx: Int, expected_tid: Int, scope_id: Int) -> 
         inner_type := checked_element_type(value_idx, scope_id)
         if is_error_type(inner_type):
             return false
-        if inner_type == expected_info.inner or types_compatible(inner_type, expected_info.inner):
+        if types_compatible(inner_type, expected_info.inner):
+            note_wrapped_values([value_idx], [inner_type], expected_tid)
             return true
         # the container's type wraps the element; only the conversion is
         # recorded here
@@ -4987,9 +4988,9 @@ fn check_expression_implementation(node_idx: Int, scope_id: Int) -> Int:
                         report_error("E219", "string interpolation requires a stringifiable value, got " + type_text(expr_tid))
         return tid_string
     if node.kind == "if_expr":
-        return check_if_expression(node, scope_id)
+        return check_if_expression(node_idx, node, scope_id)
     if node.kind == "if_let_expr":
-        return check_if_let_expression(node, scope_id)
+        return check_if_let_expression(node_idx, node, scope_id)
     if node.kind == "call":
         call_tid := check_function_call(node, scope_id)
         check_holding_call(node_idx, node, scope_id)
@@ -5009,13 +5010,13 @@ fn check_expression_implementation(node_idx: Int, scope_id: Int) -> Int:
     if node.kind == "try":
         return check_try_expression(node, scope_id)
     if node.kind == "catch_expr":
-        return check_catch_expression(node, scope_id)
+        return check_catch_expression(node_idx, node, scope_id)
     if node.kind == "catch_block":
         return check_catch_block(node, scope_id)
     if node.kind == "caught_error":
         return caught_error_type
     if node.kind == "select_expr":
-        return check_select_expression(node, scope_id)
+        return check_select_expression(node_idx, node, scope_id)
     if node.kind == "match_expr":
         return check_match_expression(node_idx, scope_id)
     if node.kind == "lambda":
@@ -9289,7 +9290,7 @@ fn check_try_expression(node: Node, scope_id: Int) -> Int:
         report_error_with_fix("E224", "try (!) requires a result type, got " + type_text(inner), "wrap the producer return in T! so ! can propagate the error")
     return TID_ERR
 
-fn check_catch_expression(node: Node, scope_id: Int) -> Int:
+fn check_catch_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
     if node.children.len() < 2:
         return TID_ERR
     result_type := c_check_expr(node.children[0], scope_id)
@@ -9299,8 +9300,15 @@ fn check_catch_expression(node: Node, scope_id: Int) -> Int:
     if result_info.kind != "result":
         report_error("E224", "catch requires a result type, got " + type_text(result_type))
         return TID_ERR
-    note_literal_target(node.children[1], result_info.inner)
+    fallback_kind := node_kind(node.children[1])
+    has_branches := fallback_kind == "catch_expr" or not branch_values(node.children[1]).is_empty()
+    # a `none` as the fallback, or in a branch of it, is the one of a deeper optional that is
+    # wanted here, as in branches_in_target
+    deeper := deeper_optional_target(node_idx, result_info.inner)
+    note_literal_target(node.children[1], if deeper >= 0 and has_branches: deeper else: result_info.inner)
     fallback_type := c_check_expr(node.children[1], scope_id)
+    if deeper >= 0 and (is_none_type(fallback_type) or (has_branches and types_structurally_equal(fallback_type, deeper))):
+        return deeper
     reject_untyped_collection(node.children[1], fallback_type, result_info.inner, scope_id, "E200", "")
     if is_error_type(fallback_type):
         return TID_ERR
@@ -9341,7 +9349,7 @@ fn check_catch_block(node: Node, scope_id: Int) -> Int:
         return TID_ERR
     return result_info.inner
 
-fn check_select_expression(node: Node, scope_id: Int) -> Int:
+fn check_select_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
     if node.children.len() == 0:
         report_error("E232", "select requires at least one arm")
         return TID_ERR
@@ -9376,6 +9384,7 @@ fn check_select_expression(node: Node, scope_id: Int) -> Int:
                         result_type = unified
     if result_type == TID_DIVERGE:
         result_type = TID_VOID
+    result_type = branches_in_target(node_idx, branch_types, result_type)
     settle_branches(branch_exprs, branch_types, result_type, scope_id)
     return result_type
 
@@ -9442,6 +9451,32 @@ fn optional_over(tid: Int) -> Int:
         return tid
     return add_type_info(ti_optional(tid))
 
+# the type `T?` that is wanted at `node_idx`, for a value of the type `tid` that is its T and
+# an optional too, or -1
+fn deeper_optional_target(node_idx: Int, tid: Int) -> Int:
+    mut target := literal_targets.get_default(node_idx, -1)
+    if target >= 0 and get_type_info(target).kind == "result":
+        target = get_type_info(target).inner
+    if target < 0 or get_type_info(target).kind != "optional":
+        return -1
+    inner := get_type_info(target).inner
+    if inner < 0 or get_type_info(inner).kind != "optional" or not types_structurally_equal(tid, inner):
+        return -1
+    return target
+
+# the type of the expression at `node_idx` whose branches settled on `result_type`. a `none`
+# in a branch means what `return none` means in its place: where an `Int??` is wanted, a `none`
+# beside an `x: Int?` is the empty `Int??`, and not an `x` without a value.
+fn branches_in_target(node_idx: Int, types: List[Int], result_type: Int) -> Int:
+    target := deeper_optional_target(node_idx, result_type)
+    if target < 0 or types.filter(is_none_type).is_empty():
+        return result_type
+    inner := get_type_info(target).inner
+    for t in types:
+        if t != TID_DIVERGE and not types_structurally_equal(t, inner):
+            return result_type
+    return target
+
 # once the branches of one expression settle on an optional, each branch that
 # produced a plain value is recorded as widening into it — the same record a
 # call argument uses (optional_widened_arguments) — so the emitter builds the
@@ -9458,12 +9493,18 @@ fn settle_branches(exprs: List[Int], types: List[Int], result_type: Int, scope_i
             if not reject_untyped_collection(e, types[i], result_type, scope_id, "E225", "branch "):
                 settle_empty_value(e, result_type, scope_id)
                 types[i] = c_get_expr_type(e)
+    note_wrapped_values(exprs, types, result_type)
+
+# record the values that have to be wrapped to have the type `result_type`, which can be an
+# optional
+fn note_wrapped_values(exprs: List[Int], types: List[Int], result_type: Int):
     if get_type_info(result_type).kind != "optional":
         return
     for e, i in exprs:
         t := types[i]
         if e >= 0 and t >= 0 and is_error_type(t) == false and is_none_type(t) == false and t != TID_VOID:
-            if get_type_info(t).kind != "optional":
+            # the plain value can be an optional too: a `T` beside a `T?`, where T is `Int?`
+            if not types_structurally_equal(t, result_type):
                 optional_widened_arguments.insert(e, true)
 
 fn check_select_arm(arm_idx: Int, arm: Node, scope_id: Int) -> Int:
@@ -9575,7 +9616,7 @@ fn merge_if_expr_branch_type(result_type: Int, etype: Int) -> Int:
         return result_type
     return unified
 
-fn check_if_expr_tail(node: Node, start_idx: Int, init_result: Int, branch_exprs: List[Int], branch_types: List[Int], scope_id: Int) -> Int:
+fn check_if_expr_tail(node_idx: Int, node: Node, start_idx: Int, init_result: Int, branch_exprs: List[Int], branch_types: List[Int], scope_id: Int) -> Int:
     mut result_type := init_result
     mut i := start_idx
     while i < node.children.len():
@@ -9610,10 +9651,11 @@ fn check_if_expr_tail(node: Node, start_idx: Int, init_result: Int, branch_exprs
         i += 1
     if result_type == TID_DIVERGE:
         result_type = TID_VOID
+    result_type = branches_in_target(node_idx, branch_types, result_type)
     settle_branches(branch_exprs, branch_types, result_type, scope_id)
     return result_type
 
-fn check_if_expression(node: Node, scope_id: Int) -> Int:
+fn check_if_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
     # children: [condition, then_expr, elif_branches..., else_expr]
     if node.children.len() < 2:
         return TID_ERR
@@ -9627,9 +9669,9 @@ fn check_if_expression(node: Node, scope_id: Int) -> Int:
     if node_kind(node.children[1]) != "block":
         branch_exprs.push(node.children[1])
         branch_types.push(then_type)
-    return check_if_expr_tail(node, 2, then_type, branch_exprs, branch_types, scope_id)
+    return check_if_expr_tail(node_idx, node, 2, then_type, branch_exprs, branch_types, scope_id)
 
-fn check_if_let_expression(node: Node, scope_id: Int) -> Int:
+fn check_if_let_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
     # children: [pattern, subject, then_expr, (elif_branch | elif_let_branch)..., else_expr]
     if node.children.len() < 4:
         return TID_ERR
@@ -9641,7 +9683,7 @@ fn check_if_let_expression(node: Node, scope_id: Int) -> Int:
     if node_kind(node.children[2]) != "block":
         branch_exprs.push(node.children[2])
         branch_types.push(then_type)
-    return check_if_expr_tail(node, 3, then_type, branch_exprs, branch_types, scope_id)
+    return check_if_expr_tail(node_idx, node, 3, then_type, branch_exprs, branch_types, scope_id)
 
 # ---------------------------------------------------------------
 # match expression
@@ -9720,6 +9762,7 @@ fn check_match_expression(node_idx: Int, scope_id: Int) -> Int:
     else:
         if result_type == TID_DIVERGE:
             result_type = TID_VOID
+        result_type = branches_in_target(node_idx, branch_types, result_type)
         settle_branches(branch_exprs, branch_types, result_type, scope_id)
     # exhaustiveness checking
     check_match_exhaustiveness(subject_type, arm_values, arm_patterns)
@@ -10446,9 +10489,13 @@ fn note_literal_target(value_idx: Int, target_tid: Int):
     if kind == "call" or kind == "method_call" or kind == "field_access":
         literal_targets.insert(value_idx, target_tid)
         return
-    if kind == "if_expr" or kind == "if_let_expr" or kind == "match_expr" or kind == "body":
-        for source in value_sources(value_idx):
-            note_literal_target(source, target_tid)
+    if kind == "if_expr" or kind == "if_let_expr" or kind == "match_expr" or kind == "body" or kind == "arm" or kind == "elif_branch" or kind == "elif_let_branch":
+        literal_targets.insert(value_idx, target_tid)
+        for branch in branch_values(value_idx):
+            note_literal_target(branch, target_tid)
+        return
+    if kind == "catch_expr" or kind == "select_expr":
+        literal_targets.insert(value_idx, target_tid)
         return
     if kind == "ident":
         if open_empty_literal_bindings.len() > 0:
@@ -10496,22 +10543,25 @@ fn value_sources(value_idx: Int) -> List[Int]:
     return sources
 
 fn collect_value_sources(value_idx: Int, sources: List[Int]):
+    branches := branch_values(value_idx)
+    if branches.is_empty():
+        sources.push(value_idx)
+    for branch in branches:
+        collect_value_sources(branch, sources)
+
+# the values of the branches of an `if` or a `match`, or none for another expression
+fn branch_values(value_idx: Int) -> List[Int]:
     node := get_node(value_idx)
-    if node.kind == "if_expr" or node.kind == "if_let_expr":
-        first_branch := if node.kind == "if_let_expr": 2 else: 1
-        for child, i in node.children:
-            if i >= first_branch:
-                collect_value_sources(child, sources)
-    elif node.kind == "match_expr":
-        for child in node.children:
-            if node_kind(child) == "arm":
-                collect_value_sources(child, sources)
+    kind := node.kind
+    if kind == "if_expr" or kind == "if_let_expr":
+        return node.children.slice(if kind == "if_let_expr": 2 else: 1, node.children.len())
+    if kind == "match_expr":
+        return node.children.filter(fn(child: Int) => node_kind(child) == "arm")
     # an arm and an elif end in their value, and an inline arm wraps it in a
     # body
-    elif node.children.len() > 0 and (node.kind == "arm" or node.kind == "elif_branch" or node.kind == "elif_let_branch" or node.kind == "body"):
-        collect_value_sources(node.children[node.children.len() - 1], sources)
-    else:
-        sources.push(value_idx)
+    if node.children.len() > 0 and (kind == "arm" or kind == "elif_branch" or kind == "elif_let_branch" or kind == "body"):
+        return [node.children[node.children.len() - 1]]
+    return []
 
 # the instance of generic struct `decl_idx` a constructor call is stored
 # into, through a result or optional, or -1 when its target is not one
@@ -10567,8 +10617,10 @@ fn check_list_expression(node: Node, scope_id: Int) -> Int:
     # check all elements
     mut elem_type := tid_err
     mut saw_none := false
+    mut types: List[Int] := []
     for child in node.children:
         t := c_check_expr(child, scope_id)
+        types.push(t)
         if is_none_type(t):
             saw_none = true
             continue
@@ -10582,7 +10634,9 @@ fn check_list_expression(node: Node, scope_id: Int) -> Int:
         # inner is not yet known. that is enough for a `List[T?]` annotation to
         # match structurally and for a `List[T]` one to reject, and it keeps
         # the element tag right (an optional is heap-shaped, not an int).
-        return intern_list_type(element_type_with_none(elem_type))
+        with_none := element_type_with_none(elem_type)
+        note_wrapped_values(node.children, types, with_none)
+        return intern_list_type(with_none)
     if is_error_type(elem_type):
         return tid_err
     for child in node.children:
@@ -10594,12 +10648,16 @@ fn check_map_expression(node: Node, scope_id: Int) -> Int:
     mut key_type := tid_err
     mut val_type := tid_err
     mut saw_none_value := false
+    mut values: List[Int] := []
+    mut value_types: List[Int] := []
     for child in node.children:
         entry := get_node(child)
         if entry.kind == "entry":
             if entry.children.len() >= 2:
                 kt := c_check_expr(entry.children[0], scope_id)
                 vt := c_check_expr(entry.children[1], scope_id)
+                values.push(entry.children[1])
+                value_types.push(vt)
                 if is_none_type(kt):
                     # a map key is hashed and compared; the empty case of an
                     # optional is not a key.
@@ -10621,7 +10679,9 @@ fn check_map_expression(node: Node, scope_id: Int) -> Int:
     if is_error_type(key_type):
         return tid_err
     if saw_none_value:
-        return intern_map_type(key_type, element_type_with_none(val_type))
+        with_none := element_type_with_none(val_type)
+        note_wrapped_values(values, value_types, with_none)
+        return intern_map_type(key_type, with_none)
     if is_error_type(val_type):
         return tid_err
     for entry_idx in node.children:

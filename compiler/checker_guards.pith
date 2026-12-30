@@ -7,7 +7,7 @@
 
 from ast import Node, get_node, node_kind, unwrap_tail_match, collect_tail_match_exprs
 from checker_diagnostics import checker_current_file_path, checker_is_reporting, report_error_with_fix_at
-from checker_tables import c_get_expr_type, called_declaration, definition_of_contains, definition_of_get, field_write_key, interface_implementer_tids, is_interface_value_type, is_runtime_buffer_type
+from checker_tables import c_get_expr_type, called_declaration, definition_of_contains, definition_of_get, field_write_key, interface_implementer_tids, is_interface_value_type, is_runtime_buffer_type, is_type_argument
 from errors import Diagnostic
 from scope import get_scope_return_type, binding_module_of_decl, lookup_binding_decl_node_in_module
 from types import get_type_info, get_type_name, is_error_type, is_none_type, shown_type, TID_BYTES, TID_STRING
@@ -1229,10 +1229,11 @@ fn ast_subtree_contains(idx: Int, target: Int) -> Bool:
 
 fn stmt_may_exit_early(idx: Int) -> Bool:
     node := get_node(idx)
+    # the `!` of `Channel[Int!]` is part of a type
+    if node.kind == "lambda" or is_type_argument(idx):
+        return false
     if node.kind == "return" or node.kind == "fail" or node.kind == "break" or node.kind == "continue" or node.kind == "try" or node.kind == "unwrap":
         return true
-    if node.kind == "lambda":
-        return false
     for child in node.children:
         if stmt_may_exit_early(child):
             return true

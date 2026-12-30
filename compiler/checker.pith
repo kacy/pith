@@ -35,7 +35,7 @@ from checker_methods import has_method_declaration, get_method_declaration_index
 from return_paths import missing_return_sites, statement_always_diverges
 from checker_state import DeferredCheck, Takes, program, walk
 from checker_names import bare_name_import_sources, current_module_imports_name, from_import_source_module, get_generic_declaration_index, has_generic_declaration, hides_builtin, is_program_generic, module_member_binding, own_binding_index, process_import_aliases, refuse_foreign_generic, refuse_foreign_type, refuse_private_member, refuse_private_type, refuse_type, report_not_imported
-from checker_types import build_instantiated_type_name, check_type_implements_interface, check_type_parameter_bounds, check_weak_field, collect_function_param_types_with_subst, collect_function_return_type_with_subst, collect_generic_parameter_names, enter_module_scope, enter_signature_scope, generic_instance_args_of, generic_instance_base_of, generic_instance_decl_of, get_type_node_name, instantiate_checked_generic_type, instantiate_generic_enum_type, instantiate_generic_struct_type, leave_signature_scope, refuse_interface_name, refuse_interface_value_type, reject_unhashable_component, request_instance, resolve_assoc_binding, resolve_assoc_type_of_instance, resolve_generic_type, resolve_imported_type_name, resolve_named_type, resolve_type_implementation, resolve_type_name_module_scoped, resolve_type_with_substitution_map, resolve_written_type, trim_type_text, type_implements_drop
+from checker_types import build_instantiated_type_name, check_type_implements_interface, check_type_parameter_bounds, check_weak_field, collect_function_param_types_with_subst, collect_function_return_type_with_subst, collect_generic_parameter_names, enter_module_scope, enter_signature_scope, generic_instance_args_of, generic_instance_base_of, generic_instance_decl_of, get_type_node_name, instantiate_checked_generic_type, instantiate_generic_enum_type, instantiate_generic_struct_type, leave_signature_scope, refuse_interface_name, refuse_interface_value_type, reject_unhashable_component, request_instance, resolve_assoc_binding, resolve_assoc_type_of_instance, resolve_generic_type, resolve_imported_type_name, resolve_named_type, resolve_type_implementation, resolve_type_name_module_scoped, resolve_written_type, trim_type_text, type_implements_drop
 from checker_declarations import c_register_all, fn_decl_has_holding, iface_type_arg_names, iface_type_base_name, parameter_default_argument, resolve_impl_target_base, type_node_mentions
 from checker_inference import METHOD_VALUE, argument_expression_index, checked_argument_type, generic_type_name_matches_instance, has_unknown_part, infer_generic_subst_from_type_node, infer_method_type_arguments, infer_subst_from_bounds, is_integer_literal, note_array_arguments, note_integer_literal, note_literal_target, open_binding, reject_unknown_return, reject_untyped_type_argument, untyped_collection_literal, with_known_inner, with_known_parts, wrapped_type
 
@@ -137,6 +137,10 @@ fn check_top_level_declarations(node_idx: Int):
         return
     else:
         check_declaration(node_idx)
+
+# ---------------------------------------------------------------
+# interface values
+# ---------------------------------------------------------------
 
 # whether a type id is an interface that can be used as a value type.
 pub fn c_is_interface_value_type(tid: Int) -> Bool:
@@ -640,6 +644,10 @@ fn check_implementation_declaration(node: Node):
                                 report_error_at(resolved_method_idx, "E219", "impl of " + iface_base + " for " + concrete_name + ": method '" + mn.value + "' returns " + type_text(impl_ret) + ", expected " + type_text(iface_ret))
     walk.active_assoc_bindings = {}
 
+# ---------------------------------------------------------------
+# destructors
+# ---------------------------------------------------------------
+
 # `impl Drop for T` is the destructor hook (docs/ownership.md): the emitter
 # calls T's `drop` from the destructor it attaches at construction, so the
 # impl has to be a shape that destructor can call. T must be a struct the
@@ -938,6 +946,10 @@ fn drop_escape_lend(site: Int, decl: Int, self_tid: Int, call_tids: List[Int], p
         return true
     return drop_escape_refuse(site, top, "is passed to '" + callee + "', where " + walk.drop_escape_memo_reason[key], false)
 
+# ---------------------------------------------------------------
+# what an impl has to have
+# ---------------------------------------------------------------
+
 # whether the module being checked declares a struct under `name` itself,
 # as opposed to seeing one through an import. walks the module's own root,
 # which snapshot_module_context recorded before the passes began.
@@ -1073,6 +1085,10 @@ fn check_sorted_copy_is_used(node_idx: Int, node: Node):
     if receiver >= 0 and get_type_info(receiver).kind == "list":
         report_error_with_fix_at(node_idx, "E322", "sort returns a sorted copy, and nothing uses it here", "assign it, as in `xs = xs.sort()`")
 
+# ---------------------------------------------------------------
+# defer and errdefer
+# ---------------------------------------------------------------
+
 # a deferred statement runs on every exit from its enclosing scope, including
 # error paths. to keep that re-emission safe we only allow a plain side-effect
 # statement: no control transfer (return/fail/break/continue), no `!`/`?`
@@ -1134,6 +1150,10 @@ fn defer_body_has_forbidden_node(idx: Int, is_checked: Bool) -> Bool:
         if (is_checked or i == 0 or node.kind != "index") and defer_body_has_forbidden_node(child, is_checked):
             return true
     return false
+
+# ---------------------------------------------------------------
+# functions that hold a lock
+# ---------------------------------------------------------------
 
 # the first mutex path of a function's `holding` clause, where an error about
 # the clause points, or the declaration when it has none
@@ -1211,6 +1231,10 @@ fn check_body_holding(decl: Node, body_idx: Int, scope_id: Int):
     if walk.recording_generic_types:
         record_generic_types(body_idx)
 
+# ---------------------------------------------------------------
+# the types that nodes of a generic body take
+# ---------------------------------------------------------------
+
 # add the types one specialization gave a generic body's nodes to the ones the
 # others gave
 fn record_generic_types(idx: Int):
@@ -1238,6 +1262,10 @@ fn is_mutex_or_mutex_list(t: Int) -> Bool:
         return true
     info := get_type_info(t)
     return info.kind == "list" and get_type_name(info.inner) == "Mutex"
+
+# ---------------------------------------------------------------
+# parameters, their defaults and labels
+# ---------------------------------------------------------------
 
 # the names of a declaration's parameters, in order.
 fn declared_param_names(decl: Node) -> List[String]:
@@ -1372,6 +1400,10 @@ fn check_argument_labels(call_idx: Int, node: Node):
             else:
                 report_error_at(child, "E314", "no parameter named '" + label + "'; the parameter in this position is '" + params[pos] + "'")
 
+# ---------------------------------------------------------------
+# calls that need a lock
+# ---------------------------------------------------------------
+
 # a call to a function declared `holding m` needs `m` held at the call. a
 # path rooted at `self` is read off the receiver, and one rooted at a
 # parameter off that argument.
@@ -1501,7 +1533,7 @@ fn check_locked_statement(node: Node, scope_id: Int):
         report_error_with_fix_at(mutex_idx, "E272", "the body of this locked block changes '" + reassigned + "', so the unlock at its exit could reach a different mutex", "change '" + reassigned + "' outside the locked block")
 
 # ---------------------------------------------------------------
-# binding statement
+# whether a value goes where a type is wanted
 # ---------------------------------------------------------------
 
 # whether `==` and `!=` accept two operands of these types. an optional, a tuple or a result
@@ -1655,6 +1687,10 @@ fn optional_target_accepts_value(value_idx: Int, actual_tid: Int, expected_tid: 
     argument_widens_to_optional(value_idx, actual_tid, expected_tid)
     return true
 
+# ---------------------------------------------------------------
+# defaults of fields
+# ---------------------------------------------------------------
+
 # the name comes from the type, since a constructor can be called by an alias of it.
 fn struct_field_has_default(info: TypeInfo, field_name: String) -> Bool:
     return c_struct_field_default_node(info.name, field_name) >= 0
@@ -1672,6 +1708,10 @@ fn struct_min_required_fields(info: TypeInfo) -> Int:
         else:
             break
     return min_required
+
+# ---------------------------------------------------------------
+# literals that take their type from where they go
+# ---------------------------------------------------------------
 
 # the container an empty literal builds when it is stored into `target_tid`:
 # the target, or what it wraps in an optional or a result. `{}` is the only
@@ -1998,13 +2038,9 @@ fn collection_literal_coerces(value_idx: Int, target_tid: Int, scope_id: Int) ->
         return true
     return false
 
-# a value is a collection literal that coerces to an expected collection
-# type. lets assignments and struct fields accept the same optional-in-a-
-# collection literals an annotated binding does, without masking real
-# element-type errors. the scope must be the one the value was checked
-# in: an element without a type is checked again.
-fn collection_literal_matches_target(value_idx: Int, target_tid: Int, scope_id: Int) -> Bool:
-    return collection_literal_coerces(value_idx, target_tid, scope_id)
+# ---------------------------------------------------------------
+# weak bindings and captures
+# ---------------------------------------------------------------
 
 # the emitter gives a local its storage by name, for the whole function. where a weak and an
 # ordinary binding shared a name (in two branches, or as a loop variable), a read of the weak one
@@ -2064,6 +2100,10 @@ fn finish_closure_captures(outer_closure: Int, outer_names: List[String], outer_
     walk.closure_capture_scopes = scopes
     walk.closure_rebind_names = outer_rebind_names
     walk.closure_rebind_nodes = outer_rebind_nodes
+
+# ---------------------------------------------------------------
+# bindings
+# ---------------------------------------------------------------
 
 fn check_binding_statement(node_idx: Int, scope_id: Int):
     node := get_node(node_idx)
@@ -2125,7 +2165,7 @@ fn check_binding_statement(node_idx: Int, scope_id: Int):
                     # elements are compatible (allowing optional wrapping),
                     # which also records the type for the emitter's container
                     # choice; a genuinely wrong element type still fails.
-                    if collection_literal_matches_target(node.children[1], annotated, scope_id) == false:
+                    if collection_literal_coerces(node.children[1], annotated, scope_id) == false:
                         report_error_at(node.children[1], "E200", "type mismatch: expected " + type_text(annotated) + ", got " + type_text(val_type))
         define_binding_at(scope_id, name, annotated, is_mut, node_idx)
     elif node.children.len() == 1:
@@ -2374,7 +2414,7 @@ fn check_assignment(node_idx: Int, scope_id: Int):
             return
         if result_target_accepts_value(value_idx, val_type, target_type):
             return
-        if collection_literal_matches_target(value_idx, target_type, scope_id):
+        if collection_literal_coerces(value_idx, target_type, scope_id):
             return
     if is_error_type(val_type):
         return
@@ -2435,7 +2475,7 @@ fn check_return_value_against(expr_idx: Int, actual: Int, expected: Int, scope_i
     # no count of the strings stored into it.
     if actual_node.kind == "list" or actual_node.kind == "map" or actual_node.kind == "set":
         literal_target := if exp_info.kind == "result": exp_info.inner else: expected
-        if collection_literal_matches_target(expr_idx, literal_target, scope_id):
+        if collection_literal_coerces(expr_idx, literal_target, scope_id):
             return
     if is_error_type(actual):
         return
@@ -4216,10 +4256,7 @@ fn unify_field_type_against_arg(field_node_idx: Int, arg_tid: Int, generic_param
                     unify_field_type_against_arg(c, arg_info.elements[i], generic_params, subst_map)
                 i += 1
 
-# the type of the value a named-field call gives to `fname`, or -1 when
-# the field is not named (it either has a default or the call is invalid,
-# and the concrete constructor check reports that precisely).
-# note each constructor argument's field type in `info` as its target
+# note the type of its field in `info` as the target of each constructor argument
 fn note_struct_argument_targets(info: TypeInfo, arg_indices: List[Int]):
     for ai, i in arg_indices:
         an := get_node(ai)
@@ -4236,6 +4273,8 @@ fn note_struct_argument_targets(info: TypeInfo, arg_indices: List[Int]):
         if fidx >= 0 and fidx < info.field_types.len():
             note_literal_target(an.children[0], info.field_types[fidx])
 
+# check the argument that a constructor call names `fname`, and return its type, or -1 when it
+# names none: the field has a default, or check_named_struct_constructor reports it as missing
 fn named_arg_type_for_field(arg_indices: List[Int], fname: String, scope_id: Int) -> Int:
     for ai in arg_indices:
         an := get_node(ai)
@@ -6605,7 +6644,7 @@ fn literal_fits(value_idx: Int, wanted: Int, scope_id: Int) -> Bool:
     is_held := info.kind == "optional" and (is_none_type(actual) or is_same_type(actual, info.inner))
     if actual == TID_DIVERGE or is_error_type(actual) or is_held or is_same_type(actual, wanted):
         return true
-    return is_collection_literal(node_kind(value_idx)) and collection_literal_matches_target(value_idx, wanted, scope_id)
+    return is_collection_literal(node_kind(value_idx)) and collection_literal_coerces(value_idx, wanted, scope_id)
 
 # the type `tid`, with an optional wherever `other` has one or a `none`, or -1 when the two
 # differ in more than that
@@ -6668,7 +6707,7 @@ fn value_fits(expr_idx: Int, actual: Int, declared: Int, takes: Takes, scope_id:
         settle_empty_value(expr_idx, declared, scope_id)
         settled := c_get_expr_type(expr_idx)
         return is_error_type(settled) or value_fits(expr_idx, settled, declared, takes, scope_id)
-    if is_collection_literal(node_kind(expr_idx)) and collection_literal_matches_target(expr_idx, declared, scope_id):
+    if is_collection_literal(node_kind(expr_idx)) and collection_literal_coerces(expr_idx, declared, scope_id):
         return true
     if optional_target_accepts_value(expr_idx, actual, declared):
         return true
@@ -7548,7 +7587,7 @@ fn check_lambda_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
                         mut literal_target := declared_return
                         if exp_info.kind == "result":
                             literal_target = exp_info.inner
-                        matched = collection_literal_matches_target(value_idx, literal_target, block_scope)
+                        matched = collection_literal_coerces(value_idx, literal_target, block_scope)
                     if not matched and val_node.kind == "none_lit" and exp_info.kind == "optional":
                         matched = true
                     if not matched and (is_error_type(ret_type) or ret_type == declared_return or types_structurally_equal(ret_type, declared_return)):
@@ -7914,7 +7953,7 @@ fn check_struct_initialization(node: Node, scope_id: Int) -> Int:
             if idx < info.field_types.len():
                 expected := info.field_types[idx]
                 if optional_target_accepts_value(child, arg_type, expected) == false:
-                    if collection_literal_matches_target(child, expected, scope_id) == false:
+                    if collection_literal_coerces(child, expected, scope_id) == false:
                         if types_compatible(arg_type, expected) == false:
                             report_error_at(child, "E219", "field '" + info.fields[idx] + "' type mismatch: expected " + type_text(expected) + ", got " + type_text(arg_type))
         idx += 1

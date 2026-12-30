@@ -328,7 +328,12 @@ refused. If anything changes the global after startup, it needs a `guard` block
 - A function that hands its parameter to a task passes the rule on to its callers.
   So does one you call through a function value.
 - The result of a function counts as yours to give only if the function built it. One
-  that returns its own argument hands back the caller's list.
+  that returns its own argument hands back the caller's list. One that stores a new list
+  in its argument and returns it, as a cache does, gives you a list that the argument
+  still has.
+- `lists.map(start)` gives every list in `lists` to a task if `start` spawns one. To keep
+  `lists`, copy each list first:
+  `lists.map(fn(rows: List[Int]) => rows.copy()).map(start)`.
 - An interface value you still hold is refused if *any* type implementing the interface
   has an unguarded list, map or set, whatever this one is.
 - A list in a struct can't go to a task by itself if the struct's `drop` uses the list.

@@ -29,9 +29,9 @@ const PLATFORM_DEFAULT: Backend = if netpoll::HAS_REACTOR { Backend::Green } els
 /// Map a `PITH_GREEN` value to a backend. `None` is the variable being unset (or
 /// unreadable), which means the caller expressed no preference.
 ///
-/// Any other value behaves like an unset variable. There are many spellings of "off",
-/// because `PITH_GREEN=0` is the way out for a program that green doesn't suit: whoever
-/// writes `no` or ` OFF` instead must not get green without a word.
+/// Any other value behaves like an unset variable, so that a typo changes nothing. There are
+/// many spellings of "off", because `PITH_GREEN=0` is the way out for a program that green
+/// doesn't suit: whoever writes `no` or ` OFF` instead must not get green without a word.
 fn backend_from_env(value: Option<&str>) -> Backend {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("1") | Some("on") | Some("true") | Some("yes") | Some("y") => Backend::Green,

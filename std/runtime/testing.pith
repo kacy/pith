@@ -15,15 +15,15 @@
 # there is no document around the objects: a crash would leave it without its end.
 
 import std.bytes as bytes
-import std.c as c
 import std.runtime.child as children
-import std.runtime.environment as environment
 
 extern "c":
     fn fork() -> Int32
+    fn unsetenv(name: String) -> Int32
     fn posix_spawnp(child: Pointer, program: String, actions: Pointer, settings: Pointer, arguments: Pointer, variables: Pointer) -> Int32
 
 extern "pith":
+    fn pith_environment() -> Pointer
     fn pith_thread_count() -> Int
     fn pith_signals_pass_on(process: Int)
 
@@ -40,14 +40,20 @@ NO_PLACE := "null"
 QUOTE := 34
 NANOS_PER_MS := 1000000
 
-# has the number of the test for a process that is started for one
+# the size of an address
+WORD := 8
+
+# has the number of the test in a process that is started for one
 NUMBER_VARIABLE := "PITH_TEST_NUMBER"
 
-# the number that this process was started for, or -1 in the first one. the variable goes
-# away before anything else runs, since a program that a test starts can have tests too.
-fn take_number() -> Int:
-    number := parse_int(env(NUMBER_VARIABLE)) catch -1
-    environment.change(NUMBER_VARIABLE, none)
+# the number that this process was started for, or "" in the first one. the variable goes
+# away, since a program that a test starts can have tests too. C's `unsetenv` isn't safe
+# while another thread reads the variables, but the modules of std.runtime make their
+# globals first, so no other part of the program has started a thread yet.
+fn take_number() -> String:
+    number := env(NUMBER_VARIABLE)
+    if number != "":
+        unsafe unsetenv(NUMBER_VARIABLE)
     return number
 
 OWN_NUMBER := take_number()
@@ -163,33 +169,44 @@ impl Test:
             else:
                 TOTALS.failed += 1
 
-# start this program again for the test with this number. returns the new process, or -1.
+# start this program again for the test with this number. returns the new process, or -1. it
+# gets the variables that this process got, and its initializers change them again. C takes
+# the arguments and the variables as the address of each, and 0 after the last.
 fn start_again(number: Int) -> Int:
-    child := c.buffer(8) catch:
-        return -1
-    arguments := c.text_list(args()) catch:
-        return -1
-    variables := environment.variables({NUMBER_VARIABLE: number.to_string()}) catch:
-        return -1
-    code := (unsafe posix_spawnp(child.pointer(), args()[0], Pointer(0), Pointer(0), arguments.pointer(), variables.pointer())).to_int()
-    if code != 0:
-        print_err("cannot start {args()[0]} again: {c.error_text(code)}")
-        return -1
-    return (unsafe child.pointer().load[Int32]()).to_int()
+    texts := args()
+    list := bytes.buffer()
+    for text in texts:
+        list.write_word(text.pointer().address(), WORD)
+    list.write_word(0, WORD)
+    arguments := list.take_bytes()
+
+    variable := "{NUMBER_VARIABLE}={number}"
+    list.write_word(variable.pointer().address(), WORD)
+    mut entry := unsafe pith_environment()
+    while unsafe entry.load[Int]() != 0:
+        list.write_word(unsafe entry.load[Int](), WORD)
+        entry = entry.offset(WORD)
+    list.write_word(0, WORD)
+    variables := list.take_bytes()
+
+    unsafe:
+        child := list.room(WORD)
+        code := posix_spawnp(child, texts[0], Pointer(0), Pointer(0), arguments.pointer(), variables.pointer())
+        return if code == 0: child.load[Int32]().to_int() else: -1
 
 ## come to a test. returns true in a new process, which has to run the test and then call
 ## `end_test`. in the first process, this returns false once the test has ended, or at once
 ## when the run isn't about it.
 pub fn start_test(file: String, name: String, tags: String) -> Bool:
-    this := Test(file, name, tags, if OWN_NUMBER < 0: time_nanos() else: STARTED)
+    this := Test(file, name, tags, if OWN_NUMBER == "": time_nanos() else: STARTED)
     locked CURRENT.mu:
         CURRENT.running = this
     mut number := 0
     locked TOTALS.mu:
         number = TOTALS.tests
         TOTALS.tests += 1
-    if OWN_NUMBER >= 0:
-        return number == OWN_NUMBER
+    if OWN_NUMBER != "":
+        return number.to_string() == OWN_NUMBER
     is_wanted := this.is_wanted()
     locked TOTALS.mu:
         TOTALS.tags.extend(tag_list(tags))

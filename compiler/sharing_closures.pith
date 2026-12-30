@@ -101,7 +101,13 @@ pub fn closure_sharing_errors_with_graph(roots: List[Int], files: List[String], 
     build_container_aliases(flow)
     # a program that spawns shares its module globals with every task
     for g in flow.globals.keys().sort():
-        mark_slot(flow, "n{g}", "the module global '" + flow.globals[g] + "', which every task can reach")
+        why := "the module global '" + flow.globals[g] + "', which every task can reach"
+        mark_slot(flow, "n{g}", why)
+        # a function in a struct that the global has, or gets later, comes from a field
+        value := get_node(g).children[get_node(g).children.len() - 1]
+        for typed in [g, value]:
+            for tid in node_typings(typed):
+                mark_type(flow, tid, why)
     for e, i in flow.roots:
         mark_expr(flow, e, flow.root_why[i])
     return flow.out
@@ -509,6 +515,10 @@ fn mark_slot(flow: TaskFlow, slot: String, why: String):
     if slot == "" or flow.reaching.contains_key(slot):
         return
     flow.reaching.insert(slot, why)
+    # a call through a function value can also run a named function
+    if slot == "ru":
+        for decl in flow.value_fns.keys().sort():
+            mark_slot(flow, "r{decl}", why)
     # a parameter of a closure, or of a function used as a value, takes the
     # arguments of every call through a function value
     if slot.starts_with("n"):

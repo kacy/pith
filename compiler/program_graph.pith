@@ -6,8 +6,8 @@
 # of re-walking every module AST four times.
 
 from ast import Node, add_node, get_node, unwrap_pub, binding_name, strip_generic_params, parse_import_spec, from_import_alias_receiver
-from checker import c_check_deferred_body, c_generic_node_tids, c_struct_field_default_node, c_take_walked, c_text_method, c_user_method
-from checker_instances import decoded_types
+from checker import c_check_deferred_body, c_generic_node_tids, c_struct_field_default_node, c_take_walked, c_text_method, c_user_method, type_implements_drop
+from checker_instances import decoded_in_drop, decoded_types
 from checker_tables import c_get_expr_type, called_declaration, get_definition_of, is_interface_value_type, is_constructor_name
 from checker_methods import first_method_declaration, get_method_declaration_index, has_method_declaration, method_tid_key
 from driver import get_resolved_module_path
@@ -690,12 +690,72 @@ pub fn used_defaults(idx: Int, targets: List[Int], every_instance: Bool) -> List
     mut defaults: List[UsedDefault] := []
     for tid in struct_literal_tids(idx):
         add_defaults(tid, get_node(idx), defaults)
-    mut decoded: List[Int] := []
-    for tid in decoded_types(idx, targets, every_instance):
-        add_structs(tid, decoded)
-    for tid in decoded:
+    for tid in structs_in(decoded_types(idx, targets, every_instance)):
         add_defaults(tid, none, defaults)
     return defaults
+
+## the defaults that the `drop()` of the generic type `tid` uses for what it decodes.
+pub fn defaults_in_drop(tid: Int) -> List[UsedDefault]:
+    mut defaults: List[UsedDefault] := []
+    for decoded in structs_in(decoded_in_drop(tid)):
+        add_defaults(decoded, none, defaults)
+    return defaults
+
+# the structs that a decoder of one of `tids` can make.
+fn structs_in(tids: List[Int]) -> List[Int]:
+    mut structs: List[Int] := []
+    for tid in tids:
+        add_structs(tid, structs)
+    return structs
+
+## the structs with a destructor that a call or a literal makes. the `drop()` of each runs when
+## the last name of the value goes away, without a call in the source. the parameters are those
+## of used_defaults.
+pub fn made_with_drop(idx: Int, targets: List[Int], every_instance: Bool) -> List[Int]:
+    mut made := struct_literal_tids(idx)
+    made.extend(structs_in(decoded_types(idx, targets, every_instance)))
+    return made.filter(fn(tid: Int) => drop_method(tid) >= 0)
+
+## the `drop()` of a type that implements Drop, or -1.
+pub fn drop_method(tid: Int) -> Int:
+    return if type_implements_drop(tid): c_user_method(tid, "drop") else: -1
+
+## whether a value of type `tid` can have one of type `wanted` in it, or be one.
+pub fn holds_type(tid: Int, wanted: Int) -> Bool:
+    return types_within(tid).contains(wanted)
+
+## the type `tid` and every type that a value of it can have in it, except what a closure or an
+## interface value hides.
+pub fn types_within(tid: Int) -> List[Int]:
+    if tid < 0:
+        return []
+    mut found := [tid]
+    mut seen: Set[Int] := {tid}
+    mut at := 0
+    while at < found.len():
+        for part in types_in(found[at]):
+            if part >= 0 and not seen.contains(part):
+                seen.add(part)
+                found.push(part)
+        at += 1
+    return found
+
+# the types that a value of type `tid` is made of, or -1 where it has none.
+fn types_in(tid: Int) -> List[Int]:
+    info := get_type_info(tid)
+    mut parts := [info.inner, info.key_type, info.value_type]
+    parts.extend(info.elements)
+    parts.extend(info.field_types)
+    for payload in info.variant_types:
+        parts.extend(payload)
+    return parts
+
+## whether a value of type `tid` can hold another one of the same type.
+pub fn holds_itself(tid: Int) -> Bool:
+    for part in types_in(tid):
+        if part >= 0 and holds_type(part, tid):
+            return true
+    return false
 
 # add the defaults of the fields of `tid` that `literal` doesn't give, or all of them.
 fn add_defaults(tid: Int, literal: Node?, defaults: List[UsedDefault]):

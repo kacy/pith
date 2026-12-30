@@ -6,7 +6,7 @@ from types import get_type_info, get_type_name, is_error_type, is_none_type
 from checker import c_check_deferred_body
 from checker_guards import COLLECTION_MUTATORS, BYTE_BUFFER_MUTATORS, reassigned_field_of, guarded_segment, guarded_lock_key, guarded_type_key, global_guard_key_of, struct_field_guard_of, holds_shared_buffer_type, is_frozen_field, is_guarded_field, block_replaces
 from checker_tables import c_get_expr_type, field_write_key, is_runtime_buffer_type, parse_integer_string
-from program_graph import ProgramFns, is_live_fn, BUILTIN_RECEIVER_KINDS, STORING_METHODS, LIST_MUTATOR_BUILTINS, NAMED_DECLS, resolve_call, implicit_calls, collect_function_values, collect_fn_function_values, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, param_for_arg, collect_subtree, slot_field_name, node_typings, types_fit, fn_value_callee_tids, used_defaults
+from program_graph import ProgramFns, is_live_fn, BUILTIN_RECEIVER_KINDS, STORING_METHODS, LIST_MUTATOR_BUILTINS, NAMED_DECLS, resolve_call, implicit_calls, collect_function_values, collect_fn_function_values, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, param_for_arg, collect_subtree, slot_field_name, node_typings, types_fit, fn_value_callee_tids, used_defaults, made_with_drop, drop_method, holds_type, holds_itself, types_within
 
 HIGHER_ORDER_METHODS := ",map,filter,reduce,or_else,and_then,map_err,flat_map,find,sort_by,retain,for_each,"
 
@@ -101,6 +101,8 @@ struct AliasSummary:
 # - "guarded": `b` is stored into the guarded `a` inside the `locked` block
 #   `block`; "guarded_init": `b` sets the guarded field or global `what` when
 #   it is built
+# - "drop": the call or the literal `a` makes a value whose `drop()` is `b`. it runs at some time
+#   after that, wherever the value has got to
 struct AliasEvent:
     kind: String
     a: Int
@@ -116,6 +118,8 @@ struct AliasBody:
     events: List[AliasEvent]
     initial: Map[Int, String]
     parents: Map[Int, Int]
+    # the locals that can have a value with a destructor in them, with the `drop()` of each
+    dropped: Map[Int, List[Int]] = {}
 
 struct AliasFlow:
     fns: ProgramFns
@@ -138,6 +142,10 @@ struct AliasFlow:
     # the bodies whose summaries used the summary of a function, by that function
     readers: Map[Int, List[Int]]
     shares: Map[Int, Bool]
+    # the `drop()` of each type that a value of a type can have in it
+    drops: Map[Int, List[Int]]
+    # where a `drop()` changes something that the value was built with, or was given since
+    drop_sites: Map[Int, Bool]
     block_nodes: Map[Int, Map[Int, Bool]]
     reported: Map[String, Bool]
     aliasing_guards: Map[String, Bool]
@@ -187,7 +195,7 @@ pub fn alias_sharing_errors_with_graph(roots: List[Int], files: List[String], sk
     mut skip_globals: Map[Int, Bool] := {}
     for g in skip:
         skip_globals.insert(g, true)
-    af := AliasFlow(fns: fns, files: files, defs: fns.defs, globals: {}, global_file: {}, opaque: {}, skip_globals: skip_globals, bodies: [], summaries: {}, nothing: empty_summary(), targets: {}, fn_values: {}, fv_targets: {}, params_of: {}, called: {}, readers: {}, shares: {}, block_nodes: {}, reported: {}, aliasing_guards: {}, cross_aliasing_guards: {}, guard_buffer_slots: {}, body_guard_peeks: {}, current: -1, reporting: false, out: [])
+    af := AliasFlow(fns: fns, files: files, defs: fns.defs, globals: {}, global_file: {}, opaque: {}, skip_globals: skip_globals, bodies: [], summaries: {}, nothing: empty_summary(), targets: {}, fn_values: {}, fv_targets: {}, params_of: {}, called: {}, readers: {}, shares: {}, drops: {}, drop_sites: {}, block_nodes: {}, reported: {}, aliasing_guards: {}, cross_aliasing_guards: {}, guard_buffer_slots: {}, body_guard_peeks: {}, current: -1, reporting: false, out: [])
     for r, i in roots:
         note_alias_globals(af, r, i)
     for r, i in roots:
@@ -709,7 +717,7 @@ fn alias_collect(af: AliasFlow, body: AliasBody, idx: Int, in_lambda: Bool, bloc
         # callee's mutations/escapes still apply to any passed arguments
         if note_call_targets(af, body, node.children[0]):
             push_alias_event_loop(body, "task_result", node.children[0], -1, idx, block, "", loop_node)
-            push_default_events(body, node.children[0], af.targets[node.children[0]], block)
+            push_made_events(body, node.children[0], af.targets[node.children[0]], block)
         elif calls_function_value(af.defs, node.children[0]):
             for child, i in call.children:
                 if i >= 1:
@@ -752,6 +760,8 @@ fn alias_collect(af: AliasFlow, body: AliasBody, idx: Int, in_lambda: Bool, bloc
                 alias_pattern(body, an.children[0], node.children[0], block)
     elif kind == "call" or kind == "method_call" or kind == "struct_init":
         alias_call_events(af, body, idx, block, loop_node)
+    elif kind == "ident":
+        note_dropped_local(af, body, idx)
     # the next() a loop runs on each pass, and the show() an interpolated part
     # runs, are judged like the calls they lower to. the loop's binding also
     # takes what next() returns.
@@ -869,7 +879,7 @@ fn alias_call_events(af: AliasFlow, body: AliasBody, idx: Int, block: Int, loop_
             if i >= 1:
                 note_callback(af, arg_value(child))
         push_alias_event_loop(body, "call", idx, -1, idx, block, "", loop_node)
-        push_default_events(body, idx, af.targets[idx], block)
+        push_made_events(body, idx, af.targets[idx], block)
         return
     # a struct literal keeps nothing, but a guarded or frozen field it sets
     # must respect its guard/freeze boundary
@@ -918,15 +928,39 @@ fn alias_struct_literal_events(body: AliasBody, idx: Int, block: Int):
                 push_alias_event(body, "guarded_init", tid, arg_value(child), idx, block, fname)
             elif fname != "" and is_frozen_field(tid, fname):
                 push_alias_event(body, "frozen_init", tid, arg_value(child), idx, block, fname)
-    push_default_events(body, idx, [], block)
+    push_made_events(body, idx, [], block)
 
-# the defaults that a call or a literal uses for guarded and frozen fields
-fn push_default_events(body: AliasBody, idx: Int, targets: List[Int], block: Int):
+# what comes with the structs that a call or a literal makes: the defaults that it uses for
+# guarded and frozen fields, and the destructors.
+fn push_made_events(body: AliasBody, idx: Int, targets: List[Int], block: Int):
+    for tid in made_with_drop(idx, targets, true):
+        push_alias_event(body, "drop", idx, drop_method(tid), idx, block, "")
     for used in used_defaults(idx, targets, true):
         if is_guarded_field(used.tid, used.field):
             push_alias_event(body, "guarded_init", used.tid, used.node, idx, block, used.field)
         elif is_frozen_field(used.tid, used.field):
             push_alias_event(body, "frozen_init", used.tid, used.node, idx, block, used.field)
+
+# note the destructors in the value of a local, where it is used.
+fn note_dropped_local(af: AliasFlow, body: AliasBody, idx: Int):
+    decl := af.defs.get_default(idx, -1)
+    if decl < 0 or body.initial.contains_key(decl) or names_global(af, idx) or NAMED_DECLS.contains(",{node_kind(decl)},"):
+        return
+    for tid in node_typings(idx):
+        for method in drops_within(af, tid):
+            methods := body.dropped.get_or_insert(decl, [])
+            if not methods.contains(method):
+                methods.push(method)
+
+# the `drop()` of each type that a value of type `tid` can have in it.
+fn drops_within(af: AliasFlow, tid: Int) -> List[Int]:
+    if not af.drops.contains_key(tid):
+        mut methods: List[Int] := []
+        for part in types_within(tid):
+            if drop_method(part) >= 0:
+                methods.push(drop_method(part))
+        af.drops.insert(tid, methods)
+    return af.drops[tid]
 
 # resolve the functions a call may run; false when it runs none the program declares
 fn note_call_targets(af: AliasFlow, body: AliasBody, idx: Int) -> Bool:
@@ -1338,33 +1372,11 @@ fn default_roots(af: AliasFlow, idx: Int, r: Roots):
             continue
         mut held := false
         for tid in node_typings(idx):
-            held = held or holds_type(tid, used.tid, {})
+            held = held or holds_type(tid, used.tid)
         if held:
             merge_roots(r, sub, true)
         else:
             add_parts(r, sub)
-
-# whether a value of type `tid` can have one of type `wanted` in it, or be one.
-fn holds_type(tid: Int, wanted: Int, seen: Set[Int]) -> Bool:
-    if tid == wanted:
-        return true
-    if tid < 0 or seen.contains(tid):
-        return false
-    seen.add(tid)
-    for part in types_in(tid):
-        if holds_type(part, wanted, seen):
-            return true
-    return false
-
-# the types that a value of type `tid` is made of, or -1 where it has none.
-fn types_in(tid: Int) -> List[Int]:
-    info := get_type_info(tid)
-    mut parts := [info.inner, info.key_type, info.value_type]
-    parts.extend(info.elements)
-    parts.extend(info.field_types)
-    for payload in info.variant_types:
-        parts.extend(payload)
-    return parts
 
 # whether a struct literal's argument at 0-based `arg_pos` sets a frozen field
 fn frozen_literal_field(idx: Int, arg: Int, arg_pos: Int) -> Bool:
@@ -1421,15 +1433,9 @@ fn map_summary_source(af: AliasFlow, call: Int, target: Int, src: String, r: Roo
 fn may_be_inside(af: AliasFlow, call: Int, arg: Int) -> Bool:
     for whole in node_typings(arg):
         for tid in node_typings(call):
-            if type_shares(af, whole) and type_shares(af, tid) and (holds_itself(whole) or not holds_type(tid, whole, {})):
+            if type_shares(af, whole) and type_shares(af, tid) and (holds_itself(whole) or not holds_type(tid, whole)):
                 return true
     return node_typings(arg).is_empty()
-
-fn holds_itself(tid: Int) -> Bool:
-    for part in types_in(tid):
-        if holds_type(part, tid, {}):
-            return true
-    return false
 
 # the argument a call passes for a callee's parameter "p<k>" or its receiver
 # "s", or -1
@@ -1546,6 +1552,27 @@ fn summary_of(af: AliasFlow, decl: Int) -> AliasSummary?:
     if readers.is_empty() or readers[readers.len() - 1] != af.current:
         readers.push(af.current)
     return af.summaries[decl]
+
+# whether a `drop()` changes something that its value holds, or hands it to code that can.
+fn drop_changes_parts(af: AliasFlow, method: Int) -> Bool:
+    s := summary_of(af, method).unwrap_or(af.nothing)
+    return s.deep.contains("s") or s.escaped.contains("s") or s.consumed.contains_key("s")
+
+# a local that holds a value with a destructor holds it to the end, when no parameter and no
+# global has it as well: what has been stored into it by then can change.
+fn mark_dropped_locals(af: AliasFlow, body: AliasBody, st: AliasSolve):
+    if body.dropped.is_empty():
+        return
+    mut kept: Map[Int, Bool] := {}
+    for l, srcs in st.srcs:
+        for src in srcs:
+            if src != "x":
+                kept.insert(uf_find(st, l), true)
+    for l, methods in body.dropped:
+        for method in methods:
+            if not kept.contains_key(uf_find(st, l)) and drop_changes_parts(af, method):
+                mark_site(st.deep_muts, l, l)
+                af.drop_sites.insert(l, true)
 
 fn callback_returns_shared(af: AliasFlow, cb: Int) -> Bool:
     tids := node_typings(cb)
@@ -1862,6 +1889,12 @@ fn alias_solve(af: AliasFlow, body: AliasBody, report: Bool) -> AliasSummary:
                 st.loop_stores.push(ev)
         elif ev.kind == "mutate":
             mark_mutated(st, alias_roots(af, st, ev.a), ev.site)
+        elif ev.kind == "drop":
+            if drop_changes_parts(af, ev.b):
+                parts := empty_roots()
+                add_parts(parts, alias_roots(af, st, ev.a))
+                mark_mutated(st, parts, ev.site)
+                af.drop_sites.insert(ev.site, true)
         elif ev.kind == "escape":
             mark_escaped(st, alias_roots(af, st, ev.b), ev.site)
         elif ev.kind == "ho_call":
@@ -1910,6 +1943,7 @@ fn alias_solve(af: AliasFlow, body: AliasBody, report: Bool) -> AliasSummary:
                                 if not list_of(st.srcs, ev.a).contains(s):
                                     add_local_source(st.srcs, ev.a, s)
                                     changed = true
+    mark_dropped_locals(af, body, st)
     groups := alias_groups(st)
     # A store inside a loop whose value originates outside the loop can place
     # the exact same buffer into the container on multiple iterations.
@@ -2137,12 +2171,13 @@ fn alias_groups(st: AliasSolve) -> AliasGroups:
         root := uf_find(st, l)
         for s in st.held_srcs[l]:
             add_local_source(g.all, root, s)
-    for l, val in st.muts:
-        mark_site(g.mutated, uf_find(st, l), val)
+    # an error names the first place, so one that changes what the value holds goes first
     for l, val in st.deep_muts:
         root := uf_find(st, l)
         mark_site(g.mutated, root, val)
         g.deep.insert(root, true)
+    for l, val in st.muts:
+        mark_site(g.mutated, uf_find(st, l), val)
     for l, val in st.escs:
         mark_site(g.escaped, uf_find(st, l), val)
     # a holder reaches everything it holds: their sources are its sources,
@@ -2832,7 +2867,9 @@ fn report_shared_change(af: AliasFlow, body: AliasBody, src: String, site: Int, 
         return
     if af.reported.contains_key(src):
         return
-    at := "{af.files[body.module]}:{get_node(site).line}"
+    mut at := "{af.files[body.module]}:{get_node(site).line}"
+    if af.drop_sites.contains_key(site):
+        at = at + ", by the `drop` of the value there"
     if let num = src.strip_prefix("g"):
         d := parse_integer_string(num)
         if af.skip_globals.contains_key(d):

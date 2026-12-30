@@ -8,7 +8,7 @@ from externs import ExternFunction
 from inline_calls import InlineForm, conversion_limits, inline_form
 from ir import Call, Instruction
 from lowering import Lowering, MOSTLY, return_type, signed, words_text
-from program import IrFunction
+from program import APPENDS, IrFunction
 from runtime_info import KEEPS_LISTS, LIST, RuntimeFunction, element_kind, is_list_store, read_kind
 
 ## how many fields of an object the lines from `start` on store, from the first one
@@ -308,10 +308,14 @@ impl Lowering:
             return "0"
         return none
 
-    # an offset from a pointer, because llvm doesn't look up what a literal has at a sum
+    # llvm looks up what a literal has at an offset from a pointer, and not at a sum. anywhere
+    # else a sum gives it the shorter loops.
     fn raw_address(values: List[String]) -> String:
-        start := self.instruction("inttoptr i64 {values[0]} to ptr")
-        return self.instruction("getelementptr i8, ptr {start}, i64 {values[1]}")
+        if APPENDS.contains(self.function.name):
+            start := self.instruction("inttoptr i64 {values[0]} to ptr")
+            return self.instruction("getelementptr i8, ptr {start}, i64 {values[1]}")
+        at := self.instruction("add i64 {values[0]}, {values[1]}")
+        return self.instruction("inttoptr i64 {at} to ptr")
 
     ## store a list element, in the runtime when the list holds handles or the
     ## index is out of range.

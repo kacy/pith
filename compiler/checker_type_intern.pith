@@ -25,7 +25,11 @@ fn intern_key_name(tid: Int) -> String:
     if info.kind == "map":
         return "Map[" + intern_key_name(info.key_type) + "," + intern_key_name(info.value_type) + "]"
     if info.kind == "optional":
-        return intern_key_name(info.inner) + "?"
+        inner := intern_key_name(info.inner)
+        # the brackets keep `(Int!)?` apart from `(Int?)!`, and `(fn() -> Int)?` apart from
+        # `fn() -> Int?`
+        inner_kind := get_type_info(info.inner).kind
+        return if inner_kind == "result" or inner_kind == "function": "(" + inner + ")?" else: inner + "?"
     if info.kind == "result":
         return intern_key_name(info.value_type) + "!" + intern_key_name(info.inner)
     if info.kind == "tuple":

@@ -9,6 +9,11 @@ from std.runtime.table import release_value
 KIND := 8
 START := 16
 
+# the kinds of numbers that a list can have. each is a word, so one function joins them all.
+INTS := 0
+UINTS := 1
+FLOATS := 2
+
 extern "pith":
     fn pith_list_len(list: Pointer) -> Int
     fn pith_list_pop(list: Pointer) -> Int
@@ -41,65 +46,78 @@ unsafe fn joined(texts: Pointer, count: Int, separator: Pointer) -> String:
     for at in 0..count:
         size = size.wrapping_add(pith_cstring_len(texts.load[Pointer](at.wrapping_mul(8))))
     text := pith_string_new(size)
-    first := texts.load[Pointer]()
-    memcpy(text.pointer(), first, pith_cstring_len(first))
-    mut target := text.pointer().offset(pith_cstring_len(first))
+    mut target := put(text.pointer(), texts.load[Pointer]())
     for at in 1..count:
-        next := texts.load[Pointer](at.wrapping_mul(8))
-        # most separators are one character
+        # most separators are one character or two
         if gap == 1:
             target.store[UInt8](separator.load[UInt8]())
+        elif gap == 2:
+            target.store[UInt16](separator.load[UInt16]())
         else:
             memcpy(target, separator, gap)
-        target = target.offset(gap)
-        memcpy(target, next, pith_cstring_len(next))
-        target = target.offset(pith_cstring_len(next))
+        target = put(target.offset(gap), texts.load[Pointer](at.wrapping_mul(8)))
     return text
+
+# writes a text to an address, and returns the address after it.
+unsafe fn put(target: Pointer, text: Pointer) -> Pointer:
+    count := pith_cstring_len(text)
+    memcpy(target, text, count)
+    return target.offset(count)
 
 ## the same for a list of Int.
 pub fn list_join_int(numbers: List[Int], separator: String) -> String:
-    return joined_numbers(numbers, separator)
+    return joined_numbers(numbers, INTS, separator)
 
 ## the same for a list of UInt.
-pub fn list_join_uint(numbers: List[UInt], separator: String) -> String:
-    return joined_numbers(numbers, separator)
+pub fn list_join_uint(numbers: List[Int], separator: String) -> String:
+    return joined_numbers(numbers, UINTS, separator)
 
 ## the same for a list of Float, whose text shows it.
-pub fn list_join_float(numbers: List[Float], separator: String) -> String:
-    return joined_numbers(numbers, separator)
+pub fn list_join_float(numbers: List[Int], separator: String) -> String:
+    return joined_numbers(numbers, FLOATS, separator)
 
-fn joined_numbers[T](numbers: List[T], separator: String) -> String:
+fn joined_numbers(numbers: List[Int], kind: Int, separator: String) -> String:
     text := bytes.buffer_with_capacity(numbers.len() * (separator.len() + 8))
     for number, i in numbers:
         if i > 0:
             text.write_string_utf8(separator) catch 0
-        text.write_string_utf8(number.to_string()) catch 0
+        write_number(text, number, kind)
     return text.string()
+
+# adds a number, whose bits an element of a list of this kind has.
+fn write_number(text: bytes.ByteBuffer, bits: Int, kind: Int):
+    if kind == INTS:
+        text.write_string_utf8(bits.to_string()) catch 0
+    elif kind == UINTS:
+        text.write_string_utf8(bits.wrapping_uint().to_string()) catch 0
+    else:
+        text.write_string_utf8(float_from_bits(bits).to_string()) catch 0
 
 ## the text of a map. `keys` has its keys in their order, and `values` the text of each one's
 ## value.
 pub fn entries_text(keys: List[String], values: List[String]) -> String:
-    return joined_entries(keys, values)
+    # two braces, and two characters after each key and between two entries
+    mut size := max(keys.len() * 4, 2)
+    for key, i in keys:
+        size += key.len() + values[i].len()
+    text := unsafe pith_string_new(size)
+    unsafe:
+        mut target := put(text.pointer(), "\{".pointer())
+        for key, i in keys:
+            if i > 0:
+                target = put(target, ", ".pointer())
+            target = put(put(target, key.pointer()), ": ".pointer())
+            target = put(target, values[i].pointer())
+        put(target, "}".pointer())
+    return text
 
 ## the same for keys of type Int.
 pub fn entries_text_int(keys: List[Int], values: List[String]) -> String:
-    return joined_entries(keys, values)
+    return entries_text(keys.map(fn(key: Int) => key.to_string()), values)
 
 ## the same for keys of type UInt.
-pub fn entries_text_uint(keys: List[UInt], values: List[String]) -> String:
-    return joined_entries(keys, values)
-
-fn joined_entries[K](keys: List[K], values: List[String]) -> String:
-    text := bytes.buffer()
-    text.write_string_utf8("\{") catch 0
-    for key, i in keys:
-        if i > 0:
-            text.write_string_utf8(", ") catch 0
-        text.write_string_utf8(key.to_string()) catch 0
-        text.write_string_utf8(": ") catch 0
-        text.write_string_utf8(values[i]) catch 0
-    text.write_string_utf8("}") catch 0
-    return text.string()
+pub fn entries_text_uint(keys: List[Int], values: List[String]) -> String:
+    return entries_text(keys.map(fn(key: Int) => key.wrapping_uint().to_string()), values)
 
 # ---------------------------------------------------------------
 # copies

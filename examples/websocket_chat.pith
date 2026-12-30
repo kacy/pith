@@ -17,6 +17,9 @@ PORT := 18112
 MEMBERS := 3
 LINES_EACH := 2
 
+# how long a client may take for its handshake.
+HANDSHAKE_MS := 5000
+
 struct Member:
     id: Int
     name: String
@@ -48,9 +51,11 @@ fn broadcast(text: String):
 # one connection, from the handshake to the leave. returns how many lines the
 # member said.
 fn serve_member(id: Int, fd: Int) -> Int:
+    tcp.set_read_deadline(fd, HANDSHAKE_MS)
     ws := websocket.accept(fd) catch:
         tcp.close(fd)
         return 0
+    tcp.set_read_deadline(fd, 0)
     defer ws.close_now()
     name := ws.recv_text() catch:
         return 0

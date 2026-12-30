@@ -1,0 +1,122 @@
+# the `drop` of a value uses its parts at the end of a scope, or earlier. a part that goes to a task
+# without the value would then be used by both (E248).
+struct Batch:
+    mut names: List[Int]
+    size: Int
+
+impl Drop for Batch:
+    fn drop():
+        self.names.clear()
+
+impl Batch:
+    fn list() -> List[Int]:
+        return self.names
+
+    fn start() -> Task[Int]:
+        names := self.names
+        return spawn total(names)
+
+struct Both:
+    mut names: List[Int]
+    mut batch: Batch
+
+struct Job:
+    mut names: List[Int]
+
+impl Job:
+    fn set(names: List[Int]):
+        self.names = names
+
+struct Shown:
+    frozen names: List[Int]
+
+fn total(names: List[Int]) -> Int:
+    return names.reduce(0, fn(sum: Int, n: Int) => sum + n)
+
+fn total_of(all: List[List[Int]]) -> Int:
+    return total(all.map(total))
+
+fn run(job: Job) -> Int:
+    return total(job.names)
+
+fn show(shown: Shown) -> Int:
+    return total(shown.names)
+
+fn both(one: Both) -> Int:
+    return total(one.names)
+
+fn put(batch: Batch, all: List[List[Int]]):
+    all.push(batch.names)
+
+fn make_both() -> (List[Int], Batch):
+    batch := Batch([1, 2], 2)
+    return (batch.names, batch)
+
+fn of_a_local() -> Task[Int]:
+    batch := Batch([1, 2], 2)
+    names := batch.names
+    return spawn total(names)
+
+fn of_a_parameter(batch: Batch) -> Task[Int]:
+    names := batch.names
+    return spawn total(names)
+
+fn by_a_method() -> Task[Int]:
+    batch := Batch([1, 2], 2)
+    names := batch.list()
+    return spawn total(names)
+
+fn of_an_element(batches: List[Batch]) -> Task[Int]:
+    names := batches[0].names
+    return spawn total(names)
+
+fn by_a_callback() -> Task[Int]:
+    batches := [Batch([1, 2], 2)]
+    all := batches.map(fn(batch: Batch) => batch.names)
+    return spawn total_of(all)
+
+fn stored_by_a_function() -> Task[Int]:
+    batch := Batch([1, 2], 2)
+    mut all: List[List[Int]] := []
+    put(batch, all)
+    return spawn total_of(all)
+
+fn stored_by_a_method() -> Task[Int]:
+    batch := Batch([1, 2], 2)
+    job := Job([])
+    job.set(batch.names)
+    return spawn run(job)
+
+fn made_with_it() -> Task[Int]:
+    (names, batch) := make_both()
+    return spawn total(names)
+
+fn two_ways() -> Task[Int]:
+    names := [1, 2]
+    batch := Batch(names, 2)
+    one := Both(names, batch)
+    return spawn both(one)
+
+fn sent(names_of: Channel[List[Int]]):
+    batch := Batch([1, 2], 2)
+    names := batch.names
+    names_of.send(names)
+
+fn frozen() -> Task[Int]:
+    batch := Batch([1, 2], 2)
+    names := batch.names
+    return spawn show(Shown(names))
+
+fn returned_by_a_task() -> Task[List[Int]]:
+    batch := Batch([1, 2], 2)
+    return spawn batch.list()
+
+fn main():
+    channel := Channel[List[Int]](1)
+    sent(channel)
+    mut tasks := [of_a_local(), of_a_parameter(Batch([1, 2], 2)), by_a_method(), of_an_element([Batch([1, 2], 2)])]
+    tasks.extend([by_a_callback(), stored_by_a_function(), stored_by_a_method(), made_with_it(), two_ways(), frozen()])
+    tasks.push(Batch([3], 1).start())
+    for task in tasks:
+        print("{await task}")
+    print("{(await returned_by_a_task()).len()}")

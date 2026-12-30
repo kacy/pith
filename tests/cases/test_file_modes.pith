@@ -1,0 +1,129 @@
+# a file that is replaced, copied, packed or compressed must not be open to more users
+# afterwards, whatever the umask is.
+
+import std.archive.tar as tar
+import std.archive.zip as zip
+import std.bytes as bytes
+import std.compress.gzip as gzip
+import std.fs as fs
+import std.os.process as process
+
+extern "c":
+    fn umask(mask: UInt32) -> UInt32
+
+# what a command for the shell says, or what went wrong with it
+fn sh(command: String) -> String!:
+    result := process.command("sh").args(["-c", command]).output()!
+    return if result.status == 0: result.stdout.trim() else: result.stderr
+
+# what `ls` says about a path, without the marks that macos adds
+fn mode(path: String) -> String!:
+    return sh("ls -ld '{path}' | cut -c1-10")
+
+fn make(path: String, text: String, permissions: String) -> String!:
+    fs.remove(path)
+    fs.write(path, text)!
+    sh("chmod {permissions} '{path}'")!
+    return path
+
+fn replaced(dir: String) -> Bool!:
+    print("replace")
+    fresh := dir + "/fresh"
+    fs.write_atomic(fresh, "new")!
+    print("  nothing: {mode(fresh)!}")
+    for permissions in ["600", "640", "444", "666", "755", "4755"]:
+        path := make(dir + "/kept", "old", permissions)!
+        fs.write_atomic(path, "new")!
+        print("  {permissions}: {mode(path)!} {fs.read(path)!}")
+    private := make(dir + "/private", "old", "600")!
+    fs.write_bytes_atomic(private, bytes.from_string_utf8("bytes"))!
+    print("  bytes: {mode(private)!}")
+    link := dir + "/link"
+    sh("ln -s '{private}' '{link}'")!
+    fs.write_atomic(link, "new")!
+    print("  a link to a private file: {mode(link)!}, which has {fs.read(private)!}")
+    group := sh("id -G")!.split(" ").last().unwrap_or("")
+    grouped := make(dir + "/grouped", "old", "660")!
+    sh("chgrp {group} '{grouped}'")!
+    fs.write_atomic(grouped, "new")!
+    print("  a file of another group: {mode(grouped)!}, same group {sh("ls -ln '{grouped}' | tr -s ' ' | cut -d' ' -f4")! == group}")
+    print("  left over: {fs.list(dir).filter(fn(name: String) => name.contains(".tmp")).len()}")
+    return true
+
+fn copied(dir: String) -> Bool!:
+    print("copy")
+    for permissions in ["600", "640", "444", "666", "755", "4755"]:
+        source := make(dir + "/source", "text", permissions)!
+        target := dir + "/target"
+        fs.remove(target)
+        fs.copy(source, target)!
+        print("  {permissions}: {mode(target)!} {fs.read(target)!}")
+    source := make(dir + "/source", "secret", "600")!
+    for permissions in ["644", "400", "600"]:
+        target := make(dir + "/there", "old", permissions)!
+        done := fs.copy(source, target)
+        print("  to a file with {permissions}: {mode(target)!}, {done.is_ok or permissions == "400"}")
+    return true
+
+fn copied_tree(dir: String) -> Bool!:
+    print("copy a tree")
+    source := dir + "/tree"
+    fs.make_dirs(source + "/private/inner")
+    make(source + "/private/key", "secret", "644")!
+    make(source + "/tool", "run", "755")!
+    fs.make_dirs(source + "/closed")
+    make(source + "/closed/note", "x", "600")!
+    sh("chmod 700 '{source}/private'; chmod 750 '{source}/private/inner'; chmod 555 '{source}/closed'; chmod 755 '{source}'")!
+    target := dir + "/copies/one"
+    fs.copy_tree(source, target)!
+    show(target)!
+    sh("chmod 711 '{target}/private'; chmod 755 '{target}/closed'")!
+    fs.copy_tree(source, target)!
+    print("  again: {mode(target + "/private")!}, {mode(target + "/closed")!}")
+    print("  around it: {mode(dir + "/copies")!}")
+
+    print("tar")
+    tar.create_file([source], dir + "/tree.tar")!
+    tar.extract_file(dir + "/tree.tar", dir + "/from-tar")!
+    show(dir + "/from-tar/tree")!
+
+    print("zip")
+    zip.create_file([source], dir + "/tree.zip")!
+    zip.extract_file(dir + "/tree.zip", dir + "/from-zip")!
+    show(dir + "/from-zip/tree")!
+    return true
+
+fn show(target: String) -> Bool!:
+    for name in ["", "/private", "/private/key", "/private/inner", "/closed", "/closed/note", "/tool"]:
+        print("  tree{name}: {if fs.exists(target + name): mode(target + name)! else: "none"}")
+    return true
+
+fn compressed(dir: String) -> Bool!:
+    print("gzip")
+    source := make(dir + "/letter", "text", "600")!
+    gzip.compress_file(source, source + ".gz")!
+    print("  compressed: {mode(source + ".gz")!}")
+    gzip.decompress_file(source + ".gz", source + ".back")!
+    print("  and back: {mode(source + ".back")!} {fs.read(source + ".back")!}")
+    return true
+
+fn main() -> Int!:
+    root := fs.make_temp_dir("pith-modes-")!
+    defer fs.remove_tree(root)
+    # the group of the directory is the one of the user, also where a new file has the
+    # directory's group
+    sh("chgrp $(id -g) '{root}'")!
+    before := unsafe umask(UInt32(0o022))
+    for case in [("022", 0o022), ("077", 0o077)]:
+        print("=== umask {case.0}")
+        unsafe umask(UInt32(case.1))
+        dir := "{root}/{case.0}"
+        fs.make_dirs(dir)
+        replaced(dir)!
+        copied(dir)!
+        copied_tree(dir)!
+        compressed(dir)!
+    unsafe umask(before)
+    # the closed directories can't be emptied otherwise
+    sh("chmod -R u+rwx '{root}'")!
+    return 0

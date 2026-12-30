@@ -138,7 +138,7 @@ unsafe fn with_cstring_preview<R>(
     f(bytes)
 }
 
-pub(super) fn preview_lossy(bytes: &[u8]) -> String {
+fn preview_lossy(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 

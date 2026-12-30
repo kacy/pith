@@ -233,12 +233,7 @@ pub unsafe extern "C" fn pith_map_has_no_text(key: *const i8) {
 pub unsafe extern "C" fn pith_map_has_no_bytes(start: *const u8, count: i64) {
     // SAFETY: forwarded from the caller.
     let key = unsafe { std::slice::from_raw_parts(start, count as usize) };
-    strict_miss(bytes_text(key))
-}
-
-/// Bytes as a text for messages and for the display of a map.
-pub(crate) fn bytes_text(bytes: &[u8]) -> String {
-    format!("bytes{bytes:?}")
+    strict_miss(format!("bytes{key:?}"))
 }
 
 #[cfg(test)]

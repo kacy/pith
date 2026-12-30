@@ -1682,199 +1682,171 @@ fn buffered_text_fill_ctx(state: BufferedReaderState, ctx: Context) -> Int!Block
             return chunk.ok.len()
     return 0
 
-fn buffered_text_read(reader: BufferedReader, max_bytes: Int) -> String!:
-    if max_bytes <= 0 or not buffered_readers.contains_key(reader.handle):
-        return ""
-    state := buffered_readers[reader.handle]
+# the reads below come in pairs, plain and with a context, which differ only in
+# how they fill the buffer and in the type of their failures. what a read takes
+# out of the buffer is in the take_ functions, which both use.
 
-    # the buffer already holds what was asked for. this is the case a buffered
-    # reader exists for (every read short of a refill lands here), so it takes
-    # its slice and moves the cursor, with no accumulator and no source read.
+# `max_bytes` out of the buffer, which holds that many. this is the case a
+# buffered reader exists for (every read short of a refill lands here), so it
+# takes its slice and moves the cursor, with no accumulator.
+fn take_text(state: BufferedReaderState, max_bytes: Int) -> String:
     cursor := state.cursor
     data := state.cache
-    if data.len() - cursor >= max_bytes:
-        stop := read_stop(data, cursor, cursor + max_bytes)
-        state.cursor = stop
-        return data.substring(cursor, stop)
+    stop := read_stop(data, cursor, cursor + max_bytes)
+    state.cursor = stop
+    return data.substring(cursor, stop)
 
-    parts: List[String] := []
-    mut got := 0
-    while got < max_bytes:
-        if state.cursor >= state.cache.len():
-            if buffered_text_fill(state)! <= 0:
-                return join_parts(parts)
-        at := state.cursor
-        buf := state.cache
-        mut take := max_bytes - got
-        avail := buf.len() - at
-        if take > avail:
-            take = avail
-        # what is left to ask for can be less than the next character is long.
-        # once something has been read that is simply where the read stops;
-        # only a read that has taken nothing at all takes the whole character,
-        # since coming back empty is how a caller recognises end of stream.
-        mut stop := boundary_at_or_before(buf, at + take, at)
-        if stop == at:
-            if got > 0:
-                return join_parts(parts)
-            stop = boundary_at_or_after(buf, at + take)
-        parts.push(buf.substring(at, stop))
-        state.cursor = stop
-        got = got + stop - at
-    return join_parts(parts)
+# move at most `room` buffered bytes onto `parts`, which holds a part of this
+# read already unless it is `first`, and return how many moved.
+#
+# the room that is left can be less than the next character is long. once
+# something has been read that is simply where the read stops, and this returns
+# 0. only a read that has taken nothing at all takes the whole character, since
+# coming back empty is how a caller recognises end of stream.
+fn take_piece(state: BufferedReaderState, parts: List[String], room: Int, first: Bool) -> Int:
+    at := state.cursor
+    buf := state.cache
+    avail := buf.len() - at
+    want := if room < avail: room else: avail
+    mut stop := boundary_at_or_before(buf, at + want, at)
+    if stop == at:
+        if not first:
+            return 0
+        stop = boundary_at_or_after(buf, at + want)
+    parts.push(buf.substring(at, stop))
+    state.cursor = stop
+    return stop - at
+
+# move the buffered text up to the next newline onto `parts`, and past it.
+# false when no newline is buffered: then everything moved.
+fn take_line(state: BufferedReaderState, parts: List[String]) -> Bool:
+    cursor := state.cursor
+    data := state.cache
+    newline := find_newline_from(data, cursor)
+    if newline >= 0:
+        parts.push(data.substring(cursor, newline))
+        state.cursor = newline + 1
+        return true
+    parts.push(data.substring(cursor, data.len()))
+    buffered_reader_clear(state)
+    return false
+
+# move the buffered text up to `sep` onto `parts`, and past it. false when `sep`
+# is not buffered whole: then what cannot be a part of it moved.
+fn take_until(state: BufferedReaderState, parts: List[String], sep: String, include_sep: Bool) -> Bool:
+    cursor := state.cursor
+    data := state.cache
+    mut sep_pos := -1
+    if data.len() > cursor:
+        sep_pos = find_sep_from(data, sep, cursor)
+    if sep_pos >= 0:
+        parts.push(data.substring(cursor, sep_pos))
+        if include_sep:
+            parts.push(sep)
+        state.cursor = sep_pos + sep.len()
+        return true
+    # hold back one byte less than the separator, so a separator split
+    # across two reads is still found once the second one lands.
+    #
+    # the hold-back is a byte count and can leave the flush stopping inside
+    # a character, so the flush stops at the boundary before that instead
+    # and the few bytes it did not take stay in the buffer. it must not
+    # round the other way: the bytes past that point are the ones being held
+    # back for the separator.
+    keep := sep.len() - 1
+    avail := data.len() - cursor
+    if avail > keep:
+        stop := boundary_at_or_before(data, cursor + avail - keep, cursor)
+        if stop > cursor:
+            parts.push(data.substring(cursor, stop))
+            state.cursor = stop
+    return false
+
+fn buffered_text_read(reader: BufferedReader, max_bytes: Int) -> String!:
+    if max_bytes <= 0:
+        return ""
+    if let state = buffered_readers.get(reader.handle):
+        if state.cache.len() - state.cursor >= max_bytes:
+            return take_text(state, max_bytes)
+        parts: List[String] := []
+        mut got := 0
+        while got < max_bytes:
+            if state.cursor >= state.cache.len():
+                if buffered_text_fill(state)! <= 0:
+                    break
+            took := take_piece(state, parts, max_bytes - got, got == 0)
+            if took == 0:
+                break
+            got += took
+        return join_parts(parts)
+    return ""
 
 fn buffered_text_read_ctx(reader: BufferedReader, ctx: Context, max_bytes: Int) -> String!BlockingError:
-    if max_bytes <= 0 or not buffered_readers.contains_key(reader.handle):
+    if max_bytes <= 0:
         return ""
-    state := buffered_readers[reader.handle]
-
-    # see `buffered_text_read`: served from the buffer, no source read, so the
-    # deadline never comes into it.
-    cursor := state.cursor
-    data := state.cache
-    if data.len() - cursor >= max_bytes:
-        stop := read_stop(data, cursor, cursor + max_bytes)
-        state.cursor = stop
-        return data.substring(cursor, stop)
-
-    parts: List[String] := []
-    mut got := 0
-    while got < max_bytes:
-        if state.cursor >= state.cache.len():
-            if buffered_text_fill_ctx(state, ctx)! <= 0:
-                return join_parts(parts)
-        at := state.cursor
-        buf := state.cache
-        mut take := max_bytes - got
-        avail := buf.len() - at
-        if take > avail:
-            take = avail
-        # see `buffered_text_read`.
-        mut stop := boundary_at_or_before(buf, at + take, at)
-        if stop == at:
-            if got > 0:
-                return join_parts(parts)
-            stop = boundary_at_or_after(buf, at + take)
-        parts.push(buf.substring(at, stop))
-        state.cursor = stop
-        got = got + stop - at
-    return join_parts(parts)
+    if let state = buffered_readers.get(reader.handle):
+        if state.cache.len() - state.cursor >= max_bytes:
+            return take_text(state, max_bytes)
+        parts: List[String] := []
+        mut got := 0
+        while got < max_bytes:
+            if state.cursor >= state.cache.len():
+                if buffered_text_fill_ctx(state, ctx)! <= 0:
+                    break
+            took := take_piece(state, parts, max_bytes - got, got == 0)
+            if took == 0:
+                break
+            got += took
+        return join_parts(parts)
+    return ""
 
 # the next line, or none at the end of input. read_line and read_line_opt
 # share this; read_line turns none into "".
 fn buffered_text_read_line(reader: BufferedReader) -> String?!:
-    if not buffered_readers.contains_key(reader.handle):
-        return none
-    state := buffered_readers[reader.handle]
-
-    parts: List[String] := []
-    while true:
-        if state.cursor >= state.cache.len():
-            if buffered_text_fill(state)! <= 0:
-                return line_at_end(parts)
-        cursor := state.cursor
-        data := state.cache
-        newline := find_newline_from(data, cursor)
-        if newline >= 0:
-            parts.push(data.substring(cursor, newline))
-            state.cursor = newline + 1
-            return trim_trailing_cr(join_parts(parts))
-        parts.push(data.substring(cursor, data.len()))
-        buffered_reader_clear(state)
+    if let state = buffered_readers.get(reader.handle):
+        parts: List[String] := []
+        while true:
+            if state.cursor >= state.cache.len():
+                if buffered_text_fill(state)! <= 0:
+                    return line_at_end(parts)
+            if take_line(state, parts):
+                return trim_trailing_cr(join_parts(parts))
+    return none
 
 fn buffered_text_read_line_ctx(reader: BufferedReader, ctx: Context) -> String?!BlockingError:
-    if not buffered_readers.contains_key(reader.handle):
-        return none
-    state := buffered_readers[reader.handle]
-
-    parts: List[String] := []
-    while true:
-        if state.cursor >= state.cache.len():
-            if buffered_text_fill_ctx(state, ctx)! <= 0:
-                return line_at_end(parts)
-        cursor := state.cursor
-        data := state.cache
-        newline := find_newline_from(data, cursor)
-        if newline >= 0:
-            parts.push(data.substring(cursor, newline))
-            state.cursor = newline + 1
-            return trim_trailing_cr(join_parts(parts))
-        parts.push(data.substring(cursor, data.len()))
-        buffered_reader_clear(state)
+    if let state = buffered_readers.get(reader.handle):
+        parts: List[String] := []
+        while true:
+            if state.cursor >= state.cache.len():
+                if buffered_text_fill_ctx(state, ctx)! <= 0:
+                    return line_at_end(parts)
+            if take_line(state, parts):
+                return trim_trailing_cr(join_parts(parts))
+    return none
 
 fn buffered_text_read_until(reader: BufferedReader, sep: String, include_sep: Bool) -> String!:
     if sep.len() == 0:
         fail "empty separator"
-    if not buffered_readers.contains_key(reader.handle):
-        return ""
-    state := buffered_readers[reader.handle]
-
-    parts: List[String] := []
-    while true:
-        cursor := state.cursor
-        data := state.cache
-        mut sep_pos := -1
-        if data.len() > cursor:
-            sep_pos = find_sep_from(data, sep, cursor)
-        if sep_pos >= 0:
-            parts.push(data.substring(cursor, sep_pos))
-            if include_sep:
-                parts.push(sep)
-            state.cursor = sep_pos + sep.len()
-            return join_parts(parts)
-        # hold back one byte less than the separator, so a separator split
-        # across two reads is still found once the second one lands.
-        #
-        # the hold-back is a byte count and can leave the flush stopping inside
-        # a character, so the flush stops at the boundary before that instead
-        # and the few bytes it did not take stay in the buffer. it must not
-        # round the other way: the bytes past that point are the ones being held
-        # back for the separator.
-        keep := sep.len() - 1
-        avail := data.len() - cursor
-        if avail > keep:
-            stop := boundary_at_or_before(data, cursor + avail - keep, cursor)
-            if stop > cursor:
-                parts.push(data.substring(cursor, stop))
-                state.cursor = stop
-        if buffered_text_fill(state)! <= 0:
-            buffered_text_take_rest(state, parts)
-            return join_parts(parts)
-    return join_parts(parts)
+    if let state = buffered_readers.get(reader.handle):
+        parts: List[String] := []
+        while not take_until(state, parts, sep, include_sep):
+            if buffered_text_fill(state)! <= 0:
+                buffered_text_take_rest(state, parts)
+                break
+        return join_parts(parts)
+    return ""
 
 fn buffered_text_read_until_ctx(reader: BufferedReader, ctx: Context, sep: String, include_sep: Bool) -> String!BlockingError:
     if sep.len() == 0:
         fail blocking_failed("empty separator")
-    if not buffered_readers.contains_key(reader.handle):
-        return ""
-    state := buffered_readers[reader.handle]
-
-    parts: List[String] := []
-    while true:
-        cursor := state.cursor
-        data := state.cache
-        mut sep_pos := -1
-        if data.len() > cursor:
-            sep_pos = find_sep_from(data, sep, cursor)
-        if sep_pos >= 0:
-            parts.push(data.substring(cursor, sep_pos))
-            if include_sep:
-                parts.push(sep)
-            state.cursor = sep_pos + sep.len()
-            return join_parts(parts)
-        # see `buffered_text_read_until`: the hold-back is a byte count and the
-        # flush stops at the boundary before it.
-        keep := sep.len() - 1
-        avail := data.len() - cursor
-        if avail > keep:
-            stop := boundary_at_or_before(data, cursor + avail - keep, cursor)
-            if stop > cursor:
-                parts.push(data.substring(cursor, stop))
-                state.cursor = stop
-        if buffered_text_fill_ctx(state, ctx)! <= 0:
-            buffered_text_take_rest(state, parts)
-            return join_parts(parts)
-    return join_parts(parts)
+    if let state = buffered_readers.get(reader.handle):
+        parts: List[String] := []
+        while not take_until(state, parts, sep, include_sep):
+            if buffered_text_fill_ctx(state, ctx)! <= 0:
+                buffered_text_take_rest(state, parts)
+                break
+        return join_parts(parts)
+    return ""
 
 # at end of input, the last line when it had no terminator, or none when
 # nothing was left. an empty line before the end was already returned at its
@@ -1891,37 +1863,36 @@ fn buffered_text_take_rest(state: BufferedReaderState, parts: List[String]):
         parts.push(state.cache.substring(state.cursor, state.cache.len()))
         buffered_reader_clear(state)
 
-fn buffered_text_write(writer: BufferedWriter, data: String) -> Int!:
-    if not buffered_writers.contains_key(writer.handle):
-        return 0
-    state := buffered_writers[writer.handle]
+# hold `data` until the next flush. true when it is time for one.
+fn hold_text(state: BufferedWriterState, data: String) -> Bool:
     if data.len() > 0:
         state.cache.push(data)
-        state.cache_len = state.cache_len + data.len()
-    if state.cache_len >= state.chunk_size:
-        buffered_text_flush_state(state)!
-    return data.len()
+        state.cache_len += data.len()
+    return state.cache_len >= state.chunk_size
+
+fn buffered_text_write(writer: BufferedWriter, data: String) -> Int!:
+    if let state = buffered_writers.get(writer.handle):
+        if hold_text(state, data):
+            buffered_text_flush_state(state)!
+        return data.len()
+    return 0
 
 fn buffered_text_write_ctx(writer: BufferedWriter, ctx: Context, data: String) -> Int!BlockingError:
-    if not buffered_writers.contains_key(writer.handle):
-        return 0
-    state := buffered_writers[writer.handle]
-    if data.len() > 0:
-        state.cache.push(data)
-        state.cache_len = state.cache_len + data.len()
-    if state.cache_len >= state.chunk_size:
-        buffered_text_flush_state_ctx(state, ctx)!
-    return data.len()
+    if let state = buffered_writers.get(writer.handle):
+        if hold_text(state, data):
+            buffered_text_flush_state_ctx(state, ctx)!
+        return data.len()
+    return 0
 
 fn buffered_text_flush(writer: BufferedWriter) -> Int!:
-    if not buffered_writers.contains_key(writer.handle):
-        return 0
-    return buffered_text_flush_state(buffered_writers[writer.handle])
+    if let state = buffered_writers.get(writer.handle):
+        return buffered_text_flush_state(state)
+    return 0
 
 fn buffered_text_flush_ctx(writer: BufferedWriter, ctx: Context) -> Int!BlockingError:
-    if not buffered_writers.contains_key(writer.handle):
-        return 0
-    return buffered_text_flush_state_ctx(buffered_writers[writer.handle], ctx)
+    if let state = buffered_writers.get(writer.handle):
+        return buffered_text_flush_state_ctx(state, ctx)
+    return 0
 
 # send what a writer holds to its target. the text stays held until the write
 # succeeds.

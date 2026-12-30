@@ -267,7 +267,7 @@ fn channel() {
     check("channel", "runtime/channel.pith", &wrong_versions);
 }
 
-/// This takes about six minutes: `cargo test ... -- --ignored`.
+/// This takes some minutes: `cargo test ... -- --ignored`.
 #[test]
 #[ignore]
 fn channel_with_four_tasks() {

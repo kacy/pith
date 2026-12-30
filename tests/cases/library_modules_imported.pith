@@ -1,4 +1,5 @@
-# a program that imports the modules of maps and sets, and has maps of its own as well.
+# a program that imports the modules of maps, sets and channels, and has some of its own as well.
+import std.runtime.channel as channel
 import std.runtime.maps as maps
 from std.runtime.table import Table
 
@@ -22,3 +23,15 @@ fn main():
     print("{held.points.len()} {held.points["k33"]} {held.squares[7]} {names.len()}")
     print("{held.table.len} {maps.map_len(maps.map_copy(held.table))}")
     print("{maps.map_entries(maps.map_new())}")
+    ch := Channel[String](1)
+    sender := spawn send_two(ch)
+    print("{ch.recv()} {ch.recv()} {await sender}")
+    waiting := channel.select_new(0)
+    print("{channel.select_wait(waiting, 0)}")
+    channel.select_end(waiting)
+
+fn send_two(ch: Channel[String]) -> Bool:
+    is_sent := ch.send("first")
+    return select:
+        ch.send("second") => is_sent
+        timeout 60000 => false

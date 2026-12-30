@@ -9,7 +9,7 @@ from std.collections import any
 from declarations import Literal
 from lower import lower_function
 from lowering import return_type
-from program import COPIED_LINES, IrFunction, Program, symbol_of
+from program import COPIED_LINES, IrFunction, Program
 from text import sorted_names
 from traces import descriptor
 
@@ -74,7 +74,7 @@ fn is_main(body: Body) -> Bool:
     return body.function.name == "main"
 
 ## lower a function and find the names in its text, which are spelled
-## `@"p.<function>"`, `@"s.<literal>"` and `@"g.<global>"`.
+## `@"p.<function>"` or `@"l.<function>"`, `@"s.<literal>"` and `@"g.<global>"`.
 fn read_body(program: Program, numbers: Map[String, Int], number: Int) -> Body!:
     text := lower_function(program, number)!
     data := bytes.from_string_utf8(text)
@@ -89,7 +89,7 @@ fn read_body(program: Program, numbers: Map[String, Int], number: Int) -> Body!:
         at = bytes.index_of_from(data, mark, end)
         name := text.substring(start, end)
         match text.substring(start - 2, start):
-            "p." =>
+            "p." | "l." =>
                 # none for a function of the library
                 if let callee = numbers.get(name):
                     if not found.contains(callee):
@@ -153,15 +153,15 @@ pub fn new_module_writer(program: Program) -> ModuleWriter!:
             declared.add(function.symbol)
             start = start + function.declaration()
     for function in program.imports:
-        start = start + declaration_of(function)
+        start = start + declaration_of(program, function)
     writer := ModuleWriter(program, plan_modules(program), bodies, start, attributes)
     writer.share_functions()
     return writer
 
 ## the line that declares a function of another module.
-fn declaration_of(function: IrFunction) -> String:
+fn declaration_of(program: Program, function: IrFunction) -> String:
     parameters := function.params.map(fn(name: String) => "i64")
-    return "declare hidden {return_type(function.retkind)} {symbol_of(function.name)}({parameters.join(", ")}) nounwind nomerge\n"
+    return "declare hidden {return_type(function.retkind)} {program.symbol_of(function.name)}({parameters.join(", ")}) nounwind nomerge\n"
 
 impl ModuleWriter:
     ## how many functions the program has.
@@ -268,7 +268,7 @@ impl ModuleWriter:
                     known.add(callee)
                     callees.push(callee)
         for callee in callees.sort():
-            out.write_string_utf8(declaration_of(self.bodies[callee].function))
+            out.write_string_utf8(declaration_of(self.program, self.bodies[callee].function))
 
     ## the assembly of a module, with trace tables in place of debug info.
     pub fn trace_tables(assembly: String, at: Int) -> String:

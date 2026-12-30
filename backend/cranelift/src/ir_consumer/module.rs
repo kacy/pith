@@ -435,9 +435,9 @@ fn parameter_count(text: &str, name: &str) -> Result<usize, CompileError> {
 }
 
 /// What the linker calls a function that the library exports to programs. The LLVM backend
-/// gives every function this name.
+/// uses this name too.
 fn library_symbol(name: &str) -> String {
-    format!("p.{name}")
+    format!("l.{name}")
 }
 
 /// The start of `main`: `pith_runtime_start`, which arms the stack overflow

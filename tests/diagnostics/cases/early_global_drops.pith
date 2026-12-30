@@ -1,0 +1,44 @@
+# a value that is dropped while a global is built runs its `drop()`, which can need a later global.
+import std.json as json
+
+DROPPED := count(Closing("a"))
+IN_A_LIST := [Closing("a")].len()
+GENERIC := length()
+KEPT := Closing("b")
+KEPT_IN_A_LIST := [Closing("c")]
+FUNCTION := closing()
+
+LATE := "late".repeat(2)
+
+struct Page:
+    pub title: String = LATE
+
+struct Closing:
+    pub name: String
+
+impl Drop for Closing:
+    fn drop():
+        print("{self.name} {LATE}")
+
+struct Decoding[T]:
+    pub text: String
+
+impl Drop for Decoding[T]:
+    fn drop():
+        json.decode_text[T](self.text) catch:
+            return
+
+fn count(closing: Closing) -> Int:
+    return closing.name.len()
+
+fn length() -> Int:
+    decoding := Decoding[Page]("\{\}")
+    return decoding.text.len()
+
+# a closure can keep what it captures
+fn closing() -> fn() -> Int:
+    kept := Closing("d")
+    return fn() => kept.name.len()
+
+fn main():
+    print("{DROPPED} {IN_A_LIST} {GENERIC} {KEPT.name} {KEPT_IN_A_LIST.len()} {FUNCTION()}")

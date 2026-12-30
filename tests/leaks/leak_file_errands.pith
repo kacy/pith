@@ -1,0 +1,36 @@
+# whole files read and written by many tasks at once. most of these operations go to
+# another thread as one errand, which hands its result or its error back to the task.
+
+import leakprobe as probe
+import std.bytes as bytes
+import std.fs as fs
+
+fn failed[T](result: T!) -> Int:
+    return if result.is_ok: 0 else: result.err.len()
+
+fn round(dir: String, path: String) -> Int!:
+    fs.write(path, "some text\n".repeat(20))!
+    fs.append_bytes(path, bytes.from_string_utf8("é"))!
+    mut sum := fs.read(path)!.len() + fs.read_bytes(path)!.len()
+    sum += fs.read_bytes_range(path, 3, 9)!.len()
+    sum += failed(fs.read(dir)) + failed(fs.read_bytes(path + "/none")) + failed(fs.write(dir, path))
+    sum += failed(fs.read_bytes_range(dir, 0, 5)) + failed(fs.write_new(path, bytes.empty()))
+    return if fs.remove(path): sum else: 0
+
+fn rounds(dir: String, path: String, count: Int) -> Int:
+    mut sum := 0
+    for _ in 0..count:
+        sum += round(dir, path) catch 0
+    return sum
+
+fn main():
+    dir := fs.make_temp_dir("pith-leak-errands") catch "/tmp"
+    # each round makes some thirty system calls
+    tasks: List[Task[Int]] := []
+    for number in 0..16:
+        tasks.push(spawn rounds(dir, "{dir}/{number}", probe.rounds() / 160))
+    mut least := 1000000
+    for task in tasks:
+        least = min(least, await task)
+    fs.remove_tree(dir)
+    print(if least > 0: "{probe.peak_kb()}" else: "the calls failed")

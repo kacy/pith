@@ -5,6 +5,353 @@ numbers hold for their date, machine and commit. The current
 numbers are in [README.md](README.md), and the dated tuning notes are in
 [docs/history/performance-log.md](../docs/history/performance-log.md).
 
+## The full suite (2026-12-27)
+
+This sweep runs Pith with both of its backends against Go, Rust, C, C++ and
+Blood. Cranelift is the default backend, and LLVM is the one that
+`pith build --release` uses. The sweep from 2026-12-24 is
+[below](#the-full-suite-against-go-and-rust-2026-12-24).
+
+The parts of this sweep that have not been measured again are still in
+[README.md](README.md): the HTTP, zstd, gRPC, gateway and KV cache tables, the
+compile times and the table of CPU targets.
+
+### Setup
+
+- The machine is a Ryzen 9 9950X. Each program is pinned to one half of it
+  (CPUs 0-7 and 16-23) and gets 16 workers.
+- Versions: Pith at `81b37144` with Cranelift 0.130 and LLVM 23.1.5, Go 1.27.5,
+  Rust 1.100.1, GCC 16.2.1 and Blood 0.0.25.
+- `pith build` runs with its defaults, so the programs work on any x86-64 CPU.
+  Blood builds with `--release` for `x86-64-v3`, Rust with `-O`, and C and C++
+  with `-O2`.
+- Each time is a median of 5 rounds in milliseconds, process start included. A
+  round runs every program once, from a fresh copy of its file, because the
+  place of a file in memory can change its speed.
+- Every program has to print what Pith prints. In this sweep all of them did.
+
+To run it again:
+
+```
+bench/compare.sh                                  # Pith, Go, Rust, C and C++
+LLVM=1 BLOOD=<blood compiler> bench/compare.sh    # with the LLVM build and Blood
+TRIALS=3 bench/compare.sh map_update json_decode  # some of the rows
+```
+
+The rows are listed in `bench/compare.list`. The Go and Rust ports use the
+standard library, and a crate or module where it has nothing suitable
+(serde_json, tokio, hyper, RustCrypto, crc32fast, ruzstd, klauspost/compress).
+
+### At a glance
+
+| area | benchmarks | Cranelift against Go | LLVM against Go | Cranelift against Rust | LLVM against Rust |
+|---|---|---|---|---|---|
+| JSON decoding | `json_decode_shapes` (6 shapes) | 2.70-6.81x faster | 2.72-8.34x faster | 2.85x faster to level | 3.86x faster to level |
+| walking decoded JSON | `list_walk` | 1.44x faster | 2.15x faster | 1.22x slower | 1.22x faster |
+| JSON encoding | `json_encode` | 2.48-2.79x faster | 2.97-3.30x faster | 1.11x faster to 1.25x slower | 1.32x faster to 1.04x slower |
+| protobuf wire codec | `protobuf_codec` | 1.16-1.49x slower | 1.29x faster to 1.23x slower | 1.13-1.75x slower | 1.07x faster to 1.16x slower |
+| regex matching | `regex_match` | 4.49-14.68x faster | 5.75-18.72x faster | 1.03-1.73x slower | 1.24x faster to 1.35x slower |
+| gzip | `gzip_codec` | 1.28-1.55x faster | 1.87-2.03x faster | 1.91x faster to 1.71x slower | 3.03x faster to 1.42x slower |
+| TLS 1.3 on loopback | `tls_bench` | 1.23-1.97x faster | 1.25-2.14x faster | 1.05-1.32x slower | 1.03-1.22x slower |
+| HTTP head parsing | `http_head_read` | 2.35x faster | 3.27x faster | 1.68x slower | 1.21x slower |
+| service logic | `event_ledger`, `catalog_workload`, `std_pipeline` | 1.27-1.65x faster | 1.19-1.99x faster | 1.08x faster to 1.36x slower | 1.32x faster to 1.45x slower |
+| search index (BM25) | `search_index` | level to 1.06x slower | 1.17-1.18x faster | 1.16-1.27x slower | level to 1.03x slower |
+| sorting | `generic_sort` | 4.11-6.18x faster | 5.86-8.08x faster | 2.02x faster to 1.34x slower | 2.88x faster to 1.03x slower |
+| small hot maps | `map_update` | 1.53-3.67x faster | 1.48-3.68x faster | 1.39-2.48x faster | 1.38-2.40x faster |
+| large maps of structs | `map_churn` | 1.31-1.32x faster | 1.45-1.47x faster | 1.26-1.86x faster | 1.38-2.08x faster |
+| recursive enum tree | `ast_eval` | 1.44x slower | 1.40x slower | level | 1.03x faster |
+| arithmetic loop | `tight_loop` | level | (LLVM replaces the loop) | level | (LLVM replaces the loop) |
+| edit distance | `levenshtein` | 1.04x faster | 1.13x faster | 1.09x slower | level |
+| substring search | `substring_search` | 2.28-10.38x faster | 2.56-10.38x faster | 1.44-7.41x faster | 1.62-7.41x faster |
+| building strings | `string_build`, `string_buffer`, `csv_encode`, `path_clean_count` | 5.02x faster to 1.36x slower | 5.27x faster to 1.35x slower | level to 1.89x slower | 1.02x faster to 1.58x slower |
+| closures | `closure_calls`, `closure_error` | 2.00x faster to level | 1.09-2.04x faster | 1.42x faster to 1.18x slower | 1.44x faster to 1.08x slower |
+| reference cycles | `cyclic_graph`, `cyclic_graph_strong` | 1.67-5.59x slower | 1.42-5.55x slower | 1.46-2.40x slower | 1.24-2.38x slower |
+| channels and parallel work | `chan_fanout`, `cpu_parallel_sync` | 1.16-1.23x faster | 1.05-1.26x faster | 1.12-11.86x faster | 12.20x faster to level |
+| starting and switching tasks | `task_churn`, `task_pingpong`, `green_fanout`, `lock_sweep/spawn` | 2.54x faster to 1.63x slower | 2.49x faster to 1.62x slower | 3.48x faster to level | 3.85x faster to level |
+| locks and metrics | `lock_sweep`, `metrics_contention` | 1.65-61.99x faster | 2.61-68.43x faster | 2.75-40.49x faster | 3.38-44.70x faster |
+| reading small files | `lock_sweep/readfile` | 2.67x faster | 2.68x faster | 6.25x faster | 6.26x faster |
+
+A range covers the benchmarks of its area. "Level" means within 2%.
+
+### Compute and the standard library
+
+| benchmark | args | Cranelift | LLVM | Go | Rust | Cranelift/Go | LLVM/Go | Cranelift/Rust | LLVM/Rust |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| event_ledger | `200000` | 58.9 | 53.1 | 97.3 | 52.5 | 0.61x | 0.55x | 1.12x | 1.01x |
+| std_pipeline | `50000` | 52.4 | 42.9 | 85.5 | 56.6 | 0.61x | 0.50x | 0.93x | 0.76x |
+| catalog_workload | `4000` | 3.0 | 3.2 | 3.8 | 2.2 | 0.79x | 0.84x | 1.36x | 1.45x |
+| string_build | `2000000` | 29.4 | 29.1 | 41.3 | 23.0 | 0.71x | 0.70x | 1.28x | 1.27x |
+| closure_error | `2000000` | 181.6 | 165.9 | 181.4 | 154.0 | 1.00x | 0.91x | 1.18x | 1.08x |
+| tight_loop | `2000000000` | 352.9 | 9.9 | 352.4 | 352.8 | 1.00x | 0.03x | 1.00x | 0.03x |
+| levenshtein | `80 350 650` | 1230.4 | 1131.2 | 1278.3 | 1124.4 | 0.96x | 0.88x | 1.09x | 1.01x |
+| closure_calls | `50000000` | 29.6 | 29.1 | 59.3 | 42.0 | 0.50x | 0.49x | 0.70x | 0.69x |
+| substring_search | `20000` | 21.1 | 21.1 | 219.1 | 156.4 | 0.10x | 0.10x | 0.13x | 0.13x |
+| substring_search/absent | `500 long-absent` | 1.8 | 1.6 | 4.1 | 2.6 | 0.44x | 0.39x | 0.69x | 0.62x |
+| string_buffer/build | `current build 100000 200 200` | 409.1 | 389.7 | 2053.9 | 271.9 | 0.20x | 0.19x | 1.50x | 1.43x |
+| string_buffer/snapshot | `current snapshot 10000 200 200` | 281.9 | 278.4 | 206.6 | 284.3 | 1.36x | 1.35x | 0.99x | 0.98x |
+| cyclic_graph | `10000000` | 206.6 | 176.1 | 124.0 | 141.8 | 1.67x | 1.42x | 1.46x | 1.24x |
+| cyclic_graph_strong | `10000000` | 693.0 | 687.4 | 123.9 | 288.9 | 5.59x | 5.55x | 2.40x | 2.38x |
+| csv_encode | `5000 400` | 243.6 | 203.8 | 298.5 | 128.7 | 0.82x | 0.68x | 1.89x | 1.58x |
+| json_decode_shapes/small | `small 4 20000000` | 562.6 | 480.9 | 3832.0 | 1115.8 | 0.15x | 0.13x | 0.50x | 0.43x |
+| json_decode_shapes/wide | `wide 32 3000000` | 527.9 | 390.1 | 3254.8 | 1504.1 | 0.16x | 0.12x | 0.35x | 0.26x |
+| json_decode_shapes/nested | `nested 4 8000000` | 809.4 | 808.9 | 2371.2 | 798.6 | 0.34x | 0.34x | 1.01x | 1.01x |
+| json_decode_shapes/list | `list 32 400000` | 815.3 | 808.6 | 2201.6 | 850.7 | 0.37x | 0.37x | 0.96x | 0.95x |
+| json_decode_shapes/list_walk | `list_walk 32 5000` | 36.7 | 24.6 | 52.8 | 30.1 | 0.70x | 0.47x | 1.22x | 0.82x |
+| json_decode_shapes/map | `map 32 300000` | 376.2 | 378.4 | 1083.5 | 594.6 | 0.35x | 0.35x | 0.63x | 0.64x |
+| json_decode_shapes/float | `float 4 12000000` | 770.1 | 580.2 | 3573.5 | 953.1 | 0.22x | 0.16x | 0.81x | 0.61x |
+| json_encode/writer | `writer 20000` | 51.7 | 43.7 | 144.4 | 57.5 | 0.36x | 0.30x | 0.90x | 0.76x |
+| json_encode/dom | `dom 5000` | 73.0 | 61.0 | 181.1 | 58.6 | 0.40x | 0.34x | 1.25x | 1.04x |
+| protobuf_codec/encode | `encode 500000` | 67.1 | 44.6 | 57.7 | 38.4 | 1.16x | 0.77x | 1.75x | 1.16x |
+| protobuf_codec/decode | `decode 500000` | 96.7 | 79.7 | 64.9 | 85.5 | 1.49x | 1.23x | 1.13x | 0.93x |
+| regex_match/logs | `logs 400` | 44.6 | 34.8 | 200.2 | 25.8 | 0.22x | 0.17x | 1.73x | 1.35x |
+| regex_match/search | `search 800` | 14.8 | 11.6 | 217.2 | 14.4 | 0.07x | 0.05x | 1.03x | 0.81x |
+| gzip_codec/encode | `encode 160` | 21.4 | 13.5 | 27.4 | 40.9 | 0.78x | 0.49x | 0.52x | 0.33x |
+| gzip_codec/decode | `decode 600` | 21.7 | 18.0 | 33.6 | 12.7 | 0.65x | 0.54x | 1.71x | 1.42x |
+| tls_bench/handshake | `handshake 200` | 49.6 | 45.7 | 97.7 | 37.5 | 0.51x | 0.47x | 1.32x | 1.22x |
+| tls_bench/bulk | `bulk 256` | 64.6 | 63.4 | 79.5 | 61.7 | 0.81x | 0.80x | 1.05x | 1.03x |
+| path_clean_count | `2000000` | 320.0 | 200.2 | 743.3 | 179.0 | 0.43x | 0.27x | 1.79x | 1.12x |
+| map_update/string | `string 50000000 64` | 332.8 | 337.3 | 521.7 | 463.8 | 0.64x | 0.65x | 0.72x | 0.73x |
+| map_update/string_1k | `string 5000000 1000` | 38.7 | 39.8 | 59.1 | 57.8 | 0.65x | 0.67x | 0.67x | 0.69x |
+| map_update/string_100k | `string 5000000 100000` | 63.8 | 64.5 | 98.3 | 91.6 | 0.65x | 0.66x | 0.70x | 0.70x |
+| map_update/bytes | `bytes 50000000 64` | 340.0 | 339.5 | 1247.9 | 481.2 | 0.27x | 0.27x | 0.71x | 0.71x |
+| map_update/int | `int 100000000 64` | 283.4 | 293.2 | 656.1 | 703.3 | 0.43x | 0.45x | 0.40x | 0.42x |
+| map_churn/int_struct | `int_struct 100000 20` | 156.7 | 142.4 | 206.6 | 197.0 | 0.76x | 0.69x | 0.80x | 0.72x |
+| map_churn/string_struct | `string_struct 60000 16` | 104.4 | 93.4 | 137.0 | 194.2 | 0.76x | 0.68x | 0.54x | 0.48x |
+| ast_eval | `12 800` | 126.9 | 123.7 | 88.4 | 127.2 | 1.44x | 1.40x | 1.00x | 0.97x |
+| search_index/single | `single 40000 12000` | 352.2 | 305.5 | 359.3 | 303.4 | 0.98x | 0.85x | 1.16x | 1.01x |
+| search_index/parallel | `parallel 25000 160000 16` | 258.7 | 209.3 | 244.6 | 204.0 | 1.06x | 0.86x | 1.27x | 1.03x |
+| generic_sort/int | `current random int 100000 30` | 82.3 | 63.0 | 509.0 | 61.2 | 0.16x | 0.12x | 1.34x | 1.03x |
+| generic_sort/string | `current random string 100000 30` | 158.3 | 111.0 | 650.5 | 319.5 | 0.24x | 0.17x | 0.50x | 0.35x |
+| http_head_read | `1000000` | 212.3 | 152.7 | 499.5 | 126.6 | 0.43x | 0.31x | 1.68x | 1.21x |
+
+The hash kernels hash 256 MB. This table leaves out the time to build the
+input, which the `none` mode measures (83.7 ms for Cranelift, 79.9 for LLVM,
+81.0 for Go and 79.9 for Rust). That makes the short crc32 row noisy.
+
+| kernel | Cranelift | LLVM | Go | Rust | Cranelift/Go | LLVM/Go | Cranelift/Rust | LLVM/Rust |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| sha256 | 109.9 | 111.4 | 96.6 | 96.3 | 1.14x | 1.15x | 1.14x | 1.16x |
+| sha512 | 243.2 | 248.5 | 190.1 | 219.1 | 1.28x | 1.31x | 1.11x | 1.13x |
+| fnv1a | 236.2 | 190.5 | 188.6 | 190.5 | 1.25x | 1.01x | 1.24x | 1.00x |
+| crc32 | 15.4 | 16.3 | 7.7 | 7.2 | 2.00x | 2.12x | 2.14x | 2.26x |
+
+### Concurrency
+
+| benchmark | args | Cranelift | LLVM | Go | Rust | Cranelift/Go | LLVM/Go | Cranelift/Rust | LLVM/Rust |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| chan_fanout | `1000000` | 39.3 | 38.2 | 48.2 | 466.0 | 0.82x | 0.79x | 0.08x | 0.08x |
+| task_churn | `200000` | 674.4 | 609.2 | 675.6 | 2346.1 | 1.00x | 0.90x | 0.29x | 0.26x |
+| task_pingpong | `2000000` | 271.1 | 269.7 | 314.4 | 512.4 | 0.86x | 0.86x | 0.53x | 0.53x |
+| green_fanout | `2000000` | 398.1 | 396.2 | 244.6 | 393.2 | 1.63x | 1.62x | 1.01x | 1.01x |
+| cpu_parallel_sync | `200 1000000` | 646.8 | 715.2 | 748.2 | 722.5 | 0.86x | 0.96x | 0.90x | 0.99x |
+| lock_sweep/log | `log 16 100000000` | 23.9 | 13.8 | 39.4 | 3.6 | 0.61x | 0.35x | (a) | (a) |
+| lock_sweep/spawn | `spawn 16 1600000` | 34.8 | 35.6 | 88.5 | 99.9 | 0.39x | 0.40x | 0.35x | 0.36x |
+| lock_sweep/labels | `labels 16 1600000` | 26.5 | 20.1 | 57.6 | 82.8 | 0.46x | 0.35x | 0.32x | 0.24x |
+| lock_sweep/breaker | `breaker 16 50000000` | 19.8 | 13.6 | 60.5 | 54.4 | 0.33x | 0.22x | 0.36x | 0.25x |
+| lock_sweep/readfile | `readfile 16 200000` | 37.5 | 37.4 | 100.3 | 234.3 | 0.37x | 0.37x | 0.16x | 0.16x |
+| metrics_contention/counter (b) | `3 4000000 16 counter` | 8.5 | 7.7 | 526.9 | 344.2 | 0.02x | 0.01x | 0.02x | 0.02x |
+| metrics_contention/histogram (b) | `3 4000000 16 histogram` | 21.8 | 17.6 | 688.0 | 499.8 | 0.03x | 0.03x | 0.04x | 0.04x |
+| metrics_contention/labels | `3 1000000 16 labels` | 41.0 | 41.0 | 107.0 | 138.6 | 0.38x | 0.38x | 0.30x | 0.30x |
+
+(a) Rust's `tracing::debug!` checks the log level inline, and `std.log.debug`
+and Go's `slog.Debug` make a call each time.
+
+(b) `std.metrics` spreads each counter and histogram over 16 cache lines. The
+small registries in the Go and Rust ports keep one cell for each series, which
+all 16 workers write.
+
+### Against C and C++
+
+| benchmark | Cranelift | LLVM | C | C++ | Cranelift/C | LLVM/C | Cranelift/C++ | LLVM/C++ |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| string_build | 29.4 | 29.1 | 49.3 | 22.5 | 0.60x | 0.59x | 1.31x | 1.29x |
+| tight_loop | 352.9 | 9.9 | 351.6 | - | 1.00x | 0.03x | - | - |
+| spectral_norm | 290.0 | 184.8 | 124.1 | - | 2.34x | 1.49x | - | - |
+| fannkuch_redux | 167.6 | 156.9 | 141.6 | - | 1.18x | 1.11x | - | - |
+| mandelbrot | 637.3 | 593.9 | 565.2 | - | 1.13x | 1.05x | - | - |
+| binary_trees (d) | 168.7 | 149.8 | 133.9 | - | 1.26x | 1.12x | - | - |
+| levenshtein | 1230.4 | 1131.2 | 1943.8 | - | 0.63x | 0.58x | - | - |
+| closure_calls | 29.6 | 29.1 | 39.0 | 39.4 | 0.76x | 0.75x | 0.75x | 0.74x |
+| substring_search | 21.1 | 21.1 | 522.2 | 855.3 | 0.04x | 0.04x | 0.02x | 0.02x |
+| substring_search/absent | 1.8 | 1.6 | 6.5 | 10.7 | 0.28x | 0.25x | 0.17x | 0.15x |
+| hash_kernels/fnv1a | 319.9 | 270.4 | 269.3 | - | 1.19x | 1.00x | - | - |
+| hash_kernels/crc32 | 99.1 | 96.2 | 159.7 | - | 0.62x | 0.60x | - | - |
+| string_buffer/build | 409.1 | 389.7 | - | 518.3 | - | - | 0.79x | 0.75x |
+| string_buffer/snapshot | 281.9 | 278.4 | - | 380.6 | - | - | 0.74x | 0.73x |
+| cyclic_graph | 206.6 | 176.1 | 3.4 | 133.2 | (c) | (c) | 1.55x | 1.32x |
+| csv_encode | 243.6 | 203.8 | 111.0 | 192.1 | 2.19x | 1.84x | 1.27x | 1.06x |
+| path_clean_count | 320.0 | 200.2 | 209.2 | - | 1.53x | 0.96x | - | - |
+| map_update/string | 332.8 | 337.3 | 485.2 | 372.5 | 0.69x | 0.70x | 0.89x | 0.91x |
+| map_update/string_1k | 38.7 | 39.8 | 52.4 | 53.1 | 0.74x | 0.76x | 0.73x | 0.75x |
+| map_update/string_100k | 63.8 | 64.5 | 100.2 | 96.7 | 0.64x | 0.64x | 0.66x | 0.67x |
+| map_update/bytes | 340.0 | 339.5 | 479.9 | 411.7 | 0.71x | 0.71x | 0.83x | 0.82x |
+| map_update/int | 283.4 | 293.2 | 234.2 | 247.1 | 1.21x | 1.25x | 1.15x | 1.19x |
+| search_index/single | 352.2 | 305.5 | - | 299.5 | - | - | 1.18x | 1.02x |
+| search_index/parallel | 258.7 | 209.3 | - | 200.0 | - | - | 1.29x | 1.05x |
+| generic_sort/int | 82.3 | 63.0 | 264.7 | 162.8 | 0.31x | 0.24x | 0.51x | 0.39x |
+| generic_sort/string | 158.3 | 111.0 | 448.4 | 308.7 | 0.35x | 0.25x | 0.51x | 0.36x |
+
+A dash means that there is no port in that language. The hash rows include
+building the input. `hash_kernels.c` computes CRC32 from tables, and
+`generic_sort.c` uses `qsort`, which calls its comparison through a pointer.
+
+(c) GCC removes the allocation from `cyclic_graph.c`, so the C++ port with
+`shared_ptr` is the one to compare with.
+
+(d) `binary_trees` was run again at `760abadf`, with the C program, after Pith
+stopped allocating enum variants without fields.
+
+### Against Blood
+
+[Blood](https://blood-lang.org) is a young systems language that compiles
+through LLVM. These rows and the tools below were run again at `de0689d3` with
+Blood 0.0.25. The rows are sorted from Pith's best to its worst.
+
+| benchmark | args | Cranelift | LLVM | Blood | Cranelift/Blood | LLVM/Blood |
+|---|---|---:|---:|---:|---:|---:|
+| tight_loop | `2000000000` | 352.5 | 9.8 | 382.2 | 0.92x | 0.03x |
+| mandelbrot | `4000` | 637.5 | 593.4 | 585.7 | 1.09x | 1.01x |
+| spectral_norm | `2500` | 289.8 | 183.4 | 179.5 | 1.61x | 1.02x |
+| map_update/string_100k | `string 5000000 100000` | 63.5 | 65.8 | 63.5 | 1.00x | 1.04x |
+| ast_eval | `12 800` | 124.9 | 123.1 | 112.7 | 1.11x | 1.09x |
+| search_index/parallel (e) | `parallel 25000 160000 16` | 261.9 | 210.5 | 190.5 | 1.37x | 1.10x |
+| fannkuch_redux | `10` | 167.2 | 156.3 | 139.5 | 1.20x | 1.12x |
+| search_index/single | `single 40000 12000` | 354.4 | 304.4 | 249.7 | 1.42x | 1.22x |
+| levenshtein | `80 350 650` | 1231.2 | 1131.1 | 884.8 | 1.39x | 1.28x |
+| map_update/int | `int 100000000 64` | 283.6 | 309.1 | 225.6 | 1.26x | 1.37x |
+| map_update/string | `string 50000000 64` | 335.9 | 345.5 | 236.0 | 1.42x | 1.46x |
+| map_update/string_1k | `string 5000000 1000` | 38.8 | 39.3 | 26.2 | 1.48x | 1.50x |
+| json_encode/writer | `writer 20000` | 52.0 | 43.8 | 28.7 | 1.81x | 1.53x |
+| nbody | `5000000` | 187.0 | 199.1 | 112.6 | 1.66x | 1.77x |
+| map_churn/string_struct | `string_struct 60000 16` | 103.3 | 92.3 | 50.0 | 2.07x | 1.85x |
+| binary_trees | `16` | 168.3 | 148.0 | 72.3 | 2.33x | 2.05x |
+| map_churn/int_struct | `int_struct 100000 20` | 155.9 | 140.8 | 57.7 | 2.70x | 2.44x |
+
+(e) Blood's time varies on this row. In 11 more rounds it took 179 ms, and
+LLVM's build 211 ms.
+
+Cranelift's build is faster than Blood on `tight_loop` and level with it on
+`map_update/string_100k`. LLVM's is within 12% of Blood on 6 of the 16 rows that
+it runs as written. `json_encode/writer` was 1.10x in the last sweep, before Blood
+0.0.25 made it 27% faster. Some of the largest gaps have known causes:
+
+- `binary_trees`: a node in Blood's program is a box with one owner and two
+  optional boxes in it. In Pith it is a counted object: a tag and two pointers
+  after a 32-byte header.
+- `map_churn`: Blood keeps the struct in the map's own table, and Pith keeps a
+  pointer to a counted object.
+- `nbody`: Blood's port keeps the bodies in a struct with one array of five
+  elements for each coordinate, and its compiler asks LLVM to unroll a loop over a
+  whole array of at most 64 elements. The Pith program uses lists, whose length is
+  only known when it runs. (The Rust port takes 113.2 ms.)
+
+#### Command-line tools
+
+`bench/tools_bench.py` times the programs in `tools/` against Blood's own
+versions and the usual tools, in milliseconds. Each row checks that the outputs
+match. `pjq` and `pawk` cover filters, projections and totals, and `jq`, `bjq`,
+`gawk` and `bawk2` are whole languages.
+
+| workload | Cranelift | LLVM | bgrep | rg | grep |
+|---|---:|---:|---:|---:|---:|
+| std/ literal -l | 1.97 | 2.03 | 1.27 | 4.50 | 2.20 |
+| std/ literal -n | 2.11 | 2.09 | 1.48 | 3.48 | 3.53 |
+| /usr/include literal -l | 31.09 | 30.87 | 25.06 | 28.88 | 171.77 |
+| /usr/include literal -i -l | 31.40 | 32.04 | 24.69 | 32.20 | 190.60 |
+| /usr/include regex -l | 31.43 | 31.12 | 25.41 | 29.27 | 329.12 |
+| log literal -c (1 worker) | 8.11 | 8.20 | 8.84 | 9.57 | 24.06 |
+| log literal -c | 9.99 | 9.79 | 3.86 | 9.28 | 24.52 |
+| log literal lines | 10.04 | 10.40 | 4.67 | 10.65 | 24.77 |
+| log literal -i -c | 9.99 | 10.45 | 4.04 | 12.84 | 26.33 |
+| log regex -c, ERROR\|WARN | 10.81 | 10.41 | 5.19 | 23.76 | 21.18 |
+| log regex -c, ERROR.*500 | 11.52 | 11.30 | 6.95 | 23.07 | 36.87 |
+
+| workload | Cranelift | LLVM | bjq | jq |
+|---|---:|---:|---:|---:|
+| extract -r | 70.83 | 49.65 | 41.93 | 518.16 |
+| project -c | 94.62 | 68.22 | 52.98 | 726.52 |
+| count | 63.80 | 45.15 | 266.80 | 516.32 |
+| sum | 68.10 | 47.53 | 304.92 | 554.40 |
+| sum (8 workers) | 25.88 | 22.73 | 309.00 | 555.49 |
+| array extract -r | 17.87 | 11.70 | 10.10 | 128.35 |
+
+| workload | Cranelift | LLVM | bawk2 | gawk |
+|---|---:|---:|---:|---:|
+| filter, count | 17.18 | 11.31 | 24.09 | 68.13 |
+| filter, sum | 20.01 | 13.74 | 25.90 | 79.68 |
+| filter, sum (8 workers) | 10.58 | 10.08 | 26.13 | 79.39 |
+| filter, print | 24.02 | 17.12 | 28.35 | 82.99 |
+| filter, sum, gsub | 24.49 | 16.02 | 57.28 | 151.00 |
+| filter, sum, gsub (8 workers) | 11.06 | 10.29 | 57.58 | 151.71 |
+
+| workload | Cranelift | LLVM | bfd | fd | find |
+|---|---:|---:|---:|---:|---:|
+| std/ all files | 0.52 | 0.53 | 0.57 | 3.88 | 0.46 |
+| /usr/include .h files | 5.43 | 5.42 | 4.13 | 9.62 | 18.42 |
+| /usr/include name has socket | 4.12 | 4.06 | 3.81 | 10.11 | 16.85 |
+| /usr/include depth 2 | 1.95 | 1.95 | 1.55 | 5.84 | 3.24 |
+| /usr/include directories | 4.27 | 4.26 | 3.83 | 10.07 | 14.15 |
+| /usr/include .h files (1 worker) | 12.89 | 12.88 | 9.82 | 32.24 | 17.74 |
+
+| workload | Cranelift | LLVM | bdu | du |
+|---|---:|---:|---:|---:|
+| /usr/share/doc -sb | 2.45 | 2.45 | 2.24 | 6.95 |
+| std/ -sb | 0.56 | 0.56 | 0.86 | 0.43 |
+| /usr/include -sb | 6.43 | 6.52 | 17.62 | 36.82 |
+| /usr/include -b -d 1 | 6.81 | 6.80 | 18.28 | 36.93 |
+| /usr/include -sb (1 worker) | 36.36 | 35.65 | 35.42 | 39.15 |
+
+Pith's tools are ahead of Blood's on every `pawk` row, on the `pjq` totals
+(4.2x on `count`) and on `pdu` in `/usr/include` with several workers (2.7x).
+Blood's are ahead on `pgrep` with several workers, on `pfd` in `/usr/include`,
+and on `pjq` when it prints what it finds, where the LLVM build is 16 to 29%
+behind. `pgrep` reads a file in pieces and does not map it into memory, because
+a mapped file that another program cuts short ends the process.
+
+### Where Pith stands
+
+Cranelift's build is faster than Go on 49 of 63 rows and faster than Rust on 32
+of 64 (geometric means of 0.52x and 0.77x the time). LLVM's build is faster
+than Go on 52 of 62 and faster than Rust on 35 of 63 (0.45x and 0.67x). The
+counts leave out `hash_kernels/none`, and `tight_loop` for LLVM.
+
+LLVM's build is more than 3% faster than Cranelift's on 40 of 67 rows. It gains
+most on gzip and protobuf encoding, path cleaning, walking JSON,
+`spectral_norm` and sorting, at 1.3 to 1.6 times the speed. It is slower on
+`cpu_parallel_sync` (11%), `catalog_workload` (7%, on a 3 ms row), `nbody` (6%)
+and `map_update/int` (3%).
+
+Pith is slowest compared with the others on these:
+
+- Reference cycles and allocation: `cyclic_graph`, `cyclic_graph_strong`,
+  `binary_trees`.
+- Recursive enums against Go (`ast_eval`).
+- Protobuf, CSV writing and regex matching against Rust, mostly with Cranelift.
+- Starting many tasks from the main thread (`green_fanout`). The main thread is
+  not a worker, so its tasks go through the shared queue.
+- KV traffic in batches of 16 against Go, and the gateway against `hyper` from
+  256 connections on.
+
+### Changes since 2026-12-24
+
+These compare this build with `main` at `3ea2fd44`, run in turns on the same
+day. With Cranelift:
+
+| what | before | now | why |
+|---|---:|---:|---|
+| `lock_sweep/readfile` | 71.5 ms | 35.1 ms | a worker with nothing else to run makes file calls itself |
+| `pdu` on `/usr/include` | 10.4 ms | 7.0 ms | the same |
+| `pgrep` and `pfd` in `/usr/include` | | 11 to 18% less | the same |
+| `regex_match` | 50.5 / 15.4 ms | 43.4 / 13.7 ms | a variable bound to a parameter's field takes no count |
+| `pjq` | | 5 to 9% less | the same |
+| `map_churn` | 172.5 / 112.0 ms | 154.2 / 100.4 ms | a large map frees its values in memory order |
+
+`http_head_read` got 4% slower, from code placement: the functions it runs did
+not change. `json_encode/dom`, `protobuf_codec` and `gzip_codec/encode` got 3
+to 4% faster. All other rows are within 3%, or too noisy to tell. The 643 ms
+for `lock_sweep/readfile` in the 2026-12-24 table came from a sandbox that
+slows every file call down.
+
 ## The full suite against Go and Rust (2026-12-24)
 
 ### At a glance

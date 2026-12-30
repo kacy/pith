@@ -25,7 +25,7 @@ from errors import Diagnostic, has_errors
 from lexer import int_literal_magnitude
 from checker_modules import module_generic_target_name, module_default_alias, module_import_target_name, split_qualified_name, split_variant_pattern_name
 import checker_tables as ct
-from checker_tables import CheckerTablesSnapshot, c_set_expr_type, c_has_expr_type, record_definition, register_struct_instance_meta, struct_instance_decl_of, register_enum_instance_meta, enum_instance_decl_of, register_struct_decl_module, register_generic_decl_module, generic_decl_module_of, has_declaration_module, has_generic_decl_module, register_impl_member_module, declaration_module, struct_declared_module, is_runtime_buffer_type, register_interface_decl_node, interface_declaration_node, register_implementation, has_implementation_key, declaration_has_generic_params, is_interface_type, interface_value_blocker, is_interface_value_type, encode_tid_list, register_extern_struct, is_type_argument, note_type_argument
+from checker_tables import CheckerTablesSnapshot, c_set_expr_type, c_has_expr_type, record_definition, register_struct_instance_meta, struct_instance_decl_of, register_enum_instance_meta, enum_instance_decl_of, register_struct_decl_module, register_generic_decl_module, generic_decl_module_of, has_declaration_module, has_generic_decl_module, register_impl_member_module, declaration_module, struct_declared_module, is_runtime_buffer_type, register_interface_decl_node, interface_declaration_node, register_implementation, has_implementation_key, declaration_has_generic_params, is_interface_type, interface_value_blocker, is_interface_value_type, encode_tid_list, register_extern_struct, is_type_argument, note_type_argument, note_constructor_name
 from checker_instances import InstancesSnapshot, add_request, enter_new_type, enter_request, enter_type_request, instance_refusal, reset_instances, restore_instances_snapshot, take_instances_snapshot
 import checker_guards as cg
 from checker_guards import GuardStateSnapshot, register_struct_field_guard, struct_field_guard_of, is_weak_field, register_struct_field_frozen, register_struct_field_weak, locked_paths_contains, push_locked_path, pop_locked_path, swap_locked_paths, restore_locked_paths, enter_guard_lambda, leave_guard_lambda, guard_of_value, path_is_held, all_shards_are_held, shard_index_key_pair, require_held_key, require_sharded_held_key, check_guarded_field, locked_path_text, locked_path_key, locked_path_names, locked_body_reassigns, locked_path_has_indexed_prefix, note_locked_path_fields, buffer_path, note_field_write, note_shared_field_site, check_guard_rules, check_lock_escapes_in_block, holds_shared_buffer_type
@@ -284,9 +284,6 @@ mut checking_receiver_idx := -1
 mut waiting_aliases: Map[String, Int] := {}
 mut waiting_aliases_module := ""
 mut settling_aliases: Set[String] := {}
-# the declaration of each type alias of the program. type_names.pith has
-# given each a name of its own.
-mut alias_declarations: Map[String, Int] := {}
 # the value of a lambda node that stands for a method without a call (see
 # check_method_value). its parameters have no written types: they take those of the
 # method.
@@ -325,7 +322,6 @@ pub fn initialize_checker(file_path: String):
     name_visibility.clear()
     declaring_modules.clear()
     struct_field_default_nodes.clear()
-    alias_declarations.clear()
     predeclared_type_ids.clear()
     generic_declaration_map.clear()
     interface_assoc_types.clear()
@@ -1772,7 +1768,6 @@ fn settle_waiting_alias(name: String):
     settling_aliases.remove(name)
     if waiting_aliases.contains_key(name):
         register_module_type_name(name, target)
-        alias_declarations[name] = alias_idx
         # an alias of an enum names its variants too, and the enum's name is a binding
         if get_type_info(target).kind == "enum":
             define_binding_at(current_scope, name, target, false, alias_idx)
@@ -6092,8 +6087,8 @@ fn check_function_call(node: Node, scope_id: Int) -> Int:
                 return TID_ERR
             info := get_type_info(struct_tid)
             if info.kind == "struct":
-                # what the emitter knows an alias by (type_aliases.pith)
-                record_definition(callee_idx, alias_declarations.get_default(name, -1))
+                # the name can be an alias, and the emitter needs the type (type_aliases.pith)
+                note_constructor_name(callee_idx)
                 if is_builtin_type_name(info.name):
                     return check_lock_constructor(name, struct_tid, arg_indices, scope_id)
                 # an interface has no fields and no constructor
@@ -8079,6 +8074,7 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
             if ctor_tid >= 0:
                 ctor_info := get_type_info(ctor_tid)
                 if ctor_info.kind == "struct":
+                    note_constructor_name(checker_current_node_index())
                     if is_builtin_type_name(ctor_info.name):
                         return check_lock_constructor(ctor_type_name, ctor_tid, arg_indices, scope_id)
                     # an interface has no fields and no constructor
@@ -11825,7 +11821,6 @@ pub struct CheckerSnapshot:
     pub declaring_modules: Map[String, List[String]]
     pub predeclared_type_ids: Map[Int, Int]
     pub struct_field_default_nodes: Map[String, Int]
-    pub alias_declarations: Map[String, Int]
     pub generic_declaration_map: Map[String, Int]
     pub checking_test_decl: Bool
     pub interface_assoc_types: Map[String, String]
@@ -11908,7 +11903,6 @@ pub fn take_checker_snapshot() -> CheckerSnapshot:
         declaring_modules: copy_lists(declaring_modules),
         predeclared_type_ids: predeclared_type_ids.copy(),
         struct_field_default_nodes: struct_field_default_nodes.copy(),
-        alias_declarations: alias_declarations.copy(),
         generic_declaration_map: generic_declaration_map.copy(),
         checking_test_decl: checking_test_decl,
         interface_assoc_types: interface_assoc_types.copy(),
@@ -11992,7 +11986,6 @@ pub fn restore_checker_snapshot(s: CheckerSnapshot):
     declaring_modules = copy_lists(s.declaring_modules)
     predeclared_type_ids = s.predeclared_type_ids.copy()
     struct_field_default_nodes = s.struct_field_default_nodes.copy()
-    alias_declarations = s.alias_declarations.copy()
     generic_declaration_map = s.generic_declaration_map.copy()
     checking_test_decl = s.checking_test_decl
     interface_assoc_types = s.interface_assoc_types.copy()

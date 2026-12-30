@@ -44,6 +44,10 @@ mut extern_signatures: Map[Int, String] := {}
 # the nodes in the brackets of an index that the checker read as types, as the `String!` of
 # `Channel[String!]()`. the parser makes an expression of each.
 mut type_arguments: Set[Int] := {}
+# what a call names, where that is a struct or a builtin lock whose value it makes: the callee,
+# or the whole call in `shapes.Point(1, 2)`. the name can be an alias of the type. it has no entry
+# in definition_of, where a callee that isn't a function is a variable.
+mut constructor_names: Set[Int] := {}
 
 # the same for the functions that the program declares itself, by their names
 mut program_externs: Map[String, String] := {}
@@ -72,6 +76,7 @@ pub struct CheckerTablesSnapshot:
     pub interface_decl_index: Map[String, Int]
     pub extern_signatures: Map[Int, String]
     pub type_arguments: Set[Int]
+    pub constructor_names: Set[Int]
     pub program_externs: Map[String, String]
     pub extern_structs: Map[Int, Int]
 
@@ -92,6 +97,7 @@ pub fn reset_checker_tables():
     interface_decl_index.clear()
     extern_signatures.clear()
     type_arguments.clear()
+    constructor_names.clear()
     program_externs.clear()
     extern_structs.clear()
 
@@ -113,6 +119,7 @@ pub fn take_checker_tables_snapshot() -> CheckerTablesSnapshot:
         interface_decl_index: interface_decl_index.copy(),
         extern_signatures: extern_signatures.copy(),
         type_arguments: type_arguments.copy(),
+        constructor_names: constructor_names.copy(),
         program_externs: program_externs.copy(),
         extern_structs: extern_structs.copy())
 
@@ -133,6 +140,7 @@ pub fn restore_checker_tables_snapshot(s: CheckerTablesSnapshot):
     interface_decl_index = s.interface_decl_index.copy()
     extern_signatures = s.extern_signatures.copy()
     type_arguments = s.type_arguments.copy()
+    constructor_names = s.constructor_names.copy()
     program_externs = s.program_externs.copy()
     extern_structs = s.extern_structs.copy()
 
@@ -201,6 +209,14 @@ pub fn note_type_argument(idx: Int):
 ## been at the index that it is in.
 pub fn is_type_argument(idx: Int) -> Bool:
     return type_arguments.contains(idx)
+
+## note that the callee or the `shapes.Point(...)` at `idx` names a type.
+pub fn note_constructor_name(idx: Int):
+    constructor_names.add(idx)
+
+## whether the callee or the `shapes.Point(...)` at `idx` names a type.
+pub fn is_constructor_name(idx: Int) -> Bool:
+    return constructor_names.contains(idx)
 
 ## note the machine types of a declaration of a C function: its result, and then its
 ## parameters.

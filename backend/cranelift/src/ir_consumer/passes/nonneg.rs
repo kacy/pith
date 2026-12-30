@@ -425,13 +425,6 @@ pub(crate) fn var_ranges(
     is_global: impl Fn(&str) -> bool,
     is_user_function: impl Fn(&str) -> bool,
 ) -> HashMap<String, IntRange> {
-    let mut local_names: HashSet<&str> = param_names.iter().map(String::as_str).collect();
-    for parts in tokenized {
-        if parts.first() == Some(&"store") && parts.len() >= 3 {
-            local_names.insert(parts[1]);
-        }
-    }
-
     let mut defs: HashMap<usize, Vec<RangeDef>> = HashMap::new();
     let mut stores: Vec<(&str, Option<usize>)> = Vec::new();
     for i in 0..param_names.len() {
@@ -520,12 +513,10 @@ pub(crate) fn var_ranges(
             },
             "call" if parts.len() >= 4 => {
                 let fname = parts[2];
-                let shadowed =
-                    is_user_function(fname) || is_global(fname) || local_names.contains(fname);
-                if !shadowed {
-                    IntRange::call_result(fname).map_or(RangeDef::Unknown, RangeDef::Bounded)
-                } else {
+                if is_user_function(fname) {
                     RangeDef::Unknown
+                } else {
+                    IntRange::call_result(fname).map_or(RangeDef::Unknown, RangeDef::Bounded)
                 }
             }
             op if is_single_dest_ir_op(op) => RangeDef::Unknown,

@@ -225,7 +225,8 @@ mut place_takes: Map[Int, Takes] := {}
 # (`mut tasks := []`), keyed by binding arena index, valued with the
 # literal's node index. such a name is open: it has no element type until the
 # first use that names one, and the entry is dropped then. see
-# settle_open_binding.
+# settle_open_binding. a name bound to a value whose type has unknown parts, such
+# as `[none]`, is open as well, but no error when nothing ever names them.
 mut open_empty_literal_bindings: Map[Int, Int] := {}
 # empty literals, and uses of open names, that had no type when they were
 # checked. one that still has none when the walk ends is an error. see
@@ -3481,6 +3482,11 @@ fn argument_widens_to_optional(expr_idx: Int, actual_tid: Int, expected_tid: Int
     # in the right shape. an earlier form refused every optional value here,
     # so the deeper wrap was never recorded and the emitter, reading the
     # value's kind, forwarded the inner shell as the outer one (#1051).
+    #
+    # where the target holds an unknown type, as an element of `[none]` does, an
+    # optional is that target too.
+    if types_structurally_equal(actual_tid, expected_tid):
+        return false
     expected_info := get_type_info(expected_tid)
     if expected_info.kind != "optional" or expected_info.inner < 0:
         return false
@@ -3578,10 +3584,12 @@ fn struct_min_required_fields(struct_name: String, info: TypeInfo) -> Int:
     return min_required
 
 # the binding of an open name, one bound to an empty literal with no type yet
-# (`e := []`), or -1.
+# (`e := []`) or to a value whose type has unknown parts (`e := [none]`), or -1.
 fn open_binding(value_idx: Int, scope_id: Int) -> Int:
+    if open_empty_literal_bindings.is_empty() or scope_id < 0:
+        return -1
     node := get_node(value_idx)
-    if node.kind != "ident" or scope_id < 0:
+    if node.kind != "ident":
         return -1
     binding_index := lookup_binding_index(scope_id, node.value)
     if binding_index >= 0 and open_empty_literal_bindings.contains_key(binding_index):
@@ -4067,6 +4075,9 @@ fn check_binding_statement(node_idx: Int, scope_id: Int):
             # the annotation here, where the fix is one edit away.
             if generic_enum_construction_base(val_node) != "":
                 report_uninferred_enum(node.children[0])
+        elif has_unknown_part(val_type) and not is_none_type(val_type):
+            # `[none]` leaves its element type open in the same way
+            open_empty_literal_bindings.insert(lookup_binding_index(scope_id, name), node.children[0])
 
 # the binding of the whole tuple in `(a, b) := expr`, whose value the parser
 # writes as the hidden name and the number of names on the left
@@ -4204,6 +4215,13 @@ fn check_assignment(node_idx: Int, scope_id: Int):
     val_type := c_check_expr(value_idx, scope_id)
     if op == "=" and is_error_type(target_type):
         target_type = type_open_target(target_idx, value_idx, val_type, scope_id)
+    elif op == "=" and not is_error_type(val_type) and has_unknown_part(target_type):
+        if target_node.kind == "index" and target_node.children.len() >= 2:
+            target_type = held_type(settle_held_type(target_node.children[0], val_type, scope_id))
+            c_set_expr_type(target_idx, target_type)
+        else:
+            settle_known_parts(target_idx, val_type, scope_id)
+            target_type = c_get_expr_type(target_idx)
     is_field := target_node.kind == "field_access" and not is_member
     if is_field:
         note_field_write(c_get_expr_type(target_node.children[0]), target_node.value, target_idx)
@@ -4938,9 +4956,14 @@ fn check_expression_implementation(node_idx: Int, scope_id: Int) -> Int:
         return TID_NONE
     if node.kind == "ident":
         name_type := check_identifier(node_idx, node.value, scope_id)
-        if is_error_type(name_type) and open_empty_literal_bindings.len() > 0:
+        if open_binding(node_idx, scope_id) < 0:
+            return name_type
+        if is_error_type(name_type):
             return type_open_name(node_idx, scope_id)
-        return name_type
+        c_set_expr_type(node_idx, name_type)
+        if literal_targets.contains_key(node_idx):
+            settle_known_parts(node_idx, literal_targets[node_idx], scope_id)
+        return c_get_expr_type(node_idx)
     if node.kind == "self":
         return check_identifier(node_idx, "self", scope_id)
     if node.kind == "unary":
@@ -5379,6 +5402,8 @@ fn check_binary_expression(node: Node, scope_id: Int) -> Int:
     if op == "eq" or op == "neq":
         settle_empty_value(node.children[0], right, scope_id)
         settle_empty_value(node.children[1], left, scope_id)
+        settle_known_parts(node.children[0], right, scope_id)
+        settle_known_parts(node.children[1], left, scope_id)
         left = c_get_expr_type(node.children[0])
         right = c_get_expr_type(node.children[1])
 
@@ -7988,6 +8013,10 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
     if is_error_type(receiver_type):
         refuse_member_of_type(node.children[0], method_name)
         return TID_ERR
+    if ["list", "map"].contains(get_type_info(receiver_type).kind) and has_unknown_part(receiver_type):
+        stored := container_from_store(get_type_info(receiver_type).kind, method_name, arg_indices, scope_id)
+        if not is_error_type(stored):
+            receiver_type = settle_held_type(node.children[0], held_type(stored), scope_id)
     mut recv_info := get_type_info(receiver_type)
     mut dispatch_type := receiver_type
     if recv_info.kind == "optional":
@@ -8003,6 +8032,9 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
                 report_error("E207", "unwrap_or expects 1 argument, got " + arg_indices.len().to_string())
                 return recv_info.inner
             check_argument_type(arg_indices[0], recv_info.inner, scope_id)
+            if has_unknown_part(recv_info.inner):
+                known := common_type([recv_info.inner, c_get_expr_type(argument_expression_index(arg_indices[0]))])
+                return if known < 0: recv_info.inner else: known
             return recv_info.inner
         report_error_with_fix("E209", type_text(receiver_type) + " has no method '" + method_name + "'", "unwrap the optional first with `?`, `if let`, `match`, or `.unwrap_or(...)`")
         return TID_ERR
@@ -9247,6 +9279,7 @@ fn settle_catch(node_idx: Int, node: Node, ok_type: Int, fallback_type: Int, sco
     if types_compatible(fallback_type, ok_type) == false and not interface_value_accepts(node.children[1], fallback_type, ok_type):
         report_error("E219", "catch fallback type mismatch: expected " + type_text(ok_type) + ", got " + type_text(fallback_type))
         return TID_ERR
+    settle_known_parts(node.children[1], ok_type, scope_id)
     return ok_type
 
 # whether the ok value of the result at `result_idx` goes where `declared` is wanted. it has no
@@ -9320,25 +9353,38 @@ fn unify_branch_types(result_type: Int, arm_type: Int) -> Int:
     if is_none_type(arm_type):
         return optional_over(result_type)
     if types_structurally_equal(arm_type, result_type):
-        return without_none(result_type, arm_type)
+        return with_known_parts(result_type, arm_type)
     rinfo := get_type_info(result_type)
     if rinfo.kind == "optional":
-        if rinfo.inner == arm_type or types_structurally_equal(rinfo.inner, arm_type):
-            return result_type
+        if types_structurally_equal(rinfo.inner, arm_type):
+            return with_known_inner(result_type, arm_type)
     ainfo := get_type_info(arm_type)
     if ainfo.kind == "optional":
-        if ainfo.inner == result_type or types_structurally_equal(ainfo.inner, result_type):
-            return arm_type
+        if types_structurally_equal(ainfo.inner, result_type):
+            return with_known_inner(arm_type, result_type)
     return -1
 
-# `tid`, with the optional that `other` has wherever `tid` only has the type of a
-# bare `none`. the two have the same shape. in `if c: (none, 1) else: pair` the
-# first branch says nothing about what its optional holds, and code that reads
-# the value has to know, to count it.
-fn without_none(tid: Int, other: Int) -> Int:
-    if tid == other or is_none_type(other):
+# whether a part of the type is not known. a bare `none` does not say what its optional holds:
+# `(none, 1)` has no optional at all in its type, and `[none]` is a list of optionals of an
+# unknown type.
+fn has_unknown_part(tid: Int) -> Bool:
+    if is_error_type(tid) or is_none_type(tid):
+        return true
+    info := get_type_info(tid)
+    return match info.kind:
+        "list" | "optional" => has_unknown_part(info.inner)
+        "map" => has_unknown_part(info.value_type)
+        "tuple" => not info.elements.filter(has_unknown_part).is_empty()
+        "function" => has_unknown_part(info.return_type)
+        _ => false
+
+# `tid`, with the parts of `other` where `tid` does not know its own. the two have the same
+# shape. code that uses the value has to know the parts: it counts a string and not an int, and
+# compares each in its way.
+fn with_known_parts(tid: Int, other: Int) -> Int:
+    if tid == other or is_none_type(other) or is_error_type(other):
         return tid
-    if is_none_type(tid):
+    if is_none_type(tid) or is_error_type(tid):
         return other
     info := get_type_info(tid)
     other_info := get_type_info(other)
@@ -9347,20 +9393,91 @@ fn without_none(tid: Int, other: Int) -> Int:
             mut elements: List[Int] := []
             mut changed := false
             for element, i in info.elements:
-                settled := without_none(element, other_info.elements[i])
-                changed = changed or settled != element
-                elements.push(settled)
+                known := with_known_parts(element, other_info.elements[i])
+                changed = changed or known != element
+                elements.push(known)
             return if changed: add_type_info(ti_tuple(elements)) else: tid
         "list" =>
-            element := without_none(info.inner, other_info.inner)
-            return if element == info.inner: tid else: add_type_info(ti_list(element))
+            element := with_known_parts(info.inner, other_info.inner)
+            return if element == info.inner: tid else: intern_list_type(element)
         "map" =>
-            value := without_none(info.value_type, other_info.value_type)
-            return if value == info.value_type: tid else: add_type_info(ti_map(info.key_type, value))
+            value := with_known_parts(info.value_type, other_info.value_type)
+            return if value == info.value_type: tid else: intern_map_type(info.key_type, value)
         "optional" =>
-            inner := without_none(info.inner, other_info.inner)
-            return if inner == info.inner: tid else: add_type_info(ti_optional(inner))
+            return with_known_inner(tid, other_info.inner)
+        "function" =>
+            returns := with_known_parts(info.return_type, other_info.return_type)
+            return if returns == info.return_type: tid else: add_type_info(ti_function(info.param_types, returns))
         _ => return tid
+
+# the optional `tid`, with the parts of `inner` where it does not know its own
+fn with_known_inner(tid: Int, inner: Int) -> Int:
+    old := get_type_info(tid).inner
+    known := with_known_parts(old, inner)
+    return if known == old: tid else: add_type_info(ti_optional(known))
+
+# give a value that was checked the parts of `tid` that its type does not know, and with it
+# the literals and the open names that it comes from
+fn settle_known_parts(value_idx: Int, tid: Int, scope_id: Int):
+    actual := if value_idx < 0: TID_ERR else: c_get_expr_type(value_idx)
+    if actual < 0 or is_error_type(actual) or is_none_type(actual) or not has_unknown_part(actual):
+        return
+    kind := get_type_info(actual).kind
+    mut target := tid
+    while get_type_info(target).kind != kind and ["optional", "result"].contains(get_type_info(target).kind):
+        target = get_type_info(target).inner
+    if not types_structurally_equal(actual, target):
+        return
+    known := with_known_parts(actual, target)
+    if known == actual:
+        return
+    c_set_expr_type(value_idx, known)
+    node := get_node(value_idx)
+    info := get_type_info(known)
+    match node.kind:
+        "list" =>
+            for child in node.children:
+                settle_known_parts(child, info.inner, scope_id)
+        "map" =>
+            for entry_idx in node.children:
+                settle_known_parts(node_child(entry_idx, 1), info.value_type, scope_id)
+        "tuple" =>
+            for child, i in node.children:
+                settle_known_parts(child, info.elements[i], scope_id)
+        "ident" =>
+            binding_index := open_binding(value_idx, scope_id)
+            if binding_index >= 0:
+                settle_known_parts(open_empty_literal_bindings[binding_index], known, scope_id)
+                settle_open_binding(binding_index, known)
+        "index" =>
+            base := c_get_expr_type(node.children[0])
+            if ["list", "map"].contains(get_type_info(base).kind):
+                settle_known_parts(node.children[0], container_with(base, known), scope_id)
+        "catch_expr" => settle_known_parts(node.children[1], known, scope_id)
+        _ =>
+            for end in branch_ends(value_idx):
+                settle_known_parts(end, known, scope_id)
+
+# what a list or a map holds
+fn held_type(container: Int) -> Int:
+    info := get_type_info(container)
+    return if info.kind == "map": info.value_type else: info.inner
+
+# the type of the list or map `container` when it holds `held`
+fn container_with(container: Int, held: Int) -> Int:
+    info := get_type_info(container)
+    return if info.kind == "map": intern_map_type(info.key_type, held) else: intern_list_type(held)
+
+# give the list or the map at `container_idx`, whose elements have a type with unknown parts,
+# those that `held` knows, where a value of that type is stored into it or looked for. the
+# answer is the type of the container then.
+fn settle_held_type(container_idx: Int, held: Int, scope_id: Int) -> Int:
+    container := c_get_expr_type(container_idx)
+    joined := common_type([held_type(container), held])
+    if joined < 0 or is_error_type(joined):
+        return container
+    settle_known_parts(container_idx, container_with(container, joined), scope_id)
+    return c_get_expr_type(container_idx)
 
 # `tid` as an optional: itself when it already is one.
 fn optional_over(tid: Int) -> Int:
@@ -9373,7 +9490,7 @@ fn declared_type(node_idx: Int) -> Int:
     if not place_takes.contains_key(node_idx):
         return -1
     declared := literal_targets.get_default(node_idx, -1)
-    return if is_error_type(declared) or is_none_type(declared): -1 else: declared
+    return if is_none_type(declared) or has_unknown_part(declared): -1 else: declared
 
 # the type of the expression at `node_idx`, whose branches have been checked. `what` names the
 # branches in a report.
@@ -9499,6 +9616,7 @@ fn merge_branches(exprs: List[Int], types: List[Int], what: String, scope_id: In
             if not reject_untyped_collection(e, types[i], result_type, scope_id, "E225", "branch "):
                 settle_empty_value(e, result_type, scope_id)
                 types[i] = c_get_expr_type(e)
+        settle_known_parts(e, result_type, scope_id)
     note_wrapped_values(exprs, types, result_type)
     return result_type
 
@@ -10522,9 +10640,10 @@ fn check_list_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
             continue
         if is_error_type(elem_type):
             elem_type = t
-        elif is_error_type(t) == false:
-            if t != elem_type and types_structurally_equal(t, elem_type) == false:
-                others.push(i)
+        elif t != elem_type and types_structurally_equal(t, elem_type):
+            elem_type = with_known_parts(elem_type, t)
+        elif t != elem_type:
+            others.push(i)
     if not others.is_empty():
         # each element can go into the list that is wanted on its own, as it would with `push`
         wanted := wrapped_type(literal_targets.get_default(node_idx, tid_err))
@@ -10533,6 +10652,8 @@ fn check_list_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
             return wanted
         for i in others:
             report_error_at(node.children[i], "E223", "list elements must be the same type: expected " + type_text(elem_type) + ", got " + type_text(types[i]))
+    for child in node.children:
+        settle_known_parts(child, elem_type, scope_id)
     if saw_none:
         # even an all-`none` literal has a shape: a list of optionals whose
         # inner is not yet known. that is enough for a `List[T?]` annotation to
@@ -10578,9 +10699,10 @@ fn check_map_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
                     saw_none_value = true
                 elif is_error_type(val_type):
                     val_type = vt
-                elif is_error_type(vt) == false:
-                    if vt != val_type and types_structurally_equal(vt, val_type) == false:
-                        others.push(entry.children[1])
+                elif vt != val_type and types_structurally_equal(vt, val_type):
+                    val_type = with_known_parts(val_type, vt)
+                elif vt != val_type:
+                    others.push(entry.children[1])
     if not others.is_empty():
         # each value can go into the map that is wanted on its own, as in a list
         wanted := wrapped_type(literal_targets.get_default(node_idx, tid_err))
@@ -10591,6 +10713,8 @@ fn check_map_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
             report_error_at(value_idx, "E223", "map values must be the same type")
     if is_error_type(key_type):
         return tid_err
+    for value_idx in values:
+        settle_known_parts(value_idx, val_type, scope_id)
     if saw_none_value:
         with_none := element_type_with_none(val_type)
         note_wrapped_values(values, value_types, with_none)

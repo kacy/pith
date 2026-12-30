@@ -1,0 +1,332 @@
+# every way in which a function can reach another one. the module is a part of the library in
+# the test, so the compiler leaves its bodies until something reaches them.
+
+import std.json as json
+import std.late.ends as ends
+from std.late.ends import by_text, by_value as raised
+from std.iter import Iterator
+
+extern "c":
+    fn malloc(size: Int) -> Pointer
+    fn free(memory: Pointer)
+    fn qsort(base: Pointer, count: Int, size: Int, compare: Pointer)
+
+threadlocal mut dropped: List[String] := []
+
+GLOBAL := ends.by_global()
+threadlocal per_task := ends.by_threadlocal()
+
+struct Box:
+    label: String
+
+impl Box:
+    fn text() -> String:
+        return ends.by_method()
+
+pub fn method() -> String:
+    return Box("a").text()
+
+pub interface Shape:
+    fn area() -> String
+
+    fn title() -> String:
+        return ends.by_default_method()
+
+struct Square:
+    side: Int
+
+impl Shape for Square:
+    fn area() -> String:
+        return ends.by_interface(self.side * self.side)
+
+struct Circle:
+    radius: Int
+
+# the type's own method takes the place of the default one
+impl Circle:
+    fn title() -> String:
+        return ends.by_own_method()
+
+impl Shape for Circle:
+    fn area() -> String:
+        return "circle {self.radius}"
+
+pub fn interface_values() -> String:
+    shapes: List[Shape] := [Square(3), Circle(1)]
+    return shapes.map(fn(shape: Shape) => "{shape.area()}, {shape.title()}").join("; ")
+
+struct Resource:
+    name: String
+
+impl Drop for Resource:
+    fn drop():
+        dropped.push(ends.by_drop(self.name))
+
+struct Slot[T]:
+    items: List[T]
+
+impl Drop for Slot[T]:
+    fn drop():
+        note_slot(self)
+
+fn note_slot[T](slot: Slot[T]):
+    dropped.push(ends.by_generic_drop(slot.items.len()))
+
+struct Lent:
+    n: Int
+
+impl Drop for Lent:
+    fn drop():
+        note_lent(self)
+
+fn note_lent(lent: Lent):
+    dropped.push("{ends.by_plain_drop()} {lent.n}")
+
+fn hold():
+    held := [Resource("file")]
+    slot := Slot(["a", "b"])
+    lent := Lent(1)
+    assert(held.len() + slot.items.len() + lent.n == 4)
+
+pub fn destructors() -> String:
+    dropped.clear()
+    hold()
+    return dropped.sort().join("; ")
+
+struct Shown:
+    n: Int
+
+impl Shown:
+    fn show() -> String:
+        return ends.by_show()
+
+fn text_of[T](value: T) -> String:
+    return "{value}"
+
+# text_of has been read by the time that it gets the type Late, and then again when the body of
+# that type's `show` gives it the type Later
+struct Late:
+    n: Int
+
+impl Late:
+    fn show() -> String:
+        return text_of(Later(1))
+
+struct Later:
+    n: Int
+
+impl Later:
+    fn show() -> String:
+        return text_of([Latest(1)])
+
+struct Latest:
+    n: Int
+
+impl Latest:
+    fn show() -> String:
+        return ends.by_late_show()
+
+pub fn shown() -> String:
+    return "{[Shown(1)]} " + text_of(7) + " " + shown_later()
+
+fn shown_later() -> String:
+    return text_of((Late(1), 1))
+
+# the same for a method that only the generic body names
+struct Quick:
+    n: Int
+
+impl Quick:
+    fn pace() -> String:
+        return "quick"
+
+struct Slow:
+    n: Int
+
+impl Slow:
+    fn pace() -> String:
+        return pace_of(Slower(1))
+
+struct Slower:
+    n: Int
+
+impl Slower:
+    fn pace() -> String:
+        return pace_of(Slowest(1))
+
+struct Slowest:
+    n: Int
+
+impl Slowest:
+    fn pace() -> String:
+        return ends.by_late_method()
+
+fn pace_of[T](value: T) -> String:
+    return value.pace()
+
+pub fn paces() -> String:
+    return pace_of(Quick(1)) + ", " + slow_pace() + ", " + pace_of(Quick(2))
+
+fn slow_pace() -> String:
+    return pace_of(Slow(1))
+
+struct Steps[T]:
+    items: List[T]
+    mut at: Int = -1
+
+impl Iterator for Steps:
+    type Item = T
+    fn next() -> T?:
+        self.at += 1
+        return if let at = ends.by_next(self.at): self.items.get(at) else: none
+
+pub fn iterated() -> String:
+    mut found := ""
+    for item in Steps(["a", "b", "c"]):
+        found += item
+    return found
+
+pub struct Document:
+    pub name: String
+    pub tags: List[String]
+
+pub fn encoded() -> String!:
+    text := json.encode_value(Document(ends.by_json(), ["a"]))!
+    back := json.decode_text[Document](text) catch problem:
+        fail problem.message
+    return back.name + " " + text
+
+struct Settings:
+    n: Int
+    name: String = ends.by_field_default()
+
+pub fn defaults() -> String:
+    return Settings(1).name
+
+pub fn globals() -> String:
+    return "{GLOBAL} {per_task}"
+
+struct Table:
+    run: fn() -> String
+
+pub fn values() -> String:
+    table := Table(ends.by_field_value)
+    run := table.run
+    return "{[1, 2].map(raised)} {run()}"
+
+fn joined(first: String) -> fn() -> String:
+    return fn() => first + ends.by_closure()
+
+pub fn closures() -> String:
+    return joined("a ")()
+
+pub fn tasks() -> String:
+    inbox := Channel[String](1)
+    task := spawn send_one(inbox)
+    got := select:
+        text := inbox.recv() => text.unwrap_or("closed")
+        timeout 60000 => "late"
+    await task
+    return got
+
+fn send_one(out: Channel[String]):
+    out.send(await spawn ends.by_spawn("task"))
+
+pub interface Weighed:
+    fn weigh() -> String
+
+struct Heavy:
+    n: Int
+
+impl Weighed for Heavy:
+    fn weigh() -> String:
+        return ends.by_bound()
+
+fn weigh_all[T: Weighed](things: List[T]) -> String:
+    mut found: List[String] := []
+    for thing in things:
+        found.push(thing.weigh())
+    return found.join(" ")
+
+pub fn bounds() -> String:
+    return weigh_all([Heavy(1)])
+
+pub fn texts() -> String:
+    return "{by_text():>6} {"{ends.by_nested_text()}".len()}"
+
+pub fn isolated() -> String:
+    return isolate_call(fn() => ends.by_isolate([1, 2]))
+
+fn compare(a: Pointer, b: Pointer) -> Int32:
+    return if ends.by_callback(unsafe a.load[Int](), unsafe b.load[Int]()): Int32(-1) else: Int32(1)
+
+pub fn callbacks() -> String:
+    memory := unsafe malloc(16)
+    unsafe memory.store[Int](5, 0)
+    unsafe memory.store[Int](4, 8)
+    unsafe qsort(memory, 2, 8, unsafe Pointer(compare))
+    first := unsafe memory.load[Int](0)
+    unsafe free(memory)
+    return "smallest {first}"
+
+pub fn failures() -> String:
+    ends.by_failure() catch problem:
+        return problem
+    return "no failure"
+
+fn leave():
+    defer dropped.push(ends.by_defer())
+
+pub fn deferred() -> String:
+    dropped.clear()
+    leave()
+    return dropped[0]
+
+enum Kind:
+    Plain
+    Named(String)
+
+impl Kind:
+    fn text() -> String:
+        return match self:
+            Kind.Plain => ends.by_enum()
+            Kind.Named(name) => name
+
+pub fn enums() -> String:
+    return [Kind.Plain, Kind.Named("b")].map(fn(kind: Kind) => kind.text()).join(", ")
+
+type Boxes = List[Aliased]
+
+struct Aliased:
+    n: Int
+
+impl Aliased:
+    fn text() -> String:
+        return ends.by_alias()
+
+pub fn aliases() -> String:
+    boxes: Boxes := [Aliased(1)]
+    return boxes[0].text()
+
+pub interface Named:
+    fn name() -> String
+
+struct Twice:
+    n: Int
+
+# a type can have a method by itself and for an interface. both calls mean the first one.
+impl Twice:
+    fn name() -> String:
+        return ends.by_first()
+
+impl Named for Twice:
+    fn name() -> String:
+        return ends.by_second()
+
+pub fn doubled() -> String:
+    named: Named := Twice(1)
+    return named.name() + ", " + Twice(1).name()
+
+# nothing calls this. what it writes to is not written to in the program.
+pub fn unused(box: Box, text: String) -> Int:
+    return box.label.len() + text.len()

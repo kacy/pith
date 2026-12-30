@@ -1,0 +1,209 @@
+# statements that nothing reaches, after a jump or a return in the same block. each one
+# here needs values over several blocks of its own, and none of them runs.
+
+struct Kept:
+    name: String
+
+impl Drop for Kept:
+    fn drop():
+        print("dropped {self.name}")
+
+struct Shared:
+    mu: Mutex
+    names: List[String]
+
+fn number(n: Int) -> Int!:
+    if n > 90:
+        fail "too large"
+    return n
+
+fn some(n: Int) -> String?:
+    return if n > 90: none else: "s{n}"
+
+# every kind of statement, after a `continue`
+
+fn after_continue(n: Int) -> Int!:
+    mut c := 0
+    mut more := ["a"]
+    shared := Shared(Mutex(), [])
+    for i in 0..n:
+        c += 1
+        continue
+        if let x = more.pop():
+            more = [x]
+    for i in 0..n:
+        c += 1
+        continue
+        while let x = more.pop():
+            c += x.len()
+    for i in 0..n:
+        c += 1
+        continue
+        for w, j in more:
+            c += w.len() + j
+    for i in 0..n:
+        c += 1
+        continue
+        match some(i):
+            none => more = []
+            x => more.push("{x}")
+    for i in 0..n:
+        c += 1
+        continue
+        k := match i:
+            0 => "zero"
+            _ => more[0]
+        more.push(k)
+    for i in 0..n:
+        c += 1
+        continue
+        print("{c > 1 and more.len() > 0 or some(c) == none}")
+    for i in 0..n:
+        c += 1
+        continue
+        c += number(c)!
+    for i in 0..n:
+        c += 1
+        continue
+        w := number(c) catch reason:
+            print(reason)
+            return 0
+        c += w
+    for i in 0..n:
+        c += 1
+        continue
+        longer := fn(x: String) -> String:
+            return if x.len() > 3: x else: x + more[0]
+        more = more.map(longer)
+    for i in 0..n:
+        c += 1
+        continue
+        t := spawn number(c)
+        c += (await t) catch 5
+    for i in 0..n:
+        c += 1
+        continue
+        defer print("never {if c > 1: "a" else: "b"}")
+        if c > 2:
+            return 0
+    for i in 0..n:
+        c += 1
+        continue
+        locked shared.mu:
+            if let x = shared.names.pop():
+                return x.len()
+    for i in 0..n:
+        c += 1
+        continue
+        more.push("a{c}{if c > 1: "x" else: "y"}{some(c).unwrap_or("z")}")
+    for i in 0..n:
+        c += 1
+        continue
+        mut cells := Array[Int, 4](0)
+        cells[c % 4] = c
+        for cell in cells:
+            c += cell
+    return c + more.len()
+
+# every way to leave a block
+
+fn after_break(n: Int) -> Int:
+    mut more := ["a"]
+    for i in 0..n:
+        break
+        if let x = more.pop():
+            more = [x]
+    return more.len()
+
+fn after_return(n: Int) -> Int:
+    mut more := ["a"]
+    return n
+    if let x = more.pop():
+        more = [x]
+    return more.len()
+
+fn after_fail(n: Int) -> Int!:
+    mut more := ["a"]
+    fail "left {n}"
+    if let x = more.pop():
+        more = [x]
+    return more.len()
+
+fn after_a_deferring_return(n: Int) -> Int:
+    defer print("deferred {n}")
+    return n
+    return n + 1
+
+fn after_a_locked_return(shared: Shared) -> Int:
+    locked shared.mu:
+        return shared.names.len()
+    if let x = shared.names.pop():
+        shared.names.push(x + x)
+    return 0
+
+fn after_both_branches(n: Int) -> Int:
+    mut more := ["a"]
+    for i in 0..n:
+        if i > 1:
+            return i
+        else:
+            continue
+        if let x = more.pop():
+            more = [x]
+    return more.len()
+
+fn after_an_endless_loop(n: Int) -> Int:
+    mut c := n
+    while true:
+        c += 1
+        if c > 9:
+            return c
+    if let x = some(c):
+        return x.len()
+    return 0
+
+# a value that the block owns goes where the block is left, once
+
+fn owned_values(n: Int) -> Int:
+    for i in 0..n:
+        near := Kept("near {i}")
+        continue
+        far := Kept("never")
+        if far.name == near.name:
+            return 0
+    return n
+
+# in a method and in closures
+
+struct Counter:
+    base: Int
+
+impl Counter:
+    fn go(n: Int) -> Int:
+        for i in 0..n:
+            continue
+            if let x = some(i):
+                return x.len()
+        return self.base
+
+fn in_closures(n: Int) -> Int:
+    block := fn(x: Int) -> Int:
+        return x
+        if let y = some(x):
+            return y.len()
+        return 0
+    return block(n) + [1, 2].map(fn(x: Int) -> Int:
+        return x * n
+        match some(x):
+            none => return 0
+            y => return y.len()
+    )[1]
+
+fn main():
+    print("{after_continue(3) catch -1}")
+    print("{after_break(3)} {after_return(3)} {after_fail(3) catch -1}")
+    print("{after_a_deferring_return(3)}")
+    print("{after_a_locked_return(Shared(Mutex(), ["a", "b"]))}")
+    print("{after_both_branches(3)} {after_an_endless_loop(3)}")
+    print("{owned_values(2)}")
+    print("{Counter(7).go(3)} {in_closures(3)}")

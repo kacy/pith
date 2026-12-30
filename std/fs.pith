@@ -224,14 +224,18 @@ fn require_link_inside(link: String, dir: String) -> Bool!:
     rf.close()
     return true
 
+# create the directory that a new file goes in, unless it's there. returns its path.
+fn make_parent(file_path: String) -> String!:
+    parent := path.dir(file_path)
+    if parent != "." and not is_dir(parent) and not make_dirs(parent):
+        fail "could not create parent dir: " + parent
+    return parent
+
 # write data to a new temp file next to target_path and rename it over the
 # target. the temp file is created exclusively in the target's own directory,
 # so the rename stays on one file system and replaces the target in one step.
 fn write_bytes_atomic_impl(target_path: String, data: Bytes) -> Bool!:
-    dir_path := path.dir(target_path)
-    if dir_path != "." and not is_dir(dir_path):
-        if not make_dirs(dir_path):
-            fail "could not create parent dir: " + dir_path
+    dir_path := make_parent(target_path)!
     prefix := "." + path.base(target_path) + "."
     temp_path := create_temp_file(dir_path, prefix, ".tmp", data, target_path)!
     if not rename(temp_path, target_path):
@@ -378,26 +382,14 @@ pub fn rename(old_path: String, new_path: String) -> Bool:
 pub fn move(old_path: String, new_path: String) -> Bool:
     return rename(old_path, new_path)
 
-# create one directory.
+# create a directory and any missing parents.
 pub fn make_dir(path: String) -> Bool:
     return mkdir(path)
 
-# create a directory and any missing parents.
+# the same after `path.clean`, so `missing/../new` is only `new`.
 pub fn make_dirs(dir_path: String) -> Bool:
     cleaned := path.clean(dir_path)
-    if cleaned == "." or cleaned == "/":
-        return true
-    if is_dir(cleaned):
-        return true
-
-    parent := path.dir(cleaned)
-    if parent != "." and parent != cleaned:
-        if not make_dirs(parent):
-            return false
-
-    if is_dir(cleaned):
-        return true
-    return make_dir(cleaned)
+    return is_dir(cleaned) or mkdir(cleaned)
 
 # list direct entries in a directory.
 pub fn list(path: String) -> List[String]:
@@ -458,19 +450,13 @@ pub fn tree_usage_dedup(dir_path: String, max_depth: Int) -> Bytes!:
 # copy one file from one path to another. a new file gets the permissions of the
 # old one, without what the umask takes away. a file that is there keeps its own.
 pub fn copy(from_path: String, to_path: String) -> Bool!:
-    parent := path.dir(to_path)
-    if parent != "." and not is_dir(parent):
-        if not make_dirs(parent):
-            fail "could not create parent dir: " + parent
+    make_parent(to_path)!
     found := files.read_with_permissions(from_path)!
     return files.write_with_permissions(to_path, found.0, found.1)
 
 fn copy_read_file_to(rf: ReadFile, to_path: String) -> Bool!:
     defer rf.close()
-    parent := path.dir(to_path)
-    if parent != "." and not is_dir(parent):
-        if not make_dirs(parent):
-            fail "could not create parent dir: " + parent
+    make_parent(to_path)!
     permissions := rf.file.get()!.permissions()!
     out := io.file_stream(fd.open_shared(to_path, fd.WRITE, permissions)!)
     defer out.close()

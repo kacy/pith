@@ -74,8 +74,6 @@ pub struct ModuleWriter:
     ## what starts each module
     start: String
     attributes: String
-    ## the declarations that only some modules need, each with the name that they have it for
-    others: List[(String, String)] = []
 
 fn is_main(body: Body) -> Bool:
     return body.function.name == "main"
@@ -118,8 +116,6 @@ fn plan_modules(program: Program) -> List[Module]:
     count := if asked == 0: (total + MODULE_LINES - 1) / MODULE_LINES else: asked
     is_split := count > 1
     target := (total + count - 1) / max(count, 1)
-    if asked == 0 and env("PITH_OBJECT_CACHE") != "":
-        return plan_kept_modules(program)
     mut modules: List[Module] := []
     mut run: List[Int] := []
     mut size := 0
@@ -134,41 +130,6 @@ fn plan_modules(program: Program) -> List[Module]:
             modules.push(Module(run))
             run = []
             size = 0
-    if not run.is_empty():
-        modules.push(Module(run))
-    return modules
-
-# the module of the source that a function is from.
-fn source_module(name: String) -> String:
-    base := name.split_once("[").unwrap_or((name, "")).0
-    return base.substring(0, max(base.last_index_of("$"), 0))
-
-# modules for a build that keeps objects: each has functions of only one module of the source, or
-# of a few short ones, so that a change in one place leaves the others as they are.
-fn plan_kept_modules(program: Program) -> List[Module]:
-    mut modules: List[Module] := []
-    mut run: List[Int] := []
-    mut size := 0
-    mut source := ""
-    mut instances: List[Int] := []
-    for function, number in program.order:
-        lines := function.code.len()
-        if lines > HUGE_LINES:
-            modules.push(Module(members: [number], is_cheap: true))
-            continue
-        if function.name.contains("["):
-            instances.push(number)
-            continue
-        next := source_module(function.name)
-        if not run.is_empty() and (size >= MODULE_LINES or next != source and (size >= MODULE_LINES / 4 or next == "")):
-            modules.push(Module(run))
-            run = []
-            size = 0
-        source = next
-        run.push(number)
-        size += lines + FUNCTION_COST
-    # the bodies of generic functions are for the types of the program
-    run.extend(instances)
     if not run.is_empty():
         modules.push(Module(run))
     return modules
@@ -191,15 +152,14 @@ pub fn new_module_writer(program: Program) -> ModuleWriter!:
     # calls with other types share the declaration of a function. the ones of the runtime's
     # table are declared already.
     mut declared: Set[String] := {}
-    mut others: List[(String, String)] := []
     for name in program.externs.keys().sort():
         function := program.externs[name]
         if not declared.contains(function.symbol) and not start.contains(" @{function.symbol}("):
             declared.add(function.symbol)
-            others.push((" @{function.symbol}(", function.declaration()))
+            start = start + function.declaration()
     for function in program.imports:
-        others.push((program.symbol_of(function.name), declaration_of(program, function)))
-    writer := ModuleWriter(program, plan_modules(program), bodies, start, attributes, others)
+        start = start + declaration_of(program, function)
+    writer := ModuleWriter(program, plan_modules(program), bodies, start, attributes)
     writer.share_functions()
     return writer
 
@@ -339,9 +299,6 @@ impl ModuleWriter:
         else:
             self.declare_data(out, functions)
         self.declare_functions(out, functions, at)
-        for other in self.others:
-            if any(functions, fn(number: Int) => self.bodies[number].text.contains(other.0)):
-                out.write_string_utf8(other.1)
         defined := module.members.map(fn(number: Int) => self.bodies[number])
         if any(defined, is_main):
             out.write_string_utf8("@{descriptor(0)} = external hidden constant i8\n")

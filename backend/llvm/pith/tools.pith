@@ -1,10 +1,7 @@
 # tools.pith - llvm modules to one object, with the llvm tools
 
-import std.bytes as bytes
 import std.fs as fs
-import std.hash as hash
 import std.os as os
-import std.os.path as paths
 import std.os.process as process
 from std.concurrent import Context, background, group_limited
 from find_llvm import LLVM, check_version, llvm_in
@@ -58,61 +55,6 @@ pub fn tools_of(llvm: LLVM, runtime: RuntimeInfo) -> Tools!:
     tuning := if runtime.is_on("x86_64"): "-falign-loops=32 -mllvm -x86-cmov-converter=false" else: ""
     return Tools(llvm, jobs, level, "{env("PITH_LLVM_FLAGS")} {cpu}", tuning, runtime.is_on("address"))
 
-# the files that a step made before, each named by a hash of all that it was made from: the
-# file it reads, the command, and the program with the time that it was installed.
-struct Kept:
-    directory: String
-
-impl Kept:
-    fn path_of(input: String, steps: List[Step]) -> String!:
-        mut key := ""
-        for step in steps:
-            key = key + "{step.program} {fs.modified_nanos(fs.real_path(step.program)!)!} {step.options}\n"
-        text := bytes.from_string_utf8(key + renumbered(fs.read(input)!))
-        name := hash.sha256_hex(text)
-        return paths.join(self.directory, "{name}.{steps[steps.len() - 1].extension}")
-
-    # the file under its name at once, so that a build next to this one never reads half of it
-    fn keep(file: String, path: String) -> Bool!:
-        unfinished := "{path}.{paths.base(paths.dir(file))}.{paths.base(file)}"
-        fs.copy(file, unfinished)!
-        return fs.rename(unfinished, path)
-
-# a module's text with its metadata numbered from 0 on. the numbers count through the whole program.
-fn renumbered(text: String) -> String:
-    data := bytes.from_string_utf8(text)
-    out := bytes.buffer_with_capacity(text.len())
-    mut numbers: Map[String, Int] := {}
-    mut copied := 0
-    mut at := bytes.index_of_byte_from(data, 33, 0)
-    while at >= 0:
-        mut end := at + 1
-        while end < data.len() and data[end] >= 48 and data[end] <= 57:
-            end += 1
-        if end > at + 1:
-            number := numbers.get_or_insert(text.substring(at + 1, end), numbers.len())
-            out.write_string_utf8(text.substring(copied, at + 1))
-            out.write_string_utf8(number.to_string())
-            copied = end
-        at = bytes.index_of_byte_from(data, 33, end)
-    out.write_string_utf8(text.substring(copied, text.len()))
-    return out.string()
-
-# run_steps, unless an earlier build kept what they made.
-fn run_or_reuse(ctx: Context, steps: List[Step], input: String, base: String) -> String!:
-    directory := env("PITH_OBJECT_CACHE")
-    if directory == "":
-        return run_steps(ctx, steps, [input], base)!
-    kept := Kept(directory)
-    path := kept.path_of(input, steps)!
-    output := "{base}.{steps[steps.len() - 1].extension}"
-    if fs.exists(path):
-        fs.copy(path, output)!
-        return output
-    made := run_steps(ctx, steps, [input], base)!
-    kept.keep(made, path)!
-    return made
-
 ## a module and the file with its assembly, or none for one that failed.
 struct Compiled:
     module: Int
@@ -149,7 +91,7 @@ impl Tools:
         return [Step("s", self.llvm.tool("clang"), options)]
 
     fn compile(ctx: Context, base: String, module: Int, is_cheap: Bool, is_recursive: Bool, done: Channel[Compiled]) -> Int!:
-        assembly := run_or_reuse(ctx, self.to_assembly(is_cheap, is_recursive), "{base}.ll", base) catch err:
+        assembly := run_steps(ctx, self.to_assembly(is_cheap, is_recursive), ["{base}.ll"], base) catch err:
             done.send(Compiled(module, none))
             fail err
         done.send(Compiled(module, assembly))
@@ -157,7 +99,7 @@ impl Tools:
 
     # an arm assembler refuses instructions that its cpu lacks, so it gets the target too.
     fn assemble(ctx: Context, assembly: String, base: String) -> Int!:
-        run_or_reuse(ctx, [Step("o", self.llvm.tool("clang"), "-c {self.target}")], assembly, base)!
+        run_steps(ctx, [Step("o", self.llvm.tool("clang"), "-c {self.target}")], [assembly], base)!
         return 0
 
     ## compile the modules in a directory, and leave the program in `all.o` there.

@@ -622,28 +622,13 @@ fn ir_collect_result_capture_tids(idx: Int, captures: List[String], out: Map[Str
         ir_collect_result_capture_tids(child, captures, out)
 
 # build the `__spawn_N` wrapper a `spawn f(args)` runs on the new task: the
-# free variables of the callee expression and of every argument become the
-# wrapper's captures, so the call is evaluated inside the task.
+# free variables of the call become the wrapper's captures, so the call is
+# evaluated inside the task.
 fn ir_emit_spawn_wrapper(call_idx: Int) -> Int:
     wrapper_name := ir_local_sym("__spawn_" + ir_lambda_count.to_string())
     ir_lambda_count += 1
-    mut captures: List[String] := []
+    captures := ir_find_free_vars(call_idx, [])
     call_node := get_node(call_idx)
-    if call_node.children.len() > 0:
-        callee_node := get_node(call_node.children[0])
-        if call_node.kind == "method_call":
-            captures = ir_find_free_vars(call_node.children[0], [])
-        elif callee_node.kind == "ident" and (ir_loop_var_slot(callee_node.value).len() > 0 or ir_name_is_func_local(callee_node.value) or ir_var_regs.contains_key(callee_node.value)):
-            captures.push(callee_node.value)
-        elif ir_resolve_static_callee(call_node.children[0]).name.len() == 0:
-            captures = ir_find_free_vars(call_node.children[0], [])
-        mut i := 1
-        while i < call_node.children.len():
-            free_in_arg := ir_find_free_vars(call_node.children[i], [])
-            for j in 0..free_in_arg.len():
-                if not ir_list_contains(captures, free_in_arg[j]):
-                    captures.push(free_in_arg[j])
-            i += 1
 
     # decide which captures are weak, their types, and any Result box tids while
     # the ENCLOSING frame is active.

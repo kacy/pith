@@ -1,0 +1,63 @@
+# a spawned call can take its function out of a list, a map, a field or another call.
+struct Job:
+    run: fn(Int) -> Int
+
+struct Table:
+    jobs: Map[String, fn(Int) -> Int]
+    first: List[fn() -> Int]
+
+GLOBAL := [one, two]
+
+fn one() -> Int:
+    return 1
+
+fn two() -> Int:
+    return 2
+
+fn pick(scale: Int) -> fn(Int) -> Int:
+    return fn(n: Int) => n * scale
+
+fn same[T](value: T) -> T:
+    return value
+
+fn twice(n: Int) -> Int:
+    return n * 2
+
+fn all(table: Table) -> Int:
+    mut sum := 0
+    for i in 0..2:
+        t := spawn GLOBAL[i]()
+        sum += await t
+        for run in table.first:
+            s := spawn run()
+            sum += await s
+    return sum
+
+fn main():
+    base := 10
+    list := [fn() => one(), fn() => base]
+    first := spawn (list[0])()
+    second := spawn list[1]()
+    print("{await first} {await second}")
+
+    at := 1
+    nested := [[one], [two]]
+    third := spawn nested[at][0]()
+    print("{await third}")
+
+    job := Job(fn(n: Int) => n + base)
+    table := Table({"a": fn(n: Int) => n * base}, list.copy())
+    fourth := spawn (job.run)(at)
+    fifth := spawn table.jobs["a"](at + 1)
+    sixth := spawn (pick(3))(at)
+    print("{await fourth} {await fifth} {await sixth}")
+
+    # a generic function with its type written looks like an element
+    seventh := spawn same[Int](at)
+    eighth := spawn same[List[Int]]([at])
+    print("{await seventh} {(await eighth).len()} {all(table)}")
+
+    # a local with the name of a function
+    twice := fn(n: Int) => n * 3
+    ninth := spawn twice(at)
+    print("{await ninth}")

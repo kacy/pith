@@ -3,17 +3,10 @@
 # docs/ir-contract.md says what the marks mean.
 
 import std.collections as collections
-import std.text as unicode
 from ir import Call, Instruction, read_instruction
 
 # the lines whose words say nothing about what is used.
 NAMES_NOTHING := {"func", "mark", "file", "func_meta", "loc"}
-
-# every kind of white space but plain spaces and line ends.
-OTHER_SPACES := [
-    9, 11, 12, 13, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239,
-    8287, 12288
-]
 
 # one `func ... endfunc` block.
 pub struct Function:
@@ -102,14 +95,6 @@ impl MarkedIr:
                     function.read_line(words)
         return open
 
-fn with_plain_spaces(text: String) -> String!:
-    mut plain := text
-    for code_point in OTHER_SPACES:
-        space := unicode.from_code_points([code_point])!
-        if plain.contains(space):
-            plain = plain.replace(space, " ")
-    return plain
-
 impl Function:
     fn read_line(words: List[String]):
         if words[0] == "mark":
@@ -176,8 +161,8 @@ impl Function:
         return none
 
 # read the ir with its marks.
-pub fn read_marked_ir(ir_text: String) -> MarkedIr!:
-    ir := MarkedIr(text: with_plain_spaces(ir_text)!)
+pub fn read_marked_ir(ir_text: String) -> MarkedIr:
+    ir := MarkedIr(text: ir_text)
     mut open: Function? := none
     for line in ir.text.split("\n"):
         words := line.split(" ")
@@ -209,5 +194,5 @@ pub fn makes_plain(instruction: Instruction) -> Bool:
         _ => false
 
 # the ir with its line ends written as `;`, for tests.
-pub fn marked_ir_of(text: String) -> MarkedIr!:
-    return read_marked_ir(text.replace(";", "\n"))!
+pub fn marked_ir_of(text: String) -> MarkedIr:
+    return read_marked_ir(text.replace(";", "\n"))

@@ -41,6 +41,11 @@ runs on every path there: the inlined `contains` search, for one, keeps its
 list and length in registers across its loop. A register defined on just one
 branch is gone after the branches meet.
 
+Nothing runs the lines between a jump or a return and the next `label`, and the
+backends skip them. A register that such a line defines is missing after that label.
+So the compiler emits none of the statements that follow a jump or a return in the
+same block (`ir_block` in `compiler/ir_lower.pith`).
+
 ## Declarations
 
 These appear at module scope. The consumer reads them in the first pass.

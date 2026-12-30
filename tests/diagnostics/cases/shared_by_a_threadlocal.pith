@@ -1,0 +1,34 @@
+# each task has a value of its own in a threadlocal, but the list of a global can be in it.
+DIRECT := ["a"]
+INSIDE := ["b"]
+MADE := ["c"]
+READ := ["d"]
+COPIED := ["e"]
+
+struct Page:
+    pub mut lines: List[String]
+
+threadlocal direct := DIRECT
+threadlocal inside := Page(INSIDE)
+threadlocal made := make()
+threadlocal read := READ
+threadlocal copied := COPIED.copy()
+threadlocal own: List[String] := []
+
+fn make() -> Page:
+    return Page(MADE)
+
+fn grow(lines: List[String]):
+    lines.push("f")
+
+fn work() -> Int:
+    grow(direct)
+    grow(inside.lines)
+    made.lines.push("g")
+    copied.push("h")
+    own.push("i")
+    return read.len()
+
+fn main():
+    task := spawn work()
+    print("{await task} {DIRECT.len() + INSIDE.len() + MADE.len() + READ.len() + COPIED.len()}")

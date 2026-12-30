@@ -343,19 +343,19 @@ fn add_global_inits(af: AliasFlow, root: Int, module: Int):
             else:
                 push_alias_event(body, "escape", -1, value, value, -1, "")
         elif node.kind == "threadlocal" and node.children.len() > 0:
-            inner := get_node(node.children[0])
-            if inner.kind == "binding" and inner.children.len() > 0:
-                alias_collect(af, body, inner.children[inner.children.len() - 1], false, -1, -1)
+            if threadlocal_value(idx) >= 0:
+                add_value_body(af, threadlocal_value(idx), module)
         elif node.kind == "struct_decl":
             for fchild in node.children:
                 fnode := get_node(fchild)
                 if fnode.kind == "field" and fnode.children.len() > 1:
-                    add_default_body(af, fnode.children[1], module)
+                    add_value_body(af, fnode.children[1], module)
     af.bodies.push(body)
 
-# the default of a field runs in each place that uses it. so it is a body of its own, like a
-# function without parameters, and has a summary like one.
-fn add_default_body(af: AliasFlow, value: Int, module: Int):
+# the default of a field runs in each place that uses it, and the initial value of a threadlocal
+# in each task. so it is a body of its own, like a function without parameters, and has a
+# summary like one.
+fn add_value_body(af: AliasFlow, value: Int, module: Int):
     body := AliasBody(decl: value, module: module, events: [], initial: {}, parents: {})
     alias_collect(af, body, value, false, -1, -1)
     push_alias_event(body, "return", -1, value, value, -1, "")
@@ -1104,14 +1104,23 @@ fn alias_roots(af: AliasFlow, st: AliasSolve, idx: Int) -> Roots:
         return st.roots[idx]
     mut r := empty_roots()
     if af.summaries.contains_key(idx) and af.bodies[af.current].decl != idx:
-        r = default_value_roots(af, idx)
+        r = value_roots(af, idx)
     else:
         collect_roots(af, idx, r)
     st.roots.insert(idx, r)
     return r
 
-# where the buffers of the default at `value` come from.
-fn default_value_roots(af: AliasFlow, value: Int) -> Roots:
+# the initial value of the threadlocal at `decl`, or -1.
+fn threadlocal_value(decl: Int) -> Int:
+    node := get_node(decl)
+    if node.kind == "threadlocal" and node.children.len() > 0:
+        return threadlocal_value(node.children[0])
+    if node.kind == "binding" and node.children.len() > 0:
+        return node.children[node.children.len() - 1]
+    return -1
+
+# where the buffers of the default or the initial value at `value` come from.
+fn value_roots(af: AliasFlow, value: Int) -> Roots:
     s := summary_of(af, value).unwrap_or(af.nothing)
     return Roots(locals: [], sources: s.direct, held_locals: [], held_sources: s.content, part: false)
 
@@ -1159,26 +1168,18 @@ fn collect_roots(af: AliasFlow, idx: Int, r: Roots):
     if kind == "self" or kind == "ident":
         if not af.defs.contains_key(idx):
             return
+        if names_global(af, idx):
+            global_roots(af, idx, r)
+            return
         d := af.defs[idx]
-        if af.globals.contains_key(d):
-            push_source(r.sources, "g" + d.to_string())
-            return
-        if af.opaque.contains_key(d):
-            push_source(r.sources, af.opaque[d] + d.to_string())
-            return
         dk := get_node(d).kind
         if kind == "self" or not (NAMED_DECLS.contains("," + dk + ",") or dk == "import" or dk == "from_import" or dk == "module"):
             push_local(r.locals, d)
         return
     if kind == "field_access" and node.children.len() >= 1:
-        if af.defs.contains_key(idx):
-            d := af.defs[idx]
-            if af.globals.contains_key(d):
-                push_source(r.sources, "g" + d.to_string())
-                return
-            if af.opaque.contains_key(d):
-                push_source(r.sources, af.opaque[d] + d.to_string())
-                return
+        if names_global(af, idx):
+            global_roots(af, idx, r)
+            return
         base := node.children[0]
         for t in node_typings(base):
             if get_type_info(t).kind == "struct":
@@ -1222,6 +1223,15 @@ fn collect_roots(af: AliasFlow, idx: Int, r: Roots):
         return
     for child in node.children:
         collect_roots(af, child, r)
+
+# a global that `idx` names. each task has a value of its own in a threadlocal, but what that
+# starts with can have the buffer of a global in it.
+fn global_roots(af: AliasFlow, idx: Int, r: Roots):
+    decl := af.defs[idx]
+    source := af.opaque.get_default(decl, "g")
+    push_source(r.sources, "{source}{decl}")
+    if source == "h":
+        merge_roots(r, value_roots(af, threadlocal_value(decl)), false)
 
 # a part read out of `base`: what the base holds, the base's own buffer, or a
 # part of either
@@ -1388,7 +1398,7 @@ fn default_roots(af: AliasFlow, idx: Int, r: Roots):
     # only a function has instances
     every_instance := af.reporting or get_node(af.bodies[af.current].decl).kind != "fn_decl"
     for used in used_defaults(idx, af.targets.get_default(idx, []), every_instance):
-        sub := default_value_roots(af, used.node)
+        sub := value_roots(af, used.node)
         if is_frozen_field(used.tid, used.field) and only_unchanging_sources(sub):
             continue
         mut held := false

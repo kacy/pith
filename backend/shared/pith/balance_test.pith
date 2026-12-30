@@ -28,11 +28,6 @@ test "counts are reported as the cases say":
         mut findings := report.problems
         for undecided in report.undecided_functions:
             findings.push("undecided {undecided}")
-        # without this, a case with a wrong name in it is never checked, and passes
-        functions := case.ir.filter(fn(line: String) => line.starts_with("func ")).len()
-        left_out := functions - report.balanced - report.unbalanced - report.undecided - report.without_marks
-        if left_out > 0:
-            findings.push("functions left out: {left_out}")
         assert_eq("{case.title}: {findings.join("\n")}", "{case.title}: {case.findings.join("\n")}")
 
 # fn first_name(xs: List[Node]) -> String: for n in xs: return n.name
@@ -404,10 +399,10 @@ test "a function without marks is not checked":
     assert_eq(report.without_marks, 1)
 
 test "a line that is not a whole instruction is never passed over":
-    # in a function without marks, and in one that is left out since it can't be linked
+    # in a function without marks, and in code that never runs
     report := report_on(text_of([
         "func bare 0 void; call 1 pith_print_cstr void 2 3; iconst 2 0; ret 2; endfunc",
-        "func open 1 void; param n; mark kind n int; call 1 nowhere void 0; callc 2 1; ret 1; endfunc",
+        "func open 1 void; param n; mark kind n int; callc 2 1; ret 1; endfunc",
         "func late 1 void; param n; mark kind n int; ret 1; sstore 1; endfunc"
     ]))!
     assert_eq(report.without_marks, 0)

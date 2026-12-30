@@ -509,7 +509,8 @@ A user function borrows every parameter: the caller keeps its count. A
 parameter with an `owns` mark is one the function's prologue retains, and
 its exit cleanup gives that count back. Runtime functions differ case by
 case, and `runtime/abi/runtime_ownership.txt` says how; `build.rs`
-refuses a runtime function without a row there.
+refuses a runtime function without a row there. A C function takes over no count,
+and a counted value that it returns is the caller's.
 
 `PITH_CHECK_COUNTS=1 pith build file.pith` also runs the count checker
 (`backend/shared/pith/`) on the marked IR, before `ir_driver` finishes it and a

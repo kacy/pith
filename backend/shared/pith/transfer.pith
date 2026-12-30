@@ -2,12 +2,11 @@
 
 import std.collections as collections
 from domain import BORROWED, COUNTED_READ, EMPTIED, NONE_IS_NULL, NULL, NullTest, OWNED, PLAIN, RESULT_SHELL, ReadFrom, SHARED_SHELL, SHELL, STACK_CLOSURE, STACK_SHELL, State, Tag, TagTest, UNKNOWN, Undecided, is_object, object_of
-from facts import RETAINS, VALUE_READ, Ownership, ResultValue, has_count, is_emitted_release, is_emitted_unshare, is_scalar, is_stack_cascade, never_returns
+from facts import RETAINS, VALUE_READ, WORD_STORE, Ownership, ResultValue, has_count, is_emitted_release, is_emitted_unshare, is_scalar, is_stack_cascade, never_returns
 from function_check import FunctionCheck, SlotClass
 from ir import Call, FieldRead, Instruction
 
 MEETS_UNKNOWN := "a value of unknown kind meets a count"
-pub NOT_DEFINED := "a call of a function that nothing defines"
 
 ## calls that keep the count of an argument only when they succeed, which their
 ## result says.
@@ -97,6 +96,9 @@ impl Transfer:
     fn make_on_stack(register: String, bits: Int):
         self.make(register, 0)
         self.state.note(self.state.value(register), bits)
+
+    fn is_on_stack(register: String) -> Bool:
+        return if let object = self.state.object_in(register): self.state.is(object, STACK_SHELL) else: false
 
     ## what a register is called in the name of a field, so that a read and a store
     ## through two loads of the same struct name the same field.
@@ -334,7 +336,7 @@ impl Transfer:
             return none
         if let ownership = self.check.facts.ownership(callee):
             return ownership
-        fail Undecided.Because(NOT_DEFINED)
+        fail Undecided.Because("a call of a function that nothing defines")
 
     ## a call of a function by its name. returns the value of its result.
     fn call(call: Call) -> String!Undecided:
@@ -490,6 +492,9 @@ impl Transfer:
     fn consume(call: Call, ownership: Ownership) -> Int!Undecided:
         for index in ownership.consumed:
             if let argument = call.arguments.get(index):
+                # C also gets the address of room on the stack, which has no count
+                if call.callee == WORD_STORE and self.is_on_stack(argument):
+                    continue
                 self.take(argument, call.callee)!
                 if CONDITIONAL_TAKES.contains(call.callee):
                     if let object = self.state.object_in(argument):

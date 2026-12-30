@@ -4,7 +4,6 @@
 # `borrows.txt` says how a case is written. Here `without INSTRUCTION` also takes one
 # instruction out of the lines before it. A finding that starts with `undecided` is a
 # function that the checker can't settle.
-# `functions left out` counts those that the checker says nothing about.
 
 # --- the kind of a value
 
@@ -45,7 +44,7 @@ func act 1 int; param c word; load 1 c; brif 1 L1 L2
 label L1; load 2 c; call 3 note unknown 1 2; store __match_1_3 3; jmp L3
 label L2; jmp L3
 label L3; load 4 __match_1_3; ret 1; mark kind c int; endfunc
-> functions left out: 1
+> undecided act: a call of a function that nothing defines, at `call 3 note unknown 1 2`
 
 == a call that returns nothing has no value for a match to hold
 include an arm without a value
@@ -252,9 +251,9 @@ without call 13 pith_list_of list 10 10 11 1 9 12 12 12 12 12 12
 
 # --- a function that can't be part of a program
 
-== nothing is said of a function that calls one which nothing defines
+== a function that calls one which nothing defines can't be settled
 func next 1 int; param self word; load 1 self; call 2 Box_T_missing string 1 1; ret 1; mark kind self Box; endfunc
-> functions left out: 1
+> undecided next: a call of a function that nothing defines, at `call 2 Box_T_missing string 1 1`
 
 # --- a tuple that goes to a new holder
 
@@ -349,3 +348,31 @@ include a global with a first value
 include a global with a first value
 func sets 0 void; strref 1 m0s0; concat 2 1 1; store __g_name 2; iconst 99 0; ret 99; mark kind _ int; endfunc
 > sets: returns holding 1 count(s) it never gave up (leak), from `@__g_name`
+
+# --- calls of C functions
+
+define a value that goes after a C call
+func f 1 void; param n; mark kind n int; load 1 n; concat 2 1 1; call 3 c.free unknown 1 1; call 4 pith_cstring_release void 1 2; iconst 5 0; ret 5; endfunc
+
+== a function that calls C gives up what it took
+include a value that goes after a C call
+
+== a function that calls C and keeps a count
+include a value that goes after a C call
+without call 4 pith_cstring_release void 1 2
+> f: returns holding 1 count(s) it never gave up (leak), from `concat 2 1 1`
+
+== C doesn't take over the text that it gets
+func f 1 void; param n; mark kind n int; load 1 n; concat 2 1 1; call 3 c.puts int 1 2; call 4 pith_cstring_release void 1 2; iconst 5 0; ret 5; endfunc
+
+== a list that a C function made is the caller's
+func f 1 void; param n; mark kind n int; load 1 n; call 2 c.pith_value_list list 1 1; iconst 3 0; ret 3; endfunc
+> f: returns holding 1 count(s) it never gave up (leak), from `call 2 c.pith_value_list list 1 1`
+
+== the address of room on the stack goes to a blocking C call
+func f 0 void; tuple_stack 1 2; tuple_stack 2 1; iconst 3 0; call 4 pith_store_u64 void 3 2 3 1; funcref 5 __blocking_c.ldiv; call 6 pith_call_blocking void 2 5 2; iconst 7 0; ret 7; mark kind _ int; endfunc
+
+== a tuple on the stack can't go into a list
+func f 1 void; param xs; mark kind xs list; tuple_stack 1 2; load 2 xs; call 3 pith_list_push_value_owned void 2 2 1; iconst 4 0; ret 4; endfunc
+> f: gives up 1 count(s) more than it took, on `tuple_stack 1 2`
+> f: pith_list_push_value_owned gives up a count it doesn't hold (register 1)

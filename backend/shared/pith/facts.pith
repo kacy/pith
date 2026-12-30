@@ -69,6 +69,9 @@ BUILTINS_NEVER_RETURN := {
 pub fn never_returns(function: String, has_body: Bool) -> Bool:
     return (if has_body: BUILTINS_NEVER_RETURN else: NEVER_RETURN).contains(function)
 
+## how the name of a C function starts in a call.
+pub C_FUNCTION := "c."
+
 ## the runtime function that std gives a closure to, which it calls.
 pub RUNS_CLOSURE := "c.pith_run_errand"
 
@@ -82,6 +85,9 @@ SCALAR_KINDS := {
 MAP_SEARCH := "map_find"
 ## ... and this reads it.
 pub VALUE_READ := "pith_load_u64"
+
+## stores a word: a value in a map, or one that a C call gets.
+pub WORD_STORE := "pith_store_u64"
 
 ## parts of the names of the runtime calls that can drop a stored value.
 pub EVICTING := [
@@ -175,9 +181,12 @@ impl Facts:
         self.helpers[callee] = is_one
         return is_one
 
-    ## what a function of the runtime, or one in `BUILTIN_FUNCTIONS`, does with counts. none for
-    ## any other.
+    ## what a function of the runtime, a C function, or one in `BUILTIN_FUNCTIONS`, does with
+    ## counts. none for any other.
     pub fn ownership(name: String) -> Ownership?:
+        # C gets numbers and addresses, and a counted value that it makes is the caller's
+        if name.starts_with(C_FUNCTION):
+            return Ownership(consumed: [], result: ResultValue.Owned)
         if has_builtin_start(name):
             return self.builtins.get(name.replace("_ikey", "").replace("_ukey", "").replace("_bkey", ""))
         return self.runtime.get(name)

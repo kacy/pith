@@ -233,6 +233,8 @@ enum Takes:
 
 # the same for the place of each expression with branches that has a type in literal_targets
 mut place_takes: Map[Int, Takes] := {}
+# how many children the source gives a call to which default arguments were added
+mut written_children: Map[Int, Int] := {}
 # bindings declared from an empty collection literal with no annotation
 # (`mut tasks := []`), keyed by binding arena index, valued with the
 # literal's node index. such a name is open: it has no element type until the
@@ -362,6 +364,7 @@ pub fn initialize_checker(file_path: String):
     interface_coercions.clear()
     literal_targets.clear()
     place_takes.clear()
+    written_children.clear()
     open_empty_literal_bindings.clear()
     untyped_empties.clear()
     unsettled_receivers.clear()
@@ -3187,6 +3190,8 @@ fn fill_default_arguments(call_idx: Int, decl_idx: Int, arg_indices: List[Int]):
             return
         defaults.push(default_arg)
         i += 1
+    if not defaults.is_empty():
+        written_children[call_idx] = node_child_count(call_idx)
     for default_arg in defaults:
         expr := node_child(default_arg, 0)
         if node_kind(expr) == "field_access":
@@ -11767,8 +11772,16 @@ fn queue_dispatched_method(method_idx: Int, receiver_tid: Int) -> Int:
 fn forget_conversions(node: Node):
     for child in node.children:
         forget_conversion(child)
+        forget_default_arguments(child)
         place_takes.remove(child)
         forget_conversions(get_node(child))
+
+# in a generic body, the method that a call means depends on the instance, and so do its defaults
+fn forget_default_arguments(call_idx: Int):
+    if let written = written_children.get(call_idx):
+        written_children.remove(call_idx)
+        call := get_node(call_idx)
+        rewrite_node(call_idx, call.value, call.children.slice(0, written))
 
 fn forget_conversion(expr_idx: Int):
     optional_widened_arguments.remove(expr_idx)
@@ -12059,6 +12072,7 @@ pub struct CheckerSnapshot:
     pub interface_coercions: Map[Int, Int]
     pub literal_targets: Map[Int, Int]
     pub place_takes: Map[Int, Takes]
+    pub written_children: Map[Int, Int]
     pub open_empty_literal_bindings: Map[Int, Int]
     pub caught_error_type: Int
     pub type_resolve_depth: Int
@@ -12140,6 +12154,7 @@ pub fn take_checker_snapshot() -> CheckerSnapshot:
         interface_coercions: interface_coercions.copy(),
         literal_targets: literal_targets.copy(),
         place_takes: place_takes.copy(),
+        written_children: written_children.copy(),
         open_empty_literal_bindings: open_empty_literal_bindings.copy(),
         caught_error_type: caught_error_type,
         type_resolve_depth: type_resolve_depth,
@@ -12224,6 +12239,7 @@ pub fn restore_checker_snapshot(s: CheckerSnapshot):
     interface_coercions = s.interface_coercions.copy()
     literal_targets = s.literal_targets.copy()
     place_takes = s.place_takes.copy()
+    written_children = s.written_children.copy()
     open_empty_literal_bindings = s.open_empty_literal_bindings.copy()
     caught_error_type = s.caught_error_type
     type_resolve_depth = s.type_resolve_depth

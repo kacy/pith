@@ -567,8 +567,8 @@ checks the test programs, the examples, the benchmarks, the compiler, the
 Pith programs in `backend/` and the tools. It fails on any unbalanced function or borrow
 finding, and on any function that the checker can't settle.
 `make count-marks-check-result-box-only` does the same with `PITH_RESULT_REG=0`, where
-every function that can fail returns a result box. CI runs both. On 2026-12-27 it covered
-1,347 programs, and all 194,613 functions with marks balance. `make pithgen-check` does
+every function that can fail returns a result box. CI runs both. On 2026-12-30 it covered
+1,614 programs, and all 460,459 functions with marks balance. `make pithgen-check` does
 the same for random programs ([tools/pithgen](../tools/pithgen/README.md)).
 
 Where two paths join, the counts of each slot have to agree. If one path holds one

@@ -940,11 +940,10 @@ pub fn ir_callee_is_function_expr(callee_idx: Int, callee_node: Node) -> Bool:
 # owned value transfers its count instead of taking one, which the `_owned`
 # stores already do.
 pub fn ir_list_kind_store_name(emit_name: String) -> String:
-    if emit_name == "push" or emit_name == "pith_list_push_value" or emit_name == "__list_push":
-        return "list_push_kind"
-    if emit_name == "set" or emit_name == "pith_list_set_value":
-        return "list_set_kind"
-    return ""
+    return match emit_name:
+        "pith_list_push_value" => "list_push_kind"
+        "pith_list_set_value" => "list_set_kind"
+        _ => ""
 
 # whether a value of this type is a plain machine word with no count: an
 # Int, a Float or a Bool. this names the types outright rather than taking
@@ -987,7 +986,8 @@ pub fn ir_store_carries_kind(store: String, store_kind: String) -> Bool:
         return false
     return ir_store_learns_kind(store_kind) or (store_kind == "string" and store.starts_with("map_"))
 
-MAP_INSERTS := ir_map_calls(["map_insert"])
+# the stores of a map, one for each kind of key
+pub MAP_INSERTS := ir_map_calls(["map_insert"])
 MAP_GET_OR_INSERTS := ir_map_calls(["map_get_or_insert"])
 
 # the map store that carries the value's kind with it, or "" when this is not
@@ -1049,34 +1049,33 @@ pub fn ir_container_store_takes_count(store_kind: String) -> Bool:
 # untagged one takes nothing and the caller's count stays outstanding, which
 # is a leak rather than an element nothing keeps alive. see docs/ownership.md.
 pub fn ir_owned_container_store_name(emit_name: String) -> String:
-    if emit_name == "push" or emit_name == "pith_list_push_value" or emit_name == "__list_push":
-        return "pith_list_push_value_owned"
-    if emit_name == "set" or emit_name == "pith_list_set_value":
-        return "pith_list_set_value_owned"
-    return ""
+    return match emit_name:
+        "pith_list_push_value" => "pith_list_push_value_owned"
+        "pith_list_set_value" => "pith_list_set_value_owned"
+        _ => ""
 
 # list ctor for elem kind.
 pub fn ir_list_ctor_for_elem_kind(elem_kind: String) -> String:
     if elem_kind == "string":
-        return "__list_new_str"
+        return "pith_list_new_cstr"
     if elem_kind == "list":
-        return "__list_new_list"
+        return "pith_list_new_nested_list"
     if ir_kind_is_struct_header(elem_kind):
-        return "__list_new_struct"
+        return "pith_list_new_struct"
     if elem_kind == "bytes":
-        return "__list_new_bytes"
+        return "pith_list_new_bytes"
     # a route table or a middleware chain is a List of closures. untagged it
     # owned nothing, which made every closure that reached one live on a
     # count somebody else was holding, and there is no somebody else once a
     # fn value transfers its count at the call.
     if elem_kind == "closure":
-        return "__list_new_closure"
+        return "pith_list_new_closure"
     # a channel handle is counted, so a List[Channel[T]] owns its elements
     if elem_kind == "channel":
-        return "__list_new_channel"
+        return "pith_list_new_channel"
     if elem_kind == "sync":
-        return "__list_new_sync"
-    return "__list_new"
+        return "pith_list_new_sync"
+    return "pith_list_new_default"
 
 # the most elements one `pith_list_of` call takes
 IR_LIST_OF_MAX := 8

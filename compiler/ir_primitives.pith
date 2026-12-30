@@ -306,11 +306,11 @@ pub fn ir_text(text: String) -> Int:
 
 # retain the string in register `r`.
 pub fn ir_string_retain_reg(r: Int):
-    ir_emit_call1(ir_reg(), "__cstring_retain", "void", r)
+    ir_emit_call1(ir_reg(), "pith_cstring_retain", "void", r)
 
 # release the string in register `r`.
 pub fn ir_string_release_reg(r: Int):
-    ir_emit_call1(ir_reg(), "__cstring_release", "void", r)
+    ir_emit_call1(ir_reg(), "pith_cstring_release", "void", r)
 
 # true when `kind` lives behind a struct header (`struct` or `tuple`).
 pub fn ir_kind_is_struct_header(kind: String) -> Bool:
@@ -709,9 +709,9 @@ fn ir_emit_list_value_eq(elem_tid: Int, a_r: Int, b_r: Int) -> Int:
     ir_emit_label(body_l)
     elem_ret := if elem_kind == "float": "float" else: "unknown"
     ea := ir_reg()
-    ir_emit_call2(ea, "__list_get", elem_ret, a_r, i_r)
+    ir_emit_call2(ea, "pith_list_get_value", elem_ret, a_r, i_r)
     eb := ir_reg()
-    ir_emit_call2(eb, "__list_get", elem_ret, b_r, i_r)
+    ir_emit_call2(eb, "pith_list_get_value", elem_ret, b_r, i_r)
     item_eq := if elem_tid >= 0: ir_emit_value_eq_for_tid(elem_tid, ea, eb) else: ir_emit_plain_eq(ea, eb)
     step_l := ir_label()
     ir_emit("brif {item_eq} {step_l} {false_l}")
@@ -788,7 +788,7 @@ fn ir_emit_map_value_eq(key_tid: Int, val_tid: Int, a_r: Int, b_r: Int) -> Int:
     ir_emit("brif {more_r} {body_l} {cleanup_l}")
     ir_emit_label(body_l)
     k_r := ir_reg()
-    ir_emit_call2(k_r, "__list_get", key_kind, keys_r, i_r)
+    ir_emit_call2(k_r, "pith_list_get_value", key_kind, keys_r, i_r)
     has_r := ir_reg()
     ir_emit_call2(has_r, ir_map_call("map_contains_key", map_type), "bool", b_r, k_r)
     ir_emit("brif {has_r} {val_cmp_l} {miss_l}")
@@ -852,8 +852,7 @@ fn ir_emit_inner_value_eq(inner_tid: Int, a_r: Int, b_r: Int) -> Int:
     enum_eq_sym := ir_enum_eq_symbol_for_tid(inner_tid)
     val_eq := ir_reg()
     if inner_kind == "string":
-        str_eq_name := ir_runtime_call_name("__str_eq")
-        ir_emit("call {val_eq} {str_eq_name} bool 2 {a_r} {b_r}")
+        ir_emit_call2_raw(val_eq, "pith_cstring_eq", "bool", a_r, b_r)
     elif inner_kind == "bytes":
         ir_emit_call2(val_eq, "bytes_eq", "bool", a_r, b_r)
     elif inner_kind == "float":
@@ -870,7 +869,7 @@ fn ir_emit_some_shell(value_r: Int) -> Int:
     tuple_r := ir_reg()
     field_count_r := ir_reg()
     ir_emit("iconst {field_count_r} 2")
-    ir_emit_call1_raw(tuple_r, "__struct_alloc", "tuple", field_count_r)
+    ir_emit_call1_raw(tuple_r, "pith_struct_alloc", "tuple", field_count_r)
     ir_emit("sstore {tuple_r} 0 {flag_r}")
     ir_emit("sstore {tuple_r} 1 {value_r}")
     return tuple_r
@@ -941,7 +940,7 @@ fn ir_emit_result_tuple(is_ok_r: Int, ok_r: Int, err_r: Int) -> Int:
     count_r := ir_reg()
     ir_emit("iconst {count_r} 3")
     result_r := ir_reg()
-    ir_emit_call1_raw(result_r, "__struct_alloc", "struct:tuple", count_r)
+    ir_emit_call1_raw(result_r, "pith_struct_alloc", "struct:tuple", count_r)
     ir_emit("sstore {result_r} 0 {is_ok_r}")
     ir_emit("sstore {result_r} 1 {ok_r}")
     ir_emit("sstore {result_r} 2 {err_r}")
@@ -972,7 +971,7 @@ pub fn ir_emit_struct_shell(name: String, count: Int) -> Int:
     count_r := ir_reg()
     ir_emit("iconst {count_r} {count}")
     struct_r := ir_reg()
-    ir_emit_call1_raw(struct_r, "__struct_alloc", "struct:" + name, count_r)
+    ir_emit_call1_raw(struct_r, "pith_struct_alloc", "struct:" + name, count_r)
     return struct_r
 
 # give a struct its destructor, if it needs one.

@@ -429,9 +429,9 @@ holding, so the push transfers: the loop stops tracking the result
 there and the list keeps the count the mapper returned. A filter keeps
 the source list's own elements, so its push retains, which is what lets
 the result outlive the list it was filtered from. Boxed enums, optionals,
-results, and tuples all allocate struct-tagged lists (`__list_new_struct`);
+results, and tuples all allocate struct-tagged lists (`pith_list_new_struct`);
 only an untyped or unknown element kind still falls through to an untagged
-`__list_new`.
+`pith_list_new_default`.
 
 A generic body is typed against each set of concrete types just before it
 is emitted (docs/generics.md), so the checked types pick the flavor there

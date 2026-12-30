@@ -168,7 +168,7 @@ Float operations are always written explicitly with the `f*` opcodes. The
 consumer does not infer register types from function bodies: `add|sub|mul|div`
 and `eq|neq|lt|gt|lte|gte` are strictly integer operations, and string
 concatenation and comparisons are written explicitly (`concat`/`concatn`/
-`appendn`, `__str_eq`, `pith_cstring_lt`, `pith_cstring_lte`).
+`appendn`, `pith_cstring_eq`, `pith_cstring_lt`, `pith_cstring_lte`).
 
 **Bitwise and logical**
 
@@ -269,7 +269,7 @@ consumer sees them.
 slots via `pith_struct_alloc` and stores each `FIELD` argument into slot
 `0..NFIELDS-1` (leaving `REG`'s tracked kind cleared, the same as an explicit
 allocation). The self-hosted emitter currently lowers struct literals via
-explicit `__struct_alloc` + `sstore` (and `pith_struct_set_dtor` when needed),
+explicit `pith_struct_alloc` + `sstore` (and `pith_struct_set_dtor` when needed),
 while the consumer, IR validator, and count checker accept `salloc` as well.
 
 **Memory and fields**
@@ -818,7 +818,7 @@ the entry module every function has the prefix `main.`. Code that
 looks for a synthesized symbol compares the part after the last `$`.
 
 **Struct construction.** Struct literals are lowered by the self-hosted emitter
-to `__struct_alloc(NFIELDS)` + `sstore` (and `pith_struct_set_dtor` when the
+to `pith_struct_alloc(NFIELDS)` + `sstore` (and `pith_struct_set_dtor` when the
 type needs a destructor). An omitted field gets its default. A literal without
 names is written at the construction. Any other default has a function without
 parameters in the module that declares the struct,

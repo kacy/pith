@@ -781,22 +781,10 @@ fn ir_emit_map_entry_insert(map_r: Int, store_name: String, entry: Node, val_tar
     if ir_store_carries_kind(kind_store, entry_kind):
         tag_r := ir_emit_element_tag_const(entry_kind)
         ir_emit_call4(ir_reg(), kind_store, "void", map_r, k_r, v_r, tag_r)
-        ir_release_owned_index_key(entry.children[0], k_r)
-        ir_unpin_operand(k_r, k_pin)
-        return
-    # both halves of a literal entry follow the rules `m[k] = v` already
-    # follows. the runtime copies the key bytes into the map's own storage, so
-    # a freshly built key dies at the store; and a value the store would take
-    # its own count for goes through the transferring variant, or the entry
-    # ends up with two counts and one release. neither was wired here, so a
-    # literal whose key or value was built on the spot stranded them both,
-    # while the same map filled by index assignment was flat.
-    mut plain_store := store_name
-    if entry_owned and ir_container_store_takes_count(entry_kind):
-        owned_store := ir_owned_container_store_name(store_name)
-        if owned_store.len() > 0:
-            plain_store = owned_store
-    ir_emit_call3(ir_reg(), plain_store, "void", map_r, k_r, v_r)
+    else:
+        ir_emit_call3(ir_reg(), store_name, "void", map_r, k_r, v_r)
+    # the map copies the key's bytes into its own storage, so a key that was built on the spot
+    # dies here
     ir_release_owned_index_key(entry.children[0], k_r)
     ir_unpin_operand(k_r, k_pin)
 
@@ -910,13 +898,13 @@ pub fn ir_emit_list_literal(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
     # free-time cascade balances it. a borrow keeps its owner's count (released
     # at that owner's scope), so only release non-borrowed elements. untagged
     # (primitive) lists don't retain, so nothing to drop.
-    retaining := ctor != "__list_new"
+    retaining := ctor != "pith_list_new_default"
     # the list is in flight while its elements are built: `[a()!, b()!]`
     # leaked the list holding a's value when b failed
     ir_inflight_push(list_r, "list")
     for child in node.children:
         elem_r := ir_emit_holder_value_with(child, elem_target, elem_inner, hooks)
-        ir_emit_call2(ir_reg(), "__list_push", "void", list_r, elem_r)
+        ir_emit_call2(ir_reg(), "pith_list_push_value", "void", list_r, elem_r)
         # an optional element's register is the wrapper ir_emit_value_for_target_with
         # built (or retained, for a passed-through optional), owned by this
         # literal whatever the child expression was, so it is always dropped
@@ -963,7 +951,7 @@ pub fn ir_emit_tuple_literal(node: Node, hooks: IrEmitHooks) -> Int:
     r := ir_reg()
     nf := ir_reg()
     ir_emit("iconst {nf} {elem_regs.len()}")
-    ir_emit_call1(r, "__struct_alloc", "struct:tuple", nf)
+    ir_emit_call1(r, "pith_struct_alloc", "struct:tuple", nf)
     ir_emit_tuple_literal_stores(r, elem_regs, elem_nodes)
     ir_unpin_args(elem_regs, elem_pins)
     ir_emit_attach_tuple_dtor(r, elem_nodes)
@@ -1155,7 +1143,7 @@ fn ir_emit_interface_over(inner_r: Int, inner_kind: String, concrete: String, if
     count_r := ir_reg()
     ir_emit("iconst {count_r} {methods.len() + 2}")
     r := ir_reg()
-    ir_emit_call1(r, "__struct_alloc", "struct:tuple", count_r)
+    ir_emit_call1(r, "pith_struct_alloc", "struct:tuple", count_r)
     id_r := ir_reg()
     ir_emit("iconst {id_r} {ir_interface_type_id(concrete)}")
     ir_emit("sstore {r} 0 {id_r}")

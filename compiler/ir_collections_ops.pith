@@ -41,7 +41,7 @@ pub fn ir_index_get_call_name(obj_type: String) -> String:
     return match obj_type:
         "string" => "char_at_strict"
         "bytes" => "bytes_get_strict"
-        _ => "__list_get_strict"
+        _ => "pith_list_get_value_strict"
 
 # runtime store behind `obj[i] = v`
 pub fn ir_index_set_call_name(obj_type: String) -> String:
@@ -52,8 +52,8 @@ pub fn ir_for_loop_item_call_name(item_kind: String) -> String:
     if item_kind == "char":
         return "char_at"
     if item_kind == "string" or item_kind == "int" or item_kind == "bytes":
-        return "__list_get_unchecked"
-    return "__list_get"
+        return "pith_list_get_value_unchecked"
+    return "pith_list_get_value"
 
 # IR return kind for one element read in a counted `for` loop.
 pub fn ir_for_loop_item_return_kind(item_kind: String) -> String:
@@ -115,9 +115,9 @@ pub fn ir_empty_collection_init_call_name(literal_kind: String, child_count: Int
             return "map_new_int"
     if literal_kind == "list":
         if target_type == "list_string":
-            return "__list_new_str"
+            return "pith_list_new_cstr"
         if target_type == "list":
-            return "__list_new"
+            return "pith_list_new_default"
     return ""
 
 # normalize composite empty-init targets back to their tracked container kind.
@@ -160,7 +160,7 @@ pub fn ir_emit_list_map_loop(list_r: Int, ctor: String, mapper_name: String, res
     ir_emit("brif {keep_loop_r} {body_l} {done_l}")
     ir_emit("label " + body_l)
     item_r := ir_reg()
-    ir_emit_call2_raw(item_r, "__list_get", elem_kind, list_r, i_r)
+    ir_emit_call2_raw(item_r, "pith_list_get_value", elem_kind, list_r, i_r)
     fn_r := ir_reg()
     ir_emit("load {fn_r} {mapper_name}")
     mapped_r := ir_reg()
@@ -196,14 +196,14 @@ pub fn ir_emit_list_filter_loop(list_r: Int, ctor: String, keep_name: String, re
     ir_emit("brif {keep_loop_r} {body_l} {done_l}")
     ir_emit("label " + body_l)
     item_r := ir_reg()
-    ir_emit_call2_raw(item_r, "__list_get", elem_kind, list_r, i_r)
+    ir_emit_call2_raw(item_r, "pith_list_get_value", elem_kind, list_r, i_r)
     fn_r := ir_reg()
     ir_emit("load {fn_r} {keep_name}")
     pred_r := ir_reg()
     ir_emit_callc_text_raw(pred_r, fn_r, "int", 1, " {item_r}")
     ir_emit("brif {pred_r} {push_l} {step_l}")
     ir_emit("label " + push_l)
-    ir_emit_call2_raw(ir_reg(), "__list_push", "void", result_r, item_r)
+    ir_emit_call2_raw(ir_reg(), "pith_list_push_value", "void", result_r, item_r)
     ir_emit("label " + step_l)
     ir_emit_list_loop_step(idx_name, i_r, loop_l)
     ir_emit("label " + done_l)
@@ -227,7 +227,7 @@ pub fn ir_emit_list_reduce_loop(list_r: Int, reducer_name: String, acc_name: Str
     ir_emit("brif {keep_loop_r} {body_l} {done_l}")
     ir_emit("label " + body_l)
     item_r := ir_reg()
-    ir_emit_call2_raw(item_r, "__list_get", elem_kind, list_r, i_r)
+    ir_emit_call2_raw(item_r, "pith_list_get_value", elem_kind, list_r, i_r)
     acc_r := ir_reg()
     ir_emit("load {acc_r} {acc_name}")
     fn_r := ir_reg()
@@ -260,7 +260,7 @@ fn ir_emit_list_item_eq(elem_kind: String, elem_tid: Int, item_r: Int, target_r:
         return ir_emit_value_eq_for_tid(elem_tid, item_r, target_r)
     out_r := ir_reg()
     if elem_kind == "string":
-        ir_emit_call2_raw(out_r, "__str_eq", "bool", item_r, target_r)
+        ir_emit_call2_raw(out_r, "pith_cstring_eq", "bool", item_r, target_r)
         return out_r
     if elem_kind == "float":
         ir_emit("feq {out_r} {item_r} {target_r}")
@@ -296,7 +296,7 @@ pub fn ir_emit_list_index_search_loop(list_r: Int, target_r: Int, elem_kind: Str
     ir_emit("brif {in_range_r} {body_l} {done_l}")
     ir_emit("label " + body_l)
     item_r := ir_reg()
-    ir_emit_call2_raw(item_r, "__list_get", elem_kind, list_r, i_r)
+    ir_emit_call2_raw(item_r, "pith_list_get_value", elem_kind, list_r, i_r)
     eq_r := ir_emit_list_item_eq(elem_kind, elem_tid, item_r, target_r)
     ir_emit("brif {eq_r} {match_l} {step_l}")
     ir_emit("label " + match_l)

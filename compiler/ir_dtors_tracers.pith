@@ -475,7 +475,7 @@ pub fn ir_emit_variant_of(enum_name: String, variant_key: String, payload: List[
         return r
     count_r := ir_reg()
     ir_emit("iconst {count_r} {payload.len() + 1}")
-    ir_emit_call1(r, "__struct_alloc", "struct:" + enum_name, count_r)
+    ir_emit_call1(r, "pith_struct_alloc", "struct:" + enum_name, count_r)
     # nothing may come between these stores: the backend skips the zeroing for them
     ir_emit("sstore {r} 0 {tag_r}")
     for field_r, i in payload:
@@ -528,7 +528,7 @@ pub fn ir_emit_struct_of(name: String, tid: Int, field_regs: List[Int]) -> Int:
     count_r := ir_reg()
     field_types := if program_has_arrays() and tid >= 0: get_type_info(tid).field_types else: []
     ir_emit("iconst {count_r} {if field_types.is_empty(): field_regs.len() else: array_field_word(tid, field_types.len())}")
-    ir_emit_call1(r, "__struct_alloc", "struct:" + name, count_r)
+    ir_emit_call1(r, "pith_struct_alloc", "struct:" + name, count_r)
     for field_r, i in field_regs:
         if i < field_types.len() and is_array_type(field_types[i]):
             ir_copy_array(ir_struct_array(r, tid, i), field_r, stored_bytes(field_types[i]))
@@ -929,7 +929,7 @@ fn ir_emit_enum_eq_body(sym: String, ename: String, inst_tid: Int):
                     cmp_r = ir_reg()
                     kbase := ir_struct_base_name(kinds[k])
                     if kinds[k] == "string":
-                        ir_emit_call2(cmp_r, "__str_eq", "bool", fa, fb)
+                        ir_emit_call2(cmp_r, "pith_cstring_eq", "bool", fa, fb)
                     elif kinds[k] == "bytes":
                         ir_emit_call2(cmp_r, "bytes_eq", "bool", fa, fb)
                     elif kinds[k] == "float":

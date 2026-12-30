@@ -1,8 +1,19 @@
 # lowering.pith - the state of lowering one function, and the helpers that write
 # its llvm text
 #
-# a variable is a stack slot named `x.<name>`, a register is the llvm value that
-# computed it, and a label `a` is the block `L.a`.
+# a register is the llvm value that computed it. a variable is a slot on the stack, and so is
+# what a loop keeps from one pass to the next. a name in the text says what it is for:
+#
+#   x.<variable>  its value
+#   w.<variable>  the view of the text or bytes that it holds
+#   a.<array>     an array in the frame
+#   n.<header>    where the batch of a counted loop stops
+#   c.<header>    whether a pass of the batch has called something
+#   b.<header>    whether reading the elements ahead of a batch is still worth it
+#   L.<label>     the code of a label. `Block` has its other blocks.
+#   p.<function>  a function of the program, and l.<function> one of its library
+#   g.<global>    a global
+#   s.<literal>   a literal
 
 import std.bytes as bytes
 from externs import MachineType
@@ -70,19 +81,14 @@ pub struct Lowering:
     pub function: IrFunction
     # the function's number in the sources
     pub number: Int
-    # the metadata number of the source line being lowered
-    pub place: Int
     pub code: List[Instruction]
+
+    # what facts.pith finds out ahead of the first line. nothing changes it afterwards.
+    #
     # the calls, by line, that became the runtime call they forward to
     pub forwarded: Map[Int, Forward] = {}
-    registers: Map[String, Held] = {}
     # the arrays in the frame and in the parameters, by name
     pub arrays: Map[String, String] = {}
-    # the registers with the address of an array, which is not a word and so not in
-    # `registers`
-    pub addresses: Map[String, String] = {}
-    # those of them whose array is in a struct
-    pub object_arrays: Set[String] = {}
     pub variables: Set[String] = {}
     # the lines that store to each variable. a parameter has one at line -1.
     pub stores: Map[String, List[Int]] = {}
@@ -91,16 +97,10 @@ pub struct Lowering:
     pub float_variables: Set[String] = {}
     # variables whose only value is a literal, and its first two bytes
     pub literal_variables: Map[String, Int] = {}
-    pub slots: ByteBuffer = bytes.buffer()
-    pub out: ByteBuffer = bytes.buffer()
-    # what follows the function: the metadata of its loops
-    pub notes: ByteBuffer = bytes.buffer()
-    next: Int = 0
-    # labels already passed: a jump to one of these goes back
-    pub seen: Set[String] = {}
+    # the variables with a view of their text or bytes kept next to them
+    pub views: Map[String, Container] = {}
     # labels on rare paths
     pub cold: Set[String] = {}
-    pub is_terminated: Bool = false
     # loops that poll once per batch, by header
     pub counted: Map[String, Counted] = {}
     # loops that are over before a poll is due, by header
@@ -109,20 +109,38 @@ pub struct Lowering:
     pub tests: Map[Int, Counted] = {}
     # the loops that have to know about the call on each line, by header
     pub noted: Map[Int, List[String]] = {}
-    # set while lowering an unchecked copy
-    pub loop_copy: LoopCopy? = none
-    # the line being lowered
-    pub line: Int = 0
-    # values that hold a live closure or a new struct for certain
-    pub vouched: Set[String] = {}
     # the branches to run both ways of, by line
     pub forks: Map[Int, Fork] = {}
     # the lists whose headers to read ahead of the loop that starts at each line
     pub touches: Map[Int, List[String]] = {}
-    # the variables with a view of their text or bytes kept next to them
-    pub views: Map[String, Container] = {}
-    # that view, for a value loaded from such a variable
+
+    # where the lowering is.
+    #
+    # the line being lowered, and the metadata number of its place in the source
+    pub line: Int = 0
+    pub place: Int
+    pub is_terminated: Bool = false
+    # labels already passed: a jump to one of these goes back
+    pub seen: Set[String] = {}
+    # set while lowering an unchecked copy
+    pub loop_copy: LoopCopy? = none
+    registers: Map[String, Held] = {}
+    # the registers with the address of an array, which is not a word and so not in
+    # `registers`
+    pub addresses: Map[String, String] = {}
+    # those of them whose array is in a struct
+    pub object_arrays: Set[String] = {}
+    # values that hold a live closure or a new struct for certain
+    pub vouched: Set[String] = {}
+    # the view kept with a variable, for a value loaded from it
     viewed: Map[String, View] = {}
+
+    # the text so far: the slots, the code, and what follows the function, which is the
+    # metadata of its loops
+    pub slots: ByteBuffer = bytes.buffer()
+    pub out: ByteBuffer = bytes.buffer()
+    pub notes: ByteBuffer = bytes.buffer()
+    next: Int = 0
     # the first thing that went wrong
     pub problem: String? = none
 

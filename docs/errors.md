@@ -852,6 +852,15 @@ A value may cross only when nothing else holds what it holds:
   use in a closure, a `defer` or an `errdefer` does, wherever it is written.
 - A parameter can be moved the same way. The function then keeps what it is
   handed, and each call to it is judged as a handoff of its argument.
+- A part of a value can't cross by itself if the value's `drop` uses it. That
+  `drop` runs when the last reference goes away, which can be while the other
+  task uses the part. If the `drop` of `Batch` clears `lines`, then `lines :=
+  batch.lines` followed by `spawn count(lines)` is refused. Hand over `batch`,
+  or a copy of the list. A field that the `drop` doesn't use can cross, and so
+  can a part of a value that is gone by then, as in `lines :=
+  make_batch().lines`. A task can't return such a part of an argument that the
+  scope still has. For a `frozen` field, only a `drop` that changes the part
+  counts.
 - The name of a `for` loop, or one of several names in a pattern, can be moved
   if the value it comes from can't hold one buffer twice. `twice(job)`, which
   returns `[job, job]`, can, so a loop over it can't send each element. A
@@ -1443,6 +1452,9 @@ error[E276]: this value holds the guarded global 'items', and 'keep' stores it i
                          ^
   fix: copy what is needed inside the block
 ```
+
+A value stored under the lock can't be a part of something whose `drop` uses it
+either, since that `drop` runs without the lock. Store a copy.
 
 A name bound inside the block to a guarded value is guarded too, for the rest
 of the block: a local bound to it (`list := self.idle[key]`), a loop variable

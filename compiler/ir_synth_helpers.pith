@@ -14,7 +14,7 @@ from ir_common import IrForBindingNames
 from ir_metadata import ir_builtin_result_ok_kind
 from ir_builder import ir_builder_append_lines, ir_emit, ir_label, ir_new_temp_name, ir_reg, ir_str, ir_zero_reg, TEST_ERROR_VALUE
 from ir_state import ir_closure_return_kinds, ir_current_func_return_kind, ir_current_impl_type, ir_emit_tests, ir_emitting_main_body, ir_enter_nested_func, ir_func_result_ok_kinds, ir_interface_adapters, ir_interface_decl_index, ir_interface_type_ids, ir_kinded_rc_binds, ir_lambda_bodies, ir_lambda_count, ir_leave_nested_func, ir_local_sym, ir_loop_var_slot_name, ir_named_fn_value_wrappers, ir_optional_tuple_dtor_needed, ir_rcall_current_idx, ir_rcall_defer_idx, ir_rcall_flag_reg, ir_rcall_pair_ready, ir_rcall_val_reg, ir_reset_func_frame, ir_result_reg_funcs, ir_stack_box_built, ir_stack_box_call_idx, ir_struct_names, ir_test_source_file, ir_tuple_local_tid, ir_var_regs, ir_var_types, ir_copied_params, ir_emitted_functions, ir_internal_error
-from ir_types import ir_binary_enum_eq_symbol, ir_declared_callable_return_type, ir_iterable_element_kind, ir_lookup_name_type, ir_rc_kind, ir_resolve_assoc_type, ir_strip_type_args, ir_type_from_tid
+from ir_types import ir_binary_enum_eq_symbol, ir_declared_callable_return_type, ir_lookup_name_type, ir_rc_kind, ir_resolve_assoc_type, ir_strip_type_args, ir_type_from_tid
 from ir_symbols import ir_ident_callee, ir_resolve_type_node
 from ir_primitives import ir_binary_simple_ir_op, ir_call_arg_expr_index, ir_count_opt_payload, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call_text, ir_emit_float_binary, ir_emit_label, ir_emit_optional_none_compare, ir_emit_optional_none_value, ir_emit_optional_optional_compare, ir_emit_optional_owned_some, ir_emit_optional_plain_compare, ir_emit_optional_some_value, ir_emit_result_error_message, ir_emit_result_flag_field, ir_emit_result_value_field, ir_emit_simple_binary, ir_emit_value_eq_for_tid, ir_emit_weak_read, ir_is_float_arithmetic, ir_is_float_comparison, ir_join_arg_regs, ir_kinded_code, ir_kinded_rebind, ir_optional_value_field, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind
 from ir_storage_emit import ir_boxed_array, ir_element_tag_code, ir_emit_func_header, ir_emit_name_load, ir_emit_name_store, ir_emit_zero_ret_endfunc, ir_unbox_array
@@ -23,7 +23,7 @@ from ir_match_emit import ir_emit_match_bindings, ir_emit_match_cond
 from ir_type_infer import ir_binary_op_is_comparison, ir_call_returns_pair, ir_extract_param_type, ir_infer_type, ir_int_op, ir_is_pair_builtin, ir_kind_is_owned_optional_payload, ir_legacy_call_result_wraps, ir_lookup_impl_method_name, ir_param_count, ir_plain_compare_operand_ok, ir_substitute_type_name, ir_temp_name, ir_tuple_elem_kind
 from ir_analysis import ir_ident_is_function_value, ir_optional_tuple_payload_kind
 from ir_rc_lifecycle import ir_attach_result_box_dtor, ir_attach_result_box_dtor_for_tid, ir_emit_result_box_release, ir_expr_is_borrowed, ir_let_unwraps_payload, ir_name_is_weak_read, ir_rc_local_kind, ir_release_fresh_operand, ir_release_owned_operand, ir_release_owned_optional_operand
-from ir_count_marks import ir_count_mark_kind, ir_emit_count_marks, ir_emit_payload_mark
+from ir_count_marks import ir_count_mark_family, ir_count_mark_kind, ir_emit_count_marks, ir_emit_payload_mark, ir_emit_value_mark
 
 # build a Some that owns its payload. the payload arrives owned either way: a
 # fresh value carries its own count, and a borrowed one is retained here to pair
@@ -111,6 +111,8 @@ pub fn ir_emit_lambda_capture_setup(closure_r: Int, captures: List[String], borr
         # slot's raw value, not a liveness-resolved optional), which is the
         # whole point: the closure refers to the target without owning it.
         ir_emit_name_load(cap_val, capture_name)
+        # the kind below comes from the emitter's own table. this is the checker's word for it.
+        ir_emit_value_mark(cap_val, tids.get_default(capture_name, -1))
         slot := ir_reg()
         ir_emit("iconst {slot} {i}")
         # the closure environment keeps its own count on captured rc values
@@ -965,7 +967,7 @@ pub fn ir_emit_let_bindings(pat_idx: Int, subj_r: Int, subj_idx: Int):
 # the count checker's view of a list or string loop's slots: the index and
 # length are ints, the iterable is held for the loop (owned when the loop
 # took its own count), and the variable either owns its element or borrows it.
-pub fn ir_emit_for_loop_marks(node: Node, fid: Int, names: IrForBindingNames, item_kind: String, iter_type: String, iter_release_kind: String, owns_value: Bool, value_kind: String):
+pub fn ir_emit_for_loop_marks(fid: Int, names: IrForBindingNames, item_type: String, iter_type: String, iter_release_kind: String, owns_value: Bool, value_kind: String):
     ft := "__for_iter_{fid}"
     ir_emit("mark kind __for_idx_{fid} int")
     ir_emit("mark kind __for_len_{fid} int")
@@ -983,14 +985,8 @@ pub fn ir_emit_for_loop_marks(node: Node, fid: Int, names: IrForBindingNames, it
     value_slot := ir_loop_var_slot_name(fid, names.value_name)
     if owns_value:
         ir_emit("mark owns " + value_slot + " " + ir_count_mark_kind(value_kind))
-        return
-    mut elem_kind := ""
-    if item_kind != "char":
-        elem_kind = ir_rc_kind(ir_substitute_type_name(ir_iterable_element_kind(node.children[0])))
-    if elem_kind.len() == 0:
-        ir_emit("mark kind " + value_slot + " int")
-        return
-    ir_emit("mark kind " + value_slot + " " + ir_count_mark_kind(elem_kind))
+    else:
+        ir_emit("mark kind " + value_slot + " " + ir_count_mark_family(item_type))
 
 ## emit count-checker slot marks for a `for k, v in map:` loop.
 pub fn ir_emit_for_map_kv_marks(fid: Int, names: IrForBindingNames, key_type: String, val_type: String):
@@ -1001,19 +997,9 @@ pub fn ir_emit_for_map_kv_marks(fid: Int, names: IrForBindingNames, key_type: St
     ir_emit("mark kind __for_keys_{fid} list")
     ir_emit("mark kind __for_vals_{fid} list")
     if names.value_name.len() > 0:
-        key_slot := ir_loop_var_slot_name(fid, names.value_name)
-        key_rc := ir_rc_kind(key_type)
-        if key_rc.len() > 0:
-            ir_emit("mark kind " + key_slot + " " + ir_count_mark_kind(key_rc))
-        else:
-            ir_emit("mark kind " + key_slot + " int")
+        ir_emit("mark kind " + ir_loop_var_slot_name(fid, names.value_name) + " " + ir_count_mark_family(key_type))
     if names.index_name.len() > 0:
-        val_slot := ir_loop_var_slot_name(fid, names.index_name)
-        val_rc := ir_rc_kind(val_type)
-        if val_rc.len() > 0:
-            ir_emit("mark kind " + val_slot + " " + ir_count_mark_kind(val_rc))
-        else:
-            ir_emit("mark kind " + val_slot + " int")
+        ir_emit("mark kind " + ir_loop_var_slot_name(fid, names.index_name) + " " + ir_count_mark_family(val_type))
 
 ## emit count-checker marks for a values-only map loop (`for _, v in m:`).
 pub fn ir_emit_for_map_values_marks(fid: Int, val_name: String, val_type: String):
@@ -1022,12 +1008,7 @@ pub fn ir_emit_for_map_values_marks(fid: Int, val_name: String, val_type: String
     ir_emit("mark owns __for_iter_{fid} list")
     ir_emit("mark kind __for_iter_{fid} list")
     if val_name.len() > 0:
-        val_slot := ir_loop_var_slot_name(fid, val_name)
-        val_rc := ir_rc_kind(val_type)
-        if val_rc.len() > 0:
-            ir_emit("mark kind " + val_slot + " " + ir_count_mark_kind(val_rc))
-        else:
-            ir_emit("mark kind " + val_slot + " int")
+        ir_emit("mark kind " + ir_loop_var_slot_name(fid, val_name) + " " + ir_count_mark_family(val_type))
 
 fn ir_record_closure_param_return(param_idx: Int):
     node := get_node(param_idx)

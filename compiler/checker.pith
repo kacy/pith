@@ -6052,6 +6052,9 @@ fn check_function_call(node: Node, scope_id: Int) -> Int:
             return TID_ERR
         return check_function_call_expression(callee_idx, arg_indices, scope_id)
 
+    # the lock of a `guard` block, whatever `Mutex` means here
+    if callee_node.kind == "builtin":
+        return lookup_type_id(callee_node.value)
     if callee_node.kind == "ident":
         name := callee_node.value
         if not builtin_reachable_here(callee_idx, name, scope_id):
@@ -6078,10 +6081,10 @@ fn check_function_call(node: Node, scope_id: Int) -> Int:
         visible := lookup_binding_index_preferring(scope_id, name, current_checker_module_path, bare_name_import_sources(name))
         is_function := visible >= 0 and get_type_info(binding_type_at(visible)).kind == "function"
         # check if it's a struct constructor, of the type that this module means by the
-        # name. another module can have a type of its own with that name, which is not
-        # meant when the name is a function here.
+        # name. a type of that name in another module, or a builtin one, is not meant when
+        # the program has a function here: `fn Mutex(x: Int, y: Int)` hides `Mutex()`.
         mut struct_tid := resolve_type_name_module_scoped(name)
-        if struct_tid < 0 and not (is_function and module_of_type(name) != none):
+        if struct_tid < 0 and not (is_function and (module_of_type(name) != none or binding_decl_node_at(visible) >= 0 or binding_is_local(scope_id, name))):
             struct_tid = lookup_type_id(name)
         if struct_tid >= 0:
             if refuse_foreign_type(callee_idx, name):

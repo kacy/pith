@@ -174,10 +174,8 @@ struct AliasBody:
     events: List[AliasEvent]
     initial: Map[Int, String]
     parents: Map[Int, Int]
-    # the locals that can have a value with a destructor in them, with the `drop()` of each
-    dropped: Map[Int, List[Int]] = {}
-    # the types of the locals that can have a value with a destructor in them, parameters as well
-    owners: Map[Int, List[Int]] = {}
+    # the types of the locals and the parameters
+    types: Map[Int, List[Int]] = {}
     # whether the body names or makes a value that can have one with a destructor in it
     has_drops: Bool = false
     # whether the body has a value that can have a closure in it
@@ -264,6 +262,9 @@ struct AliasSolve:
     guarded_stores: List[AliasEvent]
     loop_stores: List[AliasEvent]
     multi_stored: Map[Int, Bool]
+    # the locals that can be built with what their group has, with the type that has the `drop`.
+    # their types don't tell whether they are a part of it instead.
+    built_with: Map[Int, Int] = {}
     # the groups of the names that took parts of a value which can have one buffer in it twice
     # with the loop that does so on each pass, or -1
     split: Map[Int, Int]
@@ -426,7 +427,7 @@ fn add_alias_body(af: AliasFlow, idx: Int, module: Int):
             init_block := if has_holding: child else: -1
             alias_collect(af, body, child, false, init_block, -1)
             alias_collect_tail_return(body, child, false, init_block)
-    af.bodies.push(body)
+    add_body(af, body)
 
 # a module's global initializers run once, and each value they build is held
 # by a global every task reaches
@@ -450,7 +451,7 @@ fn add_global_inits(af: AliasFlow, root: Int, module: Int):
                 fnode := get_node(fchild)
                 if fnode.kind == "field" and fnode.children.len() > 1:
                     add_value_body(af, fnode.children[1], module)
-    af.bodies.push(body)
+    add_body(af, body)
 
 # the default of a field runs in each place that uses it, and the initial value of a threadlocal
 # in each task. so it is a body of its own, like a function without parameters, and has a
@@ -459,7 +460,23 @@ fn add_value_body(af: AliasFlow, value: Int, module: Int):
     body := AliasBody(decl: value, module: module, events: [], initial: {}, parents: {})
     alias_collect(af, body, value, false, -1, -1)
     push_alias_event(body, "return", -1, value, value, -1, "")
+    add_body(af, body)
+
+# add a body whose events are complete. each local that takes a value has an event for that, also
+# when nothing uses its name, and so has each part of a pattern: `if let Pair(n, _) = value` keeps
+# the value to the end of the block.
+fn add_body(af: AliasFlow, body: AliasBody):
+    for ev in body.events:
+        if ev.kind == "alias" or ev.kind == "part" or ev.kind == "take":
+            # a weak name has no type of its own
+            note_types(af, body, ev.a, if node_typings(ev.a).is_empty(): ev.b else: ev.a)
     af.bodies.push(body)
+
+# note the types of the local `decl`, which are those of the node `typed`
+fn note_types(af: AliasFlow, body: AliasBody, decl: Int, typed: Int):
+    for tid in node_typings(typed):
+        push_local(body.types.get_or_insert(decl, []), tid)
+        body.has_drops = body.has_drops or not drops_within(af, tid).is_empty()
 
 fn push_alias_event(body: AliasBody, kind: String, a: Int, b: Int, site: Int, block: Int, what: String):
     body.events.push(AliasEvent(kind: kind, a: a, b: b, site: site, block: block, what: what, loop_node: -1))
@@ -883,8 +900,9 @@ fn alias_collect(af: AliasFlow, body: AliasBody, idx: Int, in_lambda: Bool, bloc
     elif kind == "call" or kind == "method_call" or kind == "struct_init":
         body.has_drops = body.has_drops or has_drop_within(af, idx)
         alias_call_events(af, body, idx, block, loop_node)
-    elif kind == "ident" or kind == "self":
-        note_dropped_local(af, body, idx)
+    elif (kind == "ident" or kind == "self") and body.initial.contains_key(af.defs.get_default(idx, -1)):
+        # the declaration of a parameter has no type, its uses do
+        note_types(af, body, af.defs[idx], idx)
     # the next() a loop runs on each pass, and the show() an interpolated part
     # runs, are judged like the calls they lower to. the loop's binding also
     # takes what next() returns.
@@ -1072,25 +1090,6 @@ fn push_made_events(body: AliasBody, idx: Int, targets: List[Int], block: Int):
         elif is_frozen_field(used.tid, used.field):
             push_alias_event(body, "frozen_init", used.tid, used.node, idx, block, used.field)
 
-# note the destructors in the value of a local, where it is used.
-fn note_dropped_local(af: AliasFlow, body: AliasBody, idx: Int):
-    decl := af.defs.get_default(idx, -1)
-    if decl < 0 or names_global(af, idx):
-        return
-    is_given := body.initial.contains_key(decl)
-    if not is_given and NAMED_DECLS.contains(",{node_kind(decl)},"):
-        return
-    for tid in node_typings(idx):
-        within := drops_within(af, tid)
-        if within.is_empty():
-            continue
-        body.has_drops = true
-        push_local(body.owners.get_or_insert(decl, []), tid)
-        if not is_given:
-            methods := body.dropped.get_or_insert(decl, [])
-            for method in within:
-                push_local(methods, method)
-
 # the `drop()` of each type that a value of type `tid` can have in it.
 fn drops_within(af: AliasFlow, tid: Int) -> List[Int]:
     if not af.drops.contains_key(tid):
@@ -1119,6 +1118,10 @@ fn can_have_drop(af: AliasFlow, idx: Int, method: Int) -> Bool:
         if drops_within(af, tid).contains(method):
             return true
     return hides_parts(af, idx)
+
+# whether a value of type `tid` can have one in it whose `drop()` uses a part of it
+fn uses_parts(af: AliasFlow, tid: Int) -> Bool:
+    return drops_within(af, tid).filter(fn(method: Int) => not drop_uses(af, method).is_empty()).len() > 0
 
 # whether a value of a type that the node has can have one with a destructor in it
 fn has_drop_within(af: AliasFlow, idx: Int) -> Bool:
@@ -1803,6 +1806,41 @@ fn uf_union(st: AliasSolve, a: Int, b: Int) -> Bool:
     st.parent.insert(rb, ra)
     return true
 
+# the local `taker` takes something that `l` is or has: the two are one group from then on. but a
+# value with a `drop` that uses its parts, and that by its type is no part of `l`, was built with
+# `l`. it holds `l`, as a struct holds what its fields are given. `is_part` says that the source
+# takes a part of `l`.
+fn take_from(af: AliasFlow, body: AliasBody, st: AliasSolve, taker: Int, l: Int, is_part: Bool) -> Bool:
+    if not is_part:
+        for tid in body.types.get_default(taker, []):
+            if not uses_parts(af, tid) or (can_have_type(af, body, l, tid) and not is_recursive(tid)):
+                continue
+            if can_have_type(af, body, l, tid) or hides_a_type(af, body, l):
+                st.built_with.insert(taker, tid)
+            else:
+                return hold(st, taker, l)
+    return uf_union(st, taker, l)
+
+# note that `holder` has `l` in it. false when its group had it already.
+fn hold(st: AliasSolve, holder: Int, l: Int) -> Bool:
+    for h, i in st.holders:
+        if st.held[i] == l and uf_find(st, h) == uf_find(st, holder):
+            return false
+    st.holders.push(holder)
+    st.held.push(l)
+    return true
+
+# whether a value of type `tid` can have another one of that type in it
+fn is_recursive(tid: Int) -> Bool:
+    mut inside := types_in(tid)
+    inside.extend(interface_value_implementers(tid))
+    return inside.filter(fn(part: Int) => part >= 0 and parts_of_type(part).contains(tid)).len() > 0
+
+# whether the source takes a part of a name: `rows`, `batch.rows` or `all[0]`
+fn is_path(idx: Int) -> Bool:
+    kind := node_kind(idx)
+    return kind == "ident" or kind == "self" or ((kind == "field_access" or kind == "index") and is_path(get_node(idx).children[0]))
+
 fn add_local_source(table: Map[Int, List[String]], l: Int, src: String):
     push_source(table.get_or_insert(l, []), src)
 
@@ -1888,6 +1926,13 @@ fn drop_changes_parts(af: AliasFlow, method: Int) -> Bool:
     s := summary_of(af, method).unwrap_or(af.nothing)
     return s.deep.contains("s") or s.escaped.contains("s") or s.consumed.get_default("s", "E248f") != "E248f"
 
+# whether a value of type `tid` can have one in it whose `drop()` changes its parts
+fn can_change_parts(af: AliasFlow, tid: Int) -> Bool:
+    for method in drops_within(af, tid):
+        if drop_changes_parts(af, method):
+            return true
+    return false
+
 # whether the `drop()` of the type `tid` gives a part of its value to another task or a lock, or puts
 # it into a frozen field: the code in a summary for that, or "".
 fn given_by_drop(af: AliasFlow, tid: Int) -> String:
@@ -1935,7 +1980,7 @@ fn events_and_given(body: AliasBody, st: AliasSolve) -> List[AliasEvent]:
 fn is_kept_by_caller(body: AliasBody, cut: Cut) -> Bool:
     if not cut.sources.is_empty():
         return false
-    return cut.locals.filter(fn(l: Int) => not is_param_source(body.initial.get_default(l, "")) or not body.owners.get_default(l, []).contains(cut.tid)).is_empty()
+    return cut.locals.filter(fn(l: Int) => not is_param_source(body.initial.get_default(l, "")) or not body.types.get_default(l, []).contains(cut.tid)).is_empty()
 
 # the sources of a name for a part of a struct whose `drop()` puts that into a frozen field
 fn sources_given(af: AliasFlow, body: AliasBody, r: Roots) -> List[String]:
@@ -1946,20 +1991,22 @@ fn sources_given(af: AliasFlow, body: AliasBody, r: Roots) -> List[String]:
     return sources
 
 # a local that holds a value with a destructor holds it to the end, when no parameter and no
-# global has it as well: what has been stored into it by then can change.
-fn mark_dropped_locals(af: AliasFlow, body: AliasBody, st: AliasSolve):
-    if body.dropped.is_empty():
+# global has it as well: what has been stored into it by then can change. so does a parameter that
+# gets a new value.
+fn mark_dropped_locals(af: AliasFlow, body: AliasBody, st: AliasSolve, reassigned_params: Map[Int, Bool]):
+    if not body.has_drops:
         return
     mut kept: Map[Int, Bool] := {}
     for l, srcs in st.srcs:
         for src in srcs:
             if src != "x":
                 kept.insert(uf_find(st, l), true)
-    for l, methods in body.dropped:
-        for method in methods:
-            if not kept.contains_key(uf_find(st, l)) and drop_changes_parts(af, method):
-                mark_site(st.deep_muts, l, l)
-                af.drop_sites.insert(l, true)
+    for l, tids in body.types:
+        if reassigned_params.contains_key(l) or not (body.initial.contains_key(l) or kept.contains_key(uf_find(st, l))):
+            for tid in tids:
+                if can_change_parts(af, tid):
+                    mark_site(st.deep_muts, l, l)
+                    af.drop_sites.insert(l, true)
 
 fn callback_returns_shared(af: AliasFlow, cb: Int) -> Bool:
     tids := node_typings(cb)
@@ -2401,7 +2448,7 @@ fn alias_solve(af: AliasFlow, body: AliasBody, report: Bool) -> AliasSummary:
             if r.part:
                 st.parts.push(ev.a)
             for l in r.locals:
-                uf_union(st, ev.a, l)
+                take_from(af, body, st, ev.a, l, is_path(ev.b))
             for s in r.sources:
                 add_local_source(st.srcs, ev.a, s)
             for s in sources_given(af, body, r):
@@ -2466,8 +2513,8 @@ fn alias_solve(af: AliasFlow, body: AliasBody, report: Bool) -> AliasSummary:
             if ev.kind == "part" or (ev.kind == "take" and take_is_blocked(af, ev.b)) or (ev.kind == "alias" and alias_roots(af, st, ev.b).part):
                 for l in taken_roots(af, st, ev).locals:
                     lr := uf_find(st, l)
-                    for h, i in st.holders:
-                        if uf_find(st, h) == lr and uf_union(st, ev.a, st.held[i]):
+                    for i in 0..st.holders.len():
+                        if uf_find(st, st.holders[i]) == lr and take_from(af, body, st, ev.a, st.held[i], false):
                             changed = true
                     for hl, hsrcs in st.held_srcs:
                         if uf_find(st, hl) == lr:
@@ -2475,7 +2522,7 @@ fn alias_solve(af: AliasFlow, body: AliasBody, report: Bool) -> AliasSummary:
                                 if not list_of(st.srcs, ev.a).contains(s):
                                     add_local_source(st.srcs, ev.a, s)
                                     changed = true
-    mark_dropped_locals(af, body, st)
+    mark_dropped_locals(af, body, st, reassigned_params)
     groups := alias_groups(st)
     # A store inside a loop whose value originates outside the loop can place
     # the exact same buffer into the container on multiple iterations.
@@ -3063,11 +3110,12 @@ fn value_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups,
             return name + ", which is also stored where the checker cannot follow it"
         for h, i in st.holders:
             if uf_find(st, st.held[i]) == root and not groups.contains(uf_find(st, h)) and not is_given_with(af, body, st, g, h, root, value):
-                if not frozen_only:
-                    return name + ", which '" + local_name(h) + "' also holds"
                 hroot := uf_find(st, h)
-                if g.mutated.contains_key(hroot) or g.escaped.contains_key(hroot):
-                    return name + ", which '" + local_name(h) + "' also holds"
+                if not frozen_only or g.mutated.contains_key(hroot) or g.escaped.contains_key(hroot):
+                    return "{name}, which {holder_name(g.members.get_default(hroot, [h]), h)} also holds"
+        owner := owner_left(af, body, st, members, r, frozen_only)
+        if owner >= 0:
+            return "{name}, which {holder_name(members, owner)} also holds"
         if used_again(af, body, members, value):
             if not frozen_only:
                 return name + ", which this scope uses again"
@@ -3091,6 +3139,30 @@ fn value_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups,
     for src in moved:
         push_source(consumed, src)
     return ""
+
+# one of the locals `members` that stays behind when a value with the roots `r` goes to somebody else,
+# and whose `drop` uses what the value has, or changes it when `only_changes` is set. or -1.
+fn owner_left(af: AliasFlow, body: AliasBody, st: AliasSolve, members: List[Int], r: Roots, only_changes: Bool) -> Int:
+    for m in members:
+        tid := st.built_with.get_default(m, -1)
+        if tid < 0 or (only_changes and not can_change_parts(af, tid)):
+            continue
+        goes_along := r.locals.filter(fn(l: Int) => l == m or (can_have_type(af, body, l, tid) and not is_recursive(tid)))
+        if goes_along.is_empty():
+            return m
+    return -1
+
+# how to name the local `h`, which is one of the group `members`. a pattern and the hidden local of
+# `(a, b) := value` have no name in the source.
+fn holder_name(members: List[Int], h: Int) -> String:
+    if node_kind(h).starts_with("pat_") and node_kind(h) != "pat_binding":
+        return "the value that `{local_name(h)}` matches"
+    if local_name(h).starts_with("__"):
+        for m in members:
+            if not local_name(m).starts_with("__"):
+                return "'{local_name(m)}'"
+        return "a tuple"
+    return "'{local_name(h)}'"
 
 # whether the holder `h` has the group `root` only in the struct that `value` goes into, whose `drop()`
 # gives `value` away. while something changes the value through that struct, the `drop` hasn't run.
@@ -3129,9 +3201,8 @@ fn is_changed(af: AliasFlow, st: AliasSolve, g: AliasGroups, value: Int) -> Bool
         if g.mutated.contains_key(root):
             return true
     for tid in node_typings(value):
-        for method in drops_within(af, tid):
-            if drop_changes_parts(af, method):
-                return true
+        if can_change_parts(af, tid):
+            return true
     return false
 
 fn describe_cuts(af: AliasFlow, body: AliasBody, cuts: List[Cut], only_reads: Bool) -> String:
@@ -3147,9 +3218,13 @@ fn describe_cuts(af: AliasFlow, body: AliasBody, cuts: List[Cut], only_reads: Bo
             return (if src == "x": "a `{get_type_name(cut.tid)}`" else: describe_source(af, src)) + how
     return ""
 
+# whether the types of a local don't tell what its value can have in it
+fn hides_a_type(af: AliasFlow, body: AliasBody, l: Int) -> Bool:
+    return not body.types.contains_key(l) or body.types[l].filter(fn(t: Int) => type_hides_parts(af, t)).len() > 0
+
 # whether the value of a local can have one of type `tid` in it
 fn can_have_type(af: AliasFlow, body: AliasBody, l: Int, tid: Int) -> Bool:
-    return body.owners.get_default(l, []).filter(fn(t: Int) => parts_of_type(t).contains(tid)).len() > 0
+    return body.types.get_default(l, []).filter(fn(t: Int) => parts_of_type(t).contains(tid)).len() > 0
 
 # the cuts that the value of a node can have in it
 struct FoundCuts:

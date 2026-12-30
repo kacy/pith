@@ -3,7 +3,7 @@
 # consumes a token list from the lexer and builds an arena-indexed AST.
 # the entry points are parse_with_file() and parse().
 
-from lexer import int_literal_magnitude, tok_kind, tok_value, tok_line, tok_col, tok_offset, tok_len, tok_count, load_tokens, push_tokens, pop_tokens
+from lexer import int_literal_magnitude, tok_kind, tok_value, tok_line, tok_col, tok_offset, tok_len, tok_count, tok_ends_block_in_brackets, load_tokens, push_tokens, pop_tokens
 from std.pith.lexer import Token, lex_interpolation, unescape_interp_expr, interp_raw_offsets, split_format_spec
 from ast import add_node, add_node_with_type_args, add_leaf, append_node_child, get_node, node_count, set_node_value, set_node_name_position, node_child, node_kind, from_import_alias_receiver, swap_unsafe
 from errors import Diagnostic
@@ -762,24 +762,8 @@ fn parse_prefix_operator() -> Int:
 # next line is a statement then, also when it starts with a `(`, a `[` or a `-` that could go on
 # with an expression. between brackets it can only go on, since no statement starts there.
 fn is_after_block() -> Bool:
-    if _prev_tok_kind() != "dedent":
-        return false
-    # back to the bracket that the block is in, or to the start of the statement
-    mut closed := 0
-    mut at := current_token_position - 1
-    while at >= 0:
-        kind := tok_kind(at)
-        if kind == "rparen" or kind == "rbracket" or kind == "rbrace" or kind == "dedent":
-            closed += 1
-        elif closed > 0:
-            if kind == "lparen" or kind == "lbracket" or kind == "lbrace" or kind == "indent":
-                closed -= 1
-        elif kind == "lparen" or kind == "lbracket" or kind == "lbrace":
-            return false
-        elif kind == "indent" or kind == "newline" and tok_kind(at + 1) != "indent":
-            return true
-        at -= 1
-    return true
+    at := _prev_tok_index()
+    return at >= 0 and tok_kind(at) == "dedent" and not tok_ends_block_in_brackets(at)
 
 fn parse_postfix() -> Int:
     mark := current_token_position
@@ -1827,13 +1811,15 @@ fn parse_unsafe_block(stmts: List[Int]):
 
 # the kind of the last token consumed, comments skipped
 fn _prev_tok_kind() -> String:
+    at := _prev_tok_index()
+    return if at < 0: "" else: tok_kind(at)
+
+# the index of the last token before the current one that is no comment, or -1
+fn _prev_tok_index() -> Int:
     mut i := current_token_position - 1
-    while i >= 0:
-        k := tok_kind(i)
-        if k != "comment":
-            return k
+    while i >= 0 and tok_kind(i) == "comment":
         i -= 1
-    return ""
+    return i
 
 # a statement ends at a line end, or at the dedent that closed a block it
 # ended with. anything else on the line would otherwise parse as a second

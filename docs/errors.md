@@ -2106,10 +2106,12 @@ An `Int`, a `Bool` or a string that is written as a literal is in the program fr
 so an initializer can use `LIMIT := 500` from further down.
 
 The compiler follows the calls of functions and methods into every module, the code after
-`defer`, the tasks that an initializer spawns and the defaults of fields. It assumes that every
-branch can run. A `threadlocal` is built where a task first uses it, so it counts as part of
-that use, and one that needs itself is an error. A function that is only stored, for example in
-a table of handlers, doesn't run and isn't followed.
+`defer`, the tasks that an initializer spawns and the defaults of fields. A decoder such as
+`json.decode_text` uses the default of a field that the document leaves out, so a call of one
+counts as a use of every default in the struct. The compiler assumes that every branch can run.
+A `threadlocal` is built where a task first uses it, so it counts as part of that use, and one
+that needs itself is an error. A function that is only stored, for example in a table of
+handlers, doesn't run and isn't followed.
 
 A call of a function value doesn't name the function. The compiler follows a parameter back to
 the function that was passed. Anywhere else, the call counts as a call of each function value of

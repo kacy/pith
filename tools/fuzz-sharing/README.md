@@ -21,8 +21,8 @@ changes its part, counts, writes a log line, releases a permit, closes a file or
 sends a copy, and the task gets the whole value or a copy of the part. The
 compiler has to accept these. The shapes with the flag `refused` have a `drop`
 that hands a part over or stores it. If that part is a list, a map or a set
-without a lock or a `frozen` field around it, the compiler has to refuse the
-program.
+without a lock, a `frozen` field or a closure around it, the compiler has to
+refuse the program.
 
 In a little under half of the programs, the task gets a copy, or a value that
 only it uses from then on. The compiler accepts about four in ten of these, and

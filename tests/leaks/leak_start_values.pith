@@ -1,0 +1,47 @@
+# start values and fallbacks that are empty literals. `xs.reduce(none, f)` leaked what each
+# call of `f` returned, since the type of its result wasn't known.
+import leakprobe as probe
+
+struct Item:
+    name: String
+
+fn some(x: Item) -> Item?:
+    return x
+
+fn some_text(x: String) -> String?:
+    return x
+
+fn name_of(i: Int) -> String:
+    return "item number {i} with more than 22 bytes"
+
+fn reduced(i: Int) -> Int:
+    xs: List[Item] := if i % 4 == 0: [] else: [Item(name_of(i)), Item("few")]
+    mut size := 0
+    if let last = xs.reduce(none, fn(a: Item?, x: Item) => some(x)):
+        size += last.name.len()
+    declared: Item? := reduce(xs, none, fn(a: Item?, x: Item) => a)
+    size += if declared == none: 1 else: 2
+    text := xs.map(fn(x: Item) => x.name).reduce(none, fn(a: String?, x: String) => some_text(x + name_of(i)))
+    size += text.unwrap_or("").len()
+    pair := xs.reduce((0, none), fn(a: (Int, Item?), x: Item) => (a.0 + 1, some(x)))
+    both := xs.reduce([none], fn(a: List[Item?], x: Item) => [some(x), none])
+    by_name := xs.reduce({}, fn(a: Map[String, Item], x: Item) => {x.name: x})
+    return size + pair.0 + both.len() + by_name.len()
+
+fn fallbacks(i: Int) -> Int:
+    key := if i % 2 == 0: "a" else: "z"
+    found: Map[String, Item?] := {"a": some(Item(name_of(i)))}
+    lists: Map[String, List[Item]] := {"a": [Item(name_of(i))]}
+    maps: Map[String, Map[String, Item]] := {"a": {name_of(i): Item("inner")}}
+    mut size := if found.get_default(key, none) == found.get(key).unwrap_or(none): 1 else: 2
+    size += lists.get_default(key, []).len() + lists.get(key).unwrap_or([]).len()
+    return size + maps.get_default(key, {}).len() + maps.get(key).unwrap_or({}).len()
+
+fn main():
+    n := probe.rounds()
+    mut size := 0
+    for i in 0..n / 8:
+        size += reduced(i) + fallbacks(i)
+    if size < 0:
+        print("unreachable")
+    print("{probe.peak_kb()}")

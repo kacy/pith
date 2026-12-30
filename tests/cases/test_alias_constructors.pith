@@ -1,0 +1,72 @@
+# a constructor takes an alias of its type, with the defaults of the fields. the defaults were
+# looked up by the name in the call, so `Settings("a")` needed every field. `lib.Settings(...)`
+# didn't build at all.
+import alias_constructors_lib as lib
+import alias_constructors_names as names
+from alias_constructors_lib import Settings, IntBox
+
+struct Point:
+    pub x: Int
+    pub y: Int = 2
+    pub label: String = "point"
+
+struct Pair[A, B]:
+    pub first: A
+    pub second: B
+    pub count: Int = 5
+
+type Spot = Point
+type Place = Spot
+type Far = lib.Options
+type TextBox = lib.Box[String]
+type Named = Pair[Int, String]
+type OwnLock = Mutex
+type Counter = AtomicInt
+
+# hides the builtin, and not its aliases
+fn Mutex(x: Int, y: Int) -> Int:
+    return x + y
+
+fn point(p: Point) -> String:
+    return "{p.x} {p.y} {p.label}"
+
+struct Shared:
+    pub place: Point = Spot(3)
+    pub lock: Mutex = OwnLock()
+
+fn beside[T](value: T) -> (T, Point, AtomicInt):
+    lock := OwnLock()
+    lock.lock()
+    lock.unlock()
+    return (value, Spot(8), Counter(9))
+
+fn main():
+    print("own: {point(Spot(1))} | {point(Spot(1, 3))} | {point(Spot(1, 3, "z"))}")
+    print("names: {point(Spot(x: 1))} | {point(Spot(label: "b", x: 4))}")
+    print("alias of an alias: {point(Place(7))} | {point(Place(x: 7, y: 8))}")
+    print("of a module: {lib.shown(Far("far"))} | {lib.shown(Far(name: "far", size: 1))}")
+    print("imported: {lib.shown(Settings("s"))} | {lib.shown(Settings(name: "s", note: "n"))}")
+    print("through the module: {lib.shown(lib.Settings("m"))} | {lib.shown(lib.Settings(name: "m", tags: []))}")
+    boxes := [IntBox(4), IntBox(value: 5), lib.IntBox(6), lib.IntBox(value: 7, count: 8)]
+    print("generic: {boxes.map(fn(b: IntBox) => b.value * 10 + b.count)}")
+    text := TextBox("t")
+    named := Named(1, "n")
+    print("generic: {text.value} {text.count} {named.second} {named.count} {Named(first: 2, second: "o").count}")
+    print("enum: {lib.Tone.Dark == lib.Shade.Dark} {lib.Tone.Light(3) == lib.Shade.Light(3)}")
+    print("equal names: {lib.shown(lib.hidden())} | {names.Hidden().depth} {names.Tone(4)}")
+    lock := lib.Lock()
+    lock.lock()
+    lock.unlock()
+    own := OwnLock()
+    own.lock()
+    own.unlock()
+    gate := lib.Gate(1)
+    gate.acquire()
+    gate.release()
+    shared := Shared()
+    shared.lock.lock()
+    shared.lock.unlock()
+    made := beside("text")
+    print("in a default and a generic function: {point(shared.place)} | {made.0} {point(made.1)} {made.2.load()}")
+    count := Counter(4)
+    print("locks: {Mutex(1, 2)} {count.fetch_add(2)} {count.load()}")

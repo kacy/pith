@@ -65,27 +65,6 @@ that compiles at every type the program instantiates it at is accepted, even if
 another type satisfying the same bound would not compile. This is a known
 limitation.
 
-## The mode switch
-
-`PITH_CHECK_GENERIC_BODIES` selects what the pass does. It is read once per
-check run.
-
-| Value | Effect |
-|---|---|
-| `off` | The pass does not run; generic bodies are left as pass 2 leaves them |
-| `silent` | The pass runs and records nothing; the emitter's type reads still benefit |
-| `count` | Faults are recorded as warnings, so `pith check --json` prints them and exits 0 (plain `pith check` prints `ok`) |
-| `on` | Faults are recorded as errors |
-
-The default is `on`: a fault inside a generic body is an error. The pass ran
-silently for a while so the corpus could be surveyed for faults inside bodies
-that nothing had ever checked; the survey's findings were settled and it reads
-zero, so the reports are on. `tooling/generic_body_dryrun.sh` still runs the
-checker in `count` mode over `tests/cases`, `examples`, `std` and `compiler`
-and tallies what it finds by code and by file, which is how a large body of
-new code is surveyed before its faults become errors. `silent` keeps the walk
-(the emitter still needs it) and drops the reports for one run.
-
 ## What the emitter reads
 
 The expression types the pass computes are one specialization's answers for

@@ -787,6 +787,11 @@ are centralized in `backend/shared/src/ir_symbols.rs` (`__g_`,
 `__kinded_release_m`, `__result_unshare_`, `__jf_`, `__loopvar_`,
 `__for_idx_`).
 
+A function that a program declares never has such a symbol. If its name starts
+with two underscores, it gets the prefix `fn.` (`<mod>$fn.__lambda_0`), and in
+the entry module every function except `main` has the prefix `main.`. Code that
+looks for a synthesized symbol compares the part after the last `$`.
+
 **Struct construction.** Struct literals are lowered by the self-hosted emitter
 to `__struct_alloc(NFIELDS)` + `sstore` (and `pith_struct_set_dtor` when the
 type needs a destructor). An omitted field gets its default. A literal without

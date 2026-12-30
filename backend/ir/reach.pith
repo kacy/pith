@@ -3,8 +3,16 @@
 from std.collections import flat_map
 from functions import FunctionText, ProgramText, functions_in
 
-pub CC_REGISTER_TRACERS := "__cc_register_tracers"
 pub INIT_GLOBALS := "__init_globals"
+
+# whether the compiler made the function, with a name that starts so. the prefix of its module
+# comes first. a function of the program that is called the same has a dot in front.
+fn is_generated(name: String, start: String) -> Bool:
+    return name.substring(name.last_index_of("$") + 1, name.len()).starts_with(start)
+
+## whether a function is one that tells the cycle collector about the types of a module.
+pub fn registers_tracers(name: String) -> Bool:
+    return is_generated(name, "__cc_register_tracers")
 
 ## the function of the library that `main` calls ahead of the others. no name in a source
 ## has a dot.
@@ -141,12 +149,12 @@ impl Reach:
     fn find_live():
         mut parts: List[Part] := []
         for name, text in self.texts:
-            if name.contains(INIT_GLOBALS):
+            if is_generated(name, INIT_GLOBALS):
                 for variable in hash_key_globals(text):
                     self.key_pickers.add(name)
                     self.picker_of[variable] = name
         for name, text in self.texts:
-            if name.contains(CC_REGISTER_TRACERS):
+            if registers_tracers(name):
                 self.live.add(name)
                 own := parts_of(text.lines)
                 parts.extend(own)
@@ -198,7 +206,7 @@ impl Reach:
     pub fn functions(program: ProgramText) -> List[FunctionText]:
         live := program.functions.filter(fn(text: FunctionText) => self.live.contains(text.name) and self.texts[text.name] == text)
         for text in live:
-            if text.name.contains(CC_REGISTER_TRACERS):
+            if registers_tracers(text.name):
                 text.lines = self.live_registrations(text.lines)
             elif text.name == "main" or text.name == LIBRARY_START:
                 text.lines = text.lines.filter(self.can_run)
@@ -273,3 +281,9 @@ test "the keys of hashes are picked only for a program that uses them":
     called := [lines[0], lines[1], lines[3], "func main 0 int; call 1 t$__init_globals_0 int 0; call 2 hash int 0; ret 2; endfunc"]
     assert_eq(names_to_run(called), "hash main t$__init_globals_0")
     assert_eq(live_in(called)[2].lines.len(), 3)
+
+test "only the compiler's own functions register tracers":
+    for name in ["__cc_register_tracers_m0", "app$db$__cc_register_tracers_m3"]:
+        assert(registers_tracers(name))
+    for name in ["main.__cc_register_tracers", "app$fn.__cc_register_tracers_m3", "app$x__cc_register_tracers"]:
+        assert(not registers_tracers(name))

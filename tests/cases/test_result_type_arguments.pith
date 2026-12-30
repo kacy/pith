@@ -1,0 +1,54 @@
+# the `!` of `Channel[String!]` is part of a type. in the arguments of a `spawn` and in a
+# `defer` it was taken for an early exit, and refused.
+import result_type_arguments_lib as lib
+
+fn make[T](size: Int) -> Channel[T]:
+    return Channel[T](size)
+
+fn some(n: Int) -> Int?:
+    return n
+
+fn checked(n: Int) -> Int!:
+    if n < 0:
+        fail "negative"
+    return n
+
+fn sent(ch: Channel[Int!], n: Int) -> String:
+    ch.send(checked(n))
+    ch.close()
+    return if let got = ch.recv(): "{got.is_ok}" else: "closed"
+
+fn size_of(ch: Channel[String!]) -> Int:
+    ch.close()
+    return if ch.recv() == none: 0 else: 1
+
+fn optional(ch: Channel[Int?], n: Int) -> String:
+    ch.send(some(n))
+    return if let got = ch.recv(): "{got}" else: "closed"
+
+fn nested(ch: Channel[Channel[Int!]], n: Int) -> String:
+    inner := Channel[Int!](1)
+    ch.send(inner)
+    return sent(inner, n)
+
+fn deferred(n: Int) -> Int:
+    defer print("deferred {sent(Channel[Int!](1), n)} {optional(make[Int?](1), n)}")
+    defer print("deferred {size_of(lib.channel_of[String!](1))}")
+    return n
+
+fn failing(n: Int) -> Int!:
+    errdefer print("after the error {sent(make[Int!](1), n)}")
+    return checked(n)!
+
+fn main():
+    first := spawn sent(Channel[Int!](1), 3)
+    second := spawn sent(make[Int!](1), -3)
+    third := spawn sent(lib.channel_of[Int!](1), 3)
+    fourth := spawn optional(Channel[Int?](1), 4)
+    fifth := spawn nested(Channel[Channel[Int!]](1), 5)
+    sixth := spawn make[Int!](1)
+    seventh := spawn size_of(Channel[String!]())
+    print("{await first} {await second} {await third} {await fourth} {await fifth} {await seventh}")
+    print("{sent(await sixth, 6)}")
+    print("{deferred(1)}")
+    print("{failing(-1).is_err}")

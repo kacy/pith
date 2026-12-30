@@ -5,8 +5,12 @@
 /// collides with a function name in the same binary.
 pub const GLOBAL_SHADOW_PREFIX: &str = "__g_";
 
-/// Substring identifying per-module cycle-collector tracer registration functions.
-pub const CC_REGISTER_TRACERS: &str = "__cc_register_tracers";
+/// Whether a function is one that tells the cycle collector about the types of a module. The
+/// prefix of the module comes first in its name. A function of the program that is called the
+/// same has a dot in front.
+pub fn registers_tracers(name: &str) -> bool {
+    name.rsplit('$').next().is_some_and(|own| own.starts_with("__cc_register_tracers"))
+}
 
 /// Name of the main module's global-initializer function.
 pub const INIT_GLOBALS: &str = "__init_globals";

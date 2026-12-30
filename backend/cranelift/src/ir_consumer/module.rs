@@ -17,7 +17,7 @@ use cranelift::prelude::*;
 use cranelift_module::{DataId, FuncId, Linkage, Module};
 use pith_backend_shared::ir::{decode_string_literal, ir_functions, parse_i64_operand};
 use pith_backend_shared::ir_symbols::{
-    CC_REGISTER_TRACERS, GLOBAL_SHADOW_PREFIX, INIT_GLOBALS, INIT_GLOBALS_PREFIX, LIBRARY_START,
+    registers_tracers, GLOBAL_SHADOW_PREFIX, INIT_GLOBALS, INIT_GLOBALS_PREFIX, LIBRARY_START,
 };
 use pith_backend_shared::loop_calls::*;
 use pith_backend_shared::options::CompileOptions;
@@ -505,9 +505,13 @@ pub(super) fn emit_main_prologue(
         .filter(|parts| parts.first() == Some(&"call"))
         .filter_map(|parts| parts.get(2).copied())
         .collect();
-    emit_matching_startup_calls(codegen, builder, ctx.declared_funcs, &body_callees, |n| {
-        n.contains(CC_REGISTER_TRACERS)
-    });
+    emit_matching_startup_calls(
+        codegen,
+        builder,
+        ctx.declared_funcs,
+        &body_callees,
+        registers_tracers,
+    );
     emit_matching_startup_calls(codegen, builder, ctx.declared_funcs, &body_callees, |n| {
         n.starts_with(INIT_GLOBALS_PREFIX)
     });

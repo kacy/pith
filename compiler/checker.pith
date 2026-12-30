@@ -2967,6 +2967,18 @@ fn check_defer_body(node: Node, scope_id: Int):
 # the expressions and statements that leave the function they are in.
 EARLY_EXITS := {"try": "!", "try_expr": "!", "unwrap": "?", "return": "return", "fail": "fail", "break": "break", "continue": "continue"}
 
+# whether the node is a name with its type arguments, as the `Channel[String!]` of
+# `Channel[String!]()`. the parser reads the `!` of such a type as an early exit.
+fn has_type_arguments(node: Node) -> Bool:
+    if node.kind != "index" or node.children.len() < 2:
+        return false
+    base := get_node(node.children[0])
+    if base.kind == "ident":
+        return base.value == "Channel" or base.value == "Array" or has_generic_declaration(base.value)
+    if base.kind != "field_access" or not names_module_alias(base.children[0]):
+        return false
+    return has_generic_declaration(module_generic_target_name(module_aliases[node_value(base.children[0])], base.value))
+
 # recursively scan a deferred statement for shapes that would make re-emitting
 # it at a scope exit unsafe. an early exit inside a defer would re-trigger the
 # very cleanup we are in the middle of, and a binding leaks no usable name.
@@ -2975,6 +2987,8 @@ fn defer_body_has_forbidden_node(idx: Int) -> Bool:
     k := node.kind
     if EARLY_EXITS.contains_key(k) or k == "defer" or k == "errdefer" or k == "binding" or k == "locked_stmt":
         return true
+    if has_type_arguments(node):
+        return false
     for child in node.children:
         if defer_body_has_forbidden_node(child):
             return true
@@ -11087,7 +11101,7 @@ fn check_spawn_expression(node: Node, scope_id: Int) -> Int:
 # enclosing function. a lambda in it is a function of its own. true when it reported one.
 fn report_spawn_early_exit(idx: Int) -> Bool:
     node := get_node(idx)
-    if node.kind == "lambda":
+    if node.kind == "lambda" or has_type_arguments(node):
         return false
     if let written = EARLY_EXITS.get(node.kind):
         report_error_with_fix_at(idx, "E232", "`{written}` cannot be used in a spawn's arguments, which run on the new task", "bind the value before the spawn")

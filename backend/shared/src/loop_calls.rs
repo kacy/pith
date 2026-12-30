@@ -153,10 +153,16 @@ pub const LOOP_PRESERVE_LIVE_CALLS: &[&str] = &[
     "bytes_scan_json_structural",
 ];
 
+/// The C functions that a ByteBuffer grows and is filled with, by what the IR calls them.
+/// Its storage has no header.
+pub const LOOP_STORAGE_CALLS: &[&str] =
+    &["c.memcpy", "c.realloc", "c.pith_storage_take", "c.pith_runtime_error"];
+
 /// Every call that leaves the headers of the lists, bytes and strings a loop
 /// already holds alone.
 pub const KEEPING_CALLS: &[&[&str]] = &[
     LOOP_KEEP_CALLS,
+    LOOP_STORAGE_CALLS,
     LOOP_ALLOC_LIST_CALLS,
     LOOP_ALLOC_BYTES_CALLS,
     LOOP_ALLOC_CSTRING_CALLS,

@@ -190,7 +190,7 @@ pub(crate) unsafe fn cycle_list_free_dead(handle: i64) {
 }
 
 /// Drop a list shell the graveyard parked: elements already released, magic
-/// already scrubbed, registry entry already gone; only the box remains.
+/// already scrubbed; only the box remains.
 pub(crate) unsafe fn cycle_drop_list_shell(ptr: usize) {
     // SAFETY: Preconditions forwarded from caller.
     unsafe { drop_list_shell(ptr as *mut ListImpl) };
